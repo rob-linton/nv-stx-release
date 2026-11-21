@@ -27,6 +27,8 @@ const INSTALLATION_ADMIN_ALLOWS: &[(u8, FamilyOp)] = &[
     (0x04, Get),
     (0x07, Get),
     (0x07, Put),
+    // (S3.6 task 1 list) the range read of the scope tenant's own installations (bounded by `scan_range`)
+    (0x07, Scan),
     (0x0B, Get),
     (0x0B, Put),
     (0x20, Put),
@@ -282,6 +284,104 @@ fn s27_an_installation_admin_scope_only_inserts_and_expires() {
     let g = ScopeGate::new(&spent).unwrap();
     assert!(
         g.get::<TenantInstallation>(&install_key(&spent, 0x42))
+            .is_err()
+    );
+}
+
+/// (S3.6 task 1 list) The scope tenant's installation prefix written out by hand (`01 20 01 ‖ tenant ‖ 07`, the key
+/// layout's bytes, never the gate's own builder), checked against the codec once.
+fn own_prefix(t: [u8; 16]) -> Vec<u8> {
+    let mut p = vec![0x01, 0x20, 0x01];
+    p.extend_from_slice(&t);
+    p.push(0x07);
+    p
+}
+
+fn range(start: Vec<u8>, end: Vec<u8>) -> crate::key::KeyRange {
+    crate::key::KeyRange { start, end }
+}
+
+/// ALLOW (S3.6 task 1 list; SEAM-03 condition C2): a range read over the whole of the scope tenant's own installation
+/// prefix, the `ScopedRange` the list builds, and one sub-range inside it.
+#[test]
+fn s36_an_installation_admin_scope_scans_its_own_tenants_installations() {
+    let s = iscope(TA);
+    let g = ScopeGate::new(&s).unwrap();
+    let p = own_prefix(TA);
+    assert!(
+        install_key(&s, 0x42).starts_with(&p),
+        "the hand-written prefix is the codec's"
+    );
+    let mut end = p.clone();
+    *end.last_mut().unwrap() = 0x08;
+    g.scan_range::<TenantInstallation>(&range(p.clone(), end.clone()))
+        .unwrap();
+    let built = crate::authority::ScopedRange::<TenantInstallation>::family()
+        .bounds(&s)
+        .unwrap();
+    assert_eq!((built.start.clone(), built.end.clone()), (p, end));
+    g.scan_range::<TenantInstallation>(&built).unwrap();
+    // one sub-range: from one installation to another
+    g.scan_range::<TenantInstallation>(&range(install_key(&s, 0x10), install_key(&s, 0x20)))
+        .unwrap();
+}
+
+/// DENY (S3.6 task 1 list; SEAM-03 condition C2): under tenant A's scope, a range over tenant B's installations, one
+/// that starts in A's prefix but ends past it, one that starts before it, an empty range, another family's range (an
+/// audit family over the installation range, the installations over an audit range), and the bounds-free named reads
+/// are refused; a tenantless InstallationAdmin scope gets no gate and no range, and a scope of another purpose no range.
+#[test]
+fn s36_an_installation_admin_scan_never_leaves_its_tenants_installations() {
+    let a = iscope(TA);
+    let g = ScopeGate::new(&a).unwrap();
+    let pa = own_prefix(TA);
+    let pb = own_prefix(TB);
+    let strinc = |p: &[u8]| crate::key::strinc(p).unwrap();
+    let refused = |r: Result<(), MdError>, what: &str| {
+        assert_eq!(r.expect_err(what).code(), md::MD_SCOPE_VIOLATION, "{what}");
+    };
+    refused(
+        g.scan_range::<TenantInstallation>(&range(pb.clone(), strinc(&pb))),
+        "another tenant's prefix",
+    );
+    let mut past = strinc(&pa);
+    past.push(0x00);
+    refused(
+        g.scan_range::<TenantInstallation>(&range(pa.clone(), past)),
+        "an end past strinc(own prefix)",
+    );
+    refused(
+        g.scan_range::<TenantInstallation>(&range(pa[..pa.len() - 1].to_vec(), strinc(&pa))),
+        "a start before the own prefix",
+    );
+    refused(
+        g.scan_range::<TenantInstallation>(&range(install_key(&a, 0x20), install_key(&a, 0x20))),
+        "an empty range",
+    );
+    refused(
+        g.scan_range::<crate::records::admin_audit::AdminAuditBatch>(&range(
+            pa.clone(),
+            strinc(&pa),
+        )),
+        "an audit family over the installation range",
+    );
+    let mut audit = pa.clone();
+    *audit.last_mut().unwrap() = 0x22;
+    audit.extend_from_slice(&[0, 0]);
+    refused(
+        g.scan_range::<TenantInstallation>(&range(audit.clone(), strinc(&audit))),
+        "the installations over an audit range",
+    );
+    refused(g.scan(0x07), "a namespace-domain range read");
+    refused(
+        g.scan_of::<TenantInstallation>(),
+        "a range read without bounds",
+    );
+    // the codec builds no installation range for a scope of another purpose (a tenantless InstallationAdmin scope:
+    // `authority_tests::s36_a_tenantless_installation_admin_scope_has_no_installation_range`)
+    assert!(
+        crate::authority::ScopedRange::<TenantInstallation>::family()
+            .bounds(&scope(ScopePurpose::ObjectIo, 2))
             .is_err()
     );
 }

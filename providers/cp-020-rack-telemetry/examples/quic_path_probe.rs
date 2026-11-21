@@ -3,7 +3,8 @@
 //! OD-TEL-06 option (B)); run definitions in `tests/benchmarks/m0/telemetry/`.
 //!
 //! Modes (exactly one per run):
-//! - `serve --bind <ip:port> --cert-out <path> [--max-seconds S] [--max-datagrams N]`: QUIC + WebTransport server.
+//! - `serve --bind <ip:port> [--iface <name>] --cert-out <path> [--max-seconds S] [--max-datagrams N]`: QUIC +
+//!   WebTransport server.
 //!   Writes its throwaway certificate (DER) to `--cert-out` and prints `nv-stx-probe-ready`; echoes every session
 //!   datagram, counts receipts per size, stops after the first session ends or at S seconds or N datagrams, then
 //!   prints a JSON result and `nv-stx-probe-serve-done`.
@@ -14,8 +15,10 @@
 //! - `loopback`: serve and send in one process on 127.0.0.1 (P-30, and the off-card self-test).
 //!
 //! Bounds are hard caps: `--max-seconds` ≤ 120, `--max-datagrams` ≤ 200,000, `--per-size` ≤ 20,000, at most 16
-//! sizes, each 1..=65,527 bytes. Binds only 127.0.0.1 or the operator-approved 10.9.1.2 (P-31 row), never a wildcard
-//! (SEAM-12 INV-NET-01); 0-RTT refused (SEAM-12 INV-NET-06); no system roots, the sender trusts only `--server-cert`.
+//! sizes, each 1..=65,527 bytes. Binds only 127.0.0.1, or (P-31 re-scoped, 19 November 2026) an RFC 1918 IPv4 address
+//! given with `--iface <name>` that is the single IPv4 address that interface carries at start, read from the kernel;
+//! never a wildcard (SEAM-12 INV-NET-01). A refused bind is `nv-stx-probe-unhealthy:bind-refused:<reason>`, exit 2.
+//! 0-RTT refused (SEAM-12 INV-NET-06); no system roots, the sender trusts only `--server-cert`.
 //!
 //! A run that never gets a session, gets the wrong certificate, or loses every datagram prints
 //! `nv-stx-probe-unhealthy:<reason>` and exits 2: NO DATA for the runner (`workload_health`), never a measurement.
@@ -44,11 +47,17 @@ const PER_SIZE_CAP: u64 = 20_000;
 const MAX_SIZES: usize = 16;
 const MAX_SIZE: usize = 65_527;
 const DEFAULT_SIZES: [usize; 7] = [1_100, 1_200, 1_250, 1_300, 1_350, 1_400, 1_452];
-/// Bind addresses allowed: loopback and the operator-approved P-31 listener address (oob_net0 on fsp01's BF3).
-const ALLOWED_BIND: [IpAddr; 2] = [
-    IpAddr::V4(Ipv4Addr::LOCALHOST),
-    IpAddr::V4(Ipv4Addr::new(10, 9, 1, 2)),
-];
+// netlink (rtnetlink(7)) message and attribute codes for the RTM_GETADDR dump
+const NLMSG_HDR: usize = 16;
+const NLMSG_ERROR: u16 = 2;
+const NLMSG_DONE: u16 = 3;
+const RTM_NEWADDR: u16 = 20;
+const RTM_GETADDR: u16 = 22;
+const NLM_F_REQUEST_DUMP: u16 = 0x0001 | 0x0300;
+const AF_INET: u8 = 2;
+const IFA_ADDRESS: u16 = 1;
+const IFA_LOCAL: u16 = 2;
+const IFADDRMSG: usize = 8;
 
 /// A harness-health failure: printed as `nv-stx-probe-unhealthy:<reason>` and mapped to exit code 2 (NO DATA).
 #[derive(Debug)]
@@ -73,6 +82,7 @@ fn fail(what: &str) -> Error {
 #[derive(Debug)]
 struct ServeArgs {
     bind: SocketAddr,
+    iface: Option<String>,
     cert_out: PathBuf,
     max_seconds: u64,
     max_datagrams: u64,
@@ -106,20 +116,161 @@ fn bounded(args: &[String], flag: &str, default: u64, cap: u64) -> Result<u64, E
     Ok(v)
 }
 
-fn checked_bind(s: &str) -> Result<SocketAddr, Error> {
-    let a: SocketAddr = s.parse().map_err(|_| fail("--bind: not ip:port"))?;
-    // SEAM-12 INV-NET-01: no wildcard or unspecified address; only loopback or the approved P-31 address.
-    if a.ip().is_unspecified() || !ALLOWED_BIND.contains(&a.ip()) {
-        return Err(fail(
-            "--bind: only 127.0.0.1 or the approved 10.9.1.2 may be bound",
-        ));
+/// The bind decision, pure so tests inject the interface table: `iface_addrs` are the IPv4 addresses `iface` carries
+/// now. The refusal names a reason only, never another address's value.
+fn decide_bind(
+    bind: SocketAddr,
+    iface: Option<&str>,
+    iface_addrs: &[Ipv4Addr],
+) -> Result<SocketAddr, &'static str> {
+    // SEAM-12 INV-NET-01: no wildcard or unspecified address; only loopback, or the one RFC 1918 IPv4 address the
+    // named interface carries now (P-31 re-scoped, 19 November 2026: never a fixed or substitute address).
+    let ip = match bind.ip() {
+        IpAddr::V6(_) => return Err("ipv6"),
+        IpAddr::V4(ip) => ip,
+    };
+    if ip.is_unspecified() {
+        return Err("unspecified");
     }
-    Ok(a)
+    if ip == Ipv4Addr::LOCALHOST {
+        return match iface {
+            None => Ok(bind),
+            Some(_) => Err("iface-given-for-loopback"),
+        };
+    }
+    // `is_private` is exactly RFC 1918: 10/8, 172.16/12, 192.168/16
+    if !ip.is_private() {
+        return Err("not-rfc1918");
+    }
+    if iface.is_none() {
+        return Err("iface-required");
+    }
+    match iface_addrs {
+        [] => Err("iface-has-no-ipv4"),
+        [only] if *only == ip => Ok(bind),
+        [_] => Err("not-on-iface"),
+        _ => Err("iface-has-several-ipv4"),
+    }
+}
+
+/// `--bind` checked against `--iface`'s live table. No `SO_BINDTODEVICE`: rustix 1.1.6 has no setter for it, this
+/// example forbids `unsafe` (so no raw `setsockopt`), and socket2's `bind_device` would add a dependency edge. The
+/// listener holds only the exact address, refused unless it is that interface's only IPv4 address (Linux still
+/// accepts that address's datagrams arriving on another interface; the address, not the device, is what is bound).
+fn checked_bind(s: &str, iface: Option<&str>) -> Result<SocketAddr, Error> {
+    let a: SocketAddr = s.parse().map_err(|_| fail("--bind: not ip:port"))?;
+    let refused = |reason: &str| match iface {
+        Some(name) => unhealthy(&format!("bind-refused:{reason} iface={name}")),
+        None => unhealthy(&format!("bind-refused:{reason}")),
+    };
+    // the table is read only for a non-loopback IPv4 address with an interface named; otherwise it plays no part
+    let addrs = match (iface, a.ip()) {
+        (Some(name), IpAddr::V4(ip)) if ip.is_private() => iface_ipv4(name).map_err(refused)?,
+        _ => Vec::new(),
+    };
+    decide_bind(a, iface, &addrs).map_err(refused)
+}
+
+/// The IPv4 addresses interface `name` carries now, from the kernel's own table: an `RTM_GETADDR` dump over
+/// `NETLINK_ROUTE` (what glibc's `getifaddrs` does), kept to the interface index `SIOCGIFINDEX` gives for `name`.
+/// rustix only (its `net` feature, already a dev-dependency), so no `unsafe` and no new crate.
+fn iface_ipv4(name: &str) -> Result<Vec<Ipv4Addr>, &'static str> {
+    use rustix::net::netlink::SocketAddrNetlink;
+    use rustix::net::{AddressFamily, RecvFlags, SendFlags, SocketType, netdevice, sockopt};
+    let probe = rustix::net::socket(AddressFamily::INET, SocketType::DGRAM, None)
+        .map_err(|_| "iface-lookup-failed")?;
+    let index = netdevice::name_to_index(&probe, name).map_err(|_| "iface-not-found")?;
+    let nl = rustix::net::socket(AddressFamily::NETLINK, SocketType::RAW, None)
+        .map_err(|_| "iface-lookup-failed")?;
+    sockopt::set_socket_timeout(&nl, sockopt::Timeout::Recv, Some(Duration::from_secs(2)))
+        .map_err(|_| "iface-lookup-failed")?;
+    let seq: u32 = 0x5031_0001;
+    let mut req = Vec::with_capacity(NLMSG_HDR + IFADDRMSG);
+    req.extend_from_slice(&((NLMSG_HDR + IFADDRMSG) as u32).to_ne_bytes());
+    req.extend_from_slice(&RTM_GETADDR.to_ne_bytes());
+    req.extend_from_slice(&NLM_F_REQUEST_DUMP.to_ne_bytes());
+    req.extend_from_slice(&seq.to_ne_bytes());
+    req.extend_from_slice(&0u32.to_ne_bytes()); // port ID: the kernel assigns ours
+    req.extend_from_slice(&[AF_INET, 0, 0, 0]); // ifaddrmsg: family, prefixlen, flags, scope
+    req.extend_from_slice(&0u32.to_ne_bytes()); // ifa_index 0: the whole table, kept to `index` below
+    rustix::net::sendto(&nl, &req, SendFlags::empty(), &SocketAddrNetlink::new(0, 0))
+        .map_err(|_| "iface-lookup-failed")?;
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; 32 * 1024];
+    // bounded: a dump ends with NLMSG_DONE; a silent kernel hits the 2 s receive timeout
+    for _ in 0..1_024 {
+        let (n, full) = rustix::net::recv(&nl, &mut buf[..], RecvFlags::empty())
+            .map_err(|_| "iface-lookup-failed")?;
+        if full > n {
+            return Err("iface-lookup-truncated");
+        }
+        if parse_addr_dump(buf.get(..n).unwrap_or_default(), seq, index, &mut out)? {
+            return Ok(out);
+        }
+    }
+    Err("iface-lookup-unbounded")
+}
+
+/// One `recv` of an `RTM_GETADDR` dump: appends the IPv4 address (`IFA_LOCAL`, else `IFA_ADDRESS`) of every
+/// `RTM_NEWADDR` for interface `index`; `true` once `NLMSG_DONE` arrives.
+fn parse_addr_dump(
+    mut b: &[u8],
+    seq: u32,
+    index: u32,
+    out: &mut Vec<Ipv4Addr>,
+) -> Result<bool, &'static str> {
+    let u16_at = |b: &[u8], i: usize| b.get(i..i + 2).map(|s| u16::from_ne_bytes([s[0], s[1]]));
+    let u32_at = |b: &[u8], i: usize| {
+        b.get(i..i + 4)
+            .map(|s| u32::from_ne_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    while !b.is_empty() {
+        let (Some(len), Some(ty), Some(s)) = (u32_at(b, 0), u16_at(b, 4), u32_at(b, 8)) else {
+            return Err("iface-lookup-malformed");
+        };
+        let len = len as usize;
+        let Some(body) = b.get(NLMSG_HDR..len) else {
+            return Err("iface-lookup-malformed");
+        };
+        if s == seq {
+            match ty {
+                NLMSG_DONE => return Ok(true),
+                NLMSG_ERROR => return Err("iface-lookup-failed"),
+                RTM_NEWADDR if body.first() == Some(&AF_INET) && u32_at(body, 4) == Some(index) => {
+                    let (mut local, mut address) = (None, None);
+                    let mut attrs = body.get(IFADDRMSG..).unwrap_or_default();
+                    while let (Some(alen), Some(aty)) = (u16_at(attrs, 0), u16_at(attrs, 2)) {
+                        let alen = usize::from(alen);
+                        let Some(data) = attrs.get(4..alen) else {
+                            return Err("iface-lookup-malformed");
+                        };
+                        if let Ok(v) = <[u8; 4]>::try_from(data) {
+                            match aty {
+                                IFA_LOCAL => local = Some(Ipv4Addr::from(v)),
+                                IFA_ADDRESS => address = Some(Ipv4Addr::from(v)),
+                                _ => {}
+                            }
+                        }
+                        attrs = attrs.get(alen.next_multiple_of(4)..).unwrap_or_default();
+                    }
+                    out.extend(local.or(address));
+                }
+                _ => {}
+            }
+        }
+        b = b.get(len.next_multiple_of(4)..).unwrap_or_default();
+    }
+    Ok(false)
 }
 
 fn parse_serve(args: &[String]) -> Result<ServeArgs, Error> {
+    let iface = value(args, "--iface");
     Ok(ServeArgs {
-        bind: checked_bind(&value(args, "--bind").ok_or_else(|| fail("--bind is required"))?)?,
+        bind: checked_bind(
+            &value(args, "--bind").ok_or_else(|| fail("--bind is required"))?,
+            iface.as_deref(),
+        )?,
+        iface,
         cert_out: PathBuf::from(
             value(args, "--cert-out").ok_or_else(|| fail("--cert-out is required"))?,
         ),
@@ -188,8 +339,9 @@ fn run() -> Result<(), Error> {
                 let (endpoint, cert) = server_endpoint(a.bind)?;
                 std::fs::write(&a.cert_out, cert.as_ref())?;
                 println!(
-                    "nv-stx-probe-ready bind={} cert={}",
+                    "nv-stx-probe-ready bind={} iface={} cert={}",
                     a.bind,
+                    a.iface.as_deref().unwrap_or("-"),
                     a.cert_out.display()
                 );
                 let r = serve(endpoint, a.max_seconds, a.max_datagrams).await?;
@@ -524,4 +676,110 @@ async fn loopback() -> Result<(), Error> {
     report_send(sent)?;
     println!("nv-stx-probe-loopback-ok");
     Ok(())
+}
+
+/// SEAM-12 INV-NET-01 deny and allow cases of the P-31 bind (network exposure), on injected interface tables, plus
+/// the kernel reader checked against the loopback interface every Linux host carries.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OOB: &str = "oob_net0";
+
+    fn sa(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    fn ip(s: &str) -> Ipv4Addr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn deny_public_address_even_when_the_interface_carries_it() {
+        let r = decide_bind(sa("8.8.8.8:7446"), Some(OOB), &[ip("8.8.8.8")]);
+        assert_eq!(r, Err("not-rfc1918"));
+    }
+
+    #[test]
+    fn deny_rfc1918_address_not_on_the_interface() {
+        let r = decide_bind(sa("10.9.1.2:7446"), Some(OOB), &[ip("192.168.20.6")]);
+        assert_eq!(r, Err("not-on-iface"));
+    }
+
+    #[test]
+    fn deny_rfc1918_address_without_iface() {
+        let r = decide_bind(sa("192.168.20.6:7446"), None, &[ip("192.168.20.6")]);
+        assert_eq!(r, Err("iface-required"));
+    }
+
+    #[test]
+    fn deny_interface_with_two_ipv4() {
+        let two = [ip("192.168.20.6"), ip("192.168.20.7")];
+        let r = decide_bind(sa("192.168.20.6:7446"), Some(OOB), &two);
+        assert_eq!(r, Err("iface-has-several-ipv4"));
+    }
+
+    #[test]
+    fn deny_interface_with_zero_ipv4() {
+        let r = decide_bind(sa("192.168.20.6:7446"), Some(OOB), &[]);
+        assert_eq!(r, Err("iface-has-no-ipv4"));
+    }
+
+    #[test]
+    fn deny_unspecified_with_or_without_iface() {
+        assert_eq!(
+            decide_bind(sa("0.0.0.0:7446"), None, &[]),
+            Err("unspecified")
+        );
+        let r = decide_bind(sa("0.0.0.0:7446"), Some(OOB), &[ip("0.0.0.0")]);
+        assert_eq!(r, Err("unspecified"));
+    }
+
+    #[test]
+    fn deny_ipv6_including_the_wildcard() {
+        assert_eq!(decide_bind(sa("[::]:7446"), None, &[]), Err("ipv6"));
+        assert_eq!(decide_bind(sa("[::1]:7446"), Some(OOB), &[]), Err("ipv6"));
+    }
+
+    #[test]
+    fn deny_iface_with_loopback() {
+        let r = decide_bind(sa("127.0.0.1:7446"), Some("lo"), &[ip("127.0.0.1")]);
+        assert_eq!(r, Err("iface-given-for-loopback"));
+    }
+
+    #[test]
+    fn allow_loopback_without_iface() {
+        let r = decide_bind(sa("127.0.0.1:7446"), None, &[]);
+        assert_eq!(r, Ok(sa("127.0.0.1:7446")));
+    }
+
+    #[test]
+    fn allow_the_single_ipv4_of_the_interface() {
+        // oob_net0 carrying exactly 192.168.20.6/24
+        let r = decide_bind(sa("192.168.20.6:7446"), Some(OOB), &[ip("192.168.20.6")]);
+        assert_eq!(r, Ok(sa("192.168.20.6:7446")));
+    }
+
+    #[test]
+    fn kernel_table_of_lo_holds_127_0_0_1() {
+        // independent oracle for the netlink reader: the kernel's loopback interface carries 127.0.0.1
+        let lo = iface_ipv4("lo").unwrap();
+        assert!(lo.contains(&Ipv4Addr::LOCALHOST), "{lo:?}");
+    }
+
+    #[test]
+    fn unknown_iface_is_a_no_data_refusal() {
+        let e = checked_bind("10.9.1.2:7446", Some("nvstxnoif0")).unwrap_err();
+        let u = e.downcast_ref::<Unhealthy>().expect("exit-2 refusal");
+        assert_eq!(u.0, "bind-refused:iface-not-found iface=nvstxnoif0");
+    }
+
+    #[test]
+    fn missing_iface_is_a_no_data_refusal() {
+        let e = checked_bind("10.9.1.2:7446", None).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "nv-stx-probe-unhealthy:bind-refused:iface-required"
+        );
+    }
 }

@@ -155,8 +155,9 @@ pub(crate) struct Inputs {
     /// S5.6-3a: the svc-plane CA certificates, DER, the `storage.rpc` TLS check verifies storage's chain to (the same
     /// certificates as `anchors`).
     svc_anchors: Vec<CertificateDer<'static>>,
-    /// (S4.20) The HELLO offers bit 14 `meta.meter-checkpoint`: only when `metering.append` is on and this lb has a
-    /// producer that appends ([`Inputs::with_meter_checkpoint`]).
+    /// (S4.20) The HELLO offers bit 14 `meta.meter-checkpoint`: only when this lb has a producer that appends
+    /// ([`Inputs::with_meter_checkpoint`]): a bed's with `metering.append` on, or (S4.21 5b-2b) a product lb with the S3
+    /// front end, whose producer storage answers to `OwnMeterProducer`.
     meter: bool,
 }
 
@@ -447,10 +448,14 @@ impl Inputs {
         Ok(self)
     }
 
-    /// (S4.20) These inputs' sessions offer bit 14 `meta.meter-checkpoint` (`metering.append` with a producer).
+    /// (S4.20) These inputs' sessions offer bit 14 `meta.meter-checkpoint` (a producer that appends: the bed's
+    /// `metering.append`, or S4.21 5b-2b a product lb's `OwnMeterProducer` one).
     #[cfg_attr(
-        not(feature = "bed-file-identity"),
-        allow(dead_code, reason = "only a bed build has a producer that appends")
+        not(feature = "provider-cp-021"),
+        allow(
+            dead_code,
+            reason = "only a build with the S3 front end has a producer"
+        )
     )]
     pub(crate) fn with_meter_checkpoint(mut self) -> Inputs {
         self.meter = true;
@@ -1554,7 +1559,8 @@ pub(crate) fn local_hello(kind: SessionKind) -> Option<LocalHello> {
 /// only it, so a storage build without one of the other bits still forms a session; supported `CORE_V1`,
 /// `TRANSPORT_LOCAL_OWNED`, `PERMIT_SHA256` and `META_POLICY_STATE`. Bit 19 is offered on an exec session only when
 /// `relay` (S5.6-3a: never on a `storage.rpc` TCP session). (S4.20) Bit 14 `meta.meter-checkpoint` is offered only when
-/// `meter` (`metering.append` with a producer), on every session kind, since any session may carry META.
+/// `meter` (a producer that appends: [`Inputs::with_meter_checkpoint`]), on every session kind, since any session may
+/// carry META.
 fn local_hello_for(kind: SessionKind, relay: bool, meter: bool) -> Option<LocalHello> {
     let mut supported = FeatureSet::EMPTY
         .with(Feature::CORE_V1)
@@ -2404,28 +2410,45 @@ struct Handshake {
 /// no entry the revocation feed applied revokes storage's decision verified at HELLO_ACK (its node at its key epoch,
 /// its device lineage, its admission or service generation, its certificate serial). One atomic load while the applied
 /// set has not grown; one pass over it when it grew (SEAM-13 INV-ID-31: no signature check per request). A revoked
-/// storage is refused within the feed's delivery time, stale feed or not; its session serves nothing more.
+/// storage is refused within the feed's delivery time, stale feed or not; its session serves nothing more. (CT-ID-12)
+/// The lb's own decision this session's HELLO presented is held to the same feed (`own`): a revoked lb fences itself
+/// (SEAM-13 INV-ID-11), whatever storage's feed has applied.
 pub(crate) struct PeerGate {
     feed: Arc<LbFeed>,
     check: nv_stx_identity::revocation::watch::RevocationCheck,
+    /// The lb's own decision of this session (`None` only in unit tests that build a gate by hand).
+    own: Option<nv_stx_identity::revocation::watch::RevocationCheck>,
     /// The refusal is logged once per session, never per request.
     logged: AtomicBool,
 }
 
 impl PeerGate {
-    /// `Err` with the rule when storage's decision is revoked.
+    /// `Err` with the rule when storage's decision, or the lb's own, is revoked.
     pub(crate) fn check(&self) -> Result<(), &'static str> {
         // SEAM-13 INV-ID-11: a revoked storage is cut off on its established session
-        if self.check.revoked(&self.feed.client) {
-            if !self.logged.swap(true, Ordering::Relaxed) {
-                tracing::warn!(
-                    code = id_codes::ID_ADMISSION_REVOKED.get(),
-                    "storage's admission decision of this session is revoked by the feed: its requests are refused"
-                );
-            }
-            return Err("storage's admission decision is revoked");
+        let rule = if self.check.revoked(&self.feed.client) {
+            "storage's admission decision is revoked"
+        } else if self.own_revoked() {
+            // SEAM-13 INV-ID-11: and a revoked lb fences itself
+            "the lb's own admission decision is revoked"
+        } else {
+            return Ok(());
+        };
+        if !self.logged.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                code = id_codes::ID_ADMISSION_REVOKED.get(),
+                rule,
+                "an admission decision of this session is revoked by the feed: its requests are refused"
+            );
         }
-        Ok(())
+        Err(rule)
+    }
+
+    /// Whether the feed revoked the lb's own decision of this session.
+    pub(crate) fn own_revoked(&self) -> bool {
+        self.own
+            .as_ref()
+            .is_some_and(|c| c.revoked(&self.feed.client))
     }
 }
 
@@ -3234,6 +3257,10 @@ async fn handshake(
             Arc::new(PeerGate {
                 feed: Arc::clone(f),
                 check: nv_stx_identity::revocation::watch::RevocationCheck::new(storage.decision),
+                // CT-ID-12: the decision this session's HELLO presented (a refreshed identity re-forms its sessions)
+                own: Some(nv_stx_identity::revocation::watch::RevocationCheck::new(
+                    (*me.decision).clone(),
+                )),
                 logged: AtomicBool::new(false),
             })
         }),

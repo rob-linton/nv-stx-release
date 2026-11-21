@@ -67,7 +67,9 @@ use nv_stx_mgmt_api::scc::{
 };
 use nv_stx_package::sha256;
 use nv_stx_types::generation::{CredentialGeneration, DevelopmentEpoch};
-use nv_stx_types::id::{BindingId, BucketId, InstallationId, NamespaceId, RequestId, TenantId};
+use nv_stx_types::id::{
+    BindingId, BucketId, InstallationId, NamespaceId, PrincipalId, RequestId, TenantId,
+};
 use nv_stx_types::principal::{AuthorityScope, CredentialRef, PrincipalContext, PrincipalHome};
 use prost::Message as _;
 
@@ -130,7 +132,7 @@ pub(crate) trait RouteHandler: Send + Sync {
 
 /// The host methods one routed `DISPATCH` lists (S4.18 B3a): on CP-005's session (role `backup`) inside a
 /// `namespaces.backup_policies.verify` dispatch, `0x0101` `metadata.dispatch` for the one operation
-/// [`backup_scope_metadata_op_ok`] admits and `0x0102` `repository.get` (nv-stx's CP-005 verify-ids ruling, condition
+/// [`nested_metadata_op_ok`] admits and `0x0102` `repository.get` (nv-stx's CP-005 verify-ids ruling, condition
 /// 3); `0x0101` alone for every other dispatch, the policy get's (S4.18 B5) included. A method not listed is answered
 /// `ERR_UNSUPPORTED` by the session and nothing is sent.
 pub(crate) fn host_methods_for(role: ProviderRole, operation: &str) -> &'static [u16] {
@@ -154,11 +156,19 @@ pub(crate) fn policy_read_open(role: ProviderRole, operation: &str) -> bool {
             || operation == dispatch::OPERATION_BACKUP_POLICY_GET_ROUTE)
 }
 
-/// Whether a nested `metadata.dispatch` naming `operation` may be relayed (nv-stx's CP-005 verify-ids ruling,
-/// condition 3; S4.18 B5): inside an open policy-read scope ([`policy_read_open`]) only `metadata.backup_policy.get`,
-/// and that operation nowhere else; every other operation outside that scope is the allowlists' to judge, as before.
-pub(crate) fn backup_scope_metadata_op_ok(policy_scope: bool, operation: &str) -> bool {
-    (operation == dispatch::OPERATION_BACKUP_POLICY_GET) == policy_scope
+/// Whether a nested `metadata.dispatch` naming `operation` may be relayed inside an open dispatch of `outer`
+/// (`dispatch::BOUND_INNER_OPERATIONS`): nv-stx's CP-005 verify-ids ruling, condition 3 (inside an open verify or, S4.18
+/// B5, a policy get only `metadata.backup_policy.get`, and that operation nowhere else), and the same binding for S4.18
+/// T2-1d-3b's `metadata.backup.open` (only inside `namespaces.backups.create`) and `metadata.backup.get` (only inside
+/// `namespaces.backups.get`); every other operation is the allowlists' to judge, as before. A bound inner operation is
+/// relayed only on CP-005's session (role `backup`), whatever the outer row says (the policy-read scope's role check,
+/// kept explicit rather than implied by the registry).
+pub(crate) fn nested_metadata_op_ok(role: ProviderRole, outer: &str, operation: &str) -> bool {
+    let bound_inner = dispatch::BOUND_INNER_OPERATIONS
+        .iter()
+        .any(|(_, inner)| *inner == operation);
+    dispatch::inner_operation_allowed(outer, operation)
+        && (!bound_inner || role == ProviderRole::Backup)
 }
 
 /// Whether `key` has the shape of a SEAM-24 §3.10.1 repository-relative key, checked before anything is sent: 1 to
@@ -231,10 +241,27 @@ pub(crate) const ROUTE_DEADLINE: std::time::Duration = std::time::Duration::from
 ///
 /// # Errors
 /// [`RouteFailure`].
+#[cfg_attr(not(test), allow(dead_code))] // production callers name their method (dispatch_on_method)
 pub(crate) fn dispatch_on(
     s: &mut nv_stx_extension_api::provider_channel::host::HostSession,
     digest: &[u8; 32],
     role: ProviderRole,
+    request: &DispatchRequest,
+    relay: &mut dyn FnMut(&[u8; 32], NestedRequest<'_>) -> NestedAnswer,
+) -> Result<DispatchResponse, RouteFailure> {
+    dispatch_on_method(s, digest, role, dispatch::METHOD_ROUTE, request, relay)
+}
+
+/// [`dispatch_on`] on `method` of the family: [`dispatch::METHOD_ROUTE`] for a routed request, or (S5.8 slice 9) the
+/// closed internal [`dispatch::METHOD_FRONTEND_CONFIG_INTERNAL`] of the agent's own frontend reconciler.
+///
+/// # Errors
+/// [`RouteFailure`].
+pub(crate) fn dispatch_on_method(
+    s: &mut nv_stx_extension_api::provider_channel::host::HostSession,
+    digest: &[u8; 32],
+    role: ProviderRole,
+    method: u16,
     request: &DispatchRequest,
     relay: &mut dyn FnMut(&[u8; 32], NestedRequest<'_>) -> NestedAnswer,
 ) -> Result<DispatchResponse, RouteFailure> {
@@ -263,7 +290,7 @@ pub(crate) fn dispatch_on(
     };
     match s.dispatch_serving(
         family,
-        dispatch::METHOD_ROUTE,
+        method,
         &request.encode_to_vec(),
         ROUTE_DEADLINE,
         &ids,
@@ -328,6 +355,8 @@ pub(crate) enum Routed {
     Ok(u16, Vec<u8>, Option<u64>),
     /// The handler's problem document, as it is.
     Problem(u16, Vec<u8>),
+    /// (S4.18 T2-1d-3b) A 2xx with its `Location`: status, body and the URL.
+    Located(u16, Vec<u8>, String),
 }
 
 /// This node's development epoch when it is in development mode, `None` in production (S4.18 B4 step 7): the agent's
@@ -339,6 +368,9 @@ pub(crate) struct ClusterDispatch {
     handler: Arc<dyn RouteHandler>,
     storage: Arc<dyn StorageScc>,
     development: DevelopmentSource,
+    /// (S4.19 T1 slice 5) Where a system-role caller's tenant read is recorded (SEAM-18 `auz.system_read.*`); until
+    /// [`Self::with_system_read_audit`] names the journal, every allowed one is refused (fail closed).
+    system_read_audit: super::system_read_audit::SystemReadAudit,
 }
 
 impl ClusterDispatch {
@@ -348,7 +380,19 @@ impl ClusterDispatch {
             handler,
             storage,
             development: Arc::new(|| None),
+            system_read_audit: super::system_read_audit::refusing_sink(),
         }
+    }
+
+    /// (S4.19 T1 slice 5) The sink a system-role caller's tenant read is recorded through (the agent's J1 journal door
+    /// in production wiring, [`super::system_read_audit::journal_sink`]).
+    #[must_use]
+    pub(crate) fn with_system_read_audit(
+        mut self,
+        audit: super::system_read_audit::SystemReadAudit,
+    ) -> Self {
+        self.system_read_audit = audit;
+        self
     }
 
     /// The mode source field 13 is filled from (the agent's `DevMode` state in production wiring).
@@ -374,6 +418,13 @@ impl ClusterDispatch {
         if system::is_system_row(input.row) {
             return self.run_system(session, reresolve, input, request);
         }
+        // (S4.19 T1 slice 5; SEAM-14 §3.22) a system principal's tenant get and list, and (slice 6) its namespace list
+        // of one tenant and namespace get: storage's evaluate, then the system read, audited ([`system`])
+        if system::is_system_tenants_row(input.row)
+            && session.principal_home == PrincipalHome::System
+        {
+            return self.system_tenants_read(session, reresolve, input, request);
+        }
         // (S4.2-C) the System super-admin grant: built for a system principal only, decided by CP-019 ([`system`])
         if system::is_system_grant_row(input.row) {
             let outer = outer_request_acting(
@@ -391,8 +442,15 @@ impl ClusterDispatch {
         {
             return self.run_system_on_tenant(session, reresolve, input, request);
         }
+        // (S4.19 task 1, nv-stx7's condition 5) a system principal's tenant read is decided by storage's evaluate
+        if TENANT_READS.contains(&input.row.operation.0)
+            && session.principal_home == PrincipalHome::System
+        {
+            return Err(self.system_tenant_read(session, reresolve, input, request));
+        }
         let outer = outer_request(session, input, request, self.development_epoch())?;
-        self.send(session, input.row, &outer)
+        let routed = self.send(session, input.row, &outer)?;
+        located(input, &outer, routed)
     }
 
     /// Field 13: the agent's own persisted mode (SEAM-17 INV-MGT-23: never a request field), 0 = production.
@@ -447,6 +505,7 @@ impl ClusterDispatch {
             .collect();
         let verify_open =
             host_methods_for(role, &outer.operation).contains(&dispatch::METHOD_REPOSITORY_GET);
+        let outer_operation = outer.operation.clone();
         // S4.18 B5: the policy read's scope is the verify's and the policy get's
         let policy_scope = policy_read_open(role, &outer.operation);
         let storage = Arc::clone(&self.storage);
@@ -474,6 +533,8 @@ impl ClusterDispatch {
                 || f.principal_state_generation != own_generation
                 || f.request_id != own_id.as_slice()
                 || !f.authority.is_empty()
+                // S4.14 (R1b (3)): a nested request never carries the KMS hop; only the agent's key handler sets it
+                || f.kms_admin.is_some()
             {
                 tracing::warn!(
                     "cluster dispatch: the nested request does not carry the open dispatch's caller; session closed"
@@ -486,12 +547,12 @@ impl ClusterDispatch {
             if repository_get && let Some(answer) = repository_get_refusal(n.body, &own_chain) {
                 return answer;
             }
-            // nv-stx's CP-005 verify-ids ruling, condition 3 (S4.18 B5): inside a verify or a policy get the scope is
-            // the one policy read (and, in a verify only, 0x0102); that read exists nowhere else. Anything else broke
-            // the method's contract: nothing is relayed
+            // nv-stx's CP-005 verify-ids ruling, condition 3: inside a verify the scope is the one policy read (and
+            // 0x0102); that read exists nowhere else. (S4.18 T2-1d-3b) The backup routes bind their own inner
+            // operation the same way. Anything else broke the method's contract: nothing is relayed
             if !repository_get {
                 let op_ok = dispatch::decode_request(n.body)
-                    .is_ok_and(|r| backup_scope_metadata_op_ok(policy_scope, &r.operation));
+                    .is_ok_and(|r| nested_metadata_op_ok(role, &outer_operation, &r.operation));
                 if !op_ok {
                     tracing::warn!(
                         policy_scope,
@@ -561,6 +622,48 @@ impl ClusterDispatch {
     }
 }
 
+/// (S4.18 T2-1d-3b) The `POST N/backups` 202 with its `Location`, the opened checkpoint's URL under the request's own
+/// path; every other answer as it is. A 202 naming no `CheckpointId` committed something the caller cannot find:
+/// outcome unknown, reconciled by the key fingerprint (SEAM-20 INV-ERR-13), never a 202 without its `Location`.
+fn located(
+    input: &RouteInput<'_>,
+    outer: &DispatchRequest,
+    routed: Routed,
+) -> Result<Routed, Refused> {
+    #[derive(serde::Deserialize)]
+    struct Opened {
+        checkpoint_id: String,
+    }
+    match routed {
+        Routed::Ok(202, body, _) if input.row.operation.0 == dispatch::OPERATION_BACKUPS_CREATE => {
+            let ck = serde_json::from_slice::<Opened>(&body)
+                .ok()
+                .and_then(|o| nv_stx_types::id::CheckpointId::parse_text(&o.checkpoint_id).ok());
+            match ck {
+                Some(ck) => Ok(Routed::Located(
+                    202,
+                    body,
+                    format!("{}/{}", input.path.trim_end_matches('/'), ck.to_text()),
+                )),
+                None => {
+                    tracing::error!(
+                        "cluster dispatch: a backup 202 naming no checkpoint; answered outcome unknown"
+                    );
+                    match outer
+                        .idempotency
+                        .as_ref()
+                        .and_then(IdempotencyBinding::fingerprint)
+                    {
+                        Some(fp) => Err(Refused::Unknown(fp)),
+                        None => Err(Refused::Code(err::ERR_INTERNAL)),
+                    }
+                }
+            }
+        }
+        other => Ok(other),
+    }
+}
+
 impl Refused {
     /// The reconcile reference of an unknown outcome.
     pub(crate) fn reconcile(fingerprint: &[u8; 8]) -> ProblemReconcile {
@@ -607,6 +710,9 @@ pub(crate) enum Acting {
     /// (S4.2-B) The path's tenant, for a system principal on [`system::is_system_tenant_row`] only, after storage's
     /// System `ALLOW` ([`ClusterDispatch::run_system_on_tenant`]).
     SystemOnTenantRow,
+    /// (S5.8 slice 2) The cluster's `[System(cluster)]` target, for a system principal on a System write row
+    /// ([`system::is_system_write_row`]) only, after [`system::system_call`]'s checks ([`ClusterDispatch::run_system`]).
+    SystemRow,
     /// (S4.2-C) The cluster's System scope, for a system principal on [`system::is_system_grant_row`] only.
     SystemGrant,
 }
@@ -650,9 +756,12 @@ pub(crate) fn outer_request_acting(
     // (R19 as amended) on the declare row "r0" names no record yet; every other row's revisions start at 1 (M9-2b, R28:
     // a drain or remove needs an existing record, so its "r0" is 412 with nothing sent)
     let declare = row.operation.0 == MEMBERSHIP_DECLARE;
+    // (S5.8 slice 2, nv-stx3's ruling) an ingress group's PUT: "0" (or the ETag form "r0") creates only, "r<n>" replaces
+    // record revision n; CP-019 maps 0 to "expected absent"
+    let create_only = acting == Acting::SystemRow && system::is_system_write_row(row);
     let if_match = if_match_text
         .map(|t| {
-            if declare && t == "\"r0\"" {
+            if (declare && t == "\"r0\"") || (create_only && matches!(t, "\"0\"" | "\"r0\"")) {
                 Some(0)
             } else {
                 revision_of(t)
@@ -684,7 +793,19 @@ pub(crate) fn outer_request_acting(
         let (chain, body) = membership_target(session, &cluster, input)?;
         (chain, Vec::new(), ActorScope::System, body)
     } else if acting == Acting::SystemOnTenantRow {
-        let chain = system_tenant_target(session, input)?;
+        // (S3.6 slice 3) a user row's `{user_id}` rides as field 6, never in the chain
+        let (chain, path_params) = system_tenant_target(session, input)?;
+        (chain, path_params, ActorScope::System, input.body.to_vec())
+    } else if acting == Acting::SystemRow {
+        // SEAM-17 INV-MGT-08: (S5.8 slice 2) the session's own cluster, never a path, header or body field; the caller
+        // checked the principal is system-home and fills the path parameters ([`system::system_call`])
+        if session.principal_home != PrincipalHome::System {
+            return Err(Refused::Code(auz::AUZ_DENIED));
+        }
+        let chain = vec![ScopeRef {
+            kind: ScopeKind::System as i32,
+            id: cluster.as_bytes().to_vec(),
+        }];
         (chain, Vec::new(), ActorScope::System, input.body.to_vec())
     } else if acting == Acting::SystemGrant {
         let chain = system_grant_target(session, &cluster, input)?;
@@ -761,6 +882,8 @@ pub(crate) fn outer_request_acting(
         deadline_unix_ms: DEADLINE_NO_WALL_CLOCK,
         development_epoch,
         principal_state_generation: session.principal_state_generation.get(),
+        // S4.14: the KMS hop rides only on the key routes' own handler (keys_dispatch), never on a generic dispatch
+        kms_admin: None,
         // S5.8 slice 1: no tenant, namespace or membership row takes a query (only a System row fills one, in
         // [`system`])
         query: Vec::new(),
@@ -845,32 +968,97 @@ fn membership_target(
 }
 
 /// (S4.2-B) The tenant limits change's chain for a system principal: `[the path's tenant]`, only on
-/// [`system::is_system_tenant_row`] and only for a system-home session (module docs).
+/// [`system::is_system_tenant_row`] and only for a system-home session (module docs). (S3.6 slice 3) A user row's
+/// `{user_id}` is no scope: it is returned as path parameter [`system::PARAM_USER_ID`] in its canonical
+/// `PrincipalId` text (field 6), and every other row carries none.
 ///
 /// # Errors
-/// `AUZ_DENIED` for any other row or principal and for an unparseable or missing tenant (the same answer).
+/// `AUZ_DENIED` for any other row or principal and for an unparseable or missing tenant or user (the same answer).
 fn system_tenant_target(
     session: &VerifiedClusterSession,
     input: &RouteInput<'_>,
-) -> Result<Vec<ScopeRef>, Refused> {
+) -> Result<(Vec<ScopeRef>, Vec<dispatch::PathParam>), Refused> {
     // SEAM-03 INV-MD-02: the path's tenant, only after storage's System ALLOW for this row; an unparseable or missing
     // tenant is the same AUZ_DENIED. CP-019 decides again in the write's own transaction
     if session.principal_home != PrincipalHome::System || !system::is_system_tenant_row(input.row) {
         tracing::info!(
-            "cluster dispatch: not a system principal on the tenant limits change; refused"
+            "cluster dispatch: not a system principal on a system principal's tenant row; refused"
         );
         return Err(Refused::Code(auz::AUZ_DENIED));
     }
-    let [("tenant_id", t)] = input.params else {
-        return Err(Refused::Code(auz::AUZ_DENIED));
+    let (t, user) = match input.params {
+        [("tenant_id", t)] => (*t, None),
+        // SEAM-14 INV-AUZ-15: (S3.6 slice 3) the user is a sub-resource of the tenant, never a scope of the chain
+        [("tenant_id", t), (system::PARAM_USER_ID, u)] => (*t, Some(*u)),
+        _ => return Err(Refused::Code(auz::AUZ_DENIED)),
     };
     let t =
         nv_stx_types::id::TenantId::parse_text(t).map_err(|_| Refused::Code(auz::AUZ_DENIED))?;
-    Ok(vec![ScopeRef {
-        kind: ScopeKind::Tenant as i32,
-        id: t.as_bytes().to_vec(),
-    }])
+    let path_params = match user {
+        None => Vec::new(),
+        // the canonical text of a PrincipalId, re-parsed by the handler; a text that is none is the same AUZ_DENIED
+        Some(u) => vec![dispatch::PathParam {
+            name: system::PARAM_USER_ID.to_owned(),
+            value: PrincipalId::parse_text(u)
+                .map_err(|_| Refused::Code(auz::AUZ_DENIED))?
+                .to_text(),
+        }],
+    };
+    Ok((
+        vec![ScopeRef {
+            kind: ScopeKind::Tenant as i32,
+            id: t.as_bytes().to_vec(),
+        }],
+        path_params,
+    ))
 }
+
+/// (S3.6 task 1; SEAM-14 owner nv-stx7's condition 1) The tenant reads whose resource another tenant's caller or a
+/// system principal must see as absent (the concealed not-found an unknown installation gets), never as forbidden.
+/// (S4.19 task 1, nv-stx7's conditions 1 and 5) The tenant get joins them for another tenant's caller only: a system
+/// principal never reaches [`tenant_target`] on it ([`TENANT_READS`]). (S4.19 task 1 slice 3) So do the tenant user
+/// get and list: their tenant is in the path, so another tenant's caller sees what a missing tenant gets on both.
+/// (Slice 4) So does the tenant namespace list (SEAM-14 owner nv-stx7's condition 1: B on A's path is a missing tenant).
+const CONCEALED_TENANT_READS: [&str; 6] = [
+    "tenants.plugin_installations.get",
+    "tenants.plugin_installations.list",
+    "tenants.get",
+    "tenants.users.get",
+    "tenants.users.list",
+    "tenants.namespaces.list",
+];
+
+/// (S4.19 task 1; SEAM-14 owner nv-stx7's condition 5) The tenant reads `GET /v1/tenants/{tenant_id}` and
+/// `GET /v1/tenants`. A system principal on either is authorized by storage's System evaluate for the row's action
+/// first ([`system`]): an `ALLOW` (the §3.22 super administrator, once SEAM-14 grants it) is `ERR_FEATURE_PLANNED`, since
+/// the system-scope tenant scan does not exist; anything else is the system deny `AUZ_DENIED`. Never the concealed
+/// not-found: a super administrator is never told a real tenant is missing. A tenant principal's get targets its own
+/// home tenant only (another's, an unknown and a malformed ID are the concealed not-found); its list is `[its home
+/// tenant]`, the one tenant it is admitted to. (S4.19 task 1 slice 2, nv-stx7's condition 5 one level down) The
+/// namespace bucket reads `GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}` and
+/// `GET /v1/namespaces/{namespace_id}/buckets` take the same system path (the system-scope bucket scan does not exist
+/// either); a tenant principal's target is `[its home tenant, namespace]` (and the bucket), and a namespace of another
+/// tenant, an unknown one and a malformed ID are the concealed not-found (storage's kernel grant refuses the first two).
+/// (S4.19 task 1 slice 3) The tenant user reads `GET /v1/tenants/{tenant_id}/users/{user_id}` and
+/// `GET /v1/tenants/{tenant_id}/users` take the same system path (no system-scope user scan exists); a tenant
+/// principal's target is `[its home tenant]`, and another tenant's, an unknown or a malformed tenant ID and a malformed
+/// principal ID are the concealed not-found. (S4.19 task 1 slice 4) The namespace reads
+/// `GET /v1/tenants/{tenant_id}/namespaces` and `GET /v1/namespaces/{namespace_id}` take the same system path (no
+/// system-scope namespace scan exists); a tenant principal's list targets `[its home tenant]` (another tenant's, an
+/// unknown or a malformed tenant ID are the concealed not-found) and its get `[its home tenant, namespace]` (a
+/// namespace of another tenant and an unknown one are refused by storage exactly as a missing one, a malformed ID here).
+/// (S4.19 T1 slices 5 and 6, SEAM-14 §3.22) An allowed system principal's tenant get and list and namespace list and
+/// get are served, audited, by [`ClusterDispatch::system_tenants_read`]; the other rows here keep the planned answer.
+pub(crate) const TENANT_READS: [&str; 8] = [
+    "tenants.get",
+    "tenants.list",
+    "namespaces.buckets.get",
+    "namespaces.buckets.list",
+    "tenants.users.get",
+    "tenants.users.list",
+    "tenants.namespaces.list",
+    "namespaces.get",
+];
 
 /// (S4.2-C) The System grant's chain: `[System(the session's cluster)]`, only on [`system::is_system_grant_row`], only
 /// for a system-home session, and only with no path parameter.
@@ -902,30 +1090,41 @@ fn system_grant_target(
 /// path parameters outside the chain (S4.18 B3a: the verify row's `policy_id`, field 6).
 ///
 /// # Errors
-/// `AUZ_DENIED` for a system principal (it has no tenant to act in) and for a foreign tenant; the concealed not-found for
-/// a namespace or policy ID that does not parse; `ERR_FEATURE_PLANNED` for any other target.
+/// `AUZ_DENIED` for a system principal (it has no tenant to act in) and for a foreign tenant (the concealed not-found on
+/// a create row and on [`CONCEALED_TENANT_READS`]); the concealed not-found for a namespace, policy or installation ID
+/// that does not parse; `ERR_FEATURE_PLANNED` for any other target.
 fn tenant_target(
     session: &VerifiedClusterSession,
     input: &RouteInput<'_>,
 ) -> Result<(Vec<ScopeRef>, Vec<dispatch::PathParam>), Refused> {
     // the target chain: a system principal has no tenant to act in (never inferred from the target)
+    // (S2.7 task 3; SEAM-14 owner nv-stx7's ruling) a create route's resource is the tenant's: a system principal or
+    // another tenant's sees it as absent, never as a forbidden one; (S3.6 task 1, nv-stx7's condition 1) so do the
+    // tenant installation reads, the very answer an unknown installation gets
+    let conceals = input.row.revision == RevisionRule::Create
+        || CONCEALED_TENANT_READS.contains(&input.row.operation.0);
+    let refusal = if conceals {
+        err::ERR_CONCEALED_NOT_FOUND
+    } else {
+        auz::AUZ_DENIED
+    };
     let PrincipalHome::Tenant(tenant) = session.principal_home else {
         tracing::info!("cluster dispatch: a system principal on a tenant route; refused");
-        // (S2.7 task 3; SEAM-14 owner nv-stx7's ruling) a create route's resource is the tenant's: a system principal
-        // sees it as absent, never as a forbidden one; (slice 3) so is a bucket's resource, a binding's enable and
-        // disable included
-        // (S2.7 task 3 lend) and so is a tenant installation's enable and disable
+        // (S4.19 task 1, nv-stx7's condition 5) the tenant reads' system deny is never the concealed not-found
+        if TENANT_READS.contains(&input.row.operation.0) {
+            return Err(Refused::Code(auz::AUZ_DENIED));
+        }
+        // (slice 3, main) a bucket's resource is concealed too, a binding's enable and disable included; (S2.7 task 3
+        // lend) and so is a tenant installation's enable and disable
         let resource_route = input
             .params
             .iter()
             .any(|(n, _)| *n == "bucket_id" || *n == INSTALLATION_ID);
-        return Err(Refused::Code(
-            if input.row.revision == RevisionRule::Create || resource_route {
-                err::ERR_CONCEALED_NOT_FOUND
-            } else {
-                auz::AUZ_DENIED
-            },
-        ));
+        return Err(Refused::Code(if conceals || resource_route {
+            err::ERR_CONCEALED_NOT_FOUND
+        } else {
+            refusal
+        }));
     };
     // the chain is the namespace's; (S4.18 B3a, B5) the verify and get rows' `{policy_id}` rides as field 6: a text that is no
     // BackupPolicyId is the concealed not-found here, and a policy of another namespace is the handler's
@@ -959,19 +1158,21 @@ fn tenant_target(
     // 6 too, never in the target chain, which is the authorization resource chain (SEAM-14 INV-AUZ-15) and ends at the
     // bucket
     let (target_chain, rest) = match input.params {
+        // (S4.19 task 1) the tenant list: [the caller's home tenant], from the session, never from the request
+        [] if input.row.operation.0 == "tenants.list" => (
+            vec![ScopeRef {
+                kind: ScopeKind::Tenant as i32,
+                id: tenant.as_bytes().to_vec(),
+            }],
+            None,
+        ),
         // (S2.7 task 3 slice 1) a tenant route: [tenant], only the caller's own home tenant; any other tenant ID,
         // malformed or not, is never a hint that it exists: a create route answers the concealed not-found, and (WP-D3-19
         // task 2, SEAM-03 INV-MD-02) the limits and usage rows the same AUZ_DENIED as a system principal gets
         [("tenant_id", t)] => {
             if TenantId::parse_text(t).ok() != Some(tenant) {
                 tracing::info!("cluster dispatch: a tenant route for another tenant; refused");
-                return Err(Refused::Code(
-                    if input.row.revision == RevisionRule::Create {
-                        err::ERR_CONCEALED_NOT_FOUND
-                    } else {
-                        auz::AUZ_DENIED
-                    },
-                ));
+                return Err(Refused::Code(refusal));
             }
             (
                 vec![ScopeRef {
@@ -981,25 +1182,68 @@ fn tenant_target(
                 None,
             )
         }
-        // (S2.7 task 3 lend) a tenant installation's enable and disable: the chain [tenant], only the caller's own home
-        // tenant, and the installation as path parameter installation_id in its canonical text, looked up only under
-        // that tenant (CP-019); another tenant's ID and a malformed installation ID are the concealed not-found before
-        // anything is sent
-        [("tenant_id", t), (INSTALLATION_ID, i)] => {
-            if TenantId::parse_text(t).ok() != Some(tenant) {
+        // SEAM-14 INV-AUZ-17: (S4.19 T3 user grant, nv-stx7's ruling 2) a tenant user row acts on the session's own home
+        // tenant only; another tenant's or an unparseable tenant, and an unparseable user, are the one concealed
+        // not-found CP-019 answers for an unknown or inactive user (never a hint of which tenants or users exist); the
+        // user rides as field 6, in its canonical text
+        [("tenant_id", t), ("user_id", u)]
+            if input.row.operation.0.starts_with("tenants.users.limits.") =>
+        {
+            if nv_stx_types::id::TenantId::parse_text(t).ok() != Some(tenant) {
                 tracing::info!(
-                    "cluster dispatch: an installation route for another tenant; refused"
+                    "cluster dispatch: a tenant user route for another tenant; concealed"
                 );
                 return Err(Refused::Code(err::ERR_CONCEALED_NOT_FOUND));
             }
-            let i = InstallationId::parse_text(i)
+            let u = nv_stx_types::id::PrincipalId::parse_text(u)
                 .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
             (
                 vec![ScopeRef {
                     kind: ScopeKind::Tenant as i32,
                     id: tenant.as_bytes().to_vec(),
                 }],
-                Some((INSTALLATION_ID, i.to_text())),
+                Some(("user_id", u.to_text())),
+            )
+        }
+        // (S3.6 task 1) one tenant installation: [tenant] as above, its `{installation_id}` riding as field 6; another
+        // tenant and an ID that is not a canonical InstallationId are the concealed not-found, like an unknown one.
+        // (S2.7 task 3 lend) The installation's enable and disable take this arm too, looked up only under that tenant
+        // (CP-019): another tenant's ID is the concealed not-found on them as well (never AUZ_DENIED), before anything
+        // is sent
+        [("tenant_id", t), (INSTALLATION_ID, i)] => {
+            if TenantId::parse_text(t).ok() != Some(tenant) {
+                tracing::info!("cluster dispatch: a tenant route for another tenant; refused");
+                return Err(Refused::Code(err::ERR_CONCEALED_NOT_FOUND));
+            }
+            let install = InstallationId::parse_text(i)
+                .ok()
+                .filter(|x| x.to_text() == *i)
+                .ok_or(Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+            (
+                vec![ScopeRef {
+                    kind: ScopeKind::Tenant as i32,
+                    id: tenant.as_bytes().to_vec(),
+                }],
+                Some((INSTALLATION_ID, install.to_text())),
+            )
+        }
+        // (S4.19 task 1 slice 3) one tenant user: [tenant] as above, its `{user_id}` (a PrincipalId) riding as field 6; another
+        // tenant and an ID that is not a canonical PrincipalId are the concealed not-found, like an unknown user
+        [("tenant_id", t), ("user_id", p)] => {
+            if TenantId::parse_text(t).ok() != Some(tenant) {
+                tracing::info!("cluster dispatch: a tenant route for another tenant; refused");
+                return Err(Refused::Code(refusal));
+            }
+            let user = nv_stx_types::id::PrincipalId::parse_text(p)
+                .ok()
+                .filter(|x| x.to_text() == *p)
+                .ok_or(Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+            (
+                vec![ScopeRef {
+                    kind: ScopeKind::Tenant as i32,
+                    id: tenant.as_bytes().to_vec(),
+                }],
+                Some(("user_id", user.to_text())),
             )
         }
         [("namespace_id", ns)] => (namespace_chain(ns)?, None),
@@ -1008,6 +1252,29 @@ fn tenant_target(
             let p = nv_stx_types::id::BackupPolicyId::parse_text(p)
                 .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
             (chain, Some(("policy_id", p.to_text())))
+        }
+        // (S4.18 T2-1d-3b) the backup GET's `{checkpoint_id}` rides as field 6 the same way: a text that is no
+        // CheckpointId is the concealed not-found, a checkpoint of another namespace is the handler's
+        [("namespace_id", ns), ("checkpoint_id", c)] => {
+            let chain = namespace_chain(ns)?;
+            let c = nv_stx_types::id::CheckpointId::parse_text(c)
+                .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+            (chain, Some(("checkpoint_id", c.to_text())))
+        }
+        // (q143 PR 3) the bucket-integrity rows keep the chain [tenant, namespace] and ride `{bucket_id}` as field 6 (their
+        // handler reads the bucket from field 6, not from a bucket scope): a text that is no BucketId is the concealed
+        // not-found here, and a bucket of another namespace is CP-019's (concealed in its read). Placed before the
+        // generic bucket route below, which it shares its path parameters with, and told apart by the row's template
+        [("namespace_id", ns), ("bucket_id", b)]
+            if input
+                .row
+                .path_template
+                .ends_with("/buckets/{bucket_id}/integrity") =>
+        {
+            let chain = namespace_chain(ns)?;
+            let b = nv_stx_types::id::BucketId::parse_text(b)
+                .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+            (chain, Some(("bucket_id", b.to_text())))
         }
         [("namespace_id", ns), ("bucket_id", bk)] => (bucket_chain(ns, bk)?, None),
         // (S2.7 task 3 slice 3) a plugin binding's route: the chain [tenant, namespace, bucket], and the binding as

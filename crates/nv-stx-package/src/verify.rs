@@ -1034,6 +1034,9 @@ pub struct Precheck {
     pub mode: AdmissionMode,
     pub signature_status: SignatureStatus,
     pub provenance_status: ProvenanceStatus,
+    /// Step 10's admitted signers, as [`Verified::signers`] (empty when no signature was required). S5.3 T2: the
+    /// offline `nv-stxctl package verify` names the publisher key that verified.
+    pub signers: Vec<VerifiedSigner>,
     pub trust_generation: u64,
     /// Each step 2-14 in order with its outcome.
     pub steps: Vec<(u8, StepResult)>,
@@ -1103,6 +1106,7 @@ pub fn verify_target_independent<R: Read>(
         mode: v.mode,
         signature_status: v.signature_status,
         provenance_status: v.provenance_status,
+        signers: v.signers,
         trust_generation: v.trust_generation,
         steps,
     })
@@ -2416,14 +2420,36 @@ mod step7_vendor_pins {
         for n in ["libzstd.so.1", "libdoca_common.so.20", "libdoca_common.so"] {
             assert_eq!(super::vendor_pinned(n.as_bytes()), None, "{n}");
         }
-        // the owner ruling of 12 Nov 2026: no form of libnuma, libnl-3 or libnl-route-3 is pinned
+        // the owner ruling of 12 Nov 2026: no form of libnuma, libnl-3 or libnl-route-3 is pinned; liburing likewise
+        // (XO ruling of 20 Nov 2026 (i): a generic host may link it)
         for n in VENDOR_PINNED_NAMES {
             assert!(
-                !(n.starts_with("libnuma") || n.starts_with("libnl-")),
+                !(n.starts_with("libnuma") || n.starts_with("libnl-") || n.starts_with("liburing")),
                 "{n} is pinned"
             );
         }
-        assert_eq!(VENDOR_PINNED_NAMES.len(), 52);
+        // 52, plus 39 forms of the 14 NIXL 1.5.2 pins (S0.9 task 4, XO ruling of 20 Nov 2026 (d): every installed
+        // NIXL shared object; a soname equal to its file name counts once), less liburing's 3 forms ((i))
+        assert_eq!(VENDOR_PINNED_NAMES.len(), 88);
+    }
+
+    /// XO ruling of 20 Nov 2026 (i). ALLOW: a generic-host artifact whose ELF NEEDs liburing (a general Linux library
+    /// NIXL also ships) is not refused for it. DENY: the NIXL-only names stay pinned, so an artifact NEEDing one is.
+    #[test]
+    fn step7_liburing_is_generic_and_the_nixl_only_names_stay_pinned() {
+        for n in ["liburing", "liburing.so.2", "liburing.so.2.14"] {
+            assert_eq!(super::vendor_pinned(n.as_bytes()), None, "{n}");
+        }
+        for n in [
+            "libnixl.so",
+            "libplugin_UCX.so",
+            "libserdes.so",
+            "libstream.so",
+            "libcore.so.1.3",
+            "libpull.so.1.3",
+        ] {
+            assert_eq!(super::vendor_pinned(n.as_bytes()), Some(n), "{n}");
+        }
     }
 
     /// The rule covers exactly the core kinds on a generic-host target.

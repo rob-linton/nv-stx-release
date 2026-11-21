@@ -39,6 +39,8 @@ pub(crate) mod idempotency;
 pub(crate) mod identity;
 // S4.2 g: a bucket's typed indexes through the CP-019 broker (the search's client)
 pub(crate) mod indexes;
+// S4.14: GET N/keys: storage's internal.auz.evaluate with kms_op first, then CP-023 with the KMS hop
+pub(crate) mod keys_dispatch;
 // S4.2 (XO ruling A, 17 November 2026): the CP-019 broker rows of agent.mgmt.cluster, ProductDispatch(Metadata)
 pub(crate) mod broker_dispatch;
 // S4.21: GET N/observability/racks/snapshot: storage's internal.auz.evaluate first, then CP-020's mgmt session
@@ -48,6 +50,8 @@ pub(crate) mod racks_stream;
 pub(crate) mod racks_ticket;
 // S4.2 C2: a bucket's version counts through the CP-019 broker (the search's client)
 pub(crate) mod version_counts;
+// S2.13 PR-4: dev.bundles.capture, the card's typed repro-bundle contribution (a read)
+pub(crate) mod dev_bundles;
 // WP-D0-07 S1.7 PR-2: POST /v1/system/plugin-installations, SEAM-19 §3.17 steps 1-4 through the helper
 pub(crate) mod dev_dumps;
 pub(crate) mod installations;
@@ -63,6 +67,8 @@ pub(crate) mod kms_unseal;
 pub(crate) mod launch_copy;
 // XO MAJOR 18 Nov 2026: the agent.mgmt leaf re-minted in-process when it no longer fits the clock
 pub(crate) mod leaf_renew;
+// R40 (SEAM-17, 18 Nov 2026): readiness `management.clock`, the agent's own observations of its wall clock
+pub(crate) mod clock_watch;
 pub(crate) mod listener;
 pub(crate) mod local;
 // S4.22 (the XO's option (b)): the lb card launches nv-stx-lb, an activated role, bound to its RoleActivation records
@@ -99,6 +105,8 @@ pub(crate) mod realm_confirm;
 pub(crate) mod search;
 pub(crate) mod session;
 pub(crate) mod session_audit;
+// S4.19 T1 slice 5: the J1 records of a system-role caller's tenant reads (auz.system_read.allowed / .denied)
+pub(crate) mod system_read_audit;
 pub(crate) mod trust_record;
 pub(crate) mod unit_requests;
 // WP-D0-10 task 2: the J1 audit records of the core-upgrade plan and start (dep.upgrade.planned, dep.upgrade.started)

@@ -6,12 +6,17 @@
 //! reports the §3.15.3 state (reporting mode, WP-D0-13 tasks 5/5a); its sampler, which produces a `QualifiedNow`, and
 //! the `TrustedTime` trait land with WP-M0-18's evaluator work. [`nts`] is the sans-I/O NTS client (RFC 8915) whose
 //! samples the sampler will consume; it is qualified by CT-LK-45 and not yet admitted by the evaluator.
+//! [`test_clock`] is the scripted producer of the `development_test_clock` kind (§3.15.6).
 
 mod evaluator;
 pub mod nts;
 // §3.15.4 step 6, the peer check (TrustedTime T2)
 pub mod peers;
+// the product TimePolicy bar (`PATCH S/time-policy`): NTS only, at least two independent operators
+pub mod policy_bar;
 pub mod qualify;
+// the development test clock's scripted producer
+pub mod test_clock;
 
 use core::num::NonZeroU64;
 

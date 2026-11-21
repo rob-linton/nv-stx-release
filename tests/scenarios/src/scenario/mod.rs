@@ -76,6 +76,21 @@
 //! `json` (JSON Pointer -> the expected value, a string compared with a string there, or with the JSON text of a number
 //! or boolean). A negative `mgmt` step's `guard` is the problem's `code`, and it names no `expect.code` and no `save`.
 //!
+//! A `mgmt` step's `precondition`, optional and additive (S3.3): what the bed must show before the scenario can say
+//! anything about the product, judged only once the step's `expect` held:
+//!
+//! ```toml
+//! precondition = { json   = { "/effective_state" = "active" },        # 1 or more, the `expect.json` rules
+//!                  reason = "binding not active",                     # why a mismatch is a setup problem
+//!                  absent = "effective_state absent: an older server" }   # optional; default `reason`
+//! ```
+//!
+//! `precondition` is for positive `mgmt` steps only (refused on every other op and on a negative step). `json` names
+//! at least one JSON Pointer -> the required value (placeholders allowed), matched as `expect.json` is. `reason` and
+//! `absent` are 1-[`MAX_REASON_BYTES`] printable ASCII bytes, taken as written (no placeholders). A value that is not
+//! the required one ends the run as `HarnessFailure` with `reason`; a pointer that is absent (or not a string, number or
+//! boolean) ends it with `absent`, else `reason`. An absent pointer never counts as the required value. See [`run`].
+//!
 //! Writer-lock and wait steps, optional and additive (S5.12; SEAM-06 §3.7, the S3 extension operations 58-62):
 //!
 //! ```toml
@@ -104,6 +119,68 @@
 //! step names `ms` and may name its `actor` (whose pause it is), and nothing else; it is neither an assertion nor a
 //! request, and needs no `actor` when `[[actor]]` is declared. A negative `put` wrote nothing, so `same-as-put` never
 //! names one.
+//!
+//! Multipart steps, optional and additive (S5.12 slice 2; SEAM-07 §3.15):
+//!
+//! ```toml
+//! [[step]]
+//! op         = "mpu-create"                # POST /{bucket}/{key}?uploads
+//! key        = "k"
+//! lock_token = "{a_token}"                 # optional, as on a put
+//! save       = { a_upload = "UploadId" }   # <InitiateMultipartUploadResult> element names
+//!
+//! [[step]]
+//! op          = "mpu-part"                 # PUT /{bucket}/{key}?partNumber=<n>&uploadId=<id>
+//! key         = "k"
+//! upload_id   = "{a_upload}"
+//! part_number = 1                          # 1..=10000
+//! size        = 12288                      # the part's seeded bytes (seed, actor, key, part number)
+//! save        = { a_etag1 = "ETag" }       # the answer's ETag header, the only thing an mpu-part saves
+//!
+//! [[step]]
+//! op        = "mpu-complete"               # POST /{bucket}/{key}?uploadId=<id>, body <CompleteMultipartUpload>
+//! key       = "k"
+//! upload_id = "{a_upload}"
+//! parts     = ["{a_etag1}"]                # parts 1..=n in this order, each its ETag
+//!
+//! [[step]]
+//! op        = "mpu-abort"                  # DELETE /{bucket}/{key}?uploadId=<id>; status defaults to 204
+//! key       = "k"
+//! upload_id = "{a_upload}"
+//! ```
+//!
+//! Every `mpu-*` step names `key` and may name `lock_token` (sent as on a put, signed); its status defaults to 200
+//! (`mpu-abort` 204). `upload_id` is required on `mpu-part`, `mpu-complete` and `mpu-abort` and refused elsewhere;
+//! `part_number` and `size` on `mpu-part` only (`size` also on `put`); `parts` on `mpu-complete` only. `upload_id` and
+//! each `parts` entry are 1-1,024 printable ASCII bytes with placeholders, checked again once filled. `save` on
+//! `mpu-create` reads an `<InitiateMultipartUploadResult>` element and on `mpu-part` only the `ETag` header, from a
+//! 2xx answer (a negative step saves nothing). A part's bytes are a function of seed, actor, key and part number
+//! ([`part_index_for`]), never a whole PUT's. A positive `mpu-complete` publishes other bytes, so `same-as-put` never
+//! names a put that a positive `mpu-complete` of the key by the same actor follows.
+//!
+//! `unsigned_headers = ["x-nv-stx-lock-token"]`, optional on every S3 step and refused on the others: the named headers,
+//! which must be `x-nv-stx-*` headers the step itself sends ([`UNSIGNED_PREFIX`]; any other name is refused, so no
+//! step can leave `host`, an `x-amz-*` header or any other signing input unsigned), are sent with their values but left
+//! out of SigV4's `SignedHeaders`: an INV-S3-25 refusal test (SEAM-07: an unsigned `x-nv-stx-*` header refuses the
+//! request before any lookup).
+//!
+//! User metadata on a `put`, optional and additive (S3.3; a file without it parses and runs as before):
+//!
+//! ```toml
+//! [[step]]
+//! op   = "put"
+//! key  = "k"
+//! size = 1024
+//! meta = { dataset-id = "ds-7", classification = "internal", record-count = "42" }
+//! ```
+//!
+//! `meta` is for `put` steps only (a negative `put` included) and is refused on every other op. A key is 1-64 of
+//! `[a-z0-9-]` ([`valid_meta_key`]; lower case, as S3 stores user-metadata names); a value is a TOML string of 1 to
+//! [`MAX_META_VALUE_BYTES`] printable ASCII bytes, with placeholders (the `mgmt` rules); the keys and values together
+//! are at most [`MAX_META_TOTAL_BYTES`] bytes (S3's 2 KiB user-metadata limit). The limits are checked as written and
+//! again once the placeholders are filled. Each entry is sent as the header `x-amz-meta-<key>` ([`meta_header`]), in
+//! SigV4's `SignedHeaders`; the PUT's bytes are unchanged (still a function of seed, actor and key). `steps.json.raw`
+//! records the key names only (its `meta`), never a value: another scenario's values may be sensitive.
 //!
 //! `expect.retry_after = true | false`, optional on every S3 step (`lock` and `put` included) and refused on `mgmt`:
 //! the answer must carry a `Retry-After` header (`true`) or none (`false`). It tells two refusals with the same status
@@ -162,9 +239,32 @@
 //! ([`transition`]): on before off, off before on, up before down, down before up, running before stop, stopped before
 //! start. The driver runs the controller as described in [`run`]'s module docs.
 //!
-//! A scenario with no S3 step (no `put`, `get`, `head`, `list`, `delete` or `lock`: [`Scenario::has_s3_step`]) may
-//! run with no S3 binding at all (WP-D4-02 task 3, the fsp01 tier-B dry run over a card that serves no S3); it then
-//! probes its management endpoints instead:
+//! A request in flight across a fault, optional and additive (S5.10, CT-TR-12's storage half; a fault step without
+//! it parses and runs as before):
+//!
+//! ```toml
+//! [[step]]
+//! id                = "stop-mid-put"
+//! op                = "fault"
+//! controller        = "os-service"
+//! target            = "nv-stx-storage.service"
+//! action            = "stop"
+//! positive_precheck = { step = "get-control", state = "running" }
+//! inflight          = { op = "put", key = "k", size = 268435456, fire_after_bytes = 33554432 }
+//! ```
+//!
+//! `inflight` is for `fault` steps only. `op` is `put` or `get`; `key` is a valid S3 key ([`valid_key`]); a `put`
+//! names its `size` (2..=[`MAX_PUT_BYTES`]) and a `get` names none: its key must be one an earlier positive `put` step
+//! put, whose size and bytes it is checked against. `fire_after_bytes` is 1 to the size less one: the request is still
+//! inside its body when the fault fires. It runs as the single implicit actor, so it is refused with `[[actor]]`
+//! declared. A scenario with an `inflight` has an S3 step ([`Scenario::has_s3_step`]). The in-flight request's
+//! outcome is its own positive assertion `<step id>-inflight`, which passes only when the request did NOT succeed: a
+//! `put` with no 2xx answer, a `get` that is not a `200` with the whole, byte-identical body; a transport error or a
+//! non-2xx answer is the pass. Its run rules are [`run`]'s module docs.
+//!
+//! A scenario with no S3 step (no `put`, `get`, `head`, `list`, `delete`, `lock` or `mpu-*`:
+//! [`Scenario::has_s3_step`]) may run with no S3 binding at all (WP-D4-02 task 3, the fsp01 tier-B dry run over a card
+//! that serves no S3); it then probes its management endpoints instead:
 //!
 //! ```toml
 //! [health]
@@ -271,6 +371,18 @@ pub enum Op {
     Wait,
     Fault,
     Ctl,
+    /// CreateMultipartUpload (`POST /{bucket}/{key}?uploads`).
+    #[serde(rename = "mpu-create")]
+    MpuCreate,
+    /// UploadPart (`PUT /{bucket}/{key}?partNumber=<n>&uploadId=<id>`).
+    #[serde(rename = "mpu-part")]
+    MpuPart,
+    /// CompleteMultipartUpload (`POST /{bucket}/{key}?uploadId=<id>`).
+    #[serde(rename = "mpu-complete")]
+    MpuComplete,
+    /// AbortMultipartUpload (`DELETE /{bucket}/{key}?uploadId=<id>`).
+    #[serde(rename = "mpu-abort")]
+    MpuAbort,
 }
 
 impl Op {
@@ -279,19 +391,35 @@ impl Op {
     /// `ctl` step is judged on its exit code ([`ctl::expected_exit`]), not a status (0).
     pub fn default_status(self) -> u16 {
         match self {
-            Op::Delete => 204,
-            Op::Put | Op::Get | Op::Head | Op::List | Op::Lock => 200,
+            Op::Delete | Op::MpuAbort => 204,
+            Op::Put
+            | Op::Get
+            | Op::Head
+            | Op::List
+            | Op::Lock
+            | Op::MpuCreate
+            | Op::MpuPart
+            | Op::MpuComplete => 200,
             Op::Mgmt | Op::Wait | Op::Fault | Op::Ctl => 0,
         }
     }
 
-    /// Whether the step is an S3 request (`put`, `get`, `head`, `list`, `delete` or `lock`) and so needs the S3
-    /// binding; `mgmt`, `ctl`, `fault` and `wait` do not.
+    /// Whether the step is an S3 request (`put`, `get`, `head`, `list`, `delete`, `lock` or an `mpu-*` step) and so
+    /// needs the S3 binding; `mgmt`, `ctl`, `fault` and `wait` do not.
     pub fn is_s3(self) -> bool {
         match self {
             Op::Put | Op::Get | Op::Head | Op::List | Op::Delete | Op::Lock => true,
+            Op::MpuCreate | Op::MpuPart | Op::MpuComplete | Op::MpuAbort => true,
             Op::Mgmt | Op::Wait | Op::Fault | Op::Ctl => false,
         }
+    }
+
+    /// Whether the step is one of the multipart steps (`mpu-create`, `mpu-part`, `mpu-complete`, `mpu-abort`).
+    pub fn is_mpu(self) -> bool {
+        matches!(
+            self,
+            Op::MpuCreate | Op::MpuPart | Op::MpuComplete | Op::MpuAbort
+        )
     }
 
     /// The lower-case name, as written in `scenario.toml`.
@@ -307,6 +435,10 @@ impl Op {
             Op::Wait => "wait",
             Op::Fault => "fault",
             Op::Ctl => "ctl",
+            Op::MpuCreate => "mpu-create",
+            Op::MpuPart => "mpu-part",
+            Op::MpuComplete => "mpu-complete",
+            Op::MpuAbort => "mpu-abort",
         }
     }
 }
@@ -401,6 +533,38 @@ pub struct PositivePrecheck {
     pub state: String,
 }
 
+/// A `fault` step's `inflight` (S5.10): one S3 request held in flight while the fault fires (module docs).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Inflight {
+    pub op: InflightOp,
+    /// The object key ([`valid_key`]); for `get`, a key an earlier positive `put` step put.
+    pub key: String,
+    /// `put` only, and required there: the body's size in bytes, 2..=[`MAX_PUT_BYTES`].
+    #[serde(default)]
+    pub size: Option<u64>,
+    /// The body bytes sent (`put`) or read (`get`) before the request pauses and the fault fires: 1 to the size less
+    /// one.
+    pub fire_after_bytes: u64,
+}
+
+/// An `inflight` request's operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InflightOp {
+    Put,
+    Get,
+}
+
+impl InflightOp {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            InflightOp::Put => "put",
+            InflightOp::Get => "get",
+        }
+    }
+}
+
 /// The seam codes, lower case (the registry `PLANS/architecture/seams/README.md`): a failpoint's first name segment
 /// is its owning seam's code (SEAM-17 §3.18.6).
 pub const SEAM_CODES: [&str; 26] = [
@@ -485,6 +649,57 @@ pub const LOCK_HEADERS: [(&str, &str); 3] = [
     ("reason", "x-nv-stx-lock-reason"),
 ];
 
+/// The prefix of the only header names a step may send outside SigV4's `SignedHeaders` (`unsigned_headers`).
+pub const UNSIGNED_PREFIX: &str = "x-nv-stx-";
+/// The highest S3 part number (SEAM-07 §3.15).
+pub const MAX_PART_NUMBER: u16 = 10_000;
+/// The longest upload ID or part ETag template, and filled value, a multipart step may send.
+pub const MAX_MPU_TEXT_BYTES: usize = 1024;
+
+/// The longest `meta` key (the part after `x-amz-meta-`).
+pub const MAX_META_KEY_BYTES: usize = 64;
+/// The longest `meta` value, as written and once filled.
+pub const MAX_META_VALUE_BYTES: usize = 256;
+/// The most bytes a put's `meta` keys and values may hold together (S3's 2 KiB user-metadata limit).
+pub const MAX_META_TOTAL_BYTES: usize = 2048;
+/// The longest `precondition.reason` or `precondition.absent`.
+pub const MAX_REASON_BYTES: usize = 256;
+
+/// A `meta` key: 1-[`MAX_META_KEY_BYTES`] of `[a-z0-9-]`.
+pub fn valid_meta_key(k: &str) -> bool {
+    !k.is_empty()
+        && k.len() <= MAX_META_KEY_BYTES
+        && k.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// The header a `meta` key is sent as: `x-amz-meta-<key>`.
+pub fn meta_header(key: &str) -> String {
+    format!("x-amz-meta-{key}")
+}
+
+/// Why a put's `meta` (written, or filled at run time) breaks the value or total limits, or `None`. The message names
+/// the key, never a value.
+pub fn meta_limit_refusal<'a>(
+    entries: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Option<String> {
+    let mut total = 0usize;
+    for (k, v) in entries {
+        if !valid_header_text(v) {
+            return Some(format!("meta.{k} is not 1 or more printable ASCII"));
+        }
+        if v.len() > MAX_META_VALUE_BYTES {
+            return Some(format!(
+                "meta.{k} is longer than {MAX_META_VALUE_BYTES} bytes"
+            ));
+        }
+        total += k.len() + v.len();
+    }
+    (total > MAX_META_TOTAL_BYTES).then(|| {
+        format!("meta's keys and values hold {total} bytes, more than {MAX_META_TOTAL_BYTES}")
+    })
+}
+
 /// A `mgmt` step's HTTP method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -554,9 +769,25 @@ pub struct Step {
     /// `lock` only, and required there: the writer-lock operation.
     #[serde(default)]
     pub lock: Option<LockAction>,
-    /// `lock` and `put` only: the signed `x-nv-stx-lock-token` header, with placeholders.
+    /// `lock`, `put` and `mpu-*` only: the signed `x-nv-stx-lock-token` header, with placeholders.
     #[serde(default)]
     pub lock_token: Option<String>,
+    /// `mpu-part`, `mpu-complete` and `mpu-abort` only, and required there: the upload's `uploadId`, with placeholders
+    /// (an earlier `mpu-create`'s `save` of `UploadId`).
+    #[serde(default)]
+    pub upload_id: Option<String>,
+    /// `mpu-part` only, and required there: the part number, 1..=[`MAX_PART_NUMBER`].
+    #[serde(default)]
+    pub part_number: Option<u16>,
+    /// `mpu-complete` only, and required there: each part's ETag (with placeholders: an earlier `mpu-part`'s `save` of
+    /// `ETag`), for parts 1..=n in this order.
+    #[serde(default)]
+    pub parts: Vec<String>,
+    /// S3 steps only: the names of this step's own `x-nv-stx-*` headers that are sent outside SigV4's `SignedHeaders`
+    /// (an INV-S3-25 refusal test). Only [`UNSIGNED_PREFIX`] names, so no step can leave `host`, an `x-amz-*` or any
+    /// other signing input unsigned.
+    #[serde(default)]
+    pub unsigned_headers: Vec<String>,
     /// `lock` only: the signed `x-nv-stx-lock-expected-counter` header, with placeholders.
     #[serde(default)]
     pub expected_counter: Option<String>,
@@ -578,10 +809,34 @@ pub struct Step {
     /// `fault` only, and required there.
     #[serde(default)]
     pub positive_precheck: Option<PositivePrecheck>,
+    /// `fault` only, optional: an S3 request held in flight while the fault fires ([`Inflight`]).
+    #[serde(default)]
+    pub inflight: Option<Inflight>,
     /// `ctl` only, and required there: an allowlisted nv-stxctl command's words, then its arguments
     /// ([`ctl::errors`]).
     #[serde(default)]
     pub ctl: Option<Vec<String>>,
+    /// `put` only: user metadata, key -> value (with placeholders), each sent as the signed `x-amz-meta-<key>`.
+    #[serde(default)]
+    pub meta: BTreeMap<String, String>,
+    /// Positive `mgmt` only: what the answer must hold, once `expect` held, for the run to go on; else it ends as
+    /// `HarnessFailure` (a setup problem, never a product verdict).
+    #[serde(default)]
+    pub precondition: Option<Precondition>,
+}
+
+/// A `mgmt` step's `precondition` (module docs).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Precondition {
+    /// JSON Pointer -> the required value (with placeholders), matched as `expect.json`; at least one.
+    #[serde(default)]
+    pub json: BTreeMap<String, String>,
+    /// Why a value that is not the required one is a setup problem; the run's `harness_failure` names it.
+    pub reason: String,
+    /// The `harness_failure` when a pointer is absent; `None` uses `reason`.
+    #[serde(default)]
+    pub absent: Option<String>,
 }
 
 /// A negative step's assertion (`nv_stx_testkit::evidence` negative `AssertionRecord`, SEAM-01 INV-WS-25).
@@ -710,6 +965,12 @@ pub fn object_index_for(actor: Option<&str>, key: &str) -> u64 {
     }
 }
 
+/// The generator index of part `part` that `actor` uploads for `key`: [`object_index_for`] of `key` NUL `part-<n>`, so
+/// a part's bytes differ from a whole PUT's of the same key and from every other part's.
+pub fn part_index_for(actor: Option<&str>, key: &str, part: u16) -> u64 {
+    object_index_for(actor, &format!("{key}\0part-{part}"))
+}
+
 fn is_slug(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
@@ -816,7 +1077,9 @@ pub fn fill_json(
 impl Scenario {
     /// Whether any step is an S3 request ([`Op::is_s3`]): only then does a run need the S3 binding.
     pub fn has_s3_step(&self) -> bool {
-        self.steps.iter().any(|s| s.op.is_s3())
+        self.steps
+            .iter()
+            .any(|s| s.op.is_s3() || s.inflight.is_some())
     }
 
     /// Parses and checks a `scenario.toml`. The `schema` is checked first: a missing or other one is refused before
@@ -955,6 +1218,43 @@ impl Scenario {
                     e.push(format!("step {n}: id `{id}` is used twice"));
                 }
             }
+            if s.op == Op::Put {
+                meta_errors(n, s, &mut e);
+            } else if !s.meta.is_empty() {
+                e.push(format!(
+                    "step {n}: `meta` is for put steps only, not {}",
+                    s.op.as_str()
+                ));
+            }
+            match &s.precondition {
+                Some(_) if s.op != Op::Mgmt => e.push(format!(
+                    "step {n}: `precondition` is for mgmt steps only, not {}",
+                    s.op.as_str()
+                )),
+                Some(p) => precondition_errors(n, s, p, &mut e),
+                None => {}
+            }
+            match &s.inflight {
+                Some(_) if s.op != Op::Fault => e.push(format!(
+                    "step {n}: `inflight` is for fault steps only, not {}",
+                    s.op.as_str()
+                )),
+                Some(f) => {
+                    inflight_errors(n, f, &self.steps[..i], !self.actors.is_empty(), &mut e);
+                    // the in-flight assertion's ID must not be another step's
+                    let id = format!("{}-inflight", s.assertion_id(n));
+                    if self
+                        .steps
+                        .iter()
+                        .any(|t| t.id.as_deref() == Some(id.as_str()))
+                    {
+                        e.push(format!(
+                            "step {n}: its inflight assertion `{id}` is another step's id"
+                        ));
+                    }
+                }
+                None => {}
+            }
             if s.op == Op::Ctl {
                 ctl_errors(n, s, self.class, &mut e);
                 continue;
@@ -1038,11 +1338,11 @@ impl Scenario {
                     ));
                 }
                 for (field, _, t) in s.lock_fields() {
-                    if field == "lock_token" && s.op == Op::Put {
+                    if field == "lock_token" && (s.op == Op::Put || s.op.is_mpu()) {
                         header_template(n, field, t, &mut e);
                     } else if field == "lock_token" {
                         e.push(format!(
-                            "step {n}: `lock_token` is for lock and put steps only, not {}",
+                            "step {n}: `lock_token` is for lock, put and mpu-* steps only, not {}",
                             s.op.as_str()
                         ));
                     } else {
@@ -1053,6 +1353,27 @@ impl Scenario {
                     }
                 }
             }
+            if s.op.is_mpu() {
+                mpu_errors(n, s, &mut e);
+            } else {
+                for (field, set, ops) in [
+                    (
+                        "upload_id",
+                        s.upload_id.is_some(),
+                        "mpu-part, mpu-complete and mpu-abort",
+                    ),
+                    ("part_number", s.part_number.is_some(), "mpu-part"),
+                    ("parts", !s.parts.is_empty(), "mpu-complete"),
+                ] {
+                    if set {
+                        e.push(format!(
+                            "step {n}: `{field}` is for {ops} steps only, not {}",
+                            s.op.as_str()
+                        ));
+                    }
+                }
+            }
+            unsigned_errors(n, s, &mut e);
             if s.op == Op::Mgmt {
                 mgmt_errors(n, s, &mut e);
             } else {
@@ -1063,8 +1384,13 @@ impl Scenario {
                     ("body", s.body.is_some()),
                     ("idempotency_key", s.idempotency_key.is_some()),
                     ("if_match", s.if_match.is_some()),
-                    // a lock step saves from its <WriterLockResult> (`lock_errors`)
-                    ("save", !s.save.is_empty() && s.op != Op::Lock),
+                    // a lock step saves from its <WriterLockResult> (`lock_errors`), an mpu-create from its
+                    // <InitiateMultipartUploadResult> and an mpu-part its ETag (`mpu_errors`)
+                    (
+                        "save",
+                        !s.save.is_empty()
+                            && !matches!(s.op, Op::Lock | Op::MpuCreate | Op::MpuPart),
+                    ),
                     ("expect.code", expect.is_some_and(|x| x.code.is_some())),
                     (
                         "expect.pointer",
@@ -1089,13 +1415,15 @@ impl Scenario {
                 }
             }
             match (s.op, s.size) {
-                (Op::Put, None) => e.push(format!("step {n}: a put needs `size`")),
-                (Op::Put, Some(z)) if z > MAX_PUT_BYTES => e.push(format!(
+                (Op::Put | Op::MpuPart, None) => {
+                    e.push(format!("step {n}: a {} needs `size`", s.op.as_str()))
+                }
+                (Op::Put | Op::MpuPart, Some(z)) if z > MAX_PUT_BYTES => e.push(format!(
                     "step {n}: size {z} exceeds the {MAX_PUT_BYTES}-byte single PUT"
                 )),
-                (Op::Put, Some(_)) | (_, None) => {}
+                (Op::Put | Op::MpuPart, Some(_)) | (_, None) => {}
                 (op, Some(_)) => e.push(format!(
-                    "step {n}: `size` is for put only, not {}",
+                    "step {n}: `size` is for put and mpu-part only, not {}",
                     op.as_str()
                 )),
             }
@@ -1113,6 +1441,11 @@ impl Scenario {
                 } else if self.put_size_before(i, key).is_none() {
                     e.push(format!(
                         "step {n}: body = \"same-as-put\" but no earlier put of `{key}`"
+                    ));
+                } else if let Some(c) = self.completed_after_put(i, key) {
+                    e.push(format!(
+                        "step {n}: body = \"same-as-put\" but step {c}, a positive mpu-complete of `{key}`, comes \
+                         after that put"
                     ));
                 }
             }
@@ -1153,17 +1486,167 @@ impl Scenario {
     /// declared, every step's actor is the same implicit one). A negative put is skipped: it must be refused, so it
     /// wrote nothing (and a run whose negative put was accepted stops there).
     pub fn put_size_before(&self, i: usize, key: &str) -> Option<u64> {
+        self.latest_put_before(i, key)
+            .and_then(|j| self.steps[j].size)
+    }
+
+    /// The 0-based index of the step [`Scenario::put_size_before`] names.
+    fn latest_put_before(&self, i: usize, key: &str) -> Option<usize> {
         let actor = self.steps.get(i).and_then(|s| s.actor.as_deref());
-        self.steps[..i.min(self.steps.len())]
+        self.steps[..i.min(self.steps.len())].iter().rposition(|s| {
+            s.op == Op::Put
+                && s.negative.is_none()
+                && s.key.as_deref() == Some(key)
+                && s.actor.as_deref() == actor
+        })
+    }
+
+    /// The 1-based step of a positive `mpu-complete` of `key` by step index `i`'s actor that comes after the put
+    /// [`Scenario::put_size_before`] names and before step `i`: it would publish other bytes, so `same-as-put` cannot
+    /// name that put.
+    fn completed_after_put(&self, i: usize, key: &str) -> Option<usize> {
+        let j = self.latest_put_before(i, key)?;
+        let actor = self.steps.get(i).and_then(|s| s.actor.as_deref());
+        self.steps[j + 1..i.min(self.steps.len())]
             .iter()
-            .rev()
-            .find(|s| {
-                s.op == Op::Put
+            .position(|s| {
+                s.op == Op::MpuComplete
                     && s.negative.is_none()
                     && s.key.as_deref() == Some(key)
                     && s.actor.as_deref() == actor
             })
-            .and_then(|s| s.size)
+            .map(|k| j + 1 + k + 1)
+    }
+}
+
+/// The rules of a step's `unsigned_headers` (step `n`, 1-based): S3 steps only; each name lower case, beginning
+/// [`UNSIGNED_PREFIX`] (so `host`, `x-amz-*`, `authorization` and every other signing input can never be named), named
+/// once, and one of the `x-nv-stx-*` headers the step itself sends.
+fn unsigned_errors(n: usize, s: &Step, e: &mut Vec<String>) {
+    if s.unsigned_headers.is_empty() {
+        return;
+    }
+    if !s.op.is_s3() {
+        e.push(format!(
+            "step {n}: `unsigned_headers` is for S3 steps only, not {}",
+            s.op.as_str()
+        ));
+        return;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for h in &s.unsigned_headers {
+        if !h.starts_with(UNSIGNED_PREFIX)
+            || !h
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            e.push(format!(
+                "step {n}: unsigned_headers `{h}` is not a lower-case {UNSIGNED_PREFIX}* header name: only those may \
+                 be sent unsigned (SEAM-07 INV-S3-25 refusal tests), every other header is always signed"
+            ));
+        } else if !s.lock_fields().any(|(_, header, _)| header == h) {
+            e.push(format!(
+                "step {n}: unsigned_headers `{h}` is not a header this step sends"
+            ));
+        }
+        if !seen.insert(h.as_str()) {
+            e.push(format!("step {n}: unsigned_headers names `{h}` twice"));
+        }
+    }
+}
+
+/// The rules of an `mpu-*` step (step `n`, 1-based) serde cannot express; its key, size, lock token and the mgmt-only
+/// fields are checked with the S3 steps'. `upload_id` on mpu-part, mpu-complete and mpu-abort (required) and never on
+/// mpu-create; `part_number` on mpu-part only (required, 1..=[`MAX_PART_NUMBER`]); `parts` on mpu-complete only (1 to
+/// [`MAX_PART_NUMBER`] ETags); `save` on mpu-create (an `<InitiateMultipartUploadResult>` element, `UploadId`) and
+/// mpu-part (its `ETag` header) only, from a 2xx answer.
+fn mpu_errors(n: usize, s: &Step, e: &mut Vec<String>) {
+    let op = s.op.as_str();
+    let template = |field: &str, t: &str, e: &mut Vec<String>| {
+        if t.len() > MAX_MPU_TEXT_BYTES {
+            e.push(format!(
+                "step {n}: {field} is longer than {MAX_MPU_TEXT_BYTES} bytes"
+            ));
+        }
+        header_template(n, field, t, e);
+    };
+    match (&s.upload_id, s.op) {
+        (None, Op::MpuPart | Op::MpuComplete | Op::MpuAbort) => {
+            e.push(format!("step {n}: an {op} needs `upload_id`"))
+        }
+        (Some(_), Op::MpuCreate) => e.push(format!(
+            "step {n}: `upload_id` is for mpu-part, mpu-complete and mpu-abort steps only, not {op}"
+        )),
+        (Some(t), _) => template("upload_id", t, e),
+        (None, _) => {}
+    }
+    match (s.part_number, s.op) {
+        (None, Op::MpuPart) => e.push(format!("step {n}: an mpu-part needs `part_number`")),
+        (Some(p), Op::MpuPart) if !(1..=MAX_PART_NUMBER).contains(&p) => e.push(format!(
+            "step {n}: part_number {p} is not 1..={MAX_PART_NUMBER}"
+        )),
+        (Some(_), Op::MpuPart) | (None, _) => {}
+        (Some(_), _) => e.push(format!(
+            "step {n}: `part_number` is for mpu-part steps only, not {op}"
+        )),
+    }
+    if s.op == Op::MpuComplete {
+        if s.parts.is_empty() || s.parts.len() > usize::from(MAX_PART_NUMBER) {
+            e.push(format!(
+                "step {n}: an mpu-complete needs `parts`, 1-{MAX_PART_NUMBER} ETags"
+            ));
+        }
+        for (k, t) in s.parts.iter().enumerate() {
+            template(&format!("parts[{k}]"), t, e);
+        }
+    } else if !s.parts.is_empty() {
+        e.push(format!(
+            "step {n}: `parts` is for mpu-complete steps only, not {op}"
+        ));
+    }
+    if s.save.is_empty() {
+        return;
+    }
+    match s.op {
+        Op::MpuCreate => save_errors(n, s, "<InitiateMultipartUploadResult>", e),
+        Op::MpuPart => {
+            save_errors(n, s, "UploadPart answer", e);
+            for (var, what) in &s.save {
+                if what != "ETag" {
+                    e.push(format!(
+                        "step {n}: save {var}: an mpu-part saves `ETag` (its answer's header) only, not `{what}`"
+                    ));
+                }
+            }
+        }
+        // the S3 steps' field check refuses a save on mpu-complete and mpu-abort
+        _ => {}
+    }
+}
+
+/// The rules of an `mpu-create` or `mpu-part` step's `save` (step `n`, 1-based): placeholder names, element
+/// names, and a positive step expecting a 2xx `answer` (what the values are read from).
+fn save_errors(n: usize, s: &Step, answer: &str, e: &mut Vec<String>) {
+    for (var, elem) in &s.save {
+        if !valid_var_name(var) {
+            e.push(format!(
+                "step {n}: save `{var}` is not a placeholder name (1-64 of [a-z0-9_])"
+            ));
+        }
+        if !valid_element(elem) {
+            e.push(format!(
+                "step {n}: save {var}: `{elem}` is not an XML element name (1-64 of [A-Za-z0-9], a letter first)"
+            ));
+        }
+    }
+    if s.negative.is_some() && !s.save.is_empty() {
+        e.push(format!("step {n}: a negative step saves nothing"));
+    } else if !s.save.is_empty() && !(200..300).contains(&s.expected_status()) {
+        e.push(format!(
+            "step {n}: an {} step saves from a 2xx {answer} only, not a {} answer",
+            s.op.as_str(),
+            s.expected_status()
+        ));
     }
 }
 
@@ -1177,6 +1660,59 @@ fn header_template(n: usize, field: &str, t: &str, e: &mut Vec<String>) {
     }
     if let Err(why) = fill(t, |_| Some(String::new())) {
         e.push(format!("step {n}: {field}: {why}"));
+    }
+}
+
+/// The rules of a mgmt step's `precondition` (step `n`, 1-based): a positive step, 1 or more `json` entries (valid
+/// pointers, placeholder syntax), and `reason` and `absent` 1-[`MAX_REASON_BYTES`] printable ASCII.
+fn precondition_errors(n: usize, s: &Step, p: &Precondition, e: &mut Vec<String>) {
+    if s.negative.is_some() {
+        e.push(format!(
+            "step {n}: a negative step has no precondition (its answer is a refusal)"
+        ));
+    }
+    if p.json.is_empty() {
+        e.push(format!(
+            "step {n}: precondition.json is empty: name at least one pointer and its required value"
+        ));
+    }
+    for (ptr, v) in &p.json {
+        if !valid_pointer(ptr) {
+            e.push(format!(
+                "step {n}: precondition.json `{ptr}` is not a JSON Pointer with a leading `/`"
+            ));
+        }
+        if let Err(why) = fill(v, |_| Some(String::new())) {
+            e.push(format!("step {n}: precondition.json: {why}"));
+        }
+    }
+    for (field, v) in [("reason", Some(&p.reason)), ("absent", p.absent.as_ref())] {
+        if let Some(v) = v
+            && (!valid_header_text(v) || v.len() > MAX_REASON_BYTES)
+        {
+            e.push(format!(
+                "step {n}: precondition.{field} is not 1-{MAX_REASON_BYTES} printable ASCII bytes"
+            ));
+        }
+    }
+}
+
+/// The rules of a put's `meta` (step `n`, 1-based) as written: each key ([`valid_meta_key`]), each value's placeholder
+/// syntax, and the limits ([`meta_limit_refusal`]); the filled values are checked again at run time. No message holds a
+/// value.
+fn meta_errors(n: usize, s: &Step, e: &mut Vec<String>) {
+    for (k, v) in &s.meta {
+        if !valid_meta_key(k) {
+            e.push(format!(
+                "step {n}: meta key `{k}` is not 1-{MAX_META_KEY_BYTES} of [a-z0-9-]"
+            ));
+        }
+        if let Err(why) = fill(v, |_| Some(String::new())) {
+            e.push(format!("step {n}: meta.{k}: {why}"));
+        }
+    }
+    if let Some(why) = meta_limit_refusal(s.meta.iter().map(|(k, v)| (k.as_str(), v.as_str()))) {
+        e.push(format!("step {n}: {why}"));
     }
 }
 
@@ -1237,6 +1773,10 @@ fn wait_errors(n: usize, s: &Step, e: &mut Vec<String>) {
         ("lock_token", s.lock_token.is_some()),
         ("expected_counter", s.expected_counter.is_some()),
         ("reason", s.reason.is_some()),
+        ("upload_id", s.upload_id.is_some()),
+        ("part_number", s.part_number.is_some()),
+        ("parts", !s.parts.is_empty()),
+        ("unsigned_headers", !s.unsigned_headers.is_empty()),
     ] {
         if set {
             e.push(format!(
@@ -1286,6 +1826,62 @@ fn json_failpoints(v: &serde_json::Value, out: &mut Vec<String>) {
 
 /// The rules of a `fault` step (step `n`, 1-based; `earlier` the steps before it): tier-b only, its four fields, an
 /// `id` at most, and a positive precheck naming an earlier positive assertion and the state the action changes.
+/// A fault step's `inflight` rules (module docs): a valid key; `size` on a `put` (2..=[`MAX_PUT_BYTES`]) and never on
+/// a `get`, whose key an earlier positive `put` step put; `fire_after_bytes` 1 to the size less one; no `[[actor]]`.
+fn inflight_errors(n: usize, f: &Inflight, earlier: &[Step], actors: bool, e: &mut Vec<String>) {
+    if actors {
+        e.push(format!(
+            "step {n}: `inflight` runs as the single implicit actor: not with [[actor]] declared"
+        ));
+    }
+    if !valid_key(&f.key) {
+        e.push(format!(
+            "step {n}: inflight key `{}` is not 1-{MAX_KEY_BYTES} bytes of [A-Za-z0-9._~/-]",
+            f.key
+        ));
+    }
+    let size = match (f.op, f.size) {
+        (InflightOp::Put, None) => {
+            e.push(format!("step {n}: an inflight put needs `size`"));
+            return;
+        }
+        (InflightOp::Put, Some(sz)) if !(2..=MAX_PUT_BYTES).contains(&sz) => {
+            e.push(format!(
+                "step {n}: inflight size {sz} is not 2..={MAX_PUT_BYTES} (a body to pause inside)"
+            ));
+            return;
+        }
+        (InflightOp::Put, Some(sz)) => sz,
+        (InflightOp::Get, Some(_)) => {
+            e.push(format!(
+                "step {n}: an inflight get names no `size` (it is the earlier put's)"
+            ));
+            return;
+        }
+        (InflightOp::Get, None) => {
+            let put = earlier.iter().rev().find(|s| {
+                s.op == Op::Put && s.negative.is_none() && s.key.as_deref() == Some(&f.key)
+            });
+            match put.and_then(|s| s.size) {
+                Some(sz) => sz,
+                None => {
+                    e.push(format!(
+                        "step {n}: an inflight get of `{}` needs an earlier positive put of that key",
+                        f.key
+                    ));
+                    return;
+                }
+            }
+        }
+    };
+    if f.fire_after_bytes == 0 || f.fire_after_bytes >= size {
+        e.push(format!(
+            "step {n}: inflight fire_after_bytes {} is not 1..{size} (inside the {size}-byte body)",
+            f.fire_after_bytes
+        ));
+    }
+}
+
 fn fault_errors(n: usize, s: &Step, earlier: &[Step], class: Option<Class>, e: &mut Vec<String>) {
     if class != Some(Class::TierB) {
         e.push(format!(
@@ -1310,6 +1906,10 @@ fn fault_errors(n: usize, s: &Step, earlier: &[Step], class: Option<Class>, e: &
         ("expected_counter", s.expected_counter.is_some()),
         ("reason", s.reason.is_some()),
         ("ms", s.ms.is_some()),
+        ("upload_id", s.upload_id.is_some()),
+        ("part_number", s.part_number.is_some()),
+        ("parts", !s.parts.is_empty()),
+        ("unsigned_headers", !s.unsigned_headers.is_empty()),
     ] {
         if set {
             e.push(format!(
@@ -1410,6 +2010,10 @@ fn ctl_errors(n: usize, s: &Step, class: Option<Class>, e: &mut Vec<String>) {
         ("target", s.target.is_some()),
         ("action", s.action.is_some()),
         ("positive_precheck", s.positive_precheck.is_some()),
+        ("upload_id", s.upload_id.is_some()),
+        ("part_number", s.part_number.is_some()),
+        ("parts", !s.parts.is_empty()),
+        ("unsigned_headers", !s.unsigned_headers.is_empty()),
         ("expect.status", expect.is_some_and(|x| x.status.is_some())),
         ("expect.body", expect.is_some_and(|x| x.body.is_some())),
         ("expect.code", expect.is_some_and(|x| x.code.is_some())),
@@ -1667,7 +2271,7 @@ lock_token = "{{tok}}"
             }
             refused(
                 &format!("[[step]]\nop = \"{op}\"\nkey = \"k\"\nlock_token = \"t\"\n"),
-                &format!("step 1: `lock_token` is for lock and put steps only, not {op}"),
+                &format!("step 1: `lock_token` is for lock, put and mpu-* steps only, not {op}"),
             );
         }
         let mgmt = "[[step]]\nop = \"mgmt\"\nmethod = \"GET\"\npath = \"/v1/x\"\nexpect = { status = 200 }\n";
@@ -1677,7 +2281,7 @@ lock_token = "{{tok}}"
         );
         refused(
             &format!("{mgmt}lock_token = \"t\"\n"),
-            "step 1: `lock_token` is for lock and put steps only, not mgmt",
+            "step 1: `lock_token` is for lock, put and mpu-* steps only, not mgmt",
         );
         refused(
             &format!("{mgmt}reason = \"r\"\n"),
@@ -1692,6 +2296,221 @@ lock_token = "{{tok}}"
             "[[step]]\nop = \"put\"\nkey = \"k\"\nsize = 1\nms = 5\n",
             "step 1: `ms` is for wait only, not put",
         );
+    }
+
+    /// The multipart steps parse: their ops, status defaults (abort 204), `upload_id`, `part_number`, `parts`, the
+    /// lock token and the saves; `unsigned_headers` naming the step's own `x-nv-stx-*` header parses on an S3 step.
+    #[test]
+    fn mpu_steps_and_unsigned_headers_parse() {
+        let sc = parse(
+            r#"
+[[step]]
+id         = "create"
+op         = "mpu-create"
+key        = "k"
+lock_token = "{tok}"
+save       = { up = "UploadId" }
+
+[[step]]
+op          = "mpu-part"
+key         = "k"
+upload_id   = "{up}"
+part_number = 10000
+size        = 5
+lock_token  = "{tok}"
+save        = { e1 = "ETag" }
+
+[[step]]
+op         = "mpu-complete"
+key        = "k"
+upload_id  = "{up}"
+parts      = ["{e1}"]
+lock_token = "{tok}"
+
+[[step]]
+op        = "mpu-abort"
+key       = "k"
+upload_id = "{up}"
+
+[[step]]
+op               = "lock"
+lock             = "heartbeat"
+key              = "k"
+lock_token       = "{tok}"
+unsigned_headers = ["x-nv-stx-lock-token"]
+expect           = { status = 400 }
+negative         = { paired_positive = "create", pairing = "denied-vs-permitted-same-fixture", guard = "InvalidRequest", falsified_by = "deliberate-omission" }
+"#,
+        )
+        .unwrap();
+        let s = &sc.steps;
+        let ops: Vec<_> = s.iter().map(|s| (s.op, s.op.as_str())).collect();
+        assert_eq!(
+            ops,
+            [
+                (Op::MpuCreate, "mpu-create"),
+                (Op::MpuPart, "mpu-part"),
+                (Op::MpuComplete, "mpu-complete"),
+                (Op::MpuAbort, "mpu-abort"),
+                (Op::Lock, "lock"),
+            ]
+        );
+        let statuses: Vec<_> = s.iter().map(Step::expected_status).collect();
+        assert_eq!(statuses, [200, 200, 200, 204, 400]);
+        assert!(s[..4].iter().all(|s| s.op.is_s3() && s.op.is_mpu()));
+        assert!(!s[4].op.is_mpu());
+        assert_eq!(s[0].save.get("up").map(String::as_str), Some("UploadId"));
+        assert_eq!(
+            (s[1].upload_id.as_deref(), s[1].part_number, s[1].size),
+            (Some("{up}"), Some(10000), Some(5))
+        );
+        assert_eq!(s[2].parts, ["{e1}"]);
+        assert_eq!(
+            s[2].lock_fields().collect::<Vec<_>>(),
+            [("lock_token", "x-nv-stx-lock-token", "{tok}")]
+        );
+        assert_eq!(s[4].unsigned_headers, ["x-nv-stx-lock-token"]);
+        // a part's bytes are its own: never the whole PUT's, nor another part's
+        assert_ne!(part_index_for(None, "k", 1), object_index_for(None, "k"));
+        assert_ne!(part_index_for(None, "k", 1), part_index_for(None, "k", 2));
+    }
+
+    /// DENY: `unsigned_headers` naming anything but a lower-case `x-nv-stx-*` header (`host`, `authorization`, an
+    /// `x-amz-*` signing input or user metadata, an upper-case name), a header the step does not send, a repeat, or on
+    /// a non-S3 step; PRESERVE: the step's own lock header parses (`mpu_steps_and_unsigned_headers_parse`).
+    #[test]
+    fn unsigned_headers_rules() {
+        let put = "[[step]]\nop = \"put\"\nkey = \"k\"\nsize = 1\nlock_token = \"t\"\nmeta = { m = \"v\" }\n";
+        for name in [
+            "host",
+            "authorization",
+            "x-amz-date",
+            "x-amz-content-sha256",
+            "x-amz-security-token",
+            "x-amz-meta-m",
+            "content-length",
+            "X-Nv-Stx-Lock-Token",
+            "x-nv-stx-lock token",
+        ] {
+            refused(
+                &format!("{put}unsigned_headers = [\"{name}\"]\n"),
+                &format!(
+                    "step 1: unsigned_headers `{name}` is not a lower-case x-nv-stx-* header name"
+                ),
+            );
+        }
+        refused(
+            &format!("{put}unsigned_headers = [\"x-nv-stx-lock-reason\"]\n"),
+            "step 1: unsigned_headers `x-nv-stx-lock-reason` is not a header this step sends",
+        );
+        refused(
+            &format!(
+                "{put}unsigned_headers = [\"x-nv-stx-lock-token\", \"x-nv-stx-lock-token\"]\n"
+            ),
+            "step 1: unsigned_headers names `x-nv-stx-lock-token` twice",
+        );
+        refused(
+            "[[step]]\nop = \"mgmt\"\nmethod = \"GET\"\npath = \"/v1/x\"\nexpect = { status = 200 }\n\
+             unsigned_headers = [\"x-nv-stx-lock-token\"]\n",
+            "step 1: `unsigned_headers` is for S3 steps only, not mgmt",
+        );
+        refused(
+            "[[step]]\nop = \"wait\"\nms = 1\nunsigned_headers = [\"x-nv-stx-lock-token\"]\n",
+            "step 1: `unsigned_headers` is not for a wait",
+        );
+        // PRESERVE: the put's own token
+        parse(&format!(
+            "{put}unsigned_headers = [\"x-nv-stx-lock-token\"]\n"
+        ))
+        .unwrap();
+    }
+
+    /// DENY: an mpu step without its required fields, a field on the wrong op, a part number out of range, a save that
+    /// is not the op's, a save on a negative step, and `same-as-put` after a positive mpu-complete of the key.
+    #[test]
+    fn mpu_rules() {
+        refused(
+            "[[step]]\nop = \"mpu-part\"\nkey = \"k\"\nsize = 1\npart_number = 1\n",
+            "step 1: an mpu-part needs `upload_id`",
+        );
+        refused(
+            "[[step]]\nop = \"mpu-part\"\nkey = \"k\"\nupload_id = \"u\"\nsize = 1\n",
+            "step 1: an mpu-part needs `part_number`",
+        );
+        refused(
+            "[[step]]\nop = \"mpu-part\"\nkey = \"k\"\nupload_id = \"u\"\npart_number = 1\n",
+            "step 1: a mpu-part needs `size`",
+        );
+        for p in [0, 10001] {
+            refused(
+                &format!(
+                    "[[step]]\nop = \"mpu-part\"\nkey = \"k\"\nupload_id = \"u\"\nsize = 1\npart_number = {p}\n"
+                ),
+                &format!("step 1: part_number {p} is not 1..=10000"),
+            );
+        }
+        refused(
+            "[[step]]\nop = \"mpu-complete\"\nkey = \"k\"\nupload_id = \"u\"\n",
+            "step 1: an mpu-complete needs `parts`",
+        );
+        refused(
+            "[[step]]\nop = \"mpu-abort\"\nkey = \"k\"\n",
+            "step 1: an mpu-abort needs `upload_id`",
+        );
+        refused(
+            "[[step]]\nop = \"mpu-create\"\nkey = \"k\"\nupload_id = \"u\"\n",
+            "step 1: `upload_id` is for mpu-part, mpu-complete and mpu-abort steps only, not mpu-create",
+        );
+        refused(
+            "[[step]]\nop = \"mpu-complete\"\nkey = \"k\"\nupload_id = \"u\"\nparts = [\"e\"]\npart_number = 1\n",
+            "step 1: `part_number` is for mpu-part steps only, not mpu-complete",
+        );
+        refused(
+            "[[step]]\nop = \"mpu-abort\"\nkey = \"k\"\nupload_id = \"u\"\nparts = [\"e\"]\n",
+            "step 1: `parts` is for mpu-complete steps only, not mpu-abort",
+        );
+        refused(
+            "[[step]]\nop = \"mpu-complete\"\nkey = \"k\"\nupload_id = \"u\"\nparts = [\"{E}\"]\n",
+            "step 1: parts[0]: placeholder `{E}` is not 1-64 of [a-z0-9_]",
+        );
+        for (field, value, ops) in [
+            ("upload_id", "\"u\"", "mpu-part, mpu-complete and mpu-abort"),
+            ("part_number", "1", "mpu-part"),
+            ("parts", "[\"e\"]", "mpu-complete"),
+        ] {
+            refused(
+                &format!("[[step]]\nop = \"put\"\nkey = \"k\"\nsize = 1\n{field} = {value}\n"),
+                &format!("step 1: `{field}` is for {ops} steps only, not put"),
+            );
+        }
+        refused(
+            "[[step]]\nop = \"mpu-part\"\nkey = \"k\"\nupload_id = \"u\"\npart_number = 1\nsize = 1\n\
+             save = { e = \"UploadId\" }\n",
+            "step 1: save e: an mpu-part saves `ETag` (its answer's header) only, not `UploadId`",
+        );
+        refused(
+            "[[step]]\nop = \"mpu-complete\"\nkey = \"k\"\nupload_id = \"u\"\nparts = [\"e\"]\nsave = { e = \"ETag\" }\n",
+            "step 1: `save` is for mgmt steps only, not mpu-complete",
+        );
+        refused(
+            "[[step]]\nop = \"mpu-create\"\nkey = \"k\"\nexpect = { status = 409 }\nsave = { u = \"UploadId\" }\n",
+            "step 1: an mpu-create step saves from a 2xx <InitiateMultipartUploadResult> only, not a 409 answer",
+        );
+        // same-as-put never names a put a positive mpu-complete of the key follows; a refused one does not count
+        let base = "[[step]]\nid = \"p\"\nop = \"put\"\nkey = \"k\"\nsize = 1\n\
+                    [[step]]\nop = \"mpu-complete\"\nkey = \"k\"\nupload_id = \"u\"\nparts = [\"e\"]\n";
+        refused(
+            &format!(
+                "{base}[[step]]\nop = \"get\"\nkey = \"k\"\nexpect = {{ status = 200, body = \"same-as-put\" }}\n"
+            ),
+            "step 3: body = \"same-as-put\" but step 2, a positive mpu-complete of `k`, comes after that put",
+        );
+        parse(&format!(
+            "{base}expect = {{ status = 409 }}\nnegative = {{ paired_positive = \"p\", pairing = \
+             \"denied-vs-permitted-same-fixture\", guard = \"OperationAborted\", falsified_by = \"known-invalid\" }}\n\
+             [[step]]\nop = \"get\"\nkey = \"k\"\nexpect = {{ status = 200, body = \"same-as-put\" }}\n"
+        ))
+        .unwrap();
     }
 
     /// DENY: a lock step without `lock` or `key`, a bad save element, a save on a negative or non-2xx step, a
@@ -1736,7 +2555,7 @@ lock_token = "{{tok}}"
         );
         refused(
             "[[step]]\nop = \"lock\"\nlock = \"acquire\"\nkey = \"k\"\nsize = 1\n",
-            "step 1: `size` is for put only, not lock",
+            "step 1: `size` is for put and mpu-part only, not lock",
         );
         refused("[[step]]\nop = \"wait\"\n", "step 1: a wait needs `ms`");
         refused(
@@ -1814,6 +2633,256 @@ expect = { status = 200, body = "same-as-put" }
         assert!(!valid_element("") && !valid_element("1A") && !valid_element("a-b"));
         assert!(!valid_element(&"a".repeat(65)));
         assert!(valid_header_text("a b ~") && !valid_header_text("") && !valid_header_text("a\nb"));
+    }
+
+    /// ALLOW: `meta` parses on a put and a negative put, with placeholders, and at its limits exactly; absent, it is
+    /// empty. Each key's header is `x-amz-meta-<key>`.
+    #[test]
+    fn put_meta_parses_up_to_its_limits() {
+        let sc = parse(
+            r#"
+[[step]]
+id   = "p"
+op   = "put"
+key  = "k"
+size = 1
+meta = { dataset-id = "ds-7", classification = "internal", record-count = "{count}" }
+
+[[step]]
+op       = "put"
+key      = "k2"
+size     = 1
+meta     = { classification = "public" }
+expect   = { status = 403 }
+negative = { paired_positive = "p", pairing = "denied-vs-permitted-same-fixture", guard = "AccessDenied", falsified_by = "deliberate-omission" }
+
+[[step]]
+op   = "put"
+key  = "k3"
+size = 1
+"#,
+        )
+        .unwrap();
+        let keys: Vec<&str> = sc.steps[0].meta.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["classification", "dataset-id", "record-count"]);
+        assert_eq!(
+            sc.steps[0].meta.get("record-count").map(String::as_str),
+            Some("{count}")
+        );
+        assert_eq!(sc.steps[1].meta.len(), 1);
+        assert!(sc.steps[2].meta.is_empty());
+        assert_eq!(meta_header("dataset-id"), "x-amz-meta-dataset-id");
+        // at the limits: a 64-byte key, a 256-byte value, and 2048 bytes in total (40-byte keys: 6 x (40 + 256) +
+        // (40 + 232) = 2048; `meta_limits_are_enforced` refuses 7 x (40 + 256) = 2072)
+        let k64 = "a".repeat(MAX_META_KEY_BYTES);
+        parse(&format!(
+            "[[step]]\nop = \"put\"\nkey = \"k\"\nsize = 1\nmeta = {{ {k64} = \"{}\" }}\n",
+            "v".repeat(MAX_META_VALUE_BYTES)
+        ))
+        .unwrap();
+        let mut entries: Vec<String> = (0..6)
+            .map(|i| format!("k{i:039} = \"{}\"", "v".repeat(256)))
+            .collect();
+        entries.push(format!("k{:039} = \"{}\"", 6, "v".repeat(232)));
+        let at = format!(
+            "[[step]]\nop = \"put\"\nkey = \"k\"\nsize = 1\nmeta = {{ {} }}\n",
+            entries.join(", ")
+        );
+        assert_eq!(
+            parse(&at).unwrap().steps[0]
+                .meta
+                .iter()
+                .map(|(k, v)| k.len() + v.len())
+                .sum::<usize>(),
+            MAX_META_TOTAL_BYTES
+        );
+    }
+
+    /// DENY: `meta` on every op but put (S3, lock, mgmt and wait; fault and ctl in tier-b); PRESERVE: the same table
+    /// on a put parses (`put_meta_parses_up_to_its_limits`).
+    #[test]
+    fn meta_is_refused_off_put_steps() {
+        let meta = "meta = { dataset-id = \"ds-7\" }\n";
+        for op in ["get", "head", "list", "delete"] {
+            refused(
+                &format!("[[step]]\nop = \"{op}\"\nkey = \"k\"\n{meta}"),
+                &format!("step 1: `meta` is for put steps only, not {op}"),
+            );
+        }
+        refused(
+            &format!("[[step]]\nop = \"lock\"\nlock = \"acquire\"\nkey = \"k\"\n{meta}"),
+            "step 1: `meta` is for put steps only, not lock",
+        );
+        refused(
+            &format!(
+                "[[step]]\nop = \"mgmt\"\nmethod = \"GET\"\npath = \"/v1/x\"\nexpect = {{ status = 200 }}\n{meta}"
+            ),
+            "step 1: `meta` is for put steps only, not mgmt",
+        );
+        refused(
+            &format!("[[step]]\nop = \"wait\"\nms = 1\n{meta}"),
+            "step 1: `meta` is for put steps only, not wait",
+        );
+        tier_b_refused(
+            &format!("{PRE}{STOP}{meta}"),
+            "step 3: `meta` is for put steps only, not fault",
+        );
+        tier_b_refused(
+            &format!("{}{meta}", ctl_step("[\"health\", \"show\"]", "")),
+            "step 1: `meta` is for put steps only, not ctl",
+        );
+    }
+
+    /// DENY: a key outside `[a-z0-9-]` or 1-64, a value that is empty, not printable ASCII, over 256 bytes or with a
+    /// broken placeholder, a total over 2 KiB, and a non-string value; no message holds the value.
+    #[test]
+    fn meta_limits_are_enforced() {
+        let put =
+            |meta: &str| format!("[[step]]\nop = \"put\"\nkey = \"k\"\nsize = 1\nmeta = {meta}\n");
+        for key in ["Dataset-Id", "data_set", "\"a b\"", "\"\"", &"a".repeat(65)] {
+            refused(
+                &put(&format!("{{ {key} = \"v\" }}")),
+                "is not 1-64 of [a-z0-9-]",
+            );
+        }
+        let secret = "hunter2";
+        for (value, why) in [
+            (String::new(), "meta.d is not 1 or more printable ASCII"),
+            (
+                format!("{secret}\\t"),
+                "meta.d is not 1 or more printable ASCII",
+            ),
+            (
+                format!("{secret}é"),
+                "meta.d is not 1 or more printable ASCII",
+            ),
+            (
+                format!("{secret}{}", "v".repeat(250)),
+                "meta.d is longer than 256 bytes",
+            ),
+            (
+                format!("{secret}{{Count}}"),
+                "meta.d: placeholder `{Count}` is not 1-64 of [a-z0-9_]",
+            ),
+            (
+                format!("{secret}{{count"),
+                "meta.d: a `{` opens no closed placeholder",
+            ),
+        ] {
+            let e = parse(&put(&format!("{{ d = \"{value}\" }}"))).unwrap_err();
+            assert!(e.contains(&format!("step 1: {why}")), "`{why}` not in: {e}");
+            assert!(!e.contains(secret), "a value reached the message: {e}");
+        }
+        let over: Vec<String> = (0..7)
+            .map(|i| format!("k{i:039} = \"{}\"", "v".repeat(256)))
+            .collect();
+        refused(
+            &put(&format!("{{ {} }}", over.join(", "))),
+            "step 1: meta's keys and values hold 2072 bytes, more than 2048",
+        );
+        refused(&put("{ record-count = 42 }"), "not a valid");
+        refused(&put("\"dataset-id\""), "not a valid");
+    }
+
+    const BIND: &str = "[[step]]\nid = \"bind\"\nop = \"mgmt\"\nmethod = \"POST\"\npath = \"/v1/x\"\n\
+                        expect = { status = 201 }\n";
+
+    /// ALLOW: a `precondition` on a positive mgmt step parses, with a placeholder value and with or without `absent`.
+    #[test]
+    fn a_mgmt_precondition_parses() {
+        let sc = parse(&format!(
+            "{BIND}precondition = {{ json = {{ \"/effective_state\" = \"active\", \"/x\" = \"{{want}}\" }}, \
+             reason = \"binding not active (pending: staged release != CP-007 digest)\", absent = \"no state\" }}\n\
+             [[step]]\nop = \"mgmt\"\nmethod = \"GET\"\npath = \"/v1/y\"\nexpect = {{ status = 200 }}\n\
+             precondition = {{ json = {{ \"/a\" = \"b\" }}, reason = \"r\" }}\n"
+        ))
+        .unwrap();
+        let p = sc.steps[0].precondition.as_ref().unwrap();
+        assert_eq!(
+            p.json.get("/effective_state").map(String::as_str),
+            Some("active")
+        );
+        assert_eq!(p.absent.as_deref(), Some("no state"));
+        assert_eq!(sc.steps[1].precondition.as_ref().unwrap().absent, None);
+    }
+
+    /// DENY: a `precondition` on a put (and every other non-mgmt op) or on a negative mgmt step, an empty or missing
+    /// `json`, a bad pointer or placeholder, a missing, empty, non-printable or over-long `reason` or `absent`, and an
+    /// unknown field; PRESERVE: `a_mgmt_precondition_parses`.
+    #[test]
+    fn precondition_rules() {
+        let pre = "precondition = { json = { \"/s\" = \"active\" }, reason = \"r\" }\n";
+        refused(
+            &format!("[[step]]\nop = \"put\"\nkey = \"k\"\nsize = 1\n{pre}"),
+            "step 1: `precondition` is for mgmt steps only, not put",
+        );
+        for op in ["get", "head", "delete", "list"] {
+            refused(
+                &format!("[[step]]\nop = \"{op}\"\nkey = \"k\"\n{pre}"),
+                &format!("step 1: `precondition` is for mgmt steps only, not {op}"),
+            );
+        }
+        refused(
+            &format!("[[step]]\nop = \"wait\"\nms = 1\n{pre}"),
+            "step 1: `precondition` is for mgmt steps only, not wait",
+        );
+        refused(
+            &format!(
+                "{BIND}[[step]]\nop = \"mgmt\"\nmethod = \"GET\"\npath = \"/v1/x\"\nexpect = {{ status = 403 }}\n\
+                 negative = {{ paired_positive = \"bind\", pairing = \"denied-vs-permitted-same-fixture\", guard = \
+                 \"permission_denied\", falsified_by = \"known-invalid\" }}\n{pre}"
+            ),
+            "step 2: a negative step has no precondition",
+        );
+        for (p, why) in [
+            (
+                "{ json = {}, reason = \"r\" }",
+                "precondition.json is empty",
+            ),
+            ("{ reason = \"r\" }", "precondition.json is empty"),
+            (
+                "{ json = { \"s\" = \"a\" }, reason = \"r\" }",
+                "precondition.json `s` is not a JSON Pointer",
+            ),
+            (
+                "{ json = { \"/s\" = \"{Bad}\" }, reason = \"r\" }",
+                "precondition.json: placeholder `{Bad}`",
+            ),
+            (
+                "{ json = { \"/s\" = \"a\" }, reason = \"\" }",
+                "precondition.reason is not 1-256 printable ASCII bytes",
+            ),
+            (
+                "{ json = { \"/s\" = \"a\" }, reason = \"a\\tb\" }",
+                "precondition.reason is not 1-256 printable ASCII bytes",
+            ),
+            (
+                "{ json = { \"/s\" = \"a\" }, reason = \"r\", absent = \"\" }",
+                "precondition.absent is not 1-256 printable ASCII bytes",
+            ),
+        ] {
+            refused(
+                &format!("{BIND}precondition = {p}\n"),
+                &format!("step 1: {why}"),
+            );
+        }
+        refused(
+            &format!(
+                "{BIND}precondition = {{ json = {{ \"/s\" = \"a\" }}, reason = \"{}\" }}\n",
+                "r".repeat(MAX_REASON_BYTES + 1)
+            ),
+            "step 1: precondition.reason is not 1-256 printable ASCII bytes",
+        );
+        refused(
+            &format!("{BIND}precondition = {{ json = {{ \"/s\" = \"a\" }} }}\n"),
+            "missing field `reason`",
+        );
+        refused(
+            &format!(
+                "{BIND}precondition = {{ json = {{ \"/s\" = \"a\" }}, reason = \"r\", default = \"active\" }}\n"
+            ),
+            "unknown field `default`",
+        );
     }
 
     /// `expect.retry_after` parses on S3 steps (lock, put and get) and is absent by default; DENY: refused on mgmt.

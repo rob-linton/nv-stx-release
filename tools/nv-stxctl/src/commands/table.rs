@@ -638,6 +638,71 @@ pub(crate) const COMMANDS: &[Command] = &[
         ],
         "A bucket's version counts.",
     ),
+    // S4.19 task 1 (WP-D3-19): the read-only inventories, cluster authority only
+    cluster(
+        "tenant.show",
+        &["tenant", "show"],
+        &[R("tenants.get")],
+        &[CLUSTER, Arg::req("--tenant", "tenant_id")],
+        "One tenant.",
+    ),
+    cluster(
+        "tenant.list",
+        &["tenant", "list"],
+        &[R("tenants.list")],
+        &[CLUSTER],
+        "The tenants the caller may read.",
+    ),
+    cluster(
+        "namespace.show",
+        &["namespace", "show"],
+        &[R("namespaces.get")],
+        &[CLUSTER, Arg::req("--namespace", "namespace_id")],
+        "One namespace of the caller's tenant.",
+    ),
+    cluster(
+        "namespace.list",
+        &["namespace", "list"],
+        &[R("tenants.namespaces.list")],
+        &[CLUSTER, Arg::req("--tenant", "tenant_id")],
+        "A tenant's namespaces.",
+    ),
+    cluster(
+        "bucket.show",
+        &["bucket", "show"],
+        &[R("namespaces.buckets.get")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--bucket-id", "bucket_id"),
+        ],
+        "One bucket of a namespace of the caller's tenant.",
+    ),
+    cluster(
+        "bucket.list",
+        &["bucket", "list"],
+        &[R("namespaces.buckets.list")],
+        &[CLUSTER, Arg::req("--namespace", "namespace_id")],
+        "A namespace's buckets.",
+    ),
+    cluster(
+        "user.show",
+        &["user", "show"],
+        &[R("tenants.users.get")],
+        &[
+            CLUSTER,
+            Arg::req("--tenant", "tenant_id"),
+            Arg::req("--user", "principal_id"),
+        ],
+        "One user of a tenant.",
+    ),
+    cluster(
+        "user.list",
+        &["user", "list"],
+        &[R("tenants.users.list")],
+        &[CLUSTER, Arg::req("--tenant", "tenant_id")],
+        "A tenant's users.",
+    ),
     node(
         "trust.show",
         &["trust", "show"],
@@ -718,6 +783,55 @@ pub(crate) const COMMANDS: &[Command] = &[
         "A staged artifact's identity and configuration descriptor.",
     ),
     node(
+        "plugins.staged.delete",
+        &["plugins", "staged", "delete"],
+        &[R("system.plugin_packages.staged.delete")],
+        &[Arg::pos("digest"), KEY],
+        "Deletes a staged artifact no installation references.",
+    ),
+    node(
+        "plugins.installations.show",
+        &["plugins", "installations", "show"],
+        &[R("system.plugin_installations.get")],
+        &[Arg::pos("installation_id")],
+        "One plugin or provider installation, with its revision as the ETag.",
+    ),
+    node(
+        "plugins.installations.set-state",
+        &["plugins", "installations", "set-state"],
+        &[R("system.plugin_installations.update")],
+        &[
+            Arg::pos("installation_id"),
+            Arg::req("--desired", "desired_state"),
+            Arg::req("--if-match", "installation_revision"),
+            KEY,
+        ],
+        "Records an installation's desired state, enabled or disabled, at the revision installations show reports.",
+    ),
+    node(
+        "plugins.installations.remove",
+        &["plugins", "installations", "remove"],
+        &[R("system.plugin_installations.delete")],
+        &[
+            Arg::pos("installation_id"),
+            Arg::opt("--teardown", "teardown"),
+            KEY,
+        ],
+        "Removes an installation; its running provider drains (the default) or is cancelled.",
+    ),
+    node(
+        "plugins.installations.revoke",
+        &["plugins", "installations", "revoke"],
+        &[R("system.plugin_installations.revoke")],
+        &[
+            Arg::pos("installation_id"),
+            Arg::req("--reason", "text"),
+            Arg::opt("--mode", "teardown"),
+            KEY,
+        ],
+        "Revokes an installation with a reason; its running provider drains (the default) or is cancelled.",
+    ),
+    node(
         "plugins.install",
         &["plugins", "install"],
         &[R("system.plugin_installations.create")],
@@ -778,6 +892,37 @@ pub(crate) const COMMANDS: &[Command] = &[
         ),
     ]),
     node(
+        "service-upgrades.list",
+        &["service-upgrades", "list"],
+        &[R("system.service_upgrades.list")],
+        &[],
+        "Lists the node's service upgrades (a reserved row, stage D1: the node answers 501).",
+    )
+    .exits(&[(9, "the reserved row: 501 ERR_FEATURE_PLANNED")]),
+    node(
+        "service-upgrades.show",
+        &["service-upgrades", "show"],
+        &[R("system.service_upgrades.get")],
+        &[Arg::pos("upgrade_id")],
+        "One service upgrade's view: its state and, once failed, its failure.",
+    ),
+    node(
+        "service-upgrades.cancel",
+        &["service-upgrades", "cancel"],
+        &[R("system.service_upgrades.cancel")],
+        &[Arg::pos("upgrade_id"), KEY],
+        "Cancels a service upgrade (a reserved row, stage D1: the node answers 501).",
+    )
+    .exits(&[(9, "the reserved row: 501 ERR_FEATURE_PLANNED")]),
+    node(
+        "upgrades.list",
+        &["upgrades", "list"],
+        &[R("system.upgrades.list")],
+        &[],
+        "Lists the node's core upgrades (a reserved row, stage M1: the node answers 501).",
+    )
+    .exits(&[(9, "the reserved row: 501 ERR_FEATURE_PLANNED")]),
+    node(
         "upgrades.plan",
         &["upgrades", "plan"],
         &[R("system.upgrades.create")],
@@ -802,9 +947,38 @@ pub(crate) const COMMANDS: &[Command] = &[
         "upgrades.show",
         &["upgrades", "show"],
         &[R("system.upgrades.get")],
-        &[Arg::pos("upgrade_id")],
-        "One core upgrade.",
-    ),
+        &[
+            Arg::pos("upgrade_id"),
+            Arg::switch("--wait"),
+            Arg::opt("--wait-timeout-s", "wait_timeout_seconds").cond(),
+        ],
+        "One core upgrade; --wait reads it every 2 s until completed, cancelled, reverted or failed (a limit reached \
+         first exits 17).",
+    )
+    .ex(&[
+        &["upgrades", "show", "op_00000000000000000000000001"],
+        &[
+            "upgrades",
+            "show",
+            "op_00000000000000000000000001",
+            "--wait",
+            "--wait-timeout-s",
+            "600",
+        ],
+    ])
+    .exits(&[
+        (0, "the view; with --wait, completed"),
+        (2, "--wait-timeout-s above 3600 s or below 1 s, or without --wait"),
+        (
+            13,
+            "--wait: cancelled or reverted_uncommitted (nothing of the upgrade is in effect), or no view read by the \
+             limit",
+        ),
+        (
+            17,
+            "--wait: still in progress at the limit; the upgrade continues on the node and result is the last view",
+        ),
+    ]),
     node(
         "console.bindings.show",
         &["console", "bindings", "show"],
@@ -823,7 +997,8 @@ pub(crate) const COMMANDS: &[Command] = &[
             Arg::opt("--groups", "channel_groups"),
             KEY,
         ],
-        "Registers the card with a console; the 202 names the user code and the card's fingerprint.",
+        "Registers the card with a console; the 202 names the user code, the card's fingerprint and its request nonce \
+         digest (request_nonce_sha256), the approval's inputs.",
     ),
     node(
         "login",
@@ -926,6 +1101,137 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[R("namespaces.observability.metrics.get")],
         &[CLUSTER, Arg::req("--namespace", "namespace_id")],
         "A namespace's metrics (Prometheus text), or `not recorded (recorder cap)`.",
+    ),
+    // S2.19 slice 11: the namespace's security profile and role bindings, cluster authority only (CP-023 judges each)
+    cluster(
+        "namespace.security-profile.set",
+        &["namespace", "security-profile", "set"],
+        &[R("namespaces.security_profile.update")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--file", "path"),
+            Arg::req("--if-match", "profile_revision"),
+            KEY,
+        ],
+        "Replaces a namespace's encryption and compression defaults with the file's document, at the profile's revision.",
+    ),
+    cluster(
+        "namespace.role-bindings.grant",
+        &["namespace", "role-bindings", "grant"],
+        &[R("namespaces.role_bindings.create")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--principal", "principal_id"),
+            Arg::req("--role", "namespace_role"),
+            KEY,
+        ],
+        "Grants a principal a built-in namespace role (the tenant root only).",
+    ),
+    cluster(
+        "namespace.role-bindings.revoke",
+        &["namespace", "role-bindings", "revoke"],
+        &[R("namespaces.role_bindings.revoke")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::pos("role_binding_id"),
+            KEY,
+        ],
+        "Revokes one of a namespace's role bindings (the tenant root only).",
+    ),
+    // S2.19 slice 13: the cluster's membership, system role bindings and ingress groups, cluster authority only
+    cluster(
+        "system.membership.show",
+        &["system", "membership", "show"],
+        &[R("system.membership.get")],
+        &[CLUSTER],
+        "The cluster's storage membership: its epoch, protocol floor, members and the record's ETag (r0 before the \
+         first declare).",
+    ),
+    cluster(
+        "system.membership.declare",
+        &["system", "membership", "declare"],
+        &[R("system.membership.members.declare")],
+        &[
+            CLUSTER,
+            Arg::pos("node_id"),
+            Arg::req("--if-match", "membership_revision"),
+            KEY,
+        ],
+        "Declares a storage node a member of the cluster, at the membership record's revision (0 creates the record).",
+    ),
+    cluster(
+        "system.membership.drain",
+        &["system", "membership", "drain"],
+        &[R("system.membership.members.drain")],
+        &[
+            CLUSTER,
+            Arg::pos("node_id"),
+            Arg::req("--if-match", "membership_revision"),
+            KEY,
+        ],
+        "Drains an active or joining storage member, at the membership record's revision.",
+    ),
+    cluster(
+        "system.membership.remove",
+        &["system", "membership", "remove"],
+        &[R("system.membership.members.remove")],
+        &[
+            CLUSTER,
+            Arg::pos("node_id"),
+            Arg::req("--if-match", "membership_revision"),
+            KEY,
+        ],
+        "Removes a drained, fenced or declared storage member for good (a tombstone), at the membership record's \
+         revision.",
+    ),
+    cluster(
+        "system.role-bindings.grant",
+        &["system", "role-bindings", "grant"],
+        &[R("system.role_bindings.create")],
+        &[
+            CLUSTER,
+            Arg::req("--principal", "principal_id"),
+            Arg::req("--role", "system_role"),
+            Arg::opt("--not-after", "rfc3339_millis"),
+            KEY,
+        ],
+        "Grants a system-home principal a built-in system role at System scope (a super administrator, or the system \
+         root's first grant).",
+    ),
+    cluster(
+        "system.ingress-groups.show",
+        &["system", "ingress-groups", "show"],
+        &[R("system.ingress_groups.get")],
+        &[CLUSTER, Arg::pos("ingress_group_id")],
+        "One ingress group's network desired state and its record's ETag.",
+    ),
+    cluster(
+        "system.ingress-groups.frontend-config",
+        &["system", "ingress-groups", "frontend-config"],
+        &[R("system.ingress_groups.frontend_config")],
+        &[
+            CLUSTER,
+            Arg::pos("ingress_group_id"),
+            Arg::req("--frontend", "frontend_token"),
+        ],
+        "The rendered HAProxy configuration of one customer-managed frontend of an ingress group, with its digest.",
+    ),
+    cluster(
+        "system.ingress-groups.apply",
+        &["system", "ingress-groups", "apply"],
+        &[R("system.ingress_groups.update")],
+        &[
+            CLUSTER,
+            Arg::pos("ingress_group_id"),
+            Arg::req("--file", "path"),
+            Arg::req("--if-match", "ingress_revision"),
+            KEY,
+        ],
+        "Creates or replaces an ingress group's network desired state with the file's document, at the record's \
+         revision (0 creates only).",
     ),
     node(
         "logout",
@@ -1041,11 +1347,31 @@ pub(crate) const COMMANDS: &[Command] = &[
         "development.explain",
         &["development", "explain"],
         &[
-            Arg::req("--request", "request_id"),
+            Arg::opt("--request", "request_id").cond(),
+            Arg::opt("--job", "processing_job_id").cond(),
             Arg::req("--mount", "path"),
         ],
-        "A request's causal explanation, read from the local span spools (no route).",
-    ),
+        "A request's causal explanation (--request), or a processing job's attempts and origin request (--job), \
+         read from the local span spools (no route).",
+    )
+    .ex(&[
+        &[
+            "development",
+            "explain",
+            "--request",
+            "rq_0123456789abcdefghijklmnop",
+            "--mount",
+            "/var/tmp/nv-stxctl-example",
+        ],
+        &[
+            "development",
+            "explain",
+            "--job",
+            "jb_00000000000000000000000001",
+            "--mount",
+            "/var/tmp/nv-stxctl-example",
+        ],
+    ]),
     offline(
         "development.traces",
         &["development", "traces"],
@@ -1088,6 +1414,19 @@ pub(crate) const COMMANDS: &[Command] = &[
         &["core", "disable"],
         &[],
         "Disables the core's units (root on the card; no route).",
+    ),
+    // S5.3 (WP-D4-03 task 2): SEAM-19 §3.15's target-independent steps over one .nvx, the console precheck path
+    offline(
+        "package.verify",
+        &["package", "verify"],
+        &[
+            Arg::pos("path"),
+            Arg::req("--trust-policy", "path"),
+            Arg::opt("--trust-timestamp", "path"),
+            OUTPUT,
+        ],
+        "Verifies a signed .nvx against a trust policy, offline (no node, no route): the signature, provenance, \
+         freshness and anti-rollback steps in production mode; steps 5-8 need a target and are left to the card.",
     ),
     local(
         MgmtLocal,
@@ -1176,6 +1515,15 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[Arg::switch("--apply"), TOKEN, OUTPUT, SOCKET],
         "Plans, or with --apply runs, the in-place host-journal rebuild.",
     ),
+    local(
+        RecoveryLocal,
+        "recovery.control-state.create",
+        &["recovery", "control-state", "create"],
+        &[R("recovery.control_state.create")],
+        &[TOKEN, SOCKET],
+        "Creates the recovery control state (a reserved row, stage D1: the node answers 501).",
+    )
+    .exits(&[(9, "the reserved row: 501 ERR_FEATURE_PLANNED")]),
     // --- S3-served admin operations (SigV4 to the lb) ---
     s3(
         "grant.create",
@@ -1426,10 +1774,12 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[
             Arg::pos("user_code"),
             Arg::req("--fingerprint", "fingerprint"),
+            Arg::req("--request-nonce-sha256", "hex64"),
             Arg::opt("--actions", "action_names"),
             Arg::opt("--reason", "text"),
         ],
-        "Approves the pending authorization under a user code, for the card with that fingerprint.",
+        "Approves the pending authorization under a user code, for the card with that fingerprint and request nonce \
+         digest (both from the card's `console register` answer).",
     ),
     console(
         "console.authorizations.deny",
@@ -1859,6 +2209,31 @@ pub(crate) const COMMANDS: &[Command] = &[
         "Captures a controlled core dump of an installation's provider process on a session card.",
     ),
     console(
+        "console.dev.sessions.profiles.start",
+        &["console", "dev", "sessions", "profiles", "start"],
+        &[D("dev.sessions.cards.profiles.create")],
+        &[
+            DS,
+            Arg::pos("node_id"),
+            Arg::req("--installation", "installation_id"),
+            Arg::req("--seconds", "profile_seconds"),
+            Arg::opt("--hz", "hz"),
+        ],
+        "Takes a CPU profile (perf.data) of an installation's provider process on a session card; fetch it with dumps fetch.",
+    ),
+    console(
+        "console.dev.sessions.dumps.fetch",
+        &["console", "dev", "sessions", "dumps", "fetch"],
+        &[D("dev.sessions.cards.dumps.core.get")],
+        &[
+            DS,
+            Arg::pos("node_id"),
+            Arg::pos("capture_id"),
+            Arg::req("--out", "new_file"),
+        ],
+        "Fetches a controlled dump's core file into a new 0600 file, checked against the card's recorded SHA-256.",
+    ),
+    console(
         "console.dev.sessions.dumps.list",
         &["console", "dev", "sessions", "dumps", "list"],
         &[D("dev.sessions.cards.dumps.list")],
@@ -1974,6 +2349,13 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[D("dev.sessions.bundles.get")],
         &[DS, SEQ],
         "One reproduction bundle.",
+    ),
+    console(
+        "console.dev.bundles.export",
+        &["console", "dev", "bundles", "export"],
+        &[D("dev.sessions.bundles.export")],
+        &[DS, SEQ],
+        "A captured bundle's document, after the console's canary scan.",
     ),
     console(
         "console.dev.core-bootstraps.record",
@@ -2175,9 +2557,63 @@ pub(crate) const COMMANDS: &[Command] = &[
             Arg::req("--fault-max-hits", "count"),
             Arg::req("--fault-expires", "milliseconds"),
             Arg::opt("--fault-cleanup", "fault_cleanup"),
+            Arg::opt("--fault-selector-namespace", "namespace_id").cond(),
+            Arg::opt("--fault-selector-bucket", "bucket_id").cond(),
+            Arg::opt("--fault-selector-key-prefix", "key_prefix").cond(),
         ],
-        "Arms a failpoint on a session card.",
-    ),
+        "Arms a failpoint on a session card; a nv-stx-storage fault takes all three --fault-selector-* options, and \
+         no other service's does.",
+    )
+    .ex(&[
+        &[
+            "console",
+            "dev",
+            "faults",
+            "create",
+            "ds_00000000000000000000000001",
+            "--failpoint",
+            "io.put.before_publish",
+            "--fault-card",
+            "nd_00000000000000000000000001",
+            "--fault-service",
+            "nv-stx-agent",
+            "--fault-action",
+            "crash",
+            "--fault-trigger",
+            "always",
+            "--fault-max-hits",
+            "1",
+            "--fault-expires",
+            "60000",
+        ],
+        &[
+            "console",
+            "dev",
+            "faults",
+            "create",
+            "ds_00000000000000000000000001",
+            "--failpoint",
+            "io.w6.before_commit",
+            "--fault-card",
+            "nd_00000000000000000000000001",
+            "--fault-service",
+            "nv-stx-storage",
+            "--fault-action",
+            "error:IO_COMMIT_AMBIGUOUS",
+            "--fault-trigger",
+            "always",
+            "--fault-max-hits",
+            "1",
+            "--fault-expires",
+            "60000",
+            "--fault-selector-namespace",
+            "ns_00000000000000000000000001",
+            "--fault-selector-bucket",
+            "bk_00000000000000000000000001",
+            "--fault-selector-key-prefix",
+            "docs/",
+        ],
+    ]),
     console(
         "console.dev.faults.list",
         &["console", "dev", "faults", "list"],
@@ -2237,6 +2673,11 @@ pub(crate) const VALUES: &[Value] = &[
     v("build_profile", "dev or release", "dev"),
     v("bundle_label", "a bundle label", "repro-1"),
     v("bytes", "a size in bytes, a decimal", "1024"),
+    v(
+        "capture_id",
+        "a development capture ID (cp_…)",
+        "cp_00000000000000000000000001",
+    ),
     v(
         "channel_groups",
         "a comma-separated list of 1-16 unique channel group names",
@@ -2331,6 +2772,12 @@ pub(crate) const VALUES: &[Value] = &[
         "lab-cards",
     ),
     v("heartbeat", "driver or session", "driver"),
+    v("hz", "samples per second, 1..=999 (default 99)", "99"),
+    v(
+        "frontend_token",
+        "a frontend name, a SEAM-12 token: 1-32 of [a-z0-9_-], starting with a letter",
+        "public",
+    ),
     v(
         "hex64",
         "64 lowercase hex digits",
@@ -2362,9 +2809,25 @@ pub(crate) const VALUES: &[Value] = &[
         "60",
     ),
     v(
+        "ingress_group_id",
+        "an ingress group ID (ig_…)",
+        "ig_00000000000000000000000001",
+    ),
+    v(
+        "ingress_revision",
+        "an ingress group record's revision (the ETag show reports, r<n> without the r), a decimal; 0 creates the \
+         group only if it is absent",
+        "1",
+    ),
+    v(
         "installation_id",
         "a plugin installation ID (in_…)",
         "in_00000000000000000000000001",
+    ),
+    v(
+        "installation_revision",
+        "an installation's revision, the ETag installations show reports, a decimal",
+        "2",
     ),
     v("instance", "a provider instance name (cp-NNN)", "cp-023"),
     v(
@@ -2384,6 +2847,12 @@ pub(crate) const VALUES: &[Value] = &[
     ),
     v("max_keys", "1..=256", "10"),
     v(
+        "membership_revision",
+        "the membership record's revision (the ETag show reports, r<n> without the r), a decimal; 0 only on a \
+         declare before the record exists, otherwise at least 1",
+        "1",
+    ),
+    v(
         "milliseconds",
         "a duration in milliseconds, a decimal",
         "60000",
@@ -2392,6 +2861,11 @@ pub(crate) const VALUES: &[Value] = &[
         "namespace_id",
         "a namespace ID (ns_…)",
         "ns_00000000000000000000000001",
+    ),
+    v(
+        "namespace_role",
+        "a built-in namespace role: namespace.admin or namespace.key-admin",
+        "namespace.admin",
     ),
     v(
         "new_file",
@@ -2457,11 +2931,27 @@ pub(crate) const VALUES: &[Value] = &[
         "a principal ID (pr_…)",
         "pr_0000000000000000000000000z",
     ),
+    v(
+        "processing_job_id",
+        "a processing job ID (jb_ and 26 of [0-9a-z]): a hook delivery job",
+        "jb_00000000000000000000000001",
+    ),
     v("profile", "a profile name", "lab"),
+    v("profile_seconds", "whole seconds, 1..=5", "2"),
     v(
         "profile_install",
         "<sha256:…>[=<instance>]: a pinned release and, for a provider, its instance (a plugin names none)",
         "sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff=cp-024",
+    ),
+    v(
+        "profile_revision",
+        "a namespace security profile's revision (its ETag r<n> without the r), a decimal, at least 1",
+        "2",
+    ),
+    v(
+        "rfc3339_millis",
+        "an RFC 3339 UTC time with milliseconds, YYYY-MM-DDTHH:MM:SS.mmmZ",
+        "2026-12-31T00:00:00.000Z",
     ),
     v(
         "request_id",
@@ -2469,6 +2959,11 @@ pub(crate) const VALUES: &[Value] = &[
         "rq_0123456789abcdefghijklmnop",
     ),
     v("revision", "a console revision, 3 or r3", "3"),
+    v(
+        "role_binding_id",
+        "a role binding ID (rb_…)",
+        "rb_00000000000000000000000001",
+    ),
     v("run_seconds", "whole seconds, 1..=1800", "15"),
     v("s3_endpoint", "<host>:<port>", "s3.example:9443"),
     v("scenario", "a scenario code/name", "mgt/login"),
@@ -2525,6 +3020,11 @@ pub(crate) const VALUES: &[Value] = &[
     ),
     v("subject", "a ref-keypair subject", "alice"),
     v(
+        "system_role",
+        "a built-in system role: system.super-admin or system.infrastructure-admin",
+        "system.infrastructure-admin",
+    ),
+    v(
         "target_triple",
         "a target triple",
         "aarch64-unknown-linux-gnu",
@@ -2534,6 +3034,7 @@ pub(crate) const VALUES: &[Value] = &[
         "a tenant ID (tn_…)",
         "tn_00000000000000000000000001",
     ),
+    v("teardown", "drain (the default) or cancel", "cancel"),
     v(
         "test_endpoint",
         "an external test endpoint a session may reach (a URL or host:port)",
@@ -2684,6 +3185,18 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "namespaces.buckets.plugin_bindings.disable",
         "PluginBindingChanged",
     ),
+    (
+        "namespaces.buckets.plugin_bindings.config.get",
+        "PluginBindingConfig",
+    ),
+    (
+        "namespaces.buckets.plugin_bindings.config.update",
+        "PluginBindingConfig",
+    ),
+    (
+        "namespaces.buckets.plugin_bindings.get",
+        "PluginBindingView",
+    ),
     ("namespaces.buckets.version_counts.get", "VersionCounts"),
     (
         "namespaces.security_profile.update",
@@ -2697,9 +3210,15 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "BackupPolicyVerifyResult",
     ),
     ("namespaces.backup_policies.get", "BackupPolicyView"),
+    ("namespaces.backups.create", "BackupCheckpointView"),
+    ("namespaces.backups.get", "BackupCheckpointView"),
     ("namespaces.limits.get", "LimitsView"),
     ("namespaces.limits.update", "LimitsWritten"),
+    ("namespaces.buckets.integrity.get", "BucketIntegrityView"),
+    ("namespaces.buckets.integrity.update", "BucketIntegrityView"),
     ("namespaces.observability.racks.read", "RacksSnapshot"),
+    ("namespaces.keys.list", "KeyList"),
+    ("namespaces.keys.get", "KeyDetail"),
     (
         "namespaces.observability.racks.sessions.create",
         "RacksSessionTicket",
@@ -2719,12 +3238,35 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "tenants.plugin_installations.disable",
         "TenantInstallationChanged",
     ),
+    ("tenants.plugin_installations.get", "TenantInstallationView"),
+    (
+        "tenants.plugin_installations.list",
+        "TenantInstallationList",
+    ),
     ("tenants.usage.get", "UsageView"),
+    ("tenants.get", "TenantView"),
+    ("tenants.list", "TenantList"),
+    ("namespaces.buckets.get", "BucketView"),
+    ("namespaces.buckets.list", "BucketList"),
+    ("tenants.users.get", "UserView"),
+    ("tenants.users.list", "UserList"),
+    ("tenants.namespaces.list", "NamespaceList"),
+    ("namespaces.get", "NamespaceView"),
+    ("tenants.users.create", "TenantUserCreated"),
+    ("tenants.users.limits.get", "UserLimitsView"),
+    ("tenants.users.limits.update", "UserLimitsWritten"),
+    (
+        "tenants.users.s3_credentials.create",
+        "TenantUserS3CredentialCreated",
+    ),
     ("system.ingress_groups.get", "IngressGroupView"),
     (
         "system.ingress_groups.frontend_config",
         "FrontendConfigView",
     ),
+    ("system.ingress_groups.update", "IngressGroupView"),
+    ("system.time_policy.get", "TimePolicyView"),
+    ("system.time_policy.update", "TimePolicyView"),
     ("system.membership.get", "MembershipView"),
     ("system.membership.members.declare", "MembershipDeclared"),
     ("system.membership.members.drain", "MembershipMemberChanged"),

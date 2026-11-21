@@ -9,8 +9,9 @@
 //! Pilot status: the `schema_id`s `0x030D`/`0x030E` are this pilot's allocation in MD's `0x03xx` range. The §3.6.11
 //! table rows, a `multipart.v1.proto`, the generated `key-layout.v1.toml` `schemas` entries and reference-laid golden
 //! fixtures are owed with the seam text; until then these structs are the only definition of the bytes. Fields a
-//! slice cannot fill yet stay at their zero or empty value; the two whose bytes no seam defines yet (`writer_fence`,
-//! `receipt_set_ref`) are refused when non-empty, as R6 refuses `required_receipts`.
+//! slice cannot fill yet stay at their zero or empty value; `receipt_set_ref`, whose bytes no seam defines yet, is
+//! refused when non-empty, as R6 refuses `required_receipts`. `writer_fence` is empty or a
+//! [`super::writer_lock::WriterFencePin`] form (S5.12 steps 2a and 2b).
 
 use super::publication::{
     Body, Checksum, ChecksumScope, MAX_CHECKSUM_LEN, MAX_CONTENT_TYPE_LEN, MAX_ETAG_LEN,
@@ -147,7 +148,9 @@ pub struct MultipartUpload {
     /// The pinned `BucketEncryptionProfileId` (explicit none is a profile, never absence).
     #[prost(bytes = "vec", tag = "11")]
     pub encryption_profile: Vec<u8>,
-    /// SEAM-06 `WriterFenceRef`; empty in v1 (no bytes defined yet).
+    /// SEAM-06 `WriterFenceRef`: a `writer_lock::WriterFencePin` form pinned at Create (S5.12 step 2a; the lock
+    /// holder's own Create pins the held form, step 2b); empty for an upload created before step 2a (not pinned: its
+    /// Complete keeps only `Guard::NoWriterLock`).
     #[prost(bytes = "vec", tag = "12")]
     pub writer_fence: Vec<u8>,
     #[prost(bytes = "vec", tag = "13")]
@@ -264,9 +267,9 @@ impl Body for MultipartUpload {
             &self.encryption_profile,
             "encryption_profile is not a 16-byte non-zero id",
         )?;
-        if !self.writer_fence.is_empty() {
-            return Err(bad("writer_fence is not part of v1"));
-        }
+        // SEAM-06 INV-LK-05: S5.12 step 2a, writer_fence is empty (not pinned: an upload created before the pin) or a
+        // WriterFencePin form (absent, released or, step 2b, held); an unknown form is refused, never read as not pinned
+        crate::records::writer_lock::WriterFencePin::from_bytes(&self.writer_fence)?;
         at_most(
             &self.content_type,
             MAX_CONTENT_TYPE_LEN,

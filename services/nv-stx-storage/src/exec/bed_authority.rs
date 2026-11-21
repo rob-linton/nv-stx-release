@@ -21,7 +21,6 @@ use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::{
     exec_facts_of, read_exec_facts, read_exec_facts_at, read_exec_facts_held, read_job_facts,
     read_part_facts_at, read_put_facts_at,
 };
-#[cfg(feature = "dev-gate")]
 use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::{
     OwnerReadFacts, OwnerSource, read_owner_sources,
 };
@@ -337,13 +336,42 @@ impl<S: PolicyStateStore, G: GuardStandIns> ExecReads<S, G> {
         .map_err(|e| read_failed(&e, scope))
     }
 
+    /// (S4.18 T2-1c-1) A backup writer's target: the ticket's `policy`, its Destination and that Destination's bucket
+    /// (named by `bucket_of`) in `scope`, in one snapshot (CP-019 `read_backup_write_target`); `Ok(None)` is concealed.
+    ///
+    /// # Errors
+    /// `ReadFailed` when the snapshot or a record read fails.
+    pub(crate) async fn backup_write_target<F>(
+        &self,
+        scope: &NamespaceScope,
+        policy: nv_stx_types::id::BackupPolicyId,
+        bucket_of: F,
+    ) -> Result<
+        Option<nv_stx_cp_019_tikv_metadata::lb_adapter::backup_read::BackupWriteView>,
+        ReadFailed,
+    >
+    where
+        F: FnOnce(
+            &nv_stx_metadata::records::destination::Destination,
+        ) -> Option<nv_stx_types::name::BucketName>,
+    {
+        nv_stx_cp_019_tikv_metadata::lb_adapter::backup_read::read_backup_write_target(
+            &self.store,
+            &self.stand_ins,
+            scope,
+            policy,
+            bucket_of,
+        )
+        .await
+        .map_err(|e| read_failed(&e, scope))
+    }
+
     /// (S3.5 slice 4) A derived publication's owner read: `owner`'s policy facts for each of `sources` in `scope`, in
     /// one snapshot (CP-019 `read_owner_sources`). As [`Self::job_facts`], no peer is involved.
     ///
     /// # Errors
     /// The failed read's code (logged with the scope IDs only): the caller retries an outage and refuses stored state
     /// that fails its checks.
-    #[cfg(feature = "dev-gate")]
     pub(crate) async fn owner_sources(
         &self,
         scope: &NamespaceScope,

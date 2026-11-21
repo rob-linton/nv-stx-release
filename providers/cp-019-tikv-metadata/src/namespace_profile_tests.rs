@@ -40,7 +40,7 @@ use nv_stx_metadata::records::tenant_record::{
 use nv_stx_types::id::{OutboxEventId, PrincipalId};
 use nv_stx_types::profile::{MetadataValueProtection, TrustClass};
 
-fn selected() -> EncryptionDefaultBody {
+pub(super) fn selected() -> EncryptionDefaultBody {
     let pr = |id: &str| {
         Some(ProfileRefBody {
             id: id.to_string(),
@@ -1179,3 +1179,10 @@ mod role_binding_admin;
 // S4.21: the evaluate's namespace authorization read (purpose 28), on these fixtures
 #[path = "namespace_authz_tests.rs"]
 mod namespace_authz;
+
+// q143 PR 3: the root's bucket-integrity read and write (purpose 36), on these fixtures
+#[path = "bucket_integrity_tests.rs"]
+mod bucket_integrity;
+// S4.8 task 3 slice B: the compression default, from the forwarded update to the new bucket's context
+#[path = "namespace_profile_compression_tests.rs"]
+mod compression;

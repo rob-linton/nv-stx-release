@@ -21,6 +21,12 @@
 //!   summary; nv-stx3's (a)), `revocation_floor` 0 (b), the schema digest the caller pins for the staged release (its
 //!   admitted descriptor's, or all-zero for a configless release, (d); slice 2); the T2 event appended through `audit_t2::append_admin_audit` (a reserve floor is `TEL_AUDIT_RESERVE_FULL`
 //!   and the whole transaction rolls back); and the `0x0B` record naming the installation. All or nothing.
+//! - **Reads** (S3.6 task 1: [`read_tenant_installation`], [`list_tenant_installations`]). The same scope and the same
+//!   owner check, in one transaction that writes nothing and is rolled back, the owner check and the read in its one
+//!   snapshot, both always run. The route's action must be in the tenant root's closed implicit set
+//!   (`nv_stx_auth::catalogue::tenant_root_holds`). Every refusal of the caller, an absent ID and another tenant's ID
+//!   are the same `ERR_CONCEALED_NOT_FOUND`. The list is one range read of the scope tenant's own `0x07` prefix, whole
+//!   up to [`MAX_LISTED_INSTALLATIONS`] and `MD_BOUND_EXCEEDED` past it (no paging, no continuation).
 //!
 //! S2.7 task 3 lend: the tenant root's enable and disable of an existing installation ([`change_tenant_installation`],
 //! the inner `metadata.tenant_plugin_installations.enable` and `.disable`), under the same scope, owner check and
@@ -44,7 +50,7 @@ use nv_stx_errors::{NvStxError, err, ext, md};
 use nv_stx_metadata::authority::GuardedTxn;
 use nv_stx_metadata::authority::{
     AdminIdempotencyKey, AdminIdempotencyRecord, MdError, MetadataAuthority, MetadataScope,
-    PrincipalKey, ScopePurpose, TenantInstallationKey, TenantRecordKey, TxnOptions,
+    PrincipalKey, ScopePurpose, ScopedRange, TenantInstallationKey, TenantRecordKey, TxnOptions,
 };
 use nv_stx_metadata::records::cluster_session::{PRINCIPAL_ACTIVE, PrincipalRecord};
 use nv_stx_metadata::records::idempotency::{IdempotencyRecord, idem_key_of};
@@ -159,7 +165,26 @@ async fn owner_check<T: GuardedTxn + Send>(
     txn: &mut T,
     scope: &MetadataScope,
     idem: &InstallationIdempotency,
-    op: &'static str,
+) -> Result<(), MdError> {
+    owner_check_as(
+        txn,
+        scope,
+        idem.actor,
+        idem.principal_state_generation,
+        true,
+    )
+    .await
+}
+
+/// [`owner_check`] for `actor` at `principal_state_generation` (the reads have no idempotency binding). `locked`: the
+/// create's locking reads; a get or list reads plainly, in the transaction's one snapshot (nv-stx5's condition C3).
+/// (S4.19 task 1) The tenant reads ([`crate::tenants`]) run it too, under their `LimitsAdmin` scope.
+pub(crate) async fn owner_check_as<T: GuardedTxn + Send>(
+    txn: &mut T,
+    scope: &MetadataScope,
+    actor_id: PrincipalId,
+    principal_state_generation: u64,
+    locked: bool,
 ) -> Result<(), MdError> {
     let tenant = scope
         .tenant_id()
@@ -172,36 +197,201 @@ async fn owner_check<T: GuardedTxn + Send>(
             e
         }
     };
-    // SEAM-14 INV-AUZ-62: (nv-stx7) locked reads, so a concurrent root transfer or suspension conflicts with this commit
-    let t = txn
-        .get_for_update::<TenantRecord>(&TenantRecordKey { tenant })
-        .await
-        .map_err(fault)?;
-    let p = txn
-        .get_for_update::<PrincipalRecord>(&PrincipalKey {
-            home: Some(tenant),
-            principal: idem.actor,
-        })
-        .await
-        .map_err(fault)?;
-    let actor = idem.actor.as_bytes().as_slice();
+    // SEAM-14 INV-AUZ-62: (nv-stx7) a write's locked reads, so a concurrent root transfer or suspension conflicts with
+    // its commit; a read commits nothing, so it reads in its snapshot and locks nothing
+    let tk = TenantRecordKey { tenant };
+    let pk = PrincipalKey {
+        home: Some(tenant),
+        principal: actor_id,
+    };
+    let (t, p) = if locked {
+        (
+            txn.get_for_update::<TenantRecord>(&tk)
+                .await
+                .map_err(fault)?,
+            txn.get_for_update::<PrincipalRecord>(&pk)
+                .await
+                .map_err(fault)?,
+        )
+    } else {
+        (
+            txn.get::<TenantRecord>(&tk).await.map_err(fault)?,
+            txn.get::<PrincipalRecord>(&pk).await.map_err(fault)?,
+        )
+    };
+    let actor = actor_id.as_bytes().as_slice();
     // SEAM-14 INV-AUZ-62: the Active tenant's root, Active at its session's generation, homed in that tenant
     let root = matches!((&t, &p), (Some(t), Some(p))
         if t.record.state == TENANT_ACTIVE
             && t.record.root_principal.as_slice() == actor
             && p.record.state == PRINCIPAL_ACTIVE
-            && p.record.state_generation == idem.principal_state_generation
+            && p.record.state_generation == principal_state_generation
             && p.record.principal_id.as_slice() == actor
             && p.record.home_tenant_id.as_slice() == tenant.as_bytes().as_slice());
     if root {
         Ok(())
     } else {
         tracing::info!(
-            op,
-            "tenant installation route refused: the caller is not this tenant's active root"
+            purpose = ?scope.purpose(),
+            "tenant root check refused: the caller is not this tenant's active root"
         );
         Err(concealed())
     }
+}
+
+/// (S3.6 task 1) At most this many installations are listed; a tenant holding more is refused `MD_BOUND_EXCEEDED`,
+/// never truncated and never paged (no continuation exists, so none can carry anything of another tenant).
+pub const MAX_LISTED_INSTALLATIONS: u32 = 128;
+
+/// (S3.6 task 1) A read's caller, as the agent filled SEAM-17 §3.2.1 fields 4 and 14, and the route's action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InstallationReader<'a> {
+    /// The dispatch's principal; equal to the scope's actor.
+    pub actor: PrincipalId,
+    /// The Principal `0x04` state generation the session was verified at (≥ 1).
+    pub principal_state_generation: u64,
+    /// The route's `ActionId` text: one of the tenant root's implicit reads (`nv_stx_auth::catalogue`).
+    pub action: &'a str,
+}
+
+/// The read's scope and caller checks, before anything is read.
+fn check_reader(scope: &MetadataScope, reader: &InstallationReader<'_>) -> Result<(), MdError> {
+    // SEAM-03 INV-MD-02: only the grant's scope, naming the dispatch's actor
+    if scope.purpose() != ScopePurpose::InstallationAdmin
+        || scope.tenant_id().is_none()
+        || scope.profile_actor() != Some(&reader.actor)
+    {
+        return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+    }
+    if reader.principal_state_generation == 0 {
+        return Err(NvStxError::builder(err::ERR_MALFORMED_MESSAGE).build());
+    }
+    Ok(())
+}
+
+/// What a read asks for.
+#[derive(Clone, Copy)]
+enum Ask {
+    One(InstallationId),
+    All,
+}
+
+/// `ask`'s rows under the transaction's scope: the one installation (absent: concealed), or every one of the tenant's
+/// (more than [`MAX_LISTED_INSTALLATIONS`]: `MD_BOUND_EXCEEDED`).
+async fn rows_of<T: GuardedTxn + Send>(
+    txn: &mut T,
+    ask: Ask,
+) -> Result<Vec<TenantInstallation>, MdError> {
+    match ask {
+        Ask::One(install) => txn
+            .get::<TenantInstallation>(&TenantInstallationKey { install })
+            .await?
+            .map(|v| vec![v.record])
+            .ok_or_else(concealed),
+        Ask::All => {
+            // SEAM-03 INV-MD-07: the codec builds the range under the scope's own tenant; the store's gate confines it
+            // to that prefix (`ScopeGate::scan_range`); one row past the cap is read to tell "exactly the cap" from more
+            let rows = txn
+                .scan(
+                    &ScopedRange::<TenantInstallation>::family(),
+                    MAX_LISTED_INSTALLATIONS.saturating_add(1),
+                )
+                .await?;
+            if rows.len() > usize::try_from(MAX_LISTED_INSTALLATIONS).unwrap_or(usize::MAX) {
+                tracing::warn!(
+                    cap = MAX_LISTED_INSTALLATIONS,
+                    "tenant installation list refused: the tenant holds more installations than one answer carries"
+                );
+                return Err(NvStxError::builder(md::MD_BOUND_EXCEEDED).build());
+            }
+            Ok(rows.into_iter().map(|(_, v)| v.record).collect())
+        }
+    }
+}
+
+/// Runs `ask` and the owner check in one transaction that writes nothing and is rolled back, both in its one snapshot.
+/// The owner check's refusal wins over whatever the read answered, and both always run, so a caller who is not the root
+/// takes the same path as the root asking for an absent row (nv-stx7's condition 1).
+async fn read_as_root<A>(
+    authority: &A,
+    scope: &MetadataScope,
+    reader: &InstallationReader<'_>,
+    ask: Ask,
+) -> Result<Vec<TenantInstallation>, MdError>
+where
+    A: MetadataAuthority,
+    for<'t> A::Txn<'t>: Send,
+{
+    check_reader(scope, reader)?;
+    // SEAM-14 OD-AUZ-30: (nv-stx7's condition 2) only the tenant root's closed implicit set, matched exactly
+    let holds = nv_stx_auth::catalogue::tenant_root_holds(reader.action);
+    let mut txn = authority
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let owner = owner_check_as(
+        &mut txn,
+        scope,
+        reader.actor,
+        reader.principal_state_generation,
+        false,
+    )
+    .await;
+    let got = rows_of(&mut txn, ask).await;
+    // a read commits nothing
+    if let Err(e) = txn.rollback().await {
+        tracing::warn!(code = %e.code(), "tenant installation read: rollback failed");
+    }
+    match owner {
+        Ok(()) if holds => got,
+        Ok(()) => {
+            tracing::info!("tenant installation read refused: the action is not the root's");
+            Err(concealed())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// (S3.6 task 1) One installation of the scope's tenant, for that tenant's Active root at the session's generation.
+///
+/// # Errors
+/// - `MD_SCOPE_VIOLATION`: not an `InstallationAdmin` scope of one tenant naming `reader.actor`.
+/// - `ERR_MALFORMED_MESSAGE`: `principal_state_generation` is 0.
+/// - `ERR_CONCEALED_NOT_FOUND`: the owner check fails, the action is not the root's, or no such installation exists
+///   under the scope's tenant (another tenant's ID is absent here: its key is built under this tenant's header).
+/// - `MD_VALUE_MALFORMED` and the store's class for a stored row that does not read.
+pub async fn read_tenant_installation<A>(
+    authority: &A,
+    scope: &MetadataScope,
+    reader: &InstallationReader<'_>,
+    install: InstallationId,
+) -> Result<TenantInstallation, MdError>
+where
+    A: MetadataAuthority,
+    for<'t> A::Txn<'t>: Send,
+{
+    read_as_root(authority, scope, reader, Ask::One(install))
+        .await?
+        .pop()
+        .ok_or_else(concealed)
+}
+
+/// (S3.6 task 1) Every installation of the scope's tenant in key (installation ID) order, for that tenant's Active root
+/// at the session's generation: one range read of the tenant's own `0x07` prefix (the store's gate confines it), at
+/// most [`MAX_LISTED_INSTALLATIONS`].
+///
+/// # Errors
+/// As [`read_tenant_installation`], and `MD_BOUND_EXCEEDED` when the tenant holds more than
+/// [`MAX_LISTED_INSTALLATIONS`] (never a truncated list).
+pub async fn list_tenant_installations<A>(
+    authority: &A,
+    scope: &MetadataScope,
+    reader: &InstallationReader<'_>,
+) -> Result<Vec<TenantInstallation>, MdError>
+where
+    A: MetadataAuthority,
+    for<'t> A::Txn<'t>: Send,
+{
+    read_as_root(authority, scope, reader, Ask::All).await
 }
 
 async fn stage<T: GuardedTxn + Send, F>(
@@ -215,7 +405,7 @@ async fn stage<T: GuardedTxn + Send, F>(
 where
     F: FnOnce(&TenantInstallation) -> Result<(Vec<u8>, [u8; 16]), MdError> + Send,
 {
-    owner_check(txn, scope, idem, "create").await?;
+    owner_check(txn, scope, idem).await?;
     let key = AdminIdempotencyKey {
         actor_id: *idem.actor.as_bytes(),
         idem_key: idem_key_of(&idem.key_fingerprint),
@@ -463,7 +653,7 @@ where
         InstallationVerb::Disable => "disable",
     };
     // SEAM-14 INV-AUZ-62: the tenant root only, first, before the installation is read
-    owner_check(txn, scope, idem, op).await?;
+    owner_check(txn, scope, idem).await?;
     let key = AdminIdempotencyKey {
         actor_id: *idem.actor.as_bytes(),
         idem_key: idem_key_of(&idem.key_fingerprint),

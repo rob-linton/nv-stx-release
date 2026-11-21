@@ -417,6 +417,277 @@ fn a_missing_token_file_exits_unauthenticated_and_a_refused_one_stays_usage() {
 }
 
 const PU: &str = "pu_00000000000000000000000001";
+const IN: &str = "in_00000000000000000000000001";
+
+/// S2.19 slice 9: the request head `run` sends for `words` (one of the four keyed verbs), under `key`.
+fn slice9(client: &UploadClient<'_>, key: &str, words: &str) -> String {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let w: Vec<&str> = words.split(' ').collect();
+    let c = parse_argv(&[&g[..], &w[..]].concat()).unwrap().command;
+    let (method, path, if_match, body, _) = installation_request(&c).unwrap();
+    client
+        .route_head_tagged(
+            method,
+            &path,
+            if_match.as_deref(),
+            Some(key),
+            body.as_ref().map(Vec::len),
+        )
+        .unwrap()
+}
+
+/// S2.19 slice 9, ALLOW: the staged delete and the installation verbs parse to their commands (drain by default, the
+/// caller's key or none), and each builds exactly its request: method, path (the query's teardown word), If-Match,
+/// body and a replay line that never repeats the revoke's reason. DENY, nothing built: an ID that is not `in_…` (or a
+/// path-shaped one), a digest that is not `sha256:<64 hex>`, a desired state outside enabled|disabled, a teardown or
+/// mode outside drain|cancel, set-state without --desired or --if-match or with a non-decimal revision, revoke
+/// without --reason, and each verb's option on another verb.
+#[test]
+fn s219_slice9_the_installation_verbs_parse_and_build_their_requests() {
+    use nv_stx_mgmt_api::route::Method;
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let key = "ik_0123456789ABCDEFGHJKMNPQRS";
+    let digest = format!("sha256:{}", "0a".repeat(32));
+    assert_eq!(
+        parse(&["plugins", "installations", "show", IN]),
+        Ok(Command::InstallationShow(IN.to_owned()))
+    );
+    assert_eq!(
+        get_target(&Command::InstallationShow(IN.to_owned())).as_deref(),
+        Some("/v1/system/plugin-installations/in_00000000000000000000000001")
+    );
+    let staged = parse(&["plugins", "staged", "delete", &digest]).unwrap();
+    assert_eq!(
+        staged,
+        Command::StagedDelete {
+            artifact: digest.clone(),
+            key: None
+        }
+    );
+    let set = parse(&[
+        "plugins",
+        "installations",
+        "set-state",
+        IN,
+        "--desired",
+        "disabled",
+        "--if-match",
+        "2",
+        "--idempotency-key",
+        key,
+    ])
+    .unwrap();
+    assert_eq!(
+        set,
+        Command::InstallationSetState {
+            installation: IN.to_owned(),
+            desired: "disabled",
+            if_match: 2,
+            key: Some(key.to_owned()),
+        }
+    );
+    let remove = parse(&["plugins", "installations", "remove", IN]).unwrap();
+    assert_eq!(
+        remove,
+        Command::InstallationRemove {
+            installation: IN.to_owned(),
+            teardown: "drain",
+            key: None,
+        }
+    );
+    let revoke = parse(&[
+        "plugins",
+        "installations",
+        "revoke",
+        IN,
+        "--reason",
+        "compromised key",
+        "--mode",
+        "cancel",
+    ])
+    .unwrap();
+    assert_eq!(
+        revoke,
+        Command::InstallationRevoke {
+            installation: IN.to_owned(),
+            reason: "compromised key".to_owned(),
+            mode: "cancel",
+            key: None,
+        }
+    );
+    let base = "/v1/system/plugin-installations/in_00000000000000000000000001";
+    let (m, p, im, b, r) = installation_request(&staged).unwrap();
+    assert_eq!(
+        (m, p.as_str(), im, b),
+        (
+            Method::Delete,
+            format!("/v1/system/plugin-packages/staged/{digest}").as_str(),
+            None,
+            None
+        )
+    );
+    assert_eq!(r, format!("plugins staged delete {digest}"));
+    let (m, p, im, b, _) = installation_request(&set).unwrap();
+    assert_eq!(
+        (m, p.as_str(), im.as_deref()),
+        (Method::Patch, base, Some("\"r2\""))
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&b.unwrap()).unwrap(),
+        serde_json::json!({"desired_state": "disabled"})
+    );
+    let (m, p, im, b, _) = installation_request(&remove).unwrap();
+    assert_eq!(
+        (m, p, im, b),
+        (Method::Delete, format!("{base}?teardown=drain"), None, None)
+    );
+    let (m, p, im, b, r) = installation_request(&revoke).unwrap();
+    assert_eq!((m, p, im), (Method::Post, format!("{base}/revoke"), None));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&b.unwrap()).unwrap(),
+        serde_json::json!({"reason": "compromised key", "mode": "cancel"})
+    );
+    assert!(!r.contains("compromised"), "{r}");
+    assert!(installation_request(&Command::InstallationShow(IN.to_owned())).is_none());
+    // the head carries If-Match "2" and the key; the PATCH's body length
+    let client = UploadClient {
+        host_header: "h:1",
+        bearer: None,
+        user_agent: "t",
+    };
+    let head = slice9(
+        &client,
+        key,
+        &format!("plugins installations set-state {IN} --desired enabled --if-match 2"),
+    );
+    assert!(
+        head.starts_with(&format!("PATCH {base} HTTP/1.1\r\n")),
+        "{head}"
+    );
+    assert!(head.contains("If-Match: \"r2\"\r\n"), "{head}");
+    assert!(
+        head.contains(&format!("Idempotency-Key: {key}\r\n")),
+        "{head}"
+    );
+    // DENY: nothing parses
+    for bad in [
+        &["plugins", "installations", "show", "in_nope"][..],
+        &[
+            "plugins",
+            "installations",
+            "show",
+            "in_00000000000000000000000001/revoke",
+        ],
+        &["plugins", "installations", "show", PU],
+        &["plugins", "staged", "delete", "sha256:0a"],
+        &[
+            "plugins",
+            "installations",
+            "set-state",
+            IN,
+            "--if-match",
+            "2",
+        ],
+        &[
+            "plugins",
+            "installations",
+            "set-state",
+            IN,
+            "--desired",
+            "enabled",
+        ],
+        &[
+            "plugins",
+            "installations",
+            "set-state",
+            IN,
+            "--desired",
+            "removed",
+            "--if-match",
+            "2",
+        ],
+        &[
+            "plugins",
+            "installations",
+            "set-state",
+            IN,
+            "--desired",
+            "enabled",
+            "--if-match",
+            "r2",
+        ],
+        &[
+            "plugins",
+            "installations",
+            "set-state",
+            IN,
+            "--desired",
+            "enabled",
+            "--if-match",
+            "0",
+        ],
+        &[
+            "plugins",
+            "installations",
+            "set-state",
+            IN,
+            "--desired",
+            "enabled",
+            "--if-match",
+            "02",
+        ],
+        &[
+            "plugins",
+            "installations",
+            "remove",
+            IN,
+            "--teardown",
+            "now",
+        ],
+        &["plugins", "installations", "revoke", IN],
+        &[
+            "plugins",
+            "installations",
+            "revoke",
+            IN,
+            "--reason",
+            "x",
+            "--mode",
+            "drop",
+        ],
+        &["plugins", "installations", "remove", IN, "--reason", "x"],
+        &[
+            "plugins",
+            "installations",
+            "revoke",
+            IN,
+            "--reason",
+            "x",
+            "--teardown",
+            "drain",
+        ],
+        &[
+            "plugins",
+            "installations",
+            "show",
+            IN,
+            "--desired",
+            "enabled",
+        ],
+        &["plugins", "installations", "remove", IN, "--if-match", "2"],
+        &[
+            "plugins",
+            "installations",
+            "show",
+            IN,
+            "--idempotency-key",
+            key,
+        ],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+}
 
 /// The `plugins` grammar (SEAM-17 §3.24.1): upload with and without `--resume`, uploads show and delete. DENY: a
 /// missing file or ID, an ID that is not `pu_…`, `--resume` outside upload, an unknown verb.
@@ -818,6 +1089,39 @@ fn cli_calls_resolve_to_their_operations() {
             get(Command::StagedShow(format!("sha256:{}", "0a".repeat(32)))),
         ),
         ("plugins install", client.install_head(key, 2).unwrap()),
+        // S2.19 slice 9: each verb's request as run builds it
+        (
+            "plugins staged delete",
+            slice9(
+                &client,
+                key,
+                &format!("plugins staged delete sha256:{}", "0a".repeat(32)),
+            ),
+        ),
+        (
+            "plugins installations show",
+            get(Command::InstallationShow(IN.to_owned())),
+        ),
+        (
+            "plugins installations set-state",
+            slice9(
+                &client,
+                key,
+                &format!("plugins installations set-state {IN} --desired disabled --if-match 2"),
+            ),
+        ),
+        (
+            "plugins installations remove",
+            slice9(&client, key, &format!("plugins installations remove {IN}")),
+        ),
+        (
+            "plugins installations revoke",
+            slice9(
+                &client,
+                key,
+                &format!("plugins installations revoke {IN} --reason maintenance"),
+            ),
+        ),
         (
             "service-upgrades plan",
             client.service_upgrade_plan_head(key, 2).unwrap(),
@@ -842,6 +1146,25 @@ fn cli_calls_resolve_to_their_operations() {
         (
             "upgrades show",
             get(Command::CoreUpgradeShow(OP.to_owned())),
+        ),
+        // S2.19 slice 10
+        ("upgrades list", get(Command::CoreUpgradeList)),
+        ("service-upgrades list", get(Command::ServiceUpgradeList)),
+        (
+            "service-upgrades show",
+            get(Command::ServiceUpgradeShow(OP.to_owned())),
+        ),
+        (
+            "service-upgrades cancel",
+            client
+                .route_head(
+                    nv_stx_mgmt_api::route::Method::Post,
+                    &service_upgrade_cancel_path(OP),
+                    None,
+                    Some(key),
+                    None,
+                )
+                .unwrap(),
         ),
         (
             "console bindings show",
@@ -1050,6 +1373,55 @@ fn cli_calls_resolve_to_their_operations() {
                 bucket_id: bucket_id_text(),
             }),
         ),
+        // S4.19 task 1: the inventory verbs, one GET each
+        (
+            "tenant show",
+            get(Command::Inventory(Inventory::TenantShow {
+                tenant: tenant_text(),
+            })),
+        ),
+        (
+            "tenant list",
+            get(Command::Inventory(Inventory::TenantList)),
+        ),
+        (
+            "namespace show",
+            get(Command::Inventory(Inventory::NamespaceShow {
+                namespace: namespace_text(),
+            })),
+        ),
+        (
+            "namespace list",
+            get(Command::Inventory(Inventory::NamespaceList {
+                tenant: tenant_text(),
+            })),
+        ),
+        (
+            "bucket show",
+            get(Command::Inventory(Inventory::BucketShow {
+                namespace: namespace_text(),
+                bucket_id: bucket_id_text(),
+            })),
+        ),
+        (
+            "bucket list",
+            get(Command::Inventory(Inventory::BucketList {
+                namespace: namespace_text(),
+            })),
+        ),
+        (
+            "user show",
+            get(Command::Inventory(Inventory::UserShow {
+                tenant: tenant_text(),
+                user: PR.to_owned(),
+            })),
+        ),
+        (
+            "user list",
+            get(Command::Inventory(Inventory::UserList {
+                tenant: tenant_text(),
+            })),
+        ),
         // S4.21: the snapshot's GET; the watch builds its own head, the same one racks::watch sends
         (
             "racks snapshot",
@@ -1073,6 +1445,95 @@ fn cli_calls_resolve_to_their_operations() {
                 "t",
             )
             .unwrap(),
+        ),
+        // S2.19 slice 11: each cluster namespace write's request as run builds it
+        (
+            "namespace security-profile set",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "namespace security-profile set --namespace {} --file /p.json --if-match 2",
+                    namespace_text()
+                ),
+            ),
+        ),
+        (
+            "namespace role-bindings grant",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "namespace role-bindings grant --namespace {} --principal pr_0000000000000000000000000z --role namespace.admin",
+                    namespace_text()
+                ),
+            ),
+        ),
+        (
+            "namespace role-bindings revoke",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "namespace role-bindings revoke --namespace {} rb_00000000000000000000000001",
+                    namespace_text()
+                ),
+            ),
+        ),
+        // S2.19 slice 13: each cluster system verb's request as run builds it
+        ("system membership show", get(Command::MembershipShow)),
+        (
+            "system membership declare",
+            slice9(
+                &client,
+                key,
+                &format!("system membership declare {ND} --if-match 0"),
+            ),
+        ),
+        (
+            "system membership drain",
+            slice9(
+                &client,
+                key,
+                &format!("system membership drain {ND} --if-match 2"),
+            ),
+        ),
+        (
+            "system membership remove",
+            slice9(
+                &client,
+                key,
+                &format!("system membership remove {ND} --if-match 3"),
+            ),
+        ),
+        (
+            "system role-bindings grant",
+            slice9(
+                &client,
+                key,
+                "system role-bindings grant --principal pr_0000000000000000000000000z --role system.super-admin",
+            ),
+        ),
+        (
+            "system ingress-groups show",
+            get(Command::IngressGroupShow {
+                group: "ig_00000000000000000000000001".to_owned(),
+            }),
+        ),
+        (
+            "system ingress-groups frontend-config",
+            get(Command::IngressGroupFrontendConfig {
+                group: "ig_00000000000000000000000001".to_owned(),
+                frontend: "public".to_owned(),
+            }),
+        ),
+        (
+            "system ingress-groups apply",
+            slice9(
+                &client,
+                key,
+                "system ingress-groups apply ig_00000000000000000000000001 --file /g.json --if-match 0",
+            ),
         ),
         ("trust show", get(Command::TrustShow)),
         (
@@ -1935,7 +2396,8 @@ fn console_register_sends_the_checked_body_under_its_key() {
         ]),
         Ok(register(Some("ik_register_key_000001")))
     );
-    let accepted = r#"{"binding_id":"cb_x","user_code":"ABCD-EFGH","fingerprint":"nvfp1:x"}"#;
+    // the card's 202 reaches stdout as the card wrote it, its request nonce digest included (SEAM-23 §3.4.3)
+    let accepted = r#"{"binding_id":"cb_x","user_code":"ABCD-EFGH","fingerprint":"nvfp1:x","request_nonce_sha256":"ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"}"#;
     let forbidden =
         r#"{"type":"about:blank","title":"t","status":403,"detail_code":"MGT_FORBIDDEN"}"#;
     for (key, answer, tag) in [
@@ -6111,6 +6573,122 @@ fn the_bucket_versions_verb_parses_sends_its_target_and_renders_its_table() {
     assert!(!String::from_utf8(out).unwrap().contains("VERSIONS"));
 }
 
+/// The S4.19 task 1 inventory verbs (`tenant`, `namespace`, `bucket` and `user` show and list). ALLOW: each parses to
+/// its [`Inventory`] at `--authority cluster` with exactly its registry row's path parameters, and `user show` sends
+/// one `GET /v1/tenants/{tenant_id}/users/{user_id}` and prints the body. DENY: each is refused at node authority
+/// before any connection; a missing ID, an ID of the wrong kind, an option the verb's path does not take (`--tenant`
+/// on the namespace and bucket rows, whose tenant is the caller's) and `--user` on another verb are usage errors.
+#[test]
+fn the_inventory_verbs_parse_to_their_path_parameters() {
+    fn no_env(_: &str) -> Option<std::ffi::OsString> {
+        None
+    }
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let (tn, ns, bk) = (tenant_text(), namespace_text(), bucket_id_text());
+    let (tn, ns, bk) = (tn.as_str(), ns.as_str(), bk.as_str());
+    let cases: [(&[&str], Inventory); 8] = [
+        (
+            &["tenant", "show", "--tenant", tn],
+            Inventory::TenantShow {
+                tenant: tn.to_owned(),
+            },
+        ),
+        (&["tenant", "list"], Inventory::TenantList),
+        (
+            &["namespace", "show", "--namespace", ns],
+            Inventory::NamespaceShow {
+                namespace: ns.to_owned(),
+            },
+        ),
+        (
+            &["namespace", "list", "--tenant", tn],
+            Inventory::NamespaceList {
+                tenant: tn.to_owned(),
+            },
+        ),
+        (
+            &["bucket", "show", "--namespace", ns, "--bucket-id", bk],
+            Inventory::BucketShow {
+                namespace: ns.to_owned(),
+                bucket_id: bk.to_owned(),
+            },
+        ),
+        (
+            &["bucket", "list", "--namespace", ns],
+            Inventory::BucketList {
+                namespace: ns.to_owned(),
+            },
+        ),
+        (
+            &["user", "show", "--tenant", tn, "--user", PR],
+            Inventory::UserShow {
+                tenant: tn.to_owned(),
+                user: PR.to_owned(),
+            },
+        ),
+        (
+            &["user", "list", "--tenant", tn],
+            Inventory::UserList {
+                tenant: tn.to_owned(),
+            },
+        ),
+    ];
+    for (words, want) in &cases {
+        assert_eq!(
+            parse(words),
+            Ok(Command::Inventory(want.clone())),
+            "{words:?}"
+        );
+        let mut cluster = g.to_vec();
+        cluster.extend(["--authority", "cluster"]);
+        cluster.extend_from_slice(words);
+        assert!(
+            matches!(
+                crate::profile::parse(&cluster, &no_env),
+                Ok(crate::profile::Invocation::Remote(_))
+            ),
+            "{words:?}"
+        );
+        let mut node = g.to_vec();
+        node.extend_from_slice(words);
+        let e = crate::profile::parse(&node, &no_env).err().unwrap();
+        assert!(e.contains("is a cluster-authority route"), "{words:?}: {e}");
+    }
+    for bad in [
+        &["tenant", "show"][..],
+        &["tenant", "show", "--tenant", ns],
+        &["tenant", "list", "--tenant", tn],
+        &["namespace", "show", "--namespace", ns, "--tenant", tn],
+        &["namespace", "list", "--namespace", ns],
+        &["bucket", "show", "--namespace", ns],
+        &["bucket", "show", "--namespace", ns, "--bucket-id", "photos"],
+        &["bucket", "list", "--namespace", ns, "--tenant", tn],
+        &["user", "show", "--tenant", tn],
+        &["user", "show", "--tenant", tn, "--user", tn],
+        &["user", "list", "--tenant", tn, "--user", PR],
+        &["health", "show", "--user", PR],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    let body = format!(r#"{{"tenant_id":"{tn}","principal_id":"{PR}"}}"#);
+    let (code, out, lines) = run_seq(
+        Command::Inventory(Inventory::UserShow {
+            tenant: tn.to_owned(),
+            user: PR.to_owned(),
+        }),
+        Output::Table,
+        vec![(200, body.clone())],
+        "user-show",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        lines,
+        vec![format!("GET /v1/tenants/{tn}/users/{PR} HTTP/1.1")]
+    );
+    assert!(String::from_utf8(out).unwrap().contains(&body));
+}
+
 /// `index list` (S4.2 g, ADMIN `GET B/metadata-indexes`). ALLOW: the verb parses, sends
 /// `GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes?tenant_id=<id>`, and the answer renders as
 /// FIELD STATE GENERATION REQUIRED WATERMARK-TS FRONTIER rows (`-` for no watermark). DENY: a missing option, a value
@@ -8550,4 +9128,319 @@ fn s413_the_accelerators_verb_parses_and_renders() {
         "{t}"
     );
     assert!(accelerators_table(b"{\"state\":0}").is_none());
+}
+
+/// S2.19 slice 10 against the in-process TLS double. ALLOW: `service-upgrades show` sends `GET …/{upgrade_id}` and
+/// prints the view (exit 0); `upgrades list`, `service-upgrades list` and `service-upgrades cancel` send their rows'
+/// requests (the cancel a `POST …/cancel` with no body under a generated key) and each reserved row's honest 501
+/// `ERR_FEATURE_PLANNED` exits 9, never 0. DENY at parse, nothing sent: an ID that is not `op_…`, a list with an
+/// argument, a key that is not a valid Idempotency-Key, `--idempotency-key` on a read.
+#[test]
+fn s219_slice10_the_core_lifecycle_rows_send_their_requests_and_reserved_rows_exit_9() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(parse(&["upgrades", "list"]), Ok(Command::CoreUpgradeList));
+    assert_eq!(
+        parse(&["service-upgrades", "list"]),
+        Ok(Command::ServiceUpgradeList)
+    );
+    assert_eq!(
+        parse(&["service-upgrades", "show", OP]),
+        Ok(Command::ServiceUpgradeShow(OP.to_owned()))
+    );
+    assert_eq!(
+        parse(&["service-upgrades", "cancel", OP]),
+        Ok(Command::ServiceUpgradeCancel {
+            upgrade_id: OP.to_owned(),
+            key: None
+        })
+    );
+    for bad in [
+        &["service-upgrades", "show", "op_nope"][..],
+        &["service-upgrades", "cancel", PU],
+        &[
+            "service-upgrades",
+            "cancel",
+            "op_00000000000000000000000001/x",
+        ],
+        &["upgrades", "list", OP],
+        &["service-upgrades", "list", OP],
+        &[
+            "service-upgrades",
+            "cancel",
+            OP,
+            "--idempotency-key",
+            "short",
+        ],
+        &[
+            "service-upgrades",
+            "show",
+            OP,
+            "--idempotency-key",
+            "ik_0123456789ABCDEFGHJKMNPQRS",
+        ],
+        &[
+            "upgrades",
+            "list",
+            "--idempotency-key",
+            "ik_0123456789ABCDEFGHJKMNPQRS",
+        ],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+
+    let d = tmp("s219s10");
+    std::fs::create_dir_all(&d).unwrap();
+    let (cfg, ca) = card(&d);
+    let run_once = |command: Command, status: u16, answer: String| {
+        let (port, rx) = serve_capture(Arc::clone(&cfg), status, answer);
+        let mut r = remote(port, ca.clone());
+        r.token_file = Some(token_file(&d, "tok", "nvx1a_secretvalue\n", 0o600));
+        r.command = command;
+        r.output = Output::Json;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(&r, &mut out, &mut err);
+        let req = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the request was sent");
+        let at = req.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8(req[..at + 4].to_vec()).unwrap();
+        (code, out, head, req.len() - (at + 4))
+    };
+    let planned = problem_doc(
+        501,
+        "unsupported_feature",
+        "ERR_FEATURE_PLANNED",
+        "no",
+        "none",
+        None,
+    );
+    for (command, line) in [
+        (
+            Command::CoreUpgradeList,
+            "GET /v1/system/upgrades HTTP/1.1\r\n".to_owned(),
+        ),
+        (
+            Command::ServiceUpgradeList,
+            "GET /v1/system/service-upgrades HTTP/1.1\r\n".to_owned(),
+        ),
+        (
+            Command::ServiceUpgradeCancel {
+                upgrade_id: OP.to_owned(),
+                key: None,
+            },
+            format!("POST /v1/system/service-upgrades/{OP}/cancel HTTP/1.1\r\n"),
+        ),
+    ] {
+        let cancel = matches!(command, Command::ServiceUpgradeCancel { .. });
+        let (code, _, head, body) = run_once(command, 501, planned.clone());
+        assert!(head.starts_with(&line), "{head}");
+        assert_eq!(code, 9, "{line}: the reserved row exits 9");
+        assert_eq!(body, 0, "{line}: no body");
+        assert_eq!(head.contains("Idempotency-Key: "), cancel, "{head}");
+        assert!(!head.contains("If-Match"), "{head}");
+    }
+    let view = r#"{"upgrade_id":"op_00000000000000000000000001","state":"planned"}"#;
+    let (code, out, head, _) = run_once(
+        Command::ServiceUpgradeShow(OP.to_owned()),
+        200,
+        view.to_owned(),
+    );
+    assert!(
+        head.starts_with(&format!(
+            "GET /v1/system/service-upgrades/{OP} HTTP/1.1\r\n"
+        )),
+        "{head}"
+    );
+    assert_eq!((code, out.as_slice()), (0, view.as_bytes()));
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// S2.19 slice 10b: a core-upgrade view of `state` in SEAM-17 §3.15's JSON (flattened meta), with `failure` when given.
+fn core_view(state: &str, failure: Option<serde_json::Value>) -> String {
+    let boundary = nv_stx_mgmt_api::upgrade::CoreUpgradeState::parse(state)
+        .unwrap()
+        .boundary_passed();
+    let mut v = serde_json::json!({
+        "id": OP, "kind": "core_upgrade",
+        "parents": [{"kind": "node", "id": "nd_00000000000000000000000001"}],
+        "authority_scope": "node", "authority_id": "nd_00000000000000000000000001",
+        "revision": "3", "lifecycle_state": state,
+        "created_at": "2026-11-21T10:00:00.000Z", "updated_at": "2026-11-21T10:00:01.000Z",
+        "links": [{"rel": "self", "href": format!("/v1/system/upgrades/{OP}")}],
+        "permitted_actions": [],
+        "upgrade_id": OP,
+        "request": {"artifact_kind": "core", "staged_artifact_digest": format!("sha256:{}", "ab".repeat(32)),
+                    "expected_core_generation": "7", "expected_config_generation": "0",
+                    "expected_development_epoch": "1", "drain": {"mode": "not_required"}},
+        "state": state, "unsafe_boundary_passed": boundary,
+        "checks": [{"name": "generations", "result": "pass"}],
+        "from_digest": format!("sha256:{}", "11".repeat(32)),
+        "to_digest": format!("sha256:{}", "ab".repeat(32)),
+        "signature_status": "not_required_development", "provenance_status": "unverified"
+    });
+    if let Some(f) = failure {
+        v["failure"] = f;
+    }
+    v.to_string()
+}
+
+/// S2.19 slice 10b, `upgrades show <id> --wait`. Done: planned → installing (one 503 while the agent restarts,
+/// retried) → completed exits 0 with the completed view, one stderr line per state. Timeout: never past `restarting`
+/// within the limit exits 17 with the last view and says the upgrade continues, never 0. Failed: `failed_before_boundary`
+/// exits by its failure problem (422 validation_failed: 2); `cancelled` exits 13. A view of another upgrade is 1. DENY
+/// at parse: --wait-timeout-s without --wait, `--wait=<s>` (operations show's form), a limit past 3600 s, --wait on
+/// `upgrades list`.
+#[test]
+fn s219_slice10b_upgrades_show_wait_ends_on_done_failure_cancel_and_the_bounded_limit() {
+    let show = || Command::CoreUpgradeShow(OP.to_owned());
+    let get = format!("GET /v1/system/upgrades/{OP} HTTP/1.1");
+    let limit = Some(Duration::from_secs(5));
+    let (planned, installing, restarting) = (
+        core_view("planned", None),
+        core_view("installing", None),
+        core_view("restarting", None),
+    );
+    let completed = core_view("completed", None);
+    // done, across one restart gap
+    let (code, out, lines, err) = run_seq_waiting(
+        show(),
+        Output::Json,
+        limit,
+        FAST,
+        vec![
+            (200, planned.clone()),
+            (200, installing.clone()),
+            (503, busy(None)),
+            (200, completed.clone()),
+        ],
+        "cu-wait-done",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(lines, vec![get.clone(); 4]);
+    assert_eq!(out, completed.clone().into_bytes());
+    for state in ["planned", "installing", "completed"] {
+        assert_eq!(
+            count_lines(&err, &format!("core upgrade {OP}: {state}")),
+            1,
+            "{err}"
+        );
+    }
+    assert_eq!(
+        count_lines(
+            &err,
+            &format!("core upgrade {OP}: GET failed (HTTP 503); retrying until the limit")
+        ),
+        1,
+        "{err}"
+    );
+    // the bounded limit: 17, never 0, and the upgrade is said to continue
+    let (code, out, lines, err) = run_seq_waiting(
+        show(),
+        Output::Json,
+        Some(Duration::from_millis(150)),
+        FAST,
+        std::iter::repeat_n((200, restarting.clone()), 400).collect(),
+        "cu-wait-timeout",
+    );
+    assert_eq!(code, EXIT_ACCEPTED, "{err}");
+    assert_eq!(code, 17);
+    assert!(
+        lines.len() >= 2 && lines.iter().all(|l| *l == get),
+        "{lines:?}"
+    );
+    assert_eq!(out, restarting.clone().into_bytes());
+    assert_eq!(
+        count_lines(&err, &format!("core upgrade {OP}: restarting")),
+        1
+    );
+    assert!(
+        err.contains(&format!(
+            "core upgrade {OP}: still restarting after 0 s; the upgrade continues on the node"
+        )),
+        "{err}"
+    );
+    // failed before the boundary: by its failure problem, never 0
+    let failure = serde_json::json!({
+        "type": "urn:nv-stx:problem:validation_failed", "title": "Validation failed", "status": 422,
+        "code": "validation_failed", "detail_code": "DEP_TARGET_MISMATCH",
+        "detail": "The staged core does not match this node's target.",
+        "request_id": "rq_01jbx7q8m2a0n5v3k9t4c6h1pz", "retry": {"class": "after_change"}, "effect": "none"
+    });
+    let failed = core_view("failed_before_boundary", Some(failure));
+    let (code, out, _, err) = run_seq_waiting(
+        show(),
+        Output::Json,
+        limit,
+        FAST,
+        vec![(200, planned.clone()), (200, failed.clone())],
+        "cu-wait-failed",
+    );
+    assert_eq!(code, 2, "{err}");
+    assert_eq!(out, failed.into_bytes());
+    assert_eq!(
+        count_lines(
+            &err,
+            &format!(
+                "core upgrade {OP}: failed_before_boundary: DEP_TARGET_MISMATCH: The staged core does not match this \
+                 node's target."
+            )
+        ),
+        1,
+        "{err}"
+    );
+    // cancelled: 13
+    let cancelled = core_view("cancelled", None);
+    let (code, out, _, err) = run_seq_waiting(
+        show(),
+        Output::Json,
+        limit,
+        FAST,
+        vec![(200, cancelled.clone())],
+        "cu-wait-cancelled",
+    );
+    assert_eq!((code, out), (13, cancelled.into_bytes()), "{err}");
+    // another upgrade's view: 1, nothing more read
+    let other = completed.replace(OP, "op_00000000000000000000000002");
+    let (code, _, lines, err) = run_seq_waiting(
+        show(),
+        Output::Json,
+        limit,
+        FAST,
+        vec![(200, other), (200, core_view("completed", None))],
+        "cu-wait-other",
+    );
+    assert_eq!((code, lines.len()), (1, 1), "{err}");
+    // without --wait: one GET, the view printed as it is
+    let (code, out, lines, _) = run_seq_waiting(
+        show(),
+        Output::Json,
+        None,
+        FAST,
+        vec![(200, planned.clone())],
+        "cu-show",
+    );
+    assert_eq!((code, out, lines), (0, planned.into_bytes(), vec![get]));
+    // DENY at parse
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat());
+    let ok = parse(&["upgrades", "show", OP, "--wait", "--wait-timeout-s", "60"]).unwrap();
+    assert_eq!(
+        (ok.command, ok.wait),
+        (show(), Some(Duration::from_secs(60)))
+    );
+    assert_eq!(
+        parse(&["upgrades", "show", OP, "--wait"]).unwrap().wait,
+        Some(SERVICE_UPGRADE_WAIT_DEFAULT)
+    );
+    for bad in [
+        &["upgrades", "show", OP, "--wait-timeout-s", "60"][..],
+        &["upgrades", "show", OP, "--wait=60"],
+        &["upgrades", "show", OP, "--wait", "--wait-timeout-s", "3601"],
+        &["upgrades", "show", OP, "--wait", "--wait-timeout-s", "0"],
+        &["upgrades", "list", "--wait"],
+        &["upgrades", "start", OP, "--wait"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
 }

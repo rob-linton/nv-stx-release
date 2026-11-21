@@ -33,6 +33,8 @@ use nv_stx_types::id::{BucketId, InternalGenerationId};
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::processing::ReleaseState;
 
+use super::receipts::{PriorGate, check_required_receipts, prior_receipts};
+
 /// SEAM-16 §3.9's default `object.pre-publish` deadline.
 pub(crate) const PRE_PUBLISH_DEADLINE: Duration = Duration::from_secs(2);
 
@@ -107,7 +109,7 @@ pub(crate) fn run(
     c: &Candidate<'_>,
     content: Option<(InternalGenerationId, [u8; 32])>,
 ) -> Result<PutMetadata, (RpcStatus, ErrorCode)> {
-    run_released(g, ctx, c, content).map(|(md, _)| md)
+    run_released(g, ctx, c, content, &[]).map(|(md, _)| md)
 }
 
 /// S3.3 (WP-D2-03): the release row's record of the kernel's decision `d`.
@@ -119,13 +121,53 @@ fn record(d: &ReleaseDecision) -> ReleaseRecord {
     }
 }
 
+/// S3.3 G6 (SEAM-05 §3.13, SEAM-16 INV-EXT-18): the release decision of a whole PUT whose plan runs required earlier
+/// gates (`put.admit`, `put.inspect`, [`PriorGate`]) and no `object.pre-publish` gate. `Ok(None)` with no prior gate
+/// (nothing is required: the ungated row); else the decision that released the candidate on every prior gate's receipt
+/// for it, for its version release row, or the refusal of one that did not. A prior gate with no content to bind (no
+/// whole digest) refuses.
+///
+/// # Errors
+/// The unreleased decision's refusal ([`unreleased`]), or `ERR_INTERNAL` with no content.
+pub(crate) fn release_prior(
+    ctx: &RequestContext,
+    c: &Candidate<'_>,
+    content: Option<(InternalGenerationId, [u8; 32])>,
+    prior: &[PriorGate],
+) -> Result<Option<ReleaseRecord>, (RpcStatus, ErrorCode)> {
+    let Some(first) = prior.first() else {
+        return Ok(None);
+    };
+    let Some((candidate, digest)) = content else {
+        return Err((RpcStatus::Internal, nv_stx_errors::err::ERR_INTERNAL));
+    };
+    let earlier = prior_receipts(prior, ctx, c, candidate, digest);
+    let d = check_required_receipts(
+        first.book.set_generation(),
+        earlier.gates,
+        candidate,
+        &earlier.receipts,
+        first.book.now_ms(),
+        false,
+    );
+    match unreleased(d.state) {
+        Some(refusal) => Err(refusal),
+        None => Ok(Some(record(&d))),
+    }
+}
+
 /// [`run`], and the kernel's release decision that released the candidate, for its version release row (S3.3). `None`
 /// when no decision was taken: no receipt book or no content (the ungated row), or an optional gate skipped.
+///
+/// S3.3 G6: `prior` are the request's earlier required gates ([`PriorGate`]); the decision needs each one's receipt for
+/// this candidate as well as this gate's. With a prior gate and no decision possible (no book or no content) the
+/// candidate is refused, never published past a required gate.
 pub(crate) fn run_released(
     g: &PrePublishGate,
     ctx: &RequestContext,
     c: &Candidate<'_>,
     content: Option<(InternalGenerationId, [u8; 32])>,
+    prior: &[PriorGate],
 ) -> Result<(PutMetadata, Option<ReleaseRecord>), (RpcStatus, ErrorCode)> {
     let timer = super::spans::Timer::start();
     let facts = match (
@@ -133,15 +175,21 @@ pub(crate) fn run_released(
         content,
         HookId::from_name("object.pre-publish"),
     ) {
-        (Some(book), Some((candidate, digest)), Some(hook)) => {
-            Some((book, book.facts(ctx, c, candidate, digest, hook)))
-        }
+        (Some(book), Some((candidate, digest)), Some(hook)) => Some((
+            book,
+            book.facts(ctx, c, candidate, digest, hook),
+            prior_receipts(prior, ctx, c, candidate, digest),
+        )),
         _ => None,
     };
+    // SEAM-16 INV-EXT-18: a required earlier gate is never dropped because no decision can be taken here
+    if facts.is_none() && !prior.is_empty() {
+        return Err((RpcStatus::Internal, nv_stx_errors::err::ERR_INTERNAL));
+    }
     // a reused receipt still passes the kernel's release decision, at this candidate and now (task 2)
-    if let Some((book, f)) = &facts
+    if let Some((book, f, earlier)) = &facts
         && let Some((receipt, md)) = book.reuse(f)
-        && let Some(d) = Some(book.release(f, Some(&receipt), true))
+        && let Some(d) = Some(book.release(f, Some(&receipt), true, earlier))
             .filter(|d| d.state == ReleaseState::Released)
     {
         timer.end_hook(
@@ -151,6 +199,9 @@ pub(crate) fn run_released(
                 mode: "sync",
                 outcome: "reused",
                 binding_generation: None,
+                // S3.7 task 1: the reused receipt, and the decision that released the candidate on it
+                receipt: Some("reused"),
+                release: Some(release_name(d.state)),
             },
             true,
         );
@@ -163,12 +214,16 @@ pub(crate) fn run_released(
     }
     let mut out = answer(&*g.gate, ctx, c);
     let mut released = None;
-    if let Some((book, f)) = &facts {
+    // S3.7 (WP-D2-07 task 1): the receipt and release steps this call took, for its `ext.hook` line
+    let (mut minted, mut decision) = (None, None);
+    if let Some((book, f, earlier)) = &facts {
         let receipt = book.record(f, &out.clone().map_err(|(_, code)| code));
+        minted = receipt.as_ref().map(|_| "minted");
         // WP-D2-03 task 2 (SEAM-16 INV-EXT-18, SEAM-20 INV-ERR-30): an accepted answer publishes only when the kernel
         // releases the candidate on its receipt; a missing or not-clean required receipt refuses, never a pass
         if out.is_ok() {
-            let d = book.release(f, receipt.as_ref(), false);
+            let d = book.release(f, receipt.as_ref(), false, earlier);
+            decision = Some(release_name(d.state));
             match unreleased(d.state) {
                 Some(refusal) => out = Err(refusal),
                 // S3.3: the release row records the decision that released the candidate
@@ -189,6 +244,8 @@ pub(crate) fn run_released(
             mode: "sync",
             outcome,
             binding_generation: None,
+            receipt: minted,
+            release: decision,
         },
         out.is_ok(),
     );
@@ -287,6 +344,18 @@ pub(crate) fn proposal_gate<'a>(
         policy: ctx.policy_generation().get(),
         inner,
     })
+}
+
+/// The span name of a kernel release decision (S3.7, WP-D2-07 task 1: an `object.pre-publish` line's `release`).
+pub(crate) const fn release_name(state: ReleaseState) -> &'static str {
+    match state {
+        ReleaseState::Released => "released",
+        ReleaseState::Pending => "pending",
+        ReleaseState::Denied => "denied",
+        ReleaseState::Indeterminate => "indeterminate",
+        ReleaseState::Error => "error",
+        ReleaseState::Expired => "expired",
+    }
 }
 
 /// The refusal for a release state other than `Released` (SEAM-16 §3.16.3). A denial or an indeterminate answer keeps

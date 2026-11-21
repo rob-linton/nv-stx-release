@@ -503,8 +503,8 @@ mod tests {
                 "PF_",
                 0x04,
                 // the 13 rows of the SEAM-04 §6 table, and PF_REPAIR_NOT_NEEDED (S4.12b R1-S, ordinal 14), then
-                // PF_BACKPRESSURE (15), arm main red code first (the SEAM-04 §6 and SEAM-20 §3.6 rows are owed in the
-                // daily docs PR)
+                // PF_BACKPRESSURE (15), arm main red code first and retired the same day (operator order: no
+                // client-visible throttle; the SEAM-04 §6 and SEAM-20 §3.6 rows are owed in the daily docs PR)
                 15,
             ),
             (
@@ -512,8 +512,9 @@ mod tests {
                 "DEP_",
                 0x13,
                 // 1-25, then DEP_HELPER_REFUSED (26) since SEAM-20 0.25, then DEP_MODE_EPOCH_STALE (27), code first,
-                // then DEP_GENERATION_CONFLICT (28), S1.7 code first (SEAM-19 owner ruling Q5)
-                28,
+                // then DEP_GENERATION_CONFLICT (28), S1.7 code first (SEAM-19 owner ruling Q5), then
+                // DEP_ROLL_QUORUM_UNSAFE (29), OQ-D0-17 (B) slice 1 code first (XO approval, 20 November 2026)
+                29,
             ),
             (
                 include_str!("../../../schemas/errors/fixtures/ext/codes.v1.json"),

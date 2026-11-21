@@ -53,6 +53,17 @@ pub fn is_admin_audit(purpose: ScopePurpose) -> bool {
     )
 }
 
+/// (S5.8 slice 2) Whether (`domain`, `family`) is one of the three T2 audit families (Administrative AuditEvent `0x20`,
+/// AuditHead `0x21`, AuditBatch `0x22`): the rows a transaction with a joined audit scope
+/// (`GuardedTxn::join_admin_audit`) builds, gates and decodes under that scope.
+pub fn is_admin_audit_family(domain: DomainClass, family: u8) -> bool {
+    domain == DomainClass::Administrative
+        && matches!(
+            family,
+            FAMILY_ADMIN_AUDIT_EVENT | FAMILY_ADMIN_AUDIT_HEAD | FAMILY_ADMIN_AUDIT_BATCH
+        )
+}
+
 /// (S4.2-B, WP-D3-02 task 5) Whether `scope` is a tenant target's `LimitsAdmin` scope: Administrative, its tenant named,
 /// no namespace. Such a scope appends its change's T2 event in its own transaction (`append_admin_audit`), so it builds
 /// the AuditEvent `0x20` and AuditHead `0x21` keys and the AuditBatch `0x22` range of its own tenant, and nothing else of
@@ -64,6 +75,22 @@ pub fn is_tenant_limits_admin(scope: &MetadataScope) -> bool {
         && scope.tenant_id().is_some()
         && scope.namespace_id().is_none()
         && scope.limits_namespace().is_none()
+        && scope.target_user().is_none()
+}
+
+/// (S4.19 T3 user grant) Whether `scope` is a tenant user target's `LimitsAdmin` scope (`TenantUser(user_id)`):
+/// Administrative, its tenant named, no namespace, its target user named. It appends its change's T2 event like a tenant
+/// target (the same `0x20`/`0x21`/`0x22` keys of its own tenant) and its actor's AdminIdempotency `0x0B` rows, reads its
+/// owner rows and its target user's Principal `0x04` (homed in its tenant), and nothing else: no LimitsConfig `0x09`
+/// document and no System RoleBinding `0x06` row (bindings are not resolvable for a tenant scope on this base).
+#[must_use]
+pub fn is_tenant_user_limits_admin(scope: &MetadataScope) -> bool {
+    scope.purpose() == ScopePurpose::LimitsAdmin
+        && scope.domain() == DomainClass::Administrative
+        && scope.tenant_id().is_some()
+        && scope.namespace_id().is_none()
+        && scope.limits_namespace().is_none()
+        && scope.target_user().is_some()
 }
 
 /// (S4.2-C) Whether `scope` is a `SystemRoleBindingAdmin` scope (purpose 38): Administrative, no tenant, no namespace,
@@ -90,6 +117,7 @@ pub fn is_system_role_binding_admin(scope: &MetadataScope) -> bool {
 pub fn admin_scope_of(scope: &MetadataScope) -> Result<AdminScope, MdError> {
     if !(is_admin_audit(scope.purpose())
         || is_tenant_limits_admin(scope)
+        || is_tenant_user_limits_admin(scope)
         || is_system_role_binding_admin(scope))
         || scope.domain() != DomainClass::Administrative
         || scope.namespace_id().is_some()

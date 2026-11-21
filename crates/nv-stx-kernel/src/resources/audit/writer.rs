@@ -27,14 +27,17 @@ use std::time::{Duration, Instant};
 
 use nv_stx_telemetry::audit::encode;
 use nv_stx_telemetry::audit::kinds::{
-    IO_PUBLICATION_SUPERSEDED, RPC_REQUEST_REJECTED, TEL_AUDIT_RESERVE_TIER_CHANGED,
+    EXT_HOOK_DENIED, IO_PUBLICATION_SUPERSEDED, RPC_REQUEST_REJECTED,
+    TEL_AUDIT_RESERVE_TIER_CHANGED,
 };
 use nv_stx_telemetry::audit::proto::{
     self, AuditDetails, AuditEvent, ReserveTier, TelemetryScope, actor::Actor as ActorForm,
     audit_details::Details, audit_outcome::Outcome, audit_source::Source, mode_stamp::Mode,
 };
+pub use nv_stx_telemetry::audit::s1::HookDenial;
 use nv_stx_telemetry::audit::s1::{
-    DEDUPE_ENTRIES, Dedupe, DedupeDecision, FoldKey, FoldPeer, FoldRecord, RejectionFold,
+    DEDUPE_ENTRIES, Dedupe, DedupeDecision, FoldKey, FoldPeer, FoldRecord, HookDenialFold,
+    HookDenialRecord, RejectionFold,
 };
 use nv_stx_types::id::{AuditEventKind, IdEntropy};
 
@@ -52,6 +55,8 @@ const SOURCE_SERVICE: &str = "storage";
 const STORAGE_ACTOR: &str = "nv-stx-storage";
 /// `action` of a tier-change record: no nvrpc call carries it (the J1 tier record's form).
 const TIER_ACTION: u32 = 1;
+/// `action` of an `ext.hook.denied` record (nv-stx3's SEAM-18 allocation of 18 November 2026: no route drives it).
+const HOOK_DENIED_ACTION: u32 = 132;
 /// Superseded alarms held for reserve relief, at most the dedupe set's size.
 const HELD_MAX: usize = DEDUPE_ENTRIES;
 /// Keys per kind in the full-queue side table.
@@ -69,7 +74,12 @@ struct LostRejection {
 struct Lost {
     rejections: HashMap<(u16, i32, [u8; 16]), LostRejection>,
     superseded: HashMap<[u8; 16], (Superseded, u32)>,
+    /// `ext.hook.denied` per (namespace, bucket, hook, code): the first refusal and the count.
+    hook_denied: HashMap<HookLostKey, (HookDenial, u64)>,
 }
+
+/// An `ext.hook.denied` occurrence's key in the full-queue side table: (namespace, bucket, hook, code).
+type HookLostKey = ([u8; 16], [u8; 16], &'static str, &'static str);
 
 impl Lost {
     /// Counts `m` under its key; `false` when the table has no room for a new key.
@@ -101,6 +111,18 @@ impl Lost {
                     true
                 } else if self.superseded.len() < LOST_KEYS {
                     self.superseded.insert(s.commit_id, (s, 1));
+                    true
+                } else {
+                    false
+                }
+            }
+            Msg::HookDenied(d) => {
+                let k = (d.namespace, d.bucket, d.hook, d.code);
+                if let Some((_, n)) = self.hook_denied.get_mut(&k) {
+                    *n = n.saturating_add(1);
+                    true
+                } else if self.hook_denied.len() < LOST_KEYS {
+                    self.hook_denied.insert(k, (d, 1));
                     true
                 } else {
                     false
@@ -147,6 +169,7 @@ pub struct Superseded {
 enum Msg {
     Rejected(Rejection),
     Superseded(Superseded),
+    HookDenied(HookDenial),
     Flush(mpsc::Sender<()>),
 }
 
@@ -162,6 +185,7 @@ struct RejectMeta {
 enum Draft {
     Fold(FoldRecord),
     Superseded(Superseded, u32),
+    Hook(HookDenialRecord),
     Tier(ReserveTier, ReserveTier),
 }
 
@@ -199,6 +223,7 @@ struct Writer<E> {
     entropy: E,
     fold: RejectionFold,
     meta: HashMap<FoldKey, RejectMeta>,
+    hooks: HookDenialFold,
     dedupe: Dedupe<[u8; 16]>,
     held: Vec<Superseded>,
     tier: Option<ReserveTier>,
@@ -246,6 +271,7 @@ impl S1Audit {
             entropy,
             fold: RejectionFold::new(),
             meta: HashMap::new(),
+            hooks: HookDenialFold::new(),
             dedupe: Dedupe::new(DEDUPE_ENTRIES),
             held: Vec::new(),
             tier,
@@ -304,6 +330,12 @@ impl S1Audit {
     pub fn superseded(&self, s: Superseded) {
         self.send(Msg::Superseded(s), "io.publication.superseded");
     }
+    /// Hands a hook gate's refusal of a PUT over (S3.7 task 4b; never blocks and returns nothing the refusal could
+    /// depend on: an unavailable spool, a full queue or a refused record never changes it). Folded per (namespace,
+    /// bucket, hook, code) per window into one `ext.hook.denied` record.
+    pub fn hook_denied(&self, d: HookDenial) {
+        self.send(Msg::HookDenied(d), "ext.hook.denied");
+    }
 
     /// Waits until every occurrence handed over before this call was processed (admitted, or counted). For tests and
     /// a clean stop; never on a request path.
@@ -320,6 +352,11 @@ impl S1Audit {
     #[must_use]
     pub fn counters(&self) -> &S1Counters {
         &self.counters
+    }
+    /// The writer's counters, shared: they outlive a [`stop`](Self::stop) (tests read what the stop's drain counted).
+    #[cfg(test)]
+    pub(crate) fn counters_shared(&self) -> Arc<S1Counters> {
+        Arc::clone(&self.counters)
     }
 
     /// A clean stop: the outstanding fold counts are written, then the thread ends.
@@ -421,12 +458,17 @@ impl<E: IdEntropy> Writer<E> {
                             drafts.push(Draft::Superseded(s, unadmitted));
                         }
                     }
+                    Msg::HookDenied(d) => {
+                        drafts.extend(self.hooks.observe(now, d).into_iter().map(Draft::Hook));
+                    }
                     Msg::Flush(tx) => flushes.push(tx),
                 }
             }
             drafts.extend(self.fold.tick(now).into_iter().map(Draft::Fold));
+            drafts.extend(self.hooks.tick(now).into_iter().map(Draft::Hook));
             if stop {
                 drafts.extend(self.fold.drain().into_iter().map(Draft::Fold));
+                drafts.extend(self.hooks.drain().into_iter().map(Draft::Hook));
             }
             // reserve relief: alarms held below the recovery floor are retried once the tier allows them
             if !self.held.is_empty() && self.refusals_admitted() {
@@ -467,6 +509,9 @@ impl<E: IdEntropy> Writer<E> {
                 action: l.first.action,
                 code: l.first.code,
             });
+        }
+        for (_, (first, n)) in lost.hook_denied {
+            self.hooks.lost(now, first, n);
         }
         for (commit, (s, n)) in lost.superseded {
             self.dedupe.lost(&commit, n);
@@ -590,6 +635,46 @@ impl<E: IdEntropy> Writer<E> {
                 });
                 Some(ev)
             }
+            Draft::Hook(r) => {
+                let mut ev = self.base(
+                    EXT_HOOK_DENIED,
+                    HOOK_DENIED_ACTION,
+                    STORAGE_ACTOR,
+                    r.first.code.into(),
+                )?;
+                let overflow = r.key.is_overflow();
+                // a key's record is its namespace's (the forwarder's T1 target); an overflow record counts many
+                // namespaces' refusals, so it keeps the node scope and names no bucket
+                if !overflow {
+                    let ns = TelemetryScope {
+                        kind: proto::ScopeKind::Namespace as i32,
+                        tenant_id: r.first.tenant.to_vec(),
+                        namespace_id: r.first.namespace.to_vec(),
+                        ..Default::default()
+                    };
+                    if let Some(st) = ev.stream.as_mut() {
+                        st.scope = Some(ns.clone());
+                    }
+                    if let Some(t) = ev.target.as_mut() {
+                        t.scope = Some(ns);
+                    }
+                }
+                ev.request_id = r.first.request_id.to_vec();
+                ev.details = Some(AuditDetails {
+                    details: Some(Details::ExtHookDenied(proto::ExtHookDenied {
+                        hook: r.first.hook.into(),
+                        refusal_code: r.first.code.into(),
+                        bucket_id: if overflow {
+                            Vec::new()
+                        } else {
+                            r.first.bucket.to_vec()
+                        },
+                        suppressed: r.suppressed,
+                        overflow,
+                    })),
+                });
+                Some(ev)
+            }
             Draft::Tier(from, to) => {
                 let mut ev = self.base(
                     TEL_AUDIT_RESERVE_TIER_CHANGED,
@@ -637,6 +722,16 @@ impl<E: IdEntropy> Writer<E> {
                 {
                     self.held.push(s);
                 }
+            }
+            Draft::Hook(r) => {
+                tracing::error!(
+                    why,
+                    hook = r.first.hook,
+                    code = r.first.code,
+                    suppressed = r.suppressed,
+                    "audit S1: ext.hook.denied not admitted; its count stays with its key"
+                );
+                self.hooks.restore(r, now);
             }
             Draft::Tier(from, to) => {
                 tracing::error!(why, from = ?from, to = ?to, "audit S1: tel.audit.reserve_tier_changed not admitted");

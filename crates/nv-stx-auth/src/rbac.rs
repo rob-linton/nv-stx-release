@@ -389,9 +389,10 @@ pub enum Grounds {
     Binding(RoleBindingId),
     /// The OD-AUZ-30 implicit tenant-root `namespace.key-admin` ([`IMPLICIT_TENANT_ROOT_KEY_ADMIN`]).
     ImplicitTenantRoot,
-    /// (S5.8 slice 1, SEAM-14 part I; nv-stx7's ruling of 15 November 2026) The system-home root's implicit
-    /// `system.infrastructure-admin` ([`system_permission`]), the way the tenant root holds `namespace.key-admin`
-    /// (OD-AUZ-30). Nobody else holds it implicitly.
+    /// (S4.2-D; nv-stx7's SEAM-14 ruling of 18 November 2026, superseding OD-AUZ-30 part I's implicit
+    /// `system.infrastructure-admin`) The system-home root's CLOSED implicit set, [`SYSTEM_ROOT_IMPLICIT_ACTIONS`]: the
+    /// single-use first grant `mgmt:system.role_bindings.create` only ([`system_permission`]). Every other action needs
+    /// an explicit binding. Nobody else holds anything implicitly.
     ImplicitSystemRoot,
 }
 
@@ -588,6 +589,15 @@ pub(crate) fn evaluate(
 // S5.8 slice 1, SEAM-14 part I: the effective permission of one principal for one action on the System target
 // ---------------------------------------------------------------------------------------------------------------------
 
+/// (S4.2-D; the XO's least-privilege ruling and nv-stx7's SEAM-14 ruling of 18 November 2026, superseding OD-AUZ-30
+/// part I) The system-home root's implicit set, CLOSED and exact: the single-use first super-admin grant only. No
+/// wildcard and no fall-through to any role's actions (`system.infrastructure-admin`'s included); every other action
+/// for the system root is refused like any System deny. The first grant is single-use: CP-019 opens it only while
+/// the SystemFirstGrant marker is absent, so once it is spent this set grants the root nothing. Its own-password
+/// rotation is not in the set (no cluster route exists yet; owed).
+pub const SYSTEM_ROOT_IMPLICIT_ACTIONS: &[&str] =
+    &[crate::catalogue::ACTION_SYSTEM_ROLE_BINDINGS_CREATE];
+
 /// (S5.8 slice 1, SEAM-14 part I; nv-stx7's owner ruling of 15 November 2026) The System-target twin of
 /// [`effective_permission`], for storage's `internal.auz.evaluate` over `[System]`: whether `principal`, homed `home`
 /// and `Active` (the caller has checked its system-home `0x04` row and generation), may perform `action` on the
@@ -596,7 +606,8 @@ pub(crate) fn evaluate(
 /// [`evaluate_permits`] are unchanged (their namespace target cannot name the System scope; INV-AUZ-17 there).
 ///
 /// The rules, each fail closed:
-/// - the action is in the catalogue and its scope kind is System (any other action is `UnknownAction`);
+/// - the action is in the catalogue and its scope kind is System, or (S4.19 T1 slice 5, SEAM-14 §3.22) it is one of the
+///   closed [`crate::catalogue::SYSTEM_TENANT_READ_ACTIONS`] (any other action is `UnknownAction`);
 /// - only a System-home principal (INV-AUZ-17: a tenant-home principal, the tenant root included, never holds a System
 ///   action) (`SystemOnly`);
 /// - a `requires_reason` action is refused (the evaluate carries no reason) (`ReasonRequired`);
@@ -604,8 +615,11 @@ pub(crate) fn evaluate(
 ///   [`ResourceScope::System`], its role a built-in role of scope kind System that holds the action, and every
 ///   condition holds now (`Grounds::Binding`);
 /// - with no such binding, `system_root` (the caller read that the principal is the cluster's system-home root) holds
-///   the action exactly when `system.infrastructure-admin` holds it ([`Grounds::ImplicitSystemRoot`]); nobody else
-///   holds anything implicitly;
+///   the action exactly when it is one of the exact ids in [`SYSTEM_ROOT_IMPLICIT_ACTIONS`]
+///   ([`Grounds::ImplicitSystemRoot`]): a closed set, no wildcard, no role's set behind it (S4.2-D; nv-stx7's SEAM-14
+///   ruling of 18 November 2026, superseding OD-AUZ-30 part I). Its one member is the single-use first grant, which
+///   the write's own transaction opens only while its marker is absent, so once the first grant is spent the root
+///   holds nothing; nobody else holds anything implicitly;
 /// - a grant whose action needs more than [`EVALUATE_ASSURANCE`] is a [`Permission::StepUp`], never an allow.
 #[must_use]
 pub fn system_permission(
@@ -642,10 +656,13 @@ pub(crate) fn system_permission_over(
 ) -> Permission {
     use crate::catalogue::ScopeKind;
     let action = action.as_str();
-    let Some(row) = actions
-        .iter()
-        .find(|a| a.id == action && a.scope_kind == ScopeKind::System)
-    else {
+    // SEAM-14 INV-AUZ-16: (S4.19 T1 slice 5; §3.22, nv-stx7's yes of 18 November 2026) a System-scope action, or one of
+    // the closed set of Tenant-scope tenant reads a System role may hold on the System target; nothing else
+    let Some(row) = actions.iter().find(|a| {
+        a.id == action
+            && (a.scope_kind == ScopeKind::System
+                || crate::catalogue::SYSTEM_TENANT_READ_ACTIONS.contains(&a.id))
+    }) else {
         return Permission::Deny(Denied::UnknownAction);
     };
     // SEAM-14 INV-AUZ-17: a System action is never effective for a tenant-home principal, the tenant root included
@@ -681,13 +698,9 @@ pub(crate) fn system_permission_over(
     });
     let grounds = match granted {
         Some(b) => Grounds::Binding(b.binding),
-        // SEAM-14 OD-AUZ-30: (nv-stx7's part I interim) the system-home root's implicit system.infrastructure-admin
-        None if system_root
-            && roles
-                .iter()
-                .find(|r| r.id == crate::catalogue::ROLE_SYSTEM_INFRASTRUCTURE_ADMIN)
-                .is_some_and(|r| r.allows(action)) =>
-        {
+        // SEAM-14 INV-AUZ-17: (S4.2-D; nv-stx7's ruling of 18 November 2026, superseding OD-AUZ-30 part I) the
+        // system-home root's closed implicit set: an exact id match, never a role's actions, never a wildcard
+        None if system_root && SYSTEM_ROOT_IMPLICIT_ACTIONS.contains(&action) => {
             Grounds::ImplicitSystemRoot
         }
         None => return Permission::Deny(Denied::NotPermitted),

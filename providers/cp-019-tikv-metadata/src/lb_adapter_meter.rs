@@ -35,6 +35,7 @@ use nv_stx_types::id::{CommitId, NamespaceId, NodeId, OutboxEventId, ProducerId}
 use nv_stx_types::{NamespaceScope, ServiceInstanceRef, ServiceRole};
 
 use super::{LbAdapter, error, seal};
+use crate::own_producer::ProducerRegistry;
 
 /// The adapter's own bound on one append transaction (below storage's META host bound).
 const METER_CALL_BUDGET: Duration = Duration::from_secs(5);
@@ -57,6 +58,13 @@ pub trait MeterAcceptance: seal::Sealed + Send + Sync {
 
     /// The SEAM-18 `ProducerId` recorded for `(node, kind, index)`, or `None` when none is. Never derived.
     fn producer_of(&self, node: &NodeId, kind: u8, index: u16) -> Option<ProducerId>;
+
+    /// (S4.21 5b-2) True only when `node` holds at least one ACTIVE `ingress` ServiceAssignment row: the
+    /// `OwnMeterProducer` acceptance rule. The default, every stand-in's, is `false` (the bed and the fixtures keep
+    /// their seeded producers and mint none).
+    fn is_ingress_member(&self, _node: &NodeId) -> bool {
+        false
+    }
 }
 
 /// The boxed future of one [`MeterLog::append`] (boxed so the port stays object-safe).
@@ -71,11 +79,14 @@ pub trait MeterLog: Send + Sync {
 }
 
 /// The meter ports an adapter serves `AppendMeterCheckpoint` with ([`LbAdapter::with_meter`]); without them method 7
-/// answers `ERR_FEATURE_DISABLED`.
+/// answers `ERR_FEATURE_DISABLED`. (S4.21 5b-2) `producers`, the record half of `OwnMeterProducer` (method 15) with
+/// storage's minting port inside; `None` (the bed's, which keeps its seeded producers) answers method 15
+/// `ERR_FEATURE_DISABLED`.
 #[derive(Clone)]
 pub struct MeterPorts {
     pub log: Arc<dyn MeterLog>,
     pub accept: Arc<dyn MeterAcceptance>,
+    pub producers: Option<Arc<dyn ProducerRegistry>>,
 }
 
 impl core::fmt::Debug for MeterPorts {
@@ -199,6 +210,46 @@ impl<E, S, P, G, O, K, R, H> LbAdapter<E, S, P, G, O, K, R, H> {
         let result = ports.log.append(append).await?;
         // SEAM-03 INV-MD-34: the adapter checks its own answer before it leaves
         wire::encode_append_meter_checkpoint_answer(&result).map_err(|_| error(err::ERR_INTERNAL))
+    }
+
+    /// (S4.21 5b-2) C2 `OwnMeterProducer` (SEAM-08 method 15): the encoded `OwnMeterProducerAnswer`, the authenticated
+    /// `peer`'s own SEAM-18 `LbRelay` producer (index 0), minted and recorded in the TelemetryAssignment `0x11` family
+    /// the first time it asks (`own_producer::own_lb_producer`). The producer is always the peer's node's: the request
+    /// names nothing.
+    ///
+    /// The order; every step before the record half refuses without a read or a write:
+    /// 1. no meter ports, or meter ports without the producer registry: `ERR_FEATURE_DISABLED`, before the body is read;
+    /// 2. decode (`wire::decode_own_meter_producer`): bytes that are not a protobuf message are `ERR_MALFORMED_MESSAGE`;
+    /// 3. the acceptance rule, method 7's one uniform `BIL_EVIDENCE_REJECTED` with no detail: the peer is nv-stx-lb and
+    ///    its node holds at least one ACTIVE `ingress` ServiceAssignment row ([`MeterAcceptance::is_ingress_member`]);
+    /// 4. the record half, then the answer.
+    ///
+    /// # Errors
+    /// - `ERR_FEATURE_DISABLED`, `ERR_MALFORMED_MESSAGE`, `BIL_EVIDENCE_REJECTED` as above;
+    /// - the record half's (`MD_CONFLICT` when the family still races: ask again; `MD_BOUND_EXCEEDED`,
+    ///   `MD_VALUE_MALFORMED`, the store's failure class, the issuer's).
+    pub async fn own_meter_producer(
+        &self,
+        peer: &ServiceInstanceRef,
+        request: &[u8],
+    ) -> Result<Vec<u8>, NvStxError> {
+        // OD-MD-29: without the meter ports' producer registry the method is not served, before the body is read
+        let Some((accept, producers)) = self
+            .meter
+            .as_ref()
+            .and_then(|p| Some((&p.accept, p.producers.as_ref()?)))
+        else {
+            return Err(error(err::ERR_FEATURE_DISABLED));
+        };
+        // SEAM-03 INV-MD-34: the fixed shape is checked before any read
+        wire::decode_own_meter_producer(request).map_err(|_| error(err::ERR_MALFORMED_MESSAGE))?;
+        // INV-MD-61 (SEAM-03) and INV-BIL-30 (SEAM-25): only an assigned lb learns (or causes the minting of) a
+        // producer, and every refusal is method 7's one answer
+        if peer.role != ServiceRole::Lb || !accept.is_ingress_member(&peer.node) {
+            return Err(rejected());
+        }
+        let answer = producers.own_lb_producer(peer.node).await?;
+        Ok(wire::encode_own_meter_producer_answer(&answer))
     }
 }
 

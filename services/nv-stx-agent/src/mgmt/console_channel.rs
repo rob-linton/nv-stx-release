@@ -561,11 +561,24 @@ fn with_core(mut t: ChannelTarget, packages: Option<&PackageHost>) -> ChannelTar
 
 /// The node's mode and development epoch as `devmode` holds them now.
 fn mode_now(d: &crate::devmode::DevMode) -> (ModeCode, NonZeroU64) {
-    let s = d.state();
+    hello_mode(d.state())
+}
+
+/// The HELLO keys 12-13 of state `s`.
+fn hello_mode(s: crate::devmode::ModeState) -> (ModeCode, NonZeroU64) {
     (
         mode_code(s.mode),
         NonZeroU64::new(s.epoch.get()).unwrap_or(NonZeroU64::MIN),
     )
+}
+
+/// S2.4 (EX-D1-02), the reconnect guard: whether a session that ended [`Close::ModeChanged`] after a HELLO that sent
+/// `sent` reconnects at once. Only when the node's mode and epoch `now` differ from `sent`, so every immediate
+/// reconnect carries a new (mode, epoch) in its HELLO: at most one per durable transition (the mode watch coalesces
+/// transitions faster than a session, and each enable or disable moves the epoch on), never a loop on an unchanged
+/// value. Any other case takes the R-C7 backoff.
+fn mode_reconnect_now(sent: (ModeCode, NonZeroU64), now: Option<(ModeCode, NonZeroU64)>) -> bool {
+    now.is_some_and(|n| n != sent)
 }
 
 /// Why a session (or an attempt) ended.
@@ -604,6 +617,21 @@ pub(crate) enum Close {
     /// WP-D1-04 task 3 (M2): the data stack's sample changed from what this session's HELLO sent; the card closed with
     /// `GOAWAY` and reconnects at once, so the next HELLO carries the new key 20.2.
     DataStack,
+    /// S2.4 (EX-D1-02): a durable development enable or disable moved the node's mode or epoch from what this
+    /// session's HELLO sent (keys 12-13); the card closed with `GOAWAY` and reconnects at once, so the console fences
+    /// the sessions pinned at the old epoch on the next HELLO (SEAM-23 §3.20.1).
+    ModeChanged,
+    /// Row 26r3 attempt 6 (MAJOR): the running core's facts (HELLO keys 15-16: the loaded digest, the journal's
+    /// `core_generation`) moved from what this session's HELLO sent, as a core upgrade that completes inside the session
+    /// does; the card closed with `GOAWAY` and reconnects at once, so the console plans the next upgrade from the new
+    /// generation (its `expected_core_generation` is the live HELLO's key 16), never the stale one.
+    CoreChanged,
+}
+
+/// Row 26r3 attempt 6: whether the node's core facts `now` (as [`PackageHost::core_facts`] reads them) differ from the
+/// `sent` HELLO's keys 15-16. An unreadable generation (`None`) is no change: the HELLO keeps reporting the last one.
+fn core_differs(sent: ([u8; 32], u64), now: ([u8; 32], Option<u64>)) -> bool {
+    now.0 != sent.0 || now.1.is_some_and(|g| g != sent.1)
 }
 
 impl Close {
@@ -624,6 +652,8 @@ impl Close {
             Close::RenewTimeout => "renew_timeout",
             Close::Released => "released",
             Close::DataStack => "data_stack_changed",
+            Close::ModeChanged => "mode_changed",
+            Close::CoreChanged => "core_changed",
         }
     }
 
@@ -782,6 +812,38 @@ pub(crate) async fn run(
             failures = 0;
             continue;
         }
+        // S2.4 (EX-D1-02): reconnect at once so the next HELLO reports the new mode and epoch and the console fences
+        // the sessions pinned at the old one. The storm guard: the session ends ModeChanged only on a value that
+        // differs from its HELLO, and the loop redials at once only when the node's state still differs from the HELLO
+        // just sent ([`mode_reconnect_now`]), so each immediate reconnect carries a new (mode, epoch); one that does
+        // not falls through to the R-C7 backoff below
+        let sent = (t.mode, t.development_epoch);
+        if close == Close::ModeChanged && mode_reconnect_now(sent, devmode.as_deref().map(mode_now))
+        {
+            tracing::info!(
+                binding_generation = t.g.get(),
+                mode = ?t.mode,
+                development_epoch = t.development_epoch.get(),
+                "nvcc/1 channel closed to report the changed development mode in a new HELLO"
+            );
+            failures = 0;
+            continue;
+        }
+        // row 26r3 attempt 6 (MAJOR): reconnect at once so the next HELLO reports the core's new facts; the storm guard
+        // as for the mode: only while the node's facts still differ from the HELLO just sent, else the backoff below
+        if close == Close::CoreChanged
+            && packages
+                .as_deref()
+                .is_some_and(|p| core_differs((t.loaded_core, t.core_generation), p.core_facts()))
+        {
+            tracing::info!(
+                binding_generation = t.g.get(),
+                core_generation = t.core_generation,
+                "nvcc/1 channel closed to report the changed core in a new HELLO"
+            );
+            failures = 0;
+            continue;
+        }
         if close == Close::Released {
             tracing::info!(
                 binding_generation = t.g.get(),
@@ -926,6 +988,8 @@ async fn exchange(
         devmode: devmode.cloned(),
         packages: packages.cloned(),
         data_stack: data_stack.map(|d| (Arc::clone(d), d.subscribe())),
+        mode_watch: devmode.map(|d| d.subscribe()),
+        core_watch: packages.map(|p| p.subscribe_core_facts()),
     };
     s.run(t, state, handshake, keys, renewal).await
 }
@@ -1022,6 +1086,10 @@ struct Session {
         Arc<super::data_stack::DataStack>,
         tokio::sync::watch::Receiver<Option<bool>>,
     )>,
+    /// S2.4 (EX-D1-02): a receiver of the node's durable mode transitions (its sender lives in `devmode`).
+    mode_watch: Option<tokio::sync::watch::Receiver<crate::devmode::ModeState>>,
+    /// Row 26r3 attempt 6: a receiver of the core facts the packages store publishes after each upgrade reconciliation.
+    core_watch: Option<tokio::sync::watch::Receiver<([u8; 32], Option<u64>)>>,
 }
 
 impl Session {
@@ -1228,6 +1296,26 @@ impl Session {
             self.goaway(con::CON_SESSION_SUPERSEDED.get());
             return Close::DataStack;
         }
+        // S2.4 (EX-D1-02): the node's mode and epoch as its durable transitions left them since this session's HELLO
+        // (keys 12-13); a transition that landed between the HELLO's read and this point ends the session at once
+        let sent = (tt.mode, tt.development_epoch);
+        let mut mode = self.mode_watch.take();
+        if let Some(rx) = mode.as_mut()
+            && hello_mode(*rx.borrow_and_update()) != sent
+        {
+            self.goaway(con::CON_SESSION_SUPERSEDED.get());
+            return Close::ModeChanged;
+        }
+        // row 26r3 attempt 6 (MAJOR): the core facts since this session's HELLO (keys 15-16); an upgrade that completed
+        // between the HELLO's read and this point ends the session at once, as one completing later does (below)
+        let sent_core = (tt.loaded_core, tt.core_generation);
+        let mut core = self.core_watch.take();
+        if let Some(rx) = core.as_mut()
+            && core_differs(sent_core, *rx.borrow_and_update())
+        {
+            self.goaway(con::CON_SESSION_SUPERSEDED.get());
+            return Close::CoreChanged;
+        }
         loop {
             tokio::select! {
                 // the release arm is polled first: a frame that is ready in the same wakeup never wins over it
@@ -1321,6 +1409,51 @@ impl Session {
                     // the sender lives as long as `data` holds the state: never; stop watching rather than spin
                     Err(_) => data = None,
                 },
+                // S2.4 (EX-D1-02): a local development enable or disable is durable; close and reconnect at once with a
+                // new HELLO, so the console fences the sessions pinned at the old epoch (SEAM-23 §3.20.1)
+                changed = async {
+                    match mode.as_mut() {
+                        Some(rx) => rx.changed().await.map(|()| hello_mode(*rx.borrow_and_update())),
+                        None => std::future::pending().await,
+                    }
+                } => match changed {
+                    Ok(now) if now != sent => {
+                        tracing::info!(
+                            binding_generation = tt.g.get(),
+                            mode = ?now.0,
+                            development_epoch = now.1.get(),
+                            "nvcc/1 development mode changed since the HELLO; the session closes"
+                        );
+                        self.goaway(con::CON_SESSION_SUPERSEDED.get());
+                        return Close::ModeChanged;
+                    }
+                    Ok(_) => {}
+                    // the sender lives in the session's `devmode`: never; stop watching rather than spin
+                    Err(_) => mode = None,
+                },
+                // row 26r3 attempt 6 (MAJOR): a core upgrade completed in this session (at the console's GET of its view
+                // or by the readiness driver) and moved key 16; close and reconnect at once with a new HELLO, so the
+                // console's next plan carries the node's core_generation (SEAM-17 §3.15 revision_conflict)
+                changed = async {
+                    match core.as_mut() {
+                        Some(rx) => rx.changed().await.map(|()| *rx.borrow_and_update()),
+                        None => std::future::pending().await,
+                    }
+                } => match changed {
+                    Ok(now) if core_differs(sent_core, now) => {
+                        tracing::info!(
+                            binding_generation = tt.g.get(),
+                            core_generation_sent = sent_core.1,
+                            core_generation = ?now.1,
+                            "nvcc/1 the core's facts changed since the HELLO; the session closes"
+                        );
+                        self.goaway(con::CON_SESSION_SUPERSEDED.get());
+                        return Close::CoreChanged;
+                    }
+                    Ok(_) => {}
+                    // the sender lives in the session's `packages`: never; stop watching rather than spin
+                    Err(_) => core = None,
+                },
                 // R-C7: a console silent for 3 x heartbeat is dead
                 () = tokio::time::sleep_until(last_seen + silence) => {
                     self.send.send_reset(h2::Reason::CANCEL);
@@ -1413,11 +1546,27 @@ impl Session {
                                         }
                                         Err(code) => refusal(req.request_id, code),
                                     },
-                                    // S2.11 slice 2: the dump ops wait on the helper, off this task
+                                    // S2.11 slices 2 and 3: the dump and profile ops wait on the helper, off this task
                                     Ok(ConsoleOp::Dev(op))
-                                        if matches!(op.handler, dev::Handler::DumpsCapture | dev::Handler::DumpsList) =>
+                                        if matches!(
+                                            op.handler,
+                                            dev::Handler::DumpsCapture
+                                                | dev::Handler::DumpsList
+                                                | dev::Handler::DumpsFetch
+                                                | dev::Handler::ProfilesStart
+                                        ) =>
                                     {
                                         dev::dumps(op, &req, tt.binding_id, self.packages.as_ref()).await
+                                    }
+                                    // S2.13 PR-4: the bundle contribution takes the store's locks, off this task
+                                    Ok(ConsoleOp::Dev(op)) if op.handler == dev::Handler::BundleCapture => {
+                                        dev::bundle(&req, self.packages.as_ref()).await
+                                    }
+                                    // test-clock slice (c) of SEAM-06: storage's script operation, off this task
+                                    Ok(ConsoleOp::Dev(op))
+                                        if matches!(op.handler, dev::Handler::TestClockSet | dev::Handler::TestClockGet) =>
+                                    {
+                                        dev::test_clock(op, &req, self.devmode.clone()).await
                                     }
                                     Ok(ConsoleOp::Dev(op)) => {
                                         // T6d: the binding as the journal holds it now (this session's view if the
@@ -2151,5 +2300,150 @@ mod tests {
         let ended = rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), task).await });
         assert!(ended.is_ok(), "a released task ends");
         assert_eq!(released.last_close(), Some(Close::Released));
+    }
+
+    /// One frame the card sent: its header and body.
+    type CardFrame = (FrameHeader, Vec<u8>);
+
+    /// S2.4 (EX-D1-02): one session of a card in `Development` at 2 against an h2 console double that answers the POST
+    /// and HELLO and waits for the card to be connected. With `stale_hello` the HELLO was read before the enable
+    /// (`Production` at 1); otherwise it is current and, after a quiet 300 ms, the console disables the card's
+    /// development mode locally. The HELLO's (mode, epoch), every frame the card sent after it until its body ended,
+    /// and how the session closed.
+    fn mode_session(stale_hello: bool) -> ((ModeCode, u64), Vec<CardFrame>, Close) {
+        use crate::devmode::tests::{ROOT, dev_card, request, tmp};
+        let (_d, keys, renew) = renew_store(if stale_hello { "mode-stale" } else { "mode" });
+        let dd = tmp("chan-mode");
+        let dc = dev_card(&dd.0, true);
+        let before = with_mode(target(), Some(&dc.dev));
+        dc.dev.enable(ROOT, &request(Some("nvme1n1p1"))).unwrap();
+        let t = if stale_hello {
+            before
+        } else {
+            with_mode(target(), Some(&dc.dev))
+        };
+        let a = ack(&t);
+        let state = Arc::new(ChannelState::default());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dev = Arc::clone(&dc.dev);
+        let (sent, frames, close) = rt.block_on(async move {
+            let (card_io, console_io) = tokio::io::duplex(1 << 20);
+            let st = Arc::clone(&state);
+            let console = tokio::spawn(async move {
+                let mut conn = h2::server::handshake(console_io).await.unwrap();
+                let (req, mut respond) = conn.accept().await.unwrap().unwrap();
+                tokio::spawn(async move { while conn.accept().await.is_some() {} });
+                let mut recv = req.into_body();
+                let ok = http::Response::builder()
+                    .status(200)
+                    .header(http::header::CONTENT_TYPE, CHANNEL_CONTENT_TYPE)
+                    .body(())
+                    .unwrap();
+                let mut send = respond.send_response(ok, false).unwrap();
+                let mut buf = Vec::new();
+                let (h, body) = card_frame(&mut recv, &mut buf).await;
+                assert_eq!(h.frame_type, FrameType::Hello);
+                let hello = Hello::decode(&body).unwrap();
+                send.send_data(
+                    frame(FrameType::HelloAck, 0, 0, &a.encode().unwrap()).unwrap(),
+                    false,
+                )
+                .unwrap();
+                while !st.is_connected() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                if !stale_hello {
+                    // PRESERVE: an unchanged mode sends nothing (the heartbeat is 30 s away)
+                    let quiet = tokio::time::timeout(
+                        Duration::from_millis(300),
+                        card_frame(&mut recv, &mut buf),
+                    )
+                    .await;
+                    assert!(quiet.is_err(), "the card sent {:?}", quiet.map(|f| f.0));
+                    dev.disable(ROOT, "s2.4 unit").unwrap();
+                }
+                let mut got = Vec::new();
+                while let Ok(f) = try_card_frame(&mut recv, &mut buf).await {
+                    got.push(f);
+                }
+                // the card's stream may already be reset (below): ending this side then fails, harmlessly
+                let _ = send.send_data(Bytes::new(), true);
+                ((hello.mode, hello.development_epoch.get()), got)
+            });
+            let (client, conn) = h2::client::handshake(card_io).await.unwrap();
+            tokio::spawn(conn);
+            let origin = Origin::of(&t.console_url).unwrap();
+            let mut renewal = Renewal::new(renew, ChannelTiming::PRODUCTION);
+            let close = exchange(
+                client,
+                &t,
+                &origin,
+                &state,
+                &keys,
+                &mut renewal,
+                Some(&dc.dev),
+                None,
+                None,
+            )
+            .await;
+            let (sent, got) = console.await.unwrap();
+            (sent, got, close)
+        });
+        (sent, frames, close)
+    }
+
+    /// S2.4 (EX-D1-02), the card's half of "epoch change invalidates session". ALLOW (the paired control): a session
+    /// whose HELLO is current stays up and sends nothing. DENY: a local disable mid-session ends it,
+    /// `Close::ModeChanged` (cause `mode_changed`), and the card's body ends; an enable that landed between the HELLO's
+    /// read and the session (its HELLO says `Production` at 1) ends it the same way at once. Nothing but the card's
+    /// `GOAWAY(CON_SESSION_SUPERSEDED)` may reach the console: as on the data-stack close, the session's handles are
+    /// dropped on return, and h2 discards the queued frame with the stream's `RST_STREAM(CANCEL)`, which the console
+    /// reads as the session's end.
+    #[test]
+    fn a_durable_mode_change_ends_the_session() {
+        for stale_hello in [false, true] {
+            let (sent, frames, close) = mode_session(stale_hello);
+            let want = if stale_hello {
+                (ModeCode::Production, 1)
+            } else {
+                (ModeCode::Development, 2)
+            };
+            assert_eq!(sent, want, "the HELLO (stale_hello {stale_hello})");
+            assert_eq!(close, Close::ModeChanged, "stale_hello {stale_hello}");
+            assert_eq!((close.cause(), close.code()), ("mode_changed", 0));
+            for (h, body) in &frames {
+                assert_eq!(h.frame_type, FrameType::GoAway, "stale_hello {stale_hello}");
+                assert_eq!(
+                    GoAway::decode(body).unwrap().reason,
+                    con::CON_SESSION_SUPERSEDED.get()
+                );
+            }
+            assert!(
+                frames.len() <= 1,
+                "stale_hello {stale_hello}: {} frames",
+                frames.len()
+            );
+        }
+    }
+
+    /// S2.4 (EX-D1-02), the reconnect storm guard: a `ModeChanged` close redials at once only when the node's (mode,
+    /// epoch) now differs from the HELLO just sent; the same value, or no development-mode state, takes the backoff.
+    #[test]
+    fn a_mode_change_reconnects_at_once_only_on_a_new_value() {
+        let e = |n: u64| NonZeroU64::new(n).unwrap();
+        let sent = (ModeCode::Development, e(2));
+        assert!(mode_reconnect_now(
+            sent,
+            Some((ModeCode::ProductionIneligible, e(3)))
+        ));
+        assert!(mode_reconnect_now(
+            sent,
+            Some((ModeCode::Development, e(4)))
+        ));
+        assert!(!mode_reconnect_now(sent, Some(sent)));
+        assert!(!mode_reconnect_now(sent, None));
     }
 }

@@ -37,6 +37,8 @@ pub(crate) const LOOKUP_CREDENTIAL: u32 = 4;
 pub(crate) const READ_POLICY_STATE: u32 = 8;
 /// (S4.20) `AppendMeterCheckpoint`.
 pub(crate) const APPEND_METER_CHECKPOINT: u32 = 7;
+/// (S4.21 5b-2b) `OwnMeterProducer` (15; 14 is S6.23 M5a's `ReadClusterMembership`).
+pub(crate) const OWN_METER_PRODUCER: u32 = 15;
 /// `ListObjects`: the call of an authorized ListObjectsV2 (XO ruling R1).
 pub(crate) const LIST_OBJECTS: u32 = 10;
 /// `ListBuckets`: the call of an authorized ListBuckets (bucket ops PR2a).
@@ -48,6 +50,9 @@ pub(crate) const LIST_PARTS: u32 = 13;
 
 /// One recorded `ListObjects` request: its (`start_after`, `continuation`).
 pub(crate) type ListRequest = (Vec<u8>, Option<Vec<u8>>);
+
+/// (S4.21 5b-2b) One scripted `OwnMeterProducer` answer: a producer (id bytes, index) or a refusal code.
+pub(crate) type OwnAnswer = Result<([u8; 16], u16), ErrorCode>;
 
 /// A credential's state at the double.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,6 +129,12 @@ pub(crate) struct Double {
     /// (S4.20) Every `AppendMeterCheckpoint` request body (method 7), exactly as it arrived; each is answered
     /// `Committed` at order 1, 2, ... in arrival order.
     pub(crate) meter_bodies: Mutex<Vec<Vec<u8>>>,
+    /// (S4.21 5b-2b) What the `OwnMeterProducer` requests (method 15) answer, in order: a producer (id bytes, index)
+    /// or a refusal code; with none left, `BIL_EVIDENCE_REJECTED` (CP-019's answer to an lb not assigned yet).
+    pub(crate) own_answers: Mutex<Vec<OwnAnswer>>,
+    /// (S4.21 5b-2b) The producer IDs whose `AppendMeterCheckpoint` is answered `BIL_EVIDENCE_REJECTED` (a superseded
+    /// producer CP-019's acceptance no longer maps); the body is captured either way.
+    pub(crate) meter_refused: Mutex<Vec<[u8; 16]>>,
     /// (P5-3d-3a) Bucket IDs by name, over [`bucket_id`] (the stripe oracle's bucket IDs).
     pub(crate) ids: Vec<(Vec<u8>, [u8; 16])>,
     /// (P5-3d-3a) What the `n`th `ReadPolicyState` (0-based, failed ones counted) answers differently.
@@ -176,6 +187,9 @@ pub(crate) struct Double {
     pub(crate) lineage_aware: Mutex<Vec<bool>>,
     /// With `serves_plan`: the `ResolveRead` calls (0-based, over the whole run) refused with a code instead.
     pub(crate) resolve_refusals: Vec<(usize, ErrorCode)>,
+    /// (S6.23 MAJOR-B) With `serves_plan`: the `ResolveRead` calls (0-based) refused with this whole error instead
+    /// (checked before `resolve_refusals`).
+    pub(crate) resolve_errors: Vec<(usize, NvStxError)>,
     /// (S6.23 D2-3) `ResolveRead` answers a current delete marker ([`marker_plan`]); before `serves_plan`.
     pub(crate) serves_marker_only: bool,
     /// With `serves_plan`: every `ResolveRead`'s version selector, in order.
@@ -202,6 +216,9 @@ pub(crate) struct Double {
     /// (WP-M0-20 4c slice 2b) The names of the buckets answered with an encrypted profile (AES-256-GCM v1) instead of
     /// the golden answer's `none`.
     pub(crate) encrypted: Vec<Vec<u8>>,
+    /// (S4.8 task 3) The names of the buckets answered with the built-in CP-010 compression selected instead of the
+    /// golden answer's `none`.
+    pub(crate) compressed: Vec<Vec<u8>>,
     /// (S4.7) The FolderSecurity rows `ReadPolicyState` answers from, as CP-019's 0x40/0x41 records.
     pub(crate) folders: Vec<FolderRow>,
     /// (S4.7) The buckets whose `BucketRecord.folders_ever` is set: (namespace, name).
@@ -258,6 +275,8 @@ pub(crate) struct Double {
     /// writer the seeded owner), is a delete marker until an overwrite lands: a head-selected policy read answers
     /// SEAM-03 field 15 beside field 13.
     pub(crate) head_marker: bool,
+    /// (S3.3 task 6) The answered bucket's binding-set head generation (SEAM-03 field 16); 0: no head row.
+    pub(crate) binding_set_generation: u64,
 }
 
 /// (S4.7) One IdentityMapping subject row: (namespace, principal, SID, its SID row's state).
@@ -552,7 +571,11 @@ pub(crate) fn failed(code: ErrorCode) -> Vec<u8> {
 /// `code`'s kind for `method` (`meta_status_for`: a `ResolveRead` miss is `NOT_FOUND`), carrying `code`'s
 /// `ErrorStatus`.
 pub(crate) fn refusal(method: u32, code: ErrorCode) -> Vec<u8> {
-    let e = NvStxError::builder(code).build();
+    refusal_of(method, &NvStxError::builder(code).build())
+}
+
+/// [`refusal`] of the whole error `e` (its hints included).
+pub(crate) fn refusal_of(method: u32, e: &NvStxError) -> Vec<u8> {
     proto::ResponseEnvelope {
         status: nv_stx_rpc::meta::meta_status_for(method, e.kind()).to_wire(),
         error: Some(e.to_status().into()),
@@ -616,6 +639,8 @@ impl Double {
             short_key: false,
             seen: Mutex::new(Vec::new()),
             meter_bodies: Mutex::new(Vec::new()),
+            own_answers: Mutex::new(Vec::new()),
+            meter_refused: Mutex::new(Vec::new()),
             ids: Vec::new(),
             tweaks: Vec::new(),
             credential_generation: 1,
@@ -636,6 +661,7 @@ impl Double {
             plan_metadata: None,
             plan_holderless: false,
             resolve_refusals: Vec::new(),
+            resolve_errors: Vec::new(),
             serves_marker_only: false,
             resolve_versions: Mutex::new(Vec::new()),
             list_entry: false,
@@ -648,6 +674,7 @@ impl Double {
             no_list_versions: false,
             not_after_ms: None,
             encrypted: Vec::new(),
+            compressed: Vec::new(),
             folders: Vec::new(),
             folders_ever: Vec::new(),
             folders_from: 0,
@@ -667,6 +694,7 @@ impl Double {
             key_heads: Vec::new(),
             omit_evaluated: false,
             head_marker: false,
+            binding_set_generation: 0,
         }
     }
 
@@ -853,7 +881,16 @@ impl Double {
                 };
                 let by_head = !matches!(asked.version, nv_stx_types::PublicVersionSelector::Id(_));
                 let moved = by_head && asked.expected_selection.is_some_and(|e| e != selected);
+                let error = self
+                    .resolve_errors
+                    .iter()
+                    .find(|(i, _)| *i == n)
+                    .map(|(_, e)| e);
                 match self.resolve_refusals.iter().find(|(i, _)| *i == n) {
+                    // (S6.23 MAJOR-B) a refusal with its whole error (CP-019's held-key 503 and its Retry-After hint)
+                    _ if error.is_some() => {
+                        error.map_or_else(Vec::new, |e| refusal_of(RESOLVE_READ, e))
+                    }
                     Some((_, c)) => refusal(RESOLVE_READ, *c),
                     None if moved => refusal(RESOLVE_READ, nv_stx_errors::md::MD_SELECTION_MOVED),
                     // (the existence-oracle fix) no head: CP-019's concealed miss, pinned to nothing or not
@@ -899,6 +936,20 @@ impl Double {
                     b.push(body.to_vec());
                     u64::try_from(b.len()).unwrap()
                 };
+                // S4.21 5b-2b: a superseded producer is refused as CP-019's acceptance refuses it
+                let req = wire::decode_append_meter_checkpoint(body)
+                    .expect("harness: the lb's AppendMeterCheckpoint");
+                if self
+                    .meter_refused
+                    .lock()
+                    .unwrap()
+                    .contains(req.producer_id.as_bytes())
+                {
+                    return refusal(
+                        APPEND_METER_CHECKPOINT,
+                        nv_stx_errors::bil::BIL_EVIDENCE_REJECTED,
+                    );
+                }
                 ok(proto::response_envelope::Body::AppendMeterCheckpointAnswer(
                     wire::encode_append_meter_checkpoint_answer(
                         &nv_stx_metadata::lb_adapter::AppendMeterCheckpointResult::Committed {
@@ -907,6 +958,33 @@ impl Double {
                     )
                     .expect("harness: an answer"),
                 ))
+            }
+            // S4.21 5b-2b: the next scripted answer; none left is CP-019's answer to an lb not assigned yet
+            OWN_METER_PRODUCER => {
+                wire::decode_own_meter_producer(body).expect("harness: the lb's OwnMeterProducer");
+                let next = {
+                    let mut q = self.own_answers.lock().unwrap();
+                    (!q.is_empty()).then(|| q.remove(0))
+                };
+                match next {
+                    Some(Ok((id, index))) => {
+                        ok(proto::response_envelope::Body::OwnMeterProducerAnswer(
+                            wire::encode_own_meter_producer_answer(
+                                &nv_stx_metadata::lb_adapter::OwnMeterProducerAnswer {
+                                    producer_id: nv_stx_types::id::ProducerId::from_bytes(id)
+                                        .unwrap(),
+                                    producer_index: index,
+                                    assignment_generation: core::num::NonZeroU64::new(1).unwrap(),
+                                },
+                            ),
+                        ))
+                    }
+                    Some(Err(code)) => refusal(OWN_METER_PRODUCER, code),
+                    None => refusal(
+                        OWN_METER_PRODUCER,
+                        nv_stx_errors::bil::BIL_EVIDENCE_REJECTED,
+                    ),
+                }
             }
             // the double holds no objects and serves no read plan: its ResolveRead answers a queued refusal, else the
             // availability failure the relay passes through (`MetaError::resolve_code`), so an authorized GET that
@@ -1095,6 +1173,12 @@ impl Double {
             (golden_req, base)
         });
         let mut a: PolicyStateAnswer = base.clone();
+        // S3.3 task 6: field 16 beside an answered bucket only, as CP-019 answers it
+        a.binding_set_generation = if a.bucket.is_some() {
+            self.binding_set_generation
+        } else {
+            0
+        };
         a.role_bindings = self
             .role_bindings
             .iter()
@@ -1158,6 +1242,17 @@ impl Double {
                         },
                     )
                     .expect("a payload suite");
+                }
+                if let (Some(ctx), Some(name)) = (a.bucket.as_mut(), req.bucket.as_ref())
+                    && self.compressed.contains(name)
+                {
+                    ctx.compression = nv_stx_types::profile::Selection::Selected(
+                        nv_stx_types::profile::CodecSelection::new(
+                            nv_stx_types::profile::BUILTIN_CP010_PROVIDER,
+                            nv_stx_types::profile::BUILTIN_CP010_CODEC,
+                        )
+                        .expect("the built-in codec is selectable"),
+                    );
                 }
             }
             None => {

@@ -36,7 +36,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use core::num::{NonZeroU16, NonZeroU64};
 
-use super::{AppendMeterCheckpoint, AppendMeterCheckpointResult};
+use super::{AppendMeterCheckpoint, AppendMeterCheckpointResult, OwnMeterProducerAnswer};
 use super::{
     BucketPolicyState, CandidateHolder, CredentialAnswer, GuardRead, LayoutTag, LbReadPlan,
     LbVerifiedContext, LimitsAnswer, ListBuckets, ListBucketsAnswer, ListEntry, ListObjects,
@@ -265,6 +265,14 @@ pub mod pb {
         /// beside field 13.
         #[prost(bool, tag = "15")]
         pub evaluated_delete_marker: bool,
+        /// S3.3 task 6: the answered bucket's BindingSetHead generation, present only beside field 2 and only with a
+        /// head row; absent: none (R23) or an older broker.
+        #[prost(uint64, optional, tag = "16")]
+        pub binding_set_generation: Option<u64>,
+        /// q143 PR 3: the answered bucket's `require_whole_sha256`; explicit presence, so an encoded `false` is seen and
+        /// refused. Written only as `Some(true)`.
+        #[prost(bool, optional, tag = "17")]
+        pub bucket_requires_whole_sha256: Option<bool>,
     }
 
     /// S4.7 task 3 (the M1 pin): `PolicyStateAnswer`'s `oneof evaluated`. A generation is not secret; `Debug` shows it.
@@ -649,6 +657,21 @@ pub mod pb {
             #[prost(uint64, tag = "2")]
             Duplicate(u64),
         }
+    }
+
+    /// (S4.21 5b-2) `OwnMeterProducerRequest` (C2 method 15): no field. The producer is the authenticated peer's node's.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct OwnMeterProducerRequest {}
+
+    /// (S4.21 5b-2) `OwnMeterProducerAnswer`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct OwnMeterProducerAnswer {
+        #[prost(bytes = "vec", tag = "1")]
+        pub producer_id: Vec<u8>,
+        #[prost(uint32, tag = "2")]
+        pub producer_index: u32,
+        #[prost(uint64, tag = "3")]
+        pub assignment_generation: u64,
     }
 
     /// `UploadEntry`.
@@ -1093,7 +1116,8 @@ pub fn decode_credential_answer(
             OP_CRED,
             "principal_kind is not one PrincipalKind",
         )? {
-            PrincipalKind::ExtensionJob => {
+            // (S4.18 T2-1c) nor a backup writer, which no code decodes to (defence in depth)
+            PrincipalKind::ExtensionJob | PrincipalKind::BackupWriter => {
                 return Err(reject(OP_CRED, "principal_kind is not one PrincipalKind"));
             }
             k => k,
@@ -1361,6 +1385,11 @@ pub fn encode_policy_state_answer(
             EvaluatedSelection::NoVersion => pb::Evaluated::EvaluatedNone(true),
         }),
         evaluated_delete_marker: a.evaluated_delete_marker,
+        // 0 (no head row) is the absent field, so an answer for an unbound bucket stays byte-identical
+        binding_set_generation: (a.binding_set_generation != 0).then_some(a.binding_set_generation),
+        // SEAM-03 INV-MD-38: (q143 PR 3) written only when true, so an unflagged answer is byte-identical to one from a
+        // broker before field 17
+        bucket_requires_whole_sha256: a.bucket_requires_whole_sha256.then_some(true),
     }))
 }
 
@@ -1564,6 +1593,26 @@ pub fn decode_policy_state_answer(
         // SEAM-03 INV-MD-38: (S4.7 folder ACL, the SEAM-14 owner's ruling) true only beside field 13, which
         // `check_against` holds; absent (an older broker) is false, an object version
         evaluated_delete_marker: w.evaluated_delete_marker,
+        // SEAM-03 INV-MD-38: (S3.3 task 6) a stored head row is never generation 0, so a present 0 is refused; absent
+        // is 0, no head row (R23). `check_against` refuses it without a bucket context
+        binding_set_generation: match w.binding_set_generation {
+            None => 0,
+            Some(0) => return Err(reject(OP_POLICY, "binding_set_generation is 0")),
+            Some(g) => g,
+        },
+        // SEAM-03 INV-MD-38: (q143 PR 3) absent is false (a bucket without the flag, or a broker before field 17); an
+        // encoded false is non-canonical and refused, never read as false; `check_against` holds true to an answered
+        // bucket
+        bucket_requires_whole_sha256: match w.bucket_requires_whole_sha256 {
+            None => false,
+            Some(true) => true,
+            Some(false) => {
+                return Err(reject(
+                    OP_POLICY,
+                    "bucket_requires_whole_sha256 is encoded false",
+                ));
+            }
+        },
     };
     a.check_against(request)?;
     Ok(a)
@@ -2049,6 +2098,65 @@ pub fn decode_append_meter_checkpoint_answer(
             Ok(AppendMeterCheckpointResult::Duplicate { commit_order })
         }
     }
+}
+
+// --- OwnMeterProducer (C2 method 15; S4.21 5b-2) ----------------------------------------------------------------------
+
+const OP_OWN_PRODUCER: &str = "OwnMeterProducer";
+const OP_OWN_PRODUCER_ANSWER: &str = "OwnMeterProducerAnswer";
+
+/// Encodes an `OwnMeterProducerRequest`: the empty message (zero bytes).
+#[must_use]
+pub fn encode_own_meter_producer() -> Vec<u8> {
+    encode(&pb::OwnMeterProducerRequest {})
+}
+
+/// Decodes an `OwnMeterProducerRequest`. It has no field, so any well-formed protobuf is the request (unknown fields
+/// are ignored and never read, as in every message of this file).
+///
+/// # Errors
+/// [`ShapeReject`] for bytes that are not a protobuf message.
+pub fn decode_own_meter_producer(bytes: &[u8]) -> Result<(), ShapeReject> {
+    let _: pb::OwnMeterProducerRequest = wire(bytes, OP_OWN_PRODUCER)?;
+    Ok(())
+}
+
+/// Encodes an `OwnMeterProducerAnswer`.
+#[must_use]
+pub fn encode_own_meter_producer_answer(a: &OwnMeterProducerAnswer) -> Vec<u8> {
+    encode(&pb::OwnMeterProducerAnswer {
+        producer_id: a.producer_id.as_bytes().to_vec(),
+        producer_index: u32::from(a.producer_index),
+        assignment_generation: a.assignment_generation.get(),
+    })
+}
+
+/// Decodes an `OwnMeterProducerAnswer`.
+///
+/// # Errors
+/// [`ShapeReject`] for bytes that are not the message, a `producer_id` that is not a 16-byte non-zero id, a
+/// `producer_index` above 65535, or an `assignment_generation` of 0 (absent).
+pub fn decode_own_meter_producer_answer(
+    bytes: &[u8],
+) -> Result<OwnMeterProducerAnswer, ShapeReject> {
+    let w: pb::OwnMeterProducerAnswer = wire(bytes, OP_OWN_PRODUCER_ANSWER)?;
+    Ok(OwnMeterProducerAnswer {
+        producer_id: id(
+            &w.producer_id,
+            ProducerId::from_bytes,
+            OP_OWN_PRODUCER_ANSWER,
+            "producer_id is not a 16-byte non-zero id",
+        )?,
+        producer_index: u16::try_from(w.producer_index)
+            .map_err(|_| reject(OP_OWN_PRODUCER_ANSWER, "producer_index above 65535"))?,
+        // SEAM-02 INV-DM-22: a record's generation starts at 1; 0 (absent) is refused, never read as a default
+        assignment_generation: generation(
+            w.assignment_generation,
+            NonZeroU64::new,
+            OP_OWN_PRODUCER_ANSWER,
+            "assignment_generation absent or 0",
+        )?,
+    })
 }
 
 // --- ListUploads / ListParts (C2 methods 12, 13; pilot multipart listing) ---------------------------------------------

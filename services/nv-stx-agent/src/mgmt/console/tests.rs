@@ -472,7 +472,7 @@ fn register_journals_two_batches_and_answers_202() {
     assert!(!head.to_ascii_lowercase().contains("idempotent-replayed"));
     assert!(!head.to_ascii_lowercase().contains("location:"));
     let v = json(&body);
-    assert_eq!(v.as_object().unwrap().len(), 12, "{body}");
+    assert_eq!(v.as_object().unwrap().len(), 13, "{body}");
     assert_eq!(
         (v["binding_generation"].as_str(), v["state"].as_str()),
         (Some("1"), Some("pending"))
@@ -670,6 +670,72 @@ fn regression_reopen(c: &Card, last: u8, floor: u64) {
             .with_console(Some(Arc::new(console))),
     );
     login(&reopened);
+}
+
+/// SEAM-23 §3.4.3 (nv-stx3's ruling, 21 November 2026), unit, both halves. ALLOW: the register `202` (and its replay)
+/// carries `request_nonce_sha256`, the SHA-256 of the 32-byte nonce the card sent the console in its create (read back
+/// from the console double's copy of the request) and sealed in its claim, as 64 lowercase hex characters. DENY: the
+/// nonce itself is not in the `202` in any encoding (raw bytes, lowercase or uppercase hex, standard or url-safe base64).
+#[test]
+fn apn_the_register_answer_carries_the_nonce_digest_never_the_nonce() {
+    let d = tmp("apn-digest");
+    let (c, admin, _) = card(&d.0, 3, true);
+    let (status, _, body) = post(&c, &admin, KEY, &c.body());
+    assert_eq!(status, 202, "{body}");
+    let v = json(&body);
+    let sent = c.double.request_json(0);
+    let nonce =
+        crate::mgmt::console_contact::unb64(sent["request_nonce_b64"].as_str().unwrap()).unwrap();
+    assert_eq!(nonce.len(), 32);
+    let authorized = claims(&c)
+        .into_iter()
+        .find(|k| k.state == ClaimState::Authorized)
+        .unwrap();
+    let ctx = console_seal::SealContext {
+        kind: ConsoleClaimKind::ConsolePairing,
+        node_id: *node(3).as_bytes(),
+        claim_id: authorized.claim_id,
+        binding_id: authorized.binding_id,
+        request_id: authorized.request_id,
+    };
+    let opened = console_seal::open(
+        c.keys.as_ref(),
+        &ctx,
+        KEY_EPOCH,
+        authorized.sealed.as_ref().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        &opened.request_nonce[..],
+        nonce.as_slice(),
+        "the sealed nonce is the one sent"
+    );
+    let digest = v["request_nonce_sha256"].as_str().unwrap();
+    // an independent oracle: aws-lc-rs's SHA-256 of the nonce the console received, not the agent's helper
+    let want: String = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &nonce)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(digest, want);
+    let hex_nonce: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+    let b64 = crate::mgmt::console_contact::b64(&nonce);
+    let b64url = b64
+        .trim_end_matches('=')
+        .replace('+', "-")
+        .replace('/', "_");
+    for text in [
+        hex_nonce.clone(),
+        hex_nonce.to_ascii_uppercase(),
+        b64,
+        b64url,
+    ] {
+        assert!(!body.contains(&text), "the 202 carries the nonce as {text}");
+    }
+    assert!(!contains(body.as_bytes(), &nonce));
+    // the replay answers the same digest
+    let (status, _, again) = post(&c, &admin, KEY, &c.body());
+    assert_eq!((status, again.as_str()), (202, body.as_str()));
 }
 
 /// Keys, both halves. DENY: the device code (its base64url text or its 32 raw bytes) appears in none of the `202`, the

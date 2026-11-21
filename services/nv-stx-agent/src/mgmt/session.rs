@@ -1099,6 +1099,8 @@ fn readiness_with<C>(host: &ClaimHost, installed: C) -> Option<discovery::Readin
     let mut body =
         discovery::Readiness::empty_host(host.node.to_text(), as_of, listeners, development)
             .with_count(installed);
+    // R40: what the agent observes about its wall clock; advisory, `management.ready` is untouched
+    body.management.clock = host.clock.as_ref().and_then(|c| c.readiness());
     // WP-D1-04 task 3 (M3): `data` is the verdict the console channel's HELLO key 20.2 carries, from the agent's one
     // data-stack sample (the role units up); not ready, or never sampled, keeps the empty host's answer
     if host.data_stack.as_ref().and_then(|d| d.last()) == Some(true) {
@@ -1844,6 +1846,8 @@ const fn delegated_rights_word(r: nv_stx_platform::ownership::DelegatedRights) -
     match r {
         R::Observe => "observe",
         R::Use => "use",
+        // the quota is not in view v1: one closed word, never parameterised
+        R::Allocate { .. } => "allocate",
         R::Own => "own",
     }
 }
@@ -2257,6 +2261,23 @@ async fn cluster_route<S: AsyncRead + Unpin>(
         )
         .await;
     }
+    // S4.14: the key routes: storage's internal.auz.evaluate with kms_op first, CP-023 with the KMS hop only on its
+    // ALLOW (never the generic cluster dispatch, which carries no hop)
+    if super::keys_dispatch::is_key_operation(row.operation.0) {
+        // the key rows read no body and are never a stream: no Last-Event-ID
+        return racks_route(
+            host,
+            row,
+            params,
+            path,
+            session,
+            request,
+            reverify,
+            Vec::new(),
+            None,
+        )
+        .await;
+    }
     // S4.22 task 2 slices 2-3: the namespace metrics row (builtin, cluster only): the racks rows' membership check
     // first, then the agent's own namespace metric store, only on storage's explicit ALLOW
     if row.operation.0 == super::ns_metrics_route::OPERATION {
@@ -2329,6 +2350,8 @@ async fn cluster_route<S: AsyncRead + Unpin>(
             }
         }
         Ok(Ok(Routed::Ok(status, body, None))) => Answer::Json(status, body),
+        // S4.18 T2-1d-3b: the backup 202 names the opened checkpoint's URL
+        Ok(Ok(Routed::Located(status, body, location))) => Answer::Located(status, body, location),
         Ok(Ok(Routed::Problem(status, body))) => {
             Answer::Text(status, "application/problem+json", body)
         }
@@ -2404,6 +2427,12 @@ async fn cluster_logout(
     }
 }
 
+/// The dispatcher of one namespace route served on its own path (S4.21 racks, S4.14 keys).
+enum NamespaceDispatch {
+    Racks(Arc<super::racks_dispatch::RacksDispatch>),
+    Keys(Arc<super::keys_dispatch::KeysDispatch>),
+}
+
 /// S4.21: one racks route of a verified cluster session ([`super::racks_dispatch`]): the path's namespace and the
 /// session only (the query is never read; the body only by the sessions row, after the ALLOW), storage's evaluate
 /// first, CP-020 on its ALLOW. The stream row is authorized the same way and answered as a stream
@@ -2428,7 +2457,14 @@ async fn racks_route(
         Routed(Routed),
         Stream(Box<super::racks_stream::RacksStream>),
     }
-    let Some(dispatcher) = host.racks_dispatch.clone() else {
+    // S4.14: the key routes share this path, with their own dispatcher
+    let keys = super::keys_dispatch::is_key_operation(row.operation.0);
+    let dispatcher = if keys {
+        host.keys_dispatch.clone().map(NamespaceDispatch::Keys)
+    } else {
+        host.racks_dispatch.clone().map(NamespaceDispatch::Racks)
+    };
+    let Some(dispatcher) = dispatcher else {
         tracing::warn!(
             f.route = row.path_template,
             f.status = 503,
@@ -2457,27 +2493,35 @@ async fn racks_route(
             };
             let (verifier, presented) = reverify;
             let reresolve = || verifier.reverify(presented.as_deref(), &request);
-            // S4.21: the stream row is authorized as the snapshot is, then answered as a stream
-            if row.operation.0 == super::racks_dispatch::STREAM_OPERATION {
-                return super::racks_stream::open(
-                    Arc::clone(&dispatcher),
-                    &session,
-                    reresolve,
-                    &input,
-                    &request,
-                    last_event_id.as_deref(),
-                )
-                .map(|st| Racks::Stream(Box::new(st)));
+            match &dispatcher {
+                NamespaceDispatch::Keys(d) => d
+                    .run(&session, reresolve, &input, &request)
+                    .map(Racks::Routed),
+                NamespaceDispatch::Racks(d) => {
+                    // S4.21: the stream row is authorized as the snapshot is, then answered as a stream
+                    if row.operation.0 == super::racks_dispatch::STREAM_OPERATION {
+                        return super::racks_stream::open(
+                            Arc::clone(d),
+                            &session,
+                            reresolve,
+                            &input,
+                            &request,
+                            last_event_id.as_deref(),
+                        )
+                        .map(|st| Racks::Stream(Box::new(st)));
+                    }
+                    d.run(&session, reresolve, &input, &request)
+                        .map(Racks::Routed)
+                }
             }
-            dispatcher
-                .run(&session, reresolve, &input, &request)
-                .map(Racks::Routed)
         })
     })
     .await;
     match routed {
         Ok(Ok(Racks::Stream(stream))) => Answer::RacksStream(stream),
-        Ok(Ok(Racks::Routed(Routed::Ok(status, body, _)))) => Answer::Json(status, body),
+        Ok(Ok(Racks::Routed(Routed::Ok(status, body, _) | Routed::Located(status, body, _)))) => {
+            Answer::Json(status, body)
+        }
         Ok(Ok(Racks::Routed(Routed::Problem(status, body)))) => {
             Answer::Text(status, "application/problem+json", body)
         }

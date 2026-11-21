@@ -199,6 +199,10 @@ mod resume_tests;
 #[path = "put_digest_tests.rs"]
 mod digest_tests;
 
+// S4.8 task 3: a compressed bucket's PUT and GET through the injected record codec
+#[path = "put_compress_tests.rs"]
+mod compress_tests;
+
 struct Counter(u8);
 impl RecordIds for Counter {
     fn record_id(&mut self) -> Result<RecordId, NvStxError> {
@@ -1950,6 +1954,7 @@ async fn preserve_a_new_put_after_a_failed_chunked_put_publishes_and_reads_back(
             metering_event_id: None,
             gate: None,
             job: None,
+            backup: None,
             versioning: None,
             ..publish_req(&ctx, &put, &ready, &v)
         },
@@ -2111,6 +2116,7 @@ fn deny_chunk_identities_that_do_not_fit() {
             metering_event_id: None,
             gate: None,
             job: None,
+            backup: None,
             versioning: None,
             ..publish_req(&ctx, &put, &ready, &v)
         },
@@ -2138,6 +2144,7 @@ fn deny_chunk_identities_that_do_not_fit() {
             metering_event_id: None,
             gate: None,
             job: None,
+            backup: None,
             versioning: None,
             ..publish_req(&ctx, &small, &r, &v)
         },

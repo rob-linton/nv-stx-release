@@ -535,6 +535,63 @@ fn deny_no_catalog_or_a_bad_one_refuses_before_any_snapshot() {
     let _ = fs::remove_dir_all(&w.dir);
 }
 
+/// What [`settle`] sets, in place of CP-019's authority (which needs a PD to exist).
+#[derive(Default)]
+struct Settled {
+    lease: bool,
+    time_writer: Option<NodeId>,
+}
+
+impl StartSettings for Settled {
+    fn with_gc_lease(mut self, _: Arc<BrokerLease>) -> Self {
+        self.lease = true;
+        self
+    }
+    fn with_time_writer(mut self, node: &NodeId) -> Self {
+        self.time_writer = Some(*node);
+        self
+    }
+}
+
+/// The product start's authority certifies time as storage's own verified node (cds-reh r6 and s118-b2: without it
+/// every product frontier CAS was `MD_SCOPE_VIOLATION`, `time_state.rs` "no time writer node on this authority").
+/// ALLOW: [`settle`] over the start's [`ProductIdentity`] sets the lease and the writer, which is the leaf's node and
+/// the node the product sampler certifies frontiers as (the acceptor identity's, `serve::product_exec_inputs`).
+/// DENY: an authority the start did not settle has no writer, the state CP-019 refuses every frontier and
+/// NodeTimeStatus write in (fail closed); and a store that does not verify builds no identity, so nothing to settle.
+#[test]
+fn product_authority_certifies_time_as_the_verified_node() {
+    let w = World::new("time-writer");
+    let at = || {
+        (
+            NOW_MS,
+            nv_stx_identity::cert::UnixTime::since_unix_epoch(core::time::Duration::from_millis(
+                NOW_MS,
+            )),
+        )
+    };
+    let store = w.store("ok", true, &w.meta_ca);
+    let (acceptor, service) =
+        crate::acceptor::Identity::load_product_with_source(&store, at, "test").unwrap();
+    let id = identity(service, store.meta.as_ref().unwrap(), NOW_MS).unwrap();
+    let lease = BrokerLease::new(GcConfig::default()).unwrap();
+    let s = settle(Settled::default(), lease, &id);
+    assert!(s.lease);
+    assert_eq!(s.time_writer, Some(NodeId::from_bytes(NODE).unwrap()));
+    assert_eq!(
+        s.time_writer.map(|n| *n.as_bytes()),
+        Some(acceptor.node_id())
+    );
+    // DENY: no settle, no writer
+    assert_eq!(Settled::default().time_writer, None);
+    // DENY: a meta leaf from another plane verifies no identity
+    let other = w.store("svc-leaf", true, &w.svc_ca);
+    let (_, service) =
+        crate::acceptor::Identity::load_product_with_source(&other, at, "test").unwrap();
+    assert!(identity(service, other.meta.as_ref().unwrap(), NOW_MS).is_err());
+    let _ = fs::remove_dir_all(&w.dir);
+}
+
 /// DENY: a wrong meta plane builds no host: a bundle with no meta plane, a meta leaf issued by the svc CA (another
 /// plane), a CA file that is the svc plane, and no meta-plane keys at all. Each is a configuration refusal (78).
 #[test]
@@ -1090,6 +1147,7 @@ mod start_order {
                 account,
                 &std::sync::Arc::new(crate::time_status::TimeStatus::new(String::new())),
                 Some(&agent.socket),
+                None,
             ))
     }
 
@@ -1262,6 +1320,7 @@ mod start_order {
                 lb_account,
                 &std::sync::Arc::new(crate::time_status::TimeStatus::new(String::new())),
                 agent,
+                None,
             ))
     }
 
@@ -1411,6 +1470,7 @@ mod start_order {
                 lb_account,
                 &std::sync::Arc::new(crate::time_status::TimeStatus::new(String::new())),
                 Some(&agent.socket),
+                None,
             ));
         // the agent counts an exchange before its answer is written; the bounded wait stays as a guard only
         let until = std::time::Instant::now() + std::time::Duration::from_secs(2);

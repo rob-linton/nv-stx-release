@@ -99,6 +99,7 @@ fn writer(d: &Path) -> (Arc<ClaimHost>, NativeAdmission) {
         packages: h.packages.clone(),
         services_root: d.join("services"),
         native_deps_root: d.join("releases/native-deps"),
+        rdma: None,
     };
     (h, w)
 }
@@ -167,6 +168,48 @@ fn s413_a_resolved_signed_shim_writes_the_document() {
         an::parse(&fs::read(&p).unwrap()).unwrap().config_generation,
         4
     );
+}
+
+/// S4.13 task 5: with an ownership registry whose function's `Use` is delegated to nv-stx, the document carries that
+/// function's claim (selector, owner, generation, delegation); its queue record is no claim. Without the registry, or
+/// with only the M0 baseline, the document has no `rdma_claims` member at all.
+#[test]
+fn s413_the_document_carries_the_registrys_rdma_claims() {
+    use nv_stx_platform::ownership::{
+        Registry, RegistryGuard, development_rdma_baseline, m0_baseline,
+    };
+    let d = tmp("s413-claims");
+    let v = signed_release();
+    stage_shim(&d.0, &v, Some(OperationState::Succeeded));
+    install(&d.0.join("releases/native-deps"), &v, &FILES);
+    storage_config(&d.0, 3, selecting(&v.artifact_digest));
+    let node = NodeId::from_bytes([0x4e; 16]).unwrap();
+    let (_h, mut w) = writer(&d.0);
+    assert_eq!(w.at_launch(), Outcome::Written { generation: 3 });
+    let text = fs::read_to_string(doc_path(&d.0)).unwrap();
+    assert!(!text.contains("rdma_claims"), "no registry: no member");
+    w.rdma = Some(crate::rdma_ownership::ClaimSource {
+        guard: Arc::new(RegistryGuard::new(Registry::with_records(m0_baseline()))),
+        node,
+    });
+    assert_eq!(w.at_launch(), Outcome::Written { generation: 3 });
+    let text = fs::read_to_string(doc_path(&d.0)).unwrap();
+    assert!(!text.contains("rdma_claims"), "no RDMA record: no member");
+    let mut records = m0_baseline();
+    records.extend(development_rdma_baseline(["0000:03:00.0"]));
+    w.rdma = Some(crate::rdma_ownership::ClaimSource {
+        guard: Arc::new(RegistryGuard::new(Registry::with_records(records))),
+        node,
+    });
+    assert_eq!(w.at_launch(), Outcome::Written { generation: 3 });
+    let doc = an::parse(&fs::read(doc_path(&d.0)).unwrap()).unwrap();
+    assert_eq!(doc.rdma_claims.len(), 1);
+    let c = &doc.rdma_claims[0];
+    assert_eq!(c.selector, "fn/0000:03:00.0");
+    assert_eq!(c.kind, an::ClaimKind::NetworkFunction);
+    assert_eq!((c.owner, c.generation, c.delegation), (3, 1, Some([1, 1])));
+    let refs = doc.rdma_owner_refs(node).unwrap();
+    assert_eq!(refs[0].resource.node, node);
 }
 
 /// DENY (R34 (2) tests): a selector whose release no succeeded service upgrade installed (none, still running, or

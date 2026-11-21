@@ -794,6 +794,212 @@ fn s27ti_another_tenant_or_a_non_root_is_concealed_and_writes_nothing() {
     assert_eq!((b.generation, b.desired_state), (1, 1));
 }
 
+// ---- S3.6 task 1: the reads (get and list), for the tenant's Active root only
+
+use crate::tenant_installation::{
+    InstallationReader, MAX_LISTED_INSTALLATIONS, list_tenant_installations,
+    read_tenant_installation,
+};
+
+const GET: &str = "mgmt:tenants.plugin_installations.get";
+const LIST: &str = "mgmt:tenants.plugin_installations.list";
+
+fn reader(who: u8, generation: u64, action: &str) -> InstallationReader<'_> {
+    InstallationReader {
+        actor: actor(who),
+        principal_state_generation: generation,
+        action,
+    }
+}
+
+fn get_as(
+    mem: &Mem,
+    tenant: [u8; 16],
+    who: u8,
+    generation: u64,
+    install: [u8; 16],
+) -> Result<TenantInstallation, MdError> {
+    block_on(read_tenant_installation(
+        mem,
+        &iscope(tenant, who),
+        &reader(who, generation, GET),
+        InstallationId::from_bytes(install).unwrap(),
+    ))
+}
+
+fn list_as(
+    mem: &Mem,
+    tenant: [u8; 16],
+    who: u8,
+    generation: u64,
+) -> Result<Vec<TenantInstallation>, MdError> {
+    block_on(list_tenant_installations(
+        mem,
+        &iscope(tenant, who),
+        &reader(who, generation, LIST),
+    ))
+}
+
+/// Tenants A and B, with installations `0x41`, `0x42` under A and `0x51` under B, each created by its own root.
+fn installed() -> Mem {
+    let mem = store();
+    for (t, root, fp, id) in [
+        (TA, ROOT_A, 7, 0x42),
+        (TA, ROOT_A, 8, 0x41),
+        (TB, ROOT_B, 7, 0x51),
+    ] {
+        run(
+            &mem,
+            &iscope(t, root),
+            &req([id; 16]),
+            &idem(root, fp, 0xD7),
+            true,
+        )
+        .unwrap();
+    }
+    mem
+}
+
+fn ids(list: &[TenantInstallation]) -> Vec<Vec<u8>> {
+    list.iter().map(|i| i.install_id.clone()).collect()
+}
+
+/// ALLOW (tenancy, S3.6 task 1): tenant A's root gets its installation as stored (generation 1, its release and hooks)
+/// and lists exactly its own two, in installation ID order; B's root lists exactly B's one. A read writes nothing.
+#[test]
+fn s36_a_tenant_root_gets_and_lists_exactly_its_own_installations() {
+    let mem = installed();
+    let before = mem.snapshot();
+    let i = get_as(&mem, TA, ROOT_A, GEN, [0x42; 16]).unwrap();
+    assert_eq!(i, installation(&mem, TA, ROOT_A, [0x42; 16]).unwrap());
+    assert_eq!(
+        (
+            i.generation,
+            i.release_digest.as_slice(),
+            i.allowed_hooks.as_slice()
+        ),
+        (1, &RELEASE[..], &[1u32, 8][..])
+    );
+    let a = list_as(&mem, TA, ROOT_A, GEN).unwrap();
+    assert_eq!(ids(&a), [vec![0x41; 16], vec![0x42; 16]]);
+    let b = list_as(&mem, TB, ROOT_B, GEN).unwrap();
+    assert_eq!(ids(&b), [vec![0x51; 16]]);
+    assert_eq!(mem.snapshot(), before, "a read writes nothing");
+}
+
+/// DENY (tenancy, S3.6 task 1; nv-stx7's conditions 1 and 4). Each refusal is byte for byte the answer for an ID that
+/// does not exist (code and the whole error): B's root under B's scope asking for A's installation by ID; B's root
+/// naming tenant A (A's scope) for the get and for the list (the concealed not-found, never an empty 200 list); A's
+/// non-root user; A's root at a session generation the store no longer holds (stale); and A's root asking with an action
+/// outside the root's implicit set. B's own list never carries an ID of A's. Nothing is written.
+#[test]
+fn s36_another_tenant_a_non_root_or_a_stale_session_is_concealed_like_a_missing_id() {
+    let mem = installed();
+    tenant(&mem, TA, ROOT_A, TENANT_ACTIVE, USER_A);
+    let before = mem.snapshot();
+    let missing = get_as(&mem, TA, ROOT_A, GEN, [0x4F; 16]).unwrap_err();
+    assert_eq!(missing.code(), nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND);
+    let same = |e: MdError, what: &str| {
+        assert_eq!(e.code(), missing.code(), "{what}");
+        assert_eq!(format!("{e:?}"), format!("{missing:?}"), "{what}");
+    };
+    // B's root, B's own scope, A's installation ID: absent under B's tenant
+    same(
+        get_as(&mem, TB, ROOT_B, GEN, [0x42; 16]).unwrap_err(),
+        "A's ID under B",
+    );
+    // B's root naming tenant A
+    same(
+        get_as(&mem, TA, ROOT_B, GEN, [0x42; 16]).unwrap_err(),
+        "B's root on A's get",
+    );
+    same(
+        list_as(&mem, TA, ROOT_B, GEN).unwrap_err(),
+        "B's root on A's list",
+    );
+    // A's user who is not the root
+    same(
+        get_as(&mem, TA, USER_A, GEN, [0x42; 16]).unwrap_err(),
+        "A's non-root get",
+    );
+    same(
+        list_as(&mem, TA, USER_A, GEN).unwrap_err(),
+        "A's non-root list",
+    );
+    // A's root at a stale session generation
+    same(
+        get_as(&mem, TA, ROOT_A, GEN + 1, [0x42; 16]).unwrap_err(),
+        "a stale get",
+    );
+    same(
+        list_as(&mem, TA, ROOT_A, GEN - 1).unwrap_err(),
+        "a stale list",
+    );
+    // an action outside the tenant root's implicit set (the create's), for the root itself
+    let create = "mgmt:tenants.plugin_installations.create";
+    same(
+        block_on(list_tenant_installations(
+            &mem,
+            &iscope(TA, ROOT_A),
+            &reader(ROOT_A, GEN, create),
+        ))
+        .unwrap_err(),
+        "the create's action",
+    );
+    // B's list carries nothing of A's
+    let b = list_as(&mem, TB, ROOT_B, GEN).unwrap();
+    assert!(
+        ids(&b)
+            .iter()
+            .all(|i| i.as_slice() != [0x41; 16] && i.as_slice() != [0x42; 16])
+    );
+    // a scope whose actor is not the reader, and generation 0, are refused before anything is read
+    let e = block_on(list_tenant_installations(
+        &mem,
+        &iscope(TA, ROOT_A),
+        &reader(USER_A, GEN, LIST),
+    ))
+    .unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::md::MD_SCOPE_VIOLATION);
+    let e = list_as(&mem, TA, ROOT_A, 0).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::err::ERR_MALFORMED_MESSAGE);
+    assert_eq!(mem.snapshot(), before, "a read writes nothing");
+}
+
+/// S3.6 task 1, the list's bound: ALLOW exactly [`MAX_LISTED_INSTALLATIONS`] installations are listed in full; DENY one
+/// more is `MD_BOUND_EXCEEDED`, never a truncated list.
+#[test]
+fn s36_the_list_is_whole_up_to_its_cap_and_refused_past_it() {
+    let mem = store();
+    let s = iscope(TA, ROOT_A);
+    let cap = usize::try_from(MAX_LISTED_INSTALLATIONS).unwrap();
+    let plant_one = |n: usize| {
+        let mut id = [0x60; 16];
+        id[14..].copy_from_slice(&u16::try_from(n + 1).unwrap().to_be_bytes());
+        let i = TenantInstallation {
+            install_id: id.to_vec(),
+            generation: 1,
+            release_digest: RELEASE.to_vec(),
+            schema_digest: vec![0; 32],
+            allowed_hooks: vec![1],
+            desired_state: 1,
+            effective_state: 1,
+            revocation_floor: 0,
+        };
+        let k = TenantInstallationKey {
+            install: InstallationId::from_bytes(id).unwrap(),
+        };
+        plant(&mem, k.encode(&s).unwrap(), &i, TA);
+    };
+    for n in 0..cap {
+        plant_one(n);
+    }
+    assert_eq!(list_as(&mem, TA, ROOT_A, GEN).unwrap().len(), cap);
+    plant_one(cap);
+    let e = list_as(&mem, TA, ROOT_A, GEN).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::md::MD_BOUND_EXCEEDED);
+}
+
 /// S2.7 task 3 lend, DENY (SEAM-17 INV-MGT-51; SEAM-16 INV-EXT-13): an enable of an installation with a revocation
 /// floor is `MGT_FIELD_INVALID` with nothing written, whether it reads Disabled or still Enabled. ALLOW (INV-MGT-18): the
 /// disable of the floored installation is served (generation 2, Disabled, floor kept), with nothing staged here.

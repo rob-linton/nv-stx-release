@@ -75,6 +75,10 @@ mod meta_host;
 // since S4.21 5a, the product's (`product_meta::meter_ports`)
 #[cfg(feature = "provider-cp-019")]
 mod meter_log;
+// S3.4 T7 follow-up M1: the plugin-work producer of the dev worker's supervisor, from the bed's `[metering]`; S3.4 (A):
+// and of the product binding resolver's supervisors, from the cluster's TelemetryAssignment records
+#[cfg(feature = "data-path")]
+mod plugin_metering;
 // S1.23 P3b: the C2 META host's serving rules (CP-019's adapter on the process runtime, behind `acceptor::MetaServe`),
 // shared by the bed's host and the product's
 #[cfg(feature = "provider-cp-019")]
@@ -85,6 +89,8 @@ mod own_admission;
 mod svcadmit_client;
 // pilot shortcut 7b.3 (1): the node mode is a constant, read at start with no supervisor-channel wait
 mod node_mode;
+// operator order (19 November 2026): the soft open-file limit raised to the hard limit at start and checked
+mod nofile;
 // D9 E2b: the pool-open pass and the GET engine's hosting. P7: built in every build that links CP-014; the bed file's
 // pool rows are the bed's registration source, the signed catalog's (P7b, loaded at start) the product's
 #[cfg(feature = "provider-cp-014")]
@@ -114,6 +120,9 @@ mod kms;
 // WP-M0-20 task 4c slice 2b: CP-011 seal and open of an encrypted bucket's records (off by default)
 #[cfg(feature = "provider-cp-011")]
 mod cp011;
+// S4.8 task 3: CP-010 compression and decoding of a compressed bucket's records (in default and generic)
+#[cfg(feature = "provider-cp-010")]
+mod cp010;
 // S4.12b C2b-2: the manifest-auth stripe-descriptor authenticator over the data-KMS working-key lease
 mod serve;
 #[cfg(feature = "provider-cp-011")]
@@ -126,6 +135,20 @@ mod time_status;
 // D36 D9-2a (plan §4): the lease pools and the PUT ingress, wired by D9-4 like `exec`; unit-tested here
 #[allow(dead_code, reason = "wired by D9-4")]
 mod windows;
+// S4.18 T2-0: the `nv-stx.recovery.v1` host session to CP-005 (SEAM-24 §3.6), started by every build's start; the
+// kernel's BuildCheckpoint caller and the session's state reader arrive with T2-1
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "the kernel's BuildCheckpoint caller arrives with S4.18 T2-1"
+    )
+)]
+mod recovery_host;
+// S4.18 T2-1c: storage's recovery host methods (OpenCheckpoint, ReadSnapshot, PutRepositoryObject, ProposeCheckpoint,
+// AbandonCheckpoint), served on the recovery session
+#[cfg(feature = "data-path")]
+mod recovery_methods;
 // OD-DEP-06 (SEAM-19 §3.5): storage's pool of nvstx-worker@<uid>.service slots for the shared systemd unit control
 // and worker launcher (nv-stx-extension `systemd-units`); wired by `[dev_worker] slot_uid` in `dev-worker` builds (WP-D1-07 t2b-2), by the
 // extension host's worker pool later
@@ -253,6 +276,9 @@ fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> u8 {
             if let Some(p) = &cfg.placement {
                 nv_stx_runtime::placement::install(p.cpus.clone(), p.threshold, p.settle_ms);
             }
+            // operator order (19 November 2026): the soft open-file limit to the hard limit before any pool or socket
+            // opens, and a limit below the measured need logged at error naming the unit (never a refused start)
+            nofile::raise_and_check();
             serve::run(&cfg)
         }
         Err(e) => {
