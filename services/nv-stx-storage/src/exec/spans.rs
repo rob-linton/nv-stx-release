@@ -594,7 +594,8 @@ impl ViewSplit {
         }
     }
 
-    /// `rt.block_on(read)`, timed: the clock starts here, just before `block_on`.
+    /// `rt.block_on(read)`, timed: the clock starts here, just before the first `block_on`; a later one (a GET's resolve
+    /// continued off the session's thread after its inline slice) adds to the same split.
     pub(crate) fn block_on<F: std::future::Future>(
         &mut self,
         rt: &tokio::runtime::Handle,
@@ -603,7 +604,8 @@ impl ViewSplit {
         if !self.on {
             return rt.block_on(read);
         }
-        let s = self.split.insert(split::Split::new(self.names));
+        let names = self.names;
+        let s = self.split.get_or_insert_with(|| split::Split::new(names));
         let mut read = std::pin::pin!(read);
         rt.block_on(split::Timed {
             inner: read.as_mut(),
