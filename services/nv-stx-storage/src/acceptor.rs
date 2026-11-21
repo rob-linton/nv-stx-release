@@ -6363,45 +6363,6 @@ mod tests {
         );
     }
 
-    /// S4.32 slice S2. DENY: an lb session sending a C4 PEER `StageProtected` is answered `METHOD_UNSUPPORTED`
-    /// (`ERR_UNSUPPORTED`) and reaches no host. PRESERVE: a META call on the same session afterwards is still served OK.
-    #[test]
-    fn s432_s2_an_lb_session_sending_peer_is_refused_and_its_meta_still_served() {
-        let (me, peer) = pair("s432s2-peer-on-lb");
-        let mut lb = ready_machine(Side::Initiator, SessionConfig::default());
-        let mut conn = l2b_conn(me);
-        let (keys, _feed) = l2b_revocable_keys();
-        let host = Arc::new(L2bCounted::default());
-        let mut stage = envelope(meta::method::RESOLVE_READ, Vec::new());
-        stage.service = nv_stx_rpc::exec::service::PEER;
-        stage.method = nv_stx_rpc::peer::method::STAGE_PROTECTED;
-        stage.body = Some(proto::envelope::Body::StageProtected(
-            nv_stx_rpc::proto::peer::StageProtected {
-                stage_id: vec![0x51; 16],
-                capability: vec![0xCA; 64],
-                ..Default::default()
-            },
-        ));
-        let (id, env) = l2b_request(&mut lb, &peer, &mut conn, &stage);
-        assert_eq!(env.as_ref().map(|e| e.service).ok(), Some(4));
-        assert!(answer_peer_on_lb(&mut conn, id));
-        assert_eq!(
-            l2b_answer(&peer, &lb),
-            (
-                RpcStatus::MethodUnsupported.to_wire(),
-                "ERR_UNSUPPORTED".to_owned()
-            )
-        );
-        assert_eq!(host.0.load(Ordering::SeqCst), 0, "no host was reached");
-        let meta = envelope(meta::method::RESOLVE_READ, b"plan".to_vec());
-        let (id, env) = l2b_request(&mut lb, &peer, &mut conn, &meta);
-        assert!(answer_meta(&mut conn, id, env, &*host, &keys));
-        assert_eq!(
-            l2b_answer(&peer, &lb),
-            (RpcStatus::Ok.to_wire(), String::new())
-        );
-    }
-
     /// The exec server of the BindRelayPool and Dispatch tests: counts the Dispatches it answers (OK); never a credit.
     #[cfg(feature = "data-path")]
     struct L2bExec(Arc<AtomicUsize>);

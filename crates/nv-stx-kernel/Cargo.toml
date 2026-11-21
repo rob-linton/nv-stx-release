@@ -18,14 +18,17 @@ keys = []
 # on the transport's `ipc-relay`
 buffers = ["dep:nv-stx-kernel-buffers", "nv-stx-kernel-buffers/relay-slots"]
 # the token issuer and decision acceptance (accept_decision): `authority::capability::issue` (SEAM-14 §3.15 "Issuer",
-# INV-AUZ-68) and `authority::accept_decision` (SEAM-14 §3.11; SEAM-01 0.78). It carries the only edge that enables `nv-stx-auth/mint` in a product build (SEAM-01 `layers.toml` `[mint]` `"*/mint"`, INV-WS-40), and only for
-# the packages `[kernel-features]` grants it (INV-WS-09; nv-stx-lb, SEAM-01 §3.5). The kms, agent and verifier builds
-# never link the minting half of nv-stx-auth (least privilege; SEAM-14 INV-AUZ-34 is the reason)
+# INV-AUZ-68) and `authority::accept_decision` (SEAM-14 §3.11; SEAM-01 0.78). It is one of the two edges that enable
+# `nv-stx-auth/mint` in a product build (SEAM-01 `layers.toml` `[mint]` `"*/mint"`, INV-WS-40), the other being
+# `replica-write-mint` below, each only for the packages `[kernel-features]` grants it (INV-WS-09; this one nv-stx-lb,
+# SEAM-01 §3.5). The kms, agent and verifier builds never link the minting half of nv-stx-auth (least privilege;
+# SEAM-14 INV-AUZ-34 is the reason)
 capabilities = ["dep:nv-stx-auth", "nv-stx-auth/mint"]
 # S4.32 slice S2 (the SEAM-14 owner nv-stx7's acceptance of 21 November 2026): `authority::replica_write`, the
-# coordinator storage kernel's `ReplicaWrite` (kind 6) issuer, the only path from a storage build to
-# `nv_stx_auth::capability::mint_replica_write`; it mints no other kind. Granted to nv-stx-storage alone in SEAM-01
-# `[kernel-features]`, enabled only by its `data-path` feature
+# coordinator storage kernel's `ReplicaWrite` (kind 6) issuer. Granted to nv-stx-storage alone in SEAM-01
+# `[kernel-features]` (and by xtask's grantee check), enabled only by its `data-path` feature. Not closed in this cut:
+# enabling it unifies `nv-stx-auth/mint` into storage's own direct nv-stx-auth edge, so storage code could reach
+# `nv_stx_auth::capability::mint` (any kind) without this issuer
 replica-write-mint = ["dep:nv-stx-auth", "nv-stx-auth/mint"]
 # `AuthenticatedNamespaceAuthority::for_test` for the walking skeleton's tests (D36 S2b-2 B1). Sealed by SEAM-01
 # `layers.toml` `[mint.dev-only]` to the `[dev-dependencies]` of nv-stx-storage and nv-stx-object-io; no other feature

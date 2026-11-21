@@ -1,7 +1,9 @@
 //! S4.32 slice S2: the coordinator storage kernel's `ReplicaWrite` (kind 6) issuer, behind the kernel feature
 //! `replica-write-mint` (SEAM-01 `[kernel-features]`: nv-stx-storage alone; the SEAM-14 owner nv-stx7's acceptance of
-//! 21 November 2026: the coordinator's kernel mints the peer-stage token). It is the only way a storage build reaches
-//! `nv_stx_auth::capability::mint_replica_write`; it mints no other kind.
+//! 21 November 2026: the coordinator's kernel mints the peer-stage token). xtask's grantee check keeps the feature to
+//! nv-stx-storage. Not closed in this cut: the feature enables `nv-stx-auth/mint`, which Cargo unifies into storage's
+//! own direct nv-stx-auth dependency, so storage code can still reach `nv_stx_auth::capability::mint_replica_write`
+//! (and `mint`, any kind) without this issuer's rules; no check confines those calls to this module yet.
 //!
 //! The rules, in order (each refusal is `AUZ_CAPABILITY_INVALID`, nothing minted, one `tracing::warn!` naming it):
 //! - **R1** the context is a kernel-minted write context (`AccessClass::Write`): a peer stage exists only for an
@@ -60,11 +62,21 @@ pub struct ReplicaWriteIssue<'a> {
     pub ttl_ms: Option<u32>,
 }
 
-/// A minted `ReplicaWrite` token and its id. No accessor hands out the binding.
-#[derive(Debug)]
+/// A minted `ReplicaWrite` token and its id. No accessor hands out the binding; `Debug` prints the id and the token
+/// length only (SEAM-14 INV-AUZ-42).
 pub struct IssuedReplicaWrite {
     id: ScopedCapabilityId,
     token: Vec<u8>,
+}
+
+impl core::fmt::Debug for IssuedReplicaWrite {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // SEAM-14 INV-AUZ-42: the token never reaches a diagnostic, only its length
+        f.debug_struct("IssuedReplicaWrite")
+            .field("id", &self.id)
+            .field("token_len", &self.token.len())
+            .finish()
+    }
 }
 
 impl IssuedReplicaWrite {

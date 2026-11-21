@@ -6,6 +6,9 @@
 // StageStatusAnswer. FetchSource (method 2) is not served: its number stays reserved here and the method is answered
 // METHOD_UNSUPPORTED. They ride as `Envelope.body` / `ResponseEnvelope.body` members (envelope.proto) on a C4 session
 // only (HELLO role pairing Storage<->Storage, feature bit 6 `peer.protect-v1` negotiated and required).
+// Member numbers, granted by the SEAM-08 owner nv-stx8 (21 November 2026): Envelope.body 31 stage_protected,
+// 32 abandon_stage, 33 stage_status; ResponseEnvelope.body 29 stage_receipt, 30 stage_abandoned,
+// 31 stage_status_answer.
 //
 // Where §3.23 is silent this file is minimal, and these sections are new or stale until the daily docs PR (contracts
 // follow code):

@@ -378,6 +378,11 @@ const BACKUP_READ_FNS: [&str; 2] = ["mint_backup_read_context", "accept_owner_re
 /// `(package, file)` of their one product caller: storage's `repository.get` (0x0102) handler.
 const BACKUP_READ_CALLERS: &[(&str, &str)] =
     &[("nv-stx-storage", "src/scc_metadata/repository_get.rs")];
+/// S4.32 slice S2 (the SEAM-14 owner's condition, 21 November 2026): the kernel feature of the coordinator's
+/// `ReplicaWrite` (kind 6) issuer, granted to nv-stx-storage alone.
+const REPLICA_WRITE_MINT: &str = "replica-write-mint";
+/// The one package that may enable [`REPLICA_WRITE_MINT`].
+const REPLICA_WRITE_MINT_GRANTEE: &str = "nv-stx-storage";
 /// S4.20 slice 1 (XO, 16 November 2026, #2725's review M1): the package that defines the LbAdapter meter scope's
 /// constructor. Feature unification compiles it, behind `mint-lb-meter`, into every graph that holds CP-019 (storage
 /// included), so the `[mint]` grant alone does not keep it in CP-019: this call-site scan does.
@@ -2529,6 +2534,15 @@ fn check_feature_grants(ws: &Workspace, layers: &Layers) -> Findings {
                     p.name
                 ));
             }
+            // S4.32 S2 (the SEAM-14 owner's condition): `replica-write-mint` is storage's alone, whatever the
+            // enabler's row
+            if dep == KERNEL && feat == REPLICA_WRITE_MINT && p.name != REPLICA_WRITE_MINT_GRANTEE {
+                f.err(format!(
+                    "INV-WS-40: {} enables {KERNEL}/{REPLICA_WRITE_MINT}, granted to \
+                     {REPLICA_WRITE_MINT_GRANTEE} alone (S4.32 S2)",
+                    p.name
+                ));
+            }
         }
         // ... and in storage only through its development feature: never a normal edge, never another feature
         if p.name == BACKUP_READ_MINT_GRANTEE {
@@ -2569,6 +2583,12 @@ fn check_feature_grants(ws: &Workspace, layers: &Layers) -> Findings {
                     f.err(format!(
                         "INV-WS-40: {KERNEL} feature {name} implies {BACKUP_READ_MINT}, granted to \
                          {BACKUP_READ_MINT_GRANTEE} alone (S4.18 B3a)"
+                    ));
+                }
+                if name != REPLICA_WRITE_MINT && list.iter().any(|x| x == REPLICA_WRITE_MINT) {
+                    f.err(format!(
+                        "INV-WS-40: {KERNEL} feature {name} implies {REPLICA_WRITE_MINT}, granted to \
+                         {REPLICA_WRITE_MINT_GRANTEE} alone (S4.32 S2)"
                     ));
                 }
             }
@@ -8676,6 +8696,59 @@ mod tests {
         assert!(feature_closure(storage, "dev-gate").contains(&named));
         assert!(!feature_closure(storage, "default").contains(&named));
         assert!(!feature_closure(storage, "bed-config-source").contains(&named));
+        let f = check_feature_grants(&real, &l);
+        assert!(f.ok(), "the real tree: {f:?}");
+    }
+
+    /// S4.32 slice S2 (the SEAM-14 owner's condition): `nv-stx-kernel/replica-write-mint` is storage's alone.
+    /// PRESERVE: storage's `data-path` naming it, and the real tree (where `data-path` reaches it). DENY: an lb and a
+    /// library `[features]` entry, even with the feature added to lb's `[kernel-features]` row, and a kernel feature
+    /// implying it.
+    #[test]
+    fn s432_s2_replica_write_mint_is_storage_only() {
+        let l = layers();
+        let kernel = || {
+            let mut p = test_pkg(KERNEL, json!({}), &["nv-stx-types"]);
+            p.features.insert(REPLICA_WRITE_MINT.into(), vec![]);
+            p.features.insert("object".into(), vec![]);
+            p
+        };
+        let named = format!("{KERNEL}/{REPLICA_WRITE_MINT}");
+        let with = |pkg: &str, feat: &str| {
+            let mut p = test_pkg(pkg, json!({}), &[KERNEL]);
+            p.features.insert(feat.into(), vec![named.clone()]);
+            p
+        };
+        let ok = check_feature_grants(
+            &ws(vec![
+                kernel(),
+                with(REPLICA_WRITE_MINT_GRANTEE, "data-path"),
+            ]),
+            &l,
+        );
+        assert!(ok.ok(), "storage data-path: {ok:?}");
+        for pkg in ["nv-stx-lb", "nv-stx-object-io", "nv-stx-agent"] {
+            let bad = ws(vec![kernel(), with(pkg, "x")]);
+            assert!(check_feature_grants(&bad, &l).has("INV-WS-40"), "{pkg}");
+        }
+        // the grantee rule holds even where a [kernel-features] row would admit it
+        let mut granted = l.clone();
+        granted
+            .kernel_features
+            .entry("nv-stx-lb".into())
+            .or_default()
+            .push(REPLICA_WRITE_MINT.into());
+        let bad = ws(vec![kernel(), with("nv-stx-lb", "x")]);
+        assert!(check_feature_grants(&bad, &granted).has("INV-WS-40"));
+        let mut implied = kernel();
+        implied
+            .features
+            .insert("object".into(), vec![REPLICA_WRITE_MINT.into()]);
+        let bad = ws(vec![implied, with(REPLICA_WRITE_MINT_GRANTEE, "data-path")]);
+        assert!(check_feature_grants(&bad, &l).has("INV-WS-40"));
+        let real = Workspace::load(&crate::root()).expect("workspace loads (harness)");
+        let storage = real.pkgs.get(REPLICA_WRITE_MINT_GRANTEE).expect("storage");
+        assert!(feature_closure(storage, "data-path").contains(&named));
         let f = check_feature_grants(&real, &l);
         assert!(f.ok(), "the real tree: {f:?}");
     }

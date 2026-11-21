@@ -213,6 +213,28 @@ fn s432_s2_deny_an_lb_session_allow_storage_to_storage() {
     assert_eq!(name(&e, negotiated()), "ok");
 }
 
+/// ALLOW at the rpc layer: two storage instances whose HELLO offers both carry bit 6 (`peer.protect-v1`, the existing
+/// `Feature::PEER_PROTECT_V1`) negotiate it, their session passes the gate, and a `StageProtected` request that crossed
+/// the wire (encoded, then decoded) validates as that stage, its records intact.
+#[test]
+fn s432_s2_allow_storage_to_storage_with_bit_6_negotiated() {
+    let storage = crate::session::Offer::new(negotiated(), FeatureSet::default()).unwrap();
+    let enabled = crate::session::negotiate_features(storage, storage.into()).unwrap();
+    assert!(enabled.contains(Feature::PEER_PROTECT_V1));
+    assert!(session_allowed(ServiceRole::Storage, ServiceRole::Storage));
+    let wire = envelope(method::STAGE_PROTECTED, Req::StageProtected(stage())).encode_to_vec();
+    let e = proto::Envelope::decode(wire.as_slice()).unwrap();
+    match validate_peer_envelope(&e, enabled).unwrap() {
+        PeerRequest::StageProtected { commit_id, body } => {
+            assert_eq!(commit_id, [0xC0; 16]);
+            assert_eq!(body.stage_id, vec![0x51; 16]);
+            assert_eq!(body.records.len(), 2);
+            assert_eq!(body.records[1].payload, vec![2, 2, 2]);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
 #[test]
 fn s432_s2_peer_envelope_checks_both_halves() {
     let ok = envelope(method::STAGE_PROTECTED, Req::StageProtected(stage()));

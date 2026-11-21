@@ -5,7 +5,8 @@
 //!   staged payload's, and the copy reads back from the target's own allocation.
 //! - DENY: an lb-role session; a token for another namespace, node or allocation; an allocation not on this node; an
 //!   expired placement generation; a payload whose digest is not the coordinator's; a failed write and a failed
-//!   `fdatasync` (no receipt before sync); a store receipt naming another node; another peer abandoning the stage.
+//!   `fdatasync` (no receipt before sync); a store receipt naming another node; another peer abandoning the stage;
+//!   the issuer's own refusals (R1 a read context, R2 a non-storage or unbound target, R4 a lifetime out of bounds).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -750,4 +751,90 @@ async fn s432_s2_abandon_and_status_act_only_on_the_peers_own_stages() {
         stage_state(&b, &mut owner).await,
         vec![(STAGE.to_vec(), state::ABANDONED)]
     );
+}
+
+/// One issuance for record 1 of [`COMMIT`] to this node's storage worker, under `c`, with these record IDs.
+fn issue_req<'a>(
+    c: &'a nv_stx_types::context::RequestContext,
+    ids: &'a [RecordId],
+) -> ReplicaWriteIssue<'a> {
+    ReplicaWriteIssue {
+        ctx: c,
+        commit_id: CommitId::from_bytes(COMMIT).unwrap(),
+        allocation: AllocationId::from_bytes(ALLOC).unwrap(),
+        placement: pg(1),
+        record_ids: ids,
+        target: ReplicaTarget {
+            instance: instance(),
+            service: me(),
+            admission: admission(),
+            device_context_digest: DEVICE,
+        },
+        issuer: InstanceRef {
+            id: tid(0x42),
+            generation: InstanceGeneration::new(1).unwrap(),
+        },
+        issued_at_ms: 0,
+        ttl_ms: None,
+    }
+}
+
+/// The coordinator kernel's issuer rules (`authority::replica_write`), one row each. DENY, nothing minted
+/// (`AUZ_CAPABILITY_INVALID`): R1 a context that is not a write context (`AccessClass::Read`); R2 a target that is not a
+/// storage worker, an admission naming another service, an all-zero device context digest; R4 a lifetime of 0 or above
+/// 300,000 ms. ALLOW: the same issuance with a write context, at both lifetime bounds. The issued token's `Debug` shows
+/// its id and length, never its bytes (SEAM-14 INV-AUZ-42).
+#[test]
+fn s432_s2_deny_the_issuers_refusal_rules() {
+    let ids = [RecordId::from_bytes(record_id(1)).unwrap()];
+    let (w, r) = (write_ctx(), ctx());
+    // ALLOW
+    for ttl_ms in [None, Some(1), Some(300_000)] {
+        let req = ReplicaWriteIssue {
+            ttl_ms,
+            ..issue_req(&w, &ids)
+        };
+        let issued = issue_replica_write(&req, tid(0x99), &key()).expect("issued");
+        let dbg = format!("{issued:?}");
+        assert!(dbg.contains("token_len"), "{dbg}");
+        assert!(
+            !dbg.contains("token:") && !dbg.contains(&format!("{:?}", issued.token())),
+            "the token bytes reached Debug: {dbg}"
+        );
+    }
+    // DENY, one rule per row
+    let lb = ServiceInstanceRef {
+        role: ServiceRole::Lb,
+        ..me()
+    };
+    let other = ServiceInstanceRef {
+        node: node(COORD),
+        ..me()
+    };
+    type Edit = fn(&mut ReplicaWriteIssue<'_>, ServiceInstanceRef, ServiceInstanceRef);
+    #[rustfmt::skip]
+    let rows: [(&str, Edit); 5] = [
+        ("R2 target not a storage worker", |q, lb, _| {
+            q.target.service = lb;
+            q.target.admission.service = lb;
+        }),
+        ("R2 admission names another service", |q, _, o| q.target.admission.service = o),
+        ("R2 zero device context digest", |q, _, _| q.target.device_context_digest = [0; 16]),
+        ("R4 lifetime 0", |q, _, _| q.ttl_ms = Some(0)),
+        ("R4 lifetime above 300,000 ms", |q, _, _| q.ttl_ms = Some(300_001)),
+    ];
+    let r1 = issue_replica_write(&issue_req(&r, &ids), tid(0x99), &key());
+    assert!(
+        matches!(r1, Err(nv_stx_auth::error::AuthError::CapabilityInvalid)),
+        "R1 a read context: {r1:?}"
+    );
+    for (name, edit) in rows {
+        let mut q = issue_req(&w, &ids);
+        edit(&mut q, lb, other);
+        let got = issue_replica_write(&q, tid(0x99), &key());
+        assert!(
+            matches!(got, Err(nv_stx_auth::error::AuthError::CapabilityInvalid)),
+            "{name}: {got:?}"
+        );
+    }
 }
