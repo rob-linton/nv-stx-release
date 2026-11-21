@@ -156,6 +156,11 @@
 //!   `HOSTABLE_PROVIDERS` entry. As for `trust update` (SEAM-17 §3.24.1), the key is the one given, else one from the
 //!   OS CSPRNG ([`idem`]); every failure after the request was built ends with one stderr line naming the key and the
 //!   replay command. The 202 names the operation to follow with `operations show <op_id> --wait`.
+//! - `--wait[=<seconds>]` on `plugins install`, `plugins installations set-state` and `plugins installations revoke`
+//!   (S2.19 slice 9): each verb's 2xx (`InstallationAccepted`, `InstallationAccepted` and `InstallationRevoked`) names
+//!   its `plugin_installation` operation; the verb's request is sent exactly as without the flag, once, and then
+//!   [`wait_operation`] follows `operation.id` as `operations show <op_id> --wait[=<seconds>]` does, with the same
+//!   limits and exits. A poll that gets no answer after the verb's 2xx exits 17 (accepted, outcome unread), never 13.
 //! - `service-upgrades plan <sha256:…> [--kind native-dependency|data-service] [--idempotency-key <key>]` and
 //!   `service-upgrades start <upgrade_id> [--wait [--wait-timeout-s <s>]] [--idempotency-key <key>]` (S2.2 task 7b;
 //!   the data-service kind and `--wait`: the storage role's admission by nv-stxctl alone): `POST
@@ -363,12 +368,12 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      plugins uploads show <upload_id>\n          \
      plugins uploads delete <upload_id>\n          \
      plugins staged show <sha256:…>   (a staged artifact's identity and configuration descriptor)\n          \
-     plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>] [--idempotency-key <key>]   (default generation 0; key generated when absent)\n          \
+     plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>] [--idempotency-key <key>] [--wait[=<seconds>]]   (default generation 0; key generated when absent; --wait polls the answer's operation as operations show --wait does)\n          \
      plugins staged delete <sha256:…> [--idempotency-key <key>]   (a staged artifact no installation references; key generated when absent)\n          \
      plugins installations show <installation_id>\n          \
-     plugins installations set-state <installation_id> --desired enabled|disabled --if-match <revision> [--idempotency-key <key>]   (the revision show reports; key generated when absent)\n          \
+     plugins installations set-state <installation_id> --desired enabled|disabled --if-match <revision> [--idempotency-key <key>] [--wait[=<seconds>]]   (the revision show reports; key generated when absent; --wait as for plugins install)\n          \
      plugins installations remove <installation_id> [--teardown drain|cancel] [--idempotency-key <key>]   (default drain; key generated when absent)\n          \
-     plugins installations revoke <installation_id> --reason <text> [--mode drain|cancel] [--idempotency-key <key>]   (default drain; key generated when absent)\n          \
+     plugins installations revoke <installation_id> --reason <text> [--mode drain|cancel] [--idempotency-key <key>] [--wait[=<seconds>]]   (default drain; key generated when absent; --wait as for plugins install)\n          \
      service-upgrades plan <sha256:…> [--kind native-dependency|data-service] [--idempotency-key <key>]   (an artifact staged by plugins upload; default kind native-dependency; key generated when absent)\n          \
      service-upgrades start <upgrade_id> [--wait] [--wait-timeout-s <s>] [--idempotency-key <key>]   (key generated when absent; --wait polls every 2 s until activated or installed, 1..=3600 s, default 600; a timeout exits 17)\n          \
      upgrades plan <sha256:…> --expected-core-generation <n> --expected-config-generation <n> --expected-development-epoch <n> [--drain-deadline <s>] [--idempotency-key <key>]   (a staged core; config 0 = none applied; drain not required unless a deadline is given)\n          \
@@ -652,6 +657,8 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
         "system.plugin_packages.uploads.delete",
     ),
     ("plugins install", "system.plugin_installations.create"),
+    // S2.19 slice 9: --wait polls the 2xx's operation
+    ("plugins install", "operations.get"),
     (
         "plugins staged delete",
         "system.plugin_packages.staged.delete",
@@ -664,6 +671,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
         "plugins installations set-state",
         "system.plugin_installations.update",
     ),
+    ("plugins installations set-state", "operations.get"),
     (
         "plugins installations remove",
         "system.plugin_installations.delete",
@@ -672,6 +680,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
         "plugins installations revoke",
         "system.plugin_installations.revoke",
     ),
+    ("plugins installations revoke", "operations.get"),
     ("service-upgrades plan", "system.service_upgrades.create"),
     ("service-upgrades start", "system.service_upgrades.start"),
     ("service-upgrades start", "system.service_upgrades.get"),
@@ -2808,7 +2817,8 @@ pub(crate) struct Remote {
     /// `--output` (S6-R9).
     pub(crate) output: Output,
     /// `--wait[=<seconds>]` (WP-D1-14), `operations show` (the console's `console deploy` takes it too): how long
-    /// [`wait_operation`] polls for a terminal state; and `service-upgrades start --wait [--wait-timeout-s <s>]`'s
+    /// [`wait_operation`] polls for a terminal state (also after `plugins install`, `plugins installations set-state`
+    /// and `plugins installations revoke`, S2.19 slice 9); and `service-upgrades start --wait [--wait-timeout-s <s>]`'s
     /// limit for [`wait_service_upgrade`], and `upgrades show --wait`'s for [`wait_core_upgrade`].
     pub(crate) wait: Option<Duration>,
 }
@@ -2838,6 +2848,48 @@ pub(crate) fn wait_limit(a: &str) -> Result<Duration, String> {
         .filter(|s| n.bytes().all(|b| b.is_ascii_digit()) && (1..=WAIT_MAX_S).contains(s))
         .map(Duration::from_secs)
         .ok_or_else(|| format!("--wait={n}: the limit is whole seconds, 1..={WAIT_MAX_S}"))
+}
+
+/// Whether `command` is one of the verbs whose 2xx names a `plugin_installation` operation that `--wait[=<seconds>]`
+/// follows with [`wait_operation`] (S2.19 slice 9): `plugins install` (`InstallationAccepted`, 201 or 202),
+/// `plugins installations set-state` (`InstallationAccepted`, 202) and `plugins installations revoke`
+/// (`InstallationRevoked`, 202). `plugins installations remove` is not one: its 200 names no operation.
+pub(crate) const fn accepted_operation_verb(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Install { .. }
+            | Command::InstallationSetState { .. }
+            | Command::InstallationRevoke { .. }
+    )
+}
+
+/// The members of an installation verb's 2xx that `--wait` reads (S2.19 slice 9); unknown members are tolerated, as
+/// in [`OperationPoll`].
+#[derive(serde::Deserialize)]
+struct AcceptedPoll {
+    /// The installation the verb acted on.
+    #[serde(default)]
+    installation_id: Option<String>,
+    /// The verb's `plugin_installation` operation.
+    operation: AcceptedOperation,
+}
+
+/// `operation` of an installation verb's 2xx.
+#[derive(serde::Deserialize)]
+struct AcceptedOperation {
+    /// `op_…`.
+    id: String,
+}
+
+/// The canonical `op_…` text and the installation an installation verb's 2xx names; `None` when the body names no
+/// valid operation.
+fn accepted_operation(body: &[u8]) -> Option<(String, Option<String>)> {
+    let a = serde_json::from_slice::<AcceptedPoll>(body).ok()?;
+    let id = op_id(&a.operation.id).ok()?;
+    let installation = a
+        .installation_id
+        .filter(|i| InstallationId::parse_text(i).is_ok());
+    Some((id, installation))
 }
 
 /// `service-upgrades start --wait`'s limit when `--wait-timeout-s` is absent.
@@ -4887,9 +4939,15 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 .to_owned(),
         );
     }
-    if wait_flag.is_some() && !matches!(command, Command::OperationShow(_)) && !su_start {
+    // S2.19 slice 9: the three installation verbs whose 2xx names an operation take `operations show`'s form
+    if wait_flag.is_some()
+        && !matches!(command, Command::OperationShow(_))
+        && !accepted_operation_verb(&command)
+        && !su_start
+    {
         return Err(
-            "--wait belongs to `operations show <op_id>`, `service-upgrades start <upgrade_id>` and `upgrades show \
+            "--wait belongs to `operations show <op_id>`, `plugins install`, `plugins installations set-state`, \
+             `plugins installations revoke`, `service-upgrades start <upgrade_id>` and `upgrades show \
              <upgrade_id>` only"
                 .to_owned(),
         );
@@ -5462,6 +5520,10 @@ struct OperationPollError {
 ///
 /// Exits (SEAM-20 §3.26): succeeded 0; failed by its `error.detail_code` (1 without one); cancelled 13; still not
 /// terminal at the limit 17; a refusal by its problem; a transport failure 13; a body without a known state 1.
+///
+/// `accepted` (S2.19 slice 9): the operation is an installation verb's, whose 2xx already arrived on a verified
+/// connection. The identity line is then not printed again, and a poll that gets no answer exits 17 (SEAM-20
+/// INV-ERR-26: accepted, outcome unread), never 13, which would say nothing was done.
 #[allow(clippy::too_many_arguments)]
 fn wait_operation(
     r: &Remote,
@@ -5471,6 +5533,7 @@ fn wait_operation(
     id: &str,
     limit: Duration,
     pace: Pace,
+    accepted: bool,
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> u8 {
@@ -5479,7 +5542,7 @@ fn wait_operation(
     let deadline = start.checked_add(limit).unwrap_or(start);
     let mut pause = pace.first;
     let mut shown: Option<String> = None;
-    let mut identified = false;
+    let mut identified = accepted;
     loop {
         let req = match get_request(&target, host, token, USER_AGENT) {
             Ok(q) => q,
@@ -5492,6 +5555,13 @@ fn wait_operation(
             Ok(a) => a,
             Err(f) => {
                 report_failure(r, &f, err);
+                if accepted {
+                    let _ = writeln!(
+                        err,
+                        "operation {id}: accepted, outcome not read; `operations show {id}` reads it"
+                    );
+                    return EXIT_ACCEPTED;
+                }
                 // a GET is not a mutation: nothing was done
                 return transport_exit(&f, false);
             }
@@ -5931,7 +6001,18 @@ pub(crate) fn run_paced(
     let host = host_header(r);
     // WP-D1-14: without --wait the verb is the single GET below, unchanged
     if let (Command::OperationShow(id), Some(limit)) = (&r.command, r.wait) {
-        return wait_operation(r, pin, &host, token.as_deref(), id, limit, pace, out, err);
+        return wait_operation(
+            r,
+            pin,
+            &host,
+            token.as_deref(),
+            id,
+            limit,
+            pace,
+            false,
+            out,
+            err,
+        );
     }
     if let (Command::CoreUpgradeShow(id), Some(limit)) = (&r.command, r.wait) {
         return wait_core_upgrade(r, pin, &host, token.as_deref(), id, limit, pace, out, err);
@@ -6709,6 +6790,37 @@ pub(crate) fn run_paced(
                     &body,
                     limit,
                     pace,
+                    out,
+                    err,
+                );
+            }
+            // S2.19 slice 9: an installation verb's 2xx names its operation, followed as `operations show --wait`
+            // does; the verb is never sent again
+            if let Some(limit) = r.wait
+                && accepted_operation_verb(&command)
+                && (200..300).contains(&status)
+            {
+                let Some((op, installation)) = accepted_operation(&body) else {
+                    print_body(r, &body, out);
+                    let _ = writeln!(
+                        err,
+                        "nv-stxctl: HTTP {status} without an operation to wait for"
+                    );
+                    return EXIT_INTERNAL;
+                };
+                let _ = match installation {
+                    Some(i) => writeln!(err, "installation {i}: operation {op}"),
+                    None => writeln!(err, "operation {op}"),
+                };
+                return wait_operation(
+                    r,
+                    pin,
+                    &host,
+                    token.as_deref(),
+                    &op,
+                    limit,
+                    pace,
+                    true,
                     out,
                     err,
                 );
