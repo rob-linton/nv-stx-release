@@ -1436,6 +1436,8 @@ mod me;
 mod operations;
 mod profiles;
 mod sources;
+/// S2.19 slice C19: the console password inputs' `-ssm` twins.
+mod ssm_twins;
 mod system;
 
 const EG: &str = "eg_00000000000000000000000001";
