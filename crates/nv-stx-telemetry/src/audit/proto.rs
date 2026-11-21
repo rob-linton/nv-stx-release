@@ -726,6 +726,9 @@ pub mod audit_details {
         /// 0x0007001D `mgt.system.ingress_group_updated` (SEAM-17; S5.8 slice 2).
         #[prost(message, tag = "458781")]
         MgtSystemIngressGroupUpdated(super::MgtSystemIngressGroupUpdated),
+        /// 0x0007001E `mgt.namespace.key_rewrap_step` (SEAM-17; S4.3).
+        #[prost(message, tag = "458782")]
+        MgtNamespaceKeyRewrapStep(super::MgtNamespaceKeyRewrapStep),
         /// 0x0007001F `mgt.devmode.test_clock_frontier_discarded` (SEAM-17; test-clock slice (a)).
         #[prost(message, tag = "458783")]
         MgtDevmodeTestClockFrontierDiscarded(super::MgtDevmodeTestClockFrontierDiscarded),
@@ -1338,6 +1341,22 @@ pub struct MgtSystemRoleBindingCreated {
     /// The binding's expiry, Unix ns on trusted time; 0: none.
     #[prost(uint64, tag = "5")]
     pub not_after_ns: u64,
+}
+
+/// `MgtNamespaceKeyRewrapStep` (S4.3 slices (a)+(b)): the admit of one key-rewrap step, committed by CP-019 in the
+/// step's admit transaction (T1) before any rewrap work. The key is the envelope's target (`resource_kind` "key", its
+/// KeyId). Identifiers and the target version only: never key or DEK bytes, never an object key or name.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtNamespaceKeyRewrapStep {
+    /// 16 B: the namespace, never all zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub namespace_id: Vec<u8>,
+    /// 16 B: the namespace's KeyId, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub key_id: Vec<u8>,
+    /// >= 1: the key version the step rewraps to.
+    #[prost(uint64, tag = "3")]
+    pub to_version: u64,
 }
 
 /// `MgtDevmodeTestClockFrontierDiscarded` (test-clock slice (a); nv-stx3's ruling of 19 November 2026, condition 4): a

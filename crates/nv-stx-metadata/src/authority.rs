@@ -490,6 +490,15 @@ pub enum ScopePurpose {
     /// by open branches (30 AdminAuditSeal, 31 ParityScrub, 32 IngressGroups, 33 NamespaceAuditSeal, 34
     /// ClusterSessionRevoke, 35 BackupTicket, 36 BucketIntegrityAdmin); an in-process tag, not a wire value.
     RetireCensus = 37,
+    /// (S4.3 slices (a)+(b); SEAM-03 owner nv-stx5's allocation, the XO's decided value 48) One key-rewrap step's admit
+    /// and finish under a kernel-minted [`NamespaceProfileGrant`] of operation `KeyRewrap`
+    /// ([`MetadataScope::for_key_rewrap_admin`]): the owner check's rows as `NamespaceProfileAdmin` reads them (its
+    /// tenant's `0x01` and its actor's `0x04`, exact locked point gets), its own namespace's NamespaceRoleBinding `0x43`
+    /// rows (point get and range read, never written), its actor's own Idempotency `0x0B` rows (point get,
+    /// insert-if-absent, and the finish's compare-and-set at a read revision) and outbox partition 0 (the T1 audit
+    /// row). Every other family, overwrite, delete and marker is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]); its
+    /// commit is self-marked. It writes no record and no SupersedingEnvelope row.
+    KeyRewrapAdmin = 48,
     /// (S4.7 slice 5; nv-stx5's SEAM-03 ruling of 14 November 2026, purpose 26) One forwarded NamespaceRoleBinding
     /// create or revoke under a kernel-minted [`NamespaceProfileGrant`] ([`MetadataScope::for_role_binding_admin`]):
     /// its own namespace's `0x43` rows (point get, range read, insert-if-absent, and a compare-and-set of exactly
@@ -624,6 +633,13 @@ pub const OP_AUDIT_SEAL: OperationCode = OperationCode(0x7F02);
 /// read-only but for a repair's switch; [`MetadataScope::from_verified`] refuses it, and the gate pairs the purpose
 /// with these two operations both ways.
 pub const OP_SCRUB_OPEN: OperationCode = OperationCode(0x7F03);
+/// (S4.3 slices (a)+(b); SEAM-14 owner nv-stx7's condition 3, pilot allocation; 0x7F01-0x7F03 are taken) `KeyRewrap`
+/// (0x7F04): internal, no `S3OperationId`; the operation of the kernel's storage-minted rewrap context
+/// (`mint_rewrap_context`), one per object version of a key-rewrap step. Equal to the kernel's `op::KEY_REWRAP`; its
+/// row in the SEAM-07 internal-operation table is owed in the daily docs PR. Unlike the scrub operations it opens the request scope
+/// ([`MetadataScope::from_verified`], `ObjectIo`): the step's SupersedingEnvelope `0x26` writes run under it, guarded as
+/// every rewrap's are (object-io `write_superseding`).
+pub const OP_KEY_REWRAP: OperationCode = OperationCode(0x7F04);
 /// The three folder-security operations a `FolderSecurityAdmin` scope may carry.
 pub const FOLDER_SECURITY_OPS: [OperationCode; 3] = [
     OP_PUT_FOLDER_SECURITY,
@@ -1983,6 +1999,47 @@ impl MetadataScope {
         scope.purpose = ScopePurpose::RoleBindingAdmin;
         scope.binding_subject = subject;
         Ok(scope)
+    }
+
+    /// (S4.3 slices (a)+(b); the XO's purpose 48) The `KeyRewrapAdmin` scope of a kernel-minted
+    /// [`NamespaceProfileGrant`] (consumed: one grant, one scope), built as [`MetadataScope::for_namespace_profile`]
+    /// builds its own: the grant's tenant, namespace, epoch and deadline, `commit` as its reconcile identity
+    /// (self-marked), `actor` the dispatch's principal. What the store admits under it is [`crate::scope_gate`]'s
+    /// (purpose 48).
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a grant minted for another operation (a security-profile update's or a role-binding
+    /// write's).
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_key_rewrap_admin(
+        grant: NamespaceProfileGrant,
+        commit: CommitId,
+        actor: PrincipalId,
+    ) -> Result<Self, MdError> {
+        // SEAM-03 INV-MD-02: (the SEAM-02 owner's condition) a rewrap grant admits only the rewrap step, and no other
+        // grant admits it
+        if grant.op() != NamespaceAdminOp::KeyRewrap {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        let mut scope = Self::namespace_admin(grant, commit, actor);
+        scope.purpose = ScopePurpose::KeyRewrapAdmin;
+        Ok(scope)
+    }
+
+    /// (S4.3 slices (a)+(b)) A test `KeyRewrapAdmin` scope that no kernel minted, as
+    /// [`MetadataScope::for_key_rewrap_admin`] builds one. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_key_rewrap_admin(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        commit: CommitId,
+        deadline: Deadline,
+        actor: PrincipalId,
+    ) -> Self {
+        let mut s = Self::for_test_namespace_profile_as(tenant, namespace, commit, deadline, actor);
+        s.purpose = ScopePurpose::KeyRewrapAdmin;
+        s
     }
 
     /// (q143 PR 3) The `BucketIntegrityAdmin` scope (purpose 36) of a kernel-minted [`NamespaceProfileGrant`] (consumed:
@@ -4212,6 +4269,21 @@ impl ReadSetKey for BackupStateKey {
     }
 }
 
+/// (S4.18 reclaim floor) A namespace's BackupState rows are read as one range, `ScopedRange::lead_byte(0x03)`: the
+/// reclaimer's floor (SEAM-24 §3.12) is over every policy of the namespace.
+impl ScanKey for BackupStateKey {
+    const FAMILY: u8 = FAMILY_BACKUP_RECORD;
+    fn decode_tail(r: &mut crate::key::KeyReader<'_>) -> Result<Self, MdError> {
+        // SEAM-03 INV-MD-07: a row of another 0xB0 kind is never parsed as a BackupState key
+        if r.byte()? != BACKUP_KIND_STATE {
+            return Err(MdCodecError::KeyMalformed("not a BackupState 0x03 key").into());
+        }
+        let policy = nv_stx_types::id::BackupPolicyId::from_bytes(r.id()?)
+            .map_err(|_| MdCodecError::KeyMalformed("policy_id is not a BackupPolicyId"))?;
+        Ok(Self { policy })
+    }
+}
+
 /// Checkpoint key (SEAM-24 §3.3): `(kind 0x04, id = checkpoint_id)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CheckpointKey {
@@ -4554,6 +4626,8 @@ fn profile_admin_of(scope: &MetadataScope, tenant: &TenantId) -> bool {
         ScopePurpose::NamespaceProfileAdmin
         | ScopePurpose::RoleBindingAdmin
         | ScopePurpose::BackupPolicyAdmin
+        // (S4.3) the key-rewrap step's admit makes the same owner check
+        | ScopePurpose::KeyRewrapAdmin
         // (q143 PR 3) the bucket-integrity read and update make the same owner check
         | ScopePurpose::BucketIntegrityAdmin => {
             scope.domain == DomainClass::Namespace && scope.namespace.is_some()
@@ -9233,6 +9307,9 @@ snapshot_record!(
     // S4.3 PR-B: a GET of a sealed record reads its newest superseding envelope in the record's snapshot (SEAM-15
     // §3.7; SEAM-05 INV-IO-28)
     crate::records::record_directory::SupersedingEnvelope,
+    // S4.3 slices (a)+(b): a key-rewrap step reads a selected record's RecordOwner intent row (its object and
+    // generation) in the census snapshot (the RetireCensus widening to point gets of 0x2B)
+    crate::records::record_directory::RecordOwner,
 );
 
 /// §3.7b (S4.3 PR-B) the key range of a [`ReadSnapshot::scan`] under `scope`, checked as [`snapshot_key`] checks a key:
