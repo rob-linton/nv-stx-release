@@ -37,7 +37,7 @@ use nv_stx_auth::decision::{
 use nv_stx_errors::{ErrorCode, auz, err, md};
 use nv_stx_metadata::authority::{
     BackupPolicyKey, BucketNameKey, CheckpointKey, DestinationKey, FAMILY_BACKUP_RECORD,
-    FAMILY_PRINCIPAL, FAMILY_TENANT_RECORD, MdError, NamespaceKey as _,
+    FAMILY_PRINCIPAL, FAMILY_TENANT_RECORD, MdError, NamespaceKey as _, RestoreRecordKey,
 };
 use nv_stx_metadata::key::{AdminScope, KeyBuf};
 use nv_stx_metadata::lb_adapter::NamespaceAuthorityView;
@@ -45,9 +45,10 @@ use nv_stx_metadata::records::backup_policy::BackupPolicy;
 use nv_stx_metadata::records::backup_state::Checkpoint;
 use nv_stx_metadata::records::cluster_session::{PRINCIPAL_ACTIVE, PrincipalRecord};
 use nv_stx_metadata::records::destination::{Destination, OWNER_PROVIDER, PURPOSE_E11_BACKUP};
+use nv_stx_metadata::records::restore::RestoreRecord;
 use nv_stx_metadata::records::tenant_record::{TENANT_ACTIVE, TenantRecord};
 use nv_stx_types::context::BucketContext;
-use nv_stx_types::id::{BackupPolicyId, CheckpointId, PrincipalId, RepositoryId};
+use nv_stx_types::id::{BackupPolicyId, CheckpointId, PrincipalId, RepositoryId, RestoreId};
 use nv_stx_types::name::{BucketName, ObjectKey};
 use nv_stx_types::principal::PrincipalHome;
 use nv_stx_types::{Cbe as _, NamespaceScope, PolicyGuardKey, PolicyGuardSet};
@@ -513,6 +514,74 @@ where
         return Err(code(md::MD_VALUE_MALFORMED));
     }
     Ok(Some(c))
+}
+
+/// What one restore read names (S4.18 T4-1b, `metadata.restore.get`): the pinned namespace, the verified owner and the
+/// session's state generation, and the restore.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RestoreAsk {
+    /// The dispatch's pinned `[tenant, namespace]`.
+    pub scope: NamespaceScope,
+    /// The dispatch's verified principal (SEAM-17 field 4).
+    pub principal: PrincipalId,
+    /// The Principal `0x04` state generation its session was verified at (SEAM-17 field 14; never 0).
+    pub principal_state_generation: u64,
+    /// The RestoreRecord `0xB0` kind `0x06` row's ID.
+    pub restore: RestoreId,
+}
+
+/// Reads the restore `ask.restore` of `ask.scope` for its owner in **one** snapshot, read-only, by
+/// [`read_backup_checkpoint`]'s rules: the namespace stand-in (none: `AUZ_DEPENDENCY_UNAVAILABLE`, D2); the #2308 owner
+/// check first ([`is_owner`]); the RestoreRecord row under the scope's own key (another namespace's or tenant's
+/// restore is not under it). `Ok(None)` is the one concealed answer: a missing restore, another namespace's, a
+/// non-owner, a stale session generation. The record carries the trust anchor's DER; the caller's view shows only its
+/// fingerprint (nv-stx3's condition (d)).
+///
+/// # Errors
+/// `AUZ_DEPENDENCY_UNAVAILABLE` with no namespace stand-in; `MD_VALUE_MALFORMED` for a row that does not decode; the
+/// store's failure class (`MD_QUORUM_UNAVAILABLE` on quorum loss).
+pub async fn read_restore<S, G>(
+    store: &S,
+    stand_ins: &G,
+    ask: &RestoreAsk,
+) -> Result<Option<RestoreRecord>, MdError>
+where
+    S: PolicyStateStore,
+    G: GuardStandIns,
+{
+    let scope = &ask.scope;
+    // SEAM-03 OD-MD-36: without the namespace's stand-in nothing is read; never a default view (D2)
+    if stand_ins.namespace_authority(scope).is_none() {
+        tracing::warn!("md.broker: restore get: no namespace authority here; refused");
+        return Err(code(auz::AUZ_DEPENDENCY_UNAVAILABLE));
+    }
+    let mut snap = store.snapshot().await?;
+    // SEAM-14 INV-AUZ-62: the owner check first, so a non-owner reads no row of the namespace (concealed)
+    if !is_owner(
+        &mut snap,
+        scope,
+        ask.principal,
+        ask.principal_state_generation,
+    )
+    .await?
+    {
+        tracing::info!(
+            "md.broker: restore get: the caller is not this tenant's active root; concealed"
+        );
+        return Ok(None);
+    }
+    // SEAM-03 INV-MD-05: another namespace's restore is not under this key; the same answer as none
+    let key = RestoreRecordKey {
+        restore: ask.restore,
+    }
+    .encode_in(scope)?;
+    let Some(r) = read_record::<RestoreRecord, _>(&mut snap, key).await? else {
+        return Ok(None);
+    };
+    if r.restore_id.as_slice() != ask.restore.as_bytes().as_slice() {
+        return Err(code(md::MD_VALUE_MALFORMED));
+    }
+    Ok(Some(r))
 }
 
 /// What a backup writer's repository object (S4.18 T2-1c-1, recovery host method 0x0219) is published into, as one

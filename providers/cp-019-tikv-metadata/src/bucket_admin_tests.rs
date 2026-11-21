@@ -2829,6 +2829,12 @@ mod backup_policy;
 #[path = "backup_ticket_tests.rs"]
 mod backup_ticket;
 
+// S4.18 T4-1b: the restore create and abort under the RestoreAdmin scope, through the real gate (`Mem::gated`); reuses
+// the profile tests' actor and idempotency facts
+#[cfg(test)]
+#[path = "restore_tests.rs"]
+mod restore;
+
 // The folder-security unit half reuses it too (S4.7, WP-D3-07)
 #[cfg(test)]
 #[path = "folder_admin_tests.rs"]

@@ -4,6 +4,10 @@
 //!   (0x0086 `bt`) through [`crate::ids::mint`] under the storage marker, from the caller's [`IdEntropy`] (in production
 //!   storage's OS CSPRNG). nv-stx's SEAM-02 ruling of 16 November 2026: only the storage kernel issues them; CP-005
 //!   only echoes them, and A4 refuses any other ([`crate::ids::STORAGE_PILOT_ISSUED`]).
+//! - **Restore ID.** (S4.18 T4-1b) [`mint_restore_id`] draws a restore's `RestoreId` (0x0083 `rd`) the same way
+//!   (nv-stx's SEAM-02 ruling R5a of 21 November 2026): only the storage kernel issues it, before the restore's one
+//!   planning transaction; the request never names it. [`plan_error_code`] is the registered SEAM-20 code of a plan
+//!   refusal.
 //! - **Acceptance.** [`accept_checkpoint`] is the only function that decides a checkpoint is `Accepted`. CP-019's
 //!   acceptance transaction calls it inside its closure with the [`MdReads`] it read in that transaction; it runs the
 //!   pure [`validate`] (A1..A13) over those and the session's [`SessionFacts`], and answers the manifest commitment the
@@ -14,11 +18,13 @@ use nv_stx_backup::proposal::{
     AcceptanceInputs, BakRefusal, CheckpointProposal, ManifestRead, MdReads, validate,
 };
 use nv_stx_backup::receipt::ReceiptMac;
+use nv_stx_backup::restore::PlanCode;
+use nv_stx_errors::{ErrorCode, bak};
 use nv_stx_types::DomainError;
 use nv_stx_types::artifact::ArtifactDigest;
 use nv_stx_types::id::{
     BackupAttemptId, BackupAttemptKind, CheckpointId, CheckpointKind, IdEntropy, NamespaceId,
-    TenantId,
+    RestoreId, RestoreKind, TenantId,
 };
 
 use crate::ids::{self, Storage};
@@ -34,6 +40,27 @@ pub fn mint_ticket_ids<E: IdEntropy>(
     let checkpoint = ids::mint::<Storage, CheckpointKind>(entropy)?;
     let attempt = ids::mint::<Storage, BackupAttemptKind>(entropy)?;
     Ok((checkpoint, attempt))
+}
+
+/// A new restore's `RestoreId`, drawn from `entropy`.
+///
+/// # Errors
+/// The entropy's failure, or `InvalidId` for a source that keeps returning zeros (SEAM-02 INV-DM-24).
+// SEAM-02 INV-DM-32: rd is kernel-issued only (nv-stx's ruling R5a); neither the request nor CP-005 names it
+pub fn mint_restore_id<E: IdEntropy>(entropy: &mut E) -> Result<RestoreId, DomainError> {
+    ids::mint::<Storage, RestoreKind>(entropy)
+}
+
+/// The registered SEAM-24 §6.1 code of a plan refusal (`schemas/errors/bak.v1.toml`): what a `Failed` restore record
+/// stores as its `failure_code` (by name) and what the restore's view renders.
+// SEAM-24 INV-BAK-07: V2 is the uniform BAK_SCOPE_MISMATCH, never a code that says which part differed
+#[must_use]
+pub const fn plan_error_code(code: PlanCode) -> ErrorCode {
+    match code {
+        PlanCode::RepositoryIntegrity => bak::BAK_REPOSITORY_INTEGRITY,
+        PlanCode::ScopeMismatch => bak::BAK_SCOPE_MISMATCH,
+        PlanCode::SchemaUnsupported => bak::BAK_SCHEMA_UNSUPPORTED,
+    }
 }
 
 /// What the proposal's session establishes: A1 (the admitted CP-005 session and its release), A2 (the scope its
