@@ -36,13 +36,14 @@ use nv_stx_auth::decision::{
 };
 use nv_stx_errors::{ErrorCode, auz, err, md};
 use nv_stx_metadata::authority::{
-    BackupPolicyKey, BucketNameKey, CheckpointKey, DestinationKey, FAMILY_BACKUP_RECORD,
-    FAMILY_PRINCIPAL, FAMILY_TENANT_RECORD, MdError, NamespaceKey as _, RestoreRecordKey,
+    BackupPolicyKey, BackupStateKey, BucketNameKey, CheckpointKey, DestinationKey,
+    FAMILY_BACKUP_RECORD, FAMILY_PRINCIPAL, FAMILY_TENANT_RECORD, MdError, NamespaceKey as _,
+    RestoreRecordKey,
 };
 use nv_stx_metadata::key::{AdminScope, KeyBuf};
 use nv_stx_metadata::lb_adapter::NamespaceAuthorityView;
 use nv_stx_metadata::records::backup_policy::BackupPolicy;
-use nv_stx_metadata::records::backup_state::Checkpoint;
+use nv_stx_metadata::records::backup_state::{BackupState, Checkpoint};
 use nv_stx_metadata::records::cluster_session::{PRINCIPAL_ACTIVE, PrincipalRecord};
 use nv_stx_metadata::records::destination::{Destination, OWNER_PROVIDER, PURPOSE_E11_BACKUP};
 use nv_stx_metadata::records::restore::RestoreRecord;
@@ -416,9 +417,18 @@ where
         );
         return Ok(None);
     }
+    policy_in(&mut snap, scope, ask.policy).await
+}
+
+/// The owner-checked policy's [`PolicyView`] in `snap` ([`read_backup_policy`]'s rows after its owner check).
+async fn policy_in<P: PolicySnapshot>(
+    snap: &mut P,
+    scope: &NamespaceScope,
+    policy: BackupPolicyId,
+) -> Result<Option<PolicyView>, MdError> {
     // SEAM-03 INV-MD-05: another namespace's policy is not under this key; the same answer as none
-    let key = BackupPolicyKey { policy: ask.policy }.encode_in(scope)?;
-    let Some(policy) = read_record::<BackupPolicy, _>(&mut snap, key).await? else {
+    let key = BackupPolicyKey { policy }.encode_in(scope)?;
+    let Some(policy) = read_record::<BackupPolicy, _>(snap, key).await? else {
         return Ok(None);
     };
     let (Ok(dest_id), Ok(repository)) = (
@@ -430,7 +440,7 @@ where
     let repository =
         RepositoryId::from_bytes(repository).map_err(|_| code(md::MD_VALUE_MALFORMED))?;
     let dest_key = DestinationKey { dest_id }.encode_in(scope)?;
-    let Some(destination) = read_record::<Destination, _>(&mut snap, dest_key).await? else {
+    let Some(destination) = read_record::<Destination, _>(snap, dest_key).await? else {
         return Ok(None);
     };
     // the cp-005 provider's E-11 grant only (SEAM-24 §3.9)
@@ -446,6 +456,72 @@ where
         repository,
         destination,
         generation: policy.generation,
+    }))
+}
+
+/// What a restore's planning reads before any repository object (S4.18 T4-1c, `metadata.restore.create`): the
+/// owner's policy and the sequence of its latest accepted checkpoint (`None`: nothing accepted yet).
+#[derive(Clone, Debug)]
+pub struct RestoreSourceView {
+    /// The policy, as [`read_backup_policy`] reads it.
+    pub policy: PolicyView,
+    /// `BackupState.accepted.seq` of the policy's BackupState `0xB0` kind `0x03` row.
+    pub accepted_seq: Option<u64>,
+}
+
+/// Reads the policy `ask.policy` of `ask.scope` for its owner and its latest accepted sequence in **one** snapshot,
+/// read-only, by [`read_backup_policy`]'s rules (the namespace stand-in, the #2308 owner check first, the policy under
+/// the scope's own key, cp-005's Destination), then the policy's BackupState row under the same key. `Ok(None)` is the
+/// one concealed answer. The SEAM-14 condition (1) of the restore: the repository and the destination a restore reads
+/// come only from here, never from the request.
+///
+/// # Errors
+/// As [`read_backup_policy`]; `MD_VALUE_MALFORMED` for a BackupState row that does not decode.
+pub async fn read_restore_source<S, G>(
+    store: &S,
+    stand_ins: &G,
+    ask: &PolicyAsk,
+) -> Result<Option<RestoreSourceView>, MdError>
+where
+    S: PolicyStateStore,
+    G: GuardStandIns,
+{
+    let scope = &ask.scope;
+    // SEAM-03 OD-MD-36: without the namespace's stand-in nothing is read; never a default view (D2)
+    if stand_ins.namespace_authority(scope).is_none() {
+        tracing::warn!("md.broker: restore source: no namespace authority here; refused");
+        return Err(code(auz::AUZ_DEPENDENCY_UNAVAILABLE));
+    }
+    let mut snap = store.snapshot().await?;
+    // SEAM-14 INV-AUZ-62: the owner check first, so a non-owner reads no row of the namespace (concealed)
+    if !is_owner(
+        &mut snap,
+        scope,
+        ask.principal,
+        ask.principal_state_generation,
+    )
+    .await?
+    {
+        tracing::info!(
+            "md.broker: restore source: the caller is not this tenant's active root; concealed"
+        );
+        return Ok(None);
+    }
+    let Some(policy) = policy_in(&mut snap, scope, ask.policy).await? else {
+        return Ok(None);
+    };
+    // SEAM-03 INV-MD-05: the policy's own BackupState, under this namespace's key
+    let key = BackupStateKey { policy: ask.policy }.encode_in(scope)?;
+    let state = read_record::<BackupState, _>(&mut snap, key).await?;
+    if state
+        .as_ref()
+        .is_some_and(|s| s.policy_id.as_slice() != ask.policy.as_bytes().as_slice())
+    {
+        return Err(code(md::MD_VALUE_MALFORMED));
+    }
+    Ok(Some(RestoreSourceView {
+        policy,
+        accepted_seq: state.and_then(|s| s.accepted).map(|a| a.seq),
     }))
 }
 

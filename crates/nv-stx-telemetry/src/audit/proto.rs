@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "65541, 65542, 65543, 65544, 131073, 131074, 131075, 131076, 196613, 196615, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 458775, 458777, 458779, 458781, 458782, 458783, 458786, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 524302, 524303, 524305, 524306, 524308, 524309, 524310, 589825, 589826, 589827, 589828, 589829, 589830, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 786436, 786437, 983041"
+        tags = "65541, 65542, 65543, 65544, 131073, 131074, 131075, 131076, 196613, 196615, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 458775, 458777, 458779, 458781, 458782, 458783, 458786, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 524302, 524303, 524305, 524306, 524308, 524309, 524310, 589825, 589826, 589827, 589828, 589829, 589830, 589831, 589832, 589833, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 786436, 786437, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -708,6 +708,15 @@ pub mod audit_details {
         /// 0x00090006 `bak.checkpoint.opened` (SEAM-24; S4.18 T2-1d-3b).
         #[prost(message, tag = "589830")]
         BakCheckpointOpened(super::BakCheckpointOpened),
+        /// 0x00090007 `bak.restore.created` (SEAM-24; S4.18 T4-1c).
+        #[prost(message, tag = "589831")]
+        BakRestoreCreated(super::BakRestoreCreated),
+        /// 0x00090008 `bak.restore.aborted` (SEAM-24; S4.18 T4-1c).
+        #[prost(message, tag = "589832")]
+        BakRestoreAborted(super::BakRestoreAborted),
+        /// 0x00090009 `bak.restore.failed` (SEAM-24; S4.18 T4-1c).
+        #[prost(message, tag = "589833")]
+        BakRestoreFailed(super::BakRestoreFailed),
         /// 0x00070015 `mgt.namespace.limits_updated` (SEAM-17; WP-D3-19 task 2).
         #[prost(message, tag = "458773")]
         MgtNamespaceLimitsUpdated(super::MgtNamespaceLimitsUpdated),
@@ -1176,6 +1185,96 @@ pub struct BakCheckpointOpened {
     pub barrier_ts: u64,
     /// 8 B: the SEAM-20 key fingerprint, never the `Idempotency-Key`.
     #[prost(bytes = "vec", tag = "7")]
+    pub key_fingerprint: Vec<u8>,
+}
+
+/// `BakRestoreCreated` (SEAM-24 §3.14.2, §3.19; S4.18 T4-1c): the namespace owner's `POST N/restores` planned a
+/// restore, the record written Planned in the create's own transaction (T1). Also the audit of the planner's
+/// backup-read mint, audited for the restore (nv-stx ruling R5b). Identifiers and numbers only; the trust anchor's
+/// SHA-256 fingerprint, never its bytes.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BakRestoreCreated {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B `RestoreId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub restore_id: Vec<u8>,
+    /// 16 B `BackupPolicyId`, never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub policy_id: Vec<u8>,
+    /// The resolved checkpoint sequence, ≥ 1.
+    #[prost(uint64, tag = "4")]
+    pub seq: u64,
+    /// 16 B `CheckpointId` the seal names, never all zero.
+    #[prost(bytes = "vec", tag = "5")]
+    pub checkpoint_id: Vec<u8>,
+    /// The target mode: 1 replace, 2 rollback.
+    #[prost(uint32, tag = "6")]
+    pub target_mode: u32,
+    /// 32 B: the plan digest.
+    #[prost(bytes = "vec", tag = "7")]
+    pub plan_digest: Vec<u8>,
+    /// 32 B: SHA-256 of the trust anchor's DER SPKI, never the key.
+    #[prost(bytes = "vec", tag = "8")]
+    pub anchor_fingerprint: Vec<u8>,
+    /// Repository objects read under the backup-read mint for this restore: exactly 3.
+    #[prost(uint32, tag = "9")]
+    pub objects_read: u32,
+    /// 8 B: the SEAM-20 key fingerprint, never the `Idempotency-Key`.
+    #[prost(bytes = "vec", tag = "10")]
+    pub key_fingerprint: Vec<u8>,
+}
+
+/// `BakRestoreAborted` (SEAM-24 §3.14.2, §3.19; S4.18 T4-1c): the namespace owner's `POST N/restores/{id}/abort` moved
+/// a non-terminal restore to Aborted and cleared the namespace's restore head, in the abort's own transaction (T1).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BakRestoreAborted {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B `RestoreId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub restore_id: Vec<u8>,
+    /// 16 B `BackupPolicyId`, never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub policy_id: Vec<u8>,
+    /// The SEAM-24 restore state it left: 1 Planning ..= 7 Promoting, never terminal.
+    #[prost(uint32, tag = "4")]
+    pub from_state: u32,
+    /// 8 B: the SEAM-20 key fingerprint, never the `Idempotency-Key`.
+    #[prost(bytes = "vec", tag = "5")]
+    pub key_fingerprint: Vec<u8>,
+}
+
+/// `BakRestoreFailed` (SEAM-24 §3.14.2, §3.19; S4.18 T4-1c): the namespace owner's `POST N/restores` whose plan the
+/// kernel refused, the record written Failed{code} in the create's own transaction (T1). The registered generic code
+/// only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BakRestoreFailed {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B `RestoreId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub restore_id: Vec<u8>,
+    /// 16 B `BackupPolicyId`, never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub policy_id: Vec<u8>,
+    /// ≥ 1.
+    #[prost(uint64, tag = "4")]
+    pub seq: u64,
+    /// A SEAM-20 code name, `[A-Z][A-Z0-9_]{0,63}`.
+    #[prost(string, tag = "5")]
+    pub code: ::prost::alloc::string::String,
+    /// Repository objects read before the refusal: 1 ..= 3.
+    #[prost(uint32, tag = "6")]
+    pub objects_read: u32,
+    /// 32 B: SHA-256 of the trust anchor's DER SPKI, never the key.
+    #[prost(bytes = "vec", tag = "7")]
+    pub anchor_fingerprint: Vec<u8>,
+    /// 8 B: the SEAM-20 key fingerprint, never the `Idempotency-Key`.
+    #[prost(bytes = "vec", tag = "8")]
     pub key_fingerprint: Vec<u8>,
 }
 

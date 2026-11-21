@@ -849,6 +849,44 @@ impl Flat {
                     f.u(&format!("{p}barrier_ts"), x.barrier_ts);
                     f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
                 }
+                Some(Details::BakRestoreCreated(x)) => {
+                    let p = f.m("details.bak_restore_created");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}restore_id"), &x.restore_id);
+                    f.b(&format!("{p}policy_id"), &x.policy_id);
+                    f.u(&format!("{p}seq"), x.seq);
+                    f.b(&format!("{p}checkpoint_id"), &x.checkpoint_id);
+                    f.u(&format!("{p}target_mode"), u64::from(x.target_mode));
+                    f.b(&format!("{p}plan_digest"), &x.plan_digest);
+                    f.b(&format!("{p}anchor_fingerprint"), &x.anchor_fingerprint);
+                    f.u(&format!("{p}objects_read"), u64::from(x.objects_read));
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                }
+                Some(Details::BakRestoreAborted(x)) => {
+                    let p = f.m("details.bak_restore_aborted");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}restore_id"), &x.restore_id);
+                    f.b(&format!("{p}policy_id"), &x.policy_id);
+                    f.u(&format!("{p}from_state"), u64::from(x.from_state));
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                }
+                Some(Details::BakRestoreFailed(x)) => {
+                    let p = f.m("details.bak_restore_failed");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}restore_id"), &x.restore_id);
+                    f.b(&format!("{p}policy_id"), &x.policy_id);
+                    f.u(&format!("{p}seq"), x.seq);
+                    f.s(&format!("{p}code"), &x.code);
+                    f.u(&format!("{p}objects_read"), u64::from(x.objects_read));
+                    f.b(&format!("{p}anchor_fingerprint"), &x.anchor_fingerprint);
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                }
                 Some(Details::MgtNamespaceLimitsUpdated(x)) => {
                     let p = f.m("details.mgt_namespace_limits_updated");
                     if let Some(c) = &x.common {

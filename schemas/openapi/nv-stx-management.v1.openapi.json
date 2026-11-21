@@ -3457,6 +3457,117 @@
         },
         "type": "object"
       },
+      "RestoreCreate": {
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/restores (S4.18 T4-1, API-B22; SEAM-24 §3.14.2): the backup policy of this namespace whose checkpoint is restored; selector {\"latest\": {}} (the latest accepted checkpoint) or {\"seq\": \"N\"} (decimal string, >= 1); target_mode replace or rollback; scope namespace (the only scope served); the operator's trust anchor, the base64 DER SubjectPublicKeyInfo of an ECDSA P-256 public key (public, 124 characters; never private key material); allow_unsealed false or absent (true is not served). At most 1024 bytes; unknown members are refused",
+        "properties": {
+          "allow_unsealed": { "type": "boolean" },
+          "policy_id": { "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "scope": { "enum": ["namespace"], "type": "string" },
+          "selector": {
+            "additionalProperties": false,
+            "maxProperties": 1,
+            "minProperties": 1,
+            "properties": {
+              "latest": { "additionalProperties": false, "properties": {}, "type": "object" },
+              "seq": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" }
+            },
+            "type": "object"
+          },
+          "target_mode": { "enum": ["replace", "rollback"], "type": "string" },
+          "trust_anchor": {
+            "maxLength": 124,
+            "minLength": 124,
+            "pattern": "^[A-Za-z0-9+/]{122}==$",
+            "type": "string"
+          }
+        },
+        "required": ["policy_id", "selector", "target_mode", "scope", "trust_anchor"],
+        "type": "object"
+      },
+      "RestoreCreated": {
+        "additionalProperties": false,
+        "description": "A restore just planned (S4.18 T4-1, API-B22; SEAM-24 §3.14.2): its ID and state, planned or failed (a failed plan's code is in the restore's view)",
+        "properties": {
+          "restore_id": { "pattern": "^rd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "state": { "enum": ["planned", "failed"], "type": "string" }
+        },
+        "required": ["restore_id", "state"],
+        "type": "object"
+      },
+      "RestoreView": {
+        "additionalProperties": false,
+        "description": "One restore as the kernel holds it (S4.18 T4-1, API-B22; SEAM-24 §3.14.2 RestoreRecord): state; source (the policy, the resolved checkpoint sequence as a decimal string and, once planned, the sealed checkpoint and its manifest digest); target mode; the plan digest (hex) once planned; failure.code (a registered SEAM-20 code name) exactly when failed; dependencies (each list empty unless a later slice fills it; unsupported_schemas names what V4 refused); the trust anchor only as trust_anchor_fingerprint, the SHA-256 of its SubjectPublicKeyInfo DER (never the key)",
+        "properties": {
+          "dependencies": {
+            "additionalProperties": false,
+            "properties": {
+              "missing_keys": {
+                "items": { "maxLength": 128, "minLength": 1, "type": "string" },
+                "maxItems": 64,
+                "type": "array"
+              },
+              "missing_plugins": {
+                "items": { "maxLength": 128, "minLength": 1, "type": "string" },
+                "maxItems": 64,
+                "type": "array"
+              },
+              "unsupported_schemas": {
+                "items": { "maxLength": 128, "minLength": 1, "type": "string" },
+                "maxItems": 64,
+                "type": "array"
+              }
+            },
+            "required": ["missing_plugins", "missing_keys", "unsupported_schemas"],
+            "type": "object"
+          },
+          "failure": {
+            "additionalProperties": false,
+            "properties": { "code": { "pattern": "^[A-Z][A-Z0-9_]{0,63}$", "type": "string" } },
+            "required": ["code"],
+            "type": "object"
+          },
+          "mode": { "enum": ["replace", "rollback"], "type": "string" },
+          "plan_digest": { "pattern": "^[0-9a-f]{64}$", "type": "string" },
+          "restore_id": { "pattern": "^rd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "source": {
+            "additionalProperties": false,
+            "properties": {
+              "checkpoint_id": { "pattern": "^ck_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+              "manifest_digest": { "pattern": "^[0-9a-f]{64}$", "type": "string" },
+              "policy_id": { "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+              "seq": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" }
+            },
+            "required": ["policy_id", "seq"],
+            "type": "object"
+          },
+          "state": {
+            "enum": [
+              "planning",
+              "planned",
+              "validated",
+              "staging",
+              "staged",
+              "verified",
+              "promoting",
+              "completed",
+              "failed",
+              "aborted"
+            ],
+            "type": "string"
+          },
+          "trust_anchor_fingerprint": { "pattern": "^[0-9a-f]{64}$", "type": "string" }
+        },
+        "required": [
+          "restore_id",
+          "state",
+          "source",
+          "mode",
+          "dependencies",
+          "trust_anchor_fingerprint"
+        ],
+        "type": "object"
+      },
       "RevokeRequest": {
         "additionalProperties": false,
         "description": "POST /v1/system/plugin-installations/{installation_id}/revoke, v1 (SEAM-17 §3.14.3 RevokeRequest; code first): nv-stx-mgmt-api `installation::RevokeRequest`. reason is required: 1..256 bytes of UTF-8 without a Unicode Cc or Cf character, never shaped like a token or key (a PEM line, an nvx1 token prefix, or a word of 43 or more base64 or base64url characters), stored exactly as received in the 0x8032 record and never in the audit stream; otherwise validation_failed naming reason. mode is drain (the default) or cancel, the removal's teardown words; anything else is validation_failed naming mode. It is recorded in the audit details and has no other effect yet (no provider unit is stopped). Unknown members are refused, deadline_s among them, and so is a mode that is not a string",
@@ -6391,6 +6502,171 @@
           "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
         }
       ]
+    },
+    "/v1/namespaces/{namespace_id}/restores": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "namespaces.restores.create",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/RestoreCreate" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/RestoreCreated" } }
+            },
+            "description": "The restore is planned or failed: its ID and state",
+            "headers": {
+              "Location": {
+                "description": "the restore's URL, `/v1/namespaces/{namespace_id}/restores/{restore_id}`",
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Plan a restore of one of the namespace's sealed Full checkpoints into the same namespace (S4.18 T4-1; SEAM-24 §3.14.2, §3.14.3 V1/V2/V4, §3.18; SEAM-17 §3.2 ProductDispatch(Backup), CP-005). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only: a caller that is not the tenant's active root, a policy of another namespace, an unknown policy and a latest selector with no accepted checkpoint are the same 404, and nothing is read or written. The body names the policy, the selector (latest or seq), the target mode (replace or rollback), scope namespace and the operator's trust anchor (base64 DER P-256 SubjectPublicKeyInfo; never trust-on-first-use); at_or_before and allow_unsealed true are not served. Storage reads exactly three objects of the policy's own repository (the seal, the manifest it seals and the repository descriptor), the kernel checks the plan, and one transaction writes the restore planned or failed (the failure's registered code) with its T1 audit row and idempotency record. A read the repository could not answer writes nothing (503). Another non-terminal restore of the namespace refuses the request (409 BAK_RESTORE_STATE_CONFLICT). Idempotency-Key is required; a replay answers the first 202, another body under the same key is 409",
+        "x-nv-stx-action": "mgmt:namespaces.restores.create",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B22",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 1024,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
+    },
+    "/v1/namespaces/{namespace_id}/restores/{restore_id}": {
+      "get": {
+        "operationId": "namespaces.restores.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/RestoreView" } }
+            },
+            "description": "The restore's state, source, mode, plan digest, failure and dependencies"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "One restore of the namespace as the kernel holds it (S4.18 T4-1; SEAM-24 §3.14.2, §3.18; SEAM-17 §3.2 ProductDispatch(Backup), CP-005 forwarding metadata.restore.get). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only: a caller that is not the tenant's active root, a restore of another namespace and an unknown restore are the same 404. Read-only, not audited. The trust anchor is shown only as its SHA-256 fingerprint",
+        "x-nv-stx-action": "mgmt:namespaces.restores.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B22",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "restore_id",
+          "required": true,
+          "schema": { "pattern": "^rd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/namespaces/{namespace_id}/restores/{restore_id}/abort": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "restore_id",
+          "required": true,
+          "schema": { "pattern": "^rd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "namespaces.restores.abort",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/RestoreView" } }
+            },
+            "description": "The restore, aborted"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Abort a planned restore of the namespace (S4.18 T4-1; SEAM-24 §3.14.2, §3.18; SEAM-17 §3.2 ProductDispatch(Backup), CP-005 forwarding metadata.restore.abort). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only: a caller that is not the tenant's active root, a restore of another namespace and an unknown restore are the same 404. One transaction moves the restore to aborted, frees the namespace's restore slot and writes its T1 audit row and idempotency record; a restore already failed, aborted or completed is 409 BAK_RESTORE_STATE_CONFLICT and nothing is written. Idempotency-Key is required; a replay answers the first 200",
+        "x-nv-stx-action": "mgmt:namespaces.restores.abort",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B22",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
     },
     "/v1/namespaces/{namespace_id}/role-binding-revocations": {
       "parameters": [

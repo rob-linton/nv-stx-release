@@ -355,6 +355,9 @@ const DETAILS: Shape = Shape {
         (kinds::BAK_CHECKPOINT_REJECTED, &LEAF),
         (kinds::BAK_CHECKPOINT_ABANDONED, &LEAF),
         (kinds::BAK_CHECKPOINT_OPENED, &MGT_MEMBER),
+        (kinds::BAK_RESTORE_CREATED, &MGT_MEMBER),
+        (kinds::BAK_RESTORE_ABORTED, &MGT_MEMBER),
+        (kinds::BAK_RESTORE_FAILED, &MGT_MEMBER),
         (kinds::MGT_NAMESPACE_LIMITS_UPDATED, &MGT_MEMBER),
         (kinds::MGT_DEV_FAULT, &MGT_MEMBER),
         (kinds::MGT_BUCKET_INTEGRITY_UPDATED, &MGT_MEMBER),
@@ -493,6 +496,9 @@ fn member_number(d: &Details) -> u32 {
         Details::BakCheckpointRejected(_) => kinds::BAK_CHECKPOINT_REJECTED,
         Details::BakCheckpointAbandoned(_) => kinds::BAK_CHECKPOINT_ABANDONED,
         Details::BakCheckpointOpened(_) => kinds::BAK_CHECKPOINT_OPENED,
+        Details::BakRestoreCreated(_) => kinds::BAK_RESTORE_CREATED,
+        Details::BakRestoreAborted(_) => kinds::BAK_RESTORE_ABORTED,
+        Details::BakRestoreFailed(_) => kinds::BAK_RESTORE_FAILED,
         Details::MgtNamespaceLimitsUpdated(_) => kinds::MGT_NAMESPACE_LIMITS_UPDATED,
         Details::MgtDevFault(_) => kinds::MGT_DEV_FAULT,
         Details::MgtBucketIntegrityUpdated(_) => kinds::MGT_BUCKET_INTEGRITY_UPDATED,
@@ -1627,6 +1633,45 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(m.seq >= 1, "details.seq")?;
             ensure(matches!(m.kind, 1 | 2), "details.kind")?;
             ensure(m.barrier_ts >= 1, "details.barrier_ts")?;
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
+        Details::BakRestoreCreated(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-24 INV-BAK-10: identifiers and numbers only; the trust anchor's SHA-256 fingerprint, never its bytes
+            ensure(id16(&m.restore_id), "details.restore_id")?;
+            ensure(id16(&m.policy_id), "details.policy_id")?;
+            ensure(m.seq >= 1, "details.seq")?;
+            ensure(id16(&m.checkpoint_id), "details.checkpoint_id")?;
+            ensure(matches!(m.target_mode, 1 | 2), "details.target_mode")?;
+            ensure(m.plan_digest.len() == 32, "details.plan_digest")?;
+            ensure(
+                m.anchor_fingerprint.len() == 32,
+                "details.anchor_fingerprint",
+            )?;
+            // SEAM-24 INV-BAK-10: the backup-read mint audited for the restore reads seal, manifest and descriptor
+            ensure(m.objects_read == 3, "details.objects_read")?;
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
+        Details::BakRestoreAborted(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-24 INV-BAK-10: identifiers and numbers only; a terminal restore (8-10) is never aborted
+            ensure(id16(&m.restore_id), "details.restore_id")?;
+            ensure(id16(&m.policy_id), "details.policy_id")?;
+            ensure((1..=7).contains(&m.from_state), "details.from_state")?;
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
+        Details::BakRestoreFailed(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-24 INV-BAK-10: identifiers and numbers only; the registered generic code, never which scope differed
+            ensure(id16(&m.restore_id), "details.restore_id")?;
+            ensure(id16(&m.policy_id), "details.policy_id")?;
+            ensure(m.seq >= 1, "details.seq")?;
+            ensure(error_code_ok(&m.code), "details.code")?;
+            ensure((1..=3).contains(&m.objects_read), "details.objects_read")?;
+            ensure(
+                m.anchor_fingerprint.len() == 32,
+                "details.anchor_fingerprint",
+            )?;
             ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
         }
         Details::MgtNamespaceLimitsUpdated(m) => {
