@@ -61,7 +61,7 @@ use tokio::io::AsyncRead;
 
 use super::{PackageHost, hex, idempotency_key};
 use crate::journal::store::{AUDIT_RECORD, PersistPhase};
-use crate::mgmt::installations::{created_by, indexed_records};
+use crate::mgmt::installations::{created_by, indexed_records_and_unknown};
 use crate::mgmt::listener::OsEntropy;
 use crate::mgmt::local::{ClaimHost, MAX_BODY_BYTES, Refusal};
 use crate::mgmt::operations::Entry;
@@ -336,17 +336,27 @@ fn removal_by(frames: &[Frame], principal: PrincipalId, key: &str) -> Option<[u8
         .map(|r| r.artifact)
 }
 
-/// The installations whose latest `0x8032` record pins `digest` in any state but `removed`, in first-record order.
-/// `Err` when a record does not decode (fail closed: a reference cannot be ruled out).
+/// The installations whose latest `0x8032` record pins `digest` in any state but `removed`, in first-record order,
+/// including one whose records name a provider this core does not host (a newer core's installation: its release is
+/// never reclaimed from under it). `Err` when a record does not decode (fail closed: a reference cannot be ruled out).
 fn pinning(frames: &[Frame], digest: &[u8; 32]) -> Result<Vec<InstallationId>, ErrorCode> {
+    let (known, unknown) = indexed_records_and_unknown(frames)?;
+    // SEAM-19 INV-DEP-62: a record this core does not host still pins its release, in journal order with the others
+    let mut all: Vec<(usize, InstallationId, InstallationState, [u8; 32])> = known
+        .into_iter()
+        .map(|(i, r)| (i, r.installation_id, r.state, r.artifact))
+        .chain(
+            unknown
+                .into_iter()
+                .map(|(i, u)| (i, u.installation_id, u.state, u.artifact)),
+        )
+        .collect();
+    all.sort_by_key(|(i, ..)| *i);
     let mut order: Vec<InstallationId> = Vec::new();
     let mut latest: BTreeMap<[u8; 16], (InstallationState, [u8; 32])> = BTreeMap::new();
-    for (_, r) in indexed_records(frames)? {
-        if latest
-            .insert(*r.installation_id.as_bytes(), (r.state, r.artifact))
-            .is_none()
-        {
-            order.push(r.installation_id);
+    for (_, id, state, artifact) in all {
+        if latest.insert(*id.as_bytes(), (state, artifact)).is_none() {
+            order.push(id);
         }
     }
     Ok(order

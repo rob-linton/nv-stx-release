@@ -1,10 +1,11 @@
 //! S5.8 slice 1, SEAM-14 part I (nv-stx7's owner ruling of 15 November 2026): [`system_permission`], each refusal
-//! paired with the allow it is the boundary of (INV-AUZ-16, INV-AUZ-17; the OD-AUZ-30-style implicit system root).
+//! paired with the allow it is the boundary of (INV-AUZ-16, INV-AUZ-17). (S4.2-D; nv-stx7's SEAM-14 ruling of 18
+//! November 2026, superseding OD-AUZ-30 part I) the system root's implicit set is closed: the first grant only.
 //!
-//! - ALLOW: an Active System-scope `system.infrastructure-admin` binding; the system-home root with no binding
-//!   ([`Grounds::ImplicitSystemRoot`]); a time-limited binding inside its window.
+//! - ALLOW: an Active System-scope `system.infrastructure-admin` binding; the system-home root with no binding for
+//!   `mgmt:system.role_bindings.create` only ([`Grounds::ImplicitSystemRoot`]); a time-limited binding inside its window.
 //! - DENY: a tenant-home principal (with the binding, and flagged root: the tenant root included); a system principal
-//!   with no binding and not root; a Revoked binding; an expired one; another principal's; a Tenant-scope binding; a
+//!   with no binding, root or not, for any other action; a Revoked binding; an expired one; another principal's; a Tenant-scope binding; a
 //!   namespace role bound at System; another action (a namespace action, an unknown one); a `RequireReason` or
 //!   higher-assurance condition; a synthetic action above the evaluate's assurance is a step-up, never an allow.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
@@ -61,19 +62,91 @@ fn allow_a_system_scope_infrastructure_admin_binding_and_deny_without_one() {
     assert_eq!(ask(SYS, false, &read(), &[]), DENIED);
 }
 
-/// ALLOW: the system-home root holds the read implicitly, with no binding. A binding of its own is named first when
-/// it has one. DENY: the same principal not flagged root.
+/// (S4.2-D; nv-stx7's SEAM-14 ruling of 18 November 2026, superseding OD-AUZ-30 part I) DENY: the system-home root
+/// with no binding no longer holds the read (its implicit set is the first grant only); nor does the same principal
+/// not flagged root. ALLOW: the root with an explicit `system.infrastructure-admin` binding of its own.
 #[test]
-fn allow_the_system_root_implicitly_and_no_one_else() {
-    assert_eq!(
-        ask(SYS, true, &read(), &[]),
-        Permission::Allow(Grounds::ImplicitSystemRoot)
-    );
+fn the_system_root_needs_a_binding_for_the_read() {
+    assert_eq!(ask(SYS, true, &read(), &[]), DENIED);
     assert_eq!(
         ask(SYS, true, &read(), &[held(ResourceScope::System)]),
         by_binding()
     );
     assert_eq!(ask(SYS, false, &read(), &[]), DENIED);
+}
+
+/// (S4.2-D; the XO's least-privilege ruling and nv-stx7's SEAM-14 ruling of 18 November 2026) The root's implicit set
+/// is CLOSED and exact. ALLOW: the root with no binding holds `mgmt:system.role_bindings.create` (the single-use first
+/// grant; the marker is CP-019's) as [`Grounds::ImplicitSystemRoot`]. DENY on the same fixture: every other System
+/// action in the catalogue, a synthetic System action held by `system.infrastructure-admin` and by
+/// `system.super-admin` (no role's set stands behind the root), and the same principal not flagged root.
+#[test]
+fn s42d_the_system_roots_implicit_set_is_the_first_grant_only() {
+    let grant: ActionId = crate::catalogue::ACTION_SYSTEM_ROLE_BINDINGS_CREATE
+        .parse()
+        .unwrap();
+    assert_eq!(
+        ask(SYS, true, &grant, &[]),
+        Permission::Allow(Grounds::ImplicitSystemRoot)
+    );
+    assert_eq!(ask(SYS, false, &grant, &[]), DENIED);
+    assert_eq!(SYSTEM_ROOT_IMPLICIT_ACTIONS, [grant.as_str()]);
+    let mut others = 0;
+    for a in ACTIONS
+        .iter()
+        .filter(|a| a.scope_kind == ScopeKind::System && a.id != grant.as_str())
+    {
+        assert_eq!(
+            ask(SYS, true, &a.id.parse().unwrap(), &[]),
+            DENIED,
+            "{}",
+            a.id
+        );
+        others += 1;
+    }
+    assert!(others >= 2, "the ingress-group read and the limits update");
+    const SYNTH: &str = "mgmt:system.role_bindings.list";
+    let actions: Vec<ActionRow> = ACTIONS
+        .iter()
+        .copied()
+        .chain([ActionRow {
+            id: SYNTH,
+            scope_kind: ScopeKind::System,
+            system_only: true,
+            requires_reason: false,
+            min_assurance: 1,
+            separation_of_duties: false,
+            data_access: false,
+        }])
+        .collect();
+    let roles: Vec<BuiltinRole> = BUILTIN_ROLES
+        .iter()
+        .map(|r| {
+            if r.id == ROLE_SYSTEM_INFRASTRUCTURE_ADMIN
+                || r.id == crate::catalogue::ROLE_SYSTEM_SUPER_ADMIN
+            {
+                BuiltinRole {
+                    actions: &[SYNTH],
+                    ..*r
+                }
+            } else {
+                *r
+            }
+        })
+        .collect();
+    assert_eq!(
+        system_permission_over(
+            &actions,
+            &roles,
+            who(0x50),
+            SYS,
+            true,
+            &SYNTH.parse().unwrap(),
+            &[],
+            NOW
+        ),
+        DENIED
+    );
 }
 
 /// DENY (INV-AUZ-17): a tenant-home principal never holds a System action: not with an Active System binding, and not
@@ -186,8 +259,9 @@ fn conditions_hold_at_the_evaluates_assurance_with_no_reason() {
     );
 }
 
-/// A System action above the evaluate's assurance is a step-up, never an allow, for a binding and for the root; a
-/// `requires_reason` System action is refused (synthetic catalogue rows).
+/// A System action above the evaluate's assurance is a step-up, never an allow, for a binding (the root's included); a
+/// `requires_reason` System action is refused (synthetic catalogue rows). (S4.2-D) The root with no binding holds neither
+/// synthetic action, even when `system.infrastructure-admin` holds both.
 #[test]
 fn a_step_up_or_reason_action_is_never_an_allow() {
     const HIGH: &str = "mgmt:system.ingress_groups.high";
@@ -220,8 +294,22 @@ fn a_step_up_or_reason_action_is_never_an_allow() {
         })
         .collect();
     let b = [held(ResourceScope::System)];
+    // (S4.2-D) the root holds a synthetic action only through a binding: its closed implicit set holds neither
+    assert_eq!(
+        system_permission_over(
+            &actions,
+            &roles,
+            who(0x50),
+            SYS,
+            true,
+            &HIGH.parse().unwrap(),
+            &[],
+            NOW
+        ),
+        DENIED
+    );
     for root in [false, true] {
-        let bound: &[HeldBinding] = if root { &[] } else { &b };
+        let bound: &[HeldBinding] = &b;
         assert_eq!(
             system_permission_over(
                 &actions,
@@ -252,7 +340,8 @@ fn a_step_up_or_reason_action_is_never_an_allow() {
 }
 
 /// The catalogue as ruled: the action is System, system-only, at assurance 1, held by `system.infrastructure-admin`
-/// alone; the role is System, system-only, at its reserved ID, and holds exactly that action.
+/// and (nv-stx7 SEAM-14 ruling 19 Nov: super-admin ⊇ infra-admin for §3.9-row areas) `system.super-admin`, by no other
+/// role; the role is System, system-only, at its reserved ID, and holds exactly that action.
 #[test]
 fn the_catalogue_rows_are_as_ruled() {
     let a = crate::catalogue::action(ACTION_SYSTEM_INGRESS_GROUPS_READ).unwrap();
@@ -264,17 +353,22 @@ fn the_catalogue_rows_are_as_ruled() {
         .filter(|r| r.allows(ACTION_SYSTEM_INGRESS_GROUPS_READ))
         .map(|r| r.name)
         .collect();
-    assert_eq!(holders, ["system.infrastructure-admin"]);
+    assert_eq!(
+        holders,
+        ["system.infrastructure-admin", "system.super-admin"]
+    );
     let r = crate::catalogue::builtin_role(&infra()).unwrap();
     assert_eq!(r.name, "system.infrastructure-admin");
     assert_eq!(r.scope_kind, ScopeKind::System);
     assert!(r.system_only);
-    // (S5.8 slice 2) the read and the write, exactly (nv-stx7's ruling (a))
+    // (S5.8 slice 2) the read and the write, exactly (nv-stx7's ruling (a)); (SEAM-06 §3.15.5) plus the time policy's
+    // read, never its change (nv-stx7's ruling of 20 November 2026)
     assert_eq!(
         r.actions,
         [
             ACTION_SYSTEM_INGRESS_GROUPS_READ,
-            ACTION_SYSTEM_INGRESS_GROUPS_WRITE
+            ACTION_SYSTEM_INGRESS_GROUPS_WRITE,
+            crate::catalogue::ACTION_SYSTEM_TIME_POLICY_READ,
         ]
     );
     assert!(
@@ -286,8 +380,8 @@ fn the_catalogue_rows_are_as_ruled() {
 
 /// (S4.2-B; SEAM-21 INV-ADM-19, SEAM-14 INV-AUZ-17 INV-AUZ-59) `mgmt:tenants.limits.update`. ALLOW: an Active
 /// System-scope `system.super-admin` binding. DENY on the same fixture: the same binding held by a tenant-home principal
-/// (flagged root too: the tenant root), the system-home root with no binding (its implicit role is
-/// `system.infrastructure-admin`, which does not hold it), a `system.infrastructure-admin` binding, a Revoked super-admin
+/// (flagged root too: the tenant root), the system-home root with no binding (S4.2-D: its closed implicit set holds the
+/// first grant only), a `system.infrastructure-admin` binding, a Revoked super-admin
 /// binding, and a super-admin binding at Tenant scope.
 #[test]
 fn s42b_only_a_super_admin_binding_sets_a_tenants_limits() {
@@ -343,11 +437,12 @@ fn write() -> ActionId {
 }
 
 /// (S5.8 slice 2; nv-stx7's SEAM-14 ruling (a)) `mgmt:system.ingress_groups.write`. ALLOW: an Active System-scope
-/// `system.infrastructure-admin` binding, named by its binding (the grounds the storage mint consumes). DENY on the same
-/// fixture: a tenant-home principal (flagged root too), no binding, a `system.super-admin` binding, a namespace role
-/// bound at System, a Revoked binding and a Tenant-scope one.
+/// `system.infrastructure-admin` binding, named by its binding (the grounds the storage mint consumes), and (S5.8 slice
+/// 3; SEAM-14 standing rule (a), super-admin ⊇ infra-admin, XO ruling 19 Nov) an Active System-scope
+/// `system.super-admin` binding. DENY on the same fixture: a tenant-home principal (flagged root too), no binding, a
+/// namespace role bound at System, a Revoked binding and a Tenant-scope one.
 #[test]
-fn s58w_only_an_infrastructure_admin_binding_writes_an_ingress_group() {
+fn s58w_an_infrastructure_or_super_admin_binding_writes_an_ingress_group() {
     let b = [held(ResourceScope::System)];
     assert_eq!(ask(SYS, false, &write(), &b), by_binding());
     let tenant = PrincipalHome::Tenant(TenantId::from_bytes([0x61; 16]).unwrap());
@@ -358,16 +453,17 @@ fn s58w_only_an_infrastructure_admin_binding_writes_an_ingress_group() {
         );
     }
     assert_eq!(ask(SYS, false, &write(), &[]), DENIED);
-    for role in [
-        crate::catalogue::ROLE_SYSTEM_SUPER_ADMIN,
-        ROLE_NAMESPACE_ADMIN,
-    ] {
-        let other = HeldBinding {
-            role: RoleId::from_bytes(role).unwrap(),
-            ..held(ResourceScope::System)
-        };
-        assert_eq!(ask(SYS, false, &write(), &[other]), DENIED);
-    }
+    // ALLOW: an Active System-scope super-admin binding (standing rule (a)); DENY: a namespace role bound at System
+    let super_admin = HeldBinding {
+        role: RoleId::from_bytes(crate::catalogue::ROLE_SYSTEM_SUPER_ADMIN).unwrap(),
+        ..held(ResourceScope::System)
+    };
+    assert_eq!(ask(SYS, false, &write(), &[super_admin]), by_binding());
+    let other = HeldBinding {
+        role: RoleId::from_bytes(ROLE_NAMESPACE_ADMIN).unwrap(),
+        ..held(ResourceScope::System)
+    };
+    assert_eq!(ask(SYS, false, &write(), &[other]), DENIED);
     let revoked = HeldBinding {
         active: false,
         ..held(ResourceScope::System)
@@ -378,12 +474,10 @@ fn s58w_only_an_infrastructure_admin_binding_writes_an_ingress_group() {
         ask(SYS, false, &write(), &[held(ResourceScope::Tenant(t))]),
         DENIED
     );
-    // the system-home root's implicit grant names no binding: the evaluator answers it, and storage's mint refuses
-    // grounds that are not a binding (services/nv-stx-storage evaluate_system)
-    assert_eq!(
-        ask(SYS, true, &write(), &[]),
-        Permission::Allow(Grounds::ImplicitSystemRoot)
-    );
+    // S4.2-D (nv-stx7's SEAM-14 ruling of 18 November 2026): the system-home root's closed implicit set is the first
+    // grant only, so with no binding of its own it never writes an ingress group
+    assert_eq!(ask(SYS, true, &write(), &[]), DENIED);
+    assert_eq!(ask(SYS, true, &write(), &b), by_binding());
 }
 
 /// (S5.8 slice 2; nv-stx7's ruling, the read-only deny) A principal bound to a System read-only role holding the
@@ -424,7 +518,8 @@ fn s58w_a_read_only_bound_principal_reads_and_never_writes() {
 }
 
 /// (S5.8 slice 2) The write row as ruled: System, system-only, no reason, assurance 1, no data access, held by
-/// `system.infrastructure-admin` alone; the slice-1 operation name stays an unknown action.
+/// `system.infrastructure-admin` and (S5.8 slice 3; SEAM-14 standing rule (a), XO ruling 19 Nov) `system.super-admin`;
+/// the slice-1 operation name stays an unknown action.
 #[test]
 fn s58w_the_write_row_is_as_ruled() {
     let a = crate::catalogue::action(ACTION_SYSTEM_INGRESS_GROUPS_WRITE).unwrap();
@@ -436,16 +531,20 @@ fn s58w_the_write_row_is_as_ruled() {
         .filter(|r| r.allows(ACTION_SYSTEM_INGRESS_GROUPS_WRITE))
         .map(|r| r.name)
         .collect();
-    assert_eq!(holders, ["system.infrastructure-admin"]);
+    assert_eq!(
+        holders,
+        ["system.infrastructure-admin", "system.super-admin"]
+    );
 }
 
 /// (S4.2-C; nv-stx7's SEAM-14 owner ruling of 18 November 2026, items 1 and 4) `mgmt:system.role_bindings.create`.
-/// ALLOW: an Active System-scope `system.super-admin` binding (the later grants' grounds). DENY on the same fixture: the
-/// system-home root with no binding (its implicit `system.infrastructure-admin` does not hold it: the root's first grant
-/// is a separate gate, never this decision), a `system.infrastructure-admin` binding, a tenant-home principal holding
-/// the super-admin binding (flagged root too), and a Revoked super-admin binding.
+/// ALLOW: an Active System-scope `system.super-admin` binding (the later grants' grounds); (S4.2-D) the system-home
+/// root, with no binding or with a `system.infrastructure-admin` one, as its closed implicit set's one member (the
+/// single-use first grant; CP-019 opens it only while the marker is absent). DENY on the same fixture: a
+/// `system.infrastructure-admin` binding of a principal that is not the root, a tenant-home principal holding the
+/// super-admin binding (flagged root too), and a Revoked super-admin binding.
 #[test]
-fn s42c_only_a_super_admin_binding_holds_the_system_grant_and_the_root_does_not() {
+fn s42c_only_a_super_admin_binding_or_the_roots_first_grant_holds_the_system_grant() {
     let grant: ActionId = crate::catalogue::ACTION_SYSTEM_ROLE_BINDINGS_CREATE
         .parse()
         .unwrap();
@@ -457,9 +556,18 @@ fn s42c_only_a_super_admin_binding_holds_the_system_grant_and_the_root_does_not(
         ask(SYS, false, &grant, &[sup(ResourceScope::System)]),
         by_binding()
     );
-    assert_eq!(ask(SYS, true, &grant, &[]), DENIED);
+    // (S4.2-D) the root with no binding holds it as its single-use first grant (its closed implicit set)
+    assert_eq!(
+        ask(SYS, true, &grant, &[]),
+        Permission::Allow(Grounds::ImplicitSystemRoot)
+    );
+    assert_eq!(ask(SYS, false, &grant, &[]), DENIED);
     assert_eq!(
         ask(SYS, true, &grant, &[held(ResourceScope::System)]),
+        Permission::Allow(Grounds::ImplicitSystemRoot)
+    );
+    assert_eq!(
+        ask(SYS, false, &grant, &[held(ResourceScope::System)]),
         DENIED
     );
     let tenant = PrincipalHome::Tenant(nv_stx_types::id::TenantId::from_bytes([7; 16]).unwrap());
@@ -474,4 +582,287 @@ fn s42c_only_a_super_admin_binding_holds_the_system_grant_and_the_root_does_not(
         ..sup(ResourceScope::System)
     };
     assert_eq!(ask(SYS, false, &grant, &[revoked]), DENIED);
+}
+
+fn system_binding(role: [u8; 16]) -> HeldBinding {
+    HeldBinding {
+        role: RoleId::from_bytes(role).unwrap(),
+        ..held(ResourceScope::System)
+    }
+}
+
+/// (S4.19 T1 slice 5; SEAM-14 §3.22, nv-stx7's yes of 18 November 2026, conditions 1-6) `mgmt:tenants.get` and
+/// `mgmt:tenants.list` on the System target. ALLOW: an Active System-scope `system.super-admin` binding and an Active
+/// System-scope `system.read-only` binding, each inside a time window. DENY on the same fixture (the system deny,
+/// `NotPermitted`): no binding (the system-home root included: its implicit `system.infrastructure-admin` holds no
+/// tenant read), a Revoked binding, an expired one (`not_after_ns` and a `NotAfter` condition), a not-yet-active one
+/// (`NotBefore`), another principal's, one at Tenant scope, and the other System role
+/// (`system.infrastructure-admin`); a tenant-home principal holding the binding (flagged root too: the tenant root) is
+/// `SystemOnly`. (S4.19 T1 slice 6, conditions 5 and 8) The same, case for case, for the namespace reads
+/// `mgmt:tenants.namespaces.list` and `mgmt:namespaces.get`.
+#[test]
+fn s419_t1e_only_super_admin_and_read_only_bindings_hold_the_tenant_reads() {
+    use crate::catalogue::{
+        ACTION_NAMESPACES_GET, ACTION_TENANT_NAMESPACES_LIST, ACTION_TENANTS_GET,
+        ACTION_TENANTS_LIST, ROLE_SYSTEM_READ_ONLY, ROLE_SYSTEM_SUPER_ADMIN,
+    };
+    let now_ms = NOW / 1_000_000;
+    for id in [
+        ACTION_TENANTS_GET,
+        ACTION_TENANTS_LIST,
+        ACTION_TENANT_NAMESPACES_LIST,
+        ACTION_NAMESPACES_GET,
+    ] {
+        let a: ActionId = id.parse().unwrap();
+        for role in [ROLE_SYSTEM_SUPER_ADMIN, ROLE_SYSTEM_READ_ONLY] {
+            let b = system_binding(role);
+            assert_eq!(
+                ask(SYS, false, &a, std::slice::from_ref(&b)),
+                by_binding(),
+                "{id}"
+            );
+            let windowed = HeldBinding {
+                conditions: vec![
+                    Condition::NotBefore(now_ms - 1),
+                    Condition::NotAfter(now_ms + 1),
+                ],
+                not_after_ns: Some(NOW + 1),
+                ..b.clone()
+            };
+            assert_eq!(ask(SYS, false, &a, &[windowed]), by_binding(), "{id}");
+            let denied = [
+                HeldBinding {
+                    active: false,
+                    ..b.clone()
+                },
+                HeldBinding {
+                    not_after_ns: Some(NOW),
+                    ..b.clone()
+                },
+                HeldBinding {
+                    conditions: vec![Condition::NotAfter(now_ms)],
+                    ..b.clone()
+                },
+                HeldBinding {
+                    conditions: vec![Condition::NotBefore(now_ms + 1)],
+                    ..b.clone()
+                },
+                HeldBinding {
+                    principal: who(0x51),
+                    ..b.clone()
+                },
+                HeldBinding {
+                    scope: ResourceScope::Tenant(
+                        nv_stx_types::id::TenantId::from_bytes([7; 16]).unwrap(),
+                    ),
+                    ..b.clone()
+                },
+            ];
+            for d in denied {
+                assert_eq!(
+                    ask(SYS, false, &a, std::slice::from_ref(&d)),
+                    DENIED,
+                    "{id}: {d:?}"
+                );
+            }
+            let tenant =
+                PrincipalHome::Tenant(nv_stx_types::id::TenantId::from_bytes([7; 16]).unwrap());
+            for root in [false, true] {
+                assert_eq!(
+                    ask(tenant, root, &a, std::slice::from_ref(&b)),
+                    Permission::Deny(Denied::SystemOnly),
+                    "{id}"
+                );
+            }
+        }
+        for root in [false, true] {
+            assert_eq!(ask(SYS, root, &a, &[]), DENIED, "{id}: root {root}");
+        }
+        assert_eq!(
+            ask(SYS, true, &a, &[held(ResourceScope::System)]),
+            DENIED,
+            "{id}: system.infrastructure-admin"
+        );
+    }
+}
+
+/// (S4.19 T1 slice 5) The closed sets. DENY: a custom role (a CSPRNG-shaped RoleId naming no built-in role, whatever it
+/// was meant to be a preset of) grants no tenant read, and the namespace role bound at System grants nothing; a
+/// super-admin binding reaches no Tenant-scope action outside `SYSTEM_TENANT_READ_ACTIONS` (the tenant user and bucket
+/// reads are `UnknownAction` on the System target). `system.read-only` holds reads only: every action it
+/// holds is a `.get` / `.list`, and its binding is refused every catalogue action that is not one of its reads.
+/// (S4.19 T1 slice 6, condition 5: a deliberate change of the closed set, not a weakening) The set is exactly the tenant
+/// reads and the namespace reads `mgmt:tenants.namespaces.list` / `mgmt:namespaces.get`, which a custom role cannot
+/// grant either.
+#[test]
+fn s419_t1e_a_custom_role_cannot_widen_and_read_only_holds_no_write() {
+    use crate::catalogue::{
+        ACTION_NAMESPACES_GET, ACTION_TENANT_NAMESPACES_LIST, ACTION_TENANT_USERS_GET,
+        ACTION_TENANTS_GET, ACTION_TENANTS_LIST, ROLE_SYSTEM_READ_ONLY, ROLE_SYSTEM_SUPER_ADMIN,
+        SYSTEM_TENANT_READ_ACTIONS,
+    };
+    let custom = [
+        0x8E, 0x21, 0x4F, 0x07, 0xA9, 0x33, 0x5D, 0xC2, 0x10, 0x9B, 0x66, 0x4E, 0xD1, 0x72, 0x01,
+        0x05,
+    ];
+    assert!(crate::catalogue::builtin_role(&RoleId::from_bytes(custom).unwrap()).is_none());
+    for id in [
+        ACTION_TENANTS_GET,
+        ACTION_TENANTS_LIST,
+        ACTION_TENANT_NAMESPACES_LIST,
+        ACTION_NAMESPACES_GET,
+    ] {
+        let a: ActionId = id.parse().unwrap();
+        assert_eq!(
+            ask(SYS, false, &a, &[system_binding(custom)]),
+            DENIED,
+            "{id}"
+        );
+        assert_eq!(
+            ask(SYS, false, &a, &[system_binding(ROLE_NAMESPACE_ADMIN)]),
+            DENIED,
+            "{id}"
+        );
+    }
+    assert_eq!(
+        SYSTEM_TENANT_READ_ACTIONS,
+        [
+            ACTION_TENANTS_GET,
+            ACTION_TENANTS_LIST,
+            ACTION_TENANT_NAMESPACES_LIST,
+            ACTION_NAMESPACES_GET
+        ]
+    );
+    for id in [
+        ACTION_TENANT_USERS_GET,
+        crate::catalogue::ACTION_TENANT_USERS_LIST,
+        crate::catalogue::ACTION_NAMESPACE_BUCKETS_GET,
+        crate::catalogue::ACTION_NAMESPACE_BUCKETS_LIST,
+    ] {
+        let a: ActionId = id.parse().unwrap();
+        assert_eq!(
+            ask(SYS, false, &a, &[system_binding(ROLE_SYSTEM_SUPER_ADMIN)]),
+            Permission::Deny(Denied::UnknownAction),
+            "{id}"
+        );
+    }
+    let ro = crate::catalogue::builtin_role(&RoleId::from_bytes(ROLE_SYSTEM_READ_ONLY).unwrap())
+        .unwrap();
+    assert_eq!(ro.name, "system.read-only");
+    assert_eq!(ro.scope_kind, ScopeKind::System);
+    assert!(ro.system_only);
+    assert_eq!(
+        ro.actions,
+        [
+            ACTION_TENANTS_GET,
+            ACTION_TENANTS_LIST,
+            ACTION_TENANT_NAMESPACES_LIST,
+            ACTION_NAMESPACES_GET
+        ]
+    );
+    assert!(
+        ro.actions
+            .iter()
+            .all(|a| a.ends_with(".get") || a.ends_with(".list")),
+        "reads only"
+    );
+    assert!(ROLE_SYSTEM_READ_ONLY[..14].iter().all(|b| *b == 0));
+    assert_eq!(ROLE_SYSTEM_READ_ONLY[14..], [0x01, 0x05]);
+    for row in ACTIONS {
+        if ro.actions.contains(&row.id) {
+            continue;
+        }
+        let a: ActionId = row.id.parse().unwrap();
+        assert!(
+            matches!(
+                ask(SYS, false, &a, &[system_binding(ROLE_SYSTEM_READ_ONLY)]),
+                Permission::Deny(_)
+            ),
+            "{}: read-only holds nothing else",
+            row.id
+        );
+    }
+}
+
+/// (SEAM-06 §3.15.5; nv-stx7's SEAM-14 owner ruling of 20 November 2026) The time policy's two actions. The change:
+/// ALLOW an Active System-scope `system.super-admin` binding, named by its binding (the grounds storage seals). DENY on
+/// the same fixture: a `system.infrastructure-admin` binding (time policy is trust, not infrastructure), a read-only
+/// role bound at System (`system.read-only`'s ID, no built-in on main: no grant), a namespace role at System, a
+/// tenant-home principal holding the super-admin binding (flagged root too), a Revoked super-admin binding, and no
+/// binding. The read: held by the infra-admin and the super-admin bindings alike, and by the root implicitly.
+#[test]
+fn ttp_only_a_super_admin_binding_changes_the_time_policy_and_both_admins_read_it() {
+    use crate::catalogue::{
+        ACTION_SYSTEM_TIME_POLICY_READ, ACTION_SYSTEM_TIME_POLICY_UPDATE, ROLE_SYSTEM_SUPER_ADMIN,
+    };
+    let update: ActionId = ACTION_SYSTEM_TIME_POLICY_UPDATE.parse().unwrap();
+    let tp_read: ActionId = ACTION_SYSTEM_TIME_POLICY_READ.parse().unwrap();
+    let bound = |role: [u8; 16]| HeldBinding {
+        role: RoleId::from_bytes(role).unwrap(),
+        ..held(ResourceScope::System)
+    };
+    let sup = [bound(ROLE_SYSTEM_SUPER_ADMIN)];
+    assert_eq!(ask(SYS, false, &update, &sup), by_binding());
+    const READ_ONLY: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x04];
+    for role in [
+        ROLE_SYSTEM_INFRASTRUCTURE_ADMIN,
+        READ_ONLY,
+        ROLE_NAMESPACE_ADMIN,
+    ] {
+        assert_eq!(
+            ask(SYS, false, &update, &[bound(role)]),
+            DENIED,
+            "{role:02x?}"
+        );
+    }
+    let tenant = PrincipalHome::Tenant(TenantId::from_bytes([0x61; 16]).unwrap());
+    for root in [false, true] {
+        assert_eq!(
+            ask(tenant, root, &update, &sup),
+            Permission::Deny(Denied::SystemOnly)
+        );
+    }
+    let revoked = HeldBinding {
+        active: false,
+        ..bound(ROLE_SYSTEM_SUPER_ADMIN)
+    };
+    assert_eq!(ask(SYS, false, &update, &[revoked]), DENIED);
+    assert_eq!(ask(SYS, false, &update, &[]), DENIED);
+    // the root's implicit set is closed (SYSTEM_ROOT_IMPLICIT_ACTIONS, the first grant only): neither the change
+    assert_eq!(ask(SYS, true, &update, &[]), DENIED);
+    // the read: by binding only
+    for role in [ROLE_SYSTEM_INFRASTRUCTURE_ADMIN, ROLE_SYSTEM_SUPER_ADMIN] {
+        assert_eq!(ask(SYS, false, &tp_read, &[bound(role)]), by_binding());
+    }
+    // nor the read without a binding (nv-stx7's SEAM-14 ruling of 18 November 2026)
+    assert_eq!(ask(SYS, true, &tp_read, &[]), DENIED);
+    assert_eq!(
+        ask(SYS, false, &tp_read, &[bound(ROLE_NAMESPACE_ADMIN)]),
+        DENIED
+    );
+    // the holder lists, exactly
+    let holders = |a: &str| -> Vec<&str> {
+        BUILTIN_ROLES
+            .iter()
+            .filter(|r| r.allows(a))
+            .map(|r| r.name)
+            .collect()
+    };
+    assert_eq!(
+        holders(ACTION_SYSTEM_TIME_POLICY_UPDATE),
+        ["system.super-admin"]
+    );
+    assert_eq!(
+        holders(ACTION_SYSTEM_TIME_POLICY_READ),
+        ["system.infrastructure-admin", "system.super-admin"]
+    );
+    for a in [
+        ACTION_SYSTEM_TIME_POLICY_READ,
+        ACTION_SYSTEM_TIME_POLICY_UPDATE,
+    ] {
+        let row = crate::catalogue::action(a).unwrap();
+        assert_eq!(row.scope_kind, ScopeKind::System);
+        assert!(row.system_only && !row.requires_reason && !row.data_access);
+        assert_eq!(row.min_assurance, 1);
+    }
 }

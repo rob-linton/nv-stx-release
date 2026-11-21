@@ -238,8 +238,9 @@ fn s118_cluster_session_read_refuses_a_namespace_key() {
     scope_violation(g.get::<ObjectHead>(&head), "a namespace ObjectHead");
 }
 
-/// DENY: a scope without the purpose (ObjectIo, ClusterBootstrap) builds none of the three keys, and the bootstrap
-/// scope's gate, handed the read scope's exact keys, admits none of the three families. PRESERVE: the read scope builds
+/// DENY: a scope without the purpose (ObjectIo, ClusterBootstrap) builds none of the three keys (S4.2-D: for the
+/// bootstrap scope, a tenant-home `0x04`; its system-root step builds the system-home one), and the bootstrap scope's
+/// gate, handed the read scope's exact keys, admits none of the three. PRESERVE: the read scope builds
 /// them (the allow test above).
 #[test]
 fn s118_a_scope_without_the_purpose_reaches_no_session_row() {
@@ -275,12 +276,19 @@ fn s118_a_scope_without_the_purpose_reaches_no_session_row() {
             session_id: CredentialId::from_bytes([0x28; 16]).unwrap(),
         };
         scope_violation(k.encode(other).map(|_| ()), what);
+        // (S4.2-D) the bootstrap scope with no latched tenant builds a system-home 0x04 (the system-root step's,
+        // `tests_system_root.rs`), never a tenant-home one; ObjectIo builds neither
         let k = PrincipalKey {
-            home: None,
+            home: Some(tenant()),
             principal: PrincipalId::from_bytes([0x04; 16]).unwrap(),
         };
         scope_violation(k.encode(other).map(|_| ()), what);
     }
+    let k = PrincipalKey {
+        home: None,
+        principal: PrincipalId::from_bytes([0x04; 16]).unwrap(),
+    };
+    scope_violation(k.encode(&object_io).map(|_| ()), "ObjectIo");
     let s = read_scope();
     let g = ScopeGate::new(&boot).unwrap();
     scope_violation(
@@ -292,8 +300,8 @@ fn s118_a_scope_without_the_purpose_reaches_no_session_row() {
         "0x28 under ClusterBootstrap",
     );
     scope_violation(
-        g.get::<PrincipalRecord>(&principal_key(&s, None)),
-        "0x04 under ClusterBootstrap",
+        g.get::<PrincipalRecord>(&principal_key(&s, Some(tenant()))),
+        "a tenant 0x04 under ClusterBootstrap",
     );
 }
 
@@ -326,7 +334,11 @@ fn s118_every_other_purpose_is_refused_for_the_three_key_types() {
             };
             // (S4.19 PR-A, /usage owners[]) a namespace target's LimitsAdmin scope builds a principal's key homed in
             // its own tenant (one exact key; the system home stays refused, and its gate test pins the rest)
-            if p == ScopePurpose::LimitsAdmin && home.is_some() {
+            // (S4.19 T1 slice 3, nv-stx5's yes, purpose 42, C3) the tenant inventory read names a principal homed in its
+            // own tenant by design (tests_inventory.rs pins it); its system-home key stays refused here
+            if (p == ScopePurpose::LimitsAdmin && home.is_some())
+                || (p == ScopePurpose::TenantInventoryRead && home == Some(tenant()))
+            {
                 k.encode(&s).unwrap();
                 continue;
             }

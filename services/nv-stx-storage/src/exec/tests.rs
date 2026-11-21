@@ -2832,6 +2832,7 @@ fn part_with(n: u8, token: &str, declared_len: Option<u64>, grant: u64) -> proto
             declared_len,
             generation: raw(GEN).to_vec(),
             checksum_alg: 0,
+            lock_token: Vec::new(),
         }),
     )
 }
@@ -2849,6 +2850,7 @@ fn upload_with(n: u8, token: &str, op: u32, grant: u64) -> proto::Envelope {
             op,
             generation: raw(GEN).to_vec(),
             checksum_alg: 0,
+            lock_token: Vec::new(),
         }),
     )
 }
@@ -2911,6 +2913,7 @@ fn deny_pilot_multipart_token_presented_for_another_operation() {
             op,
             generation: raw(GEN).to_vec(),
             checksum_alg: 0,
+            lock_token: Vec::new(),
         })
     };
     let part = px::target_identity::Kind::Part(px::PartTarget {
@@ -2921,6 +2924,7 @@ fn deny_pilot_multipart_token_presented_for_another_operation() {
         declared_len: Some(3),
         generation: raw(GEN).to_vec(),
         checksum_alg: 0,
+        lock_token: Vec::new(),
     });
     let cases = [
         (
@@ -3067,6 +3071,7 @@ fn complete_target() -> px::target_identity::Kind {
         continued: false,
         expected_head: None,
         if_none_match_any: false,
+        lock_token: Vec::new(),
     })
 }
 
@@ -3170,6 +3175,7 @@ fn deny_pilot_complete_with_a_token_or_claim_of_another_operation_or_kind() {
         declared_len: Some(3),
         generation: raw(GEN).to_vec(),
         checksum_alg: 0,
+        lock_token: Vec::new(),
     });
     let cases = [
         (
@@ -3767,6 +3773,7 @@ mod bed_view {
             context: bucket_ctx(BUCKET).to_cbe_vec(),
             provider_attachment: Vec::new(),
             folders_ever: false,
+            require_whole_sha256: false,
         }
     }
 
@@ -3801,6 +3808,7 @@ mod bed_view {
         let record = BucketRecord {
             provider_attachment: field64,
             folders_ever: false,
+            require_whole_sha256: false,
             ..bucket_record(BucketState::Active)
         };
         m.insert(key.clone(), encode_owned(&ns(A), &key, &record).unwrap());
@@ -4040,6 +4048,7 @@ mod bed_view {
             context: bucket_ctx(BUCKET).to_cbe_vec(),
             provider_attachment: Vec::new(),
             folders_ever: false,
+            require_whole_sha256: false,
         };
         let b_value = encode_owned(&ns(B), &key_of(B), &record).unwrap();
         m.insert(key_of(A), b_value);
@@ -4735,9 +4744,14 @@ mod put_admit_gate {
         };
         let book = ReceiptBook::with_clock(node, PKG, 3, None, || 1_000).unwrap();
         let g = gate(Some(Arc::new(book)));
-        let (md, decided) =
-            crate::exec::pre_publish::run_released(&g, &ctx, &c, Some((generation, [0x9A; 32])))
-                .unwrap();
+        let (md, decided) = crate::exec::pre_publish::run_released(
+            &g,
+            &ctx,
+            &c,
+            Some((generation, [0x9A; 32])),
+            &[],
+        )
+        .unwrap();
         assert_eq!(md, none);
         let r = decided.expect("a released gated answer carries its decision");
         assert_eq!(r.state, ReleaseState::Released);
@@ -4751,7 +4765,13 @@ mod put_admit_gate {
         // no receipt book: no decision, the ungated row
         let g = gate(None);
         assert_eq!(
-            crate::exec::pre_publish::run_released(&g, &ctx, &c, Some((generation, [0x9A; 32]))),
+            crate::exec::pre_publish::run_released(
+                &g,
+                &ctx,
+                &c,
+                Some((generation, [0x9A; 32])),
+                &[]
+            ),
             Ok((none.clone(), None))
         );
     }
@@ -4972,8 +4992,40 @@ mod put_admit_gate {
         assert_eq!(
             crate::exec::serve::complete_gated_with(&g, &req, |_, gate| gate(&candidate))
                 .map_err(|e| e.code()),
-            Ok((none, None))
+            Ok((none.clone(), None))
         );
+        // S3.7 task 4b: ALLOW: the released Complete hands nothing to the audit sink; DENY: a vetoing gate's refusal is
+        // handed over once as object.pre-publish with the request's bucket and RequestId, and the refusal is unchanged
+        let rec = crate::exec::hook_denied::Recorded::default();
+        let audited = |g: &crate::exec::pre_publish::PrePublishGate| {
+            crate::exec::serve::complete_gated_audited(Some(&rec), g, &req, |_, gate| {
+                gate(&candidate)
+            })
+            .map(|_| ())
+            .map_err(|e| e.code())
+        };
+        assert_eq!(audited(&gate(None)), Ok(()));
+        assert!(
+            rec.0.lock().unwrap().is_empty(),
+            "nothing for a released Complete"
+        );
+        let veto = crate::exec::pre_publish::PrePublishGate {
+            gate: Arc::new(PrePublishes(Ok(PrePublishOutcome::Deny {
+                reason: nv_stx_extension_api::hooks::BoundedReason::new("no"),
+            }))),
+            package: PKG,
+            optional: false,
+            receipts: None,
+        };
+        assert_eq!(audited(&veto), Err(nv_stx_errors::ext::EXT_HOOK_DENIED));
+        let got = rec.0.lock().unwrap().clone();
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            (got[0].hook, got[0].code),
+            ("object.pre-publish", "EXT_HOOK_DENIED")
+        );
+        assert_eq!(got[0].bucket, *ctx.bucket().unwrap().bucket.as_bytes());
+        assert_eq!(got[0].request_id, *ctx.request_id().as_bytes());
     }
 
     pub(super) fn put_ctx() -> Arc<RequestContext> {
@@ -5310,6 +5362,8 @@ mod put_admit_gate {
                         deadline_ms: 2_000,
                     }],
                     order: u32::from(*id),
+                    output: None,
+                    created_by: None,
                     settings: Some(settings.to_vec()),
                 };
                 let mut body = Vec::new();
@@ -5441,6 +5495,63 @@ mod put_admit_gate {
             assert!(launches.lock().unwrap().is_empty());
         }
 
+        /// S3.3 task 6 (XO MAJOR on #2912 review M1): a dev-gate bucket whose binding was disabled and enabled once
+        /// (its head row now at generation 2, above `[dev_gate] binding_generation` 1) is still served when the
+        /// dispatch pins the head row's generation (ALLOW), and a pin below the head is refused `StaleGeneration`
+        /// before any launch (DENY); admission row c2 admits the higher pin and refuses one below the configured
+        /// generation (`a_stale_binding_pin_is_refused_while_gates_are_bound`).
+        #[test]
+        fn s33_a_dev_gate_bucket_after_a_binding_cycle_is_served_at_its_head_generation() {
+            use crate::exec::put_admit::admit_pinned;
+            let mem = bound(&[1], b"{}");
+            let scope = MetadataScope::from_verified(&put_ctx(), ScopePurpose::ObjectIo).unwrap();
+            let mut head = Vec::new();
+            BindingSetHead {
+                binding_set_generation: 2,
+            }
+            .encode_body(&mut head)
+            .unwrap();
+            mem.rows.lock().unwrap().insert(
+                PluginBindingKey::head(tid(BUCKET)).encode(&scope).unwrap(),
+                (1, head),
+            );
+            let (g, launches) = gate();
+            assert_eq!(
+                block_on(admit_pinned(
+                    &g,
+                    Some(D),
+                    false,
+                    None,
+                    &mem,
+                    &put_ctx(),
+                    Some(2),
+                    &target(true)
+                )),
+                Ok(()),
+                "ALLOW: the pin is the head row's generation"
+            );
+            assert_eq!(launches.lock().unwrap().len(), 1);
+            let (g, launches) = gate();
+            assert_eq!(
+                block_on(admit_pinned(
+                    &g,
+                    Some(D),
+                    false,
+                    None,
+                    &mem,
+                    &put_ctx(),
+                    Some(1),
+                    &target(true)
+                )),
+                Err((
+                    RpcStatus::StaleGeneration,
+                    nv_stx_errors::dm::DM_STALE_GENERATION
+                )),
+                "DENY: a pin below the head row"
+            );
+            assert!(launches.lock().unwrap().is_empty(), "nothing launched");
+        }
+
         /// S2.7 (EX-D1-12, `put.admit` part; WP-D1-08 task 2 slice C2): the real `plugins/pdk-probe` worker, started
         /// by storage's supervised gate for the bucket's own stored binding, decides each PutObject by THAT binding's
         /// settings, which reach it through the product path (`admit` -> `put_admit_plan` -> `metadata_gate_bound` ->
@@ -5472,6 +5583,7 @@ mod put_admit_gate {
                 webhooks: None,
                 pre_publish: false,
                 get_admit: false,
+                put_inspect: false,
             })
             .unwrap();
             let with = |md: &[(&[u8], &[u8])]| px::PutTarget {
@@ -5568,6 +5680,7 @@ mod put_admit_gate {
                     Some((None, &mem)),
                     |f| block_on(f),
                     &put_ctx_for(key),
+                    1,
                     &t,
                     || arms.set(arms.get() + 1),
                 )
@@ -5640,6 +5753,7 @@ mod put_admit_gate {
                 context: bucket_ctx(BUCKET).to_cbe_vec(),
                 provider_attachment: Vec::new(),
                 folders_ever: false,
+                require_whole_sha256: false,
             };
             let mut body = Vec::new();
             record.encode_body(&mut body).unwrap();
@@ -5766,6 +5880,7 @@ mod put_admit_gate {
                     Some((Some(&list()), mem)),
                     |f| block_on(f),
                     &ctx,
+                    1,
                     &target(true),
                     || read.set(read.get() + 1),
                 );
@@ -5784,6 +5899,68 @@ mod put_admit_gate {
             let ok = fixed(Ok(GateOutcome::Continue));
             assert_eq!(then_put(&ok, &stored("gated-bucket")), (Ok(()), 1));
             assert_eq!(calls(&ok), 1);
+        }
+
+        /// S3.7 task 4b (nv-stx3's SEAM-18 ruling of 18 November 2026, `ext.hook.denied` via S1): DENY: a PUT the
+        /// listed gate refuses hands exactly one refusal to the audit sink, naming the request's tenant, namespace,
+        /// bucket and RequestId, the hook and the code (no key, no metadata), and returns the same refusal. ALLOW: an
+        /// admitted PUT hands nothing over. An unavailable spool (an S1 writer with no spool) or no writer at all never
+        /// turns the refusal into an admit.
+        #[test]
+        fn s37_4b_a_refused_put_hands_one_hook_denial_over_and_an_admitted_put_none() {
+            use crate::exec::hook_denied::{DenialSink, Recorded};
+            let ctx = put_ctx();
+            let run = |sink: Option<&dyn DenialSink>, g: &Fixed, mem: &Mem| {
+                let read = std::cell::Cell::new(0);
+                let r = crate::exec::put_admit::then_put_audited(
+                    sink,
+                    g,
+                    None,
+                    false,
+                    Some((Some(&list()), mem)),
+                    |f| block_on(f),
+                    &ctx,
+                    1,
+                    &target(true),
+                    || read.set(read.get() + 1),
+                );
+                (r, read.get())
+            };
+            let denied = Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_HOOK_DENIED));
+            let rec = Recorded::default();
+            assert_eq!(
+                run(Some(&rec), &deny(), &stored("gated-bucket")),
+                (denied, 0)
+            );
+            let got = rec.0.lock().unwrap().clone();
+            assert_eq!(got.len(), 1, "one refusal, one hand-over");
+            let d = got[0];
+            assert_eq!((d.hook, d.code), ("put.admit", "EXT_HOOK_DENIED"));
+            assert_eq!(d.bucket, *ctx.bucket().unwrap().bucket.as_bytes());
+            assert_eq!(d.tenant, *ctx.scope().tenant.as_bytes());
+            assert_eq!(d.namespace, *ctx.scope().namespace.as_bytes());
+            assert_eq!(d.request_id, *ctx.request_id().as_bytes());
+            // ALLOW: an admitted PUT runs its arm and hands nothing over
+            let ok = fixed(Ok(GateOutcome::Continue));
+            assert_eq!(run(Some(&rec), &ok, &stored("gated-bucket")), (Ok(()), 1));
+            assert_eq!(
+                rec.0.lock().unwrap().len(),
+                1,
+                "nothing for an admitted PUT"
+            );
+            // fail closed: an S1 writer whose spool is unavailable, and no writer, leave the refusal as it was
+            let s1 = nv_stx_kernel::resources::audit::writer::S1Audit::start(
+                None,
+                [0x4e; 16],
+                crate::exec::entropy::OsEntropy::new(),
+                || 1,
+            )
+            .unwrap();
+            assert_eq!(
+                run(Some(&s1), &deny(), &stored("gated-bucket")),
+                (denied, 0)
+            );
+            assert_eq!(run(None, &deny(), &stored("gated-bucket")), (denied, 0));
         }
 
         /// The release a binding pins when this process's gate serves it, and another one.
@@ -5834,6 +6011,8 @@ mod put_admit_gate {
                         deadline_ms: 2_000,
                     }],
                     order: 1,
+                    output: None,
+                    created_by: None,
                     settings: None,
                 };
                 store(&mem, &b.self_key().unwrap().unwrap(), &b);
@@ -5883,6 +6062,7 @@ mod put_admit_gate {
                 Some((Some(&l), &other)),
                 |f| block_on(f),
                 &ctx,
+                1,
                 &target(true),
                 || read.set(read.get() + 1),
             );
@@ -5988,6 +6168,7 @@ mod put_admit_gate {
             webhooks: None,
             pre_publish: false,
             get_admit: false,
+            put_inspect: false,
         })
         .unwrap();
         assert_eq!(
@@ -6058,6 +6239,7 @@ mod put_admit_gate {
             webhooks: None,
             pre_publish: false,
             get_admit: false,
+            put_inspect: false,
         };
         let with = |md: &[(&[u8], &[u8])]| px::PutTarget {
             user_metadata: md
@@ -6167,6 +6349,7 @@ mod put_admit_gate {
             webhooks: None,
             pre_publish: false,
             get_admit: false,
+            put_inspect: false,
         })
         .unwrap();
         let with = |md: &[(&str, &str)]| px::PutTarget {
@@ -6253,6 +6436,7 @@ mod put_admit_gate {
                 no_records,
                 |f| block_on(f),
                 &ctx,
+                1,
                 &target(false),
                 || read.set(read.get() + 1),
             );
@@ -6268,6 +6452,7 @@ mod put_admit_gate {
             no_records,
             |f| block_on(f),
             &ctx,
+            1,
             &target(true),
             || read.set(read.get() + 1),
         );
@@ -6592,6 +6777,271 @@ mod put_lock {
             None
         );
     }
+}
+
+// =====================================================================================================================
+// S5.12 step 2b: the holder's multipart Create, UploadPart and Complete under its lock (SEAM-06 §3.9; SEAM-08 co-owner
+// ruling, 20 November 2026: UploadTarget.lock_token 7, PartTarget 8, CompleteTarget 10), fingerprint first, as the PUT
+// (`put_lock`). The tokens are the oracle's (`d91_dispatch_admission_ref.py`): A's Create, UploadPart and Complete
+// tokens whose io names `lock_token_fp(put-lock-token)`, and the same operations' tokens with no io
+// =====================================================================================================================
+
+mod multipart_lock {
+    use super::*;
+
+    /// A multipart step.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Step {
+        Create,
+        Part,
+        Complete,
+    }
+
+    const STEPS: [Step; 3] = [Step::Create, Step::Part, Step::Complete];
+
+    impl Step {
+        /// The oracle's token for this step whose io names the holder's fingerprint.
+        fn io_fp(self) -> &'static str {
+            match self {
+                Step::Create => "token-create-stage-a-io-fp",
+                Step::Part => "token-part-stage-a-io-fp",
+                Step::Complete => "token-complete-publish-a-io-fp",
+            }
+        }
+
+        /// The oracle's token for this step with no io.
+        fn plain(self) -> &'static str {
+            match self {
+                Step::Create => "token-create-stage-a",
+                Step::Part => "token-part-stage-a",
+                Step::Complete => "token-complete-publish-a",
+            }
+        }
+    }
+
+    /// The step in namespace A presenting the oracle's `token`, with `lock_token` in its target's `lock_token`.
+    fn locked(fx: &mut Fx, step: Step, token: &str, lock_token: Vec<u8>) -> proto::Envelope {
+        let g = reserve_write(fx, A, 1);
+        let mut env = match step {
+            Step::Create => upload_with(A, token, px::UPLOAD_OP_CREATE, g),
+            Step::Part => part_with(A, token, Some(3), g),
+            Step::Complete => complete_with(A, token, g),
+        };
+        let Some(Body::Dispatch(d)) = env.body.as_mut() else {
+            unreachable!("the step builders build a Dispatch")
+        };
+        match d.target.as_mut().and_then(|t| t.kind.as_mut()) {
+            Some(px::target_identity::Kind::Upload(t)) => t.lock_token = lock_token,
+            Some(px::target_identity::Kind::Part(t)) => t.lock_token = lock_token,
+            Some(px::target_identity::Kind::Complete(t)) => t.lock_token = lock_token,
+            _ => unreachable!("a multipart target"),
+        }
+        env
+    }
+
+    /// Admits the step on a fresh session; returns the result, the debug events, and whether the request's write
+    /// grant was still unspent afterwards.
+    fn try_admit(
+        step: Step,
+        token: &str,
+        lock_token: Vec<u8>,
+    ) -> (Result<Admission, Refused>, String, bool) {
+        let mut fx = Fx::std();
+        let env = locked(&mut fx, step, token, lock_token);
+        let at = fx.at(1);
+        let (r, events) = captured(|| fx.admit(&env, at));
+        let grant = match env.body.as_ref() {
+            Some(Body::Dispatch(d)) => match d.credit.as_ref().and_then(|c| c.kind.as_ref()) {
+                Some(px::credit_ref::Kind::GrantId(g)) => *g,
+                _ => unreachable!("the step spends a grant"),
+            },
+            _ => unreachable!("the step builders build a Dispatch"),
+        };
+        let what = GrantFor {
+            scope: ns(A),
+            class: CreditClass::Write,
+            request_id: raw(REQUEST),
+            route_attempt: 1,
+        };
+        let unspent = r.is_err()
+            && fx.s.dedupe_len() == 0
+            && fx
+                .credits
+                .redeem(fx.s.session.unwrap(), grant, what, at)
+                .is_ok();
+        (r, events, unspent)
+    }
+
+    #[track_caller]
+    fn deny_lock(r: Result<Admission, Refused>) -> Refused {
+        deny(
+            r,
+            AdmitCheck::LockToken,
+            RpcStatus::Failed,
+            nv_stx_errors::lk::LK_TOKEN_INVALID,
+        )
+    }
+
+    /// ALLOW: the holder's Create, part and Complete (its token under its own io fingerprint) are each admitted with
+    /// the fingerprint proof and no writer yet (the handler opens the proof, `SessionExec::open_writer`, as a PUT's).
+    /// PRESERVE: each step with no token and a token with no io carries no proof (the token-less step, unchanged).
+    #[test]
+    fn allow_the_holders_create_part_and_complete_and_preserve_token_less_steps() {
+        for step in STEPS {
+            let (r, _, _) = try_admit(step, step.io_fp(), v("put-lock-token"));
+            let a = admitted(r);
+            assert!(a.lock.is_some(), "{step:?}: the proof");
+            assert!(a.writer.is_none(), "{step:?}: opened only by the handler");
+            let (r, _, _) = try_admit(step, step.plain(), Vec::new());
+            let a = admitted(r);
+            assert!(
+                a.lock.is_none() && a.writer.is_none(),
+                "{step:?}: token-less"
+            );
+        }
+    }
+
+    /// DENY, each step, as the PUT (`put_lock`): another principal's token (`put-lock-token-other`) under the holder's
+    /// io fingerprint is `LK_TOKEN_INVALID` (`fp_mismatch`), and a token with no io fingerprint (`missing_fp`) is the
+    /// same bytes; each is refused at b2, before the dedupe and the grant, with nothing opened (no `LockFpMatched`
+    /// exists), and the log names only the case (SEAM-06 INV-LK-40).
+    #[test]
+    fn deny_another_token_or_a_token_without_an_io_fingerprint() {
+        let put_mismatch = super::put_lock_try_admit_mismatch();
+        for step in STEPS {
+            let (r, events, unspent) = try_admit(step, step.io_fp(), v("put-lock-token-other"));
+            let mismatch = wire(&deny_lock(r));
+            assert_eq!(mismatch, put_mismatch, "{step:?}: the PUT's refusal");
+            assert!(unspent, "{step:?}: refused before the dedupe and the grant");
+            assert!(
+                events.contains("case=\"fp_mismatch\""),
+                "{step:?}: {events}"
+            );
+            let other = v("put-lock-token-other");
+            let hex: String = other[..8].iter().map(|b| format!("{b:02x}")).collect();
+            assert!(!events.contains(&hex), "{step:?}: no token bytes: {events}");
+            let (r, events, unspent) = try_admit(step, step.plain(), v("put-lock-token"));
+            assert_eq!(wire(&deny_lock(r)), mismatch, "{step:?}");
+            assert!(unspent, "{step:?}");
+            assert!(events.contains("case=\"missing_fp\""), "{step:?}: {events}");
+        }
+    }
+
+    /// OLD PEER, at admission (the XO's required case): the lb sent the holder's token and its capability's io names
+    /// its fingerprint, but the token was dropped on the way (a storage decoding the targets as they were before
+    /// SEAM-08's fields 7, 8 and 10 skips them: `nv-stx-rpc` `multipart_target_lock_token_both_halves`), so the target
+    /// arrives with none. Each step is refused `LK_TOKEN_INVALID` (`unexpected_fp`), the mismatch's bytes, before the
+    /// dedupe and the grant: never run token-less. (An older storage runs this same `match_put_lock` with an empty
+    /// token for every non-PUT target, so it refuses the same way; object-io's
+    /// `old_peer_storage_dropping_the_holders_token_never_creates_stages_or_completes` is the layer below.)
+    #[test]
+    fn old_peer_a_dropped_lock_token_is_refused_at_admission_never_run_token_less() {
+        let put_mismatch = super::put_lock_try_admit_mismatch();
+        for step in STEPS {
+            let (r, events, unspent) = try_admit(step, step.io_fp(), Vec::new());
+            assert_eq!(wire(&deny_lock(r)), put_mismatch, "{step:?}");
+            assert!(unspent, "{step:?}");
+            assert!(
+                events.contains("case=\"unexpected_fp\""),
+                "{step:?}: {events}"
+            );
+        }
+    }
+
+    /// DENY (the SEAM-08 co-owner's condition 3): a wrong-length token on each step (1, 209 and 211 bytes) is refused
+    /// exactly as a PUT's: the same `ExecError::Length { field: "target.lock_token" }` from the same structural check
+    /// (`nv_stx_rpc::exec::validate_envelope`), so the same PROTOCOL_VIOLATION, before admission. An Abort presenting a
+    /// token is refused there too (`Inconsistent`). PRESERVE: exactly 210 bytes passes the check on every step.
+    #[test]
+    fn deny_a_wrong_length_token_as_the_put_refuses_it() {
+        let put_env = |len: usize| {
+            let mut fx = Fx::std();
+            let g = reserve_write(&mut fx, A, 1);
+            let mut env = put(A, "token-put-stage-a", GEN, Some(3), g);
+            let Some(Body::Dispatch(d)) = env.body.as_mut() else {
+                unreachable!("put() builds a Dispatch")
+            };
+            let Some(px::target_identity::Kind::Put(t)) =
+                d.target.as_mut().and_then(|t| t.kind.as_mut())
+            else {
+                unreachable!("put() targets a PUT")
+            };
+            t.lock_token = vec![0x3C; len];
+            env
+        };
+        for len in [
+            1,
+            nv_stx_rpc::exec::LOCK_TOKEN_LEN - 1,
+            nv_stx_rpc::exec::LOCK_TOKEN_LEN + 1,
+        ] {
+            let put_err = validate_envelope(&put_env(len), negotiated_admit()).unwrap_err();
+            assert_eq!(
+                put_err,
+                nv_stx_rpc::exec::ExecError::Length {
+                    field: "target.lock_token"
+                }
+            );
+            for step in STEPS {
+                let mut fx = Fx::std();
+                let env = locked(&mut fx, step, step.io_fp(), vec![0x3C; len]);
+                let e = validate_envelope(&env, negotiated_admit()).unwrap_err();
+                assert_eq!(e, put_err, "{step:?}, {len} bytes");
+                assert_eq!(e.status(), put_err.status(), "{step:?}");
+                assert_eq!(e.status(), RpcStatus::ProtocolViolation, "{step:?}");
+            }
+        }
+        for step in STEPS {
+            let mut fx = Fx::std();
+            let env = locked(
+                &mut fx,
+                step,
+                step.io_fp(),
+                vec![0x3C; nv_stx_rpc::exec::LOCK_TOKEN_LEN],
+            );
+            assert!(
+                validate_envelope(&env, negotiated_admit()).is_ok(),
+                "PRESERVE {step:?}: 210 bytes"
+            );
+        }
+        let mut fx = Fx::std();
+        let g = reserve_write(&mut fx, A, 1);
+        let mut env = upload_with(A, "token-abort-stage-a", px::UPLOAD_OP_ABORT, g);
+        if let Some(Body::Dispatch(d)) = env.body.as_mut()
+            && let Some(px::target_identity::Kind::Upload(t)) =
+                d.target.as_mut().and_then(|t| t.kind.as_mut())
+        {
+            t.lock_token = v("put-lock-token");
+        }
+        assert_eq!(
+            validate_envelope(&env, negotiated_admit())
+                .map_err(nv_stx_rpc::exec::ExecError::name)
+                .err(),
+            Some("Inconsistent"),
+            "an Abort names no token"
+        );
+    }
+}
+
+/// The PUT's fingerprint-mismatch refusal (`put_lock::deny_a_token_the_io_fingerprint_does_not_name_before_any_open`)
+/// as wire bytes: the refusal every multipart step's lock-token failure must equal (S5.12 step 2b).
+fn put_lock_try_admit_mismatch() -> Vec<u8> {
+    let mut fx = Fx::std();
+    let g = reserve_write(&mut fx, A, 1);
+    let mut env = put(A, "token-put-stage-a-io-fp", GEN, Some(3), g);
+    if let Some(Body::Dispatch(d)) = env.body.as_mut()
+        && let Some(px::target_identity::Kind::Put(t)) =
+            d.target.as_mut().and_then(|t| t.kind.as_mut())
+    {
+        t.lock_token = v("put-lock-token-other");
+    }
+    let at = fx.at(1);
+    let refused = deny(
+        fx.admit(&env, at),
+        AdmitCheck::LockToken,
+        RpcStatus::Failed,
+        nv_stx_errors::lk::LK_TOKEN_INVALID,
+    );
+    wire(&refused)
 }
 
 /// S3.5 slice 3b-ii tripwire (replaces slice 2's, the SEAM-03 owner's condition of 14 Nov 2026). object-io writes

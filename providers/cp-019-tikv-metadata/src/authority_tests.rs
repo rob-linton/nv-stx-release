@@ -565,6 +565,116 @@ fn directory_entry(record: u8) -> RecordDirectoryEntry {
     }
 }
 
+/// B5-18 M1 (SEAM-03 co-owner nv-stx's condition 1, 17 November 2026): the namespace audit sealer's reads check
+/// ownership in the VALUE as well as the key, at this crate's decode site (`decode` → `decode_record` → `decode_value`,
+/// which `outbox_scan` (the T1 rows of `outbox_after`), `last_audit_batch` (0x90) and every point read (the 0x72
+/// cursor) call on each row before it is released). DENY: a row stamped for another namespace of the same tenant, or
+/// for another tenant, placed under the sealer's own key prefix (a T1 OutboxEvent 0x70, a T1 AuditBatch 0x90, the
+/// audit-sealer cursor 0x72) is refused `MD_OWNERSHIP_MISMATCH`, never skipped (a refused row fails the whole read,
+/// since each read returns on the first refusal). ALLOW: the sealer's own rows decode. The scope is the real
+/// `NamespaceAuditSeal` one, paired with `OP_AUDIT_SEAL`.
+#[test]
+fn b518_the_audit_sealers_reads_refuse_a_foreign_stamped_row_under_its_own_prefix() {
+    use nv_stx_metadata::authority::{
+        AuditBatchKey, OP_AUDIT_SEAL, OutboxConsumerKey, OutboxEventKey, ScopePurpose,
+    };
+    use nv_stx_metadata::records::outbox::OutboxConsumer;
+    let sealer = |t: u8, n: u8| {
+        MetadataScope::for_test_paired(
+            ScopePurpose::NamespaceAuditSeal,
+            Some(OP_AUDIT_SEAL),
+            TenantId::from_bytes([t; 16]).unwrap(),
+            NamespaceId::from_bytes([n; 16]).unwrap(),
+            CommitId::from_bytes([0xC5; 16]).unwrap(),
+            Deadline::after(Instant::now(), Duration::from_secs(5)),
+        )
+    };
+    let id = nv_stx_types::id::OutboxEventId::from_bytes([0x0E; 16]).unwrap();
+    let ev_key = |s: &MetadataScope| {
+        OutboxEventKey {
+            partition: 3,
+            commit_order: 7,
+            event: id,
+        }
+        .encode(s)
+        .unwrap()
+    };
+    let batch_key = |s: &MetadataScope| {
+        AuditBatchKey {
+            stream_kind: 1,
+            partition: 3,
+            batch_seq: 1,
+        }
+        .encode(s)
+        .unwrap()
+    };
+    let cursor_key = |s: &MetadataScope| {
+        OutboxConsumerKey {
+            consumer_id: "audit-sealer".into(),
+            partition: 3,
+        }
+        .encode(s)
+        .unwrap()
+    };
+    let event = OutboxEvent {
+        id: id.as_bytes().to_vec(),
+        r#type: nv_stx_metadata::records::outbox::event_type(
+            nv_stx_metadata::outbox::EventClass::AuditRequired,
+        ),
+        time_ns: 1,
+        partition: 3,
+        commit_order: 7,
+        policy_generation: 1,
+        data: vec![0x5A; 40],
+        ..Default::default()
+    };
+    let batch = AuditBatchBody::new(vec![0x0A; 32]).unwrap();
+    let cursor = OutboxConsumer {
+        consumer_id: "audit-sealer".into(),
+        mandatory: true,
+        class_filter: vec!["audit.required".into()],
+        max_evidence_version: 0,
+        acked_order: 6,
+        consumer_fence: 1,
+        updated_ns: 1,
+        bytes_acked: None,
+    };
+    let own = sealer(1, 2);
+    let (ke, kb, kc) = (ev_key(&own), batch_key(&own), cursor_key(&own));
+    // ALLOW: the sealer's own rows decode under its own keys
+    assert_eq!(
+        decode::<OutboxEvent>(&own, &ke, &stored_record(&own, &ke, &event, 0))
+            .unwrap()
+            .record,
+        event
+    );
+    decode::<AuditBatchBody>(&own, &kb, &stored_record(&own, &kb, &batch, 0)).unwrap();
+    decode::<OutboxConsumer>(&own, &kc, &stored_record(&own, &kc, &cursor, 0)).unwrap();
+    // DENY: namespace 3 of the same tenant, and tenant 4's namespace 2 (the same namespace byte): each row as that
+    // owner's writer produced it, placed at the sealer's own key
+    for other in [sealer(1, 3), sealer(4, 2)] {
+        let what = format!("{:?}", other.namespace_id());
+        let foreign = stored_record(&other, &ev_key(&other), &event, 0);
+        assert_eq!(
+            code(&decode::<OutboxEvent>(&own, &ke, &foreign).unwrap_err()),
+            md::MD_OWNERSHIP_MISMATCH,
+            "0x70 {what}"
+        );
+        let foreign = stored_record(&other, &batch_key(&other), &batch, 0);
+        assert_eq!(
+            code(&decode::<AuditBatchBody>(&own, &kb, &foreign).unwrap_err()),
+            md::MD_OWNERSHIP_MISMATCH,
+            "0x90 {what}"
+        );
+        let foreign = stored_record(&other, &cursor_key(&other), &cursor, 0);
+        assert_eq!(
+            code(&decode::<OutboxConsumer>(&own, &kc, &foreign).unwrap_err()),
+            md::MD_OWNERSHIP_MISMATCH,
+            "0x72 {what}"
+        );
+    }
+}
+
 /// The value bytes of `body` (an `R`) stored under `key` for `owner`, with header `flags`.
 fn stored_record<R: Record>(owner: &MetadataScope, key: &[u8], body: &R, flags: u16) -> Vec<u8> {
     let mut header = header_of::<R>(owner).unwrap();
@@ -793,6 +903,7 @@ fn a_bucket_catalog_entry_never_changes_without_its_record() {
             context: nv_stx_types::canon::Cbe::to_cbe_vec(&ctx),
             provider_attachment: Vec::new(),
             folders_ever: false,
+            require_whole_sha256: false,
         })
         .unwrap()
     };
@@ -1748,6 +1859,8 @@ fn s623_caps_row_is_written_with_each_acquire_and_rejoin_at_its_generation() {
             protocol: 1,
             fenced_at_generation: 0,
             windowless_acks: false,
+            pending_buckets: Vec::new(),
+            pending_all: false,
         }],
     };
     let gate = capability_gate_of(
@@ -1844,6 +1957,8 @@ fn s623_m2_m8_cluster_membership_is_a_revision_cas_of_own_entries_only() {
         protocol: 1,
         fenced_at_generation: 0,
         windowless_acks: false,
+        pending_buckets: Vec::new(),
+        pending_all: false,
     };
     let key = cluster_membership_key().unwrap();
     let mut store: Option<Vec<u8>> = None;
@@ -1928,6 +2043,8 @@ fn skew_the_windowless_flag_survives_an_unrelated_cas_and_only_its_member_clears
         protocol: 2,
         fenced_at_generation: 0,
         windowless_acks,
+        pending_buckets: Vec::new(),
+        pending_all: false,
     };
     let key = cluster_membership_key().unwrap();
     let mut store: Option<Vec<u8>> = None;
@@ -2011,6 +2128,8 @@ fn s623_m6a_release_apply_writes_only_over_the_observation() {
         protocol: 1,
         fenced_at_generation: 0,
         windowless_acks: false,
+        pending_buckets: Vec::new(),
+        pending_all: false,
     };
     let rec = ClusterMembership {
         cluster_epoch: 3,
@@ -2144,18 +2263,29 @@ fn s623_m6a_release_rule_is_per_victim_inside_the_transaction() {
     use nv_stx_metadata::records::node_window::NodeWindow;
     const X: [u8; 16] = [0x58; 16];
     const Y: [u8; 16] = [0x59; 16];
+    // q162: an entry declaring windowless acks needs protocol floor 2 (SKEW-STALE-READ): a flagged Y's record is at 2,
+    // or at Y's protocol when higher (q163: floor 3 lets an entry list its pending buckets)
+    let floor = |y: &Member| {
+        if y.windowless_acks {
+            y.protocol.max(2)
+        } else {
+            1
+        }
+    };
     let rec = |empty: bool, y: Member| ClusterMembership {
         cluster_epoch: 3,
-        protocol_floor: 1,
+        protocol_floor: floor(&y),
         created_on_empty: empty,
         members: vec![
             Member {
                 node: X.to_vec(),
                 state: MemberState::Active as i32,
                 instance_generation: 1,
-                protocol: 1,
+                protocol: floor(&y),
                 fenced_at_generation: 0,
                 windowless_acks: false,
+                pending_buckets: Vec::new(),
+                pending_all: false,
             },
             y,
         ],
@@ -2167,6 +2297,8 @@ fn s623_m6a_release_rule_is_per_victim_inside_the_transaction() {
         protocol: 1,
         fenced_at_generation: 0,
         windowless_acks: false,
+        pending_buckets: Vec::new(),
+        pending_all: false,
     };
     let rkey = cluster_membership_key().unwrap();
     let lkey = member_lease_key(&Y).unwrap();
@@ -2270,10 +2402,75 @@ fn s623_m6a_release_rule_is_per_victim_inside_the_transaction() {
         ReleaseOutcome::Released { .. }
     ));
     // the rule itself
-    assert!(release_allowed(true, false, true));
-    assert!(release_allowed(false, true, true));
-    assert!(release_allowed(false, false, false));
-    assert!(!release_allowed(false, false, true));
+    assert!(release_allowed(true, false, true, false));
+    assert!(release_allowed(false, true, true, false));
+    assert!(release_allowed(false, false, false, false));
+    assert!(!release_allowed(false, false, true, false));
+    // q162 option A: a victim declaring windowless acks is never released, whatever else holds
+    for (empty, lease, window) in [
+        (true, false, false),
+        (false, true, false),
+        (false, true, true),
+    ] {
+        assert!(!release_allowed(empty, lease, window, true));
+    }
+    // q162 option A, DENY inside the transaction: an M-aware victim (lease row, no window row) whose entry declares
+    // windowless acks is NotAllowed, nothing written; ALLOW: the same victim with the flag cleared is released
+    let flagged_y = Member {
+        state: MemberState::Active as i32,
+        protocol: 2,
+        windowless_acks: true,
+        ..joining_y.clone()
+    };
+    for empty in [false, true] {
+        assert_eq!(
+            apply(empty, flagged_y.clone(), true, false),
+            (ReleaseOutcome::NotAllowed, Vec::new()),
+            "a flagged member was released (created_on_empty {empty})"
+        );
+    }
+    // q163 (C2 implements B instead of the q162 A default, 20 Nov 2026), floor-mixed DENY: at floor 3 a flagged member
+    // that lists nothing (one flagged while the floor was 2 lists nothing for that flag period) is still NotAllowed
+    let unlisted_y = Member {
+        protocol: 3,
+        ..flagged_y.clone()
+    };
+    assert_eq!(
+        apply(false, unlisted_y.clone(), true, false),
+        (ReleaseOutcome::NotAllowed, Vec::new()),
+        "a flagged member with no list was released at floor 3"
+    );
+    // q163 ALLOW: the same member listing its bucket under floor 3 is released (its list keeps the bucket refused on the
+    // other members), and the released record keeps the list on its Fenced entry
+    let listing_y = Member {
+        pending_buckets: vec![vec![1; 16]],
+        ..unlisted_y
+    };
+    let (out, writes) = apply(false, listing_y, true, false);
+    assert!(
+        matches!(out, ReleaseOutcome::Released { .. }),
+        "a listing member was kept: {out:?}"
+    );
+    let (stored, _) = writes
+        .iter()
+        .find(|(k, _)| k.as_slice() == rkey.as_slice())
+        .map(|(_, v)| decode_cluster_membership(&rkey, v).unwrap())
+        .expect("the record is written");
+    let y = stored.member(&Y).expect("Y's entry");
+    assert_eq!(y.member_state(), MemberState::Fenced);
+    assert_eq!(
+        y.pending_buckets,
+        vec![vec![1; 16]],
+        "the list survives the release"
+    );
+    let cleared_y = Member {
+        windowless_acks: false,
+        ..flagged_y
+    };
+    assert!(matches!(
+        apply(false, cleared_y, true, false).0,
+        ReleaseOutcome::Released { .. }
+    ));
 }
 
 /// S6.23 M6b-1 (the XO's ruling q135; nv-stx3's SEAM-18 rulings of 16 November 2026): a release and its PROVISIONAL
@@ -2304,6 +2501,8 @@ fn s623_m6b1_a_release_and_its_provisional_record_are_one_write_set() {
         protocol: 1,
         fenced_at_generation: 0,
         windowless_acks: false,
+        pending_buckets: Vec::new(),
+        pending_all: false,
     };
     let rec = |empty: bool| ClusterMembership {
         cluster_epoch: 3,
@@ -2837,6 +3036,237 @@ fn s35_lineage_capability_exactly_when_field_24_on_write_and_read() {
     }
     // the broker implements md.lineage: it is a known capability, so a derived version is never refused as unknown
     assert!(KNOWN_CAPS.contains(&LINEAGE_CAP));
+}
+
+/// S3.5 (b) (SEAM-03 INV-MD-39; the SEAM-03 co-owner's ruling of 18 November 2026, the md.binding-settings pattern): on
+/// the store path a PluginBinding's header requires `md.binding-output` (SEAM-02 §3.12 0x0008) exactly when its body
+/// carries field 17 `output`. `check_caps_rule` runs on every write (the commit) and every read (`decode_record`).
+/// PRESERVE: a binding without output and no capability, one with output and the capability, and one with settings and
+/// output and both capabilities, are written and read back. DENY: the capability without field 17, and field 17
+/// without the capability (or under the settings capability only), are refused on write and on read. An older reader
+/// (this broker's known set without 0x0008) answers `MD_UNKNOWN_REQUIRED_CAPABILITY`, never `MD_VALUE_MALFORMED`.
+#[test]
+fn s35b_binding_output_capability_exactly_when_field_17_on_write_and_read() {
+    use nv_stx_metadata::authority::PluginBindingKey;
+    use nv_stx_metadata::records::binding_settings::BINDING_OUTPUT_CAP;
+    use nv_stx_metadata::records::plugin_binding::{
+        BindingOutput, DesiredState, EffectiveState, HookMode, Subscription,
+    };
+    let a = scope(1, 2);
+    let key = PluginBindingKey::binding(
+        BucketId::from_bytes([0x42; 16]).unwrap(),
+        nv_stx_types::id::BindingId::from_bytes([0x44; 16]).unwrap(),
+        1,
+    )
+    .unwrap()
+    .encode(&a)
+    .unwrap();
+    let plain = PluginBinding {
+        binding_id: vec![0x44; 16],
+        generation: 1,
+        bucket_id: vec![0x42; 16],
+        installation_id: vec![0x55; 16],
+        installation_generation: 1,
+        release_digest: vec![0xAB; 32],
+        schema_digest: vec![0xCD; 32],
+        desired_state: DesiredState::Enabled as i32,
+        effective_state: EffectiveState::Active as i32,
+        subscriptions: vec![Subscription {
+            hook: 8,
+            mode: HookMode::Async as i32,
+            required: false,
+            deadline_ms: 0,
+        }],
+        order: 1,
+        ..Default::default()
+    };
+    let grant = nv_stx_types::id::DestinationGrantId::from_bytes([0x6D; 16]).unwrap();
+    let with = PluginBinding {
+        output: Some(BindingOutput::of(grant)),
+        ..plain.clone()
+    };
+    let both = PluginBinding {
+        settings: Some(br#"{"mode":"observe"}"#.to_vec()),
+        ..with.clone()
+    };
+    let stored = |v: &PluginBinding, caps: Vec<u16>| {
+        let header = ValueHeader {
+            required_caps: caps,
+            record_revision: 1,
+            ..header_of::<PluginBinding>(&a).unwrap()
+        };
+        let mut body = Vec::new();
+        v.encode_body(&mut body).unwrap();
+        let (kh, _) = validate_key(&key).unwrap();
+        (
+            check_caps_rule(&header, &body),
+            encode_value(&kh, &header, &body).unwrap(),
+        )
+    };
+    // PRESERVE: what the writer sets passes both paths
+    assert!(Record::required_caps(&plain).is_empty());
+    assert_eq!(Record::required_caps(&with), vec![BINDING_OUTPUT_CAP]);
+    assert_eq!(
+        Record::required_caps(&both),
+        vec![BINDING_SETTINGS_CAP, BINDING_OUTPUT_CAP]
+    );
+    for v in [&plain, &with, &both] {
+        let (write, bytes) = stored(v, Record::required_caps(v));
+        write.unwrap();
+        let back = decode_record::<PluginBinding>(&key, &bytes).unwrap().record;
+        assert_eq!(back, *v);
+    }
+    assert_eq!(
+        decode_record::<PluginBinding>(&key, &stored(&with, vec![BINDING_OUTPUT_CAP]).1)
+            .unwrap()
+            .record
+            .output
+            .unwrap()
+            .grant()
+            .unwrap(),
+        grant
+    );
+    // DENY: md.binding-output without field 17, and field 17 without it (or under md.binding-settings only)
+    for (v, caps) in [
+        (&plain, vec![BINDING_OUTPUT_CAP]),
+        (&with, vec![]),
+        (&both, vec![BINDING_SETTINGS_CAP]),
+    ] {
+        let (write, bytes) = stored(v, caps.clone());
+        assert_eq!(
+            code(&write.unwrap_err()),
+            md::MD_VALUE_MALFORMED,
+            "write {caps:?}"
+        );
+        assert_eq!(
+            code(&decode_record::<PluginBinding>(&key, &bytes).unwrap_err()),
+            md::MD_VALUE_MALFORMED,
+            "read {caps:?}"
+        );
+    }
+    // an older reader (the known set before 0x0008) refuses a binding with output naming the capability it lacks
+    let (kh, _) = validate_key(&key).unwrap();
+    let older: Vec<u16> = KNOWN_CAPS
+        .iter()
+        .copied()
+        .filter(|c| *c != BINDING_OUTPUT_CAP)
+        .collect();
+    let bytes = stored(&with, vec![BINDING_OUTPUT_CAP]).1;
+    let refused = nv_stx_metadata::value::decode_value(&kh, &bytes, &older).unwrap_err();
+    assert_eq!(
+        code(&MdError::from(refused)),
+        md::MD_UNKNOWN_REQUIRED_CAPABILITY
+    );
+    // a binding without output stays readable by that older reader
+    assert!(nv_stx_metadata::value::decode_value(&kh, &stored(&plain, vec![]).1, &older).is_ok());
+    assert!(KNOWN_CAPS.contains(&BINDING_OUTPUT_CAP));
+    assert!(KNOWN_CAPS.windows(2).all(|w| w[0] < w[1]), "ascending");
+}
+
+/// PluginBinding field 30 `created_by` (SEAM-03 INV-MD-39; the SEAM-03 owner's ruling, the md.binding-output pattern):
+/// on the store path the header requires `md.binding-created-by` (SEAM-02 §3.12 0x0009) exactly when the body carries
+/// field 30. ALLOW: a binding without a creator and no capability, and one with a creator and the capability, are
+/// written and read back. DENY: the capability without field 30, and field 30 without it (or under md.binding-output
+/// only), are refused on write and on read. An older reader (this broker's known set without 0x0009) answers
+/// `MD_UNKNOWN_REQUIRED_CAPABILITY`, never `MD_VALUE_MALFORMED`, and still reads a binding without a creator.
+#[test]
+fn binding_created_by_capability_exactly_when_field_30_on_write_and_read() {
+    use nv_stx_metadata::authority::PluginBindingKey;
+    use nv_stx_metadata::records::binding_settings::{BINDING_CREATED_BY_CAP, BINDING_OUTPUT_CAP};
+    use nv_stx_metadata::records::plugin_binding::{
+        DesiredState, EffectiveState, HookMode, Subscription,
+    };
+    let a = scope(1, 2);
+    let key = PluginBindingKey::binding(
+        BucketId::from_bytes([0x42; 16]).unwrap(),
+        nv_stx_types::id::BindingId::from_bytes([0x44; 16]).unwrap(),
+        1,
+    )
+    .unwrap()
+    .encode(&a)
+    .unwrap();
+    let plain = PluginBinding {
+        binding_id: vec![0x44; 16],
+        generation: 1,
+        bucket_id: vec![0x42; 16],
+        installation_id: vec![0x55; 16],
+        installation_generation: 1,
+        release_digest: vec![0xAB; 32],
+        schema_digest: vec![0xCD; 32],
+        desired_state: DesiredState::Enabled as i32,
+        effective_state: EffectiveState::Active as i32,
+        subscriptions: vec![Subscription {
+            hook: 8,
+            mode: HookMode::Async as i32,
+            required: false,
+            deadline_ms: 0,
+        }],
+        order: 1,
+        ..Default::default()
+    };
+    let with = PluginBinding {
+        created_by: Some(vec![0x7A; 16]),
+        ..plain.clone()
+    };
+    let stored = |v: &PluginBinding, caps: Vec<u16>| {
+        let header = ValueHeader {
+            required_caps: caps,
+            record_revision: 1,
+            ..header_of::<PluginBinding>(&a).unwrap()
+        };
+        let mut body = Vec::new();
+        v.encode_body(&mut body).unwrap();
+        let (kh, _) = validate_key(&key).unwrap();
+        (
+            check_caps_rule(&header, &body),
+            encode_value(&kh, &header, &body).unwrap(),
+        )
+    };
+    // ALLOW: what the writer sets passes both paths
+    assert!(Record::required_caps(&plain).is_empty());
+    assert_eq!(Record::required_caps(&with), vec![BINDING_CREATED_BY_CAP]);
+    for v in [&plain, &with] {
+        let (write, bytes) = stored(v, Record::required_caps(v));
+        write.unwrap();
+        assert_eq!(
+            decode_record::<PluginBinding>(&key, &bytes).unwrap().record,
+            *v
+        );
+    }
+    // DENY: the capability without field 30, and field 30 without it (or under md.binding-output only)
+    for (v, caps) in [
+        (&plain, vec![BINDING_CREATED_BY_CAP]),
+        (&with, vec![]),
+        (&with, vec![BINDING_OUTPUT_CAP]),
+    ] {
+        let (write, bytes) = stored(v, caps.clone());
+        assert_eq!(
+            code(&write.unwrap_err()),
+            md::MD_VALUE_MALFORMED,
+            "write {caps:?}"
+        );
+        assert_eq!(
+            code(&decode_record::<PluginBinding>(&key, &bytes).unwrap_err()),
+            md::MD_VALUE_MALFORMED,
+            "read {caps:?}"
+        );
+    }
+    // an older reader (the known set before 0x0009) refuses a binding with a creator, naming the capability it lacks
+    let (kh, _) = validate_key(&key).unwrap();
+    let older: Vec<u16> = KNOWN_CAPS
+        .iter()
+        .copied()
+        .filter(|c| *c != BINDING_CREATED_BY_CAP)
+        .collect();
+    let bytes = stored(&with, vec![BINDING_CREATED_BY_CAP]).1;
+    let refused = nv_stx_metadata::value::decode_value(&kh, &bytes, &older).unwrap_err();
+    assert_eq!(
+        code(&MdError::from(refused)),
+        md::MD_UNKNOWN_REQUIRED_CAPABILITY
+    );
+    assert!(nv_stx_metadata::value::decode_value(&kh, &stored(&plain, vec![]).1, &older).is_ok());
+    assert!(KNOWN_CAPS.contains(&BINDING_CREATED_BY_CAP));
+    assert!(KNOWN_CAPS.windows(2).all(|w| w[0] < w[1]), "ascending");
 }
 
 /// S6.23 (SEAM-03 INV-MD-39; the SEAM-03 owner's ruling, the md.lineage pattern): on the store path an ObjectHead's
@@ -3393,6 +3823,75 @@ fn s623_m9_1_unfenced_commits_decode_nothing_and_the_exemption_is_strict() {
     assert!(!TikvTxn::fenced_withdrawal(&other, Ok(1)));
 }
 
+/// S6.23 MAJOR-B (nv-stx5's yes of 18 November 2026, item 2), the narrow exemption over the decision `commit_many`
+/// takes for a `HeldKeyMarker` scope (`marker_only` then `TikvTxn::fenced_markers` on the fence's refusal). DENY: a
+/// fenced process's marker set mixed with an ObjectHead put, or a marker naming another node or instance, is never
+/// admitted (the commit aborts `MD_SCOPE_VIOLATION`, nothing written); no decision (any other scope) is never admitted;
+/// another error is never exempted. ALLOW: its own markers pass the fence.
+#[test]
+fn s623_majb_a_fenced_process_commits_only_its_own_markers() {
+    use crate::held_marker::{MarkerWrite, marker_only};
+    use fenced_set::object_head;
+    use nv_stx_metadata::authority::{HeldKeyMarkerKey, RecordKey as _};
+    use nv_stx_metadata::records::held_key_marker::HeldKeyMarker;
+    use nv_stx_metadata::records::publication::encode_body;
+    let s = scope(0x31, 0x32);
+    let (node, instance) = ([0x51; 16], [0x52; 16]);
+    let row = |key: &[u8], node: [u8; 16], instance: [u8; 16]| {
+        let k = HeldKeyMarkerKey {
+            bucket: BucketId::from_bytes([3; 16]).unwrap(),
+            key: ObjectKey::from_wire_bytes(key).unwrap(),
+        }
+        .encode(&s)
+        .unwrap();
+        let v = encode_body(&HeldKeyMarker {
+            bucket: vec![3; 16],
+            key: key.to_vec(),
+            node: node.to_vec(),
+            instance: instance.to_vec(),
+            generation: 1,
+            carrier: Vec::new(),
+            at_tso: 9,
+        })
+        .unwrap();
+        (k, v)
+    };
+    let decide = |set: &[(Vec<u8>, Vec<u8>)]| {
+        marker_only(
+            set.iter().map(|(k, v)| MarkerWrite {
+                key: k,
+                put: Some(v),
+            }),
+            ([0x31; 16], [0x32; 16]),
+            Some(node),
+            Some(instance),
+        )
+        .ok()
+    };
+    let fenced = NvStxError::builder(md::MD_INSTANCE_FENCED).build();
+    let own = vec![row(b"a", node, instance), row(b"b", node, instance)];
+    // ALLOW
+    assert!(
+        TikvTxn::fenced_markers(&fenced, decide(&own)),
+        "own markers refused"
+    );
+    // DENY: mixed with an ObjectHead put, another node's or instance's marker
+    let mut mixed = own.clone();
+    mixed.push(object_head(&s));
+    assert_eq!(decide(&mixed), None);
+    assert!(!TikvTxn::fenced_markers(&fenced, decide(&mixed)));
+    for bad in [row(b"c", [0x53; 16], instance), row(b"c", node, [0x54; 16])] {
+        let mut set = own.clone();
+        set.push(bad);
+        assert_eq!(decide(&set), None, "a foreign marker passed");
+        assert!(!TikvTxn::fenced_markers(&fenced, decide(&set)));
+    }
+    // DENY: no decision (another scope), another error
+    assert!(!TikvTxn::fenced_markers(&fenced, None));
+    let other = NvStxError::builder(md::MD_CONFLICT).build();
+    assert!(!TikvTxn::fenced_markers(&other, Some(2)));
+}
+
 /// S6.23 M6b-2 fixtures: the record with Y Fenced (released by X at epoch 4) or Joining, Y's fenced lease row, and the
 /// encoded `top.membership.changed` rows.
 mod rejoin_fixture {
@@ -3418,6 +3917,8 @@ mod rejoin_fixture {
             protocol: 1,
             fenced_at_generation: 0,
             windowless_acks: false,
+            pending_buckets: Vec::new(),
+            pending_all: false,
         };
         let rec = ClusterMembership {
             cluster_epoch: 3,
@@ -3591,4 +4092,125 @@ fn s623_m6b2_a_rejoin_writes_one_final_over_its_provisional_or_nothing() {
     // DENY: an entry that is not Fenced writes nothing
     let (cas, seq, writes) = run(false, &rows).unwrap();
     assert_eq!((cas, seq, writes.len()), (MemberLeaseCas::Fenced, None, 0));
+}
+
+/// q162 C1, CP-019's `add_pending_bucket` rule over the record read locked (`pending_bucket_apply`). ALLOW: X adds a
+/// bucket to its own flagged entry at the revision it read (the next revision written, X's list sorted, Y's entry and
+/// every cluster-wide field byte-equal); a listed bucket writes nothing (`Listed`); the 257th is `AllPending`. DENY: a
+/// stale or absent revision is `Changed` with nothing written; a writer with no entry, an unflagged or Fenced entry, a
+/// floor-2 record or a zero bucket is `MD_SCOPE_VIOLATION`, nothing written; a stored value that does not decode is
+/// refused, never overwritten. The renew race (SEAM-11 co-owner condition): Y's own write from the record before X's
+/// add is `MD_CONFLICT`, and Y's write over the record after it that drops X's bucket is `MD_SCOPE_VIOLATION`.
+#[test]
+fn q162_c1_membership_add_pending_bucket_is_own_entry_insert_only_at_the_revision() {
+    use nv_stx_metadata::records::cluster_membership::{
+        ClusterMembership, Member, PENDING_BUCKETS_MAX,
+    };
+    const X: [u8; 16] = [0x58; 16];
+    const Y: [u8; 16] = [0x59; 16];
+    const Z: [u8; 16] = [0x5A; 16];
+    let flagged = |n: [u8; 16], buckets: Vec<Vec<u8>>| Member {
+        node: n.to_vec(),
+        state: MemberState::Active as i32,
+        instance_generation: 2,
+        protocol: 3,
+        fenced_at_generation: 0,
+        windowless_acks: true,
+        pending_buckets: buckets,
+        pending_all: false,
+    };
+    let rec = |floor: u32, x: Member| ClusterMembership {
+        cluster_epoch: 4,
+        protocol_floor: floor,
+        created_on_empty: false,
+        members: vec![x, flagged(Y, vec![vec![0x05; 16]])],
+    };
+    let rkey = cluster_membership_key().unwrap();
+    let stored = |r: &ClusterMembership| encode_cluster_membership(&rkey, r, 7).unwrap();
+    let base = rec(3, flagged(X, vec![vec![0x09; 16]]));
+    let v = stored(&base);
+    // ALLOW: an add at the revision read
+    let (out, value) = pending_bucket_apply(&rkey, Some(&v), &X, &[0x03; 16], 7).unwrap();
+    assert_eq!(out, PendingAddOutcome::Added { revision: 8 });
+    let (after, rev) = decode_cluster_membership(&rkey, &value.unwrap()).unwrap();
+    assert_eq!(rev, 8);
+    assert_eq!(
+        after.members[0].pending_buckets,
+        vec![vec![0x03; 16], vec![0x09; 16]]
+    );
+    assert_eq!(after.members[1], base.members[1], "Y's entry moved");
+    assert_eq!(
+        (
+            after.cluster_epoch,
+            after.protocol_floor,
+            after.created_on_empty
+        ),
+        (4, 3, false)
+    );
+    // a listed bucket writes nothing
+    assert_eq!(
+        pending_bucket_apply(&rkey, Some(&v), &X, &[0x09; 16], 7).unwrap(),
+        (PendingAddOutcome::Listed, None)
+    );
+    // the 257th bucket: pending_all
+    let full: Vec<Vec<u8>> = (0..PENDING_BUCKETS_MAX)
+        .map(|i| {
+            let mut b = [1u8; 16];
+            b[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            b.to_vec()
+        })
+        .collect();
+    let vf = stored(&rec(3, flagged(X, full)));
+    let (out, value) = pending_bucket_apply(&rkey, Some(&vf), &X, &[0xEE; 16], 7).unwrap();
+    assert_eq!(out, PendingAddOutcome::AllPending { revision: 8 });
+    let (over, _) = decode_cluster_membership(&rkey, &value.unwrap()).unwrap();
+    assert!(over.members[0].pending_all && over.members[0].pending_buckets.is_empty());
+    // DENY: a stale or absent revision
+    for (stored_v, expected) in [(Some(v.as_slice()), 6), (None, 7)] {
+        assert_eq!(
+            pending_bucket_apply(&rkey, stored_v, &X, &[0x03; 16], expected).unwrap(),
+            (PendingAddOutcome::Changed, None)
+        );
+    }
+    // DENY: not an own flagged entry at floor 3
+    let mut unflagged = flagged(X, Vec::new());
+    unflagged.windowless_acks = false;
+    let fenced = Member {
+        state: MemberState::Fenced as i32,
+        fenced_at_generation: 2,
+        ..flagged(X, Vec::new())
+    };
+    let floor2 = ClusterMembership {
+        members: vec![flagged(X, Vec::new()), flagged(Y, Vec::new())],
+        ..rec(2, flagged(X, Vec::new()))
+    };
+    for (what, value, writer, b) in [
+        ("no entry", v.clone(), Z, [0x03; 16]),
+        ("unflagged", stored(&rec(3, unflagged)), X, [0x03; 16]),
+        ("Fenced", stored(&rec(3, fenced)), X, [0x03; 16]),
+        ("floor 2", stored(&floor2), X, [0x03; 16]),
+        ("zero bucket", v.clone(), X, [0; 16]),
+    ] {
+        let e = pending_bucket_apply(&rkey, Some(&value), &writer, &b, 7).unwrap_err();
+        assert_eq!(code(&e), md::MD_SCOPE_VIOLATION, "{what}");
+    }
+    // DENY: a stored value that does not decode
+    assert!(pending_bucket_apply(&rkey, Some(&[0xFF; 8]), &X, &[0x03; 16], 7).is_err());
+    // the renew race: Y's write from before X's add conflicts; Y's write dropping X's bucket is refused
+    let v8 = encode_cluster_membership(&rkey, &after, 8).unwrap();
+    let mut y_renew = base.clone();
+    y_renew.members[1].instance_generation = 3;
+    let e = cluster_membership_apply(&rkey, Some(&v8), &Y, Some(7), &y_renew).unwrap_err();
+    assert_eq!(code(&e), md::MD_CONFLICT);
+    let e = cluster_membership_apply(&rkey, Some(&v8), &Y, Some(8), &y_renew).unwrap_err();
+    assert_eq!(code(&e), md::MD_SCOPE_VIOLATION);
+    // ALLOW: Y's own write over the record after the add keeps X's bucket
+    let mut y_ok = after.clone();
+    y_ok.members[1].instance_generation = 3;
+    let (_, v9) = cluster_membership_apply(&rkey, Some(&v8), &Y, Some(8), &y_ok).unwrap();
+    let (kept, _) = decode_cluster_membership(&rkey, &v9).unwrap();
+    assert_eq!(
+        kept.members[0].pending_buckets,
+        after.members[0].pending_buckets
+    );
 }

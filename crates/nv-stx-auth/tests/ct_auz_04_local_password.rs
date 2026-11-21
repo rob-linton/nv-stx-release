@@ -386,18 +386,28 @@ fn ct_auz_04_stored_costs_outside_floor_and_ceiling_never_authenticate() {
     );
     // A1: frank's refused verifier costs a real computation (the dummy), like alice with a wrong password
     let wrong_a = SecretBytes::submitted(b"not the password at all");
-    let median = |who: &str, s: &SecretBytes| {
-        let mut t: Vec<f64> = (0..5)
-            .map(|_| {
-                let st = Instant::now();
-                let _ = auth.verify(realm, &name(who), s);
-                st.elapsed().as_secs_f64()
-            })
-            .collect();
-        t.sort_by(f64::total_cmp);
-        t[2]
+    let timed = |who: &str, s: &SecretBytes| {
+        let st = Instant::now();
+        let _ = auth.verify(realm, &name(who), s);
+        st.elapsed().as_secs_f64()
     };
-    let ratio = median("frank", &pw) / median("alice", &wrong_a);
+    // the samples interleaved (frank, alice in turn, the pair's order alternating), so builder load that shifts
+    // during the run reaches both sides alike; the median of each side's 7
+    let (mut frank, mut alice) = (Vec::with_capacity(7), Vec::with_capacity(7));
+    for i in 0..7 {
+        if i % 2 == 0 {
+            frank.push(timed("frank", &pw));
+            alice.push(timed("alice", &wrong_a));
+        } else {
+            alice.push(timed("alice", &wrong_a));
+            frank.push(timed("frank", &pw));
+        }
+    }
+    let median = |mut t: Vec<f64>| {
+        t.sort_by(f64::total_cmp);
+        t[t.len() / 2]
+    };
+    let ratio = median(frank) / median(alice);
     assert!(
         (0.5..=2.0).contains(&ratio),
         "malformed-verifier work ratio {ratio:.3}"

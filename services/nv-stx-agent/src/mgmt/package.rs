@@ -270,6 +270,10 @@ pub(crate) struct PackageHost {
     /// [`crate::upgrade::reconcile::MAX_REPLAYS`]; held across a whole plan or start (taken before every other lock),
     /// so one key never runs twice (a restart forgets them).
     upgrade_replays: Mutex<Vec<crate::upgrade::reconcile::Replay>>,
+    /// HELLO keys 15-16 as [`Self::core_facts`] last read them, published after every reconciliation pass (row 26r3
+    /// attempt 6, MAJOR): a core upgrade completes inside a live console session (at its `GET` or the readiness
+    /// driver), and the session watches this to re-HELLO, so the console never plans from a stale `core_generation`.
+    core_watch: tokio::sync::watch::Sender<([u8; 32], Option<u64>)>,
     /// `GET /v1/system/config` over the console channel (WP-D1-03 T6a): the node and its footprint host, as the
     /// `agent.mgmt` route reads them from the claim host. Unset: the channel's config route is unavailable.
     channel_config: std::sync::OnceLock<ChannelConfig>,
@@ -298,6 +302,12 @@ pub(crate) struct PackageHost {
     /// S2.13 PR-4 (`super::dev_bundles`): the admitted node facts and the BOM that admitted them, `dev.bundles.capture`'s
     /// platform facts. Unset (a test's store): the capture is `ERR_UNSUPPORTED`.
     card_facts: std::sync::OnceLock<Arc<super::dev_bundles::CardFacts>>,
+    /// OQ-D0-17 (B) slice 1 (`roll_safety`): the CP-019 broker client (`storage.broker.local`) the third-party-runtime
+    /// roll's quorum gate reads PD's view through. Unset (a test's store): no view can be read, so every roll is refused.
+    broker: std::sync::OnceLock<Arc<dyn super::search::BrokerClient>>,
+    /// Held by a metadata member roll's job for its whole run and by `meta_roll::reconcile_left_scheduler` while it
+    /// reads and acts: the reconcile never resumes a store a roll is draining.
+    pub(crate) roll_guard: Mutex<()>,
     inner: Mutex<Inner>,
 }
 
@@ -1064,6 +1074,7 @@ impl PackageHost {
             updater_queue: PathBuf::from(nv_stx_config::core_update::UPDATER_QUEUE_DIR),
             upgrades: Mutex::new(crate::upgrade::reconcile::UpgradeMem::default()),
             upgrade_replays: Mutex::new(Vec::new()),
+            core_watch: tokio::sync::watch::Sender::new(([0; 32], None)),
             channel_config: std::sync::OnceLock::new(),
             helper: (
                 PathBuf::from(nv_stx_config::helper::HELPER_QUEUE_DIR),
@@ -1076,6 +1087,8 @@ impl PackageHost {
             release_layout: ReleaseLayout::card(),
             preset_dropins: std::sync::OnceLock::new(),
             card_facts: std::sync::OnceLock::new(),
+            broker: std::sync::OnceLock::new(),
+            roll_guard: Mutex::new(()),
             inner: Mutex::new(Inner::default()),
         };
         let staged = host.load_staged()?;
@@ -1987,16 +2000,32 @@ impl PackageHost {
         };
         // the plan's expected values are the node's now (SEAM-17 §3.15 revision_conflict), at the plan and its start
         if let Some(p) = &planned {
-            if p.expected_development_epoch != epoch {
-                return Err(CoreUpdateRefusal::Code(err::ERR_REVISION_CONFLICT));
+            let refused = if p.expected_development_epoch == epoch {
+                start::generations_match(
+                    p.expected_core_generation,
+                    p.expected_config_generation,
+                    sources,
+                    &inputs,
+                )
+                .err()
+            } else {
+                Some(err::ERR_REVISION_CONFLICT)
+            };
+            if let Some(code) = refused {
+                // row 26r3 attempt 5: this refusal journals nothing, so the line is the card's one record of it
+                let node = sources.generations(&inputs).ok();
+                tracing::warn!(
+                    f.code = %code,
+                    f.expected_development_epoch = p.expected_development_epoch.get(),
+                    f.development_epoch = epoch.get(),
+                    f.expected_core_generation = p.expected_core_generation,
+                    f.expected_config_generation = p.expected_config_generation,
+                    f.core_generation = ?node.map(|g| g.0),
+                    f.config_generation = ?node.map(|g| g.1),
+                    "agent: a core upgrade's expected values are not the node's"
+                );
+                return Err(CoreUpdateRefusal::Code(code));
             }
-            start::generations_match(
-                p.expected_core_generation,
-                p.expected_config_generation,
-                sources,
-                &inputs,
-            )
-            .map_err(CoreUpdateRefusal::Code)?;
         }
         let from_digest = start::from_digest(j.frames(), starting.then_some(&upgrade_id)).map_err(
             |e| match e {
@@ -2454,6 +2483,16 @@ impl PackageHost {
         self.preset_dropins.get().cloned().unwrap_or_default()
     }
 
+    /// Sets the CP-019 broker client (OQ-D0-17 (B) slice 1, `roll_safety`), once, at agent start.
+    pub(crate) fn set_broker(&self, b: Arc<dyn super::search::BrokerClient>) {
+        let _ = self.broker.set(b);
+    }
+
+    /// The CP-019 broker client; `None` before [`Self::set_broker`] (a test's store).
+    pub(crate) fn broker(&self) -> Option<Arc<dyn super::search::BrokerClient>> {
+        self.broker.get().cloned()
+    }
+
     /// Sets the admitted node facts and their BOM (S2.13 PR-4, `dev.bundles.capture`), once, at agent start.
     pub(crate) fn set_card_facts(&self, facts: Arc<super::dev_bundles::CardFacts>) {
         let _ = self.card_facts.set(facts);
@@ -2607,6 +2646,30 @@ impl PackageHost {
     /// after readiness, without a restart or a reconnect. A record that cannot be appended stops the pass (logged); the
     /// next pass decides again.
     pub(crate) fn reconcile_upgrades(&self, at_start: bool) {
+        self.reconcile_upgrades_pass(at_start);
+        // after the pass, with no lock held (core_facts takes the journal's): a completed record moved key 16
+        self.publish_core_facts();
+    }
+
+    /// The live core facts for a console session (HELLO keys 15-16), current as of the call.
+    pub(crate) fn subscribe_core_facts(
+        &self,
+    ) -> tokio::sync::watch::Receiver<([u8; 32], Option<u64>)> {
+        self.publish_core_facts();
+        self.core_watch.subscribe()
+    }
+
+    /// Publishes [`Self::core_facts`] when they differ from the last published value (a watcher wakes only on a change).
+    fn publish_core_facts(&self) {
+        let now = self.core_facts();
+        self.core_watch.send_if_modified(|v| {
+            let changed = *v != now;
+            *v = now;
+            changed
+        });
+    }
+
+    fn reconcile_upgrades_pass(&self, at_start: bool) {
         use nv_stx_config::upgrade_record as urec;
         let Ok(mut j) = self.journal.lock() else {
             tracing::warn!("core upgrade: the host journal is unavailable; not reconciled");
@@ -4788,6 +4851,9 @@ pub(crate) fn idempotency_key_of(headers: &Headers) -> Result<String, Refusal> {
 }
 
 /// S2.2 task 7b: `/v1/system/service-upgrades` for native-dependency (InstallRelease only).
+/// OQ-D0-17 (B) slice 1: the quorum gate of a third-party-runtime (TiKV/PD) member roll.
+pub(crate) mod meta_roll;
+pub(crate) mod roll_safety;
 pub(crate) mod service_upgrades;
 /// EX-D0-04: `GET /v1/system/plugin-packages/staged/{artifact_digest}`, the staged artifact's configuration descriptor.
 pub(crate) mod staged_get;

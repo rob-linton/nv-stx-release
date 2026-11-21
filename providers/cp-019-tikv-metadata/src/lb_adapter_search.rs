@@ -4,7 +4,8 @@
 //! The order; every step before the snapshot refuses without a read:
 //! 1. the peer role, taken from the socket by the host (`SO_PEERCRED`), never from the request: only
 //!    `ServiceRole::Agent` (`AUZ_SERVICE_NOT_ASSIGNED`);
-//! 2. decode (`ERR_MALFORMED_MESSAGE`);
+//! 2. decode (`ERR_MALFORMED_MESSAGE`); the scope-free meta-health read (OQ-D0-17 (B) slice 1) is answered here from
+//!    `crate::meta_health` and takes none of the steps below;
 //! 3. trusted time from the clock port (`AUZ_TIME_UNTRUSTED`);
 //! 4. the namespace authority view held for the selected namespace;
 //! 5. one snapshot: NsPolicy stripe 0; the principal's facts in the selected namespace (`Active` membership, homed in
@@ -80,8 +81,8 @@ use nv_stx_metadata::authority::{
     PolicyStripeKey, StripeScope,
 };
 use nv_stx_metadata::broker::{
-    self, BrokerAnswer, BrokerOp, BrokerRequest, CountResult, FACET_VALUES_MAX, FacetResult,
-    FacetValue, SearchHit, SearchKeyPrefix, SearchPage, Watermark,
+    self, BrokerAnswer, BrokerCall, BrokerOp, BrokerRequest, CountResult, FACET_VALUES_MAX,
+    FacetResult, FacetValue, SearchHit, SearchKeyPrefix, SearchPage, Watermark,
 };
 use nv_stx_metadata::lb_adapter::MembershipFact;
 use nv_stx_metadata::list::{self, HeadScan, IndexScan, Page, PageBuilder, Step};
@@ -268,13 +269,57 @@ where
             return Err(error(auz::AUZ_SERVICE_NOT_ASSIGNED));
         }
         // SEAM-03 INV-MD-34: the fixed shape is checked before any read
-        let req = broker::decode_request(body).map_err(|_| error(err::ERR_MALFORMED_MESSAGE))?;
+        let req = match broker::decode_call(body).map_err(|_| error(err::ERR_MALFORMED_MESSAGE))? {
+            BrokerCall::Scoped(r) => *r,
+            // OQ-D0-17 (B) slice 1: no scope, no record read; PD's view through CP-019's own link
+            BrokerCall::MetaHealth(_) => return self.meta_health().await.map(BrokerAnswer::Health),
+            // OQ-D0-17 (B) slice 3: one roll action on one member, executed against PD with CP-019's own link
+            BrokerCall::MetaRoll(r) => return self.meta_roll(r).await.map(BrokerAnswer::Roll),
+        };
         match &req.op {
             BrokerOp::Search(search) => self.search(&req, search).await.map(BrokerAnswer::Page),
             BrokerOp::ListIndexes(l) => self.list_indexes(&req, l).await.map(BrokerAnswer::Indexes),
             BrokerOp::CountVersions(c) => {
                 self.count_versions(&req, c).await.map(BrokerAnswer::Counts)
             }
+        }
+    }
+
+    /// The meta-health read (OQ-D0-17 (B) slice 1, `crate::meta_health`): the source's blocking read off the runtime's
+    /// workers, within [`crate::meta_health::READ_BUDGET`]. No source wired is `ERR_FEATURE_DISABLED`; a read past its
+    /// budget `MD_DEADLINE`; every failure its error, never a view.
+    async fn meta_health(&self) -> Result<nv_stx_metadata::broker::MetaHealth, NvStxError> {
+        let Some(source) = self.meta_health.clone() else {
+            return Err(error(err::ERR_FEATURE_DISABLED));
+        };
+        let budget = crate::meta_health::READ_BUDGET;
+        let deadline = std::time::Instant::now() + budget;
+        let read = tokio::task::spawn_blocking(move || source.read_by(deadline));
+        // the blocking read keeps its own deadline; this bound only stops waiting for a thread that overran it
+        match tokio::time::timeout(budget + std::time::Duration::from_millis(100), read).await {
+            Ok(Ok(view)) => view,
+            Ok(Err(_)) => Err(error(err::ERR_INTERNAL)),
+            Err(_) => Err(error(md::MD_DEADLINE)),
+        }
+    }
+
+    /// The member-roll call (OQ-D0-17 (B) slice 3, `crate::meta_health` "Roll"), as [`Self::meta_health`]: off the
+    /// runtime's workers within [`crate::meta_health::READ_BUDGET`]; no source is `ERR_FEATURE_DISABLED`, and every
+    /// failure is its error, never a state.
+    async fn meta_roll(
+        &self,
+        req: nv_stx_metadata::broker::MetaRollRequest,
+    ) -> Result<nv_stx_metadata::broker::RollState, NvStxError> {
+        let Some(source) = self.meta_health.clone() else {
+            return Err(error(err::ERR_FEATURE_DISABLED));
+        };
+        let budget = crate::meta_health::READ_BUDGET;
+        let deadline = std::time::Instant::now() + budget;
+        let run = tokio::task::spawn_blocking(move || source.roll_by(&req, deadline));
+        match tokio::time::timeout(budget + std::time::Duration::from_millis(100), run).await {
+            Ok(Ok(state)) => state,
+            Ok(Err(_)) => Err(error(err::ERR_INTERNAL)),
+            Err(_) => Err(error(md::MD_DEADLINE)),
         }
     }
 
@@ -567,8 +612,8 @@ where
             BucketSel::Name(name, name_key) => {
                 read_bucket(snap, scope, name.as_str().as_bytes(), name_key)
                     .await?
-                    .map(|(bucket, policy, _versioning, folders_ever)| {
-                        (bucket, policy, folders_ever)
+                    .map(|(bucket, policy, _versioning, flags)| {
+                        (bucket, policy, flags.folders_ever)
                     })
             }
             BucketSel::Id(id) => read_bucket_by_id(snap, scope, id).await?,

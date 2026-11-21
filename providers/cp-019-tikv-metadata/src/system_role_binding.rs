@@ -19,8 +19,10 @@
 //!     loser's `AUZ_POLICY_CHANGED`; present at the start is `AUZ_DENIED`. A first grant whose commit conflicts (the
 //!     marker or the T2 head inserted by a concurrent one) is `AUZ_POLICY_CHANGED` too, so of two concurrent first grants
 //!     exactly one commits.
-//! - **What** (ruling items 3 and 4). Role exactly `system.super-admin`, scope `System` with no tenant, namespace, bucket
-//!   or prefix, no conditions; a first grant carries no `not_after` either (a later grant may, decided on trusted time by
+//! - **What** (ruling items 3 and 4). Role one of [`GRANTABLE_ROLES`] (S5.8 slice 3: `system.infrastructure-admin` on
+//!   `SuperAdmin` grounds only), scope `System` with no tenant, namespace, bucket or prefix, no conditions. A first grant
+//!   names `system.super-admin` only (nv-stx7 SEAM-14 ruling 19 Nov, S4.2-D items 2-4): any other role on the
+//!   first-grant ground is `AUZ_ESCALATION_REJECTED` before the marker is read; a first grant carries no `not_after` either (a later grant may, decided on trusted time by
 //!   `decide`). The target is an existing `Active` system-home principal other than the caller (its exact `0x04` read
 //!   locked, so a concurrent disable conflicts): self is `AUZ_ESCALATION_REJECTED`, anything else `AUZ_NOT_FOUND`.
 //! - **The binding.** Its ID is the dispatch's CommitId, a fresh CSPRNG Id128 the storage kernel drew (as
@@ -54,8 +56,16 @@ use crate::role_binding_admin::BINDINGS_MAX;
 use crate::scope_limits::{locked_system_facts, system_rows_unread};
 use crate::system_authz::SystemAuthzFacts;
 
-/// The one role this route grants: the built-in `system.super-admin` (SEAM-14 §3.9 row 1).
+/// The built-in `system.super-admin` (SEAM-14 §3.9 row 1): the one role the system root's first grant may name, and the
+/// only role whose holder holds the create action.
 pub const GRANTABLE: [u8; 16] = nv_stx_auth::catalogue::ROLE_SYSTEM_SUPER_ADMIN;
+
+/// The roles a super administrator's grant may name (S5.8 slice 3): `system.super-admin` and
+/// `system.infrastructure-admin` (SEAM-14 §3.9 rows 1 and 3). Every other role is `AUZ_ESCALATION_REJECTED`.
+pub const GRANTABLE_ROLES: [[u8; 16]; 2] = [
+    GRANTABLE,
+    nv_stx_auth::catalogue::ROLE_SYSTEM_INFRASTRUCTURE_ADMIN,
+];
 
 /// The reason a first grant's audit event records (ruling item 3).
 pub const FIRST_GRANT_REASON: &str = "first-super-admin";
@@ -90,6 +100,8 @@ pub struct SystemGrantAudit {
     pub binding: RoleBindingId,
     /// The principal granted.
     pub subject: PrincipalId,
+    /// The role granted (one of [`GRANTABLE_ROLES`]).
+    pub role: RoleId,
     /// `true`: the root's first grant (reason [`FIRST_GRANT_REASON`]).
     pub first_grant: bool,
     /// The binding's expiry, Unix ns.
@@ -144,12 +156,13 @@ fn checked(
             && s.bucket_id.is_empty()
             && s.prefix.is_empty()
     });
-    if spec.role.as_bytes() != &GRANTABLE || !system_only || !spec.conditions.is_empty() {
+    let grantable = GRANTABLE_ROLES.contains(spec.role.as_bytes());
+    if !grantable || !system_only || !spec.conditions.is_empty() {
         tracing::info!(
-            super_admin = spec.role.as_bytes() == &GRANTABLE,
+            grantable_role = grantable,
             system_scope = system_only,
             conditions = spec.conditions.len(),
-            "system grant refused: only system.super-admin at the System scope, unconditioned, is granted here"
+            "system grant refused: only system.super-admin or system.infrastructure-admin at the System scope, unconditioned, is granted here"
         );
         return Err(refuse(auz::AUZ_ESCALATION_REJECTED));
     }
@@ -171,7 +184,8 @@ fn checked(
 /// - `AUZ_DENIED`: no system-home `0x04` for the actor (before `decide`); `decide`'s code (`AUZ_DENIED`,
 ///   `AUZ_POLICY_CHANGED`, `AUZ_ESCALATION_REJECTED`, `AUZ_TIME_UNTRUSTED`, a dependency code); `AUZ_DEPENDENCY_UNAVAILABLE`
 ///   (or `MD_QUORUM_UNAVAILABLE`) when the System rows were not read whole.
-/// - A first grant: `AUZ_ESCALATION_REJECTED` with an expiry; `AUZ_DENIED` once the marker exists; `AUZ_POLICY_CHANGED`
+/// - A first grant: `AUZ_ESCALATION_REJECTED` for a role other than `system.super-admin` (no marker read or written)
+///   or with an expiry; `AUZ_DENIED` once the marker exists; `AUZ_POLICY_CHANGED`
 ///   when a concurrent first grant committed first (at the locked read or at the commit).
 /// - `AUZ_NOT_FOUND`: the subject is not an existing `Active` system-home principal.
 /// - `ERR_IDEMPOTENCY_KEY_REUSED`, `MD_BOUND_EXCEEDED`, `TEL_AUDIT_RESERVE_FULL`, the audit closure's refusal, `MD_CONFLICT`,
@@ -286,6 +300,14 @@ where
         return Err(refuse(auz::AUZ_DENIED));
     }
     let first_grant = grounds == SystemGrantGrounds::FirstGrant;
+    // SEAM-14 INV-AUZ-17: (nv-stx7 SEAM-14 ruling 19 Nov, S4.2-D items 2-4) the root's first grant is system.super-admin
+    // only; any other role on the first-grant ground is refused here, before the marker is read or written
+    if first_grant && spec.role.as_bytes() != &GRANTABLE {
+        tracing::info!(
+            "system first grant refused: the root's first grant is system.super-admin only"
+        );
+        return Err(refuse(auz::AUZ_ESCALATION_REJECTED));
+    }
     // (2) SEAM-20 INV-ERR-24: the key's first outcome, or a changed request refused, before the gate is read
     let idem_key = AdminIdempotencyKey {
         actor_id: *actor.as_bytes(),
@@ -371,7 +393,7 @@ where
     let row = RoleBinding {
         binding_id: binding.as_bytes().to_vec(),
         subject: Some(Subject::PrincipalId(subject.as_bytes().to_vec())),
-        role_id: GRANTABLE.to_vec(),
+        role_id: spec.role.as_bytes().to_vec(),
         scope: Some(BindingScope {
             kind: BindingScopeKind::System as i32,
             tenant_id: Vec::new(),
@@ -405,6 +427,7 @@ where
     let (draft, audit_event_id) = audit(&SystemGrantAudit {
         binding,
         subject,
+        role: spec.role,
         first_grant,
         not_after_ns: spec.not_after_ns,
     })?;
@@ -425,6 +448,7 @@ where
             audit_commit_order: at.seq,
             committed_unix_ms: idem.committed_unix_ms,
             resource_id: binding.as_bytes().to_vec(),
+            answer: Vec::new(),
         }),
         None,
     )?;

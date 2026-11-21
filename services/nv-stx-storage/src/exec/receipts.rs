@@ -141,6 +141,36 @@ impl ReceiptBook {
         })
     }
 
+    /// S3.3 (WP-D2-03 tasks 1-2, SEAM-16 §3.16.1): the receipts of a stored binding's `object.pre-publish` gate on a
+    /// resolving host, minted on `node`. Authorship is the binding the bucket's records name, never the gate's answer:
+    /// its ID, its generation and the release it pins, at the binding-set generation of the head row read with it; the
+    /// configuration digest frames the binding's validated settings. Reuse is off. `None` when an ID or a generation is
+    /// not valid (a binding-set generation of 0, a binding not named by a stored read, included).
+    pub(crate) fn for_binding(node: NodeId, b: &super::binding_gate::Bound) -> Option<Self> {
+        let settings: &[u8] = b.settings.as_deref().unwrap_or_default();
+        let config_digest = framed(
+            b"nv-stx.binding.config.v1",
+            &[&b.release, &b.generation.to_be_bytes(), settings],
+        );
+        Some(Self {
+            authorship: SessionAuthorship {
+                issued_by: ServiceInstanceRef {
+                    node,
+                    role: ServiceRole::Storage,
+                },
+                worker: None,
+                binding: BindingId::from_bytes(b.binding).ok()?,
+                binding_generation: BindingGeneration::new(b.generation)?,
+                release_digest: ArtifactDigest(b.release),
+                config_digest,
+            },
+            binding_set_generation: BindingSetGeneration::new(b.set_generation)?,
+            reuse_ms: None,
+            clock: unix_ms,
+            kept: Mutex::new(VecDeque::new()),
+        })
+    }
+
     /// The facts of candidate `c` (generation `candidate`, logical bytes digesting to `content_digest`) under `ctx`.
     pub(crate) fn facts(
         &self,
@@ -192,44 +222,50 @@ impl ReceiptBook {
     }
 
     /// WP-D2-03 task 2: the kernel's release decision for `f` (SEAM-05 §3.13, `validate-before-publication`). The
-    /// required set is the bed binding's pre-publish gate at the book's binding-set generation, and `receipt` is the
-    /// receipt that answered it, if one was minted. A `reused` receipt counts for `f`'s candidate, because the whole
-    /// §3.16.1 predicate has just matched it to that candidate. Logged with one line.
+    /// required set is `prior`'s gates (S3.3 G6: the request's earlier required gates, [`prior_receipts`]) and this
+    /// book's binding's `f.hook` gate, at the book's binding-set generation; `receipt` is the receipt that answered this
+    /// gate, if one was minted. A `reused` receipt counts for `f`'s candidate, because the whole §3.16.1 predicate has
+    /// just matched it to that candidate. Logged with one line.
     pub(crate) fn release(
         &self,
         f: &CandidateFacts,
         receipt: Option<&ProcessingReceipt>,
         reused: bool,
+        prior: &Prior,
     ) -> ReleaseDecision {
-        let required = RequiredReceiptSet {
-            binding_set_generation: self.binding_set_generation,
-            gates: vec![RequiredGate {
-                binding: self.authorship.binding,
-                hook: f.hook.code(),
-            }],
-        };
-        let receipts: Vec<GateReceipt> = receipt
-            .map(|r| GateReceipt {
-                receipt: r.receipt,
-                binding: r.binding,
-                hook: r.hook.code(),
-                candidate: if reused { f.candidate } else { r.candidate },
-                binding_set_generation: r.binding_set_generation,
-                evidence: r.evidence,
-                expires_at_ms: r.expires_at_ms,
-            })
-            .into_iter()
-            .collect();
-        let d = decide(required, f.candidate, &receipts, (self.clock)());
-        tracing::info!(
-            candidate = %f.candidate,
-            state = ?d.state,
-            evidence = ?d.evidence,
-            receipts = d.receipts.len(),
+        let mut gates = prior.gates.clone();
+        gates.push(self.gate(f.hook));
+        let mut receipts = prior.receipts.clone();
+        receipts.extend(receipt.map(|r| GateReceipt {
+            candidate: if reused { f.candidate } else { r.candidate },
+            ..gate_receipt(r)
+        }));
+        check_required_receipts(
+            self.binding_set_generation,
+            gates,
+            f.candidate,
+            &receipts,
+            (self.clock)(),
             reused,
-            "exec: release decision"
-        );
-        d
+        )
+    }
+
+    /// The required gate this book's binding answers for `hook` (S3.3 G6).
+    pub(crate) fn gate(&self, hook: HookId) -> RequiredGate {
+        RequiredGate {
+            binding: self.authorship.binding,
+            hook: hook.code(),
+        }
+    }
+
+    /// The binding-set generation this book's receipts are minted at.
+    pub(crate) fn set_generation(&self) -> BindingSetGeneration {
+        self.binding_set_generation
+    }
+
+    /// This book's clock, Unix ms.
+    pub(crate) fn now_ms(&self) -> u64 {
+        (self.clock)()
     }
 
     /// Mints the receipt for the gate's answer on `f` (`Ok` the published metadata, `Err` the refusal's code), logs it,
@@ -246,10 +282,31 @@ impl ReceiptBook {
             Err(c) if *c == ext::EXT_HOOK_INDETERMINATE => Verdict::Indeterminate,
             Err(_) => Verdict::Error,
         };
+        let r = self.mint_answer(f, verdict, 0)?;
+        if let (Ok(md), Some(ms)) = (answer, self.reuse_ms)
+            && let Some(until) = Instant::now().checked_add(Duration::from_millis(ms))
+            && let Ok(mut kept) = self.kept.lock()
+        {
+            if kept.len() == KEEP_MAX {
+                kept.pop_front();
+            }
+            kept.push_back((r.clone(), md.clone(), until));
+        }
+        Some(r)
+    }
+
+    /// Mints and logs the receipt of `verdict` on `f`, the gate having inspected `inspected_bytes` of the candidate's
+    /// bytes (a gate that may read bytes is `clean` only when it covered all of them, §3.16.2). `None` as [`Self::record`].
+    fn mint_answer(
+        &self,
+        f: &CandidateFacts,
+        verdict: Verdict,
+        inspected_bytes: u64,
+    ) -> Option<ProcessingReceipt> {
         let id = ids::mint::<Storage, ReceiptKind>(&mut super::entropy::OsEntropy::new()).ok()?;
         let report = GateReport {
             verdict,
-            inspected_bytes: 0,
+            inspected_bytes,
             formats: Vec::new(),
             engines: Vec::new(),
         };
@@ -274,17 +331,96 @@ impl ReceiptBook {
             expires_at_ms = r.expires_at_ms,
             "exec: receipt minted for a gate answer"
         );
-        if let (Ok(md), Some(ms)) = (answer, self.reuse_ms)
-            && let Some(until) = Instant::now().checked_add(Duration::from_millis(ms))
-            && let Ok(mut kept) = self.kept.lock()
-        {
-            if kept.len() == KEEP_MAX {
-                kept.pop_front();
-            }
-            kept.push_back((r.clone(), md.clone(), until));
-        }
         Some(r)
     }
+}
+
+/// The facts the kernel aggregates from receipt `r` (SEAM-05 §3.13).
+fn gate_receipt(r: &ProcessingReceipt) -> GateReceipt {
+    GateReceipt {
+        receipt: r.receipt,
+        binding: r.binding,
+        hook: r.hook.code(),
+        candidate: r.candidate,
+        binding_set_generation: r.binding_set_generation,
+        evidence: r.evidence,
+        expires_at_ms: r.expires_at_ms,
+    }
+}
+
+/// S3.3 (WP-D2-03; SEAM-05 §3.13 G6, SEAM-16 INV-EXT-18): a required gate a whole PUT's plan runs before its release
+/// decision (`put.admit`, `put.inspect`), with the receipt book of the stored binding that answers it. `answered` is how
+/// many of the candidate's bytes the gate inspected when it answered Continue; `None` until it has. A gate in the plan
+/// that never continued stays in the required set with no receipt, so the release refuses: a required gate is never
+/// dropped because it did not run.
+#[derive(Clone, Debug)]
+pub(crate) struct PriorGate {
+    pub(crate) book: std::sync::Arc<ReceiptBook>,
+    pub(crate) hook: HookId,
+    pub(crate) answered: Option<u64>,
+}
+
+/// The required gates and receipts of a request's [`PriorGate`]s for one candidate ([`prior_receipts`]).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Prior {
+    pub(crate) gates: Vec<RequiredGate>,
+    pub(crate) receipts: Vec<GateReceipt>,
+}
+
+/// S3.3 G6: the required gates of `prior`, and the receipt of each one that continued, minted now for candidate `c`
+/// (generation `candidate`, logical bytes digesting to `content_digest`) under `ctx`, authored by its binding. A gate's
+/// answer is the one it gave this same request earlier; it covers this candidate because no other candidate exists for
+/// the request. A receipt the kernel cannot mint is missing, and the release refuses.
+pub(crate) fn prior_receipts(
+    prior: &[PriorGate],
+    ctx: &RequestContext,
+    c: &Candidate<'_>,
+    candidate: InternalGenerationId,
+    content_digest: [u8; 32],
+) -> Prior {
+    let mut out = Prior::default();
+    for p in prior {
+        out.gates.push(p.book.gate(p.hook));
+        if let Some(inspected) = p.answered {
+            let f = p.book.facts(ctx, c, candidate, content_digest, p.hook);
+            out.receipts.extend(
+                p.book
+                    .mint_answer(&f, Verdict::Allow, inspected)
+                    .as_ref()
+                    .map(gate_receipt),
+            );
+        }
+    }
+    out
+}
+
+/// Guard G6 (SEAM-05 §3.13, SEAM-16 §3.15 `check_required_receipts`, INV-EXT-18): the kernel's release decision for
+/// `candidate` over every gate in `gates` at binding-set generation `set`. It releases only when each gate has a clean,
+/// unexpired receipt bound to this exact candidate at `set`; a missing receipt, one for another candidate or a stale
+/// generation leaves its gate pending, and one gate's success never releases another's. Logged with one line.
+pub(crate) fn check_required_receipts(
+    set: BindingSetGeneration,
+    gates: Vec<RequiredGate>,
+    candidate: InternalGenerationId,
+    receipts: &[GateReceipt],
+    now_ms: u64,
+    reused: bool,
+) -> ReleaseDecision {
+    let required = RequiredReceiptSet {
+        binding_set_generation: set,
+        gates,
+    };
+    let d = decide(required, candidate, receipts, now_ms);
+    tracing::info!(
+        candidate = %candidate,
+        state = ?d.state,
+        evidence = ?d.evidence,
+        gates = d.required.gates.len(),
+        receipts = d.receipts.len(),
+        reused,
+        "exec: release decision"
+    );
+    d
 }
 
 #[cfg(test)]
@@ -417,10 +553,13 @@ mod tests {
         let b = ReceiptBook::with_clock(id(1), [0x5A; 32], 1, Some(500), || 1_000).unwrap();
         let f = facts(&b);
         // DENY: no receipt (the kernel could not mint one) leaves the gate pending
-        assert_eq!(b.release(&f, None, false).state, ReleaseState::Pending);
+        assert_eq!(
+            b.release(&f, None, false, &Prior::default()).state,
+            ReleaseState::Pending
+        );
         // ALLOW: the gate's clean receipt for this candidate releases it
         let clean = b.record(&f, &Ok(published())).unwrap();
-        let d = b.release(&f, Some(&clean), false);
+        let d = b.release(&f, Some(&clean), false, &Prior::default());
         assert_eq!(
             (d.state, d.receipts.clone()),
             (ReleaseState::Released, vec![clean.receipt])
@@ -428,12 +567,12 @@ mod tests {
         // DENY: a receipt that is not clean refuses with its own state
         let deny = b.record(&f, &Err(ext::EXT_HOOK_DENIED)).unwrap();
         assert_eq!(
-            b.release(&f, Some(&deny), false).state,
+            b.release(&f, Some(&deny), false, &Prior::default()).state,
             ReleaseState::Denied
         );
         let error = b.record(&f, &Err(ext::EXT_HOOK_TIMEOUT)).unwrap();
         assert_eq!(
-            b.release(&f, Some(&error), false).state,
+            b.release(&f, Some(&error), false, &Prior::default()).state,
             ReleaseState::Error
         );
         // DENY: a fresh receipt for another candidate is missing for this one
@@ -442,20 +581,118 @@ mod tests {
             ..f
         };
         assert_eq!(
-            b.release(&other, Some(&clean), false).state,
+            b.release(&other, Some(&clean), false, &Prior::default())
+                .state,
             ReleaseState::Pending
         );
         // ALLOW: a reused receipt counts for the candidate the predicate matched it to
         assert_eq!(
-            b.release(&other, Some(&clean), true).state,
+            b.release(&other, Some(&clean), true, &Prior::default())
+                .state,
             ReleaseState::Released
         );
         // DENY: a clean receipt past its expiry is expired
         let late = ReceiptBook::with_clock(id(1), [0x5A; 32], 1, Some(500), || 1_500).unwrap();
         assert_eq!(
-            late.release(&f, Some(&clean), false).state,
+            late.release(&f, Some(&clean), false, &Prior::default())
+                .state,
             ReleaseState::Expired
         );
+    }
+
+    // S3.3 G6 (SEAM-05 §3.13, SEAM-16 INV-EXT-18), ALLOW and DENY: a required non-pre-publish gate (put.admit, then
+    // put.inspect) answered by its own binding before the pre-publish gate
+    #[test]
+    fn g6_releases_only_on_every_required_gate_s_receipt_for_this_candidate() {
+        use nv_stx_types::processing::ReleaseState;
+        let at =
+            |generation| ReceiptBook::with_clock(id(1), [0xAD; 32], generation, None, || 1_000);
+        let admit = at(1).unwrap();
+        let pre = ReceiptBook::with_clock(id(1), [0x5A; 32], 1, None, || 1_000).unwrap();
+        let f = facts(&pre);
+        let hook = |n| HookId::from_name(n).unwrap();
+        let admit_f = CandidateFacts {
+            hook: hook("put.admit"),
+            ..f
+        };
+        let pr = pre.record(&f, &Ok(published())).unwrap();
+        let prior = |receipts: Vec<GateReceipt>| Prior {
+            gates: vec![admit.gate(hook("put.admit"))],
+            receipts,
+        };
+        let ar = gate_receipt(&admit.mint_answer(&admit_f, Verdict::Allow, 0).unwrap());
+        // ALLOW: both required gates hold a clean receipt for this candidate: released on both, in gate order
+        let d = pre.release(&f, Some(&pr), false, &prior(vec![ar]));
+        assert_eq!(
+            (d.state, d.receipts.clone(), d.required.gates.len()),
+            (ReleaseState::Released, vec![ar.receipt, pr.receipt], 2)
+        );
+        // DENY: the put.admit receipt is missing; pre-publish's own success does not release the candidate
+        assert_eq!(
+            pre.release(&f, Some(&pr), false, &prior(Vec::new())).state,
+            ReleaseState::Pending
+        );
+        // DENY: a stale put.admit receipt (another binding-set generation) counts as missing
+        let stale = at(2).unwrap();
+        let stale_r = gate_receipt(
+            &stale
+                .mint_answer(
+                    &CandidateFacts {
+                        binding_set_generation: stale.set_generation(),
+                        ..admit_f
+                    },
+                    Verdict::Allow,
+                    0,
+                )
+                .unwrap(),
+        );
+        assert_eq!(
+            pre.release(&f, Some(&pr), false, &prior(vec![stale_r]))
+                .state,
+            ReleaseState::Pending
+        );
+        // DENY: a put.admit receipt for another candidate counts as missing
+        let elsewhere = gate_receipt(
+            &admit
+                .mint_answer(
+                    &CandidateFacts {
+                        candidate: id(0x44),
+                        ..admit_f
+                    },
+                    Verdict::Allow,
+                    0,
+                )
+                .unwrap(),
+        );
+        assert_eq!(
+            pre.release(&f, Some(&pr), false, &prior(vec![elsewhere]))
+                .state,
+            ReleaseState::Pending
+        );
+        // put.inspect may read bytes: DENY on a first window that did not cover the candidate (§3.16.2, no clean verdict
+        // without coverage); ALLOW once it covered all 3 bytes, with no pre-publish gate at all
+        let inspect_f = CandidateFacts {
+            hook: hook("put.inspect"),
+            ..f
+        };
+        let only = |inspected| {
+            let r = gate_receipt(
+                &admit
+                    .mint_answer(&inspect_f, Verdict::Allow, inspected)
+                    .unwrap(),
+            );
+            check_required_receipts(
+                admit.set_generation(),
+                vec![admit.gate(hook("put.inspect"))],
+                f.candidate,
+                &[r],
+                admit.now_ms(),
+                false,
+            )
+            .state
+        };
+        assert_ne!(only(1), ReleaseState::Released);
+        assert_eq!(only(3), ReleaseState::Released);
     }
 
     #[test]

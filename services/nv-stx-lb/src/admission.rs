@@ -172,6 +172,9 @@ pub(crate) struct Identity {
         allow(dead_code, reason = "only the CP-021 refresh polls on it")
     )]
     pub(crate) issued_at_ms: u64,
+    /// (CT-ID-12) The decision `admission_result` verified as: each Ready session's revocation gate also holds the lb's
+    /// own decision to the feed, so a revoked lb fences itself (SEAM-13 INV-ID-11) whatever storage's feed has applied.
+    pub(crate) decision: Arc<nv_stx_identity::decision::AdmissionDecision>,
 }
 
 /// What a served decision's terms are, once it verified ([`served_terms`]).
@@ -179,6 +182,7 @@ struct ServedTerms {
     admission_ref: AdmissionRef,
     issued_at_ms: u64,
     not_after_ms: u64,
+    decision: Arc<nv_stx_identity::decision::AdmissionDecision>,
 }
 
 /// WP-D3-17 L2: an agent-served decision `bytes` for this lb, checked in full at `now_ms` (the checks the provisioned
@@ -240,6 +244,7 @@ fn served_terms(
         },
         issued_at_ms: d.common.issued_at_ms,
         not_after_ms: d.common.not_after_ms,
+        decision: Arc::new(d.clone()),
     })
 }
 
@@ -282,6 +287,7 @@ impl Identity {
             bundle_generation: self.bundle_generation,
             service_key: Arc::clone(&self.service_key),
             service_cert_chain: self.service_cert_chain.clone(),
+            decision: t.decision,
         })
     }
 }
@@ -518,6 +524,7 @@ pub(crate) fn load(
         bundle_generation: BED_TRUST_BUNDLE_GENERATION,
         service_key: Arc::new(service_key),
         service_cert_chain: chain,
+        decision: Arc::new(d.clone()),
     })
 }
 
@@ -722,7 +729,7 @@ pub(crate) fn load_product(
     };
     // the decision's not_after, for the start log: the decision just verified, verified again under the same members
     // (WP-D3-17 L2: and its issued_at, the agent poll's period)
-    let (not_after_ms, issued_at_ms) = {
+    let (not_after_ms, issued_at_ms, decision) = {
         let keys = peers.member_keys();
         let never = |_: &[u8; 16], _: u64| false;
         let ctx = VerifyContext {
@@ -741,6 +748,7 @@ pub(crate) fn load_product(
                 (
                     v.decision.common.not_after_ms,
                     v.decision.common.issued_at_ms,
+                    Arc::new(v.decision),
                 )
             })
             .map_err(|e| field("identity.store.admission_result", decision_rule(e)))?
@@ -763,6 +771,7 @@ pub(crate) fn load_product(
             bundle_generation: bundle.generation(),
             service_key: Arc::new(keystore),
             service_cert_chain: chain,
+            decision,
         },
         anchors,
         bundle.clone(),
@@ -831,6 +840,7 @@ impl ProductBase {
             bundle_generation: self.bundle_generation,
             service_key: Arc::clone(&self.keystore),
             service_cert_chain: self.chain.clone(),
+            decision: t.decision,
         })
     }
 }

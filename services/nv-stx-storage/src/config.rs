@@ -101,8 +101,9 @@ pub(crate) struct Values {
     #[cfg(not(feature = "bed-file-identity"))]
     #[serde(default)]
     topology: Option<TopologyValues>,
-    /// PILOT: the per-namespace profile switches ([`NamespaceProfiles`]). Bed build only.
-    #[cfg(feature = "bed-config-source")]
+    /// PILOT: the per-namespace profile switches ([`NamespaceProfiles`]). A bed build accepts every switch; S6.29 P5
+    /// (q150): a `data-path` product build accepts only `writer_lock_acquire` (any other key is unknown, exit 78).
+    #[cfg(any(feature = "bed-config-source", feature = "data-path"))]
     #[serde(default)]
     namespace_profiles: NamespaceProfiles,
     /// WP-D1-07 slice 2: the development gate ([`DevGateValues`]). Only a `dev-gate` build accepts it; every other
@@ -115,6 +116,11 @@ pub(crate) struct Values {
     #[cfg(feature = "dev-worker")]
     #[serde(default)]
     dev_worker: Option<DevWorkerValues>,
+    /// S4.23 task 5 slice 1c: the product's webhook destinations ([`WebhookEgressValues`]); only a `data-path` build
+    /// accepts it (every other build: unknown key, exit 78).
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    webhook_egress: Option<WebhookEgressValues>,
     /// BENCH CEILING ONLY, NOT CRASH-SAFE ([`BENCH_ACK_KEY`]): only a `bench-ack-before-publish` build accepts it; every
     /// other build refuses it as an unknown key (exit 78). Even there it takes effect only with the environment marker
     /// (`exec::bench_ack::gate`).
@@ -188,7 +194,7 @@ pub(crate) struct Values {
     /// S6.29 q121 ([`DATA_DIRECT_MIN_OBJECT_BYTES_KEY`]; Rob, "ship whatever is fastest"): the PUT size gate. A PUT
     /// (or part) of at least this many declared bytes writes its records `O_DIRECT`, a smaller one buffered; 0 is the
     /// gate off (every PUT on `data_write_direct`). 4 MiB to 5 GiB or 0; absent: the engine's per-arch default
-    /// (`EngineLimits::DEFAULT`: 128 MiB on x86_64, off elsewhere, rwx4 counted). `data-path` builds only (every other build: unknown key, exit 78).
+    /// (`EngineLimits::DEFAULT`: 64 MiB on x86_64, off elsewhere; q121g). `data-path` builds only (every other build: unknown key, exit 78).
     #[cfg(feature = "data-path")]
     #[serde(default)]
     data_direct_min_object_bytes: Option<u64>,
@@ -255,6 +261,17 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default)]
     scrub: ScrubValues,
+    /// S3.8 (`[plugins] capabilities`, [`PLUGIN_CAPABILITIES_KEY`]): the operator's grant to bound plugin workers on the
+    /// product binding route. `data-path` builds only (every other build: unknown key, exit 78).
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    plugins: PluginsValues,
+    /// S4.4 task 5b (`[rebalance] bytes_per_pass`, XO MAJOR of 17 November 2026): the bytes one reclaimer pass may move
+    /// off pools past high-water to pools below it; absent is 1 GiB, 0 is no rebalance. `data-path` builds only (every
+    /// other build: unknown key, exit 78); a negative or non-integer value refuses the start (exit 78).
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    rebalance: RebalanceValues,
     /// S4.12 slice 2 ([`crate::ec::EC_PROVIDER_KEY`]): the CP-012 provider library `ec_layout` codes with, loaded through
     /// the provider C ABI and pinned by its sha256. Only a `data-path` build accepts it; it is refused without
     /// `ec_layout` (the library is loaded only when the EC profile is selected).
@@ -299,6 +316,10 @@ pub(crate) struct Values {
     #[cfg(feature = "provider-cp-018")]
     #[serde(default)]
     authz: Option<AuthzValues>,
+    /// S4.18 T2-0 ([`RECOVERY_PROVIDER_KEY`]): CP-005's `nvpv/1` socket and what its `HELLO` must prove. Every build
+    /// accepts it; absent, no backup session is opened and nothing is dialled.
+    #[serde(default)]
+    recovery_provider: Option<RecoveryProviderValues>,
     /// S4.13 slice 2 ([`SHIM_RELEASE_KEY`]; the SEAM-19 owner's ruling R34 (1), 16 November 2026): `[accelerators]
     /// shim_release`, the artifact digest of the installed `nvidia-shim` native-dependency release CP-015 activates
     /// with. Only a build with CP-015 accepts it (every other build: unknown key, exit 78); absent, CP-015's report is
@@ -306,6 +327,70 @@ pub(crate) struct Values {
     #[cfg(feature = "provider-cp-015")]
     #[serde(default)]
     accelerators: Option<AcceleratorsValues>,
+}
+
+/// The key path of CP-005's session table (S4.18 T2-0).
+pub(crate) const RECOVERY_PROVIDER_KEY: &str = "recovery_provider";
+
+/// `[recovery_provider]` (S4.18 T2-0; SEAM-24 §3.6): the CP-005 provider nv-stx-storage hosts over `nvpv/1`
+/// `nv-stx.recovery.v1`, on its socket unit's listener (SEAM-12 0x0062 `providers/cp-005/nvpv.sock`).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryProviderValues {
+    /// CP-005's `nvpv` socket; absolute, with no `.` or `..`.
+    socket: String,
+    /// CP-005's admitted release digest: 64 lower-case hex digits, not all zero.
+    release_digest: String,
+    /// The account CP-005 runs as, proved by the credentials of its `HELLO`.
+    provider_uid: u32,
+}
+
+/// The validated `[recovery_provider]` table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RecoveryProviderConfig {
+    /// CP-005's `nvpv` socket.
+    pub(crate) socket: PathBuf,
+    /// The release digest CP-005's `HELLO` must carry (SEAM-16 INV-EXT-42).
+    pub(crate) release_digest: [u8; 32],
+    /// The uid CP-005's `HELLO` credentials must name.
+    pub(crate) provider_uid: u32,
+}
+
+/// The longest socket path a `sockaddr_un` holds, its terminating NUL excluded.
+const SUN_PATH_MAX: usize = 107;
+
+/// The validated `[recovery_provider]` table, `None` when absent.
+fn recovery_provider(
+    v: Option<&RecoveryProviderValues>,
+) -> Result<Option<RecoveryProviderConfig>, StorageConfigError> {
+    let Some(v) = v else { return Ok(None) };
+    let socket = normalized_absolute(&v.socket, RECOVERY_PROVIDER_KEY)?;
+    if socket.as_os_str().len() > SUN_PATH_MAX {
+        return Err(field(
+            RECOVERY_PROVIDER_KEY,
+            "socket is longer than a unix socket path may be",
+        ));
+    }
+    let release_digest = hex_digest(RECOVERY_PROVIDER_KEY, &v.release_digest)?;
+    // SEAM-16 INV-EXT-42: an all-zero digest names no admitted release, so no HELLO could be checked against it
+    if release_digest == [0u8; 32] {
+        return Err(field(
+            RECOVERY_PROVIDER_KEY,
+            "release_digest must not be all zero",
+        ));
+    }
+    // (uid_t)-1 is the invalid uid, never an account
+    if v.provider_uid == u32::MAX {
+        return Err(field(
+            RECOVERY_PROVIDER_KEY,
+            "provider_uid must name an account, not the invalid uid 4294967295",
+        ));
+    }
+    Ok(Some(RecoveryProviderConfig {
+        socket,
+        release_digest,
+        provider_uid: v.provider_uid,
+    }))
 }
 
 /// S4.13 slice 2: `[accelerators]`; the table exists only to name the release, so `shim_release` is required in it.
@@ -320,6 +405,47 @@ struct AcceleratorsValues {
 #[cfg(feature = "provider-cp-015")]
 pub(crate) const SHIM_RELEASE_KEY: &str = nv_stx_config::admitted_native::SELECTOR_KEY;
 
+/// S3.8: the `[plugins]` table.
+#[cfg(feature = "data-path")]
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PluginsValues {
+    #[serde(default)]
+    capabilities: Vec<String>,
+}
+
+/// S3.8: the key path of the operator's grant to bound plugin workers ([`StorageConfig::plugin_capabilities`]).
+#[cfg(feature = "data-path")]
+pub(crate) const PLUGIN_CAPABILITIES_KEY: &str = "plugins.capabilities";
+
+/// S3.8: the capabilities `[plugins] capabilities` may name: those a worker unit implements
+/// (`nv_stx_extension::sandbox::unit_launch::UNIT_PLATFORM_CAPABILITIES`) except the webhook egress, which only the
+/// `[dev_worker]` route configures destinations for.
+#[cfg(feature = "data-path")]
+pub(crate) const PRODUCT_PLUGIN_CAPABILITIES: [&str; 3] =
+    ["log.emit", "metric.emit", "state.private"];
+
+/// S3.8: the operator's grant, checked: each name one of [`PRODUCT_PLUGIN_CAPABILITIES`], none twice.
+#[cfg(feature = "data-path")]
+fn plugin_capabilities(v: &PluginsValues) -> Result<Vec<String>, StorageConfigError> {
+    if v.capabilities
+        .iter()
+        .any(|c| !PRODUCT_PLUGIN_CAPABILITIES.contains(&c.as_str()))
+    {
+        return Err(field(
+            PLUGIN_CAPABILITIES_KEY,
+            "each must be one a bound worker is granted on this route (log.emit, metric.emit, state.private)",
+        ));
+    }
+    let mut seen = v.capabilities.clone();
+    seen.sort_unstable();
+    seen.dedup();
+    if seen.len() != v.capabilities.len() {
+        return Err(field(PLUGIN_CAPABILITIES_KEY, "names a capability twice"));
+    }
+    Ok(v.capabilities.clone())
+}
+
 /// S4.4 slice 2: the `[scrub]` table.
 #[cfg(feature = "data-path")]
 #[derive(Debug, Default, Deserialize)]
@@ -327,6 +453,30 @@ pub(crate) const SHIM_RELEASE_KEY: &str = nv_stx_config::admitted_native::SELECT
 struct ScrubValues {
     #[serde(default)]
     bytes_per_s: u64,
+}
+
+/// S4.4 task 5b: the `[rebalance]` table.
+#[cfg(feature = "data-path")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RebalanceValues {
+    #[serde(default = "rebalance_bytes_per_pass_default")]
+    bytes_per_pass: u64,
+}
+
+#[cfg(feature = "data-path")]
+impl Default for RebalanceValues {
+    fn default() -> Self {
+        Self {
+            bytes_per_pass: rebalance_bytes_per_pass_default(),
+        }
+    }
+}
+
+/// S4.4 task 5b: 1 GiB per reclaimer pass (one pass a minute: 60 GiB an hour off pools past high-water).
+#[cfg(feature = "data-path")]
+const fn rebalance_bytes_per_pass_default() -> u64 {
+    1 << 30
 }
 
 /// S4.2: `authz.cp018_provider`, the SEAM-02 `ProviderRef` (DM-CBE, 64 bytes as 128 lowercase hex digits, as the bed
@@ -494,6 +644,10 @@ struct MembershipValues {
     /// [`MEMBERSHIP_RELEASE_AFTER_KEY`]: T, the silence after which a member is released, in ms (default 600 000).
     #[serde(default = "release_after_ms_default")]
     release_after_ms: u64,
+    /// [`MEMBERSHIP_UNBLOCK_AFTER_KEY`]: the silence after which a released member's pending bucket list expires, in
+    /// ms (default 86 400 000, 24 h).
+    #[serde(default = "unblock_after_ms_default")]
+    unblock_after_ms: u64,
 }
 
 #[cfg(feature = "data-path")]
@@ -505,6 +659,7 @@ impl Default for MembershipValues {
             #[cfg(feature = "bed-config-source")]
             lease_renew_ms: lease_renew_ms_default(),
             release_after_ms: release_after_ms_default(),
+            unblock_after_ms: unblock_after_ms_default(),
         }
     }
 }
@@ -512,6 +667,11 @@ impl Default for MembershipValues {
 #[cfg(feature = "data-path")]
 fn release_after_ms_default() -> u64 {
     crate::exec::membership::DEFAULT_RELEASE_AFTER_MS
+}
+
+#[cfg(feature = "data-path")]
+fn unblock_after_ms_default() -> u64 {
+    crate::exec::membership::DEFAULT_UNBLOCK_AFTER_MS
 }
 
 #[cfg(feature = "bed-config-source")]
@@ -538,6 +698,13 @@ pub(crate) const MEMBERSHIP_LEASE_RENEW_KEY: &str = "membership.lease_renew_ms";
 /// S6.23 L1: every `data-path` build (a product build's TTL is the writer lease's default, 20 s).
 #[cfg(feature = "data-path")]
 pub(crate) const MEMBERSHIP_RELEASE_AFTER_KEY: &str = "membership.release_after_ms";
+
+/// The key path of the unblock timeout (q163 = B, the operator's ruling of 20 November 2026): how long a released
+/// member that still lists pending buckets must stay silent before an Active member expires its list (audited) and its
+/// buckets serve again. Default 24 h; refused at load below 3 600 000 ms (1 h) or below
+/// [`MEMBERSHIP_RELEASE_AFTER_KEY`]'s value (`crate::exec::membership::check_unblock_after`). Every `data-path` build.
+#[cfg(feature = "data-path")]
+pub(crate) const MEMBERSHIP_UNBLOCK_AFTER_KEY: &str = "membership.unblock_after_ms";
 
 /// Operator ruling q76 (9 November 2026): option (A)'s 1-sync form is on unless the values say `false`.
 #[cfg(feature = "data-path")]
@@ -1131,7 +1298,6 @@ fn dev_gate(
 }
 
 /// A release digest: exactly 64 lower-case hex digits.
-#[cfg(feature = "dev-gate")]
 fn hex_digest(key: &'static str, s: &str) -> Result<[u8; 32], StorageConfigError> {
     const RULE: &str = "release_digest must be 64 lower-case hex digits";
     let hex = s.as_bytes();
@@ -1185,8 +1351,9 @@ struct DevWorkerValues {
     #[serde(default)]
     output_grant: Option<String>,
     /// S4.23 piece B: the capabilities the operator grants the worker's binding, each one the worker unit's session
-    /// implements (`UNIT_PLATFORM_CAPABILITIES`: `log.emit`, `metric.emit`, `egress:https-webhook-v1`). Needs
-    /// `slot_uid`. Absent or empty: no grant, so every host call is denied, as before.
+    /// implements (`UNIT_PLATFORM_CAPABILITIES`: `log.emit`, `metric.emit`, `egress:https-webhook-v1`,
+    /// `state.private`). `egress:https-webhook-v1` needs `slot_uid`; (S3.8) without one the local route grants the
+    /// rest as far as local development implements them. Absent or empty: no grant, so every host call is denied.
     #[serde(default)]
     capabilities: Vec<String>,
     /// S4.23 piece B: the PEM certificates the webhook destinations' servers must chain to (never the OS store);
@@ -1204,12 +1371,16 @@ struct DevWorkerValues {
     /// required gate: a veto or a failure refuses the GET). Absent or `false`: no get.admit gate runs.
     #[serde(default)]
     get_admit: bool,
+    /// S3.8 slice 8: `true` also runs `put.inspect` on this worker on every whole PutObject's first window, before it
+    /// is staged (a required gate: a veto or a failure refuses the PUT). Absent or `false`: no put.inspect gate runs.
+    #[serde(default)]
+    put_inspect: bool,
 }
 
 /// S4.23 piece B: one webhook destination the operator configures for a namespace. A binding's settings name it; the
 /// broker signs with the key (a 0600 or 0400 regular file, never followed through a symlink) and the worker never
 /// sees it.
-#[cfg(feature = "dev-worker")]
+#[cfg(feature = "data-path")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WebhookDestinationValues {
@@ -1226,7 +1397,7 @@ struct WebhookDestinationValues {
 
 /// S4.23 piece B: a validated webhook destination; its key is read at start, by the broker's reader. `Debug` names the
 /// destination and its namespace only (the URL is class S3, the key file's path is not needed in a log).
-#[cfg(feature = "dev-worker")]
+#[cfg(feature = "data-path")]
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct DevWebhookDestination {
     pub(crate) name: String,
@@ -1235,7 +1406,7 @@ pub(crate) struct DevWebhookDestination {
     pub(crate) namespace: [u8; 16],
 }
 
-#[cfg(feature = "dev-worker")]
+#[cfg(feature = "data-path")]
 impl std::fmt::Debug for DevWebhookDestination {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DevWebhookDestination")
@@ -1245,13 +1416,34 @@ impl std::fmt::Debug for DevWebhookDestination {
     }
 }
 
-/// S4.23 piece B: the operator's webhook configuration of `[dev_worker]`.
-#[cfg(feature = "dev-worker")]
+/// S4.23 piece B: the operator's webhook configuration of `[dev_worker]` (S4.23 slice 1c: and of a product start's
+/// `[webhook_egress]`).
+#[cfg(feature = "data-path")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DevWebhooks {
     pub(crate) trust_anchors: PathBuf,
     pub(crate) destinations: Vec<DevWebhookDestination>,
 }
+
+/// S4.23 task 5 slice 1c: a product start's `[webhook_egress]`, the webhook destinations the bindings' workers may reach
+/// (each worker only its own namespace's, and only when its release declares `egress:https-webhook-v1`). Absent: no
+/// worker gets egress. A bad table refuses the start (exit 78); a key or anchor file that cannot be read stops it.
+#[cfg(feature = "data-path")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebhookEgressValues {
+    /// The PEM certificates the destinations' servers must chain to (never the OS store); absolute. Required with a
+    /// destination.
+    #[serde(default)]
+    webhook_trust_anchors: Option<String>,
+    /// The destinations (`[[webhook_egress.webhook_destination]]`), each for one namespace.
+    #[serde(default)]
+    webhook_destination: Vec<WebhookDestinationValues>,
+}
+
+/// The key path of a product start's webhook destinations (S4.23 task 5 slice 1c).
+#[cfg(feature = "data-path")]
+pub(crate) const WEBHOOK_EGRESS_KEY: &str = "webhook_egress";
 
 /// The key path of the supervised worker's table.
 #[cfg(feature = "dev-worker")]
@@ -1286,6 +1478,9 @@ pub(crate) struct DevWorkerConfig {
     pub(crate) pre_publish: bool,
     /// S3.8 slice 4: whether this worker also answers `get.admit` on every GET (`[dev_worker] get_admit`).
     pub(crate) get_admit: bool,
+    /// S3.8 slice 8: whether this worker also answers `put.inspect` on every whole PutObject's first window
+    /// (`[dev_worker] put_inspect`).
+    pub(crate) put_inspect: bool,
 }
 
 /// The validated `[dev_worker]` table; `gate_set` is whether `[dev_gate]` is present too (refused).
@@ -1332,6 +1527,7 @@ fn dev_worker(
         webhooks,
         pre_publish: v.pre_publish,
         get_admit: v.get_admit,
+        put_inspect: v.put_inspect,
     }))
 }
 
@@ -1351,17 +1547,42 @@ fn dev_worker_grant(
         return Err(field(
             DEV_WORKER_KEY,
             "capabilities: each must be one the worker unit implements (log.emit, metric.emit, \
-             egress:https-webhook-v1)",
+             egress:https-webhook-v1, state.private)",
         ));
     }
-    if !v.capabilities.is_empty() && !slot {
+    // S3.8: the local route applies a grant too (as far as local development implements it); the webhook egress is the
+    // worker unit route's only
+    if v.capabilities
+        .iter()
+        .any(|c| c == "egress:https-webhook-v1")
+        && !slot
+    {
         return Err(field(
             DEV_WORKER_KEY,
-            "capabilities need slot_uid: only the worker unit route applies a grant",
+            "capabilities: egress:https-webhook-v1 needs slot_uid (only the worker unit route has the egress)",
         ));
     }
-    if v.webhook_destination.is_empty() {
-        return Ok((v.capabilities.clone(), None));
+    Ok((
+        v.capabilities.clone(),
+        webhook_destinations(
+            DEV_WORKER_KEY,
+            v.webhook_trust_anchors.as_deref(),
+            &v.webhook_destination,
+        )?,
+    ))
+}
+
+/// S4.23 piece B (slice 1c: shared with the product's `[webhook_egress]`): the webhook destinations of table `key`.
+/// DENY (exit 78): a destination without trust anchors, a relative path, a namespace that is not an `ns_` ID, or two
+/// destinations of one name. No destination: `None`.
+#[cfg(feature = "data-path")]
+fn webhook_destinations(
+    key: &'static str,
+    trust_anchors: Option<&str>,
+    destination: &[WebhookDestinationValues],
+) -> Result<Option<DevWebhooks>, StorageConfigError> {
+    if destination.is_empty() {
+        return Ok(None);
     }
     let absolute = |p: &str| {
         let p = PathBuf::from(p);
@@ -1369,34 +1590,30 @@ fn dev_worker_grant(
             Ok(p)
         } else {
             Err(field(
-                DEV_WORKER_KEY,
+                key,
                 "webhook_trust_anchors and every key_file must be absolute paths",
             ))
         }
     };
-    let trust_anchors = match &v.webhook_trust_anchors {
+    let trust_anchors = match trust_anchors {
         Some(p) => absolute(p)?,
         None => {
             return Err(field(
-                DEV_WORKER_KEY,
+                key,
                 "a webhook_destination needs webhook_trust_anchors",
             ));
         }
     };
     let mut destinations: Vec<DevWebhookDestination> = Vec::new();
-    for d in &v.webhook_destination {
+    for d in destination {
         if destinations.iter().any(|e| e.name == d.name) {
             return Err(field(
-                DEV_WORKER_KEY,
+                key,
                 "webhook_destination: two destinations have one name",
             ));
         }
-        let namespace = nv_stx_types::id::NamespaceId::parse_text(&d.namespace).map_err(|_| {
-            field(
-                DEV_WORKER_KEY,
-                "webhook_destination: namespace is not an ns_ ID",
-            )
-        })?;
+        let namespace = nv_stx_types::id::NamespaceId::parse_text(&d.namespace)
+            .map_err(|_| field(key, "webhook_destination: namespace is not an ns_ ID"))?;
         destinations.push(DevWebhookDestination {
             name: d.name.clone(),
             url: d.url.clone(),
@@ -1404,13 +1621,10 @@ fn dev_worker_grant(
             namespace: *namespace.as_bytes(),
         });
     }
-    Ok((
-        v.capabilities.clone(),
-        Some(DevWebhooks {
-            trust_anchors,
-            destinations,
-        }),
-    ))
+    Ok(Some(DevWebhooks {
+        trust_anchors,
+        destinations,
+    }))
 }
 
 /// The validated `[dev_gate] buckets` list (WP-D1-07 task 3, interim); `None` binds every bucket.
@@ -1435,36 +1649,43 @@ pub(crate) const GET_WHOLE_DIGEST_ON_KEY: &str = "namespace_profiles.get_whole_d
 pub(crate) const MAX_GET_WHOLE_DIGEST_ON: usize = 1024;
 
 /// PILOT (XO, 7 November 2026; the operator's "faster than MinIO" directive, item B2): the per-namespace profile
-/// switches storage applies. Accepted only in a `bed-config-source` build; every other build refuses it as an unknown
-/// key (exit 78).
-#[cfg(feature = "bed-config-source")]
+/// switches storage applies. A `bed-config-source` build accepts every switch; S6.29 P5 (q150, Rob 18 Nov: move the
+/// bed-only write-path features into the shipped build): a `data-path` product build accepts only
+/// `writer_lock_acquire`, and refuses every other switch as an unknown key (exit 78). A build with neither refuses the
+/// table as an unknown key.
+#[cfg(any(feature = "bed-config-source", feature = "data-path"))]
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NamespaceProfiles {
     /// The namespaces (SEAM-02 canonical text) whose whole-object GET also checks the version's `payload_sha256`
     /// (switch ON). Every other namespace skips it (OFF, the default since B2); the per-record CRC-32C still verifies
     /// every byte before it is sent.
+    #[cfg(feature = "bed-config-source")]
     #[serde(default)]
     get_whole_digest_on: Vec<String>,
     /// B4 (PILOT, XO 7 November 2026): the largest whole PUT stored inline in its version, in bytes, for every
     /// namespace ([`INLINE_MAX_KEY`]); 0 never inlines, at most SEAM-03's `INLINE_PAYLOAD_MAX`. Absent: the engine
     /// default (`EngineLimits::DEFAULT.inline_max`).
+    #[cfg(feature = "bed-config-source")]
     #[serde(default)]
     inline_max_bytes: Option<u64>,
     /// S4.2 slice (d) (`namespace_profiles.content_type_index`): run the built-in content_type index consumer for every
     /// namespace (every PUT and Complete then also writes its `object.committed` event). Absent or false: off, no path
     /// changes.
+    #[cfg(feature = "bed-config-source")]
     #[serde(default)]
     content_type_index: bool,
     /// S4.2 (h) (`namespace_profiles.size_index`): the same consumer also writes the built-in size index (the
     /// version's logical length) for every namespace (every PUT and Complete then also writes its `object.committed`
     /// event). Absent or false: off.
+    #[cfg(feature = "bed-config-source")]
     #[serde(default)]
     size_index: bool,
     /// S4.6 (XO ruling, 9 November 2026; [`WRITER_LOCK_ACQUIRE_KEY`]): storage serves a writer-lock acquire. Absent or
     /// false (the default until slice 3 brings the holder's PUT under its lock and the break path): every acquire is
     /// refused `ERR_UNSUPPORTED`; heartbeat and release are served either way, so a lock taken while it was on can
-    /// always be released.
+    /// always be released. S6.29 P5: a product build reads it too; there the acquire also needs SEAM-06 trusted time
+    /// (`writer_lock_time_gate`, `ERR_FEATURE_UNQUALIFIED` without it).
     #[serde(default)]
     writer_lock_acquire: bool,
 }
@@ -2102,7 +2323,8 @@ pub(crate) struct StorageConfig {
     #[cfg(feature = "bed-config-source")]
     pub(crate) size_index: bool,
     /// S4.6: a writer-lock acquire is served ([`WRITER_LOCK_ACQUIRE_KEY`]); false (the default) refuses every acquire.
-    #[cfg(feature = "bed-config-source")]
+    /// S6.29 P5: read by the product start too.
+    #[cfg(any(feature = "bed-config-source", feature = "data-path"))]
     pub(crate) writer_lock_acquire: bool,
     /// WP-D1-07 slice 2: the development gate ([`DEV_GATE_KEY`]); `None` keeps the zero-plugin host.
     #[cfg(feature = "dev-gate")]
@@ -2113,6 +2335,9 @@ pub(crate) struct StorageConfig {
     /// WP-D1-07 task 2 t2b: the supervised local-development worker ([`DEV_WORKER_KEY`]); `None`: none.
     #[cfg(feature = "dev-worker")]
     pub(crate) dev_worker: Option<DevWorkerConfig>,
+    /// S4.23 task 5 slice 1c: the product's webhook destinations ([`WEBHOOK_EGRESS_KEY`]); `None`: no worker egress.
+    #[cfg(feature = "data-path")]
+    pub(crate) webhook_egress: Option<DevWebhooks>,
     /// The bench ceiling switch ([`BENCH_ACK_KEY`]); the start refuses it without the environment marker.
     #[cfg(feature = "bench-ack-before-publish")]
     pub(crate) bench_ack_before_publish: bool,
@@ -2157,6 +2382,14 @@ pub(crate) struct StorageConfig {
     /// S4.4 slice 2: the scrub's bytes per second (`[scrub] bytes_per_s`); 0 (the default) is off.
     #[cfg(feature = "data-path")]
     pub(crate) scrub_bytes_per_s: u64,
+    /// S3.8: the capabilities the operator grants bound plugin workers on the product binding route
+    /// ([`PLUGIN_CAPABILITIES_KEY`]). A worker gets the ones its release also requests (SEAM-16 INV-EXT-14: no input
+    /// adds a capability); empty (the default) grants none, so every host call is denied.
+    #[cfg(feature = "data-path")]
+    pub(crate) plugin_capabilities: Vec<String>,
+    /// S4.4 task 5b: the rebalance's bytes per reclaimer pass (`[rebalance] bytes_per_pass`); 1 GiB by default, 0 off.
+    #[cfg(feature = "data-path")]
+    pub(crate) rebalance_bytes_per_pass: u64,
     /// S4.12 slice 2: the pinned CP-012 library ([`crate::ec::EC_PROVIDER_KEY`]); present only with `ec_layout`.
     #[cfg(feature = "data-path")]
     pub(crate) ec_provider: Option<crate::ec::EcProviderConfig>,
@@ -2212,12 +2445,17 @@ pub(crate) struct StorageConfig {
     /// S1.23 P6: the signed metadata catalog and its generation floor ([`CATALOG_KEY`]); `None` holds no stand-in. The
     /// product start loads it (P7b).
     pub(crate) catalog: Option<CatalogConfig>,
+    /// S4.18 T2-0: CP-005's session ([`RECOVERY_PROVIDER_KEY`]); `None`: no session, nothing dialled.
+    pub(crate) recovery_provider: Option<RecoveryProviderConfig>,
     /// S6.20 E3b-3: the namespace T1 audit reserve's budget in events ([`ONE_SYNC_AUDIT_RESERVE_KEY`]).
     #[cfg(feature = "bed-config-source")]
     pub(crate) one_sync_audit_reserve_events: u64,
     /// S6.23 M6a: T in ms ([`MEMBERSHIP_RELEASE_AFTER_KEY`]; S6.23 L1: every `data-path` build).
     #[cfg(feature = "data-path")]
     pub(crate) membership_release_after_ms: u64,
+    /// q163 = B: the unblock timeout in ms ([`MEMBERSHIP_UNBLOCK_AFTER_KEY`]; every `data-path` build).
+    #[cfg(feature = "data-path")]
+    pub(crate) membership_unblock_after_ms: u64,
     /// S6.23 C1: the writer lease's TTL in ms ([`MEMBERSHIP_LEASE_TTL_KEY`]).
     #[cfg(feature = "bed-config-source")]
     pub(crate) membership_lease_ttl_ms: u32,
@@ -2754,6 +2992,13 @@ fn parse_inner(
         {
             return Err(field(MEMBERSHIP_RELEASE_AFTER_KEY, rule));
         }
+        // q163 = B: the unblock timeout at least 1 h and at least T, refused at start, never clamped
+        if let Err(rule) = crate::exec::membership::check_unblock_after(
+            v.membership.unblock_after_ms,
+            v.membership.release_after_ms,
+        ) {
+            return Err(field(MEMBERSHIP_UNBLOCK_AFTER_KEY, rule));
+        }
     }
     // SEAM-14 INV-AUZ-62: (S4.2) refused at start when it does not spell one ProviderRef, never read as "no provider"
     #[cfg(feature = "provider-cp-018")]
@@ -2834,7 +3079,7 @@ fn parse_inner(
         content_type_index: v.namespace_profiles.content_type_index,
         #[cfg(feature = "bed-config-source")]
         size_index: v.namespace_profiles.size_index,
-        #[cfg(feature = "bed-config-source")]
+        #[cfg(any(feature = "bed-config-source", feature = "data-path"))]
         writer_lock_acquire: v.namespace_profiles.writer_lock_acquire,
         #[cfg(feature = "dev-gate")]
         dev_gate: dev_gate(v.dev_gate.as_ref())?,
@@ -2842,6 +3087,15 @@ fn parse_inner(
         dev_gate_buckets: dev_gate_buckets(v.dev_gate.as_ref())?,
         #[cfg(feature = "dev-worker")]
         dev_worker: dev_worker(v.dev_worker.as_ref(), v.dev_gate.is_some())?,
+        #[cfg(feature = "data-path")]
+        webhook_egress: match &v.webhook_egress {
+            None => None,
+            Some(w) => webhook_destinations(
+                WEBHOOK_EGRESS_KEY,
+                w.webhook_trust_anchors.as_deref(),
+                &w.webhook_destination,
+            )?,
+        },
         #[cfg(feature = "bench-ack-before-publish")]
         bench_ack_before_publish: v.bench_ack_before_publish,
         #[cfg(feature = "data-path")]
@@ -2878,6 +3132,10 @@ fn parse_inner(
         ec_layout,
         #[cfg(feature = "data-path")]
         scrub_bytes_per_s: v.scrub.bytes_per_s,
+        #[cfg(feature = "data-path")]
+        plugin_capabilities: plugin_capabilities(&v.plugins)?,
+        #[cfg(feature = "data-path")]
+        rebalance_bytes_per_pass: v.rebalance.bytes_per_pass,
         #[cfg(feature = "data-path")]
         ec_provider,
         #[cfg(feature = "data-path")]
@@ -2916,10 +3174,13 @@ fn parse_inner(
             ms => ms,
         },
         catalog,
+        recovery_provider: recovery_provider(v.recovery_provider.as_ref())?,
         #[cfg(feature = "bed-config-source")]
         one_sync_audit_reserve_events: v.one_sync_audit_reserve_events,
         #[cfg(feature = "data-path")]
         membership_release_after_ms: v.membership.release_after_ms,
+        #[cfg(feature = "data-path")]
+        membership_unblock_after_ms: v.membership.unblock_after_ms,
         #[cfg(feature = "bed-config-source")]
         membership_lease_ttl_ms: v.membership.lease_ttl_ms,
         #[cfg(feature = "bed-config-source")]

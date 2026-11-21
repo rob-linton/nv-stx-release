@@ -47,6 +47,7 @@
 //! resolves a commit within its lock TTL, far below the 1 hour default grace).
 use super::gc_handoff::Handoff;
 use super::manifest_walk::{Descent, Next};
+use super::quota::tso_ms;
 use aws_lc_rs::digest::SHA256;
 use nv_stx_encoded_store::store::{
     EncodedStore, RelocateRecord, RelocationPlan, ScannedSegment, SegmentRef, StoreOps, StoreScope,
@@ -58,13 +59,14 @@ use nv_stx_format::manifest::{
     AuthTagPolicy, Entries, ManifestPageV1, decode_manifest_page, verify_part, verify_root,
 };
 use nv_stx_metadata::authority::{
-    BucketRecordKey, GuardedTxn, MAX_MUTATIONS, MAX_OUTBOX_READ, ManifestPageKey, MarkerPut,
-    MetadataAuthority, MetadataScope, MultipartPartKey, MultipartUploadKey, ObjectHeadKey,
-    ObjectTagsKey, ObjectVersionKey, ObjectVersionOrderKey, OutboxConsumerKey,
-    PublicationMarkerKey, RecordDirectoryKey, RecordOwnerKey, ScopePurpose, TxnOptions,
-    VersionReleaseRowKey, Versioned, commit_placed,
+    BACKUP_KIND_STATE, BucketRecordKey, GuardedTxn, MAX_MUTATIONS, MAX_OUTBOX_READ, MAX_SCAN_READ,
+    ManifestPageKey, MarkerPut, MetadataAuthority, MetadataScope, MultipartPartKey,
+    MultipartUploadKey, ObjectHeadKey, ObjectTagsKey, ObjectVersionKey, ObjectVersionOrderKey,
+    OutboxConsumerKey, PublicationMarkerKey, RecordDirectoryKey, RecordOwnerKey, ScopePurpose,
+    ScopedRange, TxnOptions, VersionReleaseRowKey, Versioned, commit_placed,
 };
 use nv_stx_metadata::outbox::EventClass;
+use nv_stx_metadata::records::backup_state::{BackupState, KIND_FULL};
 use nv_stx_metadata::records::multipart::{
     HELD_ATTEMPT_REPLACED, HELD_ATTEMPT_STAGED_PAGES, HeldAttempt, MAX_HELD_ATTEMPTS,
     MultipartPart, MultipartUpload, UploadState,
@@ -220,7 +222,8 @@ impl LiveLeases {
     }
 
     /// q79 C8d: whether an upload-level retire of `bucket` must wait for another node's window: `false` with no hook
-    /// (one storage node, or a product start, whose multi-node start takes two-sync), else the hook's answer, and `true`
+    /// (none installed: storage installs it on every start, a bed's and a product's, before its reclaimer runs), else
+    /// the hook's answer, and `true`
     /// for a scope that names no tenant or namespace (fail closed). Each wait is counted ([`REMOTE_WINDOW_WAITS`]).
     pub async fn remote_pending(&self, scope: &MetadataScope, bucket: BucketId) -> bool {
         let Some(remote) = self.remote.get() else {
@@ -546,10 +549,115 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
     out
 }
 
-/// SEAM-24 §3.12 (INV-BAK-05): the namespace's backup reclaim floor. No backup policy exists in DEV-0, so there is no
-/// floor and every row is admitted; the hook is where the policy's floor will come from.
-fn reclaim_floor(_scope: &MetadataScope) -> Option<u64> {
-    None
+/// SEAM-24 §3.12 (S4.18): how far below a backup barrier's PD time the reclaim floor sits. A retirement is stamped with
+/// this node's wall clock (`retiring_since_ts`, [`flip`]) and a barrier `T` is a PD TSO, two clock domains, so the
+/// floor is `tso_ms(T) − margin`, never `+`: a record retired up to this long before `T` by a clock that runs behind
+/// PD's is still kept. 5 minutes, the cluster's default maximum clock skew (`DEFAULT_MAX_CLOCK_SKEW_S`). The cost of a
+/// wide margin is small: only records retired in the margin before `T` wait for the ticket to close. The stamp is not
+/// minted from the TSO instead: the retiring transaction's start TSO precedes its commit, so it is not an upper bound
+/// on when the record became unreachable to a reader at `T`, and the reclamation delay compares the stamp with this
+/// node's clock.
+pub const RECLAIM_FLOOR_SKEW_MARGIN_MS: u64 = 5 * 60 * 1_000;
+
+/// Where a pass takes its reclaim floor from.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FloorSource {
+    /// The product: [`read_reclaim_floor`] in the pass's own transaction.
+    Read,
+    /// A floor the caller states (the tests).
+    #[cfg_attr(not(test), allow(dead_code))] // stated by the tests only
+    Given(Option<u64>),
+}
+
+/// SEAM-24 §3.12 (S4.18): the namespace's backup reclaim floor, read in `txn`, the pass's own transaction, so a plan and
+/// its apply each read their own and never carry one across (SEAM-05 INV-IO-33).
+///
+/// The rows that pin (the SEAM-05 owner's rule F4, 17 November 2026), over every BackupState `0xB0` kind `0x03` row of
+/// the namespace (one per policy):
+/// - its open ticket, Full or Incremental, at the ticket's barrier `T`;
+/// - its accepted barrier only while an incremental chain can read from it: an open ticket that is not Full builds on
+///   its `prev` and pins `prev`'s barrier too. v1 stores Full tickets only (the body refuses another kind), so there is
+///   no incremental chain and an accepted barrier does not pin: the next Full takes its own snapshot.
+///
+/// The floor is the least `tso_ms(T) − RECLAIM_FLOOR_SKEW_MARGIN_MS` over the pins; `None` with no pin (no BackupState
+/// row, or none with an open ticket).
+///
+/// # Errors
+/// The read's (a failed or timed-out scan, a row that does not decode); and, while a ticket pins, `ERR_INTERNAL` when
+/// this node's clock `now_ms` is behind the transaction's TSO by more than the margin, so its retirement stamps cannot
+/// be compared with `T`. Either way the caller reclaims nothing this pass, never treating the error as no floor.
+// SEAM-24 INV-BAK-05: the rows that pin are every open ticket and an accepted barrier only under an incremental chain
+async fn read_reclaim_floor<T: GuardedTxn>(
+    txn: &mut T,
+    now_ms: u64,
+) -> Result<Option<u64>, NvStxError> {
+    let pin_at = |ts: u64| tso_ms(ts).saturating_sub(RECLAIM_FLOOR_SKEW_MARGIN_MS);
+    let mut floor: Option<u64> = None;
+    let mut range = ScopedRange::<BackupState>::lead_byte(BACKUP_KIND_STATE);
+    loop {
+        let page = txn.scan(&range, MAX_SCAN_READ).await?;
+        let full = page.len() >= usize::try_from(MAX_SCAN_READ).unwrap_or(usize::MAX);
+        let last = page.last().map(|(k, _)| *k);
+        for (_, row) in page {
+            let Some(open) = row.record.open else {
+                continue;
+            };
+            // a ticket with no barrier (the body refuses one) pins everything: 0
+            let mut pins = vec![open.barrier.as_ref().map_or(0, |b| b.barrier_ts)];
+            if open.kind != KIND_FULL {
+                pins.push(
+                    open.prev
+                        .as_ref()
+                        .and_then(|p| p.barrier.as_ref())
+                        .map_or(0, |b| b.barrier_ts),
+                );
+            }
+            for ts in pins {
+                let at = pin_at(ts);
+                floor = Some(floor.map_or(at, |f| f.min(at)));
+            }
+        }
+        match last {
+            Some(k) if full => {
+                range = ScopedRange::<BackupState>::lead_byte(BACKUP_KIND_STATE).after(k);
+            }
+            _ => break,
+        }
+    }
+    let pd_ms = tso_ms(txn.start_ts());
+    if floor.is_some() && now_ms.saturating_add(RECLAIM_FLOOR_SKEW_MARGIN_MS) < pd_ms {
+        tracing::warn!(
+            now_ms,
+            pd_ms,
+            margin_ms = RECLAIM_FLOOR_SKEW_MARGIN_MS,
+            origin = ORIGIN,
+            "io.reclaim: this node's clock is behind the TSO by more than the reclaim floor's margin; nothing is reclaimed"
+        );
+        return Err(refuse(err::ERR_INTERNAL));
+    }
+    Ok(floor)
+}
+
+/// The pass's floor from `source`, in `txn`. A ParityScrub scope applies nothing (`refuse_scrub`) and its gate admits
+/// no `0xB0` read, so it reads none and takes the least floor, `Some(0)`, which also stops compaction and moved copies.
+async fn pass_floor<T: GuardedTxn>(
+    txn: &mut T,
+    scope: &MetadataScope,
+    source: FloorSource,
+    now_ms: u64,
+) -> Result<Option<u64>, NvStxError> {
+    match source {
+        FloorSource::Given(f) => Ok(f),
+        FloorSource::Read if scope.purpose() == ScopePurpose::ParityScrub => Ok(Some(0)),
+        FloorSource::Read => read_reclaim_floor(txn, now_ms).await.inspect_err(|e| {
+            // SEAM-24 INV-BAK-05: a floor that cannot be read is never no floor: this pass reclaims nothing
+            tracing::warn!(
+                code = %e.code(),
+                origin = ORIGIN,
+                "io.reclaim: the backup reclaim floor could not be read; nothing is reclaimed this pass"
+            );
+        }),
+    }
 }
 
 /// A `Retiring` row whose retirement is at least `delay_ms` old at `now_ms` and at or below the reclaim floor.
@@ -2443,14 +2551,23 @@ pub async fn plan_pass_from<M: MetadataAuthority, S: EncodedStore>(
     compact: bool,
     scrub_from: usize,
 ) -> Result<SweepPlan, NvStxError> {
-    let floor = reclaim_floor(scope);
     plan_pass_floored(
-        md, store, scope, read, now_ms, delay_ms, orphans, compact, floor, scrub_from,
+        md,
+        store,
+        scope,
+        read,
+        now_ms,
+        delay_ms,
+        orphans,
+        compact,
+        FloorSource::Read,
+        scrub_from,
     )
     .await
 }
 
-/// [`plan_pass`] under the reclaim floor `floor` (tests inject one; the product reads [`reclaim_floor`]).
+/// [`plan_pass`] under the reclaim floor from `source` (tests state one; the product reads [`read_reclaim_floor`] in
+/// the plan's transaction).
 #[allow(clippy::too_many_arguments)] // plan_pass's inputs plus the floor and the scrub cursor
 pub(crate) async fn plan_pass_floored<M: MetadataAuthority, S: EncodedStore>(
     md: &M,
@@ -2461,13 +2578,9 @@ pub(crate) async fn plan_pass_floored<M: MetadataAuthority, S: EncodedStore>(
     delay_ms: u64,
     orphans: Option<Orphans<'_>>,
     compact: bool,
-    floor: Option<u64>,
+    source: FloorSource,
     scrub_from: usize,
 ) -> Result<SweepPlan, NvStxError> {
-    // SEAM-24 INV-BAK-05: a moved copy and a compaction source carry no retirement time to compare with the floor, so
-    // while a floor exists (an unfinished checkpoint may read the old locator) nothing is compacted and no moved copy
-    // is taken (S4.4 slice 1; SEAM-05 INV-IO-41)
-    let compact = compact && floor.is_none();
     // S6.28 P3 measurement (XO GO of 13 November 2026): the scan's cost per pass, logged below
     let scan_started = std::time::Instant::now();
     let segments: Vec<ScannedSegment> = store.scan_segments(read).await?;
@@ -2477,6 +2590,18 @@ pub(crate) async fn plan_pass_floored<M: MetadataAuthority, S: EncodedStore>(
     let mut txn = md
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
+    // SEAM-24 INV-BAK-05: the plan reads the floor in its own transaction; a failed read plans nothing (fail closed)
+    let floor = match pass_floor(&mut txn, scope, source, now_ms).await {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = txn.rollback().await;
+            return Err(e);
+        }
+    };
+    // SEAM-24 INV-BAK-05: a moved copy and a compaction source carry no retirement time to compare with the floor, so
+    // while a floor exists (an unfinished checkpoint may read the old locator) nothing is compacted and no moved copy
+    // is taken (S4.4 slice 1; SEAM-05 INV-IO-41)
+    let compact = compact && floor.is_none();
     let mut out = Vec::new();
     let mut compacts = Vec::new();
     let mut budget = COMPACT_READS_PER_PASS;
@@ -2707,7 +2832,6 @@ pub async fn apply_sweep<M: MetadataAuthority, S: EncodedStore>(
     orphans: Option<Orphans<'_>>,
 ) -> Result<bool, NvStxError> {
     refuse_scrub(scope)?;
-    let floor = reclaim_floor(scope);
     apply_sweep_floored(
         md,
         store,
@@ -2717,12 +2841,13 @@ pub async fn apply_sweep<M: MetadataAuthority, S: EncodedStore>(
         now_ms,
         delay_ms,
         orphans,
-        floor,
+        FloorSource::Read,
     )
     .await
 }
 
-/// [`apply_sweep`] under the reclaim floor `floor` (tests inject one; the product reads [`reclaim_floor`]).
+/// [`apply_sweep`] under the reclaim floor from `source` (tests state one; the product re-reads
+/// [`read_reclaim_floor`] in the apply's own transaction, never the plan's floor).
 #[allow(clippy::too_many_arguments)] // apply_sweep's inputs plus the floor
 pub(crate) async fn apply_sweep_floored<M: MetadataAuthority, S: EncodedStore>(
     md: &M,
@@ -2733,7 +2858,7 @@ pub(crate) async fn apply_sweep_floored<M: MetadataAuthority, S: EncodedStore>(
     now_ms: u64,
     delay_ms: u64,
     orphans: Option<Orphans<'_>>,
-    floor: Option<u64>,
+    source: FloorSource,
 ) -> Result<bool, NvStxError> {
     if dead_segment.leases.len() != dead_segment.records.len() {
         return Err(refuse(err::ERR_INTERNAL));
@@ -2741,6 +2866,15 @@ pub(crate) async fn apply_sweep_floored<M: MetadataAuthority, S: EncodedStore>(
     let mut txn = md
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
+    // SEAM-05 INV-IO-33: the floor is re-read here, before any unlink, so a backup ticket opened since the plan wins;
+    // SEAM-24 INV-BAK-05: a failed read unlinks nothing
+    let floor = match pass_floor(&mut txn, scope, source, now_ms).await {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = txn.rollback().await;
+            return Err(e);
+        }
+    };
     for (r, lease) in dead_segment.records.iter().zip(&dead_segment.leases) {
         // SEAM-05 INV-IO-33: every row is locked and rechecked in the transaction that stays open while the segment
         // goes, so none can return to Protected between the check and the unlink. An orphan's absent row is locked
@@ -2860,22 +2994,43 @@ pub async fn apply_compaction<M: MetadataAuthority, S: EncodedStore>(
         );
         return Ok(0);
     }
+    let n = switch_copies(md, scope, *relocate.allocation.as_bytes(), c, &copies, mint).await?;
+    if n > 0 {
+        tracing::info!(
+            records = c.live.len(),
+            dead = c.dead,
+            origin = ORIGIN,
+            "io.reclaim: a mostly-dead segment's live records were relocated and their rows switched"
+        );
+    }
+    Ok(n)
+}
+
+/// S4.3 slice 2, shared by S4.4 task 5b: switches every row of `c.live` from its source copy in `allocation` to its
+/// durable `copies` (one per live record, in order, each receipt issued after its copy's `fdatasync`) in ONE
+/// transaction: each row is locked and rechecked to still name exactly the planned source locator (`Protected`, one
+/// placement, no stripe, same domain), else nothing is switched (0). The source copies stay where they are: the sweep
+/// reclaims them once seen moved for the grace.
+async fn switch_copies<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    allocation: [u8; 16],
+    c: &CompactSegment,
+    copies: &[nv_stx_encoded_store::store::RelocatedRecord],
+    mint: &mut impl FnMut() -> Result<CommitId, NvStxError>,
+) -> Result<usize, NvStxError> {
     let mut txn = md
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
     let mut marker_bucket = None;
-    for (live, copy) in c.live.iter().zip(&copies) {
+    for (live, copy) in c.live.iter().zip(copies) {
         let switched = async {
             // SEAM-05 INV-IO-33: each row is locked and rechecked in the transaction that switches it
             let Some((key, row)) = owned_entry_keyed(&mut txn, live.record_id, true).await? else {
                 return Ok::<_, NvStxError>(false);
             };
-            let Some(still) = relocatable(
-                &row.record,
-                live.record_id,
-                *relocate.allocation.as_bytes(),
-                c.segment,
-            ) else {
+            let Some(still) = relocatable(&row.record, live.record_id, allocation, c.segment)
+            else {
                 return Ok(false);
             };
             if still.locator != live.locator || still.security_domain != live.security_domain {
@@ -2942,13 +3097,243 @@ pub async fn apply_compaction<M: MetadataAuthority, S: EncodedStore>(
     };
     // D37 K1: a compaction publishes no object (its rows span objects); its marker stays at `0x16 commit_id`
     commit_placed(txn, MarkerPut::standalone, marker).await?;
-    tracing::info!(
-        records = c.live.len(),
-        dead = c.dead,
-        origin = ORIGIN,
-        "io.reclaim: a mostly-dead segment's live records were relocated and their rows switched"
-    );
     Ok(c.live.len())
+}
+
+/// S4.4 task 5b (WP-D3-04 task 5, rebalance; SEAM-04 §3.18): the first clean segment of `read`'s allocation, not
+/// `held`, whose every record is a relocatable live row ([`relocatable`]: `Protected`, one placement there, no stripe),
+/// within [`COMPACT_MAX_LIVE`] and [`COMPACT_MAX_BYTES`]: what [`apply_migration`] moves to another pool whole. `None`
+/// when there is none within [`COMPACT_READS_PER_PASS`] rows, or while a reclaim floor exists (SEAM-24 INV-BAK-05, as
+/// for compaction). Reads only (one transaction, rolled back).
+///
+/// # Errors
+/// The store's scan errors; metadata store errors.
+pub async fn plan_migration<M: MetadataAuthority, S: EncodedStore>(
+    md: &M,
+    store: &S,
+    scope: &MetadataScope,
+    read: &StoreScope,
+    held: impl Fn(&[u8; 16]) -> bool,
+    now_ms: u64,
+) -> Result<Option<CompactSegment>, NvStxError> {
+    refuse_scrub(scope)?;
+    let segments: Vec<ScannedSegment> = store.scan_segments(read).await?;
+    let allocation = *read.allocation.as_bytes();
+    let mut txn = md
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    // SEAM-24 INV-BAK-05: no migration is proposed while a reclaim floor exists (S4.18: read in this transaction; an
+    // unreadable floor proposes none)
+    match pass_floor(&mut txn, scope, FloorSource::Read, now_ms).await {
+        Ok(None) => {}
+        Ok(Some(_)) => {
+            let _ = txn.rollback().await;
+            return Ok(None);
+        }
+        Err(e) => {
+            let _ = txn.rollback().await;
+            return Err(e);
+        }
+    }
+    let mut budget = COMPACT_READS_PER_PASS;
+    let mut found = None;
+    'segments: for seg in &segments {
+        if !seg.clean
+            || seg.records.is_empty()
+            || seg.records.len() > COMPACT_MAX_LIVE
+            || held(&seg.segment.segment_id)
+        {
+            continue;
+        }
+        let (mut live, mut bytes) = (Vec::with_capacity(seg.records.len()), 0u64);
+        for r in &seg.records {
+            if budget == 0 {
+                break 'segments;
+            }
+            budget -= 1;
+            let row = match owned_entry(&mut txn, r.record_id, false).await {
+                Ok(row) => row,
+                Err(e) => {
+                    let _ = txn.rollback().await;
+                    return Err(e);
+                }
+            };
+            // a record that is dead, moved, row-less, striped or shared keeps the segment where it is
+            let Some(rr) =
+                row.and_then(|row| relocatable(&row.record, r.record_id, allocation, seg.segment))
+            else {
+                continue 'segments;
+            };
+            let Some(b) = bytes
+                .checked_add(u64::from(rr.locator.span_len))
+                .filter(|&b| b <= COMPACT_MAX_BYTES)
+            else {
+                continue 'segments;
+            };
+            bytes = b;
+            live.push(rr);
+        }
+        found = Some(CompactSegment {
+            segment: seg.segment,
+            live,
+            dead: 0,
+            live_bytes: bytes,
+        });
+        break;
+    }
+    let _ = txn.rollback().await;
+    Ok(found)
+}
+
+/// S4.4 task 5b (WP-D3-04 task 5, rebalance; SEAM-04 §3.18, INV-PF-19): moves the live records of `c` (from
+/// [`plan_migration`]) out of `read`'s allocation into `write`'s, the same namespace's allocation on another pool. Every
+/// source is read and verified under `read` before the first write; the copies are written under `write` (its
+/// compaction lane) with the same record ID, kind, domain, representation, logical length, staging lease and
+/// non-physical TLVs (the record AAD names no physical field, SEAM-04 §3.11, so the ciphertext opens there), and each
+/// receipt follows its copy's `fdatasync` (INV-PF-11). Only then are the rows switched, rechecked under lock
+/// ([`switch_copies`]). The source copies are never touched here: the sweep reclaims them once seen moved for the grace,
+/// so there is no moment with no durable copy. A refused read or write, or a row that changed, switches nothing (0);
+/// copies already written are then moved from their own allocation's view and reclaimed the same way.
+///
+/// # Errors
+/// Metadata store errors; a commit identity `mint` refuses; `ERR_INTERNAL` for a plan outside the bounds or a `write`
+/// scope on the source allocation.
+#[allow(clippy::too_many_arguments)] // the migration's inputs plus the pass clock its floor read needs
+pub async fn apply_migration<M: MetadataAuthority, S: EncodedStore>(
+    md: &M,
+    store: &S,
+    scope: &MetadataScope,
+    read: &StoreScope,
+    write: &StoreScope,
+    c: &CompactSegment,
+    mint: &mut impl FnMut() -> Result<CommitId, NvStxError>,
+    now_ms: u64,
+) -> Result<usize, NvStxError> {
+    use nv_stx_encoded_store::store::{
+        ReadRequest, RecordWrite, RelocatedRecord, Representation, WriteBatch, WriteIo,
+    };
+    use nv_stx_format::segment::LaneClass;
+    refuse_scrub(scope)?;
+    if c.live.is_empty() || c.live.len() > COMPACT_MAX_LIVE || read.allocation == write.allocation {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
+    // SEAM-24 INV-BAK-05: an unfinished checkpoint may read the old locator, so nothing moves while a floor exists
+    // (S4.18: the floor read in a transaction of the apply's own, never the plan's; an unreadable floor moves nothing)
+    let mut ftxn = md
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let floor = pass_floor(&mut ftxn, scope, FloorSource::Read, now_ms).await;
+    let _ = ftxn.rollback().await;
+    if floor?.is_some() {
+        return Ok(0);
+    }
+    // SEAM-04 INV-PF-09: (§3.18) every source span read and verified before the first write
+    let mut sources = Vec::with_capacity(c.live.len());
+    for live in &c.live {
+        let Ok(len) = usize::try_from(live.locator.span_len) else {
+            return Err(refuse(err::ERR_INTERNAL));
+        };
+        let mut buf = vec![0u8; len];
+        let req = ReadRequest {
+            record_id: live.record_id,
+            security_domain: live.security_domain,
+            locator: live.locator,
+            range: None,
+        };
+        let (header, verified) = match store.read_record(read, req, &mut buf).await {
+            Ok(rec) => (rec.header, rec.verified.len),
+            Err(e) => {
+                tracing::info!(
+                    code = %e.code(),
+                    origin = ORIGIN,
+                    "io.reclaim: a migration's source did not read; nothing is moved"
+                );
+                return Ok(0);
+            }
+        };
+        let (Ok(verified), Ok(lease)) = (
+            usize::try_from(verified),
+            StagingLeaseId::from_bytes(header.staging_lease_id),
+        ) else {
+            return Ok(0);
+        };
+        if header.record_id != *live.record_id.as_bytes() || verified > buf.len() {
+            tracing::warn!(
+                origin = ORIGIN,
+                "io.reclaim: a migration's source read another record; nothing is moved"
+            );
+            return Ok(0);
+        }
+        buf.truncate(verified);
+        sources.push((header, lease, buf));
+    }
+    let writes: Vec<RecordWrite<'_>> = c
+        .live
+        .iter()
+        .zip(&sources)
+        .map(|(live, (h, lease, payload))| RecordWrite {
+            record_id: live.record_id,
+            kind: h.kind,
+            security_domain: live.security_domain,
+            representation: Representation::of(h),
+            logical_length: h.logical_length,
+            payload,
+            tlvs: &h.tlvs,
+            staging_lease: *lease,
+        })
+        .collect();
+    let batch = WriteBatch {
+        lane: LaneClass::CompactionOutput,
+        media: MediaClass::Nvme,
+        records: &writes,
+        stream: None,
+        // an internal writer: the pool's own setting (S6.29 WriteIo)
+        io: WriteIo::Pool,
+    };
+    let receipts = match store.write_records(write, batch).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::info!(
+                code = %e.code(),
+                origin = ORIGIN,
+                "io.reclaim: the destination pool did not take a migration; nothing is moved"
+            );
+            return Ok(0);
+        }
+    };
+    // one receipt per record, in order, each naming its record in the destination allocation; anything else switches
+    // nothing
+    if receipts.len() != c.live.len()
+        || receipts.iter().zip(&c.live).any(|(r, live)| {
+            r.record_id != live.record_id || r.locator.allocation_id != *write.allocation.as_bytes()
+        })
+    {
+        tracing::warn!(
+            origin = ORIGIN,
+            "io.reclaim: a migration's receipts do not match its plan; no row is switched"
+        );
+        return Ok(0);
+    }
+    let copies: Vec<RelocatedRecord> = c
+        .live
+        .iter()
+        .zip(receipts)
+        .map(|(live, copy)| RelocatedRecord {
+            record_id: live.record_id,
+            from: live.locator,
+            copy,
+        })
+        .collect();
+    let n = switch_copies(md, scope, *read.allocation.as_bytes(), c, &copies, mint).await?;
+    if n > 0 {
+        tracing::info!(
+            records = n,
+            bytes = c.live_bytes,
+            origin = ORIGIN,
+            "io.reclaim: a segment's live records were migrated to another pool and their rows switched (S4.4 rebalance)"
+        );
+    }
+    Ok(n)
 }
 
 /// (PR-2) The chunks a chunked PUT staged under `lease`, as its [`Handoff::StagedChunks`] names them.

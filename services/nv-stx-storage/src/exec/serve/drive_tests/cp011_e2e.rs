@@ -1396,3 +1396,7 @@ fn cp011_e2e_od_key_23_a_key_holder_is_not_dumpable_and_still_serves_keys() {
     );
     drop(bed);
 }
+
+// S4.3 slices (a)+(b): the key-rewrap step end to end on this bed
+#[cfg(test)]
+mod s43;

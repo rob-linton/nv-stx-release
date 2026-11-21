@@ -97,12 +97,14 @@ pub(in crate::exec) fn publish_request_default<'a>(
         metering_event_id: None,
         gate: None,
         job: None,
+        backup: None,
         versioning: None,
         retention: Default::default(),
         writer: None,
         ec: None,
         copies: None,
         release: None,
+        held_marker: false,
     }
 }
 
@@ -768,6 +770,46 @@ impl ReadSnapshot for Snap {
         });
         std::future::ready(out)
     }
+    /// (S4.3 slices (a)+(b)) The census page read over the copied rows: the range builder's bounds, then the page
+    /// builder's checks and decode, as CP-019's.
+    fn scan_directory_census(
+        &mut self,
+        part: nv_stx_metadata::authority::CensusPart,
+        after: Option<nv_stx_metadata::authority::CensusCursor>,
+        limit: u32,
+    ) -> impl Future<Output = Result<nv_stx_metadata::authority::CensusPage, MdError>> + Send {
+        use nv_stx_metadata::authority::Record as _;
+        use nv_stx_metadata::records::record_directory::RecordDirectoryEntry;
+        let out = nv_stx_metadata::authority::directory_census_range(
+            &self.scope,
+            part,
+            after.as_ref(),
+            limit,
+            std::time::Instant::now(),
+        )
+        .and_then(|range| {
+            let pairs = self
+                .rows
+                .range(range.start..range.end)
+                .take(limit as usize)
+                .map(|(k, (_, body))| (k.clone(), body.clone()))
+                .collect();
+            nv_stx_metadata::authority::directory_census_page(
+                &self.scope,
+                part,
+                pairs,
+                limit,
+                |_, body| {
+                    RecordDirectoryEntry::decode_body(body, RecordDirectoryEntry::SCHEMA_VERSION)
+                        .map(|record| Versioned {
+                            record,
+                            revision: 1,
+                        })
+                },
+            )
+        });
+        std::future::ready(out)
+    }
 }
 
 impl SnapshotSource for Snaps {
@@ -1225,19 +1267,18 @@ async fn c0b_a_namespace_whose_scan_quarantined_a_region_keeps_its_row_less_reco
         // several passes: the first sights each orphan (its clock starts), later ones may take it
         let mut unlinked = 0;
         for _ in 0..4 {
-            let run = reclaim
-                .run_once(&md, &*set, |ctx, cap| {
-                    pools
-                        .iter()
-                        .filter_map(|p| {
-                            Some((
-                                super::store_scope(&p.allocations, ctx, cap, StoreOps::READ)?,
-                                super::store_scope(&p.allocations, ctx, cap, StoreOps::RECLAIM)?,
-                            ))
-                        })
-                        .collect()
-                })
-                .await;
+            let run = Box::pin(reclaim.run_once(&md, &*set, |ctx, cap| {
+                pools
+                    .iter()
+                    .filter_map(|p| {
+                        Some((
+                            super::store_scope(&p.allocations, ctx, cap, StoreOps::READ)?,
+                            super::store_scope(&p.allocations, ctx, cap, StoreOps::RECLAIM)?,
+                        ))
+                    })
+                    .collect()
+            }))
+            .await;
             unlinked += run.unlinked_segments;
         }
         let on: Vec<RecordId> = set

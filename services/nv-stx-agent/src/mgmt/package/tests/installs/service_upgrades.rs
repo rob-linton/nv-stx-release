@@ -14,6 +14,7 @@ use nv_stx_package::{ArtifactManifest, ArtifactWriter, WriterFile};
 
 use super::*;
 use crate::mgmt::package::service_upgrades::resume;
+use nv_stx_types::topology::ServiceRole;
 
 // `pub(super)`: the channel half (`super::channel::service_upgrades`) stages and drives the same fixtures
 pub(super) const NATIVE: &[u8] = br#"{"artifact_kind":"native-dependency","name":"libfixture"}"#;
@@ -352,12 +353,7 @@ fn other_kinds_are_refused_and_nothing_is_journalled() {
             "artifact_kind",
         ));
     }
-    for k in [
-        "kms-service",
-        "management-service",
-        "third-party-runtime",
-        "profile",
-    ] {
+    for k in ["kms-service", "management-service", "profile"] {
         cases.push((
             k.to_owned(),
             digest.clone(),
@@ -389,6 +385,15 @@ fn other_kinds_are_refused_and_nothing_is_journalled() {
         "MGT_FIELD_INVALID",
         "staged_artifact_digest",
     ));
+    // OQ-D0-17 (B) slice 1: third-party-runtime passes the kind check to its gate, whose first step is the member read
+    // from the release's units[]; a native dependency's manifest names none, so the digest is refused
+    cases.push((
+        "third-party-runtime".to_owned(),
+        digest.clone(),
+        422,
+        "MGT_FIELD_INVALID",
+        "staged_artifact_digest",
+    ));
     for (n, (kind, digest, status, code, field)) in cases.iter().enumerate() {
         let (s, _, b) = plan(
             &h,
@@ -413,6 +418,563 @@ fn other_kinds_are_refused_and_nothing_is_journalled() {
         &plan_body("native-dependency", &digest),
     );
     assert_eq!(s, 201, "{b}");
+}
+
+/// Third-party-runtime releases of each member, and one naming both units (OQ-D0-17 (B) slice 1).
+const TIKV_RT: &[u8] =
+    br#"{"artifact_kind":"third-party-runtime","name":"tikv","units":[{"unit":"nv-stx-tikv.service"}]}"#;
+const PD_RT: &[u8] =
+    br#"{"artifact_kind":"third-party-runtime","name":"pd","units":[{"unit":"nv-stx-pd.service"}]}"#;
+const BOTH_RT: &[u8] = br#"{"artifact_kind":"third-party-runtime","name":"meta","units":[{"unit":"nv-stx-pd.service"},{"unit":"nv-stx-tikv.service"}]}"#;
+
+/// A CP-019 broker double for the roll gate: answers every call with the encoded answer set last.
+struct GateBroker(Mutex<Vec<u8>>);
+
+impl crate::mgmt::search::BrokerClient for GateBroker {
+    fn call(&self, _: &[u8]) -> Result<Vec<u8>, crate::mgmt::search::BrokerUnavailable> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+}
+
+/// A meta-health view of `hosts.len()` PD members and TiKV stores, one of each per host, all healthy and Up.
+fn gate_view(hosts: &[&str], max_replicas: u64) -> Vec<u8> {
+    use nv_stx_metadata::broker::{BrokerAnswer, MetaHealth, PdMember, TikvStore, encode_answer};
+    encode_answer(&BrokerAnswer::Health(MetaHealth {
+        members: hosts
+            .iter()
+            .enumerate()
+            .map(|(i, h)| PdMember {
+                name: format!("pd-{i}"),
+                client_urls: vec![format!("https://{h}:2379")],
+                healthy: true,
+            })
+            .collect(),
+        stores: hosts
+            .iter()
+            .enumerate()
+            .map(|(i, h)| TikvStore {
+                id: i as u64 + 1,
+                address: format!("{h}:20160"),
+                up: true,
+            })
+            .collect(),
+        max_replicas,
+        down_peer_regions: 0,
+        miss_peer_regions: 0,
+    }))
+    .unwrap()
+}
+
+/// OQ-D0-17 (B) slice 1, SEAM-19 §3.19 step (2). DENY: with no CP-019 broker attached (the test host attaches none,
+/// as a node with no storage has no socket), planning a staged third-party-runtime TiKV or PD release is 409
+/// `DEP_ROLL_QUORUM_UNSAFE` (unknown counts as unsafe); a release naming both member units is 422 on
+/// `staged_artifact_digest`; a TiKV release planned under another kind is 422 too. With the broker attached, the 1+1
+/// view (both members on this host's loopback) is 409 `DEP_ROLL_QUORUM_UNSAFE`. The journal (every frame, so no
+/// `0x0040`, `0x0042` or audit record) and the helper queue are unchanged. ALLOW (slice 3): a quorum-safe 3+3 view (one
+/// member on loopback, two on TEST-NET-1) plans (201), asking nothing of the helper. PRESERVE: a native dependency on
+/// the same host still plans (201).
+#[test]
+fn a_third_party_runtime_plan_with_no_readable_quorum_is_refused_and_nothing_is_journalled() {
+    let d = tmp("su-tpr");
+    stage_releases(
+        &d.0,
+        &[
+            (ArtifactKind::ThirdPartyRuntime, TIKV_RT, "8.5.8"),
+            (ArtifactKind::ThirdPartyRuntime, PD_RT, "8.5.8"),
+            (ArtifactKind::ThirdPartyRuntime, BOTH_RT, "8.5.8"),
+            (ArtifactKind::NativeDependency, NATIVE, "1.0.0"),
+        ],
+    );
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let before = journal_frames(&h).len();
+    let dg = |m: &[u8]| ArtifactDigest(sha256(m)).to_string();
+    for (n, m) in [TIKV_RT, PD_RT].into_iter().enumerate() {
+        let (s, _, b) = plan(
+            &h,
+            Some(&admin),
+            &format!("ik_tpr_quorum_{n:010}"),
+            &plan_body("third-party-runtime", &dg(m)),
+        );
+        assert_eq!(
+            (s, detail(&b)),
+            (409, "DEP_ROLL_QUORUM_UNSAFE".to_owned()),
+            "{n}: {b}"
+        );
+    }
+    for (n, (kind, m)) in [
+        ("third-party-runtime", BOTH_RT),
+        ("native-dependency", TIKV_RT),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (s, _, b) = plan(
+            &h,
+            Some(&admin),
+            &format!("ik_tpr_refused_{n:09}"),
+            &plan_body(kind, &dg(m)),
+        );
+        let p = json(&b);
+        assert_eq!(
+            (s, p["detail_code"].as_str()),
+            (422, Some("MGT_FIELD_INVALID")),
+            "{kind}: {b}"
+        );
+        assert_eq!(
+            p["field_errors"][0]["field_id"], "staged_artifact_digest",
+            "{kind}: {b}"
+        );
+    }
+    let gate = Arc::new(GateBroker(Mutex::new(gate_view(&["127.0.0.1"], 1))));
+    h.packages.as_ref().unwrap().set_broker(gate.clone());
+    for (n, m) in [TIKV_RT, PD_RT].into_iter().enumerate() {
+        let (s, _, b) = plan(
+            &h,
+            Some(&admin),
+            &format!("ik_tpr_oneone_{n:010}"),
+            &plan_body("third-party-runtime", &dg(m)),
+        );
+        assert_eq!(
+            (s, detail(&b)),
+            (409, "DEP_ROLL_QUORUM_UNSAFE".to_owned()),
+            "1+1 {n}: {b}"
+        );
+    }
+    assert_eq!(journal_frames(&h).len(), before, "nothing journalled");
+    assert!(su_ops(&h).is_empty(), "no service-upgrade operation");
+    assert_eq!(queued(&d.0), 0, "nothing queued for the helper");
+    // OQ-D0-17 (B) slice 3: the quorum-safe 3+3 view now plans (201), and the plan asks nothing of the helper
+    *gate.0.lock().unwrap() = gate_view(&["127.0.0.1", "192.0.2.2", "192.0.2.3"], 3);
+    for (n, m) in [TIKV_RT, PD_RT].into_iter().enumerate() {
+        let (s, _, b) = plan(
+            &h,
+            Some(&admin),
+            &format!("ik_tpr_threes_{n:010}"),
+            &plan_body("third-party-runtime", &dg(m)),
+        );
+        assert_eq!(s, 201, "3+3 {n}: {b}");
+        assert_eq!(json(&b)["state"], "planned", "3+3 {n}: {b}");
+    }
+    assert_eq!(su_ops(&h).len(), 2, "two planned operations");
+    assert_eq!(queued(&d.0), 0, "nothing queued for the helper");
+    let (s, _, b) = plan(
+        &h,
+        Some(&admin),
+        SU_KEY,
+        &plan_body("native-dependency", &native().to_string()),
+    );
+    assert_eq!(s, 201, "{b}");
+}
+
+/// A CP-019 broker double for the roll (OQ-D0-17 (B) slice 3): the meta-health read answers the view set last; the
+/// member-roll call executes on a fake PD (store 1's evict-leader scheduler and leader count) and every call is recorded.
+struct RollBroker {
+    view: Mutex<Vec<u8>>,
+    evicting: Mutex<bool>,
+    /// The resume call does not answer (the broker or PD failing at that moment).
+    fail_resume: Mutex<bool>,
+    calls: Mutex<Vec<nv_stx_metadata::broker::MetaRollRequest>>,
+}
+
+impl RollBroker {
+    fn new(view: Vec<u8>) -> Arc<Self> {
+        Arc::new(Self {
+            view: Mutex::new(view),
+            evicting: Mutex::new(false),
+            fail_resume: Mutex::new(false),
+            calls: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn actions(&self) -> Vec<nv_stx_metadata::broker::RollAction> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| c.action)
+            .collect()
+    }
+}
+
+impl crate::mgmt::search::BrokerClient for RollBroker {
+    fn call(&self, body: &[u8]) -> Result<Vec<u8>, crate::mgmt::search::BrokerUnavailable> {
+        use nv_stx_metadata::broker::{
+            BrokerAnswer, BrokerCall, RollAction, RollMember, RollState, decode_call, encode_answer,
+        };
+        match decode_call(body).unwrap() {
+            BrokerCall::MetaHealth(_) => Ok(self.view.lock().unwrap().clone()),
+            BrokerCall::MetaRoll(r) => {
+                assert_eq!(
+                    r.member,
+                    RollMember::Store(1),
+                    "the local store, by PD's ID"
+                );
+                if r.action == RollAction::Resume && *self.fail_resume.lock().unwrap() {
+                    self.calls.lock().unwrap().push(r);
+                    return Err(crate::mgmt::search::BrokerUnavailable);
+                }
+                let mut e = self.evicting.lock().unwrap();
+                match r.action {
+                    RollAction::Drain => *e = true,
+                    RollAction::Resume => *e = false,
+                    RollAction::Read | RollAction::Hold => {}
+                }
+                let state = RollState {
+                    evicting: *e,
+                    leader_count: if *e { 0 } else { 5 },
+                    pd_leader: "pd-1".into(),
+                    // a fresh start mark on every read: the double's store has always started again since
+                    store_started: format!("t{}", self.calls.lock().unwrap().len()),
+                    // the double's cluster has no other roll: every hold takes the lease
+                    lease_held: r.action == RollAction::Hold,
+                    other_rolls: 0,
+                };
+                self.calls.lock().unwrap().push(r);
+                Ok(encode_answer(&BrokerAnswer::Roll(state)).unwrap())
+            }
+            BrokerCall::Scoped(_) => panic!("the roll makes no scoped call"),
+        }
+    }
+}
+
+/// The `RoleActivation` records of the TiKV member in the journal: (generation, state).
+fn tikv_activations(
+    h: &Arc<ClaimHost>,
+) -> Vec<(u64, nv_stx_config::role_activation::ActivationState)> {
+    use nv_stx_config::role_activation as ra;
+    journal_frames(h)
+        .iter()
+        .filter(|f| f.record_type == ra::RECORD_TYPE)
+        .map(|f| ra::decode(&f.payload, f.payload_version).unwrap())
+        .filter(|r| r.role == ServiceRole::MetadataTikv)
+        .map(|r| (r.generation.get(), r.state))
+        .collect()
+}
+
+/// OQ-D0-17 (B) slice 3, ALLOW through the route: a quorum-safe 3+3 view (this host's store on loopback) plans and
+/// starts a TiKV member roll that ends `activated`. Independent checks: the helper took exactly `InstallRelease`,
+/// `ActivateGeneration` of role metadata-tikv, the member's budget `InstallUnit` (SEAM-19 §3.8's starting values, as
+/// no preset names the unit) and a `UnitControl` restart with a fresh token, bound in that order to the `running`
+/// record, the `activating` record and (both) the `active` record; the journal holds `activating` then `active` of
+/// generation 1; the broker saw the drain before the resume, and the store's scheduler is removed at the end.
+#[test]
+fn a_third_party_runtime_roll_drains_activates_restarts_and_resumes() {
+    use nv_stx_config::role_activation::ActivationState;
+    use nv_stx_metadata::broker::RollAction;
+    let d = tmp("su-tpr-roll");
+    stage_releases(&d.0, &[(ArtifactKind::ThirdPartyRuntime, TIKV_RT, "8.5.8")]);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let helper = FakeHelper::start(&d.0, executes);
+    let (_, admin) = tokens(&h);
+    let broker = RollBroker::new(gate_view(&["127.0.0.1", "192.0.2.2", "192.0.2.3"], 3));
+    h.packages.as_ref().unwrap().set_broker(broker.clone());
+    let digest = ArtifactDigest(sha256(TIKV_RT));
+    let (s, _, b) = plan(
+        &h,
+        Some(&admin),
+        SU_KEY,
+        &plan_body("third-party-runtime", &digest.to_string()),
+    );
+    assert_eq!(s, 201, "{b}");
+    let id = upgrade_id(&b);
+    let (s, _, b) = start(&h, Some(&admin), START_KEY, &id);
+    assert_eq!(s, 202, "{b}");
+    let v = settled_upgrade(&h, &admin, &id);
+    assert_eq!(v["state"], "activated", "{v}");
+    let seen = helper.seen.lock().unwrap().clone();
+    let verbs: Vec<_> = seen.iter().map(|r| r.action.verb()).collect();
+    assert_eq!(
+        verbs,
+        [
+            "install_release",
+            "activate_generation",
+            "install_unit",
+            "unit_control"
+        ]
+    );
+    assert_eq!(
+        tikv_activations(&h),
+        [
+            (1, ActivationState::Activating),
+            (1, ActivationState::Active)
+        ]
+    );
+    let ra: Vec<u64> = journal_frames(&h)
+        .iter()
+        .filter(|f| f.record_type == nv_stx_config::role_activation::RECORD_TYPE)
+        .map(|f| f.seq)
+        .collect();
+    let running = su_ops(&h).iter().find(|(_, r)| r.rev == 2).unwrap().0;
+    assert_eq!(seen[0].journal_seq, running);
+    assert_eq!(
+        seen[1].journal_seq, ra[0],
+        "ActivateGeneration under the boundary"
+    );
+    assert_eq!(seen[2].journal_seq, ra[1]);
+    assert_eq!(
+        seen[3].journal_seq, ra[1],
+        "the restart under the active record"
+    );
+    assert!(matches!(
+        &seen[1].action,
+        HelperAction::ActivateGeneration { target: nv_stx_config::helper::ActivationTarget::Role(ServiceRole::MetadataTikv), artifact, generation: 0 } if *artifact == digest
+    ));
+    match &seen[2].action {
+        HelperAction::InstallUnit { unit, dropin } => {
+            assert_eq!(unit.as_str(), "nv-stx-tikv.service");
+            assert_eq!(
+                Some(dropin),
+                nv_stx_config::preset::meta_role_default("nv-stx-tikv.service").as_ref()
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        &seen[3].action,
+        HelperAction::UnitControl { unit, op: nv_stx_config::helper::UnitOp::Restart, instance_token: Some(_), .. }
+            if unit.as_str() == "nv-stx-tikv.service"
+    ));
+    let actions = broker.actions();
+    let drain = actions
+        .iter()
+        .position(|a| *a == RollAction::Drain)
+        .unwrap();
+    assert_eq!(actions.last(), Some(&RollAction::Resume), "{actions:?}");
+    assert!(drain < actions.len() - 1);
+    assert!(
+        !*broker.evicting.lock().unwrap(),
+        "the scheduler is removed"
+    );
+}
+
+/// OQ-D0-17 (B) slice 3, the gate again at start (SEAM-19 §3.19 step (2)). DENY: planned on a quorum-safe view, but
+/// by the start a store is down (PD's view now a 1+1 cluster): the roll's own gate refuses immediately before the
+/// drain. Nothing is drained, journalled at the boundary, activated, stopped or restarted (the helper took only the
+/// inert `InstallRelease`; no `RoleActivation` record), and the upgrade ends `failed` `DEP_ROLL_QUORUM_UNSAFE`.
+#[test]
+fn a_third_party_runtime_start_whose_gate_fails_now_stops_nothing() {
+    use nv_stx_metadata::broker::RollAction;
+    let d = tmp("su-tpr-deny");
+    stage_releases(&d.0, &[(ArtifactKind::ThirdPartyRuntime, TIKV_RT, "8.5.8")]);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let helper = FakeHelper::start(&d.0, executes);
+    let (_, admin) = tokens(&h);
+    let broker = RollBroker::new(gate_view(&["127.0.0.1", "192.0.2.2", "192.0.2.3"], 3));
+    h.packages.as_ref().unwrap().set_broker(broker.clone());
+    let digest = ArtifactDigest(sha256(TIKV_RT)).to_string();
+    let (s, _, b) = plan(
+        &h,
+        Some(&admin),
+        SU_KEY,
+        &plan_body("third-party-runtime", &digest),
+    );
+    assert_eq!(s, 201, "{b}");
+    let id = upgrade_id(&b);
+    *broker.view.lock().unwrap() = gate_view(&["127.0.0.1"], 1);
+    let (s, _, b) = start(&h, Some(&admin), START_KEY, &id);
+    assert_eq!(s, 202, "{b}");
+    let v = settled_upgrade(&h, &admin, &id);
+    assert_eq!(v["state"], "failed", "{v}");
+    assert_eq!(v["failure"]["detail_code"], "DEP_ROLL_QUORUM_UNSAFE", "{v}");
+    assert_eq!(helper.verbs(), ["install_release"]);
+    assert!(tikv_activations(&h).is_empty());
+    assert!(
+        !broker.actions().contains(&RollAction::Drain),
+        "{:?}",
+        broker.actions()
+    );
+    assert!(!*broker.evicting.lock().unwrap());
+}
+
+/// Executes the inert `InstallRelease`; refuses the activation (after the drain).
+fn refuses_activation(r: &HelperRequest) -> (Outcome, Option<&'static str>) {
+    match r.action {
+        HelperAction::InstallRelease { .. } => (Outcome::Executed, None),
+        _ => (Outcome::Refused, Some("DEP_ARTIFACT_DIGEST_MISMATCH")),
+    }
+}
+
+/// #3375 review M1 (Rob's q134: no operator step), ALLOW: a TiKV roll is drained, its activation refused, and its
+/// abort's resume fails at the broker, so the upgrade ends `failed` `DEP_HELPER_REFUSED` with the store still under
+/// PD's evict-leader scheduler (no start resumes a `failed` upgrade). Once the broker answers again, the agent's
+/// reconcile reads the store and resumes it as that roll (holder = the upgrade's operation ID): the scheduler is gone.
+/// A second look for the same failed roll makes no broker call.
+#[test]
+fn a_failed_roll_whose_resume_failed_is_reconciled_by_itself() {
+    use nv_stx_metadata::broker::RollAction;
+    let d = tmp("su-tpr-reconcile");
+    stage_releases(&d.0, &[(ArtifactKind::ThirdPartyRuntime, TIKV_RT, "8.5.8")]);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let _helper = FakeHelper::start(&d.0, refuses_activation);
+    let (_, admin) = tokens(&h);
+    let broker = RollBroker::new(gate_view(&["127.0.0.1", "192.0.2.2", "192.0.2.3"], 3));
+    *broker.fail_resume.lock().unwrap() = true;
+    let p = h.packages.as_ref().unwrap();
+    p.set_broker(broker.clone());
+    let id = plan_tpr(&h, &admin, SU_KEY, TIKV_RT);
+    let (s, _, b) = start(&h, Some(&admin), START_KEY, &id);
+    assert_eq!(s, 202, "{b}");
+    let v = settled_upgrade(&h, &admin, &id);
+    assert_eq!(v["state"], "failed", "{v}");
+    assert_eq!(v["failure"]["detail_code"], "DEP_HELPER_REFUSED", "{v}");
+    assert!(
+        *broker.evicting.lock().unwrap(),
+        "the failed resume left the scheduler"
+    );
+    // the broker answers again: the reconcile removes it, as the failed roll
+    *broker.fail_resume.lock().unwrap() = false;
+    let before = broker.actions().len();
+    let clear = crate::mgmt::package::meta_roll::reconcile_left_scheduler(p, None);
+    assert_eq!(clear.map(|c| c.to_text()), Some(id.clone()));
+    assert!(
+        !*broker.evicting.lock().unwrap(),
+        "the scheduler is removed"
+    );
+    assert_eq!(
+        broker.actions()[before..],
+        [RollAction::Read, RollAction::Resume]
+    );
+    let op = OperationId::parse_text(&id).unwrap();
+    assert_eq!(
+        broker.calls.lock().unwrap().last().unwrap().holder,
+        *op.as_bytes()
+    );
+    // the same failed roll, known clear: no broker call
+    let n = broker.actions().len();
+    assert_eq!(
+        crate::mgmt::package::meta_roll::reconcile_left_scheduler(p, clear),
+        clear
+    );
+    assert_eq!(broker.actions().len(), n);
+}
+
+/// #3375 review M1, DENY: the reconcile never resumes a store while a third-party-runtime upgrade is unsettled (started,
+/// its helper never answered: `awaiting_reconciliation`, whose own resume settles the store), nor when no roll of this
+/// node ever failed (a scheduler the agent did not leave): no broker call either time, and PD's scheduler stays.
+#[test]
+fn the_reconcile_leaves_an_unsettled_roll_and_a_scheduler_no_failed_roll_left() {
+    let d = tmp("su-tpr-reconcile-deny");
+    stage_releases(&d.0, &[(ArtifactKind::ThirdPartyRuntime, TIKV_RT, "8.5.8")]);
+    // no helper: the upgrade's InstallRelease is never answered
+    let h = install_host(&d.0, Duration::from_millis(300));
+    let (_, admin) = tokens(&h);
+    let broker = RollBroker::new(gate_view(&["127.0.0.1", "192.0.2.2", "192.0.2.3"], 3));
+    *broker.evicting.lock().unwrap() = true;
+    let p = h.packages.as_ref().unwrap();
+    p.set_broker(broker.clone());
+    // no upgrade at all
+    assert_eq!(
+        crate::mgmt::package::meta_roll::reconcile_left_scheduler(p, None),
+        None
+    );
+    let id = plan_tpr(&h, &admin, SU_KEY, TIKV_RT);
+    let (s, _, b) = start(&h, Some(&admin), START_KEY, &id);
+    assert_eq!(s, 202, "{b}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while revs(&h, &id).last().map(|r| r.1) != Some(OperationState::AwaitingReconciliation)
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        revs(&h, &id).last().map(|r| r.1),
+        Some(OperationState::AwaitingReconciliation)
+    );
+    assert_eq!(
+        crate::mgmt::package::meta_roll::reconcile_left_scheduler(p, None),
+        None
+    );
+    assert!(broker.actions().is_empty(), "{:?}", broker.actions());
+    assert!(*broker.evicting.lock().unwrap(), "PD's scheduler stays");
+}
+
+/// A second TiKV release of the same member (another staged artifact).
+const TIKV_RT2: &[u8] =
+    br#"{"artifact_kind":"third-party-runtime","name":"tikv-next","units":[{"unit":"nv-stx-tikv.service"}]}"#;
+
+/// Plans one third-party-runtime upgrade of `rt` under `key`; its operation ID.
+fn plan_tpr(h: &Arc<ClaimHost>, admin: &str, key: &str, rt: &[u8]) -> String {
+    let digest = ArtifactDigest(sha256(rt)).to_string();
+    let (s, _, b) = plan(
+        h,
+        Some(admin),
+        key,
+        &plan_body("third-party-runtime", &digest),
+    );
+    assert_eq!(s, 201, "{b}");
+    upgrade_id(&b)
+}
+
+/// Pilot review HIGH-2 (a), one metadata member roll at a time on a node. DENY: a third-party-runtime upgrade is
+/// unsettled (started, its helper never answered: `awaiting_reconciliation`), so the start of a second one is refused
+/// `ERR_FAILED_PREREQUISITE` before anything is journalled or spawned: the second stays `queued` (one rev), nothing more
+/// reaches the helper's queue and the broker sees no roll call of it.
+#[test]
+fn a_second_third_party_runtime_start_while_one_is_unsettled_is_refused_before_any_write() {
+    let d = tmp("su-tpr-one");
+    stage_releases(
+        &d.0,
+        &[
+            (ArtifactKind::ThirdPartyRuntime, TIKV_RT, "8.5.8"),
+            (ArtifactKind::ThirdPartyRuntime, TIKV_RT2, "8.5.9"),
+        ],
+    );
+    // no helper: the first upgrade's InstallRelease is never answered
+    let h = install_host(&d.0, Duration::from_millis(300));
+    let (_, admin) = tokens(&h);
+    let broker = RollBroker::new(gate_view(&["127.0.0.1", "192.0.2.2", "192.0.2.3"], 3));
+    h.packages.as_ref().unwrap().set_broker(broker.clone());
+    let first = plan_tpr(&h, &admin, SU_KEY, TIKV_RT);
+    let second = plan_tpr(&h, &admin, "ik_service_upgrade_plan_02", TIKV_RT2);
+    let (s, _, b) = start(&h, Some(&admin), START_KEY, &first);
+    assert_eq!(s, 202, "{b}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while revs(&h, &first).last().map(|r| r.1) != Some(OperationState::AwaitingReconciliation)
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        revs(&h, &first).last().map(|r| r.1),
+        Some(OperationState::AwaitingReconciliation)
+    );
+    let (frames, helper_queue) = (journal_frames(&h).len(), queued(&d.0));
+    let (s, _, b) = start(&h, Some(&admin), "ik_service_upgrade_start_2", &second);
+    assert_ne!(s, 202, "{b}");
+    assert_eq!(detail(&b), "ERR_FAILED_PREREQUISITE", "{s} {b}");
+    assert_eq!(revs(&h, &second), vec![(1, OperationState::Queued)]);
+    assert_eq!(journal_frames(&h).len(), frames, "nothing journalled");
+    assert_eq!(queued(&d.0), helper_queue, "nothing asked of the helper");
+    assert!(broker.actions().is_empty(), "{:?}", broker.actions());
+}
+
+/// Pilot review HIGH-2 (a). ALLOW: once the first third-party-runtime upgrade has ended (`failed`: the helper refused
+/// its install), a second one's start is accepted and runs.
+#[test]
+fn a_third_party_runtime_start_after_the_first_ended_is_accepted() {
+    let d = tmp("su-tpr-next");
+    stage_releases(
+        &d.0,
+        &[
+            (ArtifactKind::ThirdPartyRuntime, TIKV_RT, "8.5.8"),
+            (ArtifactKind::ThirdPartyRuntime, TIKV_RT2, "8.5.9"),
+        ],
+    );
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let _helper = FakeHelper::start(&d.0, refuses_with_mismatch);
+    let (_, admin) = tokens(&h);
+    let broker = RollBroker::new(gate_view(&["127.0.0.1", "192.0.2.2", "192.0.2.3"], 3));
+    h.packages.as_ref().unwrap().set_broker(broker.clone());
+    let first = plan_tpr(&h, &admin, SU_KEY, TIKV_RT);
+    let second = plan_tpr(&h, &admin, "ik_service_upgrade_plan_02", TIKV_RT2);
+    let (s, _, b) = start(&h, Some(&admin), START_KEY, &first);
+    assert_eq!(s, 202, "{b}");
+    assert_eq!(settled_upgrade(&h, &admin, &first)["state"], "failed");
+    let (s, _, b) = start(&h, Some(&admin), "ik_service_upgrade_start_2", &second);
+    assert_eq!(s, 202, "{b}");
+    assert_eq!(revs(&h, &second)[1], (2, OperationState::Running));
+    assert_eq!(settled_upgrade(&h, &admin, &second)["state"], "failed");
 }
 
 /// Journals one development-verified native dependency at development epoch 7 (the node stays in production at its

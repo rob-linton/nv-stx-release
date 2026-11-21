@@ -106,6 +106,7 @@ pub(crate) static FAMILIES: &[Family] = &[
     f!(Domain::Infrastructure, 0x1E, "PowerDomain", Plain, false, [("power_domain_id", Id)]),
     f!(Domain::Infrastructure, 0x1F, "Dependency", Plain, false, [("dependency_id", Id)]),
     f!(Domain::Infrastructure, 0x20, "Instance", Plain, false, [("instance_id", Id)]),
+    f!(Domain::Infrastructure, 0x25, "MetaRollLease", Plain, false, []),
     f!(Domain::Administrative, 0x01, "TenantRecord", Plain, false, []),
     f!(Domain::Administrative, 0x02, "TenantNameIndex", Plain, false, [("name", Esc)]),
     f!(Domain::Administrative, 0x03, "ProductRealm", Plain, false, [("realm_id", Id)]),
@@ -148,6 +149,8 @@ pub(crate) static FAMILIES: &[Family] = &[
     f!(Domain::Infrastructure, 0x23, "NodeMdCapabilities", Plain, false, [("node_id", Id)]),
     f!(Domain::Namespace, 0x1C, "UnstampedDeleteMark", Plain, false, [("bucket_id", Id)]),
     f!(Domain::Infrastructure, 0x24, "DeleteMarkFloor", Plain, false, []),
+    f!(Domain::Namespace, 0x1D, "HeldKeyMarker", Plain, false, [("bucket_id", Id), ("key", Esc)]),
     f!(Domain::Administrative, 0x2C, "SystemFirstGrant", Plain, false, []),
     f!(Domain::Namespace, 0x64, "UsageDelta", QuotaScope, false, [("scope_kind", U8), ("scope_id", Id), ("dimension", U16), ("commit_id", Id)]),
+    f!(Domain::Administrative, 0x2D, "SystemRoot", Plain, false, []),
 ];

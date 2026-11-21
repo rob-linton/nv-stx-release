@@ -713,6 +713,7 @@ fn s624_v4_a_versioning_change_takes_the_cross_node_barrier_before_its_drain() {
         gate: PeerGate::unread(),
         flaggable: true,
         settled: Arc::new(|| true),
+        list: super::membership::PendingList::default(),
     });
     ack.set_windowless(Arc::clone(&w));
     for (state, blocking) in [(GateState::Unread, vec![]), (GateState::Blocked, vec![])] {

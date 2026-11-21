@@ -169,7 +169,7 @@ Every other tool is read-only. No tool can log in, log out, change mode, deliver
 touches a card. An artifact record states what the off-card tooling already built; a bundle in a session not yet
 started stays `requested`. The one exception is `dev_bundles_create` in an active session: the console then READS each
 bundle card over its channel (`dev.bundles.capture`, a read: nothing on the card changes), builds the
-`nv-stx.repro-bundle.v1` document from typed values only (no token, key or password; at most 48 KiB, no export yet)
+`nv-stx.repro-bundle.v1` document from typed values only (no token, key or password; at most 48 KiB; its canary-scanned export is `nv-stxctl console dev bundles export`, which has no MCP tool yet)
 and settles the bundle `captured` with its `document` and `bundle_digest`, or `failed` with the card's code; a
 core-bootstrap record states what an SSH bootstrap (`nv-stx-plugin core bootstrap`) already
 did, and it creates no binding and is not enrollment; a build or run request waits for the off-card runner; a cancel

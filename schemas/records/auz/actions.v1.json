@@ -15,6 +15,16 @@
       "data_access": false
     },
     {
+      "id": "mgmt:namespaces.keys.rewrap",
+      "plane": "mgmt",
+      "scope_kind": "namespace",
+      "system_only": false,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
+    },
+    {
       "id": "nvstx:GetBucketLimits",
       "plane": "nvstx",
       "scope_kind": "bucket",
@@ -45,6 +55,26 @@
       "data_access": false
     },
     {
+      "id": "mgmt:namespaces.keys.list",
+      "plane": "mgmt",
+      "scope_kind": "namespace",
+      "system_only": false,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
+    },
+    {
+      "id": "mgmt:namespaces.keys.get",
+      "plane": "mgmt",
+      "scope_kind": "namespace",
+      "system_only": false,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
+    },
+    {
       "id": "mgmt:system.ingress_groups.read",
       "plane": "mgmt",
       "scope_kind": "system",
@@ -65,7 +95,107 @@
       "data_access": false
     },
     {
+      "id": "mgmt:system.time_policy.read",
+      "plane": "mgmt",
+      "scope_kind": "system",
+      "system_only": true,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
+    },
+    {
+      "id": "mgmt:system.time_policy.update",
+      "plane": "mgmt",
+      "scope_kind": "system",
+      "system_only": true,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
+    },
+    {
       "id": "mgmt:tenants.limits.update",
+      "plane": "mgmt",
+      "scope_kind": "system",
+      "system_only": true,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
+    },
+    {
+      "id": "mgmt:tenants.users.create",
+      "plane": "mgmt",
+      "scope_kind": "system",
+      "system_only": true,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
+    },
+    {
+      "id": "mgmt:tenants.plugin_installations.get",
+      "plane": "mgmt",
+      "scope_kind": "tenant",
+      "system_only": false,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
+    },
+    {
+      "id": "mgmt:tenants.plugin_installations.list",
+      "plane": "mgmt",
+      "scope_kind": "tenant",
+      "system_only": false,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
+    },
+    {
+      "id": "mgmt:tenants.get",
+      "plane": "mgmt",
+      "scope_kind": "tenant",
+      "system_only": false,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
+    },
+    {
+      "id": "mgmt:tenants.list",
+      "plane": "mgmt",
+      "scope_kind": "tenant",
+      "system_only": false,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
+    },
+    {
+      "id": "mgmt:namespaces.buckets.get",
+      "plane": "mgmt",
+      "scope_kind": "tenant",
+      "system_only": false,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
+    },
+    {
+      "id": "mgmt:namespaces.buckets.list",
+      "plane": "mgmt",
+      "scope_kind": "tenant",
+      "system_only": false,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
+    },
+    {
+      "id": "mgmt:tenants.users.s3_credentials.create",
       "plane": "mgmt",
       "scope_kind": "system",
       "system_only": true,
@@ -85,9 +215,59 @@
       "data_access": false
     },
     {
+      "id": "mgmt:tenants.users.limits.update",
+      "plane": "mgmt",
+      "scope_kind": "tenant",
+      "system_only": false,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
+    },
+    {
       "id": "mgmt:namespaces.observability.metrics.get",
       "plane": "mgmt",
       "scope_kind": "namespace",
+      "system_only": false,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
+    },
+    {
+      "id": "mgmt:tenants.users.get",
+      "plane": "mgmt",
+      "scope_kind": "tenant",
+      "system_only": false,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
+    },
+    {
+      "id": "mgmt:tenants.users.list",
+      "plane": "mgmt",
+      "scope_kind": "tenant",
+      "system_only": false,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
+    },
+    {
+      "id": "mgmt:tenants.namespaces.list",
+      "plane": "mgmt",
+      "scope_kind": "tenant",
+      "system_only": false,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
+    },
+    {
+      "id": "mgmt:namespaces.get",
+      "plane": "mgmt",
+      "scope_kind": "tenant",
       "system_only": false,
       "requires_reason": false,
       "min_assurance": 1,

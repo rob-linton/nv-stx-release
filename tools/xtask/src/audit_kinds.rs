@@ -1,5 +1,6 @@
 //! Generator `audit-kinds` (SEAM-18 §3.6, INV-TEL-54; CT-TEL-60 registry half): `schemas/telemetry/audit-kinds.v1.toml`
-//! → `crates/nv-stx-telemetry/src/generated/audit_kinds.rs`.
+//! → `crates/nv-stx-telemetry/src/generated/audit_kinds.rs` and `.../generated/audit_details.rs` (the `AuditDetails`
+//! message with its oneof tag list, so no hand-kept tag line is rewritten by every audit-kind PR).
 //!
 //! The registry is validated before anything is rendered: every domain code is 1..=0x1FFF and unique; every kind code
 //! is `0xDDDDNNNN` with a declared domain DDDD and NNNN ≠ 0, unique, and so a valid protobuf field number for its
@@ -411,7 +412,63 @@ pub fn render(r: &Registry) -> Result<String> {
     Ok(format!("{h}\n{b}"))
 }
 
-/// Validates the text and renders the output.
+/// The `audit-event.v1.proto` file whose messages are the `AuditDetails` members (SEAM-18 §3.5).
+const ENVELOPE_PROTO: &str = "audit-event.v1.proto#";
+
+/// Whether a kind's `details` member is an `AuditDetails` oneof member: its schema is a message of
+/// `audit-event.v1.proto` and is not owed. The rule of `KindRow::details_in_envelope` in nv-stx-telemetry.
+fn details_in_envelope(k: &Kind) -> bool {
+    k.details_schema.starts_with(ENVELOPE_PROTO) && !k.details_schema.ends_with(" (owed)")
+}
+
+/// Renders `audit_details.rs`: the `AuditDetails` message, whose oneof tag list is generated so that a PR adding a
+/// kind changes a registry row and not a hand-kept line every such PR rewrites.
+pub fn render_details(r: &Registry) -> Result<String> {
+    // SEAM-18 INV-TEL-54: a `details` member's field number is its kind code; the oneof tags are those codes.
+    let mut tags: Vec<i64> = r
+        .kind
+        .iter()
+        .filter(|k| details_in_envelope(k))
+        .map(|k| k.code)
+        .collect();
+    tags.sort_unstable();
+    let tags: Vec<String> = tags.iter().map(i64::to_string).collect();
+    let mut b = String::new();
+    writeln!(
+        b,
+        "// The `AuditDetails` message of SEAM-18 §3.5, its oneof tags generated from {SOURCE}: the code of every kind"
+    )?;
+    writeln!(
+        b,
+        "// whose details member is a message of audit-event.v1.proto and is not owed. The members themselves are the"
+    )?;
+    writeln!(
+        b,
+        "// hand-written `crate::audit::proto::audit_details::Details`. Declared as `crate::generated::audit_details`;"
+    )?;
+    writeln!(b, "// read through `crate::audit::proto::AuditDetails`.")?;
+    writeln!(b)?;
+    writeln!(b, "/// `AuditDetails`: member field number = kind code.")?;
+    writeln!(b, "#[derive(Clone, PartialEq, ::prost::Message)]")?;
+    writeln!(b, "pub struct AuditDetails {{")?;
+    writeln!(b, "    /// The member.")?;
+    writeln!(b, "    #[prost(")?;
+    writeln!(
+        b,
+        "        oneof = \"crate::audit::proto::audit_details::Details\","
+    )?;
+    writeln!(b, "        tags = \"{}\"", tags.join(", "))?;
+    writeln!(b, "    )]")?;
+    writeln!(
+        b,
+        "    pub details: Option<crate::audit::proto::audit_details::Details>,"
+    )?;
+    writeln!(b, "}}")?;
+    let h = header_for(NAME, VERSION, SOURCE);
+    Ok(format!("{h}\n{b}"))
+}
+
+/// Validates the text and renders the outputs.
 ///
 /// # Errors
 /// A parse failure or any [`validate`] finding.
@@ -421,7 +478,10 @@ pub fn generate_from(text: &str) -> Result<Vec<(String, String)>> {
     if !e.is_empty() {
         bail!("{}", e.join("\n"));
     }
-    Ok(vec![(format!("{OUT_DIR}/audit_kinds.rs"), render(&r)?)])
+    Ok(vec![
+        (format!("{OUT_DIR}/audit_kinds.rs"), render(&r)?),
+        (format!("{OUT_DIR}/audit_details.rs"), render_details(&r)?),
+    ])
 }
 
 /// Reads the registry from the workspace and renders the output.
@@ -480,6 +540,43 @@ mod tests {
         assert!(text.contains("(0x0007, &[\"mgt\", \"adm\"]),"));
         assert!(text.contains("streams: &[Stream::Node],"));
         assert!(text.contains("requirement: Requirement::A1,"));
+    }
+
+    /// INV-TEL-54: the `AuditDetails` oneof tags are the codes of the published envelope members, sorted ascending; a
+    /// `none` and an owed `details_schema` give no tag.
+    #[test]
+    fn audit_details_tags_are_published_codes_sorted() {
+        let schema = "details_schema = \"audit-event.v1.proto#MgtClaimRenewed\"";
+        let rows = vec![
+            kind("0x000C0001", "tel.audit.reserve_tier_changed"),
+            kind("0x00070003", "mgt.local_only.refused").replacen(
+                schema,
+                "details_schema = \"audit-event.v1.proto#MgtLocalOnlyRefused (owed)\"",
+                1,
+            ),
+            kind("0x00070001", "mgt.session.bootstrap_consumed").replacen(
+                schema,
+                "details_schema = \"none\"",
+                1,
+            ),
+            kind("0x00070002", "mgt.claim.renewed"),
+        ];
+        let out = generate_from(&reg(&rows)).unwrap();
+        assert_eq!(out.len(), 2);
+        let (path, text) = &out[1];
+        assert_eq!(
+            path,
+            "crates/nv-stx-telemetry/src/generated/audit_details.rs"
+        );
+        assert!(text.starts_with(
+            "// @generated by audit-kinds 1; source: schemas/telemetry/audit-kinds.v1.toml\n"
+        ));
+        assert!(
+            text.contains("        tags = \"458754, 786433\"\n"),
+            "{text}"
+        );
+        assert!(text.contains("oneof = \"crate::audit::proto::audit_details::Details\","));
+        assert!(text.contains("pub struct AuditDetails {"));
     }
 
     /// CT-TEL-60 DENY, each with its paired valid row: a duplicate code.

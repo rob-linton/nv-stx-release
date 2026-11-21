@@ -171,6 +171,7 @@ impl MembershipPort for Record {
             old.created_on_empty,
             now.lease.is_some(),
             now.windows.iter().any(Option::is_some),
+            nv_stx_cp_019_tikv_metadata::authority::windowless_unlisted(&old, victim.as_bytes()),
         ) {
             return Ok(ReleaseOutcome::NotAllowed);
         }
@@ -207,6 +208,26 @@ impl MembershipPort for Record {
             pending_buckets,
             audit_seq: u64::try_from(audit.len()).unwrap(),
         })
+    }
+
+    // q162 C1: CP-019's `add_pending_bucket` rule over the in-memory record
+    fn add_pending_bucket(
+        &self,
+        writer: NodeId,
+        bucket: nv_stx_types::id::BucketId,
+        expected: u64,
+    ) -> Result<nv_stx_cp_019_tikv_metadata::authority::PendingAddOutcome, NvStxError> {
+        let mut rec = self.rec.lock().unwrap();
+        let (out, new) = nv_stx_cp_019_tikv_metadata::authority::pending_bucket_step(
+            rec.as_ref().map(|(r, rev)| (r, *rev)),
+            writer.as_bytes(),
+            bucket.as_bytes(),
+            expected,
+        )?;
+        if let Some(new) = new {
+            *rec = Some((new, expected + 1));
+        }
+        Ok(out)
     }
 }
 
@@ -260,6 +281,7 @@ fn join(port: &Arc<Record>, holders: &[[u8; 16]], empty: bool) -> Join {
         empty,
         create: true,
         release_after: T,
+        unblock_after: Duration::from_millis(super::membership::DEFAULT_UNBLOCK_AFTER_MS),
         pending: None,
         windowless: None,
         demote: None,
@@ -305,13 +327,18 @@ fn ns() -> NamespaceScope {
 #[test]
 fn s623_m2_the_joined_record_is_the_seed_with_only_this_nodes_entry_written() {
     let created = joined_record(None, id(X), 4, &[id(Y), id(X), id(Y)], true).unwrap();
+    // q162 C2 (L2): created at floor 2; the Declared-seeded Y (protocol 0) keeps it below this binary's protocol
     assert_eq!(
         (
             created.cluster_epoch,
             created.protocol_floor,
             created.created_on_empty
         ),
-        (1, MEMBERSHIP_PROTOCOL, true)
+        (
+            1,
+            nv_stx_metadata::records::cluster_membership::WINDOWLESS_PROTOCOL,
+            true
+        )
     );
     assert_eq!(created.members.len(), 2, "each holder once");
     let y = created.member(&Y).unwrap();
@@ -918,9 +945,15 @@ fn s623_m6a_a_heartbeating_member_is_never_released_and_a_silent_one_is() {
 #[test]
 fn s623_m6a_the_per_victim_rule_both_ways() {
     use super::membership::release_allowed;
-    assert!(release_allowed(true, false, true));
-    assert!(release_allowed(false, true, true) && release_allowed(false, false, false));
-    assert!(!release_allowed(false, false, true));
+    assert!(release_allowed(true, false, true, false));
+    assert!(
+        release_allowed(false, true, true, false) && release_allowed(false, false, false, false)
+    );
+    assert!(!release_allowed(false, false, true, false));
+    // q162 option A: a member declaring windowless acks is never released
+    assert!(
+        !release_allowed(true, true, false, true) && !release_allowed(false, true, false, true)
+    );
 }
 
 /// S6.23 M6a XO test (1): a named-namespace bed (record `created_on_empty` false) whose seeded member never booted (no
@@ -1362,11 +1395,12 @@ fn windowless_join(store: &Arc<Record>, ack: &Arc<BenchAck>) -> Join {
     let w = Arc::new(super::membership::Windowless {
         gate: super::membership::PeerGate::unread(),
         flaggable: true,
-        settled: Arc::new(move || {
-            weak.upgrade()
-                .is_some_and(|a| a.pending_all() == 0 && !a.replay_pending())
-        }),
+        settled: Arc::new(move || weak.upgrade().is_some_and(|a| a.windowless_settled())),
+        list: super::membership::PendingList::default(),
     });
+    // q162 C2: the listing port, as `start_lease` sets it
+    w.list
+        .set_port(Arc::clone(store) as Arc<dyn MembershipPort>);
     ack.set_windowless(Arc::clone(&w));
     let a = Arc::clone(ack);
     Join {
@@ -1420,7 +1454,7 @@ fn skew_only_a_sole_windowless_join_at_floor_2_sets_the_flag() {
         false
     )
     .unwrap()));
-    // windowless: sole -> set; a Declared-api other -> still sole; a seeded or joined other, or floor 1 -> not set
+    // windowless: sole -> set; a Declared-api other -> still sole; a seeded or joined other -> not set
     assert!(own(&joined_record_as(
         None,
         id(X),
@@ -1456,16 +1490,12 @@ fn skew_only_a_sole_windowless_join_at_floor_2_sets_the_flag() {
         true
     )
     .unwrap()));
+    // q162 C2 (L2): a sole join lifts a floor-1 record to this binary's protocol first (no member that may hold an ack
+    // runs below it), so the flag is never set under floor 2: it is set at floor 3
     let low = with(Member::declared_api(Y), 1);
-    assert!(!own(&joined_record_as(
-        Some(&low),
-        id(X),
-        1,
-        &[],
-        false,
-        true
-    )
-    .unwrap()));
+    let raised = joined_record_as(Some(&low), id(X), 1, &[], false, true).unwrap();
+    assert_eq!(raised.protocol_floor, MEMBERSHIP_PROTOCOL);
+    assert!(own(&raised));
 }
 
 /// nv-stx condition 4 and Q3 (pure, `peer_gate_of`, then the gate itself). ALLOW: no other member flagged -> Clear;

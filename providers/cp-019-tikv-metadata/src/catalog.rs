@@ -343,6 +343,24 @@ impl ProductStandIns {
     ) -> Option<Vec<nv_stx_types::id::NamespaceId>> {
         self.catalog().map(|c| c.tenant_namespaces(tenant))
     }
+
+    /// (S4.19 T1 slice 6, a system caller's `namespaces.get`) The tenants the verified catalog lists `namespace` under
+    /// (`namespaces[]` rows of that namespace ID, in file order; empty for a namespace it does not list); `None` without
+    /// a catalog, and the system namespace read then fails closed.
+    // SEAM-03 INV-MD-61 OD-MD-36: the stand-in for the namespace's NamespaceOwnership row until a record body exists
+    #[must_use]
+    pub fn namespace_tenants(
+        &self,
+        namespace: &nv_stx_types::id::NamespaceId,
+    ) -> Option<Vec<nv_stx_types::id::TenantId>> {
+        self.catalog().map(|c| {
+            c.namespaces()
+                .into_iter()
+                .filter(|s| s.namespace == *namespace)
+                .map(|s| s.tenant)
+                .collect()
+        })
+    }
 }
 
 impl EndpointDirectory for ProductStandIns {

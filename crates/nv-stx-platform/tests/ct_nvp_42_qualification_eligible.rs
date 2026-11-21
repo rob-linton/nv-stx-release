@@ -93,6 +93,8 @@ fn disk(resource: &str, owner: OwnerId, eligible: bool) -> ResourceOwnershipReco
         state: OwnershipState::Assigned,
         owner,
         delegations: vec![Delegation {
+            id: nv_stx_types::platform::DelegationId(1),
+            version: 1,
             delegate: OwnerId::NVSTX,
             rights: DelegatedRights::Use,
             active: true,
