@@ -797,8 +797,8 @@ fn ct_auz_59_two_authenticators_share_the_hash_permits() {
             std::thread::sleep(Duration::from_millis(5));
         }
     };
-    let h1 = spawn(&a, "hold1", wrong());
-    let h2 = spawn(&a, "hold2", wrong());
+    let held1 = spawn(&a, "hold1", wrong());
+    let held2 = spawn(&a, "hold2", wrong());
     wait_for("a's holders never took both permits", &|| {
         a.store().lookups.load(Ordering::SeqCst) == 2
     });
@@ -814,7 +814,7 @@ fn ct_auz_59_two_authenticators_share_the_hash_permits() {
     // PRESERVE: a freed permit serves b, whose login succeeds as before
     assert_eq!(hb.join().unwrap().unwrap().principal_id, principal(2));
     tx.send(()).unwrap();
-    for h in [h1, h2] {
+    for h in [held1, held2] {
         assert_eq!(h.join().unwrap(), Err(AuthError::LoginFailed));
     }
     let st = pool.stats();
