@@ -1337,10 +1337,7 @@ pub(crate) async fn product_prestart(
                     },
                     // S4.18 F1: storage's current own decision, read on every create and repository read (a refresh
                     // the agent serves swaps it in place, so a refresh into production turns it off)
-                    crate::scc_metadata::backup_policy::backup_development(
-                        cfg,
-                        Some(start.identity.held()),
-                    ),
+                    crate::scc_metadata::backup_policy::backup_development(cfg, &start.identity),
                     // S1.18 wiring: the realm confirm's realm ID derives only from this verified statement
                     start
                         .bootstrap
@@ -1440,7 +1437,7 @@ fn product_exec_inputs(
 }
 
 /// The exec server, storage's seal signer, (S4.18 T2-1d-3b) the process's one set of open attempts and (F1) storage's
-/// current own decision, which its backup development switch reads on every write.
+/// backup development switch, read on every write.
 #[cfg(any(
     feature = "bed-config-source",
     all(feature = "data-path", not(feature = "bed-file-identity"))
@@ -1449,7 +1446,7 @@ type RecoveryInputs<S> = (
     Arc<crate::exec::serve::ExecHost<S>>,
     Option<crate::recovery_methods::seal::BackupSealer>,
     Arc<crate::exec::repository_write::OpenAttempts>,
-    Arc<crate::acceptor::HeldDecision>,
+    crate::scc_metadata::backup_policy::BackupDevelopment,
 );
 
 /// S4.18 T2-1c-2: the recovery host methods with `[recovery_provider]` and an exec server (`exec`, with storage's seal
@@ -1463,13 +1460,8 @@ fn recovery_methods<S: crate::exec::source::ExecSource>(
     exec: Option<RecoveryInputs<S>>,
 ) -> Option<Arc<dyn crate::recovery_host::RecoveryMethods>> {
     let rp = cfg.recovery_provider.as_ref()?;
-    let (host, sealer, attempts, decision) = exec?;
-    Some(host.recovery_methods(
-        crate::scc_metadata::backup_policy::backup_development(cfg, Some(&decision)),
-        rp.release_digest,
-        sealer,
-        attempts,
-    ))
+    let (host, sealer, attempts, development) = exec?;
+    Some(host.recovery_methods(development, rp.release_digest, sealer, attempts))
 }
 
 /// See the exec-server form: a start that builds no exec server serves no recovery host method.
@@ -2159,7 +2151,7 @@ async fn start_and_serve(
                 Arc::clone(h),
                 ident.backup_seal_key(),
                 Arc::new(crate::exec::repository_write::OpenAttempts::default()),
-                Arc::clone(ident.held()),
+                crate::scc_metadata::backup_policy::backup_development(cfg, &ident),
             )
         }),
         #[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
@@ -2169,7 +2161,7 @@ async fn start_and_serve(
                     Arc::clone(&e.host),
                     p.start.identity.backup_seal_key(),
                     e.backups.attempts(),
-                    Arc::clone(p.start.identity.held()),
+                    crate::scc_metadata::backup_policy::backup_development(cfg, &p.start.identity),
                 )
             })
         }),

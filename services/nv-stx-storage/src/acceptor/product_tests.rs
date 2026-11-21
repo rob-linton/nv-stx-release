@@ -3990,6 +3990,21 @@ impl F1Identity {
         generation
     }
 
+    /// The decision of [`Self::ident`] with its clock, as `scc_metadata::backup_policy::backup_development` takes them.
+    pub(crate) fn decision(&self) -> Option<(std::sync::Arc<super::HeldDecision>, super::Clock)> {
+        Some((std::sync::Arc::clone(&self.ident.held), self.ident.clock))
+    }
+
+    /// A clock two days on: every decision here has expired (they last at most one day).
+    pub(crate) fn expired_clock() -> super::Clock {
+        two_days_on
+    }
+
+    /// A clock that reads 0 (no trusted time).
+    pub(crate) fn zero_clock() -> super::Clock {
+        || (0, UnixTime::since_unix_epoch(core::time::Duration::ZERO))
+    }
+
     /// A provisioned (never agent-served) development decision at epoch 1, as a `dev-*` start may load from its file.
     pub(crate) fn provisioned_development() -> std::sync::Arc<super::HeldDecision> {
         std::sync::Arc::new(super::HeldDecision::new(super::OwnDecision {
@@ -4015,21 +4030,22 @@ impl Drop for F1Identity {
     }
 }
 
-/// S4.18 F1, the decision's half: [`super::OwnDecision::backup_development`] holds only for an agent-served
-/// development decision at an epoch above 0. DENY: the provisioned production decision at start, a provisioned
-/// development one, a served production one, a served development one at epoch 0. ALLOW: a served development one at
-/// epoch 1. FLIP: a later refresh into production, or to a development decision at epoch 0, turns it off on the same
-/// shared decision.
+/// S4.18 F1, the decision's half: [`super::OwnDecision::backup_development`] holds only for an agent-served,
+/// unexpired development decision at an epoch above 0. DENY: the provisioned production decision at start, a
+/// provisioned development one, a served production one, a served development one at epoch 0, and (R10a part B) the
+/// served development one read at or past its `not_after`, or on a 0 clock. ALLOW: a served development one at epoch 1
+/// before its `not_after`. FLIP: a later refresh into production, or to a development decision at epoch 0, turns it off
+/// on the same shared decision.
 #[test]
 fn s418_f1_only_a_served_development_decision_at_a_live_epoch_is_backup_development() {
     let f1 = F1Identity::new("predicate");
     let held = std::sync::Arc::clone(f1.ident.held());
-    let on = || held.current().backup_development();
+    let on = || held.current().backup_development(NOW_MS);
     assert!(!on(), "provisioned production");
     assert!(
         !F1Identity::provisioned_development()
             .current()
-            .backup_development(),
+            .backup_development(NOW_MS),
         "provisioned development"
     );
     assert_eq!(f1.refresh_into_production(2), 2);
@@ -4039,6 +4055,15 @@ fn s418_f1_only_a_served_development_decision_at_a_live_epoch_is_backup_developm
     // ALLOW
     assert_eq!(f1.serve_development(1, 4), Ok(4));
     assert!(held.current().served && on());
+    // DENY (R10a B): the same decision once expired (`served_for`: valid until NOW_MS + 600 s), and with no time
+    let not_after = NOW_MS + 600_000;
+    assert!(held.current().backup_development(not_after - 1));
+    assert!(
+        !held.current().backup_development(not_after),
+        "at not_after"
+    );
+    assert!(!held.current().backup_development(not_after + 1), "expired");
+    assert!(!held.current().backup_development(0), "no time");
     // FLIP: into production, and (the verified path) into a development decision at epoch 0
     assert_eq!(f1.refresh_into_production(5), 5);
     assert!(!on(), "refreshed into production");

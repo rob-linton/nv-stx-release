@@ -7,8 +7,9 @@
 //! - **Body**: the JSON `{"destination":{"kind","bucket","prefix"},"interval_s","verify_every_s"}`, unknown fields
 //!   refused. v1 qualifies one kind, `development_loopback`; any other kind is `BAK_DESTINATION_NOT_QUALIFIED`.
 //! - **Development mode** is storage's own ([`BackupDevelopment`], S4.18 F1): in a `backup-loopback` build, its
-//!   current agent-served admission decision in development at a live epoch, read for each create; in a `dev-gate`
-//!   build also the `[dev_gate]` table the bed's staged releases use; a build with neither is never in development. A
+//!   current agent-served, unexpired admission decision in development at a live epoch, or (R10a) a live probe of the
+//!   agent, read for each create; in a `dev-gate` build also the `[dev_gate]` table the bed's staged releases use; a
+//!   build with neither is never in development. A
 //!   mode bit in the request is never read (the XO's ruling: never trust CP-005's). With it off, a
 //!   `DevelopmentLoopback` is `BAK_DESTINATION_NOT_QUALIFIED` before anything is granted, read or written.
 //! - **IDs** are the storage kernel's (SEAM-02 pilot allocation, `nv_stx_kernel::ids::STORAGE_PILOT_ISSUED`), never the
@@ -57,20 +58,28 @@ const DEST_MAX_BYTES: u64 = nv_stx_backup::destination::MULTIPART_THRESHOLD;
 const DEST_TIMEOUT_MS: u32 = 30_000;
 
 /// Storage's own development switch for a `DevelopmentLoopback` destination (S4.18 F1; nv-stx3's SEAM-19 ruling and
-/// nv-stx's feature ruling, 21 November 2026). Read-only, and answered afresh on every [`BackupDevelopment::on`] (each
-/// create, each repository read, each repository write), never cached across a decision refresh:
-/// - a build without `backup-loopback` (which `dev-gate` implies) is never in development;
+/// nv-stx's feature ruling, 21 November 2026; amendment R10a). Read-only, and answered afresh on every
+/// [`BackupDevelopment::on`] (each create, each repository read, each repository write), never cached:
+/// - a build without `backup-loopback` (which `dev-gate` implies) is never in development, and never probes;
 /// - a `dev-gate` build whose local configuration names a `[dev_gate]` is (the bed's staged-release switch, unchanged);
-/// - otherwise storage is in development only while its CURRENT own admission decision (the one HELLO presents,
-///   swapped on every refresh the agent serves) is agent-served, mode development (key 20) and at a
-///   `development_epoch` (key 38) above 0 (`acceptor::OwnDecision::backup_development`). A provisioned decision, a
-///   production one, epoch 0 or no decision at all is off: it fails closed.
+/// - otherwise storage is in development while its CURRENT own admission decision (the one HELLO presents, swapped on
+///   every refresh the agent serves) is agent-served, mode development (key 20), at a `development_epoch` (key 38)
+///   above 0 and not expired on the identity's clock (`acceptor::OwnDecision::backup_development`);
+/// - or (R10a) while a live probe of the agent succeeds at this very call ([`AgentProbe`],
+///   `svcadmit_client::probe_development`).
+///
+/// Anything else is off: it fails closed.
 #[derive(Clone, Default)]
 pub(crate) struct BackupDevelopment {
     /// A `dev-gate` build's `[dev_gate]` table is configured (always false in every other build).
     dev_gate: bool,
-    /// Storage's current own decision, shared with its identity (`None`: no decision, off).
-    decision: Option<std::sync::Arc<crate::acceptor::HeldDecision>>,
+    /// Storage's current own decision, shared with its identity, and the identity's clock (`None`: no decision).
+    decision: Option<(
+        std::sync::Arc<crate::acceptor::HeldDecision>,
+        crate::acceptor::Clock,
+    )>,
+    /// (R10a) The agent probe (`None`: none, off).
+    probe: Option<std::sync::Arc<AgentProbe>>,
 }
 
 impl core::fmt::Debug for BackupDevelopment {
@@ -79,58 +88,131 @@ impl core::fmt::Debug for BackupDevelopment {
         f.debug_struct("BackupDevelopment")
             .field("dev_gate", &self.dev_gate)
             .field("decision", &self.decision.is_some())
+            .field("probe", &self.probe.is_some())
             .finish()
     }
 }
 
+/// How the probe resolves the `nvstx-agent` account's uid at each check: the `/etc/passwd` lookup in production
+/// ([`agent_account_uid_now`]); a test injects its own.
+pub(crate) type AgentUid = std::sync::Arc<dyn Fn() -> Option<u32> + Send + Sync>;
+
+/// (S4.18 F1 R10a) A live development probe of the agent on `<runtime_dir>/agent/svcadmit.sock`: storage's own node
+/// (from its identity, never from the reply) and the resolver of the agent account's uid.
+pub(crate) struct AgentProbe {
+    socket: std::path::PathBuf,
+    node: nv_stx_types::id::NodeId,
+    agent_uid: AgentUid,
+}
+
+impl AgentProbe {
+    /// A probe of `socket` for `node`, judging the replier against `agent_uid` at each check.
+    pub(crate) fn new(
+        socket: std::path::PathBuf,
+        node: nv_stx_types::id::NodeId,
+        agent_uid: AgentUid,
+    ) -> Self {
+        Self {
+            socket,
+            node,
+            agent_uid,
+        }
+    }
+
+    /// One probe now (no cache); the outcome is logged, never the nonce.
+    fn development_now(&self) -> bool {
+        let outcome =
+            crate::svcadmit_client::probe_development(&self.socket, &self.node, (self.agent_uid)());
+        // SEAM-19 INV-DEP-17: the reply carries no epoch. The agent answers a Nonce only through DevMode::dev_root()
+        // (nv-stx-agent service_admission `LocalIssuer::nonce`; devmode.rs `dev_root`: mode == Development and a Ready
+        // root), and Development is entered only by an enable that persists the 0x8050 record at epoch + 1 before the
+        // state becomes Development (devmode.rs module docs, "Enable"), so a Nonce implies development_epoch >= 1
+        tracing::info!(
+            outcome = ?outcome,
+            "S4.18 backup development: agent probe (agent.svcadmit.local, NonceRequest only)"
+        );
+        outcome == crate::svcadmit_client::DevProbe::Development
+    }
+}
+
+/// The `nvstx-agent` account's uid from this host's `/etc/passwd` (exactly one entry, no NSS), read at each check;
+/// `None` (logged) when it is absent, ambiguous, malformed, reserved or unreadable. Never a default.
+pub(crate) fn agent_account_uid_now() -> Option<u32> {
+    match nv_stx_net::proc_ids::read_account_uid(nv_stx_config::core_layout::AGENT_ACCOUNT) {
+        Ok(uid) => Some(uid),
+        Err(why) => {
+            tracing::warn!(
+                reason = %why,
+                "S4.18 backup development: the nvstx-agent account cannot be resolved; the agent probe is refused"
+            );
+            None
+        }
+    }
+}
+
 impl BackupDevelopment {
-    /// The switch over storage's current own decision `decision` alone (no `[dev_gate]`), as the tests build it.
+    /// The switch over storage's current own decision `decision` read at `clock` and, when given, `probe` (no
+    /// `[dev_gate]`), as the tests build it.
     #[cfg(test)]
-    pub(crate) fn of_decision(decision: std::sync::Arc<crate::acceptor::HeldDecision>) -> Self {
+    pub(crate) fn of_parts(
+        decision: Option<(
+            std::sync::Arc<crate::acceptor::HeldDecision>,
+            crate::acceptor::Clock,
+        )>,
+        probe: Option<AgentProbe>,
+    ) -> Self {
         Self {
             dev_gate: false,
-            decision: Some(decision),
+            decision,
+            probe: probe.map(std::sync::Arc::new),
         }
     }
 
     /// Whether storage is in development for a `DevelopmentLoopback` now (type docs): one snapshot of the current
-    /// decision per call.
+    /// decision on the identity's clock, then, only if that is off, one probe of the agent.
     pub(crate) fn on(&self) -> bool {
-        development_from(
-            cfg!(feature = "backup-loopback"),
-            self.dev_gate,
-            self.decision
-                .as_ref()
-                .is_some_and(|h| h.current().backup_development()),
-        )
+        development_from(cfg!(feature = "backup-loopback"), self.dev_gate, || {
+            let served = self.decision.as_ref().is_some_and(|(h, clock)| {
+                let (now_ms, _) = clock();
+                h.current().backup_development(now_ms)
+            });
+            served || self.probe.as_ref().is_some_and(|p| p.development_now())
+        })
     }
 }
 
 /// [`BackupDevelopment::on`]'s rule: `loopback_built` is whether this build carries `backup-loopback`, `dev_gate`
-/// whether a `dev-gate` build's `[dev_gate]` is configured, `decision` whether the current own decision is a served
-/// development one at a live epoch.
-fn development_from(loopback_built: bool, dev_gate: bool, decision: bool) -> bool {
+/// whether a `dev-gate` build's `[dev_gate]` is configured, and `live` reads the current decision and probes the agent
+/// (called only when the build carries the feature and no `[dev_gate]` decides).
+fn development_from(loopback_built: bool, dev_gate: bool, live: impl FnOnce() -> bool) -> bool {
     // SEAM-24 INV-BAK-07: a loopback only in development; a build without the feature never is
-    loopback_built && (dev_gate || decision)
+    loopback_built && (dev_gate || live())
 }
 
-/// Storage's [`BackupDevelopment`] over its local configuration `cfg` (read only for a `dev-gate` build's
-/// `[dev_gate]`) and its identity's current own decision `decision`.
-#[cfg_attr(
-    not(feature = "dev-gate"),
-    allow(unused_variables, reason = "only a dev-gate build reads [dev_gate]")
-)]
+/// Storage's [`BackupDevelopment`] over its local configuration `cfg` (a `dev-gate` build's `[dev_gate]`, and the
+/// runtime directory of the agent's socket) and its identity `ident` (the shared current decision, its clock, and its
+/// own node for the probe; R10a).
 pub(crate) fn backup_development(
     cfg: &crate::config::StorageConfig,
-    decision: Option<&std::sync::Arc<crate::acceptor::HeldDecision>>,
+    ident: &crate::acceptor::Identity,
 ) -> BackupDevelopment {
     #[cfg(feature = "dev-gate")]
     let dev_gate = cfg.dev_gate.is_some();
     #[cfg(not(feature = "dev-gate"))]
     let dev_gate = false;
+    let probe = nv_stx_types::id::NodeId::from_bytes(ident.node_id())
+        .ok()
+        .map(|node| {
+            std::sync::Arc::new(AgentProbe::new(
+                crate::svcadmit_client::agent_socket(&cfg.runtime_dir),
+                node,
+                std::sync::Arc::new(agent_account_uid_now),
+            ))
+        });
     BackupDevelopment {
         dev_gate,
-        decision: decision.cloned(),
+        decision: Some((std::sync::Arc::clone(ident.held()), ident.clock())),
+        probe,
     }
 }
 

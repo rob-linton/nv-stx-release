@@ -317,11 +317,8 @@ fn s418_f1_a_production_decision_refuses_the_read_before_the_mint_and_a_refresh_
     use crate::acceptor::product_tests::F1Identity;
     let f1 = F1Identity::new("repository-get");
     let mut w = World::new();
-    w.switch = Some(
-        crate::scc_metadata::backup_policy::BackupDevelopment::of_decision(Arc::clone(
-            f1.ident.held(),
-        )),
-    );
+    w.switch =
+        Some(crate::scc_metadata::backup_policy::BackupDevelopment::of_parts(f1.decision(), None));
     // DENY
     assert_eq!(w.code(&request("repository")), err::ERR_CONCEALED_NOT_FOUND);
     assert_eq!(w.store.snapshots(), 0);
@@ -339,6 +336,32 @@ fn s418_f1_a_production_decision_refuses_the_read_before_the_mint_and_a_refresh_
     assert_eq!(f1.refresh_into_production(3), 3);
     assert_eq!(w.code(&request("repository")), err::ERR_CONCEALED_NOT_FOUND);
     assert_eq!(w.store.snapshots(), snapshots);
+    // R10a: under the production decision, the read is probed per request. DENY: a probe whose replier is not the
+    // agent's uid is refused before the snapshot. ALLOW: the agent's uid serving this node's dev-* Nonce reads.
+    use crate::svcadmit_client::probe_tests::{DEV_TD, NonceAgent, nonce_frame, own_uid};
+    let dir = std::env::temp_dir().join(format!("nvstx-s418-r10a-get-{}", std::process::id()));
+    let node = f1.ident.node_id();
+    let probing = |socket: &std::path::Path, uid: u32| {
+        crate::scc_metadata::backup_policy::BackupDevelopment::of_parts(
+            f1.decision(),
+            Some(crate::scc_metadata::backup_policy::AgentProbe::new(
+                socket.to_path_buf(),
+                nv_stx_types::id::NodeId::from_bytes(node).unwrap(),
+                Arc::new(move || Some(uid)),
+            )),
+        )
+    };
+    let a = NonceAgent::start(&dir, "otheruid.sock", nonce_frame(DEV_TD, node));
+    w.switch = Some(probing(&a.socket, own_uid().wrapping_add(1)));
+    assert_eq!(w.code(&request("repository")), err::ERR_CONCEALED_NOT_FOUND);
+    assert_eq!(w.store.snapshots(), snapshots);
+    assert!(a.finish().is_empty());
+    let a = NonceAgent::start(&dir, "agent.sock", nonce_frame(DEV_TD, node));
+    w.switch = Some(probing(&a.socket, own_uid()));
+    w.serve(&request("repository")).unwrap();
+    assert!(w.store.snapshots() > snapshots);
+    drop(a.finish());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

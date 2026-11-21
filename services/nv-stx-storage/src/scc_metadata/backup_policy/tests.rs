@@ -1,5 +1,7 @@
 //! S4.18 B4: the backup-policy create's checks before CP-019, its records and its two T1 audit drafts.
 
+use std::sync::Arc;
+
 use super::*;
 use crate::scc_metadata::ProfileLive;
 use crate::scc_metadata::tests::{
@@ -304,7 +306,7 @@ fn admit_under(development: &BackupDevelopment) -> (Result<Admitted, ErrorCode>,
 fn s418_f1_a_loopback_create_follows_storages_current_served_decision() {
     use crate::acceptor::product_tests::F1Identity;
     let f1 = F1Identity::new("create");
-    let switch = BackupDevelopment::of_decision(std::sync::Arc::clone(f1.ident.held()));
+    let switch = BackupDevelopment::of_parts(f1.decision(), None);
     let writer_copy = switch.clone();
     let refused = |d: &BackupDevelopment, why: &str| {
         let (r, reads) = admit_under(d);
@@ -318,7 +320,10 @@ fn s418_f1_a_loopback_create_follows_storages_current_served_decision() {
     // DENY
     refused(&switch, "provisioned production decision");
     refused(
-        &BackupDevelopment::of_decision(F1Identity::provisioned_development()),
+        &BackupDevelopment::of_parts(
+            Some((F1Identity::provisioned_development(), f1.ident.clock())),
+            None,
+        ),
         "provisioned development decision",
     );
     refused(&BackupDevelopment::default(), "no decision");
@@ -334,6 +339,16 @@ fn s418_f1_a_loopback_create_follows_storages_current_served_decision() {
     assert_eq!(a.input.scope, grant_scope());
     assert_eq!(reads, (1, 1));
     assert!(writer_copy.on());
+    // DENY (R10a B): the same served development decision on a clock past its not_after, or reading 0
+    let held = std::sync::Arc::clone(f1.ident.held());
+    refused(
+        &BackupDevelopment::of_parts(Some((Arc::clone(&held), F1Identity::expired_clock())), None),
+        "an expired served development decision",
+    );
+    refused(
+        &BackupDevelopment::of_parts(Some((held, F1Identity::zero_clock())), None),
+        "a clock reading 0",
+    );
     // FLIP: a refresh into production, never a cached true
     assert_eq!(f1.refresh_into_production(5), 5);
     refused(&switch, "refreshed into production");
@@ -341,22 +356,119 @@ fn s418_f1_a_loopback_create_follows_storages_current_served_decision() {
 }
 
 /// S4.18 F1, the build half (nv-stx3's condition, nv-stx's rule 1): the rule [`BackupDevelopment::on`] applies. DENY:
-/// a build without `backup-loopback` is never in development, whatever the decision or a `[dev_gate]` says; with it,
-/// neither a decision that is not a served development one nor a missing `[dev_gate]` turns it on. ALLOW: with the
-/// feature, a served development decision, or a `dev-gate` build's `[dev_gate]` (bed behaviour unchanged).
+/// a build without `backup-loopback` is never in development, whatever the decision, the probe or a `[dev_gate]` says,
+/// and it never reads the decision or probes the agent; with it, a live check that answers off and no `[dev_gate]` is
+/// off. ALLOW: with the feature, a live check that answers on (a served development decision or the agent probe), or a
+/// `dev-gate` build's `[dev_gate]` (bed behaviour unchanged).
 #[test]
 fn s418_f1_the_switch_needs_the_feature_and_a_served_development_decision_or_dev_gate() {
     for dev_gate in [false, true] {
-        for decision in [false, true] {
+        for live in [false, true] {
+            let ran = std::cell::Cell::new(false);
             assert!(
-                !development_from(false, dev_gate, decision),
-                "{dev_gate} {decision}"
+                !development_from(false, dev_gate, || {
+                    ran.set(true);
+                    live
+                }),
+                "{dev_gate} {live}"
             );
+            assert!(!ran.get(), "a build without the feature read or probed");
         }
     }
-    assert!(!development_from(true, false, false));
-    assert!(development_from(true, false, true));
-    assert!(development_from(true, true, false));
+    assert!(!development_from(true, false, || false));
+    assert!(development_from(true, false, || true));
+    assert!(development_from(true, true, || false));
+}
+
+/// The switch over `f1`'s current decision and a probe of `socket` for `f1`'s own node, judging the replier against
+/// `uid` (the injected stand-in for the `nvstx-agent` account's uid).
+#[cfg(feature = "backup-loopback")]
+fn probing(
+    f1: &crate::acceptor::product_tests::F1Identity,
+    socket: &std::path::Path,
+    uid: Option<u32>,
+) -> BackupDevelopment {
+    let node = nv_stx_types::id::NodeId::from_bytes(f1.ident.node_id()).unwrap();
+    BackupDevelopment::of_parts(
+        f1.decision(),
+        Some(AgentProbe::new(
+            socket.to_path_buf(),
+            node,
+            Arc::new(move || uid),
+        )),
+    )
+}
+
+/// S4.18 F1 R10a (the XO's approval, nv-stx7 for SEAM-13, nv-stx3's row), with storage's decision its provisioned
+/// production one, so only the agent probe can turn the switch on. DENY, each a `BAK_DESTINATION_NOT_QUALIFIED` before
+/// the clock or the live view is read: no socket; no agent account resolved; a valid-looking Nonce from a uid that is
+/// not the agent account's (storage then writes nothing); a refusal frame (`ID_DEVELOPMENT_MODE_FORBIDDEN`); a Nonce
+/// naming another node. ALLOW: the agent account's uid serves a canonical Nonce naming storage's own node in a `dev-*`
+/// domain, and the create is admitted with its namespace's grant; storage wrote exactly one `NonceRequest`, never an
+/// `IssueRequest`. No cache: the next create, with the agent gone, is refused.
+#[cfg(feature = "backup-loopback")]
+#[test]
+fn s418_f1_r10a_a_live_agent_probe_admits_a_loopback_create() {
+    use crate::acceptor::product_tests::F1Identity;
+    use crate::svcadmit_client::probe_tests::{DEV_TD, NonceAgent, nonce_frame, own_uid};
+    use nv_stx_identity::svcadmit::{Kind, NonceRequest, RefusalCode, encode_frame};
+    let f1 = F1Identity::new("probe-create");
+    let node = f1.ident.node_id();
+    let dir = std::env::temp_dir().join(format!("nvstx-s418-r10a-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let only_request = encode_frame(Kind::NonceRequest, &NonceRequest {}).unwrap();
+    let refused = |d: &BackupDevelopment, why: &str| {
+        let (r, reads) = admit_under(d);
+        assert_eq!(
+            r.err(),
+            Some(bak::BAK_DESTINATION_NOT_QUALIFIED),
+            "{why}: admitted"
+        );
+        assert_eq!(reads, (0, 0), "{why}: read past the destination check");
+    };
+    // DENY
+    refused(
+        &probing(&f1, &dir.join("absent.sock"), Some(own_uid())),
+        "no socket",
+    );
+    let a = NonceAgent::start(&dir, "noaccount.sock", nonce_frame(DEV_TD, node));
+    refused(&probing(&f1, &a.socket, None), "no agent account");
+    drop(std::os::unix::net::UnixStream::connect(&a.socket));
+    assert!(a.finish().is_empty());
+    let a = NonceAgent::start(&dir, "otheruid.sock", nonce_frame(DEV_TD, node));
+    refused(
+        &probing(&f1, &a.socket, Some(own_uid().wrapping_add(1))),
+        "another uid",
+    );
+    assert!(
+        a.finish().is_empty(),
+        "storage wrote to a replier that is not the agent"
+    );
+    let a = NonceAgent::start(
+        &dir,
+        "refusal.sock",
+        RefusalCode::DevelopmentModeForbidden.frame().unwrap(),
+    );
+    refused(&probing(&f1, &a.socket, Some(own_uid())), "a refusal frame");
+    assert_eq!(a.finish(), only_request);
+    let a = NonceAgent::start(&dir, "othernode.sock", nonce_frame(DEV_TD, [0x3B; 16]));
+    refused(&probing(&f1, &a.socket, Some(own_uid())), "another node");
+    assert_eq!(a.finish(), only_request);
+    // ALLOW
+    let a = NonceAgent::start(&dir, "agent.sock", nonce_frame(DEV_TD, node));
+    let switch = probing(&f1, &a.socket, Some(own_uid()));
+    let (r, reads) = admit_under(&switch);
+    let admitted = r.unwrap();
+    assert_eq!(admitted.grant.scope(), grant_scope());
+    assert_eq!(reads, (1, 1));
+    assert_eq!(
+        a.finish(),
+        only_request,
+        "storage wrote more than one NonceRequest"
+    );
+    // no cache: the agent is gone, so the next create is refused
+    refused(&switch, "the agent gone");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// S4.18 F1, a build without `backup-loopback` (and so without `dev-gate`): even a served development decision at a live
@@ -367,7 +479,7 @@ fn s418_f1_without_the_feature_a_served_development_decision_still_refuses() {
     use crate::acceptor::product_tests::F1Identity;
     let f1 = F1Identity::new("no-feature");
     assert_eq!(f1.serve_development(1, 2), Ok(2));
-    let switch = BackupDevelopment::of_decision(std::sync::Arc::clone(f1.ident.held()));
+    let switch = BackupDevelopment::of_parts(f1.decision(), None);
     let (r, reads) = admit_under(&switch);
     assert_eq!(r.err(), Some(bak::BAK_DESTINATION_NOT_QUALIFIED));
     assert_eq!(reads, (0, 0));
