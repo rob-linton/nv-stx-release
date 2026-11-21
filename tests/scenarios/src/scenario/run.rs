@@ -1069,6 +1069,7 @@ async fn inflight_talk(
             query: "",
             len,
             extra: &[],
+            unsigned: &[],
         },
     )?;
     http1::write_head(c, &first, &headers).await.map_err(e)?;
