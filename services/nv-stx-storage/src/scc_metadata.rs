@@ -177,6 +177,18 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             backups::CP_005,
             dispatch::OPERATION_BACKUP_GET,
         ),
+        // (S4.18 T5-2) the owner's import admission and its state read, relayed by CP-005 only, each inside its own
+        // route (`dispatch::BOUND_INNER_OPERATIONS`)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            imports::CP_005,
+            dispatch::OPERATION_IMPORT_ADMIT,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            imports::CP_005,
+            dispatch::OPERATION_IMPORT_GET,
+        ),
         // (S4.18 B3a) the repository read, relayed by CP-005 only inside an open verify; a dev-gate build only
         #[cfg(feature = "dev-gate")]
         (
@@ -1989,6 +2001,8 @@ impl MetadataHandler for ProductHandler {
             dispatch::OPERATION_BACKUP_POLICY_GET => self.backup_policy_get(&id, request),
             dispatch::OPERATION_BACKUP_OPEN => self.backup_open(&id, request),
             dispatch::OPERATION_BACKUP_GET => self.backup_get(&id, request),
+            dispatch::OPERATION_IMPORT_ADMIT => self.import_admit(&id, request),
+            dispatch::OPERATION_IMPORT_GET => self.import_get(&id, request),
             #[cfg(feature = "dev-gate")]
             dispatch::OPERATION_REPOSITORY_GET => self.repository_get(&id, request),
             limits::OP_TENANT_LIMITS_GET | limits::OP_NAMESPACE_LIMITS_GET => {
@@ -2272,7 +2286,9 @@ fn spawn(
 pub(crate) mod backup_policy;
 // S4.18 T2-1d-3b: `metadata.backup.open` and `metadata.backup.get`, behind `POST`/`GET N/backups`
 pub(crate) mod backups;
+// (S4.18 T5-2) the import admission and its state read
 pub(crate) mod descriptor;
+pub(crate) mod imports;
 mod plugin_binding;
 pub(crate) mod policy_get;
 #[cfg(feature = "dev-gate")]

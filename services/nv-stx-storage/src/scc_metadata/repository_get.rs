@@ -156,12 +156,12 @@ fn get_input(request: &DispatchRequest) -> Result<GetInput, ErrorCode> {
 
 /// The live view one backup read is minted under: this instance's admission as verified for this request, and the
 /// snapshot's namespace and bucket for the one scope.
-struct BackupLive {
-    local: LocalService,
-    admission: Option<AdmissionRef>,
-    scope: NamespaceScope,
-    namespace: LiveNamespace,
-    bucket: BucketContext,
+pub(super) struct BackupLive {
+    pub(super) local: LocalService,
+    pub(super) admission: Option<AdmissionRef>,
+    pub(super) scope: NamespaceScope,
+    pub(super) namespace: LiveNamespace,
+    pub(super) bucket: BucketContext,
 }
 
 impl LiveAuthority for BackupLive {
@@ -192,9 +192,9 @@ impl LiveAuthority for BackupLive {
 
 /// What the authorization steps (2-4) give the read.
 pub(super) struct Authorized {
-    ctx: Arc<RequestContext>,
-    bucket: BucketId,
-    key: ObjectKey,
+    pub(super) ctx: Arc<RequestContext>,
+    pub(super) bucket: BucketId,
+    pub(super) key: ObjectKey,
 }
 
 /// The inputs of [`authorize`] beside the request.
@@ -209,7 +209,7 @@ pub(super) struct Deps<'a, S, G> {
 }
 
 /// The CP-019 failure as this route answers it (R3).
-fn store_code(e: &nv_stx_errors::NvStxError) -> ErrorCode {
+pub(super) fn store_code(e: &nv_stx_errors::NvStxError) -> ErrorCode {
     let c = e.code();
     if c == md::MD_QUORUM_UNAVAILABLE || c == auz::AUZ_DEPENDENCY_UNAVAILABLE {
         return c;

@@ -79,7 +79,7 @@ fn base64_text(s: &str) -> bool {
     let body = s.trim_end_matches('=');
     (4..=MAX_ANCHOR).contains(&s.len())
         && s.len() - body.len() <= 2
-        && s.len() % 4 == 0
+        && s.len().is_multiple_of(4)
         && body
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
