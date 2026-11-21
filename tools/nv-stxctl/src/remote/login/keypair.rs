@@ -4,7 +4,8 @@
 //! until this verb, no client spoke it.
 //!
 //! 1. **Before any connection:** the key file is read by `login`'s password-file rules ([`super::read_password`]:
-//!    `O_NOFOLLOW`, a regular 0600 file the caller owns, at most 4 KiB). It must be one PEM `PRIVATE KEY` block, an
+//!    `O_NOFOLLOW`, a regular 0600 file the caller owns, at most 4 KiB); with `--key-ssm <name>` (S2.19 slice 2) the
+//!    same text comes from the profile's `ssm_helper` over a pipe ([`crate::secrets::fetch`], at most 4 KiB). It must be one PEM `PRIVATE KEY` block, an
 //!    unencrypted PKCS#8 Ed25519 key, the form `openssl genpkey -algorithm ED25519` writes. The token destination is
 //!    checked as for `login`.
 //! 2. **The verifier:** 32 bytes from the system CSPRNG. `POST /v1/auth/challenges` sends
@@ -21,13 +22,14 @@
 //! zeroed after use, best effort. The key is never sent: only the signature of the agent's challenge is.
 
 use std::io::Write;
-use std::path::Path;
 
 use aws_lc_rs::digest;
 use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
 use aws_lc_rs::signature::Ed25519KeyPair;
 use nv_stx_mgmt_api::auth::{CHALLENGE_COMPLETE_SUFFIX, CHALLENGES_PATH, ChallengeResponse};
 use serde::Serialize;
+
+use crate::secrets::SecretSource;
 
 use super::{
     EXIT_INTERNAL, EXIT_USAGE, OwnerCheck, USER_AGENT, Wiped, Wire, finish_login, looks_secret,
@@ -240,7 +242,7 @@ pub(crate) fn run_key_login(
     w: &impl Wire,
     audience: &str,
     subject: &str,
-    key_file: &Path,
+    key: &SecretSource,
     owned: &OwnerCheck,
     out: &mut impl Write,
     err: &mut impl Write,
@@ -252,7 +254,12 @@ pub(crate) fn run_key_login(
         let _ = writeln!(err, "nv-stxctl: {e}");
         EXIT_USAGE
     };
-    let key = match read_password(key_file, owned).and_then(|pem| parse_key(&pem.0)) {
+    // S2.19 slice 2: the file by the password file's rules, or the same PEM text from the operator host's SSM helper
+    let pem = match key {
+        SecretSource::File(path) => read_password(path, owned),
+        SecretSource::Ssm(r) => crate::secrets::fetch(r),
+    };
+    let key = match pem.and_then(|pem| parse_key(&pem.0)) {
         Ok(k) => k,
         Err(e) => return usage(e, err),
     };

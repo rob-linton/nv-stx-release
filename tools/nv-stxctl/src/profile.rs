@@ -7,7 +7,8 @@
 //!   URL, required), `ca_file` (required for `node`, refused for `console`), `pin` (`sha256:<64 lowercase hex>`, the
 //!   console's TLS anchor hash: required for `console`, refused otherwise; S7-R9), `output` (`agent`, `table`,
 //!   `json` or `raw`, optional; S2.19 slice 2: `agent` when absent) and `ssm_helper` (an absolute path to the operator
-//!   host's `ssm-secrets.py`, optional; S2.19 slice 2, the source of `--password-ssm <name>`).
+//!   host's `ssm-secrets.py`, optional; S2.19 slice 2, the source of every `--<secret>-ssm <name>`: the S3 verbs, which
+//!   take no profile, use the `default_profile`'s, [`default_ssm_helper`]).
 //! - Parsing is strict (S7-R1): an unknown key, member or version, a bad name or a non-https endpoint is a usage error
 //!   naming the key, never its value. The file never holds a token: a key named like a token or a secret is refused.
 //!   A missing file is no error until a profile is asked for.
@@ -83,7 +84,7 @@ pub(crate) struct Profile {
     /// The console's TLS anchor hash (`pin`), console profiles only.
     pub(crate) pin: Option<[u8; 32]>,
     pub(crate) output: Option<Output>,
-    /// S2.19 slice 2 (D3): the absolute path of the operator host's `ssm-secrets.py`, which `--password-ssm <name>`
+    /// S2.19 slice 2 (D3): the absolute path of the operator host's `ssm-secrets.py`, which every `--<secret>-ssm <name>`
     /// runs as `get <name> --out -`; absent on the card, where that flag is refused.
     pub(crate) ssm_helper: Option<PathBuf>,
 }
@@ -348,6 +349,21 @@ fn load(env: Env<'_>) -> Result<(Option<PathBuf>, Config), String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((Some(path), Config::default())),
         Err(e) => Err(format!("cannot read {}: {e}", path.display())),
     }
+}
+
+/// The `ssm_helper` of the profile file's `default_profile` (S2.19 slice 2): the S3 verbs take no profile, so their
+/// `--credentials-ssm` and `--lock-token-ssm` use the default profile's helper. `None` without a profile file, a
+/// default profile or a helper in it, which those flags refuse.
+///
+/// # Errors
+/// The profile file's refusal (a usage error naming the key, never a value).
+pub(crate) fn default_ssm_helper(env: Env<'_>) -> Result<Option<PathBuf>, String> {
+    let (_, config) = load(env)?;
+    Ok(config
+        .default_profile
+        .as_deref()
+        .and_then(|n| config.profiles.get(n))
+        .and_then(|p| p.ssm_helper.clone()))
 }
 
 /// The refusal of a profile name the file does not hold.
@@ -683,7 +699,10 @@ fn remote_fallback(
     Ok(match profile {
         None => Fallback::default(),
         Some((n, p)) => {
-            let explicit_token = opts.iter().any(|(o, _)| *o == "--token-file");
+            // S2.19 slice 2: `--token-ssm` names the token as `--token-file` does
+            let explicit_token = opts
+                .iter()
+                .any(|(o, _)| *o == "--token-file" || *o == "--token-ssm");
             // S7-R3 as amended (review MED-1, owner re-ruled HIGH): the profile's token goes only to the profile's own
             // endpoint under its own CA. An explicit --endpoint or --ca-file means another target, which gets no
             // profile token (as before profiles existed) unless --token-file names one
@@ -719,7 +738,10 @@ fn console_invocation(
     let fallback = match profile {
         None => ConsoleFallback::default(),
         Some((n, p)) => {
-            let explicit_token = opts.iter().any(|(o, _)| *o == "--token-file");
+            // S2.19 slice 2: `--token-ssm` names the token as `--token-file` does
+            let explicit_token = opts
+                .iter()
+                .any(|(o, _)| *o == "--token-file" || *o == "--token-ssm");
             let retargeted = opts
                 .iter()
                 .any(|(o, _)| *o == "--endpoint" || *o == "--pin");

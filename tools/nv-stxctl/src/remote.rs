@@ -127,14 +127,17 @@
 //!   /v1/auth/sessions` writes the access token to the token file (0600, atomic), and `DELETE
 //!   /v1/auth/sessions/current` ends the session, after which the token file is removed whatever the answer;
 //! - `login --subject <subject> --key-file <path>` (S4.7, WP-D3-07 task 4, `login::keypair`): the `ref-keypair`
-//!   provider login, the challenge signed with the Ed25519 key in the file (0600, owned), the token written as above.
+//!   provider login, the challenge signed with the Ed25519 key in the file (0600, owned), the token written as above;
+//!   `--key-ssm <name>` (S2.19 slice 2) reads the same PEM text through the profile's `ssm_helper` instead.
 //!
 //! - A profile (S1.6 task 7, [`crate::profile`]) supplies `--endpoint`, `--ca-file`, `--output` and the token file;
 //!   each explicit flag overrides the profile's value ([`parse_argv_with`]'s [`Fallback`]).
 //! - `--token-file` holds a session's access token (`nvx1a_...`), the one line a login printed. A token is a secret,
 //!   so it is read only from a regular file of mode 0600 or stricter that the caller owns (SEAM-17 §3.24.1,
 //!   INV-MGT-37; S7-R3), and never from argv. Without it, and without a profile, the request carries no
-//!   `Authorization` and gets the §3.8 401 (`GET /v1/health` needs a session, OD-MGT-27 (b)).
+//!   `Authorization` and gets the §3.8 401 (`GET /v1/health` needs a session, OD-MGT-27 (b)). `--token-ssm <name>`
+//!   (S2.19 slice 2, [`crate::secrets`]) reads the token through the profile's `ssm_helper` instead, on the operator
+//!   host only; it overrides the profile's token file, is refused with `--token-file` and at `login` and `logout`.
 //!
 //! - `--ca-file` is the node's `MK` certificate, the file the agent writes as `mgmt-ca.pem`. It names the
 //!   `(NodeId, fingerprint)` pin (`MgmtPin::from_mk_certificate`), and the connection is verified only by SEAM-13's
@@ -161,6 +164,8 @@
 //!   its `plugin_installation` operation; the verb's request is sent exactly as without the flag, once, and then
 //!   [`wait_operation`] follows `operation.id` as `operations show <op_id> --wait[=<seconds>]` does, with the same
 //!   limits and exits. A poll that gets no answer after the verb's 2xx exits 17 (accepted, outcome unread), never 13.
+//!   The 2xx body is not printed under `--wait`, so each of its §3.9 `warnings` (INV-MGT-21's plugin-change warning)
+//!   goes to stderr first, one `warning <code>: <text>` line each.
 //! - `service-upgrades plan <sha256:…> [--kind native-dependency|data-service] [--idempotency-key <key>]` and
 //!   `service-upgrades start <upgrade_id> [--wait [--wait-timeout-s <s>]] [--idempotency-key <key>]` (S2.2 task 7b;
 //!   the data-service kind and `--wait`: the storage role's admission by nv-stxctl alone): `POST
@@ -256,6 +261,8 @@ use nv_stx_types::id::{
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
 
+use crate::secrets::{SecretSource, SsmRef};
+
 mod call;
 mod family;
 // WP-D3-14 task 5: `keys unseal-share submit --share-fd N` and the `keys unseal-share status` table
@@ -264,8 +271,8 @@ mod unseal;
 pub(crate) mod racks;
 
 /// The usage line.
-pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority node|console|cluster] --endpoint https://<host>[:<port>] --ca-file <path> [--token-file <path>] [--output agent|table|json|raw] <command>\n       \
-     (a profile in $XDG_CONFIG_HOME/nv-stxctl/config.toml supplies --endpoint, --ca-file, --output and the token file; a flag overrides it)\n\
+pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority node|console|cluster] --endpoint https://<host>[:<port>] --ca-file <path> [--token-file <path> | --token-ssm <parameter>] [--output agent|table|json|raw] <command>\n       \
+     (a profile in $XDG_CONFIG_HOME/nv-stxctl/config.toml supplies --endpoint, --ca-file, --output and the token file; a flag overrides it; --token-ssm reads the session token through the profile's ssm_helper on the operator host, for every verb but login and logout)\n\
      commands: health show\n          \
      capabilities show\n          \
      backup status | billing status | platform status   (the family's feature state; exit 9 until installed)\n          \
@@ -408,7 +415,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      console profile list   (--authority console)\n          \
      console packages uploads delete <upload_id>   (--authority console; aborts the caller's own open upload)\n          \
      login --username <name> --password-file <path> | --password-ssm <parameter> | --password-prompt   (one source: a 0600 file you own, the profile's ssm_helper on the operator host, or a terminal prompt with echo off only when asked for; no --password; node, console or cluster authority)\n          \
-     login --subject <subject> --key-file <path>   (ref-keypair: a 0600 file you own holding a PEM PKCS#8 Ed25519 key; node authority)\n          \
+     login --subject <subject> --key-file <path> | --key-ssm <parameter>   (ref-keypair: a 0600 file you own holding a PEM PKCS#8 Ed25519 key, or that PEM text through the profile's ssm_helper on the operator host; node authority)\n          \
      logout   (node, console or cluster authority)\n          \
      profile list\n          \
      profile show [<name>]\n          \
@@ -1444,7 +1451,7 @@ pub(crate) enum Command {
     /// `login --subject <subject> --key-file <path>` (S4.7, WP-D3-07 task 4, `login::keypair`): the `ref-keypair`
     /// provider login, `POST /v1/auth/challenges` then `.../complete`, signed with the Ed25519 key in the file; the
     /// access token goes to the token file.
-    KeyLogin { subject: String, key_file: PathBuf },
+    KeyLogin { subject: String, key: SecretSource },
     /// `logout` (WP-D1-14 task 2, [`login`]): `DELETE /v1/auth/sessions/current`, then the token file is removed.
     Logout,
 }
@@ -2812,6 +2819,9 @@ pub(crate) struct Remote {
     pub(crate) ca_file: PathBuf,
     /// The session's access token, in a 0600 file.
     pub(crate) token_file: Option<PathBuf>,
+    /// `--token-ssm <name>` (S2.19 slice 2): the session's access token through the profile's `ssm_helper`, instead of
+    /// a token file (`token_file` is then `None`).
+    pub(crate) token_ssm: Option<SsmRef>,
     /// The command.
     pub(crate) command: Command,
     /// `--output` (S6-R9).
@@ -2872,6 +2882,43 @@ struct AcceptedPoll {
     installation_id: Option<String>,
     /// The verb's `plugin_installation` operation.
     operation: AcceptedOperation,
+    /// The §3.9 warnings (INV-MGT-21's `plugin_change_compatibility`): under `--wait` the 2xx body is not printed, so
+    /// each goes to stderr before the poll ([`warning_lines`]).
+    #[serde(default)]
+    warnings: Vec<AcceptedWarning>,
+}
+
+/// One §3.9 warning of an installation verb's 2xx (its `code` and `text`; other members are tolerated).
+#[derive(serde::Deserialize)]
+struct AcceptedWarning {
+    code: String,
+    text: String,
+}
+
+/// The stderr lines of `body`'s warnings, one per warning, `warning <code>: <text>` (the form `recovery providers
+/// install` prints): the 2xx body is not printed under `--wait`, so without them the plugin-change warning (SEAM-17
+/// INV-MGT-21, MVP §20 L1452-1456) would be lost. A control character in the server's text is escaped, never written.
+fn warning_lines(body: &[u8]) -> Vec<String> {
+    let shown = |s: &str| -> String {
+        s.chars()
+            .flat_map(|c| {
+                let e: Vec<char> = if c.is_control() {
+                    c.escape_default().collect()
+                } else {
+                    vec![c]
+                };
+                e
+            })
+            .collect()
+    };
+    serde_json::from_slice::<AcceptedPoll>(body)
+        .map(|a| {
+            a.warnings
+                .iter()
+                .map(|w| format!("warning {}: {}", shown(&w.code), shown(&w.text)))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// `operation` of an installation verb's 2xx.
@@ -3319,7 +3366,7 @@ pub(crate) struct Fallback {
     pub(crate) token_file: Option<PathBuf>,
     /// The profile's `output`.
     pub(crate) output: Option<Output>,
-    /// The profile's `ssm_helper` (S2.19 slice 2): `--password-ssm` is refused without it.
+    /// The profile's `ssm_helper` (S2.19 slice 2): every `--<secret>-ssm` is refused without it.
     pub(crate) ssm_helper: Option<PathBuf>,
 }
 
@@ -3343,8 +3390,10 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let (mut username, mut password_file) = (None, None);
     // S2.19 slice 2: the other two password sources (`--password-prompt` is a bare flag, `login` only)
     let (mut password_ssm, mut password_prompt) = (None, false);
-    // S4.7: `login`'s ref-keypair options
-    let (mut subject, mut key_file) = (None, None);
+    // S4.7: `login`'s ref-keypair options; S2.19 slice 2: the key's SSM source
+    let (mut subject, mut key_file, mut key_ssm) = (None, None, None);
+    // S2.19 slice 2: the session token's SSM source, instead of `--token-file`
+    let mut token_ssm = None;
     let mut output_flag = None;
     // S6-R26: `trust update`'s own options
     let (mut file, mut if_match, mut key) = (None, None, None);
@@ -3447,12 +3496,14 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--endpoint" => &mut endpoint,
             "--ca-file" => &mut ca_file,
             "--token-file" => &mut token_file,
+            "--token-ssm" => &mut token_ssm,
             "--resume" => &mut resume,
             "--username" => &mut username,
             "--password-file" => &mut password_file,
             "--password-ssm" => &mut password_ssm,
             "--subject" => &mut subject,
             "--key-file" => &mut key_file,
+            "--key-ssm" => &mut key_ssm,
             // SEAM-17 INV-MGT-37: no flag carries a secret, and a refused option never echoes its value
             "--password" => return Err(login::PASSWORD_ARGUMENT.to_owned()),
             _ if a.starts_with("--password=") || a.starts_with("--password-file=") => {
@@ -4683,7 +4734,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         (["login" | "logout"], None) if argv.iter().any(|a| login::looks_secret(a)) => {
             return Err("an argument looks like a token: a secret is never an argument".to_owned());
         }
-        (["login"], None) if subject.is_some() || key_file.is_some() => {
+        (["login"], None) if subject.is_some() || key_file.is_some() || key_ssm.is_some() => {
             // S4.7: the ref-keypair login; a password is not part of it
             if username.is_some() || password_file.is_some() {
                 return Err(
@@ -4691,15 +4742,24 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                         .to_owned(),
                 );
             }
-            let (Some(s), Some(k)) = (subject, key_file) else {
+            // S2.19 slice 2: the key from a 0600 file or the operator host's SSM helper, exactly one
+            let key = crate::secrets::source(
+                "--key-file",
+                key_file.take(),
+                "--key-ssm",
+                key_ssm.take(),
+                fb.ssm_helper.as_deref(),
+            )?;
+            let (Some(s), Some(key)) = (subject, key) else {
                 return Err(format!(
-                    "login --subject <subject> needs --key-file <path>, and --key-file needs --subject; {}",
+                    "login --subject <subject> needs --key-file <path> or --key-ssm <parameter>, and each needs \
+                     --subject; {}",
                     login::KEY_FILE_ARGUMENT
                 ));
             };
             Command::KeyLogin {
                 subject: login::subject(s)?,
-                key_file: PathBuf::from(k),
+                key,
             }
         }
         (["login"], None) => {
@@ -4889,9 +4949,34 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     if password_prompt && !matches!(command, Command::Login { .. }) {
         return Err("--password-prompt belongs to `login --username` only".to_owned());
     }
-    if (subject.is_some() || key_file.is_some()) && !matches!(command, Command::KeyLogin { .. }) {
-        return Err("--subject and --key-file belong to `login` only".to_owned());
+    if (subject.is_some() || key_file.is_some() || key_ssm.is_some())
+        && !matches!(command, Command::KeyLogin { .. })
+    {
+        return Err("--subject, --key-file and --key-ssm belong to `login` only".to_owned());
     }
+    // S2.19 slice 2: the session token from a 0600 file or the operator host's SSM helper, exactly one; `login` writes
+    // the token file and `logout` removes it, so neither takes the SSM source
+    let token_ssm = match crate::secrets::source(
+        "--token-file",
+        token_file,
+        "--token-ssm",
+        token_ssm,
+        fb.ssm_helper.as_deref(),
+    )? {
+        Some(SecretSource::Ssm(r)) => {
+            if matches!(
+                command,
+                Command::Login { .. } | Command::KeyLogin { .. } | Command::Logout
+            ) {
+                return Err(
+                    "--token-ssm does not apply to `login` or `logout`: they write and remove the token file"
+                        .to_owned(),
+                );
+            }
+            Some(r)
+        }
+        _ => None,
+    };
     if (username.is_some() || password_file.is_some())
         && !matches!(command, Command::Login { .. })
         && !(username.is_none() && matches!(command, Command::AccountCreate { .. }))
@@ -4977,9 +5062,15 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         host,
         port,
         ca_file,
-        token_file: token_file
-            .map(PathBuf::from)
-            .or_else(|| fb.token_file.clone()),
+        // S7-R2: an explicit --token-ssm overrides the profile's token file as --token-file does
+        token_file: if token_ssm.is_some() {
+            None
+        } else {
+            token_file
+                .map(PathBuf::from)
+                .or_else(|| fb.token_file.clone())
+        },
+        token_ssm,
         command,
         output,
         wait,
@@ -5021,12 +5112,55 @@ pub(crate) fn process_owns(meta: &std::fs::Metadata) -> bool {
 pub(crate) fn load_token(path: &Path, owned: &OwnerCheck) -> Result<String, String> {
     let shown = path.display();
     let text = read_secret_file(path, owned)?;
-    let token = text.strip_suffix('\n').unwrap_or(&text);
-    // one line of visible ASCII: nothing in it can end the Authorization header
-    if token.is_empty() || !token.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
-        return Err(format!("{shown} must hold exactly one token line"));
+    token_line(&text)
+        .map(str::to_owned)
+        .ok_or_else(|| format!("{shown} must hold exactly one token line"))
+}
+
+/// The token `text` holds: one line of visible ASCII, one trailing newline allowed, so nothing in it can end the
+/// `Authorization` header.
+fn token_line(text: &str) -> Option<&str> {
+    let token = text.strip_suffix('\n').unwrap_or(text);
+    (!token.is_empty() && token.bytes().all(|b| (0x21..=0x7e).contains(&b))).then_some(token)
+}
+
+/// The bearer token `--token-ssm` names (S2.19 slice 2): the profile's `ssm_helper` reads it over a pipe
+/// ([`crate::secrets::fetch`]), held to [`load_token`]'s content rule. Every refusal is a usage error (2), before
+/// anything is sent.
+///
+/// # Errors
+/// The exit code and a message naming the parameter, never a value.
+pub(crate) fn ssm_bearer(r: &SsmRef) -> Result<String, (u8, String)> {
+    let value = crate::secrets::fetch(r).map_err(|e| (EXIT_USAGE, e))?;
+    std::str::from_utf8(&value.0)
+        .ok()
+        .and_then(token_line)
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            (
+                EXIT_USAGE,
+                format!(
+                    "SSM parameter {} must hold exactly one token line; nothing was sent",
+                    r.name
+                ),
+            )
+        })
+}
+
+/// The bearer of a verb: `--token-ssm`'s ([`ssm_bearer`]), else the token file's ([`load_bearer`]), else none.
+///
+/// # Errors
+/// The exit code and a message, never a token.
+pub(crate) fn bearer(
+    ssm: Option<&SsmRef>,
+    file: Option<&Path>,
+    owned: &OwnerCheck,
+) -> Result<Option<String>, (u8, String)> {
+    match (ssm, file) {
+        (Some(r), _) => ssm_bearer(r).map(Some),
+        (None, Some(p)) => load_bearer(p, owned).map(Some),
+        (None, None) => Ok(None),
     }
-    Ok(token.to_owned())
 }
 
 /// The bearer token in `path` by [`load_token`]'s rules, with the exit a refusal takes (SEAM-20 §3.26).
@@ -5977,21 +6111,17 @@ pub(crate) fn run_paced(
             let w = login::NodeWire { r, pin };
             return login::run_login(&w, username, password, stdin.as_fd(), owned, out, err);
         }
-        Command::KeyLogin { subject, key_file } => {
+        Command::KeyLogin { subject, key } => {
             // the audience the node pins into the login, from the MK pin (never from the answer)
             let audience = format!("{}{}", login::NODE_AUDIENCE_PREFIX, pin.node_id.to_text());
             let w = login::NodeWire { r, pin };
-            return login::run_key_login(&w, &audience, subject, key_file, owned, out, err);
+            return login::run_key_login(&w, &audience, subject, key, owned, out, err);
         }
         Command::Logout => return login::run_logout(&login::NodeWire { r, pin }, owned, out, err),
         _ => {}
     }
-    let token = match r
-        .token_file
-        .as_deref()
-        .map(|p| load_bearer(p, owned))
-        .transpose()
-    {
+    // S2.19 slice 2: `--token-ssm`'s token, else the token file's
+    let token = match bearer(r.token_ssm.as_ref(), r.token_file.as_deref(), owned) {
         Ok(t) => t,
         Err((code, e)) => {
             let _ = writeln!(err, "nv-stxctl: {e}");
@@ -6812,6 +6942,10 @@ pub(crate) fn run_paced(
                     Some(i) => writeln!(err, "installation {i}: operation {op}"),
                     None => writeln!(err, "operation {op}"),
                 };
+                // INV-MGT-21: the verb's own warnings, before the poll, since its body is not printed under --wait
+                for w in warning_lines(&body) {
+                    let _ = writeln!(err, "{w}");
+                }
                 return wait_operation(
                     r,
                     pin,
