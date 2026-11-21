@@ -1237,6 +1237,47 @@ fn deny_c_epoch_must_be_current() {
     );
 }
 
+/// CT-RPC-40 (unit part, topology half): a PUT and a GET whose `pins.topology` is not the worker's current topology
+/// generation (the next one, and another far from it) are refused `STALE_GENERATION` + `DM_STALE_GENERATION` at check
+/// t, with nothing admitted; the same requests pinned at the current generation are admitted.
+#[test]
+fn ct_rpc_40_deny_a_dispatch_pinned_at_another_topology_generation() {
+    let current = super::topology_generation().get();
+    for other in [current + 1, u64::MAX] {
+        // DENY, write: a PUT
+        let mut fx = Fx::std();
+        let g = reserve_write(&mut fx, A, 1);
+        let mut env = put(A, "token-put-stage-a", GEN, Some(3), g);
+        dmut(&mut env).pins.as_mut().unwrap().topology = other;
+        deny(
+            fx.admit(&env, fx.at(1)),
+            AdmitCheck::Topology,
+            RpcStatus::StaleGeneration,
+            dm::DM_STALE_GENERATION,
+        );
+        assert_eq!(fx.s.dedupe_len(), 0, "{other}: nothing admitted");
+        // DENY, new work: a GET
+        let (mut fx, mut env) = ready();
+        dmut(&mut env).pins.as_mut().unwrap().topology = other;
+        deny(
+            fx.admit(&env, fx.at(1)),
+            AdmitCheck::Topology,
+            RpcStatus::StaleGeneration,
+            dm::DM_STALE_GENERATION,
+        );
+        assert_eq!(fx.s.dedupe_len(), 0, "{other}: nothing admitted");
+    }
+    // ALLOW: the same PUT and GET pinned at the current generation
+    let mut fx = Fx::std();
+    let g = reserve_write(&mut fx, A, 1);
+    let mut env = put(A, "token-put-stage-a", GEN, Some(3), g);
+    dmut(&mut env).pins.as_mut().unwrap().topology = current;
+    admitted(fx.admit(&env, fx.at(1)));
+    let (mut fx, mut env) = ready();
+    dmut(&mut env).pins.as_mut().unwrap().topology = current;
+    admitted(fx.admit(&env, fx.at(1)));
+}
+
 /// Check b0: a truncated claim is `PROTOCOL_VIOLATION` + `DM_MALFORMED_ENCODING`.
 #[test]
 fn deny_b0_truncated_claim() {

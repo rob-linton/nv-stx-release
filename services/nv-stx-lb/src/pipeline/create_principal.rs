@@ -55,7 +55,7 @@ fn internal(what: &str) -> S3Error {
 }
 
 /// The generations a principal create pins (SEAM-08 §3.8): the decision's view; the bed has no bucket pipeline,
-/// placement, topology or binding counter for it (generation 1, as a CreateBucket's).
+/// placement or binding counter for it (generation 1, as a CreateBucket's); the topology pin is the session's.
 pub(super) fn pins(d: &NamespaceDecided, config: u64) -> px::PinnedGenerations {
     px::PinnedGenerations {
         bucket_pipeline: 1,
@@ -63,7 +63,9 @@ pub(super) fn pins(d: &NamespaceDecided, config: u64) -> px::PinnedGenerations {
         policy: d.view.policy_generation.get(),
         binding: 1,
         placement: 1,
-        topology: 1,
+        // SEAM-08 INV-RPC-24: a placeholder; `ExecClient::dispatch_routed` pins the topology generation of the session
+        // the Dispatch goes on (storage's verified HELLO_ACK)
+        topology: nv_stx_types::generation::TopologyGeneration::FIRST.get(),
         configuration: config,
         namespace_epoch: d.view.namespace_epoch.get(),
         lock_policy: None,

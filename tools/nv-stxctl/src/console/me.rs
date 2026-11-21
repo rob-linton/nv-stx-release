@@ -22,7 +22,14 @@
 //!
 //! Before any connection (exit 2, nothing sent): a missing flag, an unreadable or group/other-readable file, a file
 //! over [`MAX_PASSWORD_FILE`] bytes, an empty password, invalid UTF-8, or the same password twice (the console would
-//! refuse it as no change). The console decides the rest: a wrong current password is `AUZ_LOGIN_FAILED` (3, the
+//! refuse it as no change).
+//!
+//! **S2.19 slice C19:** either password may instead come from `--current-password-ssm <parameter>` or
+//! `--new-password-ssm <parameter>`, the profile's `ssm_helper` run as [`crate::secrets::fetch`] runs it (the value only
+//! over its stdout pipe, never on argv or in any environment), moved into the same kind of [`Zeroizing`] buffer and
+//! held to the same rules ([`MAX_PASSWORD_FILE`], non-empty UTF-8). A file flag and its `-ssm` twin together, an `-ssm`
+//! flag with no `ssm_helper`, or a helper that fails is exit 2 with nothing sent; a message names the parameter, never
+//! a value. The console decides the rest: a wrong current password is `AUZ_LOGIN_FAILED` (3, the
 //! sign-in's answer, counted by its throttle), a new password outside SEAM-14's 15-256 bytes `MGT_FIELD_INVALID` (2),
 //! no or a dead token 401 (3). A lost answer is `outcome_unknown` (12): the old password may or may not still work.
 
@@ -33,6 +40,7 @@ use serde::Serialize;
 use zeroize::Zeroizing;
 
 use super::{ConsoleRemote, answer, failed, groups::head, send};
+use crate::remote::login::PasswordSource;
 use crate::remote::{EXIT_USAGE, OwnerCheck, open_secret_file};
 
 /// The caller's own view (SEAM-17 §3.10.1).
@@ -42,51 +50,129 @@ pub(crate) const LOGIN_CREDENTIALS_PATH: &str = "/v1/me/login-credentials";
 /// The largest password file read: SEAM-14's new-password bound is 256 bytes, so anything past this is not a password.
 pub(crate) const MAX_PASSWORD_FILE: usize = 1024;
 
-/// A `console me` command. Holds paths only, never a password, so its `Debug` can show nothing secret.
+/// A `console me` command. Holds paths and parameter names only, never a password, so its `Debug` can show nothing
+/// secret.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MeCommand {
     /// `show`.
     Show,
-    /// `login-credentials set --current-password-file <path> --new-password-file <path>`.
+    /// `login-credentials set --current-password-file <path>|--current-password-ssm <parameter>
+    /// --new-password-file <path>|--new-password-ssm <parameter>`.
     LoginCredentialsSet {
-        /// The file holding the current password; read only by [`run`].
-        current: PathBuf,
-        /// The file holding the new password; read only by [`run`].
-        new: PathBuf,
+        /// Where the current password comes from (a file or the SSM helper, never a prompt); read only by [`run`].
+        current: PasswordSource,
+        /// Where the new password comes from; read only by [`run`].
+        new: PasswordSource,
     },
 }
 
-pub(super) const USAGE: &str = "console me serves `show` and `login-credentials set --current-password-file <path> \
-                     --new-password-file <path>`";
+pub(super) const USAGE: &str = "console me serves `show` and `login-credentials set --current-password-file \
+                     <path>|--current-password-ssm <parameter> --new-password-file <path>|--new-password-ssm <parameter>`";
 
-/// Parses the words after `console me`, with the two password-file flags if given.
+/// The password flags `console me` was given (S2.19 slice C19: each file flag and its `-ssm` twin).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Sources<'a> {
+    pub(crate) current_file: Option<&'a str>,
+    pub(crate) current_ssm: Option<&'a str>,
+    pub(crate) new_file: Option<&'a str>,
+    pub(crate) new_ssm: Option<&'a str>,
+}
+
+/// One password input of a console verb (S2.19 slice C19): exactly one of `file`'s flag (a 0600 file) and `ssm`'s
+/// flag (the parameter the profile's `helper` reads), never a prompt. Each pair is (the flag, its value if given).
+///
+/// # Errors
+/// A usage message naming the flags, never a value: neither given, both given, an `-ssm` flag with no `ssm_helper`
+/// (a card-side profile, or no profile), or a parameter name `secrets::ssm_name` refuses.
+pub(crate) fn file_or_ssm(
+    verb: &str,
+    file: (&str, Option<&str>),
+    ssm: (&str, Option<&str>),
+    helper: Option<&Path>,
+) -> Result<PasswordSource, String> {
+    match (file.1, ssm.1) {
+        (Some(f), None) => Ok(PasswordSource::File(PathBuf::from(f))),
+        (None, Some(name)) => {
+            // SEAM-17 INV-MGT-37: the SSM source runs on the operator host only (S2.19 D3); no helper, no source
+            let helper = helper.ok_or_else(|| crate::secrets::no_helper(ssm.0))?;
+            Ok(PasswordSource::Ssm(crate::secrets::SsmRef {
+                helper: helper.to_owned(),
+                name: crate::secrets::ssm_name(ssm.0, name)?,
+            }))
+        }
+        (Some(_), Some(_)) => Err(format!(
+            "{verb} takes one source for that password: {} or {}, not both",
+            file.0, ssm.0
+        )),
+        (None, None) => Err(format!(
+            "{verb} needs {} <path> (a 0600 file you own) or {} <parameter> (the operator host's SSM helper)",
+            file.0, ssm.0
+        )),
+    }
+}
+
+/// Parses the words after `console me`, with the password flags `given` and the profile's `ssm_helper`.
 ///
 /// # Errors
 /// A usage message, never a password (none is ever on argv).
 pub(crate) fn parse(
     words: &[&str],
-    current: Option<&str>,
-    new: Option<&str>,
+    given: Sources<'_>,
+    helper: Option<&Path>,
 ) -> Result<MeCommand, String> {
+    let none = given.current_file.is_none()
+        && given.current_ssm.is_none()
+        && given.new_file.is_none()
+        && given.new_ssm.is_none();
     match words {
-        ["show"] if current.is_none() && new.is_none() => Ok(MeCommand::Show),
-        ["login-credentials", "set"] => {
-            let current = current.ok_or(
-                "me login-credentials set needs --current-password-file <path> (a 0600 file you own)",
-            )?;
-            let new = new.ok_or(
-                "me login-credentials set needs --new-password-file <path> (a 0600 file you own)",
-            )?;
-            Ok(MeCommand::LoginCredentialsSet {
-                current: PathBuf::from(current),
-                new: PathBuf::from(new),
-            })
-        }
+        ["show"] if none => Ok(MeCommand::Show),
+        ["login-credentials", "set"] => Ok(MeCommand::LoginCredentialsSet {
+            current: file_or_ssm(
+                "me login-credentials set",
+                ("--current-password-file", given.current_file),
+                ("--current-password-ssm", given.current_ssm),
+                helper,
+            )?,
+            new: file_or_ssm(
+                "me login-credentials set",
+                ("--new-password-file", given.new_file),
+                ("--new-password-ssm", given.new_ssm),
+                helper,
+            )?,
+        }),
         ["show"] => Err(
-            "--current-password-file and --new-password-file belong to `console me login-credentials set` only"
+            "--current-password-file and --new-password-file (and their -ssm twins) belong to `console me \
+             login-credentials set` only"
                 .to_owned(),
         ),
         _ => Err(USAGE.to_owned()),
+    }
+}
+
+/// The password `source` names (S2.19 slice C19): a file by [`read_password`]'s rules, or the SSM helper's answer
+/// moved (never copied) into a [`Zeroizing`] buffer and held to the same bound.
+///
+/// # Errors
+/// A message naming the file or the parameter and the rule, never a byte of the password.
+pub(crate) fn read_source(
+    source: &PasswordSource,
+    owned: &OwnerCheck,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    match source {
+        PasswordSource::File(path) => read_password(path, owned),
+        PasswordSource::Ssm(r) => {
+            let mut w = crate::secrets::fetch(r)?;
+            // the vector moves out; the emptied `Wiped` drops with nothing left to wipe
+            let buf = Zeroizing::new(std::mem::take(&mut w.0));
+            if buf.len() > MAX_PASSWORD_FILE {
+                return Err(format!(
+                    "SSM parameter {}: the value is longer than {MAX_PASSWORD_FILE} bytes: not a password",
+                    r.name
+                ));
+            }
+            Ok(buf)
+        }
+        PasswordSource::Prompt => Err("a console password is never prompted for".to_owned()),
     }
 }
 
@@ -186,8 +272,8 @@ pub(crate) fn run(
         }
         MeCommand::LoginCredentialsSet { current, new } => (current, new),
     };
-    // read before any connection; a refusal names the file, never its content
-    let (current, new) = match (read_password(current, owned), read_password(new, owned)) {
+    // read before any connection; a refusal names the file or the parameter, never the content
+    let (current, new) = match (read_source(current, owned), read_source(new, owned)) {
         (Ok(cur), Ok(new)) => (cur, new),
         (Err(e), _) | (_, Err(e)) => {
             let _ = writeln!(err, "nv-stxctl: {e}; nothing sent");

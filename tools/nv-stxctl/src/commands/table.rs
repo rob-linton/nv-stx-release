@@ -857,6 +857,73 @@ pub(crate) const COMMANDS: &[Command] = &[
         ],
         "One key lineage of the namespace and its versions' states (metadata only; namespace.key-admin).",
     ),
+    // S2.19 slice C19: the tenant create, the namespace's restores and a binding field's option query, cluster
+    // authority only
+    cluster(
+        "tenant.create",
+        &["tenant", "create"],
+        &[R("tenants.create")],
+        &[CLUSTER, Arg::pos("tenant_name"), KEY],
+        "Creates a tenant and its root principal (a system super administrator only); the IDs are the storage \
+         kernel's, and the root has no credential or login yet.",
+    ),
+    cluster(
+        "namespace.restores.create",
+        &["namespace", "restores", "create"],
+        &[R("namespaces.restores.create")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::pos("backup_policy_id"),
+            Arg::req("--target-mode", "restore_target_mode"),
+            Arg::req("--trust-anchor", "spki_base64"),
+            Arg::opt("--seq", "checkpoint_seq"),
+            KEY,
+        ],
+        "Plans a restore of a backup policy's latest accepted checkpoint, or of checkpoint --seq, into the same \
+         namespace, verified against the operator's trust anchor (the tenant root only).",
+    ),
+    cluster(
+        "namespace.restores.show",
+        &["namespace", "restores", "show"],
+        &[R("namespaces.restores.get")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::pos("restore_id"),
+        ],
+        "One restore's state, source, mode, plan digest, failure and dependencies; the trust anchor only as its \
+         fingerprint.",
+    ),
+    cluster(
+        "namespace.restores.abort",
+        &["namespace", "restores", "abort"],
+        &[R("namespaces.restores.abort")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::pos("restore_id"),
+            KEY,
+        ],
+        "Aborts a planned restore and frees the namespace's restore slot (the tenant root only).",
+    ),
+    cluster(
+        "bucket.plugin-bindings.config.options",
+        &["bucket", "plugin-bindings", "config", "options"],
+        &[R("namespaces.buckets.plugin_bindings.config_options.query")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--bucket-id", "bucket_id"),
+            Arg::pos("plugin_binding_id"),
+            Arg::req("--field", "config_field_id"),
+            Arg::opt("--search", "options_search"),
+            Arg::opt("--cursor", "options_cursor"),
+            Arg::opt("--page-size", "options_page_size"),
+        ],
+        "One page of a plugin binding field's dynamic choices from the pinned release's options callback \
+         (non-mutating; the bucket owner only).",
+    ),
     node(
         "trust.show",
         &["trust", "show"],
@@ -2898,10 +2965,34 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[
             Arg::pos("login"),
             Arg::req("--role", "console_role"),
-            Arg::req("--password-file", "secret_file"),
+            Arg::opt("--password-file", "secret_file").cond(),
+            Arg::opt("--password-ssm", "ssm_parameter").cond(),
         ],
-        "Creates a console administrator; the password only from a 0600 file.",
-    ),
+        "Creates a console administrator; the password only from a 0600 file or the operator host's SSM helper (one \
+         of the two is required).",
+    )
+    .ex(&[
+        &[
+            "console",
+            "administrators",
+            "create",
+            "ops-2",
+            "--role",
+            "console.read-only",
+            "--password-file",
+            "/var/tmp/nv-stxctl-example.secret",
+        ],
+        &[
+            "console",
+            "administrators",
+            "create",
+            "ops-2",
+            "--role",
+            "console.read-only",
+            "--password-ssm",
+            "/nottracked/example/password",
+        ],
+    ]),
     console(
         "console.administrators.set-role",
         &["console", "administrators", "set-role"],
@@ -3145,12 +3236,36 @@ pub(crate) const COMMANDS: &[Command] = &[
         &["console", "me", "login-credentials", "set"],
         &[C("POST /v1/me/login-credentials")],
         &[
-            Arg::req("--current-password-file", "secret_file"),
-            Arg::req("--new-password-file", "secret_file"),
+            Arg::opt("--current-password-file", "secret_file").cond(),
+            Arg::opt("--current-password-ssm", "ssm_parameter").cond(),
+            Arg::opt("--new-password-file", "secret_file").cond(),
+            Arg::opt("--new-password-ssm", "ssm_parameter").cond(),
         ],
-        "Changes the caller's own console password, each password only from a 0600 file; the console then ends every \
-         session of this administrator.",
-    ),
+        "Changes the caller's own console password, each password only from a 0600 file or the operator host's SSM \
+         helper (one source each); the console then ends every session of this administrator.",
+    )
+    .ex(&[
+        &[
+            "console",
+            "me",
+            "login-credentials",
+            "set",
+            "--current-password-file",
+            "/var/tmp/nv-stxctl-example.current",
+            "--new-password-file",
+            "/var/tmp/nv-stxctl-example.new",
+        ],
+        &[
+            "console",
+            "me",
+            "login-credentials",
+            "set",
+            "--current-password-ssm",
+            "/nottracked/example/current",
+            "--new-password-ssm",
+            "/nottracked/example/new",
+        ],
+    ]),
     console(
         "console.audit.lookup",
         &["console", "audit", "lookup"],
@@ -3903,6 +4018,11 @@ pub(crate) const VALUES: &[Value] = &[
         "7",
     ),
     v(
+        "config_field_id",
+        "a plugin binding config field ID, 1-128 of [A-Za-z0-9._-] starting with a letter or digit",
+        "mode",
+    ),
+    v(
         "console_role",
         "console.admin or console.read-only",
         "console.read-only",
@@ -4175,6 +4295,21 @@ pub(crate) const VALUES: &[Value] = &[
         "a registry operation name, as `api matrix` prints it",
         "system.upgrades.list",
     ),
+    v(
+        "options_cursor",
+        "the next_cursor an earlier options page answered, 1-512 printable ASCII bytes",
+        "c1",
+    ),
+    v(
+        "options_page_size",
+        "a decimal, 1..=200 (default 100)",
+        "50",
+    ),
+    v(
+        "options_search",
+        "search text, at most 128 characters, no control character",
+        "eu",
+    ),
     v("os_action", "inspect or restart", "restart"),
     v(
         "os_actions",
@@ -4252,6 +4387,12 @@ pub(crate) const VALUES: &[Value] = &[
         // canonical SEAM-02 text (no i, l, o or u), which `console audit lookup` requires
         "rq_0123456789abcdefghjkmnpqrs",
     ),
+    v(
+        "restore_id",
+        "a restore ID (rd_…)",
+        "rd_00000000000000000000000001",
+    ),
+    v("restore_target_mode", "replace or rollback", "replace"),
     v(
         "retain_until",
         "an RFC 3339 UTC time, YYYY-MM-DDTHH:MM:SS[.fraction]Z",
@@ -4341,6 +4482,11 @@ pub(crate) const VALUES: &[Value] = &[
         "tenant_id",
         "a tenant ID (tn_…)",
         "tn_00000000000000000000000001",
+    ),
+    v(
+        "tenant_name",
+        "a tenant name, 1-63 of [a-z0-9-] starting and ending with a letter or digit",
+        "acme",
     ),
     v("teardown", "drain (the default) or cancel", "cancel"),
     v(
