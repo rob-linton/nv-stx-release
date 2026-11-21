@@ -577,6 +577,7 @@ fn ct_bak_28_deny_incremental_or_encrypted_is_schema_unsupported() {
             purpose: 6,
             key_id: vec![0x55; 16],
             key_version: 4,
+            ..Default::default()
         }],
         ..manifest(HOME)
     };
