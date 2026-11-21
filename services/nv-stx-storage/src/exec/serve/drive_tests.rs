@@ -59,6 +59,10 @@ pub(in crate::exec) mod ec_tests;
 #[cfg(test)]
 pub(in crate::exec) mod cp011_e2e;
 
+// S4.32 slice S2: the C4 PEER target over a real CP-014 pool
+#[cfg(test)]
+mod peer_stage_tests;
+
 // S4.8 task 3: CP-010 compressed PUT and GET over a real pool (no KMS)
 #[cfg(feature = "provider-cp-010")]
 #[cfg(test)]

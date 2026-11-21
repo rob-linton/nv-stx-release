@@ -350,7 +350,7 @@ pub struct Envelope {
     /// The request body.
     #[prost(
         oneof = "envelope::Body",
-        tags = "16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30"
+        tags = "16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33"
     )]
     pub body: Option<envelope::Body>,
 }
@@ -413,6 +413,15 @@ pub mod envelope {
         /// encoded (the empty message, zero bytes); its envelope carries no `EnvelopeScope`.
         #[prost(bytes = "vec", tag = "30")]
         OwnMeterProducer(Vec<u8>),
+        /// PEER 1 (S4.32 S2, `peer.proto`): stage records into the target's own allocation.
+        #[prost(message, tag = "31")]
+        StageProtected(super::peer::StageProtected),
+        /// PEER 3 (S4.32 S2).
+        #[prost(message, tag = "32")]
+        AbandonStage(super::peer::AbandonStage),
+        /// PEER 4 (S4.32 S2).
+        #[prost(message, tag = "33")]
+        StageStatus(super::peer::StageStatus),
     }
 
     impl core::fmt::Debug for Body {
@@ -438,6 +447,18 @@ pub mod envelope {
                     write!(f, "ReadClusterMembership({} bytes)", b.len())
                 }
                 Body::OwnMeterProducer(b) => write!(f, "OwnMeterProducer({} bytes)", b.len()),
+                // tenant payload is shown by size only, never its bytes; the capability by length
+                Body::StageProtected(b) => write!(
+                    f,
+                    "StageProtected({} records, {} payload bytes, capability {} bytes)",
+                    b.records.len(),
+                    b.records
+                        .iter()
+                        .fold(0usize, |n, r| n.saturating_add(r.payload.len())),
+                    b.capability.len()
+                ),
+                Body::AbandonStage(b) => f.debug_tuple("AbandonStage").field(b).finish(),
+                Body::StageStatus(b) => f.debug_tuple("StageStatus").field(b).finish(),
             }
         }
     }
@@ -458,7 +479,7 @@ pub struct ResponseEnvelope {
     /// The result body.
     #[prost(
         oneof = "response_envelope::Body",
-        tags = "16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28"
+        tags = "16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31"
     )]
     pub body: Option<response_envelope::Body>,
 }
@@ -510,6 +531,15 @@ pub mod response_envelope {
         /// META 15 (S4.21 5b-2; feature bit 14): `nvstx.md.lb.v1.OwnMeterProducerAnswer`, encoded.
         #[prost(bytes = "vec", tag = "28")]
         OwnMeterProducerAnswer(Vec<u8>),
+        /// PEER 1 (S4.32 S2): the terminal answer, after the target's fdatasync.
+        #[prost(message, tag = "29")]
+        StageReceipt(super::peer::StageReceipt),
+        /// PEER 3 (S4.32 S2).
+        #[prost(message, tag = "30")]
+        StageAbandoned(super::peer::StageAbandoned),
+        /// PEER 4 (S4.32 S2).
+        #[prost(message, tag = "31")]
+        StageStatusAnswer(super::peer::StageStatusAnswer),
     }
 
     impl core::fmt::Debug for Body {
@@ -532,6 +562,11 @@ pub mod response_envelope {
                 Body::ClusterMembership(b) => write!(f, "ClusterMembership({} bytes)", b.len()),
                 Body::OwnMeterProducerAnswer(b) => {
                     write!(f, "OwnMeterProducerAnswer({} bytes)", b.len())
+                }
+                Body::StageReceipt(b) => write!(f, "StageReceipt({} receipts)", b.receipts.len()),
+                Body::StageAbandoned(b) => f.debug_tuple("StageAbandoned").field(b).finish(),
+                Body::StageStatusAnswer(b) => {
+                    write!(f, "StageStatusAnswer({} stages)", b.stages.len())
                 }
             }
         }
@@ -557,6 +592,7 @@ pub mod response_envelope {
 }
 
 pub mod exec;
+pub mod peer;
 
 /// The prost mirror of `schemas/errors/error-status.v1.proto` (package `nvstx.errors.v1`, SEAM-20 0.14), with the
 /// conversions to and from the dependency-free model `nv_stx_errors::map::rpc`, which owns the decoding rules.

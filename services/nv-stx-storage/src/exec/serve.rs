@@ -551,6 +551,93 @@ fn read_scopes(
     ReadScopes::new(scopes, pools.iter().map(|p| p.id).collect())
 }
 
+/// S4.32 slice S2 (SEAM-08 §3.23 C4 target): the kernel WRITE store scope of a peer stage into `allocation` of
+/// `scope`'s namespace on `pools`: the pool whose allocation of that namespace IS `allocation`, through the same
+/// placement verdict a local write takes (`placement::write_allocation`, re-checked for capacity); `None` when no pool
+/// holds it, it belongs to another namespace, or its placement refuses writes. No `RequestContext` exists on the
+/// target: the namespace is the envelope's, which the verified `ReplicaWrite` token bound, and the capability is that
+/// token's id.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "S4.32 S2: the acceptor's C4 arm (a follow-up) is the first product caller"
+    )
+)]
+fn peer_write_scope(
+    pools: &[PoolData],
+    scope: &NamespaceScope,
+    allocation: nv_stx_types::id::AllocationId,
+    capability: nv_stx_types::id::ScopedCapabilityId,
+) -> Option<(DriveId, StoreScope)> {
+    let (tenant, namespace) = (*scope.tenant.as_bytes(), *scope.namespace.as_bytes());
+    // SEAM-11 INV-TOP-12: the target's own allocation of the namespace, never one of another namespace
+    let p = pools.iter().find(|p| {
+        p.allocations.iter().any(|a| {
+            a.id == *allocation.as_bytes() && a.tenant == tenant && a.namespace == namespace
+        })
+    })?;
+    let a = placement::write_allocation(
+        &p.allocations,
+        p.placement.as_ref(),
+        tenant,
+        namespace,
+        Instant::now(),
+    )
+    .ok()?;
+    if a.id != *allocation.as_bytes() {
+        return None;
+    }
+    Some((
+        p.id,
+        StoreScope {
+            capability,
+            tenant: scope.tenant,
+            namespace: scope.namespace,
+            allocation,
+            allocation_generation: a.generation,
+            ops: StoreOps::WRITE,
+            // PILOT: the one writer epoch of the bed, as `scope_of`
+            writer_epoch: Some(1),
+        },
+    ))
+}
+
+/// S4.32 slice S2: a C4 target's view of this node's pools and drives ([`super::peer_stage::StageHost`]). The
+/// placement generation is the node's current one: `PlacementGeneration::FIRST` until TOP records exist (the PILOT note
+/// of `placement`).
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "S4.32 S2: the acceptor's C4 arm (a follow-up) is the first product caller"
+    )
+)]
+pub(in crate::exec) struct PoolsStageHost {
+    pools: Vec<PoolData>,
+    drives: Arc<dyn DynDriveIo>,
+    placement: nv_stx_types::generation::PlacementGeneration,
+}
+
+impl super::peer_stage::StageHost for PoolsStageHost {
+    fn write_scope(
+        &self,
+        scope: &NamespaceScope,
+        allocation: nv_stx_types::id::AllocationId,
+        capability: nv_stx_types::id::ScopedCapabilityId,
+    ) -> Option<(DriveId, StoreScope)> {
+        peer_write_scope(&self.pools, scope, allocation, capability)
+    }
+
+    fn placement_generation(&self) -> Option<nv_stx_types::generation::PlacementGeneration> {
+        Some(self.placement)
+    }
+
+    fn drives(&self) -> &dyn DynDriveIo {
+        &*self.drives
+    }
+}
+
 /// S6.29-AIS-L1 option C (the SEAM-08 owner's ruling of 13 November 2026): whether any pool of `pools` holds an
 /// allocation of `scope`'s (tenant, namespace), from the in-memory allocation tables only (no metadata read, nothing
 /// reserved, checked or logged). A `Write` reservation it answers `false` is declined `DECLINED_INELIGIBLE`; an

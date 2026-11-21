@@ -3858,6 +3858,22 @@ fn answer_unsupported<S: Wire>(conn: &mut Conn<S>, stream_id: u64) -> bool {
     conn.session.local_end(stream_id).is_ok()
 }
 
+/// S4.32 slice S2 (SEAM-08 §3.1, §3.23): a C4 PEER `REQUEST` on a session [`serve`] runs. The handshake admits only a
+/// verified `Lb` peer (role checked against its admission decision, never the HELLO alone), and PEER is served only
+/// between two storage instances ([`nv_stx_rpc::peer::session_allowed`]), so it is answered `METHOD_UNSUPPORTED` and
+/// never reaches the peer target (`exec::peer_stage`). The Storage-role HELLO admission, which opens a C4 session to
+/// that target, is a follow-up slice.
+fn answer_peer_on_lb<S: Wire>(conn: &mut Conn<S>, stream_id: u64) -> bool {
+    // SEAM-08 INV-RPC-05: an lb session never reaches the peer service
+    if nv_stx_rpc::peer::session_allowed(ServiceRole::Storage, ServiceRole::Lb) {
+        tracing::error!("C4 PEER: the session gate admitted an lb; the request is refused");
+    }
+    tracing::warn!(
+        "C4 PEER request on an lb session refused: PEER is served only between storage instances"
+    );
+    answer_unsupported(conn, stream_id)
+}
+
 /// The stand-in `ErrorStatus` code of an envelope refusal (§3.28: it keeps its `ExecError` status; the code says why).
 fn envelope_error(status: RpcStatus) -> NvStxError {
     match status {
@@ -5137,6 +5153,10 @@ fn serve<S: Wire>(
                             }
                             None => answer_unsupported(conn, id),
                         }
+                    }
+                    // S4.32 S2 (SEAM-08 §3.1 C4): PEER on this session, a verified lb's, is refused before any parsing
+                    (Some(Ok(env)), _) if env.service == service::PEER => {
+                        answer_peer_on_lb(conn, id)
                     }
                     // every other service is unchanged, and so is every build without a host
                     _ => answer_unsupported(conn, id),
