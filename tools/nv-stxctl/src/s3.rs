@@ -437,6 +437,19 @@ pub(crate) fn exchange(
     cfg: ClientConfig,
     head: &[u8],
 ) -> Result<Answer, Failure> {
+    exchange_capped(host, port, sni, cfg, head, MAX_RESPONSE)
+}
+
+/// [`exchange`] with a response byte cap of `max` (S2.19 slice 4: a ListBuckets answer of up to 256 buckets can pass
+/// the 64 KiB every other answer here fits in).
+pub(crate) fn exchange_capped(
+    host: &str,
+    port: u16,
+    sni: &str,
+    cfg: ClientConfig,
+    head: &[u8],
+    max: usize,
+) -> Result<Answer, Failure> {
     let unsent = |msg: String| Failure { msg, sent: false };
     let lost = |msg: String| Failure { msg, sent: true };
     // S2.19 slice 2: the envelope's endpoint (recorded only while an envelope is being built)
@@ -470,8 +483,8 @@ pub(crate) fn exchange(
             Ok(0) => break,
             Ok(n) => {
                 resp.extend_from_slice(chunk.get(..n).unwrap_or_default());
-                if resp.len() > MAX_RESPONSE {
-                    return Err(lost("response larger than 64 KiB".to_owned()));
+                if resp.len() > max {
+                    return Err(lost(format!("response larger than {} KiB", max >> 10)));
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && !resp.is_empty() => break,
@@ -694,6 +707,10 @@ pub(crate) mod identity;
 
 /// S4.7 (WP-D3-07): `s3 folder-security put|get|delete`, on this module's client.
 pub(crate) mod folder;
+
+/// S2.19 slice 4: `s3 bucket list|create|delete` and the bucket's `policy`, `versioning`, `object-lock` and `limits`
+/// verbs, on this module's client.
+pub(crate) mod bucket;
 
 #[cfg(test)]
 mod tests;
