@@ -892,8 +892,14 @@ fn s219_slice16_refusals_bad_ids_missing_options_and_option_ownership() {
         "--seq and --trust-anchor belong to `namespace backup-policies verify` only"
     );
     let e = parse(&["system", "time-policy", "show", "--if-match", "1"]).unwrap_err();
+    // the --if-match clause (up to its first " only") names both new verbs; other slices' verbs share the list
+    let if_match = e
+        .strip_prefix("--if-match belongs to ")
+        .and_then(|s| s.split(" only").next())
+        .unwrap_or_else(|| panic!("{e}"));
     assert!(
-        e.contains("`system time-policy set` and `bucket integrity set` only"),
+        if_match.contains("`system time-policy set`")
+            && if_match.contains("`bucket integrity set`"),
         "{e}"
     );
     let e = parse(
