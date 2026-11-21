@@ -545,6 +545,7 @@ fn bound_store() -> Mem {
         }],
         settings: None,
         schema_digest: [0; 32],
+        output: None,
     };
     let events = CreateEvents {
         changed_id: nv_stx_types::id::OutboxEventId::from_bytes([0xC1; 16]).unwrap(),
