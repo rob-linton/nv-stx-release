@@ -6,10 +6,11 @@
 //!
 //! - **Body**: the JSON `{"destination":{"kind","bucket","prefix"},"interval_s","verify_every_s"}`, unknown fields
 //!   refused. v1 qualifies one kind, `development_loopback`; any other kind is `BAK_DESTINATION_NOT_QUALIFIED`.
-//! - **Development mode** is storage's own: the `[dev_gate]` table of a `dev-gate` build's local configuration, the
-//!   switch the bed's staged releases use ([`backup_development`]); a product build is never in development. A mode
-//!   bit in the request is never read (the XO's ruling: never trust CP-005's). With it off, a `DevelopmentLoopback`
-//!   is `BAK_DESTINATION_NOT_QUALIFIED` before anything is granted, read or written.
+//! - **Development mode** is storage's own ([`BackupDevelopment`], S4.18 F1): in a `backup-loopback` build, its
+//!   current agent-served admission decision in development at a live epoch, read for each create; in a `dev-gate`
+//!   build also the `[dev_gate]` table the bed's staged releases use; a build with neither is never in development. A
+//!   mode bit in the request is never read (the XO's ruling: never trust CP-005's). With it off, a
+//!   `DevelopmentLoopback` is `BAK_DESTINATION_NOT_QUALIFIED` before anything is granted, read or written.
 //! - **IDs** are the storage kernel's (SEAM-02 pilot allocation, `nv_stx_kernel::ids::STORAGE_PILOT_ISSUED`), never the
 //!   request's: the policy, its one repository, the E-11 egress grant, the Destination's `dest_id`, the CommitId and the
 //!   two audit and outbox event IDs.
@@ -55,17 +56,82 @@ const KIND_LOOPBACK: &str = "development_loopback";
 const DEST_MAX_BYTES: u64 = nv_stx_backup::destination::MULTIPART_THRESHOLD;
 const DEST_TIMEOUT_MS: u32 = 30_000;
 
-/// Whether this storage process is in development for a `DevelopmentLoopback` destination: its own local
-/// configuration names a `[dev_gate]` (a `dev-gate` build only; every other build is never in development).
-#[cfg(feature = "dev-gate")]
-pub(crate) fn backup_development(cfg: &crate::config::StorageConfig) -> bool {
-    cfg.dev_gate.is_some()
+/// Storage's own development switch for a `DevelopmentLoopback` destination (S4.18 F1; nv-stx3's SEAM-19 ruling and
+/// nv-stx's feature ruling, 21 November 2026). Read-only, and answered afresh on every [`BackupDevelopment::on`] (each
+/// create, each repository read, each repository write), never cached across a decision refresh:
+/// - a build without `backup-loopback` (which `dev-gate` implies) is never in development;
+/// - a `dev-gate` build whose local configuration names a `[dev_gate]` is (the bed's staged-release switch, unchanged);
+/// - otherwise storage is in development only while its CURRENT own admission decision (the one HELLO presents,
+///   swapped on every refresh the agent serves) is agent-served, mode development (key 20) and at a
+///   `development_epoch` (key 38) above 0 (`acceptor::OwnDecision::backup_development`). A provisioned decision, a
+///   production one, epoch 0 or no decision at all is off: it fails closed.
+#[derive(Clone, Default)]
+pub(crate) struct BackupDevelopment {
+    /// A `dev-gate` build's `[dev_gate]` table is configured (always false in every other build).
+    dev_gate: bool,
+    /// Storage's current own decision, shared with its identity (`None`: no decision, off).
+    decision: Option<std::sync::Arc<crate::acceptor::HeldDecision>>,
 }
 
-/// See the `dev-gate` form: a build without the development gate is never in development.
-#[cfg(not(feature = "dev-gate"))]
-pub(crate) fn backup_development(_: &crate::config::StorageConfig) -> bool {
-    false
+impl core::fmt::Debug for BackupDevelopment {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // SEAM-13 INV-ID-14: never the decision bytes
+        f.debug_struct("BackupDevelopment")
+            .field("dev_gate", &self.dev_gate)
+            .field("decision", &self.decision.is_some())
+            .finish()
+    }
+}
+
+impl BackupDevelopment {
+    /// The switch over storage's current own decision `decision` alone (no `[dev_gate]`), as the tests build it.
+    #[cfg(test)]
+    pub(crate) fn of_decision(decision: std::sync::Arc<crate::acceptor::HeldDecision>) -> Self {
+        Self {
+            dev_gate: false,
+            decision: Some(decision),
+        }
+    }
+
+    /// Whether storage is in development for a `DevelopmentLoopback` now (type docs): one snapshot of the current
+    /// decision per call.
+    pub(crate) fn on(&self) -> bool {
+        development_from(
+            cfg!(feature = "backup-loopback"),
+            self.dev_gate,
+            self.decision
+                .as_ref()
+                .is_some_and(|h| h.current().backup_development()),
+        )
+    }
+}
+
+/// [`BackupDevelopment::on`]'s rule: `loopback_built` is whether this build carries `backup-loopback`, `dev_gate`
+/// whether a `dev-gate` build's `[dev_gate]` is configured, `decision` whether the current own decision is a served
+/// development one at a live epoch.
+fn development_from(loopback_built: bool, dev_gate: bool, decision: bool) -> bool {
+    // SEAM-24 INV-BAK-07: a loopback only in development; a build without the feature never is
+    loopback_built && (dev_gate || decision)
+}
+
+/// Storage's [`BackupDevelopment`] over its local configuration `cfg` (read only for a `dev-gate` build's
+/// `[dev_gate]`) and its identity's current own decision `decision`.
+#[cfg_attr(
+    not(feature = "dev-gate"),
+    allow(unused_variables, reason = "only a dev-gate build reads [dev_gate]")
+)]
+pub(crate) fn backup_development(
+    cfg: &crate::config::StorageConfig,
+    decision: Option<&std::sync::Arc<crate::acceptor::HeldDecision>>,
+) -> BackupDevelopment {
+    #[cfg(feature = "dev-gate")]
+    let dev_gate = cfg.dev_gate.is_some();
+    #[cfg(not(feature = "dev-gate"))]
+    let dev_gate = false;
+    BackupDevelopment {
+        dev_gate,
+        decision: decision.cloned(),
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -531,7 +597,8 @@ impl ProductHandler {
             grant,
         } = match admit_create(
             request,
-            self.backup_development,
+            // SEAM-19 INV-DEP-14: the current decision, read for this create (never a cached answer)
+            self.backup_development.on(),
             self.boot_epoch,
             nv_stx_kernel_clock::read,
             |s| {

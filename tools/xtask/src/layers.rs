@@ -367,12 +367,15 @@ const BOOTSTRAP_KINDS: [&str; 2] = ["TenantKind", "NamespaceKind"];
 /// `(package, file)` of the funnel's product callers: storage's first-tenant driver (P9 9b-2), and nothing else.
 const BOOTSTRAP_CALLERS: &[(&str, &str)] = &[("nv-stx-storage", "src/first_tenant.rs")];
 /// S4.18 B3a (nv-stx's condition 2, 15 November 2026): the kernel feature of the backup read mint, granted to
-/// nv-stx-storage alone and enabled there only by its development feature [`BACKUP_READ_MINT_FEATURE`].
+/// nv-stx-storage alone and enabled there only by its development feature [`BACKUP_READ_MINT_FEATURE`] (S4.18 F1,
+/// nv-stx's ruling of 21 November 2026: `backup-loopback`, which `dev-gate` implies; a check-layers row under the grant
+/// storage already holds, no new SEAM-01 grant).
 const BACKUP_READ_MINT: &str = "backup-read-mint";
 /// The one package that may enable [`BACKUP_READ_MINT`].
 const BACKUP_READ_MINT_GRANTEE: &str = "nv-stx-storage";
-/// The grantee's one feature that may name it (development builds only; never in a production feature set).
-const BACKUP_READ_MINT_FEATURE: &str = "dev-gate";
+/// The grantee's one feature that may name it (never in `default` or `generic`; `xtask dist` refuses it in every
+/// release-signed role artifact; its mint answers only while storage's current decision is development).
+const BACKUP_READ_MINT_FEATURE: &str = "backup-loopback";
 /// The kernel functions only the backup read handler calls: the mint and its decision acceptance.
 const BACKUP_READ_FNS: [&str; 2] = ["mint_backup_read_context", "accept_owner_read_decision"];
 /// `(package, file)` of their one product caller: storage's `repository.get` (0x0102) handler.
@@ -8631,11 +8634,13 @@ mod tests {
     }
 
     /// S4.18 B3a (nv-stx's condition 2, CT fixture "second enabler"): `nv-stx-kernel/backup-read-mint` is storage's
-    /// alone and only through its `dev-gate` feature. PRESERVE: storage's `dev-gate` naming it, and the real tree
-    /// (where `dev-gate` reaches it and the default set does not). DENY: an lb `[features]` entry and a library's,
-    /// storage through another feature or a dependency edge, and a kernel feature implying it.
+    /// alone and only through its `backup-loopback` feature (S4.18 F1; `dev-gate` reaches it only by implying that
+    /// feature). PRESERVE: storage's `backup-loopback` naming it, and the real tree (where `backup-loopback` and
+    /// `dev-gate` reach it and neither the default nor the generic set does). DENY: an lb `[features]` entry and a
+    /// library's, storage through another feature (`data-path`, and `dev-gate` naming it directly) or a dependency edge,
+    /// and a kernel feature implying it.
     #[test]
-    fn s418_b3a_backup_read_mint_is_storage_dev_gate_only() {
+    fn s418_b3a_backup_read_mint_is_storage_backup_loopback_only() {
         let l = layers();
         let kernel = || {
             let mut p = test_pkg("nv-stx-kernel", json!({}), &["nv-stx-types"]);
@@ -8650,16 +8655,24 @@ mod tests {
             p
         };
         let ok = check_feature_grants(
-            &ws(vec![kernel(), with(BACKUP_READ_MINT_GRANTEE, "dev-gate")]),
+            &ws(vec![
+                kernel(),
+                with(BACKUP_READ_MINT_GRANTEE, "backup-loopback"),
+            ]),
             &l,
         );
-        assert!(ok.ok(), "storage dev-gate: {ok:?}");
+        assert!(ok.ok(), "storage backup-loopback: {ok:?}");
         for pkg in ["nv-stx-lb", "nv-stx-object-io"] {
             let bad = ws(vec![kernel(), with(pkg, "x")]);
             assert!(check_feature_grants(&bad, &l).has("INV-WS-40"), "{pkg}");
         }
-        let other_feature = ws(vec![kernel(), with(BACKUP_READ_MINT_GRANTEE, "data-path")]);
-        assert!(check_feature_grants(&other_feature, &l).has("INV-WS-40"));
+        for other in ["data-path", "dev-gate", "generic"] {
+            let other_feature = ws(vec![kernel(), with(BACKUP_READ_MINT_GRANTEE, other)]);
+            assert!(
+                check_feature_grants(&other_feature, &l).has("INV-WS-40"),
+                "{other}"
+            );
+        }
         let edge = ws(vec![
             kernel(),
             test_pkg(BACKUP_READ_MINT_GRANTEE, json!({}), &[named.as_str()]),
@@ -8669,12 +8682,17 @@ mod tests {
         implied
             .features
             .insert("object".into(), vec![BACKUP_READ_MINT.into()]);
-        let bad = ws(vec![implied, with(BACKUP_READ_MINT_GRANTEE, "dev-gate")]);
+        let bad = ws(vec![
+            implied,
+            with(BACKUP_READ_MINT_GRANTEE, "backup-loopback"),
+        ]);
         assert!(check_feature_grants(&bad, &l).has("INV-WS-40"));
         let real = Workspace::load(&crate::root()).expect("workspace loads (harness)");
         let storage = real.pkgs.get("nv-stx-storage").expect("storage");
+        assert!(feature_closure(storage, "backup-loopback").contains(&named));
         assert!(feature_closure(storage, "dev-gate").contains(&named));
         assert!(!feature_closure(storage, "default").contains(&named));
+        assert!(!feature_closure(storage, "generic").contains(&named));
         assert!(!feature_closure(storage, "bed-config-source").contains(&named));
         let f = check_feature_grants(&real, &l);
         assert!(f.ok(), "the real tree: {f:?}");

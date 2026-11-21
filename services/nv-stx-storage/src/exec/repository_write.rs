@@ -356,8 +356,8 @@ pub(crate) fn check_request(body: &[u8], inline_max: u64) -> Result<PutInput, Er
     })
 }
 
-/// The Destination's profile when it is a `DevelopmentLoopback` this storage qualifies (`development`: its own local
-/// configuration names a development gate).
+/// The Destination's profile when it is a `DevelopmentLoopback` this storage qualifies (`development`: storage's own
+/// switch, `scc_metadata::backup_policy::BackupDevelopment::on`).
 ///
 /// # Errors
 /// `BAK_DESTINATION_NOT_QUALIFIED` for any other kind, a profile that does not decode, or development off.
@@ -832,8 +832,8 @@ pub(crate) struct RepositoryWriter<S, G> {
     pub(crate) stamp: crate::stamp::StampClock,
     pub(crate) bench: Option<Arc<super::bench_ack::BenchAck>>,
     pub(crate) metering: Metering,
-    /// Storage's own development switch (`backup_development`): a `DevelopmentLoopback` only then.
-    pub(crate) development: bool,
+    /// Storage's own development switch (S4.18 F1, read on every target): a `DevelopmentLoopback` only while it is on.
+    pub(crate) development: crate::scc_metadata::backup_policy::BackupDevelopment,
     /// (T2-1c-2) This instance's admission now, for the live view a ticket scope's grant is minted on.
     pub(crate) admitted: Arc<dyn super::bench_replay::AdmittedNow>,
     /// (T2-1c-2) This storage's admitted cluster: the authority an adopted ticket acts under (`None` refuses the adopt).
@@ -869,7 +869,8 @@ where
         let view = self
             .reads
             .backup_write_target(&scope, binding.policy, |d| {
-                let p = loopback(d, self.development);
+                // SEAM-24 INV-BAK-07: the current decision, read for this write, before the write context is minted
+                let p = loopback(d, self.development.on());
                 let name = p.as_ref().ok().map(|p| p.bucket.clone());
                 *profile.borrow_mut() = Some(p);
                 name

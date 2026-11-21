@@ -102,6 +102,8 @@ struct World {
     store: MemPolicyStore,
     fx: LbAdapterFixture,
     development: bool,
+    /// (S4.18 F1) When set, the development switch read for each request in place of `development`.
+    switch: Option<crate::scc_metadata::backup_policy::BackupDevelopment>,
     admission: Option<Option<AdmissionRef>>,
 }
 
@@ -111,6 +113,7 @@ impl World {
             store: world(),
             fx: fixture(None, true),
             development: true,
+            switch: None,
             admission: None,
         }
     }
@@ -123,7 +126,7 @@ impl World {
             providers: None,
             local: &local,
             admission: self.admission.unwrap_or(Some(local.admission)),
-            development: self.development,
+            development: self.switch.as_ref().map_or(self.development, |s| s.on()),
         };
         run(serve(&deps, r, clock(NOW, 0)))
     }
@@ -303,6 +306,39 @@ fn deny_development_off_another_namespaces_destination_and_an_unnamed_repository
     let other = RepositoryId::from_bytes([0xB3; 16]).unwrap();
     r.body = body(DEST, &other.to_string(), "repository");
     assert_eq!(w.code(&r), err::ERR_CONCEALED_NOT_FOUND);
+}
+
+/// S4.18 F1 (nv-stx's rule 3: on a product build the backup read mint is reachable only in development). DENY: while
+/// storage's current decision is its provisioned production one, the verify path's read is concealed before the CP-019
+/// snapshot, so before the kernel's mint. ALLOW: once the agent serves a development decision at epoch 1, the same
+/// switch reads the object. FLIP: a refresh into production refuses the next read, again before any snapshot.
+#[test]
+fn s418_f1_a_production_decision_refuses_the_read_before_the_mint_and_a_refresh_flips_it() {
+    use crate::acceptor::product_tests::F1Identity;
+    let f1 = F1Identity::new("repository-get");
+    let mut w = World::new();
+    w.switch = Some(
+        crate::scc_metadata::backup_policy::BackupDevelopment::of_decision(Arc::clone(
+            f1.ident.held(),
+        )),
+    );
+    // DENY
+    assert_eq!(w.code(&request("repository")), err::ERR_CONCEALED_NOT_FOUND);
+    assert_eq!(w.store.snapshots(), 0);
+    // ALLOW
+    assert_eq!(f1.serve_development(1, 2), Ok(2));
+    let a = w.serve(&request("repository")).unwrap();
+    let fake = Fake {
+        objects: vec![(full("repository"), Ok(b"NXBK repository".to_vec()))],
+        ..Fake::default()
+    };
+    assert_eq!(read(&fake, a).unwrap(), b"NXBK repository");
+    let snapshots = w.store.snapshots();
+    assert!(snapshots > 0);
+    // FLIP
+    assert_eq!(f1.refresh_into_production(3), 3);
+    assert_eq!(w.code(&request("repository")), err::ERR_CONCEALED_NOT_FOUND);
+    assert_eq!(w.store.snapshots(), snapshots);
 }
 
 #[test]

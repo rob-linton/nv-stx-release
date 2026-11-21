@@ -265,3 +265,110 @@ fn s418_b4_the_kernel_draws_every_id() {
     assert_ne!(a.events[0].0, a.events[1].0);
     assert_ne!(a.events[0].1, a.events[1].1);
 }
+
+// ---- S4.18 F1: the switch is storage's current own decision, read for each create ----------------------------------
+
+/// The create's admission under `development` (read for this create, as `create_backup_policy` reads it), with how many
+/// times the live view and the kernel clock were read.
+fn admit_under(development: &BackupDevelopment) -> (Result<Admitted, ErrorCode>, (u32, u32)) {
+    let reads = std::cell::Cell::new(0u32);
+    let clocks = std::cell::Cell::new(0u32);
+    let mut req = create_request(LOOPBACK);
+    req.deadline_unix_ms = 1_800_000_002_000;
+    let local = grant_local();
+    let r = admit_create(
+        &req,
+        development.on(),
+        Some(2),
+        || {
+            clocks.set(clocks.get() + 1);
+            clock(1_800_000_000_000i128, 0)
+        },
+        |s| -> Result<ProfileLive, ErrorCode> {
+            reads.set(reads.get() + 1);
+            Ok(admitted_live(s))
+        },
+        &local,
+    );
+    (r, (reads.get(), clocks.get()))
+}
+
+/// S4.18 F1 (nv-stx3's SEAM-19 ruling and nv-stx's rule 1, 21 November 2026), over a product identity's real refresh
+/// path (a production decision through its swap: `F1Identity::refresh_into_production`). DENY: storage's provisioned production decision, then a provisioned development one, a served production one
+/// and a served development one at epoch 0: each create of a `development_loopback` is `BAK_DESTINATION_NOT_QUALIFIED`
+/// before the clock or the live view is read (so nothing is granted or written). ALLOW: once the agent serves a
+/// development decision at epoch 1, the same switch admits the create with its namespace's grant. FLIP: a refresh into
+/// production refuses the next create on the same switch, and on a clone of it (the repository writer's copy).
+#[cfg(feature = "backup-loopback")]
+#[test]
+fn s418_f1_a_loopback_create_follows_storages_current_served_decision() {
+    use crate::acceptor::product_tests::F1Identity;
+    let f1 = F1Identity::new("create");
+    let switch = BackupDevelopment::of_decision(std::sync::Arc::clone(f1.ident.held()));
+    let writer_copy = switch.clone();
+    let refused = |d: &BackupDevelopment, why: &str| {
+        let (r, reads) = admit_under(d);
+        assert_eq!(
+            r.err(),
+            Some(bak::BAK_DESTINATION_NOT_QUALIFIED),
+            "{why}: admitted"
+        );
+        assert_eq!(reads, (0, 0), "{why}: read past the destination check");
+    };
+    // DENY
+    refused(&switch, "provisioned production decision");
+    refused(
+        &BackupDevelopment::of_decision(F1Identity::provisioned_development()),
+        "provisioned development decision",
+    );
+    refused(&BackupDevelopment::default(), "no decision");
+    assert_eq!(f1.refresh_into_production(2), 2);
+    refused(&switch, "served production decision");
+    assert_eq!(f1.serve_development(0, 3), Ok(3));
+    refused(&switch, "served development decision at epoch 0");
+    // ALLOW
+    assert_eq!(f1.serve_development(1, 4), Ok(4));
+    let (a, reads) = admit_under(&switch);
+    let a = a.unwrap();
+    assert_eq!(a.grant.scope(), grant_scope());
+    assert_eq!(a.input.scope, grant_scope());
+    assert_eq!(reads, (1, 1));
+    assert!(writer_copy.on());
+    // FLIP: a refresh into production, never a cached true
+    assert_eq!(f1.refresh_into_production(5), 5);
+    refused(&switch, "refreshed into production");
+    assert!(!writer_copy.on(), "the writer's copy still on");
+}
+
+/// S4.18 F1, the build half (nv-stx3's condition, nv-stx's rule 1): the rule [`BackupDevelopment::on`] applies. DENY:
+/// a build without `backup-loopback` is never in development, whatever the decision or a `[dev_gate]` says; with it,
+/// neither a decision that is not a served development one nor a missing `[dev_gate]` turns it on. ALLOW: with the
+/// feature, a served development decision, or a `dev-gate` build's `[dev_gate]` (bed behaviour unchanged).
+#[test]
+fn s418_f1_the_switch_needs_the_feature_and_a_served_development_decision_or_dev_gate() {
+    for dev_gate in [false, true] {
+        for decision in [false, true] {
+            assert!(
+                !development_from(false, dev_gate, decision),
+                "{dev_gate} {decision}"
+            );
+        }
+    }
+    assert!(!development_from(true, false, false));
+    assert!(development_from(true, false, true));
+    assert!(development_from(true, true, false));
+}
+
+/// S4.18 F1, a build without `backup-loopback` (and so without `dev-gate`): even a served development decision at a live
+/// epoch leaves the create refused (the behaviour before F1).
+#[cfg(not(feature = "backup-loopback"))]
+#[test]
+fn s418_f1_without_the_feature_a_served_development_decision_still_refuses() {
+    use crate::acceptor::product_tests::F1Identity;
+    let f1 = F1Identity::new("no-feature");
+    assert_eq!(f1.serve_development(1, 2), Ok(2));
+    let switch = BackupDevelopment::of_decision(std::sync::Arc::clone(f1.ident.held()));
+    let (r, reads) = admit_under(&switch);
+    assert_eq!(r.err(), Some(bak::BAK_DESTINATION_NOT_QUALIFIED));
+    assert_eq!(reads, (0, 0));
+}

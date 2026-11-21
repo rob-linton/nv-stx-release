@@ -493,6 +493,19 @@ impl OwnDecision {
     pub(crate) fn served(&self) -> bool {
         self.served
     }
+
+    /// S4.18 F1 (nv-stx3's SEAM-19 ruling, 21 November 2026): whether this decision puts storage in development for a
+    /// `development_loopback` backup destination: the agent served it (never a provisioned file), its mode (key 20) is
+    /// development and its `development_epoch` (key 38) is above 0. Read through
+    /// `scc_metadata::backup_policy::BackupDevelopment` on every call, never cached.
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
+    pub(crate) fn backup_development(&self) -> bool {
+        // SEAM-19 INV-DEP-14: development comes from the agent's signed decision at a live epoch, never a local file,
+        // configuration key or request field
+        self.served
+            && self.decision_mode == nv_stx_identity::decision::DecisionMode::Development
+            && self.development_epoch > 0
+    }
 }
 
 /// The current [`OwnDecision`] and its `not_after_ms`: a reader takes one snapshot, and the per-Dispatch check reads
@@ -1323,8 +1336,8 @@ impl Identity {
     }
 
     /// WP-D3-17 L2: the current own decision ([`HeldDecision`]), shared with every session (read by the product start
-    /// tests).
-    #[cfg_attr(any(not(test), feature = "bed-file-identity"), allow(dead_code))]
+    /// tests and, S4.18 F1, by storage's backup development switch).
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     pub(crate) fn held(&self) -> &Arc<HeldDecision> {
         &self.held
     }
