@@ -23,8 +23,18 @@ pub const BAK_DESTINATION_NOT_QUALIFIED: ErrorCode = ErrorCode::registered(DOMAI
 /// Source: \[ARCH\] checksum verification before publish (MVP §14 L1011); SEAM-24 §6.1 row 17 (integrity_failure, no) and §6.2 corrupt repository object; SEAM-20 §3.5 domain 0x18
 pub const BAK_REPOSITORY_INTEGRITY: ErrorCode = ErrorCode::registered(DOMAIN, 17);
 
+/// The trust class or profile transition is not admitted for this import. Kind `unsupported_feature`.
+///
+/// Source: \[ARCH\] no automatic downgrade into an ordinary namespace (CONF §14 C6 L589; CONF §15.3 L635); SEAM-24 §3.16 I3 and §6.1 row 19 (unsupported_feature, no); OD-BAK-24; SEAM-20 §3.5 domain 0x18
+pub const BAK_TRUST_CLASS_MISMATCH: ErrorCode = ErrorCode::registered(DOMAIN, 19);
+
+/// The import was not admitted into the destination namespace. Kind `permission_denied`.
+///
+/// Source: \[ARCH\] administrative rights over two namespaces alone create no sharing (MVP §6 L450); SEAM-24 §3.16 I1/I4 and §6.1 row 25 (permission_denied, no); SEAM-20 §3.5 domain 0x18
+pub const BAK_IMPORT_NOT_ADMITTED: ErrorCode = ErrorCode::registered(DOMAIN, 25);
+
 /// Registry entries of this domain, sorted by ordinal (active and retired).
-pub(crate) static ENTRIES: [CodeEntry; 2] = [
+pub(crate) static ENTRIES: [CodeEntry; 4] = [
     CodeEntry::new(
         BAK_DESTINATION_NOT_QUALIFIED,
         "BAK_DESTINATION_NOT_QUALIFIED",
@@ -47,6 +57,30 @@ pub(crate) static ENTRIES: [CodeEntry; 2] = [
         &[],
         "bak.repository_integrity",
         "A repository object failed verification: its signature, digest, checksum or format did not verify.",
+        CodeStatus::Active,
+    ),
+    CodeEntry::new(
+        BAK_TRUST_CLASS_MISMATCH,
+        "BAK_TRUST_CLASS_MISMATCH",
+        ErrorKind::UnsupportedFeature,
+        RetryClass::No,
+        &[RetryClass::No],
+        Effect::None,
+        &[],
+        "bak.trust_class_mismatch",
+        "The trust class or profile transition is not admitted for this import.",
+        CodeStatus::Active,
+    ),
+    CodeEntry::new(
+        BAK_IMPORT_NOT_ADMITTED,
+        "BAK_IMPORT_NOT_ADMITTED",
+        ErrorKind::PermissionDenied,
+        RetryClass::No,
+        &[RetryClass::No],
+        Effect::None,
+        &[],
+        "bak.import_not_admitted",
+        "The import was not admitted into the destination namespace.",
         CodeStatus::Active,
     ),
 ];

@@ -45,3 +45,35 @@ message        = "A repository object failed verification: its signature, digest
 status         = "active"
 since          = "1.0"
 source         = "[ARCH] checksum verification before publish (MVP §14 L1011); SEAM-24 §6.1 row 17 (integrity_failure, no) and §6.2 corrupt repository object; SEAM-20 §3.5 domain 0x18"
+
+# - Ordinal 19, BAK_TRUST_CLASS_MISMATCH, the nineteenth §6.1 code: the destination kernel's import admission raises it
+#   at I3 when the trust-class transition is not baseline -> baseline (S4.18 T5-2; `nv_stx_backup::import::admit`):
+#   baseline -> confidential needs the confidential layer's admission, confidential -> baseline is refused (OD-BAK-24).
+[[code]]
+name           = "BAK_TRUST_CLASS_MISMATCH"
+ordinal        = 19
+kind           = "unsupported_feature"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "bak.trust_class_mismatch"
+message        = "The trust class or profile transition is not admitted for this import."
+status         = "active"
+since          = "1.0"
+source         = "[ARCH] no automatic downgrade into an ordinary namespace (CONF §14 C6 L589; CONF §15.3 L635); SEAM-24 §3.16 I3 and §6.1 row 19 (unsupported_feature, no); OD-BAK-24; SEAM-20 §3.5 domain 0x18"
+
+# - Ordinal 25, BAK_IMPORT_NOT_ADMITTED, the twenty-fifth §6.1 code: the destination kernel's import admission raises it
+#   at I1 (the destination is not Active, or is the source namespace) and at I4 (the caller lacks
+#   `mgmt:namespaces.imports.create` on the destination) (S4.18 T5-2; `nv_stx_backup::import::admit`).
+[[code]]
+name           = "BAK_IMPORT_NOT_ADMITTED"
+ordinal        = 25
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "bak.import_not_admitted"
+message        = "The import was not admitted into the destination namespace."
+status         = "active"
+since          = "1.0"
+source         = "[ARCH] administrative rights over two namespaces alone create no sharing (MVP §6 L450); SEAM-24 §3.16 I1/I4 and §6.1 row 25 (permission_denied, no); SEAM-20 §3.5 domain 0x18"
