@@ -819,6 +819,12 @@ pub(crate) struct ExecPool<T = ExecClient> {
     /// S6.23 M5a: the membership the places are routed by, and each member's storage node; `None` (before the start
     /// wires it): every place is routed as before.
     membership: Option<PoolMembership<T>>,
+    /// CT-RPC-40: the pool's current SEAM-11 topology generation, the highest a member's verified HELLO_ACK named (0:
+    /// none seen yet), shared by the clones.
+    topology: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// CT-RPC-40: how a member names its session's topology generation (`None` from it: unknown); `None` (a pool not
+    /// given one, unit tests of other rules): locality is not judged by topology.
+    topology_of: Option<fn(&T) -> Option<u64>>,
 }
 
 /// S6.23 M5a: a pool's membership view and how a member names its storage node.
@@ -886,6 +892,8 @@ impl<T> Clone for ExecPool<T> {
             ineligible: std::sync::Arc::clone(&self.ineligible),
             eligible: std::sync::Arc::clone(&self.eligible),
             membership: self.membership.clone(),
+            topology: std::sync::Arc::clone(&self.topology),
+            topology_of: self.topology_of,
         }
     }
 }
@@ -954,7 +962,62 @@ impl<T> ExecPool<T> {
             ineligible: std::sync::Arc::default(),
             eligible: std::sync::Arc::default(),
             membership: None,
+            topology: std::sync::Arc::default(),
+            topology_of: None,
         })
+    }
+
+    /// CT-RPC-40: the pool judging locality by its members' topology generations, `of(m)` naming member `m`'s (its
+    /// session's verified HELLO_ACK `topology_generation`); the pool's current one starts at the highest of them.
+    pub(crate) fn with_topology(mut self, of: fn(&T) -> Option<u64>) -> Self {
+        self.topology_of = Some(of);
+        for m in self.members.iter() {
+            if let Some(g) = of(&m.current()) {
+                self.note_topology(g);
+            }
+        }
+        self
+    }
+
+    /// CT-RPC-40: a session of topology generation `g` was (re)established. Above the pool's current one it becomes
+    /// current and both locality caches are dropped (SEAM-08 §3.11: a topology change invalidates locality); `true`
+    /// then.
+    pub(crate) fn note_topology(&self, g: u64) -> bool {
+        let before = self
+            .topology
+            .fetch_max(g, std::sync::atomic::Ordering::AcqRel);
+        if g > before {
+            self.invalidate_locality();
+            return true;
+        }
+        false
+    }
+
+    /// CT-RPC-40: storage answered an operation of this pool with `code`. A `DM_STALE_GENERATION` (a stale route,
+    /// namespace epoch or topology pin, SEAM-08 INV-RPC-24) drops both locality caches; `true` then.
+    pub(crate) fn note_answer(&self, code: ErrorCode) -> bool {
+        if code == nv_stx_errors::dm::DM_STALE_GENERATION {
+            self.invalidate_locality();
+            return true;
+        }
+        false
+    }
+
+    /// Drops every cached (namespace, node) pair, ineligible and eligible alike.
+    fn invalidate_locality(&self) {
+        self.ineligible.clear();
+        self.eligible.clear();
+    }
+
+    /// CT-RPC-40: whether member `m` may be scored local: its session's topology generation is known and is the pool's
+    /// current one (always, for a pool not given its members' generations).
+    fn topology_current(&self, m: &T) -> bool {
+        let Some(of) = self.topology_of else {
+            return true;
+        };
+        let current = self.topology.load(std::sync::atomic::Ordering::Acquire);
+        // SEAM-08 INV-RPC-24: unknown topology is not zero-cost local traffic, nor is a stale one
+        of(m).is_some_and(|g| g != 0 && g == current)
     }
 
     /// S6.29-AIS-L1 option C: the pool with the PutObject local preference `on` or off (`put_local_preference`).
@@ -1068,6 +1131,7 @@ impl<T> ExecPool<T> {
         let Some(member) = self.members.get(i) else {
             return false;
         };
+        let topology = self.topology_of.and_then(|of| of(&m));
         *member
             .now
             .write()
@@ -1078,11 +1142,14 @@ impl<T> ExecPool<T> {
         member
             .lost
             .store(false, std::sync::atomic::Ordering::Release);
-        // S6.29-AIS-L1 option C: no topology or placement generation reaches the lb yet, so a re-established session
-        // (its worker's pools may have changed) drops every cached pair, ineligible (the SEAM-08 owner's condition 3) and
-        // eligible alike
-        self.ineligible.clear();
-        self.eligible.clear();
+        // CT-RPC-40: a re-established session of a higher topology generation makes it the pool's current one
+        if let Some(g) = topology {
+            self.note_topology(g);
+        }
+        // S6.29-AIS-L1 option C: no placement generation reaches the lb yet, and the topology generation does not move
+        // when a worker's pools change, so a re-established session (its worker's pools may have changed) drops every
+        // cached pair, ineligible (the SEAM-08 owner's condition 3) and eligible alike
+        self.invalidate_locality();
         true
     }
 
@@ -1352,6 +1419,9 @@ impl<T> ExecPool<T> {
         now: Instant,
     ) -> Placed<'_, T> {
         use std::sync::atomic::Ordering;
+        // CT-RPC-40: a member is the lb's own node only when its session's topology generation is known and current;
+        // any other is scored as another node's (SEAM-08 INV-RPC-24: unknown topology is not zero-cost local)
+        let own = |m: &T| own(m).filter(|_| self.topology_current(m));
         // S6.23 M5a: a new PutObject only on a node the membership lets take new writes (C2); the caller refuses the PUT
         // when there is none ([`ExecPool::any_writable`]), so the last resort here is only a race with a membership read.
         // An Active node first: a Joining one only while no live place's node is Active (`tier`)
@@ -1715,6 +1785,12 @@ fn unrouted_send(view: Option<&MembershipView>, node: &[u8; 16], m: u32) -> Opti
     .then(|| not_routed("S6.23 M5a: the membership routes nothing to this session's storage node"))
 }
 
+/// CT-RPC-40: `c`'s session topology generation (storage's verified HELLO_ACK, always known for a live session), what
+/// [`ExecPool::with_topology`] judges its locality by.
+pub(crate) fn session_topology(c: &ExecClient) -> Option<u64> {
+    Some(c.peer.storage.topology.get())
+}
+
 /// S6.23 M5a: `c`'s storage node, the key the membership routes its session by.
 pub(crate) fn membership_node(c: &ExecClient) -> [u8; 16] {
     *c.peer.storage.node_id.as_bytes()
@@ -2037,13 +2113,17 @@ impl ExecClient {
         );
         let storage = self.peer.storage.instance;
         let digest_alg = parts.digest_alg;
+        // SEAM-08 INV-RPC-24: the Dispatch pins the topology generation of the session it goes on (storage's verified
+        // HELLO_ACK); storage refuses any other STALE_GENERATION (CT-RPC-40)
+        let mut pins = parts.pins;
+        pins.topology = self.peer.storage.topology.get();
         let d = px::Dispatch {
             op: parts.op,
             context: parts.context,
             capability: parts.capability.to_vec(),
             capability_id: parts.capability_id.to_vec(),
             evidence: Some(parts.evidence),
-            pins: Some(parts.pins),
+            pins: Some(pins),
             target: Some(px::TargetIdentity { kind: Some(target) }),
             credit: Some(px::CreditRef { kind: Some(credit) }),
             transport: Some(px::TransportPlan {
@@ -3876,6 +3956,7 @@ mod place_tests {
     /// S6.29-AIS-L1 option C, ALLOW: a PutObject prefers the least-loaded own-node session while one is idle or
     /// another node has none idle; DENY of the preference: one target, the preference off, or no live own-node session
     /// keep today's pick, each with its reason (off: a pair in neither cache is probed first, `OffProbed`).
+    /// CT-RPC-40 (unit part): a session with no own node (unknown topology) is never scored as local (`RemoteNoLocal`).
     #[test]
     fn a_put_prefers_the_own_node_and_says_why_when_it_does_not() {
         let p = pool();
@@ -3942,6 +4023,7 @@ mod place_tests {
 
     /// The SEAM-08 owner's condition 3: a cached decline skips the local try for the namespace (and only it) until it
     /// lapses at 10 s or a session is re-established; the alternate is always another node's session.
+    /// CT-RPC-40 (unit part): re-establishing a session (a new instance generation) drops the cached locality.
     #[test]
     fn a_cached_decline_skips_the_local_try_until_it_lapses_or_a_session_returns() {
         let p = pool();
@@ -4202,6 +4284,117 @@ mod place_tests {
         }
         let (_, probes, _) = run(&p, t0 + place::PAIR_TTL, |_| place::Probe::Granted);
         assert_eq!(probes, vec![OWN], "lapsed: probed again");
+    }
+}
+
+/// CT-RPC-40 (unit part, lb): locality by the sessions' topology generations.
+#[cfg(test)]
+#[allow(clippy::expect_used, reason = "test harness")]
+mod topology_place_tests {
+    use super::*;
+
+    const OWN: [u8; 16] = [0x0A; 16];
+    const OTHER: [u8; 16] = [0x0B; 16];
+    const NS: [u8; 16] = [0x4E; 16];
+
+    /// A member: its id, the lb's own node when its storage worker is there, and its session's topology generation.
+    type M = (u8, Option<[u8; 16]>, Option<u64>);
+
+    fn own(m: &M) -> Option<[u8; 16]> {
+        m.1
+    }
+
+    fn node(m: &M) -> Option<[u8; 16]> {
+        Some(m.1.unwrap_or(OTHER))
+    }
+
+    fn topology(m: &M) -> Option<u64> {
+        m.2
+    }
+
+    /// Two own-node sessions (ids 0, 1) at topology `own_at` and two of another node (ids 2, 3) at `other_at`, with
+    /// the locality preference on and locality judged by topology.
+    fn pool(own_at: Option<u64>, other_at: Option<u64>) -> ExecPool<M> {
+        ExecPool::with_targets(vec![
+            (0, (0, Some(OWN), own_at)),
+            (0, (1, Some(OWN), own_at)),
+            (1, (2, None, other_at)),
+            (1, (3, None, other_at)),
+        ])
+        .expect("pool")
+        .with_put_local_preference(true)
+        .with_topology(topology)
+    }
+
+    /// CT-RPC-40 (unit part): an own-node session whose topology generation is below the pool's current one, or
+    /// unknown, is not scored local (`RemoteNoLocal`: placed as any session, its own node not probed); ALLOW: at the
+    /// current one it is (`Local`).
+    #[test]
+    fn ct_rpc_40_a_session_off_the_current_topology_is_not_scored_local() {
+        let now = Instant::now();
+        for (own_at, why) in [(Some(1), "below the current"), (None, "unknown")] {
+            let p = pool(own_at, Some(2));
+            let s = p.place_put(NS, own, node, now);
+            assert_eq!(
+                (s.reason, s.probe),
+                (PutReason::RemoteNoLocal, None),
+                "{why}: not scored local, and no own-node probe"
+            );
+        }
+        let p = pool(Some(2), Some(2));
+        let s = p.place_put(NS, own, node, now);
+        assert_eq!((s.reason, s.probe), (PutReason::Local, Some(OWN)));
+        assert!(s.picked.1.is_some(), "an own-node session");
+    }
+
+    /// CT-RPC-40 (unit part): a session of a higher topology generation clears both locality caches and becomes the
+    /// pool's current one, so the own-node sessions still at the old one are no longer local; the same or a lower
+    /// generation clears nothing.
+    #[test]
+    fn ct_rpc_40_a_higher_topology_generation_clears_both_caches() {
+        let now = Instant::now();
+        let p = pool(Some(1), Some(1));
+        p.note_ineligible(NS, OTHER, now);
+        p.note_eligible(NS, OWN, now);
+        assert!(!p.note_topology(1), "the current generation");
+        assert_eq!((p.ineligible.len(), p.eligible.len()), (1, 1));
+        assert!(p.note_topology(2), "a higher generation");
+        assert_eq!((p.ineligible.len(), p.eligible.len()), (0, 0));
+        p.note_ineligible(NS, OTHER, now);
+        p.note_eligible(NS, OWN, now);
+        assert!(!p.note_topology(1), "a lower generation");
+        assert_eq!((p.ineligible.len(), p.eligible.len()), (1, 1));
+        assert_eq!(
+            p.place_put(NS, own, node, now).reason,
+            PutReason::RemoteNoLocal,
+            "the own node's sessions are at the old generation"
+        );
+        // a re-established session of a higher generation does the same through the pool
+        let p = pool(Some(1), Some(1));
+        assert!(p.replace(2, (2, None, Some(3))));
+        assert_eq!(
+            p.place_put(NS, own, node, now).reason,
+            PutReason::RemoteNoLocal
+        );
+    }
+
+    /// CT-RPC-40 (unit part): a `DM_STALE_GENERATION` answer clears both locality caches; another refusal (a decline,
+    /// a stale capability) clears neither.
+    #[test]
+    fn ct_rpc_40_a_stale_generation_answer_clears_both_caches() {
+        let now = Instant::now();
+        let p = pool(Some(1), Some(1));
+        p.note_ineligible(NS, OTHER, now);
+        p.note_eligible(NS, OWN, now);
+        for kept in [
+            nv_stx_errors::rpc::RPC_DECLINED_INELIGIBLE,
+            nv_stx_errors::auz::AUZ_STALE_GENERATION,
+        ] {
+            assert!(!p.note_answer(kept));
+            assert_eq!((p.ineligible.len(), p.eligible.len()), (1, 1));
+        }
+        assert!(p.note_answer(nv_stx_errors::dm::DM_STALE_GENERATION));
+        assert_eq!((p.ineligible.len(), p.eligible.len()), (0, 0));
     }
 }
 

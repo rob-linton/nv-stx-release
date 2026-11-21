@@ -328,6 +328,7 @@ fn staged() -> pp::StagedRecord {
         }),
         logical_length: p.len() as u64,
         staging_lease: [0x5A; 16].to_vec(),
+        payload_len: 0,
         payload_sha256: aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &p)
             .as_ref()
             .to_vec(),

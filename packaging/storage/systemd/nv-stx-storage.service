@@ -12,6 +12,11 @@ After=nv-stx-agent.service nv-stx-tikv.service
 # release, not another role, so INV-DEP-23 allows the Requires= (as the lb release's nv-stx-lbworker-slots.service)
 Requires=nv-stx-worker-slots.service
 After=nv-stx-worker-slots.service
+# the storage release's own worker unit control socket (S4.23 task 5): storage starts, stops and kills its worker units
+# only through it, so it listens whenever storage runs, with no operator step. Wants=, not Requires=: without it
+# storage still starts, and every worker start is refused (fail closed)
+Wants=nv-stx-worker-ctl-storage.socket
+After=nv-stx-worker-ctl-storage.socket
 # a restart storm (a failure on every start, RestartSec=5s apart) leaves the unit failed after 10 starts in 300 s, as the
 # agent, kms and verifier units; systemd's default of 5 starts in 10 s never trips at RestartSec=5s
 StartLimitIntervalSec=300

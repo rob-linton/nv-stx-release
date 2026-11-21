@@ -23,7 +23,8 @@
 //! - **status** sends that token as the bearer of `GET /v1/recovery` and prints the view.
 //! - **evidence** (slice 2, ruling D118c-E8) sends the same token file's token, on the same socket default, as the
 //!   bearer of `GET /v1/recovery/evidence` and prints the evidence (`--output table|json`). A non-200 answer prints the
-//!   problem to stderr and exits with its SEAM-20 exit code (`problem_exit`). The token is never printed.
+//!   problem on stdout and the HTTP status on stderr, as `status` does, and exits with its SEAM-20 exit code
+//!   (`problem_exit`); the agent envelope reads its `error` from that stdout (S2.19 §8). The token is never printed.
 //! - **resume** (slice 3) sends the same token file's token, on the same socket default, as the bearer of a bodiless
 //!   `POST /v1/recovery/resume` (`content-length: 0`) and prints the answer (`--output table|json`): whether a reconcile
 //!   was requested, the providers and the readiness. A refusal is handled as for `evidence`.
@@ -237,6 +238,11 @@ pub(crate) fn parse(argv: &[&str]) -> Result<Cmd, String> {
                 return Err("--apply given twice".into());
             }
             continue;
+        }
+        // S2.19 D3: the SSM source runs on the operator host only; the recovery verbs run on the card's local socket,
+        // so `--token-ssm`, `--key-ssm` and every other `--<secret>-ssm` are refused
+        if crate::secrets::is_ssm_flag(flag) {
+            return Err(crate::secrets::no_helper(flag));
         }
         let value = it
             .next()
@@ -883,7 +889,7 @@ fn evidence_lines(e: &RecoveryEvidence) -> Vec<String> {
 }
 
 /// `recovery evidence`: `GET /v1/recovery/evidence` with the token file's token (ruling D118c-E8). A non-200 answer
-/// prints the problem to stderr and exits with its SEAM-20 code; the token is never printed.
+/// prints the problem on stdout (`expect`) and exits with its SEAM-20 code; the token is never printed.
 fn evidence(
     token_file: Option<&PathBuf>,
     output: Output,
@@ -907,19 +913,10 @@ fn evidence(
          connection: close\r\n\r\n"
     )
     .into_bytes();
-    let body = match exchange(socket, &req) {
-        Ok((200, body)) => body,
-        // a refusal: its problem goes to stderr, and the exit code follows the problem's kind
-        Ok((status, body)) => {
-            let _ = writeln!(err, "HTTP {status}");
-            let _ = err.write_all(&body);
-            let _ = writeln!(err);
-            return problem_exit(&body);
-        }
-        Err(e) => {
-            let _ = writeln!(err, "nv-stxctl: {}: {e}", socket.display());
-            return EXIT_TRANSPORT;
-        }
+    // a refusal: its problem goes to stdout, and the exit code follows the problem's kind
+    let body = match expect(socket, &req, 200, out, err) {
+        Ok(body) => body,
+        Err(code) => return code,
     };
     let Ok(e) = serde_json::from_slice::<RecoveryEvidence>(&body) else {
         let _ = writeln!(err, "nv-stxctl: the evidence answer does not decode");
@@ -943,7 +940,7 @@ fn evidence(
 }
 
 /// `recovery resume`: a bodiless `POST /v1/recovery/resume` with the token file's token (WP-D1-18 slice 3). A non-200
-/// answer prints the problem to stderr and exits with its SEAM-20 code; the token is never printed.
+/// answer prints the problem on stdout (`expect`) and exits with its SEAM-20 code; the token is never printed.
 fn resume(
     token_file: Option<&PathBuf>,
     output: Output,
@@ -967,19 +964,10 @@ fn resume(
          content-length: 0\r\nconnection: close\r\n\r\n"
     )
     .into_bytes();
-    let body = match exchange(socket, &req) {
-        Ok((200, body)) => body,
-        // a refusal: its problem goes to stderr, and the exit code follows the problem's kind
-        Ok((status, body)) => {
-            let _ = writeln!(err, "HTTP {status}");
-            let _ = err.write_all(&body);
-            let _ = writeln!(err);
-            return problem_exit(&body);
-        }
-        Err(e) => {
-            let _ = writeln!(err, "nv-stxctl: {}: {e}", socket.display());
-            return EXIT_TRANSPORT;
-        }
+    // a refusal: its problem goes to stdout, and the exit code follows the problem's kind
+    let body = match expect(socket, &req, 200, out, err) {
+        Ok(body) => body,
+        Err(code) => return code,
     };
     let Ok(r) = serde_json::from_slice::<RecoveryResumed>(&body) else {
         let _ = writeln!(err, "nv-stxctl: the resume answer does not decode");
@@ -1003,7 +991,7 @@ fn resume(
 }
 
 /// `recovery control-state create` (S2.19 slice 12): one `POST /v1/recovery/control-state` with the token file's token
-/// and an empty body. The row is reserved (stage D1): the node's 501 `ERR_FEATURE_PLANNED` goes to stderr and exits 9,
+/// and an empty body. The row is reserved (stage D1): the node's 501 `ERR_FEATURE_PLANNED` goes to stdout and exits 9,
 /// never 0. A 2xx answer (once the row is served) is printed as it is.
 fn control_state_create(
     token_file: Option<&PathBuf>,
@@ -1033,10 +1021,11 @@ fn control_state_create(
             let _ = writeln!(out);
             0
         }
+        // a refusal: its problem goes to stdout (as `expect` prints it), the status line to stderr
         Ok((status, body)) => {
+            let _ = out.write_all(&body);
+            let _ = writeln!(out);
             let _ = writeln!(err, "HTTP {status}");
-            let _ = err.write_all(&body);
-            let _ = writeln!(err);
             problem_exit(&body)
         }
         Err(e) => {
@@ -1088,7 +1077,7 @@ fn accepted_lines(v: &nv_stx_mgmt_api::installation::InstallationAccepted) -> Ve
 }
 
 /// `recovery providers install` (WP-D1-18 slice 4): `POST /v1/recovery/providers` with the token file's token, the v1
-/// `InstallationCreate` body and an `Idempotency-Key`. A non-202 answer prints the problem to stderr and exits with its
+/// `InstallationCreate` body and an `Idempotency-Key`. A non-202 answer prints the problem on stdout and exits with its
 /// SEAM-20 code; every failure after the request was built names the key and the replay command. The token is never
 /// printed.
 fn providers_install(
@@ -1131,11 +1120,12 @@ fn providers_install(
     let replay = providers_replay_line(&key, a);
     let answer = match exchange(socket, &req) {
         Ok((202, answer)) => answer,
-        // a refusal: its problem goes to stderr, and the exit code follows the problem's kind
+        // a refusal: its problem goes to stdout, the status and replay lines to stderr, and the exit code follows the
+        // problem's kind
         Ok((status, problem)) => {
+            let _ = out.write_all(&problem);
+            let _ = writeln!(out);
             let _ = writeln!(err, "HTTP {status}");
-            let _ = err.write_all(&problem);
-            let _ = writeln!(err);
             let _ = writeln!(err, "{replay}");
             return problem_exit(&problem);
         }
@@ -1202,7 +1192,7 @@ fn imported_lines(v: &RecoveryBundleImported) -> Vec<String> {
 }
 
 /// `recovery bundles import <digest>` (WP-D1-18 slice 5): `POST /v1/recovery/bundles` with the token file's token. A
-/// non-200 answer prints the problem to stderr and exits with its SEAM-20 code; a bundle that is not importable prints
+/// non-200 answer prints the problem on stdout and exits with its SEAM-20 code; a bundle that is not importable prints
 /// its verdicts and exits with the SEAM-20 exit of the first failing verdict's code. The token is never printed.
 fn bundles_import(
     digest: &str,
@@ -1238,19 +1228,10 @@ fn bundles_import(
     )
     .into_bytes();
     req.extend_from_slice(&body);
-    let answer = match exchange(socket, &req) {
-        Ok((200, answer)) => answer,
-        // a refusal: its problem goes to stderr, and the exit code follows the problem's kind
-        Ok((status, problem)) => {
-            let _ = writeln!(err, "HTTP {status}");
-            let _ = err.write_all(&problem);
-            let _ = writeln!(err);
-            return problem_exit(&problem);
-        }
-        Err(e) => {
-            let _ = writeln!(err, "nv-stxctl: {}: {e}", socket.display());
-            return EXIT_TRANSPORT;
-        }
+    // a refusal: its problem goes to stdout, and the exit code follows the problem's kind
+    let answer = match expect(socket, &req, 200, out, err) {
+        Ok(answer) => answer,
+        Err(code) => return code,
     };
     let Ok(v) = serde_json::from_slice::<RecoveryBundleImported>(&answer) else {
         let _ = writeln!(err, "nv-stxctl: the import answer does not decode");
@@ -1330,7 +1311,7 @@ fn rebuild_lines(r: &RecoveryJournalRebuildReport) -> Vec<String> {
 }
 
 /// `recovery journal rebuild [--apply]` (S2.18): `POST /v1/recovery/journal/rebuild` with the token file's token. A
-/// non-200 answer prints the problem to stderr and exits with its SEAM-20 code; `not_rebuildable` prints its reason
+/// non-200 answer prints the problem on stdout and exits with its SEAM-20 code; `not_rebuildable` prints its reason
 /// and exits with the SEAM-20 exit of `MGT_LOCAL_PERSIST_FAILED`. The token is never printed.
 fn journal_rebuild(
     apply: bool,
@@ -1361,19 +1342,10 @@ fn journal_rebuild(
     )
     .into_bytes();
     req.extend_from_slice(&body);
-    let answer = match exchange(socket, &req) {
-        Ok((200, answer)) => answer,
-        // a refusal: its problem goes to stderr, and the exit code follows the problem's kind
-        Ok((status, problem)) => {
-            let _ = writeln!(err, "HTTP {status}");
-            let _ = err.write_all(&problem);
-            let _ = writeln!(err);
-            return problem_exit(&problem);
-        }
-        Err(e) => {
-            let _ = writeln!(err, "nv-stxctl: {}: {e}", socket.display());
-            return EXIT_TRANSPORT;
-        }
+    // a refusal: its problem goes to stdout, and the exit code follows the problem's kind
+    let answer = match expect(socket, &req, 200, out, err) {
+        Ok(answer) => answer,
+        Err(code) => return code,
     };
     let Ok(r) = serde_json::from_slice::<RecoveryJournalRebuildReport>(&answer) else {
         let _ = writeln!(err, "nv-stxctl: the journal rebuild answer does not decode");
@@ -2303,8 +2275,8 @@ mod tests {
 
     /// E8: `evidence` parses with the recovery socket default and its options; it sends the token file's token as the
     /// bearer of one bodiless `GET /v1/recovery/evidence` and prints the evidence as a table (one line per section,
-    /// the unavailable ones with their reason) or as JSON, never the token. DENY: a 401 problem is printed to stderr
-    /// only, with the SEAM-20 exit code of its kind and nothing on stdout; a token file others can read is exit 2
+    /// the unavailable ones with their reason) or as JSON, never the token. DENY: a 401 problem is printed on stdout
+    /// verbatim, with the SEAM-20 exit code of its kind and the status line on stderr; a token file others can read is exit 2
     /// before any connection.
     #[test]
     fn recovery_evidence_sends_the_token_file_as_the_bearer_and_prints_the_evidence() {
@@ -2401,7 +2373,7 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&d);
         }
-        // DENY: the problem goes to stderr with its kind's exit code, stdout stays empty
+        // DENY: the problem goes to stdout verbatim with its kind's exit code, the status line to stderr
         let problem = r#"{"type":"urn:nv-stx:problem:unauthenticated","title":"Unauthenticated","status":401,"code":"unauthenticated","detail_code":"AUZ_TOKEN_EXPIRED","detail":"The session expired.","request_id":"rq_01jbx7q8m2a0n5v3k9t4c6h1pz","retry":{"class":"after_change"},"effect":"none"}"#;
         let d = dir("evidence-refused");
         let tf = d.join("rec.token");
@@ -2418,9 +2390,9 @@ mod tests {
         assert_eq!(code, problem_exit(problem.as_bytes()));
         assert_ne!(code, 0);
         assert_ne!(code, EXIT_INTERNAL, "the problem did not decode");
-        assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+        assert_eq!(String::from_utf8(out).unwrap(), format!("{problem}\n"));
         let printed = String::from_utf8(err).unwrap();
-        assert!(printed.contains("AUZ_TOKEN_EXPIRED") && printed.contains("HTTP 401"));
+        assert!(printed.contains("HTTP 401"), "{printed}");
         assert!(!printed.contains(token));
         let _ = std::fs::remove_dir_all(&d);
         // DENY: a loose token file
@@ -2437,7 +2409,7 @@ mod tests {
     /// Slice 3: `resume` parses with the recovery socket default and its options; it sends the token file's token as
     /// the bearer of one `POST /v1/recovery/resume` with an empty body (`content-length: 0`) and prints the answer as a
     /// table (the node, the reconcile, the providers, the readiness and its roles) or as JSON, never the token. DENY: a
-    /// 503 problem is printed to stderr only, with the SEAM-20 exit code of its kind and nothing on stdout; a token file
+    /// 503 problem is printed on stdout verbatim, with the SEAM-20 exit code of its kind and the status on stderr; a token file
     /// others can read is exit 2 before any connection.
     #[test]
     fn recovery_resume_posts_with_the_token_file_as_the_bearer_and_prints_the_answer() {
@@ -2527,7 +2499,7 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&d);
         }
-        // DENY: the problem goes to stderr with its kind's exit code, stdout stays empty
+        // DENY: the problem goes to stdout verbatim with its kind's exit code, the status line to stderr
         let problem = r#"{"type":"urn:nv-stx:problem:resource_exhausted","title":"Resource exhausted","status":503,"code":"resource_exhausted","detail_code":"MGT_LOCAL_PERSIST_FAILED","detail":"The node could not durably record the change or its audit record; nothing was applied.","request_id":"rq_01jbx7q8m2a0n5v3k9t4c6h1pz","retry":{"class":"after_change"},"effect":"none"}"#;
         let d = dir("resume-refused");
         let tf = d.join("rec.token");
@@ -2544,9 +2516,9 @@ mod tests {
         assert_eq!(code, problem_exit(problem.as_bytes()));
         assert_ne!(code, 0);
         assert_ne!(code, EXIT_INTERNAL, "the problem did not decode");
-        assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+        assert_eq!(String::from_utf8(out).unwrap(), format!("{problem}\n"));
         let printed = String::from_utf8(err).unwrap();
-        assert!(printed.contains("MGT_LOCAL_PERSIST_FAILED") && printed.contains("HTTP 503"));
+        assert!(printed.contains("HTTP 503"), "{printed}");
         assert!(!printed.contains(token));
         let _ = std::fs::remove_dir_all(&d);
         // DENY: a loose token file
@@ -2564,8 +2536,8 @@ mod tests {
     /// verb's option, a token in an argument and `--output yaml` are usage errors. It sends the token file's token as
     /// the bearer of one `POST /v1/recovery/bundles` with `{"staged_artifact_digest": …}` and prints the verdicts as a
     /// table or JSON, never the token; an importable bundle exits 0. DENY: a bundle that is not importable prints its
-    /// verdicts and exits with the first failing verdict's code's SEAM-20 exit, never 0; a problem goes to stderr with
-    /// its kind's exit and nothing on stdout; a token file others can read is exit 2 before any connection.
+    /// verdicts and exits with the first failing verdict's code's SEAM-20 exit, never 0; a problem goes to stdout with
+    /// its kind's exit and the status line on stderr; a token file others can read is exit 2 before any connection.
     #[test]
     fn recovery_bundles_import_posts_the_digest_with_the_token_file_and_exits_by_the_verdict() {
         let digest = format!("sha256:{}", "ab".repeat(32));
@@ -2705,15 +2677,15 @@ mod tests {
         assert!(printed.contains("importable false\n"), "{printed}");
         assert!(printed.contains("- not_staged\n"), "{printed}");
         assert!(e.contains("DEP_DEPENDENCY_MISSING"), "{e}");
-        // DENY: a problem (the agent's concealed 404 for an unstaged digest) goes to stderr with its kind's exit code,
-        // stdout stays empty
+        // DENY: a problem (the agent's concealed 404 for an unstaged digest) goes to stdout verbatim with its kind's
+        // exit code, the status line to stderr
         let problem = r#"{"type":"urn:nv-stx:problem:not_found","title":"Not found","status":404,"code":"not_found","detail":"The resource does not exist.","request_id":"rq_01jbx7q8m2a0n5v3k9t4c6h1pz","retry":{"class":"no"},"effect":"none"}"#;
         let (code, _, printed, e) = run(reply(404, problem), Output::Table, "bundles-404");
         assert_eq!(code, problem_exit(problem.as_bytes()));
         assert_ne!(code, 0);
         assert_ne!(code, EXIT_INTERNAL, "the problem did not decode");
-        assert!(printed.is_empty(), "{printed}");
-        assert!(e.contains("HTTP 404") && e.contains("not_found"));
+        assert_eq!(printed, format!("{problem}\n"));
+        assert!(e.contains("HTTP 404"), "{e}");
         assert!(!e.contains(token));
         // DENY: a loose token file
         let d = dir("bundles-loose");
@@ -2732,8 +2704,8 @@ mod tests {
     /// names a restart as the first remedy. It sends the token file's token as the bearer of one `POST
     /// /v1/recovery/journal/rebuild` with exactly `{"apply":false}` or `{"apply":true}` and prints the report as a table
     /// (with the remedy) or JSON, never the token; `rebuilt` and `rebuildable` exit 0. DENY: `not_rebuildable` prints
-    /// the report and exits with the SEAM-20 exit of `MGT_LOCAL_PERSIST_FAILED`, never 0; a problem goes to stderr with
-    /// its kind's exit and nothing on stdout; a token file others can read is exit 2 before any connection.
+    /// the report and exits with the SEAM-20 exit of `MGT_LOCAL_PERSIST_FAILED`, never 0; a problem goes to stdout with
+    /// its kind's exit and the status line on stderr; a token file others can read is exit 2 before any connection.
     #[test]
     fn recovery_journal_rebuild_posts_apply_with_the_token_file_and_exits_by_the_outcome() {
         assert_eq!(
@@ -2887,12 +2859,12 @@ mod tests {
             "{printed}"
         );
         assert!(e.contains("restart nv-stx-agent"), "{e}");
-        // DENY: a problem goes to stderr with its kind's exit code, stdout stays empty
+        // DENY: a problem goes to stdout verbatim with its kind's exit code, the status line to stderr
         let problem = r#"{"type":"urn:nv-stx:problem:not_found","title":"Not found","status":404,"code":"not_found","detail":"The resource does not exist.","request_id":"rq_01jbx7q8m2a0n5v3k9t4c6h1pz","retry":{"class":"no"},"effect":"none"}"#;
         let (code, _, printed, e) = run(true, reply(404, problem), Output::Table, "jrebuild-404");
         assert_eq!(code, problem_exit(problem.as_bytes()));
         assert_ne!(code, 0);
-        assert!(printed.is_empty(), "{printed}");
+        assert_eq!(printed, format!("{problem}\n"));
         assert!(e.contains("HTTP 404") && !e.contains(token));
         // DENY: a loose token file
         let d = dir("jrebuild-loose");
@@ -2912,7 +2884,7 @@ mod tests {
     /// bearer of one `POST /v1/recovery/providers` with the key given (else one from the OS CSPRNG, valid per SEAM-20
     /// §3.17) and the v1 `InstallationCreate` body `plugins install` sends, and prints the 202 as a table (the
     /// installation, its operation and origin, the warning) or as JSON, never the token. DENY: a problem is printed to
-    /// stderr with the key and the replay command, exit by its kind and nothing on stdout; a token file others can read
+    /// stdout, the key and the replay command to stderr, exit by its kind; a token file others can read
     /// is exit 2 before any connection.
     #[test]
     fn recovery_providers_install_posts_the_installation_with_the_token_file_and_a_key() {
@@ -3073,7 +3045,7 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&d);
         }
-        // DENY: the problem goes to stderr with the key and the replay command, stdout stays empty
+        // DENY: the problem goes to stdout verbatim, the status, key and replay command to stderr
         let problem = r#"{"type":"urn:nv-stx:problem:resource_exhausted","title":"Resource exhausted","status":503,"code":"resource_exhausted","detail_code":"MGT_LOCAL_PERSIST_FAILED","detail":"The node could not durably record the change or its audit record; nothing was applied.","request_id":"rq_01jbx7q8m2a0n5v3k9t4c6h1pz","retry":{"class":"after_change"},"effect":"none"}"#;
         let d = dir("providers-refused");
         let tf = d.join("rec.token");
@@ -3094,9 +3066,9 @@ mod tests {
         assert_eq!(code, problem_exit(problem.as_bytes()));
         assert_ne!(code, 0);
         assert_ne!(code, EXIT_INTERNAL, "the problem did not decode");
-        assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+        assert_eq!(String::from_utf8(out).unwrap(), format!("{problem}\n"));
         let printed = String::from_utf8(err).unwrap();
-        assert!(printed.contains("MGT_LOCAL_PERSIST_FAILED") && printed.contains("HTTP 503"));
+        assert!(printed.contains("HTTP 503"), "{printed}");
         assert!(
             printed.contains(&format!(
                 "idempotency key: ik_recovery_cli_000002 (replay: nv-stxctl recovery providers install \
@@ -3125,7 +3097,7 @@ mod tests {
     /// S2.19 slice 12: `control-state create` parses with the recovery socket default, `--token-file` and `--socket`;
     /// another verb's option, `--output` and a token in an argument are usage errors. It sends the token file's token
     /// as the bearer of one `POST /v1/recovery/control-state` with an empty body. DENY: the reserved row's 501
-    /// `ERR_FEATURE_PLANNED` goes to stderr and exits 9, never 0, with nothing on stdout and never the token; a token
+    /// `ERR_FEATURE_PLANNED` goes to stdout and exits 9, never 0, never the token; a token
     /// file others can read is exit 2 before any connection. ALLOW (once served): a 2xx answer is printed and exits 0.
     #[test]
     fn s219_slice12_control_state_create_posts_with_the_token_and_the_reserved_row_exits_9() {
@@ -3187,11 +3159,8 @@ mod tests {
         };
         let (code, out, err, req) = run_one("cs-planned", 501, planned);
         assert_eq!(code, 9, "{err}");
-        assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
-        assert!(
-            err.contains("HTTP 501") && err.contains("ERR_FEATURE_PLANNED"),
-            "{err}"
-        );
+        assert_eq!(String::from_utf8(out).unwrap(), format!("{planned}\n"));
+        assert!(err.contains("HTTP 501"), "{err}");
         assert!(!err.contains(token));
         assert!(
             req.starts_with("POST /v1/recovery/control-state HTTP/1.1\r\n"),

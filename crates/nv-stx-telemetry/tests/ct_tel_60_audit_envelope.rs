@@ -926,6 +926,16 @@ impl Flat {
                     f.b(&format!("{p}credential_id"), &x.credential_id);
                     f.s(&format!("{p}access_key_id"), &x.access_key_id);
                 }
+                Some(Details::AuzS3CredentialRevoked(x)) => {
+                    let p = f.m("details.auz_s3_credential_revoked");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}principal_id"), &x.principal_id);
+                    f.b(&format!("{p}credential_id"), &x.credential_id);
+                    f.s(&format!("{p}access_key_id"), &x.access_key_id);
+                    f.t(&format!("{p}already_revoked"), x.already_revoked);
+                }
                 Some(Details::MgtSystemRoleBindingCreated(x)) => {
                     let p = f.m("details.mgt_system_role_binding_created");
                     if let Some(c) = &x.common {
@@ -987,6 +997,14 @@ impl Flat {
                     f.b(&format!("{p}tenant_id"), &x.tenant_id);
                     f.b(&format!("{p}root_principal_id"), &x.root_principal_id);
                 }
+                Some(Details::MgtTenantNamespaceCreated(x)) => {
+                    let p = f.m("details.mgt_tenant_namespace_created");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}tenant_id"), &x.tenant_id);
+                    f.b(&format!("{p}namespace_id"), &x.namespace_id);
+                }
                 Some(Details::KmsUnsealShareSubmitted(x)) => {
                     let p = f.m("details.kms_unseal_share_submitted");
                     if let Some(c) = &x.common {
@@ -997,6 +1015,15 @@ impl Flat {
                     f.u(&format!("{p}threshold"), u64::from(x.threshold));
                     f.u(&format!("{p}seal_state"), u64::from(x.seal_state));
                     f.b(&format!("{p}member_id"), &x.member_id);
+                }
+                Some(Details::MgtBucketOwnershipTransferred(x)) => {
+                    let p = f.m("details.mgt_bucket_ownership_transferred");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}bucket_id"), &x.bucket_id);
+                    f.b(&format!("{p}from_principal_id"), &x.from_principal_id);
+                    f.b(&format!("{p}to_principal_id"), &x.to_principal_id);
                 }
                 Some(Details::TelAuditReserveTierChanged(x)) => {
                     let p = f.m("details.tel_audit_reserve_tier_changed");
@@ -1166,6 +1193,36 @@ impl Flat {
                     f.b(&format!("{p}schema_digest"), &x.schema_digest);
                     f.b(&format!("{p}allowed_hooks"), &x.allowed_hooks);
                     f.u(&format!("{p}generation"), x.generation);
+                }
+                Some(Details::ExtTenantInstallationEnabled(x)) => {
+                    let p = f.m("details.ext_tenant_installation_enabled");
+                    f.b(&format!("{p}installation_id"), &x.installation_id);
+                    f.b(&format!("{p}tenant_id"), &x.tenant_id);
+                    f.u(
+                        &format!("{p}old_desired_state"),
+                        u64::from(x.old_desired_state),
+                    );
+                    f.u(
+                        &format!("{p}new_desired_state"),
+                        u64::from(x.new_desired_state),
+                    );
+                    f.u(&format!("{p}generation"), x.generation);
+                    f.b(&format!("{p}release_digest"), &x.release_digest);
+                }
+                Some(Details::ExtTenantInstallationDisabled(x)) => {
+                    let p = f.m("details.ext_tenant_installation_disabled");
+                    f.b(&format!("{p}installation_id"), &x.installation_id);
+                    f.b(&format!("{p}tenant_id"), &x.tenant_id);
+                    f.u(
+                        &format!("{p}old_desired_state"),
+                        u64::from(x.old_desired_state),
+                    );
+                    f.u(
+                        &format!("{p}new_desired_state"),
+                        u64::from(x.new_desired_state),
+                    );
+                    f.u(&format!("{p}generation"), x.generation);
+                    f.b(&format!("{p}release_digest"), &x.release_digest);
                 }
                 Some(Details::ExtInstallationInstalled(x)) => {
                     let p = f.m("details.ext_installation_installed");

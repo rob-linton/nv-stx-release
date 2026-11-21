@@ -97,6 +97,15 @@ fn stage_named(d: &Path, releases: &[(ArtifactKind, &[u8], &str)], name: &str) {
 
 /// A claim host over `d` whose installations queue into `d/hq` and read results from `d/hr`, waiting `wait`.
 fn install_host(d: &Path, wait: Duration) -> Arc<ClaimHost> {
+    install_host_probed(d, wait, None)
+}
+
+/// [`install_host`], with `probe` as the helper start check (S4.22; `None`: nothing is asked, as for every test queue).
+fn install_host_probed(
+    d: &Path,
+    wait: Duration,
+    probe: Option<crate::mgmt::package::HelperStartProbe>,
+) -> Arc<ClaimHost> {
     let store = Arc::new(Mutex::new(
         Store::open_settled_with(&d.join("journal"), *node().as_bytes(), BUDGETS).unwrap(),
     ));
@@ -123,6 +132,10 @@ fn install_host(d: &Path, wait: Duration) -> Arc<ClaimHost> {
         state: &[],
         owner: std::os::unix::fs::MetadataExt::uid(&fs::metadata(d).unwrap()),
     });
+    let p = match probe {
+        Some(f) => p.with_helper_start(f),
+        None => p,
+    };
     let h = ClaimHost::open(j, node(), 1_762_400_000_000).unwrap().0;
     Arc::new(h.with_packages(Some(Arc::new(p))))
 }
@@ -137,8 +150,28 @@ struct FakeHelper {
 
 type Answerer = fn(&HelperRequest) -> (Outcome, Option<&'static str>);
 
+/// An [`Answerer`] that also says whether a refusal is transient (the helper's exit-70 refusals: an I/O error, a
+/// journal tail still being written), as the real helper marks it in its result (`HelperResult::transient`).
+type MarkedAnswerer = fn(&HelperRequest) -> (Outcome, Option<&'static str>, bool);
+
 impl FakeHelper {
+    /// Every refusal `answer` gives is settled (not transient), as most of the helper's are.
     fn start(d: &Path, answer: Answerer) -> Self {
+        Self::spawn(d, move |r: &HelperRequest| {
+            let (outcome, code) = answer(r);
+            (outcome, code, false)
+        })
+    }
+
+    /// Refusals carry `answer`'s transient mark.
+    fn start_marked(d: &Path, answer: MarkedAnswerer) -> Self {
+        Self::spawn(d, answer)
+    }
+
+    fn spawn(
+        d: &Path,
+        answer: impl Fn(&HelperRequest) -> (Outcome, Option<&'static str>, bool) + Send + 'static,
+    ) -> Self {
         let (queue, results) = (d.join("hq"), d.join("hr"));
         let stop = Arc::new(AtomicBool::new(false));
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -153,12 +186,13 @@ impl FakeHelper {
                     let req = HelperRequest::parse(&fs::read(e.path()).unwrap()).unwrap();
                     assert_eq!(name, req.file_name());
                     fs::remove_file(e.path()).unwrap();
-                    let (outcome, code) = answer(&req);
+                    let (outcome, code, transient) = answer(&req);
                     let res = HelperResult {
                         request_id: req.request_id,
                         outcome,
                         code: code.map(str::to_owned),
                         detail: "fake helper".to_owned(),
+                        transient,
                     };
                     let tmp = results.join(format!(".{name}"));
                     fs::write(&tmp, res.to_json()).unwrap();
@@ -946,13 +980,15 @@ fn s22_5db1_after_active_a_start_is_queued_with_the_active_records_seq() {
 static STARTS_ANSWERED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Executes everything but the first `UnitControl`, which it refuses as the card's helper did (fsp01, 10 November
-/// 2026: no `/usr/local/lib/systemd/system`).
-fn refuses_the_first_start(req: &HelperRequest) -> (Outcome, Option<&'static str>) {
+/// 2026: no `/usr/local/lib/systemd/system`): an I/O error on the unit directory, which the helper marks transient
+/// (`queue::errno`, exit 70). A settled refusal fails the installation instead
+/// ([`a_settled_start_refusal_fails_the_installation`]).
+fn refuses_the_first_start(req: &HelperRequest) -> (Outcome, Option<&'static str>, bool) {
     match req.action {
         HelperAction::UnitControl { .. } if STARTS_ANSWERED.fetch_add(1, Ordering::SeqCst) == 0 => {
-            (Outcome::Refused, Some("DEP_HELPER_REFUSED"))
+            (Outcome::Refused, Some("DEP_HELPER_REFUSED"), true)
         }
-        _ => (Outcome::Executed, None),
+        _ => (Outcome::Executed, None, false),
     }
 }
 
@@ -989,11 +1025,11 @@ fn s22_5db1_a_refused_start_is_reissued_and_the_second_executes() {
         crate::mgmt::installations::starter(p),
     );
     let (_, admin) = tokens(&h);
-    let helper = FakeHelper::start(&d.0, refuses_the_first_start);
+    let helper = FakeHelper::start_marked(&d.0, refuses_the_first_start);
     let (s, _, r) = create(&h, &admin, KEY, &body(&provider(), "cp-023", "0"));
     assert_eq!(s, 202, "{r}");
     let op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
-    // the refused start does not fail the installation: it is active
+    // the transiently refused start does not fail the installation: it is active
     assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
     assert_eq!(
         helper.verbs_after(4),
@@ -1072,6 +1108,164 @@ fn s22_5db1_a_refused_start_is_reissued_and_the_second_executes() {
     stop.store(true, Ordering::SeqCst);
     let _ = std::os::unix::net::UnixStream::connect(d.0.join("run/providers/cp-023/nvpv.sock"));
     assert!(served.join().unwrap() >= 1);
+    drop(helper);
+}
+
+/// Refuses every `UnitControl` as the card's helper did (fsp01, 21 November 2026): `DEP_HELPER_REFUSED`, settled
+/// (no `transient` mark), "service account nvstx-cp023:nvstx-cp023 is not usable: service_user_missing".
+fn refuses_start_settled(req: &HelperRequest) -> (Outcome, Option<&'static str>) {
+    match req.action {
+        HelperAction::UnitControl { .. } => (Outcome::Refused, Some("DEP_HELPER_REFUSED")),
+        _ => (Outcome::Executed, None),
+    }
+}
+
+/// The `0x8032` records once there are at least `n` (or after 10 s, whatever they are then): the start, and a
+/// failure it settles, follow the create's operation.
+fn installs_after(h: &Arc<ClaimHost>, n: usize) -> Vec<InstallationRecord> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while installs(h).len() < n && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    installs(h)
+}
+
+/// `GET …/{id}` and the list's item for `id`, as JSON.
+fn view_and_item(
+    h: &Arc<ClaimHost>,
+    token: &str,
+    id: &str,
+) -> (serde_json::Value, serde_json::Value) {
+    let (s, _, v) = updates::view(h, token, id);
+    assert_eq!(s, 200, "{v}");
+    let (s, _, l) = ask(h, request("GET", INSTALLATIONS_PATH, Some(token), "", b""));
+    assert_eq!(s, 200, "{l}");
+    let item = json(&l)["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["installation_id"] == id)
+        .cloned()
+        .unwrap_or_else(|| panic!("{l}"));
+    (json(&v), item)
+}
+
+/// DENY (fsp01, 21 November 2026: cp-023's `active, current` installation whose provider could never run). The
+/// helper executes `InstallRelease` and `ActivateGeneration` but settles the provider's `UnitControl Start` as
+/// refused (`DEP_HELPER_REFUSED`, not transient). The installation must not read `active`: one batch journals
+/// `failed{1}` with the helper's code after `active{1}` (same installation, generation and artifact) and its
+/// `ext.installation.failed`; the view and the list read `failed` with that `dep_code`. The provider set does not
+/// re-issue the Start (the failed record decides the instance), and the generation stays 1 (its link is on disk).
+#[test]
+fn a_settled_start_refusal_fails_the_installation() {
+    let d = tmp("install-start-settled");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, refuses_start_settled);
+    let (s, _, r) = create(&h, &admin, KEY, &body(&provider(), "cp-023", "0"));
+    assert_eq!(s, 202, "{r}");
+    let id = json(&r)["installation_id"].as_str().unwrap().to_owned();
+    let op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    // the activation itself succeeded; the start's refusal is the installation's state
+    assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
+    assert_eq!(
+        helper.verbs_after(3),
+        ["install_release", "activate_generation", "unit_control"]
+    );
+    let recs = installs_after(&h, 3);
+    let got: Vec<_> = recs
+        .iter()
+        .map(|r| (r.state, r.generation, r.dep_code.as_deref(), r.artifact))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (InstallationState::Activating, 1, None, provider().0),
+            (InstallationState::Active, 1, None, provider().0),
+            (
+                InstallationState::Failed,
+                1,
+                Some("DEP_HELPER_REFUSED"),
+                provider().0
+            ),
+        ]
+    );
+    assert!(recs.iter().all(|r| r.installation_id.to_text() == id));
+    assert_eq!(
+        install_audits(&h),
+        [
+            (kinds::EXT_INSTALLATION_ACTIVATING, String::new()),
+            (kinds::EXT_INSTALLATION_ACTIVATED, String::new()),
+            (
+                kinds::EXT_INSTALLATION_FAILED,
+                "DEP_HELPER_REFUSED".to_owned()
+            ),
+        ]
+    );
+    let (view, item) = view_and_item(&h, &admin, &id);
+    for v in [&view, &item] {
+        assert_eq!(v["state"], "failed", "{v}");
+        assert_eq!(v["dep_code"], "DEP_HELPER_REFUSED", "{v}");
+    }
+    // nothing more is asked: the failed record ends the start
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(helper.verbs().len(), 3);
+    // the generation stays 1: a create expecting 0 is a conflict
+    let (_, _, r) = create(
+        &h,
+        &admin,
+        "ik_install_create_0002",
+        &body(&provider(), "cp-023", "0"),
+    );
+    assert_eq!(detail(&r), "DEP_GENERATION_CONFLICT", "{r}");
+    drop(helper);
+}
+
+/// ALLOW, the same flow with the helper executing the Start: the installation stays `active{1}` and current, with no
+/// `dep_code` and no failed record or audit after the start.
+#[test]
+fn an_executed_start_leaves_the_installation_active() {
+    let d = tmp("install-start-executed");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let (s, _, r) = create(&h, &admin, KEY, &body(&provider(), "cp-023", "0"));
+    assert_eq!(s, 202, "{r}");
+    let id = json(&r)["installation_id"].as_str().unwrap().to_owned();
+    let op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
+    assert_eq!(
+        helper.verbs_after(3),
+        ["install_release", "activate_generation", "unit_control"]
+    );
+    // as long as the DENY's failure takes to land, and longer
+    std::thread::sleep(Duration::from_millis(300));
+    let got: Vec<_> = installs(&h)
+        .iter()
+        .map(|r| (r.state, r.generation, r.dep_code.clone()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (InstallationState::Activating, 1, None),
+            (InstallationState::Active, 1, None),
+        ]
+    );
+    assert_eq!(
+        install_audits(&h),
+        [
+            (kinds::EXT_INSTALLATION_ACTIVATING, String::new()),
+            (kinds::EXT_INSTALLATION_ACTIVATED, String::new()),
+        ]
+    );
+    let (view, item) = view_and_item(&h, &admin, &id);
+    for v in [&view, &item] {
+        assert_eq!(v["state"], "active", "{v}");
+        assert_eq!(v["current"], true, "{v}");
+        assert_eq!(v.get("dep_code"), None, "{v}");
+    }
     drop(helper);
 }
 
@@ -1455,6 +1649,176 @@ fn no_helper_result_leaves_the_installation_awaiting_reconciliation() {
     assert_eq!(states, [InstallationState::Activating]);
     // the one request it queued was never taken, and helper::submit withdrew it: it can never sit beside the next
     assert_eq!(queued(&d.0), 0);
+}
+
+/// S4.22 (row 43r8c R3): systemd's reason in the double's words, as `helper_start_refused` writes it.
+const START_LIMIT_HIT: &str =
+    "nv-stx-helper.service could not start: ActiveState=failed Result=start-limit-hit";
+
+/// A helper start check that always reports the refused start, counting how often it was asked.
+fn refused_start(
+    asked: &Arc<std::sync::atomic::AtomicUsize>,
+) -> crate::mgmt::package::HelperStartProbe {
+    let a = Arc::clone(asked);
+    Arc::new(move || {
+        a.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Some(START_LIMIT_HIT.to_owned())
+    })
+}
+
+/// S4.22 (row 43r8c R3: systemd refused `nv-stx-helper.service` with `start-limit-hit`, the queue was never drained and
+/// the install went `Unknown` after 300 s). With the helper's start refused and nothing draining the queue, the create
+/// settles at once, well inside its 60 s wait: `failed{1}` `DEP_HELPER_REFUSED`, the operation failed with it, never
+/// `awaiting_reconciliation`; the request, never taken, is withdrawn, and the node takes the next create.
+#[test]
+fn s422_a_refused_helper_start_fails_the_install_at_once_never_unknown() {
+    let d = tmp("install-start-refused");
+    stage(&d.0);
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let h = install_host_probed(&d.0, Duration::from_secs(60), Some(refused_start(&asked)));
+    let (_, admin) = tokens(&h);
+    let began = std::time::Instant::now();
+    let (s, _, r) = create(&h, &admin, KEY, &body(&provider(), "cp-023", "0"));
+    assert_eq!(s, 202, "{r}");
+    let op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    let rec = settled_op(&h, &op);
+    assert_eq!(
+        (rec.state, rec.error_detail_code.as_deref()),
+        (OperationState::Failed, Some("DEP_HELPER_REFUSED"))
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(30),
+        "settled at once, not after the wait: {:?}",
+        began.elapsed()
+    );
+    let recs = installs(&h);
+    assert_eq!(
+        recs.iter()
+            .map(|r| (r.state, r.dep_code.as_deref()))
+            .collect::<Vec<_>>(),
+        [
+            (InstallationState::Activating, None),
+            (InstallationState::Failed, Some("DEP_HELPER_REFUSED"))
+        ]
+    );
+    assert!(asked.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    assert_eq!(queued(&d.0), 0, "the untaken request was withdrawn");
+    // the node is not left in flight: the next create is accepted (and refused the same way)
+    let (s, _, r) = create(
+        &h,
+        &admin,
+        "ik_install_create_0002",
+        &body(&provider(), "cp-023", "0"),
+    );
+    assert_eq!(s, 202, "{r}");
+}
+
+/// An answer that comes after the start check's grace: the helper took the request at once and works on it.
+fn executes_slowly(_: &HelperRequest) -> (Outcome, Option<&'static str>) {
+    std::thread::sleep(nv_stx_config::helper::START_GRACE + Duration::from_millis(500));
+    (Outcome::Executed, None)
+}
+
+/// S4.22 DENY: the start check refuses only a request still untaken. A helper that took the request and answers after
+/// the grace is waited for, even with the check reporting a failed unit: the install settles `active`. PRESERVE: with
+/// no refused start reported, a request nobody takes still ends `awaiting_reconciliation` after the wait (the timeout
+/// path for a helper that started but did not answer).
+#[test]
+fn s422_the_start_check_never_refuses_a_taken_request_and_the_timeout_path_stays() {
+    let d = tmp("install-start-taken");
+    stage(&d.0);
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let h = install_host_probed(&d.0, Duration::from_secs(60), Some(refused_start(&asked)));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes_slowly);
+    let (s, _, r) = create(&h, &admin, KEY, &body(&provider(), "cp-023", "0"));
+    assert_eq!(s, 202, "{r}");
+    let op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    // two answers of 2.5 s each: inside settled_op's 10 s
+    assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
+    assert_eq!(
+        installs(&h).last().unwrap().state,
+        InstallationState::Active
+    );
+    assert_eq!(
+        helper.verbs_after(2)[..2],
+        ["install_release", "activate_generation"]
+    );
+    drop(helper);
+
+    let d = tmp("install-start-unknown");
+    stage(&d.0);
+    let quiet: crate::mgmt::package::HelperStartProbe = Arc::new(|| None);
+    let wait = nv_stx_config::helper::START_GRACE + Duration::from_secs(2);
+    let h = install_host_probed(&d.0, wait, Some(quiet));
+    let (_, admin) = tokens(&h);
+    let (s, _, r) = create(&h, &admin, KEY, &body(&provider(), "cp-023", "0"));
+    assert_eq!(s, 202, "{r}");
+    let op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        settled_op(&h, &op).state,
+        OperationState::AwaitingReconciliation
+    );
+    assert_eq!(
+        installs(&h).iter().map(|r| r.state).collect::<Vec<_>>(),
+        [InstallationState::Activating]
+    );
+    assert_eq!(queued(&d.0), 0);
+}
+
+/// S4.22: `helper_start_refused` reads `systemctl show`'s `ActiveState` and `Result`: a `failed` unit whose `Result`
+/// says systemd never ran the helper (`start-limit-hit`, `resources`) is a refused start naming it; a failed run
+/// (`exit-code`), any other state, or a `systemctl` that cannot run, is not (the wait runs on).
+#[test]
+fn s422_the_helper_start_check_reads_systemctl_show() {
+    use crate::footprint::FootprintSources;
+    struct Show(Option<&'static str>);
+    impl FootprintSources for Show {
+        fn read_file(&self, _: &Path) -> std::io::Result<String> {
+            Err(std::io::Error::other("unused"))
+        }
+        fn systemctl_show(&self, unit: &str, props: &[&str]) -> std::io::Result<String> {
+            assert_eq!(
+                (unit, props),
+                ("nv-stx-helper.service", &["ActiveState", "Result"][..])
+            );
+            self.0
+                .map(str::to_owned)
+                .ok_or_else(|| std::io::Error::other("systemctl show exited non-zero"))
+        }
+        fn dir_apparent_size(&self, _: &Path) -> Result<u64, &'static str> {
+            Err("unused")
+        }
+        fn monotonic_ms(&self) -> Option<u64> {
+            None
+        }
+        fn wall_unix_millis(&self) -> Option<u64> {
+            None
+        }
+        fn path_exists(&self, _: &Path) -> bool {
+            false
+        }
+    }
+    use crate::mgmt::installations::helper_start_refused as check;
+    assert_eq!(
+        check(&Show(Some("ActiveState=failed\nResult=start-limit-hit\n"))).as_deref(),
+        Some(START_LIMIT_HIT)
+    );
+    assert_eq!(
+        check(&Show(Some("ActiveState=failed\nResult=resources\n"))).as_deref(),
+        Some("nv-stx-helper.service could not start: ActiveState=failed Result=resources")
+    );
+    for quiet in [
+        Some("ActiveState=inactive\nResult=success\n"),
+        Some("ActiveState=activating\nResult=success\n"),
+        // the helper ran and exited 78 on a settled refusal: the .path unit starts it again for the next request
+        Some("ActiveState=failed\nResult=exit-code\n"),
+        Some("ActiveState=failed\n"),
+        Some("Result=start-limit-hit\n"),
+        None,
+    ] {
+        assert_eq!(check(&Show(quiet)), None, "{quiet:?}");
+    }
 }
 
 // S2.2 task 5b: the update route, and both routes and the operation read over the console channel

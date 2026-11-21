@@ -1590,6 +1590,8 @@ pub enum NamespaceAdminOp {
     SecurityProfileUpdate,
     /// `metadata.namespace_role_binding.create` or `.revoke` (`0x43`).
     RoleBindingWrite,
+    /// (S4.19 T3) `metadata.bucket_ownership.transfer` (`0x03` and `0x02` owner, the bucket's policy stripes).
+    BucketOwnershipTransfer,
     /// (S4.3 slices (a)+(b); the SEAM-02 owner's condition) `metadata.namespace_key.rewrap`, one key-rewrap step. Its
     /// `KeyRewrapAdmin` metadata scope writes only its actor's Idempotency `0x0B` record (inserted in progress, then
     /// finished by compare-and-set) and outbox partition 0 (`0x70`/`0x71`, the step's T1 audit row); it reads the
@@ -3315,6 +3317,94 @@ impl core::fmt::Debug for TenantCreateGrant {
     }
 }
 
+/// (S3.6 slice 1b, EN-D2-07; nv-stx's SEAM-02 ruling Q1 and the XO's ruling of 19 November 2026) A storage instance's
+/// authority to write, for ONE `metadata.tenant.namespace.create` dispatch that CP-023 forwarded, exactly one new
+/// namespace in [`NamespaceCreateGrant::tenant`]: its NamespaceOwnership `0x02`, its NamespaceNameIndex `0x2E` row, its
+/// fence, security profile and policy stripes, with its AdminIdempotency record and its T2 audit event. The new
+/// [`NamespaceCreateGrant::namespace`] is drawn by the kernel inside the mint (its `tenant-create-mint` funnel), never by
+/// a caller or a request; the tenant is the dispatch's chain (the route's path), never a body field. Like
+/// [`TenantCreateGrant`] it grants nothing about the actor: who may create the namespace is decided inside the write's own
+/// CP-019 transaction on the System rows it locks, and the tenant's TenantRecord is read there too. The fields are
+/// private and the one constructor takes the kernel's [`crate::MintToken`] behind `mint-context`
+/// (`nv_stx_kernel::tenant_create::mint_namespace_create_grant`).
+///
+/// Not constructible outside the kernel:
+/// ```compile_fail
+/// use nv_stx_types::context::NamespaceCreateGrant;
+/// let _ = NamespaceCreateGrant::default();
+/// ```
+/// Not `Clone`:
+/// ```compile_fail
+/// fn needs_clone<T: Clone>() {}
+/// needs_clone::<nv_stx_types::context::NamespaceCreateGrant>();
+/// ```
+/// The paired positive:
+/// ```
+/// fn needs_debug<T: core::fmt::Debug>() {}
+/// needs_debug::<nv_stx_types::context::NamespaceCreateGrant>();
+/// fn by(g: &nv_stx_types::context::NamespaceCreateGrant) -> nv_stx_types::scope::NamespaceScope {
+///     g.scope()
+/// }
+/// ```
+// SEAM-02 INV-DM-32: kernel-minted only (the token is the seal); SEAM-14: never a principal's authority
+pub struct NamespaceCreateGrant {
+    tenant: crate::id::TenantId,
+    namespace: crate::id::NamespaceId,
+    minted_by: ServiceInstanceRef,
+    deadline: nv_stx_errors::Deadline,
+}
+
+impl NamespaceCreateGrant {
+    /// The kernel's constructor; the namespace is the kernel's draw, `deadline` the kernel's, already capped.
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint(
+        _seal: &crate::MintToken,
+        tenant: crate::id::TenantId,
+        namespace: crate::id::NamespaceId,
+        minted_by: ServiceInstanceRef,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Self {
+        Self {
+            tenant,
+            namespace,
+            minted_by,
+            deadline,
+        }
+    }
+
+    /// The tenant the namespace is created in: the dispatch's chain, never a body field.
+    pub fn tenant(&self) -> crate::id::TenantId {
+        self.tenant
+    }
+    /// The new namespace (0x0002), drawn by the kernel: the one namespace whose rows the write may insert.
+    pub fn namespace(&self) -> crate::id::NamespaceId {
+        self.namespace
+    }
+    /// The new namespace's scope, `[tenant, namespace]`.
+    pub fn scope(&self) -> crate::scope::NamespaceScope {
+        crate::scope::NamespaceScope {
+            tenant: self.tenant,
+            namespace: self.namespace,
+        }
+    }
+    /// The storage instance that minted it: the actor of the write (never a principal).
+    pub fn minted_by(&self) -> ServiceInstanceRef {
+        self.minted_by
+    }
+    /// The grant's deadline, no later than the dispatch's own.
+    pub fn deadline(&self) -> nv_stx_errors::Deadline {
+        self.deadline
+    }
+}
+
+impl core::fmt::Debug for NamespaceCreateGrant {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NamespaceCreateGrant")
+            .finish_non_exhaustive()
+    }
+}
+
 /// (S3.6 slice 2, EN-D2-07; SEAM-03 owner nv-stx's rulings Q1 (b), Q3 and Q4 of 20 November 2026; SEAM-14 owner
 /// nv-stx7's rulings Q5 and Q6) A storage instance's authority to create, for ONE `metadata.tenant_user.create`
 /// dispatch that CP-023 forwarded, exactly one principal and its first S3 credential in namespace
@@ -3328,7 +3418,9 @@ impl core::fmt::Debug for TenantCreateGrant {
 /// (`MetadataScope::for_tenant_user_create`, purpose `PrincipalAdmin`). (S3.6 slice 3) It also carries its
 /// [`TenantUserGrantOp`]: the same grant type authorises `metadata.tenant_user.s3_credential.create` (one more S3
 /// credential of an existing user, `MetadataScope::for_tenant_user_s3_credential_create`), and each scope constructor
-/// refuses a grant of the other op.
+/// refuses a grant of the other op. (S3.6 slice 4) A third op, `metadata.tenant_user.s3_credential.revoke`
+/// (`MetadataScope::for_tenant_user_s3_credential_revoke`), is refused by the other two constructors, and its own
+/// refuses theirs.
 ///
 /// It is neither `Clone` nor `Copy`, has no serde, DM-CBE or prost form and no `From`/`Into`. Its `Debug` prints nothing
 /// but its name.
@@ -3377,6 +3469,15 @@ pub enum TenantUserGrantOp {
     AddS3Credential {
         /// The principal the credential is added to.
         user: crate::id::PrincipalId,
+    },
+    /// (S3.6 slice 4; SEAM-03 owner nv-stx's ruling 14a Q1 of 20 November 2026)
+    /// `POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials/{credential_id}/revoke`: the revoke of the ONE S3
+    /// credential `credential` of the EXISTING principal `user` (both the route's path), nothing else of it.
+    RevokeS3Credential {
+        /// The principal the credential belongs to.
+        user: crate::id::PrincipalId,
+        /// The credential revoked.
+        credential: crate::id::CredentialId,
     },
 }
 
@@ -3442,6 +3543,37 @@ impl TenantUserCreateGrant {
             binding_revision: allow.binding_revision,
             commit: target.commit,
             op: TenantUserGrantOp::AddS3Credential { user },
+            minted_by,
+            deadline,
+        }
+    }
+
+    /// (S3.6 slice 4) The kernel's constructor of a revoke-credential grant: as [`TenantUserCreateGrant::mint`], for the
+    /// revoke of the S3 credential `credential` of the existing principal `user` (both the route's path; CP-019 checks
+    /// the credential is that user's in the grant's namespace, in the write's transaction). Its op is
+    /// [`TenantUserGrantOp::RevokeS3Credential`].
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint_s3_credential_revoke(
+        _seal: &crate::MintToken,
+        allow: SystemWriteAllow,
+        target: TenantUserTarget,
+        user: crate::id::PrincipalId,
+        credential: crate::id::CredentialId,
+        minted_by: ServiceInstanceRef,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Self {
+        // SEAM-14 INV-AUZ-30: the decision's values from the allow alone, as `mint`; the op names the path's user and
+        // credential
+        Self {
+            tenant: target.tenant,
+            namespace: target.namespace,
+            actor: allow.principal,
+            actor_state_generation: allow.principal_state_generation,
+            binding: allow.binding,
+            binding_revision: allow.binding_revision,
+            commit: target.commit,
+            op: TenantUserGrantOp::RevokeS3Credential { user, credential },
             minted_by,
             deadline,
         }

@@ -494,6 +494,23 @@ impl OwnDecision {
     pub(crate) fn served(&self) -> bool {
         self.served
     }
+
+    /// S4.18 F1 (nv-stx3's SEAM-19 ruling, 21 November 2026; R10a): whether this decision puts storage in development
+    /// for a `development_loopback` backup destination at `now_ms` (the identity's clock): the agent served it (never a
+    /// provisioned file), its mode (key 20) is development, its `development_epoch` (key 38) is above 0 and it has not
+    /// expired (`now_ms` below its `not_after`; a 0 reading is no time and refuses). Read through
+    /// `scc_metadata::backup_policy::BackupDevelopment` on every call, never cached.
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
+    pub(crate) fn backup_development(&self, now_ms: u64) -> bool {
+        // SEAM-19 INV-DEP-14: development comes from the agent's signed decision at a live epoch, never a local file,
+        // configuration key or request field
+        self.served
+            && self.decision_mode == nv_stx_identity::decision::DecisionMode::Development
+            && self.development_epoch > 0
+            // SEAM-13 INV-ID-09: valid only while now < not_after; a refused refresh never extends it
+            && now_ms != 0
+            && now_ms < self.not_after_ms
+    }
 }
 
 /// The current [`OwnDecision`] and its `not_after_ms`: a reader takes one snapshot, and the per-Dispatch check reads
@@ -1324,8 +1341,8 @@ impl Identity {
     }
 
     /// WP-D3-17 L2: the current own decision ([`HeldDecision`]), shared with every session (read by the product start
-    /// tests).
-    #[cfg_attr(any(not(test), feature = "bed-file-identity"), allow(dead_code))]
+    /// tests and, S4.18 F1, by storage's backup development switch).
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     pub(crate) fn held(&self) -> &Arc<HeldDecision> {
         &self.held
     }
@@ -1504,6 +1521,12 @@ impl Identity {
     #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     pub(crate) fn meta_anchors(&self) -> &MetaAnchors {
         &self.meta_anchors
+    }
+
+    /// The clock every validity check of this identity reads (S4.18 F1: the backup development switch's expiry check).
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
+    pub(crate) fn clock(&self) -> Clock {
+        self.clock
     }
 
     /// Storage's own node, from its verified admission decision (the pool rows it may open name this node).
@@ -3752,12 +3775,13 @@ fn handshake<S: Wire>(
                 instance_id: ctx.instance_id.to_vec(),
                 generation: ctx.instance_generation,
             }),
-            // SEAM-11 OD-TOP-04: no cluster topology counter yet; generation 1 in the bed, as the lb sends
+            // SEAM-11 OD-TOP-04: no cluster topology counter yet. SEAM-08 INV-RPC-24: the worker's one topology
+            // generation (`exec::topology_generation`), the one its placement snapshot holds and its Dispatch pins match
             topology: Some(proto::Topology {
                 site: t.site.clone(),
                 rack: t.rack.clone(),
                 server: t.server.clone(),
-                topology_generation: 1,
+                topology_generation: crate::exec::topology_generation().get(),
             }),
             admission_result: own.bytes.clone(),
             admission_ref: Some(ident.admission_ref(&own)),

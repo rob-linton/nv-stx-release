@@ -13,6 +13,7 @@
 use super::*;
 use nv_stx_auth::authz_evaluate::{
     Answer, EvaluateRequest, MAX_BODY, Unavailable, decode_request, decode_result, encode_request,
+    encode_result,
 };
 use nv_stx_auth::catalogue::{ROLE_NAMESPACE_ADMIN, ROLE_NAMESPACE_KEY_ADMIN};
 use nv_stx_metadata::authority::{NamespaceRoleBindingKey, PolicyStripeKey, StripeScope};
@@ -544,6 +545,176 @@ fn s421_od_md_36_no_stand_in_loaded_is_concealed_even_with_rows_stored() {
         Answer::Concealed
     );
     assert_eq!(d.counts(), (0, 0, 0), "nothing read without the catalog");
+}
+
+/// The NamespaceOwnership row S3.6 slice 1b's create writes: namespace `ns` owned by `owner`, stored at `(tenant, ns)`'s
+/// key (a row naming another tenant than its key's is a forged fixture no writer stores).
+fn owned(d: &Deps, tenant: [u8; 16], ns: [u8; 16], owner: [u8; 16]) {
+    use nv_stx_metadata::authority::NamespaceOwnershipKey;
+    use nv_stx_metadata::records::namespace_create::{
+        NAMESPACE_OWNERSHIP_ACTIVE, NamespaceOwnership,
+    };
+    d.put_in(
+        &d.authz_scope(tenant, ns),
+        &NamespaceOwnershipKey {
+            scope: scope_of(tenant, ns),
+        },
+        &NamespaceOwnership {
+            namespace_id: ns.to_vec(),
+            tenant_id: owner.to_vec(),
+            created_unix_ms: 1_800_000_000_000,
+            state: NAMESPACE_OWNERSHIP_ACTIVE,
+        },
+    );
+}
+
+/// S3.6 slice 1b (nv-stx5's read-side condition; tenancy, so DENY and ALLOW): a namespace the catalog's stand-in does
+/// not know is decided once its NamespaceOwnership row names the asked tenant. ALLOW: with the row, the subject's
+/// `namespace.admin` binding allows. DENY (concealed, byte for byte an unknown namespace): no row; another tenant's
+/// scope on the same namespace ID; a row at the asked pair whose value names another tenant.
+#[test]
+fn s36b_a_namespace_known_by_its_ownership_row_is_decided_and_never_for_another_tenant() {
+    let (l, d) = (launch(), Deps::new());
+    d.owner_rows.store(true, Ordering::SeqCst);
+    d.subject(Some(TENANT), PRINCIPAL_ACTIVE, GEN);
+    d.put_in(
+        &d.authz_scope(TENANT, NS_A),
+        &PolicyStripeKey {
+            scope: StripeScope::Namespace,
+            stripe: 0,
+        },
+        &PolicyStripe {
+            policy_generation: POLICY,
+        },
+    );
+    d.bind(TENANT, NS_A, 0x11, ROLE_NAMESPACE_ADMIN, Vec::new());
+    let mut s = opened(&l, &d);
+    let rid = [0x7A; 16];
+    let r = rq(rid, TENANT, NS_A, GEN);
+    // DENY: no ownership row (nor stand-in): concealed
+    let none = evaluate_as(&mut s, &host(), &r);
+    assert_eq!(answered(&none, &r), Answer::Concealed);
+    // ALLOW: the row names TENANT
+    owned(&d, TENANT, NS_A, TENANT);
+    let r2 = rq(fresh(), TENANT, NS_A, GEN);
+    assert_eq!(
+        answered(&evaluate_as(&mut s, &host(), &r2), &r2),
+        Answer::Allow {
+            policy_generation: POLICY
+        }
+    );
+    let pid = PrincipalId::from_bytes(PID).unwrap();
+    assert!(evaluate::namespace_owned_by_row(
+        &d,
+        &scope_of(TENANT, NS_A),
+        pid
+    ));
+    // DENY: TENANT_2's scope on the same namespace ID reads its own pair's key, which holds nothing
+    assert!(!evaluate::namespace_owned_by_row(
+        &d,
+        &scope_of(TENANT_2, NS_A),
+        pid
+    ));
+    let r3 = rq(rid, TENANT_2, NS_A, GEN);
+    let other = evaluate_as(&mut opened(&launch(), &d), &host(), &r3);
+    assert_eq!(answered(&other, &r3), Answer::Concealed);
+    // DENY: a row at TENANT_2's pair whose value names TENANT is never TENANT_2's (the stored tenant decides)
+    owned(&d, TENANT_2, NS_B, TENANT);
+    assert!(!evaluate::namespace_owned_by_row(
+        &d,
+        &scope_of(TENANT_2, NS_B),
+        pid
+    ));
+    // the no-row answer is byte for byte the unknown-namespace answer of a store without the switch
+    let (l2, d2) = (launch(), Deps::new());
+    d2.subject(Some(TENANT), PRINCIPAL_ACTIVE, GEN);
+    let unknown = evaluate_as(&mut opened(&l2, &d2), &host(), &r);
+    assert_eq!(none.body, unknown.body);
+}
+
+/// S3.6 slice 1b, nv-stx5's M1 (the SEAM-03 owner's review condition on #3279; SEAM-14 INV-AUZ-15/16): no existence
+/// oracle across tenants. A principal of [`TENANT`] asks about [`TENANT_2`]'s EXISTING namespace B, created as the
+/// slice 1b create leaves it (its NamespaceOwnership `0x02` row naming [`TENANT_2`] and its stripe 0, no catalog
+/// stand-in). For the same request it receives the byte-identical dispatch response (status, body, ETag revision and
+/// audit ref, and their wire encoding) it receives where B was never created. A never-created namespace ID asked of
+/// the same store is the same concealed answer: each body is storage's canonical concealed encoding of its own
+/// request, so the two differ only in the echoed namespace ID (the echo repeats the request field for field).
+/// PRESERVE: B exists, so [`TENANT_2`]'s own `namespace.admin` principal is allowed on it.
+#[test]
+fn s36b_m1_another_tenants_existing_namespace_is_byte_identical_to_an_absent_one() {
+    const NS_NEVER: [u8; 16] = [0x3C; 16];
+    let rid = [0x7B; 16];
+    let pid = PrincipalId::from_bytes(PID).unwrap();
+    // TENANT_2's namespace B as the create leaves it: its ownership row and stripe 0, read only through the row switch
+    let created = |d: &Deps| {
+        d.put_in(
+            &d.authz_scope(TENANT_2, NS_B),
+            &PolicyStripeKey {
+                scope: StripeScope::Namespace,
+                stripe: 0,
+            },
+            &PolicyStripe {
+                policy_generation: POLICY,
+            },
+        );
+        owned(d, TENANT_2, NS_B, TENANT_2);
+    };
+    let store = |home: [u8; 16], with_b: bool| {
+        let d = Deps::new();
+        d.owner_rows.store(true, Ordering::SeqCst);
+        d.subject(Some(home), PRINCIPAL_ACTIVE, GEN);
+        if with_b {
+            created(&d);
+        }
+        d
+    };
+    let ask = |d: &Deps, ns: [u8; 16]| {
+        let r = rq(rid, TENANT_2, ns, GEN);
+        let resp = evaluate_as(&mut opened(&launch(), d), &host(), &r);
+        assert_eq!(answered(&resp, &r), Answer::Concealed);
+        resp
+    };
+    // TENANT's principal; B exists (its row names TENANT_2: past the namespace gate), NS_NEVER was never created
+    let exists = store(TENANT, true);
+    assert!(evaluate::namespace_owned_by_row(
+        &exists,
+        &scope_of(TENANT_2, NS_B),
+        pid
+    ));
+    assert!(!evaluate::namespace_owned_by_row(
+        &exists,
+        &scope_of(TENANT_2, NS_NEVER),
+        pid
+    ));
+    let existing = ask(&exists, NS_B);
+    // DENY (no oracle): the same request where B was never created at all
+    let absent = ask(&store(TENANT, false), NS_B);
+    assert_eq!(existing, absent);
+    assert_eq!(existing.encode_to_vec(), absent.encode_to_vec());
+    // DENY (no oracle): a never-created namespace ID in the same store is the same concealed answer, field for field
+    let never = ask(&exists, NS_NEVER);
+    assert_eq!(
+        (never.status, never.etag_revision, &never.audit_ref),
+        (existing.status, existing.etag_revision, &existing.audit_ref)
+    );
+    assert_eq!(
+        existing.body,
+        encode_result(&rq(rid, TENANT_2, NS_B, GEN), Answer::Concealed)
+    );
+    assert_eq!(
+        never.body,
+        encode_result(&rq(rid, TENANT_2, NS_NEVER, GEN), Answer::Concealed)
+    );
+    // PRESERVE: B exists for its own tenant: TENANT_2's principal holding namespace.admin on it is allowed
+    let own = store(TENANT_2, true);
+    own.bind(TENANT_2, NS_B, 0x31, ROLE_NAMESPACE_ADMIN, Vec::new());
+    let r = rq(fresh(), TENANT_2, NS_B, GEN);
+    assert_eq!(
+        answered(&evaluate_as(&mut opened(&launch(), &own), &host(), &r), &r),
+        Answer::Allow {
+            policy_generation: POLICY
+        }
+    );
 }
 
 /// nv-stx5's condition 3: the echoed generation is NsPolicy stripe 0's value at each evaluate's own read, never kept

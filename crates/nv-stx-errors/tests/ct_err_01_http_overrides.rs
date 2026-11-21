@@ -89,7 +89,7 @@ fn ct_err_01_registered_overrides_equal_the_seam20_table() {
 
 /// ADM is a partial domain: ordinals 6 and 8 (the two approved `http = 429` codes), and since SEAM-21 slice 1 (bucket
 /// limits) 14, 15 and 19, since slice 2 (quota enforcement) 1 and 12, and since WP-D3-19 (tenant and namespace
-/// limits) 3, are registered until SEAM-21's own fragment
+/// limits) 3, and since S4.19 PR-B (bucket ownership transfer) 5, are registered until SEAM-21's own fragment
 /// adds the rest. Each registered code's ordinal is
 /// its row position in the SEAM-21 §6.1 table, read from the seam document (not from the fragment), so no ordinal can
 /// take another row's place.
@@ -104,6 +104,7 @@ fn ct_err_01_adm_registers_its_codes_at_their_table_positions() {
         vec![
             (1, "ADM_QUOTA_EXCEEDED"),
             (3, "ADM_PARENT_LIMIT"),
+            (5, "ADM_TRANSFER_TARGET_CAPACITY"),
             (6, "ADM_RATE_LIMITED"),
             (8, "ADM_PREAUTH_BUDGET"),
             (12, "ADM_RESERVATION_FENCED"),
@@ -142,6 +143,19 @@ fn adm_quota_exceeded_renders_403_quota_exceeded() {
     let f = lookup_name("ADM_RESERVATION_FENCED").unwrap();
     assert_eq!(f.kind(), ErrorKind::Fenced);
     assert_eq!(f.retry_allowed(), &[nv_stx_errors::RetryClass::No]);
+}
+
+/// S4.19 PR-B: a transfer target without room is SEAM-21 §6.1 row 5's management column, `409 insufficient_capacity`
+/// (the kind's status, no per-code override), retried only after a change (`after_change`), refused before any work.
+#[test]
+fn adm_transfer_target_capacity_is_409_insufficient_capacity() {
+    let e = lookup_name("ADM_TRANSFER_TARGET_CAPACITY").unwrap();
+    assert_eq!(e.kind(), ErrorKind::InsufficientCapacity);
+    assert_eq!(e.kind().public_code(), "insufficient_capacity");
+    #[cfg(feature = "serde")]
+    assert_eq!(nv_stx_errors::map::problem::http_status_for(e), 409);
+    assert_eq!(e.retry_allowed(), &[nv_stx_errors::RetryClass::AfterChange]);
+    assert_eq!(e.effect(), nv_stx_errors::Effect::None);
 }
 
 /// The RPC `ErrorStatus` carries code and kind, never a status, and the CLI exit is the kind's: the override reaches

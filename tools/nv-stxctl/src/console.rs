@@ -61,10 +61,10 @@
 //! - `console dev sessions create|list|show|readiness|capabilities|state|dumps list|dumps capture|processes|profiles start|
 //!   start|stop|reset|reseed` (WP-D1-04, S2.11, [`dev_sessions`]): the PDK console's `/dev/v1/sessions`.
 //! - `console groups …` (WP-D3-29 task 5): the console's device groups ([`groups`]).
-//! - `console administrators create <login> --role <role> --password-file <path>` and
+//! - `console administrators create <login> --role <role> --password-file <path>|--password-ssm <name>` and
 //!   `console administrators set-role <principal_id> <role>` (WP-D1-14, S2.14): the console's administrators
-//!   ([`admins`]). The password comes only from a 0600 file the caller owns, read like the token file; it is never on
-//!   argv and never printed. A role is `console.admin` or `console.read-only`, checked before any connection; a lost
+//!   ([`admins`]). The password comes only from a 0600 file the caller owns, read like the token file, or (S2.19 slice
+//!   C19) from the profile's `ssm_helper` over a pipe; it is never on argv and never printed. A role is `console.admin` or `console.read-only`, checked before any connection; a lost
 //!   answer to either write is 12.
 //! - `console grants create --fingerprint nvfp1:… [--fingerprint …] [--actions <a,b,…>] --ttl <seconds> --out <path>`
 //!   and `console grants revoke <eg_id> [--reason <text>]` (per SEAM-23 §3.4.5; [`grant_writes`]): mint an unattended
@@ -84,7 +84,8 @@
 //!   ([`profiles`]); `console profile list` reads them all.
 //! - S2.19 plan slice 14 (the console routes the D6 (b) hand list lacked): `console me show` (`GET /v1/me`) and
 //!   `console me login-credentials set --current-password-file <path> --new-password-file <path>`
-//!   (`POST /v1/me/login-credentials`; both passwords only from 0600 files, held in zeroizing buffers, [`me`]);
+//!   (`POST /v1/me/login-credentials`; both passwords only from 0600 files, or (S2.19 slice C19) their
+//!   `--current-password-ssm` / `--new-password-ssm` twins, held in zeroizing buffers, [`me`]);
 //!   `console audit lookup <rq_…>` (`GET /v1/system/audit?request_id=…`) and `console metrics`
 //!   (`GET /v1/system/metrics`, the exposition byte for byte) ([`system`]); `console authorizations show <dz_…>`
 //!   (`GET /v1/system/device-authorizations/{dz}`, one authorization by ID, `console:devices.approve`: an unknown one
@@ -99,8 +100,10 @@
 //!   authority and a node verb only at node authority; `--ca-file` (a node's `MK`) is refused here. With no profile,
 //!   `--authority console --endpoint … --pin …` works on flags alone; without a pin there is no console connection.
 //! - Tokens follow S7-R3: `--token-file`, else the profile's `<name>.token` in the state directory, read by
-//!   [`load_bearer`] (a regular 0600 file the caller owns, never a link). An explicit `--endpoint` or `--pin` retargets,
-//!   so the profile's token is not sent unless `--token-file` names one. A token is never on argv and never printed.
+//!   [`crate::remote::load_bearer`] (a regular 0600 file the caller owns, never a link). An explicit `--endpoint` or
+//!   `--pin` retargets, so the profile's token is not sent unless `--token-file` names one. A token is never on argv and
+//!   never printed. `--token-ssm <name>` (S2.19 slice 2, [`crate::secrets`]) reads the token through the profile's
+//!   `ssm_helper` instead, on the operator host only; it is refused with `--token-file` and at `login` and `logout`.
 //! - `login --username <name> --password-file <path>|--password-ssm <name>|--password-prompt` and `logout` (WP-D1-14
 //!   task 2; S2.19 slice 2 the sources): the node verbs' rules, run by
 //!   [`crate::remote::login`] over this console's pinned connection ([`ConsoleWire`]): `POST /v1/auth/sessions` writes
@@ -112,8 +115,11 @@
 //!   `/dev/v1/sessions/{ds}/os-actions` records.
 //! - `console dev artifacts record|list|show <ds> …` (WP-D1-04, [`dev_artifacts`]): the PDK console's
 //!   `/dev/v1/sessions/{ds}/artifacts` records.
-//! - `console dev bundles create|list|show|export <ds> …` (WP-D1-04, S2.13; [`dev_bundles`]): the PDK console's
+//! - `console dev bundles create|list|show|export|restore <ds> …` (WP-D1-04, S2.13, S2.19 slice 7; [`dev_bundles`]): the PDK console's
 //!   `/dev/v1/sessions/{ds}/bundles` reproduction-bundle records.
+//! - `console dev checkpoints create|list|show|restore|export <ds> …`, `console dev explain request|job <ds> <id>` and
+//!   `console dev traces|logs|events query <ds>` (S2.19 plan slice 7, [`dev_planned`]): the PDK console's planned
+//!   `/dev/v1` rows, which it answers `unsupported_feature` (exit 9) until a slice serves them.
 //! - `console dev core-bootstraps record|list|show <ds> …` (WP-D1-04, [`dev_core_bootstraps`]): the PDK console's
 //!   `/dev/v1/sessions/{ds}/core-bootstraps` records of `nv-stx-plugin core bootstrap`.
 //! - `console dev deployments create|list|show <ds> …` (S2.6, [`dev_deployments`]): the PDK console's
@@ -141,8 +147,8 @@ use nv_stx_types::id::{DeviceAuthorizationId, DeviceGroupId, EnrollmentGrantId, 
 use crate::remote::login::{self, Wire};
 use crate::remote::upload::{Link, run_over};
 use crate::remote::{
-    EXIT_INTERNAL, EXIT_USAGE, Failure, Output, OwnerCheck, exchange_over, load_bearer, output,
-    parse_endpoint, problem_exit, transport_exit,
+    EXIT_INTERNAL, EXIT_USAGE, Failure, Output, OwnerCheck, exchange_over, output, parse_endpoint,
+    problem_exit, transport_exit,
 };
 
 /// The console registry (SEAM-23 §3.13).
@@ -253,6 +259,8 @@ pub(crate) enum ConsoleCommand {
     DevArtifacts(dev_artifacts::DevArtifactsCommand),
     /// `console dev bundles …` (WP-D1-04; [`dev_bundles`]).
     DevBundles(dev_bundles::DevBundlesCommand),
+    /// `console dev checkpoints|explain|traces|logs|events …`, the planned rows (S2.19 plan slice 7; [`dev_planned`]).
+    DevPlanned(dev_planned::DevPlannedCommand),
     /// `console dev core-bootstraps …` (WP-D1-04; [`dev_core_bootstraps`]).
     DevCoreBootstraps(dev_core_bootstraps::DevCoreBootstrapsCommand),
     /// `console dev deployments …` (S2.6; [`dev_deployments`]).
@@ -418,6 +426,9 @@ pub(crate) struct ConsoleRemote {
     pub(crate) anchor: [u8; 32],
     /// The console session's access token, in a 0600 file.
     pub(crate) token_file: Option<PathBuf>,
+    /// `--token-ssm <name>` (S2.19 slice 2): the session's access token through the profile's `ssm_helper`, instead of
+    /// a token file (`token_file` is then `None`).
+    pub(crate) token_ssm: Option<crate::secrets::SsmRef>,
     /// The command.
     pub(crate) command: ConsoleCommand,
     /// `--output`.
@@ -435,7 +446,7 @@ pub(crate) struct ConsoleFallback {
     pub(crate) token_file: Option<PathBuf>,
     /// The profile's `output`.
     pub(crate) output: Option<Output>,
-    /// The profile's `ssm_helper` (S2.19 slice 2): `login --password-ssm` is refused without it.
+    /// The profile's `ssm_helper` (S2.19 slice 2): `login --password-ssm` and `--token-ssm` are refused without it.
     pub(crate) ssm_helper: Option<PathBuf>,
 }
 
@@ -472,6 +483,8 @@ pub(crate) fn parse_argv_with(
     fb: &ConsoleFallback,
 ) -> Result<ConsoleRemote, String> {
     let (mut endpoint, mut pin, mut token_file, mut output_flag) = (None, None, None, None);
+    // S2.19 slice 2: the session token's SSM source, instead of `--token-file`
+    let mut token_ssm = None;
     // slice 2: the authorization verbs' own options
     let (mut code_flag, mut actions_flag, mut reason) = (None, None, None);
     // `authorizations approve`'s request nonce digest (SEAM-23 §3.4.3; nv-stx3's ruling, 21 November 2026)
@@ -497,6 +510,8 @@ pub(crate) fn parse_argv_with(
     let (mut password_ssm, mut password_prompt) = (None, false);
     // S2.19 plan slice 14: `me login-credentials set`'s two password files (the passwords themselves never on argv)
     let (mut current_password_file, mut new_password_file) = (None, None);
+    // S2.19 slice C19: their `-ssm` twins, each the operator host's SSM helper (the parameter name, never a value)
+    let (mut current_password_ssm, mut new_password_ssm) = (None, None);
     // `--fingerprint` repeats for `grants create`; `--ttl` and `--out` are its own
     let (mut fingerprints, mut ttl, mut out_file) = (Vec::new(), None, None);
     // WP-D1-02: `console deploy`'s own options
@@ -568,6 +583,8 @@ pub(crate) fn parse_argv_with(
             "--password-ssm" => &mut password_ssm,
             "--current-password-file" => &mut current_password_file,
             "--new-password-file" => &mut new_password_file,
+            "--current-password-ssm" => &mut current_password_ssm,
+            "--new-password-ssm" => &mut new_password_ssm,
             // SEAM-17 INV-MGT-37: no flag carries a secret, and a refused option never echoes its value
             "--password" => return Err(login::PASSWORD_ARGUMENT.to_owned()),
             "--current-password" | "--new-password" => {
@@ -585,6 +602,7 @@ pub(crate) fn parse_argv_with(
             "--endpoint" => &mut endpoint,
             "--pin" => &mut pin,
             "--token-file" => &mut token_file,
+            "--token-ssm" => &mut token_ssm,
             "--output" => &mut output_flag,
             "--user-code" => &mut code_flag,
             "--request-nonce-sha256" => &mut nonce_flag,
@@ -734,6 +752,14 @@ pub(crate) fn parse_argv_with(
         ["console", "dev", "bundles", rest @ ..] => {
             ConsoleCommand::DevBundles(dev_bundles::parse(rest, &dev_flags)?)
         }
+        ["console", "dev", rest @ ..]
+            if matches!(
+                rest.first(),
+                Some(&("checkpoints" | "explain" | "traces" | "logs" | "events"))
+            ) =>
+        {
+            ConsoleCommand::DevPlanned(dev_planned::parse(rest)?)
+        }
         ["console", "dev", "core-bootstraps", rest @ ..] => {
             ConsoleCommand::DevCoreBootstraps(dev_core_bootstraps::parse(rest, &dev_flags)?)
         }
@@ -785,6 +811,8 @@ pub(crate) fn parse_argv_with(
             rest,
             role_flag.take(),
             password_file.take(),
+            password_ssm.take(),
+            fb.ssm_helper.as_deref(),
         )?),
         ["console", "sources", rest @ ..] => {
             ConsoleCommand::Sources(sources::parse(rest, if_match.take(), file_flag.take())?)
@@ -813,8 +841,13 @@ pub(crate) fn parse_argv_with(
         }
         ["console", "me", rest @ ..] => ConsoleCommand::Me(me::parse(
             rest,
-            current_password_file.take(),
-            new_password_file.take(),
+            me::Sources {
+                current_file: current_password_file.take(),
+                current_ssm: current_password_ssm.take(),
+                new_file: new_password_file.take(),
+                new_ssm: new_password_ssm.take(),
+            },
+            fb.ssm_helper.as_deref(),
         )?),
         ["console", "audit", "lookup", rq] => {
             ConsoleCommand::System(system::SystemCommand::AuditLookup(system::request_id(rq)?))
@@ -927,12 +960,15 @@ pub(crate) fn parse_argv_with(
                  `console jobs list|show <dj_…>|devices <dj_…>`, `console profile deploy --device <nd_…> \
                  --install <sha256:…>[=<instance>] [--install …] [--idempotency-key <key>]`, `console profile show \
                  <dj_…>`, `console profile list`, `console authorizations show <dz_…>`, `console me show`, `console \
-                 me login-credentials set --current-password-file <path> --new-password-file <path>`, `console audit \
+                 me login-credentials set --current-password-file <path>|--current-password-ssm <parameter> \
+                 --new-password-file <path>|--new-password-ssm <parameter>`, `console audit \
                  lookup <rq_…>`, `console metrics`, `console packages uploads delete <pu_…>`, \
                  `console trust show|set --file <policy.json> --if-match <generation> [--timestamp \
                  <envelope.dsse.json>]`, `console dev sessions \
                  create|list|show|readiness|capabilities|state|dumps list|dumps capture|processes|profiles start|start|stop|reset|reseed`, `console dev os-actions report|list`, `console dev artifacts \
-                 record|list|show`, `console dev bundles create|list|show`, `console dev core-bootstraps \
+                 record|list|show`, `console dev bundles create|list|show|export|restore`, `console dev checkpoints \
+                 create|list|show|restore|export`, `console dev explain request|job`, `console dev \
+                 traces|logs|events query`, `console dev core-bootstraps \
                  record|list|show`, `console dev deployments create|list|show`, `console dev builds \
                  request|list|show|cancel`, `console dev runs \
                  submit|list|show|cancel`, `console dev faults create|list|show|remove`, `login --username \
@@ -999,14 +1035,24 @@ pub(crate) fn parse_argv_with(
     if username.is_some() && !matches!(command, ConsoleCommand::Login { .. }) {
         return Err("--username belongs to `login` only".to_owned());
     }
-    // S2.19 slice 2: `login` took both; one left was given to another verb
+    // S2.19 slice 2: `login` took both (S2.19 slice C19: `administrators create` takes --password-ssm too); one left
+    // was given to another verb
     if password_ssm.is_some() || password_prompt {
-        return Err("--password-ssm and --password-prompt belong to `login` only".to_owned());
-    }
-    // `me login-credentials set` took both; one left was given to another verb
-    if current_password_file.is_some() || new_password_file.is_some() {
         return Err(
-            "--current-password-file and --new-password-file belong to `console me login-credentials set` only"
+            "--password-ssm belongs to `login` and `console administrators create` only, --password-prompt to \
+             `login` only"
+                .to_owned(),
+        );
+    }
+    // `me login-credentials set` took all four; one left was given to another verb
+    if current_password_file.is_some()
+        || new_password_file.is_some()
+        || current_password_ssm.is_some()
+        || new_password_ssm.is_some()
+    {
+        return Err(
+            "--current-password-file and --new-password-file (and their -ssm twins) belong to `console me \
+             login-credentials set` only"
                 .to_owned(),
         );
     }
@@ -1085,6 +1131,29 @@ pub(crate) fn parse_argv_with(
                 .to_owned(),
         );
     }
+    // S2.19 slice 2: the session token from a 0600 file or the operator host's SSM helper, exactly one; `login` writes
+    // the token file and `logout` removes it, so neither takes the SSM source
+    let token_ssm = match crate::secrets::source(
+        "--token-file",
+        token_file,
+        "--token-ssm",
+        token_ssm,
+        fb.ssm_helper.as_deref(),
+    )? {
+        Some(crate::secrets::SecretSource::Ssm(r)) => {
+            if matches!(
+                command,
+                ConsoleCommand::Login { .. } | ConsoleCommand::Logout
+            ) {
+                return Err(
+                    "--token-ssm does not apply to `login` or `logout`: they write and remove the token file"
+                        .to_owned(),
+                );
+            }
+            Some(r)
+        }
+        _ => None,
+    };
     let endpoint = endpoint
         .or(fb.endpoint.as_deref())
         .ok_or("--endpoint is required")?;
@@ -1105,9 +1174,15 @@ pub(crate) fn parse_argv_with(
         host,
         port,
         anchor,
-        token_file: token_file
-            .map(PathBuf::from)
-            .or_else(|| fb.token_file.clone()),
+        // S7-R2: an explicit --token-ssm overrides the profile's token file as --token-file does
+        token_file: if token_ssm.is_some() {
+            None
+        } else {
+            token_file
+                .map(PathBuf::from)
+                .or_else(|| fb.token_file.clone())
+        },
+        token_ssm,
         command,
         output,
     })
@@ -1339,12 +1414,8 @@ pub(crate) fn run(
         ConsoleCommand::Logout => return login::run_logout(&ConsoleWire(c), owned, out, err),
         _ => {}
     }
-    let token = match c
-        .token_file
-        .as_deref()
-        .map(|p| load_bearer(p, owned))
-        .transpose()
-    {
+    // S2.19 slice 2: `--token-ssm`'s token, else the token file's
+    let token = match crate::remote::bearer(c.token_ssm.as_ref(), c.token_file.as_deref(), owned) {
         Ok(t) => t,
         Err((code, e)) => {
             let _ = writeln!(err, "nv-stxctl: {e}");
@@ -1471,6 +1542,9 @@ pub(crate) fn run(
         }
         ConsoleCommand::DevBundles(d) => {
             return dev_bundles::run(c, d, &host, token.as_deref(), out, err);
+        }
+        ConsoleCommand::DevPlanned(d) => {
+            return dev_planned::run(c, d, &host, token.as_deref(), out, err);
         }
         ConsoleCommand::DevCoreBootstraps(d) => {
             return dev_core_bootstraps::run(c, d, &host, token.as_deref(), out, err);
@@ -1615,6 +1689,7 @@ mod dev_core_bootstraps;
 mod dev_deployments;
 mod dev_faults;
 mod dev_os_actions;
+mod dev_planned;
 mod dev_runs;
 mod dev_sessions;
 mod devices_desired;
@@ -1637,7 +1712,7 @@ pub(crate) use devices_set::SWITCHES as VALUELESS_SWITCHES;
 /// The console sub-commands' usage texts (`<prefix> serves `<verb> …`, …`), which `crate::commands`'s tests hold to
 /// the command table (S2.19 slice 1a).
 #[cfg(test)]
-pub(crate) const SUB_USAGES: [&str; 18] = [
+pub(crate) const SUB_USAGES: [&str; 19] = [
     admins::USAGE,
     me::USAGE,
     system::USAGE,
@@ -1648,6 +1723,7 @@ pub(crate) const SUB_USAGES: [&str; 18] = [
     dev_deployments::USAGE,
     dev_faults::USAGE,
     dev_os_actions::USAGE,
+    dev_planned::USAGE,
     dev_runs::USAGE,
     dev_sessions::USAGE,
     devices_desired::USAGE,
@@ -1659,4 +1735,4 @@ pub(crate) const SUB_USAGES: [&str; 18] = [
 ];
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -815,6 +815,26 @@ pub fn enqueue(queue: &std::path::Path, req: &HelperRequest) -> std::io::Result<
 /// anything else.
 #[must_use]
 pub fn read_result(bytes: &[u8]) -> Option<(Outcome, Option<String>, String)> {
+    read_answer(bytes).map(|a| (a.outcome, a.code, a.detail))
+}
+
+/// A result file as read back ([`read_answer`], [`submit_answer`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Answer {
+    /// What happened.
+    pub outcome: Outcome,
+    /// The `DEP_*` code of a refusal.
+    pub code: Option<String>,
+    /// The helper's detail.
+    pub detail: String,
+    /// A refusal the helper marked transient ([`HelperResult::transient`]); false for an executed request and for a
+    /// result without the key (fail closed: a refusal is settled unless the helper said otherwise).
+    pub transient: bool,
+}
+
+/// [`read_result`] with the refusal's `transient` mark: `None` for anything that is not a result.
+#[must_use]
+pub fn read_answer(bytes: &[u8]) -> Option<Answer> {
     let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     let outcome = match v.get("outcome")?.as_str()? {
         "executed" => Outcome::Executed,
@@ -823,7 +843,14 @@ pub fn read_result(bytes: &[u8]) -> Option<(Outcome, Option<String>, String)> {
     };
     let code = v.get("code").and_then(|c| c.as_str()).map(str::to_owned);
     let detail = v.get("detail")?.as_str()?.to_owned();
-    Some((outcome, code, detail))
+    let transient = outcome == Outcome::Refused
+        && v.get("transient").and_then(serde_json::Value::as_bool) == Some(true);
+    Some(Answer {
+        outcome,
+        code,
+        detail,
+        transient,
+    })
 }
 
 /// How often [`submit`] looks for its result file.
@@ -856,15 +883,72 @@ pub fn submit(
     req: &HelperRequest,
     wait: std::time::Duration,
 ) -> std::io::Result<Option<(Outcome, Option<String>, String)>> {
+    submit_answer(queue, results, req, wait).map(|a| a.map(|a| (a.outcome, a.code, a.detail)))
+}
+
+/// [`submit`], answering the whole [`Answer`] (a refusal's `transient` mark included).
+///
+/// # Errors
+/// As [`submit`].
+pub fn submit_answer(
+    queue: &std::path::Path,
+    results: &std::path::Path,
+    req: &HelperRequest,
+    wait: std::time::Duration,
+) -> std::io::Result<Option<Answer>> {
+    Ok(
+        match submit_watched(queue, results, req, wait, &mut || None)? {
+            Waited::Answered(a) => Some(a),
+            Waited::NoResult | Waited::StartRefused(_) => None,
+        },
+    )
+}
+
+/// How a [`submit_watched`] wait ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Waited {
+    /// The helper's result.
+    Answered(Answer),
+    /// No result in time: the outcome is unknown.
+    NoResult,
+    /// The helper's unit could not start (the reason, e.g. systemd's `start-limit-hit`), and the request, never taken,
+    /// was withdrawn: provably never with the helper.
+    StartRefused(String),
+}
+
+/// How long a request sits untaken before [`submit_watched`] asks whether the helper's unit could start: path
+/// activation starts the unit within milliseconds of the queue write, so a request still queued after this is waiting
+/// on a start that did not happen.
+pub const START_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+/// How often [`submit_watched`] asks again after [`START_GRACE`].
+const START_CHECK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// [`submit_answer`], and while the request sits untaken in the queue past [`START_GRACE`], about once per second
+/// `start_refused` is asked whether the helper's unit could not start (row 43r8c R3: systemd refused the start with
+/// `start-limit-hit`, the queue was never drained and the agent waited the whole `wait`). On `Some(reason)` the request
+/// is withdrawn; once its unlink succeeds the helper never had it, and the wait ends [`Waited::StartRefused`] at once.
+/// A request the helper took meanwhile (the unlink finds nothing) is waited for as before.
+///
+/// # Errors
+/// As [`submit`].
+pub fn submit_watched(
+    queue: &std::path::Path,
+    results: &std::path::Path,
+    req: &HelperRequest,
+    wait: std::time::Duration,
+    start_refused: &mut dyn FnMut() -> Option<String>,
+) -> std::io::Result<Waited> {
     let lock = std::fs::File::open(queue)?;
     lock.lock()?;
     enqueue(queue, req)?;
     let path = results.join(req.file_name());
+    let queued = queue.join(req.file_name());
     let start = std::time::Instant::now();
+    let mut next_check = START_GRACE;
     loop {
         match std::fs::read(&path) {
             Ok(bytes) => {
-                return read_result(&bytes).map(Some).ok_or_else(|| {
+                return read_answer(&bytes).map(Waited::Answered).ok_or_else(|| {
                     std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         "the helper's result file is not a result",
@@ -874,9 +958,19 @@ pub fn submit(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        if start.elapsed() >= wait {
-            let _ = std::fs::remove_file(queue.join(req.file_name()));
-            return Ok(None);
+        let elapsed = start.elapsed();
+        if elapsed >= wait {
+            let _ = std::fs::remove_file(&queued);
+            return Ok(Waited::NoResult);
+        }
+        // only a request still untaken is waiting on a start; the helper unlinks a request before acting on it
+        if elapsed >= next_check && queued.symlink_metadata().is_ok() {
+            next_check = elapsed.saturating_add(START_CHECK);
+            if let Some(reason) = start_refused()
+                && std::fs::remove_file(&queued).is_ok()
+            {
+                return Ok(Waited::StartRefused(reason));
+            }
         }
         // the flock is held until `lock` closes, at a return above
         std::thread::sleep(RESULT_POLL);
@@ -903,7 +997,7 @@ impl Outcome {
     }
 }
 
-/// The result file `results/<request_id>.json`: `{"request_id", "outcome", "code"?, "detail"}`.
+/// The result file `results/<request_id>.json`: `{"request_id", "outcome", "code"?, "detail", "transient"?}`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HelperResult {
     /// The request it answers.
@@ -914,6 +1008,10 @@ pub struct HelperResult {
     pub code: Option<String>,
     /// A detail naming the cause, never a value the request supplied beyond its ID.
     pub detail: String,
+    /// A refusal the helper exited 70 for (a transient cause: an I/O error, a journal tail still being written), which
+    /// the same request may pass later; written as `"transient": true`, and absent otherwise. A refusal without it is
+    /// settled (exit 78): the card's state must change first (fsp01 21 November 2026, `service_user_missing`).
+    pub transient: bool,
 }
 
 impl HelperResult {
@@ -936,6 +1034,9 @@ impl HelperResult {
             "detail".into(),
             serde_json::Value::String(self.detail.clone()),
         );
+        if self.transient && self.outcome == Outcome::Refused {
+            m.insert("transient".into(), serde_json::Value::Bool(true));
+        }
         serde_json::Value::Object(m).to_string().into_bytes()
     }
 }
@@ -1067,6 +1168,7 @@ mod tests {
                         outcome: Outcome::Executed,
                         code: None,
                         detail: req.request_id.to_string(),
+                        transient: false,
                     };
                     let tmp = r.join(format!(".{name}"));
                     std::fs::write(&tmp, res.to_json()).unwrap();
@@ -1139,6 +1241,7 @@ mod tests {
             outcome: Outcome::Refused,
             code: Some("DEP_HELPER_REFUSED".into()),
             detail: "why".into(),
+            transient: false,
         };
         assert_eq!(
             read_result(&res.to_json()),
@@ -1149,6 +1252,21 @@ mod tests {
             ))
         );
         assert_eq!(read_result(br#"{"outcome":"maybe","detail":""}"#), None);
+        // the transient mark reads back; a settled refusal and a result without the key read as settled
+        assert!(!read_answer(&res.to_json()).unwrap().transient);
+        let again = HelperResult {
+            transient: true,
+            ..res
+        };
+        assert!(read_answer(&again.to_json()).unwrap().transient);
+        assert_eq!(
+            read_result(&again.to_json()),
+            Some((
+                Outcome::Refused,
+                Some("DEP_HELPER_REFUSED".into()),
+                "why".into()
+            ))
+        );
     }
 
     /// S1.7 PR-2: the agent's `install_release` and `activate_generation` requests are the bytes `parse` reads back to
@@ -1634,6 +1752,7 @@ mod tests {
             outcome: Outcome::Executed,
             code: None,
             detail: "started".into(),
+            transient: false,
         };
         let v: serde_json::Value = serde_json::from_slice(&ok.to_json()).unwrap();
         assert_eq!(
@@ -1648,6 +1767,14 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&no.to_json()).unwrap();
         assert_eq!(v["code"], "DEP_HELPER_REFUSED");
         assert_eq!(v["outcome"], "refused");
+        // a settled refusal carries no `transient` key; a transient one carries `true`
+        assert_eq!(v.get("transient"), None);
+        let soft = HelperResult {
+            transient: true,
+            ..no
+        };
+        let v: serde_json::Value = serde_json::from_slice(&soft.to_json()).unwrap();
+        assert_eq!(v["transient"], true);
     }
 
     fn dev_dump() -> serde_json::Value {

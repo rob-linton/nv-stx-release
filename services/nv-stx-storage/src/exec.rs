@@ -53,7 +53,7 @@ use nv_stx_rpc::proto;
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_rpc::status::RpcStatus;
 use nv_stx_types::context::{BoundGeneration, ContextClaim, ObjectTarget, RequestContext};
-use nv_stx_types::generation::{ExecutionGeneration, FencingCounter};
+use nv_stx_types::generation::{ExecutionGeneration, FencingCounter, TopologyGeneration};
 use nv_stx_types::handle::ByteRange;
 use nv_stx_types::id::{
     BucketId, CommitId, InternalGenerationId, NamespaceId, ScopedCapabilityId, TenantId, UploadId,
@@ -532,6 +532,8 @@ pub(crate) enum AdmitCheck {
     Route,
     /// c.
     Epoch,
+    /// t: the pinned topology generation is not this worker's current one (SEAM-08 INV-RPC-24, CT-RPC-40).
+    Topology,
     /// c2: with gates bound, the pinned binding generation is not the one they run under (WP-D2-03 task 6).
     Binding,
     /// b0.
@@ -627,6 +629,25 @@ fn stale(check: AdmitCheck) -> Refused {
         dm::DM_STALE_GENERATION,
         false,
     )
+}
+
+/// This worker's current SEAM-11 topology generation: the one source its HELLO's `topology.topology_generation`
+/// (`acceptor`), its placement snapshot (`serve::placement`) and the Dispatch topology pin check ([`topology_pin`])
+/// all read, so they cannot drift apart.
+// SEAM-08 INV-RPC-24: no topology record source exists yet (SEAM-11 OD-TOP-04), so the generation is the first one and
+// nothing refreshes it; a TOP record source replaces this body, and every reader follows it
+pub(crate) fn topology_generation() -> TopologyGeneration {
+    TopologyGeneration::FIRST
+}
+
+/// Check t: the Dispatch's pinned topology generation is this worker's current one ([`topology_generation`]); any
+/// other value, above or below, is refused `STALE_GENERATION` (`DM_STALE_GENERATION`) before anything runs.
+fn topology_pin(pins: &px::PinnedGenerations) -> Result<(), Refused> {
+    // SEAM-08 INV-RPC-24: a stale topology generation is rejected for new work and for writes (CT-RPC-40)
+    if pins.topology != topology_generation().get() {
+        return Err(stale(AdmitCheck::Topology));
+    }
+    Ok(())
 }
 
 fn capability_invalid(check: AdmitCheck) -> Refused {
@@ -1376,6 +1397,8 @@ pub(crate) fn admit(
     {
         return Err(stale(AdmitCheck::Epoch));
     }
+    // t: SEAM-08 INV-RPC-24, the pinned topology generation is current
+    topology_pin(pins)?;
     // c2, WP-D2-03 task 6 (SEAM-16 INV-EXT-22, SEAM-08 INV-RPC-03): with gates bound, a pin below the generation
     // storage's gates run under is stale and refused here, before any gate runs or any byte is staged, so nothing is
     // committed. (S3.3 task 6, XO MAJOR on #2912 review M1) The lb now pins the bucket's own head-row generation, which

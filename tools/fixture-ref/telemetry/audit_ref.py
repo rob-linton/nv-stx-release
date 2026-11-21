@@ -830,11 +830,22 @@ def validate_member(name, m):
         need(id16(m.get("principal_id", b"")), "details.principal_id")
         need(id16(m.get("role_id", b"")), "details.role_id")
         need(not (m.get("first_grant", False) and m.get("not_after_ns", 0) != 0), "details.not_after_ns")
+    elif name == "mgt_bucket_ownership_transferred":
+        # S4.19 T3: IDs only, the bucket and the owners before and after; never a name, key or policy
+        common_ok(m.get("common"))
+        need(id16(m.get("bucket_id", b"")), "details.bucket_id")
+        need(id16(m.get("from_principal_id", b"")), "details.from_principal_id")
+        need(id16(m.get("to_principal_id", b"")), "details.to_principal_id")
     elif name == "mgt_tenant_created":
         # S3.6 slice 1a: the new tenant and its root by their 16-byte IDs; never a name
         common_ok(m.get("common"))
         need(id16(m.get("tenant_id", b"")), "details.tenant_id")
         need(id16(m.get("root_principal_id", b"")), "details.root_principal_id")
+    elif name == "mgt_tenant_namespace_created":
+        # S3.6 slice 1b: the tenant and the new namespace by their 16-byte IDs; never a name
+        common_ok(m.get("common"))
+        need(id16(m.get("tenant_id", b"")), "details.tenant_id")
+        need(id16(m.get("namespace_id", b"")), "details.namespace_id")
     elif name == "auz_principal_created":
         # S3.6 slice 2: the new principal and its credential by their 16-byte IDs and the access key ID (`NX` + 18
         # base32); never the secret, its hash or the sealed blob
@@ -847,6 +858,15 @@ def validate_member(name, m):
     elif name == "auz_s3_credential_created":
         # S3.6 slice 3: the user and its added credential by their 16-byte IDs and the access key ID (`NX` + 18
         # base32); never the secret, its hash or the sealed blob
+        common_ok(m.get("common"))
+        need(id16(m.get("principal_id", b"")), "details.principal_id")
+        need(id16(m.get("credential_id", b"")), "details.credential_id")
+        akid = m.get("access_key_id", "")
+        need(len(akid) == 20 and akid.startswith("NX")
+             and all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567" for c in akid[2:]), "details.access_key_id")
+    elif name == "auz_s3_credential_revoked":
+        # S3.6 slice 4: the user and its revoked credential by their 16-byte IDs and the access key ID (`NX` + 18
+        # base32); `already_revoked` a plain flag (nv-stx7's amended Q1); never the secret, its hash or the sealed blob
         common_ok(m.get("common"))
         need(id16(m.get("principal_id", b"")), "details.principal_id")
         need(id16(m.get("credential_id", b"")), "details.credential_id")
@@ -1084,6 +1104,17 @@ def validate_member(name, m):
              "details.last_outcome_code")
         b, bg = m.get("binding_id", b""), m.get("binding_generation", 0)
         need(bg == 0 if b == b"" else (id16(b) and bg >= 1), "details.binding_id")
+    elif name in ("ext_tenant_installation_enabled", "ext_tenant_installation_disabled"):
+        # S2.7 task 3 lend (nv-stx3's SEAM-18 answer of 19 November 2026): the installation and its tenant (16 B, not
+        # all-zero), the desired state before (1 Enabled or 2 Disabled) and after (the kind's own: 1 or 2), the
+        # record's generation after (>= 1) and the pinned release (32 B, not all-zero)
+        need(id16(m.get("installation_id", b"")), "details.installation_id")
+        need(id16(m.get("tenant_id", b"")), "details.tenant_id")
+        need(m.get("old_desired_state", 0) in (1, 2), "details.old_desired_state")
+        want = 1 if name == "ext_tenant_installation_enabled" else 2
+        need(m.get("new_desired_state", 0) == want, "details.new_desired_state")
+        need(m.get("generation", 0) >= 1, "details.generation")
+        need(digest32(m.get("release_digest", b"")), "details.release_digest")
     elif name in ("ext_installation_activating", "ext_installation_activated", "ext_installation_failed",
                   "ext_installation_installed"):
         need(re.fullmatch(r"[a-z][a-z0-9-]{0,63}", m.get("instance", "")) is not None, "details.instance")
@@ -1391,6 +1422,10 @@ K_BINDING_DISABLED, BUCKET_PLUGIN_BINDINGS_DISABLE = 0x0008000F, 109
 # S2.7 task 3 slice 4 (ruling R27): a bucket owner's plugin binding config PATCH (action 117, the XO's allocation of
 # 16 November 2026), T1 namespace stream
 K_BINDING_CONFIG_UPDATED, BUCKET_PLUGIN_BINDINGS_CONFIG_UPDATE = 0x00080012, 117
+# S2.7 task 3 lend (nv-stx3's SEAM-18 rows 137/138, 19 November 2026): a tenant root's installation enable and disable,
+# T2 administrative stream
+K_TENANT_INSTALLATION_ENABLED, TENANT_PLUGIN_INSTALLATIONS_ENABLE = 0x00080017, 137
+K_TENANT_INSTALLATION_DISABLED, TENANT_PLUGIN_INSTALLATIONS_DISABLE = 0x00080018, 138
 # S1.6 part 3: POST /v1/system/config/apply's J1 record, action 97 = system.config.apply; no details message
 K_CONFIG_APPLIED, SYSTEM_CONFIG_APPLY = 0x00070014, 97
 # S4.18 B4: POST /v1/namespaces/{namespace_id}/backup-policies' two T1 records in the create's transaction (SEAM-24
@@ -1420,6 +1455,9 @@ K_KMS_UNSEAL_SHARE_SUBMITTED, SYSTEM_KMS_UNSEAL_SHARES_CREATE = 0x00040002, 116
 K_TENANT_LIMITS_UPDATED, TENANT_LIMITS_UPDATE = 0x00070018, 100
 # S4.2-C: POST /v1/system/role-bindings's T2 record, action 119 (SEAM-17 MGT audit_code); the built-in system.super-admin
 K_SYSTEM_ROLE_BINDING_CREATED, SYSTEM_ROLE_BINDINGS_CREATE = 0x00070019, 119
+# S4.19 T3 (nv-stx3 as SEAM-18 owner, 18 November 2026): a bucket's owner moved within one namespace; MGT audit_code 120
+K_BUCKET_OWNERSHIP_TRANSFERRED, BUCKET_OWNERSHIP_TRANSFER = 0x0007001A, 120
+NEW_OWNER = bytes.fromhex("7072000000000000000000000000001a")  # the transfer's target principal
 # S4.19 T1 slice 5: a system-role caller's tenant reads, J1 node stream, actions 127 tenants.get and 128 tenants.list
 K_AUZ_SYSTEM_READ_ALLOWED, K_AUZ_SYSTEM_READ_DENIED = 0x00010005, 0x00010006
 TENANTS_GET, TENANTS_LIST = 127, 128
@@ -1444,6 +1482,9 @@ BUDGET_GRANT = bytes.fromhex("71670000000000000000000000000020")  # a SEAM-02 Gr
 K_INGRESS_GROUP_UPDATED, SYSTEM_INGRESS_GROUPS_UPDATE = 0x0007001D, 136
 # S3.6 slice 1a: POST /v1/tenants's T2 record, action 141 (SEAM-17 MGT audit_code; SEAM-18 ledger row 141)
 K_TENANT_CREATED, TENANTS_CREATE = 0x00070020, 141
+# S3.6 slice 1b: POST /v1/tenants/{tenant_id}/namespaces's T2 record, action 142 (SEAM-17 MGT audit_code; SEAM-18
+# ledger row 142)
+K_TENANT_NAMESPACE_CREATED, TENANTS_NAMESPACES_CREATE = 0x00070021, 142
 INGRESS_GROUP = bytes.fromhex("69670000000000000000000000000026")
 # S4.3: POST /v1/namespaces/{namespace_id}/keys/{key_id}/rewrap's T1 record, action 139 (SEAM-17 MGT audit_code)
 K_NS_KEY_REWRAP_STEP, NAMESPACE_KEYS_REWRAP = 0x0007001E, 139
@@ -1458,6 +1499,9 @@ NEW_CREDENTIAL = bytes.fromhex("736b0000000000000000000000000027")
 # audit_code)
 K_AUZ_S3_CREDENTIAL_CREATED, TENANTS_USERS_S3_CREDENTIALS_CREATE = 0x00010008, 147
 ADDED_CREDENTIAL = bytes.fromhex("736b0000000000000000000000000028")
+# S3.6 slice 4: POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials/{credential_id}/revoke's T1 record, action
+# 148 (SEAM-17 MGT audit_code)
+K_AUZ_S3_CREDENTIAL_REVOKED, TENANTS_USERS_S3_CREDENTIALS_REVOKE = 0x00010009, 148
 ORIGIN_RECOVERY_ROLE = 1 << 1  # SEAM-18 §3.5 origin_flags bit 1
 # S0.7 WP-M0-07 task 7: node-local accounts a node.admin creates and disables; actions 39 = system.accounts.create,
 # 40 = system.accounts.disable (SEAM-17 MGT audit_code); only these two roles are grantable (SEAM-14 §3.19)
@@ -2376,6 +2420,25 @@ def goldens():
         "installation_id": INSTALLATION, "release_digest": ARTIFACT, "schema_digest": bytes(32),
         "allowed_hooks": bytes([1, 8]), "generation": 1}}
     g["kind-ext-tenant-installation-created"] = ev
+    # S2.7 task 3 lend: CP-019 disables that installation (Enabled -> Disabled at generation 2) for POST
+    # /v1/tenants/{tenant_id}/plugin-installations/{installation_id}/disable, then enables it again (Disabled -> Enabled
+    # at generation 3) for .../enable; each its T2 record (partition 0), actor the tenant root, target the installation
+    for gname, n, kind, action, member, (old, new, generation) in (
+            ("kind-ext-tenant-installation-disabled", 90, K_TENANT_INSTALLATION_DISABLED,
+             TENANT_PLUGIN_INSTALLATIONS_DISABLE, "ext_tenant_installation_disabled", (1, 2, 2)),
+            ("kind-ext-tenant-installation-enabled", 89, K_TENANT_INSTALLATION_ENABLED,
+             TENANT_PLUGIN_INSTALLATIONS_ENABLE, "ext_tenant_installation_enabled", (2, 1, 3))):
+        ev = base(n, kind)
+        ev.update(stream={"scope": dict(tenant_scope), "stream_kind": 2, "partition": b"\x00\x00"},
+                  source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+                  actor={"principal": {"principal_id": PRINCIPAL}},
+                  target={"scope": dict(tenant_scope), "resource_kind": "tenant_installation",
+                          "resource_id": INSTALLATION},
+                  action=action, request_id=REQ)
+        ev["details"] = {member: {
+            "installation_id": INSTALLATION, "tenant_id": TENANT, "old_desired_state": old,
+            "new_desired_state": new, "generation": generation, "release_digest": ARTIFACT}}
+        g[gname] = ev
     # S1.6 part 3: a node.admin session applies the node's desired configuration document (generation 1), in the
     # 0x8081 batch; the node's desired_config as the target, no resource ID, no details message
     ev = base(83, K_CONFIG_APPLIED)
@@ -2529,6 +2592,19 @@ def goldens():
             "common": common("system.role_bindings.create", origin=2), "principal_id": REQ2,
             "role_id": ROLE_SUPER_ADMIN, "first_grant": first, "not_after_ns": not_after}}
         g[name] = ev
+    # S4.19 T3: CP-019 moves a bucket's owner from the dispatch's principal to another member, its T1 record the
+    # transfer transaction's own audit.required event in outbox partition 0; actor the dispatch's principal, target the
+    # bucket; details IDs only
+    ev = base(86, K_BUCKET_OWNERSHIP_TRANSFERRED)
+    ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": dict(profile_ns), "resource_kind": "bucket", "resource_id": BUCKET},
+              action=BUCKET_OWNERSHIP_TRANSFER, request_id=REQ, trace_id=REQ)
+    ev["details"] = {"mgt_bucket_ownership_transferred": {
+        "common": common("namespaces.buckets.ownership.transfer", origin=2), "bucket_id": BUCKET,
+        "from_principal_id": PRINCIPAL, "to_principal_id": NEW_OWNER}}
+    g["kind-mgt-bucket-ownership-transferred"] = ev
     # S4.19 T1 slice 5: a system-role caller's tenant get and list on agent.mgmt.cluster, recorded by the agent on its
     # J1 node stream before the answer: the caller (with its session) as the actor, action the route's MGT audit_code
     # (127 tenants.get, 128 tenants.list); allowed with the granting binding and the get's tenant or the list's count,
@@ -2637,6 +2713,20 @@ def goldens():
     ev["details"] = {"mgt_namespace_key_rewrap_step": {
         "namespace_id": NAMESPACE, "key_id": REWRAP_KEY, "to_version": 2}}
     g["kind-mgt-namespace-key-rewrap-step"] = ev
+    # S3.6 slice 1b: CP-019 creates a namespace in a tenant for a super administrator's POST
+    # /v1/tenants/{tenant_id}/namespaces, its T2 record appended in the create's transaction (the system's stream,
+    # partition 0); actor the creator, target the new namespace (its namespace scope), action 142, the actor key digest
+    # in field 15; the details name the tenant and the namespace by ID, never the namespace's name
+    ev = base(90, K_TENANT_NAMESPACE_CREATED)
+    ev.update(stream={"scope": dict(SYSTEM_SCOPE), "stream_kind": 2, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": {"kind": 4, "tenant_id": TENANT, "namespace_id": NAMESPACE},
+                      "resource_kind": "namespace", "resource_id": NAMESPACE},
+              action=TENANTS_NAMESPACES_CREATE, request_id=REQ, idempotency_digest=IDEM)
+    ev["details"] = {"mgt_tenant_namespace_created": {
+        "common": common("tenants.namespaces.create", origin=2), "tenant_id": TENANT, "namespace_id": NAMESPACE}}
+    g["kind-mgt-tenant-namespace-created"] = ev
     # S5.8 slice 9: the frontend host's agent applied ingress revision 2 of its bound group (prior applied revision 1),
     # then refused a later rendering; actor the system `agent` (no principal), target the group, J1, RuntimeObserved,
     # no details, no request ID
@@ -2680,6 +2770,25 @@ def goldens():
         "common": common("tenants.users.s3_credentials.create", origin=2), "principal_id": REQ2,
         "credential_id": ADDED_CREDENTIAL, "access_key_id": "NXQRSTUVWXYZ234567AB"}}
     g["kind-auz-s3-credential-created"] = ev
+    # S3.6 slice 4: CP-019 revokes one S3 credential of a tenant user for a super administrator's POST
+    # /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials/{credential_id}/revoke, its T1 record the revoke
+    # transaction's own audit.required event in the credential's namespace (outbox partition 0); actor the dispatch's
+    # principal, target the namespace, action 148. Then the same route under a new key on the credential already
+    # Revoked: no credential write, this one event with already_revoked (nv-stx7's amended Q1)
+    for n, name, already in ((91, "kind-auz-s3-credential-revoked", False),
+                             (92, "kind-auz-s3-credential-revoked-already", True)):
+        ev = base(n, K_AUZ_S3_CREDENTIAL_REVOKED)
+        ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+                  source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+                  actor={"principal": {"principal_id": PRINCIPAL}},
+                  target={"scope": dict(profile_ns), "resource_kind": "namespace", "resource_id": NAMESPACE},
+                  action=TENANTS_USERS_S3_CREDENTIALS_REVOKE, request_id=REQ, trace_id=REQ)
+        member = {"common": common("tenants.users.s3_credentials.revoke", origin=2), "principal_id": REQ2,
+                  "credential_id": ADDED_CREDENTIAL, "access_key_id": "NXQRSTUVWXYZ234567AB"}
+        if already:
+            member["already_revoked"] = True
+        ev["details"] = {"auz_s3_credential_revoked": member}
+        g[name] = ev
     # S2.13 PR-3: the card relays a storage failpoint arm and its disarm (each recorded before the SCC send: the
     # session and seq, the point, the selector with its key prefix by LENGTH only, an arm's lifetime and bound, the
     # nvcc/1 request), then a disable's disarm-all that removed 2 arms (only the count; the node as the target)
@@ -3184,6 +3293,12 @@ def refusals(g):
            "Invalid(details.role_id)", lambda e: e["details"][srb].update(role_id=b""))
     mutate("refuse-system-role-binding-first-grant-expiry", "kind-mgt-system-role-binding-created-first",
            "Invalid(details.not_after_ns)", lambda e: e["details"][srb].update(not_after_ns=1))
+    # S4.19 T3: an ownership record whose bucket is not a 16-byte ID, or that names no new owner
+    bot = "mgt_bucket_ownership_transferred"
+    mutate("refuse-bucket-ownership-bucket-short", "kind-mgt-bucket-ownership-transferred",
+           "Invalid(details.bucket_id)", lambda e: e["details"][bot].update(bucket_id=b"\x01" * 15))
+    mutate("refuse-bucket-ownership-to-missing", "kind-mgt-bucket-ownership-transferred",
+           "Invalid(details.to_principal_id)", lambda e: e["details"][bot].update(to_principal_id=b""))
     # S4.19 T1 slice 5: a system read record naming no binding, a get with a count or no tenant, a list with a tenant,
     # no count or a count past the cap, a denial with no reason or an unknown one
     sra, srd = "auz_system_read_allowed", "auz_system_read_denied"
@@ -3260,6 +3375,15 @@ def refusals(g):
     mutate("refuse-auz-s3-credential-created-akid-secret-sized", "kind-auz-s3-credential-created",
            "Invalid(details.access_key_id)",
            lambda e: e["details"][acc].update(access_key_id="NX" + "A" * 38))
+    # S3.6 slice 4: a revoked-credential record naming no user, a short credential, or an access key ID off its shape
+    arv = "auz_s3_credential_revoked"
+    mutate("refuse-auz-s3-credential-revoked-no-principal", "kind-auz-s3-credential-revoked",
+           "Invalid(details.principal_id)", lambda e: e["details"][arv].update(principal_id=bytes(16)))
+    mutate("refuse-auz-s3-credential-revoked-short-credential", "kind-auz-s3-credential-revoked",
+           "Invalid(details.credential_id)", lambda e: e["details"][arv].update(credential_id=b"\x01" * 15))
+    mutate("refuse-auz-s3-credential-revoked-akid-secret-sized", "kind-auz-s3-credential-revoked-already",
+           "Invalid(details.access_key_id)",
+           lambda e: e["details"][arv].update(access_key_id="NX" + "A" * 38))
     # S5.8 slice 2: an ingress-group record with no group, a skipped revision, or `created` on a replace
     igu = "mgt_system_ingress_group_updated"
     mutate("refuse-ingress-group-updated-zero-id", "kind-mgt-system-ingress-group-updated",
@@ -3280,6 +3404,12 @@ def refusals(g):
            "Invalid(details.key_id)", lambda e: e["details"][nkr].update(key_id=bytes(16)))
     mutate("refuse-key-rewrap-step-version-0", "kind-mgt-namespace-key-rewrap-step",
            "Invalid(details.to_version)", lambda e: e["details"][nkr].update(to_version=0))
+    # S3.6 slice 1b: a namespace-created record naming no tenant or no namespace
+    tnc = "mgt_tenant_namespace_created"
+    mutate("refuse-tenant-namespace-created-zero-tenant", "kind-mgt-tenant-namespace-created",
+           "Invalid(details.tenant_id)", lambda e: e["details"][tnc].update(tenant_id=bytes(16)))
+    mutate("refuse-tenant-namespace-created-no-namespace", "kind-mgt-tenant-namespace-created",
+           "Invalid(details.namespace_id)", lambda e: e["details"][tnc].update(namespace_id=b""))
     # S2.13 PR-3: a storage-fault relay record outside its form (an unknown action, a disarm with a lifetime, an arm
     # without its request, a raw-prefix-sized length, a disarm-all naming a session or removing nothing)
     for n, pair, field, value in (
@@ -3485,6 +3615,22 @@ def refusals(g):
            lambda e: e["details"][tcw].update(allowed_hooks=bytes([1, 28])))
     mutate("refuse-tenant-installation-created-generation-zero", tcv, "Invalid(details.generation)",
            lambda e: e["details"][tcw].update(generation=0))
+    # S2.7 task 3 lend: ExtTenantInstallationEnabled/Disabled's IDs, states, generation and release
+    for v, w, other in (("kind-ext-tenant-installation-enabled", "ext_tenant_installation_enabled", 2),
+                        ("kind-ext-tenant-installation-disabled", "ext_tenant_installation_disabled", 1)):
+        short = w.replace("ext_", "").replace("_", "-")
+        mutate(f"refuse-{short}-id-zero", v, "Invalid(details.installation_id)",
+               lambda e, w=w: e["details"][w].update(installation_id=bytes(16)))
+        mutate(f"refuse-{short}-tenant-15", v, "Invalid(details.tenant_id)",
+               lambda e, w=w: e["details"][w].update(tenant_id=TENANT[:15]))
+        mutate(f"refuse-{short}-old-3", v, "Invalid(details.old_desired_state)",
+               lambda e, w=w: e["details"][w].update(old_desired_state=3))
+        mutate(f"refuse-{short}-new-{other}", v, "Invalid(details.new_desired_state)",
+               lambda e, w=w, o=other: e["details"][w].update(new_desired_state=o))
+        mutate(f"refuse-{short}-generation-zero", v, "Invalid(details.generation)",
+               lambda e, w=w: e["details"][w].update(generation=0))
+        mutate(f"refuse-{short}-release-zero", v, "Invalid(details.release_digest)",
+               lambda e, w=w: e["details"][w].update(release_digest=bytes(32)))
     mutate("refuse-refusal-ceiling-zero", "kind-tel-audit-refusal-ceiling-reached", "Invalid(details.ceiling)",
            lambda e: e["details"]["tel_audit_refusal_ceiling_reached"].update(ceiling=0))
     # S4.22 S1: the generation never stays or goes back, and the audit sinks are a subset of the sinks

@@ -10,6 +10,8 @@
 #![forbid(unsafe_code)]
 
 pub mod billing;
+// S4.19 T3: the owner-only bucket ownership transfer
+pub mod bucket_ownership;
 // q143 PR 3: one bucket's integrity setting (`get`, `update`)
 pub mod bucket_integrity;
 // S4.14 keys-list e2e: the cluster key routes' KMS hop (field gate, bounds, the outbound mTLS relay client)
@@ -34,8 +36,14 @@ pub mod system_role_bindings;
 /// S3.6 slice 1a: `POST /v1/tenants`, one new tenant and its root (CP-019 decides and writes it).
 pub mod tenant_create;
 pub mod tenant_installation;
+/// S3.6 slice 1b: `POST /v1/tenants/{tenant_id}/namespaces`, one new namespace in the path's tenant (CP-019 decides and
+/// writes it).
+pub mod tenant_namespace_create;
 /// S4.19 task 1 slice 4: a tenant's namespaces (`tenants.namespaces.list`, `namespaces.get`), decided by CP-019.
 pub mod tenant_namespaces;
+/// S3.6 slice 4: `POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials/{credential_id}/revoke`, the revoke of one
+/// S3 key of a tenant user (storage and CP-019 write it).
+pub mod tenant_user_credential_revoke;
 /// S3.6 slice 3: `POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials`, one more S3 key of an existing tenant
 /// user (storage and CP-019 write it).
 pub mod tenant_user_credentials;

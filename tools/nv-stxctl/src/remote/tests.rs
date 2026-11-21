@@ -136,6 +136,7 @@ fn remote(port: u16, ca: PathBuf) -> Remote {
         port,
         ca_file: ca,
         token_file: None,
+        token_ssm: None,
         command: Command::HealthShow,
         output: Output::Table,
         wait: None,
@@ -1735,6 +1736,57 @@ fn cli_calls_resolve_to_their_operations() {
                 )
                 .unwrap()
         }),
+        // S2.19 slice C17: the on-demand backup, the tenant plugin installations and the node's installation list
+        (
+            "namespace backups create",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "namespace backups create --namespace {} --policy bp_00000000000000000000000001",
+                    namespace_text()
+                ),
+            ),
+        ),
+        (
+            "namespace backups show",
+            get(Command::BackupShow {
+                namespace: namespace_text(),
+                checkpoint: "ck_00000000000000000000000001".to_owned(),
+            }),
+        ),
+        (
+            "tenant plugin-installations create",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "tenant plugin-installations create --tenant {} sha256:{} --hooks put.admit",
+                    tenant_text(),
+                    "0a".repeat(32)
+                ),
+            ),
+        ),
+        (
+            "tenant plugin-installations list",
+            get(Command::TenantInstallationList {
+                tenant: tenant_text(),
+            }),
+        ),
+        (
+            "tenant plugin-installations show",
+            get(Command::TenantInstallationShow {
+                tenant: tenant_text(),
+                installation: IN.to_owned(),
+            }),
+        ),
+        (
+            "plugins installations list",
+            get(Command::InstallationList {
+                page_size: None,
+                cursor: None,
+            }),
+        ),
         ("trust show", get(Command::TrustShow)),
         // S2.19 slice 13: `get` is `show`'s read; `apply` reads, then writes as `trust update` does
         // (remote/declarative/trust.rs)
@@ -1779,6 +1831,60 @@ fn cli_calls_resolve_to_their_operations() {
                 namespace: namespace_text(),
                 publisher: None,
                 ticket_out: PathBuf::from("/t.out"),
+            };
+            let (method, path, if_match, body, _) = installation_request(&c).unwrap();
+            client
+                .route_head_tagged(
+                    method,
+                    &path,
+                    if_match.as_deref(),
+                    None,
+                    body.as_ref().map(Vec::len),
+                )
+                .unwrap()
+        }),
+        // S2.19 slice C19: the tenant create, the namespace's restores and a binding field's option query
+        ("tenant create", slice9(&client, key, "tenant create acme")),
+        (
+            "namespace restores create",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "namespace restores create --namespace {} bp_00000000000000000000000001 --target-mode replace \
+                     --trust-anchor {}==",
+                    namespace_text(),
+                    "A".repeat(122)
+                ),
+            ),
+        ),
+        (
+            "namespace restores show",
+            get(Command::RestoreShow {
+                namespace: namespace_text(),
+                restore: "rd_00000000000000000000000001".to_owned(),
+            }),
+        ),
+        (
+            "namespace restores abort",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "namespace restores abort --namespace {} rd_00000000000000000000000001",
+                    namespace_text()
+                ),
+            ),
+        ),
+        ("bucket plugin-bindings config options", {
+            let c = Command::PluginBindingConfigOptions {
+                namespace: namespace_text(),
+                bucket_id: "bk_00000000000000000000000001".to_owned(),
+                binding: "bd_00000000000000000000000001".to_owned(),
+                field: "mode".to_owned(),
+                search: None,
+                cursor: None,
+                page_size: None,
             };
             let (method, path, if_match, body, _) = installation_request(&c).unwrap();
             client
@@ -9706,3 +9812,8 @@ fn s219_slice10b_upgrades_show_wait_ends_on_done_failure_cancel_and_the_bounded_
 /// S2.19 plan slice 9: `--wait[=<seconds>]` on `plugins install`, `installations set-state` and `revoke`.
 #[path = "plan9_wait_tests.rs"]
 mod plan9_wait_tests;
+
+/// S2.19 slice C19: `tenant create`, `namespace restores create|show|abort` and `bucket plugin-bindings config options`
+/// (their own file, with this module's TLS card and helpers).
+#[path = "c19_tests.rs"]
+mod c19_tests;

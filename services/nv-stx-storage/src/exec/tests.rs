@@ -1147,6 +1147,8 @@ fn deny_1_scope_outside_the_peer() {
 
 /// Check a (INV-RPC-24): a foreign `route.chosen` with a token held by this worker is caught by row a alone; the same
 /// id at generation + 1 too.
+/// CT-RPC-40 (unit part, read half): a GET routed at another instance generation is refused as stale; the write half is
+/// `ct_rpc_40_deny_a_put_routed_at_another_instance_generation`.
 #[test]
 fn deny_a_route_must_name_this_worker() {
     let (mut fx, mut env) = ready();
@@ -1177,6 +1179,34 @@ fn deny_a_route_must_name_this_worker() {
     );
 }
 
+/// CT-RPC-40 (unit part, write half): a PUT routed at another instance generation of this worker is refused as stale
+/// at check a, with nothing admitted; the same PUT at the worker's own generation is admitted.
+#[test]
+fn ct_rpc_40_deny_a_put_routed_at_another_instance_generation() {
+    let mut fx = Fx::std();
+    let g = reserve_write(&mut fx, A, 1);
+    let mut env = put(A, "token-put-stage-a", GEN, Some(3), g);
+    dmut(&mut env)
+        .route
+        .as_mut()
+        .unwrap()
+        .chosen
+        .as_mut()
+        .unwrap()
+        .generation += 1;
+    deny(
+        fx.admit(&env, fx.at(1)),
+        AdmitCheck::Route,
+        RpcStatus::StaleGeneration,
+        dm::DM_STALE_GENERATION,
+    );
+    assert_eq!(fx.s.dedupe_len(), 0);
+    // ALLOW: the same PUT at this worker's generation
+    let mut fx = Fx::std();
+    let g = reserve_write(&mut fx, A, 1);
+    admitted(fx.admit(&put(A, "token-put-stage-a", GEN, Some(3), g), fx.at(1)));
+}
+
 /// Check c: a stale pinned/envelope epoch is `STALE_GENERATION` at row c; a namespace live authority does not answer
 /// is the concealed answer.
 #[test]
@@ -1205,6 +1235,47 @@ fn deny_c_epoch_must_be_current() {
         fx.admit(&get(A, "token-get-a", g), fx.at(1)),
         AdmitCheck::Epoch,
     );
+}
+
+/// CT-RPC-40 (unit part, topology half): a PUT and a GET whose `pins.topology` is not the worker's current topology
+/// generation (the next one, and another far from it) are refused `STALE_GENERATION` + `DM_STALE_GENERATION` at check
+/// t, with nothing admitted; the same requests pinned at the current generation are admitted.
+#[test]
+fn ct_rpc_40_deny_a_dispatch_pinned_at_another_topology_generation() {
+    let current = super::topology_generation().get();
+    for other in [current + 1, u64::MAX] {
+        // DENY, write: a PUT
+        let mut fx = Fx::std();
+        let g = reserve_write(&mut fx, A, 1);
+        let mut env = put(A, "token-put-stage-a", GEN, Some(3), g);
+        dmut(&mut env).pins.as_mut().unwrap().topology = other;
+        deny(
+            fx.admit(&env, fx.at(1)),
+            AdmitCheck::Topology,
+            RpcStatus::StaleGeneration,
+            dm::DM_STALE_GENERATION,
+        );
+        assert_eq!(fx.s.dedupe_len(), 0, "{other}: nothing admitted");
+        // DENY, new work: a GET
+        let (mut fx, mut env) = ready();
+        dmut(&mut env).pins.as_mut().unwrap().topology = other;
+        deny(
+            fx.admit(&env, fx.at(1)),
+            AdmitCheck::Topology,
+            RpcStatus::StaleGeneration,
+            dm::DM_STALE_GENERATION,
+        );
+        assert_eq!(fx.s.dedupe_len(), 0, "{other}: nothing admitted");
+    }
+    // ALLOW: the same PUT and GET pinned at the current generation
+    let mut fx = Fx::std();
+    let g = reserve_write(&mut fx, A, 1);
+    let mut env = put(A, "token-put-stage-a", GEN, Some(3), g);
+    dmut(&mut env).pins.as_mut().unwrap().topology = current;
+    admitted(fx.admit(&env, fx.at(1)));
+    let (mut fx, mut env) = ready();
+    dmut(&mut env).pins.as_mut().unwrap().topology = current;
+    admitted(fx.admit(&env, fx.at(1)));
 }
 
 /// Check b0: a truncated claim is `PROTOCOL_VIOLATION` + `DM_MALFORMED_ENCODING`.

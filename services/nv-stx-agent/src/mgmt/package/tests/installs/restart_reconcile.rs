@@ -119,6 +119,7 @@ impl Crashy {
                             outcome,
                             code: None,
                             detail: "crashy helper".to_owned(),
+                            transient: false,
                         };
                         let tmp = results.join(format!(".{name}"));
                         fs::write(&tmp, res.to_json()).unwrap();
@@ -863,4 +864,170 @@ fn s19_a_newer_cores_provider_record_is_skipped_and_the_rest_reconciles() {
     drop(helper);
     // ALLOW: the node is unblocked
     unblocked(&h, &admin, &d.0, &id, "0");
+}
+
+/// S4.22 (card row 43r8) ALLOW: a provider create whose helper took `InstallRelease` and never answered settles
+/// `Unknown` (the record `activating`, the operation `awaiting_reconciliation`). With no restart, the
+/// `DELETE ?teardown=cancel` first runs the restart reconciliation scoped to that installation: the barrier
+/// `InstallRelease` bound to the `activating` record's seq, never an `ActivateGeneration`, and the same settlement
+/// `reconcile_pending` gives for this disk state (`a_crash_before_any_helper_effect_fails_the_install_and_unblocks_the_node`):
+/// `failed{1}` `DEP_UPGRADE_INTERRUPTED`, the operation failed with it, `ext.installation.failed`. The removal is then
+/// decided on the settled record and served (200), and a later reconciliation finds nothing left.
+#[test]
+fn s422_an_unknown_install_is_reconciled_by_its_delete_without_a_restart() {
+    let d = bed("rr-s422-allow");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_millis(300));
+    let (_, admin) = tokens(&h);
+    // the helper takes the create's InstallRelease and never answers it; it answers everything after
+    let taken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let t = Arc::clone(&taken);
+    let helper = Crashy::start(
+        &d.0,
+        Box::new(move |_: &HelperRequest| {
+            (t.fetch_add(1, Ordering::SeqCst) > 0).then_some(Outcome::Executed)
+        }),
+    );
+    let (s, _, r) = create(&h, &admin, KEY, &body(&provider(), "cp-023", "0"));
+    assert_eq!(s, 202, "{r}");
+    let id = json(&r)["installation_id"].as_str().unwrap().to_owned();
+    let op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    // the finding's state: unknown, in flight
+    assert_eq!(
+        settled_op(&h, &op).state,
+        OperationState::AwaitingReconciliation
+    );
+    assert_eq!(history(&h, &id), [(InstallationState::Activating, 1, None)]);
+    let seq = activating_seq(&h, &id);
+    let (s, _, r) = delete(
+        &h,
+        Some(&admin),
+        Some("ik_s422_delete_0001"),
+        &format!("{id}?teardown=cancel"),
+    );
+    assert_eq!(s, 200, "the DELETE is served without a restart: {r}");
+    let hist = history(&h, &id);
+    assert_eq!(
+        hist[..2],
+        [
+            (InstallationState::Activating, 1, None),
+            (
+                InstallationState::Failed,
+                1,
+                Some("DEP_UPGRADE_INTERRUPTED".to_owned())
+            )
+        ]
+    );
+    assert_eq!(hist.len(), 3, "{hist:?}");
+    assert_eq!(hist[2].0, InstallationState::Removed);
+    let rec = settled_op(&h, &op);
+    assert_eq!(
+        (rec.state, rec.error_detail_code.as_deref()),
+        (OperationState::Failed, Some("DEP_UPGRADE_INTERRUPTED"))
+    );
+    assert!(install_audits(&h).contains(&(
+        kinds::EXT_INSTALLATION_FAILED,
+        "DEP_UPGRADE_INTERRUPTED".to_owned()
+    )));
+    assert_eq!(raw_disk(&d.0), (None, None));
+    // the create's InstallRelease, then the reconciliation's barrier bound to the same record; never an activation
+    let seen = helper.after(2);
+    assert_eq!(
+        seen.iter()
+            .take(2)
+            .map(|r| r.action.verb())
+            .collect::<Vec<_>>(),
+        ["install_release", "install_release"]
+    );
+    assert_eq!(seen[1].journal_seq, seq);
+    assert!(
+        seen.iter()
+            .all(|r| r.action.verb() != "activate_generation"),
+        "{seen:?}"
+    );
+    drop(helper);
+    // nothing is left for the start-time reconciliation
+    assert_eq!(reconcile_pending(h.packages.as_ref().unwrap()), 0);
+}
+
+/// S4.22 DENY: a create whose helper is still working (it took `InstallRelease` and has not answered within the wait,
+/// so the operation is `running`, never `awaiting_reconciliation`) is not reconciled by a DELETE: both forms are `409`
+/// `EXT_INSTALLATION_ACTIVE`, nothing is journalled and no helper request is queued. ALLOW: once the helper answers,
+/// the create settles `active` as before.
+#[test]
+fn s422_a_running_install_is_refused_by_its_delete_and_never_reconciled() {
+    let d = bed("rr-s422-deny");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let (taken, open) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (t, o) = (Arc::clone(&taken), Arc::clone(&open));
+    let act = real(&d.0);
+    let helper = Crashy::start(
+        &d.0,
+        Box::new(move |req: &HelperRequest| {
+            t.store(true, Ordering::SeqCst);
+            while !o.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            act(req)
+        }),
+    );
+    let (s, _, r) = create(&h, &admin, KEY, &body(&provider(), "cp-023", "0"));
+    assert_eq!(s, 202, "{r}");
+    let id = json(&r)["installation_id"].as_str().unwrap().to_owned();
+    let op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !taken.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        taken.load(Ordering::SeqCst),
+        "the helper took InstallRelease"
+    );
+    let running = h
+        .packages
+        .as_ref()
+        .unwrap()
+        .operation(
+            node_principal(),
+            true,
+            &OperationId::parse_text(&op).unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(running.state, OperationState::Running);
+    let journalled = journal_frames(&h).len();
+    for (n, t) in [id.clone(), format!("{id}?teardown=cancel")]
+        .into_iter()
+        .enumerate()
+    {
+        let (s, _, r) = delete(&h, Some(&admin), Some(&format!("ik_s422_deny_000{n}")), &t);
+        assert_eq!(
+            (s, detail(&r)),
+            (409, "EXT_INSTALLATION_ACTIVE".to_owned()),
+            "{t}: {r}"
+        );
+    }
+    assert_eq!(journal_frames(&h).len(), journalled);
+    assert_eq!(history(&h, &id), [(InstallationState::Activating, 1, None)]);
+    assert_eq!(queued(&d.0), 0, "no reconciliation barrier was queued");
+    // ALLOW: the helper answers, and the create settles as it always did
+    open.store(true, Ordering::SeqCst);
+    assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
+    assert_eq!(
+        history(&h, &id).last().unwrap().0,
+        InstallationState::Active
+    );
+    let seen = helper.after(3);
+    assert_eq!(
+        seen.iter()
+            .take(2)
+            .map(|r| r.action.verb())
+            .collect::<Vec<_>>(),
+        ["install_release", "activate_generation"]
+    );
 }
