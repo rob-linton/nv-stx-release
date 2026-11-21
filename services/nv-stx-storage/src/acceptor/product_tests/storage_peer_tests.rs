@@ -7,6 +7,7 @@
 //! - DENY: an lb (its decision role Lb), a storage peer the bed source does not admit, and a dial to an address that
 //!   answers as another node.
 //! - PRESERVE: a process given no storage peers refuses a Storage-role HELLO `ID_ROLE_MISMATCH`, as before S4.
+#![cfg(feature = "data-path")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use std::sync::Arc;

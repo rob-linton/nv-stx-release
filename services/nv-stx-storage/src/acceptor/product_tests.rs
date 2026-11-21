@@ -12,7 +12,7 @@
 mod pki;
 
 // S4.32 slice S4: the Storage-role HELLO admission and the C4 initiator over the real storage.rpc acceptor
-#[cfg(feature = "data-path")]
+#[cfg(test)]
 mod storage_peer_tests;
 
 use std::fs;
