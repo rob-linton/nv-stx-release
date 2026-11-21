@@ -650,6 +650,79 @@ fn show_reports_backing_off_while_the_collector_is_down_and_ok_after_it_recovers
     assert!(t.waits.lock().unwrap().is_empty(), "nothing sleeps");
 }
 
+/// A `metrics_snapshot` host double: records every request (the status the agent shows on `GET`) and answers with a
+/// snapshot.
+#[derive(Default)]
+struct StatusHost(Mutex<Vec<SnapshotRequest>>);
+
+impl SnapshotHost for StatusHost {
+    fn metrics_snapshot(&self, req: &SnapshotRequest) -> Result<Vec<u8>, Round> {
+        self.0.lock().unwrap().push(req.clone());
+        Ok(snapshot(1))
+    }
+}
+
+impl StatusHost {
+    /// The sink status the host heard last.
+    fn shown(&self) -> SinkStatus {
+        self.0.lock().unwrap().last().unwrap().sinks[0].clone()
+    }
+
+    fn requests(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+}
+
+/// S422 ex14de (card row 43r7): a retry, made by a round's own drain or by a drain between rounds, sets a new next
+/// retry, and the host hears it at once, before the next round, so `GET` never shows a next retry already past while
+/// the provider has set the next one. The status report exports nothing: the batch cadence is unchanged. PRESERVE: a
+/// tick that changes no sink's state or next retry sends nothing to the host.
+#[test]
+fn a_drain_retry_reports_its_new_next_retry_to_the_host_before_the_next_round() {
+    let pki = pki();
+    let port = down_port();
+    let t = test_env(
+        Arc::new(LoopbackOnly::default()),
+        Arc::new(Stub(vec![])),
+        &pki.ca,
+    );
+    let now_ms = || t.clock.load(Ordering::SeqCst) / 1_000_000;
+    let e = exporter(&format!("https://127.0.0.1:{port}"), 1);
+    let host = StatusHost::default();
+
+    // a round: its request carries the status before the export; the batch then fails retryably in its drain
+    assert_eq!(tick(&e, &host, &t.env, true), Some(Round::Exported));
+    let first = status(&e);
+    assert_eq!(first.state, STATE_BACKING_OFF);
+    assert!(first.next_retry_unix_ms > now_ms());
+    assert_eq!(
+        host.shown(),
+        first,
+        "the round's own retry reaches the host before the next round"
+    );
+
+    // the retry falls due between rounds and fails again: a new next retry
+    t.advance(Duration::from_millis(
+        first.next_retry_unix_ms - now_ms() + 1,
+    ));
+    assert_eq!(tick(&e, &host, &t.env, false), None);
+    let second = status(&e);
+    assert_eq!(second.retried_batches, 2, "the drain retried");
+    assert!(second.next_retry_unix_ms > now_ms());
+    assert_eq!(
+        host.shown(),
+        second,
+        "the drain's new next retry reaches the host before the next round"
+    );
+
+    // PRESERVE: a tick whose retry is not due changes nothing and sends nothing
+    let sent = host.requests();
+    assert_eq!(tick(&e, &host, &t.env, false), None);
+    assert_eq!(host.requests(), sent, "no change, no report");
+    // a status report's answer is never exported: only the round's batch is queued
+    assert_eq!(lock(&e).spool.len_of("otel"), 1);
+}
+
 /// S4.22 S3: with a spool that holds two batches and the collector down, every batch queued is accounted for after
 /// every round: queued = acknowledged + given up + dropped + still queued (`sent = acked + dropped + queued`, the
 /// given-up batches counted with the dropped ones). The byte bound holds throughout, and the drops are the oldest.

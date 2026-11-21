@@ -521,6 +521,21 @@ impl Exporter {
         }
     }
 
+    /// The generation and each sink's delivery state and next retry: what a status report must carry fresh.
+    fn delivery_marks(&self) -> (u64, Vec<(bool, u64)>) {
+        let marks = self
+            .sinks
+            .iter()
+            .map(|s| {
+                (
+                    s.status.state == STATE_BACKING_OFF,
+                    s.status.next_retry_unix_ms,
+                )
+            })
+            .collect();
+        (self.generation, marks)
+    }
+
     /// The `metrics_snapshot` request body: the generation and its sinks' status.
     #[must_use]
     pub fn status_request(&self) -> SnapshotRequest {
@@ -832,8 +847,32 @@ pub fn export_snapshot(state: &Mutex<Exporter>, env: &ExportEnv, body: &[u8]) ->
     Round::Exported
 }
 
+/// The host's `metrics_snapshot` method, as the export thread calls it: the session's [`Requester`], or a test's host.
+pub trait SnapshotHost {
+    /// `metrics_snapshot` with `req` (the sinks' status): the answer body.
+    ///
+    /// # Errors
+    /// [`Round::HostRefused`] with the host's status, or [`Round::NoAnswer`].
+    fn metrics_snapshot(&self, req: &SnapshotRequest) -> Result<Vec<u8>, Round>;
+}
+
+impl SnapshotHost for Requester {
+    fn metrics_snapshot(&self, req: &SnapshotRequest) -> Result<Vec<u8>, Round> {
+        match self.request(
+            FAMILY_INDEX,
+            channel::METHOD_METRICS_SNAPSHOT,
+            &req.encode_to_vec(),
+            REQUEST_DEADLINE,
+        ) {
+            Ok(r) if r.status.is_empty() => Ok(r.body),
+            Ok(r) => Err(Round::HostRefused(r.status)),
+            Err(e) => Err(Round::NoAnswer(e)),
+        }
+    }
+}
+
 /// One round: ask the host for a snapshot (reporting the sinks' status), then export it.
-pub fn round(state: &Mutex<Exporter>, requester: &Requester, env: &ExportEnv) -> Round {
+pub fn round(state: &Mutex<Exporter>, host: &dyn SnapshotHost, env: &ExportEnv) -> Round {
     let req = {
         let st = lock(state);
         if !st.has_sinks() {
@@ -841,16 +880,44 @@ pub fn round(state: &Mutex<Exporter>, requester: &Requester, env: &ExportEnv) ->
         }
         st.status_request()
     };
-    match requester.request(
-        FAMILY_INDEX,
-        channel::METHOD_METRICS_SNAPSHOT,
-        &req.encode_to_vec(),
-        REQUEST_DEADLINE,
-    ) {
-        Ok(r) if r.status.is_empty() => export_snapshot(state, env, &r.body),
-        Ok(r) => Round::HostRefused(r.status),
-        Err(e) => Round::NoAnswer(e),
+    match host.metrics_snapshot(&req) {
+        Ok(body) => export_snapshot(state, env, &body),
+        Err(outcome) => outcome,
     }
+}
+
+/// One tick's metrics work: a [`round`] when `round_due` (its outcome is returned), otherwise a [`drain`] of the
+/// backlog whose retry is due.
+///
+/// When that work changed a sink's delivery state or next retry (a retry made by the round's own drain or between
+/// rounds), the new status goes to the host at once in a status-only `metrics_snapshot` request whose answer is not
+/// exported: the host's `GET` otherwise shows the old next retry, already past, for up to one `interval` (S422
+/// ex14de, card row 43r7). The batch cadence is unchanged. A report that gets no answer is carried by the next round.
+pub fn tick(
+    state: &Mutex<Exporter>,
+    host: &dyn SnapshotHost,
+    env: &ExportEnv,
+    round_due: bool,
+) -> Option<Round> {
+    let before = lock(state).delivery_marks();
+    let outcome = if round_due {
+        Some(round(state, host, env))
+    } else {
+        drain(state, env);
+        None
+    };
+    let req = {
+        let st = lock(state);
+        (st.has_sinks() && st.delivery_marks() != before).then(|| st.status_request())
+    };
+    if let Some(req) = req {
+        // SEAM-18 INV-TEL-36: display data only; the answer's series are not exported and a failure changes nothing
+        match host.metrics_snapshot(&req) {
+            Ok(_) | Err(Round::NoAnswer(RequestError::NoSession)) => {}
+            Err(other) => tracing::warn!(outcome = ?other, "otlp export: status report not taken"),
+        }
+    }
+    outcome
 }
 
 /// The export thread until `stop` is set: it wakes every [`TICK`], runs a round every `interval` and, between rounds,
@@ -872,14 +939,14 @@ pub fn run(
         // SEAM-18 INV-TEL-36: audit delivery runs on this thread, off every request path
         crate::audit::deliver_audit(audit, requester, env);
         let now = (env.mono)();
-        if last_round.is_some_and(|t| now.saturating_sub(t) < interval) {
-            drain(state, env);
-            continue;
+        let round_due = !last_round.is_some_and(|t| now.saturating_sub(t) < interval);
+        if round_due {
+            last_round = Some(now);
         }
-        last_round = Some(now);
-        match round(state, requester, env) {
-            Round::Idle | Round::Exported | Round::NoAnswer(RequestError::NoSession) => {}
-            other => tracing::warn!(outcome = ?other, "otlp export: round did not export"),
+        match tick(state, requester, env, round_due) {
+            None
+            | Some(Round::Idle | Round::Exported | Round::NoAnswer(RequestError::NoSession)) => {}
+            Some(other) => tracing::warn!(outcome = ?other, "otlp export: round did not export"),
         }
     }
 }
