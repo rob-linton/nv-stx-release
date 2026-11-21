@@ -548,6 +548,8 @@ fn running(node: [u8; 16], state: MemberState, generation: u64) -> Member {
         protocol: 1,
         fenced_at_generation: 0,
         windowless_acks: false,
+        pending_buckets: Vec::new(),
+        pending_all: false,
     }
 }
 
@@ -750,6 +752,50 @@ fn s623_m9_2b_drain_and_remove_refuse_r0_absent_and_other_states() {
         refused(AdminOp::Declare, running(N, MemberState::Removed, 3)),
         Err(dm::DM_ILLEGAL_TRANSITION),
         "a Removed node is never declared again"
+    );
+}
+
+/// q162 C2 (C1 review M2, the default dead-disk policy). DENY: the remove of a Fenced N that still lists pending buckets
+/// (or `pending_all`) is `DM_ILLEGAL_TRANSITION` with its detail, nothing written. ALLOW: the same Fenced N with no list
+/// is removed.
+#[test]
+fn q162_c2_a_fenced_member_that_still_lists_is_never_removed() {
+    let ids = audit_ids();
+    let fenced = |buckets: Vec<Vec<u8>>, all: bool| ClusterMembership {
+        protocol_floor: 3,
+        ..two(Member {
+            fenced_at_generation: 3,
+            windowless_acks: true,
+            pending_buckets: buckets,
+            pending_all: all,
+            ..running(N, MemberState::Fenced, 3)
+        })
+    };
+    for (what, r) in [
+        ("a list", fenced(vec![vec![0x42; 16]], false)),
+        ("pending_all", fenced(Vec::new(), true)),
+    ] {
+        let e = World::new()
+            .with_record(&r, 7)
+            .apply_op(AdminOp::Remove, &declare(7, &ids))
+            .unwrap_err();
+        assert_eq!(e.code(), dm::DM_ILLEGAL_TRANSITION, "{what}");
+        assert_eq!(
+            membership_detail(&e),
+            Some("a Fenced member that still lists pending buckets"),
+            "{what}"
+        );
+    }
+    let (_, writes) = World::new()
+        .with_record(&fenced(Vec::new(), false), 7)
+        .apply_op(AdminOp::Remove, &declare(7, &ids))
+        .unwrap();
+    let w = World::new();
+    let (after, _) =
+        decode_cluster_membership(&w.rkey, &of_family(&writes, INFRA, 0x22)[0].1).unwrap();
+    assert_eq!(
+        after.member(&N).map(Member::member_state),
+        Some(MemberState::Removed)
     );
 }
 

@@ -299,7 +299,7 @@ def ns_authority(profile=PROFILE, pv=2, tc=1, pg=11, epoch=3, sfv=1, sel=AUTO, r
 
 def policy_state_answer(guards=None, bucket_ctx=None, policy=AUTO, owner=AUTO, ns_owner=None, view=AUTO,
                         versioning=AUTO, has_folders=False, folders=(), caller=None, is_owner=None, evaluated=None,
-                        evaluated_none=None, delete_marker=None):
+                        evaluated_none=None, delete_marker=None, binding_gen=None, whole_sha=None):
     """`policy` AUTO: a valid BucketPolicyState (generation 12, the BucketPolicy guard of GOOD_ANSWERS) exactly when
     a bucket context is answered; None: no field 3; bytes: that message body.
     `owner` (SEAM-03 0.18, field 4) AUTO: BUCKET_OWNER exactly when a bucket context is answered; None: no field 4;
@@ -317,7 +317,12 @@ def policy_state_answer(guards=None, bucket_ctx=None, policy=AUTO, owner=AUTO, n
     (a set oneof member is written whatever its value; the decoder refuses False).
     S4.7 folder ACL (the SEAM-14 owner's ruling): `delete_marker` is field 15 (`bool evaluated_delete_marker`, the
     version field 13 names is a delete marker): None: no field 15; True or False: that value (proto3 omits a false
-    bool, so False writes nothing)."""
+    bool, so False writes nothing).
+    S3.3 task 6: `binding_gen` is field 16 (`optional uint64 binding_set_generation`, the answered bucket's
+    BindingSetHead generation): None: no field 16; int: that value, written even when 0 (explicit presence; the
+    decoder refuses 0, and refuses the field without field 2).
+    q143 PR 3: `whole_sha` is field 17 (`optional bool bucket_requires_whole_sha256`): None: no field 17; True or
+    False: that value, written even when False (explicit presence; the decoder refuses False)."""
     guards = GOOD_ANSWERS if guards is None else guards
     b = b"" if bucket_ctx is None else f_present(2, bucket_ctx)
     if policy is AUTO:
@@ -340,7 +345,10 @@ def policy_state_answer(guards=None, bucket_ctx=None, policy=AUTO, owner=AUTO, n
     eg = b"" if evaluated is None else f_present(13, evaluated)
     en = b"" if evaluated_none is None else key(14, 0) + varint(1 if evaluated_none else 0)
     dm = b"" if delete_marker is None else f_varint(15, 1 if delete_marker else 0)
-    return f_repeated(1, [guard_answer(*g) for g in guards]) + b + p + o + n + v + w + hf + fs + c + om + eg + en + dm
+    bg = b"" if binding_gen is None else key(16, 0) + varint(binding_gen)
+    ws = b"" if whole_sha is None else key(17, 0) + varint(1 if whole_sha else 0)
+    return (f_repeated(1, [guard_answer(*g) for g in guards]) + b + p + o + n + v + w + hf + fs + c + om + eg + en + dm
+            + bg + ws)
 
 
 CTX_GUARDS = [(gk_ns(3), 11), (gk_bucket(), 12), (gk_cred(), 3)]
@@ -597,6 +605,19 @@ def meter_answer(member=1, order=7):
     return b"" if member is None else key(member, 0) + varint(order)
 
 
+# --- OwnMeterProducer (C2 method 15; S4.21 5b-2) ----------------------------------------------------------------------
+
+
+def own_producer_request():
+    """OwnMeterProducerRequest: no field, so the empty message is zero bytes."""
+    return b""
+
+
+def own_producer_answer(producer=PRODUCER, index=0, gen=1):
+    """OwnMeterProducerAnswer: producer_id 1, producer_index 2, assignment_generation 3."""
+    return f_bytes(1, producer) + f_varint(2, index) + f_varint(3, gen)
+
+
 # --- cases ----------------------------------------------------------------------------------------------------------
 
 LC, CA, RP, PA, RR, PL = ("lookup-credential", "credential-answer", "read-policy-state", "policy-state-answer",
@@ -604,6 +625,7 @@ LC, CA, RP, PA, RR, PL = ("lookup-credential", "credential-answer", "read-policy
 LB, LBA = "list-buckets", "list-buckets-answer"
 LL, LA = "lookup-limits", "limits-answer"
 AM, MA = "append-meter-checkpoint", "meter-answer"
+OP, OPA = "own-meter-producer", "own-meter-producer-answer"
 
 
 def cases():
@@ -633,6 +655,8 @@ def cases():
         # S4.6 slice 2: field 7, the bucket's versioning (1 Unversioned is every bucket answer above)
         ("policy-state-answer-versioning-enabled", PA, "read-policy-state", "bucket_versioning 2 Enabled (S4.6 slice 2)", policy_state_answer(bucket_ctx=bucket_context(), versioning=2)),
         ("policy-state-answer-versioning-suspended", PA, "read-policy-state", "bucket_versioning 3 Suspended (S4.6 slice 2)", policy_state_answer(bucket_ctx=bucket_context(), versioning=3)),
+        # q143 PR 3: field 17, the answered bucket requires the whole SHA-256 (absent: every bucket answer above)
+        ("policy-state-answer-whole-sha256", PA, "read-policy-state", "bucket_requires_whole_sha256 true beside the bucket (q143 PR 3)", policy_state_answer(bucket_ctx=bucket_context(), whole_sha=True)),
         # S4.7: the folder half (request field 6; answer fields 8-10)
         ("read-policy-state-folders", RP, "-", "a key's two candidate ancestors, shortest first (S4.7)", read_policy_state(folder_key=FOLDER_KEY, lengths=FOLDER_LENGTHS)),
         ("policy-state-answer-folders", PA, "read-policy-state-folders", "gate open: both present, the nearest with its descriptor, the caller's mapping (S4.7)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_answer(did=ident(0x5C), dgen=1, ggen=4), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(valid_until=1_900_000_000_000))),
@@ -652,6 +676,7 @@ def cases():
         ("policy-state-answer-folders-owner-none", PA, "read-policy-state-folders", "no object: field 12 false and field 14 evaluated_none, the head selected nothing (S4.7 task 3, the existence-oracle fix)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(), is_owner=False, evaluated_none=True)),
         ("resolve-read-pinned-none", RR, "-", "the current version pinned to nothing: field 9 expected_none (S4.7 task 3, the existence-oracle fix)", resolve_read(expected_none=True)),
         ("policy-state-answer-folders-owner-pinned-marker", PA, "read-policy-state-folders", "the current version is a delete marker: field 12 true, field 13 and field 15 evaluated_delete_marker (S4.7 folder ACL, the SEAM-14 owner's ruling)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(), is_owner=True, evaluated=EVAL_GEN, delete_marker=True)),
+        ("policy-state-answer-binding-set-generation", PA, "read-policy-state", "the answered bucket's binding-set head generation, field 16 (S3.3 task 6)", policy_state_answer(bucket_ctx=bucket_context(), ns_owner=NAMESPACE_OWNER, binding_gen=3)),
         ("resolve-read-pinned-null", RR, "-", "the null version pinned to the evaluated generation: field 8 (S4.7 task 3 pin)", resolve_read(version=sel_null(), expected=EVAL_GEN)),
         # S4.7 folder ACL slice C: request field 9 (container), the listed prefix's own chain including itself
         ("read-policy-state-container", RP, "-", "a listed prefix's container chain, the prefix itself included: field 9 (S4.7 slice C)", read_policy_state(folder_key=CONTAINER_KEY, lengths=CONTAINER_LENGTHS, container=True)),
@@ -676,6 +701,10 @@ def cases():
         ("append-meter-checkpoint-lb-capture", AM, "-", "a real lb's checkpoint of one counted HeadBucket: index 7, seq 1 (S4.20 PR2)", append_meter(index=7, seq=1, parts=[LB_CAPTURE_PART])),
         ("meter-answer-committed", MA, "-", "committed at order 7 (S4.20)", meter_answer(1, 7)),
         ("meter-answer-duplicate", MA, "-", "duplicate at order 2^32 + 1, so a 32-bit narrowing reads 1 (S4.20)", meter_answer(2, (1 << 32) + 1)),
+        # S4.21 5b-2: OwnMeterProducer (C2 method 15)
+        ("own-meter-producer", OP, "-", "the empty request, zero bytes (S4.21 5b-2)", own_producer_request()),
+        ("own-meter-producer-answer", OPA, "-", "producer 0x4d at index 0 (omitted), generation 1 (S4.21 5b-2)", own_producer_answer()),
+        ("own-meter-producer-answer-wide", OPA, "-", "index 7, generation 2^32 + 1, so a 32-bit narrowing reads 1 (S4.21 5b-2)", own_producer_answer(index=7, gen=(1 << 32) + 1)),
     ]
     bad = [
         ("not-protobuf", LC, "-", "a truncated length-delimited field", b"\x0a\x10\x45"),
@@ -758,7 +787,11 @@ def cases():
         ("pa-evalnone-owner-true", PA, "read-policy-state-folders", "evaluated_none beside caller_is_owner true: no object has no owner (S4.7 task 3, the existence-oracle fix)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(), is_owner=True, evaluated_none=True)),
         ("pa-evalnone-without-owner", PA, "read-policy-state-folders", "evaluated_none with no caller_is_owner beside it (S4.7 task 3, the existence-oracle fix)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(), evaluated_none=True)),
         ("pa-delmarker-without-evalgen", PA, "read-policy-state-folders", "evaluated_delete_marker with no field 13 beside it (S4.7 folder ACL, the SEAM-14 owner's ruling)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(), is_owner=True, delete_marker=True)),
+        ("pa-whole-sha256-false", PA, "read-policy-state", "bucket_requires_whole_sha256 written false: absent is false (q143 PR 3)", policy_state_answer(bucket_ctx=bucket_context(), whole_sha=False)),
+        ("pa-whole-sha256-no-bucket", PA, "read-policy-state", "bucket_requires_whole_sha256 true with no answered bucket (q143 PR 3)", policy_state_answer(whole_sha=True)),
         ("pa-delmarker-beside-evalnone", PA, "read-policy-state-folders", "evaluated_delete_marker beside field 14 evaluated_none (S4.7 folder ACL, the SEAM-14 owner's ruling)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(), is_owner=False, evaluated_none=True, delete_marker=True)),
+        ("pa-binding-gen-zero", PA, "read-policy-state", "field 16 binding_set_generation present as 0 (S3.3 task 6: a stored head row is never 0)", policy_state_answer(bucket_ctx=bucket_context(), ns_owner=NAMESPACE_OWNER, binding_gen=0)),
+        ("pa-binding-gen-without-bucket", PA, "read-policy-state", "field 16 binding_set_generation without field 2 bucket_context (S3.3 task 6)", policy_state_answer(ns_owner=NAMESPACE_OWNER, binding_gen=3)),
         ("rr-expected-none-false", RR, "-", "expected_none written false (S4.7 task 3, the existence-oracle fix)", resolve_read(expected_none=False)),
         ("rr-expected-none-with-id", RR, "-", "expected_none beside a named version (S4.7 task 3, the existence-oracle fix)", resolve_read(version=sel_id(), expected_none=True)),
         ("rr-expected-15", RR, "-", "expected_generation of 15 bytes (S4.7 task 3 pin)", resolve_read(expected=EVAL_GEN[:15])),
@@ -930,6 +963,14 @@ def cases():
         ("ma-no-member", MA, "-", "no member (zero bytes) (S4.20)", meter_answer(None)),
         ("ma-committed-0", MA, "-", "committed at order 0 (S4.20)", meter_answer(1, 0)),
         ("ma-duplicate-0", MA, "-", "duplicate at order 0 (S4.20)", meter_answer(2, 0)),
+        # S4.21 5b-2: OwnMeterProducer
+        ("op-not-protobuf", OP, "-", "a truncated length-delimited field (S4.21 5b-2)", b"\x0a\x10\x22"),
+        ("opa-not-protobuf", OPA, "-", "a truncated length-delimited field (S4.21 5b-2)", b"\x0a\x10\x4d"),
+        ("opa-producer-absent", OPA, "-", "no producer_id (S4.21 5b-2)", own_producer_answer(producer=b"")),
+        ("opa-producer-zero", OPA, "-", "a producer_id all zero (S4.21 5b-2)", own_producer_answer(producer=bytes(16))),
+        ("opa-producer-15", OPA, "-", "a producer_id of 15 bytes (S4.21 5b-2)", own_producer_answer(producer=PRODUCER[:15])),
+        ("opa-index-65536", OPA, "-", "producer_index 65536 (S4.21 5b-2)", own_producer_answer(index=65536)),
+        ("opa-generation-0", OPA, "-", "assignment_generation 0 (omitted) (S4.21 5b-2)", own_producer_answer(gen=0)),
     ]
     return [(n, op, ctx, "ok", why, b) for n, op, ctx, why, b in ok] + \
            [(n, op, ctx, "reject", why, b) for n, op, ctx, why, b in bad]

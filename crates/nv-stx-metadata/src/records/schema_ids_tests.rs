@@ -29,9 +29,14 @@ const BODIES: &[(&str, u16)] = bodies![
     backup::BackupCoverage,
     backup::BackupKeyDependency,
     backup_policy::BackupPolicy,
+    backup_state::BackupState,
+    backup_state::Checkpoint,
     bucket_limits::BucketLimitsDocument,
+    budget_grant::BudgetGrant,
+    budget_grant::GrantInstance,
     cluster_bootstrap::ClusterBootstrap,
     system_first_grant::SystemFirstGrant,
+    system_root::SystemRoot,
     cluster_membership::ClusterMembership,
     cluster_session::ClusterSessionRecord,
     cluster_session::CredentialHashIndexRecord,
@@ -39,6 +44,7 @@ const BODIES: &[(&str, u16)] = bodies![
     credential::S3CredentialBody,
     delete_mark::DeleteMarkFloor,
     delete_mark::UnstampedDeleteMark,
+    meta_roll_lease::MetaRollLease,
     deployment_gc::DeploymentDescriptor,
     deployment_gc::GcCoordinatorLease,
     deployment_gc::ProtectedTimestampLease,
@@ -49,6 +55,7 @@ const BODIES: &[(&str, u16)] = bodies![
     destination_grant::DestinationGrant,
     folder_security::FolderSecurity,
     folder_security::SecurityDescriptorBody,
+    held_key_marker::HeldKeyMarker,
     idempotency::IdempotencyRecord,
     identity_mapping::IdentityMapping,
     identity_mapping::SidLookup,
@@ -94,6 +101,7 @@ const BODIES: &[(&str, u16)] = bodies![
     publication::VersionReleaseRow,
     quota::QuotaReservation,
     quota::UsageCounterShard,
+    usage_delta::UsageDelta,
     record_directory::RecordDirectoryEntry,
     record_directory::RecordOwner,
     record_directory::RecordPin,
@@ -203,4 +211,9 @@ fn every_schema_id_is_unique() {
     // infrastructure DeleteMarkFloor 0x24 body
     assert_eq!(by_id.get(&0x0348), Some(&vec!["UnstampedDeleteMark"]));
     assert_eq!(by_id.get(&0x0349), Some(&vec!["DeleteMarkFloor"]));
+    // S6.23 MAJOR-B (nv-stx5's yes of 18 November 2026, H2 ruled (A)): 0x034A is the namespace HeldKeyMarker 0x1D body
+    assert_eq!(by_id.get(&0x034A), Some(&vec!["HeldKeyMarker"]));
+    // OQ-D0-17 (B) slice 3, pilot HIGH-2 (0x034A-0x034D claimed by open branches): 0x034E is the infrastructure
+    // MetaRollLease 0x25 body
+    assert_eq!(by_id.get(&0x034E), Some(&vec!["MetaRollLease"]));
 }

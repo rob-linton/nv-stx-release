@@ -396,7 +396,13 @@ mod author_unit_tests {
     fn unit_only_a_2xx_is_a_delivery() {
         assert!(delivered(200) && delivered(204) && delivered(299));
         // a redirect is never followed, so it is not a delivery
-        assert!(!delivered(301) && !delivered(308) && !delivered(404) && !delivered(500) && !delivered(199));
+        assert!(
+            !delivered(301)
+                && !delivered(308)
+                && !delivered(404)
+                && !delivered(500)
+                && !delivered(199)
+        );
     }
 
     #[test]

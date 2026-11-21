@@ -278,6 +278,56 @@ pub struct DataIoStats {
     pub direct_write_refused: bool,
     /// S6.27 c): the write-refusal WARNs logged (one at most per pool).
     pub direct_write_refusal_warns: u64,
+    /// S6.27 C1 instrument: records written buffered with direct writes on, because they are below
+    /// `direct_min_bytes`.
+    pub buffered_below_min: u64,
+    /// S6.27 C1 instrument: records written buffered because direct writes are off for their batch (the pool's
+    /// `data_write_direct`, or the batch's hint).
+    pub buffered_direct_off: u64,
+    /// S6.27 C1 instrument: records written buffered for any other reason (the pool latched to buffered writes, no
+    /// direct descriptor, or this record's direct write refused). Unaligned records are `direct_write_unaligned`.
+    pub buffered_other: u64,
+    /// S6.27 C1 instrument: stored bytes of the records written `O_DIRECT`.
+    pub direct_write_bytes: u64,
+    /// S6.27 C1 instrument: stored bytes of the records written buffered, whatever the reason.
+    pub buffered_write_bytes: u64,
+    /// S6.27 C1 instrument: records written, by stored length; bucket `i` counts lengths in
+    /// `[WRITE_SIZE_BOUNDS[i - 1], WRITE_SIZE_BOUNDS[i])` (0 below the first bound, the last at or above the last).
+    pub write_size_hist: [u64; WRITE_SIZE_BUCKETS],
+}
+
+/// S6.27 C1 instrument: the write-size histogram's bucket bounds in stored bytes: 4 KiB, 64 KiB, 256 KiB, 1 MiB,
+/// 4 MiB, 16 MiB, 64 MiB.
+pub const WRITE_SIZE_BOUNDS: [u64; 7] = [
+    4096,
+    64 << 10,
+    256 << 10,
+    1 << 20,
+    4 << 20,
+    16 << 20,
+    64 << 20,
+];
+/// S6.27 C1 instrument: the histogram's bucket count, one more than its bounds.
+pub const WRITE_SIZE_BUCKETS: usize = 8;
+
+/// S6.27 C1 instrument: the histogram bucket of a record of `stored` bytes.
+pub(crate) fn write_size_bucket(stored: u64) -> usize {
+    WRITE_SIZE_BOUNDS.partition_point(|&b| b <= stored)
+}
+
+/// S6.27 C1 instrument: how one record was written, for the per-reason counters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WriteWay {
+    /// `O_DIRECT`.
+    Direct,
+    /// Buffered: over the threshold but its span is not page-aligned (counted in `direct_write_unaligned`).
+    Unaligned,
+    /// Buffered: below `direct_min_bytes` with direct writes on.
+    BelowMin,
+    /// Buffered: direct writes off for the batch.
+    Off,
+    /// Buffered: latched, no descriptor, or this record's direct write refused.
+    Other,
 }
 
 /// One direct I/O page, the bounce buffer's unit: each iovec gets an aligned base and length with no unsafe.
@@ -323,6 +373,12 @@ pub(crate) struct PoolIo {
     direct_writes: AtomicU64,
     direct_write_unaligned: AtomicU64,
     write_refusal_warns: AtomicU64,
+    buffered_below_min: AtomicU64,
+    buffered_direct_off: AtomicU64,
+    buffered_other: AtomicU64,
+    direct_write_bytes: AtomicU64,
+    buffered_write_bytes: AtomicU64,
+    write_size_hist: [AtomicU64; WRITE_SIZE_BUCKETS],
 }
 
 /// A direct read that did not complete: refused by the filesystem (serve it buffered and latch), or failed.
@@ -366,6 +422,12 @@ impl PoolIo {
             direct_writes: AtomicU64::new(0),
             direct_write_unaligned: AtomicU64::new(0),
             write_refusal_warns: AtomicU64::new(0),
+            buffered_below_min: AtomicU64::new(0),
+            buffered_direct_off: AtomicU64::new(0),
+            buffered_other: AtomicU64::new(0),
+            direct_write_bytes: AtomicU64::new(0),
+            buffered_write_bytes: AtomicU64::new(0),
+            write_size_hist: core::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
 
@@ -410,6 +472,44 @@ impl PoolIo {
 
     pub(crate) fn counted_unaligned_write(&self) {
         self.direct_write_unaligned.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// S6.27 C1 instrument: why a record [`Self::writes_direct`] refused goes buffered (checked in its order).
+    pub(crate) fn buffered_why(&self, stored: u64, hint: WriteIo) -> WriteWay {
+        let on = match hint {
+            WriteIo::Pool => self.cfg.write_direct,
+            WriteIo::Direct => true,
+            WriteIo::Buffered => false,
+        };
+        if !on {
+            WriteWay::Off
+        } else if stored < self.cfg.direct_min_bytes {
+            WriteWay::BelowMin
+        } else {
+            WriteWay::Other
+        }
+    }
+
+    /// S6.27 C1 instrument: one record of `stored` bytes written `way`, after its write returned; counters only.
+    pub(crate) fn counted_write(&self, stored: u64, way: WriteWay) {
+        if let Some(b) = self.write_size_hist.get(write_size_bucket(stored)) {
+            b.fetch_add(1, Ordering::Relaxed);
+        }
+        let reason = match way {
+            WriteWay::Direct => {
+                self.direct_write_bytes.fetch_add(stored, Ordering::Relaxed);
+                return;
+            }
+            WriteWay::Unaligned => None,
+            WriteWay::BelowMin => Some(&self.buffered_below_min),
+            WriteWay::Off => Some(&self.buffered_direct_off),
+            WriteWay::Other => Some(&self.buffered_other),
+        };
+        if let Some(c) = reason {
+            c.fetch_add(1, Ordering::Relaxed);
+        }
+        self.buffered_write_bytes
+            .fetch_add(stored, Ordering::Relaxed);
     }
 
     /// The mode a read of `len` bytes takes: below the threshold, or on a latched pool for `direct`, buffered.
@@ -526,6 +626,16 @@ impl PoolIo {
             direct_write_unaligned: self.direct_write_unaligned.load(Ordering::Relaxed),
             direct_write_refused: self.write_refused.load(Ordering::Acquire),
             direct_write_refusal_warns: self.write_refusal_warns.load(Ordering::Relaxed),
+            buffered_below_min: self.buffered_below_min.load(Ordering::Relaxed),
+            buffered_direct_off: self.buffered_direct_off.load(Ordering::Relaxed),
+            buffered_other: self.buffered_other.load(Ordering::Relaxed),
+            direct_write_bytes: self.direct_write_bytes.load(Ordering::Relaxed),
+            buffered_write_bytes: self.buffered_write_bytes.load(Ordering::Relaxed),
+            write_size_hist: core::array::from_fn(|i| {
+                self.write_size_hist
+                    .get(i)
+                    .map_or(0, |c| c.load(Ordering::Relaxed))
+            }),
         }
     }
 
@@ -589,6 +699,15 @@ impl PoolIo {
             Ok(fd) => fd,
             Err(e) if refusal(e) => {
                 self.refuse(e, "open");
+                return Ok(None);
+            }
+            // operator order (19 November 2026): at the fd limit this one read is served buffered through the
+            // descriptor it already holds; the pool is not latched and no client sees an error
+            Err(e @ (Errno::MFILE | Errno::NFILE)) => {
+                tracing::warn!(
+                    errno = e.raw_os_error(),
+                    "cp-014: the process is at its fd limit; this read is served buffered without its O_DIRECT descriptor"
+                );
                 return Ok(None);
             }
             Err(e) => return Err(open_err(e)),

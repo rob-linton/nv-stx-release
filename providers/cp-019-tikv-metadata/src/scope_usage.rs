@@ -8,7 +8,8 @@
 //!   PUT whose W1 ran before the limit (R2). A bucket counts as counted only when its records prove its counter has
 //!   covered every byte since the bucket was created: (S4.19 PR-A) shard 0's `coverage` SINCE_CREATE, written by a
 //!   create while metering is on. Every other bucket is uncounted: the coverage is `complete` only when no live bucket
-//!   is uncounted, and `committed` and `reserved` are a lower bound (the counters that exist) otherwise. An uncounted
+//!   is uncounted, and `committed` and `reserved` are advisory (the counters that exist; (M32) not a bound once
+//!   unfolded delta rows may be negative) otherwise. An uncounted
 //!   bucket is never reported as 0.
 //! - **One snapshot.** The namespace's own BucketRecord `0x03` rows and their counters are read in one transaction
 //!   that writes nothing. A counter that does not decode leaves its bucket uncounted (and is logged); a failed read is
@@ -25,9 +26,12 @@
 //! co-owner nv-stx3's condition on owners[]):
 //! - **Every shard.** A bucket's level is the sum of every UsageCounterShard `0x61` row present under its prefix (one
 //!   bounded range read, never an assumed shard count; a metered unlimited bucket counts on 8 shards). A sum below
-//!   zero is corruption: refused for that bucket (uncounted and logged), never clamped.
+//!   zero is corruption: refused for that bucket (uncounted and logged), never clamped. (S4.19 metering-on follow-up,
+//!   C1) plus every unfolded UsageDelta `0x64` row of the bucket (a metered growth not yet folded into shard 0), read in
+//!   the same snapshot; a bucket with more unfolded rows than one read takes (C4) is uncounted, its rows read a lower
+//!   bound.
 //! - **Coverage.** A bucket is counted only when its shard 0 says `coverage` SINCE_CREATE (it was created while
-//!   metering was on, and nothing since dropped it); any other bucket is uncounted, its sum only a lower bound.
+//!   metering was on, and nothing since dropped it); any other bucket is uncounted, its sum only advisory.
 //! - **owners[].** Per `BucketRecord.owner_principal`, the sum of its buckets' levels, summed here at read time (no
 //!   owner counter exists), `counted` only when every one of its buckets is counted. An owner is listed only when it
 //!   is a principal homed in the caller's own tenant (its Principal `0x04` row under the scope's tenant, one exact
@@ -44,8 +48,9 @@ use nv_stx_metadata::authority::{
 use nv_stx_metadata::records::cluster_session::PrincipalRecord;
 use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState};
 use nv_stx_metadata::records::quota::{
-    COVERAGE_SINCE_CREATE, MAX_SHARDS, UsageCounterShard, sum_shards,
+    COVERAGE_SINCE_CREATE, MAX_SHARDS, UsageCounterShard, sum_usage,
 };
+use nv_stx_metadata::usage_deltas;
 use nv_stx_types::id::{BucketId, PrincipalId, TenantId};
 
 use crate::bucket_admin::{BucketAdminTxn, integrity};
@@ -62,7 +67,7 @@ pub struct NamespaceUsage {
     /// Those of them whose counters are not proven to cover all their bytes (coverage not SINCE_CREATE, or a counter
     /// that does not decode or sums below zero).
     pub uncounted_buckets: u64,
-    /// The sum of the counters' committed bytes: exact when `uncounted_buckets` is 0, a lower bound otherwise.
+    /// The sum of the counters' committed bytes: exact when `uncounted_buckets` is 0, advisory (not a bound) otherwise.
     pub committed: u64,
     /// The sum of the counters' reserved bytes, under the same rule.
     pub reserved: u64,
@@ -77,7 +82,7 @@ pub struct OwnerUsage {
     pub owner: PrincipalId,
     /// Its live and deleting buckets in the namespace.
     pub buckets: u64,
-    /// The sum of those buckets' committed bytes: exact when `counted`, a lower bound otherwise.
+    /// The sum of those buckets' committed bytes: exact when `counted`, advisory (not a bound) otherwise.
     pub committed: u64,
     /// The sum of their reserved bytes, under the same rule.
     pub reserved: u64,
@@ -189,11 +194,60 @@ async fn level_of<T: BucketAdminTxn>(
         return Ok(None);
     }
     let shards = rows.iter().filter(|(k, _)| k.dimension == dimension);
-    // SEAM-21 INV-ADM-03: (nv-stx8 condition (d)) a sum below zero is corruption: refused, never clamped
-    let sum = match sum_shards(shards.clone().map(|(_, v)| &v.record)) {
+    // SEAM-21 INV-ADM-03: (S4.19 metering-on follow-up, C1) the bucket's unfolded UsageDelta 0x64 rows, read in this
+    // same snapshot: its usage is the shards plus the deltas
+    let deltas = match usage_deltas::snapshot_sum(txn, bucket, dimension).await {
+        Ok(d) => d,
+        // SEAM-21 INV-ADM-43: a delta that does not decode leaves its bucket uncounted, never 0
+        Err(e) if record_fault(&e) => {
+            tracing::error!(code = %e.code(), "md.usage: a bucket's usage deltas do not decode; reported uncounted");
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    if !deltas.complete {
+        // C4: more unfolded deltas than one read takes. SEAM-21 INV-ADM-43: SEAM-21 owner ruling, nv-stx8, 21 Nov 2026
+        // (M32, signed UsageDelta, review M1): the rows read are signed, so their partial sum is left out and the figure
+        // is the shards alone; with signed rows it is not a bound when complete=false (neither lower nor upper), and
+        // it is reported uncounted, never as exact
+        tracing::warn!(
+            rows = deltas.rows,
+            "md.usage: a bucket holds more unfolded usage deltas than one read takes; reported uncounted"
+        );
+        let committed = shards
+            .clone()
+            .map(|(_, v)| i128::from(v.record.committed))
+            .sum::<i128>()
+            .max(0);
+        let reserved = shards
+            .clone()
+            .fold(0u64, |r, (_, v)| r.saturating_add(v.record.reserved));
+        return Ok(Some(Level {
+            committed: u64::try_from(committed).unwrap_or(u64::MAX),
+            reserved,
+            counted: false,
+        }));
+    }
+    // SEAM-21 INV-ADM-43: SEAM-21 owner ruling, nv-stx8, 21 Nov 2026 (M32, signed UsageDelta), condition (5): a
+    // COMPLETE sum below zero (a race of two frees of bytes never counted, now that a metered decrement may be a
+    // negative row) reads as uncounted (`counted: false`, adding nothing to the namespace's sums), with one WARN for
+    // this bucket in this pass (one `level_of` per bucket per tally): never a negative or silently exact number
+    let total = shards
+        .clone()
+        .map(|(_, v)| i128::from(v.record.committed))
+        .sum::<i128>()
+        .saturating_add(deltas.sum);
+    if total < 0 {
+        tracing::warn!(
+            rows = deltas.rows,
+            "md.usage: a bucket's complete usage sums below zero; reported uncounted"
+        );
+        return Ok(None);
+    }
+    let sum = match sum_usage(shards.clone().map(|(_, v)| &v.record), deltas.sum) {
         Ok(s) => s,
         Err(_) => {
-            tracing::error!("md.usage: a bucket's usage shards sum below zero; reported uncounted");
+            tracing::error!("md.usage: a bucket's usage counters overflow; reported uncounted");
             return Ok(None);
         }
     };
@@ -264,7 +318,7 @@ async fn tally<T: BucketAdminTxn>(
         usage.buckets = usage.buckets.saturating_add(1);
         let level = level_of(txn, &key.bucket).await?;
         // SEAM-21 OD-ADM-03: (owner ruling (B), condition 2; S4.19 PR-A) a bucket not proven counted since its
-        // creation is uncounted, and its counters, where they decode, only add to the lower bound
+        // creation is uncounted, and its counters, where they decode, only add to the advisory sum
         let counted = level.as_ref().is_some_and(|l| l.counted);
         if !counted {
             usage.uncounted_buckets = usage.uncounted_buckets.saturating_add(1);

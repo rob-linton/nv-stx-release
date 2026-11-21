@@ -28,6 +28,10 @@
 //!   a release that dies on every first call is not relaunched for every request. A worker that has answered is
 //!   replaced at once when it fails, and the backoff starts again from [`RESTART_BACKOFF_MIN`] only once a worker has
 //!   answered.
+//! - **A retired release is never served again** ([`WorkerSupervisor::retire_release`]; the SEAM-19 ruling of
+//!   20 November 2026 on withdrawn plugin releases). The host retires a release when a dispatch finds it withdrawn:
+//!   the call in flight finishes with its own answer, then its worker is ended; every later call on that release is
+//!   refused `EXT_PROVIDER_UNAVAILABLE`, and no worker of it is launched again on this supervisor.
 //!
 //! One lock serialises dispatch to the worker: a worker serves one invocation at a time in this slice (the warm pool
 //! of §3.21 is later).
@@ -44,17 +48,26 @@
 //!   be signalled (another account's unit) is killed through its own [`LiveWorker::kill`] before the call instead.
 //!
 //! A call whose hook and key match no arm, and every call in a build without the feature, runs unchanged.
+//!
+//! **Plugin-work counters** (WP-D2-04 task 7; SEAM-16 §3.25): with [`WorkerSupervisor::with_meters`], every call that
+//! reached a running worker (whatever it answered, but not an input the worker's wire could not carry) is counted in
+//! the broker's [`PluginMeters`] at the same one call site, keyed from the worker key (namespace, binding, generation)
+//! and the caller's [`InvocationCharge`], with what the broker observed of it ([`LiveWorker::usage`]). A call with no
+//! charge, or on a key with no namespace or binding (a fixed development key), is not counted.
 
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nv_stx_extension_api::dispatch::{
-    BindingRef, CandidateView, HookDispatcher, MetadataView, PrePublishOutcome,
+    BindingRef, CandidateView, HookDispatcher, MetadataView, PrePublishOutcome, WindowView,
 };
 use nv_stx_extension_api::errors::ExtError;
 use nv_stx_extension_api::hooks::{GateOutcome, HookId};
 use nv_stx_extension_api::plan::{PlanOperation, PlanRef};
 
+pub use crate::broker::meters::InvocationCharge;
+use crate::broker::meters::{InvocationUsage, PluginMeters, PluginSeries};
 pub use crate::rpc::hello::BindingConfigOffer;
 use nv_stx_types::context::RequestContext;
 
@@ -213,7 +226,41 @@ pub trait LiveWorker: Send {
         let _ = (hook, input, deadline);
         Err(ExtError::ProviderUnavailable)
     }
+    /// Runs one `put.inspect` gate on one window of a PUT's body (S3.8 slice 8, M1 bounded inspection: the first
+    /// window). An `Err` is a gate failure, never a pass. A worker whose wire cannot carry it answers
+    /// `EXT_PROVIDER_UNAVAILABLE` (the default), which fails closed.
+    fn inspect(
+        &mut self,
+        hook: HookId,
+        input: WindowView<'_>,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        let _ = (hook, input, deadline);
+        Err(ExtError::ProviderUnavailable)
+    }
+    /// (S3.8 correlated state) Sets, or with `None` clears, the request the next gates are for: they send its
+    /// correlation and reach its context on that key (SEAM-16 §3.11). The default ignores it: a worker that cannot
+    /// carry it sends no correlation, and its state calls on that key answer as before.
+    fn set_request(&mut self, request: Option<crate::broker::state::RequestState>) {
+        let _ = request;
+    }
+    /// (WP-D2-04 task 7) What the broker observed of the last call, from its session ([`InvocationUsage`]; nothing by
+    /// default). Never a figure the worker reported (SEAM-16 INV-EXT-61).
+    fn usage(&self) -> InvocationUsage {
+        InvocationUsage::default()
+    }
     /// Kills and reaps the process now. Idempotent.
+    /// (S2.8) Runs the worker's `config.validate` callback on `query` within `deadline` (SEAM-16 §3.22.5, SEAM-17
+    /// §3.16.6 step 8). `Ok` is the verdict the worker stated explicitly; every `Err` is an unavailable validator, never
+    /// valid (SEAM-17 INV-MGT-39). A worker whose wire cannot carry it answers `EXT_PROVIDER_UNAVAILABLE` (the default).
+    fn config_validate(
+        &mut self,
+        query: &crate::rpc::callback::ValidateQuery,
+        deadline: Duration,
+    ) -> Result<crate::rpc::callback::ValidateVerdict, ExtError> {
+        let _ = (query, deadline);
+        Err(ExtError::ProviderUnavailable)
+    }
     fn kill(&mut self);
 }
 
@@ -260,9 +307,20 @@ impl State {
 pub struct WorkerSupervisor<L> {
     launcher: L,
     state: Mutex<State>,
+    /// (S3.8) The live contexts of the requests this binding's hooks gate: a request's `put.admit` opens its context,
+    /// its `object.pre-publish` takes it (SEAM-16 §3.11).
+    requests: crate::broker::state::RequestContexts,
     /// The armed failpoints, each with its hook and object-key prefix (module docs, "Failpoints").
     #[cfg(feature = "dev-failpoints")]
     faults: Vec<FaultArm>,
+    /// (WP-D2-04 task 7) The broker's plugin-work counters; `None`: nothing is counted (module docs).
+    meters: Option<Arc<PluginMeters>>,
+    /// The release digests retired here ([`Self::retire_release`]): no call on a key of one starts, and a worker
+    /// serving one is ended once its call in flight returns. Its own lock, never held across a call, so retiring
+    /// never waits for a worker.
+    retired: Mutex<Vec<[u8; 32]>>,
+    /// Whether [`Self::retired`] holds any digest: the call path reads this flag alone until a release is retired.
+    any_retired: AtomicBool,
 }
 
 /// Whether `e` leaves the worker unusable: everything but a typed answer from the hook's author, the launcher's own
@@ -290,11 +348,149 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
                 backoff: RESTART_BACKOFF_MIN,
                 served: false,
             }),
+            requests: crate::broker::state::RequestContexts::new(),
             #[cfg(feature = "dev-failpoints")]
             faults: Vec::new(),
+            meters: None,
+            retired: Mutex::new(Vec::new()),
+            any_retired: AtomicBool::new(false),
         }
     }
 
+    /// Retires release `digest` on this supervisor (the SEAM-19 ruling of 20 November 2026, nv-stx3, (ii): a withdrawn
+    /// release stops node-wide within one request). From now on:
+    /// - a call on a key of that release is refused `EXT_PROVIDER_UNAVAILABLE` before it reaches a worker, and no
+    ///   worker of it is launched again: a warm worker is never reused;
+    /// - a call already in flight on its worker finishes and returns its own answer; then the worker is ended (killed)
+    ///   before the supervisor's lock is released, and it is never asked again;
+    /// - an idle worker of it is ended now.
+    ///
+    /// Never blocks on a worker: it marks the release under its own lock, then ends the worker only when the dispatch
+    /// lock is free (no call in flight); a call in flight ends it itself, as it returns. Returns whether a worker was
+    /// ended here.
+    pub fn retire_release(&self, digest: &[u8; 32]) -> bool {
+        if let Ok(mut r) = self.retired.lock()
+            && !r.contains(digest)
+        {
+            r.push(*digest);
+        }
+        self.any_retired.store(true, Ordering::Release);
+        // idle: end it now; busy: the call in flight ends it as it returns (`serve`)
+        match self.state.try_lock() {
+            Ok(mut s) if s.key.is_some_and(|(k, _)| k.digest == *digest) && s.worker.is_some() => {
+                s.end_worker();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether release `digest` is retired here ([`Self::retire_release`]); a poisoned lock reads as retired (fail
+    /// closed).
+    fn is_retired(&self, digest: &[u8; 32]) -> bool {
+        self.any_retired.load(Ordering::Acquire)
+            && self.retired.lock().map_or(true, |r| r.contains(digest))
+    }
+
+    /// How many request contexts are live (S3.8; diagnostics and tests).
+    pub fn live_requests(&self) -> usize {
+        self.requests.len()
+    }
+
+    /// Counts every worker call in `meters`, the broker's plugin-work counters (module docs, "Plugin-work counters").
+    #[must_use]
+    pub fn with_meters(mut self, meters: Arc<PluginMeters>) -> Self {
+        self.meters = Some(meters);
+        self
+    }
+
+    /// As [`Self::gate_configured`], for the request `ctx` (S3.8 correlated state): a `put.admit` is sent the request's
+    /// correlation and reaches its context, opened here when it has none; any other gate (a GET's `get.admit`, which no
+    /// pre-publish follows) opens none, so it never takes a slot from a PUT in flight. `ctx`'s object key is the
+    /// failpoints' key, and the call is charged to `ctx` ([`charge_of`]).
+    ///
+    /// # Errors
+    /// As [`Self::gate`].
+    pub fn gate_request(
+        &self,
+        key: &WorkerKey,
+        config: &BindingConfigOffer,
+        ctx: &RequestContext,
+        hook: HookId,
+        input: MetadataView<'_>,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        let request = (hook.name() == "put.admit")
+            .then(|| self.requests.open(correlation_of(ctx)))
+            .flatten();
+        let charge = charge_of(ctx);
+        self.gate_on(
+            key,
+            config,
+            object_key(ctx),
+            Some(&charge),
+            hook,
+            input,
+            deadline,
+            request,
+        )
+    }
+
+    /// As [`Self::pre_publish_configured`], for the request `ctx` (S3.8 correlated state): the request's last hook, so
+    /// it takes the request's context (what its `put.admit` stored there), which ends with this call. Charged to `ctx`.
+    ///
+    /// # Errors
+    /// As [`Self::gate`]; every `Err` is a refusal, never a publish.
+    pub fn pre_publish_request(
+        &self,
+        key: &WorkerKey,
+        config: &BindingConfigOffer,
+        ctx: &RequestContext,
+        hook: HookId,
+        input: CandidateView<'_>,
+        deadline: Duration,
+    ) -> Result<PrePublishOutcome, ExtError> {
+        let request = self.requests.take(correlation_of(ctx));
+        let charge = charge_of(ctx);
+        self.serve(
+            key,
+            config,
+            Some(hook),
+            Some(input.key),
+            Some(&charge),
+            deadline,
+            |w, d| in_request(w, request, |w| w.pre_publish(hook, input, d)),
+        )
+    }
+
+    /// Runs one `put.inspect` gate on one window of the request `ctx`'s body on the worker for `key` (S3.8 slice 8),
+    /// starting or replacing it first when needed, as [`Self::gate`] does: the same worker that answers the binding's
+    /// `put.admit` (INV-EXT-29). It reaches the request's context, which its `put.admit` opened (its pre-publish takes
+    /// it); it opens none. Charged to `ctx`.
+    ///
+    /// # Errors
+    /// As [`Self::gate`]; every `Err` refuses the PUT, never a pass.
+    pub fn inspect_request(
+        &self,
+        key: &WorkerKey,
+        config: &BindingConfigOffer,
+        ctx: &RequestContext,
+        hook: HookId,
+        input: WindowView<'_>,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        let request = self.requests.find(correlation_of(ctx));
+        let charge = charge_of(ctx);
+        self.serve(
+            key,
+            config,
+            Some(hook),
+            Some(input.key),
+            Some(&charge),
+            deadline,
+            |w, d| in_request(w, request, |w| w.inspect(hook, input, d)),
+        )
+    }
     /// Arms `faults`, each for the calls of its hook (or of every hook) whose object key starts with its (non-empty)
     /// prefix; an empty prefix arms nothing (module docs, "Failpoints").
     #[cfg(feature = "dev-failpoints")]
@@ -337,10 +533,18 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         input: MetadataView<'_>,
         deadline: Duration,
     ) -> Result<GateOutcome, ExtError> {
-        self.gate_configured(key, &BindingConfigOffer::default(), hook, input, deadline)
+        self.gate_configured(
+            key,
+            &BindingConfigOffer::default(),
+            None,
+            hook,
+            input,
+            deadline,
+        )
     }
 
-    /// As [`Self::gate`], on the worker for `key` launched with the binding's settings `config` (S4.23 slice 1c).
+    /// As [`Self::gate`], on the worker for `key` launched with the binding's settings `config` (S4.23 slice 1c),
+    /// charged to `charge` when given (module docs, "Plugin-work counters").
     ///
     /// # Errors
     /// As [`Self::gate`].
@@ -348,26 +552,30 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         &self,
         key: &WorkerKey,
         config: &BindingConfigOffer,
+        charge: Option<&InvocationCharge>,
         hook: HookId,
         input: MetadataView<'_>,
         deadline: Duration,
     ) -> Result<GateOutcome, ExtError> {
-        self.gate_on(key, config, None, hook, input, deadline)
+        self.gate_on(key, config, None, charge, hook, input, deadline, None)
     }
 
     /// As [`Self::gate_configured`], for the request on the object key `object`, when it names one (the failpoints'
-    /// key; module docs).
+    /// key; module docs), charged to `charge` when given (module docs, "Plugin-work counters").
+    #[allow(clippy::too_many_arguments)] // the call's key, settings, failpoint key, charge, hook, input, deadline and request
     fn gate_on(
         &self,
         key: &WorkerKey,
         config: &BindingConfigOffer,
         object: Option<&[u8]>,
+        charge: Option<&InvocationCharge>,
         hook: HookId,
         input: MetadataView<'_>,
         deadline: Duration,
+        request: Option<crate::broker::state::RequestState>,
     ) -> Result<GateOutcome, ExtError> {
-        self.serve(key, config, hook, object, deadline, |w, d| {
-            w.gate(hook, input, d)
+        self.serve(key, config, Some(hook), object, charge, deadline, |w, d| {
+            in_request(w, request, |w| w.gate(hook, input, d))
         })
     }
 
@@ -407,9 +615,30 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         deadline: Duration,
         lease: Option<&dyn crate::broker::job::JobLease>,
     ) -> Result<(), ExtError> {
-        self.serve(key, config, hook, Some(object.key), deadline, |w, d| {
-            w.observe(hook, object, d, lease)
-        })
+        self.observe_on(key, config, None, hook, object, deadline, lease)
+    }
+
+    /// As [`Self::observe_configured`], charged to `charge` when given (module docs, "Plugin-work counters").
+    #[allow(clippy::too_many_arguments)]
+    fn observe_on(
+        &self,
+        key: &WorkerKey,
+        config: &BindingConfigOffer,
+        charge: Option<&InvocationCharge>,
+        hook: HookId,
+        object: ObservedObject<'_>,
+        deadline: Duration,
+        lease: Option<&dyn crate::broker::job::JobLease>,
+    ) -> Result<(), ExtError> {
+        self.serve(
+            key,
+            config,
+            Some(hook),
+            Some(object.key),
+            charge,
+            deadline,
+            |w, d| w.observe(hook, object, d, lease),
+        )
     }
 
     /// Runs one `object.pre-publish` gate on the worker for `key` (S3.8 slice 3), starting or replacing it first when
@@ -425,18 +654,32 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         input: CandidateView<'_>,
         deadline: Duration,
     ) -> Result<PrePublishOutcome, ExtError> {
+        self.pre_publish_on(key, None, hook, input, deadline)
+    }
+
+    /// As [`Self::pre_publish`], charged to `charge` when given (module docs, "Plugin-work counters").
+    fn pre_publish_on(
+        &self,
+        key: &WorkerKey,
+        charge: Option<&InvocationCharge>,
+        hook: HookId,
+        input: CandidateView<'_>,
+        deadline: Duration,
+    ) -> Result<PrePublishOutcome, ExtError> {
         self.serve(
             key,
             &BindingConfigOffer::default(),
-            hook,
+            Some(hook),
             Some(input.key),
+            charge,
             deadline,
             |w, d| w.pre_publish(hook, input, d),
         )
     }
 
     /// As [`Self::pre_publish`], on the worker for `key` launched with the binding's settings `config` (S2.7 3e: the
-    /// same worker, and the same settings, as the binding's `put.admit`; INV-EXT-29).
+    /// same worker, and the same settings, as the binding's `put.admit`; INV-EXT-29), charged to `charge` when given
+    /// (module docs, "Plugin-work counters").
     ///
     /// # Errors
     /// As [`Self::gate`]; every `Err` is a refusal, never a publish.
@@ -444,25 +687,54 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         &self,
         key: &WorkerKey,
         config: &BindingConfigOffer,
+        charge: Option<&InvocationCharge>,
         hook: HookId,
         input: CandidateView<'_>,
         deadline: Duration,
     ) -> Result<PrePublishOutcome, ExtError> {
-        self.serve(key, config, hook, Some(input.key), deadline, |w, d| {
-            w.pre_publish(hook, input, d)
+        self.serve(
+            key,
+            config,
+            Some(hook),
+            Some(input.key),
+            charge,
+            deadline,
+            |w, d| w.pre_publish(hook, input, d),
+        )
+    }
+
+    /// (S2.8) Runs the `config.validate` callback on `query` on the worker for `key`, starting or replacing it first when
+    /// needed, as [`Self::gate`] does. The worker is launched with `config` as its configuration: the caller offers the
+    /// configuration the binding has now (none for a binding not yet created), never the candidate under validation.
+    ///
+    /// # Errors
+    /// `ProviderUnavailable` when no worker for `key` can run now; the worker's own error otherwise. Every `Err` is an
+    /// unavailable validator for the caller, never a valid candidate (SEAM-17 INV-MGT-39).
+    pub fn validate_configured(
+        &self,
+        key: &WorkerKey,
+        config: &BindingConfigOffer,
+        query: &crate::rpc::callback::ValidateQuery,
+        deadline: Duration,
+    ) -> Result<crate::rpc::callback::ValidateVerdict, ExtError> {
+        self.serve(key, config, None, None, None, deadline, |w, d| {
+            w.config_validate(query, d)
         })
     }
 
     /// Runs `call` with `deadline` on the worker for `key` with the settings `config`, starting or replacing it first
     /// when needed (module rules). `hook` and `object` (the object key the call is for, when it has one) name the call
     /// for the failpoints: one armed for them acts here, the one call site every hook shares (module docs,
-    /// "Failpoints").
+    /// "Failpoints"). A configuration callback names no hook and no object, so no failpoint acts on it. With a `charge`,
+    /// a call that reached the worker is counted here too (module docs, "Plugin-work counters").
+    #[allow(clippy::too_many_arguments)]
     fn serve<O>(
         &self,
         key: &WorkerKey,
         config: &BindingConfigOffer,
-        hook: HookId,
+        hook: Option<HookId>,
         object: Option<&[u8]>,
+        charge: Option<&InvocationCharge>,
         deadline: Duration,
         call: impl FnOnce(&mut dyn LiveWorker, Duration) -> Result<O, ExtError>,
     ) -> Result<O, ExtError> {
@@ -470,6 +742,14 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
             .state
             .lock()
             .map_err(|_| ExtError::ProviderUnavailable)?;
+        // Rule (SEAM-19 ruling of 20 Nov 2026, nv-stx3, (ii)): a retired release is never served again, by a warm
+        // worker or a new one; its worker, if one is still up, is ended here
+        if self.is_retired(&key.digest) {
+            if s.key.is_some_and(|(k, _)| k.digest == key.digest) {
+                s.end_worker();
+            }
+            return Err(ExtError::ProviderUnavailable);
+        }
         // SEAM-16 INV-EXT-29: a worker serves one (binding, generation, release) and the settings it was launched
         // with; another key or other settings end it
         let want = (*key, config.digest());
@@ -500,8 +780,8 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         }
         let w = s.worker.as_mut().ok_or(ExtError::ProviderUnavailable)?;
         #[cfg(feature = "dev-failpoints")]
-        let out = match self.fault_at(hook, object) {
-            Some(f @ CallFault::HookTimeout) => {
+        let out = match hook.and_then(|h| self.fault_at(h, object).map(|f| (f, h))) {
+            Some((f @ CallFault::HookTimeout, hook)) => {
                 tracing::warn!(
                     failpoint = f.name(),
                     hook = hook.name(),
@@ -510,7 +790,7 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
                 );
                 call(w.as_mut(), Duration::ZERO)
             }
-            Some(f @ CallFault::WorkerKill) => {
+            Some((f @ CallFault::WorkerKill, hook)) => {
                 tracing::warn!(
                     failpoint = f.name(),
                     hook = hook.name(),
@@ -526,6 +806,17 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
             let _ = (hook, object);
             call(w.as_mut(), deadline)
         };
+        // WP-D2-04 task 7 (SEAM-16 §3.25): the admitted invocation ended on the worker, however it ended; an input the
+        // worker's wire could not carry never reached it and is not counted
+        if let (Some(meters), Some(charge)) = (&self.meters, charge)
+            && !matches!(out, Err(ExtError::ProviderUnavailable))
+            && let Some(series) =
+                PluginSeries::of(key.namespace, key.binding, key.generation, charge)
+        {
+            // SEAM-16 INV-EXT-61: the series from the broker's own worker key and charge, the amounts from what the
+            // broker observed of the call, never from the worker
+            meters.record(&series, w.usage());
+        }
         // SEAM-16 INV-EXT-80: a failed session is never reused; the next dispatch starts a fresh process
         match &out {
             Err(e) if worker_failed(e) => {
@@ -539,6 +830,11 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
                 s.served = true;
                 s.backoff = RESTART_BACKOFF_MIN;
             }
+        }
+        // Rule (SEAM-19 ruling of 20 Nov 2026, nv-stx3, (ii)): retired while this call was in flight: the call keeps its
+        // answer, and the worker ends before the lock is released, so no later call reaches it
+        if self.is_retired(&key.digest) {
+            s.end_worker();
         }
         out
     }
@@ -623,6 +919,13 @@ impl<L: WorkerLauncher> SupervisedGate<L> {
         self
     }
 
+    /// Counts the gate's worker calls in `meters` ([`WorkerSupervisor::with_meters`]).
+    #[must_use]
+    pub fn with_meters(mut self, meters: Arc<PluginMeters>) -> Self {
+        self.supervisor = self.supervisor.with_meters(meters);
+        self
+    }
+
     /// The supervisor (diagnostics and tests).
     pub fn supervisor(&self) -> &WorkerSupervisor<L> {
         &self.supervisor
@@ -666,21 +969,24 @@ impl<L: WorkerLauncher> SupervisedGate<L> {
 
     /// Delivers one `object.committed` event on the worker of the binding the event's bucket names, `key`, launched
     /// with that binding's settings `config` (S4.23 slice 1b). The gate's own key is left as it is: the binding
-    /// travels with the call, so a concurrent call for another bucket never runs under this binding's settings.
+    /// travels with the call, so a concurrent call for another bucket never runs under this binding's settings. The
+    /// delivery is charged to `charge`, what the event the broker read names (WP-D2-04 task 7).
     ///
     /// # Errors
     /// As [`WorkerSupervisor::observe`].
+    #[allow(clippy::too_many_arguments)]
     pub fn observe_bound(
         &self,
         key: &WorkerKey,
         config: &BindingConfigOffer,
+        charge: &InvocationCharge,
         hook: HookId,
         object: ObservedObject<'_>,
         deadline: Duration,
         lease: Option<&dyn crate::broker::job::JobLease>,
     ) -> Result<(), ExtError> {
         self.supervisor
-            .observe_configured(key, config, hook, object, deadline, lease)
+            .observe_on(key, config, Some(charge), hook, object, deadline, lease)
     }
 }
 
@@ -698,10 +1004,10 @@ impl<L: WorkerLauncher> HookDispatcher for SupervisedGate<L> {
         deadline: Duration,
     ) -> Result<GateOutcome, ExtError> {
         let key = *self.key.lock().map_err(|_| ExtError::ProviderUnavailable)?;
-        self.supervisor.gate_on(
+        self.supervisor.gate_request(
             &key,
             &BindingConfigOffer::default(),
-            object_key(ctx),
+            ctx,
             hook,
             input,
             deadline,
@@ -736,21 +1042,84 @@ impl<L: WorkerLauncher> HookDispatcher for SupervisedGate<L> {
                 settings_json: s.to_vec(),
             });
         self.supervisor
-            .gate_on(&key, &config, object_key(ctx), hook, input, deadline)
+            .gate_request(&key, &config, ctx, hook, input, deadline)
     }
 
     // S3.8 slice 3: the bound worker answers object.pre-publish as it answers put.admit; a worker that cannot carry it,
     // or cannot run, fails closed (INV-EXT-18), never as a pass
     fn pre_publish(
         &self,
-        _ctx: &RequestContext,
+        ctx: &RequestContext,
         hook: HookId,
         input: CandidateView<'_>,
         deadline: Duration,
     ) -> Result<PrePublishOutcome, ExtError> {
         let key = *self.key.lock().map_err(|_| ExtError::ProviderUnavailable)?;
-        self.supervisor.pre_publish(&key, hook, input, deadline)
+        // S3.8: the request's last hook takes its context, so it is freed as the request ends
+        self.supervisor.pre_publish_request(
+            &key,
+            &BindingConfigOffer::default(),
+            ctx,
+            hook,
+            input,
+            deadline,
+        )
     }
+
+    // S3.8 slice 8: the bound worker answers put.inspect on a whole PUT's first window, as it answers put.admit; a
+    // worker that cannot carry it, or cannot run, fails closed (INV-EXT-18), never as a pass
+    fn inspect_window(
+        &self,
+        ctx: &RequestContext,
+        hook: HookId,
+        input: WindowView<'_>,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        let key = *self.key.lock().map_err(|_| ExtError::ProviderUnavailable)?;
+        self.supervisor.inspect_request(
+            &key,
+            &BindingConfigOffer::default(),
+            ctx,
+            hook,
+            input,
+            deadline,
+        )
+    }
+}
+
+/// Runs `call` on `w` for the request `request` (S3.8): set before, cleared after, so no later call, for another request,
+/// reaches this one's context.
+fn in_request<O>(
+    w: &mut dyn LiveWorker,
+    request: Option<crate::broker::state::RequestState>,
+    call: impl FnOnce(&mut dyn LiveWorker) -> O,
+) -> O {
+    let set = request.is_some();
+    if set {
+        w.set_request(request);
+    }
+    let out = call(w);
+    if set {
+        w.set_request(None);
+    }
+    out
+}
+
+/// (WP-D2-04 task 7) What a kernel-minted request context charges a plugin call to: its bucket and its verified
+/// principal (the invoking principal; [`InvocationCharge`]). Public for a host's own [`HookDispatcher`] over the
+/// supervisor (storage's bound worker), so every route charges a call alike.
+#[must_use]
+pub fn charge_of(ctx: &RequestContext) -> InvocationCharge {
+    InvocationCharge {
+        bucket: ctx.bucket().map(|b| b.bucket),
+        principal: Some(ctx.principal().principal),
+    }
+}
+
+/// The request context's correlation (S3.8; SEAM-16 §3.11 "Request … ID"): the request's ID, which every hook of one
+/// request is given in the same context.
+fn correlation_of(ctx: &RequestContext) -> [u8; crate::broker::state::CORRELATION_LEN] {
+    *ctx.request_id().as_bytes()
 }
 
 /// The object key a request's context names (unresolved or resolved), for the supervisor's failpoints; `None` for a
@@ -772,6 +1141,9 @@ fn object_key(ctx: &RequestContext) -> Option<&[u8]> {
 #[cfg(feature = "local-launch")]
 pub struct LocalDevLauncher {
     launches: Mutex<std::sync::mpsc::Sender<LaunchJob>>,
+    /// (S3.8) The capabilities each worker is granted, as far as local development implements them
+    /// (`LocalDevWorker::grant_requested`); empty: none, every host call denied.
+    capabilities: Vec<String>,
 }
 
 #[cfg(feature = "local-launch")]
@@ -807,7 +1179,16 @@ impl LocalDevLauncher {
             })?;
         Ok(LocalDevLauncher {
             launches: Mutex::new(tx),
+            capabilities: Vec::new(),
         })
+    }
+
+    /// (S3.8) Grants every worker `capabilities` (the operator's `[dev_worker] capabilities`, as the unit launcher's
+    /// grant), intersected with what local development implements (SEAM-16 INV-EXT-14: no input adds a capability).
+    #[must_use]
+    pub fn with_capabilities(mut self, capabilities: Vec<String>) -> Self {
+        self.capabilities = capabilities;
+        self
     }
 }
 
@@ -824,11 +1205,14 @@ impl WorkerLauncher for LocalDevLauncher {
             .map_err(|_| ExtError::ProviderUnavailable)?
             .send((key.digest, config.clone(), reply))
             .map_err(|_| ExtError::ProviderUnavailable)?;
-        answer
+        let mut w = answer
             .recv()
             .map_err(|_| ExtError::ProviderUnavailable)?
-            .map(|w| Box::new(w) as Box<dyn LiveWorker>)
-            .map_err(|_| ExtError::ProviderUnavailable)
+            .map_err(|_| ExtError::ProviderUnavailable)?;
+        if !self.capabilities.is_empty() {
+            w.grant_requested(&self.capabilities);
+        }
+        Ok(Box::new(w))
     }
 }
 
@@ -883,6 +1267,36 @@ impl LiveWorker for crate::sandbox::local_dev::LocalDevWorker {
         crate::sandbox::local_dev::LocalDevWorker::pre_publish(self, hook, input, deadline)
     }
 
+    fn set_request(&mut self, request: Option<crate::broker::state::RequestState>) {
+        crate::sandbox::local_dev::LocalDevWorker::set_request(self, request);
+    }
+
+    fn inspect(
+        &mut self,
+        hook: HookId,
+        input: WindowView<'_>,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        let bytes = input.bytes;
+        let (input, window) = inspect_input(input)?;
+        crate::sandbox::local_dev::LocalDevWorker::inspect(
+            self, hook, input, window, bytes, deadline,
+        )
+    }
+
+    // S2.8: the local worker runs configuration callbacks over the same session
+    fn config_validate(
+        &mut self,
+        query: &crate::rpc::callback::ValidateQuery,
+        deadline: Duration,
+    ) -> Result<crate::rpc::callback::ValidateVerdict, ExtError> {
+        crate::sandbox::local_dev::LocalDevWorker::config_validate(self, query, deadline)
+    }
+
+    fn usage(&self) -> InvocationUsage {
+        crate::sandbox::local_dev::LocalDevWorker::last_usage(self)
+    }
+
     fn kill(&mut self) {
         self.stop();
     }
@@ -927,6 +1341,43 @@ fn candidate_input(c: CandidateView<'_>) -> Result<crate::rpc::proto::CandidateI
         // the broker session issues the Source handle (S3.2)
         source_handle: Vec::new(),
     })
+}
+
+/// The wire input of one `put.inspect` window. The window is checked against its SHA-256 before the
+/// worker sees a byte; a mismatch, or text that is not UTF-8, is refused (`EXT_PROVIDER_UNAVAILABLE`), never passed
+/// through altered.
+fn inspect_input(
+    w: WindowView<'_>,
+) -> Result<
+    (
+        crate::rpc::proto::InspectInput,
+        crate::rpc::proto::StreamWindow,
+    ),
+    ExtError,
+> {
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, w.bytes);
+    if digest.as_ref() != w.sha256.as_slice() {
+        return Err(ExtError::ProviderUnavailable);
+    }
+    let text = |b: &[u8]| String::from_utf8(b.to_vec()).map_err(|_| ExtError::ProviderUnavailable);
+    let mut user_metadata = std::collections::BTreeMap::new();
+    for (k, v) in w.user_metadata {
+        user_metadata.insert(text(k)?, text(v)?);
+    }
+    let input = crate::rpc::proto::InspectInput {
+        bucket: text(w.bucket)?,
+        key: text(w.key)?,
+        size: w.size,
+        content_type: text(w.content_type)?,
+        user_metadata,
+    };
+    let window = crate::rpc::proto::StreamWindow {
+        offset: w.offset,
+        len: u32::try_from(w.bytes.len()).map_err(|_| ExtError::ProviderUnavailable)?,
+        eos: w.eos,
+        extensions: Default::default(),
+    };
+    Ok((input, window))
 }
 
 /// The production worker (SEAM-16 §12.2; SEAM-19 §3.5): an `nvstx-worker@<uid>` unit that storage's launcher
@@ -978,6 +1429,35 @@ impl LiveWorker for crate::sandbox::unit_launch::UnitWorker {
     ) -> Result<PrePublishOutcome, ExtError> {
         let input = candidate_input(input)?;
         crate::sandbox::unit_launch::UnitWorker::pre_publish(self, hook, input, deadline)
+    }
+
+    fn set_request(&mut self, request: Option<crate::broker::state::RequestState>) {
+        crate::sandbox::unit_launch::UnitWorker::set_request(self, request);
+    }
+
+    // S3.8 slice 8: the production worker answers put.inspect too, as the local worker does
+    fn inspect(
+        &mut self,
+        hook: HookId,
+        input: WindowView<'_>,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        let bytes = input.bytes;
+        let (input, window) = inspect_input(input)?;
+        crate::sandbox::unit_launch::UnitWorker::inspect(self, hook, input, window, bytes, deadline)
+    }
+
+    // S2.8: the production worker runs the binding scope's `config.validate` callback too
+    fn config_validate(
+        &mut self,
+        query: &crate::rpc::callback::ValidateQuery,
+        deadline: Duration,
+    ) -> Result<crate::rpc::callback::ValidateVerdict, ExtError> {
+        crate::sandbox::unit_launch::UnitWorker::config_validate(self, query, deadline)
+    }
+
+    fn usage(&self) -> InvocationUsage {
+        crate::sandbox::unit_launch::UnitWorker::last_usage(self)
     }
 
     fn kill(&mut self) {

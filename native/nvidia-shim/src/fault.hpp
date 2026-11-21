@@ -7,6 +7,8 @@
 //   point  := dev_open | engine_open | submit | execute | complete
 //   action := throw_runtime | throw_bad_alloc | throw_other | vendor_error | drop_completion | withhold_quiesced | delay
 // Unknown points or actions make the whole plan invalid: ctx_create then returns INVALID_ARGUMENT (fail closed).
+// vendor_error at execute: the device refused the task before running it (DEVICE_ERROR, QUIESCED); at complete: an
+// error completion for a task the device ran, without QUIESCED (no fence proof; S0.9 task 5, CT-FFI-10).
 #pragma once
 #include <cstdint>
 

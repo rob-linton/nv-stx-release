@@ -687,6 +687,7 @@ fn put_bucket_record(m: &mut MemPolicyStore, owner: &NamespaceScope, b: BucketId
             context: context.to_cbe_vec(),
             provider_attachment: Vec::new(),
             folders_ever: false,
+            require_whole_sha256: false,
         },
     );
 }
@@ -1426,6 +1427,121 @@ fn s47_a_bound_folder_guard_is_re_read_and_a_deleted_folder_is_policy_changed() 
         Err(nv_stx_errors::auz::AUZ_POLICY_CHANGED),
         "another namespace's folder"
     );
+}
+
+/// S6.23 MAJOR-B (H2 ruled (A); nv-stx5's yes, item 4), a reader on ANOTHER node, on a store with no storage
+/// assignment rows at all (only the namespace's policy and the marker): ResolveRead of the key a returning node holds
+/// (its HeldKeyMarker `0x1D`) answers the retryable `MD_AUTHORITY_UNAVAILABLE` (503), while an unrelated absent key of
+/// the same namespace, and the held key's neighbours, still answer the concealed not found (404). Holder Removed in the
+/// ClusterMembership record: the not found (404, WARN). A marker read that fails (an undecodable value): 503. Another
+/// namespace's marker never holds this namespace's key. The held key is counted.
+#[test]
+fn s623_majb_a_held_key_reads_503_its_neighbours_and_absent_keys_404() {
+    use nv_stx_metadata::authority::HeldKeyMarkerKey;
+    use nv_stx_metadata::records::cluster_membership::{
+        ClusterMembership, Member, MemberState, cluster_membership_key, encode_cluster_membership,
+    };
+    use nv_stx_metadata::records::held_key_marker::HeldKeyMarker;
+    let holder = [0x5A; 16];
+    let marker_of = |key: &[u8]| HeldKeyMarker {
+        bucket: bucket().as_bytes().to_vec(),
+        key: key.to_vec(),
+        node: holder.to_vec(),
+        instance: [0x5B; 16].to_vec(),
+        generation: 3,
+        carrier: [0x5C; 16].to_vec(),
+        at_tso: 77,
+    };
+    let marker_key = |owner: &NamespaceScope, key: &[u8]| {
+        HeldKeyMarkerKey {
+            bucket: bucket(),
+            key: ObjectKey::from_wire_bytes(key).unwrap(),
+        }
+        .encode_in(owner)
+        .unwrap()
+    };
+    let read = |store: MemPolicyStore, key: &[u8]| {
+        let fx = fixture();
+        let ad = adapter(&fx, store);
+        ask(
+            &ad,
+            &lb(),
+            &req_with(
+                ctx(vec![(PolicyGuardKey::NsPolicy { stripe: 3 }, 4)]),
+                key,
+                PublicVersionSelector::Current,
+            ),
+        )
+    };
+    let held = |state: Option<MemberState>| {
+        // no object, no storage assignment rows: only the policy stripes the context names
+        let mut m = store_with(&[]);
+        put(
+            &mut m,
+            &a(),
+            marker_key(&a(), b"held/k"),
+            &marker_of(b"held/k"),
+        );
+        if let Some(s) = state {
+            let key = cluster_membership_key().unwrap();
+            let record = ClusterMembership {
+                cluster_epoch: 1,
+                protocol_floor: 1,
+                created_on_empty: false,
+                members: vec![Member {
+                    state: s as i32,
+                    instance_generation: 3,
+                    protocol: 1,
+                    fenced_at_generation: if s == MemberState::Fenced { 3 } else { 0 },
+                    ..Member::seeded(holder)
+                }],
+            };
+            let v = encode_cluster_membership(&key, &record, 1).unwrap();
+            m.insert(key, v);
+        }
+        m
+    };
+    let before = super::HELD_READS.load(core::sync::atomic::Ordering::Relaxed);
+    // DENY (the 404 a client must never see): the held key answers 503, record absent or holder Fenced
+    for s in [None, Some(MemberState::Fenced), Some(MemberState::Joining)] {
+        assert_eq!(
+            read(held(s), b"held/k"),
+            Err(md::MD_AUTHORITY_UNAVAILABLE),
+            "{s:?}"
+        );
+    }
+    assert!(super::HELD_READS.load(core::sync::atomic::Ordering::Relaxed) >= before + 3);
+    // PRESERVE: an unrelated absent key and the held key's neighbours answer the concealed not found
+    for key in [&b"no/such/key"[..], b"held/j", b"held/k2", b"held"] {
+        assert_eq!(
+            read(held(None), key),
+            Err(err::ERR_CONCEALED_NOT_FOUND),
+            "{}",
+            String::from_utf8_lossy(key)
+        );
+    }
+    // holder Removed: the not found (the marker waits for the GC sweep)
+    assert_eq!(
+        read(held(Some(MemberState::Removed)), b"held/k"),
+        Err(err::ERR_CONCEALED_NOT_FOUND)
+    );
+    // a marker that cannot be read (malformed stored value): 503, never 404
+    let mut broken = store_with(&[]);
+    broken.insert(marker_key(&a(), b"held/k"), vec![0xFF; 7]);
+    assert_eq!(read(broken, b"held/k"), Err(md::MD_AUTHORITY_UNAVAILABLE));
+    // another namespace's marker never holds this namespace's key
+    let mut foreign = store_with(&[]);
+    put(
+        &mut foreign,
+        &b(),
+        marker_key(&b(), b"held/k"),
+        &marker_of(b"held/k"),
+    );
+    assert_eq!(read(foreign, b"held/k"), Err(err::ERR_CONCEALED_NOT_FOUND));
+    // an existing object's read is untouched by a marker of its key
+    let mut live = store_with(&[object(a())]);
+    put(&mut live, &a(), marker_key(&a(), KEY), &marker_of(KEY));
+    assert!(read(live, KEY).is_ok());
 }
 
 #[test]
@@ -2821,6 +2937,7 @@ fn with_bucket_record(mut m: MemPolicyStore, versioning: Versioning) -> MemPolic
             context: context.to_cbe_vec(),
             provider_attachment: Vec::new(),
             folders_ever: false,
+            require_whole_sha256: false,
         },
     );
     m

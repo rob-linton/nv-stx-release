@@ -255,7 +255,7 @@ async fn create(b: &Bed, card: &Card) -> (String, String) {
 }
 
 fn approval(card: &Card) -> serde_json::Value {
-    serde_json::json!({"expected_fingerprint": card.fingerprint(), "delegated_actions": ["observe", "dev"], "reason": "lab"})
+    serde_json::json!({"expected_fingerprint": card.fingerprint(), "expected_request_nonce_sha256": card.nonce_sha256(), "delegated_actions": ["observe", "dev"], "reason": "lab"})
 }
 
 /// `card`'s approval with `expected` in place of its fingerprint.
@@ -1305,6 +1305,153 @@ fn a_fingerprint_mismatch_records_both_fingerprints_and_the_third_also_records_t
         let spki = card.spki();
         assert!(!contains(&events, spki));
         assert!(!contains(&events, &spki[spki.len() - 65..]));
+        b.server.abort();
+    });
+}
+
+/// The approve's request nonce digest (SEAM-23 §3.4.3, EX-D0-05; nv-stx3's ruling, 21 November 2026), on the console's
+/// own routes and store.
+///
+/// - DENY (malformed): an approval without `expected_request_nonce_sha256`, or with one that is not 64 lowercase hex
+///   characters (uppercase, 63 or 65 characters, a sign, a non-hex letter), is 400 `ERR_MALFORMED_MESSAGE` and writes
+///   nothing: the authorization stays Pending with no counted mismatch, no record, not one journal byte.
+/// - DENY (wrong digest): the right fingerprint with a well-formed digest that is not the SHA-256 of the card's nonce
+///   (here the SHA-256 of another nonce, and the nonce's own hex) is a counted `CON_FINGERPRINT_MISMATCH` with its
+///   `con.enrollment.mismatch` record (both fingerprints the card's), the redeem stays pending, and the third expires
+///   the authorization; the right approval after that is `CON_AUTHORIZATION_EXPIRED`.
+/// - ALLOW: another card, approved with its fingerprint and its nonce digest, is approved and redeems.
+#[test]
+fn apn_a_wrong_nonce_digest_is_a_counted_mismatch_and_a_malformed_one_writes_nothing() {
+    on_bed("c1-apn", |b, journal_file| async move {
+        let card = Card::with_node(0x77);
+        let (dz, device_code) = create(&b, &card).await;
+        let approve = format!("{AUTHS}/{dz}/approve");
+        let redeem = format!("{AUTHS}/{dz}/redeem");
+        let state = || {
+            b.held
+                .store()
+                .read(|e| e.authorization(&dz).map(|a| (a.state, a.failed_approvals)))
+                .unwrap()
+        };
+        let good = card.nonce_sha256();
+        assert_eq!(good.len(), 64);
+        let mut absent = approval(&card);
+        absent
+            .as_object_mut()
+            .unwrap()
+            .remove("expected_request_nonce_sha256");
+        let mut malformed = vec![absent];
+        for text in [
+            good.to_uppercase(),
+            good[..63].to_owned(),
+            format!("{good}0"),
+            format!("+{}", &good[1..]),
+            format!("g{}", &good[1..]),
+            String::new(),
+        ] {
+            let mut v = approval(&card);
+            v["expected_request_nonce_sha256"] = serde_json::json!(text);
+            malformed.push(v);
+        }
+        let mut wrong_type = approval(&card);
+        wrong_type["expected_request_nonce_sha256"] = serde_json::json!(null);
+        malformed.push(wrong_type);
+        for body in &malformed {
+            let journal = std::fs::read(&journal_file).unwrap();
+            let (_, len) = chain(&b);
+            let (st, answer) = b.ask(post(&approve, Some(&b.token), body)).await;
+            assert_eq!(
+                (st, code(&answer).as_str()),
+                (400, "ERR_MALFORMED_MESSAGE"),
+                "{body}: {answer}"
+            );
+            assert_eq!(
+                state(),
+                Some((AuthState::Pending, 0)),
+                "{body}: nothing counted"
+            );
+            assert_eq!(chain(&b).1, len, "{body}: no record");
+            assert_eq!(
+                std::fs::read(&journal_file).unwrap(),
+                journal,
+                "{body}: not one journal byte"
+            );
+        }
+
+        // DENY: well-formed, not this card's nonce digest: counted like a fingerprint mismatch, nothing approved
+        let card_fp = fingerprint_bytes(&card);
+        let other_digest = crate::api::enroll::hex(
+            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &[8u8; 32]).as_ref(),
+        );
+        // the nonce's own hex (the card's nonce is 32 bytes of 7) is not its digest either
+        let nonce_itself = "07".repeat(32);
+        for (n, wrong) in [(1u32, other_digest.clone()), (2, nonce_itself)] {
+            let mut v = approval(&card);
+            v["expected_request_nonce_sha256"] = serde_json::json!(wrong);
+            let (st, body) = b.ask(post(&approve, Some(&b.token), &v)).await;
+            assert_eq!(
+                (st, code(&body).as_str()),
+                (403, "CON_FINGERPRINT_MISMATCH"),
+                "{body}"
+            );
+            assert_eq!(state(), Some((AuthState::Pending, n)));
+            let all = records_of(&b, "con.enrollment.mismatch");
+            assert_eq!(all.len(), n as usize);
+            assert!(matches!(
+                details(all.last().unwrap()),
+                Some(Details::ConEnrollmentMismatch(m))
+                    if m.expected_fingerprint == card_fp && m.presented_fingerprint == card_fp
+            ));
+            assert!(records_of(&b, "con.enrollment.approved").is_empty());
+        }
+        // the card's redeem stays pending
+        let (st, body) = b
+            .ask(post(&redeem, None, &card.redeem(&dz, &device_code, 1)))
+            .await;
+        assert_eq!(
+            (st, code(&body).as_str()),
+            (400, "CON_AUTHORIZATION_PENDING"),
+            "{body}"
+        );
+        // the third mismatch expires it, and the right approval then finds it expired
+        let mut v = approval(&card);
+        v["expected_request_nonce_sha256"] = serde_json::json!(other_digest);
+        let (_, body) = b.ask(post(&approve, Some(&b.token), &v)).await;
+        assert_eq!(code(&body), "CON_FINGERPRINT_MISMATCH", "{body}");
+        assert_eq!(state(), Some((AuthState::Expired, 3)));
+        assert_eq!(records_of(&b, "con.enrollment.expired").len(), 1);
+        let (st, body) = b
+            .ask(post(&approve, Some(&b.token), &approval(&card)))
+            .await;
+        assert_eq!(
+            (st, code(&body).as_str()),
+            (410, "CON_AUTHORIZATION_EXPIRED"),
+            "{body}"
+        );
+
+        // ALLOW: another card's approval with its own nonce digest approves, and its redeem succeeds
+        let second = Card::with_node(0x78);
+        let (dz2, code2) = create(&b, &second).await;
+        let (st, body) = b
+            .ask(post(
+                &format!("{AUTHS}/{dz2}/approve"),
+                Some(&b.token),
+                &approval(&second),
+            ))
+            .await;
+        assert_eq!(
+            (st, val(&body)["state"].clone()),
+            (200, serde_json::json!("approved")),
+            "{body}"
+        );
+        let (st, body) = b
+            .ask(post(
+                &format!("{AUTHS}/{dz2}/redeem"),
+                None,
+                &second.redeem(&dz2, &code2, 1),
+            ))
+            .await;
+        assert_eq!(st, 200, "{body}");
         b.server.abort();
     });
 }

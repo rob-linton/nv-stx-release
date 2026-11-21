@@ -1698,6 +1698,87 @@ fn s47_creator_owner_oracle_a_missing_key_and_anothers_key_are_the_same_403() {
     assert_head_denied(&h_missing, "B's HEAD, no such key");
 }
 
+/// S6.23 MAJOR-B, the XO's addendum (the held-key 503 comes only AFTER the caller's authorization on that key passes),
+/// at the lb, the lowest level that holds the authorization decision. The held key is a missing key (no head) whose
+/// ResolveRead CP-019 answers with its held-key refusal (`MD_AUTHORITY_UNAVAILABLE` carrying its Retry-After hint).
+/// DENY: B denied by policy gets, for the held key, exactly what it gets for a missing key (same status, code and error
+/// document), decided before any ResolveRead, so nothing tells a held key from an absent one. ALLOW: B authorized on the
+/// key gets 503 `ServiceUnavailable` with `Retry-After` for the held key, and 404 `NoSuchKey` for the missing key.
+#[test]
+fn s623_majb_a_held_key_is_503_only_after_authorization_passes() {
+    let held = |mut d: Double| {
+        d.resolve_errors = vec![(
+            0,
+            nv_stx_errors::NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE)
+                .retry_after(1_000)
+                .build(),
+        )];
+        d
+    };
+    let retry_after = |a: &Answer| {
+        a.response
+            .headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("retry-after"))
+            .map(|(_, v)| v.clone())
+    };
+    // DENY: denied by policy (the CREATOR OWNER grant, B is Other): the held key and the missing key answer alike
+    let (denied_held, d, w1) = served_get(
+        "p-s623-held-denied",
+        held(missing_key(creator_owner_world(Vec::new()))),
+        as_other("GET", ""),
+    );
+    let (denied_missing, _, w2) = served_get(
+        "p-s623-missing-denied",
+        missing_key(creator_owner_world(Vec::new())),
+        as_other("GET", ""),
+    );
+    assert_eq!(
+        denied_held.response.status, denied_missing.response.status,
+        "the same status"
+    );
+    assert_refused(&denied_held, 403, "AccessDenied", "B, the held key");
+    assert_eq!(denied_held.code, denied_missing.code, "the same code");
+    assert_eq!(
+        error_body(&denied_held),
+        error_body(&denied_missing),
+        "the same document"
+    );
+    assert_eq!(
+        retry_after(&denied_held),
+        None,
+        "no Retry-After tells it apart"
+    );
+    assert_eq!(d.calls(double::RESOLVE_READ), 0, "decided before any read");
+    assert!(no_served_byte(&w1) && no_served_byte(&w2));
+    // ALLOW: B authorized on the key (its own allow beside the CREATOR OWNER deny)
+    let (allowed_held, d, w3) = served_get(
+        "p-s623-held-allowed",
+        held(missing_key(creator_owner_world_of(
+            creator_owner_deny_then_allows(),
+            Vec::new(),
+        ))),
+        as_other("GET", ""),
+    );
+    assert_refused(&allowed_held, 503, "ServiceUnavailable", "B, the held key");
+    assert!(
+        retry_after(&allowed_held).is_some(),
+        "503 with Retry-After: {:?}",
+        allowed_held.response.headers
+    );
+    assert_eq!(d.calls(double::RESOLVE_READ), 1);
+    assert!(no_served_byte(&w3));
+    let (allowed_missing, _, _) = served_get(
+        "p-s623-missing-allowed",
+        missing_key(creator_owner_world_of(
+            creator_owner_deny_then_allows(),
+            Vec::new(),
+        )),
+        as_other("GET", ""),
+    );
+    assert_refused(&allowed_missing, 404, "NoSuchKey", "B, a missing key");
+}
+
 /// ALLOW (the oracle itself): beside a `CREATOR OWNER` deny, B's own allow reads a key that does not exist and is never
 /// created: B is "Other" (the deny names the owner, and there is none), so the decision allows, the `ResolveRead` is
 /// pinned to `NoVersion`, still nothing is there, and B gets the plain 404 `NoSuchKey`, as for a key A owns B gets the
@@ -2997,15 +3078,31 @@ fn mpu_run(
     completes: Vec<(nv_stx_rpc::status::RpcStatus, ErrorCode)>,
     reqs: Vec<(Vec<u8>, Vec<u8>)>,
 ) -> (Vec<Answer>, Vec<MpuSeen>, Arc<Double>) {
+    let (a, seen, _, d) = mpu_run_locked(tag, d, completes, reqs);
+    (a, seen, d)
+}
+
+/// What storage received of one `Dispatch` for a writer lock (S5.12 step 2b): the target's `lock_token` (a multipart
+/// step's or a PUT's; empty for none) and the capability's bytes.
+type LockSeen = (Vec<u8>, Vec<u8>);
+
+/// [`mpu_run`], also returning each `Dispatch`'s [`LockSeen`], in order.
+fn mpu_run_locked(
+    tag: &str,
+    d: Double,
+    completes: Vec<(nv_stx_rpc::status::RpcStatus, ErrorCode)>,
+    reqs: Vec<(Vec<u8>, Vec<u8>)>,
+) -> (Vec<Answer>, Vec<MpuSeen>, Vec<LockSeen>, Arc<Double>) {
     use nv_stx_rpc::proto::{self, exec as px};
     let d = Arc::new(d);
     let seen: Arc<std::sync::Mutex<Vec<MpuSeen>>> = Arc::default();
+    let locks: Arc<std::sync::Mutex<Vec<LockSeen>>> = Arc::default();
     let (c, storage) = case(tag);
     let mut sc = Script::meta(&storage, Vec::new());
     sc.policy_state = true;
     sc.put_pin = !d.no_put_pin;
     sc.put_if_none_match = !d.no_put_inm;
-    let (dd, log) = (Arc::clone(&d), Arc::clone(&seen));
+    let (dd, log, lock_log) = (Arc::clone(&d), Arc::clone(&seen), Arc::clone(&locks));
     sc.responder = Some(Arc::new(
         move |m: &crate::session::tests::acceptor::MetaSeen, _| {
             let e = proto::Envelope::decode(m.envelope.as_slice()).expect("harness: an Envelope");
@@ -3041,6 +3138,17 @@ fn mpu_run(
                 Some(px::target_identity::Kind::Put(_)) => MpuSeen::Put,
                 _ => MpuSeen::Other,
             };
+            let lock_token = match kind {
+                Some(px::target_identity::Kind::Upload(u)) => u.lock_token.clone(),
+                Some(px::target_identity::Kind::Part(t)) => t.lock_token.clone(),
+                Some(px::target_identity::Kind::Complete(t)) => t.lock_token.clone(),
+                Some(px::target_identity::Kind::Put(t)) => t.lock_token.clone(),
+                _ => Vec::new(),
+            };
+            lock_log
+                .lock()
+                .unwrap()
+                .push((lock_token, x.capability.clone()));
             let nth_complete = log
                 .iter()
                 .filter(|s| matches!(s, MpuSeen::Complete(..)))
@@ -3085,7 +3193,8 @@ fn mpu_run(
         });
     assert_eq!(held, crate::session::Held::Stopped, "the session stayed up");
     let seen = seen.lock().unwrap().clone();
-    (a, seen, d)
+    let locks = locks.lock().unwrap().clone();
+    (a, seen, locks, d)
 }
 
 /// A CreateMultipartUpload of `own/dir/k` for `akid`/`secret`.
@@ -3113,6 +3222,112 @@ fn mpu_complete(akid: &str, secret: &str) -> (Vec<u8>, Vec<u8>) {
         ),
         body,
     )
+}
+
+/// S5.12 step 2b (SEAM-06 §3.9 "Multipart on a held object"; SEAM-08 co-owner ruling, 20 November 2026) through the
+/// pipeline and a scripted storage that records every `Dispatch` and answers it [`ENDED`] ("storage took it").
+/// - ALLOW: the owner's CreateMultipartUpload, UploadPart and CompleteMultipartUpload presenting its signed
+///   `x-nv-stx-lock-token` are each dispatched with the token's 210 bytes in the target's `lock_token`
+///   (`UploadTarget` 7, `PartTarget` 8, `CompleteTarget` 10), and the step's capability carries the io bytes naming its
+///   `lock_token_fp` (the length-prefixed `IoCapabilityFields`; the oracle is the fingerprint of the bytes sealed here),
+///   as the PUT's (`the_holders_put_carries_its_token_and_the_io_fingerprint`).
+/// - PRESERVE: each step without one is dispatched with an empty field and no io struct.
+/// - DENY: a token of another namespace on each step is `400 InvalidArgument` (`LK_TOKEN_INVALID`) and is never
+///   dispatched; an AbortMultipartUpload presenting the holder's token stays `501` (CP-021, owed) and is never
+///   dispatched.
+#[test]
+fn the_holders_multipart_steps_carry_its_token_and_the_io_fingerprint() {
+    use nv_stx_types::Cbe as _;
+    use nv_stx_types::io_capability::IoCapabilityFields;
+    const UP: &str = "uploadId=up_0123456789abcdefghjkmnpqrs";
+    let token = super::sealed_lock_token(A);
+    let text = token.to_text();
+    let foreign = super::sealed_lock_token(B).to_text();
+    let part = format!("partNumber=1&{UP}");
+    let body = b"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>\"0123456789abcdef0123456789abcdef\"</ETag></Part></CompleteMultipartUpload>".to_vec();
+    let len = body.len().to_string();
+    let req = |method: &'static str, query: &str, extra: &[(&str, &str)], tok: Option<&str>| {
+        let mut h = extra.to_vec();
+        if let Some(t) = tok {
+            h.push(("x-nv-stx-lock-token", t));
+        }
+        signed_query_at(method, NAME, "/own/k", query, &h, OWNER_KEY, SECRET, 0)
+    };
+    type Headers<'a> = &'a [(&'a str, &'a str)];
+    let steps: [(&str, &'static str, &str, Headers<'_>, Vec<u8>); 3] = [
+        ("Create", "POST", "uploads", &[], Vec::new()),
+        (
+            "UploadPart",
+            "PUT",
+            part.as_str(),
+            &[("content-length", "5"), ("expect", "100-continue")],
+            Vec::new(),
+        ),
+        (
+            "Complete",
+            "POST",
+            UP,
+            &[("content-length", len.as_str())],
+            body.clone(),
+        ),
+    ];
+    let mut reqs = Vec::new();
+    for (_, method, query, extra, b) in &steps {
+        reqs.push((req(method, query, extra, Some(&text)), b.clone()));
+        reqs.push((req(method, query, extra, None), b.clone()));
+        reqs.push((req(method, query, extra, Some(&foreign)), b.clone()));
+    }
+    reqs.push((req("DELETE", UP, &[], Some(&text)), Vec::new()));
+    let (a, seen, locks, _) = mpu_run_locked("p-mpu-lock", world(), Vec::new(), reqs);
+    let io = IoCapabilityFields {
+        lock_token_fp: Some(nv_stx_locks::token::lock_token_fp(token.as_bytes())),
+    }
+    .to_cbe_vec();
+    let mut prefixed = u16::try_from(io.len()).unwrap().to_be_bytes().to_vec();
+    prefixed.extend_from_slice(&io);
+    let holds = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
+    assert_eq!(
+        seen,
+        vec![
+            MpuSeen::Upload(1),
+            MpuSeen::Upload(1),
+            MpuSeen::Part,
+            MpuSeen::Part,
+            MpuSeen::Complete(None, false),
+            MpuSeen::Complete(None, false),
+        ],
+        "two dispatches a step (with and without the token); no foreign token, no Abort"
+    );
+    for (i, (what, ..)) in steps.iter().enumerate() {
+        let (with, without, bad) = (&a[3 * i], &a[3 * i + 1], &a[3 * i + 2]);
+        assert_put_dispatched(with, &format!("{what} with the holder's token"));
+        assert_put_dispatched(without, &format!("{what} without a token"));
+        assert_refused(
+            bad,
+            400,
+            "InvalidArgument",
+            &format!("{what}: a foreign token"),
+        );
+        assert_eq!(bad.code, nv_stx_errors::lk::LK_TOKEN_INVALID, "{what}");
+        let (lock_with, cap_with) = &locks[2 * i];
+        let (lock_without, cap_without) = &locks[2 * i + 1];
+        assert_eq!(
+            lock_with,
+            &token.as_bytes().to_vec(),
+            "ALLOW {what}: the field"
+        );
+        assert!(
+            holds(cap_with, &prefixed),
+            "ALLOW {what}: io names the fingerprint"
+        );
+        assert!(lock_without.is_empty(), "PRESERVE {what}: no token");
+        assert!(
+            !holds(cap_without, &io[..4]),
+            "PRESERVE {what}: no io struct"
+        );
+    }
+    assert_refused(&a[9], 501, "NotImplemented", "an Abort with the token");
+    assert_eq!(a[9].code, s3_codes::S3_HEADER_UNSUPPORTED);
 }
 
 /// The Complete Dispatches storage saw, their pins in order.

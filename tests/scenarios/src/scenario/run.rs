@@ -54,6 +54,13 @@
 //! names a `save` set; never a request or response body, a filled value or the token. Cleanup never undoes a `mgmt`
 //! step: a scenario deletes what it creates.
 //!
+//! A `mgmt` step's `precondition` (S3.3) is judged only once the step held (its status, problem code, `expect.json` and
+//! `save` pointers; a step that failed any of them keeps that result). A required value that is not in the answer, or
+//! a pointer that is absent, makes the step [`StepResult::PreconditionFailed`]: the run stops there as
+//! `HarnessFailure`, its `harness_failure` naming the step and the precondition's `reason` (or `absent`) and pointer,
+//! never a value. Like any stop, every later step is `not-run` and nothing more is sent (no S3 request); the step
+//! records no assertion, its `save`s are not taken, and cleanup runs as always.
+//!
 //! Lock steps (`op = "lock"`, S5.12): one `POST /{bucket}/{key}?x-nv-stx-lock-<lock>` with `Content-Length: 0`, sent
 //! and judged as an S3 step. Its `lock_token`, `expected_counter` and `reason` (and a `put`'s `lock_token`) are filled
 //! from the placeholders first and sent as `x-nv-stx-lock-*` headers, each in SigV4's `SignedHeaders` (SEAM-07
@@ -63,6 +70,26 @@
 //! `save` set, never a token or any other filled value. On any S3 step, `expect.retry_after` is checked once the
 //! status and guard (or body) held: a `Retry-After` header present when it says `false`, or absent when `true`, is
 //! `ProductFailure`. Wait steps (`op = "wait"`) sleep `ms` and record no assertion.
+//!
+//! Multipart steps (`mpu-*`, S5.12 slice 2) are sent and judged as S3 steps, signed like a put (`UNSIGNED-PAYLOAD`).
+//! Their `upload_id` and `parts` are filled from the placeholders first, each 1-1,024 printable ASCII bytes once
+//! filled, else nothing is sent (`HarnessFailure`, [`StepResult::NotSent`]); the upload ID is percent-encoded in the
+//! query. `mpu-create` and `mpu-complete`'s bodies: none (`Content-Length: 0`) and a `<CompleteMultipartUpload>` of
+//! the parts in order, numbered 1..=n, each ETag XML-escaped. `mpu-part` sends `size` seeded bytes
+//! ([`super::part_index_for`]). A step answered as expected takes its `save`s: `mpu-create` from the answer's
+//! `<InitiateMultipartUploadResult>`, `mpu-part` its `ETag` header, else `ProductFailure`. For cleanup a 2xx
+//! `mpu-complete` makes its key live as a 2xx `put` does, a 4xx leaves it as it was and an ambiguous outcome makes it
+//! "left, unverified"; an upload a scenario does not complete is its own `mpu-abort` step's to remove, never cleanup's.
+//!
+//! A step's `unsigned_headers` are sent with their values but kept out of the headers given to the signer, so they
+//! are absent from `SignedHeaders` (the SEAM-07 INV-S3-25 refusal test); the signed-head builder refuses, before
+//! signing, any unsigned header whose name is not `x-nv-stx-*`, whatever the parser let through. `steps.json.raw`
+//! lists their names as `unsigned_headers`, never a value.
+//!
+//! A put's `meta` (S3.3): each entry's placeholders are filled and the limits checked again, then it is sent as
+//! `x-amz-meta-<key>` in SigV4's `SignedHeaders`, like the lock headers; a placeholder with no value, or a filled value
+//! over a limit, sends nothing and is `HarnessFailure` ([`StepResult::NotSent`]). The body is unchanged. Its
+//! `steps.json.raw` line lists the key names as `meta`, never a value.
 //!
 //! Fault steps (`op = "fault"`, `class = "tier-b"`; WP-D4-02 task 3): run through the external lab fault controller
 //! bound with [`Options::fault_controller`] (`--fault-controller <path>`), never through the product: precheck, action
@@ -92,6 +119,21 @@
 //! it faults with a later fault step (`start` after `stop`), and a run stopped between the two leaves the target as
 //! the last fired fault left it, recorded in `steps.json.raw`.
 //!
+//! A fault step's `inflight` request (S5.10, CT-TR-12's storage half): the driver starts that S3 request on its own
+//! task and connection, as the implicit actor, and paces it: a `put` sends `fire_after_bytes` seeded body bytes and
+//! flushes them, a `get` reads `fire_after_bytes` of a `Content-Length` body; then the request pauses and the fault
+//! step runs (precheck, action, postcheck, as above). Only once the fault fired is the request released, to finish
+//! or break within the step timeout. Its line is the step's `inflight` in `steps.json.raw` ([`InflightReport`]:
+//! `bytes_at_fire`, the observed status and body length, the result and how it ended, never a body). Its assertion
+//! `<step id>-inflight` passes when the request did not succeed across the fault (a `put` with no 2xx; a `get` that
+//! is not a `200` with the whole, byte-identical body of the earlier put): a transport error, a timeout or a
+//! non-2xx is the pass. A request that succeeded fails its assertion and makes the run `ProductFailure`, which no
+//! later harness failure or unsupported step relabels; the run still goes on, so the scenario can restore the target.
+//! A request that ends or stalls before its mark (answered early, broken, a `get` body that is chunked or shorter)
+//! fires nothing and is `HarnessFailure` ([`StepResult::InflightEnded`]; not reached: [`StepResult::NotReached`]);
+//! a fault that does not fire abandons the request (its connection closed) unjudged. A dry run never starts it. A
+//! sent in-flight `put` leaves its key as any `put` does (cleanup, below).
+//!
 //! `ctl` steps (`op = "ctl"`, `class = "tier-b"`; WP-D4-02 task 3): one allowlisted nv-stxctl command run by the
 //! program bound with [`Options::nvstxctl`] (`--nvstxctl <path>`), with the run's [`Options::nvstxctl_args`]
 //! (`--nvstxctl-arg`, its target and session, never written in a scenario) after the command words and before the
@@ -116,8 +158,9 @@
 use super::ctl::CtlReport;
 use super::fault::FaultReport;
 use super::{
-    BodyExpect, Class, LockAction, NegativeFalsification, NegativePairing, Op, Probe, Scenario,
-    Step, fill, fill_json, object_index_for, tier_b_path_refusal, valid_header_text,
+    BodyExpect, Class, Inflight, InflightOp, LockAction, MAX_MPU_TEXT_BYTES, NegativeFalsification,
+    NegativePairing, Op, Probe, Scenario, Step, UNSIGNED_PREFIX, fill, fill_json, meta_header,
+    meta_limit_refusal, object_index_for, part_index_for, tier_b_path_refusal, valid_header_text,
 };
 use crate::mgmt::HttpsClient;
 use crate::s3load::{data as gen_data, driver::amz_date, http1};
@@ -125,7 +168,7 @@ use crate::sigv4::{Credentials, Payload, Request, SigningParams, UriMode, sign};
 use nv_stx_testkit::evidence::{
     AssertionRecord, BlobRef, Falsification, FaultRecord, FixtureRef, HealthProbe, Level, NodeRef,
     OBSERVED_ACCEPTED, Outcome, Pairing, Polarity, ProbeRecord, ProbeResult, Purpose, RUN_RECORD,
-    RunRecord, Timestamps,
+    RunRecord, TargetProfile, Timestamps,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -133,8 +176,9 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
-use tokio::io::{AsyncWriteExt, BufStream};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufStream};
 use tokio::net::TcpStream;
+use tokio::sync::oneshot;
 
 /// The run label of a `--dry-run-faults` record (registered in the testkit's `LABELS`).
 pub const FAULT_DRY_RUN_LABEL: &str = "fault-dry-run";
@@ -249,6 +293,10 @@ pub fn check_mgmt<'a>(
 #[derive(Debug, Clone)]
 pub struct Options {
     pub level: Level,
+    /// The record's `target`: `None` for the card and unit levels (as before); at `generic-host`, the host facts the
+    /// operator states (`--host-class`, `--instance-type`, `--virtualization`, `--write-cache`; SEAM-01 §3.22), which
+    /// the S3 driver cannot observe itself.
+    pub target: Option<TargetProfile>,
     /// The git commit of the source under test (40 lower-case hex).
     pub source_revision: String,
     /// Registered `dev_limitations` that hold for this run.
@@ -319,11 +367,17 @@ pub enum StepResult {
     /// The lab fault controller failed (not started, timed out, a non-zero exit, no recognised state, or a postcheck
     /// not showing the action's state): a harness failure.
     ControllerFailed,
+    /// A `mgmt` step answered as expected, but its `precondition` did not hold (a value that is not the required one,
+    /// or an absent pointer): the bed is not set up for the rest of the scenario, a harness failure that stops the run.
+    PreconditionFailed,
     /// A dry run's `fault` step: prechecked, never fired. It does not stop the run, and the run is never `Pass`.
     DryRun,
     /// A `ctl` step's nv-stxctl could not be judged (not started, a usage exit, killed at the step timeout, or ended
     /// by a signal): a harness failure.
     CtlFailed,
+    /// A fault step's `inflight` request ended (an answer, a broken exchange) or stalled before `fire_after_bytes` of
+    /// its body crossed the wire: the fault was not fired, a harness failure.
+    InflightEnded,
     /// Not run: a probe or an earlier step stopped the run.
     NotRun,
 }
@@ -370,6 +424,12 @@ pub struct StepReport {
     /// A `lock` step's operation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lock: Option<&'static str>,
+    /// A `put` step's `meta` key names, sent as `x-amz-meta-<key>` (never their values).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub meta: Vec<String>,
+    /// The step's `unsigned_headers`: header names sent outside `SignedHeaders` (never their values).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unsigned_headers: Vec<String>,
     /// `expect.retry_after`, and whether the answer carried `Retry-After` (S3 steps that got an answer).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_retry_after: Option<bool>,
@@ -381,6 +441,30 @@ pub struct StepReport {
     /// A `ctl` step's record (its words, argument counts, exits and times; never an argument value).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ctl: Option<CtlReport>,
+    /// A fault step's `inflight` request (S5.10): what it sent or read, and how it ended.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inflight: Option<InflightReport>,
+}
+
+/// A fault step's `inflight` line in `steps.json.raw` (module docs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InflightReport {
+    pub op: &'static str,
+    pub key: String,
+    /// The body's size: a `put`'s `size`, a `get`'s earlier put's.
+    pub size: u64,
+    pub fire_after_bytes: u64,
+    /// The body bytes sent (`put`) or read (`get`) when the request paused and the fault step began; `None` when it
+    /// never got there.
+    pub bytes_at_fire: Option<u64>,
+    /// The request was started (a dry run starts none).
+    pub started: bool,
+    pub observed_status: Option<u16>,
+    pub observed_body_bytes: Option<u64>,
+    /// `as-expected`: it did not succeed (its assertion passes); `mismatch`: it succeeded across the fault (fails);
+    /// anything else: not judged, no assertion.
+    pub result: StepResult,
+    pub detail: Option<String>,
 }
 
 /// One cleanup `DELETE`, a line of `steps.json.raw`'s `cleanup`.
@@ -607,11 +691,15 @@ struct HeadSpec<'a> {
     query: &'a str,
     /// The `Content-Length`, when the request has one.
     len: Option<u64>,
-    /// More headers (the `x-nv-stx-lock-*` ones), each signed like the rest.
-    extra: &'a [(&'static str, String)],
+    /// More headers (the `x-nv-stx-lock-*` and `x-amz-meta-*` ones), each signed like the rest.
+    extra: &'a [(String, String)],
+    /// `x-nv-stx-*` headers sent but left out of `SignedHeaders` (a step's `unsigned_headers`); any other name is
+    /// refused before signing.
+    unsigned: &'a [(String, String)],
 }
 
-/// The signed request head: the request line and its headers (`UNSIGNED-PAYLOAD`, every header signed).
+/// The signed request head: the request line and its headers (`UNSIGNED-PAYLOAD`, every header signed but the
+/// `unsigned` `x-nv-stx-*` ones).
 fn request_head(
     ep: &Endpoint,
     spec: &HeadSpec<'_>,
@@ -635,7 +723,18 @@ fn signed_head(
         query,
         len,
         extra,
+        unsigned,
     } = *spec;
+    // the format allows only x-nv-stx-* names in `unsigned_headers` (`unsigned_errors`); checked again here, so no
+    // signing input (host, x-amz-*, authorization) can ever be sent unsigned
+    if let Some((name, _)) = unsigned
+        .iter()
+        .find(|(n, _)| !n.to_ascii_lowercase().starts_with(UNSIGNED_PREFIX))
+    {
+        return Err(format!(
+            "unsigned header `{name}` is not an {UNSIGNED_PREFIX}* header: refused, nothing was sent"
+        ));
+    }
     let path = match key {
         Some(k) => format!("/{}/{k}", ep.bucket),
         None => format!("/{}", ep.bucket),
@@ -644,8 +743,9 @@ fn signed_head(
     if let Some(n) = len {
         headers.push(("content-length".into(), n.to_string()));
     }
-    // SEAM-07 INV-S3-25: every x-nv-stx-* header is signed; `sign` signs every header it is given
-    headers.extend(extra.iter().map(|(k, v)| ((*k).to_owned(), v.clone())));
+    // SEAM-07 INV-S3-25: every x-nv-stx-* header in `extra` is signed (and so is every x-amz-meta-*); `sign` signs
+    // every header it is given, and the `unsigned` ones are never given to it
+    headers.extend(extra.iter().cloned());
     let p = SigningParams {
         region: &ep.region,
         service: "s3",
@@ -666,6 +766,8 @@ fn signed_head(
         &ep.creds,
     )
     .map_err(|e| format!("sign: {e}"))?;
+    // SEAM-07 INV-S3-25: the refusal tests' headers, sent with their values but absent from SignedHeaders
+    headers.extend(unsigned.iter().cloned());
     headers.extend(s.added_headers);
     headers.push(("authorization".into(), s.authorization_header));
     let target = if query.is_empty() {
@@ -689,6 +791,8 @@ struct Answer {
     head: Vec<u8>,
     /// The answer carries a `Retry-After` header.
     retry_after: bool,
+    /// The answer's `ETag` header (an UploadPart's, which an `mpu-part` step may save).
+    etag: Option<String>,
 }
 
 /// Why a step got no answer.
@@ -708,8 +812,12 @@ struct Ask<'a> {
     want_len: Option<u64>,
     /// A `lock` step's operation.
     lock: Option<LockAction>,
-    /// The filled `x-nv-stx-lock-*` headers ([`lock_headers`]).
-    headers: &'a [(&'static str, String)],
+    /// The filled `x-nv-stx-lock-*` and `x-amz-meta-*` headers to sign ([`step_headers`], [`split_unsigned`]).
+    headers: &'a [(String, String)],
+    /// The filled `x-nv-stx-*` headers to send unsigned ([`split_unsigned`]).
+    unsigned: &'a [(String, String)],
+    /// An `mpu-*` step's filled values ([`mpu_fill`]).
+    mpu: &'a MpuFilled,
 }
 
 /// One step's exchange on a fresh connection. `body` is the PUT body's (seed, [`object_index_for`]).
@@ -747,8 +855,16 @@ async fn talk(
         want_len,
         lock,
         headers: extra,
+        unsigned,
+        mpu,
     } = ask;
     let e = |x: std::io::Error| x.to_string();
+    let upload = || {
+        mpu.upload_id
+            .as_deref()
+            .map(encode_path)
+            .ok_or_else(|| format!("an {} step names no upload_id", op.as_str()))
+    };
     let (method, obj, query) = match op {
         Op::Put => ("PUT", Some(key), String::new()),
         Op::Get => ("GET", Some(key), String::new()),
@@ -764,6 +880,17 @@ async fn talk(
             Some(l) => ("POST", Some(key), l.query().to_owned()),
             None => return Err("a lock step names no `lock`".to_owned()),
         },
+        Op::MpuCreate => ("POST", Some(key), "uploads".to_owned()),
+        Op::MpuPart => match mpu.part_number {
+            Some(n) => (
+                "PUT",
+                Some(key),
+                format!("partNumber={n}&uploadId={}", upload()?),
+            ),
+            None => return Err("an mpu-part step names no part_number".to_owned()),
+        },
+        Op::MpuComplete => ("POST", Some(key), format!("uploadId={}", upload()?)),
+        Op::MpuAbort => ("DELETE", Some(key), format!("uploadId={}", upload()?)),
         // `run_bound` sends a mgmt step through `mgmt_step`, a fault through `fault::fault_step`, a ctl step through
         // `ctl::ctl_step` and sleeps a wait, never here
         Op::Mgmt | Op::Wait | Op::Fault | Op::Ctl => {
@@ -771,9 +898,10 @@ async fn talk(
         }
     };
     let body_len = match op {
-        Op::Put => size,
-        // a lock operation has no body (CP-021 accepts none or a zero length)
-        Op::Lock => Some(0),
+        Op::Put | Op::MpuPart => size,
+        // a lock operation and a CreateMultipartUpload have no body (CP-021 accepts none or a zero length)
+        Op::Lock | Op::MpuCreate => Some(0),
+        Op::MpuComplete => Some(mpu.complete_body.len() as u64),
         _ => None,
     };
     let (first, headers) = request_head(
@@ -784,10 +912,13 @@ async fn talk(
             query: &query,
             len: body_len,
             extra,
+            unsigned,
         },
     )?;
     http1::write_head(c, &first, &headers).await.map_err(e)?;
-    if let Some(n) = body_len {
+    if op == Op::MpuComplete {
+        c.write_all(&mpu.complete_body).await.map_err(e)?;
+    } else if let Some(n) = body_len {
         let mut buf = vec![0u8; BLOCK.min(usize::try_from(n).unwrap_or(BLOCK))];
         let mut off = 0u64;
         while off < n {
@@ -837,7 +968,347 @@ async fn talk(
         code,
         head: kept,
         retry_after: http1::header(&r.headers, "retry-after").is_some(),
+        etag: http1::header(&r.headers, "etag").map(str::to_owned),
     })
+}
+
+/// Where an in-flight request pauses: at `at` body bytes it reports the count on `reached`, then waits for `resume`.
+struct Pace {
+    at: u64,
+    reached: Option<oneshot::Sender<u64>>,
+    resume: Option<oneshot::Receiver<()>>,
+}
+
+impl Pace {
+    /// The request has `done` body bytes behind it and has not paused yet: it pauses now.
+    fn at_mark(&self, done: u64) -> bool {
+        self.reached.is_some() && done >= self.at
+    }
+
+    /// At the mark, reports `done` and waits to be released (once); before or past it, nothing.
+    async fn pause(&mut self, done: u64) -> Result<(), String> {
+        if !self.at_mark(done) {
+            return Ok(());
+        }
+        if let Some(tx) = self.reached.take() {
+            let _ = tx.send(done);
+        }
+        match self.resume.take() {
+            Some(rx) => rx
+                .await
+                .map_err(|_| "released without its fault".to_owned()),
+            None => Ok(()),
+        }
+    }
+
+    /// The most body bytes that may move before the mark; unbounded once it is passed.
+    fn room(&self, done: u64) -> u64 {
+        if self.reached.is_some() {
+            self.at.saturating_sub(done)
+        } else {
+            u64::MAX
+        }
+    }
+}
+
+/// How an in-flight request ended.
+enum InflightEnd {
+    NotReached(String),
+    Answered {
+        status: u16,
+        body_bytes: u64,
+        body_sha256: [u8; 32],
+    },
+    Broken(String),
+}
+
+/// A fault step's in-flight request on its own task and connection (module docs): `put` sends `size` seeded bytes
+/// (seed, index), `get` reads; either pauses at `pace`.
+#[allow(clippy::too_many_arguments)]
+async fn inflight_request(
+    ep: Endpoint,
+    (seed, i): (u64, u64),
+    op: InflightOp,
+    key: String,
+    size: u64,
+    mut pace: Pace,
+    timeout: Duration,
+) -> InflightEnd {
+    let mut c = match tokio::time::timeout(timeout, connect(&ep)).await {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => return InflightEnd::NotReached(e),
+        Err(_) => {
+            return InflightEnd::NotReached(format!("no TLS session within {timeout:?}"));
+        }
+    };
+    match inflight_talk(&mut c, &ep, (seed, i), op, &key, size, &mut pace).await {
+        Ok(end) => end,
+        Err(d) => InflightEnd::Broken(d),
+    }
+}
+
+async fn inflight_talk(
+    c: &mut Conn,
+    ep: &Endpoint,
+    (seed, i): (u64, u64),
+    op: InflightOp,
+    key: &str,
+    size: u64,
+    pace: &mut Pace,
+) -> Result<InflightEnd, String> {
+    let e = |x: std::io::Error| x.to_string();
+    let (method, len) = match op {
+        InflightOp::Put => ("PUT", Some(size)),
+        InflightOp::Get => ("GET", None),
+    };
+    let (first, headers) = request_head(
+        ep,
+        &HeadSpec {
+            method,
+            key: Some(key),
+            query: "",
+            len,
+            extra: &[],
+            unsigned: &[],
+        },
+    )?;
+    http1::write_head(c, &first, &headers).await.map_err(e)?;
+    if op == InflightOp::Put {
+        let mut buf = vec![0u8; BLOCK.min(usize::try_from(size).unwrap_or(BLOCK))];
+        let mut off = 0u64;
+        while off < size {
+            if pace.at_mark(off) {
+                // every byte before the mark is on the wire before the fault fires
+                c.flush().await.map_err(e)?;
+                pace.pause(off).await?;
+            }
+            let k = (size - off).min(buf.len() as u64).min(pace.room(off)) as usize;
+            gen_data::fill(seed, i, off, &mut buf[..k]);
+            c.write_all(&buf[..k]).await.map_err(e)?;
+            off += k as u64;
+        }
+    }
+    c.flush().await.map_err(e)?;
+    let head = http1::read_head(c)
+        .await
+        .map_err(e)?
+        .ok_or("connection closed before an answer")?;
+    let r = http1::parse_response(&head).map_err(e)?;
+    let no_body = r.status < 200 || r.status == 204 || r.status == 304;
+    let fr = http1::framing(&r.headers, no_body).map_err(e)?;
+    let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+    let body_bytes = match (op, fr) {
+        // a GET body of known length is read paced: it pauses at the mark, unread bytes left with the sender
+        (InflightOp::Get, http1::Framing::Length(n)) => {
+            let mut got = 0u64;
+            while got < n {
+                pace.pause(got).await?;
+                let buf = c.fill_buf().await.map_err(e)?;
+                if buf.is_empty() {
+                    return Err(format!("EOF inside the body after {got} of {n} bytes"));
+                }
+                let k = (buf.len() as u64).min(n - got).min(pace.room(got)) as usize;
+                ctx.update(&buf[..k]);
+                c.consume(k);
+                got += k as u64;
+            }
+            n
+        }
+        // anything else is read whole, unpaced: a GET that never reaches the mark is never in flight at the fault
+        _ => http1::read_body(c, fr, MAX_OTHER_BODY.max(size), |b| ctx.update(b))
+            .await
+            .map_err(e)?,
+    };
+    let mut body_sha256 = [0u8; 32];
+    body_sha256.copy_from_slice(ctx.finish().as_ref());
+    Ok(InflightEnd::Answered {
+        status: r.status,
+        body_bytes,
+        body_sha256,
+    })
+}
+
+/// A fault step's `inflight` record before anything ran: its size is the `put`'s, or the earlier put's for a `get`.
+fn inflight_report(sc: &Scenario, i: usize, f: &Inflight) -> InflightReport {
+    let size = match f.op {
+        InflightOp::Put => f.size,
+        InflightOp::Get => sc.put_size_before(i, &f.key),
+    };
+    InflightReport {
+        op: f.op.as_str(),
+        key: f.key.clone(),
+        size: size.unwrap_or_default(),
+        fire_after_bytes: f.fire_after_bytes,
+        bytes_at_fire: None,
+        started: false,
+        observed_status: None,
+        observed_body_bytes: None,
+        result: StepResult::NotRun,
+        detail: None,
+    }
+}
+
+/// A fault step with an `inflight` request (module docs): start the request, wait until `fire_after_bytes` of its body
+/// crossed the wire, run the fault step, release the request and judge how it ended. Returns the fault step's result,
+/// detail and record, and the in-flight record.
+async fn fault_inflight(
+    sc: &Scenario,
+    i: usize,
+    s: &Step,
+    f: &Inflight,
+    ep: Option<Endpoint>,
+    opts: &Options,
+    unjudged: bool,
+) -> (
+    StepResult,
+    Option<String>,
+    Option<FaultReport>,
+    Option<InflightReport>,
+) {
+    let mut rep = inflight_report(sc, i, f);
+    let what = format!("the in-flight {} {}", f.op.as_str(), f.key);
+    let Some(ep) = ep else {
+        return (
+            StepResult::NotSent,
+            Some(format!("{what}: no S3 endpoint is bound")),
+            None,
+            Some(rep),
+        );
+    };
+    let oi = object_index_for(None, &f.key);
+    let (reached_tx, reached_rx) = oneshot::channel();
+    let (resume_tx, resume_rx) = oneshot::channel();
+    let pace = Pace {
+        at: f.fire_after_bytes,
+        reached: Some(reached_tx),
+        resume: Some(resume_rx),
+    };
+    let mut task = tokio::spawn(inflight_request(
+        ep,
+        (sc.seed, oi),
+        f.op,
+        f.key.clone(),
+        rep.size,
+        pace,
+        opts.step_timeout,
+    ));
+    // the mark is a connect and `fire_after_bytes` of body away, each bounded by the step timeout
+    let ended_early = match tokio::time::timeout(opts.step_timeout * 2, reached_rx).await {
+        Ok(Ok(at)) => {
+            rep.bytes_at_fire = Some(at);
+            None
+        }
+        // the request ended before its mark (its sender dropped): its end says how
+        Ok(Err(_)) => Some(match (&mut task).await {
+            Ok(end) => end,
+            Err(j) => InflightEnd::Broken(format!("the in-flight task failed: {j}")),
+        }),
+        Err(_) => {
+            task.abort();
+            Some(InflightEnd::Broken(format!(
+                "{} body bytes did not cross the wire within {:?}",
+                f.fire_after_bytes,
+                opts.step_timeout * 2
+            )))
+        }
+    };
+    rep.started = !matches!(ended_early, Some(InflightEnd::NotReached(_)));
+    if let Some(end) = ended_early {
+        let d = record_end(&mut rep, &end);
+        rep.detail = Some(format!("never in flight at the fault: {d}"));
+        let result = match end {
+            InflightEnd::NotReached(_) => StepResult::NotReached,
+            _ => StepResult::InflightEnded,
+        };
+        return (
+            result,
+            Some(format!(
+                "{what} ended before {} body bytes: {d}; no fault fired",
+                f.fire_after_bytes
+            )),
+            None,
+            Some(rep),
+        );
+    }
+    let (result, detail, report) = super::fault::fault_step(
+        s,
+        opts.fault_controller.as_deref(),
+        false,
+        unjudged,
+        opts.step_timeout,
+    )
+    .await;
+    if !report.as_ref().is_some_and(|r| r.fired) {
+        // the fault did not happen, so the request shows nothing about it: abandoned (its connection closed), unjudged
+        task.abort();
+        rep.detail = Some("the fault did not fire: abandoned, not judged".to_owned());
+        return (result, detail, report, Some(rep));
+    }
+    let _ = resume_tx.send(());
+    let end = match tokio::time::timeout(opts.step_timeout, &mut task).await {
+        Ok(Ok(end)) => end,
+        Ok(Err(j)) => InflightEnd::Broken(format!("the in-flight task failed: {j}")),
+        Err(_) => {
+            task.abort();
+            InflightEnd::Broken(format!(
+                "no complete answer within {:?} of the release",
+                opts.step_timeout
+            ))
+        }
+    };
+    let d = record_end(&mut rep, &end);
+    // the request must not have succeeded across the fault: no complete 2xx answer, put or get (pilot HIGH-1: a get
+    // answered 2xx with the wrong bytes or length is the wrong object CT-TR-12 guards against, never a pass); for a get
+    // the record says whether the bytes it got were the object's
+    let succeeded = match &end {
+        InflightEnd::Answered { status, .. } => (200..300).contains(status),
+        _ => false,
+    };
+    let intact = match (&end, f.op) {
+        (
+            InflightEnd::Answered {
+                body_bytes,
+                body_sha256,
+                ..
+            },
+            InflightOp::Get,
+        ) if succeeded => {
+            Some(*body_bytes == rep.size && *body_sha256 == gen_data::sha256(sc.seed, oi, rep.size))
+        }
+        _ => None,
+    };
+    (rep.result, rep.detail) = if succeeded {
+        (
+            StepResult::Mismatch,
+            Some(match intact {
+                Some(false) => format!(
+                    "succeeded across the fault with the WRONG object (bytes or length): {d}"
+                ),
+                _ => format!("succeeded across the fault: {d}"),
+            }),
+        )
+    } else {
+        (
+            StepResult::AsExpected,
+            Some(format!("did not succeed: {d}")),
+        )
+    };
+    (result, detail, report, Some(rep))
+}
+
+/// Records how an in-flight request ended into `rep`; returns it in words.
+fn record_end(rep: &mut InflightReport, end: &InflightEnd) -> String {
+    match end {
+        InflightEnd::NotReached(d) => format!("not reached: {d}"),
+        InflightEnd::Broken(d) => format!("transport error: {d}"),
+        InflightEnd::Answered {
+            status, body_bytes, ..
+        } => {
+            rep.observed_status = Some(*status);
+            rep.observed_body_bytes = Some(*body_bytes);
+            format!("answered {status} with {body_bytes} body bytes")
+        }
+    }
 }
 
 /// The text of the first `<name>...</name>` element in `xml`, trimmed; `None` when absent or empty.
@@ -850,18 +1321,119 @@ fn xml_element(xml: &str, name: &str) -> Option<String> {
 /// A lock step's `save`s from its answer's `<WriterLockResult>`: (placeholder, value). The error never holds a value
 /// from the answer.
 fn lock_saves(s: &Step, body: &[u8]) -> Result<Vec<(String, String)>, String> {
+    result_saves(s, "WriterLockResult", body)
+}
+
+/// A step's `save`s from the answer's `<root>` element (its opening tag may carry attributes, an `xmlns`): (placeholder,
+/// value). The error never holds a value from the answer.
+fn result_saves(s: &Step, root: &str, body: &[u8]) -> Result<Vec<(String, String)>, String> {
     let text = String::from_utf8_lossy(body);
-    let Some((_, result)) = text.split_once("<WriterLockResult>") else {
-        return Err("the answer holds no <WriterLockResult>".to_owned());
-    };
+    let result = [format!("<{root}>"), format!("<{root} ")]
+        .iter()
+        .find_map(|open| text.split_once(open.as_str()).map(|(_, r)| r))
+        .ok_or_else(|| format!("the answer holds no <{root}>"))?;
     s.save
         .iter()
         .map(|(var, elem)| {
             xml_element(result, elem)
                 .map(|v| (var.clone(), v))
-                .ok_or_else(|| format!("save {var}: <WriterLockResult> has no non-empty <{elem}>"))
+                .ok_or_else(|| format!("save {var}: <{root}> has no non-empty <{elem}>"))
         })
         .collect()
+}
+
+/// A step's `save`s from its answer: a lock step's from `<WriterLockResult>`, an `mpu-create`'s from
+/// `<InitiateMultipartUploadResult>`, an `mpu-part`'s from the `ETag` header (the only thing it saves). The error never
+/// holds a value from the answer.
+fn answer_saves(s: &Step, a: &Answer) -> Result<Vec<(String, String)>, String> {
+    match s.op {
+        Op::Lock => lock_saves(s, &a.head),
+        Op::MpuCreate => result_saves(s, "InitiateMultipartUploadResult", &a.head),
+        Op::MpuPart => s
+            .save
+            .keys()
+            .map(|var| match a.etag.as_deref() {
+                Some(v) if valid_header_text(v) => Ok((var.clone(), v.to_owned())),
+                _ => Err(format!(
+                    "save {var}: the answer has no printable ASCII ETag header"
+                )),
+            })
+            .collect(),
+        op => Err(format!("a {} step saves nothing", op.as_str())),
+    }
+}
+
+/// An `mpu-*` step's values, its placeholders filled ([`mpu_fill`]).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct MpuFilled {
+    /// `upload_id`, filled (sent percent-encoded in the query).
+    upload_id: Option<String>,
+    /// `part_number`.
+    part_number: Option<u16>,
+    /// An `mpu-complete`'s `<CompleteMultipartUpload>` body; empty for every other step.
+    complete_body: Vec<u8>,
+}
+
+/// `v` with the XML text specials escaped (`&`, `<`, `>`).
+fn xml_text(v: &str) -> String {
+    v.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// An `mpu-*` step's `upload_id` and `parts`, filled from `vars` and checked again (1-[`MAX_MPU_TEXT_BYTES`]
+/// printable ASCII bytes), and an `mpu-complete`'s body built from the parts, numbered 1..=n. Any other step gets the
+/// empty default. The error names the field and placeholder, never a value.
+fn mpu_fill(s: &Step, vars: &BTreeMap<String, String>) -> Result<MpuFilled, String> {
+    if !s.op.is_mpu() {
+        return Ok(MpuFilled::default());
+    }
+    let filled = |field: &str, t: &str| {
+        let v = fill(t, |n| vars.get(n).cloned()).map_err(|e| format!("{field}: {e}"))?;
+        if !valid_header_text(&v) || v.len() > MAX_MPU_TEXT_BYTES {
+            return Err(format!(
+                "{field}: the filled value is not 1-{MAX_MPU_TEXT_BYTES} printable ASCII bytes"
+            ));
+        }
+        Ok(v)
+    };
+    let upload_id = s
+        .upload_id
+        .as_deref()
+        .map(|t| filled("upload_id", t))
+        .transpose()?;
+    let mut complete_body = Vec::new();
+    if s.op == Op::MpuComplete {
+        let mut doc = String::from(
+            "<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
+        );
+        for (k, t) in s.parts.iter().enumerate() {
+            let etag = filled(&format!("parts[{k}]"), t)?;
+            doc.push_str(&format!(
+                "<Part><PartNumber>{}</PartNumber><ETag>{}</ETag></Part>",
+                k + 1,
+                xml_text(&etag)
+            ));
+        }
+        doc.push_str("</CompleteMultipartUpload>");
+        complete_body = doc.into_bytes();
+    }
+    Ok(MpuFilled {
+        upload_id,
+        part_number: s.part_number,
+        complete_body,
+    })
+}
+
+/// Request headers: (name, value).
+type Headers = Vec<(String, String)>;
+
+/// `headers` ([`step_headers`]) split into (signed, unsigned): a header goes unsigned when the step's
+/// `unsigned_headers` names it.
+fn split_unsigned(s: &Step, headers: Headers) -> (Headers, Headers) {
+    headers
+        .into_iter()
+        .partition(|(k, _)| !s.unsigned_headers.iter().any(|u| u == k))
 }
 
 /// A step's `x-nv-stx-lock-*` headers, their placeholders filled from `vars`. The error names the field and
@@ -881,6 +1453,43 @@ fn lock_headers(
             Ok((header, v))
         })
         .collect()
+}
+
+/// A put's `x-amz-meta-*` headers, their placeholders filled from `vars`, the filled values checked against the
+/// limits again ([`meta_limit_refusal`]). The error names the key and placeholder, never a value.
+fn meta_headers(
+    s: &Step,
+    vars: &BTreeMap<String, String>,
+) -> Result<Vec<(String, String)>, String> {
+    let filled = s
+        .meta
+        .iter()
+        .map(|(k, t)| {
+            let v = fill(t, |n| vars.get(n).cloned()).map_err(|e| format!("meta.{k}: {e}"))?;
+            Ok((k.as_str(), v))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    if let Some(why) = meta_limit_refusal(filled.iter().map(|(k, v)| (*k, v.as_str()))) {
+        return Err(format!("{why} once filled"));
+    }
+    Ok(filled
+        .into_iter()
+        .map(|(k, v)| (meta_header(k), v))
+        .collect())
+}
+
+/// Every extra header an S3 step sends, each signed: its `x-nv-stx-lock-*` ([`lock_headers`]), then a put's
+/// `x-amz-meta-*` ([`meta_headers`]).
+fn step_headers(
+    s: &Step,
+    vars: &BTreeMap<String, String>,
+) -> Result<Vec<(String, String)>, String> {
+    let mut h: Vec<(String, String)> = lock_headers(s, vars)?
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect();
+    h.extend(meta_headers(s, vars)?);
+    Ok(h)
 }
 
 /// Judges one step's answer against its expectation.
@@ -1219,6 +1828,7 @@ async fn mgmt_step(
                 code,
                 head: Vec::new(),
                 retry_after: false,
+                etag: None,
             };
             let (result, detail, observed) = judge_negative(r.expected_status, &neg.guard, &answer);
             r.observed_guard = observed;
@@ -1232,6 +1842,12 @@ async fn mgmt_step(
     }
     match check_answer(s, &q, doc.as_ref(), &r.observed_pointers) {
         Ok(saved) => {
+            // the step held; its precondition decides whether the bed lets the run go on
+            if let Some(d) = precondition_refusal(s, vars, doc.as_ref()) {
+                r.result = StepResult::PreconditionFailed;
+                r.detail = Some(d);
+                return;
+            }
             r.result = StepResult::AsExpected;
             r.saved = saved.iter().map(|(n, _)| n.clone()).collect();
             vars.extend(saved);
@@ -1241,6 +1857,40 @@ async fn mgmt_step(
             r.detail = Some(d);
         }
     }
+}
+
+/// Why a step's `precondition` does not hold in the answer `doc`, or `None` (none, or it holds). A required value
+/// that cannot be filled, a value that is not the required one: `reason`; an absent pointer (or not a string, number
+/// or boolean there): `absent`, else `reason`. An absent pointer never holds. The message names the pointer, never a
+/// value.
+fn precondition_refusal(
+    s: &Step,
+    vars: &BTreeMap<String, String>,
+    doc: Option<&serde_json::Value>,
+) -> Option<String> {
+    let p = s.precondition.as_ref()?;
+    for (ptr, t) in &p.json {
+        let want = match fill(t, |n| vars.get(n).cloned()) {
+            Ok(w) => w,
+            Err(e) => return Some(format!("{}: precondition.json `{ptr}`: {e}", p.reason)),
+        };
+        match scalar_at(doc, ptr) {
+            None => {
+                return Some(format!(
+                    "{}: precondition `{ptr}` is absent or not a string, number or boolean",
+                    p.absent.as_deref().unwrap_or(&p.reason)
+                ));
+            }
+            Some(v) if v != want => {
+                return Some(format!(
+                    "{}: precondition `{ptr}` is not the required value",
+                    p.reason
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    None
 }
 
 /// `YYYY-MM-DDTHH:MM:SSZ` for `t`, from [`amz_date`]'s `YYYYMMDDTHHMMSSZ`.
@@ -1291,6 +1941,17 @@ pub async fn run_mgmt_only(sc: &Scenario, opts: &Options) -> Result<RunOutput, S
             "step {}: {} is an S3 step: bind the S3 endpoint (--endpoint, --creds, --bucket, or --actor)",
             i + 1,
             s.op.as_str()
+        ));
+    }
+    if let Some((i, _)) = sc
+        .steps
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s.inflight.is_some())
+    {
+        return Err(format!(
+            "step {}: its inflight request is S3: bind the S3 endpoint (--endpoint, --creds, --bucket)",
+            i + 1
         ));
     }
     check_mgmt(sc, opts.mgmt.iter().map(|m| m.actor.as_deref()))?;
@@ -1365,10 +2026,13 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
             observed_pointers: Vec::new(),
             saved: Vec::new(),
             lock: s.lock.map(LockAction::as_str),
+            meta: s.meta.keys().cloned().collect(),
+            unsigned_headers: s.unsigned_headers.clone(),
             expected_retry_after: s.expect.as_ref().and_then(|x| x.retry_after),
             observed_retry_after: None,
             fault: None,
             ctl: None,
+            inflight: None,
         })
         .collect();
     let tier_b = sc.class == Some(Class::TierB);
@@ -1403,16 +2067,55 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                     s.target.clone().unwrap_or_default(),
                 );
                 let unjudged = opts.dry_run_faults && unfired.contains(&key);
-                let (result, detail, report) = super::fault::fault_step(
-                    s,
-                    opts.fault_controller.as_deref(),
-                    opts.dry_run_faults,
-                    unjudged,
-                    opts.step_timeout,
-                )
-                .await;
+                let (result, detail, report, inflight) = match &s.inflight {
+                    // a dry run never starts the in-flight request: nothing would be paused for a fault that never fires
+                    Some(f) if !opts.dry_run_faults => {
+                        let ep = bound.first().map(|(_, ep)| ep.clone());
+                        fault_inflight(sc, i, s, f, ep, opts, unjudged).await
+                    }
+                    f => {
+                        let (result, detail, report) = super::fault::fault_step(
+                            s,
+                            opts.fault_controller.as_deref(),
+                            opts.dry_run_faults,
+                            unjudged,
+                            opts.step_timeout,
+                        )
+                        .await;
+                        let inflight = f.as_ref().map(|f| InflightReport {
+                            detail: Some(
+                                "dry run (--dry-run-faults): the in-flight request was not started"
+                                    .to_owned(),
+                            ),
+                            ..inflight_report(sc, i, f)
+                        });
+                        (result, detail, report, inflight)
+                    }
+                };
+                // a sent in-flight put leaves its key as any put does (cleanup, module docs); it runs as the
+                // implicit actor, whose binding is the first
+                if let Some(f) = inflight
+                    .as_ref()
+                    .filter(|f| f.started && f.op == InflightOp::Put.as_str())
+                {
+                    let here = |(_, v, k): &(usize, usize, String)| *v == 0 && *k == f.key;
+                    match f.observed_status {
+                        Some(st) if (200..300).contains(&st) => {
+                            unverified.retain(|e| !here(e));
+                            if !live.iter().any(here) {
+                                live.push((0, 0, f.key.clone()));
+                            }
+                        }
+                        Some(st) if (400..500).contains(&st) => {}
+                        _ => {
+                            if !live.iter().any(here) && !unverified.iter().any(here) {
+                                unverified.push((0, 0, f.key.clone()));
+                            }
+                        }
+                    }
+                }
                 let r = &mut steps[i];
-                (r.result, r.detail, r.fault) = (result, detail, report);
+                (r.result, r.detail, r.fault, r.inflight) = (result, detail, report, inflight);
                 match result {
                     StepResult::DryRun => {
                         unfired.insert(key);
@@ -1444,18 +2147,24 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                 steps[i].result = StepResult::AsExpected;
                 continue;
             }
-            let extra = match lock_headers(s, &vars) {
-                Ok(h) => h,
-                Err(d) => {
-                    steps[i].result = StepResult::NotSent;
-                    steps[i].detail = Some(d);
-                    break;
-                }
-            };
+            let (extra, mpu) =
+                match step_headers(s, &vars).and_then(|h| Ok((h, mpu_fill(s, &vars)?))) {
+                    Ok(h) => h,
+                    Err(d) => {
+                        steps[i].result = StepResult::NotSent;
+                        steps[i].detail = Some(d);
+                        break;
+                    }
+                };
+            let (extra, unsigned) = split_unsigned(s, extra);
             let key = s.key.as_deref().unwrap_or_default();
             let (ai, vi) = (idx(s.actor.as_deref()), idx(s.endpoint_actor()));
             let ep = endpoint(ai, vi);
-            let oi = object_index_for(s.actor.as_deref(), key);
+            // the body's bytes: a part's are its own (seed, actor, key, part number), never the whole PUT's
+            let oi = match (s.op, s.part_number) {
+                (Op::MpuPart, Some(p)) => part_index_for(s.actor.as_deref(), key, p),
+                _ => object_index_for(s.actor.as_deref(), key),
+            };
             let want_body = match s.expected_body() {
                 Some(BodyExpect::SameAsPut) => sc
                     .put_size_before(i, key)
@@ -1470,6 +2179,8 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                 want_len: want_body.map(|w| w.0),
                 lock: s.lock,
                 headers: &extra,
+                unsigned: &unsigned,
+                mpu: &mpu,
             };
             match exchange(&ep, (sc.seed, oi), ask, opts.step_timeout).await {
                 Ok(a) => {
@@ -1489,9 +2200,10 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                         result = StepResult::Mismatch;
                         detail = Some(d);
                     }
-                    // a lock step's saves come from the answer it was judged on (a negative one saves nothing)
-                    if result == StepResult::AsExpected && s.op == Op::Lock && !s.save.is_empty() {
-                        match lock_saves(s, &a.head) {
+                    // a lock, mpu-create or mpu-part step's saves come from the answer it was judged on (a negative
+                    // one saves nothing)
+                    if result == StepResult::AsExpected && !s.save.is_empty() {
+                        match answer_saves(s, &a) {
                             Ok(saved) => {
                                 r.saved = saved.iter().map(|(n, _)| n.clone()).collect();
                                 vars.extend(saved);
@@ -1520,18 +2232,18 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
             // a key's object lives in the namespace of the endpoint that carried its `put`
             let here = |(_, v, k): &(usize, usize, String)| *v == vi && k == key;
             match (s.op, r.observed_status) {
-                // a 2xx `put` wrote the object: this run owns it, so cleanup may delete it
-                (Op::Put, Some(st)) if (200..300).contains(&st) => {
+                // a 2xx `put` (or `mpu-complete`) wrote the object: this run owns it, so cleanup may delete it
+                (Op::Put | Op::MpuComplete, Some(st)) if (200..300).contains(&st) => {
                     unverified.retain(|e| !here(e));
                     if !live.iter().any(here) {
                         live.push((ai, vi, key.to_owned()));
                     }
                 }
                 // a definite 4xx wrote nothing: an object already at that key is not this run's (XO-raised HIGH)
-                (Op::Put, Some(st)) if (400..500).contains(&st) => {}
+                (Op::Put | Op::MpuComplete, Some(st)) if (400..500).contains(&st) => {}
                 // sent, with an ambiguous outcome (5xx, another status, a broken exchange or a timeout): the object
                 // may or may not exist, and if it does it may not be this run's, so it is recorded, never deleted
-                (Op::Put, _) if r.result != StepResult::NotReached => {
+                (Op::Put | Op::MpuComplete, _) if r.result != StepResult::NotReached => {
                     if !live.iter().any(here) && !unverified.iter().any(here) {
                         unverified.push((ai, vi, key.to_owned()));
                     }
@@ -1562,6 +2274,7 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
             ),
         });
     }
+    let no_mpu = MpuFilled::default();
     for (ai, vi, key) in live {
         let actor = name(ai);
         let ep = endpoint(ai, vi);
@@ -1572,6 +2285,8 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
             want_len: None,
             lock: None,
             headers: &[],
+            unsigned: &[],
+            mpu: &no_mpu,
         };
         let report = match exchange(&ep, (sc.seed, 0), ask, opts.step_timeout).await {
             Ok(a) if (200..300).contains(&a.status) => CleanupReport {
@@ -1649,6 +2364,15 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                     s.detail.as_deref().unwrap_or("")
                 )),
             ),
+            Some((StepResult::InflightEnded, s)) => (
+                Outcome::HarnessFailure,
+                Some(format!(
+                    "step {} (fault {}): the in-flight request was never in flight at the fault: {}",
+                    s.step,
+                    s.key,
+                    s.detail.as_deref().unwrap_or("")
+                )),
+            ),
             Some((StepResult::Unsupported, _)) => (Outcome::Unsupported, None),
             // a negative step whose guard was not shown (another code, none, or no answer): the testkit's NoData
             // reasons (SEAM-01 INV-WS-25), never a product verdict
@@ -1674,15 +2398,60 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                     s.detail.as_deref().unwrap_or("")
                 )),
             ),
+            Some((StepResult::PreconditionFailed, s)) => (
+                Outcome::HarnessFailure,
+                Some(format!(
+                    "step {} ({} {}): precondition not met, no later step was run: {}",
+                    s.step,
+                    s.op,
+                    s.key,
+                    s.detail.as_deref().unwrap_or("")
+                )),
+            ),
             Some(_) => (Outcome::ProductFailure, None),
         }
+    };
+    // an in-flight request that succeeded across its fault is a product failure, which no later harness failure or
+    // unsupported step relabels (SEAM-01 INV-WS-26); an unhealthy probe still makes the run NoData
+    let inflight_failed = steps.iter().any(|r| {
+        r.inflight
+            .as_ref()
+            .is_some_and(|f| f.result == StepResult::Mismatch)
+    });
+    let (outcome, harness_failure) = match outcome {
+        Outcome::Pass | Outcome::HarnessFailure | Outcome::Unsupported if inflight_failed => {
+            (Outcome::ProductFailure, None)
+        }
+        o => (o, harness_failure),
     };
     let assertions = steps
         .iter()
         .zip(&sc.steps)
-        // a wait is a pause and a fault an action on the lab, neither an assertion
-        .filter(|(_, s)| !matches!(s.op, Op::Wait | Op::Fault))
+        // a wait is a pause and a fault an action on the lab, neither an assertion; a fault's in-flight request is one
+        .filter(|(r, s)| match s.op {
+            Op::Wait => false,
+            Op::Fault => r.inflight.is_some(),
+            _ => true,
+        })
         .filter_map(|(r, s)| {
+            if s.op == Op::Fault {
+                // `<id>-inflight`: passes when the request did not succeed, fails when it did; else not judged
+                let passed = match r.inflight.as_ref()?.result {
+                    StepResult::AsExpected => true,
+                    StepResult::Mismatch => false,
+                    _ => return None,
+                };
+                return Some(AssertionRecord {
+                    id: format!("{}-inflight", s.assertion_id(r.step)),
+                    polarity: Polarity::Positive,
+                    pairing: None,
+                    paired_positive: None,
+                    expected_guard: None,
+                    observed_guard: None,
+                    falsified_by: None,
+                    passed,
+                });
+            }
             let passed = match r.result {
                 StepResult::AsExpected => true,
                 StepResult::Mismatch | StepResult::Broken | StepResult::GuardUnproven => false,
@@ -1690,8 +2459,10 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                 | StepResult::NotReached
                 | StepResult::NotSent
                 | StepResult::PrecheckFailed
+                | StepResult::PreconditionFailed
                 | StepResult::ControllerFailed
                 | StepResult::CtlFailed
+                | StepResult::InflightEnded
                 | StepResult::DryRun
                 | StepResult::NotRun => {
                     return None;
@@ -1789,7 +2560,7 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
         outcome,
         source_revision: opts.source_revision.clone(),
         artifacts: Vec::new(),
-        target: None,
+        target: opts.target.clone(),
         dev_limitations: opts.dev_limitations.clone(),
         // XO 17 Nov 2026 (#2902 M2, MAJOR): a dry run says so in the record itself, whatever its outcome
         labels: if opts.dry_run_faults {
@@ -1887,7 +2658,7 @@ mod tests {
 
     const DATE: &str = "20261117T120000Z";
 
-    fn head(extra: &[(&'static str, String)], query: &str) -> (String, Vec<(String, String)>) {
+    fn head(extra: &[(String, String)], query: &str) -> (String, Vec<(String, String)>) {
         signed_head(
             &endpoint(),
             &HeadSpec {
@@ -1896,10 +2667,160 @@ mod tests {
                 query,
                 len: Some(0),
                 extra,
+                unsigned: &[],
             },
             DATE,
         )
         .unwrap()
+    }
+
+    /// [`signed_head`] of a PUT of `k` with `extra` signed and `unsigned` sent unsigned.
+    fn put_head(
+        extra: &[(String, String)],
+        unsigned: &[(String, String)],
+    ) -> Result<(String, Vec<(String, String)>), String> {
+        signed_head(
+            &endpoint(),
+            &HeadSpec {
+                method: "PUT",
+                key: Some("k"),
+                query: "",
+                len: Some(1),
+                extra,
+                unsigned,
+            },
+            DATE,
+        )
+    }
+
+    /// The first step of a scenario whose steps are `steps`.
+    fn first_step(steps: &str) -> Step {
+        let sc = Scenario::parse(&format!(
+            "schema = \"nv-stx.scenario.v1\"\ncode = \"lk\"\nname = \"t\"\nseed = 1\npurpose = \"p\"\n\
+             [health]\nprobes = [\"s3-endpoint-reachable\"]\n{steps}"
+        ))
+        .unwrap();
+        sc.steps[0].clone()
+    }
+
+    fn owned(h: Vec<(&'static str, String)>) -> Vec<(String, String)> {
+        h.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()
+    }
+
+    /// The `SignedHeaders` names of an `Authorization` value.
+    fn signed_names(auth: &str) -> Vec<&str> {
+        auth.split("SignedHeaders=")
+            .nth(1)
+            .and_then(|r| r.split(',').next())
+            .unwrap()
+            .split(';')
+            .collect()
+    }
+
+    fn put_step(toml: &str) -> Step {
+        let sc = Scenario::parse(&format!(
+            "schema = \"nv-stx.scenario.v1\"\ncode = \"ext\"\nname = \"t\"\nseed = 1\npurpose = \"p\"\n\
+             [health]\nprobes = [\"s3-endpoint-reachable\"]\n[[step]]\nop = \"put\"\nkey = \"k\"\nsize = 1\n{toml}"
+        ))
+        .unwrap();
+        sc.steps[0].clone()
+    }
+
+    /// Each `meta` entry is sent as `x-amz-meta-<key>`, its placeholder filled, in `SignedHeaders`, and its value is
+    /// covered by the signature (another value signs differently); a put's lock token and meta go together. PRESERVE:
+    /// a put without `meta` sends no `x-amz-meta-*`.
+    #[test]
+    fn signer_covers_the_meta_headers() {
+        let s = put_step(
+            "lock_token = \"{tok}\"\nmeta = { dataset-id = \"ds-{n}\", classification = \"internal\" }\n",
+        );
+        let vars: BTreeMap<String, String> = [("tok", "T0K"), ("n", "7")]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        let extra = step_headers(&s, &vars).unwrap();
+        assert_eq!(
+            extra,
+            [
+                ("x-nv-stx-lock-token".to_owned(), "T0K".to_owned()),
+                (
+                    "x-amz-meta-classification".to_owned(),
+                    "internal".to_owned()
+                ),
+                ("x-amz-meta-dataset-id".to_owned(), "ds-7".to_owned()),
+            ]
+        );
+        let (_, h) = head(&extra, "");
+        for (name, value) in &extra {
+            assert!(
+                h.iter().any(|(k, v)| k == name && v == value),
+                "{name} not sent: {h:?}"
+            );
+        }
+        let auth = authorization(&h).to_owned();
+        let signed = signed_names(&auth);
+        for name in [
+            "x-amz-meta-classification",
+            "x-amz-meta-dataset-id",
+            "x-nv-stx-lock-token",
+            "host",
+        ] {
+            assert!(
+                signed.contains(&name),
+                "{name} not in SignedHeaders {signed:?}"
+            );
+        }
+        let mut other = extra.clone();
+        other[2].1 = "ds-8".to_owned();
+        let (_, other_head) = head(&other, "");
+        assert_ne!(auth, authorization(&other_head), "the meta value is signed");
+        // PRESERVE: no meta, no x-amz-meta-*
+        let plain = step_headers(&put_step(""), &vars).unwrap();
+        assert!(plain.is_empty());
+        let (_, h) = head(&plain, "");
+        assert!(!h.iter().any(|(k, _)| k.starts_with("x-amz-meta-")));
+        assert!(!authorization(&h).contains("x-amz-meta-"));
+    }
+
+    /// DENY: a meta placeholder with no value, or a filled value over the limits or not printable ASCII, sends
+    /// nothing; the message names the key and placeholder, never a value.
+    #[test]
+    fn meta_headers_check_the_filled_values() {
+        let s = put_step("meta = { dataset-id = \"{ds}\" }\n");
+        let mut vars = BTreeMap::new();
+        assert_eq!(
+            step_headers(&s, &vars).unwrap_err(),
+            "meta.dataset-id: placeholder `{ds}` has no value"
+        );
+        for (v, why) in [
+            (
+                format!("secret{}", "x".repeat(251)),
+                "meta.dataset-id is longer than 256 bytes once filled",
+            ),
+            (
+                "secret\nvalue".to_owned(),
+                "meta.dataset-id is not 1 or more printable ASCII once filled",
+            ),
+            (
+                String::new(),
+                "meta.dataset-id is not 1 or more printable ASCII once filled",
+            ),
+        ] {
+            vars.insert("ds".to_owned(), v);
+            let e = step_headers(&s, &vars).unwrap_err();
+            assert_eq!(e, why);
+            assert!(!e.contains("secret"));
+        }
+        // the total, once filled: 8 values that are short as written and 256 bytes once filled
+        let many: Vec<String> = (0..8).map(|i| format!("k{i} = \"{{ds}}\"")).collect();
+        let s = put_step(&format!("meta = {{ {} }}\n", many.join(", ")));
+        vars.insert("ds".to_owned(), "v".repeat(256));
+        assert_eq!(
+            step_headers(&s, &vars).unwrap_err(),
+            "meta's keys and values hold 2064 bytes, more than 2048 once filled"
+        );
+        vars.insert("ds".to_owned(), "ds-7".to_owned());
+        assert_eq!(step_headers(&s, &vars).unwrap().len(), 8);
     }
 
     fn authorization(h: &[(String, String)]) -> &str {
@@ -1917,7 +2838,7 @@ mod tests {
             .into_iter()
             .map(|(k, v)| (k.to_owned(), v.to_owned()))
             .collect();
-        let extra = lock_headers(&s, &vars).unwrap();
+        let extra = owned(lock_headers(&s, &vars).unwrap());
         let (line, h) = head(&extra, s.lock.unwrap().query());
         assert_eq!(line, "POST /bkt/k?x-nv-stx-lock-break HTTP/1.1");
         for (name, value) in [
@@ -1951,7 +2872,7 @@ mod tests {
         }
         // the value is signed, not just listed
         let other = vec![
-            ("x-nv-stx-lock-token", "T0L".to_owned()),
+            ("x-nv-stx-lock-token".to_owned(), "T0L".to_owned()),
             extra[1].clone(),
             extra[2].clone(),
         ];
@@ -2049,6 +2970,7 @@ mod tests {
             code: Some("OperationAborted".to_owned()),
             head: Vec::new(),
             retry_after,
+            etag: None,
         }
     }
 
@@ -2097,5 +3019,296 @@ mod tests {
                 ("a-heartbeat-stale", Some(false)),
             ]
         );
+    }
+
+    /// SEAM-07 INV-S3-25 refusal test: a step's `unsigned_headers` header is sent with its value but is absent from
+    /// `SignedHeaders`, and its value is not covered by the signature (another value signs the same), while `host` and
+    /// the other headers stay signed. PRESERVE: the same step without `unsigned_headers` signs the token
+    /// (`signer_covers_the_lock_headers` for the lock fields).
+    #[test]
+    fn unsigned_header_is_sent_but_not_signed() {
+        let s = put_step(
+            "lock_token = \"{tok}\"\nmeta = { m = \"v\" }\nunsigned_headers = [\"x-nv-stx-lock-token\"]\n",
+        );
+        let vars: BTreeMap<String, String> = [("tok".to_owned(), "T0K".to_owned())].into();
+        let (signed, unsigned) = split_unsigned(&s, step_headers(&s, &vars).unwrap());
+        assert_eq!(
+            unsigned,
+            [("x-nv-stx-lock-token".to_owned(), "T0K".to_owned())]
+        );
+        assert_eq!(signed, [("x-amz-meta-m".to_owned(), "v".to_owned())]);
+        let (_, h) = put_head(&signed, &unsigned).unwrap();
+        assert!(
+            h.iter()
+                .any(|(k, v)| k == "x-nv-stx-lock-token" && v == "T0K"),
+            "the unsigned header is not sent: {h:?}"
+        );
+        let auth = authorization(&h).to_owned();
+        let names = signed_names(&auth);
+        assert!(
+            !names.contains(&"x-nv-stx-lock-token"),
+            "x-nv-stx-lock-token in SignedHeaders {names:?}"
+        );
+        for name in [
+            "host",
+            "content-length",
+            "x-amz-content-sha256",
+            "x-amz-date",
+            "x-amz-meta-m",
+        ] {
+            assert!(
+                names.contains(&name),
+                "{name} not in SignedHeaders {names:?}"
+            );
+        }
+        // the value is outside the signature: another token signs the same Authorization
+        let other = [("x-nv-stx-lock-token".to_owned(), "T0L".to_owned())];
+        let (_, other_head) = put_head(&signed, &other).unwrap();
+        assert_eq!(auth, authorization(&other_head));
+        // PRESERVE: without unsigned_headers the token is signed
+        let s = put_step("lock_token = \"{tok}\"\n");
+        let (signed, unsigned) = split_unsigned(&s, step_headers(&s, &vars).unwrap());
+        assert!(unsigned.is_empty());
+        let (_, h) = put_head(&signed, &unsigned).unwrap();
+        assert!(signed_names(authorization(&h)).contains(&"x-nv-stx-lock-token"));
+    }
+
+    /// DENY: the signed-head builder refuses, before signing, an unsigned header that is not `x-nv-stx-*` (a signing
+    /// input such as `host`, `x-amz-date` or `authorization`), whatever the parser let through; PRESERVE: an
+    /// `X-Nv-Stx-*` name in any case is accepted.
+    #[test]
+    fn signed_head_refuses_unsigned_signing_inputs() {
+        for name in [
+            "host",
+            "x-amz-date",
+            "x-amz-content-sha256",
+            "authorization",
+            "x-amz-meta-m",
+        ] {
+            let e = put_head(&[], &[(name.to_owned(), "v".to_owned())]).unwrap_err();
+            assert!(e.contains("is not an x-nv-stx-* header"), "{name}: {e}");
+        }
+        assert!(put_head(&[], &[("X-Nv-Stx-Lock-Token".to_owned(), "t".to_owned())]).is_ok());
+    }
+
+    /// An mpu-complete's body lists the filled parts as 1..=n with each ETag XML-escaped; the upload ID is filled. DENY:
+    /// a placeholder with no value or a filled value that is not header text sends nothing, naming the field and never
+    /// a value. Every other step gets the empty default.
+    #[test]
+    fn mpu_fill_builds_the_complete_body() {
+        let s = first_step(
+            "[[step]]\nop = \"mpu-complete\"\nkey = \"k\"\nupload_id = \"{up}\"\nparts = [\"{e1}\", \"{e2}\"]\n",
+        );
+        let mut vars: BTreeMap<String, String> =
+            [("up", "up_0123"), ("e1", "\"aa\""), ("e2", "b<&>")]
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect();
+        let m = mpu_fill(&s, &vars).unwrap();
+        assert_eq!(m.upload_id.as_deref(), Some("up_0123"));
+        assert_eq!(
+            String::from_utf8(m.complete_body).unwrap(),
+            "<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+             <Part><PartNumber>1</PartNumber><ETag>\"aa\"</ETag></Part>\
+             <Part><PartNumber>2</PartNumber><ETag>b&lt;&amp;&gt;</ETag></Part></CompleteMultipartUpload>"
+        );
+        vars.insert("e2".to_owned(), "secret\nvalue".to_owned());
+        let e = mpu_fill(&s, &vars).unwrap_err();
+        assert!(e.starts_with("parts[1]:") && !e.contains("secret"), "{e}");
+        vars.remove("up");
+        assert_eq!(
+            mpu_fill(&s, &vars).unwrap_err(),
+            "upload_id: placeholder `{up}` has no value"
+        );
+        assert_eq!(
+            mpu_fill(&put_step(""), &vars).unwrap(),
+            MpuFilled::default()
+        );
+    }
+
+    /// An mpu-create saves from the `<InitiateMultipartUploadResult>` CP-021 renders (its root carries an `xmlns`;
+    /// providers/cp-021-s3/src/adapter.rs, the `SuccessOutcome::CreateMultipartUpload` arm) and an mpu-part saves the
+    /// `ETag` header; a missing element or header is refused without echoing the answer.
+    #[test]
+    fn mpu_saves_from_the_answer() {
+        let create = first_step(
+            "[[step]]\nop = \"mpu-create\"\nkey = \"k\"\nsave = { up = \"UploadId\" }\n",
+        );
+        let mut a = answer(200, false);
+        a.head = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><InitiateMultipartUploadResult \
+                   xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Bucket>bkt</Bucket><Key>k</Key>\
+                   <UploadId>up_0123</UploadId></InitiateMultipartUploadResult>"
+            .to_vec();
+        assert_eq!(
+            answer_saves(&create, &a).unwrap(),
+            [("up".to_owned(), "up_0123".to_owned())]
+        );
+        a.head = b"<Error><Code>NotImplemented</Code></Error>".to_vec();
+        assert_eq!(
+            answer_saves(&create, &a).unwrap_err(),
+            "the answer holds no <InitiateMultipartUploadResult>"
+        );
+        let part = first_step(
+            "[[step]]\nop = \"mpu-part\"\nkey = \"k\"\nupload_id = \"u\"\npart_number = 1\nsize = 1\n\
+             save = { e1 = \"ETag\" }\n",
+        );
+        let mut a = answer(200, false);
+        a.etag = Some("\"d41d8cd9\"".to_owned());
+        assert_eq!(
+            answer_saves(&part, &a).unwrap(),
+            [("e1".to_owned(), "\"d41d8cd9\"".to_owned())]
+        );
+        a.etag = None;
+        assert_eq!(
+            answer_saves(&part, &a).unwrap_err(),
+            "save e1: the answer has no printable ASCII ETag header"
+        );
+    }
+
+    /// The multipart steps' request lines (the query each sends, the upload ID percent-encoded) through the signer:
+    /// the canonical query SigV4 signs is the one sent.
+    #[test]
+    fn mpu_queries_are_signed() {
+        for (method, query) in [
+            ("POST", "uploads"),
+            ("PUT", "partNumber=1&uploadId=up_0123"),
+            ("POST", "uploadId=up_0123"),
+            ("DELETE", "uploadId=up_0123"),
+        ] {
+            let (line, h) = signed_head(
+                &endpoint(),
+                &HeadSpec {
+                    method,
+                    key: Some("k"),
+                    query,
+                    len: None,
+                    extra: &[],
+                    unsigned: &[],
+                },
+                DATE,
+            )
+            .unwrap();
+            assert_eq!(line, format!("{method} /bkt/k?{query} HTTP/1.1"));
+            assert!(authorization(&h).contains("SignedHeaders=host;"));
+        }
+        assert_eq!(encode_path("up_0123"), "up_0123");
+        assert_eq!(encode_path("a/b+c"), "a%2Fb%2Bc");
+    }
+
+    /// The committed multipart writer-lock scenario: one unsigned-header refusal (400 `InvalidRequest`, its pair the
+    /// same heartbeat signed), the fresh-break refusal (`Retry-After`) and the stale owner's CompleteMultipartUpload
+    /// refused as fenced (409 `OperationAborted`, no `Retry-After`), after one wait longer than the 60 s orphan delay;
+    /// the GET after it expects the bytes of `a`'s whole PUT, not its part's; then the allow half, `b`'s completion
+    /// under its own token, and `a`'s stale completion retried and still fenced, paired with it.
+    #[test]
+    fn the_lk_mpu_scenario_parses() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("lk/single-member-mpu/scenario.toml");
+        let sc = Scenario::load(&path).unwrap();
+        let waits: Vec<_> = sc.steps.iter().filter(|s| s.op == Op::Wait).collect();
+        assert_eq!(waits.len(), 1);
+        assert!(waits[0].ms.unwrap() > 60_000);
+        // (id, op, status, guard, retry_after, paired positive) of each negative step
+        type Negative<'a> = (&'a str, Op, u16, &'a str, Option<bool>, &'a str);
+        let got: Vec<Negative<'_>> = sc
+            .steps
+            .iter()
+            .filter_map(|s| {
+                let n = s.negative.as_ref()?;
+                Some((
+                    s.id.as_deref().unwrap(),
+                    s.op,
+                    s.expected_status(),
+                    n.guard.as_str(),
+                    s.expect.as_ref().and_then(|x| x.retry_after),
+                    n.paired_positive.as_str(),
+                ))
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (
+                    "a-heartbeat-unsigned",
+                    Op::Lock,
+                    400,
+                    "InvalidRequest",
+                    Some(false),
+                    "a-heartbeat"
+                ),
+                (
+                    "b-break-fresh",
+                    Op::Lock,
+                    409,
+                    "OperationAborted",
+                    Some(true),
+                    "a-acquire"
+                ),
+                (
+                    "a-mpu-complete-stale",
+                    Op::MpuComplete,
+                    409,
+                    "OperationAborted",
+                    Some(false),
+                    "a-put"
+                ),
+                (
+                    "a-mpu-complete-stale-again",
+                    Op::MpuComplete,
+                    409,
+                    "OperationAborted",
+                    Some(false),
+                    "b-mpu-complete"
+                ),
+            ]
+        );
+        let unsigned: Vec<_> = sc
+            .steps
+            .iter()
+            .filter(|s| !s.unsigned_headers.is_empty())
+            .collect();
+        assert_eq!(unsigned.len(), 1);
+        assert_eq!(unsigned[0].unsigned_headers, ["x-nv-stx-lock-token"]);
+        // the pair differs from the refused step only in SignedHeaders
+        let pair = sc
+            .steps
+            .iter()
+            .find(|s| s.id.as_deref() == Some("a-heartbeat"))
+            .unwrap();
+        assert_eq!(
+            (pair.op, pair.lock, &pair.lock_token, &pair.key),
+            (
+                unsigned[0].op,
+                unsigned[0].lock,
+                &unsigned[0].lock_token,
+                &unsigned[0].key
+            )
+        );
+        // every mpu step carries its own actor's token (a's stale ones, b's current ones); no part's size is the whole
+        // PUT's, so a published multipart object never matches the GET's `same-as-put`
+        let i = sc
+            .steps
+            .iter()
+            .position(|s| s.id.as_deref() == Some("a-get-after-stale"))
+            .unwrap();
+        let key = sc.steps[i].key.as_deref().unwrap();
+        let put = sc.put_size_before(i, key).unwrap();
+        for s in sc
+            .steps
+            .iter()
+            .filter(|s| matches!(s.op, Op::MpuCreate | Op::MpuPart | Op::MpuComplete))
+        {
+            let token = format!("{{{}_token}}", s.actor.as_deref().unwrap());
+            assert_eq!(s.lock_token.as_deref(), Some(token.as_str()), "{:?}", s.id);
+            assert_ne!(s.size, Some(put));
+        }
+        // the allow half: b's completion under its own token is positive and precedes the retried stale one
+        let b = sc
+            .steps
+            .iter()
+            .position(|s| s.id.as_deref() == Some("b-mpu-complete"))
+            .unwrap();
+        assert!(sc.steps[b].negative.is_none());
+        assert_eq!(sc.steps[b].actor.as_deref(), Some("b"));
+        assert!(b > i, "b completes after the GET of a's bytes");
     }
 }

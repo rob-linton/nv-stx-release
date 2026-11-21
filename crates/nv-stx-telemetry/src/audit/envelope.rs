@@ -306,11 +306,16 @@ const MGT_MEMBER: Shape = Shape {
 const DETAILS: Shape = Shape {
     oneof: true,
     subs: &[
+        (kinds::AUZ_SYSTEM_READ_ALLOWED, &MGT_MEMBER),
+        (kinds::AUZ_SYSTEM_READ_DENIED, &MGT_MEMBER),
+        (kinds::AUZ_PRINCIPAL_CREATED, &MGT_MEMBER),
+        (kinds::AUZ_S3_CREDENTIAL_CREATED, &MGT_MEMBER),
         (kinds::IO_OBJECT_PUBLISHED, &LEAF),
         (kinds::IO_REPLAY_RECORD_QUARANTINED, &LEAF),
         (kinds::IO_PUBLICATION_SUPERSEDED, &LEAF),
         (kinds::IO_OBJECT_WITHDRAWN, &LEAF),
         (kinds::LK_WRITER_LOCK_BROKEN, &LEAF),
+        (kinds::LK_TIME_POLICY_UPDATED, &LEAF),
         (kinds::TOP_MEMBERSHIP_CHANGED, &LEAF),
         (kinds::EXT_INSTALLATION_ACTIVATING, &LEAF),
         (kinds::EXT_INSTALLATION_ACTIVATED, &LEAF),
@@ -322,7 +327,13 @@ const DETAILS: Shape = Shape {
         (kinds::EXT_INSTALLATION_REVOKED, &LEAF),
         (kinds::EXT_BINDING_CREATED, &LEAF),
         (kinds::EXT_TENANT_INSTALLATION_CREATED, &LEAF),
+        (kinds::EXT_BINDING_ENABLED, &LEAF),
+        (kinds::EXT_BINDING_DISABLED, &LEAF),
+        (kinds::EXT_BINDING_CONFIG_UPDATED, &LEAF),
         (kinds::EXT_INSTALLATION_INSTALLED, &LEAF),
+        (kinds::EXT_JOB_FINISHED, &LEAF),
+        (kinds::EXT_HOOK_DENIED, &LEAF),
+        (kinds::EXT_JOB_REPLAYED, &LEAF),
         (kinds::DEP_UPGRADE_PLANNED, &MGT_MEMBER),
         (kinds::DEP_UPGRADE_STARTED, &MGT_MEMBER),
         (kinds::DEV_OS_ACTION_RECONCILED, &MGT_MEMBER),
@@ -340,9 +351,18 @@ const DETAILS: Shape = Shape {
         (kinds::MGT_NAMESPACE_SECURITY_PROFILE_UPDATED, &MGT_MEMBER),
         (kinds::BAK_POLICY_CREATED, &MGT_MEMBER),
         (kinds::BAK_DESTINATION_GRANTED, &MGT_MEMBER),
+        (kinds::BAK_CHECKPOINT_ACCEPTED, &LEAF),
+        (kinds::BAK_CHECKPOINT_REJECTED, &LEAF),
+        (kinds::BAK_CHECKPOINT_ABANDONED, &LEAF),
+        (kinds::BAK_CHECKPOINT_OPENED, &MGT_MEMBER),
         (kinds::MGT_NAMESPACE_LIMITS_UPDATED, &MGT_MEMBER),
         (kinds::MGT_DEV_FAULT, &MGT_MEMBER),
+        (kinds::MGT_BUCKET_INTEGRITY_UPDATED, &MGT_MEMBER),
         (kinds::MGT_SYSTEM_ROLE_BINDING_CREATED, &MGT_MEMBER),
+        (kinds::ADM_BUDGET_GRANT_ISSUED, &LEAF),
+        (kinds::MGT_SYSTEM_INGRESS_GROUP_UPDATED, &MGT_MEMBER),
+        (kinds::MGT_DEVMODE_TEST_CLOCK_FRONTIER_DISCARDED, &LEAF),
+        (kinds::MGT_DEVMODE_TEST_CLOCK_SCRIPT_SET, &LEAF),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
         (kinds::CON_BINDING_REMOVED, &LEAF),
@@ -367,6 +387,8 @@ const DETAILS: Shape = Shape {
         (kinds::TEL_AUDIT_RESERVE_TIER_CHANGED, &LEAF),
         (kinds::TEL_AUDIT_REFUSAL_CEILING_REACHED, &LEAF),
         (kinds::TEL_OBSERVABILITY_CONFIG_CHANGED, &MGT_MEMBER),
+        (kinds::TEL_CAPTURE_CREATED, &MGT_MEMBER),
+        (kinds::TEL_PROFILE_CREATED, &MGT_MEMBER),
         (kinds::RPC_REQUEST_REJECTED, &LEAF),
         (kinds::KMS_UNSEAL_SHARE_SUBMITTED, &MGT_MEMBER),
     ],
@@ -421,11 +443,14 @@ fn singular(b: &[u8], shape: &Shape) -> Result<(), AuditCodecError> {
 /// The field number of a `details` member this build defines.
 fn member_number(d: &Details) -> u32 {
     match d {
+        Details::AuzPrincipalCreated(_) => kinds::AUZ_PRINCIPAL_CREATED,
+        Details::AuzS3CredentialCreated(_) => kinds::AUZ_S3_CREDENTIAL_CREATED,
         Details::IoObjectPublished(_) => kinds::IO_OBJECT_PUBLISHED,
         Details::IoReplayRecordQuarantined(_) => kinds::IO_REPLAY_RECORD_QUARANTINED,
         Details::IoPublicationSuperseded(_) => kinds::IO_PUBLICATION_SUPERSEDED,
         Details::IoObjectWithdrawn(_) => kinds::IO_OBJECT_WITHDRAWN,
         Details::LkWriterLockBroken(_) => kinds::LK_WRITER_LOCK_BROKEN,
+        Details::LkTimePolicyUpdated(_) => kinds::LK_TIME_POLICY_UPDATED,
         Details::TopMembershipChanged(_) => kinds::TOP_MEMBERSHIP_CHANGED,
         Details::ExtInstallationActivating(_) => kinds::EXT_INSTALLATION_ACTIVATING,
         Details::ExtInstallationActivated(_) => kinds::EXT_INSTALLATION_ACTIVATED,
@@ -437,7 +462,13 @@ fn member_number(d: &Details) -> u32 {
         Details::ExtInstallationRevoked(_) => kinds::EXT_INSTALLATION_REVOKED,
         Details::ExtBindingCreated(_) => kinds::EXT_BINDING_CREATED,
         Details::ExtTenantInstallationCreated(_) => kinds::EXT_TENANT_INSTALLATION_CREATED,
+        Details::ExtBindingEnabled(_) => kinds::EXT_BINDING_ENABLED,
+        Details::ExtBindingDisabled(_) => kinds::EXT_BINDING_DISABLED,
+        Details::ExtBindingConfigUpdated(_) => kinds::EXT_BINDING_CONFIG_UPDATED,
         Details::ExtInstallationInstalled(_) => kinds::EXT_INSTALLATION_INSTALLED,
+        Details::ExtJobFinished(_) => kinds::EXT_JOB_FINISHED,
+        Details::ExtHookDenied(_) => kinds::EXT_HOOK_DENIED,
+        Details::ExtJobReplayed(_) => kinds::EXT_JOB_REPLAYED,
         Details::DepUpgradePlanned(_) => kinds::DEP_UPGRADE_PLANNED,
         Details::DepUpgradeStarted(_) => kinds::DEP_UPGRADE_STARTED,
         Details::DevOsActionReconciled(_) => kinds::DEV_OS_ACTION_RECONCILED,
@@ -457,9 +488,22 @@ fn member_number(d: &Details) -> u32 {
         }
         Details::BakPolicyCreated(_) => kinds::BAK_POLICY_CREATED,
         Details::BakDestinationGranted(_) => kinds::BAK_DESTINATION_GRANTED,
+        Details::BakCheckpointAccepted(_) => kinds::BAK_CHECKPOINT_ACCEPTED,
+        Details::BakCheckpointRejected(_) => kinds::BAK_CHECKPOINT_REJECTED,
+        Details::BakCheckpointAbandoned(_) => kinds::BAK_CHECKPOINT_ABANDONED,
+        Details::BakCheckpointOpened(_) => kinds::BAK_CHECKPOINT_OPENED,
         Details::MgtNamespaceLimitsUpdated(_) => kinds::MGT_NAMESPACE_LIMITS_UPDATED,
         Details::MgtDevFault(_) => kinds::MGT_DEV_FAULT,
+        Details::MgtBucketIntegrityUpdated(_) => kinds::MGT_BUCKET_INTEGRITY_UPDATED,
         Details::MgtSystemRoleBindingCreated(_) => kinds::MGT_SYSTEM_ROLE_BINDING_CREATED,
+        Details::AdmBudgetGrantIssued(_) => kinds::ADM_BUDGET_GRANT_ISSUED,
+        Details::AuzSystemReadAllowed(_) => kinds::AUZ_SYSTEM_READ_ALLOWED,
+        Details::AuzSystemReadDenied(_) => kinds::AUZ_SYSTEM_READ_DENIED,
+        Details::MgtSystemIngressGroupUpdated(_) => kinds::MGT_SYSTEM_INGRESS_GROUP_UPDATED,
+        Details::MgtDevmodeTestClockFrontierDiscarded(_) => {
+            kinds::MGT_DEVMODE_TEST_CLOCK_FRONTIER_DISCARDED
+        }
+        Details::MgtDevmodeTestClockScriptSet(_) => kinds::MGT_DEVMODE_TEST_CLOCK_SCRIPT_SET,
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
         Details::ConBindingRemoved(_) => kinds::CON_BINDING_REMOVED,
@@ -484,6 +528,8 @@ fn member_number(d: &Details) -> u32 {
         Details::TelAuditReserveTierChanged(_) => kinds::TEL_AUDIT_RESERVE_TIER_CHANGED,
         Details::TelAuditRefusalCeilingReached(_) => kinds::TEL_AUDIT_REFUSAL_CEILING_REACHED,
         Details::TelObservabilityConfigChanged(_) => kinds::TEL_OBSERVABILITY_CONFIG_CHANGED,
+        Details::TelCaptureCreated(_) => kinds::TEL_CAPTURE_CREATED,
+        Details::TelProfileCreated(_) => kinds::TEL_PROFILE_CREATED,
         Details::RpcRequestRejected(_) => kinds::RPC_REQUEST_REJECTED,
         Details::KmsUnsealShareSubmitted(_) => kinds::KMS_UNSEAL_SHARE_SUBMITTED,
     }
@@ -578,6 +624,15 @@ fn varint(b: &[u8], i: &mut usize) -> Option<u64> {
 
 fn id16(b: &[u8]) -> bool {
     b.len() == 16 && b.iter().any(|x| *x != 0)
+}
+
+/// An access key ID's text (SEAM-14 §3.8): `NX` and 18 characters of the RFC 4648 base32 alphabet (`A-Z`, `2-7`).
+fn access_key_id_text(k: &str) -> bool {
+    k.len() == 20
+        && k.starts_with("NX")
+        && k.bytes()
+            .skip(2)
+            .all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b))
 }
 
 /// A recovery key's `key_id` text: `sha256:` and 64 lowercase hex.
@@ -956,6 +1011,96 @@ fn installation_removed_ok(r: &proto::ExtInstallationRemoved) -> Result<(), Audi
     )
 }
 
+/// `ExtJobFinished` (S3.7 task 4a): a 16-byte job ID that is not all-zero, a catalogue hook name (1-64 bytes,
+/// `[a-z][a-z0-9.-]*`), an outcome that is not `Unspecified`, an outcome code that is a SEAM-20 code name for a
+/// dead-letter and empty otherwise, a binding ID of 16 bytes with a generation of at least 1 or neither, and an input
+/// commit and output generation each empty or 16 bytes. Nothing else (CT-TEL-12: no key, metadata or payload).
+fn job_finished_ok(j: &proto::ExtJobFinished) -> Result<(), AuditCodecError> {
+    ensure(id16(&j.job_id), "details.job_id")?;
+    ensure(job_hook_ok(&j.hook), "details.hook")?;
+    let dead = match proto::ExtJobOutcome::try_from(j.outcome) {
+        Ok(proto::ExtJobOutcome::DeadLetter) => true,
+        Ok(proto::ExtJobOutcome::Succeeded | proto::ExtJobOutcome::Cancelled) => false,
+        _ => return Err(AuditCodecError::Invalid("details.outcome")),
+    };
+    ensure(
+        if dead {
+            error_code_ok(&j.outcome_code)
+        } else {
+            j.outcome_code.is_empty()
+        },
+        "details.outcome_code",
+    )?;
+    ensure(
+        binding_pair_ok(&j.binding_id, j.binding_generation),
+        "details.binding_id",
+    )?;
+    ensure(
+        j.input_commit_id.is_empty() || id16(&j.input_commit_id),
+        "details.input_commit_id",
+    )?;
+    ensure(
+        j.output_generation.is_empty() || id16(&j.output_generation),
+        "details.output_generation",
+    )
+}
+
+/// A job's catalogue hook name: 1-64 bytes of `[a-z][a-z0-9.-]*`.
+fn job_hook_ok(hook: &str) -> bool {
+    let h = hook.as_bytes();
+    (1..=64).contains(&h.len())
+        && h.first().is_some_and(u8::is_ascii_lowercase)
+        && h.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'.' || *c == b'-')
+}
+
+/// A job's binding pair: a 16-byte binding ID with a generation of at least 1, or neither.
+fn binding_pair_ok(binding_id: &[u8], generation: u64) -> bool {
+    if binding_id.is_empty() {
+        generation == 0
+    } else {
+        id16(binding_id) && generation >= 1
+    }
+}
+
+/// `ExtJobReplayed` (S3.7, nv-stx3's SEAM-18 ruling R45): a 16-byte job ID that is not all-zero, a catalogue hook name,
+/// a replays count of at least 1 (the count after the replay), a kept fence of at least 1 (a job whose attempts were
+/// spent was claimed), a last outcome code that is a SEAM-20 code name, and a binding ID of 16 bytes with a generation
+/// of at least 1 or neither. Nothing else (CT-TEL-12: no key, metadata or payload).
+fn job_replayed_ok(j: &proto::ExtJobReplayed) -> Result<(), AuditCodecError> {
+    ensure(id16(&j.job_id), "details.job_id")?;
+    ensure(job_hook_ok(&j.hook), "details.hook")?;
+    ensure(j.replays >= 1, "details.replays")?;
+    ensure(j.lease_fence >= 1, "details.lease_fence")?;
+    ensure(
+        error_code_ok(&j.last_outcome_code),
+        "details.last_outcome_code",
+    )?;
+    ensure(
+        binding_pair_ok(&j.binding_id, j.binding_generation),
+        "details.binding_id",
+    )
+}
+
+/// The hooks whose refusals `ext.hook.denied` records (S3.7 task 4b): the PUT's metadata gates.
+const HOOK_DENIED_HOOKS: [&str; 2] = ["put.admit", "object.pre-publish"];
+
+/// `ExtHookDenied` (S3.7 task 4b): a hook of [`HOOK_DENIED_HOOKS`], a refusal code that is a SEAM-20 code name, and a
+/// bucket ID of 16 bytes that is not all-zero, or empty exactly on an overflow record. Nothing else (CT-TEL-12: no key,
+/// metadata or payload).
+fn hook_denied_ok(h: &proto::ExtHookDenied) -> Result<(), AuditCodecError> {
+    ensure(HOOK_DENIED_HOOKS.contains(&h.hook.as_str()), "details.hook")?;
+    ensure(error_code_ok(&h.refusal_code), "details.refusal_code")?;
+    ensure(
+        if h.overflow {
+            h.bucket_id.is_empty()
+        } else {
+            id16(&h.bucket_id)
+        },
+        "details.bucket_id",
+    )
+}
+
 /// `ExtInstallationRevoked` (the revoke writer): a 16-byte installation ID that is not all-zero, a 32-byte digest, a
 /// prior state of `Active` (the only revocable state), a revocation floor of at least 1 and a mode of `Drain` or
 /// `Cancel`. Nothing else.
@@ -996,6 +1141,47 @@ fn binding_created_ok(b: &proto::ExtBindingCreated) -> Result<(), AuditCodecErro
     )
 }
 
+/// `ExtBindingEnabled` and `ExtBindingDisabled` (S2.7 task 3 slice 3): the binding and installation IDs (16 bytes, not
+/// all-zero), the release digest (32 bytes, not all-zero), a state before of 1..=6 (R22's codes), a state after in
+/// `to` (enabled: 1 `Pending` or 2 `Active`; disabled: 3 `Draining`, 4 `Cancelling`, 5 `Suspended` (a suspended
+/// binding the owner disabled keeps its host suspension, #2685 L1) or 6 `Disabled`), and both generations at least 1.
+/// Nothing else.
+fn binding_changed_ok(
+    (binding, installation, release): (&[u8], &[u8], &[u8]),
+    (from, to): (u32, u32),
+    (generation, set_generation): (u64, u64),
+    to_states: &[u32],
+) -> Result<(), AuditCodecError> {
+    ensure(id16(binding), "details.binding_id")?;
+    ensure(id16(installation), "details.installation_id")?;
+    ensure(digest32(release), "details.release_digest")?;
+    ensure((1..=6).contains(&from), "details.from_state")?;
+    ensure(to_states.contains(&to), "details.to_state")?;
+    ensure(generation >= 1, "details.binding_generation")?;
+    ensure(set_generation >= 1, "details.binding_set_generation")
+}
+
+/// The most paths one configuration PATCH names (SEAM-17 §3.16.6; `nv_stx_mgmt_api::pcfg::settings::MAX_CHANGES`).
+const MAX_CONFIG_CHANGED_COUNT: u32 = 256;
+
+/// `ExtBindingConfigUpdated` (S2.7 task 3 slice 4; ruling R27): the binding and installation IDs (16 bytes, not
+/// all-zero), the release digest (32 bytes, not all-zero), both generations at least 1, and a changed count of at most
+/// 256 (0: nothing changed). Nothing else: no value, JSON Pointer or schema text has a field.
+fn binding_config_updated_ok(b: &proto::ExtBindingConfigUpdated) -> Result<(), AuditCodecError> {
+    ensure(id16(&b.binding_id), "details.binding_id")?;
+    ensure(id16(&b.installation_id), "details.installation_id")?;
+    ensure(digest32(&b.release_digest), "details.release_digest")?;
+    ensure(b.binding_generation >= 1, "details.binding_generation")?;
+    ensure(
+        b.binding_set_generation >= 1,
+        "details.binding_set_generation",
+    )?;
+    ensure(
+        b.changed_count <= MAX_CONFIG_CHANGED_COUNT,
+        "details.changed_count",
+    )
+}
+
 /// `ExtTenantInstallationCreated` (S2.7 task 3): the installation ID (16 bytes, not all-zero), the release digest (32
 /// bytes, not all-zero), the schema digest (32 bytes, all-zero only for a configless release), 1..=26 allowed hook codes
 /// packed one per byte, in 1..=27, strictly increasing, and a generation of at least 1.
@@ -1020,7 +1206,9 @@ fn tenant_installation_created_ok(
 /// epoch, its TSO and the releasing member, never the member itself (M6b-2: a FINAL is written only over its release's
 /// PROVISIONAL, whose fields it repeats). A PROVISIONAL record carries no FINAL count. A DECLARED record (a cluster
 /// administrator's declare) names the member and the record's cluster epoch only: no releasing member, TSO or count;
-/// so do (S6.23 M9-2b, R28) DRAINING and REMOVED, an administrator's drain and remove.
+/// so do (S6.23 M9-2b, R28) DRAINING and REMOVED, an administrator's drain and remove. LIST_EXPIRED (q163 = B) names the
+/// expiring member as `released_by` and its transaction's TSO, no count, and the only buckets any status names: the
+/// expired list (or `expired_all`) with `key_range` WHOLE_BUCKET; every other status leaves those three unset.
 fn membership_changed_ok(m: &proto::TopMembershipChanged) -> Result<(), AuditCodecError> {
     ensure(id16(&m.member), "details.member")?;
     let status = proto::TopMembershipStatus::try_from(m.status);
@@ -1033,10 +1221,18 @@ fn membership_changed_ok(m: &proto::TopMembershipChanged) -> Result<(), AuditCod
                 | proto::TopMembershipStatus::Draining
                 | proto::TopMembershipStatus::Removed
                 | proto::TopMembershipStatus::Seeded
-                | proto::TopMembershipStatus::SelfAdded)
+                | proto::TopMembershipStatus::SelfAdded
+                | proto::TopMembershipStatus::ListExpired)
         ),
         "details.status",
     )?;
+    let expired = status == Ok(proto::TopMembershipStatus::ListExpired);
+    // SEAM-18 INV-TEL-54: (q163 = B) a bucket is named only by a LIST_EXPIRED record
+    if !expired {
+        ensure(m.expired_buckets.is_empty(), "details.expired_buckets")?;
+        ensure(!m.expired_all, "details.expired_all")?;
+        ensure(m.key_range == 0, "details.key_range")?;
+    }
     // (SKEW-STALE-READ, nv-stx3's R38) SEEDED and SELF_ADDED, a product node's own seed or self-add, take DECLARED's rules
     if matches!(
         status,
@@ -1073,7 +1269,37 @@ fn membership_changed_ok(m: &proto::TopMembershipChanged) -> Result<(), AuditCod
             "details.final_counts",
         )?;
     }
+    if expired {
+        // SEAM-18 INV-TEL-54: (q163 = B) no count; the buckets, or every bucket, and the whole-bucket range
+        ensure(
+            m.pending_buckets == 0
+                && m.late_published == 0
+                && m.dropped == 0
+                && m.superseded == 0
+                && m.held_unresolved == 0,
+            "details.final_counts",
+        )?;
+        ensure(expired_buckets_ok(m), "details.expired_buckets")?;
+        ensure(
+            m.key_range == proto::TopMembershipKeyRange::WholeBucket as i32,
+            "details.key_range",
+        )?;
+    }
     Ok(())
+}
+
+/// (q163 = B) A LIST_EXPIRED record's buckets: 16-byte non-zero `BucketId`s, strictly ascending, at most 256; empty
+/// exactly when `expired_all` (every bucket).
+fn expired_buckets_ok(m: &proto::TopMembershipChanged) -> bool {
+    let b = &m.expired_buckets;
+    if m.expired_all {
+        return b.is_empty();
+    }
+    !b.is_empty()
+        && b.len().is_multiple_of(16)
+        && b.len() <= 256 * 16
+        && b.chunks(16).all(id16)
+        && b.chunks(16).zip(b.chunks(16).skip(1)).all(|(x, y)| x < y)
 }
 
 fn common_ok(c: Option<&proto::MgtCommon>) -> Result<(), AuditCodecError> {
@@ -1148,6 +1374,23 @@ fn upgrade_ok(
     ensure(to.len() == 32, "details.to_digest")
 }
 
+/// The fields `bak.checkpoint.rejected` and `bak.checkpoint.abandoned` share (R35): the 16-byte checkpoint and policy,
+/// a seq and an attempt of at least 1, and a code name of SEAM-20 registry shape.
+fn checkpoint_closed_ok(
+    checkpoint_id: &[u8],
+    policy_id: &[u8],
+    seq: u64,
+    attempt: u32,
+    code: &str,
+) -> Result<(), AuditCodecError> {
+    // SEAM-24 INV-BAK-10: identifiers and numbers only; never a path, name, key or address
+    ensure(id16(checkpoint_id), "details.checkpoint_id")?;
+    ensure(id16(policy_id), "details.policy_id")?;
+    ensure(seq >= 1, "details.seq")?;
+    ensure(attempt >= 1, "details.attempt")?;
+    ensure(error_code_ok(code), "details.code")
+}
+
 fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
     match d {
         Details::DepUpgradePlanned(m) => upgrade_ok(
@@ -1187,6 +1430,53 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             common_ok(m.common.as_ref())?;
             ensure(id16(&m.claim_id), "details.claim_id")?;
             ensure(m.secret_generation >= 1, "details.secret_generation")
+        }
+        Details::AuzSystemReadAllowed(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-18 INV-TEL-43: (S4.19 T1 slice 5) the granting binding by its 16-byte ID, never a name
+            ensure(id16(&m.binding_id), "details.binding_id")?;
+            // a get names its tenant and no count; a list names no tenant and its count (0-256); (S4.19 T1 slice 6) the
+            // namespace list names its tenant and its count, the namespace get its tenant and its namespace: each route's
+            // shape, by the operation the record names (any other operation is refused)
+            let shape = match m.common.as_ref().map(|c| c.operation_name.as_str()) {
+                Some("tenants.get") => Some((true, false, false)),
+                Some("tenants.list") => Some((false, true, false)),
+                Some("tenants.namespaces.list") => Some((true, true, false)),
+                Some("namespaces.get") => Some((true, false, true)),
+                _ => None,
+            };
+            let Some((tenant, counted, namespace)) = shape else {
+                return ensure(false, "details.common.operation_name");
+            };
+            ensure(
+                (if tenant {
+                    id16(&m.tenant_id)
+                } else {
+                    m.tenant_id.is_empty()
+                }) && match m.returned {
+                    Some(n) => counted && n <= 256,
+                    None => !counted,
+                },
+                "details.tenant_id",
+            )?;
+            ensure(
+                if namespace {
+                    id16(&m.namespace_id)
+                } else {
+                    m.namespace_id.is_empty()
+                },
+                "details.namespace_id",
+            )
+        }
+        Details::AuzSystemReadDenied(m) => {
+            common_ok(m.common.as_ref())?;
+            ensure(
+                !matches!(
+                    proto::AuzSystemReadDenial::try_from(m.reason),
+                    Err(_) | Ok(proto::AuzSystemReadDenial::Unspecified)
+                ),
+                "details.reason",
+            )
         }
         Details::MgtLocalOnlyRefused(m) => {
             common_ok(m.common.as_ref())?;
@@ -1310,6 +1600,33 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             )?;
             ensure(id16(&m.policy_id), "details.policy_id")
         }
+        Details::BakCheckpointAccepted(m) => {
+            // SEAM-24 INV-BAK-10: identifiers and numbers only (R35); never a path, name, key or address
+            ensure(id16(&m.checkpoint_id), "details.checkpoint_id")?;
+            ensure(id16(&m.policy_id), "details.policy_id")?;
+            ensure(m.seq >= 1, "details.seq")?;
+            // the SEAM-24 checkpoint kind code (nv_stx_backup::wire::kind_code): 1 Full, 2 Incremental
+            ensure(matches!(m.kind, 1 | 2), "details.kind")?;
+            ensure(m.barrier_ts >= 1, "details.barrier_ts")?;
+            ensure(m.vector_digest.len() == 32, "details.vector_digest")?;
+            ensure(m.manifest_digest.len() == 32, "details.manifest_digest")
+        }
+        Details::BakCheckpointRejected(m) => {
+            checkpoint_closed_ok(&m.checkpoint_id, &m.policy_id, m.seq, m.attempt, &m.code)
+        }
+        Details::BakCheckpointAbandoned(m) => {
+            checkpoint_closed_ok(&m.checkpoint_id, &m.policy_id, m.seq, m.attempt, &m.code)
+        }
+        Details::BakCheckpointOpened(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-24 INV-BAK-10: identifiers and numbers only; the key's 8-byte fingerprint, never the key
+            ensure(id16(&m.checkpoint_id), "details.checkpoint_id")?;
+            ensure(id16(&m.policy_id), "details.policy_id")?;
+            ensure(m.seq >= 1, "details.seq")?;
+            ensure(matches!(m.kind, 1 | 2), "details.kind")?;
+            ensure(m.barrier_ts >= 1, "details.barrier_ts")?;
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
         Details::MgtNamespaceLimitsUpdated(m) => {
             common_ok(m.common.as_ref())?;
             // SEAM-18 INV-TEL-43: the old and new generations; a limits generation is appended, never skipped
@@ -1323,6 +1640,64 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         Details::MgtDevFault(m) => {
             common_ok(m.common.as_ref())?;
             mgt_dev_fault_ok(m)
+        }
+        Details::MgtBucketIntegrityUpdated(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-18 INV-TEL-43: the old and new generations; a bucket policy generation starts at 1, and a write
+            // either advances it by one or (already in the asked state) leaves it
+            ensure(m.from_generation >= 1, "details.from_generation")?;
+            ensure(
+                m.to_generation == m.from_generation
+                    || m.from_generation.checked_add(1) == Some(m.to_generation),
+                "details.to_generation",
+            )?;
+            // the key's 8-byte fingerprint (SEAM-20 §3.16), never the key
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
+        Details::MgtDevmodeTestClockFrontierDiscarded(m) => {
+            // SEAM-18 INV-TEL-54: (test-clock slice (a), nv-stx3's condition 4) the generation and the node only
+            ensure(m.generation >= 1, "details.generation")?;
+            ensure(id16(&m.node), "details.node")
+        }
+        Details::MgtDevmodeTestClockScriptSet(m) => {
+            // SEAM-18 INV-TEL-54: (test-clock slice (c), owner ruling "(C)") only what storage confirmed: the node, the
+            // development epoch, the held script's step count (the script's bound, 16) and offset
+            ensure(id16(&m.node), "details.node")?;
+            ensure(m.epoch >= 1, "details.epoch")?;
+            ensure(m.step_count <= 16, "details.step_count")
+        }
+        Details::MgtSystemIngressGroupUpdated(m) => {
+            common_ok(m.common.as_ref())?;
+            ensure(id16(&m.ingress_group_id), "details.ingress_group_id")?;
+            // SEAM-18 INV-TEL-43: the old and new record revisions; a group's revision is appended, never skipped, and
+            // a create is exactly the write from no record
+            ensure(
+                m.prior_revision.checked_add(1) == Some(m.new_revision),
+                "details.new_revision",
+            )?;
+            ensure(m.created == (m.prior_revision == 0), "details.created")
+        }
+        Details::AuzPrincipalCreated(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-18 INV-TEL-43: (S3.6 slice 2) the new principal and its credential by their 16-byte IDs
+            ensure(id16(&m.principal_id), "details.principal_id")?;
+            ensure(id16(&m.credential_id), "details.credential_id")?;
+            // SEAM-14 INV-AUZ-42: the access key ID only, in its one shape (`NX` + 18 base32); never the secret
+            ensure(
+                access_key_id_text(&m.access_key_id),
+                "details.access_key_id",
+            )
+        }
+        Details::AuzS3CredentialCreated(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-18 INV-TEL-43: (S3.6 slice 3) the user and its added credential by their 16-byte IDs
+            ensure(id16(&m.principal_id), "details.principal_id")?;
+            ensure(id16(&m.credential_id), "details.credential_id")?;
+            // SEAM-14 INV-AUZ-42: the access key ID only, in its one shape (`NX` + 18 base32); never the secret
+            ensure(
+                access_key_id_text(&m.access_key_id),
+                "details.access_key_id",
+            )
         }
         Details::MgtSystemRoleBindingCreated(m) => {
             common_ok(m.common.as_ref())?;
@@ -1453,6 +1828,15 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         }
         Details::ConDeviceGroupChanged(c) => ensure((1..=3).contains(&c.change), "details.change"),
         Details::TopMembershipChanged(m) => membership_changed_ok(m),
+        Details::AdmBudgetGrantIssued(g) => {
+            // SEAM-18 INV-TEL-54: (S4.19 T3, nv-stx3's ruling of 18 November 2026) ids only, each a 16-byte SEAM-02 id
+            // that is never all zero, and a generation of at least 1; never a limit value or an amount
+            ensure(id16(&g.tenant_id), "details.tenant_id")?;
+            ensure(id16(&g.namespace_id), "details.namespace_id")?;
+            ensure(id16(&g.grant_id), "details.grant_id")?;
+            ensure(g.grant_generation >= 1, "details.grant_generation")?;
+            ensure(id16(&g.actor), "details.actor")
+        }
         Details::LkWriterLockBroken(b) => {
             ensure(
                 (1..=1024).contains(&b.reason.len())
@@ -1462,6 +1846,19 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(
                 b.expected_fencing_counter >= 1,
                 "details.expected_fencing_counter",
+            )
+        }
+        Details::LkTimePolicyUpdated(t) => {
+            // SEAM-18 INV-TEL-54: (SEAM-06 §3.15.5, nv-stx3's ruling) the generations and the counts only; one step,
+            // at most 16 sources, and the bar's two independent operators
+            ensure(
+                t.old_generation.checked_add(1) == Some(t.new_generation),
+                "details.new_generation",
+            )?;
+            ensure((1..=16).contains(&t.source_count), "details.source_count")?;
+            ensure(
+                (2..=t.source_count).contains(&t.operator_count),
+                "details.operator_count",
             )
         }
         Details::ConSourceChanged(c) => {
@@ -1591,6 +1988,65 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 "details.audit_sink_count",
             )
         }
+        Details::TelCaptureCreated(m) => {
+            let hex64 = |s: &str| {
+                s.len() == 64
+                    && s.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            };
+            common_ok(m.common.as_ref())?;
+            ensure(id16(&m.capture_id), "details.capture_id")?;
+            ensure(id16(&m.installation_id), "details.installation_id")?;
+            ensure(
+                !m.instance.is_empty()
+                    && m.instance.len() <= 32
+                    && m.instance
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+                "details.instance",
+            )?;
+            ensure(id16(&m.dev_session_id), "details.dev_session_id")?;
+            ensure(m.development_epoch >= 1, "details.development_epoch")?;
+            ensure(m.journal_seq >= 1, "details.journal_seq")?;
+            ensure(hex64(&m.release_sha256), "details.release_sha256")?;
+            // one ELF64 header at least
+            ensure(m.core_size >= 64, "details.core_size")?;
+            ensure(hex64(&m.core_sha256), "details.core_sha256")?;
+            // a process image may hold any secret the process held (SEAM-18 §3 capture label)
+            ensure(m.may_contain_secrets, "details.may_contain_secrets")?;
+            ensure(m.class == "dev-capture", "details.class")
+        }
+        Details::TelProfileCreated(m) => {
+            let hex64 = |s: &str| {
+                s.len() == 64
+                    && s.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            };
+            common_ok(m.common.as_ref())?;
+            ensure(id16(&m.capture_id), "details.capture_id")?;
+            ensure(id16(&m.installation_id), "details.installation_id")?;
+            ensure(
+                !m.instance.is_empty()
+                    && m.instance.len() <= 32
+                    && m.instance
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+                "details.instance",
+            )?;
+            ensure(id16(&m.dev_session_id), "details.dev_session_id")?;
+            ensure(m.development_epoch >= 1, "details.development_epoch")?;
+            ensure(m.journal_seq >= 1, "details.journal_seq")?;
+            ensure(hex64(&m.release_sha256), "details.release_sha256")?;
+            // a perf.data file is never empty
+            ensure(m.profile_size >= 1, "details.profile_size")?;
+            ensure(hex64(&m.profile_sha256), "details.profile_sha256")?;
+            ensure((1..=5).contains(&m.seconds), "details.seconds")?;
+            ensure((1..=999).contains(&m.frequency_hz), "details.frequency_hz")?;
+            // samples_lost: any value when present; absent means not read
+            // stacks of a process may name any secret the process held (SEAM-18 §3 capture label)
+            ensure(m.may_contain_secrets, "details.may_contain_secrets")?;
+            ensure(m.class == "dev-profile", "details.class")
+        }
         Details::TelAuditReserveTierChanged(t) => {
             let tier = |v: i32| {
                 !matches!(
@@ -1665,6 +2121,22 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         Details::ExtInstallationRevoked(r) => installation_revoked_ok(r),
         Details::ExtBindingCreated(b) => binding_created_ok(b),
         Details::ExtTenantInstallationCreated(t) => tenant_installation_created_ok(t),
+        Details::ExtJobFinished(j) => job_finished_ok(j),
+        Details::ExtHookDenied(h) => hook_denied_ok(h),
+        Details::ExtJobReplayed(j) => job_replayed_ok(j),
+        Details::ExtBindingEnabled(b) => binding_changed_ok(
+            (&b.binding_id, &b.installation_id, &b.release_digest),
+            (b.from_state, b.to_state),
+            (b.binding_generation, b.binding_set_generation),
+            &[1, 2],
+        ),
+        Details::ExtBindingDisabled(b) => binding_changed_ok(
+            (&b.binding_id, &b.installation_id, &b.release_digest),
+            (b.from_state, b.to_state),
+            (b.binding_generation, b.binding_set_generation),
+            &[3, 4, 5, 6],
+        ),
+        Details::ExtBindingConfigUpdated(b) => binding_config_updated_ok(b),
         Details::ExtInstallationFailed(c) => {
             installation_change_ok(c)?;
             ensure(error_code_ok(&c.code), "details.code")
@@ -1912,10 +2384,116 @@ fn superseded_rules(ev: &AuditEvent) -> Result<(), AuditCodecError> {
     )
 }
 
+/// `adm.budget_grant.issued` (S4.19 T3; nv-stx3's ruling of 18 November 2026): the infrastructure T2 stream at system
+/// scope, partition 0, and a system-scope target, so no tenant or namespace appears outside `details` (SEAM-18 0.16);
+/// the actor is the PUT's principal, the one `details.actor` names.
+fn budget_grant_rules(ev: &AuditEvent) -> Result<(), AuditCodecError> {
+    let system = |s: Option<&TelemetryScope>| {
+        s.is_some_and(|s| {
+            matches!(
+                proto::ScopeKind::try_from(s.kind),
+                Ok(proto::ScopeKind::System)
+            )
+        })
+    };
+    let stream = ev.stream.as_ref();
+    ensure(
+        system(stream.and_then(|s| s.scope.as_ref())),
+        "stream.scope",
+    )?;
+    ensure(
+        stream.is_some_and(|s| s.stream_kind == proto::StreamKind::T2 as i32),
+        "stream.stream_kind",
+    )?;
+    ensure(
+        stream.is_some_and(|s| s.partition == [0, 0]),
+        "stream.partition",
+    )?;
+    ensure(
+        system(ev.target.as_ref().and_then(|t| t.scope.as_ref())),
+        "target.scope",
+    )?;
+    let actor = match ev.details.as_ref().and_then(|d| d.details.as_ref()) {
+        Some(Details::AdmBudgetGrantIssued(g)) => &g.actor,
+        _ => return Err(AuditCodecError::Missing("details")),
+    };
+    ensure(
+        matches!(
+            ev.actor.as_ref().and_then(|a| a.actor.as_ref()),
+            Some(ActorForm::Principal(p)) if p.principal_id == *actor
+        ),
+        "details.actor",
+    )
+}
+
+/// `ext.hook.denied` (S3.7 task 4b; nv-stx3's SEAM-18 ruling of 18 November 2026): an S1 record with no partition, the
+/// outcome denied with the details' `refusal_code`, storage's own system actor and the refused request's `RequestId`.
+/// A key's record has the namespace's scope on its stream and target (the forwarder's T1 stream); an overflow record
+/// counts refusals of many namespaces, so its stream and target are the node's and it names no bucket. The bucket is in
+/// the details only: no resource on the target.
+fn hook_denied_rules(ev: &AuditEvent) -> Result<(), AuditCodecError> {
+    let denied = match ev.details.as_ref().and_then(|d| d.details.as_ref()) {
+        Some(Details::ExtHookDenied(h)) => h,
+        _ => return Err(AuditCodecError::Missing("details")),
+    };
+    let want = if denied.overflow {
+        proto::ScopeKind::Node
+    } else {
+        proto::ScopeKind::Namespace
+    };
+    let scoped = |s: Option<&TelemetryScope>| {
+        s.is_some_and(|s| proto::ScopeKind::try_from(s.kind) == Ok(want))
+    };
+    let stream = ev.stream.as_ref();
+    ensure(
+        scoped(stream.and_then(|s| s.scope.as_ref())),
+        "stream.scope",
+    )?;
+    ensure(
+        stream.is_some_and(|s| s.stream_kind == proto::StreamKind::S1 as i32),
+        "stream.stream_kind",
+    )?;
+    ensure(
+        stream.is_some_and(|s| s.partition.is_empty()),
+        "stream.partition",
+    )?;
+    let target = ev.target.as_ref();
+    ensure(
+        scoped(target.and_then(|t| t.scope.as_ref())),
+        "target.scope",
+    )?;
+    ensure(
+        target.is_some_and(|t| t.resource_kind.is_empty() && t.resource_id.is_empty()),
+        "target.resource",
+    )?;
+    match ev.outcome.as_ref().and_then(|o| o.outcome.as_ref()) {
+        Some(Outcome::Denied(d)) => ensure(d.reason == denied.refusal_code, "outcome.reason")?,
+        _ => return Err(AuditCodecError::Invalid("outcome")),
+    }
+    ensure(id16(&ev.request_id), "request_id")?;
+    ensure(
+        ev.trace_id.is_empty() && ev.operation_id.is_empty() && ev.idempotency_digest.is_empty(),
+        "correlation",
+    )?;
+    ensure(
+        matches!(
+            ev.actor.as_ref().and_then(|a| a.actor.as_ref()),
+            Some(ActorForm::System(s)) if s.service == "nv-stx-storage"
+        ),
+        "actor",
+    )
+}
+
 /// Rules of one kind on the whole envelope (§3.5 "`rpc.request.rejected` envelope").
 fn kind_rules(ev: &AuditEvent) -> Result<(), AuditCodecError> {
     if ev.kind_code == kinds::IO_PUBLICATION_SUPERSEDED {
         return superseded_rules(ev);
+    }
+    if ev.kind_code == kinds::ADM_BUDGET_GRANT_ISSUED {
+        return budget_grant_rules(ev);
+    }
+    if ev.kind_code == kinds::EXT_HOOK_DENIED {
+        return hook_denied_rules(ev);
     }
     if ev.kind_code != kinds::RPC_REQUEST_REJECTED {
         return Ok(());

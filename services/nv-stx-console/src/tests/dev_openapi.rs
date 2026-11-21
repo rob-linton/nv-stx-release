@@ -23,7 +23,8 @@ use super::dev::device;
 use super::{PASSWORD, ask, client, login};
 use crate::api::actions::{self, ROUTE_ACTIONS, Required};
 use crate::api::dev::{
-    CardRead, DeploymentPath, FaultPath, card_read_path, deployment_path, fault_path,
+    CardRead, DeploymentPath, FaultPath, card_read_path, deployment_path, dump_fetch_path,
+    fault_path, profiles_path,
 };
 use crate::store::tests::scratch;
 use crate::store::{ConsoleStore, Rec, TxnError};
@@ -99,18 +100,41 @@ fn keys(v: &Value) -> BTreeSet<String> {
     v.as_object().unwrap().keys().cloned().collect()
 }
 
-/// A JSON success body has exactly the members of its documented schema (a list: `items`, then each item's).
+/// The members `schema` requires.
+fn required(schema: &Value) -> BTreeSet<String> {
+    schema["required"]
+        .as_array()
+        .map(|r| r.iter().map(|x| x.as_str().unwrap().to_owned()).collect())
+        .unwrap_or_default()
+}
+
+/// `got`'s members are the schema's: every member it lists as required, and nothing it does not list (a member
+/// listed but not required, such as a captured bundle's `document`, may be absent). Where every member is required,
+/// as in every success view but `BundleView` and `DeploymentView`, this is exact equality.
+fn assert_members(got: &Value, schema: &Value, what: &str) {
+    let (have, props, need) = (keys(got), keys(&schema["properties"]), required(schema));
+    assert!(
+        have.is_subset(&props),
+        "{what}: {have:?} not within {props:?}"
+    );
+    assert!(
+        need.is_subset(&have),
+        "{what}: {need:?} not all in {have:?}"
+    );
+}
+
+/// A JSON success body has the members of its documented schema (a list: `items`, then each item's).
 fn assert_shape(doc: &Value, op: &Value, status: u16, body: &str, what: &str) {
     let r = &op["responses"][status.to_string()];
     assert!(r.is_object(), "{what}: {status} is not documented");
     let schema = resolve(doc, &r["content"]["application/json"]["schema"]);
     let got: Value = serde_json::from_str(body).unwrap();
     let props = keys(&schema["properties"]);
-    assert_eq!(keys(&got), props, "{what}");
+    assert_members(&got, schema, what);
     if props == BTreeSet::from(["items".to_owned()]) {
         let item = resolve(doc, &schema["properties"]["items"]["items"]);
         for x in got["items"].as_array().unwrap() {
-            assert_eq!(keys(x), keys(&item["properties"]), "{what} item");
+            assert_members(x, item, &format!("{what} item"));
         }
     }
 }
@@ -191,6 +215,9 @@ fn every_served_dev_v1_operation_is_routed_and_every_planned_one_is_not() {
                     serde_json::json!({"artifact_digest": digest, "artifact_kind": "core", "target": card})
                 }
                 "dumps" => serde_json::json!({"installation_id": format!("in_{}", "1".repeat(26))}),
+                "profiles" => {
+                    serde_json::json!({"installation_id": format!("in_{}", "1".repeat(26)), "seconds": 1})
+                }
                 "core-bootstraps" => serde_json::json!({
                     "host_key_fingerprint": format!("SHA256:{}", "Ab1+/".repeat(8) + "xyz"),
                     "account": "ubuntu", "artifact_digest": digest,
@@ -255,13 +282,36 @@ fn every_served_dev_v1_operation_is_routed_and_every_planned_one_is_not() {
                     CardRead::Processes
                 } else if template.ends_with("/dumps") {
                     CardRead::Dumps
+                } else if template.ends_with("/test-clock") {
+                    CardRead::TestClock
                 } else {
                     CardRead::State
                 };
                 assert_eq!(read, (ds.as_str(), card.as_str(), want), "{what}");
-                // the dump capture is the one card call that is a POST (S2.11 slice 2); it needs the same active
-                // session and live channel
-                assert!(m == "GET" || (m == "POST" && want == CardRead::Dumps), "{what}");
+                // the dump capture is the one card call that is a POST (S2.11 slice 2) and the test-clock set the one
+                // that is a PUT (SEAM-06 test-clock slice (c)); both need the same active session and live channel
+                assert!(
+                    m == "GET"
+                        || (m == "POST" && want == CardRead::Dumps)
+                        || (m == "PUT" && want == CardRead::TestClock),
+                    "{what}"
+                );
+                assert_eq!(st, 404, "{what}: {out}");
+                continue;
+            }
+            if let Some((s, n, cp, q)) = dump_fetch_path(&path) {
+                // routed by the parser api.rs dispatches on (S2.11 slice 2b); 404 here because the session is not
+                // active, which is checked before the query
+                assert_eq!((s, n, cp, q), (ds.as_str(), card.as_str(), "x1", None), "{what}");
+                assert_eq!(m, "GET", "{what}");
+                assert_eq!(st, 404, "{what}: {out}");
+                continue;
+            }
+            if let Some((s, n)) = profiles_path(&path) {
+                // routed by the parser api.rs dispatches on (S2.11 slice 3); 404 here because the session is not
+                // active, which is checked before the body
+                assert_eq!((s, n), (ds.as_str(), card.as_str()), "{what}");
+                assert_eq!(m, "POST", "{what}");
                 assert_eq!(st, 404, "{what}: {out}");
                 continue;
             }
@@ -297,12 +347,14 @@ fn every_served_dev_v1_operation_is_routed_and_every_planned_one_is_not() {
                 assert!(op["responses"][st.to_string()].is_object(), "{what}: {st} undocumented: {out}");
             }
         }
-        // 12 planned: the whole D/debug-sessions family is retired by q78 (SEAM-17 owner ruling, 10 November 2026), the
+        // 11 planned: the whole D/debug-sessions family is retired by q78 (SEAM-17 owner ruling, 10 November 2026), the
         // four D/runs operations are served since WP-D1-09, D/reset and D/reseed since WP-D1-04 task 5, the four
         // D/faults operations since S2.13 WP-D1-13, and the three D/deployments operations since S2.6
-        // the third card read, D/cards/{node_id}/processes, since S2.11, and the two D/cards/{node_id}/dumps operations
-        // (list and capture) since S2.11 slice 2
-        assert_eq!((served, held), (39, 12));
+        // the third card read, D/cards/{node_id}/processes, since S2.11, the two D/cards/{node_id}/dumps operations
+        // (list and capture) since S2.11 slice 2, the core fetch since slice 2b, the profile start since slice 3,
+        // D/bundles/{seq}/export since S2.13 EX-D1-15 (here a requested bundle's export: ERR_FAILED_PREREQUISITE), and the
+        // two D/cards/{node_id}/test-clock operations (read and set) since test-clock slice (c) of SEAM-06
+        assert_eq!((served, held), (44, 11));
         server.abort();
     });
     let _ = std::fs::remove_dir_all(&d);

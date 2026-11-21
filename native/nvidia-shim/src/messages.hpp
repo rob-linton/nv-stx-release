@@ -50,4 +50,6 @@ constexpr uint32_t kBackendOpenFailed = 38;     // task 2b-ii: the backend could
 constexpr uint32_t kCuobjToken = 39;      // the token is not a P-5 cuObject descriptor, or the window is outside it
 constexpr uint32_t kCuobjEndpoint = 40;   // CUOBJ_SERVER engine_open without a valid ABI 1.1 endpoint
 constexpr uint32_t kCuobjTokenBusy = 41;  // INV-FFI-32: a task on the same token is still outstanding on the engine
+// S0.9 task 4, UCX process-global pins (append-only):
+constexpr uint32_t kProcessPins = 42;  // NOT_QUALIFIED: the process is not under vendor-pins.toml process_env (UCX/NIXL builds)
 }  // namespace nvstx::msg

@@ -1,0 +1,78 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-03 §3.6 record bodies for SEAM-24 §3.3 (S4.18 T2-1b): BackupRecord 0xB0 kind 0x03 BackupState (`schema_id`
+// 0x0341) keyed `(kind 0x03, policy_id)`, and kind 0x04 Checkpoint (0x0342) keyed `(kind 0x04, checkpoint_id)`; pilot
+// allocations in MD's 0x03xx range, `schema_version` 1. The T2-1 subset: Full checkpoints and the explicit `none`
+// encryption only. Decode rules R1, R2 and R4 (§3.6.11); every refusal is MD_VALUE_MALFORMED. Ownership (tenant,
+// namespace) is in the §3.5 value header, never in the body (INV-MD-05). Field numbers are never reused.
+syntax = "proto3";
+
+package nvstx.md.v1;
+
+// SEAM-24 §3.7.2 BarrierVector.
+message BarrierBody {
+  uint64 barrier_ts = 1;           // PD TSO of the protected snapshot, > 0
+  uint32 partitions = 2;           // P, 1..=256
+  repeated uint64 last_order = 3;  // exactly `partitions` entries; 0 = no event yet in that partition
+}
+
+// SEAM-24 §3.7.2 AcceptedRef.
+message AcceptedRefBody {
+  uint64 seq = 1;                  // >= 1
+  BarrierBody barrier = 2;         // required
+  bytes manifest_digest = 3;       // the manifest commitment, 32 B
+  uint64 accepted_commit_ts = 4;   // the A-commit transaction's start TSO, >= 1 (SEAM-24 owner's ruling, 17 Nov 2026)
+}
+
+// SEAM-24 §3.7.2 CheckpointTicket, less its tenant and namespace (the value header's).
+message TicketBody {
+  bytes attempt = 1;               // BackupAttemptId (`bt`), 16 B, kernel-issued
+  bytes checkpoint_id = 2;         // CheckpointId (`ck`), 16 B, kernel-issued
+  uint64 policy_generation = 3;    // >= 1
+  bytes repository_id = 4;         // 16 B
+  uint64 seq = 5;                  // accepted.seq + 1 (1 with nothing accepted)
+  uint32 kind = 6;                 // 1 Full (the only kind v1 stores)
+  uint64 base_seq = 7;             // == seq for Full
+  BarrierBody barrier = 8;         // required
+  AcceptedRefBody prev = 9;        // equal to BackupState.accepted (absent with nothing accepted)
+  bytes snapshot_lease = 10;       // the BackupReader lease's MvccLeaseId, 16 B
+  uint64 builder_fence = 11;
+  uint32 encryption = 12;          // 0x0201, the explicit none (the only code v1 stores)
+  uint64 expires_at_tso_ms = 13;   // the lease's expiry, PD TSO physical ms, > 0
+  uint64 profile_version = 14;     // the namespace profile version at open (0: none)
+  uint64 provider_profile_generation = 15;  // at open (0: none recorded in MD yet)
+}
+
+// 0x0341, family 0xB0 kind 0x03.
+message BackupState {
+  bytes policy_id = 1;             // 16 B, equal to the key's
+  AcceptedRefBody accepted = 2;    // changed only by the A-commit
+  TicketBody open = 3;             // at most one open ticket per policy
+  uint64 builder_fence = 4;
+}
+
+// SEAM-24 §3.3 checkpoint states; 0 is invalid.
+enum CheckpointState {
+  CHECKPOINT_STATE_UNSPECIFIED = 0;
+  CHECKPOINT_STATE_OPEN = 1;
+  CHECKPOINT_STATE_ACCEPTED = 2;
+  CHECKPOINT_STATE_REJECTED = 3;
+  CHECKPOINT_STATE_ABANDONED = 4;
+}
+
+// 0x0342, family 0xB0 kind 0x04.
+message Checkpoint {
+  bytes checkpoint_id = 1;         // 16 B, equal to the key's
+  bytes attempt = 2;               // the ticket's BackupAttemptId, 16 B
+  bytes policy_id = 3;             // 16 B
+  uint64 seq = 4;                  // >= 1
+  uint32 kind = 5;                 // 1 Full
+  uint64 base_seq = 6;             // == seq for Full
+  BarrierBody barrier = 7;         // required
+  optional bytes manifest_digest = 8;  // 32 B, present exactly when ACCEPTED
+  CheckpointState state = 9;       // never UNSPECIFIED
+  string code = 10;                // a SEAM-20 code name [A-Z][A-Z0-9_]{0,63}, present exactly when REJECTED or ABANDONED
+  optional uint64 bytes = 11;      // the repository bytes written, present exactly when ACCEPTED
+  optional uint64 accepted_commit_ts = 12;  // the A-commit transaction's start TSO, >= 1, present exactly when ACCEPTED
+}

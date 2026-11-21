@@ -22,9 +22,9 @@ provider-cp-018 = ["dep:nv-stx-cp-018-authz"]
 # (S4.18 B4) `backup-policy-mint`: the grant one cp-005-origin backup-policy create writes under (`scc_metadata`); granted
 # to this package in SEAM-01 [kernel-features]
 provider-cp-019 = ["dep:nv-stx-cp-019-tikv-metadata", "nv-stx-kernel/namespace-profile-mint", "nv-stx-kernel/cluster-session-mint", "nv-stx-kernel/bucket-binding-mint", "nv-stx-kernel/installation-admin-mint", "nv-stx-kernel/backup-policy-mint"]
-default = ["provider-cp-013", "provider-cp-014", "provider-cp-015", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "provider-cp-011", "data-path", "first-tenant", "provider-version-lifecycle"]
+default = ["provider-cp-013", "provider-cp-014", "provider-cp-015", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "provider-cp-011", "provider-cp-010", "data-path", "first-tenant", "provider-version-lifecycle"]
 # SEAM-01 0.14 §3.22 (D35, XO ruling R-H): the named feature set of a `generic-host` build; no NVIDIA code (CP-015)
-generic = ["provider-cp-013", "provider-cp-014", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "provider-cp-011", "data-path", "first-tenant", "provider-version-lifecycle"]
+generic = ["provider-cp-013", "provider-cp-014", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "provider-cp-011", "provider-cp-010", "data-path", "first-tenant", "provider-version-lifecycle"]
 # P9 9b-2: the first-tenant driver (`src/first_tenant.rs`) and the kernel's `bootstrap-mint` funnel, granted to this
 # crate alone in SEAM-01 `[kernel-features]`; it needs CP-019's latch
 first-tenant = ["provider-cp-019", "nv-stx-kernel/bootstrap-mint"]
@@ -49,10 +49,17 @@ first-tenant = ["provider-cp-019", "nv-stx-kernel/bootstrap-mint"]
 # S4.4 slice 1 (WP-D3-04): it also names CP-017 (already in `default`, `generic` and `bed-config-source`), whose
 # compaction planner the reclaimer (`exec::reclaim`, a `data-path` module) runs. S4.4 slice 2 (WP-D3-04 task 1): it also
 # names CP-016 (already in `default` and `generic`), whose scrub planner the scrub (`exec::serve::scrub`) runs; the scrub
-# itself is off unless `[scrub] bytes_per_s` is set. S4.12b part (b): it also enables the kernel's `scrub-open-mint`,
-# the per-stripe context the reclaimer's parity scrub (`exec::reclaim`, a `data-path` module) opens one sealed member under
-# to verify it before repair (SEAM-14/SEAM-15 owner nv-stx7's condition 1).
-data-path = ["provider-cp-014", "provider-cp-016", "provider-cp-017", "provider-cp-019", "nv-stx-kernel/recovery-mint", "nv-stx-kernel/scrub-open-mint", "nv-stx-object-io/object-meta", "nv-stx-format/object-meta", "nv-stx-cp-014-xfs-store?/object-meta", "nv-stx-object-io/ec-provisional", "nv-stx-cp-014-xfs-store?/ec-provisional", "nv-stx-extension/cabi-prototype", "nv-stx-net/nts"]
+# itself is off unless `[scrub] bytes_per_s` is set.
+# B5-18 M1: it also enables the kernel's `audit-seal-mint`, the context the T1 audit sealer (`exec::audit_sealer`, a
+# `data-path` module) re-mints for each pass over a namespace this node serves (SEAM-14 owner nv-stx7's condition 4).
+# S4.12b part (b): it also enables the kernel's `scrub-open-mint`, the per-stripe context the reclaimer's parity scrub
+# (`exec::reclaim`, a `data-path` module) opens one sealed member under to verify it before repair (SEAM-14/SEAM-15
+# owner nv-stx7's condition 1).
+# S4.23 task 5 L1 (nv-stx's SEAM-01 ruling of 19 November 2026, answer 2): it also enables nv-stx-extension's
+# `webhook-egress`, the E-12 webhook egress broker (rustls and zeroize join the shipped closure), so a shipped storage's
+# supervised CP-001 worker can reach its own namespace's operator-configured webhook destinations. check-layers names
+# storage and nv-stx-plugin as its only holders (`check_ext_feature_holders`); nothing in this slice grants egress yet.
+data-path = ["provider-cp-014", "provider-cp-016", "provider-cp-017", "provider-cp-019", "nv-stx-kernel/recovery-mint", "nv-stx-kernel/audit-seal-mint", "nv-stx-kernel/scrub-open-mint", "nv-stx-object-io/object-meta", "nv-stx-format/object-meta", "nv-stx-cp-014-xfs-store?/object-meta", "nv-stx-object-io/ec-provisional", "nv-stx-cp-014-xfs-store?/ec-provisional", "nv-stx-extension/cabi-prototype", "nv-stx-net/nts", "nv-stx-extension/webhook-egress"]
 # WP-M0-20 task 4c slice 2b (zero-plugin core): CP-011 crypto at rest. The PUT seals and the GET opens an encrypted
 # bucket's records with CP-011's software AES-256-GCM engine under DEKs from the configured data-KMS (SEAM-15 §3.8,
 # SEAM-04 §3.10-§3.11; `src/cp011.rs`). S4.12b C3 (XO, 15 November 2026): in `default` and `generic`, so every shipped
@@ -62,6 +69,11 @@ data-path = ["provider-cp-014", "provider-cp-016", "provider-cp-017", "provider-
 # RetireCensusGrant a key-retirement census reads under (`cp011::retire_census`); granted to this package in SEAM-01
 # [kernel-features]
 provider-cp-011 = ["data-path", "dep:nv-stx-cp-011-crypto-at-rest", "nv-stx-kernel/retire-census-mint"]
+# S4.8 task 3 (slice A): CP-010 record compression. A PUT into a compressed bucket compresses each record with CP-010's
+# software LZ4 (lz4_flex, safe decode only; no `doca`) and a GET decodes it (`src/cp010.rs`). In `default` and `generic`;
+# linked as an rlib, as CP-011 is (S4.12b C3 precedent), until OD-EXT-03. A build without it refuses every PUT to a
+# compressed bucket with nothing written and reads no compressed record. No other crate names CP-010.
+provider-cp-010 = ["data-path", "dep:nv-stx-cp-010-compression"]
 # D35 item 4 (SEAM-10 §3.24; SEAM-01 §3.3 [fabric-providers]): the non-NVIDIA RDMA provider. In neither `default`
 # nor `generic`; with the null-backend fabric shim only, it cannot register on any host.
 provider-fabric = ["dep:nv-stx-fabric-transport"]
@@ -165,6 +177,7 @@ nv-stx-malloc-trim = { workspace = true }
 nv-stx-net = { workspace = true }
 nv-stx-types = { workspace = true }
 nv-stx-errors = { workspace = true }
+nv-stx-cp-010-compression = { workspace = true, optional = true }
 nv-stx-cp-011-crypto-at-rest = { workspace = true, optional = true }
 nv-stx-cp-013-placement = { workspace = true, optional = true }
 nv-stx-cp-014-xfs-store = { workspace = true, optional = true }
@@ -249,6 +262,11 @@ object = { workspace = true }
 # family, which storage's loading of `nv-stx.ec.v1` must refuse); dev edge only, std only, already in the graph through
 # nv-stx-extension's loader
 nv-stx-provider-abi = { workspace = true }
+# S4.18 T2-0: the recovery host session's tests (src/recovery_host/tests.rs) run CP-005's own nvpv/1 serve function as the
+# provider and the SDK's provider loop with its `Requester` for provider-initiated REQUESTs. Dev edges only, as the
+# agent's to CP-023/CP-020/CP-006: no storage artifact links a provider, and no crate enters Cargo.lock
+nv-stx-cp-005-backup = { workspace = true }
+nv-stx-provider-sdk = { workspace = true }
 
 # S4.12 slice 2 (test tooling, never packaged): a provider library of the test family `nv-stx.test.xor.v1`, built by
 # `cargo test` beside the unit tests, which load it through storage's `[ec_provider]` path and expect the family refusal

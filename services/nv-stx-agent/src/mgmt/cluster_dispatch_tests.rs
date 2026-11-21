@@ -569,6 +569,746 @@ fn s27_create_routes_conceal_other_tenants_and_system_principals() {
     );
 }
 
+/// S3.6 task 1: the GET at `path` (its row, params, no If-Match, no key, no body) as `s` sends it.
+fn read_outer(s: &VerifiedClusterSession, path: &str) -> Result<DispatchRequest, Refused> {
+    let (row, p) = nv_stx_mgmt_api::route::resolve("GET", path).unwrap();
+    outer_request(
+        s,
+        &RouteInput {
+            row,
+            path,
+            params: &p,
+            if_match: Ok(None),
+            idempotency_key: Ok(None),
+            body: b"",
+            query: None,
+        },
+        &rid(),
+        0,
+    )
+}
+
+fn installations_path(tenant: &str, id: Option<&str>) -> String {
+    match id {
+        Some(i) => format!("/v1/tenants/{tenant}/plugin-installations/{i}"),
+        None => format!("/v1/tenants/{tenant}/plugin-installations"),
+    }
+}
+
+/// S3.6 task 1, ALLOW (tenancy): the home tenant's get and list target `[the caller's home tenant]`, the get's ID
+/// riding as field 6 in its canonical text, with no If-Match and no idempotency binding (read rows).
+#[test]
+fn s36_installation_reads_target_the_callers_own_tenant() {
+    let t = TenantId::from_bytes(TENANT).unwrap().to_text();
+    let i = nv_stx_types::id::InstallationId::from_bytes([0x42; 16])
+        .unwrap()
+        .to_text();
+    let g = read_outer(&session(), &installations_path(&t, Some(&i))).unwrap();
+    assert_eq!(g.operation, "tenants.plugin_installations.get");
+    assert_eq!(g.target_chain.len(), 1);
+    assert_eq!(g.target_chain[0].kind, ScopeKind::Tenant as i32);
+    assert_eq!(g.target_chain[0].id, TENANT.to_vec());
+    assert_eq!(g.path_params.len(), 1);
+    assert_eq!(
+        (
+            g.path_params[0].name.as_str(),
+            g.path_params[0].value.as_str()
+        ),
+        ("installation_id", i.as_str())
+    );
+    assert!(g.if_match.is_none() && g.idempotency.is_none());
+    let l = read_outer(&session(), &installations_path(&t, None)).unwrap();
+    assert_eq!(l.operation, "tenants.plugin_installations.list");
+    assert_eq!(l.target_chain[0].id, TENANT.to_vec());
+    assert!(l.path_params.is_empty() && l.idempotency.is_none());
+}
+
+/// S3.6 task 1, DENY (tenancy; SEAM-14 owner nv-stx7's conditions 1 and 4): B's list and get on A's path answer
+/// exactly what a tenant ID that names no tenant answers (and a malformed one): the concealed not-found, never a 200
+/// with an empty list; a system principal gets the same; a malformed installation ID on the caller's own path is that
+/// same answer too. Nothing is built, so nothing is sent.
+#[test]
+fn s36_installation_reads_conceal_other_tenants_like_a_missing_one() {
+    let i = nv_stx_types::id::InstallationId::from_bytes([0x42; 16])
+        .unwrap()
+        .to_text();
+    let missing_tenant = TenantId::from_bytes([0x7E; 16]).unwrap().to_text();
+    for id in [None, Some(i.as_str())] {
+        let missing = read_outer(&session(), &installations_path(&missing_tenant, id)).unwrap_err();
+        assert_eq!(missing, Refused::Code(err::ERR_CONCEALED_NOT_FOUND));
+        let a = TenantId::from_bytes([0x62; 16]).unwrap().to_text();
+        assert_eq!(
+            read_outer(&session(), &installations_path(&a, id)).unwrap_err(),
+            missing,
+            "B on A's path, {id:?}"
+        );
+        assert_eq!(
+            read_outer(
+                &session(),
+                &installations_path("tn_zzzzzzzzzzzzzzzzzzzzzzzzzz", id)
+            )
+            .unwrap_err(),
+            missing,
+            "a malformed tenant ID, {id:?}"
+        );
+        let own = TenantId::from_bytes(TENANT).unwrap().to_text();
+        assert_eq!(
+            read_outer(&system_session(), &installations_path(&own, id)).unwrap_err(),
+            missing,
+            "a system principal, {id:?}"
+        );
+    }
+    // an installation ID that matches the registry's pattern but is no valid ID (as MALFORMED_TENANT for the tenant)
+    let own = TenantId::from_bytes(TENANT).unwrap().to_text();
+    assert_eq!(
+        read_outer(
+            &session(),
+            &installations_path(&own, Some("in_zzzzzzzzzzzzzzzzzzzzzzzzzz"))
+        )
+        .unwrap_err(),
+        Refused::Code(err::ERR_CONCEALED_NOT_FOUND)
+    );
+}
+
+/// S4.19 task 1, ALLOW (tenancy; SEAM-03 owner nv-stx5's C2): the tenant get on the caller's own tenant and the list
+/// target `[the caller's home tenant]` from the session, the tenant never a path parameter, with no If-Match and no
+/// idempotency binding (read rows).
+#[test]
+fn s419_t1_tenant_reads_target_the_callers_own_tenant() {
+    let t = TenantId::from_bytes(TENANT).unwrap().to_text();
+    let g = read_outer(&session(), &format!("/v1/tenants/{t}")).unwrap();
+    let l = read_outer(&session(), "/v1/tenants").unwrap();
+    for (r, op) in [(&g, "tenants.get"), (&l, "tenants.list")] {
+        assert_eq!(r.operation, op);
+        assert_eq!(r.target_chain.len(), 1, "{op}");
+        assert_eq!(r.target_chain[0].kind, ScopeKind::Tenant as i32);
+        assert_eq!(r.target_chain[0].id, TENANT.to_vec());
+        assert!(r.path_params.is_empty(), "{op}");
+        assert!(r.if_match.is_none() && r.idempotency.is_none() && r.body.is_empty());
+        assert_eq!(r.principal_state_generation, PSG);
+    }
+}
+
+/// S4.19 task 1, DENY (tenancy; nv-stx7's conditions 1 and 5; nv-stx5's C2): B's get on A's tenant ID answers exactly
+/// what a tenant ID that names no tenant answers, and so does a malformed one: the concealed not-found, before anything
+/// is built or sent. A system principal reaching the tenant target directly is the system deny, never that 404 (its
+/// own path asks storage's evaluate first, `cluster_dispatch_system_tests`).
+#[test]
+fn s419_t1_b_on_as_tenant_is_exactly_a_missing_tenant() {
+    let missing_tenant = TenantId::from_bytes([0x7E; 16]).unwrap().to_text();
+    let missing = read_outer(&session(), &format!("/v1/tenants/{missing_tenant}")).unwrap_err();
+    assert_eq!(missing, Refused::Code(err::ERR_CONCEALED_NOT_FOUND));
+    let a = TenantId::from_bytes([0x62; 16]).unwrap().to_text();
+    assert_eq!(
+        read_outer(&session(), &format!("/v1/tenants/{a}")).unwrap_err(),
+        missing,
+        "B on A's path"
+    );
+    assert_eq!(
+        read_outer(&session(), "/v1/tenants/tn_zzzzzzzzzzzzzzzzzzzzzzzzzz").unwrap_err(),
+        missing,
+        "a malformed tenant ID"
+    );
+    let own = TenantId::from_bytes(TENANT).unwrap().to_text();
+    for path in [format!("/v1/tenants/{own}"), "/v1/tenants".to_owned()] {
+        assert_eq!(
+            read_outer(&system_session(), &path).unwrap_err(),
+            Refused::Code(auz::AUZ_DENIED),
+            "{path}"
+        );
+    }
+}
+
+/// S4.19 task 1 slice 2: the bucket get's path for `ns` and `bucket`, and the list's (`None`).
+fn buckets_path(ns: &str, bucket: Option<&str>) -> String {
+    bucket.map_or_else(
+        || format!("/v1/namespaces/{ns}/buckets"),
+        |b| format!("/v1/namespaces/{ns}/buckets/{b}"),
+    )
+}
+
+/// S4.19 task 1 slice 2, ALLOW (tenancy; SEAM-03 owner nv-stx5's C2): the bucket get and list on the caller's own
+/// namespace target `[the caller's home tenant, namespace]` (and the get's bucket), the tenant from the session and the
+/// IDs from the path, never a path parameter, with no If-Match and no idempotency binding (read rows).
+#[test]
+fn s419_t1b_bucket_reads_target_the_callers_home_tenant_and_the_paths_ids() {
+    let ns = NamespaceId::from_bytes([0x81; 16]).unwrap();
+    let bk = BucketId::from_bytes([0x30; 16]).unwrap();
+    let g = read_outer(
+        &session(),
+        &buckets_path(&ns.to_text(), Some(&bk.to_text())),
+    )
+    .unwrap();
+    let l = read_outer(&session(), &buckets_path(&ns.to_text(), None)).unwrap();
+    for (r, op, len) in [
+        (&g, "namespaces.buckets.get", 3),
+        (&l, "namespaces.buckets.list", 2),
+    ] {
+        assert_eq!(r.operation, op);
+        assert_eq!(r.target_chain.len(), len, "{op}");
+        assert_eq!(r.target_chain[0].kind, ScopeKind::Tenant as i32);
+        assert_eq!(r.target_chain[0].id, TENANT.to_vec());
+        assert_eq!(r.target_chain[1].kind, ScopeKind::Namespace as i32);
+        assert_eq!(r.target_chain[1].id, [0x81; 16].to_vec());
+        assert!(r.path_params.is_empty(), "{op}");
+        assert!(r.if_match.is_none() && r.idempotency.is_none() && r.body.is_empty());
+        assert_eq!(r.principal_state_generation, PSG);
+    }
+    assert_eq!(g.target_chain[2].kind, ScopeKind::Bucket as i32);
+    assert_eq!(g.target_chain[2].id, [0x30; 16].to_vec());
+}
+
+/// S4.19 task 1 slice 2, DENY (tenancy; nv-stx7's conditions 1 and 5 one level down; nv-stx5's C2): B's get and list
+/// on A's namespace are, field for field, B's get and list on a namespace ID that names no namespace: the chain carries
+/// B's own home tenant, never A's, so storage's kernel grant refuses both alike with the concealed not-found; nothing in
+/// the request says whose the namespace is. A malformed namespace ID and a malformed bucket ID (C5: a bucket ID that is
+/// not an ID, never a name) are the concealed not-found before anything is built. A system principal reaching the
+/// tenant target directly is the system deny, never that 404.
+#[test]
+fn s419_t1b_b_on_as_namespace_is_exactly_a_missing_namespace() {
+    let a_ns = NamespaceId::from_bytes([0x82; 16]).unwrap().to_text();
+    let missing_ns = NamespaceId::from_bytes([0x7E; 16]).unwrap().to_text();
+    let bk = BucketId::from_bytes([0x30; 16]).unwrap().to_text();
+    for bucket in [Some(bk.as_str()), None] {
+        let on_a = read_outer(&session(), &buckets_path(&a_ns, bucket)).unwrap();
+        let mut on_missing = read_outer(&session(), &buckets_path(&missing_ns, bucket)).unwrap();
+        // the caller's own home tenant, never the namespace's owner
+        assert_eq!(on_a.target_chain[0].id, TENANT.to_vec());
+        // the two differ in the namespace ID's bytes alone
+        on_missing.target_chain[1].id = vec![0x82; 16];
+        assert_eq!(on_a, on_missing, "{bucket:?}");
+    }
+    let concealed = Refused::Code(err::ERR_CONCEALED_NOT_FOUND);
+    for path in [
+        buckets_path("ns_zzzzzzzzzzzzzzzzzzzzzzzzzz", Some(&bk)),
+        buckets_path("ns_zzzzzzzzzzzzzzzzzzzzzzzzzz", None),
+        buckets_path("not-an-id", None),
+        buckets_path(&a_ns, Some("bk_zzzzzzzzzzzzzzzzzzzzzzzzzz")),
+        buckets_path(&a_ns, Some("photos")),
+        buckets_path(
+            &a_ns,
+            Some(&TenantId::from_bytes([0x30; 16]).unwrap().to_text()),
+        ),
+    ] {
+        assert_eq!(
+            read_outer(&session(), &path).unwrap_err(),
+            concealed,
+            "{path}"
+        );
+    }
+    for path in [buckets_path(&a_ns, Some(&bk)), buckets_path(&a_ns, None)] {
+        assert_eq!(
+            read_outer(&system_session(), &path).unwrap_err(),
+            Refused::Code(auz::AUZ_DENIED),
+            "{path}"
+        );
+    }
+}
+
+/// S4.19 task 1 slice 3: the user get's path for `tenant` and `user`, and the list's (`None`).
+fn users_path(tenant: &str, user: Option<&str>) -> String {
+    user.map_or_else(
+        || format!("/v1/tenants/{tenant}/users"),
+        |u| format!("/v1/tenants/{tenant}/users/{u}"),
+    )
+}
+
+/// S4.19 task 1 slice 3, ALLOW (tenancy; SEAM-03 owner nv-stx5's C2): the user get and list on the caller's own tenant
+/// target `[the caller's home tenant]`, the tenant from the session; the get's canonical PrincipalId `user_id` rides as its one
+/// path parameter, the list has none; no If-Match and no idempotency binding (read rows).
+#[test]
+fn s419_t1c_user_reads_target_the_callers_home_tenant_and_the_paths_principal() {
+    let own = TenantId::from_bytes(TENANT).unwrap().to_text();
+    let user = nv_stx_types::id::PrincipalId::from_bytes([0x5C; 16]).unwrap();
+    let g = read_outer(&session(), &users_path(&own, Some(&user.to_text()))).unwrap();
+    let l = read_outer(&session(), &users_path(&own, None)).unwrap();
+    for (r, op) in [(&g, "tenants.users.get"), (&l, "tenants.users.list")] {
+        assert_eq!(r.operation, op);
+        assert_eq!(r.target_chain.len(), 1, "{op}");
+        assert_eq!(r.target_chain[0].kind, ScopeKind::Tenant as i32);
+        assert_eq!(r.target_chain[0].id, TENANT.to_vec());
+        assert!(r.if_match.is_none() && r.idempotency.is_none() && r.body.is_empty());
+        assert_eq!(r.principal_state_generation, PSG);
+    }
+    assert_eq!(g.path_params.len(), 1);
+    assert_eq!(g.path_params[0].name, "user_id");
+    assert_eq!(g.path_params[0].value, user.to_text());
+    assert!(l.path_params.is_empty());
+}
+
+/// S4.19 task 1 slice 3, DENY (tenancy; nv-stx7's conditions 1 and 5): B's user get and list on A's tenant are exactly
+/// what a tenant ID that names no tenant answers, and so are a malformed tenant ID and a malformed or non-canonical
+/// principal ID (an ID of another kind, a name, upper case): the concealed not-found, before anything is built or sent.
+/// A system principal reaching the tenant target directly is the system deny, never that 404 (its own path asks
+/// storage's evaluate first, `cluster_dispatch_system_tests`).
+#[test]
+fn s419_t1c_b_on_as_users_is_exactly_a_missing_tenant() {
+    let user = nv_stx_types::id::PrincipalId::from_bytes([0x5C; 16])
+        .unwrap()
+        .to_text();
+    let missing_tenant = TenantId::from_bytes([0x7E; 16]).unwrap().to_text();
+    let a = TenantId::from_bytes([0x62; 16]).unwrap().to_text();
+    let own = TenantId::from_bytes(TENANT).unwrap().to_text();
+    let concealed = Refused::Code(err::ERR_CONCEALED_NOT_FOUND);
+    for u in [Some(user.as_str()), None] {
+        let missing = read_outer(&session(), &users_path(&missing_tenant, u)).unwrap_err();
+        assert_eq!(missing, concealed, "{u:?}");
+        assert_eq!(
+            read_outer(&session(), &users_path(&a, u)).unwrap_err(),
+            missing,
+            "B on A's path {u:?}"
+        );
+        assert_eq!(
+            read_outer(&session(), &users_path("tn_zzzzzzzzzzzzzzzzzzzzzzzzzz", u)).unwrap_err(),
+            missing,
+            "a malformed tenant ID {u:?}"
+        );
+    }
+    for bad in [
+        "pr_zzzzzzzzzzzzzzzzzzzzzzzzzz".to_owned(),
+        "alice".to_owned(),
+        user.to_uppercase(),
+        TenantId::from_bytes([0x5C; 16]).unwrap().to_text(),
+    ] {
+        assert_eq!(
+            read_outer(&session(), &users_path(&own, Some(&bad))).unwrap_err(),
+            concealed,
+            "{bad}"
+        );
+    }
+    for path in [users_path(&own, Some(&user)), users_path(&own, None)] {
+        assert_eq!(
+            read_outer(&system_session(), &path).unwrap_err(),
+            Refused::Code(auz::AUZ_DENIED),
+            "{path}"
+        );
+    }
+}
+
+/// The plugin binding item path of the slice 3 routes.
+const BINDING_ITEM: &str = "/v1/namespaces/ns_01h00000000000000000000035/buckets/bk_01h00000000000000000000035/plugin-bindings";
+
+/// The enable or disable route (`verb`) of binding `binding` (its text): its row, params and a request with
+/// `if_match`, a key and `body`.
+fn change_outer(
+    s: &VerifiedClusterSession,
+    binding: &str,
+    verb: &str,
+    if_match: Option<&'static str>,
+    body: &'static [u8],
+) -> Result<DispatchRequest, Refused> {
+    let path: &'static str = Box::leak(format!("{BINDING_ITEM}/{binding}/{verb}").into_boxed_str());
+    let (row, p) = nv_stx_mgmt_api::route::resolve("POST", path).unwrap();
+    assert_eq!(row.revision, RevisionRule::None, "{path}");
+    outer_request(
+        s,
+        &RouteInput {
+            row,
+            path,
+            params: &p,
+            if_match: Ok(if_match),
+            idempotency_key: Ok(Some(KEY)),
+            body,
+            query: None,
+        },
+        &rid(),
+        0,
+    )
+}
+
+/// S2.7 task 3 slice 3, ALLOW (tenancy; nv-stx3's SEAM-17 ruling of 16 November 2026): the enable and disable routes'
+/// chain is exactly `[home tenant, namespace, bucket]`, the authorization resource chain, and the binding travels only
+/// as field 6 `plugin_binding_id` in its canonical text, with the key's binding and no If-Match (the rows take none: a
+/// tag sent anyway is not carried).
+#[test]
+fn s27c_binding_change_routes_target_the_callers_own_binding() {
+    let bd = BindingId::from_bytes([0xBD; 16]).unwrap();
+    for (verb, body, op) in [
+        (
+            "enable",
+            &b""[..],
+            "namespaces.buckets.plugin_bindings.enable",
+        ),
+        (
+            "disable",
+            &br#"{"teardown":"drain"}"#[..],
+            "namespaces.buckets.plugin_bindings.disable",
+        ),
+    ] {
+        let o = change_outer(&session(), &bd.to_text(), verb, Some("\"r1\""), body).unwrap();
+        assert_eq!(o.operation, op);
+        let kinds: Vec<i32> = o.target_chain.iter().map(|s| s.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                ScopeKind::Tenant as i32,
+                ScopeKind::Namespace as i32,
+                ScopeKind::Bucket as i32,
+            ]
+        );
+        assert_eq!(o.target_chain[0].id, TENANT.to_vec());
+        // no chain entry carries the binding's bytes: it is a sub-resource of the bucket, never a scope
+        assert!(o.target_chain.iter().all(|s| s.id != [0xBD; 16].to_vec()));
+        assert_eq!(
+            o.path_params,
+            [dispatch::PathParam {
+                name: "plugin_binding_id".into(),
+                value: bd.to_text(),
+            }]
+        );
+        assert_eq!(
+            o.path_param("plugin_binding_id"),
+            Some(bd.to_text().as_str())
+        );
+        // field 7 is declared, and the enable and disable routes send none
+        assert!(o.query.is_empty());
+        assert!(o.if_match.is_none() && o.idempotency.is_some());
+        assert_eq!(o.body, body.to_vec());
+        assert!(dispatch::check_request(&o).is_ok(), "{verb}");
+    }
+    // every other cluster route carries no field 6
+    let (row, p) = nv_stx_mgmt_api::route::resolve("POST", BINDING_ITEM).unwrap();
+    let create = outer_request(
+        &session(),
+        &RouteInput {
+            row,
+            path: BINDING_ITEM,
+            params: &p,
+            if_match: Ok(None),
+            idempotency_key: Ok(Some(KEY)),
+            body: b"{}",
+            query: None,
+        },
+        &rid(),
+        0,
+    )
+    .unwrap();
+    assert!(create.path_params.is_empty());
+}
+
+/// S2.7 task 3 slice 3, DENY (tenancy): a malformed binding ID and another kind's ID (a console binding's `cb_`) are the
+/// concealed not-found before anything is dispatched (the agent re-parses the path's text to the typed ID; no route
+/// pattern is trusted for it), and a system principal on either route is the concealed not-found too (as on create),
+/// never a hint that the binding exists. Nothing is built, so nothing is sent.
+#[test]
+fn s27c_binding_change_routes_conceal_malformed_ids_and_system_principals() {
+    let concealed = Refused::Code(err::ERR_CONCEALED_NOT_FOUND);
+    let bd = BindingId::from_bytes([0xBD; 16]).unwrap().to_text();
+    let cb = bd.replacen("bd_", "cb_", 1);
+    let mut system = session();
+    system.principal_home = PrincipalHome::System;
+    for verb in ["enable", "disable"] {
+        for bad in ["bd_zzzzzzzzzzzzzzzzzzzzzzzzzz", cb.as_str()] {
+            assert_eq!(
+                change_outer(&session(), bad, verb, None, b"").unwrap_err(),
+                concealed,
+                "{verb} {bad}"
+            );
+        }
+        assert_eq!(
+            change_outer(&system, &bd, verb, None, b"").unwrap_err(),
+            concealed,
+            "{verb}"
+        );
+    }
+    // through the whole route: the malformed ID never reaches the handler or storage
+    let h = Arc::new(Handler {
+        nested: Vec::new(),
+        answer: Ok(stored()),
+        relayed: Mutex::new(Vec::new()),
+        calls: Mutex::new(0),
+        roles: Mutex::new(Vec::new()),
+        method: dispatch::METHOD_METADATA_DISPATCH,
+    });
+    let s = Arc::new(Storage {
+        forwards: Mutex::new(Vec::new()),
+        answer: Ok(stored()),
+    });
+    let d = ClusterDispatch::new(
+        Arc::clone(&h) as Arc<dyn RouteHandler>,
+        Arc::clone(&s) as Arc<dyn StorageScc>,
+    );
+    for bad in ["bd_zzzzzzzzzzzzzzzzzzzzzzzzzz", cb.as_str(), "bd_0"] {
+        let path: &'static str = Box::leak(format!("{BINDING_ITEM}/{bad}/enable").into_boxed_str());
+        let (row, p) = nv_stx_mgmt_api::route::resolve("POST", path).unwrap();
+        let r = d.run(
+            &session(),
+            no_reresolve,
+            &RouteInput {
+                row,
+                path,
+                params: &p,
+                if_match: Ok(None),
+                idempotency_key: Ok(Some(KEY)),
+                body: b"",
+                query: None,
+            },
+            &rid(),
+        );
+        assert_eq!(r.unwrap_err(), concealed, "{bad}");
+    }
+    assert_eq!(*h.calls.lock().unwrap(), 0);
+    assert!(s.forwards.lock().unwrap().is_empty());
+}
+
+/// The config route of binding `binding` (its text) with `method` (`GET` or `PATCH`): its row, params and a request
+/// with `if_match`, `key` and `body`.
+fn config_outer(
+    s: &VerifiedClusterSession,
+    method: &str,
+    binding: &str,
+    if_match: Result<Option<&'static str>, ()>,
+    key: Option<&'static str>,
+    body: &'static [u8],
+) -> Result<DispatchRequest, Refused> {
+    let path: &'static str = Box::leak(format!("{BINDING_ITEM}/{binding}/config").into_boxed_str());
+    let (row, p) = nv_stx_mgmt_api::route::resolve(method, path).unwrap();
+    outer_request(
+        s,
+        &RouteInput {
+            row,
+            path,
+            params: &p,
+            if_match,
+            idempotency_key: Ok(key),
+            body,
+            query: None,
+        },
+        &rid(),
+        0,
+    )
+}
+
+/// The slice 4 PATCH body the agent forwards unread.
+const CONFIG_PATCH: &[u8] = br#"{"schema_digest":"sha256:5bf3bef28ad41bb7fb5a3bf2f6709eb5ad659bd780ef6ca2fe0d67586be76140","changes":[{"op":"set","path":"/mode","value":"enforce"}]}"#;
+
+/// S2.7 task 3 slice 4, ALLOW (tenancy; ruling R27): the config GET and PATCH chain is exactly `[home tenant,
+/// namespace, bucket]` with the binding only as field 6. The GET (a T0 read) carries no If-Match, no idempotency
+/// binding and no body; the PATCH carries the tag's revision (`"r3"` → 3), the key's binding and its body unread.
+#[test]
+fn s27g_config_routes_target_the_callers_own_binding() {
+    let bd = BindingId::from_bytes([0xBD; 16]).unwrap();
+    let get = config_outer(&session(), "GET", &bd.to_text(), Ok(None), None, b"").unwrap();
+    let patch = config_outer(
+        &session(),
+        "PATCH",
+        &bd.to_text(),
+        Ok(Some("\"r3\"")),
+        Some(KEY),
+        CONFIG_PATCH,
+    )
+    .unwrap();
+    for (o, op) in [
+        (&get, "namespaces.buckets.plugin_bindings.config.get"),
+        (&patch, "namespaces.buckets.plugin_bindings.config.update"),
+    ] {
+        assert_eq!(o.operation, op);
+        let kinds: Vec<i32> = o.target_chain.iter().map(|s| s.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                ScopeKind::Tenant as i32,
+                ScopeKind::Namespace as i32,
+                ScopeKind::Bucket as i32,
+            ]
+        );
+        assert_eq!(o.target_chain[0].id, TENANT.to_vec());
+        assert!(o.target_chain.iter().all(|s| s.id != [0xBD; 16].to_vec()));
+        assert_eq!(
+            o.path_params,
+            [dispatch::PathParam {
+                name: "plugin_binding_id".into(),
+                value: bd.to_text(),
+            }]
+        );
+        assert!(o.query.is_empty());
+        assert!(dispatch::check_request(o).is_ok(), "{op}");
+    }
+    assert!(get.if_match.is_none() && get.idempotency.is_none() && get.body.is_empty());
+    assert_eq!(patch.if_match, Some(3));
+    assert!(patch.idempotency.is_some());
+    assert_eq!(patch.body, CONFIG_PATCH.to_vec());
+}
+
+/// S2.7 task 3 slice 4, DENY (ruling R27 item 2): a PATCH with no If-Match is 428 `ERR_PRECONDITION_REQUIRED`, several
+/// or a weak tag `ERR_REVISION_CONFLICT`, no key `ERR_IDEMPOTENCY_KEY_REQUIRED`; on both routes a malformed or
+/// another kind's binding ID and a system principal are the concealed not-found. Nothing is built, so nothing is sent.
+#[test]
+fn s27g_config_routes_refuse_a_missing_if_match_and_conceal_bad_ids() {
+    let bd = BindingId::from_bytes([0xBD; 16]).unwrap().to_text();
+    let patch = |s: &VerifiedClusterSession, b: &str, m, k| {
+        config_outer(s, "PATCH", b, m, k, CONFIG_PATCH).unwrap_err()
+    };
+    assert_eq!(
+        patch(&session(), &bd, Ok(None), Some(KEY)),
+        Refused::Code(err::ERR_PRECONDITION_REQUIRED)
+    );
+    for m in [Err(()), Ok(Some("W/\"r3\""))] {
+        assert_eq!(
+            patch(&session(), &bd, m, Some(KEY)),
+            Refused::Code(err::ERR_REVISION_CONFLICT),
+            "{m:?}"
+        );
+    }
+    assert_eq!(
+        patch(&session(), &bd, Ok(Some("\"r3\"")), None),
+        Refused::Code(err::ERR_IDEMPOTENCY_KEY_REQUIRED)
+    );
+    let concealed = Refused::Code(err::ERR_CONCEALED_NOT_FOUND);
+    let cb = bd.replacen("bd_", "cb_", 1);
+    let mut system = session();
+    system.principal_home = PrincipalHome::System;
+    for bad in ["bd_zzzzzzzzzzzzzzzzzzzzzzzzzz", cb.as_str()] {
+        assert_eq!(
+            config_outer(&session(), "GET", bad, Ok(None), None, b"").unwrap_err(),
+            concealed,
+            "{bad}"
+        );
+        assert_eq!(
+            patch(&session(), bad, Ok(Some("\"r3\"")), Some(KEY)),
+            concealed,
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        config_outer(&system, "GET", &bd, Ok(None), None, b"").unwrap_err(),
+        concealed
+    );
+    assert_eq!(
+        patch(&system, &bd, Ok(Some("\"r3\"")), Some(KEY)),
+        concealed
+    );
+}
+
+/// The read route of binding `binding` (its text): a request with `if_match` and `key` as the headers gave them.
+fn binding_read_outer(
+    s: &VerifiedClusterSession,
+    binding: &str,
+    if_match: Option<&'static str>,
+    key: Option<&'static str>,
+) -> Result<DispatchRequest, Refused> {
+    let path: &'static str = Box::leak(format!("{BINDING_ITEM}/{binding}").into_boxed_str());
+    let (row, p) = nv_stx_mgmt_api::route::resolve("GET", path).unwrap();
+    assert_eq!(row.operation.0, "namespaces.buckets.plugin_bindings.get");
+    assert_eq!(
+        (row.revision, row.idempotency),
+        (RevisionRule::None, IdempotencyRule::NotApplicable)
+    );
+    outer_request(
+        s,
+        &RouteInput {
+            row,
+            path,
+            params: &p,
+            if_match: Ok(if_match),
+            idempotency_key: Ok(key),
+            body: b"",
+            query: None,
+        },
+        &rid(),
+        0,
+    )
+}
+
+/// S2.7 binding read, ALLOW (tenancy): `GET …/plugin-bindings/{plugin_binding_id}` targets exactly `[home tenant,
+/// namespace, bucket]`, the binding only as field 6 `plugin_binding_id` in its canonical text, with no idempotency
+/// binding, If-Match or body: a read is never keyed (a stray Idempotency-Key or If-Match header is not carried), and
+/// it carries the session's principal and its state generation for CP-019's owner check.
+#[test]
+fn s27g_the_binding_read_route_targets_the_callers_own_binding() {
+    let bd = BindingId::from_bytes([0xBD; 16]).unwrap();
+    let o = binding_read_outer(&session(), &bd.to_text(), None, None).unwrap();
+    assert_eq!(o.operation, "namespaces.buckets.plugin_bindings.get");
+    let kinds: Vec<i32> = o.target_chain.iter().map(|s| s.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            ScopeKind::Tenant as i32,
+            ScopeKind::Namespace as i32,
+            ScopeKind::Bucket as i32,
+        ]
+    );
+    assert_eq!(o.target_chain[0].id, TENANT.to_vec());
+    assert!(o.target_chain.iter().all(|s| s.id != [0xBD; 16].to_vec()));
+    assert_eq!(
+        o.path_params,
+        [dispatch::PathParam {
+            name: "plugin_binding_id".into(),
+            value: bd.to_text(),
+        }]
+    );
+    assert!(o.idempotency.is_none() && o.if_match.is_none() && o.body.is_empty());
+    assert!(o.principal.is_some() && o.principal_state_generation != 0);
+    assert!(dispatch::check_request(&o).is_ok());
+    let stray = binding_read_outer(&session(), &bd.to_text(), Some("\"r1\""), Some(KEY)).unwrap();
+    assert_eq!(stray, o);
+}
+
+/// S2.7 binding read, DENY (tenancy): a malformed binding ID and another kind's ID are the concealed not-found before
+/// anything is dispatched, and a system principal is the concealed not-found too (never a hint that the binding
+/// exists); through the whole route nothing reaches the handler or storage.
+#[test]
+fn s27g_the_binding_read_route_conceals_malformed_ids_and_system_principals() {
+    let concealed = Refused::Code(err::ERR_CONCEALED_NOT_FOUND);
+    let bd = BindingId::from_bytes([0xBD; 16]).unwrap().to_text();
+    let cb = bd.replacen("bd_", "cb_", 1);
+    for bad in ["bd_zzzzzzzzzzzzzzzzzzzzzzzzzz", cb.as_str()] {
+        assert_eq!(
+            binding_read_outer(&session(), bad, None, None).unwrap_err(),
+            concealed,
+            "{bad}"
+        );
+    }
+    let mut system = session();
+    system.principal_home = PrincipalHome::System;
+    assert_eq!(
+        binding_read_outer(&system, &bd, None, None).unwrap_err(),
+        concealed
+    );
+    let h = Arc::new(Handler {
+        nested: Vec::new(),
+        answer: Ok(stored()),
+        relayed: Mutex::new(Vec::new()),
+        calls: Mutex::new(0),
+        roles: Mutex::new(Vec::new()),
+        method: dispatch::METHOD_METADATA_DISPATCH,
+    });
+    let s = Arc::new(Storage {
+        forwards: Mutex::new(Vec::new()),
+        answer: Ok(stored()),
+    });
+    let d = ClusterDispatch::new(
+        Arc::clone(&h) as Arc<dyn RouteHandler>,
+        Arc::clone(&s) as Arc<dyn StorageScc>,
+    );
+    for (who, bad) in [
+        (session(), "bd_zzzzzzzzzzzzzzzzzzzzzzzzzz"),
+        (session(), cb.as_str()),
+        (session(), "bd_0"),
+        (system, bd.as_str()),
+    ] {
+        let path: &'static str = Box::leak(format!("{BINDING_ITEM}/{bad}").into_boxed_str());
+        let (row, p) = nv_stx_mgmt_api::route::resolve("GET", path).unwrap();
+        let r = d.run(
+            &who,
+            no_reresolve,
+            &RouteInput {
+                row,
+                path,
+                params: &p,
+                if_match: Ok(None),
+                idempotency_key: Ok(None),
+                body: b"",
+                query: None,
+            },
+            &rid(),
+        );
+        assert_eq!(r.unwrap_err(), concealed, "{bad}");
+    }
+    assert_eq!(*h.calls.lock().unwrap(), 0);
+    assert!(s.forwards.lock().unwrap().is_empty());
+}
+
 /// S4.18 B4: a row with no revision precondition (the backup-policy create) reads no If-Match. ALLOW: without the
 /// header it is dispatched with `if_match` absent; a stray header is neither forwarded nor bound, so the same request
 /// with and without it has one binding digest. DENY: it still needs its Idempotency-Key.
@@ -1346,6 +2086,220 @@ fn s418_b5_the_policy_get_is_relayed_inside_verify_or_get_only() {
     }
 }
 
+/// XO MAJOR on #2803's merge (17 November 2026): the relay's role check for a bound inner operation is explicit, not
+/// implied by the registry. REGISTRY: every row of a bound outer operation dispatches to CP-005 (role `backup`). DENY:
+/// each bound pair on every other role is refused, and the B5 policy get row served on `product_admin` relays no
+/// nested `metadata.backup_policy.get` (violation, nothing forwarded). ALLOW: each bound pair on `backup`, and the real
+/// policy get row relays it.
+#[test]
+fn s418_t21d_a_bound_inner_operation_is_relayed_only_on_the_backup_role() {
+    use nv_stx_mgmt_api::dispatch::METHOD_METADATA_DISPATCH;
+    for (outer, inner) in dispatch::BOUND_INNER_OPERATIONS {
+        let rows: Vec<&RouteSpec> = nv_stx_mgmt_api::ROUTES
+            .iter()
+            .filter(|r| r.operation.0 == *outer)
+            .collect();
+        assert!(!rows.is_empty(), "{outer}: no registry row");
+        for r in rows {
+            assert!(
+                matches!(
+                    r.class,
+                    RouteClass::ProductDispatch {
+                        role: ProviderRole::Backup
+                    }
+                ),
+                "{outer}: {:?}",
+                r.class
+            );
+        }
+        for role in ProviderRole::ALL {
+            assert_eq!(
+                nested_metadata_op_ok(role, outer, inner),
+                role == ProviderRole::Backup,
+                "{role:?} {outer} {inner}"
+            );
+        }
+    }
+    let get = get_row();
+    // DENY: the policy get row, unchanged but for its role
+    let other: &'static RouteSpec = Box::leak(Box::new(RouteSpec {
+        class: RouteClass::ProductDispatch {
+            role: ProviderRole::ProductAdmin,
+        },
+        ..*get
+    }));
+    let read = metadata_of(&outer_for(other), dispatch::OPERATION_BACKUP_POLICY_GET);
+    let (_, h, s) = run_nested(
+        other,
+        METHOD_METADATA_DISPATCH,
+        read.encode_to_vec(),
+        stored(),
+    );
+    assert!(matches!(
+        h.relayed.lock().unwrap().as_slice(),
+        [NestedAnswer::Violation(_)]
+    ));
+    assert!(s.forwards.lock().unwrap().is_empty());
+    // ALLOW: the real row, CP-005's
+    let read = metadata_of(&outer_for(get), dispatch::OPERATION_BACKUP_POLICY_GET);
+    let (r, h, s) = run_nested(
+        get,
+        METHOD_METADATA_DISPATCH,
+        read.encode_to_vec(),
+        stored(),
+    );
+    assert!(r.is_ok(), "{r:?}");
+    assert!(matches!(
+        h.relayed.lock().unwrap().as_slice(),
+        [NestedAnswer::Respond(Ok(_))]
+    ));
+    assert_eq!(s.forwards.lock().unwrap().len(), 1);
+}
+
+/// S4.18 T2-1d-3b (the verify binding, condition 3, extended to the backup routes). ALLOW: inside the backup create
+/// the one `metadata.backup.open`, inside the backup get the one `metadata.backup.get`, each relayed under origin
+/// `(0x0101, "cp-005", digest)`. DENY (violation, nothing relayed): the other route's inner operation, the policy get
+/// inside either, and either inner operation inside the policy create.
+#[test]
+fn s418_t21d3b_an_inner_backup_operation_is_relayed_only_inside_its_own_route() {
+    let create = row_as(ProviderRole::Backup, dispatch::OPERATION_BACKUPS_CREATE);
+    let get = row_as(ProviderRole::Backup, dispatch::OPERATION_BACKUPS_GET);
+    let policy_create = row_as(ProviderRole::Backup, "namespaces.backup_policies.create");
+    for (row, op) in [
+        (create, dispatch::OPERATION_BACKUP_OPEN),
+        (get, dispatch::OPERATION_BACKUP_GET),
+    ] {
+        let nested = metadata_of(&outer_for(row), op);
+        let (r, h, s) = run_nested(
+            row,
+            dispatch::METHOD_METADATA_DISPATCH,
+            nested.encode_to_vec(),
+            stored(),
+        );
+        assert!(r.is_ok(), "{op}: {r:?}");
+        assert!(
+            matches!(
+                h.relayed.lock().unwrap().as_slice(),
+                [NestedAnswer::Respond(Ok(_))]
+            ),
+            "{op}"
+        );
+        let f = s.forwards.lock().unwrap();
+        let [(_, _, bytes, origin)] = f.as_slice() else {
+            panic!("{op}: {}", f.len())
+        };
+        assert_eq!(bytes, &nested.encode_to_vec(), "{op}");
+        assert_eq!(
+            (origin.provider_code, origin.provider.as_str()),
+            (0x0101, "cp-005")
+        );
+    }
+    for (row, op) in [
+        (create, dispatch::OPERATION_BACKUP_GET),
+        (create, dispatch::OPERATION_BACKUP_POLICY_GET),
+        (get, dispatch::OPERATION_BACKUP_OPEN),
+        (get, dispatch::OPERATION_BACKUP_POLICY_GET),
+        (policy_create, dispatch::OPERATION_BACKUP_OPEN),
+        (policy_create, dispatch::OPERATION_BACKUP_GET),
+    ] {
+        let (_, h, s) = run_nested(
+            row,
+            dispatch::METHOD_METADATA_DISPATCH,
+            metadata_of(&outer_for(row), op).encode_to_vec(),
+            stored(),
+        );
+        assert!(
+            matches!(
+                h.relayed.lock().unwrap().as_slice(),
+                [NestedAnswer::Violation(_)]
+            ),
+            "{} / {op}",
+            row.operation.0
+        );
+        assert!(s.forwards.lock().unwrap().is_empty(), "{op}");
+    }
+}
+
+/// S4.18 T2-1d-3b. ALLOW: the backup create's 202 is answered with `Location` = the request path + `/` + the opened
+/// checkpoint's ID. DENY: a 202 naming no checkpoint is outcome unknown (the key fingerprint), never a 202 without
+/// its `Location`; the GET's checkpoint text that is no `CheckpointId` is the concealed not-found before any dispatch.
+#[test]
+fn s418_t21d3b_the_backup_202_names_the_checkpoint_in_location() {
+    let path = "/v1/namespaces/ns_01h00000000000000000000035/backups";
+    let (row, p) = nv_stx_mgmt_api::route::resolve("POST", path).unwrap();
+    let ck = nv_stx_types::id::CheckpointId::from_bytes([0xC1; 16])
+        .unwrap()
+        .to_text();
+    let run = |body: String| {
+        let h = Arc::new(Handler {
+            nested: Vec::new(),
+            answer: Ok(DispatchResponse {
+                status: 202,
+                body: body.into_bytes(),
+                etag_revision: None,
+                audit_ref: vec![0xA5; 40],
+            }),
+            relayed: Mutex::new(Vec::new()),
+            calls: Mutex::new(0),
+            roles: Mutex::new(Vec::new()),
+            method: dispatch::METHOD_METADATA_DISPATCH,
+        });
+        let s = Arc::new(Storage {
+            forwards: Mutex::new(Vec::new()),
+            answer: Ok(stored()),
+        });
+        let d = ClusterDispatch::new(h as Arc<dyn RouteHandler>, s as Arc<dyn StorageScc>);
+        d.run(
+            &session(),
+            no_reresolve,
+            &RouteInput {
+                row,
+                path,
+                params: &p,
+                if_match: Ok(None),
+                idempotency_key: Ok(Some(KEY)),
+                body: br#"{"policy_id":"bp_01h00000000000000000000036"}"#,
+                query: None,
+            },
+            &rid(),
+        )
+    };
+    let body = format!(
+        r#"{{"checkpoint_id":"{ck}","seq":"1","kind":"full","barrier_ts":"7","state":"open"}}"#
+    );
+    match run(body.clone()) {
+        Ok(Routed::Located(202, b, location)) => {
+            assert_eq!(b, body.into_bytes());
+            assert_eq!(location, format!("{path}/{ck}"));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        run(r#"{"state":"open"}"#.into()),
+        Err(Refused::Unknown(_))
+    ));
+    let bad = "/v1/namespaces/ns_01h00000000000000000000035/backups/ck_x";
+    let (g, gp) = nv_stx_mgmt_api::route::resolve("GET", bad).unwrap();
+    let refused = outer_request(
+        &session(),
+        &RouteInput {
+            row: g,
+            path: bad,
+            params: &gp,
+            if_match: Ok(None),
+            idempotency_key: Ok(None),
+            body: b"",
+            query: None,
+        },
+        &rid(),
+        0,
+    );
+    assert_eq!(
+        refused.err(),
+        Some(Refused::Code(err::ERR_CONCEALED_NOT_FOUND))
+    );
+}
+
 /// S4.7 slice 5: the `If-Match` rule is the row's. ALLOW: the role-binding create row (`revision: none`) dispatches
 /// with no `If-Match`, field 8 unset, and a tag the client sent anyway is not carried. DENY: the profile row still
 /// refuses a missing one (428), and several tags are refused on either row (412).
@@ -1615,6 +2569,93 @@ fn s419b_an_audited_get_is_relayed_as_a_read_and_an_audited_mutation_needs_its_k
         Routed::Ok(200, br#"{"etag":"\"r1\""}"#.to_vec(), Some(1))
     );
     assert_eq!(*h.calls.lock().unwrap(), 1);
+}
+
+/// q143 PR 3: the bucket-integrity rows. ALLOW: a PUT dispatch carries the namespace chain, `bucket_id` as field 6 (its
+/// canonical text), the If-Match revision and field 9; the GET carries the same target and neither. DENY, nothing
+/// built: a PUT without If-Match (428) or without a key, and a `bucket_id` that is no BucketId (the concealed
+/// not-found, as a policy of another namespace).
+#[test]
+fn q143_the_bucket_integrity_rows_carry_the_bucket_as_field_6() {
+    let b = nv_stx_types::id::BucketId::from_bytes([0x30; 16])
+        .unwrap()
+        .to_text();
+    let path: &'static str = Box::leak(
+        format!("/v1/namespaces/ns_01h00000000000000000000035/buckets/{b}/integrity")
+            .into_boxed_str(),
+    );
+    let (put_row, p) = nv_stx_mgmt_api::route::resolve("PUT", path).unwrap();
+    assert_eq!(put_row.operation.0, "namespaces.buckets.integrity.update");
+    assert_eq!(put_row.audit_code, Some(125));
+    let body = br#"{"require_whole_sha256":true}"#;
+    let put = |if_match, key| RouteInput {
+        row: put_row,
+        path,
+        params: &p,
+        if_match,
+        idempotency_key: key,
+        body,
+        query: None,
+    };
+    let o = outer_request(
+        &session(),
+        &put(Ok(Some("\"r4\"")), Ok(Some(KEY))),
+        &rid(),
+        0,
+    )
+    .unwrap();
+    assert_eq!(o.operation, "namespaces.buckets.integrity.update");
+    assert_eq!(o.target_chain.len(), 2);
+    assert_eq!(o.path_param("bucket_id"), Some(b.as_str()));
+    assert_eq!(o.path_params.len(), 1);
+    assert_eq!(o.if_match, Some(4));
+    assert!(o.idempotency.is_some());
+    assert_eq!(o.principal_state_generation, PSG);
+    assert!(dispatch::check_request(&o).is_ok());
+    assert_eq!(
+        outer_request(&session(), &put(Ok(None), Ok(Some(KEY))), &rid(), 0).unwrap_err(),
+        Refused::Code(err::ERR_PRECONDITION_REQUIRED)
+    );
+    assert_eq!(
+        outer_request(&session(), &put(Ok(Some("\"r4\"")), Ok(None)), &rid(), 0).unwrap_err(),
+        Refused::Code(err::ERR_IDEMPOTENCY_KEY_REQUIRED)
+    );
+    let (get_row, gp) = nv_stx_mgmt_api::route::resolve("GET", path).unwrap();
+    assert_eq!(get_row.operation.0, "namespaces.buckets.integrity.get");
+    let g = outer_request(
+        &session(),
+        &RouteInput {
+            row: get_row,
+            path,
+            params: &gp,
+            if_match: Ok(Some("\"r4\"")),
+            idempotency_key: Ok(Some(KEY)),
+            body: b"",
+            query: None,
+        },
+        &rid(),
+        0,
+    )
+    .unwrap();
+    assert_eq!((g.if_match, g.idempotency.as_ref()), (None, None));
+    assert_eq!(g.path_param("bucket_id"), Some(b.as_str()));
+    // a bucket_id text that names no BucketId: concealed, nothing built
+    let bad: &'static str =
+        "/v1/namespaces/ns_01h00000000000000000000035/buckets/bk_NOPE/integrity";
+    let (r, bp) = nv_stx_mgmt_api::route::resolve("PUT", bad).unwrap();
+    let i = RouteInput {
+        row: r,
+        path: bad,
+        params: &bp,
+        if_match: Ok(Some("\"r4\"")),
+        idempotency_key: Ok(Some(KEY)),
+        body,
+        query: None,
+    };
+    assert_eq!(
+        outer_request(&session(), &i, &rid(), 0).unwrap_err(),
+        Refused::Code(err::ERR_CONCEALED_NOT_FOUND)
+    );
 }
 
 /// S6.23 M9-2: the system membership routes.
@@ -1928,4 +2969,240 @@ fn s623_m9_2b_only_a_system_principal_drains_or_removes() {
     no_ref.audit_ref.clear();
     let (r, _) = membership_run(&sys, "DELETE", &member, Some("\"r7\""), b"", no_ref);
     assert!(matches!(r.unwrap_err(), Refused::Unknown(_)));
+}
+
+/// (S4.19 T3 user grant; nv-stx7's ruling 2) ALLOW: `PATCH /v1/tenants/{tenant_id}/users/{user_id}/limits` for the
+/// session's home tenant builds the chain `[tenant]` and carries the user as field 6 (`user_id`, canonical text), with
+/// If-Match and field 9. DENY, nothing dispatched: another tenant's path, an unparseable tenant and an unparseable user
+/// are each the ONE concealed not-found; its rendered body is byte for byte the problem document CP-019's concealed
+/// not-found (an unknown or inactive user) arrives as through the dispatch (`dispatch::problem_response`).
+#[test]
+fn s419_t3_a_user_route_acts_on_the_home_tenant_and_conceals_every_other_target_alike() {
+    let user = PrincipalId::from_bytes([0x77; 16]).unwrap();
+    let home = format!(
+        "/v1/tenants/{}/users/{user}/limits",
+        TenantId::from_bytes(TENANT).unwrap()
+    );
+    let (row, params) = nv_stx_mgmt_api::route::resolve("PATCH", &home).unwrap();
+    assert_eq!(row.operation.0, "tenants.users.limits.update");
+    assert_eq!(row.audit_code.map(u32::from), Some(126));
+    let o = outer_request(
+        &session(),
+        &RouteInput {
+            row,
+            path: &home,
+            params: &params,
+            if_match: Ok(Some("\"r1\"")),
+            idempotency_key: Ok(Some(KEY)),
+            body: b"{}",
+            query: None,
+        },
+        &rid(),
+        0,
+    )
+    .unwrap();
+    assert_eq!(
+        (o.target_chain.len(), o.target_chain[0].id.as_slice()),
+        (1, TENANT.as_slice())
+    );
+    assert_eq!(o.path_params.len(), 1);
+    assert_eq!(
+        (
+            o.path_params[0].name.as_str(),
+            o.path_params[0].value.clone()
+        ),
+        ("user_id", user.to_text())
+    );
+    assert!(o.idempotency.is_some());
+    let foreign = format!(
+        "/v1/tenants/{}/users/{user}/limits",
+        TenantId::from_bytes([0x62; 16]).unwrap()
+    );
+    let bad_tenant = format!("/v1/tenants/tn_not-a-tenant/users/{user}/limits");
+    let bad_user = format!(
+        "/v1/tenants/{}/users/pr_not-a-user/limits",
+        TenantId::from_bytes(TENANT).unwrap()
+    );
+    for path in [&foreign, &bad_tenant, &bad_user] {
+        for method in ["GET", "PATCH"] {
+            let (r, h, s) = limits_run(method, path, Some("\"r1\""), Some(KEY), view(), false);
+            assert_eq!(
+                r.unwrap_err(),
+                Refused::Code(err::ERR_CONCEALED_NOT_FOUND),
+                "{method} {path}"
+            );
+            assert_eq!(*h.calls.lock().unwrap(), 0, "{path}: nothing dispatched");
+            assert!(s.forwards.lock().unwrap().is_empty());
+        }
+    }
+    let (status, agent) = crate::mgmt::local::problem_body(
+        err::ERR_CONCEALED_NOT_FOUND,
+        None,
+        None,
+        &rid().to_text(),
+        None,
+    )
+    .unwrap();
+    let cp019 = dispatch::problem_response(err::ERR_CONCEALED_NOT_FOUND, rid().as_bytes()).unwrap();
+    assert_eq!(
+        (status, agent),
+        (u16::try_from(cp019.status).unwrap(), cp019.body),
+        "the agent's concealed 404 is CP-019's, byte for byte"
+    );
+}
+
+/// S4.19 task 1 slice 4: the namespace list's path for `tenant`.
+fn namespaces_path(tenant: &str) -> String {
+    format!("/v1/tenants/{tenant}/namespaces")
+}
+
+/// S4.19 task 1 slice 4: the GET `path` as `session` sends it (no If-Match, no key, no body), CP-023 answering `answer`
+/// with no nested request.
+fn read_run(
+    session: &VerifiedClusterSession,
+    path: &str,
+    answer: DispatchResponse,
+) -> (Result<Routed, Refused>, Arc<Handler>) {
+    let (row, params) = nv_stx_mgmt_api::route::resolve("GET", path).unwrap();
+    let input = RouteInput {
+        row,
+        path,
+        params: &params,
+        if_match: Ok(None),
+        idempotency_key: Ok(None),
+        body: b"",
+        query: None,
+    };
+    let h = Arc::new(Handler {
+        nested: Vec::new(),
+        answer: Ok(answer),
+        relayed: Mutex::new(Vec::new()),
+        calls: Mutex::new(0),
+        roles: Mutex::new(Vec::new()),
+        method: dispatch::METHOD_METADATA_DISPATCH,
+    });
+    let s = Arc::new(Storage {
+        forwards: Mutex::new(Vec::new()),
+        answer: Ok(stored()),
+    });
+    let d = ClusterDispatch::new(
+        Arc::clone(&h) as Arc<dyn RouteHandler>,
+        Arc::clone(&s) as Arc<dyn StorageScc>,
+    );
+    (d.run(session, no_reresolve, &input, &rid()), h)
+}
+
+/// The HTTP response bytes, status line, headers and body, the session layer writes for a routed answer
+/// (`session::respond_once`: a handler's problem is written as it is with `application/problem+json`; a refusal is
+/// rendered by `local::problem_body` for the request's ID with the same content type).
+fn http_bytes(r: Result<Routed, Refused>) -> Vec<u8> {
+    use crate::mgmt::local::{problem_body, reason, response};
+    match r {
+        Ok(Routed::Problem(st, body)) => {
+            response(st, reason(st), "application/problem+json", &body)
+        }
+        Err(Refused::Code(code)) => {
+            let (st, b) = problem_body(code, None, None, &rid().to_text(), None).unwrap();
+            response(st, reason(st), "application/problem+json", &b)
+        }
+        other => panic!("not a problem: {other:?}"),
+    }
+}
+
+/// S4.19 task 1 slice 4, ALLOW (tenancy; SEAM-03 owner nv-stx5's (a)): the namespace list targets `[the caller's home
+/// tenant]`, the tenant from the session; the get targets `[the caller's home tenant, the path's namespace]`; neither
+/// carries a path parameter, an If-Match or an idempotency binding (read rows).
+#[test]
+fn s419_t1d_namespace_reads_target_the_callers_home_tenant() {
+    let own = TenantId::from_bytes(TENANT).unwrap().to_text();
+    let n = nv_stx_types::id::NamespaceId::from_bytes([0x81; 16]).unwrap();
+    let l = read_outer(&session(), &namespaces_path(&own)).unwrap();
+    let g = read_outer(&session(), &format!("/v1/namespaces/{}", n.to_text())).unwrap();
+    assert_eq!(l.operation, "tenants.namespaces.list");
+    assert_eq!(g.operation, "namespaces.get");
+    assert_eq!(l.target_chain.len(), 1);
+    assert_eq!(g.target_chain.len(), 2);
+    for r in [&l, &g] {
+        assert_eq!(r.target_chain[0].kind, ScopeKind::Tenant as i32);
+        assert_eq!(r.target_chain[0].id, TENANT.to_vec());
+        assert!(r.path_params.is_empty());
+        assert!(r.if_match.is_none() && r.idempotency.is_none() && r.body.is_empty());
+        assert_eq!(r.principal_state_generation, PSG);
+    }
+    assert_eq!(g.target_chain[1].kind, ScopeKind::Namespace as i32);
+    assert_eq!(g.target_chain[1].id, [0x81; 16].to_vec());
+}
+
+/// S4.19 task 1 slice 4, DENY (SEAM-14 owner nv-stx7's condition 1: byte-identical concealment). Every refused
+/// namespace read answers the very HTTP response, status line, headers and body, that a genuinely missing namespace
+/// gets: on the get, a malformed or non-canonical namespace ID (refused here) and every case storage refuses (another
+/// tenant's caller, a non-root, a stale session, an unknown namespace, another tenant's namespace: storage's one
+/// concealed problem, passed through); on the list, B on A's path, a tenant ID that names no tenant and a malformed one.
+/// The reason is only in tracing. A system principal reaching the tenant target directly is the system deny, never
+/// that 404.
+#[test]
+fn s419_t1d_every_refused_namespace_read_is_byte_identical_to_a_missing_namespace() {
+    let storage_missing =
+        dispatch::problem_response(err::ERR_CONCEALED_NOT_FOUND, &[0x41; 16]).unwrap();
+    let ns_text = nv_stx_types::id::NamespaceId::from_bytes([0x7E; 16])
+        .unwrap()
+        .to_text();
+    // the reference: the root asking for a namespace no catalog lists, as storage answers it through CP-023
+    let (missing, h) = read_run(
+        &session(),
+        &format!("/v1/namespaces/{ns_text}"),
+        storage_missing.clone(),
+    );
+    assert_eq!(
+        *h.calls.lock().unwrap(),
+        1,
+        "the missing namespace is storage's answer"
+    );
+    let want = http_bytes(missing);
+    assert!(
+        want.starts_with(b"HTTP/1.1 404 "),
+        "{}",
+        String::from_utf8_lossy(&want)
+    );
+    let mut cases: Vec<(String, Vec<u8>)> = Vec::new();
+    // the get: IDs refused here before anything is sent
+    for bad in [
+        "ns_zzzzzzzzzzzzzzzzzzzzzzzzzz".to_owned(),
+        "alice".to_owned(),
+        ns_text.to_uppercase(),
+        TenantId::from_bytes([0x7E; 16]).unwrap().to_text(),
+    ] {
+        let (r, h) = read_run(&session(), &format!("/v1/namespaces/{bad}"), stored());
+        assert_eq!(*h.calls.lock().unwrap(), 0, "{bad}: nothing sent");
+        cases.push((format!("get {bad}"), http_bytes(r)));
+    }
+    // the get: storage's refusals (foreign caller, non-root, stale, another tenant's namespace) are its one problem
+    let foreign = nv_stx_types::id::NamespaceId::from_bytes([0x82; 16])
+        .unwrap()
+        .to_text();
+    let (r, _) = read_run(
+        &session(),
+        &format!("/v1/namespaces/{foreign}"),
+        storage_missing,
+    );
+    cases.push(("get another tenant's namespace".into(), http_bytes(r)));
+    // the list: B on A's path, a tenant that does not exist, a malformed tenant ID
+    let a = TenantId::from_bytes([0x62; 16]).unwrap().to_text();
+    let nobody = TenantId::from_bytes([0x7F; 16]).unwrap().to_text();
+    for t in [a, nobody, "tn_zzzzzzzzzzzzzzzzzzzzzzzzzz".to_owned()] {
+        let (r, h) = read_run(&session(), &namespaces_path(&t), stored());
+        assert_eq!(*h.calls.lock().unwrap(), 0, "{t}: nothing sent");
+        cases.push((format!("list {t}"), http_bytes(r)));
+    }
+    for (what, got) in cases {
+        assert_eq!(got, want, "{what}: {}", String::from_utf8_lossy(&got));
+    }
+    let own = TenantId::from_bytes(TENANT).unwrap().to_text();
+    for path in [namespaces_path(&own), format!("/v1/namespaces/{ns_text}")] {
+        assert_eq!(
+            read_outer(&system_session(), &path).unwrap_err(),
+            Refused::Code(auz::AUZ_DENIED),
+            "{path}"
+        );
+    }
 }

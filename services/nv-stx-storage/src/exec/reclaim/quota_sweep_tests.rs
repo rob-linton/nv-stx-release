@@ -28,10 +28,7 @@ fn reservation(mem: &Mem, c: &RequestContext, bucket: BucketId, id: u8, amount: 
     put_row(
         mem,
         c,
-        &QuotaReservationKey {
-            bucket,
-            reservation,
-        },
+        &QuotaReservationKey::bucket(bucket, reservation),
         &QuotaReservation {
             reservation_id: reservation.as_bytes().to_vec(),
             kind: RESERVATION_KIND_PUT_OBJECT,
@@ -51,11 +48,7 @@ fn reservation(mem: &Mem, c: &RequestContext, bucket: BucketId, id: u8, amount: 
 }
 
 fn shard_key(bucket: BucketId) -> UsageCounterShardKey {
-    UsageCounterShardKey {
-        bucket,
-        dimension: 4,
-        shard: 0,
-    }
+    UsageCounterShardKey::bucket(bucket, 4, 0)
 }
 
 fn shard(mem: &Mem, c: &RequestContext, bucket: BucketId) -> (i64, u64) {
@@ -68,10 +61,7 @@ fn shard(mem: &Mem, c: &RequestContext, bucket: BucketId) -> (i64, u64) {
 }
 
 fn present(mem: &Mem, c: &RequestContext, bucket: BucketId, id: u8) -> bool {
-    let k = QuotaReservationKey {
-        bucket,
-        reservation: ReservationId::from_bytes([id; 16]).unwrap(),
-    };
+    let k = QuotaReservationKey::bucket(bucket, ReservationId::from_bytes([id; 16]).unwrap());
     mem.rows
         .lock()
         .unwrap()
@@ -118,4 +108,64 @@ fn the_pass_releases_an_expired_reservation_and_keeps_a_live_one() {
     assert_eq!(mem.markers.lock().unwrap().len(), 1);
     assert_eq!(block_on(r.sweep_quota(&mem, &c)), 0);
     assert_eq!(shard(&mem, &c, bucket), (0, 100));
+}
+
+/// S4.19 metering-on follow-up (C3), the pass's wiring: a noted namespace's two unfolded usage deltas (60 and 40 bytes,
+/// a metered unlimited bucket's growth) fold into its shard 0 under the maintenance scope (5 + 100 = 105 committed),
+/// both rows deleted, under one standalone marker (one bucket: one fold transaction). PRESERVE: a second pass folds
+/// nothing and changes nothing.
+#[test]
+fn the_pass_folds_a_namespaces_usage_deltas_into_shard_zero_once() {
+    use nv_stx_metadata::authority::UsageDeltaKey;
+    use nv_stx_metadata::records::usage_delta::UsageDelta;
+    use nv_stx_types::id::CommitId;
+    let c = ctx();
+    let bucket = c.bucket().unwrap().bucket;
+    let mem = Mem::default();
+    put_row(
+        &mem,
+        &c,
+        &shard_key(bucket),
+        &UsageCounterShard {
+            scope_kind: SCOPE_KIND_BUCKET,
+            scope_id: bucket.as_bytes().to_vec(),
+            dimension: 4,
+            shard: 0,
+            committed: 5,
+            ..UsageCounterShard::default()
+        },
+    );
+    let delta_key = |id: u8| UsageDeltaKey {
+        bucket,
+        dimension: 4,
+        commit: CommitId::from_bytes([id; 16]).unwrap(),
+    };
+    for (id, delta) in [(0x61u8, 60i64), (0x62, 40)] {
+        put_row(
+            &mem,
+            &c,
+            &delta_key(id),
+            &UsageDelta {
+                scope_kind: SCOPE_KIND_BUCKET,
+                scope_id: bucket.as_bytes().to_vec(),
+                dimension: 4,
+                commit_id: vec![id; 16],
+                delta,
+            },
+        );
+    }
+    let r = Reclaimer::new(Duration::from_secs(1), crate::stamp::tests::ANY);
+    assert_eq!(block_on(r.fold_usage(&mem, &c)), 2);
+    assert_eq!(shard(&mem, &c, bucket), (105, 0));
+    let gone = |id: u8| {
+        !mem.rows
+            .lock()
+            .unwrap()
+            .contains_key(&delta_key(id).encode(&scope(&c)).unwrap())
+    };
+    assert!(gone(0x61) && gone(0x62), "every folded row deleted");
+    assert_eq!(mem.markers.lock().unwrap().len(), 1);
+    assert_eq!(block_on(r.fold_usage(&mem, &c)), 0);
+    assert_eq!(shard(&mem, &c, bucket), (105, 0));
+    assert_eq!(mem.markers.lock().unwrap().len(), 1);
 }

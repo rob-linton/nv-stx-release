@@ -824,6 +824,18 @@ fn checksum_alg(code: u32, field: &'static str) -> Result<u32> {
     }
 }
 
+/// A target's `lock_token` (PutTarget field 8 since S4.6 slice 3; S5.12 step 2b: PartTarget 8, CompleteTarget 10,
+/// UploadTarget 7): exactly the SEAM-06 §3.8 [`LOCK_TOKEN_LEN`] bytes, or absent (empty). Every target holds it to the
+/// one rule, so a wrong length is the same refusal on each.
+fn lock_token(t: &[u8]) -> Result<()> {
+    if !t.is_empty() && t.len() != LOCK_TOKEN_LEN {
+        return Err(ExecError::Length {
+            field: "target.lock_token",
+        });
+    }
+    Ok(())
+}
+
 /// The field names a part-list check reports: a Complete target's list or a continuation chunk's (§3.3).
 struct PartFields {
     list: &'static str,
@@ -1149,8 +1161,8 @@ pub(crate) fn validate_header(
     }
 }
 
-/// [`validate_header`] for an infrastructure META read (S6.23 M5a `ReadClusterMembership`), bound to no namespace: the
-/// same checks, and the envelope must carry no scope.
+/// [`validate_header`] for an infrastructure META read (S6.23 M5a `ReadClusterMembership`; S4.21 5b-2
+/// `OwnMeterProducer`), bound to no namespace: the same checks, and the envelope must carry no scope.
 pub(crate) fn validate_header_unscoped(
     e: &proto::Envelope,
     negotiated: FeatureSet,
@@ -1590,11 +1602,7 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
             put_metadata(p)?;
             // S4.6 slice 3: a writer-lock token is exactly the SEAM-06 §3.8 210 bytes, or absent; its fingerprint and
             // contents are storage's to check (before anything opens it)
-            if !p.lock_token.is_empty() && p.lock_token.len() != LOCK_TOKEN_LEN {
-                return Err(ExecError::Length {
-                    field: "target.lock_token",
-                });
-            }
+            lock_token(&p.lock_token)?;
             // S4.7 folder ACL slice B (SEAM-08 PutTarget oneof fields 9/10): a pinned generation is exactly 16 non-zero
             // bytes, refused at decode as field 4 is; "no version" is only `true` (a `false` member names nothing)
             match &p.expected_head {
@@ -1630,6 +1638,8 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
             // as a PUT's: the lb-minted, token-bound generation the part's staged records carry
             id(&p.generation, "target.generation")?;
             checksum_alg(p.checksum_alg, "target.checksum_alg")?;
+            // S5.12 step 2b: field 8, PutTarget.lock_token's rule
+            lock_token(&p.lock_token)?;
             Ok(TargetKind::Part)
         }
         Some(px::target_identity::Kind::Complete(c)) => {
@@ -1650,6 +1660,8 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
                 }
                 None | Some(px::complete_target::ExpectedHead::ExpectedNone(true)) => {}
             }
+            // S5.12 step 2b: field 10, PutTarget.lock_token's rule
+            lock_token(&c.lock_token)?;
             Ok(TargetKind::Complete)
         }
         Some(px::target_identity::Kind::Upload(u)) => {
@@ -1668,6 +1680,13 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
             if u.op == px::UPLOAD_OP_ABORT && u.checksum_alg != px::CHECKSUM_ALG_NONE {
                 return Err(ExecError::Inconsistent {
                     rule: "target.checksum_alg only on CREATE",
+                });
+            }
+            // S5.12 step 2b: field 7, PutTarget.lock_token's rule, on a Create only (CP-021 refuses a token on an Abort)
+            lock_token(&u.lock_token)?;
+            if u.op == px::UPLOAD_OP_ABORT && !u.lock_token.is_empty() {
+                return Err(ExecError::Inconsistent {
+                    rule: "target.lock_token only on CREATE",
                 });
             }
             Ok(TargetKind::Upload)

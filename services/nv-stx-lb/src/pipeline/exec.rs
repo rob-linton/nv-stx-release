@@ -4438,6 +4438,8 @@ mod membership_pool_tests {
                 instance_generation: *generation,
                 protocol: 1,
                 windowless_acks: false,
+                pending_buckets: Vec::new(),
+                pending_all: false,
                 fenced_at_generation: if *state == MemberState::Fenced {
                     *generation
                 } else {

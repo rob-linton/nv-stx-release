@@ -107,7 +107,7 @@ fn seam_text() -> Vec<(&'static str, String, Option<bool>)> {
 /// Routes the console serves that SEAM-17 §3.18.5 does not list: the SSH/OS action records of SEAM-23 §3.20.4
 /// (`services/nv-stx-console/src/api/dev.rs` module doc). A disagreement between text and code, reported to the
 /// SEAM-17 owner; the document follows the code.
-const CODE_ONLY: [(&str, &str); 6] = [
+const CODE_ONLY: [(&str, &str); 10] = [
     ("POST", "/os-actions"),
     ("GET", "/os-actions"),
     // WP-D1-04 task 3: the readiness projection (SEAM-17 §3.18.5's session family names "readiness")
@@ -119,6 +119,14 @@ const CODE_ONLY: [(&str, &str); 6] = [
     // (§3.18.5 has no route for them yet)
     ("GET", "/cards/{node_id}/dumps"),
     ("POST", "/cards/{node_id}/dumps"),
+    // S2.11 slice 2b: one chunk of a capture's core file, relaying `dev.dumps.fetch`
+    ("GET", "/cards/{node_id}/dumps/{capture_id}/core"),
+    // S2.11 slice 3: a CPU profile of the same process, relaying `dev.profiles.start`
+    ("POST", "/cards/{node_id}/profiles"),
+    // Test-clock slice (c) of SEAM-06 (nv-stx3's ruling (i), 20 November 2026): the card's development test-clock
+    // script, relaying `dev.test_clock.get` and `dev.test_clock.set` (§3.18.5 has no route for them yet; a docs-PR line)
+    ("GET", "/cards/{node_id}/test-clock"),
+    ("PUT", "/cards/{node_id}/test-clock"),
 ];
 
 fn is_planned(op: &Value) -> bool {
@@ -224,10 +232,11 @@ fn planned_operations_carry_the_management_marker_and_no_body() {
             }
         }
     }
-    // 12: the whole D/debug-sessions family (5 operations) retired by q78 (SEAM-17 owner ruling, 10 November 2026),
+    // 11: the whole D/debug-sessions family (5 operations) retired by q78 (SEAM-17 owner ruling, 10 November 2026),
     // the four D/runs operations served since WP-D1-09, D/reset and D/reseed since WP-D1-04 task 5, the four
-    // D/faults operations since S2.13 WP-D1-13, and the three D/deployments operations since S2.6 (WP-D1-06 task 6)
-    assert_eq!(planned, 12);
+    // D/faults operations since S2.13 WP-D1-13, the three D/deployments operations since S2.6 (WP-D1-06 task 6), and
+    // D/bundles/{seq}/export since S2.13 EX-D1-15
+    assert_eq!(planned, 11);
     // the reader drops a planned feature's operations too, the same as the management document's
     let none = nv_stx_mgmt_api::discovery::served_document_of(
         DOC,
@@ -322,7 +331,7 @@ fn the_card_views_are_the_seam_text_s() {
         "development_epoch",
     ];
     let mut dump_all = dump_u64s.to_vec();
-    dump_all.extend(["capture_id", "installation_id", "instance"]);
+    dump_all.extend(["capture_id", "installation_id", "instance", "kind"]);
     assert_eq!(props("DumpView"), set(&dump_all));
     for f in dump_u64s {
         assert_eq!(s["DumpView"]["properties"][f]["type"], "string", "{f}");
@@ -357,12 +366,81 @@ fn the_card_views_are_the_seam_text_s() {
         id("DumpCapturedView", "capture_id"),
         "^cp_[0-9a-hjkmnp-tv-z]{26}$"
     );
+    assert_eq!(
+        s["DumpView"]["properties"]["kind"]["enum"],
+        serde_json::json!(["core", "profile"])
+    );
+    // S2.11 slice 3: `/profiles` POST takes `{installation_id, seconds, hz?}` (1..=5 and 1..=999) and answers
+    // `{capture_id, size, sha256, seconds, hz}`
+    let post = &paths[format!("{D}/cards/{{node_id}}/profiles").as_str()]["post"];
+    assert_eq!(
+        post["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/ProfileStartRequest"
+    );
+    assert_eq!(
+        post["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/ProfileStartedView"
+    );
+    assert_eq!(
+        props("ProfileStartRequest"),
+        set(&["installation_id", "seconds", "hz"])
+    );
+    let r = &s["ProfileStartRequest"]["properties"];
+    assert_eq!(
+        (
+            r["seconds"]["minimum"].clone(),
+            r["seconds"]["maximum"].clone()
+        ),
+        (1.into(), 5.into())
+    );
+    assert_eq!(
+        (r["hz"]["minimum"].clone(), r["hz"]["maximum"].clone()),
+        (1.into(), 999.into())
+    );
+    assert_eq!(
+        props("ProfileStartedView"),
+        set(&["capture_id", "size", "sha256", "seconds", "hz"])
+    );
+    assert_eq!(id("ProfileStartedView", "sha256"), "^[0-9a-f]{64}$");
     for n in [
+        "ProfileStartRequest",
+        "ProfileStartedView",
         "DumpsView",
         "DumpView",
         "DumpCaptureRequest",
         "DumpCapturedView",
     ] {
+        assert_eq!(s[n]["additionalProperties"], false, "{n}");
+    }
+    // Test-clock slice (c) of SEAM-06 (code only, see CODE_ONLY): `/test-clock` GET and PUT answer, and PUT
+    // takes, `{offset_ms, uncertainty_ms, steps: [{at_ms, jump_ms}]}`: the 64-bit members decimal strings (signed for
+    // the i64s), `uncertainty_ms` a JSON integer (u32)
+    assert_eq!(
+        schema_of("/cards/{node_id}/test-clock"),
+        "#/components/schemas/TestClockView"
+    );
+    let put = &paths[format!("{D}/cards/{{node_id}}/test-clock").as_str()]["put"];
+    for r in [
+        &put["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        &put["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+    ] {
+        assert_eq!(r, "#/components/schemas/TestClockView");
+    }
+    assert_eq!(
+        props("TestClockView"),
+        set(&["offset_ms", "uncertainty_ms", "steps"])
+    );
+    assert_eq!(props("TestClockStepView"), set(&["at_ms", "jump_ms"]));
+    let i64_form = "^(0|-?[1-9][0-9]{0,18})$";
+    assert_eq!(id("TestClockView", "offset_ms"), i64_form);
+    assert_eq!(id("TestClockStepView", "jump_ms"), i64_form);
+    assert_eq!(id("TestClockStepView", "at_ms"), "^(0|[1-9][0-9]{0,19})$");
+    let unc = &s["TestClockView"]["properties"]["uncertainty_ms"];
+    assert_eq!(
+        (unc["type"].clone(), unc["maximum"].clone()),
+        ("integer".into(), u32::MAX.into())
+    );
+    for n in ["TestClockView", "TestClockStepView"] {
         assert_eq!(s[n]["additionalProperties"], false, "{n}");
     }
 }

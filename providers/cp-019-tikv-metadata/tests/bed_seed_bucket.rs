@@ -466,6 +466,43 @@ fn preserve_a_seeded_namespace_gets_exactly_the_bucket_records() {
     assert_eq!(p, principal());
 }
 
+/// S6.21 T1 (the compressed-bucket bench): ALLOW `--compression lz4` writes the bucket's context with the built-in
+/// CP-010 selection, read back with nv-stx-metadata's decoder, encryption still explicit `none` (SEAM-05 INV-IO-09);
+/// `--compression none` is the default's explicit `none`. DENY: any other value is a usage error that never reaches the
+/// writer.
+#[test]
+fn s621_compression_lz4_seeds_a_compressed_bucket_and_a_bad_value_is_usage() {
+    use nv_stx_types::profile::{BUILTIN_CP010_CODEC, BUILTIN_CP010_PROVIDER, CodecSelection};
+    let i = inputs("lz4", "dev-t1", "127.0.0.1:1");
+    let rec = Recording::seeded();
+    for bad in ["zstd", "LZ4", ""] {
+        assert_eq!(
+            run_with(argv(&i, &[("--compression", bad)]), &rec).0,
+            seed::EXIT_USAGE,
+            "{bad:?}"
+        );
+    }
+    assert_eq!(rec.calls(), 0, "a bad --compression reached the writer");
+    let want = Selection::Selected(
+        CodecSelection::new(BUILTIN_CP010_PROVIDER, BUILTIN_CP010_CODEC).unwrap(),
+    );
+    for (value, expect) in [("lz4", want), ("none", Selection::None)] {
+        let rec = Recording::seeded();
+        let before = rec.snapshot();
+        let (code, out, err) = run_with(argv(&i, &[("--compression", value)]), &rec);
+        assert_eq!(code, seed::EXIT_WRITTEN, "{value}: {err}");
+        let bucket: BucketId = report(&out)["bucket"].as_str().unwrap().parse().unwrap();
+        let record_key = BucketRecordKey { bucket }.encode_in(&scope()).unwrap();
+        let after = rec.snapshot();
+        assert!(!before.contains_key(&record_key));
+        let record: BucketRecord = decode(&record_key, &after[&record_key]);
+        let ctx = record.bucket_context().unwrap();
+        assert_eq!(ctx.compression, expect, "{value}");
+        assert_eq!(ctx.encryption.mode, EncryptionSummary::None, "{value}");
+        assert_eq!(ctx.deduplication, Selection::None, "{value}");
+    }
+}
+
 /// A bucket of `scope` with fixed IDs, owned by `owner`, for a namespace of `S` = `s`.
 fn bucket_seed(scope: NamespaceScope, owner: PrincipalId, b: u8, s: u16) -> BucketSeed {
     BucketSeed {
@@ -477,6 +514,7 @@ fn bucket_seed(scope: NamespaceScope, owner: PrincipalId, b: u8, s: u16) -> Buck
         security_domain: SecurityDomainId::from_bytes([b ^ 0x20; 16]).unwrap(),
         created_at_ns: 1,
         policy_stripes: PolicyStripes::new(s).unwrap(),
+        compression: nv_stx_types::Selection::None,
     }
 }
 

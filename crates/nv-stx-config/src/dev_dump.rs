@@ -3,11 +3,11 @@
 //!
 //! - **Who dumps what.** `nv-stx-helper drain-queue` takes a `dev_dump` request ([`crate::helper::HelperAction::DevDump`])
 //!   in development mode only, resolves the provider unit's `MainPID` and writes a [`DevDumpRequest`] to
-//!   [`DEV_DUMP_REQUEST_DIR`]`/<capture>.json` (root 0600), then starts [`writer_unit`] (`nvstx-dev-dump@<capture>.service`,
+//!   [`DEV_DUMP_REQUEST_DIR`]`/<capture>.json` (root, the target account's group, 0640), then starts [`writer_unit`] (`nvstx-dev-dump@<capture>.service`,
 //!   in `nvstx-dev.slice`, the only holder of `CAP_SYS_PTRACE`). That unit runs `nv-stx-helper dev-dump <capture>`,
 //!   which reads only that file, re-checks the process's cgroup, and writes `<capture>.core` (a minimal ELF core from
 //!   `/proc/<pid>/{maps,mem}`; the process keeps running: no signal, no ptrace stop, no kernel or `core_pattern`
-//!   change) and `<capture>.label.json` ([`CaptureLabel`]) in [`DEV_DUMPS_DIR`]. The helper then reports
+//!   change) and `<capture>.label.json` ([`CaptureLabel`]) in [`DEV_DUMPS_DIR`]`/<capture>/`. The helper then reports
 //!   [`DumpReport`] as its result's detail.
 //! - **What is dumpable** ([`dumpable_unit`]): an allowlist of exactly one form, the service of a hosted provider
 //!   instance, `nv-stx-provider@<instance>.service` with `<instance>` in the closed hostable list AND marked
@@ -29,14 +29,14 @@ use serde_json::Value;
 
 use crate::helper::HostedInstance;
 
-/// The helper's dump request directory (root 0700), which only the writer unit reads (`ReadOnlyPaths=`).
+/// The helper's dump request directory (root 0711): the writer's account opens its own request file, never lists.
 pub const DEV_DUMP_REQUEST_DIR: &str = "/run/nv-stx/helper/dev-dump";
 
 /// The development directory (SEAM-19 §3.9: exists only in development mode).
 pub const DEV_DIR: &str = "/var/lib/nv-stx/dev";
 
-/// The dumps directory: root `nvstx-agent` 2750, so a file the writer creates there is in the agent's group (the agent
-/// reads the labels for `dev.dumps.list`; a core file is root 0600).
+/// The dumps directory: root `nvstx-agent` 0751. Each capture is a directory in it the helper seals root `nvstx-agent`
+/// 0750, its core and label root `nvstx-agent` 0440 (the agent reads them for `dev.dumps.list` and `dev.dumps.fetch`).
 pub const DEV_DUMPS_DIR: &str = "/var/lib/nv-stx/dev/dumps";
 
 /// The writer unit template's prefix: `nvstx-dev-dump@<capture>.service`.
@@ -44,6 +44,37 @@ pub const WRITER_UNIT_PREFIX: &str = "nvstx-dev-dump@";
 
 /// The hard cap on the bytes of memory a core carries; readable bytes past it are left out and counted.
 pub const MAX_CORE_BYTES: u64 = 512 << 20;
+
+/// The most bytes of a core's headers (ELF header, program headers, note), page-aligned: the writer's at most 65,001
+/// program headers take 3,641,344.
+pub const MAX_CORE_HEADER_BYTES: u64 = 4 << 20;
+
+/// The longest core file the writer can write; a longer one grew after it (a handle its account still held).
+pub const MAX_CORE_FILE_BYTES: u64 = MAX_CORE_BYTES + MAX_CORE_HEADER_BYTES;
+
+/// The most seconds one development profile samples (XO, 18 November 2026: synchronous, inside the 8.5 s answer).
+pub const MAX_PROFILE_SECONDS: u64 = 5;
+
+/// The highest sampling frequency of a development profile.
+pub const MAX_PROFILE_HZ: u64 = 999;
+
+/// The cap `perf record --max-size` puts on a profile file.
+pub const MAX_PROFILE_BYTES: u64 = 64 << 20;
+
+/// The largest profile file the writer can leave: perf may finish its last buffer and header past `--max-size`.
+pub const MAX_PROFILE_FILE_BYTES: u64 = MAX_PROFILE_BYTES + (4 << 20);
+
+/// The profile writer unit's name prefix: `nvstx-dev-profile@<capture>.service`.
+pub const PROFILE_UNIT_PREFIX: &str = "nvstx-dev-profile@";
+
+/// The SEAM-18 class of a development profile.
+pub const PROFILE_CLASS: &str = "dev-profile";
+
+/// The profile label's schema.
+pub const PROFILE_LABEL_SCHEMA: &str = "nv-stx.profile-label.v1";
+
+/// What a development profile holds: perf samples with frame-pointer call chains (no stack memory is copied).
+pub const PROFILE_CONTENTS: [&str; 2] = ["samples", "callchains"];
 
 /// The largest request file and label file.
 pub const MAX_FILE_BYTES: u64 = 64 << 10;
@@ -63,14 +94,18 @@ pub const CAPTURE_CLASS: &str = "dev-capture";
 /// The label's `contents`.
 pub const CONTENTS: [&str; 2] = ["memory", "stack"];
 
-/// The key-holding units: exactly those shipped with `LimitCORE=0` (`packaging/{console,kms,lb,storage}/systemd/`). A
-/// template (`…@.service`) stands for every instance of it.
-pub const KEY_HOLDING_UNITS: [&str; 6] = [
+/// The key-holding units: exactly those shipped with `LimitCORE=0`
+/// (`packaging/{console,kms,lb,meta,storage,verifier}/systemd/`; the TiKV and PD members hold the meta-plane keys and
+/// the customer metadata, OQ-D0-17 (B) slice 2). A template (`…@.service`) stands for every instance of it.
+pub const KEY_HOLDING_UNITS: [&str; 9] = [
     "nv-stx-console.service",
     "nv-stx-kms.service",
     "nv-stx-lb.service",
     "nvstx-lbworker@.service",
+    "nv-stx-pd.service",
     "nv-stx-storage.service",
+    "nv-stx-tikv.service",
+    "nv-stx-verifier.service",
     "nvstx-worker@.service",
 ];
 
@@ -223,6 +258,44 @@ pub struct DevDumpRequest {
     pub development_epoch: DevelopmentEpoch,
     /// The development session that asked.
     pub session: DevSessionId,
+    /// `Some` for a profile (S2.11 slice 3: `nvstx-dev-profile@<capture>` runs `perf record` with it), `None` for a dump.
+    pub profile: Option<ProfileSpec>,
+}
+
+/// What one development profile samples (S2.11 slice 3): seconds 1..=[`MAX_PROFILE_SECONDS`] at 1..=[`MAX_PROFILE_HZ`]
+/// samples per second, both checked wherever a spec is made or read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProfileSpec {
+    seconds: u64,
+    hz: u64,
+}
+
+impl ProfileSpec {
+    /// A spec, or `None` when either value is out of its range.
+    #[must_use]
+    pub fn new(seconds: u64, hz: u64) -> Option<Self> {
+        ((1..=MAX_PROFILE_SECONDS).contains(&seconds) && (1..=MAX_PROFILE_HZ).contains(&hz))
+            .then_some(Self { seconds, hz })
+    }
+
+    /// The seconds sampled.
+    #[must_use]
+    pub fn seconds(self) -> u64 {
+        self.seconds
+    }
+
+    /// The samples per second.
+    #[must_use]
+    pub fn hz(self) -> u64 {
+        self.hz
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawProfile {
+    seconds: u64,
+    hz: u64,
 }
 
 #[derive(Deserialize)]
@@ -237,6 +310,8 @@ struct RawRequest {
     release: Option<String>,
     development_epoch: u64,
     session: String,
+    #[serde(default)]
+    profile: Option<RawProfile>,
 }
 
 impl DevDumpRequest {
@@ -259,6 +334,7 @@ impl DevDumpRequest {
             "release": self.release.map(|r| r.to_string()),
             "development_epoch": self.development_epoch.get(),
             "session": self.session.to_string(),
+            "profile": self.profile.map(|p| serde_json::json!({"seconds": p.seconds, "hz": p.hz})),
         })
         .to_string()
         .into_bytes()
@@ -295,6 +371,13 @@ impl DevDumpRequest {
                 .transpose()?,
             development_epoch: epoch(raw.development_epoch)?,
             session: parsed(&raw.session, "session is not a development session ID")?,
+            profile: raw
+                .profile
+                .map(|p| {
+                    ProfileSpec::new(p.seconds, p.hz)
+                        .ok_or(FileInvalid("profile seconds or hz out of range"))
+                })
+                .transpose()?,
         })
     }
 }
@@ -309,6 +392,205 @@ pub struct ThreadRegs {
     pub sp: Option<u64>,
     /// The program counter.
     pub pc: Option<u64>,
+}
+
+/// The profile writer unit of a capture: `nvstx-dev-profile@<capture>.service`.
+#[must_use]
+pub fn profile_unit(capture: CaptureId) -> String {
+    format!("{PROFILE_UNIT_PREFIX}{capture}.service")
+}
+
+/// A profile's file name in its capture directory: `<capture>.perf.data`.
+#[must_use]
+pub fn profile_name(capture: CaptureId) -> String {
+    format!("{capture}.perf.data")
+}
+
+/// The SEAM-18 label of one development profile (`<capture>.label.json`, written by the helper itself, as root, after
+/// the profile writer exits: unlike a dump's, the account never writes it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProfileLabel {
+    /// The capture.
+    pub capture_id: CaptureId,
+    /// The development session that asked.
+    pub session: DevSessionId,
+    /// The development epoch the profile was taken in.
+    pub development_epoch: DevelopmentEpoch,
+    /// The provider instance; the unit is [`provider_service`] of it.
+    pub instance: HostedInstance,
+    /// The installation.
+    pub installation_id: InstallationId,
+    /// The admitted release, if known.
+    pub release: Option<ArtifactDigest>,
+    /// The process sampled.
+    pub pid: u32,
+    /// What was sampled, as the writer ran it.
+    pub spec: ProfileSpec,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawProfileLabel {
+    schema: String,
+    capture_id: String,
+    class: String,
+    session: String,
+    development_epoch: u64,
+    target: RawProfileTarget,
+    contents: Vec<String>,
+    may_contain_secrets: bool,
+    seconds: u64,
+    hz: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawProfileTarget {
+    unit: String,
+    instance: String,
+    installation_id: String,
+    release: Option<String>,
+    pid: u32,
+}
+
+impl ProfileLabel {
+    /// The label's JSON bytes (`class` [`PROFILE_CLASS`], `contents` [`PROFILE_CONTENTS`], `may_contain_secrets` always
+    /// true: call chains name the process's mappings and addresses; nv-stx3, 18 November 2026).
+    #[must_use]
+    pub fn to_json(&self) -> Vec<u8> {
+        serde_json::json!({
+            "schema": PROFILE_LABEL_SCHEMA,
+            "capture_id": self.capture_id.to_string(),
+            "class": PROFILE_CLASS,
+            "session": self.session.to_string(),
+            "development_epoch": self.development_epoch.get(),
+            "target": {
+                "unit": provider_service(self.instance),
+                "instance": self.instance.as_str(),
+                "installation_id": self.installation_id.to_string(),
+                "release": self.release.map(|r| r.to_string()),
+                "pid": self.pid,
+            },
+            "contents": PROFILE_CONTENTS,
+            "may_contain_secrets": true,
+            "seconds": self.spec.seconds,
+            "hz": self.spec.hz,
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    /// Reads a profile label file.
+    ///
+    /// # Errors
+    /// [`FileInvalid`] for anything but one well-formed profile label.
+    pub fn parse(bytes: &[u8]) -> Result<Self, FileInvalid> {
+        let raw: RawProfileLabel = serde_json::from_value(strict(bytes)?)
+            .map_err(|_| FileInvalid("not the profile label shape"))?;
+        if raw.schema != PROFILE_LABEL_SCHEMA {
+            return Err(FileInvalid("unknown schema"));
+        }
+        if raw.class != PROFILE_CLASS
+            || raw.contents != PROFILE_CONTENTS
+            || !raw.may_contain_secrets
+        {
+            return Err(FileInvalid(
+                "class, contents or may_contain_secrets is not the dev profile's",
+            ));
+        }
+        let instance = dumpable_unit(&raw.target.unit).map_err(FileInvalid)?;
+        if instance.as_str() != raw.target.instance {
+            return Err(FileInvalid("unit and instance disagree"));
+        }
+        Ok(Self {
+            capture_id: parsed(&raw.capture_id, "capture_id is not a capture ID")?,
+            session: parsed(&raw.session, "session is not a development session ID")?,
+            development_epoch: epoch(raw.development_epoch)?,
+            instance,
+            installation_id: parsed(
+                &raw.target.installation_id,
+                "installation_id is not an installation ID",
+            )?,
+            release: raw
+                .target
+                .release
+                .map(|r| parsed(&r, "release is not an artifact digest"))
+                .transpose()?,
+            pid: raw.target.pid,
+            spec: ProfileSpec::new(raw.seconds, raw.hz)
+                .ok_or(FileInvalid("seconds or hz out of range"))?,
+        })
+    }
+}
+
+/// What the helper reports for an executed `dev_profile`: the capture, the profile file's size and SHA-256 as the helper
+/// read the file back, and the spec the writer ran.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProfileReport {
+    /// The capture.
+    pub capture_id: CaptureId,
+    /// The profile file's size in bytes.
+    pub size: u64,
+    /// The profile file's SHA-256.
+    pub sha256: [u8; 32],
+    /// What was sampled.
+    pub spec: ProfileSpec,
+}
+
+impl ProfileReport {
+    /// The detail text: `dev_profile <cp_…> size=<n> sha256=<64 hex> seconds=<n> hz=<n>`.
+    #[must_use]
+    pub fn to_detail(&self) -> String {
+        let hex: String = self.sha256.iter().map(|b| format!("{b:02x}")).collect();
+        format!(
+            "dev_profile {} size={} sha256={hex} seconds={} hz={}",
+            self.capture_id, self.size, self.spec.seconds, self.spec.hz
+        )
+    }
+
+    /// Reads [`Self::to_detail`]'s form, and nothing else.
+    #[must_use]
+    pub fn from_detail(detail: &str) -> Option<Self> {
+        let mut w = detail.split(' ');
+        let (Some("dev_profile"), Some(cp), Some(size), Some(sha), Some(secs), Some(hz), None) = (
+            w.next(),
+            w.next(),
+            w.next(),
+            w.next(),
+            w.next(),
+            w.next(),
+            w.next(),
+        ) else {
+            return None;
+        };
+        let num = |s: &str, k: &str| -> Option<u64> {
+            let d = s.strip_prefix(k)?;
+            (!d.is_empty()
+                && (d == "0" || !d.starts_with('0'))
+                && d.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| d.parse().ok())
+            .flatten()
+        };
+        let hex = sha.strip_prefix("sha256=")?;
+        if hex.len() != 64
+            || !hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return None;
+        }
+        let mut sha256 = [0u8; 32];
+        for (o, &[h, l]) in sha256.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0) {
+            let n = |c: u8| (c as char).to_digit(16).and_then(|v| u8::try_from(v).ok());
+            *o = n(h)? << 4 | n(l)?;
+        }
+        Some(Self {
+            capture_id: cp.parse().ok()?,
+            size: num(size, "size=")?,
+            sha256,
+            spec: ProfileSpec::new(num(secs, "seconds=")?, num(hz, "hz=")?)?,
+        })
+    }
 }
 
 /// The SEAM-18 capture label of one dump (`<capture>.label.json`).
@@ -708,8 +990,23 @@ mod tests {
             release: None,
             development_epoch: DevelopmentEpoch::new(2).unwrap(),
             session: DevSessionId::from_bytes([0x42; 16]).unwrap(),
+            profile: None,
         };
         assert_eq!(DevDumpRequest::parse(&r.to_json()).unwrap(), r);
+        // a profile's request round trips; a spec out of range does not read
+        let pr = DevDumpRequest {
+            profile: ProfileSpec::new(5, 999),
+            ..r.clone()
+        };
+        assert_eq!(DevDumpRequest::parse(&pr.to_json()).unwrap(), pr);
+        for (sec, hz) in [(0, 99), (6, 99), (1, 0), (1, 1000)] {
+            let mut w: Value = serde_json::from_slice(&pr.to_json()).unwrap();
+            w["profile"] = serde_json::json!({"seconds": sec, "hz": hz});
+            assert!(
+                DevDumpRequest::parse(w.to_string().as_bytes()).is_err(),
+                "{sec} {hz}"
+            );
+        }
         let v: Value = serde_json::from_slice(&r.to_json()).unwrap();
         let bad = |f: &dyn Fn(&mut Value)| {
             let mut w = v.clone();

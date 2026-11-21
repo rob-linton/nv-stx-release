@@ -195,6 +195,7 @@ impl Provider {
         let cfg = ProviderConfig {
             release_digest: digest,
             host_uid,
+            frontend: None,
         };
         let stop = Arc::new(AtomicBool::new(false));
         let s = Arc::clone(&stop);
@@ -358,6 +359,7 @@ fn hosted_and_up_is_running_lost_is_unavailable_and_it_comes_back() {
             &ProviderConfig {
                 release_digest: exe_digest(),
                 host_uid: uid,
+                frontend: None,
             },
         );
         // the listener goes with the thread: the provider is down
@@ -540,6 +542,7 @@ fn cp023_killable(b: &Bed, digest: [u8; 32], host_uid: u32) -> Killable {
     let cfg = ProviderConfig {
         release_digest: digest,
         host_uid,
+        frontend: None,
     };
     Killable::start(b.0.join("run").join(SOCKET), move |c| {
         cp023::serve_one(c, &cfg);
@@ -2953,6 +2956,134 @@ fn a_cancel_revoke_stops_at_once_without_shutdown() {
     );
     assert_eq!(stops_in(&log), [9]);
     assert_eq!(set.pending_revoke("cp-023"), None);
+    set.stop_all();
+    stub.finish();
+}
+
+/// The 43r5 EX17-CANCEL sequence, at the production Stop interval (60 s; no ticker): CP-023 runs from installation A
+/// (seq 4); A's removal at seq 9 is drained (the stub closes at `SHUTDOWN`) and its Stop bound to seq 9 executes; then
+/// installation B (generation 2, seq 10) is installed and CP-023 runs again from it. The set, the journal's frames, the
+/// journal and CP-023's status.
+#[allow(clippy::type_complexity)] // the test's four handles
+fn drained_then_reinstalled(
+    b: &Bed,
+    log: &SeenLog,
+) -> (
+    ProviderSet,
+    Arc<Mutex<Frames>>,
+    Arc<Mutex<dyn Journal>>,
+    ProviderStatus,
+) {
+    use nv_stx_config::installation_record::InstallationState::Active;
+    let set = provider_set(b, own_uid(b), &[]).with_drain_grace(Duration::from_secs(4));
+    assert_eq!(
+        set.stop_interval, STOP_INTERVAL,
+        "harness: production timing"
+    );
+    set.set_stopper(seen_stopper(log));
+    let frames = Arc::new(Mutex::new(Frames(
+        vec![install_frame(4, "cp-023", Active, 1)],
+        false,
+    )));
+    let journal: Arc<Mutex<dyn Journal>> = frames.clone();
+    set.reconcile(&journal);
+    let [s23, _, _, _, _, _] = set.statuses();
+    assert!(
+        wait_for(&s23, ProviderState::Running, Duration::from_secs(5)),
+        "harness: A runs"
+    );
+    frames.lock().unwrap().0.push(record_frame(
+        9,
+        &removal_of(&install_record(0x17, 1, "cp-023", Active)),
+    ));
+    set.note_removal("cp-023", 9, Teardown::Drain, None);
+    set.reconcile(&journal);
+    seen_at(log, Seen::Stop(9), Duration::from_secs(5))
+        .unwrap_or_else(|| panic!("harness: A's drain Stop: {:?}", log.lock().unwrap()));
+    // the drain thread clears its in-flight flag just after the Stop returns
+    std::thread::sleep(Duration::from_millis(100));
+    frames
+        .lock()
+        .unwrap()
+        .0
+        .push(record_frame(10, &install_record(0x18, 2, "cp-023", Active)));
+    set.reconcile(&journal);
+    assert!(
+        wait_for(&s23, ProviderState::Running, Duration::from_secs(5)),
+        "harness: B runs: {:?}",
+        log.lock().unwrap()
+    );
+    (set, frames, journal, s23)
+}
+
+/// SEAM-16 INV-EXT-13, the 43r5 EX17-CANCEL defect. DENY: after [`drained_then_reinstalled`] (a Stop of A's removal
+/// queued seconds ago), B's removal at seq 11 with teardown `cancel` and its session up stops the provider at once:
+/// the Stop bound to seq 11 is queued by the reconcile that follows, well inside a second and without `SHUTDOWN` (on
+/// main it waited out the 60 s Stop interval of the earlier record's Stop, so the next install reused the process).
+/// PRESERVE: one Stop per record, never asked again for seq 11 by later reconciles.
+#[test]
+fn s16_cancel_removal_stops_the_provider_unit_at_once() {
+    use nv_stx_config::installation_record::InstallationState::Active;
+    use nv_stx_extension_api::provider_channel::frame::FrameType;
+    let b = bed("cancel-rm");
+    let log: SeenLog = Arc::default();
+    let stub = StubSession::start(&b, true, &log);
+    let (set, frames, journal, s23) = drained_then_reinstalled(&b, &log);
+    let shutdowns = |log: &SeenLog| {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|(s, _)| *s == Seen::Frame(FrameType::Shutdown as u8))
+            .count()
+    };
+    let shutdowns_before = shutdowns(&log);
+    frames.lock().unwrap().0.push(record_frame(
+        11,
+        &removal_of(&install_record(0x18, 2, "cp-023", Active)),
+    ));
+    set.note_removal("cp-023", 11, Teardown::Cancel, None);
+    let t0 = Instant::now();
+    set.reconcile(&journal);
+    let stop = seen_at(&log, Seen::Stop(11), Duration::from_secs(3)).unwrap_or_else(|| {
+        panic!(
+            "DENY: the cancel removal queued no Stop: {:?}",
+            log.lock().unwrap()
+        )
+    });
+    assert!(
+        stop.duration_since(t0) < Duration::from_secs(1),
+        "the cancel waited {:?}",
+        stop.duration_since(t0)
+    );
+    assert_eq!(s23.get(), ProviderState::NotInstalled);
+    std::thread::sleep(Duration::from_millis(200));
+    set.reconcile(&journal);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        shutdowns(&log),
+        shutdowns_before,
+        "a cancel sends no SHUTDOWN"
+    );
+    assert_eq!(stops_in(&log), [9, 11], "PRESERVE: one Stop per record");
+    assert_eq!(set.pending_removal("cp-023"), None);
+    set.stop_all();
+    stub.finish();
+}
+
+/// ALLOW, the same sequence: B's install (seq 10), right after A's drained removal, keeps its provider running; no
+/// reconcile queues a Stop for it (only A's seq 9 was ever stopped).
+#[test]
+fn s16_a_reinstall_after_a_drained_removal_keeps_its_provider_running() {
+    let b = bed("reinst-run");
+    let log: SeenLog = Arc::default();
+    let stub = StubSession::start(&b, true, &log);
+    let (set, _frames, journal, s23) = drained_then_reinstalled(&b, &log);
+    for _ in 0..5 {
+        set.reconcile(&journal);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(s23.get(), ProviderState::Running);
+    assert_eq!(stops_in(&log), [9], "no Stop for the running installation");
     set.stop_all();
     stub.finish();
 }

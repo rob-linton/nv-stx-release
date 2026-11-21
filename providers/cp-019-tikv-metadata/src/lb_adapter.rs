@@ -37,8 +37,8 @@ use nv_stx_auth::s3cred::{
 use nv_stx_errors::{Deadline, NvStxError, auz, err, md};
 use nv_stx_metadata::authority::{
     BucketNameKey, BucketPolicyDocumentKey, BucketRecordKey, FolderSecurityKey, MdError,
-    NamespaceKey, PolicyStripeKey, PrincipalMirrorKey, Record, S3CredentialByIdKey,
-    S3CredentialKey, STRIPES, StripeScope, Versioned,
+    NamespaceKey, PluginBindingKey, PolicyStripeKey, PrincipalMirrorKey, Record,
+    S3CredentialByIdKey, S3CredentialKey, STRIPES, StripeScope, Versioned,
 };
 use nv_stx_metadata::lb_adapter::wire;
 use nv_stx_metadata::lb_adapter::{
@@ -48,6 +48,7 @@ use nv_stx_metadata::records::credential::{
     CredentialKind as StoredKind, CredentialState as StoredState, S3CredentialBody,
 };
 use nv_stx_metadata::records::folder_security::FolderSecurity;
+use nv_stx_metadata::records::plugin_binding::BindingSetHead;
 use nv_stx_metadata::records::policy_state::{
     AssembledBucket, BucketNameEntry, BucketRecord, PolicyDocument, S3CredentialById, Versioning,
     assemble_bucket,
@@ -95,6 +96,7 @@ pub mod exec_reads;
 /// (S4.20 slice 1) C2 `AppendMeterCheckpoint`, the adapter's one write, and its meter ports.
 #[path = "lb_adapter_meter.rs"]
 pub mod meter;
+pub use crate::own_producer::{ProducerIssuer, ProducerRegistry, RecordProducers};
 /// (S3.5 key-on item 7) The publication commit's `Guard::PolicyGuards` check, over the same guard reads as the re-checks.
 #[path = "policy_guards.rs"]
 pub(crate) mod policy_guards;
@@ -478,6 +480,8 @@ pub struct LbAdapter<E, S, P, G, O, K, R, H> {
     /// (S4.20 slice 1) The meter ports `AppendMeterCheckpoint` is served with; `None`, the default and every product
     /// build, answers it `ERR_FEATURE_DISABLED`.
     meter: Option<MeterPorts>,
+    /// (OQ-D0-17 (B) slice 1) The broker's meta-health read; `None`, the default, answers it `ERR_FEATURE_DISABLED`.
+    meta_health: Option<std::sync::Arc<dyn crate::meta_health::MetaHealthSource>>,
 }
 
 /// The host's admitted, healthy instance of an authorization provider, if any (`resolve_evaluator`'s `admitted`).
@@ -726,6 +730,10 @@ pub mod method {
     pub const LIST_UPLOADS: u16 = 12;
     /// Pilot multipart listing: one upload's parts.
     pub const LIST_PARTS: u16 = 13;
+    /// (S4.21 5b-2) The calling lb's own SEAM-18 `LbRelay` producer, minted and recorded on its first ask (the next
+    /// free ID after main's 14, S6.23 M5a's bed-only `ReadClusterMembership`, which storage's bed relay serves and this
+    /// adapter does not; SEAM-08 owner nv-stx, 17 November 2026; SEAM-08 feature bit 14, like method 7).
+    pub const OWN_METER_PRODUCER: u16 = 15;
 }
 
 /// Why `serve_meta` gave no answer.
@@ -777,7 +785,19 @@ impl<E, S, P, G, O, K, R, H> LbAdapter<E, S, P, G, O, K, R, H> {
             authz_providers: None,
             search_scan_budget: nv_stx_metadata::list::SEARCH_SCAN_BUDGET,
             meter: None,
+            meta_health: None,
         }
+    }
+
+    /// The same adapter answering the broker's meta-health read through `source` (OQ-D0-17 (B) slice 1; storage passes
+    /// [`crate::authority::TikvAuthority::meta_health_reader`], CP-019's own PD link).
+    #[must_use]
+    pub fn with_meta_health(
+        mut self,
+        source: std::sync::Arc<dyn crate::meta_health::MetaHealthSource>,
+    ) -> Self {
+        self.meta_health = Some(source);
+        self
     }
 
     /// The same adapter with the host's admitted authorization providers, which the broker's search resolves a
@@ -1228,8 +1248,9 @@ where
     /// # Errors
     /// - [`ServeMetaError::MethodUnsupported`]: not a C2 method ID (ID 5, reserved, included).
     /// - [`ServeMetaError::Failed`] with `ERR_FEATURE_DISABLED`: a C2 method outside the single-node skeleton subset
-    ///   (OD-MD-29 (a): `PageWindow`, `SubscribeInvalidations`, `ReadTimeState`), and (S4.20) `AppendMeterCheckpoint`
-    ///   on an adapter without meter ports; refused before any read.
+    ///   (OD-MD-29 (a): `PageWindow`, `SubscribeInvalidations`, `ReadTimeState`), (S4.20) `AppendMeterCheckpoint`
+    ///   on an adapter without meter ports, and (S4.21 5b-2) `OwnMeterProducer` without meter ports or without their
+    ///   producer registry; refused before any read.
     /// - [`ServeMetaError::Failed`] with the operation's own documented codes otherwise (0.22: `ResolveRead` is served;
     ///   SEAM-21 slice 1: `LookupLimits` is served for a bucket scope).
     pub async fn serve_meta(
@@ -1281,6 +1302,12 @@ where
             // (S4.20 slice 1) served only with meter ports; ERR_FEATURE_DISABLED without them
             method::APPEND_METER_CHECKPOINT => self
                 .append_meter_checkpoint(peer, body)
+                .await
+                .map(Zeroizing::new)
+                .map_err(ServeMetaError::Failed),
+            // (S4.21 5b-2) served only with meter ports that carry the producer registry; ERR_FEATURE_DISABLED without
+            method::OWN_METER_PRODUCER => self
+                .own_meter_producer(peer, body)
                 .await
                 .map(Zeroizing::new)
                 .map_err(ServeMetaError::Failed),
@@ -1430,18 +1457,19 @@ where
                 let read = read_guard(&mut snap, &scope, &k, stand_ins, stripe0).await?;
                 guards.push((k, read));
             }
-            let (bucket, bucket_policy, bucket_owner, bucket_versioning, folders_ever) =
+            let (bucket, bucket_policy, bucket_owner, bucket_versioning, flags) =
                 match (&req.bucket, name_key) {
                     (Some(name), Some(key)) => {
                         match read_bucket(&mut snap, &scope, name, key).await? {
                             Some((a, p, v, f)) => {
                                 (Some(a.context), Some(p), Some(a.owner), Some(v), f)
                             }
-                            None => (None, None, None, None, false),
+                            None => (None, None, None, None, BucketFlags::default()),
                         }
                     }
-                    _ => (None, None, None, None, false),
+                    _ => (None, None, None, None, BucketFlags::default()),
                 };
+            let folders_ever = flags.folders_ever;
             // SEAM-03 INV-MD-34: (S4.7) the gate: folders and identity rows are read only for an answered bucket whose
             // record says it has had a folder, and only when the request names prefixes; otherwise the read set is
             // exactly the one before S4.7
@@ -1479,6 +1507,20 @@ where
             let role_bindings =
                 role_bindings::read_caller_bindings(&mut snap, &scope, credential, bucket_owner)
                     .await?;
+            // SEAM-03 INV-MD-38: (q143 PR 3, answer field 17) from the record `read_bucket` read in this snapshot, only
+            // for an answered bucket; written on the wire only when true
+            let bucket_requires_whole_sha256 = bucket.is_some() && flags.require_whole_sha256;
+            // SEAM-03 INV-MD-38: (S3.3 task 6, field 16) the answered bucket's binding-set head row in this snapshot,
+            // keyed by the bucket the read itself resolved (never a caller-named ID); no head row is 0 (R23)
+            let binding_set_generation = match &bucket {
+                Some(ctx) => read_record::<BindingSetHead, _>(
+                    &mut snap,
+                    PluginBindingKey::head(ctx.bucket).encode_in(&scope)?,
+                )
+                .await?
+                .map_or(0, |h| h.binding_set_generation),
+                None => 0,
+            };
             let answer = PolicyStateAnswer {
                 guards,
                 bucket,
@@ -1498,6 +1540,8 @@ where
                 caller_is_owner,
                 evaluated_selection,
                 evaluated_delete_marker,
+                bucket_requires_whole_sha256,
+                binding_set_generation,
             };
             // SEAM-03 INV-MD-34: the adapter checks its own answer; a refusal here is malformed stored state, for
             // example a guard record of a kind that exists by construction found absent
@@ -1876,6 +1920,8 @@ async fn bucket_second_keys<P: PolicySnapshot>(
         }
         .encode_in(scope),
         BucketPolicyDocumentKey { bucket }.encode_in(scope),
+        // S3.3 task 6: the bucket's binding-set head row (answer field 16), in the same round trip
+        PluginBindingKey::head(bucket).encode_in(scope),
     ]
     .into_iter()
     .filter_map(Result::ok)
@@ -2085,6 +2131,14 @@ fn guard_key_unknown() -> NvStxError {
     error(md::MD_GUARD_KEY_UNKNOWN)
 }
 
+/// The two BucketRecord flags `ReadPolicyState` answers, from the one record read (no extra read): S4.7's
+/// `folders_ever` (the folder gate) and q143 PR 3's `require_whole_sha256` (answer field 17).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BucketFlags {
+    pub(crate) folders_ever: bool,
+    pub(crate) require_whole_sha256: bool,
+}
+
 /// The named bucket's context and owner (0.18) with its policy state, or the concealed `None` when the name is not a
 /// bucket of the endpoint's namespace (SEAM-03 §3.16, owner ruling C5).
 async fn read_bucket<P: PolicySnapshot>(
@@ -2092,7 +2146,7 @@ async fn read_bucket<P: PolicySnapshot>(
     scope: &NamespaceScope,
     name: &[u8],
     name_key: Vec<u8>,
-) -> Result<Option<(AssembledBucket, BucketPolicyState, Versioning, bool)>, MdError> {
+) -> Result<Option<(AssembledBucket, BucketPolicyState, Versioning, BucketFlags)>, MdError> {
     // SEAM-03 INV-MD-05: a name of another namespace is simply not under this namespace's key; the same answer as none
     let Some(catalog) = read_record::<BucketNameEntry, _>(snap, name_key).await? else {
         return Ok(None);
@@ -2142,8 +2196,11 @@ async fn read_bucket<P: PolicySnapshot>(
             document,
         },
         versioning,
-        // S4.7: the folder gate, from this same record read (no extra read)
-        record.folders_ever,
+        // S4.7: the folder gate, and (q143 PR 3) the integrity flag, from this same record read (no extra read)
+        BucketFlags {
+            folders_ever: record.folders_ever,
+            require_whole_sha256: record.require_whole_sha256,
+        },
     )))
 }
 
@@ -2170,7 +2227,7 @@ async fn read_bucket_by_id<P: PolicySnapshot>(
     let found = read_bucket(snap, scope, &record.name, name_key).await?;
     Ok(found
         .filter(|(b, _, _, _)| b.context.bucket == id)
-        .map(|(b, p, _versioning, folders_ever)| (b, p, folders_ever)))
+        .map(|(b, p, _versioning, flags)| (b, p, flags.folders_ever)))
 }
 
 /// The encoded answer. A failure here is an answer the authority should never have produced (its restriction lists

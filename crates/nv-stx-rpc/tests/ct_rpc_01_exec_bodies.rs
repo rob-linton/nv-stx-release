@@ -211,7 +211,8 @@ fn ct_rpc_01_exec_bodies_golden_fixtures() {
                         | MetaRequest::ListUploads(b)
                         | MetaRequest::ListParts(b)
                         | MetaRequest::AppendMeterCheckpoint(b)
-                        | MetaRequest::ReadClusterMembership(b),
+                        | MetaRequest::ReadClusterMembership(b)
+                        | MetaRequest::OwnMeterProducer(b),
                     ) => same_as_seam_03(want, b),
                     Err(e) => e.name().to_owned(),
                 }
@@ -414,6 +415,8 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "PartTarget", "declared_len", 5),
     ("exec", "PartTarget", "generation", 6),
     ("exec", "PartTarget", "checksum_alg", 7),
+    // S5.12 step 2b: the holder's writer-lock token on the multipart steps (PutTarget.lock_token's rule)
+    ("exec", "PartTarget", "lock_token", 8),
     ("exec", "CompleteTarget", "bucket", 1),
     ("exec", "CompleteTarget", "key", 2),
     ("exec", "CompleteTarget", "upload_id", 3),
@@ -423,6 +426,7 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "CompleteTarget", "expected_generation", 7),
     ("exec", "CompleteTarget", "expected_none", 8),
     ("exec", "CompleteTarget", "if_none_match_any", 9),
+    ("exec", "CompleteTarget", "lock_token", 10),
     ("exec", "CompleteParts", "parts", 1),
     ("exec", "CompleteParts", "last", 2),
     ("exec", "CompletedPart", "part_number", 1),
@@ -435,6 +439,7 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "UploadTarget", "op", 4),
     ("exec", "UploadTarget", "generation", 5),
     ("exec", "UploadTarget", "checksum_alg", 6),
+    ("exec", "UploadTarget", "lock_token", 7),
     ("exec", "TargetIdentity", "bucket", 9),
     ("exec", "BucketTarget", "op", 1),
     ("exec", "BucketTarget", "name", 2),

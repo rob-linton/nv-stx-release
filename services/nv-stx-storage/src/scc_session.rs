@@ -108,16 +108,29 @@ pub(crate) trait SessionResolveDeps {
     /// (S4.21) Whether the verified catalog knows `scope`'s namespace as its tenant's (matched on the whole pair, as the
     /// namespace-profile grant's live view is): `false` for an unknown namespace or another tenant's.
     fn namespace_known(&self, scope: &nv_stx_types::NamespaceScope) -> bool;
-    /// (S5.8 slice 1, SEAM-14 part I) The cluster's system-home root principal as an authority record names it, which
-    /// holds an implicit `system.infrastructure-admin` (`rbac::Grounds::ImplicitSystemRoot`; nv-stx7's ruling). `None`:
-    /// no record names one. No record on main does yet (the bootstrap root of #2402 is the first tenant's root, homed in
-    /// that tenant), so the product answers `None` and nobody holds the implicit grant until a record names the root:
-    /// fail closed, never inferred from a name or a login.
+    /// (S5.8 slice 1, SEAM-14 part I) The cluster's system-home root principal as an authority record names it. (S4.2-D;
+    /// nv-stx7's SEAM-14 ruling of 18 November 2026, superseding OD-AUZ-30 part I) Its implicit set is closed: the
+    /// single-use first grant only (`rbac::SYSTEM_ROOT_IMPLICIT_ACTIONS`, `rbac::Grounds::ImplicitSystemRoot`), decided
+    /// inside the grant's write; everything else needs an explicit binding. `None`: no record names one. The record is
+    /// S4.2-D's SystemRoot `0x2D` (CP-019 `first_tenant::read_system_root`), which the product reads under the
+    /// bootstrap scope of this node's verified statement (`crate::first_tenant::SystemRootCache`): no statement, no
+    /// record, another statement's record or a failed read answers `None` and nobody holds the implicit grant (fail
+    /// closed, never inferred from a name or a login); only a positive answer is cached. This default answers `None`.
     fn system_root(&self) -> Option<nv_stx_types::id::PrincipalId> {
         None
     }
     /// Runs `f` to completion on the process's runtime.
     fn block_on<F: Future>(&self, f: F) -> F::Output;
+    /// (S4.14) The `KmsAdminAssertion` minter (storage's `svc` leaf and its KMS client); `None`: this process mints
+    /// nothing, and an evaluate asking for an assertion answers `UNAVAILABLE`.
+    fn kms_minter(&self) -> Option<&dyn kms_assertion::KmsMinter> {
+        None
+    }
+    /// (S4.14) Whether this node is in development mode, from its own state (never a request field): only then may a
+    /// test-clock reading stand in for qualified time when minting (R3).
+    fn development(&self) -> bool {
+        false
+    }
 }
 
 /// The live view one grant is minted under: this instance's admission as verified for this dispatch (`None`:
@@ -279,6 +292,8 @@ pub(crate) fn store_refusal(code: ErrorCode) -> ErrorCode {
 
 // S4.21: `internal.auz.evaluate`
 pub(crate) mod evaluate;
+// S4.14: the KmsAdminAssertion evaluate mints after an ALLOW that asked for one
+pub(crate) mod kms_assertion;
 // S5.8 slice 1, SEAM-14 part I: `internal.auz.evaluate` over the `[System]` target
 pub(crate) mod evaluate_system;
 

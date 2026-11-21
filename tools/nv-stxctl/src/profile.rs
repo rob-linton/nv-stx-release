@@ -383,6 +383,7 @@ pub(crate) fn profile_on_local(argv: &[&str]) -> bool {
         || crate::local::is_local(&rest)
         || crate::recovery::is_recovery(&rest)
         || crate::backup::is_backup_verify(&rest)
+        || crate::package::is_package_verify(&rest)
 }
 
 /// Parses an invocation outside the local verbs: the profile verbs, or a remote command with its profile applied.
@@ -517,8 +518,11 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
         (None, None) => Authority::Node,
     };
     // S7-R4, S7-R8: this build serves node and console authority, and at cluster authority only the S4.21 racks verbs,
-    // the S4.2 broker verbs (XO ruling A, 17 November 2026: search, index list, bucket versions), `api call` of a
-    // cluster row, and the login that gives their session and the logout that ends it; anything else at cluster
+    // the S4.2 broker verbs (XO ruling A, 17 November 2026: search, index list, bucket versions), the S4.19 inventory
+    // verbs (tenant, namespace, bucket and user show and list), the S2.19 slice 11 namespace writes (security-profile
+    // set, role-bindings grant|revoke), the S2.19 slice 13 system verbs (membership show|declare|drain|remove,
+    // role-bindings grant, ingress-groups show|frontend-config|apply), `api call` of a cluster row, and the login that
+    // gives their session and the logout that ends it; anything else at cluster
     // authority is refused here, before any connection
     if authority == Authority::Console {
         return console_invocation(&rest, &opts, profile, env);
@@ -532,6 +536,13 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
                 | ["search"]
                 | ["index", "list"]
                 | ["bucket", "versions"]
+                | ["namespace", "security-profile" | "role-bindings", ..]
+                | [
+                    "system",
+                    "membership" | "role-bindings" | "ingress-groups",
+                    ..
+                ]
+                | ["tenant" | "namespace" | "bucket" | "user", "show" | "list"]
                 | ["login" | "logout"]
                 | ["api", "call", ..]
         )
@@ -551,7 +562,19 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
             | remote::Command::NsMetrics { .. }
             | remote::Command::Search(_)
             | remote::Command::IndexList { .. }
-            | remote::Command::BucketVersions { .. },
+            | remote::Command::BucketVersions { .. }
+            | remote::Command::NsSecurityProfileSet { .. }
+            | remote::Command::NsRoleBindingGrant { .. }
+            | remote::Command::NsRoleBindingRevoke { .. }
+            | remote::Command::MembershipShow
+            | remote::Command::MembershipDeclare { .. }
+            | remote::Command::MembershipDrain { .. }
+            | remote::Command::MembershipRemove { .. }
+            | remote::Command::SystemRoleBindingGrant { .. }
+            | remote::Command::IngressGroupShow { .. }
+            | remote::Command::IngressGroupFrontendConfig { .. }
+            | remote::Command::IngressGroupApply { .. }
+            | remote::Command::Inventory(_),
             false,
         ) => Err(format!(
             "`{}` is a cluster-authority route (agent.mgmt.cluster): give --authority cluster with the cluster \
@@ -565,6 +588,18 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
             | remote::Command::Search(_)
             | remote::Command::IndexList { .. }
             | remote::Command::BucketVersions { .. }
+            | remote::Command::NsSecurityProfileSet { .. }
+            | remote::Command::NsRoleBindingGrant { .. }
+            | remote::Command::NsRoleBindingRevoke { .. }
+            | remote::Command::MembershipShow
+            | remote::Command::MembershipDeclare { .. }
+            | remote::Command::MembershipDrain { .. }
+            | remote::Command::MembershipRemove { .. }
+            | remote::Command::SystemRoleBindingGrant { .. }
+            | remote::Command::IngressGroupShow { .. }
+            | remote::Command::IngressGroupFrontendConfig { .. }
+            | remote::Command::IngressGroupApply { .. }
+            | remote::Command::Inventory(_)
             | remote::Command::Login { .. }
             | remote::Command::Logout,
             true,
@@ -577,8 +612,11 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
 /// The refusal of a verb this build does not serve at cluster authority.
 const CLUSTER_UNSUPPORTED: &str = "authority cluster is not supported by this nv-stxctl build for this command: at \
                                    cluster authority it serves `login --username`, `logout`, `racks snapshot`, \
-                                   `racks watch`, `metrics`, `search`, `index list`, `bucket versions` and `api call` of a \
-                                   cluster-authority route only";
+                                   `racks watch`, `metrics`, `search`, `index list`, `bucket versions`, the `tenant`, \
+                                   `namespace`, `bucket` and `user` show and list verbs, `namespace security-profile \
+                                   set`, `namespace role-bindings grant|revoke`, `system membership \
+                                   show|declare|drain|remove`, `system role-bindings grant`, `system ingress-groups \
+                                   show|frontend-config|apply` and `api call` of a cluster-authority route only";
 
 /// The node and cluster transports' fallback from the selected profile (S7-R2, S7-R3).
 fn remote_fallback(

@@ -1,12 +1,18 @@
-//! WP-D2-05 slice 1: the bed's derived-output `PublicationSink` (SEAM-16 §3.15, INV-EXT-26; SEAM-05
-//! `PublishDerivedOutput`), and WP-D2-04 task 4's job fence in the publication transaction (INV-EXT-33).
+//! WP-D2-05 slice 1: the derived-output `PublicationSink` (SEAM-16 §3.15, INV-EXT-26; SEAM-05
+//! `PublishDerivedOutput`), and WP-D2-04 task 4's job fence in the publication transaction (INV-EXT-33). S3.5 part (c):
+//! compiled in every `data-path` build (the product's `default` and `generic` too); only the bed's configuration of it
+//! (`[dev_gate]`, `[dev_worker]`) stays in bed builds. A shipped build still constructs no sink: no product worker port
+//! delivers a job yet (S4.23 task 5).
 //!
 //! An `object.committed` job whose provider answered one inline output publishes it here, as a new object in the source
 //! object's bucket under `.nvstx-derived/`, through the ordinary SEAM-05 publication: the same final gates as a PUT. A
 //! derived write skips nv-stx-lb, so storage holds the gates itself (XO ruling, 9 November 2026):
-//! - **Authority (WP-D2-05 slice D).** The job's authority is the DestinationGrant `0x44` record (SEAM-14 §3.16) that
-//!   `[dev_gate] output_grant` names (a pointer only; the product's pointer is the PluginBinding's, not built yet). No
-//!   grant named refuses before any work. Otherwise every publication attempt reads the grant row with
+//! - **Authority (WP-D2-05 slice D; S3.5 part (c)).** The job's authority is the DestinationGrant `0x44` record
+//!   (SEAM-14 §3.16) a pointer names ([`DerivedOutputProposal::grant`]): for a job under a PluginBinding, that
+//!   binding's field 17 `output.destination_grant` as the feed read it with the event; for a job under no binding
+//!   record, the sink's own pointer (`[dev_gate]`/`[dev_worker] output_grant`, bed builds only; a product sink names
+//!   none). No grant named (a binding without an output included) refuses before any work. Otherwise every publication
+//!   attempt reads the grant row with
 //!   `get_for_update` in its own transaction, under the output's namespace scope, beside the locked job row, and
 //!   [`StorageJob`] admits it only if it exists and `covers` the output's bucket and release now: absent (or another
 //!   tenant's, which the scoped read conceals), revoked, expired, another bucket or release, or no
@@ -71,7 +77,8 @@ use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::{JobFolders, JobProduct
 use nv_stx_cp_019_tikv_metadata::lb_adapter::{AuthzProviders, GuardStandIns, PolicyStateStore};
 use nv_stx_errors::{Deadline, ErrorCode, NvStxError, err, ext};
 use nv_stx_extension_api::publication::{
-    DerivedOutputProposal, PublicationSink, PublishFailure, PublishFuture, PublishedVersion,
+    DerivedOutputProposal, OutputGrant, PublicationSink, PublishFailure, PublishFuture,
+    PublishedVersion,
 };
 use nv_stx_kernel::authority::{
     ExtensionJobPrincipal, JobAuthorityRead, LocalService, OwnedBucket, mint_job_context,
@@ -111,7 +118,6 @@ use super::route_put::{MdPublisher, committed_at_ns, ingest_derived, ordered_at_
 use super::serve::DataPath;
 use crate::meta_serve::SharedAuthority;
 use nv_stx_auth::decision::{AuthzRequest, AuthzTarget, choose_evaluator, resolve_evaluator};
-use nv_stx_cp_019_tikv_metadata::bed_source::SharedBedSource;
 use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::{OwnerReadFacts, OwnerSource};
 use nv_stx_types::Cbe as _;
 use nv_stx_types::{PolicyGuardKey, PolicyGuardSet};
@@ -165,11 +171,12 @@ pub(crate) struct StorageJob {
     job: JobId,
     fence: u64,
     bucket: BucketId,
-    /// The DestinationGrant `0x44` row that authorises the output (`[dev_gate] output_grant`).
+    /// The DestinationGrant `0x44` row that authorises the output (the pointer [`precheck`] chose: the job's binding's
+    /// `output.destination_grant`, or with no binding record the bed's `[dev_gate]`/`[dev_worker] output_grant`).
     grant: DestinationGrantId,
     /// The release the output comes from, which the grant must name.
     release_digest: [u8; 32],
-    /// The grant check's clock, Unix ms (the grant writer's own clock: the bed's).
+    /// The grant check's clock, Unix ms (the grant writer's own clock: [`grant_clock`]).
     now_ms: fn() -> u64,
     seen: Mutex<Option<JobSeen>>,
     /// (S3.5 slice 3b-ii) The output's lineage record, built by [`lineage_of`] only while `[dev_gate] lineage` is on;
@@ -187,7 +194,7 @@ impl StorageJob {
         self
     }
 
-    fn new(
+    pub(super) fn new(
         job: JobId,
         fence: u64,
         bucket: BucketId,
@@ -295,6 +302,13 @@ pub(crate) struct LineageBinding {
 impl LineageBinding {
     /// The bed's: the dev gate's binding for the release `package` under `generation`, the very identity its receipts
     /// name (`receipts::dev_gate_binding`), owned by `owner` (`[dev_gate] owner_principal`).
+    #[cfg_attr(
+        not(feature = "dev-gate"),
+        allow(
+            dead_code,
+            reason = "the bed's `[dev_gate] lineage` key builds it; no product key does"
+        )
+    )]
     pub(crate) fn dev_gate(package: [u8; 32], generation: u64, owner: PrincipalId) -> Self {
         let (binding, config_digest) = super::receipts::dev_gate_binding(&package, generation);
         Self {
@@ -954,14 +968,36 @@ fn refused(code: ErrorCode) -> PublishFailure {
 }
 
 /// The grant check's clock: the bed's system clock in Unix ms (the grant writer's own clock).
+#[cfg(feature = "bed-file-identity")]
 pub(crate) fn bed_now_ms() -> u64 {
     crate::acceptor::bed_system_clock().0
 }
 
-/// The bed's derived-output sink: the handles a PUT's publication uses, held for the feed's thread.
-pub(crate) struct DerivedSink {
+/// (S3.5 part (c)) A product grant check's clock: the synchronised kernel clock in Unix ms, the clock a product host's
+/// `CreateDestinationGrant` stamps with (`StampClock::PRODUCT`, the read `serve` hands `ExecHost::product`). Not
+/// synchronised: `u64::MAX`, so a grant with an expiry is refused (fail closed, never the system clock); an unsynchronised
+/// clock already refuses the publication retryably before its transaction (no commit stamp).
+pub(crate) fn synced_now_ms() -> u64 {
+    crate::stamp::StampClock::PRODUCT
+        .unix_ms()
+        .unwrap_or(u64::MAX)
+}
+
+/// The grant check's clock of a host stamping with `stamp`: the bed's system clock on a bed, the synchronised kernel
+/// clock otherwise ([`synced_now_ms`]).
+pub(crate) fn grant_clock(stamp: crate::stamp::StampClock) -> fn() -> u64 {
+    match stamp {
+        #[cfg(feature = "bed-file-identity")]
+        crate::stamp::StampClock::Bed => bed_now_ms,
+        crate::stamp::StampClock::Synced { .. } => synced_now_ms,
+    }
+}
+
+/// The derived-output sink: the handles a PUT's publication uses, held for the feed's thread, over the exec reads'
+/// stand-ins `G` (the bed's source or a product start's catalog).
+pub(crate) struct DerivedSink<G> {
     pub(crate) meta: SharedAuthority,
-    pub(crate) reads: Arc<ExecReads<SharedAuthority, SharedBedSource>>,
+    pub(crate) reads: Arc<ExecReads<SharedAuthority, G>>,
     pub(crate) data: Arc<OnceLock<DataPath>>,
     pub(crate) service: LocalService,
     pub(crate) keys: KeyProviderHandle,
@@ -969,8 +1005,10 @@ pub(crate) struct DerivedSink {
     pub(crate) sealer: Arc<AuditSealer>,
     pub(crate) index: Option<Arc<IndexFeed>>,
     pub(crate) reclaim: Arc<Reclaimer>,
-    /// `[dev_gate] output_grant`: the DestinationGrant every output is published under (`None`: every output is
-    /// refused). A pointer only: the authority is the record, read in each publication attempt.
+    /// The host's own pointer, for a job under no binding record (`[dev_gate]`/`[dev_worker] output_grant`, bed builds
+    /// only; `None`, a product sink's: such an output is refused). A bound job's pointer is its binding's
+    /// ([`DerivedOutputProposal::grant`]), never this. A pointer only: the authority is the record, read in each
+    /// publication attempt.
     pub(crate) grant: Option<DestinationGrantId>,
     /// The grant check's clock, Unix ms.
     pub(crate) now_ms: fn() -> u64,
@@ -1003,7 +1041,7 @@ pub(crate) type BetweenHook = Arc<
     dyn Fn() -> core::pin::Pin<Box<dyn core::future::Future<Output = ()> + Send>> + Send + Sync,
 >;
 
-impl core::fmt::Debug for DerivedSink {
+impl<G> core::fmt::Debug for DerivedSink<G> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("DerivedSink").finish_non_exhaustive()
     }
@@ -1025,14 +1063,67 @@ pub(super) fn ordered_commit_time<E>(ts: Result<Option<u64>, E>) -> Result<i64, 
     }
 }
 
+/// (S4.23 t5 slice 2) The extension a derived output is published as, which keys its job principal and names the
+/// release its grant must cover: for a job under a PluginBinding, that binding and its pinned release, as the host's feed
+/// read them from the job's own record (`OutputGrant::Binding`), with uid 0; for a job under none, the sink's own `host`.
+// Interim job principal (SEAM-14 ruling of 9 Nov; uid 0 for bound jobs, 19 Nov): the slot uid a unit worker runs as is a
+// launch detail (its delivery is still checked per launch against that slot, INV-ID-58); (tenant, namespace, release,
+// binding) is the identity. A bound principal (binding ≠ 0, uid 0) never equals a bed one (binding 0, uid ≠ 0): the
+// bound path refuses an all-zero binding and the host path a uid 0 (nv-stx7's condition 1).
+pub(super) fn job_extension(
+    host: &ExtensionRef,
+    p: &DerivedOutputProposal,
+) -> Result<ExtensionRef, PublishFailure> {
+    match p.grant {
+        OutputGrant::Binding {
+            binding,
+            release_digest,
+            ..
+        } => {
+            if binding == [0u8; 16] {
+                tracing::warn!(
+                    "exec: a derived output of a job under an all-zero binding ID is refused (EXT_CAPABILITY_DENIED)"
+                );
+                return Err(refused(ext::EXT_CAPABILITY_DENIED));
+            }
+            Ok(ExtensionRef {
+                release_digest,
+                provider_uid: 0,
+                binding,
+            })
+        }
+        OutputGrant::Host => {
+            if host.provider_uid == 0 {
+                tracing::warn!(
+                    "exec: a derived output of a job under no binding from a uid 0 extension is refused (EXT_CAPABILITY_DENIED)"
+                );
+                return Err(refused(ext::EXT_CAPABILITY_DENIED));
+            }
+            Ok(*host)
+        }
+    }
+}
+
 /// The checks a derived output passes before any read or write: a grant is named (its record is checked in the
 /// publication's own transaction, [`StorageJob`]), the bounds the provider side checked, and slice 1's inline bound.
-fn precheck(
-    grant: Option<DestinationGrantId>,
+/// (S3.5 part (c)) The pointer is the job's binding's `output.destination_grant` when the job runs under a binding, and
+/// `host` (the sink's own) only when it runs under none.
+pub(super) fn precheck(
+    host: Option<DestinationGrantId>,
     limits: &EngineLimits,
     p: &DerivedOutputProposal,
 ) -> Result<DestinationGrantId, PublishFailure> {
+    let grant = match p.grant {
+        // SEAM-16 INV-EXT-14: a bound job publishes only under its binding's own grant; a binding that names no output
+        // publishes nothing, and the host's pointer never stands in for it
+        OutputGrant::Binding { grant, .. } => grant,
+        OutputGrant::Host => host,
+    };
     let Some(grant) = grant else {
+        tracing::warn!(
+            bound = matches!(p.grant, OutputGrant::Binding { .. }),
+            "exec: a derived output is refused: no destination grant is named (EXT_CAPABILITY_DENIED)"
+        );
         return Err(refused(ext::EXT_CAPABILITY_DENIED));
     };
     if p.output.check(&p.source_key).is_err() {
@@ -1150,7 +1241,7 @@ fn failure_of(e: &NvStxError, seen: Option<JobSeen>) -> Result<Option<[u8; 16]>,
     }
 }
 
-impl DerivedSink {
+impl<G: GuardStandIns + Send + Sync + 'static> DerivedSink<G> {
     /// (S3.5 slice 4) CP-019's one-snapshot read of `sources` in `scope` for `owner`. A source that names no object key
     /// or version, or stored state that fails its checks, refuses `EXT_LINEAGE_DENIED`; an outage is retried. Nothing
     /// is written either way.
@@ -1195,6 +1286,8 @@ impl DerivedSink {
     ) -> Result<PublishedVersion, PublishFailure> {
         let scope = *source.scope();
         let grant = precheck(self.grant, &self.limits, p)?;
+        // S4.23 t5 slice 2: the job's own extension (its binding's, or the sink's for a job under none)
+        let ext = job_extension(&self.ext, p)?;
         // (S4.7, SEAM-14 §3.16) the invoking principal's product decision and, in a bucket with folders, its
         // FILE_ADD_FILE decision, in the same snapshot
         let (fresh, folder_gate) =
@@ -1202,14 +1295,7 @@ impl DerivedSink {
         let mut entropy = OsEntropy::new();
         let mint = |e: DomainError| PublishFailure::Retry(NvStxError::from(e).code());
         let request_id = ids::mint::<Storage, RequestKind>(&mut entropy).map_err(mint)?;
-        let ctx = admit_job(
-            &self.service,
-            source,
-            &self.ext,
-            &self.keys,
-            fresh,
-            request_id,
-        )?;
+        let ctx = admit_job(&self.service, source, &ext, &self.keys, fresh, request_id)?;
         // SEAM-21 INV-ADM-02: the output takes a PUT's bucket-limits decision before anything is written; E8 counts
         // it against the destination bucket and refuses it over the limit (`ADM_QUOTA_EXCEEDED`, dead-lettered), and a
         // limits read that fails fails closed (XO ruling, 11 November 2026)
@@ -1240,7 +1326,7 @@ impl DerivedSink {
                 facts,
                 admitted: self.authz.as_ref(),
             }),
-            self.ext.release_digest,
+            ext.release_digest,
             &mut entropy,
         )?;
         // S3.5 key-on item 7 (XO ruling of 14 November 2026): with a lineage record (the key on), the guard set the owner
@@ -1307,7 +1393,7 @@ impl DerivedSink {
             p.job.fence,
             p.bucket,
             grant,
-            self.ext.release_digest,
+            ext.release_digest,
             self.now_ms,
             lineage,
         )
@@ -1373,6 +1459,7 @@ impl DerivedSink {
             // and, in a bucket without folders, that it still has none (its own BucketRecord and stripe 0, one batch)
             gate: Some(&folder_gate),
             job: Some(&job),
+            backup: None,
             // S4.6 (merge of main): no version-lifecycle provider, so a derived output publishes only into an
             // Unversioned bucket and a versioned one fails closed (501), never as an unasked-for version
             versioning: None,
@@ -1385,6 +1472,7 @@ impl DerivedSink {
             // only, as `metering_at_start` says), so it writes no metering.evidence event, as before the switch
             metering_event_id: None,
             release: None,
+            held_marker: false,
         };
         let publisher = MdPublisher(
             self.meta.authority(),
@@ -1423,7 +1511,7 @@ impl DerivedSink {
     }
 }
 
-impl PublicationSink for DerivedSink {
+impl<G: GuardStandIns + Send + Sync + 'static> PublicationSink for DerivedSink<G> {
     fn publish_derived<'a>(
         &'a self,
         ctx: &'a RequestContext,
