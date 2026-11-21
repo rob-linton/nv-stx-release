@@ -210,6 +210,66 @@ where
     G: GuardStandIns,
     F: FnOnce(&Destination) -> Option<(BucketName, ObjectKey)>,
 {
+    let source = ImportSourceAsk {
+        scope: ask.scope,
+        principal: ask.principal,
+        principal_state_generation: ask.principal_state_generation,
+        dest_id: ask.dest_id,
+    };
+    read_source(store, stand_ins, providers, &source, Some(ask), target).await
+}
+
+/// What one import's package read names (S4.18 T5-2): the pinned destination namespace, the verified requester and
+/// the session's state generation, and the Destination `0x0E` row of THIS namespace the package is read through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImportSourceAsk {
+    /// The import dispatch's pinned `[tenant, namespace]`.
+    pub scope: NamespaceScope,
+    /// The dispatch's verified principal (SEAM-17 field 4).
+    pub principal: PrincipalId,
+    /// The Principal `0x04` state generation its session was verified at (SEAM-17 field 14; never 0).
+    pub principal_state_generation: u64,
+    /// The Destination `0x0E` row's ID.
+    pub dest_id: [u8; 16],
+}
+
+/// Reads [`BackupReadView`] for one import's package read (S4.18 T5-2; nv-stx5's SEAM-24 ruling (ii), nv-stx7's SEAM-14
+/// OK): [`read_backup_target`]'s steps 1, 2, 4, 5 and 6 in one snapshot, without step 3 (an import names no
+/// repository). The Destination is still this namespace's cp-005 E-11 row, the caller still the tenant's Active root,
+/// the bucket Active and the decision the owner's `s3:GetObject` of the exact key over the R4 guards. `target` turns the
+/// Destination row into its bucket name and the package key (`None`: concealed). `Ok(None)` is the one concealed answer.
+///
+/// # Errors
+/// As [`read_backup_target`].
+pub async fn read_import_source<S, G, F>(
+    store: &S,
+    stand_ins: &G,
+    providers: Option<&AuthzProviders>,
+    ask: &ImportSourceAsk,
+    target: F,
+) -> Result<Option<BackupReadView>, MdError>
+where
+    S: PolicyStateStore,
+    G: GuardStandIns,
+    F: FnOnce(&Destination) -> Option<(BucketName, ObjectKey)>,
+{
+    read_source(store, stand_ins, providers, ask, None, target).await
+}
+
+/// The module docs' steps over `ask`; step 3 (the policy naming the repository) only for `repository`'s ask.
+async fn read_source<S, G, F>(
+    store: &S,
+    stand_ins: &G,
+    providers: Option<&AuthzProviders>,
+    ask: &ImportSourceAsk,
+    repository: Option<&BackupReadAsk>,
+    target: F,
+) -> Result<Option<BackupReadView>, MdError>
+where
+    S: PolicyStateStore,
+    G: GuardStandIns,
+    F: FnOnce(&Destination) -> Option<(BucketName, ObjectKey)>,
+{
     let scope = &ask.scope;
     // SEAM-03 OD-MD-36: without the namespace's stand-in nothing is read; never a default view (D2)
     let Some(stand_in) = stand_ins.namespace_authority(scope) else {
@@ -233,7 +293,9 @@ where
     {
         return Ok(None);
     }
-    if !policy_names(&mut snap, ask).await? {
+    if let Some(r) = repository
+        && !policy_names(&mut snap, r).await?
+    {
         return Ok(None);
     }
     if !is_owner(

@@ -301,6 +301,83 @@ fn s418_t21d3b_the_root_reads_its_own_checkpoint_and_nothing_else() {
     );
 }
 
+fn source_ask(who: u8) -> ImportSourceAsk {
+    ImportSourceAsk {
+        scope: ns_a(),
+        principal: principal(who),
+        principal_state_generation: PSG,
+        dest_id: DEST,
+    }
+}
+
+fn read_source_of(
+    m: &MemPolicyStore,
+    a: &ImportSourceAsk,
+    called: &core::cell::Cell<bool>,
+) -> Result<Option<BackupReadView>, MdError> {
+    let fx = fixture(None, true);
+    run(read_import_source(m, &&fx, None, a, |d| {
+        called.set(true);
+        target(d)
+    }))
+}
+
+/// S4.18 T5-2 (nv-stx5's ruling (ii), nv-stx7's SEAM-14 OK). ALLOW: the root's package read through its own cp-005
+/// E-11 Destination with NO policy naming any repository (step 3 is the repository read's only), under the R4 guards.
+/// DENY, each concealed with the target never decoded: another namespace's Destination, another provider's, a member
+/// who is not the root, a stale session generation.
+#[test]
+fn s418_t52_the_root_reads_its_package_through_its_own_destination_only() {
+    let mut m = world();
+    m.remove(&crate::test_doubles::backup_read::policy_key(
+        &ns_a(),
+        POLICY,
+    ));
+    let called = core::cell::Cell::new(false);
+    let v = read_source_of(&m, &source_ask(OWNER), &called)
+        .unwrap()
+        .unwrap();
+    assert!(called.get());
+    assert_eq!(v.key, key());
+    assert_eq!(v.decision.effect, DecisionEffect::Allow);
+    assert_eq!(v.guards.pairs().count(), 4);
+    for (name, a) in [
+        (
+            "another namespace's Destination",
+            ImportSourceAsk {
+                dest_id: DEST_B,
+                ..source_ask(OWNER)
+            },
+        ),
+        ("a member who is not the root", source_ask(OTHER)),
+        (
+            "a stale session generation",
+            ImportSourceAsk {
+                principal_state_generation: PSG + 1,
+                ..source_ask(OWNER)
+            },
+        ),
+    ] {
+        let called = core::cell::Cell::new(false);
+        assert!(read_source_of(&m, &a, &called).unwrap().is_none(), "{name}");
+        assert!(!called.get(), "{name}: the target was decoded");
+    }
+    let mut d = destination(DEST, vec![1]);
+    d.owner_provider = "cp-006".into();
+    let k = destination_key(&ns_a(), DEST);
+    m.insert(
+        k.clone(),
+        crate::record_value::encode_owned(&ns_a(), &k, &d).unwrap(),
+    );
+    let called = core::cell::Cell::new(false);
+    assert!(
+        read_source_of(&m, &source_ask(OWNER), &called)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!called.get(), "another provider's Destination was decoded");
+}
+
 /// The ImportRecord row `im` (`[im; 16]`) in `s`, refused at I3.
 fn put_import(m: &mut MemPolicyStore, s: &NamespaceScope, im: u8) {
     use nv_stx_metadata::records::backup_import::STATE_REFUSED;
