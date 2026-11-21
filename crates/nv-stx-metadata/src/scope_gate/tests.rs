@@ -1594,6 +1594,7 @@ every_purpose! {
     AdminAuditSeal,
     BackupPolicyAdmin,
     BackupRead,
+    BackupTicket,
     BindingAdmin,
     BudgetGrantAdmin,
     BucketAdmin,
@@ -1657,7 +1658,8 @@ fn kms2e_scan_of_0xc0_answers_as_unchecked_did_for_every_existing_purpose() {
         }
     }
     // harness: every purpose but the two above answers alike (derived from the list, never a hand-kept count), and the
-    // BucketAdmin and OutboxScan checks below show both answers occur, so the comparison is not vacuous
+    // BucketAdmin and OutboxScan checks below show both answers occur, so the comparison is not vacuous. (S4.18 T2-1b)
+    // BackupTicket refuses both operations (0xC0 range read and the unchecked op), so it answers alike too.
     assert_eq!(same, EVERY_PURPOSE.len() - 2);
     let bucket_admin = ScopeGate::new(&scope(ScopePurpose::BucketAdmin, 2)).unwrap();
     assert!(bucket_admin.unchecked().is_ok() && bucket_admin.scan(fam).is_ok());
@@ -2099,6 +2101,10 @@ mod cluster_revoke;
 // (S1.18 verifier step 3) the ClusterSessionRead table and its exact-key rule
 #[path = "tests_cluster_session.rs"]
 mod cluster_session;
+
+// (S4.18 T2-1b) the BackupTicket scope (purpose 35)
+#[path = "tests_backup_ticket.rs"]
+mod backup_ticket;
 
 // (S2.7 task 3 slice 1) the InstallationAdmin table, its tenant, actor, insert-only and deadline rules
 #[path = "tests_installation_admin.rs"]

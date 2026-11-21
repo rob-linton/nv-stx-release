@@ -34,6 +34,9 @@ aws-lc-rs     = { workspace = true }
 # nv-stx-metadata itself never depends on nv-stx-admission, SEAM-03 OD-MD-25)
 nv-stx-admission = { workspace = true }
 nv-stx-auth   = { workspace = true }   # SEAM-14 CredentialAuthority behind C2 LookupCredential (SEAM-03 §3.16)
+# S4.18 T2-1b (SEAM-24 §3.7.4): the checkpoint snapshot's family table (`families::in_snapshot`), the barrier vector
+# and the recount's type (L5 -> L2, pure, no I/O)
+nv-stx-backup = { workspace = true }
 # S4.20 slice 1 (SEAM-25 INV-BIL-30, owner ruling Q5): AppendMeterCheckpoint decodes each part with SEAM-25's evidence
 # decoder and holds its producer, kind, index, epoch and seq to the request's (L5 -> L1, pure codec, no I/O;
 # nv-stx-billing gains no edge back)

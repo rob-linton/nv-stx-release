@@ -1014,6 +1014,8 @@ mod tests {
                 want.push("s42_listing_vs_delete_bucket");
                 want.push("s43_listing_after_delete_bucket_lock");
             }
+            // S48 (S4.18 T2-1b) needs the GC test timings (test-doubles)
+            want.push("s48_backup_ticket");
             assert_eq!(nb, want.as_slice());
         }
         assert_eq!(head["not_built"], serde_json::json!(nb));

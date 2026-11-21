@@ -112,6 +112,8 @@ mod scrub;
 // (S4.18 B3a) the SCC repository.get handler's read through this server's GET engine
 #[cfg(feature = "dev-gate")]
 mod repository_read;
+// (S4.18 T2-1c-2) CP-005's recovery host methods over this server's publication and metadata authority
+mod recovery;
 
 // S6.27: the default PUT write path on the drives' threads, and an object striped over two real CP-014 pools (its S4.12
 // six-pool bed is also the route test's in `exec::tests::put_tests`)

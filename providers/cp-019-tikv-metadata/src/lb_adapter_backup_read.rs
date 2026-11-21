@@ -444,6 +444,101 @@ where
     }))
 }
 
+/// What a backup writer's repository object (S4.18 T2-1c-1, recovery host method 0x0219) is published into, as one
+/// snapshot read it before the publication: the ticket's policy, the Destination it names, and that Destination's
+/// bucket in the ticket's own namespace with the namespace view. The publication re-reads the policy and the Destination
+/// locked in its own transaction; this read only names them.
+#[derive(Clone, Debug)]
+pub struct BackupWriteView {
+    /// The BackupPolicy row as read.
+    pub policy: BackupPolicy,
+    /// The Destination `0x0E` row the policy names (cp-005's, E-11, of this namespace).
+    pub destination: Destination,
+    /// The policy's one repository.
+    pub repository: RepositoryId,
+    /// The namespace view and the Destination bucket's Active context, by exec_reads' own rules, in this snapshot.
+    pub facts: super::exec_reads::ExecFacts,
+}
+
+/// Reads [`BackupWriteView`] for `policy` of `scope` in **one** snapshot, read-only (S4.18 T2-1c-1; SEAM-03 owner
+/// nv-stx5; the SEAM-14 YES of nv-stx7: the destination bucket is the namespace's own, its tenant and namespace checked
+/// in key and value). No principal: the authority is the kernel's open ticket, re-read in the publication. `bucket_of`
+/// names the bucket from the Destination's SEAM-24 profile (MD never parses it), or `None` to refuse. `Ok(None)` is the
+/// one concealed answer for a missing policy, another namespace's, a Destination missing or held by anyone but cp-005's
+/// E-11 grant, a profile `bucket_of` refuses, or a bucket name this namespace does not hold (another namespace's bucket
+/// is not under this namespace's key: SEAM-03 INV-MD-05).
+///
+/// # Errors
+/// `AUZ_DEPENDENCY_UNAVAILABLE` with no namespace stand-in; `MD_VALUE_MALFORMED` for a row that does not decode; the
+/// store's failure class (`MD_QUORUM_UNAVAILABLE` on quorum loss).
+pub async fn read_backup_write_target<S, G, F>(
+    store: &S,
+    stand_ins: &G,
+    scope: &NamespaceScope,
+    policy: BackupPolicyId,
+    bucket_of: F,
+) -> Result<Option<BackupWriteView>, MdError>
+where
+    S: PolicyStateStore,
+    G: GuardStandIns,
+    F: FnOnce(&Destination) -> Option<BucketName>,
+{
+    // SEAM-03 OD-MD-36: without the namespace's stand-in nothing is read; never a default view
+    if stand_ins.namespace_authority(scope).is_none() {
+        tracing::warn!("md.broker: backup write: no namespace authority here; refused");
+        return Err(code(auz::AUZ_DEPENDENCY_UNAVAILABLE));
+    }
+    let mut snap = store.snapshot().await?;
+    // SEAM-03 INV-MD-05: another namespace's policy is not under this key; the same answer as none
+    let key = BackupPolicyKey { policy }.encode_in(scope)?;
+    let Some(policy) = read_record::<BackupPolicy, _>(&mut snap, key).await? else {
+        return Ok(None);
+    };
+    let (Ok(dest_id), Ok(repository)) = (
+        <[u8; 16]>::try_from(policy.dest_id.as_slice()),
+        <[u8; 16]>::try_from(policy.repository_id.as_slice()),
+    ) else {
+        return Err(code(md::MD_VALUE_MALFORMED));
+    };
+    let repository =
+        RepositoryId::from_bytes(repository).map_err(|_| code(md::MD_VALUE_MALFORMED))?;
+    let dest_key = DestinationKey { dest_id }.encode_in(scope)?;
+    let Some(destination) = read_record::<Destination, _>(&mut snap, dest_key).await? else {
+        return Ok(None);
+    };
+    // the cp-005 provider's E-11 grant only (SEAM-24 §3.9)
+    if destination.owner_kind != OWNER_PROVIDER
+        || destination.owner_provider != BACKUP_PROVIDER
+        || destination.purpose != PURPOSE_E11_BACKUP
+        || destination.dest_id.as_slice() != dest_id.as_slice()
+    {
+        return Ok(None);
+    }
+    let Some(bucket_name) = bucket_of(&destination) else {
+        return Ok(None);
+    };
+    let name = bucket_name.as_str().as_bytes();
+    let name_key = BucketNameKey {
+        name: name.to_vec(),
+    }
+    .encode_in(scope)?;
+    // SEAM-03 INV-MD-05: a name another namespace holds is not under this namespace's key (concealed)
+    let Some((bucket, _policy, _versioning, _folders)) =
+        read_bucket(&mut snap, scope, name, name_key).await?
+    else {
+        return Ok(None);
+    };
+    let facts =
+        super::exec_reads::facts_in(&mut snap, stand_ins, scope, Some(bucket.context.bucket))
+            .await?;
+    Ok(Some(BackupWriteView {
+        policy,
+        destination,
+        repository,
+        facts,
+    }))
+}
+
 #[cfg(test)]
 #[path = "lb_adapter_backup_read_tests.rs"]
 mod tests;
