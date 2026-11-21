@@ -12,6 +12,7 @@ pub mod container;
 pub mod destination;
 pub mod destination_codec;
 pub mod families;
+pub mod import;
 pub mod manifest;
 pub mod proposal;
 pub mod receipt;
