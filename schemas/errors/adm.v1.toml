@@ -137,3 +137,21 @@ message        = "The limit exceeds the ceiling of its parent scope."
 status         = "active"
 since          = "1.0"
 source         = "[ARCH] (ADMIN §6 L208); SEAM-21 §6.1 row 3, §3.5 \"PATCH validation\" (a value above the effective parent ceiling; INV-ADM-18); SEAM-20 §3.6 ADM row"
+
+# S4.19 PR-B (bucket ownership transfer moves the owner level; SEAM-21 owner nv-stx8's condition (4) of 18 November
+# 2026): the code a transfer raises when the new owner's finite allowance cannot take the bucket's level, at its §6.1
+# table position. Kind and retry are §6.1's management and retry columns (409 insufficient_capacity, `after_change`)
+# and SEAM-20 §3.6's ADM row; management only, so no `s3` field. Effect `none`: refused before anything is written.
+
+[[code]]
+name           = "ADM_TRANSFER_TARGET_CAPACITY"
+ordinal        = 5
+kind           = "insufficient_capacity"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "adm.transfer_target_capacity"
+message        = "The new owner has no room for this bucket's usage."
+status         = "active"
+since          = "1.0"
+source         = "[ARCH] (ADMIN §6 L218); SEAM-21 §6.1 row 5, §3.10 \"Ownership transfer\" (the target lacks room; INV-ADM-15); SEAM-20 §3.6 ADM row"

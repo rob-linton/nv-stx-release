@@ -102,34 +102,53 @@ fn s419_t3_the_allowlist_names_the_transfer_for_cp023_only() {
     }
 }
 
-/// nv-stx8's C2 (XO ruling (A)): DENY while this host's effective metering switch is `Enabled`, or was never handed
-/// over: `ERR_FEATURE_PLANNED`, and CP-019 is never called, so no owner, policy stripe or audit row can change. ALLOW:
-/// with it `Disabled`, the same request reaches CP-019 with its bucket, target and revision.
+/// (S4.19 PR-B, nv-stx8's SEAM-21 condition (5): the T3 metering refusal is lifted) DENY while this host's metering
+/// switch was never handed over: `ERR_FEATURE_PLANNED`, and CP-019 is never called, so no owner can move without the
+/// evidence a metering host owes. ALLOW: with it `Enabled` (CP-019 then needs the bucket's counted history and writes
+/// the `AttributionTransfer`) and with it `Disabled`, the same request reaches CP-019 with its bucket, target, revision
+/// and the switch itself.
 #[test]
-fn s419_t3_a_transfer_is_refused_while_metering_is_on_and_reaches_cp019_when_off() {
-    for metering in [Some(Metering::Enabled), None] {
-        let called = Cell::new(false);
-        let r = admit_transfer(metering, &transfer_request(), |_| called.set(true));
-        assert_eq!(r, Err(err::ERR_FEATURE_PLANNED), "{metering:?}");
-        assert!(!called.get(), "{metering:?}: CP-019 is never reached");
-    }
-    // the gate comes before the request is read: a malformed request with metering on is still the gate's refusal
+fn s419_prb_an_unknown_metering_switch_is_refused_and_a_known_one_reaches_cp019() {
+    let called = Cell::new(false);
+    let r = admit_transfer(None, &transfer_request(), |_, _| called.set(true));
+    assert_eq!(r, Err(err::ERR_FEATURE_PLANNED));
+    assert!(!called.get(), "CP-019 is never reached");
+    // the gate comes before the request is read: a malformed request with an unknown switch is still its refusal
     let mut bad = transfer_request();
     bad.body = b"not json".to_vec();
     assert_eq!(
-        admit_transfer(Some(Metering::Enabled), &bad, |_| ()),
+        admit_transfer(None, &bad, |_, _| ()),
         Err(err::ERR_FEATURE_PLANNED)
     );
-    let seen = admit_transfer(Some(Metering::Disabled), &transfer_request(), |i| {
-        (
-            i.bucket,
-            i.target,
-            i.if_match,
-            i.caller.principal_state_generation,
-        )
-    })
-    .unwrap();
-    assert_eq!(seen, (bucket(), target(), 1, 3));
+    for m in [Metering::Enabled, Metering::Disabled] {
+        let seen = admit_transfer(Some(m), &transfer_request(), |i, metering| {
+            (
+                i.bucket,
+                i.target,
+                i.if_match,
+                i.caller.principal_state_generation,
+                metering,
+            )
+        })
+        .unwrap();
+        assert_eq!(seen, (bucket(), target(), 1, 3, m), "{m:?}");
+    }
+}
+
+/// (S4.19 PR-B, nv-stx3's SEAM-25 condition 1) A metered transfer's evidence IDs: a fresh kernel-drawn `OutboxEventId`
+/// per call (two calls never share one), and `transfer_operation` the route's own `RequestId`, never a body value.
+#[test]
+fn s419_prb_the_metered_transfer_carries_the_request_id_and_a_fresh_event_id() {
+    let mut e = crate::exec::entropy::OsEntropy::new();
+    let a = metered_transfer(&mut e, &RID, 7).unwrap();
+    let b = metered_transfer(&mut e, &RID, 7).unwrap();
+    assert_eq!(a.transfer_operation, RID);
+    assert_eq!(a.trace_id, Some(RID));
+    assert_eq!(a.time_ns, 7);
+    assert_ne!(
+        a.event_id, b.event_id,
+        "every transfer draws its own event ID"
+    );
 }
 
 /// ALLOW: the request CP-023 sends is admitted with its scope, bucket, target, revision and caller. DENY, each before
