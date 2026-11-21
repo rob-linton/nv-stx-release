@@ -657,14 +657,7 @@ pub fn encode_record_prefix_into(
     if usize::try_from(n).ok() != Some(block_crcs.len()) {
         return Err(torn("block table length differs from n_blocks"));
     }
-    let total_header = FIXED_HEADER_LEN
-        .checked_add(tlv_area_len(&h.tlvs)?)
-        .ok_or(FormatError::LengthOverflow("header"))?;
-    if total_header > MAX_TOTAL_HEADER_LEN {
-        return Err(FormatError::LengthOverflow("total_header_len above 8192"));
-    }
-    let total_u32 =
-        u32::try_from(total_header).map_err(|_| FormatError::LengthOverflow("header"))?;
+    let total_header = total_header_len(h)?;
     let v = out;
     v.clear();
     v.reserve(
@@ -672,6 +665,37 @@ pub fn encode_record_prefix_into(
             .saturating_add(block_crcs.len().saturating_mul(4))
             .saturating_add(8),
     );
+    push_header(h, total_header, v)?;
+    for c in block_crcs {
+        v.extend_from_slice(&c.to_le_bytes());
+    }
+    v.resize(pad8(v.len())?, 0);
+    let crc = crc32c(v);
+    v.get_mut(184..188)
+        .ok_or(torn("prefix"))?
+        .copy_from_slice(&crc.to_le_bytes());
+    Ok(crc)
+}
+
+/// `total_header_len` of `h`: the fixed header and its TLV area, at most [`MAX_TOTAL_HEADER_LEN`].
+fn total_header_len(h: &RecordHeaderV1) -> Result<usize, FormatError> {
+    let total_header = FIXED_HEADER_LEN
+        .checked_add(tlv_area_len(&h.tlvs)?)
+        .ok_or(FormatError::LengthOverflow("header"))?;
+    if total_header > MAX_TOTAL_HEADER_LEN {
+        return Err(FormatError::LengthOverflow("total_header_len above 8192"));
+    }
+    Ok(total_header)
+}
+
+/// Appends `h`'s fixed header (its `prefix_crc32c` zero) and TLV area, `total_header` bytes, to `v`.
+fn push_header(
+    h: &RecordHeaderV1,
+    total_header: usize,
+    v: &mut Vec<u8>,
+) -> Result<(), FormatError> {
+    let total_u32 =
+        u32::try_from(total_header).map_err(|_| FormatError::LengthOverflow("header"))?;
     v.extend_from_slice(&RECORD_MAGIC);
     v.extend_from_slice(&HEADER_FORMAT_V1.to_le_bytes());
     v.extend_from_slice(&192u16.to_le_bytes());
@@ -722,15 +746,50 @@ pub fn encode_record_prefix_into(
         v.extend_from_slice(&t.value);
         v.resize(pad8(v.len())?, 0);
     }
-    for c in block_crcs {
-        v.extend_from_slice(&c.to_le_bytes());
+    Ok(())
+}
+
+/// The fields relocation rewrites (§3.18): a record image carries them zero.
+fn zero_physical(h: &mut RecordHeaderV1) {
+    h.allocation_id = [0; 16];
+    h.allocation_generation = 0;
+    h.segment_generation = 0;
+    h.record_sequence = 0;
+    h.staging_lease_id = [0; 16];
+}
+
+/// The TLVs whose value relocation or segment recycling may change (§3.18), which [`record_image_v1`] leaves out:
+/// `SEGMENT_BINDING` names the recycled segment the copy was written into, and relocation may replace `WRAPPED_DEK`
+/// with the superseding envelope (INV-PF-19). Every other TLV is identical in every copy of a record.
+pub const RELOCATION_VARIANT_TLVS: [u16; 2] = [TLV_SEGMENT_BINDING, TLV_WRAPPED_DEK];
+
+/// S4.18 T2-1e (the SEAM-04 owner's ruling (b) of 17 November 2026): `record_image_v1`, the bytes a backup copies for
+/// one stored record (SEAM-24 kind 6 DataRecord): the record's fixed header with `allocation_id`,
+/// `allocation_generation`, `segment_generation`, `record_sequence` and `staging_lease_id` zero (and `prefix_crc32c`
+/// zero, as while it is computed), its TLV area as stored less the [`RELOCATION_VARIANT_TLVS`] (amended ruling of 17
+/// November 2026), then the stored payload, never decoded. `h` and `payload` are a record the store has read and
+/// verified (§3.17); the image is pure bytes, no I/O, and its SHA-256 is the record's backup digest. Two copies of one
+/// record (relocated, rewrapped, or written into a recycled segment, or not) give one image; another record ID,
+/// representation, length, kept TLV or payload byte gives another.
+///
+/// # Errors
+/// `LengthOverflow` for a payload that is not `h.stored_length` long or a header area over 8192 bytes.
+pub fn record_image_v1(h: &RecordHeaderV1, payload: &[u8]) -> Result<Vec<u8>, FormatError> {
+    // SEAM-04 INV-PF-19: relocation changes only physical fields, so the image leaves every one of them out
+    if u64::try_from(payload.len()).ok() != Some(h.stored_length) {
+        return Err(FormatError::LengthOverflow(
+            "payload length is not stored_length",
+        ));
     }
-    v.resize(pad8(v.len())?, 0);
-    let crc = crc32c(v);
-    v.get_mut(184..188)
-        .ok_or(torn("prefix"))?
-        .copy_from_slice(&crc.to_le_bytes());
-    Ok(crc)
+    let mut z = h.clone();
+    zero_physical(&mut z);
+    // SEAM-04 INV-PF-20: a TLV relocation or segment recycling may rewrite is no part of the record's backup identity
+    z.tlvs.retain(|t| !RELOCATION_VARIANT_TLVS.contains(&t.typ));
+    let total_header = total_header_len(&z)?;
+    let mut v = Vec::with_capacity(total_header.saturating_add(payload.len()));
+    push_header(&z, total_header, &mut v)?;
+    v.extend_from_slice(payload);
+    Ok(v)
 }
 
 /// The label every record AAD starts with (SEAM-04 §3.11).
