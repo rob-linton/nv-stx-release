@@ -35,10 +35,11 @@ use rustls::pki_types::ServerName;
 
 use super::{
     Answer, Credentials, REGION, SERVICE, ToSign, USER_AGENT, amz_date, canonical_query,
-    client_config, endpoint, exchange, load_credentials, refused_exit, s3_code, sha256_hex,
+    client_config, endpoint, exchange, load_credentials_from, refused_exit, s3_code, sha256_hex,
     sign_v4, uri_encode,
 };
 use crate::remote::{EXIT_INTERNAL, EXIT_USAGE, OwnerCheck, transport_exit};
+use crate::secrets::SecretSource;
 
 /// The usage lines.
 pub(crate) const USAGE: &str = "usage: nv-stxctl s3 folder-security put --bucket <name> --prefix <prefix> --descriptor <file> <connection>\n       \
@@ -46,7 +47,8 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl s3 folder-security put --bucket
      nv-stxctl s3 folder-security delete --bucket <name> --prefix <prefix> <connection>\n       \
      <connection>: --endpoint <host>:<port> --sni <name> --ca <ca.pem> --credentials <file> [--output json]\n       \
      (--descriptor: a binary self-relative security descriptor of 1 to 61440 bytes; --credentials: a 0600 file of \
-     access_key_id= and secret_access_key= lines)";
+     access_key_id= and secret_access_key= lines; --credentials-ssm <parameter> for --credentials: the same lines through \
+     the default profile's ssm_helper on the operator host)";
 
 const FOLDER_QUERY: &str = "x-nv-stx-folder-security";
 /// The largest descriptor the lb accepts: 60 KiB (SEAM-03 SecurityDescriptor `0x41` `canonical`).
@@ -75,7 +77,8 @@ pub(crate) struct FolderCall {
     pub(crate) port: u16,
     pub(crate) sni: String,
     pub(crate) ca: PathBuf,
-    pub(crate) credentials: PathBuf,
+    /// `--credentials <file>` or `--credentials-ssm <name>` (S2.19 slice 2).
+    pub(crate) credentials: SecretSource,
     pub(crate) bucket: String,
     pub(crate) prefix: String,
     pub(crate) op: FolderOp,
@@ -92,12 +95,21 @@ pub(crate) fn is_prefix(p: &str) -> bool {
     (1..=PREFIX_MAX).contains(&p.len()) && !p.chars().any(char::is_control)
 }
 
+/// [`parse_argv_with`] with no SSM helper.
+///
+/// # Errors
+/// A usage message; nothing is read or sent.
+#[cfg(test)]
+pub(crate) fn parse_argv(argv: &[&str]) -> Result<FolderCall, String> {
+    parse_argv_with(argv, None)
+}
+
 /// Parses `s3 folder-security put|get|delete …`. No file is read: the descriptor and `--out` are checked by [`run`]
 /// before any connection.
 ///
 /// # Errors
 /// A usage message; nothing is read or sent.
-pub(crate) fn parse_argv(argv: &[&str]) -> Result<FolderCall, String> {
+pub(crate) fn parse_argv_with(argv: &[&str], helper: Option<&Path>) -> Result<FolderCall, String> {
     let (verb, rest) = match argv {
         [
             "s3",
@@ -112,7 +124,14 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<FolderCall, String> {
         "get" => &["--bucket", "--prefix", "--out"],
         _ => &["--bucket", "--prefix"],
     };
-    let common = ["--endpoint", "--sni", "--ca", "--credentials", "--output"];
+    let common = [
+        "--endpoint",
+        "--sni",
+        "--ca",
+        "--credentials",
+        "--credentials-ssm",
+        "--output",
+    ];
     let mut flags: Vec<(&str, &str)> = Vec::new();
     let mut it = rest.iter();
     while let Some(&flag) = it.next() {
@@ -169,7 +188,12 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<FolderCall, String> {
         port,
         sni: sni.to_owned(),
         ca: PathBuf::from(get("--ca")?),
-        credentials: PathBuf::from(get("--credentials")?),
+        credentials: super::credentials_source(
+            &format!("folder-security {verb}"),
+            find("--credentials"),
+            find("--credentials-ssm"),
+            helper,
+        )?,
         bucket: bucket.to_owned(),
         prefix: prefix.to_owned(),
         op,
@@ -418,7 +442,7 @@ pub(crate) fn run(
             return EXIT_USAGE;
         }
     };
-    let creds = match load_credentials(&c.credentials, owned) {
+    let creds = match load_credentials_from(&c.credentials, owned) {
         Ok(creds) => creds,
         Err(e) => {
             let _ = writeln!(err, "nv-stxctl: {e}");
@@ -477,9 +501,14 @@ pub(crate) fn run(
     }
 }
 
-/// `main`'s entry: parse, then run.
-pub(crate) fn cli(argv: &[&str], out: &mut impl Write, err: &mut impl Write) -> u8 {
-    match parse_argv(argv) {
+/// `main`'s entry: parse, then run; `helper` is the default profile's `ssm_helper` (S2.19 slice 2).
+pub(crate) fn cli(
+    argv: &[&str],
+    helper: Option<&Path>,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    match parse_argv_with(argv, helper) {
         Ok(c) => run(&c, &crate::remote::process_owns, out, err),
         Err(e) => {
             let _ = writeln!(err, "nv-stxctl: {e}\n{USAGE}");

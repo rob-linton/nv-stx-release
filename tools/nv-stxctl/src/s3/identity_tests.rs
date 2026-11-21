@@ -34,7 +34,7 @@ fn call(op: MappingOp, port: u16, ca: PathBuf, credentials: PathBuf) -> MappingC
         port,
         sni: NAME.to_owned(),
         ca,
-        credentials,
+        credentials: credentials.into(),
         op,
         json: false,
     }

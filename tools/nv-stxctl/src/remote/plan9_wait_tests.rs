@@ -567,3 +567,90 @@ fn plan9_no_poll_answer_exits_17_and_a_refusal_is_not_waited_on() {
     assert!(err.contains("HTTP 412"), "{err}");
     assert!(err.contains(&format!("--idempotency-key {KEY}")), "{err}");
 }
+
+/// INV-MGT-21 under `--wait` (the verb's 2xx body is not printed, so its warnings would be lost). ALLOW, per verb: the
+/// answer's `plugin_change_compatibility` warning (the MVP §20 L1456 text, from `nv-stx-mgmt-api`, not this crate) is
+/// on stderr exactly once as `warning <code>: <text>`, before the first poll's state line, and the same text is in the
+/// answer the run without `--wait` prints. DENY: an answer with no warnings writes no warning line, and a control
+/// character in a warning's text is escaped, never written raw.
+#[test]
+fn plan9_wait_writes_the_verbs_warnings_to_stderr_before_polling() {
+    use nv_stx_mgmt_api::installation::{PLUGIN_CHANGE_WARNING_CODE, PLUGIN_CHANGE_WARNING_TEXT};
+    let want = format!("warning {PLUGIN_CHANGE_WARNING_CODE}: {PLUGIN_CHANGE_WARNING_TEXT}");
+    let done = op("succeeded", FINISHED);
+    for (words, answer) in [
+        (install_words(), accepted(None)),
+        (set_state_words(), accepted(Some("3"))),
+        (revoke_words(), revoked()),
+    ] {
+        let tag = words[1..].join("-");
+        let (_, out, _, _) = run_verb(
+            &words,
+            None,
+            FAST,
+            vec![(202, answer.clone())],
+            &format!("p9n-{tag}"),
+        );
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .contains(PLUGIN_CHANGE_WARNING_TEXT),
+            "{tag}: the answer without --wait carries the text"
+        );
+        let (code, _, _, err) = run_verb(
+            &words,
+            Some("--wait"),
+            FAST,
+            vec![(202, answer), (200, done.clone())],
+            &format!("p9ww-{tag}"),
+        );
+        assert_eq!(code, 0, "{tag}: {err}");
+        let lines: Vec<&str> = err.lines().collect();
+        let at = lines.iter().position(|l| *l == want);
+        assert_eq!(
+            lines.iter().filter(|l| **l == want).count(),
+            1,
+            "{tag}: {err}"
+        );
+        let state = lines
+            .iter()
+            .position(|l| l.starts_with(&format!("operation {OP}: ")));
+        assert!(
+            at.is_some() && state.is_some() && at < state,
+            "{tag}: the warning precedes the poll: {err}"
+        );
+    }
+    // DENY: no warnings in the answer, no warning line; a control character is escaped
+    let bare = format!(
+        r#"{{"installation_id":"{IN}","operation":{}}}"#,
+        op("queued", "")
+    );
+    let (code, _, _, err) = run_verb(
+        &install_words(),
+        Some("--wait"),
+        FAST,
+        vec![(202, bare), (200, done.clone())],
+        "p9w-bare",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(!err.lines().any(|l| l.starts_with("warning ")), "{err}");
+    let hostile = format!(
+        r#"{{"installation_id":"{IN}","operation":{},"warnings":[{{"code":"{PLUGIN_CHANGE_WARNING_CODE}","text":"a\u001b[2Jb"}}]}}"#,
+        op("queued", "")
+    );
+    let (code, _, _, err) = run_verb(
+        &install_words(),
+        Some("--wait"),
+        FAST,
+        vec![(202, hostile), (200, done)],
+        "p9w-ctl",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(!err.contains('\u{1b}'), "{err:?}");
+    assert!(
+        err.contains(&format!(
+            "warning {PLUGIN_CHANGE_WARNING_CODE}: a\\u{{1b}}[2Jb"
+        )),
+        "{err:?}"
+    );
+}

@@ -733,6 +733,9 @@ pub enum AdminRefusal {
     /// This member cannot perform the op for that key (`ERR_UNSUPPORTED`): a rotation whose current material the
     /// member's [`RotationMaterial`] makes no successor for.
     Unsupported(&'static str),
+    /// S4.14: the `request_id` of a committed rotate or revoke came back with another op body
+    /// (`ERR_IDEMPOTENCY_KEY_REUSED`, SEAM-20 §3.16: a reused key with a changed request); nothing was written.
+    IdempotencyReused,
 }
 
 impl From<StoreError> for AdminRefusal {
@@ -765,6 +768,7 @@ impl AdminRefusal {
             AdminRefusal::Assertion(a) => a.code(),
             AdminRefusal::NonceUnavailable => Some("AUZ_DEPENDENCY_UNAVAILABLE"),
             AdminRefusal::Unsupported(_) => Some("ERR_UNSUPPORTED"),
+            AdminRefusal::IdempotencyReused => Some("ERR_IDEMPOTENCY_KEY_REUSED"),
         }
     }
 
@@ -786,6 +790,7 @@ impl AdminRefusal {
             }
             AdminRefusal::NonceUnavailable => "replay state unavailable",
             AdminRefusal::Unsupported(d) => d,
+            AdminRefusal::IdempotencyReused => DEDUP_MISMATCH,
         }
     }
 }
@@ -1108,7 +1113,7 @@ pub fn handle_rotate(
         Err(AdminRefusal::NonceUnavailable) => Err(AdminRefusal::NonceUnavailable),
         Err(AdminRefusal::Store(StoreError::NotFound(_))) => Err(refuse(AdminRefusal::NotFound)),
         Err(AdminRefusal::Store(StoreError::Conflict(DEDUP_MISMATCH))) => {
-            Err(refuse(AdminRefusal::StateConflict(DEDUP_MISMATCH)))
+            Err(refuse(AdminRefusal::IdempotencyReused))
         }
         Err(AdminRefusal::Store(StoreError::Conflict(_))) => Err(refuse(
             AdminRefusal::StateConflict("the lineage has no Active version"),
@@ -1184,7 +1189,7 @@ pub fn handle_revoke(
         Err(AdminRefusal::NonceUnavailable) => Err(AdminRefusal::NonceUnavailable),
         Err(AdminRefusal::Store(StoreError::NotFound(_))) => Err(refuse(AdminRefusal::NotFound)),
         Err(AdminRefusal::Store(StoreError::Conflict(DEDUP_MISMATCH))) => {
-            Err(refuse(AdminRefusal::StateConflict(DEDUP_MISMATCH)))
+            Err(refuse(AdminRefusal::IdempotencyReused))
         }
         Err(AdminRefusal::Store(
             StoreError::IllegalTransition { .. } | StoreError::Conflict(_),

@@ -204,6 +204,73 @@ impl<S: EncodedStore> Real<S> {
         self.fake.set_ticket(t.clone());
     }
 
+    /// (S4.18 T6-1b) The kernel's next ticket `t`, as CP-019's open writes it ([`Self::reopen`]); CP-019's open answers
+    /// `Busy` while another ticket of the policy is open, so this asserts none is (the last one was accepted or
+    /// abandoned).
+    pub(crate) fn open_next(&self, t: &CheckpointTicket) {
+        let open = self.backup_state().and_then(|b| b.open);
+        assert!(
+            open.is_none(),
+            "CP-019's open answers Busy while a ticket is open: {open:?}"
+        );
+        self.reopen(t);
+    }
+
+    /// (S4.18 T6-1b) Checkpoint row `ck` as stored.
+    pub(crate) fn checkpoint(
+        &self,
+        ck: CheckpointId,
+    ) -> Option<nv_stx_metadata::records::backup_state::Checkpoint> {
+        use nv_stx_metadata::records::backup_state::Checkpoint;
+        let s = MetadataScope::from_verified(&home_ctx(), ScopePurpose::ObjectIo).unwrap();
+        let key = CheckpointKey { checkpoint: ck }.encode(&s).unwrap();
+        let rows = self.md.rows.lock().unwrap();
+        rows.get(&key).map(|(_, body)| {
+            <Checkpoint as Record>::decode_body(body, <Checkpoint as Record>::SCHEMA_VERSION)
+                .unwrap()
+        })
+    }
+
+    /// (S4.18 T6-1b) The rows CP-019's abandon leaves (`backup_ticket::stage_abandon`): the policy's open ticket of
+    /// `b`'s checkpoint cleared and its Checkpoint row `Open` → `Abandoned` with `code`, and the scripted ticket closed;
+    /// a ticket that is not the policy's open one of that checkpoint is `NotOpen` and nothing is written.
+    fn abandon_rows(&self, b: &AttemptBinding, code: &str) -> bool {
+        use nv_stx_metadata::records::backup_state::CheckpointState;
+        let s = MetadataScope::from_verified(&home_ctx(), ScopePurpose::ObjectIo).unwrap();
+        let Some(mut state) = self.backup_state() else {
+            return false;
+        };
+        if state
+            .open
+            .as_ref()
+            .is_none_or(|o| o.checkpoint_id.as_slice() != b.checkpoint.as_bytes())
+        {
+            return false;
+        }
+        state.open = None;
+        put_row(&self.md, &s, &BackupStateKey { policy: b.policy }, &state);
+        // a port seeded without the open's Checkpoint row ([`Self::seeded`]) clears the ticket only
+        if let Some(mut c) = self.checkpoint(b.checkpoint) {
+            assert_eq!(
+                c.state,
+                CheckpointState::Open as i32,
+                "an open ticket's row"
+            );
+            c.state = CheckpointState::Abandoned as i32;
+            c.code = code.to_owned();
+            put_row(
+                &self.md,
+                &s,
+                &CheckpointKey {
+                    checkpoint: b.checkpoint,
+                },
+                &c,
+            );
+        }
+        self.fake.close_ticket(b.ticket.scope);
+        true
+    }
+
     /// (S4.18 T6-1) The policy's `BackupState` row as stored.
     pub(crate) fn backup_state(&self) -> Option<BackupState> {
         let s = MetadataScope::from_verified(&home_ctx(), ScopePurpose::ObjectIo).unwrap();
@@ -500,7 +567,13 @@ impl<S: EncodedStore> CheckpointPort for Real<S> {
         Ok(out)
     }
     fn abandon(&self, b: &AttemptBinding, code: &str) -> Result<TicketClose, ErrorCode> {
-        self.fake.abandon(b, code)
+        // the scripted half records the call; (S4.18 T6-1b) the rows are CP-019's abandon's
+        let out = self.fake.abandon(b, code)?;
+        Ok(if self.abandon_rows(b, code) {
+            out
+        } else {
+            TicketClose::NotOpen
+        })
     }
     fn development(&self) -> bool {
         self.fake.development()

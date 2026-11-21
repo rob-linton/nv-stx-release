@@ -766,6 +766,13 @@ pub struct MetadataScope {
     /// (the user create's and the S3 CreatePrincipal's included), read only through
     /// [`MetadataScope::tenant_user_credential_principal`].
     credential_principal: Option<PrincipalId>,
+    /// (S3.6 slice 4; SEAM-03 owner nv-stx's ruling 14a Q1-Q2 of 20 November 2026) A grant-built revoke-credential
+    /// `PrincipalAdmin` scope's one principal and its one credential
+    /// ([`MetadataScope::for_tenant_user_s3_credential_revoke`]): the only `0x45`, `0x08` (the one that `0x45` names)
+    /// and mirror it point-reads, and the one `0x08` (plus its unchanged R18 `0x45` re-put) it writes. `None` for every
+    /// other scope (the user create's, the add-credential's and the S3 CreatePrincipal's included), read only through
+    /// [`MetadataScope::tenant_user_credential_revoke`].
+    credential_revoke: Option<(PrincipalId, CredentialId)>,
     /// (SEAM-06 §3.15.5, XO ruling M1 of 20 November 2026) A `TimePolicyWrite` scope's evaluated facts: the two
     /// administrative rows CP-019's change transaction locks and the values it re-checks. `None` for every other scope.
     time_policy_write: Option<TimePolicyWriteFacts>,
@@ -1004,6 +1011,70 @@ impl MetadataScope {
     /// S3 CreatePrincipal's included).
     pub fn tenant_user_credential_principal(&self) -> Option<PrincipalId> {
         self.credential_principal
+            .filter(|_| self.purpose == ScopePurpose::PrincipalAdmin && self.system_allow.is_some())
+    }
+
+    /// (S3.6 slice 4, `POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials/{credential_id}/revoke`; SEAM-03
+    /// owner nv-stx's rulings 14a Q1-Q3 of 20 November 2026: no new purpose, family or key change) The `PrincipalAdmin`
+    /// scope of a kernel-minted revoke-credential [`TenantUserCreateGrant`] (consumed: one grant, one scope): everything
+    /// [`MetadataScope::for_tenant_user_create`] builds from its grant (tenant, namespace, operation
+    /// [`OP_CREATE_PRINCIPAL`], the actor as its one `0x0B` actor, self-marked with the CommitId, the deadline, the
+    /// allow's facts for the M2 re-check), plus the grant's principal and credential
+    /// ([`MetadataScope::tenant_user_credential_revoke`]). Under it [`crate::scope_gate`] admits, in the namespace
+    /// domain, exactly three point reads besides its own fence: the credential's `0x45`, the `0x08` at the access key ID
+    /// that `0x45` named, and the principal's mirror (PolicyStripe `0x05` `scope_kind` `0x03`, stripe 0); and exactly
+    /// one compare-and-set of that `0x08` plus (nv-stx's 14d A1, SEAM-03 §3.6.11 R18) one compare-and-set re-put of that
+    /// `0x45` with its body unchanged (plus its audit row's outbox head and event). No range read, no other credential,
+    /// principal, stripe or family, no insert, no delete, never a changed `0x45` body or a mirror write.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a grant minted for another op (a create-user or add-credential grant): it is consumed
+    /// and no scope exists.
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_tenant_user_s3_credential_revoke(
+        grant: TenantUserCreateGrant,
+    ) -> Result<Self, MdError> {
+        // SEAM-03 INV-MD-02: (nv-stx's 14a Q1) the op variant is checked at consumption: a revoke grant only
+        let TenantUserGrantOp::RevokeS3Credential { user, credential } = grant.op() else {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        };
+        let mut s = Self::tenant_user_create(
+            NamespaceScope {
+                tenant: grant.tenant(),
+                namespace: grant.namespace(),
+            },
+            allow_of(&grant),
+            grant.commit(),
+            grant.deadline(),
+        );
+        s.credential_revoke = Some((user, credential));
+        Ok(s)
+    }
+
+    /// (S3.6 slice 4) A test revoke-credential `PrincipalAdmin` scope that no kernel minted, as
+    /// [`MetadataScope::for_tenant_user_s3_credential_revoke`] builds one: `allow.principal` is its actor, `user` and
+    /// `credential` its one revoke target. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_tenant_user_s3_credential_revoke(
+        scope: NamespaceScope,
+        allow: IngressWriteFacts,
+        user: PrincipalId,
+        credential: CredentialId,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Self {
+        let mut s = Self::tenant_user_create(scope, allow, commit, deadline);
+        s.credential_revoke = Some((user, credential));
+        s
+    }
+
+    /// (S3.6 slice 4) A grant-built revoke-credential `PrincipalAdmin` scope's principal and credential: the one
+    /// `0x45`, mirror and (through that `0x45`) `0x08` it reads, and the one `0x08` (plus its unchanged R18 `0x45`
+    /// re-put) it writes. `None` for every other scope (the user create's, the add-credential's and the S3
+    /// CreatePrincipal's included).
+    pub fn tenant_user_credential_revoke(&self) -> Option<(PrincipalId, CredentialId)> {
+        self.credential_revoke
             .filter(|_| self.purpose == ScopePurpose::PrincipalAdmin && self.system_allow.is_some())
     }
 
@@ -1291,6 +1362,9 @@ impl MetadataScope {
             && self.namespace_epoch == other.namespace_epoch
             && self.operation == other.operation
             && self.self_marked == other.self_marked
+            // (S3.6 slices 3-4) a credential scope's one principal or revoke target is part of its authority
+            && self.credential_principal == other.credential_principal
+            && self.credential_revoke == other.credential_revoke
     }
 
     /// (S6.25 (F), SEAM-14 ruling item 3) The `OutboxScan` scope of a kernel-minted [`OutboxScanGrant`]: the grant's
@@ -1448,6 +1522,7 @@ impl MetadataScope {
             target_user: None,
             system_allow: None,
             credential_principal: None,
+            credential_revoke: None,
             time_policy_write: None,
         }
     }
@@ -1570,6 +1645,7 @@ impl MetadataScope {
             target_user: None,
             system_allow: None,
             credential_principal: None,
+            credential_revoke: None,
             time_policy_write: None,
         }
     }
@@ -1699,6 +1775,7 @@ impl MetadataScope {
             target_user: None,
             system_allow: None,
             credential_principal: None,
+            credential_revoke: None,
             time_policy_write: None,
         }
     }
@@ -1735,6 +1812,7 @@ impl MetadataScope {
             target_user: None,
             system_allow: None,
             credential_principal: None,
+            credential_revoke: None,
             time_policy_write: None,
         }
     }
@@ -2051,6 +2129,7 @@ impl MetadataScope {
             target_user: None,
             system_allow: None,
             credential_principal: None,
+            credential_revoke: None,
             time_policy_write: None,
         }
     }
@@ -2237,6 +2316,7 @@ impl MetadataScope {
             target_user: None,
             system_allow: None,
             credential_principal: None,
+            credential_revoke: None,
             time_policy_write: None,
         }
     }
@@ -2620,6 +2700,7 @@ impl MetadataScope {
             target_user: None,
             system_allow: None,
             credential_principal: None,
+            credential_revoke: None,
             time_policy_write: None,
         }
     }
@@ -2806,6 +2887,7 @@ impl MetadataScope {
             target_user: None,
             system_allow: None,
             credential_principal: None,
+            credential_revoke: None,
             time_policy_write: None,
         }
     }
@@ -2905,6 +2987,7 @@ impl MetadataScope {
             target_user: None,
             system_allow: None,
             credential_principal: None,
+            credential_revoke: None,
             time_policy_write: None,
         }
     }
@@ -2961,6 +3044,7 @@ impl MetadataScope {
             target_user: None,
             system_allow: None,
             credential_principal: None,
+            credential_revoke: None,
             time_policy_write: None,
         }
     }
@@ -3030,6 +3114,7 @@ impl MetadataScope {
             target_user: None,
             system_allow: None,
             credential_principal: None,
+            credential_revoke: None,
             time_policy_write: None,
         }
     }

@@ -203,6 +203,21 @@ fn run_at(
     answer: Answer,
     assertion: Option<&'static [u8]>,
 ) -> (Result<Routed, Refused>, Arc<Storage>, Arc<Cp023>) {
+    run_with("GET", path, Ok(None), &[], session, kms, answer, assertion)
+}
+
+/// The route `method path` with `idempotency_key` and `body`, otherwise as [`run_at`].
+#[allow(clippy::too_many_arguments)]
+fn run_with(
+    method: &str,
+    path: &str,
+    idempotency_key: Result<Option<&str>, ()>,
+    body: &[u8],
+    session: &VerifiedClusterSession,
+    kms: Vec<u8>,
+    answer: Answer,
+    assertion: Option<&'static [u8]>,
+) -> (Result<Routed, Refused>, Arc<Storage>, Arc<Cp023>) {
     let storage = Arc::new(Storage {
         answer,
         assertion,
@@ -216,14 +231,14 @@ fn run_at(
         Arc::clone(&cp023) as Arc<dyn RouteHandler>,
         Arc::clone(&storage) as Arc<dyn StorageScc>,
     );
-    let (row, params) = nv_stx_mgmt_api::route::resolve("GET", path).unwrap();
+    let (row, params) = nv_stx_mgmt_api::route::resolve(method, path).unwrap();
     let input = RouteInput {
         row,
         path,
         params: &params,
         if_match: Ok(None),
-        idempotency_key: Ok(None),
-        body: &[],
+        idempotency_key,
+        body,
         query: None,
     };
     let rid = RequestId::from_bytes([0x16; 16]).unwrap();
@@ -477,6 +492,253 @@ fn s414_get_kms_refusals_and_foreign_answers_map() {
     );
     assert_eq!(
         key_detail(&list_result(), key()),
+        Err(Refused::Code(ext::EXT_PROVIDER_UNAVAILABLE))
+    );
+}
+
+/// The rotate route's path for [`key`].
+fn rotate_path() -> String {
+    format!("{}/rotate", get_path())
+}
+/// The revoke route's path for [`key`].
+fn revoke_path() -> String {
+    format!("{}/revoke", get_path())
+}
+const IDEM: &str = "s414-rotate-key-0001";
+const REVOKE_BODY: &[u8] = br#"{"version":"2","reason":"key_compromised"}"#;
+
+/// The rotate or revoke route at `path` with `key` and `body`, the KMS answering `kms` and storage `answer`.
+fn post(
+    path: &str,
+    key: Result<Option<&str>, ()>,
+    body: &[u8],
+    kms: Vec<u8>,
+    answer: Answer,
+) -> (Result<Routed, Refused>, Arc<Storage>, Arc<Cp023>) {
+    run_with(
+        "POST",
+        path,
+        key,
+        body,
+        &session(),
+        kms,
+        answer,
+        Some(MINTED),
+    )
+}
+
+/// ALLOW (`namespaces.keys.rotate`): the evaluate is asked for `mgmt:namespaces.keys.rotate` with op `0x0220` over
+/// exactly `RotateKeyBody { key_id: the path's, sub_op: ROTATE }`; the hop carries that op and body and the request's
+/// SEAM-20 binding (its key's fingerprint, never the key); the KMS's empty OK is the 200 `KeyChanged`.
+#[test]
+fn s414_rotate_allow_sends_op_0220_with_its_binding_and_maps_key_changed() {
+    let (out, storage, cp023) = post(
+        &rotate_path(),
+        Ok(Some(IDEM)),
+        &[],
+        ok_result(Vec::new()),
+        ALLOW,
+    );
+    let Ok(Routed::Ok(200, body, None)) = out else {
+        panic!("not a 200: {out:?}")
+    };
+    let rq = storage.seen.lock().unwrap()[0].clone();
+    assert_eq!(rq.action.as_str(), "mgmt:namespaces.keys.rotate");
+    let body_sent = rotate_op_body(key()).unwrap();
+    let kms_op = rq.kms_op.expect("kms_op asked");
+    assert_eq!(u32::from(kms_op.op), kms::OP_ROTATE_KEY);
+    assert_eq!(kms_op.op_digest, nv_stx_package::sha256(&body_sent));
+    let seen = cp023.seen.lock().unwrap();
+    let (_, outer) = &seen[0];
+    assert_eq!(outer.operation, ROTATE_OPERATION);
+    let hop = outer.kms_admin.as_ref().expect("the hop");
+    assert_eq!(hop.kms_op, kms::OP_ROTATE_KEY);
+    assert_eq!(hop.op_body, body_sent);
+    assert_eq!(
+        RotateKeyBody::decode_body(&hop.op_body).unwrap(),
+        RotateKeyBody {
+            key_id: key().as_bytes().to_vec(),
+            sub_op: kms::ROTATE_SUB_OP_ROTATE,
+        }
+    );
+    let binding = outer.idempotency.as_ref().expect("the binding");
+    let fp = nv_stx_errors::idempotency::key_fingerprint(&nv_stx_package::sha256(
+        &nv_stx_errors::idempotency::key_fingerprint_input(IDEM.as_bytes()).unwrap(),
+    ));
+    assert_eq!(binding.key_fingerprint, fp.to_vec());
+    assert_eq!(binding.binding_digest.len(), 32);
+    assert_eq!(
+        binding.actor_key_digest,
+        actor_key_digest(session().principal_id.as_bytes(), IDEM).to_vec()
+    );
+    assert!(!format!("{outer:?}").contains(IDEM));
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({ "key_id": key().to_text(), "change": "rotated", "audit_index": "9" })
+    );
+}
+
+/// ALLOW (`namespaces.keys.revoke`): the strict body names the version and the reason; the op is `0x0222` over
+/// `RevokeKeyBody { key_id, version, reason }`; the KMS's empty OK is `KeyChanged` with `change: revoked`. The same key
+/// with another body keeps its fingerprint but not its binding, so the KMS answers it as a reuse.
+#[test]
+fn s414_revoke_allow_sends_op_0222_from_its_body() {
+    let (out, storage, cp023) = post(
+        &revoke_path(),
+        Ok(Some(IDEM)),
+        REVOKE_BODY,
+        ok_result(Vec::new()),
+        ALLOW,
+    );
+    let Ok(Routed::Ok(200, body, None)) = out else {
+        panic!("not a 200: {out:?}")
+    };
+    let rq = storage.seen.lock().unwrap()[0].clone();
+    assert_eq!(rq.action.as_str(), "mgmt:namespaces.keys.revoke");
+    assert_eq!(u32::from(rq.kms_op.unwrap().op), kms::OP_REVOKE_KEY);
+    let seen = cp023.seen.lock().unwrap();
+    let hop = seen[0].1.kms_admin.as_ref().unwrap();
+    assert_eq!(hop.kms_op, kms::OP_REVOKE_KEY);
+    assert_eq!(
+        RevokeKeyBody::decode_body(&hop.op_body).unwrap(),
+        RevokeKeyBody {
+            key_id: key().as_bytes().to_vec(),
+            version: 2,
+            reason: 2,
+        }
+    );
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["change"], "revoked");
+    let first = seen[0].1.idempotency.clone().unwrap();
+    drop(seen);
+    let (_, _, cp023) = post(
+        &revoke_path(),
+        Ok(Some(IDEM)),
+        br#"{"version":"2","reason":"policy_change"}"#,
+        ok_result(Vec::new()),
+        ALLOW,
+    );
+    let second = cp023.seen.lock().unwrap()[0].1.idempotency.clone().unwrap();
+    assert_eq!(first.key_fingerprint, second.key_fingerprint);
+    assert_ne!(first.binding_digest, second.binding_digest);
+}
+
+/// DENY: a rotate or revoke without one Idempotency-Key, or a revoke whose body is not exactly `{version, reason}`
+/// (another member, a zero or non-decimal version, a billing reason, not JSON) or is over its bound, is refused before
+/// storage or CP-023 is asked.
+#[test]
+fn s414_rotate_and_revoke_refuse_before_anything_is_asked() {
+    for (path, key, body, want) in [
+        (
+            rotate_path(),
+            Ok(None),
+            &b""[..],
+            Refused::Code(err::ERR_IDEMPOTENCY_KEY_REQUIRED),
+        ),
+        (
+            rotate_path(),
+            Err(()),
+            &b""[..],
+            Refused::Code(err::ERR_IDEMPOTENCY_KEY_INVALID),
+        ),
+        // 16-128 bytes of [A-Za-z0-9._~-] (SEAM-20 §3.16)
+        (
+            rotate_path(),
+            Ok(Some("too-short")),
+            &b""[..],
+            Refused::Code(err::ERR_IDEMPOTENCY_KEY_INVALID),
+        ),
+        (
+            revoke_path(),
+            Ok(None),
+            REVOKE_BODY,
+            Refused::Code(err::ERR_IDEMPOTENCY_KEY_REQUIRED),
+        ),
+        (
+            revoke_path(),
+            Ok(Some(IDEM)),
+            &br#"{"version":"2","reason":"key_compromised","x":1}"#[..],
+            Refused::Code(mgt::MGT_FIELD_INVALID),
+        ),
+        (
+            revoke_path(),
+            Ok(Some(IDEM)),
+            &br#"{"version":"0","reason":"key_compromised"}"#[..],
+            Refused::Code(mgt::MGT_FIELD_INVALID),
+        ),
+        (
+            revoke_path(),
+            Ok(Some(IDEM)),
+            &br#"{"version":2,"reason":"key_compromised"}"#[..],
+            Refused::Code(mgt::MGT_FIELD_INVALID),
+        ),
+        (
+            revoke_path(),
+            Ok(Some(IDEM)),
+            &br#"{"version":"2","reason":"billing"}"#[..],
+            Refused::Code(mgt::MGT_FIELD_INVALID),
+        ),
+        (
+            revoke_path(),
+            Ok(Some(IDEM)),
+            &b"not json"[..],
+            Refused::Code(mgt::MGT_FIELD_INVALID),
+        ),
+        (
+            revoke_path(),
+            Ok(Some(IDEM)),
+            &[b' '; 257][..],
+            Refused::Status(err::ERR_LIMIT_EXCEEDED, 413),
+        ),
+    ] {
+        let (out, storage, cp023) = post(&path, key, body, ok_result(Vec::new()), ALLOW);
+        assert_eq!(
+            out,
+            Err(want),
+            "{path} {key:?} {}",
+            String::from_utf8_lossy(body)
+        );
+        assert!(storage.seen.lock().unwrap().is_empty());
+        assert!(cp023.seen.lock().unwrap().is_empty());
+    }
+    assert_eq!(status_of(err::ERR_IDEMPOTENCY_KEY_REQUIRED), 400);
+    assert_eq!(status_of(mgt::MGT_FIELD_INVALID), 422);
+}
+
+/// DENY: a principal storage does not allow to rotate (CONCEALED) gets the concealed 404 and nothing reaches the KMS
+/// hop; the KMS's own refusals of a transition (`KMS_STATE_CONFLICT`) or of a reused key are 409.
+#[test]
+fn s414_rotate_deny_and_kms_conflicts() {
+    let (out, _, cp023) = post(
+        &rotate_path(),
+        Ok(Some(IDEM)),
+        &[],
+        ok_result(Vec::new()),
+        Answer::Concealed,
+    );
+    assert_eq!(out, Err(Refused::Code(err::ERR_CONCEALED_NOT_FOUND)));
+    assert!(cp023.seen.lock().unwrap().is_empty());
+    for (detail, code) in [
+        ("KMS_STATE_CONFLICT", nv_stx_errors::kms::KMS_STATE_CONFLICT),
+        (
+            "ERR_IDEMPOTENCY_KEY_REUSED",
+            err::ERR_IDEMPOTENCY_KEY_REUSED,
+        ),
+    ] {
+        let (out, _, _) = post(
+            &revoke_path(),
+            Ok(Some(IDEM)),
+            REVOKE_BODY,
+            refused(detail),
+            ALLOW,
+        );
+        assert_eq!(out, Err(Refused::Code(code)), "{detail}");
+        assert_eq!(status_of(code), 409, "{detail}");
+    }
+    // a KMS answer with a body is not a rotation's answer
+    assert_eq!(
+        key_changed(&get_result(), key(), "rotated"),
         Err(Refused::Code(ext::EXT_PROVIDER_UNAVAILABLE))
     );
 }

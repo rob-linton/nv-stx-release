@@ -13,13 +13,13 @@ use crate::recovery_methods::seal::BackupSealer;
 use crate::recovery_methods::{BlockingWriter, StorageRecoveryMethods};
 
 impl<S: ExecSource> ExecHost<S> {
-    /// The host methods CP-005's session serves: `development` is storage's own development switch (a
-    /// `DevelopmentLoopback` destination only then), `release` the admitted CP-005 release (A1), `sealer` the svc
+    /// The host methods CP-005's session serves: `development` is storage's own development switch, read on every
+    /// write (a `DevelopmentLoopback` destination only while it is on), `release` the admitted CP-005 release (A1), `sealer` the svc
     /// leaf's seal signer (`None`: every proposal is refused, never sealed unsigned). (S4.18 T2-1d-3b) `attempts` are
     /// the process's one set, shared with `POST N/backups`, which records the tickets the kernel opens into it.
     pub(crate) fn recovery_methods(
         &self,
-        development: bool,
+        development: crate::scc_metadata::backup_policy::BackupDevelopment,
         release: [u8; 32],
         sealer: Option<BackupSealer>,
         attempts: Arc<OpenAttempts>,

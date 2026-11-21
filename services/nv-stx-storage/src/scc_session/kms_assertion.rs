@@ -77,7 +77,19 @@ pub(crate) enum NoMint {
     Payload,
     /// The key store or the COSE layer refused.
     Sign,
+    /// The op is not the one the evaluated action authorizes ([`KEY_ACTION_OPS`]).
+    OpNotForAction,
 }
+
+/// (S4.14) The one SEAM-22 §3.19 op each cluster key action authorizes. An `ALLOW` for an action mints only for its own
+/// op: a key-route caller can never turn a read's grant (op `0x0228`) into a rotation (`0x0220`) or a revocation
+/// (`0x0222`), whatever op the request names. An action outside the table mints nothing.
+pub(crate) const KEY_ACTION_OPS: &[(&str, u16)] = &[
+    (nv_stx_auth::catalogue::ACTION_NAMESPACE_KEYS_LIST, 0x0228),
+    (nv_stx_auth::catalogue::ACTION_NAMESPACE_KEYS_GET, 0x0228),
+    (nv_stx_auth::catalogue::ACTION_NAMESPACE_KEYS_ROTATE, 0x0220),
+    (nv_stx_auth::catalogue::ACTION_NAMESPACE_KEYS_REVOKE, 0x0222),
+];
 
 impl NoMint {
     pub(crate) const fn as_str(self) -> &'static str {
@@ -91,6 +103,7 @@ impl NoMint {
             Self::Nonce => "nonce",
             Self::Payload => "payload",
             Self::Sign => "sign",
+            Self::OpNotForAction => "op_not_for_action",
         }
     }
 }
@@ -109,6 +122,13 @@ pub(crate) fn mint(
     now: Option<&wire::ServedTime>,
     development: bool,
 ) -> Result<Vec<u8>, NoMint> {
+    // SEAM-14 INV-AUZ-22: the assertion authorizes exactly the op of the action storage decided, never another
+    if !KEY_ACTION_OPS
+        .iter()
+        .any(|(a, op)| *a == rq.action.as_str() && *op == kms.op)
+    {
+        return Err(NoMint::OpNotForAction);
+    }
     let minter = minter.ok_or(NoMint::NoMinter)?;
     let cluster = cluster.ok_or(NoMint::NoCluster)?;
     // SEAM-14 OD-AUZ-05: (R3) issued_at on storage's trusted time; with no qualified reading nothing is minted, except

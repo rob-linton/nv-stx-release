@@ -12,8 +12,8 @@
 //!   `ERR_LIMIT_EXCEEDED`, never truncated); the reference this attempt's (else concealed); offsets in order from 0, a
 //!   resend only at a served offset with its `max_len` (else `ERR_REVISION_CONFLICT`, C4); the caps [`SERVED_MAX`] and
 //!   [`BYTES_MAX`] (`ERR_LIMIT_EXCEEDED`, C6). Then CP-019's point read of the row at `T`, lease checked before and
-//!   after (fenced: `ERR_SNAPSHOT_EXPIRED`, the attempt ends); its owner stamp in key and value is the ticket's (C1,
-//!   CP-019; and its record ID the reference's, else concealed); a Retired, encrypted, keyed or striped row is
+//!   after (fenced: the kernel abandons the attempt and answers `BAK_SNAPSHOT_FENCED`, S4.18 T6-1b); its owner stamp in
+//!   key and value is the ticket's (C1, CP-019; and its record ID the reference's, else concealed); a Retired, encrypted, keyed or striped row is
 //!   `ERR_FEATURE_PLANNED` before any byte is read (C3, S5). The read is `Drives::read_record` of the whole record
 //!   under the namespace's READ scopes, the row's placements in order (GET's failover; SEAM-04 ruling (a)); its header
 //!   and payload must be the row's record (else `IO_INTEGRITY_FAILURE`). The image is SEAM-04 `record_image_v1`

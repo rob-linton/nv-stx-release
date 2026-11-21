@@ -13,6 +13,11 @@ pub const DOMAIN: u8 = 0x18;
 /// Ordinals reserved in this domain: never raised and never reused.
 pub const RESERVED: &[u16] = &[];
 
+/// The checkpoint's snapshot lease expired; the attempt must restart with a new barrier. Kind `fenced`.
+///
+/// Source: \[ARCH\] snapshot lease fenced: attempt abandoned, never continued from a newer snapshot (MVP §6 L405); SEAM-24 §6.1 row 5 (fenced, refresh) and §6.2; SEAM-20 §3.5 domain 0x18
+pub const BAK_SNAPSHOT_FENCED: ErrorCode = ErrorCode::registered(DOMAIN, 5);
+
 /// The backup does not belong to this namespace. Kind `permission_denied`.
 ///
 /// Source: \[ARCH\] exact namespace restore (MVP §6 L466, §14 L997); SEAM-24 §6.1 row 6 (permission_denied, no) and §3.14.3 V2; SEAM-20 §3.5 domain 0x18
@@ -39,7 +44,19 @@ pub const BAK_SCHEMA_UNSUPPORTED: ErrorCode = ErrorCode::registered(DOMAIN, 18);
 pub const BAK_RESTORE_STATE_CONFLICT: ErrorCode = ErrorCode::registered(DOMAIN, 24);
 
 /// Registry entries of this domain, sorted by ordinal (active and retired).
-pub(crate) static ENTRIES: [CodeEntry; 5] = [
+pub(crate) static ENTRIES: [CodeEntry; 6] = [
+    CodeEntry::new(
+        BAK_SNAPSHOT_FENCED,
+        "BAK_SNAPSHOT_FENCED",
+        ErrorKind::Fenced,
+        RetryClass::Refresh,
+        &[RetryClass::Refresh],
+        Effect::None,
+        &[],
+        "bak.snapshot_fenced",
+        "The checkpoint's snapshot lease expired; the attempt must restart with a new barrier.",
+        CodeStatus::Active,
+    ),
     CodeEntry::new(
         BAK_SCOPE_MISMATCH,
         "BAK_SCOPE_MISMATCH",
