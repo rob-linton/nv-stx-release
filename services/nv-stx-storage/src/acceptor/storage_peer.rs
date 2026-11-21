@@ -55,9 +55,16 @@ use super::{
 };
 use crate::exec::peer_stage::{PeerSession, PeerTarget, StageHost};
 
-/// This node's C4 target as the session thread calls it (one PEER request, its terminal answer).
+/// This node's C4 target as the session thread calls it (one PEER request on its stream, its answer).
 pub(crate) trait PeerServe: Send + Sync {
-    fn serve(&self, session: &mut PeerSession, env: &proto::Envelope) -> proto::ResponseEnvelope;
+    fn serve(
+        &self,
+        session: &mut PeerSession,
+        stream: u64,
+        env: &proto::Envelope,
+    ) -> proto::ResponseEnvelope;
+    /// The session ended: a windowed stage it left in flight (S2b) is abandoned and its reservation freed.
+    fn end(&self, session: &mut PeerSession);
 }
 
 /// S2's async target on a runtime the session thread blocks on (session threads are plain threads, never runtime
@@ -68,8 +75,17 @@ pub(crate) struct BlockingTarget<H> {
 }
 
 impl<H: StageHost> PeerServe for BlockingTarget<H> {
-    fn serve(&self, session: &mut PeerSession, env: &proto::Envelope) -> proto::ResponseEnvelope {
-        self.rt.block_on(self.target.serve(session, env))
+    fn serve(
+        &self,
+        session: &mut PeerSession,
+        stream: u64,
+        env: &proto::Envelope,
+    ) -> proto::ResponseEnvelope {
+        self.rt.block_on(self.target.serve_on(session, stream, env))
+    }
+
+    fn end(&self, session: &mut PeerSession) {
+        self.target.end_session(session);
     }
 }
 
@@ -387,6 +403,17 @@ pub(super) fn serve_peer<S: Wire>(
     mut ready: ReadyPeer,
     stop: &AtomicBool,
 ) {
+    serve_peer_frames(conn, peers, &mut ready, stop);
+    // S2b: whatever ended the session, a windowed stage it left in flight frees its buffers and reservation
+    peers.target.end(&mut ready.session);
+}
+
+fn serve_peer_frames<S: Wire>(
+    conn: &mut Conn<S>,
+    peers: &StoragePeers,
+    ready: &mut ReadyPeer,
+    stop: &AtomicBool,
+) {
     loop {
         match conn.recv_or_wake(stop, None, None) {
             Recv::Closed => return,
@@ -410,7 +437,7 @@ pub(super) fn serve_peer<S: Wire>(
                 let answered = match env {
                     None => continue,
                     Some(Ok(env)) if env.service == service::PEER => {
-                        let resp = peers.target.serve(&mut ready.session, &env);
+                        let resp = peers.target.serve(&mut ready.session, id, &env);
                         send_meta(conn, id, &resp.encode_to_vec())
                     }
                     Some(_) => answer_unsupported(conn, id),
