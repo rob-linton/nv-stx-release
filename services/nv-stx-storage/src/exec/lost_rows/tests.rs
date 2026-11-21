@@ -1122,8 +1122,9 @@ async fn s432_s6r_m3_a_namespace_with_no_pool_on_the_owner_is_counted() {
         Total {
             lost: 1,
             counted: 1,
-            no_data: 0,
-            listed: true
+            missed: Vec::new(),
+            listed: true,
+            retry: false,
         }
     );
     assert!(total.complete());
@@ -1160,7 +1161,8 @@ async fn s432_s6r_m3_an_uncounted_namespace_is_no_data_and_the_total_a_lower_bou
         )),
         "{events:?}"
     );
-    assert_eq!((total.lost, total.counted, total.no_data), (1, 1, 1));
+    assert_eq!((total.lost, total.counted), (1, 1));
+    assert_eq!(total.missed, [other_ns()]);
     assert!(!total.complete(), "a lower bound");
     let total = census(LIVE)
         .run(
@@ -1172,6 +1174,188 @@ async fn s432_s6r_m3_an_uncounted_namespace_is_no_data_and_the_total_a_lower_bou
             &mut Vec::new(),
         )
         .await;
-    assert_eq!((total.counted, total.no_data, total.listed), (1, 0, false));
+    assert_eq!(
+        (total.counted, total.missed.len(), total.listed),
+        (1, 0, false)
+    );
     assert!(!total.complete(), "no list: a lower bound");
+}
+
+/// The namespace list of the M1 cases: `ns()` only.
+struct Listed;
+
+impl NamespaceList for Listed {
+    fn listed(&self) -> Option<Vec<NamespaceScope>> {
+        Some(vec![ns()])
+    }
+}
+
+/// A store whose every page read fails (NO DATA).
+fn failing() -> Store {
+    Store {
+        fail_pages: Some(md::MD_SNAPSHOT_TOO_OLD),
+        ..Store::default()
+    }
+}
+
+/// Members 0x10 (this node) and 0x15 live, 0x20 ([`DEAD`]) dead: this node owns the census and 0x20 is absent.
+fn owned_with_dead() -> View {
+    view(
+        node(LIVE),
+        &set(&[LIVE, 0x15, DEAD]),
+        &set(&[0x15]),
+        &set(&[DEAD]),
+    )
+}
+
+async fn tick(
+    c: &mut LostRows,
+    v: &View,
+    at: Duration,
+    store: &Store,
+    events: &mut Vec<Event>,
+) -> Option<Total> {
+    c.tick(v, at, &Grants, store, &Listed, &[], CENSUS_MAX_ROWS, events)
+        .await
+}
+
+/// M1 DENY: the run to clear that answers NO DATA does not end the clear: no Cleared line, the stale count and the
+/// advisory stand, and the namespace is counted again on the next tick; once that retry counts, ONE Cleared line and
+/// the advisory down; nothing runs after.
+#[tokio::test]
+async fn s432_s6r_m1_a_no_data_clear_is_retried_on_the_next_tick() {
+    let mut c = census(LIVE);
+    let _ = c.states.note(ns(), &counted(2, 0));
+    c.flag.store(true, Ordering::Relaxed);
+    // every member back
+    let back = view(
+        node(LIVE),
+        &set(&[LIVE, 0x15]),
+        &set(&[0x15]),
+        &BTreeSet::new(),
+    );
+    let t0 = MINUTE * 100;
+    let mut events = Vec::new();
+    let total = tick(&mut c, &back, t0, &failing(), &mut events)
+        .await
+        .expect("the run to clear");
+    assert_eq!(total.missed, [ns()]);
+    assert_eq!(errors(&events), 0, "{events:?}");
+    assert!(c.flag.load(Ordering::Relaxed), "the stale advisory stands");
+    let served = Store::default().plain(&entry(0x11, ProtectionState::Protected, &[LIVE], None));
+    let mut events = Vec::new();
+    let total = tick(&mut c, &back, t0 + TICK, &served, &mut events)
+        .await
+        .expect("the retry");
+    assert!(total.retry && total.missed.is_empty(), "{total:?}");
+    assert!(
+        matches!(events.as_slice(), [Event::Cleared(n, _)] if *n == ns()),
+        "{events:?}"
+    );
+    assert!(!c.flag.load(Ordering::Relaxed));
+    let mut events = Vec::new();
+    assert_eq!(
+        tick(&mut c, &back, t0 + TICK * 2, &served, &mut events).await,
+        None
+    );
+    assert!(events.is_empty());
+}
+
+/// M1 / L5 DENY: a NO DATA at the absence crossing is counted again on the next tick, not an hour later: the retry
+/// raises the ERROR. A NO DATA that persists is retried RETRY_FAST times a tick apart, then waits the hour (one WARN an
+/// hour, not one a minute); the next scheduled run starts over.
+#[tokio::test]
+async fn s432_s6r_m1_a_no_data_at_the_crossing_is_retried_on_the_next_tick() {
+    let v = owned_with_dead();
+    let lost = Store::default().plain(&entry(0x11, ProtectionState::Protected, &[DEAD], None));
+    let after = MINUTE * 10;
+    let mut c = census(LIVE);
+    let mut events = Vec::new();
+    assert_eq!(
+        tick(&mut c, &v, Duration::ZERO, &failing(), &mut events).await,
+        None
+    );
+    let total = tick(&mut c, &v, after, &failing(), &mut events)
+        .await
+        .expect("the crossing");
+    assert_eq!(total.missed, [ns()]);
+    assert_eq!(errors(&events), 0);
+    let mut events = Vec::new();
+    let total = tick(&mut c, &v, after + TICK, &lost, &mut events)
+        .await
+        .expect("the retry");
+    assert!(total.retry);
+    assert!(
+        matches!(events.as_slice(), [Event::Raised(n, k)] if *n == ns() && k.lost == 1),
+        "{events:?}"
+    );
+    assert!(c.flag.load(Ordering::Relaxed));
+    assert_eq!(
+        tick(&mut c, &v, after + TICK * 2, &lost, &mut Vec::new()).await,
+        None
+    );
+    // a NO DATA that persists: RETRY_FAST retries a tick apart, then none until the hour
+    let mut c = census(LIVE);
+    let _ = tick(&mut c, &v, Duration::ZERO, &failing(), &mut Vec::new()).await;
+    assert!(
+        tick(&mut c, &v, after, &failing(), &mut Vec::new())
+            .await
+            .is_some()
+    );
+    let mut retries = 0;
+    for m in 1..=30 {
+        if let Some(t) = tick(&mut c, &v, after + MINUTE * m, &failing(), &mut Vec::new()).await {
+            assert!(t.retry && t.missed == [ns()], "minute {m}: {t:?}");
+            retries += 1;
+        }
+    }
+    assert_eq!(retries, RETRY_FAST);
+    // the hourly scheduled run starts the count over
+    let total = tick(
+        &mut c,
+        &v,
+        after + REPEAT_EVERY,
+        &failing(),
+        &mut Vec::new(),
+    )
+    .await
+    .expect("the hourly run");
+    assert!(!total.retry);
+    assert!(
+        tick(
+            &mut c,
+            &v,
+            after + REPEAT_EVERY + TICK,
+            &failing(),
+            &mut Vec::new()
+        )
+        .await
+        .is_some()
+    );
+}
+
+/// M1: a node that stops being the owner drops what it owed: it retries nothing.
+#[tokio::test]
+async fn s432_s6r_m1_a_non_owner_retries_nothing() {
+    let v = owned_with_dead();
+    let mut c = census(LIVE);
+    let _ = tick(&mut c, &v, Duration::ZERO, &failing(), &mut Vec::new()).await;
+    assert!(
+        tick(&mut c, &v, MINUTE * 10, &failing(), &mut Vec::new())
+            .await
+            .is_some()
+    );
+    // 0x05 is live and lower: this node is no longer the owner
+    let other = view(
+        node(LIVE),
+        &set(&[0x05, LIVE, 0x15, DEAD]),
+        &set(&[0x05, 0x15]),
+        &set(&[DEAD]),
+    );
+    for m in 11..20 {
+        assert_eq!(
+            tick(&mut c, &other, MINUTE * m, &failing(), &mut Vec::new()).await,
+            None
+        );
+    }
 }

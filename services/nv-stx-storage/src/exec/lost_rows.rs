@@ -34,6 +34,10 @@
 //!   lower bound and its line says so ([`Total`]).
 //! - **When.** Not every tick ([`Trigger`]): once when a member has been absent for `membership.release_after_ms`, then
 //!   hourly while one stays absent, and once more when none is absent but a namespace still counts lost rows.
+//! - **Retry (M1).** A run that leaves a namespace NO DATA (the crossing's, an hourly one or the one to clear) owes
+//!   that namespace's count: the owner counts the namespaces it missed again on the next tick ([`TICK`]), at most
+//!   [`RETRY_FAST`] times in a row, then hourly until they are counted or another run counts them. A stale lost count
+//!   and its advisory therefore stay up only until a census of that namespace actually counts.
 //!
 //! LOST is a monitoring signal only. Read only: the census holds snapshots, no transaction, and logs counts and IDs.
 
@@ -65,6 +69,9 @@ pub(crate) const CENSUS_MAX_ROWS: u64 = 1_000_000;
 pub(crate) const TICK: Duration = Duration::from_secs(60);
 /// How often the census runs again while a member stays absent.
 pub(crate) const REPEAT_EVERY: Duration = Duration::from_secs(3600);
+/// How many retries in a row of the namespaces a run left NO DATA come one [`TICK`] apart; later ones are
+/// [`REPEAT_EVERY`] apart (a NO DATA that persists is one WARN an hour per namespace, not one a minute).
+pub(crate) const RETRY_FAST: u32 = 5;
 /// The deadline each namespace's grant is minted with (the kernel caps it at its own bound).
 const GRANT_DEADLINE: Duration = Duration::from_secs(120);
 
@@ -633,6 +640,18 @@ pub(crate) struct LostRows {
     absent_after: Duration,
     /// The advisory's flag.
     flag: Arc<AtomicBool>,
+    /// The namespaces the last run left NO DATA, owed a count (M1).
+    retry: Option<Retry>,
+}
+
+/// The namespaces a run missed and when they are tried again.
+#[derive(Debug)]
+struct Retry {
+    namespaces: Vec<NamespaceScope>,
+    /// Runs in a row that missed some of them (the scheduled one included).
+    attempts: u32,
+    /// When the last of them ran (the tick's clock reading).
+    last: Duration,
 }
 
 impl LostRows {
@@ -645,6 +664,7 @@ impl LostRows {
             role: None,
             absent_after,
             flag,
+            retry: None,
         }
     }
 
@@ -728,6 +748,7 @@ impl LostRows {
                 .due(now, &absent, false, Duration::MAX, Duration::MAX);
             self.trigger.forget_runs();
             self.states.forget();
+            self.retry = None;
             self.flag.store(false, Ordering::Relaxed);
             return false;
         }
@@ -738,6 +759,72 @@ impl LostRows {
             self.absent_after,
             REPEAT_EVERY,
         )
+    }
+
+    /// One tick on `v` at `now`: the scheduled run ([`Self::decide`]) over `list`'s namespaces and `pools`, or else a
+    /// due retry of the namespaces the last run left NO DATA (M1); answers the run's [`Total`], `None` when nothing ran.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn tick<S: SnapshotSource>(
+        &mut self,
+        v: &View,
+        now: Duration,
+        grants: &dyn GrantLive,
+        snaps: &S,
+        list: &dyn NamespaceList,
+        pools: &[NamespaceScope],
+        max_rows: u64,
+        events: &mut Vec<Event>,
+    ) -> Option<Total> {
+        let (l, scheduled) = if self.decide(v, now, events) {
+            (listing(list.listed(), pools), true)
+        } else {
+            let namespaces = self.retry_due(now)?;
+            (
+                Listing {
+                    namespaces,
+                    listed: true,
+                },
+                false,
+            )
+        };
+        let mut total = self.run(grants, snaps, &l, v, max_rows, events).await;
+        total.retry = !scheduled;
+        self.settle(&total, now, scheduled);
+        Some(total)
+    }
+
+    /// The namespaces owed a count when their retry is due at `now` (only while this node is the owner).
+    fn retry_due(&self, now: Duration) -> Option<Vec<NamespaceScope>> {
+        let r = self.retry.as_ref()?;
+        if self.role != Some(Role::Owner) {
+            return None;
+        }
+        let wait = if r.attempts <= RETRY_FAST {
+            TICK
+        } else {
+            REPEAT_EVERY
+        };
+        (now.saturating_sub(r.last) >= wait).then(|| r.namespaces.clone())
+    }
+
+    /// Notes what the run at `now` missed: nothing owed when it counted every namespace it tried.
+    fn settle(&mut self, total: &Total, now: Duration, scheduled: bool) {
+        if total.missed.is_empty() {
+            self.retry = None;
+            return;
+        }
+        let attempts = if scheduled {
+            1
+        } else {
+            self.retry
+                .as_ref()
+                .map_or(1, |r| r.attempts.saturating_add(1))
+        };
+        self.retry = Some(Retry {
+            namespaces: total.missed.clone(),
+            attempts,
+            last: now,
+        });
     }
 
     /// One census of each of `listing`'s namespaces against `v`'s liveness: the gauge after each counted namespace,
@@ -767,7 +854,7 @@ impl LostRows {
                     total.lost = total.lost.saturating_add(n.lost);
                     total.counted += 1;
                 }
-                Census::NoData(_) => total.no_data += 1,
+                Census::NoData(_) => total.missed.push(*ns),
             }
             if let Census::Count(n) = &c {
                 tracing::info!(
@@ -822,27 +909,36 @@ pub(crate) fn listing(listed: Option<Vec<NamespaceScope>>, pools: &[NamespaceSco
 }
 
 /// One run's node-level line (M3): the lost rows of the namespaces counted in this run, and what was not counted.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Total {
     /// Lost rows over the namespaces this run counted.
     pub(crate) lost: u64,
     /// Namespaces this run counted.
     pub(crate) counted: usize,
-    /// Namespaces this run tried and got NO DATA for (their last count stands).
-    pub(crate) no_data: usize,
+    /// Namespaces this run tried and got NO DATA for (their last count stands; retried, M1).
+    pub(crate) missed: Vec<NamespaceScope>,
     /// Whether the namespace list was read.
     pub(crate) listed: bool,
+    /// A retry of the namespaces an earlier run missed (M1), not a run over every namespace.
+    pub(crate) retry: bool,
 }
 
 impl Total {
     /// Whether every namespace was counted: when not, `lost` is a lower bound.
     pub(crate) fn complete(&self) -> bool {
-        self.listed && self.no_data == 0
+        self.listed && self.missed.is_empty()
     }
 
-    /// Logs the line: INFO when complete, WARN (a lower bound) when not.
+    /// Logs the line: INFO when complete, WARN (a lower bound) when not; a retry's line names only its counts.
     pub(crate) fn emit(&self) {
-        if self.complete() {
+        if self.retry {
+            tracing::info!(
+                lost = self.lost,
+                namespaces = self.counted,
+                no_data = self.missed.len(),
+                "storage: lost-rows census: retry of the namespaces an earlier run did not count"
+            );
+        } else if self.complete() {
             tracing::info!(
                 lost = self.lost,
                 namespaces = self.counted,
@@ -852,7 +948,7 @@ impl Total {
             tracing::warn!(
                 lost = self.lost,
                 namespaces = self.counted,
-                no_data = self.no_data,
+                no_data = self.missed.len(),
                 listed = self.listed,
                 "storage: lost-rows census: node total is a LOWER BOUND: some namespaces were not counted"
             );
@@ -909,18 +1005,16 @@ pub(crate) fn spawn<S: SnapshotSource>(host: Host<S>) {
                     continue;
                 };
                 let mut events = Vec::new();
-                let mut total = None;
-                if census.decide(&v, host.clock.now(), &mut events) {
-                    let listing = listing(host.list.listed(), &host.pools);
-                    total = Some(host.rt.block_on(census.run(
-                        &*host.grants,
-                        &host.snaps,
-                        &listing,
-                        &v,
-                        CENSUS_MAX_ROWS,
-                        &mut events,
-                    )));
-                }
+                let total = host.rt.block_on(census.tick(
+                    &v,
+                    host.clock.now(),
+                    &*host.grants,
+                    &host.snaps,
+                    &*host.list,
+                    &host.pools,
+                    CENSUS_MAX_ROWS,
+                    &mut events,
+                ));
                 for e in &events {
                     e.emit();
                 }
