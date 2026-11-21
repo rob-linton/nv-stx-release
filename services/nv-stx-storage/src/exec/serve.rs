@@ -3649,6 +3649,14 @@ fn spawn_reclaimer(
     per_pool: Vec<Vec<Allocation>>,
     rt: Handle,
 ) {
+    // LAB DIAGNOSTIC BUILD ONLY (abpf amendment 4, pair C, nv-stx5 21 Nov 2026): no reclaimer thread for the life of the
+    // process (no run_once, no seal_torn), to test whether reclaim's segment scans lengthen the part syncs. Never a
+    // product build, never on main.
+    const LAB_RECLAIM_DEFERRED: bool = true;
+    if LAB_RECLAIM_DEFERRED {
+        tracing::warn!("LAB DIAGNOSTIC BUILD abpf4: the reclaimer is deferred (never started); never a product build");
+        return;
+    }
     let tick = reclaim.tick();
     let spawned = std::thread::Builder::new()
         .name("nvstx-reclaim".into())
