@@ -387,6 +387,8 @@ impl MemTxn<'_> {
         // CP-019's header_of: a system-scope administrative value's owner is all-zero, (P9 9b-3) the bootstrap scope's
         // system rows too, whatever tenant the scope carries; a tenant one's names no namespace (WP-D3-19 task 2, a
         // limits scope's 0x09 document)
+        // (S3.6 slice 1b) and an infrastructure value (the namespace create's NamespaceOwnership 0x02) is owned by no
+        // tenant, whatever pair the scope carries
         // (S4.19 T3) and an infrastructure value's owner is all-zero (a BudgetGrantAdmin scope's 0x0A, 0x12, 0x13 rows)
         let system = nv_stx_metadata::scope_gate::system_owned(self.scope.purpose(), R::FAMILY)
             || R::DOMAIN == nv_stx_metadata::key::DomainClass::Infrastructure;
@@ -717,6 +719,8 @@ impl MetadataAuthority for Mem {
             || scope.purpose() == nv_stx_metadata::authority::ScopePurpose::IngressGroupsWrite
             // (S3.6 slice 1a) and so does a TenantCreate transaction
             || scope.purpose() == nv_stx_metadata::authority::ScopePurpose::TenantCreate
+            // (S3.6 slice 1b) and so does a NamespaceCreate transaction
+            || scope.purpose() == nv_stx_metadata::authority::ScopePurpose::NamespaceCreate
         {
             Some(nv_stx_metadata::scope_gate::ScopeGate::new(scope)?)
         } else {

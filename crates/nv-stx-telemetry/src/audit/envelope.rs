@@ -370,6 +370,7 @@ const DETAILS: Shape = Shape {
         (kinds::MGT_NAMESPACE_KEY_REWRAP_STEP, &LEAF),
         (kinds::MGT_DEVMODE_TEST_CLOCK_FRONTIER_DISCARDED, &LEAF),
         (kinds::MGT_TENANT_CREATED, &MGT_MEMBER),
+        (kinds::MGT_TENANT_NAMESPACE_CREATED, &MGT_MEMBER),
         (kinds::MGT_DEVMODE_TEST_CLOCK_SCRIPT_SET, &LEAF),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
@@ -519,6 +520,7 @@ fn member_number(d: &Details) -> u32 {
             kinds::MGT_DEVMODE_TEST_CLOCK_FRONTIER_DISCARDED
         }
         Details::MgtTenantCreated(_) => kinds::MGT_TENANT_CREATED,
+        Details::MgtTenantNamespaceCreated(_) => kinds::MGT_TENANT_NAMESPACE_CREATED,
         Details::MgtDevmodeTestClockScriptSet(_) => kinds::MGT_DEVMODE_TEST_CLOCK_SCRIPT_SET,
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
@@ -1755,6 +1757,12 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             // SEAM-18 INV-TEL-43: (S3.6 slice 1a) the tenant and its root by their 16-byte IDs, never a name
             ensure(id16(&m.tenant_id), "details.tenant_id")?;
             ensure(id16(&m.root_principal_id), "details.root_principal_id")
+        }
+        Details::MgtTenantNamespaceCreated(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-18 INV-TEL-43: (S3.6 slice 1b) the tenant and the new namespace by their 16-byte IDs, never a name
+            ensure(id16(&m.tenant_id), "details.tenant_id")?;
+            ensure(id16(&m.namespace_id), "details.namespace_id")
         }
         Details::AuzPrincipalCreated(m) => {
             common_ok(m.common.as_ref())?;
