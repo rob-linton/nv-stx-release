@@ -2578,3 +2578,8 @@ mod limits_tests;
 /// fixture and helpers).
 #[path = "../settings_tests.rs"]
 mod settings_tests;
+
+/// S2.19 slice C17: `plugins installations list`, `tenant plugin-installations create|list|show` and `namespace backups
+/// create|show` (their own file, with this module's TLS fixture and helpers).
+#[path = "../c17_tests.rs"]
+mod c17_tests;

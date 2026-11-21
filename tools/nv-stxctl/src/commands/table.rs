@@ -877,6 +877,16 @@ pub(crate) const COMMANDS: &[Command] = &[
         "Deletes a staged artifact no installation references.",
     ),
     node(
+        "plugins.installations.list",
+        &["plugins", "installations", "list"],
+        &[R("system.plugin_installations.list")],
+        &[
+            Arg::opt("--page-size", "page_size"),
+            Arg::opt("--cursor", "cursor"),
+        ],
+        "The node's plugin and provider installations, one page.",
+    ),
+    node(
         "plugins.installations.show",
         &["plugins", "installations", "show"],
         &[R("system.plugin_installations.get")],
@@ -1551,6 +1561,61 @@ pub(crate) const COMMANDS: &[Command] = &[
             Arg::req("--trust-anchor", "spki_base64"),
         ],
         "Verifies one checkpoint of a backup policy's repository against the trust anchor (non-mutating); exits 0 only when it verified, 14 (integrity failure) when it did not.",
+    ),
+    // S2.19 slice C17: the on-demand backup and the tenant plugin installations, cluster authority only
+    cluster(
+        "namespace.backups.create",
+        &["namespace", "backups", "create"],
+        &[R("namespaces.backups.create")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--policy", "backup_policy_id"),
+            KEY,
+        ],
+        "Opens the next Full checkpoint of one of the namespace's backup policies and starts its build.",
+    ),
+    cluster(
+        "namespace.backups.show",
+        &["namespace", "backups", "show"],
+        &[R("namespaces.backups.get")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::pos("checkpoint_id"),
+        ],
+        "One backup checkpoint's state, sequence, kind and barrier.",
+    ),
+    cluster(
+        "tenant.plugin-installations.create",
+        &["tenant", "plugin-installations", "create"],
+        &[R("tenants.plugin_installations.create")],
+        &[
+            CLUSTER,
+            Arg::req("--tenant", "tenant_id"),
+            Arg::pos("digest"),
+            Arg::req("--hooks", "hook_names"),
+            KEY,
+        ],
+        "Installs an admitted release for the tenant, with the hooks its bindings may subscribe (the tenant root only).",
+    ),
+    cluster(
+        "tenant.plugin-installations.list",
+        &["tenant", "plugin-installations", "list"],
+        &[R("tenants.plugin_installations.list")],
+        &[CLUSTER, Arg::req("--tenant", "tenant_id")],
+        "Every plugin installation of the tenant (the tenant root only).",
+    ),
+    cluster(
+        "tenant.plugin-installations.show",
+        &["tenant", "plugin-installations", "show"],
+        &[R("tenants.plugin_installations.get")],
+        &[
+            CLUSTER,
+            Arg::req("--tenant", "tenant_id"),
+            Arg::pos("installation_id"),
+        ],
+        "One plugin installation of the tenant, with its generation as the ETag (the tenant root only).",
     ),
     node(
         "logout",
@@ -3518,6 +3583,11 @@ pub(crate) const VALUES: &[Value] = &[
         "observe",
     ),
     v(
+        "checkpoint_id",
+        "a backup checkpoint ID (ck_…)",
+        "ck_00000000000000000000000001",
+    ),
+    v(
         "checkpoint_seq",
         "a backup checkpoint's sequence, a decimal u64",
         "7",
@@ -3622,6 +3692,11 @@ pub(crate) const VALUES: &[Value] = &[
         "lab-cards",
     ),
     v("heartbeat", "driver or session", "driver"),
+    v(
+        "hook_names",
+        "1-26 distinct hook names, comma-separated, each lowercase words joined by dots",
+        "put.admit,object.committed",
+    ),
     v("hz", "samples per second, 1..=999 (default 99)", "99"),
     v(
         "frontend_token",
