@@ -3879,6 +3879,10 @@ fn handshake<S: Wire>(
 }
 
 /// What a handshake opened: an lb session, or (S4.32 S4) a C4 storage peer session.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one per session, moved once into the session's serve loop; boxing would add an allocation to every lb session"
+)]
 enum Opened {
     Lb(ReadyKeys),
     #[cfg(feature = "data-path")]

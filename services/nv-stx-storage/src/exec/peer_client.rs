@@ -234,6 +234,18 @@ pub(crate) fn stage_once(
     deadline_ms: u64,
 ) -> Result<pp::StageReceipt, StageError> {
     // the coordinator's own oracle: the digest of the bytes it sends, never the record's stated one alone
+    // SEAM-08 §3.3 (S2 M1): a record over the derived inline payload bound needs the windowed path (S2b), not built:
+    // refused, fail closed, never sent inline
+    if s.records
+        .iter()
+        .any(|r| r.payload.len() > peer::MAX_STAGED_PAYLOAD)
+    {
+        tracing::warn!(
+            bound = peer::MAX_STAGED_PAYLOAD,
+            "C4 record over the inline payload bound refused: it needs the windowed path (S2b), not built"
+        );
+        return Err(StageError::NeedsS2b);
+    }
     let mut expect = Vec::with_capacity(s.records.len());
     for r in s.records {
         let sent = sha256(&r.payload);

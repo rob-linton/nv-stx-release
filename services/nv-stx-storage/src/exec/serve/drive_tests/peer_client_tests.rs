@@ -200,26 +200,19 @@ fn mint_for(target: [u8; 16], alloc: [u8; 16], k: &SessionCapKey) -> Vec<u8> {
 }
 
 /// Every write fails as a pool whose `fdatasync` fails (the target answers its code and no receipt).
-struct FailingDrives(Arc<dyn DynDriveIo>, Vec<DriveId>);
+struct FailingDrives(Vec<DriveId>);
 
 impl DriveIo for FailingDrives {
     fn pools(&self) -> &[DriveId] {
-        &self.1
+        &self.0
     }
 
-    fn write(
-        &self,
-        _pool: DriveId,
-        job: WriteJob,
-    ) -> impl core::future::Future<Output = WriteDone> + Send {
-        async move {
-            WriteDone {
-                receipts: Err(nv_stx_errors::NvStxError::builder(
-                    nv_stx_errors::pf::PF_FLUSH_FAILED,
-                )
-                .build()),
-                payloads: job.records.into_iter().map(|r| r.payload).collect(),
-            }
+    async fn write(&self, _pool: DriveId, job: WriteJob) -> WriteDone {
+        WriteDone {
+            receipts: Err(
+                nv_stx_errors::NvStxError::builder(nv_stx_errors::pf::PF_FLUSH_FAILED).build(),
+            ),
+            payloads: job.records.into_iter().map(|r| r.payload).collect(),
         }
     }
 }
@@ -242,7 +235,7 @@ fn storage(tag: &str, n: [u8; 16], failing: bool) -> Storage {
     let set = Arc::new(DriveSet::new(vec![store], DriveConfig::GENERIC).unwrap());
     let real: Arc<dyn DynDriveIo> = Arc::clone(&set) as Arc<dyn DynDriveIo>;
     let drives: Arc<dyn DynDriveIo> = if failing {
-        Arc::new(FailingDrives(real, vec![pool]))
+        Arc::new(FailingDrives(vec![pool]))
     } else {
         real
     };
@@ -712,8 +705,9 @@ fn s432_s4_an_open_breaker_keeps_the_peer_out_of_later_puts() {
     assert_eq!(health.open_count(), 1);
 }
 
-/// DENY, fail closed: a stage that does not fit one inline `StageProtected` frame (SEAM-08 §3.3, 64 KiB) is refused
-/// `NeedsS2b` before anything is sent (the windowed path is slice S2b's), and a slot with it is not re-placed.
+/// DENY, fail closed: a record over the derived inline bound (`MAX_STAGED_PAYLOAD`), and a stage whose records each
+/// fit but whose frame does not fit `FRAME_BODY_MAX` (SEAM-08 §3.3, 64 KiB), are refused `NeedsS2b` before anything
+/// is sent (the windowed path is slice S2b's).
 #[test]
 fn s432_s4_an_over_bound_stage_needs_s2b_and_is_never_sent() {
     let rt = rt();
@@ -737,6 +731,30 @@ fn s432_s4_an_over_bound_stage_needs_s2b_and_is_never_sent() {
             topology_generation: 1,
             capability: mint_for(peer.node, peer.alloc, &key()),
             records: &recs,
+        },
+        5_000,
+    );
+    assert_eq!(got, Err(StageError::NeedsS2b));
+    // two records, each within MAX_STAGED_PAYLOAD, whose frame together is over 64 KiB
+    let mut a = staged(1);
+    a.payload = vec![0x5C; nv_stx_rpc::peer::MAX_STAGED_PAYLOAD];
+    a.payload_sha256 = sha(&a.payload);
+    a.logical_length = a.payload.len() as u64;
+    let mut b = a.clone();
+    b.record_id = record_id(2).to_vec();
+    let two = [a, b];
+    let got = stage_once(
+        &mut s,
+        &StageInput {
+            scope: &sc,
+            stage_id: [0x55; 16],
+            allocation: peer.alloc,
+            role: nv_stx_rpc::peer::role::REPLICA,
+            index: 1,
+            placement_generation: 1,
+            topology_generation: 1,
+            capability: mint_for(peer.node, peer.alloc, &key()),
+            records: &two,
         },
         5_000,
     );

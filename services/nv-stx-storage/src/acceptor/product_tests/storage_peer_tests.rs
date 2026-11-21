@@ -70,18 +70,12 @@ impl DriveIo for NoDrives {
     fn pools(&self) -> &[DriveId] {
         &[]
     }
-    fn write(
-        &self,
-        _: DriveId,
-        job: WriteJob,
-    ) -> impl core::future::Future<Output = WriteDone> + Send {
-        async move {
-            WriteDone {
-                receipts: Err(
-                    nv_stx_errors::NvStxError::builder(nv_stx_errors::err::ERR_INTERNAL).build(),
-                ),
-                payloads: job.records.into_iter().map(|r| r.payload).collect(),
-            }
+    async fn write(&self, _: DriveId, job: WriteJob) -> WriteDone {
+        WriteDone {
+            receipts: Err(
+                nv_stx_errors::NvStxError::builder(nv_stx_errors::err::ERR_INTERNAL).build(),
+            ),
+            payloads: job.records.into_iter().map(|r| r.payload).collect(),
         }
     }
 }
