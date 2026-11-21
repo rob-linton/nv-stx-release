@@ -243,7 +243,8 @@ impl KeysDispatch {
         let Some(route) = KeyRoute::of(row.operation.0) else {
             return Err(early("operation_not_served", err::ERR_FEATURE_PLANNED));
         };
-        // SEAM-17 INV-MGT-10, SEAM-20 INV-ERR-24: the body bound and the Idempotency-Key are judged before anything runs
+        // SEAM-17 INV-MGT-10: the body bound is judged before anything runs
+        // SEAM-20 INV-ERR-24: and so is the Idempotency-Key
         if let BodyKind::Json { max_bytes } = row.body
             && input.body.len() > max_bytes as usize
         {

@@ -642,7 +642,7 @@ fn s414_rotate_and_revoke_refuse_before_anything_is_asked() {
             &b""[..],
             Refused::Code(err::ERR_IDEMPOTENCY_KEY_INVALID),
         ),
-        // SEAM-20 §3.16: 16-128 bytes of [A-Za-z0-9._~-]
+        // 16-128 bytes of [A-Za-z0-9._~-] (SEAM-20 §3.16)
         (
             rotate_path(),
             Ok(Some("too-short")),
