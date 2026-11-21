@@ -731,7 +731,7 @@ fn s219_plan5_the_classifier_maps_answers() {
     // DENY: a principal result outside its form may mean the principal exists: 12, and the line never holds the secret
     for bad in [
         created_doc("gt_0123456789abcdefghjkmnpqrs", NEW_AKID, NEW_SECRET),
-        created_doc(PRINCIPAL, "AKIAAAAAAAAAAAAAAAAB", NEW_SECRET),
+        created_doc(PRINCIPAL, "XXAAAAAAAAAAAAAAAAAB", NEW_SECRET),
         created_doc(PRINCIPAL, NEW_AKID, "bad<secret"),
         created_doc(PRINCIPAL, NEW_AKID, NEW_SECRET) + "x",
         String::new(),
