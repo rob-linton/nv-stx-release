@@ -2,7 +2,7 @@
 // x-nv-stx-seam-version: 1.0
 //
 // SEAM-03 §3.6 record body for SEAM-24 §3.3, §3.16 (S4.18 T5-2): BackupRecord 0xB0 kind 0x08 ImportRecord (`schema_id`
-// 0x034F, a pilot allocation in MD's 0x03xx range, nv-stx 21 Nov 2026) keyed `(kind 0x08, import_id)`, `schema_version`
+// 0x0351, a pilot allocation in MD's 0x03xx range, nv-stx 21 Nov 2026) keyed `(kind 0x08, import_id)`, `schema_version`
 // 1. One operator-directed import into this (the destination) namespace and its ImportAdmission outcome. Decode rules
 // R1, R2 and R4 (§3.6.11); every refusal is MD_VALUE_MALFORMED. Ownership (tenant, namespace) is in the §3.5 value
 // header, never in the body (INV-MD-05). Identifiers, codes and digests only (SEAM-24 INV-BAK-10). Field numbers are

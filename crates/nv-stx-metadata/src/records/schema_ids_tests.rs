@@ -217,7 +217,7 @@ fn every_schema_id_is_unique() {
     // OQ-D0-17 (B) slice 3, pilot HIGH-2 (0x034A-0x034D claimed by open branches): 0x034E is the infrastructure
     // MetaRollLease 0x25 body
     assert_eq!(by_id.get(&0x034E), Some(&vec!["MetaRollLease"]));
-    // S4.18 T5-2 (nv-stx's SEAM-03 grant, 21 November 2026): 0x034F is the namespace BackupRecord 0xB0 kind 0x08
-    // ImportRecord body
-    assert_eq!(by_id.get(&0x034F), Some(&vec!["ImportRecord"]));
+    // S4.18 T5-2 (nv-stx's SEAM-03 S4.18 table, 21 November 2026; 0x034F/0x0350 are nv-stx5's restore rows): 0x0351
+    // is the namespace BackupRecord 0xB0 kind 0x08 ImportRecord body
+    assert_eq!(by_id.get(&0x0351), Some(&vec!["ImportRecord"]));
 }

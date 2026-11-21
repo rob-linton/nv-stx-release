@@ -1,4 +1,4 @@
-//! S4.18 T5-2: ImportRecord `0x034F`. GOLDEN: the two fixtures of `tools/fixture-ref/md_backup_import_body.py` decode
+//! S4.18 T5-2: ImportRecord `0x0351`. GOLDEN: the two fixtures of `tools/fixture-ref/md_backup_import_body.py` decode
 //! to the values built here and re-encode byte for byte. DENY: each v1 rule refused by `encode_body` (and so by every
 //! writer).
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]

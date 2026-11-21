@@ -1,4 +1,4 @@
-# SEAM-03 §3.6 BackupRecord 0xB0 kind 0x08 ImportRecord body v1 (schema_id 0x034F; S4.18 T5-2): golden body fixtures
+# SEAM-03 §3.6 BackupRecord 0xB0 kind 0x08 ImportRecord body v1 (schema_id 0x0351; S4.18 T5-2): golden body fixtures
 # laid from schemas/records/md/backup-import.v1.proto by hand, without a protobuf library, so the Rust codec
 # (crates/nv-stx-metadata/src/records/backup_import.rs) is held to an independent encoder.
 #

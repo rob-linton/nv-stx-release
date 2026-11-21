@@ -51,7 +51,7 @@ pub mod destination_grant;
 pub mod destination;
 // A namespace's backup policy, BackupRecord 0xB0 kind 0x01 (SEAM-24 §3.5.1; S4.18 B4; pilot schema 0x033F).
 // An operator-directed import into this namespace, BackupRecord 0xB0 kind 0x08 (SEAM-24 §3.3, §3.16; S4.18 T5-2;
-// pilot schema 0x034F).
+// pilot schema 0x0351).
 pub mod backup_import;
 pub mod backup_policy;
 // BackupRecord 0xB0 kinds 0x03 BackupState and 0x04 Checkpoint (SEAM-24 §3.3; S4.18 T2-1b; pilot 0x0341/0x0342).

@@ -1,5 +1,5 @@
 //! SEAM-03 §3.6 / SEAM-24 §3.3, §3.16 (S4.18 T5-2): the BackupRecord `0xB0` kind `0x08` ImportRecord body v1
-//! (`schema_id` 0x034F, a pilot allocation in MD's `0x03xx` range, nv-stx 21 Nov 2026), keyed `(kind 0x08, import_id)`.
+//! (`schema_id` 0x0351, a pilot allocation in MD's `0x03xx` range, nv-stx 21 Nov 2026), keyed `(kind 0x08, import_id)`.
 //!
 //! One operator-directed import into this (the destination) namespace: the export it reads, the Destination row of this
 //! namespace it reads it through, the destination kernel's `ImportAdmission` outcome (admitted, or refused with the
@@ -15,7 +15,7 @@ use super::publication::{Body, bad, id};
 use crate::error::MdCodecError;
 
 /// `schema_id` of the ImportRecord body (pilot allocation).
-pub const IMPORT_RECORD_SCHEMA_ID: u16 = 0x034F;
+pub const IMPORT_RECORD_SCHEMA_ID: u16 = 0x0351;
 /// `schema_version` of the ImportRecord body.
 pub const IMPORT_RECORD_SCHEMA_VERSION: u16 = 1;
 /// `state`: admitted by `ImportAdmission` I1-I5; publication not started.
@@ -81,9 +81,8 @@ pub struct ImportRecord {
 
 fn code_ok(c: &str) -> bool {
     let b = c.as_bytes();
-    !b.is_empty()
-        && b.len() <= MAX_CODE
-        && b[0].is_ascii_uppercase()
+    b.len() <= MAX_CODE
+        && b.first().is_some_and(u8::is_ascii_uppercase)
         && b.iter()
             .all(|x| x.is_ascii_uppercase() || x.is_ascii_digit() || *x == b'_')
 }
