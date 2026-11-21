@@ -521,8 +521,9 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
     // the S4.2 broker verbs (XO ruling A, 17 November 2026: search, index list, bucket versions), the S4.19 inventory
     // verbs (tenant, namespace, bucket and user show and list), the S2.19 slice 11 namespace writes (security-profile
     // set, role-bindings grant|revoke), the S2.19 slice 15 bucket plugin-binding verbs (create, show, enable, disable,
-    // config show|set), `api call` of a cluster row, and the login that gives their session and the logout that ends
-    // it; anything else at cluster
+    // config show|set), the S2.19 slice 13 system verbs (membership show|declare|drain|remove, role-bindings grant,
+    // ingress-groups show|frontend-config|apply), `api call` of a cluster row, and the login that gives their session
+    // and the logout that ends it; anything else at cluster
     // authority is refused here, before any connection
     if authority == Authority::Console {
         return console_invocation(&rest, &opts, profile, env);
@@ -538,6 +539,11 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
                 | ["bucket", "versions"]
                 | ["namespace", "security-profile" | "role-bindings", ..]
                 | ["bucket", "plugin-bindings", ..]
+                | [
+                    "system",
+                    "membership" | "role-bindings" | "ingress-groups",
+                    ..
+                ]
                 | ["tenant" | "namespace" | "bucket" | "user", "show" | "list"]
                 | ["login" | "logout"]
                 | ["api", "call", ..]
@@ -568,6 +574,14 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
             | remote::Command::PluginBindingDisable { .. }
             | remote::Command::PluginBindingConfigShow { .. }
             | remote::Command::PluginBindingConfigSet { .. }
+            | remote::Command::MembershipShow
+            | remote::Command::MembershipDeclare { .. }
+            | remote::Command::MembershipDrain { .. }
+            | remote::Command::MembershipRemove { .. }
+            | remote::Command::SystemRoleBindingGrant { .. }
+            | remote::Command::IngressGroupShow { .. }
+            | remote::Command::IngressGroupFrontendConfig { .. }
+            | remote::Command::IngressGroupApply { .. }
             | remote::Command::Inventory(_),
             false,
         ) => Err(format!(
@@ -591,6 +605,14 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
             | remote::Command::PluginBindingDisable { .. }
             | remote::Command::PluginBindingConfigShow { .. }
             | remote::Command::PluginBindingConfigSet { .. }
+            | remote::Command::MembershipShow
+            | remote::Command::MembershipDeclare { .. }
+            | remote::Command::MembershipDrain { .. }
+            | remote::Command::MembershipRemove { .. }
+            | remote::Command::SystemRoleBindingGrant { .. }
+            | remote::Command::IngressGroupShow { .. }
+            | remote::Command::IngressGroupFrontendConfig { .. }
+            | remote::Command::IngressGroupApply { .. }
             | remote::Command::Inventory(_)
             | remote::Command::Login { .. }
             | remote::Command::Logout,
@@ -607,8 +629,9 @@ const CLUSTER_UNSUPPORTED: &str = "authority cluster is not supported by this nv
                                    `racks watch`, `metrics`, `search`, `index list`, `bucket versions`, the `tenant`, \
                                    `namespace`, `bucket` and `user` show and list verbs, `namespace security-profile \
                                    set`, `namespace role-bindings grant|revoke`, `bucket plugin-bindings \
-                                   create|show|enable|disable|config show|config set` and `api call` of a \
-                                   cluster-authority route only";
+                                   create|show|enable|disable|config show|config set`, `system membership \
+                                   show|declare|drain|remove`, `system role-bindings grant`, `system ingress-groups \
+                                   show|frontend-config|apply` and `api call` of a cluster-authority route only";
 
 /// The node and cluster transports' fallback from the selected profile (S7-R2, S7-R3).
 fn remote_fallback(
