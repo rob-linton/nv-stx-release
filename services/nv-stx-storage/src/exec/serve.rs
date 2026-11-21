@@ -115,6 +115,10 @@ mod repository_read;
 // (S4.18 T2-1c-2) CP-005's recovery host methods over this server's publication and metadata authority
 mod recovery;
 
+// (S4.3 slices (a)+(b)) the SCC key-rewrap step through this server's GET engine, store and keys
+#[cfg(feature = "provider-cp-011")]
+mod key_rewrap;
+
 // S6.27: the default PUT write path on the drives' threads, and an object striped over two real CP-014 pools (its S4.12
 // six-pool bed is also the route test's in `exec::tests::put_tests`)
 #[cfg(test)]
@@ -463,6 +467,37 @@ impl DataPath {
     /// S6.29-AIS-L1 option C: [`allocated`] over this node's pools.
     fn allocated(&self, scope: &NamespaceScope) -> bool {
         allocated(&self.pools, scope)
+    }
+
+    /// (S4.18 T2-1e, the SEAM-04 owner's ruling (a)) The kernel READ store scopes of a backup's record read in `ns`:
+    /// one per open pool holding the namespace's allocation, under `capability`, never WRITE; a placement's locator
+    /// selects among them by allocation, as a GET's does. No context is minted: the backup writer's is write-only.
+    pub(crate) fn backup_read_scopes(
+        &self,
+        ns: &NamespaceScope,
+        capability: [u8; 16],
+    ) -> Vec<StoreScope> {
+        self.pools
+            .iter()
+            .filter_map(|p| {
+                let a = allocation_of(
+                    &p.allocations,
+                    *ns.tenant.as_bytes(),
+                    *ns.namespace.as_bytes(),
+                )?;
+                // SEAM-11 INV-TOP-12: a READ scope never doubles as a write grant
+                Some(StoreScope {
+                    capability: nv_stx_types::id::ScopedCapabilityId::from_bytes(capability)
+                        .ok()?,
+                    tenant: ns.tenant,
+                    namespace: ns.namespace,
+                    allocation: AllocationId::from_bytes(a.id).ok()?,
+                    allocation_generation: a.generation,
+                    ops: StoreOps::READ,
+                    writer_epoch: None,
+                })
+            })
+            .collect()
     }
 
     /// S6.27: [`write_scopes`] over this node's pools.

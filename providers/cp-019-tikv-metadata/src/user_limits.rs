@@ -1085,6 +1085,7 @@ where
                 audit_commit_order: at.seq,
                 committed_unix_ms: req.idem.committed_unix_ms,
                 resource_id: Vec::new(),
+                answer: Vec::new(),
             }),
             None,
         )?;

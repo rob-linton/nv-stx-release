@@ -9,6 +9,7 @@
 //!   pure [`validate`] (A1..A13) over those and the session's [`SessionFacts`], and answers the manifest commitment the
 //!   A-commit records, or the refusal. It does no I/O and never writes.
 
+use nv_stx_backup::inventory::ServedSet;
 use nv_stx_backup::manifest;
 use nv_stx_backup::proposal::{
     AcceptanceInputs, BakRefusal, CheckpointProposal, ManifestRead, MdReads, validate,
@@ -37,7 +38,8 @@ pub fn mint_ticket_ids<E: IdEntropy>(
 }
 
 /// What the proposal's session establishes: A1 (the admitted CP-005 session and its release), A2 (the scope its
-/// session ticket names), A8 (the kernel's receipt MAC) and A9 (the kernel's own readback of the stored manifest).
+/// session ticket names), A8 (the kernel's receipt MAC), A9 (the kernel's own readback of the stored manifest) and A13's
+/// served set (S4.18 T2-1e).
 pub struct SessionFacts<'a> {
     /// A1: the proposal came on the admitted CP-005 session.
     pub admitted_session: bool,
@@ -49,6 +51,9 @@ pub struct SessionFacts<'a> {
     pub namespace: NamespaceId,
     /// A9: the kernel's readback (`None`: nothing could be read).
     pub manifest: Option<&'a ManifestRead>,
+    /// A13 (S4.18 T2-1e): the records the kernel served the attempt (`FetchRecords`) and the `rec/` parts it stored for
+    /// it. Storage's host always passes it, an empty set included; `None` only where no `FetchRecords` is hosted.
+    pub served: Option<&'a ServedSet<'a>>,
     /// A8: the kernel's receipt MAC.
     pub mac: &'a dyn ReceiptMac,
     /// SHA-256 from the caller's crypto provider (the kernel has no crypto edge).
@@ -81,6 +86,8 @@ pub fn accept_checkpoint(
         manifest: session.manifest,
         recount: md.recount,
         needed_keys: &md.needed_keys,
+        // SEAM-24 INV-BAK-01: (T2-1e) the inventory and data are the kernel's own served set, never CP-005's word
+        served: session.served,
         mac: session.mac,
         sha256: session.sha256,
     };
