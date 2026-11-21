@@ -29,9 +29,10 @@
 //! shared admission and grant): `target_chain` is exactly `[tenant, namespace, bucket]` and field 6 `path_params` names
 //! the binding as `plugin_binding_id`, re-parsed here (a malformed one is the concealed not-found); an enable has no body,
 //! a disable the body `{"teardown": "drain"}` (`cancel` is S3.6's: `ERR_FEATURE_PLANNED`, never a silent drain); an
-//! enable on a node with no staged release is `EXT_PROVIDER_MISSING`, a disable needs none (SEAM-16 INV-EXT-12). Then
-//! `change_binding` in one transaction, with its `ext.binding.enabled` (action 108) or `ext.binding.disabled` (109)
-//! T1 row. A commit, a change that changed nothing and a replay answer 200 `{"binding_id","generation"}` with the
+//! enable stages the bed's `[dev_gate]` release, else (S2.7 3e, as a create) the binding's own pinned release when its
+//! tree is installed on this node, and is `EXT_PROVIDER_MISSING` when neither is; a disable needs none (SEAM-16
+//! INV-EXT-12). Then `change_binding` in one transaction, with its `ext.binding.enabled` (action 108) or
+//! `ext.binding.disabled` (109) T1 row. A commit, a change that changed nothing and a replay answer 200 `{"binding_id","generation"}` with the
 //! generation as the ETag and the T1 row's `AuditRef`.
 //!
 //! S2.7 task 3 slice 4: `metadata.plugin_bindings.config.get` and `.config.update`, the owner's `GET` and `PATCH
@@ -815,14 +816,6 @@ impl super::ProductHandler {
             Ok(i) => i,
             Err(code) => return refuse(code, id),
         };
-        // SEAM-16 INV-EXT-18: (enable) a build with no staged release enables no binding it cannot enforce; a disable
-        // needs none (INV-EXT-12)
-        let staged = match (change, self.staged_release) {
-            (Change::Enable, None) => {
-                return refuse(nv_stx_errors::ext::EXT_PROVIDER_MISSING, id);
-            }
-            (_, s) => s,
-        };
         let Admitted {
             boot_epoch,
             deadline,
@@ -870,6 +863,30 @@ impl super::ProductHandler {
             commit,
             deadline,
         );
+        // SEAM-16 INV-EXT-18: (enable) a binding is enabled only under a release staged on this node: the bed's
+        // `[dev_gate]` release, else (S2.7 3e, as a create resolves it; S2.6 run 15 F1) the binding's own pinned release
+        // when its tree is installed here, read once under this scope before the change's transaction (a pin that moves
+        // in between is not staged there, so the binding stays `Pending`, fail closed); a disable needs none (INV-EXT-12)
+        let staged = match (change, self.staged_release) {
+            (Change::Enable, None) => {
+                let row = match self.rt.block_on(
+                    nv_stx_cp_019_tikv_metadata::plugin_binding::read_binding(
+                        self.authority.authority(),
+                        &md_scope,
+                        &input.caller.principal,
+                        input.binding,
+                    ),
+                ) {
+                    Ok(b) => b,
+                    Err(e) => return refuse(e.code(), id),
+                };
+                match enable_staged_release(self.releases.as_deref(), &row.release_digest) {
+                    Ok(r) => Some(r),
+                    Err(code) => return refuse(code, id),
+                }
+            }
+            (_, s) => s,
+        };
         let idem = nv_stx_cp_019_tikv_metadata::plugin_binding::CreateIdempotency {
             actor: input.caller.principal,
             key_fingerprint: input.caller.fingerprint,
@@ -1683,6 +1700,27 @@ pub(super) fn pinned_descriptor(
             tracing::info!(%code, "binding config update: the pinned release is not installed here");
         })
         .ok()
+}
+
+/// The release an enable stages when no `[dev_gate]` release is (S2.7 3e, as a binding create resolves it; S2.6 run 15
+/// F1): the release the binding pins, only when its tree is installed and admitted on this node (`installed_release`).
+///
+/// # Errors
+/// `EXT_PROVIDER_MISSING` (no release store, or the release is not on this node), `EXT_PROVIDER_UNAVAILABLE` (its tree
+/// is refused or withdrawn), `MD_VALUE_MALFORMED` (a stored pin that is not 32 bytes).
+pub(super) fn enable_staged_release(
+    releases: Option<&dyn crate::releases::ReleaseStore>,
+    pinned: &[u8],
+) -> Result<[u8; 32], ErrorCode> {
+    let Ok(release) = <[u8; 32]>::try_from(pinned) else {
+        tracing::error!(
+            len = pinned.len(),
+            "binding enable: the stored release pin is not 32 bytes"
+        );
+        return Err(nv_stx_errors::md::MD_VALUE_MALFORMED);
+    };
+    super::installed_release(releases, &release)?;
+    Ok(release)
 }
 
 /// The apply step `update_binding_config` runs on the stored row: the request's `schema_digest` against the binding's

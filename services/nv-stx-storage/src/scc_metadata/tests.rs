@@ -3882,6 +3882,45 @@ fn s27_3e_a_create_stages_only_a_release_installed_on_this_node() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// S2.6 run 15 F1 (XO: MAJOR): under C4 (no `[dev_gate]` release) an enable after a product install stages the binding's
+/// own pinned release, so CP-019's gate makes it `Active` (ALLOW); with no release installed, another release
+/// installed, no release store or a malformed stored pin it is refused and nothing is staged (DENY).
+#[test]
+fn s26_f1_a_c4_enable_stages_the_installed_pin_and_refuses_without_it() {
+    use super::plugin_binding::enable_staged_release;
+    use crate::releases::tests::{Plugin, WORKER, me, scratch};
+    use nv_stx_cp_019_tikv_metadata::plugin_binding::{ReleaseStaging, StagedRelease};
+    use nv_stx_errors::ext::EXT_PROVIDER_MISSING;
+    let root = scratch("scc-enable");
+    let release = Plugin::new(WORKER).install(&root);
+    let store = crate::releases::ReleaseTree::at(&root, me());
+    // ALLOW: the product install's tree stages exactly the pinned release
+    let staged = enable_staged_release(Some(&store), &release).unwrap();
+    assert_eq!(staged, release);
+    assert!(StagedRelease(staged).staged_here(&release));
+    // DENY: nothing installed on this node, the pin not installed here, no store, a pin that is not 32 bytes
+    let empty_root = scratch("scc-enable-empty");
+    let empty = crate::releases::ReleaseTree::at(&empty_root, me());
+    assert_eq!(
+        enable_staged_release(Some(&empty), &release).unwrap_err(),
+        EXT_PROVIDER_MISSING
+    );
+    assert_eq!(
+        enable_staged_release(Some(&store), &[0x42; 32]).unwrap_err(),
+        EXT_PROVIDER_MISSING
+    );
+    assert_eq!(
+        enable_staged_release(None, &release).unwrap_err(),
+        EXT_PROVIDER_MISSING
+    );
+    assert_eq!(
+        enable_staged_release(Some(&store), &release[..31]).unwrap_err(),
+        nv_stx_errors::md::MD_VALUE_MALFORMED
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&empty_root);
+}
+
 /// S2.7 3e: with no `[dev_gate]` release, a binding create may subscribe only to the hooks the binding resolver runs
 /// (put.admit, (S3.8) put.inspect, object.pre-publish, get.admit); any other (object.committed, head.admit) is named
 /// and refused.
