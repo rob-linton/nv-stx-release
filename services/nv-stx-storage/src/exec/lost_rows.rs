@@ -227,7 +227,7 @@ fn classify(e: &RecordDirectoryEntry, v: &View) -> Result<Row, ErrorCode> {
             Ok(Liveness::Unknown) | Err(_) => all_dead = false,
         }
     }
-    // SEAM-03 nv-stx-6e P6 (M2): LOST only when every holder is dead; an unknown holder makes the row UNKNOWN
+    // M2 (SEAM-03 owner nv-stx-6e's P6): LOST only when every holder is dead; an unknown holder makes the row UNKNOWN
     Ok(match &e.stripe {
         None if all_dead => Row::Lost,
         None => Row::Unknown,
