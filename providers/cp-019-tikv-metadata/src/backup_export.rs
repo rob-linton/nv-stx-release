@@ -585,7 +585,16 @@ where
                 lease_id: *lease.as_bytes(),
                 protected_ts: next.snapshot_ts,
             };
-            release(store, &t, &n, &held).await;
+            // SEAM-24 INV-BAK-05: (nv-stx5's ask (a), 22 Nov 2026) a failed release is visible: the lease then holds
+            // the safe point until its TTL; the Failed or Completed record already fences the export's reads
+            if let Err(e) = store.release_reader(&t, &n, &held).await {
+                tracing::warn!(
+                    export = ?export,
+                    lease = ?lease,
+                    code = %e.code(),
+                    "cp-019: an export's snapshot lease was not released after its close; it expires at its TTL"
+                );
+            }
             Ok(ExportClose::Closed)
         }
         Ok(None) => {
