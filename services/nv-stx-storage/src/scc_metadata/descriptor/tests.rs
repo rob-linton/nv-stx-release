@@ -371,6 +371,78 @@ fn unset(path: &str) -> Change {
     Change::Unset { path: path.into() }
 }
 
+/// [`binding_patch`] at a site with no callback runner.
+fn patch(
+    descriptor: Option<&StagedDescriptor>,
+    pinned: &[u8],
+    current: Option<&[u8]>,
+    changes: &[Change],
+) -> Result<(Option<Vec<u8>>, u32), ErrorCode> {
+    binding_patch(descriptor, pinned, current, changes, &bed())
+}
+
+/// S2.9 G2 (SEAM-17 §3.16.6 step 8, INV-MGT-39, as on create): a PATCH under a declared `validate` callback runs it on
+/// the schema-valid merged candidate. ALLOW: a VALID verdict stores the merged settings; the runner was asked once,
+/// for the pinned release in the binding's namespace, with every field of the candidate (the stored one included).
+/// DENY: INVALID is `MGT_FIELD_INVALID`; a runner that fails is `MGT_VALIDATION_UNAVAILABLE`, as is no runner; a
+/// candidate the schema refuses never reaches the callback.
+#[test]
+fn s29_g2_a_patch_runs_the_declared_validate_callback() {
+    let d = with_callback();
+    let digest = d.schema_digest();
+    let stored = Some(&br#"{"mode":"observe"}"#[..]);
+    let change = [set("/max_id_len", json!(8))];
+    // ALLOW
+    let valid = Stub::new(Ok(ValidateVerdict::Valid));
+    let (next, n) = binding_patch(Some(&d), &digest, stored, &change, &site(&valid)).unwrap();
+    assert_eq!(
+        (next.as_deref(), n),
+        (Some(&br#"{"max_id_len":8,"mode":"observe"}"#[..]), 1)
+    );
+    assert_eq!(
+        *valid.asked.lock().unwrap(),
+        vec![(
+            RELEASE,
+            NS,
+            vec!["max_id_len".to_owned(), "mode".to_owned()]
+        )]
+    );
+    // DENY: the callback's refusal, a failed callback, no runner
+    let invalid = Stub::new(Ok(ValidateVerdict::Invalid(vec![
+        nv_stx_extension::rpc::callback::Finding {
+            field_id: "max_id_len".into(),
+            code: "TOO_SHORT_HERE".into(),
+            message: "8 is too short for this bucket".into(),
+        },
+    ])));
+    assert_eq!(
+        binding_patch(Some(&d), &digest, stored, &change, &site(&invalid)),
+        Err(nv_stx_errors::mgt::MGT_FIELD_INVALID)
+    );
+    let failed = Stub::new(Err(ExtError::HookTimeout));
+    assert_eq!(
+        binding_patch(Some(&d), &digest, stored, &change, &site(&failed)),
+        Err(nv_stx_errors::mgt::MGT_VALIDATION_UNAVAILABLE)
+    );
+    assert_eq!(
+        patch(Some(&d), &digest, stored, &change),
+        Err(nv_stx_errors::mgt::MGT_VALIDATION_UNAVAILABLE)
+    );
+    // the schema runs first: a refused candidate never reaches the callback
+    let unasked = Stub::new(Ok(ValidateVerdict::Valid));
+    assert_eq!(
+        binding_patch(
+            Some(&d),
+            &digest,
+            stored,
+            &[set("/max_id_len", json!(2))],
+            &site(&unasked)
+        ),
+        Err(nv_stx_errors::mgt::MGT_FIELD_INVALID)
+    );
+    assert!(unasked.asked.lock().unwrap().is_empty());
+}
+
 /// S2.7 task 3 slice 4, ALLOW: a set merges into the stored values and the candidate is stored canonical, counting one
 /// changed path; an unset removes the field again; a set to the stored value is the same bytes with no changed path (so
 /// CP-019 writes no generation); MD's canonical check accepts every result.
@@ -379,7 +451,7 @@ fn s27g_a_patch_merges_validates_and_counts_changed_values() {
     let d = staged();
     let digest = d.schema_digest();
     let stored = br#"{"mode":"observe"}"#;
-    let (a, n) = binding_patch(
+    let (a, n) = patch(
         Some(&d),
         &digest,
         Some(stored),
@@ -390,10 +462,10 @@ fn s27g_a_patch_merges_validates_and_counts_changed_values() {
     assert_eq!(a, br#"{"max_id_len":16,"mode":"observe"}"#);
     assert_eq!(n, 1);
     nv_stx_metadata::records::binding_settings::check_settings(&a, &digest).unwrap();
-    let (b, n) = binding_patch(Some(&d), &digest, Some(&a), &[unset("/max_id_len")]).unwrap();
+    let (b, n) = patch(Some(&d), &digest, Some(&a), &[unset("/max_id_len")]).unwrap();
     assert_eq!(b.as_deref(), Some(&stored[..]));
     assert_eq!(n, 1);
-    let (c, n) = binding_patch(
+    let (c, n) = patch(
         Some(&d),
         &digest,
         Some(stored),
@@ -402,7 +474,7 @@ fn s27g_a_patch_merges_validates_and_counts_changed_values() {
     .unwrap();
     assert_eq!((c.as_deref(), n), (Some(&stored[..]), 0));
     // the stored values are read, never replaced: an omitted field keeps its value
-    let (e, n) = binding_patch(
+    let (e, n) = patch(
         Some(&d),
         &digest,
         Some(&a),
@@ -424,8 +496,7 @@ fn s27g_a_patch_the_descriptor_refuses_is_refused() {
     let d = staged();
     let digest = d.schema_digest();
     let stored = Some(&br#"{"mode":"observe"}"#[..]);
-    let refused =
-        |changes: &[Change]| binding_patch(Some(&d), &digest, stored, changes).unwrap_err();
+    let refused = |changes: &[Change]| patch(Some(&d), &digest, stored, changes).unwrap_err();
     assert_eq!(
         refused(&[set("/mode", json!("turbo"))]),
         mgt::MGT_FIELD_INVALID
@@ -444,15 +515,15 @@ fn s27g_a_patch_the_descriptor_refuses_is_refused() {
     }
     let cfg = nv_stx_metadata::records::binding_settings::CONFIGLESS_SCOPES_SHA256;
     assert_eq!(
-        binding_patch(Some(&d), &cfg, None, &[set("/mode", json!("observe"))]),
+        patch(Some(&d), &cfg, None, &[set("/mode", json!("observe"))]),
         Err(mgt::MGT_FIELD_INVALID)
     );
-    assert_eq!(binding_patch(Some(&d), &cfg, None, &[]), Ok((None, 0)));
+    assert_eq!(patch(Some(&d), &cfg, None, &[]), Ok((None, 0)));
     // a binding pinning another schema, or a node with no descriptor
     let other = [0xab; 32];
     for desc in [Some(&d), None] {
         assert_eq!(
-            binding_patch(desc, &other, stored, &[set("/mode", json!("observe"))]),
+            patch(desc, &other, stored, &[set("/mode", json!("observe"))]),
             Err(ext::EXT_PROVIDER_MISSING)
         );
     }
@@ -463,7 +534,7 @@ fn s27g_a_patch_the_descriptor_refuses_is_refused() {
         "output_schema_digest": format!("sha256:{}", "cd".repeat(32)), "dependencies": []}]);
     let with_cb = StagedDescriptor::admit(&serde_json::to_vec(&v).unwrap()).unwrap();
     assert_eq!(
-        binding_patch(
+        patch(
             Some(&with_cb),
             &digest,
             stored,
@@ -524,7 +595,7 @@ fn s27g_a_descriptor_with_a_secret_field_refuses_the_patch() {
         assert!(d.has_secret_field(), "{v}");
         for changes in [&change[..], &[]] {
             assert_eq!(
-                binding_patch(Some(&d), &digest, stored, changes),
+                patch(Some(&d), &digest, stored, changes),
                 Err(nv_stx_errors::err::ERR_FEATURE_PLANNED),
                 "{v}"
             );
@@ -540,7 +611,7 @@ fn s27g_a_descriptor_with_a_secret_field_refuses_the_patch() {
     assert!(!unadmitted(named).has_secret_field());
     let d = unadmitted(base);
     assert!(!d.has_secret_field());
-    let (next, count) = binding_patch(Some(&d), &digest, stored, &change).unwrap();
+    let (next, count) = patch(Some(&d), &digest, stored, &change).unwrap();
     assert_eq!(
         (next.as_deref(), count),
         (Some(&br#"{"mode":"enforce"}"#[..]), 1)
