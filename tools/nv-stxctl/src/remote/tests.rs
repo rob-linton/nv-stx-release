@@ -27,12 +27,19 @@ impl ResolvesServerCert for Fixed {
     }
 }
 
+/// A path no earlier run left behind: as `s3::tests::tmp`, the name carries a random OS-CSPRNG nonce besides the
+/// pid and counter (a reused pid under nextest would otherwise find a stale `keys/`), and anything there is removed.
 fn tmp(tag: &str) -> PathBuf {
-    std::env::temp_dir().join(format!(
-        "nvstxctl-remote-{}-{tag}-{}",
+    let mut nonce = [0u8; 8];
+    aws_lc_rs::rand::fill(&mut nonce).unwrap();
+    let nonce = u64::from_le_bytes(nonce);
+    let d = std::env::temp_dir().join(format!(
+        "nvstxctl-remote-{}-{tag}-{}-{nonce:016x}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
-    ))
+    ));
+    let _ = std::fs::remove_dir_all(&d);
+    d
 }
 
 static N: AtomicU32 = AtomicU32::new(0);
