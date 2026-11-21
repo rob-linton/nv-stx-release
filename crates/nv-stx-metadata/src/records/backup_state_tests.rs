@@ -260,3 +260,91 @@ fn t21b_a_body_naming_another_id_than_its_key_is_refused() {
     other.checkpoint_id = vec![0xC5; 16];
     assert_ne!(other.self_key_in(&ns).unwrap(), Some(ck));
 }
+
+fn export(state: ExportState) -> ExportRecord {
+    let completed = state == ExportState::Completed;
+    ExportRecord {
+        export_id: vec![0x84; 16],
+        checkpoint_id: vec![0xC4; 16],
+        policy_id: vec![0xB1; 16],
+        seq: 2,
+        barrier_ts: 2_000,
+        snapshot_ts: 3_000,
+        snapshot_lease: vec![0x5E; 16],
+        expires_at_tso_ms: 90_000,
+        state: state as i32,
+        code: if state == ExportState::Failed {
+            "ERR_SNAPSHOT_EXPIRED".into()
+        } else {
+            String::new()
+        },
+        export_root: "p/nvstx-exp/v1/xp_x/".into(),
+        manifest_digest: completed.then(|| vec![0xD9; 32]),
+        objects: completed.then_some(2),
+        bytes: completed.then_some(10),
+        requested_by: vec![0x9A; 16],
+    }
+}
+
+/// S4.18 T5-1: ExportRecord `EXPORT_RECORD_SCHEMA_ID` (SEAM-24 §3.3 kind `0x07`). ALLOW: each state round-trips. DENY: each v1 rule.
+#[test]
+fn t51_export_record_rules() {
+    for s in [
+        ExportState::Open,
+        ExportState::Completed,
+        ExportState::Failed,
+    ] {
+        let e = export(s);
+        let b = encode_body(&e).unwrap();
+        assert_eq!(decode_body::<ExportRecord>(&b).unwrap(), e);
+    }
+    let mut no_digest = export(ExportState::Completed);
+    no_digest.manifest_digest = None;
+    let mut open_digest = export(ExportState::Open);
+    open_digest.manifest_digest = Some(vec![1; 32]);
+    let mut open_code = export(ExportState::Open);
+    open_code.code = "BAK_X".into();
+    let mut failed_uncoded = export(ExportState::Failed);
+    failed_uncoded.code = String::new();
+    let mut unknown = export(ExportState::Open);
+    unknown.state = 9;
+    let mut no_requester = export(ExportState::Open);
+    no_requester.requested_by = vec![0; 16];
+    let mut no_root = export(ExportState::Open);
+    no_root.export_root = String::new();
+    let mut zero_ts = export(ExportState::Open);
+    zero_ts.snapshot_ts = 0;
+    let mut short_digest = export(ExportState::Completed);
+    short_digest.manifest_digest = Some(vec![1; 31]);
+    for (what, e) in [
+        ("completed without digest", no_digest),
+        ("open with digest", open_digest),
+        ("open with code", open_code),
+        ("failed without code", failed_uncoded),
+        ("unknown state", unknown),
+        ("zero requester", no_requester),
+        ("empty root", no_root),
+        ("snapshot ts 0", zero_ts),
+        ("short digest", short_digest),
+    ] {
+        assert!(encode_body(&e).is_err(), "{what}");
+    }
+}
+
+#[test]
+fn t51_an_export_record_naming_another_id_than_its_key_is_refused() {
+    use crate::authority::ExportRecordKey;
+    let ns = NamespaceScope {
+        tenant: TenantId::from_bytes([1; 16]).unwrap(),
+        namespace: NamespaceId::from_bytes([2; 16]).unwrap(),
+    };
+    let key = ExportRecordKey {
+        export: nv_stx_types::id::ExportId::from_bytes([0x84; 16]).unwrap(),
+    }
+    .encode_in(&ns)
+    .unwrap();
+    let mut e = export(ExportState::Open);
+    assert_eq!(e.self_key_in(&ns).unwrap(), Some(key.clone()));
+    e.export_id = vec![0x85; 16];
+    assert_ne!(e.self_key_in(&ns).unwrap(), Some(key));
+}

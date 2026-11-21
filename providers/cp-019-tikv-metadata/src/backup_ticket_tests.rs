@@ -17,6 +17,10 @@
 #[path = "backup_accept_tests.rs"]
 mod accept;
 
+// S4.18 T5-1: the export open, page and close, over this double and its planted checkpoints
+#[path = "backup_export_tests.rs"]
+mod export;
+
 use super::namespace_profile::{actor, idem, selected};
 use super::*;
 use crate::backup_snapshot::{

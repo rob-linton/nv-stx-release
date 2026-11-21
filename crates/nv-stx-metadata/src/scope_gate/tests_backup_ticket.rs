@@ -312,3 +312,38 @@ fn t21b_backup_ticket_writes_its_actors_record_and_partition_0_only() {
         "0x0B with no actor",
     );
 }
+
+/// S4.18 T5-1: the ExportRecord `0xB0` kind `0x07` the export open and close write. ALLOW: a point get, an
+/// insert-if-absent and a compare-and-set of its own namespace's row. DENY: a plain put, a delete and another
+/// namespace's row.
+#[test]
+fn t51_backup_ticket_reaches_its_own_export_records_only() {
+    use crate::authority::ExportRecordKey;
+    use crate::records::backup_state::ExportRecord;
+    let key = |s: &MetadataScope| {
+        ExportRecordKey {
+            export: nv_stx_types::id::ExportId::from_bytes([0x84; 16]).unwrap(),
+        }
+        .encode(s)
+        .unwrap()
+    };
+    let s = bt_scope(2, Some(actor()));
+    let mut g = ScopeGate::new(&s).unwrap();
+    let own = key(&s);
+    g.get::<ExportRecord>(&own).unwrap();
+    g.put(&own, &ExportRecord::default(), Some(None)).unwrap();
+    scope_violation(
+        g.put(&own, &ExportRecord::default(), None),
+        "plain put of 0x07",
+    );
+    scope_violation(g.delete::<ExportRecord>(&own), "delete of 0x07");
+    let foreign = bt_scope(3, Some(actor()));
+    scope_violation(
+        g.get::<ExportRecord>(&key(&foreign)),
+        "another namespace's 0x07",
+    );
+    scope_violation(
+        g.put(&key(&foreign), &ExportRecord::default(), Some(None)),
+        "another namespace's 0x07 put",
+    );
+}
