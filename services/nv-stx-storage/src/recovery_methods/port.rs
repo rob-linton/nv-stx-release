@@ -390,7 +390,8 @@ where
         self.rt.block_on(self.writer.abandon(b, code))
     }
     fn development(&self) -> bool {
-        self.writer.development
+        // S4.18 F1: the switch is read afresh at each call (the FetchRecords and rec/ paths too), never cached
+        self.writer.development.on()
     }
     fn record_at(
         &self,
