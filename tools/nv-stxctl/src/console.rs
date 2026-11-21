@@ -114,8 +114,11 @@
 //!   `/dev/v1/sessions/{ds}/os-actions` records.
 //! - `console dev artifacts record|list|show <ds> …` (WP-D1-04, [`dev_artifacts`]): the PDK console's
 //!   `/dev/v1/sessions/{ds}/artifacts` records.
-//! - `console dev bundles create|list|show|export <ds> …` (WP-D1-04, S2.13; [`dev_bundles`]): the PDK console's
+//! - `console dev bundles create|list|show|export|restore <ds> …` (WP-D1-04, S2.13, S2.19 slice 7; [`dev_bundles`]): the PDK console's
 //!   `/dev/v1/sessions/{ds}/bundles` reproduction-bundle records.
+//! - `console dev checkpoints create|list|show|restore|export <ds> …`, `console dev explain request|job <ds> <id>` and
+//!   `console dev traces|logs|events query <ds>` (S2.19 plan slice 7, [`dev_planned`]): the PDK console's planned
+//!   `/dev/v1` rows, which it answers `unsupported_feature` (exit 9) until a slice serves them.
 //! - `console dev core-bootstraps record|list|show <ds> …` (WP-D1-04, [`dev_core_bootstraps`]): the PDK console's
 //!   `/dev/v1/sessions/{ds}/core-bootstraps` records of `nv-stx-plugin core bootstrap`.
 //! - `console dev deployments create|list|show <ds> …` (S2.6, [`dev_deployments`]): the PDK console's
@@ -255,6 +258,8 @@ pub(crate) enum ConsoleCommand {
     DevArtifacts(dev_artifacts::DevArtifactsCommand),
     /// `console dev bundles …` (WP-D1-04; [`dev_bundles`]).
     DevBundles(dev_bundles::DevBundlesCommand),
+    /// `console dev checkpoints|explain|traces|logs|events …`, the planned rows (S2.19 plan slice 7; [`dev_planned`]).
+    DevPlanned(dev_planned::DevPlannedCommand),
     /// `console dev core-bootstraps …` (WP-D1-04; [`dev_core_bootstraps`]).
     DevCoreBootstraps(dev_core_bootstraps::DevCoreBootstrapsCommand),
     /// `console dev deployments …` (S2.6; [`dev_deployments`]).
@@ -742,6 +747,14 @@ pub(crate) fn parse_argv_with(
         ["console", "dev", "bundles", rest @ ..] => {
             ConsoleCommand::DevBundles(dev_bundles::parse(rest, &dev_flags)?)
         }
+        ["console", "dev", rest @ ..]
+            if matches!(
+                rest.first(),
+                Some(&("checkpoints" | "explain" | "traces" | "logs" | "events"))
+            ) =>
+        {
+            ConsoleCommand::DevPlanned(dev_planned::parse(rest)?)
+        }
         ["console", "dev", "core-bootstraps", rest @ ..] => {
             ConsoleCommand::DevCoreBootstraps(dev_core_bootstraps::parse(rest, &dev_flags)?)
         }
@@ -940,7 +953,9 @@ pub(crate) fn parse_argv_with(
                  `console trust show|set --file <policy.json> --if-match <generation> [--timestamp \
                  <envelope.dsse.json>]`, `console dev sessions \
                  create|list|show|readiness|capabilities|state|dumps list|dumps capture|processes|profiles start|start|stop|reset|reseed`, `console dev os-actions report|list`, `console dev artifacts \
-                 record|list|show`, `console dev bundles create|list|show`, `console dev core-bootstraps \
+                 record|list|show`, `console dev bundles create|list|show|export|restore`, `console dev checkpoints \
+                 create|list|show|restore|export`, `console dev explain request|job`, `console dev \
+                 traces|logs|events query`, `console dev core-bootstraps \
                  record|list|show`, `console dev deployments create|list|show`, `console dev builds \
                  request|list|show|cancel`, `console dev runs \
                  submit|list|show|cancel`, `console dev faults create|list|show|remove`, `login --username \
@@ -1505,6 +1520,9 @@ pub(crate) fn run(
         ConsoleCommand::DevBundles(d) => {
             return dev_bundles::run(c, d, &host, token.as_deref(), out, err);
         }
+        ConsoleCommand::DevPlanned(d) => {
+            return dev_planned::run(c, d, &host, token.as_deref(), out, err);
+        }
         ConsoleCommand::DevCoreBootstraps(d) => {
             return dev_core_bootstraps::run(c, d, &host, token.as_deref(), out, err);
         }
@@ -1648,6 +1666,7 @@ mod dev_core_bootstraps;
 mod dev_deployments;
 mod dev_faults;
 mod dev_os_actions;
+mod dev_planned;
 mod dev_runs;
 mod dev_sessions;
 mod devices_desired;
@@ -1670,7 +1689,7 @@ pub(crate) use devices_set::SWITCHES as VALUELESS_SWITCHES;
 /// The console sub-commands' usage texts (`<prefix> serves `<verb> …`, …`), which `crate::commands`'s tests hold to
 /// the command table (S2.19 slice 1a).
 #[cfg(test)]
-pub(crate) const SUB_USAGES: [&str; 18] = [
+pub(crate) const SUB_USAGES: [&str; 19] = [
     admins::USAGE,
     me::USAGE,
     system::USAGE,
@@ -1681,6 +1700,7 @@ pub(crate) const SUB_USAGES: [&str; 18] = [
     dev_deployments::USAGE,
     dev_faults::USAGE,
     dev_os_actions::USAGE,
+    dev_planned::USAGE,
     dev_runs::USAGE,
     dev_sessions::USAGE,
     devices_desired::USAGE,
