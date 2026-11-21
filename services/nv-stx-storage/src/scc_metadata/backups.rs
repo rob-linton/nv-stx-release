@@ -1,6 +1,7 @@
 //! S4.18 T2-1d-3b: storage's answers to CP-005's two backup inner operations (host method 0x0101), each relayed by the
-//! agent only inside its own route (`nv_stx_mgmt_api::dispatch::BOUND_INNER_OPERATIONS`). Backups cover inline,
-//! unencrypted namespaces; others are refused until slice e.
+//! agent only inside its own route (`nv_stx_mgmt_api::dispatch::BOUND_INNER_OPERATIONS`). Backups cover
+//! unencrypted namespaces, inline and pool-stored objects; namespaces with encrypted objects or encryption profiles are
+//! refused until slice e-2.
 //!
 //! **`metadata.backup.open`** (`POST /v1/namespaces/{namespace_id}/backups`, audit code 118), in this order, each
 //! refusal before anything after it is read or written:
