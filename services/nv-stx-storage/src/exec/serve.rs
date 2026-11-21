@@ -109,8 +109,8 @@ mod placement;
 // S4.4 slice 2 (WP-D3-04 task 1): background scrub of every opened pool's sealed segments (`[scrub] bytes_per_s`)
 mod scrub;
 
-// (S4.18 B3a) the SCC repository.get handler's read through this server's GET engine
-#[cfg(feature = "dev-gate")]
+// (S4.18 B3a) the SCC repository.get handler's read through this server's GET engine ((F1) `backup-loopback` builds)
+#[cfg(feature = "backup-loopback")]
 mod repository_read;
 // (S4.18 T2-1c-2) CP-005's recovery host methods over this server's publication and metadata authority
 mod recovery;
