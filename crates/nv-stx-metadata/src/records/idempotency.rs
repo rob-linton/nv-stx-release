@@ -20,6 +20,12 @@ pub const IDEMPOTENCY_SCHEMA_ID: u16 = 0x032E;
 pub const IDEMPOTENCY_SCHEMA_VERSION: u16 = 1;
 /// The longest `operation`, in bytes (SEAM-17 §3.2 operation names).
 pub const MAX_OPERATION_BYTES: usize = 128;
+/// (S4.3) The longest stored `answer` (field 13), in bytes.
+pub const MAX_ANSWER_BYTES: usize = 512;
+/// (S4.3) The `status` of a two-phase route's record between its admit and its finish: the step was admitted (its
+/// audit row committed) and its answer is not stored yet. A replay under the same key and digest is answered "in
+/// progress", never the step's outcome.
+pub const STATUS_ADMITTED: u32 = 202;
 /// The outbox partitions an audit position may name (SEAM-03 §3.12, `OUTBOX_PARTITIONS`).
 const PARTITIONS: u32 = 256;
 
@@ -62,6 +68,10 @@ pub struct IdempotencyRecord {
     /// (field 12) The 16-byte ID of the resource the mutation created, which a replay answers; empty when it created none.
     #[prost(bytes = "vec", tag = "12")]
     pub resource_id: Vec<u8>,
+    /// (field 13, S4.3) The stored answer body of a two-phase route (the key-rewrap step), which a replay answers
+    /// verbatim; at most [`MAX_ANSWER_BYTES`], empty for every one-phase route and under [`STATUS_ADMITTED`].
+    #[prost(bytes = "vec", tag = "13")]
+    pub answer: Vec<u8>,
 }
 
 /// The key's `idem_key` for a key fingerprint: its 16 lowercase hex characters.
@@ -160,6 +170,14 @@ impl Body for IdempotencyRecord {
                 &self.resource_id,
                 "idempotency resource_id is not a 16-byte non-zero id",
             )?;
+        }
+        // SEAM-20 INV-ERR-24: (S4.3) a bounded stored answer, and none while the step is only admitted
+        if self.answer.len() > MAX_ANSWER_BYTES
+            || (self.status == STATUS_ADMITTED && !self.answer.is_empty())
+        {
+            return Err(bad(
+                "idempotency answer is over its bound or stored while admitted",
+            ));
         }
         Ok(())
     }
@@ -276,6 +294,7 @@ mod tests {
             audit_commit_order: 1,
             committed_unix_ms: 1_800_000_000_000,
             resource_id: Vec::new(),
+            answer: Vec::new(),
         }
     }
 
@@ -297,6 +316,39 @@ mod tests {
             };
             assert!(encode_body(&r).is_err());
             let wire = prost::Message::encode_to_vec(&r);
+            assert!(decode_body::<IdempotencyRecord>(&wire).is_err());
+        }
+    }
+
+    /// (S4.3) Field 13: ALLOW an admitted (202) record with no answer and a finished (200) one whose answer is at most
+    /// 512 bytes, each round-tripping. DENY an
+    /// answer of 513 bytes, and an answer stored while admitted.
+    #[test]
+    fn s43_answer_is_bounded_and_absent_while_admitted() {
+        let admitted = IdempotencyRecord {
+            status: STATUS_ADMITTED,
+            ..rec()
+        };
+        let finished = IdempotencyRecord {
+            answer: vec![b'x'; MAX_ANSWER_BYTES],
+            ..rec()
+        };
+        for r in [&admitted, &finished] {
+            let bytes = encode_body(r).unwrap();
+            assert_eq!(&decode_body::<IdempotencyRecord>(&bytes).unwrap(), r);
+        }
+        for bad in [
+            IdempotencyRecord {
+                answer: vec![b'x'; MAX_ANSWER_BYTES + 1],
+                ..rec()
+            },
+            IdempotencyRecord {
+                answer: b"{}".to_vec(),
+                ..admitted.clone()
+            },
+        ] {
+            assert!(encode_body(&bad).is_err());
+            let wire = prost::Message::encode_to_vec(&bad);
             assert!(decode_body::<IdempotencyRecord>(&wire).is_err());
         }
     }
