@@ -5,8 +5,10 @@
 //! 1. Only a self-marked [`ScopePurpose::BackupTicket`] scope whose actor is the request's (`MD_SCOPE_VIOLATION`).
 //! 2. An `Export` snapshot lease of the scope's namespace is registered at one fresh timestamp `T` (the live snapshot,
 //!    the SEAM-24 owner's ruling Q7(b)), for [`EXPORT_LEASE_TTL`] and never renewed.
-//! 3. At `T`, before anything is written: XO R6 (`backup_snapshot::probe`): an export reads inline, unencrypted
-//!    namespaces only (`ERR_FEATURE_PLANNED`, nothing written, the lease released).
+//! 3. At `T`, before anything is written: XO R6 as narrowed by S4.18 T5-1b: an export reads unencrypted namespaces
+//!    only: a live encrypted or keyed RecordDirectory `0x22` row, or any SupersedingEnvelope `0x26` row, is
+//!    `ERR_FEATURE_PLANNED` (nothing written, the lease released) until T5-1c. Unencrypted pool records (replica and
+//!    erasure-coded) are allowed: storage reads their payloads through the GET engine.
 //! 4. One transaction: a replay of the request's Idempotency `0x0B` key answers the first export (another binding digest
 //!    is `ERR_IDEMPOTENCY_KEY_REUSED`); the source Checkpoint `0x04` must be there and of the request's policy
 //!    (`ERR_CONCEALED_NOT_FOUND`) and `Accepted` (`ERR_FAILED_PREREQUISITE`); the ExportRecord is inserted `Open`
@@ -17,10 +19,21 @@
 //! **Read** ([`export_page`]): one page of the export's logical objects at `T`, under the lease (checked to protect
 //! exactly `T` before and after the reads, `MD_LEASE_FENCED` otherwise, as the checkpoint page). It walks the namespace's
 //! ObjectHead `0x10` rows (top level and in object groups) in key order, keeps each head whose current entry is an
-//! object, and reads that version `0x11` at `T`. Every row passes the §3.5 owner check (`decode_record`). It answers the
-//! bucket name, the object key and the version body: the caller decodes the payload; no record byte, RecordId, envelope
-//! or key reference leaves here (SEAM-03 §3.21 export read set; SEAM-24 INV-BAK-20). A version that is not inline (a
-//! namespace with records is refused at the open) or not the null version is `ERR_FEATURE_PLANNED`.
+//! object, and reads that version `0x11` at `T` (the current version only, the SEAM-24 owner's ruling Q2: a versioned
+//! bucket's older versions are not exported). A head whose current entry is a delete marker is skipped and counted
+//! (`skipped_delete_markers`), never exported. Every row passes the §3.5 owner check (`decode_record`). It answers the
+//! bucket's ID and name, the object key, the version's generation and the version body: the caller decodes the payload
+//! (an inline one from the body, a pool one through the GET engine at `T`, [`export_snapshot`]); no record byte,
+//! RecordId, envelope or key reference leaves here (SEAM-03 §3.21 export read set; SEAM-24 INV-BAK-20).
+//!
+//! **Size pass** ([`export_oversize`], S4.18 T5-1b, the SEAM-24 owner's ruling Q1 (a) and follow-up (1)): one walk of
+//! the same heads at the same `T`, under the same lease checks, counting the current objects over a limit, so storage
+//! refuses the whole export before its first package object is written.
+//!
+//! **Snapshot** ([`export_snapshot`], S4.18 T5-1b, the SEAM-24 owner's design condition (a)/(b)): a raw snapshot at the
+//! export's own `T` only, taken from its live, owner-checked ExportRecord and opened only while its lease protects
+//! exactly `T` (and, with a broker lease, above the safe point); a fenced or expired lease is `MD_LEASE_FENCED`, never an
+//! empty read (TiKV answers EMPTY below its GC safe point).
 //!
 //! **Close** ([`TikvAuthority::close_export`]): the export's `Open` record moves to `Completed` (digest and counts) or
 //! `Failed` (code) by compare-and-set, then its lease is released; a record that is not `Open` is [`ExportClose::NotOpen`]
@@ -46,17 +59,15 @@ use nv_stx_metadata::records::backup_state::{
 use nv_stx_metadata::records::deployment_gc::LeaseKind;
 use nv_stx_metadata::records::idempotency::{IdempotencyRecord, idem_key_of};
 use nv_stx_metadata::records::policy_state::BucketRecord;
-use nv_stx_metadata::records::publication::{
-    EntryKind, ObjectHead, ObjectVersion, PublicVersionKind,
-};
+use nv_stx_metadata::records::publication::{EntryKind, ObjectHead, ObjectVersion};
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::id::{
-    BackupPolicyId, CheckpointId, ExportId, InternalGenerationId, MvccLeaseId, NamespaceId,
-    TenantId,
+    BackupPolicyId, BucketId, CheckpointId, ExportId, InternalGenerationId, MvccLeaseId,
+    NamespaceId, TenantId,
 };
 
 use crate::authority::{TikvAuthority, decode_record};
-use crate::backup_snapshot::{has_live_record, probe, ticket_ns, walk};
+use crate::backup_snapshot::{has_encrypted_record, has_superseding_envelope, ticket_ns, walk};
 use crate::backup_ticket::{ReaderLeases, release};
 use crate::count_versions::{leased_ts, within};
 use crate::gc_safepoint::{NamespaceLease, physical_ms};
@@ -171,11 +182,14 @@ pub enum ExportClose {
     NotOpen,
 }
 
-/// One exported object as read at `T`: its bucket's name, its key and its current version.
+/// One exported object as read at `T`: its bucket's ID and name, its key, and its current version and that version's
+/// generation (the GET engine reads a pool payload by `VersionSelector::Generation` at `T`, never the latest).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExportedObject {
+    pub bucket: BucketId,
     pub bucket_name: Vec<u8>,
     pub key: Vec<u8>,
+    pub generation: InternalGenerationId,
     pub version: ObjectVersion,
 }
 
@@ -187,6 +201,9 @@ pub struct ExportPageRows {
     pub objects: Vec<ExportedObject>,
     /// Where the next page starts (`after`); `None`: the export is complete.
     pub next: Option<Vec<u8>>,
+    /// The heads this page walked whose current entry is a delete marker: skipped, never exported (the SEAM-24 owner's
+    /// ruling Q2). A head walked again by the next page (one that did not fit) is counted there, not here.
+    pub skipped_delete_markers: u64,
 }
 
 fn violation() -> MdError {
@@ -267,6 +284,35 @@ impl TikvAuthority {
     ) -> Result<ExportPageRows, MdError> {
         export_page(self, scope, export, after, limit, max_bytes).await
     }
+
+    /// (S4.18 T5-1b) The export's current objects over `limit` at its `T` ([`export_oversize`]).
+    ///
+    /// # Errors
+    /// As [`export_oversize`].
+    pub async fn export_oversize<F>(
+        &self,
+        scope: &MetadataScope,
+        export: ExportId,
+        limit: u64,
+        skip: F,
+    ) -> Result<u64, MdError>
+    where
+        F: Fn(&[u8], &[u8]) -> bool + Sync,
+    {
+        export_oversize(self, scope, export, limit, skip).await
+    }
+
+    /// (S4.18 T5-1b) Whether the export's lease still protects its `T` ([`export_leased`]).
+    ///
+    /// # Errors
+    /// As [`export_leased`].
+    pub async fn export_leased(
+        &self,
+        scope: &MetadataScope,
+        export: ExportId,
+    ) -> Result<u64, MdError> {
+        export_leased(self, scope, export).await
+    }
 }
 
 /// [`TikvAuthority::open_export`] over any store.
@@ -313,10 +359,12 @@ where
     let at = lease.protected_ts;
     let deadline = scope.deadline();
     let (_, mut snap) = store.raw_snapshot(Some(at)).await?;
-    // SEAM-24 INV-BAK-20: (XO R6) T5-1 exports inline, unencrypted namespaces only; refused before any write
-    // (merge with e-2: the shared probe no longer refuses encrypted or keyed records, so the export checks for any record)
-    if probe(&mut snap, t, n, deadline).await?.planned
-        || has_live_record(&mut snap, t, n, deadline).await?
+    // SEAM-24 INV-BAK-20: (XO R6, narrowed by T5-1b) an export reads unencrypted namespaces only, until T5-1c: any 0x26
+    // (a re-wrapped record) or a live encrypted or keyed 0x22 row refuses before any write. Unencrypted pool records,
+    // replica and erasure-coded, are read through the GET engine (storage), so the shared probe's stripe refusal (a
+    // backup's raw copy has no EC codec) does not apply here
+    if has_superseding_envelope(&mut snap, t, n, deadline).await?
+        || has_encrypted_record(&mut snap, t, n, deadline).await?
     {
         return Err(code(err::ERR_FEATURE_PLANNED));
     }
@@ -620,10 +668,9 @@ async fn bucket_names<P: crate::lb_adapter::PolicySnapshot>(
 ///
 /// # Errors
 /// `MD_SCOPE_VIOLATION` for another purpose, or an `after` outside the scope's namespace; `MD_LEASE_FENCED` for an
-/// export that is not open or a lease that no longer protects `T`, before or after the reads; `ERR_FEATURE_PLANNED`
-/// for a version that is not inline or not the null version; `ERR_LIMIT_EXCEEDED` for one object past `max_bytes`;
-/// `MD_VALUE_MALFORMED` for a row that fails the owner check or names an unknown bucket; `MD_DEADLINE`; the store's
-/// class.
+/// export that is not open or a lease that no longer protects `T`, before or after the reads; `ERR_LIMIT_EXCEEDED`
+/// for one object past `max_bytes`; `MD_VALUE_MALFORMED` for a row that fails the owner check, names an unknown bucket,
+/// or a version that is not the head's object; `MD_DEADLINE`; the store's class.
 pub(crate) async fn export_page<S: SnapshotSource>(
     src: &S,
     scope: &MetadataScope,
@@ -660,6 +707,9 @@ pub(crate) async fn export_page<S: SnapshotSource>(
     // snapshot's); each kept head's version is read after the walk
     let mut heads: Vec<(ObjectHeadKey, InternalGenerationId, Vec<u8>)> = Vec::new();
     let (mut bytes, mut next, mut before) = (0usize, None, false);
+    // delete markers walked, and of them those before the last kept head (a page that stops before a head that does
+    // not fit resumes after the last kept one, so the markers between are walked, and counted, again by the next page)
+    let (mut markers, mut markers_kept) = (0u64, 0u64);
     for f in [FAMILY_OBJECT_GROUP] {
         let (lo, hi) = family_range(&h, f)?;
         let start = match &resume {
@@ -677,12 +727,18 @@ pub(crate) async fn export_page<S: SnapshotSource>(
             }
             // SEAM-03 INV-MD-05: every head passes the owner check
             let head = decode_record::<ObjectHead>(k, v)?.record;
+            // SEAM-24 INV-BAK-20: (the owner's ruling Q2) a current delete marker is omitted and counted, never exported
+            if head.current_kind == EntryKind::DeleteMarker as i32 {
+                markers = markers
+                    .checked_add(1)
+                    .ok_or_else(|| malformed("marker count"))?;
+                return Ok(true);
+            }
             if head.current_kind != EntryKind::Object as i32 {
                 return Ok(true);
             }
             let hk = ObjectHeadKey::decode_tail(&mut tail)?;
-            let generation = InternalGenerationId::from_bytes(id16(&head.current, "head current")?)
-                .map_err(|_| malformed("head current is not a generation"))?;
+            let generation = head_generation(&head)?;
             let size = k
                 .len()
                 .saturating_add(usize::try_from(head_len(&head)).unwrap_or(usize::MAX));
@@ -700,6 +756,7 @@ pub(crate) async fn export_page<S: SnapshotSource>(
                 generation,
                 Placement::HEADS_GROUPED.store_key(k.to_vec()),
             ));
+            markers_kept = markers;
             Ok(heads.len() < limit)
         })
         .await?;
@@ -712,34 +769,21 @@ pub(crate) async fn export_page<S: SnapshotSource>(
             break;
         }
     }
+    let skipped_delete_markers = if before { markers_kept } else { markers };
     let mut objects = Vec::with_capacity(heads.len());
     for (hk, generation, _) in heads {
         within(deadline)?;
         let name = names
             .get(hk.bucket.as_bytes())
             .ok_or_else(|| malformed("an object of a bucket the namespace does not hold"))?;
-        let vk = ObjectVersionKey {
-            bucket: hk.bucket,
-            key: hk.key.clone(),
-            generation,
-        }
-        .encode_in(&ns)?;
-        let raw = crate::lb_adapter::PolicySnapshot::get(&mut snap, vk.clone())
-            .await?
-            .ok_or_else(|| malformed("a head names a version that is not there"))?;
-        let version = decode_record::<ObjectVersion>(&vk, &raw)?.record;
-        // SEAM-24 INV-BAK-20: (XO R6) inline null versions only; a version in records is never exported half-read
-        if version.public_version != PublicVersionKind::Null as i32 {
-            return Err(code(err::ERR_FEATURE_PLANNED));
-        }
-        if version.inline().is_none()
-            && (version.logical_length != 0 || version.manifest_root.is_some())
-        {
-            return Err(code(err::ERR_FEATURE_PLANNED));
-        }
+        let version = version_at(&mut snap, &ns, &hk, generation).await?;
+        // SEAM-24 INV-BAK-20: (T5-1b) the current version of any kind of payload, inline or in pool records, null or
+        // versioned; storage decodes a pool payload through the GET engine at T, by this generation
         objects.push(ExportedObject {
+            bucket: hk.bucket,
             bucket_name: name.clone(),
             key: hk.key.as_bytes().to_vec(),
+            generation,
             version,
         });
     }
@@ -752,10 +796,162 @@ pub(crate) async fn export_page<S: SnapshotSource>(
         snapshot_ts: at,
         objects,
         next,
+        skipped_delete_markers,
     })
 }
 
-/// The bytes a head's object adds to a page: its logical length (inline payloads are whole objects).
+/// The generation a head's current entry names.
+fn head_generation(head: &ObjectHead) -> Result<InternalGenerationId, MdError> {
+    InternalGenerationId::from_bytes(id16(&head.current, "head current")?)
+        .map_err(|_| malformed("head current is not a generation"))
+}
+
+/// The object version `generation` of head `hk` in `snap`, owner-checked, and required to be that object's version.
+async fn version_at<P: crate::lb_adapter::PolicySnapshot>(
+    snap: &mut P,
+    ns: &NamespaceScope,
+    hk: &ObjectHeadKey,
+    generation: InternalGenerationId,
+) -> Result<ObjectVersion, MdError> {
+    let vk = ObjectVersionKey {
+        bucket: hk.bucket,
+        key: hk.key.clone(),
+        generation,
+    }
+    .encode_in(ns)?;
+    let raw = crate::lb_adapter::PolicySnapshot::get(snap, vk.clone())
+        .await?
+        .ok_or_else(|| malformed("a head names a version that is not there"))?;
+    let version = decode_record::<ObjectVersion>(&vk, &raw)?.record;
+    // the head's current entry is an object, so its version is one, of that generation (never a marker's body)
+    if version.kind != EntryKind::Object as i32
+        || version.generation.as_slice() != generation.as_bytes()
+    {
+        return Err(malformed("a head's current version is not its object"));
+    }
+    Ok(version)
+}
+
+/// The bytes a head's object adds to a page: its logical length (the page answers every payload, decoded).
 fn head_len(head: &ObjectHead) -> u64 {
     head.summary.as_ref().map_or(0, |s| s.logical_length)
+}
+
+/// The open export's `T` and lease from its own record, read under `scope` (its namespace's key only, owner-checked):
+/// `MD_LEASE_FENCED` for a record that is absent (another namespace's is never under this key), not `Open`, or whose
+/// lease no longer protects exactly `T`.
+async fn export_lease<S: SnapshotSource>(
+    src: &S,
+    scope: &MetadataScope,
+    export: ExportId,
+) -> Result<(TenantId, NamespaceId, u64, MvccLeaseId), MdError> {
+    let (t, n) = ticket_ns(scope)?;
+    within(scope.deadline())?;
+    // SEAM-24 INV-BAK-20: (design (b)) T and the namespace come only from the export's own live, owner-checked record
+    let e = export_record(src, scope, export)
+        .await?
+        .ok_or_else(fenced)?;
+    let (at, lease) = leased(src, &t, &n, &e).await?;
+    Ok((t, n, at, lease))
+}
+
+/// (S4.18 T5-1b) Whether `export`'s lease still protects exactly its `T` now (storage re-checks it after the payload
+/// reads of every page): `T`, or `MD_LEASE_FENCED`.
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION` for another purpose; `MD_LEASE_FENCED`; `MD_DEADLINE`; the store's class.
+pub(crate) async fn export_leased<S: SnapshotSource>(
+    src: &S,
+    scope: &MetadataScope,
+    export: ExportId,
+) -> Result<u64, MdError> {
+    export_lease(src, scope, export)
+        .await
+        .map(|(_, _, at, _)| at)
+}
+
+/// (S4.18 T5-1b) A raw snapshot at `export`'s own `T` (module docs "Snapshot"): the GET engine reads a pool payload in
+/// it, so a version published after the export opened is never seen.
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION` for another purpose; `MD_LEASE_FENCED` for an absent, closed or fenced export (before any
+/// pinned read), or a `T` at or below this broker's SafePoint; `MD_DEADLINE`; the store's class.
+pub(crate) async fn export_snapshot<S: SnapshotSource>(
+    src: &S,
+    scope: &MetadataScope,
+    export: ExportId,
+) -> Result<(u64, S::Raw), MdError> {
+    let (_, _, at, _) = export_lease(src, scope, export).await?;
+    // SEAM-03 OD-MD-35: (design (a)) a pinned read at or below the SafePoint answers EMPTY: fenced, never "absent"
+    if let Some(gc) = src.gc_lease() {
+        gc.check_read_ts(at).map_err(|_| fenced())?;
+    }
+    let (ts, raw) = src.raw_snapshot(Some(at)).await?;
+    if ts != at {
+        return Err(fenced());
+    }
+    Ok((at, raw))
+}
+
+/// (S4.18 T5-1b) The current objects of `export` at its `T` whose logical length is over `limit` (module docs "Size
+/// pass"), counted; an object `skip` names by its bucket name and key (storage's destination repository and package
+/// keys, never exported) is not counted. Delete markers are not objects.
+///
+/// # Errors
+/// As [`export_page`]: `MD_SCOPE_VIOLATION`; `MD_LEASE_FENCED` before or after the walk; `MD_VALUE_MALFORMED`;
+/// `MD_DEADLINE`; the store's class.
+pub(crate) async fn export_oversize<S, F>(
+    src: &S,
+    scope: &MetadataScope,
+    export: ExportId,
+    limit: u64,
+    skip: F,
+) -> Result<u64, MdError>
+where
+    S: SnapshotSource,
+    F: Fn(&[u8], &[u8]) -> bool + Sync,
+{
+    let (t, n, at, lease) = export_lease(src, scope, export).await?;
+    let deadline = scope.deadline();
+    let h = ScopeHeader::namespace(t.as_bytes(), n.as_bytes())?;
+    // SEAM-24 INV-BAK-20: (the owner's follow-up (1)) the same snapshot the pages read: the export's T, under its lease
+    let (_, mut snap) = src.raw_snapshot(Some(at)).await?;
+    let names = bucket_names(&mut snap, &h, deadline).await?;
+    let mut over = 0u64;
+    let (lo, hi) = family_range(&h, FAMILY_OBJECT_GROUP)?;
+    walk(&mut snap, lo, hi, deadline, |stored, v| {
+        let logical = Placement::HEADS_GROUPED.logical_key(stored.to_vec());
+        let k = logical.as_slice();
+        let (kh, mut tail) = read_header(k)?;
+        if kh.record_family != FAMILY_OBJECT_HEAD {
+            return Ok(true);
+        }
+        // SEAM-03 INV-MD-05: every head passes the owner check
+        let head = decode_record::<ObjectHead>(k, v)?.record;
+        if head.current_kind != EntryKind::Object as i32 {
+            return Ok(true);
+        }
+        let hk = ObjectHeadKey::decode_tail(&mut tail)?;
+        let name = names
+            .get(hk.bucket.as_bytes())
+            .ok_or_else(|| malformed("an object of a bucket the namespace does not hold"))?;
+        if skip(name, hk.key.as_bytes()) {
+            return Ok(true);
+        }
+        // the head's summary is its current version's (the §3.6 codec refuses a head with a current and no summary);
+        // the page re-checks each version's own length (storage's defence in depth)
+        if head_len(&head) > limit {
+            over = over
+                .checked_add(1)
+                .ok_or_else(|| malformed("oversize count"))?;
+        }
+        Ok(true)
+    })
+    .await?;
+    // the count is of T only while the lease protected it for the whole walk
+    if leased_ts(src, &t, &n, &lease).await? != at {
+        return Err(fenced());
+    }
+    within(deadline)?;
+    Ok(over)
 }

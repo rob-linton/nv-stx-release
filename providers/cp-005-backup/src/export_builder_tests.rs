@@ -8,6 +8,9 @@
 //!   that code and puts no manifest; a ticket naming another export or a page that does not move its cursor is
 //!   malformed; a non-`Export` method goes to the checkpoint builder.
 //! - CT-BAK-29 (codec half): no stored body holds the host's record or envelope marker bytes.
+//! - S4.18 T5-1b: the manifest carries the pages' summed `skipped_delete_markers` (field 11); the kernel's
+//!   `ERR_LIMIT_EXCEEDED` at `BeginExport` puts nothing, and a page refused for an over-limit object or a fenced
+//!   snapshot puts no manifest.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -76,11 +79,13 @@ fn pages() -> Vec<ExportPage> {
             objects: vec![object("photos", "a.txt", b"hello")],
             next_cursor: b"c1".to_vec(),
             done: false,
+            skipped_delete_markers: 0,
         },
         ExportPage {
             objects: vec![object("logs", "b.txt", b"world!")],
             next_cursor: Vec::new(),
             done: true,
+            skipped_delete_markers: 0,
         },
     ]
 }
@@ -443,4 +448,42 @@ fn another_method_is_not_the_export_builders() {
     assert!(dispatch_export(EXPORT + 0x40, &request(), RELEASE, &host).is_none());
     assert!(host.methods().is_empty());
     assert!(dispatch_export(EXPORT, &request(), RELEASE, &host).is_some());
+}
+
+/// S4.18 T5-1b ALLOW: the manifest's field 11 is the sum of the pages' omitted delete markers, and the package verifies.
+#[test]
+fn t51b_allow_the_manifest_carries_the_pages_skipped_delete_markers() {
+    let mut host = Host::new();
+    host.pages[0].skipped_delete_markers = 1;
+    host.pages[1].skipped_delete_markers = 2;
+    run(&host).unwrap();
+    let manifest = host.stored(export::MANIFEST_PATH).unwrap();
+    let header = host.stored(export::HEADER_PATH).unwrap();
+    let v = export::verify_package(&manifest, &header, &host.leaf_spki()).unwrap();
+    assert_eq!(v.manifest.count, 2);
+    let c = nv_stx_backup::container::decode(&manifest, &export::sha256).unwrap();
+    let m = export::ExportManifest::decode(c.body.as_slice()).unwrap();
+    assert_eq!(m.skipped_delete_markers, 3);
+}
+
+/// S4.18 T5-1b DENY (nv-stx5 Q1 (a), follow-up (1)): the kernel's over-limit refusal at `BeginExport` puts nothing at
+/// all; a page refused for an over-limit object, or for a snapshot fenced between pages, after an object was put,
+/// abandons the export with that code and no manifest (never a partial package).
+#[test]
+fn t51b_deny_an_over_limit_or_fenced_export_puts_no_manifest() {
+    let host = Host::new().failing(BEGIN_EXPORT, 0, Fault::Status("ERR_LIMIT_EXCEEDED"));
+    assert_eq!(run(&host), Err("ERR_LIMIT_EXCEEDED"));
+    assert!(host.paths().is_empty(), "an object was put");
+    assert_eq!(host.methods(), vec![BEGIN_EXPORT]);
+    for status in [
+        "ERR_LIMIT_EXCEEDED",
+        "ERR_SNAPSHOT_EXPIRED",
+        "MD_LEASE_FENCED",
+    ] {
+        let host = Host::new().failing(EXPORT_READ, 1, Fault::Status(status));
+        assert_eq!(run(&host), Err(status));
+        assert_eq!(host.paths(), vec![export::object_path(0)], "{status}");
+        assert!(host.stored(export::MANIFEST_PATH).is_none(), "{status}");
+        assert!(!host.methods().contains(&SIGN_EXPORT_MANIFEST), "{status}");
+    }
 }

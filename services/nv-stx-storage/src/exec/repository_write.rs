@@ -914,6 +914,9 @@ pub(crate) struct RepositoryWriter<S, G> {
     /// (T2-1c-2) The node and S1 boot the `bak.checkpoint.*` audit rows name.
     pub(crate) node: [u8; 16],
     pub(crate) boot_epoch: u32,
+    /// (S4.18 T5-1b) This worker's execution generations, one drawn for each GET a namespace export reads a pool
+    /// payload with (`DataPath::export_payload`).
+    pub(crate) executions: Arc<super::Executions>,
 }
 
 impl<S, G> core::fmt::Debug for RepositoryWriter<S, G> {

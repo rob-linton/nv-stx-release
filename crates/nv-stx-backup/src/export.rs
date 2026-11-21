@@ -223,6 +223,10 @@ pub struct ExportManifest {
     /// The entries' bucket names, strictly ascending: exactly the set of `entries[].bucket_name`.
     #[prost(string, repeated, tag = "10")]
     pub buckets: Vec<String>,
+    /// (S4.18 T5-1b) The current delete markers the export omitted: the sum of its pages' counts, which the kernel
+    /// checks at the manifest's put (an importer reports it and need not enforce it).
+    #[prost(uint64, tag = "11")]
+    pub skipped_delete_markers: u64,
 }
 
 /// A manifest that verified under the anchor: the export, its scope and the objects it lists.
@@ -629,6 +633,7 @@ pub fn manifest_body(
         payload_bytes,
         merkle_root,
         buckets,
+        skipped_delete_markers: 0,
     })
 }
 

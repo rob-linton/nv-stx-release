@@ -77,18 +77,27 @@ fn version(payload: &[u8]) -> ObjectVersion {
 
 fn row(bucket: &str, key: &str, payload: &[u8]) -> ExportedObject {
     ExportedObject {
+        bucket: nv_stx_types::id::BucketId::from_bytes([0x0B; 16]).unwrap(),
         bucket_name: bucket.as_bytes().to_vec(),
         key: key.as_bytes().to_vec(),
+        generation: nv_stx_types::id::InternalGenerationId::from_bytes([0x61; 16]).unwrap(),
         version: version(payload),
     }
 }
 
 /// The scripted port: the namespace at the snapshot (two pages), the destination bucket and the ExportRecord.
+/// (S4.18 T5-1b) Pool payloads by object key with the generation they must be read by, a size pass computed over the
+/// pages (or a scripted answer), and a lease that may be fenced.
 pub(crate) struct Port {
     pub(crate) pages: Vec<ExportPageRows>,
     pub(crate) stored: Mutex<HashMap<String, Vec<u8>>>,
     pub(crate) record: Mutex<Option<ExportRecord>>,
     pub(crate) closed: Mutex<Vec<ExportOutcome>>,
+    pub(crate) pool: HashMap<Vec<u8>, (nv_stx_types::id::InternalGenerationId, Vec<u8>)>,
+    pub(crate) pool_reads: Mutex<Vec<Vec<u8>>>,
+    /// `Some`: what the size pass answers (a fake that misses an object), else the count over the pages.
+    pub(crate) oversize_answer: Option<u64>,
+    pub(crate) fenced: std::sync::atomic::AtomicBool,
 }
 
 impl Port {
@@ -101,14 +110,21 @@ impl Port {
                 row("loop", "nvstx-bak/v1/x", b"repository bytes"),
             ],
             next: Some(b"after-a".to_vec()),
+            skipped_delete_markers: 0,
         };
         let second = ExportPageRows {
             snapshot_ts: SNAPSHOT_TS,
             objects: vec![row("logs", "b.log", &vec![0xA5; xp::FRAME_MAX + 9])],
             next: None,
+            skipped_delete_markers: 0,
         };
+        Self::with_pages(vec![first, second])
+    }
+
+    /// A port answering `pages` (the first at the empty start key, the next at `after-a`).
+    pub(crate) fn with_pages(pages: Vec<ExportPageRows>) -> Self {
         Self {
-            pages: vec![first, second],
+            pages,
             stored: Mutex::new(HashMap::new()),
             record: Mutex::new(Some(ExportRecord {
                 export_id: export().as_bytes().to_vec(),
@@ -123,6 +139,10 @@ impl Port {
                 ..ExportRecord::default()
             })),
             closed: Mutex::new(Vec::new()),
+            pool: HashMap::new(),
+            pool_reads: Mutex::new(Vec::new()),
+            oversize_answer: None,
+            fenced: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -159,6 +179,44 @@ impl ExportPort for Port {
             Some(b"after-a") => self.pages[1].clone(),
             Some(_) => panic!("a start key the kernel never answered"),
         })
+    }
+    fn oversize(&self, b: &ExportBinding, _: ExportId, limit: u64) -> Result<u64, ErrorCode> {
+        if let Some(n) = self.oversize_answer {
+            return Ok(n);
+        }
+        // as CP-019's pass: every current object over the limit, the destination's repository keys not counted
+        Ok(self
+            .pages
+            .iter()
+            .flat_map(|p| p.objects.iter())
+            .filter(|o| {
+                !(o.bucket_name.as_slice() == b.bucket().as_bytes()
+                    && is_repository_or_package_key(&o.key))
+            })
+            .filter(|o| o.version.logical_length > limit)
+            .count() as u64)
+    }
+    fn payload(
+        &self,
+        _: &ExportBinding,
+        _: ExportId,
+        o: &ExportedObject,
+        max: u64,
+    ) -> Result<Vec<u8>, ErrorCode> {
+        self.pool_reads.lock().unwrap().push(o.key.clone());
+        let (generation, bytes) = self.pool.get(&o.key).ok_or(err::ERR_CONCEALED_NOT_FOUND)?;
+        // SEAM-14 C4: the version the page named, by its generation
+        assert_eq!(*generation, o.generation, "read by another generation");
+        if bytes.len() as u64 > max {
+            return Err(err::ERR_LIMIT_EXCEEDED);
+        }
+        Ok(bytes.clone())
+    }
+    fn leased(&self, _: &ExportBinding, _: ExportId) -> Result<(), ErrorCode> {
+        if self.fenced.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(err::ERR_SNAPSHOT_EXPIRED);
+        }
+        Ok(())
     }
     fn put(
         &self,
@@ -637,4 +695,375 @@ fn s418_t51_only_repository_and_package_keys_of_the_destination_bucket_are_skipp
     assert!(!skip(b"backups-old/report.csv"));
     assert!(!skip(b"nvstx-bak-notes.txt"));
     assert!(!skip(b"x/nvstx-expired/y"));
+}
+
+// ---- S4.18 T5-1b ----
+
+/// A pool object row of `bucket`/`key` (manifest root, no inline bytes) of public kind `public`, generation `g`; its
+/// decoded payload is `payload`.
+fn pool_row(
+    bucket: &str,
+    key: &str,
+    payload: &[u8],
+    public: PublicVersionKind,
+    g: u8,
+) -> ExportedObject {
+    let mut v = version(payload);
+    v.inline_payload.clear();
+    v.manifest_root = Some(nv_stx_metadata::records::publication::ManifestRootRef {
+        manifest_id: vec![0x3F; 16],
+        page_count: 1,
+        root_digest: vec![0x3E; 32],
+        page_format_version: 1,
+    });
+    v.public_version = public as i32;
+    v.generation = vec![g; 16];
+    ExportedObject {
+        bucket: nv_stx_types::id::BucketId::from_bytes([0x0B; 16]).unwrap(),
+        bucket_name: bucket.as_bytes().to_vec(),
+        key: key.as_bytes().to_vec(),
+        generation: nv_stx_types::id::InternalGenerationId::from_bytes([g; 16]).unwrap(),
+        version: v,
+    }
+}
+
+/// A port with one page of `objects` omitting `skipped` delete markers, the pool payloads of its pool objects.
+fn one_page(objects: Vec<(ExportedObject, Vec<u8>)>, skipped: u64) -> Port {
+    let mut pool = HashMap::new();
+    let mut rows = Vec::new();
+    for (o, payload) in objects {
+        if is_inline(&o) {
+            rows.push(o);
+        } else {
+            pool.insert(o.key.clone(), (o.generation, payload));
+            rows.push(o);
+        }
+    }
+    let mut port = Port::with_pages(vec![ExportPageRows {
+        snapshot_ts: SNAPSHOT_TS,
+        objects: rows,
+        next: None,
+        skipped_delete_markers: skipped,
+    }]);
+    port.pool = pool;
+    port
+}
+
+/// CP-005's real export builder against the methods, in process (each host method answered by `ExportMethods::handle`).
+struct Direct<'a>(&'a ExportMethods<Port>);
+
+impl nv_stx_cp_005_backup::builder::RecoveryCalls for Direct<'_> {
+    fn call(
+        &self,
+        method: u16,
+        body: &[u8],
+    ) -> Result<nv_stx_provider_sdk::nvpv::Reply, nv_stx_provider_sdk::nvpv::RequestError> {
+        let (status, body) = match self.0.handle(method, body).expect("an export method") {
+            Ok(body) => (String::new(), body),
+            Err(code) => (code.name().unwrap_or("ERR_INTERNAL").to_owned(), Vec::new()),
+        };
+        Ok(nv_stx_provider_sdk::nvpv::Reply { status, body })
+    }
+}
+
+/// Runs CP-005's builder (object bound `OBJECT_MAX`) over `m`.
+fn cp005(m: &ExportMethods<Port>) -> Result<Vec<u8>, &'static str> {
+    let req = nv_stx_backup::wire::ExportRequest {
+        export_id: export().as_bytes().to_vec(),
+        operation_id: vec![0x52; 16],
+    };
+    nv_stx_cp_005_backup::export_builder::build(
+        &req.encode_to_vec(),
+        [0x5A; 32],
+        &Direct(m),
+        OBJECT_MAX,
+    )
+}
+
+/// The stored package's manifest (decoded body) and objects (decoded), verified under the leaf.
+fn stored_package(m: &ExportMethods<Port>, cert: &[u8]) -> (ExportManifest, Vec<ExportObject>) {
+    let stored = m.port.stored.lock().unwrap().clone();
+    let root = binding();
+    let manifest = &stored[&root.bucket_key(xp::MANIFEST_PATH)];
+    let v = xp::verify_package(
+        manifest,
+        &stored[&root.bucket_key(xp::HEADER_PATH)],
+        &leaf_spki(cert).unwrap(),
+    )
+    .unwrap();
+    let objects = v
+        .manifest
+        .entries
+        .iter()
+        .map(|e| {
+            let raw = &stored[&root.bucket_key(&e.path)];
+            xp::check_listed(&v.manifest, &e.path, raw).unwrap();
+            xp::decode_object(raw).unwrap()
+        })
+        .collect();
+    let c = nv_stx_backup::container::decode(manifest, &xp::sha256).unwrap();
+    (ExportManifest::decode(c.body.as_slice()).unwrap(), objects)
+}
+
+/// The derived limit: below the package object bound by its computed overhead, and an object at it with the largest
+/// meta any current object can carry (the record codec's R3 bounds) encodes, through the package codec itself (the
+/// oracle), into one container within `OBJECT_MAX`. `package_object`: ALLOW at the limit, DENY one byte over.
+#[test]
+fn s418_t51b_the_export_object_limit_is_derived_and_fits_one_package_object() {
+    const {
+        assert!(EXPORT_OBJECT_MAX_PAYLOAD < OBJECT_MAX);
+        // plausible: the meta and framing bound is tens of KiB, not hundreds
+        assert!(EXPORT_OBJECT_MAX_PAYLOAD > OBJECT_MAX - 64 * 1024);
+    }
+    let payload = vec![0x5C; EXPORT_OBJECT_MAX_PAYLOAD];
+    let worst = ExportObject {
+        meta: Some(ExportObjectMeta {
+            bucket_name: "b".repeat(nv_stx_metadata::records::policy_state::MAX_BUCKET_NAME_LEN),
+            key: vec![b'k'; ObjectKey::MAX_BYTES],
+            version_id: format!("1{}", "7".repeat(26)),
+            size: u64::MAX,
+            sha256: xp::sha256(&payload).to_vec(),
+            content_type: "c".repeat(nv_stx_metadata::records::publication::MAX_CONTENT_TYPE_LEN),
+            // the most entries the user-metadata bound allows, each a one-byte name
+            user_metadata: (0..nv_stx_metadata::records::publication::MAX_USER_METADATA)
+                .map(|_| ExportMetaPair {
+                    name: "n".into(),
+                    value: String::new(),
+                })
+                .collect(),
+            ..ExportObjectMeta::default()
+        }),
+        frames: xp::frames_of(&payload),
+    };
+    let scope = PackageScope {
+        tenant: ns().tenant,
+        namespace: ns().namespace,
+        export_id: export(),
+        seq: 3,
+    };
+    let mut fixed = worst.clone();
+    fixed.meta.as_mut().unwrap().size = payload.len() as u64;
+    let stored = xp::encode_object(&scope, &fixed).unwrap();
+    assert!(
+        stored.len() <= OBJECT_MAX,
+        "{} > {OBJECT_MAX}",
+        stored.len()
+    );
+    assert!(worst.encoded_len() + CONTAINER_OVERHEAD <= OBJECT_MAX);
+    // package_object: exactly at the limit is stored whole; one byte over is refused
+    let at = pool_row("photos", "at", &payload, PublicVersionKind::Null, 0x71);
+    assert_eq!(
+        package_object(&at, &payload).unwrap().meta.unwrap().size,
+        EXPORT_OBJECT_MAX_PAYLOAD as u64
+    );
+    let over_payload = vec![0x5C; EXPORT_OBJECT_MAX_PAYLOAD + 1];
+    let over = pool_row(
+        "photos",
+        "over",
+        &over_payload,
+        PublicVersionKind::Null,
+        0x72,
+    );
+    assert_eq!(
+        package_object(&over, &over_payload).unwrap_err(),
+        err::ERR_LIMIT_EXCEEDED
+    );
+    // a payload that is not the version's digest, or a version with no digest, is never exported
+    let mut nodigest = at.clone();
+    nodigest.version.payload_sha256.clear();
+    assert_eq!(
+        package_object(&nodigest, &payload).unwrap_err(),
+        bak::BAK_REPOSITORY_INTEGRITY
+    );
+    assert_eq!(
+        package_object(&at, &payload[1..]).unwrap_err(),
+        bak::BAK_REPOSITORY_INTEGRITY
+    );
+}
+
+/// nv-stx5 Q1 DENY: one object one byte over the limit refuses the whole export at `BeginExport` (CP-005's real builder
+/// over the methods): `ERR_LIMIT_EXCEEDED`, zero package objects written (not even the inline object beside it), no
+/// payload read, and the export closed `Failed`.
+#[test]
+fn s418_t51b_deny_one_byte_over_the_limit_writes_no_object() {
+    let over = vec![0x5C; EXPORT_OBJECT_MAX_PAYLOAD + 1];
+    let port = one_page(
+        vec![
+            (row("photos", "a.txt", b"hello"), Vec::new()),
+            (
+                pool_row("photos", "big", &over, PublicVersionKind::Null, 0x72),
+                over.clone(),
+            ),
+        ],
+        0,
+    );
+    let (m, _) = methods(port);
+    assert_eq!(cp005(&m), Err("ERR_LIMIT_EXCEEDED"));
+    assert!(
+        m.port.stored.lock().unwrap().is_empty(),
+        "an object was written"
+    );
+    assert!(m.port.pool_reads.lock().unwrap().is_empty());
+    assert_eq!(
+        m.port.closed.lock().unwrap().clone(),
+        [ExportOutcome::Failed {
+            code: "ERR_LIMIT_EXCEEDED".into()
+        }]
+    );
+    assert!(m.exports.get(&export()).is_none());
+}
+
+/// nv-stx5 Q1 ALLOW: an object exactly at the limit, a pool payload read through the port by its generation, is
+/// exported whole: the export completes, the package verifies under the leaf and the object is byte-equal.
+#[test]
+fn s418_t51b_allow_exactly_at_the_limit_completes() {
+    let at = vec![0x5C; EXPORT_OBJECT_MAX_PAYLOAD];
+    let port = one_page(
+        vec![
+            (row("photos", "a.txt", b"hello"), Vec::new()),
+            (
+                pool_row("photos", "big", &at, PublicVersionKind::Null, 0x71),
+                at.clone(),
+            ),
+        ],
+        0,
+    );
+    let (m, cert) = methods(port);
+    let report = cp005(&m).unwrap();
+    let r = nv_stx_backup::wire::ExportReport::decode(report.as_slice()).unwrap();
+    assert_eq!(r.objects, 2);
+    assert_eq!(*m.port.pool_reads.lock().unwrap(), [b"big".to_vec()]);
+    let (manifest, objects) = stored_package(&m, &cert);
+    assert_eq!(manifest.count, 2);
+    assert_eq!(objects[1].frames.concat(), at);
+    assert_eq!(
+        objects[1].meta.as_ref().unwrap().size,
+        EXPORT_OBJECT_MAX_PAYLOAD as u64
+    );
+    assert!(matches!(
+        m.port.closed.lock().unwrap().as_slice(),
+        [ExportOutcome::Completed { objects: 2, .. }]
+    ));
+}
+
+/// nv-stx5 Q2: a versioned bucket's current version is exported with its S3 `versionId` (data only), the null-version
+/// object as `null`, and the page's omitted delete marker is counted in the manifest (field 11), which the kernel's
+/// close checks against its own sum (ALLOW: the right count completes).
+#[test]
+fn s418_t51b_versioned_current_version_is_exported_and_the_marker_counted() {
+    let body = b"current version".to_vec();
+    let v = pool_row("vers", "k", &body, PublicVersionKind::Versioned, 0x62);
+    let port = one_page(
+        vec![
+            (v, body.clone()),
+            (row("vers", "n", b"null one"), Vec::new()),
+        ],
+        1,
+    );
+    let (m, cert) = methods(port);
+    cp005(&m).unwrap();
+    let (manifest, objects) = stored_package(&m, &cert);
+    assert_eq!(manifest.skipped_delete_markers, 1);
+    assert_eq!(manifest.count, 2);
+    let want =
+        nv_stx_types::version::PublicVersionId::Versioned(nv_stx_types::version::VersionToken::of(
+            nv_stx_types::id::InternalGenerationId::from_bytes([0x62; 16]).unwrap(),
+        ))
+        .to_string();
+    assert_eq!(want.len(), 27);
+    assert!(want.starts_with('1'));
+    let ids: Vec<&str> = objects
+        .iter()
+        .map(|o| o.meta.as_ref().unwrap().version_id.as_str())
+        .collect();
+    assert_eq!(ids, [want.as_str(), "null"]);
+    // the versionId parses back to the generation (one codec)
+    let parsed: nv_stx_types::version::PublicVersionId = want.parse().unwrap();
+    assert!(
+        matches!(parsed, nv_stx_types::version::PublicVersionId::Versioned(t)
+        if t.generation() == nv_stx_types::id::InternalGenerationId::from_bytes([0x62; 16]).unwrap())
+    );
+    assert_eq!(objects[0].frames.concat(), body);
+    assert!(matches!(
+        m.port.closed.lock().unwrap().as_slice(),
+        [ExportOutcome::Completed { objects: 2, .. }]
+    ));
+}
+
+/// nv-stx5 follow-up (1), with a fake: a size pass that missed an object (the fake answers 0) and a page that meets it.
+/// The page is refused `ERR_LIMIT_EXCEEDED` before any payload is read, the export is closed `Failed`, and CP-005 puts
+/// no manifest (its later puts find the export closed).
+#[test]
+fn s418_t51b_deny_a_page_meeting_an_over_limit_object() {
+    let over = vec![0x5C; EXPORT_OBJECT_MAX_PAYLOAD + 1];
+    let mut port = one_page(
+        vec![(
+            pool_row("photos", "big", &over, PublicVersionKind::Null, 0x72),
+            over.clone(),
+        )],
+        0,
+    );
+    port.oversize_answer = Some(0);
+    let (m, _) = methods(port);
+    assert_eq!(cp005(&m), Err("ERR_LIMIT_EXCEEDED"));
+    assert!(m.port.pool_reads.lock().unwrap().is_empty());
+    let stored = m.port.stored.lock().unwrap().clone();
+    assert!(!stored.contains_key(&binding().bucket_key(xp::MANIFEST_PATH)));
+    assert!(stored.is_empty());
+    assert_eq!(
+        m.port.closed.lock().unwrap().clone(),
+        [ExportOutcome::Failed {
+            code: "ERR_LIMIT_EXCEEDED".into()
+        }]
+    );
+}
+
+/// nv-stx5 design (d): a lease fenced while a page's pool payloads were read: the page is `ERR_SNAPSHOT_EXPIRED` (never
+/// a page of bytes read outside the snapshot), and CP-005 puts no object and no manifest.
+#[test]
+fn s418_t51b_deny_a_lease_fenced_after_the_pool_reads() {
+    let body = b"pool bytes".to_vec();
+    let port = one_page(
+        vec![(
+            pool_row("photos", "p", &body, PublicVersionKind::Null, 0x63),
+            body.clone(),
+        )],
+        0,
+    );
+    port.fenced.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (m, _) = methods(port);
+    assert_eq!(cp005(&m), Err("ERR_SNAPSHOT_EXPIRED"));
+    assert_eq!(*m.port.pool_reads.lock().unwrap(), [b"p".to_vec()]);
+    assert!(m.port.stored.lock().unwrap().is_empty());
+}
+
+/// nv-stx5 follow-up (2): a signed manifest whose `skipped_delete_markers` is not the sum the kernel answered over its
+/// pages is refused at its put (`BAK_REPOSITORY_INTEGRITY`) and the export closed `Failed`.
+#[test]
+fn s418_t51b_deny_a_manifest_with_a_wrong_skipped_count() {
+    let mut port = Port::new();
+    port.pages[0].skipped_delete_markers = 2;
+    // the test's CP-005 (`build`) writes field 11 as 0: not the pages' sum
+    let (m, _) = methods(port);
+    let b = build(&m);
+    assert_eq!(
+        ExportManifest::decode(b.body.as_slice())
+            .unwrap()
+            .skipped_delete_markers,
+        0
+    );
+    assert_eq!(
+        call(
+            &m,
+            PUT_EXPORT_OBJECT,
+            &put_req(xp::MANIFEST_PATH, &b.manifest)
+        ),
+        Err(bak::BAK_REPOSITORY_INTEGRITY)
+    );
+    assert_eq!(
+        m.port.closed.lock().unwrap().clone(),
+        [ExportOutcome::Failed {
+            code: "BAK_REPOSITORY_INTEGRITY".into()
+        }]
+    );
 }

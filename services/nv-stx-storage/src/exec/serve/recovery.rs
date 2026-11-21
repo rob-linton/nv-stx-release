@@ -42,6 +42,7 @@ impl<S: ExecSource> ExecHost<S> {
             cluster: self.cluster,
             node: *self.service.issuer.node.as_bytes(),
             boot_epoch: self.s1_boot.unwrap_or(0),
+            executions: Arc::clone(&self.executions),
         });
         let sealer = sealer.map(Arc::new);
         // S4.18 T5-1: the export methods in front of the checkpoint methods, over the same writer and seal signer
