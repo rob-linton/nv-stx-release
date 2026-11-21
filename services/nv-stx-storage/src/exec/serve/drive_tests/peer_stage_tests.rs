@@ -6,7 +6,8 @@
 //! - DENY: an lb-role session; a token for another namespace, node or allocation; an allocation not on this node; an
 //!   expired placement generation; a payload whose digest is not the coordinator's; a failed write and a failed
 //!   `fdatasync` (no receipt before sync); a store receipt naming another node; another peer abandoning the stage;
-//!   the issuer's own refusals (R1 a read context, R2 a non-storage or unbound target, R4 a lifetime out of bounds).
+//!   the issuer's own refusals (R1 a read context, R2 a non-storage or unbound target, R4 a lifetime out of bounds);
+//!   a validly MACed token of any kind but 6 (#3643 review, MAJOR keys).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -90,8 +91,10 @@ fn pg(n: u64) -> PlacementGeneration {
     PlacementGeneration::new(n).unwrap()
 }
 
+/// 16 KiB: two records and the stage's metadata fit one 64 KiB frame body (SEAM-08 INV-RPC-28,
+/// `nv_stx_rpc::peer::MAX_STAGED_PAYLOAD`).
 fn payload(n: u8) -> Vec<u8> {
-    (0..65_536u32)
+    (0..16_384u32)
         .map(|i| (i as u8).wrapping_mul(31).wrapping_add(n))
         .collect()
 }
@@ -573,6 +576,59 @@ async fn s432_s2_deny_a_payload_that_does_not_match_its_digest() {
         (RpcStatus::PayloadInvalid, code(io::IO_INTEGRITY_FAILURE))
     );
     assert_eq!(walk(&b.root.0), before, "nothing written");
+}
+
+/// `token` with its `CapHeader` kind byte set to `kind` and its MAC recomputed under [`key`]'s bytes (HMAC-SHA256 over
+/// `NXCAP1` ‖ header ‖ body, SEAM-14 §3.15): a token valid in every respect but its kind.
+fn rekind(token: &[u8], kind: u8) -> Vec<u8> {
+    // CapHeader: struct code (u16), schema version (u16), CAPABILITY_VERSION (u8), then the kind (u8)
+    const KIND_AT: usize = 5;
+    const TAG: usize = 32;
+    let mut t = token[..token.len() - TAG].to_vec();
+    t[KIND_AT] = kind;
+    let k = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, &[0x5A; 32]);
+    let mut mac = aws_lc_rs::hmac::Context::with_key(&k);
+    mac.update(b"NXCAP1");
+    mac.update(&t);
+    t.extend_from_slice(mac.sign().as_ref());
+    t
+}
+
+/// DENY (#3643 review, MAJOR keys, runtime half): a PEER stage accepts kind 6 `ReplicaWrite` only. The kernel's token
+/// with its kind set to any other value (ObjectRead, ObjectStage, ObjectPublish, MetadataRead, ObjectDelete, the
+/// BucketAdmin and WriterLock kinds, and every unassigned one) and its MAC recomputed under the session key, so the
+/// kind is the only difference (`rekind(t, 6)` is `t` byte for byte), is refused AUZ_CAPABILITY_INVALID and stages
+/// nothing. ALLOW: the unmodified token then stages on the same session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s432_s2_deny_any_other_capability_kind_on_a_peer_stage() {
+    let b = bed("other-kind", [0xEA; 16]);
+    let before = walk(&b.root.0);
+    let mut s = session(ServiceRole::Storage, COORD);
+    let t = token(&Grant::ok());
+    assert_eq!(t[5], 6, "the issuer's token is kind 6");
+    assert_eq!(
+        rekind(&t, 6),
+        t,
+        "the re-signing oracle reproduces the kernel's MAC"
+    );
+    let invalid = (
+        RpcStatus::CapabilityInvalid,
+        code(auz::AUZ_CAPABILITY_INVALID),
+    );
+    for kind in (0..=u8::MAX).filter(|k| *k != 6) {
+        let r = b
+            .target
+            .serve(&mut s, &stage_env(stage_body(rekind(&t, kind), ALLOC, 1)))
+            .await;
+        assert_eq!(refusal(&r), invalid, "kind {kind}");
+    }
+    assert_eq!(walk(&b.root.0), before, "nothing written");
+    let r = b
+        .target
+        .serve(&mut s, &stage_env(stage_body(t, ALLOC, 1)))
+        .await;
+    assert_eq!(r.status, RpcStatus::Ok.to_wire(), "{r:?}");
+    assert!(matches!(r.body, Some(Resp::StageReceipt(_))), "{r:?}");
 }
 
 /// A drive set whose every write job fails as a pool whose `fdatasync` fails does (`PF_FLUSH_FAILED`, no receipt), or

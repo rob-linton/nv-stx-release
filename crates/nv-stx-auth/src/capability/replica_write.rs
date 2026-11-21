@@ -15,14 +15,14 @@
 //!   current ([`ReplicaWriteCurrencyCheck`]); a stale one is `AUZ_STALE_GENERATION`.
 
 use nv_stx_types::Cbe;
-#[cfg(feature = "mint")]
+#[cfg(feature = "mint-replica-write")]
 use nv_stx_types::canon::Writer;
 use nv_stx_types::canon::{Reader, StructCode};
 use nv_stx_types::context::{AdmissionRef, ExtensionContext};
 use nv_stx_types::generation::PlacementGeneration;
 use nv_stx_types::id::{AllocationId, CommitId, RecordId, ScopedCapabilityId};
 use nv_stx_types::scope::NamespaceScope;
-#[cfg(feature = "mint")]
+#[cfg(feature = "mint-replica-write")]
 use nv_stx_types::topology::InstanceRef;
 use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
 
@@ -30,7 +30,7 @@ use super::{
     CapHeader, CapKind, CapOps, HolderContext, Refusal, SeenTable, TAG_LEN, body_code, check_ops,
     decode_header, dm, invalid, session_steps,
 };
-#[cfg(feature = "mint")]
+#[cfg(feature = "mint-replica-write")]
 use super::{HolderBinding, MAX_TOKEN_LEN, MAX_TTL_MS, SessionCapKey, encode_header};
 use crate::error::AuthError;
 
@@ -81,7 +81,7 @@ fn check_shape(target: &ServiceInstanceRef, ids: &[RecordId]) -> Result<(), Auth
 }
 
 impl ReplicaWriteBinding {
-    #[cfg(feature = "mint")]
+    #[cfg(feature = "mint-replica-write")]
     fn encode(&self, w: &mut Writer) -> Result<(), AuthError> {
         check_shape(&self.target, &self.record_ids)?;
         w.struct_header(binding_code()?, REPLICA_WRITE_BINDING_VERSION);
@@ -128,8 +128,8 @@ impl ReplicaWriteBinding {
     }
 }
 
-/// What the coordinator's kernel puts in a `ReplicaWrite` token; only the kernel enables `mint`.
-#[cfg(feature = "mint")]
+/// What the coordinator's kernel puts in a `ReplicaWrite` token; only the kernel enables `mint-replica-write`.
+#[cfg(feature = "mint-replica-write")]
 #[derive(Debug)]
 pub struct ReplicaWriteMintRequest<'a> {
     /// Fresh CSPRNG ID, minted by the kernel.
@@ -153,8 +153,12 @@ pub struct ReplicaWriteMintRequest<'a> {
 /// # Errors
 /// `AUZ_CAPABILITY_INVALID` for a field out of its bounds (ttl, an all-zero device digest, a target whose role is not
 /// `Storage`, no record or more than 128, record IDs not strictly ascending) or a token above 4,096 bytes.
-// SEAM-14 INV-AUZ-34: only the kernel mints (feature `mint`, SEAM-01 [mint] "*/mint")
-#[cfg(feature = "mint")]
+// SEAM-14 INV-AUZ-34: only the kernel mints (feature `mint-replica-write`, SEAM-01 [mint]
+// "nv-stx-auth/mint-replica-write"). The feature exposes this minter alone, never `mint`, `mint_bucket_admin` or
+// `mint_writer_lock`: Cargo unifies it into storage's own nv-stx-auth edge, so storage code can mint kind 6 directly,
+// bypassing the kernel issuer's R1-R4, but no other kind; such a token can stage only, and an unpublished stage is
+// reclaimed
+#[cfg(feature = "mint-replica-write")]
 pub fn mint_replica_write(
     req: &ReplicaWriteMintRequest<'_>,
     key: &SessionCapKey,
