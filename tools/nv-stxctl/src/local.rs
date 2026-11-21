@@ -297,9 +297,10 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Claim, String> {
             prompt = true;
             continue;
         }
-        // S2.19 D3: the SSM source runs on the operator host only; this verb runs on the card
-        if *flag == "--password-ssm" {
-            return Err(crate::secrets::no_helper("--password-ssm"));
+        // S2.19 D3: the SSM source runs on the operator host only; this verb runs on the card, so every
+        // `--<secret>-ssm` is refused
+        if crate::secrets::is_ssm_flag(flag) {
+            return Err(crate::secrets::no_helper(flag));
         }
         let value = it
             .next()

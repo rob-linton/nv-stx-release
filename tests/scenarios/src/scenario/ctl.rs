@@ -160,18 +160,21 @@ pub const DENIED_WORDS: [&str; 6] = [
 /// The flags that select nv-stxctl's target, transport, session credentials or output (tools/nv-stxctl/src: the
 /// profile grammar's `--profile`, `--authority`, `--endpoint`, `--ca-file`, `--pin`, `--token-file`, `--output` in
 /// profile.rs and remote.rs; the local sockets' `--socket`; the S3 commands' `--endpoint`, `--sni`, `--ca`,
-/// `--credentials` in s3.rs). Bound at run time only, with `--nvstxctl-arg`.
-pub const TARGET_FLAGS: [&str; 11] = [
+/// `--credentials` in s3.rs; S2.19 slice 2's `--token-ssm` and `--credentials-ssm`, the same session token and S3
+/// credentials through the operator host's SSM helper). Bound at run time only, with `--nvstxctl-arg`.
+pub const TARGET_FLAGS: [&str; 13] = [
     "--profile",
     "--authority",
     "--endpoint",
     "--ca-file",
     "--pin",
     "--token-file",
+    "--token-ssm",
     "--socket",
     "--sni",
     "--ca",
     "--credentials",
+    "--credentials-ssm",
     "--output",
 ];
 
