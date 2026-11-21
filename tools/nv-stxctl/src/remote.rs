@@ -238,8 +238,8 @@ use nv_stx_mgmt_api::topology::{NodeTopologyView, topology_path};
 use nv_stx_mgmt_api::trust::TRUST_PATH;
 use nv_stx_types::ArtifactKind;
 use nv_stx_types::id::{
-    BindingId, BucketId, ConsoleBindingId, IngressGroupId, InstallationId, NamespaceId, NodeId,
-    OperationId, PackageUploadId, PrincipalId, RoleBindingId, TenantId,
+    BackupPolicyId, BindingId, BucketId, ConsoleBindingId, IngressGroupId, InstallationId,
+    NamespaceId, NodeId, OperationId, PackageUploadId, PrincipalId, RoleBindingId, TenantId,
 };
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
@@ -333,6 +333,13 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      namespace limits set --namespace <namespace_id> --file <limits.json> --if-match <revision> [--idempotency-key <key>]   (--authority cluster; --if-match n of show's etag \"r<n>\", configured_generation + 1, 1 before any document; the file's exact bytes, at most 16384; key generated when absent)\n          \
      user limits show --tenant <tenant_id> --user <principal_id>   (--authority cluster; no ETag: each namespace's grant_generation)\n          \
      user limits set --tenant <tenant_id> --user <principal_id> --file <limits.json> --if-match <revision> [--idempotency-key <key>]   (--authority cluster, the tenant root; --if-match is every changing entry's grant_generation + 1, 1 for no grant yet; the file's exact bytes, at most 16384; key generated when absent)\n          \
+     system time-policy show   (--authority cluster; the cluster's trusted-time policy, its ETag \"r<generation>\")\n          \
+     system time-policy set --file <policy.json> --if-match <generation> [--idempotency-key <key>]   (--authority cluster; the file's exact bytes, at most 16384; --if-match 0 expects no policy, n the generation `time-policy show` answered; key generated when absent)\n          \
+     bucket integrity show --namespace <namespace_id> --bucket-id <bucket_id>   (--authority cluster; its ETag \"r<bucket_policy_generation>\")\n          \
+     bucket integrity set --namespace <namespace_id> --bucket-id <bucket_id> --file <integrity.json> --if-match <revision> [--idempotency-key <key>]   (--authority cluster; the file's exact bytes, at most 4096; --if-match the revision `bucket integrity show` answered; key generated when absent)\n          \
+     namespace backup-policies create --namespace <namespace_id> --file <policy.json> [--idempotency-key <key>]   (--authority cluster; the file's exact bytes, at most 4096; key generated when absent)\n          \
+     namespace backup-policies show --namespace <namespace_id> <policy_id>   (--authority cluster)\n          \
+     namespace backup-policies verify --namespace <namespace_id> <policy_id> --seq <n> --trust-anchor <spki_base64>   (--authority cluster; non-mutating, no key; the anchor is the 124-character base64 DER SubjectPublicKeyInfo of a P-256 public key; exits 0 only when the answer says \"verified\": true, 14 (integrity failure) when it does not, and the usual HTTP and transport codes otherwise)\n          \
      trust show\n          \
      trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>] [--retry] [--timestamp <envelope.dsse.json>]   (key generated when absent; --retry: up to 3 attempts, same key; a changed freshness needs its root-signed timestamp)\n          \
      trust reprovision --file <policy.json> [--over-unreadable <n>]   (local: sudo, agent.admin.local; no --endpoint)\n          \
@@ -562,6 +569,25 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("namespace limits set", "namespaces.limits.update"),
     ("user limits show", "tenants.users.limits.get"),
     ("user limits set", "tenants.users.limits.update"),
+    ("system time-policy show", "system.time_policy.get"),
+    ("system time-policy set", "system.time_policy.update"),
+    ("bucket integrity show", "namespaces.buckets.integrity.get"),
+    (
+        "bucket integrity set",
+        "namespaces.buckets.integrity.update",
+    ),
+    (
+        "namespace backup-policies create",
+        "namespaces.backup_policies.create",
+    ),
+    (
+        "namespace backup-policies show",
+        "namespaces.backup_policies.get",
+    ),
+    (
+        "namespace backup-policies verify",
+        "namespaces.backup_policies.verify",
+    ),
     ("trust show", "system.trust.get"),
     ("trust update", "system.trust.update"),
     ("operations list", "operations.list"),
@@ -635,6 +661,18 @@ pub(crate) const EXIT_USAGE: u8 = 2;
 pub(crate) const EXIT_INTERNAL: u8 = 1;
 /// Exit 13: transport failure with nothing done.
 const EXIT_TRANSPORT: u8 = 13;
+/// Exit 14: integrity failure (`cli-exit-codes.v1.toml`); `namespace backup-policies verify`'s answer when the
+/// checkpoint did not verify.
+pub(crate) const EXIT_INTEGRITY: u8 = 14;
+
+/// `namespace backup-policies verify`'s 2xx answer passed only if it holds `"verified": true` (fail closed: false,
+/// absent, not a bool or not JSON is a failed verification).
+fn verify_passed(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("verified").and_then(serde_json::Value::as_bool))
+        == Some(true)
+}
 /// Connect, read and write deadline.
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 /// The response byte cap: a 1 MiB body (the support bundle's bound, G2-R5) plus its head.
@@ -1094,6 +1132,77 @@ pub(crate) enum Command {
         if_match: u64,
         /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
         key: Option<String>,
+    },
+    /// `system time-policy show` (S2.19 slice 16): `GET /v1/system/time-policy`, at cluster authority only. The answer's
+    /// ETag is `"r<generation>"`, the generation `system time-policy set --if-match` takes.
+    TimePolicyShow,
+    /// `system time-policy set --file <policy.json> --if-match <generation> [--idempotency-key <key>]` (S2.19 slice 16):
+    /// `PATCH /v1/system/time-policy` of the file's exact bytes under `If-Match: "r<generation>"` (`"r0"` expects no
+    /// policy, which the agent accepts on this row only), at cluster authority only (CP-023 and storage judge the body).
+    TimePolicySet {
+        /// The whole policy without `generation`, sent as it is.
+        file: PathBuf,
+        /// The policy's generation the caller read, or 0 for "no policy yet"; sent as `"r<generation>"`.
+        if_match: u64,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `bucket integrity show --namespace <ns_…> --bucket-id <bk_…>` (S2.19 slice 16): `GET
+    /// /v1/namespaces/{namespace_id}/buckets/{bucket_id}/integrity`, at cluster authority only. The answer's `revision`
+    /// (its ETag `"r<revision>"`) is the bucket's policy generation, what `bucket integrity set --if-match` takes.
+    BucketIntegrityShow {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `bk_…` text.
+        bucket_id: String,
+    },
+    /// `bucket integrity set --namespace <ns_…> --bucket-id <bk_…> --file <integrity.json> --if-match <revision>
+    /// [--idempotency-key <key>]` (S2.19 slice 16): `PUT /v1/namespaces/{namespace_id}/buckets/{bucket_id}/integrity`
+    /// of the file's exact bytes under `If-Match: "r<revision>"`, at cluster authority only.
+    BucketIntegritySet {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `bk_…` text.
+        bucket_id: String,
+        /// The `{"require_whole_sha256": <bool>}` document, sent as it is.
+        file: PathBuf,
+        /// The bucket's revision the caller read, sent as its ETag `"r<revision>"`.
+        if_match: u64,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `namespace backup-policies create --namespace <ns_…> --file <policy.json> [--idempotency-key <key>]` (S2.19 slice
+    /// 16): `POST /v1/namespaces/{namespace_id}/backup-policies` of the file's exact bytes, no `If-Match` (the row has
+    /// no revision rule), at cluster authority only (CP-005 and storage judge the body).
+    BackupPolicyCreate {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The `BackupPolicyCreate` document, sent as it is.
+        file: PathBuf,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `namespace backup-policies show --namespace <ns_…> <bp_…>` (S2.19 slice 16): `GET
+    /// /v1/namespaces/{namespace_id}/backup-policies/{policy_id}`, at cluster authority only.
+    BackupPolicyShow {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `bp_…` text.
+        policy: String,
+    },
+    /// `namespace backup-policies verify --namespace <ns_…> <bp_…> --seq <n> --trust-anchor <spki_base64>` (S2.19
+    /// slice 16): `POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify` with `{"seq",
+    /// "trust_anchor"}`, at cluster authority only. Non-mutating: the row reads no `Idempotency-Key` and no `If-Match`,
+    /// so none is sent.
+    BackupPolicyVerify {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `bp_…` text.
+        policy: String,
+        /// The checkpoint sequence, sent as its decimal string.
+        seq: u64,
+        /// The base64 DER SubjectPublicKeyInfo, checked against [`TRUST_ANCHOR_LEN`]'s form.
+        trust_anchor: String,
     },
     /// `system health show` (S6-R12): `GET /v1/system/health`.
     SystemHealthShow,
@@ -2385,6 +2494,15 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
             "{}/config",
             plugin_binding_path(namespace, bucket_id, binding)
         )),
+        // S2.19 slice 16: the IDs were checked at parse (canonical `ns_…`, `bk_…`, `bp_…`), never percent-encoded
+        Command::TimePolicyShow => Some(TIME_POLICY_PATH.to_owned()),
+        Command::BucketIntegrityShow {
+            namespace,
+            bucket_id,
+        } => Some(bucket_integrity_path(namespace, bucket_id)),
+        Command::BackupPolicyShow { namespace, policy } => {
+            Some(format!("{}/{policy}", backup_policies_path(namespace)))
+        }
         Command::NodeShow(None)
         | Command::NodeRoles(None)
         | Command::NodeServices(None)
@@ -2422,6 +2540,10 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::SystemRoleBindingGrant { .. }
         | Command::IngressGroupApply { .. }
         | Command::LimitsSet { .. }
+        | Command::TimePolicySet { .. }
+        | Command::BucketIntegritySet { .. }
+        | Command::BackupPolicyCreate { .. }
+        | Command::BackupPolicyVerify { .. }
         | Command::Install { .. }
         | Command::ServiceUpgradePlan { .. }
         | Command::ServiceUpgradeStart { .. }
@@ -2872,6 +2994,82 @@ fn not_after_arg(t: &str) -> Result<String, String> {
         })
 }
 
+/// `system.time_policy.get` and `.update`'s path (S2.19 slice 16).
+pub(crate) const TIME_POLICY_PATH: &str = "/v1/system/time-policy";
+
+/// `namespaces.buckets.integrity.get` and `.update`'s path (S2.19 slice 16), for checked `ns_…` and `bk_…` texts.
+fn bucket_integrity_path(namespace: &str, bucket_id: &str) -> String {
+    format!("/v1/namespaces/{namespace}/buckets/{bucket_id}/integrity")
+}
+
+/// `namespaces.backup_policies.create`'s path (S2.19 slice 16), the prefix of the get and verify paths, for a checked
+/// `ns_…` text.
+fn backup_policies_path(namespace: &str) -> String {
+    format!("/v1/namespaces/{namespace}/backup-policies")
+}
+
+/// The time policy's `--if-match` (S2.19 slice 16): `0` (no policy yet: the agent's `is_system_write_row` takes `"r0"`
+/// on this row) or a generation in SEAM-02's text form; sent as `"r<n>"`.
+fn time_policy_generation(g: &str) -> Result<u64, String> {
+    if g == "0" {
+        return Ok(0);
+    }
+    revision_arg(g).map_err(|_| {
+        format!("--if-match {g} is not a time policy generation (0 for no policy, or a decimal, at least 1)")
+    })
+}
+
+/// `bucket integrity show|set`'s `--namespace` and `--bucket-id` (S2.19 slice 16): both required, each the canonical
+/// SEAM-02 text only.
+fn integrity_ids(
+    verb: &str,
+    namespace: Option<&str>,
+    bucket_id: Option<&str>,
+) -> Result<(String, String), String> {
+    let (Some(n), Some(b)) = (namespace, bucket_id) else {
+        return Err(format!(
+            "bucket integrity {verb} needs --namespace <namespace_id> and --bucket-id <bucket_id>"
+        ));
+    };
+    NamespaceId::parse_text(n)
+        .map_err(|_| format!("--namespace {n} is not a namespace ID (ns_…)"))?;
+    BucketId::parse_text(b).map_err(|_| format!("--bucket-id {b} is not a bucket ID (bk_…)"))?;
+    Ok((n.to_owned(), b.to_owned()))
+}
+
+/// A `bp_…` argument (S2.19 slice 16): the canonical SEAM-02 text only, so no value can reshape the path.
+fn backup_policy_id(s: &str) -> Result<String, String> {
+    BackupPolicyId::parse_text(s)
+        .map(|_| s.to_owned())
+        .map_err(|_| format!("{s} is not a backup policy ID (bp_…)"))
+}
+
+/// The length of `BackupPolicyVerify.trust_anchor`: the base64 of a P-256 SubjectPublicKeyInfo's 91 DER bytes.
+pub(crate) const TRUST_ANCHOR_LEN: usize = 124;
+
+/// `--trust-anchor` (S2.19 slice 16): `BackupPolicyVerify.trust_anchor`'s form, `^[A-Za-z0-9+/]{122}==$`; the server
+/// judges the key itself.
+fn trust_anchor_arg(a: &str) -> Result<String, String> {
+    let ok = a.len() == TRUST_ANCHOR_LEN
+        && a.ends_with("==")
+        && a.bytes()
+            .take(TRUST_ANCHOR_LEN - 2)
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/');
+    ok.then(|| a.to_owned()).ok_or_else(|| {
+        "--trust-anchor is not a P-256 public key's base64 DER SubjectPublicKeyInfo (124 characters of \
+         [A-Za-z0-9+/], ending ==)"
+            .to_owned()
+    })
+}
+
+/// `--seq` (S2.19 slice 16): `BackupPolicyVerify.seq`, a u64 in decimal with no leading zero (`0` itself allowed).
+fn seq_arg(v: &str) -> Result<u64, String> {
+    v.parse::<u64>()
+        .ok()
+        .filter(|_| v.bytes().all(|b| b.is_ascii_digit()) && (v == "0" || !v.starts_with('0')))
+        .ok_or_else(|| format!("--seq {v} is not a checkpoint sequence (a decimal u64)"))
+}
+
 /// A removal's `--teardown` or a revoke's `--mode` (S2.19 slice 9): `drain` (the default when absent) or `cancel`,
 /// the node's own words ([`nv_stx_mgmt_api::installation::REVOKE_MODES`]); anything else is refused before sending.
 fn teardown_word(flag: &str, v: Option<&str>) -> Result<&'static str, String> {
@@ -2979,6 +3177,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let (mut ns_principal, mut ns_role) = (None, None);
     // S2.19 slice 13: `system role-bindings grant`'s expiry and `system ingress-groups frontend-config`'s frontend
     let (mut not_after, mut frontend) = (None, None);
+    // S2.19 slice 16: `namespace backup-policies verify`'s checkpoint and trust anchor
+    let (mut verify_seq, mut trust_anchor) = (None, None);
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -3115,6 +3315,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--role" => &mut ns_role,
             "--not-after" => &mut not_after,
             "--frontend" => &mut frontend,
+            "--seq" => &mut verify_seq,
+            "--trust-anchor" => &mut trust_anchor,
             _ if a.starts_with("--") => return Err(format!("unknown option {a}")),
             _ => {
                 words.push(a);
@@ -3213,6 +3415,23 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         words.as_slice(),
         ["tenant" | "namespace" | "user", "limits", "set"]
     );
+    // S2.19 slice 16: the time policy, bucket integrity and backup policy writes; the two revisioned ones take
+    // --if-match, all three take --file and the key; verify alone takes --seq and --trust-anchor
+    let revisioned_set = matches!(
+        words.as_slice(),
+        ["system", "time-policy", "set"] | ["bucket", "integrity", "set"]
+    );
+    let s16_file =
+        revisioned_set || matches!(words.as_slice(), ["namespace", "backup-policies", "create"]);
+    let s16_verify = matches!(
+        words.as_slice(),
+        ["namespace", "backup-policies", "verify", _]
+    );
+    if (verify_seq, trust_anchor) != (None, None) && !s16_verify {
+        return Err(
+            "--seq and --trust-anchor belong to `namespace backup-policies verify` only".to_owned(),
+        );
+    }
     let registering = matches!(words.as_slice(), ["console", "register"]);
     if !registering && (url, ca_sha256, spki_sha256, groups) != (None, None, None, None) {
         return Err(
@@ -3269,6 +3488,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         )
         || ns_keyed
         || pb_keyed
+        || s16_file
         || sys_keyed
         || limits_set;
     // S2.14: `api call` takes the three options its registry row reads (call::parse checks each against the row)
@@ -3281,12 +3501,14 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             && !ns_profile_set
             && !pb_create
             && !pb_config_set
+            && !s16_file
             && !ig_apply
             && !limits_set)
             || (if_match.is_some()
                 && !set_state
                 && !ns_profile_set
                 && !pb_config_set
+                && !revisioned_set
                 && !ig_apply
                 && !membership_write
                 && !limits_set)
@@ -3294,12 +3516,14 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     {
         return Err(
             "--if-match belongs to `trust update`, `system observability apply`, `config apply`, `plugins \
-             installations set-state`, `namespace security-profile set`, `bucket plugin-bindings config set`, `system membership declare|drain|remove`, \
-             `system ingress-groups apply` and `tenant|namespace|user limits set` only, --file to `trust update`, `system observability apply`, `config apply`, `system observability validate`, `config validate`, `namespace security-profile set`, `bucket plugin-bindings create|config set`, `system ingress-groups apply` and `tenant|namespace|user limits set`, and --idempotency-key to `trust update`, `system \
+             installations set-state`, `namespace security-profile set`, `bucket plugin-bindings config set`, `system time-policy set`, `bucket \
+             integrity set`, `system membership declare|drain|remove`, `system ingress-groups apply` and `tenant|namespace|user limits set` only, --file to `trust update`, `system observability apply`, `config apply`, `system observability validate`, `config validate`, `namespace security-profile set`, `bucket plugin-bindings create|config set`, `system time-policy set`, `bucket integrity set`, \
+             `namespace backup-policies create`, `system ingress-groups apply` and `tenant|namespace|user limits set`, and --idempotency-key to `trust update`, `system \
              observability apply`, `config apply`, `plugins install`, `service-upgrades plan|start|cancel`, \
              `console register`, `upgrades plan|start`, `accounts create`, `accounts disable`, \
              `plugins staged delete`, `plugins installations set-state|remove|revoke`, `namespace security-profile set|role-bindings grant|role-bindings revoke`, \
-             `bucket plugin-bindings create|enable|disable|config set`, \
+             `bucket plugin-bindings create|enable|disable|config set`, `system time-policy set`, \
+             `bucket integrity set`, `namespace backup-policies create`, \
              `system membership declare|drain|remove`, `system role-bindings grant`, `system ingress-groups apply` and `tenant|namespace|user limits set`"
                 .to_owned(),
         );
@@ -3936,6 +4160,74 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 key: valid_key(key)?,
             }
         }
+        // S2.19 slice 16: the time policy, bucket integrity and backup policy verbs (cluster authority only, profile.rs)
+        (["system", "time-policy", "show"], None) => Command::TimePolicyShow,
+        (["system", "time-policy", "set"], None) => {
+            let (Some(file), Some(g)) = (file, if_match) else {
+                return Err(
+                    "system time-policy set needs --file <policy.json> and --if-match <generation>"
+                        .to_owned(),
+                );
+            };
+            Command::TimePolicySet {
+                file: PathBuf::from(file),
+                if_match: time_policy_generation(g)?,
+                key: valid_key(key)?,
+            }
+        }
+        (["bucket", "integrity", "show"], None) => {
+            let (namespace, bucket_id) = integrity_ids("show", namespace, bucket_id)?;
+            Command::BucketIntegrityShow {
+                namespace,
+                bucket_id,
+            }
+        }
+        (["bucket", "integrity", "set"], None) => {
+            let (namespace, bucket_id) = integrity_ids("set", namespace, bucket_id)?;
+            let (Some(file), Some(g)) = (file, if_match) else {
+                return Err(
+                    "bucket integrity set needs --file <integrity.json> and --if-match <revision>"
+                        .to_owned(),
+                );
+            };
+            Command::BucketIntegritySet {
+                namespace,
+                bucket_id,
+                file: PathBuf::from(file),
+                if_match: revision_arg(g)?,
+                key: valid_key(key)?,
+            }
+        }
+        (["namespace", "backup-policies", "create"], None) => {
+            let Some(file) = file else {
+                return Err(
+                    "namespace backup-policies create needs --file <policy.json>".to_owned(),
+                );
+            };
+            Command::BackupPolicyCreate {
+                namespace: ns_arg("backup-policies create", namespace)?,
+                file: PathBuf::from(file),
+                key: valid_key(key)?,
+            }
+        }
+        (["namespace", "backup-policies", "show", id], None) => Command::BackupPolicyShow {
+            namespace: ns_arg("backup-policies show", namespace)?,
+            policy: backup_policy_id(id)?,
+        },
+        (["namespace", "backup-policies", "verify", id], None) => {
+            let (Some(n), Some(a)) = (verify_seq, trust_anchor) else {
+                return Err(
+                    "namespace backup-policies verify needs --seq <n> and --trust-anchor <spki_base64>"
+                        .to_owned(),
+                );
+            };
+            Command::BackupPolicyVerify {
+                namespace: ns_arg("backup-policies verify", namespace)?,
+                policy: backup_policy_id(id)?,
+                seq: seq_arg(n)?,
+                trust_anchor: trust_anchor_arg(a)?,
+            }
+        }
         (["plugins", "install", artifact], None) => {
             let artifact = nv_stx_types::ArtifactDigest::from_str(artifact)
                 .map_err(|_| {
@@ -4191,6 +4483,11 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             | Command::NsSecurityProfileSet { .. }
             | Command::NsRoleBindingGrant { .. }
             | Command::NsRoleBindingRevoke { .. }
+            | Command::BucketIntegrityShow { .. }
+            | Command::BucketIntegritySet { .. }
+            | Command::BackupPolicyCreate { .. }
+            | Command::BackupPolicyShow { .. }
+            | Command::BackupPolicyVerify { .. }
     );
     // S2.19 slice 15: the plugin binding verbs take --namespace and --bucket-id (the tenant is the caller's own)
     let pb_verb = matches!(
@@ -4214,8 +4511,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     {
         return Err(
             "--tenant and --namespace belong to `search`, `index list`, `bucket versions`, the `tenant`, \
-             `namespace`, `bucket` and `user` show and list verbs and the `tenant`, `namespace` and `user` limits verbs only (--namespace also to `racks snapshot`, `racks watch`, `metrics`, the \
-             `namespace` verbs and the `bucket plugin-bindings` verbs, whose tenant is the caller's own)"
+             `namespace`, `bucket` and `user` show and list verbs and the `tenant`, `namespace` and `user` limits verbs only (--namespace also to `racks snapshot`, `racks watch`, `metrics`, \
+             `bucket integrity show|set`, the `namespace` verbs and the `bucket plugin-bindings` verbs, whose tenant is the caller's own)"
                 .to_owned(),
         );
     }
@@ -4255,11 +4552,13 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             Command::IndexList { .. }
                 | Command::BucketVersions { .. }
                 | Command::Inventory(Inventory::BucketShow { .. })
+                | Command::BucketIntegrityShow { .. }
+                | Command::BucketIntegritySet { .. }
         )
     {
         return Err(
-            "--bucket-id belongs to `index list`, `bucket versions`, `bucket show` and the `bucket plugin-bindings` \
-             verbs only"
+            "--bucket-id belongs to `index list`, `bucket versions`, `bucket show`, `bucket integrity show|set` and the \
+             `bucket plugin-bindings` verbs only"
                 .to_owned(),
         );
     }
@@ -5740,28 +6039,47 @@ pub(crate) fn run_paced(
         | Command::MembershipRemove { key, .. }
         | Command::SystemRoleBindingGrant { key, .. }
         | Command::IngressGroupApply { key, .. }
-        | Command::LimitsSet { key, .. } => {
-            // S2.19 slices 11, 13, 14 and 15: the profile, ingress group, limits, binding create or binding config file's
-            // exact bytes, read (and held to the row's bound) before anything is sent
-            let file_body = match &command {
+        | Command::LimitsSet { key, .. }
+        | Command::TimePolicySet { key, .. }
+        | Command::BucketIntegritySet { key, .. }
+        | Command::BackupPolicyCreate { key, .. } => {
+            // S2.19 slices 11, 13, 14, 15 and 16: the profile, ingress group, limits, binding create or config, time
+            // policy, bucket integrity or backup policy file's exact bytes, read (and held to the row's bound) before
+            // anything is sent
+            let read = match &command {
                 Command::NsSecurityProfileSet { file, .. } => Some(read_profile(file)),
                 Command::PluginBindingCreate { file, .. } => Some(read_bounded(
                     file,
                     PB_CREATE_MAX_BYTES,
-                    "plugin binding create",
+                    "the plugin binding create route",
                 )),
                 Command::PluginBindingConfigSet { file, .. } => Some(read_bounded(
                     file,
                     PB_CONFIG_MAX_BYTES,
-                    "plugin binding config",
+                    "the plugin binding config route",
                 )),
                 Command::IngressGroupApply { file, .. } => Some(read_ingress_group(file)),
                 Command::LimitsSet { file, .. } => {
-                    Some(read_bounded(file, LIMITS_MAX_BYTES, "limits"))
+                    Some(read_bounded(file, LIMITS_MAX_BYTES, "the limits route"))
                 }
+                Command::TimePolicySet { file, .. } => Some(read_bounded(
+                    file,
+                    TIME_POLICY_MAX_BYTES,
+                    "the time policy route",
+                )),
+                Command::BucketIntegritySet { file, .. } => Some(read_bounded(
+                    file,
+                    BUCKET_INTEGRITY_MAX_BYTES,
+                    "the bucket integrity route",
+                )),
+                Command::BackupPolicyCreate { file, .. } => Some(read_bounded(
+                    file,
+                    BACKUP_POLICY_MAX_BYTES,
+                    "the backup policy create route",
+                )),
                 _ => None,
             };
-            let file_body = match file_body.transpose() {
+            let file_body = match read.transpose() {
                 Ok(b) => b,
                 Err(e) => {
                     let _ = writeln!(err, "nv-stxctl: {e}");
@@ -5787,6 +6105,19 @@ pub(crate) fn run_paced(
             (
                 client.route_head_tagged(method, &path, if_match.as_deref(), Some(&key), len),
                 true,
+            )
+        }
+        // S2.19 slice 16: the non-mutating verify, its typed body and no key or If-Match (the row reads neither)
+        Command::BackupPolicyVerify { .. } => {
+            let Some((method, path, _, body, _)) = installation_request(&command) else {
+                return EXIT_INTERNAL;
+            };
+            let len = body.as_ref().map(Vec::len);
+            payload = body.unwrap_or_default();
+            // non-mutating (the row's `non_mutating`): a lost answer did nothing
+            (
+                client.route_head_tagged(method, &path, None, None, len),
+                false,
             )
         }
         // S1.7 PR-2: the v1 InstallationCreate body, under the caller's key or one from the OS CSPRNG
@@ -6113,6 +6444,15 @@ pub(crate) fn run_paced(
                 None => print_body(r, &body, out),
             }
             if (200..300).contains(&status) {
+                // S2.19 C16 (XO ruling, MAJOR): a backup verification that did not verify never reads as success to
+                // a script. Only `"verified": true` exits 0; false, absent or not a bool is the integrity exit.
+                if matches!(command, Command::BackupPolicyVerify { .. }) && !verify_passed(&body) {
+                    let _ = writeln!(
+                        err,
+                        "nv-stxctl: backup verification failed (the answer's `verified` is not true)"
+                    );
+                    return EXIT_INTEGRITY;
+                }
                 0
             } else {
                 let _ = writeln!(err, "HTTP {status}");
@@ -6164,7 +6504,7 @@ pub(crate) const PB_CONFIG_MAX_BYTES: usize = 32768;
 /// `namespace security-profile set`'s file (S2.19 slice 11): its exact bytes, refused when unreadable or over
 /// [`NS_PROFILE_MAX_BYTES`] (the node would answer 413) so that nothing is sent.
 fn read_profile(file: &Path) -> Result<Vec<u8>, String> {
-    read_bounded(file, NS_PROFILE_MAX_BYTES, "security profile")
+    read_bounded(file, NS_PROFILE_MAX_BYTES, "the security profile route")
 }
 
 /// The largest ingress group document `PUT /v1/system/ingress-groups/{ingress_group_id}` takes (its registry row's
@@ -6174,24 +6514,36 @@ pub(crate) const INGRESS_GROUP_MAX_BYTES: usize = 16384;
 /// `system ingress-groups apply`'s file (S2.19 slice 13): its exact bytes, refused when unreadable or over
 /// [`INGRESS_GROUP_MAX_BYTES`] (the node would answer 413) so that nothing is sent.
 fn read_ingress_group(file: &Path) -> Result<Vec<u8>, String> {
-    read_bounded(file, INGRESS_GROUP_MAX_BYTES, "ingress group")
+    read_bounded(file, INGRESS_GROUP_MAX_BYTES, "the ingress group route")
 }
 
-/// The largest limits document the three `/limits` `PATCH` routes take (each registry row's `BodyKind::Json {
-/// max_bytes }`; a test holds them equal).
+/// The largest limits document the three `/limits` `PATCH` routes take (S2.19 slice 14; each registry row's
+/// `BodyKind::Json { max_bytes }`; a test holds them equal).
 pub(crate) const LIMITS_MAX_BYTES: usize = 16384;
+/// The largest time policy document `PATCH /v1/system/time-policy` takes (S2.19 slice 16; its registry row's
+/// `max_bytes`, a test holds the two equal).
+pub(crate) const TIME_POLICY_MAX_BYTES: usize = 16384;
+/// The largest `BucketIntegrityUpdate` the bucket integrity `PUT` takes (S2.19 slice 16; held equal to its row).
+pub(crate) const BUCKET_INTEGRITY_MAX_BYTES: usize = 4096;
+/// The largest `BackupPolicyCreate` the backup policy create takes (S2.19 slice 16; held equal to its row).
+pub(crate) const BACKUP_POLICY_MAX_BYTES: usize = 4096;
+/// The largest `BackupPolicyVerify` the verify takes (S2.19 slice 16; held equal to its row): the typed body nv-stxctl
+/// builds is at most 172 bytes, a test holds it under this.
+pub(crate) const BACKUP_VERIFY_MAX_BYTES: usize = 512;
 
-/// A request body file's exact bytes (S2.19 slices 11 and 14), refused when unreadable or over `max` (the node would
-/// answer 413) so that nothing is sent; at most `max + 1` bytes are read.
+/// A request body file (S2.19 slices 11, 13 and 16): its exact bytes, refused when unreadable or over `max` (the node would
+/// answer 413) so that nothing is sent. At most `max + 1` bytes are ever read, so an endless file costs no memory.
 fn read_bounded(file: &Path, max: usize, route: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
     let cannot = |e: io::Error| format!("cannot read {}: {e}", file.display());
+    let f = std::fs::File::open(file).map_err(cannot)?;
     let mut b = Vec::new();
-    std::fs::File::open(file)
-        .and_then(|f| f.take(max as u64 + 1).read_to_end(&mut b))
+    f.take(u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1))
+        .read_to_end(&mut b)
         .map_err(cannot)?;
     if b.len() > max {
         return Err(format!(
-            "{} is over {max} bytes; the {route} route takes at most {max}",
+            "{} is over {max} bytes; {route} takes at most {max}",
             file.display()
         ));
     }
@@ -6489,6 +6841,71 @@ pub(crate) fn installation_request(command: &Command) -> Option<InstallationRequ
                 "{} --file {} --if-match {if_match}",
                 scope.words(),
                 file.display()
+            ),
+        ),
+        // S2.19 slice 16: the IDs were checked at parse (canonical `ns_…`, `bk_…`, `bp_…`); a file's bytes are the
+        // caller's (read_bounded), so the body here is `None`
+        Command::TimePolicySet { file, if_match, .. } => (
+            Method::Patch,
+            TIME_POLICY_PATH.to_owned(),
+            // the agent's revision_of takes "r<n>" (n at least 1), and on this row "r0" for no policy yet
+            Some(format!("\"r{if_match}\"")),
+            None,
+            format!(
+                "system time-policy set --file {} --if-match {if_match}",
+                file.display()
+            ),
+        ),
+        Command::BucketIntegritySet {
+            namespace,
+            bucket_id,
+            file,
+            if_match,
+            ..
+        } => (
+            Method::Put,
+            bucket_integrity_path(namespace, bucket_id),
+            // SEAM-17 INV-MGT-11: the agent compares If-Match with the revision's ETag exactly
+            Some(
+                nv_stx_mgmt_api::meta::Revision::new(std::num::NonZeroU64::new(*if_match)?).etag(),
+            ),
+            None,
+            format!(
+                "bucket integrity set --namespace {namespace} --bucket-id {bucket_id} --file {} --if-match {if_match}",
+                file.display()
+            ),
+        ),
+        Command::BackupPolicyCreate {
+            namespace, file, ..
+        } => (
+            Method::Post,
+            backup_policies_path(namespace),
+            None,
+            None,
+            format!(
+                "namespace backup-policies create --namespace {namespace} --file {}",
+                file.display()
+            ),
+        ),
+        Command::BackupPolicyVerify {
+            namespace,
+            policy,
+            seq,
+            trust_anchor,
+        } => (
+            Method::Post,
+            format!("{}/{policy}/verify", backup_policies_path(namespace)),
+            None,
+            // held to the row's bound (it always fits: at most 172 bytes)
+            Some(
+                serde_json::to_vec(
+                    &serde_json::json!({"seq": seq.to_string(), "trust_anchor": trust_anchor}),
+                )
+                .ok()
+                .filter(|b| b.len() <= BACKUP_VERIFY_MAX_BYTES)?,
+            ),
+            format!(
+                "namespace backup-policies verify --namespace {namespace} {policy} --seq {seq} --trust-anchor <the same anchor>"
             ),
         ),
         _ => return None,

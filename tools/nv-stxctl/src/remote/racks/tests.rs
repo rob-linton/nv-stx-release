@@ -2573,3 +2573,8 @@ fn s219_slice13_the_ingress_group_bound_is_the_rows() {
 // S2.19 slice 14: the limits verbs' tests share this module's TLS fixture and helpers
 #[path = "../limits_tests.rs"]
 mod limits_tests;
+
+/// S2.19 slice 16: the time policy, bucket integrity and backup policy verbs (their own file, with this module's TLS
+/// fixture and helpers).
+#[path = "../settings_tests.rs"]
+mod settings_tests;

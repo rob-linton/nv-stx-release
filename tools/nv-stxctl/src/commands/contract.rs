@@ -223,46 +223,6 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     ),
     allow(
         Registry,
-        "system.time_policy.get",
-        ApiCallOnly,
-        Some("a later slice"),
-        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
-         a later slice",
-    ),
-    allow(
-        Registry,
-        "system.time_policy.update",
-        ApiCallOnly,
-        Some("a later slice"),
-        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
-         a later slice",
-    ),
-    allow(
-        Registry,
-        "namespaces.backup_policies.create",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
-         slice 1)",
-    ),
-    allow(
-        Registry,
-        "namespaces.backup_policies.verify",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
-         slice 1)",
-    ),
-    allow(
-        Registry,
-        "namespaces.backup_policies.get",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
-         slice 1)",
-    ),
-    allow(
-        Registry,
         "namespaces.backups.create",
         ApiCallOnly,
         Some("a later slice"),
@@ -276,21 +236,6 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         Some("a later slice"),
         "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
          slice 1)",
-    ),
-    allow(
-        Registry,
-        "namespaces.buckets.integrity.get",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only (cluster authority); its nv-stxctl command comes in a later slice",
-    ),
-    allow(
-        Registry,
-        "namespaces.buckets.integrity.update",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only (cluster authority); its nv-stxctl command comes in a later slice. \
-         An older release cannot read a bucket with this flag set; clear it before a rollback",
     ),
     allow(
         Registry,
