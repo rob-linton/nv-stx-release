@@ -968,6 +968,10 @@ impl Flat {
                     f.b(&format!("{p}released_by"), &x.released_by);
                     f.u(&format!("{p}superseded"), u64::from(x.superseded));
                     f.u(&format!("{p}held_unresolved"), u64::from(x.held_unresolved));
+                    // q163 = B: LIST_EXPIRED's buckets, every-bucket flag and key range
+                    f.b(&format!("{p}expired_buckets"), &x.expired_buckets);
+                    f.t(&format!("{p}expired_all"), x.expired_all);
+                    f.e(&format!("{p}key_range"), x.key_range);
                 }
                 Some(Details::AdmBudgetGrantIssued(x)) => {
                     let p = f.m("details.adm_budget_grant_issued");
