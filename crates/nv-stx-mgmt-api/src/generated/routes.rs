@@ -2722,7 +2722,7 @@ pub static ROUTES: &[crate::route::RouteSpec] = &[
         channel_group: None,
         page_bounds: None,
         dev_only: false,
-        audit_code: Some(147),
+        audit_code: Some(149),
     },
     crate::route::RouteSpec {
         operation: crate::route::OperationName("namespaces.keys.revoke"),
@@ -2741,6 +2741,6 @@ pub static ROUTES: &[crate::route::RouteSpec] = &[
         channel_group: None,
         page_bounds: None,
         dev_only: false,
-        audit_code: Some(118),
+        audit_code: Some(150),
     },
 ];

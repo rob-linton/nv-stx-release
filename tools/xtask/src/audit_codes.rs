@@ -201,6 +201,10 @@ pub const CODES: &[(u32, &str)] = &[
     // S3.6 slice 3: POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials, the next free code (none on main or
     // open PR branches above 146, re-scan of 20 November 2026)
     (147, "tenants.users.s3_credentials.create"),
+    // S4.14 (#3081): POST /v1/namespaces/{namespace_id}/keys/{key_id}/rotate and /revoke; 148 is taken on an open PR branch
+    // (PR/s36-user-s3-credential-revoke), none above it on main or the 300 newest PR branches (scan of 21 November 2026)
+    (149, "namespaces.keys.rotate"),
+    (150, "namespaces.keys.revoke"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).
