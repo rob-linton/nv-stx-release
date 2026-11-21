@@ -95,7 +95,7 @@ mod tests {
         for (verb, words) in [
             (Verb::Start, "start"),
             (Verb::Stop, "stop"),
-            (Verb::Kill, "kill --kill-whom=all --signal=SIGKILL"),
+            (Verb::Kill, "kill --kill-who=all --signal=SIGKILL"),
         ] {
             let Decision::Allow { unit, argv } =
                 decide(LB, Some(LB), lb_unit, &req(verb, 1_065_536))

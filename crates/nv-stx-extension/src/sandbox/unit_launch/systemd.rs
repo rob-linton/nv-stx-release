@@ -14,7 +14,9 @@
 //!   range) are the second, independent ones.
 //! - **The call:** one fixed-size request (verb and slot uid, never a unit name) and one fixed-size reply, within
 //!   [`super::worker_ctl::REPLY_DEADLINE`]. The helper runs `/usr/bin/systemctl --no-ask-password <verb> <unit>`.
-//! - **Kill** is `SIGKILL` to every process of the unit (`--kill-whom=all`); a graceful end is `stop`.
+//! - **Kill** is `SIGKILL` to every process of the unit (`--kill-who=all`: systemd 249's spelling, which Ubuntu 22.04
+//!   ships; `--kill-whom=` exists only from 252, and newer systemctl still parses `--kill-who=`); a graceful end is
+//!   `stop`.
 //!
 //! Blocking: a caller on the async runtime runs these under `spawn_blocking`. Nothing here writes a userdb record:
 //! the records are static (`packaging/storage/libexec/nv-stx-worker-slots-userdb`) and a slot's release touches none.

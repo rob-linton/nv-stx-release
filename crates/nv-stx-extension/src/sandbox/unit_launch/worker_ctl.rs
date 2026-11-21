@@ -19,7 +19,7 @@
 //!   the unit runs (each role ships its own, holding only its own pool), never by the peer.
 //! - **The call.** The helper names the unit itself and runs `/usr/bin/systemctl --no-ask-password <verb> <unit>` by
 //!   absolute path, with a cleared environment, a fixed argv, no shell and a bounded wait ([`SYSTEMCTL_TIMEOUT`]), the
-//!   child killed when the bound runs out. Kill is `kill --kill-whom=all --signal=SIGKILL`.
+//!   child killed when the bound runs out. Kill is `kill --kill-who=all --signal=SIGKILL`.
 //! - **The client** ([`request`]): the broker's half, used by `systemd::WorkerUnits` after its own range check.
 
 use std::ffi::OsString;
@@ -106,7 +106,7 @@ impl Verb {
         match self {
             Verb::Start => &["start"],
             Verb::Stop => &["stop"],
-            Verb::Kill => &["kill", "--kill-whom=all", "--signal=SIGKILL"],
+            Verb::Kill => &["kill", "--kill-who=all", "--signal=SIGKILL"],
         }
     }
 }
@@ -565,7 +565,7 @@ mod tests {
             (Verb::Stop, &["stop"][..]),
             (
                 Verb::Kill,
-                &["kill", "--kill-whom=all", "--signal=SIGKILL"][..],
+                &["kill", "--kill-who=all", "--signal=SIGKILL"][..],
             ),
         ] {
             let mut want = argv(&["/usr/bin/systemctl", "--no-ask-password"]);
@@ -742,7 +742,7 @@ mod tests {
             calls(&dir),
             [
                 "--no-ask-password start nvstx-worker@1000000.service|HOME=unset",
-                "--no-ask-password kill --kill-whom=all --signal=SIGKILL nvstx-worker@1000000.service|HOME=unset",
+                "--no-ask-password kill --kill-who=all --signal=SIGKILL nvstx-worker@1000000.service|HOME=unset",
                 "--no-ask-password stop nvstx-worker@1000000.service|HOME=unset",
             ]
         );

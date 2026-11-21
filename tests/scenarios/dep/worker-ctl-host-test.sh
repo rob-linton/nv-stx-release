@@ -155,8 +155,13 @@ pool() {
         out=$(as "$account" "$sock" "$(req 1 3 "$slot")")
         sleep 1
         log=$(helper_log "$sockunit" "$t0")
-        if [[ "$out" =~ ^status=[01]\  ]] && ! grep -Eq "$POLKIT_RE" <<<"$log"; then
-            pass "$name allow-kill" "$account kill $unit -> $out; log: $(tail -n 1 <<<"$log")"
+        # and this host's systemctl parses the helper's kill words (systemd 249 knows --kill-who=, not --kill-whom=):
+        # a status=1 from an argv systemctl refuses must never pass (pilot review M1 on the --kill-whom= HIGH)
+        kerr=$(/usr/bin/systemctl --no-ask-password kill --kill-who=all --signal=SIGKILL "$unit" 2>&1 >/dev/null)
+        if grep -Eiq 'unrecognized option|unknown option|invalid option' <<<"$kerr$log"; then
+            fail "$name allow-kill" "this systemctl refuses the kill words: $(head -c 200 <<<"$kerr")"
+        elif [[ "$out" =~ ^status=[01]\  ]] && ! grep -Eq "$POLKIT_RE" <<<"$log"; then
+            pass "$name allow-kill" "$account kill $unit -> $out; kill words parse here; log: $(tail -n 1 <<<"$log")"
         else
             fail "$name allow-kill" "$account kill $unit -> $out; log: $(tail -n 3 <<<"$log")"
         fi
