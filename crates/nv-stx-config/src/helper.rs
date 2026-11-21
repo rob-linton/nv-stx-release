@@ -896,15 +896,59 @@ pub fn submit_answer(
     req: &HelperRequest,
     wait: std::time::Duration,
 ) -> std::io::Result<Option<Answer>> {
+    Ok(
+        match submit_watched(queue, results, req, wait, &mut || None)? {
+            Waited::Answered(a) => Some(a),
+            Waited::NoResult | Waited::StartRefused(_) => None,
+        },
+    )
+}
+
+/// How a [`submit_watched`] wait ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Waited {
+    /// The helper's result.
+    Answered(Answer),
+    /// No result in time: the outcome is unknown.
+    NoResult,
+    /// The helper's unit could not start (the reason, e.g. systemd's `start-limit-hit`), and the request, never taken,
+    /// was withdrawn: provably never with the helper.
+    StartRefused(String),
+}
+
+/// How long a request sits untaken before [`submit_watched`] asks whether the helper's unit could start: path
+/// activation starts the unit within milliseconds of the queue write, so a request still queued after this is waiting
+/// on a start that did not happen.
+pub const START_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+/// How often [`submit_watched`] asks again after [`START_GRACE`].
+const START_CHECK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// [`submit_answer`], and while the request sits untaken in the queue past [`START_GRACE`], about once per second
+/// `start_refused` is asked whether the helper's unit could not start (row 43r8c R3: systemd refused the start with
+/// `start-limit-hit`, the queue was never drained and the agent waited the whole `wait`). On `Some(reason)` the request
+/// is withdrawn; once its unlink succeeds the helper never had it, and the wait ends [`Waited::StartRefused`] at once.
+/// A request the helper took meanwhile (the unlink finds nothing) is waited for as before.
+///
+/// # Errors
+/// As [`submit`].
+pub fn submit_watched(
+    queue: &std::path::Path,
+    results: &std::path::Path,
+    req: &HelperRequest,
+    wait: std::time::Duration,
+    start_refused: &mut dyn FnMut() -> Option<String>,
+) -> std::io::Result<Waited> {
     let lock = std::fs::File::open(queue)?;
     lock.lock()?;
     enqueue(queue, req)?;
     let path = results.join(req.file_name());
+    let queued = queue.join(req.file_name());
     let start = std::time::Instant::now();
+    let mut next_check = START_GRACE;
     loop {
         match std::fs::read(&path) {
             Ok(bytes) => {
-                return read_answer(&bytes).map(Some).ok_or_else(|| {
+                return read_answer(&bytes).map(Waited::Answered).ok_or_else(|| {
                     std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         "the helper's result file is not a result",
@@ -914,9 +958,19 @@ pub fn submit_answer(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        if start.elapsed() >= wait {
-            let _ = std::fs::remove_file(queue.join(req.file_name()));
-            return Ok(None);
+        let elapsed = start.elapsed();
+        if elapsed >= wait {
+            let _ = std::fs::remove_file(&queued);
+            return Ok(Waited::NoResult);
+        }
+        // only a request still untaken is waiting on a start; the helper unlinks a request before acting on it
+        if elapsed >= next_check && queued.symlink_metadata().is_ok() {
+            next_check = elapsed.saturating_add(START_CHECK);
+            if let Some(reason) = start_refused()
+                && std::fs::remove_file(&queued).is_ok()
+            {
+                return Ok(Waited::StartRefused(reason));
+            }
         }
         // the flock is held until `lock` closes, at a return above
         std::thread::sleep(RESULT_POLL);
