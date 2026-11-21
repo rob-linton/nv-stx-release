@@ -30,6 +30,11 @@ test-doubles = []
 # replay publishes an acknowledged PUT under. Granted to nv-stx-storage alone in SEAM-01 `[kernel-features]`, enabled
 # only by its `data-path` feature (in storage's `default`, `generic` and `bed-config-source`; P1 of the product data path)
 recovery-mint = []
+# B5-18 M1 (design S1; SEAM-14 owner nv-stx7's yes of 17 November 2026, condition 4): `authority::mint_audit_seal_context`,
+# the context the storage T1 audit sealer seals a namespace under after a restart when no PUT or carrier handed it one.
+# Granted to nv-stx-storage alone in SEAM-01 `[kernel-features]`, enabled only by its `data-path` feature (the sealer's
+# build); check-layers refuses every other enabler (INV-WS-09)
+audit-seal-mint = []
 # S4.12b part (b) (SEAM-14/SEAM-15 owner nv-stx7's yes of 17 November 2026, condition 1):
 # `authority::mint_scrub_open_context`, the per-stripe context the storage parity scrub opens one sealed member under to
 # verify it before repair (operation SCRUB_OPEN, scope ParityScrub). Granted to nv-stx-storage alone in SEAM-01

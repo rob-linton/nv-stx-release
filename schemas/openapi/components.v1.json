@@ -3463,6 +3463,31 @@
           "policy_id": { "type": "string", "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$" }
         }
       },
+      "BackupCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/backups (S4.18 T2-1d-3b, API-B21; SEAM-24 §3.7.2): the backup policy of this namespace whose next Full checkpoint opens. Unknown members are refused",
+        "required": ["policy_id"],
+        "properties": {
+          "policy_id": { "type": "string", "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$" }
+        }
+      },
+      "BackupCheckpointView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One checkpoint as the kernel holds it (S4.18 T2-1d-3b, API-B21; SEAM-24 §3.3 Checkpoint): its ID, its sequence and the barrier's PD TSO as decimal strings, kind full, and state open, accepted, rejected or abandoned. code names the SEAM-20 code that ended a rejected or abandoned checkpoint; manifest_digest (the manifest commitment, hex) and accepted_commit_ts (the A-commit's start TSO) are present exactly when accepted",
+        "required": ["checkpoint_id", "seq", "kind", "barrier_ts", "state"],
+        "properties": {
+          "checkpoint_id": { "type": "string", "pattern": "^ck_[0-9a-hjkmnp-tv-z]{26}$" },
+          "seq": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "kind": { "type": "string", "enum": ["full"] },
+          "barrier_ts": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "state": { "type": "string", "enum": ["open", "accepted", "rejected", "abandoned"] },
+          "code": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]{0,63}$" },
+          "manifest_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "accepted_commit_ts": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
+        }
+      },
       "BackupPolicyVerify": {
         "type": "object",
         "additionalProperties": false,
