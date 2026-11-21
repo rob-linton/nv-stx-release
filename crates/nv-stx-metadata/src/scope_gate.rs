@@ -273,6 +273,15 @@
 //! purpose is refused but the AdminIdempotency `0x0B` keys of a grant-built scope's own actor under its own tenant's
 //! administrative header, by point get and insert-if-absent put only (no range read, overwrite or delete, never another
 //! tenant's or actor's); the S3 CreatePrincipal context reaches no administrative `0x0B`.
+//!
+//! (S3.6 slice 3; SEAM-03 owner nv-stx's rulings Q1, Q2 and Q2' of 20 November 2026) A fifth `PrincipalAdmin` arm, for
+//! the grant-built add-credential scope of `POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials` only
+//! ([`MetadataScope::for_tenant_user_s3_credential_create`]): it closes the namespace domain the purpose otherwise
+//! leaves open. Exactly one PolicyStripe `0x05` key, the grant principal's mirror at stripe 0, by point get; the
+//! S3Credential `0x08` and S3CredentialById `0x45` rows by point get and insert-if-absent put only; the outbox head and
+//! event its audit `emit` writes; its own fence's point get. No range read (so no `0x08` scan), no other principal's
+//! mirror or stripe, no mirror write, no delete, no other family, and no untyped operation. The administrative domain
+//! keeps the three arms above, unchanged; the user create's and the S3 CreatePrincipal's scopes are untouched.
 
 use nv_stx_errors::{NvStxError, md};
 
@@ -319,6 +328,8 @@ use crate::authority::FAMILY_PRINCIPAL_BY_LOGIN_NAME;
 use crate::authority::FAMILY_PRODUCT_REALM;
 use crate::authority::FAMILY_PUBLICATION_MARKER;
 use crate::authority::FAMILY_RECORD_DIRECTORY;
+use crate::authority::FAMILY_S3_CREDENTIAL;
+use crate::authority::FAMILY_S3_CREDENTIAL_BY_ID;
 use crate::authority::FAMILY_SESSION;
 use crate::authority::FAMILY_STAGING_LEASE;
 use crate::authority::FAMILY_SUPERSEDING_ENVELOPE;
@@ -341,6 +352,7 @@ use crate::authority::OUTBOX_PARTITIONS;
 use crate::authority::OutboxConsumerKey;
 use crate::authority::PolicyStripeKey;
 use crate::authority::PrincipalKey;
+use crate::authority::PrincipalMirrorKey;
 use crate::authority::PublicationMarkerKey;
 use crate::authority::Record;
 use crate::authority::RecordKey;
@@ -1060,6 +1072,11 @@ pub struct ScopeGate {
     /// allocated on first use (boxed so every other purpose's gate, and each transaction future holding one, stays
     /// its old size; `None` reads as nothing read or written).
     feed_audit: Option<Box<FeedAudit>>,
+    /// (S3.6 slice 3) A grant-built add-credential `PrincipalAdmin` scope
+    /// ([`MetadataScope::tenant_user_credential_principal`]): the exact key of its one principal's mirror (PolicyStripe
+    /// `0x05`, `scope_kind` `0x03`, stripe 0) under its own namespace, the one PolicyStripe key it may point-get.
+    /// `Some` marks the gate as that scope's ([`ScopeGate::principal_admin_credential`]); `None` for every other.
+    credential_mirror: Option<Vec<u8>>,
 }
 
 /// `FeedDelivery` (S3.7 task 4a): a transaction's job step and its one `ext.job.finished` audit event.
@@ -1565,6 +1582,14 @@ impl ScopeGate {
                 TenantRecordKey { tenant }.encode(scope)?,
             ));
         }
+        // SEAM-03 INV-MD-02: (S3.6 slice 3, nv-stx's Q2') an add-credential scope's one mirror key, built by the codec
+        // under the verified scope from the grant's principal alone (stripe 0); every other scope gets none
+        let credential_mirror = match (scope.purpose(), scope.tenant_user_credential_principal()) {
+            (ScopePurpose::PrincipalAdmin, Some(principal)) => {
+                Some(PrincipalMirrorKey { principal }.encode(scope)?)
+            }
+            _ => None,
+        };
         Ok(Self {
             purpose: scope.purpose(),
             header,
@@ -1609,6 +1634,7 @@ impl ScopeGate {
             limits_installed: false,
             limits_emitted: false,
             feed_audit: None,
+            credential_mirror,
         })
     }
 
@@ -2262,6 +2288,53 @@ impl ScopeGate {
         if own { Ok(()) } else { Err(violation()) }
     }
 
+    /// (S3.6 slice 3; SEAM-03 owner nv-stx's rulings Q2 and Q2' of 20 November 2026) The add-credential arm: under a
+    /// grant-built add-credential `PrincipalAdmin` scope (`credential_mirror` is `Some`; every other scope, the user
+    /// create's and the S3 CreatePrincipal's included, is unchanged), the namespace domain is closed to all but the
+    /// rows the add writes and reads:
+    /// - PolicyStripe `0x05`: exactly one key, the grant principal's mirror at stripe 0, by point get (`op` = `Get`);
+    ///   another principal's mirror, another stripe, an NsPolicy stripe, a range read, a write or a delete is refused;
+    /// - S3Credential `0x08` and S3CredentialById `0x45`: point get and insert-if-absent put only (`insert`); a range
+    ///   read (the `0x08` scan that would enumerate the namespace's keys), an overwrite and a delete are refused;
+    /// - the outbox's partition head and event (the T1 audit row's `emit`): point get and put, no range read or delete;
+    /// - the commit's standalone publication marker: insert-if-absent put only;
+    /// - NamespaceFence `0x0F`: point get only, its key left to [`ScopeGate::principal_admin_fence`];
+    /// - every other namespace family: refused.
+    ///
+    /// The administrative domain is the allow and idempotency arms', unchanged.
+    // SEAM-03 INV-MD-02: (nv-stx's Q2') one locked mirror Get from the grant, inserts of the new 0x08 + 0x45, nothing else
+    fn principal_admin_credential(
+        &self,
+        domain: DomainClass,
+        family: u8,
+        op: FamilyOp,
+        key: Option<&[u8]>,
+        insert: bool,
+    ) -> Result<(), MdError> {
+        let Some(mirror) = self.credential_mirror.as_ref() else {
+            return Ok(());
+        };
+        if self.purpose != ScopePurpose::PrincipalAdmin || domain != DomainClass::Namespace {
+            return Ok(());
+        }
+        let ok = match (family, op) {
+            (FAMILY_POLICY_STRIPE, FamilyOp::Get) => key.is_some_and(|k| k == mirror.as_slice()),
+            (FAMILY_S3_CREDENTIAL | FAMILY_S3_CREDENTIAL_BY_ID, FamilyOp::Get) => key.is_some(),
+            (FAMILY_S3_CREDENTIAL | FAMILY_S3_CREDENTIAL_BY_ID, FamilyOp::Put) => {
+                key.is_some() && insert
+            }
+            (FAMILY_OUTBOX_PARTITION_HEAD | FAMILY_OUTBOX_EVENT, FamilyOp::Get | FamilyOp::Put) => {
+                key.is_some()
+            }
+            // the commit's standalone publication marker (`commit_placed`, as the user create's), inserted once
+            (FAMILY_PUBLICATION_MARKER, FamilyOp::Put) => key.is_some() && insert,
+            // the fence arm judges which 0x0F key (its one exact point get)
+            (FAMILY_NAMESPACE_FENCE, FamilyOp::Get) => true,
+            _ => false,
+        };
+        if ok { Ok(()) } else { Err(violation()) }
+    }
+
     /// Whether this gate restricts anything (module doc).
     pub fn restricted(&self) -> bool {
         restricts(self.purpose)
@@ -2303,6 +2376,7 @@ impl ScopeGate {
         self.principal_admin_fence(R::DOMAIN, R::FAMILY, Some(key))?;
         self.principal_admin_allow(R::DOMAIN, R::FAMILY, Some(key))?;
         self.principal_admin_idem(R::DOMAIN, R::FAMILY, FamilyOp::Get, Some(key), false)?;
+        self.principal_admin_credential(R::DOMAIN, R::FAMILY, FamilyOp::Get, Some(key), false)?;
         self.own_key(R::FAMILY, key)?;
         self.profile_key(R::FAMILY, key)?;
         self.meter_key(R::FAMILY, key)?;
@@ -2472,7 +2546,9 @@ impl ScopeGate {
         if self.purpose == ScopePurpose::BindingAdmin {
             return Err(violation());
         }
-        self.admit(DomainClass::Namespace, family, FamilyOp::Scan)
+        self.admit(DomainClass::Namespace, family, FamilyOp::Scan)?;
+        // SEAM-03 INV-MD-02: (S3.6 slice 3) an add-credential scope range-reads nothing, by name either
+        self.principal_admin_credential(DomainClass::Namespace, family, FamilyOp::Scan, None, false)
     }
 
     /// Before a typed range read of `R` (`GuardedTxn::scan`), by the record's own domain and family. Its bounds are
@@ -2513,6 +2589,7 @@ impl ScopeGate {
         self.principal_admin_fence(R::DOMAIN, R::FAMILY, None)?;
         self.principal_admin_allow(R::DOMAIN, R::FAMILY, None)?;
         self.principal_admin_idem(R::DOMAIN, R::FAMILY, FamilyOp::Scan, None, false)?;
+        self.principal_admin_credential(R::DOMAIN, R::FAMILY, FamilyOp::Scan, None, false)?;
         // SEAM-03 INV-MD-02: (S4.2-B) only a tenant target's role check range-reads the System 0x06 rows (the codec
         // builds its bounds under the System header alone); a namespace target's scope never does
         if self.purpose == ScopePurpose::LimitsAdmin
@@ -2553,6 +2630,7 @@ impl ScopeGate {
         self.principal_admin_fence(R::DOMAIN, R::FAMILY, None)?;
         self.principal_admin_allow(R::DOMAIN, R::FAMILY, None)?;
         self.principal_admin_idem(R::DOMAIN, R::FAMILY, FamilyOp::Scan, None, false)?;
+        self.principal_admin_credential(R::DOMAIN, R::FAMILY, FamilyOp::Scan, None, false)?;
         if self.purpose == ScopePurpose::BindingAdmin {
             // SEAM-03 INV-MD-02: a BindingAdmin scope range-reads its own bucket's binding rows only
             let Some((prefix, _)) = &self.binding else {
@@ -2769,6 +2847,13 @@ impl ScopeGate {
         self.principal_admin_fence(R::DOMAIN, R::FAMILY, None)?;
         self.principal_admin_allow(R::DOMAIN, R::FAMILY, None)?;
         self.principal_admin_idem(
+            R::DOMAIN,
+            R::FAMILY,
+            FamilyOp::Put,
+            Some(key),
+            expected == Some(None),
+        )?;
+        self.principal_admin_credential(
             R::DOMAIN,
             R::FAMILY,
             FamilyOp::Put,
@@ -3088,6 +3173,7 @@ impl ScopeGate {
         self.principal_admin_fence(R::DOMAIN, R::FAMILY, None)?;
         self.principal_admin_allow(R::DOMAIN, R::FAMILY, None)?;
         self.principal_admin_idem(R::DOMAIN, R::FAMILY, FamilyOp::Delete, Some(key), false)?;
+        self.principal_admin_credential(R::DOMAIN, R::FAMILY, FamilyOp::Delete, Some(key), false)?;
         self.own_key(R::FAMILY, key)?;
         self.profile_key(R::FAMILY, key)?;
         // SEAM-03 INV-MD-61: (S4.21 task 5, nv-stx's conditions (b), (c)) the meter scope deletes only one own meter
@@ -3128,7 +3214,8 @@ impl ScopeGate {
     /// # Errors
     /// `MD_SCOPE_VIOLATION` under either grant purpose.
     pub fn unchecked(&self) -> Result<(), MdError> {
-        if self.restricted() {
+        // SEAM-03 INV-MD-02: (S3.6 slice 3) an add-credential scope names every key it reaches; an untyped one is refused
+        if self.restricted() || self.credential_mirror.is_some() {
             return Err(violation());
         }
         Ok(())

@@ -119,6 +119,21 @@
 //! it faults with a later fault step (`start` after `stop`), and a run stopped between the two leaves the target as
 //! the last fired fault left it, recorded in `steps.json.raw`.
 //!
+//! A fault step's `inflight` request (S5.10, CT-TR-12's storage half): the driver starts that S3 request on its own
+//! task and connection, as the implicit actor, and paces it: a `put` sends `fire_after_bytes` seeded body bytes and
+//! flushes them, a `get` reads `fire_after_bytes` of a `Content-Length` body; then the request pauses and the fault
+//! step runs (precheck, action, postcheck, as above). Only once the fault fired is the request released, to finish
+//! or break within the step timeout. Its line is the step's `inflight` in `steps.json.raw` ([`InflightReport`]:
+//! `bytes_at_fire`, the observed status and body length, the result and how it ended, never a body). Its assertion
+//! `<step id>-inflight` passes when the request did not succeed across the fault (a `put` with no 2xx; a `get` that
+//! is not a `200` with the whole, byte-identical body of the earlier put): a transport error, a timeout or a
+//! non-2xx is the pass. A request that succeeded fails its assertion and makes the run `ProductFailure`, which no
+//! later harness failure or unsupported step relabels; the run still goes on, so the scenario can restore the target.
+//! A request that ends or stalls before its mark (answered early, broken, a `get` body that is chunked or shorter)
+//! fires nothing and is `HarnessFailure` ([`StepResult::InflightEnded`]; not reached: [`StepResult::NotReached`]);
+//! a fault that does not fire abandons the request (its connection closed) unjudged. A dry run never starts it. A
+//! sent in-flight `put` leaves its key as any `put` does (cleanup, below).
+//!
 //! `ctl` steps (`op = "ctl"`, `class = "tier-b"`; WP-D4-02 task 3): one allowlisted nv-stxctl command run by the
 //! program bound with [`Options::nvstxctl`] (`--nvstxctl <path>`), with the run's [`Options::nvstxctl_args`]
 //! (`--nvstxctl-arg`, its target and session, never written in a scenario) after the command words and before the
@@ -143,9 +158,9 @@
 use super::ctl::CtlReport;
 use super::fault::FaultReport;
 use super::{
-    BodyExpect, Class, LockAction, MAX_MPU_TEXT_BYTES, NegativeFalsification, NegativePairing, Op,
-    Probe, Scenario, Step, UNSIGNED_PREFIX, fill, fill_json, meta_header, meta_limit_refusal,
-    object_index_for, part_index_for, tier_b_path_refusal, valid_header_text,
+    BodyExpect, Class, Inflight, InflightOp, LockAction, MAX_MPU_TEXT_BYTES, NegativeFalsification,
+    NegativePairing, Op, Probe, Scenario, Step, UNSIGNED_PREFIX, fill, fill_json, meta_header,
+    meta_limit_refusal, object_index_for, part_index_for, tier_b_path_refusal, valid_header_text,
 };
 use crate::mgmt::HttpsClient;
 use crate::s3load::{data as gen_data, driver::amz_date, http1};
@@ -161,8 +176,9 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
-use tokio::io::{AsyncWriteExt, BufStream};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufStream};
 use tokio::net::TcpStream;
+use tokio::sync::oneshot;
 
 /// The run label of a `--dry-run-faults` record (registered in the testkit's `LABELS`).
 pub const FAULT_DRY_RUN_LABEL: &str = "fault-dry-run";
@@ -359,6 +375,9 @@ pub enum StepResult {
     /// A `ctl` step's nv-stxctl could not be judged (not started, a usage exit, killed at the step timeout, or ended
     /// by a signal): a harness failure.
     CtlFailed,
+    /// A fault step's `inflight` request ended (an answer, a broken exchange) or stalled before `fire_after_bytes` of
+    /// its body crossed the wire: the fault was not fired, a harness failure.
+    InflightEnded,
     /// Not run: a probe or an earlier step stopped the run.
     NotRun,
 }
@@ -422,6 +441,30 @@ pub struct StepReport {
     /// A `ctl` step's record (its words, argument counts, exits and times; never an argument value).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ctl: Option<CtlReport>,
+    /// A fault step's `inflight` request (S5.10): what it sent or read, and how it ended.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inflight: Option<InflightReport>,
+}
+
+/// A fault step's `inflight` line in `steps.json.raw` (module docs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InflightReport {
+    pub op: &'static str,
+    pub key: String,
+    /// The body's size: a `put`'s `size`, a `get`'s earlier put's.
+    pub size: u64,
+    pub fire_after_bytes: u64,
+    /// The body bytes sent (`put`) or read (`get`) when the request paused and the fault step began; `None` when it
+    /// never got there.
+    pub bytes_at_fire: Option<u64>,
+    /// The request was started (a dry run starts none).
+    pub started: bool,
+    pub observed_status: Option<u16>,
+    pub observed_body_bytes: Option<u64>,
+    /// `as-expected`: it did not succeed (its assertion passes); `mismatch`: it succeeded across the fault (fails);
+    /// anything else: not judged, no assertion.
+    pub result: StepResult,
+    pub detail: Option<String>,
 }
 
 /// One cleanup `DELETE`, a line of `steps.json.raw`'s `cleanup`.
@@ -927,6 +970,345 @@ async fn talk(
         retry_after: http1::header(&r.headers, "retry-after").is_some(),
         etag: http1::header(&r.headers, "etag").map(str::to_owned),
     })
+}
+
+/// Where an in-flight request pauses: at `at` body bytes it reports the count on `reached`, then waits for `resume`.
+struct Pace {
+    at: u64,
+    reached: Option<oneshot::Sender<u64>>,
+    resume: Option<oneshot::Receiver<()>>,
+}
+
+impl Pace {
+    /// The request has `done` body bytes behind it and has not paused yet: it pauses now.
+    fn at_mark(&self, done: u64) -> bool {
+        self.reached.is_some() && done >= self.at
+    }
+
+    /// At the mark, reports `done` and waits to be released (once); before or past it, nothing.
+    async fn pause(&mut self, done: u64) -> Result<(), String> {
+        if !self.at_mark(done) {
+            return Ok(());
+        }
+        if let Some(tx) = self.reached.take() {
+            let _ = tx.send(done);
+        }
+        match self.resume.take() {
+            Some(rx) => rx
+                .await
+                .map_err(|_| "released without its fault".to_owned()),
+            None => Ok(()),
+        }
+    }
+
+    /// The most body bytes that may move before the mark; unbounded once it is passed.
+    fn room(&self, done: u64) -> u64 {
+        if self.reached.is_some() {
+            self.at.saturating_sub(done)
+        } else {
+            u64::MAX
+        }
+    }
+}
+
+/// How an in-flight request ended.
+enum InflightEnd {
+    NotReached(String),
+    Answered {
+        status: u16,
+        body_bytes: u64,
+        body_sha256: [u8; 32],
+    },
+    Broken(String),
+}
+
+/// A fault step's in-flight request on its own task and connection (module docs): `put` sends `size` seeded bytes
+/// (seed, index), `get` reads; either pauses at `pace`.
+#[allow(clippy::too_many_arguments)]
+async fn inflight_request(
+    ep: Endpoint,
+    (seed, i): (u64, u64),
+    op: InflightOp,
+    key: String,
+    size: u64,
+    mut pace: Pace,
+    timeout: Duration,
+) -> InflightEnd {
+    let mut c = match tokio::time::timeout(timeout, connect(&ep)).await {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => return InflightEnd::NotReached(e),
+        Err(_) => {
+            return InflightEnd::NotReached(format!("no TLS session within {timeout:?}"));
+        }
+    };
+    match inflight_talk(&mut c, &ep, (seed, i), op, &key, size, &mut pace).await {
+        Ok(end) => end,
+        Err(d) => InflightEnd::Broken(d),
+    }
+}
+
+async fn inflight_talk(
+    c: &mut Conn,
+    ep: &Endpoint,
+    (seed, i): (u64, u64),
+    op: InflightOp,
+    key: &str,
+    size: u64,
+    pace: &mut Pace,
+) -> Result<InflightEnd, String> {
+    let e = |x: std::io::Error| x.to_string();
+    let (method, len) = match op {
+        InflightOp::Put => ("PUT", Some(size)),
+        InflightOp::Get => ("GET", None),
+    };
+    let (first, headers) = request_head(
+        ep,
+        &HeadSpec {
+            method,
+            key: Some(key),
+            query: "",
+            len,
+            extra: &[],
+            unsigned: &[],
+        },
+    )?;
+    http1::write_head(c, &first, &headers).await.map_err(e)?;
+    if op == InflightOp::Put {
+        let mut buf = vec![0u8; BLOCK.min(usize::try_from(size).unwrap_or(BLOCK))];
+        let mut off = 0u64;
+        while off < size {
+            if pace.at_mark(off) {
+                // every byte before the mark is on the wire before the fault fires
+                c.flush().await.map_err(e)?;
+                pace.pause(off).await?;
+            }
+            let k = (size - off).min(buf.len() as u64).min(pace.room(off)) as usize;
+            gen_data::fill(seed, i, off, &mut buf[..k]);
+            c.write_all(&buf[..k]).await.map_err(e)?;
+            off += k as u64;
+        }
+    }
+    c.flush().await.map_err(e)?;
+    let head = http1::read_head(c)
+        .await
+        .map_err(e)?
+        .ok_or("connection closed before an answer")?;
+    let r = http1::parse_response(&head).map_err(e)?;
+    let no_body = r.status < 200 || r.status == 204 || r.status == 304;
+    let fr = http1::framing(&r.headers, no_body).map_err(e)?;
+    let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+    let body_bytes = match (op, fr) {
+        // a GET body of known length is read paced: it pauses at the mark, unread bytes left with the sender
+        (InflightOp::Get, http1::Framing::Length(n)) => {
+            let mut got = 0u64;
+            while got < n {
+                pace.pause(got).await?;
+                let buf = c.fill_buf().await.map_err(e)?;
+                if buf.is_empty() {
+                    return Err(format!("EOF inside the body after {got} of {n} bytes"));
+                }
+                let k = (buf.len() as u64).min(n - got).min(pace.room(got)) as usize;
+                ctx.update(&buf[..k]);
+                c.consume(k);
+                got += k as u64;
+            }
+            n
+        }
+        // anything else is read whole, unpaced: a GET that never reaches the mark is never in flight at the fault
+        _ => http1::read_body(c, fr, MAX_OTHER_BODY.max(size), |b| ctx.update(b))
+            .await
+            .map_err(e)?,
+    };
+    let mut body_sha256 = [0u8; 32];
+    body_sha256.copy_from_slice(ctx.finish().as_ref());
+    Ok(InflightEnd::Answered {
+        status: r.status,
+        body_bytes,
+        body_sha256,
+    })
+}
+
+/// A fault step's `inflight` record before anything ran: its size is the `put`'s, or the earlier put's for a `get`.
+fn inflight_report(sc: &Scenario, i: usize, f: &Inflight) -> InflightReport {
+    let size = match f.op {
+        InflightOp::Put => f.size,
+        InflightOp::Get => sc.put_size_before(i, &f.key),
+    };
+    InflightReport {
+        op: f.op.as_str(),
+        key: f.key.clone(),
+        size: size.unwrap_or_default(),
+        fire_after_bytes: f.fire_after_bytes,
+        bytes_at_fire: None,
+        started: false,
+        observed_status: None,
+        observed_body_bytes: None,
+        result: StepResult::NotRun,
+        detail: None,
+    }
+}
+
+/// A fault step with an `inflight` request (module docs): start the request, wait until `fire_after_bytes` of its body
+/// crossed the wire, run the fault step, release the request and judge how it ended. Returns the fault step's result,
+/// detail and record, and the in-flight record.
+async fn fault_inflight(
+    sc: &Scenario,
+    i: usize,
+    s: &Step,
+    f: &Inflight,
+    ep: Option<Endpoint>,
+    opts: &Options,
+    unjudged: bool,
+) -> (
+    StepResult,
+    Option<String>,
+    Option<FaultReport>,
+    Option<InflightReport>,
+) {
+    let mut rep = inflight_report(sc, i, f);
+    let what = format!("the in-flight {} {}", f.op.as_str(), f.key);
+    let Some(ep) = ep else {
+        return (
+            StepResult::NotSent,
+            Some(format!("{what}: no S3 endpoint is bound")),
+            None,
+            Some(rep),
+        );
+    };
+    let oi = object_index_for(None, &f.key);
+    let (reached_tx, reached_rx) = oneshot::channel();
+    let (resume_tx, resume_rx) = oneshot::channel();
+    let pace = Pace {
+        at: f.fire_after_bytes,
+        reached: Some(reached_tx),
+        resume: Some(resume_rx),
+    };
+    let mut task = tokio::spawn(inflight_request(
+        ep,
+        (sc.seed, oi),
+        f.op,
+        f.key.clone(),
+        rep.size,
+        pace,
+        opts.step_timeout,
+    ));
+    // the mark is a connect and `fire_after_bytes` of body away, each bounded by the step timeout
+    let ended_early = match tokio::time::timeout(opts.step_timeout * 2, reached_rx).await {
+        Ok(Ok(at)) => {
+            rep.bytes_at_fire = Some(at);
+            None
+        }
+        // the request ended before its mark (its sender dropped): its end says how
+        Ok(Err(_)) => Some(match (&mut task).await {
+            Ok(end) => end,
+            Err(j) => InflightEnd::Broken(format!("the in-flight task failed: {j}")),
+        }),
+        Err(_) => {
+            task.abort();
+            Some(InflightEnd::Broken(format!(
+                "{} body bytes did not cross the wire within {:?}",
+                f.fire_after_bytes,
+                opts.step_timeout * 2
+            )))
+        }
+    };
+    rep.started = !matches!(ended_early, Some(InflightEnd::NotReached(_)));
+    if let Some(end) = ended_early {
+        let d = record_end(&mut rep, &end);
+        rep.detail = Some(format!("never in flight at the fault: {d}"));
+        let result = match end {
+            InflightEnd::NotReached(_) => StepResult::NotReached,
+            _ => StepResult::InflightEnded,
+        };
+        return (
+            result,
+            Some(format!(
+                "{what} ended before {} body bytes: {d}; no fault fired",
+                f.fire_after_bytes
+            )),
+            None,
+            Some(rep),
+        );
+    }
+    let (result, detail, report) = super::fault::fault_step(
+        s,
+        opts.fault_controller.as_deref(),
+        false,
+        unjudged,
+        opts.step_timeout,
+    )
+    .await;
+    if !report.as_ref().is_some_and(|r| r.fired) {
+        // the fault did not happen, so the request shows nothing about it: abandoned (its connection closed), unjudged
+        task.abort();
+        rep.detail = Some("the fault did not fire: abandoned, not judged".to_owned());
+        return (result, detail, report, Some(rep));
+    }
+    let _ = resume_tx.send(());
+    let end = match tokio::time::timeout(opts.step_timeout, &mut task).await {
+        Ok(Ok(end)) => end,
+        Ok(Err(j)) => InflightEnd::Broken(format!("the in-flight task failed: {j}")),
+        Err(_) => {
+            task.abort();
+            InflightEnd::Broken(format!(
+                "no complete answer within {:?} of the release",
+                opts.step_timeout
+            ))
+        }
+    };
+    let d = record_end(&mut rep, &end);
+    // the request must not have succeeded across the fault: no complete 2xx answer, put or get (pilot HIGH-1: a get
+    // answered 2xx with the wrong bytes or length is the wrong object CT-TR-12 guards against, never a pass); for a get
+    // the record says whether the bytes it got were the object's
+    let succeeded = match &end {
+        InflightEnd::Answered { status, .. } => (200..300).contains(status),
+        _ => false,
+    };
+    let intact = match (&end, f.op) {
+        (
+            InflightEnd::Answered {
+                body_bytes,
+                body_sha256,
+                ..
+            },
+            InflightOp::Get,
+        ) if succeeded => {
+            Some(*body_bytes == rep.size && *body_sha256 == gen_data::sha256(sc.seed, oi, rep.size))
+        }
+        _ => None,
+    };
+    (rep.result, rep.detail) = if succeeded {
+        (
+            StepResult::Mismatch,
+            Some(match intact {
+                Some(false) => format!(
+                    "succeeded across the fault with the WRONG object (bytes or length): {d}"
+                ),
+                _ => format!("succeeded across the fault: {d}"),
+            }),
+        )
+    } else {
+        (
+            StepResult::AsExpected,
+            Some(format!("did not succeed: {d}")),
+        )
+    };
+    (result, detail, report, Some(rep))
+}
+
+/// Records how an in-flight request ended into `rep`; returns it in words.
+fn record_end(rep: &mut InflightReport, end: &InflightEnd) -> String {
+    match end {
+        InflightEnd::NotReached(d) => format!("not reached: {d}"),
+        InflightEnd::Broken(d) => format!("transport error: {d}"),
+        InflightEnd::Answered {
+            status, body_bytes, ..
+        } => {
+            rep.observed_status = Some(*status);
+            rep.observed_body_bytes = Some(*body_bytes);
+            format!("answered {status} with {body_bytes} body bytes")
+        }
+    }
 }
 
 /// The text of the first `<name>...</name>` element in `xml`, trimmed; `None` when absent or empty.
@@ -1561,6 +1943,17 @@ pub async fn run_mgmt_only(sc: &Scenario, opts: &Options) -> Result<RunOutput, S
             s.op.as_str()
         ));
     }
+    if let Some((i, _)) = sc
+        .steps
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s.inflight.is_some())
+    {
+        return Err(format!(
+            "step {}: its inflight request is S3: bind the S3 endpoint (--endpoint, --creds, --bucket)",
+            i + 1
+        ));
+    }
     check_mgmt(sc, opts.mgmt.iter().map(|m| m.actor.as_deref()))?;
     check_probes(sc, false, &opts.mgmt)?;
     Ok(run_bound(sc, &[], opts).await)
@@ -1639,6 +2032,7 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
             observed_retry_after: None,
             fault: None,
             ctl: None,
+            inflight: None,
         })
         .collect();
     let tier_b = sc.class == Some(Class::TierB);
@@ -1673,16 +2067,55 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                     s.target.clone().unwrap_or_default(),
                 );
                 let unjudged = opts.dry_run_faults && unfired.contains(&key);
-                let (result, detail, report) = super::fault::fault_step(
-                    s,
-                    opts.fault_controller.as_deref(),
-                    opts.dry_run_faults,
-                    unjudged,
-                    opts.step_timeout,
-                )
-                .await;
+                let (result, detail, report, inflight) = match &s.inflight {
+                    // a dry run never starts the in-flight request: nothing would be paused for a fault that never fires
+                    Some(f) if !opts.dry_run_faults => {
+                        let ep = bound.first().map(|(_, ep)| ep.clone());
+                        fault_inflight(sc, i, s, f, ep, opts, unjudged).await
+                    }
+                    f => {
+                        let (result, detail, report) = super::fault::fault_step(
+                            s,
+                            opts.fault_controller.as_deref(),
+                            opts.dry_run_faults,
+                            unjudged,
+                            opts.step_timeout,
+                        )
+                        .await;
+                        let inflight = f.as_ref().map(|f| InflightReport {
+                            detail: Some(
+                                "dry run (--dry-run-faults): the in-flight request was not started"
+                                    .to_owned(),
+                            ),
+                            ..inflight_report(sc, i, f)
+                        });
+                        (result, detail, report, inflight)
+                    }
+                };
+                // a sent in-flight put leaves its key as any put does (cleanup, module docs); it runs as the
+                // implicit actor, whose binding is the first
+                if let Some(f) = inflight
+                    .as_ref()
+                    .filter(|f| f.started && f.op == InflightOp::Put.as_str())
+                {
+                    let here = |(_, v, k): &(usize, usize, String)| *v == 0 && *k == f.key;
+                    match f.observed_status {
+                        Some(st) if (200..300).contains(&st) => {
+                            unverified.retain(|e| !here(e));
+                            if !live.iter().any(here) {
+                                live.push((0, 0, f.key.clone()));
+                            }
+                        }
+                        Some(st) if (400..500).contains(&st) => {}
+                        _ => {
+                            if !live.iter().any(here) && !unverified.iter().any(here) {
+                                unverified.push((0, 0, f.key.clone()));
+                            }
+                        }
+                    }
+                }
                 let r = &mut steps[i];
-                (r.result, r.detail, r.fault) = (result, detail, report);
+                (r.result, r.detail, r.fault, r.inflight) = (result, detail, report, inflight);
                 match result {
                     StepResult::DryRun => {
                         unfired.insert(key);
@@ -1931,6 +2364,15 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                     s.detail.as_deref().unwrap_or("")
                 )),
             ),
+            Some((StepResult::InflightEnded, s)) => (
+                Outcome::HarnessFailure,
+                Some(format!(
+                    "step {} (fault {}): the in-flight request was never in flight at the fault: {}",
+                    s.step,
+                    s.key,
+                    s.detail.as_deref().unwrap_or("")
+                )),
+            ),
             Some((StepResult::Unsupported, _)) => (Outcome::Unsupported, None),
             // a negative step whose guard was not shown (another code, none, or no answer): the testkit's NoData
             // reasons (SEAM-01 INV-WS-25), never a product verdict
@@ -1969,12 +2411,47 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
             Some(_) => (Outcome::ProductFailure, None),
         }
     };
+    // an in-flight request that succeeded across its fault is a product failure, which no later harness failure or
+    // unsupported step relabels (SEAM-01 INV-WS-26); an unhealthy probe still makes the run NoData
+    let inflight_failed = steps.iter().any(|r| {
+        r.inflight
+            .as_ref()
+            .is_some_and(|f| f.result == StepResult::Mismatch)
+    });
+    let (outcome, harness_failure) = match outcome {
+        Outcome::Pass | Outcome::HarnessFailure | Outcome::Unsupported if inflight_failed => {
+            (Outcome::ProductFailure, None)
+        }
+        o => (o, harness_failure),
+    };
     let assertions = steps
         .iter()
         .zip(&sc.steps)
-        // a wait is a pause and a fault an action on the lab, neither an assertion
-        .filter(|(_, s)| !matches!(s.op, Op::Wait | Op::Fault))
+        // a wait is a pause and a fault an action on the lab, neither an assertion; a fault's in-flight request is one
+        .filter(|(r, s)| match s.op {
+            Op::Wait => false,
+            Op::Fault => r.inflight.is_some(),
+            _ => true,
+        })
         .filter_map(|(r, s)| {
+            if s.op == Op::Fault {
+                // `<id>-inflight`: passes when the request did not succeed, fails when it did; else not judged
+                let passed = match r.inflight.as_ref()?.result {
+                    StepResult::AsExpected => true,
+                    StepResult::Mismatch => false,
+                    _ => return None,
+                };
+                return Some(AssertionRecord {
+                    id: format!("{}-inflight", s.assertion_id(r.step)),
+                    polarity: Polarity::Positive,
+                    pairing: None,
+                    paired_positive: None,
+                    expected_guard: None,
+                    observed_guard: None,
+                    falsified_by: None,
+                    passed,
+                });
+            }
             let passed = match r.result {
                 StepResult::AsExpected => true,
                 StepResult::Mismatch | StepResult::Broken | StepResult::GuardUnproven => false,
@@ -1985,6 +2462,7 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                 | StepResult::PreconditionFailed
                 | StepResult::ControllerFailed
                 | StepResult::CtlFailed
+                | StepResult::InflightEnded
                 | StepResult::DryRun
                 | StepResult::NotRun => {
                     return None;

@@ -42,6 +42,7 @@ use nv_stx_types::context::TenantCreateGrant;
 use nv_stx_types::context::TenantInstallationGrant;
 use nv_stx_types::context::TenantInventoryReadGrant;
 use nv_stx_types::context::TenantUserCreateGrant;
+use nv_stx_types::context::TenantUserGrantOp;
 use nv_stx_types::context::TimePolicyWriteGrant;
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::BindingId;
@@ -725,6 +726,12 @@ pub struct MetadataScope {
     /// [`MetadataScope::tenant_user_allow`], so one scope's facts never answer for the other's. `None` for every other
     /// scope (the S3 CreatePrincipal's included).
     system_allow: Option<IngressWriteFacts>,
+    /// (S3.6 slice 3; SEAM-03 owner nv-stx's rulings Q1 and Q2' of 20 November 2026) A grant-built add-credential
+    /// `PrincipalAdmin` scope's one existing principal ([`MetadataScope::for_tenant_user_s3_credential_create`]): the
+    /// only principal whose mirror it point-reads, and the one the new credential names. `None` for every other scope
+    /// (the user create's and the S3 CreatePrincipal's included), read only through
+    /// [`MetadataScope::tenant_user_credential_principal`].
+    credential_principal: Option<PrincipalId>,
     /// (SEAM-06 §3.15.5, XO ruling M1 of 20 November 2026) A `TimePolicyWrite` scope's evaluated facts: the two
     /// administrative rows CP-019's change transaction locks and the values it re-checks. `None` for every other scope.
     time_policy_write: Option<TimePolicyWriteFacts>,
@@ -778,6 +785,17 @@ pub struct TestScopeParts {
     /// carrying `op` unchecked, so CP-019's tests can also forge a `BucketAdmin` scope with a wrong operation and
     /// prove its own refusal (a product scope checks the operation in [`MetadataScope::for_bucket_admin`]).
     pub bucket_admin: Option<OperationCode>,
+}
+
+/// (S3.6 slice 2-3, the M2 re-check) The System allow a tenant-user grant was minted from, as its scope carries it.
+// SEAM-14 INV-AUZ-30: the allow's own facts, set by the kernel from the decision, never a request field
+fn allow_of(grant: &TenantUserCreateGrant) -> IngressWriteFacts {
+    IngressWriteFacts {
+        principal: grant.actor(),
+        principal_state_generation: grant.actor_state_generation(),
+        binding: grant.binding(),
+        binding_revision: grant.binding_revision(),
+    }
 }
 
 impl MetadataScope {
@@ -875,23 +893,84 @@ impl MetadataScope {
     /// the grant's tenant's or not Active. It also carries the allow's facts ([`MetadataScope::tenant_user_allow`]): the
     /// actor's system-home `0x04` and the deciding System `0x06` are the two administrative rows it reaches, each by
     /// its exact point get, and CP-019 writes nothing unless both still stand as decided.
+    ///
+    /// # Errors
+    /// (S3.6 slice 3; SEAM-03 owner nv-stx's ruling Q1) `MD_SCOPE_VIOLATION` for a grant minted for another op (an
+    /// add-credential grant, [`TenantUserGrantOp::AddS3Credential`]): it is consumed and no scope exists.
     // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
-    pub fn for_tenant_user_create(grant: TenantUserCreateGrant) -> Self {
-        Self::tenant_user_create(
+    pub fn for_tenant_user_create(grant: TenantUserCreateGrant) -> Result<Self, MdError> {
+        // SEAM-03 INV-MD-02: (nv-stx's Q1) the op variant is checked at consumption: never an add-credential grant
+        if grant.op() != TenantUserGrantOp::CreateUser {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        Ok(Self::tenant_user_create(
             NamespaceScope {
                 tenant: grant.tenant(),
                 namespace: grant.namespace(),
             },
-            // SEAM-14 INV-AUZ-30: the allow's own facts, set by the kernel from the decision, never a request field
-            IngressWriteFacts {
-                principal: grant.actor(),
-                principal_state_generation: grant.actor_state_generation(),
-                binding: grant.binding(),
-                binding_revision: grant.binding_revision(),
-            },
+            allow_of(&grant),
             grant.commit(),
             grant.deadline(),
-        )
+        ))
+    }
+
+    /// (S3.6 slice 3, `POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials`; SEAM-03 owner nv-stx's rulings Q1
+    /// and Q2' of 20 November 2026: no new purpose, family or key change) The `PrincipalAdmin` scope of a kernel-minted
+    /// add-credential [`TenantUserCreateGrant`] (consumed: one grant, one scope): everything
+    /// [`MetadataScope::for_tenant_user_create`] builds from its grant (tenant, namespace, operation
+    /// [`OP_CREATE_PRINCIPAL`], the actor as its one `0x0B` actor, self-marked with the CommitId, the deadline, the
+    /// allow's facts for the M2 re-check), plus the grant's existing principal
+    /// ([`MetadataScope::tenant_user_credential_principal`]). Under it [`crate::scope_gate`] admits, in the namespace
+    /// domain, exactly ONE more read than its own fence, the point get of that principal's mirror (PolicyStripe `0x05`
+    /// `scope_kind` `0x03`, stripe 0), and of the credential families only point gets and insert-if-absent puts: no
+    /// `0x08` range read, no other principal's mirror or stripe, no mirror write.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a grant minted for another op (a create-user grant): it is consumed and no scope exists.
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_tenant_user_s3_credential_create(
+        grant: TenantUserCreateGrant,
+    ) -> Result<Self, MdError> {
+        // SEAM-03 INV-MD-02: (nv-stx's Q1) the op variant is checked at consumption: never a create-user grant
+        let TenantUserGrantOp::AddS3Credential { user } = grant.op() else {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        };
+        let mut s = Self::tenant_user_create(
+            NamespaceScope {
+                tenant: grant.tenant(),
+                namespace: grant.namespace(),
+            },
+            allow_of(&grant),
+            grant.commit(),
+            grant.deadline(),
+        );
+        s.credential_principal = Some(user);
+        Ok(s)
+    }
+
+    /// (S3.6 slice 3) A test add-credential `PrincipalAdmin` scope that no kernel minted, as
+    /// [`MetadataScope::for_tenant_user_s3_credential_create`] builds one: `allow.principal` is its actor, `user` its one
+    /// credential principal. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_tenant_user_s3_credential_create(
+        scope: NamespaceScope,
+        allow: IngressWriteFacts,
+        user: PrincipalId,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Self {
+        let mut s = Self::tenant_user_create(scope, allow, commit, deadline);
+        s.credential_principal = Some(user);
+        s
+    }
+
+    /// (S3.6 slice 3) A grant-built add-credential `PrincipalAdmin` scope's existing principal: the one mirror it
+    /// reads and the one principal the new credential names. `None` for every other scope (the user create's and the
+    /// S3 CreatePrincipal's included).
+    pub fn tenant_user_credential_principal(&self) -> Option<PrincipalId> {
+        self.credential_principal
+            .filter(|_| self.purpose == ScopePurpose::PrincipalAdmin && self.system_allow.is_some())
     }
 
     /// (S3.6 slice 2) A test `PrincipalAdmin` scope that no kernel minted, as [`MetadataScope::for_tenant_user_create`]
@@ -1318,6 +1397,7 @@ impl MetadataScope {
             budget_grant: None,
             target_user: None,
             system_allow: None,
+            credential_principal: None,
             time_policy_write: None,
         }
     }
@@ -1439,6 +1519,7 @@ impl MetadataScope {
             budget_grant: None,
             target_user: None,
             system_allow: None,
+            credential_principal: None,
             time_policy_write: None,
         }
     }
@@ -1567,6 +1648,7 @@ impl MetadataScope {
             budget_grant: None,
             target_user: None,
             system_allow: None,
+            credential_principal: None,
             time_policy_write: None,
         }
     }
@@ -1602,6 +1684,7 @@ impl MetadataScope {
             budget_grant: None,
             target_user: None,
             system_allow: None,
+            credential_principal: None,
             time_policy_write: None,
         }
     }
@@ -1883,6 +1966,7 @@ impl MetadataScope {
             budget_grant: None,
             target_user: None,
             system_allow: None,
+            credential_principal: None,
             time_policy_write: None,
         }
     }
@@ -2027,6 +2111,7 @@ impl MetadataScope {
             budget_grant: None,
             target_user: None,
             system_allow: None,
+            credential_principal: None,
             time_policy_write: None,
         }
     }
@@ -2409,6 +2494,7 @@ impl MetadataScope {
             budget_grant: None,
             target_user: None,
             system_allow: None,
+            credential_principal: None,
             time_policy_write: None,
         }
     }
@@ -2594,6 +2680,7 @@ impl MetadataScope {
             budget_grant: None,
             target_user: None,
             system_allow: None,
+            credential_principal: None,
             time_policy_write: None,
         }
     }
@@ -2692,6 +2779,7 @@ impl MetadataScope {
             budget_grant: Some((vec![namespace], grant_kind)),
             target_user: None,
             system_allow: None,
+            credential_principal: None,
             time_policy_write: None,
         }
     }
@@ -2747,6 +2835,7 @@ impl MetadataScope {
             budget_grant: None,
             target_user: None,
             system_allow: None,
+            credential_principal: None,
             time_policy_write: None,
         }
     }
@@ -2815,6 +2904,7 @@ impl MetadataScope {
             budget_grant: None,
             target_user: None,
             system_allow: None,
+            credential_principal: None,
             time_policy_write: None,
         }
     }

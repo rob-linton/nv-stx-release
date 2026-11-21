@@ -2543,3 +2543,183 @@ fn s36u_deny_a_tenant_principal_an_unbound_system_principal_and_a_malformed_crea
         assert!(h.seen.lock().unwrap().is_empty());
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// S3.6 slice 3: a tenant user's added S3 key, the same tenant row a system principal acts on, with `{user_id}` carried
+// as path parameter 6. Each DENY sends nothing to CP-023; those refused before authorization ask storage nothing either.
+
+const KEYS_BODY: &[u8] = br#"{"namespace_id":"ns_01h00000000000000000000035"}"#;
+const USER: [u8; 16] = [0x64; 16];
+
+fn keys_path(tenant: &str, user: &str) -> String {
+    format!("/v1/tenants/{tenant}/users/{user}/s3-credentials")
+}
+
+/// One `POST T/users/{user_id}/s3-credentials` on `path` with `key` for `session` against storage answering `script`.
+fn keys_run(
+    session: &VerifiedClusterSession,
+    path: &str,
+    key: Option<&str>,
+    script: Vec<SystemAnswer>,
+) -> (Result<Routed, Refused>, Arc<TenantCp023>, Arc<Storage>) {
+    let (row, params) = nv_stx_mgmt_api::route::resolve("POST", path).unwrap();
+    let i = RouteInput {
+        row,
+        path,
+        params: &params,
+        if_match: Ok(None),
+        idempotency_key: Ok(key),
+        body: KEYS_BODY,
+        query: None,
+    };
+    let h = Arc::new(TenantCp023::default());
+    let s = Arc::new(Storage::new(script));
+    let d = ClusterDispatch::new(
+        Arc::clone(&h) as Arc<dyn RouteHandler>,
+        Arc::clone(&s) as Arc<dyn StorageScc>,
+    );
+    (d.run(session, never, &i, &rid()), h, s)
+}
+
+/// The agent's names are CP-023's and the registry's; the row is a system principal's tenant row with two path
+/// parameters (key required, cluster authority only), neither a System row nor the System grant.
+#[test]
+fn s36c_the_s3_credentials_row_is_cp023s_and_the_registrys() {
+    assert_eq!(
+        super::OP_TENANT_USERS_S3_CREDENTIALS_CREATE,
+        nv_stx_cp_023_admin::tenant_user_credentials::OPERATION
+    );
+    assert_eq!(
+        super::PARAM_USER_ID,
+        nv_stx_cp_023_admin::tenant_user_credentials::PARAM_USER_ID
+    );
+    let t = TenantId::from_bytes(TENANT).unwrap().to_string();
+    let u = PrincipalId::from_bytes(USER).unwrap().to_text();
+    let path = keys_path(&t, &u);
+    let (row, params) = nv_stx_mgmt_api::route::resolve("POST", &path).unwrap();
+    assert_eq!(
+        row.operation.0,
+        super::OP_TENANT_USERS_S3_CREDENTIALS_CREATE
+    );
+    assert_eq!(params.len(), 2);
+    assert!(super::is_system_tenant_row(row));
+    assert!(!super::is_system_row(row) && !super::is_system_grant_row(row));
+    assert_eq!(
+        row.idempotency,
+        nv_stx_mgmt_api::route::IdempotencyRule::Required
+    );
+    assert!(row.authorities.cluster && !row.authorities.node);
+}
+
+/// SEAM-14 INV-AUZ-22 ALLOW: a super administrator (storage's System ALLOW for `mgmt:tenants.users.s3_credentials.create`,
+/// the row's own action) adds a key on the path's tenant: the chain `[Tenant(path)]` only, the user as path parameter
+/// `user_id` in its canonical text (passed to CP-023, never dropped), field 4 the system-home principal, field 14 the
+/// session's generation, the body as sent. PRESERVE: the user create on the same fixture still sends no path parameter.
+#[test]
+fn s36c_allow_a_super_administrator_adds_a_key_carrying_the_user() {
+    let t = TenantId::from_bytes(TENANT).unwrap().to_string();
+    let u = PrincipalId::from_bytes(USER).unwrap().to_text();
+    let path = keys_path(&t, &u);
+    let (r, h, s) = keys_run(&system_session(), &path, Some(KEY), vec![allow()]);
+    assert!(matches!(r, Ok(Routed::Ok(200, _, _))), "{r:?}");
+    let seen = h.seen.lock().unwrap();
+    let [o] = seen.as_slice() else {
+        panic!("{}", seen.len())
+    };
+    assert_eq!(o.operation, super::OP_TENANT_USERS_S3_CREDENTIALS_CREATE);
+    assert_eq!(o.target_chain.len(), 1, "the user is no scope");
+    assert_eq!(
+        (o.target_chain[0].kind, o.target_chain[0].id.as_slice()),
+        (ScopeKind::Tenant as i32, TENANT.as_slice())
+    );
+    assert_eq!(o.path_params.len(), 1);
+    assert_eq!(
+        o.path_param(super::PARAM_USER_ID),
+        Some(u.as_str()),
+        "the user rides to CP-023"
+    );
+    assert_eq!((o.if_match, o.body.as_slice()), (None, KEYS_BODY));
+    let p = o.principal.as_ref().unwrap().to_domain().unwrap();
+    assert_eq!(p.home, PrincipalHome::System);
+    assert_eq!(o.principal_state_generation, PSG);
+    assert!(dispatch::check_request(o).is_ok());
+    let asked = s.asked.lock().unwrap();
+    let [(_, rq)] = asked.as_slice() else {
+        panic!("{}", asked.len())
+    };
+    assert_eq!(
+        rq.action.as_str(),
+        "mgmt:tenants.users.s3_credentials.create"
+    );
+    assert_ne!(rq.action.as_str(), "mgmt:tenants.users.create");
+    assert_eq!(rq.principal, PrincipalId::from_bytes(PRINCIPAL).unwrap());
+    // PRESERVE: the user create's dispatch carries no path parameter
+    let (r, h, _) = users_run(
+        &system_session(),
+        &users_path(&t, None),
+        Some(KEY),
+        vec![allow()],
+    );
+    assert!(matches!(r, Ok(Routed::Ok(200, _, _))), "{r:?}");
+    let seen = h.seen.lock().unwrap();
+    assert!(seen[0].path_params.is_empty());
+}
+
+/// SEAM-14 INV-AUZ-17 / INV-AUZ-22 DENY, nothing dispatched to CP-023: a tenant-home principal (this tenant's, its root
+/// included, or another's) before storage is asked; a system principal storage CONCEALs (an infrastructure
+/// administrator, a namespace administrator, the system-home root without a binding: no grant of the action), the same
+/// 403; no key, an unparseable tenant and an unparseable user before storage is asked. PRESERVE: the super
+/// administrator's add (above).
+#[test]
+fn s36c_deny_a_tenant_principal_an_unbound_system_principal_and_a_malformed_add() {
+    let t = TenantId::from_bytes(TENANT).unwrap().to_string();
+    let u = PrincipalId::from_bytes(USER).unwrap().to_text();
+    let path = keys_path(&t, &u);
+    for home in [TENANT, [0x62; 16]] {
+        let mut tenant = system_session();
+        tenant.principal_home = PrincipalHome::Tenant(TenantId::from_bytes(home).unwrap());
+        let (r, h, s) = keys_run(&tenant, &path, Some(KEY), vec![allow()]);
+        assert_eq!(r.unwrap_err(), Refused::Code(auz::AUZ_DENIED));
+        assert_eq!(s.asks(), 0, "storage asked nothing");
+        assert!(h.seen.lock().unwrap().is_empty());
+    }
+    let (r, h, s) = keys_run(
+        &system_session(),
+        &path,
+        Some(KEY),
+        vec![SystemAnswer::Concealed],
+    );
+    assert_eq!(r.unwrap_err(), Refused::Code(auz::AUZ_DENIED));
+    assert_eq!(s.asks(), 1);
+    assert!(h.seen.lock().unwrap().is_empty());
+    let other_tenant = keys_path("tn_not-a-tenant", &u);
+    let other_user = keys_path(&t, "pr_not-a-user");
+    let not_a_principal = keys_path(&t, &t);
+    for (p, key, want) in [
+        (
+            path.as_str(),
+            None,
+            Refused::Code(err::ERR_IDEMPOTENCY_KEY_REQUIRED),
+        ),
+        (
+            other_tenant.as_str(),
+            Some(KEY),
+            Refused::Code(auz::AUZ_DENIED),
+        ),
+        (
+            other_user.as_str(),
+            Some(KEY),
+            Refused::Code(auz::AUZ_DENIED),
+        ),
+        (
+            not_a_principal.as_str(),
+            Some(KEY),
+            Refused::Code(auz::AUZ_DENIED),
+        ),
+    ] {
+        let (r, h, s) = keys_run(&system_session(), p, key, vec![allow()]);
+        assert_eq!(r.unwrap_err(), want, "{p} {key:?}");
+        assert_eq!(s.asks(), 0, "{p}: storage asked nothing");
+        assert!(h.seen.lock().unwrap().is_empty());
+    }
+}

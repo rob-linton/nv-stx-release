@@ -288,6 +288,7 @@ message AuditDetails {
     // from schemas/telemetry/auz-audit-details.v1.proto when SEAM-14 publishes it (owed). Until then such an event
     // carries no details, or a member it cannot decode, which is kept as raw bytes.
     AuzPrincipalCreated auz_principal_created = 65543;               // 0x00010007, SEAM-14 (S3.6 slice 2)
+    AuzS3CredentialCreated auz_s3_credential_created = 65544;        // 0x00010008, SEAM-14 (S3.6 slice 3)
     MgtClaimRenewed mgt_claim_renewed = 458754;                       // 0x00070002, SEAM-17
     MgtLocalOnlyRefused mgt_local_only_refused = 458755;              // 0x00070003, SEAM-17
     MgtLoginRefused mgt_session_login_failed = 458758;                // 0x00070006, SEAM-14 (held here)
@@ -578,6 +579,16 @@ message AuzPrincipalCreated {
   MgtCommon common = 1;                         // required
   bytes principal_id = 2;                       // 16 B: the new principal, never all zero
   bytes credential_id = 3;                      // 16 B: its first credential, never all zero
+  string access_key_id = 4;                     // `NX` and 18 base32 characters (A-Z, 2-7)
+}
+
+// auz.s3_credential.created (S3.6 slice 3; the SEAM-14 owner's ruling Q5 of 20 November 2026): one more S3 credential of
+// an existing tenant user, added by CP-019 in the add's own transaction (T1, the namespace the credential is for). The
+// IDs and the access key ID only: never the secret, its hash or the sealed blob.
+message AuzS3CredentialCreated {
+  MgtCommon common = 1;                         // required
+  bytes principal_id = 2;                       // 16 B: the user, never all zero
+  bytes credential_id = 3;                      // 16 B: the added credential, never all zero
   string access_key_id = 4;                     // `NX` and 18 base32 characters (A-Z, 2-7)
 }
 
@@ -1146,12 +1157,23 @@ enum TopMembershipStatus {
                                                 // catalog's holders[] (action 133, system actor); field rules as DECLARED
   TOP_MEMBERSHIP_STATUS_SELF_ADDED = 7;         // SKEW-STALE-READ (R38): a product node added its own entry (action
                                                 // 134, system actor); field rules as DECLARED
+  TOP_MEMBERSHIP_STATUS_LIST_EXPIRED = 8;       // q163 = B: a Fenced member stayed absent past unblock_after_ms and
+                                                // another member expired its pending bucket list (action 111, system
+                                                // actor): the listed buckets serve again, their dead-disk writes lost
+}
+
+// The key range a LIST_EXPIRED record's buckets lost (q163 = B): closed and append-only, 0 refused there and required
+// unset everywhere else. q162 C tracks buckets only, so the only range is the whole bucket.
+enum TopMembershipKeyRange {
+  TOP_MEMBERSHIP_KEY_RANGE_UNSPECIFIED = 0;
+  TOP_MEMBERSHIP_KEY_RANGE_WHOLE_BUCKET = 1;    // every key of each named bucket (every bucket with expired_all)
 }
 
 // top.membership.changed (S6.23 M6b; SEAM-11 content, nv-stx3's SEAM-18 rulings of 16 November 2026, R25 for
 // DECLARED): a storage member's ClusterMembership entry changed. Envelope: infrastructure T2 (system-scope stream,
-// partition 0), written by CP-019 in the transaction that makes the change. Counts only: never a bucket, object key or
-// ack. Field rules by status:
+// partition 0), written by CP-019 in the transaction that makes the change. Counts only: never an object key or ack, and
+// never a bucket outside LIST_EXPIRED's expired_buckets. Field rules by status (expired_buckets, expired_all and
+// key_range are unset in every status but LIST_EXPIRED):
 // - PROVISIONAL (another member released it): member, cluster_epoch >= 1, release_tso >= 1, released_by (never
 //   member) and pending_buckets; late_published, dropped, superseded and held_unresolved are 0.
 // - FINAL (the member's return): member, the release's cluster_epoch, release_tso and released_by, plus
@@ -1164,6 +1186,11 @@ enum TopMembershipStatus {
 // - DRAINING and REMOVED (S6.23 M9-2b, nv-stx3's R28: a cluster administrator's drain or remove): as DECLARED, the
 //   member and the record's cluster_epoch after the change (>= 1), every release field unset and every count 0. The
 //   member's own Draining -> Drained change writes no record.
+// - LIST_EXPIRED (q163 = B, the operator's ruling of 20 November 2026): the one record of a Fenced member's pending
+//   bucket list expiring, written by CP-019 in the expiry's own transaction on the expiring member (source.live.node_id),
+//   action 111. member, the record's cluster_epoch (>= 1, unchanged by the expiry), released_by the expiring member
+//   (never member) and release_tso the expiry transaction's start TSO (>= 1); every count 0; expired_buckets the listed
+//   BucketIds, or expired_all with expired_buckets empty (every bucket); at least one of them; key_range WHOLE_BUCKET.
 message TopMembershipChanged {
   bytes member = 1;                             // 16 B, the changed member's SEAM-02 NodeId; required
   uint64 cluster_epoch = 2;                     // the record's cluster epoch the release committed; PROVISIONAL >= 1
@@ -1180,6 +1207,10 @@ message TopMembershipChanged {
   uint32 held_unresolved = 10;                  // FINAL only: covered acks held unpublished because their key's head
                                                 // was emptied by a DELETE with no order stamp (an older binary's), so
                                                 // they cannot be ordered against it; else 0
+  bytes expired_buckets = 11;                   // LIST_EXPIRED only: 16 B per BucketId, strictly ascending, at most
+                                                // 256 (4096 B); empty with expired_all; else empty
+  bool expired_all = 12;                        // LIST_EXPIRED only: the list was pending_all (every bucket); else false
+  TopMembershipKeyRange key_range = 13;         // LIST_EXPIRED only: WHOLE_BUCKET (required); else unset
 }
 
 // --- SEAM-16 members ---

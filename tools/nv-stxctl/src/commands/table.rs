@@ -1141,6 +1141,98 @@ pub(crate) const COMMANDS: &[Command] = &[
         ],
         "Revokes one of a namespace's role bindings (the tenant root only).",
     ),
+    // S2.19 slice 13: the cluster's membership, system role bindings and ingress groups, cluster authority only
+    cluster(
+        "system.membership.show",
+        &["system", "membership", "show"],
+        &[R("system.membership.get")],
+        &[CLUSTER],
+        "The cluster's storage membership: its epoch, protocol floor, members and the record's ETag (r0 before the \
+         first declare).",
+    ),
+    cluster(
+        "system.membership.declare",
+        &["system", "membership", "declare"],
+        &[R("system.membership.members.declare")],
+        &[
+            CLUSTER,
+            Arg::pos("node_id"),
+            Arg::req("--if-match", "membership_revision"),
+            KEY,
+        ],
+        "Declares a storage node a member of the cluster, at the membership record's revision (0 creates the record).",
+    ),
+    cluster(
+        "system.membership.drain",
+        &["system", "membership", "drain"],
+        &[R("system.membership.members.drain")],
+        &[
+            CLUSTER,
+            Arg::pos("node_id"),
+            Arg::req("--if-match", "membership_revision"),
+            KEY,
+        ],
+        "Drains an active or joining storage member, at the membership record's revision.",
+    ),
+    cluster(
+        "system.membership.remove",
+        &["system", "membership", "remove"],
+        &[R("system.membership.members.remove")],
+        &[
+            CLUSTER,
+            Arg::pos("node_id"),
+            Arg::req("--if-match", "membership_revision"),
+            KEY,
+        ],
+        "Removes a drained, fenced or declared storage member for good (a tombstone), at the membership record's \
+         revision.",
+    ),
+    cluster(
+        "system.role-bindings.grant",
+        &["system", "role-bindings", "grant"],
+        &[R("system.role_bindings.create")],
+        &[
+            CLUSTER,
+            Arg::req("--principal", "principal_id"),
+            Arg::req("--role", "system_role"),
+            Arg::opt("--not-after", "rfc3339_millis"),
+            KEY,
+        ],
+        "Grants a system-home principal a built-in system role at System scope (a super administrator, or the system \
+         root's first grant).",
+    ),
+    cluster(
+        "system.ingress-groups.show",
+        &["system", "ingress-groups", "show"],
+        &[R("system.ingress_groups.get")],
+        &[CLUSTER, Arg::pos("ingress_group_id")],
+        "One ingress group's network desired state and its record's ETag.",
+    ),
+    cluster(
+        "system.ingress-groups.frontend-config",
+        &["system", "ingress-groups", "frontend-config"],
+        &[R("system.ingress_groups.frontend_config")],
+        &[
+            CLUSTER,
+            Arg::pos("ingress_group_id"),
+            Arg::req("--frontend", "frontend_token"),
+        ],
+        "The rendered HAProxy configuration of one customer-managed frontend of an ingress group, with its digest.",
+    ),
+    cluster(
+        "system.ingress-groups.apply",
+        &["system", "ingress-groups", "apply"],
+        &[R("system.ingress_groups.update")],
+        &[
+            CLUSTER,
+            Arg::pos("ingress_group_id"),
+            Arg::req("--file", "path"),
+            Arg::req("--if-match", "ingress_revision"),
+            KEY,
+        ],
+        "Creates or replaces an ingress group's network desired state with the file's document, at the record's \
+         revision (0 creates only).",
+    ),
     node(
         "logout",
         &["logout"],
@@ -2682,6 +2774,11 @@ pub(crate) const VALUES: &[Value] = &[
     v("heartbeat", "driver or session", "driver"),
     v("hz", "samples per second, 1..=999 (default 99)", "99"),
     v(
+        "frontend_token",
+        "a frontend name, a SEAM-12 token: 1-32 of [a-z0-9_-], starting with a letter",
+        "public",
+    ),
+    v(
         "hex64",
         "64 lowercase hex digits",
         "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100",
@@ -2712,6 +2809,17 @@ pub(crate) const VALUES: &[Value] = &[
         "60",
     ),
     v(
+        "ingress_group_id",
+        "an ingress group ID (ig_…)",
+        "ig_00000000000000000000000001",
+    ),
+    v(
+        "ingress_revision",
+        "an ingress group record's revision (the ETag show reports, r<n> without the r), a decimal; 0 creates the \
+         group only if it is absent",
+        "1",
+    ),
+    v(
         "installation_id",
         "a plugin installation ID (in_…)",
         "in_00000000000000000000000001",
@@ -2738,6 +2846,12 @@ pub(crate) const VALUES: &[Value] = &[
         "group:gr_0123456789abcdefghjkmnpqrs",
     ),
     v("max_keys", "1..=256", "10"),
+    v(
+        "membership_revision",
+        "the membership record's revision (the ETag show reports, r<n> without the r), a decimal; 0 only on a \
+         declare before the record exists, otherwise at least 1",
+        "1",
+    ),
     v(
         "milliseconds",
         "a duration in milliseconds, a decimal",
@@ -2835,6 +2949,11 @@ pub(crate) const VALUES: &[Value] = &[
         "2",
     ),
     v(
+        "rfc3339_millis",
+        "an RFC 3339 UTC time with milliseconds, YYYY-MM-DDTHH:MM:SS.mmmZ",
+        "2026-12-31T00:00:00.000Z",
+    ),
+    v(
         "request_id",
         "a request ID (rq_ and 26 of [0-9a-z])",
         "rq_0123456789abcdefghijklmnop",
@@ -2900,6 +3019,11 @@ pub(crate) const VALUES: &[Value] = &[
         "30",
     ),
     v("subject", "a ref-keypair subject", "alice"),
+    v(
+        "system_role",
+        "a built-in system role: system.super-admin or system.infrastructure-admin",
+        "system.infrastructure-admin",
+    ),
     v(
         "target_triple",
         "a target triple",
@@ -3123,6 +3247,10 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("tenants.users.create", "TenantUserCreated"),
     ("tenants.users.limits.get", "UserLimitsView"),
     ("tenants.users.limits.update", "UserLimitsWritten"),
+    (
+        "tenants.users.s3_credentials.create",
+        "TenantUserS3CredentialCreated",
+    ),
     ("system.ingress_groups.get", "IngressGroupView"),
     (
         "system.ingress_groups.frontend_config",
