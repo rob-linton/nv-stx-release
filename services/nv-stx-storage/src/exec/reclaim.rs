@@ -828,6 +828,7 @@ impl Reclaimer {
     ///   the copies' `fdatasync`, and never touches the source; the sweep reclaims it after the grace.
     ///
     /// Returns the records moved.
+    #[allow(clippy::too_many_arguments)] // the pass's inputs plus its clock (the migration floor read)
     pub(crate) async fn rebalance_namespace<M: MetadataAuthority, S: EncodedStore>(
         &self,
         md: &M,
@@ -836,6 +837,7 @@ impl Reclaimer {
         ns: ([u8; 16], [u8; 16]),
         pairs: &[(StoreScope, StoreScope)],
         budget: &mut PassBudget,
+        now: u64,
     ) -> usize {
         let Some((rb, _)) = self.rebalance.get() else {
             return 0;
@@ -849,14 +851,15 @@ impl Reclaimer {
             };
             while budget.left > 0 && rb.past_high_water(source, self.shed(&from, Instant::now())) {
                 let scope = MetadataScope::for_maintenance(ctx, deadline());
-                let c = match plan_migration(md, store, &scope, read, |s| self.is_held(s)).await {
-                    Ok(Some(c)) => c,
-                    Ok(None) => break,
-                    Err(e) => {
-                        tracing::warn!(code = %e.code(), "exec: a rebalance could not plan");
-                        break;
-                    }
-                };
+                let c =
+                    match plan_migration(md, store, &scope, read, |s| self.is_held(s), now).await {
+                        Ok(Some(c)) => c,
+                        Ok(None) => break,
+                        Err(e) => {
+                            tracing::warn!(code = %e.code(), "exec: a rebalance could not plan");
+                            break;
+                        }
+                    };
                 if c.live_bytes > budget.left {
                     break;
                 }
@@ -879,7 +882,7 @@ impl Reclaimer {
                     break;
                 };
                 let scope = MetadataScope::for_maintenance(ctx, deadline());
-                match apply_migration(md, store, &scope, read, write, &c, &mut mint).await {
+                match apply_migration(md, store, &scope, read, write, &c, &mut mint, now).await {
                     Ok(0) => break,
                     Ok(n) => {
                         moved += n;
@@ -1181,6 +1184,18 @@ impl Reclaimer {
     /// each. `scopes_of` is the kernel's (READ, RECLAIM) store scope pair of a context and capability on every pool
     /// that holds its namespace's allocation (S6.27: one pair per pool; with one pool, at most one); each pair is swept.
     pub(crate) async fn run_once<M: MetadataAuthority, S: EncodedStore>(
+        &self,
+        md: &M,
+        store: &S,
+        scopes_of: impl Fn(&RequestContext, [u8; 16]) -> Vec<(StoreScope, StoreScope)>,
+    ) -> ReclaimRun {
+        // clippy large_futures: the pass's state is over 16 KiB, so its body is boxed here once (one allocation per
+        // pass, one pass per tick) instead of at every caller (#3184's pattern)
+        Box::pin(self.run_once_inner(md, store, scopes_of)).await
+    }
+
+    /// The body of [`Self::run_once`].
+    async fn run_once_inner<M: MetadataAuthority, S: EncodedStore>(
         &self,
         md: &M,
         store: &S,
@@ -1635,7 +1650,7 @@ impl Reclaimer {
             }
             if let (Some(pairs), Some(b)) = (rebalance_pairs, rb_budget.as_mut()) {
                 run.migrated_records += self
-                    .rebalance_namespace(md, store, &ctx, ns, &pairs, b)
+                    .rebalance_namespace(md, store, &ctx, ns, &pairs, b, now)
                     .await;
             }
         }

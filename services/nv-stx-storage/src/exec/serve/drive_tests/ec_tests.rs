@@ -109,6 +109,11 @@ fn bed_from(tag: &str, n: u8, target: u64, first: u64) -> Bed {
 /// the EC plan under `ec_layout = "4+2"` with the test coder injected (`None`: the key off) and the stripe plan, each
 /// built as the arm builds it. The route test in `exec::tests::put_tests` drives the real `route_put_with` over it.
 impl Bed {
+    /// The drive set over the six pools, owned (S4.18 T2-1c-2: a writer port holds its store).
+    pub(in crate::exec) fn drives(&self) -> Arc<DriveSet<XfsStore>> {
+        Arc::clone(&self.set)
+    }
+
     /// The same pools reopened from their roots on disk, as a restart reopens them: the drive set and every store are
     /// dropped first, so only what the pools synced is read back (q79 C7: a paged part kept after its ack).
     pub(in crate::exec) fn reopen(self) -> Bed {
@@ -10832,7 +10837,7 @@ async fn rebalance_pass(
 ) -> usize {
     let mut b = reclaim.pass_budget().unwrap();
     reclaim
-        .rebalance_namespace(md, &*bed.set, &ctx(), ns, pairs, &mut b)
+        .rebalance_namespace(md, &*bed.set, &ctx(), ns, pairs, &mut b, 0)
         .await
 }
 
@@ -10928,7 +10933,7 @@ async fn s44_5b_a_rebalance_moves_a_segment_durably_and_never_back_within_the_wi
     let deadline =
         || nv_stx_errors::Deadline::after(std::time::Instant::now(), Duration::from_secs(60));
     let scope = MetadataScope::for_maintenance(&c, deadline());
-    let seg = plan_migration(&md, &*bed.set, &scope, &pairs[0].0, |_| false)
+    let seg = plan_migration(&md, &*bed.set, &scope, &pairs[0].0, |_| false, 0)
         .await
         .unwrap()
         .expect("harness: pool 0 holds a whole-live segment of the object");
@@ -10942,6 +10947,7 @@ async fn s44_5b_a_rebalance_moves_a_segment_durably_and_never_back_within_the_wi
         &pairs[1].0,
         &seg,
         &mut mint,
+        0,
     )
     .await
     .unwrap();
@@ -11069,7 +11075,7 @@ async fn s44_5b_a_pool_well_past_high_water_is_back_below_it_within_bounded_pass
         let deadline =
             nv_stx_errors::Deadline::after(std::time::Instant::now(), Duration::from_secs(60));
         let scope = MetadataScope::for_maintenance(&ctx(), deadline);
-        plan_migration(md, &*bed.set, &scope, read, |_| false)
+        plan_migration(md, &*bed.set, &scope, read, |_| false, 0)
             .await
             .unwrap()
             .map(|c| c.live_bytes)
@@ -11091,7 +11097,7 @@ async fn s44_5b_a_pool_well_past_high_water_is_back_below_it_within_bounded_pass
     for _ in 0..6 {
         let mut b = reclaim.pass_budget().unwrap();
         reclaim
-            .rebalance_namespace(&md, &*bed.set, &c, ns, &pairs, &mut b)
+            .rebalance_namespace(&md, &*bed.set, &c, ns, &pairs, &mut b, 0)
             .await;
         assert!(
             b.moved <= per_pass,

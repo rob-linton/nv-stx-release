@@ -7,7 +7,7 @@
 //! one-card topology (D24: fsp01 is one card), and a threshold is never `achieved` without a run record.
 
 use crate::util::{Findings, read};
-use nv_stx_testkit::evidence::{DEV_LIMITATIONS, Purpose, purpose_errors};
+use nv_stx_testkit::evidence::{DEV_LIMITATIONS, HOST_CLASSES, Purpose, purpose_errors};
 use nv_stx_testkit::runner::{RunPlan, Target, validate_plan};
 use serde::Deserialize;
 use std::collections::BTreeSet;
@@ -53,11 +53,16 @@ pub struct Benchmark {
     pub qualifies: Vec<String>,
     /// Methodology profile (§3.20 names, or `m0-lab`).
     pub profile: String,
-    /// Card SKUs (`bf3`, `bf4`), reported separately.
+    /// Card SKUs (`bf3`, `bf4`), reported separately; empty for a generic-host level (SEAM-01 §3.20, §3.22).
+    #[serde(default)]
     pub cards: Vec<String>,
+    /// Generic-host classes ([`HOST_CLASSES`]); generic-host levels only, never with a card SKU (SEAM-01 §3.20,
+    /// §3.22, INV-WS-54).
+    #[serde(default)]
+    pub host_classes: Vec<String>,
     /// Node count.
     pub nodes: u32,
-    /// `real-card` or `multi-card`.
+    /// `real-card` or `multi-card`, or `generic-host` or `multi-host` (SEAM-01 §3.20, §3.22).
     pub level: String,
     /// Metric names (counting rules are SEAM-18's).
     pub metrics: Vec<String>,
@@ -178,17 +183,42 @@ pub fn check(root: &Path, at: &str, b: &Benchmark, f: &mut Findings) {
     for e in purpose_errors(b.purpose, &b.ct_ids, &b.qualifies) {
         err(e);
     }
-    if b.cards.is_empty() || b.cards.iter().any(|c| c != "bf3" && c != "bf4") {
-        err("cards must list bf3 and/or bf4".into());
+    // SEAM-01 INV-WS-54: a card level names card SKUs and no host class; a generic-host level names registered
+    // host classes and never a card SKU (SEAM-01 §3.20 and §3.22).
+    let generic = match b.level.as_str() {
+        "real-card" | "multi-card" => false,
+        "generic-host" | "multi-host" => true,
+        other => {
+            err(format!(
+                "level `{other}` is not real-card, multi-card, generic-host or multi-host"
+            ));
+            false
+        }
+    };
+    if generic {
+        if !b.cards.is_empty() {
+            err("a generic-host benchmark names no card SKU (INV-WS-54)".into());
+        }
+        if b.host_classes.is_empty() {
+            err("a generic-host benchmark must list host_classes".into());
+        }
+        for h in &b.host_classes {
+            if !HOST_CLASSES.contains(&h.as_str()) {
+                err(format!(
+                    "host class `{h}` is not registered (SEAM-01 §3.22)"
+                ));
+            }
+        }
+    } else {
+        if b.cards.is_empty() || b.cards.iter().any(|c| c != "bf3" && c != "bf4") {
+            err("cards must list bf3 and/or bf4".into());
+        }
+        if !b.host_classes.is_empty() {
+            err("a card benchmark names no host class (INV-WS-54)".into());
+        }
     }
     if b.nodes == 0 {
         err("nodes must be at least 1".into());
-    }
-    if b.level != "real-card" && b.level != "multi-card" {
-        err(format!(
-            "level `{}` is not real-card or multi-card",
-            b.level
-        ));
     }
     if b.metrics.is_empty() {
         err("metrics is empty".into());
@@ -264,6 +294,31 @@ pub fn check(root: &Path, at: &str, b: &Benchmark, f: &mut Findings) {
             err(format!(
                 "run plan {r}: a multi-card benchmark over a {}-card topology (D24: report NOT_AVAILABLE)",
                 cards.len()
+            ));
+        }
+        // INV-WS-54: a generic-host benchmark consists of generic-host runs of its host classes only, and a card
+        // benchmark never takes a generic-host run.
+        if generic {
+            if !plan.level.is_generic_host() {
+                err(format!(
+                    "run plan {r}: a generic-host benchmark over a card-level run"
+                ));
+            }
+            let class = plan.target.as_ref().and_then(|t| t.host_class.as_deref());
+            if !class.is_some_and(|c| b.host_classes.iter().any(|h| h == c)) {
+                err(format!(
+                    "run plan {r}: target.host_class {class:?} is not one of the benchmark's host_classes"
+                ));
+            }
+            if b.level == "multi-host" && cards.len() < 2 {
+                err(format!(
+                    "run plan {r}: a multi-host benchmark over a {}-host topology",
+                    cards.len()
+                ));
+            }
+        } else if plan.level.is_generic_host() {
+            err(format!(
+                "run plan {r}: a card benchmark over a generic-host run (INV-WS-54)"
             ));
         }
     }
@@ -488,5 +543,186 @@ mod tests {
             assert!(!bom_errors(&root, &b).is_empty(), "{path}");
         }
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    const DEV4: &str = "tests/benchmarks/dev4/raw-s3-put-64m/benchmark.toml";
+    const DEV4_PLAN: &str = "tests/benchmarks/dev4/raw-s3-put-64m/runs/dev4-raw-s3-put-64m-c32-generic-x86_64-1.plan.json";
+
+    /// S5.19 (WP-D4-19, DEV-4): the generic-host profile prepared from T1 data validates (PRESERVE), and each broken
+    /// copy is refused for its own reason (DENY), so the green result is not vacuous.
+    #[test]
+    fn s5_19_dev4_generic_host_benchmark_validates_and_broken_copies_are_refused() {
+        let base = std::fs::read_to_string(root().join(DEV4)).unwrap();
+        let f = errs(&base);
+        assert!(f.ok(), "{f:?}");
+        // every threshold's record is a committed file, though `proposed` does not require one
+        let b: Benchmark = toml::from_str(&base).unwrap();
+        assert!(!b.thresholds.is_empty());
+        for t in &b.thresholds {
+            assert_eq!(t.state, "proposed", "{}", t.metric);
+            let r = t.record.as_deref().unwrap();
+            assert!(root().join(r).is_file(), "{r}");
+        }
+        let cases: [(&str, String); 8] = [
+            (
+                "names no card SKU",
+                base.replace("cards = []", "cards = [\"bf3\"]"),
+            ),
+            (
+                "must list host_classes",
+                base.replace(
+                    "host_classes = [\"generic-x86_64-nvme\"]",
+                    "host_classes = []",
+                ),
+            ),
+            (
+                "is not registered (SEAM-01 §3.22)",
+                base.replace(
+                    "host_classes = [\"generic-x86_64-nvme\"]",
+                    "host_classes = [\"generic-x86_64-nvme\", \"generic-riscv\"]",
+                ),
+            ),
+            (
+                "is not one of the benchmark's host_classes",
+                base.replace("\"generic-x86_64-nvme\"]", "\"generic-aarch64-nvme\"]"),
+            ),
+            (
+                "over a 1-host topology",
+                base.replace("level = \"generic-host\"", "level = \"multi-host\""),
+            ),
+            (
+                "is not real-card, multi-card, generic-host or multi-host",
+                base.replace("level = \"generic-host\"", "level = \"laptop\""),
+            ),
+            (
+                "over a card-level run",
+                base.replace(
+                    DEV4_PLAN,
+                    "tests/benchmarks/m0/runs/cg-qual-r2-ssh-cut.json",
+                ),
+            ),
+            (
+                "qualifies differ",
+                base.replace("qualifies = [\"WP-D4-19\"]", "qualifies = [\"WP-D4-20\"]"),
+            ),
+        ];
+        for (want, text) in cases {
+            assert_ne!(text, base, "{want}: the edit did not apply");
+            let f = errs(&text);
+            assert!(f.has(want), "{want}: {f:?}");
+        }
+        // a card benchmark never takes a generic-host run, nor names a host class (INV-WS-54)
+        let card = committed();
+        let over_generic = card.replace(
+            "tests/benchmarks/m0/runs/cg-qual-r2-ssh-cut.json",
+            DEV4_PLAN,
+        );
+        assert_ne!(over_generic, card);
+        assert!(errs(&over_generic).has("a card benchmark over a generic-host run"));
+        let with_class = card.replace(
+            "nodes = 1",
+            "nodes = 1\nhost_classes = [\"generic-x86_64-nvme\"]",
+        );
+        assert_ne!(with_class, card);
+        assert!(errs(&with_class).has("a card benchmark names no host class"));
+    }
+
+    const DEV4_BF3: &str = "tests/benchmarks/dev4/s3-get-64m-bf3/benchmark.toml";
+    const DEV4_BF3_PLAN: &str = "tests/benchmarks/dev4/runs/dev4-s3-get-64m-c1-bf3-1.plan.json";
+
+    /// S5.19 slice 2 (WP-D4-19, DEV-4): the BF3 single-card profile prepared from S6 card data (RDMA R4 step (b),
+    /// N-TCP 64 MiB GET c1) validates (PRESERVE), its GB/s bound is the worst window of the committed summary it cites
+    /// (recomputed here from the summary's bytes, the independent source, not copied from the definition), and each
+    /// broken copy is refused for its own reason (DENY), so the green result is not vacuous.
+    #[test]
+    fn s5_19_dev4_bf3_card_benchmark_validates_and_broken_copies_are_refused() {
+        let base = std::fs::read_to_string(root().join(DEV4_BF3)).unwrap();
+        let f = errs(&base);
+        assert!(f.ok(), "{f:?}");
+        let b: Benchmark = toml::from_str(&base).unwrap();
+        assert_eq!(b.level, "real-card");
+        assert_eq!(b.cards, ["bf3"]);
+        assert_eq!(b.nodes, 1);
+        assert!(b.host_classes.is_empty());
+        assert_eq!(b.thresholds.len(), 1, "latency has no source figure");
+        let t = &b.thresholds[0];
+        assert_eq!(t.state, "proposed");
+        assert_eq!(t.metric, "get_64m_c1.prorated_gb_per_s");
+        let rec = t.record.as_deref().unwrap();
+        let summary: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root().join(rec)).unwrap()).unwrap();
+        assert_eq!(summary["session_id"], "r4b06-get64mibc1-4-ntcp");
+        let windows = summary["windows"].as_array().unwrap();
+        assert_eq!(windows.len(), 5);
+        let mut worst = f64::MAX;
+        for w in windows {
+            assert_eq!(w["verdict"], "ok", "{w}");
+            assert_eq!(w["op"], "get");
+            assert_eq!(w["size"], 67_108_864);
+            assert_eq!(w["c"], 1);
+            assert_eq!(w["cuobject"], false, "N-TCP, not the RDMA arm");
+            worst = worst.min(w["GBps_prorated"].as_f64().unwrap());
+        }
+        let bound: f64 = t.bound.strip_prefix(">= ").unwrap().parse().unwrap();
+        assert!(
+            bound <= worst && worst - bound < 0.001,
+            "bound {bound} is not the worst window {worst} truncated"
+        );
+        let cases: [(&str, String); 9] = [
+            (
+                "a card benchmark names no host class",
+                base.replace(
+                    "nodes = 1",
+                    "nodes = 1\nhost_classes = [\"generic-aarch64-nvme\"]",
+                ),
+            ),
+            (
+                "cards must list bf3 and/or bf4",
+                base.replace("cards = [\"bf3\"]", "cards = []"),
+            ),
+            (
+                "a card benchmark over a generic-host run",
+                base.replace(DEV4_BF3_PLAN, DEV4_PLAN),
+            ),
+            (
+                "a multi-card benchmark over a 1-card topology",
+                base.replace("level = \"real-card\"", "level = \"multi-card\""),
+            ),
+            (
+                "exceeds the cap 600",
+                base.replace("max_duration_s = 1200", "max_duration_s = 600"),
+            ),
+            (
+                "does not carry dev_limitation `unsigned-development`",
+                base.replace(
+                    "  \"colocated-processes\",\n]",
+                    "  \"colocated-processes\",\n  \"unsigned-development\",\n]",
+                ),
+            ),
+            (
+                "qualifies differ",
+                base.replace("qualifies = [\"WP-D4-19\"]", "qualifies = [\"WP-D4-20\"]"),
+            ),
+            (
+                "is achieved without an existing run record",
+                base.replace("state = \"proposed\"", "state = \"achieved\"")
+                    .replace(
+                        rec,
+                        "evidence/runs/rdma-r4b-20261112/summaries/missing.json",
+                    ),
+            ),
+            (
+                "is not in metrics",
+                base.replace(
+                    "metric = \"get_64m_c1.prorated_gb_per_s\"",
+                    "metric = \"get_64m_c1.gb_per_s\"",
+                ),
+            ),
+        ];
+        for (want, text) in cases {
+            assert_ne!(text, base, "{want}: the edit did not apply");
+            let f = errs(&text);
+            assert!(f.has(want), "{want}: {f:?}");
+        }
     }
 }

@@ -1,0 +1,707 @@
+//! S4.18 T2-1c: storage's [`RecoveryMethods`], the host side of `nv-stx.recovery.v1`'s `REQUEST`s (SEAM-24 §3.6). The
+//! kernel serves five of the family's host methods; the other four (`Renew`, `ReadEvents`, `ReadKeysAtBarrier`,
+//! `FetchRecords`) are answered `ERR_FEATURE_PLANNED` (S4.18 slice e). Every refusal before a write writes nothing.
+//!
+//! - **`OpenCheckpoint` (0x0211)** adopts the ticket the kernel already opened (T2-1d's `POST N/backups`, builder fence
+//!   0, through `open_backup_ticket`); it never opens one. CP-005 names a policy only: the namespace is the one the
+//!   kernel recorded when it opened that policy's ticket ([`OpenAttempts::kernel_opened`]), and the ticket is that
+//!   namespace's open one, read now. A policy the kernel opened nothing for, a closed ticket or one of another
+//!   namespace is the concealed `ERR_CONCEALED_NOT_FOUND`; a policy generation or builder fence other than the ticket's
+//!   is `ERR_REVISION_CONFLICT`. The adopt draws the attempt's in-memory MAC key ([`seal::AttemptMac`]) and holds the
+//!   attempt; an identical resend answers the same ticket under the same key. XO R6 (live `0x22`, non-`none`
+//!   `0xC0`/`0xC1`) is refused by the ticket open itself, before any write (CP-019 `backup_ticket` "Open" step 3), so
+//!   no ticket of such a namespace exists to adopt and the adopt adds no second check.
+//! - **`ReadSnapshot` (0x0214)**: one page of the ticket's snapshot at its barrier (`backup_snapshot_page`), framed as
+//!   §3.10.3 SnapshotPart rows, at most [`PAGE_ROWS`] rows and [`PAGE_BYTES`] row bytes (under the session's default
+//!   `max_body`; a single row past it is `ERR_LIMIT_EXCEEDED`, never sent). Its cursor is tagged under the attempt's
+//!   key: another attempt's cursor is concealed. A snapshot found expired ends the attempt.
+//! - **`PutRepositoryObject` (0x0219)**: [`crate::exec::repository_write`].
+//! - **`SignManifest` (0x021A)**, S4.18 T2-1d-3a (the SEAM-24 owner's ruling and nv-stx6's SEAM-16 conditions of 17
+//!   November 2026): 0x0219's body limits (`HARD_MAX_BODY`, the manifest within the object bound), an attempt the kernel
+//!   holds open (else concealed), no signature without the svc leaf (`ERR_FEATURE_NOT_INSTALLED`), a body that
+//!   re-encodes byte-identical as a manifest (else `ERR_MALFORMED_MESSAGE`) and names the held ticket's sequence,
+//!   CheckpointId, tenant, namespace and repository (else concealed). The leaf signs `"nv-stx backup-manifest v1"` ‖ the
+//!   kernel's own commitment of it; the answer is the trailer (algorithm, signer digest, signature) and the chain. The
+//!   binding records (body SHA-256, answer): a retry of the same body answers the same trailer, another body is
+//!   `BAK_PROPOSAL_STALE` (answered `ERR_REVISION_CONFLICT`, its SEAM-20 class). One `tracing::info!` per signature.
+//! - **`ProposeCheckpoint` (0x0217)**: refused before anything when no seal signer exists (no fallback key, never an
+//!   unsigned seal). The kernel reads the manifest back itself (`RepositoryWriter::read_stored`: the stored bytes in
+//!   the metadata store, never the proposal's copy), decodes it as an `NXBK` kind-2 object and keeps it only when its
+//!   body is the one canonical protobuf form (the review's L5: what the commitment covers is the stored bytes, no
+//!   unknown field dropped). CP-019's acceptance transaction then runs the kernel's `accept_checkpoint` (A1..A13; A8
+//!   under the attempt's MAC, A9 on that readback). `Accepted` (or the commit's `Replayed`) is signed by storage's svc
+//!   leaf, the kernel stores that signed acceptance as the seal `ckpt/<seq>.seal` through the same writer (S4.18 T2-1d
+//!   M2; CP-005 never puts a seal; T2-1d-3a: as an `NXBK` kind-8 container, the acceptance its body and the leaf's
+//!   signature over the seal signing input its trailer), and only then answers the acceptance; a seal put that fails
+//!   answers its code and keeps the
+//!   attempt. The attempt is forgotten on `Accepted` (once sealed), `Rejected`, and a ticket found closed or a
+//!   snapshot found expired. An identical resend after a lost answer gets the same bytes while one of the
+//!   [`REPLAY_KEPT`] answers kept in memory holds it, or while the attempt is still held (a seal put that failed:
+//!   CP-019's `Replayed`, and the stored seal if one landed). Past the kept answers, or after a restart, the attempt
+//!   is forgotten and the resend is the concealed `ERR_CONCEALED_NOT_FOUND`: CP-005 must open a new attempt (and reads
+//!   the accepted checkpoint from its seal).
+//!   Only `BAK_DESTINATION_NOT_QUALIFIED` and `BAK_REPOSITORY_INTEGRITY` are registered in `bak.v1.toml`, so a refusal
+//!   answers the registered SEAM-20 code of its class ([`refusal_code`]) and logs the §6.1 name.
+//! - **`AbandonCheckpoint` (0x0218)**: `abandon_backup_ticket` (code `ERR_CANCELLED`), then the attempt is forgotten.
+//!
+//! Rule (SEAM-16 body exception, recovery 0x0219, interim until SEAM-09 Backup purpose)
+
+pub(crate) mod port;
+pub(crate) mod seal;
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+use nv_stx_backup::container::{self, ObjectKind};
+use nv_stx_backup::proposal::{
+    BakCode, BakRefusal, CheckpointProposal, CheckpointTicket, ManifestRead, MdReads,
+};
+use nv_stx_backup::receipt::ReceiptMac;
+use nv_stx_backup::recovery_family::{
+    ABANDON_CHECKPOINT, OPEN_CHECKPOINT, PROPOSE_CHECKPOINT, PUT_REPOSITORY_OBJECT, READ_SNAPSHOT,
+    SIGN_MANIFEST,
+};
+use nv_stx_backup::wire::{
+    AbandonCheckpointRequest, Acceptance, OpenCheckpointRequest, Proposal, ReadSnapshotRequest,
+    Receipt, SignManifestRequest, SnapshotPage, Ticket,
+};
+use nv_stx_cp_019_tikv_metadata::backup_accept::{
+    CheckpointAccept, CheckpointAcceptance, ends_attempt,
+};
+use nv_stx_cp_019_tikv_metadata::backup_ticket::TicketClose;
+use nv_stx_errors::{ErrorCode, err};
+use nv_stx_kernel::protection::recovery::{SessionFacts, accept_checkpoint, readback_commitment};
+use nv_stx_types::artifact::ArtifactDigest;
+use nv_stx_types::generation::NamespaceEpoch;
+use nv_stx_types::id::{BackupAttemptId, BackupPolicyId, ClusterId, NamespaceId, TenantId};
+use nv_stx_types::principal::AuthorityScope;
+use nv_stx_types::scope::NamespaceScope;
+use prost::Message as _;
+
+use crate::exec::repository_write::{
+    AttemptBinding, OpenAttempts, PutInput, check_request, key_seq, object_bound,
+};
+use crate::recovery_host::RecoveryMethods;
+
+/// The most rows one `ReadSnapshot` page answers.
+pub(crate) const PAGE_ROWS: u32 = 1_000;
+/// The most row bytes (MD key and value) one page carries (S4.18 T2-1d L3: a hard bound, CP-019 ends the page before a
+/// row that would pass it and refuses a single row past it, `ERR_LIMIT_EXCEEDED`, never sent): with the frame overhead
+/// (8 bytes a row, under the key bytes counted here) and the cursor (a stored key and a 32-byte tag), a page stays
+/// under the session's default `max_body` (256 KiB). An inline version (at most 128 KiB) fits one page.
+pub(crate) const PAGE_BYTES: usize = 192 * 1024;
+/// How many signed acceptances are kept for an identical resend.
+pub(crate) const REPLAY_KEPT: usize = 64;
+
+/// One snapshot page: its rows (MD key and value bytes, in key order) and the next page's start key.
+pub(crate) type SnapshotRows = (Vec<(Vec<u8>, Vec<u8>)>, Option<Vec<u8>>);
+
+/// SHA-256 (the workspace crypto provider; the kernel takes no crypto edge).
+pub(crate) fn sha256(b: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out.copy_from_slice(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b).as_ref());
+    out
+}
+
+/// A digest's lowercase hex, for logs (a manifest digest; never a body or key byte).
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// One repository object's write, as the session thread calls it (blocking).
+pub(crate) trait RepositoryPut: Send + Sync {
+    /// The engine's inline bound (B4), which bounds the object with 960 KiB.
+    fn inline_max(&self) -> u64;
+    /// Stores `input` for the open `binding`.
+    ///
+    /// # Errors
+    /// The answer's registered code.
+    fn put(&self, binding: &AttemptBinding, input: &PutInput) -> Result<Receipt, ErrorCode>;
+}
+
+/// The checkpoint's metadata and readback, as the session thread calls them (blocking; the product's is
+/// [`port`]'s, over CP-019 under a `BackupTicket` scope of a kernel-minted grant).
+pub(crate) trait CheckpointPort: RepositoryPut {
+    /// This storage's admitted cluster, the authority an adopted ticket acts under.
+    fn cluster(&self) -> Option<ClusterId>;
+    /// `policy`'s open ticket in `scope` now.
+    ///
+    /// # Errors
+    /// The read's registered code.
+    fn open_ticket(
+        &self,
+        scope: &NamespaceScope,
+        policy: BackupPolicyId,
+    ) -> Result<Option<CheckpointTicket>, ErrorCode>;
+    /// One page of `b`'s snapshot after stored key `after`: MD key and value bytes, and the next page's start.
+    ///
+    /// # Errors
+    /// The read's registered code (a fenced lease included).
+    fn snapshot_page(
+        &self,
+        b: &AttemptBinding,
+        after: Option<&[u8]>,
+        limit: u32,
+        max_bytes: usize,
+    ) -> Result<SnapshotRows, ErrorCode>;
+    /// The bytes stored at repository-relative `key` of `b` (the kernel's own readback).
+    ///
+    /// # Errors
+    /// The read's registered code.
+    fn read_stored(&self, b: &AttemptBinding, key: &str) -> Result<Option<Vec<u8>>, ErrorCode>;
+    /// CP-019's acceptance transaction of `p` under `k`.
+    ///
+    /// # Errors
+    /// The transaction's registered code (nothing written).
+    fn accept(
+        &self,
+        b: &AttemptBinding,
+        p: &CheckpointProposal,
+        k: &KernelAcceptance<'_>,
+    ) -> Result<CheckpointAccept, ErrorCode>;
+    /// CP-019's abandon of `b`'s ticket with `code`.
+    ///
+    /// # Errors
+    /// The transaction's registered code (nothing written).
+    fn abandon(&self, b: &AttemptBinding, code: &str) -> Result<TicketClose, ErrorCode>;
+}
+
+/// The storage kernel's acceptance of one proposal (CP-019's [`CheckpointAcceptance`]): the kernel's
+/// `accept_checkpoint` over the session's facts.
+pub(crate) struct KernelAcceptance<'a> {
+    pub(crate) proposal: &'a CheckpointProposal,
+    /// A1: the admitted CP-005 release (the session's `HELLO` was admitted on it).
+    pub(crate) release: ArtifactDigest,
+    /// A2: the ticket's tenant and namespace.
+    pub(crate) tenant: TenantId,
+    pub(crate) namespace: NamespaceId,
+    /// A9: the kernel's own readback.
+    pub(crate) read: Option<ManifestRead>,
+    /// A8: the attempt's MAC.
+    pub(crate) mac: &'a (dyn ReceiptMac + Send + Sync),
+}
+
+impl KernelAcceptance<'_> {
+    fn facts(&self) -> SessionFacts<'_> {
+        SessionFacts {
+            // SEAM-16 INV-EXT-80: host methods are answered only on the admitted CP-005 session
+            admitted_session: true,
+            admitted_release: self.release,
+            tenant: self.tenant,
+            namespace: self.namespace,
+            manifest: self.read.as_ref(),
+            mac: self.mac,
+            sha256: &sha256,
+        }
+    }
+}
+
+impl CheckpointAcceptance for KernelAcceptance<'_> {
+    fn accept(&self, md: &MdReads) -> Result<[u8; 32], BakRefusal> {
+        // SEAM-24 INV-BAK-01: only the kernel's accept_checkpoint decides, inside CP-019's transaction
+        accept_checkpoint(self.proposal, &self.facts(), md)
+    }
+    fn readback_commitment(&self) -> Option<[u8; 32]> {
+        readback_commitment(&self.facts())
+    }
+}
+
+/// The kernel's readback of a stored manifest object (A9): the SHA-256 of every stored byte and its `NXBK` kind-2
+/// body, kept only when the body is the one canonical protobuf form of what it decodes to (no unknown or repeated
+/// field the decode would drop). `None` reads as "nothing could be read": A9 refuses.
+pub(crate) fn manifest_read(stored: &[u8]) -> Option<ManifestRead> {
+    let c = container::decode(stored, &sha256).ok()?;
+    if c.header.kind != ObjectKind::Manifest || c.header.flags & container::FLAG_BODY_ENCRYPTED != 0
+    {
+        return None;
+    }
+    let body = nv_stx_backup::wire::Manifest::decode(c.body.as_slice()).ok()?;
+    // the review's L5: the commitment is over the stored body bytes, so they must be exactly the decoded form's
+    (body.encode_to_vec() == c.body).then(|| ManifestRead {
+        sha256: sha256(stored),
+        body,
+    })
+}
+
+/// (S4.18 T2-1d-3a) The stored seal of `b`'s accepted checkpoint: the `NXBK` kind-8 container of the ticket's tenant,
+/// namespace, repository and sequence, explicit `none` encryption, whose body is the signed acceptance `sealed` and
+/// whose trailer is `sealer`'s signature over its seal signing input (the acceptance's own signature).
+///
+/// # Errors
+/// `ERR_INTERNAL` when the binding holds no ticket or the container refuses the object.
+fn seal_object(
+    b: &AttemptBinding,
+    sealer: &seal::BackupSealer,
+    sealed: &Acceptance,
+) -> Result<Vec<u8>, ErrorCode> {
+    let view = b.view.as_ref().ok_or(err::ERR_INTERNAL)?;
+    let subject = nv_stx_types::Id128::from_bytes(*view.repository.as_bytes())
+        .map_err(|_| err::ERR_INTERNAL)?;
+    let c = container::Container {
+        header: container::ContainerHeader {
+            kind: ObjectKind::Seal,
+            flags: container::FLAG_SIGNED_TRAILER,
+            tenant: b.ticket.scope.tenant,
+            namespace: b.ticket.scope.namespace,
+            subject,
+            checkpoint_seq: b.seq,
+            // SEAM-24 INV-BAK-08: none is written explicitly, never implied
+            encryption_code: container::ENCRYPTION_NONE,
+            required_caps: Vec::new(),
+            ext: Vec::new(),
+        },
+        body: sealed.encode_to_vec(),
+        // SEAM-24 INV-BAK-09: (nv-stx7's SEAM-13 ruling) the trailer is the leaf's signature over the seal signing input
+        trailer: Some(sealer.trailer(sealed.signature.clone())),
+    };
+    container::encode(&c, &sha256).map_err(|e| {
+        tracing::error!(attempt = ?b.attempt, error = ?e, "recovery: the seal container was refused");
+        err::ERR_INTERNAL
+    })
+}
+
+/// The body and acceptance of a stored seal container (`None` for anything else).
+fn stored_acceptance(stored: &[u8]) -> Option<(Vec<u8>, Acceptance)> {
+    let c = container::decode(stored, &sha256).ok()?;
+    if c.header.kind != ObjectKind::Seal {
+        return None;
+    }
+    let a = Acceptance::decode(c.body.as_slice()).ok()?;
+    Some((c.body, a))
+}
+
+/// The registered code a refusal is answered with (module docs): `bak.v1.toml` registers none of the §6.1 acceptance
+/// codes, so each answers its SEAM-20 class.
+pub(crate) fn refusal_code(r: BakRefusal) -> ErrorCode {
+    match r.code {
+        BakCode::ScopeMismatch => err::ERR_CONCEALED_NOT_FOUND,
+        BakCode::FeaturePlanned => err::ERR_FEATURE_PLANNED,
+        BakCode::SnapshotFenced => err::ERR_SNAPSHOT_EXPIRED,
+        BakCode::ProposalFenced | BakCode::ProposalStale => err::ERR_REVISION_CONFLICT,
+        BakCode::PolicyPaused => err::ERR_FEATURE_DISABLED,
+        // not durable yet (A9): retryable while the attempt stays open
+        BakCode::CheckpointNotDurable => err::ERR_NOT_AVAILABLE,
+        // the attempt ended (Rejected): barrier, gap, chain, receipt, protection
+        BakCode::BarrierInvalid
+        | BakCode::ProposalGap
+        | BakCode::ChainBroken
+        | BakCode::ReceiptInvalid
+        | BakCode::ProtectionIncomplete => err::ERR_FAILED_PREREQUISITE,
+    }
+}
+
+/// The host methods storage serves.
+pub(crate) struct StorageRecoveryMethods<W> {
+    pub(crate) attempts: Arc<OpenAttempts>,
+    pub(crate) writer: W,
+    /// A1: the CP-005 release the session admits (`[recovery_provider] release_digest`).
+    pub(crate) release: ArtifactDigest,
+    /// The seal signer; `None` refuses every proposal before acceptance.
+    pub(crate) sealer: Option<Arc<seal::BackupSealer>>,
+    /// Signed answers by the SHA-256 of their proposal body (an identical resend), newest last.
+    answered: Mutex<VecDeque<([u8; 32], Vec<u8>)>>,
+}
+
+impl<W> core::fmt::Debug for StorageRecoveryMethods<W> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("StorageRecoveryMethods")
+            .field("signed", &self.sealer.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+fn id16(b: &[u8]) -> Result<[u8; 16], ErrorCode> {
+    <[u8; 16]>::try_from(b).map_err(|_| err::ERR_MALFORMED_MESSAGE)
+}
+
+fn attempt_of(b: &[u8]) -> Result<BackupAttemptId, ErrorCode> {
+    BackupAttemptId::from_bytes(id16(b)?).map_err(|_| err::ERR_MALFORMED_MESSAGE)
+}
+
+impl<W: CheckpointPort> StorageRecoveryMethods<W> {
+    pub(crate) fn new(
+        attempts: Arc<OpenAttempts>,
+        writer: W,
+        release: ArtifactDigest,
+        sealer: Option<Arc<seal::BackupSealer>>,
+    ) -> Self {
+        Self {
+            attempts,
+            writer,
+            release,
+            sealer,
+            answered: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    /// The open attempt `attempt`; another, unknown or forgotten one is concealed.
+    fn held(&self, attempt: &BackupAttemptId) -> Result<AttemptBinding, ErrorCode> {
+        self.attempts
+            .get(attempt)
+            .ok_or(err::ERR_CONCEALED_NOT_FOUND)
+    }
+
+    /// 0x0211 (module docs).
+    fn open(&self, body: &[u8]) -> Result<Vec<u8>, ErrorCode> {
+        let req = OpenCheckpointRequest::decode(body).map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
+        let policy = BackupPolicyId::from_bytes(id16(&req.policy)?)
+            .map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
+        // SEAM-24 INV-BAK-03: the kernel's ticket in the namespace the kernel opened it in; CP-005 chooses neither
+        let (scope, epoch) = self
+            .attempts
+            .opened(&policy)
+            .ok_or(err::ERR_CONCEALED_NOT_FOUND)?;
+        let Some(t) = self.writer.open_ticket(&scope, policy)? else {
+            // (S4.18 T2-1d L4) the policy's ticket is found closed: no binding of it is live
+            self.attempts.retain_policy(&policy, None);
+            return Err(err::ERR_CONCEALED_NOT_FOUND);
+        };
+        // SEAM-24 INV-BAK-02: a stale policy generation or builder fence adopts nothing
+        if t.policy_generation != req.policy_generation || t.builder_fence != req.builder_fence {
+            return Err(err::ERR_REVISION_CONFLICT);
+        }
+        let answer = Ticket::from(&t).encode_to_vec();
+        if self
+            .attempts
+            .get(&t.attempt)
+            .is_some_and(|b| b.checkpoint == t.checkpoint_id)
+        {
+            return Ok(answer);
+        }
+        let cluster = self
+            .writer
+            .cluster()
+            .ok_or(err::ERR_DEPENDENCY_UNAVAILABLE)?;
+        let b = adopt(scope, epoch, cluster, policy, t)?;
+        tracing::info!(attempt = ?b.attempt, seq = b.seq, "recovery: a checkpoint ticket is adopted");
+        self.attempts.insert(b);
+        Ok(answer)
+    }
+
+    /// 0x0214 (module docs).
+    fn read_snapshot(&self, body: &[u8]) -> Result<Vec<u8>, ErrorCode> {
+        let req = ReadSnapshotRequest::decode(body).map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
+        let b = self.held(&attempt_of(&req.attempt)?)?;
+        let after = if req.cursor.is_empty() {
+            None
+        } else {
+            Some(seal::cursor_key(&*b.mac, &req.cursor).ok_or(err::ERR_CONCEALED_NOT_FOUND)?)
+        };
+        let limit = match req.limit {
+            0 => PAGE_ROWS,
+            n => n.min(PAGE_ROWS),
+        };
+        let (rows, next) = self
+            .writer
+            .snapshot_page(&b, after.as_deref(), limit, PAGE_BYTES)
+            .inspect_err(|code| {
+                // (S4.18 T2-1d L4) a snapshot found expired ends the binding (SEAM-24 §6: never a newer snapshot)
+                if *code == err::ERR_SNAPSHOT_EXPIRED {
+                    self.attempts.remove(&b.attempt);
+                }
+            })?;
+        let mut frames = Vec::new();
+        for (k, v) in &rows {
+            let (h, tuple) = nv_stx_metadata::key::read_header(k).map_err(|_| err::ERR_INTERNAL)?;
+            // SEAM-24 INV-BAK-07: every framed row is the ticket's own namespace's (CP-019 checked key and value)
+            if h.namespace != Some(*b.ticket.scope.namespace.as_bytes()) {
+                tracing::error!(attempt = ?b.attempt, "recovery: a snapshot row of another namespace; refused");
+                return Err(err::ERR_INTERNAL);
+            }
+            nv_stx_backup::snapshot::push_row(&mut frames, h.family, tuple.remaining(), v)
+                .map_err(|_| err::ERR_LIMIT_EXCEEDED)?;
+        }
+        Ok(SnapshotPage {
+            frames,
+            done: next.is_none(),
+            next_cursor: next.map_or_else(Vec::new, |n| seal::cursor(&*b.mac, &n)),
+        }
+        .encode_to_vec())
+    }
+
+    /// 0x0219 (`crate::exec::repository_write` module docs steps 1-2 here, the rest in the writer).
+    fn put_object(&self, body: &[u8]) -> Result<Vec<u8>, ErrorCode> {
+        let input = check_request(body, self.writer.inline_max())?;
+        // SEAM-24 INV-BAK-07: CP-005 names no namespace or bucket; the open attempt names both, and a key of another
+        // checkpoint's sequence (another attempt's prefix) is concealed like an unknown attempt
+        // SEAM-24 INV-BAK-03: (S4.18 T2-1d M1) and a key of another attempt's CheckpointId at the same sequence too
+        let binding = self
+            .attempts
+            .get(&input.attempt)
+            .filter(|b| b.seq == input.seq && b.checkpoint == input.checkpoint)
+            .ok_or(err::ERR_CONCEALED_NOT_FOUND)?;
+        Ok(self.writer.put(&binding, &input)?.encode_to_vec())
+    }
+
+    /// 0x021A (module docs; nv-stx6's SEAM-16 conditions 1-6 of 17 November 2026).
+    fn sign_manifest(&self, body: &[u8]) -> Result<Vec<u8>, ErrorCode> {
+        // Rule (SEAM-16 body exception, recovery 0x0219, interim until SEAM-09 Backup purpose)
+        // nv-stx6's condition: 0x0219's limits, the body within HARD_MAX_BODY and the manifest within the object bound
+        let hard = nv_stx_extension_api::provider_channel::frame::HARD_MAX_BODY;
+        if u32::try_from(body.len()).map_or(true, |n| n > hard) {
+            return Err(err::ERR_LIMIT_EXCEEDED);
+        }
+        let req = SignManifestRequest::decode(body).map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
+        if req.manifest_body.len() > object_bound(self.writer.inline_max()) {
+            return Err(err::ERR_LIMIT_EXCEEDED);
+        }
+        // SEAM-16 INV-EXT-80: (condition 4) only the admitted CP-005 session reaches here, and only for an attempt the
+        // kernel holds open for it, as 0x0219; another or a forgotten attempt is concealed
+        let b = self.held(&attempt_of(&req.attempt)?)?;
+        // SEAM-13 INV-ID-14: (condition 5) no fallback key: without the svc leaf nothing is signed
+        let Some(sealer) = &self.sealer else {
+            tracing::warn!(attempt = ?b.attempt, "recovery: no svc leaf to sign a manifest with; refused");
+            return Err(err::ERR_FEATURE_NOT_INSTALLED);
+        };
+        // SEAM-24 INV-BAK-09: (condition 2) canonical only: the body re-encodes to exactly the bytes received
+        let m = nv_stx_backup::wire::Manifest::decode(req.manifest_body.as_slice())
+            .map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
+        if m.encode_to_vec() != req.manifest_body {
+            return Err(err::ERR_MALFORMED_MESSAGE);
+        }
+        // SEAM-24 INV-BAK-07: the manifest names the held attempt's own ticket, else it is concealed like another's
+        let view = b.view.as_ref().ok_or(err::ERR_INTERNAL)?;
+        let scope = &b.ticket.scope;
+        if m.seq != b.seq
+            || m.checkpoint_id.as_slice() != b.checkpoint.as_bytes().as_slice()
+            || m.tenant.as_slice() != scope.tenant.as_bytes().as_slice()
+            || m.namespace.as_slice() != scope.namespace.as_bytes().as_slice()
+            || m.repository.as_slice() != view.repository.as_bytes().as_slice()
+        {
+            return Err(err::ERR_CONCEALED_NOT_FOUND);
+        }
+        // (condition 1) the kernel's own commitment of the decoded manifest, never a caller's hash
+        let commitment =
+            nv_stx_backup::manifest::commitment(&nv_stx_backup::manifest::strip(&m), &sha256);
+        let body_sha256 = sha256(&req.manifest_body);
+        let mut record = b.signed_manifest.lock().map_err(|_| err::ERR_INTERNAL)?;
+        // SEAM-24 INV-BAK-22: (condition 3) one manifest per attempt: a retry gets the same trailer, another is stale
+        if let Some((signed, answer)) = record.as_ref() {
+            if *signed == body_sha256 {
+                return Ok(answer.clone());
+            }
+            tracing::warn!(attempt = ?b.attempt, seq = b.seq, code = BakCode::ProposalStale.name(), "recovery: another manifest for an attempt that signed one; refused");
+            // BAK_PROPOSAL_STALE is not registered in bak.v1.toml: it answers its SEAM-20 class, as refusal_code does
+            return Err(err::ERR_REVISION_CONFLICT);
+        }
+        let answer = sealer.sign_manifest(&commitment)?.encode_to_vec();
+        *record = Some((body_sha256, answer.clone()));
+        // SEAM-18 INV-TEL-07: (condition 6) one record per signature, with its digest and never the body
+        tracing::info!(attempt = ?b.attempt, seq = b.seq, checkpoint_id = ?b.checkpoint, manifest_digest = %hex(&commitment), "recovery: a backup manifest is signed");
+        Ok(answer)
+    }
+
+    /// 0x0217 (module docs).
+    fn propose(&self, body: &[u8]) -> Result<Vec<u8>, ErrorCode> {
+        let digest = sha256(body);
+        // SEAM-24 INV-BAK-04: an identical resend after a lost answer gets the answer it lost
+        if let Some(a) = self
+            .answered
+            .lock()
+            .ok()
+            .and_then(|m| m.iter().find(|(d, _)| *d == digest).map(|(_, a)| a.clone()))
+        {
+            return Ok(a);
+        }
+        let wire = Proposal::decode(body).map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
+        let p = CheckpointProposal::try_from(&wire).map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
+        let b = self
+            .attempts
+            .get(&p.attempt)
+            .filter(|b| b.checkpoint == p.checkpoint_id && b.policy == p.policy && b.seq == p.seq)
+            .ok_or(err::ERR_CONCEALED_NOT_FOUND)?;
+        let barrier_ts = b
+            .view
+            .as_ref()
+            .map(|t| t.barrier.barrier_ts)
+            .ok_or(err::ERR_INTERNAL)?;
+        // SEAM-13 INV-ID-14: (nv-stx7's ruling: no fallback key) without the svc leaf nothing is accepted
+        let Some(sealer) = &self.sealer else {
+            tracing::warn!(attempt = ?b.attempt, "recovery: no svc leaf to seal with; the proposal is refused");
+            return Err(err::ERR_FEATURE_NOT_INSTALLED);
+        };
+        // SEAM-24 INV-BAK-01: (A9) the kernel's own read of the stored manifest, under this attempt's prefix only
+        let read = match key_seq(&p.manifest.key) {
+            Some((seq, ck)) if seq == b.seq && ck == b.checkpoint => self
+                .writer
+                .read_stored(&b, &p.manifest.key)?
+                .and_then(|s| manifest_read(&s)),
+            _ => None,
+        };
+        let k = KernelAcceptance {
+            proposal: &p,
+            release: self.release,
+            tenant: b.ticket.scope.tenant,
+            namespace: b.ticket.scope.namespace,
+            read,
+            mac: &*b.mac,
+        };
+        let (manifest_digest, accepted_commit_ts) = match self.writer.accept(&b, &p, &k)? {
+            CheckpointAccept::Accepted {
+                manifest_digest,
+                accepted_commit_ts,
+                ..
+            }
+            | CheckpointAccept::Replayed {
+                manifest_digest,
+                accepted_commit_ts,
+            } => (manifest_digest, accepted_commit_ts),
+            CheckpointAccept::Rejected { refusal, .. } => {
+                tracing::warn!(attempt = ?b.attempt, check = ?refusal.check, code = refusal.code.name(), "recovery: a checkpoint is rejected; the attempt ends");
+                self.attempts.remove(&b.attempt);
+                return Err(refusal_code(refusal));
+            }
+            CheckpointAccept::Refused(refusal) => {
+                tracing::warn!(attempt = ?b.attempt, check = ?refusal.check, code = refusal.code.name(), ends = ends_attempt(refusal.code), "recovery: a proposal is refused; nothing written");
+                // (S4.18 T2-1d L4) a ticket found closed or a snapshot found expired ends the binding: nothing can
+                // be written or accepted under it any more
+                if matches!(
+                    refusal.code,
+                    BakCode::ProposalStale | BakCode::SnapshotFenced
+                ) {
+                    self.attempts.remove(&b.attempt);
+                }
+                return Err(refusal_code(refusal));
+            }
+        };
+        // a signing failure keeps the attempt: the resend reaches CP-019's Replayed and is signed then
+        let sealed = sealer.seal(Acceptance {
+            checkpoint_id: p.checkpoint_id.as_bytes().to_vec(),
+            seq: p.seq,
+            barrier_ts,
+            manifest_digest: manifest_digest.to_vec(),
+            // SEAM-24 INV-BAK-04: the A-commit's start TSO as CP-019 stored it (the owner's ruling, 17 November 2026);
+            // `Replayed` answers the stored one, so a resend past the kept answers signs the same value
+            accepted_commit_ts,
+            ..Acceptance::default()
+        })?;
+        let answer = self.store_seal(&b, sealer, sealed)?;
+        if let Ok(mut m) = self.answered.lock() {
+            if m.len() >= REPLAY_KEPT {
+                m.pop_front();
+            }
+            m.push_back((digest, answer.clone()));
+        }
+        self.attempts.remove(&b.attempt);
+        tracing::info!(attempt = ?b.attempt, seq = p.seq, "recovery: a checkpoint is accepted and sealed");
+        Ok(answer)
+    }
+
+    /// (S4.18 T2-1d M2) Stores `sealed` at `ckpt/<seq>.seal` of `b`'s repository through the same writer, before the
+    /// answer and before the attempt is forgotten; returns the acceptance bytes to answer. (T2-1d-3a; SEAM-24 §3.10.1:
+    /// every repository object is an `NXBK` container) The stored seal is a kind-8 container of `b`'s tenant, namespace,
+    /// repository and sequence whose body is the signed acceptance and whose trailer is `sealer`'s signature over its
+    /// seal signing input ([`seal_object`]). A seal already stored for the same acceptance (a resend after a lost answer
+    /// whose put committed: ECDSA signs anew, so the bytes may differ) is answered as stored (its container's body). A
+    /// put that fails returns its code and keeps the attempt, so the resend retries it.
+    ///
+    /// # Errors
+    /// The put's registered code; `BAK_REPOSITORY_INTEGRITY` when another acceptance is stored at the key.
+    fn store_seal(
+        &self,
+        b: &AttemptBinding,
+        sealer: &seal::BackupSealer,
+        sealed: Acceptance,
+    ) -> Result<Vec<u8>, ErrorCode> {
+        let answer = sealed.encode_to_vec();
+        let input = PutInput::seal(b, seal_object(b, sealer, &sealed)?);
+        // SEAM-24 INV-BAK-04: the kernel writes the seal last, after the A-commit, and answers only once it is stored
+        match self.writer.put(b, &input) {
+            Ok(_) => Ok(answer),
+            Err(code) if code == nv_stx_errors::bak::BAK_REPOSITORY_INTEGRITY => {
+                let stored = self.writer.read_stored(b, &input.key)?;
+                match stored.as_deref().and_then(stored_acceptance) {
+                    Some((body, a))
+                        if nv_stx_backup::manifest::seal_input(&a)
+                            == nv_stx_backup::manifest::seal_input(&sealed) =>
+                    {
+                        tracing::info!(attempt = ?b.attempt, seq = b.seq, "recovery: the seal is already stored for this acceptance; answered as stored");
+                        Ok(body)
+                    }
+                    _ => {
+                        tracing::error!(attempt = ?b.attempt, seq = b.seq, "recovery: another acceptance is stored at the seal key; refused");
+                        Err(code)
+                    }
+                }
+            }
+            Err(code) => {
+                tracing::warn!(attempt = ?b.attempt, seq = b.seq, code = ?code, "recovery: the seal put failed; the attempt stays for the resend");
+                Err(code)
+            }
+        }
+    }
+
+    /// 0x0218 (module docs).
+    fn abandon(&self, body: &[u8]) -> Result<Vec<u8>, ErrorCode> {
+        let req = AbandonCheckpointRequest::decode(body).map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
+        let b = self.held(&attempt_of(&req.attempt)?)?;
+        let code = err::ERR_CANCELLED.name().unwrap_or("ERR_CANCELLED");
+        let closed = self.writer.abandon(&b, code)?;
+        // the attempt ends whatever the ticket's state: an abandoned or already closed ticket is never written for
+        self.attempts.remove(&b.attempt);
+        tracing::info!(attempt = ?b.attempt, reason = req.reason, closed = ?closed, "recovery: a checkpoint attempt is abandoned");
+        match closed {
+            TicketClose::Abandoned { .. } => Ok(Vec::new()),
+            TicketClose::NotOpen | TicketClose::StillLeased => Err(err::ERR_CONCEALED_NOT_FOUND),
+        }
+    }
+}
+
+/// The binding of an adopted ticket `t` of `policy` in `scope` (opened at `epoch`) under `cluster`'s authority, with
+/// a fresh attempt MAC key.
+fn adopt(
+    scope: NamespaceScope,
+    epoch: NamespaceEpoch,
+    cluster: ClusterId,
+    policy: BackupPolicyId,
+    t: CheckpointTicket,
+) -> Result<AttemptBinding, ErrorCode> {
+    // SEAM-24 INV-BAK-07: the ticket is the namespace's own (the read was in its scope, the view names it)
+    if t.namespace != scope.namespace || t.tenant != scope.tenant || t.policy != policy {
+        return Err(err::ERR_CONCEALED_NOT_FOUND);
+    }
+    let mac = seal::AttemptMac::fresh()?;
+    Ok(AttemptBinding::new(
+        scope,
+        epoch,
+        AuthorityScope::Cluster(cluster),
+        policy,
+        t.checkpoint_id,
+        t.attempt,
+        t.seq,
+        Arc::new(mac),
+    )
+    .ok_or(err::ERR_INTERNAL)?
+    .with_view(t))
+}
+
+impl<W: CheckpointPort> RecoveryMethods for StorageRecoveryMethods<W> {
+    fn handle(&self, method: u16, body: &[u8]) -> Result<Vec<u8>, ErrorCode> {
+        match method {
+            OPEN_CHECKPOINT => self.open(body),
+            READ_SNAPSHOT => self.read_snapshot(body),
+            PUT_REPOSITORY_OBJECT => self.put_object(body),
+            SIGN_MANIFEST => self.sign_manifest(body),
+            PROPOSE_CHECKPOINT => self.propose(body),
+            ABANDON_CHECKPOINT => self.abandon(body),
+            // Renew, ReadEvents, ReadKeysAtBarrier, FetchRecords: S4.18 slice e
+            _ => Err(err::ERR_FEATURE_PLANNED),
+        }
+    }
+}
+
+/// The product writer on the session thread, which is not a runtime thread: each call blocks on `rt`.
+pub(crate) struct BlockingWriter<S, G> {
+    pub(crate) rt: tokio::runtime::Handle,
+    pub(crate) writer: Arc<crate::exec::repository_write::RepositoryWriter<S, G>>,
+}
+
+impl<S, G> core::fmt::Debug for BlockingWriter<S, G> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BlockingWriter").finish_non_exhaustive()
+    }
+}
+
+// its scripted port and builders are shared with the writer's end-to-end test (`exec::repository_write::tests::e2e`)
+#[cfg(test)]
+pub(crate) mod tests;

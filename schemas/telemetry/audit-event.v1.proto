@@ -288,6 +288,7 @@ message AuditDetails {
     // from schemas/telemetry/auz-audit-details.v1.proto when SEAM-14 publishes it (owed). Until then such an event
     // carries no details, or a member it cannot decode, which is kept as raw bytes.
     AuzPrincipalCreated auz_principal_created = 65543;               // 0x00010007, SEAM-14 (S3.6 slice 2)
+    AuzS3CredentialCreated auz_s3_credential_created = 65544;        // 0x00010008, SEAM-14 (S3.6 slice 3)
     MgtClaimRenewed mgt_claim_renewed = 458754;                       // 0x00070002, SEAM-17
     MgtLocalOnlyRefused mgt_local_only_refused = 458755;              // 0x00070003, SEAM-17
     MgtLoginRefused mgt_session_login_failed = 458758;                // 0x00070006, SEAM-14 (held here)
@@ -302,6 +303,10 @@ message AuditDetails {
     MgtNamespaceSecurityProfileUpdated mgt_namespace_security_profile_updated = 458769;  // 0x00070011, SEAM-17 (KMS 2e)
     BakPolicyCreated bak_policy_created = 589825;                     // 0x00090001, SEAM-24 (S4.18 B4)
     BakDestinationGranted bak_destination_granted = 589826;           // 0x00090002, SEAM-24 (S4.18 B4)
+    BakCheckpointAccepted bak_checkpoint_accepted = 589827;           // 0x00090003, SEAM-24 (S4.18 T2-1b)
+    BakCheckpointRejected bak_checkpoint_rejected = 589828;           // 0x00090004, SEAM-24 (S4.18 T2-1b)
+    BakCheckpointAbandoned bak_checkpoint_abandoned = 589829;         // 0x00090005, SEAM-24 (S4.18 T2-1b)
+    BakCheckpointOpened bak_checkpoint_opened = 589830;               // 0x00090006, SEAM-24 (S4.18 T2-1d-3b)
     MgtNamespaceLimitsUpdated mgt_namespace_limits_updated = 458773;  // 0x00070015, SEAM-17 (WP-D3-19 task 2)
     MgtDevFault mgt_dev_fault = 458774;                               // 0x00070016, SEAM-17 (S2.13 PR-3)
     MgtBucketIntegrityUpdated mgt_bucket_integrity_updated = 458775;  // 0x00070017, SEAM-17 (q143 PR 3)
@@ -310,6 +315,7 @@ message AuditDetails {
     AuzSystemReadAllowed auz_system_read_allowed = 65541;             // 0x00010005, SEAM-14 (S4.19 T1 slice 5)
     AuzSystemReadDenied auz_system_read_denied = 65542;               // 0x00010006, SEAM-14 (S4.19 T1 slice 5)
     MgtSystemIngressGroupUpdated mgt_system_ingress_group_updated = 458781;  // 0x0007001D, SEAM-17 (S5.8 slice 2)
+    MgtNamespaceKeyRewrapStep mgt_namespace_key_rewrap_step = 458782;  // 0x0007001E, SEAM-17 (S4.3)
     MgtDevmodeTestClockFrontierDiscarded mgt_devmode_test_clock_frontier_discarded = 458783;  // 0x0007001F, SEAM-17 (test clock (a))
     MgtDevmodeTestClockScriptSet mgt_devmode_test_clock_script_set = 458786;  // 0x00070022, SEAM-17 (test clock (c))
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
@@ -487,6 +493,52 @@ message BakDestinationGranted {
   bytes policy_id = 5;                          // 16 B: the BackupPolicyId that names it, never all zero
 }
 
+// bak.checkpoint.accepted (S4.18 T2-1b; SEAM-24 §3.8 A-commit step 1; nv-stx3's R35 ruling): CP-019 accepted a
+// checkpoint, in the acceptance transaction (T1). Identifiers and numbers only: never a path, name, key or address.
+message BakCheckpointAccepted {
+  bytes checkpoint_id = 1;                      // 16 B CheckpointId, never all zero
+  bytes policy_id = 2;                          // 16 B BackupPolicyId, never all zero
+  uint64 seq = 3;                               // >= 1
+  uint32 kind = 4;                              // SEAM-24 checkpoint kind: 1 Full, 2 Incremental; 0 invalid
+  uint64 barrier_ts = 5;                        // the barrier's PD TSO, >= 1
+  bytes vector_digest = 6;                      // 32 B: the barrier vector digest
+  bytes manifest_digest = 7;                    // 32 B: the manifest commitment
+  uint64 bytes = 8;                             // the repository bytes written
+  uint64 lag_ms = 9;                            // the lag at acceptance, PD TSO physical ms
+}
+
+// bak.checkpoint.rejected (S4.18 T2-1b; SEAM-24 §3.8; nv-stx3's R35 ruling): CP-019 rejected a checkpoint proposal, in
+// the transaction that records Checkpoint{Rejected, code} (T1). Identifiers and numbers only.
+message BakCheckpointRejected {
+  bytes checkpoint_id = 1;                      // 16 B CheckpointId, never all zero
+  bytes policy_id = 2;                          // 16 B BackupPolicyId, never all zero
+  uint64 seq = 3;                               // >= 1
+  uint32 attempt = 4;                           // >= 1
+  string code = 5;                              // a SEAM-20 code name [A-Z][A-Z0-9_]{0,63}
+}
+
+// bak.checkpoint.abandoned (S4.18 T2-1b; SEAM-24 §3.3; nv-stx3's R35 ruling): an open ticket abandoned, in the
+// transaction that records the old ticket Abandoned (T1). The same fields as BakCheckpointRejected.
+message BakCheckpointAbandoned {
+  bytes checkpoint_id = 1;                      // 16 B CheckpointId, never all zero
+  bytes policy_id = 2;                          // 16 B BackupPolicyId, never all zero
+  uint64 seq = 3;                               // >= 1
+  uint32 attempt = 4;                           // >= 1
+  string code = 5;                              // a SEAM-20 code name [A-Z][A-Z0-9_]{0,63}
+}
+
+// bak.checkpoint.opened (S4.18 T2-1d-3b; SEAM-24 §3.7.2): the namespace owner's POST N/backups opened a checkpoint
+// ticket, in the open's own transaction (T1). Identifiers and numbers only.
+message BakCheckpointOpened {
+  MgtCommon common = 1;                         // required
+  bytes checkpoint_id = 2;                      // 16 B CheckpointId, never all zero
+  bytes policy_id = 3;                          // 16 B BackupPolicyId, never all zero
+  uint64 seq = 4;                               // >= 1
+  uint32 kind = 5;                              // SEAM-24 checkpoint kind: 1 Full, 2 Incremental; 0 invalid
+  uint64 barrier_ts = 6;                        // the barrier's PD TSO, >= 1
+  bytes key_fingerprint = 7;                    // 8 B: the SEAM-20 key fingerprint, never the Idempotency-Key
+}
+
 // mgt.namespace.limits_updated (WP-D3-19 task 2; SEAM-18 owner ruling of 14 November 2026): a namespace's configured
 // limits moved to their next generation, committed by CP-019 in the generation's own transaction (T1). No limit
 // values; the Idempotency-Key's fingerprint, never the key.
@@ -527,6 +579,16 @@ message AuzPrincipalCreated {
   MgtCommon common = 1;                         // required
   bytes principal_id = 2;                       // 16 B: the new principal, never all zero
   bytes credential_id = 3;                      // 16 B: its first credential, never all zero
+  string access_key_id = 4;                     // `NX` and 18 base32 characters (A-Z, 2-7)
+}
+
+// auz.s3_credential.created (S3.6 slice 3; the SEAM-14 owner's ruling Q5 of 20 November 2026): one more S3 credential of
+// an existing tenant user, added by CP-019 in the add's own transaction (T1, the namespace the credential is for). The
+// IDs and the access key ID only: never the secret, its hash or the sealed blob.
+message AuzS3CredentialCreated {
+  MgtCommon common = 1;                         // required
+  bytes principal_id = 2;                       // 16 B: the user, never all zero
+  bytes credential_id = 3;                      // 16 B: the added credential, never all zero
   string access_key_id = 4;                     // `NX` and 18 base32 characters (A-Z, 2-7)
 }
 
@@ -586,6 +648,15 @@ message MgtSystemRoleBindingCreated {
   bytes role_id = 3;                            // 16 B: the built-in role bound (system.super-admin), never all zero
   bool first_grant = 4;                         // true: the system root's single-use first grant
   uint64 not_after_ns = 5;                      // the binding's expiry, Unix ns on trusted time; 0: none
+}
+
+// mgt.namespace.key_rewrap_step (S4.3 slices (a)+(b)): the admit of one key-rewrap step, committed by CP-019 in the
+// step's admit transaction (T1) before any rewrap work. The key itself is the envelope's target (resource_kind "key",
+// its KeyId). Identifiers and the target version only: never key or DEK bytes, never an object key or name.
+message MgtNamespaceKeyRewrapStep {
+  bytes namespace_id = 1;                       // 16 B: the namespace, never all zero
+  bytes key_id = 2;                             // 16 B: the namespace's KeyId, never all zero
+  uint64 to_version = 3;                        // >= 1, the key version the step rewraps to
 }
 
 // auz.system_read.allowed (S4.19 T1 slice 5; nv-stx3 as SEAM-18 owner, 18 Nov 2026): a system-role caller's tenant
@@ -1085,12 +1156,23 @@ enum TopMembershipStatus {
                                                 // catalog's holders[] (action 133, system actor); field rules as DECLARED
   TOP_MEMBERSHIP_STATUS_SELF_ADDED = 7;         // SKEW-STALE-READ (R38): a product node added its own entry (action
                                                 // 134, system actor); field rules as DECLARED
+  TOP_MEMBERSHIP_STATUS_LIST_EXPIRED = 8;       // q163 = B: a Fenced member stayed absent past unblock_after_ms and
+                                                // another member expired its pending bucket list (action 111, system
+                                                // actor): the listed buckets serve again, their dead-disk writes lost
+}
+
+// The key range a LIST_EXPIRED record's buckets lost (q163 = B): closed and append-only, 0 refused there and required
+// unset everywhere else. q162 C tracks buckets only, so the only range is the whole bucket.
+enum TopMembershipKeyRange {
+  TOP_MEMBERSHIP_KEY_RANGE_UNSPECIFIED = 0;
+  TOP_MEMBERSHIP_KEY_RANGE_WHOLE_BUCKET = 1;    // every key of each named bucket (every bucket with expired_all)
 }
 
 // top.membership.changed (S6.23 M6b; SEAM-11 content, nv-stx3's SEAM-18 rulings of 16 November 2026, R25 for
 // DECLARED): a storage member's ClusterMembership entry changed. Envelope: infrastructure T2 (system-scope stream,
-// partition 0), written by CP-019 in the transaction that makes the change. Counts only: never a bucket, object key or
-// ack. Field rules by status:
+// partition 0), written by CP-019 in the transaction that makes the change. Counts only: never an object key or ack, and
+// never a bucket outside LIST_EXPIRED's expired_buckets. Field rules by status (expired_buckets, expired_all and
+// key_range are unset in every status but LIST_EXPIRED):
 // - PROVISIONAL (another member released it): member, cluster_epoch >= 1, release_tso >= 1, released_by (never
 //   member) and pending_buckets; late_published, dropped, superseded and held_unresolved are 0.
 // - FINAL (the member's return): member, the release's cluster_epoch, release_tso and released_by, plus
@@ -1103,6 +1185,11 @@ enum TopMembershipStatus {
 // - DRAINING and REMOVED (S6.23 M9-2b, nv-stx3's R28: a cluster administrator's drain or remove): as DECLARED, the
 //   member and the record's cluster_epoch after the change (>= 1), every release field unset and every count 0. The
 //   member's own Draining -> Drained change writes no record.
+// - LIST_EXPIRED (q163 = B, the operator's ruling of 20 November 2026): the one record of a Fenced member's pending
+//   bucket list expiring, written by CP-019 in the expiry's own transaction on the expiring member (source.live.node_id),
+//   action 111. member, the record's cluster_epoch (>= 1, unchanged by the expiry), released_by the expiring member
+//   (never member) and release_tso the expiry transaction's start TSO (>= 1); every count 0; expired_buckets the listed
+//   BucketIds, or expired_all with expired_buckets empty (every bucket); at least one of them; key_range WHOLE_BUCKET.
 message TopMembershipChanged {
   bytes member = 1;                             // 16 B, the changed member's SEAM-02 NodeId; required
   uint64 cluster_epoch = 2;                     // the record's cluster epoch the release committed; PROVISIONAL >= 1
@@ -1119,6 +1206,10 @@ message TopMembershipChanged {
   uint32 held_unresolved = 10;                  // FINAL only: covered acks held unpublished because their key's head
                                                 // was emptied by a DELETE with no order stamp (an older binary's), so
                                                 // they cannot be ordered against it; else 0
+  bytes expired_buckets = 11;                   // LIST_EXPIRED only: 16 B per BucketId, strictly ascending, at most
+                                                // 256 (4096 B); empty with expired_all; else empty
+  bool expired_all = 12;                        // LIST_EXPIRED only: the list was pending_all (every bucket); else false
+  TopMembershipKeyRange key_range = 13;         // LIST_EXPIRED only: WHOLE_BUCKET (required); else unset
 }
 
 // --- SEAM-16 members ---

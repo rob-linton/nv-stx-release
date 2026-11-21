@@ -110,6 +110,14 @@ fn the_committed_map_reads_and_says_hold_with_the_bf4_storage_half_not_passed() 
         .sum();
     assert_eq!(total, 27);
     assert_eq!(row(&rep, "EX-M0-25")["result"], "NOT_SELECTED");
+    // S0.8: the card prototype half (task 8's round trip, task 7's row 36r2 install, discovery and platform snapshots)
+    // and the production roots both count; the row stays Partial while its ABI/loading-policy freeze is owed (F78)
+    let ex15 = row(&rep, "EX-M0-15");
+    assert_eq!(ex15["halves"][0]["result"], "Pass");
+    assert_eq!(ex15["halves"][0]["counted"].as_array().unwrap().len(), 8);
+    assert_eq!(ex15["halves"][1]["result"], "Pass");
+    assert_eq!(ex15["halves"][2]["name"], "abi-loading-policy");
+    assert_eq!(ex15["result"], "Partial");
     let bf4 = &row(&rep, "EX-M0-08")["halves"][1];
     assert_eq!(bf4["name"], "bf4");
     assert_ne!(bf4["result"], "Pass");

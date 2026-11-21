@@ -966,6 +966,9 @@ mod storage_rpc {
         ForeignCa,
         /// The decision is signed by a key no bundle member holds.
         NonMember,
+        /// (S6.29 H2) The leaf carries only its identity URI: no admission URI (SAN URI 2), as provision-identity
+        /// issued before H2.
+        NoAdmissionUri,
     }
 
     /// A Ready session's outcome: the body's result, the hop, how the session task ended, and the routed instance.
@@ -1003,16 +1006,16 @@ mod storage_rpc {
             Leaf::AgentRole => (&w.svc_ca, &w.member, (STORAGE_NODE, "agent")),
             Leaf::ForeignCa => (&foreign, &w.member, (STORAGE_NODE, "storage")),
             Leaf::NonMember => (&w.svc_ca, &rogue, (STORAGE_NODE, "storage")),
+            Leaf::NoAdmissionUri => (&w.svc_ca, &w.member, (STORAGE_NODE, "storage")),
         };
-        let (leaf_der, decision) = w.storage_rpc_session(
+        let (leaf_der, decision) = w.storage_rpc_session_uris(
             ca,
             signer,
             &point,
             leaf_name,
-            STORAGE_NODE,
-            STORAGE_ADMISSION,
-            STORAGE_GENERATION,
+            (STORAGE_NODE, STORAGE_ADMISSION, STORAGE_GENERATION),
             inst.decision,
+            leaf != Leaf::NoAdmissionUri,
         );
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(store.pkcs8("svc")));
@@ -1214,6 +1217,14 @@ mod storage_rpc {
         }
         let (e, _) = refused("tls-member", Leaf::NonMember, Fault::None);
         assert!(matches!(e, Some(SessionError::Identity { .. })), "{e:?}");
+        // S6.29 H2 DENY: storage's leaf without its admission URI (SAN URI 2), as provision-identity issued it before
+        // H2, is refused in the TLS handshake itself (`tls.service`'s server verifier: not a §3.12 leaf), before any
+        // HELLO, so never Ready (`service_peer` check 3a, "exactly one admission
+        // URI", `ID_CERT_CHAIN_INVALID`). The ALLOW is
+        // the Conformant case (the shape provision-identity issue now signs; its own test checks the same names)
+        let (e, r) = refused("tls-no-adm", Leaf::NoAdmissionUri, Fault::None);
+        assert!(matches!(e, Some(SessionError::Transport(_))), "{e:?}");
+        assert!(r.tls_failed && !r.hello_seen, "{r:?}");
         let (e, r) = refused("tls-replay", Leaf::Conformant, Fault::ReplayedBinding);
         assert!(
             matches!(e, Some(SessionError::Identity { code, .. }) if code == registered(IdCode::KeyPossessionFailed)),

@@ -317,6 +317,7 @@ async fn stage<T: GuardedTxn>(
             audit_commit_order: first.commit_order,
             committed_unix_ms: now_unix_ms,
             resource_id: Vec::new(),
+            answer: Vec::new(),
         },
         None,
     )?;

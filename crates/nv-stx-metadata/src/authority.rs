@@ -41,6 +41,7 @@ use nv_stx_types::context::SystemRoleBindingGrant;
 use nv_stx_types::context::TenantInstallationGrant;
 use nv_stx_types::context::TenantInventoryReadGrant;
 use nv_stx_types::context::TenantUserCreateGrant;
+use nv_stx_types::context::TenantUserGrantOp;
 use nv_stx_types::context::TimePolicyWriteGrant;
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::BindingId;
@@ -305,6 +306,17 @@ pub enum ScopePurpose {
     /// other family, kind, overwrite, delete and range read is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
     BackupPolicyAdmin = 23,
     BackupRead = 5,
+    /// (S4.18 T2-1b; SEAM-03 owner nv-stx5's ledger, XO renumber of 16 November 2026: 32 and 34 held, 33 is nv-stx8's
+    /// RetireCensus, so 35) CP-019's backup ticket and acceptance
+    /// transactions for one namespace (`backup_ticket`, `backup_accept`; the test constructor
+    /// [`MetadataScope::for_test_backup_ticket`]; the kernel-minted product constructor arrives with T2-1c's storage
+    /// methods): its own namespace's BackupRecord `0xB0` rows of kinds `0x01` (point get), `0x03` and `0x04` (point get,
+    /// insert-if-absent or compare-and-set), `0x0B` and `0x0C` (point get, insert-if-absent or compare-and-set; owner
+    /// ruling of 17 November 2026: the acceptance's key-dependency rows, SEAM-24 INV-BAK-28), its Destination `0x0E`
+    /// rows (point get), its actor's Idempotency `0x0B` rows and outbox partition 0 as `emit` writes it; every other
+    /// family, kind, range read, plain overwrite, delete and marker is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
+    /// Self-marked.
+    BackupTicket = 35,
     /// (S2.7 task 3; nv-stx5's SEAM-03 ruling of 14 November 2026, conditions 1-5) One forwarded
     /// `metadata.plugin_bindings.*` mutation under a kernel-minted [`BucketBindingGrant`]
     /// ([`MetadataScope::for_binding_admin`]): its one bucket's PluginBinding `0x80` rows and head row (point gets,
@@ -432,6 +444,15 @@ pub enum ScopePurpose {
     LimitsAdmin = 19,
     Management = 4,
     MeteringReconcile = 9,
+    /// (B5-18 M1, design S1; SEAM-03 owner nv-stx5's and SEAM-14 owner nv-stx7's yes of 17 November 2026) The namespace
+    /// T1 audit sealer's scope ([`MetadataScope::for_audit_seal`]), built only from a kernel-minted audit-seal context
+    /// ([`OP_AUDIT_SEAL`]) and self-marked with its own CommitId. It reaches exactly the rows today's seal transaction
+    /// touches, in its own namespace: OutboxEvent `0x70` range reads inside one partition, the `audit-sealer`
+    /// OutboxConsumer `0x72` rows (get, and a compare-and-set forward at the revision this transaction read) and the T1
+    /// AuditBatch `0x90` rows (a range read inside one `(T1, partition)` and insert-if-absent). Every other family
+    /// (AuditStreamHead `0x91` included), every delete, overwrite, marker, unbounded or cross-partition range and
+    /// unchecked operation is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
+    NamespaceAuditSeal = 33,
     /// (S4.21 `internal.auz.evaluate`; nv-stx5's SEAM-03 ruling of 14 November 2026, items 1-6; `RoleBindingRead`
     /// stays the admin `0x06` read) One evaluate dispatch's read-only namespace authorization read
     /// under a kernel-minted [`NamespaceAuthzReadGrant`] ([`MetadataScope::for_namespace_authz_read`]): its own
@@ -469,6 +490,15 @@ pub enum ScopePurpose {
     /// by open branches (30 AdminAuditSeal, 31 ParityScrub, 32 IngressGroups, 33 NamespaceAuditSeal, 34
     /// ClusterSessionRevoke, 35 BackupTicket, 36 BucketIntegrityAdmin); an in-process tag, not a wire value.
     RetireCensus = 37,
+    /// (S4.3 slices (a)+(b); SEAM-03 owner nv-stx5's allocation, the XO's decided value 48) One key-rewrap step's admit
+    /// and finish under a kernel-minted [`NamespaceProfileGrant`] of operation `KeyRewrap`
+    /// ([`MetadataScope::for_key_rewrap_admin`]): the owner check's rows as `NamespaceProfileAdmin` reads them (its
+    /// tenant's `0x01` and its actor's `0x04`, exact locked point gets), its own namespace's NamespaceRoleBinding `0x43`
+    /// rows (point get and range read, never written), its actor's own Idempotency `0x0B` rows (point get,
+    /// insert-if-absent, and the finish's compare-and-set at a read revision) and outbox partition 0 (the T1 audit
+    /// row). Every other family, overwrite, delete and marker is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]); its
+    /// commit is self-marked. It writes no record and no SupersedingEnvelope row.
+    KeyRewrapAdmin = 48,
     /// (S4.7 slice 5; nv-stx5's SEAM-03 ruling of 14 November 2026, purpose 26) One forwarded NamespaceRoleBinding
     /// create or revoke under a kernel-minted [`NamespaceProfileGrant`] ([`MetadataScope::for_role_binding_admin`]):
     /// its own namespace's `0x43` rows (point get, range read, insert-if-absent, and a compare-and-set of exactly
@@ -588,6 +618,13 @@ pub const OP_DELETE_FOLDER_SECURITY: OperationCode = OperationCode(71);
 /// only the maintenance scope ([`MetadataScope::for_maintenance`]): [`MetadataScope::from_verified`] refuses it, so it
 /// never publishes, deletes or reads as a request.
 pub const OP_PARITY_SCRUB: OperationCode = OperationCode(0x7F01);
+/// (B5-18 M1, SEAM-14 owner nv-stx7's yes of 17 November 2026, condition 2, pilot allocation) `AuditSeal` (0x7F02):
+/// internal, no `S3OperationId`; the operation of the kernel's storage-minted namespace audit-seal context
+/// (`mint_audit_seal_context`). Equal to the kernel's `op::AUDIT_SEAL`; the SEAM-07 §3.9 row is owed in the daily docs
+/// PR. A context of this operation opens only [`ScopePurpose::NamespaceAuditSeal`] ([`MetadataScope::for_audit_seal`],
+/// and [`MetadataScope::for_maintenance`] maps it there), and no other purpose opens for it (the gate checks the pair
+/// both ways).
+pub const OP_AUDIT_SEAL: OperationCode = OperationCode(0x7F02);
 /// (S4.12b part (b), SEAM-14/SEAM-15 owner nv-stx7's yes of 17 November 2026, condition 1, pilot allocation; 0x7F02 is
 /// held by #2873) `ScrubOpen` (0x7F03): internal, no `S3OperationId`; the operation of the kernel's storage-minted
 /// scrub-open context (`mint_scrub_open_context`), under which the parity scrub opens one sealed stripe member to verify
@@ -596,6 +633,13 @@ pub const OP_PARITY_SCRUB: OperationCode = OperationCode(0x7F01);
 /// read-only but for a repair's switch; [`MetadataScope::from_verified`] refuses it, and the gate pairs the purpose
 /// with these two operations both ways.
 pub const OP_SCRUB_OPEN: OperationCode = OperationCode(0x7F03);
+/// (S4.3 slices (a)+(b); SEAM-14 owner nv-stx7's condition 3, pilot allocation; 0x7F01-0x7F03 are taken) `KeyRewrap`
+/// (0x7F04): internal, no `S3OperationId`; the operation of the kernel's storage-minted rewrap context
+/// (`mint_rewrap_context`), one per object version of a key-rewrap step. Equal to the kernel's `op::KEY_REWRAP`; its
+/// row in the SEAM-07 internal-operation table is owed in the daily docs PR. Unlike the scrub operations it opens the request scope
+/// ([`MetadataScope::from_verified`], `ObjectIo`): the step's SupersedingEnvelope `0x26` writes run under it, guarded as
+/// every rewrap's are (object-io `write_superseding`).
+pub const OP_KEY_REWRAP: OperationCode = OperationCode(0x7F04);
 /// The three folder-security operations a `FolderSecurityAdmin` scope may carry.
 pub const FOLDER_SECURITY_OPS: [OperationCode; 3] = [
     OP_PUT_FOLDER_SECURITY,
@@ -685,6 +729,12 @@ pub struct MetadataScope {
     /// [`MetadataScope::tenant_user_allow`], so one scope's facts never answer for the other's. `None` for every other
     /// scope (the S3 CreatePrincipal's included).
     system_allow: Option<IngressWriteFacts>,
+    /// (S3.6 slice 3; SEAM-03 owner nv-stx's rulings Q1 and Q2' of 20 November 2026) A grant-built add-credential
+    /// `PrincipalAdmin` scope's one existing principal ([`MetadataScope::for_tenant_user_s3_credential_create`]): the
+    /// only principal whose mirror it point-reads, and the one the new credential names. `None` for every other scope
+    /// (the user create's and the S3 CreatePrincipal's included), read only through
+    /// [`MetadataScope::tenant_user_credential_principal`].
+    credential_principal: Option<PrincipalId>,
     /// (SEAM-06 §3.15.5, XO ruling M1 of 20 November 2026) A `TimePolicyWrite` scope's evaluated facts: the two
     /// administrative rows CP-019's change transaction locks and the values it re-checks. `None` for every other scope.
     time_policy_write: Option<TimePolicyWriteFacts>,
@@ -740,6 +790,17 @@ pub struct TestScopeParts {
     pub bucket_admin: Option<OperationCode>,
 }
 
+/// (S3.6 slice 2-3, the M2 re-check) The System allow a tenant-user grant was minted from, as its scope carries it.
+// SEAM-14 INV-AUZ-30: the allow's own facts, set by the kernel from the decision, never a request field
+fn allow_of(grant: &TenantUserCreateGrant) -> IngressWriteFacts {
+    IngressWriteFacts {
+        principal: grant.actor(),
+        principal_state_generation: grant.actor_state_generation(),
+        binding: grant.binding(),
+        binding_revision: grant.binding_revision(),
+    }
+}
+
 impl MetadataScope {
     /// The scope of a kernel-minted request context (SEAM-02 §3.13). Every field comes from `ctx`: its namespace scope,
     /// principal, policy generation, namespace epoch (its fencing), deadline and operation.
@@ -747,12 +808,17 @@ impl MetadataScope {
     /// # Errors
     /// `MD_SCOPE_VIOLATION` for any purpose other than `ObjectIo` (`BucketAdmin` is built only by
     /// [`MetadataScope::for_bucket_admin`]; the other purposes are deferred, §3.7a), and for a scrub context
-    /// ([`OP_PARITY_SCRUB`]) or a scrub-open context ([`OP_SCRUB_OPEN`]), each of which opens only the maintenance scope.
+    /// ([`OP_PARITY_SCRUB`]) or a scrub-open context ([`OP_SCRUB_OPEN`]), each of which opens only the maintenance scope,
+    /// or an audit-seal context ([`OP_AUDIT_SEAL`]), which opens only [`ScopePurpose::NamespaceAuditSeal`].
     pub fn from_verified(ctx: &RequestContext, purpose: ScopePurpose) -> Result<Self, MdError> {
         // SEAM-03 INV-MD-02: (SEAM-14 owner nv-stx7's condition 2, 16 November 2026) the scrub context is read-only by enforcement: it never
         // opens a request scope, so no publication, delete or write guard runs under it
         // SEAM-14 INV-AUZ-13: (S4.12b part (b), nv-stx7's condition 1) a scrub-open context opens no request scope either
-        if ctx.operation() == OP_PARITY_SCRUB || ctx.operation() == OP_SCRUB_OPEN {
+        // SEAM-14 INV-AUZ-13: (B5-18 M1, nv-stx7's condition 3) an audit-seal context opens no other purpose
+        if ctx.operation() == OP_PARITY_SCRUB
+            || ctx.operation() == OP_SCRUB_OPEN
+            || ctx.operation() == OP_AUDIT_SEAL
+        {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
         // SEAM-03 INV-MD-02: scope comes from the kernel-minted context only, never from a request field
@@ -830,23 +896,84 @@ impl MetadataScope {
     /// the grant's tenant's or not Active. It also carries the allow's facts ([`MetadataScope::tenant_user_allow`]): the
     /// actor's system-home `0x04` and the deciding System `0x06` are the two administrative rows it reaches, each by
     /// its exact point get, and CP-019 writes nothing unless both still stand as decided.
+    ///
+    /// # Errors
+    /// (S3.6 slice 3; SEAM-03 owner nv-stx's ruling Q1) `MD_SCOPE_VIOLATION` for a grant minted for another op (an
+    /// add-credential grant, [`TenantUserGrantOp::AddS3Credential`]): it is consumed and no scope exists.
     // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
-    pub fn for_tenant_user_create(grant: TenantUserCreateGrant) -> Self {
-        Self::tenant_user_create(
+    pub fn for_tenant_user_create(grant: TenantUserCreateGrant) -> Result<Self, MdError> {
+        // SEAM-03 INV-MD-02: (nv-stx's Q1) the op variant is checked at consumption: never an add-credential grant
+        if grant.op() != TenantUserGrantOp::CreateUser {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        Ok(Self::tenant_user_create(
             NamespaceScope {
                 tenant: grant.tenant(),
                 namespace: grant.namespace(),
             },
-            // SEAM-14 INV-AUZ-30: the allow's own facts, set by the kernel from the decision, never a request field
-            IngressWriteFacts {
-                principal: grant.actor(),
-                principal_state_generation: grant.actor_state_generation(),
-                binding: grant.binding(),
-                binding_revision: grant.binding_revision(),
-            },
+            allow_of(&grant),
             grant.commit(),
             grant.deadline(),
-        )
+        ))
+    }
+
+    /// (S3.6 slice 3, `POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials`; SEAM-03 owner nv-stx's rulings Q1
+    /// and Q2' of 20 November 2026: no new purpose, family or key change) The `PrincipalAdmin` scope of a kernel-minted
+    /// add-credential [`TenantUserCreateGrant`] (consumed: one grant, one scope): everything
+    /// [`MetadataScope::for_tenant_user_create`] builds from its grant (tenant, namespace, operation
+    /// [`OP_CREATE_PRINCIPAL`], the actor as its one `0x0B` actor, self-marked with the CommitId, the deadline, the
+    /// allow's facts for the M2 re-check), plus the grant's existing principal
+    /// ([`MetadataScope::tenant_user_credential_principal`]). Under it [`crate::scope_gate`] admits, in the namespace
+    /// domain, exactly ONE more read than its own fence, the point get of that principal's mirror (PolicyStripe `0x05`
+    /// `scope_kind` `0x03`, stripe 0), and of the credential families only point gets and insert-if-absent puts: no
+    /// `0x08` range read, no other principal's mirror or stripe, no mirror write.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a grant minted for another op (a create-user grant): it is consumed and no scope exists.
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_tenant_user_s3_credential_create(
+        grant: TenantUserCreateGrant,
+    ) -> Result<Self, MdError> {
+        // SEAM-03 INV-MD-02: (nv-stx's Q1) the op variant is checked at consumption: never a create-user grant
+        let TenantUserGrantOp::AddS3Credential { user } = grant.op() else {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        };
+        let mut s = Self::tenant_user_create(
+            NamespaceScope {
+                tenant: grant.tenant(),
+                namespace: grant.namespace(),
+            },
+            allow_of(&grant),
+            grant.commit(),
+            grant.deadline(),
+        );
+        s.credential_principal = Some(user);
+        Ok(s)
+    }
+
+    /// (S3.6 slice 3) A test add-credential `PrincipalAdmin` scope that no kernel minted, as
+    /// [`MetadataScope::for_tenant_user_s3_credential_create`] builds one: `allow.principal` is its actor, `user` its one
+    /// credential principal. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_tenant_user_s3_credential_create(
+        scope: NamespaceScope,
+        allow: IngressWriteFacts,
+        user: PrincipalId,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Self {
+        let mut s = Self::tenant_user_create(scope, allow, commit, deadline);
+        s.credential_principal = Some(user);
+        s
+    }
+
+    /// (S3.6 slice 3) A grant-built add-credential `PrincipalAdmin` scope's existing principal: the one mirror it
+    /// reads and the one principal the new credential names. `None` for every other scope (the user create's and the
+    /// S3 CreatePrincipal's included).
+    pub fn tenant_user_credential_principal(&self) -> Option<PrincipalId> {
+        self.credential_principal
+            .filter(|_| self.purpose == ScopePurpose::PrincipalAdmin && self.system_allow.is_some())
     }
 
     /// (S3.6 slice 2) A test `PrincipalAdmin` scope that no kernel minted, as [`MetadataScope::for_tenant_user_create`]
@@ -943,6 +1070,8 @@ impl MetadataScope {
     /// them, except the deadline, which is `deadline` (the reclamation runs after a delay, past the request's own). It
     /// never widens the request's namespace, principal or generations, so it reaches only records the request could.
     /// (S4.12b M3) A scrub context's (`OP_PARITY_SCRUB`) is the restricted [`ScopePurpose::ParityScrub`] instead.
+    /// (B5-18 M1) An audit-seal context's (`OP_AUDIT_SEAL`) is the restricted [`ScopePurpose::NamespaceAuditSeal`],
+    /// with no CommitId, so it commits no write ([`MetadataScope::for_audit_seal`] is the sealer's constructor).
     pub fn for_maintenance(ctx: &RequestContext, deadline: Deadline) -> Self {
         // SEAM-03 INV-MD-02: scope comes from the kernel-minted context only; only the deadline is the maintainer's
         let mut parts = Self::parts_of(ctx);
@@ -952,12 +1081,69 @@ impl MetadataScope {
         // of `OP_PARITY_SCRUB` (every other kernel mint refuses it, L2), so no request context reaches this purpose
         // SEAM-14 INV-AUZ-13: (S4.12b part (b), nv-stx7's condition 1) a scrub-open context, minted only by
         // `mint_scrub_open_context`, opens ParityScrub too and nothing else
-        let purpose = if ctx.operation() == OP_PARITY_SCRUB || ctx.operation() == OP_SCRUB_OPEN {
-            ScopePurpose::ParityScrub
-        } else {
-            ScopePurpose::GcPlanning
+        // SEAM-14 INV-AUZ-13: (B5-18 M1, nv-stx7's condition 3) likewise an audit-seal context, minted only by
+        // `mint_audit_seal_context`, opens only its own restricted purpose here, never GcPlanning
+        let purpose = match ctx.operation() {
+            OP_PARITY_SCRUB | OP_SCRUB_OPEN => ScopePurpose::ParityScrub,
+            OP_AUDIT_SEAL => ScopePurpose::NamespaceAuditSeal,
+            _ => ScopePurpose::GcPlanning,
         };
         Self::build(parts, purpose, Some(ctx.operation()))
+    }
+
+    /// (B5-18 M1, design S1; SEAM-03 owner nv-stx5's and SEAM-14 owner nv-stx7's yes of 17 November 2026) The
+    /// [`ScopePurpose::NamespaceAuditSeal`] scope of one seal transaction: every field from the kernel-minted audit-seal
+    /// context `ctx` (its namespace, the storage instance's own service principal, policy generation and epoch), the
+    /// earlier of `deadline` and the context's, and `commit` its reconcile identity (self-marked: no PublicationMarker,
+    /// so no bucket is named). The store admits under it only the sealer's own rows ([`crate::scope_gate`]).
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` unless `ctx.operation()` is [`OP_AUDIT_SEAL`]: no other context opens this purpose.
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's audit-seal context), never from a request field
+    pub fn for_audit_seal(
+        ctx: &RequestContext,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Result<Self, MdError> {
+        // SEAM-14 INV-AUZ-13: (nv-stx7's condition 3) NamespaceAuditSeal opens only for an audit-seal context
+        if ctx.operation() != OP_AUDIT_SEAL {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        let mut parts = Self::parts_of(ctx);
+        parts.deadline = deadline.earliest(ctx.deadline());
+        let mut scope = Self::build(parts, ScopePurpose::NamespaceAuditSeal, Some(OP_AUDIT_SEAL));
+        scope.self_marked = Some(commit);
+        Ok(scope)
+    }
+
+    /// (B5-18 M1) A test scope of `purpose` carrying `operation`, self-marked with `commit`, in `tenant`'s `namespace`:
+    /// the gate's tests pair `NamespaceAuditSeal` with another operation and another purpose with [`OP_AUDIT_SEAL`],
+    /// which no product constructor builds; CP-019's tests (`test-doubles`) build the sealer's scope with it to prove
+    /// the value-ownership check of its decode site. Never a product path and never evidence of authority.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_paired(
+        purpose: ScopePurpose,
+        operation: Option<OperationCode>,
+        tenant: TenantId,
+        namespace: NamespaceId,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Self {
+        let mut s = Self::build(
+            ScopeParts {
+                tenant,
+                namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: NamespaceEpoch::FIRST,
+                deadline,
+            },
+            purpose,
+            operation,
+        );
+        s.self_marked = Some(commit);
+        s
     }
 
     /// (S6.23 MAJOR-B, H2 ruled (A); nv-stx5's yes of 18 November 2026, item 2) The `HeldKeyMarker` scope of a
@@ -1214,6 +1400,7 @@ impl MetadataScope {
             budget_grant: None,
             target_user: None,
             system_allow: None,
+            credential_principal: None,
             time_policy_write: None,
         }
     }
@@ -1335,6 +1522,7 @@ impl MetadataScope {
             budget_grant: None,
             target_user: None,
             system_allow: None,
+            credential_principal: None,
             time_policy_write: None,
         }
     }
@@ -1463,6 +1651,7 @@ impl MetadataScope {
             budget_grant: None,
             target_user: None,
             system_allow: None,
+            credential_principal: None,
             time_policy_write: None,
         }
     }
@@ -1498,6 +1687,7 @@ impl MetadataScope {
             budget_grant: None,
             target_user: None,
             system_allow: None,
+            credential_principal: None,
             time_policy_write: None,
         }
     }
@@ -1578,6 +1768,36 @@ impl MetadataScope {
         scope
     }
 
+    /// (S4.18 T2-1c-2; SEAM-03 owner nv-stx5, 17 November 2026) The `BackupTicket` scope (purpose 35) of a kernel-minted
+    /// [`BackupPolicyGrant`] (consumed: one grant, one scope): the namespace's backup grant, the same live-view checks
+    /// and deadline cap as a policy create, so no second grant type exists for the ticket. The grant's tenant,
+    /// namespace, epoch and deadline, no principal, `commit` its reconcile identity (self-marked), and `actor` the
+    /// ticket open's caller (`None` for an adopt, a snapshot read, an acceptance or an abandon, which write no `0x0B`
+    /// row). The store admits under it only what [`ScopePurpose::BackupTicket`] names ([`crate::scope_gate`]).
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_backup_ticket(
+        grant: BackupPolicyGrant,
+        commit: CommitId,
+        actor: Option<PrincipalId>,
+    ) -> Self {
+        let s = grant.scope();
+        let mut scope = Self::build(
+            ScopeParts {
+                tenant: s.tenant,
+                namespace: s.namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: grant.namespace_epoch(),
+                deadline: grant.deadline(),
+            },
+            ScopePurpose::BackupTicket,
+            None,
+        );
+        scope.self_marked = Some(commit);
+        scope.profile_actor = actor;
+        scope
+    }
+
     /// (S4.18 B4) A test `BackupPolicyAdmin` scope that no kernel minted, as [`MetadataScope::for_backup_policy`]
     /// builds one from a grant. `test-doubles` only, like [`MetadataScope::for_test`].
     // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
@@ -1591,6 +1811,36 @@ impl MetadataScope {
     ) -> Self {
         let mut s = Self::for_test_namespace_profile_as(tenant, namespace, commit, deadline, actor);
         s.purpose = ScopePurpose::BackupPolicyAdmin;
+        s
+    }
+
+    /// (S4.18 T2-1b) A test `BackupTicket` scope that no kernel minted: `tenant`/`namespace`, self-marked with `commit`,
+    /// acting as `actor` (the `POST N/backups` caller whose `0x0B` rows a ticket open writes; `None` for an acceptance,
+    /// which writes none). `test-doubles` only, like [`MetadataScope::for_test`]; the product constructor arrives with
+    /// T2-1c's storage methods, from a kernel-minted grant.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_backup_ticket(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        commit: CommitId,
+        deadline: Deadline,
+        actor: Option<PrincipalId>,
+    ) -> Self {
+        let mut s = Self::build(
+            ScopeParts {
+                tenant,
+                namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: NamespaceEpoch::FIRST,
+                deadline,
+            },
+            ScopePurpose::BackupTicket,
+            None,
+        );
+        s.self_marked = Some(commit);
+        s.profile_actor = actor;
         s
     }
 
@@ -1719,6 +1969,7 @@ impl MetadataScope {
             budget_grant: None,
             target_user: None,
             system_allow: None,
+            credential_principal: None,
             time_policy_write: None,
         }
     }
@@ -1748,6 +1999,47 @@ impl MetadataScope {
         scope.purpose = ScopePurpose::RoleBindingAdmin;
         scope.binding_subject = subject;
         Ok(scope)
+    }
+
+    /// (S4.3 slices (a)+(b); the XO's purpose 48) The `KeyRewrapAdmin` scope of a kernel-minted
+    /// [`NamespaceProfileGrant`] (consumed: one grant, one scope), built as [`MetadataScope::for_namespace_profile`]
+    /// builds its own: the grant's tenant, namespace, epoch and deadline, `commit` as its reconcile identity
+    /// (self-marked), `actor` the dispatch's principal. What the store admits under it is [`crate::scope_gate`]'s
+    /// (purpose 48).
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a grant minted for another operation (a security-profile update's or a role-binding
+    /// write's).
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_key_rewrap_admin(
+        grant: NamespaceProfileGrant,
+        commit: CommitId,
+        actor: PrincipalId,
+    ) -> Result<Self, MdError> {
+        // SEAM-03 INV-MD-02: (the SEAM-02 owner's condition) a rewrap grant admits only the rewrap step, and no other
+        // grant admits it
+        if grant.op() != NamespaceAdminOp::KeyRewrap {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        let mut scope = Self::namespace_admin(grant, commit, actor);
+        scope.purpose = ScopePurpose::KeyRewrapAdmin;
+        Ok(scope)
+    }
+
+    /// (S4.3 slices (a)+(b)) A test `KeyRewrapAdmin` scope that no kernel minted, as
+    /// [`MetadataScope::for_key_rewrap_admin`] builds one. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_key_rewrap_admin(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        commit: CommitId,
+        deadline: Deadline,
+        actor: PrincipalId,
+    ) -> Self {
+        let mut s = Self::for_test_namespace_profile_as(tenant, namespace, commit, deadline, actor);
+        s.purpose = ScopePurpose::KeyRewrapAdmin;
+        s
     }
 
     /// (q143 PR 3) The `BucketIntegrityAdmin` scope (purpose 36) of a kernel-minted [`NamespaceProfileGrant`] (consumed:
@@ -1863,6 +2155,7 @@ impl MetadataScope {
             budget_grant: None,
             target_user: None,
             system_allow: None,
+            credential_principal: None,
             time_policy_write: None,
         }
     }
@@ -2191,6 +2484,7 @@ impl MetadataScope {
             budget_grant: None,
             target_user: None,
             system_allow: None,
+            credential_principal: None,
             time_policy_write: None,
         }
     }
@@ -2376,6 +2670,7 @@ impl MetadataScope {
             budget_grant: None,
             target_user: None,
             system_allow: None,
+            credential_principal: None,
             time_policy_write: None,
         }
     }
@@ -2474,6 +2769,7 @@ impl MetadataScope {
             budget_grant: Some((vec![namespace], grant_kind)),
             target_user: None,
             system_allow: None,
+            credential_principal: None,
             time_policy_write: None,
         }
     }
@@ -2529,6 +2825,7 @@ impl MetadataScope {
             budget_grant: None,
             target_user: None,
             system_allow: None,
+            credential_principal: None,
             time_policy_write: None,
         }
     }
@@ -2597,6 +2894,7 @@ impl MetadataScope {
             budget_grant: None,
             target_user: None,
             system_allow: None,
+            credential_principal: None,
             time_policy_write: None,
         }
     }
@@ -3952,7 +4250,126 @@ impl ReadSetKey for BackupPolicyKey {
     }
 }
 
-read_set_key!(BackupCoverageKey, BackupKeyDependencyKey, BackupPolicyKey);
+/// BackupRecord kind `0x03` BackupState (SEAM-24 §3.3; S4.18 T2-1b).
+pub const BACKUP_KIND_STATE: u8 = 0x03;
+/// BackupRecord kind `0x04` Checkpoint (SEAM-24 §3.3; S4.18 T2-1b).
+pub const BACKUP_KIND_CHECKPOINT: u8 = 0x04;
+
+/// BackupState key (SEAM-24 §3.3): `(kind 0x03, id = policy_id)`, one row per policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackupStateKey {
+    pub policy: nv_stx_types::id::BackupPolicyId,
+}
+
+impl ReadSetKey for BackupStateKey {
+    const FAMILY: u8 = FAMILY_BACKUP_RECORD;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.u8(BACKUP_KIND_STATE).id(self.policy.as_bytes())?;
+        Ok(())
+    }
+}
+
+/// (S4.18 reclaim floor) A namespace's BackupState rows are read as one range, `ScopedRange::lead_byte(0x03)`: the
+/// reclaimer's floor (SEAM-24 §3.12) is over every policy of the namespace.
+impl ScanKey for BackupStateKey {
+    const FAMILY: u8 = FAMILY_BACKUP_RECORD;
+    fn decode_tail(r: &mut crate::key::KeyReader<'_>) -> Result<Self, MdError> {
+        // SEAM-03 INV-MD-07: a row of another 0xB0 kind is never parsed as a BackupState key
+        if r.byte()? != BACKUP_KIND_STATE {
+            return Err(MdCodecError::KeyMalformed("not a BackupState 0x03 key").into());
+        }
+        let policy = nv_stx_types::id::BackupPolicyId::from_bytes(r.id()?)
+            .map_err(|_| MdCodecError::KeyMalformed("policy_id is not a BackupPolicyId"))?;
+        Ok(Self { policy })
+    }
+}
+
+/// Checkpoint key (SEAM-24 §3.3): `(kind 0x04, id = checkpoint_id)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckpointKey {
+    pub checkpoint: nv_stx_types::id::CheckpointId,
+}
+
+impl ReadSetKey for CheckpointKey {
+    const FAMILY: u8 = FAMILY_BACKUP_RECORD;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.u8(BACKUP_KIND_CHECKPOINT)
+            .id(self.checkpoint.as_bytes())?;
+        Ok(())
+    }
+}
+
+read_set_key!(
+    BackupCoverageKey,
+    BackupKeyDependencyKey,
+    BackupPolicyKey,
+    BackupStateKey,
+    CheckpointKey
+);
+
+/// The 16-byte id field `b` of a body as a typed id, refused `MD_VALUE_MALFORMED` (SEAM-03 INV-MD-38's self-key reads).
+fn body_id<K: nv_stx_types::id::IdKind>(
+    b: &[u8],
+    what: &'static str,
+) -> Result<nv_stx_types::id::TypedId<K>, MdError> {
+    let id: [u8; 16] = b
+        .try_into()
+        .map_err(|_| MdCodecError::ValueMalformed(what))?;
+    Ok(nv_stx_types::id::TypedId::<K>::from_bytes(id)
+        .map_err(|_| MdCodecError::ValueMalformed(what))?)
+}
+
+macro_rules! backup_state_record {
+    ($body:ty, $key:ident, $field:ident, $kind:ty, $what:literal, $make:expr) => {
+        impl Record for $body {
+            const DOMAIN: DomainClass = DomainClass::Namespace;
+            const FAMILY: u8 = FAMILY_BACKUP_RECORD;
+            const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+            const SCHEMA_VERSION: u16 = crate::records::backup_state::BACKUP_STATE_SCHEMA_VERSION;
+            type Key = $key;
+            fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+                out.extend_from_slice(&bodies::encode_body(self)?);
+                Ok(())
+            }
+            fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+                check_schema_version(
+                    schema_version,
+                    crate::records::backup_state::BACKUP_STATE_SCHEMA_VERSION,
+                )?;
+                Ok(bodies::decode_body(body)?)
+            }
+            fn self_key(&self) -> Result<Option<$key>, MdError> {
+                // SEAM-03 INV-MD-38: the body names the id it is stored under; a row naming another is refused
+                let make: fn(nv_stx_types::id::TypedId<$kind>) -> $key = $make;
+                Ok(Some(make(body_id::<$kind>(&self.$field, $what)?)))
+            }
+            fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+                // SEAM-03 INV-MD-38: the same check for a scope-free reader (OD-MD-30)
+                match self.self_key()? {
+                    Some(k) => Ok(Some(k.encode_in(ns)?)),
+                    None => Ok(None),
+                }
+            }
+        }
+    };
+}
+
+backup_state_record!(
+    crate::records::backup_state::BackupState,
+    BackupStateKey,
+    policy_id,
+    nv_stx_types::id::BackupPolicyKind,
+    "state policy_id is not a BackupPolicyId",
+    |policy| BackupStateKey { policy }
+);
+backup_state_record!(
+    crate::records::backup_state::Checkpoint,
+    CheckpointKey,
+    checkpoint_id,
+    nv_stx_types::id::CheckpointKind,
+    "checkpoint_id is not a CheckpointId",
+    |checkpoint| CheckpointKey { checkpoint }
+);
 
 impl Record for crate::records::backup_policy::BackupPolicy {
     const DOMAIN: DomainClass = DomainClass::Namespace;
@@ -4209,6 +4626,8 @@ fn profile_admin_of(scope: &MetadataScope, tenant: &TenantId) -> bool {
         ScopePurpose::NamespaceProfileAdmin
         | ScopePurpose::RoleBindingAdmin
         | ScopePurpose::BackupPolicyAdmin
+        // (S4.3) the key-rewrap step's admit makes the same owner check
+        | ScopePurpose::KeyRewrapAdmin
         // (q143 PR 3) the bucket-integrity read and update make the same owner check
         | ScopePurpose::BucketIntegrityAdmin => {
             scope.domain == DomainClass::Namespace && scope.namespace.is_some()
@@ -5079,6 +5498,9 @@ impl Record for crate::records::local_account::LocalCredentialBody {
 /// never-accepted row becomes `accepted_seq`. CP-019's commit refuses a `0x0B` put without that coverage put, so a
 /// writer that bypasses this function cannot commit either.
 ///
+/// Both rows are written by compare-and-set: the coverage at the revision this function reads, `dep` at
+/// `dep_revision`, the revision of `k` the caller read in this transaction (`None`: absent, so insert-if-absent).
+///
 /// # Errors
 /// The transaction's read and write errors.
 pub async fn upsert_key_dependency<T: GuardedTxn>(
@@ -5086,21 +5508,25 @@ pub async fn upsert_key_dependency<T: GuardedTxn>(
     namespace: nv_stx_types::id::NamespaceId,
     k: &BackupKeyDependencyKey,
     dep: &backup::BackupKeyDependency,
+    dep_revision: Option<u64>,
     accepted_seq: core::num::NonZeroU64,
 ) -> Result<(), MdError> {
     let ck = BackupCoverageKey { namespace };
-    let stored = txn
-        .get_for_update::<backup::BackupCoverage>(&ck)
-        .await?
-        .and_then(|v| v.record.first_accepted_seq);
-    let first = stored.unwrap_or(accepted_seq.get());
-    txn.put(
+    let held = txn.get_for_update::<backup::BackupCoverage>(&ck).await?;
+    let first = held
+        .as_ref()
+        .and_then(|v| v.record.first_accepted_seq)
+        .unwrap_or(accepted_seq.get());
+    // SEAM-03 INV-MD-02: a ticket scope writes a 0xB0 row only by insert-if-absent or compare-and-set at the revision
+    // this transaction read, never a plain put (owner ruling of 17 November 2026: 0x0B under the 0x0C rules)
+    txn.put_if_revision(
         &ck,
         &backup::BackupCoverage {
             first_accepted_seq: Some(first),
         },
+        held.map(|v| v.revision),
     )?;
-    txn.put(k, dep)
+    txn.put_if_revision(k, dep, dep_revision)
 }
 
 /// The DestinationGrant family tag (§3.4.4; SEAM-14 §3.16; WP-D2-05 task 2).
@@ -5673,7 +6099,7 @@ pub const FAMILY_USAGE_COUNTER_SHARD: u8 = 0x61;
 /// The UsageReconciliation family tag (§3.4.4 `0x63`; SEAM-25 OD-BIL-11).
 pub const FAMILY_USAGE_RECONCILIATION: u8 = 0x63;
 /// The UsageDelta family tag (S4.19 metering-on follow-up; the §3.4.4 row follows in the daily docs PR): one metered
-/// growth of an unlimited bucket, keyed by its commit.
+/// change of an unlimited bucket (a growth, or (M32) a decrement), keyed by its commit.
 pub const FAMILY_USAGE_DELTA: u8 = 0x64;
 
 /// (S4.19 T3) The SEAM-21 §3.3 scope of an escrow key, inside the transaction's own namespace: the namespace itself
@@ -8881,6 +9307,9 @@ snapshot_record!(
     // S4.3 PR-B: a GET of a sealed record reads its newest superseding envelope in the record's snapshot (SEAM-15
     // §3.7; SEAM-05 INV-IO-28)
     crate::records::record_directory::SupersedingEnvelope,
+    // S4.3 slices (a)+(b): a key-rewrap step reads a selected record's RecordOwner intent row (its object and
+    // generation) in the census snapshot (the RetireCensus widening to point gets of 0x2B)
+    crate::records::record_directory::RecordOwner,
 );
 
 /// §3.7b (S4.3 PR-B) the key range of a [`ReadSnapshot::scan`] under `scope`, checked as [`snapshot_key`] checks a key:

@@ -1,13 +1,18 @@
 //! `card-ffi`: the real-card halves of SEAM-10 CT-FFI-08 and CT-FFI-09 over CP-015's production memory holder
 //! (S4.13 slice 4 follow-up, card row 34). Test tooling, not a product binary.
 //!
-//! Usage: card-ffi SHIM.so VENDOR_PINS.toml --device NAME --delegation FILE [--block-kib N] [--tasks N] [--rounds N]
-//!        [--ct ffi-10]
+//! Usage: card-ffi SHIM.so VENDOR_PINS.toml --device NAME --delegation FILE --admitted-native FILE [--block-kib N]
+//!        [--tasks N] [--rounds N] [--ct ffi-10]
 //!
 //! Every region is a [`NativeSlot`] over an nv-stx-transport [`HeapWindow`] (the registrar CP-015 ships; on a node the
 //! window is a kernel `ExposedSlot`), registered with the shim and driven through the DOCA EC engine (the DOCA backend
 //! has no DMA engine; EC is the device engine both it and the null backend serve). The delegation gate is doca-kat's
 //! own source (`kat.rs` through `#[path]`): nothing is opened on a device no recorded delegation names (exit 3).
+//!
+//! The device context is opened only through CP-015's `discovery::open_claimed` (S4.13 task 5; SEAM-26 §3.8), on the
+//! `rdma_claims` of `--admitted-native`, an `nv-stx.admitted-native.v1` document (the one the agent writes for storage,
+//! `/var/lib/nv-stx/services/storage/admitted-native.json` on a card; only its claims are read here). A device whose
+//! function no claim names is refused `not_delegated` before any native open (exit 3, NOT_AVAILABLE).
 //!
 //! Checks, one JSON line each (`{"kind":"check",...}`), then a summary line:
 //! - `allow_encode`: one encode completes `Ok` with `bytes_out` = the block, and its parity equals an independent
@@ -35,7 +40,8 @@
 //!   (`FailStopped`) on that engine and on a fresh one.
 //!
 //! Exit 0 when every check passes; 1 on any failure; 2 (NO DATA) when nothing failed but a check could not be shown
-//! (a task never completed within the poll bound, or the device finished before the fence); 3 NOT_AVAILABLE (gate);
+//! (a task never completed within the poll bound, or the device finished before the fence); 3 NOT_AVAILABLE (the
+//! delegation gate, or no claim on the device's function);
 //! 4 refused before any context: `--ct ffi-10` on a shim without `FAULT_INJECTION` or without exactly its plan, or
 //! a fault plan set for a FAULT_INJECTION shim without `--ct ffi-10` (a fault never runs undeclared).
 //! `simulated` in the summary is the runtime's own engine support report (SEAM-10 INV-FFI-28), never the device name.
@@ -49,6 +55,8 @@ use std::io::Write as _;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+use nv_stx_config::admitted_native;
+use nv_stx_cp_015_nvidia_transport::discovery::{self, OpenError};
 use nv_stx_cp_015_nvidia_transport::native_mem::NativeSlot;
 use nv_stx_nvidia::{
     Access, AdmittedArtifact, Completion, ContextConfig, Device, EC_MATRIX_CAUCHY_GF256, Engine,
@@ -57,6 +65,8 @@ use nv_stx_nvidia::{
     build_flags,
 };
 use nv_stx_transport::device::HeapWindow;
+use nv_stx_types::id::NodeId;
+use nv_stx_types::platform::ResourceOwnerRef;
 
 /// The owner tag of every region and op here (one tenant: the probe), and the tag a relabel tries.
 const OWNER: OwnerTag = OwnerTag(0x6666_6900);
@@ -761,6 +771,67 @@ fn fault_refusal(ffi10: bool, fi_build: bool, plan: Option<&str>) -> Option<Stri
     }
 }
 
+/// The node the claims are read for. card-ffi has no node identity of its own: every `rdma_claims` entry is this
+/// node's, and the claim check matches a claim's kind and selector only (`discovery::claim_for`).
+const CLAIMS_NODE: [u8; 16] = [0xcf; 16];
+
+/// The SEAM-26 claims card-ffi opens a device context on: the `rdma_claims` of an `nv-stx.admitted-native.v1`
+/// document, checked as storage checks them (`admitted_native::parse`). A document without `rdma_claims` claims
+/// nothing.
+fn rdma_claims(doc: &[u8]) -> Result<Vec<ResourceOwnerRef>, String> {
+    let node = NodeId::from_bytes(CLAIMS_NODE).map_err(|e| format!("claims node: {e:?}"))?;
+    admitted_native::parse(doc)
+        .and_then(|d| d.rdma_owner_refs(node))
+        .map_err(|e| format!("--admitted-native: {e}"))
+}
+
+/// The PCI address the claim check presents for the device: the one discovery observed. For a SIMULATED device that
+/// reports none (the null backend, which `Delegation::binds` admits on its delegation alone), the delegated
+/// function's address, so the off-card control still needs a claim on that function; a real device that reports no
+/// address keeps none and is refused.
+fn claim_bdf(observed: &str, simulated: bool, delegated_resource: &str) -> String {
+    if observed.is_empty() && simulated {
+        delegated_resource
+            .strip_prefix("fn/")
+            .unwrap_or_default()
+            .to_owned()
+    } else {
+        observed.to_owned()
+    }
+}
+
+/// The device context and the claim it was opened under, or why it was refused (NOT_AVAILABLE).
+type Opened = Result<(Arc<Device>, ResourceOwnerRef), String>;
+
+/// The run's device context, opened only through CP-015's `discovery::open_claimed` over `device`'s discovery
+/// observation (as `discovery::activate` takes it) and `claims`. `Ok(Err(reason))` when no claim names the device's
+/// function: refused before any native open.
+fn open_on_claim(
+    ctx: &NativeContext,
+    device: &str,
+    simulated: bool,
+    delegated_resource: &str,
+    claims: &[ResourceOwnerRef],
+) -> Result<Opened, Box<dyn Error>> {
+    let mut observation = ctx
+        .discover(&[device])
+        .map_err(|e| format!("discover {device}: {e:?}"))?
+        .into_iter()
+        .find(|d| d.name == device)
+        .ok_or_else(|| format!("discovery does not report {device:?}"))?;
+    observation.pci_bdf = claim_bdf(&observation.pci_bdf, simulated, delegated_resource);
+    // SEAM-26 INV-NVP-02: card-ffi opens its device context only through open_claimed, so a function no claim names is refused before the native open
+    match discovery::open_claimed(ctx, &observation, claims) {
+        Ok(opened) => Ok(Ok(opened)),
+        Err(OpenError::Refused(r)) => Ok(Err(format!(
+            "{}: no rdma_claims entry names the device's function (pci_bdf {:?})",
+            r.as_str(),
+            observation.pci_bdf
+        ))),
+        Err(OpenError::Native(e)) => Err(format!("open_device {device}: {e:?}").into()),
+    }
+}
+
 fn refused(device: &str, ffi10: bool, why: &str) -> Result<std::process::ExitCode, Box<dyn Error>> {
     tracing::warn!(device, reason = %why, "card-ffi: refused, no context or engine opened");
     let ct = if ffi10 { "CT-FFI-10" } else { "CT-FFI-08/09" };
@@ -778,7 +849,7 @@ fn not_available(device: &str, why: &str) -> Result<std::process::ExitCode, Box<
 
 fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
     let args: Vec<String> = std::env::args().collect();
-    let usage = "usage: card-ffi SHIM.so VENDOR_PINS.toml --device NAME --delegation FILE [--block-kib N] [--tasks N] [--rounds N] [--ct ffi-10]";
+    let usage = "usage: card-ffi SHIM.so VENDOR_PINS.toml --device NAME --delegation FILE --admitted-native FILE [--block-kib N] [--tasks N] [--rounds N] [--ct ffi-10]";
     if args.len() < 3 {
         return Err(usage.into());
     }
@@ -788,6 +859,9 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
     if let Err(why) = delegation.admits(device) {
         return not_available(device, &why);
     }
+    let claims = rdma_claims(&std::fs::read(
+        opt(&args, "--admitted-native").ok_or(usage)?,
+    )?)?;
     let block = 1024 * opt(&args, "--block-kib").map_or(Ok(1024usize), str::parse)?;
     let tasks: usize = opt(&args, "--tasks").map_or(Ok(8), str::parse)?;
     let rounds: usize = opt(&args, "--rounds").map_or(Ok(20), str::parse)?;
@@ -840,10 +914,11 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
         )
         .into());
     }
-    let dev = Arc::new(
-        ctx.open_device(device)
-            .map_err(|e| format!("open_device {device}: {e:?}"))?,
-    );
+    let (dev, claim) =
+        match open_on_claim(&ctx, device, seen.simulated, &delegation.resource, &claims)? {
+            Ok(opened) => opened,
+            Err(why) => return not_available(device, &why),
+        };
     let mut e = Engine::open(&dev, EngineKind::Ec, EngineConfig::default())
         .map_err(|e| format!("ec engine: {e:?}"))?;
 
@@ -882,6 +957,8 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
         "pci_bdf": seen.pci_bdf,
         "simulated": seen.simulated,
         "delegation_record": delegation.record,
+        "claim_selector": claim.resource.selector.as_str(),
+        "claim_generation": claim.generation,
         "block_bytes": block,
         "tasks": tasks,
         "rounds": rounds,
@@ -896,4 +973,98 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
     });
     writeln!(out, "{summary}")?;
     Ok(std::process::ExitCode::from(exit))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nv_stx_cp_015_nvidia_transport::discovery::Refusal;
+
+    /// An `nv-stx.admitted-native.v1` document whose `rdma_claims` name `fns` (none: the member is absent).
+    fn doc(fns: &[&str]) -> Vec<u8> {
+        let hex = |b: u8| format!("sha256:{}", format!("{b:02x}").repeat(32));
+        let mut v = serde_json::json!({
+            "schema": admitted_native::SCHEMA,
+            "selected": hex(0xa1),
+            "config_generation": 3,
+            "native_shim": {
+                "path": "/var/lib/nv-stx/releases/native-deps/nvidia-shim/r1/lib/libnvstx_nvidia_shim.so.1",
+                "sha256": hex(0xb2),
+                "signature": "unsigned_development",
+                "vendor_pins_digest": hex(0xc3)
+            }
+        });
+        if !fns.is_empty() {
+            v["rdma_claims"] = fns
+                .iter()
+                .map(|f| {
+                    serde_json::json!({"selector": format!("fn/{f}"), "kind": "network-function", "owner": 3,
+                                       "generation": 1, "delegation": [2, 1]})
+                })
+                .collect();
+        }
+        serde_json::to_vec(&v).unwrap()
+    }
+
+    /// What card-ffi presents to `open_claimed` for a device observed at `observed` (`simulated` as the runtime
+    /// reports it) under a delegation of `fn/<delegated>`, with the claims of `claims_doc`: the claim check
+    /// `open_claimed` runs before its native open (`discovery::device_claim`).
+    fn check(
+        observed: &str,
+        simulated: bool,
+        delegated: &str,
+        claims_doc: &[u8],
+    ) -> Result<String, Refusal> {
+        let claims = rdma_claims(claims_doc).unwrap();
+        let bdf = claim_bdf(observed, simulated, &format!("fn/{delegated}"));
+        discovery::device_claim(&bdf, &claims).map(|c| c.resource.selector.as_str().to_owned())
+    }
+
+    /// DENY (S4.13 task 5, SEAM-26 INV-NVP-02 §3.8): card-ffi's inputs to `open_claimed` refuse `not_delegated` when
+    /// no claim names the device's function: a document without `rdma_claims`, a claim on another function, a real
+    /// device that reports no address (never given the delegation's address, even when a claim names it), and a
+    /// SIMULATED device whose delegated function no claim names. A malformed claims document is refused, never read
+    /// as no claim.
+    #[test]
+    fn s413_card_ffi_deny_open_without_a_claim_on_the_device_function() {
+        let cases = [
+            ("0000:03:00.0", false, "0000:03:00.0", doc(&[])),
+            (
+                "0000:03:00.0",
+                false,
+                "0000:03:00.0",
+                doc(&["0000:03:00.1"]),
+            ),
+            ("", false, "0000:03:00.0", doc(&["0000:03:00.0"])),
+            ("", true, "0000:00:00.0", doc(&["0000:00:00.1"])),
+            ("0000:03:00.1", true, "0000:03:00.0", doc(&["0000:03:00.0"])),
+        ];
+        for (observed, simulated, delegated, d) in cases {
+            assert_eq!(
+                check(observed, simulated, delegated, &d),
+                Err(Refusal::NotDelegated),
+                "{observed:?} simulated={simulated} delegated={delegated:?}"
+            );
+        }
+        let mut bad: serde_json::Value = serde_json::from_slice(&doc(&["0000:03:00.0"])).unwrap();
+        bad["rdma_claims"][0]["selector"] = serde_json::json!("sf/0000:03:00.0/1");
+        assert!(rdma_claims(&serde_json::to_vec(&bad).unwrap()).is_err());
+        assert!(rdma_claims(b"{}").is_err());
+    }
+
+    /// ALLOW (S4.13 task 5): the device whose observed function a claim names passes with that claim, and the
+    /// SIMULATED null device (no address) passes on a claim naming its delegated function.
+    #[test]
+    fn s413_card_ffi_allow_open_on_a_claim_on_the_device_function() {
+        let d = doc(&["0000:03:00.1", "0000:03:00.0"]);
+        assert_eq!(
+            check("0000:03:00.0", false, "0000:03:00.0", &d),
+            Ok("fn/0000:03:00.0".to_owned())
+        );
+        assert_eq!(
+            check("", true, "0000:00:00.0", &doc(&["0000:00:00.0"])),
+            Ok("fn/0000:00:00.0".to_owned())
+        );
+        assert_eq!(rdma_claims(&d).unwrap().len(), 2);
+    }
 }
