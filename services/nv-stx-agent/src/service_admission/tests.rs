@@ -1012,3 +1012,187 @@ fn l2a_m4_svcadmit_refuses_every_request_outside_development() {
     );
     assert_eq!(server.join().unwrap(), vec![my_uid(); 4]);
 }
+
+// ---- S4.18 F1 R10a: the probe branch of a probe-only unit (SEAM-13 OK nv-stx7, 21 November 2026, conditions 1-5) ----
+
+/// The storage unit (the production [`ADMISSION_UNITS`] row).
+const STORAGE: SupervisedUnit = ADMISSION_UNITS[0];
+/// The lb unit (the production [`ADMISSION_UNITS`] row: the lb's own account and unit).
+const LB_ADMISSION: SupervisedUnit = ADMISSION_UNITS[1];
+
+/// One probe on its own connection: a canonical `NonceRequest`, the one reply, then the agent has closed.
+fn probe(path: &Path) -> Reply {
+    let mut c = StdUnixStream::connect(path).unwrap();
+    c.write_all(&encode_frame(Kind::NonceRequest, &NonceRequest {}).unwrap())
+        .unwrap();
+    let r = read_reply(&mut c);
+    assert_closed(&mut c);
+    r
+}
+
+/// DENY on the real socket, the storage unit and (the XO's addendum) the lb's own unit: a first frame that is an
+/// `IssueRequest` (a valid key and proof over a nonce the client made up) is refused `RoleNotIssuable` (on the wire
+/// `ID_ROLE_MISMATCH`, as the accept refused these peers before), never a leaf, and the connection closes; `issue`
+/// itself refuses either unit too. PRESERVE: the KMS unit on the same card is issued.
+#[test]
+fn s418_f1_agent_deny_a_storage_or_lb_issue_request_is_role_not_issuable_and_no_leaf() {
+    let (d, c) = card("r10a-issue", true);
+    let td = c.dev.dev_root().unwrap().trust_domain().to_owned();
+    for (n, unit) in [STORAGE, LB_ADMISSION].into_iter().enumerate() {
+        let i = issuer(&c, vec![(my_uid(), unit)]);
+        assert_eq!(i.unit_for(my_uid()), Err(Refusal::RoleNotIssuable));
+        assert_eq!(i.probe_unit(my_uid()), Some(unit));
+        let sub = tmp(&format!("svcadmit-r10a-issue-{n}"));
+        let (path, server) = serve_n(&sub, &i, 1);
+        let svc = Svc::new();
+        let mut s = StdUnixStream::connect(&path).unwrap();
+        s.write_all(
+            &encode_frame(
+                Kind::IssueRequest,
+                &svc.ask(&td, &node(), unit.role, &[0x11; NONCE_LEN], 0),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(read_reply(&mut s), refused("ID_ROLE_MISMATCH"), "{unit:?}");
+        assert_closed(&mut s);
+        server.join().unwrap();
+        let (root, nonce) = i.nonce().unwrap();
+        assert_eq!(
+            i.issue(
+                unit,
+                &root,
+                &nonce,
+                &svc.ask(&td, &node(), unit.role, &nonce, 0)
+            ),
+            Err(Refusal::RoleNotIssuable),
+            "{unit:?}"
+        );
+        let kms = issuer(&c, vec![(my_uid(), KMS)]);
+        let chain = kms
+            .issue(KMS, &root, &nonce, &svc.kms(&td, &nonce))
+            .unwrap();
+        assert_kms_leaf(&c, &chain, &svc.point());
+    }
+    drop(d);
+}
+
+/// DENY on the real socket (condition 4): outside `Development` a storage `NonceRequest` is read and refused
+/// `ID_DEVELOPMENT_MODE_FORBIDDEN`, with no nonce, and the connection closes. PRESERVE: after the enable, the same peer
+/// gets a nonce.
+#[test]
+fn s418_f1_agent_deny_outside_development_a_storage_nonce_request_is_refused() {
+    let (d, c) = card("r10a-not-dev", false);
+    let i = issuer(&c, vec![(my_uid(), STORAGE)]);
+    let (path, server) = serve_n(&d, &i, 2);
+    assert_eq!(probe(&path), refused("ID_DEVELOPMENT_MODE_FORBIDDEN"));
+    c.dev.enable(ROOT, &request(Some("area"))).unwrap();
+    assert!(matches!(probe(&path), Reply::Nonce(_)));
+    server.join().unwrap();
+}
+
+/// DENY (conditions 2 and 3): a nonce a storage probe drew is in no table, so the KMS unit presenting it with a valid
+/// proof over it is refused `NonceUnknown` by the issuer, and over the socket (where the agent issues only on the
+/// nonce it drew for the connection) such a proof is `ID_KEY_POSSESSION_FAILED`. PRESERVE (no eviction, no starvation):
+/// the KMS unit's outstanding nonce, drawn before more storage probes than the root keeps outstanding nonces
+/// (`MAX_OUTSTANDING_NONCES` + 1, so a probe nonce drawn from the root would have evicted it), is still issued on
+/// afterwards, and a KMS exchange after them is issued too.
+#[test]
+fn s418_f1_agent_deny_a_storage_probe_nonce_never_redeems_in_a_kms_issue() {
+    use nv_stx_identity::cert::dev_root::MAX_OUTSTANDING_NONCES;
+    let (d, c) = card("r10a-redeem", true);
+    let td = c.dev.dev_root().unwrap().trust_domain().to_owned();
+    let kms = issuer(&c, vec![(my_uid(), KMS)]);
+    let (root, kept) = kms.nonce().unwrap();
+    let storage = issuer(&c, vec![(my_uid(), STORAGE)]);
+    let sub = tmp("svcadmit-r10a-redeem-storage");
+    let probes = MAX_OUTSTANDING_NONCES + 1;
+    let (path, server) = serve_n(&sub, &storage, probes);
+    let Reply::Nonce(g) = probe(&path) else {
+        panic!("the storage probe gets a nonce");
+    };
+    for _ in 1..probes {
+        assert!(matches!(probe(&path), Reply::Nonce(_)));
+    }
+    server.join().unwrap();
+    // PRESERVE: the KMS nonce drawn before the probes is still outstanding
+    let svc = Svc::new();
+    let chain = kms.issue(KMS, &root, &kept, &svc.kms(&td, &kept)).unwrap();
+    assert_kms_leaf(&c, &chain, &svc.point());
+    // DENY: the probe's nonce, presented by the KMS unit with a valid proof over it
+    let other = Svc::new();
+    assert_eq!(
+        kms.issue(KMS, &root, &g.nonce, &other.kms(&td, &g.nonce)),
+        Err(Refusal::NonceUnknown)
+    );
+    // over the socket: a KMS proof over the probe's nonce never verifies on the KMS's own connection
+    let (kpath, kserver) = serve_n(&d, &kms, 2);
+    let probe_nonce = g.nonce;
+    assert_eq!(
+        exchange(&kpath, |_| other.kms(&td, &probe_nonce)),
+        refused("ID_KEY_POSSESSION_FAILED")
+    );
+    // PRESERVE: a fresh KMS exchange after the probes
+    let fresh = Svc::new();
+    let Reply::Issued(chain, _) = exchange(&kpath, |n| fresh.kms(&td, n)) else {
+        panic!("the KMS exchange after the probes is issued");
+    };
+    assert_kms_leaf(&c, &chain, &fresh.point());
+    kserver.join().unwrap();
+}
+
+/// DENY (condition 1): a uid that maps to no unit is still refused at accept with `ID_ROLE_MISMATCH` before the client
+/// writes anything, and a request sent afterwards is never answered; root and the overflow uid are never a probe-only
+/// unit even when a map names them; over a real passwd file the probe unit is the storage or lb account's only (never
+/// the KMS, the agent, root or an unknown uid). PRESERVE: the lb account's uid is the lb unit.
+#[test]
+fn s418_f1_agent_deny_an_unsupervised_uid_is_refused_before_any_read() {
+    let (d, c) = card("r10a-unsupervised", true);
+    let (path, server) = serve_n(
+        &d,
+        &issuer(&c, vec![(my_uid().wrapping_add(1), STORAGE)]),
+        1,
+    );
+    let mut s = StdUnixStream::connect(&path).unwrap();
+    assert_eq!(read_reply(&mut s), refused("ID_ROLE_MISMATCH"));
+    let _ = s.write_all(&encode_frame(Kind::NonceRequest, &NonceRequest {}).unwrap());
+    assert_closed(&mut s);
+    assert_eq!(server.join().unwrap(), vec![my_uid()]);
+    let overflow = nv_stx_net::proc_ids::current().unwrap().overflow;
+    let i = issuer(&c, vec![(0, STORAGE), (overflow, STORAGE)]);
+    assert_eq!(i.probe_unit(0), None);
+    assert_eq!(i.probe_unit(overflow), None);
+    // a fixed map naming a unit outside the probe table (the agent's own role) is no probe unit
+    assert_eq!(
+        issuer(&c, vec![(my_uid(), AGENT)]).probe_unit(my_uid()),
+        None
+    );
+    let file = d.0.join("passwd-r10a");
+    std::fs::write(&file, PASSWD_TEXT).unwrap();
+    let real = LocalIssuer::new(Arc::clone(&c.dev), node(), UnitSource::Passwd(file)).unwrap();
+    assert_eq!(real.unit_for(992), Err(Refusal::Unsupervised));
+    assert_eq!(real.probe_unit(992), Some(LB_ADMISSION));
+    for uid in [0, 990, 991, 993, 1000, 4242] {
+        assert_eq!(real.probe_unit(uid), None, "uid {uid}");
+    }
+}
+
+/// ALLOW on the real socket, the storage unit and (the XO's addendum) the lb's own unit: in `Development` a canonical
+/// `NonceRequest` gets a `Nonce` whose trust domain is the card's root's and whose node is this node, then the agent
+/// closes (one frame read, one answered).
+#[test]
+fn s418_f1_agent_allow_a_storage_and_an_lb_nonce_request_in_development_get_a_nonce() {
+    let (d, c) = card("r10a-allow", true);
+    let td = c.dev.dev_root().unwrap().trust_domain().to_owned();
+    for (n, unit) in [STORAGE, LB_ADMISSION].into_iter().enumerate() {
+        let sub = tmp(&format!("svcadmit-r10a-allow-{n}"));
+        let (path, server) = serve_n(&sub, &issuer(&c, vec![(my_uid(), unit)]), 1);
+        let Reply::Nonce(g) = probe(&path) else {
+            panic!("{unit:?}: no nonce");
+        };
+        assert_eq!(g.trust_domain, td, "{unit:?}");
+        assert_eq!(g.node, node(), "{unit:?}");
+        server.join().unwrap();
+    }
+    drop(d);
+}

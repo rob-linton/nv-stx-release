@@ -14,7 +14,14 @@
 //!   the account of exactly one unit of [`SUPERVISED_UNITS`] (SEAM-19 §3.2/§3.4: `nv-stx-kms.service` runs as
 //!   `nvstx-kms`), and the unit's role one of [`ISSUABLE_ROLES`]. uid 0, the kernel's overflow uid (an unmapped peer)
 //!   and every other uid are refused on the accepting thread with one [`Kind::Refusal`] frame, before any byte of the
-//!   peer is read. The leaf's role is always the unit's: a request may name a role only to confirm it.
+//!   peer is read. The leaf's role is always the unit's: a request may name a role only to confirm it. **Probe branch**
+//!   (S4.18 F1 R10a; SEAM-13 OK nv-stx7, 21 November 2026, conditions 1-5): a peer that is no issuable unit, that the
+//!   service-admission branch does not take (no admission source), and whose uid maps the same way to an
+//!   [`ADMISSION_UNITS`] unit (storage, lb) is served on its own thread under the same slots cap and deadline: exactly
+//!   one frame is read; a canonical [`Kind::NonceRequest`] is answered [`Kind::Nonce`] in `Development` with the root
+//!   `Ready` (else the root's refusal, `ID_DEVELOPMENT_MODE_FORBIDDEN` outside `Development`), any other frame is
+//!   refused as the accept refused it before (`RoleNotIssuable`), and the connection closes. Its nonce is fresh CSPRNG
+//!   bytes, never the root's outstanding nonce and never stored, so nothing can redeem it; no leaf is ever issued.
 //! * **Exchange** (one connection, two requests, then closed; the frame and message codec is
 //!   `nv_stx_identity::svcadmit`, shared with the services). Every frame is an 8-byte header (`"NVSA"`, version 1,
 //!   [`Kind`], body length u16 big-endian) and one canonical protobuf body (it must re-encode to the same bytes); a
@@ -496,6 +503,82 @@ impl LocalIssuer {
         let _ = s.shutdown(std::net::Shutdown::Both);
     }
 
+    /// S4.18 F1 R10a (SEAM-13 OK nv-stx7, 21 November 2026, conditions 1-5): the unit of a probe-only peer `uid`, from
+    /// its sealed credential: an [`ADMISSION_UNITS`] unit (storage, lb) the peer map gives, whose role is not in
+    /// [`ISSUABLE_ROLES`]; `None` for root, the overflow uid and every other uid (module doc, "Peer → unit → role").
+    pub(crate) fn probe_unit(&self, uid: u32) -> Option<SupervisedUnit> {
+        if uid == 0 || uid == self.overflow_uid {
+            return None;
+        }
+        // SEAM-13 INV-ID-03: the role is the unit's, never a message field; a probe-only unit is never issuable
+        self.units
+            .unit_in(uid, &ADMISSION_UNITS)
+            .filter(|u| ADMISSION_UNITS.contains(u) && !ISSUABLE_ROLES.contains(&u.role))
+    }
+
+    /// S4.18 F1 R10a: the probe exchange of a probe-only peer, the reply that ends it, or `None` to close silently.
+    /// Exactly one frame is read, and it must be a canonical [`Kind::NonceRequest`]: any other first frame
+    /// ([`Kind::IssueRequest`] included) is refused [`Refusal::RoleNotIssuable`], as the accept refused it before, and
+    /// nothing is ever issued. In `Development` with the root `Ready` the answer is a [`Kind::Nonce`] (a fresh probe
+    /// nonce, the root's trust domain and this node); otherwise the root's refusal (`ID_DEVELOPMENT_MODE_FORBIDDEN`
+    /// outside `Development`). Either way the connection then closes and no state changes.
+    fn probe_exchange(
+        &self,
+        s: &mut UnixStream,
+        unit: SupervisedUnit,
+        deadline: Instant,
+    ) -> Option<Vec<u8>> {
+        let refuse = |r: Refusal| {
+            tracing::warn!(
+                f.unit = unit.unit,
+                f.role = unit.role.code(),
+                f.reason = %r,
+                code = r.code(),
+                "agent.svcadmit.local: development probe refused; nothing is issued"
+            );
+            r.frame()
+        };
+        match read_frame(s, deadline, &[Kind::NonceRequest], MAX_REQUEST_BODY) {
+            Ok((_, body)) if decode_canonical::<NonceRequest>(&body).is_some() => {}
+            Ok(_) | Err(ReadError::Malformed) => return refuse(Refusal::RoleNotIssuable),
+            Err(ReadError::Closed) => return None,
+        }
+        // SEAM-13 INV-ID-17: a development answer only in Development, with the root Ready
+        let root = match self.dev.dev_root() {
+            Ok(r) => r,
+            Err(r) => return refuse(Refusal::of_root(r)),
+        };
+        // SEAM-13 INV-ID-06: the probe nonce is NOT drawn from DevRoot::nonce(): 32 fresh CSPRNG bytes, never stored, so
+        // it is in no outstanding-nonce table and no IssueRequest (the prober's own or the KMS unit's) can redeem it, and
+        // a storage or lb probe loop can neither evict nor starve the KMS unit's outstanding nonce
+        let mut nonce = [0u8; NONCE_LEN];
+        if aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut nonce)
+            .is_err()
+        {
+            return refuse(Refusal::Internal);
+        }
+        tracing::debug!(
+            f.unit = unit.unit,
+            f.role = unit.role.code(),
+            "agent.svcadmit.local: development probe answered (a nonce no request can redeem)"
+        );
+        encode_frame(
+            Kind::Nonce,
+            &NonceReply::new(&nonce, root.trust_domain(), &self.node),
+        )
+    }
+
+    /// S4.18 F1 R10a: one accepted connection of a probe-only peer (under the same deadline as every exchange).
+    pub(crate) fn probe_connection(&self, mut s: UnixStream, unit: SupervisedUnit) {
+        let deadline = Instant::now()
+            .checked_add(EXCHANGE_DEADLINE)
+            .unwrap_or_else(Instant::now);
+        if let Some(reply) = self.probe_exchange(&mut s, unit, deadline) {
+            let _ = write_reply(&mut s, &reply);
+        }
+        let _ = s.shutdown(std::net::Shutdown::Both);
+    }
+
     /// The supervised unit of the peer `uid` (module doc, "Peer → unit → role").
     ///
     /// # Errors
@@ -739,6 +822,27 @@ pub(crate) fn dispatch(
             .name("nvstx-svcadmit-conn".to_owned())
             .spawn(move || {
                 issuer.admission_connection(stream, unit);
+                drop(slot);
+            })
+            .map_err(|e| {
+                tracing::warn!(error = %e, "agent.svcadmit.local: the connection thread did not start");
+            })
+            .ok();
+    }
+    // S4.18 F1 R10a (SEAM-13 OK nv-stx7, 21 November 2026): a probe-only unit (storage, lb) with no admission source
+    // reads one frame on its own thread under the slots cap; only a NonceRequest is answered, never a leaf
+    if issuer.unit_for(uid).is_err()
+        && let Some(unit) = issuer.probe_unit(uid)
+    {
+        let Some(slot) = Slot::take(slots) else {
+            refuse_now(stream, Refusal::Busy);
+            return None;
+        };
+        let issuer = Arc::clone(issuer);
+        return std::thread::Builder::new()
+            .name("nvstx-svcadmit-probe".to_owned())
+            .spawn(move || {
+                issuer.probe_connection(stream, unit);
                 drop(slot);
             })
             .map_err(|e| {
