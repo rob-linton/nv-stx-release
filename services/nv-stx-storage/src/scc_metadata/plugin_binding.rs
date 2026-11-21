@@ -48,6 +48,8 @@
 //!   the generation as the ETag and the T1 row's `AuditRef`; a replay whose revision was since superseded omits
 //!   `values`.
 
+use std::sync::Arc;
+
 use nv_stx_cp_019_tikv_metadata::plugin_binding::ChangeAudit;
 use nv_stx_errors::{ErrorCode, err};
 use nv_stx_metadata::records::plugin_binding::{
@@ -1507,8 +1509,32 @@ impl ConfigEvent {
     }
 }
 
+/// The pinned release's descriptor for a configuration change of `row`: the staged one when it is the schema the
+/// binding pins (a bed `[dev_gate]` start), else (S2.9 G1) the installed tree of the release the binding pins, as a
+/// binding create resolves it (`installed_release`). `None` when this node holds neither (`binding_patch` then refuses
+/// any change of a configured binding `EXT_PROVIDER_MISSING`; a configless one needs no descriptor).
+pub(super) fn pinned_descriptor(
+    staged: Option<&Arc<super::descriptor::StagedDescriptor>>,
+    releases: Option<&dyn crate::releases::ReleaseStore>,
+    row: &PluginBinding,
+) -> Option<Arc<super::descriptor::StagedDescriptor>> {
+    if let Some(d) = staged.filter(|d| d.schema_digest().as_slice() == row.schema_digest) {
+        return Some(Arc::clone(d));
+    }
+    if nv_stx_metadata::records::binding_settings::is_configless(&row.schema_digest) {
+        return None;
+    }
+    let release = <[u8; 32]>::try_from(row.release_digest.as_slice()).ok()?;
+    super::installed_release(releases, &release)
+        .map_err(|code| {
+            tracing::info!(%code, "binding config update: the pinned release is not installed here");
+        })
+        .ok()
+}
+
 /// The apply step `update_binding_config` runs on the stored row: the request's `schema_digest` against the binding's
-/// pin, then [`super::descriptor::binding_patch`].
+/// pin, then [`super::descriptor::binding_patch`] under `descriptor` with the binding's declared callback run at `site`
+/// (whose release is the binding's own).
 ///
 /// # Errors
 /// `MGT_FIELD_INVALID` for another `schema_digest` (SEAM-17 §3.16.6 step 2), else `binding_patch`'s refusal.
@@ -1517,6 +1543,7 @@ pub(super) fn apply_patch(
     schema_digest: &[u8; 32],
     changes: &[nv_stx_mgmt_api::pcfg::settings::Change],
     row: &PluginBinding,
+    site: &super::descriptor::CallbackSite<'_>,
 ) -> Result<nv_stx_cp_019_tikv_metadata::plugin_binding::NextSettings, ErrorCode> {
     if row.schema_digest.as_slice() != schema_digest {
         tracing::info!(
@@ -1530,6 +1557,7 @@ pub(super) fn apply_patch(
         &row.schema_digest,
         row.settings.as_deref(),
         changes,
+        site,
     )?;
     Ok(nv_stx_cp_019_tikv_metadata::plugin_binding::NextSettings {
         settings,
@@ -1666,10 +1694,29 @@ impl super::ProductHandler {
                 event.draft(a)
             },
         };
-        let descriptor = self.staged_descriptor.clone();
-        let (schema_digest, changes) = (input.schema_digest, input.changes);
+        // S2.9 G1/G2: the pinned release's descriptor (staged, else installed on this node) and its declared validate
+        // callback on the binding resolver, under the broker's scope and the live policy generation (§3.16.7)
+        let (staged, releases, runner) = (
+            self.staged_descriptor.clone(),
+            self.releases.clone(),
+            self.callback.clone(),
+        );
+        let (schema_digest, changes, scope, bucket) = (
+            input.schema_digest,
+            input.changes,
+            input.scope,
+            input.bucket,
+        );
         let apply = move |row: &PluginBinding| {
-            apply_patch(descriptor.as_deref(), &schema_digest, &changes, row)
+            let descriptor = pinned_descriptor(staged.as_ref(), releases.as_deref(), row);
+            let site = super::descriptor::CallbackSite {
+                runner: runner.as_deref(),
+                release: <[u8; 32]>::try_from(row.release_digest.as_slice()).unwrap_or([0; 32]),
+                scope,
+                bucket: *bucket.as_bytes(),
+                policy_generation,
+            };
+            apply_patch(descriptor.as_deref(), &schema_digest, &changes, row, &site)
                 .map_err(|code| nv_stx_errors::NvStxError::builder(code).build())
         };
         let req = nv_stx_cp_019_tikv_metadata::plugin_binding::ConfigChange {

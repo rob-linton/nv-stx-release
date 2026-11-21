@@ -28,6 +28,7 @@ fn node(b: u8) -> NodeView {
         lifecycle: NodeLifecycle::Member,
         instance_ready: true,
         placement_epoch: NodePlacementEpoch::new(3).unwrap(),
+        server: None,
     }
 }
 
@@ -257,8 +258,25 @@ fn refuses_two_eligible_nodes_and_none() {
     }
 }
 
-// Another policy cannot be built: `ProtectionPolicyId` has the `local-dev` variant only, and `parse` refuses every other
-// text (nv-stx-topology's placement_subset test), so `UnsupportedPolicy` guards a future variant.
+// S4.32 S1: `replica3-server1` and `ec4p2-server2` now parse; this local-dev planner refuses them, never placing their
+// slots on its one node
+#[test]
+fn refuses_the_server_policies() {
+    let s = one_node();
+    for id in [
+        ProtectionPolicyId::Replica3Server1,
+        ProtectionPolicyId::Ec4p2Server2,
+    ] {
+        let mut req = request(3, GIB);
+        req.policy = ProtectionPolicyRef { id, revision: 1 };
+        assert_eq!(
+            propose(&req, &s, &grants()),
+            Err(PlacementError::UnsupportedPolicy),
+            "{id:?}"
+        );
+    }
+}
+
 #[test]
 fn refuses_empty_or_overflowing_requests_and_relocation() {
     let s = one_node();
