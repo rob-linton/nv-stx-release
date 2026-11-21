@@ -1,10 +1,11 @@
 // DOCA EC task plan (WP-M0-09 task 2b-ii, plan E1). Pure: no DOCA include, so it builds and is unit-tested on every
 // host (tests/doca_ec_plan_tests.cpp). backend_doca.cpp turns a validated EC task into the inputs DOCA's EC API takes.
 //
-// Vendor facts still to qualify on the card (plan §1, 2b-card): the byte order of the raw matrix that
-// doca_ec_matrix_create_from_raw expects ("a coding matrix with size data_block_count * rdnc_block_count",
-// doca_erasure_coding.h:1130) and the GF(2^8) polynomial DOCA uses. Both layouts are built here so the card run can
-// pick the one whose output equals codec::ec_encode without a code change. Nothing here claims DOCA's behaviour.
+// Vendor facts (plan §1, 2b-card): the byte order of the raw matrix that doca_ec_matrix_create_from_raw expects ("a
+// coding matrix with size data_block_count * rdnc_block_count", doca_erasure_coding.h:1130) was observed on the card
+// as ColumnMajorByData (card row 50s09-r2, 21 November 2026, DOCA 3.5.0098; backend_doca.cpp kMatrixLayout); the
+// GF(2^8) polynomial DOCA uses is still to qualify beyond those cases. Both layouts are built here so a card run can
+// pick the one whose output equals codec::ec_encode without a code change. Nothing else here claims DOCA's behaviour.
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -15,8 +16,8 @@ namespace nvstx {
 namespace doca_ec {
 
 enum class MatrixLayout : uint8_t {
-  RowMajorByRedundancy,  // out[r * k + c] = P[r][c]: one row per parity block (the assumed default)
-  ColumnMajorByData,     // out[c * m + r] = P[r][c]: the transpose
+  RowMajorByRedundancy,  // out[r * k + c] = P[r][c]: one row per parity block (the assumption before card row 50s09-r2)
+  ColumnMajorByData,     // out[c * m + r] = P[r][c]: the transpose (what DOCA 3.5.0098 reads, card row 50s09-r2)
 };
 
 // The cauchy-gf256-0x11d parity matrix (codec::ec_parity_coef) as raw bytes in `layout`. Writes k*m bytes and returns
