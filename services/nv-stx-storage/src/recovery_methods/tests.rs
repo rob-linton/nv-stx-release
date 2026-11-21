@@ -1387,22 +1387,41 @@ fn every_refusal_answers_a_registered_code() {
             "{code:?}"
         );
     }
+    // (S4.18 T6-1b) BAK_SNAPSHOT_FENCED answers itself, registered under the kernel's own name for it, as SEAM-24 §6.1
+    // row 5 has it: domain 0x18 ordinal 5, kind fenced, retry refresh
+    let e = nv_stx_errors::registry::lookup_name(BakCode::SnapshotFenced.name()).unwrap();
+    assert_eq!(
+        refusal_code(BakRefusal {
+            check: nv_stx_backup::proposal::Check::A4,
+            code: BakCode::SnapshotFenced,
+        }),
+        e.code()
+    );
+    assert_eq!(e.code(), nv_stx_errors::bak::BAK_SNAPSHOT_FENCED);
+    assert_eq!(
+        (e.code().domain(), e.code().ordinal()),
+        (0x18, 5),
+        "§6.1 ordinal 5"
+    );
+    assert_eq!(e.kind(), nv_stx_errors::ErrorKind::Fenced);
+    assert_eq!(e.retry(), nv_stx_errors::RetryClass::Refresh);
+    assert_eq!(e.retry_allowed(), [nv_stx_errors::RetryClass::Refresh]);
 }
 
 // ---- S4.18 T6-1: the fault knobs -----------------------------------------------------------------------------------
 
 /// CT-BAK-06 (SEAM-24 INV-BAK-02, INV-BAK-05): the double's fault knobs reach the kernel's real acceptance as CP-019's
 /// reads would. DENY: a paused policy (`ERR_FEATURE_DISABLED`), a builder fence bumped past the ticket's
-/// (`ERR_REVISION_CONFLICT`) and a fenced snapshot lease (`BAK_SNAPSHOT_FENCED`, answered `ERR_SNAPSHOT_EXPIRED`; its
-/// snapshot read too) accept nothing; a closed ticket opens nothing. ALLOW: the same proposal with every knob back is
-/// accepted.
+/// (`ERR_REVISION_CONFLICT`) and a fenced snapshot lease (`BAK_SNAPSHOT_FENCED`, registered in S4.18 T6-1b; its
+/// snapshot read too, and the kernel abandons that attempt itself, D-3a) accept nothing; a closed ticket opens nothing.
+/// ALLOW: the same proposal with every knob back is accepted.
 #[test]
 fn ct_bak_06_the_fakes_knobs_refuse_a_paused_policy_a_bumped_fence_and_a_fenced_lease() {
     assert_eq!(BakCode::SnapshotFenced.name(), "BAK_SNAPSHOT_FENCED");
     for (knob, code) in [
         ("paused", err::ERR_FEATURE_DISABLED),
         ("fence", err::ERR_REVISION_CONFLICT),
-        ("lease", err::ERR_SNAPSHOT_EXPIRED),
+        ("lease", nv_stx_errors::bak::BAK_SNAPSHOT_FENCED),
     ] {
         let (_, _, sealer, _) = leaf();
         let m = methods(Fake::with_ticket(ns(2)), Some(sealer));
@@ -1415,7 +1434,15 @@ fn ct_bak_06_the_fakes_knobs_refuse_a_paused_policy_a_bumped_fence_and_a_fenced_
         assert_eq!(propose(&m, &p), Err(code), "{knob}");
         assert_eq!(m.writer.accepted(), None, "{knob}");
         assert!(!m.writer.writes().iter().any(|w| w == "accept"), "{knob}");
+        // (T6-1b D-3a) the kernel abandons only the attempt of a fenced lease, with its code
+        let abandoned: Vec<String> = m
+            .writer
+            .writes()
+            .into_iter()
+            .filter(|w| w.starts_with("abandon"))
+            .collect();
         if knob == "lease" {
+            assert_eq!(abandoned, ["abandon BAK_SNAPSHOT_FENCED"], "{knob}");
             // the fenced proposal ends the attempt; and a fenced lease's snapshot read too (never a newer snapshot)
             assert!(m.attempts.get(&attempt()).is_none());
             let m = methods(Fake::with_ticket(ns(2)), None);
@@ -1423,9 +1450,12 @@ fn ct_bak_06_the_fakes_knobs_refuse_a_paused_policy_a_bumped_fence_and_a_fenced_
             m.writer.fence_lease(ticket(ns(2)).snapshot_lease);
             assert_eq!(
                 m.handle(READ_SNAPSHOT, &read_body(ATTEMPT, Vec::new(), 0)),
-                Err(err::ERR_SNAPSHOT_EXPIRED)
+                Err(nv_stx_errors::bak::BAK_SNAPSHOT_FENCED)
             );
             assert!(m.attempts.get(&attempt()).is_none());
+            assert_eq!(m.writer.writes(), ["abandon BAK_SNAPSHOT_FENCED"]);
+        } else {
+            assert!(abandoned.is_empty(), "{knob}: {abandoned:?}");
         }
     }
     // a closed ticket: nothing to open
