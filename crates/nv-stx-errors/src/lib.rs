@@ -33,7 +33,7 @@ pub use effect::{Effect, ErrorDelivery, ResponsePhase};
 pub use error::{Builder, GuardId, NvStxError, RetryAfter, StaticError};
 pub use generated::kinds::{ErrorFamily, ErrorKind};
 pub use generated::{
-    adm, auz, bak, bil, con, dep, dm, err, ext, id, io, lk, md, mgt, net, pf, rpc, s3, tel,
+    adm, auz, bak, bil, con, dep, dm, err, ext, id, io, kms, lk, md, mgt, net, pf, rpc, s3, tel,
 };
 pub use reconcile::{ReconcileRef, Reconciled};
 pub use retry::RetryClass;

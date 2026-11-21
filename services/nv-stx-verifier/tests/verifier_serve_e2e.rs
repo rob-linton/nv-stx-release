@@ -65,7 +65,8 @@ use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair
 use nv_stx_identity::cert::dev_root::{DevRoot, dev_cluster, pop_message, svc_pop_message};
 use nv_stx_identity::cert::{IssueTime, issue_mgmt_chain};
 use nv_stx_identity::decision::{
-    DecisionError, DecisionKind, DecisionMode, MemberKey, VerifyContext, verify_decision,
+    DecisionError, DecisionKind, DecisionMode, MemberKey, NamespaceScope, VerifyContext,
+    verify_decision,
 };
 use nv_stx_identity::evidence::EvidenceFormat;
 use nv_stx_identity::evidence::bundle::{BundleManifest, Collection, seal_bundle};
@@ -486,6 +487,11 @@ fn verifier_serve_admits_an_associated_card_and_refuses_the_rest() {
             terms.device_decision.0, device_id,
             "bound to the device decision"
         );
+        // ALLOW (card row 47 run 2): the decision's namespace scope is `Pool` (SEAM-13 §3.10 key 36), which a peer
+        // expands to this node's assignments; an empty explicit list authorized nothing. It names no namespace itself
+        // (OD-ID-17); the DENY half (`Pool` authorizes only the lb node's own assignments) is storage's
+        // `a_pool_decision_authorizes_only_the_lb_nodes_assignments`.
+        assert_eq!(terms.scope.namespaces, NamespaceScope::Pool);
         // the leaf certifies exactly the requested key, chains to the development root, and names the card and role
         assert!(leaf_spki(leaf.as_ref()).unwrap().ends_with(&svc.point()));
         let vl = VerifiedLeaf::verify(

@@ -21,6 +21,9 @@ pub mod buffer_seal_cases;
 pub mod ids;
 #[cfg(feature = "object")]
 pub mod placement;
+// S4.18 T2-1b: the checkpoint ticket IDs and the acceptance decision (SEAM-24 §3.8)
+#[cfg(feature = "object")]
+pub mod protection;
 // WP-D2-03 task 2: required-receipt aggregation and the release decision (SEAM-05 §3.13; SEAM-16 §3.16.3)
 #[cfg(feature = "object")]
 pub mod publication;

@@ -1127,12 +1127,18 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // ingress-group view and frontend-config (ProductAdmin) and S4.2's three CP-019 broker rows (Metadata, XO ruling A,
     // 17 November 2026; their served answers: cluster::broker), S4.18 B5's backup-policy get (Backup, CP-005) and S6.23
     // M9-2/M9-2b's membership read, declare, drain and remove (ProductAdmin), S4.2-C's System super-admin grant
-    // (ProductAdmin), S2.7's plugin binding create, enable, disable, read and config read and change (ProductAdmin)
-    // and SEAM-06 §3.15.5's time policy read and change (ProductAdmin). By name, one "METHOD path" per line in byte
-    // order, as SERVED above.
+    // (ProductAdmin), S2.7's plugin binding create, enable, disable, read and config read and change
+    // (ProductAdmin), S4.19 T3's GET and PATCH of /v1/tenants/{tenant_id}/users/{user_id}/limits, and SEAM-06
+    // §3.15.5's time policy read and change (ProductAdmin). By name, one "METHOD path" per line in byte order, as
+    // SERVED above.
     const DISPATCHED: &[&str] = &[
         "DELETE /v1/system/membership/members/{node_id}",
+        // S4.19 task 1 slice 4: the namespace get (ProductAdmin)
+        "GET /v1/namespaces/{namespace_id}",
         "GET /v1/namespaces/{namespace_id}/backup-policies/{policy_id}",
+        // S4.19 task 1 slice 2: the namespace bucket list and get (ProductAdmin)
+        "GET /v1/namespaces/{namespace_id}/buckets",
+        "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}",
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/integrity",
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes",
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}",
@@ -1148,13 +1154,26 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "GET /v1/system/ingress-groups/{ingress_group_id}/frontend-config",
         "GET /v1/system/membership",
         "GET /v1/system/time-policy",
+        // S4.19 task 1: the tenant list and get (ProductAdmin)
+        "GET /v1/tenants",
+        "GET /v1/tenants/{tenant_id}",
         "GET /v1/tenants/{tenant_id}/limits",
+        // S4.19 task 1 slice 4: the tenant namespace list (ProductAdmin)
+        "GET /v1/tenants/{tenant_id}/namespaces",
+        // S3.6 task 1: the tenant installation list and get (ProductAdmin)
+        "GET /v1/tenants/{tenant_id}/plugin-installations",
+        "GET /v1/tenants/{tenant_id}/plugin-installations/{installation_id}",
         "GET /v1/tenants/{tenant_id}/usage",
+        // S4.19 task 1 slice 3: the tenant user list and get (ProductAdmin)
+        "GET /v1/tenants/{tenant_id}/users",
+        "GET /v1/tenants/{tenant_id}/users/{user_id}",
+        "GET /v1/tenants/{tenant_id}/users/{user_id}/limits",
         "PATCH /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/config",
         "PATCH /v1/namespaces/{namespace_id}/limits",
         "PATCH /v1/namespaces/{namespace_id}/security-profile",
         "PATCH /v1/system/time-policy",
         "PATCH /v1/tenants/{tenant_id}/limits",
+        "PATCH /v1/tenants/{tenant_id}/users/{user_id}/limits",
         "POST /v1/namespaces/{namespace_id}/backup-policies",
         "POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify",
         "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings",
@@ -2053,8 +2072,9 @@ fn the_ownership_view_words_and_order_are_pinned() {
         ]
     );
     assert_eq!(states, STATE_WORDS);
-    let rights = [R::Observe, R::Use, R::Own].map(super::delegated_rights_word);
-    assert_eq!(rights, ["observe", "use", "own"]);
+    let rights =
+        [R::Observe, R::Use, R::Allocate { quota: 7 }, R::Own].map(super::delegated_rights_word);
+    assert_eq!(rights, ["observe", "use", "allocate", "own"]);
     assert_eq!(rights, RIGHTS_WORDS);
 
     let rec = |kind, res: &str, state, owner, delegations| ResourceOwnershipRecord {
@@ -2084,6 +2104,8 @@ fn the_ownership_view_words_and_order_are_pinned() {
                 S::Assigned,
                 OwnerId(9),
                 vec![Delegation {
+                    id: nv_stx_types::platform::DelegationId(1),
+                    version: 1,
                     delegate: OwnerId::NVSTX,
                     rights: R::Use,
                     active: false,
@@ -2152,6 +2174,8 @@ fn the_ownership_view_emits_exactly_its_members() {
                 state: S::Assigned,
                 owner: OwnerId(9),
                 delegations: vec![Delegation {
+                    id: nv_stx_types::platform::DelegationId(1),
+                    version: 1,
                     delegate: OwnerId::NVSTX,
                     rights: R::Observe,
                     active: true,

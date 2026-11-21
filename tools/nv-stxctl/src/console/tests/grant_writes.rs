@@ -455,6 +455,8 @@ fn grant_arguments_are_refused_locally_with_nothing_sent() {
             "ABCD-EFGH",
             "--fingerprint",
             &fp,
+            "--request-nonce-sha256",
+            &"ab".repeat(32),
             "--out",
             &n,
         ]),
@@ -467,6 +469,8 @@ fn grant_arguments_are_refused_locally_with_nothing_sent() {
             &fp,
             "--fingerprint",
             &fp,
+            "--request-nonce-sha256",
+            &"ab".repeat(32),
         ]),
         owned(&["console", "authorizations", "list", "--fingerprint", &fp]),
     ];

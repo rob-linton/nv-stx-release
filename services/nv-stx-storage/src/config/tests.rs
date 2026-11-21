@@ -3546,6 +3546,94 @@ fn kms_table_is_all_or_none_and_refuses_malformed_values() {
     );
 }
 
+/// S4.18 T2-0: `[recovery_provider]`, CP-005's session, in every build. ALLOW: an absolute socket, a 64-digit
+/// lower-case digest and a uid, byte for byte; absent, no session. DENY (exit 78), each at load: a relative socket, one
+/// with `..`, one longer than `sun_path`, an upper-case, short or all-zero digest, the invalid uid, a uid that is no
+/// u32, a missing key and an unknown key.
+#[test]
+fn the_recovery_provider_table_is_checked_at_load() {
+    let d = "5a".repeat(32);
+    let mut v = values("rp");
+    v["recovery_provider"] = json!({
+        "socket": "/run/nv-stx/providers/cp-005/nvpv.sock",
+        "release_digest": d,
+        "provider_uid": 990
+    });
+    let c = parse_t(&file(v, ROLE))
+        .expect("valid")
+        .recovery_provider
+        .expect("present");
+    assert_eq!(
+        c,
+        RecoveryProviderConfig {
+            socket: PathBuf::from("/run/nv-stx/providers/cp-005/nvpv.sock"),
+            release_digest: [0x5A; 32],
+            provider_uid: 990,
+        }
+    );
+    assert!(
+        parse_t(&file(values("rp-absent"), ROLE))
+            .expect("valid")
+            .recovery_provider
+            .is_none(),
+        "absent: no session"
+    );
+    let long = format!("/{}", "s".repeat(107));
+    for (bad, field_rule) in [
+        (
+            json!({"socket": "run/cp005.sock", "release_digest": d, "provider_uid": 990}),
+            true,
+        ),
+        (
+            json!({"socket": "/run/../cp005.sock", "release_digest": d, "provider_uid": 990}),
+            true,
+        ),
+        (
+            json!({"socket": long, "release_digest": d, "provider_uid": 990}),
+            true,
+        ),
+        (
+            json!({"socket": "/run/c.sock", "release_digest": "5A".repeat(32), "provider_uid": 990}),
+            true,
+        ),
+        (
+            json!({"socket": "/run/c.sock", "release_digest": "5a", "provider_uid": 990}),
+            true,
+        ),
+        (
+            json!({"socket": "/run/c.sock", "release_digest": "0".repeat(64), "provider_uid": 990}),
+            true,
+        ),
+        (
+            json!({"socket": "/run/c.sock", "release_digest": d, "provider_uid": u32::MAX}),
+            true,
+        ),
+        (
+            json!({"socket": "/run/c.sock", "release_digest": d, "provider_uid": -1}),
+            false,
+        ),
+        (
+            json!({"socket": "/run/c.sock", "release_digest": d, "provider_uid": "990"}),
+            false,
+        ),
+        (json!({"socket": "/run/c.sock", "release_digest": d}), false),
+        (
+            json!({"socket": "/run/c.sock", "release_digest": d, "provider_uid": 990, "uid": 1}),
+            false,
+        ),
+    ] {
+        let mut v = values("rp-bad");
+        v["recovery_provider"] = bad.clone();
+        let e = refused(v);
+        if field_rule {
+            assert!(
+                matches!(e, StorageConfigError::Field { key, .. } if key == RECOVERY_PROVIDER_KEY),
+                "{bad}: {e}"
+            );
+        }
+    }
+}
+
 /// S4.13 slice 2 (R34 (1)), ALLOW and PRESERVE: a build with CP-015 takes `accelerators.shim_release`, an artifact
 /// digest's text (the oracle: SEAM-02's `ArtifactDigest` text form, `"sha256:"` + 64 lowercase hex); absent selects
 /// no shim (`None`). DENY: uppercase hex, a short digest, no prefix, a table without the key and an unknown key in the
