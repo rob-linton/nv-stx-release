@@ -120,6 +120,7 @@ pub fn proposal(
         key_dependencies: keys,
         extension_state_digest: [6; 32],
         encryption: t.encryption,
+        envelopes: nv_stx_backup::envelope::EnvelopeCommitment::empty(&sha256),
     };
     let scope = ReceiptScope {
         namespace: p.namespace,
@@ -179,6 +180,19 @@ impl CheckpointAcceptance for Kernel {
             served: None,
             mac: &KeyedMac,
             sha256: &sha256,
+        };
+        // (S4.18 T2-1e-2) A13 is an exact match to the kernel's needed keys, the snapshot's and the served records'; the
+        // double hosts no FetchRecords, so it stands for a kernel that served exactly the keys the proposal lists (the
+        // exact match itself is the kernel's and nv-stx-backup's tests, never this transaction's)
+        let needed = nv_stx_backup::proposal::key_union(
+            md.needed_keys
+                .iter()
+                .chain(&self.proposal.key_dependencies)
+                .copied(),
+        );
+        let i = AcceptanceInputs {
+            needed_keys: &needed,
+            ..i
         };
         validate(&self.proposal, &i)?;
         self.readback_commitment().ok_or(BakRefusal {

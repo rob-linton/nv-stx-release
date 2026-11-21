@@ -370,6 +370,22 @@ fn keys_map_to_their_kinds_and_sequences() {
         Some((ObjectKind::InventoryPart, Some(255), Some(ck)))
     );
     assert_eq!(inventory_part_key(255, &ck, 10), iv);
+    // S4.18 T2-1e-2: an EnvelopePart, per attempt, its sequence and checkpoint separate path segments
+    let ev = format!("env/00000000000000ff/{hex}/0000000a.ev");
+    assert_eq!(
+        key_kind(&ev),
+        Some((ObjectKind::EnvelopePart, Some(255), Some(ck)))
+    );
+    assert_eq!(envelope_part_key(255, &ck, 10), ev);
+    for bad in [
+        format!("env/00000000000000ff-{hex}/0000000a.ev"),
+        format!("env/00000000000000ff/{hex}/0000000a.iv"),
+        format!("env/00000000000000FF/{hex}/0000000a.ev"),
+        "env/00000000000000ff/00000000000000000000000000000000/0000000a.ev".to_owned(),
+        format!("env/00000000000000ff/{hex}/a.ev"),
+    ] {
+        assert_eq!(key_kind(&bad), None, "{bad}");
+    }
     for bad in [
         // the per-sequence forms an attempt never writes
         "ckpt/00000000000000ff.mf",
