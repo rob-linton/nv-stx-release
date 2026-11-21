@@ -249,7 +249,7 @@ where
         let view = w
             .reads
             .backup_write_target(&scope, b.policy, |d| {
-                let p = loopback(d, w.development).ok()?;
+                let p = loopback(d, w.development.on()).ok()?;
                 // SEAM-24 INV-BAK-27: the export root's bucket is the policy's Destination's, as the open named it
                 named.set(p.bucket.as_str() == want);
                 Some(p.bucket)

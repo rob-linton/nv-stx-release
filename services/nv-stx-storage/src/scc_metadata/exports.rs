@@ -714,7 +714,7 @@ impl ExportOps for super::ProductHandler {
         };
         // SEAM-24 INV-BAK-07: a DevelopmentLoopback destination this storage qualifies only
         let profile =
-            crate::exec::repository_write::loopback(&v.destination, self.backup_development)
+            crate::exec::repository_write::loopback(&v.destination, self.backup_development.on())
                 .map_err(|_| bak::BAK_DESTINATION_NOT_QUALIFIED)?;
         Ok(Some(nv_stx_backup::export::export_root_of(
             &profile, export,
