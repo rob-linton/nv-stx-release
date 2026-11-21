@@ -524,6 +524,10 @@ impl<K: KernelIssued> IssuedBy<Storage> for K {}
 /// `BackupAttemptId`, a checkpoint ticket's `ck` and `bt`, which the storage kernel alone issues
 /// ([`crate::protection::recovery::mint_ticket_ids`]); CP-005 only echoes them. The BAK range row's cell says
 /// "Management host / kernel"; the row naming storage's kernel is owed in the same docs PR.
+/// (S4.18 T4-1b, pilot allocation, nv-stx's SEAM-02 ruling R5a of 21 November 2026) And 0x0083 `RestoreId`, a restore's
+/// `rd`, which the storage kernel alone issues ([`crate::protection::recovery::mint_restore_id`]) before the restore's
+/// one planning transaction; never taken from the request (a replay answers the stored ID). The BAK range row naming
+/// storage's kernel is owed in the daily docs PR.
 pub const STORAGE_PILOT_ISSUED: &[u16] = &[
     <nv_stx_types::id::PrincipalKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::CredentialKind as IdKind>::KIND_CODE,
@@ -544,6 +548,7 @@ pub const STORAGE_PILOT_ISSUED: &[u16] = &[
     <nv_stx_types::id::ShardKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::CheckpointKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::BackupAttemptKind as IdKind>::KIND_CODE,
+    <nv_stx_types::id::RestoreKind as IdKind>::KIND_CODE,
 ];
 
 #[cfg(feature = "object")]
@@ -623,6 +628,10 @@ impl IssuedBy<Storage> for nv_stx_types::id::CheckpointKind {}
 impl sealed::IssuedBy<Storage> for nv_stx_types::id::BackupAttemptKind {}
 #[cfg(feature = "object")]
 impl IssuedBy<Storage> for nv_stx_types::id::BackupAttemptKind {}
+#[cfg(feature = "object")]
+impl sealed::IssuedBy<Storage> for nv_stx_types::id::RestoreKind {}
+#[cfg(feature = "object")]
+impl IssuedBy<Storage> for nv_stx_types::id::RestoreKind {}
 
 /// (P9 9b-2; nv-stx's SEAM-02 ruling on Q3 (a), 9 November 2026) The kinds the storage marker draws only under the
 /// kernel feature `bootstrap-mint`: the cluster's first TenantId 0x0001 and NamespaceId 0x0002, drawn once by the
@@ -898,8 +907,8 @@ mod tests {
         assert_eq!(got, KERNEL_ISSUED.iter().copied().collect());
         assert_eq!(Storage::PACKAGE, "nv-stx-storage");
         // (S1.14 task 3, WP-D2-04 task 2, WP-D2-05 task 2, SEAM-21 slice 2, WP-D2-03 task 1, S4.12 slice 1 and S4.7,
-        // pilot, S3.5 slice 3b-ii; S2.7 task 3), S4.18 B4, S4.18 T2-1b, S4.19 T3 and S4.21 5b-2: exactly the nineteen
-        // pilot kinds beyond them
+        // pilot, S3.5 slice 3b-ii; S2.7 task 3), S4.18 B4, S4.18 T2-1b, S4.19 T3, S4.21 5b-2 and S4.18 T4-1b: exactly the
+        // twenty pilot kinds beyond them
         let pilot: BTreeSet<u16> = [
             admits::<nv_stx_types::id::PrincipalKind>(),
             admits::<nv_stx_types::id::CredentialKind>(),
@@ -920,6 +929,7 @@ mod tests {
             admits::<nv_stx_types::id::ShardKind>(),
             admits::<nv_stx_types::id::CheckpointKind>(),
             admits::<nv_stx_types::id::BackupAttemptKind>(),
+            admits::<nv_stx_types::id::RestoreKind>(),
         ]
         .into();
         assert_eq!(pilot, STORAGE_PILOT_ISSUED.iter().copied().collect());
@@ -927,7 +937,7 @@ mod tests {
             pilot,
             [
                 0x000F, 0x0018, 0x0045, 0x00B0, 0x00B1, 0x00D8, 0x0046, 0x000B, 0x00D7, 0x0047,
-                0x0080, 0x0081, 0x0049, 0x0043, 0x0042, 0x00A0, 0x00A2, 0x0082, 0x0086,
+                0x0080, 0x0081, 0x0049, 0x0043, 0x0042, 0x00A0, 0x00A2, 0x0082, 0x0086, 0x0083,
             ]
             .into()
         );
@@ -1040,11 +1050,14 @@ mod tests {
         assert!(ck.to_text().starts_with("ck_"), "{}", ck.to_text());
         let bt = mint::<Storage, nv_stx_types::id::BackupAttemptKind>(&mut e).unwrap();
         assert!(bt.to_text().starts_with("bt_"), "{}", bt.to_text());
+        // S4.18 T4-1b: a restore's rd
+        let rd = mint::<Storage, nv_stx_types::id::RestoreKind>(&mut e).unwrap();
+        assert!(rd.to_text().starts_with("rd_"), "{}", rd.to_text());
         assert_eq!(
             STORAGE_PILOT_ISSUED,
             &[
                 0x000F, 0x0018, 0x0045, 0x00D8, 0x00B0, 0x00B1, 0x0046, 0x000B, 0x00D7, 0x0047,
-                0x0080, 0x0081, 0x0049, 0x0043, 0x0042, 0x00A0, 0x00A2, 0x0082, 0x0086,
+                0x0080, 0x0081, 0x0049, 0x0043, 0x0042, 0x00A0, 0x00A2, 0x0082, 0x0086, 0x0083,
             ]
         );
     }

@@ -307,6 +307,9 @@ message AuditDetails {
     BakCheckpointRejected bak_checkpoint_rejected = 589828;           // 0x00090004, SEAM-24 (S4.18 T2-1b)
     BakCheckpointAbandoned bak_checkpoint_abandoned = 589829;         // 0x00090005, SEAM-24 (S4.18 T2-1b)
     BakCheckpointOpened bak_checkpoint_opened = 589830;               // 0x00090006, SEAM-24 (S4.18 T2-1d-3b)
+    BakRestoreCreated bak_restore_created = 589831;                   // 0x00090007, SEAM-24 (S4.18 T4-1c)
+    BakRestoreAborted bak_restore_aborted = 589832;                   // 0x00090008, SEAM-24 (S4.18 T4-1c)
+    BakRestoreFailed bak_restore_failed = 589833;                     // 0x00090009, SEAM-24 (S4.18 T4-1c)
     MgtNamespaceLimitsUpdated mgt_namespace_limits_updated = 458773;  // 0x00070015, SEAM-17 (WP-D3-19 task 2)
     MgtDevFault mgt_dev_fault = 458774;                               // 0x00070016, SEAM-17 (S2.13 PR-3)
     MgtBucketIntegrityUpdated mgt_bucket_integrity_updated = 458775;  // 0x00070017, SEAM-17 (q143 PR 3)
@@ -538,6 +541,47 @@ message BakCheckpointOpened {
   uint32 kind = 5;                              // SEAM-24 checkpoint kind: 1 Full, 2 Incremental; 0 invalid
   uint64 barrier_ts = 6;                        // the barrier's PD TSO, >= 1
   bytes key_fingerprint = 7;                    // 8 B: the SEAM-20 key fingerprint, never the Idempotency-Key
+}
+
+// bak.restore.created (S4.18 T4-1c; SEAM-24 §3.14.2, §3.19): the namespace owner's POST N/restores planned a restore,
+// the record written Planned in the create's own transaction (T1). Also the audit of the planner's backup-read mint,
+// audited for the restore (nv-stx ruling R5b). Identifiers and numbers only; the trust anchor's SHA-256 fingerprint,
+// never its bytes.
+message BakRestoreCreated {
+  MgtCommon common = 1;                         // required
+  bytes restore_id = 2;                         // 16 B RestoreId, never all zero
+  bytes policy_id = 3;                          // 16 B BackupPolicyId, never all zero
+  uint64 seq = 4;                               // the resolved checkpoint sequence, >= 1
+  bytes checkpoint_id = 5;                      // 16 B CheckpointId the seal names, never all zero
+  uint32 target_mode = 6;                       // 1 replace, 2 rollback; 0 invalid
+  bytes plan_digest = 7;                        // 32 B
+  bytes anchor_fingerprint = 8;                 // 32 B: SHA-256 of the trust anchor's DER SPKI, never the key
+  uint32 objects_read = 9;                      // repository objects read under the backup-read mint: exactly 3
+  bytes key_fingerprint = 10;                   // 8 B: the SEAM-20 key fingerprint, never the Idempotency-Key
+}
+
+// bak.restore.aborted (S4.18 T4-1c; SEAM-24 §3.14.2, §3.19): the namespace owner's POST N/restores/{restore_id}/abort
+// moved a non-terminal restore to Aborted and cleared the namespace's restore head, in the abort's own transaction
+// (T1).
+message BakRestoreAborted {
+  MgtCommon common = 1;                         // required
+  bytes restore_id = 2;                         // 16 B RestoreId, never all zero
+  bytes policy_id = 3;                          // 16 B BackupPolicyId, never all zero
+  uint32 from_state = 4;                        // SEAM-24 restore state left: 1 Planning ..= 7 Promoting; 0 invalid
+  bytes key_fingerprint = 5;                    // 8 B: the SEAM-20 key fingerprint, never the Idempotency-Key
+}
+
+// bak.restore.failed (S4.18 T4-1c; SEAM-24 §3.14.2, §3.19): the namespace owner's POST N/restores whose plan the kernel
+// refused, the record written Failed{code} in the create's own transaction (T1). The registered generic code only.
+message BakRestoreFailed {
+  MgtCommon common = 1;                         // required
+  bytes restore_id = 2;                         // 16 B RestoreId, never all zero
+  bytes policy_id = 3;                          // 16 B BackupPolicyId, never all zero
+  uint64 seq = 4;                               // >= 1
+  string code = 5;                              // a SEAM-20 code name [A-Z][A-Z0-9_]{0,63}
+  uint32 objects_read = 6;                      // repository objects read before the refusal: 1..=3
+  bytes anchor_fingerprint = 7;                 // 32 B: SHA-256 of the trust anchor's DER SPKI, never the key
+  bytes key_fingerprint = 8;                    // 8 B: the SEAM-20 key fingerprint, never the Idempotency-Key
 }
 
 // mgt.namespace.limits_updated (WP-D3-19 task 2; SEAM-18 owner ruling of 14 November 2026): a namespace's configured

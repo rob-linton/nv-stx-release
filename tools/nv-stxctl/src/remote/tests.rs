@@ -27,12 +27,19 @@ impl ResolvesServerCert for Fixed {
     }
 }
 
+/// A path no earlier run left behind: as `s3::tests::tmp`, the name carries a random OS-CSPRNG nonce besides the
+/// pid and counter (a reused pid under nextest would otherwise find a stale `keys/`), and anything there is removed.
 fn tmp(tag: &str) -> PathBuf {
-    std::env::temp_dir().join(format!(
-        "nvstxctl-remote-{}-{tag}-{}",
+    let mut nonce = [0u8; 8];
+    aws_lc_rs::rand::fill(&mut nonce).unwrap();
+    let nonce = u64::from_le_bytes(nonce);
+    let d = std::env::temp_dir().join(format!(
+        "nvstxctl-remote-{}-{tag}-{}-{nonce:016x}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
-    ))
+    ));
+    let _ = std::fs::remove_dir_all(&d);
+    d
 }
 
 static N: AtomicU32 = AtomicU32::new(0);
@@ -1089,6 +1096,19 @@ fn cli_calls_resolve_to_their_operations() {
             get(Command::StagedShow(format!("sha256:{}", "0a".repeat(32)))),
         ),
         ("plugins install", client.install_head(key, 2).unwrap()),
+        // S2.19 slice 9: --wait, the operation's GET after each installation verb's 2xx
+        (
+            "plugins install",
+            get(Command::OperationShow(OP.to_owned())),
+        ),
+        (
+            "plugins installations set-state",
+            get(Command::OperationShow(OP.to_owned())),
+        ),
+        (
+            "plugins installations revoke",
+            get(Command::OperationShow(OP.to_owned())),
+        ),
         // S2.19 slice 9: each verb's request as run builds it
         (
             "plugins staged delete",
@@ -1728,6 +1748,49 @@ fn cli_calls_resolve_to_their_operations() {
             "trust update",
             client.trust_update_head(7, key, None, 2).unwrap(),
         ),
+        // S2.19 slice C18: the tenant user's create, the namespace's key reads and the racks fast-session ticket
+        (
+            "user create",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "user create --tenant {} --namespace {} --secret-out /s.out",
+                    tenant_text(),
+                    namespace_text()
+                ),
+            ),
+        ),
+        (
+            "namespace keys list",
+            get(Command::KeyList {
+                namespace: namespace_text(),
+            }),
+        ),
+        (
+            "namespace keys show",
+            get(Command::KeyShow {
+                namespace: namespace_text(),
+                key_id: "ky_00000000000000000000000001".to_owned(),
+            }),
+        ),
+        ("racks sessions create", {
+            let c = Command::RacksSessionCreate {
+                namespace: namespace_text(),
+                publisher: None,
+                ticket_out: PathBuf::from("/t.out"),
+            };
+            let (method, path, if_match, body, _) = installation_request(&c).unwrap();
+            client
+                .route_head_tagged(
+                    method,
+                    &path,
+                    if_match.as_deref(),
+                    None,
+                    body.as_ref().map(Vec::len),
+                )
+                .unwrap()
+        }),
         ("operations list", get(Command::OperationsList)),
         (
             "operations show",
@@ -9639,3 +9702,7 @@ fn s219_slice10b_upgrades_show_wait_ends_on_done_failure_cancel_and_the_bounded_
         assert!(parse(bad).is_err(), "{bad:?}");
     }
 }
+
+/// S2.19 plan slice 9: `--wait[=<seconds>]` on `plugins install`, `installations set-state` and `revoke`.
+#[path = "plan9_wait_tests.rs"]
+mod plan9_wait_tests;

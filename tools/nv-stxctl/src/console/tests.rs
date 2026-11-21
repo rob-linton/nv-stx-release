@@ -29,12 +29,18 @@ mod cache;
 
 static N: AtomicU32 = AtomicU32::new(0);
 
+/// A fresh, empty directory: as `s3::tests::tmp`, the name carries a random OS-CSPRNG nonce besides the pid and
+/// counter (a reused pid under nextest would otherwise find a stale `keys/`), and a stale directory is removed first.
 fn tmp(tag: &str) -> PathBuf {
+    let mut nonce = [0u8; 8];
+    aws_lc_rs::rand::fill(&mut nonce).unwrap();
+    let nonce = u64::from_le_bytes(nonce);
     let d = std::env::temp_dir().join(format!(
-        "nvstxctl-console-{}-{tag}-{}",
+        "nvstxctl-console-{}-{tag}-{}-{nonce:016x}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
     ));
+    let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
 }

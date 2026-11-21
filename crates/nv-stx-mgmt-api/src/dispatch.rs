@@ -120,10 +120,27 @@ pub const OPERATION_BACKUP_OPEN: &str = "metadata.backup.open";
 /// (S4.18 T2-1d-3b) The one [`METHOD_METADATA_DISPATCH`] operation the agent relays inside an open
 /// [`OPERATION_BACKUPS_GET`] dispatch, and only there: storage's read-only, owner-checked checkpoint read.
 pub const OPERATION_BACKUP_GET: &str = "metadata.backup.get";
+/// (S4.18 T4-1c) `POST /v1/namespaces/{namespace_id}/restores`: plan a restore of one of the namespace's checkpoints.
+pub const OPERATION_RESTORES_CREATE: &str = "namespaces.restores.create";
+/// (S4.18 T4-1c) `GET /v1/namespaces/{namespace_id}/restores/{restore_id}`: one restore's state.
+pub const OPERATION_RESTORES_GET: &str = "namespaces.restores.get";
+/// (S4.18 T4-1c) `POST /v1/namespaces/{namespace_id}/restores/{restore_id}/abort`: abort a non-terminal restore.
+pub const OPERATION_RESTORES_ABORT: &str = "namespaces.restores.abort";
+/// (S4.18 T4-1c) The one [`METHOD_METADATA_DISPATCH`] operation the agent relays inside an open
+/// [`OPERATION_RESTORES_CREATE`] dispatch, and only there: storage reads the three repository objects, the kernel plans
+/// and CP-019 writes the record `Planned` or `Failed` in one transaction.
+pub const OPERATION_RESTORE_CREATE: &str = "metadata.restore.create";
+/// (S4.18 T4-1c) The one [`METHOD_METADATA_DISPATCH`] operation the agent relays inside an open
+/// [`OPERATION_RESTORES_GET`] dispatch, and only there: storage's read-only, owner-checked restore read.
+pub const OPERATION_RESTORE_GET: &str = "metadata.restore.get";
+/// (S4.18 T4-1c) The one [`METHOD_METADATA_DISPATCH`] operation the agent relays inside an open
+/// [`OPERATION_RESTORES_ABORT`] dispatch, and only there: CP-019 moves the restore to `Aborted`.
+pub const OPERATION_RESTORE_ABORT: &str = "metadata.restore.abort";
 
 /// The route operations whose open dispatch admits exactly one inner [`METHOD_METADATA_DISPATCH`] operation, and that
 /// inner operation, which is relayed inside no other dispatch (nv-stx's CP-005 verify-ids ruling, condition 3, for the
-/// verify, and S4.18 B5 for the policy get; S4.18 T2-1d-3b for the two backup routes).
+/// verify, and S4.18 B5 for the policy get; S4.18 T2-1d-3b for the two backup routes; S4.18 T4-1c for the three
+/// restore routes).
 pub const BOUND_INNER_OPERATIONS: &[(&str, &str)] = &[
     (OPERATION_BACKUP_POLICY_VERIFY, OPERATION_BACKUP_POLICY_GET),
     (
@@ -132,7 +149,13 @@ pub const BOUND_INNER_OPERATIONS: &[(&str, &str)] = &[
     ),
     (OPERATION_BACKUPS_CREATE, OPERATION_BACKUP_OPEN),
     (OPERATION_BACKUPS_GET, OPERATION_BACKUP_GET),
+    (OPERATION_RESTORES_CREATE, OPERATION_RESTORE_CREATE),
+    (OPERATION_RESTORES_GET, OPERATION_RESTORE_GET),
+    (OPERATION_RESTORES_ABORT, OPERATION_RESTORE_ABORT),
 ];
+/// (S4.18 T4-1c; nv-stx3's SEAM-17 condition (a)) The restore create's body bound, in bytes: the registry row's
+/// `max_bytes`, which CP-005 also checks before it parses the body.
+pub const RESTORE_CREATE_MAX_BODY_BYTES: usize = 1024;
 
 /// Whether a nested [`METHOD_METADATA_DISPATCH`] naming `inner` may be relayed inside an open dispatch of `outer`
 /// ([`BOUND_INNER_OPERATIONS`]): inside a bound route only its own inner operation; a bound inner operation inside no
