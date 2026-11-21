@@ -567,6 +567,9 @@ pub mod audit_details {
         /// 0x00010008 `auz.s3_credential.created` (SEAM-14; S3.6 slice 3).
         #[prost(message, tag = "65544")]
         AuzS3CredentialCreated(super::AuzS3CredentialCreated),
+        /// 0x00010009 `auz.s3_credential.revoked` (SEAM-14; S3.6 slice 4).
+        #[prost(message, tag = "65545")]
+        AuzS3CredentialRevoked(super::AuzS3CredentialRevoked),
         /// 0x00020001 `io.object.published` (SEAM-05; 0.15).
         #[prost(message, tag = "131073")]
         IoObjectPublished(super::IoObjectPublished),
@@ -1377,6 +1380,30 @@ pub struct AuzS3CredentialCreated {
     /// `NX` and 18 base32 characters (`A-Z`, `2-7`).
     #[prost(string, tag = "4")]
     pub access_key_id: String,
+}
+
+/// `AuzS3CredentialRevoked` (S3.6 slice 4; the SEAM-14 owner's rulings Q5 and amended Q1 of 20 November 2026): one S3
+/// credential of a tenant user revoked by CP-019 in the revoke's own transaction (T1), or, under a new idempotency key,
+/// the attempt on a credential already `Revoked` (`already_revoked`, no credential write). The IDs and the access key ID
+/// only, never the secret, its hash or the sealed blob.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AuzS3CredentialRevoked {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B: the user, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub principal_id: Vec<u8>,
+    /// 16 B: the revoked credential, never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub credential_id: Vec<u8>,
+    /// `NX` and 18 base32 characters (`A-Z`, `2-7`).
+    #[prost(string, tag = "4")]
+    pub access_key_id: String,
+    /// `true`: the credential was already `Revoked` and nothing of it was written (nv-stx7's amended Q1); absent (the
+    /// proto3 default `false`) for the revoke that moved it.
+    #[prost(bool, tag = "5")]
+    pub already_revoked: bool,
 }
 
 /// `MgtSystemIngressGroupUpdated` (S5.8 slice 2; nv-stx3's SEAM-17/18 ruling): one ingress group created or replaced,

@@ -203,6 +203,9 @@
         "Tenant user S3 keys (S3.6 slice 3): POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials adds one S3 key to an existing user in a namespace it is an Active member of, for a system-home super administrator only (the tenant administrator's, namespace.admin's and the user's own grants are deferred); the secret once, a replay with secret null;",
         "deny tests: infrastructure administrator, tenant-home principals with the tenant's root, namespace.admin, the system root, an unauthorized caller on an absent user (the deny, not 404), a user of another tenant, an inactive member, a user absent from the namespace, another tenant's namespace, an access key or credential ID collision, no sealing key, an extra body field, the user create's Idempotency-Key;",
         "allow: the super administrator's add, and the replay.",
+        "Tenant user S3 key revoke (S3.6 slice 4): POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials/{credential_id}/revoke revokes one S3 key of an existing user in the namespace the body names, for a system-home super administrator only (the same grants deferred); new SigV4 requests with the key are refused within 5 s;",
+        "deny tests: infrastructure administrator, tenant-home principals with the tenant's root, namespace.admin, the system root, an unauthorized caller whether or not the credential exists (the deny, not 404), the wrong namespace, another user's credential, an index naming another credential, an inactive member, a member homed outside the tenant, the add's Idempotency-Key reused;",
+        "allow: the super administrator's revoke (active, expired or disabled to revoked), a re-revoke under a new key audited with already_revoked and no credential write, the replay with the original audit reference.",
         "Planned: refresh, GET /v1/auth/sessions/current, /v1/me/sessions, enrollment claims, console registration, authentication providers, cluster-authority login (CP-023 product realm, SEAM-17 OD-MGT-19)."
       ],
       "operations": [
@@ -215,7 +218,8 @@
         "system.accounts.disable",
         "system.accounts.list",
         "tenants.users.create",
-        "tenants.users.s3_credentials.create"
+        "tenants.users.s3_credentials.create",
+        "tenants.users.s3_credentials.revoke"
       ],
       "owner": {
         "provider": null,

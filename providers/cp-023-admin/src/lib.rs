@@ -39,6 +39,9 @@ pub mod tenant_installation;
 pub mod tenant_namespace_create;
 /// S4.19 task 1 slice 4: a tenant's namespaces (`tenants.namespaces.list`, `namespaces.get`), decided by CP-019.
 pub mod tenant_namespaces;
+/// S3.6 slice 4: `POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials/{credential_id}/revoke`, the revoke of one
+/// S3 key of a tenant user (storage and CP-019 write it).
+pub mod tenant_user_credential_revoke;
 /// S3.6 slice 3: `POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials`, one more S3 key of an existing tenant
 /// user (storage and CP-019 write it).
 pub mod tenant_user_credentials;

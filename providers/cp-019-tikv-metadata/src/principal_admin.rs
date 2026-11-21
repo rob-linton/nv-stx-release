@@ -339,6 +339,8 @@ where
             .is_none_or(|f| f.principal != idem.actor)
         // (S3.6 slice 3) an add-credential scope never creates a principal
         || req.scope.tenant_user_credential_principal().is_some()
+        // (S3.6 slice 4) nor does a revoke scope
+        || req.scope.tenant_user_credential_revoke().is_some()
     {
         return Err(refuse(md::MD_SCOPE_VIOLATION));
     }
@@ -674,6 +676,365 @@ where
     ))
 }
 
+/// (S3.6 slice 4) What one revoke of a tenant user's S3 credential names: the grant-built revoke scope and, from the
+/// same grant, its user and credential, and the dispatch's CommitId.
+pub struct RevokeCredentialRequest<'a> {
+    /// The revoke-credential `PrincipalAdmin` scope ([`MetadataScope::for_tenant_user_s3_credential_revoke`]).
+    pub scope: &'a MetadataScope,
+    /// The user the credential belongs to (the route's path).
+    pub principal: PrincipalId,
+    /// The credential revoked (the route's path).
+    pub credential: CredentialId,
+    /// The commit's reconcile identity (storage-minted; the scope is self-marked with it).
+    pub commit_id: CommitId,
+}
+
+/// (S3.6 slice 4) What a revoke answered: the credential and its access key ID, now `Revoked`. Holds no secret; its
+/// `Debug` never renders the access key ID (SEAM-07 INV-S3-39).
+#[derive(Clone, PartialEq, Eq)]
+pub struct TenantUserCredentialRevoked {
+    pub principal: PrincipalId,
+    pub credential: CredentialId,
+    /// The credential's access key ID (`NX` and 18 base32 characters).
+    pub access_key_id: String,
+    /// The `auz.s3_credential.revoked` row's outbox position and SEAM-18 event ID: this revoke's, or a replay's
+    /// original. Always present (SEAM-17 INV-MGT-12: a 2xx mutation answer carries its `audit_ref`), an already-`Revoked`
+    /// credential under a new key included (its one `already_revoked: true` event, nv-stx7's amended Q1).
+    pub audit: (OutboxPosition, [u8; 16]),
+    /// `true`: a replay of a committed revoke under the same key and digest; nothing was written now.
+    pub replayed: bool,
+}
+
+impl core::fmt::Debug for TenantUserCredentialRevoked {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TenantUserCredentialRevoked")
+            .field("principal", &self.principal)
+            .field("credential", &self.credential)
+            .field("audit", &self.audit.0)
+            .field("replayed", &self.replayed)
+            .finish_non_exhaustive()
+    }
+}
+
+/// (S3.6 slice 4, `POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials/{credential_id}/revoke`; SEAM-03 owner
+/// nv-stx's rulings 14a Q1-Q4 of 20 November 2026, SEAM-14 owner nv-stx7's rulings 14b Q1-Q6 of the same day) The
+/// revoke of one S3 credential of a tenant user: its `0x08` row moved to `Revoked` at the next generation and its `0x45`
+/// re-put unchanged (SEAM-03 §3.6.11 R18, nv-stx's ruling 14d A1), plus the mutation's T1 audit row and idempotency
+/// record, in one guarded transaction committed self-marked (the `0x0B` record carries the CommitId). Nothing else is
+/// written: never a changed `0x45` body, the mirror or a marker.
+///
+/// 1. The scope is the grant-built revoke-credential `PrincipalAdmin` scope
+///    ([`MetadataScope::for_tenant_user_s3_credential_revoke`]): operation CreatePrincipal, self-marked with
+///    `req.commit_id`, its actor `idem.actor`, its revoke target `(req.principal, req.credential)`; anything else is
+///    `MD_SCOPE_VIOLATION` before anything is read. In the transaction, first, the System allow is re-read locked
+///    (`ingress_groups::recheck_system_allow`, the M2 re-check): moved, revoked or gone is `AUZ_POLICY_CHANGED`.
+/// 2. The actor's AdminIdempotency `0x0B` under the grant's tenant header: the same digest
+///    ([`revoke_request_digest`]: its own label, the operation, the namespace, the binding digest, the user and the
+///    credential) and operation answer the first revoke (its access key ID read back), nothing written; another digest
+///    or operation is `ERR_IDEMPOTENCY_KEY_REUSED`.
+/// 3. The namespace's own NamespaceFence `0x0F`: absent (another tenant's, or none) or not `Active` is
+///    `ERR_CONCEALED_NOT_FOUND`, nothing written.
+/// 4. Exactly three locked point reads, in this order, each from the grant (never a scan, never a tenant-wide `0x45`):
+///    the credential's `0x45` in the grant's namespace; the `0x08` at the access key ID it names; the user's mirror at
+///    stripe 0. The binding is checked both ways: the `0x08` names the grant's credential and the grant's user (the
+///    `0x45` names only the access key ID, whose `0x08` names the credential back). Any absent row or mismatch (a
+///    wrong namespace, another principal's credential, a `0x45` whose `0x08` names another credential) is
+///    `ERR_CONCEALED_NOT_FOUND`, nothing written; so is a mirror that is not an Active member homed in the tenant.
+/// 5. Decided at commit from the locked read (nv-stx7's 14b Q1 as amended, nv-stx's 14d B1): a credential already
+///    `Revoked` is left as it is (no `0x08` or `0x45` write, no outbox class beyond its one audit row). Otherwise
+///    (`Active`, `Expired` or `Disabled`) the `0x08` is rewritten by compare-and-set at the revision read: state
+///    `Revoked`, `credential_generation` + 1 (SEAM-14 §3.8: a revoke advances it, so a mid-body request fails G2),
+///    nothing else; and its `0x45` is re-put by compare-and-set at the revision read with the body read (R18).
+/// 6. The caller's `audit.required` event (`audit`, told the IDs and whether the credential was already `Revoked`, so
+///    that a re-revoke under a new key emits its one `already_revoked: true` event; outbox partition 0), then the `0x0B`
+///    record of the outcome (status 200, `resource_id` the credential), insert-if-absent. All of it commits together
+///    or not at all; the same key replays the original answer and `audit_ref` through step 2, with no new event.
+///
+/// After the commit `LookupCredential` answers `AUZ_CREDENTIAL_REVOKED` for the access key ID (SEAM-03 §3.16); the lb
+/// grant cache's 5 s bound covers new requests (SEAM-14 §3.18; no invalidation class, nv-stx's 14a Q4).
+///
+/// # Errors
+/// - `MD_SCOPE_VIOLATION` (step 1, before any transaction).
+/// - `AUZ_POLICY_CHANGED`; `ERR_IDEMPOTENCY_KEY_REUSED`; `ERR_CONCEALED_NOT_FOUND`; nothing written.
+/// - The audit closure's refusal; `MD_CONFLICT`, `MD_AMBIGUOUS_COMMIT` with the CommitId, or the store's failure class.
+pub async fn revoke_tenant_user_credential<A, F>(
+    authority: &A,
+    req: &RevokeCredentialRequest<'_>,
+    idem: &crate::namespace_profile::ProfileIdempotency,
+    audit: F,
+) -> Result<TenantUserCredentialRevoked, MdError>
+where
+    A: MetadataAuthority,
+    F: FnOnce(&CreatedIds<'_>, bool) -> Result<(OutboxEventDraft, [u8; 16]), MdError> + Send,
+{
+    // SEAM-03 INV-MD-02: only the revoke grant's own scope (its CommitId, its actor, its System allow, its one user and
+    // credential) writes here
+    if req.scope.purpose() != ScopePurpose::PrincipalAdmin
+        || req.scope.operation() != Some(OP_CREATE_PRINCIPAL)
+        || req.scope.self_marked_commit() != Some(&req.commit_id)
+        || req.scope.profile_actor() != Some(&idem.actor)
+        || req
+            .scope
+            .tenant_user_allow()
+            .is_none_or(|f| f.principal != idem.actor)
+        || req.scope.tenant_user_credential_revoke() != Some((req.principal, req.credential))
+        || req.scope.tenant_user_credential_principal().is_some()
+    {
+        return Err(refuse(md::MD_SCOPE_VIOLATION));
+    }
+    let (Some(tenant), Some(namespace)) = (req.scope.tenant_id(), req.scope.namespace_id()) else {
+        return Err(refuse(md::MD_SCOPE_VIOLATION));
+    };
+    let ns = NamespaceScope { tenant, namespace };
+    let mut txn = authority
+        .begin(req.scope, TxnOptions::publication(req.scope.deadline()))
+        .await?;
+    match stage_revoke(&mut txn, req, ns, idem, audit).await {
+        Ok((revoked, true)) => {
+            // SEAM-20 INV-ERR-13: self-marked: the 0x0B record names the CommitId, so no marker row is written
+            let CommitOutcome::Committed { .. } = txn.commit(None).await?;
+            Ok(revoked)
+        }
+        // a replay wrote nothing: the transaction is let go
+        Ok((revoked, false)) => {
+            let _ = txn.rollback().await;
+            Ok(revoked)
+        }
+        Err(e) => {
+            let _ = txn.rollback().await;
+            Err(e)
+        }
+    }
+}
+
+/// [`revoke_tenant_user_credential`]'s steps 1 (the re-check) to 6 in `txn`; `false`: nothing queued (a replay).
+async fn stage_revoke<T, F>(
+    txn: &mut T,
+    req: &RevokeCredentialRequest<'_>,
+    ns: NamespaceScope,
+    idem: &crate::namespace_profile::ProfileIdempotency,
+    audit: F,
+) -> Result<(TenantUserCredentialRevoked, bool), MdError>
+where
+    T: GuardedTxn + Send,
+    F: FnOnce(&CreatedIds<'_>, bool) -> Result<(OutboxEventDraft, [u8; 16]), MdError> + Send,
+{
+    let allow = *req
+        .scope
+        .tenant_user_allow()
+        .ok_or_else(|| refuse(md::MD_SCOPE_VIOLATION))?;
+    // SEAM-14 INV-AUZ-30: (the M2 re-check) the actor's 0x04 and the deciding System 0x06, locked
+    crate::ingress_groups::recheck_system_allow(txn, &allow, "tenant user credential revoke")
+        .await?;
+    // SEAM-03 INV-MD-02: (nv-stx's M1 ruling) the actor's AdminIdempotency 0x0B under the grant's TENANT header
+    let key = AdminIdempotencyKey {
+        actor_id: *idem.actor.as_bytes(),
+        idem_key: idem_key_of(&idem.key_fingerprint),
+    };
+    let digest = revoke_request_digest(idem, ns, req.principal, req.credential);
+    // SEAM-20 INV-ERR-24: a key already used answers its first outcome or refuses a changed request (another user,
+    // credential, namespace, body or route), before anything of the request is read or written
+    if let Some(prior) = txn.get::<AdminIdempotencyRecord>(&key).await? {
+        return Ok((
+            revoke_replayed(txn, &prior.record.0, req, idem, &digest).await?,
+            false,
+        ));
+    }
+    // SEAM-03 INV-MD-02: the one read of the namespace's own record, keyed from the grant's namespace under its tenant
+    match txn.get::<NamespaceFence>(&NamespaceFenceKey).await? {
+        Some(f) if f.record.state()? == FenceState::Active => {}
+        _ => {
+            tracing::info!(
+                "tenant user credential revoke: the namespace is not this tenant's Active one; concealed"
+            );
+            return Err(concealed());
+        }
+    }
+    // SEAM-03 INV-MD-02: (nv-stx's 14a Q2) locked point read 1 of 3: the grant credential's 0x45, never tenant-wide
+    let Some(index) = txn
+        .get_for_update::<S3CredentialById>(&S3CredentialByIdKey {
+            credential: req.credential,
+        })
+        .await?
+    else {
+        tracing::info!(
+            "tenant user credential revoke: no such credential in the namespace; concealed"
+        );
+        return Err(concealed());
+    };
+    let access_key_id = index.record.access_key_id.clone();
+    if !nv_stx_metadata::records::credential::is_access_key_id(&access_key_id) {
+        tracing::warn!("tenant user credential revoke: the 0x45 names no access key ID; concealed");
+        return Err(concealed());
+    }
+    // locked point read 2 of 3: the 0x08 at the access key ID that 0x45 names (the gate admits no other)
+    let cred_key = S3CredentialKey {
+        access_key_id: access_key_id.clone(),
+    };
+    let Some(row) = txn.get_for_update::<S3CredentialBody>(&cred_key).await? else {
+        tracing::warn!("tenant user credential revoke: the 0x45 names no 0x08; concealed");
+        return Err(concealed());
+    };
+    // SEAM-03 INV-MD-38: (nv-stx's 14a Q2 (a)) bound both ways: the 0x08 names the grant's credential and user
+    if row.record.credential_id.as_slice() != req.credential.as_bytes().as_slice()
+        || row.record.principal_id.as_slice() != req.principal.as_bytes().as_slice()
+    {
+        tracing::info!(
+            "tenant user credential revoke: the credential is not this user's in the namespace; concealed"
+        );
+        return Err(concealed());
+    }
+    // locked point read 3 of 3: the user's mirror at stripe 0
+    let mirror = txn
+        .get_for_update::<PrincipalMirror>(&PrincipalMirrorKey {
+            principal: req.principal,
+        })
+        .await?;
+    // SEAM-14 INV-AUZ-41: absent, not an Active member, or not the tenant's: the same concealed answer
+    if !mirror.is_some_and(|m| member_of(&m.record, req.principal, ns.tenant)) {
+        tracing::info!(
+            "tenant user credential revoke: the user is not an Active member of this tenant's namespace; concealed"
+        );
+        return Err(concealed());
+    }
+    let access_key_id = String::from_utf8(access_key_id)
+        .map_err(|_| replay_malformed("an access key ID is not text"))?;
+    let state = nv_stx_metadata::records::credential::CredentialState::try_from(row.record.state)
+        .map_err(|_| replay_malformed("a credential state is not 1..=4"))?;
+    // SEAM-14 INV-AUZ-30: (nv-stx7's 14b Q1 as amended, nv-stx's 14d B1; decided at commit from the locked read)
+    // Revoked is terminal: no credential record is written and no outbox class beyond the one audit row; the attempt
+    // is audited once with already_revoked (SEAM-17 INV-MGT-12: the 2xx answer carries its audit_ref)
+    let already_revoked = state == nv_stx_metadata::records::credential::CredentialState::Revoked;
+    if already_revoked {
+        tracing::info!(
+            "tenant user credential revoke: the credential is already Revoked; no credential write, the attempt audited"
+        );
+    } else {
+        // SEAM-14 INV-AUZ-30: (§3.8) Active, Expired or Disabled -> Revoked, the generation advanced (a revoke moves
+        // G2's guard)
+        let next = row
+            .record
+            .credential_generation
+            .checked_add(1)
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        let revoked = S3CredentialBody {
+            state: nv_stx_metadata::records::credential::CredentialState::Revoked as i32,
+            credential_generation: next,
+            ..row.record.clone()
+        };
+        // SEAM-03 INV-MD-16: compare-and-set at the revision read, never a blind overwrite
+        txn.put_if_revision(&cred_key, &revoked, Some(row.revision))?;
+        // SEAM-03 INV-MD-38: (R18, nv-stx's 14d A1) the 0x08 put needs its 0x45 put in the same transaction: the 0x45
+        // re-put with the body read, at the revision read
+        txn.put_if_revision(
+            &S3CredentialByIdKey {
+                credential: req.credential,
+            },
+            &index.record,
+            Some(index.revision),
+        )?;
+    }
+    // SEAM-18 INV-TEL-02: the revoke's T1 audit row commits with it or not at all
+    let (draft, audit_event_id) = audit(
+        &CreatedIds {
+            principal: req.principal,
+            credential: req.credential,
+            access_key_id: &access_key_id,
+        },
+        already_revoked,
+    )?;
+    let at = txn.emit(draft).await?;
+    // SEAM-20 INV-ERR-24: the outcome's record, insert-if-absent; it carries the CommitId (the self-marked identity)
+    txn.put_if_revision(
+        &key,
+        &AdminIdempotencyRecord(IdempotencyRecord {
+            actor_id: idem.actor.as_bytes().to_vec(),
+            key_fingerprint: idem.key_fingerprint.to_vec(),
+            binding_digest: digest.to_vec(),
+            operation: idem.operation.clone(),
+            status: 200,
+            etag_revision: None,
+            commit_id: req.commit_id.as_bytes().to_vec(),
+            audit_event_id: audit_event_id.to_vec(),
+            audit_partition: u32::from(at.partition),
+            audit_commit_order: at.commit_order,
+            committed_unix_ms: idem.committed_unix_ms,
+            resource_id: req.credential.as_bytes().to_vec(),
+            // (S4.3 merge) no two-phase answer: a revoke replays from its own audit and resource
+            answer: Vec::new(),
+        }),
+        None,
+    )?;
+    Ok((
+        TenantUserCredentialRevoked {
+            principal: req.principal,
+            credential: req.credential,
+            access_key_id,
+            audit: (at, audit_event_id),
+            replayed: false,
+        },
+        true,
+    ))
+}
+
+/// A revoke replay's answer: the first revoke's credential (the record names it, and the digest names the grant's), its
+/// access key ID read back from its `0x45` and `0x08` (the gate's own keys), with nothing written. A record of another
+/// request digest or operation is `ERR_IDEMPOTENCY_KEY_REUSED`.
+async fn revoke_replayed<T: GuardedTxn + Send>(
+    txn: &mut T,
+    r: &IdempotencyRecord,
+    req: &RevokeCredentialRequest<'_>,
+    idem: &crate::namespace_profile::ProfileIdempotency,
+    digest: &[u8; 32],
+) -> Result<TenantUserCredentialRevoked, MdError> {
+    // SEAM-20 INV-ERR-24: another user, credential, namespace, operation or body under the same key is a 409
+    if r.binding_digest.as_slice() != digest.as_slice() || r.operation != idem.operation {
+        return Err(refuse(err::ERR_IDEMPOTENCY_KEY_REUSED));
+    }
+    let (Ok(audit_event_id), Ok(partition)) = (
+        <[u8; 16]>::try_from(r.audit_event_id.as_slice()),
+        u16::try_from(r.audit_partition),
+    ) else {
+        return Err(replay_malformed("idempotency record names no audit event"));
+    };
+    if r.resource_id.as_slice() != req.credential.as_bytes().as_slice() {
+        return Err(replay_malformed(
+            "a replayed revoke names another credential",
+        ));
+    }
+    let index = txn
+        .get::<S3CredentialById>(&S3CredentialByIdKey {
+            credential: req.credential,
+        })
+        .await?
+        .ok_or_else(|| replay_malformed("a replayed credential has no 0x45 row"))?;
+    let body = txn
+        .get::<S3CredentialBody>(&S3CredentialKey {
+            access_key_id: index.record.access_key_id.clone(),
+        })
+        .await?
+        .ok_or_else(|| replay_malformed("a replayed credential has no 0x08 row"))?;
+    // SEAM-03 INV-MD-38: the coupled rows name each other
+    if body.record.credential_id.as_slice() != req.credential.as_bytes().as_slice() {
+        return Err(replay_malformed("a replayed credential's rows disagree"));
+    }
+    let access_key_id = String::from_utf8(index.record.access_key_id)
+        .map_err(|_| replay_malformed("a replayed access key ID is not text"))?;
+    Ok(TenantUserCredentialRevoked {
+        principal: req.principal,
+        credential: req.credential,
+        access_key_id,
+        audit: (
+            OutboxPosition {
+                partition,
+                commit_order: r.audit_commit_order,
+            },
+            audit_event_id,
+        ),
+        replayed: true,
+    })
+}
+
 /// The label [`request_digest`] hashes first.
 const REQUEST_DIGEST_LABEL: &[u8] = b"nv-stx/tenant-user-create/request-digest/v1";
 
@@ -686,7 +1047,7 @@ fn request_digest(
     idem: &crate::namespace_profile::ProfileIdempotency,
     ns: NamespaceScope,
 ) -> [u8; 32] {
-    digest_of(REQUEST_DIGEST_LABEL, idem, ns, None)
+    digest_of(REQUEST_DIGEST_LABEL, idem, ns, &[])
 }
 
 /// The label [`credential_request_digest`] hashes first (S3.6 slice 3).
@@ -703,16 +1064,44 @@ fn credential_request_digest(
     ns: NamespaceScope,
     user: PrincipalId,
 ) -> [u8; 32] {
-    digest_of(CREDENTIAL_REQUEST_DIGEST_LABEL, idem, ns, Some(user))
+    digest_of(
+        CREDENTIAL_REQUEST_DIGEST_LABEL,
+        idem,
+        ns,
+        &[user.as_bytes()],
+    )
+}
+
+/// The label [`revoke_request_digest`] hashes first (S3.6 slice 4).
+const REVOKE_REQUEST_DIGEST_LABEL: &[u8] =
+    b"nv-stx/tenant-user-s3-credential-revoke/request-digest/v1";
+
+/// (S3.6 slice 4; nv-stx's M1 ruling (3), applied to the revoke route) The request digest a revoke's `0x0B` record
+/// stores and a replay compares: SHA-256 over [`REVOKE_REQUEST_DIGEST_LABEL`], the operation (u32 length, then its
+/// bytes), the grant's tenant and namespace, the binding digest, then the user's and the credential's 16 bytes (the
+/// route's path, from the grant). Its own label and operation keep it apart from the create's and the add's digests
+/// under the same `(tenant, actor)` key space: the same key on another route is `ERR_IDEMPOTENCY_KEY_REUSED`.
+fn revoke_request_digest(
+    idem: &crate::namespace_profile::ProfileIdempotency,
+    ns: NamespaceScope,
+    user: PrincipalId,
+    credential: CredentialId,
+) -> [u8; 32] {
+    digest_of(
+        REVOKE_REQUEST_DIGEST_LABEL,
+        idem,
+        ns,
+        &[user.as_bytes(), credential.as_bytes()],
+    )
 }
 
 /// SHA-256 over `label`, the operation (u32 length, then its bytes), `ns`'s tenant and namespace, the binding digest
-/// and, when named, `user`'s 16 bytes.
+/// and then each of `ids` (16-byte IDs of the route's path, in order).
 fn digest_of(
     label: &[u8],
     idem: &crate::namespace_profile::ProfileIdempotency,
     ns: NamespaceScope,
-    user: Option<PrincipalId>,
+    ids: &[&[u8; 16]],
 ) -> [u8; 32] {
     use aws_lc_rs::digest::{Context, SHA256};
     let mut c = Context::new(&SHA256);
@@ -727,8 +1116,8 @@ fn digest_of(
     c.update(ns.tenant.as_bytes());
     c.update(ns.namespace.as_bytes());
     c.update(&idem.binding_digest);
-    if let Some(user) = user {
-        c.update(user.as_bytes());
+    for id in ids {
+        c.update(id.as_slice());
     }
     let mut out = [0u8; 32];
     out.copy_from_slice(c.finish().as_ref());

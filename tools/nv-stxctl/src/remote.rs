@@ -250,8 +250,9 @@ use nv_stx_mgmt_api::topology::{NodeTopologyView, topology_path};
 use nv_stx_mgmt_api::trust::TRUST_PATH;
 use nv_stx_types::ArtifactKind;
 use nv_stx_types::id::{
-    BackupPolicyId, BindingId, BucketId, ConsoleBindingId, IngressGroupId, InstallationId,
-    NamespaceId, NodeId, OperationId, PackageUploadId, PrincipalId, RoleBindingId, TenantId,
+    BackupPolicyId, BindingId, BucketId, CheckpointId, ConsoleBindingId, IngressGroupId,
+    InstallationId, NamespaceId, NodeId, OperationId, PackageUploadId, PrincipalId, RoleBindingId,
+    TenantId,
 };
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
@@ -356,6 +357,11 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      namespace backup-policies create --namespace <namespace_id> --file <policy.json> [--idempotency-key <key>]   (--authority cluster; the file's exact bytes, at most 4096; key generated when absent)\n          \
      namespace backup-policies show --namespace <namespace_id> <policy_id>   (--authority cluster)\n          \
      namespace backup-policies verify --namespace <namespace_id> <policy_id> --seq <n> --trust-anchor <spki_base64>   (--authority cluster; non-mutating, no key; the anchor is the 124-character base64 DER SubjectPublicKeyInfo of a P-256 public key; exits 0 only when the answer says \"verified\": true, 14 (integrity failure) when it does not, and the usual HTTP and transport codes otherwise)\n          \
+     namespace backups create --namespace <namespace_id> --policy <policy_id> [--idempotency-key <key>]   (--authority cluster; opens the policy's next Full checkpoint, body {\"policy_id\":…}; key generated when absent)\n          \
+     namespace backups show --namespace <namespace_id> <checkpoint_id>   (--authority cluster; the checkpoint's state, sequence, kind and barrier)\n          \
+     tenant plugin-installations create --tenant <tenant_id> <sha256:…> --hooks <hook>[,<hook>]... [--idempotency-key <key>]   (--authority cluster, the tenant root; the release staged on the storage node and the 1-26 distinct hooks its bindings may subscribe; no If-Match: a create has no revision; key generated when absent)\n          \
+     tenant plugin-installations list --tenant <tenant_id>   (--authority cluster, the tenant root; every installation, never paged)\n          \
+     tenant plugin-installations show --tenant <tenant_id> <installation_id>   (--authority cluster, the tenant root; its ETag \"r<generation>\")\n          \
      trust show\n          \
      trust get\n          \
      trust apply --file <policy.json> [--dry-run] [--idempotency-key <key>] [--timestamp <envelope.dsse.json>]   (reads first, writes only a change under If-Match = the generation read; --dry-run: the RFC 6902 diff, no write, validated_by none: the node has no trust validate route)\n          \
@@ -370,6 +376,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      plugins staged show <sha256:…>   (a staged artifact's identity and configuration descriptor)\n          \
      plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>] [--idempotency-key <key>] [--wait[=<seconds>]]   (default generation 0; key generated when absent; --wait polls the answer's operation as operations show --wait does)\n          \
      plugins staged delete <sha256:…> [--idempotency-key <key>]   (a staged artifact no installation references; key generated when absent)\n          \
+     plugins installations list [--page-size <n>] [--cursor <cursor>]   (one page; the next cursor goes to stderr)\n          \
      plugins installations show <installation_id>\n          \
      plugins installations set-state <installation_id> --desired enabled|disabled --if-match <revision> [--idempotency-key <key>] [--wait[=<seconds>]]   (the revision show reports; key generated when absent; --wait as for plugins install)\n          \
      plugins installations remove <installation_id> [--teardown drain|cancel] [--idempotency-key <key>]   (default drain; key generated when absent)\n          \
@@ -622,6 +629,21 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
         "namespace backup-policies verify",
         "namespaces.backup_policies.verify",
     ),
+    // S2.19 slice C17: the on-demand backup and the tenant plugin installations (cluster authority)
+    ("namespace backups create", "namespaces.backups.create"),
+    ("namespace backups show", "namespaces.backups.get"),
+    (
+        "tenant plugin-installations create",
+        "tenants.plugin_installations.create",
+    ),
+    (
+        "tenant plugin-installations list",
+        "tenants.plugin_installations.list",
+    ),
+    (
+        "tenant plugin-installations show",
+        "tenants.plugin_installations.get",
+    ),
     ("trust show", "system.trust.get"),
     // S2.19 slice 13: the declarative read, and the apply that reads first and writes only a change
     ("trust get", "system.trust.get"),
@@ -662,6 +684,10 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     (
         "plugins staged delete",
         "system.plugin_packages.staged.delete",
+    ),
+    (
+        "plugins installations list",
+        "system.plugin_installations.list",
     ),
     (
         "plugins installations show",
@@ -752,6 +778,14 @@ pub(crate) enum Command {
         artifact: String,
         /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
         key: Option<String>,
+    },
+    /// `plugins installations list [--page-size <n>] [--cursor <cursor>]` (S2.19 slice C17): `GET
+    /// /v1/system/plugin-installations` with the query words given; the next page's cursor goes to stderr.
+    InstallationList {
+        /// `page_size`, decimal digits as given (the server refuses a value outside `1..=500`).
+        page_size: Option<String>,
+        /// `cursor`, the opaque `next_cursor` of an earlier page.
+        cursor: Option<String>,
     },
     /// `plugins installations show <installation_id>` (S2.19 slice 9): `GET
     /// /v1/system/plugin-installations/{installation_id}`.
@@ -1288,6 +1322,53 @@ pub(crate) enum Command {
         seq: u64,
         /// The base64 DER SubjectPublicKeyInfo, checked against [`TRUST_ANCHOR_LEN`]'s form.
         trust_anchor: String,
+    },
+    /// `namespace backups create --namespace <ns_…> --policy <bp_…> [--idempotency-key <key>]` (S2.19 slice C17): `POST
+    /// /v1/namespaces/{namespace_id}/backups` with the `BackupCreate` body `{"policy_id"}`, no `If-Match` (the row has
+    /// no revision rule), at cluster authority only. It opens the policy's next Full checkpoint (a 202).
+    BackupCreate {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `bp_…` text.
+        policy: String,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `namespace backups show --namespace <ns_…> <ck_…>` (S2.19 slice C17): `GET
+    /// /v1/namespaces/{namespace_id}/backups/{checkpoint_id}`, at cluster authority only.
+    BackupShow {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `ck_…` text.
+        checkpoint: String,
+    },
+    /// `tenant plugin-installations create --tenant <tn_…> <sha256:…> --hooks <hook>[,<hook>]...
+    /// [--idempotency-key <key>]` (S2.19 slice C17): `POST /v1/tenants/{tenant_id}/plugin-installations` with the
+    /// `TenantInstallationCreate` body ([`tenant_install_body`]). No `If-Match`: the row's revision rule is `create`,
+    /// whose agent answers any tag 412. At cluster authority only.
+    TenantInstallationCreate {
+        /// The canonical `tn_…` text.
+        tenant: String,
+        /// The admitted release, canonical `sha256:<hex>` text.
+        artifact: String,
+        /// The hooks its bindings may subscribe: 1-26 distinct names of the schema's form, in the order given.
+        hooks: Vec<String>,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `tenant plugin-installations list --tenant <tn_…>` (S2.19 slice C17): `GET
+    /// /v1/tenants/{tenant_id}/plugin-installations`, at cluster authority only (no query: the row takes none).
+    TenantInstallationList {
+        /// The canonical `tn_…` text.
+        tenant: String,
+    },
+    /// `tenant plugin-installations show --tenant <tn_…> <in_…>` (S2.19 slice C17): `GET
+    /// /v1/tenants/{tenant_id}/plugin-installations/{installation_id}`, at cluster authority only.
+    TenantInstallationShow {
+        /// The canonical `tn_…` text.
+        tenant: String,
+        /// The canonical `in_…` text.
+        installation: String,
     },
     /// `system health show` (S6-R12): `GET /v1/system/health`.
     SystemHealthShow,
@@ -2605,6 +2686,27 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::BackupPolicyShow { namespace, policy } => {
             Some(format!("{}/{policy}", backup_policies_path(namespace)))
         }
+        // S2.19 slice C17: the IDs were checked at parse (canonical `ns_…`, `ck_…`, `tn_…`, `in_…`), never
+        // percent-encoded; the page size and cursor are checked words
+        Command::BackupShow {
+            namespace,
+            checkpoint,
+        } => Some(format!("{}/{checkpoint}", backups_path(namespace))),
+        Command::TenantInstallationList { tenant } => Some(tenant_installations_path(tenant)),
+        Command::TenantInstallationShow {
+            tenant,
+            installation,
+        } => Some(format!(
+            "{}/{installation}",
+            tenant_installations_path(tenant)
+        )),
+        Command::InstallationList { page_size, cursor } => Some(with_query(
+            INSTALLATIONS_PATH,
+            &[
+                (PARAM_PAGE_SIZE, page_size.as_deref()),
+                (PARAM_CURSOR, cursor.as_deref()),
+            ],
+        )),
         Command::NodeShow(None)
         | Command::NodeRoles(None)
         | Command::NodeServices(None)
@@ -2648,6 +2750,8 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::BucketIntegritySet { .. }
         | Command::BackupPolicyCreate { .. }
         | Command::BackupPolicyVerify { .. }
+        | Command::BackupCreate { .. }
+        | Command::TenantInstallationCreate { .. }
         | Command::Install { .. }
         | Command::ServiceUpgradePlan { .. }
         | Command::ServiceUpgradeStart { .. }
@@ -3156,6 +3260,70 @@ fn backup_policies_path(namespace: &str) -> String {
     format!("/v1/namespaces/{namespace}/backup-policies")
 }
 
+/// `namespaces.backups.create`'s path (S2.19 slice C17), the prefix of the get path, for a checked `ns_…` text.
+fn backups_path(namespace: &str) -> String {
+    format!("/v1/namespaces/{namespace}/backups")
+}
+
+/// `tenants.plugin_installations.create` and `.list`'s path (S2.19 slice C17), the prefix of the get path, for a
+/// checked `tn_…` text.
+fn tenant_installations_path(tenant: &str) -> String {
+    format!("/v1/tenants/{tenant}/plugin-installations")
+}
+
+/// A `ck_…` argument (S2.19 slice C17): the canonical SEAM-02 text only, so no value can reshape the path.
+fn checkpoint_id(s: &str) -> Result<String, String> {
+    CheckpointId::parse_text(s)
+        .map(|_| s.to_owned())
+        .map_err(|_| format!("{s} is not a backup checkpoint ID (ck_…)"))
+}
+
+/// A `tenant plugin-installations` verb's `--tenant` (S2.19 slice C17): required, the canonical `tn_…` text only.
+fn tenant_arg(verb: &str, v: Option<&str>) -> Result<String, String> {
+    let t =
+        v.ok_or_else(|| format!("tenant plugin-installations {verb} needs --tenant <tenant_id>"))?;
+    TenantId::parse_text(t)
+        .map(|_| t.to_owned())
+        .map_err(|_| format!("--tenant {t} is not a tenant ID (tn_…)"))
+}
+
+/// The most hooks `TenantInstallationCreate.allowed_hooks` takes (its schema's `maxItems`).
+pub(crate) const MAX_ALLOWED_HOOKS: usize = 26;
+
+/// `--hooks` (S2.19 slice C17): `TenantInstallationCreate.allowed_hooks`, a comma-separated list of 1 to
+/// [`MAX_ALLOWED_HOOKS`] distinct names, each of the schema's form `^[a-z]+(\.[a-z-]+)+$`; which hooks are
+/// subscribable is the server's to judge.
+fn hooks_arg(v: &str) -> Result<Vec<String>, String> {
+    let well_formed = |h: &str| {
+        let mut parts = h.split('.');
+        let head = parts.next().unwrap_or("");
+        let rest: Vec<&str> = parts.collect();
+        !head.is_empty()
+            && head.bytes().all(|b| b.is_ascii_lowercase())
+            && !rest.is_empty()
+            && rest
+                .iter()
+                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'))
+    };
+    let hooks: Vec<String> = v.split(',').map(str::to_owned).collect();
+    if let Some(bad) = hooks.iter().find(|h| !well_formed(h)) {
+        return Err(format!(
+            "--hooks: {bad:?} is not a hook name (lowercase words joined by dots, as put.admit)"
+        ));
+    }
+    if hooks.len() > MAX_ALLOWED_HOOKS {
+        return Err(format!(
+            "--hooks names {} hooks; at most {MAX_ALLOWED_HOOKS}",
+            hooks.len()
+        ));
+    }
+    let distinct: std::collections::BTreeSet<&str> = hooks.iter().map(String::as_str).collect();
+    if distinct.len() != hooks.len() {
+        return Err("--hooks names a hook twice".to_owned());
+    }
+    Ok(hooks)
+}
+
 /// The time policy's `--if-match` (S2.19 slice 16): `0` (no policy yet: the agent's `is_system_write_row` takes `"r0"`
 /// on this row) or a generation in SEAM-02's text form; sent as `"r<n>"`.
 fn time_policy_generation(g: &str) -> Result<u64, String> {
@@ -3400,6 +3568,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let (mut not_after, mut frontend) = (None, None);
     // S2.19 slice 16: `namespace backup-policies verify`'s checkpoint and trust anchor
     let (mut verify_seq, mut trust_anchor) = (None, None);
+    // S2.19 slice C17: `tenant plugin-installations create`'s hooks and `namespace backups create`'s policy
+    let (mut hooks_flag, mut backup_policy) = (None, None);
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -3541,6 +3711,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--frontend" => &mut frontend,
             "--seq" => &mut verify_seq,
             "--trust-anchor" => &mut trust_anchor,
+            "--hooks" => &mut hooks_flag,
+            "--policy" => &mut backup_policy,
             _ if a.starts_with("--") => return Err(format!("unknown option {a}")),
             _ => {
                 words.push(a);
@@ -3656,6 +3828,18 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--seq and --trust-anchor belong to `namespace backup-policies verify` only".to_owned(),
         );
     }
+    // S2.19 slice C17: the two creates take the key; each takes its own option, which no other verb takes
+    let tenant_install = matches!(
+        words.as_slice(),
+        ["tenant", "plugin-installations", "create", _]
+    );
+    let backup_create = matches!(words.as_slice(), ["namespace", "backups", "create"]);
+    if hooks_flag.is_some() && !tenant_install {
+        return Err("--hooks belongs to `tenant plugin-installations create` only".to_owned());
+    }
+    if backup_policy.is_some() && !backup_create {
+        return Err("--policy belongs to `namespace backups create` only".to_owned());
+    }
     let registering = matches!(words.as_slice(), ["console", "register"]);
     if !registering && (url, ca_sha256, spki_sha256, groups) != (None, None, None, None) {
         return Err(
@@ -3733,7 +3917,9 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         || pb_keyed
         || s16_file
         || sys_keyed
-        || limits_set;
+        || limits_set
+        || tenant_install
+        || backup_create;
     // S2.14: `api call` takes the three options its registry row reads (call::parse checks each against the row)
     let calling = matches!(words.as_slice(), ["api", "call", ..]);
     if !matches!(words.as_slice(), ["trust", "update"])
@@ -3767,7 +3953,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
              `console register`, `upgrades plan|start`, `accounts create`, `accounts disable`, `user create`, \
              `plugins staged delete`, `plugins installations set-state|remove|revoke`, `namespace security-profile set|role-bindings grant|role-bindings revoke`, \
              `bucket plugin-bindings create|enable|disable|config set`, `system time-policy set`, \
-             `bucket integrity set`, `namespace backup-policies create`, \
+             `bucket integrity set`, `namespace backup-policies create`, `namespace backups create`, \
+             `tenant plugin-installations create`, \
              `system membership declare|drain|remove`, `system role-bindings grant`, `system ingress-groups apply` and `tenant|namespace|user limits set`"
                 .to_owned(),
         );
@@ -4237,6 +4424,10 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 .to_string(),
             key: valid_key(key)?,
         },
+        (["plugins", "installations", "list"], None) => Command::InstallationList {
+            page_size: page_size.map(page_size_word).transpose()?,
+            cursor: cursor.map(cursor_word).transpose()?,
+        },
         (["plugins", "installations", "show", id], None) => {
             Command::InstallationShow(installation_id(id)?)
         }
@@ -4541,6 +4732,50 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 trust_anchor: trust_anchor_arg(a)?,
             }
         }
+        // S2.19 slice C17: the on-demand backup and its checkpoint; each ID checked before any path is built
+        (["namespace", "backups", "create"], None) => {
+            let namespace = ns_arg("backups create", namespace)?;
+            let Some(p) = backup_policy else {
+                return Err("namespace backups create needs --policy <policy_id>".to_owned());
+            };
+            Command::BackupCreate {
+                namespace,
+                policy: backup_policy_id(p)?,
+                key: valid_key(key)?,
+            }
+        }
+        (["namespace", "backups", "show", id], None) => Command::BackupShow {
+            namespace: ns_arg("backups show", namespace)?,
+            checkpoint: checkpoint_id(id)?,
+        },
+        // S2.19 slice C17: a tenant's plugin installations; the release by digest only (never a name)
+        (["tenant", "plugin-installations", "create", artifact], None) => {
+            let tenant = tenant_arg("create", tenant)?;
+            let artifact = nv_stx_types::ArtifactDigest::from_str(artifact)
+                .map_err(|_| {
+                    format!("{artifact} is not a sha256:<64 lowercase hex> artifact digest")
+                })?
+                .to_string();
+            let Some(h) = hooks_flag else {
+                return Err(
+                    "tenant plugin-installations create needs --hooks <hook>[,<hook>]..."
+                        .to_owned(),
+                );
+            };
+            Command::TenantInstallationCreate {
+                tenant,
+                artifact,
+                hooks: hooks_arg(h)?,
+                key: valid_key(key)?,
+            }
+        }
+        (["tenant", "plugin-installations", "list"], None) => Command::TenantInstallationList {
+            tenant: tenant_arg("list", tenant)?,
+        },
+        (["tenant", "plugin-installations", "show", id], None) => Command::TenantInstallationShow {
+            tenant: tenant_arg("show", tenant)?,
+            installation: installation_id(id)?,
+        },
         (["plugins", "install", artifact], None) => {
             let artifact = nv_stx_types::ArtifactDigest::from_str(artifact)
                 .map_err(|_| {
@@ -4773,11 +5008,15 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     if (page_size.is_some() || cursor.is_some())
         && !matches!(
             command,
-            Command::SystemAuditList { .. } | Command::SystemLogsList { .. } | Command::Search(_)
+            Command::SystemAuditList { .. }
+                | Command::SystemLogsList { .. }
+                | Command::Search(_)
+                | Command::InstallationList { .. }
         )
     {
         return Err(
-            "--page-size and --cursor belong to `system audit list`, `system logs list` and `search` only"
+            "--page-size and --cursor belong to `system audit list`, `system logs list`, `search` and `plugins \
+             installations list` only"
                 .to_owned(),
         );
     }
@@ -4805,6 +5044,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             | Command::BackupPolicyCreate { .. }
             | Command::BackupPolicyShow { .. }
             | Command::BackupPolicyVerify { .. }
+            | Command::BackupCreate { .. }
+            | Command::BackupShow { .. }
     );
     // S2.19 slice 15: the plugin binding verbs take --namespace and --bucket-id (the tenant is the caller's own)
     let pb_verb = matches!(
@@ -4826,10 +5067,18 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 | Command::Inventory(_)
                 | Command::LimitsSet { .. }
         )
+        // S2.19 slice C17: the `tenant plugin-installations` verbs take --tenant, never --namespace
+        && !(namespace.is_none()
+            && matches!(
+                command,
+                Command::TenantInstallationCreate { .. }
+                    | Command::TenantInstallationList { .. }
+                    | Command::TenantInstallationShow { .. }
+            ))
     {
         return Err(
             "--tenant and --namespace belong to `search`, `index list`, `bucket versions`, the `tenant`, \
-             `namespace`, `bucket` and `user` show and list verbs and the `tenant`, `namespace` and `user` limits verbs only (--namespace also to `racks snapshot`, `racks watch`, `metrics`, \
+             `namespace`, `bucket` and `user` show and list verbs and the `tenant`, `namespace` and `user` limits verbs only (--tenant also to the `tenant plugin-installations` verbs; --namespace also to `racks snapshot`, `racks watch`, `metrics`, \
              `bucket integrity show|set`, the `namespace` verbs and the `bucket plugin-bindings` verbs, whose tenant is the caller's own)"
                 .to_owned(),
         );
@@ -6421,7 +6670,9 @@ pub(crate) fn run_paced(
         | Command::LimitsSet { key, .. }
         | Command::TimePolicySet { key, .. }
         | Command::BucketIntegritySet { key, .. }
-        | Command::BackupPolicyCreate { key, .. } => {
+        | Command::BackupPolicyCreate { key, .. }
+        | Command::BackupCreate { key, .. }
+        | Command::TenantInstallationCreate { key, .. } => {
             // S2.19 slices 11, 13, 14, 15 and 16: the profile, ingress group, limits, binding create or config, time
             // policy, bucket integrity or backup policy file's exact bytes, read (and held to the row's bound) before
             // anything is sent
@@ -6869,6 +7120,16 @@ pub(crate) fn run_paced(
                 && let Some(c) = serde_json::from_slice::<AuditListView>(&body)
                     .ok()
                     .and_then(|v| v.next_cursor)
+            {
+                let _ = writeln!(err, "next cursor: {c}");
+            }
+            // S2.19 slice C17: as the audit list, the installation list's next cursor goes to stderr
+            if matches!(command, Command::InstallationList { .. })
+                && (200..300).contains(&status)
+                && let Some(c) =
+                    serde_json::from_slice::<nv_stx_mgmt_api::installation::InstallationList>(&body)
+                        .ok()
+                        .and_then(|v| v.next_cursor)
             {
                 let _ = writeln!(err, "next cursor: {c}");
             }
@@ -7540,6 +7801,32 @@ pub(crate) fn installation_request(command: &Command) -> Option<InstallationRequ
                 file.display()
             ),
         ),
+        // S2.19 slice C17: the typed bodies, each held to its row's bound; no If-Match (the backup row has no revision
+        // rule, the tenant installation row's `create` rule answers any tag 412)
+        Command::BackupCreate {
+            namespace, policy, ..
+        } => (
+            Method::Post,
+            backups_path(namespace),
+            None,
+            Some(backup_create_body(policy)?),
+            format!("namespace backups create --namespace {namespace} --policy {policy}"),
+        ),
+        Command::TenantInstallationCreate {
+            tenant,
+            artifact,
+            hooks,
+            ..
+        } => (
+            Method::Post,
+            tenant_installations_path(tenant),
+            None,
+            Some(tenant_install_body(artifact, hooks)?),
+            format!(
+                "tenant plugin-installations create --tenant {tenant} {artifact} --hooks {}",
+                hooks.join(",")
+            ),
+        ),
         Command::BackupPolicyVerify {
             namespace,
             policy,
@@ -7578,6 +7865,31 @@ pub(crate) fn install_body(
         "desired_state": nv_stx_mgmt_api::installation::DESIRED_ACTIVE,
     }))
     .ok()
+}
+
+/// The largest `TenantInstallationCreate` the tenant installation create takes (S2.19 slice C17; held equal to its row).
+pub(crate) const TENANT_INSTALL_MAX_BYTES: usize = 4096;
+/// The largest `BackupCreate` the on-demand backup takes (S2.19 slice C17; held equal to its row).
+pub(crate) const BACKUP_CREATE_MAX_BYTES: usize = 512;
+
+/// The `tenant plugin-installations create` body (S2.19 slice C17): SEAM-16's `TenantInstallationCreate`, the release
+/// by digest and the hooks its bindings may subscribe (`automatic_bucket_activation` absent: never true). `None` when it
+/// does not encode or is over [`TENANT_INSTALL_MAX_BYTES`] (26 hooks of the schema's form always fit).
+pub(crate) fn tenant_install_body(artifact: &str, hooks: &[String]) -> Option<Vec<u8>> {
+    serde_json::to_vec(&serde_json::json!({
+        "release_digest": artifact,
+        "allowed_hooks": hooks,
+    }))
+    .ok()
+    .filter(|b| b.len() <= TENANT_INSTALL_MAX_BYTES)
+}
+
+/// The `namespace backups create` body (S2.19 slice C17): `BackupCreate`, `{"policy_id": "<bp_…>"}`. `None` when it
+/// does not encode or is over [`BACKUP_CREATE_MAX_BYTES`] (a canonical `bp_…` text always fits).
+pub(crate) fn backup_create_body(policy: &str) -> Option<Vec<u8>> {
+    serde_json::to_vec(&serde_json::json!({ "policy_id": policy }))
+        .ok()
+        .filter(|b| b.len() <= BACKUP_CREATE_MAX_BYTES)
 }
 
 /// The `service-upgrades plan` body (S2.2 task 7b): a `ServiceUpgradePlanRequest` for a staged native dependency or

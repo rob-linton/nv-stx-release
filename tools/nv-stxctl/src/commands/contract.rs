@@ -137,14 +137,7 @@ use Source::Registry;
 /// The operations with no command, each with its reason. A later slice that adds a command removes its entry: the
 /// contract fails while both exist.
 pub(super) const ALLOWLIST: &[Allow] = &[
-    // the route registry: 34
-    allow(
-        Registry,
-        "system.plugin_installations.list",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7 3e's installation list, #2657, landed after slice 1)",
-    ),
+    // the route registry: 14
     allow(
         Registry,
         "system.kms.admin_requests.create",
@@ -199,25 +192,19 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
          a later slice",
     ),
+    // S3.6 slice 4: a tenant user's S3 key revoke, cluster authority only, reachable through `api call --authority
+    // cluster` until a later slice adds its verb
+    allow(
+        Registry,
+        "tenants.users.s3_credentials.revoke",
+        ApiCallOnly,
+        Some("a later slice"),
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         a later slice",
+    ),
     allow(
         Registry,
         "tenants.usage.get",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
-         slice 1)",
-    ),
-    allow(
-        Registry,
-        "namespaces.backups.create",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
-         slice 1)",
-    ),
-    allow(
-        Registry,
-        "namespaces.backups.get",
         ApiCallOnly,
         Some("a later slice"),
         "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
@@ -254,30 +241,6 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         Some("a later slice"),
         "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.9 G3's binding config \
          options query, landed after slice 1)",
-    ),
-    allow(
-        Registry,
-        "tenants.plugin_installations.create",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7's tenant installation \
-         create, #2394, landed after slice 1)",
-    ),
-    allow(
-        Registry,
-        "tenants.plugin_installations.get",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S3.6 task 1's tenant \
-         installation reads landed after slice 1)",
-    ),
-    allow(
-        Registry,
-        "tenants.plugin_installations.list",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S3.6 task 1's tenant \
-         installation reads landed after slice 1)",
     ),
     // /dev/v1: 13
     // Test-clock slice (c) of SEAM-06: the card's development test-clock script; its console verb is a later slice

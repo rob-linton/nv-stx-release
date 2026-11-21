@@ -26,6 +26,7 @@
     "checkpoint_id": { "type": "string", "pattern": "^ck_[0-9a-hjkmnp-tv-z]{26}$" },
     "restore_id": { "type": "string", "pattern": "^rd_[0-9a-hjkmnp-tv-z]{26}$" },
     "user_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" },
+    "credential_id": { "type": "string", "pattern": "^cr_[0-9a-hjkmnp-tv-z]{26}$" },
     "key_id": { "type": "string", "pattern": "^ky_[0-9a-hjkmnp-tv-z]{26}$" }
   },
   "routes": [
@@ -2917,6 +2918,32 @@
       "openapi": {
         "summary": "Add one S3 credential to an existing user of the path's tenant, in a namespace the user is an Active member of (S3.6 slice 3; SEAM-14 owner rulings Q1-Q5 of 20 November 2026; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.tenant_user.s3_credential.create). Cluster authority only. A system-home super administrator only (mgmt:tenants.users.s3_credentials.create through an Active System system.super-admin binding; the tenant administrator's, namespace.admin's and the user's own grants are deferred, SEAM-14 line 3047): any other caller, a tenant-home principal and the tenant's root included, is 403, decided before the user is looked up. The body is namespace_id only (any other field is 400). One CP-019 transaction reads the namespace's own record and, locked, the user's membership in it (another tenant's namespace, a user of another tenant, absent from the namespace or not an Active member are the concealed 404, nothing written), writes the credential and its index (never the user), the namespace's T1 audit event (auz.s3_credential.created) and the actor's idempotency record. The secret is returned once; a replay answers the same credential with secret null and secret_status already_delivered. Without a sealing key the request is 503 and nothing is created. Idempotency-Key is required",
         "success": { "status": 201, "description": "The credential's ID, the access key ID and, the first time only, the secret" },
+        "problems": [400, 401, 403, 404, 409, 413, 421, 422, 500, 503]
+      }
+    },
+    {
+      "operation": "tenants.users.s3_credentials.revoke",
+      "method": "POST",
+      "path_template": "/v1/tenants/{tenant_id}/users/{user_id}/s3-credentials/{credential_id}/revoke",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:tenants.users.s3_credentials.revoke" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 1024 },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B03",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 148,
+      "request_schema": "TenantUserS3CredentialRevoke",
+      "response_schema": "TenantUserS3CredentialRevoked",
+      "openapi": {
+        "summary": "Revoke one S3 credential of an existing user of the path's tenant, in the namespace the body names (S3.6 slice 4, EN-D2-07; SEAM-14 owner rulings Q1-Q6 of 20 November 2026 with Q1 as amended; SEAM-03 owner rulings 14a and 14d; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.tenant_user.s3_credential.revoke). Cluster authority only. A system-home super administrator only (mgmt:tenants.users.s3_credentials.revoke through an Active System system.super-admin binding; the tenant administrator's, namespace.admin's and the user's own grants are deferred, SEAM-14 line 3047): any other caller, a tenant-home principal and the tenant's root included, is 403, decided before the credential is looked up. The body is namespace_id only (any other field is 400). One CP-019 transaction reads the namespace's own record and, locked, the credential's index, the credential it names and the user's membership (another tenant's namespace, another user's credential, a credential not in the namespace, a user absent from it or not an Active member are the concealed 404, nothing written), moves the credential to revoked (never out of revoked), and writes the namespace's T1 audit event (auz.s3_credential.revoked) and the actor's idempotency record. A credential already revoked under a new Idempotency-Key writes no credential record and is audited once with already_revoked; the same key replays the original answer. New SigV4 requests with the key are refused within 5 s (the lb grant cache bound). Idempotency-Key is required",
+        "success": { "status": 200, "description": "The credential's ID, its access key ID and state revoked; the same for a credential already revoked" },
         "problems": [400, 401, 403, 404, 409, 413, 421, 422, 500, 503]
       }
     },
