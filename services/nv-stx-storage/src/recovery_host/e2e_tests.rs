@@ -15,6 +15,14 @@
 //! → the build released on the session → CP-005's builder: OpenCheckpoint, ReadSnapshot, the snapshot, inventory and
 //! manifest puts, ProposeCheckpoint → Accepted, sealed → GET `accepted` with the A-commit's digest and TSO → the seal
 //! `ckpt/<seq>.seal` reads back as the acceptance → the manifest `ckpt/<seq>-<ck>.mf` reads back as CP-005 sent it.
+//!
+//! S4.18 T2-1e-1b, the same flow over REAL CP-014 pools (`Pooled`): objects written through the PUT path onto six
+//! temp pools, their RecordDirectory rows (grouped, family `0xE7`) named by the snapshot, each record's image fetched
+//! (`FetchRecords`, the product's `read_whole` on the pools) and put as its `rec/` parts by CP-005's real builder; the
+//! kernel's A13 holds the inventory and data to what it served. Checked against independent reads: each record read
+//! from the pools again and imaged with SEAM-04 `record_image_v1` (its payload the PUT's body), the inventory part and
+//! every `rec/` part read back from the repository, and the verify route's checks (`verify_seal`,
+//! `verify_sealed_manifest`, `verify_repository_object`) over the seal, manifest, inventory and `rec/` objects.
 #![allow(
     clippy::expect_used,
     clippy::unwrap_used,
@@ -28,17 +36,27 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
+use nv_stx_backup::container::{self, ObjectKind};
+use nv_stx_backup::inventory::{self, Entry};
+use nv_stx_backup::verify::{
+    RepositoryReport, RepositoryScope, TrailerCrypto, TrustAnchor, data_record_key,
+    inventory_part_key, manifest_key, seal_key, verify_repository_object, verify_seal,
+    verify_sealed_manifest,
+};
 use nv_stx_cp_005_backup::provider::{ProviderConfig, serve_one};
 use nv_stx_cp_019_tikv_metadata::backup_ticket::{
     OpenFacts, OpenedTicket, TicketOpen, TicketRequest,
 };
 use nv_stx_cp_019_tikv_metadata::lb_adapter::backup_read::{CheckpointAsk, PolicyAsk};
 use nv_stx_cp_019_tikv_metadata::test_doubles::backup_accept::RELEASE;
+use nv_stx_encoded_store::store::EncodedStore;
 use nv_stx_errors::ErrorCode;
 use nv_stx_metadata::authority::{
     CheckpointKey, MdError, MetadataScope, OutboxPosition, Record, RecordKey, ScopePurpose,
 };
 use nv_stx_metadata::records::backup_state::{BarrierBody, Checkpoint, CheckpointState, KIND_FULL};
+use nv_stx_metadata::records::record_directory::RecordDirectoryEntry;
 use nv_stx_mgmt_api::dispatch::{self, DispatchRequest, ScopeKind, ScopeRef};
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::generation::NamespaceEpoch;
@@ -47,12 +65,12 @@ use nv_stx_types::id::{BackupPolicyId, CommitId};
 use super::runs::{BackupRuns, CheckpointStarter};
 use super::*;
 use crate::exec::audit_sealer::run_tests::ctx as home_ctx;
-use crate::exec::repository_write::tests::e2e::{Real, Refuse};
+use crate::exec::repository_write::tests::e2e::{Pooled, Real, Refuse};
 use crate::recovery_methods::tests as rm;
 use crate::recovery_methods::{CheckpointPort as _, StorageRecoveryMethods};
 use crate::scc_metadata::backups::{self, BackupOps, OpenEvent};
 
-type Methods = StorageRecoveryMethods<Real<Refuse>>;
+type Methods<S = Refuse> = StorageRecoveryMethods<Real<S>>;
 
 const NOW_MS: i128 = 1_800_000_000_000;
 const RID: [u8; 16] = [0x52; 16];
@@ -86,11 +104,11 @@ fn md_scope() -> MetadataScope {
 
 /// Scripted CP-019 over the session's own in-memory store: the open answers `rm::ticket`'s ticket and writes its
 /// `Open` Checkpoint row, the read is the stored row.
-struct Ops {
-    methods: Arc<Methods>,
+struct Ops<S = Refuse> {
+    methods: Arc<Methods<S>>,
 }
 
-impl BackupOps for Ops {
+impl<S: EncodedStore> BackupOps for Ops<S> {
     fn admitted(&self) -> bool {
         true
     }
@@ -233,7 +251,7 @@ fn request(op: &str, s: NamespaceScope, body: String) -> DispatchRequest {
     }
 }
 
-fn get_view(ops: &Ops, s: NamespaceScope, ck: &str) -> serde_json::Value {
+fn get_view<S: EncodedStore>(ops: &Ops<S>, s: NamespaceScope, ck: &str) -> serde_json::Value {
     let mut r = request(
         dispatch::OPERATION_BACKUP_GET,
         s,
@@ -247,19 +265,64 @@ fn get_view(ops: &Ops, s: NamespaceScope, ck: &str) -> serde_json::Value {
 
 #[test]
 fn s418_t21d3b_m3_the_owners_create_opens_dispatches_builds_and_the_get_shows_it_accepted() {
+    let (methods, _) = create_build_get("m3", Real::in_memory("t21d3b-m3"));
+    let w = &methods.writer;
+    let binding = w.binding.lock().unwrap().clone().expect("a put");
+
+    // 5. the seal the kernel stored after acceptance reads back as the acceptance of this checkpoint
+    let seal = w
+        .read_stored(&binding, rm::SEAL)
+        .unwrap()
+        .expect("the seal");
+    // (T2-1d-3a) the seal is an NXBK kind-8 container whose body is the acceptance
+    let c = nv_stx_backup::container::decode(&seal, &crate::recovery_methods::sha256).unwrap();
+    assert_eq!(c.header.kind, nv_stx_backup::container::ObjectKind::Seal);
+    let acc =
+        <nv_stx_backup::wire::Acceptance as prost::Message>::decode(c.body.as_slice()).unwrap();
+    assert_eq!(
+        (acc.checkpoint_id.as_slice(), acc.seq),
+        (rm::CK.as_slice(), 1)
+    );
+
+    // 6. the manifest reads back exactly as CP-005's builder sent it
+    let sent = w
+        .sent
+        .lock()
+        .unwrap()
+        .get(rm::MF)
+        .cloned()
+        .expect("a manifest put");
+    assert_eq!(w.read_stored(&binding, rm::MF).unwrap(), Some(sent));
+    assert!(
+        w.answers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(k, replayed)| k == rm::MF && !replayed)
+    );
+}
+
+/// The M3 flow over `port` (steps 1-4 of the module docs): storage's real host methods over it, CP-005's real provider
+/// on a temp socket (`tag`), the owner's create (202 `open`), the GET before the build (`open`), the build released on
+/// the session, and the GET after it, which must be `accepted` with the A-commit's digest and TSO. The methods (the
+/// session is closed and the provider joined) and the storage leaf's DER (the verify's trust anchor).
+fn create_build_get<S: EncodedStore + Send + Sync + 'static>(
+    tag: &str,
+    port: Real<S>,
+) -> (Arc<Methods<S>>, Vec<u8>) {
     // storage's real host methods over the real-writer port, the attempts shared with the create handler's runs
     let s = *home_ctx().scope();
     let runs = Arc::new(BackupRuns::default());
-    let (_, _, sealer, _) = rm::leaf();
+    let (leaf_der, _, sealer, _) = rm::leaf();
     let methods = Arc::new(StorageRecoveryMethods::new(
         runs.attempts(),
-        Real::in_memory("t21d3b-m3"),
+        port,
         RELEASE,
         Some(Arc::new(sealer)),
     ));
 
     // CP-005's real provider on a temp socket; storage's session to it, attached to the runs as the start does
-    let d = tmp("m3");
+    let d = tmp(tag);
     let uid = own_uid(&d);
     let sock = d.join("nvpv.sock");
     let l = UnixListener::bind(&sock).unwrap();
@@ -350,43 +413,507 @@ fn s418_t21d3b_m3_the_owners_create_opens_dispatches_builds_and_the_get_shows_it
         rm::COMMIT_TS.to_string().as_str()
     );
 
-    // 5. the seal the kernel stored after acceptance reads back as the acceptance of this checkpoint
-    let w = &methods.writer;
-    let binding = w.binding.lock().unwrap().clone().expect("a put");
-    let seal = w
-        .read_stored(&binding, rm::SEAL)
-        .unwrap()
-        .expect("the seal");
-    // (T2-1d-3a) the seal is an NXBK kind-8 container whose body is the acceptance
-    let c = nv_stx_backup::container::decode(&seal, &crate::recovery_methods::sha256).unwrap();
-    assert_eq!(c.header.kind, nv_stx_backup::container::ObjectKind::Seal);
-    let acc =
-        <nv_stx_backup::wire::Acceptance as prost::Message>::decode(c.body.as_slice()).unwrap();
-    assert_eq!(
-        (acc.checkpoint_id.as_slice(), acc.seq),
-        (rm::CK.as_slice(), 1)
-    );
-
-    // 6. the manifest reads back exactly as CP-005's builder sent it
-    let sent = w
-        .sent
-        .lock()
-        .unwrap()
-        .get(rm::MF)
-        .cloned()
-        .expect("a manifest put");
-    assert_eq!(w.read_stored(&binding, rm::MF).unwrap(), Some(sent));
-    assert!(
-        w.answers
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(k, replayed)| k == rm::MF && !replayed)
-    );
-
     drop(host);
     provider.join().unwrap();
     let _ = std::fs::remove_dir_all(&d);
+    (methods, leaf_der)
+}
+
+/// A deterministic pseudo-random body of `len` bytes (xorshift64 from `seed`), so no record repeats another.
+fn body_of(len: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        })
+        .collect()
+}
+
+/// The verifier's crypto (CP-005's and nv-stxctl's is the same aws-lc-rs).
+struct Crypto;
+
+impl TrailerCrypto for Crypto {
+    fn sha256(&self, b: &[u8]) -> [u8; 32] {
+        crate::recovery_methods::sha256(b)
+    }
+    fn verify_es256(&self, point: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+        UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, point)
+            .verify(msg, sig)
+            .is_ok()
+    }
+}
+
+/// After [`create_build_get`] over `methods` (accepted): every published row's record, read from the pools again and
+/// imaged, is the inventory's entry (SHA-256 of the image, `stored_length`, explicit none, its domain) and its `rec/`
+/// parts read back and concatenate to the image, whose payload is the PUT's body (`bodies`, in row order); the seal,
+/// manifest, inventory and every `rec/` part verify under the storage leaf `leaf` as the verify route checks them.
+/// Answers the `rec/` part count of each record, in row order.
+fn backed_up_whole(
+    methods: &StorageRecoveryMethods<Pooled>,
+    leaf: &[u8],
+    rows: &[(Vec<u8>, RecordDirectoryEntry)],
+    bodies: &[&[u8]],
+) -> Vec<u32> {
+    let sha = crate::recovery_methods::sha256;
+    let w = &methods.writer;
+    let b = w.binding.lock().unwrap().clone().expect("a put");
+    let ck = nv_stx_types::id::CheckpointId::from_bytes(rm::CK).unwrap();
+    let get = |key: &str| {
+        w.read_stored(&b, key)
+            .unwrap()
+            .unwrap_or_else(|| panic!("{key} stored"))
+    };
+    // the inventory: one part, its entries the records', ascending by record ID
+    let inv_key = inventory_part_key(1, &ck, 0);
+    let inv = container::decode(&get(&inv_key), &sha).unwrap();
+    assert_eq!(inv.header.kind, ObjectKind::InventoryPart);
+    let entries = inventory::decode_part(&inv.body).expect("an inventory part");
+    assert_eq!(entries.len(), rows.len(), "every record in the inventory");
+    let anchor =
+        TrustAnchor::from_spki_der(&nv_stx_identity::peer_binding::leaf_spki(leaf).unwrap())
+            .unwrap();
+    let scope = RepositoryScope {
+        tenant: b.ticket.scope.tenant,
+        namespace: b.ticket.scope.namespace,
+        repository: nv_stx_types::Id128::from_bytes(rm::REPO).unwrap(),
+    };
+    let mut report = RepositoryReport::default();
+    let mut parts_of = Vec::new();
+    for ((_, row), body) in rows.iter().zip(bodies) {
+        // an independent read of the record from the pools, imaged by SEAM-04's record_image_v1
+        let (h, payload) = w.read_record(&b, row).unwrap();
+        assert_eq!(payload.as_slice(), *body, "the record is the PUT's body");
+        let image = nv_stx_format::record::record_image_v1(&h, &payload).unwrap();
+        let rid: [u8; 16] = row.record_id.as_slice().try_into().unwrap();
+        let entry = entries
+            .iter()
+            .find(|e| e.record_id == rid)
+            .expect("the record's entry");
+        assert_eq!(
+            *entry,
+            Entry {
+                record_id: rid,
+                stored_len: row.stored_length,
+                sha256: sha(&image),
+                representation: 0x0201,
+                security_domain: row.security_domain.as_slice().try_into().unwrap(),
+                op: inventory::OP_PRESENT,
+            }
+        );
+        // the rec/ parts, in order, concatenate to the image; the next part index is absent
+        let mut joined = Vec::new();
+        let mut n = 0u32;
+        while let Some(o) = w.read_stored(&b, &data_record_key(&rid, n)).unwrap() {
+            let c = container::decode(&o, &sha).unwrap();
+            assert_eq!(
+                (c.header.kind, c.header.checkpoint_seq),
+                (ObjectKind::DataRecord, 0)
+            );
+            joined.extend_from_slice(&c.body);
+            verify_repository_object(
+                &mut report,
+                &data_record_key(&rid, n),
+                &o,
+                &scope,
+                &anchor,
+                &Crypto,
+            );
+            n += 1;
+        }
+        assert_eq!(joined, image, "the rec/ parts are the record's image");
+        parts_of.push(n);
+    }
+    // the verify route's checks: the seal, the manifest it seals, and the inventory part
+    let sealed = verify_seal(
+        &mut report,
+        &seal_key(1),
+        &get(&seal_key(1)),
+        &anchor,
+        &Crypto,
+    )
+    .expect("the seal verifies");
+    let mf = manifest_key(1, &ck);
+    verify_sealed_manifest(
+        &mut report,
+        &mf,
+        &get(&mf),
+        &scope,
+        &sealed,
+        &anchor,
+        &Crypto,
+    );
+    verify_repository_object(
+        &mut report,
+        &inv_key,
+        &get(&inv_key),
+        &scope,
+        &anchor,
+        &Crypto,
+    );
+    assert!(report.refused.is_empty(), "{:?}", report.refused);
+    assert_eq!(report.verified, report.objects);
+    parts_of
+}
+
+/// S4.18 T2-1e-1b e2e: a pool-stored object (about 300 KiB, one record, written through the PUT path onto real CP-014
+/// pools) is backed up whole: the owner's create, then the GET shows the checkpoint accepted; the inventory has the
+/// one entry, whose SHA-256 is the record image's; the image went out in several `FetchRecords` chunks, one `rec/` part
+/// each, which read back and concatenate to the image; the checkpoint verifies.
+#[test]
+fn s418_t21e1b_e2e_a_300_kib_pool_stored_object_is_backed_up_whole_and_verifies() {
+    let body = body_of(300 * 1024, 0x9E37_79B9_7F4A_7C15);
+    let (port, rows) = Pooled::with_objects("t21e1b-300k", &[(b"big", &body)], 0xF0);
+    assert_eq!(rows.len(), 1, "one record");
+    assert!(
+        rows[0].1.stored_length > 128 * 1024,
+        "pool-stored, never inline"
+    );
+    let (methods, leaf) = create_build_get("e1b-300k", port);
+    let parts = backed_up_whole(&methods, &leaf, &rows, &[&body]);
+    assert!(parts[0] >= 2, "a multi-chunk image: {parts:?}");
+}
+
+/// S4.18 T2-1e-1b e2e (the XO's grouped case): a namespace whose RecordDirectory rows are grouped (physical family
+/// `0xE7`, as the product stores them; T2-1d's builder refused the frame by its physical family) backs up whole: two
+/// pool-stored objects, every record in the inventory and every image in its `rec/` parts.
+#[test]
+fn s418_t21e1b_e2e_grouped_record_rows_back_up_whole_every_record_in_the_inventory() {
+    let a = body_of(200 * 1024, 0x0123_4567_89AB_CDEF);
+    let b = body_of(150 * 1024, 0x0F1E_2D3C_4B5A_6978);
+    let (port, rows) = Pooled::with_objects("t21e1b-grouped", &[(b"a", &a), (b"b", &b)], 0xD0);
+    assert_eq!(rows.len(), 2, "one record per object");
+    for (k, _) in &rows {
+        let (h, _) = nv_stx_metadata::key::read_header(k).unwrap();
+        assert_eq!(
+            (h.family, h.record_family),
+            (
+                nv_stx_metadata::key::FAMILY_OBJECT_GROUP,
+                nv_stx_metadata::authority::FAMILY_RECORD_DIRECTORY
+            ),
+            "a grouped row"
+        );
+    }
+    let (methods, leaf) = create_build_get("e1b-grouped", port);
+    let parts = backed_up_whole(&methods, &leaf, &rows, &[&a, &b]);
+    assert!(parts.iter().all(|n| *n >= 2), "{parts:?}");
+}
+
+/// Whether `needle` occurs in `hay`.
+fn holds(hay: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// The value of `h`'s one TLV `typ`.
+fn tlv_of(h: &nv_stx_format::record::RecordHeaderV1, typ: u16) -> Vec<u8> {
+    let mut it = h.tlvs.iter().filter(|t| t.typ == typ);
+    let v = it.next().expect("the TLV").value.clone();
+    assert!(it.next().is_none(), "one {typ:#06x} TLV");
+    v
+}
+
+/// A namespace security row of the home namespace, as CP-019 stores one: `family`'s row at key tuple `tail`, the value
+/// header naming the scope's tenant and namespace over `body`.
+fn security_row(family: u8, schema_id: u16, tail: &[u8], body: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    use nv_stx_metadata::value::{ValueHeader, ValueProtection, encode_value};
+    let s = *home_ctx().scope();
+    let mut k =
+        nv_stx_metadata::key::ScopeHeader::namespace(s.tenant.as_bytes(), s.namespace.as_bytes())
+            .unwrap()
+            .family(family);
+    k.extend_from_slice(tail);
+    let (kh, _) = nv_stx_metadata::families::validate_key(&k).unwrap();
+    let h = ValueHeader {
+        domain: nv_stx_metadata::key::DomainClass::Namespace,
+        family,
+        protection: ValueProtection::None,
+        schema_id,
+        schema_version: if family == 0xC0 {
+            <nv_stx_metadata::records::namespace_security_profile::NamespaceSecurityProfile as Record>::SCHEMA_VERSION
+        } else {
+            1
+        },
+        flags: 0,
+        owner_tenant: *s.tenant.as_bytes(),
+        owner_namespace: *s.namespace.as_bytes(),
+        record_revision: 1,
+        required_caps: Vec::new(),
+        ext: Vec::new(),
+    };
+    let v = encode_value(&kh, &h, body).unwrap();
+    (k, v)
+}
+
+/// S4.18 T2-1e-2b e2e ALLOW: a namespace with a non-`none` NamespaceSecurityProfile `0xC0` version and a
+/// BucketEncryptionProfile `0xC1` row, holding an object written by a SEALED PUT (the CP-011 path: AES-256-GCM v1, its
+/// DEKs from the real `nv-stx-kms serve` bed, three records on a real CP-014 pool), is backed up as a Full that the
+/// kernel accepts. Checked against independent reads (each record read from the pool again):
+/// - each record's `rec/` image is SEAM-04 `record_image_v1` of the stored record: it keeps KEY_CONTEXT and
+///   AEAD_PARAMS, holds no WRAPPED_DEK byte and no plaintext window;
+/// - the kind-13 `env/` part's entry of each record is its stored WRAPPED_DEK, verbatim;
+/// - `record_from_image_v1(image, envelope)` gives back a header with the stored record's AAD and the payload;
+/// - the snapshot parts carry the `0xC0` and `0xC1` rows byte-identical to MD;
+/// - the signed manifest lists exactly one key version (one KMS key, three DEKs: one dependency per (key_id, version),
+///   SEAM-15 P6) whose provider, purpose and BEP are KEY_CONTEXT's and key and version WRAPPED_DEK's, and binds the
+///   envelope root of the three entries (nv-stx7's I3); the checkpoint verifies.
+///
+/// The `0x0B` row and guard 3's `backup_dependency_in` answer `Found` are CP-019's (scripted here, as in e-1), proven
+/// over its real accept by `backup_accept_tests::t21e2b_allow_two_key_versions_two_providers_two_rows_one_coverage_write`.
+/// No key provider reaches the recovery methods at all (`StorageRecoveryMethods::new` takes none), so the backup makes
+/// zero KMS calls by construction; the bed's KMS serves only the PUT's sealer.
+#[cfg(feature = "provider-cp-011")]
+#[test]
+fn s418_t21e2b_e2e_a_sealed_object_is_backed_up_as_ciphertext_with_its_envelopes_and_key_version() {
+    use nv_stx_backup::envelope;
+    use nv_stx_backup::verify::{envelope_part_key, snapshot_part_key};
+    use nv_stx_format::record::{
+        TLV_AEAD_PARAMS, TLV_KEY_CONTEXT, TLV_WRAPPED_DEK, record_aad_into, record_from_image_v1,
+        record_image_v1,
+    };
+    use nv_stx_kms_proto::envelope::{KeyContext, WrappedDek};
+    const RECORD: u64 = 64 << 10;
+    let body = body_of(3 * 64 * 1024 - 1000, 0x5EA1_ED00_1234_5678);
+    // a non-none NamespaceSecurityProfile 0xC0 version (an AES-256-GCM default), stored as CP-019 stores it
+    let c0 = {
+        use nv_stx_metadata::records::namespace_security_profile as nsp;
+        let pr = |id: &str| {
+            Some(nsp::ProfileRefBody {
+                id: id.to_string(),
+                version: 1,
+            })
+        };
+        let profile = nsp::NamespaceSecurityProfile {
+            profile_version: 1,
+            defaults: Some(nsp::NamespaceDefaults {
+                encryption: Some(nsp::EncryptionDefaultBody {
+                    kind: nsp::ENCRYPTION_KIND_SELECTED,
+                    provider: Some(nsp::ProviderRefBody {
+                        package: vec![0x40; 16],
+                        release: vec![0x41; 16],
+                        release_digest: vec![0xD7; 32],
+                    }),
+                    suite_code: 0x0202,
+                    suite_version: 1,
+                    settings: vec![0xA0],
+                    settings_digest: vec![0x5E; 32],
+                    key_authority: Some(nsp::KeyAuthorityRefBody {
+                        authority: vec![0x62; 16],
+                        custody: pr("kms-custody-dedicated-dpu"),
+                        transport: pr("hybrid-kms-tls"),
+                    }),
+                    security_domain_id: vec![0x0C; 16],
+                }),
+                compression: None,
+            }),
+            metadata_value_protection: None,
+        };
+        let mut body = Vec::new();
+        profile.encode_body(&mut body).unwrap();
+        let k = nv_stx_metadata::authority::NamespaceSecurityProfileKey { profile_version: 1 }
+            .encode(&md_scope())
+            .unwrap();
+        let row = security_row(
+            0xC0,
+            <nsp::NamespaceSecurityProfile as Record>::SCHEMA_ID,
+            &k[k.len() - 8..],
+            &body,
+        );
+        assert_eq!(row.0, k, "the 0xC0 key as CP-019 encodes it");
+        row
+    };
+    let c1 = security_row(0xC1, 0x0C10, &[0x0E; 16], &[0xC1; 12]);
+    let (port, rows) =
+        Pooled::with_sealed_objects(&[(b"sealed", &body)], RECORD, &[c0.clone(), c1.clone()]);
+    assert_eq!(rows.len(), 3, "three sealed records");
+    let (methods, leaf) = create_build_get("e2b-sealed", port);
+    let sha = crate::recovery_methods::sha256;
+    let w = &methods.writer;
+    let b = w.binding.lock().unwrap().clone().expect("a put");
+    let ck = nv_stx_types::id::CheckpointId::from_bytes(rm::CK).unwrap();
+    let get = |key: &str| {
+        w.read_stored(&b, key)
+            .unwrap()
+            .unwrap_or_else(|| panic!("{key} stored"))
+    };
+    // the env/ part: one kind-13 object of this checkpoint's sequence
+    let env_key = envelope_part_key(1, &ck, 0);
+    let env_obj = get(&env_key);
+    let env = container::decode(&env_obj, &sha).unwrap();
+    assert_eq!(
+        (env.header.kind, env.header.checkpoint_seq),
+        (ObjectKind::EnvelopePart, 1)
+    );
+    let entries = envelope::decode_part(&env.body).expect("an envelope part");
+    assert_eq!(entries.len(), 3, "one envelope per sealed record");
+    assert!(
+        w.read_stored(&b, &envelope_part_key(1, &ck, 1))
+            .unwrap()
+            .is_none()
+    );
+    let inv = container::decode(&get(&inventory_part_key(1, &ck, 0)), &sha).unwrap();
+    let inv = inventory::decode_part(&inv.body).unwrap();
+    let mut key = None;
+    for (_, row) in &rows {
+        // an independent read of the record from the pool
+        let (h, payload) = w.read_record(&b, row).unwrap();
+        let rid: [u8; 16] = row.record_id.as_slice().try_into().unwrap();
+        let (kc, aead, wd) = (
+            tlv_of(&h, TLV_KEY_CONTEXT),
+            tlv_of(&h, TLV_AEAD_PARAMS),
+            tlv_of(&h, TLV_WRAPPED_DEK),
+        );
+        // the rec/ parts concatenate to record_image_v1 of the stored record
+        let mut image = Vec::new();
+        let mut n = 0u32;
+        while let Some(o) = w.read_stored(&b, &data_record_key(&rid, n)).unwrap() {
+            image.extend_from_slice(&container::decode(&o, &sha).unwrap().body);
+            n += 1;
+        }
+        assert_eq!(image, record_image_v1(&h, &payload).unwrap());
+        assert!(
+            holds(&image, &kc) && holds(&image, &aead),
+            "KEY_CONTEXT and AEAD kept"
+        );
+        assert!(!holds(&image, &wd), "no WRAPPED_DEK byte in the image");
+        for at in [0usize, 4096, 70_000, 150_000] {
+            assert!(
+                !holds(&image, &body[at..at + 64]),
+                "plaintext at {at} in the image"
+            );
+        }
+        // the env/ entry is the stored WRAPPED_DEK, verbatim
+        let e = entries
+            .iter()
+            .find(|e| e.record_id == rid)
+            .expect("its envelope");
+        assert_eq!(e.envelope, wd);
+        // rebuilt from image + envelope: the stored record's AAD and payload
+        let (rebuilt, pl) = record_from_image_v1(&image, Some(&e.envelope)).unwrap();
+        let (mut want, mut got) = (Vec::new(), Vec::new());
+        record_aad_into(&h, &mut want).unwrap();
+        record_aad_into(&rebuilt, &mut got).unwrap();
+        assert_eq!(got, want, "the original AAD");
+        assert_eq!(pl, payload.as_slice());
+        assert_eq!(tlv_of(&rebuilt, TLV_WRAPPED_DEK), wd);
+        // the inventory entry: the image's digest and the record's own encryption code
+        let entry = inv.iter().find(|x| x.record_id == rid).unwrap();
+        assert_eq!(
+            (entry.sha256, entry.representation),
+            (sha(&image), crate::cp011::SUITE.code)
+        );
+        let (kc, wd) = (
+            KeyContext::from_bytes(&kc).unwrap(),
+            WrappedDek::from_bytes(&wd).unwrap(),
+        );
+        let this = (
+            *kc.key_provider.as_bytes(),
+            kc.purpose.code(),
+            *kc.bep.as_bytes(),
+            *wd.key_id.as_bytes(),
+            wd.key_version.get(),
+            wd.wrap_alg.code(),
+            h.security_domain,
+        );
+        assert!(
+            key.is_none_or(|k| k == this),
+            "one KMS key version for the object"
+        );
+        key = Some(this);
+    }
+    // the snapshot parts carry the 0xC0 and 0xC1 rows byte-identical to MD
+    let header_len = nv_stx_metadata::key::ScopeHeader::namespace(
+        b.ticket.scope.tenant.as_bytes(),
+        b.ticket.scope.namespace.as_bytes(),
+    )
+    .unwrap()
+    .as_bytes()
+    .len();
+    let mut frames = Vec::new();
+    let mut i = 0u32;
+    while let Some(o) = w.read_stored(&b, &snapshot_part_key(1, &ck, i)).unwrap() {
+        frames.extend_from_slice(&container::decode(&o, &sha).unwrap().body);
+        i += 1;
+    }
+    let carried = nv_stx_backup::snapshot::rows(&frames).expect("whole frames");
+    for (k, v) in [&c0, &c1] {
+        assert!(
+            carried.iter().any(|(f, t, val)| *f == k[header_len]
+                && *t == &k[header_len + 1..]
+                && *val == v.as_slice()),
+            "the {:#04x} row is carried verbatim",
+            k[header_len]
+        );
+    }
+    // the signed manifest: exactly the one key version, and the envelope root of the three entries
+    let mf = container::decode(&get(rm::MF), &sha).unwrap();
+    let m = <nv_stx_backup::wire::Manifest as prost::Message>::decode(mf.body.as_slice()).unwrap();
+    let (provider, purpose, bep, key_id, version, wrap_alg, domain) = key.unwrap();
+    let [k] = m.key_dependencies.as_slice() else {
+        panic!(
+            "one dependency per (key_id, version): {:?}",
+            m.key_dependencies.len()
+        );
+    };
+    assert_eq!(
+        (
+            k.provider.as_slice(),
+            k.purpose,
+            k.bep.as_slice(),
+            k.key_id.as_slice(),
+            k.key_version,
+            k.wrap_alg,
+            k.security_domain.as_slice()
+        ),
+        (
+            &provider[..],
+            u32::from(purpose),
+            &bep[..],
+            &key_id[..],
+            version,
+            u32::from(wrap_alg),
+            &domain[..]
+        )
+    );
+    let mut sorted = entries.clone();
+    sorted.sort();
+    let envs = m.envelopes.expect("the envelope commitment");
+    assert_eq!(
+        (envs.merkle_root, envs.records, envs.parts.len()),
+        (envelope::merkle_root(&sorted, &sha).unwrap().to_vec(), 3, 1)
+    );
+    // the checkpoint verifies: the seal, the manifest it seals, and the env/ part
+    let anchor =
+        TrustAnchor::from_spki_der(&nv_stx_identity::peer_binding::leaf_spki(&leaf).unwrap())
+            .unwrap();
+    let scope = RepositoryScope {
+        tenant: b.ticket.scope.tenant,
+        namespace: b.ticket.scope.namespace,
+        repository: nv_stx_types::Id128::from_bytes(rm::REPO).unwrap(),
+    };
+    let mut report = RepositoryReport::default();
+    let sealed = verify_seal(
+        &mut report,
+        &seal_key(1),
+        &get(&seal_key(1)),
+        &anchor,
+        &Crypto,
+    )
+    .expect("the seal verifies");
+    let mfk = manifest_key(1, &ck);
+    verify_sealed_manifest(
+        &mut report,
+        &mfk,
+        &get(&mfk),
+        &scope,
+        &sealed,
+        &anchor,
+        &Crypto,
+    );
+    verify_repository_object(&mut report, &env_key, &env_obj, &scope, &anchor, &Crypto);
+    assert!(report.refused.is_empty(), "{:?}", report.refused);
+    assert_eq!(report.verified, report.objects);
 }
 
 /// S4.18 T4-1c M3: the agent-free restore routes end to end, in process: CP-005's REAL route handlers

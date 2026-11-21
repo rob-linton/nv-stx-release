@@ -45,7 +45,7 @@ use super::seal::{AttemptMac, BackupSealer};
 use super::*;
 use crate::exec::repository_write::{Stored, receipt};
 
-const ATTEMPT: [u8; 16] = [0xBA; 16];
+pub(crate) const ATTEMPT: [u8; 16] = [0xBA; 16];
 pub(crate) const CK: [u8; 16] = [0xC4; 16];
 pub(crate) const POLICY: [u8; 16] = [0xB1; 16];
 pub(crate) const REPO: [u8; 16] = [0xB2; 16];
@@ -58,7 +58,7 @@ pub(crate) const SEAL: &str = "ckpt/0000000000000001.seal";
 /// The A-commit's start TSO the scripted CP-019 answers (above the ticket's barrier ts 7).
 pub(crate) const COMMIT_TS: u64 = (1_794_182_400_000 << 18) | 5;
 
-fn ns(n: u8) -> NamespaceScope {
+pub(crate) fn ns(n: u8) -> NamespaceScope {
     NamespaceScope {
         tenant: TenantId::from_bytes([1; 16]).unwrap(),
         namespace: NamespaceId::from_bytes([n; 16]).unwrap(),
@@ -104,12 +104,27 @@ pub(crate) fn ticket(s: NamespaceScope) -> CheckpointTicket {
 #[derive(Default)]
 pub(crate) struct Fake {
     tickets: HashMap<([u8; 16], [u8; 16]), CheckpointTicket>,
-    stored: Mutex<HashMap<String, Vec<u8>>>,
-    rows: Vec<(Vec<u8>, Vec<u8>)>,
+    pub(crate) stored: Mutex<HashMap<String, Vec<u8>>>,
+    pub(crate) rows: Vec<(Vec<u8>, Vec<u8>)>,
     accepted: Mutex<Option<[u8; 32]>>,
     writes: Mutex<Vec<String>>,
     /// A key whose put fails (`ERR_NOT_AVAILABLE`), nothing stored.
     fail_key: Mutex<Option<String>>,
+    /// (S4.18 T2-1e) The live records the snapshot names (by the stored keys of `rows`).
+    pub(crate) page_records: Vec<nv_stx_cp_019_tikv_metadata::backup_snapshot::SnapshotRecord>,
+    /// (T2-1e) CP-019's rows at `T`, by stored key (placements included).
+    pub(crate) at_t:
+        HashMap<Vec<u8>, nv_stx_metadata::records::record_directory::RecordDirectoryEntry>,
+    /// (T2-1e) The pools' records, by ID: header and payload.
+    pub(crate) records: HashMap<[u8; 16], (nv_stx_format::record::RecordHeaderV1, Vec<u8>)>,
+    /// (T2-1e) The development switch is off.
+    pub(crate) no_development: bool,
+    /// (T2-1e) The lease is fenced: every read at `T` is `ERR_SNAPSHOT_EXPIRED`.
+    pub(crate) fenced: Mutex<bool>,
+    /// (T2-1e) Record reads that reached the pools.
+    pub(crate) reads: Mutex<usize>,
+    /// (T2-1e) CP-019's A13 recount at `T`: records and stored bytes.
+    pub(crate) recount: (u64, u64),
 }
 
 impl Fake {
@@ -128,7 +143,11 @@ impl RepositoryPut for Fake {
     fn inline_max(&self) -> u64 {
         1 << 20
     }
-    fn put(&self, binding: &AttemptBinding, input: &PutInput) -> Result<Receipt, ErrorCode> {
+    fn put_stored(
+        &self,
+        binding: &AttemptBinding,
+        input: &PutInput,
+    ) -> Result<(Receipt, bool), ErrorCode> {
         if self.fail_key.lock().unwrap().as_deref() == Some(input.key.as_str()) {
             return Err(err::ERR_NOT_AVAILABLE);
         }
@@ -150,11 +169,14 @@ impl RepositoryPut for Fake {
             etag: b"\"e\"".to_vec(),
             replayed,
         };
-        Ok(receipt(
-            binding,
-            RepositoryId::from_bytes(REPO).unwrap(),
-            input,
-            &stored,
+        Ok((
+            receipt(
+                binding,
+                RepositoryId::from_bytes(REPO).unwrap(),
+                input,
+                &stored,
+            ),
+            replayed,
         ))
     }
 }
@@ -189,7 +211,17 @@ impl CheckpointPort for Fake {
         let n = usize::try_from(limit).unwrap();
         let page: Vec<_> = rest.iter().take(n).cloned().collect();
         let next = (rest.len() > n).then(|| page.last().unwrap().0.clone());
-        Ok((page, next))
+        let records = self
+            .page_records
+            .iter()
+            .filter(|r| page.iter().any(|(k, _)| *k == r.key))
+            .cloned()
+            .collect();
+        Ok(SnapshotRows {
+            rows: page,
+            next,
+            records,
+        })
     }
     fn read_stored(&self, _b: &AttemptBinding, key: &str) -> Result<Option<Vec<u8>>, ErrorCode> {
         Ok(self.stored.lock().unwrap().get(key).cloned())
@@ -239,10 +271,11 @@ impl CheckpointPort for Fake {
             provider_profile_generation: 0,
             lease_active: true,
             recount: Recount {
-                records: 0,
-                stored_bytes: 0,
+                records: self.recount.0,
+                stored_bytes: self.recount.1,
             },
             needed_keys: Vec::new(),
+            key_refs: Vec::new(),
         };
         Ok(match k.accept(&md) {
             Ok(d) => {
@@ -270,6 +303,32 @@ impl CheckpointPort for Fake {
             },
         })
     }
+    fn development(&self) -> bool {
+        !self.no_development
+    }
+    fn record_at(
+        &self,
+        _b: &AttemptBinding,
+        key: &[u8],
+    ) -> Result<Option<nv_stx_metadata::records::record_directory::RecordDirectoryEntry>, ErrorCode>
+    {
+        if *self.fenced.lock().unwrap() {
+            return Err(err::ERR_SNAPSHOT_EXPIRED);
+        }
+        Ok(self.at_t.get(key).cloned())
+    }
+    fn read_record(
+        &self,
+        _b: &AttemptBinding,
+        e: &nv_stx_metadata::records::record_directory::RecordDirectoryEntry,
+    ) -> Result<(nv_stx_format::record::RecordHeaderV1, Vec<u8>), ErrorCode> {
+        *self.reads.lock().unwrap() += 1;
+        let rid: [u8; 16] = e.record_id.as_slice().try_into().unwrap();
+        self.records
+            .get(&rid)
+            .cloned()
+            .ok_or(err::ERR_NOT_AVAILABLE)
+    }
 }
 
 /// The storage leaf (DER), its issuing CA (DER) and a sealer over its key.
@@ -286,7 +345,7 @@ pub(crate) fn leaf() -> (Vec<u8>, Vec<u8>, BackupSealer, Arc<Pkcs8KeyStore>) {
     (l.cert_der, ca.cert_der().to_vec(), sealer, store)
 }
 
-fn methods(f: Fake, sealer: Option<BackupSealer>) -> StorageRecoveryMethods<Fake> {
+pub(crate) fn methods(f: Fake, sealer: Option<BackupSealer>) -> StorageRecoveryMethods<Fake> {
     let attempts = Arc::new(OpenAttempts::default());
     attempts.kernel_opened(policy(), ns(2), NamespaceEpoch::new(1).unwrap());
     StorageRecoveryMethods::new(attempts, f, RELEASE, sealer.map(Arc::new))
@@ -363,9 +422,29 @@ pub(crate) fn build_in<W: CheckpointPort>(
     s: NamespaceScope,
     edit: impl FnOnce(&mut Vec<u8>),
 ) -> CheckpointProposal {
+    build_with(m, s, |_| {}, edit)
+}
+
+/// [`build_in`] with `adjust` applied to the proposal (S4.18 T2-1e: its inventory and data) before its manifest is
+/// built and stored.
+pub(crate) fn build_with<W: CheckpointPort>(
+    m: &StorageRecoveryMethods<W>,
+    s: NamespaceScope,
+    adjust: impl FnOnce(&mut CheckpointProposal),
+    edit: impl FnOnce(&mut Vec<u8>),
+) -> CheckpointProposal {
     m.handle(OPEN_CHECKPOINT, &open_body(0)).unwrap();
     let t = ticket(s);
     let mut p = proposal(&t, 0, Vec::new());
+    // (S4.18 T2-1e) nothing served: the inventory and data are the empty ones A13 holds them to
+    let empty = sha256(b"NXBK-empty");
+    p.inventory.merkle_root = empty;
+    p.data = nv_stx_backup::proposal::ReceiptCommitment {
+        merkle_root: empty,
+        objects: 0,
+        bytes: 0,
+    };
+    adjust(&mut p);
     p.snapshot_parts = vec![put(m, SNAP, b"snapshot frames")];
     p.inventory.parts = vec![put(m, INV, b"inventory entries")];
     let mut body = manifest::body(&t, &p, 0x5EED).encode_to_vec();
@@ -441,7 +520,14 @@ pub(crate) fn sealed_body(leaf: &[u8], stored: &[u8]) -> (Vec<u8>, Option<Checkp
 fn open_adopts_the_kernels_ticket_and_a_resend_answers_the_same_under_the_same_key() {
     let m = methods(Fake::with_ticket(ns(2)), None);
     let a = m.handle(OPEN_CHECKPOINT, &open_body(0)).unwrap();
-    assert_eq!(Ticket::decode(&*a).unwrap(), Ticket::from(&ticket(ns(2))));
+    // (T2-1e-1b) the kernel's ticket, with the object bound the host's puts take: min(960 KiB, B4 = 1 MiB here)
+    assert_eq!(
+        Ticket::decode(&*a).unwrap(),
+        Ticket {
+            object_max: 960 * 1024,
+            ..Ticket::from(&ticket(ns(2)))
+        }
+    );
     let b = m.attempts.get(&attempt()).unwrap();
     assert_eq!((b.seq, b.ticket.scope), (1, ns(2)));
     assert_eq!(b.view.as_deref(), Some(&ticket(ns(2))));
@@ -1041,7 +1127,13 @@ fn abandon_closes_the_ticket_and_another_attempt_is_concealed() {
 #[test]
 fn the_slice_e_methods_are_planned() {
     let m = methods(Fake::with_ticket(ns(2)), None);
-    for method in [RENEW, READ_EVENTS, READ_KEYS_AT_BARRIER, FETCH_RECORDS] {
+    // S4.18 T2-1e: FetchRecords is served (an empty body names no attempt)
+    assert!(HOST_METHODS.contains(&FETCH_RECORDS));
+    assert_eq!(
+        m.handle(FETCH_RECORDS, &[]),
+        Err(err::ERR_MALFORMED_MESSAGE)
+    );
+    for method in [RENEW, READ_EVENTS, READ_KEYS_AT_BARRIER] {
         assert!(HOST_METHODS.contains(&method));
         assert_eq!(
             m.handle(method, &[]),

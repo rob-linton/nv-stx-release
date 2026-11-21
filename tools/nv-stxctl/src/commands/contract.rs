@@ -111,16 +111,6 @@ const fn allow(
     }
 }
 
-const fn s3_admin(op: &'static str, slice: &'static str) -> Allow {
-    allow(
-        Source::S3,
-        op,
-        Reason::PendingSlice,
-        Some(slice),
-        "an S3-served admin operation with no nv-stxctl command yet; any SigV4 client reaches it (plan §1.3)",
-    )
-}
-
 const fn s3_data(op: &'static str) -> Allow {
     allow(
         Source::S3,
@@ -232,46 +222,6 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     ),
     allow(
         Registry,
-        "system.time_policy.get",
-        ApiCallOnly,
-        Some("a later slice"),
-        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
-         a later slice",
-    ),
-    allow(
-        Registry,
-        "system.time_policy.update",
-        ApiCallOnly,
-        Some("a later slice"),
-        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
-         a later slice",
-    ),
-    allow(
-        Registry,
-        "namespaces.backup_policies.create",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
-         slice 1)",
-    ),
-    allow(
-        Registry,
-        "namespaces.backup_policies.verify",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
-         slice 1)",
-    ),
-    allow(
-        Registry,
-        "namespaces.backup_policies.get",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
-         slice 1)",
-    ),
-    allow(
-        Registry,
         "namespaces.backups.create",
         ApiCallOnly,
         Some("a later slice"),
@@ -309,69 +259,6 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         Some("a later slice"),
         "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
          slice 1)",
-    ),
-    allow(
-        Registry,
-        "namespaces.buckets.integrity.get",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only (cluster authority); its nv-stxctl command comes in a later slice",
-    ),
-    allow(
-        Registry,
-        "namespaces.buckets.integrity.update",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only (cluster authority); its nv-stxctl command comes in a later slice. \
-         An older release cannot read a bucket with this flag set; clear it before a rollback",
-    ),
-    allow(
-        Registry,
-        "namespaces.buckets.plugin_bindings.create",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7's binding create, #2394, \
-         landed after slice 1)",
-    ),
-    allow(
-        Registry,
-        "namespaces.buckets.plugin_bindings.enable",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7's binding enable, \
-         #2685, landed after slice 1)",
-    ),
-    allow(
-        Registry,
-        "namespaces.buckets.plugin_bindings.disable",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7's binding disable, \
-         #2685, landed after slice 1)",
-    ),
-    allow(
-        Registry,
-        "namespaces.buckets.plugin_bindings.config.get",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7's binding config \
-         read, #2711, landed after slice 1)",
-    ),
-    allow(
-        Registry,
-        "namespaces.buckets.plugin_bindings.config.update",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7's binding config \
-         PATCH, #2711, landed after slice 1)",
-    ),
-    allow(
-        Registry,
-        "namespaces.buckets.plugin_bindings.get",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7's binding read, \
-         ADMIN §5 L167, landed after #2685)",
     ),
     allow(
         Registry,
@@ -421,29 +308,8 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         "the supervision profile's readiness probe (SEAM-19 §3.7 core.readiness), read by supervision tooling as root; \
          an operator reads readiness with `readiness show`",
     ),
-    // S3-served admin and configuration: 22
-    s3_admin("ListBuckets", "slice 4"),
-    s3_admin("CreateBucket", "slice 4"),
-    s3_admin("DeleteBucket", "slice 4"),
-    s3_admin("PutBucketPolicy", "slice 4"),
-    s3_admin("GetBucketPolicy", "slice 4"),
-    s3_admin("DeleteBucketPolicy", "slice 4"),
-    s3_admin("GetBucketVersioning", "slice 4"),
-    s3_admin("PutBucketVersioning", "slice 4"),
-    s3_admin("PutObjectLockConfiguration", "slice 4"),
-    s3_admin("GetObjectLockConfiguration", "slice 4"),
-    s3_admin("GetBucketLimits", "slice 4"),
-    s3_admin("PutBucketLimits", "slice 4"),
-    s3_admin("CreateTenantPrincipal", "slice 5"),
-    s3_admin("WriterLockAcquire", "slice 5"),
-    s3_admin("WriterLockHeartbeat", "slice 5"),
-    s3_admin("WriterLockRelease", "slice 5"),
-    s3_admin("WriterLockReconcile", "slice 5"),
-    s3_admin("WriterLockBreak", "slice 5"),
-    s3_admin("PutObjectLegalHold", "slice 5"),
-    s3_admin("GetObjectLegalHold", "slice 5"),
-    s3_admin("PutObjectRetention", "slice 5"),
-    s3_admin("GetObjectRetention", "slice 5"),
+    // S3-served admin and configuration: none (slice 4 typed the 12 bucket operations as `s3 bucket …`, slice 5
+    // the 10 principal, writer-lock and object-lock operations as `s3 principal|lock|object …`)
     // the S3 data plane: 21
     s3_data("GetObject"),
     s3_data("HeadObject"),
