@@ -373,6 +373,23 @@ struct Allocation {
     gate: Arc<placement::WriteGate>,
 }
 
+/// The namespaces of `allocations`, each once, in first-seen order (an ID that is not valid is skipped).
+fn pool_namespaces<'a>(allocations: impl Iterator<Item = &'a Allocation>) -> Vec<NamespaceScope> {
+    let mut out: Vec<NamespaceScope> = Vec::new();
+    for a in allocations {
+        if let (Ok(tenant), Ok(namespace)) = (
+            nv_stx_types::id::TenantId::from_bytes(a.tenant),
+            nv_stx_types::id::NamespaceId::from_bytes(a.namespace),
+        ) {
+            let scope = NamespaceScope { tenant, namespace };
+            if !out.contains(&scope) {
+                out.push(scope);
+            }
+        }
+    }
+    out
+}
+
 /// The allocation of `(tenant, namespace)` in `allocations` (one pool's: each lies on one pool, SEAM-04 §3.6).
 fn allocation_of(
     allocations: &[Allocation],
@@ -942,6 +959,9 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// object reads until then ([`ExecHost::replay_gate`]). The replay runs at every start, whatever
     /// `object_meta_one_sync` says now.
     replayed: Arc<std::sync::atomic::AtomicBool>,
+    /// S4.32 S6r: set while this node's lost-rows census counts a row of some namespace no live node can serve; read
+    /// by the STATUS line's `protection_rows_lost` advisory ([`ExecHost::protection_rows_lost`]).
+    rows_lost: Arc<std::sync::atomic::AtomicBool>,
     /// S6.25 item 1(b): the node's metering switch ([`ExecHost::with_metering`]), carried by every PUT publisher
     /// (two-sync, the one-sync background and the start's replay). `Disabled` (the default) writes no evidence.
     metering: nv_stx_kernel::resources::metering::Metering,
@@ -1198,6 +1218,12 @@ impl<S: ExecSource> ExecHost<S> {
         self.s1_boot
     }
 
+    /// S4.32 S6r: the flag the lost-rows census sets while any namespace it counted has a lost row (the
+    /// `protection_rows_lost` advisory of the STATUS line).
+    pub(crate) fn protection_rows_lost(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.rows_lost)
+    }
+
     /// (S4.19 T3) This host's effective metering switch: the very value every PUT publisher of this host carries into
     /// `capture_put` (`with_metering`, else `Disabled`), never a re-read of the configuration. The SCC bucket ownership
     /// transfer refuses while it is `Enabled`.
@@ -1301,6 +1327,7 @@ impl<S: ExecSource> ExecHost<S> {
             left_unpublished: Arc::default(),
             stamp_gate: Arc::default(),
             replayed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            rows_lost: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             metering: nv_stx_kernel::resources::metering::Metering::Disabled,
             pre_publish: None,
             get_admit: None,
@@ -3268,6 +3295,33 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             cross_node_barrier = self.reclaim.live().has_remote(),
             "exec: reclaimer started"
         );
+        // S4.32 S6r: the lost-rows census of every namespace with pools here, under the kernel's ProtectionCensus grant
+        // (a storage with no admitted cluster has no members to judge: no census). A monitoring signal only
+        if self.cluster.is_some() {
+            super::lost_rows::spawn(super::lost_rows::Host {
+                own: *self.service.issuer.node.as_bytes(),
+                port: Arc::new(super::membership::MdMembership {
+                    meta: self.meta.clone(),
+                    rt: self.rt.clone(),
+                    namespaces: Vec::new(),
+                    product: self.product_membership,
+                    floor: OnceLock::new(),
+                }),
+                clock: Arc::new(super::member_clock::Boottime),
+                grants: Box::new(HostGrantLive {
+                    reads: ExecReads::new(self.meta.clone(), self.source.stand_ins()),
+                    local: self.service,
+                    admitted: self.admitted.clone(),
+                }),
+                snaps: self.meta.clone(),
+                namespaces: pool_namespaces(pools.iter().flat_map(|p| p.allocations.iter())),
+                flag: self.protection_rows_lost(),
+                absent_after: std::time::Duration::from_millis(self.release_after_ms),
+                // below the lease TTL and above its renewal: a live holder renews between the two reads
+                probe: std::time::Duration::from_millis(u64::from(self.member_lease.1) / 2),
+                rt: self.rt.clone(),
+            });
+        }
         // S4.4 slice 2: the scrub, only when `[scrub] bytes_per_s` is above 0 (off by default: no disk reader is added)
         if self.scrub_bytes_per_s > 0 {
             let mut cap = [0u8; 16];
@@ -3297,18 +3351,7 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             // S4.12b M3: and scrubs every namespace with pools, noted by a request or not, under the kernel's scrub
             // context (a storage with no admitted cluster mints none: only noted namespaces are scrubbed)
             if let Some(cluster) = self.cluster {
-                let mut seeds: Vec<NamespaceScope> = Vec::new();
-                for a in pools.iter().flat_map(|p| p.allocations.iter()) {
-                    if let (Ok(tenant), Ok(namespace)) = (
-                        nv_stx_types::id::TenantId::from_bytes(a.tenant),
-                        nv_stx_types::id::NamespaceId::from_bytes(a.namespace),
-                    ) {
-                        let scope = NamespaceScope { tenant, namespace };
-                        if !seeds.contains(&scope) {
-                            seeds.push(scope);
-                        }
-                    }
-                }
+                let seeds = pool_namespaces(pools.iter().flat_map(|p| p.allocations.iter()));
                 self.reclaim.set_scrub_mint(Box::new(HostScrubMint {
                     live: HostGrantLive {
                         reads: ExecReads::new(self.meta.clone(), self.source.stand_ins()),

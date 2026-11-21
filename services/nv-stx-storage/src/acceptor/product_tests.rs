@@ -2576,17 +2576,17 @@ fn l2b_no_feed_refuses_a_production_identity_and_advises_a_dev_one() {
     // The SEAM-18 §3.7 "Failure" row: an S1 spool that did not open joins the same one `advisories:` part, in ALL
     // order, and reads back in the agent; without it the part is the feed's alone
     assert_eq!(
-        super::advisory_status(&dev.feed_state(), true),
+        super::advisory_status(&dev.feed_state(), true, false),
         "; advisories: revocation_feed_unconfigured, audit_spool_unavailable"
     );
     assert_eq!(
-        super::advisory_status(&prod.feed_state(), true),
+        super::advisory_status(&prod.feed_state(), true, false),
         "; advisories: audit_spool_unavailable"
     );
-    assert_eq!(super::advisory_status(&prod.feed_state(), false), "");
+    assert_eq!(super::advisory_status(&prod.feed_state(), false, false), "");
     let line = format!(
         "serving; t2 ok{}; data=ready",
-        super::advisory_status(&dev.feed_state(), true)
+        super::advisory_status(&dev.feed_state(), true, false)
     );
     assert_eq!(
         AdvisoryCode::from_status(&line),
@@ -2594,6 +2594,15 @@ fn l2b_no_feed_refuses_a_production_identity_and_advises_a_dev_one() {
             AdvisoryCode::RevocationFeedUnconfigured,
             AdvisoryCode::AuditSpoolUnavailable
         ]
+    );
+    // S4.32 S6r: the lost-rows census's advisory joins the same part, last in ALL order, and reads back
+    assert_eq!(
+        super::advisory_status(&dev.feed_state(), true, true),
+        "; advisories: revocation_feed_unconfigured, audit_spool_unavailable, protection_rows_lost"
+    );
+    assert_eq!(
+        super::advisory_status(&prod.feed_state(), false, true),
+        "; advisories: protection_rows_lost"
     );
     let _ = fs::remove_dir_all(&w.dir);
 }

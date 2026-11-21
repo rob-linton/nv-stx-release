@@ -637,17 +637,25 @@ impl FeedState {
 /// `StatusText` into `GET /v1/readiness` `data.advisories` (`AdvisoryCode::status_part`/`from_status`).
 #[cfg(test)]
 pub(crate) fn feed_status(state: &FeedState) -> String {
-    advisory_status(state, false)
+    advisory_status(state, false, false)
 }
 
 /// [`feed_status`] with storage's other advisory: `audit_spool_unavailable` when the exec server's S1 audit spool did
 /// not open (SEAM-18 §3.7 "Failure": storage readiness reports it; nv-stx2's MINOR, XO ruling of 18 November 2026). It
 /// is an alert, never a reason: the data path still serves, and only audited work is refused. Its one `advisories:`
-/// part keeps [`AdvisoryCode::ALL`] order.
-pub(crate) fn advisory_status(state: &FeedState, audit_spool_unavailable: bool) -> String {
+/// part keeps [`AdvisoryCode::ALL`] order. (S4.32 S6r) `protection_rows_lost`: this node's lost-rows census counted a
+/// row of some namespace that no live node can serve (`exec::lost_rows`); payload free, an alert only.
+pub(crate) fn advisory_status(
+    state: &FeedState,
+    audit_spool_unavailable: bool,
+    protection_rows_lost: bool,
+) -> String {
     let mut r = state.advisories();
     if audit_spool_unavailable {
         r.push(AdvisoryCode::AuditSpoolUnavailable);
+    }
+    if protection_rows_lost {
+        r.push(AdvisoryCode::ProtectionRowsLost);
     }
     if r.is_empty() {
         String::new()

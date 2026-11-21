@@ -558,6 +558,10 @@ handle!(S3RequestDurationSeconds, S3_REQUEST_DURATION_SECONDS);
 pub const STORAGE_LOGICAL_BYTES: MetricDesc = MetricDesc { name: "nvstx_storage_logical_bytes", help: "Logical/physical bytes; physical published separately (MVP §16 L1093; MVP §6 L456; MVP §16 L1123)", ty: Gauge, unit: Bytes, histogram_set: None, buckets: &[], labels: &[KEY_STATE_5], scopes: &[Namespace, System], owner_seam: "SEAM-18", source_service: "storage", todo_domain: false };
 handle!(StorageLogicalBytes, STORAGE_LOGICAL_BYTES);
 
+/// `nvstx_storage_lost_rows` (owner SEAM-18).
+pub const STORAGE_LOST_ROWS: MetricDesc = MetricDesc { name: "nvstx_storage_lost_rows", help: "Rows of the namespace no live node can serve (S4.32 S6r census; MVP §16 L1093)", ty: Gauge, unit: Count, histogram_set: None, buckets: &[], labels: &[], scopes: &[Namespace, System], owner_seam: "SEAM-18", source_service: "storage", todo_domain: false };
+handle!(StorageLostRows, STORAGE_LOST_ROWS);
+
 /// `nvstx_storage_physical_bytes` (owner SEAM-18).
 pub const STORAGE_PHYSICAL_BYTES: MetricDesc = MetricDesc { name: "nvstx_storage_physical_bytes", help: "Logical/physical bytes; physical published separately (MVP §16 L1093; MVP §6 L456; MVP §16 L1123)", ty: Gauge, unit: Bytes, histogram_set: None, buckets: &[], labels: &[KEY_STATE_5], scopes: &[Namespace, System], owner_seam: "SEAM-18", source_service: "storage", todo_domain: false };
 handle!(StoragePhysicalBytes, STORAGE_PHYSICAL_BYTES);
@@ -742,6 +746,7 @@ pub const ALL: &[&MetricDesc] = &[
     &PF_SCRUB_CORRUPT_RECORDS_TOTAL,
     &S3_REQUEST_DURATION_SECONDS,
     &STORAGE_LOGICAL_BYTES,
+    &STORAGE_LOST_ROWS,
     &STORAGE_PHYSICAL_BYTES,
     &STORAGE_QUEUE_DEPTH,
     &STORAGE_REPAIR_BACKLOG_BYTES,

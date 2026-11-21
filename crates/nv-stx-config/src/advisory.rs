@@ -22,15 +22,20 @@ pub enum AdvisoryCode {
     /// the work that needs its boot epoch is refused (SEAM-18 §3.7 "Failure": storage readiness reports it). An alert:
     /// the data path still serves.
     AuditSpoolUnavailable,
+    /// (S4.32 S6r) nv-stx-storage's lost-rows census, run by one node over a live strict majority of the cluster,
+    /// counted at least one RecordDirectory row of a namespace that no live node can serve. An alert only, payload
+    /// free: the data path still serves, and nothing acts on it (the count is the `nvstx_storage_lost_rows` gauge).
+    ProtectionRowsLost,
 }
 
 impl AdvisoryCode {
     /// Every advisory, in declaration order.
-    pub const ALL: [AdvisoryCode; 4] = [
+    pub const ALL: [AdvisoryCode; 5] = [
         AdvisoryCode::RevocationFeedStale,
         AdvisoryCode::RevocationFeedStalenessNotBelowAdmissionLifetime,
         AdvisoryCode::RevocationFeedUnconfigured,
         AdvisoryCode::AuditSpoolUnavailable,
+        AdvisoryCode::ProtectionRowsLost,
     ];
 
     /// The wire name (the serde name).
@@ -42,6 +47,7 @@ impl AdvisoryCode {
             }
             AdvisoryCode::RevocationFeedUnconfigured => "revocation_feed_unconfigured",
             AdvisoryCode::AuditSpoolUnavailable => "audit_spool_unavailable",
+            AdvisoryCode::ProtectionRowsLost => "protection_rows_lost",
         }
     }
 
@@ -104,6 +110,7 @@ mod tests {
             vec![RevocationFeedUnconfigured],
             vec![AuditSpoolUnavailable],
             vec![RevocationFeedStale, AuditSpoolUnavailable],
+            vec![AuditSpoolUnavailable, ProtectionRowsLost],
         ] {
             let part = AdvisoryCode::status_part(&set);
             assert_eq!(AdvisoryCode::from_status(&format!("serving; {part}")), set);
@@ -139,6 +146,7 @@ mod tests {
             "revocation_feed_staleness_not_below_admission_lifetime",
             "revocation_feed_unconfigured",
             "audit_spool_unavailable",
+            "protection_rows_lost",
         ];
         for (a, name) in AdvisoryCode::ALL.into_iter().zip(names) {
             assert_eq!(a.as_str(), name);
@@ -154,7 +162,8 @@ mod tests {
                 AdvisoryCode::RevocationFeedStale
                 | AdvisoryCode::RevocationFeedStalenessNotBelowAdmissionLifetime
                 | AdvisoryCode::RevocationFeedUnconfigured
-                | AdvisoryCode::AuditSpoolUnavailable => {}
+                | AdvisoryCode::AuditSpoolUnavailable
+                | AdvisoryCode::ProtectionRowsLost => {}
             }
         }
         for unknown in [
