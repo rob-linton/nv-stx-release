@@ -23,7 +23,7 @@ use nv_stx_mgmt_api::dispatch::{
 use nv_stx_provider_sdk::nvpv::{self, HandlerResult, RequestError, Requester};
 
 use crate::provider::NO_METHOD_STATUS;
-use crate::{backup_policies, backup_policy_get, backup_verify, backups};
+use crate::{backup_policies, backup_policy_get, backup_verify, backups, imports};
 
 /// What became of one forward of an inner request.
 #[derive(Debug)]
@@ -84,6 +84,9 @@ pub fn route(
         backups::OPERATION_CREATE => backups::create(&request, forward),
         backups::OPERATION_GET => backups::get(&request, forward),
         backup_policy_get::OPERATION => backup_policy_get::get(&request, forward),
+        // S4.18 T5-2: an import into this namespace and its state
+        imports::OPERATION_CREATE => imports::create(&request, forward),
+        imports::OPERATION_GET => imports::get(&request, forward),
         _ => return Err(NO_METHOD_STATUS),
     };
     Ok(prost::Message::encode_to_vec(&answer))

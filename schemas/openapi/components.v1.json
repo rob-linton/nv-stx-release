@@ -3550,12 +3550,12 @@
       "ImportView": {
         "type": "object",
         "additionalProperties": false,
-        "description": "One import into this namespace as the kernel holds it (S4.18 T5-2, API-C11; SEAM-24 §3.16): its ID, the export it reads, and state admitted, publishing, completed or failed. code names the SEAM-20 code that ended a failed import; objects_published and objects_total (decimal strings) count the package's objects published through PublishImport so far and in the verified manifest",
+        "description": "One import into this namespace as the kernel holds it (S4.18 T5-2, API-C11; SEAM-24 §3.16): its ID, the export it reads, and state admitted, refused, publishing, completed or failed. refused is ImportAdmission's refusal (I1-I5), terminal; code names the SEAM-20 code of a refused or failed import and nothing more; objects_published and objects_total (decimal strings) count the package's objects published through PublishImport so far and in the verified manifest",
         "required": ["import_id", "export_id", "state", "objects_published", "objects_total"],
         "properties": {
           "import_id": { "type": "string", "pattern": "^im_[0-9a-hjkmnp-tv-z]{26}$" },
           "export_id": { "type": "string", "pattern": "^xp_[0-9a-hjkmnp-tv-z]{26}$" },
-          "state": { "type": "string", "enum": ["admitted", "publishing", "completed", "failed"] },
+          "state": { "type": "string", "enum": ["admitted", "refused", "publishing", "completed", "failed"] },
           "code": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]{0,63}$" },
           "objects_published": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
           "objects_total": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }
