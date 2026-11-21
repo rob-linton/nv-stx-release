@@ -1611,6 +1611,7 @@ every_purpose! {
     GcPlanning,
     HeldKeyMarker,
     IdentityAdmin,
+    ImportAdmit,
     IngressGroups,
     IngressGroupsWrite,
     InstallationAdmin,
@@ -2106,6 +2107,10 @@ mod cluster_session;
 // (S4.18 T2-1b) the BackupTicket scope (purpose 35)
 #[path = "tests_backup_ticket.rs"]
 mod backup_ticket;
+
+// (S4.18 T5-2) the ImportAdmit scope (purpose 56)
+#[path = "tests_import_admit.rs"]
+mod import_admit;
 
 // (S2.7 task 3 slice 1) the InstallationAdmin table, its tenant, actor, insert-only and deadline rules
 #[path = "tests_installation_admin.rs"]
