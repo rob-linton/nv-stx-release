@@ -84,6 +84,11 @@ pub(crate) const SEAL: nv_stx_types::MintToken = nv_stx_mint_seal::token();
 #[cfg(feature = "capabilities")]
 pub mod capability;
 
+/// S4.32 slice S2: the coordinator storage kernel's `ReplicaWrite` (kind 6) issuer, behind the kernel feature
+/// `replica-write-mint` (SEAM-01 `[kernel-features]`: nv-stx-storage alone).
+#[cfg(feature = "replica-write-mint")]
+pub mod replica_write;
+
 /// The SEAM-07 §3.9 operation codes the issuer admits (K2) and the storage worker binds a claim's operation to. The
 /// registry is SEAM-07's (`nv_stx_s3::op`); the kernel has no `nv-stx-s3` edge, so CT-AUZ-68 compares these with
 /// `S3OperationId::code()` through a dev-dependency. Ungated, so the storage worker (which never mints a capability)
@@ -1690,6 +1695,7 @@ pub fn mint_audit_seal_context(
 #[cfg(any(
     feature = "outbox-scan-mint",
     feature = "bootstrap-mint",
+    feature = "tenant-create-mint",
     feature = "namespace-profile-mint",
     feature = "cluster-session-mint",
     feature = "backup-policy-mint",

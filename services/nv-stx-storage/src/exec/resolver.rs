@@ -624,12 +624,29 @@ impl BoundWorker {
             nv_stx_extension::rpc::callback::CALLBACK_WALL_TIME,
         )
     }
+
+    /// (S2.9 G3) Runs the release's `config.options` callback on `query` on this worker, within the callback wall time.
+    ///
+    /// # Errors
+    /// The supervisor's: a launch, crash, deadline or session failure, or a page the session refused.
+    pub(crate) fn options(
+        &self,
+        query: &nv_stx_extension::rpc::callback::OptionsQuery,
+    ) -> Result<nv_stx_extension::rpc::callback::OptionsPage, ExtError> {
+        self.supervisor.options_configured(
+            &self.key,
+            &self.config,
+            query,
+            nv_stx_extension::rpc::callback::CALLBACK_WALL_TIME,
+        )
+    }
 }
 
 /// (S2.8) A release's `config.validate` callback runs on a preview worker of that release: keyed to no binding (the
 /// all-zero binding ID, generation 0) in the create's namespace, launched with no settings. It is never the worker of a
 /// binding, so a candidate never reaches a binding's worker as its configuration, and the key names no `BindingId`, so
-/// the host grant holds no egress (SEAM-17 §3.16.7: no network; [`grant_resolver`]).
+/// the host grant holds no egress (SEAM-17 §3.16.7: no network; [`grant_resolver`]). (S2.9 G3) Its `config.options`
+/// callback runs there too.
 impl crate::scc_metadata::descriptor::SettingsCallback for Resolver {
     fn validate(
         &self,
@@ -637,18 +654,32 @@ impl crate::scc_metadata::descriptor::SettingsCallback for Resolver {
         namespace: [u8; 16],
         query: &nv_stx_extension::rpc::callback::ValidateQuery,
     ) -> Result<nv_stx_extension::rpc::callback::ValidateVerdict, ExtError> {
-        let preview = Bound {
-            binding: [0; 16],
-            generation: 0,
-            release,
-            settings: None,
-            namespace: Some(namespace),
-            // no derived-output grant: a preview worker publishes nothing
-            output: None,
-            // no stored read names a preview: it writes no gate receipt and no release row
-            set_generation: 0,
-        };
-        self.bound(&preview)?.validate(query)
+        self.bound(&preview_of(release, namespace))?.validate(query)
+    }
+
+    // S2.9 G3: the options callback runs on the same preview worker, never on a binding's worker
+    fn options(
+        &self,
+        release: [u8; 32],
+        namespace: [u8; 16],
+        query: &nv_stx_extension::rpc::callback::OptionsQuery,
+    ) -> Result<nv_stx_extension::rpc::callback::OptionsPage, ExtError> {
+        self.bound(&preview_of(release, namespace))?.options(query)
+    }
+}
+
+/// The preview worker's key of `release` in `namespace` (the `SettingsCallback` impl above).
+fn preview_of(release: [u8; 32], namespace: [u8; 16]) -> Bound {
+    Bound {
+        binding: [0; 16],
+        generation: 0,
+        release,
+        settings: None,
+        namespace: Some(namespace),
+        // no derived-output grant: a preview worker publishes nothing
+        output: None,
+        // no stored read names a preview: it writes no gate receipt and no release row
+        set_generation: 0,
     }
 }
 

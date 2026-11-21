@@ -278,11 +278,9 @@ where
             .authority()
             .accept_backup_checkpoint(
                 &s.scope,
-                AcceptRequest {
-                    proposal: p,
-                    // no 0x0B row in T2-1 (inline, unencrypted namespaces only, XO R6)
-                    key_provider: &[],
-                },
+                // SEAM-24 INV-BAK-28: (S4.18 T2-1e-2b) each 0x0B row records its own key version's provider, from
+                // the served header (F2); no row without a key version (a plaintext checkpoint)
+                AcceptRequest { proposal: p },
                 k,
                 audit,
             )
@@ -379,6 +377,12 @@ where
     }
     fn read_stored(&self, b: &AttemptBinding, key: &str) -> Result<Option<Vec<u8>>, ErrorCode> {
         self.rt.block_on(self.writer.read_stored(b, key))
+    }
+    fn destination(
+        &self,
+        b: &AttemptBinding,
+    ) -> Result<nv_stx_metadata::records::destination::Destination, ErrorCode> {
+        self.rt.block_on(self.writer.destination(b))
     }
     fn accept(
         &self,

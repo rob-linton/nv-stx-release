@@ -112,6 +112,12 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             plugin_binding::OP_BINDING_CONFIG_UPDATE,
         ),
+        // S2.9 G3: the bucket owner's binding config options query (a read)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            plugin_binding::OP_BINDING_CONFIG_OPTIONS,
+        ),
         // the bucket owner's read of one binding (ADMIN §5 L167; nv-stx5's SEAM-03 conditions of 19 November 2026)
         (
             HOST_METHOD_METADATA_DISPATCH,
@@ -177,6 +183,22 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             backups::CP_005,
             dispatch::OPERATION_BACKUP_GET,
         ),
+        // (S4.18 T4-1c) the owner's restore create, read and abort, relayed by CP-005 only, each inside its own route
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            restores::CP_005,
+            dispatch::OPERATION_RESTORE_CREATE,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            restores::CP_005,
+            dispatch::OPERATION_RESTORE_GET,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            restores::CP_005,
+            dispatch::OPERATION_RESTORE_ABORT,
+        ),
         // (S4.18 B3a) the repository read, relayed by CP-005 only inside an open verify; a dev-gate build only
         #[cfg(feature = "dev-gate")]
         (
@@ -198,6 +220,13 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             HOST_METHOD_METADATA_DISPATCH,
             CP_023,
             system_role_binding::OP_SYSTEM_ROLE_BINDING_CREATE,
+        ),
+        // (S3.6 slice 1a) a super administrator's tenant create (CP-019 decides it on the locked System rows; the
+        // tenant and its root are drawn in the kernel's TenantCreate grant), with its T2 audit event
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenant_create::OP_TENANT_CREATE,
         ),
         (
             HOST_METHOD_METADATA_DISPATCH,
@@ -1977,6 +2006,7 @@ impl MetadataHandler for ProductHandler {
             }
             plugin_binding::OP_BINDING_CONFIG_GET => self.config_get(&id, request),
             plugin_binding::OP_BINDING_CONFIG_UPDATE => self.config_update(&id, request),
+            plugin_binding::OP_BINDING_CONFIG_OPTIONS => self.config_options(&id, request),
             plugin_binding::OP_BINDING_GET => self.read_binding(&id, request),
             tenant_installation::OP_INSTALLATION_CREATE => self.create_installation(&id, request),
             tenant_installation::OP_INSTALLATION_GET
@@ -1989,6 +2019,9 @@ impl MetadataHandler for ProductHandler {
             dispatch::OPERATION_BACKUP_POLICY_GET => self.backup_policy_get(&id, request),
             dispatch::OPERATION_BACKUP_OPEN => self.backup_open(&id, request),
             dispatch::OPERATION_BACKUP_GET => self.backup_get(&id, request),
+            dispatch::OPERATION_RESTORE_CREATE => self.restore_create(&id, request),
+            dispatch::OPERATION_RESTORE_GET => self.restore_get(&id, request),
+            dispatch::OPERATION_RESTORE_ABORT => self.restore_abort(&id, request),
             #[cfg(feature = "dev-gate")]
             dispatch::OPERATION_REPOSITORY_GET => self.repository_get(&id, request),
             limits::OP_TENANT_LIMITS_GET | limits::OP_NAMESPACE_LIMITS_GET => {
@@ -2004,6 +2037,8 @@ impl MetadataHandler for ProductHandler {
             system_role_binding::OP_SYSTEM_ROLE_BINDING_CREATE => {
                 self.system_role_binding_create(&id, request)
             }
+            // (S3.6 slice 1a) admitted for CP-023 only (`allowed`); the create is CP-019's in-transaction decision
+            tenant_create::OP_TENANT_CREATE => self.tenant_create(&id, request),
             limits::OP_NAMESPACE_USAGE_GET => self.usage_get(&id, request),
             limits::OP_TENANT_USAGE_GET => self.tenant_usage_get(&id, request),
             tenants::OP_TENANTS_GET | tenants::OP_TENANTS_LIST => self.tenant_read(&id, request),
@@ -2277,6 +2312,8 @@ mod plugin_binding;
 pub(crate) mod policy_get;
 #[cfg(feature = "dev-gate")]
 pub(crate) mod repository_get;
+// S4.18 T4-1c: `metadata.restore.create`, `.get` and `.abort`, behind `N/restores`
+pub(crate) mod restores;
 mod tenant_installation;
 // S4.7 slice 5: the role-binding create and revoke
 mod role_binding;
@@ -2298,6 +2335,8 @@ mod tenant_namespaces;
 mod namespace_buckets;
 // S4.2-C: the System super-admin grant
 pub(crate) mod system_role_binding;
+// S3.6 slice 1a: the super administrator's tenant create
+mod tenant_create;
 // S5.8 slice 1 part E: the ingress-group read
 mod ingress_groups;
 // q143 PR 3: one bucket's integrity setting, read and changed

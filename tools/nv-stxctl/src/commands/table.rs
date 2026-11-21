@@ -159,6 +159,18 @@ const S3_SNI: Arg = Arg::req("--sni", "sni");
 const S3_CA: Arg = Arg::req("--ca", "path");
 const S3_CREDENTIALS: Arg = Arg::req("--credentials", "secret_file");
 const READINESS: Op = R("discovery.readiness.get");
+/// S2.19 slice 9: `--wait[=<seconds>]` on an installation verb whose 2xx names its `plugin_installation` operation.
+const OP_WAIT: Arg = Arg::attached("--wait", "wait_seconds");
+/// The exits of an installation verb's `--wait` (S2.19 slice 9): `operations show --wait`'s, after the verb's 2xx.
+const OP_WAIT_EXITS: &[(u8, &str)] = &[
+    (0, "done; with --wait, its operation succeeded"),
+    (2, "--wait above 3600 s or below 1 s"),
+    (13, "--wait: its operation was cancelled"),
+    (
+        17,
+        "--wait: its operation still not terminal at the limit, or a poll got no answer; result is the last view",
+    ),
+];
 /// `login --username`'s three password sources, one example each (S2.19 slice 2: no default source).
 const LOGIN_EXAMPLES: &[&[&str]] = &[
     &[
@@ -759,6 +771,40 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[CLUSTER, Arg::req("--tenant", "tenant_id")],
         "A tenant's users.",
     ),
+    // S2.19 slice C18: the tenant user's create and the namespace's key reads, cluster authority only
+    cluster(
+        "user.create",
+        &["user", "create"],
+        &[R("tenants.users.create")],
+        &[
+            CLUSTER,
+            Arg::req("--tenant", "tenant_id"),
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--secret-out", "new_file"),
+            KEY,
+        ],
+        "Creates a tenant user with its first S3 credential in a namespace of the tenant (a system super \
+         administrator only); the secret goes only to --secret-out, a new 0600 file in the s3 --credentials form, and \
+         is never printed.",
+    ),
+    cluster(
+        "namespace.keys.list",
+        &["namespace", "keys", "list"],
+        &[R("namespaces.keys.list")],
+        &[CLUSTER, Arg::req("--namespace", "namespace_id")],
+        "The namespace's key lineages with their Active and next versions (metadata only; namespace.key-admin).",
+    ),
+    cluster(
+        "namespace.keys.show",
+        &["namespace", "keys", "show"],
+        &[R("namespaces.keys.get")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::pos("key_id"),
+        ],
+        "One key lineage of the namespace and its versions' states (metadata only; namespace.key-admin).",
+    ),
     node(
         "trust.show",
         &["trust", "show"],
@@ -886,15 +932,22 @@ pub(crate) const COMMANDS: &[Command] = &[
     node(
         "plugins.installations.set-state",
         &["plugins", "installations", "set-state"],
-        &[R("system.plugin_installations.update")],
+        // S2.19 slice 9: operations.get (--wait's poll) first, so the result is the verb's own answer
+        &[
+            R("operations.get"),
+            R("system.plugin_installations.update"),
+        ],
         &[
             Arg::pos("installation_id"),
             Arg::req("--desired", "desired_state"),
             Arg::req("--if-match", "installation_revision"),
             KEY,
+            OP_WAIT,
         ],
-        "Records an installation's desired state, enabled or disabled, at the revision installations show reports.",
-    ),
+        "Records an installation's desired state, enabled or disabled, at the revision installations show reports; \
+         --wait polls its operation until terminal (a limit reached first exits 17).",
+    )
+    .exits(OP_WAIT_EXITS),
     node(
         "plugins.installations.remove",
         &["plugins", "installations", "remove"],
@@ -909,27 +962,39 @@ pub(crate) const COMMANDS: &[Command] = &[
     node(
         "plugins.installations.revoke",
         &["plugins", "installations", "revoke"],
-        &[R("system.plugin_installations.revoke")],
+        &[
+            R("operations.get"),
+            R("system.plugin_installations.revoke"),
+        ],
         &[
             Arg::pos("installation_id"),
             Arg::req("--reason", "text"),
             Arg::opt("--mode", "teardown"),
             KEY,
+            OP_WAIT,
         ],
-        "Revokes an installation with a reason; its running provider drains (the default) or is cancelled.",
-    ),
+        "Revokes an installation with a reason; its running provider drains (the default) or is cancelled; --wait \
+         polls its operation until terminal (a limit reached first exits 17).",
+    )
+    .exits(OP_WAIT_EXITS),
     node(
         "plugins.install",
         &["plugins", "install"],
-        &[R("system.plugin_installations.create")],
+        &[
+            R("operations.get"),
+            R("system.plugin_installations.create"),
+        ],
         &[
             Arg::pos("digest"),
             Arg::req("--instance", "instance"),
             Arg::opt("--expected-generation", "generation"),
             KEY,
+            OP_WAIT,
         ],
-        "Installs a staged release as a provider instance (an operation to follow with operations show --wait).",
-    ),
+        "Installs a staged release as a provider instance (an operation to follow with operations show --wait, or \
+         --wait here, which polls it until terminal; a limit reached first exits 17).",
+    )
+    .exits(OP_WAIT_EXITS),
     node(
         "service-upgrades.plan",
         &["service-upgrades", "plan"],
@@ -1180,6 +1245,20 @@ pub(crate) const COMMANDS: &[Command] = &[
             Arg::opt("--duration", "stream_seconds"),
         ],
         "A namespace's 1 Hz rack stream, one line per event, until --count baseline events or --duration.",
+    ),
+    // S2.19 slice C18: the 30 Hz fast-session ticket, cluster authority only
+    cluster(
+        "racks.sessions.create",
+        &["racks", "sessions", "create"],
+        &[R("namespaces.observability.racks.sessions.create")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--ticket-out", "new_file"),
+            Arg::opt("--publisher", "publisher_id"),
+        ],
+        "A signed 30 Hz fast-session ticket for a native client; the ticket goes only to --ticket-out, a new 0600 \
+         file, and its expiry, WebTransport URL and endpoint digest are printed.",
     ),
     // S4.22 task 2 slices 2-3: one namespace's metrics, cluster authority only, as the racks snapshot
     cluster(
@@ -1873,6 +1952,177 @@ pub(crate) const COMMANDS: &[Command] = &[
         ],
         "Revokes a destination grant.",
     ),
+    // S2.19 slice 5: tenant principals, writer locks and object Object Lock state over S3
+    s3(
+        "s3.principal.create",
+        &["s3", "principal", "create"],
+        &[S("CreateTenantPrincipal")],
+        &[
+            Arg::req("--secret-out", "new_file"),
+            S3_ENDPOINT,
+            S3_SNI,
+            S3_CA,
+            S3_CREDENTIALS,
+            S3_OUTPUT,
+        ],
+        "Creates a tenant principal with one S3 credential (the namespace owner only); the credential goes only to \
+         --secret-out, a new 0600 file in the --credentials form, and is never printed.",
+    ),
+    s3(
+        "s3.lock.acquire",
+        &["s3", "lock", "acquire"],
+        &[S("WriterLockAcquire")],
+        &[
+            Arg::pos("bucket_name"),
+            Arg::pos("object_key"),
+            Arg::opt("--lock-token-out", "new_file"),
+            S3_ENDPOINT,
+            S3_SNI,
+            S3_CA,
+            S3_CREDENTIALS,
+            S3_OUTPUT,
+        ],
+        "Acquires a key's writer lock; prints the lock and its token, or writes the token only to --lock-token-out.",
+    ),
+    s3(
+        "s3.lock.heartbeat",
+        &["s3", "lock", "heartbeat"],
+        &[S("WriterLockHeartbeat")],
+        &[
+            Arg::pos("bucket_name"),
+            Arg::pos("object_key"),
+            Arg::req("--lock-token-file", "secret_file"),
+            S3_ENDPOINT,
+            S3_SNI,
+            S3_CA,
+            S3_CREDENTIALS,
+            S3_OUTPUT,
+        ],
+        "Renews a held writer lock with its token.",
+    ),
+    s3(
+        "s3.lock.release",
+        &["s3", "lock", "release"],
+        &[S("WriterLockRelease")],
+        &[
+            Arg::pos("bucket_name"),
+            Arg::pos("object_key"),
+            Arg::req("--lock-token-file", "secret_file"),
+            S3_ENDPOINT,
+            S3_SNI,
+            S3_CA,
+            S3_CREDENTIALS,
+            S3_OUTPUT,
+        ],
+        "Releases a held writer lock with its token.",
+    ),
+    s3(
+        "s3.lock.reconcile",
+        &["s3", "lock", "reconcile"],
+        &[S("WriterLockReconcile")],
+        &[
+            Arg::pos("bucket_name"),
+            Arg::pos("object_key"),
+            Arg::req("--lock-token-file", "secret_file"),
+            Arg::opt("--lock-token-out", "new_file"),
+            S3_ENDPOINT,
+            S3_SNI,
+            S3_CA,
+            S3_CREDENTIALS,
+            S3_OUTPUT,
+        ],
+        "Reconciles a writer lock from its old token; prints the lock and its new token, or writes it only to \
+         --lock-token-out.",
+    ),
+    s3(
+        "s3.lock.break",
+        &["s3", "lock", "break"],
+        &[S("WriterLockBreak")],
+        &[
+            Arg::pos("bucket_name"),
+            Arg::pos("object_key"),
+            Arg::req("--expected-counter", "fencing_counter"),
+            Arg::req("--reason", "lock_reason"),
+            S3_ENDPOINT,
+            S3_SNI,
+            S3_CA,
+            S3_CREDENTIALS,
+            S3_OUTPUT,
+        ],
+        "Breaks the writer lock at the given fencing counter, with a reason (a selected evaluator's right, never the \
+         owner-only one's).",
+    ),
+    s3(
+        "s3.object.legal-hold.get",
+        &["s3", "object", "legal-hold", "get"],
+        &[S("GetObjectLegalHold")],
+        &[
+            Arg::pos("bucket_name"),
+            Arg::pos("object_key"),
+            Arg::opt("--version-id", "version_id"),
+            S3_ENDPOINT,
+            S3_SNI,
+            S3_CA,
+            S3_CREDENTIALS,
+            S3_OUTPUT,
+        ],
+        "An object version's legal hold: ON or OFF.",
+    ),
+    s3(
+        "s3.object.legal-hold.put",
+        &["s3", "object", "legal-hold", "put"],
+        &[S("PutObjectLegalHold")],
+        &[
+            Arg::pos("bucket_name"),
+            Arg::pos("object_key"),
+            Arg::req("--status", "legal_hold_status"),
+            Arg::opt("--version-id", "version_id"),
+            S3_ENDPOINT,
+            S3_SNI,
+            S3_CA,
+            S3_CREDENTIALS,
+            S3_OUTPUT,
+        ],
+        "Sets or clears an object version's legal hold.",
+    ),
+    s3(
+        "s3.object.retention.get",
+        &["s3", "object", "retention", "get"],
+        &[S("GetObjectRetention")],
+        &[
+            Arg::pos("bucket_name"),
+            Arg::pos("object_key"),
+            Arg::opt("--version-id", "version_id"),
+            S3_ENDPOINT,
+            S3_SNI,
+            S3_CA,
+            S3_CREDENTIALS,
+            S3_OUTPUT,
+        ],
+        "An object version's retention: its mode and retain-until date.",
+    ),
+    s3(
+        "s3.object.retention.put",
+        &["s3", "object", "retention", "put"],
+        &[S("PutObjectRetention")],
+        &[
+            Arg::pos("bucket_name"),
+            Arg::pos("object_key"),
+            Arg::opt("--mode", "object_retention_mode").cond(),
+            Arg::opt("--until", "retain_until").cond(),
+            Arg::switch("--clear").cond(),
+            Arg::switch("--bypass-governance"),
+            Arg::opt("--version-id", "version_id"),
+            S3_ENDPOINT,
+            S3_SNI,
+            S3_CA,
+            S3_CREDENTIALS,
+            S3_OUTPUT,
+        ],
+        "Sets or changes an object version's retention (--mode with --until), or clears it (--clear, a GOVERNANCE \
+         weakening); --bypass-governance asks for the GOVERNANCE bypass.",
+    )
+    .ex(RETENTION_PUT_EXAMPLES),
     s3(
         "s3.identity-mappings.set",
         &["s3", "identity-mappings", "set"],
@@ -2341,6 +2591,16 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[Arg::pos("user_code"), Arg::opt("--reason", "text")],
         "Denies the pending authorization under a user code.",
     ),
+    // S2.19 plan slice 14: the console routes the D6 (b) hand list lacked
+    console(
+        "console.authorizations.show",
+        &["console", "authorizations", "show"],
+        &[C(
+            "GET /v1/system/device-authorizations/{authorization_id}",
+        )],
+        &[Arg::pos("authorization_id")],
+        "One device authorization by its ID, pending or decided.",
+    ),
     console(
         "console.trust.show",
         &["console", "trust", "show"],
@@ -2487,6 +2747,13 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[C("DELETE /v1/system/package-cache/{artifact_digest}")],
         &[Arg::pos("digest")],
         "Evicts one cached package.",
+    ),
+    console(
+        "console.packages.uploads.delete",
+        &["console", "packages", "uploads", "delete"],
+        &[C("DELETE /v1/system/plugin-packages/uploads/{upload_id}")],
+        &[Arg::pos("upload_id")],
+        "Aborts one of the caller's open package uploads; its received bytes are discarded.",
     ),
     console(
         "console.packages.import",
@@ -2658,6 +2925,45 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[C("GET /v1/system/profile-deployments/{job_id}")],
         &[Arg::pos("job_id")],
         "One profile deployment.",
+    ),
+    console(
+        "console.profile.list",
+        &["console", "profile", "list"],
+        &[C("GET /v1/system/profile-deployments")],
+        &[],
+        "The console's profile deployments.",
+    ),
+    console(
+        "console.me.show",
+        &["console", "me", "show"],
+        &[C("GET /v1/me")],
+        &[],
+        "The console administrator the token belongs to: principal, login, role and session.",
+    ),
+    console(
+        "console.me.login-credentials.set",
+        &["console", "me", "login-credentials", "set"],
+        &[C("POST /v1/me/login-credentials")],
+        &[
+            Arg::req("--current-password-file", "secret_file"),
+            Arg::req("--new-password-file", "secret_file"),
+        ],
+        "Changes the caller's own console password, each password only from a 0600 file; the console then ends every \
+         session of this administrator.",
+    ),
+    console(
+        "console.audit.lookup",
+        &["console", "audit", "lookup"],
+        &[C("GET /v1/system/audit")],
+        &[Arg::pos("request_id")],
+        "Whether the console's audit holds a record of one request, and that record's kind, time and index.",
+    ),
+    console(
+        "console.metrics",
+        &["console", "metrics"],
+        &[C("GET /v1/system/metrics")],
+        &[],
+        "The console's system-scope metrics (Prometheus text).",
     ),
     // --- the PDK console's /dev/v1 ---
     console(
@@ -3187,6 +3493,48 @@ pub(crate) const COMMANDS: &[Command] = &[
     ),
 ];
 
+/// `s3 object retention put`: a retention set, then one cleared under the GOVERNANCE bypass (S2.19 slice 5).
+const RETENTION_PUT_EXAMPLES: &[&[&str]] = &[
+    &[
+        "s3",
+        "object",
+        "retention",
+        "put",
+        "photos",
+        "docs/report.pdf",
+        "--mode",
+        "GOVERNANCE",
+        "--until",
+        "2027-01-31T00:00:00Z",
+        "--endpoint",
+        "s3.example:9443",
+        "--sni",
+        "s3.example",
+        "--ca",
+        "/var/tmp/nv-stxctl-example",
+        "--credentials",
+        "/var/tmp/nv-stxctl-example.secret",
+    ],
+    &[
+        "s3",
+        "object",
+        "retention",
+        "put",
+        "photos",
+        "docs/report.pdf",
+        "--clear",
+        "--bypass-governance",
+        "--endpoint",
+        "s3.example:9443",
+        "--sni",
+        "s3.example",
+        "--ca",
+        "/var/tmp/nv-stxctl-example",
+        "--credentials",
+        "/var/tmp/nv-stxctl-example.secret",
+    ],
+];
+
 /// Every value form an argument takes, with an example its parser accepts.
 pub(crate) const VALUES: &[Value] = &[
     v("abi", "a plugin ABI name", "nvx-abi-1"),
@@ -3209,6 +3557,11 @@ pub(crate) const VALUES: &[Value] = &[
     v("authority_cluster", "cluster", "cluster"),
     v("authority_console", "console", "console"),
     v("authority_node", "node", "node"),
+    v(
+        "authorization_id",
+        "a device authorization ID (dz_…)",
+        "dz_00000000000000000000000001",
+    ),
     v(
         "backup_policy_id",
         "a backup policy ID (bp_…)",
@@ -3316,6 +3669,11 @@ pub(crate) const VALUES: &[Value] = &[
         "always",
     ),
     v(
+        "fencing_counter",
+        "a writer lock's fencing counter, a decimal of at least 1",
+        "7",
+    ),
+    v(
         "fingerprint",
         "a card fingerprint in its display form (nvfp1:…)",
         "nvfp1:0000-0000-0000-0000-0000-0000-0000-0000-0000-0000-0000-0000-0000",
@@ -3412,9 +3770,15 @@ pub(crate) const VALUES: &[Value] = &[
         "a deployment job ID (dj_…)",
         "dj_00000000000000000000000001",
     ),
+    v(
+        "key_id",
+        "a namespace key lineage ID (ky_…)",
+        "ky_00000000000000000000000001",
+    ),
     v("key_prefix", "an object key prefix", "docs/"),
     v("label", "a label key=value", "site=lab1"),
     v("label_filter", "a label filter key:value", "site:lab1"),
+    v("legal_hold_status", "ON or OFF", "ON"),
     v(
         "limits_generation",
         "a bucket limits document's generation, the N of its ETag \"lim-N\" (0: no document yet), a decimal",
@@ -3425,6 +3789,11 @@ pub(crate) const VALUES: &[Value] = &[
         "a tenant's or namespace's limits revision: n of the show's etag r<n> (configured_generation + 1; 1 before \
          any document), a decimal, at least 1; sent as the ETag r<n>",
         "2",
+    ),
+    v(
+        "lock_reason",
+        "a lock break's reason: 1-1024 printable ASCII bytes, no leading, trailing or doubled space",
+        "holder lost",
     ),
     v("log_level", "error, warn or info", "warn"),
     v("login", "a login name", "admin"),
@@ -3469,6 +3838,16 @@ pub(crate) const VALUES: &[Value] = &[
         "node_roles",
         "a comma-separated list of node roles",
         "node.read-only",
+    ),
+    v(
+        "object_key",
+        "an object key, 1-1024 bytes of UTF-8, sent byte-exactly",
+        "docs/report.pdf",
+    ),
+    v(
+        "object_retention_mode",
+        "an object version's retention mode: GOVERNANCE or COMPLIANCE",
+        "GOVERNANCE",
     ),
     v(
         "op_id",
@@ -3542,6 +3921,11 @@ pub(crate) const VALUES: &[Value] = &[
         "2",
     ),
     v(
+        "publisher_id",
+        "a racks publisher ID, 32 lowercase hex digits (the snapshot's)",
+        "0123456789abcdef0123456789abcdef",
+    ),
+    v(
         "rfc3339_millis",
         "an RFC 3339 UTC time with milliseconds, YYYY-MM-DDTHH:MM:SS.mmmZ",
         "2026-12-31T00:00:00.000Z",
@@ -3549,7 +3933,13 @@ pub(crate) const VALUES: &[Value] = &[
     v(
         "request_id",
         "a request ID (rq_ and 26 of [0-9a-z])",
-        "rq_0123456789abcdefghijklmnop",
+        // canonical SEAM-02 text (no i, l, o or u), which `console audit lookup` requires
+        "rq_0123456789abcdefghjkmnpqrs",
+    ),
+    v(
+        "retain_until",
+        "an RFC 3339 UTC time, YYYY-MM-DDTHH:MM:SS[.fraction]Z",
+        "2027-01-31T00:00:00Z",
     ),
     v("retention_days", "1..=36500 days", "30"),
     v("retention_mode", "GOVERNANCE or COMPLIANCE", "GOVERNANCE"),
@@ -3670,6 +4060,11 @@ pub(crate) const VALUES: &[Value] = &[
         "not_required_development",
     ),
     v("versioning_status", "Enabled or Suspended", "Enabled"),
+    v(
+        "version_id",
+        "an object version ID: null, or 1 and 26 base32 digits",
+        "100000000000000000000000001",
+    ),
     v(
         "wait_seconds",
         "the wait's limit in whole seconds, 1..=3600 (default 300); --wait alone takes the default",
@@ -3801,6 +4196,10 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "PluginBindingConfig",
     ),
     (
+        "namespaces.buckets.plugin_bindings.config_options.query",
+        "PluginBindingConfigOptionsPage",
+    ),
+    (
         "namespaces.buckets.plugin_bindings.get",
         "PluginBindingView",
     ),
@@ -3820,6 +4219,9 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("namespaces.backup_policies.get", "BackupPolicyView"),
     ("namespaces.backups.create", "BackupCheckpointView"),
     ("namespaces.backups.get", "BackupCheckpointView"),
+    ("namespaces.restores.create", "RestoreCreated"),
+    ("namespaces.restores.get", "RestoreView"),
+    ("namespaces.restores.abort", "RestoreView"),
     ("namespaces.limits.get", "LimitsView"),
     ("namespaces.limits.update", "LimitsWritten"),
     ("namespaces.buckets.integrity.get", "BucketIntegrityView"),
@@ -3875,6 +4277,8 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "MembershipMemberChanged",
     ),
     ("system.role_bindings.create", "RoleBindingView"),
+    // S3.6 slice 1a
+    ("tenants.create", "TenantCreated"),
 ];
 
 /// A value form.

@@ -13,7 +13,8 @@
 //! - Abandon: ALLOW closes the ticket; DENY another attempt (concealed, nothing written).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
 use nv_stx_backup::barrier::BarrierVector;
@@ -29,7 +30,10 @@ use nv_stx_backup::receipt::{ObjectReceipt, ReceiptScope, mac_input};
 use nv_stx_backup::recovery_family::{
     FETCH_RECORDS, HOST_METHODS, READ_EVENTS, READ_KEYS_AT_BARRIER, RENEW,
 };
-use nv_stx_backup::verify::{RepositoryReport, TrailerCrypto, TrustAnchor, seal_key, verify_seal};
+use nv_stx_backup::verify::{
+    ObjectRefused, RepositoryReport, RepositoryScope, TrailerCrypto, TrustAnchor, descriptor_body,
+    seal_key, verify_repository_object, verify_seal,
+};
 use nv_stx_backup::wire::{PutRepositoryObjectRequest, SignManifestAnswer};
 use nv_stx_cp_019_tikv_metadata::backup_accept::STALE;
 use nv_stx_cp_019_tikv_metadata::test_doubles::backup_accept::{RELEASE, proposal};
@@ -50,6 +54,10 @@ pub(crate) const CK: [u8; 16] = [0xC4; 16];
 pub(crate) const POLICY: [u8; 16] = [0xB1; 16];
 pub(crate) const REPO: [u8; 16] = [0xB2; 16];
 const NODE: [u8; 16] = [0x0E; 16];
+/// The scripted Destination's `dest_id`.
+const DEST: [u8; 16] = [0xD5; 16];
+/// (S4.18) The repository descriptor, which only the kernel writes, at activation.
+pub(crate) const DESCRIPTOR: &str = "repository";
 pub(crate) const MF: &str = "ckpt/0000000000000001-c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4.mf";
 pub(crate) const SNAP: &str = "snap/0000000000000001-c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4/00000000.sp";
 pub(crate) const INV: &str = "inv/0000000000000001-c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4/00000000.iv";
@@ -100,10 +108,23 @@ pub(crate) fn ticket(s: NamespaceScope) -> CheckpointTicket {
     }
 }
 
+/// Open tickets by (namespace, policy).
+type Tickets = HashMap<([u8; 16], [u8; 16]), CheckpointTicket>;
+
 /// The scripted port: tickets by (namespace, policy), stored objects by key, snapshot rows, and every write.
+///
+/// (S4.18 T6-1, CT-BAK-06) Knobs a fault test turns mid-attempt: a ticket set or closed, a snapshot lease fenced (its
+/// snapshot reads `ERR_SNAPSHOT_EXPIRED` and the acceptance sees the lease gone), the policy's builder fence bumped and
+/// the policy paused (both as CP-019's `BackupState` and `PolicyView` would answer them to the kernel's acceptance).
 #[derive(Default)]
 pub(crate) struct Fake {
-    tickets: HashMap<([u8; 16], [u8; 16]), CheckpointTicket>,
+    tickets: Mutex<Tickets>,
+    /// Fenced snapshot leases.
+    fenced_leases: Mutex<HashSet<[u8; 16]>>,
+    /// The policy's builder fence as `BackupState` answers it.
+    fence: AtomicU64,
+    /// The policy paused (`PolicyView.active` false).
+    paused: AtomicBool,
     pub(crate) stored: Mutex<HashMap<String, Vec<u8>>>,
     pub(crate) rows: Vec<(Vec<u8>, Vec<u8>)>,
     accepted: Mutex<Option<[u8; 32]>>,
@@ -129,13 +150,48 @@ pub(crate) struct Fake {
 
 impl Fake {
     pub(crate) fn with_ticket(s: NamespaceScope) -> Self {
-        let mut f = Self::default();
-        f.tickets
-            .insert((*s.namespace.as_bytes(), POLICY), ticket(s));
+        let f = Self::default();
+        f.set_ticket(ticket(s));
         f
     }
     pub(crate) fn writes(&self) -> Vec<String> {
         self.writes.lock().unwrap().clone()
+    }
+    /// `t` becomes the open ticket of its namespace and policy.
+    pub(crate) fn set_ticket(&self, t: CheckpointTicket) {
+        self.tickets
+            .lock()
+            .unwrap()
+            .insert((*t.namespace.as_bytes(), *t.policy.as_bytes()), t);
+    }
+    /// Namespace `s`'s ticket of [`POLICY`] is closed.
+    pub(crate) fn close_ticket(&self, s: NamespaceScope) {
+        self.tickets
+            .lock()
+            .unwrap()
+            .remove(&(*s.namespace.as_bytes(), POLICY));
+    }
+    /// The snapshot lease `lease` is fenced (CP-019 found it expired).
+    pub(crate) fn fence_lease(&self, lease: MvccLeaseId) {
+        self.fenced_leases.lock().unwrap().insert(*lease.as_bytes());
+    }
+    /// The policy's builder fence becomes `fence`.
+    pub(crate) fn set_fence(&self, fence: u64) {
+        self.fence.store(fence, Ordering::SeqCst);
+    }
+    /// The policy is paused (`true`) or active.
+    pub(crate) fn pause(&self, paused: bool) {
+        self.paused.store(paused, Ordering::SeqCst);
+    }
+    /// The digest the scripted A-commit accepted, if any.
+    pub(crate) fn accepted(&self) -> Option<[u8; 32]> {
+        *self.accepted.lock().unwrap()
+    }
+    fn is_fenced(&self, lease: &MvccLeaseId) -> bool {
+        self.fenced_leases
+            .lock()
+            .unwrap()
+            .contains(lease.as_bytes())
     }
 }
 
@@ -192,16 +248,25 @@ impl CheckpointPort for Fake {
     ) -> Result<Option<CheckpointTicket>, ErrorCode> {
         Ok(self
             .tickets
+            .lock()
+            .unwrap()
             .get(&(*scope.namespace.as_bytes(), *policy.as_bytes()))
             .cloned())
     }
     fn snapshot_page(
         &self,
-        _b: &AttemptBinding,
+        b: &AttemptBinding,
         after: Option<&[u8]>,
         limit: u32,
         _max_bytes: usize,
     ) -> Result<SnapshotRows, ErrorCode> {
+        // (T6-1) CP-019's snapshot read of a fenced lease
+        if b.view
+            .as_ref()
+            .is_some_and(|t| self.is_fenced(&t.snapshot_lease))
+        {
+            return Err(err::ERR_SNAPSHOT_EXPIRED);
+        }
         let rest: Vec<_> = self
             .rows
             .iter()
@@ -226,6 +291,16 @@ impl CheckpointPort for Fake {
     fn read_stored(&self, _b: &AttemptBinding, key: &str) -> Result<Option<Vec<u8>>, ErrorCode> {
         Ok(self.stored.lock().unwrap().get(key).cloned())
     }
+    fn destination(
+        &self,
+        _b: &AttemptBinding,
+    ) -> Result<nv_stx_metadata::records::destination::Destination, ErrorCode> {
+        Ok(nv_stx_metadata::records::destination::Destination {
+            dest_id: DEST.to_vec(),
+            backup_profile: b"loopback profile".to_vec(),
+            ..Default::default()
+        })
+    }
     fn accept(
         &self,
         b: &AttemptBinding,
@@ -248,33 +323,43 @@ impl CheckpointPort for Fake {
             });
         }
         let s = b.ticket.scope;
+        let open = self
+            .tickets
+            .lock()
+            .unwrap()
+            .get(&(*s.namespace.as_bytes(), POLICY))
+            .cloned();
+        // (T6-1) the lease CP-019 checks is the open ticket's, else the binding's
+        let lease = open
+            .as_ref()
+            .or(b.view.as_deref())
+            .map(|t| t.snapshot_lease);
+        let lease_active = !lease.is_some_and(|l| self.is_fenced(&l));
         let md = MdReads {
             state: BackupState {
-                builder_fence: 0,
+                builder_fence: self.fence.load(Ordering::SeqCst),
                 accepted: None,
-                open: self
-                    .tickets
-                    .get(&(*s.namespace.as_bytes(), POLICY))
-                    .cloned(),
+                open,
             },
             policy: PolicyView {
                 policy: policy(),
                 generation: 1,
                 repository: RepositoryId::from_bytes(REPO).unwrap(),
                 repository_namespace: s.namespace,
-                active: true,
+                active: !self.paused.load(Ordering::SeqCst),
                 sync_scope: SyncScope::None,
                 encryption: BackupEncryption::None,
                 durability: DurabilityClass::DestinationCommitted,
             },
             profile_version: 0,
             provider_profile_generation: 0,
-            lease_active: true,
+            lease_active,
             recount: Recount {
                 records: self.recount.0,
                 stored_bytes: self.recount.1,
             },
             needed_keys: Vec::new(),
+            key_refs: Vec::new(),
         };
         Ok(match k.accept(&md) {
             Ok(d) => {
@@ -489,7 +574,7 @@ pub(crate) fn verifies(leaf: &[u8], input: &[u8], sig: &[u8]) -> bool {
 }
 
 /// The verifier's crypto (CP-005's and nv-stxctl's is the same aws-lc-rs).
-struct Crypto;
+pub(crate) struct Crypto;
 
 impl TrailerCrypto for Crypto {
     fn sha256(&self, b: &[u8]) -> [u8; 32] {
@@ -511,6 +596,55 @@ pub(crate) fn sealed_body(leaf: &[u8], stored: &[u8]) -> (Vec<u8>, Option<Checkp
     let mut r = RepositoryReport::default();
     let ck = verify_seal(&mut r, &seal_key(1), stored, &anchor, &Crypto);
     (c.body, ck.map(|s| s.checkpoint))
+}
+
+/// (S4.18) `stored` verifies as `b`'s repository descriptor with `leaf` as the operator's trust anchor (the verify job's
+/// own reader): signed, counted as the descriptor, `NXBK` kind 1 at checkpoint_seq 0, its body naming the leaf as the
+/// writer. DENY: read as another namespace's or another repository's repository, it is `ForeignScope`.
+pub(crate) fn verified_descriptor(leaf: &[u8], stored: &[u8], b: &AttemptBinding) {
+    let anchor = TrustAnchor::from_spki_der(&leaf_spki(leaf).unwrap()).unwrap();
+    let repository = Id128::from_bytes(*b.view.as_ref().unwrap().repository.as_bytes()).unwrap();
+    let scope = RepositoryScope {
+        tenant: b.ticket.scope.tenant,
+        namespace: b.ticket.scope.namespace,
+        repository,
+    };
+    let mut r = RepositoryReport::default();
+    verify_repository_object(&mut r, DESCRIPTOR, stored, &scope, &anchor, &Crypto);
+    assert!(r.descriptor_present && r.refused.is_empty(), "{r:?}");
+    assert_eq!((r.objects, r.verified, r.signed), (1, 1, 1));
+    let c = container::decode(stored, &sha256).unwrap();
+    assert_eq!(
+        (c.header.kind, c.header.checkpoint_seq),
+        (ObjectKind::Repository, 0)
+    );
+    let d = descriptor_body(&c.header, &c.body).unwrap();
+    assert_eq!(
+        d.writer_spki_sha256,
+        leaf_spki_sha256(leaf).unwrap().to_vec()
+    );
+    let mut ns = *scope.namespace.as_bytes();
+    ns[0] ^= 0xFF;
+    let mut repo = *repository.as_bytes();
+    repo[0] ^= 0xFF;
+    for foreign in [
+        RepositoryScope {
+            namespace: NamespaceId::from_bytes(ns).unwrap(),
+            ..scope
+        },
+        RepositoryScope {
+            repository: Id128::from_bytes(repo).unwrap(),
+            ..scope
+        },
+    ] {
+        let mut r = RepositoryReport::default();
+        verify_repository_object(&mut r, DESCRIPTOR, stored, &foreign, &anchor, &Crypto);
+        assert_eq!(
+            r.refused,
+            vec![(DESCRIPTOR.to_owned(), ObjectRefused::ForeignScope)]
+        );
+        assert!(!r.descriptor_present);
+    }
 }
 
 // ---- OpenCheckpoint ------------------------------------------------------------------------------------------------
@@ -940,6 +1074,91 @@ fn propose_accepts_and_seals_with_the_storage_leaf_and_a_resend_replays_the_same
     );
 }
 
+/// S4.18 ALLOW (SEAM-24 INV-BAK-22, INV-BAK-07): the repository's first accepted checkpoint activates it: after the
+/// A-commit the kernel stores `repository` before the seal, signed by the storage leaf and binding the ticket's scope,
+/// the Destination and the leaf; it verifies with the leaf as the anchor. A later acceptance (the resend that reaches
+/// CP-019's `Replayed`, and the next checkpoint's) finds it present: nothing is put and it stays byte-identical.
+#[test]
+fn s418_the_first_acceptance_writes_the_repository_descriptor_once() {
+    let (leaf, _, sealer, _) = leaf();
+    let m = methods(Fake::with_ticket(ns(2)), Some(sealer));
+    let p = build(&m, |_| {});
+    let held = m.attempts.get(&attempt()).unwrap();
+    assert!(!m.writer.stored.lock().unwrap().contains_key(DESCRIPTOR));
+    propose(&m, &p).unwrap();
+    let w = m.writer.writes();
+    assert_eq!(
+        w[w.len() - 3..],
+        [
+            "accept".to_string(),
+            format!("put {DESCRIPTOR}"),
+            format!("put {SEAL}")
+        ]
+    );
+    let stored = m.writer.stored.lock().unwrap()[DESCRIPTOR].clone();
+    verified_descriptor(&leaf, &stored, &held);
+    let c = container::decode(&stored, &sha256).unwrap();
+    let d = descriptor_body(&c.header, &c.body).unwrap();
+    assert_eq!(
+        (d.destination, d.destination_profile_sha256),
+        (DEST.to_vec(), sha256(b"loopback profile").to_vec())
+    );
+    // the resend that reaches CP-019 (`Replayed`): the descriptor is present, nothing is put
+    m.answered.lock().unwrap().clear();
+    m.attempts.insert(held.clone());
+    propose(&m, &p).unwrap();
+    // the next checkpoint's acceptance (another attempt at seq 2 of the same repository): present, nothing put
+    let mut next = held;
+    next.attempt = BackupAttemptId::from_bytes([0xBB; 16]).unwrap();
+    next.checkpoint = CheckpointId::from_bytes([0xC5; 16]).unwrap();
+    next.seq = 2;
+    m.store_descriptor(&next, m.sealer.as_deref().unwrap())
+        .unwrap();
+    let puts = m.writer.writes();
+    assert_eq!(
+        puts.iter()
+            .filter(|x| **x == format!("put {DESCRIPTOR}"))
+            .count(),
+        1
+    );
+    assert_eq!(m.writer.stored.lock().unwrap()[DESCRIPTOR], stored);
+}
+
+/// S4.18 DENY (SEAM-24 INV-BAK-22): an object at `repository` that is not this repository's descriptor (opaque bytes,
+/// or a descriptor the same leaf signed for another namespace's repository) is `BAK_REPOSITORY_INTEGRITY`: never
+/// overwritten, nothing sealed, the attempt kept.
+#[test]
+fn s418_another_object_at_the_descriptor_key_is_integrity_and_never_overwritten() {
+    for opaque in [true, false] {
+        let (_, _, sealer, _) = leaf();
+        let m = methods(Fake::with_ticket(ns(2)), Some(sealer));
+        let p = build(&m, |_| {});
+        let held = m.attempts.get(&attempt()).unwrap();
+        let foreign = if opaque {
+            b"not a descriptor".to_vec()
+        } else {
+            let mut other = held.clone();
+            other.ticket.scope = ns(3);
+            let dest = m.writer.destination(&held).unwrap();
+            descriptor_object(&other, m.sealer.as_deref().unwrap(), &dest).unwrap()
+        };
+        m.writer
+            .stored
+            .lock()
+            .unwrap()
+            .insert(DESCRIPTOR.into(), foreign.clone());
+        assert_eq!(
+            propose(&m, &p),
+            Err(nv_stx_errors::bak::BAK_REPOSITORY_INTEGRITY)
+        );
+        let stored = m.writer.stored.lock().unwrap().clone();
+        assert_eq!(stored[DESCRIPTOR], foreign, "never overwritten");
+        assert!(!stored.contains_key(SEAL), "nothing sealed");
+        assert!(m.attempts.get(&attempt()).is_some(), "the attempt stays");
+        assert!(m.answered.lock().unwrap().is_empty());
+    }
+}
+
 #[test]
 fn propose_rejects_a_receipt_not_macd_under_the_attempts_key() {
     let (_, _, sealer, _) = leaf();
@@ -983,7 +1202,7 @@ fn a_failed_seal_put_answers_its_code_and_keeps_the_attempt_for_the_resend() {
 #[test]
 fn after_a_rejected_attempt_the_next_attempt_writes_its_own_keys_at_the_same_seq() {
     let (_, _, sealer, _) = leaf();
-    let mut m = methods(Fake::with_ticket(ns(2)), Some(sealer));
+    let m = methods(Fake::with_ticket(ns(2)), Some(sealer));
     let mut p = build(&m, |_| {});
     p.snapshot_parts[0].binding_mac[0] ^= 1;
     assert_eq!(propose(&m, &p), Err(err::ERR_FAILED_PREREQUISITE));
@@ -993,9 +1212,7 @@ fn after_a_rejected_attempt_the_next_attempt_writes_its_own_keys_at_the_same_seq
         checkpoint_id: CheckpointId::from_bytes([0xC5; 16]).unwrap(),
         ..ticket(ns(2))
     };
-    m.writer
-        .tickets
-        .insert((*ns(2).namespace.as_bytes(), POLICY), next);
+    m.writer.set_ticket(next);
     m.handle(OPEN_CHECKPOINT, &open_body(0)).unwrap();
     let key = "snap/0000000000000001-c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5/00000000.sp";
     let body = PutRepositoryObjectRequest {
@@ -1170,4 +1387,66 @@ fn every_refusal_answers_a_registered_code() {
             "{code:?}"
         );
     }
+}
+
+// ---- S4.18 T6-1: the fault knobs -----------------------------------------------------------------------------------
+
+/// CT-BAK-06 (SEAM-24 INV-BAK-02, INV-BAK-05): the double's fault knobs reach the kernel's real acceptance as CP-019's
+/// reads would. DENY: a paused policy (`ERR_FEATURE_DISABLED`), a builder fence bumped past the ticket's
+/// (`ERR_REVISION_CONFLICT`) and a fenced snapshot lease (`BAK_SNAPSHOT_FENCED`, answered `ERR_SNAPSHOT_EXPIRED`; its
+/// snapshot read too) accept nothing; a closed ticket opens nothing. ALLOW: the same proposal with every knob back is
+/// accepted.
+#[test]
+fn ct_bak_06_the_fakes_knobs_refuse_a_paused_policy_a_bumped_fence_and_a_fenced_lease() {
+    assert_eq!(BakCode::SnapshotFenced.name(), "BAK_SNAPSHOT_FENCED");
+    for (knob, code) in [
+        ("paused", err::ERR_FEATURE_DISABLED),
+        ("fence", err::ERR_REVISION_CONFLICT),
+        ("lease", err::ERR_SNAPSHOT_EXPIRED),
+    ] {
+        let (_, _, sealer, _) = leaf();
+        let m = methods(Fake::with_ticket(ns(2)), Some(sealer));
+        let p = build(&m, |_| {});
+        match knob {
+            "paused" => m.writer.pause(true),
+            "fence" => m.writer.set_fence(1),
+            _ => m.writer.fence_lease(ticket(ns(2)).snapshot_lease),
+        }
+        assert_eq!(propose(&m, &p), Err(code), "{knob}");
+        assert_eq!(m.writer.accepted(), None, "{knob}");
+        assert!(!m.writer.writes().iter().any(|w| w == "accept"), "{knob}");
+        if knob == "lease" {
+            // the fenced proposal ends the attempt; and a fenced lease's snapshot read too (never a newer snapshot)
+            assert!(m.attempts.get(&attempt()).is_none());
+            let m = methods(Fake::with_ticket(ns(2)), None);
+            m.handle(OPEN_CHECKPOINT, &open_body(0)).unwrap();
+            m.writer.fence_lease(ticket(ns(2)).snapshot_lease);
+            assert_eq!(
+                m.handle(READ_SNAPSHOT, &read_body(ATTEMPT, Vec::new(), 0)),
+                Err(err::ERR_SNAPSHOT_EXPIRED)
+            );
+            assert!(m.attempts.get(&attempt()).is_none());
+        }
+    }
+    // a closed ticket: nothing to open
+    let m = methods(Fake::with_ticket(ns(2)), None);
+    m.writer.close_ticket(ns(2));
+    assert_eq!(
+        m.handle(OPEN_CHECKPOINT, &open_body(0)),
+        Err(err::ERR_CONCEALED_NOT_FOUND)
+    );
+    // ALLOW: knobs turned and turned back, the proposal is accepted once
+    let (_, _, sealer, _) = leaf();
+    let m = methods(Fake::with_ticket(ns(2)), Some(sealer));
+    let p = build(&m, |_| {});
+    m.writer.pause(true);
+    m.writer.set_fence(1);
+    m.writer.pause(false);
+    m.writer.set_fence(0);
+    assert!(propose(&m, &p).is_ok());
+    assert!(m.writer.accepted().is_some());
+    assert_eq!(
+        m.writer.writes().iter().filter(|w| *w == "accept").count(),
+        1
+    );
 }

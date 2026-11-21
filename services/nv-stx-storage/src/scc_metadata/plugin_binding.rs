@@ -47,6 +47,17 @@
 //!   values) with its `ext.binding.config_updated` T1 row ([`CONFIG_UPDATE_ACTION`]) and record. 200 with the GET's body,
 //!   the generation as the ETag and the T1 row's `AuditRef`; a replay whose revision was since superseded omits
 //!   `values`.
+//!
+//! S2.9 G3: `metadata.plugin_bindings.config_options.query`, the owner's `POST
+//! …/plugin-bindings/{plugin_binding_id}/config-options/{field_id}/queries` (SEAM-17 §3.16.7, PCFG §3 L72), over the
+//! same chain and admission, field 6 naming the binding then the field ([`config_options_input`]): no If-Match, fields
+//! 4 and 14, the body `{draft?, search?, cursor?, page_size?}` within the callback's bounds (`MGT_FIELD_INVALID`
+//! otherwise). CP-019's `read_binding` finds the owner's live row; the pinned release's descriptor must declare an
+//! `options` callback for the field ([`super::descriptor::binding_options`]), which runs on the release's preview
+//! worker under the broker's scope. 200 `{"options","next_cursor","options_revision"?}`, no ETag and no audit (a read);
+//! no runner or no answer is `MGT_VALIDATION_UNAVAILABLE`, never an empty page.
+
+use std::sync::Arc;
 
 use nv_stx_cp_019_tikv_metadata::plugin_binding::ChangeAudit;
 use nv_stx_errors::{ErrorCode, err};
@@ -1359,6 +1370,150 @@ pub(super) fn config_get_input(request: &DispatchRequest) -> Result<ConfigGetInp
     })
 }
 
+/// (S2.9 G3) The operation CP-023 names through `metadata.dispatch` for `POST …/config-options/{field_id}/queries`.
+pub(crate) const OP_BINDING_CONFIG_OPTIONS: &str = "metadata.plugin_bindings.config_options.query";
+
+/// (S2.9 G3) The options route's second path parameter, as the agent names it in field 6.
+pub(crate) const FIELD_ID: &str = "field_id";
+
+/// (S2.9 G3) The page size of an options query that names none: SEAM-17 §3.5's default page, inside the callback's
+/// `page_size` bound (1..=200, SEAM-17 §3.16.7).
+const DEFAULT_OPTIONS_PAGE: u16 = 100;
+
+/// (S2.9 G3) The options route's JSON body (`components.v1.json` `PluginBindingConfigOptionsQuery`); every member is
+/// optional, and an empty body is `{}`.
+#[derive(Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OptionsQueryBody {
+    #[serde(default)]
+    draft: serde_json::Map<String, serde_json::Value>,
+    #[serde(default)]
+    search: Option<String>,
+    #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default)]
+    page_size: Option<u16>,
+}
+
+/// (S2.9 G3) A checked `POST …/config-options/{field_id}/queries`: nothing granted or read yet. The query holds the
+/// field, page size, search and cursor within the callback's bounds; its scope is set only after the grant.
+#[derive(Debug, PartialEq)]
+pub(super) struct ConfigOptionsInput {
+    pub(super) scope: nv_stx_types::NamespaceScope,
+    pub(super) bucket: BucketId,
+    pub(super) binding: BindingId,
+    pub(super) actor: nv_stx_types::id::PrincipalId,
+    pub(super) query: nv_stx_extension::rpc::callback::OptionsQuery,
+}
+
+/// The binding and field an options request's field 6 names: exactly [`PLUGIN_BINDING_ID`] (as [`binding_of`] reads
+/// it) then [`FIELD_ID`]; `None` otherwise.
+fn binding_field_of(path_params: &[dispatch::PathParam]) -> Option<(BindingId, &str)> {
+    let [b, f] = path_params else { return None };
+    if f.name != FIELD_ID {
+        return None;
+    }
+    Some((binding_of(std::slice::from_ref(b))?, f.value.as_str()))
+}
+
+/// `request`'s [`ConfigOptionsInput`]. A read: no idempotency binding, no If-Match.
+///
+/// # Errors
+/// `ERR_MALFORMED_MESSAGE` (a chain other than `[tenant, namespace, bucket]`, no field 4 or 14),
+/// `ERR_CONCEALED_NOT_FOUND` (field 6 names no well-formed binding and field), `ERR_REVISION_CONFLICT` (an If-Match),
+/// `MGT_FIELD_INVALID` (a body other than the route's, or a field ID, page size, search, cursor or draft outside the
+/// callback's bounds).
+pub(super) fn config_options_input(
+    request: &DispatchRequest,
+) -> Result<ConfigOptionsInput, ErrorCode> {
+    use nv_stx_extension::rpc::callback::OptionsQuery;
+    let (scope, bucket) = chain_bucket(&request.target_chain).ok_or(err::ERR_MALFORMED_MESSAGE)?;
+    let actor = request
+        .principal
+        .as_ref()
+        .and_then(dispatch::PrincipalContext::to_domain)
+        .map(|p| p.principal)
+        .ok_or(err::ERR_MALFORMED_MESSAGE)?;
+    if request.principal_state_generation == 0 {
+        return Err(err::ERR_MALFORMED_MESSAGE);
+    }
+    // SEAM-14 INV-AUZ-15: the binding is looked up only under the chain's bucket (CP-019)
+    let (binding, field) =
+        binding_field_of(&request.path_params).ok_or(err::ERR_CONCEALED_NOT_FOUND)?;
+    if request.if_match.is_some() {
+        return Err(err::ERR_REVISION_CONFLICT);
+    }
+    let invalid = nv_stx_errors::mgt::MGT_FIELD_INVALID;
+    // an object only: serde would read a JSON array as the struct's members in order
+    let body: OptionsQueryBody = if request.body.is_empty() {
+        OptionsQueryBody::default()
+    } else {
+        serde_json::from_slice::<serde_json::Value>(&request.body)
+            .ok()
+            .filter(serde_json::Value::is_object)
+            .and_then(|v| serde_json::from_value(v).ok())
+            .ok_or(invalid)?
+    };
+    let mut query = OptionsQuery::new(field, body.page_size.unwrap_or(DEFAULT_OPTIONS_PAGE))
+        .map_err(|_| invalid)?;
+    if let Some(s) = &body.search {
+        query = query.search(s).map_err(|_| invalid)?;
+    }
+    if let Some(c) = &body.cursor {
+        query = query.cursor(c).map_err(|_| invalid)?;
+    }
+    // Rule (SEAM-17 §3.16.7): the draft is bounded as the callback's dependencies are (field IDs, 16 KiB in all), and
+    // only declared dependencies are carried: the admitted descriptor profile declares none yet, so none is sent
+    body.draft
+        .iter()
+        .try_fold(query.clone(), |q, (f, v)| q.dependency(f, &v.to_string()))
+        .map_err(|_| invalid)?;
+    Ok(ConfigOptionsInput {
+        scope,
+        bucket,
+        binding,
+        actor,
+        query,
+    })
+}
+
+/// (S2.9 G3) The options route's answer body (`components.v1.json` `PluginBindingConfigOptionsPage`): the page's
+/// choices in the worker's order (`reason` only when stated), `next_cursor` (`null` on the last page) and
+/// `options_revision` as a JSON decimal string when stated.
+pub(super) fn options_body(
+    page: &nv_stx_extension::rpc::callback::OptionsPage,
+) -> Result<Vec<u8>, ErrorCode> {
+    let options: Vec<serde_json::Value> = page
+        .options
+        .iter()
+        .map(|c| {
+            let mut o = serde_json::json!({
+                "value": c.value,
+                "label": c.label,
+                "available": c.available,
+            });
+            if !c.reason.is_empty()
+                && let Some(m) = o.as_object_mut()
+            {
+                m.insert("reason".into(), c.reason.clone().into());
+            }
+            o
+        })
+        .collect();
+    let mut body = serde_json::Map::new();
+    body.insert("options".into(), options.into());
+    body.insert(
+        "next_cursor".into(),
+        page.next_cursor
+            .clone()
+            .map_or(serde_json::Value::Null, Into::into),
+    );
+    if let Some(r) = page.options_revision {
+        body.insert("options_revision".into(), r.to_string().into());
+    }
+    serde_json::to_vec(&body).map_err(|_| err::ERR_INTERNAL)
+}
+
 /// The PATCH route's JSON body (`components.v1.json` `PluginBindingConfigPatch`).
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1507,8 +1662,32 @@ impl ConfigEvent {
     }
 }
 
+/// The pinned release's descriptor for a configuration change of `row`: the staged one when it is the schema the
+/// binding pins (a bed `[dev_gate]` start), else (S2.9 G1) the installed tree of the release the binding pins, as a
+/// binding create resolves it (`installed_release`). `None` when this node holds neither (`binding_patch` then refuses
+/// any change of a configured binding `EXT_PROVIDER_MISSING`; a configless one needs no descriptor).
+pub(super) fn pinned_descriptor(
+    staged: Option<&Arc<super::descriptor::StagedDescriptor>>,
+    releases: Option<&dyn crate::releases::ReleaseStore>,
+    row: &PluginBinding,
+) -> Option<Arc<super::descriptor::StagedDescriptor>> {
+    if let Some(d) = staged.filter(|d| d.schema_digest().as_slice() == row.schema_digest) {
+        return Some(Arc::clone(d));
+    }
+    if nv_stx_metadata::records::binding_settings::is_configless(&row.schema_digest) {
+        return None;
+    }
+    let release = <[u8; 32]>::try_from(row.release_digest.as_slice()).ok()?;
+    super::installed_release(releases, &release)
+        .map_err(|code| {
+            tracing::info!(%code, "binding config update: the pinned release is not installed here");
+        })
+        .ok()
+}
+
 /// The apply step `update_binding_config` runs on the stored row: the request's `schema_digest` against the binding's
-/// pin, then [`super::descriptor::binding_patch`].
+/// pin, then [`super::descriptor::binding_patch`] under `descriptor` with the binding's declared callback run at `site`
+/// (whose release is the binding's own).
 ///
 /// # Errors
 /// `MGT_FIELD_INVALID` for another `schema_digest` (SEAM-17 §3.16.6 step 2), else `binding_patch`'s refusal.
@@ -1517,6 +1696,7 @@ pub(super) fn apply_patch(
     schema_digest: &[u8; 32],
     changes: &[nv_stx_mgmt_api::pcfg::settings::Change],
     row: &PluginBinding,
+    site: &super::descriptor::CallbackSite<'_>,
 ) -> Result<nv_stx_cp_019_tikv_metadata::plugin_binding::NextSettings, ErrorCode> {
     if row.schema_digest.as_slice() != schema_digest {
         tracing::info!(
@@ -1530,6 +1710,7 @@ pub(super) fn apply_patch(
         &row.schema_digest,
         row.settings.as_deref(),
         changes,
+        site,
     )?;
     Ok(nv_stx_cp_019_tikv_metadata::plugin_binding::NextSettings {
         settings,
@@ -1587,6 +1768,93 @@ impl super::ProductHandler {
                 status: 200,
                 body,
                 etag_revision: Some(config.generation),
+                audit_ref: Vec::new(),
+            },
+            Err(code) => refuse(code, id),
+        }
+    }
+
+    /// S2.9 G3: the bucket owner's `POST …/plugin-bindings/{plugin_binding_id}/config-options/{field_id}/queries`
+    /// (module docs): the checked query, the kernel's grant, the owner's live binding row (CP-019's `read_binding`, one
+    /// rolled-back read), then the pinned release's declared options callback at the binding's site. A read: no audit
+    /// row, no ETag.
+    pub(super) fn config_options(
+        &self,
+        id: &[u8; 16],
+        request: &DispatchRequest,
+    ) -> DispatchResponse {
+        let input = match config_options_input(request) {
+            Ok(i) => i,
+            Err(code) => return refuse(code, id),
+        };
+        let (deadline, policy_generation, grant) =
+            match self.bucket_grant(input.scope, input.bucket, request.deadline_unix_ms) {
+                Ok(g) => g,
+                Err(code) => return refuse(code, id),
+            };
+        // the BindingAdmin scope carries a CommitId; a read commits nothing under it
+        let mut entropy = crate::exec::entropy::OsEntropy::new();
+        let Ok(commit) = nv_stx_kernel::ids::mint::<
+            nv_stx_kernel::ids::Storage,
+            nv_stx_types::id::CommitKind,
+        >(&mut entropy) else {
+            tracing::error!("SCC binding config options: no CommitId drawn");
+            return refuse(err::ERR_INTERNAL, id);
+        };
+        let md_scope = nv_stx_metadata::authority::MetadataScope::for_binding_admin(
+            grant,
+            input.actor,
+            commit,
+            deadline,
+        );
+        let read = self
+            .rt
+            .block_on(nv_stx_cp_019_tikv_metadata::plugin_binding::read_binding(
+                self.authority.authority(),
+                &md_scope,
+                &input.actor,
+                input.binding,
+            ));
+        let row = match read {
+            Ok(r) => r,
+            Err(e) => {
+                if e.code() != err::ERR_CONCEALED_NOT_FOUND {
+                    tracing::warn!(code = %e.code(), "SCC binding config options refused by CP-019");
+                }
+                return refuse(e.code(), id);
+            }
+        };
+        let Ok(release) = <[u8; 32]>::try_from(row.release_digest.as_slice()) else {
+            tracing::error!(
+                "SCC binding config options: the stored binding pins no 32-byte release"
+            );
+            return refuse(err::ERR_INTERNAL, id);
+        };
+        // the pinned release's descriptor (staged, else installed on this node), its declared options callback on the
+        // binding resolver, under the broker's scope and the live policy generation (SEAM-17 §3.16.7)
+        let descriptor = pinned_descriptor(
+            self.staged_descriptor.as_ref(),
+            self.releases.as_deref(),
+            &row,
+        );
+        let site = super::descriptor::CallbackSite {
+            runner: self.callback.as_deref(),
+            release,
+            scope: input.scope,
+            bucket: *input.bucket.as_bytes(),
+            policy_generation,
+        };
+        let page = super::descriptor::binding_options(
+            descriptor.as_deref(),
+            &row.schema_digest,
+            input.query,
+            &site,
+        );
+        match page.and_then(|p| options_body(&p)) {
+            Ok(body) => DispatchResponse {
+                status: 200,
+                body,
+                etag_revision: None,
                 audit_ref: Vec::new(),
             },
             Err(code) => refuse(code, id),
@@ -1666,10 +1934,29 @@ impl super::ProductHandler {
                 event.draft(a)
             },
         };
-        let descriptor = self.staged_descriptor.clone();
-        let (schema_digest, changes) = (input.schema_digest, input.changes);
+        // S2.9 G1/G2: the pinned release's descriptor (staged, else installed on this node) and its declared validate
+        // callback on the binding resolver, under the broker's scope and the live policy generation (§3.16.7)
+        let (staged, releases, runner) = (
+            self.staged_descriptor.clone(),
+            self.releases.clone(),
+            self.callback.clone(),
+        );
+        let (schema_digest, changes, scope, bucket) = (
+            input.schema_digest,
+            input.changes,
+            input.scope,
+            input.bucket,
+        );
         let apply = move |row: &PluginBinding| {
-            apply_patch(descriptor.as_deref(), &schema_digest, &changes, row)
+            let descriptor = pinned_descriptor(staged.as_ref(), releases.as_deref(), row);
+            let site = super::descriptor::CallbackSite {
+                runner: runner.as_deref(),
+                release: <[u8; 32]>::try_from(row.release_digest.as_slice()).unwrap_or([0; 32]),
+                scope,
+                bucket: *bucket.as_bytes(),
+                policy_generation,
+            };
+            apply_patch(descriptor.as_deref(), &schema_digest, &changes, row, &site)
                 .map_err(|code| nv_stx_errors::NvStxError::builder(code).build())
         };
         let req = nv_stx_cp_019_tikv_metadata::plugin_binding::ConfigChange {

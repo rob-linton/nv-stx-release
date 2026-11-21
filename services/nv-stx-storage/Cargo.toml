@@ -21,7 +21,10 @@ provider-cp-018 = ["dep:nv-stx-cp-018-authz"]
 # 0x07 row under (`scc_metadata`); granted to this package in SEAM-01 [kernel-features]
 # (S4.18 B4) `backup-policy-mint`: the grant one cp-005-origin backup-policy create writes under (`scc_metadata`); granted
 # to this package in SEAM-01 [kernel-features]
-provider-cp-019 = ["dep:nv-stx-cp-019-tikv-metadata", "nv-stx-kernel/namespace-profile-mint", "nv-stx-kernel/cluster-session-mint", "nv-stx-kernel/bucket-binding-mint", "nv-stx-kernel/installation-admin-mint", "nv-stx-kernel/backup-policy-mint"]
+# (S3.6 slice 1a) `tenant-create-mint`: the grant one forwarded `metadata.tenant.create` writes its new tenant under, the
+# kernel drawing the tenant and its root (`scc_metadata/tenant_create.rs`); granted to this package in SEAM-01
+# [kernel-features]
+provider-cp-019 = ["dep:nv-stx-cp-019-tikv-metadata", "nv-stx-kernel/namespace-profile-mint", "nv-stx-kernel/cluster-session-mint", "nv-stx-kernel/bucket-binding-mint", "nv-stx-kernel/installation-admin-mint", "nv-stx-kernel/backup-policy-mint", "nv-stx-kernel/tenant-create-mint"]
 default = ["provider-cp-013", "provider-cp-014", "provider-cp-015", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "provider-cp-011", "provider-cp-010", "data-path", "first-tenant", "provider-version-lifecycle"]
 # SEAM-01 0.14 §3.22 (D35, XO ruling R-H): the named feature set of a `generic-host` build; no NVIDIA code (CP-015)
 generic = ["provider-cp-013", "provider-cp-014", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "provider-cp-011", "provider-cp-010", "data-path", "first-tenant", "provider-version-lifecycle"]
@@ -52,6 +55,8 @@ first-tenant = ["provider-cp-019", "nv-stx-kernel/bootstrap-mint"]
 # itself is off unless `[scrub] bytes_per_s` is set.
 # B5-18 M1: it also enables the kernel's `audit-seal-mint`, the context the T1 audit sealer (`exec::audit_sealer`, a
 # `data-path` module) re-mints for each pass over a namespace this node serves (SEAM-14 owner nv-stx7's condition 4).
+# S4.32 slice S2: it also enables the kernel's `replica-write-mint`, the coordinator's ReplicaWrite (kind 6) issuer for
+# one peer stage (SEAM-08 C4), and the target's verification of it (`exec::peer_stage`).
 # S4.12b part (b): it also enables the kernel's `scrub-open-mint`, the per-stripe context the reclaimer's parity scrub
 # (`exec::reclaim`, a `data-path` module) opens one sealed member under to verify it before repair (SEAM-14/SEAM-15
 # owner nv-stx7's condition 1).
@@ -59,7 +64,7 @@ first-tenant = ["provider-cp-019", "nv-stx-kernel/bootstrap-mint"]
 # `webhook-egress`, the E-12 webhook egress broker (rustls and zeroize join the shipped closure), so a shipped storage's
 # supervised CP-001 worker can reach its own namespace's operator-configured webhook destinations. check-layers names
 # storage and nv-stx-plugin as its only holders (`check_ext_feature_holders`); nothing in this slice grants egress yet.
-data-path = ["provider-cp-014", "provider-cp-016", "provider-cp-017", "provider-cp-019", "nv-stx-kernel/recovery-mint", "nv-stx-kernel/audit-seal-mint", "nv-stx-kernel/scrub-open-mint", "nv-stx-object-io/object-meta", "nv-stx-format/object-meta", "nv-stx-cp-014-xfs-store?/object-meta", "nv-stx-object-io/ec-provisional", "nv-stx-cp-014-xfs-store?/ec-provisional", "nv-stx-extension/cabi-prototype", "nv-stx-net/nts", "nv-stx-extension/webhook-egress"]
+data-path = ["provider-cp-014", "provider-cp-016", "provider-cp-017", "provider-cp-019", "nv-stx-kernel/recovery-mint", "nv-stx-kernel/audit-seal-mint", "nv-stx-kernel/scrub-open-mint", "nv-stx-kernel/replica-write-mint", "nv-stx-object-io/object-meta", "nv-stx-format/object-meta", "nv-stx-cp-014-xfs-store?/object-meta", "nv-stx-object-io/ec-provisional", "nv-stx-cp-014-xfs-store?/ec-provisional", "nv-stx-extension/cabi-prototype", "nv-stx-net/nts", "nv-stx-extension/webhook-egress"]
 # WP-M0-20 task 4c slice 2b (zero-plugin core): CP-011 crypto at rest. The PUT seals and the GET opens an encrypted
 # bucket's records with CP-011's software AES-256-GCM engine under DEKs from the configured data-KMS (SEAM-15 §3.8,
 # SEAM-04 §3.10-§3.11; `src/cp011.rs`). S4.12b C3 (XO, 15 November 2026): in `default` and `generic`, so every shipped
@@ -159,6 +164,9 @@ nv-stx-topology = { workspace = true }
 # SEAM-21 slice 1: `json` parses a PutBucketLimits change and renders the GetBucketLimits view (serde_json, [library])
 nv-stx-admission = { workspace = true, features = ["json"] }
 nv-stx-kms-client = { workspace = true }
+# S4.18 T2-1e-2: the backup path reads a sealed header's KEY_CONTEXT and WRAPPED_DEK with the strict SEAM-15 parsers
+# (SEAM-15 §3.1 dependency rules) and checks a RecordDirectory key_ref against them: values only, never a key or a KMS call
+nv-stx-kms-proto = { workspace = true }
 nv-stx-backup = { workspace = true }
 # S4.18 B4: the backup-policy create's dispatch body is CP-005's JSON form; S2.7 task 3 slice 1: the plugin-binding create
 # route's JSON body, forwarded verbatim by CP-023 (serde_json, [library]; was a dev edge for the D9-1a config tests)
@@ -264,8 +272,10 @@ object = { workspace = true }
 nv-stx-provider-abi = { workspace = true }
 # S4.18 T2-0: the recovery host session's tests (src/recovery_host/tests.rs) run CP-005's own nvpv/1 serve function as the
 # provider and the SDK's provider loop with its `Requester` for provider-initiated REQUESTs. Dev edges only, as the
-# agent's to CP-023/CP-020/CP-006: no storage artifact links a provider, and no crate enters Cargo.lock
-nv-stx-cp-005-backup = { workspace = true }
+# agent's to CP-023/CP-020/CP-006: no storage artifact links a provider, and no crate enters Cargo.lock. S4.18 T6-1
+# (CT-BAK-06): with the builder's bak.builder.* fault points (`failpoints`, development_only), for the recovery e2e's
+# kill-at-three-points tests; a dev edge, so no storage artifact carries them
+nv-stx-cp-005-backup = { workspace = true, features = ["failpoints"] }
 nv-stx-provider-sdk = { workspace = true }
 
 # S4.12 slice 2 (test tooling, never packaged): a provider library of the test family `nv-stx.test.xor.v1`, built by
