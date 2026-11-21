@@ -176,6 +176,83 @@ fn s414_the_field_gate_takes_the_key_get_route_with_its_op_only() {
     }
 }
 
+fn keyed(operation: &str, op: u32, key: &[u8; 8]) -> DispatchRequest {
+    let mut r = request(operation, Some(hop(op)));
+    r.idempotency = Some(dispatch::IdempotencyBinding {
+        key_fingerprint: key.to_vec(),
+        binding_digest: vec![0x5b; 32],
+        actor_key_digest: vec![0x5c; 32],
+    });
+    r
+}
+
+/// (S4.14 PR B) The rotation and revocation routes have their own gate rows: ALLOW each with its own op (0x0220,
+/// 0x0222); DENY each without a hop or with any other op, the read's 0x0228 included.
+#[test]
+fn s414_the_field_gate_takes_rotate_and_revoke_with_their_ops_only() {
+    for (operation, own) in [
+        (KEYS_ROTATE_OPERATION, kms::OP_ROTATE_KEY),
+        (KEYS_REVOKE_OPERATION, kms::OP_REVOKE_KEY),
+    ] {
+        assert_eq!(key_op_of(operation), Some(own));
+        assert!(matches!(
+            gate(&request(operation, Some(hop(own)))),
+            Ok(Some(h)) if h.kms_op == own
+        ));
+        assert_eq!(gate(&request(operation, None)).err(), Some(auz::AUZ_DENIED));
+        for op in [
+            kms::OP_GET_KEY,
+            kms::OP_ROTATE_KEY,
+            kms::OP_REVOKE_KEY,
+            kms::OP_KEY_DESTRUCTION,
+        ] {
+            if op != own {
+                assert_eq!(
+                    gate(&request(operation, Some(hop(op)))).err(),
+                    Some(auz::AUZ_DENIED),
+                    "{operation} {op:#06x}"
+                );
+            }
+        }
+    }
+}
+
+/// (S4.14 PR B) A keyed key route's KMS request ID is the principal's Idempotency-Key on that route: the same for a
+/// retry, another for another key, route or principal, and none without a binding (the route then posts nothing:
+/// `ERR_MALFORMED_MESSAGE`).
+#[test]
+fn s414_a_keyed_route_names_its_kms_request_by_the_idempotency_key() {
+    let a = kms_request_id(&keyed(KEYS_ROTATE_OPERATION, kms::OP_ROTATE_KEY, &[1; 8])).unwrap();
+    assert_eq!(a.len(), 16);
+    assert_eq!(
+        kms_request_id(&keyed(KEYS_ROTATE_OPERATION, kms::OP_ROTATE_KEY, &[1; 8])),
+        Some(a.clone())
+    );
+    assert_ne!(
+        kms_request_id(&keyed(KEYS_ROTATE_OPERATION, kms::OP_ROTATE_KEY, &[2; 8])),
+        Some(a.clone())
+    );
+    assert_ne!(
+        kms_request_id(&keyed(KEYS_REVOKE_OPERATION, kms::OP_REVOKE_KEY, &[1; 8])),
+        Some(a.clone())
+    );
+    let mut other = keyed(KEYS_ROTATE_OPERATION, kms::OP_ROTATE_KEY, &[1; 8]);
+    other.principal.as_mut().unwrap().principal_id = vec![0xA2; 16];
+    assert_ne!(kms_request_id(&other), Some(a));
+    let unbound = request(KEYS_ROTATE_OPERATION, Some(hop(kms::OP_ROTATE_KEY)));
+    assert_eq!(kms_request_id(&unbound), None);
+    let relay = MtlsRelay::new(None, None);
+    let resp = route(unbound, &relay);
+    let want = nv_stx_errors::map::problem::http_status_for(
+        nv_stx_errors::registry::lookup(err::ERR_MALFORMED_MESSAGE).unwrap(),
+    );
+    assert_eq!(
+        resp.status,
+        u32::from(want),
+        "a keyed route without its binding posts nothing"
+    );
+}
+
 /// The gate runs on the provider's route path: a hop on the security-profile route is refused before its handler
 /// (nothing forwarded), through `provider::route`.
 #[test]
