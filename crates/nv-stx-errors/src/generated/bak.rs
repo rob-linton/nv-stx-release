@@ -33,9 +33,9 @@ pub const BAK_DESTINATION_NOT_QUALIFIED: ErrorCode = ErrorCode::registered(DOMAI
 /// Source: \[ARCH\] checksum verification before publish (MVP §14 L1011); SEAM-24 §6.1 row 17 (integrity_failure, no) and §6.2 corrupt repository object; SEAM-20 §3.5 domain 0x18
 pub const BAK_REPOSITORY_INTEGRITY: ErrorCode = ErrorCode::registered(DOMAIN, 17);
 
-/// The backup uses a format, schema or capability this release does not restore. Kind `unsupported_feature`.
+/// A repository, export or backup object uses a format, schema or capability this build does not support. Kind `unsupported_feature`.
 ///
-/// Source: \[ARCH\] unknown required capability is rejected (MVP §4 L339); SEAM-24 §6.1 row 18 (unsupported_feature, no) and §3.14.3 V4; SEAM-20 §3.5 domain 0x18
+/// Source: \[PROPOSED\] SEAM-24 §6.1 row 18 (unsupported_feature, no), §3.14.3 V4 and INV-BAK-09 (nothing unknown is read as a default); SEAM-20 §3.5 domain 0x18
 pub const BAK_SCHEMA_UNSUPPORTED: ErrorCode = ErrorCode::registered(DOMAIN, 18);
 
 /// The restore cannot make this transition, or another restore of the namespace is open. Kind `state_conflict`.
@@ -102,7 +102,7 @@ pub(crate) static ENTRIES: [CodeEntry; 6] = [
         Effect::None,
         &[],
         "bak.schema_unsupported",
-        "The backup uses a format, schema or capability this release does not restore.",
+        "A repository, export or backup object uses a format, schema or capability this build does not support.",
         CodeStatus::Active,
     ),
     CodeEntry::new(
