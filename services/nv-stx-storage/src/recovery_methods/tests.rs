@@ -1,0 +1,795 @@
+//! S4.18 T2-1c: the host methods over a scripted port whose acceptance runs the kernel's real `accept_checkpoint`
+//! (A1..A13) and whose puts answer the real receipt under the attempt's MAC. One DENY and one ALLOW per method:
+//! - Open: ALLOW adopts the kernel's ticket (an identical resend, the same answer and key); DENY a policy the kernel
+//!   opened nothing for, a ticket of another namespace, a closed ticket, a stale fence: concealed or a conflict, and
+//!   nothing held or written.
+//! - ReadSnapshot: ALLOW pages to `done` with SnapshotPart frames; DENY an attempt not opened, another attempt's or a
+//!   forged cursor.
+//! - Put (0x0219): T2-1c-1's dispatch rules.
+//! - Propose: ALLOW Accepted with a seal that verifies against the leaf, chain `[leaf, CA]`; an identical resend gets the
+//!   same bytes and no second acceptance. DENY A8 (a receipt MAC not the attempt's: Rejected), A9 (stored bytes other
+//!   than the commitment, a non-canonical body: nothing accepted), no signing key (refused before acceptance), a
+//!   tampered commitment and a manifest-as-seal swap (neither verifies).
+//! - Abandon: ALLOW closes the ticket; DENY another attempt (concealed, nothing written).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+use std::collections::HashMap;
+
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
+use nv_stx_backup::barrier::BarrierVector;
+use nv_stx_backup::container::{
+    Container, ContainerHeader, FLAG_SIGNED_TRAILER, SIG_ALG_ECDSA_P256_SHA256, SignedTrailer,
+};
+use nv_stx_backup::destination::DurabilityClass;
+use nv_stx_backup::manifest::{self, MANIFEST_PREFIX};
+use nv_stx_backup::proposal::{
+    BackupEncryption, BackupState, CheckpointKind, ManifestReadback, PolicyView, Recount, SyncScope,
+};
+use nv_stx_backup::receipt::{ObjectReceipt, ReceiptScope, mac_input};
+use nv_stx_backup::recovery_family::{
+    FETCH_RECORDS, HOST_METHODS, READ_EVENTS, READ_KEYS_AT_BARRIER, RENEW,
+};
+use nv_stx_backup::wire::PutRepositoryObjectRequest;
+use nv_stx_cp_019_tikv_metadata::backup_accept::STALE;
+use nv_stx_cp_019_tikv_metadata::test_doubles::backup_accept::{RELEASE, proposal};
+use nv_stx_identity::cert::bed_pki::{BedCa, LeafUsage};
+use nv_stx_identity::keystore::{Pkcs8KeyStore, ServiceKeyStore as _};
+use nv_stx_identity::peer_binding::{leaf_spki, leaf_spki_sha256};
+use nv_stx_metadata::authority::OutboxPosition;
+use nv_stx_metadata::key::ScopeHeader;
+use nv_stx_types::Id128;
+use nv_stx_types::id::{CheckpointId, MvccLeaseId, RepositoryId};
+
+use super::seal::{AttemptMac, BackupSealer};
+use super::*;
+use crate::exec::repository_write::{Stored, receipt};
+
+const ATTEMPT: [u8; 16] = [0xBA; 16];
+pub(crate) const CK: [u8; 16] = [0xC4; 16];
+pub(crate) const POLICY: [u8; 16] = [0xB1; 16];
+pub(crate) const REPO: [u8; 16] = [0xB2; 16];
+const NODE: [u8; 16] = [0x0E; 16];
+pub(crate) const MF: &str = "ckpt/0000000000000001.mf";
+pub(crate) const SNAP: &str = "snap/0000000000000001/00000000.sp";
+pub(crate) const INV: &str = "inv/0000000000000001/00000000.iv";
+/// The A-commit's start TSO the scripted CP-019 answers (above the ticket's barrier ts 7).
+pub(crate) const COMMIT_TS: u64 = (1_794_182_400_000 << 18) | 5;
+
+fn ns(n: u8) -> NamespaceScope {
+    NamespaceScope {
+        tenant: TenantId::from_bytes([1; 16]).unwrap(),
+        namespace: NamespaceId::from_bytes([n; 16]).unwrap(),
+    }
+}
+
+pub(crate) fn policy() -> BackupPolicyId {
+    BackupPolicyId::from_bytes(POLICY).unwrap()
+}
+
+pub(crate) fn attempt() -> BackupAttemptId {
+    BackupAttemptId::from_bytes(ATTEMPT).unwrap()
+}
+
+pub(crate) fn ticket(s: NamespaceScope) -> CheckpointTicket {
+    CheckpointTicket {
+        attempt: attempt(),
+        checkpoint_id: CheckpointId::from_bytes(CK).unwrap(),
+        tenant: s.tenant,
+        namespace: s.namespace,
+        policy: policy(),
+        policy_generation: 1,
+        repository: RepositoryId::from_bytes(REPO).unwrap(),
+        seq: 1,
+        kind: CheckpointKind::Full,
+        base_seq: 1,
+        barrier: BarrierVector {
+            barrier_ts: 7,
+            partitions: 2,
+            last_order: vec![3, 0],
+        },
+        prev: None,
+        snapshot_lease: MvccLeaseId::from_bytes([0x1E; 16]).unwrap(),
+        builder_fence: 0,
+        encryption: BackupEncryption::None,
+        expires_at_tso_ms: u64::MAX,
+        profile_version: 0,
+        provider_profile_generation: 0,
+    }
+}
+
+/// The scripted port: tickets by (namespace, policy), stored objects by key, snapshot rows, and every write.
+#[derive(Default)]
+pub(crate) struct Fake {
+    tickets: HashMap<([u8; 16], [u8; 16]), CheckpointTicket>,
+    stored: Mutex<HashMap<String, Vec<u8>>>,
+    rows: Vec<(Vec<u8>, Vec<u8>)>,
+    accepted: Mutex<Option<[u8; 32]>>,
+    writes: Mutex<Vec<String>>,
+}
+
+impl Fake {
+    pub(crate) fn with_ticket(s: NamespaceScope) -> Self {
+        let mut f = Self::default();
+        f.tickets
+            .insert((*s.namespace.as_bytes(), POLICY), ticket(s));
+        f
+    }
+    pub(crate) fn writes(&self) -> Vec<String> {
+        self.writes.lock().unwrap().clone()
+    }
+}
+
+impl RepositoryPut for Fake {
+    fn inline_max(&self) -> u64 {
+        1 << 20
+    }
+    fn put(&self, binding: &AttemptBinding, input: &PutInput) -> Result<Receipt, ErrorCode> {
+        let mut s = self.stored.lock().unwrap();
+        let replayed = match s.get(&input.key) {
+            Some(b) if *b == input.bytes => true,
+            Some(_) => return Err(nv_stx_errors::bak::BAK_REPOSITORY_INTEGRITY),
+            None => false,
+        };
+        if !replayed {
+            s.insert(input.key.clone(), input.bytes.clone());
+            self.writes
+                .lock()
+                .unwrap()
+                .push(format!("put {}", input.key));
+        }
+        let stored = Stored {
+            generation: vec![0x61; 16],
+            etag: b"\"e\"".to_vec(),
+            replayed,
+        };
+        Ok(receipt(
+            binding,
+            RepositoryId::from_bytes(REPO).unwrap(),
+            input,
+            &stored,
+        ))
+    }
+}
+
+impl CheckpointPort for Fake {
+    fn cluster(&self) -> Option<ClusterId> {
+        ClusterId::from_bytes([0xC1; 16]).ok()
+    }
+    fn open_ticket(
+        &self,
+        scope: &NamespaceScope,
+        policy: BackupPolicyId,
+    ) -> Result<Option<CheckpointTicket>, ErrorCode> {
+        Ok(self
+            .tickets
+            .get(&(*scope.namespace.as_bytes(), *policy.as_bytes()))
+            .cloned())
+    }
+    fn snapshot_page(
+        &self,
+        _b: &AttemptBinding,
+        after: Option<&[u8]>,
+        limit: u32,
+        _max_bytes: usize,
+    ) -> Result<SnapshotRows, ErrorCode> {
+        let rest: Vec<_> = self
+            .rows
+            .iter()
+            .filter(|(k, _)| after.is_none_or(|a| k.as_slice() > a))
+            .cloned()
+            .collect();
+        let n = usize::try_from(limit).unwrap();
+        let page: Vec<_> = rest.iter().take(n).cloned().collect();
+        let next = (rest.len() > n).then(|| page.last().unwrap().0.clone());
+        Ok((page, next))
+    }
+    fn read_stored(&self, _b: &AttemptBinding, key: &str) -> Result<Option<Vec<u8>>, ErrorCode> {
+        Ok(self.stored.lock().unwrap().get(key).cloned())
+    }
+    fn accept(
+        &self,
+        b: &AttemptBinding,
+        _p: &CheckpointProposal,
+        k: &KernelAcceptance<'_>,
+    ) -> Result<CheckpointAccept, ErrorCode> {
+        let audit = OutboxPosition {
+            partition: 0,
+            commit_order: 1,
+        };
+        if let Some(d) = *self.accepted.lock().unwrap() {
+            return Ok(if Some(d) == k.readback_commitment() {
+                // CP-019 answers the stored Checkpoint's ts
+                CheckpointAccept::Replayed {
+                    manifest_digest: d,
+                    accepted_commit_ts: COMMIT_TS,
+                }
+            } else {
+                CheckpointAccept::Refused(STALE)
+            });
+        }
+        let s = b.ticket.scope;
+        let md = MdReads {
+            state: BackupState {
+                builder_fence: 0,
+                accepted: None,
+                open: self
+                    .tickets
+                    .get(&(*s.namespace.as_bytes(), POLICY))
+                    .cloned(),
+            },
+            policy: PolicyView {
+                policy: policy(),
+                generation: 1,
+                repository: RepositoryId::from_bytes(REPO).unwrap(),
+                repository_namespace: s.namespace,
+                active: true,
+                sync_scope: SyncScope::None,
+                encryption: BackupEncryption::None,
+                durability: DurabilityClass::DestinationCommitted,
+            },
+            profile_version: 0,
+            provider_profile_generation: 0,
+            lease_active: true,
+            recount: Recount {
+                records: 0,
+                stored_bytes: 0,
+            },
+            needed_keys: Vec::new(),
+        };
+        Ok(match k.accept(&md) {
+            Ok(d) => {
+                *self.accepted.lock().unwrap() = Some(d);
+                self.writes.lock().unwrap().push("accept".into());
+                CheckpointAccept::Accepted {
+                    manifest_digest: d,
+                    audit,
+                    accepted_commit_ts: COMMIT_TS,
+                }
+            }
+            Err(refusal) if ends_attempt(refusal.code) => {
+                self.writes.lock().unwrap().push("reject".into());
+                CheckpointAccept::Rejected { refusal, audit }
+            }
+            Err(refusal) => CheckpointAccept::Refused(refusal),
+        })
+    }
+    fn abandon(&self, _b: &AttemptBinding, code: &str) -> Result<TicketClose, ErrorCode> {
+        self.writes.lock().unwrap().push(format!("abandon {code}"));
+        Ok(TicketClose::Abandoned {
+            audit: OutboxPosition {
+                partition: 0,
+                commit_order: 2,
+            },
+        })
+    }
+}
+
+/// The storage leaf (DER), its issuing CA (DER) and a sealer over its key.
+pub(crate) fn leaf() -> (Vec<u8>, Vec<u8>, BackupSealer, Arc<Pkcs8KeyStore>) {
+    let now = 1_793_980_000;
+    let ca = BedCa::new("svc-ca", now - 3600, now + 86_400).unwrap();
+    let l = ca
+        .issue_leaf("storage", LeafUsage::Both, now - 60, now + 86_400)
+        .unwrap();
+    let store = Arc::new(Pkcs8KeyStore::new("k", l.key_pkcs8_der).unwrap());
+    let spki = leaf_spki_sha256(&l.cert_der).unwrap();
+    let chain = vec![l.cert_der.clone(), ca.cert_der().to_vec()];
+    let sealer = BackupSealer::new(store.clone(), "k", &chain, NODE, spki).unwrap();
+    (l.cert_der, ca.cert_der().to_vec(), sealer, store)
+}
+
+fn methods(f: Fake, sealer: Option<BackupSealer>) -> StorageRecoveryMethods<Fake> {
+    let attempts = Arc::new(OpenAttempts::default());
+    attempts.kernel_opened(policy(), ns(2), NamespaceEpoch::new(1).unwrap());
+    StorageRecoveryMethods::new(attempts, f, RELEASE, sealer.map(Arc::new))
+}
+
+pub(crate) fn open_body(fence: u64) -> Vec<u8> {
+    OpenCheckpointRequest {
+        policy: POLICY.to_vec(),
+        policy_generation: 1,
+        builder_fence: fence,
+    }
+    .encode_to_vec()
+}
+
+pub(crate) fn put_body(key: &str, bytes: &[u8]) -> Vec<u8> {
+    PutRepositoryObjectRequest {
+        attempt: ATTEMPT.to_vec(),
+        key: key.into(),
+        bytes: bytes.to_vec(),
+        sha256: sha256(bytes).to_vec(),
+    }
+    .encode_to_vec()
+}
+
+pub(crate) fn put<W: CheckpointPort>(
+    m: &StorageRecoveryMethods<W>,
+    key: &str,
+    bytes: &[u8],
+) -> ObjectReceipt {
+    let r = Receipt::decode(
+        &*m.handle(PUT_REPOSITORY_OBJECT, &put_body(key, bytes))
+            .unwrap(),
+    )
+    .unwrap();
+    ObjectReceipt::try_from(&r).unwrap()
+}
+
+/// The stored manifest object of `body` (an `NXBK` kind 2 with a trailer of its shape).
+fn manifest_object(t: &CheckpointTicket, body: Vec<u8>) -> Vec<u8> {
+    container::encode(
+        &Container {
+            header: ContainerHeader {
+                kind: ObjectKind::Manifest,
+                flags: FLAG_SIGNED_TRAILER,
+                tenant: t.tenant,
+                namespace: t.namespace,
+                subject: Id128::from_bytes(REPO).unwrap(),
+                checkpoint_seq: t.seq,
+                encryption_code: container::ENCRYPTION_NONE,
+                required_caps: Vec::new(),
+                ext: Vec::new(),
+            },
+            body,
+            trailer: Some(SignedTrailer {
+                alg: SIG_ALG_ECDSA_P256_SHA256,
+                signer_spki_sha256: [0x5B; 32],
+                signature: vec![0x30; 70],
+            }),
+        },
+        &sha256,
+    )
+    .unwrap()
+}
+
+/// Open, the snapshot and inventory parts and the manifest (`edit` changes the stored body), then the proposal of
+/// what CP-005 wrote, its readback MAC'd under the attempt's key.
+fn build(m: &StorageRecoveryMethods<Fake>, edit: impl FnOnce(&mut Vec<u8>)) -> CheckpointProposal {
+    build_in(m, ns(2), edit)
+}
+
+/// [`build`] for the ticket of namespace `s` over any port.
+pub(crate) fn build_in<W: CheckpointPort>(
+    m: &StorageRecoveryMethods<W>,
+    s: NamespaceScope,
+    edit: impl FnOnce(&mut Vec<u8>),
+) -> CheckpointProposal {
+    m.handle(OPEN_CHECKPOINT, &open_body(0)).unwrap();
+    let t = ticket(s);
+    let mut p = proposal(&t, 0, Vec::new());
+    p.snapshot_parts = vec![put(m, SNAP, b"snapshot frames")];
+    p.inventory.parts = vec![put(m, INV, b"inventory entries")];
+    let mut body = manifest::body(&t, &p, 0x5EED).encode_to_vec();
+    edit(&mut body);
+    p.manifest = put(m, MF, &manifest_object(&t, body));
+    let mac = m.attempts.get(&attempt()).unwrap().mac;
+    let scope = ReceiptScope {
+        namespace: p.namespace,
+        repository: p.repository,
+        attempt: p.attempt,
+        seq: p.seq,
+    };
+    let rb_mac = mac.mac(&mac_input(
+        &scope,
+        MF,
+        p.manifest.size,
+        &p.manifest.sha256,
+        None,
+    ));
+    p.manifest_readback = ManifestReadback {
+        key: MF.into(),
+        sha256: p.manifest.sha256,
+        size: p.manifest.size,
+        dest_version_id: None,
+        read_after_receipt_index: 1,
+        binding_mac: rb_mac,
+    };
+    p
+}
+
+pub(crate) fn propose<W: CheckpointPort>(
+    m: &StorageRecoveryMethods<W>,
+    p: &CheckpointProposal,
+) -> Result<Vec<u8>, ErrorCode> {
+    m.handle(PROPOSE_CHECKPOINT, &Proposal::from(p).encode_to_vec())
+}
+
+pub(crate) fn verifies(leaf: &[u8], input: &[u8], sig: &[u8]) -> bool {
+    let spki = leaf_spki(leaf).unwrap();
+    UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &spki[spki.len() - 65..])
+        .verify(input, sig)
+        .is_ok()
+}
+
+// ---- OpenCheckpoint ------------------------------------------------------------------------------------------------
+
+#[test]
+fn open_adopts_the_kernels_ticket_and_a_resend_answers_the_same_under_the_same_key() {
+    let m = methods(Fake::with_ticket(ns(2)), None);
+    let a = m.handle(OPEN_CHECKPOINT, &open_body(0)).unwrap();
+    assert_eq!(Ticket::decode(&*a).unwrap(), Ticket::from(&ticket(ns(2))));
+    let b = m.attempts.get(&attempt()).unwrap();
+    assert_eq!((b.seq, b.ticket.scope), (1, ns(2)));
+    assert_eq!(b.view.as_deref(), Some(&ticket(ns(2))));
+    assert_eq!(m.handle(OPEN_CHECKPOINT, &open_body(0)).unwrap(), a);
+    assert!(Arc::ptr_eq(
+        &m.attempts.get(&attempt()).unwrap().mac,
+        &b.mac
+    ));
+    assert!(m.writer.writes().is_empty(), "an adopt writes nothing");
+}
+
+#[test]
+fn open_refuses_an_unopened_policy_another_namespaces_or_a_closed_ticket_and_a_stale_fence() {
+    // the kernel opened nothing for the policy
+    let f = Fake::with_ticket(ns(2));
+    let m = StorageRecoveryMethods::new(Arc::new(OpenAttempts::default()), f, RELEASE, None);
+    assert_eq!(
+        m.handle(OPEN_CHECKPOINT, &open_body(0)),
+        Err(err::ERR_CONCEALED_NOT_FOUND)
+    );
+    // the policy's ticket lives in another namespace than the one the kernel opened it in
+    let m = methods(Fake::with_ticket(ns(3)), None);
+    assert_eq!(
+        m.handle(OPEN_CHECKPOINT, &open_body(0)),
+        Err(err::ERR_CONCEALED_NOT_FOUND)
+    );
+    // closed: no open ticket
+    let m = methods(Fake::default(), None);
+    assert_eq!(
+        m.handle(OPEN_CHECKPOINT, &open_body(0)),
+        Err(err::ERR_CONCEALED_NOT_FOUND)
+    );
+    // a builder fence or policy generation other than the ticket's
+    let m = methods(Fake::with_ticket(ns(2)), None);
+    assert_eq!(
+        m.handle(OPEN_CHECKPOINT, &open_body(1)),
+        Err(err::ERR_REVISION_CONFLICT)
+    );
+    assert!(m.attempts.get(&attempt()).is_none());
+    assert!(m.writer.writes().is_empty());
+}
+
+// ---- ReadSnapshot --------------------------------------------------------------------------------------------------
+
+fn snapshot_rows(s: NamespaceScope) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let h = ScopeHeader::namespace(s.tenant.as_bytes(), s.namespace.as_bytes()).unwrap();
+    (0u8..3)
+        .map(|i| {
+            let mut k = h.family(0xB0);
+            k.extend_from_slice(&[0x01, i]);
+            (k, vec![0xA0 + i; 5])
+        })
+        .collect()
+}
+
+fn read_body(attempt: [u8; 16], cursor: Vec<u8>, limit: u32) -> Vec<u8> {
+    ReadSnapshotRequest {
+        attempt: attempt.to_vec(),
+        cursor,
+        limit,
+    }
+    .encode_to_vec()
+}
+
+#[test]
+fn read_snapshot_pages_to_done_with_snapshot_part_frames() {
+    let mut f = Fake::with_ticket(ns(2));
+    f.rows = snapshot_rows(ns(2));
+    let m = methods(f, None);
+    m.handle(OPEN_CHECKPOINT, &open_body(0)).unwrap();
+    let p1 = SnapshotPage::decode(
+        &*m.handle(READ_SNAPSHOT, &read_body(ATTEMPT, Vec::new(), 2))
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!p1.done);
+    let rows = nv_stx_backup::snapshot::rows(&p1.frames).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        (rows[0].0, rows[0].1, rows[0].2),
+        (0xB0, &[0x01, 0][..], &[0xA0; 5][..])
+    );
+    let p2 = SnapshotPage::decode(
+        &*m.handle(READ_SNAPSHOT, &read_body(ATTEMPT, p1.next_cursor, 2))
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(p2.done && p2.next_cursor.is_empty());
+    assert_eq!(
+        nv_stx_backup::snapshot::rows(&p2.frames).unwrap()[0].1,
+        &[0x01, 2][..]
+    );
+}
+
+#[test]
+fn read_snapshot_refuses_an_unopened_attempt_and_another_attempts_or_a_forged_cursor() {
+    let mut f = Fake::with_ticket(ns(2));
+    f.rows = snapshot_rows(ns(2));
+    let m = methods(f, None);
+    assert_eq!(
+        m.handle(READ_SNAPSHOT, &read_body(ATTEMPT, Vec::new(), 2)),
+        Err(err::ERR_CONCEALED_NOT_FOUND)
+    );
+    m.handle(OPEN_CHECKPOINT, &open_body(0)).unwrap();
+    // a cursor another attempt's key tagged
+    let other = AttemptMac::fresh().unwrap();
+    let foreign = seal::cursor(&other, &snapshot_rows(ns(2))[1].0);
+    assert_eq!(
+        m.handle(READ_SNAPSHOT, &read_body(ATTEMPT, foreign, 2)),
+        Err(err::ERR_CONCEALED_NOT_FOUND)
+    );
+    // the attempt's own cursor with its key edited
+    let p1 = SnapshotPage::decode(
+        &*m.handle(READ_SNAPSHOT, &read_body(ATTEMPT, Vec::new(), 1))
+            .unwrap(),
+    )
+    .unwrap();
+    let mut forged = p1.next_cursor.clone();
+    forged[0] ^= 1;
+    assert_eq!(
+        m.handle(READ_SNAPSHOT, &read_body(ATTEMPT, forged, 2)),
+        Err(err::ERR_CONCEALED_NOT_FOUND)
+    );
+    assert_eq!(
+        m.handle(READ_SNAPSHOT, &read_body([0xBB; 16], Vec::new(), 2)),
+        Err(err::ERR_CONCEALED_NOT_FOUND)
+    );
+}
+
+// ---- PutRepositoryObject (T2-1c-1) ---------------------------------------------------------------------------------
+
+#[test]
+fn put_reaches_the_writer_only_for_the_open_attempts_own_prefix() {
+    let m = methods(Fake::with_ticket(ns(2)), None);
+    assert_eq!(
+        m.handle(PUT_REPOSITORY_OBJECT, &put_body(SNAP, b"part")),
+        Err(err::ERR_CONCEALED_NOT_FOUND)
+    );
+    m.handle(OPEN_CHECKPOINT, &open_body(0)).unwrap();
+    for key in [
+        "snap/0000000000000002/00000000.sp",
+        "ckpt/0000000000000003.mf",
+    ] {
+        assert_eq!(
+            m.handle(PUT_REPOSITORY_OBJECT, &put_body(key, b"part")),
+            Err(err::ERR_CONCEALED_NOT_FOUND),
+            "{key}"
+        );
+    }
+    assert_eq!(
+        m.handle(
+            PUT_REPOSITORY_OBJECT,
+            &put_body(SNAP, &vec![0u8; 960 * 1024 + 1])
+        ),
+        Err(err::ERR_LIMIT_EXCEEDED)
+    );
+    assert!(m.writer.writes().is_empty());
+    let r = put(&m, SNAP, b"part");
+    assert_eq!((r.key.as_str(), r.size), (SNAP, 4));
+    assert_eq!(put(&m, SNAP, b"part"), r, "an identical retry replays");
+    assert_eq!(m.writer.writes(), vec![format!("put {SNAP}")]);
+}
+
+// ---- ProposeCheckpoint ---------------------------------------------------------------------------------------------
+
+#[test]
+fn propose_accepts_and_seals_with_the_storage_leaf_and_a_resend_replays_the_same_bytes() {
+    let (leaf, ca, sealer, _) = leaf();
+    let m = methods(Fake::with_ticket(ns(2)), Some(sealer));
+    let p = build(&m, |_| {});
+    let held = m.attempts.get(&attempt()).unwrap();
+    let out = propose(&m, &p).unwrap();
+    let a = Acceptance::decode(&*out).unwrap();
+    assert_eq!(a.checkpoint_id, CK.to_vec());
+    assert_eq!((a.seq, a.barrier_ts), (1, 7));
+    // SEAM-24 INV-BAK-04: the seal signs the ts CP-019's A-commit answered (its start TSO), never 0
+    assert_eq!(a.accepted_commit_ts, COMMIT_TS);
+    let read = manifest_read(&m.writer.stored.lock().unwrap()[MF]).unwrap();
+    assert_eq!(
+        a.manifest_digest,
+        manifest::commitment(&manifest::strip(&read.body), &sha256).to_vec()
+    );
+    assert_eq!(a.signer_node, NODE.to_vec());
+    assert_eq!(
+        a.signer_role,
+        u32::from(nv_stx_types::topology::ServiceRole::Storage.code())
+    );
+    assert_eq!(
+        a.signer_spki_sha256,
+        leaf_spki_sha256(&leaf).unwrap().to_vec()
+    );
+    assert_eq!(a.chain, vec![leaf.clone(), ca]);
+    assert!(verifies(
+        &leaf,
+        &manifest::seal_signing_input(&a),
+        &a.signature
+    ));
+    assert!(
+        m.attempts.get(&attempt()).is_none(),
+        "accepted: the attempt ends"
+    );
+    // SEAM-24 INV-BAK-04: the identical resend after a lost answer gets the same bytes, and nothing is accepted twice
+    assert_eq!(propose(&m, &p).unwrap(), out);
+    assert_eq!(
+        m.writer.writes().iter().filter(|w| *w == "accept").count(),
+        1
+    );
+    // the resend that reaches CP-019 (its kept answer gone, the attempt still held: a seal that failed after the
+    // commit) gets `Replayed`, and its seal signs the same ts
+    m.answered.lock().unwrap().clear();
+    m.attempts.insert(held);
+    let again = Acceptance::decode(&*propose(&m, &p).unwrap()).unwrap();
+    assert_eq!(
+        (again.accepted_commit_ts, &again.manifest_digest),
+        (COMMIT_TS, &a.manifest_digest)
+    );
+    assert!(verifies(
+        &leaf,
+        &manifest::seal_signing_input(&again),
+        &again.signature
+    ));
+    assert_eq!(
+        m.writer.writes().iter().filter(|w| *w == "accept").count(),
+        1,
+        "nothing accepted twice"
+    );
+}
+
+#[test]
+fn propose_rejects_a_receipt_not_macd_under_the_attempts_key() {
+    let (_, _, sealer, _) = leaf();
+    let m = methods(Fake::with_ticket(ns(2)), Some(sealer));
+    let mut p = build(&m, |_| {});
+    p.snapshot_parts[0].binding_mac[0] ^= 1;
+    assert_eq!(propose(&m, &p), Err(err::ERR_FAILED_PREREQUISITE));
+    assert!(m.writer.writes().contains(&"reject".to_string()));
+    assert!(!m.writer.writes().contains(&"accept".to_string()));
+    assert!(
+        m.attempts.get(&attempt()).is_none(),
+        "rejected: the attempt ends"
+    );
+}
+
+#[test]
+fn propose_refuses_stored_manifest_bytes_other_than_the_commitment_or_not_canonical() {
+    let (_, _, sealer, _) = leaf();
+    // the stored body commits to another proposal (its extension state digest differs)
+    let m = methods(Fake::with_ticket(ns(2)), Some(sealer));
+    let p = build(&m, |b| {
+        let mut body = nv_stx_backup::wire::Manifest::decode(b.as_slice()).unwrap();
+        body.extension_state_digest = vec![0xEE; 32];
+        *b = body.encode_to_vec();
+    });
+    assert_eq!(propose(&m, &p), Err(err::ERR_NOT_AVAILABLE));
+    assert!(m.writer.writes().iter().all(|w| w.starts_with("put ")));
+    assert!(
+        m.attempts.get(&attempt()).is_some(),
+        "refused: the attempt stays"
+    );
+    // a body with a field the decode drops: the stored bytes are not what the commitment covers
+    let (_, _, sealer, _) = leaf();
+    let m = methods(Fake::with_ticket(ns(2)), Some(sealer));
+    let p = build(&m, |b| b.extend_from_slice(&[0xF8, 0x07, 0x01]));
+    assert!(manifest_read(&m.writer.stored.lock().unwrap()[MF]).is_none());
+    assert_eq!(propose(&m, &p), Err(err::ERR_NOT_AVAILABLE));
+    assert!(!m.writer.writes().contains(&"accept".to_string()));
+}
+
+#[test]
+fn propose_without_a_signing_key_is_refused_before_any_acceptance() {
+    let m = methods(Fake::with_ticket(ns(2)), None);
+    let p = build(&m, |_| {});
+    assert_eq!(propose(&m, &p), Err(err::ERR_FEATURE_NOT_INSTALLED));
+    assert!(m.writer.writes().iter().all(|w| w.starts_with("put ")));
+    assert!(m.writer.accepted.lock().unwrap().is_none());
+    // and a sealer needs both certificates: no fallback key
+    let (leaf, _, _, store) = leaf();
+    assert!(BackupSealer::new(store, "k", &[leaf], NODE, [0; 32]).is_none());
+}
+
+#[test]
+fn a_tampered_commitment_or_a_manifest_signature_as_a_seal_never_verifies() {
+    let (leaf, _, sealer, store) = leaf();
+    let m = methods(Fake::with_ticket(ns(2)), Some(sealer));
+    let p = build(&m, |_| {});
+    let a = Acceptance::decode(&*propose(&m, &p).unwrap()).unwrap();
+    let mut tampered = a.clone();
+    tampered.manifest_digest[0] ^= 1;
+    assert!(!verifies(
+        &leaf,
+        &manifest::seal_signing_input(&tampered),
+        &a.signature
+    ));
+    // the same key's manifest signature over the same commitment is not a seal, nor the reverse
+    let digest: [u8; 32] = a.manifest_digest.clone().try_into().unwrap();
+    let mf_sig = store
+        .sign("k", &manifest::manifest_signing_input(&digest))
+        .unwrap();
+    assert!(verifies(
+        &leaf,
+        &manifest::manifest_signing_input(&digest),
+        &mf_sig
+    ));
+    assert!(!verifies(&leaf, &manifest::seal_signing_input(&a), &mf_sig));
+    assert!(!verifies(
+        &leaf,
+        &[MANIFEST_PREFIX, digest.as_slice()].concat(),
+        &a.signature
+    ));
+}
+
+// ---- AbandonCheckpoint ---------------------------------------------------------------------------------------------
+
+fn abandon_body(attempt: [u8; 16]) -> Vec<u8> {
+    AbandonCheckpointRequest {
+        attempt: attempt.to_vec(),
+        reason: 1,
+    }
+    .encode_to_vec()
+}
+
+#[test]
+fn abandon_closes_the_ticket_and_another_attempt_is_concealed() {
+    let m = methods(Fake::with_ticket(ns(2)), None);
+    m.handle(OPEN_CHECKPOINT, &open_body(0)).unwrap();
+    assert_eq!(
+        m.handle(ABANDON_CHECKPOINT, &abandon_body([0xBB; 16])),
+        Err(err::ERR_CONCEALED_NOT_FOUND)
+    );
+    assert!(m.writer.writes().is_empty());
+    assert_eq!(
+        m.handle(ABANDON_CHECKPOINT, &abandon_body(ATTEMPT)),
+        Ok(Vec::new())
+    );
+    assert_eq!(m.writer.writes(), vec!["abandon ERR_CANCELLED".to_string()]);
+    assert!(m.attempts.get(&attempt()).is_none());
+    assert_eq!(
+        m.handle(PUT_REPOSITORY_OBJECT, &put_body(SNAP, b"part")),
+        Err(err::ERR_CONCEALED_NOT_FOUND)
+    );
+}
+
+#[test]
+fn the_slice_e_methods_are_planned() {
+    let m = methods(Fake::with_ticket(ns(2)), None);
+    for method in [RENEW, READ_EVENTS, READ_KEYS_AT_BARRIER, FETCH_RECORDS] {
+        assert!(HOST_METHODS.contains(&method));
+        assert_eq!(
+            m.handle(method, &[]),
+            Err(err::ERR_FEATURE_PLANNED),
+            "{method:#06x}"
+        );
+    }
+}
+
+#[test]
+fn every_refusal_answers_a_registered_code() {
+    use nv_stx_backup::proposal::Check;
+    for code in [
+        BakCode::ProposalFenced,
+        BakCode::ScopeMismatch,
+        BakCode::ProposalStale,
+        BakCode::SnapshotFenced,
+        BakCode::BarrierInvalid,
+        BakCode::ProposalGap,
+        BakCode::ChainBroken,
+        BakCode::ReceiptInvalid,
+        BakCode::CheckpointNotDurable,
+        BakCode::ProtectionIncomplete,
+        BakCode::PolicyPaused,
+        BakCode::FeaturePlanned,
+    ] {
+        let c = refusal_code(BakRefusal {
+            check: Check::A1,
+            code,
+        });
+        assert!(c.name().is_some(), "{code:?}");
+        assert_eq!(
+            ends_attempt(code),
+            c == err::ERR_FAILED_PREREQUISITE,
+            "{code:?}"
+        );
+    }
+}

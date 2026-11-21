@@ -50,6 +50,10 @@ pub enum Family {
     VersionSealLog = 0x1A,
     /// `20 ‖ tenant ‖ namespace ‖ lease_id`: `LeaseRecord` (0x2220).
     Lease = 0x20,
+    /// `22 ‖ tenant ‖ namespace ‖ request_id`: SEAM-22's `RequestDedup` (§3.10 "Idempotency", 10 minutes). Written so
+    /// far only by the `KmsAdmin` rotate and revoke path (`AdminDedupRecord` 0x2223, chosen here, S4.14): a retry with
+    /// the same `request_id` and op body answers the committed outcome and changes nothing. Never in a backup bundle.
+    RequestDedup = 0x22,
     /// `23 ‖ remove_at (ordered i64) ‖ tenant ‖ namespace ‖ lease_id`: empty index, so removal of expired lease
     /// records is a prefix range scan, never a scan of every lease (chosen here).
     LeaseExpiry = 0x23,
@@ -69,7 +73,7 @@ pub enum Family {
 
 impl Family {
     /// Every implemented family, in code order.
-    pub const ALL: [Family; 16] = [
+    pub const ALL: [Family; 17] = [
         Family::Authority,
         Family::Domain,
         Family::SecurityDomain,
@@ -81,6 +85,7 @@ impl Family {
         Family::Assignment,
         Family::VersionSealLog,
         Family::Lease,
+        Family::RequestDedup,
         Family::LeaseExpiry,
         Family::Revocation,
         Family::AdmissionFloor,
@@ -114,6 +119,7 @@ impl Family {
             Family::Assignment => "kms.f19",
             Family::VersionSealLog => "kms.f1a",
             Family::Lease => "kms.f20",
+            Family::RequestDedup => "kms.f22",
             Family::LeaseExpiry => "kms.f23",
             Family::Revocation => "kms.f30",
             Family::AdmissionFloor => "kms.f31",
@@ -288,6 +294,14 @@ pub fn lease_prefix(scope: &NamespaceScope) -> Vec<u8> {
 pub fn lease_key(scope: &NamespaceScope, lease_id: &LeaseId) -> Vec<u8> {
     let mut k = lease_prefix(scope);
     k.extend_from_slice(lease_id.as_bytes());
+    k
+}
+
+/// `22 ‖ tenant ‖ namespace ‖ request_id`: one `RequestDedup` row (SEAM-22 family 0x22).
+pub fn request_dedup_key(scope: &NamespaceScope, request_id: &[u8; 16]) -> Vec<u8> {
+    let mut k = key(Family::RequestDedup, 49);
+    push_scope(&mut k, scope);
+    k.extend_from_slice(request_id);
     k
 }
 

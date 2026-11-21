@@ -41,8 +41,8 @@ pub const COVERAGE_SINCE_CREATE: u32 = 1;
 /// shard `u16::from_be_bytes(commit_id[0..2]) % 8` (SEAM-21 §3.7.2's shard choice), so concurrent PUTs of one bucket
 /// do not meet on one key. A limited bucket keeps `S = 1` (shard 0).
 pub const METERED_SHARDS: u16 = 8;
-/// SEAM-21 §3.3 `scope_kind` Bucket: `scope_id` is the bucket ID.
-pub const SCOPE_KIND_BUCKET: u32 = 0x04;
+/// SEAM-21 §3.3 `scope_kind` Bucket: `scope_id` is the bucket ID (the one code table, [`super::scope_kind`]).
+pub const SCOPE_KIND_BUCKET: u32 = super::scope_kind::SCOPE_KIND_BUCKET as u32;
 /// SEAM-21 §3.7.3 `ReservationKind::PutObject`.
 pub const RESERVATION_KIND_PUT_OBJECT: u32 = 1;
 /// SEAM-21 §3.7.3 `state` `Reserved`: committed and released reservations are deleted, so it is the only state.

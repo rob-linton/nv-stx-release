@@ -1423,6 +1423,19 @@ impl Identity {
         )
     }
 
+    /// S4.18 T2-1c-2: the checkpoint seal's signer (nv-stx7's SEAM-13 ruling, OD-BAK-04 (a)): storage's own `svc` leaf
+    /// key, with the chain `[leaf, svc-issuing CA]`. `None` without both certificates: no fallback key exists.
+    #[cfg(feature = "data-path")]
+    pub(crate) fn backup_seal_key(&self) -> Option<crate::recovery_methods::seal::BackupSealer> {
+        crate::recovery_methods::seal::BackupSealer::new(
+            Arc::clone(&self.keystore),
+            KEY_NAME,
+            &self.chain,
+            self.node_id,
+            self.held.current().service_key_spki_sha256,
+        )
+    }
+
     /// WP-M0-20 task 4c: what storage's data-KMS client presents (SEAM-15 §3.12): its own `svc` chain (DER, leaf
     /// first; the leaf it presents to peers), a TLS signer over its own role key store, and its own signed admission
     /// result with that verified decision's mode and development epoch for the `HELLO`. The private key never leaves
@@ -1444,6 +1457,22 @@ impl Identity {
             mode: own.decision_mode,
             development_epoch: own.development_epoch,
         })
+    }
+
+    /// (S4.14) The `KmsAdminAssertion` minter over storage's own `svc` leaf key and chain (SEAM-13 §3.19.1
+    /// `authz-assertion`, cluster authority) and its data-KMS client `keys`; `None` without a KMS client or without a
+    /// leaf and its issuing CA in the chain.
+    #[cfg(feature = "data-path")]
+    pub(crate) fn kms_assertion_minter(
+        &self,
+        keys: nv_stx_kms_client::KeyProviderHandle,
+    ) -> Option<crate::scc_session::kms_assertion::ProductMinter> {
+        crate::scc_session::kms_assertion::ProductMinter::new(
+            Arc::clone(&self.keystore),
+            KEY_NAME,
+            &self.chain,
+            keys,
+        )
     }
 
     /// Storage's service certificate chain (DER, leaf first), as presented in HELLO_ACK.

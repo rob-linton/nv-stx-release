@@ -1186,6 +1186,18 @@ impl Reclaimer {
         store: &S,
         scopes_of: impl Fn(&RequestContext, [u8; 16]) -> Vec<(StoreScope, StoreScope)>,
     ) -> ReclaimRun {
+        // clippy large_futures: the pass's state is over 16 KiB, so its body is boxed here once (one allocation per
+        // pass, one pass per tick) instead of at every caller (#3184's pattern)
+        Box::pin(self.run_once_inner(md, store, scopes_of)).await
+    }
+
+    /// The body of [`Self::run_once`].
+    async fn run_once_inner<M: MetadataAuthority, S: EncodedStore>(
+        &self,
+        md: &M,
+        store: &S,
+        scopes_of: impl Fn(&RequestContext, [u8; 16]) -> Vec<(StoreScope, StoreScope)>,
+    ) -> ReclaimRun {
         // P3b-2 S2: no reading, no pass (nothing is retired or unlinked); the next tick retries
         let Some(now) = self.clock.unix_ms() else {
             return ReclaimRun::default();

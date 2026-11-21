@@ -437,6 +437,7 @@ fn serve(
 fn opts() -> Options {
     Options {
         level: Level::Unit,
+        target: None,
         source_revision: REVISION.into(),
         dev_limitations: Vec::new(),
         step_timeout: Duration::from_secs(20),
@@ -1057,6 +1058,113 @@ fn the_cli_writes_the_record_and_never_prints_the_secret() {
     let o = cli(&[]);
     assert_eq!(o.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&o.stderr).contains("wider than 0600"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// S1.21 EX-D0-09: `scenario run --level generic-host` on an EC2 bed. DENY: no `--instance-type`, and a cloud instance
+/// type without `crash-consistency-only` (D35.4, run-host's words), exit 2 with no request sent and no record written.
+/// ALLOW: with the label the run writes a generic-host record, its instance type in `target`, that the evidence
+/// validator accepts (that a generic-host record never satisfies a card CT is `evidence::satisfies`', unchanged).
+#[test]
+fn the_cli_writes_a_generic_host_record_only_with_crash_consistency_only() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let b = bed(Faults::default());
+    let dir = scratch("cli-generic-host");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ca = dir.join("ca.pem");
+    std::fs::write(&ca, pem("CERTIFICATE", &b.ca)).unwrap();
+    let creds = dir.join("creds");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&creds)
+        .unwrap()
+        .write_all(format!("access_key_id={ACCESS_KEY}\nsecret_access_key={SECRET}\n").as_bytes())
+        .unwrap();
+    let out = dir.join("out");
+    let cli = |extra: &[&str]| {
+        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_nv-stx-scenarios"));
+        c.args(["scenario", "run", SHIPPED, "--endpoint"])
+            .arg(b.ep.addr.to_string())
+            .args(["--host", "localhost", "--ca"])
+            .arg(&ca)
+            .arg("--creds")
+            .arg(&creds)
+            .args([
+                "--bucket",
+                "scen",
+                "--level",
+                "generic-host",
+                "--host-class",
+                "generic-x86_64-nvme",
+                "--virtualization",
+                "virtual",
+                "--write-cache",
+                "not-exposed",
+                "--dev-limitation",
+                "virtualized-host",
+                "--source-revision",
+                REVISION,
+                "--out",
+            ])
+            .arg(&out)
+            .args(extra);
+        c.output().unwrap()
+    };
+    // DENY: no instance type stated
+    let o = cli(&["--dev-limitation", "crash-consistency-only"]);
+    let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(o.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("--level generic-host needs --instance-type"),
+        "{stderr}"
+    );
+    // DENY: a cloud instance type without crash-consistency-only
+    let o = cli(&["--instance-type", "i7ie.2xlarge"]);
+    let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(o.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains(
+            "plan lacks dev_limitation crash-consistency-only (D35.4: a cloud-instance record must carry it)"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        b.double.log.lock().unwrap().is_empty(),
+        "a refused run sent no request"
+    );
+    assert!(!out.exists(), "a refused run wrote no record");
+    // ALLOW
+    let o = cli(&[
+        "--instance-type",
+        "i7ie.2xlarge",
+        "--dev-limitation",
+        "crash-consistency-only",
+    ]);
+    let stdout = String::from_utf8_lossy(&o.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(o.status.code(), Some(0), "{stdout}{stderr}");
+    let v: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(out.join(run::RECORD_FILE)).unwrap()).unwrap();
+    schema_check(&v);
+    let r = evidence::parse(&v).unwrap();
+    let verdict = evidence::validate(&r);
+    assert!(verdict.is_valid(), "invalid record: {:?}", verdict.errors);
+    assert_eq!(v["level"], "generic-host");
+    assert_eq!(r.level, Level::GenericHost);
+    assert_eq!(r.outcome, Outcome::Pass);
+    let t = r.target.as_ref().unwrap();
+    assert_eq!(t.instance_type.as_deref(), Some("i7ie.2xlarge"));
+    assert_eq!(t.host_class.as_deref(), Some("generic-x86_64-nvme"));
+    assert_eq!(t.virtualization.as_deref(), Some("virtual"));
+    assert_eq!(t.write_cache.as_deref(), Some("not-exposed"));
+    assert!(
+        r.dev_limitations
+            .iter()
+            .any(|d| d == "crash-consistency-only")
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

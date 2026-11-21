@@ -27,19 +27,22 @@
 //! - `console authorizations list [--user-code <code>]` (WP-D1-14 slice 2; SEAM-23 §3.4.3, §3.23):
 //!   `GET /v1/system/device-authorizations?state=pending`, the cards waiting for approval, or `?user_code=<code>`, the
 //!   one pending authorization a card displays.
-//! - `console authorizations approve <user_code> --fingerprint nvfp1:… [--actions <a,b,…>] [--reason <text>]`
-//!   (SEAM-23 §3.23): finds the one pending authorization under the user code, then
-//!   `POST /v1/system/device-authorizations/{dz}/approve` `{expected_fingerprint, delegated_actions, reason}`. The
-//!   console approves only when the fingerprint is the card's (§3.4.3), so a user code alone claims nothing
-//!   (INV-CON-04). Without `--actions` the approval delegates the seam's default set for an enrolled card (§3.5.3, the
-//!   PDK role's default: `standard` groups 1-6 plus `dev`, never `transfer`) narrowed to what the card requested, since
-//!   the console takes only `delegated_actions ⊆ requested_actions`; the set sent is printed on stderr. A card that
-//!   requested none of them is refused locally (exit 2, nothing approved): name the actions with `--actions`. With
-//!   `--actions` exactly that list is sent. Every console is a PDK console until WP-D3-29 adds the production role,
-//!   whose default omits `dev`.
+//! - `console authorizations approve <user_code> --fingerprint nvfp1:… --request-nonce-sha256 <64 hex>
+//!   [--actions <a,b,…>] [--reason <text>]` (SEAM-23 §3.23): finds the one pending authorization under the user code,
+//!   then `POST /v1/system/device-authorizations/{dz}/approve` `{expected_fingerprint, expected_request_nonce_sha256,
+//!   delegated_actions, reason}`. The console approves only when the fingerprint is the card's and the digest is the
+//!   SHA-256 of the card's request nonce (§3.4.3; nv-stx3's ruling, 21 November 2026), both as the card's `console
+//!   register` answer printed them (`fingerprint`, `request_nonce_sha256`), so a user code alone claims nothing
+//!   (INV-CON-04). `--request-nonce-sha256` is required: without it, or with anything but 64 hex characters (sent
+//!   lowercased), the command exits 2 with nothing sent. Without `--actions` the approval delegates the seam's default
+//!   set for an enrolled card (§3.5.3, the PDK role's default: `standard` groups 1-6 plus `dev`, never `transfer`)
+//!   narrowed to what the card requested, since the console takes only `delegated_actions ⊆ requested_actions`; the set
+//!   sent is printed on stderr. A card that requested none of them is refused locally (exit 2, nothing approved): name
+//!   the actions with `--actions`. With `--actions` exactly that list is sent. Every console is a PDK console until
+//!   WP-D3-29 adds the production role, whose default omits `dev`.
 //!   No pending authorization under the code is exit 5 (`not_found`) with nothing sent; a refusal (a
-//!   read-only administrator's `AUZ_DENIED`, a wrong fingerprint) exits by its problem; a lost answer to the approve
-//!   is 12 (`outcome_unknown`).
+//!   read-only administrator's `AUZ_DENIED`, a wrong fingerprint or nonce digest, both `CON_FINGERPRINT_MISMATCH`)
+//!   exits by its problem; a lost answer to the approve is 12 (`outcome_unknown`).
 //! - `console authorizations deny <user_code> [--reason <text>]` (slice 4; SEAM-23 §3.4.3, §3.23): the same lookup, then
 //!   `POST /v1/system/device-authorizations/{dz}/deny` `{reason}`; the card's redeem then fails
 //!   (`CON_AUTHORIZATION_DENIED`). The same exits as approve: no pending authorization is 5 with nothing sent, a lost
@@ -51,8 +54,8 @@
 //!   `GET /v1/system/enrollment-grants[/{eg}]`, the unattended enrollment grants' metadata (state, expiry, the allowed
 //!   fingerprints and delegated actions; never the signed grant or its digest). Read-only; an unknown grant is the
 //!   console's concealed 404, exit 5. The ID is checked as an `EnrollmentGrantId` before any connection.
-//! - `console dev sessions create|list|show|readiness|capabilities|state|dumps list|dumps capture|processes|start|stop|
-//!   reset|reseed` (WP-D1-04, S2.11, [`dev_sessions`]): the PDK console's `/dev/v1/sessions`.
+//! - `console dev sessions create|list|show|readiness|capabilities|state|dumps list|dumps capture|processes|profiles start|
+//!   start|stop|reset|reseed` (WP-D1-04, S2.11, [`dev_sessions`]): the PDK console's `/dev/v1/sessions`.
 //! - `console groups …` (WP-D3-29 task 5): the console's device groups ([`groups`]).
 //! - `console administrators create <login> --role <role> --password-file <path>` and
 //!   `console administrators set-role <principal_id> <role>` (WP-D1-14, S2.14): the console's administrators
@@ -97,7 +100,7 @@
 //!   `/dev/v1/sessions/{ds}/os-actions` records.
 //! - `console dev artifacts record|list|show <ds> …` (WP-D1-04, [`dev_artifacts`]): the PDK console's
 //!   `/dev/v1/sessions/{ds}/artifacts` records.
-//! - `console dev bundles create|list|show <ds> …` (WP-D1-04, [`dev_bundles`]): the PDK console's
+//! - `console dev bundles create|list|show|export <ds> …` (WP-D1-04, S2.13; [`dev_bundles`]): the PDK console's
 //!   `/dev/v1/sessions/{ds}/bundles` reproduction-bundle records.
 //! - `console dev core-bootstraps record|list|show <ds> …` (WP-D1-04, [`dev_core_bootstraps`]): the PDK console's
 //!   `/dev/v1/sessions/{ds}/core-bootstraps` records of `nv-stx-plugin core bootstrap`.
@@ -186,7 +189,6 @@ pub(crate) enum ConsoleCommand {
         /// The user code a card displays; `None` lists every pending authorization.
         user_code: Option<String>,
     },
-    /// `console authorizations approve <user_code> --fingerprint nvfp1:… [--actions …] [--reason …]`.
     /// `console authorizations deny <user_code> [--reason …]`.
     AuthorizationsDeny {
         /// The user code the card displays.
@@ -213,11 +215,15 @@ pub(crate) enum ConsoleCommand {
     PackagesCache,
     /// `console packages cache evict <sha256:hex>`: `DELETE /v1/system/package-cache/{digest}` ([`cache`]).
     PackagesCacheEvict(String),
+    /// `console authorizations approve <user_code> --fingerprint nvfp1:… --request-nonce-sha256 <hex> [--actions …]
+    /// [--reason …]`.
     AuthorizationsApprove {
         /// The user code the card displays.
         user_code: String,
         /// The card's fingerprint in its canonical display form.
         fingerprint: String,
+        /// The SHA-256 of the card's request nonce, 64 lowercase hex characters (the card's `request_nonce_sha256`).
+        request_nonce_sha256: String,
         /// The delegated actions, in the order given; `None` for the seam's default set ([`DEFAULT_ACTIONS`]).
         actions: Option<Vec<String>>,
         /// The approval's reason.
@@ -309,6 +315,16 @@ fn user_code(s: &str) -> Result<String, String> {
     ((1..=16).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
         .then(|| s.to_owned())
         .ok_or_else(|| "the user code is 1-16 letters, digits and `-`".to_owned())
+}
+
+/// `--request-nonce-sha256 <hex>`: exactly 64 hex digits, returned lowercase (the form the console compares).
+fn nonce_digest(s: &str) -> Result<String, String> {
+    (s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| s.to_ascii_lowercase())
+        .ok_or_else(|| {
+            "--request-nonce-sha256 is the card's request_nonce_sha256: 64 hex characters"
+                .to_owned()
+        })
 }
 
 /// `--actions a,b,…`: each 1-64 of `[a-z0-9._-]`, the console's own rule (SEAM-23 §3.5.3 action names).
@@ -425,6 +441,8 @@ pub(crate) fn parse_argv_with(
     let (mut endpoint, mut pin, mut token_file, mut output_flag) = (None, None, None, None);
     // slice 2: the authorization verbs' own options
     let (mut code_flag, mut actions_flag, mut reason) = (None, None, None);
+    // `authorizations approve`'s request nonce digest (SEAM-23 §3.4.3; nv-stx3's ruling, 21 November 2026)
+    let mut nonce_flag = None;
     // slice 7: `packages upload`'s own option
     let mut resume = None;
     // `--if-match` serves `console groups rename|delete`, `console devices set` and `console trust set`
@@ -519,6 +537,7 @@ pub(crate) fn parse_argv_with(
             "--token-file" => &mut token_file,
             "--output" => &mut output_flag,
             "--user-code" => &mut code_flag,
+            "--request-nonce-sha256" => &mut nonce_flag,
             "--actions" => &mut actions_flag,
             "--ttl" => &mut ttl,
             "--out" => &mut out_file,
@@ -557,7 +576,8 @@ pub(crate) fn parse_argv_with(
                 || dev_deployments::FLAGS.contains(&a)
                 || dev_builds::FLAGS.contains(&a)
                 || dev_runs::FLAGS.contains(&a)
-                || dev_faults::FLAGS.contains(&a) =>
+                || dev_faults::FLAGS.contains(&a)
+                || dev_sessions::PROFILE_FLAGS.contains(&a) =>
             {
                 let v = it.next().filter(|v| !v.is_empty());
                 dev_flags.push((a, *v.ok_or_else(|| format!("{a} needs a value"))?));
@@ -633,9 +653,14 @@ pub(crate) fn parse_argv_with(
             if let Some(t) = ttl.take() {
                 dev_flags.push(("--ttl", t));
             }
-            // `--installation` is also `deploy`'s flag and the scan above filed it there; `dumps capture` takes it here
+            // `--installation` is also `deploy`'s flag and the scan above filed it there; `dumps capture` and
+            // `profiles start` take it here
             if let Some(i) = installation.take() {
                 dev_flags.push(("--installation", i));
+            }
+            // `--out` is also `audit export`'s flag and the scan above filed it there; `dumps fetch` takes it here
+            if let Some(o) = out_file.take() {
+                dev_flags.push(("--out", o));
             }
             ConsoleCommand::DevSessions(dev_sessions::parse(rest, &dev_flags)?)
         }
@@ -730,6 +755,11 @@ pub(crate) fn parse_argv_with(
             let fingerprint = NodeFingerprint::parse_display(fp)
                 .map_err(|_| "--fingerprint is not a card fingerprint (nvfp1:…)".to_owned())?
                 .display();
+            // the digest is required, so an approval always names the card's request as well as its key (SEAM-23
+            // §3.4.3; nv-stx3's ruling, 21 November 2026)
+            let request_nonce_sha256 = nonce_digest(nonce_flag.take().ok_or(
+                "authorizations approve needs --request-nonce-sha256 <64 hex> (the card's request_nonce_sha256)",
+            )?)?;
             let reason = reason.unwrap_or(DEFAULT_REASON);
             if reason.len() > 256 {
                 return Err("--reason is at most 256 bytes".to_owned());
@@ -737,6 +767,7 @@ pub(crate) fn parse_argv_with(
             ConsoleCommand::AuthorizationsApprove {
                 user_code: user_code(code)?,
                 fingerprint,
+                request_nonce_sha256,
                 actions: actions_flag.map(actions).transpose()?,
                 reason: reason.to_owned(),
             }
@@ -805,7 +836,8 @@ pub(crate) fn parse_argv_with(
                  <file.nvx> [--resume <upload_id>]`, `console packages import-dir <dir>`, `console packages cache`, `console packages cache evict \
                  <sha256:hex>`, `console authorizations list \
                  [--user-code <code>]`, `console authorizations approve <user_code> --fingerprint nvfp1:… \
-                 [--actions <a,b>] [--reason <text>]`, `console authorizations deny <user_code> [--reason \
+                 --request-nonce-sha256 <64 hex> [--actions <a,b>] [--reason <text>]`, `console authorizations deny \
+                 <user_code> [--reason \
                  <text>]`, `console grants list|show <eg_id>`, `console grants create|revoke …`, `console \
                  administrators create|set-role …`, `console deploy <sha256:…> --targets <nd_…> [--action \
                  stage|core_upgrade|service_upgrade|install|update|set_state] [--instance <name>] \
@@ -816,7 +848,7 @@ pub(crate) fn parse_argv_with(
                  <dj_…>`, \
                  `console trust show|set --file <policy.json> --if-match <generation> [--timestamp \
                  <envelope.dsse.json>]`, `console dev sessions \
-                 create|list|show|readiness|capabilities|state|dumps list|dumps capture|processes|start|stop|reset|reseed`, `console dev os-actions report|list`, `console dev artifacts \
+                 create|list|show|readiness|capabilities|state|dumps list|dumps capture|processes|profiles start|start|stop|reset|reseed`, `console dev os-actions report|list`, `console dev artifacts \
                  record|list|show`, `console dev bundles create|list|show`, `console dev core-bootstraps \
                  record|list|show`, `console dev deployments create|list|show`, `console dev builds \
                  request|list|show|cancel`, `console dev runs \
@@ -932,6 +964,12 @@ pub(crate) fn parse_argv_with(
     let deny = matches!(command, ConsoleCommand::AuthorizationsDeny { .. });
     if ttl.is_some() || out_file.is_some() {
         return Err("--ttl and --out belong to `console grants create` only".to_owned());
+    }
+    // `authorizations approve` took its digest: one still here was given to another verb
+    if nonce_flag.is_some() {
+        return Err(
+            "--request-nonce-sha256 belongs to `console authorizations approve` only".to_owned(),
+        );
     }
     if !approve && (!fingerprints.is_empty() || actions_flag.is_some()) {
         return Err(
@@ -1090,6 +1128,7 @@ fn failed(host: &str, f: &Failure, mutation: bool, err: &mut impl Write) -> u8 {
 enum Decision<'a> {
     Approve {
         fingerprint: &'a str,
+        request_nonce_sha256: &'a str,
         explicit: &'a Option<Vec<String>>,
         reason: &'a str,
     },
@@ -1299,12 +1338,14 @@ pub(crate) fn run(
         ConsoleCommand::AuthorizationsApprove {
             user_code,
             fingerprint,
+            request_nonce_sha256,
             actions,
             reason,
         } => (
             format!("{DEVICE_AUTHORIZATIONS_PATH}?user_code={user_code}"),
             Some(Decision::Approve {
                 fingerprint,
+                request_nonce_sha256,
                 explicit: actions,
                 reason,
             }),
@@ -1412,6 +1453,7 @@ pub(crate) fn run(
         ),
         Decision::Approve {
             fingerprint,
+            request_nonce_sha256,
             explicit,
             reason,
         } => {
@@ -1437,6 +1479,7 @@ pub(crate) fn run(
                 format!("{DEVICE_AUTHORIZATIONS_PATH}/{dz}/approve"),
                 serde_json::json!({
                     "expected_fingerprint": fingerprint,
+                    "expected_request_nonce_sha256": request_nonce_sha256,
                     "delegated_actions": actions,
                     "reason": reason,
                 })

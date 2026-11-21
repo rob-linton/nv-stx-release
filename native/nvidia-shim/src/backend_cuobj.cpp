@@ -296,7 +296,7 @@ uint32_t progress(Engine &e, Done *out, uint32_t cap) noexcept {
       }
     } else {
       // An error completion. SEAM-10 S30 / INV-FFI-08: a vendor error completion is QUIESCED only with
-      // vendor-documented fence proof, and CUOBJ_SERVER's fence_proof is qualify-in-M0 (vendor-pins.toml): the
+      // vendor-documented fence proof, and CUOBJ_SERVER's fence_proof is none (vendor-pins.toml): the
       // regions stay pinned and the buffer stays registered.
       d.status = completion_status(ev[i].status);
       d.vendor_code = static_cast<int64_t>(ev[i].status);

@@ -9,17 +9,31 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use nv_stx_config::effective::{ConfigError, EffectiveConfig};
+use nv_stx_net::egress::IpNet;
+use nv_stx_net::haproxy::Token;
 use nv_stx_net::plane::{IfName, ListenerOverride, NetworkPlane, PlaneBinding};
 #[cfg(feature = "bed-file-identity")]
 use nv_stx_net::proc_ids::OwnerRefusal;
 use nv_stx_net::proc_ids::{self, ProcIdsError, ProcessIds};
 use nv_stx_net::registry::{ListenerId, ServiceKind};
+use nv_stx_types::id::IngressGroupId;
 use serde::Deserialize;
 
 /// SEAM-12 §3.3 listener 0x0010 `lb.s3`.
 pub(crate) const LB_S3: ListenerId = ListenerId(0x0010);
 /// SEAM-12 §3.3: `lb.s3`'s default port.
 pub(crate) const LB_S3_DEFAULT_PORT: u16 = 443;
+/// SEAM-12 §3.3 listener 0x0012 `lb.readiness` (S5.8 slice 4).
+pub(crate) const LB_READINESS: ListenerId = ListenerId(0x0012);
+/// SEAM-12 §3.3: `lb.readiness`'s default port.
+pub(crate) const LB_READINESS_DEFAULT_PORT: u16 = 7444;
+/// S5.8 slice 8: the default `[readiness] drain_s`, the stop's drain window bound in seconds.
+pub(crate) const DEFAULT_READINESS_DRAIN_S: u32 = 10;
+/// S5.8 slice 8: the largest `[readiness] drain_s`. The shipped unit `packaging/lb/systemd/nv-stx-lb.service` has
+/// `TimeoutStopSec=30s`; minus a 15 s budget for the final flush and the shutdown after the window, so a configured
+/// drain is never SIGKILLed mid-window (the config test `the_lb_units_stop_timeout_covers_the_largest_drain_window`
+/// reads the unit). The ingress group's own bound stays `nv_stx_net::ingress::MAX_DRAIN_BOUND_S`.
+pub(crate) const DRAIN_S_MAX: u32 = 15;
 /// SEAM-19 §3.9: the runtime directory.
 pub(crate) const DEFAULT_RUNTIME_DIR: &str = "/run/nv-stx";
 /// SEAM-12 §3.3 listener 0x0021 `storage.rpc.local`, the storage socket the lb dials for its sessions.
@@ -125,6 +139,34 @@ pub(crate) struct Values {
     /// trust domain at load.
     #[serde(default)]
     metering: Option<Metering>,
+    /// S5.8 slice 4 (every build; a bed build refuses it): `[readiness]`, the pool and member `lb.readiness` answers
+    /// for (SEAM-12 §3.11.1) and (slice 6) the ingress group whose `frontend` certificates it accepts. Interim: taken
+    /// from the configuration until the agent's frontend reconciler delivers the ingress-group record. Absent:
+    /// `lb.readiness` is not bound.
+    #[serde(default)]
+    readiness: Option<ReadinessValues>,
+}
+
+/// `[readiness]` as written (S5.8 slice 4).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadinessValues {
+    /// The pool reference HAProxy's probe path carries (`nv_stx_net::haproxy::Token`).
+    pool: String,
+    /// This member's opaque reference in the body.
+    member: String,
+    /// S5.8 slice 6: this lb's ingress group (SEAM-02 `IngressGroupId` text, `ig_…`), the only qualifier a probe's
+    /// `frontend/q/<ingress-group-id>` certificate may carry. Required: absent is refused, never an unbound verifier.
+    #[serde(default)]
+    ingress_group: Option<String>,
+    /// S5.8 slice 7: the approved HAProxy frontend source addresses (IP literals or CIDR prefixes) `lb.readiness`
+    /// accepts TCP connections from. Required and non-empty: absent or empty is refused, never "allow all".
+    #[serde(default)]
+    allowed_sources: Option<Vec<String>>,
+    /// S5.8 slice 8: the bound, in seconds, of the stop's drain window, during which `lb.readiness` stays open
+    /// answering 404 `draining`: 1 to [`DRAIN_S_MAX`], default [`DEFAULT_READINESS_DRAIN_S`].
+    #[serde(default)]
+    drain_s: Option<u32>,
 }
 
 /// `[dev_worker]` (bed only, `dev-worker` builds; S2.7, SEAM-16 OD-EXT-04 (a)): the plugin worker executable the lb's
@@ -217,7 +259,9 @@ struct Metering {
     /// checkpoints through C2 `AppendMeterCheckpoint` (SEAM-03 §3.16, SEAM-25 §3.9) instead of discarding them (owner
     /// ruling B1). Default **true** since the S4.20 hot-path A/B (XO ruling of 17 November 2026: no confirmed
     /// regression and no metering cost on the request path); `append = false` turns it off. Without a producer
-    /// assignment it is inert, never a refusal (one warning at load when a `metering` table is given).
+    /// assignment it is inert, never a refusal (one warning at load when a bed `metering` table is given). S4.21 5b-2b
+    /// (XO ruling (d) and the S4.20 gate, 17 November 2026): a product build's producer, the one storage answers to
+    /// `OwnMeterProducer`, honours it exactly as the bed's does.
     #[serde(default = "append_default")]
     append: bool,
 }
@@ -441,6 +485,9 @@ pub(crate) struct Topology {
 #[serde(deny_unknown_fields)]
 struct Net {
     frontend: Frontend,
+    /// S5.8 slice 4: the `Management` plane binding `lb.readiness` binds on; required with `[readiness]`.
+    #[serde(default)]
+    management: Option<Frontend>,
     #[serde(default)]
     listeners: Listeners,
 }
@@ -457,6 +504,16 @@ struct Frontend {
 struct Listeners {
     #[serde(default)]
     lb_s3: LbS3,
+    /// S5.8 slice 4: `lb.readiness`'s port override.
+    #[serde(default)]
+    lb_readiness: LbReadiness,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LbReadiness {
+    #[serde(default)]
+    port: Option<u32>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -849,6 +906,32 @@ pub(crate) struct IdentityFiles {
     pub(crate) stage_spool: Option<PathBuf>,
 }
 
+/// The validated `lb.readiness` inputs (S5.8 slice 4): where it binds and what it answers for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "bed-file-identity",
+    allow(
+        dead_code,
+        reason = "a bed build refuses [readiness]: it has no frontend plane"
+    )
+)]
+pub(crate) struct ReadinessConfig {
+    /// The `Management` plane binding (SEAM-12 §3.2).
+    pub(crate) management: PlaneBinding,
+    /// The `lb.readiness` override: its port.
+    pub(crate) listener: ListenerOverride,
+    /// The pool this member serves.
+    pub(crate) pool: Token,
+    /// This member's reference.
+    pub(crate) member: Token,
+    /// This lb's ingress group: the `frontend` certificate qualifier `lb.readiness` accepts (S5.8 slice 6).
+    pub(crate) ingress_group: IngressGroupId,
+    /// The approved HAProxy frontend source networks (S5.8 slice 7): never empty, never a /0.
+    pub(crate) allowed_sources: Vec<IpNet>,
+    /// The stop's drain window bound (S5.8 slice 8): 1 s to [`DRAIN_S_MAX`].
+    pub(crate) drain: std::time::Duration,
+}
+
 /// The validated configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LbConfig {
@@ -858,6 +941,15 @@ pub(crate) struct LbConfig {
     pub(crate) lb_s3: ListenerOverride,
     /// `net.listeners.lb_s3.max_connections_per_source`; `None`: the default.
     pub(crate) lb_s3_per_source: Option<usize>,
+    /// S5.8 slice 4: `lb.readiness` (`[readiness]` with `[net.management]`); `None`: not bound.
+    #[cfg_attr(
+        feature = "bed-file-identity",
+        allow(
+            dead_code,
+            reason = "a bed build refuses [readiness]: it has no frontend plane"
+        )
+    )]
+    pub(crate) readiness: Option<ReadinessConfig>,
     /// The SEAM-19 runtime directory.
     pub(crate) runtime_dir: PathBuf,
     /// Quiet placement (SEAM-19 §3.10); `None` = off.
@@ -914,7 +1006,8 @@ pub(crate) struct LbConfig {
     #[cfg(feature = "bed-file-identity")]
     pub(crate) metering: Option<MeteringConfig>,
     /// S4.20: `metering.append` (every build, default false): sealed checkpoints are appended, not discarded. Inert
-    /// without a producer assignment.
+    /// without a producer assignment. S4.21 5b-2b (the S4.20 gate, XO, 17 November 2026): a product build's producer
+    /// (storage's `OwnMeterProducer` answer) appends only with it on, as the bed's does.
     pub(crate) metering_append: bool,
     /// The effective-config generation.
     pub(crate) generation: u64,
@@ -1159,6 +1252,11 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
             ));
         }
     };
+    let readiness = readiness_config(
+        v.readiness,
+        v.net.management.as_ref(),
+        v.net.listeners.lb_readiness.port,
+    )?;
     let runtime_dir = absolute(
         v.runtime_dir.as_deref().unwrap_or(DEFAULT_RUNTIME_DIR),
         "runtime_dir",
@@ -1351,6 +1449,7 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
     #[cfg(feature = "dev-worker")]
     let dev_worker = dev_worker(v.dev_worker)?;
     // S4.20: on unless the table says `append = false`; `given`: a table is present, so the inert warning is for it
+    #[cfg(feature = "bed-file-identity")]
     let metering_given = v.metering.is_some();
     let metering_append = v.metering.as_ref().is_none_or(|m| m.append);
     #[cfg(feature = "bed-file-identity")]
@@ -1384,12 +1483,10 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
             ));
         }
     };
+    // S4.21 5b-2b: a product build learns its producer at run time (OwnMeterProducer), so the load-time inert warning
+    // is the bed's only, and only for a given `metering` table (S4.20: append defaults on)
     #[cfg(feature = "bed-file-identity")]
-    let assigned = metering.is_some();
-    // a product build has no producer assignment input (SEAM-25 owner ruling B2)
-    #[cfg(not(feature = "bed-file-identity"))]
-    let assigned = false;
-    if metering_given && metering_append && !assigned {
+    if metering_given && metering_append && metering.is_none() {
         // SEAM-25 INV-BIL-30: no producer without an installed assignment, so nothing is counted or appended; a
         // warning, never a refusal (XO ruling, 16 November 2026)
         tracing::warn!(
@@ -1415,6 +1512,7 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
             disabled: false,
         },
         lb_s3_per_source,
+        readiness,
         runtime_dir,
         storage_rpc_rel,
         storage_payload_rel,
@@ -1444,6 +1542,170 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         release: hex32(&eff.release)
             .ok_or(LbConfigError::Effective(ConfigError::Envelope("release")))?,
     })
+}
+
+/// S5.8 slice 4: `[readiness]`, `[net.management]` and `net.listeners.lb_readiness.port`, validated together. The
+/// three are refused alone: a binding or port with no `[readiness]`, or a `[readiness]` with no binding.
+fn readiness_config(
+    v: Option<ReadinessValues>,
+    management: Option<&Frontend>,
+    port: Option<u32>,
+) -> Result<Option<ReadinessConfig>, LbConfigError> {
+    let Some(v) = v else {
+        if management.is_some() {
+            return Err(field(
+                "net.management",
+                "is only for lb.readiness: add [readiness]",
+            ));
+        }
+        if port.is_some() {
+            return Err(field(
+                "net.listeners.lb_readiness.port",
+                "is only for lb.readiness: add [readiness]",
+            ));
+        }
+        return Ok(None);
+    };
+    // SEAM-12 INV-NET-23: lb.readiness binds only on the Management plane (SEAM-12 0x0012); a bed build has no
+    // frontend plane in its trust bundle to verify a probe's certificate under (SEAM-13 INV-ID-48), so it refuses
+    if cfg!(feature = "bed-file-identity") {
+        return Err(field(
+            "readiness",
+            "lb.readiness needs the trust bundle's frontend plane: product builds only",
+        ));
+    }
+    let m = management.ok_or(field(
+        "net.management",
+        "lb.readiness needs the Management plane binding",
+    ))?;
+    let interface = IfName::new(&m.interface)
+        .map_err(|_| field("net.management.interface", "not a valid interface name"))?;
+    let address: IpAddr = m
+        .address
+        .parse()
+        .map_err(|_| field("net.management.address", "not an IP literal"))?;
+    // the override or the registry default, never 0: no kernel-chosen port (SEAM-12 §3.4 step 6)
+    let port = match port {
+        None => LB_READINESS_DEFAULT_PORT,
+        Some(p) => u16::try_from(p)
+            .ok()
+            .filter(|p| *p != 0)
+            .ok_or(field("net.listeners.lb_readiness.port", "must be 1-65535"))?,
+    };
+    // SEAM-12 INV-NET-27: opaque references only, in the token form the HAProxy renderer writes
+    let token = |s: &str, key| {
+        Token::new(s).ok_or(field(
+            key,
+            "must be 1-32 bytes of [a-z0-9_-], starting with a letter",
+        ))
+    };
+    // SEAM-13 INV-ID-48: the probe verifier binds the frontend qualifier to this ingress group, so [readiness] without
+    // one, or with text that is not a canonical IngressGroupId, refuses the start; it never falls back to unbound
+    let ingress_group = v
+        .ingress_group
+        .as_deref()
+        .ok_or(field(
+            "readiness.ingress_group",
+            "is required with [readiness]: the ingress group lb.readiness accepts probes for",
+        ))
+        .and_then(|s| {
+            IngressGroupId::parse_text(s).map_err(|_| {
+                field(
+                    "readiness.ingress_group",
+                    "must be an ingress-group ID in canonical text (ig_ + 26 lowercase Crockford base32)",
+                )
+            })
+        })?;
+    // SEAM-12 INV-NET-18: lb.readiness takes TCP from approved HAProxy frontend addresses only (§3.3 row 0x0012, §3.13
+    // firewall table): absent, empty or any-source refuses the start, never an open listener
+    let allowed_sources = match v.allowed_sources.as_deref() {
+        None | Some([]) => {
+            return Err(field(
+                "readiness.allowed_sources",
+                "is required with [readiness]: the approved HAProxy frontend source addresses",
+            ));
+        }
+        Some(list) => list
+            .iter()
+            .map(|s| source_net(s).map_err(|rule| field("readiness.allowed_sources", rule)))
+            .collect::<Result<Vec<_>, _>>()?,
+    };
+    // SEAM-12 INV-NET-12: the drain is bounded (§3.9 `drain_bound_s`'s ceiling); 0 or over the ceiling refuses the
+    // start, never an unbounded or skipped window
+    let drain_s = v.drain_s.unwrap_or(DEFAULT_READINESS_DRAIN_S);
+    if !(1..=DRAIN_S_MAX).contains(&drain_s) {
+        return Err(field(
+            "readiness.drain_s",
+            "must be 1 to DRAIN_S_MAX seconds (the lb unit's TimeoutStopSec minus the stop budget)",
+        ));
+    }
+    Ok(Some(ReadinessConfig {
+        management: PlaneBinding {
+            plane: NetworkPlane::Management,
+            interface,
+            addresses: vec![address],
+            link_layer: None,
+            expected_mtu: None,
+        },
+        listener: ListenerOverride {
+            listener: LB_READINESS,
+            instance: 0,
+            port: Some(port),
+            address: None,
+            disabled: false,
+        },
+        pool: token(&v.pool, "readiness.pool")?,
+        member: token(&v.member, "readiness.member")?,
+        ingress_group,
+        allowed_sources,
+        drain: std::time::Duration::from_secs(u64::from(drain_s)),
+    }))
+}
+
+/// One `readiness.allowed_sources` entry: an IP literal (a host) or `<ip>/<prefix>` in canonical form, as a typed
+/// network. Refused, with the rule: no DNS names, no prefix outside 1..=32 (IPv4) or 1..=128 (IPv6) and no other
+/// prefix spelling, no host bits below the prefix, no unspecified address and no IPv4-mapped IPv6 entry (peers are
+/// matched in their IPv4 form, so it would never match).
+pub(crate) fn source_net(s: &str) -> Result<IpNet, &'static str> {
+    let (addr, prefix) = s.split_once('/').map_or((s, None), |(a, p)| (a, Some(p)));
+    let addr: IpAddr = addr
+        .parse()
+        .map_err(|_| "each entry must be an IP literal or <ip>/<prefix> (no DNS names)")?;
+    let width: u8 = if addr.is_ipv4() { 32 } else { 128 };
+    let prefix = match prefix {
+        None => width,
+        // decimal digits only, no sign and no leading zero
+        Some(p)
+            if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && !p.starts_with('0') =>
+        {
+            p.parse::<u8>()
+                .ok()
+                .filter(|n| *n <= width)
+                .ok_or("a prefix length must be 1-32 for IPv4 and 1-128 for IPv6")?
+        }
+        Some("0") => {
+            return Err("an any-source prefix (/0) is not an allowlist");
+        }
+        Some(_) => return Err("a prefix length must be 1-32 for IPv4 and 1-128 for IPv6"),
+    };
+    if addr.is_unspecified() {
+        return Err("the unspecified address is not a source");
+    }
+    if let IpAddr::V6(a) = addr
+        && a.to_ipv4_mapped().is_some()
+    {
+        return Err("write an IPv4-mapped IPv6 source in its IPv4 form");
+    }
+    let net = IpNet { addr, prefix };
+    // canonical form: the network address itself, so the entry means what it reads as
+    let host_bits = match addr {
+        IpAddr::V4(a) => u32::MAX.checked_shr(u32::from(prefix)).unwrap_or(0) & a.to_bits() != 0,
+        IpAddr::V6(a) => u128::MAX.checked_shr(u32::from(prefix)).unwrap_or(0) & a.to_bits() != 0,
+    };
+    if host_bits {
+        return Err("an entry has host bits set below its prefix: write the network address");
+    }
+    Ok(net)
 }
 
 /// A refused `placement` table as the field refusal it is (exit 78).

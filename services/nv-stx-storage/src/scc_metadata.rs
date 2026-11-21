@@ -78,7 +78,8 @@ const CP_023: &str = "cp-023";
 
 /// CP-019's dispatch allowlist (the SEAM-17 owners' ruling, 13 November 2026): deny by default, keyed by origin, a
 /// provider by `(provider_code, provider)` and never by its release digest. Adding an entry is a row here in a reviewed
-/// PR. No operation is served to the agent's own (host) dispatches over the SCC yet.
+/// PR. The agent's own (host) dispatches are served two operations, the test-clock frontier's (`test_clock_frontier`)
+/// and the test-clock script's (`test_clock_script`).
 // The owners' ruling: an origin attests who caused the dispatch and grants nothing; this table decides
 pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
     const PROVIDER: &[(u32, &str, &str)] = &[
@@ -100,6 +101,17 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             plugin_binding::OP_BINDING_DISABLE,
         ),
+        // S2.7 task 3 slice 4: the bucket owner's binding config read and change
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            plugin_binding::OP_BINDING_CONFIG_GET,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            plugin_binding::OP_BINDING_CONFIG_UPDATE,
+        ),
         // the bucket owner's read of one binding (ADMIN §5 L167; nv-stx5's SEAM-03 conditions of 19 November 2026)
         (
             HOST_METHOD_METADATA_DISPATCH,
@@ -111,6 +123,17 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             HOST_METHOD_METADATA_DISPATCH,
             CP_023,
             tenant_installation::OP_INSTALLATION_CREATE,
+        ),
+        // S3.6 task 1: the tenant root's installation get and list (read-only, owner-checked by CP-019)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenant_installation::OP_INSTALLATION_GET,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenant_installation::OP_INSTALLATION_LIST,
         ),
         // (S4.7 slice 5) the tenant root's role-binding create and revoke (nv-stx5's SEAM-03 ruling, purpose 26)
         (
@@ -163,6 +186,18 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             limits::OP_TENANT_LIMITS_GET,
         ),
+        // S4.19 T3 user grant: a tenant user's per-namespace grants, read and changed (CP-019 decides the caller in the
+        // writer scope: the tenant's root, or the user reading its own)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            limits::user::OP_USER_LIMITS_GET,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            limits::user::OP_USER_LIMITS_UPDATE,
+        ),
         (
             HOST_METHOD_METADATA_DISPATCH,
             CP_023,
@@ -185,6 +220,79 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             limits::OP_TENANT_USAGE_GET,
         ),
+        // S4.19 task 1: the tenant root's own tenant, get and list (read-only, owner-checked by CP-019 under the tenant
+        // limits read's scope; nv-stx5's yes of 18 November 2026)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenants::OP_TENANTS_GET,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenants::OP_TENANTS_LIST,
+        ),
+        // S4.19 task 1 slice 5: a system caller's tenant get and list (read-only, under the SystemInventoryRead scope,
+        // purpose 44; the system-role decision is the agent's evaluate before it dispatches)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            system_tenants::OP_SYSTEM_TENANTS_GET,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            system_tenants::OP_SYSTEM_TENANTS_LIST,
+        ),
+        // S4.19 task 1 slice 6: a system caller's namespace list of one tenant and namespace get (read-only, under the
+        // SystemInventoryRead scope, purpose 44 reused; the system-role decision is the agent's evaluate before it
+        // dispatches)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            system_namespaces::OP_SYSTEM_TENANT_NAMESPACES_LIST,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            system_namespaces::OP_SYSTEM_NAMESPACES_GET,
+        ),
+        // S4.19 task 1 slice 3: the tenant root's own tenant's users, get and list (read-only, owner-checked by CP-019
+        // under the read-only TenantInventoryRead scope, purpose 42; nv-stx5's yes of 18 November 2026)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenant_users::OP_TENANT_USERS_GET,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenant_users::OP_TENANT_USERS_LIST,
+        ),
+        // S4.19 task 1 slice 4: the tenant root's own tenant's namespaces, list and get (read-only: CP-019's owner check
+        // under the limits reads' LimitsAdmin scope, then the verified catalog; nv-stx5's yes of 18 November 2026)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenant_namespaces::OP_TENANT_NAMESPACES_LIST,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenant_namespaces::OP_NAMESPACES_GET,
+        ),
+        // S4.19 task 1 slice 2: a namespace's buckets, get and list (read-only, owner-checked by CP-019 under the
+        // namespace usage read's scope; nv-stx5's yes of 18 November 2026)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            namespace_buckets::OP_NAMESPACE_BUCKETS_GET,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            namespace_buckets::OP_NAMESPACE_BUCKETS_LIST,
+        ),
         // S5.8 slice 1 part E: one ingress group's read (nv-stx5's SEAM-03 ruling of 15 November 2026, item 3; the
         // kernel mints its grant for CP-023 only)
         (
@@ -192,12 +300,44 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             ingress_groups::OP_INGRESS_GROUP_GET,
         ),
+        // q143 PR 3: one bucket's "requires whole SHA-256" read and change (the SEAM-03 owners' conditions, purpose 36;
+        // owner-only, decided by CP-019's owner check)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            bucket_integrity::OP_BUCKET_INTEGRITY_GET,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            bucket_integrity::OP_BUCKET_INTEGRITY_UPDATE,
+        ),
         // S5.8 slice 2 part E: one ingress group's write (nv-stx5's SEAM-03 rulings (A)-(D); the kernel mints its
         // evaluate read grant and its write grant for CP-023 only)
         (
             HOST_METHOD_METADATA_DISPATCH,
             CP_023,
             ingress_groups::put::OP_INGRESS_GROUP_PUT,
+        ),
+        // (SEAM-06 §3.15.5) the trusted-time policy's read and change (nv-stx5's SEAM-03 ruling of 20 November 2026; the
+        // kernel mints the change's evaluate read grant and its write grant for CP-023 only)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            time_policy::OP_TIME_POLICY_GET,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            time_policy::OP_TIME_POLICY_PUT,
+        ),
+        // S3.6 slice 2 (EN-D2-07; nv-stx's SEAM-03 rulings Q1 (b) and Q3, nv-stx7's SEAM-14 rulings, 20 November 2026):
+        // a tenant user's create with its first S3 key; the kernel mints its evaluate read grant and its create grant for
+        // CP-023 only
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenant_user::OP_TENANT_USER_CREATE,
         ),
         // S6.23 M9-2 (nv-stx3's rulings R17-R21, 16 November 2026): the cluster membership read and a node's declare
         (
@@ -222,7 +362,14 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             membership::OP_MEMBERSHIP_REMOVE,
         ),
     ];
-    const HOST: &[&str] = &[];
+    // test-clock slice (a) (nv-stx3's SCC-op ruling, 19 November 2026): the local agent's production re-entry inspects
+    // and discards a development test clock's TimeFrontier; the only operation served to the agent's own dispatches
+    // test-clock slice (c) (nv-stx3's ruling (ii), 20 November 2026): the agent's development test-clock script set,
+    // read and clear
+    const HOST: &[&str] = &[
+        test_clock_frontier::OP_TEST_CLOCK_FRONTIER,
+        test_clock_script::OP_TEST_CLOCK_SCRIPT,
+    ];
     match origin {
         Origin::Host => HOST.contains(&operation),
         Origin::Provider { code, provider, .. } => PROVIDER
@@ -864,6 +1011,9 @@ pub(crate) struct ProductHandler {
     /// (S2.7 3e) The plugin releases installed on this node ([`crate::releases`]), consulted when no `[dev_gate]`
     /// release is staged: a create names a release by digest, and only one whose tree is here is staged.
     releases: Option<Arc<dyn crate::releases::ReleaseStore>>,
+    /// (S2.8) The runner of a release's declared `config.validate` callback (the binding resolver on a product start),
+    /// or `None`: a binding create under such a release is refused `MGT_VALIDATION_UNAVAILABLE`.
+    callback: Option<Arc<dyn descriptor::SettingsCallback>>,
     /// (S4.18 B4) Storage's own local development switch for a `DevelopmentLoopback` backup destination
     /// ([`backup_policy::backup_development`]); never a request field.
     backup_development: bool,
@@ -877,9 +1027,15 @@ pub(crate) struct ProductHandler {
     /// (`product_start::Checked::digest`), the only source of `internal.auz.realm_confirm`'s realm ID; `None`: no
     /// statement, and every realm confirm is refused.
     statement_digest: Option<[u8; 32]>,
+    /// (S4.14) The `KmsAdminAssertion` minter of `internal.auz.evaluate` (storage's `svc` leaf and data-KMS client);
+    /// `None`: no assertion is minted, and an evaluate asking for one answers `UNAVAILABLE`.
+    kms_minter: Option<Arc<crate::scc_session::kms_assertion::ProductMinter>>,
     /// (S4.2-D) The system root the SystemRoot `0x2D` record names for `statement_digest`, once read (positive answers
     /// only; `SessionResolveDeps::system_root`).
     system_root: crate::first_tenant::SystemRootCache,
+    /// (S3.6 slice 2) The `s3-credential-seal` ring's sealer, set by the product start only while the ring holds an
+    /// `Active` member; `None` refuses every tenant user create `AUZ_DEPENDENCY_UNAVAILABLE` before anything is minted.
+    sealer: Option<Arc<dyn nv_stx_auth::s3cred::SecretSealer>>,
 }
 
 /// The live view one grant is minted under: this instance's admission as verified for this request (`None`: refused),
@@ -1334,14 +1490,38 @@ impl ProductHandler {
             staged_release: None,
             staged_descriptor: None,
             releases: None,
+            callback: None,
             backup_development: false,
             #[cfg(feature = "dev-gate")]
             repository: None,
             #[cfg(feature = "dev-gate")]
             authz: None,
             statement_digest: None,
+            kms_minter: None,
             system_root: crate::first_tenant::SystemRootCache::default(),
+            sealer: None,
         }
+    }
+
+    /// (S4.14) This handler minting `KmsAdminAssertion`s with `minter`.
+    #[must_use]
+    pub(crate) fn with_kms_minter(
+        mut self,
+        minter: Option<Arc<crate::scc_session::kms_assertion::ProductMinter>>,
+    ) -> Self {
+        self.kms_minter = minter;
+        self
+    }
+
+    /// (S3.6 slice 2) This handler sealing new S3 secrets with `sealer` (`None`: no `Active` member is held, and every
+    /// tenant user create is refused before anything is minted).
+    #[must_use]
+    pub(crate) fn with_sealer(
+        mut self,
+        sealer: Option<Arc<dyn nv_stx_auth::s3cred::SecretSealer>>,
+    ) -> Self {
+        self.sealer = sealer;
+        self
     }
 
     /// (S4.18 B3a) This handler serving `repository.get` through `reader`, deciding with `authz`.
@@ -1386,6 +1566,15 @@ impl ProductHandler {
         self.staged_descriptor
             .as_deref()
             .map_or([0; 32], descriptor::StagedDescriptor::schema_digest)
+    }
+
+    /// (S2.8) This handler with `callback` as the runner of declared `config.validate` callbacks.
+    pub(crate) fn with_callback(
+        mut self,
+        callback: Option<Arc<dyn descriptor::SettingsCallback>>,
+    ) -> Self {
+        self.callback = callback;
+        self
     }
 
     /// (S2.7 3e) This handler with `releases` as the node's installed plugin releases.
@@ -1636,6 +1825,15 @@ impl crate::scc_session::SessionResolveDeps for ProductHandler {
     fn live(&self) -> Result<Self::Live, ErrorCode> {
         Ok(session_live(&self.own, self.local))
     }
+    fn kms_minter(&self) -> Option<&dyn crate::scc_session::kms_assertion::KmsMinter> {
+        self.kms_minter
+            .as_deref()
+            .map(|m| m as &dyn crate::scc_session::kms_assertion::KmsMinter)
+    }
+    fn development(&self) -> bool {
+        // pilot shortcut 7b.3 (1): storage's own node state, never a request field
+        crate::node_mode::at_start().mode == nv_stx_config::devmode::NodeMode::Development
+    }
     fn system_root(&self) -> Option<nv_stx_types::id::PrincipalId> {
         // SEAM-14 INV-AUZ-17: (S4.2-D) only the SystemRoot 0x2D record written for this node's verified statement names
         // the root; no statement, no record, another statement's or a failed read is None (fail closed), and only a
@@ -1735,8 +1933,12 @@ impl MetadataHandler for ProductHandler {
             plugin_binding::OP_BINDING_DISABLE => {
                 self.change_binding(&id, request, plugin_binding::Change::Disable)
             }
+            plugin_binding::OP_BINDING_CONFIG_GET => self.config_get(&id, request),
+            plugin_binding::OP_BINDING_CONFIG_UPDATE => self.config_update(&id, request),
             plugin_binding::OP_BINDING_GET => self.read_binding(&id, request),
             tenant_installation::OP_INSTALLATION_CREATE => self.create_installation(&id, request),
+            tenant_installation::OP_INSTALLATION_GET
+            | tenant_installation::OP_INSTALLATION_LIST => self.read_installations(&id, request),
             role_binding::OP_ROLE_BINDING_CREATE => self.role_binding(&id, request, true),
             role_binding::OP_ROLE_BINDING_REVOKE => self.role_binding(&id, request, false),
             backup_policy::OP_BACKUP_POLICY_CREATE => self.create_backup_policy(&id, request),
@@ -1749,12 +1951,44 @@ impl MetadataHandler for ProductHandler {
             limits::OP_NAMESPACE_LIMITS_UPDATE => self.limits_update(&id, request),
             // (S4.2-B) admitted for CP-023 only (`allowed`); the super administrator is CP-019's in-transaction decision
             limits::OP_TENANT_LIMITS_UPDATE => self.tenant_limits_update(&id, request),
+            // S4.19 T3 user grant: admitted for CP-023 only (`allowed`); CP-019 decides the caller
+            limits::user::OP_USER_LIMITS_GET => self.user_limits_get(&id, request),
+            limits::user::OP_USER_LIMITS_UPDATE => self.user_limits_update(&id, request),
             // (S4.2-C) admitted for CP-023 only (`allowed`); the grant is CP-019's in-transaction decision
             system_role_binding::OP_SYSTEM_ROLE_BINDING_CREATE => {
                 self.system_role_binding_create(&id, request)
             }
             limits::OP_NAMESPACE_USAGE_GET => self.usage_get(&id, request),
             limits::OP_TENANT_USAGE_GET => self.tenant_usage_get(&id, request),
+            tenants::OP_TENANTS_GET | tenants::OP_TENANTS_LIST => self.tenant_read(&id, request),
+            // S4.19 task 1 slice 5: admitted for CP-023 only (`allowed`); the system-role decision is the agent's
+            system_tenants::OP_SYSTEM_TENANTS_GET | system_tenants::OP_SYSTEM_TENANTS_LIST => {
+                system_tenants::answer(self, &id, request, nv_stx_kernel_clock::read())
+            }
+            // S4.19 task 1 slice 6: admitted for CP-023 only (`allowed`); the system-role decision is the agent's
+            system_namespaces::OP_SYSTEM_TENANT_NAMESPACES_LIST
+            | system_namespaces::OP_SYSTEM_NAMESPACES_GET => system_namespaces::answer(
+                self,
+                &self.stand_ins,
+                &id,
+                request,
+                nv_stx_kernel_clock::read(),
+            ),
+            tenant_users::OP_TENANT_USERS_GET | tenant_users::OP_TENANT_USERS_LIST => {
+                self.tenant_user_read(&id, request)
+            }
+            tenant_namespaces::OP_TENANT_NAMESPACES_LIST | tenant_namespaces::OP_NAMESPACES_GET => {
+                self.namespace_read(&id, request)
+            }
+            namespace_buckets::OP_NAMESPACE_BUCKETS_GET
+            | namespace_buckets::OP_NAMESPACE_BUCKETS_LIST => {
+                self.namespace_bucket_read(&id, request)
+            }
+            // q143 PR 3: admitted for CP-023 only (`allowed`, then the kernel's mint)
+            bucket_integrity::OP_BUCKET_INTEGRITY_GET => self.bucket_integrity_get(&id, request),
+            bucket_integrity::OP_BUCKET_INTEGRITY_UPDATE => {
+                self.bucket_integrity_update(&id, request)
+            }
             // S5.8 slice 1 part E: admitted for CP-023 only (`allowed`, then the kernel's mint)
             ingress_groups::OP_INGRESS_GROUP_GET => {
                 ingress_groups::answer(self, origin, &id, request, nv_stx_kernel_clock::read())
@@ -1767,6 +2001,29 @@ impl MetadataHandler for ProductHandler {
                 request,
                 nv_stx_kernel_clock::read(),
                 self.boot_epoch,
+            ),
+            // (SEAM-06 §3.15.5) admitted for CP-023 only (`allowed`, rechecked by the handler; the change's two kernel mints)
+            time_policy::OP_TIME_POLICY_GET => {
+                time_policy::answer_get(self, self, origin, &id, request)
+            }
+            time_policy::OP_TIME_POLICY_PUT => time_policy::answer_put(
+                self,
+                self,
+                origin,
+                &id,
+                request,
+                nv_stx_kernel_clock::read(),
+                self.boot_epoch,
+            ),
+            // S3.6 slice 2: admitted for CP-023 only (`allowed`, then the kernel's two mints)
+            tenant_user::OP_TENANT_USER_CREATE => tenant_user::answer(
+                self,
+                origin,
+                &id,
+                request,
+                nv_stx_kernel_clock::read(),
+                self.boot_epoch,
+                self.sealer.as_deref(),
             ),
             membership::OP_MEMBERSHIP_GET => self.membership_get(&id, request),
             membership::OP_MEMBERSHIP_DECLARE => {
@@ -1801,6 +2058,14 @@ impl MetadataHandler for ProductHandler {
             // (S4.21) admitted only under the Authorization role for the host origin (`scc_session::allowed`)
             crate::scc_session::OP_EVALUATE => {
                 crate::scc_session::evaluate::answer(self, origin, &id, request)
+            }
+            // test-clock slice (a): admitted for the host origin only (`allowed`); the handler rechecks the caller
+            test_clock_frontier::OP_TEST_CLOCK_FRONTIER => {
+                test_clock_frontier::answer(self, origin, &id, request)
+            }
+            // test-clock slice (c): admitted for the host origin only (`allowed`); the handler rechecks the caller
+            test_clock_script::OP_TEST_CLOCK_SCRIPT => {
+                test_clock_script::answer(self, origin, &id, request)
             }
             // the allowlists name nothing else; a new entry needs its own arm here
             _ => {
@@ -1857,6 +2122,7 @@ pub(crate) fn start(
             .with_staged_release(staged.release)
             .with_staged_descriptor(staged.descriptor)
             .with_releases(staged.releases)
+            .with_callback(staged.callback)
             .with_backup_development(backup_development)
             .with_statement_digest(statement_digest),
         ),
@@ -1900,6 +2166,8 @@ pub(crate) struct Staged {
     pub(crate) descriptor: Option<Arc<descriptor::StagedDescriptor>>,
     /// (S2.7 3e) The node's installed plugin releases, used when `release` is `None`.
     pub(crate) releases: Option<Arc<dyn crate::releases::ReleaseStore>>,
+    /// (S2.8) The runner of declared `config.validate` callbacks; `None` refuses every settings write under one.
+    pub(crate) callback: Option<Arc<dyn descriptor::SettingsCallback>>,
 }
 
 /// [`start`]'s body over an already built handler, the capability answer decided at start and the discovery behind
@@ -1954,12 +2222,35 @@ mod tenant_installation;
 mod role_binding;
 // WP-D3-19 task 2: the tenant and namespace limits operations
 mod limits;
+// S4.19 task 1: the tenant root's own tenant, get and list
+mod tenants;
+// S4.19 task 1 slice 3: the tenant root's own tenant's users, get and list
+mod tenant_users;
+// S4.19 task 1 slice 5: a system caller's tenant get and list
+mod system_tenants;
+// S4.19 task 1 slice 6: a system caller's namespace list of one tenant and namespace get
+mod system_namespaces;
+// S4.19 task 1 slice 4: the tenant root's own tenant's namespaces, list and get
+mod tenant_namespaces;
+// S4.19 task 1 slice 2: a namespace's buckets, get and list
+mod namespace_buckets;
 // S4.2-C: the System super-admin grant
 pub(crate) mod system_role_binding;
 // S5.8 slice 1 part E: the ingress-group read
 mod ingress_groups;
+// q143 PR 3: one bucket's integrity setting, read and changed
+mod bucket_integrity;
+// S3.6 slice 2: a tenant user's create with its first S3 key (its end-to-end tests run over the System evaluate's store,
+// `scc_session::evaluate_system_tests::tenant_user`)
+pub(crate) mod tenant_user;
 // S6.23 M9-2: the cluster membership read and declare
 mod membership;
+// test-clock slice (a): the production re-entry's test-clock frontier inspect and discard
+mod test_clock_frontier;
+// (SEAM-06 §3.15.5) the trusted-time policy's read and change
+pub(crate) mod time_policy;
+// test-clock slice (c): the development test clock's script set, read and clear (the sampler's tests drive it too)
+pub(crate) mod test_clock_script;
 
 #[cfg(test)]
 mod tests;

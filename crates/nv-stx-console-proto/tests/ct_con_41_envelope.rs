@@ -1493,8 +1493,10 @@ mod dumps {
     use nv_stx_console_proto::action_groups::ActionGroup;
     use nv_stx_console_proto::cbor::BodyError;
     use nv_stx_console_proto::envelope::{
-        DEV_DUMPS_CAPTURE_OP, DEV_DUMPS_LIST_OP, DevDump, DevDumpCapture, DevDumpCaptured,
-        DevDumps, MAX_DEV_DUMPS, console_op_group,
+        CaptureKind, DEV_DUMPS_CAPTURE_OP, DEV_DUMPS_FETCH_OP, DEV_DUMPS_LIST_OP,
+        DEV_PROFILES_START_OP, DevDump, DevDumpCapture, DevDumpCaptured, DevDumpChunk,
+        DevDumpFetch, DevDumps, DevProfileStart, DevProfileStarted, MAX_DEV_DUMP_CHUNK,
+        MAX_DEV_DUMPS, MAX_DEV_PROFILE_HZ, MAX_DEV_PROFILE_SECONDS, console_op_group,
     };
     use nv_stx_dcbor::DValue;
     use nv_stx_types::id::{CaptureId, InstallationId};
@@ -1535,6 +1537,7 @@ mod dumps {
             truncated_bytes: 0,
             unreadable_segments: 2,
             development_epoch: NonZeroU64::new(5).unwrap(),
+            kind: CaptureKind::Core,
         }
     }
 
@@ -1548,6 +1551,7 @@ mod dumps {
             (5, u(0)),
             (6, u(2)),
             (7, u(5)),
+            (8, t("core")),
         ]
     }
 
@@ -1569,6 +1573,192 @@ mod dumps {
         let mut m = vec![(1, DValue::Array(entries)), (2, u(omitted))];
         m.extend(extra);
         enc(m)
+    }
+
+    /// ALLOW and DENY of `dev.profiles.start` (S2.11 slice 3): group `dev`; the request and its answer encode to the
+    /// reference map and round trip, the bounds themselves accepted; seconds 0 or above 5, hz 0 or above 999, a
+    /// missing key and a 31-byte digest are refused (`Rule`, on decode and on encode); an unknown critical key is
+    /// refused.
+    #[test]
+    fn profile_start_bodies_encode_to_the_reference_and_refuse_bad_bounds() {
+        assert_eq!(DEV_PROFILES_START_OP, "dev.profiles.start");
+        assert_eq!(
+            console_op_group(DEV_PROFILES_START_OP),
+            Some(ActionGroup::Dev)
+        );
+        assert_eq!((MAX_DEV_PROFILE_SECONDS, MAX_DEV_PROFILE_HZ), (5, 999));
+        let req = DevProfileStart {
+            installation_id: InstallationId::from_bytes([0x1a; 16]).unwrap(),
+            seconds: 5,
+            hz: 999,
+            critical_keys: Vec::new(),
+        };
+        let want = enc(vec![(1, b(&[0x1a; 16])), (2, u(5)), (3, u(999))]);
+        assert_eq!(req.encode().unwrap(), want);
+        assert_eq!(DevProfileStart::decode(&want).unwrap(), req);
+        let low = DevProfileStart {
+            seconds: 1,
+            hz: 1,
+            ..req.clone()
+        };
+        assert_eq!(
+            DevProfileStart::decode(&low.encode().unwrap()).unwrap(),
+            low
+        );
+        let ans = DevProfileStarted {
+            capture_id: CaptureId::from_bytes(cp(3)).unwrap(),
+            size: 4096,
+            sha256: [0x5a; 32],
+            seconds: 2,
+            hz: 99,
+            critical_keys: Vec::new(),
+        };
+        let want = enc(vec![
+            (1, b(&cp(3))),
+            (2, u(4096)),
+            (3, b(&[0x5a; 32])),
+            (4, u(2)),
+            (5, u(99)),
+        ]);
+        assert_eq!(ans.encode().unwrap(), want);
+        assert_eq!(DevProfileStarted::decode(&want).unwrap(), ans);
+        for (s, h) in [(0, 99), (6, 99), (2, 0), (2, 1000)] {
+            let bad = enc(vec![(1, b(&[0x1a; 16])), (2, u(s)), (3, u(h))]);
+            assert_eq!(
+                DevProfileStart::decode(&bad).unwrap_err().class(),
+                "Rule",
+                "{s} {h}"
+            );
+            let r = DevProfileStart {
+                seconds: s,
+                hz: h,
+                ..req.clone()
+            };
+            assert_eq!(r.encode().unwrap_err().class(), "Rule", "{s} {h}");
+            let a = DevProfileStarted {
+                seconds: s,
+                hz: h,
+                ..ans.clone()
+            };
+            assert_eq!(a.encode().unwrap_err().class(), "Rule", "{s} {h}");
+            let bad = enc(vec![
+                (1, b(&cp(3))),
+                (2, u(4096)),
+                (3, b(&[0x5a; 32])),
+                (4, u(s)),
+                (5, u(h)),
+            ]);
+            assert_eq!(
+                DevProfileStarted::decode(&bad).unwrap_err().class(),
+                "Rule",
+                "{s} {h}"
+            );
+        }
+        for missing in [
+            enc(vec![(2, u(5)), (3, u(9))]),
+            enc(vec![(1, b(&[0x1a; 16])), (3, u(9))]),
+            enc(vec![(1, b(&[0x1a; 16])), (2, u(5))]),
+            enc(vec![(1, b(&[0x1a; 15])), (2, u(5)), (3, u(9))]),
+        ] {
+            assert_eq!(
+                DevProfileStart::decode(&missing).unwrap_err().class(),
+                "Rule"
+            );
+        }
+        let short = enc(vec![
+            (1, b(&cp(3))),
+            (2, u(4096)),
+            (3, b(&[0x5a; 31])),
+            (4, u(2)),
+            (5, u(99)),
+        ]);
+        assert_eq!(
+            DevProfileStarted::decode(&short).unwrap_err().class(),
+            "Rule"
+        );
+        let crit = enc(vec![
+            (0, DValue::Array(vec![u(9)])),
+            (1, b(&[0x1a; 16])),
+            (2, u(5)),
+            (3, u(9)),
+        ]);
+        assert_eq!(
+            DevProfileStart::decode(&crit).unwrap_err(),
+            BodyError::UnknownCriticalKey(9)
+        );
+    }
+
+    /// ALLOW and DENY of `dev.dumps.fetch` (S2.11 slice 2b): group `dev`; the request and the chunk encode to the
+    /// reference map and round trip; a length of 0 or above 61440, data above 61440 bytes and a digest anywhere but at
+    /// offset 0 (or none there) are refused.
+    #[test]
+    fn dump_fetch_bodies_encode_to_the_reference_and_refuse_bad_bounds() {
+        assert_eq!(DEV_DUMPS_FETCH_OP, "dev.dumps.fetch");
+        assert_eq!(console_op_group(DEV_DUMPS_FETCH_OP), Some(ActionGroup::Dev));
+        assert_eq!(MAX_DEV_DUMP_CHUNK, 61_440);
+        let req = DevDumpFetch {
+            capture_id: CaptureId::from_bytes(cp(1)).unwrap(),
+            offset: u64::MAX,
+            length: MAX_DEV_DUMP_CHUNK,
+            critical_keys: Vec::new(),
+        };
+        let want = enc(vec![(1, b(&cp(1))), (2, u(u64::MAX)), (3, u(61_440))]);
+        assert_eq!(req.encode().unwrap(), want);
+        assert_eq!(DevDumpFetch::decode(&want).unwrap(), req);
+        for bad in [0, 61_441] {
+            let r = DevDumpFetch {
+                length: bad,
+                ..req.clone()
+            };
+            assert!(matches!(r.encode(), Err(BodyError::Rule(_))), "{bad}");
+            let w = enc(vec![(1, b(&cp(1))), (2, u(0)), (3, u(bad))]);
+            assert!(
+                matches!(DevDumpFetch::decode(&w), Err(BodyError::Rule(_))),
+                "{bad}"
+            );
+        }
+        let first = DevDumpChunk {
+            offset: 0,
+            data: vec![7; 61_440],
+            total: 1 << 29,
+            sha256: Some([0xe3; 32]),
+            critical_keys: Vec::new(),
+        };
+        let want = enc(vec![
+            (1, u(0)),
+            (2, b(&[7; 61_440])),
+            (3, u(1 << 29)),
+            (4, b(&[0xe3; 32])),
+        ]);
+        assert_eq!(first.encode().unwrap(), want);
+        assert_eq!(DevDumpChunk::decode(&want).unwrap(), first);
+        let later = DevDumpChunk {
+            offset: 61_440,
+            data: Vec::new(),
+            sha256: None,
+            ..first.clone()
+        };
+        let want = enc(vec![(1, u(61_440)), (2, b(&[])), (3, u(1 << 29))]);
+        assert_eq!(later.encode().unwrap(), want);
+        assert_eq!(DevDumpChunk::decode(&want).unwrap(), later);
+        for bad in [
+            DevDumpChunk {
+                data: vec![0; 61_441],
+                ..first.clone()
+            },
+            DevDumpChunk {
+                sha256: None,
+                ..first.clone()
+            },
+            DevDumpChunk {
+                sha256: Some([1; 32]),
+                ..later.clone()
+            },
+        ] {
+            assert!(matches!(bad.encode(), Err(BodyError::Rule(_))));
+        }
+        let w = enc(vec![(1, u(5)), (2, b(&[])), (3, u(9)), (4, b(&[1; 32]))]);
+        assert!(matches!(DevDumpChunk::decode(&w), Err(BodyError::Rule(_))));
     }
 
     /// ALLOW: both ops carry group `dev`; the capture request and its answer encode to the reference map byte for byte
@@ -1694,6 +1884,7 @@ mod dumps {
                     truncated_bytes: 9,
                     unreadable_segments: 0,
                     development_epoch: NonZeroU64::new(u64::MAX).unwrap(),
+                    kind: CaptureKind::Profile,
                     ..dump(2)
                 },
             ],
@@ -1711,6 +1902,7 @@ mod dumps {
                     (5, u(9)),
                     (6, u(0)),
                     (7, u(u64::MAX)),
+                    (8, t("profile")),
                 ]),
             ],
             3,
@@ -1722,9 +1914,18 @@ mod dumps {
         assert_eq!(empty.encode().unwrap(), list(vec![], 0, vec![]));
         assert_eq!(DevDumps::decode(&list(vec![], 0, vec![])).unwrap(), empty);
         let mut wide = dump_value(1);
-        wide.push((8, u(1)));
+        wide.push((9, u(1)));
         let ignored = list(vec![map(wide)], 0, vec![(9, u(1))]);
         assert_eq!(DevDumps::decode(&ignored).unwrap().dumps, vec![dump(1)]);
+        // S2.11 slice 3: an entry without key 8 (an older card) is a core dump
+        let mut old = dump_value(1);
+        old.pop();
+        assert_eq!(
+            DevDumps::decode(&list(vec![map(old)], 0, vec![]))
+                .unwrap()
+                .dumps,
+            vec![dump(1)]
+        );
         // the bound itself is accepted
         let full: Vec<DValue> = (1..=MAX_DEV_DUMPS)
             .map(|i| map(dump_value(u8::try_from(i).unwrap())))
@@ -1837,6 +2038,11 @@ mod dumps {
                 "Rule",
                 "{what}"
             );
+        }
+        // S2.11 slice 3: a kind that is not "core" or "profile", or not text
+        for k in [t("heap"), t("Core"), u(1)] {
+            let raw = list(vec![dump_with(1, 8, Some(k.clone()))], 0, vec![]);
+            assert_eq!(DevDumps::decode(&raw).unwrap_err().class(), "Rule", "{k:?}");
         }
         let bad_instance = DevDump {
             instance: "CP-023".to_owned(),
@@ -2320,6 +2526,153 @@ mod bundles {
         crit.insert(0, (0, DValue::Array(vec![u(9)])));
         assert_eq!(
             DevBundleContribution::decode(&enc(crit)).unwrap_err(),
+            BodyError::UnknownCriticalKey(9)
+        );
+    }
+}
+
+// ---- SEAM-06 test-clock slice (c): dev.test_clock.set and dev.test_clock.get
+
+mod test_clock {
+    use nv_stx_console_proto::action_groups::ActionGroup;
+    use nv_stx_console_proto::cbor::BodyError;
+    use nv_stx_console_proto::envelope::{
+        DEV_TEST_CLOCK_GET_OP, DEV_TEST_CLOCK_SET_OP, DevTestClock, DevTestClockStep,
+        console_op_group,
+    };
+    use nv_stx_dcbor::DValue;
+
+    fn u(n: u64) -> DValue {
+        DValue::Uint(n)
+    }
+
+    fn map(e: Vec<(u64, DValue)>) -> DValue {
+        DValue::Map(e.into_iter().map(|(k, v)| (u(k), v)).collect())
+    }
+
+    fn enc(e: Vec<(u64, DValue)>) -> Vec<u8> {
+        nv_stx_dcbor::encode(&map(e)).unwrap()
+    }
+
+    /// ALLOW: both ops carry group `dev`; a body with a negative offset, a rollback and a forward jump encodes to the
+    /// reference map byte for byte (written from the section comment's key table: a negative int is major type 1,
+    /// `-1 - m`), round trips, and so do the i64 and u32 extremes.
+    #[test]
+    fn test_clock_bodies_encode_to_the_reference_and_round_trip() {
+        assert_eq!(DEV_TEST_CLOCK_SET_OP, "dev.test_clock.set");
+        assert_eq!(DEV_TEST_CLOCK_GET_OP, "dev.test_clock.get");
+        for op in [DEV_TEST_CLOCK_SET_OP, DEV_TEST_CLOCK_GET_OP] {
+            assert_eq!(console_op_group(op), Some(ActionGroup::Dev), "{op}");
+        }
+        let body = DevTestClock {
+            offset_ms: -5,
+            uncertainty_ms: 250,
+            steps: vec![
+                DevTestClockStep {
+                    at_ms: 1_000,
+                    jump_ms: -2_000,
+                },
+                DevTestClockStep {
+                    at_ms: 3_000,
+                    jump_ms: 120_000,
+                },
+            ],
+            critical_keys: Vec::new(),
+        };
+        let want = enc(vec![
+            (1, DValue::Nint(4)),
+            (2, u(250)),
+            (
+                3,
+                DValue::Array(vec![
+                    map(vec![(1, u(1_000)), (2, DValue::Nint(1_999))]),
+                    map(vec![(1, u(3_000)), (2, u(120_000))]),
+                ]),
+            ),
+        ]);
+        assert_eq!(body.encode().unwrap(), want);
+        assert_eq!(DevTestClock::decode(&want).unwrap(), body);
+        for (offset, unc, at, jump) in [
+            (i64::MIN, u32::MAX, u64::MAX, i64::MAX),
+            (i64::MAX, 0, 0, i64::MIN),
+            (0, 1, 1, -1),
+        ] {
+            let x = DevTestClock {
+                offset_ms: offset,
+                uncertainty_ms: unc,
+                steps: vec![DevTestClockStep {
+                    at_ms: at,
+                    jump_ms: jump,
+                }],
+                critical_keys: Vec::new(),
+            };
+            assert_eq!(DevTestClock::decode(&x.encode().unwrap()).unwrap(), x);
+        }
+        let empty = DevTestClock {
+            offset_ms: 0,
+            uncertainty_ms: 0,
+            steps: Vec::new(),
+            critical_keys: Vec::new(),
+        };
+        assert_eq!(
+            DevTestClock::decode(&empty.encode().unwrap()).unwrap(),
+            empty
+        );
+    }
+
+    /// DENY: a missing key, an integer outside i64 or u32, a wrong type, a step that is not a map or has key 0, and an
+    /// unknown critical key are refused at decode.
+    #[test]
+    fn test_clock_bodies_refuse_the_wrong_shapes() {
+        let steps = || DValue::Array(vec![map(vec![(1, u(1)), (2, u(1))])]);
+        let bad = [
+            enc(vec![(2, u(1)), (3, steps())]),
+            enc(vec![(1, u(0)), (3, steps())]),
+            enc(vec![(1, u(0)), (2, u(1))]),
+            enc(vec![(1, u(u64::MAX)), (2, u(1)), (3, steps())]),
+            enc(vec![(1, DValue::Nint(u64::MAX)), (2, u(1)), (3, steps())]),
+            enc(vec![
+                (1, u(0)),
+                (2, u(u64::from(u32::MAX) + 1)),
+                (3, steps()),
+            ]),
+            enc(vec![(1, u(0)), (2, DValue::Nint(0)), (3, steps())]),
+            enc(vec![(1, DValue::Text("0".into())), (2, u(1)), (3, steps())]),
+            enc(vec![(1, u(0)), (2, u(1)), (3, map(vec![]))]),
+            enc(vec![(1, u(0)), (2, u(1)), (3, DValue::Array(vec![u(1)]))]),
+            enc(vec![
+                (1, u(0)),
+                (2, u(1)),
+                (3, DValue::Array(vec![map(vec![(1, u(1))])])),
+            ]),
+            enc(vec![
+                (1, u(0)),
+                (2, u(1)),
+                (
+                    3,
+                    DValue::Array(vec![map(vec![(1, DValue::Nint(0)), (2, u(1))])]),
+                ),
+            ]),
+            enc(vec![
+                (1, u(0)),
+                (2, u(1)),
+                (
+                    3,
+                    DValue::Array(vec![map(vec![(0, u(1)), (1, u(1)), (2, u(1))])]),
+                ),
+            ]),
+        ];
+        for (i, b) in bad.iter().enumerate() {
+            assert!(DevTestClock::decode(b).is_err(), "case {i}");
+        }
+        let crit = enc(vec![
+            (0, DValue::Array(vec![u(9)])),
+            (1, u(0)),
+            (2, u(1)),
+            (3, steps()),
+        ]);
+        assert_eq!(
+            DevTestClock::decode(&crit).unwrap_err(),
             BodyError::UnknownCriticalKey(9)
         );
     }

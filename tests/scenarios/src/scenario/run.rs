@@ -71,6 +71,21 @@
 //! status and guard (or body) held: a `Retry-After` header present when it says `false`, or absent when `true`, is
 //! `ProductFailure`. Wait steps (`op = "wait"`) sleep `ms` and record no assertion.
 //!
+//! Multipart steps (`mpu-*`, S5.12 slice 2) are sent and judged as S3 steps, signed like a put (`UNSIGNED-PAYLOAD`).
+//! Their `upload_id` and `parts` are filled from the placeholders first, each 1-1,024 printable ASCII bytes once
+//! filled, else nothing is sent (`HarnessFailure`, [`StepResult::NotSent`]); the upload ID is percent-encoded in the
+//! query. `mpu-create` and `mpu-complete`'s bodies: none (`Content-Length: 0`) and a `<CompleteMultipartUpload>` of
+//! the parts in order, numbered 1..=n, each ETag XML-escaped. `mpu-part` sends `size` seeded bytes
+//! ([`super::part_index_for`]). A step answered as expected takes its `save`s: `mpu-create` from the answer's
+//! `<InitiateMultipartUploadResult>`, `mpu-part` its `ETag` header, else `ProductFailure`. For cleanup a 2xx
+//! `mpu-complete` makes its key live as a 2xx `put` does, a 4xx leaves it as it was and an ambiguous outcome makes it
+//! "left, unverified"; an upload a scenario does not complete is its own `mpu-abort` step's to remove, never cleanup's.
+//!
+//! A step's `unsigned_headers` are sent with their values but kept out of the headers given to the signer, so they
+//! are absent from `SignedHeaders` (the SEAM-07 INV-S3-25 refusal test); the signed-head builder refuses, before
+//! signing, any unsigned header whose name is not `x-nv-stx-*`, whatever the parser let through. `steps.json.raw`
+//! lists their names as `unsigned_headers`, never a value.
+//!
 //! A put's `meta` (S3.3): each entry's placeholders are filled and the limits checked again, then it is sent as
 //! `x-amz-meta-<key>` in SigV4's `SignedHeaders`, like the lock headers; a placeholder with no value, or a filled value
 //! over a limit, sends nothing and is `HarnessFailure` ([`StepResult::NotSent`]). The body is unchanged. Its
@@ -143,9 +158,9 @@
 use super::ctl::CtlReport;
 use super::fault::FaultReport;
 use super::{
-    BodyExpect, Class, Inflight, InflightOp, LockAction, NegativeFalsification, NegativePairing,
-    Op, Probe, Scenario, Step, fill, fill_json, meta_header, meta_limit_refusal, object_index_for,
-    tier_b_path_refusal, valid_header_text,
+    BodyExpect, Class, Inflight, InflightOp, LockAction, MAX_MPU_TEXT_BYTES, NegativeFalsification,
+    NegativePairing, Op, Probe, Scenario, Step, UNSIGNED_PREFIX, fill, fill_json, meta_header,
+    meta_limit_refusal, object_index_for, part_index_for, tier_b_path_refusal, valid_header_text,
 };
 use crate::mgmt::HttpsClient;
 use crate::s3load::{data as gen_data, driver::amz_date, http1};
@@ -153,7 +168,7 @@ use crate::sigv4::{Credentials, Payload, Request, SigningParams, UriMode, sign};
 use nv_stx_testkit::evidence::{
     AssertionRecord, BlobRef, Falsification, FaultRecord, FixtureRef, HealthProbe, Level, NodeRef,
     OBSERVED_ACCEPTED, Outcome, Pairing, Polarity, ProbeRecord, ProbeResult, Purpose, RUN_RECORD,
-    RunRecord, Timestamps,
+    RunRecord, TargetProfile, Timestamps,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -278,6 +293,10 @@ pub fn check_mgmt<'a>(
 #[derive(Debug, Clone)]
 pub struct Options {
     pub level: Level,
+    /// The record's `target`: `None` for the card and unit levels (as before); at `generic-host`, the host facts the
+    /// operator states (`--host-class`, `--instance-type`, `--virtualization`, `--write-cache`; SEAM-01 §3.22), which
+    /// the S3 driver cannot observe itself.
+    pub target: Option<TargetProfile>,
     /// The git commit of the source under test (40 lower-case hex).
     pub source_revision: String,
     /// Registered `dev_limitations` that hold for this run.
@@ -408,6 +427,9 @@ pub struct StepReport {
     /// A `put` step's `meta` key names, sent as `x-amz-meta-<key>` (never their values).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub meta: Vec<String>,
+    /// The step's `unsigned_headers`: header names sent outside `SignedHeaders` (never their values).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unsigned_headers: Vec<String>,
     /// `expect.retry_after`, and whether the answer carried `Retry-After` (S3 steps that got an answer).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_retry_after: Option<bool>,
@@ -671,9 +693,13 @@ struct HeadSpec<'a> {
     len: Option<u64>,
     /// More headers (the `x-nv-stx-lock-*` and `x-amz-meta-*` ones), each signed like the rest.
     extra: &'a [(String, String)],
+    /// `x-nv-stx-*` headers sent but left out of `SignedHeaders` (a step's `unsigned_headers`); any other name is
+    /// refused before signing.
+    unsigned: &'a [(String, String)],
 }
 
-/// The signed request head: the request line and its headers (`UNSIGNED-PAYLOAD`, every header signed).
+/// The signed request head: the request line and its headers (`UNSIGNED-PAYLOAD`, every header signed but the
+/// `unsigned` `x-nv-stx-*` ones).
 fn request_head(
     ep: &Endpoint,
     spec: &HeadSpec<'_>,
@@ -697,7 +723,18 @@ fn signed_head(
         query,
         len,
         extra,
+        unsigned,
     } = *spec;
+    // the format allows only x-nv-stx-* names in `unsigned_headers` (`unsigned_errors`); checked again here, so no
+    // signing input (host, x-amz-*, authorization) can ever be sent unsigned
+    if let Some((name, _)) = unsigned
+        .iter()
+        .find(|(n, _)| !n.to_ascii_lowercase().starts_with(UNSIGNED_PREFIX))
+    {
+        return Err(format!(
+            "unsigned header `{name}` is not an {UNSIGNED_PREFIX}* header: refused, nothing was sent"
+        ));
+    }
     let path = match key {
         Some(k) => format!("/{}/{k}", ep.bucket),
         None => format!("/{}", ep.bucket),
@@ -706,8 +743,8 @@ fn signed_head(
     if let Some(n) = len {
         headers.push(("content-length".into(), n.to_string()));
     }
-    // SEAM-07 INV-S3-25: every x-nv-stx-* header is signed (and so is every x-amz-meta-*); `sign` signs every header
-    // it is given
+    // SEAM-07 INV-S3-25: every x-nv-stx-* header in `extra` is signed (and so is every x-amz-meta-*); `sign` signs
+    // every header it is given, and the `unsigned` ones are never given to it
     headers.extend(extra.iter().cloned());
     let p = SigningParams {
         region: &ep.region,
@@ -729,6 +766,8 @@ fn signed_head(
         &ep.creds,
     )
     .map_err(|e| format!("sign: {e}"))?;
+    // SEAM-07 INV-S3-25: the refusal tests' headers, sent with their values but absent from SignedHeaders
+    headers.extend(unsigned.iter().cloned());
     headers.extend(s.added_headers);
     headers.push(("authorization".into(), s.authorization_header));
     let target = if query.is_empty() {
@@ -752,6 +791,8 @@ struct Answer {
     head: Vec<u8>,
     /// The answer carries a `Retry-After` header.
     retry_after: bool,
+    /// The answer's `ETag` header (an UploadPart's, which an `mpu-part` step may save).
+    etag: Option<String>,
 }
 
 /// Why a step got no answer.
@@ -771,8 +812,12 @@ struct Ask<'a> {
     want_len: Option<u64>,
     /// A `lock` step's operation.
     lock: Option<LockAction>,
-    /// The filled `x-nv-stx-lock-*` and `x-amz-meta-*` headers ([`step_headers`]).
+    /// The filled `x-nv-stx-lock-*` and `x-amz-meta-*` headers to sign ([`step_headers`], [`split_unsigned`]).
     headers: &'a [(String, String)],
+    /// The filled `x-nv-stx-*` headers to send unsigned ([`split_unsigned`]).
+    unsigned: &'a [(String, String)],
+    /// An `mpu-*` step's filled values ([`mpu_fill`]).
+    mpu: &'a MpuFilled,
 }
 
 /// One step's exchange on a fresh connection. `body` is the PUT body's (seed, [`object_index_for`]).
@@ -810,8 +855,16 @@ async fn talk(
         want_len,
         lock,
         headers: extra,
+        unsigned,
+        mpu,
     } = ask;
     let e = |x: std::io::Error| x.to_string();
+    let upload = || {
+        mpu.upload_id
+            .as_deref()
+            .map(encode_path)
+            .ok_or_else(|| format!("an {} step names no upload_id", op.as_str()))
+    };
     let (method, obj, query) = match op {
         Op::Put => ("PUT", Some(key), String::new()),
         Op::Get => ("GET", Some(key), String::new()),
@@ -827,6 +880,17 @@ async fn talk(
             Some(l) => ("POST", Some(key), l.query().to_owned()),
             None => return Err("a lock step names no `lock`".to_owned()),
         },
+        Op::MpuCreate => ("POST", Some(key), "uploads".to_owned()),
+        Op::MpuPart => match mpu.part_number {
+            Some(n) => (
+                "PUT",
+                Some(key),
+                format!("partNumber={n}&uploadId={}", upload()?),
+            ),
+            None => return Err("an mpu-part step names no part_number".to_owned()),
+        },
+        Op::MpuComplete => ("POST", Some(key), format!("uploadId={}", upload()?)),
+        Op::MpuAbort => ("DELETE", Some(key), format!("uploadId={}", upload()?)),
         // `run_bound` sends a mgmt step through `mgmt_step`, a fault through `fault::fault_step`, a ctl step through
         // `ctl::ctl_step` and sleeps a wait, never here
         Op::Mgmt | Op::Wait | Op::Fault | Op::Ctl => {
@@ -834,9 +898,10 @@ async fn talk(
         }
     };
     let body_len = match op {
-        Op::Put => size,
-        // a lock operation has no body (CP-021 accepts none or a zero length)
-        Op::Lock => Some(0),
+        Op::Put | Op::MpuPart => size,
+        // a lock operation and a CreateMultipartUpload have no body (CP-021 accepts none or a zero length)
+        Op::Lock | Op::MpuCreate => Some(0),
+        Op::MpuComplete => Some(mpu.complete_body.len() as u64),
         _ => None,
     };
     let (first, headers) = request_head(
@@ -847,10 +912,13 @@ async fn talk(
             query: &query,
             len: body_len,
             extra,
+            unsigned,
         },
     )?;
     http1::write_head(c, &first, &headers).await.map_err(e)?;
-    if let Some(n) = body_len {
+    if op == Op::MpuComplete {
+        c.write_all(&mpu.complete_body).await.map_err(e)?;
+    } else if let Some(n) = body_len {
         let mut buf = vec![0u8; BLOCK.min(usize::try_from(n).unwrap_or(BLOCK))];
         let mut off = 0u64;
         while off < n {
@@ -900,6 +968,7 @@ async fn talk(
         code,
         head: kept,
         retry_after: http1::header(&r.headers, "retry-after").is_some(),
+        etag: http1::header(&r.headers, "etag").map(str::to_owned),
     })
 }
 
@@ -1251,18 +1320,119 @@ fn xml_element(xml: &str, name: &str) -> Option<String> {
 /// A lock step's `save`s from its answer's `<WriterLockResult>`: (placeholder, value). The error never holds a value
 /// from the answer.
 fn lock_saves(s: &Step, body: &[u8]) -> Result<Vec<(String, String)>, String> {
+    result_saves(s, "WriterLockResult", body)
+}
+
+/// A step's `save`s from the answer's `<root>` element (its opening tag may carry attributes, an `xmlns`): (placeholder,
+/// value). The error never holds a value from the answer.
+fn result_saves(s: &Step, root: &str, body: &[u8]) -> Result<Vec<(String, String)>, String> {
     let text = String::from_utf8_lossy(body);
-    let Some((_, result)) = text.split_once("<WriterLockResult>") else {
-        return Err("the answer holds no <WriterLockResult>".to_owned());
-    };
+    let result = [format!("<{root}>"), format!("<{root} ")]
+        .iter()
+        .find_map(|open| text.split_once(open.as_str()).map(|(_, r)| r))
+        .ok_or_else(|| format!("the answer holds no <{root}>"))?;
     s.save
         .iter()
         .map(|(var, elem)| {
             xml_element(result, elem)
                 .map(|v| (var.clone(), v))
-                .ok_or_else(|| format!("save {var}: <WriterLockResult> has no non-empty <{elem}>"))
+                .ok_or_else(|| format!("save {var}: <{root}> has no non-empty <{elem}>"))
         })
         .collect()
+}
+
+/// A step's `save`s from its answer: a lock step's from `<WriterLockResult>`, an `mpu-create`'s from
+/// `<InitiateMultipartUploadResult>`, an `mpu-part`'s from the `ETag` header (the only thing it saves). The error never
+/// holds a value from the answer.
+fn answer_saves(s: &Step, a: &Answer) -> Result<Vec<(String, String)>, String> {
+    match s.op {
+        Op::Lock => lock_saves(s, &a.head),
+        Op::MpuCreate => result_saves(s, "InitiateMultipartUploadResult", &a.head),
+        Op::MpuPart => s
+            .save
+            .keys()
+            .map(|var| match a.etag.as_deref() {
+                Some(v) if valid_header_text(v) => Ok((var.clone(), v.to_owned())),
+                _ => Err(format!(
+                    "save {var}: the answer has no printable ASCII ETag header"
+                )),
+            })
+            .collect(),
+        op => Err(format!("a {} step saves nothing", op.as_str())),
+    }
+}
+
+/// An `mpu-*` step's values, its placeholders filled ([`mpu_fill`]).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct MpuFilled {
+    /// `upload_id`, filled (sent percent-encoded in the query).
+    upload_id: Option<String>,
+    /// `part_number`.
+    part_number: Option<u16>,
+    /// An `mpu-complete`'s `<CompleteMultipartUpload>` body; empty for every other step.
+    complete_body: Vec<u8>,
+}
+
+/// `v` with the XML text specials escaped (`&`, `<`, `>`).
+fn xml_text(v: &str) -> String {
+    v.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// An `mpu-*` step's `upload_id` and `parts`, filled from `vars` and checked again (1-[`MAX_MPU_TEXT_BYTES`]
+/// printable ASCII bytes), and an `mpu-complete`'s body built from the parts, numbered 1..=n. Any other step gets the
+/// empty default. The error names the field and placeholder, never a value.
+fn mpu_fill(s: &Step, vars: &BTreeMap<String, String>) -> Result<MpuFilled, String> {
+    if !s.op.is_mpu() {
+        return Ok(MpuFilled::default());
+    }
+    let filled = |field: &str, t: &str| {
+        let v = fill(t, |n| vars.get(n).cloned()).map_err(|e| format!("{field}: {e}"))?;
+        if !valid_header_text(&v) || v.len() > MAX_MPU_TEXT_BYTES {
+            return Err(format!(
+                "{field}: the filled value is not 1-{MAX_MPU_TEXT_BYTES} printable ASCII bytes"
+            ));
+        }
+        Ok(v)
+    };
+    let upload_id = s
+        .upload_id
+        .as_deref()
+        .map(|t| filled("upload_id", t))
+        .transpose()?;
+    let mut complete_body = Vec::new();
+    if s.op == Op::MpuComplete {
+        let mut doc = String::from(
+            "<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
+        );
+        for (k, t) in s.parts.iter().enumerate() {
+            let etag = filled(&format!("parts[{k}]"), t)?;
+            doc.push_str(&format!(
+                "<Part><PartNumber>{}</PartNumber><ETag>{}</ETag></Part>",
+                k + 1,
+                xml_text(&etag)
+            ));
+        }
+        doc.push_str("</CompleteMultipartUpload>");
+        complete_body = doc.into_bytes();
+    }
+    Ok(MpuFilled {
+        upload_id,
+        part_number: s.part_number,
+        complete_body,
+    })
+}
+
+/// Request headers: (name, value).
+type Headers = Vec<(String, String)>;
+
+/// `headers` ([`step_headers`]) split into (signed, unsigned): a header goes unsigned when the step's
+/// `unsigned_headers` names it.
+fn split_unsigned(s: &Step, headers: Headers) -> (Headers, Headers) {
+    headers
+        .into_iter()
+        .partition(|(k, _)| !s.unsigned_headers.iter().any(|u| u == k))
 }
 
 /// A step's `x-nv-stx-lock-*` headers, their placeholders filled from `vars`. The error names the field and
@@ -1657,6 +1827,7 @@ async fn mgmt_step(
                 code,
                 head: Vec::new(),
                 retry_after: false,
+                etag: None,
             };
             let (result, detail, observed) = judge_negative(r.expected_status, &neg.guard, &answer);
             r.observed_guard = observed;
@@ -1855,6 +2026,7 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
             saved: Vec::new(),
             lock: s.lock.map(LockAction::as_str),
             meta: s.meta.keys().cloned().collect(),
+            unsigned_headers: s.unsigned_headers.clone(),
             expected_retry_after: s.expect.as_ref().and_then(|x| x.retry_after),
             observed_retry_after: None,
             fault: None,
@@ -1974,18 +2146,24 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                 steps[i].result = StepResult::AsExpected;
                 continue;
             }
-            let extra = match step_headers(s, &vars) {
-                Ok(h) => h,
-                Err(d) => {
-                    steps[i].result = StepResult::NotSent;
-                    steps[i].detail = Some(d);
-                    break;
-                }
-            };
+            let (extra, mpu) =
+                match step_headers(s, &vars).and_then(|h| Ok((h, mpu_fill(s, &vars)?))) {
+                    Ok(h) => h,
+                    Err(d) => {
+                        steps[i].result = StepResult::NotSent;
+                        steps[i].detail = Some(d);
+                        break;
+                    }
+                };
+            let (extra, unsigned) = split_unsigned(s, extra);
             let key = s.key.as_deref().unwrap_or_default();
             let (ai, vi) = (idx(s.actor.as_deref()), idx(s.endpoint_actor()));
             let ep = endpoint(ai, vi);
-            let oi = object_index_for(s.actor.as_deref(), key);
+            // the body's bytes: a part's are its own (seed, actor, key, part number), never the whole PUT's
+            let oi = match (s.op, s.part_number) {
+                (Op::MpuPart, Some(p)) => part_index_for(s.actor.as_deref(), key, p),
+                _ => object_index_for(s.actor.as_deref(), key),
+            };
             let want_body = match s.expected_body() {
                 Some(BodyExpect::SameAsPut) => sc
                     .put_size_before(i, key)
@@ -2000,6 +2178,8 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                 want_len: want_body.map(|w| w.0),
                 lock: s.lock,
                 headers: &extra,
+                unsigned: &unsigned,
+                mpu: &mpu,
             };
             match exchange(&ep, (sc.seed, oi), ask, opts.step_timeout).await {
                 Ok(a) => {
@@ -2019,9 +2199,10 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                         result = StepResult::Mismatch;
                         detail = Some(d);
                     }
-                    // a lock step's saves come from the answer it was judged on (a negative one saves nothing)
-                    if result == StepResult::AsExpected && s.op == Op::Lock && !s.save.is_empty() {
-                        match lock_saves(s, &a.head) {
+                    // a lock, mpu-create or mpu-part step's saves come from the answer it was judged on (a negative
+                    // one saves nothing)
+                    if result == StepResult::AsExpected && !s.save.is_empty() {
+                        match answer_saves(s, &a) {
                             Ok(saved) => {
                                 r.saved = saved.iter().map(|(n, _)| n.clone()).collect();
                                 vars.extend(saved);
@@ -2050,18 +2231,18 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
             // a key's object lives in the namespace of the endpoint that carried its `put`
             let here = |(_, v, k): &(usize, usize, String)| *v == vi && k == key;
             match (s.op, r.observed_status) {
-                // a 2xx `put` wrote the object: this run owns it, so cleanup may delete it
-                (Op::Put, Some(st)) if (200..300).contains(&st) => {
+                // a 2xx `put` (or `mpu-complete`) wrote the object: this run owns it, so cleanup may delete it
+                (Op::Put | Op::MpuComplete, Some(st)) if (200..300).contains(&st) => {
                     unverified.retain(|e| !here(e));
                     if !live.iter().any(here) {
                         live.push((ai, vi, key.to_owned()));
                     }
                 }
                 // a definite 4xx wrote nothing: an object already at that key is not this run's (XO-raised HIGH)
-                (Op::Put, Some(st)) if (400..500).contains(&st) => {}
+                (Op::Put | Op::MpuComplete, Some(st)) if (400..500).contains(&st) => {}
                 // sent, with an ambiguous outcome (5xx, another status, a broken exchange or a timeout): the object
                 // may or may not exist, and if it does it may not be this run's, so it is recorded, never deleted
-                (Op::Put, _) if r.result != StepResult::NotReached => {
+                (Op::Put | Op::MpuComplete, _) if r.result != StepResult::NotReached => {
                     if !live.iter().any(here) && !unverified.iter().any(here) {
                         unverified.push((ai, vi, key.to_owned()));
                     }
@@ -2092,6 +2273,7 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
             ),
         });
     }
+    let no_mpu = MpuFilled::default();
     for (ai, vi, key) in live {
         let actor = name(ai);
         let ep = endpoint(ai, vi);
@@ -2102,6 +2284,8 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
             want_len: None,
             lock: None,
             headers: &[],
+            unsigned: &[],
+            mpu: &no_mpu,
         };
         let report = match exchange(&ep, (sc.seed, 0), ask, opts.step_timeout).await {
             Ok(a) if (200..300).contains(&a.status) => CleanupReport {
@@ -2375,7 +2559,7 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
         outcome,
         source_revision: opts.source_revision.clone(),
         artifacts: Vec::new(),
-        target: None,
+        target: opts.target.clone(),
         dev_limitations: opts.dev_limitations.clone(),
         // XO 17 Nov 2026 (#2902 M2, MAJOR): a dry run says so in the record itself, whatever its outcome
         labels: if opts.dry_run_faults {
@@ -2482,10 +2666,40 @@ mod tests {
                 query,
                 len: Some(0),
                 extra,
+                unsigned: &[],
             },
             DATE,
         )
         .unwrap()
+    }
+
+    /// [`signed_head`] of a PUT of `k` with `extra` signed and `unsigned` sent unsigned.
+    fn put_head(
+        extra: &[(String, String)],
+        unsigned: &[(String, String)],
+    ) -> Result<(String, Vec<(String, String)>), String> {
+        signed_head(
+            &endpoint(),
+            &HeadSpec {
+                method: "PUT",
+                key: Some("k"),
+                query: "",
+                len: Some(1),
+                extra,
+                unsigned,
+            },
+            DATE,
+        )
+    }
+
+    /// The first step of a scenario whose steps are `steps`.
+    fn first_step(steps: &str) -> Step {
+        let sc = Scenario::parse(&format!(
+            "schema = \"nv-stx.scenario.v1\"\ncode = \"lk\"\nname = \"t\"\nseed = 1\npurpose = \"p\"\n\
+             [health]\nprobes = [\"s3-endpoint-reachable\"]\n{steps}"
+        ))
+        .unwrap();
+        sc.steps[0].clone()
     }
 
     fn owned(h: Vec<(&'static str, String)>) -> Vec<(String, String)> {
@@ -2755,6 +2969,7 @@ mod tests {
             code: Some("OperationAborted".to_owned()),
             head: Vec::new(),
             retry_after,
+            etag: None,
         }
     }
 
@@ -2803,5 +3018,296 @@ mod tests {
                 ("a-heartbeat-stale", Some(false)),
             ]
         );
+    }
+
+    /// SEAM-07 INV-S3-25 refusal test: a step's `unsigned_headers` header is sent with its value but is absent from
+    /// `SignedHeaders`, and its value is not covered by the signature (another value signs the same), while `host` and
+    /// the other headers stay signed. PRESERVE: the same step without `unsigned_headers` signs the token
+    /// (`signer_covers_the_lock_headers` for the lock fields).
+    #[test]
+    fn unsigned_header_is_sent_but_not_signed() {
+        let s = put_step(
+            "lock_token = \"{tok}\"\nmeta = { m = \"v\" }\nunsigned_headers = [\"x-nv-stx-lock-token\"]\n",
+        );
+        let vars: BTreeMap<String, String> = [("tok".to_owned(), "T0K".to_owned())].into();
+        let (signed, unsigned) = split_unsigned(&s, step_headers(&s, &vars).unwrap());
+        assert_eq!(
+            unsigned,
+            [("x-nv-stx-lock-token".to_owned(), "T0K".to_owned())]
+        );
+        assert_eq!(signed, [("x-amz-meta-m".to_owned(), "v".to_owned())]);
+        let (_, h) = put_head(&signed, &unsigned).unwrap();
+        assert!(
+            h.iter()
+                .any(|(k, v)| k == "x-nv-stx-lock-token" && v == "T0K"),
+            "the unsigned header is not sent: {h:?}"
+        );
+        let auth = authorization(&h).to_owned();
+        let names = signed_names(&auth);
+        assert!(
+            !names.contains(&"x-nv-stx-lock-token"),
+            "x-nv-stx-lock-token in SignedHeaders {names:?}"
+        );
+        for name in [
+            "host",
+            "content-length",
+            "x-amz-content-sha256",
+            "x-amz-date",
+            "x-amz-meta-m",
+        ] {
+            assert!(
+                names.contains(&name),
+                "{name} not in SignedHeaders {names:?}"
+            );
+        }
+        // the value is outside the signature: another token signs the same Authorization
+        let other = [("x-nv-stx-lock-token".to_owned(), "T0L".to_owned())];
+        let (_, other_head) = put_head(&signed, &other).unwrap();
+        assert_eq!(auth, authorization(&other_head));
+        // PRESERVE: without unsigned_headers the token is signed
+        let s = put_step("lock_token = \"{tok}\"\n");
+        let (signed, unsigned) = split_unsigned(&s, step_headers(&s, &vars).unwrap());
+        assert!(unsigned.is_empty());
+        let (_, h) = put_head(&signed, &unsigned).unwrap();
+        assert!(signed_names(authorization(&h)).contains(&"x-nv-stx-lock-token"));
+    }
+
+    /// DENY: the signed-head builder refuses, before signing, an unsigned header that is not `x-nv-stx-*` (a signing
+    /// input such as `host`, `x-amz-date` or `authorization`), whatever the parser let through; PRESERVE: an
+    /// `X-Nv-Stx-*` name in any case is accepted.
+    #[test]
+    fn signed_head_refuses_unsigned_signing_inputs() {
+        for name in [
+            "host",
+            "x-amz-date",
+            "x-amz-content-sha256",
+            "authorization",
+            "x-amz-meta-m",
+        ] {
+            let e = put_head(&[], &[(name.to_owned(), "v".to_owned())]).unwrap_err();
+            assert!(e.contains("is not an x-nv-stx-* header"), "{name}: {e}");
+        }
+        assert!(put_head(&[], &[("X-Nv-Stx-Lock-Token".to_owned(), "t".to_owned())]).is_ok());
+    }
+
+    /// An mpu-complete's body lists the filled parts as 1..=n with each ETag XML-escaped; the upload ID is filled. DENY:
+    /// a placeholder with no value or a filled value that is not header text sends nothing, naming the field and never
+    /// a value. Every other step gets the empty default.
+    #[test]
+    fn mpu_fill_builds_the_complete_body() {
+        let s = first_step(
+            "[[step]]\nop = \"mpu-complete\"\nkey = \"k\"\nupload_id = \"{up}\"\nparts = [\"{e1}\", \"{e2}\"]\n",
+        );
+        let mut vars: BTreeMap<String, String> =
+            [("up", "up_0123"), ("e1", "\"aa\""), ("e2", "b<&>")]
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect();
+        let m = mpu_fill(&s, &vars).unwrap();
+        assert_eq!(m.upload_id.as_deref(), Some("up_0123"));
+        assert_eq!(
+            String::from_utf8(m.complete_body).unwrap(),
+            "<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+             <Part><PartNumber>1</PartNumber><ETag>\"aa\"</ETag></Part>\
+             <Part><PartNumber>2</PartNumber><ETag>b&lt;&amp;&gt;</ETag></Part></CompleteMultipartUpload>"
+        );
+        vars.insert("e2".to_owned(), "secret\nvalue".to_owned());
+        let e = mpu_fill(&s, &vars).unwrap_err();
+        assert!(e.starts_with("parts[1]:") && !e.contains("secret"), "{e}");
+        vars.remove("up");
+        assert_eq!(
+            mpu_fill(&s, &vars).unwrap_err(),
+            "upload_id: placeholder `{up}` has no value"
+        );
+        assert_eq!(
+            mpu_fill(&put_step(""), &vars).unwrap(),
+            MpuFilled::default()
+        );
+    }
+
+    /// An mpu-create saves from the `<InitiateMultipartUploadResult>` CP-021 renders (its root carries an `xmlns`;
+    /// providers/cp-021-s3/src/adapter.rs, the `SuccessOutcome::CreateMultipartUpload` arm) and an mpu-part saves the
+    /// `ETag` header; a missing element or header is refused without echoing the answer.
+    #[test]
+    fn mpu_saves_from_the_answer() {
+        let create = first_step(
+            "[[step]]\nop = \"mpu-create\"\nkey = \"k\"\nsave = { up = \"UploadId\" }\n",
+        );
+        let mut a = answer(200, false);
+        a.head = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><InitiateMultipartUploadResult \
+                   xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Bucket>bkt</Bucket><Key>k</Key>\
+                   <UploadId>up_0123</UploadId></InitiateMultipartUploadResult>"
+            .to_vec();
+        assert_eq!(
+            answer_saves(&create, &a).unwrap(),
+            [("up".to_owned(), "up_0123".to_owned())]
+        );
+        a.head = b"<Error><Code>NotImplemented</Code></Error>".to_vec();
+        assert_eq!(
+            answer_saves(&create, &a).unwrap_err(),
+            "the answer holds no <InitiateMultipartUploadResult>"
+        );
+        let part = first_step(
+            "[[step]]\nop = \"mpu-part\"\nkey = \"k\"\nupload_id = \"u\"\npart_number = 1\nsize = 1\n\
+             save = { e1 = \"ETag\" }\n",
+        );
+        let mut a = answer(200, false);
+        a.etag = Some("\"d41d8cd9\"".to_owned());
+        assert_eq!(
+            answer_saves(&part, &a).unwrap(),
+            [("e1".to_owned(), "\"d41d8cd9\"".to_owned())]
+        );
+        a.etag = None;
+        assert_eq!(
+            answer_saves(&part, &a).unwrap_err(),
+            "save e1: the answer has no printable ASCII ETag header"
+        );
+    }
+
+    /// The multipart steps' request lines (the query each sends, the upload ID percent-encoded) through the signer:
+    /// the canonical query SigV4 signs is the one sent.
+    #[test]
+    fn mpu_queries_are_signed() {
+        for (method, query) in [
+            ("POST", "uploads"),
+            ("PUT", "partNumber=1&uploadId=up_0123"),
+            ("POST", "uploadId=up_0123"),
+            ("DELETE", "uploadId=up_0123"),
+        ] {
+            let (line, h) = signed_head(
+                &endpoint(),
+                &HeadSpec {
+                    method,
+                    key: Some("k"),
+                    query,
+                    len: None,
+                    extra: &[],
+                    unsigned: &[],
+                },
+                DATE,
+            )
+            .unwrap();
+            assert_eq!(line, format!("{method} /bkt/k?{query} HTTP/1.1"));
+            assert!(authorization(&h).contains("SignedHeaders=host;"));
+        }
+        assert_eq!(encode_path("up_0123"), "up_0123");
+        assert_eq!(encode_path("a/b+c"), "a%2Fb%2Bc");
+    }
+
+    /// The committed multipart writer-lock scenario: one unsigned-header refusal (400 `InvalidRequest`, its pair the
+    /// same heartbeat signed), the fresh-break refusal (`Retry-After`) and the stale owner's CompleteMultipartUpload
+    /// refused as fenced (409 `OperationAborted`, no `Retry-After`), after one wait longer than the 60 s orphan delay;
+    /// the GET after it expects the bytes of `a`'s whole PUT, not its part's; then the allow half, `b`'s completion
+    /// under its own token, and `a`'s stale completion retried and still fenced, paired with it.
+    #[test]
+    fn the_lk_mpu_scenario_parses() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("lk/single-member-mpu/scenario.toml");
+        let sc = Scenario::load(&path).unwrap();
+        let waits: Vec<_> = sc.steps.iter().filter(|s| s.op == Op::Wait).collect();
+        assert_eq!(waits.len(), 1);
+        assert!(waits[0].ms.unwrap() > 60_000);
+        // (id, op, status, guard, retry_after, paired positive) of each negative step
+        type Negative<'a> = (&'a str, Op, u16, &'a str, Option<bool>, &'a str);
+        let got: Vec<Negative<'_>> = sc
+            .steps
+            .iter()
+            .filter_map(|s| {
+                let n = s.negative.as_ref()?;
+                Some((
+                    s.id.as_deref().unwrap(),
+                    s.op,
+                    s.expected_status(),
+                    n.guard.as_str(),
+                    s.expect.as_ref().and_then(|x| x.retry_after),
+                    n.paired_positive.as_str(),
+                ))
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (
+                    "a-heartbeat-unsigned",
+                    Op::Lock,
+                    400,
+                    "InvalidRequest",
+                    Some(false),
+                    "a-heartbeat"
+                ),
+                (
+                    "b-break-fresh",
+                    Op::Lock,
+                    409,
+                    "OperationAborted",
+                    Some(true),
+                    "a-acquire"
+                ),
+                (
+                    "a-mpu-complete-stale",
+                    Op::MpuComplete,
+                    409,
+                    "OperationAborted",
+                    Some(false),
+                    "a-put"
+                ),
+                (
+                    "a-mpu-complete-stale-again",
+                    Op::MpuComplete,
+                    409,
+                    "OperationAborted",
+                    Some(false),
+                    "b-mpu-complete"
+                ),
+            ]
+        );
+        let unsigned: Vec<_> = sc
+            .steps
+            .iter()
+            .filter(|s| !s.unsigned_headers.is_empty())
+            .collect();
+        assert_eq!(unsigned.len(), 1);
+        assert_eq!(unsigned[0].unsigned_headers, ["x-nv-stx-lock-token"]);
+        // the pair differs from the refused step only in SignedHeaders
+        let pair = sc
+            .steps
+            .iter()
+            .find(|s| s.id.as_deref() == Some("a-heartbeat"))
+            .unwrap();
+        assert_eq!(
+            (pair.op, pair.lock, &pair.lock_token, &pair.key),
+            (
+                unsigned[0].op,
+                unsigned[0].lock,
+                &unsigned[0].lock_token,
+                &unsigned[0].key
+            )
+        );
+        // every mpu step carries its own actor's token (a's stale ones, b's current ones); no part's size is the whole
+        // PUT's, so a published multipart object never matches the GET's `same-as-put`
+        let i = sc
+            .steps
+            .iter()
+            .position(|s| s.id.as_deref() == Some("a-get-after-stale"))
+            .unwrap();
+        let key = sc.steps[i].key.as_deref().unwrap();
+        let put = sc.put_size_before(i, key).unwrap();
+        for s in sc
+            .steps
+            .iter()
+            .filter(|s| matches!(s.op, Op::MpuCreate | Op::MpuPart | Op::MpuComplete))
+        {
+            let token = format!("{{{}_token}}", s.actor.as_deref().unwrap());
+            assert_eq!(s.lock_token.as_deref(), Some(token.as_str()), "{:?}", s.id);
+            assert_ne!(s.size, Some(put));
+        }
+        // the allow half: b's completion under its own token is positive and precedes the retried stale one
+        let b = sc
+            .steps
+            .iter()
+            .position(|s| s.id.as_deref() == Some("b-mpu-complete"))
+            .unwrap();
+        assert!(sc.steps[b].negative.is_none());
+        assert_eq!(sc.steps[b].actor.as_deref(), Some("b"));
+        assert!(b > i, "b completes after the GET of a's bytes");
     }
 }

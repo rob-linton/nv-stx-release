@@ -54,12 +54,12 @@ use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use nv_stx_mgmt_api::recovery::{
     self as rp, ALG_ED25519, AlgInput, BundleMember, EvidenceSection, JournalRebuildOutcome,
     LOCAL_RECOVERY_POLICY_PATH, NONCE_LEN, ProvidersEvidence, RECOVERY_BUNDLES_PATH,
-    RECOVERY_CHALLENGES_PATH, RECOVERY_EVIDENCE_PATH, RECOVERY_JOURNAL_REBUILD_PATH, RECOVERY_PATH,
-    RECOVERY_PROVIDERS_PATH, RECOVERY_RESUME_PATH, RECOVERY_SESSIONS_PATH, RecoveryBundleImport,
-    RecoveryBundleImported, RecoveryChallenge, RecoveryChallengeRequest, RecoveryEvidence,
-    RecoveryJournalRebuild, RecoveryJournalRebuildReport, RecoveryKeyInput, RecoveryPolicyRequest,
-    RecoveryPolicyView, RecoveryResumed, RecoverySessionRequest, RecoveryStatus, b64_std_decode,
-    b64url_encode,
+    RECOVERY_CHALLENGES_PATH, RECOVERY_CONTROL_STATE_PATH, RECOVERY_EVIDENCE_PATH,
+    RECOVERY_JOURNAL_REBUILD_PATH, RECOVERY_PATH, RECOVERY_PROVIDERS_PATH, RECOVERY_RESUME_PATH,
+    RECOVERY_SESSIONS_PATH, RecoveryBundleImport, RecoveryBundleImported, RecoveryChallenge,
+    RecoveryChallengeRequest, RecoveryEvidence, RecoveryJournalRebuild,
+    RecoveryJournalRebuildReport, RecoveryKeyInput, RecoveryPolicyRequest, RecoveryPolicyView,
+    RecoveryResumed, RecoverySessionRequest, RecoveryStatus, b64_std_decode, b64url_encode,
 };
 
 use crate::local::{DEFAULT_SOCKET, EXIT_INTERNAL, EXIT_TRANSPORT, exchange, idempotency_key};
@@ -76,6 +76,8 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl recovery policy set --public-ke
      --expected-generation <n> [--idempotency-key <key>] [--token-file <path>] [--output table|json] [--socket <path>]\
      \n       nv-stxctl recovery bundles import <sha256:…> [--token-file <path>] [--output table|json] [--socket <path>]\
      \n       nv-stxctl recovery journal rebuild [--apply] [--token-file <path>] [--output table|json] [--socket <path>]\
+     \n       nv-stxctl recovery control-state create [--token-file <path>] [--socket <path>]   (a reserved row \
+     (stage D1): the node answers 501, exit 9)\
      \n         (a restart of nv-stx-agent is the documented first remedy for a read-only host journal; \
      `journal rebuild` is the in-place alternative, and without --apply it only plans)";
 
@@ -158,6 +160,11 @@ pub(crate) enum Cmd {
         output: Output,
         socket: PathBuf,
     },
+    /// `recovery control-state create` (S2.19 slice 12): `POST /v1/recovery/control-state`, no body; a reserved row.
+    ControlStateCreate {
+        token_file: Option<PathBuf>,
+        socket: PathBuf,
+    },
 }
 
 /// Whether `argv` is a `recovery` command.
@@ -196,11 +203,12 @@ pub(crate) fn parse(argv: &[&str]) -> Result<Cmd, String> {
         ["recovery", "providers", "install", rest @ ..] => ("install", rest),
         ["recovery", "bundles", "import", rest @ ..] => ("import", rest),
         ["recovery", "journal", "rebuild", rest @ ..] => ("rebuild", rest),
+        ["recovery", "control-state", "create", rest @ ..] => ("control-state", rest),
         _ => {
             return Err(
                 "expected `recovery policy set|show`, `recovery login`, `recovery status`, \
                  `recovery evidence`, `recovery resume`, `recovery providers install`, \
-                 `recovery bundles import` or `recovery journal rebuild`"
+                 `recovery bundles import`, `recovery journal rebuild` or `recovery control-state create`"
                     .into(),
             );
         }
@@ -252,7 +260,8 @@ pub(crate) fn parse(argv: &[&str]) -> Result<Cmd, String> {
                 }
             }
             (
-                "login" | "status" | "evidence" | "resume" | "install" | "import" | "rebuild",
+                "login" | "status" | "evidence" | "resume" | "install" | "import" | "rebuild"
+                | "control-state",
                 "--token-file",
             ) => {
                 if token_file.replace(PathBuf::from(value)).is_some() {
@@ -385,6 +394,10 @@ pub(crate) fn parse(argv: &[&str]) -> Result<Cmd, String> {
             digest: bundle.ok_or("bundles import needs the staged bundle's <sha256:…> digest")?,
             token_file,
             output: output.unwrap_or(Output::Table),
+            socket: recovery(),
+        }),
+        "control-state" => Ok(Cmd::ControlStateCreate {
+            token_file,
             socket: recovery(),
         }),
         "rebuild" => Ok(Cmd::JournalRebuild {
@@ -989,6 +1002,50 @@ fn resume(
     }
 }
 
+/// `recovery control-state create` (S2.19 slice 12): one `POST /v1/recovery/control-state` with the token file's token
+/// and an empty body. The row is reserved (stage D1): the node's 501 `ERR_FEATURE_PLANNED` goes to stderr and exits 9,
+/// never 0. A 2xx answer (once the row is served) is printed as it is.
+fn control_state_create(
+    token_file: Option<&PathBuf>,
+    socket: &Path,
+    (env, owned): (Env<'_>, &OwnerCheck),
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    let Some(path) = token_file_of(token_file, env, err) else {
+        return EXIT_USAGE;
+    };
+    let token = match remote::load_token(&path, owned) {
+        Ok(t) => t,
+        Err(why) => {
+            let _ = writeln!(err, "nv-stxctl: {why} (nothing was sent)");
+            return EXIT_USAGE;
+        }
+    };
+    let req = format!(
+        "POST {RECOVERY_CONTROL_STATE_PATH} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {token}\r\n\
+         content-length: 0\r\nconnection: close\r\n\r\n"
+    )
+    .into_bytes();
+    match exchange(socket, &req) {
+        Ok((status, body)) if (200..300).contains(&status) => {
+            let _ = out.write_all(&body);
+            let _ = writeln!(out);
+            0
+        }
+        Ok((status, body)) => {
+            let _ = writeln!(err, "HTTP {status}");
+            let _ = err.write_all(&body);
+            let _ = writeln!(err);
+            problem_exit(&body)
+        }
+        Err(e) => {
+            let _ = writeln!(err, "nv-stxctl: {}: {e}", socket.display());
+            EXIT_TRANSPORT
+        }
+    }
+}
+
 /// What `recovery providers install` sends: the release, the instance, the generation and the key.
 struct InstallAsk<'a> {
     instance: &'a str,
@@ -1530,6 +1587,9 @@ pub(crate) fn run_with(
             output,
             socket,
         } => resume(token_file.as_ref(), *output, socket, ctx, out, err),
+        Cmd::ControlStateCreate { token_file, socket } => {
+            control_state_create(token_file.as_ref(), socket, ctx, out, err)
+        }
         Cmd::ProvidersInstall {
             instance,
             artifact,
@@ -3058,6 +3118,99 @@ mod tests {
             key: None,
             token_file: Some(tf),
             output: Output::Table,
+            socket: sock,
+        });
+    }
+
+    /// S2.19 slice 12: `control-state create` parses with the recovery socket default, `--token-file` and `--socket`;
+    /// another verb's option, `--output` and a token in an argument are usage errors. It sends the token file's token
+    /// as the bearer of one `POST /v1/recovery/control-state` with an empty body. DENY: the reserved row's 501
+    /// `ERR_FEATURE_PLANNED` goes to stderr and exits 9, never 0, with nothing on stdout and never the token; a token
+    /// file others can read is exit 2 before any connection. ALLOW (once served): a 2xx answer is printed and exits 0.
+    #[test]
+    fn s219_slice12_control_state_create_posts_with_the_token_and_the_reserved_row_exits_9() {
+        assert_eq!(
+            parse(&["recovery", "control-state", "create"]),
+            Ok(Cmd::ControlStateCreate {
+                token_file: None,
+                socket: RECOVERY_SOCKET.into(),
+            })
+        );
+        assert_eq!(
+            parse(&[
+                "recovery",
+                "control-state",
+                "create",
+                "--token-file",
+                "/tmp/t",
+                "--socket",
+                "/tmp/s"
+            ]),
+            Ok(Cmd::ControlStateCreate {
+                token_file: Some("/tmp/t".into()),
+                socket: "/tmp/s".into(),
+            })
+        );
+        for bad in [
+            &["recovery", "control-state", "create", "--output", "json"][..],
+            &["recovery", "control-state", "create", "--key-file", "a"],
+            &["recovery", "control-state", "create", "--apply"],
+            &[
+                "recovery",
+                "control-state",
+                "create",
+                "--token-file",
+                "nvx1v_0123456789",
+            ],
+            &["recovery", "control-state"],
+            &["recovery", "control-state", "delete"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+        let token = "nvx1v_Y29udHJvbHN0YXRlc2Vzc2lvbnRva2Vu";
+        let mine: &OwnerCheck = &remote::process_owns;
+        let planned = r#"{"type":"urn:nv-stx:problem:unsupported_feature","title":"Unsupported feature","status":501,"code":"unsupported_feature","detail_code":"ERR_FEATURE_PLANNED","detail":"This operation is planned for a later stage.","request_id":"rq_01jbx7q8m2a0n5v3k9t4c6h1pz","retry":{"class":"no"},"effect":"none"}"#;
+        let run_one = |tag: &str, status: u16, body: &str| {
+            let d = dir(tag);
+            let tf = d.join("rec.token");
+            write_mode(&tf, format!("{token}\n").as_bytes(), 0o600);
+            let (sock, server) = serve_seq(&d, vec![reply(status, body)]);
+            let cmd = Cmd::ControlStateCreate {
+                token_file: Some(tf),
+                socket: sock,
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = run_with(&cmd, (&no_env, mine), &mut out, &mut err);
+            let req = server.join().unwrap().remove(0);
+            let _ = std::fs::remove_dir_all(&d);
+            (code, out, String::from_utf8(err).unwrap(), req)
+        };
+        let (code, out, err, req) = run_one("cs-planned", 501, planned);
+        assert_eq!(code, 9, "{err}");
+        assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+        assert!(
+            err.contains("HTTP 501") && err.contains("ERR_FEATURE_PLANNED"),
+            "{err}"
+        );
+        assert!(!err.contains(token));
+        assert!(
+            req.starts_with("POST /v1/recovery/control-state HTTP/1.1\r\n"),
+            "{req}"
+        );
+        assert!(
+            req.contains(&format!("\r\nauthorization: Bearer {token}\r\n")),
+            "{req}"
+        );
+        assert!(req.contains("\r\ncontent-length: 0\r\n"), "{req}");
+        assert!(req.ends_with("\r\n\r\n"), "a body was sent: {req:?}");
+        let (code, out, _, _) = run_one("cs-served", 200, r#"{"created":true}"#);
+        assert_eq!((code, out), (0, b"{\"created\":true}\n".to_vec()));
+        // DENY: a loose token file
+        let d = dir("cs-loose");
+        let tf = d.join("rec.token");
+        write_mode(&tf, format!("{token}\n").as_bytes(), 0o644);
+        assert_loose_token_file_sends_nothing(d, tf, token, |tf, sock| Cmd::ControlStateCreate {
+            token_file: Some(tf),
             socket: sock,
         });
     }
