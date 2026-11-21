@@ -196,9 +196,11 @@ fn the_committed_map_reads_open_and_no_row_passes_before_its_clause_review() {
         .map(|k| rep["counts"][k].as_u64().unwrap())
         .sum();
     assert_eq!(total, 15);
-    // every link is a record's own declaration of one step: Partial until a reviewer confirms the clauses. The one
-    // Pass is EX-D0-02, whose card half every clause covers after nv-stx's non-author review (19 Nov 2026)
-    assert_eq!(rep["counts"]["Pass"], 1);
+    // every link is a record's own declaration of one step: Partial until a reviewer confirms the clauses. The two
+    // Passes are EX-D0-02, whose card half every clause covers after nv-stx's non-author review (19 Nov 2026), and
+    // EX-D0-07, whose last owed clause is relinked to the DCR-01c r2 05/07 records (DCR-16, XO, 21 Nov 2026)
+    assert_eq!(rep["counts"]["Pass"], 2);
+    assert_eq!(row(&rep, "EX-D0-07")["result"], "Pass");
     assert_eq!(row(&rep, "EX-D0-02")["result"], "Pass");
     assert_eq!(row(&rep, "EX-D0-02")["halves"][0]["result"], "Partial");
     assert_eq!(row(&rep, "EX-D0-02")["halves"][1]["result"], "Pass");
@@ -457,9 +459,10 @@ fn the_committed_ex_d0_07_card_half_names_its_owed_clauses() {
     let h = &row(&rep, "EX-D0-07")["halves"][1];
     // DCR-01c r2 step 09 failed on the lab BFB image (a toolchain); s517run attempt 2 reran the no-compiler clause on
     // the reflashed toolchain-free image (XO ruling A, 21 Nov 2026) and supersedes it in the map. Never rounded up:
-    // one clause is still owed, so the half and the row read Partial, and attempt 1 stays listed as a NO DATA run.
-    assert_eq!(h["result"], "Partial");
-    assert_eq!(row(&rep, "EX-D0-07")["result"], "Partial");
+    // DCR-16 relinked the last owed clause to the DCR-01c r2 05/07 records, so the half and the row read Pass (the
+    // generic half stays Absent), and attempt 1 stays listed as a NO DATA run.
+    assert_eq!(h["result"], "Pass");
+    assert_eq!(row(&rep, "EX-D0-07")["result"], "Pass");
     assert_eq!(h["failed"].as_array().unwrap().len(), 0);
     let sup = row(&rep, "EX-D0-07")["superseded"]
         .as_array()
@@ -481,9 +484,22 @@ fn the_committed_ex_d0_07_card_half_names_its_owed_clauses() {
         .filter(|c| c["covered"] == false)
         .map(|c| c["clause"].as_str().unwrap())
         .collect();
+    assert!(owed.is_empty(), "{owed:?}");
+    // the digest, layout, target, ABI and quota clause rests on the development-mode and production_ineligible
+    // negative-upload records (DCR-01c r2 steps 05 and 07)
+    let neg = h["clauses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["clause"] == "digest, layout, target, ABI and quota checks active in both modes")
+        .unwrap();
+    assert_eq!(neg["covered"], true);
     assert_eq!(
-        owed,
-        ["digest, layout, target, ABI and quota checks active in both modes"]
+        neg["by"],
+        serde_json::json!([
+            "evidence/runs/dev0-dcr01c2-05-neg-dev/run-record.json",
+            "evidence/runs/dev0-dcr01c2-07-neg-prodinelig/run-record.json"
+        ])
     );
     // the no-compiler clause rests on attempt 2 alone, never on the NO DATA attempt 1
     let nocomp = h["clauses"]
