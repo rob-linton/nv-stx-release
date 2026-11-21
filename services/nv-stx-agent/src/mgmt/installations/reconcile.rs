@@ -51,7 +51,7 @@ use nv_stx_types::id::NodeId;
 
 use super::{
     ACTION_PLUGIN_INSTALLATION, Bound, PackageHost, Started, Step, Withdrawal, ask, batch_record,
-    finish, indexed_records, name, op_frames, origin_flags, start_unit,
+    finish, indexed_records, name, op_frames, origin_flags, start_or_fail,
 };
 use crate::release::{ActivationDisk, ReleaseRoot, activation_disk};
 
@@ -394,7 +394,7 @@ fn reconcile_one(p: &PackageHost, job: &Pending) -> bool {
         tracing::info!(f.installation_id = %id, f.journal_seq = active_seq, "activation reconciled");
         // an activating record is a provider's only (a plugin record is never activating)
         if let Some(instance) = s.instance.hosted() {
-            start_unit(p, &s.bound(active_seq), instance, s.artifact);
+            start_or_fail(p, s, instance, active_seq);
         }
     }
     p.reconcile_providers();

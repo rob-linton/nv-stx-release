@@ -252,6 +252,8 @@ pub mod service {
     pub const EXEC: u32 = 1;
     /// C2 (the CP-019 LB adapter, §3.20; bodies since 0.7, [`crate::meta`]).
     pub const META: u32 = 2;
+    /// C4, storage to storage (§3.23; S4.32 S2, [`crate::peer`]).
+    pub const PEER: u32 = 4;
 }
 
 /// EXEC method IDs (§3.9).
@@ -975,8 +977,8 @@ pub enum ExecRequest<'a> {
 /// feature set is `negotiated`.
 ///
 /// The order is: service and method, `required` features, the envelope fields, then the body. A service other than
-/// EXEC, including the reserved 5 `BROKER` (OD-RPC-18), is `METHOD_UNSUPPORTED` here: the META, LOAD and PEER bodies
-/// arrive with later slices.
+/// EXEC, including the reserved 5 `BROKER` (OD-RPC-18), is `METHOD_UNSUPPORTED` here: META bodies are checked by
+/// [`crate::meta`], PEER bodies (S4.32 S2) by [`crate::peer`], and LOAD bodies arrive with a later slice.
 pub fn validate_envelope(e: &proto::Envelope, negotiated: FeatureSet) -> Result<ExecRequest<'_>> {
     if e.service == service::EXEC && e.method == method::BIND_RELAY_POOL {
         return validate_bind_relay_pool(e, negotiated).map(ExecRequest::BindRelayPool);

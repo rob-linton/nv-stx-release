@@ -7,6 +7,7 @@
 //! `main::write_package`). A package any check refuses is never written.
 
 use crate::build::{BuildArgs, parse_build, run_build};
+use crate::check::DeclaredCallback;
 use crate::failure::Failure;
 use nv_stx_package::ArtifactManifest;
 use nv_stx_package::assemble::{
@@ -14,6 +15,7 @@ use nv_stx_package::assemble::{
     configless_release_descriptor, dev_package_from_dist,
 };
 use nv_stx_package::digest::hex;
+use nv_stx_package::extension::manifest::{CallbackBudget, CallbackDecl, CallbackKind, SchemaRef};
 use nv_stx_package::manifest::FileMode;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -159,9 +161,24 @@ pub(crate) type Described = (Vec<u8>, [u8; 32], Vec<u8>);
 /// The packed `ReleaseDescriptor` (SEAM-17 §3.16.2 packed form, D1) with its 32-byte schema digest and the scope schema
 /// file's bytes: configless when `schema` is `None`, otherwise one `bucket_binding` scope with that schema. The
 /// self-verify then runs the agent's V9 on it (`main::write_package`).
-pub(crate) fn descriptor(package: &str, schema: Option<&Value>) -> Result<Described, Failure> {
+///
+/// (S2.9b) Each declared callback is one `callbacks[]` entry for that scope, of exactly the members the agent's lint
+/// takes: its name and kind, `input_schema_digest` over the scope schema file's bytes and `output_schema_digest` over
+/// its kind's output schema file's bytes ([`callback_output_schema`]), both the files `assemble_plugin` lists, and no
+/// dependencies. A configless worker declares none: the lint refuses callbacks on a configless descriptor.
+pub(crate) fn descriptor(
+    package: &str,
+    schema: Option<&Value>,
+    callbacks: &[DeclaredCallback],
+) -> Result<Described, Failure> {
     use nv_stx_package::json::jcs;
     let Some(schema) = schema else {
+        if !callbacks.is_empty() {
+            return Err(Failure::invalid(
+                "nv-stx-plugin.toml declares [callbacks] but the worker declares no settings (no #[config] type in \
+                 plugin!): a configuration callback needs the settings it checks or offers",
+            ));
+        }
         // Q5 packed form (SEAM-17 §3.16.2): never carries release_id or artifact_digest; the installer fills them
         let (d, digest) = configless_release_descriptor(package, SCOPE)
             .map_err(|e| Failure::internal(format!("configless descriptor: {e}")))?;
@@ -170,6 +187,20 @@ pub(crate) fn descriptor(package: &str, schema: Option<&Value>) -> Result<Descri
     let internal = |e: String| Failure::internal(format!("descriptor: {e}"));
     let scopes = json!([{"scope": SCOPE, "schema": schema}]);
     let digest = nv_stx_package::sha256(&jcs(&scopes).map_err(internal)?);
+    let scope_schema = jcs(schema).map_err(internal)?;
+    let input = format!("sha256:{}", hex(&nv_stx_package::sha256(&scope_schema)));
+    let mut entries = Vec::with_capacity(callbacks.len());
+    for c in callbacks {
+        let output = callback_output_schema(c.kind)?;
+        entries.push(json!({
+            "name": c.name,
+            "kind": c.kind,
+            "scope": SCOPE,
+            "input_schema_digest": input,
+            "output_schema_digest": format!("sha256:{}", hex(&nv_stx_package::sha256(&output))),
+            "dependencies": [],
+        }));
+    }
     let d = json!({
         "descriptor_version": "1",
         "schema_version": "1",
@@ -178,18 +209,81 @@ pub(crate) fn descriptor(package: &str, schema: Option<&Value>) -> Result<Descri
         "required_features": [],
         "scopes": scopes,
         "fields": [],
-        "callbacks": [],
+        "callbacks": entries,
         "configless": false,
     });
-    Ok((
-        jcs(&d).map_err(internal)?,
-        digest,
-        jcs(schema).map_err(internal)?,
-    ))
+    Ok((jcs(&d).map_err(internal)?, digest, scope_schema))
 }
 
 fn schema_path() -> String {
     format!("config/schemas/{SCOPE}.schema.json")
+}
+
+/// (S2.9b) SEAM-17 §3.16.7's default per-invocation budget, which every packed callback declares: the author manifest
+/// has no key for it (provisional `callbacks[].budget`).
+pub(crate) const CALLBACK_BUDGET: CallbackBudget = CallbackBudget {
+    cpu_ms: 200,
+    wall_ms: 2_000,
+    memory_bytes: 64 * 1024 * 1024,
+    output_bytes: 256 * 1024,
+};
+
+/// (S2.9b) The package path of a callback kind's output schema file.
+pub(crate) fn callback_output_path(kind: CallbackKind) -> &'static str {
+    match kind {
+        CallbackKind::Validate => "config/callbacks/validate.output.schema.json",
+        CallbackKind::Options => "config/callbacks/options.output.schema.json",
+    }
+}
+
+/// (S2.9b) The JCS bytes of a callback kind's output schema: the answer the broker accepts under SEAM-17 §3.16.7's
+/// interim bounds, as `nv-stx-plugin dev --callback` prints it. A verdict is `valid` with no findings, or not valid
+/// with 1-64 field findings; a page is at most 200 options, an optional next cursor and an optional revision.
+pub(crate) fn callback_output_schema(kind: CallbackKind) -> Result<Vec<u8>, Failure> {
+    let text = |min: u64, max: u64| json!({"type": "string", "minLength": min, "maxLength": max});
+    let schema = match kind {
+        CallbackKind::Validate => json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["valid", "field_errors"],
+            "properties": {
+                "valid": {"type": "boolean"},
+                "field_errors": {"type": "array", "maxItems": 64, "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["field_id", "code", "message"],
+                    "properties": {
+                        "field_id": text(1, 128),
+                        "code": {"type": "string", "minLength": 1, "maxLength": 64,
+                                 "pattern": "^[A-Za-z0-9_.-]+$"},
+                        "message": text(1, 256),
+                    },
+                }},
+            },
+        }),
+        CallbackKind::Options => json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["options"],
+            "properties": {
+                "options": {"type": "array", "maxItems": 200, "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["value", "label", "available"],
+                    "properties": {
+                        "value": text(1, 256),
+                        "label": text(1, 256),
+                        "available": {"type": "boolean"},
+                        "reason": {"type": ["string", "null"], "maxLength": 256},
+                    },
+                }},
+                "next_cursor": {"type": ["string", "null"], "minLength": 1, "maxLength": 512},
+                "options_revision": {"type": ["integer", "null"], "minimum": 1},
+            },
+        }),
+    };
+    nv_stx_package::json::jcs(&schema)
+        .map_err(|e| Failure::internal(format!("callback output schema: {e}")))
 }
 
 /// Builds the unsigned plugin package from one dist output and slice 1's `extension`/`privileges` (pure; no I/O).
@@ -252,7 +346,41 @@ pub(crate) fn assemble_plugin(
     // §3.16.2 packed form: a present package_id must equal the manifest's name, which V9 checks
     // WP-D1-08 task 2 (C1): a worker built with plugin!(.., config = T, ..) carries its bucket_binding schema
     let embedded = embedded_schema(d.binary)?;
-    let (desc, digest, scope_schema) = descriptor(&core.manifest.name, embedded.as_ref())?;
+    // S2.9b: the callbacks `[callbacks]` declares, written into the descriptor and the extension from the same files
+    let callbacks: Vec<DeclaredCallback> = checked
+        .get("callbacks")
+        .cloned()
+        .ok_or_else(|| Failure::internal("check output has no callbacks"))
+        .and_then(|c| {
+            serde_json::from_value(c)
+                .map_err(|e| Failure::internal(format!("check output callbacks: {e}")))
+        })?;
+    let (desc, digest, scope_schema) =
+        descriptor(&core.manifest.name, embedded.as_ref(), &callbacks)?;
+    let mut ext = ext;
+    let mut callback_files = Vec::with_capacity(callbacks.len());
+    let mut decls = Vec::with_capacity(callbacks.len());
+    let input_schema = SchemaRef {
+        path: schema_path(),
+        sha256: hex(&nv_stx_package::sha256(&scope_schema)),
+    };
+    for c in &callbacks {
+        let output = callback_output_schema(c.kind)?;
+        let path = callback_output_path(c.kind).to_owned();
+        decls.push(CallbackDecl {
+            name: c.name.clone(),
+            kind: c.kind,
+            input_schema: input_schema.clone(),
+            output_schema: SchemaRef {
+                path: path.clone(),
+                sha256: hex(&nv_stx_package::sha256(&output)),
+            },
+            budget: CALLBACK_BUDGET,
+        });
+        callback_files.push((path, FileMode::ReadOnly, output));
+    }
+    ext["callbacks"] = serde_json::to_value(&decls)
+        .map_err(|e| Failure::internal(format!("extension callbacks: {e}")))?;
     let sbom_path = format!("sbom/{}.cdx.json", d.artifact);
     let mut m = serde_json::to_value(&core.manifest)
         .map_err(|e| Failure::internal(format!("manifest: {e}")))?;
@@ -269,17 +397,20 @@ pub(crate) fn assemble_plugin(
         .ok_or_else(|| Failure::internal("check output has no privileges"))?;
     let manifest: ArtifactManifest = serde_json::from_value(m)
         .map_err(|e| Failure::internal(format!("plugin manifest: {e}")))?;
-    let files = vec![
+    let mut files = vec![
         (entry, FileMode::Executable, d.binary.to_vec()),
         (DESCRIPTOR_PATH.into(), FileMode::ReadOnly, desc),
         (schema_path(), FileMode::ReadOnly, scope_schema),
+    ];
+    files.extend(callback_files);
+    files.extend([
         (sbom_path, FileMode::ReadOnly, d.sbom.to_vec()),
         (
             RECORD_PATH.into(),
             FileMode::ReadOnly,
             d.build_record.to_vec(),
         ),
-    ];
+    ]);
     Ok(DevPackage {
         manifest,
         files,
@@ -807,9 +938,161 @@ mod tests {
         assert_eq!(embedded_schema(&elf()).unwrap(), None);
     }
 
+    /// The template's author manifest with `extra` appended, through `check` (pack's first step).
+    fn checked_with(name: &str, extra: &str) -> Result<Value, Failure> {
+        let files = crate::scaffold::render(name, "rust-multi-hook", None).unwrap();
+        let toml = files
+            .iter()
+            .find(|(p, _)| p.to_str() == Some("nv-stx-plugin.toml"))
+            .unwrap();
+        let text = format!("{}\n{extra}", std::str::from_utf8(&toml.1).unwrap());
+        crate::check::check_text(&text, true)
+    }
+
+    const BOTH_CALLBACKS: &str = "[callbacks.probe_validate]\nkind = \"validate\"\n[callbacks.probe_options]\nkind = \"options\"\n";
+
+    /// S2.9b, ALLOW: a configured worker whose author manifest declares a validate and an options callback packs both,
+    /// as `extension.callbacks[]` entries whose schema references resolve to listed files with those files' SHA-256,
+    /// and as descriptor `callbacks[]` entries whose digests are the same files' (spelled here as `sha256:` + hex of the
+    /// bytes, independently of `descriptor`). The self-verify (V8-V12, with the agent's own descriptor lint at V9)
+    /// admits the package.
+    #[test]
+    fn s29b_declared_callbacks_pack_into_the_extension_and_the_descriptor() {
+        let bin = with_schema(&elf(), PROBE_SCHEMA);
+        let c = checked_with("demo", BOTH_CALLBACKS).unwrap();
+        let pkg = assemble("demo", &bin, &record("demo", &bin), EMPTY_INV, &c).unwrap();
+        let paths: Vec<&str> = pkg.files.iter().map(|(p, _, _)| p.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "bin/demo",
+                "config/descriptor.json",
+                "config/schemas/bucket_binding.schema.json",
+                "config/callbacks/options.output.schema.json",
+                "config/callbacks/validate.output.schema.json",
+                "sbom/demo.cdx.json",
+                "provenance/build-record.v1.json",
+            ]
+        );
+        let file = |p: &str| {
+            pkg.files
+                .iter()
+                .find(|(f, _, _)| f == p)
+                .unwrap_or_else(|| panic!("{p} is not packed"))
+                .2
+                .clone()
+        };
+        let sha = |p: &str| hex(&sha256(&file(p)));
+        // the output schemas are JSON objects
+        for p in [
+            "config/callbacks/options.output.schema.json",
+            "config/callbacks/validate.output.schema.json",
+        ] {
+            let v: Value = serde_json::from_slice(&file(p)).unwrap();
+            assert_eq!(v["type"], "object", "{p}");
+        }
+        let ext = pkg.manifest.extension.as_ref().unwrap();
+        let budget = json!({"cpu_ms": 200, "wall_ms": 2000, "memory_bytes": 67_108_864, "output_bytes": 262_144});
+        let input = "config/schemas/bucket_binding.schema.json";
+        let (vout, oout) = (
+            "config/callbacks/validate.output.schema.json",
+            "config/callbacks/options.output.schema.json",
+        );
+        assert_eq!(
+            ext["callbacks"],
+            json!([
+                {"name": "probe_options", "kind": "options",
+                 "input_schema": {"path": input, "sha256": sha(input)},
+                 "output_schema": {"path": oout, "sha256": sha(oout)}, "budget": budget},
+                {"name": "probe_validate", "kind": "validate",
+                 "input_schema": {"path": input, "sha256": sha(input)},
+                 "output_schema": {"path": vout, "sha256": sha(vout)}, "budget": budget},
+            ])
+        );
+        let d: Value = serde_json::from_slice(&file(DESCRIPTOR_PATH)).unwrap();
+        let digest = |p: &str| format!("sha256:{}", sha(p));
+        assert_eq!(
+            d["callbacks"],
+            json!([
+                {"name": "probe_options", "kind": "options", "scope": "bucket_binding",
+                 "input_schema_digest": digest(input), "output_schema_digest": digest(oout),
+                 "dependencies": []},
+                {"name": "probe_validate", "kind": "validate", "scope": "bucket_binding",
+                 "input_schema_digest": digest(input), "output_schema_digest": digest(vout),
+                 "dependencies": []},
+            ])
+        );
+        // the scope schema file is still the embedded schema's bytes
+        assert_eq!(file(input), PROBE_SCHEMA);
+        let (bytes, digest, m) = bytes_of(pkg);
+        // the writer's files[] holds the same digests the references name
+        for f in &m.files {
+            if f.path.starts_with("config/") && f.path != DESCRIPTOR_PATH {
+                assert!(
+                    ext_refs(&m).contains(&(f.path.clone(), f.sha256.clone())),
+                    "{}",
+                    f.path
+                );
+            }
+        }
+        assert_eq!(verify(&bytes, digest, &m), Ok(()));
+    }
+
+    /// Every (path, sha256) an `extension.callbacks[]` schema reference names.
+    fn ext_refs(m: &ArtifactManifest) -> Vec<(String, String)> {
+        let ext = m.extension.as_ref().unwrap();
+        ext["callbacks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|c| [&c["input_schema"], &c["output_schema"]])
+            .map(|r| {
+                (
+                    r["path"].as_str().unwrap().to_owned(),
+                    r["sha256"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    /// S2.9b, DENY: a callback on a configless worker (no `#[config]`) never packs, since the descriptor lint refuses
+    /// callbacks on a configless descriptor; an unknown key or kind in `[callbacks.x]`, or a second callback of one
+    /// kind, stops `pack` at its first step. PRESERVE: the same configless worker without callbacks packs.
+    #[test]
+    fn s29b_a_callback_pack_cannot_write_is_refused() {
+        let bin = elf();
+        let c = checked_with("demo", "[callbacks.probe_validate]\nkind = \"validate\"\n").unwrap();
+        let e = assemble("demo", &bin, &record("demo", &bin), EMPTY_INV, &c)
+            .err()
+            .expect("a configless worker with a callback is refused");
+        assert_eq!(e.kind, ErrorKind::ValidationFailed, "{e}");
+        assert!(e.to_string().contains("no settings"), "{e}");
+        assert!(
+            descriptor(
+                "demo",
+                None,
+                &serde_json::from_value::<Vec<DeclaredCallback>>(c["callbacks"].clone()).unwrap()
+            )
+            .is_err()
+        );
+        for bad in [
+            "[callbacks.x]\nkind = \"validate\"\nbudget = 1\n",
+            "[callbacks.x]\nkind = \"preview\"\n",
+            "[callbacks.x]\nkind = \"validate\"\n[callbacks.y]\nkind = \"validate\"\n",
+        ] {
+            assert_eq!(
+                checked_with("demo", bad).err().map(|e| e.kind),
+                Some(ErrorKind::ValidationFailed),
+                "{bad}"
+            );
+        }
+        let c = checked_with("demo", "").unwrap();
+        assert!(assemble("demo", &bin, &record("demo", &bin), EMPTY_INV, &c).is_ok());
+    }
+
     #[test]
     fn descriptor_is_the_packed_form() {
-        let (bytes, digest, schema) = descriptor("demo", None).unwrap();
+        let (bytes, digest, schema) = descriptor("demo", None, &[]).unwrap();
         assert_eq!(schema, CONFIGLESS_SCHEMA);
         let d: Value = serde_json::from_slice(&bytes).unwrap();
         assert!(d.get("release_id").is_none() && d.get("artifact_digest").is_none());
