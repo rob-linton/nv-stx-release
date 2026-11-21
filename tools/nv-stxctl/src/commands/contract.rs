@@ -225,6 +225,22 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     ),
     allow(
         Registry,
+        "tenants.plugin_installations.enable",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7's tenant installation \
+         enable, task 3 lend)",
+    ),
+    allow(
+        Registry,
+        "tenants.plugin_installations.disable",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7's tenant installation \
+         disable, task 3 lend)",
+    ),
+    allow(
+        Registry,
         "namespaces.restores.create",
         ApiCallOnly,
         Some("a later slice"),

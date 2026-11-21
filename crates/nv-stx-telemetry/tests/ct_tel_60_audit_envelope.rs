@@ -1186,6 +1186,36 @@ impl Flat {
                     f.b(&format!("{p}allowed_hooks"), &x.allowed_hooks);
                     f.u(&format!("{p}generation"), x.generation);
                 }
+                Some(Details::ExtTenantInstallationEnabled(x)) => {
+                    let p = f.m("details.ext_tenant_installation_enabled");
+                    f.b(&format!("{p}installation_id"), &x.installation_id);
+                    f.b(&format!("{p}tenant_id"), &x.tenant_id);
+                    f.u(
+                        &format!("{p}old_desired_state"),
+                        u64::from(x.old_desired_state),
+                    );
+                    f.u(
+                        &format!("{p}new_desired_state"),
+                        u64::from(x.new_desired_state),
+                    );
+                    f.u(&format!("{p}generation"), x.generation);
+                    f.b(&format!("{p}release_digest"), &x.release_digest);
+                }
+                Some(Details::ExtTenantInstallationDisabled(x)) => {
+                    let p = f.m("details.ext_tenant_installation_disabled");
+                    f.b(&format!("{p}installation_id"), &x.installation_id);
+                    f.b(&format!("{p}tenant_id"), &x.tenant_id);
+                    f.u(
+                        &format!("{p}old_desired_state"),
+                        u64::from(x.old_desired_state),
+                    );
+                    f.u(
+                        &format!("{p}new_desired_state"),
+                        u64::from(x.new_desired_state),
+                    );
+                    f.u(&format!("{p}generation"), x.generation);
+                    f.b(&format!("{p}release_digest"), &x.release_digest);
+                }
                 Some(Details::ExtInstallationInstalled(x)) => {
                     let p = f.m("details.ext_installation_installed");
                     f.s(&format!("{p}instance"), &x.instance);

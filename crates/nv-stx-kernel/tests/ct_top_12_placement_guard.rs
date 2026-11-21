@@ -145,6 +145,7 @@ fn ct_top_12_a_stale_cluster_epoch_is_rejected() {
     assert_eq!(f.rejected().check(), 1);
 }
 
+/// CT-TOP-12, and CT-RPC-40 (unit part): a placement at a stale topology generation is rejected.
 #[test]
 fn ct_top_12_a_stale_topology_generation_is_rejected() {
     let mut f = Fixture::new();

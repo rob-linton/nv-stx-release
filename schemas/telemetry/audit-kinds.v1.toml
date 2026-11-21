@@ -622,6 +622,37 @@ details_schema = "audit-event.v1.proto#ExtBindingConfigUpdated"
 owner_seam     = "SEAM-16"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1083 (audit before acknowledgment); PCFG §4 L91 (configuration persists with its audit); SEAM-17 §3.16.6 step 10"
 
+# `tenant_installation.enabled` (S2.7 task 3 lend; nv-stx3 as SEAM-18 owner, 19 Nov 2026, code first under pilot): POST
+# /v1/tenants/{tenant_id}/plugin-installations/{installation_id}/enable set a tenant installation (0x07) desired Enabled,
+# in the same CP-019 transaction as the row and its AdminIdempotency record (A1, administrative T2, written only by
+# append_admin_audit; no answer before the commit, INV-TEL-02). `action` 137 = `tenants.plugin_installations.enable`;
+# the actor is the tenant root; the target is the installation (resource_kind "tenant_installation"), as for
+# `ext.tenant_installation.created`. Details: the installation, its tenant, the desired state before and after, the
+# record's generation after the write and the pinned release; no secret and no config body. A request that found the
+# installation already in that state writes the row unchanged (no new generation) and this event with old = new, so its
+# 200 carries its audit reference (SEAM-17 INV-MGT-12). A refused enable writes no event.
+[[kind]]
+code           = 0x00080017
+name           = "ext.tenant_installation.enabled"
+stream         = "administrative"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ExtTenantInstallationEnabled"
+owner_seam     = "SEAM-16"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1083 (audit before acknowledgment); SEAM-16 §3.7.2 (installation lifecycle)"
+
+# `tenant_installation.disabled` (S2.7 task 3 lend; nv-stx3 as SEAM-18 owner, 19 Nov 2026, code first under pilot): POST
+# .../plugin-installations/{installation_id}/disable set a tenant installation desired Disabled, as
+# `ext.tenant_installation.enabled`. `action` 138 = `tenants.plugin_installations.disable`. The installation's bindings
+# are never written by it. Disabling keeps every earlier audit event (INV-TEL-42).
+[[kind]]
+code           = 0x00080018
+name           = "ext.tenant_installation.disabled"
+stream         = "administrative"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ExtTenantInstallationDisabled"
+owner_seam     = "SEAM-16"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §20 L1511 (disabling commits a new generation); SEAM-16 §3.7.2 (installation lifecycle)"
+
 # `installed` (S2.7 3e B1; nv-stx3's SEAM-18 allocation of 16 November 2026; 0x0008000C-0x00080010 are held by other
 # slices): the plugin form of POST /v1/system/plugin-installations journalled a plugin installation's 0x8032 version-5
 # `installed` record (state 6, InstallStateCode INSTALLED), in the same host-journal batch as that record and its

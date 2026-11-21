@@ -335,6 +335,8 @@ const DETAILS: Shape = Shape {
         (kinds::EXT_JOB_FINISHED, &LEAF),
         (kinds::EXT_HOOK_DENIED, &LEAF),
         (kinds::EXT_JOB_REPLAYED, &LEAF),
+        (kinds::EXT_TENANT_INSTALLATION_ENABLED, &LEAF),
+        (kinds::EXT_TENANT_INSTALLATION_DISABLED, &LEAF),
         (kinds::DEP_UPGRADE_PLANNED, &MGT_MEMBER),
         (kinds::DEP_UPGRADE_STARTED, &MGT_MEMBER),
         (kinds::DEV_OS_ACTION_RECONCILED, &MGT_MEMBER),
@@ -477,6 +479,8 @@ fn member_number(d: &Details) -> u32 {
         Details::ExtJobFinished(_) => kinds::EXT_JOB_FINISHED,
         Details::ExtHookDenied(_) => kinds::EXT_HOOK_DENIED,
         Details::ExtJobReplayed(_) => kinds::EXT_JOB_REPLAYED,
+        Details::ExtTenantInstallationEnabled(_) => kinds::EXT_TENANT_INSTALLATION_ENABLED,
+        Details::ExtTenantInstallationDisabled(_) => kinds::EXT_TENANT_INSTALLATION_DISABLED,
         Details::DepUpgradePlanned(_) => kinds::DEP_UPGRADE_PLANNED,
         Details::DepUpgradeStarted(_) => kinds::DEP_UPGRADE_STARTED,
         Details::DevOsActionReconciled(_) => kinds::DEV_OS_ACTION_RECONCILED,
@@ -1213,6 +1217,24 @@ fn tenant_installation_created_ok(
         "details.allowed_hooks",
     )?;
     ensure(t.generation >= 1, "details.generation")
+}
+
+/// `ExtTenantInstallationEnabled` and `ExtTenantInstallationDisabled` (S2.7 task 3 lend; nv-stx3's SEAM-18 answer of 19
+/// November 2026): the installation and tenant IDs (16 bytes, not all-zero), the desired state before (1 `Enabled` or 2
+/// `Disabled`) and after (`new`: the kind's own), the record's generation after (at least 1) and the pinned release (32
+/// bytes, not all-zero). Nothing else.
+fn tenant_installation_changed_ok(
+    (installation, tenant, release): (&[u8], &[u8], &[u8]),
+    (old, new): (u32, u32),
+    generation: u64,
+    want: u32,
+) -> Result<(), AuditCodecError> {
+    ensure(id16(installation), "details.installation_id")?;
+    ensure(id16(tenant), "details.tenant_id")?;
+    ensure(matches!(old, 1 | 2), "details.old_desired_state")?;
+    ensure(new == want, "details.new_desired_state")?;
+    ensure(generation >= 1, "details.generation")?;
+    ensure(digest32(release), "details.release_digest")
 }
 
 /// `top.membership.changed` (S6.23 M6b; nv-stx3's rulings of 16 November 2026): the status is PROVISIONAL, FINAL or
@@ -2219,6 +2241,18 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             (b.from_state, b.to_state),
             (b.binding_generation, b.binding_set_generation),
             &[3, 4, 5, 6],
+        ),
+        Details::ExtTenantInstallationEnabled(t) => tenant_installation_changed_ok(
+            (&t.installation_id, &t.tenant_id, &t.release_digest),
+            (t.old_desired_state, t.new_desired_state),
+            t.generation,
+            1,
+        ),
+        Details::ExtTenantInstallationDisabled(t) => tenant_installation_changed_ok(
+            (&t.installation_id, &t.tenant_id, &t.release_digest),
+            (t.old_desired_state, t.new_desired_state),
+            t.generation,
+            2,
         ),
         Details::ExtBindingConfigUpdated(b) => binding_config_updated_ok(b),
         Details::ExtInstallationFailed(c) => {

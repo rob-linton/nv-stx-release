@@ -211,6 +211,25 @@ fn scope_for(
     namespace: u8,
     bucket_admin: Option<nv_stx_types::context::OperationCode>,
 ) -> Result<MetadataScope, String> {
+    scope_within(tenant, namespace, bucket_admin, Duration::from_secs(60))
+}
+
+/// S24's scope deadline. Its fixed waits alone are about 68.5 s at test timings (history 2 s): history + 1 s twice,
+/// the 8 s hold, the below-gc probe's 40 s cap, the 9.5 s lease lapse and history + 3 s before the sweep, plus its
+/// TiKV calls. With the 60 s of [`scope`], a run whose probe reaches its cap (TiKV not yet collected after 40 s) hits
+/// the deadline before the post-fence `read_snapshot`, which then answers `MD_DEADLINE` (read_snapshot.rs checks the
+/// deadline first) instead of the `MD_AUTHORITY_UNAVAILABLE` it tests (card row s0112c, fsp01-bf3, 21 Nov 2026:
+/// "after 40.1 s answered v1"). x86 runs collect early and never reach it.
+#[cfg(feature = "test-doubles")]
+const S24_SCOPE_DEADLINE: Duration = Duration::from_secs(180);
+
+/// [`scope_for`] with a deadline `within` from now.
+fn scope_within(
+    tenant: u8,
+    namespace: u8,
+    bucket_admin: Option<nv_stx_types::context::OperationCode>,
+    within: Duration,
+) -> Result<MetadataScope, String> {
     let t = ids(TenantId::from_bytes([tenant; 16]), "tenant")?;
     Ok(MetadataScope::for_test(TestScopeParts {
         tenant: t,
@@ -227,7 +246,7 @@ fn scope_for(
         },
         policy_generation: PolicyGeneration::new(4).ok_or("policy generation")?,
         namespace_epoch: NamespaceEpoch::new(2).ok_or("namespace epoch")?,
-        deadline: Deadline::after(Instant::now(), Duration::from_secs(60)),
+        deadline: Deadline::after(Instant::now(), within),
         bucket_admin,
     }))
 }
@@ -3591,10 +3610,10 @@ pub(crate) async fn run(
     // S24 last, after S27: its GC call cleans up locks across the whole keyspace (S27's crash cases are done by then)
     // and moves PD's GC safe point to about now
     #[cfg(feature = "test-doubles")]
-    // on a fresh scope: S27 runs longer than the shared scope's deadline
+    // on a fresh scope: S27 runs longer than the shared scope's deadline; S24's own, longer than its worst case
     out.push((
         "s24_mvcc_safe_point",
-        match scope(1, 2) {
+        match scope_within(1, 2, None, S24_SCOPE_DEADLINE) {
             Ok(fresh) => s24_mvcc_safe_point(raw, &fresh).await,
             Err(e) => Err(e),
         },
