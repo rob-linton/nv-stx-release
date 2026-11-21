@@ -8,8 +8,11 @@
 //!   (`METHOD_UNSUPPORTED`). Every PEER envelope passes the §3.4 header checks, names its namespace in `scope`, carries
 //!   the commit in `ids.commit_id` and lists bit 6 in `required`.
 //! - **Payload.** The records ride inline in the `StageProtected` frame under the declared TCP compat profile (XO
-//!   ruling Q1): at most [`MAX_STAGE_RECORDS`] records of at most [`MAX_STAGED_PAYLOAD`] bytes each, and the frame as a
-//!   whole within the session's `max_frame_body` (the frame layer refuses a larger one before reading it).
+//!   ruling Q1): at most [`MAX_STAGE_RECORDS`] records of at most [`MAX_STAGED_PAYLOAD`] bytes each, and the whole
+//!   body, and the whole `Envelope`, within [`FRAME_BODY_MAX`] (64 KiB). Only a CompleteMultipartUpload `Dispatch` and
+//!   a `WindowPosted` EVENT may exceed that bound; any other larger frame ends the session (INV-RPC-28,
+//!   `exec::body_within_bound`), so validation refuses an oversized stage before it reaches the wire. Larger payloads
+//!   take S2b's windowed form (not built yet).
 //! - **Receipts.** [`validate_stage_receipt`] is the coordinator's check of a `StageReceipt` (the S4 client): it names
 //!   the stage, the target node the coordinator dialled, one receipt per record in order, each naming that node, and
 //!   each record's synced digest equal to the digest the coordinator sent.
@@ -18,8 +21,9 @@
 //! generation and the write itself are the target service's (`nv-stx-storage` `exec::peer_stage`).
 
 use nv_stx_types::topology::ServiceRole;
+use prost::Message;
 
-use crate::exec::{ExecError, ID_LEN, service, validate_header};
+use crate::exec::{ExecError, FRAME_BODY_MAX, ID_LEN, service, validate_header};
 use crate::features::{Feature, FeatureSet};
 use crate::proto;
 use crate::proto::peer as pp;
@@ -56,14 +60,31 @@ pub mod state {
 
 /// The most records one `StageProtected` carries (the SEAM-14 `ReplicaWrite` token's bound).
 pub const MAX_STAGE_RECORDS: usize = 128;
-/// The largest inline record payload: 1 MiB, the hard frame bound (the session's `max_frame_body` bounds the frame).
-pub const MAX_STAGED_PAYLOAD: usize = 1024 * 1024;
 /// The most TLVs one staged record carries.
 pub const MAX_STAGED_TLVS: usize = 16;
 /// The largest TLV value.
 pub const MAX_TLV_VALUE: usize = 4096;
 /// The SEAM-14 token bound (`MAX_TOKEN_LEN`).
 pub const MAX_CAPABILITY: usize = 4096;
+/// The frame body bound a `StageProtected` REQUEST must fit (SEAM-08 INV-RPC-28: no exception for PEER).
+const FRAME_MAX: usize = FRAME_BODY_MAX as usize;
+/// Room left for the `Envelope` around the body: service, method, required/optional features, ids, scope, budget,
+/// trace, config generation, ext, and the body's own tag and length.
+pub const STAGE_ENVELOPE_RESERVE: usize = 2048;
+/// A `StageProtected`'s fields but its records, at their bounds: `stage_id` and `allocation` (16 + tag and length,
+/// 18 each), `role` and `index` (u32 varint + tag, 6 each), the two generations (u64 varint + tag, 11 each) and the
+/// capability at [`MAX_CAPABILITY`] (+ tag and a 2-byte length).
+pub const STAGE_FIXED_MAX: usize = 2 * 18 + 2 * 6 + 2 * 11 + (MAX_CAPABILITY + 3);
+/// One staged record's fields but its payload bytes and TLVs: `record_id`, `security_domain` and `staging_lease` (18
+/// each), `kind` (6), `logical_length` (11), the representation (eight u32 fields at 6 + tag and length: 50),
+/// `payload_sha256` (34), the payload's tag and 3-byte length (4) and the record's own tag and 3-byte length (4).
+pub const STAGED_RECORD_FIXED_MAX: usize = 3 * 18 + 6 + 11 + (8 * 6 + 2) + 34 + 4 + 4;
+/// The largest inline record payload, derived: what one TLV-free record can carry in [`FRAME_BODY_MAX`] (64 KiB) after
+/// the envelope reserve, the stage's fixed fields with a maximal capability and the record's own metadata (65,536 -
+/// 2,048 - 4,169 - 163 = 59,156 bytes). The whole body and envelope are checked against [`FRAME_BODY_MAX`] as well
+/// (TLVs and further records count there). A larger payload takes S2b's windowed form (not built yet).
+pub const MAX_STAGED_PAYLOAD: usize =
+    FRAME_MAX - STAGE_ENVELOPE_RESERVE - STAGE_FIXED_MAX - STAGED_RECORD_FIXED_MAX;
 /// A SHA-256 digest.
 pub const SHA256_LEN: usize = 32;
 /// The SEAM-04 kind-1 locator encoding's length.
@@ -213,6 +234,13 @@ pub fn validate_stage_protected(b: &pp::StageProtected) -> Result<()> {
         }
         seen.push(rid);
     }
+    // SEAM-08 INV-RPC-28: the whole inline body fits one frame with the envelope's reserve; a larger REQUEST would end
+    // the session at the receiver, so the sender refuses it here
+    if b.encoded_len() > FRAME_MAX - STAGE_ENVELOPE_RESERVE {
+        return Err(ExecError::Length {
+            field: "stage_protected",
+        });
+    }
     Ok(())
 }
 
@@ -256,6 +284,12 @@ pub fn validate_peer_envelope(
     match (e.method, e.body.as_ref()) {
         (method::STAGE_PROTECTED, Some(Body::StageProtected(b))) => {
             validate_stage_protected(b)?;
+            // SEAM-08 INV-RPC-28: and the whole envelope (the frame body) within FRAME_BODY_MAX
+            if e.encoded_len() > FRAME_MAX {
+                return Err(ExecError::Length {
+                    field: "frame body",
+                });
+            }
             Ok(PeerRequest::StageProtected { commit_id, body: b })
         }
         (method::ABANDON_STAGE, Some(Body::AbandonStage(b))) => {

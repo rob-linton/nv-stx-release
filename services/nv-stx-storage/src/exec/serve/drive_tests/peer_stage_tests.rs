@@ -91,8 +91,10 @@ fn pg(n: u64) -> PlacementGeneration {
     PlacementGeneration::new(n).unwrap()
 }
 
+/// 16 KiB: two records and the stage's metadata fit one 64 KiB frame body (SEAM-08 INV-RPC-28,
+/// `nv_stx_rpc::peer::MAX_STAGED_PAYLOAD`).
 fn payload(n: u8) -> Vec<u8> {
-    (0..65_536u32)
+    (0..16_384u32)
         .map(|i| (i as u8).wrapping_mul(31).wrapping_add(n))
         .collect()
 }

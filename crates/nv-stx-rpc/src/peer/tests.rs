@@ -294,7 +294,13 @@ fn s432_s2_peer_envelope_checks_both_halves() {
         ("repeated record", |b| b.records[1].record_id = vec![1; 16], "Inconsistent"),
         ("kind 5", |b| b.records[0].kind = 5, "BadCode"),
         ("empty payload", |b| b.records[0].payload.clear(), "Length"),
-        ("payload over 1 MiB", |b| b.records[0].payload = vec![1; MAX_STAGED_PAYLOAD + 1], "Length"),
+        ("payload over the derived bound", |b| b.records[0].payload = vec![1; MAX_STAGED_PAYLOAD + 1], "Length"),
+        ("payload of 64 KiB + 1", |b| b.records[0].payload = vec![1; 64 * 1024 + 1], "Length"),
+        // each record within its bounds, the body over FRAME_BODY_MAX: 2 records of MAX_STAGED_PAYLOAD
+        ("body over 64 KiB", |b| {
+            b.records[0].payload = vec![1; MAX_STAGED_PAYLOAD];
+            b.records[1].payload = vec![2; MAX_STAGED_PAYLOAD];
+        }, "Length"),
         ("short digest", |b| b.records[0].payload_sha256 = vec![1; 31], "Length"),
         ("no representation", |b| b.records[0].representation = None, "Missing"),
         ("logical 0", |b| b.records[0].logical_length = 0, "Zero"),
@@ -306,10 +312,19 @@ fn s432_s2_peer_envelope_checks_both_halves() {
         let e = envelope(method::STAGE_PROTECTED, Req::StageProtected(b));
         assert_eq!(name(&e, negotiated()), *want, "{what}");
     }
-    // PRESERVE at the bounds: 128 records and a 1 MiB payload
+    // PRESERVE at the derived bound: one TLV-free record of MAX_STAGED_PAYLOAD under a maximal capability passes, and
+    // its whole envelope fits FRAME_BODY_MAX (the derivation holds: the receiver's INV-RPC-28 bound never fires)
+    let mut b = stage();
+    b.records.truncate(1);
+    b.records[0].tlvs.clear();
+    b.capability = vec![0xCA; MAX_CAPABILITY];
+    b.records[0].payload = vec![1; MAX_STAGED_PAYLOAD];
+    let e = envelope(method::STAGE_PROTECTED, Req::StageProtected(b));
+    assert!(e.encoded_len() <= crate::exec::FRAME_BODY_MAX as usize);
+    assert_eq!(name(&e, negotiated()), "ok");
+    // PRESERVE: 128 records
     let mut b = stage();
     b.records = (1..=128u8).map(record).collect();
-    b.records[0].payload = vec![1; MAX_STAGED_PAYLOAD];
     let e = envelope(method::STAGE_PROTECTED, Req::StageProtected(b));
     assert_eq!(name(&e, negotiated()), "ok");
 }
