@@ -246,6 +246,30 @@ pub fn inventory_part_key(seq: u64, checkpoint: &CheckpointId, part: u32) -> Str
     )
 }
 
+/// (S4.18 T2-1e, the SEAM-24 owner's ruling R-e2) The key of part `part` of record `record_id`'s DataRecord image:
+/// `rec/<rid_hex[0..2]>/<rid_hex>/<part:08x>.rc`, repository-wide (never under an attempt's prefix), written once and
+/// reused by every later checkpoint that holds the record.
+#[must_use]
+pub fn data_record_key(record_id: &[u8; 16], part: u32) -> String {
+    let rid = format!("{:032x}", u128::from_be_bytes(*record_id));
+    format!("rec/{}/{rid}/{part:08x}.rc", &rid[..2])
+}
+
+/// The record ID and part a `rec/` key names, when it is exactly [`data_record_key`]'s form (lowercase hex, the fan-out
+/// segment the ID's first two digits, a non-zero ID); `None` for any other key.
+#[must_use]
+pub fn data_record_of(key: &str) -> Option<([u8; 16], u32)> {
+    let ["rec", fan, rid, f] = key.split('/').collect::<Vec<_>>()[..] else {
+        return None;
+    };
+    let id = u128::from_str_radix(lower_hex(rid, 32)?, 16).ok()?;
+    if id == 0 || rid.get(..2) != Some(fan) {
+        return None;
+    }
+    let part = u32::from_str_radix(lower_hex(f.strip_suffix(".rc")?, 8)?, 16).ok()?;
+    Some((id.to_be_bytes(), part))
+}
+
 /// The kind a key under the repository root holds (SEAM-24 §3.10.1), the checkpoint sequence the key names when it
 /// names one (`ckpt/`, `snap/`, `inv/`), and the attempt's `CheckpointId` when it names one (the manifest, snapshot and
 /// inventory keys; never the seal, which is per accepted sequence). `None` for a key outside the table, including the
@@ -275,7 +299,8 @@ pub fn key_kind(key: &str) -> Option<RepositoryKey> {
             let (seq, ck) = attempt_of(s)?;
             Some((ObjectKind::InventoryPart, Some(seq), Some(ck)))
         }
-        ["rec", _, f] if f.ends_with(".rc") => Some((ObjectKind::DataRecord, None, None)),
+        // (S4.18 T2-1e, R-e2) a DataRecord is stored in parts, each under its record's key
+        ["rec", ..] => data_record_of(key).map(|_| (ObjectKind::DataRecord, None, None)),
         ["ledger", f] if f.ends_with(".pl") => Some((ObjectKind::LedgerEntry, None, None)),
         ["sync", _, f] if f.ends_with(".ss") => Some((ObjectKind::SyncSegment, None, None)),
         _ => None,
