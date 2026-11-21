@@ -2689,6 +2689,12 @@ fn check_feature_grants(ws: &Workspace, layers: &Layers) -> Findings {
                          {BACKUP_READ_MINT_GRANTEE} alone (S4.18 B3a)"
                     ));
                 }
+                if name != REPLICA_WRITE_MINT && list.iter().any(|x| x == REPLICA_WRITE_MINT) {
+                    f.err(format!(
+                        "INV-WS-40: {KERNEL} feature {name} implies {REPLICA_WRITE_MINT}, granted to \
+                         {REPLICA_WRITE_MINT_GRANTEE} alone (S4.32 S2)"
+                    ));
+                }
                 // S3.6 slice 1a: nor `tenant-create-mint`; the two tenant funnels' features never imply each other
                 if name != TENANT_CREATE_MINT && list.iter().any(|x| x == TENANT_CREATE_MINT) {
                     f.err(format!(

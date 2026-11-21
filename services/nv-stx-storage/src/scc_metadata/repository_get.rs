@@ -85,7 +85,7 @@ struct GetBody {
 
 /// A read's request, checked before anything is read (module docs step 1).
 #[derive(Clone, Debug)]
-struct GetInput {
+pub(super) struct GetInput {
     scope: NamespaceScope,
     principal: PrincipalContext,
     principal_state_generation: u64,
@@ -93,6 +93,32 @@ struct GetInput {
     repository: RepositoryId,
     key: String,
     request_id: RequestId,
+}
+
+impl GetInput {
+    /// (S4.18 T4-1c) One of the three objects a restore's planning reads (`super::restores`), in the same form as a
+    /// verify's read: the policy's own Destination and repository (CP-019's owner-checked read, never the request's;
+    /// the SEAM-14 condition (1)), a key the planner built from `nv_stx_backup::verify`'s table, and the restore
+    /// dispatch's request ID, which the minted context carries (nv-stx's ruling R5b: the read is the restore's).
+    pub(super) fn for_restore(
+        scope: NamespaceScope,
+        principal: PrincipalContext,
+        principal_state_generation: u64,
+        dest_id: [u8; 16],
+        repository: RepositoryId,
+        key: String,
+        request_id: RequestId,
+    ) -> Self {
+        Self {
+            scope,
+            principal,
+            principal_state_generation,
+            dest_id,
+            repository,
+            key,
+            request_id,
+        }
+    }
 }
 
 fn hex16(s: &str) -> Option<[u8; 16]> {
@@ -240,11 +266,12 @@ fn loopback_target(
     Some((profile.bucket, full, profile.prefix))
 }
 
-/// Steps 2-4 of the module docs for an already parsed request.
+/// Steps 2-4 of the module docs for an already parsed request. (S4.18 T4-1c) Also the restore planner's one path to a
+/// repository object (`super::restores`): the backup read mint's call site stays here alone (check-layers).
 ///
 /// # Errors
 /// The registered code to answer.
-async fn authorize<S: PolicyStateStore, G: GuardStandIns>(
+pub(super) async fn authorize<S: PolicyStateStore, G: GuardStandIns>(
     deps: &Deps<'_, S, G>,
     input: &GetInput,
     deadline: Deadline,

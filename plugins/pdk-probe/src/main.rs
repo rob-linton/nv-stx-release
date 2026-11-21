@@ -11,6 +11,12 @@
 //!   Neither answer changes the acknowledged PUT (SEAM-16 INV-EXT-24), and a host that refuses the telemetry calls
 //!   never turns the acknowledgement into an error.
 //!
+//! Two configuration callbacks (S2.9b), which its author manifest declares as `[callbacks.*]` for `pack`:
+//! - `config.validate` refuses a `bucket_binding` candidate in `enforce` mode whose `max_id_len` is under 8, a rule the
+//!   schema cannot state; every other candidate is valid.
+//! - `config.options` answers the choices of `mode`; any other field has no dynamic choices (an unavailable resolver,
+//!   never an empty page).
+//!
 //! The worker sees request metadata only, never object bytes (SEAM-16 INV-EXT-32). `plugin!` generates `main`, which
 //! speaks `nvwk/1` to the broker on fd 3.
 #![forbid(unsafe_code)]
@@ -21,8 +27,9 @@ use nv_stx_plugin_sdk::prelude::*;
 const PROBE_KEY: &str = "probe-id";
 
 /// The probe's bucket-binding settings (WP-D1-08 task 2): one enum, one bounded integer with a step and one optional
-/// string, in the subset the agent admits today. The dynamic-choice callback waits for that subset to widen (the
-/// agent's descriptor lint admits `callbacks: []` only; SEAM-17). Slice C1 declared and packed them; since slice C2
+/// string, in the subset the agent admits today. Since S2.9b the probe's [`probe_validate`] and [`probe_options`]
+/// callbacks check and offer them (the descriptor lint admits `validate` and `options`). Slice C1 declared and packed
+/// them; since slice C2
 /// (S2.7) the `put.admit` gate reads the bound binding's values from [`MetadataContext::config_json`]
 /// ([`Settings::from_json`]).
 #[config]
@@ -310,11 +317,104 @@ fn observe_committed(ev: &CommittedEvent) -> Result<(), Reason> {
     }
 }
 
+/// The shortest `max_id_len` the `enforce` mode takes (S2.9b): a shorter bound refuses nearly every real id.
+const ENFORCE_MIN_ID_LEN: u32 = 8;
+/// The finding code of a `max_id_len` under [`ENFORCE_MIN_ID_LEN`] in `enforce` mode.
+const TOO_SHORT_FOR_ENFORCE: &str = "TOO_SHORT_FOR_ENFORCE";
+/// Its message: fixed text, never built from the candidate's values.
+const TOO_SHORT_MESSAGE: &str = "enforce mode takes a max_id_len of 8 or more";
+/// The author error when a candidate value cannot be read: the validator is then unavailable, never valid.
+const UNREADABLE_CANDIDATE: &str = "the candidate settings are unreadable";
+
+/// One JSON text the broker sends as a candidate value, read whole by `read`: `Err` for anything else.
+fn read_json<T>(text: &str, read: impl FnOnce(&mut Reader<'_>) -> Result<T, ()>) -> Result<T, ()> {
+    let mut r = Reader {
+        b: text.as_bytes(),
+        i: 0,
+    };
+    let v = read(&mut r)?;
+    if r.i == r.b.len() { Ok(v) } else { Err(()) }
+}
+
+/// The `config.validate` verdict on a `bucket_binding` candidate (S2.9b): `enforce` mode with a `max_id_len` under
+/// [`ENFORCE_MIN_ID_LEN`] is invalid, with one finding on `max_id_len` that never echoes the value; everything else is
+/// valid. An absent field keeps its [`Settings::defaults`] value. A value that is not the schema's type, or outside it,
+/// is an author error, so the validator is unavailable and the settings are never accepted by omission.
+#[callback("config.validate")]
+fn probe_validate(q: &ValidateQuery) -> Result<ValidateVerdict, Reason> {
+    let unreadable = |()| Reason::new(UNREADABLE_CANDIDATE);
+    let d = Settings::defaults();
+    let mode = match q.value("mode") {
+        Some(v) => read_json(v, |r| r.string()).map_err(unreadable)?,
+        None => d.mode,
+    };
+    let max_id_len = match q.value("max_id_len") {
+        Some(v) => read_json(v, |r| r.integer(4, 256)).map_err(unreadable)?,
+        None => d.max_id_len,
+    };
+    match mode.as_str() {
+        "enforce" if max_id_len < ENFORCE_MIN_ID_LEN => {
+            Ok(ValidateVerdict::invalid([Finding::new(
+                "max_id_len",
+                TOO_SHORT_FOR_ENFORCE,
+                TOO_SHORT_MESSAGE,
+            )]))
+        }
+        "enforce" | "observe" => Ok(ValidateVerdict::Valid),
+        _ => Err(Reason::new(UNREADABLE_CANDIDATE)),
+    }
+}
+
+/// The choices of `mode`, in the schema's order, as (value, label).
+const MODE_CHOICES: [(&str, &str); 2] = [
+    ("enforce", "Enforce: veto a PUT without the probe key"),
+    ("observe", "Observe: report only, never veto"),
+];
+
+/// The `config.options` page for `field_id` (S2.9b): the choices of `mode` whose value contains the search text, at
+/// most `page_size` of them from the cursor on (a cursor is the decimal index of the next matching choice). Any other
+/// field, or a cursor naming no later page, is refused, so the resolver is unavailable, never an empty page.
+#[callback("config.options")]
+fn probe_options(q: &OptionsQuery) -> Result<OptionsPage, Reason> {
+    if q.field_id() != "mode" {
+        return Err(Reason::new("no dynamic choices for this field"));
+    }
+    let matching: Vec<Choice> = MODE_CHOICES
+        .iter()
+        .filter(|(value, _)| q.search().is_none_or(|s| value.contains(s)))
+        .map(|(value, label)| Choice::new(*value, *label))
+        .collect();
+    let start = match q.cursor() {
+        None => 0,
+        Some(c) => c
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..matching.len()).contains(n))
+            .ok_or_else(|| Reason::new("the cursor names no page of this field"))?,
+    };
+    let page: Vec<Choice> = matching
+        .iter()
+        .skip(start)
+        .take(usize::from(q.page_size()))
+        .cloned()
+        .collect();
+    let next = start + page.len();
+    let more = !page.is_empty() && next < matching.len();
+    let page = OptionsPage::new(page);
+    Ok(if more {
+        page.next_cursor(next.to_string())
+    } else {
+        page
+    })
+}
+
 nv_stx_plugin_sdk::plugin!(
     "pdk-probe",
     config = Settings,
     require_probe_id,
-    observe_committed
+    observe_committed,
+    probe_validate,
+    probe_options
 );
 
 /// Unit tests of the probe's own decision logic, built with the SDK's contexts only (SEAM-16 INV-EXT-58). Never host
@@ -510,5 +610,114 @@ mod author_unit_tests {
             committed(&[("owner", "team-a")]),
             Err(Reason::new("committed without probe-id metadata"))
         );
+    }
+
+    /// A validate query with these (field, JSON text) values, as the broker sends a candidate.
+    fn candidate(values: &[(&str, &str)]) -> ValidateQuery {
+        values
+            .iter()
+            .fold(ValidateQuery::new(), |q, (f, v)| q.with_value(f, v))
+    }
+
+    /// S2.9b, ALLOW: `enforce` with a `max_id_len` of 8 or more, `observe` with any, and a candidate leaning on the
+    /// defaults (enforce, 256) are valid; the extra `probe_key` field changes nothing.
+    #[test]
+    fn unit_validate_admits_the_settings_enforce_can_use() {
+        for values in [
+            &[("mode", "\"enforce\""), ("max_id_len", "8")][..],
+            &[("mode", "\"enforce\""), ("max_id_len", "16")][..],
+            &[("mode", "\"observe\""), ("max_id_len", "4")][..],
+            &[
+                ("max_id_len", "256"),
+                ("mode", "\"enforce\""),
+                ("probe_key", "\"team\""),
+            ][..],
+            &[("mode", "\"enforce\"")][..],
+            &[][..],
+        ] {
+            let verdict = probe_validate(&candidate(values));
+            assert_eq!(verdict, Ok(ValidateVerdict::Valid), "{values:?}");
+        }
+    }
+
+    /// S2.9b, DENY: `enforce` with a `max_id_len` under 8 is invalid with one fixed finding on `max_id_len` that never
+    /// echoes the value, within the SDK's bounds; a value outside the schema is an author error (unavailable), never
+    /// valid.
+    #[test]
+    fn unit_validate_refuses_a_short_bound_under_enforce() {
+        let want = Ok(ValidateVerdict::invalid([Finding::new(
+            "max_id_len",
+            "TOO_SHORT_FOR_ENFORCE",
+            "enforce mode takes a max_id_len of 8 or more",
+        )]));
+        for values in [
+            &[("mode", "\"enforce\""), ("max_id_len", "4")][..],
+            &[("max_id_len", "4")][..],
+        ] {
+            let verdict = probe_validate(&candidate(values));
+            assert_eq!(verdict, want, "{values:?}");
+            assert!(verdict.as_ref().is_ok_and(|v| v.check().is_ok()));
+        }
+        for values in [
+            &[("mode", "\"strict\"")][..],
+            &[("mode", "enforce")][..],
+            &[("max_id_len", "\"4\"")][..],
+            &[("max_id_len", "2")][..],
+            &[("max_id_len", "4 ")][..],
+        ] {
+            assert_eq!(
+                probe_validate(&candidate(values)),
+                Err(Reason::new(UNREADABLE_CANDIDATE)),
+                "{values:?}"
+            );
+        }
+    }
+
+    fn values(page: &OptionsPage) -> Vec<&str> {
+        page.choices().iter().map(Choice::value).collect()
+    }
+
+    /// S2.9b, ALLOW: `mode` answers its two choices in order, narrowed by the search text and cut to the page size with
+    /// a cursor that reaches the rest; every page is within the SDK's bounds.
+    #[test]
+    fn unit_options_offer_the_modes() {
+        let q = OptionsQuery::new("mode", 100);
+        let page = probe_options(&q);
+        assert_eq!(page.as_ref().map(values), Ok(vec!["enforce", "observe"]));
+        assert!(page.as_ref().is_ok_and(|p| p.check(&q).is_ok()));
+        let q = OptionsQuery::new("mode", 100).with_search("obs");
+        assert_eq!(probe_options(&q).as_ref().map(values), Ok(vec!["observe"]));
+        let q = OptionsQuery::new("mode", 1);
+        let first = probe_options(&q);
+        assert_eq!(first.as_ref().map(values), Ok(vec!["enforce"]));
+        assert_eq!(
+            first,
+            Ok(OptionsPage::new([Choice::new("enforce", MODE_CHOICES[0].1)]).next_cursor("1"))
+        );
+        let q = OptionsQuery::new("mode", 1).with_cursor("1");
+        let second = probe_options(&q);
+        assert_eq!(
+            second,
+            Ok(OptionsPage::new([Choice::new(
+                "observe",
+                MODE_CHOICES[1].1
+            )]))
+        );
+    }
+
+    /// S2.9b, DENY: another field, or a cursor naming no later page, is refused (an unavailable resolver), never an
+    /// empty page.
+    #[test]
+    fn unit_options_refuse_other_fields_and_bad_cursors() {
+        for field in ["max_id_len", "probe_key", "other"] {
+            assert!(
+                probe_options(&OptionsQuery::new(field, 100)).is_err(),
+                "{field}"
+            );
+        }
+        for cursor in ["0", "2", "x", ""] {
+            let q = OptionsQuery::new("mode", 1).with_cursor(cursor);
+            assert!(probe_options(&q).is_err(), "{cursor:?}");
+        }
     }
 }

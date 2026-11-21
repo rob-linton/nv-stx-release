@@ -19,6 +19,7 @@ pub mod manifest;
 pub mod proposal;
 pub mod receipt;
 pub mod recovery_family;
+pub mod restore;
 pub mod snapshot;
 pub mod verify;
 pub mod wire;
