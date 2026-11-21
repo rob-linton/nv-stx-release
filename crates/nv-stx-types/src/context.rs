@@ -3238,6 +3238,85 @@ impl core::fmt::Debug for SystemRoleBindingGrant {
     }
 }
 
+/// (S3.6 slice 1a, EN-D2-07; nv-stx's SEAM-02 rulings Q1 and Q2 and nv-stx7's SEAM-14 ruling of 19 November 2026) A
+/// storage instance's authority to write, for ONE `metadata.tenant.create` dispatch that CP-023 forwarded, exactly one
+/// new tenant: its TenantRecord `0x01`, its TenantNameIndex `0x02` and its root's Principal `0x04`, with its
+/// AdminIdempotency record and its T2 audit event. The new [`TenantCreateGrant::tenant`] and its root
+/// [`TenantCreateGrant::root`] are drawn by the kernel inside the mint (its `tenant-create-mint` funnel), never by a
+/// caller or a request. Like [`SystemRoleBindingGrant`] it grants nothing about the actor: who may create a tenant is
+/// decided inside the write's own CP-019 transaction on the System rows it locks. The fields are private and the one
+/// constructor takes the kernel's [`crate::MintToken`] behind `mint-context`
+/// (`nv_stx_kernel::tenant_create::mint_tenant_create_grant`).
+///
+/// Not constructible outside the kernel:
+/// ```compile_fail
+/// use nv_stx_types::context::TenantCreateGrant;
+/// let _ = TenantCreateGrant::default();
+/// ```
+/// Not `Clone`:
+/// ```compile_fail
+/// fn needs_clone<T: Clone>() {}
+/// needs_clone::<nv_stx_types::context::TenantCreateGrant>();
+/// ```
+/// The paired positive:
+/// ```
+/// fn needs_debug<T: core::fmt::Debug>() {}
+/// needs_debug::<nv_stx_types::context::TenantCreateGrant>();
+/// fn by(g: &nv_stx_types::context::TenantCreateGrant) -> (nv_stx_types::id::TenantId, nv_stx_types::id::PrincipalId) {
+///     (g.tenant(), g.root())
+/// }
+/// ```
+// SEAM-02 INV-DM-32: kernel-minted only (the token is the seal); SEAM-14: never a principal's authority
+pub struct TenantCreateGrant {
+    tenant: crate::id::TenantId,
+    root: crate::id::PrincipalId,
+    minted_by: ServiceInstanceRef,
+    deadline: nv_stx_errors::Deadline,
+}
+
+impl TenantCreateGrant {
+    /// The kernel's constructor; the IDs are the kernel's draw, `deadline` the kernel's, already capped.
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint(
+        _seal: &crate::MintToken,
+        tenant: crate::id::TenantId,
+        root: crate::id::PrincipalId,
+        minted_by: ServiceInstanceRef,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Self {
+        Self {
+            tenant,
+            root,
+            minted_by,
+            deadline,
+        }
+    }
+
+    /// The new tenant (0x0001), drawn by the kernel: the one tenant whose rows the write may insert.
+    pub fn tenant(&self) -> crate::id::TenantId {
+        self.tenant
+    }
+    /// The new tenant's root (0x000F), drawn with it: the one Principal `0x04` the write may insert, homed in it.
+    pub fn root(&self) -> crate::id::PrincipalId {
+        self.root
+    }
+    /// The storage instance that minted it: the actor of the write (never a principal).
+    pub fn minted_by(&self) -> ServiceInstanceRef {
+        self.minted_by
+    }
+    /// The grant's deadline, no later than the dispatch's own.
+    pub fn deadline(&self) -> nv_stx_errors::Deadline {
+        self.deadline
+    }
+}
+
+impl core::fmt::Debug for TenantCreateGrant {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TenantCreateGrant").finish_non_exhaustive()
+    }
+}
+
 /// (S3.6 slice 2, EN-D2-07; SEAM-03 owner nv-stx's rulings Q1 (b), Q3 and Q4 of 20 November 2026; SEAM-14 owner
 /// nv-stx7's rulings Q5 and Q6) A storage instance's authority to create, for ONE `metadata.tenant_user.create`
 /// dispatch that CP-023 forwarded, exactly one principal and its first S3 credential in namespace

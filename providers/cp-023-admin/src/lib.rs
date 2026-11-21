@@ -33,6 +33,8 @@ pub mod role_bindings;
 pub mod security_profile;
 /// S4.2-C: `POST /v1/system/role-bindings`, one System `system.super-admin` binding (CP-019 decides and writes it).
 pub mod system_role_bindings;
+/// S3.6 slice 1a: `POST /v1/tenants`, one new tenant and its root (CP-019 decides and writes it).
+pub mod tenant_create;
 pub mod tenant_installation;
 /// S4.19 task 1 slice 4: a tenant's namespaces (`tenants.namespaces.list`, `namespaces.get`), decided by CP-019.
 pub mod tenant_namespaces;

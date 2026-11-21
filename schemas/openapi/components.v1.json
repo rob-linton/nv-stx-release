@@ -2531,6 +2531,26 @@
           "not_after": { "type": "string", "format": "date-time" }
         }
       },
+      "TenantCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/tenants (S3.6 slice 1a, API-B14; SEAM-03 TenantRecord 0x01, TenantNameIndex 0x02 and the root's Principal 0x04): the new tenant's name, the SEAM-02 §3.3 TenantName (lowercase, never folded). The tenant and root principal IDs are drawn by the storage kernel, never by the client",
+        "required": ["name"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" }
+        }
+      },
+      "TenantCreated": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A tenant as created (S3.6 slice 1a, API-B14): its ID, its name and its root principal's ID. A replay of a committed create (the same Idempotency-Key and request) answers the tenant and its name without root_principal_id",
+        "required": ["tenant_id", "name"],
+        "properties": {
+          "tenant_id": { "type": "string", "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$" },
+          "name": { "type": "string", "minLength": 1, "maxLength": 63 },
+          "root_principal_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" }
+        }
+      },
       "KeyRewrapStep": {
         "type": "object",
         "additionalProperties": false,
@@ -2700,6 +2720,42 @@
           "values": { "type": "object" },
           "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
           "schema_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+        }
+      },
+      "PluginBindingConfigOptionsQuery": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/config-options/{field_id}/queries (S2.9 G3, API-B29; SEAM-17 §3.16.7 bounds, as nv_stx_extension::rpc::callback::OptionsQuery builds them): every member is optional and an empty body is {}. draft maps field IDs (1-128 bytes, no control character) to draft values, at most 16 KiB of field IDs and compact JSON text in all; only the options callback's declared dependencies are sent to it (the admitted descriptor profile declares none yet). search is at most 128 characters with no control character; cursor is a next_cursor an earlier page answered (1-512 printable ASCII bytes); page_size is 1-200, default 100. Anything else, or an unknown member, is refused 422 MGT_FIELD_INVALID",
+        "properties": {
+          "draft": { "type": "object" },
+          "search": { "type": "string", "maxLength": 128 },
+          "cursor": { "type": "string", "minLength": 1, "maxLength": 512, "pattern": "^[ -~]+$" },
+          "page_size": { "type": "integer", "minimum": 1, "maximum": 200, "default": 100 }
+        }
+      },
+      "PluginBindingConfigOptionsPage": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One page of a plugin binding field's dynamic choices (S2.9 G3, API-B29; SEAM-17 §3.16.7, PCFG §3 L72), as the pinned release's options callback answered it and the broker accepted it: options in the callback's order, at most the query's page_size, each value distinct (value and label 1-256 bytes without control characters; available says whether the caller may choose it now, and reason, at most 256 bytes, why not, present only when stated); next_cursor the cursor of the next page, null on the last; options_revision the option set's revision as a JSON decimal string, present only when the callback stated one",
+        "required": ["options", "next_cursor"],
+        "properties": {
+          "options": {
+            "type": "array",
+            "maxItems": 200,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "label", "available"],
+              "properties": {
+                "value": { "type": "string", "minLength": 1, "maxLength": 256 },
+                "label": { "type": "string", "minLength": 1, "maxLength": 256 },
+                "available": { "type": "boolean" },
+                "reason": { "type": "string", "minLength": 1, "maxLength": 256 }
+              }
+            }
+          },
+          "next_cursor": { "type": ["string", "null"], "minLength": 1, "maxLength": 512 },
+          "options_revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
         }
       },
       "PluginBindingView": {

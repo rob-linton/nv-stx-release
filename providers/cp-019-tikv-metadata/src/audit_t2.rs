@@ -188,12 +188,15 @@ pub async fn append_admin_audits<T: GuardedTxn>(
     // (S4.19 T3 user grant) A tenant user target's (TenantUser) also appends, its user grant's T2 event (audit code 126).
     // (S4.2-C) The System grant's scope also appends, the System stream's event of its one binding, in the grant's own
     // transaction
+    // (S3.6 slice 1a) And the tenant create's scope, the System stream's event of its one new tenant, in the create's own
+    // transaction
     if !matches!(
         scope.purpose(),
         ScopePurpose::AdminAudit | ScopePurpose::InstallationAdmin
     ) && !is_tenant_limits_admin(scope)
         && !is_tenant_user_limits_admin(scope)
         && !is_system_role_binding_admin(scope)
+        && nv_stx_metadata::admin_audit::created_tenant(scope).is_none()
     {
         return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
     }

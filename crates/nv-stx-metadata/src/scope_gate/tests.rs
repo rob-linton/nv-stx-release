@@ -274,6 +274,10 @@ fn scope(purpose: ScopePurpose, n: u8) -> MetadataScope {
             BucketId::from_bytes([0x3B; 16]).unwrap(),
         );
     }
+    // (S3.6 slice 1a) the tenant create's scope, as its product constructor builds it
+    if purpose == ScopePurpose::TenantCreate {
+        return tenant_create::create_scope();
+    }
     // (S4.12b part (b)) the scrub's scope always carries a scrub operation, as `for_maintenance` builds it
     if purpose == ScopePurpose::ParityScrub {
         return MetadataScope::for_test_operation(
@@ -1669,6 +1673,7 @@ every_purpose! {
     RoleBindingRead,
     SystemInventoryRead,
     SystemRoleBindingAdmin,
+    TenantCreate,
     TenantInventoryRead,
     TimePolicyWrite,
 }
@@ -2211,6 +2216,11 @@ mod limits_tenant;
 // AdminIdempotency 0x0B and the System T2 append
 #[path = "tests_system_grant.rs"]
 mod system_grant;
+
+// (S3.6 slice 1a) the tenant create's scope: its actor's system-home 0x04, the System 0x06 rows, the new tenant's 0x01
+// and root 0x04, the system name index 0x02, its AdminIdempotency 0x0B and the System T2 append
+#[path = "tests_tenant_create.rs"]
+mod tenant_create;
 
 // (S4.2-D) the system-root step under the latch scope (no latched tenant): the system root's 0x04, 0x25, 0x05 and the
 // SystemRoot 0x2D under the System header, the realm read only; and what the tenant-rows scope still cannot reach

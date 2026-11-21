@@ -1128,7 +1128,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // 17 November 2026; their served answers: cluster::broker), S4.18 B5's backup-policy get and T2-1d-3b's backups create and get (Backup, CP-005) and S6.23
     // M9-2/M9-2b's membership read, declare, drain and remove (ProductAdmin), S4.2-C's System super-admin grant
     // (ProductAdmin), S2.7's plugin binding create, enable, disable, read and config read and change
-    // (ProductAdmin), S4.19 T3's GET and PATCH of /v1/tenants/{tenant_id}/users/{user_id}/limits, SEAM-06 §3.15.5's time
+    // (ProductAdmin), S2.9 G3's config options query (ProductAdmin), S4.19 T3's GET and PATCH of /v1/tenants/{tenant_id}/users/{user_id}/limits, SEAM-06 §3.15.5's time
     // policy read and change (ProductAdmin) and S4.3's key rewrap step (ProductAdmin; its served answers:
     // cluster::keys_rewrap). By name, one "METHOD path" per line in byte order, as SERVED above.
     const DISPATCHED: &[&str] = &[
@@ -1181,6 +1181,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         // S4.19 T3: the owner-only bucket ownership transfer (CP-023)
         "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/ownership",
         "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings",
+        // S2.9 G3: the binding config options query (ProductAdmin, non-mutating)
+        "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/config-options/{field_id}/queries",
         "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/disable",
         "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/enable",
         "POST /v1/namespaces/{namespace_id}/keys/{key_id}/rewrap",
@@ -1190,6 +1192,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "POST /v1/search",
         "POST /v1/system/membership/members/{node_id}/drain",
         "POST /v1/system/role-bindings",
+        // S3.6 slice 1a: the super administrator's tenant create
+        "POST /v1/tenants",
         "POST /v1/tenants/{tenant_id}/plugin-installations",
         // S3.6 slice 2: the tenant user's create (ProductAdmin)
         "POST /v1/tenants/{tenant_id}/users",

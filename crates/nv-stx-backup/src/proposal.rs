@@ -19,6 +19,7 @@ use nv_stx_types::id::{
 
 use crate::barrier::BarrierVector;
 use crate::destination::DurabilityClass;
+use crate::envelope::EnvelopeCommitment;
 use crate::inventory::{self, Entry, ServedSet};
 use crate::manifest;
 use crate::receipt::{ObjectReceipt, ReceiptMac, ReceiptScope, mac_input, mac_matches};
@@ -58,17 +59,26 @@ pub enum SyncScope {
     All,
 }
 
-/// One key version a checkpoint depends on (§3.11 `KeyDependency`, the T2-1 subset).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+/// One key version a checkpoint depends on (§3.11 `KeyDependency`; S4.18 T2-1e-2, the SEAM-24 owner's ruling of 17
+/// November 2026: all seven fields). The kernel takes each from a served record's header, never from a lease or a
+/// KMS call: KEY_CONTEXT gives `bep`, `purpose` and `provider`, WRAPPED_DEK `key_id`, `key_version` and `wrap_alg`.
+/// The field order is the canonical sort order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct KeyDependency {
     /// The security domain.
     pub security_domain: [u8; 16],
+    /// The writer's bucket encryption profile (SEAM-15 KEY_CONTEXT).
+    pub bep: [u8; 16],
     /// SEAM-15 key purpose.
     pub purpose: u16,
     /// The key.
     pub key_id: [u8; 16],
     /// Its version.
     pub key_version: u64,
+    /// The key authority that issued it (SEAM-15 `key_provider_id`).
+    pub provider: [u8; 16],
+    /// SEAM-15 §3.7.3 wrap algorithm.
+    pub wrap_alg: u16,
 }
 
 /// One stream segment (§3.8); none in a T2-1 `Full`.
@@ -240,8 +250,10 @@ pub struct CheckpointProposal {
     pub protection: ProtectionCommitment,
     /// SHA-256 over the canonical [`Self::key_dependencies`] ([`key_dependencies_digest`]).
     pub key_dependencies_digest: [u8; 32],
-    /// Sorted, unique.
+    /// Sorted, unique, one per `(key_id, key_version)`.
     pub key_dependencies: Vec<KeyDependency>,
+    /// (S4.18 T2-1e-2) `KeyDependencies.envelopes`: the encrypted records' envelopes and their `env/` parts.
+    pub envelopes: EnvelopeCommitment,
     /// Extension state.
     pub extension_state_digest: [u8; 32],
     /// Encryption.
@@ -352,9 +364,50 @@ pub struct MdReads {
     pub lease_active: bool,
     /// A13: the recount at `barrier_ts`.
     pub recount: Recount,
-    /// A13: every key version a counted record needs (none in T2-1: inline, unencrypted namespaces only).
+    /// A13: every key version the snapshot's metadata needs beyond the served records' (none read yet).
     pub needed_keys: Vec<KeyDependency>,
+    /// A13 (S4.18 T2-1e-2b): the non-empty SEAM-03 `key_ref` (SEAM-15 `KeyRef v1`, 96 bytes) of every live
+    /// RecordDirectory `0x22` row at `barrier_ts`, sorted and without duplicates, verbatim. CP-019 does not parse them
+    /// (it has no SEAM-15 codec); the kernel parses each through the session's [`KeyRefParse`] and requires its key
+    /// version among the ones the proposal must list.
+    pub key_refs: Vec<Vec<u8>>,
 }
+
+/// (S4.18 T2-1e-2b) What a SEAM-03 `key_ref` (SEAM-15 `KeyRef v1`) names: every [`KeyDependency`] field but the two
+/// only the sealed header carries (`bep` from KEY_CONTEXT, `wrap_alg` from WRAPPED_DEK).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NeededKey {
+    /// The KeyRef's tenant.
+    pub tenant: TenantId,
+    /// The KeyRef's namespace.
+    pub namespace: NamespaceId,
+    /// The KeyRef's security domain; `None` for a namespace-wide purpose (SEAM-15 §3.4).
+    pub security_domain: Option<[u8; 16]>,
+    /// SEAM-15 key purpose.
+    pub purpose: u16,
+    /// The key.
+    pub key_id: [u8; 16],
+    /// Its version.
+    pub key_version: u64,
+    /// The key authority (`authority_id`).
+    pub provider: [u8; 16],
+}
+
+impl NeededKey {
+    /// Whether `k` is this key version, agreeing on every field the KeyRef names.
+    #[must_use]
+    pub fn is_met_by(&self, k: &KeyDependency) -> bool {
+        self.security_domain.is_none_or(|d| d == k.security_domain)
+            && self.purpose == k.purpose
+            && self.key_id == k.key_id
+            && self.key_version == k.key_version
+            && self.provider == k.provider
+    }
+}
+
+/// (S4.18 T2-1e-2b) The session's strict SEAM-15 `KeyRef v1` parser (storage's `nv-stx-kms-proto`; the kernel and
+/// this crate link no SEAM-15 codec): `None` for bytes the parser refuses.
+pub type KeyRefParse<'a> = &'a dyn Fn(&[u8]) -> Option<NeededKey>;
 
 /// The §3.8 acceptance check that refused (the table's numbers).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -441,24 +494,52 @@ fn refuse(ok: bool, check: Check, code: BakCode) -> Result<(), BakRefusal> {
     }
 }
 
-/// The key-dependency digest: SHA-256 of `"NXBK-keys"` ‖ count u32 ‖ each entry (security_domain [16] ‖ purpose u16 ‖
-/// key_id [16] ‖ key_version u64), big-endian; `None` unless `deps` is strictly ascending (sorted, no duplicate).
+/// The prefix of the key-dependency digest v2.
+pub const KEY_DIGEST_V2: &[u8] = b"NXBK-keys-v2";
+/// One digest entry's length: 16 + 16 + 2 + 16 + 8 + 16 + 2.
+pub const KEY_DIGEST_ENTRY_LEN: usize = 76;
+
+/// Whether `deps` is a canonical key-dependency list: strictly ascending (sorted, no duplicate) and one entry per
+/// `(key_id, key_version)` (nv-stx7's SEAM-15 P6: two entries naming one key version with other fields disagree).
+#[must_use]
+pub fn canonical_keys(deps: &[KeyDependency]) -> bool {
+    let mut versions: Vec<([u8; 16], u64)> =
+        deps.iter().map(|k| (k.key_id, k.key_version)).collect();
+    versions.sort_unstable();
+    deps.windows(2).all(|w| w[0] < w[1]) && versions.windows(2).all(|w| w[0] != w[1])
+}
+
+/// `deps` sorted, duplicates removed (the kernel's union).
+#[must_use]
+pub fn key_union(deps: impl IntoIterator<Item = KeyDependency>) -> Vec<KeyDependency> {
+    let mut v: Vec<KeyDependency> = deps.into_iter().collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// The key-dependency digest v2 (S4.18 T2-1e-2): SHA-256 of [`KEY_DIGEST_V2`] ‖ count u32 ‖ each entry
+/// (security_domain [16] ‖ bep [16] ‖ purpose u16 ‖ key_id [16] ‖ key_version u64 ‖ provider [16] ‖ wrap_alg u16),
+/// big-endian; `None` unless `deps` is [`canonical_keys`].
 #[must_use]
 pub fn key_dependencies_digest(
     deps: &[KeyDependency],
     sha256: &dyn Fn(&[u8]) -> [u8; 32],
 ) -> Option<[u8; 32]> {
-    if deps.windows(2).any(|w| w[0] >= w[1]) {
+    if !canonical_keys(deps) {
         return None;
     }
-    let mut b = Vec::with_capacity(13 + 42 * deps.len());
-    b.extend_from_slice(b"NXBK-keys");
+    let mut b = Vec::with_capacity(16 + KEY_DIGEST_ENTRY_LEN * deps.len());
+    b.extend_from_slice(KEY_DIGEST_V2);
     b.extend_from_slice(&u32::try_from(deps.len()).ok()?.to_be_bytes());
     for k in deps {
         b.extend_from_slice(&k.security_domain);
+        b.extend_from_slice(&k.bep);
         b.extend_from_slice(&k.purpose.to_be_bytes());
         b.extend_from_slice(&k.key_id);
         b.extend_from_slice(&k.key_version.to_be_bytes());
+        b.extend_from_slice(&k.provider);
+        b.extend_from_slice(&k.wrap_alg.to_be_bytes());
     }
     Some(sha256(&b))
 }
@@ -562,7 +643,15 @@ pub fn validate(p: &CheckpointProposal, i: &AcceptanceInputs<'_>) -> Result<(), 
     )?;
     // SEAM-24 INV-BAK-02: a paused policy never accepts (pause never manufactures a checkpoint)
     refuse(i.policy.active, A12, C::PolicyPaused)?;
-    // SEAM-24 INV-BAK-28: the inventory is the kernel's recount, and every needed key version is listed
+    // SEAM-24 INV-BAK-28: (T2-1e-2, the owner's ruling) the key versions listed are EXACTLY the ones the served
+    // records and the snapshot need: none missing (a key retired under a retained backup), none extra or forged
+    let needed = key_union(
+        i.needed_keys.iter().copied().chain(
+            i.served
+                .iter()
+                .flat_map(|s| s.records.iter().filter_map(|r| r.key)),
+        ),
+    );
     refuse(
         p.inventory.records == i.recount.records
             && p.inventory.stored_bytes == i.recount.stored_bytes
@@ -570,9 +659,7 @@ pub fn validate(p: &CheckpointProposal, i: &AcceptanceInputs<'_>) -> Result<(), 
             && p.inventory.removed == 0
             && key_dependencies_digest(&p.key_dependencies, i.sha256)
                 == Some(p.key_dependencies_digest)
-            && i.needed_keys
-                .iter()
-                .all(|k| p.key_dependencies.binary_search(k).is_ok())
+            && p.key_dependencies == needed
             && i.served.is_none_or(|s| served_matches(p, s, i.sha256)),
         A13,
         C::ProposalGap,
@@ -604,7 +691,52 @@ fn served_matches(
         && u64::try_from(entries.len()).is_ok_and(|n| n == p.inventory.records)
         && stored_bytes == Some(p.inventory.stored_bytes);
     let data_ok = inventory::data_commitment(s.rec, sha256).is_ok_and(|d| d == p.data);
-    whole && inventory_ok && data_ok
+    whole && inventory_ok && data_ok && envelopes_match(p, s, sha256)
+}
+
+/// A13 (S4.18 T2-1e-2, the owner's ruling): the envelope commitment is exactly the kernel's served envelopes (every
+/// encrypted record's, none other; their root and count), and its parts are exactly the `env/` parts the kernel stored
+/// for this attempt, which between them hold every served envelope once (each part's body was the served envelopes at
+/// its put). A plaintext checkpoint commits to the empty root, no record and no part.
+fn envelopes_match(
+    p: &CheckpointProposal,
+    s: &ServedSet<'_>,
+    sha256: &dyn Fn(&[u8]) -> [u8; 32],
+) -> bool {
+    // SEAM-24 INV-BAK-10: no unwrapped key reaches the repository; the envelopes are the stored wrapped DEKs, verbatim
+    let sealed: Vec<&inventory::ServedRecord> =
+        s.records.iter().filter(|r| r.envelope.is_some()).collect();
+    let leaves: Vec<[u8; 32]> = sealed.iter().filter_map(|r| r.envelope).collect();
+    let root = crate::container::merkle_root_of_leaf_hashes(&leaves, sha256);
+    let mut held: Vec<[u8; 16]> = s
+        .env
+        .iter()
+        .flat_map(|o| o.records.iter().copied())
+        .collect();
+    held.sort_unstable();
+    let sealed_ids: Vec<[u8; 16]> = sealed.iter().map(|r| r.entry.record_id).collect();
+    let mut keys: Vec<(&str, [u8; 32], u64)> = p
+        .envelopes
+        .parts
+        .iter()
+        .map(|r| (r.key.as_str(), r.sha256, r.size))
+        .collect();
+    keys.sort_unstable();
+    let stored: Vec<(&str, [u8; 32], u64)> = s
+        .env
+        .iter()
+        .map(|o| (o.key.as_str(), o.sha256, o.size))
+        .collect();
+    // every record a key was served for carries its envelope, and the reverse
+    let paired = s
+        .records
+        .iter()
+        .all(|r| r.key.is_some() == r.envelope.is_some());
+    paired
+        && p.envelopes.merkle_root == root
+        && u64::try_from(sealed.len()).is_ok_and(|n| n == p.envelopes.records)
+        && held == sealed_ids
+        && keys == stored
 }
 
 /// A8: every receipt's durability is the destination's, and its MAC is the kernel's for this scope.
@@ -642,6 +774,7 @@ fn receipts(p: &CheckpointProposal) -> impl Iterator<Item = &ObjectReceipt> {
     std::iter::once(&p.manifest)
         .chain(&p.snapshot_parts)
         .chain(&p.inventory.parts)
+        .chain(&p.envelopes.parts)
         .chain(p.segments.iter().map(|s| &s.object))
 }
 
@@ -653,7 +786,10 @@ fn a9_readback(
     i: &AcceptanceInputs<'_>,
 ) -> Result<(), BakRefusal> {
     let rb = &p.manifest_readback;
-    let others = p.snapshot_parts.len() + p.inventory.parts.len() + p.segments.len();
+    let others = p.snapshot_parts.len()
+        + p.inventory.parts.len()
+        + p.envelopes.parts.len()
+        + p.segments.len();
     let after_all =
         usize::try_from(rb.read_after_receipt_index).is_ok_and(|n| n.saturating_add(1) >= others);
     let body_ok = i.manifest.is_some_and(|m| {
