@@ -316,6 +316,7 @@ message AuditDetails {
     AuzSystemReadAllowed auz_system_read_allowed = 65541;             // 0x00010005, SEAM-14 (S4.19 T1 slice 5)
     AuzSystemReadDenied auz_system_read_denied = 65542;               // 0x00010006, SEAM-14 (S4.19 T1 slice 5)
     MgtSystemIngressGroupUpdated mgt_system_ingress_group_updated = 458781;  // 0x0007001D, SEAM-17 (S5.8 slice 2)
+    MgtNamespaceKeyRewrapStep mgt_namespace_key_rewrap_step = 458782;  // 0x0007001E, SEAM-17 (S4.3)
     MgtDevmodeTestClockFrontierDiscarded mgt_devmode_test_clock_frontier_discarded = 458783;  // 0x0007001F, SEAM-17 (test clock (a))
     MgtDevmodeTestClockScriptSet mgt_devmode_test_clock_script_set = 458786;  // 0x00070022, SEAM-17 (test clock (c))
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
@@ -658,6 +659,15 @@ message MgtBucketOwnershipTransferred {
   bytes bucket_id = 2;                          // 16 B, required: the bucket
   bytes from_principal_id = 3;                  // 16 B, required: the owner before the transfer
   bytes to_principal_id = 4;                    // 16 B, required: the owner after it
+}
+
+// mgt.namespace.key_rewrap_step (S4.3 slices (a)+(b)): the admit of one key-rewrap step, committed by CP-019 in the
+// step's admit transaction (T1) before any rewrap work. The key itself is the envelope's target (resource_kind "key",
+// its KeyId). Identifiers and the target version only: never key or DEK bytes, never an object key or name.
+message MgtNamespaceKeyRewrapStep {
+  bytes namespace_id = 1;                       // 16 B: the namespace, never all zero
+  bytes key_id = 2;                             // 16 B: the namespace's KeyId, never all zero
+  uint64 to_version = 3;                        // >= 1, the key version the step rewraps to
 }
 
 // auz.system_read.allowed (S4.19 T1 slice 5; nv-stx3 as SEAM-18 owner, 18 Nov 2026): a system-role caller's tenant

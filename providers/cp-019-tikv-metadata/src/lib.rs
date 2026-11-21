@@ -99,6 +99,9 @@ pub mod folder_admin;
 /// S4.21 5a: the writers of the infrastructure ServiceAssignment `0x0E` and TelemetryAssignment `0x11` records
 /// (revision and generation compare-and-set, one transaction each) and the store port they run over.
 pub mod infra_assign;
+/// S4.3 slices (a)+(b): one key-rewrap step's decision, admit (idempotency record and T1 audit row) and finish, under
+/// the kernel-minted `KeyRewrapAdmin` grant scope (purpose 48).
+pub mod key_rewrap;
 /// D37 key layout K-1: the deployment's metadata layout, checked before a broker serves and inside the bed seeds.
 pub mod layout;
 pub mod lb_adapter;

@@ -319,6 +319,7 @@ use crate::authority::FAMILY_PRINCIPAL_BY_LOGIN_NAME;
 use crate::authority::FAMILY_PRODUCT_REALM;
 use crate::authority::FAMILY_PUBLICATION_MARKER;
 use crate::authority::FAMILY_RECORD_DIRECTORY;
+use crate::authority::FAMILY_RECORD_OWNER;
 use crate::authority::FAMILY_S3_CREDENTIAL;
 use crate::authority::FAMILY_S3_CREDENTIAL_BY_ID;
 use crate::authority::FAMILY_SESSION;
@@ -380,12 +381,13 @@ pub const AUDIT_SEALER_CONSUMER: &str = "audit-sealer";
 const STREAM_T1: u8 = 1;
 
 /// Whether `purpose` is one of the namespace-admin purposes built from a grant (`NamespaceProfileAdmin`,
-/// `RoleBindingAdmin`, (S4.18 B4) `BackupPolicyAdmin` and (q143 PR 3) `BucketIntegrityAdmin`): they share the owner
-/// check's exact administrative reads, the actor's own `0x0B` rows and outbox partition 0.
+/// `RoleBindingAdmin`, (S4.18 B4) `BackupPolicyAdmin`, (S4.3) `KeyRewrapAdmin` and (q143 PR 3) `BucketIntegrityAdmin`):
+/// they share the owner check's exact administrative reads, the actor's own `0x0B` rows and outbox partition 0.
 fn namespace_admin(purpose: ScopePurpose) -> bool {
     matches!(
         purpose,
         ScopePurpose::BackupPolicyAdmin
+            | ScopePurpose::KeyRewrapAdmin
             | ScopePurpose::BucketIntegrityAdmin
             | ScopePurpose::BucketOwnershipAdmin
             | ScopePurpose::NamespaceProfileAdmin
@@ -436,6 +438,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::IngressGroups
             | ScopePurpose::IngressGroupsWrite
             | ScopePurpose::InstallationAdmin
+            | ScopePurpose::KeyRewrapAdmin
             | ScopePurpose::LbAdapter
             | ScopePurpose::LimitsAdmin
             | ScopePurpose::MeteringReconcile
@@ -676,13 +679,16 @@ pub fn family_admitted(
         // SEAM-03 INV-MD-02: (S4.3 PR-C C1, nv-stx5's ruling R-S43C1) read only: its own namespace's RecordDirectory
         // 0x22 (plain, and grouped under 0xE7, whose logical family this is), StagingLease 0x24 and SupersedingEnvelope
         // 0x26 rows, point get and range read; no write, no delete, no other family or domain
+        // SEAM-03 INV-MD-02: (S4.3 slices (a)+(b), the SEAM-03 owner's widening; no purpose 49) and point gets of its
+        // own namespace's RecordOwner 0x2B rows, so a key-rewrap step names a selected record's object and generation;
+        // never a 0x2B range read or write
         return domain == DomainClass::Namespace
             && matches!(
                 (family, op),
                 (
                     FAMILY_RECORD_DIRECTORY | FAMILY_STAGING_LEASE | FAMILY_SUPERSEDING_ENVELOPE,
                     Get | Scan
-                )
+                ) | (FAMILY_RECORD_OWNER, Get)
             );
     }
     if purpose == ScopePurpose::IngressGroups {
@@ -850,6 +856,17 @@ pub fn family_admitted(
             (FAMILY_NAMESPACE_SECURITY_PROFILE, Get | Scan | Put)
                 // (S4.7) the namespace's own role bindings, read only: a member's namespace.key-admin grant
                 | (FAMILY_NAMESPACE_ROLE_BINDING, Get | Scan)
+                | (FAMILY_IDEMPOTENCY, Get | Put)
+                | (FAMILY_OUTBOX_EVENT, Put)
+                | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
+        ),
+        // SEAM-03 INV-MD-02: (S4.3 slices (a)+(b), purpose 48) a key-rewrap step's admit and finish: the namespace's own
+        // role bindings, read only (a member's namespace.key-admin grant), the actor's own idempotency record (narrowed
+        // by `ScopeGate::put` to insert-if-absent or the finish's compare-and-set) and its outbox emit; no record, no
+        // SupersedingEnvelope, no delete
+        ScopePurpose::KeyRewrapAdmin => matches!(
+            (family, op),
+            (FAMILY_NAMESPACE_ROLE_BINDING, Get | Scan)
                 | (FAMILY_IDEMPOTENCY, Get | Put)
                 | (FAMILY_OUTBOX_EVENT, Put)
                 | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
@@ -3075,6 +3092,18 @@ impl ScopeGate {
                 return Err(violation());
             }
         }
+        // SEAM-03 INV-MD-02: (S4.3 slices (a)+(b), purpose 48) the step's idempotency record is inserted in progress by
+        // the admit and moved to its answer by the finish's compare-and-set at the revision read, never by a plain put;
+        // the audit event is inserted and the partition head moves only by compare-and-set
+        if self.purpose == ScopePurpose::KeyRewrapAdmin {
+            let ok = match R::FAMILY {
+                FAMILY_IDEMPOTENCY | FAMILY_OUTBOX_PARTITION_HEAD => expected.is_some(),
+                _ => expected == Some(None),
+            };
+            if !ok {
+                return Err(violation());
+            }
+        }
         // SEAM-03 INV-MD-02: (q143 PR 3) a bucket record is rewritten only by a compare-and-set at the revision this
         // transaction read, never inserted or plainly overwritten; the idempotency record and the outbox event are
         // inserted, the partition head moves by compare-and-set, the bucket stripes are put
@@ -3309,6 +3338,8 @@ impl ScopeGate {
             // (S4.19 T3) self-marked as a role binding write is
             | ScopePurpose::BucketOwnershipAdmin
             | ScopePurpose::BackupPolicyAdmin
+            // (S4.3) the key-rewrap step's admit and finish are self-marked as the profile update is
+            | ScopePurpose::KeyRewrapAdmin
             // (S4.18 T2-1b) the ticket and acceptance commits are self-marked
             | ScopePurpose::BackupTicket
             | ScopePurpose::LimitsAdmin

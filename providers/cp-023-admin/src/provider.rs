@@ -365,6 +365,8 @@ pub fn route_full(
         crate::role_bindings::REVOKE_OPERATION => {
             crate::role_bindings::revoke(&request, &TenantHomePrecheck, forward)
         }
+        // S4.3 slices (a)+(b): one bounded key rewrap step (the key-admin decision is CP-019's, keys_rewrap docs)
+        crate::keys_rewrap::OPERATION => crate::keys_rewrap::rewrap(&request, forward),
         // (S4.2-C) the System super-admin grant: a system-home pre-check, then CP-019's in-transaction decision
         crate::system_role_bindings::OPERATION => {
             crate::system_role_bindings::create(&request, forward)

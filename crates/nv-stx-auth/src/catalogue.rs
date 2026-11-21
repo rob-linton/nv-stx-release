@@ -8,8 +8,8 @@
 //! One action and one role today, the ones the namespace security-profile route needs (SEAM-17 ruling (e), 14
 //! November 2026): `mgmt:namespaces.security_profile.update`, held by the built-in `namespace.key-admin` at its
 //! reserved [`ROLE_NAMESPACE_KEY_ADMIN`]. That role holds only that action (and, S4.14, the namespace key list
-//! [`ACTION_NAMESPACE_KEYS_LIST`] and key item [`ACTION_NAMESPACE_KEYS_GET`]) and is never combined with
-//! `namespace.admin`
+//! [`ACTION_NAMESPACE_KEYS_LIST`] and key item [`ACTION_NAMESPACE_KEYS_GET`]; S4.3, the key-rewrap step
+//! [`ACTION_NAMESPACE_KEYS_REWRAP`]) and is never combined with `namespace.admin`
 //! in a preset (SEAM-14 §3.9 role table; [ARCH] storage and key administrators separate, MVP §18 L1321).
 
 use nv_stx_types::id::RoleId;
@@ -22,6 +22,13 @@ pub const ACTION_PUT_BUCKET_LIMITS: &str = "nvstx:PutBucketLimits";
 /// The namespace security-profile update route's action: `mgmt:` + SEAM-17 `namespaces.security_profile.update`.
 pub const ACTION_NAMESPACE_SECURITY_PROFILE_UPDATE: &str =
     "mgmt:namespaces.security_profile.update";
+
+/// (S4.3 slices (a)+(b); nv-stx7's SEAM-14 owner conditions) One key-rewrap step of a namespace's key,
+/// `POST /v1/namespaces/{namespace_id}/keys/{key_id}/rewrap`: `mgmt:` + SEAM-17 `namespaces.keys.rewrap`. Scope
+/// namespace, not system-only, no reason or separation of duties, never a data action. Held by the built-in
+/// `namespace.key-admin` only (never `namespace.admin`, never a system role); the tenant's Active root passes CP-019's
+/// owner check without a binding.
+pub const ACTION_NAMESPACE_KEYS_REWRAP: &str = "mgmt:namespaces.keys.rewrap";
 
 /// (S4.21; nv-stx7's SEAM-14 owner ruling of 15 November 2026) The namespace rack-telemetry snapshot read:
 /// `mgmt:` + SEAM-17 `namespaces.observability.racks.read`. Held by the built-in `namespace.admin` only (never
@@ -248,6 +255,16 @@ pub struct ActionRow {
 pub static ACTIONS: &[ActionRow] = &[
     ActionRow {
         id: ACTION_NAMESPACE_SECURITY_PROFILE_UPDATE,
+        scope_kind: ScopeKind::Namespace,
+        system_only: false,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    // S4.3 slices (a)+(b): the key-rewrap step (SEAM-14 owner nv-stx7's condition 1: namespace scope, data_access false)
+    ActionRow {
+        id: ACTION_NAMESPACE_KEYS_REWRAP,
         scope_kind: ScopeKind::Namespace,
         system_only: false,
         requires_reason: false,
@@ -572,6 +589,7 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
             ACTION_NAMESPACE_SECURITY_PROFILE_UPDATE,
             ACTION_NAMESPACE_KEYS_LIST,
             ACTION_NAMESPACE_KEYS_GET,
+            ACTION_NAMESPACE_KEYS_REWRAP,
         ],
         never_combined_with: &["namespace.admin"],
     },

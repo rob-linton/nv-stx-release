@@ -2406,6 +2406,32 @@
       }
     },
     {
+      "operation": "namespaces.keys.rewrap",
+      "method": "POST",
+      "path_template": "/v1/namespaces/{namespace_id}/keys/{key_id}/rewrap",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:namespaces.keys.rewrap" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 256 },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B14",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 139,
+      "request_schema": "KeyRewrapStep",
+      "response_schema": "KeyRewrapStepResult",
+      "openapi": {
+        "summary": "One synchronous, bounded step of rewrapping this namespace's key to a newer version (S4.3 slices (a)+(b); SEAM-15 KeyId; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). A system principal or another tenant's is refused with nothing rewrapped (403 AUZ_DENIED, or the concealed 404 for a namespace of another tenant); who may call it (the namespace.key-admin action) is decided by CP-019 in the step's own transaction. The body is exactly {\"to_version\": <integer ≥ 1>}, at most 256 bytes (413 ERR_LIMIT_EXCEEDED above it, before any dispatch); any other shape, a to_version of 0 or a malformed key_id is 422 MGT_FIELD_INVALID. Each step rewraps at most 8 object versions (SupersedingEnvelope rows only; no stored byte changes) and answers how many records it rewrapped, how many it refused by reason, how many are outstanding and whether the rewrap is complete; the caller repeats the step until complete. A key_id that is no key of this namespace is the concealed 404, and a to_version other than the key's current Active version is 412 ERR_REVISION_CONFLICT, both before any rewrap work. The step's T1 audit row commits with its admission, before any rewrap work; a replay of the same Idempotency-Key answers the stored result, and one while that step is in progress is 503 MD_CONFLICT. Idempotency-Key is required",
+        "success": { "status": 200, "description": "The step's counts: rewrapped, refused by error code, outstanding, and whether the key's rewrap to to_version is complete" },
+        "problems": [400, 401, 403, 404, 409, 412, 413, 421, 422, 500, 501, 503, 504]
+      }
+    },
+    {
       "operation": "namespaces.role_bindings.revoke",
       "method": "POST",
       "path_template": "/v1/namespaces/{namespace_id}/role-binding-revocations",
@@ -2568,7 +2594,7 @@
       "request_schema": "BackupCreate",
       "response_schema": "BackupCheckpointView",
       "openapi": {
-        "summary": "Open an on-demand Full checkpoint of one of the namespace's backup policies (S4.18 T2-1d-3b; SEAM-24 §3.7.2, §3.18; SEAM-17 §3.2 ProductDispatch(Backup), CP-005). Backups cover inline, unencrypted namespaces; others are refused until slice e (ERR_FEATURE_PLANNED, nothing written). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only: a caller that is not the tenant's active root, a policy of another namespace and an unknown policy are the same 404. CP-005 forwards metadata.backup.open to storage, whose kernel opens the policy's ticket at a barrier (seq = accepted + 1, kind full) with its T1 audit row and idempotency record in one transaction, then starts the build on CP-005's recovery session without waiting for it. Another open checkpoint of the policy refuses the request (412 ERR_REVISION_CONFLICT; nothing written). Idempotency-Key is required; a replay answers the first 202",
+        "summary": "Open an on-demand Full checkpoint of one of the namespace's backup policies (S4.18 T2-1d-3b; SEAM-24 §3.7.2, §3.18; SEAM-17 §3.2 ProductDispatch(Backup), CP-005). Backups cover unencrypted namespaces, inline and pool-stored objects; namespaces with encrypted objects or encryption profiles are refused until slice e-2 (ERR_FEATURE_PLANNED, nothing written). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only: a caller that is not the tenant's active root, a policy of another namespace and an unknown policy are the same 404. CP-005 forwards metadata.backup.open to storage, whose kernel opens the policy's ticket at a barrier (seq = accepted + 1, kind full) with its T1 audit row and idempotency record in one transaction, then starts the build on CP-005's recovery session without waiting for it. Another open checkpoint of the policy refuses the request (412 ERR_REVISION_CONFLICT; nothing written). Idempotency-Key is required; a replay answers the first 202",
         "success": {
           "status": 202,
           "description": "The checkpoint is open and its build started: its ID, sequence, kind, barrier and state open (or the replay of the same key and body)",
@@ -2599,7 +2625,7 @@
       "audit_code": null,
       "response_schema": "BackupCheckpointView",
       "openapi": {
-        "summary": "One checkpoint of the namespace as the kernel holds it (S4.18 T2-1d-3b; SEAM-24 §3.3, §3.18; SEAM-17 §3.2 ProductDispatch(Backup), CP-005 forwarding metadata.backup.get). Backups cover inline, unencrypted namespaces; others are refused until slice e. Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only: a caller that is not the tenant's active root, a checkpoint of another namespace and an unknown checkpoint are the same 404. Read-only, not audited. state is open, accepted, rejected or abandoned (the last two with the code that ended it); an accepted checkpoint also names its manifest digest and the acceptance's commit timestamp",
+        "summary": "One checkpoint of the namespace as the kernel holds it (S4.18 T2-1d-3b; SEAM-24 §3.3, §3.18; SEAM-17 §3.2 ProductDispatch(Backup), CP-005 forwarding metadata.backup.get). Backups cover unencrypted namespaces, inline and pool-stored objects; namespaces with encrypted objects or encryption profiles are refused until slice e-2. Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only: a caller that is not the tenant's active root, a checkpoint of another namespace and an unknown checkpoint are the same 404. Read-only, not audited. state is open, accepted, rejected or abandoned (the last two with the code that ended it); an accepted checkpoint also names its manifest digest and the acceptance's commit timestamp",
         "success": { "status": 200, "description": "The checkpoint's state, sequence, kind and barrier" },
         "problems": [400, 401, 403, 404, 421, 500, 501, 503]
       }
