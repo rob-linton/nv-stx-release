@@ -15,7 +15,9 @@
 //!   before any package object is written, naming only the count and the limit (never a key), and closes it `Failed`.
 //!   Last (the owner's manifest-capacity ruling, 22 November 2026) the containers the export will put, counted over its
 //!   pages with the kernel's own cut, must fit one manifest under the bound (`export::manifest_capacity_with`), else
-//!   `ERR_LIMIT_EXCEEDED` naming the container count and the limit, nothing written and the ExportRecord unchanged.
+//!   `ERR_LIMIT_EXCEEDED` naming the container count and the limit, nothing written. (The owner's ruling: both size
+//!   refusals the same) either refusal closes the export `Failed` (`ERR_LIMIT_EXCEEDED`), and CP-019's close releases
+//!   its snapshot lease, so a new export of the namespace is admitted at once.
 //! - **`ExportRead`**: one page of the export's logical objects at its snapshot (CP-019 `export_page`), each converted
 //!   to the package's [`ExportObject`] bodies (one whole object, or (T5-1b) part 0 with the meta and frames-only parts,
 //!   each stored container at most the snapshotted bound, [`package_parts`]): bucket name, key, version ID (`null`, or
@@ -557,7 +559,8 @@ impl<P: ExportPort> ExportMethods<P> {
         // SEAM-24 INV-BAK-20: (S4.18 T5-1b, the owner's manifest-capacity ruling (a)-(c), 22 November 2026) the manifest
         // is a package object held to the same bound: the containers this export will put, counted at its snapshot with
         // the kernel's own cut, must fit one manifest, else the export is refused before anything is written, naming the
-        // count and the limit (never a key); the ExportRecord is left as it is (the ruling: unchanged)
+        // count and the limit (never a key); (the owner's ruling: both size refusals the same) closed Failed, its lease
+        // released by the close
         let (containers, capacity) = self.containers(&b, export, effective)?;
         if containers > capacity {
             tracing::warn!(
@@ -567,6 +570,7 @@ impl<P: ExportPort> ExportMethods<P> {
                 object_max_bytes = effective,
                 "recovery: an export's containers do not fit one manifest under the object bound; refused before any object is written"
             );
+            self.abandon(export, &b, err::ERR_LIMIT_EXCEEDED);
             return Err(err::ERR_LIMIT_EXCEEDED);
         }
         tracing::info!(export = %export.to_text(), containers, "recovery: an export begins");

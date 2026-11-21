@@ -1032,8 +1032,9 @@ fn binding_of(m: &ExportMethods<Port>) -> ExportBinding {
 
 /// nv-stx5 Q1 / (e), (S4.18 T5-1b, the owner's ruling (e) of 22 November 2026) DENY: one object of the 4 MiB cap + 1
 /// byte refuses the whole export at `BeginExport` (CP-005's real builder over the methods): `ERR_LIMIT_EXCEEDED`, zero
-/// package objects written (not even the inline object beside it), no payload read, the export closed `Failed`. Once
-/// with a non-zero `object_max`, once with the 0 fallback. (The premise changed by design: the limit was one package
+/// package objects written (not even the inline object beside it), no payload read, the export closed `Failed` with
+/// that code (its lease released by CP-019's close), and a second export of the namespace admitted at once. Once with a
+/// non-zero `object_max`, once with the 0 fallback. (The premise changed by design: the limit was one package
 /// object's payload, `export_payload_max`; an object over that is now cut into parts, and the cap is 4 MiB.)
 #[test]
 fn s418_t51b_deny_4_mib_plus_1_writes_no_object() {
@@ -1052,19 +1053,7 @@ fn s418_t51b_deny_4_mib_plus_1_writes_no_object() {
         port.object_max = object_max;
         let (m, _) = methods(port);
         assert_eq!(cp005(&m), Err("ERR_LIMIT_EXCEEDED"), "{object_max}");
-        assert!(
-            m.port.stored.lock().unwrap().is_empty(),
-            "{object_max}: an object was written"
-        );
-        assert!(m.port.pool_reads.lock().unwrap().is_empty(), "{object_max}");
-        assert_eq!(
-            m.port.closed.lock().unwrap().clone(),
-            [ExportOutcome::Failed {
-                code: "ERR_LIMIT_EXCEEDED".into()
-            }],
-            "{object_max}"
-        );
-        assert!(m.exports.get(&export()).is_none(), "{object_max}");
+        assert_refused_failed_then_a_new_export_is_admitted(m);
     }
 }
 
@@ -1664,8 +1653,9 @@ fn s418_t51d_deny_a_bound_part_0_cannot_carry() {
 
 /// The owner's manifest-capacity ruling (c), (d) DENY at the product's 16 KiB bound: a 4 MiB object's containers
 /// (about 260) are over one manifest's capacity (`export::manifest_capacity`, 114 there), so `BeginExport` refuses
-/// the export `ERR_LIMIT_EXCEEDED` before anything is written: no package object, no payload read, the ExportRecord
-/// unchanged (still `Open`, never closed). The oracle for the count is the kernel's own cut of the object.
+/// the export `ERR_LIMIT_EXCEEDED` before anything is written: no package object, no payload read, the export closed
+/// `Failed` with that code (its lease released by CP-019's close), and a second export of the namespace admitted at
+/// once. The oracle for the count is the kernel's own cut of the object.
 #[test]
 fn s418_t51b_deny_a_4_mib_object_at_16_kib_over_the_manifest_capacity_writes_nothing() {
     let at = vec![0x5D; xp::OBJECT_PAYLOAD_MAX];
@@ -1677,11 +1667,16 @@ fn s418_t51b_deny_a_4_mib_object_at_16_kib_over_the_manifest_capacity_writes_not
     port.object_max = product_object_max();
     let (m, _) = methods(port);
     assert_eq!(cp005(&m), Err("ERR_LIMIT_EXCEEDED"));
-    assert_nothing_written_record_unchanged(&m);
+    assert_refused_failed_then_a_new_export_is_admitted(m);
 }
 
-/// Nothing stored, no payload read, no close, and the ExportRecord still `Open` (the ruling: unchanged).
-fn assert_nothing_written_record_unchanged(m: &ExportMethods<Port>) {
+/// The effects of a size refusal (nv-stx5's SEAM-24 ruling, 22 November 2026: the over-4 MiB size pass and the
+/// manifest-capacity precheck alike): nothing stored, no payload read, the export closed `Failed` with
+/// `ERR_LIMIT_EXCEEDED` (once) and forgotten, the ExportRecord `Failed` with that code (CP-019's close moves it and
+/// releases its lease: `backup_export_tests::t51b_a_size_refusal_closes_failed_releases_the_lease_and_a_new_export_is_
+/// admitted`). Then an immediate second export of the namespace (a new ExportRecord `Open`, the namespace now within
+/// the bounds) is admitted at `BeginExport`.
+fn assert_refused_failed_then_a_new_export_is_admitted(mut m: ExportMethods<Port>) {
     assert!(
         m.port.stored.lock().unwrap().is_empty(),
         "a package object was written"
@@ -1690,13 +1685,50 @@ fn assert_nothing_written_record_unchanged(m: &ExportMethods<Port>) {
         m.port.pool_reads.lock().unwrap().is_empty(),
         "a payload was read"
     );
-    assert!(
-        m.port.closed.lock().unwrap().is_empty(),
-        "the export was closed"
-    );
     assert_eq!(
-        m.port.record.lock().unwrap().as_ref().map(|r| r.state),
-        Some(ExportState::Open as i32)
+        m.port.closed.lock().unwrap().clone(),
+        [ExportOutcome::Failed {
+            code: "ERR_LIMIT_EXCEEDED".into()
+        }]
+    );
+    let failed = m.port.record.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        (failed.state, failed.code.as_str()),
+        (ExportState::Failed as i32, "ERR_LIMIT_EXCEEDED")
+    );
+    assert!(
+        m.exports.get(&export()).is_none(),
+        "a refused export is forgotten"
+    );
+    // ALLOW: a second export of the namespace, opened at once
+    let second = ExportId::from_bytes([0x85; 16]).unwrap();
+    m.port.pages = vec![ExportPageRows {
+        snapshot_ts: SNAPSHOT_TS,
+        objects: vec![row("photos", "a.txt", b"hello")],
+        next: None,
+        skipped_delete_markers: 0,
+    }];
+    *m.port.record.lock().unwrap() = Some(ExportRecord {
+        export_id: second.as_bytes().to_vec(),
+        state: ExportState::Open as i32,
+        code: String::new(),
+        ..failed
+    });
+    m.exports.insert(second, binding());
+    let begin = BeginExportRequest {
+        export_id: second.as_bytes().to_vec(),
+    };
+    let t = ExportTicket::decode(
+        call(&m, BEGIN_EXPORT, &begin.encode_to_vec())
+            .unwrap()
+            .as_slice(),
+    )
+    .unwrap();
+    assert_eq!(t.export_id, second.as_bytes().to_vec());
+    assert_eq!(
+        m.port.closed.lock().unwrap().len(),
+        1,
+        "the second export is not refused"
     );
 }
 
@@ -1718,7 +1750,8 @@ fn capacity_port(inline: usize) -> (Port, usize) {
 
 /// The owner's manifest-capacity ruling (c) DENY at the product's 16 KiB bound: an export of exactly capacity + 1
 /// containers (one-container inline objects and a three-part pool object, one bucket) is refused at `BeginExport`
-/// `ERR_LIMIT_EXCEEDED`: 0 objects written, no payload read, the ExportRecord unchanged.
+/// `ERR_LIMIT_EXCEEDED`: 0 objects written, no payload read, the export closed `Failed` with that code (its lease
+/// released by CP-019's close), and a second export of the namespace admitted at once.
 #[test]
 fn s418_t51b_deny_manifest_capacity_plus_1_containers_at_16_kib() {
     let cap = xp::manifest_capacity(xp::effective_object_max(product_object_max()));
@@ -1726,7 +1759,7 @@ fn s418_t51b_deny_manifest_capacity_plus_1_containers_at_16_kib() {
     assert_eq!(containers, cap + 1);
     let (m, _) = methods(port);
     assert_eq!(cp005(&m), Err("ERR_LIMIT_EXCEEDED"));
-    assert_nothing_written_record_unchanged(&m);
+    assert_refused_failed_then_a_new_export_is_admitted(m);
 }
 
 /// The owner's manifest-capacity ruling (c), (d) ALLOW at the product's 16 KiB bound: an export of exactly capacity

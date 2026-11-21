@@ -966,6 +966,70 @@ fn t51b_size_pass_counts_objects_over_the_limit_at_the_export_snapshot() {
     );
 }
 
+/// S4.18 T5-1b (nv-stx5's SEAM-24 ruling, 22 November 2026: both size refusals the same): the close storage makes for
+/// a refused export (the over-4 MiB size pass and the manifest-capacity precheck alike) moves the record `Failed` with
+/// `ERR_LIMIT_EXCEEDED` and releases its `Export` lease, so the safe-point pin is gone (the lease row removed, none
+/// left); nothing else is written; and an immediate second export of the namespace opens (its own lease) and reads.
+#[test]
+fn t51b_a_size_refusal_closes_failed_releases_the_lease_and_a_new_export_is_admitted() {
+    let mem = with_checkpoint(A, 1, 0xC1, CheckpointState::Accepted);
+    let s = tscope(A);
+    plant_bucket(&mem, &s, 0x0B, "data", false);
+    plant_current(
+        &mem,
+        &s,
+        0x0B,
+        "small",
+        gen_of(0x43),
+        PublicVersionKind::Null,
+        Body::Inline(b"s"),
+    );
+    open_a(&mem, 0x84);
+    assert_eq!(leases(&mem), 1);
+    let first = export_row(&mem, &s, 0x84).unwrap();
+    let lease: [u8; 16] = first.snapshot_lease.as_slice().try_into().unwrap();
+    let before = mem.snapshot().len();
+    assert_eq!(
+        block_on(close_export(
+            &mem,
+            &s,
+            xp(0x84),
+            ExportOutcome::Failed {
+                code: "ERR_LIMIT_EXCEEDED".into(),
+            },
+        ))
+        .unwrap(),
+        ExportClose::Closed
+    );
+    let failed = export_row(&mem, &s, 0x84).unwrap();
+    assert_eq!(failed.state, ExportState::Failed as i32);
+    assert_eq!(failed.code, "ERR_LIMIT_EXCEEDED");
+    assert_eq!(failed.manifest_digest, None);
+    // the lease row is gone (no pin holds the safe point), and nothing else was written: the record moved in place
+    assert!(!mem.snapshot().contains_key(&dg::lease_key(&lease).unwrap()));
+    assert_eq!(leases(&mem), 0);
+    assert_eq!(mem.snapshot().len(), before - 1);
+    // the refused export reads nothing more
+    let none = |_: &[u8], _: &[u8]| false;
+    assert_eq!(
+        block_on(export_oversize(&mem, &s, xp(0x84), 1, none))
+            .unwrap_err()
+            .code(),
+        FENCED
+    );
+    // ALLOW: a second export of the namespace opens at once, holds its own lease and reads
+    open_a(&mem, 0x85);
+    assert_eq!(leases(&mem), 1);
+    assert_eq!(
+        export_row(&mem, &s, 0x85).unwrap().state,
+        ExportState::Open as i32
+    );
+    assert_eq!(
+        block_on(export_oversize(&mem, &s, xp(0x85), 1, none)).unwrap(),
+        0
+    );
+}
+
 /// nv-stx5 design (d): a lease fenced between pages. The first page reads; once the lease row is gone, the next page,
 /// the snapshot the GET engine would read in, the size pass and the lease re-check are each `MD_LEASE_FENCED`, never a
 /// short or empty answer, and no pinned read is made for them.
