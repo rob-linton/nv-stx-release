@@ -101,8 +101,9 @@ pub(crate) struct Values {
     #[cfg(not(feature = "bed-file-identity"))]
     #[serde(default)]
     topology: Option<TopologyValues>,
-    /// PILOT: the per-namespace profile switches ([`NamespaceProfiles`]). Bed build only.
-    #[cfg(feature = "bed-config-source")]
+    /// PILOT: the per-namespace profile switches ([`NamespaceProfiles`]). A bed build accepts every switch; S6.29 P5
+    /// (q150): a `data-path` product build accepts only `writer_lock_acquire` (any other key is unknown, exit 78).
+    #[cfg(any(feature = "bed-config-source", feature = "data-path"))]
     #[serde(default)]
     namespace_profiles: NamespaceProfiles,
     /// WP-D1-07 slice 2: the development gate ([`DevGateValues`]). Only a `dev-gate` build accepts it; every other
@@ -315,6 +316,10 @@ pub(crate) struct Values {
     #[cfg(feature = "provider-cp-018")]
     #[serde(default)]
     authz: Option<AuthzValues>,
+    /// S4.18 T2-0 ([`RECOVERY_PROVIDER_KEY`]): CP-005's `nvpv/1` socket and what its `HELLO` must prove. Every build
+    /// accepts it; absent, no backup session is opened and nothing is dialled.
+    #[serde(default)]
+    recovery_provider: Option<RecoveryProviderValues>,
     /// S4.13 slice 2 ([`SHIM_RELEASE_KEY`]; the SEAM-19 owner's ruling R34 (1), 16 November 2026): `[accelerators]
     /// shim_release`, the artifact digest of the installed `nvidia-shim` native-dependency release CP-015 activates
     /// with. Only a build with CP-015 accepts it (every other build: unknown key, exit 78); absent, CP-015's report is
@@ -322,6 +327,70 @@ pub(crate) struct Values {
     #[cfg(feature = "provider-cp-015")]
     #[serde(default)]
     accelerators: Option<AcceleratorsValues>,
+}
+
+/// The key path of CP-005's session table (S4.18 T2-0).
+pub(crate) const RECOVERY_PROVIDER_KEY: &str = "recovery_provider";
+
+/// `[recovery_provider]` (S4.18 T2-0; SEAM-24 §3.6): the CP-005 provider nv-stx-storage hosts over `nvpv/1`
+/// `nv-stx.recovery.v1`, on its socket unit's listener (SEAM-12 0x0062 `providers/cp-005/nvpv.sock`).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryProviderValues {
+    /// CP-005's `nvpv` socket; absolute, with no `.` or `..`.
+    socket: String,
+    /// CP-005's admitted release digest: 64 lower-case hex digits, not all zero.
+    release_digest: String,
+    /// The account CP-005 runs as, proved by the credentials of its `HELLO`.
+    provider_uid: u32,
+}
+
+/// The validated `[recovery_provider]` table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RecoveryProviderConfig {
+    /// CP-005's `nvpv` socket.
+    pub(crate) socket: PathBuf,
+    /// The release digest CP-005's `HELLO` must carry (SEAM-16 INV-EXT-42).
+    pub(crate) release_digest: [u8; 32],
+    /// The uid CP-005's `HELLO` credentials must name.
+    pub(crate) provider_uid: u32,
+}
+
+/// The longest socket path a `sockaddr_un` holds, its terminating NUL excluded.
+const SUN_PATH_MAX: usize = 107;
+
+/// The validated `[recovery_provider]` table, `None` when absent.
+fn recovery_provider(
+    v: Option<&RecoveryProviderValues>,
+) -> Result<Option<RecoveryProviderConfig>, StorageConfigError> {
+    let Some(v) = v else { return Ok(None) };
+    let socket = normalized_absolute(&v.socket, RECOVERY_PROVIDER_KEY)?;
+    if socket.as_os_str().len() > SUN_PATH_MAX {
+        return Err(field(
+            RECOVERY_PROVIDER_KEY,
+            "socket is longer than a unix socket path may be",
+        ));
+    }
+    let release_digest = hex_digest(RECOVERY_PROVIDER_KEY, &v.release_digest)?;
+    // SEAM-16 INV-EXT-42: an all-zero digest names no admitted release, so no HELLO could be checked against it
+    if release_digest == [0u8; 32] {
+        return Err(field(
+            RECOVERY_PROVIDER_KEY,
+            "release_digest must not be all zero",
+        ));
+    }
+    // (uid_t)-1 is the invalid uid, never an account
+    if v.provider_uid == u32::MAX {
+        return Err(field(
+            RECOVERY_PROVIDER_KEY,
+            "provider_uid must name an account, not the invalid uid 4294967295",
+        ));
+    }
+    Ok(Some(RecoveryProviderConfig {
+        socket,
+        release_digest,
+        provider_uid: v.provider_uid,
+    }))
 }
 
 /// S4.13 slice 2: `[accelerators]`; the table exists only to name the release, so `shim_release` is required in it.
@@ -1212,7 +1281,6 @@ fn dev_gate(
 }
 
 /// A release digest: exactly 64 lower-case hex digits.
-#[cfg(feature = "dev-gate")]
 fn hex_digest(key: &'static str, s: &str) -> Result<[u8; 32], StorageConfigError> {
     const RULE: &str = "release_digest must be 64 lower-case hex digits";
     let hex = s.as_bytes();
@@ -1564,36 +1632,43 @@ pub(crate) const GET_WHOLE_DIGEST_ON_KEY: &str = "namespace_profiles.get_whole_d
 pub(crate) const MAX_GET_WHOLE_DIGEST_ON: usize = 1024;
 
 /// PILOT (XO, 7 November 2026; the operator's "faster than MinIO" directive, item B2): the per-namespace profile
-/// switches storage applies. Accepted only in a `bed-config-source` build; every other build refuses it as an unknown
-/// key (exit 78).
-#[cfg(feature = "bed-config-source")]
+/// switches storage applies. A `bed-config-source` build accepts every switch; S6.29 P5 (q150, Rob 18 Nov: move the
+/// bed-only write-path features into the shipped build): a `data-path` product build accepts only
+/// `writer_lock_acquire`, and refuses every other switch as an unknown key (exit 78). A build with neither refuses the
+/// table as an unknown key.
+#[cfg(any(feature = "bed-config-source", feature = "data-path"))]
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NamespaceProfiles {
     /// The namespaces (SEAM-02 canonical text) whose whole-object GET also checks the version's `payload_sha256`
     /// (switch ON). Every other namespace skips it (OFF, the default since B2); the per-record CRC-32C still verifies
     /// every byte before it is sent.
+    #[cfg(feature = "bed-config-source")]
     #[serde(default)]
     get_whole_digest_on: Vec<String>,
     /// B4 (PILOT, XO 7 November 2026): the largest whole PUT stored inline in its version, in bytes, for every
     /// namespace ([`INLINE_MAX_KEY`]); 0 never inlines, at most SEAM-03's `INLINE_PAYLOAD_MAX`. Absent: the engine
     /// default (`EngineLimits::DEFAULT.inline_max`).
+    #[cfg(feature = "bed-config-source")]
     #[serde(default)]
     inline_max_bytes: Option<u64>,
     /// S4.2 slice (d) (`namespace_profiles.content_type_index`): run the built-in content_type index consumer for every
     /// namespace (every PUT and Complete then also writes its `object.committed` event). Absent or false: off, no path
     /// changes.
+    #[cfg(feature = "bed-config-source")]
     #[serde(default)]
     content_type_index: bool,
     /// S4.2 (h) (`namespace_profiles.size_index`): the same consumer also writes the built-in size index (the
     /// version's logical length) for every namespace (every PUT and Complete then also writes its `object.committed`
     /// event). Absent or false: off.
+    #[cfg(feature = "bed-config-source")]
     #[serde(default)]
     size_index: bool,
     /// S4.6 (XO ruling, 9 November 2026; [`WRITER_LOCK_ACQUIRE_KEY`]): storage serves a writer-lock acquire. Absent or
     /// false (the default until slice 3 brings the holder's PUT under its lock and the break path): every acquire is
     /// refused `ERR_UNSUPPORTED`; heartbeat and release are served either way, so a lock taken while it was on can
-    /// always be released.
+    /// always be released. S6.29 P5: a product build reads it too; there the acquire also needs SEAM-06 trusted time
+    /// (`writer_lock_time_gate`, `ERR_FEATURE_UNQUALIFIED` without it).
     #[serde(default)]
     writer_lock_acquire: bool,
 }
@@ -2231,7 +2306,8 @@ pub(crate) struct StorageConfig {
     #[cfg(feature = "bed-config-source")]
     pub(crate) size_index: bool,
     /// S4.6: a writer-lock acquire is served ([`WRITER_LOCK_ACQUIRE_KEY`]); false (the default) refuses every acquire.
-    #[cfg(feature = "bed-config-source")]
+    /// S6.29 P5: read by the product start too.
+    #[cfg(any(feature = "bed-config-source", feature = "data-path"))]
     pub(crate) writer_lock_acquire: bool,
     /// WP-D1-07 slice 2: the development gate ([`DEV_GATE_KEY`]); `None` keeps the zero-plugin host.
     #[cfg(feature = "dev-gate")]
@@ -2352,6 +2428,8 @@ pub(crate) struct StorageConfig {
     /// S1.23 P6: the signed metadata catalog and its generation floor ([`CATALOG_KEY`]); `None` holds no stand-in. The
     /// product start loads it (P7b).
     pub(crate) catalog: Option<CatalogConfig>,
+    /// S4.18 T2-0: CP-005's session ([`RECOVERY_PROVIDER_KEY`]); `None`: no session, nothing dialled.
+    pub(crate) recovery_provider: Option<RecoveryProviderConfig>,
     /// S6.20 E3b-3: the namespace T1 audit reserve's budget in events ([`ONE_SYNC_AUDIT_RESERVE_KEY`]).
     #[cfg(feature = "bed-config-source")]
     pub(crate) one_sync_audit_reserve_events: u64,
@@ -2974,7 +3052,7 @@ fn parse_inner(
         content_type_index: v.namespace_profiles.content_type_index,
         #[cfg(feature = "bed-config-source")]
         size_index: v.namespace_profiles.size_index,
-        #[cfg(feature = "bed-config-source")]
+        #[cfg(any(feature = "bed-config-source", feature = "data-path"))]
         writer_lock_acquire: v.namespace_profiles.writer_lock_acquire,
         #[cfg(feature = "dev-gate")]
         dev_gate: dev_gate(v.dev_gate.as_ref())?,
@@ -3069,6 +3147,7 @@ fn parse_inner(
             ms => ms,
         },
         catalog,
+        recovery_provider: recovery_provider(v.recovery_provider.as_ref())?,
         #[cfg(feature = "bed-config-source")]
         one_sync_audit_reserve_events: v.one_sync_audit_reserve_events,
         #[cfg(feature = "data-path")]

@@ -1109,6 +1109,16 @@ pub(crate) fn header_of<R: Record>(scope: &MetadataScope) -> Result<ValueHeader,
         (DomainClass::Administrative, None, None) if R::DOMAIN == DomainClass::Administrative => {
             ([0u8; 16], [0u8; 16])
         }
+        // SEAM-03 INV-MD-05: (S4.19 T3) an infrastructure value (a BudgetGrant 0x0A row, an infrastructure audit
+        // 0x12/0x13 row) written under a BudgetGrantAdmin scope carries the all-zero owner §3.5 requires of the domain,
+        // although the scope names its tenant (the key does)
+        (DomainClass::Infrastructure, Some(_), None)
+            if R::DOMAIN == DomainClass::Infrastructure
+                && scope.purpose()
+                    == nv_stx_metadata::authority::ScopePurpose::BudgetGrantAdmin =>
+        {
+            ([0u8; 16], [0u8; 16])
+        }
         // SEAM-03 INV-MD-05: (S5.8 slice 2) an infrastructure value (the IngressGroup 0x0B the write scope puts) is owned
         // by no tenant: all-zero, as `encode_ingress_group_record` stamps it
         (DomainClass::Infrastructure, None, None) if R::DOMAIN == DomainClass::Infrastructure => {
@@ -1119,6 +1129,16 @@ pub(crate) fn header_of<R: Record>(scope: &MetadataScope) -> Result<ValueHeader,
         (_, Some(t), _)
             if R::DOMAIN == DomainClass::Administrative
                 && scope.purpose() == nv_stx_metadata::authority::ScopePurpose::LimitsAdmin =>
+        {
+            (*t.as_bytes(), [0u8; 16])
+        }
+        // SEAM-03 INV-MD-05: (S3.6 slice 2, nv-stx's M1 ruling (ii)) the tenant user create's AdminIdempotency 0x0B,
+        // keyed under its tenant's administrative header, is owned by the tenant with no namespace; every other record
+        // a PrincipalAdmin scope writes (its namespace rows) keeps the scope's (tenant, namespace)
+        (_, Some(t), _)
+            if R::DOMAIN == DomainClass::Administrative
+                && R::FAMILY == nv_stx_metadata::authority::FAMILY_ADMIN_IDEMPOTENCY
+                && scope.purpose() == nv_stx_metadata::authority::ScopePurpose::PrincipalAdmin =>
         {
             (*t.as_bytes(), [0u8; 16])
         }
@@ -6006,6 +6026,9 @@ impl GuardedTxn for TikvTxn<'_> {
         // SEAM-03 INV-MD-02: S6.25 (F) D3, the purpose's family gate, before the store is asked; (S2.7 task 3) with the
         // bounds, so a BindingAdmin scope reads only its bucket's rows
         self.gate.scan_range::<R>(&b)?;
+        // SEAM-03 INV-MD-07: (S4.19 T3) the gate checks the built range and the limit against its own pins (a
+        // BudgetGrantAdmin scope's one tenant prefix and its cap); every other purpose passes unchanged
+        self.gate.scan_bounded::<R>(&b, limit)?;
         let pairs = self
             .txn
             .scan(b.start..b.end, limit)

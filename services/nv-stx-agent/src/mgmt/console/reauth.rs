@@ -422,6 +422,7 @@ impl ConsoleHost {
             console_identity: a.console_identity,
             console_role: a.console_role,
             fingerprint,
+            request_nonce_sha256: super::request_nonce_sha256(&req.request_nonce),
         })
         .map_err(|_| internal("202 body"))?;
         {

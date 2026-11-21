@@ -3573,6 +3573,7 @@ fn seed_bucket_folders(md: &Mem, ctx: &RequestContext, folders_ever: bool) {
         context: b.to_cbe_vec(),
         provider_attachment: Vec::new(),
         folders_ever,
+        require_whole_sha256: false,
     };
     let key = BucketRecordKey { bucket: b.bucket }
         .encode(&scope(ctx))
@@ -4177,6 +4178,10 @@ mod group_tests;
 #[cfg(feature = "ec-provisional")]
 #[path = "publication_ec_tests.rs"]
 mod publication_ec_tests;
+
+// S4.18 T2-1c-1: a backup writer's repository publication under its ticket rows
+#[path = "publication_backup_tests.rs"]
+pub(crate) mod publication_backup_tests;
 
 // S4.3 C2: the publication guard of SEAM-03 ruling R-S43C1-c (a sealed record's DEK lease deadline + G, D)
 #[path = "lease_guard_tests.rs"]

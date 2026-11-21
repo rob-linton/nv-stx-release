@@ -947,7 +947,7 @@
                     "required": ["delegate_id", "rights", "active"],
                     "properties": {
                       "delegate_id": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
-                      "rights": { "type": "string", "enum": ["observe", "use", "own"] },
+                      "rights": { "type": "string", "enum": ["observe", "use", "allocate", "own"] },
                       "active": { "type": "boolean" }
                     }
                   }
@@ -2095,8 +2095,8 @@
       "RegisterConsoleAccepted": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["binding_id", "claim_id", "binding_generation", "state", "user_code", "verification_uri", "verification_uri_complete", "expires_in", "console_id", "console_identity", "console_role", "fingerprint"],
-        "description": "The reserved binding and the display fields of the console's checked 201; never the device_code (SEAM-23 INV-CON-05)",
+        "required": ["binding_id", "claim_id", "binding_generation", "state", "user_code", "verification_uri", "verification_uri_complete", "expires_in", "console_id", "console_identity", "console_role", "fingerprint", "request_nonce_sha256"],
+        "description": "The reserved binding and the display fields of the console's checked 201; never the device_code (SEAM-23 INV-CON-05) or the request nonce",
         "properties": {
           "binding_id": { "type": "string", "pattern": "^cb_[0-9a-hjkmnp-tv-z]{26}$" },
           "claim_id": { "type": "string", "pattern": "^nc_[0-9a-hjkmnp-tv-z]{26}$" },
@@ -2109,7 +2109,8 @@
           "console_id": { "type": "string", "pattern": "^cs_[0-9a-hjkmnp-tv-z]{26}$" },
           "console_identity": { "type": "string", "maxLength": 253, "description": "Equal to the binding's console identity (checked by the card)" },
           "console_role": { "type": "string", "enum": ["production", "pdk"] },
-          "fingerprint": { "type": "string", "pattern": "^nvfp1:", "description": "The card's fingerprint (SEAM-13 §3.5) for the approver to compare" }
+          "fingerprint": { "type": "string", "pattern": "^nvfp1:", "description": "The card's fingerprint (SEAM-13 §3.5) for the approver to compare" },
+          "request_nonce_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "The SHA-256 of the attempt's request nonce, lowercase hex: the approve's expected_request_nonce_sha256 (SEAM-23 §3.4.3). A digest, never the nonce" }
         }
       },
       "EnrollmentView": {
@@ -2709,6 +2710,145 @@
           "generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
         }
       },
+      "TenantInstallationView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One tenant installation as stored (S3.6 task 1, API-B29; SEAM-16 §3.7 TenantInstallation 0x07): the create's installation_id and generation, the pinned release digest, the schema digest the installation pins (absent for a configless release), the hooks its bindings may subscribe as catalogue names in code order, the desired state, the effective state (the CLUSTER summary: pending, active or disabled; never a node's state), the revocation floor (a JSON decimal string) and automatic_bucket_activation, always false: nothing activates a bucket (INV-MGT-49)",
+        "required": ["installation_id", "generation", "release_digest", "allowed_hooks", "desired_state", "effective_state", "revocation_floor", "automatic_bucket_activation"],
+        "properties": {
+          "installation_id": { "type": "string", "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$" },
+          "generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "release_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+          "schema_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+          "allowed_hooks": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 26,
+            "items": { "type": "string", "pattern": "^[a-z]+(\\.[a-z-]+)+$" }
+          },
+          "desired_state": { "type": "string", "enum": ["enabled", "disabled"] },
+          "effective_state": { "type": "string", "enum": ["pending", "active", "disabled"] },
+          "revocation_floor": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "automatic_bucket_activation": { "type": "boolean", "enum": [false] }
+        }
+      },
+      "TenantInstallationList": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Every installation of the caller's own tenant (S3.6 task 1, API-B29), each a TenantInstallationView, in installation ID order. Whole, never paged and never truncated: a tenant holding more than 128 installations is refused (400 MD_BOUND_EXCEEDED, kind limit_exceeded) instead. Carries nothing of another tenant: no count, no continuation",
+        "required": ["installations"],
+        "properties": {
+          "installations": {
+            "type": "array",
+            "maxItems": 128,
+            "items": { "$ref": "#/components/schemas/TenantInstallationView" }
+          }
+        }
+      },
+      "TenantView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One tenant as its Active root reads it (S4.19 task 1, WP-D3-19; SEAM-14 §3.3 TenantRecord 0x01): exactly the tenant's ID, its canonical name (SEAM-02 §3.3 TenantName), its state by name, its root principal's ID and its state generation (a JSON decimal string). No other principal, secret reference, limit or usage",
+        "required": ["tenant_id", "name", "state", "root_principal", "state_generation"],
+        "properties": {
+          "tenant_id": { "type": "string", "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$" },
+          "name": { "type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$" },
+          "state": { "type": "string", "enum": ["active", "suspended", "deleted"] },
+          "root_principal": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" },
+          "state_generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
+        }
+      },
+      "TenantList": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The tenants the caller is admitted to (S4.19 task 1, WP-D3-19): for a tenant caller exactly one, its own home tenant, as a TenantView. Carries nothing of another tenant: no count, no continuation. A super administrator's list of all tenants is planned (501 ERR_FEATURE_PLANNED)",
+        "required": ["tenants"],
+        "properties": {
+          "tenants": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 1,
+            "items": { "$ref": "#/components/schemas/TenantView" }
+          }
+        }
+      },
+      "BucketView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One bucket of a namespace as the Active root of the namespace's tenant reads it (S4.19 task 1 slice 2, WP-D3-19; SEAM-03 §3.6.1 BucketRecord 0x03): exactly the namespace's ID, the bucket's ID, its name as stored, its state by name, its generation (the record's MD record revision, a JSON decimal string; the get's ETag). No owner principal (SEAM-14 owner's ruling (b), 18 November 2026), creation time, versioning, encryption profile, context, policy or pipeline generation, folder flag or provider attachment",
+        "required": ["namespace_id", "bucket_id", "name", "state", "generation"],
+        "properties": {
+          "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" },
+          "bucket_id": { "type": "string", "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$" },
+          "name": { "type": "string", "minLength": 1, "maxLength": 63 },
+          "state": { "type": "string", "enum": ["active", "deleting"] },
+          "generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
+        }
+      },
+      "BucketList": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A namespace's Active and Deleting buckets (S4.19 task 1 slice 2, WP-D3-19), whole, in bucket ID order, as BucketViews, read in one snapshot. Carries nothing of another namespace or tenant: no count, no continuation. More than 256 buckets refuses the whole list (MD_BOUND_EXCEEDED), never a truncated one",
+        "required": ["buckets"],
+        "properties": {
+          "buckets": {
+            "type": "array",
+            "maxItems": 256,
+            "items": { "$ref": "#/components/schemas/BucketView" }
+          }
+        }
+      },
+      "UserView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One tenant-homed principal as its tenant's Active root reads it (S4.19 task 1 slice 3, WP-D3-19; SEAM-14 §3.3 Principal 0x04): exactly its principal ID, its kind (SEAM-02 PrincipalKind) by name and its state by name. No credential, password hash, state generation, role binding, login name or home tenant (the tenant is the path's); the tenant's root is marked by nothing but its kind",
+        "required": ["principal_id", "kind", "state"],
+        "properties": {
+          "principal_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" },
+          "kind": {
+            "type": "string",
+            "enum": ["local_user", "service_account", "mapped_external", "service_identity", "node_maintenance", "extension_job"]
+          },
+          "state": { "type": "string", "enum": ["active", "suspended", "deleted"] }
+        }
+      },
+      "UserList": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A tenant's tenant-homed principals (S4.19 task 1 slice 3, WP-D3-19), the root included, as UserViews in principal ID byte order, read in one snapshot: the first 256, and truncated true exactly when a further one exists (false when the list is whole). Carries nothing of another tenant or of the system home: no count, no continuation",
+        "required": ["users", "truncated"],
+        "properties": {
+          "users": {
+            "type": "array",
+            "maxItems": 256,
+            "items": { "$ref": "#/components/schemas/UserView" }
+          },
+          "truncated": { "type": "boolean" }
+        }
+      },
+      "NamespaceView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One namespace as its tenant's Active root reads it (S4.19 task 1 slice 4, WP-D3-19): exactly its namespace ID and its tenant's ID. No namespace record body exists (SEAM-03 OD-MD-36): the tenant is the verified catalog stand-in's, checked against the caller's own tenant; nothing else of the catalog row is shown (no mirror generation, owner, default bucket profile or namespace authority stand-in)",
+        "required": ["namespace_id", "tenant_id"],
+        "properties": {
+          "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" },
+          "tenant_id": { "type": "string", "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$" }
+        }
+      },
+      "NamespaceList": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A tenant's namespaces (S4.19 task 1 slice 4, WP-D3-19) as NamespaceViews in namespace ID byte order, whole: at most 256 (more is refused MD_BOUND_EXCEEDED, never truncated). Carries nothing of another tenant: no count, no continuation",
+        "required": ["namespaces"],
+        "properties": {
+          "namespaces": {
+            "type": "array",
+            "maxItems": 256,
+            "items": { "$ref": "#/components/schemas/NamespaceView" }
+          }
+        }
+      },
       "LimitsPatch": {
         "type": "object",
         "additionalProperties": false,
@@ -2765,6 +2905,27 @@
               }
             }
           }
+        }
+      },
+      "BucketIntegrityUpdate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "PUT /v1/namespaces/{namespace_id}/buckets/{bucket_id}/integrity (q143 PR 3, API-B10; SEAM-03 BucketRecord field 12): true makes every later PUT into the bucket compute and store the whole-body SHA-256, also for an UNSIGNED-PAYLOAD client; false clears it and rewrites no object. An older release cannot read a bucket with this flag set; clear it before a rollback. Any other member is refused",
+        "required": ["require_whole_sha256"],
+        "properties": {
+          "require_whole_sha256": { "type": "boolean" }
+        }
+      },
+      "BucketIntegrityView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One bucket's integrity setting as recorded (q143 PR 3, API-B10): its namespace, its ID, require_whole_sha256 and its revision (the bucket's policy generation; the ETag is \"r<revision>\"), the SEAM-17 §3.4 Revision as a JSON decimal string",
+        "required": ["namespace_id", "bucket_id", "require_whole_sha256", "revision"],
+        "properties": {
+          "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" },
+          "bucket_id": { "type": "string", "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$" },
+          "require_whole_sha256": { "type": "boolean" },
+          "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
         }
       },
       "MembershipView": {
@@ -2839,6 +3000,93 @@
           "enforced_generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
           "apply_state": { "type": "string", "enum": ["pending", "applied"] },
           "etag": { "type": "string" }
+        }
+      },
+      "UserLimitsPatch": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "PATCH /v1/tenants/{tenant_id}/users/{user_id}/limits (S4.19 T3 user grant; SEAM-21 PrincipalNamespaceGrant 0x02): the user's grant per namespace, keyed by namespace_id, each a LimitsPatch of the grant's ceilings (no guarantee or burst). 1 to 64 entries (zero, more or a duplicate namespace_id is a 422 field error before anything is read), issued all or nothing in one transaction; an unknown, malformed or another tenant's namespace_id in any entry is one identical 422 field error; a user-level limits member (the PrincipalEnvelope's own ceiling) is ERR_FEATURE_PLANNED",
+        "required": ["namespaces"],
+        "properties": {
+          "namespaces": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 64,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["namespace_id", "limits"],
+              "properties": {
+                "namespace_id": { "type": "string" },
+                "limits": { "$ref": "#/components/schemas/LimitsPatch" }
+              }
+            }
+          }
+        }
+      },
+      "UserLimitsWritten": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A committed user limits change (S4.19 T3 user grant): configured_generation is the generation the changed grants now have (one If-Match covers the body), with its ETag; per namespace entry, in body order, the grant's generation, its enforced generation (the grant's once its instance is installed, \"0\" while its install is pending) and apply_state \"pending\" (nothing charges principal shards yet), and installed (whether its install completed). A failed install is reported here (installed false), never rolled back. A replay under the same Idempotency-Key reports each entry's grant as it stands",
+        "required": ["configured_generation", "enforced_generation", "apply_state", "etag", "namespaces"],
+        "properties": {
+          "configured_generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "enforced_generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "apply_state": { "type": "string", "enum": ["pending", "applied"] },
+          "etag": { "type": "string" },
+          "namespaces": {
+            "type": "array",
+            "maxItems": 64,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["namespace_id", "grant_generation", "enforced_generation", "apply_state", "installed"],
+              "properties": {
+                "namespace_id": { "type": "string" },
+                "grant_generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+                "enforced_generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+                "apply_state": { "type": "string", "enum": ["pending", "applied"] },
+                "installed": { "type": "boolean", "description": "Whether this request's install of the entry's grant completed (false: the grant stays Issued, pending, and the namespace keeps its previously enforced limits until a later PATCH installs it)" }
+              }
+            }
+          }
+        }
+      },
+      "UserLimitsView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A tenant user's per-namespace grants (S4.19 T3 user grant): per namespace that holds one, the grant's generation, its enforced generation (the grant's once its instance is installed, else \"0\"), apply_state \"pending\" (nothing charges principal shards yet) and its ceilings. A grant confers no membership, data right or credential",
+        "required": ["tenant_id", "user_id", "namespaces"],
+        "properties": {
+          "tenant_id": { "type": "string" },
+          "user_id": { "type": "string" },
+          "namespaces": {
+            "type": "array",
+            "maxItems": 64,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["namespace_id", "grant_generation", "enforced_generation", "apply_state", "limits"],
+              "properties": {
+                "namespace_id": { "type": "string" },
+                "grant_generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+                "enforced_generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+                "apply_state": { "type": "string", "enum": ["pending", "applied"] },
+                "limits": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["dimension", "ceiling"],
+                    "properties": {
+                      "dimension": { "type": "string" },
+                      "ceiling": { "type": "object", "required": ["mode"], "properties": { "mode": { "type": "string" }, "value": { "type": "string" } } }
+                    }
+                  }
+                }
+              }
+            }
+          }
         }
       },
       "UsageView": {

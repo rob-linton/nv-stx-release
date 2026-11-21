@@ -540,6 +540,17 @@ fn load(cfg: &config::LbConfig, start: &Start) -> Result<Loaded, u8> {
             .into_iter()
             .map(|i| i.with_svc_anchors(&svc_anchors))
             .collect();
+    // SEAM-08 INV-RPC-05: (S4.21 5b-2b, XO ruling (d) of 17 November 2026) a product lb with the S3 front end asks
+    // OwnMeterProducer (method 15, gated on bit 14) at start whatever `metering.append` says, so every session offers
+    // bit 14 (supported, never required): methods 15 and 7 go only to a storage that negotiated it, and one that did
+    // not forms its session alike; method 7 is sent only with `metering.append` on (the S4.20 gate)
+    #[cfg(feature = "provider-cp-021")]
+    {
+        targets = targets
+            .into_iter()
+            .map(session::Inputs::with_meter_checkpoint)
+            .collect();
+    }
     // WP-D3-17 L2b (the XO's HIGH 2; the SEAM-19 key owner's condition (b)): the feed starts before any HELLO, on the
     // product identity (the verified bundle's feed-sign members as the voters' keys, the lb's product leaf and key store
     // for the client); no `[identity.feed]` is 78 outside a dev-* trust domain (the verified bundle's)
@@ -748,7 +759,7 @@ fn storage_account(
 /// session's inputs, the `lb.s3` inputs; then `NOTIFY_SOCKET`; a refusal is 78, a product build's unsynchronised clock
 /// 75, all before any HELLO or bind), then on the service runtime: the storage session (75 for no session, 70 for a
 /// local failure), the `lb.s3` bind (78 or 70), and only then `READY=1`. After READY: a stop signal is `STOPPING=1`,
-/// GOAWAY on the session, the listener closed, exit 0; with CP-021 a lost session is re-established in its place with
+/// (with `[readiness]`, S5.8 slice 8) the bounded drain window, GOAWAY on the session, the listener closed, exit 0; with CP-021 a lost session is re-established in its place with
 /// no exit (q81), and in the zero-plugin build a lost session is exit 75.
 fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
     let Loaded {
@@ -924,6 +935,9 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
         let feed_watch = watch_feed(&status, feed.clone(), feed_unconfigured);
         // S5.8 slice 4: lb.readiness from READY on, beside lb.s3; its live inputs are written below
         let probe = readiness.as_ref().map(readiness::Prepared::signals);
+        // S5.8 slice 8: the stop's drain window bound, and lb.s3's open connections it waits on
+        let drain_bound = readiness.as_ref().map(|r| r.drain);
+        let open = std::sync::Arc::new(serve::OpenConnections::default());
         let probes = async move {
             match readiness {
                 Some(r) => r.serve(serve::Limits::probe()).await,
@@ -934,12 +948,19 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
         // closes lb.s3 and every connection
         let stop = async {
             stopped(&mut signals).await;
-            // SEAM-12 INV-NET-12: readiness answers draining (404) before anything closes
+            // SEAM-12 INV-NET-12: readiness answers draining (404), re-evaluated at once, before anything closes
             if let Some(p) = &probe {
                 p.drain();
             }
             // plan §0: STOPPING=1 first, then GOAWAY (the session task's stop path), then the listener
             notify_stopping(&notifier);
+            // S5.8 slice 8 (WP-D4-08 task 3): with lb.readiness, this future stays pending through the bounded drain
+            // window, while the caller's loop keeps lb.readiness answering 404 and lb.s3 serving; only then do the
+            // stop paths below run (GOAWAY, or with metering appends the lb.s3 close and the final flush). A second
+            // stop signal ends the window at once
+            if let (Some(p), Some(bound)) = (&probe, drain_bound) {
+                let _end = readiness::drain_window(p, &open, bound, stopped(&mut signals)).await;
+            }
         };
         // P5-3d-2: with CP-021, the session's stream client goes to the S3 front end; without it, the listener keeps
         // the not-ready 503 and the session is only held
@@ -1056,6 +1077,7 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                 start.serve,
                 Some(front),
                 &mut connections,
+                &open,
             );
             let (ins, params) = (&targets, &start.session);
             // WP-D3-17 L2: the lb's current identity; the agent poll replaces it with each refreshed decision
@@ -1213,8 +1235,9 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             };
             // S4.20: a producer that appends sends its `final` checkpoints over the storage sessions, so on a stop it
             // ends lb.s3 and its connections and flushes them before the sessions are stopped (GOAWAY); without one
-            // the order is unchanged (the sessions stop first and lb.s3 closes once supervision has ended)
-            let appends = metering.as_ref().is_some_and(|m| m.appends());
+            // the order is unchanged (the sessions stop first and lb.s3 closes once supervision has ended). S4.21
+            // 5b-2b: a product producer may be installed while lb.s3 serves, so whether one appends is read at the
+            // stop, as the slot is closed to installs
             tokio::pin!(supervise);
             // the accept loop lives in this block only: its end closes lb.s3, so nothing is accepted after it
             let ended = {
@@ -1226,8 +1249,10 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                         never = &mut serving => match never {},
                         never = &mut feed_watch => match never {},
                         never = &mut probes => match never {},
+                        // S5.8 slice 8: `stop` resolves only after the drain window, so lb.readiness has answered 404
+                        // throughout it before either path below drops it
                         () = &mut stop, if !stopping => {
-                            if appends {
+                            if metering.close().is_some_and(|m| m.appends()) {
                                 break None;
                             }
                             stopping = true;
@@ -1238,7 +1263,7 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             };
             // the producer's epoch ends gracefully with the process: every connection task ended, then one `final`
             // checkpoint per namespace seen (review HIGH: sealed while connections still ran, a late count was lost)
-            let _final = serve::close(&mut connections, metering.as_deref()).await;
+            let _final = serve::close(&mut connections, metering.close().as_deref()).await;
             match ended {
                 Some(h) => h,
                 // §3.9 rule 3 (SEAM-25, S4.20): the final flush ran on live sessions; now they stop, as before
@@ -1258,6 +1283,7 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                 start.serve,
                 None,
                 &mut connections,
+                &open,
             );
             tokio::select! {
                 h = session::hold(ready, stop) => h,
@@ -1429,8 +1455,7 @@ struct FrontInputs {
     /// counter; `None`: no producer, nothing counted (SEAM-25 owner ruling B2).
     #[cfg(feature = "bed-file-identity")]
     metering: Option<(config::MeteringConfig, std::path::PathBuf)>,
-    /// S4.20: `metering.append` (inert without `metering`).
-    #[cfg(feature = "bed-file-identity")]
+    /// S4.20: `metering.append` (inert without a producer); S4.21 5b-2b: a product build's too (the S4.20 gate).
     metering_append: bool,
     /// The head-time producer: the bed clock in a bed build, the synchronised kernel clock in a product build (S1.23).
     clock: pipeline::HeadClock,
@@ -1523,6 +1548,22 @@ impl FrontInputs {
                 }
             }
         });
+        // SEAM-25 INV-BIL-30: S4.21 5b-2b, XO ruling (d) of 17 November 2026 (lb metering un-gated in a product build,
+        // fail closed until answered; the SEAM-25 owner ruling B2 text goes to the daily docs PR): the producer is the
+        // one storage answers to C2 OwnMeterProducer, asked in the background; nothing is counted until then, and no
+        // request waits on it. The S4.20 gate (XO, 17 November 2026, measure first): it appends (C2 method 7) only with
+        // `metering.append` on, default off, exactly as the bed's; off, its checkpoints are sealed, inspected and
+        // discarded (owner ruling B1). A later PR flips the default once the S4.20 A/B shows no regression
+        #[cfg(not(feature = "bed-file-identity"))]
+        let metering = pipeline::metering::own::start(
+            meta.clone(),
+            self.endpoints.clone(),
+            self.config_generation,
+            Some(self.clock),
+            std::path::PathBuf::from(pipeline::metering::own::PRODUCT_STATE_DIR),
+            self.metering_append,
+            pipeline::metering::own::Timing::PRODUCT,
+        );
         pipeline::Pipeline {
             adapter: self.adapter,
             endpoints: self.endpoints,
@@ -1547,10 +1588,9 @@ impl FrontInputs {
                 _spool: spool,
             },
             #[cfg(feature = "bed-file-identity")]
-            metering,
-            // a product build has no producer assignment input (SEAM-25 owner ruling B2)
+            metering: pipeline::metering::MeterSlot::fixed(metering),
             #[cfg(not(feature = "bed-file-identity"))]
-            metering: None,
+            metering,
             // S4.22 slice 1a: always on, in every build (SEAM-18 owner ruling, 16 November 2026)
             s3_metrics: std::sync::Arc::new(pipeline::s3_metrics::S3RequestMetrics::new()),
             warns: &pipeline::warn_gate::PRE_AUTH,
@@ -1692,7 +1732,6 @@ fn front_end_inputs(
         stage_spool,
         #[cfg(feature = "bed-file-identity")]
         metering,
-        #[cfg(feature = "bed-file-identity")]
         metering_append: cfg.metering_append,
         clock,
         config_generation,

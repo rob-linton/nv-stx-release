@@ -2190,6 +2190,43 @@ fn product_config_takes_the_metering_switch_default_off() {
     assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
 }
 
+/// S6.29 P5 (q150): a product build reads `namespace_profiles.writer_lock_acquire`. ALLOW: absent and false are off,
+/// true is on. DENY: a value that is not a boolean is refused (exit 78), and every other bed switch in the table
+/// (`inline_max_bytes`, `get_whole_digest_on`, `content_type_index`, `size_index`) stays an unknown key in a product,
+/// never read.
+#[cfg(all(feature = "data-path", not(feature = "bed-config-source")))]
+#[test]
+fn s629_p5_product_config_reads_the_writer_lock_acquire_switch_only() {
+    assert!(
+        !parse_t(&file(values("p5-absent"), ROLE))
+            .expect("valid")
+            .writer_lock_acquire,
+        "absent is off"
+    );
+    for (tag, on) in [("p5-off", false), ("p5-on", true)] {
+        let mut v = values(tag);
+        v["namespace_profiles"] = json!({ "writer_lock_acquire": on });
+        assert_eq!(
+            parse_t(&file(v, ROLE)).expect("valid").writer_lock_acquire,
+            on,
+            "{tag}"
+        );
+    }
+    let mut v = values("p5-bad");
+    v["namespace_profiles"] = json!({ "writer_lock_acquire": "yes" });
+    assert!(matches!(refused(v), StorageConfigError::Effective(_)));
+    for (tag, other) in [
+        ("p5-inline", json!({ "inline_max_bytes": 0 })),
+        ("p5-digest", json!({ "get_whole_digest_on": [] })),
+        ("p5-cti", json!({ "content_type_index": true })),
+        ("p5-size", json!({ "size_index": true })),
+    ] {
+        let mut v = values(tag);
+        v["namespace_profiles"] = other;
+        assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY", "{tag}");
+    }
+}
+
 /// S6.23 C1 (lane nv-stx3's condition 4): `[membership]` tunes the writer lease. ALLOW: absent, or an empty table, is
 /// the defaults (20 000 ms TTL, 5 000 ms renewal); tuned values inside the rule reach the validated config. DENY: a
 /// TTL plus 1 s at or above 60 s (SEAM-11 OD-TOP-07's failure-declaration minimum) is refused naming the TTL key; a renewal
@@ -3467,6 +3504,94 @@ fn kms_table_is_all_or_none_and_refuses_malformed_values() {
         matches!(refused(v), StorageConfigError::Effective(_)),
         "an unknown [kms] key is refused"
     );
+}
+
+/// S4.18 T2-0: `[recovery_provider]`, CP-005's session, in every build. ALLOW: an absolute socket, a 64-digit
+/// lower-case digest and a uid, byte for byte; absent, no session. DENY (exit 78), each at load: a relative socket, one
+/// with `..`, one longer than `sun_path`, an upper-case, short or all-zero digest, the invalid uid, a uid that is no
+/// u32, a missing key and an unknown key.
+#[test]
+fn the_recovery_provider_table_is_checked_at_load() {
+    let d = "5a".repeat(32);
+    let mut v = values("rp");
+    v["recovery_provider"] = json!({
+        "socket": "/run/nv-stx/providers/cp-005/nvpv.sock",
+        "release_digest": d,
+        "provider_uid": 990
+    });
+    let c = parse_t(&file(v, ROLE))
+        .expect("valid")
+        .recovery_provider
+        .expect("present");
+    assert_eq!(
+        c,
+        RecoveryProviderConfig {
+            socket: PathBuf::from("/run/nv-stx/providers/cp-005/nvpv.sock"),
+            release_digest: [0x5A; 32],
+            provider_uid: 990,
+        }
+    );
+    assert!(
+        parse_t(&file(values("rp-absent"), ROLE))
+            .expect("valid")
+            .recovery_provider
+            .is_none(),
+        "absent: no session"
+    );
+    let long = format!("/{}", "s".repeat(107));
+    for (bad, field_rule) in [
+        (
+            json!({"socket": "run/cp005.sock", "release_digest": d, "provider_uid": 990}),
+            true,
+        ),
+        (
+            json!({"socket": "/run/../cp005.sock", "release_digest": d, "provider_uid": 990}),
+            true,
+        ),
+        (
+            json!({"socket": long, "release_digest": d, "provider_uid": 990}),
+            true,
+        ),
+        (
+            json!({"socket": "/run/c.sock", "release_digest": "5A".repeat(32), "provider_uid": 990}),
+            true,
+        ),
+        (
+            json!({"socket": "/run/c.sock", "release_digest": "5a", "provider_uid": 990}),
+            true,
+        ),
+        (
+            json!({"socket": "/run/c.sock", "release_digest": "0".repeat(64), "provider_uid": 990}),
+            true,
+        ),
+        (
+            json!({"socket": "/run/c.sock", "release_digest": d, "provider_uid": u32::MAX}),
+            true,
+        ),
+        (
+            json!({"socket": "/run/c.sock", "release_digest": d, "provider_uid": -1}),
+            false,
+        ),
+        (
+            json!({"socket": "/run/c.sock", "release_digest": d, "provider_uid": "990"}),
+            false,
+        ),
+        (json!({"socket": "/run/c.sock", "release_digest": d}), false),
+        (
+            json!({"socket": "/run/c.sock", "release_digest": d, "provider_uid": 990, "uid": 1}),
+            false,
+        ),
+    ] {
+        let mut v = values("rp-bad");
+        v["recovery_provider"] = bad.clone();
+        let e = refused(v);
+        if field_rule {
+            assert!(
+                matches!(e, StorageConfigError::Field { key, .. } if key == RECOVERY_PROVIDER_KEY),
+                "{bad}: {e}"
+            );
+        }
+    }
 }
 
 /// S4.13 slice 2 (R34 (1)), ALLOW and PRESERVE: a build with CP-015 takes `accelerators.shim_release`, an artifact
