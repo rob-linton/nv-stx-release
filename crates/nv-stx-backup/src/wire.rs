@@ -529,6 +529,31 @@ pub struct Manifest {
     pub envelopes: Option<Envelopes>,
 }
 
+/// The `repository` object body (§3.10.1, the `NXBK` kind-1 body; S4.18): what the repository is bound to, written once
+/// by the storage kernel at the repository's first accepted checkpoint and signed by storage's service leaf. Its
+/// tenant, namespace and repository are the container header's ([`crate::verify::descriptor_body`]).
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct RepositoryDescriptor {
+    #[prost(bytes = "vec", tag = "1")]
+    pub tenant: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub namespace: Vec<u8>,
+    #[prost(bytes = "vec", tag = "3")]
+    pub repository: Vec<u8>,
+    /// The Destination's `dest_id`.
+    #[prost(bytes = "vec", tag = "4")]
+    pub destination: Vec<u8>,
+    /// SHA-256 of the Destination's encoded backup profile at activation.
+    #[prost(bytes = "vec", tag = "5")]
+    pub destination_profile_sha256: Vec<u8>,
+    /// SHA-256 of the writer's (storage service leaf's) DER SubjectPublicKeyInfo.
+    #[prost(bytes = "vec", tag = "6")]
+    pub writer_spki_sha256: Vec<u8>,
+    /// The `NXBK` `format_major` ([`crate::container::FORMAT_MAJOR`]).
+    #[prost(uint32, tag = "7")]
+    pub format_major: u32,
+}
+
 // ---- domain -> wire ----
 
 impl From<&BarrierVector> for Barrier {

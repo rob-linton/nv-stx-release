@@ -45,8 +45,13 @@ const INLINE: usize = 4096;
 const ACCEPTANCE: &[u8] = b"the host's signed acceptance bytes";
 
 fn ticket() -> Ticket {
+    ticket_of(ATTEMPT)
+}
+
+/// [`ticket`] for another attempt (S4.18 T6-1: a failpoint test arms its own attempt, never a parallel test's).
+fn ticket_of(attempt: [u8; 16]) -> Ticket {
     Ticket {
-        attempt: ATTEMPT.to_vec(),
+        attempt: attempt.to_vec(),
         checkpoint_id: CK.to_vec(),
         tenant: TENANT.to_vec(),
         namespace: NS.to_vec(),
@@ -133,6 +138,8 @@ enum Fault {
 /// A scripted host: answers in the order storage's `recovery_methods` does, records every call, stores every put, and
 /// signs a manifest with its own ES256 key (standing in for storage's service leaf) over the domain-tagged input.
 struct Host {
+    /// The attempt the scripted ticket names ([`ATTEMPT`] unless [`Host::of_attempt`]).
+    attempt: [u8; 16],
     pages: Vec<SnapshotPage>,
     /// record_ref → (record ID, image) for `FetchRecords`.
     images: Vec<(Vec<u8>, [u8; 16], Vec<u8>)>,
@@ -154,6 +161,7 @@ struct Host {
 impl Host {
     fn new(pages: Vec<SnapshotPage>) -> Self {
         Self {
+            attempt: ATTEMPT,
             pages,
             images: Vec::new(),
             bad_digest: false,
@@ -169,6 +177,12 @@ impl Host {
     /// The leaf's DER SubjectPublicKeyInfo (the operator's trust anchor in the verify).
     fn leaf_spki(&self) -> Vec<u8> {
         [P256_SPKI_PREFIX.as_slice(), self.leaf.public_key().as_ref()].concat()
+    }
+    /// (S4.18 T6-1) The scripted ticket names `attempt`.
+    #[cfg(feature = "failpoints")]
+    fn of_attempt(mut self, attempt: [u8; 16]) -> Self {
+        self.attempt = attempt;
+        self
     }
     fn failing(mut self, method: u16, nth: usize, f: Fault) -> Self {
         self.fault = Some((method, nth, f));
@@ -210,7 +224,7 @@ impl RecoveryCalls for Host {
             })
         };
         match method {
-            OPEN_CHECKPOINT => ok(ticket().encode_to_vec()),
+            OPEN_CHECKPOINT => ok(ticket_of(self.attempt).encode_to_vec()),
             READ_SNAPSHOT => ok(self.pages[nth].encode_to_vec()),
             PUT_REPOSITORY_OBJECT => {
                 let r = PutRepositoryObjectRequest::decode(body).unwrap();
@@ -231,7 +245,7 @@ impl RecoveryCalls for Host {
             }
             SIGN_MANIFEST => {
                 let r = SignManifestRequest::decode(body).unwrap();
-                assert_eq!(r.attempt, ATTEMPT.to_vec());
+                assert_eq!(r.attempt, self.attempt.to_vec());
                 if let Some((first, answer)) = self.signed.borrow().as_ref() {
                     assert_eq!(
                         &r.manifest_body, first,
@@ -260,7 +274,7 @@ impl RecoveryCalls for Host {
             }
             FETCH_RECORDS => {
                 let r = FetchRecordsRequest::decode(body).unwrap();
-                assert_eq!(r.attempt, ATTEMPT.to_vec());
+                assert_eq!(r.attempt, self.attempt.to_vec());
                 let (_, rid, image) = self
                     .images
                     .iter()
@@ -996,5 +1010,158 @@ fn deny_an_envelope_or_key_that_changes_between_chunks_or_comes_alone_fails_the_
             "{drift:?}"
         );
         assert!(host.bodies(PROPOSE_CHECKPOINT).is_empty());
+    }
+}
+
+/// S4.18 T6-1 (WP-D3-18 task 6, CT-BAK-06): the builder's fault points. Each test arms its own attempt (the scripted
+/// ticket names it), so a parallel builder test never sees a point fire.
+#[cfg(feature = "failpoints")]
+mod failpoints {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::failpoints::{self as fp, Action, Failpoint};
+
+    /// Disarms the attempt when the test ends, pass or fail.
+    struct Disarm([u8; 16]);
+    impl Drop for Disarm {
+        fn drop(&mut self) {
+            fp::disarm(self.0);
+        }
+    }
+
+    fn counter() -> (Arc<AtomicUsize>, fp::Hook) {
+        let n = Arc::new(AtomicUsize::new(0));
+        let c = Arc::clone(&n);
+        (
+            n,
+            Arc::new(move || {
+                c.fetch_add(1, Ordering::SeqCst);
+            }),
+        )
+    }
+
+    /// CT-BAK-06 DENY at each point: `Stop` runs its hook once, then no later host method is called, no
+    /// `AbandonCheckpoint` goes out (a killed builder abandons nothing) and the answer is the unknown outcome.
+    #[test]
+    fn ct_bak_06_a_stop_at_each_point_sends_nothing_more_and_abandons_nothing() {
+        for (i, (point, last)) in [
+            (Failpoint::AfterData, PUT_REPOSITORY_OBJECT),
+            (Failpoint::AfterManifest, PUT_REPOSITORY_OBJECT),
+            (Failpoint::AfterPropose, PROPOSE_CHECKPOINT),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let attempt = [0xD0 + u8::try_from(i).unwrap(); 16];
+            let _g = Disarm(attempt);
+            let (runs, hook) = counter();
+            fp::arm(attempt, point, Action::Stop(hook), 1);
+            let (_, pages) = five_frames();
+            let host = Host::new(pages).of_attempt(attempt);
+            assert_eq!(
+                dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+                Err("ERR_DEPENDENCY_UNAVAILABLE"),
+                "{}",
+                point.name()
+            );
+            assert_eq!(runs.load(Ordering::SeqCst), 1, "{}", point.name());
+            let methods = host.methods();
+            assert_eq!(methods.last(), Some(&last), "{}", point.name());
+            assert!(!methods.contains(&ABANDON_CHECKPOINT), "{}", point.name());
+            assert_eq!(fp::remaining(attempt, point), 0, "the hit is spent");
+            let puts = host.bodies(PUT_REPOSITORY_OBJECT).len();
+            let signs = host.bodies(SIGN_MANIFEST).len();
+            match point {
+                // the parts are put; no manifest is signed or put, nothing is proposed
+                Failpoint::AfterData => {
+                    assert_eq!((signs, methods.contains(&PROPOSE_CHECKPOINT)), (0, false));
+                    assert!(
+                        host.stored
+                            .borrow()
+                            .iter()
+                            .all(|(k, _)| !k.ends_with(".mf"))
+                    );
+                    assert!(puts >= 2);
+                }
+                // the manifest is put; nothing is proposed
+                Failpoint::AfterManifest => {
+                    assert_eq!((signs, methods.contains(&PROPOSE_CHECKPOINT)), (1, false));
+                    assert!(host.stored.borrow().iter().any(|(k, _)| k.ends_with(".mf")));
+                }
+                // the proposal went out once
+                Failpoint::AfterPropose => assert_eq!(host.bodies(PROPOSE_CHECKPOINT).len(), 1),
+            }
+        }
+    }
+
+    /// CT-BAK-06 ALLOW: with every point armed elsewhere (another attempt) the build is the plain one, and the host's
+    /// acceptance is the answer.
+    #[test]
+    fn ct_bak_06_a_point_armed_for_another_attempt_never_fires() {
+        let other = [0xD8; 16];
+        let _g = Disarm(other);
+        let (runs, hook) = counter();
+        for p in Failpoint::ALL {
+            fp::arm(other, p, Action::Stop(Arc::clone(&hook)), 1);
+        }
+        let (_, pages) = five_frames();
+        let host = Host::new(pages).of_attempt([0xD9; 16]);
+        assert_eq!(
+            dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+            Ok(ACCEPTANCE.to_vec())
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        assert!(Failpoint::ALL.iter().all(|p| fp::remaining(other, *p) == 1));
+    }
+
+    /// CT-BAK-06 ALLOW: `Continue` runs its hook once and the build completes with the host's acceptance.
+    #[test]
+    fn ct_bak_06_a_continue_runs_its_hook_and_the_build_completes() {
+        let attempt = [0xDA; 16];
+        let _g = Disarm(attempt);
+        let (runs, hook) = counter();
+        fp::arm(attempt, Failpoint::AfterData, Action::Continue(hook), 1);
+        let (_, pages) = five_frames();
+        let host = Host::new(pages).of_attempt(attempt);
+        assert_eq!(
+            dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+            Ok(ACCEPTANCE.to_vec())
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert!(!host.methods().contains(&ABANDON_CHECKPOINT));
+    }
+
+    /// INV-BAK-04 (CT-BAK-06 after the proposal): `DropReply` drops the host's answer: the outcome is unknown, nothing
+    /// is abandoned, and the proposal kept is the one sent, for an idempotent resend.
+    #[test]
+    fn ct_bak_06_a_dropped_proposal_answer_is_outcome_unknown_and_keeps_the_sent_proposal() {
+        let attempt = [0xDB; 16];
+        let _g = Disarm(attempt);
+        fp::arm(attempt, Failpoint::AfterPropose, Action::DropReply, 1);
+        let (_, pages) = five_frames();
+        let host = Host::new(pages).of_attempt(attempt);
+        assert_eq!(
+            dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+            Err("ERR_OUTCOME_UNKNOWN")
+        );
+        let methods = host.methods();
+        assert_eq!(methods.last(), Some(&PROPOSE_CHECKPOINT));
+        assert!(!methods.contains(&ABANDON_CHECKPOINT));
+        assert_eq!(
+            fp::take_dropped(attempt),
+            host.bodies(PROPOSE_CHECKPOINT).pop()
+        );
+        // DropReply before the proposal is a miss: the build completes
+        let attempt = [0xDC; 16];
+        let _g2 = Disarm(attempt);
+        fp::arm(attempt, Failpoint::AfterData, Action::DropReply, 1);
+        let (_, pages) = five_frames();
+        let host = Host::new(pages).of_attempt(attempt);
+        assert_eq!(
+            dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+            Ok(ACCEPTANCE.to_vec())
+        );
     }
 }
