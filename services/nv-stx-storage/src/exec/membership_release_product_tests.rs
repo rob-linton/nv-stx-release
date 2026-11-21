@@ -266,6 +266,7 @@ fn product_join(store: &Arc<Store>) -> Join {
         unblock_after: Duration::from_millis(super::membership::DEFAULT_UNBLOCK_AFTER_MS),
         pending: None,
         windowless: None,
+        demote: None,
     }
 }
 

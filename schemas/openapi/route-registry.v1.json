@@ -2486,6 +2486,32 @@
       }
     },
     {
+      "operation": "tenants.create",
+      "method": "POST",
+      "path_template": "/v1/tenants",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:tenants.create" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 1024 },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B14",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 141,
+      "request_schema": "TenantCreate",
+      "response_schema": "TenantCreated",
+      "openapi": {
+        "summary": "Create a tenant (S3.6 slice 1a, EN-D2-07; SEAM-14 §3.9 row 1 tenant lifecycle; SEAM-03 TenantRecord 0x01, TenantNameIndex 0x02, Principal 0x04; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023). Cluster authority only; a tenant-home principal, any tenant's root included, is 403. A super administrator only (mgmt:tenants.create through an Active System-scope system.super-admin binding), decided inside the create's one CP-019 transaction on the System rows it locks. The tenant ID and its root principal ID are drawn by the storage kernel, never taken from the request; the body names only the tenant's name (SEAM-02 TenantName), which is unique across tenants (a taken name is 409). The tenant's rows, its root principal and its T2 administrative audit event (mgt.tenant.created) commit together, or nothing does. The root has no credential or login yet. Idempotency-Key is required",
+        "success": { "status": 201, "description": "The tenant as created: its ID, its name and its root principal's ID" },
+        "problems": [400, 401, 403, 409, 413, 421, 422, 500, 503]
+      }
+    },
+    {
       "operation": "namespaces.backup_policies.create",
       "method": "POST",
       "path_template": "/v1/namespaces/{namespace_id}/backup-policies",

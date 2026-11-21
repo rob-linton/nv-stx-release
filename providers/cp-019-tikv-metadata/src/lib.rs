@@ -154,6 +154,9 @@ pub mod system_role_binding;
 /// caller storage already authorized, under the kernel-minted read-only SystemInventoryRead grant scope (purpose 44), in
 /// one transaction that writes nothing.
 pub mod system_tenants;
+/// S3.6 slice 1a: a new tenant and its root, created by a super administrator under the kernel-minted TenantCreate
+/// grant scope, with its T2 audit event.
+pub mod tenant_admin;
 /// S2.7 task 3 slice 1: a tenant's new TenantInstallation `0x07` with its T2 audit event, under the kernel-minted
 /// InstallationAdmin grant scope.
 pub mod tenant_installation;

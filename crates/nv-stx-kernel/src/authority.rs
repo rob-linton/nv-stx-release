@@ -1690,6 +1690,7 @@ pub fn mint_audit_seal_context(
 #[cfg(any(
     feature = "outbox-scan-mint",
     feature = "bootstrap-mint",
+    feature = "tenant-create-mint",
     feature = "namespace-profile-mint",
     feature = "cluster-session-mint",
     feature = "backup-policy-mint",
