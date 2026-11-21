@@ -146,6 +146,30 @@ mod tests {
         assert!(NEED <= limit, "NEED {NEED} over the unit's {limit}");
     }
 
+    /// S5.6-3a-R1: nv-stx-config's preset-fit test checks every shipped budgeted preset against a mirror of [`NEED`]
+    /// (`STORAGE_NOFILE_NEED` in `crates/nv-stx-config/tests/ct_dep_26_preset_fit.rs`; that crate cannot see this
+    /// service). The mirror, read from that file, equals [`NEED`], so neither number drifts alone.
+    #[test]
+    fn s56_3ar1_the_preset_fit_mirror_equals_need() {
+        let path = format!(
+            "{}/../../crates/nv-stx-config/tests/ct_dep_26_preset_fit.rs",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("harness: {path} unreadable (NO DATA): {e}"));
+        let mirrors: Vec<u64> = text
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("const STORAGE_NOFILE_NEED: u64 = "))
+            .map(|v| {
+                v.trim_end_matches(';')
+                    .replace('_', "")
+                    .parse()
+                    .expect("harness: the mirror is an integer literal")
+            })
+            .collect();
+        assert_eq!(mirrors, [NEED], "the mirror in {path}");
+    }
+
     /// After the start's call the soft limit equals the hard limit and never fell.
     #[test]
     fn the_start_raises_the_soft_limit_to_the_hard_limit() {

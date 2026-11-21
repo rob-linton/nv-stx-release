@@ -47,7 +47,7 @@ use nv_stx_types::id::NodeId;
 use nv_stx_types::topology::ServiceRole;
 use prost::Message;
 
-use super::session_budget::{BudgetRole, RoleCharge};
+use super::session_budget::BudgetRole;
 use super::tcp::TlsFacts;
 use super::{
     Conn, INITIAL_EVENT_CREDITS, KEY_NAME, MAX_STREAMS, ProcessCtx, Recv, Refusal, STORAGE_ROLE,
@@ -64,7 +64,9 @@ pub(crate) trait PeerServe: Send + Sync {
         stream: u64,
         env: &proto::Envelope,
     ) -> proto::ResponseEnvelope;
-    /// The session ended: a windowed stage it left in flight (S2b) is abandoned and its reservation freed.
+    /// The session ended: a windowed stage it left in flight (S2b) is abandoned and its reservation freed, and
+    /// (S5.6-3a-R1) its C4 peer budget charge is released at once, never twice (the session's drop then releases
+    /// nothing).
     fn end(&self, session: &mut PeerSession);
 }
 
@@ -122,9 +124,8 @@ impl StoragePeers {
 
 /// A Ready C4 session's state at the acceptor.
 pub(super) struct ReadyPeer {
+    /// S5.6-3a-R1: holds the session's C4 peer budget charge, released by [`PeerServe::end`].
     session: PeerSession,
-    /// S5.6-3a-R1: the session's charge to the C4 peer budget, released when the session ends.
-    _charge: RoleCharge,
 }
 
 /// The offer on a C4 session, either side: core and bit 6, both required; the hard frame cap (the §3.3 bound keeps
@@ -409,8 +410,8 @@ pub(super) fn handshake_storage<S: Wire>(
             peer.node,
             cap_key,
             negotiated.features,
-        ),
-        _charge: charge,
+        )
+        .with_charge(charge),
     })
 }
 

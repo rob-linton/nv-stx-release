@@ -102,6 +102,16 @@ impl SessionBudget {
         }
     }
 
+    /// A budget whose C4 peer budget is exactly `peer_max` (tests: a cap the 2-per-peer formula cannot give, such as 1).
+    #[cfg(test)]
+    pub(crate) fn with_caps(lb_max: usize, peer_max: usize) -> Self {
+        Self {
+            lb_max,
+            peer_max,
+            held: Mutex::new(Held::default()),
+        }
+    }
+
     /// The lb pool.
     pub(crate) fn lb_max(&self) -> usize {
         self.lb_max

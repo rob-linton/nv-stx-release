@@ -532,3 +532,63 @@ fn s56_3ar1_deny_a_third_c4_session_from_one_peer_over_the_real_acceptor() {
     drop(acc);
     let _ = std::fs::remove_dir_all(&w.dir);
 }
+
+/// S5.6-3a-R1 (nv-stx7's request as the S4.32 owner): `PeerServe::end` releases the session's C4 peer charge at once.
+/// ALLOW: with a peer budget of 1, a second admit of the same role succeeds right after `end()`, while the ended
+/// session is still alive. DENY (no double release): dropping the ended session, and ending it again, release nothing,
+/// so the second session's charge is still counted and the count never underflows.
+#[test]
+fn s56_3ar1_peer_serve_end_releases_the_c4_charge_once() {
+    use crate::acceptor::session_budget::{BudgetRole, SessionBudget};
+    use crate::acceptor::storage_peer::PeerServe;
+    use crate::exec::peer_stage::PeerSession;
+    use nv_stx_rpc::features::{Feature, FeatureSet};
+
+    let rt = rt();
+    let target = BlockingTarget {
+        target: PeerTarget::new(
+            node(STORAGE_NODE),
+            target_instance(),
+            DEVICE,
+            target_admission(),
+            NoPools(NoDrives),
+        ),
+        rt: rt.handle().clone(),
+    };
+    let budget = Arc::new(SessionBudget::with_caps(1, 1));
+    let first = budget
+        .admit(BudgetRole::Peer, node(PEER_NODE))
+        .expect("the one C4 slot");
+    assert!(
+        budget.admit(BudgetRole::Peer, node(PEER_NODE)).is_none(),
+        "the peer budget of 1 is full"
+    );
+    let mut session = PeerSession::new(
+        ServiceRole::Storage,
+        node(PEER_NODE),
+        SessionCapKey::new(77, [0x5A; 32]),
+        FeatureSet::default()
+            .with(Feature::CORE_V1)
+            .with(Feature::PEER_PROTECT_V1),
+    )
+    .with_charge(first);
+    assert_eq!(budget.held(), (0, 1));
+
+    target.end(&mut session);
+    assert_eq!(budget.held(), (0, 0), "end() released the charge at once");
+    let second = budget
+        .admit(BudgetRole::Peer, node(PEER_NODE))
+        .expect("the slot end() freed");
+    assert_eq!(budget.held(), (0, 1));
+
+    // ending again and dropping the ended session release nothing a second time
+    target.end(&mut session);
+    drop(session);
+    assert_eq!(budget.held(), (0, 1), "no double release");
+    assert!(
+        budget.admit(BudgetRole::Peer, node(PEER_NODE)).is_none(),
+        "the second session still holds the one slot"
+    );
+    drop(second);
+    assert_eq!(budget.held(), (0, 0));
+}
