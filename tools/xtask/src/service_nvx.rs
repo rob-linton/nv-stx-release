@@ -147,11 +147,13 @@ pub const BED_FEATURE_REFUSED: &str = "PACKAGE_SERVICE_BED_FEATURE_REFUSED";
 /// Bed-only and development features a release-signed role service never carries, by name: the KMS's unsigned
 /// admission-signers decoder (SEAM-13 INV-ID-56), the development gate, the bed config source, the failpoint
 /// feature and the lb's DEVELOPMENT-ONLY cuObject direct-client provider (RDMA R2, not M0-qualified, SEAM-07
-/// OD-S3-24/29; #2814 review L2). [`bed_only_feature`] also refuses any other `dev-*` or `bed-*` feature, so a new
-/// bed feature is refused before anyone lists it here.
-pub const BED_ONLY_FEATURES: [&str; 5] = [
+/// OD-S3-24/29; #2814 review L2), and storage's `backup-loopback` (S4.18 F1, nv-stx's ruling of 21 November 2026: the
+/// development-loopback backup destination and the backup read mint, refused as `dev-gate` is). [`bed_only_feature`]
+/// also refuses any other `dev-*` or `bed-*` feature, so a new bed feature is refused before anyone lists it here.
+pub const BED_ONLY_FEATURES: [&str; 6] = [
     "dev-admission-signers",
     "dev-gate",
+    "backup-loopback",
     "bed-config-source",
     "dev-failpoints",
     "provider-cuobject-rdma",
