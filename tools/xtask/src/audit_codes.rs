@@ -207,6 +207,21 @@ pub const CODES: &[(u32, &str)] = &[
     // S3.6 slice 3: POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials, the next free code (none on main or
     // open PR branches above 146, re-scan of 20 November 2026)
     (147, "tenants.users.s3_credentials.create"),
+    // S2.7 task 3 lend: the tenant installation enable and disable (nv-stx3 as SEAM-18 owner, 19 Nov 2026, code first
+    // under pilot; 117-136 are held by other lanes)
+    (137, "tenants.plugin_installations.enable"),
+    (138, "tenants.plugin_installations.disable"),
+    // S3.6 slice 4: POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials/{credential_id}/revoke, the next free
+    // code (none on main above 146 at the re-scan of 20 November 2026; 147 is slice 3's)
+    (148, "tenants.users.s3_credentials.revoke"),
+    // S4.18 T4 (nv-stx3's SEAM-17/18 ruling R7 of 21 November 2026; 148 is nv-stx3's #3413): POST
+    // /v1/namespaces/{namespace_id}/restores and POST .../restores/{restore_id}/abort (the routes land in T4-1c)
+    (149, "namespaces.restores.create"),
+    (150, "namespaces.restores.abort"),
+    // S4.14 (#3081): POST /v1/namespaces/{namespace_id}/keys/{key_id}/rotate and /revoke; 148 (s36 revoke), 149/150
+    // (restores, landed) and 151/152 (S4.18 T5 export/import branches) are taken, so 153/154 (scan of 22 November 2026)
+    (153, "namespaces.keys.rotate"),
+    (154, "namespaces.keys.revoke"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

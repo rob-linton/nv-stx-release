@@ -2091,6 +2091,191 @@ fn s27_both_create_events_pass_the_audit_codec() {
     );
 }
 
+/// The text of the installation the change requests name.
+fn in_text() -> String {
+    nv_stx_types::id::InstallationId::from_bytes([0x42; 16])
+        .unwrap()
+        .to_text()
+}
+
+/// An installation enable or disable as CP-023 forwards it: `[tenant]`, the installation as field 6 `installation_id`,
+/// no If-Match, fields 4, 9 and 14 filled, no body.
+fn installation_change_request(op: &str) -> DispatchRequest {
+    let mut r = installation_request("");
+    r.operation = op.into();
+    r.path_params = vec![nv_stx_mgmt_api::dispatch::PathParam {
+        name: tenant_installation::INSTALLATION_ID.into(),
+        value: in_text(),
+    }];
+    r
+}
+
+/// S2.7 task 3 lend, ALLOW: CP-023's installation enable and disable are on the allowlist (and not the host's); a
+/// request with no body is admitted, naming the chain's tenant, field 6's installation and the caller of fields 4 and 9.
+#[test]
+fn s27ti_an_installation_change_is_admitted() {
+    use tenant_installation::{OP_INSTALLATION_DISABLE, OP_INSTALLATION_ENABLE, change_input};
+    for op in [OP_INSTALLATION_ENABLE, OP_INSTALLATION_DISABLE] {
+        let cp023 = Origin::Provider {
+            code: HOST_METHOD_METADATA_DISPATCH,
+            provider: "cp-023".into(),
+            release_digest: [0xc2; 32],
+        };
+        assert!(allowed(&cp023, op), "{op}");
+        assert!(!allowed(&Origin::Host, op), "{op}");
+        let i = change_input(&installation_change_request(op)).unwrap();
+        assert_eq!(i.tenant.as_bytes(), &[0x61; 16]);
+        assert_eq!(i.install.as_bytes(), &[0x42; 16]);
+        assert_eq!(i.caller.principal.as_bytes(), &PRINCIPAL);
+    }
+}
+
+/// S2.7 task 3 lend, DENY: before any grant, a `[tenant, namespace]` chain and a missing field 4 are malformed; a field 6
+/// that names no well-formed installation (missing, another name, another kind's ID, a non-canonical or unparseable
+/// text, two entries) is the concealed not-found; an If-Match is 412; any body is `MGT_FIELD_INVALID`.
+#[test]
+fn s27ti_a_malformed_installation_change_is_refused_before_any_grant() {
+    use nv_stx_mgmt_api::dispatch::PathParam;
+    use tenant_installation::{OP_INSTALLATION_ENABLE, change_input};
+    let ok = || installation_change_request(OP_INSTALLATION_ENABLE);
+    let mut long = ok();
+    long.target_chain = profile_request().target_chain;
+    assert_eq!(change_input(&long).unwrap_err(), err::ERR_MALFORMED_MESSAGE);
+    let mut anon = ok();
+    anon.principal = None;
+    assert_eq!(change_input(&anon).unwrap_err(), err::ERR_MALFORMED_MESSAGE);
+    let p = |n: &str, v: &str| PathParam {
+        name: n.into(),
+        value: v.into(),
+    };
+    let upper = in_text().to_uppercase().replacen("IN_", "in_", 1);
+    assert_ne!(upper, in_text(), "the non-canonical case must differ");
+    for params in [
+        vec![],
+        vec![p("plugin_binding_id", &in_text())],
+        vec![p("installation_id", &in_text().replacen("in_", "bd_", 1))],
+        vec![p("installation_id", "in_zzzzzzzzzzzzzzzzzzzzzzzzzz")],
+        vec![p("installation_id", &upper)],
+        vec![
+            p("installation_id", &in_text()),
+            p("installation_id", &in_text()),
+        ],
+    ] {
+        let mut r = ok();
+        r.path_params = params;
+        assert_eq!(
+            change_input(&r).unwrap_err(),
+            err::ERR_CONCEALED_NOT_FOUND,
+            "{:?}",
+            r.path_params
+        );
+    }
+    let mut matched = ok();
+    matched.if_match = Some(1);
+    assert_eq!(
+        change_input(&matched).unwrap_err(),
+        err::ERR_REVISION_CONFLICT
+    );
+    for body in [&b"{}"[..], b"{\"teardown\":\"drain\"}", b" "] {
+        let mut r = ok();
+        r.body = body.to_vec();
+        assert_eq!(
+            change_input(&r).unwrap_err(),
+            nv_stx_errors::mgt::MGT_FIELD_INVALID
+        );
+    }
+}
+
+/// S2.7 task 3 lend: both change events, as the handler builds them, pass SEAM-18's own codec under their registered
+/// kinds and actions (137, 138), with the tenant, the states and the generation in their details; DENY: a state after
+/// that is not the kind's own is refused by the codec, so nothing could commit with it.
+#[test]
+fn s27ti_both_installation_change_events_pass_the_audit_codec() {
+    use nv_stx_cp_019_tikv_metadata::tenant_installation::InstallationChangeAudit;
+    use nv_stx_metadata::records::plugin_binding::DesiredState;
+    use nv_stx_metadata::records::tenant_installation::TenantInstallation;
+    use nv_stx_telemetry::audit::proto::audit_details::Details;
+    use tenant_installation::Verb;
+    let tenant = nv_stx_types::id::TenantId::from_bytes([0x61; 16]).unwrap();
+    let event = || tenant_installation::InstallationEvent {
+        event_id: [0xAE; 16],
+        node: [0x0D; 16],
+        boot_epoch: 2,
+        tenant,
+        actor: PRINCIPAL,
+        request_id: RID,
+        occurred_unix_ns: 1_800_000_000_000_000_000,
+        idempotency_digest: Some([0xA7; 32]),
+    };
+    let install = |desired: u32, effective: u32, generation: u64| TenantInstallation {
+        install_id: vec![0x42; 16],
+        generation,
+        release_digest: vec![0xD1; 32],
+        schema_digest: vec![0; 32],
+        allowed_hooks: vec![1, 8],
+        desired_state: desired,
+        effective_state: effective,
+        revocation_floor: 0,
+    };
+    for (verb, after, old, kind, action, wrong) in [
+        (
+            Verb::Disable,
+            install(2, 6, 2),
+            DesiredState::Enabled,
+            nv_stx_telemetry::audit::kinds::EXT_TENANT_INSTALLATION_DISABLED,
+            138,
+            install(1, 2, 2),
+        ),
+        (
+            Verb::Enable,
+            install(1, 2, 3),
+            DesiredState::Disabled,
+            nv_stx_telemetry::audit::kinds::EXT_TENANT_INSTALLATION_ENABLED,
+            137,
+            install(2, 6, 3),
+        ),
+    ] {
+        let a = InstallationChangeAudit {
+            installation: &after,
+            old_desired: old,
+        };
+        let bytes = nv_stx_telemetry::audit::encode(&event().change_event(verb, &a)).unwrap();
+        let d = nv_stx_telemetry::audit::decode(&bytes).unwrap();
+        let ev = d.event();
+        assert_eq!((ev.kind_code, ev.action), (kind, action), "{verb:?}");
+        let details = ev.details.as_ref().and_then(|x| x.details.as_ref());
+        let (t, o, n, g) = match details {
+            Some(Details::ExtTenantInstallationEnabled(x)) => (
+                x.tenant_id.clone(),
+                x.old_desired_state,
+                x.new_desired_state,
+                x.generation,
+            ),
+            Some(Details::ExtTenantInstallationDisabled(x)) => (
+                x.tenant_id.clone(),
+                x.old_desired_state,
+                x.new_desired_state,
+                x.generation,
+            ),
+            other => panic!("{verb:?}: {other:?}"),
+        };
+        assert_eq!(
+            (t.as_slice(), o, n, g),
+            (
+                &[0x61u8; 16][..],
+                old as u32,
+                after.desired_state,
+                after.generation
+            )
+        );
+        let wrong = InstallationChangeAudit {
+            installation: &wrong,
+            old_desired: old,
+        };
+        assert!(nv_stx_telemetry::audit::encode(&event().change_event(verb, &wrong)).is_err());
+    }
+}
+
 /// S4.7 slice 5, nv-stx5's condition (3): a kernel grant carries the operation it was minted for, and each metadata
 /// scope takes only its own. DENY: a security-profile grant never builds a role-binding scope, and a role-binding grant
 /// never builds a profile scope (`MD_SCOPE_VIOLATION`). ALLOW: each grant builds its own operation's scope.
@@ -3307,6 +3492,261 @@ fn s29_g3_an_options_query_runs_the_installed_releases_callback() {
     assert!(unasked.asked.lock().unwrap().is_empty());
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&empty_root);
+}
+
+/// S2.9b (N5): the checked-in `plugins/pdk-probe`'s configuration callbacks decide a binding config PATCH and answer an
+/// options query through the real binding resolver. Only the slot launcher is a harness stand-in ([`LocalSlots`]): it
+/// starts the release's pinned entry with the local-development launch (SEAM-16 §3.21, never isolation evidence)
+/// instead of a systemd unit. Everything else is product code: the release tree reader, the resolver's preview worker,
+/// the supervisor, the real worker process over `nvwk/1`, and the PATCH and options paths of `plugin_binding`.
+#[cfg(feature = "dev-worker")]
+mod s29b_real_probe {
+    use super::*;
+    use crate::exec::resolver::{Resolver, SlotLaunch};
+    use nv_stx_extension::sandbox::unit_launch::PinnedExecutable;
+    use nv_stx_extension::supervisor::{
+        BindingConfigOffer, LiveWorker, LocalDevLauncher, WorkerKey, WorkerLauncher,
+    };
+    use nv_stx_extension_api::dispatch::MetadataView;
+    use nv_stx_extension_api::errors::ExtError;
+    use nv_stx_extension_api::hooks::{GateOutcome, HookId};
+    use nv_stx_metadata::records::plugin_binding::PluginBinding;
+    use nv_stx_mgmt_api::pcfg::settings::Change;
+    use std::time::Duration;
+
+    /// The test slots: each launcher runs the release's pinned entry with the local-development launch, in `scratch`.
+    struct LocalSlots {
+        scratch: std::path::PathBuf,
+    }
+
+    impl SlotLaunch for LocalSlots {
+        fn launcher(
+            &self,
+            _slot: u32,
+            exe: PinnedExecutable,
+            _capabilities: &[String],
+            _state: Option<crate::exec::resolver::StateGrant>,
+        ) -> Result<Box<dyn WorkerLauncher>, ExtError> {
+            let inner = LocalDevLauncher::new(exe.path.clone(), self.scratch.clone())
+                .map_err(|_| ExtError::ProviderUnavailable)?;
+            Ok(Box::new(ReleaseLauncher { inner, exe }))
+        }
+    }
+
+    /// The local launcher of one release's entry: as the unit launcher, a key of another release starts nothing; the
+    /// local launch pins the entry's own bytes (the file digest the manifest lists), and the worker answers as the
+    /// release the supervisor keyed it to.
+    struct ReleaseLauncher {
+        inner: LocalDevLauncher,
+        exe: PinnedExecutable,
+    }
+
+    impl WorkerLauncher for ReleaseLauncher {
+        fn launch(
+            &self,
+            key: &WorkerKey,
+            config: &BindingConfigOffer,
+        ) -> Result<Box<dyn LiveWorker>, ExtError> {
+            if key.digest != self.exe.release {
+                return Err(ExtError::ProviderUnavailable);
+            }
+            let entry = WorkerKey {
+                digest: self.exe.file_digest,
+                ..*key
+            };
+            Ok(Box::new(OfRelease {
+                inner: self.inner.launch(&entry, config)?,
+                release: self.exe.release,
+            }))
+        }
+    }
+
+    /// A local worker of the release `release`.
+    struct OfRelease {
+        inner: Box<dyn LiveWorker>,
+        release: [u8; 32],
+    }
+
+    impl LiveWorker for OfRelease {
+        fn digest(&self) -> [u8; 32] {
+            self.release
+        }
+        fn pid(&self) -> i32 {
+            self.inner.pid()
+        }
+        fn gate(
+            &mut self,
+            hook: HookId,
+            input: MetadataView<'_>,
+            deadline: Duration,
+        ) -> Result<GateOutcome, ExtError> {
+            self.inner.gate(hook, input, deadline)
+        }
+        fn config_validate(
+            &mut self,
+            query: &nv_stx_extension::rpc::callback::ValidateQuery,
+            deadline: Duration,
+        ) -> Result<nv_stx_extension::rpc::callback::ValidateVerdict, ExtError> {
+            self.inner.config_validate(query, deadline)
+        }
+        fn config_options(
+            &mut self,
+            query: &nv_stx_extension::rpc::callback::OptionsQuery,
+            deadline: Duration,
+        ) -> Result<nv_stx_extension::rpc::callback::OptionsPage, ExtError> {
+            self.inner.config_options(query, deadline)
+        }
+        fn kill(&mut self) {
+            self.inner.kill();
+        }
+    }
+
+    /// A binding config PATCH of `row` (`plugin_binding::apply_patch`, the S2.9 G1/G2 path) under the descriptor of
+    /// its release installed in `store`, its declared callback run by `runner`: the settings it would store.
+    fn patch(
+        store: &crate::releases::ReleaseTree,
+        row: &PluginBinding,
+        runner: Option<&dyn descriptor::SettingsCallback>,
+        changes: &[Change],
+    ) -> Result<Option<Vec<u8>>, nv_stx_errors::ErrorCode> {
+        let d = plugin_binding::pinned_descriptor(None, Some(store), row);
+        let site = descriptor::CallbackSite {
+            runner,
+            release: <[u8; 32]>::try_from(row.release_digest.as_slice()).unwrap(),
+            ..no_runner()
+        };
+        let digest = <[u8; 32]>::try_from(row.schema_digest.as_slice()).unwrap();
+        plugin_binding::apply_patch(d.as_deref(), &digest, changes, row, &site).map(|n| n.settings)
+    }
+
+    /// An options query of `row`'s `field` (`descriptor::binding_options`, the S2.9 G3 path), run by `runner`.
+    fn options(
+        store: &crate::releases::ReleaseTree,
+        row: &PluginBinding,
+        runner: &dyn descriptor::SettingsCallback,
+        field: &str,
+    ) -> Result<nv_stx_extension::rpc::callback::OptionsPage, nv_stx_errors::ErrorCode> {
+        let d = plugin_binding::pinned_descriptor(None, Some(store), row);
+        let site = descriptor::CallbackSite {
+            runner: Some(runner),
+            release: <[u8; 32]>::try_from(row.release_digest.as_slice()).unwrap(),
+            ..no_runner()
+        };
+        let query = nv_stx_extension::rpc::callback::OptionsQuery::new(field, 50).unwrap();
+        descriptor::binding_options(d.as_deref(), &row.schema_digest, query, &site)
+    }
+
+    /// S2.9b (N5), binding config PATCH through the real probe. The release is the built probe, its descriptor
+    /// declaring the probe's `probe_validate` and `probe_options` callbacks for the binding scope; the binding is stored
+    /// `{"max_id_len":16,"mode":"observe"}`.
+    /// - DENY: `{"mode":"enforce","max_id_len":4}` passes the schema but the probe's verdict is invalid, so the PATCH
+    ///   is `MGT_FIELD_INVALID`; with no runner the same PATCH is `MGT_VALIDATION_UNAVAILABLE` (the callback is
+    ///   declared, so the refusal is the probe's, not the schema's).
+    /// - ALLOW: `{"mode":"enforce","max_id_len":16}`, and `max_id_len` 4 in `observe` mode, are valid and stored.
+    /// - Options: `mode` answers the probe's two choices; `max_id_len`, which the probe refuses, is an unavailable
+    ///   resolver (`MGT_VALIDATION_UNAVAILABLE`), never an empty page.
+    ///
+    /// One preview worker of the release serves every query.
+    #[test]
+    fn s29b_a_patch_and_an_options_query_run_the_real_probes_callbacks() {
+        use crate::releases::tests::{Plugin, me, scratch};
+        use serde_json::json;
+        let (exe, _) = crate::exec::tests::put_admit_gate::built_pdk_probe();
+        let mut plugin = Plugin::new(&std::fs::read(&exe).unwrap());
+        let mut d: serde_json::Value =
+            serde_json::from_slice(&crate::releases::tests::descriptor()).unwrap();
+        let callback = |name: &str, kind: &str| {
+            json!({"name": name, "kind": kind, "scope": "bucket_binding",
+                   "input_schema_digest": format!("sha256:{}", "ab".repeat(32)),
+                   "output_schema_digest": format!("sha256:{}", "cd".repeat(32)), "dependencies": []})
+        };
+        d["callbacks"] = json!([
+            callback("probe_options", "options"),
+            callback("probe_validate", "validate")
+        ]);
+        let bytes = serde_json::to_vec(&d).unwrap();
+        let sha: String = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        plugin.manifest["files"][1]["size"] = bytes.len().into();
+        plugin.manifest["files"][1]["sha256"] = sha.into();
+        plugin.files[1].1 = bytes;
+        let root = scratch("scc-s29b");
+        let work = scratch("scc-s29b-work");
+        let release = plugin.install(&root);
+        let store = crate::releases::ReleaseTree::at(&root, me());
+        let digest = installed_release(Some(&store), &release)
+            .unwrap()
+            .schema_digest();
+        let row = PluginBinding {
+            schema_digest: digest.to_vec(),
+            release_digest: release.to_vec(),
+            settings: Some(br#"{"max_id_len":16,"mode":"observe"}"#.to_vec()),
+            generation: 3,
+            ..Default::default()
+        };
+        let resolver = Resolver::new(
+            Arc::new(crate::releases::ReleaseTree::at(&root, me())),
+            Arc::new(LocalSlots {
+                scratch: work.clone(),
+            }),
+            1_000_000..1_000_002,
+        );
+        let set = |path: &str, value: serde_json::Value| Change::Set {
+            path: path.into(),
+            value,
+        };
+        let enforce = |len: u32| {
+            [
+                set("/mode", json!("enforce")),
+                set("/max_id_len", json!(len)),
+            ]
+        };
+        // DENY: the probe's verdict
+        assert_eq!(
+            patch(&store, &row, Some(&resolver), &enforce(4)),
+            Err(nv_stx_errors::mgt::MGT_FIELD_INVALID)
+        );
+        // the callback is declared: without a runner the same PATCH is unavailable, never stored
+        assert_eq!(
+            patch(&store, &row, None, &enforce(4)),
+            Err(nv_stx_errors::mgt::MGT_VALIDATION_UNAVAILABLE)
+        );
+        // ALLOW
+        assert_eq!(
+            patch(&store, &row, Some(&resolver), &enforce(16)),
+            Ok(Some(br#"{"max_id_len":16,"mode":"enforce"}"#.to_vec()))
+        );
+        assert_eq!(
+            patch(
+                &store,
+                &row,
+                Some(&resolver),
+                &[set("/max_id_len", json!(4))]
+            ),
+            Ok(Some(br#"{"max_id_len":4,"mode":"observe"}"#.to_vec()))
+        );
+        // options: the probe's page for mode
+        let page = options(&store, &row, &resolver, "mode").unwrap();
+        let values: Vec<(&str, bool)> = page
+            .options
+            .iter()
+            .map(|c| (c.value.as_str(), c.available))
+            .collect();
+        assert_eq!(values, [("enforce", true), ("observe", true)]);
+        assert_eq!(page.next_cursor, None);
+        // DENY: a declared field the probe gives no choices for
+        assert_eq!(
+            options(&store, &row, &resolver, "max_id_len").err(),
+            Some(nv_stx_errors::mgt::MGT_VALIDATION_UNAVAILABLE)
+        );
+        assert_eq!(resolver.slots_in_use().len(), 1, "one preview worker");
+        resolver.stop_all(Duration::from_secs(2));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&work);
+    }
 }
 
 /// S2.7 task 3 slice 4: the GET and PATCH body is `{"values","revision","schema_digest"}` (the revision a decimal

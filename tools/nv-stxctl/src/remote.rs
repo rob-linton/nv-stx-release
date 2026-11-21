@@ -127,14 +127,17 @@
 //!   /v1/auth/sessions` writes the access token to the token file (0600, atomic), and `DELETE
 //!   /v1/auth/sessions/current` ends the session, after which the token file is removed whatever the answer;
 //! - `login --subject <subject> --key-file <path>` (S4.7, WP-D3-07 task 4, `login::keypair`): the `ref-keypair`
-//!   provider login, the challenge signed with the Ed25519 key in the file (0600, owned), the token written as above.
+//!   provider login, the challenge signed with the Ed25519 key in the file (0600, owned), the token written as above;
+//!   `--key-ssm <name>` (S2.19 slice 2) reads the same PEM text through the profile's `ssm_helper` instead.
 //!
 //! - A profile (S1.6 task 7, [`crate::profile`]) supplies `--endpoint`, `--ca-file`, `--output` and the token file;
 //!   each explicit flag overrides the profile's value ([`parse_argv_with`]'s [`Fallback`]).
 //! - `--token-file` holds a session's access token (`nvx1a_...`), the one line a login printed. A token is a secret,
 //!   so it is read only from a regular file of mode 0600 or stricter that the caller owns (SEAM-17 §3.24.1,
 //!   INV-MGT-37; S7-R3), and never from argv. Without it, and without a profile, the request carries no
-//!   `Authorization` and gets the §3.8 401 (`GET /v1/health` needs a session, OD-MGT-27 (b)).
+//!   `Authorization` and gets the §3.8 401 (`GET /v1/health` needs a session, OD-MGT-27 (b)). `--token-ssm <name>`
+//!   (S2.19 slice 2, [`crate::secrets`]) reads the token through the profile's `ssm_helper` instead, on the operator
+//!   host only; it overrides the profile's token file, is refused with `--token-file` and at `login` and `logout`.
 //!
 //! - `--ca-file` is the node's `MK` certificate, the file the agent writes as `mgmt-ca.pem`. It names the
 //!   `(NodeId, fingerprint)` pin (`MgmtPin::from_mk_certificate`), and the connection is verified only by SEAM-13's
@@ -156,6 +159,13 @@
 //!   `HOSTABLE_PROVIDERS` entry. As for `trust update` (SEAM-17 §3.24.1), the key is the one given, else one from the
 //!   OS CSPRNG ([`idem`]); every failure after the request was built ends with one stderr line naming the key and the
 //!   replay command. The 202 names the operation to follow with `operations show <op_id> --wait`.
+//! - `--wait[=<seconds>]` on `plugins install`, `plugins installations set-state` and `plugins installations revoke`
+//!   (S2.19 slice 9): each verb's 2xx (`InstallationAccepted`, `InstallationAccepted` and `InstallationRevoked`) names
+//!   its `plugin_installation` operation; the verb's request is sent exactly as without the flag, once, and then
+//!   [`wait_operation`] follows `operation.id` as `operations show <op_id> --wait[=<seconds>]` does, with the same
+//!   limits and exits. A poll that gets no answer after the verb's 2xx exits 17 (accepted, outcome unread), never 13.
+//!   The 2xx body is not printed under `--wait`, so each of its §3.9 `warnings` (INV-MGT-21's plugin-change warning)
+//!   goes to stderr first, one `warning <code>: <text>` line each.
 //! - `service-upgrades plan <sha256:…> [--kind native-dependency|data-service] [--idempotency-key <key>]` and
 //!   `service-upgrades start <upgrade_id> [--wait [--wait-timeout-s <s>]] [--idempotency-key <key>]` (S2.2 task 7b;
 //!   the data-service kind and `--wait`: the storage role's admission by nv-stxctl alone): `POST
@@ -245,11 +255,15 @@ use nv_stx_mgmt_api::topology::{NodeTopologyView, topology_path};
 use nv_stx_mgmt_api::trust::TRUST_PATH;
 use nv_stx_types::ArtifactKind;
 use nv_stx_types::id::{
-    BackupPolicyId, BindingId, BucketId, ConsoleBindingId, IngressGroupId, InstallationId,
-    NamespaceId, NodeId, OperationId, PackageUploadId, PrincipalId, RoleBindingId, TenantId,
+    BackupPolicyId, BindingId, BucketId, CheckpointId, ConsoleBindingId, IngressGroupId,
+    InstallationId, NamespaceId, NodeId, OperationId, PackageUploadId, PrincipalId, RoleBindingId,
+    TenantId,
 };
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
+
+use crate::commands::lex;
+use crate::secrets::{SecretSource, SsmRef};
 
 mod call;
 mod family;
@@ -261,8 +275,8 @@ pub(crate) mod racks;
 pub(crate) mod usage;
 
 /// The usage line.
-pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority node|console|cluster] --endpoint https://<host>[:<port>] --ca-file <path> [--token-file <path>] [--output agent|table|json|raw] <command>\n       \
-     (a profile in $XDG_CONFIG_HOME/nv-stxctl/config.toml supplies --endpoint, --ca-file, --output and the token file; a flag overrides it)\n\
+pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority node|console|cluster] --endpoint https://<host>[:<port>] --ca-file <path> [--token-file <path> | --token-ssm <parameter>] [--output agent|table|json|raw] <command>\n       \
+     (a profile in $XDG_CONFIG_HOME/nv-stxctl/config.toml supplies --endpoint, --ca-file, --output and the token file; a flag overrides it; --token-ssm reads the session token through the profile's ssm_helper on the operator host, for every verb but login and logout)\n\
      commands: health show\n          \
      capabilities show\n          \
      backup status | billing status | platform status   (the family's feature state; exit 9 until installed)\n          \
@@ -317,8 +331,12 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      bucket list --namespace <namespace_id>   (--authority cluster; the tenant is the caller's own)\n          \
      user show --tenant <tenant_id> --user <principal_id>   (--authority cluster)\n          \
      user list --tenant <tenant_id>   (--authority cluster)\n          \
+     user create --tenant <tenant_id> --namespace <namespace_id> --secret-out <new file> [--idempotency-key <key>]   (--authority cluster, a system super administrator; the user and its first S3 credential in a namespace of the tenant, body {\"namespace_id\":…,\"initial_s3_credential\":true}; the secret goes only to --secret-out, a new 0600 file in the s3 --credentials form, and is never printed; a replay of a committed create answers its IDs with no secret; key generated when absent)\n          \
+     namespace keys list --namespace <namespace_id>   (--authority cluster, namespace.key-admin; the key lineages, metadata only: Active and next version)\n          \
+     namespace keys show --namespace <namespace_id> <key_id>   (--authority cluster, namespace.key-admin; one lineage and its versions' states, metadata only)\n          \
      racks snapshot --namespace <namespace_id>   (--authority cluster: the agent.mgmt.cluster endpoint, pinned by the node's MK file)\n          \
      racks watch --namespace <namespace_id> [--count <n>] [--duration <s>]   (--authority cluster; stops after n baseline events, 1..=1000, default 10, or s seconds, 1..=300, default 300)\n          \
+     racks sessions create --namespace <namespace_id> --ticket-out <new file> [--publisher <publisher_id>]   (--authority cluster; a 30 Hz fast-session ticket for a native client, no key: it changes no state; the ticket is a credential and goes only to --ticket-out, a new 0600 file; its expiry, URL and endpoint digest are printed)\n          \
      metrics --namespace <namespace_id>   (--authority cluster; the namespace's Prometheus text, or `not recorded (recorder cap)`)\n          \
      usage metered --tenant <tenant_id> --namespace <namespace_id> --from <epoch_ms> --to <epoch_ms> [--meter <meter_id>] [--after <cursor>] [--limit <n>]   (--authority cluster; provisional, at most 24 ledger intervals; the next cursor on stderr)\n          \
      namespace security-profile set --namespace <namespace_id> --file <profile.json> --if-match <revision> [--idempotency-key <key>]   (--authority cluster; the file's exact bytes, at most 4096; key generated when absent)\n          \
@@ -351,6 +369,11 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      namespace backup-policies create --namespace <namespace_id> --file <policy.json> [--idempotency-key <key>]   (--authority cluster; the file's exact bytes, at most 4096; key generated when absent)\n          \
      namespace backup-policies show --namespace <namespace_id> <policy_id>   (--authority cluster)\n          \
      namespace backup-policies verify --namespace <namespace_id> <policy_id> --seq <n> --trust-anchor <spki_base64>   (--authority cluster; non-mutating, no key; the anchor is the 124-character base64 DER SubjectPublicKeyInfo of a P-256 public key; exits 0 only when the answer says \"verified\": true, 14 (integrity failure) when it does not, and the usual HTTP and transport codes otherwise)\n          \
+     namespace backups create --namespace <namespace_id> --policy <policy_id> [--idempotency-key <key>]   (--authority cluster; opens the policy's next Full checkpoint, body {\"policy_id\":…}; key generated when absent)\n          \
+     namespace backups show --namespace <namespace_id> <checkpoint_id>   (--authority cluster; the checkpoint's state, sequence, kind and barrier)\n          \
+     tenant plugin-installations create --tenant <tenant_id> <sha256:…> --hooks <hook>[,<hook>]... [--idempotency-key <key>]   (--authority cluster, the tenant root; the release staged on the storage node and the 1-26 distinct hooks its bindings may subscribe; no If-Match: a create has no revision; key generated when absent)\n          \
+     tenant plugin-installations list --tenant <tenant_id>   (--authority cluster, the tenant root; every installation, never paged)\n          \
+     tenant plugin-installations show --tenant <tenant_id> <installation_id>   (--authority cluster, the tenant root; its ETag \"r<generation>\")\n          \
      trust show\n          \
      trust get\n          \
      trust apply --file <policy.json> [--dry-run] [--idempotency-key <key>] [--timestamp <envelope.dsse.json>]   (reads first, writes only a change under If-Match = the generation read; --dry-run: the RFC 6902 diff, no write, validated_by none: the node has no trust validate route)\n          \
@@ -363,12 +386,13 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      plugins uploads show <upload_id>\n          \
      plugins uploads delete <upload_id>\n          \
      plugins staged show <sha256:…>   (a staged artifact's identity and configuration descriptor)\n          \
-     plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>] [--idempotency-key <key>]   (default generation 0; key generated when absent)\n          \
+     plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>] [--idempotency-key <key>] [--wait[=<seconds>]]   (default generation 0; key generated when absent; --wait polls the answer's operation as operations show --wait does)\n          \
      plugins staged delete <sha256:…> [--idempotency-key <key>]   (a staged artifact no installation references; key generated when absent)\n          \
+     plugins installations list [--page-size <n>] [--cursor <cursor>]   (one page; the next cursor goes to stderr)\n          \
      plugins installations show <installation_id>\n          \
-     plugins installations set-state <installation_id> --desired enabled|disabled --if-match <revision> [--idempotency-key <key>]   (the revision show reports; key generated when absent)\n          \
+     plugins installations set-state <installation_id> --desired enabled|disabled --if-match <revision> [--idempotency-key <key>] [--wait[=<seconds>]]   (the revision show reports; key generated when absent; --wait as for plugins install)\n          \
      plugins installations remove <installation_id> [--teardown drain|cancel] [--idempotency-key <key>]   (default drain; key generated when absent)\n          \
-     plugins installations revoke <installation_id> --reason <text> [--mode drain|cancel] [--idempotency-key <key>]   (default drain; key generated when absent)\n          \
+     plugins installations revoke <installation_id> --reason <text> [--mode drain|cancel] [--idempotency-key <key>] [--wait[=<seconds>]]   (default drain; key generated when absent; --wait as for plugins install)\n          \
      service-upgrades plan <sha256:…> [--kind native-dependency|data-service] [--idempotency-key <key>]   (an artifact staged by plugins upload; default kind native-dependency; key generated when absent)\n          \
      service-upgrades start <upgrade_id> [--wait] [--wait-timeout-s <s>] [--idempotency-key <key>]   (key generated when absent; --wait polls every 2 s until activated or installed, 1..=3600 s, default 600; a timeout exits 17)\n          \
      upgrades plan <sha256:…> --expected-core-generation <n> --expected-config-generation <n> --expected-development-epoch <n> [--drain-deadline <s>] [--idempotency-key <key>]   (a staged core; config 0 = none applied; drain not required unless a deadline is given)\n          \
@@ -403,7 +427,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      console profile list   (--authority console)\n          \
      console packages uploads delete <upload_id>   (--authority console; aborts the caller's own open upload)\n          \
      login --username <name> --password-file <path> | --password-ssm <parameter> | --password-prompt   (one source: a 0600 file you own, the profile's ssm_helper on the operator host, or a terminal prompt with echo off only when asked for; no --password; node, console or cluster authority)\n          \
-     login --subject <subject> --key-file <path>   (ref-keypair: a 0600 file you own holding a PEM PKCS#8 Ed25519 key; node authority)\n          \
+     login --subject <subject> --key-file <path> | --key-ssm <parameter>   (ref-keypair: a 0600 file you own holding a PEM PKCS#8 Ed25519 key, or that PEM text through the profile's ssm_helper on the operator host; node authority)\n          \
      logout   (node, console or cluster authority)\n          \
      profile list\n          \
      profile show [<name>]\n          \
@@ -525,8 +549,16 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("bucket list", "namespaces.buckets.list"),
     ("user show", "tenants.users.get"),
     ("user list", "tenants.users.list"),
+    // S2.19 slice C18: the tenant user's create and the namespace's key reads (cluster authority)
+    ("user create", "tenants.users.create"),
+    ("namespace keys list", "namespaces.keys.list"),
+    ("namespace keys show", "namespaces.keys.get"),
     ("racks snapshot", "namespaces.observability.racks.read"),
     ("racks watch", "namespaces.observability.racks.stream"),
+    (
+        "racks sessions create",
+        "namespaces.observability.racks.sessions.create",
+    ),
     ("metrics", "namespaces.observability.metrics.get"),
     ("usage metered", "tenants.billing.usage.get"),
     (
@@ -611,6 +643,21 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
         "namespace backup-policies verify",
         "namespaces.backup_policies.verify",
     ),
+    // S2.19 slice C17: the on-demand backup and the tenant plugin installations (cluster authority)
+    ("namespace backups create", "namespaces.backups.create"),
+    ("namespace backups show", "namespaces.backups.get"),
+    (
+        "tenant plugin-installations create",
+        "tenants.plugin_installations.create",
+    ),
+    (
+        "tenant plugin-installations list",
+        "tenants.plugin_installations.list",
+    ),
+    (
+        "tenant plugin-installations show",
+        "tenants.plugin_installations.get",
+    ),
     ("trust show", "system.trust.get"),
     // S2.19 slice 13: the declarative read, and the apply that reads first and writes only a change
     ("trust get", "system.trust.get"),
@@ -646,9 +693,15 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
         "system.plugin_packages.uploads.delete",
     ),
     ("plugins install", "system.plugin_installations.create"),
+    // S2.19 slice 9: --wait polls the 2xx's operation
+    ("plugins install", "operations.get"),
     (
         "plugins staged delete",
         "system.plugin_packages.staged.delete",
+    ),
+    (
+        "plugins installations list",
+        "system.plugin_installations.list",
     ),
     (
         "plugins installations show",
@@ -658,6 +711,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
         "plugins installations set-state",
         "system.plugin_installations.update",
     ),
+    ("plugins installations set-state", "operations.get"),
     (
         "plugins installations remove",
         "system.plugin_installations.delete",
@@ -666,6 +720,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
         "plugins installations revoke",
         "system.plugin_installations.revoke",
     ),
+    ("plugins installations revoke", "operations.get"),
     ("service-upgrades plan", "system.service_upgrades.create"),
     ("service-upgrades start", "system.service_upgrades.start"),
     ("service-upgrades start", "system.service_upgrades.get"),
@@ -737,6 +792,14 @@ pub(crate) enum Command {
         artifact: String,
         /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
         key: Option<String>,
+    },
+    /// `plugins installations list [--page-size <n>] [--cursor <cursor>]` (S2.19 slice C17): `GET
+    /// /v1/system/plugin-installations` with the query words given; the next page's cursor goes to stderr.
+    InstallationList {
+        /// `page_size`, decimal digits as given (the server refuses a value outside `1..=500`).
+        page_size: Option<String>,
+        /// `cursor`, the opaque `next_cursor` of an earlier page.
+        cursor: Option<String>,
     },
     /// `plugins installations show <installation_id>` (S2.19 slice 9): `GET
     /// /v1/system/plugin-installations/{installation_id}`.
@@ -942,6 +1005,49 @@ pub(crate) enum Command {
         count: u32,
         /// How long the watch runs at most, `1..=`[`racks::MAX_DURATION_S`] seconds.
         duration_s: u64,
+    },
+    /// `racks sessions create --namespace <ns_…> --ticket-out <new file> [--publisher <32 hex>]` (S2.19 slice C18):
+    /// `POST /v1/namespaces/{namespace_id}/observability/racks/sessions` with the `RacksSessionCreate` body
+    /// ([`racks_session_body`]: `client_kind` native, the publisher when given, no shards), no key and no `If-Match`
+    /// (the row reads neither), at cluster authority only. The answer's ticket is a credential (SEAM-18 S5): it goes
+    /// only to `ticket_out` ([`deliver_secret`]), never to stdout.
+    RacksSessionCreate {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The publisher asked for, 32 lowercase hex, if given.
+        publisher: Option<String>,
+        /// The new 0600 file the ticket goes to, reserved before anything is sent.
+        ticket_out: PathBuf,
+    },
+    /// `user create --tenant <tn_…> --namespace <ns_…> --secret-out <new file> [--idempotency-key <key>]` (S2.19 slice
+    /// C18): `POST /v1/tenants/{tenant_id}/users` with the `TenantUserCreate` body ([`user_create_body`]), under the
+    /// caller's key or a generated one, no `If-Match` (the row has no revision rule), at cluster authority only. The
+    /// request carries no secret; the answer's S3 secret goes only to `secret_out` ([`deliver_secret`]), never to
+    /// stdout.
+    UserCreate {
+        /// The canonical `tn_…` text.
+        tenant: String,
+        /// The canonical `ns_…` text: the namespace of the tenant the user joins.
+        namespace: String,
+        /// The new 0600 file the credential goes to, reserved before anything is sent.
+        secret_out: PathBuf,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `namespace keys list --namespace <ns_…>` (S2.19 slice C18): `GET /v1/namespaces/{namespace_id}/keys`, at cluster
+    /// authority only. Key metadata only (`KeyList`: each lineage's ID, Active and next version).
+    KeyList {
+        /// The canonical `ns_…` text.
+        namespace: String,
+    },
+    /// `namespace keys show --namespace <ns_…> <ky_…>` (S2.19 slice C18): `GET
+    /// /v1/namespaces/{namespace_id}/keys/{key_id}`, at cluster authority only. Key metadata only (`KeyDetail`: the
+    /// lineage's versions and their states).
+    KeyShow {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `ky_…` text.
+        key_id: String,
     },
     /// `metrics --namespace <ns_…>` (S4.22 task 2 slices 2-3): `GET
     /// /v1/namespaces/{namespace_id}/observability/metrics`, at cluster authority. A 2xx body is written to stdout
@@ -1236,6 +1342,53 @@ pub(crate) enum Command {
         /// The base64 DER SubjectPublicKeyInfo, checked against [`TRUST_ANCHOR_LEN`]'s form.
         trust_anchor: String,
     },
+    /// `namespace backups create --namespace <ns_…> --policy <bp_…> [--idempotency-key <key>]` (S2.19 slice C17): `POST
+    /// /v1/namespaces/{namespace_id}/backups` with the `BackupCreate` body `{"policy_id"}`, no `If-Match` (the row has
+    /// no revision rule), at cluster authority only. It opens the policy's next Full checkpoint (a 202).
+    BackupCreate {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `bp_…` text.
+        policy: String,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `namespace backups show --namespace <ns_…> <ck_…>` (S2.19 slice C17): `GET
+    /// /v1/namespaces/{namespace_id}/backups/{checkpoint_id}`, at cluster authority only.
+    BackupShow {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `ck_…` text.
+        checkpoint: String,
+    },
+    /// `tenant plugin-installations create --tenant <tn_…> <sha256:…> --hooks <hook>[,<hook>]...
+    /// [--idempotency-key <key>]` (S2.19 slice C17): `POST /v1/tenants/{tenant_id}/plugin-installations` with the
+    /// `TenantInstallationCreate` body ([`tenant_install_body`]). No `If-Match`: the row's revision rule is `create`,
+    /// whose agent answers any tag 412. At cluster authority only.
+    TenantInstallationCreate {
+        /// The canonical `tn_…` text.
+        tenant: String,
+        /// The admitted release, canonical `sha256:<hex>` text.
+        artifact: String,
+        /// The hooks its bindings may subscribe: 1-26 distinct names of the schema's form, in the order given.
+        hooks: Vec<String>,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `tenant plugin-installations list --tenant <tn_…>` (S2.19 slice C17): `GET
+    /// /v1/tenants/{tenant_id}/plugin-installations`, at cluster authority only (no query: the row takes none).
+    TenantInstallationList {
+        /// The canonical `tn_…` text.
+        tenant: String,
+    },
+    /// `tenant plugin-installations show --tenant <tn_…> <in_…>` (S2.19 slice C17): `GET
+    /// /v1/tenants/{tenant_id}/plugin-installations/{installation_id}`, at cluster authority only.
+    TenantInstallationShow {
+        /// The canonical `tn_…` text.
+        tenant: String,
+        /// The canonical `in_…` text.
+        installation: String,
+    },
     /// `system health show` (S6-R12): `GET /v1/system/health`.
     SystemHealthShow,
     /// `system diagnostics show` (S1.6 task 5): `GET /v1/system/diagnostics`. The table is [`diagnostics_table`]'s
@@ -1404,7 +1557,7 @@ pub(crate) enum Command {
     /// `login --subject <subject> --key-file <path>` (S4.7, WP-D3-07 task 4, `login::keypair`): the `ref-keypair`
     /// provider login, `POST /v1/auth/challenges` then `.../complete`, signed with the Ed25519 key in the file; the
     /// access token goes to the token file.
-    KeyLogin { subject: String, key_file: PathBuf },
+    KeyLogin { subject: String, key: SecretSource },
     /// `logout` (WP-D1-14 task 2, [`login`]): `DELETE /v1/auth/sessions/current`, then the token file is removed.
     Logout,
 }
@@ -2455,6 +2608,11 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::ServiceUpgradeList => Some(SERVICE_UPGRADES_PATH.to_owned()),
         Command::ServiceUpgradeShow(id) => Some(service_upgrade_target(id)),
         Command::RacksSnapshot { namespace } => Some(racks::snapshot_path(namespace)),
+        // S2.19 slice C18: the IDs were checked at parse (canonical `ns_…`, `ky_…`), never percent-encoded
+        Command::KeyList { namespace } => Some(keys_path(namespace)),
+        Command::KeyShow { namespace, key_id } => {
+            Some(format!("{}/{key_id}", keys_path(namespace)))
+        }
         Command::NsMetrics { namespace } => {
             Some(nv_stx_mgmt_api::metrics::ns_metrics_path(namespace))
         }
@@ -2561,6 +2719,27 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::BackupPolicyShow { namespace, policy } => {
             Some(format!("{}/{policy}", backup_policies_path(namespace)))
         }
+        // S2.19 slice C17: the IDs were checked at parse (canonical `ns_…`, `ck_…`, `tn_…`, `in_…`), never
+        // percent-encoded; the page size and cursor are checked words
+        Command::BackupShow {
+            namespace,
+            checkpoint,
+        } => Some(format!("{}/{checkpoint}", backups_path(namespace))),
+        Command::TenantInstallationList { tenant } => Some(tenant_installations_path(tenant)),
+        Command::TenantInstallationShow {
+            tenant,
+            installation,
+        } => Some(format!(
+            "{}/{installation}",
+            tenant_installations_path(tenant)
+        )),
+        Command::InstallationList { page_size, cursor } => Some(with_query(
+            INSTALLATIONS_PATH,
+            &[
+                (PARAM_PAGE_SIZE, page_size.as_deref()),
+                (PARAM_CURSOR, cursor.as_deref()),
+            ],
+        )),
         Command::NodeShow(None)
         | Command::NodeRoles(None)
         | Command::NodeServices(None)
@@ -2576,6 +2755,8 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::SupportBundleCreate { .. }
         | Command::EventsWatch { .. }
         | Command::RacksWatch { .. }
+        | Command::RacksSessionCreate { .. }
+        | Command::UserCreate { .. }
         | Command::FamilyStatus(_)
         | Command::Upload { .. }
         | Command::ImportDir { .. }
@@ -2602,6 +2783,8 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::BucketIntegritySet { .. }
         | Command::BackupPolicyCreate { .. }
         | Command::BackupPolicyVerify { .. }
+        | Command::BackupCreate { .. }
+        | Command::TenantInstallationCreate { .. }
         | Command::Install { .. }
         | Command::ServiceUpgradePlan { .. }
         | Command::ServiceUpgradeStart { .. }
@@ -2767,12 +2950,16 @@ pub(crate) struct Remote {
     pub(crate) ca_file: PathBuf,
     /// The session's access token, in a 0600 file.
     pub(crate) token_file: Option<PathBuf>,
+    /// `--token-ssm <name>` (S2.19 slice 2): the session's access token through the profile's `ssm_helper`, instead of
+    /// a token file (`token_file` is then `None`).
+    pub(crate) token_ssm: Option<SsmRef>,
     /// The command.
     pub(crate) command: Command,
     /// `--output` (S6-R9).
     pub(crate) output: Output,
     /// `--wait[=<seconds>]` (WP-D1-14), `operations show` (the console's `console deploy` takes it too): how long
-    /// [`wait_operation`] polls for a terminal state; and `service-upgrades start --wait [--wait-timeout-s <s>]`'s
+    /// [`wait_operation`] polls for a terminal state (also after `plugins install`, `plugins installations set-state`
+    /// and `plugins installations revoke`, S2.19 slice 9); and `service-upgrades start --wait [--wait-timeout-s <s>]`'s
     /// limit for [`wait_service_upgrade`], and `upgrades show --wait`'s for [`wait_core_upgrade`].
     pub(crate) wait: Option<Duration>,
 }
@@ -2802,6 +2989,85 @@ pub(crate) fn wait_limit(a: &str) -> Result<Duration, String> {
         .filter(|s| n.bytes().all(|b| b.is_ascii_digit()) && (1..=WAIT_MAX_S).contains(s))
         .map(Duration::from_secs)
         .ok_or_else(|| format!("--wait={n}: the limit is whole seconds, 1..={WAIT_MAX_S}"))
+}
+
+/// Whether `command` is one of the verbs whose 2xx names a `plugin_installation` operation that `--wait[=<seconds>]`
+/// follows with [`wait_operation`] (S2.19 slice 9): `plugins install` (`InstallationAccepted`, 201 or 202),
+/// `plugins installations set-state` (`InstallationAccepted`, 202) and `plugins installations revoke`
+/// (`InstallationRevoked`, 202). `plugins installations remove` is not one: its 200 names no operation.
+pub(crate) const fn accepted_operation_verb(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Install { .. }
+            | Command::InstallationSetState { .. }
+            | Command::InstallationRevoke { .. }
+    )
+}
+
+/// The members of an installation verb's 2xx that `--wait` reads (S2.19 slice 9); unknown members are tolerated, as
+/// in [`OperationPoll`].
+#[derive(serde::Deserialize)]
+struct AcceptedPoll {
+    /// The installation the verb acted on.
+    #[serde(default)]
+    installation_id: Option<String>,
+    /// The verb's `plugin_installation` operation.
+    operation: AcceptedOperation,
+    /// The §3.9 warnings (INV-MGT-21's `plugin_change_compatibility`): under `--wait` the 2xx body is not printed, so
+    /// each goes to stderr before the poll ([`warning_lines`]).
+    #[serde(default)]
+    warnings: Vec<AcceptedWarning>,
+}
+
+/// One §3.9 warning of an installation verb's 2xx (its `code` and `text`; other members are tolerated).
+#[derive(serde::Deserialize)]
+struct AcceptedWarning {
+    code: String,
+    text: String,
+}
+
+/// The stderr lines of `body`'s warnings, one per warning, `warning <code>: <text>` (the form `recovery providers
+/// install` prints): the 2xx body is not printed under `--wait`, so without them the plugin-change warning (SEAM-17
+/// INV-MGT-21, MVP §20 L1452-1456) would be lost. A control character in the server's text is escaped, never written.
+fn warning_lines(body: &[u8]) -> Vec<String> {
+    let shown = |s: &str| -> String {
+        s.chars()
+            .flat_map(|c| {
+                let e: Vec<char> = if c.is_control() {
+                    c.escape_default().collect()
+                } else {
+                    vec![c]
+                };
+                e
+            })
+            .collect()
+    };
+    serde_json::from_slice::<AcceptedPoll>(body)
+        .map(|a| {
+            a.warnings
+                .iter()
+                .map(|w| format!("warning {}: {}", shown(&w.code), shown(&w.text)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `operation` of an installation verb's 2xx.
+#[derive(serde::Deserialize)]
+struct AcceptedOperation {
+    /// `op_…`.
+    id: String,
+}
+
+/// The canonical `op_…` text and the installation an installation verb's 2xx names; `None` when the body names no
+/// valid operation.
+fn accepted_operation(body: &[u8]) -> Option<(String, Option<String>)> {
+    let a = serde_json::from_slice::<AcceptedPoll>(body).ok()?;
+    let id = op_id(&a.operation.id).ok()?;
+    let installation = a
+        .installation_id
+        .filter(|i| InstallationId::parse_text(i).is_ok());
+    Some((id, installation))
 }
 
 /// `service-upgrades start --wait`'s limit when `--wait-timeout-s` is absent.
@@ -3068,6 +3334,70 @@ fn backup_policies_path(namespace: &str) -> String {
     format!("/v1/namespaces/{namespace}/backup-policies")
 }
 
+/// `namespaces.backups.create`'s path (S2.19 slice C17), the prefix of the get path, for a checked `ns_…` text.
+fn backups_path(namespace: &str) -> String {
+    format!("/v1/namespaces/{namespace}/backups")
+}
+
+/// `tenants.plugin_installations.create` and `.list`'s path (S2.19 slice C17), the prefix of the get path, for a
+/// checked `tn_…` text.
+fn tenant_installations_path(tenant: &str) -> String {
+    format!("/v1/tenants/{tenant}/plugin-installations")
+}
+
+/// A `ck_…` argument (S2.19 slice C17): the canonical SEAM-02 text only, so no value can reshape the path.
+fn checkpoint_id(s: &str) -> Result<String, String> {
+    CheckpointId::parse_text(s)
+        .map(|_| s.to_owned())
+        .map_err(|_| format!("{s} is not a backup checkpoint ID (ck_…)"))
+}
+
+/// A `tenant plugin-installations` verb's `--tenant` (S2.19 slice C17): required, the canonical `tn_…` text only.
+fn tenant_arg(verb: &str, v: Option<&str>) -> Result<String, String> {
+    let t =
+        v.ok_or_else(|| format!("tenant plugin-installations {verb} needs --tenant <tenant_id>"))?;
+    TenantId::parse_text(t)
+        .map(|_| t.to_owned())
+        .map_err(|_| format!("--tenant {t} is not a tenant ID (tn_…)"))
+}
+
+/// The most hooks `TenantInstallationCreate.allowed_hooks` takes (its schema's `maxItems`).
+pub(crate) const MAX_ALLOWED_HOOKS: usize = 26;
+
+/// `--hooks` (S2.19 slice C17): `TenantInstallationCreate.allowed_hooks`, a comma-separated list of 1 to
+/// [`MAX_ALLOWED_HOOKS`] distinct names, each of the schema's form `^[a-z]+(\.[a-z-]+)+$`; which hooks are
+/// subscribable is the server's to judge.
+fn hooks_arg(v: &str) -> Result<Vec<String>, String> {
+    let well_formed = |h: &str| {
+        let mut parts = h.split('.');
+        let head = parts.next().unwrap_or("");
+        let rest: Vec<&str> = parts.collect();
+        !head.is_empty()
+            && head.bytes().all(|b| b.is_ascii_lowercase())
+            && !rest.is_empty()
+            && rest
+                .iter()
+                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'))
+    };
+    let hooks: Vec<String> = v.split(',').map(str::to_owned).collect();
+    if let Some(bad) = hooks.iter().find(|h| !well_formed(h)) {
+        return Err(format!(
+            "--hooks: {bad:?} is not a hook name (lowercase words joined by dots, as put.admit)"
+        ));
+    }
+    if hooks.len() > MAX_ALLOWED_HOOKS {
+        return Err(format!(
+            "--hooks names {} hooks; at most {MAX_ALLOWED_HOOKS}",
+            hooks.len()
+        ));
+    }
+    let distinct: std::collections::BTreeSet<&str> = hooks.iter().map(String::as_str).collect();
+    if distinct.len() != hooks.len() {
+        return Err("--hooks names a hook twice".to_owned());
+    }
+    Ok(hooks)
+}
+
 /// The time policy's `--if-match` (S2.19 slice 16): `0` (no policy yet: the agent's `is_system_write_row` takes `"r0"`
 /// on this row) or a generation in SEAM-02's text form; sent as `"r<n>"`.
 fn time_policy_generation(g: &str) -> Result<u64, String> {
@@ -3102,6 +3432,77 @@ fn backup_policy_id(s: &str) -> Result<String, String> {
     BackupPolicyId::parse_text(s)
         .map(|_| s.to_owned())
         .map_err(|_| format!("{s} is not a backup policy ID (bp_…)"))
+}
+
+/// `namespaces.keys.list`'s path (S2.19 slice C18), the prefix of the get path, for a checked `ns_…` text.
+fn keys_path(namespace: &str) -> String {
+    format!("/v1/namespaces/{namespace}/keys")
+}
+
+/// `tenants.users.create`'s path (S2.19 slice C18) for a checked `tn_…` text.
+fn users_path(tenant: &str) -> String {
+    format!("/v1/tenants/{tenant}/users")
+}
+
+/// `namespaces.observability.racks.sessions.create`'s path (S2.19 slice C18) for a checked `ns_…` text.
+fn racks_sessions_path(namespace: &str) -> String {
+    format!("/v1/namespaces/{namespace}/observability/racks/sessions")
+}
+
+/// A `ky_…` argument (S2.19 slice C18): the canonical SEAM-02 `KeyId` text only, so no value can reshape the path.
+fn key_id_arg(s: &str) -> Result<String, String> {
+    nv_stx_types::id::KeyId::parse_text(s)
+        .map(|_| s.to_owned())
+        .map_err(|_| format!("{s} is not a key ID (ky_…)"))
+}
+
+/// `--publisher` (S2.19 slice C18): `RacksSessionCreate.publisher_id`, 32 lowercase hex (the schema's pattern).
+fn publisher_arg(p: &str) -> Result<String, String> {
+    (p.len() == 32 && p.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .then(|| p.to_owned())
+        .ok_or_else(|| format!("--publisher {p} is not a publisher ID (32 lowercase hex digits)"))
+}
+
+/// The largest `TenantUserCreate` the user create takes (S2.19 slice C18; held equal to its row).
+pub(crate) const USER_CREATE_MAX_BYTES: usize = 1024;
+/// The largest `RacksSessionCreate` the racks session create takes (S2.19 slice C18; held equal to its row).
+pub(crate) const RACKS_SESSION_MAX_BYTES: usize = 1024;
+
+/// The `user create` body (S2.19 slice C18): `TenantUserCreate`, the namespace the user joins and
+/// `initial_s3_credential` true (the only value the route takes). No secret travels in it. `None` when it does not
+/// encode or is over [`USER_CREATE_MAX_BYTES`] (a canonical `ns_…` text always fits).
+pub(crate) fn user_create_body(namespace: &str) -> Option<Vec<u8>> {
+    serde_json::to_vec(&serde_json::json!({
+        "namespace_id": namespace,
+        "initial_s3_credential": true,
+    }))
+    .ok()
+    .filter(|b| b.len() <= USER_CREATE_MAX_BYTES)
+}
+
+/// The `racks sessions create` body (S2.19 slice C18): `RacksSessionCreate` with `client_kind` native (browser is the
+/// route's 501 until an origin allowlist exists), the publisher when given, and no shards (non-empty is 501). `None`
+/// when it does not encode or is over [`RACKS_SESSION_MAX_BYTES`].
+pub(crate) fn racks_session_body(publisher: Option<&str>) -> Option<Vec<u8>> {
+    let mut m = serde_json::Map::new();
+    m.insert("client_kind".to_owned(), "native".into());
+    if let Some(p) = publisher {
+        m.insert("publisher_id".to_owned(), p.into());
+    }
+    serde_json::to_vec(&serde_json::Value::Object(m))
+        .ok()
+        .filter(|b| b.len() <= RACKS_SESSION_MAX_BYTES)
+}
+
+/// Reserves `path` for the secret an answer will carry (S2.19 slice C18), before the request is sent
+/// ([`crate::secrets::SecretOut`]: a new 0600 file, `O_CREAT|O_EXCL`, removed again unless written).
+fn reserve_secret_out(flag: &str, path: &Path) -> Result<crate::secrets::SecretOut, String> {
+    crate::secrets::SecretOut::create(path).map_err(|_| {
+        format!(
+            "{flag} {}: cannot create a new file (an existing path is refused); nothing was sent",
+            path.display()
+        )
+    })
 }
 
 /// The length of `BackupPolicyVerify.trust_anchor`: the base64 of a P-256 SubjectPublicKeyInfo's 91 DER bytes.
@@ -3160,8 +3561,42 @@ pub(crate) struct Fallback {
     pub(crate) token_file: Option<PathBuf>,
     /// The profile's `output`.
     pub(crate) output: Option<Output>,
-    /// The profile's `ssm_helper` (S2.19 slice 2): `--password-ssm` is refused without it.
+    /// The profile's `ssm_helper` (S2.19 slice 2): every `--<secret>-ssm` is refused without it.
     pub(crate) ssm_helper: Option<PathBuf>,
+}
+
+/// The connection options every remote verb takes besides its row's own (S2.19 slice 1b): a profile gives each of
+/// them when the flag does not.
+const CONNECTION_OPTIONS: &[(&str, lex::Shape)] = &[
+    ("--endpoint", lex::Shape::Value { repeat: false }),
+    ("--ca-file", lex::Shape::Value { repeat: false }),
+    ("--token-file", lex::Shape::Value { repeat: false }),
+    // S2.19 slice 2: the session token's SSM source
+    ("--token-ssm", lex::Shape::Value { repeat: false }),
+    ("--output", lex::Shape::Value { repeat: false }),
+];
+
+/// The refusal of an argument that would put a secret on the command line, checked before any grammar lookup.
+fn refused_option(a: &str) -> Option<String> {
+    // SEAM-17 INV-MGT-37: no flag carries a secret, and a refused option never echoes its value
+    if a == "--password" || a.starts_with("--password=") || a.starts_with("--password-file=") {
+        return Some(login::PASSWORD_ARGUMENT.to_owned());
+    }
+    // SEAM-17 INV-MGT-37: an officer share only ever comes from a descriptor (per SEAM-22 INV-KMS-13)
+    if matches!(a, "--share" | "--share-file")
+        || a.starts_with("--share=")
+        || a.starts_with("--share-file=")
+    {
+        return Some(unseal::SHARE_ARGUMENT.to_owned());
+    }
+    if matches!(a, "--key" | "--private-key")
+        || a.starts_with("--key=")
+        || a.starts_with("--private-key=")
+        || a.starts_with("--key-file=")
+    {
+        return Some(login::KEY_FILE_ARGUMENT.to_owned());
+    }
+    None
 }
 
 /// Parses argv (without the program name) with no profile: explicit flags only.
@@ -3179,230 +3614,94 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
 /// # Errors
 /// A usage message.
 pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, String> {
-    let (mut endpoint, mut ca_file, mut token_file, mut resume) = (None, None, None, None);
-    // WP-D1-14 task 2: `login`'s own options
-    let (mut username, mut password_file) = (None, None);
-    // S2.19 slice 2: the other two password sources (`--password-prompt` is a bare flag, `login` only)
-    let (mut password_ssm, mut password_prompt) = (None, false);
-    // S4.7: `login`'s ref-keypair options
-    let (mut subject, mut key_file) = (None, None);
-    let mut output_flag = None;
-    // S6-R26: `trust update`'s own options
-    let (mut file, mut if_match, mut key) = (None, None, None);
-    // WP-D1-14: `trust update`'s `--retry`, a bare flag
-    let mut retry = false;
-    // S2.19 slice 3: `system observability apply`'s `--dry-run`, a bare flag
-    let mut dry_run = false;
-    // F3 of #2150: `trust update`'s trust timestamp envelope file
-    let mut timestamp = None;
-    let mut node_flag = None;
-    // S6m-R8: `system audit list`'s own options (G1-R4: and `system logs list`'s, with --min-level)
-    let (mut page_size, mut cursor) = (None, None);
-    let mut min_level = None;
-    // G1-R7: `events watch`'s own options
-    let (mut last_event_id, mut max_seconds) = (None, None);
-    // S4.2 c: `search`'s own options (with --page-size and --cursor)
-    let (mut tenant, mut namespace, mut bucket, mut prefix) = (None, None, None, None);
-    // S0.7 WP-M0-07 task 7: `accounts create`'s own options (with --idempotency-key; its --password-file is `login`'s)
-    let (mut login, mut roles) = (None, None);
-    // WP-D1-14: `operations show`'s `--wait[=<seconds>]`, one token
-    let mut wait_flag = None;
-    let mut content_type = None;
-    // S4.2 g: `index list`'s bucket, by ID (ADMIN `B/metadata-indexes`)
-    let mut bucket_id = None;
+    // S2.19 slice 1b: the node grammar is the command table's (`commands::lex`), plus the connection options and
+    // the secret-bearing spellings refused before any lookup
+    let lx = lex::lex(argv, lex::Grammar::node(CONNECTION_OPTIONS), refused_option)?;
+    let words = lx.words.clone();
+    let endpoint = lx.one("--endpoint");
+    let ca_file = lx.one("--ca-file");
+    let token_file = lx.one("--token-file");
+    let resume = lx.one("--resume");
+    let username = lx.one("--username");
+    let password_file = lx.one("--password-file");
+    let mut password_ssm = lx.one("--password-ssm");
+    let subject = lx.one("--subject");
+    let mut key_file = lx.one("--key-file");
+    // S2.19 slice 2: the key's SSM source, and the session token's instead of `--token-file`
+    let mut key_ssm = lx.one("--key-ssm");
+    let token_ssm = lx.one("--token-ssm");
+    let output_flag = lx.one("--output");
+    let file = lx.one("--file");
+    let if_match = lx.one("--if-match");
+    let key = lx.one("--idempotency-key");
+    let timestamp = lx.one("--timestamp");
+    let node_flag = lx.one("--node");
+    let page_size = lx.one("--page-size");
+    let cursor = lx.one("--cursor");
+    let min_level = lx.one("--min-level");
+    let last_event_id = lx.one("--last-event-id");
+    let max_seconds = lx.one("--max-seconds");
+    let duration = lx.one("--duration");
+    let tenant = lx.one("--tenant");
+    let namespace = lx.one("--namespace");
+    let bucket = lx.one("--bucket");
+    let bucket_id = lx.one("--bucket-id");
     // S3.9 slice 5: `job reprocess`'s object key and version (with --namespace, --bucket-id and --idempotency-key)
-    let (mut object_key, mut version_id) = (None, None);
-    // S4.19 task 1: `user show`'s user, by principal ID
-    let mut user = None;
-    // S4.2 h: `search`'s size range
-    let (mut size_min, mut size_max) = (None, None);
-    // S4.2 f: `search`'s --count (a flag) and --facet (repeatable)
-    let (mut count, mut facets) = (false, Vec::new());
-    // G2-R4: `system support-bundle create`'s file
-    let mut output_file = None;
-    // S1.7 PR-2: `plugins install`'s own options (with --idempotency-key)
-    let (mut instance, mut expected_generation) = (None, None);
-    // WP-D1-16 task 1: `console register`'s own options (with --idempotency-key)
-    let (mut url, mut ca_sha256, mut spki_sha256, mut groups) = (None, None, None, None);
-    // S2.3 G9: `upgrades plan`'s own options (with --idempotency-key)
-    let (mut expected_core, mut expected_config, mut expected_epoch, mut drain_deadline) =
-        (None, None, None, None);
-    // WP-D3-14 task 5: `keys unseal-share submit`'s descriptor
-    let mut share_fd_flag = None;
-    // S4.21: `racks watch`'s own options; `--count <n>` there, where `search`'s `--count` is a bare flag
-    let (mut count_value, mut duration) = (None, None);
-    // storage admission by nv-stxctl: `service-upgrades plan`'s `--kind`, `service-upgrades start --wait`'s limit
-    let (mut su_kind, mut wait_timeout_s) = (None, None);
+    let object_key = lx.one("--object-key");
+    let version_id = lx.one("--version-id");
+    let user = lx.one("--user");
+    let prefix = lx.one("--prefix");
+    let login = lx.one("--login");
+    let roles = lx.one("--roles");
+    let secret_out = lx.one("--secret-out");
+    let ticket_out = lx.one("--ticket-out");
+    let publisher = lx.one("--publisher");
+    let content_type = lx.one("--content-type");
+    let size_min = lx.one("--size-min");
+    let size_max = lx.one("--size-max");
+    let output_file = lx.one("--output-file");
+    let instance = lx.one("--instance");
+    let expected_generation = lx.one("--expected-generation");
+    let url = lx.one("--url");
+    let ca_sha256 = lx.one("--ca-sha256");
+    let spki_sha256 = lx.one("--spki-sha256");
+    let groups = lx.one("--groups");
+    let expected_core = lx.one("--expected-core-generation");
+    let expected_config = lx.one("--expected-config-generation");
+    let expected_epoch = lx.one("--expected-development-epoch");
+    let drain_deadline = lx.one("--drain-deadline");
+    let share_fd_flag = lx.one("--share-fd");
+    let mut su_kind = lx.one("--kind");
+    let wait_timeout_s = lx.one("--wait-timeout-s");
     // S4.20 P1b-3c1: `usage metered`'s own options (with --tenant and --namespace)
-    let (mut usage_from, mut usage_to, mut usage_meter, mut usage_after, mut usage_limit) =
-        (None, None, None, None, None);
-    // S2.19 slice 9: `plugins installations set-state|remove|revoke`'s own options
-    let (mut desired, mut teardown, mut reason, mut revoke_mode) = (None, None, None, None);
-    // S2.19 slice 11: `namespace role-bindings grant`'s subject and role
-    let (mut ns_principal, mut ns_role) = (None, None);
-    // S2.19 slice 13: `system role-bindings grant`'s expiry and `system ingress-groups frontend-config`'s frontend
-    let (mut not_after, mut frontend) = (None, None);
-    // S2.19 slice 16: `namespace backup-policies verify`'s checkpoint and trust anchor
-    let (mut verify_seq, mut trust_anchor) = (None, None);
-    let mut it = argv.iter();
-    let mut words = Vec::new();
-    while let Some(&a) = it.next() {
-        if a == "--count" {
-            // a decimal right after it is `racks watch`'s value; `search --count` takes none (and no word follows it)
-            if let Some(&v) = it
-                .as_slice()
-                .first()
-                .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
-            {
-                if count_value.replace(v).is_some() {
-                    return Err("--count given twice".to_owned());
-                }
-                it.next();
-                continue;
-            }
-            if count {
-                return Err("--count given twice".to_owned());
-            }
-            count = true;
-            continue;
-        }
-        if a == "--facet" {
-            let v = it
-                .next()
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| "--facet needs a value".to_owned())?;
-            facets.push((*v).to_owned());
-            continue;
-        }
-        if is_wait_flag(a) {
-            if wait_flag.replace(a).is_some() {
-                return Err("--wait given twice".to_owned());
-            }
-            continue;
-        }
-        if a == "--password-prompt" {
-            if password_prompt {
-                return Err("--password-prompt given twice".to_owned());
-            }
-            password_prompt = true;
-            continue;
-        }
-        let slot = match a {
-            "--endpoint" => &mut endpoint,
-            "--ca-file" => &mut ca_file,
-            "--token-file" => &mut token_file,
-            "--resume" => &mut resume,
-            "--username" => &mut username,
-            "--password-file" => &mut password_file,
-            "--password-ssm" => &mut password_ssm,
-            "--subject" => &mut subject,
-            "--key-file" => &mut key_file,
-            // SEAM-17 INV-MGT-37: no flag carries a secret, and a refused option never echoes its value
-            "--password" => return Err(login::PASSWORD_ARGUMENT.to_owned()),
-            _ if a.starts_with("--password=") || a.starts_with("--password-file=") => {
-                return Err(login::PASSWORD_ARGUMENT.to_owned());
-            }
-            "--key" | "--private-key" => return Err(login::KEY_FILE_ARGUMENT.to_owned()),
-            // SEAM-17 INV-MGT-37: an officer share only ever comes from a descriptor (per SEAM-22 INV-KMS-13)
-            "--share" | "--share-file" => return Err(unseal::SHARE_ARGUMENT.to_owned()),
-            _ if a.starts_with("--share=") || a.starts_with("--share-file=") => {
-                return Err(unseal::SHARE_ARGUMENT.to_owned());
-            }
-            _ if a.starts_with("--key=")
-                || a.starts_with("--private-key=")
-                || a.starts_with("--key-file=") =>
-            {
-                return Err(login::KEY_FILE_ARGUMENT.to_owned());
-            }
-            _ if a.starts_with("--") && a.contains('=') => {
-                return Err(format!(
-                    "{}=…: an option and its value are two arguments (the value is not shown)",
-                    a.split('=').next().unwrap_or("--")
-                ));
-            }
-            "--output" => &mut output_flag,
-            "--file" => &mut file,
-            "--if-match" => &mut if_match,
-            "--idempotency-key" => &mut key,
-            "--timestamp" => &mut timestamp,
-            "--node" => &mut node_flag,
-            "--page-size" => &mut page_size,
-            "--cursor" => &mut cursor,
-            "--min-level" => &mut min_level,
-            "--last-event-id" => &mut last_event_id,
-            "--max-seconds" => &mut max_seconds,
-            "--duration" => &mut duration,
-            "--tenant" => &mut tenant,
-            "--namespace" => &mut namespace,
-            "--bucket" => &mut bucket,
-            "--bucket-id" => &mut bucket_id,
-            "--object-key" => &mut object_key,
-            "--version-id" => &mut version_id,
-            "--user" => &mut user,
-            "--prefix" => &mut prefix,
-            "--login" => &mut login,
-            "--roles" => &mut roles,
-            // WP-D1-14: one token, no value; repeating it is a usage error
-            "--retry" => {
-                if retry {
-                    return Err("--retry given twice".to_owned());
-                }
-                retry = true;
-                continue;
-            }
-            "--dry-run" => {
-                if dry_run {
-                    return Err("--dry-run given twice".to_owned());
-                }
-                dry_run = true;
-                continue;
-            }
-            "--content-type" => &mut content_type,
-            "--size-min" => &mut size_min,
-            "--size-max" => &mut size_max,
-            "--output-file" => &mut output_file,
-            "--instance" => &mut instance,
-            "--expected-generation" => &mut expected_generation,
-            "--url" => &mut url,
-            "--ca-sha256" => &mut ca_sha256,
-            "--spki-sha256" => &mut spki_sha256,
-            "--groups" => &mut groups,
-            "--expected-core-generation" => &mut expected_core,
-            "--expected-config-generation" => &mut expected_config,
-            "--expected-development-epoch" => &mut expected_epoch,
-            "--drain-deadline" => &mut drain_deadline,
-            "--share-fd" => &mut share_fd_flag,
-            "--kind" => &mut su_kind,
-            "--wait-timeout-s" => &mut wait_timeout_s,
-            "--from" => &mut usage_from,
-            "--to" => &mut usage_to,
-            "--meter" => &mut usage_meter,
-            "--after" => &mut usage_after,
-            "--limit" => &mut usage_limit,
-            "--desired" => &mut desired,
-            "--teardown" => &mut teardown,
-            "--reason" => &mut reason,
-            "--mode" => &mut revoke_mode,
-            "--principal" => &mut ns_principal,
-            "--role" => &mut ns_role,
-            "--not-after" => &mut not_after,
-            "--frontend" => &mut frontend,
-            "--seq" => &mut verify_seq,
-            "--trust-anchor" => &mut trust_anchor,
-            _ if a.starts_with("--") => return Err(format!("unknown option {a}")),
-            _ => {
-                words.push(a);
-                continue;
-            }
-        };
-        let v = it
-            .next()
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| format!("{a} needs a value"))?;
-        if slot.replace(*v).is_some() {
-            return Err(format!("{a} given twice"));
-        }
-    }
+    let usage_from = lx.one("--from");
+    let usage_to = lx.one("--to");
+    let usage_meter = lx.one("--meter");
+    let usage_after = lx.one("--after");
+    let usage_limit = lx.one("--limit");
+    let desired = lx.one("--desired");
+    let teardown = lx.one("--teardown");
+    let reason = lx.one("--reason");
+    let revoke_mode = lx.one("--mode");
+    let ns_principal = lx.one("--principal");
+    let ns_role = lx.one("--role");
+    let not_after = lx.one("--not-after");
+    let frontend = lx.one("--frontend");
+    let verify_seq = lx.one("--seq");
+    let trust_anchor = lx.one("--trust-anchor");
+    let hooks_flag = lx.one("--hooks");
+    let backup_policy = lx.one("--policy");
+    let facets = lx
+        .all("--facet")
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let count_value = lx.one("--count");
+    let count = lx.on("--count");
+    let wait_flag = lx.one("--wait");
+    let password_prompt = lx.on("--password-prompt");
+    let retry = lx.on("--retry");
+    let dry_run = lx.on("--dry-run");
     let installing = matches!(words.as_slice(), ["plugins", "install", _]);
     if !installing && (instance, expected_generation) != (None, None) {
         return Err(
@@ -3504,6 +3803,18 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--seq and --trust-anchor belong to `namespace backup-policies verify` only".to_owned(),
         );
     }
+    // S2.19 slice C17: the two creates take the key; each takes its own option, which no other verb takes
+    let tenant_install = matches!(
+        words.as_slice(),
+        ["tenant", "plugin-installations", "create", _]
+    );
+    let backup_create = matches!(words.as_slice(), ["namespace", "backups", "create"]);
+    if hooks_flag.is_some() && !tenant_install {
+        return Err("--hooks belongs to `tenant plugin-installations create` only".to_owned());
+    }
+    if backup_policy.is_some() && !backup_create {
+        return Err("--policy belongs to `namespace backups create` only".to_owned());
+    }
     let registering = matches!(words.as_slice(), ["console", "register"]);
     if !registering && (url, ca_sha256, spki_sha256, groups) != (None, None, None, None) {
         return Err(
@@ -3513,6 +3824,20 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     }
     if share_fd_flag.is_some() && !matches!(words.as_slice(), ["keys", "unseal-share", "submit"]) {
         return Err("--share-fd belongs to `keys unseal-share submit` only".to_owned());
+    }
+    // S2.19 slice C18: the two verbs whose answer carries a secret own their output file's option
+    if secret_out.is_some() && !matches!(words.as_slice(), ["user", "create"]) {
+        return Err(
+            "--secret-out belongs to `user create` only (among the remote verbs; `node claim-info` takes its own)"
+                .to_owned(),
+        );
+    }
+    if (ticket_out, publisher) != (None, None)
+        && !matches!(words.as_slice(), ["racks", "sessions", "create"])
+    {
+        return Err(
+            "--ticket-out and --publisher belong to `racks sessions create` only".to_owned(),
+        );
     }
     let core_planning = matches!(words.as_slice(), ["upgrades", "plan", _]);
     if !core_planning
@@ -3551,6 +3876,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         || matches!(
             words.as_slice(),
             ["accounts", "create"]
+                | ["user", "create"]
                 | ["accounts", "disable", _]
                 | ["service-upgrades", "plan" | "start" | "cancel", _]
                 | ["upgrades", "plan" | "start", _]
@@ -3567,7 +3893,9 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         || pb_keyed
         || s16_file
         || sys_keyed
-        || limits_set;
+        || limits_set
+        || tenant_install
+        || backup_create;
     // S2.14: `api call` takes the three options its registry row reads (call::parse checks each against the row)
     let calling = matches!(words.as_slice(), ["api", "call", ..]);
     if !matches!(words.as_slice(), ["trust", "update"])
@@ -3598,10 +3926,11 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
              integrity set`, `system membership declare|drain|remove`, `system ingress-groups apply` and `tenant|namespace|user limits set` only, --file to `trust update|apply`, `system observability apply`, `config apply`, `system observability validate`, `config validate`, `namespace security-profile set`, `bucket plugin-bindings create|config set`, `system time-policy set`, `bucket integrity set`, \
              `namespace backup-policies create`, `system ingress-groups apply` and `tenant|namespace|user limits set`, and --idempotency-key to `trust update|apply`, `system \
              observability apply`, `config apply`, `plugins install`, `service-upgrades plan|start|cancel`, \
-             `console register`, `upgrades plan|start`, `accounts create`, `accounts disable`, \
+             `console register`, `upgrades plan|start`, `accounts create`, `accounts disable`, `user create`, \
              `plugins staged delete`, `plugins installations set-state|remove|revoke`, `job reprocess`, `namespace security-profile set|role-bindings grant|role-bindings revoke`, \
              `bucket plugin-bindings create|enable|disable|config set`, `system time-policy set`, \
-             `bucket integrity set`, `namespace backup-policies create`, \
+             `bucket integrity set`, `namespace backup-policies create`, `namespace backups create`, \
+             `tenant plugin-installations create`, \
              `system membership declare|drain|remove`, `system role-bindings grant`, `system ingress-groups apply` and `tenant|namespace|user limits set`"
                 .to_owned(),
         );
@@ -3827,6 +4156,54 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 duration_s: racks::duration(duration)?,
             }
         }
+        // S2.19 slice C18: the fast-session ticket; the namespace is the only path parameter, checked text, and the
+        // ticket file is required (a credential is never printed)
+        (["racks", "sessions", "create"], None) => {
+            let namespace = racks::namespace("sessions create", namespace)?;
+            let Some(t) = ticket_out else {
+                return Err(
+                    "racks sessions create needs --ticket-out <new file>: the ticket is a credential, written only to \
+                     a new 0600 file"
+                        .to_owned(),
+                );
+            };
+            Command::RacksSessionCreate {
+                namespace,
+                publisher: publisher.map(publisher_arg).transpose()?,
+                ticket_out: PathBuf::from(t),
+            }
+        }
+        // S2.19 slice C18: the tenant user's create; each ID checked before any path or body is built, the secret
+        // file required (the answer's secret is never printed)
+        (["user", "create"], None) => {
+            let t = tenant.ok_or("user create needs --tenant <tenant_id>")?;
+            TenantId::parse_text(t)
+                .map_err(|_| format!("--tenant {t} is not a tenant ID (tn_…)"))?;
+            let n = namespace.ok_or("user create needs --namespace <namespace_id>")?;
+            NamespaceId::parse_text(n)
+                .map_err(|_| format!("--namespace {n} is not a namespace ID (ns_…)"))?;
+            let Some(s) = secret_out else {
+                return Err(
+                    "user create needs --secret-out <new file>: the new credential's secret is written only to a new \
+                     0600 file"
+                        .to_owned(),
+                );
+            };
+            Command::UserCreate {
+                tenant: t.to_owned(),
+                namespace: n.to_owned(),
+                secret_out: PathBuf::from(s),
+                key: valid_key(key)?,
+            }
+        }
+        // S2.19 slice C18: the namespace's key lineages, metadata only
+        (["namespace", "keys", "list"], None) => Command::KeyList {
+            namespace: ns_arg("keys list", namespace)?,
+        },
+        (["namespace", "keys", "show", id], None) => Command::KeyShow {
+            namespace: ns_arg("keys show", namespace)?,
+            key_id: key_id_arg(id)?,
+        },
         (["search"], None) => {
             let (Some(t), Some(n), Some(b)) = (tenant, namespace, bucket) else {
                 return Err("search needs --tenant, --namespace and --bucket".to_owned());
@@ -4063,6 +4440,10 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 })?
                 .to_string(),
             key: valid_key(key)?,
+        },
+        (["plugins", "installations", "list"], None) => Command::InstallationList {
+            page_size: page_size.map(page_size_word).transpose()?,
+            cursor: cursor.map(cursor_word).transpose()?,
         },
         (["plugins", "installations", "show", id], None) => {
             Command::InstallationShow(installation_id(id)?)
@@ -4368,6 +4749,50 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 trust_anchor: trust_anchor_arg(a)?,
             }
         }
+        // S2.19 slice C17: the on-demand backup and its checkpoint; each ID checked before any path is built
+        (["namespace", "backups", "create"], None) => {
+            let namespace = ns_arg("backups create", namespace)?;
+            let Some(p) = backup_policy else {
+                return Err("namespace backups create needs --policy <policy_id>".to_owned());
+            };
+            Command::BackupCreate {
+                namespace,
+                policy: backup_policy_id(p)?,
+                key: valid_key(key)?,
+            }
+        }
+        (["namespace", "backups", "show", id], None) => Command::BackupShow {
+            namespace: ns_arg("backups show", namespace)?,
+            checkpoint: checkpoint_id(id)?,
+        },
+        // S2.19 slice C17: a tenant's plugin installations; the release by digest only (never a name)
+        (["tenant", "plugin-installations", "create", artifact], None) => {
+            let tenant = tenant_arg("create", tenant)?;
+            let artifact = nv_stx_types::ArtifactDigest::from_str(artifact)
+                .map_err(|_| {
+                    format!("{artifact} is not a sha256:<64 lowercase hex> artifact digest")
+                })?
+                .to_string();
+            let Some(h) = hooks_flag else {
+                return Err(
+                    "tenant plugin-installations create needs --hooks <hook>[,<hook>]..."
+                        .to_owned(),
+                );
+            };
+            Command::TenantInstallationCreate {
+                tenant,
+                artifact,
+                hooks: hooks_arg(h)?,
+                key: valid_key(key)?,
+            }
+        }
+        (["tenant", "plugin-installations", "list"], None) => Command::TenantInstallationList {
+            tenant: tenant_arg("list", tenant)?,
+        },
+        (["tenant", "plugin-installations", "show", id], None) => Command::TenantInstallationShow {
+            tenant: tenant_arg("show", tenant)?,
+            installation: installation_id(id)?,
+        },
         (["plugins", "install", artifact], None) => {
             let artifact = nv_stx_types::ArtifactDigest::from_str(artifact)
                 .map_err(|_| {
@@ -4510,7 +4935,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         (["login" | "logout"], None) if argv.iter().any(|a| login::looks_secret(a)) => {
             return Err("an argument looks like a token: a secret is never an argument".to_owned());
         }
-        (["login"], None) if subject.is_some() || key_file.is_some() => {
+        (["login"], None) if subject.is_some() || key_file.is_some() || key_ssm.is_some() => {
             // S4.7: the ref-keypair login; a password is not part of it
             if username.is_some() || password_file.is_some() {
                 return Err(
@@ -4518,15 +4943,24 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                         .to_owned(),
                 );
             }
-            let (Some(s), Some(k)) = (subject, key_file) else {
+            // S2.19 slice 2: the key from a 0600 file or the operator host's SSM helper, exactly one
+            let key = crate::secrets::source(
+                "--key-file",
+                key_file.take(),
+                "--key-ssm",
+                key_ssm.take(),
+                fb.ssm_helper.as_deref(),
+            )?;
+            let (Some(s), Some(key)) = (subject, key) else {
                 return Err(format!(
-                    "login --subject <subject> needs --key-file <path>, and --key-file needs --subject; {}",
+                    "login --subject <subject> needs --key-file <path> or --key-ssm <parameter>, and each needs \
+                     --subject; {}",
                     login::KEY_FILE_ARGUMENT
                 ));
             };
             Command::KeyLogin {
                 subject: login::subject(s)?,
-                key_file: PathBuf::from(k),
+                key,
             }
         }
         (["login"], None) => {
@@ -4601,11 +5035,15 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     if (page_size.is_some() || cursor.is_some())
         && !matches!(
             command,
-            Command::SystemAuditList { .. } | Command::SystemLogsList { .. } | Command::Search(_)
+            Command::SystemAuditList { .. }
+                | Command::SystemLogsList { .. }
+                | Command::Search(_)
+                | Command::InstallationList { .. }
         )
     {
         return Err(
-            "--page-size and --cursor belong to `system audit list`, `system logs list` and `search` only"
+            "--page-size and --cursor belong to `system audit list`, `system logs list`, `search` and `plugins \
+             installations list` only"
                 .to_owned(),
         );
     }
@@ -4623,6 +5061,9 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             | Command::RacksWatch { .. }
             | Command::NsMetrics { .. }
             | Command::JobReprocess { .. }
+            | Command::RacksSessionCreate { .. }
+            | Command::KeyList { .. }
+            | Command::KeyShow { .. }
             | Command::NsSecurityProfileSet { .. }
             | Command::NsRoleBindingGrant { .. }
             | Command::NsRoleBindingRevoke { .. }
@@ -4631,6 +5072,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             | Command::BackupPolicyCreate { .. }
             | Command::BackupPolicyShow { .. }
             | Command::BackupPolicyVerify { .. }
+            | Command::BackupCreate { .. }
+            | Command::BackupShow { .. }
     );
     // S2.19 slice 15: the plugin binding verbs take --namespace and --bucket-id (the tenant is the caller's own)
     let pb_verb = matches!(
@@ -4646,16 +5089,25 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         && !matches!(
             command,
             Command::Search(_)
+                | Command::UserCreate { .. }
                 | Command::IndexList { .. }
                 | Command::BucketVersions { .. }
                 | Command::UsageMetered(_)
                 | Command::Inventory(_)
                 | Command::LimitsSet { .. }
         )
+        // S2.19 slice C17: the `tenant plugin-installations` verbs take --tenant, never --namespace
+        && !(namespace.is_none()
+            && matches!(
+                command,
+                Command::TenantInstallationCreate { .. }
+                    | Command::TenantInstallationList { .. }
+                    | Command::TenantInstallationShow { .. }
+            ))
     {
         return Err(
             "--tenant and --namespace belong to `search`, `index list`, `bucket versions`, `usage metered`, the `tenant`, \
-             `namespace`, `bucket` and `user` show and list verbs and the `tenant`, `namespace` and `user` limits verbs only (--namespace also to `racks snapshot`, `racks watch`, `metrics`, `job reprocess`, \
+             `namespace`, `bucket` and `user` show and list verbs and the `tenant`, `namespace` and `user` limits verbs only (--tenant also to the `tenant plugin-installations` verbs; --namespace also to `racks snapshot`, `racks watch`, `metrics`, `job reprocess`, \
              `bucket integrity show|set`, the `namespace` verbs and the `bucket plugin-bindings` verbs, whose tenant is the caller's own)"
                 .to_owned(),
         );
@@ -4729,9 +5181,34 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     if password_prompt && !matches!(command, Command::Login { .. }) {
         return Err("--password-prompt belongs to `login --username` only".to_owned());
     }
-    if (subject.is_some() || key_file.is_some()) && !matches!(command, Command::KeyLogin { .. }) {
-        return Err("--subject and --key-file belong to `login` only".to_owned());
+    if (subject.is_some() || key_file.is_some() || key_ssm.is_some())
+        && !matches!(command, Command::KeyLogin { .. })
+    {
+        return Err("--subject, --key-file and --key-ssm belong to `login` only".to_owned());
     }
+    // S2.19 slice 2: the session token from a 0600 file or the operator host's SSM helper, exactly one; `login` writes
+    // the token file and `logout` removes it, so neither takes the SSM source
+    let token_ssm = match crate::secrets::source(
+        "--token-file",
+        token_file,
+        "--token-ssm",
+        token_ssm,
+        fb.ssm_helper.as_deref(),
+    )? {
+        Some(SecretSource::Ssm(r)) => {
+            if matches!(
+                command,
+                Command::Login { .. } | Command::KeyLogin { .. } | Command::Logout
+            ) {
+                return Err(
+                    "--token-ssm does not apply to `login` or `logout`: they write and remove the token file"
+                        .to_owned(),
+                );
+            }
+            Some(r)
+        }
+        _ => None,
+    };
     if (username.is_some() || password_file.is_some())
         && !matches!(command, Command::Login { .. })
         && !(username.is_none() && matches!(command, Command::AccountCreate { .. }))
@@ -4779,9 +5256,15 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 .to_owned(),
         );
     }
-    if wait_flag.is_some() && !matches!(command, Command::OperationShow(_)) && !su_start {
+    // S2.19 slice 9: the three installation verbs whose 2xx names an operation take `operations show`'s form
+    if wait_flag.is_some()
+        && !matches!(command, Command::OperationShow(_))
+        && !accepted_operation_verb(&command)
+        && !su_start
+    {
         return Err(
-            "--wait belongs to `operations show <op_id>`, `service-upgrades start <upgrade_id>` and `upgrades show \
+            "--wait belongs to `operations show <op_id>`, `plugins install`, `plugins installations set-state`, \
+             `plugins installations revoke`, `service-upgrades start <upgrade_id>` and `upgrades show \
              <upgrade_id>` only"
                 .to_owned(),
         );
@@ -4811,9 +5294,15 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         host,
         port,
         ca_file,
-        token_file: token_file
-            .map(PathBuf::from)
-            .or_else(|| fb.token_file.clone()),
+        // S7-R2: an explicit --token-ssm overrides the profile's token file as --token-file does
+        token_file: if token_ssm.is_some() {
+            None
+        } else {
+            token_file
+                .map(PathBuf::from)
+                .or_else(|| fb.token_file.clone())
+        },
+        token_ssm,
         command,
         output,
         wait,
@@ -4855,12 +5344,55 @@ pub(crate) fn process_owns(meta: &std::fs::Metadata) -> bool {
 pub(crate) fn load_token(path: &Path, owned: &OwnerCheck) -> Result<String, String> {
     let shown = path.display();
     let text = read_secret_file(path, owned)?;
-    let token = text.strip_suffix('\n').unwrap_or(&text);
-    // one line of visible ASCII: nothing in it can end the Authorization header
-    if token.is_empty() || !token.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
-        return Err(format!("{shown} must hold exactly one token line"));
+    token_line(&text)
+        .map(str::to_owned)
+        .ok_or_else(|| format!("{shown} must hold exactly one token line"))
+}
+
+/// The token `text` holds: one line of visible ASCII, one trailing newline allowed, so nothing in it can end the
+/// `Authorization` header.
+fn token_line(text: &str) -> Option<&str> {
+    let token = text.strip_suffix('\n').unwrap_or(text);
+    (!token.is_empty() && token.bytes().all(|b| (0x21..=0x7e).contains(&b))).then_some(token)
+}
+
+/// The bearer token `--token-ssm` names (S2.19 slice 2): the profile's `ssm_helper` reads it over a pipe
+/// ([`crate::secrets::fetch`]), held to [`load_token`]'s content rule. Every refusal is a usage error (2), before
+/// anything is sent.
+///
+/// # Errors
+/// The exit code and a message naming the parameter, never a value.
+pub(crate) fn ssm_bearer(r: &SsmRef) -> Result<String, (u8, String)> {
+    let value = crate::secrets::fetch(r).map_err(|e| (EXIT_USAGE, e))?;
+    std::str::from_utf8(&value.0)
+        .ok()
+        .and_then(token_line)
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            (
+                EXIT_USAGE,
+                format!(
+                    "SSM parameter {} must hold exactly one token line; nothing was sent",
+                    r.name
+                ),
+            )
+        })
+}
+
+/// The bearer of a verb: `--token-ssm`'s ([`ssm_bearer`]), else the token file's ([`load_bearer`]), else none.
+///
+/// # Errors
+/// The exit code and a message, never a token.
+pub(crate) fn bearer(
+    ssm: Option<&SsmRef>,
+    file: Option<&Path>,
+    owned: &OwnerCheck,
+) -> Result<Option<String>, (u8, String)> {
+    match (ssm, file) {
+        (Some(r), _) => ssm_bearer(r).map(Some),
+        (None, Some(p)) => load_bearer(p, owned).map(Some),
+        (None, None) => Ok(None),
     }
-    Ok(token.to_owned())
 }
 
 /// The bearer token in `path` by [`load_token`]'s rules, with the exit a refusal takes (SEAM-20 §3.26).
@@ -5354,6 +5886,10 @@ struct OperationPollError {
 ///
 /// Exits (SEAM-20 §3.26): succeeded 0; failed by its `error.detail_code` (1 without one); cancelled 13; still not
 /// terminal at the limit 17; a refusal by its problem; a transport failure 13; a body without a known state 1.
+///
+/// `accepted` (S2.19 slice 9): the operation is an installation verb's, whose 2xx already arrived on a verified
+/// connection. The identity line is then not printed again, and a poll that gets no answer exits 17 (SEAM-20
+/// INV-ERR-26: accepted, outcome unread), never 13, which would say nothing was done.
 #[allow(clippy::too_many_arguments)]
 fn wait_operation(
     r: &Remote,
@@ -5363,6 +5899,7 @@ fn wait_operation(
     id: &str,
     limit: Duration,
     pace: Pace,
+    accepted: bool,
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> u8 {
@@ -5371,7 +5908,7 @@ fn wait_operation(
     let deadline = start.checked_add(limit).unwrap_or(start);
     let mut pause = pace.first;
     let mut shown: Option<String> = None;
-    let mut identified = false;
+    let mut identified = accepted;
     loop {
         let req = match get_request(&target, host, token, USER_AGENT) {
             Ok(q) => q,
@@ -5384,6 +5921,13 @@ fn wait_operation(
             Ok(a) => a,
             Err(f) => {
                 report_failure(r, &f, err);
+                if accepted {
+                    let _ = writeln!(
+                        err,
+                        "operation {id}: accepted, outcome not read; `operations show {id}` reads it"
+                    );
+                    return EXIT_ACCEPTED;
+                }
                 // a GET is not a mutation: nothing was done
                 return transport_exit(&f, false);
             }
@@ -5799,21 +6343,17 @@ pub(crate) fn run_paced(
             let w = login::NodeWire { r, pin };
             return login::run_login(&w, username, password, stdin.as_fd(), owned, out, err);
         }
-        Command::KeyLogin { subject, key_file } => {
+        Command::KeyLogin { subject, key } => {
             // the audience the node pins into the login, from the MK pin (never from the answer)
             let audience = format!("{}{}", login::NODE_AUDIENCE_PREFIX, pin.node_id.to_text());
             let w = login::NodeWire { r, pin };
-            return login::run_key_login(&w, &audience, subject, key_file, owned, out, err);
+            return login::run_key_login(&w, &audience, subject, key, owned, out, err);
         }
         Command::Logout => return login::run_logout(&login::NodeWire { r, pin }, owned, out, err),
         _ => {}
     }
-    let token = match r
-        .token_file
-        .as_deref()
-        .map(|p| load_bearer(p, owned))
-        .transpose()
-    {
+    // S2.19 slice 2: `--token-ssm`'s token, else the token file's
+    let token = match bearer(r.token_ssm.as_ref(), r.token_file.as_deref(), owned) {
         Ok(t) => t,
         Err((code, e)) => {
             let _ = writeln!(err, "nv-stxctl: {e}");
@@ -5823,7 +6363,18 @@ pub(crate) fn run_paced(
     let host = host_header(r);
     // WP-D1-14: without --wait the verb is the single GET below, unchanged
     if let (Command::OperationShow(id), Some(limit)) = (&r.command, r.wait) {
-        return wait_operation(r, pin, &host, token.as_deref(), id, limit, pace, out, err);
+        return wait_operation(
+            r,
+            pin,
+            &host,
+            token.as_deref(),
+            id,
+            limit,
+            pace,
+            false,
+            out,
+            err,
+        );
     }
     if let (Command::CoreUpgradeShow(id), Some(limit)) = (&r.command, r.wait) {
         return wait_core_upgrade(r, pin, &host, token.as_deref(), id, limit, pace, out, err);
@@ -5861,6 +6412,9 @@ pub(crate) fn run_paced(
     let mut payload = Vec::new();
     // WP-D1-14: the line a failed `trust update` ends with, naming its key and the replay
     let mut replay = None;
+    // S2.19 slice C18: the new 0600 file a secret in the answer goes to, reserved before anything is sent (dropped,
+    // and so removed, on every path that does not fill it)
+    let mut reserved: Option<crate::secrets::SecretOut> = None;
     let (built, mutation) = match &command {
         // S2.19 slice 13 (plan §2 rule 9): declarative in every output mode (a new verb: no earlier bytes to keep)
         Command::TrustApply {
@@ -6252,7 +6806,9 @@ pub(crate) fn run_paced(
         | Command::LimitsSet { key, .. }
         | Command::TimePolicySet { key, .. }
         | Command::BucketIntegritySet { key, .. }
-        | Command::BackupPolicyCreate { key, .. } => {
+        | Command::BackupPolicyCreate { key, .. }
+        | Command::BackupCreate { key, .. }
+        | Command::TenantInstallationCreate { key, .. } => {
             // S2.19 slices 11, 13, 14, 15 and 16: the profile, ingress group, limits, binding create or config, time
             // policy, bucket integrity or backup policy file's exact bytes, read (and held to the row's bound) before
             // anything is sent
@@ -6314,6 +6870,59 @@ pub(crate) fn run_paced(
             payload = body.unwrap_or_default();
             (
                 client.route_head_tagged(method, &path, if_match.as_deref(), Some(&key), len),
+                true,
+            )
+        }
+        // S2.19 slice C18 (plan §2 rule 6): the two verbs whose answer carries a secret; its file is reserved first,
+        // so an existing path is refused with nothing sent and a secret the server returned is never lost to a failed
+        // create. The user create is keyed; the session create is not (its row reads no key)
+        Command::UserCreate {
+            secret_out, key, ..
+        } => {
+            reserved = match reserve_secret_out("--secret-out", secret_out) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: {e}");
+                    return EXIT_USAGE;
+                }
+            };
+            let key = match key.clone().map_or_else(idem::generate, Ok) {
+                Ok(k) => k,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: {e}");
+                    return EXIT_INTERNAL;
+                }
+            };
+            let Some((method, path, _, body, verb)) = installation_request(&command) else {
+                return EXIT_INTERNAL;
+            };
+            replay = Some(format!(
+                "idempotency key: {key} (replay: nv-stxctl ... {verb} --idempotency-key {key}; a replay of a \
+                 committed create answers its IDs, never the secret again)"
+            ));
+            let len = body.as_ref().map(Vec::len);
+            payload = body.unwrap_or_default();
+            (
+                client.route_head_tagged(method, &path, None, Some(&key), len),
+                true,
+            )
+        }
+        Command::RacksSessionCreate { ticket_out, .. } => {
+            reserved = match reserve_secret_out("--ticket-out", ticket_out) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: {e}");
+                    return EXIT_USAGE;
+                }
+            };
+            let Some((method, path, _, body, _)) = installation_request(&command) else {
+                return EXIT_INTERNAL;
+            };
+            let len = body.as_ref().map(Vec::len);
+            payload = body.unwrap_or_default();
+            // it changes no product state, but a lost answer may have issued a ticket (and its audit row): unknown
+            (
+                client.route_head_tagged(method, &path, None, None, len),
                 true,
             )
         }
@@ -6548,6 +7157,12 @@ pub(crate) fn run_paced(
     match exchange(r, pin, &[req.as_bytes(), &payload]) {
         Ok((status, body)) => {
             print_identity(r, pin, err);
+            // S2.19 slice C18: a 2xx answer that carries a secret: the secret to its reserved file, the rest to stdout
+            if (200..300).contains(&status)
+                && let Some(slot) = reserved.take()
+            {
+                return deliver_secret(r, &command, body, slot, out, err);
+            }
             // an accepted `service-upgrades start --wait` follows the upgrade by GET; the start is never sent again
             if let (Command::ServiceUpgradeStart { upgrade_id, .. }, Some(limit)) =
                 (&command, r.wait)
@@ -6562,6 +7177,41 @@ pub(crate) fn run_paced(
                     &body,
                     limit,
                     pace,
+                    out,
+                    err,
+                );
+            }
+            // S2.19 slice 9: an installation verb's 2xx names its operation, followed as `operations show --wait`
+            // does; the verb is never sent again
+            if let Some(limit) = r.wait
+                && accepted_operation_verb(&command)
+                && (200..300).contains(&status)
+            {
+                let Some((op, installation)) = accepted_operation(&body) else {
+                    print_body(r, &body, out);
+                    let _ = writeln!(
+                        err,
+                        "nv-stxctl: HTTP {status} without an operation to wait for"
+                    );
+                    return EXIT_INTERNAL;
+                };
+                let _ = match installation {
+                    Some(i) => writeln!(err, "installation {i}: operation {op}"),
+                    None => writeln!(err, "operation {op}"),
+                };
+                // INV-MGT-21: the verb's own warnings, before the poll, since its body is not printed under --wait
+                for w in warning_lines(&body) {
+                    let _ = writeln!(err, "{w}");
+                }
+                return wait_operation(
+                    r,
+                    pin,
+                    &host,
+                    token.as_deref(),
+                    &op,
+                    limit,
+                    pace,
+                    true,
                     out,
                     err,
                 );
@@ -6618,6 +7268,16 @@ pub(crate) fn run_paced(
                 && let Some(c) = serde_json::from_slice::<AuditListView>(&body)
                     .ok()
                     .and_then(|v| v.next_cursor)
+            {
+                let _ = writeln!(err, "next cursor: {c}");
+            }
+            // S2.19 slice C17: as the audit list, the installation list's next cursor goes to stderr
+            if matches!(command, Command::InstallationList { .. })
+                && (200..300).contains(&status)
+                && let Some(c) =
+                    serde_json::from_slice::<nv_stx_mgmt_api::installation::InstallationList>(&body)
+                        .ok()
+                        .and_then(|v| v.next_cursor)
             {
                 let _ = writeln!(err, "next cursor: {c}");
             }
@@ -6689,6 +7349,166 @@ pub(crate) fn run_paced(
             transport_exit(&f, mutation)
         }
     }
+}
+
+/// The `TenantUserCreated` members `user create` prints (S2.19 slice C18): every one but `secret`.
+pub(crate) const USER_CREATED_PUBLIC: [&str; 4] =
+    ["user_id", "credential_id", "access_key_id", "secret_status"];
+/// The `RacksSessionTicket` members `racks sessions create` prints (S2.19 slice C18): every one but `ticket`.
+pub(crate) const TICKET_PUBLIC: [&str; 7] = [
+    "expires",
+    "not_before",
+    "lifetime_s",
+    "url",
+    "endpoint_digest",
+    "publisher_id",
+    "fast_source",
+];
+/// The length of a fresh `TenantUserCreated.secret` (its schema's `minLength` and `maxLength`).
+const USER_SECRET_LEN: usize = 40;
+
+/// A value that may go into a secret file's line: printable ASCII with no space, so no answer can add a line.
+fn secret_line_safe(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// S2.19 slice C18 (plan §2 rule 6; SEAM-17 INV-MGT-37, SEAM-14 INV-AUZ-42, SEAM-18 S5): a 2xx answer that carries a
+/// secret, `user create`'s S3 secret or `racks sessions create`'s ticket. The secret goes only to `slot`, the new
+/// 0600 file reserved before the request was sent (the user's credential in the s3 `--credentials` form,
+/// `access_key_id=…` then `secret_access_key=…`; the ticket's text). Stdout gets only the answer's listed non-secret
+/// members ([`USER_CREATED_PUBLIC`], [`TICKET_PUBLIC`]) and the file's path (`secret_out` or `ticket_out`): one JSON
+/// object, or under `--output table` one `name<TAB>value` row each. The body is wiped once parsed and the secret held
+/// in a buffer wiped on drop. A user create replay (`"secret": null` with `secret_status` `already_delivered`) writes
+/// nothing, removes the reserved file and says so on stderr (exit 0). An answer of any other shape prints nothing of
+/// itself: exit 1, and the user create's message says the user may exist while its secret was not saved.
+fn deliver_secret(
+    r: &Remote,
+    command: &Command,
+    mut body: Vec<u8>,
+    slot: crate::secrets::SecretOut,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    use serde_json::Value;
+    use zeroize::{Zeroize, Zeroizing};
+    let parsed = serde_json::from_slice::<Value>(&body);
+    body.zeroize();
+    let user = matches!(command, Command::UserCreate { .. });
+    let (secret_member, out_member, verb, public): (&str, &str, &str, &[&str]) = if user {
+        (
+            "secret",
+            "secret_out",
+            "user create",
+            &USER_CREATED_PUBLIC[..],
+        )
+    } else {
+        (
+            "ticket",
+            "ticket_out",
+            "racks sessions create",
+            &TICKET_PUBLIC[..],
+        )
+    };
+    let unrecognised = |err: &mut dyn Write| {
+        let lost = if user {
+            "; the user and its credential may have been created, but the secret was not saved and cannot be \
+             shown again"
+        } else {
+            "; ask for a new ticket"
+        };
+        let _ = writeln!(
+            err,
+            "nv-stxctl: {verb}: the answer is not the expected document (nothing of it is printed){lost}"
+        );
+        EXIT_INTERNAL
+    };
+    let Ok(Value::Object(mut m)) = parsed else {
+        return unrecognised(err);
+    };
+    // the secret leaves the parsed document into a buffer wiped on drop; any other form of it is dropped unprinted
+    let secret = match m.remove(secret_member) {
+        Some(Value::String(s)) => Some(Zeroizing::new(s)),
+        Some(Value::Null) if user => None,
+        _ => return unrecognised(err),
+    };
+    let text = |k: &str| m.get(k).and_then(Value::as_str);
+    let status = text("secret_status");
+    let replayed = secret.is_none() && status == Some("already_delivered");
+    let well_formed = if user {
+        let key_ok = text("access_key_id").is_some_and(|a| {
+            a.len() == 20
+                && a.starts_with("NX")
+                && a.bytes()
+                    .skip(2)
+                    .all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b))
+        });
+        let ids_ok = text("user_id").is_some() && text("credential_id").is_some();
+        let secret_ok = match &secret {
+            Some(s) => {
+                s.len() == USER_SECRET_LEN && secret_line_safe(s.as_str()) && status.is_none()
+            }
+            None => replayed,
+        };
+        key_ok && ids_ok && secret_ok
+    } else {
+        secret
+            .as_ref()
+            .is_some_and(|t| secret_line_safe(t.as_str()))
+    };
+    if !well_formed {
+        return unrecognised(err);
+    }
+    let saved = slot.path().to_owned();
+    match &secret {
+        Some(s) => {
+            let content = if user {
+                Zeroizing::new(format!(
+                    "access_key_id={}\nsecret_access_key={}",
+                    text("access_key_id").unwrap_or_default(),
+                    s.as_str()
+                ))
+            } else {
+                Zeroizing::new(s.as_str().to_owned())
+            };
+            if let Err(e) = slot.write(content.as_bytes()) {
+                let lost = if user {
+                    "the user was created but its secret was not saved; it cannot be shown again"
+                } else {
+                    "the ticket was issued but not saved; ask for a new one"
+                };
+                let _ = writeln!(err, "nv-stxctl: {verb}: {e}: {lost}");
+                return EXIT_INTERNAL;
+            }
+        }
+        None => {
+            // the replay: nothing to save, so the reserved file is removed (SecretOut's drop)
+            drop(slot);
+            let _ = writeln!(
+                err,
+                "nv-stxctl: {verb}: a replay: the secret was delivered once, by the first call, and is never shown \
+                 again; nothing was written to {}",
+                saved.display()
+            );
+        }
+    }
+    let mut shown = serde_json::Map::new();
+    for k in public {
+        if let Some(v) = m.get(*k) {
+            shown.insert((*k).to_owned(), v.clone());
+        }
+    }
+    if secret.is_some() {
+        shown.insert(out_member.to_owned(), saved.display().to_string().into());
+    }
+    if r.output == Output::Table {
+        for (k, v) in &shown {
+            let cell = v.as_str().map_or_else(|| v.to_string(), str::to_owned);
+            let _ = writeln!(out, "{k}\t{cell}");
+        }
+    } else {
+        let _ = writeln!(out, "{}", Value::Object(shown));
+    }
+    0
 }
 
 /// Writes `bytes` to the new file `path`, mode 0600 from its creation (`O_CREAT | O_EXCL`, so an existing path,
@@ -6785,6 +7605,30 @@ pub(crate) type InstallationRequest = (
 pub(crate) fn installation_request(command: &Command) -> Option<InstallationRequest> {
     use nv_stx_mgmt_api::route::Method;
     Some(match command {
+        // S2.19 slice C18: the typed bodies, each held to its row's bound; no If-Match (neither row has a revision
+        // rule). The replay names the secret file's flag, never a path that a failed run removed
+        Command::UserCreate {
+            tenant, namespace, ..
+        } => (
+            Method::Post,
+            users_path(tenant),
+            None,
+            Some(user_create_body(namespace)?),
+            format!(
+                "user create --tenant {tenant} --namespace {namespace} --secret-out <a new file>"
+            ),
+        ),
+        Command::RacksSessionCreate {
+            namespace,
+            publisher,
+            ..
+        } => (
+            Method::Post,
+            racks_sessions_path(namespace),
+            None,
+            Some(racks_session_body(publisher.as_deref())?),
+            format!("racks sessions create --namespace {namespace} --ticket-out <a new file>"),
+        ),
         Command::StagedDelete { artifact, .. } => (
             Method::Delete,
             format!("{}/{artifact}", nv_stx_mgmt_api::package::STAGED_PATH),
@@ -7105,6 +7949,32 @@ pub(crate) fn installation_request(command: &Command) -> Option<InstallationRequ
                 file.display()
             ),
         ),
+        // S2.19 slice C17: the typed bodies, each held to its row's bound; no If-Match (the backup row has no revision
+        // rule, the tenant installation row's `create` rule answers any tag 412)
+        Command::BackupCreate {
+            namespace, policy, ..
+        } => (
+            Method::Post,
+            backups_path(namespace),
+            None,
+            Some(backup_create_body(policy)?),
+            format!("namespace backups create --namespace {namespace} --policy {policy}"),
+        ),
+        Command::TenantInstallationCreate {
+            tenant,
+            artifact,
+            hooks,
+            ..
+        } => (
+            Method::Post,
+            tenant_installations_path(tenant),
+            None,
+            Some(tenant_install_body(artifact, hooks)?),
+            format!(
+                "tenant plugin-installations create --tenant {tenant} {artifact} --hooks {}",
+                hooks.join(",")
+            ),
+        ),
         Command::BackupPolicyVerify {
             namespace,
             policy,
@@ -7143,6 +8013,31 @@ pub(crate) fn install_body(
         "desired_state": nv_stx_mgmt_api::installation::DESIRED_ACTIVE,
     }))
     .ok()
+}
+
+/// The largest `TenantInstallationCreate` the tenant installation create takes (S2.19 slice C17; held equal to its row).
+pub(crate) const TENANT_INSTALL_MAX_BYTES: usize = 4096;
+/// The largest `BackupCreate` the on-demand backup takes (S2.19 slice C17; held equal to its row).
+pub(crate) const BACKUP_CREATE_MAX_BYTES: usize = 512;
+
+/// The `tenant plugin-installations create` body (S2.19 slice C17): SEAM-16's `TenantInstallationCreate`, the release
+/// by digest and the hooks its bindings may subscribe (`automatic_bucket_activation` absent: never true). `None` when it
+/// does not encode or is over [`TENANT_INSTALL_MAX_BYTES`] (26 hooks of the schema's form always fit).
+pub(crate) fn tenant_install_body(artifact: &str, hooks: &[String]) -> Option<Vec<u8>> {
+    serde_json::to_vec(&serde_json::json!({
+        "release_digest": artifact,
+        "allowed_hooks": hooks,
+    }))
+    .ok()
+    .filter(|b| b.len() <= TENANT_INSTALL_MAX_BYTES)
+}
+
+/// The `namespace backups create` body (S2.19 slice C17): `BackupCreate`, `{"policy_id": "<bp_…>"}`. `None` when it
+/// does not encode or is over [`BACKUP_CREATE_MAX_BYTES`] (a canonical `bp_…` text always fits).
+pub(crate) fn backup_create_body(policy: &str) -> Option<Vec<u8>> {
+    serde_json::to_vec(&serde_json::json!({ "policy_id": policy }))
+        .ok()
+        .filter(|b| b.len() <= BACKUP_CREATE_MAX_BYTES)
 }
 
 /// The `service-upgrades plan` body (S2.2 task 7b): a `ServiceUpgradePlanRequest` for a staged native dependency or

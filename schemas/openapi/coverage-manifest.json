@@ -203,6 +203,9 @@
         "Tenant user S3 keys (S3.6 slice 3): POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials adds one S3 key to an existing user in a namespace it is an Active member of, for a system-home super administrator only (the tenant administrator's, namespace.admin's and the user's own grants are deferred); the secret once, a replay with secret null;",
         "deny tests: infrastructure administrator, tenant-home principals with the tenant's root, namespace.admin, the system root, an unauthorized caller on an absent user (the deny, not 404), a user of another tenant, an inactive member, a user absent from the namespace, another tenant's namespace, an access key or credential ID collision, no sealing key, an extra body field, the user create's Idempotency-Key;",
         "allow: the super administrator's add, and the replay.",
+        "Tenant user S3 key revoke (S3.6 slice 4): POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials/{credential_id}/revoke revokes one S3 key of an existing user in the namespace the body names, for a system-home super administrator only (the same grants deferred); new SigV4 requests with the key are refused within 5 s;",
+        "deny tests: infrastructure administrator, tenant-home principals with the tenant's root, namespace.admin, the system root, an unauthorized caller whether or not the credential exists (the deny, not 404), the wrong namespace, another user's credential, an index naming another credential, an inactive member, a member homed outside the tenant, the add's Idempotency-Key reused;",
+        "allow: the super administrator's revoke (active, expired or disabled to revoked), a re-revoke under a new key audited with already_revoked and no credential write, the replay with the original audit reference.",
         "Planned: refresh, GET /v1/auth/sessions/current, /v1/me/sessions, enrollment claims, console registration, authentication providers, cluster-authority login (CP-023 product realm, SEAM-17 OD-MGT-19)."
       ],
       "operations": [
@@ -215,7 +218,8 @@
         "system.accounts.disable",
         "system.accounts.list",
         "tenants.users.create",
-        "tenants.users.s3_credentials.create"
+        "tenants.users.s3_credentials.create",
+        "tenants.users.s3_credentials.revoke"
       ],
       "owner": {
         "provider": null,
@@ -649,12 +653,15 @@
         "S4.2-C adds POST /v1/system/role-bindings (system.role_bindings.create), ProductDispatch(ProductAdmin) at cluster authority: a System-scope system.super-admin RoleBinding 0x06 for a system-home principal, granted by a super administrator or, once, by the system root (a single-use first-grant marker in the same CP-019 transaction), with its AdminIdempotency record and T2 administrative audit event (mgt.system.role_binding_created 0x00070019, audit_code 119).",
         "S3.6 slice 1a adds POST /v1/tenants (tenants.create), ProductDispatch(ProductAdmin) at cluster authority: a super administrator only (mgmt:tenants.create) creates a tenant named by its SEAM-02 TenantName; the storage kernel draws the TenantId and its root PrincipalId inside its sealed tenant-create grant, and CP-019 writes the TenantRecord 0x01, TenantNameIndex 0x02 and root Principal 0x04 with the AdminIdempotency record and the T2 administrative audit event (mgt.tenant.created 0x00070020, audit_code 141) in one transaction; a taken name is 409 MD_TENANT_NAME_TAKEN.",
         "S4.3 slices (a)+(b) add POST /v1/namespaces/{namespace_id}/keys/{key_id}/rewrap (namespaces.keys.rewrap, audit_code 139), ProductDispatch(ProductAdmin) at cluster authority: one synchronous, bounded rewrap step of the namespace's key to to_version ({\"to_version\": u64 >= 1}, at most 256 bytes, 413 ERR_LIMIT_EXCEEDED above it before dispatch).",
-        "CP-023 checks the caller is a principal of the tenant, the key_id and the body, then forwards metadata.namespace_key.rewrap with a 24-byte body (the key's 16 bytes, to_version big-endian) and passes through CP-019's answer (rewrapped, refused by error code, outstanding, complete) only with this namespace's T1 audit reference; the namespace.key-admin decision is CP-019's."
+        "CP-023 checks the caller is a principal of the tenant, the key_id and the body, then forwards metadata.namespace_key.rewrap with a 24-byte body (the key's 16 bytes, to_version big-endian) and passes through CP-019's answer (rewrapped, refused by error code, outstanding, complete) only with this namespace's T1 audit reference; the namespace.key-admin decision is CP-019's.",
+        "S4.14 PR B adds POST /v1/namespaces/{namespace_id}/keys/{key_id}/rotate and /revoke (namespaces.keys.rotate and .revoke, held by namespace.key-admin) on the same path with RotateKeyBody and RevokeKeyBody: Idempotency-Key is required and the KMS request_id is derived from it, so a retry answers the change nv-stx-kms committed (SEAM-22 RequestDedup); the agent maps the KmsAdminResult to KeyChanged."
       ],
       "operations": [
         "namespaces.keys.get",
         "namespaces.keys.list",
+        "namespaces.keys.revoke",
         "namespaces.keys.rewrap",
+        "namespaces.keys.rotate",
         "namespaces.role_bindings.create",
         "namespaces.role_bindings.revoke",
         "namespaces.security_profile.update",
@@ -972,13 +979,30 @@
     {
       "feature_id": "API-B22",
       "interface_class": "public-management",
-      "operations": [],
+      "notes": [
+        "POST /v1/namespaces/{namespace_id}/restores, GET /v1/namespaces/{namespace_id}/restores/{restore_id} and POST /v1/namespaces/{namespace_id}/restores/{restore_id}/abort (namespaces.restores.create, .get, .abort, S4.18 T4-1): ProductDispatch(Backup) at cluster authority only;",
+        "CP-005 forwards metadata.restore.create (storage reads the seal, the manifest and the repository descriptor of the policy's own repository, the kernel plans V1/V2/V4 and CP-019 writes the restore planned or failed in one transaction), metadata.restore.get and metadata.restore.abort.",
+        "The feature stays planned until validation, staging and promotion land.",
+        "Planned: validate, stage, verify, promote, fence evidence, imports, disaster promotion and replacement."
+      ],
+      "operations": [
+        "namespaces.restores.abort",
+        "namespaces.restores.create",
+        "namespaces.restores.get"
+      ],
       "requirement_refs": [
         "COV API-B22"
       ],
       "stage": "M1",
       "state": "planned",
-      "tests": [],
+      "tests": [
+        "allow_the_create_forwards_the_plan_request_and_passes_the_202_through",
+        "s418_t41_a_restore_inner_operation_is_relayed_only_inside_its_own_route",
+        "s418_t41_allow_the_owners_create_plans_reading_exactly_the_three_objects",
+        "s418_t41_deny_non_owner_foreign_tenant_other_policy_concealed_reads_nothing",
+        "s418_t41_m3_create_get_abort_through_cp005_and_storage",
+        "the_restores_rows_are_cluster_backup_dispatches"
+      ],
       "title": "restore, disaster promotion and replacement"
     },
     {
@@ -1053,7 +1077,7 @@
         "a journal that cannot persist the record (the audit reserve full, read-only) is 503 MGT_LOCAL_PERSIST_FAILED, and a failed write 500 ERR_OUTCOME_UNKNOWN with the request to reconcile by, each asking nothing (deny: no token, a node nvx1a_, another node's recovery token, the recovery token on agent.mgmt 401, each writing no frame and asking no reconcile;",
         "a full audit reserve 503 with no frame and no reconcile);",
         "GET /v1/recovery lists it possible.",
-        "`nv-stxctl recovery resume [--output table|json]` sends the recovery token file's token as the bearer of the bodiless POST and prints the answer (a refusal prints the problem to stderr with its SEAM-20 exit code).",
+        "`nv-stxctl recovery resume [--output table|json]` sends the recovery token file's token as the bearer of the bodiless POST and prints the answer (a refusal prints the problem on stdout with its SEAM-20 exit code).",
         "POST /v1/recovery/providers (WP-D1-18 slice 4, SEAM-17 §3.19 Reinstall provider;",
         "the same session and policy standing check) is the node's installation create, the very path of POST /v1/system/plugin-installations, for the recovery principal: Idempotency-Key required, the v1 InstallationCreate body (release.artifact_digest, the staged release;",
         "target_instance;",
@@ -1111,7 +1135,7 @@
         "`nv-stxctl recovery login --key-file F` (deny: a key file that is a link, not 0600, not the caller's, or a public key, and key or token material in an argument, each exit 2 before connecting;",
         "allow: a 0600 PKCS#8 Ed25519 key signs the challenge for the audience the agent names) writes the nvx1v_ token to --token-file or $XDG_STATE_HOME/nv-stxctl/recovery.session.token (0600, temporary file renamed, directory 0700) and never prints it;",
         "`nv-stxctl recovery status` sends it as the bearer of GET /v1/recovery and prints the view (deny: a token file others can read);",
-        "`nv-stxctl recovery evidence [--output table|json]` sends it as the bearer of GET /v1/recovery/evidence and prints one table line per section or the JSON (deny: a refusal prints the problem to stderr with its SEAM-20 exit code;",
+        "`nv-stxctl recovery evidence [--output table|json]` sends it as the bearer of GET /v1/recovery/evidence and prints one table line per section or the JSON (deny: a refusal prints the problem on stdout with its SEAM-20 exit code;",
         "a token file others can read).",
         "readiness lists agent.recovery.local only once the socket is bound.",
         "GET /v1/system/footprint serves the footprint-report.v1 record from the agent's start to the request (EX-D0-11;",
@@ -1956,6 +1980,11 @@
         "the bucket and binding are checked in the key and in the record, and a non-owner, a system principal, another tenant's, namespace's or bucket's binding, an unknown or malformed ID are the one concealed 404 body.",
         "Deny: no session 401, those concealed cases;",
         "allow: the owner reads Pending after a create whose release is not staged, Active at the enable's generation once staged, Disabled after a disable.",
+        "POST /v1/tenants/{tenant_id}/plugin-installations/{installation_id}/enable (tenants.plugin_installations.enable, audit 137) and /disable (tenants.plugin_installations.disable, audit 138;",
+        "no body) change the tenant root's installation (any other caller, an unknown or malformed installation ID: the concealed 404, nothing written): the installation is dispatched as field 6 path_params (installation_id, its canonical in_ text) beside the [tenant] chain;",
+        "an enable of an installation with a revocation floor is 422 MGT_FIELD_INVALID, nothing written, and is Active when the release is staged on the node, else Pending;",
+        "a disable needs no release or staging and leaves it Disabled, its bindings unwritten;",
+        "each change writes a new generation with its T2 ext.tenant_installation.enabled or .disabled event and the AdminIdempotency record in one transaction, and a request that changes nothing writes only its T2 event and record.",
         "Unit tests over the in-memory store;",
         "not run on a card.",
         "GET /v1/system/plugin-installations (system.plugin_installations.list;",
@@ -2001,6 +2030,8 @@
         "system.trust.get",
         "system.trust.update",
         "tenants.plugin_installations.create",
+        "tenants.plugin_installations.disable",
+        "tenants.plugin_installations.enable",
         "tenants.plugin_installations.get",
         "tenants.plugin_installations.list"
       ],
@@ -2118,6 +2149,19 @@
         "s27g_the_config_routes_are_admitted",
         "s27g_the_owner_reads_the_live_rows_config_and_nothing_is_written",
         "s27g_the_owners_config_routes_are_forwarded_and_answered",
+        "s27ti_a_disable_needs_no_staged_release_and_a_no_op_writes_no_row",
+        "s27ti_a_malformed_installation_change_is_refused_before_any_grant",
+        "s27ti_a_replay_answers_the_first_change_with_one_audit_event",
+        "s27ti_an_enable_of_a_revoked_installation_is_refused_and_writes_nothing",
+        "s27ti_an_installation_admin_scope_replaces_an_installation_only_by_compare_and_set",
+        "s27ti_an_installation_change_is_admitted",
+        "s27ti_another_tenant_a_bad_id_or_a_foreign_answer_is_refused",
+        "s27ti_another_tenant_or_a_non_root_is_concealed_and_writes_nothing",
+        "s27ti_both_installation_change_events_pass_the_audit_codec",
+        "s27ti_installation_change_routes_conceal_other_tenants_bad_ids_and_system_principals",
+        "s27ti_installation_change_routes_target_the_callers_own_installation",
+        "s27ti_the_root_disables_then_enables_its_installation",
+        "s27ti_the_tenants_change_is_forwarded_and_answered",
         "s421_the_request_carries_the_session_and_the_path_only",
         "selection_reads_the_run_sets_current_installation",
         "step_6_admits_the_binary_abi_and_refuses_another",

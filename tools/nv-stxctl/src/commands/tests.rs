@@ -48,6 +48,12 @@ const TRANSPORT_OPTIONS: [&str; 7] = [
 ];
 
 /// No environment: no profile file.
+/// S2.19 slice 2: the S3 verbs' SSM helper (the default profile's in `main`), so `--credentials-ssm` and
+/// `--lock-token-ssm` examples parse.
+fn s3_helper() -> Option<&'static std::path::Path> {
+    Some(std::path::Path::new("/opt/ops/ssm-secrets.py"))
+}
+
 fn no_env(_: &str) -> Option<OsString> {
     None
 }
@@ -97,19 +103,34 @@ fn local_family(argv: &[&str]) -> Option<(&'static str, Result<(), String>)> {
         return Some(("package", crate::package::parse_argv(argv).map(drop)));
     }
     if crate::s3::is_grant(argv) {
-        return Some(("grant", crate::s3::parse_argv(argv).map(drop)));
+        return Some((
+            "grant",
+            crate::s3::parse_argv_with(argv, s3_helper()).map(drop),
+        ));
     }
     if crate::s3::identity::is_identity_mappings(argv) {
-        return Some(("identity", crate::s3::identity::parse_argv(argv).map(drop)));
+        return Some((
+            "identity",
+            crate::s3::identity::parse_argv_with(argv, s3_helper()).map(drop),
+        ));
     }
     if crate::s3::folder::is_folder_security(argv) {
-        return Some(("folder", crate::s3::folder::parse_argv(argv).map(drop)));
+        return Some((
+            "folder",
+            crate::s3::folder::parse_argv_with(argv, s3_helper()).map(drop),
+        ));
     }
     if crate::s3::bucket::is_s3_bucket(argv) {
-        return Some(("bucket", crate::s3::bucket::parse_argv(argv).map(drop)));
+        return Some((
+            "bucket",
+            crate::s3::bucket::parse_argv_with(argv, s3_helper()).map(drop),
+        ));
     }
     if crate::s3::admin_b::is_admin_b(argv) {
-        return Some(("admin_b", crate::s3::admin_b::parse_argv(argv).map(drop)));
+        return Some((
+            "admin_b",
+            crate::s3::admin_b::parse_argv_with(argv, s3_helper()).map(drop),
+        ));
     }
     None
 }
@@ -160,8 +181,8 @@ fn parse(c: &Command, argv: &[&str], profiles: &ProfileDir) -> Result<(), String
                 return Err(format!("main hands it to the {family} family first"));
             }
             let console = c.transport == Transport::Console;
-            // S2.19 slice 2: `--password-ssm` needs a profile's ssm_helper, so it parses under one
-            if argv.contains(&"--password-ssm") {
+            // S2.19 slice 2: `--password-ssm` and `--key-ssm` need a profile's ssm_helper, so they parse under one
+            if argv.iter().any(|a| crate::secrets::is_ssm_flag(a)) {
                 let name = match (console, c.authority) {
                     (true, _) => "con",
                     (false, Authority::Cluster) => "clu",
@@ -502,8 +523,13 @@ fn no_argument_takes_a_secret_value() {
         "--password-ssm",
         "--password-fd",
         "--key-file",
+        "--key-ssm",
         "--token-file",
+        "--token-ssm",
         "--credentials",
+        "--credentials-ssm",
+        "--lock-token-file",
+        "--lock-token-ssm",
         "--share-fd",
     ];
     let forbidden = [
@@ -791,14 +817,29 @@ fn a_bad_command_fails_the_contract() {
             "command health.bite: a s3 operation over transport agent.mgmt",
         ]
     );
+    // S2.19 slice 9: `operations.get` is also the poll of the three installation verbs' `--wait`, so every command
+    // reaching it goes, and each of their operations is left uncovered
+    let gone = [
+        "operations.show",
+        "plugins.install",
+        "plugins.installations.set-state",
+        "plugins.installations.revoke",
+    ];
     let without: Vec<Command> = COMMANDS
         .iter()
-        .filter(|c| c.id != "operations.show")
+        .filter(|c| !gone.contains(&c.id))
         .copied()
         .collect();
+    let mut found = contract::check(&served, &without, ALLOWLIST);
+    found.sort();
     assert_eq!(
-        contract::check(&served, &without, ALLOWLIST),
-        ["uncovered: Registry operations.get has no command and no allowlist entry"]
+        found,
+        [
+            "uncovered: Registry operations.get has no command and no allowlist entry",
+            "uncovered: Registry system.plugin_installations.create has no command and no allowlist entry",
+            "uncovered: Registry system.plugin_installations.revoke has no command and no allowlist entry",
+            "uncovered: Registry system.plugin_installations.update has no command and no allowlist entry",
+        ]
     );
 }
 

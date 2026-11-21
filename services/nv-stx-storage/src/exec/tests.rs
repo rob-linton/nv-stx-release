@@ -1147,6 +1147,8 @@ fn deny_1_scope_outside_the_peer() {
 
 /// Check a (INV-RPC-24): a foreign `route.chosen` with a token held by this worker is caught by row a alone; the same
 /// id at generation + 1 too.
+/// CT-RPC-40 (unit part, read half): a GET routed at another instance generation is refused as stale; the write half is
+/// `ct_rpc_40_deny_a_put_routed_at_another_instance_generation`.
 #[test]
 fn deny_a_route_must_name_this_worker() {
     let (mut fx, mut env) = ready();
@@ -1175,6 +1177,34 @@ fn deny_a_route_must_name_this_worker() {
         RpcStatus::StaleGeneration,
         dm::DM_STALE_GENERATION,
     );
+}
+
+/// CT-RPC-40 (unit part, write half): a PUT routed at another instance generation of this worker is refused as stale
+/// at check a, with nothing admitted; the same PUT at the worker's own generation is admitted.
+#[test]
+fn ct_rpc_40_deny_a_put_routed_at_another_instance_generation() {
+    let mut fx = Fx::std();
+    let g = reserve_write(&mut fx, A, 1);
+    let mut env = put(A, "token-put-stage-a", GEN, Some(3), g);
+    dmut(&mut env)
+        .route
+        .as_mut()
+        .unwrap()
+        .chosen
+        .as_mut()
+        .unwrap()
+        .generation += 1;
+    deny(
+        fx.admit(&env, fx.at(1)),
+        AdmitCheck::Route,
+        RpcStatus::StaleGeneration,
+        dm::DM_STALE_GENERATION,
+    );
+    assert_eq!(fx.s.dedupe_len(), 0);
+    // ALLOW: the same PUT at this worker's generation
+    let mut fx = Fx::std();
+    let g = reserve_write(&mut fx, A, 1);
+    admitted(fx.admit(&put(A, "token-put-stage-a", GEN, Some(3), g), fx.at(1)));
 }
 
 /// Check c: a stale pinned/envelope epoch is `STALE_GENERATION` at row c; a namespace live authority does not answer
@@ -6179,9 +6209,10 @@ pub(crate) mod put_admit_gate {
     }
 
     /// Builds the checked-in `plugins/pdk-probe` from the nested `plugins/` workspace with its committed lock
-    /// (`--offline --locked`) and returns its executable and the SHA-256 of its bytes (the release pin).
+    /// (`--offline --locked`) and returns its executable and the SHA-256 of its bytes (the release pin). (S2.9b) The
+    /// metadata tests run its configuration callbacks through the binding resolver too.
     #[cfg(feature = "dev-worker")]
-    fn built_pdk_probe() -> (std::path::PathBuf, [u8; 32]) {
+    pub(crate) fn built_pdk_probe() -> (std::path::PathBuf, [u8; 32]) {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let probe = root.join("plugins/pdk-probe");
         assert!(

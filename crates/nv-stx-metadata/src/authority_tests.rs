@@ -3448,6 +3448,74 @@ fn s27_a_tenantless_installation_admin_scope_gets_no_gate() {
     assert!(crate::scope_gate::ScopeGate::new(&own).is_ok());
 }
 
+/// S2.7 task 3 lend (the tenant installation enable and disable): under `InstallationAdmin` an installation `0x07` row
+/// is written only if absent or by a compare-and-set at the revision read. ALLOW: insert-if-absent and a CAS replace.
+/// DENY: a plain put of the installation (`MD_SCOPE_VIOLATION`), and the AdminIdempotency `0x0B` record stays
+/// insert-only (a CAS overwrite and a plain put are refused).
+#[test]
+fn s27ti_an_installation_admin_scope_replaces_an_installation_only_by_compare_and_set() {
+    use crate::records::idempotency::{IdempotencyRecord, idem_key_of};
+    use crate::records::tenant_installation::TenantInstallation;
+    let commit = CommitId::from_bytes([0xC7; 16]).unwrap();
+    let d = Deadline::after(Instant::now(), Duration::from_secs(5));
+    let tenant = TenantId::from_bytes([0x61; 16]).unwrap();
+    let actor = PrincipalId::from_bytes([0x71; 16]).unwrap();
+    let scope = MetadataScope::for_test_installation_admin(tenant, commit, d, actor);
+    let install = TenantInstallation {
+        install_id: vec![0x42; 16],
+        generation: 2,
+        release_digest: vec![0xD1; 32],
+        schema_digest: vec![0; 32],
+        allowed_hooks: vec![1],
+        desired_state: 2,
+        effective_state: 6,
+        revocation_floor: 0,
+    };
+    let ik = TenantInstallationKey {
+        install: nv_stx_types::id::InstallationId::from_bytes([0x42; 16]).unwrap(),
+    }
+    .encode(&scope)
+    .unwrap();
+    let rec = AdminIdempotencyRecord(IdempotencyRecord {
+        actor_id: actor.as_bytes().to_vec(),
+        key_fingerprint: vec![7; 8],
+        binding_digest: vec![0xD7; 32],
+        operation: "tenants.plugin_installations.disable".into(),
+        status: 200,
+        etag_revision: Some(2),
+        commit_id: commit.as_bytes().to_vec(),
+        audit_event_id: vec![0xAE; 16],
+        audit_partition: 0,
+        audit_commit_order: 2,
+        committed_unix_ms: 1_800_000_000_000,
+        resource_id: vec![0x42; 16],
+        answer: Vec::new(),
+    });
+    let rk = AdminIdempotencyKey {
+        actor_id: *actor.as_bytes(),
+        idem_key: idem_key_of(&[7; 8]),
+    }
+    .encode(&scope)
+    .unwrap();
+    let mut gate = crate::scope_gate::ScopeGate::new(&scope).unwrap();
+    // ALLOW
+    assert!(gate.put(&ik, &install, Some(None)).is_ok());
+    assert!(gate.put(&ik, &install, Some(Some(1))).is_ok());
+    assert!(gate.put(&rk, &rec, Some(None)).is_ok());
+    // DENY
+    assert_eq!(
+        code(&gate.put(&ik, &install, None).unwrap_err()),
+        md::MD_SCOPE_VIOLATION
+    );
+    for expected in [None, Some(Some(1))] {
+        assert_eq!(
+            code(&gate.put(&rk, &rec, expected).unwrap_err()),
+            md::MD_SCOPE_VIOLATION,
+            "{expected:?}"
+        );
+    }
+}
+
 /// S3.6 task 1 (SEAM-03 condition C2), DENY: a tenantless InstallationAdmin scope gets no installation range from the
 /// codec (nor a gate, above), and a scanned key under another tenant's installation header does not parse under the
 /// scope; ALLOW: the scope's own tenant's range and its own installation key.

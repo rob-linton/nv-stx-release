@@ -11,6 +11,10 @@
 #[path = "../../../../crates/nv-stx-identity/tests/support/cluster_pki.rs"]
 mod pki;
 
+// S4.32 slice S4: the Storage-role HELLO admission and the C4 initiator over the real storage.rpc acceptor
+#[cfg(test)]
+mod storage_peer_tests;
+
 use std::fs;
 use std::path::PathBuf;
 
@@ -1324,12 +1328,27 @@ enum Saw {
 /// bundle's member bound to that leaf with role Storage; its proof with the acceptor's side over storage's
 /// `SO_PEERCRED`); HELLO_FINISH with the lb's proof; then a PING and each of `requests` on its own stream, one at a
 /// time, each answer awaited (P3b-2 S5: each within 5 s, a prompt answer, never a hang).
+#[cfg_attr(
+    feature = "bed-file-identity",
+    allow(dead_code, reason = "its callers are the product-identity tests")
+)]
 fn lb_handshake(
     w: &World,
     lb: &ProductLb,
     sock: &SeqpacketSocket,
     path: &std::path::Path,
     requests: &[proto::Envelope],
+) -> Saw {
+    lb_handshake_then(w, lb, sock, path, |sock| ready_requests(sock, requests))
+}
+
+/// [`lb_handshake`] up to Ready (the PING answered), then `ready` drives the session.
+fn lb_handshake_then(
+    w: &World,
+    lb: &ProductLb,
+    sock: &SeqpacketSocket,
+    path: &std::path::Path,
+    ready: impl FnOnce(&SeqpacketSocket) -> Saw,
 ) -> Saw {
     use std::os::unix::ffi::OsStrExt;
     let share = CapKeyShare::generate().unwrap();
@@ -1508,6 +1527,11 @@ fn lb_handshake(
             t => panic!("expected PONG, got {t:?}"),
         }
     }
+    ready(sock)
+}
+
+/// Each of `requests` on its own stream, one at a time, each answer awaited within 5 s.
+fn ready_requests(sock: &SeqpacketSocket, requests: &[proto::Envelope]) -> Saw {
     let mut statuses = Vec::new();
     for (stream, env) in (1u64..).step_by(2).zip(requests) {
         send(
@@ -1562,6 +1586,19 @@ fn one_session_with(
     ctx: impl FnOnce(&World, &std::path::Path) -> ProcessCtx,
     requests: &[proto::Envelope],
 ) -> Saw {
+    one_session_then(tag, foreign_ca, lb_role, ctx, |sock| {
+        ready_requests(sock, requests)
+    })
+}
+
+/// [`one_session_with`] with `ready` driving the session once Ready.
+fn one_session_then(
+    tag: &str,
+    foreign_ca: bool,
+    lb_role: u16,
+    ctx: impl FnOnce(&World, &std::path::Path) -> ProcessCtx,
+    ready: impl FnOnce(&SeqpacketSocket) -> Saw,
+) -> Saw {
     let w = World::new(tag);
     let path = w.dir.join("rpc.sock");
     let listener = SeqpacketListener::bind(&path, 0o660).unwrap();
@@ -1581,7 +1618,7 @@ fn one_session_with(
         .unwrap();
     let ca = if foreign_ca { &foreign } else { &w.svc_ca };
     let lb = w.product_lb(tag, ca, lb_role);
-    let saw = lb_handshake(&w, &lb, &lb_sock, &path, requests);
+    let saw = lb_handshake_then(&w, &lb, &lb_sock, &path, ready);
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     drop(lb_sock);
     t.join().unwrap();
@@ -1814,6 +1851,211 @@ fn product_acceptor_routes_exec_to_its_exec_host() {
         *seen.opened.lock().unwrap(),
         vec![([0x49; 16], 3)],
         "the session opened as the holders[] row's instance"
+    );
+}
+
+/// A fake exec server whose every Dispatch runs a [`SLOW_DISPATCH`] resolve before it answers OK, as a 6158-part GET's
+/// resolve held storage's session thread for 19-21 s (card row 45b). The resolve runs as the GET's does, through
+/// `exec::serve::resolve_off_session`.
+#[cfg(feature = "data-path")]
+struct SlowExec;
+
+#[cfg(feature = "data-path")]
+struct SlowConn;
+
+/// How long [`SlowExec`]'s Dispatch runs.
+#[cfg(feature = "data-path")]
+const SLOW_DISPATCH: Duration = Duration::from_secs(3);
+
+#[cfg(feature = "data-path")]
+impl super::ExecServe for SlowExec {
+    fn open(
+        self: Arc<Self>,
+        _lb: super::LbExecPeer,
+        _cap_key: nv_stx_auth::capability::SessionCapKey,
+        _permit_key: nv_stx_rpc::permit::PermitKey,
+        _instance: ([u8; 16], u64),
+        _own: Option<(nv_stx_kernel::authority::LocalService, [u8; 16])>,
+    ) -> Option<Box<dyn super::ExecConn>> {
+        Some(Box::new(SlowConn))
+    }
+}
+
+#[cfg(feature = "data-path")]
+impl super::ExecConn for SlowConn {
+    fn reserve(
+        &mut self,
+        _env: &proto::Envelope,
+        _r: &nv_stx_rpc::proto::exec::ReserveCredits,
+    ) -> proto::ResponseEnvelope {
+        panic!("no ReserveCredits is sent");
+    }
+
+    fn dispatch(
+        &mut self,
+        _env: &proto::Envelope,
+        _d: &nv_stx_rpc::proto::exec::Dispatch,
+        _kind: nv_stx_rpc::exec::TargetKind,
+        io: &mut dyn crate::exec::route_put::StreamIo,
+    ) -> proto::ResponseEnvelope {
+        crate::exec::serve::resolve_off_session(io, || std::thread::sleep(SLOW_DISPATCH))
+            .expect("the resolve ran");
+        proto::ResponseEnvelope {
+            status: nv_stx_rpc::status::RpcStatus::Ok.to_wire(),
+            error: None,
+            required: None,
+            body: None,
+        }
+    }
+}
+
+/// S4.3 max-object GET (MAJOR, XO 20 Nov; card row 45b: the lb closed whole storage sessions while a 6158-part GET's
+/// resolve ran, its PINGs unanswered for ~17.5 s). RED until fixed: a session's liveness does not depend on how long
+/// one request runs. The lb sends a Dispatch that runs [`SLOW_DISPATCH`], then a PING: the PONG comes back within 1 s,
+/// before the Dispatch's RESPONSE. PRESERVE: the Dispatch is still answered OK on its stream.
+#[cfg(feature = "data-path")]
+#[test]
+fn red_a_ping_is_answered_while_a_long_exec_dispatch_runs() {
+    let instance = nv_stx_types::topology::InstanceRef {
+        id: nv_stx_types::id::InstanceId::from_bytes([0x4A; 16]).unwrap(),
+        generation: nv_stx_types::generation::InstanceGeneration::new(3).unwrap(),
+    };
+    let ctx = |w: &World, path: &std::path::Path| {
+        let ident = Identity::load_product(&w.storage(&w.content()), at_now, "test").unwrap();
+        crate::serve::product_process_ctx(
+            ident,
+            path,
+            topology(),
+            None,
+            u32::MAX - 1,
+            Some((Arc::new(SlowExec) as Arc<dyn super::ExecServe>, instance)),
+        )
+        .unwrap()
+    };
+    // (frame, ms since the Dispatch was sent), in arrival order
+    let mut order: Vec<(&'static str, u128)> = Vec::new();
+    let saw = one_session_then("s43-ping-exec", false, super::LB_ROLE, ctx, |sock| {
+        let env = crate::exec::tests::get(0x02, "token-get-a", 7);
+        send(
+            sock,
+            FrameType::Request,
+            END_STREAM,
+            1,
+            &env.encode_to_vec(),
+        );
+        let sent = std::time::Instant::now();
+        // the lb's next liveness PING, while the Dispatch runs
+        std::thread::sleep(Duration::from_millis(200));
+        send(
+            sock,
+            FrameType::Ping,
+            0,
+            0,
+            &proto::Ping { nonce: 45 }.encode_to_vec(),
+        );
+        let mut statuses = Vec::new();
+        while statuses.is_empty() || !order.iter().any(|(f, _)| *f == "pong") {
+            let (h, body) = recv(sock).expect("a PONG and the RESPONSE");
+            let at = sent.elapsed().as_millis();
+            match h.frame_type() {
+                // storage's own liveness PING is answered and skipped
+                FrameType::Ping => send(sock, FrameType::Pong, 0, 0, &body),
+                FrameType::Pong => order.push(("pong", at)),
+                FrameType::Response => {
+                    assert_eq!(h.stream_id(), 1);
+                    order.push(("response", at));
+                    statuses.push(
+                        proto::ResponseEnvelope::decode(body.as_slice())
+                            .unwrap()
+                            .status,
+                    );
+                }
+                t => panic!("unexpected {t:?}"),
+            }
+        }
+        Saw::Ready { statuses }
+    });
+    assert_eq!(
+        saw,
+        Saw::Ready {
+            statuses: vec![nv_stx_rpc::status::RpcStatus::Ok.to_wire()]
+        },
+        "the Dispatch is answered OK"
+    );
+    let pong = order.iter().find(|(f, _)| *f == "pong").map(|&(_, at)| at);
+    assert!(
+        order.first().map(|&(f, _)| f) == Some("pong") && pong.is_some_and(|ms| ms < 1_200),
+        "the PING waited for the {} ms Dispatch: {order:?} (frame, ms after the Dispatch was sent)",
+        SLOW_DISPATCH.as_millis()
+    );
+}
+
+/// S4.32 slice S2 (SEAM-08 §3.1 C4), DENY through the acceptor's serve dispatch: on a real product session (HELLO
+/// verified, the peer's admission decision role `Lb`, an exec server present so every envelope is decoded and routed),
+/// a C4 PEER `StageProtected` request, with feature bit 6 (`peer.protect-v1`) required, is answered
+/// `METHOD_UNSUPPORTED` (8) and never reaches the exec server. PRESERVE on the same session: an EXEC Dispatch between
+/// the two PEER requests is still routed to the exec server and served OK.
+#[cfg(feature = "data-path")]
+#[test]
+fn s432_s2_an_lb_session_sending_peer_is_refused_by_the_serve_dispatch() {
+    let seen = Arc::new(ExecSeen::default());
+    let instance = nv_stx_types::topology::InstanceRef {
+        id: nv_stx_types::id::InstanceId::from_bytes([0x49; 16]).unwrap(),
+        generation: nv_stx_types::generation::InstanceGeneration::new(3).unwrap(),
+    };
+    let fake = Arc::new(FakeExec(Arc::clone(&seen)));
+    let ctx = |w: &World, path: &std::path::Path| {
+        let ident = Identity::load_product(&w.storage(&w.content()), at_now, "test").unwrap();
+        crate::serve::product_process_ctx(
+            ident,
+            path,
+            topology(),
+            None,
+            u32::MAX - 1,
+            Some((fake as Arc<dyn super::ExecServe>, instance)),
+        )
+        .unwrap()
+    };
+    let peer = proto::Envelope {
+        service: nv_stx_rpc::exec::service::PEER,
+        method: nv_stx_rpc::peer::method::STAGE_PROTECTED,
+        budget_ms: 2_000,
+        required: Some(
+            nv_stx_rpc::features::FeatureSet::EMPTY
+                .with(nv_stx_rpc::features::Feature::PEER_PROTECT_V1)
+                .into(),
+        ),
+        body: Some(proto::envelope::Body::StageProtected(
+            nv_stx_rpc::proto::peer::StageProtected {
+                stage_id: vec![0x51; 16],
+                capability: vec![0xCA; 64],
+                ..Default::default()
+            },
+        )),
+        ..proto::Envelope::default()
+    };
+    let ok = nv_stx_rpc::status::RpcStatus::Ok.to_wire();
+    let unsupported = nv_stx_rpc::status::RpcStatus::MethodUnsupported.to_wire();
+    assert_eq!(
+        one_session_with(
+            "s432s2-peer-on-lb",
+            false,
+            super::LB_ROLE,
+            ctx,
+            &[
+                peer.clone(),
+                crate::exec::tests::get(0x02, "token-get-a", 7),
+                peer
+            ],
+        ),
+        Saw::Ready {
+            statuses: vec![unsupported, ok, unsupported]
+        }
+    );
+    assert_eq!(
+        seen.dispatched.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "only the EXEC Dispatch reached the exec server; neither PEER request did"
     );
 }
 
@@ -3930,4 +4172,145 @@ fn ct_id_12_storage_keeps_a_live_session_the_entry_does_not_cover() {
     drop(live.lb_sock);
     live.storage.join().unwrap();
     let _ = fs::remove_dir_all(&live.w.dir);
+}
+
+// ---- S4.18 F1: storage's backup development switch reads its current own decision ---------------------------------
+
+/// The `dev-*` trust domain [`F1Identity`]'s served decisions name.
+const F1_DEV_TD: &str = "dev-0123456789abcdef";
+
+/// S4.18 F1 (nv-stx3's SEAM-19 ruling, 21 November 2026; borrowed by the backup-policy and repository-read tests): a
+/// product identity started on its provisioned production decision (generation 1, not agent-served), then held to a
+/// `dev-*` domain's trust so that a development decision verifies, and the agent's next served decisions through the
+/// real refresh path ([`Identity::accept_served`], which swaps the decision every reader shares).
+pub(crate) struct F1Identity {
+    pub(crate) ident: Identity,
+    w: World,
+    s: IdentityStore,
+}
+
+impl F1Identity {
+    pub(crate) fn new(tag: &str) -> Self {
+        let w = World::new(&format!("s418-f1-{tag}"));
+        let s = w.storage(&w.content());
+        let mut ident = Identity::load_product(&s, at_now, "test").unwrap();
+        ident.peers.trust_domain = F1_DEV_TD.to_owned();
+        ident.peers.require_production = false;
+        assert!(
+            !ident.held.current().served,
+            "harness: the provisioned file at start"
+        );
+        Self { ident, w, s }
+    }
+
+    /// The agent serves storage a development decision at `generation` and `epoch`, through the real refresh path; gives
+    /// what it answers.
+    pub(crate) fn serve_development(
+        &self,
+        epoch: u64,
+        generation: u64,
+    ) -> Result<u64, &'static str> {
+        let bytes = served_for(&self.w, &self.s, &self.w.member, |d| {
+            d.common.trust_domain = F1_DEV_TD.to_owned();
+            d.common.generation = generation;
+            d.common.mode = DecisionMode::Development;
+            d.service.as_mut().unwrap().development_epoch = epoch;
+        });
+        self.ident.accept_served(&bytes)
+    }
+
+    /// A refresh into production at `generation`: an agent-served production decision becomes the current one. The
+    /// decision codec refuses to sign a production decision in a `dev-*` domain ("production mode in a dev trust
+    /// domain"), so no such bytes verify here; this is the swap [`Identity::accept_served`] makes once its check passed,
+    /// over the current decision with its mode set to production. Gives `generation`.
+    pub(crate) fn refresh_into_production(&self, generation: u64) -> u64 {
+        let mut d = (*self.ident.held.current()).clone();
+        d.decision_mode = DecisionMode::Production;
+        d.generation = generation;
+        d.served = true;
+        self.ident.held.swap(d);
+        generation
+    }
+
+    /// The decision of [`Self::ident`] with its clock, as `scc_metadata::backup_policy::backup_development` takes them.
+    pub(crate) fn decision(&self) -> Option<(std::sync::Arc<super::HeldDecision>, super::Clock)> {
+        Some((std::sync::Arc::clone(&self.ident.held), self.ident.clock))
+    }
+
+    /// A clock two days on: every decision here has expired (they last at most one day).
+    pub(crate) fn expired_clock() -> super::Clock {
+        two_days_on
+    }
+
+    /// A clock that reads 0 (no trusted time).
+    pub(crate) fn zero_clock() -> super::Clock {
+        || (0, UnixTime::since_unix_epoch(core::time::Duration::ZERO))
+    }
+
+    /// A provisioned (never agent-served) development decision at epoch 1, as a `dev-*` start may load from its file.
+    pub(crate) fn provisioned_development() -> std::sync::Arc<super::HeldDecision> {
+        std::sync::Arc::new(super::HeldDecision::new(super::OwnDecision {
+            bytes: Vec::new(),
+            admission_id: [0xA1; 16],
+            generation: 1,
+            node_id: STORAGE_NODE,
+            device_admission: [0xD1; 16],
+            service_key_spki_sha256: [0; 32],
+            decision_mode: DecisionMode::Development,
+            development_epoch: 1,
+            issued_at_ms: NOW_MS - 1_000,
+            not_after_ms: NOW_MS + 600_000,
+            served: false,
+            revocation: super::OwnRevocation(None),
+        }))
+    }
+}
+
+impl Drop for F1Identity {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.w.dir);
+    }
+}
+
+/// S4.18 F1, the decision's half: [`super::OwnDecision::backup_development`] holds only for an agent-served,
+/// unexpired development decision at an epoch above 0. DENY: the provisioned production decision at start, a
+/// provisioned development one, a served production one, a served development one at epoch 0, and (R10a part B) the
+/// served development one read at or past its `not_after`, or on a 0 clock. ALLOW: a served development one at epoch 1
+/// before its `not_after`. FLIP: a later refresh into production, or to a development decision at epoch 0, turns it off
+/// on the same shared decision.
+#[test]
+fn s418_f1_only_a_served_development_decision_at_a_live_epoch_is_backup_development() {
+    let f1 = F1Identity::new("predicate");
+    let held = std::sync::Arc::clone(f1.ident.held());
+    let on = || held.current().backup_development(NOW_MS);
+    assert!(!on(), "provisioned production");
+    assert!(
+        !F1Identity::provisioned_development()
+            .current()
+            .backup_development(NOW_MS),
+        "provisioned development"
+    );
+    assert_eq!(f1.refresh_into_production(2), 2);
+    assert!(!on(), "served production");
+    assert_eq!(f1.serve_development(0, 3), Ok(3));
+    assert!(!on(), "served development, epoch 0");
+    // ALLOW
+    assert_eq!(f1.serve_development(1, 4), Ok(4));
+    assert!(held.current().served && on());
+    // DENY (R10a B): the same decision once expired (`served_for`: valid until NOW_MS + 600 s), and with no time
+    let not_after = NOW_MS + 600_000;
+    assert!(held.current().backup_development(not_after - 1));
+    assert!(
+        !held.current().backup_development(not_after),
+        "at not_after"
+    );
+    assert!(!held.current().backup_development(not_after + 1), "expired");
+    assert!(!held.current().backup_development(0), "no time");
+    // FLIP: into production, and (the verified path) into a development decision at epoch 0
+    assert_eq!(f1.refresh_into_production(5), 5);
+    assert!(!on(), "refreshed into production");
+    assert_eq!(f1.serve_development(1, 6), Ok(6));
+    assert!(on());
+    assert_eq!(f1.serve_development(0, 7), Ok(7));
+    assert!(!on(), "refreshed to epoch 0");
 }

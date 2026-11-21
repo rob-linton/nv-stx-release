@@ -849,6 +849,44 @@ impl Flat {
                     f.u(&format!("{p}barrier_ts"), x.barrier_ts);
                     f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
                 }
+                Some(Details::BakRestoreCreated(x)) => {
+                    let p = f.m("details.bak_restore_created");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}restore_id"), &x.restore_id);
+                    f.b(&format!("{p}policy_id"), &x.policy_id);
+                    f.u(&format!("{p}seq"), x.seq);
+                    f.b(&format!("{p}checkpoint_id"), &x.checkpoint_id);
+                    f.u(&format!("{p}target_mode"), u64::from(x.target_mode));
+                    f.b(&format!("{p}plan_digest"), &x.plan_digest);
+                    f.b(&format!("{p}anchor_fingerprint"), &x.anchor_fingerprint);
+                    f.u(&format!("{p}objects_read"), u64::from(x.objects_read));
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                }
+                Some(Details::BakRestoreAborted(x)) => {
+                    let p = f.m("details.bak_restore_aborted");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}restore_id"), &x.restore_id);
+                    f.b(&format!("{p}policy_id"), &x.policy_id);
+                    f.u(&format!("{p}from_state"), u64::from(x.from_state));
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                }
+                Some(Details::BakRestoreFailed(x)) => {
+                    let p = f.m("details.bak_restore_failed");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}restore_id"), &x.restore_id);
+                    f.b(&format!("{p}policy_id"), &x.policy_id);
+                    f.u(&format!("{p}seq"), x.seq);
+                    f.s(&format!("{p}code"), &x.code);
+                    f.u(&format!("{p}objects_read"), u64::from(x.objects_read));
+                    f.b(&format!("{p}anchor_fingerprint"), &x.anchor_fingerprint);
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                }
                 Some(Details::MgtNamespaceLimitsUpdated(x)) => {
                     let p = f.m("details.mgt_namespace_limits_updated");
                     if let Some(c) = &x.common {
@@ -887,6 +925,16 @@ impl Flat {
                     f.b(&format!("{p}principal_id"), &x.principal_id);
                     f.b(&format!("{p}credential_id"), &x.credential_id);
                     f.s(&format!("{p}access_key_id"), &x.access_key_id);
+                }
+                Some(Details::AuzS3CredentialRevoked(x)) => {
+                    let p = f.m("details.auz_s3_credential_revoked");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}principal_id"), &x.principal_id);
+                    f.b(&format!("{p}credential_id"), &x.credential_id);
+                    f.s(&format!("{p}access_key_id"), &x.access_key_id);
+                    f.t(&format!("{p}already_revoked"), x.already_revoked);
                 }
                 Some(Details::MgtSystemRoleBindingCreated(x)) => {
                     let p = f.m("details.mgt_system_role_binding_created");
@@ -1138,6 +1186,36 @@ impl Flat {
                     f.b(&format!("{p}schema_digest"), &x.schema_digest);
                     f.b(&format!("{p}allowed_hooks"), &x.allowed_hooks);
                     f.u(&format!("{p}generation"), x.generation);
+                }
+                Some(Details::ExtTenantInstallationEnabled(x)) => {
+                    let p = f.m("details.ext_tenant_installation_enabled");
+                    f.b(&format!("{p}installation_id"), &x.installation_id);
+                    f.b(&format!("{p}tenant_id"), &x.tenant_id);
+                    f.u(
+                        &format!("{p}old_desired_state"),
+                        u64::from(x.old_desired_state),
+                    );
+                    f.u(
+                        &format!("{p}new_desired_state"),
+                        u64::from(x.new_desired_state),
+                    );
+                    f.u(&format!("{p}generation"), x.generation);
+                    f.b(&format!("{p}release_digest"), &x.release_digest);
+                }
+                Some(Details::ExtTenantInstallationDisabled(x)) => {
+                    let p = f.m("details.ext_tenant_installation_disabled");
+                    f.b(&format!("{p}installation_id"), &x.installation_id);
+                    f.b(&format!("{p}tenant_id"), &x.tenant_id);
+                    f.u(
+                        &format!("{p}old_desired_state"),
+                        u64::from(x.old_desired_state),
+                    );
+                    f.u(
+                        &format!("{p}new_desired_state"),
+                        u64::from(x.new_desired_state),
+                    );
+                    f.u(&format!("{p}generation"), x.generation);
+                    f.b(&format!("{p}release_digest"), &x.release_digest);
                 }
                 Some(Details::ExtInstallationInstalled(x)) => {
                     let p = f.m("details.ext_installation_installed");

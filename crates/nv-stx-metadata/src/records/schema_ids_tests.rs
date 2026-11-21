@@ -107,6 +107,8 @@ const BODIES: &[(&str, u16)] = bodies![
     record_directory::RecordOwner,
     record_directory::RecordPin,
     record_directory::SupersedingEnvelope,
+    restore::RestoreHead,
+    restore::RestoreRecord,
     tenant_installation::TenantInstallation,
     tenant_name_index::TenantNameIndex,
     tenant_record::TenantRecord,
@@ -220,4 +222,8 @@ fn every_schema_id_is_unique() {
     // OQ-D0-17 (B) slice 3, pilot HIGH-2 (0x034A-0x034D claimed by open branches): 0x034E is the infrastructure
     // MetaRollLease 0x25 body
     assert_eq!(by_id.get(&0x034E), Some(&vec!["MetaRollLease"]));
+    // S4.18 T4-1b (nv-stx5's SEAM-24/SEAM-03 ruling R4 of 21 November 2026; checked free against main and every open
+    // branch): 0x034F the 0xB0 kind 0x06 RestoreRecord body, 0x0350 the 0xB0 kind 0x0D RestoreHead body
+    assert_eq!(by_id.get(&0x034F), Some(&vec!["RestoreRecord"]));
+    assert_eq!(by_id.get(&0x0350), Some(&vec!["RestoreHead"]));
 }

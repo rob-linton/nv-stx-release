@@ -386,6 +386,10 @@ pub fn route_full(
         crate::tenant_user_credentials::OPERATION => {
             crate::tenant_user_credentials::create(&request, forward)
         }
+        // (S3.6 slice 4) the revoke of one S3 key of a tenant user: a system-home pre-check, then storage's decision
+        crate::tenant_user_credential_revoke::OPERATION => {
+            crate::tenant_user_credential_revoke::revoke(&request, forward)
+        }
         // S2.7 task 3 slice 1: the bucket owner's binding create (owner decision CP-019's, plugin_binding module docs)
         crate::plugin_binding::OPERATION => crate::plugin_binding::create(&request, forward),
         // S2.7 task 3 slice 3: the bucket owner's binding enable and disable (decided by CP-019, the same docs)
@@ -414,6 +418,17 @@ pub fn route_full(
         crate::tenant_installation::OPERATION => {
             crate::tenant_installation::create(&request, forward)
         }
+        // S2.7 task 3 lend: the tenant root's installation enable and disable (decided by CP-019, the same docs)
+        crate::tenant_installation::ENABLE_OPERATION => crate::tenant_installation::change(
+            &request,
+            forward,
+            crate::tenant_installation::Verb::Enable,
+        ),
+        crate::tenant_installation::DISABLE_OPERATION => crate::tenant_installation::change(
+            &request,
+            forward,
+            crate::tenant_installation::Verb::Disable,
+        ),
         // S3.6 task 1: the tenant root's installation get and list (decided by CP-019, tenant_installation docs)
         crate::tenant_installation::GET_OPERATION | crate::tenant_installation::LIST_OPERATION => {
             crate::tenant_installation::read(&request, forward)

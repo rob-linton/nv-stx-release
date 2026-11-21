@@ -1997,9 +1997,11 @@ fn inproc_admin_dedup_a_retried_rotate_or_revoke_answers_what_it_committed() {
     // the same ID with another body: a conflict, nothing written
     assert_eq!(
         bed.rotate_dedup(&ctx, kid_a(), 0x71, b"r2"),
-        Err(AdminRefusal::StateConflict(
-            crate::state::store::DEDUP_MISMATCH
-        ))
+        Err(AdminRefusal::IdempotencyReused)
+    );
+    assert_eq!(
+        AdminRefusal::IdempotencyReused.code(),
+        Some("ERR_IDEMPOTENCY_KEY_REUSED")
     );
     assert_eq!(bed.rec_opt(scope_a(), kid_a(), 5), None);
     // a fresh ID is a new rotation
@@ -2028,9 +2030,7 @@ fn inproc_admin_dedup_a_retried_rotate_or_revoke_answers_what_it_committed() {
     // the same ID under the revoke op's digest never matches the rotate row of 0x71
     assert_eq!(
         bed.revoke_dedup(&ctx4, kid_a(), 5, 0x71, b"r1"),
-        Err(AdminRefusal::StateConflict(
-            crate::state::store::DEDUP_MISMATCH
-        ))
+        Err(AdminRefusal::IdempotencyReused)
     );
     assert_eq!(bed.rec(5).state, KeyVersionState::Active);
     assert!(bed.store().verify_records().unwrap() > 0);

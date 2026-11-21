@@ -140,6 +140,8 @@ fn fake_helper(
                     } else {
                         String::new()
                     },
+                    // the helper's torn-tail refusal is transient
+                    transient: refuse,
                 };
                 // as the helper does (`write_atomic`): the result appears whole, through a rename, never as the
                 // empty file a plain `fs::write` shows between its create and its write (the agent then reads 0

@@ -1743,6 +1743,7 @@ every_purpose! {
     ProviderOwnedRead,
     ProviderOwnedRecords,
     Restore,
+    RestoreAdmin,
     RetireCensus,
     RoleBindingAdmin,
     RoleBindingRead,
@@ -2228,6 +2229,10 @@ mod cluster_session;
 #[path = "tests_backup_ticket.rs"]
 mod backup_ticket;
 
+// (S4.18 T4-1b) the RestoreAdmin scope (purpose 55)
+#[path = "tests_restore_admin.rs"]
+mod restore_admin;
+
 // (S2.7 task 3 slice 1) the InstallationAdmin table, its tenant, actor, insert-only and deadline rules
 #[path = "tests_installation_admin.rs"]
 mod installation_admin;
@@ -2329,6 +2334,10 @@ mod tenant_user;
 // (S3.6 slice 3) the add-credential PrincipalAdmin arm: one locked mirror get, inserts of 0x08 + 0x45, no 0x08 scan
 #[path = "tests_tenant_user_credential.rs"]
 mod tenant_user_credential;
+
+// (S3.6 slice 4) the revoke-credential PrincipalAdmin arm: three locked gets from the grant, one 0x08 compare-and-set
+#[path = "tests_tenant_user_credential_revoke.rs"]
+mod tenant_user_credential_revoke;
 
 /// S4.12b part (b), nv-stx7's condition 1 and test (e): the ParityScrub purpose and the two scrub operations are paired
 /// both ways at `ScopeGate::new`. ALLOW: ParityScrub with OP_PARITY_SCRUB or OP_SCRUB_OPEN opens (and still reads by

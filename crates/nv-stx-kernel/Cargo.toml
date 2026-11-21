@@ -18,10 +18,18 @@ keys = []
 # on the transport's `ipc-relay`
 buffers = ["dep:nv-stx-kernel-buffers", "nv-stx-kernel-buffers/relay-slots"]
 # the token issuer and decision acceptance (accept_decision): `authority::capability::issue` (SEAM-14 §3.15 "Issuer",
-# INV-AUZ-68) and `authority::accept_decision` (SEAM-14 §3.11; SEAM-01 0.78). It carries the only edge that enables `nv-stx-auth/mint` in a product build (SEAM-01 `layers.toml` `[mint]` `"*/mint"`, INV-WS-40), and only for
-# the packages `[kernel-features]` grants it (INV-WS-09; nv-stx-lb, SEAM-01 §3.5). The kms, agent and verifier builds
-# never link the minting half of nv-stx-auth (least privilege; SEAM-14 INV-AUZ-34 is the reason)
+# INV-AUZ-68) and `authority::accept_decision` (SEAM-14 §3.11; SEAM-01 0.78). It is the only edge that enables
+# `nv-stx-auth/mint` in a product build (SEAM-01 `layers.toml` `[mint]` `"*/mint"`, INV-WS-40), only for nv-stx-lb
+# (`[kernel-features]`, INV-WS-09; xtask refuses any other package enabling a kernel feature that reaches it). The
+# kms, agent, verifier and storage builds never link the generic minting half of nv-stx-auth (least privilege;
+# SEAM-14 INV-AUZ-34 is the reason)
 capabilities = ["dep:nv-stx-auth", "nv-stx-auth/mint"]
+# S4.32 slice S2 (the SEAM-14 owner nv-stx7's acceptance of 21 November 2026): `authority::replica_write`, the
+# coordinator storage kernel's `ReplicaWrite` (kind 6) issuer. Granted to nv-stx-storage alone in SEAM-01
+# `[kernel-features]` (and by xtask's grantee check), enabled only by its `data-path` feature. It enables
+# `nv-stx-auth/mint-replica-write`, never `nv-stx-auth/mint`: Cargo unifies it into storage's own direct nv-stx-auth
+# edge, so storage code can reach `mint_replica_write` (kind 6 only) without this issuer's rules, and no other kind
+replica-write-mint = ["dep:nv-stx-auth", "nv-stx-auth/mint-replica-write"]
 # `AuthenticatedNamespaceAuthority::for_test` for the walking skeleton's tests (D36 S2b-2 B1). Sealed by SEAM-01
 # `layers.toml` `[mint.dev-only]` to the `[dev-dependencies]` of nv-stx-storage and nv-stx-object-io; no other feature
 # may enable it, and `xtask dist` refuses `test-doubles` in any artifact (INV-WS-15, INV-WS-40)
@@ -156,8 +164,9 @@ nv-stx-transport = { workspace = true }
 # for field (only the kernel can mint one, so nv-stx-metadata cannot test this mapping itself; CT-MD-58, INV-WS-40)
 nv-stx-metadata = { workspace = true }
 # SEAM-14 §3.15 (0.12, D36 D4b): mint and verify a scoped-capability token end to end. Only the kernel can build the
-# `CapabilityBinding` a token binds and enable `nv-stx-auth/mint`, so nv-stx-auth cannot test this itself (CT-AUZ-62)
-nv-stx-auth = { workspace = true, features = ["mint"] }
+# `CapabilityBinding` a token binds and enable `nv-stx-auth/mint`, so nv-stx-auth cannot test this itself (CT-AUZ-62);
+# `mint-replica-write` for kind 6's CT-AUZ-62 (`tests/ct_auz_62_replica_write.rs`, S4.32 S2)
+nv-stx-auth = { workspace = true, features = ["mint", "mint-replica-write"] }
 # P5-3d-3a (SEAM-14 §3.12): the acceptance tests' oracle digest, SHA-256 over hand-encoded DM-CBE guard pairs, so the
 # expected value never comes from `PolicyGuardSet`'s encoder or `guard_digest`; a dev edge only (no kernel crypto)
 aws-lc-rs = { workspace = true }

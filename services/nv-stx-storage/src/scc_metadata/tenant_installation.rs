@@ -18,7 +18,18 @@
 //! A commit or a replay answers 201 `{"installation_id","generation":"1"}` with ETag 1 and the T2 event's `AuditRef`.
 //! The `InstallationId` (0x0042) of a TENANT installation is minted here, by the storage kernel alone (nv-stx's
 //! SEAM-02 ruling of 14 November 2026); the agent never mints one for a tenant installation.
+//!
+//! S2.7 task 3 lend: `metadata.tenant_plugin_installations.enable` and `.disable`, the tenant root's
+//! `POST /v1/tenants/{tenant_id}/plugin-installations/{installation_id}/enable` and `/disable`, take the same steps
+//! ([`change_input`], then the boot epoch, deadline and grant): `target_chain` is exactly `[tenant]` and field 6
+//! `path_params` names the installation as `installation_id`, re-parsed here (a malformed one is the concealed
+//! not-found); neither route takes a body (`MGT_FIELD_INVALID`) or an `If-Match`. Neither needs a staged release (SEAM-16
+//! INV-EXT-12): the staging check decides only an enable's effective state. Then `change_tenant_installation` in one
+//! transaction, with its `ext.tenant_installation.enabled` (action 137) or `.disabled` (138) T2 event. A commit, a
+//! request that changed nothing and a replay answer 200 `{"installation_id","generation"}` with the generation as the
+//! ETag and the T2 event's `AuditRef`.
 
+use nv_stx_cp_019_tikv_metadata::tenant_installation::InstallationChangeAudit;
 use nv_stx_errors::{ErrorCode, err};
 use nv_stx_metadata::records::plugin_binding::{HOOK_MODES, MAX_SUBSCRIPTIONS};
 use nv_stx_metadata::records::tenant_installation::TenantInstallation;
@@ -245,8 +256,6 @@ fn answer(
     id: &[u8; 16],
     commit: nv_stx_types::id::CommitId,
 ) -> DispatchResponse {
-    use nv_stx_telemetry::audit::proto::{AuditRef, HeadPosition, audit_ref::Position};
-    use prost::Message as _;
     match result {
         Ok(c) => {
             tracing::info!(
@@ -254,38 +263,71 @@ fn answer(
                 audit.seq = c.audit_seq,
                 "SCC installation create: 0x07 installation committed with its T2 audit event and idempotency record"
             );
-            let audit_ref = AuditRef {
-                stream: Some(tenant_stream(tenant)),
-                event_id: c.audit_event_id.to_vec(),
-                position: Some(Position::Head(HeadPosition { seq: c.audit_seq })),
-            }
-            .encode_to_vec();
-            DispatchResponse {
-                status: 201,
-                body: format!(
-                    "{{\"installation_id\":\"{}\",\"generation\":\"{}\"}}",
-                    c.install.to_text(),
-                    c.generation
-                )
-                .into_bytes(),
-                etag_revision: Some(c.generation),
-                audit_ref,
-            }
+            ok_answer(
+                201,
+                tenant,
+                c.install,
+                c.generation,
+                c.audit_seq,
+                c.audit_event_id,
+            )
         }
-        // SEAM-20 INV-ERR-13: an unknown outcome carries the commit identity to reconcile by
-        Err(e) if e.code() == nv_stx_errors::md::MD_AMBIGUOUS_COMMIT => {
-            let reconcile = nv_stx_errors::map::problem::ProblemReconcile {
-                kind: nv_stx_errors::map::problem::ProblemReconcileKind::Commit,
-                id: commit.to_text(),
-            };
-            nv_stx_mgmt_api::dispatch::problem_response_reconciled(e.code(), id, Some(reconcile))
-                .unwrap_or_else(|| refuse(err::ERR_INTERNAL, id))
-        }
-        Err(e) => {
-            tracing::warn!(code = %e.code(), "SCC installation create refused by CP-019");
-            refuse(e.code(), id)
-        }
+        Err(e) => refusal_answer(e, id, commit),
     }
+}
+
+/// A committed answer: `status` with `{"installation_id","generation"}`, the generation as the ETag and the encoded T2
+/// `AuditRef` (the tenant's administrative stream, partition 0, head position `seq`).
+fn ok_answer(
+    status: u32,
+    tenant: TenantId,
+    install: InstallationId,
+    generation: u64,
+    seq: u64,
+    audit_event_id: [u8; 16],
+) -> DispatchResponse {
+    use nv_stx_telemetry::audit::proto::{AuditRef, HeadPosition, audit_ref::Position};
+    use prost::Message as _;
+    let audit_ref = AuditRef {
+        stream: Some(tenant_stream(tenant)),
+        event_id: audit_event_id.to_vec(),
+        position: Some(Position::Head(HeadPosition { seq })),
+    }
+    .encode_to_vec();
+    DispatchResponse {
+        status,
+        body: format!(
+            "{{\"installation_id\":\"{}\",\"generation\":\"{}\"}}",
+            install.to_text(),
+            generation
+        )
+        .into_bytes(),
+        etag_revision: Some(generation),
+        audit_ref,
+    }
+}
+
+/// CP-019's refusal as its problem document; `MD_AMBIGUOUS_COMMIT` carries `commit` to reconcile by.
+fn refusal_answer(
+    e: nv_stx_errors::NvStxError,
+    id: &[u8; 16],
+    commit: nv_stx_types::id::CommitId,
+) -> DispatchResponse {
+    // SEAM-20 INV-ERR-13: an unknown outcome carries the commit identity to reconcile by
+    if e.code() == nv_stx_errors::md::MD_AMBIGUOUS_COMMIT {
+        let reconcile = nv_stx_errors::map::problem::ProblemReconcile {
+            kind: nv_stx_errors::map::problem::ProblemReconcileKind::Commit,
+            id: commit.to_text(),
+        };
+        return nv_stx_mgmt_api::dispatch::problem_response_reconciled(
+            e.code(),
+            id,
+            Some(reconcile),
+        )
+        .unwrap_or_else(|| refuse(err::ERR_INTERNAL, id));
+    }
+    tracing::warn!(code = %e.code(), "SCC installation route refused by CP-019");
+    refuse(e.code(), id)
 }
 
 impl super::ProductHandler {
@@ -392,6 +434,295 @@ impl super::ProductHandler {
             ),
         );
         answer(result, input.tenant, id, commit)
+    }
+
+    /// S2.7 task 3 lend: the tenant root's enable or disable of one installation (module docs of
+    /// `nv_stx_cp_019_tikv_metadata::tenant_installation`), forwarded by CP-023 as
+    /// `metadata.tenant_plugin_installations.enable` or `.disable`.
+    pub(super) fn change_installation(
+        &self,
+        id: &[u8; 16],
+        request: &DispatchRequest,
+        verb: Verb,
+    ) -> DispatchResponse {
+        let input = match change_input(request) {
+            Ok(i) => i,
+            Err(code) => return refuse(code, id),
+        };
+        let Some(boot_epoch) = super::boot_epoch_of(self.boot_epoch) else {
+            return refuse(err::ERR_DEPENDENCY_UNAVAILABLE, id);
+        };
+        let deadline =
+            match super::deadline_of(request.deadline_unix_ms, nv_stx_kernel_clock::read()) {
+                Ok(d) => d,
+                Err(code) => return refuse(code, id),
+            };
+        // SEAM-13 INV-ID-09: this dispatch's own admission probe; expired, revoked or invalid: no grant
+        let live = crate::scc_session::AdmissionLive {
+            local: self.local,
+            admission: self.own.admitted_now().ok(),
+        };
+        let grant = match nv_stx_kernel::authority::mint_tenant_installation_grant(
+            &live,
+            &self.local,
+            input.tenant,
+            deadline,
+        ) {
+            Ok(g) => g,
+            Err(e) => {
+                tracing::warn!(refusal = ?e, ?verb, "SCC installation change: grant refused");
+                return refuse(err::ERR_DEPENDENCY_UNAVAILABLE, id);
+            }
+        };
+        // CommitId and AuditEventId are the storage kernel's to mint (SEAM-02)
+        use nv_stx_kernel::ids::Storage;
+        use nv_stx_types::id::{AuditEventKind, CommitKind};
+        let mut entropy = crate::exec::entropy::OsEntropy::new();
+        let ids = (
+            nv_stx_kernel::ids::mint::<Storage, CommitKind>(&mut entropy),
+            nv_stx_kernel::ids::mint::<Storage, AuditEventKind>(&mut entropy),
+        );
+        let (Ok(commit), Ok(audit_event)) = ids else {
+            tracing::error!("SCC installation change: no CommitId or AuditEventId drawn");
+            return refuse(err::ERR_INTERNAL, id);
+        };
+        let now = crate::exec::audit_s1::wall_ns();
+        let event = InstallationEvent {
+            event_id: *audit_event.as_bytes(),
+            node: *self.local.issuer.node.as_bytes(),
+            boot_epoch,
+            tenant: input.tenant,
+            actor: *input.caller.principal.as_bytes(),
+            request_id: *id,
+            occurred_unix_ns: now,
+            idempotency_digest: input.caller.actor_key_digest,
+        };
+        let md_scope = nv_stx_metadata::authority::MetadataScope::for_installation_admin(
+            grant,
+            input.caller.principal,
+            commit,
+            deadline,
+        );
+        let req = nv_stx_cp_019_tikv_metadata::tenant_installation::InstallationChange {
+            install: input.install,
+            verb: verb.md(),
+        };
+        let idem = nv_stx_cp_019_tikv_metadata::tenant_installation::InstallationIdempotency {
+            actor: input.caller.principal,
+            key_fingerprint: input.caller.fingerprint,
+            binding_digest: input.caller.digest,
+            operation: verb.operation().into(),
+            committed_unix_ms: now.div_euclid(1_000_000).max(1),
+            principal_state_generation: input.caller.principal_state_generation,
+        };
+        let audit = move |a: &InstallationChangeAudit<'_>| event.change_draft(verb, a);
+        // SEAM-16 INV-EXT-12: the staging check only decides an enable's effective state; nothing staged is no refusal
+        let result = match self.staged_release {
+            Some(r) => self.rt.block_on(
+                nv_stx_cp_019_tikv_metadata::tenant_installation::change_tenant_installation(
+                    self.authority.authority(),
+                    &md_scope,
+                    req,
+                    &idem,
+                    &nv_stx_cp_019_tikv_metadata::plugin_binding::StagedRelease(r),
+                    audit,
+                ),
+            ),
+            None => self.rt.block_on(
+                nv_stx_cp_019_tikv_metadata::tenant_installation::change_tenant_installation(
+                    self.authority.authority(),
+                    &md_scope,
+                    req,
+                    &idem,
+                    &nv_stx_cp_019_tikv_metadata::plugin_binding::NothingStaged,
+                    audit,
+                ),
+            ),
+        };
+        match result {
+            Ok(c) => {
+                tracing::info!(
+                    ?verb,
+                    replayed = c.replayed,
+                    changed = c.changed,
+                    generation = c.generation,
+                    audit.seq = c.audit_seq,
+                    "SCC installation change: committed with its T2 audit event and idempotency record"
+                );
+                ok_answer(
+                    200,
+                    input.tenant,
+                    c.install,
+                    c.generation,
+                    c.audit_seq,
+                    c.audit_event_id,
+                )
+            }
+            Err(e) => refusal_answer(e, id, commit),
+        }
+    }
+}
+
+/// The operation CP-023 names through `metadata.dispatch` for the enable route (S2.7 task 3 lend).
+pub(crate) const OP_INSTALLATION_ENABLE: &str = "metadata.tenant_plugin_installations.enable";
+/// The operation CP-023 names through `metadata.dispatch` for the disable route (S2.7 task 3 lend).
+pub(crate) const OP_INSTALLATION_DISABLE: &str = "metadata.tenant_plugin_installations.disable";
+
+/// (S2.7 task 3 lend) The change routes' path parameter (field 6), as the agent and CP-023 name it.
+pub(crate) const INSTALLATION_ID: &str = "installation_id";
+
+/// The tenant root's change of one installation, as the two routes name it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Verb {
+    /// `POST /v1/tenants/{tenant_id}/plugin-installations/{installation_id}/enable`.
+    Enable,
+    /// `POST /v1/tenants/{tenant_id}/plugin-installations/{installation_id}/disable`.
+    Disable,
+}
+
+impl Verb {
+    /// The route's registry operation (SEAM-17), recorded in the idempotency record.
+    fn operation(self) -> &'static str {
+        match self {
+            Self::Enable => "tenants.plugin_installations.enable",
+            Self::Disable => "tenants.plugin_installations.disable",
+        }
+    }
+
+    /// The route's registry `audit_code` (SEAM-17; the event's `action`; nv-stx3's SEAM-18 rows of 19 November 2026).
+    fn action(self) -> u32 {
+        match self {
+            Self::Enable => 137,
+            Self::Disable => 138,
+        }
+    }
+
+    fn md(self) -> nv_stx_cp_019_tikv_metadata::tenant_installation::InstallationVerb {
+        use nv_stx_cp_019_tikv_metadata::tenant_installation::InstallationVerb;
+        match self {
+            Self::Enable => InstallationVerb::Enable,
+            Self::Disable => InstallationVerb::Disable,
+        }
+    }
+}
+
+/// A checked enable or disable request: nothing granted, read or written yet.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ChangeInput {
+    pub(super) tenant: TenantId,
+    pub(super) caller: super::Caller,
+    pub(super) install: InstallationId,
+}
+
+/// The installation field 6 names: exactly one entry, [`INSTALLATION_ID`], whose text parses to an `InstallationId` and
+/// is that ID's canonical text; `None` otherwise. Re-parsed here, never trusted as the sender checked it.
+fn installation_of(path_params: &[nv_stx_mgmt_api::dispatch::PathParam]) -> Option<InstallationId> {
+    let [p] = path_params else { return None };
+    if p.name != INSTALLATION_ID {
+        return None;
+    }
+    let id = InstallationId::parse_text(&p.value).ok()?;
+    (id.to_text() == p.value).then_some(id)
+}
+
+/// `request`'s [`ChangeInput`].
+///
+/// # Errors
+/// `ERR_MALFORMED_MESSAGE` (a chain other than `[tenant]`, fields 4/9/14), `ERR_CONCEALED_NOT_FOUND` (field 6 names no
+/// well-formed installation), `ERR_REVISION_CONFLICT` (an `If-Match`: the routes take none), `MGT_FIELD_INVALID` (a
+/// body: the routes take none).
+pub(super) fn change_input(request: &DispatchRequest) -> Result<ChangeInput, ErrorCode> {
+    let [t] = request.target_chain.as_slice() else {
+        return Err(err::ERR_MALFORMED_MESSAGE);
+    };
+    let tenant = (t.kind == ScopeKind::Tenant as i32)
+        .then(|| <[u8; 16]>::try_from(t.id.as_slice()).ok())
+        .flatten()
+        .and_then(|b| TenantId::from_bytes(b).ok())
+        .ok_or(err::ERR_MALFORMED_MESSAGE)?;
+    let caller = super::caller_of(request).ok_or(err::ERR_MALFORMED_MESSAGE)?;
+    // SEAM-14 INV-AUZ-15: the installation is looked up only under the chain's tenant (CP-019)
+    let install = installation_of(&request.path_params).ok_or(err::ERR_CONCEALED_NOT_FOUND)?;
+    // the routes take no If-Match (the agent never forwards one for them)
+    if request.if_match.is_some() {
+        return Err(err::ERR_REVISION_CONFLICT);
+    }
+    // the routes take no body (the installation record has no disable mode)
+    if !request.body.is_empty() {
+        return Err(nv_stx_errors::mgt::MGT_FIELD_INVALID);
+    }
+    Ok(ChangeInput {
+        tenant,
+        caller,
+        install,
+    })
+}
+
+impl InstallationEvent {
+    /// The unencoded `ext.tenant_installation.enabled` or `.disabled` event of `a` (SEAM-18: LEAF details, IDs, the
+    /// digest, codes and the generation only; nv-stx3's SEAM-18 answer of 19 November 2026).
+    pub(super) fn change_event(
+        &self,
+        verb: Verb,
+        a: &InstallationChangeAudit<'_>,
+    ) -> nv_stx_telemetry::audit::proto::AuditEvent {
+        use nv_stx_telemetry::audit::proto::{self, audit_details::Details};
+        let i = a.installation;
+        let (old, new) = (a.old_desired as u32, i.desired_state);
+        let tenant_id = self.tenant.as_bytes().to_vec();
+        let (kind, details) = match verb {
+            Verb::Enable => (
+                nv_stx_telemetry::audit::kinds::EXT_TENANT_INSTALLATION_ENABLED,
+                Details::ExtTenantInstallationEnabled(proto::ExtTenantInstallationEnabled {
+                    installation_id: i.install_id.clone(),
+                    tenant_id,
+                    old_desired_state: old,
+                    new_desired_state: new,
+                    generation: i.generation,
+                    release_digest: i.release_digest.clone(),
+                }),
+            ),
+            Verb::Disable => (
+                nv_stx_telemetry::audit::kinds::EXT_TENANT_INSTALLATION_DISABLED,
+                Details::ExtTenantInstallationDisabled(proto::ExtTenantInstallationDisabled {
+                    installation_id: i.install_id.clone(),
+                    tenant_id,
+                    old_desired_state: old,
+                    new_desired_state: new,
+                    generation: i.generation,
+                    release_digest: i.release_digest.clone(),
+                }),
+            ),
+        };
+        // the create's envelope (the tenant's T2 stream, this node's storage, the root as actor, the installation as
+        // target) under the change's kind and action
+        let mut ev = self.event(i);
+        ev.kind_code = kind;
+        ev.action = verb.action();
+        ev.details = Some(proto::AuditDetails {
+            details: Some(details),
+        });
+        ev
+    }
+
+    /// The encoded change event of `a` and its ID.
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL` when the SEAM-18 codec refuses the event: nothing commits without its audit row.
+    pub(super) fn change_draft(
+        self,
+        verb: Verb,
+        a: &InstallationChangeAudit<'_>,
+    ) -> Result<(Vec<u8>, [u8; 16]), nv_stx_errors::NvStxError> {
+        let data = nv_stx_telemetry::audit::encode(&self.change_event(verb, a)).map_err(|e| {
+            tracing::error!(
+                err.reason = e.reason(),
+                ?verb,
+                "SCC installation change: the audit event was refused by its codec; nothing commits"
+            );
+            nv_stx_errors::NvStxError::builder(err::ERR_INTERNAL).build()
+        })?;
+        Ok((data, self.event_id))
     }
 }
 

@@ -29,12 +29,18 @@ mod cache;
 
 static N: AtomicU32 = AtomicU32::new(0);
 
+/// A fresh, empty directory: as `s3::tests::tmp`, the name carries a random OS-CSPRNG nonce besides the pid and
+/// counter (a reused pid under nextest would otherwise find a stale `keys/`), and a stale directory is removed first.
 fn tmp(tag: &str) -> PathBuf {
+    let mut nonce = [0u8; 8];
+    aws_lc_rs::rand::fill(&mut nonce).unwrap();
+    let nonce = u64::from_le_bytes(nonce);
     let d = std::env::temp_dir().join(format!(
-        "nvstxctl-console-{}-{tag}-{}",
+        "nvstxctl-console-{}-{tag}-{}-{nonce:016x}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
     ));
+    let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
 }
@@ -97,7 +103,7 @@ impl ResolvesServerCert for Fixed {
 }
 
 /// A console's TLS server configuration (its leaf for `127.0.0.1`, the anchor it presents) and the anchor's pin.
-fn console_tls(d: &Path) -> (Arc<ServerConfig>, [u8; 32]) {
+pub(crate) fn console_tls(d: &Path) -> (Arc<ServerConfig>, [u8; 32]) {
     let store = FileKeyStore::create(d.join("keys")).unwrap();
     store.generate("tls").unwrap();
     let keys: Arc<dyn ServiceKeyStore + Send + Sync> = Arc::new(store);
@@ -127,7 +133,7 @@ fn console_tls(d: &Path) -> (Arc<ServerConfig>, [u8; 32]) {
 
 /// Serves one connection on `l`: every plaintext byte the client sent up to the end of its head (empty when the
 /// handshake failed or nothing came), answering `200 {"items":[]}` to a complete head.
-fn serve_once(l: &TcpListener, cfg: &Arc<ServerConfig>) -> Receiver<Vec<u8>> {
+pub(crate) fn serve_once(l: &TcpListener, cfg: &Arc<ServerConfig>) -> Receiver<Vec<u8>> {
     let (tx, rx) = std::sync::mpsc::channel();
     let l = l.try_clone().unwrap();
     let cfg = Arc::clone(cfg);
@@ -159,7 +165,7 @@ fn serve_once(l: &TcpListener, cfg: &Arc<ServerConfig>) -> Receiver<Vec<u8>> {
 }
 
 /// Whether the client opened no connection: one it made would be waiting in the non-blocking backlog by now.
-fn no_connection(l: &TcpListener) -> bool {
+pub(crate) fn no_connection(l: &TcpListener) -> bool {
     l.set_nonblocking(true).unwrap();
     let r = matches!(l.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock);
     l.set_nonblocking(false).unwrap();

@@ -465,7 +465,6 @@ fn the_pdk_probe_observer_emits_one_approved_counter_and_one_bounded_log_line() 
 }
 
 /// Copies `from` into `to`, leaving out `target/` and `.git`.
-#[cfg(target_arch = "aarch64")]
 fn copy_tree(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for e in std::fs::read_dir(from).unwrap() {
@@ -482,14 +481,10 @@ fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
-/// WP-D1-08 task 3, build half of "pdk-probe packs": `pack` builds the probe, a member of the nested `plugins/`
-/// workspace, into an aarch64 `.nvx` that the development-mode self-verify admits (`pack` writes nothing it refuses),
-/// with the probe's own name and build record. As `cp007_new_dev_test_pack.rs` does, it packs a committed copy of
-/// `plugins/` with the SDK path made absolute, since `pack` needs a committed project (Q3) and the builder's tree has
-/// no `.git`. It builds a real aarch64 artifact, so it runs only on the aarch64 builder.
-#[cfg(target_arch = "aarch64")]
-#[test]
-fn the_pdk_probe_packs_an_aarch64_nvx_that_the_self_verify_admits() {
+/// `pack` of a committed copy of `plugins/` with the SDK path made absolute (as `cp007_new_dev_test_pack.rs` does), since
+/// `pack` needs a committed project (Q3) and the builder's tree has no `.git`, for `target` (the `--target` flags):
+/// the scratch directory, the written `.nvx` and `pack`'s summary.
+fn pack_probe(tag: &str, target: &[&str]) -> (PathBuf, PathBuf, Value) {
     let git = |dir: &Path, args: &[&str]| {
         Command::new("git")
             .arg("-C")
@@ -500,7 +495,7 @@ fn the_pdk_probe_packs_an_aarch64_nvx_that_the_self_verify_admits() {
             .is_ok_and(|s| s.success())
     };
     let repo = std::fs::canonicalize(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")).unwrap();
-    let t = std::env::temp_dir().join(format!("nvstx-pdk-probe-pack-{}", std::process::id()));
+    let t = std::env::temp_dir().join(format!("nvstx-pdk-probe-pack-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&t);
     let ws = t.join("plugins");
     copy_tree(&repo.join("plugins"), &ws);
@@ -520,12 +515,9 @@ fn the_pdk_probe_packs_an_aarch64_nvx_that_the_self_verify_admits() {
     );
     let member = ws.join("pdk-probe");
     let nvx = t.join("pdk-probe.nvx");
-    let (code, s, err) = tool(&[
-        "pack",
-        "--dir",
-        member.to_str().unwrap(),
-        "--target",
-        "aarch64-unknown-linux-gnu",
+    let mut args = vec!["pack", "--dir", member.to_str().unwrap()];
+    args.extend_from_slice(target);
+    args.extend_from_slice(&[
         "--kernel-min",
         "6.8",
         "--memory-bytes",
@@ -538,7 +530,19 @@ fn the_pdk_probe_packs_an_aarch64_nvx_that_the_self_verify_admits() {
         "--out",
         nvx.to_str().unwrap(),
     ]);
+    let (code, s, err) = tool(&args);
     assert_eq!(code, 0, "{err}\n{s}");
+    (t, nvx, s)
+}
+
+/// WP-D1-08 task 3, build half of "pdk-probe packs": `pack` builds the probe, a member of the nested `plugins/`
+/// workspace, into an aarch64 `.nvx` that the development-mode self-verify admits (`pack` writes nothing it refuses),
+/// with the probe's own name and build record. It builds a real aarch64 artifact, so it runs only on the aarch64
+/// builder.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn the_pdk_probe_packs_an_aarch64_nvx_that_the_self_verify_admits() {
+    let (t, nvx, s) = pack_probe("a64", &["--target", "aarch64-unknown-linux-gnu"]);
     assert_eq!(s["name"], "nv-stx-pdk-probe", "{s}");
     assert!(
         s["artifact_digest"].as_str().is_some_and(|d| !d.is_empty()),
@@ -551,4 +555,191 @@ fn the_pdk_probe_packs_an_aarch64_nvx_that_the_self_verify_admits() {
     assert_eq!(r.binary.elf_machine, "AArch64");
     assert!(!r.source.dirty);
     std::fs::remove_dir_all(&t).ok();
+}
+
+/// Every file of a verified package, by path, as the verifier streamed it.
+#[derive(Default)]
+struct Files {
+    files: BTreeMap<String, Vec<u8>>,
+    open: Option<String>,
+}
+
+impl nv_stx_package::verify::StagingSink for Files {
+    fn begin_file(&mut self, path: &str, _size: u64) -> std::io::Result<()> {
+        self.files.insert(path.to_owned(), Vec::new());
+        self.open = Some(path.to_owned());
+        Ok(())
+    }
+    fn write(&mut self, data: &[u8]) -> std::io::Result<()> {
+        let open = self.open.as_ref().expect("a file is open");
+        self.files.get_mut(open).unwrap().extend_from_slice(data);
+        Ok(())
+    }
+    fn end_file(&mut self) -> std::io::Result<()> {
+        self.open = None;
+        Ok(())
+    }
+}
+
+/// S2.9b (N2): the probe packs both callbacks its author manifest declares. The written `.nvx` is read back through the
+/// package verifier's target-independent steps (container, manifest, digests), so every file is the bytes `files[]`
+/// pins: `manifest.json`'s `extension.callbacks` lists `probe_options` and `probe_validate`, each schema reference
+/// naming a `files[]` entry with that entry's SHA-256 (the input the `bucket_binding` scope schema, the output its
+/// kind's schema), and the packed descriptor's `callbacks` lists both for `bucket_binding` with digests equal to
+/// `sha256:` + the hex SHA-256 of those same files' bytes, computed here. The agent's own V9 lint admits the descriptor.
+/// The host's own architecture is packed: aarch64 for a card, x86_64 for a generic host.
+#[test]
+fn the_pdk_probe_packs_both_callbacks_into_its_manifest_and_descriptor() {
+    #[cfg(target_arch = "aarch64")]
+    let target = ["--target", "aarch64-unknown-linux-gnu"];
+    #[cfg(not(target_arch = "aarch64"))]
+    let target = [
+        "--target",
+        "x86_64-unknown-linux-gnu",
+        "--deployment-profile",
+        "generic-host",
+    ];
+    let (t, nvx, _) = pack_probe("callbacks", &target);
+    let bytes = std::fs::read(&nvx).unwrap();
+    let policy = nv_stx_package::PrecheckPolicy {
+        mode: nv_stx_package::AdmissionMode::Development {
+            epoch: std::num::NonZeroU64::MIN,
+        },
+        trust: None,
+        now_unix_s: None,
+        expected_digest: None,
+        max_bytes: bytes.len() as u64,
+    };
+    let mut sink = Files::default();
+    let pre = nv_stx_package::verify_target_independent(&bytes[..], &policy, &mut sink)
+        .unwrap_or_else(|e| panic!("the packed probe does not read back: {e:?}"));
+    let m = serde_json::to_value(&pre.manifest).unwrap();
+    let listed: BTreeMap<&str, &str> = m["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| (f["path"].as_str().unwrap(), f["sha256"].as_str().unwrap()))
+        .collect();
+    let sha = |path: &str| {
+        let b = sink
+            .files
+            .get(path)
+            .unwrap_or_else(|| panic!("{path} is not in the package"));
+        nv_stx_package::sha256(b)
+            .iter()
+            .map(|x| format!("{x:02x}"))
+            .collect::<String>()
+    };
+    let input = "config/schemas/bucket_binding.schema.json";
+    let (vout, oout) = (
+        "config/callbacks/validate.output.schema.json",
+        "config/callbacks/options.output.schema.json",
+    );
+    let callbacks = m["extension"]["callbacks"].as_array().unwrap();
+    let named: Vec<(&str, &str)> = callbacks
+        .iter()
+        .map(|c| (c["name"].as_str().unwrap(), c["kind"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        named,
+        [("probe_options", "options"), ("probe_validate", "validate")],
+        "{m}"
+    );
+    for (c, out) in callbacks.iter().zip([oout, vout]) {
+        for (r, path) in [(&c["input_schema"], input), (&c["output_schema"], out)] {
+            assert_eq!(r["path"], path, "{c}");
+            // the reference resolves to a files[] entry with the same digest, which is the file's own
+            assert_eq!(listed.get(path).copied(), r["sha256"].as_str(), "{c}");
+            assert_eq!(r["sha256"].as_str(), Some(sha(path).as_str()), "{c}");
+        }
+        assert_eq!(
+            c["budget"],
+            serde_json::json!({"cpu_ms": 200, "wall_ms": 2000, "memory_bytes": 67_108_864,
+                               "output_bytes": 262_144})
+        );
+    }
+    let descriptor_path = m["config"]["descriptor_path"].as_str().unwrap();
+    let raw = &sink.files[descriptor_path];
+    let d: Value = serde_json::from_slice(raw).unwrap();
+    let digest = |p: &str| format!("sha256:{}", sha(p));
+    assert_eq!(
+        d["callbacks"],
+        serde_json::json!([
+            {"name": "probe_options", "kind": "options", "scope": "bucket_binding",
+             "input_schema_digest": digest(input), "output_schema_digest": digest(oout),
+             "dependencies": []},
+            {"name": "probe_validate", "kind": "validate", "scope": "bucket_binding",
+             "input_schema_digest": digest(input), "output_schema_digest": digest(vout),
+             "dependencies": []},
+        ]),
+        "{d}"
+    );
+    assert_eq!(
+        nv_stx_mgmt_api::pcfg::lint_packed_descriptor(raw.len(), &d, "nv-stx-pdk-probe"),
+        Ok(())
+    );
+    std::fs::remove_dir_all(&t).ok();
+}
+
+/// S2.9b (N5): the probe's two callbacks through `nv-stx-plugin dev --callback`, on the real worker. ALLOW: `enforce`
+/// with a `max_id_len` of 16 is valid; `mode`'s page is `enforce` then `observe`, narrowed by the search text. DENY:
+/// `enforce` with 4 is invalid with the probe's fixed finding on `max_id_len`; another field's choices are an
+/// unavailable resolver (exit 10), never an empty page. Exit numbers are SEAM-20 §3.26 literals.
+#[test]
+fn the_pdk_probe_answers_its_validate_and_options_callbacks() {
+    let validate = |len: &str| {
+        dev(&[
+            "--callback",
+            "config.validate",
+            "--field",
+            "mode",
+            "--value",
+            "\"enforce\"",
+            "--field",
+            "max_id_len",
+            "--value",
+            len,
+        ])
+    };
+    // ALLOW
+    let (code, j, err) = validate("16");
+    assert_eq!(code, 0, "{err}\n{j}");
+    assert_eq!(
+        j["result"],
+        serde_json::json!({"valid": true, "field_errors": []}),
+        "{j}"
+    );
+    // DENY: the semantic rule the schema cannot state
+    let (code, j, err) = validate("4");
+    assert_eq!(code, 0, "{err}\n{j}");
+    assert_eq!(
+        j["result"],
+        serde_json::json!({"valid": false, "field_errors": [{"field_id": "max_id_len",
+            "code": "TOO_SHORT_FOR_ENFORCE", "message": "enforce mode takes a max_id_len of 8 or more"}]}),
+        "{j}"
+    );
+    // ALLOW: mode's choices, whole and searched
+    let options = |extra: &[&str]| {
+        let mut a = vec!["--callback", "config.options", "--field"];
+        a.extend_from_slice(extra);
+        dev(&a)
+    };
+    let values = |j: &Value| -> Vec<String> {
+        j["result"]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["value"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let (code, j, err) = options(&["mode"]);
+    assert_eq!(code, 0, "{err}\n{j}");
+    assert_eq!(values(&j), ["enforce", "observe"], "{j}");
+    let (code, j, err) = options(&["mode", "--search", "obs"]);
+    assert_eq!(code, 0, "{err}\n{j}");
+    assert_eq!(values(&j), ["observe"], "{j}");
+    // DENY: a field with no dynamic choices
+    let (code, j, err) = options(&["max_id_len"]);
+    assert_eq!(code, 10, "{err}\n{j}");
+    assert_eq!(j, Value::Null, "no page on stdout");
 }

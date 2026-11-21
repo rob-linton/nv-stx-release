@@ -892,7 +892,8 @@ fn checked_worker(a: &DevArgs, binding: &DevBinding) -> Result<PathBuf, Failure>
     let Some(schema) = crate::pack::embedded_schema(&bytes)? else {
         return Ok(exe);
     };
-    let (packed, _, _) = crate::pack::descriptor(CHECK_PACKAGE, Some(&schema))?;
+    // the schema check only: a declared validate callback is run by `--callback config.validate`, not here
+    let (packed, _, _) = crate::pack::descriptor(CHECK_PACKAGE, Some(&schema), &[])?;
     let descriptor: Value = serde_json::from_slice(&packed)
         .map_err(|e| Failure::internal(format!("descriptor: {e}")))?;
     let linted = nv_stx_mgmt_api::pcfg::linted_descriptor(packed.len(), &descriptor, CHECK_PACKAGE)
