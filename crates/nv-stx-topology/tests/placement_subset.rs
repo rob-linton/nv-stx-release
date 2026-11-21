@@ -17,6 +17,7 @@ fn node(b: u8, lifecycle: NodeLifecycle) -> NodeView {
         lifecycle,
         instance_ready: true,
         placement_epoch: NodePlacementEpoch::FIRST,
+        server: None,
     }
 }
 
@@ -65,7 +66,7 @@ fn ha_claim_never_exceeds_none_without_an_evaluated_shape() {
 }
 
 #[test]
-fn local_dev_is_the_only_policy_text_this_subset_accepts() {
+fn only_the_carried_catalogue_texts_parse() {
     assert_eq!(
         ProtectionPolicyId::parse("local-dev"),
         Some(ProtectionPolicyId::LocalDev)
@@ -75,12 +76,26 @@ fn local_dev_is_the_only_policy_text_this_subset_accepts() {
         ProtectionPolicyId::LocalDev.label(),
         PolicyLabel::SingleDomainDevelopment
     );
+    // S4.32 S1: the two server policies of catalogue v1 parse, round-trip and are labelled NodeOnly
+    for (text, id) in [
+        ("replica3-server1", ProtectionPolicyId::Replica3Server1),
+        ("ec4p2-server2", ProtectionPolicyId::Ec4p2Server2),
+    ] {
+        assert_eq!(ProtectionPolicyId::parse(text), Some(id));
+        assert_eq!(id.as_str(), text);
+        assert_eq!(id.label(), PolicyLabel::NodeOnly);
+    }
     for other in [
         "Local-Dev",
         " local-dev",
         "local_dev",
-        "replica3-server1",
+        "Replica3-Server1",
+        "replica3-server1 ",
+        "replica3_server1",
+        "replica3-rack1",
         "ec4p2-rack1",
+        "ec4p2-rack2",
+        "EC4P2-SERVER2",
         "",
     ] {
         assert_eq!(ProtectionPolicyId::parse(other), None, "{other:?}");
