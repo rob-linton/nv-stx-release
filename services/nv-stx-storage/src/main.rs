@@ -656,6 +656,40 @@ mod bed_config_source_feature_is_bed_only {
         assert!(closure(&f, "generic").contains("provider-cp-019"));
     }
 
+    /// S4.18 F1 (nv-stx3's SEAM-19 ruling and nv-stx's feature ruling, 21 November 2026): `backup-loopback` names
+    /// exactly the backup read mint (no bed identity, no bed config source, so a product build may carry it), and
+    /// DENY: neither release set (`default`, `generic`) reaches it, and the only other entry that names it is
+    /// `dev-gate` (so bed builds keep the loopback). PRESERVE pair: `dev-gate`'s closure reaches it and the mint.
+    #[test]
+    fn backup_loopback_is_never_in_a_release_set() {
+        const BL: &str = "backup-loopback";
+        const MINT: &str = "nv-stx-kernel/backup-read-mint";
+        let f = features();
+        let own = f
+            .iter()
+            .find(|(k, _)| k == BL)
+            .unwrap_or_else(|| panic!("harness: the feature is not declared: {f:?}"));
+        assert_eq!(members(&own.1), [MINT], "{}", own.1);
+        for set in ["default", "generic"] {
+            let c = closure(&f, set);
+            assert!(!c.contains(BL), "{set} reaches {BL}: {c:?}");
+            assert!(!c.contains(MINT), "{set} reaches {MINT}: {c:?}");
+        }
+        for (k, v) in &f {
+            if k != BL && k != "dev-gate" {
+                assert!(!members(v).iter().any(|m| m == BL), "{k} = {v}");
+            }
+            if k != BL {
+                assert!(!members(v).iter().any(|m| m == MINT), "{k} = {v}");
+            }
+        }
+        let dev_gate = closure(&f, "dev-gate");
+        assert!(
+            dev_gate.contains(BL) && dev_gate.contains(MINT),
+            "{dev_gate:?}"
+        );
+    }
+
     /// S4.6 (XO, 15 November 2026): versioning ships. ALLOW: both release sets, `default` (card) and `generic`
     /// (generic-host), reach `provider-version-lifecycle`, and so the reference provider's crate; every `xtask dist`
     /// build is one of them. DENY pair: the feature's own closure is exactly the provider's dependency (it pulls in no

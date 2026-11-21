@@ -1144,12 +1144,32 @@ pub(crate) fn header_of<R: Record>(scope: &MetadataScope) -> Result<ValueHeader,
         }
         // (P9 9b-3, nv-stx5's ruling) the tenant-rows bootstrap scope: its tenant's 0x01 and root 0x04 are stamped
         // (tenant, 0), its system-scope 0x2B and 0x02 all-zero
+        // SEAM-03 INV-MD-05: (S3.6 slice 1a) the tenant create's likewise: its new tenant's 0x01 and root 0x04 (tenant,
+        // 0), its system-scope 0x02, 0x0B and T2 rows all-zero
         (DomainClass::Administrative, Some(t), None)
             if R::DOMAIN == DomainClass::Administrative
-                && scope.purpose()
-                    == nv_stx_metadata::authority::ScopePurpose::ClusterBootstrap =>
+                && matches!(
+                    scope.purpose(),
+                    nv_stx_metadata::authority::ScopePurpose::ClusterBootstrap
+                        | nv_stx_metadata::authority::ScopePurpose::TenantCreate
+                ) =>
         {
             if nv_stx_metadata::scope_gate::system_owned(scope.purpose(), R::FAMILY) {
+                ([0u8; 16], [0u8; 16])
+            } else {
+                (*t.as_bytes(), [0u8; 16])
+            }
+        }
+        // SEAM-03 INV-MD-05: (S3.6 slice 1b) the namespace create's non-namespace rows: its infrastructure
+        // NamespaceOwnership 0x02 and its system-scope 0x0B and T2 rows all-zero, its tenant's NamespaceNameIndex 0x2E
+        // (tenant, 0); its namespace rows take the default arm below, (tenant, namespace)
+        (DomainClass::Namespace, Some(t), Some(_))
+            if R::DOMAIN != DomainClass::Namespace
+                && scope.purpose() == nv_stx_metadata::authority::ScopePurpose::NamespaceCreate =>
+        {
+            if R::DOMAIN == DomainClass::Infrastructure
+                || nv_stx_metadata::scope_gate::system_owned(scope.purpose(), R::FAMILY)
+            {
                 ([0u8; 16], [0u8; 16])
             } else {
                 (*t.as_bytes(), [0u8; 16])

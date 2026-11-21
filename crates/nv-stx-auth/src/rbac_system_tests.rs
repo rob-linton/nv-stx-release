@@ -432,6 +432,136 @@ fn s42b_only_a_super_admin_binding_sets_a_tenants_limits() {
     );
 }
 
+/// (S3.6 slice 1a, EN-D2-07; nv-stx7's SEAM-14 owner ruling of 19 November 2026, conditions 1 and 3)
+/// `mgmt:tenants.create`. ALLOW: an Active System-scope `system.super-admin` binding. DENY on the same fixture: the same
+/// binding held by a tenant-home principal (flagged root too: a tenant's root, which never creates a tenant), the
+/// system-home root with no binding (its implicit `system.infrastructure-admin` does not hold it), a System principal
+/// holding `system.infrastructure-admin` or `system.read-only` (row 2's reserved ID, not a catalogue role yet: it grants
+/// nothing), a Revoked or expired super-admin binding, and a super-admin binding at Tenant scope.
+#[test]
+fn s36_only_a_super_admin_binding_creates_a_tenant() {
+    let create: ActionId = crate::catalogue::ACTION_TENANTS_CREATE.parse().unwrap();
+    let sup = |scope| HeldBinding {
+        role: RoleId::from_bytes(crate::catalogue::ROLE_SYSTEM_SUPER_ADMIN).unwrap(),
+        ..held(scope)
+    };
+    assert_eq!(
+        ask(SYS, false, &create, &[sup(ResourceScope::System)]),
+        by_binding()
+    );
+    let t = nv_stx_types::id::TenantId::from_bytes([7; 16]).unwrap();
+    for root in [false, true] {
+        assert_eq!(
+            ask(
+                PrincipalHome::Tenant(t),
+                root,
+                &create,
+                &[sup(ResourceScope::System)]
+            ),
+            Permission::Deny(Denied::SystemOnly)
+        );
+    }
+    assert_eq!(ask(SYS, true, &create, &[]), DENIED);
+    assert_eq!(
+        ask(SYS, false, &create, &[held(ResourceScope::System)]),
+        DENIED
+    );
+    let read_only = HeldBinding {
+        role: RoleId::from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x02]).unwrap(),
+        ..held(ResourceScope::System)
+    };
+    assert_eq!(ask(SYS, false, &create, &[read_only]), DENIED);
+    let revoked = HeldBinding {
+        active: false,
+        ..sup(ResourceScope::System)
+    };
+    assert_eq!(ask(SYS, false, &create, &[revoked]), DENIED);
+    let expired = HeldBinding {
+        not_after_ns: Some(NOW),
+        ..sup(ResourceScope::System)
+    };
+    assert_eq!(ask(SYS, false, &create, &[expired]), DENIED);
+    assert_eq!(
+        ask(SYS, false, &create, &[sup(ResourceScope::Tenant(t))]),
+        DENIED
+    );
+    let holders: Vec<&str> = BUILTIN_ROLES
+        .iter()
+        .filter(|r| r.allows(crate::catalogue::ACTION_TENANTS_CREATE))
+        .map(|r| r.name)
+        .collect();
+    assert_eq!(holders, ["system.super-admin"]);
+}
+
+/// (S3.6 slice 1b, EN-D2-07; XO ruling under the pilot of 19 November 2026, option (b))
+/// `mgmt:tenants.namespaces.create`, decided as `mgmt:tenants.create` is. ALLOW: an Active System-scope
+/// `system.super-admin` binding. DENY on the same fixture: a tenant-home principal of the target tenant (flagged root or
+/// not: the tenant's own root) holding a `tenant.admin` binding (row 7's reserved ID `0x0107`, not a catalogue role
+/// yet) or a super-admin binding at its own Tenant scope or at System (INV-AUZ-17: system-only); the system-home root
+/// with no binding; a System principal holding `system.infrastructure-admin` or `system.read-only` (row 2's reserved
+/// ID, grants nothing); a Revoked or expired super-admin binding; a super-admin binding at Tenant scope.
+#[test]
+fn s36_only_a_super_admin_binding_creates_a_namespace_in_a_tenant() {
+    let create: ActionId = crate::catalogue::ACTION_TENANTS_NAMESPACES_CREATE
+        .parse()
+        .unwrap();
+    let sup = |scope| HeldBinding {
+        role: RoleId::from_bytes(crate::catalogue::ROLE_SYSTEM_SUPER_ADMIN).unwrap(),
+        ..held(scope)
+    };
+    assert_eq!(
+        ask(SYS, false, &create, &[sup(ResourceScope::System)]),
+        by_binding()
+    );
+    let t = nv_stx_types::id::TenantId::from_bytes([7; 16]).unwrap();
+    let tenant_admin = HeldBinding {
+        role: RoleId::from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x07]).unwrap(),
+        ..held(ResourceScope::Tenant(t))
+    };
+    for root in [false, true] {
+        for b in [
+            tenant_admin.clone(),
+            sup(ResourceScope::Tenant(t)),
+            sup(ResourceScope::System),
+        ] {
+            assert_eq!(
+                ask(PrincipalHome::Tenant(t), root, &create, &[b]),
+                Permission::Deny(Denied::SystemOnly)
+            );
+        }
+    }
+    assert_eq!(ask(SYS, true, &create, &[]), DENIED);
+    assert_eq!(
+        ask(SYS, false, &create, &[held(ResourceScope::System)]),
+        DENIED
+    );
+    let read_only = HeldBinding {
+        role: RoleId::from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x02]).unwrap(),
+        ..held(ResourceScope::System)
+    };
+    assert_eq!(ask(SYS, false, &create, &[read_only]), DENIED);
+    let revoked = HeldBinding {
+        active: false,
+        ..sup(ResourceScope::System)
+    };
+    assert_eq!(ask(SYS, false, &create, &[revoked]), DENIED);
+    let expired = HeldBinding {
+        not_after_ns: Some(NOW),
+        ..sup(ResourceScope::System)
+    };
+    assert_eq!(ask(SYS, false, &create, &[expired]), DENIED);
+    assert_eq!(
+        ask(SYS, false, &create, &[sup(ResourceScope::Tenant(t))]),
+        DENIED
+    );
+    let holders: Vec<&str> = BUILTIN_ROLES
+        .iter()
+        .filter(|r| r.allows(crate::catalogue::ACTION_TENANTS_NAMESPACES_CREATE))
+        .map(|r| r.name)
+        .collect();
+    assert_eq!(holders, ["system.super-admin"]);
+}
+
 fn write() -> ActionId {
     ACTION_SYSTEM_INGRESS_GROUPS_WRITE.parse().unwrap()
 }

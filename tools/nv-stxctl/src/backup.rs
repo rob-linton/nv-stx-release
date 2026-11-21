@@ -130,6 +130,7 @@ fn kind_name(k: ObjectKind) -> &'static str {
         ObjectKind::ExportHeader => "export-header",
         ObjectKind::ExportObject => "export-object",
         ObjectKind::ExportManifest => "export-manifest",
+        ObjectKind::EnvelopePart => "envelope-part",
     }
 }
 

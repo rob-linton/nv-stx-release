@@ -572,6 +572,29 @@ mod tests {
         assert!(serde_json::from_value::<InstallationCreate>(v).is_err());
     }
 
+    /// The plugin form a bench kit sends to `system.plugin_installations.create`. S2.6 s26r run 13 sent the first DENY
+    /// body below (a JSON-number generation and no `desired_state`) and got 422, which the agent answers for any body
+    /// that does not read. ALLOW: the string generation with `desired_state` reads and checks. DENY: a JSON-number
+    /// generation, a missing `desired_state`, or both, do not read.
+    #[test]
+    fn the_plugin_form_body_needs_a_string_generation_and_a_desired_state() {
+        let read = |generation: &str, state: &str| {
+            serde_json::from_str::<InstallationCreate>(&format!(
+                r#"{{"release":{{"artifact_digest":"{D}"}},"expected_generation":{generation}{state}}}"#
+            ))
+        };
+        let ok = read(r#""0""#, r#","desired_state":"active""#).unwrap();
+        assert_eq!(ok.target_instance, None);
+        assert_eq!(ok.check(), Ok(()));
+        for (generation, state) in [
+            ("0", ""),
+            ("0", r#","desired_state":"active""#),
+            (r#""0""#, ""),
+        ] {
+            assert!(read(generation, state).is_err(), "{generation}{state}");
+        }
+    }
+
     /// S2.2 task 5b. ALLOW: `enabled` and `disabled` read and check. DENY: `removed`, `release` and `config` are
     /// unsupported; a missing or unknown desired state names the field; an unknown member does not read.
     #[test]

@@ -1180,6 +1180,115 @@ fn s27g_config_routes_refuse_a_missing_if_match_and_conceal_bad_ids() {
     );
 }
 
+/// (S2.9 G3) The config options query of binding `binding` (its text) for `field`: its row, params and a request with
+/// `if_match`, `key` and `body`.
+fn options_outer(
+    s: &VerifiedClusterSession,
+    binding: &str,
+    field: &str,
+    if_match: Option<&'static str>,
+    key: Option<&'static str>,
+    body: &'static [u8],
+) -> Result<DispatchRequest, Refused> {
+    let path: &'static str = Box::leak(
+        format!("{BINDING_ITEM}/{binding}/config-options/{field}/queries").into_boxed_str(),
+    );
+    let (row, p) = nv_stx_mgmt_api::route::resolve("POST", path).unwrap();
+    assert_eq!(
+        row.operation.0,
+        "namespaces.buckets.plugin_bindings.config_options.query"
+    );
+    assert_eq!(
+        (row.revision, row.idempotency),
+        (RevisionRule::None, IdempotencyRule::NotApplicable)
+    );
+    outer_request(
+        s,
+        &RouteInput {
+            row,
+            path,
+            params: &p,
+            if_match: Ok(if_match),
+            idempotency_key: Ok(key),
+            body,
+            query: None,
+        },
+        &rid(),
+        0,
+    )
+}
+
+/// S2.9 G3, ALLOW (tenancy): the config options query targets exactly `[home tenant, namespace, bucket]`, with the
+/// binding (canonical text) then the field as field 6, the body unread, and no idempotency binding or If-Match: a read
+/// is never keyed (a stray Idempotency-Key or If-Match header is not carried).
+#[test]
+fn s29_g3_the_options_route_targets_the_callers_own_binding() {
+    let bd = BindingId::from_bytes([0xBD; 16]).unwrap();
+    let body = br#"{"search":"obs","page_size":20}"#;
+    let o = options_outer(
+        &session(),
+        &bd.to_text(),
+        "mode",
+        Some("\"r3\""),
+        Some(KEY),
+        body,
+    )
+    .unwrap();
+    assert_eq!(
+        o.operation,
+        "namespaces.buckets.plugin_bindings.config_options.query"
+    );
+    let kinds: Vec<i32> = o.target_chain.iter().map(|s| s.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            ScopeKind::Tenant as i32,
+            ScopeKind::Namespace as i32,
+            ScopeKind::Bucket as i32,
+        ]
+    );
+    assert_eq!(o.target_chain[0].id, TENANT.to_vec());
+    assert!(o.target_chain.iter().all(|s| s.id != [0xBD; 16].to_vec()));
+    assert_eq!(
+        o.path_params,
+        [
+            dispatch::PathParam {
+                name: "plugin_binding_id".into(),
+                value: bd.to_text(),
+            },
+            dispatch::PathParam {
+                name: "field_id".into(),
+                value: "mode".into(),
+            },
+        ]
+    );
+    assert!(o.idempotency.is_none() && o.if_match.is_none());
+    assert_eq!(o.body, body.to_vec());
+    assert!(dispatch::check_request(&o).is_ok());
+}
+
+/// S2.9 G3, DENY (tenancy): a malformed or another kind's binding ID and a system principal are the concealed
+/// not-found; nothing is built, so nothing is sent.
+#[test]
+fn s29_g3_the_options_route_conceals_bad_ids_and_other_principals() {
+    let bd = BindingId::from_bytes([0xBD; 16]).unwrap().to_text();
+    let concealed = Refused::Code(err::ERR_CONCEALED_NOT_FOUND);
+    let cb = bd.replacen("bd_", "cb_", 1);
+    for bad in ["bd_zzzzzzzzzzzzzzzzzzzzzzzzzz", cb.as_str()] {
+        assert_eq!(
+            options_outer(&session(), bad, "mode", None, None, b"{}").unwrap_err(),
+            concealed,
+            "{bad}"
+        );
+    }
+    let mut system = session();
+    system.principal_home = PrincipalHome::System;
+    assert_eq!(
+        options_outer(&system, &bd, "mode", None, None, b"{}").unwrap_err(),
+        concealed
+    );
+}
+
 /// The read route of binding `binding` (its text): a request with `if_match` and `key` as the headers gave them.
 fn binding_read_outer(
     s: &VerifiedClusterSession,
@@ -1304,6 +1413,139 @@ fn s27g_the_binding_read_route_conceals_malformed_ids_and_system_principals() {
             &rid(),
         );
         assert_eq!(r.unwrap_err(), concealed, "{bad}");
+    }
+    assert_eq!(*h.calls.lock().unwrap(), 0);
+    assert!(s.forwards.lock().unwrap().is_empty());
+}
+
+/// The enable or disable route (`verb`) of tenant `tenant`'s installation `install` (both texts), with `if_match`, a
+/// key and no body.
+fn installation_outer(
+    s: &VerifiedClusterSession,
+    tenant: &str,
+    install: &str,
+    verb: &str,
+    if_match: Option<&'static str>,
+) -> Result<DispatchRequest, Refused> {
+    let path: &'static str = Box::leak(
+        format!("/v1/tenants/{tenant}/plugin-installations/{install}/{verb}").into_boxed_str(),
+    );
+    let (row, p) = nv_stx_mgmt_api::route::resolve("POST", path).unwrap();
+    assert_eq!(row.revision, RevisionRule::None, "{path}");
+    outer_request(
+        s,
+        &RouteInput {
+            row,
+            path,
+            params: &p,
+            if_match: Ok(if_match),
+            idempotency_key: Ok(Some(KEY)),
+            body: b"",
+            query: None,
+        },
+        &rid(),
+        0,
+    )
+}
+
+/// S2.7 task 3 lend, ALLOW (tenancy): the installation enable and disable routes' chain is exactly `[home tenant]`, and
+/// the installation travels only as field 6 `installation_id` in its canonical text, with the key's binding and no
+/// If-Match (the rows take none: a tag sent is not carried).
+#[test]
+fn s27ti_installation_change_routes_target_the_callers_own_installation() {
+    let t = TenantId::from_bytes(TENANT).unwrap().to_text();
+    let i = InstallationId::from_bytes([0x42; 16]).unwrap().to_text();
+    for (verb, op) in [
+        ("enable", "tenants.plugin_installations.enable"),
+        ("disable", "tenants.plugin_installations.disable"),
+    ] {
+        let o = installation_outer(&session(), &t, &i, verb, Some("\"r1\"")).unwrap();
+        assert_eq!(o.operation, op);
+        assert_eq!(o.target_chain.len(), 1);
+        assert_eq!(o.target_chain[0].kind, ScopeKind::Tenant as i32);
+        assert_eq!(o.target_chain[0].id, TENANT.to_vec());
+        assert_eq!(
+            o.path_params,
+            [dispatch::PathParam {
+                name: "installation_id".into(),
+                value: i.clone(),
+            }]
+        );
+        assert!(o.query.is_empty() && o.body.is_empty());
+        assert!(o.if_match.is_none() && o.idempotency.is_some());
+        assert!(dispatch::check_request(&o).is_ok(), "{verb}");
+    }
+}
+
+/// S2.7 task 3 lend, DENY (tenancy): another tenant's ID (well formed or not), a malformed installation ID and another
+/// kind's ID (a binding's `bd_`), and a system principal on either route are each the concealed not-found before
+/// anything is dispatched (never `AUZ_DENIED`, never a hint that the installation exists); through the whole route,
+/// nothing reaches the handler or storage.
+#[test]
+fn s27ti_installation_change_routes_conceal_other_tenants_bad_ids_and_system_principals() {
+    let concealed = Refused::Code(err::ERR_CONCEALED_NOT_FOUND);
+    let t = TenantId::from_bytes(TENANT).unwrap().to_text();
+    let other = TenantId::from_bytes([0x62; 16]).unwrap().to_text();
+    let i = InstallationId::from_bytes([0x42; 16]).unwrap().to_text();
+    let bd = i.replacen("in_", "bd_", 1);
+    let mut system = session();
+    system.principal_home = PrincipalHome::System;
+    for verb in ["enable", "disable"] {
+        for (tenant, install) in [
+            (other.as_str(), i.as_str()),
+            ("tn_zzzzzzzzzzzzzzzzzzzzzzzzzz", i.as_str()),
+            (t.as_str(), "in_zzzzzzzzzzzzzzzzzzzzzzzzzz"),
+            (t.as_str(), bd.as_str()),
+        ] {
+            assert_eq!(
+                installation_outer(&session(), tenant, install, verb, None).unwrap_err(),
+                concealed,
+                "{verb} {tenant} {install}"
+            );
+        }
+        assert_eq!(
+            installation_outer(&system, &t, &i, verb, None).unwrap_err(),
+            concealed,
+            "{verb}"
+        );
+    }
+    let h = Arc::new(Handler {
+        nested: Vec::new(),
+        answer: Ok(stored()),
+        relayed: Mutex::new(Vec::new()),
+        calls: Mutex::new(0),
+        roles: Mutex::new(Vec::new()),
+        method: dispatch::METHOD_METADATA_DISPATCH,
+    });
+    let s = Arc::new(Storage {
+        forwards: Mutex::new(Vec::new()),
+        answer: Ok(stored()),
+    });
+    let d = ClusterDispatch::new(
+        Arc::clone(&h) as Arc<dyn RouteHandler>,
+        Arc::clone(&s) as Arc<dyn StorageScc>,
+    );
+    for path in [
+        format!("/v1/tenants/{other}/plugin-installations/{i}/enable"),
+        format!("/v1/tenants/{t}/plugin-installations/in_zzzzzzzzzzzzzzzzzzzzzzzzzz/disable"),
+    ] {
+        let path: &'static str = Box::leak(path.into_boxed_str());
+        let (row, p) = nv_stx_mgmt_api::route::resolve("POST", path).unwrap();
+        let r = d.run(
+            &session(),
+            no_reresolve,
+            &RouteInput {
+                row,
+                path,
+                params: &p,
+                if_match: Ok(None),
+                idempotency_key: Ok(Some(KEY)),
+                body: b"",
+                query: None,
+            },
+            &rid(),
+        );
+        assert_eq!(r.unwrap_err(), concealed, "{path}");
     }
     assert_eq!(*h.calls.lock().unwrap(), 0);
     assert!(s.forwards.lock().unwrap().is_empty());
@@ -2300,6 +2542,184 @@ fn s418_t21d3b_the_backup_202_names_the_checkpoint_in_location() {
     );
 }
 
+/// S4.18 T4-1c (the verify binding, condition 3, extended to the restore routes). ALLOW: inside each restore route its
+/// own inner operation only, relayed under origin `(0x0101, "cp-005", digest)`. DENY (violation, nothing relayed):
+/// another restore route's inner operation, the backup open inside the restore create, and each restore inner
+/// operation inside the backup create.
+#[test]
+fn s418_t41_a_restore_inner_operation_is_relayed_only_inside_its_own_route() {
+    let create = row_as(ProviderRole::Backup, dispatch::OPERATION_RESTORES_CREATE);
+    let get = row_as(ProviderRole::Backup, dispatch::OPERATION_RESTORES_GET);
+    let abort = row_as(ProviderRole::Backup, dispatch::OPERATION_RESTORES_ABORT);
+    let backups = row_as(ProviderRole::Backup, dispatch::OPERATION_BACKUPS_CREATE);
+    for (row, op) in [
+        (create, dispatch::OPERATION_RESTORE_CREATE),
+        (get, dispatch::OPERATION_RESTORE_GET),
+        (abort, dispatch::OPERATION_RESTORE_ABORT),
+    ] {
+        let nested = metadata_of(&outer_for(row), op);
+        let (r, h, s) = run_nested(
+            row,
+            dispatch::METHOD_METADATA_DISPATCH,
+            nested.encode_to_vec(),
+            stored(),
+        );
+        assert!(r.is_ok(), "{op}: {r:?}");
+        assert!(
+            matches!(
+                h.relayed.lock().unwrap().as_slice(),
+                [NestedAnswer::Respond(Ok(_))]
+            ),
+            "{op}"
+        );
+        let f = s.forwards.lock().unwrap();
+        let [(_, _, bytes, origin)] = f.as_slice() else {
+            panic!("{op}: {}", f.len())
+        };
+        assert_eq!(bytes, &nested.encode_to_vec(), "{op}");
+        assert_eq!(
+            (origin.provider_code, origin.provider.as_str()),
+            (0x0101, "cp-005")
+        );
+    }
+    for (row, op) in [
+        (create, dispatch::OPERATION_RESTORE_ABORT),
+        (create, dispatch::OPERATION_RESTORE_GET),
+        (create, dispatch::OPERATION_BACKUP_OPEN),
+        (get, dispatch::OPERATION_RESTORE_CREATE),
+        (abort, dispatch::OPERATION_RESTORE_CREATE),
+        (abort, dispatch::OPERATION_RESTORE_GET),
+        (backups, dispatch::OPERATION_RESTORE_CREATE),
+        (backups, dispatch::OPERATION_RESTORE_ABORT),
+    ] {
+        let (_, h, s) = run_nested(
+            row,
+            dispatch::METHOD_METADATA_DISPATCH,
+            metadata_of(&outer_for(row), op).encode_to_vec(),
+            stored(),
+        );
+        assert!(
+            matches!(
+                h.relayed.lock().unwrap().as_slice(),
+                [NestedAnswer::Violation(_)]
+            ),
+            "{} / {op}",
+            row.operation.0
+        );
+        assert!(s.forwards.lock().unwrap().is_empty(), "{op}");
+    }
+}
+
+/// S4.18 T4-1c. ALLOW: the restore create's 202 is answered with `Location` = the request path + `/` + the planned
+/// restore's ID; the get and abort carry `{restore_id}` as field 6. DENY: a 202 naming no restore is outcome unknown
+/// (the key fingerprint), never a 202 without its `Location`; a body over the row's 1024 bytes is 413 before any
+/// dispatch; a `{restore_id}` text that is no `RestoreId` is the concealed not-found before any dispatch.
+#[test]
+fn s418_t41_the_restore_202_names_the_restore_in_location() {
+    let path = "/v1/namespaces/ns_01h00000000000000000000035/restores";
+    let (row, p) = nv_stx_mgmt_api::route::resolve("POST", path).unwrap();
+    let rd = nv_stx_types::id::RestoreId::from_bytes([0xD1; 16])
+        .unwrap()
+        .to_text();
+    let run = |answer: String, body: &[u8]| {
+        let h = Arc::new(Handler {
+            nested: Vec::new(),
+            answer: Ok(DispatchResponse {
+                status: 202,
+                body: answer.into_bytes(),
+                etag_revision: None,
+                audit_ref: vec![0xA5; 40],
+            }),
+            relayed: Mutex::new(Vec::new()),
+            calls: Mutex::new(0),
+            roles: Mutex::new(Vec::new()),
+            method: dispatch::METHOD_METADATA_DISPATCH,
+        });
+        let s = Arc::new(Storage {
+            forwards: Mutex::new(Vec::new()),
+            answer: Ok(stored()),
+        });
+        let d = ClusterDispatch::new(
+            Arc::clone(&h) as Arc<dyn RouteHandler>,
+            s as Arc<dyn StorageScc>,
+        );
+        let r = d.run(
+            &session(),
+            no_reresolve,
+            &RouteInput {
+                row,
+                path,
+                params: &p,
+                if_match: Ok(None),
+                idempotency_key: Ok(Some(KEY)),
+                body,
+                query: None,
+            },
+            &rid(),
+        );
+        (r, *h.calls.lock().unwrap())
+    };
+    let body = br#"{"policy_id":"bp_01h00000000000000000000036"}"#;
+    let answer = format!(r#"{{"restore_id":"{rd}","state":"planned"}}"#);
+    match run(answer.clone(), body) {
+        (Ok(Routed::Located(202, b, location)), 1) => {
+            assert_eq!(b, answer.into_bytes());
+            assert_eq!(location, format!("{path}/{rd}"));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        run(r#"{"state":"planned"}"#.into(), body).0,
+        Err(Refused::Unknown(_))
+    ));
+    // nv-stx3's condition (a): over the row's bound is refused before anything is dispatched
+    let big = vec![b' '; dispatch::RESTORE_CREATE_MAX_BODY_BYTES + 1];
+    let (r, calls) = run(String::new(), &big);
+    assert_eq!(r.err(), Some(Refused::Status(err::ERR_LIMIT_EXCEEDED, 413)));
+    assert_eq!(calls, 0);
+    for (method, tail) in [("GET", ""), ("POST", "/abort")] {
+        let good = format!("{path}/{rd}{tail}");
+        let (g, gp) = nv_stx_mgmt_api::route::resolve(method, &good).unwrap();
+        let o = outer_request(
+            &session(),
+            &RouteInput {
+                row: g,
+                path: &good,
+                params: &gp,
+                if_match: Ok(None),
+                idempotency_key: Ok((method == "POST").then_some(KEY)),
+                body: b"",
+                query: None,
+            },
+            &rid(),
+            0,
+        )
+        .unwrap();
+        assert_eq!(o.path_param("restore_id"), Some(rd.as_str()), "{method}");
+        let bad = format!("{path}/rd_x{tail}");
+        let (g, gp) = nv_stx_mgmt_api::route::resolve(method, &bad).unwrap();
+        let refused = outer_request(
+            &session(),
+            &RouteInput {
+                row: g,
+                path: &bad,
+                params: &gp,
+                if_match: Ok(None),
+                idempotency_key: Ok((method == "POST").then_some(KEY)),
+                body: b"",
+                query: None,
+            },
+            &rid(),
+            0,
+        );
+        assert_eq!(
+            refused.err(),
+            Some(Refused::Code(err::ERR_CONCEALED_NOT_FOUND)),
+            "{method}"
+        );
+    }
+}
+
 /// S4.7 slice 5: the `If-Match` rule is the row's. ALLOW: the role-binding create row (`revision: none`) dispatches
 /// with no `If-Match`, field 8 unset, and a tag the client sent anyway is not carried. DENY: the profile row still
 /// refuses a missing one (428), and several tags are refused on either row (412).
@@ -2971,6 +3391,59 @@ fn s623_m9_2b_only_a_system_principal_drains_or_removes() {
     assert!(matches!(r.unwrap_err(), Refused::Unknown(_)));
 }
 
+/// S4.19 T3: the bucket ownership row's outer dispatch. ALLOW: the chain is the namespace's `[tenant, namespace]` with
+/// the session's home tenant, `bucket_id` rides as field 6 in its canonical text, If-Match `"r1"` is revision 1 and the
+/// key is bound. DENY, nothing built: a `bucket_id` that names no BucketId is the concealed not-found; a missing key is
+/// `ERR_IDEMPOTENCY_KEY_REQUIRED`.
+#[test]
+fn s419_t3_the_ownership_dispatch_carries_the_bucket_as_field_6() {
+    let bucket = nv_stx_types::id::BucketId::from_bytes([0x3B; 16])
+        .unwrap()
+        .to_text();
+    let path: &'static str = Box::leak(
+        format!("/v1/namespaces/ns_01h00000000000000000000035/buckets/{bucket}/ownership")
+            .into_boxed_str(),
+    );
+    let (row, p) = nv_stx_mgmt_api::route::resolve("POST", path).unwrap();
+    let p: &'static [(&'static str, &'static str)] = Box::leak(p.into_boxed_slice());
+    assert_eq!(row.operation.0, "namespaces.buckets.ownership.transfer");
+    let body = br#"{"new_owner_principal_id":"pr_01h0000000000000000000005b"}"#;
+    let input = |key: Option<&'static str>,
+                 path: &'static str,
+                 p: &'static [(&'static str, &'static str)]| RouteInput {
+        row,
+        path,
+        params: p,
+        if_match: Ok(Some("\"r1\"")),
+        idempotency_key: Ok(key),
+        body,
+        query: None,
+    };
+    let o = outer_request(&session(), &input(Some(KEY), path, p), &rid(), 0).unwrap();
+    assert_eq!(o.target_chain.len(), 2);
+    assert_eq!(o.target_chain[0].id, TENANT.to_vec());
+    assert_eq!(o.path_param("bucket_id"), Some(bucket.as_str()));
+    assert_eq!(o.path_params.len(), 1);
+    assert_eq!(o.if_match, Some(1));
+    assert!(o.idempotency.is_some());
+    assert_eq!(o.body, body.to_vec());
+    assert!(dispatch::check_request(&o).is_ok());
+    assert_eq!(
+        outer_request(&session(), &input(None, path, p), &rid(), 0).unwrap_err(),
+        Refused::Code(err::ERR_IDEMPOTENCY_KEY_REQUIRED)
+    );
+    let bad_path = "/v1/namespaces/ns_01h00000000000000000000035/buckets/bk_NOPE/ownership";
+    let bad_p: &'static [(&'static str, &'static str)] = Box::leak(
+        nv_stx_mgmt_api::route::resolve("POST", bad_path)
+            .unwrap()
+            .1
+            .into_boxed_slice(),
+    );
+    assert_eq!(
+        outer_request(&session(), &input(Some(KEY), bad_path, bad_p), &rid(), 0).unwrap_err(),
+        Refused::Code(err::ERR_CONCEALED_NOT_FOUND)
+    );
+}
 /// (S4.19 T3 user grant; nv-stx7's ruling 2) ALLOW: `PATCH /v1/tenants/{tenant_id}/users/{user_id}/limits` for the
 /// session's home tenant builds the chain `[tenant]` and carries the user as field 6 (`user_id`, canonical text), with
 /// If-Match and field 9. DENY, nothing dispatched: another tenant's path, an unparseable tenant and an unparseable user

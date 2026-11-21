@@ -57,6 +57,7 @@ fn args(package: PathBuf, ctl: String, instance: Option<&str>, key: Option<&str>
         instance: instance.map(str::to_owned),
         bucket: Some(binding::Bucket::parse("ns_1/bk_1").unwrap()),
         deadline_ms: Some(50),
+        config: None,
         cluster: v(&["--profile", "cl"]),
         wait_s: 60,
         key: key.map(str::to_owned),
@@ -146,10 +147,13 @@ fn session_form_arguments() {
         "ns_1/bk_1",
         "--deadline-ms",
         "250",
+        "--config",
+        "/k/s.json",
         "--cluster-profile",
         "cl",
     ]))
     .unwrap();
+    assert_eq!(a.config.as_deref(), Some(Path::new("/k/s.json")));
     assert_eq!(
         (a.session.as_str(), a.target.as_str(), a.wait_s),
         ("ds_9", "nd_1", 30)
@@ -337,6 +341,11 @@ fn a_missing_bucket_is_refused_before_anything_is_done() {
             "provider with cluster flags",
             vec!["--instance", "cp-023", "--cluster-profile", "cl"],
             "--cluster-profile",
+        ),
+        (
+            "provider with binding settings",
+            vec!["--instance", "cp-023", "--config", "/k/s.json"],
+            "--config",
         ),
         (
             "deadline 0",
@@ -720,6 +729,102 @@ fn a_binding_refusal_is_a_failure_with_the_cards_code() {
         assert!(
             !argv.contains(after),
             "{name}: nothing after the refusal: {argv}"
+        );
+    }
+}
+
+/// S2.6 run 14, ALLOW: `--config` carries the binding's settings in the create body as `settings`, one JSON object
+/// (pdk-probe's required `mode` and `max_id_len`), canonical (RFC 8785, as storage stores them), next to the unchanged
+/// members. Storage's half, that this body is admitted against pdk-probe's packed descriptor and the body without
+/// `settings` is refused, is `scc_metadata::descriptor::tests::s26_a_dev_session_bind_body_is_admitted_with_its_settings`
+/// in nv-stx-storage. Without `--config` the body has no `settings` member (the whole-body check of
+/// `a_plugin_installs_through_the_session_and_polls_to_active`).
+#[test]
+fn a_config_file_carries_the_bindings_settings_in_the_create_body() {
+    let d = scratch("settings");
+    let cfg = d.join("settings.json");
+    std::fs::write(&cfg, r#"{"mode": "enforce", "max_id_len": 256}"#).unwrap();
+    let mut a = args(fixture(PLUGIN), bind_stub(&d, BOUND), None, Some(KEY));
+    a.config = Some(cfg);
+    let out = run(&a).unwrap();
+    assert_eq!(out["binding_state"], "active");
+    let raw = std::fs::read_to_string(d.join("body.json")).unwrap();
+    assert!(
+        raw.contains(r#""settings":{"max_id_len":256,"mode":"enforce"}"#),
+        "{raw}"
+    );
+    let body: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        body,
+        json!({
+            "installation_id": "in_4",
+            "release_digest": PLUGIN_DIGEST,
+            "settings": {"mode": "enforce", "max_id_len": 256},
+            "subscriptions": [
+                {"hook": "put.admit", "mode": "sync", "required": true, "deadline_ms": 50},
+                {"hook": "object.validate", "mode": "job", "required": true},
+                {"hook": "object.committed", "mode": "async", "required": false},
+                {"hook": "get.completed", "mode": "best-effort", "required": false},
+            ],
+        })
+    );
+}
+
+/// S2.6 run 14, DENY: a `--config` that is not one strict JSON object (an array, not JSON, a duplicate key) is refused
+/// before any console or cluster call, naming the option.
+#[test]
+fn a_config_that_is_not_one_json_object_is_refused_before_any_call() {
+    for (name, text) in [
+        ("array", "[1]"),
+        ("not json", "{mode"),
+        ("duplicate key", r#"{"mode": "enforce", "mode": "observe"}"#),
+    ] {
+        let d = scratch(&format!("badcfg-{}", name.replace(' ', "-")));
+        let cfg = d.join("settings.json");
+        std::fs::write(&cfg, text).unwrap();
+        let mut a = args(fixture(PLUGIN), bind_stub(&d, BOUND), None, Some(KEY));
+        a.config = Some(cfg);
+        let f = run(&a).unwrap_err();
+        assert_eq!(f.kind, ErrorKind::ValidationFailed, "{name}: {}", f.detail);
+        assert!(f.detail.contains("--config"), "{name}: {}", f.detail);
+        assert!(!d.join("ctl.argv").exists(), "{name}: no call");
+    }
+}
+
+/// S2.6 run 14, DENY: the card's 422 `MGT_FIELD_INVALID` to a create sent without settings (a release whose binding
+/// schema has required fields checks absent settings as `{}`) is still the card's failure, and its text names
+/// `--config`; the same refusal of a create that carried settings does not.
+#[test]
+fn a_settings_refusal_names_config_only_when_none_were_sent() {
+    let invalid = r#"echo '{"type": "urn:nv-stx:problem:validation_failed", "status": 422, "code": "validation_failed", "detail_code": "MGT_FIELD_INVALID"}'; exit 2"#;
+    for sent in [false, true] {
+        let d = scratch(&format!("hint-{sent}"));
+        let ctl = bind_stub(
+            &d,
+            Binding {
+                create: invalid,
+                ..BOUND
+            },
+        );
+        let mut a = args(fixture(PLUGIN), ctl, None, Some(KEY));
+        if sent {
+            let cfg = d.join("settings.json");
+            std::fs::write(&cfg, r#"{"mode": "enforce"}"#).unwrap();
+            a.config = Some(cfg);
+        }
+        let f = run(&a).unwrap_err();
+        assert_eq!(
+            (f.kind, f.effect),
+            (ErrorKind::ValidationFailed, Effect::None),
+            "{}",
+            f.detail
+        );
+        assert!(f.detail.contains("MGT_FIELD_INVALID"), "{}", f.detail);
+        assert_eq!(
+            f.detail.contains("--config <file.json>"),
+            !sent,
+            "settings sent {sent}: {}",
+            f.detail
         );
     }
 }

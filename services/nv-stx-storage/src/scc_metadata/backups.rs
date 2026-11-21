@@ -1,7 +1,8 @@
 //! S4.18 T2-1d-3b: storage's answers to CP-005's two backup inner operations (host method 0x0101), each relayed by the
 //! agent only inside its own route (`nv_stx_mgmt_api::dispatch::BOUND_INNER_OPERATIONS`). Backups cover
-//! unencrypted namespaces, inline and pool-stored objects; namespaces with encrypted objects or encryption profiles are
-//! refused until slice e-2.
+//! every namespace as a Full; encrypted objects are copied as ciphertext and the key versions they need are kept while
+//! the backup is held; backup encryption is not offered (policies are explicit none); a namespace with superseding key
+//! envelopes (0x26) is refused until their codec exists.
 //!
 //! **`metadata.backup.open`** (`POST /v1/namespaces/{namespace_id}/backups`, audit code 118), in this order, each
 //! refusal before anything after it is read or written:
@@ -26,6 +27,14 @@
 //!    answered `ERR_REVISION_CONFLICT` (412, nothing written, the open checkpoint logged): `BAK_CHECKPOINT_OPEN` is no
 //!    registered code (SEAM-20), so the registered code of its class answers, as `crate::recovery_methods` answers
 //!    §6.1 names. `MD_AMBIGUOUS_COMMIT` carries the CommitId.
+//! 8. **A stranded ticket** (S4.18, XO 21 Nov: a node lost or restarted mid-build leaves its ticket open, and no other
+//!    node can close it). On `Busy`, before answering 412, the kernel asks CP-019 to abandon that open ticket for
+//!    expiry (`AbandonCause::Expired`, [`BackupOps::abandon_expired`]): CP-019 abandons it only once its snapshot lease
+//!    no longer protects its barrier (`BAK_SNAPSHOT_FENCED`, the `bak.checkpoint.abandoned` row, actor
+//!    `nv-stx-storage`, under its own CommitId) and answers `StillLeased` otherwise. `Abandoned` or `NotOpen` (another
+//!    node closed it first) retries the open ONCE with the same request and IDs (the first open wrote nothing);
+//!    `StillLeased`, a failed abandon and a second `Busy` answer the 412 above. Two nodes racing it get one 202: the
+//!    ticket is one compare-and-set row.
 //!
 //! **`metadata.backup.get`** (`GET /v1/namespaces/{namespace_id}/backups/{checkpoint_id}`, no audit): the request
 //! (fields 4 and 14, body `{"checkpoint_id"}`), admission and deadline, then CP-019's `read_backup_checkpoint` (the
@@ -33,7 +42,9 @@
 //! `ERR_CONCEALED_NOT_FOUND`), answered `200` with the row's held fields ([`view`]). A store failure is
 //! `AUZ_DEPENDENCY_UNAVAILABLE`, quorum loss `MD_QUORUM_UNAVAILABLE`; never not-found.
 
-use nv_stx_cp_019_tikv_metadata::backup_ticket::{OpenFacts, TicketOpen, TicketRequest};
+use nv_stx_cp_019_tikv_metadata::backup_ticket::{
+    AbandonCause, ClosedFacts, OpenFacts, TicketClose, TicketOpen, TicketRequest,
+};
 use nv_stx_cp_019_tikv_metadata::lb_adapter::backup_read::{CheckpointAsk, PolicyAsk};
 use nv_stx_cp_019_tikv_metadata::namespace_profile::ProfileIdempotency;
 use nv_stx_errors::{ErrorCode, auz, err, md};
@@ -265,6 +276,58 @@ pub(crate) trait BackupOps {
     /// # Errors
     /// The registered code to answer.
     fn checkpoint(&self, ask: &CheckpointAsk) -> Result<Option<Checkpoint>, ErrorCode>;
+    /// CP-019's `abandon_backup_ticket` of `ask.checkpoint`, `ask.policy`'s open ticket, for expiry
+    /// (`AbandonCause::Expired`) under a `BackupTicket` scope of the kernel's grant self-marked with a fresh CommitId
+    /// (module docs step 8).
+    ///
+    /// # Errors
+    /// The grant's or CP-019's error (nothing written).
+    fn abandon_expired(&self, ask: &Stranded) -> Result<TicketClose, MdError>;
+}
+
+/// A policy's open ticket the open found (module docs step 8), and the facts of its abandon's audit row.
+pub(crate) struct Stranded {
+    pub(crate) scope: NamespaceScope,
+    pub(crate) deadline: nv_stx_errors::Deadline,
+    pub(crate) policy: BackupPolicyId,
+    pub(crate) checkpoint: CheckpointId,
+    pub(crate) boot_epoch: u32,
+    pub(crate) now_ns: i64,
+}
+
+/// Module docs step 8: whether `ask`'s ticket is closed (abandoned for expiry now, or already closed), so the open is
+/// retried once.
+fn closed_stranded<O: BackupOps>(ops: &O, ask: &Stranded) -> bool {
+    // SEAM-24 INV-BAK-05: an expired snapshot lease ends the attempt; CP-019 abandons only a ticket whose lease no
+    // longer protects its barrier, so a live build is never cut
+    match ops.abandon_expired(ask) {
+        Ok(TicketClose::Abandoned { audit }) => {
+            tracing::warn!(
+                open = %ask.checkpoint.to_text(),
+                audit.partition = audit.partition,
+                audit.commit_order = audit.commit_order,
+                "SCC backup open: the policy's open checkpoint had no snapshot lease left (its build was lost); \
+                 abandoned, the open is retried once"
+            );
+            true
+        }
+        Ok(TicketClose::NotOpen) => {
+            tracing::info!(
+                open = %ask.checkpoint.to_text(),
+                "SCC backup open: the policy's open checkpoint was closed meanwhile; the open is retried once"
+            );
+            true
+        }
+        Ok(TicketClose::StillLeased) => false,
+        Err(e) => {
+            tracing::warn!(
+                code = %e.code(),
+                open = %ask.checkpoint.to_text(),
+                "SCC backup open: the expiry abandon of the policy's open checkpoint failed; refused"
+            );
+            false
+        }
+    }
 }
 
 /// The CP-019 read failure as these operations answer it.
@@ -410,7 +473,22 @@ pub(crate) fn open<O: BackupOps>(
         attempt: ids.attempt,
         idem: &idem,
     };
-    match ops.open_ticket(input.scope, ids.commit, deadline, req, &event) {
+    let mut answer = ops.open_ticket(input.scope, ids.commit, deadline, req, &event);
+    if let Ok((TicketOpen::Busy { open }, _)) = &answer {
+        let stranded = Stranded {
+            scope: input.scope,
+            deadline,
+            policy: input.policy,
+            checkpoint: *open,
+            boot_epoch,
+            now_ns: occurred_unix_ns,
+        };
+        if closed_stranded(ops, &stranded) {
+            // module docs step 8: once, with the same request and IDs (the busy open wrote nothing)
+            answer = ops.open_ticket(input.scope, ids.commit, deadline, req, &event);
+        }
+    }
+    match answer {
         Ok((TicketOpen::Opened(o), epoch)) => {
             tracing::info!(
                 seq = o.seq,
@@ -669,6 +747,57 @@ impl BackupOps for super::ProductHandler {
                 ),
             )
             .map_err(|e| store_code(&e))
+    }
+    fn abandon_expired(&self, ask: &Stranded) -> Result<TicketClose, MdError> {
+        use crate::recovery_methods::port::{AuditAt, abandoned_details, checkpoint_audit};
+        use nv_stx_telemetry::audit::kinds::BAK_CHECKPOINT_ABANDONED;
+        let fail = |c: ErrorCode| nv_stx_errors::NvStxError::builder(c).build();
+        let live = self.live(ask.scope).map_err(fail)?;
+        let policy_generation = live
+            .namespace
+            .as_ref()
+            .map(|n| n.policy_generation.get())
+            .ok_or_else(|| fail(err::ERR_CONCEALED_NOT_FOUND))?;
+        // SEAM-03 INV-MD-02: the scope comes only from the kernel's grant on the live view, as the open's
+        let grant = nv_stx_kernel::authority::mint_backup_policy_grant(
+            &live,
+            &self.local,
+            ask.scope,
+            ask.deadline,
+        )
+        .map_err(|_| fail(err::ERR_CONCEALED_NOT_FOUND))?;
+        let commit = nv_stx_kernel::ids::mint::<
+            nv_stx_kernel::ids::Storage,
+            nv_stx_types::id::CommitKind,
+        >(&mut crate::exec::entropy::OsEntropy::new())
+        .map_err(nv_stx_errors::NvStxError::from)?;
+        let md_scope =
+            nv_stx_metadata::authority::MetadataScope::for_backup_ticket(grant, commit, None);
+        let at = AuditAt {
+            node: self.node(),
+            boot_epoch: ask.boot_epoch,
+            now_ns: ask.now_ns,
+            commit,
+            policy_generation,
+        };
+        let ck = *ask.checkpoint.as_bytes();
+        self.rt
+            .block_on(self.authority.authority().abandon_backup_ticket(
+                &md_scope,
+                ask.policy,
+                ask.checkpoint,
+                AbandonCause::Expired,
+                |f: &ClosedFacts| {
+                    // SEAM-18 INV-TEL-02: bak.checkpoint.abandoned commits with the Abandoned row or not at all
+                    checkpoint_audit(
+                        &at,
+                        ask.scope,
+                        BAK_CHECKPOINT_ABANDONED,
+                        &ck,
+                        abandoned_details(f),
+                    )
+                },
+            ))
     }
 }
 

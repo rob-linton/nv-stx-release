@@ -53,6 +53,8 @@ pub mod destination;
 pub mod backup_policy;
 // BackupRecord 0xB0 kinds 0x03 BackupState and 0x04 Checkpoint (SEAM-24 §3.3; S4.18 T2-1b; pilot 0x0341/0x0342).
 pub mod backup_state;
+// BackupRecord 0xB0 kinds 0x06 RestoreRecord and 0x0D RestoreHead (SEAM-24 §3.14.2; S4.18 T4-1b; pilot 0x034F/0x0350).
+pub mod restore;
 // S3.5 slice 2 (SEAM-16 §3.17): a derived output's lineage record, DerivedArtifact 0x17 (pilot schema 0x0335).
 pub mod derived_artifact;
 // KMS slice 2e: a namespace's default bucket encryption, NamespaceSecurityProfile 0xC0 (partial v1; pilot schema
@@ -72,6 +74,9 @@ pub mod tenant_record;
 pub mod tenant_name_index;
 // P9 9b-3: the shared pure builder of a new tenant's 0x01, 0x02 and root 0x04 rows (bootstrap T1 and S1.18).
 pub mod tenant_create;
+// S3.6 slice 1b: the NamespaceOwnership infrastructure 0x02 and NamespaceNameIndex administrative 0x2E bodies (schemas
+// 0x034C, 0x034D, SEAM-03 owner nv-stx5) a super administrator's namespace create writes, and its inner dispatch body.
+pub mod namespace_create;
 // S1.18 cluster-session issuer (codecs slice): the product realm's local account rows, PrincipalByLoginName 0x05,
 // LocalCredential 0x25 and ProductRealm 0x03 (pilot schemas 0x0336-0x0338); P9 9b-3 writes the root's, a later S1.18
 // slice reads them.

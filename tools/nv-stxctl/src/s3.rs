@@ -14,7 +14,9 @@
 //! - `--credentials` is the bed's `s3obj.read_creds` file (`access_key_id=` and `secret_access_key=` lines): a regular
 //!   file of mode 0600 or stricter that the caller owns ([`crate::remote::read_secret_file`]). The secret is never
 //!   taken from argv or the environment, and it, the signing key, the canonical request, the string to sign and the
-//!   `Authorization` header are never printed or logged.
+//!   `Authorization` header are never printed or logged. `--credentials-ssm <name>` (S2.19 slice 2, every S3 verb,
+//!   [`credentials_source`]) reads the same lines through the `default_profile`'s `ssm_helper` on the operator host
+//!   instead ([`crate::secrets`]); exactly one of the two is given.
 //! - Arguments are checked before any connection: the release is exactly 64 lowercase hex digits, the grant a
 //!   canonical SEAM-02 `DestinationGrantId`, the bucket a SEAM-02 `BucketName`.
 //! - Any other answer is one stderr line: the HTTP status, the S3 `<Code>` and `x-nv-stx-error-code` when present and
@@ -45,11 +47,12 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use crate::remote::{
     EXIT_INTERNAL, EXIT_USAGE, Failure, OwnerCheck, read_secret_file, transport_exit,
 };
+use crate::secrets::SecretSource;
 
 /// The usage lines.
 pub(crate) const USAGE: &str = "usage: nv-stxctl grant create --endpoint <host>:<port> --sni <name> --ca <ca.pem> --credentials <file> --bucket <name> --release <64 hex> [--output json]\n       \
      nv-stxctl grant revoke --endpoint <host>:<port> --sni <name> --ca <ca.pem> --credentials <file> --bucket <name> --grant <gt_…>\n       \
-     (--credentials: a 0600 file of access_key_id= and secret_access_key= lines)";
+     (--credentials: a 0600 file of access_key_id= and secret_access_key= lines; or --credentials-ssm <parameter>: the same lines through the default profile's ssm_helper on the operator host)";
 /// SEAM-07 `signing_region` (OD-S3-06).
 const REGION: &str = "us-east-1";
 const SERVICE: &str = "s3";
@@ -81,7 +84,8 @@ pub(crate) struct Grant {
     pub(crate) port: u16,
     pub(crate) sni: String,
     pub(crate) ca: PathBuf,
-    pub(crate) credentials: PathBuf,
+    /// `--credentials <file>` or `--credentials-ssm <name>` (S2.19 slice 2).
+    pub(crate) credentials: SecretSource,
     pub(crate) bucket: String,
     pub(crate) op: GrantOp,
     pub(crate) json: bool,
@@ -109,11 +113,40 @@ fn release_digest(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Parses `grant create|revoke …`.
+/// Parses `grant create|revoke …` with no SSM helper.
 ///
 /// # Errors
 /// A usage message; nothing is read or sent.
+#[cfg(test)]
 pub(crate) fn parse_argv(argv: &[&str]) -> Result<Grant, String> {
+    parse_argv_with(argv, None)
+}
+
+/// The credentials an S3 verb names (S2.19 slice 2): `--credentials <file>` or `--credentials-ssm <name>`, exactly one;
+/// `helper` is the default profile's `ssm_helper`.
+///
+/// # Errors
+/// A usage message prefixed by `label`, never echoing a value.
+pub(crate) fn credentials_source(
+    label: &str,
+    file: Option<&str>,
+    ssm: Option<&str>,
+    helper: Option<&Path>,
+) -> Result<SecretSource, String> {
+    crate::secrets::source("--credentials", file, "--credentials-ssm", ssm, helper)
+        .map_err(|e| format!("{label}: {e}"))?
+        .ok_or_else(|| {
+            format!(
+                "{label}: --credentials is required (a 0600 file), or --credentials-ssm <parameter> instead"
+            )
+        })
+}
+
+/// Parses `grant create|revoke …`; `helper` is the default profile's `ssm_helper`, which `--credentials-ssm` needs.
+///
+/// # Errors
+/// A usage message; nothing is read or sent.
+pub(crate) fn parse_argv_with(argv: &[&str], helper: Option<&Path>) -> Result<Grant, String> {
     let (create, rest) = match argv {
         ["grant", "create", rest @ ..] => (true, rest),
         ["grant", "revoke", rest @ ..] => (false, rest),
@@ -128,6 +161,7 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Grant, String> {
                 "--sni",
                 "--ca",
                 "--credentials",
+                "--credentials-ssm",
                 "--bucket",
                 "--release",
                 "--output",
@@ -138,6 +172,7 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Grant, String> {
                 "--sni",
                 "--ca",
                 "--credentials",
+                "--credentials-ssm",
                 "--bucket",
                 "--grant",
             ]
@@ -153,13 +188,8 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Grant, String> {
             .ok_or_else(|| format!("grant: {flag} needs a value"))?;
         flags.push((flag, value));
     }
-    let get = |f: &str| {
-        flags
-            .iter()
-            .find(|(n, _)| *n == f)
-            .map(|(_, v)| *v)
-            .ok_or_else(|| format!("grant: {f} is required"))
-    };
+    let find = |f: &str| flags.iter().find(|(n, _)| *n == f).map(|(_, v)| *v);
+    let get = |f: &str| find(f).ok_or_else(|| format!("grant: {f} is required"));
     let (host, port) =
         endpoint(get("--endpoint")?).ok_or("grant: --endpoint must be <host>:<port>")?;
     let sni = get("--sni")?;
@@ -191,7 +221,12 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Grant, String> {
         port,
         sni: sni.to_owned(),
         ca: PathBuf::from(get("--ca")?),
-        credentials: PathBuf::from(get("--credentials")?),
+        credentials: credentials_source(
+            "grant",
+            find("--credentials"),
+            find("--credentials-ssm"),
+            helper,
+        )?,
         bucket: bucket.to_owned(),
         op,
         json,
@@ -212,8 +247,33 @@ pub(crate) struct Credentials {
 /// A message naming the file, never its content.
 pub(crate) fn load_credentials(path: &Path, owned: &OwnerCheck) -> Result<Credentials, String> {
     let text = Secret::new(read_secret_file(path, owned)?);
+    parse_credentials(text.expose(), &path.display().to_string())
+}
+
+/// The credentials `src` names: [`load_credentials`] for a file; for `--credentials-ssm` (S2.19 slice 2) the same lines
+/// from the profile's `ssm_helper` over a pipe ([`crate::secrets::fetch`]), under the same content rule.
+///
+/// # Errors
+/// A message naming the file or the parameter, never a value.
+pub(crate) fn load_credentials_from(
+    src: &SecretSource,
+    owned: &OwnerCheck,
+) -> Result<Credentials, String> {
+    match src {
+        SecretSource::File(path) => load_credentials(path, owned),
+        SecretSource::Ssm(r) => {
+            let value = crate::secrets::fetch(r)?;
+            // `fetch` holds the value to UTF-8
+            let text = std::str::from_utf8(&value.0).unwrap_or("");
+            parse_credentials(text, &src.shown())
+        }
+    }
+}
+
+/// The `access_key_id=` and `secret_access_key=` lines of `text`; `shown` names its source in the refusal.
+fn parse_credentials(text: &str, shown: &str) -> Result<Credentials, String> {
     let (mut akid, mut secret) = (None, None);
-    for line in text.expose().lines() {
+    for line in text.lines() {
         match line.trim().split_once('=') {
             Some(("access_key_id", v)) => akid = Some(v),
             Some(("secret_access_key", v)) => secret = Some(v),
@@ -227,8 +287,7 @@ pub(crate) fn load_credentials(path: &Path, owned: &OwnerCheck) -> Result<Creden
             secret: Secret::new(s),
         }),
         _ => Err(format!(
-            "{} must hold access_key_id= and secret_access_key= lines of visible ASCII",
-            path.display()
+            "{shown} must hold access_key_id= and secret_access_key= lines of visible ASCII"
         )),
     }
 }
@@ -639,7 +698,7 @@ pub(crate) fn run(g: &Grant, owned: &OwnerCheck, out: &mut impl Write, err: &mut
             return EXIT_USAGE;
         }
     };
-    let creds = match load_credentials(&g.credentials, owned) {
+    let creds = match load_credentials_from(&g.credentials, owned) {
         Ok(c) => c,
         Err(e) => {
             let _ = writeln!(err, "nv-stxctl: {e}");
@@ -691,9 +750,14 @@ pub(crate) fn run(g: &Grant, owned: &OwnerCheck, out: &mut impl Write, err: &mut
     }
 }
 
-/// `main`'s entry: parse, then run.
-pub(crate) fn cli(argv: &[&str], out: &mut impl Write, err: &mut impl Write) -> u8 {
-    match parse_argv(argv) {
+/// `main`'s entry: parse, then run; `helper` is the default profile's `ssm_helper` (S2.19 slice 2).
+pub(crate) fn cli(
+    argv: &[&str],
+    helper: Option<&Path>,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    match parse_argv_with(argv, helper) {
         Ok(g) => run(&g, &crate::remote::process_owns, out, err),
         Err(e) => {
             let _ = writeln!(err, "nv-stxctl: {e}\n{USAGE}");
@@ -708,9 +772,12 @@ pub(crate) mod identity;
 /// S4.7 (WP-D3-07): `s3 folder-security put|get|delete`, on this module's client.
 pub(crate) mod folder;
 
+/// S2.19 plan slice 5: `s3 principal create`, `s3 lock …` and `s3 object legal-hold|retention …`, on this module's
+/// client.
+pub(crate) mod admin_b;
 /// S2.19 slice 4: `s3 bucket list|create|delete` and the bucket's `policy`, `versioning`, `object-lock` and `limits`
 /// verbs, on this module's client.
 pub(crate) mod bucket;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

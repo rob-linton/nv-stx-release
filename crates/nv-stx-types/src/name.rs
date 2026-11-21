@@ -25,6 +25,8 @@ pub enum NameKind {
     CapabilityId,
     /// A tenant name outside the SEAM-02 §3.3 `TenantName` rule.
     TenantName,
+    /// (S3.6 slice 1b) A namespace name outside the SEAM-02 §3.3 `NamespaceName` rule (the `TenantName` rule).
+    NamespaceName,
 }
 
 impl fmt::Display for NameKind {
@@ -38,6 +40,7 @@ impl fmt::Display for NameKind {
             Self::BucketName => f.write_str("bucket name"),
             Self::CapabilityId => f.write_str("capability identifier"),
             Self::TenantName => f.write_str("tenant name"),
+            Self::NamespaceName => f.write_str("namespace name"),
         }
     }
 }
@@ -56,15 +59,7 @@ impl TenantName {
     /// # Errors
     /// `InvalidName { kind: TenantName }`.
     pub fn parse(name: &str) -> Result<Self, DomainError> {
-        let b = name.as_bytes();
-        let alnum = |c: &u8| c.is_ascii_lowercase() || c.is_ascii_digit();
-        let ok = (1..=63).contains(&b.len())
-            && b.iter().all(|c| alnum(c) || *c == b'-')
-            && b.first().is_some_and(alnum)
-            && b.last().is_some_and(alnum)
-            && b.get(2..4) != Some(b"--".as_slice())
-            && !b.iter().all(u8::is_ascii_digit);
-        if ok {
+        if dns_label_rule(name) {
             Ok(Self(name.into()))
         } else {
             Err(DomainError::InvalidName {
@@ -83,6 +78,54 @@ impl fmt::Debug for TenantName {
     // SEAM-02 INV-DM-34: names are customer data; only the length is rendered
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "TenantName(<{} bytes>)", self.0.len())
+    }
+}
+
+/// The SEAM-02 §3.3 rule `TenantName` and `NamespaceName` share: 1-63 bytes, `[a-z0-9]` at both ends, `[a-z0-9-]`
+/// inside, no `--` at positions 3-4, not all digits. Pure, no locale or Unicode tables.
+fn dns_label_rule(name: &str) -> bool {
+    let b = name.as_bytes();
+    let alnum = |c: &u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    (1..=63).contains(&b.len())
+        && b.iter().all(|c| alnum(c) || *c == b'-')
+        && b.first().is_some_and(alnum)
+        && b.last().is_some_and(alnum)
+        && b.get(2..4) != Some(b"--".as_slice())
+        && !b.iter().all(u8::is_ascii_digit)
+}
+
+/// (S3.6 slice 1b, EN-D2-07) A namespace name (SEAM-02 §3.3 `NamespaceName`): the [`TenantName`] rule, a DNS label of
+/// the namespace endpoint (MVP §6 L446). Lowercase only, so one name has one spelling: an uppercase letter is refused,
+/// never folded, and the accepted bytes are the canonical form the per-tenant NamespaceNameIndex key stores. Unique
+/// per tenant, never across tenants. Customer data: no `Display`, and a redacted `Debug`.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NamespaceName(Box<str>);
+
+impl NamespaceName {
+    /// A namespace name, checked against the §3.3 rule (the same verdict for every caller).
+    ///
+    /// # Errors
+    /// `InvalidName { kind: NamespaceName }`.
+    pub fn parse(name: &str) -> Result<Self, DomainError> {
+        if dns_label_rule(name) {
+            Ok(Self(name.into()))
+        } else {
+            Err(DomainError::InvalidName {
+                kind: NameKind::NamespaceName,
+            })
+        }
+    }
+
+    /// The canonical name.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for NamespaceName {
+    // SEAM-02 INV-DM-34: names are customer data; only the length is rendered
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "NamespaceName(<{} bytes>)", self.0.len())
     }
 }
 

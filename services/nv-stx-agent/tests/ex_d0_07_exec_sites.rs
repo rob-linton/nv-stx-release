@@ -177,16 +177,17 @@ const EXPECTED: &[Site] = &[
         why: "the agent's footprint source: systemctl show -p <props> -- <unit>, env_clear",
     },
     Site {
-        file: "crates/nv-stx-extension/src/sandbox/unit_launch/systemd.rs",
+        file: "crates/nv-stx-extension/src/sandbox/unit_launch/worker_ctl.rs",
         primitive: "Command::new",
         count: 1,
         programs: &[Prog::Const {
-            file: "crates/nv-stx-extension/src/sandbox/unit_launch/systemd.rs",
+            file: "crates/nv-stx-extension/src/sandbox/unit_launch/worker_ctl.rs",
             name: "SYSTEMCTL",
             path: "/usr/bin/systemctl",
         }],
-        why: "WorkerUnits::request: systemctl --no-ask-password start|stop|kill <slot unit>; WorkerUnits::system is \
-              the one production constructor (the /bin/sh stand-in is #[cfg(test)])",
+        why: "worker_ctl::run (S4.23 task 5, the root nv-stx-worker-ctl helper): systemctl --no-ask-password \
+              start|stop|kill <slot unit> after decide(); serve is the one production caller (the /bin/sh stand-in \
+              is #[cfg(test)])",
     },
     Site {
         file: "crates/nv-stx-extension/src/sandbox/spawn.rs",

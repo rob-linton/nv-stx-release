@@ -16,6 +16,9 @@
 //!
 //! S4.18 T2-1d-3b: `POST N/backups` and `GET N/backups/{checkpoint_id}` ([`backups`]): the owner opens a checkpoint
 //! (storage's kernel opens the ticket and starts the build) and reads its state.
+//!
+//! S4.18 T4-1c: `POST N/restores`, `GET N/restores/{restore_id}` and `POST N/restores/{restore_id}/abort`
+//! ([`restores`]): the owner plans a restore (storage reads, the kernel plans, CP-019 writes it), reads it and aborts it.
 #![forbid(unsafe_code)]
 
 pub mod backup_policies;
@@ -23,6 +26,10 @@ pub mod backup_policy_get;
 pub mod backup_verify;
 pub mod backups;
 pub mod builder;
+/// S4.18 T6-1: the builder's fault points (development builds only).
+#[cfg(feature = "failpoints")]
+pub mod failpoints;
 pub mod provider;
+pub mod restores;
 pub mod route;
 pub mod trust_anchor;

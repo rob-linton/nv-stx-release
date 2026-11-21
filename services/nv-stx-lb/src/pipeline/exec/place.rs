@@ -23,8 +23,13 @@
 //! session of any node not cached ineligible. Neither changes eligibility, authorization or a GET's holder routing:
 //! storage still places the bytes only where the namespace's allocation is (SEAM-11 INV-TOP-28).
 //!
-//! The lb has no topology or placement generation signal today (no SEAM-11 TOP record source, `nv-stx-storage`
-//! `exec/serve/placement.rs`); both caches are dropped whenever a storage session is re-established instead
+//! **Topology (CT-RPC-40, SEAM-08 INV-RPC-24).** Each session carries the topology generation of storage's verified
+//! HELLO_ACK, which its Dispatches pin; the pool's current generation is the highest a session named
+//! ([`super::ExecPool::with_topology`]). A session whose generation is unknown or not current is never scored local
+//! (it counts as another node's). A session of a higher generation ([`super::ExecPool::note_topology`]) and a
+//! `DM_STALE_GENERATION` answer ([`super::ExecPool::note_answer`]) drop both caches. The lb has no placement generation
+//! signal (no SEAM-11 TOP record source, `nv-stx-storage` `exec/serve/placement.rs`), and storage's topology generation
+//! does not move yet (SEAM-11 OD-TOP-04), so both caches are also dropped whenever a storage session is re-established
 //! ([`super::ExecPool::replace`]).
 //!
 //! The selection reasons are counted from the process start and written every [`SUMMARY_EVERY`] as one `nvstx.log.v1`

@@ -40,6 +40,11 @@
 //!   `mgmt:tenants.users.s3_credentials.create`; its `{user_id}` (a `PrincipalId` text, else `AUZ_DENIED` with nothing
 //!   sent) rides to CP-023 as path parameter [`PARAM_USER_ID`] in its canonical text, never in the target chain (it is
 //!   no scope). Storage decides before the user is looked up, so an unauthorized caller only ever gets the deny.
+//! - **(S3.6 slice 4) The tenant user's S3 key revoke.** `tenants.users.s3_credentials.revoke` (`POST
+//!   T/users/{user_id}/s3-credentials/{credential_id}/revoke`, [`is_system_tenant_row`]) takes the same path for
+//!   `mgmt:tenants.users.s3_credentials.revoke`; its `{credential_id}` (a `CredentialId` text, else `AUZ_DENIED` with
+//!   nothing sent) rides after the user as path parameter [`PARAM_CREDENTIAL_ID`], never in the chain. Storage decides
+//!   before the credential is looked up, so an unauthorized caller gets the deny whether or not it exists.
 //! - **(S4.2-C) The System super-admin grant.** `system.role_bindings.create` ([`is_system_grant_row`],
 //!   `POST /v1/system/role-bindings`) is a System row a system principal writes: the outer `DISPATCH` is built by
 //!   [`super::outer_request_acting`] (`Acting::SystemGrant`): the key and body bound, the chain `[System(cluster)]` of
@@ -67,6 +72,19 @@
 //!   one is the plain 404, nothing sent), forwarded to CP-019's `metadata.system_tenant_namespaces.list` /
 //!   `metadata.system_namespaces.get`. The allowed record names the list's tenant and count (action 129) or the get's
 //!   owner tenant, read from the 200 it answers, and namespace (action 130).
+//! - **(S3.6 slice 1a) The tenant create.** `tenants.create` (`POST /v1/tenants`, also [`is_system_grant_row`]) is built
+//!   the same way: `Acting::SystemGrant`, the chain `[System(cluster)]`, a tenant-home principal (any tenant's root
+//!   included) `AUZ_DENIED` with nothing sent. Storage decides `mgmt:tenants.create` (super administrators only) on the
+//!   System rows CP-019 locks in the create's own transaction, where the tenant and its root are written with its T2
+//!   event; the agent asks no evaluate first.
+//! - **(S3.6 slice 1b) The tenant namespace create.** `tenants.namespaces.create`
+//!   (`POST /v1/tenants/{tenant_id}/namespaces`, also [`is_system_grant_row`]) is built the same way
+//!   (`Acting::SystemGrant`, field 9 bound to the system actor, no evaluate first: CP-019 decides
+//!   `mgmt:tenants.namespaces.create` on the System rows it locks in the create's own transaction), except its target:
+//!   the path parameters must be exactly `tenant_id`, whose text must parse as a `tn_` ID and round-trip to the very
+//!   text sent (anything else is the concealed not-found with nothing sent), and the chain is `[Tenant(the path's
+//!   tenant)]`, never a body value. A tenant-home principal (its own tenant or another) is `AUZ_DENIED` with nothing
+//!   sent, before the path is read.
 //! - **Dispatch.** Then one `DISPATCH` to CP-023, a read: field 3 the cluster authority, field 4 the principal, field 14
 //!   the state generation the `ALLOW` answered for, no idempotency binding, no `If-Match`, no body. CP-023's nested
 //!   `metadata.dispatch` is relayed under the same inner-hop check as every cluster row.
@@ -93,6 +111,7 @@ use nv_stx_auth::catalogue::{
     ACTION_SYSTEM_TIME_POLICY_READ, ACTION_SYSTEM_TIME_POLICY_UPDATE, ACTION_TENANT_LIMITS_UPDATE,
     ACTION_TENANT_NAMESPACES_LIST, ACTION_TENANTS_GET, ACTION_TENANTS_LIST,
     ACTION_TENANTS_USERS_CREATE, ACTION_TENANTS_USERS_S3_CREDENTIALS_CREATE,
+    ACTION_TENANTS_USERS_S3_CREDENTIALS_REVOKE,
 };
 use nv_stx_mgmt_api::dispatch::{ParamsField, PathParam};
 use nv_stx_types::action::ActionId;
@@ -170,6 +189,16 @@ pub(crate) const OP_TENANT_USERS_S3_CREDENTIALS_CREATE: &str =
 /// (S3.6 slice 3) The user row's one path parameter below the tenant (CP-023's `tenant_user_credentials::PARAM_USER_ID`).
 pub(crate) const PARAM_USER_ID: &str = "user_id";
 
+/// (S3.6 slice 4) `POST T/users/{user_id}/s3-credentials/{credential_id}/revoke` (CP-023's
+/// `tenant_user_credential_revoke::OPERATION`): the revoke of one S3 key of a tenant user, whose user and credential IDs
+/// ride as path parameters [`PARAM_USER_ID`] and [`PARAM_CREDENTIAL_ID`].
+pub(crate) const OP_TENANT_USERS_S3_CREDENTIALS_REVOKE: &str =
+    "tenants.users.s3_credentials.revoke";
+
+/// (S3.6 slice 4) The credential row's path parameter below the user (CP-023's
+/// `tenant_user_credential_revoke::PARAM_CREDENTIAL_ID`).
+pub(crate) const PARAM_CREDENTIAL_ID: &str = "credential_id";
+
 /// Whether `row` is a tenant row a system principal acts on (module docs, "The tenant limits change" and "The tenant
 /// user create").
 pub(crate) fn is_system_tenant_row(row: &RouteSpec) -> bool {
@@ -182,6 +211,7 @@ fn system_tenant_action(row: &RouteSpec) -> Option<&'static str> {
         OP_TENANT_LIMITS_UPDATE => Some(ACTION_TENANT_LIMITS_UPDATE),
         OP_TENANT_USERS_CREATE => Some(ACTION_TENANTS_USERS_CREATE),
         OP_TENANT_USERS_S3_CREDENTIALS_CREATE => Some(ACTION_TENANTS_USERS_S3_CREDENTIALS_CREATE),
+        OP_TENANT_USERS_S3_CREDENTIALS_REVOKE => Some(ACTION_TENANTS_USERS_S3_CREDENTIALS_REVOKE),
         _ => None,
     }
 }
@@ -189,9 +219,20 @@ fn system_tenant_action(row: &RouteSpec) -> Option<&'static str> {
 /// `POST S/role-bindings` (CP-023's `system_role_bindings::OPERATION`): the System super-admin grant (S4.2-C).
 pub(crate) const OP_SYSTEM_ROLE_BINDINGS_CREATE: &str = "system.role_bindings.create";
 
-/// Whether `row` is the System super-admin grant (module docs, "The System super-admin grant").
+/// `POST /v1/tenants` (CP-023's `tenant_create::OPERATION`): a super administrator's tenant create (S3.6 slice 1a).
+pub(crate) const OP_TENANTS_CREATE: &str = "tenants.create";
+
+/// `POST /v1/tenants/{tenant_id}/namespaces` (CP-023's `tenant_namespace_create::OPERATION`): a super administrator's
+/// namespace create in the path's tenant (S3.6 slice 1b).
+pub(crate) const OP_TENANTS_NAMESPACES_CREATE: &str = "tenants.namespaces.create";
+
+/// Whether `row` is a System row a system principal writes and CP-019 alone decides (module docs, "The System
+/// super-admin grant", "The tenant create" and "The tenant namespace create").
 pub(crate) fn is_system_grant_row(row: &RouteSpec) -> bool {
-    row.operation.0 == OP_SYSTEM_ROLE_BINDINGS_CREATE
+    matches!(
+        row.operation.0,
+        OP_SYSTEM_ROLE_BINDINGS_CREATE | OP_TENANTS_CREATE | OP_TENANTS_NAMESPACES_CREATE
+    )
 }
 
 /// `GET /v1/tenants/{tenant_id}` and `GET /v1/tenants` (CP-023's `tenants::GET_OPERATION` / `LIST_OPERATION`): a

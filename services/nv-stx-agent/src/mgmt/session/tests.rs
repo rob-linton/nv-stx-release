@@ -1125,10 +1125,12 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // S4.21's racks snapshot and its SSE twin (RackTelemetry), S4.18's backup-policies create (B4) and interim verify
     // (B3a, ruled 15 November 2026: 421 MGT_AUTHORITY_MISMATCH on the node listener before any handler), S5.8 slice 1's
     // ingress-group view and frontend-config (ProductAdmin) and S4.2's three CP-019 broker rows (Metadata, XO ruling A,
-    // 17 November 2026; their served answers: cluster::broker), S4.18 B5's backup-policy get and T2-1d-3b's backups create and get (Backup, CP-005) and S6.23
-    // M9-2/M9-2b's membership read, declare, drain and remove (ProductAdmin), S4.2-C's System super-admin grant
+    // 17 November 2026; their served answers: cluster::broker), S4.14 keys-list's GET N/keys and its item twin
+    // GET N/keys/{key_id} (namespaces.keys.get; ProductDispatch to CP-023 with the KMS admin hop) and its POST rotate and
+    // revoke (S4.14 PR B), S4.18 B5's backup-policy get and T2-1d-3b's backups create and get (Backup, CP-005) and
+    // S6.23 M9-2/M9-2b's membership read, declare, drain and remove (ProductAdmin), S4.2-C's System super-admin grant
     // (ProductAdmin), S2.7's plugin binding create, enable, disable, read and config read and change
-    // (ProductAdmin), S4.19 T3's GET and PATCH of /v1/tenants/{tenant_id}/users/{user_id}/limits, SEAM-06 §3.15.5's time
+    // (ProductAdmin), S2.9 G3's config options query (ProductAdmin), S4.19 T3's GET and PATCH of /v1/tenants/{tenant_id}/users/{user_id}/limits, SEAM-06 §3.15.5's time
     // policy read and change (ProductAdmin) and S4.3's key rewrap step (ProductAdmin; its served answers:
     // cluster::keys_rewrap). By name, one "METHOD path" per line in byte order, as SERVED above.
     const DISPATCHED: &[&str] = &[
@@ -1150,6 +1152,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "GET /v1/namespaces/{namespace_id}/limits",
         "GET /v1/namespaces/{namespace_id}/observability/racks/snapshot",
         "GET /v1/namespaces/{namespace_id}/observability/racks/stream",
+        // S4.18 T4-1c: the restore read (Backup)
+        "GET /v1/namespaces/{namespace_id}/restores/{restore_id}",
         "GET /v1/namespaces/{namespace_id}/usage",
         "GET /v1/system/ingress-groups/{ingress_group_id}",
         "GET /v1/system/ingress-groups/{ingress_group_id}/frontend-config",
@@ -1178,21 +1182,38 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "POST /v1/namespaces/{namespace_id}/backup-policies",
         "POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify",
         "POST /v1/namespaces/{namespace_id}/backups",
+        // S4.19 T3: the owner-only bucket ownership transfer (CP-023)
+        "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/ownership",
         "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings",
+        // S2.9 G3: the binding config options query (ProductAdmin, non-mutating)
+        "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/config-options/{field_id}/queries",
         "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/disable",
         "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/enable",
+        "POST /v1/namespaces/{namespace_id}/keys/{key_id}/revoke",
         "POST /v1/namespaces/{namespace_id}/keys/{key_id}/rewrap",
+        "POST /v1/namespaces/{namespace_id}/keys/{key_id}/rotate",
         "POST /v1/namespaces/{namespace_id}/observability/racks/sessions",
+        // S4.18 T4-1c: the restore create and abort (Backup)
+        "POST /v1/namespaces/{namespace_id}/restores",
+        "POST /v1/namespaces/{namespace_id}/restores/{restore_id}/abort",
         "POST /v1/namespaces/{namespace_id}/role-binding-revocations",
         "POST /v1/namespaces/{namespace_id}/role-bindings",
         "POST /v1/search",
         "POST /v1/system/membership/members/{node_id}/drain",
         "POST /v1/system/role-bindings",
+        // S3.6 slice 1a: the super administrator's tenant create
+        "POST /v1/tenants",
+        // S3.6 slice 1b: the super administrator's namespace create in the path's tenant
+        "POST /v1/tenants/{tenant_id}/namespaces",
         "POST /v1/tenants/{tenant_id}/plugin-installations",
+        "POST /v1/tenants/{tenant_id}/plugin-installations/{installation_id}/disable",
+        "POST /v1/tenants/{tenant_id}/plugin-installations/{installation_id}/enable",
         // S3.6 slice 2: the tenant user's create (ProductAdmin)
         "POST /v1/tenants/{tenant_id}/users",
         // S3.6 slice 3: a tenant user's added S3 key (ProductAdmin)
         "POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials",
+        // S3.6 slice 4: a tenant user's S3 key revoke (ProductAdmin)
+        "POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials/{credential_id}/revoke",
         "PUT /v1/namespaces/{namespace_id}/buckets/{bucket_id}/integrity",
         // S5.8 slice 2: the ingress group's write
         "PUT /v1/system/ingress-groups/{ingress_group_id}",

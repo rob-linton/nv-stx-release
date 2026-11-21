@@ -211,6 +211,25 @@ fn scope_for(
     namespace: u8,
     bucket_admin: Option<nv_stx_types::context::OperationCode>,
 ) -> Result<MetadataScope, String> {
+    scope_within(tenant, namespace, bucket_admin, Duration::from_secs(60))
+}
+
+/// S24's scope deadline. Its fixed waits alone are about 68.5 s at test timings (history 2 s): history + 1 s twice,
+/// the 8 s hold, the below-gc probe's 40 s cap, the 9.5 s lease lapse and history + 3 s before the sweep, plus its
+/// TiKV calls. With the 60 s of [`scope`], a run whose probe reaches its cap (TiKV not yet collected after 40 s) hits
+/// the deadline before the post-fence `read_snapshot`, which then answers `MD_DEADLINE` (read_snapshot.rs checks the
+/// deadline first) instead of the `MD_AUTHORITY_UNAVAILABLE` it tests (card row s0112c, fsp01-bf3, 21 Nov 2026:
+/// "after 40.1 s answered v1"). x86 runs collect early and never reach it.
+#[cfg(feature = "test-doubles")]
+const S24_SCOPE_DEADLINE: Duration = Duration::from_secs(180);
+
+/// [`scope_for`] with a deadline `within` from now.
+fn scope_within(
+    tenant: u8,
+    namespace: u8,
+    bucket_admin: Option<nv_stx_types::context::OperationCode>,
+    within: Duration,
+) -> Result<MetadataScope, String> {
     let t = ids(TenantId::from_bytes([tenant; 16]), "tenant")?;
     Ok(MetadataScope::for_test(TestScopeParts {
         tenant: t,
@@ -227,7 +246,7 @@ fn scope_for(
         },
         policy_generation: PolicyGeneration::new(4).ok_or("policy generation")?,
         namespace_epoch: NamespaceEpoch::new(2).ok_or("namespace epoch")?,
-        deadline: Deadline::after(Instant::now(), Duration::from_secs(60)),
+        deadline: Deadline::after(Instant::now(), within),
         bucket_admin,
     }))
 }
@@ -3123,7 +3142,7 @@ pub(crate) async fn run(
         out.push((
             "s31_crashed_publication_locks",
             // boxed (clippy large_futures, --all-features): 16632 bytes once the scope holds #3237's grants and
-            // main's TimePolicyWrite slot
+            // main's TimePolicyWrite slot; S4.19 T3's ownership bucket and budget grant grow it further
             Box::pin(s31_crashed_publication_locks(auth, raw, bucket)).await,
         ));
         return out;
@@ -3474,8 +3493,8 @@ pub(crate) async fn run(
         s16_shared_lock_waiters(auth, &a, bucket).await,
     ));
     out.push(("s20_insert_race", s20_insert_race(auth, &a, bucket).await));
-    // (S4.19 T3, S4.19 PR-A) boxed: the scoped QuotaReservationKey and the wider ScopedRange grew this future past
-    // clippy's large_futures bound
+    // (S4.19 T3, S4.19 PR-A) boxed: the scoped QuotaReservationKey, the wider ScopedRange and the transfer's bucket
+    // in the metadata scope grew this future past clippy's large_futures bound
     out.push((
         "s21_abandon_race",
         Box::pin(s21_abandon_race(auth, &a, bucket)).await,
@@ -3499,7 +3518,11 @@ pub(crate) async fn run(
         "s29_grouped_publication",
         s29_grouped_publication(auth, raw, &a, bucket).await,
     ));
-    out.push(("s41_head_in_group", s41_head_in_group(auth, raw).await));
+    // boxed: with the T3 and S3.6 slice 4 scope fields its future is past clippy's large_futures bound
+    out.push((
+        "s41_head_in_group",
+        Box::pin(s41_head_in_group(auth, raw)).await,
+    ));
     // S17-S18 need the servers' own counters; a run without the probe lists them as not run (the writer's job)
     if let Some(p) = probe {
         // boxed: `MetadataScope`'s S4.19 user-grant `target_user` field, on top of `binding_bucket` and `budget_grant`,
@@ -3523,7 +3546,8 @@ pub(crate) async fn run(
             "s18_split_write_set_two_phase",
             traced(
                 "s18_split_write_set_two_phase",
-                s18_split_write_set_two_phase(auth, &a, bucket, p).await,
+                // boxed: with the T3 and S3.6 scope fields its future is past clippy's large_futures bound
+                Box::pin(s18_split_write_set_two_phase(auth, &a, bucket, p)).await,
             ),
         ));
     }
@@ -3573,8 +3597,8 @@ pub(crate) async fn run(
     // cases wait out lock TTLs on fresh scopes, longer than the shared scope's deadline
     #[cfg(feature = "test-doubles")]
     if let Some(p) = probe {
-        // boxed: `MetadataScope` grew by S2.7's `binding_bucket` and S4.19's `budget_grant` fields together, which
-        // pushed this future past clippy's large_futures bound
+        // boxed: `MetadataScope` grew by S2.7's `binding_bucket`, S4.19's `budget_grant` and S4.19 T3's
+        // `ownership_bucket` fields together, which pushed this future past clippy's large_futures bound
         out.push((
             "s27_async_commit",
             traced(
@@ -3586,10 +3610,10 @@ pub(crate) async fn run(
     // S24 last, after S27: its GC call cleans up locks across the whole keyspace (S27's crash cases are done by then)
     // and moves PD's GC safe point to about now
     #[cfg(feature = "test-doubles")]
-    // on a fresh scope: S27 runs longer than the shared scope's deadline
+    // on a fresh scope: S27 runs longer than the shared scope's deadline; S24's own, longer than its worst case
     out.push((
         "s24_mvcc_safe_point",
-        match scope(1, 2) {
+        match scope_within(1, 2, None, S24_SCOPE_DEADLINE) {
             Ok(fresh) => s24_mvcc_safe_point(raw, &fresh).await,
             Err(e) => Err(e),
         },
@@ -3599,7 +3623,7 @@ pub(crate) async fn run(
     out.push((
         "s31_crashed_publication_locks",
         // boxed (clippy large_futures, --all-features): 16632 bytes once the scope holds #3237's grants and main's
-        // TimePolicyWrite slot
+        // TimePolicyWrite slot; S4.19 T3's ownership bucket and budget grant grow it further
         Box::pin(s31_crashed_publication_locks(auth, raw, bucket)).await,
     ));
     // S32: the bench (A) crash replay's bed-only reads, on fresh scopes (it waits out a lock TTL)
@@ -4834,6 +4858,7 @@ async fn s45_member_methods_product(
         );
     }
     let before = infra_next_seq(raw).await?;
+    // boxed: S3.6 slice 4's revoke target grew the scope past clippy's large_futures bound
     // boxed (clippy large_futures): with #3237 the scope measured 16472 bytes (over 16384) in the queue's u951 probe;
     // 16408 bytes on main after the scope gained the TimePolicyWrite slot (SEAM-06 §3.15.5)
     let result = Box::pin(async {
@@ -6786,7 +6811,6 @@ async fn s48_concurrent_accept(
             let (draft, _) = s48_draft(&s)?;
             let req = AcceptRequest {
                 proposal: &k.proposal,
-                key_provider: b"kms-1",
             };
             Ok::<_, String>(
                 auth.accept_backup_checkpoint(&s, req, k, move |_| Ok(draft))

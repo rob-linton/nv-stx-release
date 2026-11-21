@@ -280,6 +280,11 @@ pub(crate) struct PackageHost {
     /// S1.7 PR-2 (`super::installations`): where an installation queues its helper requests and reads their results
     /// (`HELPER_QUEUE_DIR`, `HELPER_RESULTS_DIR`; a test's own directories), and how long it waits for one result.
     helper: (PathBuf, PathBuf, std::time::Duration),
+    /// S4.22 (row 43r8c R3): systemd's reason the helper's unit could not start, asked while a request sits untaken
+    /// (`nv_stx_config::helper::submit_watched`). The card's reads `systemctl show` of `nv-stx-helper.service`
+    /// (`super::installations::helper_start_refused`); unset (a test's own queue, which no unit drains), nothing is
+    /// asked.
+    helper_start: Option<HelperStartProbe>,
     /// S2.2 task 5d-b-1 (`super::installations`): the provider supervisors the run set drives, reconciled after every
     /// `0x8032` append. Unset (a test's store): no supervisor is started or stopped. Their statuses are also which
     /// provider process has a session up from which admitted release (S2.2 task 5d-a); unset (a test's store, or
@@ -342,6 +347,9 @@ pub(crate) struct InstallTxn<'a> {
     pub(crate) mode: ModeState,
     pub(crate) now_unix_ms: u64,
 }
+
+/// Why the helper's unit could not start, or `None` (S4.22; [`PackageHost::helper_start_refused`]).
+pub(crate) type HelperStartProbe = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
 /// How long an installation waits for one helper result in production.
 const HELPER_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
@@ -1081,6 +1089,9 @@ impl PackageHost {
                 PathBuf::from(nv_stx_config::helper::HELPER_RESULTS_DIR),
                 HELPER_WAIT,
             ),
+            helper_start: Some(Arc::new(|| {
+                super::installations::helper_start_refused(&crate::footprint::HostSources)
+            })),
             providers: std::sync::OnceLock::new(),
             storage: std::sync::OnceLock::new(),
             lb: std::sync::OnceLock::new(),
@@ -2349,7 +2360,21 @@ impl PackageHost {
         wait: std::time::Duration,
     ) -> Self {
         self.helper = (queue, results, wait);
+        // a test's own queue: no systemd unit drains it
+        self.helper_start = None;
         self
+    }
+
+    /// A test's double of the helper start check (S4.22; the card's is `systemctl show`).
+    #[cfg(test)]
+    pub(crate) fn with_helper_start(mut self, probe: HelperStartProbe) -> Self {
+        self.helper_start = Some(probe);
+        self
+    }
+
+    /// Why the helper's unit could not start, if it could not (see the field); `None` when nothing is asked.
+    pub(crate) fn helper_start_refused(&self) -> Option<String> {
+        self.helper_start.as_ref().and_then(|f| f())
     }
 
     /// A bed's (or a test's) release layout for the restart reconciliation ([`ReleaseLayout`]; the card's is the

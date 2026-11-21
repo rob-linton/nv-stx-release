@@ -241,12 +241,13 @@ pub fn launch_in_unit(
 
 // ---- The broker side (SEAM-16 §12.2 R-21, R-23): nv-stx-storage starts a worker unit and checks who connected ----
 
-/// Starts and ends worker units: storage's `WorkerUnits` over systemd and polkit in production (SEAM-19 §3.5).
+/// Starts and ends worker units: the role's `WorkerUnits` through its root `nv-stx-worker-ctl` helper in production
+/// (SEAM-19 §3.5; [`worker_ctl`]).
 pub trait UnitControl: Send + Sync {
     /// Starts the unit of slot `uid`; returns once systemd has started its launcher.
     ///
     /// # Errors
-    /// Why the unit did not start (polkit's refusal, a failed start, a timeout).
+    /// Why the unit did not start (the helper's refusal, a failed start, a timeout).
     fn start(&self, uid: u32) -> io::Result<()>;
     /// Ends the unit of slot `uid`: `SIGKILL` to all of its processes, then stop (R-04). Best effort, idempotent.
     fn end(&self, uid: u32);
@@ -470,6 +471,33 @@ impl UnitWorker {
         let digest = self.digest();
         self.session
             .config_validate(context, query, digest, deadline)
+    }
+
+    /// (S2.9 G3) Runs the worker's `config.options` callback on `query` within `deadline` (cut to the 2 s callback wall
+    /// time by the session), bound to the release this unit was started from, as [`Self::config_validate`] runs
+    /// `config.validate`. `Ok` is a page within the bounds and the query's `page_size`; every `Err` is an unavailable
+    /// resolver, never an empty page.
+    ///
+    /// # Errors
+    /// The session's own: an author error, a non-page answer, a page out of bounds, a timeout, a crash or a broken
+    /// session.
+    pub fn config_options(
+        &mut self,
+        query: &crate::rpc::callback::OptionsQuery,
+        deadline: Duration,
+    ) -> Result<crate::rpc::callback::OptionsPage, ExtError> {
+        let n = self.next_invocation;
+        self.next_invocation = n.saturating_add(1);
+        let context = proto::InvocationContext {
+            invocation_id: n.to_be_bytes().to_vec(),
+            hook: 0,
+            binding_set_generation: 0,
+            deadline_ms: 0,
+            correlation: Vec::new(),
+        };
+        let digest = self.digest();
+        self.session
+            .config_options(context, query, digest, deadline)
     }
 
     /// Delivers one `object.committed` event within `deadline` (S4.23 slice 1b), as a job under `lease` when one is
@@ -781,6 +809,10 @@ pub mod launcher;
 
 #[cfg(feature = "systemd-units")]
 pub mod systemd;
+
+// every build, as the launcher: each role's root `nv-stx-worker-ctl` bin serves its pool's socket with it, and the
+// lb's product build ships that bin without `systemd-units`
+pub mod worker_ctl;
 
 #[cfg(test)]
 mod tests;

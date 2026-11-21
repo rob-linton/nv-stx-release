@@ -9,7 +9,15 @@
 //! - DENY: a fetched image whose SHA-256 is not the one the last answer names abandons with no inventory or manifest.
 //! - DENY: a `ReadSnapshot` refusal abandons and answers that code; a put refusal abandons and proposes nothing; a single
 //!   frame over the bound is refused with nothing put; a proposal with no answer is `ERR_OUTCOME_UNKNOWN` and abandons
-//!   nothing; a non-`BuildCheckpoint` method or a malformed body calls no host method.
+//!   nothing (S4.18 T6-1b: once its identical resends are spent); a non-`BuildCheckpoint` method or a malformed body
+//!   calls no host method.
+//! - (S4.18 T6-1b, ruling D-2) ALLOW: one transient put refusal is retried byte-identical and the build is accepted; a
+//!   lost proposal answer is resolved by one identical resend. DENY: an exhausted put budget abandons with nothing
+//!   signed or proposed; a non-transient refusal or a put with no answer is never retried.
+//! - (S4.18 T2-1e-2b) ALLOW: sealed records' envelopes go in one kind-13 `env/` part and their key versions (two
+//!   providers) are listed with digest v2, bound by the signed manifest; a plaintext checkpoint puts no `env/` part and
+//!   lists no key. DENY: an envelope or key that changes between a record's chunks, or an envelope with no key, fails
+//!   the attempt before any `env/`, inventory or manifest put.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::cell::RefCell;
@@ -24,6 +32,7 @@ use nv_stx_backup::receipt::{ReceiptMac, ReceiptScope, mac_input};
 use nv_stx_backup::snapshot::push_row;
 use nv_stx_backup::verify::{P256_SPKI_PREFIX, TrustAnchor, verify_object};
 use nv_stx_backup::wire::{Barrier, Encryption, Manifest, SnapshotRecord};
+use nv_stx_types::id::CheckpointId;
 
 use super::*;
 
@@ -40,8 +49,13 @@ const INLINE: usize = 4096;
 const ACCEPTANCE: &[u8] = b"the host's signed acceptance bytes";
 
 fn ticket() -> Ticket {
+    ticket_of(ATTEMPT)
+}
+
+/// [`ticket`] for another attempt (S4.18 T6-1: a failpoint test arms its own attempt, never a parallel test's).
+fn ticket_of(attempt: [u8; 16]) -> Ticket {
     Ticket {
-        attempt: ATTEMPT.to_vec(),
+        attempt: attempt.to_vec(),
         checkpoint_id: CK.to_vec(),
         tenant: TENANT.to_vec(),
         namespace: NS.to_vec(),
@@ -128,12 +142,20 @@ enum Fault {
 /// A scripted host: answers in the order storage's `recovery_methods` does, records every call, stores every put, and
 /// signs a manifest with its own ES256 key (standing in for storage's service leaf) over the domain-tagged input.
 struct Host {
+    /// The attempt the scripted ticket names ([`ATTEMPT`] unless [`Host::of_attempt`]).
+    attempt: [u8; 16],
     pages: Vec<SnapshotPage>,
     /// record_ref → (record ID, image) for `FetchRecords`.
     images: Vec<(Vec<u8>, [u8; 16], Vec<u8>)>,
     /// `FetchRecords` answers a wrong image digest.
     bad_digest: bool,
+    /// (S4.18 T2-1e-2b) record ID → (envelope, key) a sealed record's answers carry; a record not listed is plaintext.
+    sealed: Vec<([u8; 16], Vec<u8>, Option<KeyDep>)>,
+    /// (T2-1e-2b) Every answer after a record's first changes its envelope (`Some(false)`) or its key (`Some(true)`).
+    drift: Option<bool>,
     fault: Option<(u16, usize, Fault)>,
+    /// (S4.18 T6-1b) How many calls from the `nth` the fault answers (1 unless [`Host::failing_times`]).
+    fault_times: usize,
     calls: RefCell<Vec<(u16, Vec<u8>)>>,
     stored: RefCell<Vec<(String, Vec<u8>)>>,
     leaf: EcdsaKeyPair,
@@ -145,10 +167,14 @@ struct Host {
 impl Host {
     fn new(pages: Vec<SnapshotPage>) -> Self {
         Self {
+            attempt: ATTEMPT,
             pages,
             images: Vec::new(),
             bad_digest: false,
+            sealed: Vec::new(),
+            drift: None,
             fault: None,
+            fault_times: 1,
             calls: RefCell::default(),
             stored: RefCell::default(),
             leaf: EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).unwrap(),
@@ -159,8 +185,20 @@ impl Host {
     fn leaf_spki(&self) -> Vec<u8> {
         [P256_SPKI_PREFIX.as_slice(), self.leaf.public_key().as_ref()].concat()
     }
+    /// (S4.18 T6-1) The scripted ticket names `attempt`.
+    #[cfg(feature = "failpoints")]
+    fn of_attempt(mut self, attempt: [u8; 16]) -> Self {
+        self.attempt = attempt;
+        self
+    }
     fn failing(mut self, method: u16, nth: usize, f: Fault) -> Self {
         self.fault = Some((method, nth, f));
+        self
+    }
+    /// (S4.18 T6-1b) [`Host::failing`] for `times` calls of `method` from the `nth`.
+    fn failing_times(mut self, method: u16, nth: usize, times: usize, f: Fault) -> Self {
+        self.fault = Some((method, nth, f));
+        self.fault_times = times;
         self
     }
     fn methods(&self) -> Vec<u16> {
@@ -182,7 +220,7 @@ impl RecoveryCalls for Host {
         self.calls.borrow_mut().push((method, body.to_vec()));
         if let Some((m, n, f)) = &self.fault
             && *m == method
-            && *n == nth
+            && (*n..*n + self.fault_times).contains(&nth)
         {
             return match f {
                 Fault::Status(code) => Ok(Reply {
@@ -199,7 +237,7 @@ impl RecoveryCalls for Host {
             })
         };
         match method {
-            OPEN_CHECKPOINT => ok(ticket().encode_to_vec()),
+            OPEN_CHECKPOINT => ok(ticket_of(self.attempt).encode_to_vec()),
             READ_SNAPSHOT => ok(self.pages[nth].encode_to_vec()),
             PUT_REPOSITORY_OBJECT => {
                 let r = PutRepositoryObjectRequest::decode(body).unwrap();
@@ -220,7 +258,7 @@ impl RecoveryCalls for Host {
             }
             SIGN_MANIFEST => {
                 let r = SignManifestRequest::decode(body).unwrap();
-                assert_eq!(r.attempt, ATTEMPT.to_vec());
+                assert_eq!(r.attempt, self.attempt.to_vec());
                 if let Some((first, answer)) = self.signed.borrow().as_ref() {
                     assert_eq!(
                         &r.manifest_body, first,
@@ -249,7 +287,7 @@ impl RecoveryCalls for Host {
             }
             FETCH_RECORDS => {
                 let r = FetchRecordsRequest::decode(body).unwrap();
-                assert_eq!(r.attempt, ATTEMPT.to_vec());
+                assert_eq!(r.attempt, self.attempt.to_vec());
                 let (_, rid, image) = self
                     .images
                     .iter()
@@ -262,14 +300,30 @@ impl RecoveryCalls for Host {
                 if self.bad_digest {
                     digest[0] ^= 1;
                 }
+                // a plaintext record: no envelope, no key (S4.18 T2-1e-2); a sealed one: the host's, every answer
+                let (mut envelope, mut key) = self
+                    .sealed
+                    .iter()
+                    .find(|(r, _, _)| r == rid)
+                    .map(|(_, e, k)| (e.clone(), k.clone()))
+                    .unwrap_or_default();
+                if r.offset > 0 {
+                    match self.drift {
+                        Some(false) => envelope[0] ^= 1,
+                        Some(true) => key.as_mut().unwrap().key_version += 1,
+                        None => {}
+                    }
+                }
                 ok(FetchRecordsAnswer {
                     record_id: rid.to_vec(),
                     offset: r.offset,
                     bytes: image[from..to].to_vec(),
                     image_len: image.len() as u64,
                     image_sha256: if last { digest } else { Vec::new() },
-                    representation: 0x0201,
+                    representation: if envelope.is_empty() { 0x0201 } else { 0x0203 },
                     security_domain: vec![0x53; 16],
+                    envelope,
+                    key,
                 }
                 .encode_to_vec())
             }
@@ -750,10 +804,13 @@ fn deny_an_image_digest_other_than_the_fetched_bytes_abandons_with_no_inventory_
 
 #[test]
 fn deny_a_proposal_with_no_answer_is_outcome_unknown_and_abandons_nothing() {
+    // (S4.18 T6-1b) no answer to the proposal and to each of its identical resends
+    let tries = 1 + PROPOSE_RESENDS as usize;
     let (_, pages) = five_frames();
-    let host = Host::new(pages).failing(
+    let host = Host::new(pages).failing_times(
         PROPOSE_CHECKPOINT,
         0,
+        tries,
         Fault::NoAnswer(RequestError::Timeout),
     );
     assert_eq!(
@@ -761,6 +818,23 @@ fn deny_a_proposal_with_no_answer_is_outcome_unknown_and_abandons_nothing() {
         Err("ERR_OUTCOME_UNKNOWN")
     );
     assert_eq!(host.methods().last(), Some(&PROPOSE_CHECKPOINT));
+    assert!(!host.methods().contains(&ABANDON_CHECKPOINT));
+    let sent = host.bodies(PROPOSE_CHECKPOINT);
+    assert_eq!(sent.len(), tries, "bounded: the proposal and its resends");
+    assert!(sent.iter().all(|b| *b == sent[0]), "every resend identical");
+    // (T6-1b) a session gone with the answer is never resent: nothing more can reach the host
+    let (_, pages) = five_frames();
+    let host = Host::new(pages).failing(
+        PROPOSE_CHECKPOINT,
+        0,
+        Fault::NoAnswer(RequestError::SessionEnded),
+    );
+    assert_eq!(
+        dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+        Err("ERR_OUTCOME_UNKNOWN")
+    );
+    assert_eq!(host.bodies(PROPOSE_CHECKPOINT).len(), 1);
+    assert!(!host.methods().contains(&ABANDON_CHECKPOINT));
     // PRESERVE: a host refusal of the proposal abandons
     let (_, pages) = five_frames();
     let host = Host::new(pages).failing(
@@ -773,6 +847,126 @@ fn deny_a_proposal_with_no_answer_is_outcome_unknown_and_abandons_nothing() {
         Err("ERR_FAILED_PREREQUISITE")
     );
     assert_eq!(host.methods().last(), Some(&ABANDON_CHECKPOINT));
+}
+
+/// S4.18 T6-1b (ruling D-2, SEAM-24 §6.2 INV-BAK-04) ALLOW: a lost proposal answer is resolved by one identical resend,
+/// whose answer (the kernel's committed acceptance) is the build's; nothing is abandoned.
+#[test]
+fn d2_allow_a_lost_proposal_answer_is_resolved_by_one_identical_resend() {
+    let (_, pages) = five_frames();
+    let host = Host::new(pages).failing(
+        PROPOSE_CHECKPOINT,
+        0,
+        Fault::NoAnswer(RequestError::Timeout),
+    );
+    assert_eq!(
+        dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+        Ok(ACCEPTANCE.to_vec())
+    );
+    let sent = host.bodies(PROPOSE_CHECKPOINT);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0], sent[1], "the resend is the identical proposal");
+    assert!(!host.methods().contains(&ABANDON_CHECKPOINT));
+    // DENY: a refused resend after a lost answer proves nothing about the first send: unknown, never abandoned
+    let (_, pages) = five_frames();
+    let host = Host::new(pages).failing(
+        PROPOSE_CHECKPOINT,
+        1,
+        Fault::Status("ERR_CONCEALED_NOT_FOUND"),
+    );
+    // the first send reaches the host and its answer is lost; the fault answers the resend
+    let first = std::cell::Cell::new(true);
+    struct LoseFirst<'a> {
+        host: &'a Host,
+        first: &'a std::cell::Cell<bool>,
+    }
+    impl RecoveryCalls for LoseFirst<'_> {
+        fn call(&self, method: u16, body: &[u8]) -> Result<Reply, RequestError> {
+            let r = self.host.call(method, body);
+            if method == PROPOSE_CHECKPOINT && self.first.replace(false) {
+                return Err(RequestError::Timeout);
+            }
+            r
+        }
+    }
+    let lose = LoseFirst {
+        host: &host,
+        first: &first,
+    };
+    assert_eq!(
+        dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &lose, INLINE),
+        Err("ERR_OUTCOME_UNKNOWN")
+    );
+    assert_eq!(host.bodies(PROPOSE_CHECKPOINT).len(), 2);
+    assert!(!host.methods().contains(&ABANDON_CHECKPOINT));
+}
+
+/// S4.18 T6-1b (ruling D-2, SEAM-24 §6.2 INV-BAK-01) ALLOW: one transient put refusal (`ERR_DEPENDENCY_UNAVAILABLE`,
+/// class `backoff`) is retried with the same bytes and the build is accepted, nothing abandoned.
+#[test]
+fn d2_allow_one_transient_put_refusal_is_retried_and_the_build_is_accepted() {
+    let (_, pages) = five_frames();
+    let host = Host::new(pages).failing(
+        PUT_REPOSITORY_OBJECT,
+        0,
+        Fault::Status("ERR_DEPENDENCY_UNAVAILABLE"),
+    );
+    assert_eq!(
+        dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+        Ok(ACCEPTANCE.to_vec())
+    );
+    let puts = host.bodies(PUT_REPOSITORY_OBJECT);
+    assert_eq!(puts[0], puts[1], "the retry is the same put");
+    assert!(!host.methods().contains(&ABANDON_CHECKPOINT));
+    assert_eq!(host.bodies(PROPOSE_CHECKPOINT).len(), 1);
+}
+
+/// S4.18 T6-1b (ruling D-2) DENY: a destination refusing every put exhausts the bounded budget (the put and
+/// [`PUT_RETRIES`] retries, waits within [`retry_wait`]'s sum): the attempt is abandoned with the code and no manifest is
+/// signed or put and nothing is proposed. A non-transient refusal and a put with no answer are never retried.
+#[test]
+fn d2_deny_an_exhausted_put_budget_abandons_and_proposes_nothing() {
+    let tries = 1 + PUT_RETRIES as usize;
+    let (_, pages) = five_frames();
+    let host = Host::new(pages).failing_times(
+        PUT_REPOSITORY_OBJECT,
+        0,
+        tries + 1,
+        Fault::Status("ERR_DEPENDENCY_UNAVAILABLE"),
+    );
+    let started = std::time::Instant::now();
+    assert_eq!(
+        dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+        Err("ERR_DEPENDENCY_UNAVAILABLE")
+    );
+    let waited: Duration = (0..PUT_RETRIES).map(retry_wait).sum();
+    assert!(started.elapsed() >= waited, "backoff between the retries");
+    assert!(waited < Duration::from_secs(1), "{waited:?}");
+    let puts = host.bodies(PUT_REPOSITORY_OBJECT);
+    assert_eq!(puts.len(), tries, "bounded");
+    assert!(puts.iter().all(|b| *b == puts[0]));
+    assert_eq!(host.methods().last(), Some(&ABANDON_CHECKPOINT));
+    assert!(host.bodies(SIGN_MANIFEST).is_empty());
+    assert!(host.bodies(PROPOSE_CHECKPOINT).is_empty());
+    assert!(host.stored.borrow().is_empty());
+    // a non-transient refusal (class after_change) and a put with no answer: one put, abandoned
+    for (fault, code) in [
+        (Fault::Status("ERR_NOT_AVAILABLE"), "ERR_NOT_AVAILABLE"),
+        (
+            Fault::NoAnswer(RequestError::Timeout),
+            "ERR_DEADLINE_EXCEEDED",
+        ),
+    ] {
+        let (_, pages) = five_frames();
+        let host = Host::new(pages).failing(PUT_REPOSITORY_OBJECT, 0, fault);
+        assert_eq!(
+            dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+            Err(code)
+        );
+        assert_eq!(host.bodies(PUT_REPOSITORY_OBJECT).len(), 1, "{code}");
+        assert_eq!(host.methods().last(), Some(&ABANDON_CHECKPOINT), "{code}");
+        assert!(host.bodies(PROPOSE_CHECKPOINT).is_empty(), "{code}");
+    }
 }
 
 #[test]
@@ -812,4 +1006,335 @@ fn another_method_or_a_malformed_body_calls_no_host_method() {
         );
     }
     assert!(host.methods().is_empty());
+}
+
+/// (S4.18 T2-1e-2b) A key version of the record's sealed header as storage serves it.
+fn key_of(id: u8, version: u64, provider: u8) -> KeyDep {
+    KeyDep {
+        security_domain: vec![0x53; 16],
+        purpose: 1,
+        key_id: vec![id; 16],
+        key_version: version,
+        bep: vec![0xBE; 16],
+        provider: vec![provider; 16],
+        wrap_alg: 1,
+    }
+}
+
+/// [`host_with_records`] with both records sealed: A under key 0x0A v1 of provider 0xA0, B under key 0x0B v2 of
+/// provider 0xB0, each with its own envelope.
+fn sealed_host() -> Host {
+    let mut host = host_with_records();
+    host.sealed = vec![
+        (RID_A, vec![0xEA; 72], Some(key_of(0x0A, 1, 0xA0))),
+        (RID_B, vec![0xEB; 72], Some(key_of(0x0B, 2, 0xB0))),
+    ];
+    host
+}
+
+/// S4.18 T2-1e-2b ALLOW: two sealed records (A in two chunks) are backed up with their envelopes in one kind-13 `env/`
+/// part (entries ascending by record ID, the stored envelopes verbatim, no key bytes), the proposal lists exactly their
+/// two key versions (two providers, one dependency each) with digest v2, its envelope commitment is that part's root,
+/// count and receipt, and the signed manifest binds the same root and keys (nv-stx7's I3); the receipt index counts
+/// the env/ part.
+#[test]
+fn allow_sealed_records_put_their_envelopes_in_an_env_part_and_list_their_key_versions() {
+    let host = sealed_host();
+    assert_eq!(
+        dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+        Ok(ACCEPTANCE.to_vec())
+    );
+    let stored = host.stored.borrow().clone();
+    let env: Vec<&(String, Vec<u8>)> = stored
+        .iter()
+        .filter(|(k, _)| k.starts_with("env/"))
+        .collect();
+    let ck = CheckpointId::from_bytes(CK).unwrap();
+    assert_eq!(
+        env.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+        [envelope_part_key(1, &ck, 0)]
+    );
+    let c = container::decode(&env[0].1, &sha256).unwrap();
+    assert_eq!(
+        (
+            c.header.kind,
+            c.header.checkpoint_seq,
+            c.header.encryption_code
+        ),
+        (ObjectKind::EnvelopePart, 1, ENCRYPTION_NONE)
+    );
+    let want = vec![
+        EnvelopeEntry {
+            record_id: RID_A,
+            envelope: vec![0xEA; 72],
+        },
+        EnvelopeEntry {
+            record_id: RID_B,
+            envelope: vec![0xEB; 72],
+        },
+    ];
+    // the oracle: the part body is exactly the two entries laid out by hand (record ID, u16 length, envelope)
+    let mut body = Vec::new();
+    for (rid, fill) in [(RID_A, 0xEA), (RID_B, 0xEB)] {
+        body.extend_from_slice(&rid);
+        body.extend_from_slice(&72u16.to_be_bytes());
+        body.extend_from_slice(&[fill; 72]);
+    }
+    assert_eq!(c.body, body);
+    assert_eq!(envelope::decode_part(&c.body).unwrap(), want);
+    let p = Proposal::decode(host.bodies(PROPOSE_CHECKPOINT)[0].as_slice()).unwrap();
+    let p = CheckpointProposal::try_from(&p).unwrap();
+    let keys = vec![
+        nv_stx_backup::wire::key_dep(&key_of(0x0A, 1, 0xA0)).unwrap(),
+        nv_stx_backup::wire::key_dep(&key_of(0x0B, 2, 0xB0)).unwrap(),
+    ];
+    assert_eq!(p.key_dependencies, keys);
+    assert_eq!(
+        Some(p.key_dependencies_digest),
+        key_dependencies_digest(&keys, &sha256)
+    );
+    assert_eq!(
+        (p.envelopes.merkle_root, p.envelopes.records),
+        (envelope::merkle_root(&want, &sha256).unwrap(), 2)
+    );
+    assert_eq!(p.envelopes.parts.len(), 1);
+    assert_eq!(p.envelopes.parts[0].key, env[0].0);
+    assert_eq!(p.envelopes.parts[0].sha256, sha256(&env[0].1));
+    // one snapshot part, one inventory part and the env/ part come before the manifest
+    assert_eq!(p.manifest_readback.read_after_receipt_index, 2);
+    // the signed manifest binds the same root and key versions
+    let (_, mf) = stored.iter().find(|(k, _)| k.ends_with(".mf")).unwrap();
+    let m = Manifest::decode(container::decode(mf, &sha256).unwrap().body.as_slice()).unwrap();
+    assert_eq!(
+        m.envelopes.unwrap().merkle_root,
+        p.envelopes.merkle_root.to_vec()
+    );
+    assert_eq!(m.key_dependencies.len(), 2);
+}
+
+/// S4.18 T2-1e-2b (SEAM-15 P4): a plaintext checkpoint puts no `env/` part, lists no key version and commits to the
+/// empty envelope root, 0 records and no part.
+#[test]
+fn allow_a_plaintext_checkpoint_puts_no_env_part_and_lists_no_key() {
+    let host = host_with_records();
+    assert_eq!(
+        dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+        Ok(ACCEPTANCE.to_vec())
+    );
+    assert!(
+        host.stored
+            .borrow()
+            .iter()
+            .all(|(k, _)| !k.starts_with("env/"))
+    );
+    let p = Proposal::decode(host.bodies(PROPOSE_CHECKPOINT)[0].as_slice()).unwrap();
+    let p = CheckpointProposal::try_from(&p).unwrap();
+    assert!(p.key_dependencies.is_empty());
+    assert_eq!(p.envelopes, EnvelopeCommitment::empty(&sha256));
+    assert_eq!(
+        Some(p.key_dependencies_digest),
+        key_dependencies_digest(&[], &sha256)
+    );
+}
+
+/// S4.18 T2-1e-2b DENY: a `FetchRecords` answer whose envelope, or whose key version, differs from the record's first
+/// answer fails the attempt (`ERR_MALFORMED_MESSAGE`, abandoned): no `env/` part, no inventory or manifest, no proposal.
+/// So does an envelope without a key version.
+#[test]
+fn deny_an_envelope_or_key_that_changes_between_chunks_or_comes_alone_fails_the_attempt() {
+    for drift in [Some(false), Some(true), None] {
+        let mut host = sealed_host();
+        host.drift = drift;
+        if drift.is_none() {
+            // an envelope with no key version
+            host.sealed[1].2 = None;
+        }
+        assert_eq!(
+            dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+            Err("ERR_MALFORMED_MESSAGE"),
+            "{drift:?}"
+        );
+        assert_eq!(host.methods().last(), Some(&ABANDON_CHECKPOINT));
+        assert!(
+            host.stored
+                .borrow()
+                .iter()
+                .all(|(k, _)| k.starts_with("rec/")),
+            "{drift:?}"
+        );
+        assert!(host.bodies(PROPOSE_CHECKPOINT).is_empty());
+    }
+}
+
+/// S4.18 T6-1 (WP-D3-18 task 6, CT-BAK-06): the builder's fault points. Each test arms its own attempt (the scripted
+/// ticket names it), so a parallel builder test never sees a point fire.
+#[cfg(feature = "failpoints")]
+mod failpoints {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::failpoints::{self as fp, Action, Failpoint};
+
+    /// Disarms the attempt when the test ends, pass or fail.
+    struct Disarm([u8; 16]);
+    impl Drop for Disarm {
+        fn drop(&mut self) {
+            fp::disarm(self.0);
+        }
+    }
+
+    fn counter() -> (Arc<AtomicUsize>, fp::Hook) {
+        let n = Arc::new(AtomicUsize::new(0));
+        let c = Arc::clone(&n);
+        (
+            n,
+            Arc::new(move || {
+                c.fetch_add(1, Ordering::SeqCst);
+            }),
+        )
+    }
+
+    /// CT-BAK-06 DENY at each point: `Stop` runs its hook once, then no later host method is called, no
+    /// `AbandonCheckpoint` goes out (a killed builder abandons nothing) and the answer is the unknown outcome.
+    #[test]
+    fn ct_bak_06_a_stop_at_each_point_sends_nothing_more_and_abandons_nothing() {
+        for (i, (point, last)) in [
+            (Failpoint::AfterData, PUT_REPOSITORY_OBJECT),
+            (Failpoint::AfterManifest, PUT_REPOSITORY_OBJECT),
+            (Failpoint::AfterPropose, PROPOSE_CHECKPOINT),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let attempt = [0xD0 + u8::try_from(i).unwrap(); 16];
+            let _g = Disarm(attempt);
+            let (runs, hook) = counter();
+            fp::arm(attempt, point, Action::Stop(hook), 1);
+            let (_, pages) = five_frames();
+            let host = Host::new(pages).of_attempt(attempt);
+            assert_eq!(
+                dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+                Err("ERR_DEPENDENCY_UNAVAILABLE"),
+                "{}",
+                point.name()
+            );
+            assert_eq!(runs.load(Ordering::SeqCst), 1, "{}", point.name());
+            let methods = host.methods();
+            assert_eq!(methods.last(), Some(&last), "{}", point.name());
+            assert!(!methods.contains(&ABANDON_CHECKPOINT), "{}", point.name());
+            assert_eq!(fp::remaining(attempt, point), 0, "the hit is spent");
+            let puts = host.bodies(PUT_REPOSITORY_OBJECT).len();
+            let signs = host.bodies(SIGN_MANIFEST).len();
+            match point {
+                // the parts are put; no manifest is signed or put, nothing is proposed
+                Failpoint::AfterData => {
+                    assert_eq!((signs, methods.contains(&PROPOSE_CHECKPOINT)), (0, false));
+                    assert!(
+                        host.stored
+                            .borrow()
+                            .iter()
+                            .all(|(k, _)| !k.ends_with(".mf"))
+                    );
+                    assert!(puts >= 2);
+                }
+                // the manifest is put; nothing is proposed
+                Failpoint::AfterManifest => {
+                    assert_eq!((signs, methods.contains(&PROPOSE_CHECKPOINT)), (1, false));
+                    assert!(host.stored.borrow().iter().any(|(k, _)| k.ends_with(".mf")));
+                }
+                // the proposal went out once
+                Failpoint::AfterPropose => assert_eq!(host.bodies(PROPOSE_CHECKPOINT).len(), 1),
+            }
+        }
+    }
+
+    /// CT-BAK-06 ALLOW: with every point armed elsewhere (another attempt) the build is the plain one, and the host's
+    /// acceptance is the answer.
+    #[test]
+    fn ct_bak_06_a_point_armed_for_another_attempt_never_fires() {
+        let other = [0xD8; 16];
+        let _g = Disarm(other);
+        let (runs, hook) = counter();
+        for p in Failpoint::ALL {
+            fp::arm(other, p, Action::Stop(Arc::clone(&hook)), 1);
+        }
+        let (_, pages) = five_frames();
+        let host = Host::new(pages).of_attempt([0xD9; 16]);
+        assert_eq!(
+            dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+            Ok(ACCEPTANCE.to_vec())
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        assert!(Failpoint::ALL.iter().all(|p| fp::remaining(other, *p) == 1));
+    }
+
+    /// CT-BAK-06 ALLOW: `Continue` runs its hook once and the build completes with the host's acceptance.
+    #[test]
+    fn ct_bak_06_a_continue_runs_its_hook_and_the_build_completes() {
+        let attempt = [0xDA; 16];
+        let _g = Disarm(attempt);
+        let (runs, hook) = counter();
+        fp::arm(attempt, Failpoint::AfterData, Action::Continue(hook), 1);
+        let (_, pages) = five_frames();
+        let host = Host::new(pages).of_attempt(attempt);
+        assert_eq!(
+            dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+            Ok(ACCEPTANCE.to_vec())
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert!(!host.methods().contains(&ABANDON_CHECKPOINT));
+    }
+
+    /// INV-BAK-04 (CT-BAK-06 after the proposal): `DropReply` drops the host's answer. (S4.18 T6-1b) With every answer
+    /// dropped (the proposal and its [`PROPOSE_RESENDS`] identical resends) the outcome is unknown, nothing is
+    /// abandoned, and the proposal kept is the one sent; with one answer dropped the resend's answer is the build's.
+    #[test]
+    fn ct_bak_06_a_dropped_proposal_answer_is_outcome_unknown_and_keeps_the_sent_proposal() {
+        let attempt = [0xDB; 16];
+        let _g = Disarm(attempt);
+        fp::arm(
+            attempt,
+            Failpoint::AfterPropose,
+            Action::DropReply,
+            1 + PROPOSE_RESENDS,
+        );
+        let (_, pages) = five_frames();
+        let host = Host::new(pages).of_attempt(attempt);
+        assert_eq!(
+            dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+            Err("ERR_OUTCOME_UNKNOWN")
+        );
+        let methods = host.methods();
+        assert_eq!(methods.last(), Some(&PROPOSE_CHECKPOINT));
+        assert!(!methods.contains(&ABANDON_CHECKPOINT));
+        let sent = host.bodies(PROPOSE_CHECKPOINT);
+        assert_eq!(sent.len(), 1 + PROPOSE_RESENDS as usize);
+        assert!(sent.iter().all(|b| *b == sent[0]));
+        assert_eq!(fp::take_dropped(attempt), sent.last().cloned());
+        // one answer dropped: the identical resend's answer is the build's
+        let attempt = [0xDD; 16];
+        let _g3 = Disarm(attempt);
+        fp::arm(attempt, Failpoint::AfterPropose, Action::DropReply, 1);
+        let (_, pages) = five_frames();
+        let host = Host::new(pages).of_attempt(attempt);
+        assert_eq!(
+            dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+            Ok(ACCEPTANCE.to_vec())
+        );
+        let sent = host.bodies(PROPOSE_CHECKPOINT);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0], sent[1]);
+        assert_eq!(fp::take_dropped(attempt), Some(sent[0].clone()));
+        // DropReply before the proposal is a miss: the build completes
+        let attempt = [0xDC; 16];
+        let _g2 = Disarm(attempt);
+        fp::arm(attempt, Failpoint::AfterData, Action::DropReply, 1);
+        let (_, pages) = five_frames();
+        let host = Host::new(pages).of_attempt(attempt);
+        assert_eq!(
+            dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+            Ok(ACCEPTANCE.to_vec())
+        );
+    }
 }
