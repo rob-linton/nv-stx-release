@@ -3581,9 +3581,15 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     if timestamp.is_some() && !matches!(words.as_slice(), ["trust", "update" | "apply"]) {
         return Err("--timestamp belongs to `trust update` and `trust apply` only".to_owned());
     }
-    if dry_run && !apply && !trust_apply {
+    // only the verbs that honour it take --dry-run: `config apply` is in `apply` above but has no dry run, so a
+    // `config apply --dry-run` would write; it is refused here, before any connection
+    if dry_run && !matches!(words.as_slice(), ["system", "observability", "apply"]) && !trust_apply
+    {
         return Err(
-            "--dry-run belongs to `system observability apply` and `trust apply` only".to_owned(),
+            "--dry-run belongs to `system observability apply` and `trust apply` only (and, at their own \
+             authorities, `console devices desired-state apply` and `s3 bucket limits apply`); `config apply` has no \
+             dry run: `config validate --file` checks a document without writing"
+                .to_owned(),
         );
     }
     let command = match (words.as_slice(), resume) {

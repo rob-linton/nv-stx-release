@@ -2155,6 +2155,33 @@ pub(crate) const COMMANDS: &[Command] = &[
         ],
         "Changes a bucket's limits from a JSON file of at most 4 KiB, conditional on the generation.",
     ),
+    s3(
+        "s3.bucket.limits.apply",
+        &["s3", "bucket", "limits", "apply"],
+        &[S("GetBucketLimits"), S("PutBucketLimits")],
+        &[
+            Arg::pos("bucket_name"),
+            Arg::req("--file", "path"),
+            Arg::switch("--dry-run"),
+            S3_ENDPOINT,
+            S3_SNI,
+            S3_CA,
+            S3_CREDENTIALS,
+            S3_OUTPUT,
+        ],
+        "Changes a bucket's limits declaratively: reads them first; nothing is sent when the file's change would leave \
+         the configured terms as they are (result.changed false); else one PUT of the file with If-Match = the \
+         generation read. --dry-run: no write; the RFC 6902 diff of the configured terms with validated_by none \
+         (CP-021 has no validate operation). No Idempotency-Key (CP-021 reads none).",
+    )
+    .exits(&[
+        (0, "written, or unchanged with nothing sent (result.changed); a dry run's diff"),
+        (2, "the file is not one JSON object of 1 to 4096 bytes, or CP-021 refused the change"),
+        (4, "the caller is not the bucket's owner"),
+        (6, "the generation read is stale (412): re-run apply, which reads again"),
+        (12, "the write's answer was lost or outside its form: re-run apply, which reads first"),
+        (13, "no connection, or the read got no answer: nothing was written"),
+    ]),
     // --- the console authority (SEAM-23 §3.23) ---
     console(
         "login.console",

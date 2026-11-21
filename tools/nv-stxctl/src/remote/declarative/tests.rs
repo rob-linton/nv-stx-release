@@ -993,3 +993,37 @@ fn s219_plan13_trust_apply_arguments_are_checked_before_any_connection() {
         assert!(reqs.is_empty(), "{bad:?}");
     }
 }
+
+/// DENY: `config apply` has no dry run, so `--dry-run` on it is a usage error (2) before any connection: the server,
+/// ready to answer, sees no request (before this fix the flag was accepted and dropped, and the apply wrote).
+/// PRESERVE: `config apply` without it still sends its one write.
+#[test]
+fn s219_plan13_config_apply_dry_run_is_refused_before_any_connection() {
+    let bed = Bed::new("config-dry", "{}");
+    let f = bed.file.as_str();
+    let (code, out, err, reqs) = bed.run(
+        vec![Some((200, "{}".to_owned()))],
+        &[
+            "config",
+            "apply",
+            "--file",
+            f,
+            "--if-match",
+            "0",
+            "--dry-run",
+        ],
+    );
+    assert_eq!(code, 2, "{err}");
+    assert!(reqs.is_empty(), "a request was sent");
+    assert!(
+        out.contains("has no dry run") || err.contains("has no dry run"),
+        "{out} {err}"
+    );
+    let (code, _, err, reqs) = bed.run(
+        vec![Some((200, "{\"generation\":\"1\"}".to_owned()))],
+        &["config", "apply", "--file", f, "--if-match", "0"],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(reqs.len(), 1);
+    assert!(reqs[0].starts_with(b"POST /v1/system/config/apply HTTP/1.1\r\n"));
+}
