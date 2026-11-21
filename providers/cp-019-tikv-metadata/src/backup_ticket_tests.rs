@@ -647,6 +647,7 @@ fn t21e2b_the_snapshot_carries_0xc0_and_0xc1_rows_verbatim_and_reads_known_capab
         profile_version: 1,
         defaults: Some(NamespaceDefaults {
             encryption: Some(selected()),
+            compression: None,
         }),
         metadata_value_protection: None,
     };
