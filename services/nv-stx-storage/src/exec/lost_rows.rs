@@ -4,23 +4,29 @@
 //! transition (raised, cleared) and sets the payload-free readiness advisory `protection_rows_lost` while any namespace
 //! it counted has a lost row.
 //!
-//! - **What counts.** Only Protected and UnderProtected rows. A row has a live holder when any of its placements names a
-//!   live node: it is safe. A plain row with none is LOST. An erasure-coded member row (every data and parity member is
-//!   its own row with one placement) with none is remembered per stripe; after the scan each such stripe's descriptor
-//!   is point-read once, in the same snapshot: more dead members than `m` makes each dead data member (index below
-//!   `k`) LOST and each dead parity member counted in none of the three; at most `m` dead makes them safe
-//!   (rebuildable). A descriptor that is absent, does not decode, names another stripe, or whose read fails makes that
-//!   stripe's dead rows UNKNOWN, never lost and never safe.
+//! - **What counts.** Only Protected and UnderProtected rows. Each holder is live, dead or unknown ([`View`], M2: SEAM-03
+//!   owner nv-stx-6e's P6, unknown liveness never counts as non-live). A row with a live holder is safe. A plain row is
+//!   LOST only when every holder is dead; with no live holder and an unknown one it is UNKNOWN. An erasure-coded member
+//!   row (every data and parity member is its own row with one placement) with no live holder is remembered per stripe,
+//!   as dead or unknown; after the scan each such stripe's descriptor is point-read once, in the same snapshot: more
+//!   dead members than `m` makes each dead data member (index below `k`) LOST, each unknown data member UNKNOWN and
+//!   each dead or unknown parity member counted in none of the three; dead and unknown together at most `m` makes them
+//!   safe (rebuildable); dead at most `m` but dead and unknown above it makes the dead and unknown data members
+//!   UNKNOWN (parity in none). A descriptor that is absent, does not decode, names another stripe, or whose read fails
+//!   makes that stripe's dead and unknown rows UNKNOWN, never lost and never safe.
 //! - **Complete or nothing (P6).** One read snapshot under the kernel-minted `ProtectionCensus` scope, both
 //!   RecordDirectory ranges to their end within [`CENSUS_MAX_ROWS`]. An open, page, cursor or deadline failure, a row
 //!   whose state does not decode, or the bound reached with rows unread is [`Census::NoData`]: the namespace's last count
 //!   stands, and 0 is never reported in place of a read.
-//! - **Who counts.** Liveness is this node's own judgement of the members' MemberLease rows ([`LeaseWatch`]: a row is
-//!   live only when seen to change within its TTL on this node's clock). Members are the ClusterMembership record's
-//!   entries except Removed, Drained and Declared-api. Only a node that sees a strict majority of the members live
-//!   (itself included) counts, and of those only the lowest live NodeId (the owner): a minority node never counts and
-//!   never raises an ERROR, and a node that is not the owner clears what it published. An unreadable record or lease
-//!   row is no census this tick, never "all dead".
+//! - **Who counts.** Liveness is this node's own judgement of the members' MemberLease rows ([`LeaseWatch::judge`]: a
+//!   row is live only when seen to change within its TTL on this node's clock; dead when fenced or seen unchanged
+//!   across two TTLs; unknown with no row or not yet watched that long). A node the record lists Fenced, Removed,
+//!   Drained or Declared-api is dead whatever its lease (it holds nothing it may serve); a node the record does not
+//!   list is unknown. Members are the ClusterMembership record's entries except Removed, Drained and Declared-api. Only
+//!   a node that sees a strict majority of the members live (itself included; unknown is not live) counts, and of those
+//!   only the lowest live NodeId (the owner): a minority node never counts and never raises an ERROR, and a node that
+//!   is not the owner clears what it published. An unreadable record or lease read is no census this tick, never "all
+//!   dead".
 //! - **When.** Not every tick ([`Trigger`]): once when a member has been absent for `membership.release_after_ms`, then
 //!   hourly while one stays absent, and once more when none is absent but a namespace still counts lost rows.
 //!
@@ -45,7 +51,7 @@ use nv_stx_types::id::{EcGroupId, NodeId};
 use nv_stx_types::scope::NamespaceScope;
 
 use super::member_clock::WindowClock;
-use super::membership::{LeaseWatch, MembershipPort};
+use super::membership::{LeaseWatch, Liveness, MembershipPort};
 use super::outbox_scan::GrantLive;
 
 /// The most raw RecordDirectory rows one namespace's census reads, both ranges together.
@@ -68,9 +74,10 @@ const _: () = assert!(nv_stx_telemetry::metric::const_str_eq(
 pub(crate) struct Count {
     /// Rows no live node can serve and no stripe can rebuild.
     pub(crate) lost: u64,
-    /// Dead member rows of a stripe whose descriptor could not be read: neither lost nor safe.
+    /// Rows with no live holder and an unknown one, and member rows whose stripe could not be judged: neither lost nor
+    /// safe.
     pub(crate) unknown: u64,
-    /// Rows with a live holder, and dead member rows their stripe can rebuild.
+    /// Rows with a live holder, and dead or unknown member rows their stripe can rebuild.
     pub(crate) safe: u64,
     /// Raw rows read.
     pub(crate) scanned: u64,
@@ -87,11 +94,11 @@ pub(crate) enum Census {
     NoData(ErrorCode),
 }
 
-/// The census of `grant`'s namespace against `live` (module docs), reading at most `max_rows` raw rows.
+/// The census of `grant`'s namespace against `v`'s liveness (module docs), reading at most `max_rows` raw rows.
 pub(crate) async fn census_namespace<S: SnapshotSource>(
     snaps: &S,
     grant: ProtectionCensusGrant,
-    live: &BTreeSet<[u8; 16]>,
+    v: &View,
     max_rows: u64,
 ) -> Census {
     // SEAM-03 INV-MD-02: the census reads only under the kernel's ProtectionCensus grant (P3, P4)
@@ -104,8 +111,8 @@ pub(crate) async fn census_namespace<S: SnapshotSource>(
         snapshot_ts: snap.read_ts().store_version(),
         ..Count::default()
     };
-    // each stripe with a dead member: the member index of each of its dead rows
-    let mut stripes: BTreeMap<[u8; 16], Vec<u32>> = BTreeMap::new();
+    // each stripe with a member not held live: the member index of each of its dead and its unknown rows
+    let mut stripes: BTreeMap<[u8; 16], Unheld> = BTreeMap::new();
     for part in [CensusPart::Plain, CensusPart::Grouped] {
         let mut after = None;
         loop {
@@ -121,13 +128,22 @@ pub(crate) async fn census_namespace<S: SnapshotSource>(
             };
             count.scanned = count.scanned.saturating_add(u64::from(page.scanned));
             for (_, row) in &page.rows {
-                match classify(&row.record, live) {
+                match classify(&row.record, v) {
                     Ok(Row::Skipped) => {}
                     Ok(Row::Safe) => count.safe += 1,
                     Ok(Row::Lost) => count.lost += 1,
                     Ok(Row::Unknown) => count.unknown += 1,
-                    Ok(Row::DeadMember { stripe, index }) => {
-                        stripes.entry(stripe).or_default().push(index);
+                    Ok(Row::Member {
+                        stripe,
+                        index,
+                        dead,
+                    }) => {
+                        let u = stripes.entry(stripe).or_default();
+                        if dead {
+                            u.dead.push(index);
+                        } else {
+                            u.unknown.push(index);
+                        }
                     }
                     Err(code) => return Census::NoData(code),
                 }
@@ -139,13 +155,16 @@ pub(crate) async fn census_namespace<S: SnapshotSource>(
         }
     }
     // at most one descriptor read per stripe per snapshot, in the census snapshot itself (P8)
-    for (stripe, dead) in &stripes {
-        let n = u64::try_from(dead.len()).unwrap_or(u64::MAX);
+    for (stripe, u) in &stripes {
+        let n = u64::try_from(u.dead.len().saturating_add(u.unknown.len())).unwrap_or(u64::MAX);
         match stripe_shape(&mut snap, *stripe).await {
-            Some((k, m)) => match rebuild(k, m, dead) {
+            Some((k, m)) => match rebuild(k, m, &u.dead, &u.unknown) {
                 Rebuild::Safe => count.safe = count.safe.saturating_add(n),
-                Rebuild::Lost(data) => count.lost = count.lost.saturating_add(data),
-                Rebuild::Unknown => count.unknown = count.unknown.saturating_add(n),
+                Rebuild::Lost { lost, unknown } => {
+                    count.lost = count.lost.saturating_add(lost);
+                    count.unknown = count.unknown.saturating_add(unknown);
+                }
+                Rebuild::Unknown(rows) => count.unknown = count.unknown.saturating_add(rows),
             },
             None => count.unknown = count.unknown.saturating_add(n),
         }
@@ -161,15 +180,25 @@ enum Row {
     Safe,
     Lost,
     Unknown,
-    /// An erasure-coded member with no live holder.
-    DeadMember {
+    /// An erasure-coded member with no live holder: `dead` when every holder is dead, else unknown.
+    Member {
         stripe: [u8; 16],
         index: u32,
+        dead: bool,
     },
 }
 
-/// A row's verdict against `live`; `Err` (no census) for a state that does not decode.
-fn classify(e: &RecordDirectoryEntry, live: &BTreeSet<[u8; 16]>) -> Result<Row, ErrorCode> {
+/// A stripe's member rows with no live holder, by member index.
+#[derive(Debug, Default)]
+struct Unheld {
+    /// Every holder dead.
+    dead: Vec<u32>,
+    /// No holder live, one unknown.
+    unknown: Vec<u32>,
+}
+
+/// A row's verdict against `v`'s liveness; `Err` (no census) for a state that does not decode.
+fn classify(e: &RecordDirectoryEntry, v: &View) -> Result<Row, ErrorCode> {
     let state = e.state().map_err(|_| md::MD_VALUE_MALFORMED)?;
     if !matches!(
         state,
@@ -177,19 +206,24 @@ fn classify(e: &RecordDirectoryEntry, live: &BTreeSet<[u8; 16]>) -> Result<Row, 
     ) {
         return Ok(Row::Skipped);
     }
-    let held = e
-        .placements
-        .iter()
-        .any(|p| <[u8; 16]>::try_from(p.node_id.as_slice()).is_ok_and(|n| live.contains(&n)));
-    if held {
-        return Ok(Row::Safe);
+    let mut all_dead = true;
+    for p in &e.placements {
+        // a holder ID that is not 16 bytes names no node this census can judge: unknown, never dead
+        match <[u8; 16]>::try_from(p.node_id.as_slice()).map(|n| v.liveness(&n)) {
+            Ok(Liveness::Live) => return Ok(Row::Safe),
+            Ok(Liveness::Dead) => {}
+            Ok(Liveness::Unknown) | Err(_) => all_dead = false,
+        }
     }
+    // SEAM-03 nv-stx-6e P6 (M2): LOST only when every holder is dead; an unknown holder makes the row UNKNOWN
     Ok(match &e.stripe {
-        None => Row::Lost,
+        None if all_dead => Row::Lost,
+        None => Row::Unknown,
         Some(s) => match <[u8; 16]>::try_from(s.stripe_id.as_slice()) {
-            Ok(stripe) => Row::DeadMember {
+            Ok(stripe) => Row::Member {
                 stripe,
                 index: s.member_index,
+                dead: all_dead,
             },
             Err(_) => Row::Unknown,
         },
@@ -240,45 +274,82 @@ async fn stripe_shape<Sn: ReadSnapshot>(snap: &mut Sn, stripe: [u8; 16]) -> Opti
     Some((d.k, d.m))
 }
 
-/// A stripe's dead rows, by its shape.
+/// A stripe's dead and unknown rows, by its shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Rebuild {
-    /// At most `m` members dead: every dead row is rebuildable.
+    /// At most `m` members dead or unknown: every such row is rebuildable.
     Safe,
-    /// More than `m` dead: this many dead data rows are lost (dead parity rows count nowhere).
-    Lost(u64),
-    /// A dead row's member index is outside `k + m`.
-    Unknown,
+    /// More than `m` dead: `lost` dead data rows, `unknown` unknown data rows (parity rows count nowhere).
+    Lost { lost: u64, unknown: u64 },
+    /// This many rows are unknown: a member index outside `k + m` (every dead and unknown row), or at most `m` dead
+    /// but more than `m` dead and unknown together (the dead and unknown data rows; parity rows count nowhere).
+    Unknown(u64),
 }
 
-fn rebuild(k: u8, m: u8, dead: &[u32]) -> Rebuild {
+fn rebuild(k: u8, m: u8, dead: &[u32], unknown: &[u32]) -> Rebuild {
     let width = u32::from(k) + u32::from(m);
-    if dead.iter().any(|i| *i >= width) {
-        return Rebuild::Unknown;
+    let rows = |s: &[u32]| u64::try_from(s.len()).unwrap_or(u64::MAX);
+    if dead.iter().chain(unknown).any(|i| *i >= width) {
+        return Rebuild::Unknown(rows(dead).saturating_add(rows(unknown)));
     }
-    let members: BTreeSet<u32> = dead.iter().copied().collect();
-    if members.len() <= usize::from(m) {
+    let data = |s: &[u32]| {
+        u64::try_from(s.iter().filter(|i| **i < u32::from(k)).count()).unwrap_or(u64::MAX)
+    };
+    let dead_members: BTreeSet<u32> = dead.iter().copied().collect();
+    if dead_members.len() > usize::from(m) {
+        return Rebuild::Lost {
+            lost: data(dead),
+            unknown: data(unknown),
+        };
+    }
+    // an unknown member counts toward neither "more than m dead" nor "rebuildable"
+    let unheld: BTreeSet<u32> = dead_members
+        .union(&unknown.iter().copied().collect())
+        .copied()
+        .collect();
+    if unheld.len() <= usize::from(m) {
         return Rebuild::Safe;
     }
-    Rebuild::Lost(
-        u64::try_from(dead.iter().filter(|i| **i < u32::from(k)).count()).unwrap_or(u64::MAX),
-    )
+    Rebuild::Unknown(data(dead).saturating_add(data(unknown)))
 }
 
-/// The cluster as this node judges it on one tick.
+/// The cluster as this node judges it on one tick. A node in neither `live` nor `dead` is unknown.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct View {
     /// The members that count toward the cluster, this node included.
     pub(crate) members: BTreeSet<[u8; 16]>,
     /// This node and the members whose lease is live.
     pub(crate) live: BTreeSet<[u8; 16]>,
+    /// The nodes judged dead (module docs), never this node nor a live one.
+    pub(crate) dead: BTreeSet<[u8; 16]>,
 }
 
 impl View {
-    /// The members not live.
+    /// The members not live (dead or unknown).
     pub(crate) fn absent(&self) -> BTreeSet<[u8; 16]> {
         self.members.difference(&self.live).copied().collect()
     }
+
+    /// `node`'s liveness in this view.
+    pub(crate) fn liveness(&self, node: &[u8; 16]) -> Liveness {
+        if self.live.contains(node) {
+            Liveness::Live
+        } else if self.dead.contains(node) {
+            Liveness::Dead
+        } else {
+            Liveness::Unknown
+        }
+    }
+}
+
+/// The nodes `rec` lists in a state that holds nothing a census may count as served (Fenced, Removed, Drained,
+/// Declared-api: `MemberState::holds_no_ack`): dead whatever their lease shows.
+pub(crate) fn listed_dead(rec: &ClusterMembership) -> BTreeSet<[u8; 16]> {
+    rec.members
+        .iter()
+        .filter(|m| m.member_state().holds_no_ack())
+        .filter_map(|m| <[u8; 16]>::try_from(m.node.as_slice()).ok())
+        .collect()
 }
 
 /// The members of `rec` that count toward the cluster: every entry but Removed, Drained and Declared-api (an unknown
@@ -296,17 +367,29 @@ pub(crate) fn counted_members(rec: &ClusterMembership) -> BTreeSet<[u8; 16]> {
         .collect()
 }
 
-/// The view of `own` over `members` with `lease_live` the members whose lease this node saw live.
+/// The view of `own` over `members` with `lease_live` the members whose lease this node saw live and `dead` the nodes
+/// it judged dead (a dead judgement wins over a live lease; this node is never dead).
 pub(crate) fn view(
     own: [u8; 16],
     members: &BTreeSet<[u8; 16]>,
     lease_live: &BTreeSet<[u8; 16]>,
+    dead: &BTreeSet<[u8; 16]>,
 ) -> View {
     let mut members = members.clone();
     members.insert(own);
-    let mut live: BTreeSet<[u8; 16]> = lease_live.intersection(&members).copied().collect();
+    let mut dead = dead.clone();
+    dead.remove(&own);
+    let mut live: BTreeSet<[u8; 16]> = lease_live
+        .intersection(&members)
+        .filter(|n| !dead.contains(*n))
+        .copied()
+        .collect();
     live.insert(own);
-    View { members, live }
+    View {
+        members,
+        live,
+        dead,
+    }
 }
 
 /// What this node does on a tick.
@@ -561,8 +644,8 @@ impl LostRows {
     }
 
     /// The members' liveness, from two reads of their lease rows `probe` apart (a lease renews well within its TTL, so
-    /// a live holder's row changes between them); `None` (no census this tick) when the record or a lease read fails
-    /// or there is no record.
+    /// a live holder's row changes between them) and the record's states ([`listed_dead`]); `None` (no census this
+    /// tick) when the record or the lease read fails or there is no record. A member with no lease row is unknown.
     pub(crate) fn observe(
         &self,
         port: &dyn MembershipPort,
@@ -584,6 +667,7 @@ impl LostRows {
             .filter_map(|n| NodeId::from_bytes(*n).ok())
             .collect();
         let mut lease_live = BTreeSet::new();
+        let mut dead = listed_dead(&rec);
         if !subjects.is_empty() {
             for pass in 0..2 {
                 if pass == 1 {
@@ -592,7 +676,20 @@ impl LostRows {
                 let t = clock.now();
                 match port.leases(&subjects) {
                     Ok(rows) if rows.len() == subjects.len() => {
-                        lease_live = self.watch.observe(&subjects, &rows, t);
+                        let judged = self.watch.judge(&subjects, &rows, t);
+                        if pass == 1 {
+                            for (n, l) in judged {
+                                match l {
+                                    Liveness::Live => {
+                                        lease_live.insert(n);
+                                    }
+                                    Liveness::Dead => {
+                                        dead.insert(n);
+                                    }
+                                    Liveness::Unknown => {}
+                                }
+                            }
+                        }
                     }
                     Ok(_) | Err(_) => {
                         tracing::debug!(
@@ -603,7 +700,7 @@ impl LostRows {
                 }
             }
         }
-        Some(view(self.own, &members, &lease_live))
+        Some(view(self.own, &members, &lease_live, &dead))
     }
 
     /// The tick's decision on `v` at `now`: `true` when this node runs the census now. A minority node and a node that
@@ -638,8 +735,8 @@ impl LostRows {
         )
     }
 
-    /// One census of each of `namespaces` against `live`: the gauge after each counted namespace, the transitions'
-    /// events, and the advisory flag after the last.
+    /// One census of each of `namespaces` against `v`'s liveness: the gauge after each counted namespace, the
+    /// transitions' events, and the advisory flag after the last.
     // LOST is a monitoring signal only (SEAM-03 owner nv-stx-6e's P7): nothing in reclaim, GC, repair-skip or deletion
     // may act on this count, the gauge or the advisory without its own verified read
     pub(crate) async fn run<S: SnapshotSource>(
@@ -647,13 +744,13 @@ impl LostRows {
         grants: &dyn GrantLive,
         snaps: &S,
         namespaces: &[NamespaceScope],
-        live: &BTreeSet<[u8; 16]>,
+        v: &View,
         max_rows: u64,
         events: &mut Vec<Event>,
     ) {
         for ns in namespaces {
             let c = match mint(grants, *ns).await {
-                Ok(grant) => census_namespace(snaps, grant, live, max_rows).await,
+                Ok(grant) => census_namespace(snaps, grant, v, max_rows).await,
                 Err(code) => Census::NoData(code),
             };
             if let Census::Count(n) = &c {
@@ -665,7 +762,8 @@ impl LostRows {
                     safe = n.safe,
                     scanned = n.scanned,
                     snapshot_ts = n.snapshot_ts,
-                    live = live.len(),
+                    live = v.live.len(),
+                    dead = v.dead.len(),
                     "storage: lost-rows census"
                 );
             }
@@ -727,7 +825,7 @@ pub(crate) fn spawn<S: SnapshotSource>(host: Host<S>) {
                         &*host.grants,
                         &host.snaps,
                         &host.namespaces,
-                        &v.live,
+                        &v,
                         CENSUS_MAX_ROWS,
                         &mut events,
                     ));

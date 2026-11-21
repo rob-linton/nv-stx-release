@@ -420,8 +420,13 @@ impl Store {
     }
 }
 
-fn live() -> BTreeSet<[u8; 16]> {
-    BTreeSet::from([[LIVE; 16]])
+/// [`LIVE`] live; [`DEAD`] and `0x21` judged dead (M2: a holder neither live nor dead is unknown).
+fn live() -> View {
+    View {
+        members: BTreeSet::from([[LIVE; 16], [DEAD; 16]]),
+        live: BTreeSet::from([[LIVE; 16]]),
+        dead: BTreeSet::from([[DEAD; 16], [0x21; 16]]),
+    }
 }
 
 async fn count(store: &Store) -> Count {
@@ -543,10 +548,22 @@ async fn s432_s6r_a_sealed_v2_descriptor_counts_and_a_bad_one_is_unknown() {
 /// (c) The rule itself: past m, only data indices are lost; an index outside k + m is unknown.
 #[test]
 fn s432_s6r_rebuild_counts_dead_data_members_past_m_only() {
-    assert_eq!(rebuild(4, 2, &[0, 5]), Rebuild::Safe);
-    assert_eq!(rebuild(4, 2, &[0, 1, 4]), Rebuild::Lost(2));
-    assert_eq!(rebuild(4, 2, &[4, 5, 3]), Rebuild::Lost(1));
-    assert_eq!(rebuild(4, 2, &[0, 6]), Rebuild::Unknown);
+    assert_eq!(rebuild(4, 2, &[0, 5], &[]), Rebuild::Safe);
+    assert_eq!(
+        rebuild(4, 2, &[0, 1, 4], &[]),
+        Rebuild::Lost {
+            lost: 2,
+            unknown: 0
+        }
+    );
+    assert_eq!(
+        rebuild(4, 2, &[4, 5, 3], &[]),
+        Rebuild::Lost {
+            lost: 1,
+            unknown: 0
+        }
+    );
+    assert_eq!(rebuild(4, 2, &[0, 6], &[]), Rebuild::Unknown(2));
 }
 
 fn counted(lost: u64, unknown: u64) -> Census {
@@ -614,7 +631,7 @@ fn census(own: u8) -> LostRows {
 fn s432_s6r_only_the_owner_counts() {
     let members = set(&[0x10, 0x20, 0x30, 0x40]);
     // 0x10 and 0x20 live with 0x30: 0x40 absent
-    let v = view(node(0x20), &members, &set(&[0x10, 0x30]));
+    let v = view(node(0x20), &members, &set(&[0x10, 0x30]), &set(&[0x40]));
     assert_eq!(role(node(0x20), &v), Role::NotOwner);
     let mut c = census(0x20);
     let mut events = Vec::new();
@@ -623,7 +640,7 @@ fn s432_s6r_only_the_owner_counts() {
     }
     assert_eq!(events, [Event::NotOwner]);
     // the owner: 0x10 dead, 0x20 the lowest live node
-    let v = view(node(0x20), &members, &set(&[0x30, 0x40]));
+    let v = view(node(0x20), &members, &set(&[0x30, 0x40]), &set(&[0x10]));
     assert_eq!(role(node(0x20), &v), Role::Owner);
     let mut c = census(0x20);
     let mut events = Vec::new();
@@ -638,7 +655,7 @@ fn s432_s6r_only_the_owner_counts() {
 #[test]
 fn s432_s6r_a_minority_owner_counts_nothing_and_raises_no_error() {
     let members = set(&[0x10, 0x20, 0x30, 0x40, 0x50]);
-    let v = view(node(0x10), &members, &set(&[0x20]));
+    let v = view(node(0x10), &members, &set(&[0x20]), &BTreeSet::new());
     assert_eq!(v.live.len(), 2);
     assert_eq!(role(node(0x10), &v), Role::Minority);
     let mut c = census(0x10);
@@ -658,7 +675,12 @@ fn s432_s6r_a_minority_owner_counts_nothing_and_raises_no_error() {
     assert!(!c.states.any_lost());
     assert!(!c.flag.load(Ordering::Relaxed));
     // exactly half is not a majority either
-    let v = view(node(0x10), &set(&[0x10, 0x20, 0x30, 0x40]), &set(&[0x20]));
+    let v = view(
+        node(0x10),
+        &set(&[0x10, 0x20, 0x30, 0x40]),
+        &set(&[0x20]),
+        &BTreeSet::new(),
+    );
     assert_eq!(role(node(0x10), &v), Role::Minority);
 }
 
@@ -826,4 +848,229 @@ fn s432_s6r_members_exclude_removed_drained_and_declared_api() {
         ..ClusterMembership::default()
     };
     assert_eq!(counted_members(&rec), set(&[1, 2, 3, 4, 5]));
+}
+
+/// A node no view judges: neither live nor dead (M2).
+const UNK: u8 = 0x30;
+
+/// A clock that moves only when slept on.
+#[derive(Default)]
+struct StepClock(std::sync::Mutex<Duration>);
+
+impl WindowClock for StepClock {
+    fn now(&self) -> Duration {
+        *self.0.lock().unwrap()
+    }
+    fn sleep(&self, d: Duration) {
+        *self.0.lock().unwrap() += d;
+    }
+}
+
+/// A membership record and lease rows in memory: a node in `renewing` renews its row on every read.
+struct Port {
+    rec: ClusterMembership,
+    rows: std::sync::Mutex<BTreeMap<[u8; 16], nv_stx_metadata::records::member_lease::MemberLease>>,
+    renewing: BTreeSet<[u8; 16]>,
+}
+
+impl MembershipPort for Port {
+    fn read(&self) -> Result<Option<(ClusterMembership, u64)>, NvStxError> {
+        Ok(Some((self.rec.clone(), 1)))
+    }
+    fn put(&self, _: NodeId, _: Option<u64>, _: &ClusterMembership) -> Result<u64, NvStxError> {
+        Err(NvStxError::builder(md::MD_CONFLICT).build())
+    }
+    fn leases(
+        &self,
+        nodes: &[NodeId],
+    ) -> Result<Vec<Option<nv_stx_metadata::records::member_lease::MemberLease>>, NvStxError> {
+        let mut rows = self.rows.lock().unwrap();
+        Ok(nodes
+            .iter()
+            .map(|n| {
+                let r = rows.get_mut(n.as_bytes())?;
+                if self.renewing.contains(n.as_bytes()) {
+                    r.renew_seq += 1;
+                }
+                Some(r.clone())
+            })
+            .collect())
+    }
+    fn add_pending_bucket(
+        &self,
+        _: NodeId,
+        _: BucketId,
+        _: u64,
+    ) -> Result<nv_stx_cp_019_tikv_metadata::authority::PendingAddOutcome, NvStxError> {
+        Err(NvStxError::builder(md::MD_CONFLICT).build())
+    }
+}
+
+fn lease(n: u8, fenced_at_generation: u64) -> nv_stx_metadata::records::member_lease::MemberLease {
+    nv_stx_metadata::records::member_lease::MemberLease {
+        node: vec![n; 16],
+        instance: vec![n; 16],
+        generation: 1,
+        renew_seq: 0,
+        ttl_ms: 20_000,
+        renew_ms: 5_000,
+        fenced_at_generation,
+    }
+}
+
+/// M2 (SEAM-03 owner nv-stx-6e's P6) DENY: a Declared-seeded member with no MemberLease row is UNKNOWN, never dead: a
+/// row it alone holds is UNKNOWN, not LOST, and so is a row it holds with a dead node. ALLOW: a member the record lists
+/// Fenced, and one whose lease row is fenced, are dead: rows only they hold are LOST as before. The majority counts
+/// live members only (an unknown member is not live).
+#[tokio::test]
+async fn s432_s6r_m2_a_member_with_no_lease_row_is_unknown_and_a_fenced_one_dead() {
+    let m = |n: u8, s: MemberState| Member {
+        node: vec![n; 16],
+        state: s as i32,
+        ..Member::default()
+    };
+    let rec = ClusterMembership {
+        cluster_epoch: 1,
+        protocol_floor: 1,
+        members: vec![
+            m(0x10, MemberState::Active),
+            m(0x20, MemberState::DeclaredSeeded),
+            m(0x30, MemberState::Fenced),
+            m(0x40, MemberState::Active),
+            m(0x50, MemberState::Active),
+            m(0x60, MemberState::Active),
+            m(0x70, MemberState::Active),
+        ],
+        ..ClusterMembership::default()
+    };
+    let port = Port {
+        rec,
+        // 0x20 has no row; 0x30's record state alone makes it dead
+        rows: std::sync::Mutex::new(BTreeMap::from([
+            ([0x40; 16], lease(0x40, 0)),
+            ([0x50; 16], lease(0x50, 0)),
+            ([0x60; 16], lease(0x60, 1)),
+            ([0x70; 16], lease(0x70, 0)),
+        ])),
+        renewing: set(&[0x40, 0x50, 0x70]),
+    };
+    let c = census(0x10);
+    let v = c
+        .observe(&port, &StepClock::default(), Duration::from_secs(10))
+        .expect("a view");
+    assert_eq!(v.live, set(&[0x10, 0x40, 0x50, 0x70]));
+    assert_eq!(v.dead, set(&[0x30, 0x60]));
+    assert_eq!(v.liveness(&node(0x20)), Liveness::Unknown);
+    assert_eq!(role(node(0x10), &v), Role::Owner, "4 live of 7");
+    let store = Store::default()
+        .plain(&entry(0x11, ProtectionState::Protected, &[0x20], None))
+        .plain(&entry(
+            0x12,
+            ProtectionState::Protected,
+            &[0x20, 0x30],
+            None,
+        ))
+        .plain(&entry(0x13, ProtectionState::Protected, &[0x30], None))
+        .plain(&entry(0x14, ProtectionState::UnderProtected, &[0x60], None))
+        .plain(&entry(
+            0x15,
+            ProtectionState::Protected,
+            &[0x30, 0x40],
+            None,
+        ));
+    let n = match census_namespace(&store, grant(), &v, CENSUS_MAX_ROWS).await {
+        Census::Count(n) => n,
+        Census::NoData(code) => panic!("no census: {code}"),
+    };
+    assert_eq!((n.lost, n.unknown, n.safe), (2, 2, 1), "{n:?}");
+    // the majority is of live members: with 0x70 also unrenewed-unknown, 3 live of 7 is a minority
+    let v = view(
+        node(0x10),
+        &v.members,
+        &set(&[0x40, 0x50]),
+        &set(&[0x30, 0x60]),
+    );
+    assert_eq!(role(node(0x10), &v), Role::Minority);
+}
+
+/// M2: a lease row is dead only when fenced or seen unchanged by reads two TTLs apart; with no row, or watched less
+/// than that, it is unknown; seen to change within its TTL it is live. `observe` (the writer lease's) answers the
+/// same live set.
+#[test]
+fn s432_s6r_m2_a_lease_is_dead_only_when_fenced_or_unrenewed_for_two_ttls() {
+    let ttl = Duration::from_millis(20_000);
+    let (a, b, f) = (
+        NodeId::from_bytes([0x40; 16]).unwrap(),
+        NodeId::from_bytes([0x50; 16]).unwrap(),
+        NodeId::from_bytes([0x60; 16]).unwrap(),
+    );
+    let w = LeaseWatch::default();
+    let nodes = [a, b, f];
+    let at = |t: Duration, a_seq: u64, b_row: bool| {
+        let mut ra = lease(0x40, 0);
+        ra.renew_seq = a_seq;
+        let rows = [
+            Some(ra),
+            b_row.then(|| lease(0x50, 0)),
+            Some(lease(0x60, 3)),
+        ];
+        w.judge(&nodes, &rows, t)
+    };
+    let j = at(Duration::ZERO, 0, false);
+    assert_eq!(j[a.as_bytes()], Liveness::Unknown, "first sighting");
+    assert_eq!(j[b.as_bytes()], Liveness::Unknown, "no row");
+    assert_eq!(j[f.as_bytes()], Liveness::Dead, "fenced");
+    let j = at(ttl, 0, true);
+    assert_eq!(j[a.as_bytes()], Liveness::Unknown, "one TTL unchanged");
+    let j = at(ttl * 2, 0, true);
+    assert_eq!(j[a.as_bytes()], Liveness::Dead, "two TTLs unchanged");
+    assert_eq!(j[b.as_bytes()], Liveness::Unknown, "first sighting of b");
+    let j = at(ttl * 2 + Duration::from_secs(1), 1, true);
+    assert_eq!(j[a.as_bytes()], Liveness::Live, "renewed");
+    let mut ra = lease(0x40, 0);
+    ra.renew_seq = 2;
+    let live = w.observe(
+        &nodes,
+        &[Some(ra), Some(lease(0x50, 0)), Some(lease(0x60, 3))],
+        ttl * 2 + Duration::from_secs(2),
+    );
+    assert_eq!(live, set(&[0x40]));
+}
+
+/// M2 for an erasure-coded stripe (k = 2, m = 1): an unknown member counts toward neither "more than m dead" nor
+/// "rebuildable". DENY: one dead and one unknown member (dead within m, dead + unknown above it) makes the dead and
+/// unknown data rows UNKNOWN, never LOST; two dead and one unknown loses the dead data row and leaves the unknown one
+/// UNKNOWN. ALLOW: one unknown member alone is rebuildable (safe).
+#[tokio::test]
+async fn s432_s6r_m2_an_unknown_ec_member_counts_toward_neither() {
+    for (holders, want) in [
+        // data 0 dead, parity 2 unknown: parity counted nowhere, data 0 unknown
+        ([DEAD, LIVE, UNK], (0, 1, 1)),
+        // data 0 unknown, parity 2 dead
+        ([UNK, LIVE, DEAD], (0, 1, 1)),
+        // data 0 and parity 2 dead (> m), data 1 unknown
+        ([DEAD, UNK, DEAD], (1, 1, 0)),
+        ([UNK, LIVE, LIVE], (0, 0, 3)),
+    ] {
+        let store = Store::default()
+            .stripe_members(holders)
+            .stripe_row(descriptor());
+        let c = count(&store).await;
+        assert_eq!((c.lost, c.unknown, c.safe), want, "{holders:?}: {c:?}");
+    }
+    assert_eq!(rebuild(4, 2, &[0], &[1, 4]), Rebuild::Unknown(2));
+    assert_eq!(rebuild(4, 2, &[5], &[1]), Rebuild::Safe);
+    assert_eq!(
+        rebuild(4, 2, &[0, 1, 5], &[2, 4]),
+        Rebuild::Lost {
+            lost: 2,
+            unknown: 1
+        }
+    );
+    // a plain row: unknown with no live holder, whatever dead holders it also has
+    let store = Store::default()
+        .plain(&entry(0x11, ProtectionState::Protected, &[UNK], None))
+        .plain(&entry(0x12, ProtectionState::Protected, &[DEAD, UNK], None));
+    let c = count(&store).await;
+    assert_eq!((c.lost, c.unknown, c.safe), (0, 2, 0), "{c:?}");
 }
