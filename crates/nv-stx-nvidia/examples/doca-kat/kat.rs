@@ -418,8 +418,8 @@ pub(crate) struct Outcome {
     pub(crate) quiesced: Option<bool>,
     /// No completion for this task within the poll bound: NO DATA, never a refusal or a pass.
     pub(crate) no_data: bool,
-    /// EC encode accepted with a wrong parity: the device's parity fragments as hex (`:` between fragments, each cut
-    /// to [`GOT_HEX_CAP`] bytes), so the record shows which matrix layout the device applied (SEAM-10 S25).
+    /// EC encode accepted with a wrong parity: the device's parity fragments as hex, padding included (`:` between
+    /// fragments, each cut to [`GOT_HEX_CAP`] bytes), so the record shows which matrix layout the device applied (SEAM-10 S25).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) got_hex: Option<String>,
 }
@@ -620,7 +620,7 @@ pub(crate) fn run_ec(
             for i in 0..m {
                 r.read(((k + i) * bs) as u64, &mut got).map_err(e("read"))?;
                 frags.push(
-                    got[..len.min(GOT_HEX_CAP)]
+                    got[..bs.min(GOT_HEX_CAP)]
                         .iter()
                         .map(|b| format!("{b:02x}"))
                         .collect::<String>(),
@@ -682,7 +682,8 @@ pub(crate) fn run_ec(
 }
 
 /// The run order of decompress vectors: every positive first, in file order, then the negatives, in file order,
-/// each of which `main` runs on a context of its own. Row 50s09 (21 Nov 2026): on the card the first truncated
+/// each of which `main` runs in a child process of its own (one context per process; a quarantined context is never
+/// destroyed). Row 50s09 (21 Nov 2026): on the card the first truncated
 /// negative completed `DeviceError`, the `Latch` fail-stop policy latched the whole context, and every later vector
 /// (65: 25 LZ4 frame and all 40 DEFLATE, those on a new engine) was refused `FailStopped` without running.
 pub(crate) fn decompress_plan(vectors: &[Lz4Vector]) -> (Vec<Lz4Vector>, Vec<Lz4Vector>) {

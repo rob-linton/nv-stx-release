@@ -14,10 +14,12 @@
 //! decodes to the plaintext is a failure. Each completion is matched to its task by correlation; one for an earlier,
 //! timed-out task is counted in `late_completions`, never credited to the next.
 //!
-//! Order (row 50s09, 21 Nov 2026): EC, then every positive LZ4 and DEFLATE vector on the run's context, then each
-//! negative on a context of its own (`kat::decompress_plan`). A negative may complete `DeviceError`, and the `Latch`
-//! fail-stop policy then refuses everything else on that context. The quarantine a negative causes on its own context
-//! is reported as `negative_quarantined_bytes` and does not fail the run.
+//! Order (row 50s09, 21 Nov 2026): EC, then every positive LZ4 and DEFLATE vector on the run's context (printed at
+//! once), then each negative in a child process of its own (`kat::decompress_plan`; the child is this binary with
+//! `--only-negative KIND:I`). A negative may complete `DeviceError`; the `Latch` fail-stop policy then refuses
+//! everything else on that context, the quarantined context is never destroyed, and the shim allows one context per
+//! process. The quarantine a negative causes in its child is reported as `negative_quarantined_bytes` and does not
+//! fail the run.
 
 mod kat;
 // `--pool-bytes TOTAL[:REGION]`: the registered-pool probe against the memlock budget (pool.rs).
@@ -51,6 +53,20 @@ fn not_available(device: &str, why: &str) -> Result<std::process::ExitCode, Box<
     let line = serde_json::json!({"kind": "not_available", "device": device, "reason": why});
     writeln!(std::io::stdout().lock(), "{line}")?;
     Ok(std::process::ExitCode::from(3))
+}
+
+/// A negative's outcome line from its child process (`--only-negative`), as the parent scores it.
+fn child_outcome(kind: &'static str, case: &str, j: &serde_json::Value) -> kat::Outcome {
+    kat::Outcome {
+        kind,
+        case: case.to_owned(),
+        accepted: j["accepted"].as_bool().unwrap_or(false),
+        matches: j["matches"].as_bool().unwrap_or(false),
+        status: j["status"].as_str().map(str::to_owned),
+        quiesced: j["quiesced"].as_bool(),
+        no_data: j["no_data"].as_bool().unwrap_or(true),
+        got_hex: None,
+    }
 }
 
 fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
@@ -109,12 +125,14 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
     let mut all = Vec::new();
     let mut skipped = Vec::new();
     let mut late = 0u32;
-    let pool_out =
-        pool_spec.map(|(total, region)| pool::run_pool(&dev, total, region, &pool::read_budget));
+    let child = opt(&args, "--only-negative").is_some();
+    let pool_out = pool_spec
+        .filter(|_| !child)
+        .map(|(total, region)| pool::run_pool(&dev, total, region, &pool::read_budget));
     if let Some(p) = &pool_out {
         writeln!(std::io::stdout().lock(), "{}", serde_json::to_string(p)?)?;
     }
-    if let Some((cases, skip)) = &ec {
+    if let Some((cases, skip)) = ec.as_ref().filter(|_| !child) {
         all.extend(kat::run_ec(
             &dev,
             cases,
@@ -129,45 +147,95 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
         .as_deref()
         .map(kat::decompress_plan)
         .unwrap_or_default();
+    // `--only-negative KIND:I` (the child of the negative phase below): run that one negative on this process's
+    // context and report it with its context's quarantine
+    if let Some(only) = opt(&args, "--only-negative") {
+        let (kind, i) = only.split_once(':').ok_or("--only-negative KIND:I")?;
+        let i: usize = i.parse()?;
+        let one = match kind {
+            "lz4" => kat::run_lz4(&dev, &lz4_neg[i..=i], rounds, &mut late)?,
+            "deflate" => kat::run_deflate(&dev, &deflate_neg[i..=i], rounds, &mut late)?,
+            _ => return Err("--only-negative KIND is lz4 or deflate".into()),
+        };
+        let mut out = std::io::stdout().lock();
+        for o in &one {
+            writeln!(out, "{}", serde_json::to_string(o)?)?;
+        }
+        let q = ctx.quarantined_bytes();
+        writeln!(
+            out,
+            "{}",
+            serde_json::json!({"kind": "negative-child", "quarantined_bytes": q})
+        )?;
+        return Ok(std::process::ExitCode::SUCCESS);
+    }
     all.extend(kat::run_lz4(&dev, &lz4_pos, rounds, &mut late)?);
     all.extend(kat::run_deflate(&dev, &deflate_pos, rounds, &mut late)?);
     let quarantined = ctx.quarantined_bytes();
+    {
+        // the positive outcomes (the EC parity among them) are on stdout before any negative runs
+        let mut out = std::io::stdout().lock();
+        for o in &all {
+            writeln!(out, "{}", serde_json::to_string(o)?)?;
+        }
+    }
+    let printed = all.len();
     drop(dev);
     drop(ctx);
-    // each negative on a context of its own: its DeviceError latches only that context
+    // each negative in a child process of its own: a negative's DeviceError latches and quarantines its context, a
+    // quarantined context is never destroyed (its regions hold the device, the device the context), and the shim
+    // allows one context per process
+    let exe = std::env::current_exe()?;
     let mut negative_quarantined = 0u64;
-    let mut negative_contexts = 0u32;
+    let mut negative_children = 0u32;
     for (kind, negatives) in [("lz4", &lz4_neg), ("deflate", &deflate_neg)] {
-        for v in negatives {
-            let fresh = ShimLibrary::load(&artifact, NodeMode::Development)
-                .map_err(|e| format!("load: {e:?}"))
-                .and_then(|lib| {
-                    NativeContext::create(lib, config()).map_err(|e| format!("ctx_create: {e:?}"))
-                })
-                .and_then(|c| match c.open_device(device) {
-                    Ok(d) => Ok((c, d)),
-                    Err(e) => Err(format!("open_device {device}: {e:?}")),
-                });
-            let (c, d) = match fresh {
-                Ok(x) => x,
-                Err(why) => {
-                    all.push(kat::unrun(kind, &v.name, &why));
+        for (i, v) in negatives.iter().enumerate() {
+            negative_children += 1;
+            let run = std::process::Command::new(&exe)
+                .args(&args[1..])
+                .arg("--only-negative")
+                .arg(format!("{kind}:{i}"))
+                .stdin(std::process::Stdio::null())
+                .output();
+            let run = match run {
+                Ok(r) => r,
+                Err(x) => {
+                    all.push(kat::unrun(kind, &v.name, &format!("child: {x}")));
                     continue;
                 }
             };
-            negative_contexts += 1;
-            let one = std::slice::from_ref(v);
-            all.extend(if kind == "lz4" {
-                kat::run_lz4(&d, one, rounds, &mut late)?
-            } else {
-                kat::run_deflate(&d, one, rounds, &mut late)?
-            });
-            negative_quarantined += c.quarantined_bytes();
+            let mut got = None;
+            for line in String::from_utf8_lossy(&run.stdout).lines() {
+                let Ok(j) = serde_json::from_str::<serde_json::Value>(line) else {
+                    continue;
+                };
+                if j["kind"] == "negative-child" {
+                    negative_quarantined += j["quarantined_bytes"].as_u64().unwrap_or(0);
+                } else if j["case"] == v.name.as_str() {
+                    got = Some(child_outcome(kind, &v.name, &j));
+                }
+            }
+            all.push(got.unwrap_or_else(|| {
+                let err = String::from_utf8_lossy(&run.stderr);
+                let tail: String = err
+                    .chars()
+                    .rev()
+                    .take(300)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                kat::unrun(
+                    kind,
+                    &v.name,
+                    &format!("child {}: {}", run.status, tail.trim()),
+                )
+            }));
         }
     }
     let out = std::io::stdout();
     let mut out = out.lock();
-    for o in &all {
+    for o in &all[printed..] {
         writeln!(out, "{}", serde_json::to_string(o)?)?;
     }
     let score = kat::score(&all, quarantined);
@@ -196,7 +264,7 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
         "no_data": score.no_data,
         "late_completions": late,
         "quarantined_bytes": quarantined,
-        "negative_contexts": negative_contexts,
+        "negative_children": negative_children,
         "negative_quarantined_bytes": negative_quarantined,
     });
     writeln!(out, "{summary}")?;

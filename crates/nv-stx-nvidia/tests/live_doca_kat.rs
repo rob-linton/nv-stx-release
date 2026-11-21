@@ -299,7 +299,7 @@ fn doca_kat_deflate_negative_that_decodes_fails() {
 
 /// Row 50s09 (21 Nov 2026): the file order interleaves negatives and positives, and on the card the first negative's
 /// `DeviceError` latched the context, so every later vector was refused `FailStopped` without running. The plan runs
-/// every positive first, in file order, and only then the negatives (each on its own context in `main`); the file
+/// every positive first, in file order, and only then the negatives (each in a child process in `main`); the file
 /// order itself fails this check.
 #[test]
 fn doca_kat_negatives_run_after_every_positive() {
