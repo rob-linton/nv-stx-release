@@ -395,6 +395,13 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      console trust set --file <policy.json> --if-match <generation> [--timestamp <envelope.dsse.json>]   (--authority console; a changed freshness needs its root-signed timestamp)\n          \
      console grants list   (--authority console)\n          \
      console grants show <eg_id>   (--authority console)\n          \
+     console authorizations show <authorization_id>   (--authority console; one device authorization by its dz_ ID)\n          \
+     console me show   (--authority console; the administrator the token belongs to)\n          \
+     console me login-credentials set --current-password-file <path> --new-password-file <path>   (--authority console; each a 0600 file you own; the console then ends every session of this administrator)\n          \
+     console audit lookup <request_id>   (--authority console; whether the console's audit holds a record of that request)\n          \
+     console metrics   (--authority console; console.admin only; the Prometheus text, byte for byte)\n          \
+     console profile list   (--authority console)\n          \
+     console packages uploads delete <upload_id>   (--authority console; aborts the caller's own open upload)\n          \
      login --username <name> --password-file <path> | --password-ssm <parameter> | --password-prompt   (one source: a 0600 file you own, the profile's ssm_helper on the operator host, or a terminal prompt with echo off only when asked for; no --password; node, console or cluster authority)\n          \
      login --subject <subject> --key-file <path>   (ref-keypair: a 0600 file you own holding a PEM PKCS#8 Ed25519 key; node authority)\n          \
      logout   (node, console or cluster authority)\n          \
@@ -4884,6 +4891,21 @@ pub(crate) fn load_bearer(path: &Path, owned: &OwnerCheck) -> Result<String, (u8
 /// # Errors
 /// A message naming the file, never its content.
 pub(crate) fn read_secret_file(path: &Path, owned: &OwnerCheck) -> Result<String, String> {
+    let shown = path.display();
+    let mut file = open_secret_file(path, owned)?;
+    let mut text = String::new();
+    // a read error's text is the OS's, never the file's bytes; invalid UTF-8 is reported without them
+    file.read_to_string(&mut text)
+        .map_err(|e| format!("cannot read {shown}: {e}"))?;
+    Ok(text)
+}
+
+/// The secret file `path` opened by [`read_secret_file`]'s rules (a regular file, never a link, of mode 0600 or
+/// stricter, that `owned` accepts), nothing read yet: for a caller that reads it into a buffer of its own.
+///
+/// # Errors
+/// A message naming the file, never its content.
+pub(crate) fn open_secret_file(path: &Path, owned: &OwnerCheck) -> Result<std::fs::File, String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let shown = path.display();
     let named = std::fs::symlink_metadata(path).map_err(|e| format!("cannot read {shown}: {e}"))?;
@@ -4892,7 +4914,7 @@ pub(crate) fn read_secret_file(path: &Path, owned: &OwnerCheck) -> Result<String
     }
     // std only, no per-architecture O_NOFOLLOW (as core.rs's lock): the opened file must be the very file the path
     // named, so a link swapped in after the check above is refused
-    let mut file = std::fs::File::open(path).map_err(|e| format!("cannot read {shown}: {e}"))?;
+    let file = std::fs::File::open(path).map_err(|e| format!("cannot read {shown}: {e}"))?;
     let meta = file
         .metadata()
         .map_err(|e| format!("cannot read {shown}: {e}"))?;
@@ -4909,11 +4931,7 @@ pub(crate) fn read_secret_file(path: &Path, owned: &OwnerCheck) -> Result<String
     if !owned(&meta) {
         return Err(format!("{shown} is not owned by the caller"));
     }
-    let mut text = String::new();
-    // a read error's text is the OS's, never the file's bytes; invalid UTF-8 is reported without them
-    file.read_to_string(&mut text)
-        .map_err(|e| format!("cannot read {shown}: {e}"))?;
-    Ok(text)
+    Ok(file)
 }
 
 /// A new account's password (S0.7 WP-M0-07 task 7) from `path`, under [`load_token`]'s file rules (a regular file of

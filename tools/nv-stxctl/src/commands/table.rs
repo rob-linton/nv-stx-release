@@ -1906,6 +1906,177 @@ pub(crate) const COMMANDS: &[Command] = &[
         ],
         "Revokes a destination grant.",
     ),
+    // S2.19 slice 5: tenant principals, writer locks and object Object Lock state over S3
+    s3(
+        "s3.principal.create",
+        &["s3", "principal", "create"],
+        &[S("CreateTenantPrincipal")],
+        &[
+            Arg::req("--secret-out", "new_file"),
+            S3_ENDPOINT,
+            S3_SNI,
+            S3_CA,
+            S3_CREDENTIALS,
+            S3_OUTPUT,
+        ],
+        "Creates a tenant principal with one S3 credential (the namespace owner only); the credential goes only to \
+         --secret-out, a new 0600 file in the --credentials form, and is never printed.",
+    ),
+    s3(
+        "s3.lock.acquire",
+        &["s3", "lock", "acquire"],
+        &[S("WriterLockAcquire")],
+        &[
+            Arg::pos("bucket_name"),
+            Arg::pos("object_key"),
+            Arg::opt("--lock-token-out", "new_file"),
+            S3_ENDPOINT,
+            S3_SNI,
+            S3_CA,
+            S3_CREDENTIALS,
+            S3_OUTPUT,
+        ],
+        "Acquires a key's writer lock; prints the lock and its token, or writes the token only to --lock-token-out.",
+    ),
+    s3(
+        "s3.lock.heartbeat",
+        &["s3", "lock", "heartbeat"],
+        &[S("WriterLockHeartbeat")],
+        &[
+            Arg::pos("bucket_name"),
+            Arg::pos("object_key"),
+            Arg::req("--lock-token-file", "secret_file"),
+            S3_ENDPOINT,
+            S3_SNI,
+            S3_CA,
+            S3_CREDENTIALS,
+            S3_OUTPUT,
+        ],
+        "Renews a held writer lock with its token.",
+    ),
+    s3(
+        "s3.lock.release",
+        &["s3", "lock", "release"],
+        &[S("WriterLockRelease")],
+        &[
+            Arg::pos("bucket_name"),
+            Arg::pos("object_key"),
+            Arg::req("--lock-token-file", "secret_file"),
+            S3_ENDPOINT,
+            S3_SNI,
+            S3_CA,
+            S3_CREDENTIALS,
+            S3_OUTPUT,
+        ],
+        "Releases a held writer lock with its token.",
+    ),
+    s3(
+        "s3.lock.reconcile",
+        &["s3", "lock", "reconcile"],
+        &[S("WriterLockReconcile")],
+        &[
+            Arg::pos("bucket_name"),
+            Arg::pos("object_key"),
+            Arg::req("--lock-token-file", "secret_file"),
+            Arg::opt("--lock-token-out", "new_file"),
+            S3_ENDPOINT,
+            S3_SNI,
+            S3_CA,
+            S3_CREDENTIALS,
+            S3_OUTPUT,
+        ],
+        "Reconciles a writer lock from its old token; prints the lock and its new token, or writes it only to \
+         --lock-token-out.",
+    ),
+    s3(
+        "s3.lock.break",
+        &["s3", "lock", "break"],
+        &[S("WriterLockBreak")],
+        &[
+            Arg::pos("bucket_name"),
+            Arg::pos("object_key"),
+            Arg::req("--expected-counter", "fencing_counter"),
+            Arg::req("--reason", "lock_reason"),
+            S3_ENDPOINT,
+            S3_SNI,
+            S3_CA,
+            S3_CREDENTIALS,
+            S3_OUTPUT,
+        ],
+        "Breaks the writer lock at the given fencing counter, with a reason (a selected evaluator's right, never the \
+         owner-only one's).",
+    ),
+    s3(
+        "s3.object.legal-hold.get",
+        &["s3", "object", "legal-hold", "get"],
+        &[S("GetObjectLegalHold")],
+        &[
+            Arg::pos("bucket_name"),
+            Arg::pos("object_key"),
+            Arg::opt("--version-id", "version_id"),
+            S3_ENDPOINT,
+            S3_SNI,
+            S3_CA,
+            S3_CREDENTIALS,
+            S3_OUTPUT,
+        ],
+        "An object version's legal hold: ON or OFF.",
+    ),
+    s3(
+        "s3.object.legal-hold.put",
+        &["s3", "object", "legal-hold", "put"],
+        &[S("PutObjectLegalHold")],
+        &[
+            Arg::pos("bucket_name"),
+            Arg::pos("object_key"),
+            Arg::req("--status", "legal_hold_status"),
+            Arg::opt("--version-id", "version_id"),
+            S3_ENDPOINT,
+            S3_SNI,
+            S3_CA,
+            S3_CREDENTIALS,
+            S3_OUTPUT,
+        ],
+        "Sets or clears an object version's legal hold.",
+    ),
+    s3(
+        "s3.object.retention.get",
+        &["s3", "object", "retention", "get"],
+        &[S("GetObjectRetention")],
+        &[
+            Arg::pos("bucket_name"),
+            Arg::pos("object_key"),
+            Arg::opt("--version-id", "version_id"),
+            S3_ENDPOINT,
+            S3_SNI,
+            S3_CA,
+            S3_CREDENTIALS,
+            S3_OUTPUT,
+        ],
+        "An object version's retention: its mode and retain-until date.",
+    ),
+    s3(
+        "s3.object.retention.put",
+        &["s3", "object", "retention", "put"],
+        &[S("PutObjectRetention")],
+        &[
+            Arg::pos("bucket_name"),
+            Arg::pos("object_key"),
+            Arg::opt("--mode", "object_retention_mode").cond(),
+            Arg::opt("--until", "retain_until").cond(),
+            Arg::switch("--clear").cond(),
+            Arg::switch("--bypass-governance"),
+            Arg::opt("--version-id", "version_id"),
+            S3_ENDPOINT,
+            S3_SNI,
+            S3_CA,
+            S3_CREDENTIALS,
+            S3_OUTPUT,
+        ],
+        "Sets or changes an object version's retention (--mode with --until), or clears it (--clear, a GOVERNANCE \
+         weakening); --bypass-governance asks for the GOVERNANCE bypass.",
+    )
+    .ex(RETENTION_PUT_EXAMPLES),
     s3(
         "s3.identity-mappings.set",
         &["s3", "identity-mappings", "set"],
@@ -2374,6 +2545,16 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[Arg::pos("user_code"), Arg::opt("--reason", "text")],
         "Denies the pending authorization under a user code.",
     ),
+    // S2.19 plan slice 14: the console routes the D6 (b) hand list lacked
+    console(
+        "console.authorizations.show",
+        &["console", "authorizations", "show"],
+        &[C(
+            "GET /v1/system/device-authorizations/{authorization_id}",
+        )],
+        &[Arg::pos("authorization_id")],
+        "One device authorization by its ID, pending or decided.",
+    ),
     console(
         "console.trust.show",
         &["console", "trust", "show"],
@@ -2520,6 +2701,13 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[C("DELETE /v1/system/package-cache/{artifact_digest}")],
         &[Arg::pos("digest")],
         "Evicts one cached package.",
+    ),
+    console(
+        "console.packages.uploads.delete",
+        &["console", "packages", "uploads", "delete"],
+        &[C("DELETE /v1/system/plugin-packages/uploads/{upload_id}")],
+        &[Arg::pos("upload_id")],
+        "Aborts one of the caller's open package uploads; its received bytes are discarded.",
     ),
     console(
         "console.packages.import",
@@ -2691,6 +2879,45 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[C("GET /v1/system/profile-deployments/{job_id}")],
         &[Arg::pos("job_id")],
         "One profile deployment.",
+    ),
+    console(
+        "console.profile.list",
+        &["console", "profile", "list"],
+        &[C("GET /v1/system/profile-deployments")],
+        &[],
+        "The console's profile deployments.",
+    ),
+    console(
+        "console.me.show",
+        &["console", "me", "show"],
+        &[C("GET /v1/me")],
+        &[],
+        "The console administrator the token belongs to: principal, login, role and session.",
+    ),
+    console(
+        "console.me.login-credentials.set",
+        &["console", "me", "login-credentials", "set"],
+        &[C("POST /v1/me/login-credentials")],
+        &[
+            Arg::req("--current-password-file", "secret_file"),
+            Arg::req("--new-password-file", "secret_file"),
+        ],
+        "Changes the caller's own console password, each password only from a 0600 file; the console then ends every \
+         session of this administrator.",
+    ),
+    console(
+        "console.audit.lookup",
+        &["console", "audit", "lookup"],
+        &[C("GET /v1/system/audit")],
+        &[Arg::pos("request_id")],
+        "Whether the console's audit holds a record of one request, and that record's kind, time and index.",
+    ),
+    console(
+        "console.metrics",
+        &["console", "metrics"],
+        &[C("GET /v1/system/metrics")],
+        &[],
+        "The console's system-scope metrics (Prometheus text).",
     ),
     // --- the PDK console's /dev/v1 ---
     console(
@@ -3220,6 +3447,48 @@ pub(crate) const COMMANDS: &[Command] = &[
     ),
 ];
 
+/// `s3 object retention put`: a retention set, then one cleared under the GOVERNANCE bypass (S2.19 slice 5).
+const RETENTION_PUT_EXAMPLES: &[&[&str]] = &[
+    &[
+        "s3",
+        "object",
+        "retention",
+        "put",
+        "photos",
+        "docs/report.pdf",
+        "--mode",
+        "GOVERNANCE",
+        "--until",
+        "2027-01-31T00:00:00Z",
+        "--endpoint",
+        "s3.example:9443",
+        "--sni",
+        "s3.example",
+        "--ca",
+        "/var/tmp/nv-stxctl-example",
+        "--credentials",
+        "/var/tmp/nv-stxctl-example.secret",
+    ],
+    &[
+        "s3",
+        "object",
+        "retention",
+        "put",
+        "photos",
+        "docs/report.pdf",
+        "--clear",
+        "--bypass-governance",
+        "--endpoint",
+        "s3.example:9443",
+        "--sni",
+        "s3.example",
+        "--ca",
+        "/var/tmp/nv-stxctl-example",
+        "--credentials",
+        "/var/tmp/nv-stxctl-example.secret",
+    ],
+];
+
 /// Every value form an argument takes, with an example its parser accepts.
 pub(crate) const VALUES: &[Value] = &[
     v("abi", "a plugin ABI name", "nvx-abi-1"),
@@ -3242,6 +3511,11 @@ pub(crate) const VALUES: &[Value] = &[
     v("authority_cluster", "cluster", "cluster"),
     v("authority_console", "console", "console"),
     v("authority_node", "node", "node"),
+    v(
+        "authorization_id",
+        "a device authorization ID (dz_…)",
+        "dz_00000000000000000000000001",
+    ),
     v(
         "backup_policy_id",
         "a backup policy ID (bp_…)",
@@ -3350,6 +3624,11 @@ pub(crate) const VALUES: &[Value] = &[
         "always",
     ),
     v(
+        "fencing_counter",
+        "a writer lock's fencing counter, a decimal of at least 1",
+        "7",
+    ),
+    v(
         "fingerprint",
         "a card fingerprint in its display form (nvfp1:…)",
         "nvfp1:0000-0000-0000-0000-0000-0000-0000-0000-0000-0000-0000-0000-0000",
@@ -3449,6 +3728,7 @@ pub(crate) const VALUES: &[Value] = &[
     v("key_prefix", "an object key prefix", "docs/"),
     v("label", "a label key=value", "site=lab1"),
     v("label_filter", "a label filter key:value", "site:lab1"),
+    v("legal_hold_status", "ON or OFF", "ON"),
     v(
         "limits_generation",
         "a bucket limits document's generation, the N of its ETag \"lim-N\" (0: no document yet), a decimal",
@@ -3459,6 +3739,11 @@ pub(crate) const VALUES: &[Value] = &[
         "a tenant's or namespace's limits revision: n of the show's etag r<n> (configured_generation + 1; 1 before \
          any document), a decimal, at least 1; sent as the ETag r<n>",
         "2",
+    ),
+    v(
+        "lock_reason",
+        "a lock break's reason: 1-1024 printable ASCII bytes, no leading, trailing or doubled space",
+        "holder lost",
     ),
     v("log_level", "error, warn or info", "warn"),
     v("login", "a login name", "admin"),
@@ -3511,8 +3796,13 @@ pub(crate) const VALUES: &[Value] = &[
     ),
     v(
         "object_key",
-        "an exact object key, 1 to 1024 bytes (never truncated)",
+        "an object key, 1-1024 bytes of UTF-8, sent byte-exactly",
         "docs/report.pdf",
+    ),
+    v(
+        "object_retention_mode",
+        "an object version's retention mode: GOVERNANCE or COMPLIANCE",
+        "GOVERNANCE",
     ),
     v(
         "op_id",
@@ -3593,7 +3883,13 @@ pub(crate) const VALUES: &[Value] = &[
     v(
         "request_id",
         "a request ID (rq_ and 26 of [0-9a-z])",
-        "rq_0123456789abcdefghijklmnop",
+        // canonical SEAM-02 text (no i, l, o or u), which `console audit lookup` requires
+        "rq_0123456789abcdefghjkmnpqrs",
+    ),
+    v(
+        "retain_until",
+        "an RFC 3339 UTC time, YYYY-MM-DDTHH:MM:SS[.fraction]Z",
+        "2027-01-31T00:00:00Z",
     ),
     v("retention_days", "1..=36500 days", "30"),
     v("retention_mode", "GOVERNANCE or COMPLIANCE", "GOVERNANCE"),
@@ -3722,8 +4018,8 @@ pub(crate) const VALUES: &[Value] = &[
     v("versioning_status", "Enabled or Suspended", "Enabled"),
     v(
         "version_id",
-        "a public version ID, or null for the null version (never the latest)",
-        "null",
+        "an object version ID: null, or 1 and 26 base32 digits",
+        "100000000000000000000000001",
     ),
     v(
         "wait_seconds",
