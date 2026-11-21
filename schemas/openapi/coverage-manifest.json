@@ -924,8 +924,10 @@
         "GET /v1/namespaces/{namespace_id}/backup-policies/{policy_id} (namespaces.backup_policies.get, S4.18 B5): CP-005 forwards storage's owner-checked metadata.backup_policy.get and answers the public fields only.",
         "POST /v1/namespaces/{namespace_id}/backups and GET /v1/namespaces/{namespace_id}/backups/{checkpoint_id} (namespaces.backups.create, .get, S4.18 T2-1d-3b): ProductDispatch(Backup) at cluster authority only;",
         "CP-005 forwards metadata.backup.open (storage opens the ticket and starts the build on the recovery session) and metadata.backup.get.",
-        "Backups cover unencrypted namespaces, inline and pool-stored objects;",
-        "namespaces with encrypted objects or encryption profiles are refused until slice e-2.",
+        "Backups cover every namespace as a Full;",
+        "encrypted objects are copied as ciphertext and the key versions they need are kept while the backup is held;",
+        "backup encryption is not offered (policies are explicit none);",
+        "a namespace with superseding key envelopes (0x26) is refused until their codec exists.",
         "Planned: list, update, delete, pause, resume, status;",
         "backup listing and restores."
       ],

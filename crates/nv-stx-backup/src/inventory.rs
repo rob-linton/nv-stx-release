@@ -14,7 +14,7 @@
 //!   attempt; A13 holds the proposal's inventory and data to it ([`crate::proposal::validate`]).
 
 use crate::container::{self, MerkleError};
-use crate::proposal::ReceiptCommitment;
+use crate::proposal::{KeyDependency, ReceiptCommitment};
 
 /// One entry's length.
 pub const ENTRY_LEN: usize = 75;
@@ -177,15 +177,36 @@ pub struct ServedRecord {
     pub parts: u32,
     /// The chunks cover its whole image.
     pub complete: bool,
+    /// (S4.18 T2-1e-2) The key version its sealed header names; `None` for a record whose encryption is `none`.
+    pub key: Option<KeyDependency>,
+    /// (S4.18 T2-1e-2) The §3.10.3 leaf hash of its envelope entry ([`crate::envelope::EnvelopeEntry::leaf_hash`]);
+    /// `None` exactly when `key` is.
+    pub envelope: Option<[u8; 32]>,
 }
 
-/// What the kernel served (`FetchRecords`) and stored (`rec/` puts) for one attempt (module docs).
+/// One `env/` part the kernel stored for an attempt: its key, SHA-256, size and the records whose envelopes it holds
+/// (its body was exactly their served envelopes at the put).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnvObject {
+    /// Repository-relative key.
+    pub key: String,
+    /// SHA-256 of the stored object.
+    pub sha256: [u8; 32],
+    /// Its size.
+    pub size: u64,
+    /// The records whose envelopes it holds, ascending.
+    pub records: Vec<[u8; 16]>,
+}
+
+/// What the kernel served (`FetchRecords`) and stored (`rec/` and `env/` puts) for one attempt (module docs).
 #[derive(Clone, Copy, Debug)]
 pub struct ServedSet<'a> {
     /// Every served record, strictly ascending by record ID.
     pub records: &'a [ServedRecord],
     /// Every `rec/` part the attempt put (stored or found identical), strictly ascending by key.
     pub rec: &'a [RecObject],
+    /// (S4.18 T2-1e-2) Every `env/` part the attempt put, strictly ascending by key.
+    pub env: &'a [EnvObject],
 }
 
 #[cfg(test)]

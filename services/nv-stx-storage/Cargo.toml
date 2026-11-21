@@ -159,6 +159,9 @@ nv-stx-topology = { workspace = true }
 # SEAM-21 slice 1: `json` parses a PutBucketLimits change and renders the GetBucketLimits view (serde_json, [library])
 nv-stx-admission = { workspace = true, features = ["json"] }
 nv-stx-kms-client = { workspace = true }
+# S4.18 T2-1e-2: the backup path reads a sealed header's KEY_CONTEXT and WRAPPED_DEK with the strict SEAM-15 parsers
+# (SEAM-15 §3.1 dependency rules) and checks a RecordDirectory key_ref against them: values only, never a key or a KMS call
+nv-stx-kms-proto = { workspace = true }
 nv-stx-backup = { workspace = true }
 # S4.18 B4: the backup-policy create's dispatch body is CP-005's JSON form; S2.7 task 3 slice 1: the plugin-binding create
 # route's JSON body, forwarded verbatim by CP-023 (serde_json, [library]; was a dev edge for the D9-1a config tests)
