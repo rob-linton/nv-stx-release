@@ -54,9 +54,7 @@ use nv_stx_topology::placement::{
     ProtectionPolicyId, ProtectionPolicyRef, RelocationRequest, ScopedInventory, SlotTarget,
     TopologySnapshot, WriteClass, cluster_reserve_kept, ha_claim,
 };
-use nv_stx_types::generation::{
-    ClusterEpoch, NodePlacementEpoch, PlacementGeneration, TopologyGeneration,
-};
+use nv_stx_types::generation::{ClusterEpoch, NodePlacementEpoch, PlacementGeneration};
 use nv_stx_types::id::NodeId;
 
 use super::Allocation;
@@ -98,7 +96,8 @@ fn local_snapshot(
 ) -> TopologySnapshot {
     // SEAM-11 INV-TOP-12 OD-TOP-09: DEV-0's single-member membership; the first generations until TOP records exist
     TopologySnapshot {
-        generation: TopologyGeneration::FIRST,
+        // SEAM-08 INV-RPC-24: the worker's one topology generation, the one its HELLO names and its Dispatch pins match
+        generation: crate::exec::topology_generation(),
         cluster_epoch: ClusterEpoch::FIRST,
         nodes: vec![NodeView {
             node,
