@@ -799,6 +799,15 @@ def validate_member(name, m):
         need(re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", m.get("code", "")) is not None, "details.code")
         need(1 <= m.get("objects_read", 0) <= 3, "details.objects_read")
         need(len(m.get("anchor_fingerprint", b"")) == 32, "details.anchor_fingerprint")
+    elif name == "bak_export_started":
+        # S4.18 T5-1: identifiers and numbers only (SEAM-24 §3.19 bak.export.*: IDs, scope digest, counts, trust
+        # class); the request key's 8-byte fingerprint, never the key
+        common_ok(m.get("common"))
+        need(id16(m.get("export_id", b"")), "details.export_id")
+        need(id16(m.get("checkpoint_id", b"")), "details.checkpoint_id")
+        need(len(m.get("scope_digest", b"")) == 32, "details.scope_digest")
+        need(m.get("trust_class", 0) in (1, 2), "details.trust_class")
+        need(m.get("snapshot_ts", 0) >= 1, "details.snapshot_ts")
         need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
     elif name == "mgt_namespace_limits_updated":
         # WP-D3-19 task 2: the old and new generations (appended, never skipped) and the request key's 8-byte
@@ -1443,6 +1452,9 @@ K_BAK_CK_OPENED, BACKUPS_CREATE = 0x00090006, 118
 # 150), each a T1 record in the restore's own create or abort transaction
 K_BAK_RESTORE_CREATED, K_BAK_RESTORE_ABORTED, K_BAK_RESTORE_FAILED = 0x00090007, 0x00090008, 0x00090009
 RESTORES_CREATE, RESTORES_ABORT = 149, 150
+# S4.18 T5-1: POST /v1/namespaces/{namespace_id}/backups/{checkpoint_id}/export's T1 record in the export open's
+# transaction, action 151
+K_BAK_EXPORT_STARTED, BACKUPS_EXPORT = 0x0009000A, 151
 # WP-D3-19 task 2: PATCH /v1/namespaces/{namespace_id}/limits's T1 record, action 101 (SEAM-17 MGT audit_code)
 K_NS_LIMITS_UPDATED, NAMESPACE_LIMITS_UPDATE = 0x00070015, 101
 K_MGT_DEV_FAULT, LOCAL_DEVELOPMENT_DISABLE = 0x00070016, 6  # S2.13 PR-3: the card's storage-fault relay
@@ -2536,6 +2548,21 @@ def goldens():
                   action=action, outcome=outcome, request_id=REQ, trace_id=REQ)
         ev["details"] = {member: details}
         g["kind-" + member.replace("_", "-")] = ev
+    # S4.18 T5-1: the namespace owner's POST /v1/namespaces/{namespace_id}/backups/{checkpoint_id}/export opens an export
+    # of the whole namespace (no named buckets) from that checkpoint: one T1 record in the open's own transaction,
+    # outbox partition 0; actor the dispatch's principal, target the export, action 151, origin http-cluster
+    export_id = bytes.fromhex("78700000000000000000000000000081")
+    ev = base(99, K_BAK_EXPORT_STARTED)
+    ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": dict(profile_ns), "resource_kind": "backup_export", "resource_id": export_id},
+              action=BACKUPS_EXPORT, request_id=REQ, trace_id=REQ)
+    ev["details"] = {"bak_export_started": {
+        "common": common("namespaces.backups.export", origin=2), "export_id": export_id,
+        "checkpoint_id": checkpoint_id, "scope_digest": bytes(range(0x40, 0x60)), "buckets": 0, "trust_class": 1,
+        "snapshot_ts": 0x0663_2B1C_0005_0001, "key_fingerprint": bytes.fromhex("a1b2c3d401020307")}}
+    g["kind-bak-export-started"] = ev
     # WP-D3-19 task 2: CP-019 commits a namespace's limits generation 2, its T1 record the generation transaction's own
     # audit.required event in outbox partition 0; actor the dispatch's principal, target the namespace
     ev = base(83, K_NS_LIMITS_UPDATED)

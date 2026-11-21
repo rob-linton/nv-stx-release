@@ -4707,6 +4707,8 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("namespaces.restores.create", "RestoreCreated"),
     ("namespaces.restores.get", "RestoreView"),
     ("namespaces.restores.abort", "RestoreView"),
+    ("namespaces.backups.export", "BackupExportOpened"),
+    ("namespaces.backups.exports.get", "BackupExportView"),
     ("namespaces.limits.get", "LimitsView"),
     ("namespaces.limits.update", "LimitsWritten"),
     ("namespaces.buckets.integrity.get", "BucketIntegrityView"),

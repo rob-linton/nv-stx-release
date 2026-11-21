@@ -76,3 +76,32 @@ message Checkpoint {
   optional uint64 bytes = 11;      // the repository bytes written, present exactly when ACCEPTED
   optional uint64 accepted_commit_ts = 12;  // the A-commit transaction's start TSO, >= 1, present exactly when ACCEPTED
 }
+
+// S4.18 T5-1 (SEAM-24 §3.3 kind 0x07, §3.16; the SEAM-24/SEAM-03 owner's ruling Q2, 21 November 2026): export states;
+// 0 is invalid.
+enum ExportState {
+  EXPORT_STATE_UNSPECIFIED = 0;
+  EXPORT_STATE_OPEN = 1;
+  EXPORT_STATE_COMPLETED = 2;
+  EXPORT_STATE_FAILED = 3;
+}
+
+// EXPORT_RECORD_SCHEMA_ID (crates/nv-stx-metadata backup_state.rs; provisional), family 0xB0 kind 0x07
+// ExportRecord, keyed (kind 0x07, export_id).
+message ExportRecord {
+  bytes export_id = 1;             // 16 B, equal to the key's
+  bytes checkpoint_id = 2;         // the source checkpoint (provenance), 16 B
+  bytes policy_id = 3;             // the checkpoint's policy, 16 B
+  uint64 seq = 4;                  // the checkpoint's sequence, >= 1
+  uint64 barrier_ts = 5;           // the checkpoint's barrier, >= 1
+  uint64 snapshot_ts = 6;          // the live snapshot the objects are read at (the Export lease), >= 1
+  bytes snapshot_lease = 7;        // MvccLeaseId, 16 B
+  uint64 expires_at_tso_ms = 8;    // >= 1
+  ExportState state = 9;           // never UNSPECIFIED
+  string code = 10;                // a SEAM-20 code name, present exactly when FAILED
+  string export_root = 11;         // <prefix>/nvstx-exp/v1/<export_id>/ in the policy Destination's bucket
+  optional bytes manifest_digest = 12;  // SHA-256 of the signed manifest body, present exactly when COMPLETED
+  optional uint64 objects = 13;    // present exactly when COMPLETED
+  optional uint64 bytes = 14;      // payload bytes, present exactly when COMPLETED
+  bytes requested_by = 15;         // the requesting principal, 16 B
+}

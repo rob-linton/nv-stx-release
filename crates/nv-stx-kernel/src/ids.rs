@@ -547,6 +547,8 @@ impl<K: KernelIssued> IssuedBy<Storage> for K {}
 /// `rd`, which the storage kernel alone issues ([`crate::protection::recovery::mint_restore_id`]) before the restore's
 /// one planning transaction; never taken from the request (a replay answers the stored ID). The BAK range row naming
 /// storage's kernel is owed in the daily docs PR.
+/// (S4.18 T5-1, pilot allocation) And 0x0084 `ExportId`, which the storage kernel issues at export creation (SEAM-24
+/// §3.3: "Kernel at export creation"; `POST N/backups/{ck}/export`); CP-005 only echoes it. Same BAK range row.
 pub const STORAGE_PILOT_ISSUED: &[u16] = &[
     <nv_stx_types::id::PrincipalKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::CredentialKind as IdKind>::KIND_CODE,
@@ -568,6 +570,7 @@ pub const STORAGE_PILOT_ISSUED: &[u16] = &[
     <nv_stx_types::id::CheckpointKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::BackupAttemptKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::RestoreKind as IdKind>::KIND_CODE,
+    <nv_stx_types::id::ExportKind as IdKind>::KIND_CODE,
 ];
 
 #[cfg(feature = "object")]
@@ -651,6 +654,11 @@ impl IssuedBy<Storage> for nv_stx_types::id::BackupAttemptKind {}
 impl sealed::IssuedBy<Storage> for nv_stx_types::id::RestoreKind {}
 #[cfg(feature = "object")]
 impl IssuedBy<Storage> for nv_stx_types::id::RestoreKind {}
+// SEAM-02 INV-DM-32: (S4.18 T5-1, pilot) an export's ExportId 0x0084, the storage marker only
+#[cfg(feature = "object")]
+impl sealed::IssuedBy<Storage> for nv_stx_types::id::ExportKind {}
+#[cfg(feature = "object")]
+impl IssuedBy<Storage> for nv_stx_types::id::ExportKind {}
 
 /// (P9 9b-2; nv-stx's SEAM-02 ruling on Q3 (a), 9 November 2026) The kinds the storage marker draws only under the
 /// kernel feature `bootstrap-mint`: the cluster's first TenantId 0x0001 and NamespaceId 0x0002, drawn once by the
@@ -950,6 +958,7 @@ mod tests {
             admits::<nv_stx_types::id::CheckpointKind>(),
             admits::<nv_stx_types::id::BackupAttemptKind>(),
             admits::<nv_stx_types::id::RestoreKind>(),
+            admits::<nv_stx_types::id::ExportKind>(),
         ]
         .into();
         assert_eq!(pilot, STORAGE_PILOT_ISSUED.iter().copied().collect());
@@ -958,6 +967,7 @@ mod tests {
             [
                 0x000F, 0x0018, 0x0045, 0x00B0, 0x00B1, 0x00D8, 0x0046, 0x000B, 0x00D7, 0x0047,
                 0x0080, 0x0081, 0x0049, 0x0043, 0x0042, 0x00A0, 0x00A2, 0x0082, 0x0086, 0x0083,
+                0x0084,
             ]
             .into()
         );
@@ -1073,11 +1083,15 @@ mod tests {
         // S4.18 T4-1b: a restore's rd
         let rd = mint::<Storage, nv_stx_types::id::RestoreKind>(&mut e).unwrap();
         assert!(rd.to_text().starts_with("rd_"), "{}", rd.to_text());
+        // S4.18 T5-1: an export's xp
+        let xp = mint::<Storage, nv_stx_types::id::ExportKind>(&mut e).unwrap();
+        assert!(xp.to_text().starts_with("xp_"), "{}", xp.to_text());
         assert_eq!(
             STORAGE_PILOT_ISSUED,
             &[
                 0x000F, 0x0018, 0x0045, 0x00D8, 0x00B0, 0x00B1, 0x0046, 0x000B, 0x00D7, 0x0047,
                 0x0080, 0x0081, 0x0049, 0x0043, 0x0042, 0x00A0, 0x00A2, 0x0082, 0x0086, 0x0083,
+                0x0084,
             ]
         );
     }
