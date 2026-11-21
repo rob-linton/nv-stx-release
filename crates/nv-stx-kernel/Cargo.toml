@@ -48,6 +48,12 @@ audit-seal-mint = []
 # verify it before repair (operation SCRUB_OPEN, scope ParityScrub). Granted to nv-stx-storage alone in SEAM-01
 # `[kernel-features]`, enabled only by its `data-path` feature; check-layers refuses every other enabler (INV-WS-09)
 scrub-open-mint = []
+# S4.18 T5-1b (SEAM-14 owner nv-stx7's OK of 21 November 2026, C1-C7; SEAM-03 owner nv-stx's OK, C1-C6):
+# `authority::mint_export_read_context`, the per-object context a held namespace export reads one current object
+# version under through the GET engine (operation EXPORT_READ, read-only ObjectIo scope). Granted to nv-stx-storage
+# alone in SEAM-01 `[kernel-features]`, enabled only by its `data-path` feature and called only from its export product;
+# check-layers refuses every other enabler and call site (INV-WS-40)
+export-read-mint = []
 # the S1 node spool and its after-the-answer writer (`resources::audit`, SEAM-18 §3.7-§3.9). Granted to nv-stx-storage
 # alone in SEAM-01 `[kernel-features]` (0.77; nv-stx's OK of 10 Nov 2026). It carries the kernel's only edges to
 # nv-stx-journal (the NVJ1 codec), rustix (`fs`) and nv-stx-telemetry, all optional and enabled by nothing else, so

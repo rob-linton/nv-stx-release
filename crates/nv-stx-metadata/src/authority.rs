@@ -653,6 +653,14 @@ pub const OP_SCRUB_OPEN: OperationCode = OperationCode(0x7F03);
 /// ([`MetadataScope::from_verified`], `ObjectIo`): the step's SupersedingEnvelope `0x26` writes run under it, guarded as
 /// every rewrap's are (object-io `write_superseding`).
 pub const OP_KEY_REWRAP: OperationCode = OperationCode(0x7F04);
+/// (S4.18 T5-1b; SEAM-14 owner nv-stx7's OK of 21 November 2026, SEAM-03 owner nv-stx's OK, C1-C6, pilot allocation;
+/// 0x7F01-0x7F04 are taken) `ExportRead` (0x7F05): internal, no `S3OperationId`; the operation of the kernel's
+/// storage-minted export-read context (`mint_export_read_context`), one per object a held namespace export reads through
+/// the GET engine. Equal to the kernel's `op::EXPORT_READ`; its row in the SEAM-07 internal-operation table is owed in the
+/// daily docs PR. It opens the request scope ([`MetadataScope::from_verified`], `ObjectIo`) and nothing else, and that
+/// scope is read-only by enforcement ([`crate::scope_gate`]): only a read-only transaction opens under it, and every
+/// mutation through one is `MD_SCOPE_VIOLATION`.
+pub const OP_EXPORT_READ: OperationCode = OperationCode(0x7F05);
 /// The three folder-security operations a `FolderSecurityAdmin` scope may carry.
 pub const FOLDER_SECURITY_OPS: [OperationCode; 3] = [
     OP_PUT_FOLDER_SECURITY,
@@ -1239,6 +1247,22 @@ impl MetadataScope {
             purpose,
             operation,
         )
+    }
+
+    /// (S4.18 T5-1b) This test scope reshaped to `domain`, `tenant` and `namespace`: the gate's tests give an
+    /// [`OP_EXPORT_READ`] scope a namespace-free or administrative shape, which no product constructor builds. Never a
+    /// product path and never evidence of authority.
+    #[cfg(test)]
+    pub(crate) fn with_test_shape(
+        mut self,
+        domain: DomainClass,
+        tenant: Option<TenantId>,
+        namespace: Option<NamespaceId>,
+    ) -> Self {
+        self.domain = domain;
+        self.tenant = tenant;
+        self.namespace = namespace;
+        self
     }
 
     /// S6.28 L1: whether `other` names the same authority as this scope (domain, tenant, namespace, principal, purpose,

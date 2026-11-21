@@ -245,6 +245,13 @@
 //! serves (`authority::snapshot_scope`); the snapshot's reads check this same table (`authority::snapshot_key`,
 //! `snapshot_range`, and the census pages' `directory_census_range` and `staging_lease_range`).
 //!
+//! (S4.18 T5-1b; SEAM-03 owner nv-stx's OK, C1-C3; SEAM-14 owner nv-stx7's C3) An export-read scope (operation
+//! [`OP_EXPORT_READ`]) is read-only by enforcement: [`ScopeGate::new`] opens it only under `ObjectIo` (the GET engine's
+//! purpose, never maintenance or any other) and only as one namespace's data scope (tenant and namespace set, the
+//! namespace domain); [`ScopeGate::admit_txn`] admits only a read-only transaction under it (optimistic, no mutation,
+//! no write bytes); and every put, insert-if-absent, compare-and-set, delete, outbox append, idempotency write, marker
+//! and unchecked operation under it is refused, whatever the purpose's table admits. Its reads are `ObjectIo`'s.
+//!
 //! (S4.19 T1 slice 3; SEAM-03 owner nv-stx5's yes of 18 November 2026, purpose 42, C1-C5)
 //! [`ScopePurpose::TenantInventoryRead`] is read-only IN THE GATE and confined to its own tenant's Administrative
 //! header `01 20 01 ‖ tenant` (built from the verified scope): a point get of exactly its tenant's TenantRecord `0x01`
@@ -349,6 +356,7 @@ use crate::authority::MarkerPut;
 use crate::authority::MdError;
 use crate::authority::MetadataScope;
 use crate::authority::OP_AUDIT_SEAL;
+use crate::authority::OP_EXPORT_READ;
 use crate::authority::OP_PARITY_SCRUB;
 use crate::authority::OP_SCRUB_OPEN;
 use crate::authority::OUTBOX_PARTITIONS;
@@ -1096,6 +1104,10 @@ pub struct ScopeGate {
     /// `0x05`, `scope_kind` `0x03`, stripe 0) under its own namespace, the one PolicyStripe key it may point-get.
     /// `Some` marks the gate as that scope's ([`ScopeGate::principal_admin_credential`]); `None` for every other.
     credential_mirror: Option<Vec<u8>>,
+    /// (S4.18 T5-1b) Whether the scope is an export-read scope ([`OP_EXPORT_READ`]): then the gate admits no mutation
+    /// at all (put, insert-if-absent, compare-and-set, delete, outbox append, idempotency write, marker) and no
+    /// untyped locking call, whatever its purpose's table says.
+    export_read: bool,
 }
 
 /// `FeedDelivery` (S3.7 task 4a): a transaction's job step and its one `ext.job.finished` audit event.
@@ -1207,6 +1219,22 @@ impl ScopeGate {
         let scrubbing = scope.purpose() == ScopePurpose::ParityScrub;
         let scrub_op = matches!(scope.operation(), Some(OP_PARITY_SCRUB | OP_SCRUB_OPEN));
         if scrubbing != scrub_op {
+            return Err(violation());
+        }
+        // SEAM-14 INV-AUZ-13: (S4.18 T5-1b, nv-stx7's C3; SEAM-03 owner nv-stx's C1) an export-read scope opens only
+        // the ObjectIo purpose, the GET engine's: a maintenance (GcPlanning) or any other purpose under it is refused
+        // SEAM-03 INV-MD-02: (nv-stx's C1) its own pairing, never folded into the scrub operations'
+        let export_read = scope.operation() == Some(OP_EXPORT_READ);
+        if export_read && scope.purpose() != ScopePurpose::ObjectIo {
+            return Err(violation());
+        }
+        // SEAM-03 INV-MD-02: (nv-stx's C3) and only as one namespace's data scope: tenant and namespace both set, the
+        // namespace domain; an administrative, system or namespace-free shape opens nothing
+        if export_read
+            && (scope.domain() != DomainClass::Namespace
+                || scope.tenant_id().is_none()
+                || scope.namespace_id().is_none())
+        {
             return Err(violation());
         }
         let own_cursor = match scope.purpose() {
@@ -1654,7 +1682,39 @@ impl ScopeGate {
             limits_emitted: false,
             feed_audit: None,
             credential_mirror,
+            export_read,
         })
+    }
+
+    /// (S4.18 T5-1b) Before a transaction opens under this gate's scope with `opts`: an export-read scope
+    /// ([`OP_EXPORT_READ`]) opens only a read-only transaction (optimistic, no mutation, no write bytes). Every other
+    /// scope is admitted unchanged.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a pessimistic transaction, or one that declares any mutation or write bytes, under an
+    /// export-read scope.
+    // SEAM-03 INV-MD-02: (SEAM-03 owner nv-stx's C2) read-only at open: no write or pessimistic transaction exists under
+    // an export-read scope, so no lock is taken and nothing is buffered under it
+    pub fn admit_txn(&self, opts: &crate::authority::TxnOptions) -> Result<(), MdError> {
+        if self.export_read
+            && (opts.mode != crate::authority::TxnMode::Optimistic
+                || opts.max_mutations != 0
+                || opts.max_write_bytes != 0)
+        {
+            return Err(violation());
+        }
+        Ok(())
+    }
+
+    /// (S4.18 T5-1b) Refuses every mutation under an export-read scope.
+    // SEAM-03 INV-MD-02: (SEAM-03 owner nv-stx's C2; SEAM-14 owner nv-stx7's C3) op-level read-only: a put,
+    // insert-if-absent, compare-and-set, delete, outbox append, idempotency write or marker under OP_EXPORT_READ is
+    // MD_SCOPE_VIOLATION, even inside a read-only transaction
+    fn refuse_export_write(&self) -> Result<(), MdError> {
+        if self.export_read {
+            return Err(violation());
+        }
+        Ok(())
     }
 
     /// Under `NamespaceProfileAdmin` or `LimitsAdmin`, whether `key` of administrative `family` is exactly one of the
@@ -2865,6 +2925,7 @@ impl ScopeGate {
         v: &R,
         expected: Option<Option<u64>>,
     ) -> Result<(), MdError> {
+        self.refuse_export_write()?;
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Put)?;
         self.principal_admin_fence(R::DOMAIN, R::FAMILY, None)?;
         self.principal_admin_allow(R::DOMAIN, R::FAMILY, None)?;
@@ -3203,6 +3264,7 @@ impl ScopeGate {
     /// `MD_SCOPE_VIOLATION` outside the purpose's set; under `LbAdapter`, any delete but the retention bound's guarded
     /// one ([`Self::meter_prunes`]).
     pub fn delete<R: Record>(&mut self, key: &[u8]) -> Result<(), MdError> {
+        self.refuse_export_write()?;
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Delete)?;
         self.principal_admin_fence(R::DOMAIN, R::FAMILY, None)?;
         self.principal_admin_allow(R::DOMAIN, R::FAMILY, None)?;
@@ -3248,6 +3310,8 @@ impl ScopeGate {
     /// # Errors
     /// `MD_SCOPE_VIOLATION` under either grant purpose.
     pub fn unchecked(&self) -> Result<(), MdError> {
+        // SEAM-03 INV-MD-02: (S4.18 T5-1b, nv-stx's C2) an export-read scope takes no lock and joins no guard
+        self.refuse_export_write()?;
         // SEAM-03 INV-MD-02: (S3.6 slice 3) an add-credential scope names every key it reaches; an untyped one is refused
         if self.restricted() || self.credential_mirror.is_some() {
             return Err(violation());
@@ -3262,6 +3326,8 @@ impl ScopeGate {
     /// a commit that wrote no admitted row (no standalone marker write).
     // SEAM-03 INV-MD-02: S6.25 (F) ruling 2 Q3(a) (SEAM-14), 0x16 is write-only, the commit's own marker beside a write
     pub fn marker(&self, m: &MarkerPut) -> Result<(), MdError> {
+        // SEAM-03 INV-MD-02: (S4.18 T5-1b, nv-stx's C2) an export-read scope commits nothing, so writes no marker
+        self.refuse_export_write()?;
         match self.purpose {
             // (P9 9b-1) the bootstrap scope's commit is self-marked: it never writes a marker row; a metering
             // reconciliation (S4.2 task 8a) is read-only

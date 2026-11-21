@@ -2238,6 +2238,10 @@ fn s412b_parity_scrub_and_the_scrub_operations_are_paired_both_ways() {
     assert_eq!(refused, 2 * (EVERY_PURPOSE.len() - 1));
 }
 
+// S4.18 T5-1b: the export-read scope is read-only by enforcement (nv-stx's C1-C3)
+#[path = "tests_export_read.rs"]
+mod export_read;
+
 // S4.19 T3: the BudgetGrantAdmin gate and the LimitsAdmin install (nv-stx5's C5)
 #[path = "tests_budget_grant.rs"]
 mod budget_grant;

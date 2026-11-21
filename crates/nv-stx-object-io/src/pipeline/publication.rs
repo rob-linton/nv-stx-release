@@ -889,6 +889,9 @@ fn precheck_with<'c>(
     req: &PublishRequest<'c>,
     part_leaves: Option<usize>,
 ) -> Result<&'c BucketContext, NvStxError> {
+    // SEAM-14 INV-AUZ-13: (S4.18 T5-1b, nv-stx7's C3) an export-read context publishes nothing (a PUT, a part or a
+    // derived or repository object alike), before any chunk is staged or any transaction opens
+    super::engine::refuse_export_read(req.ctx)?;
     let bucket = req
         .ctx
         .bucket()
