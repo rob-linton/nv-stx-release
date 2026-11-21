@@ -40,6 +40,8 @@ pub mod bed_system_seed;
 pub mod bucket_admin;
 /// A bucket's limits document, GetBucketLimits and PutBucketLimits (SEAM-21 slice 1; SEAM-03 `0x0A` / `0x0100`).
 pub mod bucket_limits;
+/// (S4.19 T3) A bucket's ownership transfer within its namespace, owner-only (purpose 40).
+pub mod bucket_ownership;
 /// S4.19 T3: a namespace limits PUT's enforced-first BudgetGrant issue, install and accept (SEAM-21 §3.8.2-§3.8.3).
 pub mod budget_grant;
 /// S4.19 T3: a namespace BudgetGrant's `adm.budget_grant.issued` record on the infrastructure T2 stream.

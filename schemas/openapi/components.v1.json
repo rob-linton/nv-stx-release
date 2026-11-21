@@ -3155,6 +3155,26 @@
           "etag": { "type": "string" }
         }
       },
+      "BucketOwnershipTransfer": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A bucket ownership transfer within the bucket's namespace (S4.19 T3, API-B05; SEAM-21 §3.10, owner-only slice): the principal that becomes the bucket's owner, an Active principal of the caller's tenant with membership in the namespace. Any other member is malformed",
+        "required": ["new_owner_principal_id"],
+        "properties": {
+          "new_owner_principal_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" }
+        }
+      },
+      "BucketOwnershipTransferred": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A committed (or replayed) bucket ownership transfer (S4.19 T3, API-B05): the bucket, its new owner and the ETag of the bucket's new policy generation. A replay under the same Idempotency-Key answers the same bytes",
+        "required": ["bucket_id", "owner_principal_id", "etag"],
+        "properties": {
+          "bucket_id": { "type": "string", "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$" },
+          "owner_principal_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" },
+          "etag": { "type": "string" }
+        }
+      },
       "UserLimitsPatch": {
         "type": "object",
         "additionalProperties": false,

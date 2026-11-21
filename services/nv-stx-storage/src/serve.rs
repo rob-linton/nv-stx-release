@@ -1355,6 +1355,9 @@ pub(crate) async fn product_prestart(
                     // server, deciding with the configured CP-018 release only (none admitted: a namespace selecting
                     // it is refused); each read is refused before the mint unless the current decision is development
                     |h| {
+                        // S4.19 T3 (nv-stx8): the ownership transfer reads this exec host's EFFECTIVE metering switch,
+                        // the value its PUT publishers pass to `capture_put`
+                        let h = h.with_metering(e.metering());
                         let h = h.with_kms_minter(kms_minter);
                         let h = h.with_sealer(scc_sealer);
                         let h = h.with_backups(starter);
