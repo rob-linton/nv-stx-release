@@ -3273,6 +3273,10 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "PluginBindingConfig",
     ),
     (
+        "namespaces.buckets.plugin_bindings.config_options.query",
+        "PluginBindingConfigOptionsPage",
+    ),
+    (
         "namespaces.buckets.plugin_bindings.get",
         "PluginBindingView",
     ),

@@ -20,9 +20,15 @@
 //! Its verdict decides: VALID stores the settings, INVALID refuses them (`MGT_FIELD_INVALID`), and anything else (no
 //! runner, a candidate the query cannot carry, a failed, crashed or late callback) is `MGT_VALIDATION_UNAVAILABLE`,
 //! never an accepted value (SEAM-17 INV-MGT-39).
+//!
+//! (S2.9 G3) A release that declares an `options` callback for the `bucket_binding` scope answers that scope's
+//! dynamic choices through the same runner ([`binding_options`]): a page within the query's bounds, or
+//! `MGT_VALIDATION_UNAVAILABLE`, never an empty list in its place.
 
 use nv_stx_errors::ErrorCode;
-use nv_stx_extension::rpc::callback::{CallbackScope, ValidateQuery, ValidateVerdict};
+use nv_stx_extension::rpc::callback::{
+    CallbackScope, OptionsPage, OptionsQuery, ValidateQuery, ValidateVerdict,
+};
 use nv_stx_extension_api::errors::ExtError;
 use nv_stx_mgmt_api::pcfg::settings::FieldError;
 use serde_json::Value;
@@ -170,6 +176,18 @@ pub(crate) trait SettingsCallback: Send + Sync {
         namespace: [u8; 16],
         query: &ValidateQuery,
     ) -> Result<ValidateVerdict, ExtError>;
+
+    /// (S2.9 G3) Runs the `config.options` callback of `release` on `query`, for a binding of `namespace`. `Ok` is a
+    /// page within the query's bounds; every `Err` is an unavailable resolver, never an empty page.
+    ///
+    /// # Errors
+    /// As [`Self::validate`].
+    fn options(
+        &self,
+        release: [u8; 32],
+        namespace: [u8; 16],
+        query: &OptionsQuery,
+    ) -> Result<OptionsPage, ExtError>;
 }
 
 /// (S2.8) Where a binding's declared callback runs: the release the binding pins, the broker-derived scope of the
@@ -182,6 +200,20 @@ pub(crate) struct CallbackSite<'a> {
     pub(crate) scope: nv_stx_types::NamespaceScope,
     pub(crate) bucket: [u8; 16],
     pub(crate) policy_generation: u64,
+}
+
+/// The scope and generations a callback query at `site` carries under `schema_digest`.
+fn broker_scope(site: &CallbackSite<'_>, schema_digest: [u8; 32]) -> CallbackScope {
+    // Rule (SEAM-17 §3.16.7): the scope is the broker's (the verified chain), never the plugin's
+    CallbackScope {
+        authority: 0,
+        tenant_id: Some(*site.scope.tenant.as_bytes()),
+        namespace_id: Some(*site.scope.namespace.as_bytes()),
+        bucket_id: Some(site.bucket),
+        schema_digest: Some(schema_digest),
+        policy_generation: site.policy_generation,
+        development_epoch: 0,
+    }
 }
 
 /// (S2.8) Runs the declared callback on `candidate` (one value per top-level field, as JSON text) under the
@@ -216,16 +248,7 @@ fn run_callback(
         );
         return Err(unavailable);
     };
-    // Rule (SEAM-17 §3.16.7): the scope is the broker's (the verified chain), never the plugin's
-    let query = query.scope(CallbackScope {
-        authority: 0,
-        tenant_id: Some(*site.scope.tenant.as_bytes()),
-        namespace_id: Some(*site.scope.namespace.as_bytes()),
-        bucket_id: Some(site.bucket),
-        schema_digest: Some(schema_digest),
-        policy_generation: site.policy_generation,
-        development_epoch: 0,
-    });
+    let query = query.scope(broker_scope(site, schema_digest));
     match runner.validate(site.release, *site.scope.namespace.as_bytes(), &query) {
         Ok(ValidateVerdict::Valid) => Ok(()),
         Ok(ValidateVerdict::Invalid(findings)) => {
@@ -389,6 +412,61 @@ pub(crate) fn binding_patch(
         .count();
     let bytes = serde_json::to_vec(&candidate).map_err(|_| invalid)?;
     Ok((Some(bytes), u32::try_from(changed).map_err(|_| invalid)?))
+}
+
+/// (S2.9 G3) One page of dynamic choices for `query`'s field of a binding pinning `pinned` (SEAM-17 `POST
+/// P/config-options/{field_id}/queries`), under `descriptor` (the pinned release's: the staged one, or the installed
+/// one; `None`: no descriptor here): the page the release's declared `options` callback for the `bucket_binding`
+/// scope answers at `site` (the pinned release's preview worker, the broker's scope, the live policy generation). A
+/// read: nothing is written.
+///
+/// # Errors
+/// `MGT_FIELD_INVALID` (a configless binding, or a field the pinned descriptor declares no `options` callback for),
+/// `EXT_PROVIDER_MISSING` (this node does not hold the pinned release's descriptor), `MGT_VALIDATION_UNAVAILABLE` (no
+/// runner in this build, or a callback that failed, crashed, timed out or answered out of bounds; 503, never an empty
+/// page). The problem never echoes the field or a value (SEAM-17 §3.8).
+pub(crate) fn binding_options(
+    descriptor: Option<&StagedDescriptor>,
+    pinned: &[u8],
+    query: OptionsQuery,
+    site: &CallbackSite<'_>,
+) -> Result<OptionsPage, ErrorCode> {
+    let invalid = nv_stx_errors::mgt::MGT_FIELD_INVALID;
+    if nv_stx_metadata::records::binding_settings::is_configless(pinned) {
+        tracing::info!("binding config options: a configless binding has no fields; refused");
+        return Err(invalid);
+    }
+    // SEAM-16 INV-EXT-18: choices come only from the release the binding pins, never another release's
+    let Some(d) = descriptor.filter(|d| d.schema_digest.as_slice() == pinned) else {
+        tracing::warn!(
+            "binding config options: this node holds no descriptor of the pinned schema; refused"
+        );
+        return Err(nv_stx_errors::ext::EXT_PROVIDER_MISSING);
+    };
+    let linted = d.linted().ok_or(invalid)?;
+    let Some(callback) = linted.options_callback(BINDING_SCOPE, query.field_id()) else {
+        tracing::info!(
+            "binding config options: the pinned descriptor declares no options callback for the field; refused"
+        );
+        return Err(invalid);
+    };
+    let unavailable = nv_stx_errors::mgt::MGT_VALIDATION_UNAVAILABLE;
+    let Some(runner) = site.runner else {
+        tracing::info!(
+            callback,
+            "binding config options: the release declares an options callback this build cannot run; refused"
+        );
+        return Err(unavailable);
+    };
+    let query = query.scope(broker_scope(site, d.schema_digest));
+    // SEAM-17 INV-MGT-39: a callback that does not answer within its bounds is an unavailable resolver, never an
+    // empty list
+    runner
+        .options(site.release, *site.scope.namespace.as_bytes(), &query)
+        .map_err(|e| {
+            tracing::warn!(callback, error = ?e, "binding config options: the options callback did not answer; refused");
+            unavailable
+        })
 }
 
 #[cfg(test)]

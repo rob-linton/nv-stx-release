@@ -112,6 +112,12 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             plugin_binding::OP_BINDING_CONFIG_UPDATE,
         ),
+        // S2.9 G3: the bucket owner's binding config options query (a read)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            plugin_binding::OP_BINDING_CONFIG_OPTIONS,
+        ),
         // the bucket owner's read of one binding (ADMIN §5 L167; nv-stx5's SEAM-03 conditions of 19 November 2026)
         (
             HOST_METHOD_METADATA_DISPATCH,
@@ -1977,6 +1983,7 @@ impl MetadataHandler for ProductHandler {
             }
             plugin_binding::OP_BINDING_CONFIG_GET => self.config_get(&id, request),
             plugin_binding::OP_BINDING_CONFIG_UPDATE => self.config_update(&id, request),
+            plugin_binding::OP_BINDING_CONFIG_OPTIONS => self.config_options(&id, request),
             plugin_binding::OP_BINDING_GET => self.read_binding(&id, request),
             tenant_installation::OP_INSTALLATION_CREATE => self.create_installation(&id, request),
             tenant_installation::OP_INSTALLATION_GET
