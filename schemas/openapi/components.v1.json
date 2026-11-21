@@ -3515,6 +3515,52 @@
           "accepted_commit_ts": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
         }
       },
+      "ImportCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/imports (S4.18 T5-2, API-C11; SEAM-24 §3.16 ImportAdmission): source names the export package through a Destination row of THIS namespace (dest_id, 32 lowercase hex digits; the package root is its bucket/prefix + nvstx-exp/v1/{export_id}/; a row of another namespace is the concealed 404 and nothing is read); source_anchor_spki is the operator-supplied SubjectPublicKeyInfo (DER, standard base64) of the storage leaf that signed the export manifest (I2; never trust on first use); bucket_mapping maps every bucket the package holds, once, onto an existing bucket of this namespace (I5). Unknown members are refused",
+        "required": ["source", "source_anchor_spki", "bucket_mapping"],
+        "properties": {
+          "source": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["dest_id", "export_id"],
+            "properties": {
+              "dest_id": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+              "export_id": { "type": "string", "pattern": "^xp_[0-9a-hjkmnp-tv-z]{26}$" }
+            }
+          },
+          "source_anchor_spki": { "type": "string", "minLength": 4, "maxLength": 2048, "pattern": "^[A-Za-z0-9+/]+={0,2}$" },
+          "bucket_mapping": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 64,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["source", "destination"],
+              "properties": {
+                "source": { "type": "string", "minLength": 3, "maxLength": 63 },
+                "destination": { "type": "string", "minLength": 3, "maxLength": 63 }
+              }
+            }
+          }
+        }
+      },
+      "ImportView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One import into this namespace as the kernel holds it (S4.18 T5-2, API-C11; SEAM-24 §3.16): its ID, the export it reads, and state admitted, publishing, completed or failed. code names the SEAM-20 code that ended a failed import; objects_published and objects_total (decimal strings) count the package's objects published through PublishImport so far and in the verified manifest",
+        "required": ["import_id", "export_id", "state", "objects_published", "objects_total"],
+        "properties": {
+          "import_id": { "type": "string", "pattern": "^im_[0-9a-hjkmnp-tv-z]{26}$" },
+          "export_id": { "type": "string", "pattern": "^xp_[0-9a-hjkmnp-tv-z]{26}$" },
+          "state": { "type": "string", "enum": ["admitted", "publishing", "completed", "failed"] },
+          "code": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]{0,63}$" },
+          "objects_published": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "objects_total": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }
+        }
+      },
       "BackupPolicyVerify": {
         "type": "object",
         "additionalProperties": false,

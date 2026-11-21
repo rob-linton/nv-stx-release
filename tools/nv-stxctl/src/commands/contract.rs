@@ -288,6 +288,22 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     ),
     allow(
         Registry,
+        "namespaces.imports.create",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command (`backup import create`, SEAM-17 §3.20) comes in a \
+         later slice (main added the route after slice 1)",
+    ),
+    allow(
+        Registry,
+        "namespaces.imports.get",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command (`backup import show`, SEAM-17 §3.20) comes in a \
+         later slice (main added the route after slice 1)",
+    ),
+    allow(
+        Registry,
         "namespaces.buckets.integrity.get",
         ApiCallOnly,
         Some("a later slice"),
