@@ -972,13 +972,30 @@
     {
       "feature_id": "API-B22",
       "interface_class": "public-management",
-      "operations": [],
+      "notes": [
+        "POST /v1/namespaces/{namespace_id}/restores, GET /v1/namespaces/{namespace_id}/restores/{restore_id} and POST /v1/namespaces/{namespace_id}/restores/{restore_id}/abort (namespaces.restores.create, .get, .abort, S4.18 T4-1): ProductDispatch(Backup) at cluster authority only;",
+        "CP-005 forwards metadata.restore.create (storage reads the seal, the manifest and the repository descriptor of the policy's own repository, the kernel plans V1/V2/V4 and CP-019 writes the restore planned or failed in one transaction), metadata.restore.get and metadata.restore.abort.",
+        "The feature stays planned until validation, staging and promotion land.",
+        "Planned: validate, stage, verify, promote, fence evidence, imports, disaster promotion and replacement."
+      ],
+      "operations": [
+        "namespaces.restores.abort",
+        "namespaces.restores.create",
+        "namespaces.restores.get"
+      ],
       "requirement_refs": [
         "COV API-B22"
       ],
       "stage": "M1",
       "state": "planned",
-      "tests": [],
+      "tests": [
+        "allow_the_create_forwards_the_plan_request_and_passes_the_202_through",
+        "s418_t41_a_restore_inner_operation_is_relayed_only_inside_its_own_route",
+        "s418_t41_allow_the_owners_create_plans_reading_exactly_the_three_objects",
+        "s418_t41_deny_non_owner_foreign_tenant_other_policy_concealed_reads_nothing",
+        "s418_t41_m3_create_get_abort_through_cp005_and_storage",
+        "the_restores_rows_are_cluster_backup_dispatches"
+      ],
       "title": "restore, disaster promotion and replacement"
     },
     {
