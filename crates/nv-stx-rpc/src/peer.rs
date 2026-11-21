@@ -7,12 +7,19 @@
 //! - **What.** Methods 1 `StageProtected`, 3 `AbandonStage` and 4 `StageStatus`; 2 `FetchSource` is not served
 //!   (`METHOD_UNSUPPORTED`). Every PEER envelope passes the §3.4 header checks, names its namespace in `scope`, carries
 //!   the commit in `ids.commit_id` and lists bit 6 in `required`.
-//! - **Payload.** The records ride inline in the `StageProtected` frame under the declared TCP compat profile (XO
-//!   ruling Q1): at most [`MAX_STAGE_RECORDS`] records of at most [`MAX_STAGED_PAYLOAD`] bytes each, and the whole
+//! - **Payload, inline.** The records ride inline in the `StageProtected` frame under the declared TCP compat profile
+//!   (XO ruling Q1): at most [`MAX_STAGE_RECORDS`] records of at most [`MAX_STAGED_PAYLOAD`] bytes each, and the whole
 //!   body, and the whole `Envelope`, within [`FRAME_BODY_MAX`] (64 KiB). Only a CompleteMultipartUpload `Dispatch` and
 //!   a `WindowPosted` EVENT may exceed that bound; any other larger frame ends the session (INV-RPC-28,
-//!   `exec::body_within_bound`), so validation refuses an oversized stage before it reaches the wire. Larger payloads
-//!   take S2b's windowed form (not built yet).
+//!   `exec::body_within_bound`), so validation refuses an oversized stage before it reaches the wire.
+//! - **Payload, windowed (S2b; nv-stx8's grant and M1 ruling, no INV-RPC-28 change).** Above that bound every record of
+//!   the stage declares `payload_len` (1 byte to [`MAX_WINDOWED_PAYLOAD`]) and `payload_sha256` only; a stage is wholly
+//!   inline or wholly windowed ([`is_windowed`]), so a record is never split across the two forms. The target answers
+//!   the non-terminal `StageAccepted` (response member 32) with its first grants, and the bytes then ride C1's own
+//!   `StreamEvent` members on the same C4 stream ([`stage_window`]): `WindowPosted` (bytes inline, at most
+//!   [`MAX_WINDOW_POST`] so the EVENT fits `WINDOW_BODY_MAX`), `WindowReleased`/`WindowGrant` back, and `StreamEnd`.
+//!   The C4 session's credits are [`PEER_WINDOW_CREDITS`] windows of [`PEER_WINDOW`] (SEAM-09 OD-TR-02), apart from
+//!   every C1 session's. A window never spans two records.
 //! - **Receipts.** [`validate_stage_receipt`] is the coordinator's check of a `StageReceipt` (the S4 client): it names
 //!   the stage, the target node the coordinator dialled, one receipt per record in order, each naming that node, and
 //!   each record's synced digest equal to the digest the coordinator sent.
@@ -23,9 +30,10 @@
 use nv_stx_types::topology::ServiceRole;
 use prost::Message;
 
-use crate::exec::{ExecError, FRAME_BODY_MAX, ID_LEN, service, validate_header};
+use crate::exec::{ExecError, FRAME_BODY_MAX, ID_LEN, WINDOW_BODY_MAX, service, validate_header};
 use crate::features::{Feature, FeatureSet};
 use crate::proto;
+use crate::proto::exec as px;
 use crate::proto::peer as pp;
 
 /// PEER method IDs (§3.23).
@@ -82,9 +90,24 @@ pub const STAGED_RECORD_FIXED_MAX: usize = 3 * 18 + 6 + 11 + (8 * 6 + 2) + 34 + 
 /// The largest inline record payload, derived: what one TLV-free record can carry in [`FRAME_BODY_MAX`] (64 KiB) after
 /// the envelope reserve, the stage's fixed fields with a maximal capability and the record's own metadata (65,536 -
 /// 2,048 - 4,169 - 163 = 59,156 bytes). The whole body and envelope are checked against [`FRAME_BODY_MAX`] as well
-/// (TLVs and further records count there). A larger payload takes S2b's windowed form (not built yet).
+/// (TLVs and further records count there). A larger payload takes S2b's windowed form. An inline record never encodes
+/// `payload_len` (0, absent), so the windowed form leaves this derivation unchanged.
 pub const MAX_STAGED_PAYLOAD: usize =
     FRAME_MAX - STAGE_ENVELOPE_RESERVE - STAGE_FIXED_MAX - STAGED_RECORD_FIXED_MAX;
+/// S2b: the largest windowed record payload, SEAM-04's `MAX_RECORD_PAYLOAD` (16 MiB; the target asserts the two agree).
+pub const MAX_WINDOWED_PAYLOAD: u64 = 16 << 20;
+/// S2b: a C4 window, SEAM-09 OD-TR-02's interim 1 MiB. One credit is one window: the target's memory charge per
+/// outstanding window and its stage reservation's rounding unit.
+pub const PEER_WINDOW: u32 = 1 << 20;
+/// S2b: the window credits of one C4 session, SEAM-09 OD-TR-02's interim 8, apart from every C1 session's credits.
+pub const PEER_WINDOW_CREDITS: u16 = 8;
+/// The room a `StreamEvent { WindowPosted }` needs around its bytes: the event's key and 3-byte length, `seq`,
+/// `logical_offset`, `len` and `crc32c` at their longest varints with their keys (6 + 11 + 6 + 6), the window's key and
+/// 3-byte length (37 bytes), rounded up.
+const WINDOW_POST_RESERVE: u32 = 64;
+/// S2b: the most bytes one `WindowPosted` carries, so its EVENT body stays within `WINDOW_BODY_MAX` (1 MiB; INV-RPC-28's
+/// existing window exception) and within [`PEER_WINDOW`].
+pub const MAX_WINDOW_POST: u32 = WINDOW_BODY_MAX - WINDOW_POST_RESERVE;
 /// A SHA-256 digest.
 pub const SHA256_LEN: usize = 32;
 /// The SEAM-04 kind-1 locator encoding's length.
@@ -172,8 +195,9 @@ fn representation(r: &pp::Representation) -> Result<()> {
     Ok(())
 }
 
-/// Checks one staged record.
-fn staged_record(r: &pp::StagedRecord) -> Result<[u8; ID_LEN]> {
+/// Checks one staged record, in its stage's form: inline (`payload` 1..=[`MAX_STAGED_PAYLOAD`] bytes, no
+/// `payload_len`) or windowed (`payload` empty, `payload_len` 1..=[`MAX_WINDOWED_PAYLOAD`]).
+fn staged_record(r: &pp::StagedRecord, windowed: bool) -> Result<[u8; ID_LEN]> {
     let rid = id(&r.record_id, "records.record_id")?;
     if !STAGEABLE_KINDS.contains(&r.kind) {
         return Err(ExecError::BadCode {
@@ -187,7 +211,26 @@ fn staged_record(r: &pp::StagedRecord) -> Result<[u8; ID_LEN]> {
     })?)?;
     nonzero(r.logical_length, "records.logical_length")?;
     id(&r.staging_lease, "records.staging_lease")?;
-    bounded(&r.payload, 1, MAX_STAGED_PAYLOAD, "records.payload")?;
+    if windowed {
+        // SEAM-08 INV-RPC-17: a windowed record carries no payload bytes in its control frame; its bytes ride windows
+        if !r.payload.is_empty() {
+            return Err(ExecError::Inconsistent {
+                rule: "a stage is wholly inline or wholly windowed",
+            });
+        }
+        if r.payload_len == 0 || r.payload_len > MAX_WINDOWED_PAYLOAD {
+            return Err(ExecError::Length {
+                field: "records.payload_len",
+            });
+        }
+    } else {
+        if r.payload_len != 0 {
+            return Err(ExecError::Inconsistent {
+                rule: "a stage is wholly inline or wholly windowed",
+            });
+        }
+        bounded(&r.payload, 1, MAX_STAGED_PAYLOAD, "records.payload")?;
+    }
     bounded(
         &r.payload_sha256,
         SHA256_LEN,
@@ -223,9 +266,11 @@ pub fn validate_stage_protected(b: &pp::StageProtected) -> Result<()> {
     if b.records.is_empty() || b.records.len() > MAX_STAGE_RECORDS {
         return Err(ExecError::Length { field: "records" });
     }
+    // the first record names the stage's form; every other record must take it (never a record split across forms)
+    let windowed = is_windowed(b);
     let mut seen = Vec::with_capacity(b.records.len());
     for r in &b.records {
-        let rid = staged_record(r)?;
+        let rid = staged_record(r, windowed)?;
         // one record ID once per stage: a repeated ID would write two records under one identity
         if seen.contains(&rid) {
             return Err(ExecError::Inconsistent {
@@ -242,6 +287,73 @@ pub fn validate_stage_protected(b: &pp::StageProtected) -> Result<()> {
         });
     }
     Ok(())
+}
+
+/// Whether a `StageProtected` takes the windowed form (S2b): its first record declares `payload_len`.
+/// [`validate_stage_protected`] holds every other record to the same form.
+#[must_use]
+pub fn is_windowed(b: &pp::StageProtected) -> bool {
+    b.records.first().is_some_and(|r| r.payload_len != 0)
+}
+
+/// One `StreamEvent` a windowed stage's target takes from its coordinator, structurally valid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StageWindow<'a> {
+    /// `WindowPosted`: `bytes` is exactly `len` bytes (1..=[`MAX_WINDOW_POST`]) at `offset` in the stage's payload
+    /// (the records' payloads in request order).
+    Posted {
+        /// `seq`.
+        seq: u32,
+        /// `logical_offset`.
+        offset: u64,
+        /// The window's bytes, inline.
+        bytes: &'a [u8],
+        /// `crc32c` of `bytes`.
+        crc32c: u32,
+    },
+    /// `StreamEnd`: the coordinator posted every byte it will post.
+    End {
+        /// `total_len`.
+        total_len: u64,
+    },
+}
+
+/// Checks a `StreamEvent` from the coordinator of a windowed stage: a `WindowPosted` carrying its bytes inline (1 to
+/// [`MAX_WINDOW_POST`] bytes, `window` exactly `len` long, `logical_offset + len` within u64) or a `StreamEnd`. Every
+/// other member (a grant, a release, an `Accepted`, a permit) is the target's own or EXEC's, never the coordinator's.
+/// Byte ranges against the declared records, credits and the CRC-32C are the target's (`nv-stx-storage`).
+///
+/// # Errors
+/// `Missing`, `Length`, `Unexpected` or `Inconsistent`.
+pub fn stage_window(e: &px::StreamEvent) -> Result<StageWindow<'_>> {
+    use px::stream_event::Event;
+    match e.event.as_ref() {
+        Some(Event::WindowPosted(w)) => {
+            if w.len == 0 || w.len > MAX_WINDOW_POST {
+                return Err(ExecError::Length { field: "len" });
+            }
+            // SEAM-09 INV-TR-15: a window holds exactly its `len` bytes, never a reference on C4 (no provider window)
+            if usize::try_from(w.len).ok() != Some(w.window.len()) {
+                return Err(ExecError::Unexpected { field: "window" });
+            }
+            w.logical_offset
+                .checked_add(u64::from(w.len))
+                .ok_or(ExecError::Inconsistent {
+                    rule: "logical_offset + len fits u64",
+                })?;
+            Ok(StageWindow::Posted {
+                seq: w.seq,
+                offset: w.logical_offset,
+                bytes: &w.window,
+                crc32c: w.crc32c,
+            })
+        }
+        Some(Event::StreamEnd(s)) => Ok(StageWindow::End {
+            total_len: s.total_len,
+        }),
+        Some(_) => Err(ExecError::Unexpected { field: "event" }),
+        None => Err(ExecError::Missing { field: "event" }),
+    }
 }
 
 /// Checks a `REQUEST` body for the PEER service on a session whose negotiated feature set is `negotiated`. The order:

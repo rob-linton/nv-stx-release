@@ -70,15 +70,18 @@ pub struct StagedRecord {
     /// 16-byte `StagingLeaseId`.
     #[prost(bytes = "vec", tag = "6")]
     pub staging_lease: Vec<u8>,
-    /// The encoded payload, 1 byte to 1 MiB.
+    /// Inline: the encoded payload, 1 byte to `MAX_STAGED_PAYLOAD`. Windowed (S2b): empty.
     #[prost(bytes = "vec", tag = "7")]
     pub payload: Vec<u8>,
-    /// 32 bytes: the coordinator's SHA-256 of `payload`.
+    /// 32 bytes: the coordinator's SHA-256 of the payload (inline or windowed).
     #[prost(bytes = "vec", tag = "8")]
     pub payload_sha256: Vec<u8>,
     /// At most 16.
     #[prost(message, repeated, tag = "9")]
     pub tlvs: Vec<RecordTlv>,
+    /// S2b windowed: the payload's length, 1 byte to 16 MiB, its bytes posted in windows; 0 for an inline record.
+    #[prost(uint64, tag = "10")]
+    pub payload_len: u64,
 }
 
 /// PEER method 1.
@@ -199,6 +202,17 @@ pub struct StageReceipt {
     /// 16-byte `NodeId` every receipt names.
     #[prost(bytes = "vec", tag = "6")]
     pub target_node: Vec<u8>,
+}
+
+/// S2b: the target's non-terminal answer to a windowed `StageProtected` (`ResponseEnvelope.body` 32).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct StageAccepted {
+    /// The first grants, `window_seq` 0.. in order, each with an empty `remote_window` (the bytes ride inline).
+    #[prost(message, repeated, tag = "1")]
+    pub windows: Vec<super::exec::WindowGrantEntry>,
+    /// Absent: the windows ride inline on the C4 stream (no payload channel yet).
+    #[prost(message, optional, tag = "2")]
+    pub payload_bind: Option<super::exec::PayloadChannelToken>,
 }
 
 /// PEER method 3.

@@ -132,6 +132,7 @@ fn staged(n: u8) -> pp::StagedRecord {
         }),
         logical_length: p.len() as u64,
         staging_lease: [0x5A; 16].to_vec(),
+        payload_len: 0,
         payload_sha256: sha(&p),
         payload: p,
         tlvs: vec![profile_context()],
