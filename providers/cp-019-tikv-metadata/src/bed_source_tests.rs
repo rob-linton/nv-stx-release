@@ -2198,6 +2198,7 @@ fn a_mirror_guard_is_bound_only_from_the_file_and_an_unlisted_mirror_fails_close
         security_domain: SecurityDomainId::from_bytes([0x3E; 16]).unwrap(),
         created_at_ns: 1,
         policy_stripes: PolicyStripes::BED_DEFAULT,
+        compression: nv_stx_types::Selection::None,
     };
     let mut store = MemPolicyStore::default();
     let mut rows = namespace_stripe_rows(&s, PolicyStripes::BED_DEFAULT).unwrap();

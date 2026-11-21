@@ -14,7 +14,7 @@
     clippy::arithmetic_side_effects
 )] // an integration-test file; SEAM-01 §3.11 allows these in tests
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
@@ -837,6 +837,18 @@ impl Flat {
                     f.u(&format!("{p}attempt"), u64::from(x.attempt));
                     f.s(&format!("{p}code"), &x.code);
                 }
+                Some(Details::BakCheckpointOpened(x)) => {
+                    let p = f.m("details.bak_checkpoint_opened");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}checkpoint_id"), &x.checkpoint_id);
+                    f.b(&format!("{p}policy_id"), &x.policy_id);
+                    f.u(&format!("{p}seq"), x.seq);
+                    f.u(&format!("{p}kind"), u64::from(x.kind));
+                    f.u(&format!("{p}barrier_ts"), x.barrier_ts);
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                }
                 Some(Details::MgtNamespaceLimitsUpdated(x)) => {
                     let p = f.m("details.mgt_namespace_limits_updated");
                     if let Some(c) = &x.common {
@@ -867,6 +879,15 @@ impl Flat {
                     f.b(&format!("{p}credential_id"), &x.credential_id);
                     f.s(&format!("{p}access_key_id"), &x.access_key_id);
                 }
+                Some(Details::AuzS3CredentialCreated(x)) => {
+                    let p = f.m("details.auz_s3_credential_created");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}principal_id"), &x.principal_id);
+                    f.b(&format!("{p}credential_id"), &x.credential_id);
+                    f.s(&format!("{p}access_key_id"), &x.access_key_id);
+                }
                 Some(Details::MgtSystemRoleBindingCreated(x)) => {
                     let p = f.m("details.mgt_system_role_binding_created");
                     if let Some(c) = &x.common {
@@ -876,6 +897,12 @@ impl Flat {
                     f.b(&format!("{p}role_id"), &x.role_id);
                     f.t(&format!("{p}first_grant"), x.first_grant);
                     f.u(&format!("{p}not_after_ns"), x.not_after_ns);
+                }
+                Some(Details::MgtNamespaceKeyRewrapStep(x)) => {
+                    let p = f.m("details.mgt_namespace_key_rewrap_step");
+                    f.b(&format!("{p}namespace_id"), &x.namespace_id);
+                    f.b(&format!("{p}key_id"), &x.key_id);
+                    f.u(&format!("{p}to_version"), x.to_version);
                 }
                 Some(Details::MgtDevFault(x)) => {
                     let p = f.m("details.mgt_dev_fault");
@@ -956,6 +983,10 @@ impl Flat {
                     f.b(&format!("{p}released_by"), &x.released_by);
                     f.u(&format!("{p}superseded"), u64::from(x.superseded));
                     f.u(&format!("{p}held_unresolved"), u64::from(x.held_unresolved));
+                    // q163 = B: LIST_EXPIRED's buckets, every-bucket flag and key range
+                    f.b(&format!("{p}expired_buckets"), &x.expired_buckets);
+                    f.t(&format!("{p}expired_all"), x.expired_all);
+                    f.e(&format!("{p}key_range"), x.key_range);
                 }
                 Some(Details::AdmBudgetGrantIssued(x)) => {
                     let p = f.m("details.adm_budget_grant_issued");
@@ -1702,4 +1733,47 @@ fn ct_tel_60_registry_rows_and_unknown_rendering() {
             .iter()
             .all(|(c, _)| kinds::lookup(*c).is_none())
     );
+}
+
+/// INV-TEL-54: the generated `AuditDetails` oneof tag list (from the registry) and the hand-written `Details` variants
+/// are the same set. The variant tags are read from `proto.rs` itself and must equal the registry's published envelope
+/// members; each such code must then decode as a member and re-encode to the same bytes. A tag missing from the list
+/// decodes as an unknown field (member dropped), and a listed tag without a variant panics in the derived merge.
+#[test]
+fn ct_tel_60_details_oneof_tags_equal_variants() {
+    use prost::Message as _;
+    let published: BTreeSet<u32> = kinds::KINDS
+        .iter()
+        .filter(|k| k.details_in_envelope())
+        .map(|k| k.code)
+        .collect();
+    let src = include_str!("../src/audit/proto.rs");
+    let module = src.split_once("pub mod audit_details {").unwrap().1;
+    let module = module.split_once("\n}\n").unwrap().0;
+    let variants: BTreeSet<u32> = module
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("#[prost(message, tag = \""))
+        .map(|r| r.split_once('"').unwrap().0.parse().unwrap())
+        .collect();
+    assert!(!variants.is_empty());
+    assert_eq!(
+        variants, published,
+        "Details variants vs registry envelope members"
+    );
+    for code in &published {
+        let mut bytes = vec![];
+        prost::encoding::encode_key(
+            *code,
+            prost::encoding::WireType::LengthDelimited,
+            &mut bytes,
+        );
+        bytes.push(0);
+        let d = proto::AuditDetails::decode(bytes.as_slice()).unwrap();
+        assert!(
+            d.details.is_some(),
+            "{}: no member decoded",
+            KindName(*code)
+        );
+        assert_eq!(d.encode_to_vec(), bytes, "{}: re-encode", KindName(*code));
+    }
 }

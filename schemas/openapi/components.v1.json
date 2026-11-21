@@ -2499,6 +2499,27 @@
           "secret_status": { "type": "string", "enum": ["already_delivered"] }
         }
       },
+      "TenantUserS3CredentialCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials (S3.6 slice 3, API-B03; SEAM-14 owner ruling Q1 of 20 November 2026): the namespace of the path's tenant the new S3 key is for; the path's user must be an Active member of it. No other field (400 otherwise)",
+        "required": ["namespace_id"],
+        "properties": {
+          "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" }
+        }
+      },
+      "TenantUserS3CredentialCreated": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The added S3 credential of a tenant user (S3.6 slice 3, API-B03; SEAM-14 INV-AUZ-42). The secret is returned exactly once: a replay under the same Idempotency-Key answers the same credential with secret null and secret_status already_delivered, and no secret is stored for replay",
+        "required": ["credential_id", "access_key_id", "secret"],
+        "properties": {
+          "credential_id": { "type": "string", "pattern": "^cr_[0-9a-hjkmnp-tv-z]{26}$" },
+          "access_key_id": { "type": "string", "pattern": "^NX[A-Z2-7]{18}$" },
+          "secret": { "type": ["string", "null"], "minLength": 40, "maxLength": 40 },
+          "secret_status": { "type": "string", "enum": ["already_delivered"] }
+        }
+      },
       "SystemRoleBindingCreate": {
         "type": "object",
         "additionalProperties": false,
@@ -2508,6 +2529,32 @@
           "principal_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" },
           "role": { "type": "string", "enum": ["system.super-admin", "system.infrastructure-admin"] },
           "not_after": { "type": "string", "format": "date-time" }
+        }
+      },
+      "KeyRewrapStep": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/keys/{key_id}/rewrap (S4.3 slices (a)+(b), API-B14): the key version to rewrap this namespace's key to, at least 1. Nothing else: an unknown member is refused 422 MGT_FIELD_INVALID",
+        "required": ["to_version"],
+        "properties": {
+          "to_version": { "type": "integer", "minimum": 1, "maximum": 18446744073709551615 }
+        }
+      },
+      "KeyRewrapStepResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One rewrap step's answer (S4.3 slices (a)+(b), API-B14): the key and the version it rewraps to, how many wrapped keys this step rewrapped, how many it refused, by error code, how many are still outstanding, and whether the rewrap to to_version is complete",
+        "required": ["key_id", "to_version", "rewrapped", "refused", "outstanding", "complete"],
+        "properties": {
+          "key_id": { "type": "string", "pattern": "^ky_[0-9a-hjkmnp-tv-z]{26}$" },
+          "to_version": { "type": "integer", "minimum": 1, "maximum": 18446744073709551615 },
+          "rewrapped": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
+          "refused": {
+            "type": "object",
+            "additionalProperties": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }
+          },
+          "outstanding": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
+          "complete": { "type": "boolean" }
         }
       },
       "RoleBindingRevoke": {
@@ -3441,6 +3488,31 @@
         "required": ["policy_id"],
         "properties": {
           "policy_id": { "type": "string", "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$" }
+        }
+      },
+      "BackupCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/backups (S4.18 T2-1d-3b, API-B21; SEAM-24 §3.7.2): the backup policy of this namespace whose next Full checkpoint opens. Unknown members are refused",
+        "required": ["policy_id"],
+        "properties": {
+          "policy_id": { "type": "string", "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$" }
+        }
+      },
+      "BackupCheckpointView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One checkpoint as the kernel holds it (S4.18 T2-1d-3b, API-B21; SEAM-24 §3.3 Checkpoint): its ID, its sequence and the barrier's PD TSO as decimal strings, kind full, and state open, accepted, rejected or abandoned. code names the SEAM-20 code that ended a rejected or abandoned checkpoint; manifest_digest (the manifest commitment, hex) and accepted_commit_ts (the A-commit's start TSO) are present exactly when accepted",
+        "required": ["checkpoint_id", "seq", "kind", "barrier_ts", "state"],
+        "properties": {
+          "checkpoint_id": { "type": "string", "pattern": "^ck_[0-9a-hjkmnp-tv-z]{26}$" },
+          "seq": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "kind": { "type": "string", "enum": ["full"] },
+          "barrier_ts": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "state": { "type": "string", "enum": ["open", "accepted", "rejected", "abandoned"] },
+          "code": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]{0,63}$" },
+          "manifest_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "accepted_commit_ts": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
         }
       },
       "BackupPolicyVerify": {

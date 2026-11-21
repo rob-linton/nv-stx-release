@@ -500,7 +500,7 @@ pub(crate) fn sealer_for(
 }
 
 /// What one [`rewrap_object`] did, by count (key material is never counted, logged or returned).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RewrapOutcome {
     /// The version's sealed records read.
     pub(crate) records: usize,
@@ -512,7 +512,15 @@ pub(crate) struct RewrapOutcome {
     pub(crate) stale: usize,
     /// Records the KMS refused, or whose new envelope is not under `to`: left on their current envelope.
     pub(crate) refused: usize,
+    /// (S4.3 slice (a)) `refused` by reason: the KMS item status's SEAM-15 §6 name, or [`REFUSED_NOT_UNDER_TARGET`].
+    pub(crate) refused_by: std::collections::BTreeMap<&'static str, usize>,
+    /// (S4.3 slice (a)) Rows of a batch whose transaction lost a conflict with a concurrent writer (`MD_CONFLICT`):
+    /// nothing of the batch was written. Skipped, never rewritten or refused; a later step finds them done or redoes them.
+    pub(crate) conflicted: usize,
 }
+
+/// The `refused_by` reason of a returned envelope that is not under the asked version (SEAM-15 INV-KEY-32).
+pub(crate) const REFUSED_NOT_UNDER_TARGET: &str = "NOT_UNDER_TARGET_VERSION";
 
 /// S4.3 PR-B (SEAM-15 §3.7, §3.13 `RewrapEnvelopes`; SEAM-04 OD-PF-18 (b), CT-PF-45): a same-profile rewrap of `req`'s
 /// version to key version `to`. The engine reads each sealed record's KEY_CONTEXT and current effective WRAPPED_DEK
@@ -534,10 +542,6 @@ pub(crate) struct RewrapOutcome {
 #[allow(
     clippy::too_many_arguments,
     reason = "one rewrap's inputs: the key client, the read engine and store, the metadata store, the request"
-)]
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the management route that calls it is S4.3 PR-C")
 )]
 pub(crate) async fn rewrap_object<M, Sn, S>(
     keys: &KeyProviderHandle,
@@ -607,6 +611,7 @@ where
                 Err(status) => {
                     tracing::warn!(status = ?status, "storage: CP-011: the KMS refused to rewrap a record's envelope");
                     out.refused += 1;
+                    *out.refused_by.entry(status.name()).or_default() += 1;
                     continue;
                 }
             };
@@ -618,6 +623,7 @@ where
                     "storage: CP-011: a rewrapped envelope is not under the asked version; not written"
                 );
                 out.refused += 1;
+                *out.refused_by.entry(REFUSED_NOT_UNDER_TARGET).or_default() += 1;
                 continue;
             };
             debug_assert_eq!(v, to);
@@ -636,7 +642,20 @@ where
         if rows.is_empty() {
             continue;
         }
-        let w = write_superseding(md, &scope, req.bucket, &req.key, &rows, &mut mint).await?;
+        // SEAM-04 OD-PF-18: insert-only under the per-record fence; a concurrent step that committed first makes this
+        // batch's transaction conflict, and its rows are skipped (never counted written or refused)
+        let w = match write_superseding(md, &scope, req.bucket, &req.key, &rows, &mut mint).await {
+            Ok(w) => w,
+            Err(e) if e.code() == nv_stx_errors::md::MD_CONFLICT => {
+                tracing::info!(
+                    rows = rows.len(),
+                    "storage: CP-011: a rewrap batch lost a conflict with a concurrent writer; skipped"
+                );
+                out.conflicted += rows.len();
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         out.written += w.written;
         out.present += w.present;
         out.stale += w.stale;
@@ -647,10 +666,31 @@ where
         present = out.present,
         stale = out.stale,
         refused = out.refused,
+        conflicted = out.conflicted,
         to_version = to.get(),
         "storage: CP-011: an object's records were rewrapped"
     );
     Ok(out)
+}
+
+/// (S4.3 slices (a)+(b)) The key `ctx`'s bucket domain issues under now: the `KeyRef` of the pool lease of one DEK
+/// (SEAM-15 §3.13 `IssueDekBatch`, count 1), which the KMS grants only under the domain's current Active version. The DEK
+/// is never used: the batch is dropped here, which wipes it.
+///
+/// # Errors
+/// [`bucket_keys`]' refusals; a key-path error ([`key_refusal`]).
+pub(crate) fn issuing_key(
+    keys: &KeyProviderHandle,
+    ctx: &RequestContext,
+) -> Result<nv_stx_kms_client::pool::KeyRef, NvStxError> {
+    let (domain, enc) = bucket_keys(ctx)?;
+    let batch = keys
+        .issue_dek_batch(domain, enc.id, SUITE.code, 1, NO_TRACE, &BoottimeClock)
+        .map_err(|e| {
+            tracing::warn!(error = ?e, "storage: CP-011: no issuing key read for a rewrap target check");
+            key_refusal(&e)
+        })?;
+    Ok(*batch.lease().key())
 }
 
 /// The writer's clock in Unix ms, for a row's informational `created_stamp.at_ms` (never ordering).
@@ -665,6 +705,7 @@ fn wall_ms() -> u64 {
 }
 
 pub(crate) mod retire_census;
+pub(crate) mod rewrap_step;
 
 #[cfg(test)]
 pub(crate) mod tests;

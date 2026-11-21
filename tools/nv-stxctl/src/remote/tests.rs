@@ -1480,6 +1480,241 @@ fn cli_calls_resolve_to_their_operations() {
                 ),
             ),
         ),
+        // S2.19 slice 15: each bucket plugin-binding verb's request as run builds it
+        (
+            "bucket plugin-bindings create",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "bucket plugin-bindings create --namespace {} --bucket-id bk_00000000000000000000000001 --file /b.json",
+                    namespace_text()
+                ),
+            ),
+        ),
+        (
+            "bucket plugin-bindings show",
+            get(Command::PluginBindingShow {
+                namespace: namespace_text(),
+                bucket_id: "bk_00000000000000000000000001".to_owned(),
+                binding: "bd_00000000000000000000000001".to_owned(),
+            }),
+        ),
+        (
+            "bucket plugin-bindings enable",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "bucket plugin-bindings enable --namespace {} --bucket-id bk_00000000000000000000000001 bd_00000000000000000000000001",
+                    namespace_text()
+                ),
+            ),
+        ),
+        (
+            "bucket plugin-bindings disable",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "bucket plugin-bindings disable --namespace {} --bucket-id bk_00000000000000000000000001 bd_00000000000000000000000001",
+                    namespace_text()
+                ),
+            ),
+        ),
+        (
+            "bucket plugin-bindings config show",
+            get(Command::PluginBindingConfigShow {
+                namespace: namespace_text(),
+                bucket_id: "bk_00000000000000000000000001".to_owned(),
+                binding: "bd_00000000000000000000000001".to_owned(),
+            }),
+        ),
+        (
+            "bucket plugin-bindings config set",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "bucket plugin-bindings config set --namespace {} --bucket-id bk_00000000000000000000000001 bd_00000000000000000000000001 --file /c.json --if-match 3",
+                    namespace_text()
+                ),
+            ),
+        ),
+        // S2.19 slice 13: each cluster system verb's request as run builds it
+        ("system membership show", get(Command::MembershipShow)),
+        (
+            "system membership declare",
+            slice9(
+                &client,
+                key,
+                &format!("system membership declare {ND} --if-match 0"),
+            ),
+        ),
+        (
+            "system membership drain",
+            slice9(
+                &client,
+                key,
+                &format!("system membership drain {ND} --if-match 2"),
+            ),
+        ),
+        (
+            "system membership remove",
+            slice9(
+                &client,
+                key,
+                &format!("system membership remove {ND} --if-match 3"),
+            ),
+        ),
+        (
+            "system role-bindings grant",
+            slice9(
+                &client,
+                key,
+                "system role-bindings grant --principal pr_0000000000000000000000000z --role system.super-admin",
+            ),
+        ),
+        (
+            "system ingress-groups show",
+            get(Command::IngressGroupShow {
+                group: "ig_00000000000000000000000001".to_owned(),
+            }),
+        ),
+        (
+            "system ingress-groups frontend-config",
+            get(Command::IngressGroupFrontendConfig {
+                group: "ig_00000000000000000000000001".to_owned(),
+                frontend: "public".to_owned(),
+            }),
+        ),
+        (
+            "system ingress-groups apply",
+            slice9(
+                &client,
+                key,
+                "system ingress-groups apply ig_00000000000000000000000001 --file /g.json --if-match 0",
+            ),
+        ),
+        // S2.19 slice 14: the limits verbs, each show's GET and each set's request as run builds it
+        (
+            "tenant limits show",
+            get(Command::Inventory(Inventory::Limits(LimitsScope::Tenant {
+                tenant: tenant_text(),
+            }))),
+        ),
+        (
+            "tenant limits set",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "tenant limits set --tenant {} --file /l.json --if-match 2",
+                    tenant_text()
+                ),
+            ),
+        ),
+        (
+            "namespace limits show",
+            get(Command::Inventory(Inventory::Limits(
+                LimitsScope::Namespace {
+                    namespace: namespace_text(),
+                },
+            ))),
+        ),
+        (
+            "namespace limits set",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "namespace limits set --namespace {} --file /l.json --if-match 2",
+                    namespace_text()
+                ),
+            ),
+        ),
+        (
+            "user limits show",
+            get(Command::Inventory(Inventory::Limits(LimitsScope::User {
+                tenant: tenant_text(),
+                user: PR.to_owned(),
+            }))),
+        ),
+        (
+            "user limits set",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "user limits set --tenant {} --user {PR} --file /l.json --if-match 1",
+                    tenant_text()
+                ),
+            ),
+        ),
+        // S2.19 slice 16: the time policy, bucket integrity and backup policy verbs, as run builds them
+        ("system time-policy show", get(Command::TimePolicyShow)),
+        (
+            "system time-policy set",
+            slice9(
+                &client,
+                key,
+                "system time-policy set --file /p.json --if-match 0",
+            ),
+        ),
+        (
+            "bucket integrity show",
+            get(Command::BucketIntegrityShow {
+                namespace: namespace_text(),
+                bucket_id: "bk_00000000000000000000000001".to_owned(),
+            }),
+        ),
+        (
+            "bucket integrity set",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "bucket integrity set --namespace {} --bucket-id bk_00000000000000000000000001 --file /i.json --if-match 2",
+                    namespace_text()
+                ),
+            ),
+        ),
+        (
+            "namespace backup-policies create",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "namespace backup-policies create --namespace {} --file /b.json",
+                    namespace_text()
+                ),
+            ),
+        ),
+        (
+            "namespace backup-policies show",
+            get(Command::BackupPolicyShow {
+                namespace: namespace_text(),
+                policy: "bp_00000000000000000000000001".to_owned(),
+            }),
+        ),
+        ("namespace backup-policies verify", {
+            let c = Command::BackupPolicyVerify {
+                namespace: namespace_text(),
+                policy: "bp_00000000000000000000000001".to_owned(),
+                seq: 7,
+                trust_anchor: format!("{}==", "A".repeat(122)),
+            };
+            let (method, path, if_match, body, _) = installation_request(&c).unwrap();
+            client
+                .route_head_tagged(
+                    method,
+                    &path,
+                    if_match.as_deref(),
+                    None,
+                    body.as_ref().map(Vec::len),
+                )
+                .unwrap()
+        }),
         ("trust show", get(Command::TrustShow)),
         (
             "trust update",

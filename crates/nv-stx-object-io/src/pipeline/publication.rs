@@ -364,6 +364,9 @@ pub struct BackupRows<'a> {
     pub binding_head: Option<&'a nv_stx_metadata::records::plugin_binding::BindingSetHead>,
     /// The attempt's start timestamp (PD TSO), for the ticket's expiry.
     pub start_ts: u64,
+    /// (S4.18 T2-1d) The Checkpoint `0xB0` kind `0x04` row [`PublishBackup::checkpoint`] names, read locked; `None`
+    /// when it names none or the row is absent.
+    pub checkpoint: Option<&'a nv_stx_metadata::records::backup_state::Checkpoint>,
 }
 
 /// (S4.18 T2-1c-1) The backup ticket a repository publication runs under (SEAM-24 §3.6; SEAM-14 YES, nv-stx7): the
@@ -378,6 +381,12 @@ pub trait PublishBackup: Send + Sync + core::fmt::Debug {
     fn policy(&self) -> nv_stx_metadata::authority::BackupPolicyKey;
     /// The Destination row key.
     fn destination(&self) -> nv_stx_metadata::authority::DestinationKey;
+    /// (S4.18 T2-1d) A Checkpoint row to read locked with the others and admit on ([`BackupRows::checkpoint`]): the
+    /// kernel's seal of an accepted checkpoint is admitted on that row, the ticket being closed by then. `None` (the
+    /// default) reads none.
+    fn checkpoint(&self) -> Option<nv_stx_metadata::authority::CheckpointKey> {
+        None
+    }
     /// Admits this attempt on the rows it read.
     ///
     /// # Errors
@@ -2283,6 +2292,11 @@ async fn attempt<T: GuardedTxn + Send>(
         ahead.push(d);
         ahead.push(h);
     }
+    // S4.18 T2-1d: and the Checkpoint row a seal is admitted on
+    let checkpoint_key = req.backup.and_then(|b| b.checkpoint());
+    if let Some(k) = &checkpoint_key {
+        ahead.push(k);
+    }
     // SEAM-21 INV-ADM-03: (owner ruling R4) a limited bucket's shard (and its reservation) lock just before the outbox
     // head, which stays last
     let quota_keys = req
@@ -2423,12 +2437,20 @@ async fn attempt<T: GuardedTxn + Send>(
         let binding_head = txn
             .get_for_update::<nv_stx_metadata::records::plugin_binding::BindingSetHead>(h)
             .await?;
+        let checkpoint = match &checkpoint_key {
+            Some(k) => {
+                txn.get_for_update::<nv_stx_metadata::records::backup_state::Checkpoint>(k)
+                    .await?
+            }
+            None => None,
+        };
         b.admit(&BackupRows {
             state: state.as_ref().map(|r| &r.record),
             policy: policy.as_ref().map(|r| &r.record),
             destination: destination.as_ref().map(|r| &r.record),
             binding_head: binding_head.as_ref().map(|r| &r.record),
             start_ts: txn.start_ts(),
+            checkpoint: checkpoint.as_ref().map(|r| &r.record),
         })
         .map_err(gate_refused)?;
     }

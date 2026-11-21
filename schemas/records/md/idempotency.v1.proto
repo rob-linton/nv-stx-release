@@ -35,4 +35,7 @@ message IdempotencyRecord {
   uint64 audit_commit_order = 10;  // that row's commit order, >= 1
   int64 committed_unix_ms = 11;    // when the writer committed it (advisory; retention runs from it), > 0
   bytes resource_id = 12;          // 16 B ID of the resource the mutation created, which a replay answers; empty when none
+  bytes answer = 13;               // (S4.3) the stored answer body of a two-phase route (the key-rewrap step), which a
+                                   // replay answers verbatim, at most 512 B; empty for every one-phase route. Under
+                                   // status 202 (the step admitted, its finish not yet written) it is empty
 }

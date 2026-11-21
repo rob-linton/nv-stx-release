@@ -189,7 +189,7 @@ pub(crate) fn bucket() -> BucketId {
 
 /// (S4.12b part (b)) A live view of `base`'s storage instance (admitted now), with namespace `scope` Active at `base`'s
 /// values and `buckets` in it: the view the kernel's scrub mints read in these tests.
-fn scrub_live(
+pub(crate) fn scrub_live(
     base: &RequestContext,
     scope: NamespaceScope,
     buckets: &[BucketContext],
@@ -834,10 +834,15 @@ impl GuardedTxn for MemTxn<'_> {
         after: u64,
         limit: u32,
     ) -> impl Future<Output = Result<Vec<(OutboxEventKey, OutboxEvent)>, MdError>> + Send {
-        // S6.25 (F) D3: the range read through the purpose's family gate (OutboxEvent 0x70)
+        // S6.25 (F) D3: the range read through the purpose's family gate (OutboxEvent 0x70); B5-18 M1: and its bounds,
+        // as CP-019 asks them
         let gate = self
             .gate
-            .scan(nv_stx_metadata::authority::FAMILY_OUTBOX_EVENT);
+            .scan(nv_stx_metadata::authority::FAMILY_OUTBOX_EVENT)
+            .and_then(|()| {
+                nv_stx_metadata::authority::outbox_after_range(&self.scope, partition, after)
+            })
+            .and_then(|r| self.gate.scan_range::<OutboxEvent>(&r));
         let outbox = self.mem.outbox.lock().unwrap();
         let page: Vec<_> = outbox
             .range((partition, after + 1)..=(partition, u64::MAX))
@@ -1014,7 +1019,11 @@ impl GuardedTxn for MemTxn<'_> {
         // family gate (AuditBatch 0x90)
         let gate = self
             .gate
-            .scan(nv_stx_metadata::authority::FAMILY_AUDIT_BATCH);
+            .scan(nv_stx_metadata::authority::FAMILY_AUDIT_BATCH)
+            .and_then(|()| {
+                nv_stx_metadata::authority::audit_batch_range(&self.scope, stream_kind, partition)
+            })
+            .and_then(|r| self.gate.scan_range::<AuditBatchBody>(&r));
         let rows = self.mem.rows.lock().unwrap();
         let r = (1..=64u64)
             .rev()
@@ -1311,7 +1320,7 @@ fn timed_seal(
     let s = scope(c);
     let ns = super::super::audit_reserve::ns_key(c);
     let t0 = Instant::now();
-    let r = block_on(sealer.seal_partition(mem, &s, ns, bucket(), P, None, ph));
+    let r = block_on(sealer.seal_partition(mem, &s, ns, Some(bucket()), P, None, ph));
     (r, u64::try_from(t0.elapsed().as_nanos()).unwrap())
 }
 
@@ -1490,6 +1499,361 @@ fn a_restarted_sealer_seals_unsealed_events_once_the_replay_hands_it_the_namespa
     );
     // the hand-off counted no event in the namespace's T1 reserve
     assert_eq!(sealer.reserve().backlog(ns), None);
+}
+
+/// B5-18 M1: the storage instance the test contexts name (`ctx_for_format`'s), as the live view admits it.
+fn storage_service() -> LocalService {
+    let issuer = ServiceInstanceRef {
+        node: tid(0x1E),
+        role: ServiceRole::Storage,
+    };
+    LocalService {
+        issuer,
+        admission: AdmissionRef {
+            admission: tid(0x1F),
+            generation: AdmissionGeneration::new(2).unwrap(),
+            service: issuer,
+        },
+    }
+}
+
+/// B5-18 M1: a live view that admits [`storage_service`] and answers `c`'s namespace values for `served` only. While
+/// `inactive` is above 0, each namespace read answers none (the namespace is not `Active` yet) and counts it down.
+struct SealLive {
+    c: Arc<RequestContext>,
+    served: Vec<NamespaceScope>,
+    inactive: AtomicUsize,
+}
+
+impl nv_stx_kernel::authority::LiveAuthority for SealLive {
+    fn admission(&self, s: &ServiceInstanceRef) -> Option<AdmissionRef> {
+        (*s == storage_service().issuer).then(|| storage_service().admission)
+    }
+    fn namespace(&self, s: &NamespaceScope) -> Option<nv_stx_kernel::authority::LiveNamespace> {
+        if self
+            .inactive
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return None;
+        }
+        (*s == *self.c.scope()).then(|| nv_stx_kernel::authority::LiveNamespace {
+            profile: *self.c.profile(),
+            policy_generation: self.c.policy_generation(),
+            storage_format: self.c.storage_format(),
+            namespace_epoch: self.c.fencing().namespace_epoch,
+        })
+    }
+    fn endpoint(
+        &self,
+        _: &NamespaceScope,
+        _: nv_stx_types::id::EndpointId,
+    ) -> Option<EndpointGeneration> {
+        None
+    }
+    fn bucket(&self, _: &NamespaceScope, _: BucketId) -> Option<BucketContext> {
+        None
+    }
+    fn serves(&self, s: &NamespaceScope) -> bool {
+        self.served.contains(s)
+    }
+}
+
+/// B5-18 M1: the sealer's mint port over [`SealLive`], as the host's: a namespace not in its served list is answered
+/// [`Minted::NotServed`] before the kernel is asked; otherwise it mints through the real kernel
+/// `mint_audit_seal_context` with a fresh request ID per mint, and any kernel refusal is [`Minted::Refused`]. `mints`
+/// counts every mint asked.
+struct TestSealMint {
+    live: SealLive,
+    mints: Arc<AtomicUsize>,
+}
+
+impl SealMint for TestSealMint {
+    fn mint(&self, scope: NamespaceScope) -> SealMinted<'_> {
+        let n = self.mints.fetch_add(1, Ordering::SeqCst);
+        if !self.live.served.contains(&scope) {
+            return Box::pin(async { Minted::NotServed });
+        }
+        let r = nv_stx_kernel::authority::mint_audit_seal_context(
+            &self.live,
+            &storage_service(),
+            scope,
+            tid(0x12),
+            tid(u8::try_from(0x60 + n).unwrap()),
+            Deadline::after(Instant::now(), Duration::from_secs(60)),
+        );
+        Box::pin(async move {
+            match r {
+                Ok(ctx) => Minted::Context(ctx),
+                Err(e) => {
+                    tracing::warn!(namespace = %scope.namespace, reason = ?e, "test: the kernel refused the seal context");
+                    Minted::Refused
+                }
+            }
+        })
+    }
+}
+
+fn seal_mint(
+    c: &Arc<RequestContext>,
+    served: Vec<NamespaceScope>,
+) -> (Box<TestSealMint>, Arc<AtomicUsize>) {
+    seal_mint_inactive(c, served, 0)
+}
+
+/// [`seal_mint`] over a live view whose first `inactive` namespace reads answer the namespace not `Active`.
+fn seal_mint_inactive(
+    c: &Arc<RequestContext>,
+    served: Vec<NamespaceScope>,
+    inactive: usize,
+) -> (Box<TestSealMint>, Arc<AtomicUsize>) {
+    let mints = Arc::new(AtomicUsize::new(0));
+    (
+        Box::new(TestSealMint {
+            live: SealLive {
+                c: Arc::clone(c),
+                served,
+                inactive: AtomicUsize::new(inactive),
+            },
+            mints: Arc::clone(&mints),
+        }),
+        mints,
+    )
+}
+
+/// B5-18 M1 ALLOW (design S1; the brief's restart case): a restarted versioned-only namespace (no carrier, committed
+/// unsealed events, no later write) is sealed after the start's hand-over plus one sealer tick, with every chain whole
+/// and nothing queued. The hand-over holds no context (nothing is minted by it); the tick mints exactly one context
+/// for its pass, and its seals are self-marked (no PublicationMarker, so no bucket is named). A pass with nothing
+/// queued mints nothing; a later hand-over re-mints for its own pass (SEAM-14 owner nv-stx7's condition 5).
+#[test]
+fn b518_a_restarted_versioned_only_namespace_is_sealed_after_start_plus_one_tick() {
+    const Q: u16 = 9;
+    let (mem, c) = (Mem::default(), ctx());
+    let ns = super::super::audit_reserve::ns_key(&c);
+    // the crashed process: partition P sealed through order 2 under a PUT context, then 3-4 committed in P and 1-3 in
+    // Q, never sealed; it held no carrier (a versioned-only namespace writes none)
+    {
+        let crashed = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
+        mem.publish(P, 1);
+        mem.publish(P, 2);
+        crashed.committed(&c, bucket(), P);
+        let run = block_on(crashed.run_once(&mem));
+        assert_eq!((run.batches, run.events, run.failed), (1, 2, 0));
+    }
+    for order in 3..=4 {
+        mem.publish(P, order);
+    }
+    for order in 1..=3 {
+        mem.publish(Q, order);
+    }
+    let markers = mem.markers.lock().unwrap().len();
+    // the restarted process: no carrier, no PUT; the start hands over the namespace it serves, with no context
+    let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
+    let (port, mints) = seal_mint(&c, vec![ns_scope()]);
+    assert!(sealer.set_mint(port));
+    let _ = mem.counts();
+    sealer.resume_namespace(ns_scope());
+    assert_eq!(sealer.queued(ns), (0..PARTITIONS).collect::<Vec<_>>());
+    assert_eq!(
+        mints.load(Ordering::SeqCst),
+        0,
+        "the hand-over minted (held) a context"
+    );
+    // ALLOW: one tick seals every committed event
+    let run = block_on(sealer.run_once(&mem));
+    assert_eq!((run.batches, run.events, run.failed), (2, 5, 0));
+    assert_eq!(chain(&mem, &c, P), (4, vec![(1, 1, 2, 2), (2, 3, 4, 2)]));
+    assert_eq!(chain(&mem, &c, Q), (3, vec![(1, 1, 3, 3)]));
+    assert_eq!(assert_whole(&mem, &c, P), 4);
+    assert_eq!(assert_whole(&mem, &c, Q), 3);
+    assert!(
+        sealer.queued(ns).is_empty(),
+        "a sealed partition stayed queued"
+    );
+    assert_eq!(mints.load(Ordering::SeqCst), 1, "one mint for the pass");
+    assert_eq!(
+        mem.markers.lock().unwrap().len(),
+        markers,
+        "a minted seal wrote a PublicationMarker (it is self-marked)"
+    );
+    // the hand-over counted no event in the namespace's T1 reserve
+    assert_eq!(sealer.reserve().backlog(ns), None);
+    // nothing queued: the next tick mints nothing and begins nothing (no context held for the process lifetime)
+    let _ = mem.counts();
+    let run = block_on(sealer.run_once(&mem));
+    assert_eq!((run.batches, run.events, run.failed), (0, 0, 0));
+    assert_eq!(mem.counts(), (0, 0, 0));
+    assert_eq!(mints.load(Ordering::SeqCst), 1);
+    // a later hand-over re-mints for its own pass, and seals from the cursor
+    mem.publish(Q, 4);
+    sealer.resume_namespace(ns_scope());
+    let run = block_on(sealer.run_once(&mem));
+    assert_eq!((run.batches, run.events, run.failed), (1, 1, 0));
+    assert_eq!(assert_whole(&mem, &c, Q), 4);
+    assert_eq!(
+        mints.load(Ordering::SeqCst),
+        2,
+        "a fresh mint for the second pass"
+    );
+    // PRESERVE: a PUT's later `committed` puts the namespace back on the PUT-context path (its marker names the bucket)
+    mem.publish(P, 5);
+    sealer.committed(&c, bucket(), P);
+    let run = block_on(sealer.run_once(&mem));
+    assert_eq!((run.batches, run.events, run.failed), (1, 1, 0));
+    assert_eq!(mints.load(Ordering::SeqCst), 2, "a PUT-context pass minted");
+    assert_eq!(mem.markers.lock().unwrap().len(), markers + 1);
+}
+
+/// B5-18 M1 DENY: a namespace this node does not serve is answered `NotServed` by the port from its own served list
+/// (warned with the namespace), so nothing is sealed, no transaction begins and the namespace leaves the queue (a later
+/// tick mints nothing for it); a sealer with no mint port queues nothing for a hand-over. PRESERVE on the same fixture:
+/// the served namespace is sealed.
+#[test]
+fn b518_a_not_served_namespace_seals_nothing_and_leaves_the_queue() {
+    let (mem, c) = (Mem::default(), ctx());
+    let ns = super::super::audit_reserve::ns_key(&c);
+    mem.publish(P, 1);
+    let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
+    let (port, mints) = seal_mint(&c, Vec::new());
+    assert!(sealer.set_mint(port));
+    sealer.resume_namespace(ns_scope());
+    let _ = mem.counts();
+    let run = block_on(sealer.run_once(&mem));
+    assert_eq!((run.batches, run.events, run.failed), (0, 0, 0));
+    assert_eq!(
+        mem.counts(),
+        (0, 0, 0),
+        "a not-served namespace began a transaction"
+    );
+    assert!(
+        sealer.queued(ns).is_empty(),
+        "a not-served namespace stayed queued"
+    );
+    assert_eq!(mints.load(Ordering::SeqCst), 1);
+    assert_eq!(chain(&mem, &c, P), (0, vec![]));
+    // final: the next tick asks no mint for it and seals nothing
+    let run = block_on(sealer.run_once(&mem));
+    assert_eq!((run.batches, run.events, run.failed), (0, 0, 0));
+    assert_eq!(
+        mints.load(Ordering::SeqCst),
+        1,
+        "a dropped namespace was minted for again"
+    );
+    assert_eq!(chain(&mem, &c, P), (0, vec![]));
+    // no mint port: the hand-over queues nothing
+    let bare = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
+    bare.resume_namespace(ns_scope());
+    assert!(bare.queued(ns).is_empty());
+    // PRESERVE: the same namespace, served, is sealed
+    let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
+    let (port, _) = seal_mint(&c, vec![ns_scope()]);
+    assert!(sealer.set_mint(port));
+    sealer.resume_namespace(ns_scope());
+    let run = block_on(sealer.run_once(&mem));
+    assert_eq!((run.batches, run.events, run.failed), (1, 1, 0));
+    assert_eq!(assert_whole(&mem, &c, P), 1);
+}
+
+/// B5-18 M1 (pilot review M1 of #2873) ALLOW: a served namespace whose first seal mint the kernel refuses (the live
+/// view answers it not `Active` yet: the kernel's concealed `ScopeMismatch`) is not sealed on that tick and begins no
+/// transaction, but stays queued with a pending retry whose wait doubled; with NO PUT, the tick after the wait mints a
+/// context and seals every committed event (chains whole, nothing queued), and the backoff is back at its base.
+#[test]
+fn b518_a_refused_mint_keeps_the_namespace_queued_and_a_later_tick_seals_it_with_no_put() {
+    const Q: u16 = 9;
+    const BASE: Duration = Duration::from_millis(50);
+    let (mem, c) = (Mem::default(), ctx());
+    let ns = super::super::audit_reserve::ns_key(&c);
+    mem.publish(P, 1);
+    mem.publish(P, 2);
+    mem.publish(Q, 1);
+    let sealer =
+        AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY).with_retry_base(BASE);
+    let (port, mints) = seal_mint_inactive(&c, vec![ns_scope()], 1);
+    assert!(sealer.set_mint(port));
+    sealer.resume_namespace(ns_scope());
+    let _ = mem.counts();
+    // the refused tick: nothing sealed, nothing begun, every partition still queued, a retry pending
+    let run = block_on(sealer.run_once(&mem));
+    assert_eq!((run.batches, run.events, run.failed), (0, 0, 0));
+    assert_eq!(
+        mem.counts(),
+        (0, 0, 0),
+        "a refused namespace began a transaction"
+    );
+    assert_eq!(mints.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        sealer.queued(ns),
+        (0..PARTITIONS).collect::<Vec<_>>(),
+        "a refused namespace left the queue"
+    );
+    assert_eq!(sealer.retry_state(ns), Some((BASE * 2, true)));
+    assert_eq!(chain(&mem, &c, P), (0, vec![]));
+    // the wait passes (no PUT, no kick, no resume): the next tick mints and seals everything
+    std::thread::sleep(BASE + Duration::from_millis(20));
+    let run = block_on(sealer.run_once(&mem));
+    assert_eq!((run.batches, run.events, run.failed), (2, 3, 0));
+    assert_eq!(mints.load(Ordering::SeqCst), 2);
+    assert_eq!(assert_whole(&mem, &c, P), 2);
+    assert_eq!(assert_whole(&mem, &c, Q), 1);
+    assert!(
+        sealer.queued(ns).is_empty(),
+        "a sealed partition stayed queued"
+    );
+    assert_eq!(
+        sealer.retry_state(ns),
+        Some((BASE, false)),
+        "a minted context did not reset the backoff"
+    );
+}
+
+/// B5-18 M1 (pilot review M1 of #2873) DENY: a refused namespace is not minted for again before its `retry_at` (a tick
+/// inside the wait asks no mint and begins nothing, the namespace still queued); the wait starts at [`SEAL_TICK`] in a
+/// product sealer, doubles on each refusal and is capped at [`RETRY_CAP`].
+#[test]
+fn b518_a_refused_namespace_waits_out_its_backoff_doubling_to_the_cap() {
+    let (mem, c) = (Mem::default(), ctx());
+    let ns = super::super::audit_reserve::ns_key(&c);
+    mem.publish(P, 1);
+    let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY)
+        .with_retry_base(Duration::from_secs(40));
+    let (port, mints) = seal_mint_inactive(&c, vec![ns_scope()], 1);
+    assert!(sealer.set_mint(port));
+    sealer.resume_namespace(ns_scope());
+    let run = block_on(sealer.run_once(&mem));
+    assert_eq!((run.batches, run.events, run.failed), (0, 0, 0));
+    assert_eq!(mints.load(Ordering::SeqCst), 1);
+    // 40 s doubled is capped at 60 s
+    assert_eq!(sealer.retry_state(ns), Some((RETRY_CAP, true)));
+    // inside the wait: no mint, no transaction, still queued
+    let _ = mem.counts();
+    let run = block_on(sealer.run_once(&mem));
+    assert_eq!((run.batches, run.events, run.failed), (0, 0, 0));
+    assert_eq!(
+        mints.load(Ordering::SeqCst),
+        1,
+        "minted inside the retry wait"
+    );
+    assert_eq!(mem.counts(), (0, 0, 0));
+    assert_eq!(sealer.queued(ns), (0..PARTITIONS).collect::<Vec<_>>());
+    // the product schedule: 1 s, 2, 4, 8, 16, 32, then 60 s for every later refusal
+    let product = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
+    let (port, _) = seal_mint_inactive(&c, vec![ns_scope()], 1);
+    assert!(product.set_mint(port));
+    product.resume_namespace(ns_scope());
+    assert_eq!(product.retry_state(ns), Some((SEAL_TICK, false)));
+    let mut waits = vec![SEAL_TICK];
+    for _ in 0..7 {
+        waits.push(next_backoff(*waits.last().unwrap()));
+    }
+    let secs: Vec<u64> = waits.iter().map(Duration::as_secs).collect();
+    assert_eq!(secs, vec![1, 2, 4, 8, 16, 32, 60, 60]);
+}
+
+/// The test namespace's scope.
+fn ns_scope() -> NamespaceScope {
+    ns()
 }
 
 /// D36 (XO finding 1): DENY: a seal with nothing to seal takes no lock, so it rolls none back (on TiKV each was one
