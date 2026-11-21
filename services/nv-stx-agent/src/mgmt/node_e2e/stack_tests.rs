@@ -443,6 +443,23 @@ pub(crate) fn bare_host(id: &NodeIdentity) -> ClaimHost {
     ClaimHost::open(j, id.node_id, WALL_ORIGIN_MS).unwrap().0
 }
 
+/// The development-mode state machine over `id`'s journal and identity floors, opened as `lifecycle/serve.rs` opens it
+/// (not a dedicated card; its development root under `dir`), for `agent.admin.local` (S2.19 plan slice 15).
+pub(crate) fn dev_mode(id: &NodeIdentity, dir: &Path) -> Arc<crate::devmode::DevMode> {
+    let j: Arc<Mutex<dyn Journal>> = id.journal.clone();
+    Arc::new(
+        crate::devmode::DevMode::open(
+            id.floors.clone(),
+            j,
+            *id.node_id.as_bytes(),
+            false,
+            WALL_ORIGIN_MS,
+            dir.join("dev-identity"),
+        )
+        .unwrap(),
+    )
+}
+
 /// The claim host with the stores the node and system verbs read, as `lifecycle/serve.rs` wires them on a generic host.
 fn wired_host(dir: &Path, id: &NodeIdentity) -> Arc<ClaimHost> {
     use nv_stx_config::bootstrap::{PresetRef, Resources, Topology};

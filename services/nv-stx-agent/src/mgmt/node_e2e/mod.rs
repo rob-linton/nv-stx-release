@@ -19,8 +19,11 @@
 //! - **S2.19 plan slice 15** (the backfill) adds the [`ACCOUNTS`], [`OBSERVABILITY`], [`DIAGNOSTICS`] and [`UPLOADS`]
 //!   tables and the other `agent.mgmt.local` verbs ([`local_verbs_allow_and_deny_over_the_local_socket`]). An operation
 //!   whose ALLOW needs a state this stack cannot reach has its DENY rows only and an [`OWED_ALLOW`] entry naming why.
-//!   The S3-served verbs (destination grants, identity mappings, folder security), `agent.admin.local` and
-//!   `agent.recovery.local` need fixtures this stack does not have.
+//!   The local-socket verbs are [`LOCAL_VERBS`] (`agent.mgmt.local`, `agent.recovery.local` and `agent.admin.local`,
+//!   driven by the socket tests), each with its ALLOW driven or owed; a verb with no row at all (the S3-served
+//!   destination grants, identity mappings and folder security, `plugins import-dir`) is an [`OWED_VERBS`] entry.
+//!   [`every_backfill_verb_has_rows_or_an_owed_entry`] holds all of it to the shipping CLI's own command table
+//!   (`nv-stxctl schema`): a typed verb of these families with neither rows nor an owed entry fails it.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -369,6 +372,143 @@ const OWED_ALLOW: &[(&str, &str)] = &[
     ),
 ];
 
+/// The local-socket verbs the socket tests drive (S2.19 plan slice 15): the command ID, the test that drives it (its
+/// socket), and `None` when its ALLOW is driven, else why the ALLOW is owed (each has its DENY row).
+const LOCAL_VERBS: &[(&str, &str, Option<&str>)] = &[
+    ("node.claim", "claim", None),
+    ("recovery.policy.show", "mgmt", None),
+    (
+        "recovery.policy.set",
+        "mgmt",
+        Some(
+            "the CLI mints its Idempotency-Key (no flag passes one), so the oracle cannot replay the request",
+        ),
+    ),
+    (
+        "development.status",
+        "mgmt",
+        Some(
+            "this stack's claim host has no development-mode state machine (local.rs:1626-1629 answers 503)",
+        ),
+    ),
+    (
+        "node.claim-info",
+        "mgmt",
+        Some("each call mints a new claim secret: no replayable oracle body"),
+    ),
+    (
+        "console.unregister",
+        "mgmt",
+        Some("needs a console binding (the console fixture)"),
+    ),
+    (
+        "console.renew",
+        "mgmt",
+        Some("needs a console binding (the console fixture)"),
+    ),
+    (
+        "recovery.login",
+        "recovery",
+        Some(
+            "needs a recovery policy naming the key, and each login mints a new token: the recovery fixture",
+        ),
+    ),
+    (
+        "recovery.status",
+        "recovery",
+        Some("needs a recovery session (the recovery fixture)"),
+    ),
+    (
+        "development.enable",
+        "admin",
+        Some(
+            "needs a uid-0 peer on agent.admin.local and a disposable data area (the admin fixture)",
+        ),
+    ),
+    (
+        "development.disable",
+        "admin",
+        Some(
+            "needs a uid-0 peer on agent.admin.local and a node in development (the admin fixture)",
+        ),
+    ),
+    (
+        "development.rotate-mk",
+        "admin",
+        Some(
+            "needs a uid-0 peer on agent.admin.local and a production-ineligible node (the admin fixture)",
+        ),
+    ),
+    (
+        "development.requalify",
+        "admin",
+        Some(
+            "needs a uid-0 peer on agent.admin.local and a node whose requirements are met (the admin fixture)",
+        ),
+    ),
+    (
+        "core.update",
+        "admin",
+        Some("needs a uid-0 peer on agent.admin.local and a staged core (the admin fixture)"),
+    ),
+    (
+        "trust.reprovision",
+        "admin",
+        Some(
+            "needs a uid-0 peer on agent.admin.local in the initial pid namespace (the admin fixture)",
+        ),
+    ),
+];
+
+/// The verbs of the backfill's families with no row at all, and why (S2.19 plan slice 15).
+const OWED_VERBS: &[(&str, &str)] = &[
+    ("recovery.evidence", RECOVERY_STDERR),
+    ("recovery.resume", RECOVERY_STDERR),
+    ("recovery.providers.install", RECOVERY_STDERR),
+    ("recovery.bundles.import", RECOVERY_STDERR),
+    ("recovery.journal.rebuild", RECOVERY_STDERR),
+    (
+        "recovery.control-state.create",
+        "the 401 DENY row is held as RECOVERY_STDERR says; its planned 501 (exit 9) needs a recovery session: \
+         socket.rs:325-331 verifies the session before the stage check at :337-340 (the recovery fixture)",
+    ),
+    (
+        "plugins.import-dir",
+        "needs a profile-bundle directory of verifiable .nvx files (as plugins upload)",
+    ),
+    ("grant.create", S3_OWED),
+    ("grant.revoke", S3_OWED),
+    ("s3.identity-mappings.set", S3_OWED),
+    ("s3.identity-mappings.show", S3_OWED),
+    ("s3.identity-mappings.delete", S3_OWED),
+    ("s3.identity-mappings.list", S3_OWED),
+    ("s3.folder-security.put", S3_OWED),
+    ("s3.folder-security.get", S3_OWED),
+    ("s3.folder-security.delete", S3_OWED),
+];
+/// A product defect, reported (S2.19 plan slice 15): these recovery verbs print a refusal's problem on stderr
+/// (`tools/nv-stxctl/src/recovery.rs` evidence/resume/providers install/bundles import/journal rebuild/control-state
+/// create), so the agent envelope's `error.problem` and `error.detail_code` are null where `recovery status` carries
+/// the 401 problem; their DENY row is held until the CLI prints it on stdout, and their ALLOW needs the recovery fixture.
+const RECOVERY_STDERR: &str = "DENY row held: nv-stxctl prints the 401 problem on stderr, so the envelope has no \
+     error.problem (product defect); ALLOW needs a recovery session (the recovery fixture)";
+const S3_OWED: &str = "S3-served by nv-stx-lb (SigV4), not agent.mgmt: the whole row is owed to the S3 fixture, outside this harness";
+
+/// The command-ID prefixes of the backfill's families (plan slice 15: accounts, plugins upload, observability,
+/// diagnostics, recovery, grants, identity mappings, folder security); every `local` command is one too.
+const BACKFILL_FAMILIES: &[&str] = &[
+    "accounts.",
+    "plugins.upload",
+    "plugins.import-dir",
+    "plugins.staged.show",
+    "system.observability.",
+    "system.diagnostics.",
+    "recovery.",
+    "grant.",
+    "s3.identity-mappings.",
+    "s3.folder-security.",
+];
+
 /// The registry row of `op`.
 fn spec(op: &str) -> &'static RouteSpec {
     ROUTES
@@ -655,8 +795,8 @@ fn upload_verbs_allow_and_deny_through_the_real_stack() {
     assert_eq!(r.status, 200, "{}", r.body);
 }
 
-/// The tables against the registry (no stack needed): each of the 20 `agent.mgmt` operations of slice 8 and the 12
-/// of plan slice 15 is a Builtin row served at node authority with an ALLOW row (unless [`OWED_ALLOW`] names it, then
+/// The tables against the registry (no stack needed): each `agent.mgmt` operation of the tables (slice 8's 20 and plan
+/// slice 15's) is a Builtin row served at node authority with an ALLOW row (unless [`OWED_ALLOW`] names it, then
 /// none) and an unauthenticated DENY row, and a permission DENY row exactly when its `RouteSpec::roles` is not empty
 /// (a row with no role is gated by the session alone; none of these is unauthenticated). Every [`OWED_ALLOW`] entry
 /// is an operation of the tables. `local.node.claim` is LocalOnly with no role: the peer uid is its gate, driven by
@@ -672,11 +812,6 @@ fn every_verb_has_the_cases_its_route_spec_requires() {
         "12 system verbs and 8 node verbs on agent.mgmt: {slice8:?}"
     );
     let ops: std::collections::BTreeSet<&str> = all().map(|c| c.op).collect();
-    assert_eq!(
-        ops.len(),
-        32,
-        "slice 8's 20 operations and plan slice 15's 12: {ops:?}"
-    );
     for (op, why) in OWED_ALLOW {
         assert!(
             ops.contains(op),
@@ -963,24 +1098,42 @@ fn local_verbs_allow_and_deny_over_the_local_socket() {
     } else {
         let (id, host, l, sock) = new_host("deny");
         rt.spawn(crate::mgmt::local::serve(l, Arc::clone(&host)));
-        let rows: [(Vec<&str>, String); 6] = [
-            (vec!["recovery", "policy", "show"], get(policy_path)),
+        let rows: [(&str, Vec<&str>, String); 6] = [
             (
+                "recovery.policy.show",
+                vec!["recovery", "policy", "show"],
+                get(policy_path),
+            ),
+            (
+                "recovery.policy.set",
                 vec!["recovery", "policy", "set", "--public-key-file", &key_file],
                 post(policy_path, r#"{"keys":[]}"#),
             ),
-            (vec!["development", "status"], get("/local/v1/development")),
             (
+                "development.status",
+                vec!["development", "status"],
+                get("/local/v1/development"),
+            ),
+            (
+                "node.claim-info",
                 vec!["node", "claim-info", "--secret-out", &secret_path],
                 post(nv_stx_mgmt_api::auth::LOCAL_CLAIM_INFO_PATH, ""),
             ),
             (
+                "console.unregister",
                 vec!["console", "unregister", CB],
                 format!("DELETE {unregister} HTTP/1.1\r\nhost: localhost\r\n\r\n"),
             ),
-            (vec!["console", "renew", CB], post(&renew, "{}")),
+            (
+                "console.renew",
+                vec!["console", "renew", CB],
+                post(&renew, "{}"),
+            ),
         ];
-        for (argv, req) in rows {
+        // every agent.mgmt.local verb of LOCAL_VERBS has its DENY row here
+        let ids: std::collections::BTreeSet<&str> = rows.iter().map(|r| r.0).collect();
+        assert_eq!(ids, local_verbs_of("mgmt"));
+        for (_, argv, req) in rows {
             let (rc, env) = cli(&sock, &argv);
             let (st, problem) = oracle(&sock, &req);
             let ok = rc == exit_for(DENIED)
@@ -1015,6 +1168,13 @@ fn local_verbs_allow_and_deny_over_the_local_socket() {
             }
         });
     }
+    // the agent.mgmt.local verbs whose ALLOW LOCAL_VERBS says is driven: this one
+    let driven: std::collections::BTreeSet<&str> = LOCAL_VERBS
+        .iter()
+        .filter(|v| v.1 == "mgmt" && v.2.is_none())
+        .map(|v| v.0)
+        .collect();
+    assert_eq!(driven, ["recovery.policy.show"].into_iter().collect());
     let (rc, env) = cli(&sock, &["recovery", "policy", "show"]);
     let (st, body) = oracle(&sock, &get(policy_path));
     if !(rc == 0
@@ -1036,4 +1196,377 @@ fn local_verbs_allow_and_deny_over_the_local_socket() {
         failed.join("\n")
     );
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The command IDs [`LOCAL_VERBS`] gives the socket test `socket`.
+fn local_verbs_of(socket: &str) -> std::collections::BTreeSet<&'static str> {
+    LOCAL_VERBS
+        .iter()
+        .filter(|v| v.1 == socket)
+        .map(|v| v.0)
+        .collect()
+}
+
+/// One request on Unix socket `sock`, this test's own bytes: the status and the JSON body (`null` when none).
+fn unix_ask(sock: &std::path::Path, req: &[u8]) -> (u16, Value) {
+    use std::io::{Read, Write};
+    let mut u = std::os::unix::net::UnixStream::connect(sock).unwrap();
+    u.write_all(req).unwrap();
+    let mut out = String::new();
+    let _ = u.read_to_string(&mut out);
+    let (head, body) = out
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("oracle: no HTTP answer on {}: {out:?}", sock.display()));
+    (
+        head[9..12].parse().unwrap(),
+        serde_json::from_str(body).unwrap_or(Value::Null),
+    )
+}
+
+/// One local-socket DENY row: the CLI's exit and envelope against the oracle's status and problem; `Err` names what
+/// differs.
+fn local_deny(
+    id: &str,
+    (rc, env): (i32, &Value),
+    (st, problem): (u16, &Value),
+    kind: &str,
+    status: u16,
+) -> Result<(), String> {
+    let ok = rc == exit_for(kind)
+        && st == status
+        && env["ok"] == json!(false)
+        && env["error"]["kind"] == json!(kind)
+        && masked(env["error"]["problem"].clone()) == masked(problem.clone());
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "[DENY {id}] exit {rc} (want {} for {kind}), envelope {env}, oracle {st} (want {status}) {problem}",
+            exit_for(kind)
+        ))
+    }
+}
+
+/// S2.19 plan slice 15: the `agent.recovery.local` and `agent.admin.local` verbs over their real sockets (bound by
+/// `recovery::socket::bind` and `admin::bind` under a runtime directory, served by their own accept loops on the
+/// stack's claim host and a development-mode state machine opened as `lifecycle/serve.rs` opens it), the shipping CLI
+/// with `--socket`.
+/// - DENY (`agent.recovery.local`, any peer): `recovery status` with a recovery token the node never issued is 401
+///   (exit 3), the problem the oracle's own request with the same token gets (the session is verified first,
+///   socket.rs:325-331). The six other session verbs get the same 401 and exit 3, but their envelope carries no
+///   problem ([`RECOVERY_STDERR`], a product defect): their rows are held as [`OWED_VERBS`] entries. `recovery
+///   login` with a key no recovery policy names is 401 `AUZ_LOGIN_FAILED`, the problem the oracle's own challenge and
+///   signed session with the same key get, and no token file is written.
+/// - DENY (`agent.admin.local`, a non-root peer): `development enable|disable|rotate-mk|requalify`, `core update` and
+///   `trust reprovision` are 403 `MGT_LOCAL_ONLY_OPERATION` (exit 4), the oracle's problem.
+/// - Every ALLOW here is owed ([`LOCAL_VERBS`] and [`OWED_VERBS`] name why).
+#[test]
+fn recovery_and_admin_verbs_deny_over_their_sockets() {
+    use aws_lc_rs::signature::KeyPair as _;
+    use nv_stx_mgmt_api::recovery as rp;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::path::Path;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let d = stack::tmp_dir("recovery-admin");
+    let id = stack::node_identity(&d.join("node"));
+    let host = Arc::new(stack::bare_host(&id));
+    let run = d.join("run");
+    std::fs::create_dir_all(run.join("agent")).unwrap();
+    for p in [&run, &run.join("agent")] {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let gid = std::fs::metadata(&run).unwrap().gid();
+    let rl = crate::recovery::socket::bind(&run, gid).unwrap();
+    let recovery_sock = rl.path().to_path_buf();
+    let (h, handle) = (Arc::clone(&host), rt.handle().clone());
+    std::thread::Builder::new()
+        .name("node-e2e-recovery".to_owned())
+        .spawn(move || crate::recovery::socket::serve(&rl, &h, &handle))
+        .unwrap();
+    host.recovery.login.set_bound();
+    let al = crate::mgmt::admin::bind(&run).unwrap();
+    let admin_sock = al.path().to_path_buf();
+    let dev = stack::dev_mode(&id, &d);
+    std::thread::Builder::new()
+        .name("node-e2e-admin".to_owned())
+        .spawn(move || crate::mgmt::admin::serve(&al, &dev, None))
+        .unwrap();
+
+    // the files the verbs read: a recovery token the node never issued, a fresh Ed25519 key, a policy file
+    const UNKNOWN: &str = "nvx1v_unknown";
+    let token = d.join("recovery.token");
+    stack::write_secret(&token, &format!("{UNKNOWN}\n"));
+    let token = token.to_str().unwrap().to_owned();
+    let login_token = d.join("login.token");
+    let login_path = login_token.to_str().unwrap().to_owned();
+    let rng = aws_lc_rs::rand::SystemRandom::new();
+    let pkcs8 = aws_lc_rs::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let pair = aws_lc_rs::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    let key_file = d.join("recovery.key");
+    std::io::Write::write_all(
+        &mut std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&key_file)
+            .unwrap(),
+        pkcs8.as_ref(),
+    )
+    .unwrap();
+    let key_file = key_file.to_str().unwrap().to_owned();
+    let policy = d.join("policy.json");
+    std::fs::write(&policy, br#"{"generation":1}"#).unwrap();
+    let policy = policy.to_str().unwrap().to_owned();
+
+    let cli = |sock: &Path, argv: &[&str]| {
+        let argv = [argv, &["--socket", sock.to_str().unwrap()]].concat();
+        let ran = stack::run(stack::ctl_bin(), &d, &argv, None);
+        let env: Value = serde_json::from_str(&ran.stdout).unwrap_or_else(
+            |e| json!({"no_envelope": e.to_string(), "stdout": ran.stdout, "stderr": ran.stderr}),
+        );
+        (ran.code, env)
+    };
+    let mut failed: Vec<String> = Vec::new();
+
+    // agent.recovery.local: the oracle's request is the registry row's method and path with the same unknown token
+    let recovery_req = |op: &str, body: &str, extra: &str| {
+        let row = spec(op);
+        format!(
+            "{} {} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {UNKNOWN}\r\ncontent-type: \
+             application/json\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            row.method.as_str(),
+            row.path_template,
+            body.len()
+        )
+    };
+    let tf = ["--token-file", token.as_str()];
+    // the other six verbs of this socket are OWED_VERBS (RECOVERY_STDERR): their envelope carries no problem
+    let recovery_rows: [(&str, Vec<&str>, String); 1] = [(
+        "recovery.status",
+        [&["recovery", "status"][..], &tf].concat(),
+        recovery_req("recovery.get", "", ""),
+    )];
+    let mut driven: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for (vid, argv, req) in &recovery_rows {
+        driven.insert(*vid);
+        let (rc, env) = cli(&recovery_sock, argv);
+        let (st, problem) = unix_ask(&recovery_sock, req.as_bytes());
+        if let Err(e) = local_deny(vid, (rc, &env), (st, &problem), UNAUTH, 401) {
+            failed.push(e);
+        }
+    }
+    // recovery login: a key no policy names; the oracle runs the same challenge and signed session with that key
+    driven.insert("recovery.login");
+    let (rc, env) = cli(
+        &recovery_sock,
+        &[
+            "recovery",
+            "login",
+            "--key-file",
+            &key_file,
+            "--token-file",
+            &login_path,
+        ],
+    );
+    let digest = nv_stx_package::sha256(pair.public_key().as_ref());
+    let key_id = rp::key_id(&digest);
+    let post = |path: &str, body: &str| {
+        format!(
+            "POST {path} HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let challenge = json!({"key_id": key_id}).to_string();
+    let (st, ch) = unix_ask(
+        &recovery_sock,
+        post(spec("recovery.challenges.create").path_template, &challenge).as_bytes(),
+    );
+    assert_eq!(st, 201, "oracle: recovery challenge: {ch}");
+    let nonce: [u8; rp::NONCE_LEN] = rp::b64url_decode(ch["challenge"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let signature = pair.sign(&rp::login_message(
+        ch["audience"].as_str().unwrap(),
+        &nonce,
+        &digest,
+    ));
+    let session = json!({
+        "key_id": key_id,
+        "challenge": ch["challenge"],
+        "signature": rp::b64url_encode(signature.as_ref()),
+    })
+    .to_string();
+    let (st, problem) = unix_ask(
+        &recovery_sock,
+        post(spec("recovery.sessions.create").path_template, &session).as_bytes(),
+    );
+    if let Err(e) = local_deny("recovery.login", (rc, &env), (st, &problem), UNAUTH, 401) {
+        failed.push(e);
+    } else if problem["detail_code"] != json!("AUZ_LOGIN_FAILED") {
+        failed.push(format!(
+            "[DENY recovery.login] not AUZ_LOGIN_FAILED: {problem}"
+        ));
+    }
+    if login_token.exists() {
+        failed.push("[DENY recovery.login] a token file was written".to_owned());
+    }
+    assert_eq!(driven, local_verbs_of("recovery"));
+
+    // agent.admin.local: refused to a non-root peer before its body is read
+    let probe = stack::tmp_dir("uid");
+    let root = std::fs::metadata(&probe).unwrap().uid() == 0;
+    let _ = std::fs::remove_dir(&probe);
+    if root {
+        tracing::warn!(
+            "node e2e: run as root, the non-root DENY of the agent.admin.local verbs has no peer (NOT_AVAILABLE)"
+        );
+    } else {
+        let admin_req = |path: &str, body: &str| {
+            format!(
+                "POST {path} HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\n\
+                 idempotency-key: ik_nodee2eadminlocal0000001\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let reason = r#"{"reason":"node e2e"}"#;
+        let admin_rows: [(&str, Vec<&str>, String); 6] = [
+            (
+                "development.enable",
+                vec![
+                    "development",
+                    "enable",
+                    "--data-area",
+                    "node-e2e/area",
+                    "--reason",
+                    "node e2e",
+                ],
+                admin_req(
+                    "/local/v1/development/enable",
+                    r#"{"disposable_data_area":"node-e2e/area","reason":"node e2e"}"#,
+                ),
+            ),
+            (
+                "development.disable",
+                vec!["development", "disable", "--reason", "node e2e"],
+                admin_req("/local/v1/development/disable", reason),
+            ),
+            (
+                "development.rotate-mk",
+                vec!["development", "rotate-mk", "--reason", "node e2e"],
+                admin_req("/local/v1/identity/rotate-mk", reason),
+            ),
+            (
+                "development.requalify",
+                vec!["development", "requalify", "--reason", "node e2e"],
+                admin_req("/local/v1/development/requalify", reason),
+            ),
+            (
+                "core.update",
+                vec!["core", "update", "--artifact", STAGED_DIGEST],
+                admin_req(
+                    "/local/v1/core/update",
+                    &json!({"artifact": STAGED_DIGEST}).to_string(),
+                ),
+            ),
+            (
+                "trust.reprovision",
+                vec!["trust", "reprovision", "--file", &policy],
+                admin_req("/local/v1/trust/reprovision", r#"{"generation":1}"#),
+            ),
+        ];
+        let ids: std::collections::BTreeSet<&str> = admin_rows.iter().map(|r| r.0).collect();
+        assert_eq!(ids, local_verbs_of("admin"));
+        for (vid, argv, req) in &admin_rows {
+            let (rc, env) = cli(&admin_sock, argv);
+            let (st, problem) = unix_ask(&admin_sock, req.as_bytes());
+            match local_deny(vid, (rc, &env), (st, &problem), DENIED, 403) {
+                Err(e) => failed.push(e),
+                Ok(()) if problem["detail_code"] != json!("MGT_LOCAL_ONLY_OPERATION") => {
+                    failed.push(format!(
+                        "[DENY {vid}] not MGT_LOCAL_ONLY_OPERATION: {problem}"
+                    ));
+                }
+                Ok(()) => {}
+            }
+        }
+    }
+    drop(rt);
+    assert!(
+        failed.is_empty(),
+        "{} recovery/admin cases failed:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+    drop(id);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// S2.19 plan slice 15, against the shipping CLI's own command table (`nv-stxctl schema`, an oracle independent of
+/// these tables): every command of the backfill's families ([`BACKFILL_FAMILIES`], and every `local` command) has
+/// table rows (a row's argv starts with its words) or a [`LOCAL_VERBS`] entry, or else an [`OWED_VERBS`] entry, never
+/// both; every [`LOCAL_VERBS`] and [`OWED_VERBS`] entry names such a command.
+#[test]
+fn every_backfill_verb_has_rows_or_an_owed_entry() {
+    let d = stack::tmp_dir("schema");
+    let ran = stack::run(stack::ctl_bin(), &d, &["schema"], None);
+    assert_eq!(ran.code, 0, "nv-stxctl schema: {}", ran.stderr);
+    let doc: Value = serde_json::from_str(&ran.stdout).unwrap();
+    let mut family: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    let mut missing: Vec<String> = Vec::new();
+    // under the default `--output agent` the document is the envelope's result
+    let commands = doc["commands"]
+        .as_array()
+        .or_else(|| doc["result"]["commands"].as_array())
+        .unwrap_or_else(|| panic!("nv-stxctl schema printed no commands array"));
+    for c in commands {
+        let id = c["id"].as_str().unwrap();
+        if !(c["transport"] == json!("local")
+            || BACKFILL_FAMILIES.iter().any(|p| id.starts_with(p)))
+        {
+            continue;
+        }
+        family.insert(id);
+        let words: Vec<&str> = c["words"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w.as_str().unwrap())
+            .collect();
+        let rows = TABLES
+            .iter()
+            .flat_map(|t| t.iter())
+            .any(|r| r.argv.len() >= words.len() && r.argv[..words.len()] == words[..])
+            || LOCAL_VERBS.iter().any(|v| v.0 == id);
+        let owed = OWED_VERBS.iter().any(|v| v.0 == id);
+        match (rows, owed) {
+            (false, false) => missing.push(format!("{id}: no rows and no OWED_VERBS entry")),
+            (true, true) => missing.push(format!("{id}: rows and an OWED_VERBS entry")),
+            _ => {}
+        }
+    }
+    for v in LOCAL_VERBS
+        .iter()
+        .map(|v| v.0)
+        .chain(OWED_VERBS.iter().map(|v| v.0))
+    {
+        if !family.contains(v) {
+            missing.push(format!(
+                "{v}: named here, not a backfill-family command of nv-stxctl schema"
+            ));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&d);
+    assert!(
+        missing.is_empty(),
+        "{} backfill verbs ({} in the families):\n{}",
+        missing.len(),
+        family.len(),
+        missing.join("\n")
+    );
 }
