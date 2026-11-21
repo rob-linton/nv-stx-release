@@ -4344,7 +4344,7 @@ mod slot_tests {
 
 #[cfg(test)]
 mod pool_tests {
-    use super::ExecPool;
+    use super::{ExecPool, interleaved};
 
     /// D9-4c: concurrent relays go to different sessions, a freed session is picked next, and with one session both
     /// relays share it (they then queue on its one exec slot). The keys half, a token admitted only on the session
