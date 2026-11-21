@@ -180,6 +180,29 @@
         ],
         "type": "object"
       },
+      "BackupCheckpointView": {
+        "additionalProperties": false,
+        "description": "One checkpoint as the kernel holds it (S4.18 T2-1d-3b, API-B21; SEAM-24 §3.3 Checkpoint): its ID, its sequence and the barrier's PD TSO as decimal strings, kind full, and state open, accepted, rejected or abandoned. code names the SEAM-20 code that ended a rejected or abandoned checkpoint; manifest_digest (the manifest commitment, hex) and accepted_commit_ts (the A-commit's start TSO) are present exactly when accepted",
+        "properties": {
+          "accepted_commit_ts": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "barrier_ts": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "checkpoint_id": { "pattern": "^ck_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "code": { "pattern": "^[A-Z][A-Z0-9_]{0,63}$", "type": "string" },
+          "kind": { "enum": ["full"], "type": "string" },
+          "manifest_digest": { "pattern": "^[0-9a-f]{64}$", "type": "string" },
+          "seq": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "state": { "enum": ["open", "accepted", "rejected", "abandoned"], "type": "string" }
+        },
+        "required": ["checkpoint_id", "seq", "kind", "barrier_ts", "state"],
+        "type": "object"
+      },
+      "BackupCreate": {
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/backups (S4.18 T2-1d-3b, API-B21; SEAM-24 §3.7.2): the backup policy of this namespace whose next Full checkpoint opens. Unknown members are refused",
+        "properties": { "policy_id": { "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" } },
+        "required": ["policy_id"],
+        "type": "object"
+      },
       "BackupPolicyCreate": {
         "additionalProperties": false,
         "description": "POST /v1/namespaces/{namespace_id}/backup-policies (S4.18 B4, API-B21; SEAM-24 §3.5 BackupPolicy, §3.9 DestinationProfile): one backup policy and its destination. Only destination kind development_loopback is accepted, and only on a node whose storage runs in development mode (BAK_DESTINATION_NOT_QUALIFIED otherwise). interval_s is the checkpoint interval (300..604800 s) and verify_every_s the verification period (at least 1)",
@@ -5141,6 +5164,117 @@
         "x-nv-stx-roles": [],
         "x-nv-stx-route-class": "ProductDispatch"
       }
+    },
+    "/v1/namespaces/{namespace_id}/backups": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "namespaces.backups.create",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/BackupCreate" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/BackupCheckpointView" } }
+            },
+            "description": "The checkpoint is open and its build started: its ID, sequence, kind, barrier and state open (or the replay of the same key and body)",
+            "headers": {
+              "Location": {
+                "description": "the checkpoint's URL, `/v1/namespaces/{namespace_id}/backups/{checkpoint_id}`",
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "412": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Open an on-demand Full checkpoint of one of the namespace's backup policies (S4.18 T2-1d-3b; SEAM-24 §3.7.2, §3.18; SEAM-17 §3.2 ProductDispatch(Backup), CP-005). Backups cover inline, unencrypted namespaces; others are refused until slice e (ERR_FEATURE_PLANNED, nothing written). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only: a caller that is not the tenant's active root, a policy of another namespace and an unknown policy are the same 404. CP-005 forwards metadata.backup.open to storage, whose kernel opens the policy's ticket at a barrier (seq = accepted + 1, kind full) with its T1 audit row and idempotency record in one transaction, then starts the build on CP-005's recovery session without waiting for it. Another open checkpoint of the policy refuses the request (412 ERR_REVISION_CONFLICT; nothing written). Idempotency-Key is required; a replay answers the first 202",
+        "x-nv-stx-action": "mgmt:namespaces.backups.create",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B21",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 512,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
+    },
+    "/v1/namespaces/{namespace_id}/backups/{checkpoint_id}": {
+      "get": {
+        "operationId": "namespaces.backups.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/BackupCheckpointView" } }
+            },
+            "description": "The checkpoint's state, sequence, kind and barrier"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "One checkpoint of the namespace as the kernel holds it (S4.18 T2-1d-3b; SEAM-24 §3.3, §3.18; SEAM-17 §3.2 ProductDispatch(Backup), CP-005 forwarding metadata.backup.get). Backups cover inline, unencrypted namespaces; others are refused until slice e. Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only: a caller that is not the tenant's active root, a checkpoint of another namespace and an unknown checkpoint are the same 404. Read-only, not audited. state is open, accepted, rejected or abandoned (the last two with the code that ended it); an accepted checkpoint also names its manifest digest and the acceptance's commit timestamp",
+        "x-nv-stx-action": "mgmt:namespaces.backups.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B21",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "checkpoint_id",
+          "required": true,
+          "schema": { "pattern": "^ck_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
     },
     "/v1/namespaces/{namespace_id}/buckets": {
       "get": {
