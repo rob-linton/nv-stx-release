@@ -745,6 +745,8 @@ impl MetadataAuthority for Mem {
             || scope.purpose() == nv_stx_metadata::authority::ScopePurpose::BudgetGrantAdmin
             || nv_stx_metadata::admin_audit::is_system_role_binding_admin(scope)
             || scope.purpose() == nv_stx_metadata::authority::ScopePurpose::IngressGroupsWrite
+            // (S3.6 slice 1a) and so does a TenantCreate transaction
+            || scope.purpose() == nv_stx_metadata::authority::ScopePurpose::TenantCreate
             // (S85) and so does a BindingState transaction
             || scope.purpose() == nv_stx_metadata::authority::ScopePurpose::BindingState
         {

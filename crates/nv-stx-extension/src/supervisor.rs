@@ -265,6 +265,17 @@ pub trait LiveWorker: Send {
         let _ = (query, deadline);
         Err(ExtError::ProviderUnavailable)
     }
+    /// (S2.9 G3) Runs the worker's `config.options` callback on `query` within `deadline` (SEAM-16 §3.22.5, SEAM-17
+    /// §3.16.7). `Ok` is a page within the bounds and the query's `page_size`; every `Err` is an unavailable resolver,
+    /// never an empty page. A worker whose wire cannot carry it answers `EXT_PROVIDER_UNAVAILABLE` (the default).
+    fn config_options(
+        &mut self,
+        query: &crate::rpc::callback::OptionsQuery,
+        deadline: Duration,
+    ) -> Result<crate::rpc::callback::OptionsPage, ExtError> {
+        let _ = (query, deadline);
+        Err(ExtError::ProviderUnavailable)
+    }
     fn kill(&mut self);
 }
 
@@ -723,6 +734,25 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
     ) -> Result<crate::rpc::callback::ValidateVerdict, ExtError> {
         self.serve(key, config, None, None, None, deadline, |w, d| {
             w.config_validate(query, d)
+        })
+    }
+
+    /// (S2.9 G3) Runs the `config.options` callback on `query` on the worker for `key`, as
+    /// [`Self::validate_configured`] runs `config.validate`: started or replaced first when needed, launched with
+    /// `config` as its configuration.
+    ///
+    /// # Errors
+    /// `ProviderUnavailable` when no worker for `key` can run now; the worker's own error otherwise. Every `Err` is an
+    /// unavailable resolver for the caller, never an empty page (SEAM-16 §3.22.5).
+    pub fn options_configured(
+        &self,
+        key: &WorkerKey,
+        config: &BindingConfigOffer,
+        query: &crate::rpc::callback::OptionsQuery,
+        deadline: Duration,
+    ) -> Result<crate::rpc::callback::OptionsPage, ExtError> {
+        self.serve(key, config, None, None, None, deadline, |w, d| {
+            w.config_options(query, d)
         })
     }
 
@@ -1317,6 +1347,15 @@ impl LiveWorker for crate::sandbox::local_dev::LocalDevWorker {
         crate::sandbox::local_dev::LocalDevWorker::config_validate(self, query, deadline)
     }
 
+    // S2.9 G3: and the options callback
+    fn config_options(
+        &mut self,
+        query: &crate::rpc::callback::OptionsQuery,
+        deadline: Duration,
+    ) -> Result<crate::rpc::callback::OptionsPage, ExtError> {
+        crate::sandbox::local_dev::LocalDevWorker::config_options(self, query, deadline)
+    }
+
     fn usage(&self) -> InvocationUsage {
         crate::sandbox::local_dev::LocalDevWorker::last_usage(self)
     }
@@ -1481,6 +1520,15 @@ impl LiveWorker for crate::sandbox::unit_launch::UnitWorker {
         deadline: Duration,
     ) -> Result<crate::rpc::callback::ValidateVerdict, ExtError> {
         crate::sandbox::unit_launch::UnitWorker::config_validate(self, query, deadline)
+    }
+
+    // S2.9 G3: and the binding scope's `config.options` callback
+    fn config_options(
+        &mut self,
+        query: &crate::rpc::callback::OptionsQuery,
+        deadline: Duration,
+    ) -> Result<crate::rpc::callback::OptionsPage, ExtError> {
+        crate::sandbox::unit_launch::UnitWorker::config_options(self, query, deadline)
     }
 
     fn usage(&self) -> InvocationUsage {

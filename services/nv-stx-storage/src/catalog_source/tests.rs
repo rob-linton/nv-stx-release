@@ -374,6 +374,112 @@ fn q150_p3_2_a_multi_holder_catalog_is_no_process_fallback_and_no_catalog_still_
     );
 }
 
+/// S6.24 slice 2's gate flip, the product start (`bench_ack::catalog_fallback` over a root-signed catalog):
+/// - ALLOW: one `holders[]` row and an Enabled bucket: its PUTs take an early place (one-sync, versioned at `T`), its
+///   Completes take two-sync; a bucket of the same catalog changed to Enabled at run time is lifted by its known commit;
+/// - DENY: a Suspended bucket of the same start is two-sync;
+/// - DENY: two `holders[]` rows: no process fallback (q150 P3-2: the membership record decides one-sync peers), but
+///   every versioned bucket takes two-sync, the Enabled one's PUTs included, and no run-time change lifts.
+#[cfg(feature = "data-path")]
+#[test]
+fn s624_slice2_a_product_start_keeps_an_enabled_bucket_one_sync_on_one_holder_only() {
+    use crate::exec::bench_ack::{catalog_fallback, object_meta_gate, versioning_drain};
+    use nv_stx_metadata::records::policy_state::Versioning;
+    use nv_stx_types::id::{BucketId, InstanceId};
+    let c = cluster();
+    let holder = |n: u8| {
+        serde_json::json!({
+            "node": NodeId::from_bytes([n; 16]).unwrap().to_text(),
+            "instance": InstanceId::from_bytes([n.wrapping_add(0x20); 16]).unwrap().to_text(),
+            "instance_generation": 1,
+        })
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let (enabled, suspended, changed) = (
+        BucketId::from_bytes([0x0B; 16]).unwrap(),
+        BucketId::from_bytes([0x0C; 16]).unwrap(),
+        BucketId::from_bytes([0x0D; 16]).unwrap(),
+    );
+    for (tag, holders, one_holder) in [
+        ("s624-one", vec![holder(0x4C)], true),
+        ("s624-two", vec![holder(0x4C), holder(0x4D)], false),
+    ] {
+        let mut d = doc();
+        d["holders"] = serde_json::Value::Array(holders);
+        let (dir, cfg) = scratch(tag, 5);
+        std::fs::write(&cfg.path, c.sign_doc(5, &d)).unwrap();
+        let s = stand_ins(Some(&cfg), &c.bundle);
+        assert!(matches!(s, ProductStandIns::Catalog(_)), "harness: {s:?}");
+        let f = rt.block_on(catalog_fallback(
+            true,
+            &s,
+            std::time::Duration::from_secs(1),
+            |_| async {
+                Ok::<_, nv_stx_errors::NvStxError>(vec![
+                    (vec![0x0B; 16], Versioning::Enabled as i32),
+                    (vec![0x0C; 16], Versioning::Suspended as i32),
+                    (vec![0x0D; 16], Versioning::Unversioned as i32),
+                ])
+            },
+        ));
+        let ack = object_meta_gate(None, true).expect("on");
+        f.apply(&ack);
+        let place = |b: BucketId| {
+            ack.admit(b, b"k").map(|t| {
+                ack.finish(&t);
+            })
+        };
+        let lifted = rt
+            .block_on(versioning_drain(
+                Some(&ack),
+                true,
+                changed,
+                nv_stx_errors::Deadline::after(
+                    std::time::Instant::now(),
+                    std::time::Duration::from_millis(200),
+                ),
+            ))
+            .unwrap()
+            .expect("a change to hold")
+            .lift(Versioning::Enabled);
+        if one_holder {
+            assert_eq!(f.process, None);
+            assert_eq!(
+                (f.buckets.clone(), f.puts_only.clone()),
+                (vec![suspended], vec![enabled])
+            );
+            // ALLOW: the Enabled bucket's PUTs are one-sync, its Completes two-sync
+            assert!(
+                place(enabled).is_some(),
+                "Enabled took two-sync on one holder"
+            );
+            assert!(ack.puts_only(enabled));
+            // ALLOW: the run-time change's known commit lifted its bucket
+            assert!(lifted, "one holder: not lifted");
+            assert!(place(changed).is_some());
+            // DENY: Suspended
+            assert!(place(suspended).is_none(), "Suspended took an early place");
+        } else {
+            // q150 P3-2: the membership record, not the catalog's count, decides one-sync peers: no process fallback;
+            // the count still keeps every versioned bucket two-sync (`OneSyncFallback::of_membership`)
+            assert!(f.process.is_none(), "two holders: no process fallback");
+            assert!(f.puts_only.is_empty());
+            assert!(
+                f.buckets.contains(&enabled),
+                "two holders: Enabled not two-sync"
+            );
+            // DENY: every PUT two-sync, the Enabled bucket's included, and no lift
+            assert!(place(enabled).is_none(), "Enabled one-sync on two holders");
+            assert!(!lifted, "two holders: lifted");
+            assert!(place(changed).is_none());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// S6.23 M9-1, part (3) guard (the window stays SHUT in a product build; the SEAM-03 owner's D3-a condition 3). Over a
 /// root-signed catalog: one `holders[]` row and no membership record keeps today's one-sync (no process fallback, no
 /// lease, an early place); one row with a declared, joined lease keeps one-sync and the lease is held. q150 P3-2 (the

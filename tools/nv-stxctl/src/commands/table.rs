@@ -4152,6 +4152,10 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "PluginBindingConfig",
     ),
     (
+        "namespaces.buckets.plugin_bindings.config_options.query",
+        "PluginBindingConfigOptionsPage",
+    ),
+    (
         "namespaces.buckets.plugin_bindings.get",
         "PluginBindingView",
     ),
@@ -4228,6 +4232,8 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "MembershipMemberChanged",
     ),
     ("system.role_bindings.create", "RoleBindingView"),
+    // S3.6 slice 1a
+    ("tenants.create", "TenantCreated"),
 ];
 
 /// A value form.

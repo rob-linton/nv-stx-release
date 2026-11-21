@@ -195,6 +195,14 @@ pub const ACTION_TENANTS_USERS_S3_CREDENTIALS_CREATE: &str =
 /// grant, which CP-019 opens in the write's own transaction only while the SystemFirstGrant marker is absent.
 pub const ACTION_SYSTEM_ROLE_BINDINGS_CREATE: &str = "mgmt:system.role_bindings.create";
 
+/// (S3.6 slice 1a, EN-D2-07; nv-stx7's SEAM-14 owner ruling of 19 November 2026, condition 1: §3.9 row 1 "tenant
+/// lifecycle", ADMIN §2 L87) A tenant's creation, `POST /v1/tenants`: `mgmt:` + SEAM-17's generated `tenants.create`.
+/// Scope System, system-only (a tenant-home principal, any tenant's root included, never holds it, INV-AUZ-17). Held by
+/// the built-in `system.super-admin` alone, through an Active System-scope binding; the system-home root's implicit
+/// `system.infrastructure-admin` does NOT hold it. Evaluated as the System grant is: storage's `internal.auz.evaluate`
+/// decision inside CP-019's write transaction, under the sealed grant the kernel's write mint consumes.
+pub const ACTION_TENANTS_CREATE: &str = "mgmt:tenants.create";
+
 /// (S4.19 T3 user grant; nv-stx7's SEAM-14 owner ruling and nv-stx3's SEAM-17 route ruling of 18 November 2026) A
 /// tenant user's per-namespace grants, `PATCH /v1/tenants/{tenant_id}/users/{user_id}/limits`: `mgmt:` + SEAM-17
 /// `tenants.users.limits.update`. Scope Tenant, not system-only. Held by the built-in `tenant.admin` alone (the tenant's
@@ -504,6 +512,16 @@ pub static ACTIONS: &[ActionRow] = &[
         separation_of_duties: false,
         data_access: false,
     },
+    // (S3.6 slice 1a, nv-stx7's ruling condition 1) the request names the new tenant's name only; no reason is ruled
+    ActionRow {
+        id: ACTION_TENANTS_CREATE,
+        scope_kind: ScopeKind::System,
+        system_only: true,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
     ActionRow {
         id: ACTION_NAMESPACE_JOBS_CREATE,
         scope_kind: ScopeKind::Namespace,
@@ -536,8 +554,8 @@ pub const ROLE_SYSTEM_INFRASTRUCTURE_ADMIN: [u8; 16] =
 /// `0x0103` (row 3, `system.infrastructure-admin`), `0x010B` (row 11) and `0x010D` (row 13) are (nv-stx7's SEAM-14
 /// ruling C). It holds catalogue actions only, never a wildcard: today `mgmt:tenants.limits.update`, (S4.2-C)
 /// `mgmt:system.role_bindings.create`, (S4.19 T1 slice 5) the tenant reads `mgmt:tenants.get` / `.list`, (slice 6)
-/// the namespace reads `mgmt:tenants.namespaces.list` / `mgmt:namespaces.get`, and (S5.8 slice 3)
-/// `mgmt:system.ingress_groups.read` and `.write`.
+/// the namespace reads `mgmt:tenants.namespaces.list` / `mgmt:namespaces.get`, (S5.8 slice 3)
+/// `mgmt:system.ingress_groups.read` and `.write`, and (S3.6 slice 1a) `mgmt:tenants.create`.
 pub const ROLE_SYSTEM_SUPER_ADMIN: [u8; 16] =
     [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x01];
 
@@ -637,6 +655,7 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
         scope_kind: ScopeKind::System,
         system_only: true,
         // (S4.19 T1 slice 5) plus the SEAM-14 §3.22 tenant reads, every tenant; (slice 6) and the namespace reads;
+        // (slice 6) and the namespace reads; (S3.6 slice 1a) the tenant create;
         // (SEAM-06 §3.15.5) plus the time policy's read and change, the change to this role alone (nv-stx7's ruling)
         actions: &[
             ACTION_TENANT_LIMITS_UPDATE,
@@ -655,6 +674,7 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
             ACTION_SYSTEM_INGRESS_GROUPS_WRITE,
             ACTION_SYSTEM_TIME_POLICY_READ,
             ACTION_SYSTEM_TIME_POLICY_UPDATE,
+            ACTION_TENANTS_CREATE,
         ],
         never_combined_with: &[],
     },

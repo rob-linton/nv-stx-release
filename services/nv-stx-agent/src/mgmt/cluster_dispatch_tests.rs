@@ -1218,6 +1218,115 @@ fn s27g_config_routes_refuse_a_missing_if_match_and_conceal_bad_ids() {
     );
 }
 
+/// (S2.9 G3) The config options query of binding `binding` (its text) for `field`: its row, params and a request with
+/// `if_match`, `key` and `body`.
+fn options_outer(
+    s: &VerifiedClusterSession,
+    binding: &str,
+    field: &str,
+    if_match: Option<&'static str>,
+    key: Option<&'static str>,
+    body: &'static [u8],
+) -> Result<DispatchRequest, Refused> {
+    let path: &'static str = Box::leak(
+        format!("{BINDING_ITEM}/{binding}/config-options/{field}/queries").into_boxed_str(),
+    );
+    let (row, p) = nv_stx_mgmt_api::route::resolve("POST", path).unwrap();
+    assert_eq!(
+        row.operation.0,
+        "namespaces.buckets.plugin_bindings.config_options.query"
+    );
+    assert_eq!(
+        (row.revision, row.idempotency),
+        (RevisionRule::None, IdempotencyRule::NotApplicable)
+    );
+    outer_request(
+        s,
+        &RouteInput {
+            row,
+            path,
+            params: &p,
+            if_match: Ok(if_match),
+            idempotency_key: Ok(key),
+            body,
+            query: None,
+        },
+        &rid(),
+        0,
+    )
+}
+
+/// S2.9 G3, ALLOW (tenancy): the config options query targets exactly `[home tenant, namespace, bucket]`, with the
+/// binding (canonical text) then the field as field 6, the body unread, and no idempotency binding or If-Match: a read
+/// is never keyed (a stray Idempotency-Key or If-Match header is not carried).
+#[test]
+fn s29_g3_the_options_route_targets_the_callers_own_binding() {
+    let bd = BindingId::from_bytes([0xBD; 16]).unwrap();
+    let body = br#"{"search":"obs","page_size":20}"#;
+    let o = options_outer(
+        &session(),
+        &bd.to_text(),
+        "mode",
+        Some("\"r3\""),
+        Some(KEY),
+        body,
+    )
+    .unwrap();
+    assert_eq!(
+        o.operation,
+        "namespaces.buckets.plugin_bindings.config_options.query"
+    );
+    let kinds: Vec<i32> = o.target_chain.iter().map(|s| s.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            ScopeKind::Tenant as i32,
+            ScopeKind::Namespace as i32,
+            ScopeKind::Bucket as i32,
+        ]
+    );
+    assert_eq!(o.target_chain[0].id, TENANT.to_vec());
+    assert!(o.target_chain.iter().all(|s| s.id != [0xBD; 16].to_vec()));
+    assert_eq!(
+        o.path_params,
+        [
+            dispatch::PathParam {
+                name: "plugin_binding_id".into(),
+                value: bd.to_text(),
+            },
+            dispatch::PathParam {
+                name: "field_id".into(),
+                value: "mode".into(),
+            },
+        ]
+    );
+    assert!(o.idempotency.is_none() && o.if_match.is_none());
+    assert_eq!(o.body, body.to_vec());
+    assert!(dispatch::check_request(&o).is_ok());
+}
+
+/// S2.9 G3, DENY (tenancy): a malformed or another kind's binding ID and a system principal are the concealed
+/// not-found; nothing is built, so nothing is sent.
+#[test]
+fn s29_g3_the_options_route_conceals_bad_ids_and_other_principals() {
+    let bd = BindingId::from_bytes([0xBD; 16]).unwrap().to_text();
+    let concealed = Refused::Code(err::ERR_CONCEALED_NOT_FOUND);
+    let cb = bd.replacen("bd_", "cb_", 1);
+    for bad in ["bd_zzzzzzzzzzzzzzzzzzzzzzzzzz", cb.as_str()] {
+        assert_eq!(
+            options_outer(&session(), bad, "mode", None, None, b"{}").unwrap_err(),
+            concealed,
+            "{bad}"
+        );
+    }
+    let mut system = session();
+    system.principal_home = PrincipalHome::System;
+    assert_eq!(
+        options_outer(&system, &bd, "mode", None, None, b"{}").unwrap_err(),
+        concealed
+    );
+}
+
 /// The read route of binding `binding` (its text): a request with `if_match` and `key` as the headers gave them.
 fn binding_read_outer(
     s: &VerifiedClusterSession,

@@ -110,6 +110,13 @@ retire-census-mint = []
 # feature). Granted to nv-stx-storage alone in SEAM-01 `[kernel-features]`; check-layers refuses any other enabler and
 # any other draw site of the pair
 bootstrap-mint = ["object"]
+# S3.6 slice 1a (nv-stx's SEAM-02 rulings Q1 and Q2 of 19 November 2026): the tenant-create funnel [`tenant_create`],
+# the one place a later TenantId 0x0001 is drawn (with its root PrincipalId 0x000F, in the same draw), inside the mint of
+# the sealed grant one CP-023-forwarded `metadata.tenant.create` writes under. The storage marker admits TenantKind
+# under this feature too; its draw fn is not the bootstrap funnel's. Granted to nv-stx-storage alone in SEAM-01
+# `[kernel-features]`, enabled only by its `provider-cp-019` feature; check-layers refuses any other enabler, draw site
+# and caller
+tenant-create-mint = ["object"]
 
 [dependencies]
 nv-stx-types = { workspace = true, features = ["mint-context", "mint-ids"] }
