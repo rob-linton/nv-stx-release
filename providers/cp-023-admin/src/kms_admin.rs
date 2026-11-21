@@ -8,7 +8,8 @@
 //! KMS verifies the assertion itself; CP-023 adds no authority.
 //!
 //! - **Field gate** ([`gate`], R1b (3)), before any route runs: one table row per key route, each naming exactly one
-//!   op ([`KEY_ROUTES`]: `namespaces.keys.list` and `namespaces.keys.get` → `0x0228`). `kms_admin` on any other
+//!   op ([`KEY_ROUTES`]: `namespaces.keys.list` and `namespaces.keys.get` → `0x0228`, `namespaces.keys.rotate` →
+//!   `0x0220`, `namespaces.keys.revoke` → `0x0222`; the last two are keyed, [`kms_request_id`]). `kms_admin` on any other
 //!   operation is refused (`ERR_MALFORMED_MESSAGE`: the host never sends it there); a key route without it, or with an
 //!   op that is not its row's, is `AUZ_DENIED` (no authorization was carried for this op).
 //! - **Bounds** (R1b (4)): the body at most `nv_stx_kms_proto::admin::MAX_OP_BODY` and the assertion at most
@@ -63,11 +64,48 @@ pub const KEYS_LIST_OPERATION: &str = "namespaces.keys.list";
 /// The key item route's operation (the registry row's).
 pub const KEYS_GET_OPERATION: &str = "namespaces.keys.get";
 
+/// The key rotation route's operation (the registry row's; S4.14 PR B).
+pub const KEYS_ROTATE_OPERATION: &str = "namespaces.keys.rotate";
+
+/// The key revocation route's operation (the registry row's; S4.14 PR B).
+pub const KEYS_REVOKE_OPERATION: &str = "namespaces.keys.revoke";
+
 /// R1b (3): one row per cluster key route, each naming exactly one SEAM-22 §3.19 op.
 pub const KEY_ROUTES: &[(&str, u32)] = &[
     (KEYS_LIST_OPERATION, kms::OP_GET_KEY),
     (KEYS_GET_OPERATION, kms::OP_GET_KEY),
+    (KEYS_ROTATE_OPERATION, kms::OP_ROTATE_KEY),
+    (KEYS_REVOKE_OPERATION, kms::OP_REVOKE_KEY),
 ];
+
+/// The key routes that change key state: their registry rows require an `Idempotency-Key`, and their
+/// `KmsAdminRequest.request_id` is [`kms_request_id`]'s, never the dispatch's own request ID.
+pub const KEYED_KEY_ROUTES: &[&str] = &[KEYS_ROTATE_OPERATION, KEYS_REVOKE_OPERATION];
+
+/// The domain label of [`kms_request_id`].
+const KMS_REQUEST_ID_DOMAIN: &[u8] = b"nv-stx.cp-023.kms-admin.request-id.v1";
+
+/// (S4.14 PR B) The SEAM-22 `KmsAdminRequest.request_id` of a keyed key route: the first 16 bytes of SHA-256(domain ‖
+/// 0x00 ‖ principal ID ‖ operation ‖ 0x00 ‖ the SEAM-20 key fingerprint the agent bound in field 9). One principal's
+/// retry with the same `Idempotency-Key` on the same route names the same KMS request, so nv-stx-kms answers what it
+/// committed (SEAM-22 §3.10 `RequestDedup`; a reused key with another body is its conflict); another key, route or
+/// principal names another. `None` without a binding (the route then refuses: a keyed route always carries one) or for
+/// an all-zero result.
+#[must_use]
+pub fn kms_request_id(request: &DispatchRequest) -> Option<Vec<u8>> {
+    let binding = request.idempotency.as_ref()?;
+    let fingerprint = binding.fingerprint()?;
+    let principal = request.principal.as_ref()?;
+    let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+    ctx.update(KMS_REQUEST_ID_DOMAIN);
+    ctx.update(&[0]);
+    ctx.update(&principal.principal_id);
+    ctx.update(request.operation.as_bytes());
+    ctx.update(&[0]);
+    ctx.update(&fingerprint);
+    let id = ctx.finish().as_ref()[..16].to_vec();
+    id.iter().any(|b| *b != 0).then_some(id)
+}
 
 /// The relay route on the KMS card's `agent.mgmt` (SEAM-17 §3.21.3; the agent's `kms_relay::ADMIN_REQUESTS_PATH`).
 pub const ADMIN_REQUESTS_PATH: &str = "/v1/system/kms/admin-requests";
@@ -537,9 +575,19 @@ pub fn route(mut request: DispatchRequest, relay: &dyn KmsRelay) -> DispatchResp
         );
         return problem(err::ERR_DEPENDENCY_UNAVAILABLE, &request);
     };
+    // S4.14 PR B: a keyed route's KMS request is named by the caller's Idempotency-Key, so a retry is deduplicated by
+    // the KMS (SEAM-22 RequestDedup); a keyed route without its binding is not the host's request (ERR_MALFORMED_MESSAGE)
+    let request_id = if KEYED_KEY_ROUTES.contains(&request.operation.as_str()) {
+        match kms_request_id(&request) {
+            Some(id) => id,
+            None => return problem(err::ERR_MALFORMED_MESSAGE, &request),
+        }
+    } else {
+        request.request_id.clone()
+    };
     let mut msg = KmsAdminRequest {
         admin_version: kms::ADMIN_VERSION,
-        request_id: request.request_id.clone(),
+        request_id,
         principal: Some(principal),
         // moved, never copied: the hop keeps no second copy of the assertion
         authorization_assertion: std::mem::take(&mut hop.authorization_assertion),

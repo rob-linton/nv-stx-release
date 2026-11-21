@@ -112,6 +112,12 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             plugin_binding::OP_BINDING_CONFIG_UPDATE,
         ),
+        // S2.9 G3: the bucket owner's binding config options query (a read)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            plugin_binding::OP_BINDING_CONFIG_OPTIONS,
+        ),
         // the bucket owner's read of one binding (ADMIN §5 L167; nv-stx5's SEAM-03 conditions of 19 November 2026)
         (
             HOST_METHOD_METADATA_DISPATCH,
@@ -123,6 +129,17 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             HOST_METHOD_METADATA_DISPATCH,
             CP_023,
             tenant_installation::OP_INSTALLATION_CREATE,
+        ),
+        // S2.7 task 3 lend: the tenant root's installation enable and disable
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenant_installation::OP_INSTALLATION_ENABLE,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenant_installation::OP_INSTALLATION_DISABLE,
         ),
         // S3.6 task 1: the tenant root's installation get and list (read-only, owner-checked by CP-019)
         (
@@ -177,8 +194,25 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             backups::CP_005,
             dispatch::OPERATION_BACKUP_GET,
         ),
-        // (S4.18 B3a) the repository read, relayed by CP-005 only inside an open verify; a dev-gate build only
-        #[cfg(feature = "dev-gate")]
+        // (S4.18 T4-1c) the owner's restore create, read and abort, relayed by CP-005 only, each inside its own route
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            restores::CP_005,
+            dispatch::OPERATION_RESTORE_CREATE,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            restores::CP_005,
+            dispatch::OPERATION_RESTORE_GET,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            restores::CP_005,
+            dispatch::OPERATION_RESTORE_ABORT,
+        ),
+        // (S4.18 B3a) the repository read, relayed by CP-005 only inside an open verify; (F1) a `backup-loopback` build
+        // only (`dev-gate` implies it)
+        #[cfg(feature = "backup-loopback")]
         (
             nv_stx_mgmt_api::scc::HOST_METHOD_REPOSITORY_GET,
             repository_get::CP_005,
@@ -198,6 +232,20 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             HOST_METHOD_METADATA_DISPATCH,
             CP_023,
             system_role_binding::OP_SYSTEM_ROLE_BINDING_CREATE,
+        ),
+        // (S3.6 slice 1a) a super administrator's tenant create (CP-019 decides it on the locked System rows; the
+        // tenant and its root are drawn in the kernel's TenantCreate grant), with its T2 audit event
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenant_create::OP_TENANT_CREATE,
+        ),
+        // (S3.6 slice 1b) a super administrator's namespace create in the path's tenant (decided as the tenant create;
+        // the namespace is drawn in the kernel's NamespaceCreate grant), with its T2 audit event
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            namespace_create::OP_NAMESPACE_CREATE,
         ),
         (
             HOST_METHOD_METADATA_DISPATCH,
@@ -369,6 +417,13 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             HOST_METHOD_METADATA_DISPATCH,
             CP_023,
             tenant_user_credential::OP_TENANT_USER_CREDENTIAL_CREATE,
+        ),
+        // S3.6 slice 4 (nv-stx's SEAM-03 rulings 14a and 14d, nv-stx7's SEAM-14 rulings 14b, 20 November 2026): the revoke
+        // of one S3 key of a tenant user; the kernel mints its evaluate read grant and its revoke grant for CP-023 only
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenant_user_credential_revoke::OP_TENANT_USER_CREDENTIAL_REVOKE,
         ),
         // S6.23 M9-2 (nv-stx3's rulings R17-R21, 16 November 2026): the cluster membership read and a node's declare
         (
@@ -1045,14 +1100,14 @@ pub(crate) struct ProductHandler {
     /// (S2.8) The runner of a release's declared `config.validate` callback (the binding resolver on a product start),
     /// or `None`: a binding create under such a release is refused `MGT_VALIDATION_UNAVAILABLE`.
     callback: Option<Arc<dyn descriptor::SettingsCallback>>,
-    /// (S4.18 B4) Storage's own local development switch for a `DevelopmentLoopback` backup destination
-    /// ([`backup_policy::backup_development`]); never a request field.
-    backup_development: bool,
+    /// (S4.18 B4, F1) Storage's own development switch for a `DevelopmentLoopback` backup destination
+    /// ([`backup_policy::BackupDevelopment`], read on every use); never a request field. Default: off.
+    backup_development: backup_policy::BackupDevelopment,
     /// (S4.18 B3a) The exec server's repository read; `None` serves no `repository.get` (refused).
-    #[cfg(feature = "dev-gate")]
+    #[cfg(feature = "backup-loopback")]
     repository: Option<Arc<dyn repository_get::RepositoryRead>>,
     /// (S4.18 B3a) The host's admitted authorization providers for the repository read's decision.
-    #[cfg(feature = "dev-gate")]
+    #[cfg(feature = "backup-loopback")]
     authz: Option<nv_stx_cp_019_tikv_metadata::lb_adapter::AuthzProviders>,
     /// (S1.18 wiring) The payload digest of the bootstrap statement the product start verified
     /// (`product_start::Checked::digest`), the only source of `internal.auz.realm_confirm`'s realm ID; `None`: no
@@ -1530,10 +1585,10 @@ impl ProductHandler {
             staged_descriptor: None,
             releases: None,
             callback: None,
-            backup_development: false,
-            #[cfg(feature = "dev-gate")]
+            backup_development: backup_policy::BackupDevelopment::default(),
+            #[cfg(feature = "backup-loopback")]
             repository: None,
-            #[cfg(feature = "dev-gate")]
+            #[cfg(feature = "backup-loopback")]
             authz: None,
             statement_digest: None,
             metering: None,
@@ -1587,7 +1642,7 @@ impl ProductHandler {
     }
 
     /// (S4.18 B3a) This handler serving `repository.get` through `reader`, deciding with `authz`.
-    #[cfg(feature = "dev-gate")]
+    #[cfg(feature = "backup-loopback")]
     #[must_use]
     pub(crate) fn with_repository_reader(
         mut self,
@@ -1599,10 +1654,13 @@ impl ProductHandler {
         self
     }
 
-    /// (S4.18 B4) This handler with storage's own development switch for a backup destination set to `on`.
+    /// (S4.18 B4, F1) This handler with storage's own development switch for a backup destination, read on every use.
     #[must_use]
-    pub(crate) fn with_backup_development(mut self, on: bool) -> Self {
-        self.backup_development = on;
+    pub(crate) fn with_backup_development(
+        mut self,
+        development: backup_policy::BackupDevelopment,
+    ) -> Self {
+        self.backup_development = development;
         self
     }
 
@@ -1924,6 +1982,14 @@ impl crate::scc_session::SessionResolveDeps for ProductHandler {
         // never an allow and never generation 0
         self.stand_ins.namespace_authority(scope).is_some()
     }
+    fn namespace_owned(
+        &self,
+        scope: &nv_stx_types::NamespaceScope,
+        subject: nv_stx_types::id::PrincipalId,
+    ) -> bool {
+        // (S3.6 slice 1b) a namespace created after the catalog: its NamespaceOwnership row, read under its own grant
+        crate::scc_session::evaluate::namespace_owned_by_row(self, scope, subject)
+    }
     fn block_on<F: std::future::Future>(&self, f: F) -> F::Output {
         self.rt.block_on(f)
     }
@@ -1997,8 +2063,15 @@ impl MetadataHandler for ProductHandler {
             }
             plugin_binding::OP_BINDING_CONFIG_GET => self.config_get(&id, request),
             plugin_binding::OP_BINDING_CONFIG_UPDATE => self.config_update(&id, request),
+            plugin_binding::OP_BINDING_CONFIG_OPTIONS => self.config_options(&id, request),
             plugin_binding::OP_BINDING_GET => self.read_binding(&id, request),
             tenant_installation::OP_INSTALLATION_CREATE => self.create_installation(&id, request),
+            tenant_installation::OP_INSTALLATION_ENABLE => {
+                self.change_installation(&id, request, tenant_installation::Verb::Enable)
+            }
+            tenant_installation::OP_INSTALLATION_DISABLE => {
+                self.change_installation(&id, request, tenant_installation::Verb::Disable)
+            }
             tenant_installation::OP_INSTALLATION_GET
             | tenant_installation::OP_INSTALLATION_LIST => self.read_installations(&id, request),
             role_binding::OP_ROLE_BINDING_CREATE => self.role_binding(&id, request, true),
@@ -2009,7 +2082,10 @@ impl MetadataHandler for ProductHandler {
             dispatch::OPERATION_BACKUP_POLICY_GET => self.backup_policy_get(&id, request),
             dispatch::OPERATION_BACKUP_OPEN => self.backup_open(&id, request),
             dispatch::OPERATION_BACKUP_GET => self.backup_get(&id, request),
-            #[cfg(feature = "dev-gate")]
+            dispatch::OPERATION_RESTORE_CREATE => self.restore_create(&id, request),
+            dispatch::OPERATION_RESTORE_GET => self.restore_get(&id, request),
+            dispatch::OPERATION_RESTORE_ABORT => self.restore_abort(&id, request),
+            #[cfg(feature = "backup-loopback")]
             dispatch::OPERATION_REPOSITORY_GET => self.repository_get(&id, request),
             limits::OP_TENANT_LIMITS_GET | limits::OP_NAMESPACE_LIMITS_GET => {
                 self.limits_get(&id, request)
@@ -2027,6 +2103,10 @@ impl MetadataHandler for ProductHandler {
             system_role_binding::OP_SYSTEM_ROLE_BINDING_CREATE => {
                 self.system_role_binding_create(&id, request)
             }
+            // (S3.6 slice 1a) admitted for CP-023 only (`allowed`); the create is CP-019's in-transaction decision
+            tenant_create::OP_TENANT_CREATE => self.tenant_create(&id, request),
+            // (S3.6 slice 1b) admitted for CP-023 only (`allowed`); the create is CP-019's in-transaction decision
+            namespace_create::OP_NAMESPACE_CREATE => self.namespace_create(&id, request),
             limits::OP_NAMESPACE_USAGE_GET => self.usage_get(&id, request),
             limits::OP_TENANT_USAGE_GET => self.tenant_usage_get(&id, request),
             tenants::OP_TENANTS_GET | tenants::OP_TENANTS_LIST => self.tenant_read(&id, request),
@@ -2106,6 +2186,17 @@ impl MetadataHandler for ProductHandler {
                     self.sealer.as_deref(),
                 )
             }
+            // S3.6 slice 4: admitted for CP-023 only (`allowed`, then the kernel's two mints); no sealer
+            tenant_user_credential_revoke::OP_TENANT_USER_CREDENTIAL_REVOKE => {
+                tenant_user_credential_revoke::answer(
+                    self,
+                    origin,
+                    &id,
+                    request,
+                    nv_stx_kernel_clock::read(),
+                    self.boot_epoch,
+                )
+            }
             membership::OP_MEMBERSHIP_GET => self.membership_get(&id, request),
             membership::OP_MEMBERSHIP_DECLARE => {
                 self.membership_declare(AdminOp::Declare, &id, request)
@@ -2176,7 +2267,7 @@ pub(crate) fn start(
     boot_epoch: Option<u32>,
     time: crate::time_sampler::TimeHandle,
     staged: Staged,
-    backup_development: bool,
+    backup_development: backup_policy::BackupDevelopment,
     statement_digest: Option<[u8; 32]>,
     capability: Arc<crate::capability::Held>,
     configure: impl FnOnce(ProductHandler) -> ProductHandler,
@@ -2298,8 +2389,10 @@ pub(crate) mod backups;
 pub(crate) mod descriptor;
 mod plugin_binding;
 pub(crate) mod policy_get;
-#[cfg(feature = "dev-gate")]
+#[cfg(feature = "backup-loopback")]
 pub(crate) mod repository_get;
+// S4.18 T4-1c: `metadata.restore.create`, `.get` and `.abort`, behind `N/restores`
+pub(crate) mod restores;
 mod tenant_installation;
 // S4.7 slice 5: the role-binding create and revoke
 mod role_binding;
@@ -2323,6 +2416,10 @@ mod tenant_namespaces;
 mod namespace_buckets;
 // S4.2-C: the System super-admin grant
 pub(crate) mod system_role_binding;
+// S3.6 slice 1a: the super administrator's tenant create
+mod tenant_create;
+// S3.6 slice 1b: the super administrator's namespace create in a tenant
+mod namespace_create;
 // S5.8 slice 1 part E: the ingress-group read
 mod ingress_groups;
 // q143 PR 3: one bucket's integrity setting, read and changed
@@ -2333,6 +2430,9 @@ pub(crate) mod tenant_user;
 // S3.6 slice 3: one more S3 key of an existing tenant user (its end-to-end tests run over the same store,
 // `scc_session::evaluate_system_tests::tenant_user_credential`)
 pub(crate) mod tenant_user_credential;
+// S3.6 slice 4: the revoke of one S3 key of a tenant user (its end-to-end tests run over the same store,
+// `scc_session::evaluate_system_tests::tenant_user_credential_revoke`)
+pub(crate) mod tenant_user_credential_revoke;
 // S6.23 M9-2: the cluster membership read and declare
 mod membership;
 // test-clock slice (a): the production re-entry's test-clock frontier inspect and discard

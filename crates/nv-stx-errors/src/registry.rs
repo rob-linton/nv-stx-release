@@ -495,8 +495,10 @@ mod tests {
                 0x03u8,
                 // 21 since SEAM-03 0.17 / SEAM-20 0.19 (MD_GUARD_KEY_UNKNOWN); 24 since SEAM-03 0.32 / SEAM-20 0.29
                 // (MD_BUCKET_EXISTS, MD_BUCKET_OWNED, MD_BUCKET_NOT_EMPTY); 25 since S4.7 task 3 (MD_SELECTION_MOVED,
-                // the ResolveRead pin's refusal; the SEAM-03 §6 and SEAM-20 §3.6 rows are owed in the daily docs PR)
-                25usize,
+                // the ResolveRead pin's refusal; the SEAM-03 §6 and SEAM-20 §3.6 rows are owed in the daily docs PR);
+                // 26 since S3.6 slice 1a (MD_TENANT_NAME_TAKEN, POST /v1/tenants' taken name; rows owed likewise); 27
+                // since S3.6 slice 1b (MD_NAMESPACE_NAME_TAKEN, a namespace name taken in its tenant; rows owed likewise)
+                27usize,
             ),
             (
                 include_str!("../../../schemas/errors/fixtures/pf/codes.v1.json"),

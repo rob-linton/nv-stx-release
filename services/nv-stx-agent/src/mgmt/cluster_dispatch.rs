@@ -26,6 +26,8 @@
 //!   (S4.2-C) `POST /v1/system/role-bindings` takes a system principal only: the chain `[System(the session's
 //!   cluster)]`, field 9's actor scope the system's, no storage pre-check (CP-019 decides the grant in its own
 //!   transaction, [`system`]); a tenant-home principal on it is `AUZ_DENIED` with nothing sent.
+//!   (S3.6 slice 1b) `POST /v1/tenants/{tenant_id}/namespaces` is built the same way, its chain `[Tenant(the path's
+//!   tenant)]` (canonical `tn_` text only, else the concealed not-found with nothing sent), never a body value.
 //! - **Inner hop.** The handler's nested request must carry fields 4, 9 and 14 byte for byte as this `DISPATCH`
 //!   carried them (and the same request ID, and no field 3): anything else is a protocol violation, the session is
 //!   closed and nothing is forwarded (the coordinator's ruling (2), nv-stx7's ruling D). A match is relayed byte for
@@ -67,7 +69,10 @@ use nv_stx_mgmt_api::scc::{
 };
 use nv_stx_package::sha256;
 use nv_stx_types::generation::{CredentialGeneration, DevelopmentEpoch};
-use nv_stx_types::id::{BindingId, BucketId, NamespaceId, PrincipalId, RequestId, TenantId};
+use nv_stx_types::id::{
+    BindingId, BucketId, CredentialId, InstallationId, NamespaceId, PrincipalId, RequestId,
+    TenantId,
+};
 use nv_stx_types::principal::{AuthorityScope, CredentialRef, PrincipalContext, PrincipalHome};
 use prost::Message as _;
 
@@ -96,6 +101,14 @@ pub(crate) fn instance_of(role: ProviderRole) -> Option<&'static str> {
 /// (S2.7 task 3 slice 3) The plugin binding routes' path parameter (`route-registry.v1.json` `path_params`), carried
 /// under the same name in field 6.
 pub(crate) const PLUGIN_BINDING_ID: &str = "plugin_binding_id";
+
+/// (S2.7 task 3 lend) The tenant installation routes' path parameter (`route-registry.v1.json` `path_params`), carried
+/// under the same name in field 6.
+pub(crate) const INSTALLATION_ID: &str = "installation_id";
+
+/// (S2.9 G3) The config options route's field parameter (`route-registry.v1.json` `path_params`), carried after the
+/// binding under the same name in field 6.
+pub(crate) const FIELD_ID: &str = "field_id";
 
 /// What became of one dispatch to the product handler.
 #[derive(Debug)]
@@ -619,6 +632,7 @@ impl ClusterDispatch {
 /// (S4.18 T2-1d-3b) The `POST N/backups` 202 with its `Location`, the opened checkpoint's URL under the request's own
 /// path; every other answer as it is. A 202 naming no `CheckpointId` committed something the caller cannot find:
 /// outcome unknown, reconciled by the key fingerprint (SEAM-20 INV-ERR-13), never a 202 without its `Location`.
+/// (S4.18 T4-1c) The same for `POST N/restores`: its 202 names the `RestoreId`, the `Location` the restore's URL.
 fn located(
     input: &RouteInput<'_>,
     outer: &DispatchRequest,
@@ -628,20 +642,39 @@ fn located(
     struct Opened {
         checkpoint_id: String,
     }
+    #[derive(serde::Deserialize)]
+    struct Planned {
+        restore_id: String,
+    }
+    let operation = input.row.operation.0;
     match routed {
-        Routed::Ok(202, body, _) if input.row.operation.0 == dispatch::OPERATION_BACKUPS_CREATE => {
-            let ck = serde_json::from_slice::<Opened>(&body)
-                .ok()
-                .and_then(|o| nv_stx_types::id::CheckpointId::parse_text(&o.checkpoint_id).ok());
-            match ck {
-                Some(ck) => Ok(Routed::Located(
+        Routed::Ok(202, body, _)
+            if operation == dispatch::OPERATION_BACKUPS_CREATE
+                || operation == dispatch::OPERATION_RESTORES_CREATE =>
+        {
+            let id = if operation == dispatch::OPERATION_BACKUPS_CREATE {
+                serde_json::from_slice::<Opened>(&body).ok().and_then(|o| {
+                    nv_stx_types::id::CheckpointId::parse_text(&o.checkpoint_id)
+                        .ok()
+                        .map(|c| c.to_text())
+                })
+            } else {
+                serde_json::from_slice::<Planned>(&body).ok().and_then(|p| {
+                    nv_stx_types::id::RestoreId::parse_text(&p.restore_id)
+                        .ok()
+                        .map(|r| r.to_text())
+                })
+            };
+            match id {
+                Some(id) => Ok(Routed::Located(
                     202,
                     body,
-                    format!("{}/{}", input.path.trim_end_matches('/'), ck.to_text()),
+                    format!("{}/{}", input.path.trim_end_matches('/'), id),
                 )),
                 None => {
                     tracing::error!(
-                        "cluster dispatch: a backup 202 naming no checkpoint; answered outcome unknown"
+                        operation,
+                        "cluster dispatch: a create 202 naming no resource; answered outcome unknown"
                     );
                     match outer
                         .idempotency
@@ -707,7 +740,8 @@ pub(crate) enum Acting {
     /// (S5.8 slice 2) The cluster's `[System(cluster)]` target, for a system principal on a System write row
     /// ([`system::is_system_write_row`]) only, after [`system::system_call`]'s checks ([`ClusterDispatch::run_system`]).
     SystemRow,
-    /// (S4.2-C) The cluster's System scope, for a system principal on [`system::is_system_grant_row`] only.
+    /// (S4.2-C) The cluster's System scope, for a system principal on [`system::is_system_grant_row`] only; (S3.6
+    /// slice 1b) the path's tenant on the tenant namespace create.
     SystemGrant,
 }
 
@@ -964,10 +998,12 @@ fn membership_target(
 /// (S4.2-B) The tenant limits change's chain for a system principal: `[the path's tenant]`, only on
 /// [`system::is_system_tenant_row`] and only for a system-home session (module docs). (S3.6 slice 3) A user row's
 /// `{user_id}` is no scope: it is returned as path parameter [`system::PARAM_USER_ID`] in its canonical
-/// `PrincipalId` text (field 6), and every other row carries none.
+/// `PrincipalId` text (field 6), and every other row carries none. (S3.6 slice 4) A credential row's
+/// `{credential_id}` follows it as path parameter [`system::PARAM_CREDENTIAL_ID`] in its canonical `CredentialId` text.
 ///
 /// # Errors
-/// `AUZ_DENIED` for any other row or principal and for an unparseable or missing tenant or user (the same answer).
+/// `AUZ_DENIED` for any other row or principal and for an unparseable or missing tenant, user or credential (the same
+/// answer).
 fn system_tenant_target(
     session: &VerifiedClusterSession,
     input: &RouteInput<'_>,
@@ -980,24 +1016,39 @@ fn system_tenant_target(
         );
         return Err(Refused::Code(auz::AUZ_DENIED));
     }
-    let (t, user) = match input.params {
-        [("tenant_id", t)] => (*t, None),
+    let (t, user, credential) = match input.params {
+        [("tenant_id", t)] => (*t, None, None),
         // SEAM-14 INV-AUZ-15: (S3.6 slice 3) the user is a sub-resource of the tenant, never a scope of the chain
-        [("tenant_id", t), (system::PARAM_USER_ID, u)] => (*t, Some(*u)),
+        [("tenant_id", t), (system::PARAM_USER_ID, u)] => (*t, Some(*u), None),
+        // (S3.6 slice 4) and the user's credential a sub-resource of the user, never a scope either
+        [
+            ("tenant_id", t),
+            (system::PARAM_USER_ID, u),
+            (system::PARAM_CREDENTIAL_ID, c),
+        ] => (*t, Some(*u), Some(*c)),
         _ => return Err(Refused::Code(auz::AUZ_DENIED)),
     };
     let t =
         nv_stx_types::id::TenantId::parse_text(t).map_err(|_| Refused::Code(auz::AUZ_DENIED))?;
-    let path_params = match user {
-        None => Vec::new(),
-        // the canonical text of a PrincipalId, re-parsed by the handler; a text that is none is the same AUZ_DENIED
-        Some(u) => vec![dispatch::PathParam {
+    let mut path_params = Vec::new();
+    // the canonical text of a PrincipalId, re-parsed by the handler; a text that is none is the same AUZ_DENIED
+    if let Some(u) = user {
+        path_params.push(dispatch::PathParam {
             name: system::PARAM_USER_ID.to_owned(),
             value: PrincipalId::parse_text(u)
                 .map_err(|_| Refused::Code(auz::AUZ_DENIED))?
                 .to_text(),
-        }],
-    };
+        });
+    }
+    // (S3.6 slice 4) the canonical text of a CredentialId, the same way
+    if let Some(c) = credential {
+        path_params.push(dispatch::PathParam {
+            name: system::PARAM_CREDENTIAL_ID.to_owned(),
+            value: CredentialId::parse_text(c)
+                .map_err(|_| Refused::Code(auz::AUZ_DENIED))?
+                .to_text(),
+        });
+    }
     Ok((
         vec![ScopeRef {
             kind: ScopeKind::Tenant as i32,
@@ -1055,10 +1106,12 @@ pub(crate) const TENANT_READS: [&str; 8] = [
 ];
 
 /// (S4.2-C) The System grant's chain: `[System(the session's cluster)]`, only on [`system::is_system_grant_row`], only
-/// for a system-home session, and only with no path parameter.
+/// for a system-home session, and only with no path parameter. (S3.6 slice 1b) The tenant namespace create's chain is
+/// `[Tenant(the path's tenant)]` instead, its only path parameter `tenant_id` in canonical `tn_` text.
 ///
 /// # Errors
-/// `AUZ_DENIED` for any other row or principal (nothing sent); `ERR_FEATURE_PLANNED` for a path parameter.
+/// `AUZ_DENIED` for any other row or principal (nothing sent); `ERR_FEATURE_PLANNED` for a path parameter;
+/// `ERR_CONCEALED_NOT_FOUND` for the namespace create's missing, unparseable or non-canonical tenant (nothing sent).
 fn system_grant_target(
     session: &VerifiedClusterSession,
     cluster: &nv_stx_types::id::ClusterId,
@@ -1069,6 +1122,27 @@ fn system_grant_target(
     if session.principal_home != PrincipalHome::System || !system::is_system_grant_row(input.row) {
         tracing::info!("cluster dispatch: a tenant principal on the System grant; refused");
         return Err(Refused::Code(auz::AUZ_DENIED));
+    }
+    // SEAM-14 INV-AUZ-15: (S3.6 slice 1b) the namespace create's tenant is the path's, never a body value; CP-019
+    // looks it up under the System rows it locks, and an unknown tenant is its concealed not-found
+    if input.row.operation.0 == system::OP_TENANTS_NAMESPACES_CREATE {
+        let tenant = match input.params {
+            [("tenant_id", text)] => TenantId::parse_text(text)
+                .ok()
+                .filter(|t| t.to_text() == *text),
+            _ => None,
+        };
+        // SEAM-20 INV-ERR-06: a missing, unparseable or non-canonical tenant answers as an unknown one does
+        let Some(tenant) = tenant else {
+            tracing::info!(
+                "cluster dispatch: a namespace create naming no canonical tenant; refused"
+            );
+            return Err(Refused::Code(err::ERR_CONCEALED_NOT_FOUND));
+        };
+        return Ok(vec![ScopeRef {
+            kind: ScopeKind::Tenant as i32,
+            id: tenant.as_bytes().to_vec(),
+        }]);
     }
     // SEAM-17 INV-MGT-34: the row has no path parameter
     if !input.params.is_empty() {
@@ -1113,9 +1187,13 @@ fn tenant_target(
         if TENANT_READS.contains(&input.row.operation.0) {
             return Err(Refused::Code(auz::AUZ_DENIED));
         }
-        // (slice 3, main) a bucket's resource is concealed too, a binding's enable and disable included
-        let bucket_route = input.params.iter().any(|(n, _)| *n == "bucket_id");
-        return Err(Refused::Code(if conceals || bucket_route {
+        // (slice 3, main) a bucket's resource is concealed too, a binding's enable and disable included; (S2.7 task 3
+        // lend) and so is a tenant installation's enable and disable
+        let resource_route = input
+            .params
+            .iter()
+            .any(|(n, _)| *n == "bucket_id" || *n == INSTALLATION_ID);
+        return Err(Refused::Code(if conceals || resource_route {
             err::ERR_CONCEALED_NOT_FOUND
         } else {
             refusal
@@ -1201,13 +1279,16 @@ fn tenant_target(
             )
         }
         // (S3.6 task 1) one tenant installation: [tenant] as above, its `{installation_id}` riding as field 6; another
-        // tenant and an ID that is not a canonical InstallationId are the concealed not-found, like an unknown one
-        [("tenant_id", t), ("installation_id", i)] => {
+        // tenant and an ID that is not a canonical InstallationId are the concealed not-found, like an unknown one.
+        // (S2.7 task 3 lend) The installation's enable and disable take this arm too, looked up only under that tenant
+        // (CP-019): another tenant's ID is the concealed not-found on them as well (never AUZ_DENIED), before anything
+        // is sent
+        [("tenant_id", t), (INSTALLATION_ID, i)] => {
             if TenantId::parse_text(t).ok() != Some(tenant) {
                 tracing::info!("cluster dispatch: a tenant route for another tenant; refused");
-                return Err(Refused::Code(refusal));
+                return Err(Refused::Code(err::ERR_CONCEALED_NOT_FOUND));
             }
-            let install = nv_stx_types::id::InstallationId::parse_text(i)
+            let install = InstallationId::parse_text(i)
                 .ok()
                 .filter(|x| x.to_text() == *i)
                 .ok_or(Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
@@ -1216,7 +1297,7 @@ fn tenant_target(
                     kind: ScopeKind::Tenant as i32,
                     id: tenant.as_bytes().to_vec(),
                 }],
-                Some(("installation_id", install.to_text())),
+                Some((INSTALLATION_ID, install.to_text())),
             )
         }
         // (S4.19 task 1 slice 3) one tenant user: [tenant] as above, its `{user_id}` (a PrincipalId) riding as field 6; another
@@ -1272,6 +1353,14 @@ fn tenant_target(
                 .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
             (chain, Some(("checkpoint_id", c.to_text())))
         }
+        // (S4.18 T4-1c) the restore GET's and abort's `{restore_id}` rides as field 6 the same way: a text that is no
+        // RestoreId is the concealed not-found, a restore of another namespace is the handler's
+        [("namespace_id", ns), ("restore_id", r)] => {
+            let chain = namespace_chain(ns)?;
+            let r = nv_stx_types::id::RestoreId::parse_text(r)
+                .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+            (chain, Some(("restore_id", r.to_text())))
+        }
         // (q143 PR 3) the bucket-integrity rows keep the chain [tenant, namespace] and ride `{bucket_id}` as field 6 (their
         // handler reads the bucket from field 6, not from a bucket scope): a text that is no BucketId is the concealed
         // not-found here, and a bucket of another namespace is CP-019's (concealed in its read). Placed before the
@@ -1300,6 +1389,29 @@ fn tenant_target(
             let bd = BindingId::parse_text(bd)
                 .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
             (chain, Some((PLUGIN_BINDING_ID, bd.to_text())))
+        }
+        // (S2.9 G3) the binding's config options query: the binding's chain and field 6 as above, then `{field_id}` as
+        // sent (its bounds and declaration are the handler's to judge against the pinned descriptor)
+        [
+            ("namespace_id", ns),
+            ("bucket_id", bk),
+            (PLUGIN_BINDING_ID, bd),
+            (FIELD_ID, field),
+        ] => {
+            let chain = bucket_chain(ns, bk)?;
+            let bd = BindingId::parse_text(bd)
+                .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+            let path_params = vec![
+                dispatch::PathParam {
+                    name: PLUGIN_BINDING_ID.to_owned(),
+                    value: bd.to_text(),
+                },
+                dispatch::PathParam {
+                    name: FIELD_ID.to_owned(),
+                    value: (*field).to_owned(),
+                },
+            ];
+            return Ok((chain, path_params));
         }
         // SEAM-17 INV-MGT-34: no other cluster target is built yet
         _ => return Err(Refused::Code(err::ERR_FEATURE_PLANNED)),

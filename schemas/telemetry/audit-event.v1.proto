@@ -289,6 +289,7 @@ message AuditDetails {
     // carries no details, or a member it cannot decode, which is kept as raw bytes.
     AuzPrincipalCreated auz_principal_created = 65543;               // 0x00010007, SEAM-14 (S3.6 slice 2)
     AuzS3CredentialCreated auz_s3_credential_created = 65544;        // 0x00010008, SEAM-14 (S3.6 slice 3)
+    AuzS3CredentialRevoked auz_s3_credential_revoked = 65545;        // 0x00010009, SEAM-14 (S3.6 slice 4)
     MgtClaimRenewed mgt_claim_renewed = 458754;                       // 0x00070002, SEAM-17
     MgtLocalOnlyRefused mgt_local_only_refused = 458755;              // 0x00070003, SEAM-17
     MgtLoginRefused mgt_session_login_failed = 458758;                // 0x00070006, SEAM-14 (held here)
@@ -307,6 +308,9 @@ message AuditDetails {
     BakCheckpointRejected bak_checkpoint_rejected = 589828;           // 0x00090004, SEAM-24 (S4.18 T2-1b)
     BakCheckpointAbandoned bak_checkpoint_abandoned = 589829;         // 0x00090005, SEAM-24 (S4.18 T2-1b)
     BakCheckpointOpened bak_checkpoint_opened = 589830;               // 0x00090006, SEAM-24 (S4.18 T2-1d-3b)
+    BakRestoreCreated bak_restore_created = 589831;                   // 0x00090007, SEAM-24 (S4.18 T4-1c)
+    BakRestoreAborted bak_restore_aborted = 589832;                   // 0x00090008, SEAM-24 (S4.18 T4-1c)
+    BakRestoreFailed bak_restore_failed = 589833;                     // 0x00090009, SEAM-24 (S4.18 T4-1c)
     MgtNamespaceLimitsUpdated mgt_namespace_limits_updated = 458773;  // 0x00070015, SEAM-17 (WP-D3-19 task 2)
     MgtDevFault mgt_dev_fault = 458774;                               // 0x00070016, SEAM-17 (S2.13 PR-3)
     MgtBucketIntegrityUpdated mgt_bucket_integrity_updated = 458775;  // 0x00070017, SEAM-17 (q143 PR 3)
@@ -318,6 +322,8 @@ message AuditDetails {
     MgtSystemIngressGroupUpdated mgt_system_ingress_group_updated = 458781;  // 0x0007001D, SEAM-17 (S5.8 slice 2)
     MgtNamespaceKeyRewrapStep mgt_namespace_key_rewrap_step = 458782;  // 0x0007001E, SEAM-17 (S4.3)
     MgtDevmodeTestClockFrontierDiscarded mgt_devmode_test_clock_frontier_discarded = 458783;  // 0x0007001F, SEAM-17 (test clock (a))
+    MgtTenantCreated mgt_tenant_created = 458784;  // 0x00070020, SEAM-17 (S3.6 slice 1a)
+    MgtTenantNamespaceCreated mgt_tenant_namespace_created = 458785;  // 0x00070021, SEAM-17 (S3.6 slice 1b)
     MgtDevmodeTestClockScriptSet mgt_devmode_test_clock_script_set = 458786;  // 0x00070022, SEAM-17 (test clock (c))
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
     IoReplayRecordQuarantined io_replay_record_quarantined = 131074;  // 0x00020002, SEAM-05
@@ -343,6 +349,8 @@ message AuditDetails {
     ExtJobFinished ext_job_finished = 524308;                         // 0x00080014, SEAM-16 (S3.7 task 4a)
     ExtHookDenied ext_hook_denied = 524309;                           // 0x00080015, SEAM-16 (S3.7 task 4b)
     ExtJobReplayed ext_job_replayed = 524310;                         // 0x00080016, SEAM-16 (S3.7, ruling R45)
+    ExtTenantInstallationEnabled ext_tenant_installation_enabled = 524311;   // 0x00080017, SEAM-16 (S2.7 task 3)
+    ExtTenantInstallationDisabled ext_tenant_installation_disabled = 524312; // 0x00080018, SEAM-16 (S2.7 task 3)
     DepUpgradePlanned dep_upgrade_planned = 655369;                   // 0x000A0009, SEAM-19
     DepUpgradeStarted dep_upgrade_started = 655370;                   // 0x000A000A, SEAM-19
     DevOsActionReconciled dev_os_action_reconciled = 655372;          // 0x000A000C, SEAM-17 (S2.12)
@@ -540,6 +548,47 @@ message BakCheckpointOpened {
   bytes key_fingerprint = 7;                    // 8 B: the SEAM-20 key fingerprint, never the Idempotency-Key
 }
 
+// bak.restore.created (S4.18 T4-1c; SEAM-24 §3.14.2, §3.19): the namespace owner's POST N/restores planned a restore,
+// the record written Planned in the create's own transaction (T1). Also the audit of the planner's backup-read mint,
+// audited for the restore (nv-stx ruling R5b). Identifiers and numbers only; the trust anchor's SHA-256 fingerprint,
+// never its bytes.
+message BakRestoreCreated {
+  MgtCommon common = 1;                         // required
+  bytes restore_id = 2;                         // 16 B RestoreId, never all zero
+  bytes policy_id = 3;                          // 16 B BackupPolicyId, never all zero
+  uint64 seq = 4;                               // the resolved checkpoint sequence, >= 1
+  bytes checkpoint_id = 5;                      // 16 B CheckpointId the seal names, never all zero
+  uint32 target_mode = 6;                       // 1 replace, 2 rollback; 0 invalid
+  bytes plan_digest = 7;                        // 32 B
+  bytes anchor_fingerprint = 8;                 // 32 B: SHA-256 of the trust anchor's DER SPKI, never the key
+  uint32 objects_read = 9;                      // repository objects read under the backup-read mint: exactly 3
+  bytes key_fingerprint = 10;                   // 8 B: the SEAM-20 key fingerprint, never the Idempotency-Key
+}
+
+// bak.restore.aborted (S4.18 T4-1c; SEAM-24 §3.14.2, §3.19): the namespace owner's POST N/restores/{restore_id}/abort
+// moved a non-terminal restore to Aborted and cleared the namespace's restore head, in the abort's own transaction
+// (T1).
+message BakRestoreAborted {
+  MgtCommon common = 1;                         // required
+  bytes restore_id = 2;                         // 16 B RestoreId, never all zero
+  bytes policy_id = 3;                          // 16 B BackupPolicyId, never all zero
+  uint32 from_state = 4;                        // SEAM-24 restore state left: 1 Planning ..= 7 Promoting; 0 invalid
+  bytes key_fingerprint = 5;                    // 8 B: the SEAM-20 key fingerprint, never the Idempotency-Key
+}
+
+// bak.restore.failed (S4.18 T4-1c; SEAM-24 §3.14.2, §3.19): the namespace owner's POST N/restores whose plan the kernel
+// refused, the record written Failed{code} in the create's own transaction (T1). The registered generic code only.
+message BakRestoreFailed {
+  MgtCommon common = 1;                         // required
+  bytes restore_id = 2;                         // 16 B RestoreId, never all zero
+  bytes policy_id = 3;                          // 16 B BackupPolicyId, never all zero
+  uint64 seq = 4;                               // >= 1
+  string code = 5;                              // a SEAM-20 code name [A-Z][A-Z0-9_]{0,63}
+  uint32 objects_read = 6;                      // repository objects read before the refusal: 1..=3
+  bytes anchor_fingerprint = 7;                 // 32 B: SHA-256 of the trust anchor's DER SPKI, never the key
+  bytes key_fingerprint = 8;                    // 8 B: the SEAM-20 key fingerprint, never the Idempotency-Key
+}
+
 // mgt.namespace.limits_updated (WP-D3-19 task 2; SEAM-18 owner ruling of 14 November 2026): a namespace's configured
 // limits moved to their next generation, committed by CP-019 in the generation's own transaction (T1). No limit
 // values; the Idempotency-Key's fingerprint, never the key.
@@ -593,6 +642,18 @@ message AuzS3CredentialCreated {
   string access_key_id = 4;                     // `NX` and 18 base32 characters (A-Z, 2-7)
 }
 
+// auz.s3_credential.revoked (S3.6 slice 4; the SEAM-14 owner's rulings Q5 and amended Q1 of 20 November 2026): one S3
+// credential of a tenant user revoked by CP-019 in the revoke's own transaction (T1, the namespace the credential is
+// for), or, under a new idempotency key, the attempt on a credential already Revoked (already_revoked, no credential
+// write). The IDs and the access key ID only: never the secret, its hash or the sealed blob.
+message AuzS3CredentialRevoked {
+  MgtCommon common = 1;                         // required
+  bytes principal_id = 2;                       // 16 B: the user, never all zero
+  bytes credential_id = 3;                      // 16 B: the revoked credential, never all zero
+  string access_key_id = 4;                     // `NX` and 18 base32 characters (A-Z, 2-7)
+  bool already_revoked = 5;                     // true: already Revoked, nothing of it written; absent otherwise
+}
+
 // mgt.system.ingress_group_updated (S5.8 slice 2; nv-stx3's SEAM-17/18 ruling): one ingress group created or replaced,
 // committed by CP-019 in the group write's own transaction (T2, the system's administrative stream). The group's ID and
 // its record revisions only: never an address, hostname, alias or SNI of the body.
@@ -602,6 +663,26 @@ message MgtSystemIngressGroupUpdated {
   uint64 prior_revision = 3;                    // the replaced record revision (0: created)
   uint64 new_revision = 4;                      // prior_revision + 1
   bool created = 5;                             // prior_revision == 0
+}
+
+// mgt.tenant.created (S3.6 slice 1a, EN-D2-07): a tenant created by a super administrator, its TenantRecord 0x01,
+// TenantNameIndex 0x02 and root Principal 0x04 committed by CP-019 in the create's own transaction (the system's T2
+// stream). The tenant itself is the envelope's target (resource_kind "tenant", its ID); the actor is the creator. No
+// tenant name.
+message MgtTenantCreated {
+  MgtCommon common = 1;                         // required
+  bytes tenant_id = 2;                          // 16 B: the new SEAM-02 TenantId, never all zero
+  bytes root_principal_id = 3;                  // 16 B: its root PrincipalId, created with it, never all zero
+}
+
+// mgt.tenant.namespace_created (S3.6 slice 1b, EN-D2-07): a namespace created in a tenant by a super administrator
+// (POST /v1/tenants/{tenant_id}/namespaces), its rows committed by CP-019 in the create's own transaction (the system's
+// T2 stream). The namespace itself is the envelope's target (resource_kind "namespace", its namespace scope); the actor
+// is the creator. No namespace name.
+message MgtTenantNamespaceCreated {
+  MgtCommon common = 1;                         // required
+  bytes tenant_id = 2;                          // 16 B: the owning SEAM-02 TenantId, never all zero
+  bytes namespace_id = 3;                       // 16 B: the new SEAM-02 NamespaceId, never all zero
 }
 
 // mgt.dev.fault (S2.13 PR-3; the SEAM-17/18/19 owner's ruling of 13 November 2026): the card's relay of a storage
@@ -1412,6 +1493,28 @@ message ExtBindingDisabled {
   uint32 to_state = 5;                          // R22's EffectiveState code after: 3 DRAINING, 4 CANCELLING or 6 DISABLED
   uint64 binding_generation = 6;                // the binding's generation after, >= 1
   uint64 binding_set_generation = 7;            // the bucket's BindingSetGeneration after, >= 1
+}
+
+// ext.tenant_installation.enabled (0x00080017, S2.7 task 3 lend): a tenant installation (0x07) desired Enabled by its
+// tenant root in the CP-019 transaction that wrote it (or found already Enabled at that state: old = new and the
+// generation unchanged). The tenant is also the stream's scope. IDs, digest, codes and the generation only.
+message ExtTenantInstallationEnabled {
+  bytes installation_id = 1;                    // 16 B, the SEAM-02 InstallationId, never all-zero
+  bytes tenant_id = 2;                          // 16 B, the installation's tenant, never all-zero
+  uint32 old_desired_state = 3;                 // the record's desired_state before: 1 ENABLED or 2 DISABLED
+  uint32 new_desired_state = 4;                 // the record's desired_state after: 1 ENABLED
+  uint64 generation = 5;                        // the record's generation after the write, >= 1
+  bytes release_digest = 6;                     // 32 B, the release the installation pins, never all-zero
+}
+
+// ext.tenant_installation.disabled (0x00080018, S2.7 task 3 lend): as ext.tenant_installation.enabled, desired Disabled.
+message ExtTenantInstallationDisabled {
+  bytes installation_id = 1;                    // 16 B, the SEAM-02 InstallationId, never all-zero
+  bytes tenant_id = 2;                          // 16 B, the installation's tenant, never all-zero
+  uint32 old_desired_state = 3;                 // the record's desired_state before: 1 ENABLED or 2 DISABLED
+  uint32 new_desired_state = 4;                 // the record's desired_state after: 2 DISABLED
+  uint64 generation = 5;                        // the record's generation after the write, >= 1
+  bytes release_digest = 6;                     // 32 B, the release the installation pins, never all-zero
 }
 
 // ext.binding.config_updated (0x00080012, S2.7 task 3 slice 4): a bucket's plugin binding's settings changed in the CP-019

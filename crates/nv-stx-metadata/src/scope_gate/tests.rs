@@ -279,6 +279,14 @@ fn scope(purpose: ScopePurpose, n: u8) -> MetadataScope {
             BucketId::from_bytes([0x3B; 16]).unwrap(),
         );
     }
+    // (S3.6 slice 1a) the tenant create's scope, as its product constructor builds it
+    if purpose == ScopePurpose::TenantCreate {
+        return tenant_create::create_scope();
+    }
+    // (S3.6 slice 1b) the namespace create's scope, as its product constructor builds it
+    if purpose == ScopePurpose::NamespaceCreate {
+        return namespace_create::create_scope(n);
+    }
     // (S4.12b part (b)) the scrub's scope always carries a scrub operation, as `for_maintenance` builds it
     if purpose == ScopePurpose::ParityScrub {
         return MetadataScope::for_test_operation(
@@ -1669,13 +1677,16 @@ every_purpose! {
     ParityScrub,
     PrincipalAdmin,
     Restore,
+    RestoreAdmin,
     RetireCensus,
     RoleBindingAdmin,
     RoleBindingRead,
     SystemInventoryRead,
     SystemRoleBindingAdmin,
+    TenantCreate,
     TenantInventoryRead,
     TimePolicyWrite,
+    NamespaceCreate,
 }
 
 /// KMS 2e (ii-a1), nv-stx5's ask (a): CP-019's `TikvTxn::current_namespace_profile` (the one 0xC0 read, CreateBucket's
@@ -2149,6 +2160,10 @@ mod cluster_session;
 #[path = "tests_backup_ticket.rs"]
 mod backup_ticket;
 
+// (S4.18 T4-1b) the RestoreAdmin scope (purpose 55)
+#[path = "tests_restore_admin.rs"]
+mod restore_admin;
+
 // (S2.7 task 3 slice 1) the InstallationAdmin table, its tenant, actor, insert-only and deadline rules
 #[path = "tests_installation_admin.rs"]
 mod installation_admin;
@@ -2217,6 +2232,17 @@ mod limits_tenant;
 #[path = "tests_system_grant.rs"]
 mod system_grant;
 
+// (S3.6 slice 1a) the tenant create's scope: its actor's system-home 0x04, the System 0x06 rows, the new tenant's 0x01
+// and root 0x04, the system name index 0x02, its AdminIdempotency 0x0B and the System T2 append
+#[path = "tests_tenant_create.rs"]
+mod tenant_create;
+
+// (S3.6 slice 1b) the namespace create's scope: its actor's system-home 0x04, the System 0x06 rows, the tenant's 0x01
+// and NamespaceNameIndex 0x2E, the NamespaceOwnership 0x02, the new namespace's fence, profile and stripes, its
+// AdminIdempotency 0x0B and the System T2 append
+#[path = "tests_namespace_create.rs"]
+mod namespace_create;
+
 // (S4.2-D) the system-root step under the latch scope (no latched tenant): the system root's 0x04, 0x25, 0x05 and the
 // SystemRoot 0x2D under the System header, the realm read only; and what the tenant-rows scope still cannot reach
 #[path = "tests_system_root.rs"]
@@ -2229,6 +2255,10 @@ mod tenant_user;
 // (S3.6 slice 3) the add-credential PrincipalAdmin arm: one locked mirror get, inserts of 0x08 + 0x45, no 0x08 scan
 #[path = "tests_tenant_user_credential.rs"]
 mod tenant_user_credential;
+
+// (S3.6 slice 4) the revoke-credential PrincipalAdmin arm: three locked gets from the grant, one 0x08 compare-and-set
+#[path = "tests_tenant_user_credential_revoke.rs"]
+mod tenant_user_credential_revoke;
 
 /// S4.12b part (b), nv-stx7's condition 1 and test (e): the ParityScrub purpose and the two scrub operations are paired
 /// both ways at `ScopeGate::new`. ALLOW: ParityScrub with OP_PARITY_SCRUB or OP_SCRUB_OPEN opens (and still reads by

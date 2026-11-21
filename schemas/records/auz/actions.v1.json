@@ -75,6 +75,26 @@
       "data_access": false
     },
     {
+      "id": "mgmt:namespaces.keys.rotate",
+      "plane": "mgmt",
+      "scope_kind": "namespace",
+      "system_only": false,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
+    },
+    {
+      "id": "mgmt:namespaces.keys.revoke",
+      "plane": "mgmt",
+      "scope_kind": "namespace",
+      "system_only": false,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
+    },
+    {
       "id": "mgmt:system.ingress_groups.read",
       "plane": "mgmt",
       "scope_kind": "system",
@@ -205,6 +225,16 @@
       "data_access": false
     },
     {
+      "id": "mgmt:tenants.users.s3_credentials.revoke",
+      "plane": "mgmt",
+      "scope_kind": "system",
+      "system_only": true,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
+    },
+    {
       "id": "mgmt:system.role_bindings.create",
       "plane": "mgmt",
       "scope_kind": "system",
@@ -279,6 +309,26 @@
       "plane": "mgmt",
       "scope_kind": "tenant",
       "system_only": false,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
+    },
+    {
+      "id": "mgmt:tenants.create",
+      "plane": "mgmt",
+      "scope_kind": "system",
+      "system_only": true,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
+    },
+    {
+      "id": "mgmt:tenants.namespaces.create",
+      "plane": "mgmt",
+      "scope_kind": "system",
+      "system_only": true,
       "requires_reason": false,
       "min_assurance": 1,
       "separation_of_duties": false,

@@ -1335,15 +1335,18 @@ pub(crate) async fn product_prestart(
                         callback: Some(Arc::clone(&resolver)
                             as Arc<dyn crate::scc_metadata::descriptor::SettingsCallback>),
                     },
-                    crate::scc_metadata::backup_policy::backup_development(cfg),
+                    // S4.18 F1: storage's current own decision, read on every create and repository read (a refresh
+                    // the agent serves swaps it in place, so a refresh into production turns it off)
+                    crate::scc_metadata::backup_policy::backup_development(cfg, &start.identity),
                     // S1.18 wiring: the realm confirm's realm ID derives only from this verified statement
                     start
                         .bootstrap
                         .as_ref()
                         .map(crate::product_start::Checked::digest),
                     capability,
-                    // (S4.18 B3a) a dev-gate build serves CP-005's repository read through this exec server, deciding
-                    // with the configured CP-018 release only (none admitted: a namespace selecting it is refused)
+                    // (S4.18 B3a, F1) a `backup-loopback` build serves CP-005's repository read through this exec
+                    // server, deciding with the configured CP-018 release only (none admitted: a namespace selecting
+                    // it is refused); each read is refused before the mint unless the current decision is development
                     |h| {
                         // S4.19 T3 (nv-stx8): the ownership transfer reads this exec host's EFFECTIVE metering switch,
                         // the value its PUT publishers pass to `capture_put`
@@ -1351,12 +1354,12 @@ pub(crate) async fn product_prestart(
                         let h = h.with_kms_minter(kms_minter);
                         let h = h.with_sealer(scc_sealer);
                         let h = h.with_backups(starter);
-                        #[cfg(all(feature = "dev-gate", feature = "provider-cp-018"))]
+                        #[cfg(all(feature = "backup-loopback", feature = "provider-cp-018"))]
                         let h = h.with_repository_reader(
                             e.repository_reader(),
                             cfg.cp018_provider.map(crate::meta_serve::cp018_providers),
                         );
-                        #[cfg(all(feature = "dev-gate", not(feature = "provider-cp-018")))]
+                        #[cfg(all(feature = "backup-loopback", not(feature = "provider-cp-018")))]
                         let h = h.with_repository_reader(e.repository_reader(), None);
                         // (S4.3 slices (a)+(b)) the key-rewrap step, through this exec server's data path and keys
                         #[cfg(feature = "provider-cp-011")]
@@ -1436,7 +1439,8 @@ fn product_exec_inputs(
     Ok((instance, service, digest))
 }
 
-/// The exec server, storage's seal signer and (S4.18 T2-1d-3b) the process's one set of open attempts.
+/// The exec server, storage's seal signer, (S4.18 T2-1d-3b) the process's one set of open attempts and (F1) storage's
+/// backup development switch, read on every write.
 #[cfg(any(
     feature = "bed-config-source",
     all(feature = "data-path", not(feature = "bed-file-identity"))
@@ -1445,6 +1449,7 @@ type RecoveryInputs<S> = (
     Arc<crate::exec::serve::ExecHost<S>>,
     Option<crate::recovery_methods::seal::BackupSealer>,
     Arc<crate::exec::repository_write::OpenAttempts>,
+    crate::scc_metadata::backup_policy::BackupDevelopment,
 );
 
 /// S4.18 T2-1c-2: the recovery host methods with `[recovery_provider]` and an exec server (`exec`, with storage's seal
@@ -1458,13 +1463,8 @@ fn recovery_methods<S: crate::exec::source::ExecSource>(
     exec: Option<RecoveryInputs<S>>,
 ) -> Option<Arc<dyn crate::recovery_host::RecoveryMethods>> {
     let rp = cfg.recovery_provider.as_ref()?;
-    let (host, sealer, attempts) = exec?;
-    Some(host.recovery_methods(
-        crate::scc_metadata::backup_policy::backup_development(cfg),
-        rp.release_digest,
-        sealer,
-        attempts,
-    ))
+    let (host, sealer, attempts, development) = exec?;
+    Some(host.recovery_methods(development, rp.release_digest, sealer, attempts))
 }
 
 /// See the exec-server form: a start that builds no exec server serves no recovery host method.
@@ -2154,6 +2154,7 @@ async fn start_and_serve(
                 Arc::clone(h),
                 ident.backup_seal_key(),
                 Arc::new(crate::exec::repository_write::OpenAttempts::default()),
+                crate::scc_metadata::backup_policy::backup_development(cfg, &ident),
             )
         }),
         #[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
@@ -2163,6 +2164,7 @@ async fn start_and_serve(
                     Arc::clone(&e.host),
                     p.start.identity.backup_seal_key(),
                     e.backups.attempts(),
+                    crate::scc_metadata::backup_policy::backup_development(cfg, &p.start.identity),
                 )
             })
         }),
@@ -2379,8 +2381,8 @@ async fn start_and_serve(
         );
     }
     // step 8
-    // the STATUS line is sent on each readiness change, and again on the next beat after the time part or (WP-D3-17
-    // L2b) the revocation feed's advisories change
+    // the STATUS line is sent on each readiness change, and again on the next beat after the time part, (WP-D3-17
+    // L2b) the revocation feed's advisories or (S6.24 V3 (c)) the kept-version part change
     let last_ready = std::sync::Mutex::new(None::<DataReady>);
     let feed_part = || crate::acceptor::advisory_status(&feed, audit_spool_unavailable);
     let last_feed = std::sync::Mutex::new(feed_part());
@@ -2393,9 +2395,29 @@ async fn start_and_serve(
         *last = now;
         changed
     };
+    // S6.24 V3 (c): a replay floor held by a kept versioned PUT, counts only (empty while none is kept)
+    #[cfg(feature = "data-path")]
+    let kept_part = crate::exec::bench_ack::kept_floor_status;
+    #[cfg(not(feature = "data-path"))]
+    let kept_part = String::new;
+    let last_kept = std::sync::Mutex::new(kept_part());
+    let kept_changed = || {
+        let now = kept_part();
+        let mut last = last_kept
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = *last != now;
+        *last = now;
+        changed
+    };
     let send_status = |now: &DataReady| {
         let line = engines::status_text(
-            &format!("{base}; {}{}", time_status.text(), feed_part()),
+            &format!(
+                "{base}; {}{}{}",
+                time_status.text(),
+                feed_part(),
+                kept_part()
+            ),
             now,
         );
         let _ = notifier.status(&line);
@@ -2414,8 +2436,9 @@ async fn start_and_serve(
         &|| {
             heartbeat.fetch_add(1, Ordering::Relaxed);
             // both are read every beat, so neither change is lost behind the other
-            let (time_moved, feed_moved) = (time_status.take_changed(), feed_changed());
-            if time_moved || feed_moved {
+            let (time_moved, feed_moved, kept_moved) =
+                (time_status.take_changed(), feed_changed(), kept_changed());
+            if time_moved || feed_moved || kept_moved {
                 let last = last_ready
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)

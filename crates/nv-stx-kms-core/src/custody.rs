@@ -312,8 +312,7 @@ enum OpKind {
 }
 
 /// Custody errors. None carries key material, context bytes or credentials. [`CustodyError::key_status`] gives the
-/// SEAM-15 wire status a client sees; SEAM-22 §6 `KMS_*` codes are not registered yet (no `schemas/errors/kms.v1.toml`),
-/// so none is assigned here.
+/// SEAM-15 wire status a client sees; no SEAM-22 §6 `KMS_*` code (`schemas/errors/kms.v1.toml`) is assigned here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CustodyError {

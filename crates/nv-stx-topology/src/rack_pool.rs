@@ -119,6 +119,24 @@ mod tests {
         }
     }
 
+    /// CT-DM-20 (unit part): a rack name reused in another site is a different `RackKey`, never the same rack pool.
+    #[test]
+    fn ct_dm_20_the_same_rack_name_in_two_sites_is_two_rack_keys() {
+        let a = node_rack_pool(Some("site-a"), Some("rack-07"));
+        let b = node_rack_pool(Some("site-b"), Some("rack-07"));
+        assert_eq!(a.state, RackPoolState::DevelopmentOnly);
+        assert_eq!(b.state, RackPoolState::DevelopmentOnly);
+        assert_ne!(a.key, b.key);
+        let keys: std::collections::BTreeSet<RackKey> =
+            [a.key, b.key].into_iter().flatten().collect();
+        assert_eq!(keys.len(), 2);
+        // and the same site with the same rack name is one key
+        assert_eq!(
+            node_rack_pool(Some("site-a"), Some("rack-07")).key,
+            node_rack_pool(Some("site-a"), Some("rack-07")).key
+        );
+    }
+
     /// CT-TOP-46: the same tags always give the same pool.
     #[test]
     fn node_rack_pool_is_deterministic() {

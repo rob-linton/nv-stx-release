@@ -45,7 +45,7 @@ use super::lock_fp::LockFpMatched;
 use super::{
     AdmitCheck, AuthoritySource, ExecAuthority, ExecSession, Refused, capability_invalid,
     capability_refusal, concealed, envelope_scope, holder_ctx, id16, refused, revalidate_refusal,
-    stale, structure,
+    stale, structure, topology_pin,
 };
 
 /// The HKDF `info` label of the bed lock-token key (SEAM-06 INV-LK-15; SEAM-13 §3.19's `lock-token` ring is owed).
@@ -167,6 +167,8 @@ pub(crate) fn admit_writer_lock(
     {
         return Err(stale(AdmitCheck::Epoch));
     }
+    // t: SEAM-08 INV-RPC-24, the pinned topology generation is current
+    topology_pin(pins)?;
     // b0
     let claim = ContextClaim::from_cbe_slice(&d.context).map_err(|_| {
         refused(

@@ -239,9 +239,11 @@ fn s27_s42b_one_admin_idempotency_key_admits_each_principal_on_its_own_scope_onl
     );
 }
 
-/// DENY: an installation or idempotency record overwritten (anything but insert-if-absent), a write or delete of the
-/// owner check's rows, a delete of the installation, any namespace-domain family, a marker, and every call once the
-/// deadline has passed.
+/// DENY: an installation written by a plain put, an idempotency record overwritten (anything but insert-if-absent), a
+/// write or delete of the owner check's rows, a delete of the installation, any namespace-domain family, a marker, and
+/// every call once the deadline has passed. (S2.7 task 3 lend) ALLOW: the installation's compare-and-set at the
+/// revision read, the enable and disable's write (`s27ti_an_installation_admin_scope_replaces_an_installation_only_by_
+/// compare_and_set` in `authority_tests` holds both halves).
 #[test]
 fn s27_an_installation_admin_scope_only_inserts_and_expires() {
     let s = iscope(TA);
@@ -249,18 +251,20 @@ fn s27_an_installation_admin_scope_only_inserts_and_expires() {
     let ik = install_key(&s, 0x42);
     assert!(
         g.put(&ik, &TenantInstallation::default(), Some(Some(1)))
-            .is_err()
+            .is_ok()
     );
     assert!(g.put(&ik, &TenantInstallation::default(), None).is_err());
     let k = idem_key(&s, ACTOR);
-    assert!(
-        g.put(
-            &k,
-            &AdminIdempotencyRecord(IdempotencyRecord::default()),
-            None
-        )
-        .is_err()
-    );
+    for expected in [None, Some(Some(1))] {
+        assert!(
+            g.put(
+                &k,
+                &AdminIdempotencyRecord(IdempotencyRecord::default()),
+                expected
+            )
+            .is_err()
+        );
+    }
     let t = TenantRecordKey { tenant: tid(TA) }.encode(&s).unwrap();
     assert!(g.put(&t, &TenantRecord::default(), None).is_err());
     assert!(g.delete::<TenantInstallation>(&ik).is_err());

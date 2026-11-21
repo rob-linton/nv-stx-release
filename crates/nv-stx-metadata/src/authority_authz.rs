@@ -86,6 +86,11 @@ fn role_binding_read_scope(scope: &MetadataScope) -> bool {
         // SEAM-03 INV-MD-02: (S4.2-C) the System grant's scope reads the System rows and inserts its one new binding,
         // under the System header only
         || crate::admin_audit::is_system_role_binding_admin(scope)
+        // SEAM-03 INV-MD-02: (S3.6 slice 1a) the TenantCreate scope reads the System rows for its super-admin decision
+        // (family_admitted keeps them read-only), under the System header only, never its new tenant's
+        || crate::admin_audit::created_tenant(scope).is_some()
+        // SEAM-03 INV-MD-02: (S3.6 slice 1b) and the NamespaceCreate scope, likewise read-only, under the System header
+        || crate::admin_audit::created_namespace(scope).is_some()
 }
 
 /// Administrative RoleBinding `0x06` key (§3.4.6) of the System scope: `01 20 00 06 ‖ binding_id`. (S5.8 slice 1;

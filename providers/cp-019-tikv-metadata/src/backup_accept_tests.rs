@@ -9,16 +9,30 @@
 //!   (A13: `Rejected` with `BAK_PROPOSAL_GAP`, one `bak.checkpoint.rejected` row, the lease released); an accept on an
 //!   abandoned or rejected ticket (nothing written); a second accept with another digest (refused, never a second
 //!   `Accepted`).
+//! - (S4.18 T2-1e-2b) ALLOW: two key versions of two providers give two `0x0B` rows with their own providers and one
+//!   coverage write (F2, F3); the A13 reads carry every live row's `key_ref`. DENY: a failed A-commit leaves no `0x0B`
+//!   row (nv-stx8's K2); a stored `0x0B` row of another provider fails the accept with nothing written.
+//! - (S4.18 T2-1e-2b) DENY: of two concurrent acceptances of one namespace, the one committing second conflicts and
+//!   writes nothing, whether they share a `0x0B` row or only the coverage; ALLOW: its retry keeps both (no lost
+//!   update).
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
+use core::num::NonZeroU64;
 use std::sync::Mutex;
 
 use super::*;
-use crate::backup_accept::{AcceptRequest, CheckpointAccept, STALE, Verdict, accept, ticket_view};
+use crate::backup_accept::{
+    AcceptRequest, CheckpointAccept, CheckpointAcceptance, STALE, Verdict, accept, ticket_view,
+};
 use crate::test_doubles::backup_accept::{Kernel, profile_bytes, proposal, readback};
 use crate::test_doubles::backup_read::destination;
-use nv_stx_backup::proposal::{BakCode, BakRefusal, Check, CheckpointProposal, KeyDependency};
-use nv_stx_metadata::authority::{BackupCoverageKey, BackupKeyDependencyKey, DestinationKey};
+use nv_stx_backup::proposal::{
+    BakCode, BakRefusal, Check, CheckpointProposal, KeyDependency, MdReads,
+};
+use nv_stx_metadata::authority::{
+    BackupCoverageKey, BackupKeyDependencyKey, DestinationKey, GuardedTxn, MetadataAuthority,
+    TxnOptions, upsert_key_dependencies,
+};
 use nv_stx_metadata::records::backup::{BackupCoverage, BackupKeyDependency};
 
 const DEST: [u8; 16] = [0x0D; 16];
@@ -76,7 +90,6 @@ fn accepted(
 ) -> Result<CheckpointAccept, MdError> {
     let req = AcceptRequest {
         proposal: &k.proposal,
-        key_provider: b"kms-1",
     };
     block_on(accept(mem, s, req, k, |v: &Verdict| {
         seen.lock().unwrap().push(v.clone());
@@ -86,9 +99,12 @@ fn accepted(
 
 const KEY: KeyDependency = KeyDependency {
     security_domain: [7; 16],
+    bep: [0xBE; 16],
     purpose: 6,
     key_id: [8; 16],
     key_version: 3,
+    provider: [0xA0; 16],
+    wrap_alg: 1,
 };
 
 #[test]
@@ -249,7 +265,6 @@ fn t21b3_deny_another_namespace_or_a_stale_ck_writes_nothing_and_keeps_the_lease
             &scope(A, 1, None),
             AcceptRequest {
                 proposal: &k.proposal,
-                key_provider: b"kms-1",
             },
             &k,
             |_: &Verdict| Ok(draft(1)),
@@ -365,4 +380,434 @@ fn t21b3_deny_a_fenced_lease_is_refresh_class_and_writes_nothing() {
         })
     );
     assert_eq!(mem.snapshot(), before);
+}
+
+/// The `0x0B` row of `k`'s key version, if any.
+fn dep_row(mem: &Mem, s: &MetadataScope, k: &KeyDependency) -> Option<BackupKeyDependency> {
+    mem.get::<BackupKeyDependency>(
+        s,
+        &BackupKeyDependencyKey {
+            key_id: k.key_id,
+            key_version: k.key_version,
+        },
+    )
+    .map(|v| v.record)
+}
+
+/// S4.18 T2-1e-2b (F2, F3) ALLOW: two key versions of two providers in one accept give two `0x0B` rows, each recording
+/// its own version's provider, purpose and domain, both naming the repository at seq 1; the coverage is read for update
+/// and written ONCE (two writes of one row in one transaction cannot both match the revision read, and the double's
+/// commit refuses that, as TiKV's compare-and-set does).
+#[test]
+fn t21e2b_allow_two_key_versions_two_providers_two_rows_one_coverage_write() {
+    let (mem, s) = ready(0xC1);
+    let key2 = KeyDependency {
+        key_id: [9; 16],
+        key_version: 4,
+        provider: [0xB0; 16],
+        ..KEY
+    };
+    let k = kernel(&mem, &s, vec![KEY, key2], |_| {});
+    let seen = Mutex::new(Vec::new());
+    let reads_before = mem.read_log().len();
+    assert!(matches!(
+        accepted(&mem, &s, &k, &seen).unwrap(),
+        CheckpointAccept::Accepted { .. }
+    ));
+    for want in [KEY, key2] {
+        let d = dep_row(&mem, &s, &want).expect("a 0x0B row per key version");
+        assert_eq!(d.provider, want.provider.to_vec(), "its own provider (F2)");
+        assert_eq!(
+            (d.purpose, d.security_domain.as_slice()),
+            (u32::from(want.purpose), &want.security_domain[..])
+        );
+        assert_eq!(
+            (
+                d.repositories.len(),
+                d.repositories[0].first_seq,
+                d.repositories[0].last_seq
+            ),
+            (1, 1, 1)
+        );
+    }
+    let cov_key = BackupCoverageKey { namespace: ns(A) }.encode(&s).unwrap();
+    let cov_reads = mem.read_log()[reads_before..]
+        .iter()
+        .filter(|(k, locking)| *k == cov_key && *locking)
+        .count();
+    assert_eq!(cov_reads, 1, "the coverage is read for update once (F3)");
+    // guard 3's reader (SEAM-22 §3.20) sees both versions as Found, and a version no backup lists as None
+    let scope = nv_stx_types::scope::NamespaceScope {
+        tenant: tenant(),
+        namespace: ns(A),
+    };
+    let (_, mut snap) = block_on(mem.raw_snapshot(None)).unwrap();
+    let dep_of = |snap: &mut _, k: &KeyDependency| {
+        block_on(crate::backup_coverage::backup_dependency_in(
+            snap,
+            &scope,
+            BackupKeyDependencyKey {
+                key_id: k.key_id,
+                key_version: k.key_version,
+            },
+        ))
+    };
+    use crate::backup_coverage::Dependency;
+    assert_eq!(dep_of(&mut snap, &KEY), Dependency::Found);
+    assert_eq!(dep_of(&mut snap, &key2), Dependency::Found);
+    let unlisted = KeyDependency {
+        key_version: 99,
+        ..KEY
+    };
+    assert_eq!(dep_of(&mut snap, &unlisted), Dependency::None);
+    assert_eq!(
+        mem.get::<BackupCoverage>(&s, &BackupCoverageKey { namespace: ns(A) })
+            .unwrap()
+            .record
+            .first_accepted_seq,
+        Some(1)
+    );
+}
+
+/// S4.18 T2-1e-2b (nv-stx8's K2) DENY: an A-commit whose transaction fails at commit (a concurrent writer moved the
+/// BackupState row it compare-and-sets) leaves no `0x0B` row, no coverage, and the Checkpoint `Open`; the retry on the
+/// restored row accepts with every row (ALLOW: an accepted checkpoint has all of its `0x0B` rows).
+#[test]
+fn t21e2b_deny_a_failed_a_commit_leaves_no_key_dependency_row() {
+    let (mem, s) = ready(0xC1);
+    let k = kernel(&mem, &s, vec![KEY], |_| {});
+    let sk = BackupStateKey { policy: pid(1) }.encode(&s).unwrap();
+    let stored = mem.snapshot().get(&sk).cloned().unwrap();
+    let req = AcceptRequest {
+        proposal: &k.proposal,
+    };
+    // the audit closure runs inside the transaction, before its commit: a concurrent writer's change lands there
+    let e = block_on(accept(&mem, &s, req, &k, |_: &Verdict| {
+        mem.rows.lock().unwrap().remove(&sk);
+        Ok(draft(0xA0))
+    }))
+    .unwrap_err();
+    assert_ne!(
+        e.code(),
+        err::ERR_INTERNAL,
+        "a commit conflict, not a staging fault"
+    );
+    assert!(
+        dep_row(&mem, &s, &KEY).is_none(),
+        "no 0x0B row without its A-commit"
+    );
+    assert!(
+        mem.get::<BackupCoverage>(&s, &BackupCoverageKey { namespace: ns(A) })
+            .is_none()
+    );
+    assert_eq!(
+        checkpoint_row(&mem, &s, 0xC1).state,
+        CheckpointState::Open as i32
+    );
+    // ALLOW: the row restored, the same accept commits the A-commit with its 0x0B row
+    mem.insert_value(sk, stored);
+    let seen = Mutex::new(Vec::new());
+    assert!(matches!(
+        accepted(&mem, &s, &k, &seen).unwrap(),
+        CheckpointAccept::Accepted { .. }
+    ));
+    assert_eq!(
+        checkpoint_row(&mem, &s, 0xC1).state,
+        CheckpointState::Accepted as i32
+    );
+    assert!(dep_row(&mem, &s, &KEY).is_some());
+}
+
+/// S4.18 T2-1e-2b DENY: a stored `0x0B` row of the key version naming another provider is a fault: the accept fails
+/// with nothing written, never overwriting the row's provider.
+#[test]
+fn t21e2b_deny_a_stored_key_dependency_of_another_provider_writes_nothing() {
+    let (mem, s) = ready(0xC1);
+    let k = kernel(&mem, &s, vec![KEY], |_| {});
+    plant(
+        &mem,
+        &s,
+        BackupKeyDependencyKey {
+            key_id: KEY.key_id,
+            key_version: KEY.key_version,
+        }
+        .encode(&s)
+        .unwrap(),
+        &BackupKeyDependency {
+            security_domain: KEY.security_domain.to_vec(),
+            purpose: u32::from(KEY.purpose),
+            provider: vec![0xEE; 16],
+            repositories: vec![nv_stx_metadata::records::backup::RepositoryDependency {
+                repository_id: vec![0x0F; 16],
+                first_seq: 1,
+                last_seq: 1,
+                state: nv_stx_metadata::records::backup::RepositoryState::Live as i32,
+            }],
+        },
+    );
+    let before = mem.snapshot();
+    let seen = Mutex::new(Vec::new());
+    assert_eq!(
+        accepted(&mem, &s, &k, &seen).unwrap_err().code(),
+        md::MD_VALUE_MALFORMED
+    );
+    assert_eq!(mem.snapshot(), before);
+}
+
+/// The kernel double, keeping the [`MdReads`] it was handed.
+struct Capture<'a> {
+    kernel: &'a Kernel,
+    md: Mutex<Option<MdReads>>,
+}
+
+impl CheckpointAcceptance for Capture<'_> {
+    fn accept(&self, md: &MdReads) -> Result<[u8; 32], BakRefusal> {
+        *self.md.lock().unwrap() = Some(md.clone());
+        self.kernel.accept(md)
+    }
+    fn readback_commitment(&self) -> Option<[u8; 32]> {
+        self.kernel.readback_commitment()
+    }
+}
+
+/// S4.18 T2-1e-2b: the accept's A13 reads carry every live `0x22` row's non-empty `key_ref` at `T`, verbatim (sorted,
+/// one each), for the kernel to parse; a row with none, and a Retired row's, are not carried.
+#[test]
+fn t21e2b_the_accept_carries_each_live_rows_key_ref_to_the_kernel() {
+    let mem = seeded(A, 1);
+    let s = tscope(A);
+    plant(
+        &mem,
+        &s,
+        DestinationKey { dest_id: DEST }.encode(&s).unwrap(),
+        &destination(DEST, profile_bytes()),
+    );
+    let row = |rid: u8, key_ref: Vec<u8>, retired: bool| {
+        let mut e = r6_entry();
+        e.record_id = vec![rid; 16];
+        e.key_ref = key_ref;
+        if retired {
+            e.protection_state = ProtectionState::Retired as i32;
+            e.retiring_since_ts = Some(1);
+        }
+        let k = RecordDirectoryKey {
+            bucket: bucket(3),
+            key: ObjectKey::from_wire_bytes(b"k").unwrap(),
+            record: RecordId::from_bytes([rid; 16]).unwrap(),
+        }
+        .encode(&s)
+        .unwrap();
+        (k, e)
+    };
+    for (k, e) in [
+        row(0x31, vec![0x4B; 96], false),
+        row(0x32, vec![0x4B; 96], false),
+        row(0x33, vec![0x4A; 96], false),
+        row(0x34, Vec::new(), false),
+        row(0x35, vec![0x49; 96], true),
+    ] {
+        plant(&mem, &s, k, &e);
+    }
+    assert!(matches!(
+        opened(&mem, &s, 1, 0xC1, 1).unwrap(),
+        TicketOpen::Opened(_)
+    ));
+    let k = kernel(&mem, &s, vec![], |p| {
+        p.inventory.records = 4;
+        p.inventory.stored_bytes = 4 * 4096;
+    });
+    let cap = Capture {
+        kernel: &k,
+        md: Mutex::new(None),
+    };
+    let req = AcceptRequest {
+        proposal: &k.proposal,
+    };
+    assert!(matches!(
+        block_on(accept(&mem, &s, req, &cap, |_: &Verdict| Ok(draft(0xA0)))).unwrap(),
+        CheckpointAccept::Accepted { .. }
+    ));
+    let md = cap.md.lock().unwrap().clone().unwrap();
+    assert_eq!(md.recount.records, 4);
+    assert_eq!(md.key_refs, vec![vec![0x4A; 96], vec![0x4B; 96]]);
+}
+
+/// One acceptance's coverage and `0x0B` writes for `keys` in namespace `n`, staged as the A-commit's `cover` stages
+/// them: each `0x0B` row read for update and `repo` merged in (a new entry through `seq`, or its `last_seq` raised to
+/// the max), then [`upsert_key_dependencies`] at the revisions read.
+async fn stage_cover<T: GuardedTxn>(
+    t: &mut T,
+    n: NamespaceId,
+    keys: &[KeyDependency],
+    repo: [u8; 16],
+    seq: u64,
+) -> Result<(), MdError> {
+    use nv_stx_metadata::records::backup::{RepositoryDependency, RepositoryState};
+    let mut rows = Vec::new();
+    for k in keys {
+        let dk = BackupKeyDependencyKey {
+            key_id: k.key_id,
+            key_version: k.key_version,
+        };
+        let (mut dep, rev) = match t.get_for_update::<BackupKeyDependency>(&dk).await? {
+            Some(v) => (v.record, Some(v.revision)),
+            None => (
+                BackupKeyDependency {
+                    security_domain: k.security_domain.to_vec(),
+                    purpose: u32::from(k.purpose),
+                    provider: k.provider.to_vec(),
+                    repositories: Vec::new(),
+                },
+                None,
+            ),
+        };
+        match dep
+            .repositories
+            .iter_mut()
+            .find(|r| r.repository_id == repo)
+        {
+            Some(r) => r.last_seq = r.last_seq.max(seq),
+            None => {
+                dep.repositories.push(RepositoryDependency {
+                    repository_id: repo.to_vec(),
+                    first_seq: seq,
+                    last_seq: seq,
+                    state: RepositoryState::Live as i32,
+                });
+                dep.repositories
+                    .sort_by(|a, b| a.repository_id.cmp(&b.repository_id));
+            }
+        }
+        rows.push((dk, dep, rev));
+    }
+    let rows: Vec<_> = rows.iter().map(|(k, d, r)| (*k, d, *r)).collect();
+    upsert_key_dependencies(t, n, &rows, NonZeroU64::new(seq).unwrap()).await
+}
+
+/// S4.18 T2-1e-2b, the coverage compare-and-set under two concurrent acceptances of one namespace (the XO's condition
+/// for e-2). The rules: SEAM-03 INV-MD-02 (a ticket scope writes a `0xB0` row only by insert-if-absent or
+/// compare-and-set at the revision its transaction read) and SEAM-24 INV-BAK-28 (the coverage is written ONCE per
+/// acceptance and keeps its `first_accepted_seq`; a `0x0B` row names every repository depending on its key version).
+/// [`upsert_key_dependencies`] runs over the gated double (the real `ScopeGate`, as `TikvTxn`), whose commit applies
+/// each write only at the revision it expects (TiKV's compare-and-set) and tracks no read set, so the writes' own
+/// expectations are the only defence. Each interleaving: A stages (reads, writes at what it read), B commits its own
+/// acceptance of the same namespace, then A commits.
+/// - Shared key version: the coverage accepted (first 2) and KEY's `0x0B` row naming RA through 3; A (RA, seq 9) and
+///   B (RB, seq 4) both read both rows.
+/// - Coverage only: B is key-less (main's old empty-key path) over a never-accepted coverage (the row namespace
+///   creation writes); A lists KEY, whose `0x0B` row nobody else writes, so only the coverage's compare-and-set can
+///   see B.
+///
+/// DENY: A's commit is `MD_CONFLICT` and the store is byte-for-byte what B left; B's `first_accepted_seq` and B's
+/// repository entry survive. ALLOW: A retried after B (re-reading) commits and the result holds both: the first
+/// accepted seq stays the first (2, or B's 4), and KEY's row lists RA and RB with RA's `last_seq` the max (9).
+#[test]
+fn upsert_key_dependencies_concurrent_accepts_conflict_and_lose_no_update() {
+    use nv_stx_errors::md;
+    use nv_stx_metadata::records::backup::{RepositoryDependency, RepositoryState};
+    const RA: [u8; 16] = [0x5A; 16];
+    const RB: [u8; 16] = [0x5B; 16];
+    let s = tscope(A);
+    let cov_key = BackupCoverageKey { namespace: ns(A) };
+    let dep_key = BackupKeyDependencyKey {
+        key_id: KEY.key_id,
+        key_version: KEY.key_version,
+    };
+    let repo = |id: [u8; 16], first_seq, last_seq| RepositoryDependency {
+        repository_id: id.to_vec(),
+        first_seq,
+        last_seq,
+        state: RepositoryState::Live as i32,
+    };
+    let key_row = |repositories| BackupKeyDependency {
+        security_domain: KEY.security_domain.to_vec(),
+        purpose: u32::from(KEY.purpose),
+        provider: KEY.provider.to_vec(),
+        repositories,
+    };
+    let first = |mem: &Mem| {
+        mem.get::<BackupCoverage>(&s, &cov_key)
+            .unwrap()
+            .record
+            .first_accepted_seq
+    };
+    // A staged, B committed, A committed: A conflicts and writes nothing; then A's retry (re-reading) commits
+    type Acc<'k> = (&'k [KeyDependency], [u8; 16], u64);
+    fn race(mem: &Mem, s: &MetadataScope, a: Acc<'_>, b: Acc<'_>, after_b: &dyn Fn(&Mem)) {
+        block_on(async {
+            let opts = || TxnOptions::publication(s.deadline());
+            let mut ta = mem.begin(s, opts()).await.unwrap();
+            stage_cover(&mut ta, ns(A), a.0, a.1, a.2).await.unwrap();
+            let mut tb = mem.begin(s, opts()).await.unwrap();
+            stage_cover(&mut tb, ns(A), b.0, b.1, b.2).await.unwrap();
+            tb.commit(None).await.unwrap();
+            after_b(mem);
+            let left_by_b = mem.snapshot();
+            assert_eq!(
+                code(ta.commit(None).await),
+                md::MD_CONFLICT,
+                "the second committer conflicts"
+            );
+            assert_eq!(mem.snapshot(), left_by_b, "A wrote nothing");
+            after_b(mem);
+            let mut retry = mem.begin(s, opts()).await.unwrap();
+            stage_cover(&mut retry, ns(A), a.0, a.1, a.2).await.unwrap();
+            retry.commit(None).await.unwrap();
+        });
+    }
+
+    // Shared key version
+    let mem = Mem::gated();
+    plant(
+        &mem,
+        &s,
+        cov_key.encode(&s).unwrap(),
+        &BackupCoverage {
+            first_accepted_seq: Some(2),
+        },
+    );
+    plant(
+        &mem,
+        &s,
+        dep_key.encode(&s).unwrap(),
+        &key_row(vec![repo(RA, 2, 3)]),
+    );
+    race(&mem, &s, (&[KEY], RA, 9), (&[KEY], RB, 4), &|mem| {
+        assert_eq!(first(mem), Some(2), "B keeps the stored first");
+        assert_eq!(
+            dep_row(mem, &s, &KEY).unwrap(),
+            key_row(vec![repo(RA, 2, 3), repo(RB, 4, 4)]),
+            "B's repository entry"
+        );
+    });
+    assert_eq!(first(&mem), Some(2), "the first stays the first");
+    assert_eq!(
+        dep_row(&mem, &s, &KEY).unwrap(),
+        key_row(vec![repo(RA, 2, 9), repo(RB, 4, 4)]),
+        "both repositories, RA's last_seq the max"
+    );
+
+    // Coverage only
+    let mem = Mem::gated();
+    plant(
+        &mem,
+        &s,
+        cov_key.encode(&s).unwrap(),
+        &BackupCoverage {
+            first_accepted_seq: None,
+        },
+    );
+    race(&mem, &s, (&[KEY], RA, 9), (&[], RB, 4), &|mem| {
+        assert_eq!(first(mem), Some(4), "B's acceptance is the first");
+        assert!(dep_row(mem, &s, &KEY).is_none(), "no 0x0B row of A's yet");
+    });
+    assert_eq!(
+        first(&mem),
+        Some(4),
+        "B's first is not overwritten by A's 9"
+    );
+    assert_eq!(
+        dep_row(&mem, &s, &KEY).unwrap(),
+        key_row(vec![repo(RA, 9, 9)])
+    );
 }

@@ -15,7 +15,17 @@
 //!    in order, each chunk at most [`part_bound`] less a kind-6 object's overhead, and each chunk put as it comes as
 //!    `rec/` part `i` (`PutRepositoryObject`, [`data_record_key`]: the key derived from the served record, nv-stx7's S1),
 //!    an `NXBK` kind-6 object of sequence 0. The image's SHA-256 is CP-005's own over the chunks, equal to the one the
-//!    last answer carries. CP-005 never decodes the image (SEAM-24 INV-BAK-08).
+//!    last answer carries. CP-005 never decodes the image (SEAM-24 INV-BAK-08). (S4.18 T2-1e-2b) Each answer also
+//!    names the record's envelope (its stored `WRAPPED_DEK`, verbatim) and key version, both or neither (a `none`
+//!    record); the first answer's values must repeat in every later chunk, else the attempt fails.
+//!
+//!    (T2-1e-2b, the SEAM-24 owner's rulings) Then the encrypted records' envelopes, sorted by record ID, are packed
+//!    into kind-13 EnvelopePart objects ([`envelope_part_key`], `env/` in the attempt's prefix), as many entries a part
+//!    as the host's bound holds; a plaintext checkpoint puts none. The proposal's and manifest's `key_dependencies` are
+//!    the fetched records' key versions, one per (key_id, version) (two different values of one version fail the
+//!    attempt), with their digest v2; `envelopes` commits to every entry's root, their count and the parts (`{empty
+//!    root, 0, none}` for a plaintext checkpoint). CP-005 holds envelopes only: never a key, never a KMS call (SEAM-15
+//!    P4, P5).
 //! 4. `PutRepositoryObject` (`0x0219`) for each snapshot part ([`snapshot_part_key`]), then each inventory part
 //!    ([`inventory_part_key`]: the fetched records' §3.10.3 entries sorted by record ID, as many a part as the host's bound holds, one
 //!    empty part when there is none), then the manifest ([`manifest_key`], `nv_stx_backup::manifest::body` over the
@@ -31,9 +41,19 @@
 //! refusal's code; a `ProposeCheckpoint` whose answer never came is `ERR_OUTCOME_UNKNOWN` and abandons nothing (the
 //! acceptance may have committed).
 //!
-//! Scope (S4.18 T2-1e-1, XO R5 and the narrowed R6): a `Full` of an unencrypted namespace, its objects inline or
-//! pool-stored. A ticket of another kind or backup encryption is `ERR_FEATURE_PLANNED`; a namespace with encrypted,
-//! keyed or striped records or an encryption profile gets no ticket (storage refuses the open) until slice e-2.
+//! Retries (S4.18 T6-1b, the SEAM-24 owner's ruling D-2, CP-005's documented local policy): a put the host refuses as
+//! transient (SEAM-20 class `backoff`) is retried byte-identical, at most [`PUT_RETRIES`] times with doubling waits
+//! ([`retry_wait`]); a proposal whose answer is lost on a standing session is resent identical, at most
+//! [`PROPOSE_RESENDS`] times, and the kernel answers the resend from its committed state. The waits are bounded by
+//! count only (at most 750 ms per put), not by the open `DISPATCH`'s remaining budget, which the SDK does not expose:
+//! a spent budget shows as a call with no answer, and a put with no answer is never retried. A non-transient refusal
+//! or an exhausted put budget abandons the attempt with nothing proposed.
+//!
+//! Scope (S4.18 T2-1e-2b, XO R5 and the narrowed R6): backups cover every namespace as a Full; encrypted objects are
+//! copied as ciphertext and the key versions they need are kept while the backup is held; backup encryption is not
+//! offered (policies are explicit none: a ticket of another kind or backup encryption is `ERR_FEATURE_PLANNED`); a
+//! namespace with superseding key envelopes (0x26) is refused until their codec exists (storage refuses the open), as is
+//! one with striped records.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -42,21 +62,24 @@ use nv_stx_backup::container::{
     self, Container, ContainerHeader, ENCRYPTION_NONE, FLAG_SIGNED_TRAILER, ObjectKind,
     SIG_ALG_ECDSA_P256_SHA256, SignedTrailer, TLV_PART_MODE, Tlv,
 };
+use nv_stx_backup::envelope::{self, EnvelopeCommitment, EnvelopeEntry};
 use nv_stx_backup::inventory::{self, Entry, OP_PRESENT, RecObject};
 use nv_stx_backup::proposal::{
     BackupEncryption, CheckpointKind, CheckpointProposal, CheckpointTicket, InventoryCommitment,
-    ManifestReadback, ProtectionCommitment, key_dependencies_digest,
+    KeyDependency, ManifestReadback, ProtectionCommitment, key_dependencies_digest, key_union,
 };
 use nv_stx_backup::receipt::ObjectReceipt;
 use nv_stx_backup::recovery_family::{
     ABANDON_CHECKPOINT, BUILD_CHECKPOINT, FETCH_RECORDS, OPEN_CHECKPOINT, PROPOSE_CHECKPOINT,
     PUT_REPOSITORY_OBJECT, READ_SNAPSHOT, SIGN_MANIFEST,
 };
-use nv_stx_backup::verify::{data_record_key, inventory_part_key, manifest_key, snapshot_part_key};
+use nv_stx_backup::verify::{
+    data_record_key, envelope_part_key, inventory_part_key, manifest_key, snapshot_part_key,
+};
 use nv_stx_backup::wire::{
     AbandonCheckpointRequest, BuildCheckpointRequest, FetchRecordsAnswer, FetchRecordsRequest,
-    OpenCheckpointRequest, Proposal, PutRepositoryObjectRequest, ReadSnapshotRequest, Receipt,
-    SignManifestAnswer, SignManifestRequest, SnapshotPage, Ticket,
+    KeyDep, OpenCheckpointRequest, Proposal, PutRepositoryObjectRequest, ReadSnapshotRequest,
+    Receipt, SignManifestAnswer, SignManifestRequest, SnapshotPage, Ticket,
 };
 use nv_stx_backup::{manifest, snapshot};
 use nv_stx_provider_sdk::nvpv::{self, HandlerResult, Reply, RequestError, Requester};
@@ -78,6 +101,39 @@ pub const INLINE_MAX_DEFAULT: usize = 128 * 1024;
 /// How long one host method waits for its `RESPONSE`; the SDK bounds it by the open `DISPATCH`'s remaining budget
 /// (SEAM-16 §3.19.5 "Host method `metadata.dispatch`" rule 3), so this is only the ceiling.
 const NESTED_WAIT: Duration = Duration::from_secs(30);
+
+/// (S4.18 T6-1b, the SEAM-24 owner's ruling D-2; §6.2 "Destination down or slow: CP-005 retries with backoff inside the
+/// ticket deadline") CP-005's local retry policy, part 1: a `PutRepositoryObject` the host refuses with a code whose
+/// registered SEAM-20 retry class is `backoff` is sent again, byte-identical (a repository object is write-once: an
+/// identical put replays, INV-BAK-22), at most this many times, after [`retry_wait`]. Any other refusal, and a put that
+/// got no `RESPONSE` at all (the SDK's wait is bounded by the open `DISPATCH`'s remaining budget, so a spent budget is
+/// such a put), is never retried: the attempt is abandoned with that code, and nothing is proposed.
+pub const PUT_RETRIES: u32 = 4;
+
+/// (S4.18 T6-1b, ruling D-2; §6.2 "Ambiguous acceptance: CP-005 re-reads `BackupState`; acceptance is idempotent by
+/// `(checkpoint_id, manifest_digest)`") Part 2: a `ProposeCheckpoint` whose `RESPONSE` never came while the session
+/// still stands (`RequestError::Timeout`) is resolved by identity: the identical proposal is sent again, at most this
+/// many times, after [`retry_wait`]. The kernel answers it from its committed state (the signed acceptance it kept, or
+/// CP-019's `Replayed` from the stored `BackupState` and Checkpoint row), so a resend never accepts twice. After a lost
+/// answer nothing is abandoned: a refused or unanswered resend is still `ERR_OUTCOME_UNKNOWN`.
+pub const PROPOSE_RESENDS: u32 = 2;
+
+/// The first retry's wait; each later one doubles it.
+const RETRY_BASE: Duration = Duration::from_millis(50);
+
+/// The wait before retry `n` (from 0): 50, 100, 200, 400 ms. Every retry of one put waits 750 ms in all and the
+/// proposal's resends 150 ms, far inside storage's `BuildCheckpoint` budget and a ticket's 60 s snapshot lease; each
+/// retried call is itself bounded by the `DISPATCH`'s remaining budget.
+#[must_use]
+pub fn retry_wait(n: u32) -> Duration {
+    RETRY_BASE.saturating_mul(1u32 << n.min(8))
+}
+
+/// Whether a host refusal `code` (a registered name) is transient (SEAM-20 retry class `backoff`).
+fn transient(code: &str) -> bool {
+    nv_stx_errors::registry::lookup_name(code)
+        .is_some_and(|e| e.retry() == nv_stx_errors::RetryClass::Backoff)
+}
 
 /// A §3.10.3 row frame's bytes besides its tuple and value: type, family, `tuple_len` u16, `value_len` u32.
 const FRAME_FIXED: usize = 1 + 1 + 2 + 4;
@@ -164,6 +220,34 @@ fn transport(e: &RequestError) -> &'static str {
         | RequestError::UnknownFamily
         | RequestError::SessionEnded
         | RequestError::Io(_) => UNAVAILABLE,
+    }
+}
+
+/// (S4.18 T6-1b) One `PutRepositoryObject` of `body` with the transient-refusal retries of [`PUT_RETRIES`]: its
+/// answer's body; any other refusal, an exhausted retry budget or no answer is [`Fail::Refused`] with the code.
+fn put_retrying(
+    host: &dyn RecoveryCalls,
+    t: &CheckpointTicket,
+    body: &[u8],
+) -> Result<Vec<u8>, Fail> {
+    let mut retried = 0u32;
+    loop {
+        match host.call(PUT_REPOSITORY_OBJECT, body) {
+            Ok(r) if r.status.is_empty() => return Ok(r.body),
+            Ok(r) => {
+                let code = registered(&r.status);
+                // SEAM-24 INV-BAK-01: (T6-1b, ruling D-2, §6.2) a destination down or slow is retried with backoff,
+                // the same bytes (write-once, INV-BAK-22), bounded; an exhausted budget abandons and proposes nothing
+                if retried >= PUT_RETRIES || !transient(code) {
+                    return Err(Fail::Refused(code));
+                }
+                let wait = retry_wait(retried);
+                retried += 1;
+                tracing::warn!(provider = "cp-005", attempt = ?t.attempt, code, retried, of = PUT_RETRIES, wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX), "recovery: a repository put is refused as transient; the same put is retried after backoff");
+                std::thread::sleep(wait);
+            }
+            Err(e) => return Err(Fail::Refused(transport(&e))),
+        }
     }
 }
 
@@ -275,7 +359,7 @@ fn run(
         .and_then(|n| u32::try_from(n).ok())
         .filter(|n| *n > 0)
         .ok_or(Fail::Refused(LIMIT))?;
-    let (entries, rec) = fetch_records(&t, host, &named, chunk_max, bound)?;
+    let (entries, rec, sealed) = fetch_records(&t, host, &named, chunk_max, bound)?;
     let ck = &t.checkpoint_id;
     let mut snapshot_parts = Vec::with_capacity(parts.len());
     for (i, frames) in parts.into_iter().enumerate() {
@@ -315,13 +399,25 @@ fn run(
             bound,
         )?);
     }
+    let envelopes = envelope_parts(&t, host, &sealed, bound)?;
+    let keys = key_union(sealed.iter().map(|(_, k)| *k));
     let mut p = proposal(&t, release, snapshot_parts, inv, &entries, &rec)?;
+    // SEAM-24 INV-BAK-28: the key versions the fetched records need, one per (key_id, version): two different values
+    // of one version are no canonical list, and the attempt fails rather than drop or pick one (SEAM-15 P1)
+    p.key_dependencies_digest =
+        key_dependencies_digest(&keys, &sha256).ok_or(Fail::Refused(MALFORMED))?;
+    p.key_dependencies = keys;
+    p.envelopes = envelopes;
+    // SEAM-24 INV-BAK-02: (T6-1 failpoint, CT-BAK-06) the data is put (snapshot, record, inventory and envelope parts)
+    // and the manifest is not: a builder lost here leaves `accepted` unchanged
+    #[cfg(feature = "failpoints")]
+    point(&t, crate::failpoints::Failpoint::AfterData)?;
     // created_tso is advisory and CP-005 reads no TSO: 0
     let body = manifest::body(&t, &p, 0).encode_to_vec();
     let trailer = sign_manifest(host, &t, &body)?;
     let mf_bytes = encode(&manifest_object(&t, body, trailer)?)?;
     let mf = put(host, &t, manifest_key(t.seq, ck), mf_bytes, bound)?;
-    let others = p.snapshot_parts.len() + p.inventory.parts.len();
+    let others = p.snapshot_parts.len() + p.inventory.parts.len() + p.envelopes.parts.len();
     p.manifest_readback = ManifestReadback {
         key: mf.key.clone(),
         sha256: mf.sha256,
@@ -333,15 +429,83 @@ fn run(
         binding_mac: mf.binding_mac,
     };
     p.manifest = mf;
+    // SEAM-24 INV-BAK-02: (T6-1 failpoint, CT-BAK-06) the manifest is put and nothing is proposed: a builder lost here
+    // leaves `accepted` unchanged
+    #[cfg(feature = "failpoints")]
+    point(&t, crate::failpoints::Failpoint::AfterManifest)?;
     let body = Proposal::from(&p).encode_to_vec();
-    match host.call(PROPOSE_CHECKPOINT, &body) {
-        Ok(r) if r.status.is_empty() => Ok(r.body),
-        Ok(r) => Err(Fail::Refused(registered(&r.status))),
-        // nothing left this process: nothing can have been accepted
-        Err(
-            e @ (RequestError::NoSession | RequestError::UnknownFamily | RequestError::TooLarge),
-        ) => Err(Fail::Refused(transport(&e))),
-        Err(_) => Err(Fail::Unknown(UNKNOWN)),
+    propose(host, &t, &body)
+}
+
+/// `ProposeCheckpoint` of `body`, with the lost-answer resends of [`PROPOSE_RESENDS`].
+fn propose(host: &dyn RecoveryCalls, t: &CheckpointTicket, body: &[u8]) -> Result<Vec<u8>, Fail> {
+    let mut resent = 0u32;
+    loop {
+        let reply = host.call(PROPOSE_CHECKPOINT, body);
+        // SEAM-24 INV-BAK-04: (T6-1 failpoint, CT-BAK-06) the proposal went out and its answer is lost: the acceptance
+        // may have committed, so nothing is abandoned, and the identical resend below is idempotent
+        #[cfg(feature = "failpoints")]
+        let reply = match crate::failpoints::hit(
+            t.attempt.as_bytes(),
+            crate::failpoints::Failpoint::AfterPropose,
+        ) {
+            Some(crate::failpoints::Action::Continue(h)) => {
+                h();
+                reply
+            }
+            Some(crate::failpoints::Action::Stop(h)) => {
+                h();
+                return Err(Fail::Unknown(UNAVAILABLE));
+            }
+            Some(crate::failpoints::Action::DropReply) => {
+                crate::failpoints::keep_dropped(*t.attempt.as_bytes(), body.to_vec());
+                // as a RESPONSE that never arrives on a standing session
+                Err(RequestError::Timeout)
+            }
+            None => reply,
+        };
+        match reply {
+            Ok(r) if r.status.is_empty() => return Ok(r.body),
+            Ok(r) if resent == 0 => return Err(Fail::Refused(registered(&r.status))),
+            Ok(r) => {
+                // SEAM-24 INV-BAK-04: after a lost answer a refusal proves nothing about the first send (it may have
+                // been accepted and forgotten since): the outcome stays unknown and nothing is abandoned
+                tracing::warn!(provider = "cp-005", attempt = ?t.attempt, code = registered(&r.status), resent, "recovery: a resent proposal is refused after a lost answer; the outcome stays unknown");
+                return Err(Fail::Unknown(UNKNOWN));
+            }
+            // nothing left this process: nothing can have been accepted
+            Err(
+                e
+                @ (RequestError::NoSession | RequestError::UnknownFamily | RequestError::TooLarge),
+            ) if resent == 0 => return Err(Fail::Refused(transport(&e))),
+            // SEAM-24 INV-BAK-04: (T6-1b, ruling D-2) the answer is lost on a standing session: resolve by identity,
+            // resending the identical proposal (idempotent by checkpoint_id and manifest digest), bounded
+            Err(RequestError::Timeout) if resent < PROPOSE_RESENDS => {
+                let wait = retry_wait(resent);
+                resent += 1;
+                tracing::warn!(provider = "cp-005", attempt = ?t.attempt, resent, of = PROPOSE_RESENDS, wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX), "recovery: no answer to a checkpoint proposal; resending the identical proposal");
+                std::thread::sleep(wait);
+            }
+            Err(_) => return Err(Fail::Unknown(UNKNOWN)),
+        }
+    }
+}
+
+/// (S4.18 T6-1) One fault point before the proposal: `Continue` runs its hook and goes on; `Stop` runs its hook and
+/// ends the build as an unknown outcome, so nothing is abandoned, as a killed builder leaves it; `DropReply` is a miss
+/// here (it acts after the proposal only).
+#[cfg(feature = "failpoints")]
+fn point(t: &CheckpointTicket, at: crate::failpoints::Failpoint) -> Result<(), Fail> {
+    match crate::failpoints::hit(t.attempt.as_bytes(), at) {
+        Some(crate::failpoints::Action::Continue(h)) => {
+            h();
+            Ok(())
+        }
+        Some(crate::failpoints::Action::Stop(h)) => {
+            h();
+            Err(Fail::Unknown(UNAVAILABLE))
+        }
+        Some(crate::failpoints::Action::DropReply) | None => Ok(()),
     }
 }
 
@@ -419,22 +583,93 @@ fn read_parts(
     Ok((parts, named))
 }
 
+/// An encrypted record's envelope entry and the key version its header names (T2-1e-2b).
+type Sealed = (EnvelopeEntry, KeyDependency);
+
+/// What [`fetch_records`] answers: the inventory entries, the `rec/` parts put and the sealed records.
+type Fetched = (Vec<Entry>, Vec<RecObject>, Vec<Sealed>);
+
+/// The fields of a record's first `FetchRecords` answer every later one must repeat: image length, representation,
+/// security domain, envelope and key version.
+type Repeated = (u64, u32, Vec<u8>, Vec<u8>, Option<KeyDep>);
+
 /// (T2-1e-1b, module docs step 3) Every named record fetched and put as `rec/` parts: the records' inventory entries
-/// (ascending by record ID) and every part put (ascending by key), each with its object's SHA-256 and size.
+/// (ascending by record ID), every part put (ascending by key), each with its object's SHA-256 and size, and (T2-1e-2b)
+/// each encrypted record's envelope and key version (ascending by record ID).
 fn fetch_records(
     t: &CheckpointTicket,
     host: &dyn RecoveryCalls,
     named: &NamedRecords,
     chunk_max: u32,
     bound: usize,
-) -> Result<(Vec<Entry>, Vec<RecObject>), Fail> {
+) -> Result<Fetched, Fail> {
     let mut entries = Vec::with_capacity(named.len());
     let mut rec = Vec::new();
+    let mut sealed = Vec::new();
     for (rid, n) in named {
-        entries.push(fetch_record(t, host, rid, n, chunk_max, bound, &mut rec)?);
+        let (entry, s) = fetch_record(t, host, rid, n, chunk_max, bound, &mut rec)?;
+        entries.push(entry);
+        sealed.extend(s);
     }
     rec.sort();
-    Ok((entries, rec))
+    Ok((entries, rec, sealed))
+}
+
+/// (T2-1e-2b, module docs step 3a) The envelope parts of `sealed` (ascending by record ID), each put as it is packed,
+/// and their commitment; none for a plaintext checkpoint.
+fn envelope_parts(
+    t: &CheckpointTicket,
+    host: &dyn RecoveryCalls,
+    sealed: &[Sealed],
+    bound: usize,
+) -> Result<EnvelopeCommitment, Fail> {
+    let entries: Vec<EnvelopeEntry> = sealed.iter().map(|(e, _)| e.clone()).collect();
+    if entries.is_empty() {
+        // SEAM-24 INV-BAK-08: (the owner's ruling) a plaintext checkpoint writes no env/ part
+        return Ok(EnvelopeCommitment::empty(&sha256));
+    }
+    let overhead = encode(&object(t, ObjectKind::EnvelopePart, Vec::new())?)?.len();
+    let body_max = bound
+        .checked_sub(overhead)
+        .map(|n| n.min(envelope::PART_BODY_MAX))
+        .ok_or(Fail::Refused(LIMIT))?;
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    while start < entries.len() {
+        // as many whole entries as fit the part's body; a single entry over it is refused, never split
+        let mut end = start;
+        let mut size = 0usize;
+        while let Some(e) = entries.get(end) {
+            let len = 18usize.saturating_add(e.envelope.len());
+            if size.saturating_add(len) > body_max {
+                break;
+            }
+            size = size.saturating_add(len);
+            end += 1;
+        }
+        if end == start {
+            return Err(Fail::Refused(LIMIT));
+        }
+        let part = u32::try_from(parts.len()).map_err(|_| Fail::Refused(LIMIT))?;
+        let body = envelope::encode_part(entries.get(start..end).unwrap_or_default())
+            .ok_or(Fail::Refused(MALFORMED))?;
+        // SEAM-15 INV-KEY-27: (P5) the part holds the stored envelopes only, never a key
+        let bytes = encode(&object(t, ObjectKind::EnvelopePart, body)?)?;
+        parts.push(put(
+            host,
+            t,
+            envelope_part_key(t.seq, &t.checkpoint_id, part),
+            bytes,
+            bound,
+        )?);
+        start = end;
+    }
+    Ok(EnvelopeCommitment {
+        merkle_root: envelope::merkle_root(&entries, &sha256)
+            .map_err(|_| Fail::Refused(MALFORMED))?,
+        records: u64::try_from(entries.len()).map_err(|_| Fail::Refused(LIMIT))?,
+        parts,
+    })
 }
 
 /// One record's image, `FetchRecords` from offset 0 in order, each chunk put as its `rec/` part as it comes; its
@@ -447,13 +682,14 @@ fn fetch_record(
     chunk_max: u32,
     bound: usize,
     rec: &mut Vec<RecObject>,
-) -> Result<Entry, Fail> {
+) -> Result<(Entry, Option<Sealed>), Fail> {
     let bad = Fail::Refused(MALFORMED);
     let mut digest = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
     let mut offset = 0u64;
     let mut part = 0u32;
-    // the image length and the entry fields the first answer names; every later answer must repeat them
-    let mut first: Option<(u64, u32, Vec<u8>)> = None;
+    // the image length, the entry fields, the envelope and the key the first answer names; every later answer must
+    // repeat them (T2-1e-2b: an envelope or key that changes between chunks fails the attempt)
+    let mut first: Option<Repeated> = None;
     loop {
         let req = FetchRecordsRequest {
             attempt: t.attempt.as_bytes().to_vec(),
@@ -465,7 +701,13 @@ fn fetch_record(
         let a = FetchRecordsAnswer::decode(a.as_slice()).map_err(|_| Fail::Refused(MALFORMED))?;
         let len = u64::try_from(a.bytes.len()).map_err(|_| Fail::Refused(MALFORMED))?;
         let end = offset.checked_add(len).ok_or(Fail::Refused(MALFORMED))?;
-        let fields = (a.image_len, a.representation, a.security_domain.clone());
+        let fields = (
+            a.image_len,
+            a.representation,
+            a.security_domain.clone(),
+            a.envelope.clone(),
+            a.key.clone(),
+        );
         // the answer is the chunk asked for, of the record asked for, within the image every answer names
         if a.record_id.as_slice() != rid.as_slice()
             || a.offset != offset
@@ -491,8 +733,8 @@ fn fetch_record(
             if a.image_sha256.as_slice() != sha.as_slice() {
                 return Err(bad);
             }
-            let (_, representation, domain) = first.ok_or(Fail::Refused(MALFORMED))?;
-            return Ok(Entry {
+            let (_, representation, domain, env, key) = first.ok_or(Fail::Refused(MALFORMED))?;
+            let entry = Entry {
                 record_id: *rid,
                 stored_len: n.stored_length,
                 sha256: sha,
@@ -501,7 +743,21 @@ fn fetch_record(
                 security_domain: <[u8; 16]>::try_from(domain.as_slice())
                     .map_err(|_| Fail::Refused(MALFORMED))?,
                 op: OP_PRESENT,
-            });
+            };
+            // SEAM-24 INV-BAK-28: an envelope and a key version together, or neither (a none record: P4); CP-005 only
+            // carries what the kernel served, never decodes it
+            let sealed = match (env.is_empty(), key) {
+                (true, None) => None,
+                (false, Some(k)) => Some((
+                    EnvelopeEntry {
+                        record_id: *rid,
+                        envelope: env,
+                    },
+                    nv_stx_backup::wire::key_dep(&k).map_err(|_| Fail::Refused(MALFORMED))?,
+                )),
+                _ => return Err(bad),
+            };
+            return Ok((entry, sealed));
         }
     }
 }
@@ -604,7 +860,7 @@ fn put(
         sha256: sha256(&bytes).to_vec(),
         bytes,
     };
-    let answer = call_ok(host, PUT_REPOSITORY_OBJECT, &req.encode_to_vec())?;
+    let answer = put_retrying(host, t, &req.encode_to_vec())?;
     let r = Receipt::decode(answer.as_slice()).map_err(|_| Fail::Refused(MALFORMED))?;
     let r = ObjectReceipt::try_from(&r).map_err(|_| Fail::Refused(MALFORMED))?;
     // the receipt is for the object just put, or the proposal would carry another object's
@@ -682,6 +938,8 @@ fn proposal(
         key_dependencies: Vec::new(),
         extension_state_digest: nothing,
         encryption: t.encryption,
+        // (S4.18 T2-1e-2b) the caller sets the envelopes and key versions it fetched; a plaintext checkpoint keeps these
+        envelopes: EnvelopeCommitment::empty(&sha256),
     })
 }
 

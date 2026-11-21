@@ -111,6 +111,9 @@ pub mod meta_health;
 pub mod meta_roll_lease;
 /// S4.20 slice 1: the LB adapter's one write, `AppendMeterCheckpoint`, under its sealed `LbAdapter` scope.
 pub mod meter_append;
+/// S3.6 slice 1b: a new namespace in a tenant, created by a super administrator under the kernel-minted NamespaceCreate
+/// grant scope, with its T2 audit event; and the namespace-authority lookup's NamespaceOwnership read.
+pub mod namespace_admin;
 /// S4.21 `internal.auz.evaluate`: one subject's bindings, NsPolicy stripe 0 and `0x04` row in one namespace, read-only.
 pub mod namespace_authz;
 /// S4.19 task 1 slice 2: a namespace's own BucketRecord `0x03` rows, get and list, read for its tenant's Active root
@@ -133,6 +136,9 @@ pub mod read_lease;
 pub mod read_snapshot;
 /// A record's owner-stamped stored value, for writes outside `TikvTxn` (SEAM-03 0.21).
 pub mod record_value;
+/// S4.18 T4-1b: a namespace's restore created (RestoreRecord `0xB0` kind `0x06` Planned or Failed, RestoreHead kind
+/// `0x0D`) and aborted, each in one transaction under the kernel-minted RestoreAdmin grant scope.
+pub mod restore;
 /// S4.7 slice 5: a namespace's NamespaceRoleBinding `0x43` rows created and revoked by its tenant's root.
 pub mod role_binding_admin;
 /// WP-D3-19 task 2: a tenant's or namespace's configured limits document, LimitsConfig `0x09`, under the grant scope.
@@ -152,6 +158,9 @@ pub mod system_role_binding;
 /// caller storage already authorized, under the kernel-minted read-only SystemInventoryRead grant scope (purpose 44), in
 /// one transaction that writes nothing.
 pub mod system_tenants;
+/// S3.6 slice 1a: a new tenant and its root, created by a super administrator under the kernel-minted TenantCreate
+/// grant scope, with its T2 audit event.
+pub mod tenant_admin;
 /// S2.7 task 3 slice 1: a tenant's new TenantInstallation `0x07` with its T2 audit event, under the kernel-minted
 /// InstallationAdmin grant scope.
 pub mod tenant_installation;

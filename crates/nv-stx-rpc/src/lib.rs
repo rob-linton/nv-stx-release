@@ -10,7 +10,8 @@
 //! with SEAM-20's `ErrorStatus` (`proto::errors`, `Action::PeerError`, `Session::session_error`); WP-D0-16 P5-1
 //! (SEAM-08 0.5) adds the §3.4 request envelope and the exec service bodies (`proto::exec`,
 //! `schemas/rpc/v1/exec.proto`) with their structural rules ([`exec`]); SEAM-08 0.6 adds the permit MAC
-//! (HMAC-SHA256, OD-RPC-08) and the per-session permit key of `HELLO_ACK` ([`permit`]).
+//! (HMAC-SHA256, OD-RPC-08) and the per-session permit key of `HELLO_ACK` ([`permit`]); S4.32 S2 adds the C4 PEER
+//! bodies (`schemas/rpc/v1/peer.proto`) and their structural rules ([`peer`]).
 #![forbid(unsafe_code)]
 // Parsers of untrusted bytes must not panic (SEAM-01 §3.11).
 #![deny(
@@ -25,6 +26,7 @@ pub mod frame;
 pub mod hello;
 pub mod machine;
 pub mod meta;
+pub mod peer;
 pub mod permit;
 pub mod proto;
 pub mod session;

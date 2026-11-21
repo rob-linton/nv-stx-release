@@ -109,8 +109,8 @@ mod placement;
 // S4.4 slice 2 (WP-D3-04 task 1): background scrub of every opened pool's sealed segments (`[scrub] bytes_per_s`)
 mod scrub;
 
-// (S4.18 B3a) the SCC repository.get handler's read through this server's GET engine
-#[cfg(feature = "dev-gate")]
+// (S4.18 B3a) the SCC repository.get handler's read through this server's GET engine ((F1) `backup-loopback` builds)
+#[cfg(feature = "backup-loopback")]
 mod repository_read;
 // (S4.18 T2-1c-2) CP-005's recovery host methods over this server's publication and metadata authority
 mod recovery;
@@ -549,6 +549,93 @@ fn read_scopes(
         .filter_map(|p| store_scope(&p.allocations, ctx, capability, StoreOps::READ))
         .collect();
     ReadScopes::new(scopes, pools.iter().map(|p| p.id).collect())
+}
+
+/// S4.32 slice S2 (SEAM-08 §3.23 C4 target): the kernel WRITE store scope of a peer stage into `allocation` of
+/// `scope`'s namespace on `pools`: the pool whose allocation of that namespace IS `allocation`, through the same
+/// placement verdict a local write takes (`placement::write_allocation`, re-checked for capacity); `None` when no pool
+/// holds it, it belongs to another namespace, or its placement refuses writes. No `RequestContext` exists on the
+/// target: the namespace is the envelope's, which the verified `ReplicaWrite` token bound, and the capability is that
+/// token's id.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "S4.32 S2: the acceptor's C4 arm (a follow-up) is the first product caller"
+    )
+)]
+fn peer_write_scope(
+    pools: &[PoolData],
+    scope: &NamespaceScope,
+    allocation: nv_stx_types::id::AllocationId,
+    capability: nv_stx_types::id::ScopedCapabilityId,
+) -> Option<(DriveId, StoreScope)> {
+    let (tenant, namespace) = (*scope.tenant.as_bytes(), *scope.namespace.as_bytes());
+    // SEAM-11 INV-TOP-12: the target's own allocation of the namespace, never one of another namespace
+    let p = pools.iter().find(|p| {
+        p.allocations.iter().any(|a| {
+            a.id == *allocation.as_bytes() && a.tenant == tenant && a.namespace == namespace
+        })
+    })?;
+    let a = placement::write_allocation(
+        &p.allocations,
+        p.placement.as_ref(),
+        tenant,
+        namespace,
+        Instant::now(),
+    )
+    .ok()?;
+    if a.id != *allocation.as_bytes() {
+        return None;
+    }
+    Some((
+        p.id,
+        StoreScope {
+            capability,
+            tenant: scope.tenant,
+            namespace: scope.namespace,
+            allocation,
+            allocation_generation: a.generation,
+            ops: StoreOps::WRITE,
+            // PILOT: the one writer epoch of the bed, as `scope_of`
+            writer_epoch: Some(1),
+        },
+    ))
+}
+
+/// S4.32 slice S2: a C4 target's view of this node's pools and drives ([`super::peer_stage::StageHost`]). The
+/// placement generation is the node's current one: `PlacementGeneration::FIRST` until TOP records exist (the PILOT note
+/// of `placement`).
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "S4.32 S2: the acceptor's C4 arm (a follow-up) is the first product caller"
+    )
+)]
+pub(in crate::exec) struct PoolsStageHost {
+    pools: Vec<PoolData>,
+    drives: Arc<dyn DynDriveIo>,
+    placement: nv_stx_types::generation::PlacementGeneration,
+}
+
+impl super::peer_stage::StageHost for PoolsStageHost {
+    fn write_scope(
+        &self,
+        scope: &NamespaceScope,
+        allocation: nv_stx_types::id::AllocationId,
+        capability: nv_stx_types::id::ScopedCapabilityId,
+    ) -> Option<(DriveId, StoreScope)> {
+        peer_write_scope(&self.pools, scope, allocation, capability)
+    }
+
+    fn placement_generation(&self) -> Option<nv_stx_types::generation::PlacementGeneration> {
+        Some(self.placement)
+    }
+
+    fn drives(&self) -> &dyn DynDriveIo {
+        &*self.drives
+    }
 }
 
 /// S6.29-AIS-L1 option C (the SEAM-08 owner's ruling of 13 November 2026): whether any pool of `pools` holds an
@@ -1863,6 +1950,9 @@ impl<S: ExecSource> ExecHost<S> {
             }),
             // SKEW-STALE-READ: a product start's gate and settled check (set on the BenchAck before any read)
             windowless: bench.windowless(),
+            // S6.24 slice 2: a membership change past the start's single holder demotes the Enabled buckets kept
+            // one-sync, on a bed and a product start alike (the pass's one demotion source)
+            demote: Some(super::bench_ack::demote_hook(bench)),
         };
         if spawn_renewals(lease, port, Some(join)).is_err() {
             tracing::error!(
@@ -2604,6 +2694,9 @@ impl<S: ExecSource> ExecHost<S> {
                 v1_audit_ids_reminted = n.v1_audit_ids_reminted,
                 "BENCH REPLAY: namespace replayed from its OBJECT_META marks"
             );
+            // S6.24 V3 (c): a kept versioned carrier holds this namespace's replay floor; the STATUS line shows it
+            super::bench_ack::REPLAY_KEPT_VERSIONED
+                .fetch_add(n.kept_versioned, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(scopes)
     }
@@ -5168,17 +5261,27 @@ impl<S: ExecSource> SessionExec<S> {
         let ctx = Arc::clone(&a.ctx);
         // S5.13 v2: in a bed build with spans attached, the resolve's `block_on` is split like the view's
         let mut split = super::spans::ViewSplit::start_resolve(self.host.spans.attached());
-        let got = match held {
-            Some(h) => split.block_on(
+        // S4.3 max-object GET: the resolve is polled on this, the session's, thread for at most FAST_SLICE, and only one
+        // still running then moves off it, so the session keeps answering the lb's PINGs however long it takes (a
+        // 6158-part GET's took 19-21 s, past the lb's ~17.5 s liveness bound)
+        let resolved = match held {
+            Some(h) => resolve_inline_first(
+                io,
                 &rt,
+                &mut split,
                 data.engine
                     .get_held(ctx, &req, store_scope, a.execution, whole, h),
             ),
-            None => split.block_on(
+            None => resolve_inline_first(
+                io,
                 &rt,
+                &mut split,
                 data.engine
                     .get_with(ctx, &req, store_scope, a.execution, whole),
             ),
+        };
+        let Some(got) = resolved else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
         };
         t.end("cp019.resolve", got.is_ok());
         split.end(got.is_ok());
@@ -6952,9 +7055,10 @@ impl<S: ExecSource> SessionExec<S> {
         // S6.24 V4 (q90 Q3, as DeleteBucket): another node's answered PUTs of the bucket are published first. S6.25 slice
         // 1: then one-sync PUTs answered while the bucket was unversioned publish before the change commits, and its
         // later PUTs take two-sync, so none is ever superseded and dropped under versioning
-        if let Err(e) = super::bench_ack::versioning_gates(
+        // (S6.24 slice 2: the change's hold, released at its outcome; only a clean commit to Enabled lifts the two-sync)
+        let change = match super::bench_ack::versioning_gates(
             &self.host.rt,
-            self.host.bench.as_deref(),
+            self.host.bench.as_ref(),
             self.host
                 .replayed
                 .load(std::sync::atomic::Ordering::Acquire),
@@ -6962,10 +7066,13 @@ impl<S: ExecSource> SessionExec<S> {
             bucket,
             md_scope.deadline(),
         ) {
-            let status = engine_status(&e);
-            tracing::info!(status = status.name(), code = %e.code(), "exec: bucket versioning refused before its commit (pending one-sync publications)");
-            return failure(status, &e);
-        }
+            Ok(change) => change,
+            Err(e) => {
+                let status = engine_status(&e);
+                tracing::info!(status = status.name(), code = %e.code(), "exec: bucket versioning refused before its commit (pending one-sync publications)");
+                return failure(status, &e);
+            }
+        };
         // review M1 (as DeleteBucket's M4): after the drain (a live refusal is noted before its ticket is released), an
         // answered PUT this process keeps unpublished for a later start
         if let Err(e) = kept_versioning_gate(&self.host.given_up, bucket) {
@@ -7003,6 +7110,10 @@ impl<S: ExecSource> SessionExec<S> {
         )) {
             Ok(_) => {
                 tracing::info!("exec: bucket versioning committed");
+                // S6.24 slice 2 (XO V2): a known commit; the lift decides (Enabled, single holder, no overlap)
+                if let Some(change) = change {
+                    change.lift(to);
+                }
                 ok_with(proto::response_envelope::Body::Completed(px::Completed {
                     outcome: Some(px::Outcome {
                         kind: Some(px::outcome::Kind::Bucket(px::BucketDone {
@@ -8331,7 +8442,7 @@ impl<S: ExecSource> SessionExec<S> {
             ack.fell_back();
             return two_sync();
         }
-        // S6.24 slice 1 (XO ruling R0): an Enabled bucket's PUTs keep one-sync on a bed build, its Completes do not (a
+        // S6.24: an Enabled bucket's PUTs keep one-sync on a single holder, its Completes do not (a
         // one-sync Complete names no version); decided before anything is written
         if ack.puts_only(bucket) {
             ack.fell_back();
@@ -8616,6 +8727,63 @@ pub(crate) fn serving<T: Send>(io: &mut dyn StreamIo, op: impl FnOnce() -> T + S
         }
         running.join().ok()
     })
+}
+
+/// S4.3 max-object GET: runs a GET's resolve `op` off the session's thread through [`serving`], so the session answers
+/// PINGs however long the resolve runs (the lb closes a session silent past its liveness bound); `None` if `op`
+/// panicked.
+pub(crate) fn resolve_off_session<T: Send>(
+    io: &mut dyn StreamIo,
+    op: impl FnOnce() -> T + Send,
+) -> Option<T> {
+    #[cfg(test)]
+    OFF_SESSION.with(|n| n.set(n.get() + 1));
+    serving(io, op)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test only: how many operations this thread moved off itself through [`resolve_off_session`].
+    pub(crate) static OFF_SESSION: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// S4.3 max-object GET: how long [`resolve_inline_first`] polls a GET's resolve on the session's thread before it moves
+/// the rest off it; well under the lb's ~17.5 s liveness bound and its PING interval. abgd A/B (x86, 64 KiB c1): an
+/// inline resolve took ~46 µs, moving every one off added ~150 µs spawn + ~130 µs join (p50 +0.2 ms, obj/s 0.966).
+pub(crate) const FAST_SLICE: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// S4.3 max-object GET: polls a GET's `resolve` on this, the session's, thread for at most [`FAST_SLICE`], no thread
+/// spawned (the common case); one still running then continues, the same future, off the session's thread through
+/// [`resolve_off_session`] while the session answers PINGs. `None` if the resolve panicked, on either path. Provider
+/// calls the inline slice makes go to this thread's open Dispatch directly, the remainder's through `spans::collect`
+/// and `spans::fold_back`; `split` times both parts as one resolve. `rt`'s time driver bounds the slice (the storage
+/// runtime is built with `enable_all`).
+pub(crate) fn resolve_inline_first<F>(
+    io: &mut dyn StreamIo,
+    rt: &Handle,
+    split: &mut super::spans::ViewSplit,
+    resolve: F,
+) -> Option<F::Output>
+where
+    F: std::future::Future + Send,
+    F::Output: Send,
+{
+    let mut resolve = std::pin::pin!(resolve);
+    let fast = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        split.block_on(rt, async {
+            tokio::time::timeout(FAST_SLICE, resolve.as_mut()).await
+        })
+    }));
+    match fast {
+        Ok(Ok(out)) => return Some(out),
+        Ok(Err(_elapsed)) => {}
+        Err(_panicked) => return None,
+    }
+    let rest = resolve.as_mut();
+    resolve_off_session(io, move || {
+        super::spans::collect(|| split.block_on(rt, rest))
+    })
+    .map(super::spans::fold_back)
 }
 
 /// WP-D2-02 (SEAM-16 §3.9 0x0006, §3.10.4 `deny` policy): a CompleteMultipartUpload with a bound `object.pre-publish`
@@ -10599,5 +10767,81 @@ mod tests {
         let t = std::time::Instant::now();
         assert_eq!(serving(&mut io, || -> u8 { panic!("op") }), None);
         assert!(t.elapsed() < KEEPALIVE_SLICE / 2 && io.0 == 0);
+    }
+
+    /// A runtime like storage's (`nv_stx_runtime::service::build_runtime`: multi-thread, `enable_all`).
+    fn timed_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// S4.3 GET fast path (abgd: an inline resolve ~46 µs, a thread per GET +0.2 ms p50): a resolve that ends within
+    /// [`FAST_SLICE`], suspending or not, is polled to its end on the session's thread; no thread is spawned, no
+    /// keepalive served. A panicking one answers `None`, as off the session.
+    #[test]
+    fn a_fast_resolve_completes_inline_with_no_thread_spawned() {
+        let rt = timed_runtime();
+        let session = std::thread::current().id();
+        let before = OFF_SESSION.with(Cell::get);
+        let mut io = Slices(0);
+        let mut split = super::super::spans::ViewSplit::start_resolve(false);
+        let got = resolve_inline_first(&mut io, rt.handle(), &mut split, async {
+            std::thread::current().id()
+        });
+        assert_eq!(
+            got,
+            Some(session),
+            "a ready resolve ran on the session's thread"
+        );
+        let got = resolve_inline_first(&mut io, rt.handle(), &mut split, async {
+            tokio::time::sleep(FAST_SLICE / 10).await;
+            (std::thread::current().id(), 7)
+        });
+        assert_eq!(
+            got,
+            Some((session, 7)),
+            "a resolve that suspends within the slice stays inline"
+        );
+        let boom = || -> u8 { panic!("resolve") };
+        let got = resolve_inline_first(&mut io, rt.handle(), &mut split, async move { boom() });
+        assert_eq!(got, None, "a panicking inline resolve answers None");
+        assert_eq!(
+            OFF_SESSION.with(Cell::get),
+            before,
+            "no resolve moved off the session"
+        );
+        assert_eq!(io.0, 0, "an inline resolve needs no keepalive");
+    }
+
+    /// S4.3 GET slow path: a resolve still running after [`FAST_SLICE`] continues, the same future, off the session's
+    /// thread while the session is kept alive, and its result is the answer.
+    #[test]
+    fn a_resolve_past_the_fast_slice_moves_off_the_session_and_answers() {
+        let rt = timed_runtime();
+        let session = std::thread::current().id();
+        let before = OFF_SESSION.with(Cell::get);
+        let mut io = Slices(0);
+        let mut split = super::super::spans::ViewSplit::start_resolve(false);
+        let got = resolve_inline_first(&mut io, rt.handle(), &mut split, async {
+            let first = std::thread::current().id();
+            tokio::time::sleep(FAST_SLICE + KEEPALIVE_SLICE * 2).await;
+            (first, std::thread::current().id(), 8)
+        });
+        let (first, rest, out) = got.expect("the resolve ran");
+        assert_eq!(out, 8);
+        assert_eq!(first, session, "the resolve began inline");
+        assert_ne!(
+            rest, session,
+            "the same resolve ended off the session's thread"
+        );
+        assert_eq!(
+            OFF_SESSION.with(Cell::get),
+            before + 1,
+            "it moved off the session once"
+        );
+        assert!(io.0 >= 1, "the session was kept alive while it ran");
     }
 }

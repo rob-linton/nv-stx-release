@@ -63,9 +63,12 @@ fn receipt(key: &str, fill: u8) -> ObjectReceipt {
 
 const KEY: KeyDependency = KeyDependency {
     security_domain: [7; 16],
-    purpose: 6,
+    bep: [0xBE; 16],
+    purpose: 1,
     key_id: [8; 16],
     key_version: 3,
+    provider: [0xA0; 16],
+    wrap_alg: 1,
 };
 
 /// The all-good T2-1 `Full` seq 2 over an accepted seq 1, sealed, and the kernel's readback of its manifest (stored
@@ -143,6 +146,7 @@ fn fx(created_tso: u64) -> (CheckpointProposal, MdReads, ManifestRead) {
         key_dependencies: vec![KEY],
         extension_state_digest: [6; 32],
         encryption: BackupEncryption::None,
+        envelopes: nv_stx_backup::envelope::EnvelopeCommitment::empty(&sha),
     };
     let scope = ReceiptScope {
         namespace: p.namespace,
@@ -190,6 +194,7 @@ fn fx(created_tso: u64) -> (CheckpointProposal, MdReads, ManifestRead) {
             stored_bytes: 4_096,
         },
         needed_keys: vec![KEY],
+        key_refs: Vec::new(),
     };
     (p, md, read)
 }
@@ -204,6 +209,7 @@ fn session(read: Option<&ManifestRead>) -> SessionFacts<'_> {
         served: None,
         mac: &KeyedMac,
         sha256: &sha,
+        key_ref: &|_| None,
     }
 }
 
@@ -236,6 +242,59 @@ fn t21b_ticket_ids_are_storage_minted_ck_and_bt() {
     assert_eq!(
         mint_ticket_ids(&mut Zeros).unwrap_err(),
         DomainError::InvalidId
+    );
+}
+
+/// S4.18 T4-1b (nv-stx's ruling R5a): a restore's rd is drawn under the storage marker, `rd_`, two draws differ, and a
+/// source of zeros never yields an all-zero ID.
+#[test]
+fn s418_t41_restore_ids_are_kernel_minted() {
+    let mut e = Counter(0);
+    let a = mint_restore_id(&mut e).unwrap();
+    let b = mint_restore_id(&mut e).unwrap();
+    assert!(a.to_text().starts_with("rd_"), "{}", a.to_text());
+    assert_ne!(a.as_bytes(), b.as_bytes());
+    assert_ne!(a.as_bytes(), &[0u8; 16]);
+    assert!(crate::ids::STORAGE_PILOT_ISSUED.contains(&0x0083));
+    assert_eq!(
+        mint_restore_id(&mut Zeros).unwrap_err(),
+        DomainError::InvalidId
+    );
+}
+
+/// S4.18 T4-1b (nv-stx's SEAM-20 ruling R6): each plan refusal maps to the registered code of the same name, with the
+/// §6.1 kind and retry `no` (the registry is the independent source; `PlanCode::as_str` is the backup crate's).
+#[test]
+fn s418_t41_plan_codes_are_the_registered_bak_codes() {
+    use nv_stx_errors::{ErrorKind, RetryClass, registry};
+    for (code, ordinal, kind) in [
+        (PlanCode::ScopeMismatch, 6, ErrorKind::PermissionDenied),
+        (
+            PlanCode::RepositoryIntegrity,
+            17,
+            ErrorKind::IntegrityFailure,
+        ),
+        (
+            PlanCode::SchemaUnsupported,
+            18,
+            ErrorKind::UnsupportedFeature,
+        ),
+    ] {
+        let c = plan_error_code(code);
+        let e = registry::lookup(c).expect("registered");
+        assert_eq!(e.name(), code.as_str());
+        assert_eq!((c.domain(), c.ordinal()), (0x18, ordinal));
+        assert_eq!(
+            (e.kind(), e.retry()),
+            (kind, RetryClass::No),
+            "{}",
+            e.name()
+        );
+    }
+    let conflict = registry::lookup(nv_stx_errors::bak::BAK_RESTORE_STATE_CONFLICT).unwrap();
+    assert_eq!(
+        (conflict.name(), conflict.kind(), conflict.code().ordinal()),
+        ("BAK_RESTORE_STATE_CONFLICT", ErrorKind::StateConflict, 24)
     );
 }
 
@@ -319,6 +378,8 @@ fn t21e_the_served_set_is_a13s_inventory_and_data() {
         entry,
         parts: 1,
         complete: true,
+        key: None,
+        envelope: None,
     }];
     let rec = [(
         nv_stx_backup::verify::data_record_key(&entry.record_id, 0),
@@ -328,6 +389,7 @@ fn t21e_the_served_set_is_a13s_inventory_and_data() {
     let set = ServedSet {
         records: &records,
         rec: &rec,
+        env: &[],
     };
     let (mut p, mut md, _) = fx(1);
     p.inventory.merkle_root = merkle_root(&[entry], &sha).unwrap();
@@ -344,6 +406,7 @@ fn t21e_the_served_set_is_a13s_inventory_and_data() {
     let empty = ServedSet {
         records: &[],
         rec: &[],
+        env: &[],
     };
     s.served = Some(&empty);
     let gap = accept_checkpoint(&p, &s, &md).unwrap_err();
@@ -353,4 +416,165 @@ fn t21e_the_served_set_is_a13s_inventory_and_data() {
     s0.served = Some(&empty);
     let gap = accept_checkpoint(&p0, &s0, &md0).unwrap_err();
     assert_eq!((gap.check, gap.code), (Check::A13, BakCode::ProposalGap));
+}
+
+/// S4.18 T2-1e-2: the kernel's needed keys are the snapshot's (`md.needed_keys`) and every served record's own, and A13
+/// holds the proposal to exactly that union. ALLOW: a sealed record served under `KEY2`, its envelope in one `env/`
+/// part, and a proposal listing `KEY` (the snapshot's) and `KEY2`. DENY (`BAK_PROPOSAL_GAP`): the same proposal
+/// without `KEY2` (a served record's key missing), or without `KEY` (the snapshot's).
+#[test]
+fn t21e2_needed_keys_are_the_snapshots_and_the_served_records() {
+    use nv_stx_backup::envelope::{EnvelopeCommitment, EnvelopeEntry, merkle_root as env_root};
+    use nv_stx_backup::inventory::{
+        Entry, EnvObject, OP_PRESENT, ServedRecord, ServedSet, data_commitment, merkle_root,
+    };
+    let key2 = KeyDependency {
+        key_id: [9; 16],
+        ..KEY
+    };
+    let entry = Entry {
+        record_id: [0x22; 16],
+        stored_len: 4_096,
+        sha256: [0x1A; 32],
+        representation: 0x0203,
+        security_domain: [7; 16],
+        op: OP_PRESENT,
+    };
+    let env = EnvelopeEntry {
+        record_id: entry.record_id,
+        envelope: vec![0xD2; 72],
+    };
+    let records = [ServedRecord {
+        entry,
+        parts: 1,
+        complete: true,
+        key: Some(key2),
+        envelope: env.leaf_hash(&sha),
+    }];
+    let rec = [(
+        nv_stx_backup::verify::data_record_key(&entry.record_id, 0),
+        [0x2B; 32],
+        4_300,
+    )];
+    let (p0, md, _) = fx(1);
+    let part = receipt(
+        &nv_stx_backup::verify::envelope_part_key(p0.seq, &p0.checkpoint_id, 0),
+        4,
+    );
+    let env_objects = [EnvObject {
+        key: part.key.clone(),
+        sha256: part.sha256,
+        size: part.size,
+        records: vec![entry.record_id],
+    }];
+    let set = ServedSet {
+        records: &records,
+        rec: &rec,
+        env: &env_objects,
+    };
+    let build = |keys: Vec<KeyDependency>| {
+        let mut p = p0.clone();
+        p.inventory.merkle_root = merkle_root(&[entry], &sha).unwrap();
+        p.inventory.records = 1;
+        p.data = data_commitment(&rec, &sha).unwrap();
+        p.envelopes = EnvelopeCommitment {
+            merkle_root: env_root(std::slice::from_ref(&env), &sha).unwrap(),
+            records: 1,
+            parts: vec![part.clone()],
+        };
+        p.key_dependencies_digest = key_dependencies_digest(&keys, &sha).unwrap();
+        p.key_dependencies = keys;
+        p.manifest_readback.read_after_receipt_index = 2;
+        let scope = ReceiptScope {
+            namespace: p.namespace,
+            repository: p.repository,
+            attempt: p.attempt,
+            seq: p.seq,
+        };
+        let fix = |r: &mut ObjectReceipt| r.binding_mac = KeyedMac.mac(&r.mac_input(&scope));
+        p.envelopes.parts.iter_mut().for_each(fix);
+        let rb = &mut p.manifest_readback;
+        rb.binding_mac = KeyedMac.mac(&mac_input(
+            &scope,
+            &rb.key,
+            rb.size,
+            &rb.sha256,
+            rb.dest_version_id.as_deref(),
+        ));
+        let read = ManifestRead {
+            sha256: p.manifest.sha256,
+            body: manifest::body(md.state.open.as_ref().unwrap(), &p, 1),
+        };
+        (p, read)
+    };
+    let mut md1 = md.clone();
+    md1.recount.records = 1;
+    // md.needed_keys is [KEY] (the snapshot's); the served record adds KEY2
+    let (p, read) = build(vec![KEY, key2]);
+    let mut s = session(Some(&read));
+    s.served = Some(&set);
+    assert!(accept_checkpoint(&p, &s, &md1).is_ok());
+    for keys in [vec![KEY], vec![key2]] {
+        let (p, read) = build(keys);
+        let mut s = session(Some(&read));
+        s.served = Some(&set);
+        let gap = accept_checkpoint(&p, &s, &md1).unwrap_err();
+        assert_eq!((gap.check, gap.code), (Check::A13, BakCode::ProposalGap));
+    }
+}
+
+/// S4.18 T2-1e-2b: every live row's `key_ref` (`md.key_refs`) is parsed by the session's strict parser and must name a
+/// key version the proposal lists, agreeing on the security domain (none for a namespace-wide purpose), purpose, key,
+/// version and provider, in the session's tenant and namespace. ALLOW: an agreeing key_ref, and one with no security
+/// domain. DENY (A13 `BAK_PROPOSAL_GAP`): a key_ref the parser refuses, one naming another version, another provider or
+/// another namespace.
+#[test]
+fn t21e2b_each_key_ref_is_parsed_and_must_name_a_listed_key_version() {
+    use nv_stx_backup::proposal::NeededKey;
+    let (p, md, read) = fx(1);
+    let agreeing = NeededKey {
+        tenant: tid(1),
+        namespace: tid(2),
+        security_domain: Some(KEY.security_domain),
+        purpose: KEY.purpose,
+        key_id: KEY.key_id,
+        key_version: KEY.key_version,
+        provider: KEY.provider,
+    };
+    let run = |parsed: Option<NeededKey>| {
+        let mut md = md.clone();
+        md.key_refs = vec![vec![0x4B; 96]];
+        let parse = move |raw: &[u8]| {
+            assert_eq!(raw, [0x4B; 96].as_slice(), "the stored bytes, verbatim");
+            parsed
+        };
+        let mut s = session(Some(&read));
+        s.key_ref = &parse;
+        accept_checkpoint(&p, &s, &md)
+    };
+    assert!(run(Some(agreeing)).is_ok());
+    assert!(
+        run(Some(NeededKey {
+            security_domain: None,
+            ..agreeing
+        }))
+        .is_ok()
+    );
+    let gap = |r: Result<[u8; 32], BakRefusal>| {
+        let e = r.unwrap_err();
+        assert_eq!((e.check, e.code), (Check::A13, BakCode::ProposalGap));
+    };
+    gap(run(None));
+    gap(run(Some(NeededKey {
+        key_version: 4,
+        ..agreeing
+    })));
+    gap(run(Some(NeededKey {
+        provider: [0xB0; 16],
+        ..agreeing
+    })));
+    gap(run(Some(NeededKey {
+        namespace: tid(9),
+        ..agreeing
+    })));
 }

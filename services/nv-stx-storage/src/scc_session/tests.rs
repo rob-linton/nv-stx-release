@@ -101,13 +101,18 @@ impl GuardedTxn for StoreTxn<'_> {
             return Err(NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE).build());
         }
         let body = self.store.rows.lock().unwrap().get(&key).cloned();
-        body.map(|b| {
-            Ok(Versioned {
-                record: R::decode_body(&b, R::SCHEMA_VERSION)?,
-                revision: 1,
+        let got = body
+            .map(|b| {
+                Ok::<_, MdError>(Versioned {
+                    record: R::decode_body(&b, R::SCHEMA_VERSION)?,
+                    revision: 1,
+                })
             })
-        })
-        .transpose()
+            .transpose()?;
+        // TikvTxn's order (cp-019 authority.rs, after each point read): the gate is told what was read, so a scope
+        // whose next key comes from a read (S3.6 slice 4's revoke: the 0x08 the 0x45 names) sees it
+        self.gate.read::<R>(&key, got.as_ref());
+        Ok(got)
     }
     // (S4.21) the evaluate's one bounded range read: the gate first, then the range's bounds under this scope
     async fn scan<R: Record>(
@@ -292,6 +297,9 @@ struct Deps {
     development: bool,
     /// (S5.8 slice 1, part I) The system-home root an authority record names (`None`: none, the product's answer).
     system_root: Mutex<Option<PrincipalId>>,
+    /// (S3.6 slice 1b) When set, `namespace_owned` reads the NamespaceOwnership row as the product does; off by
+    /// default (the trait's `false`), so every other test sees the catalog alone.
+    owner_rows: std::sync::atomic::AtomicBool,
 }
 
 impl Deps {
@@ -309,6 +317,7 @@ impl Deps {
             minter: None,
             development: false,
             system_root: Mutex::new(None),
+            owner_rows: std::sync::atomic::AtomicBool::new(false),
         }
     }
     fn counts(&self) -> (usize, usize, usize) {
@@ -386,6 +395,10 @@ impl SessionResolveDeps for Deps {
     }
     fn namespace_known(&self, scope: &nv_stx_types::NamespaceScope) -> bool {
         self.known.lock().unwrap().contains(scope)
+    }
+    fn namespace_owned(&self, scope: &nv_stx_types::NamespaceScope, subject: PrincipalId) -> bool {
+        self.owner_rows.load(Ordering::SeqCst)
+            && evaluate::namespace_owned_by_row(self, scope, subject)
     }
     fn system_root(&self) -> Option<PrincipalId> {
         *self.system_root.lock().unwrap()

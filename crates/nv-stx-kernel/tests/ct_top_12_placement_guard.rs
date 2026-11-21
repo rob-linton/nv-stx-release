@@ -51,6 +51,7 @@ impl Fixture {
                 lifecycle: NodeLifecycle::Member,
                 instance_ready: true,
                 placement_epoch: epoch(3),
+                server: None,
             }],
             pools: vec![PoolCapacityView {
                 pool: POOL,
@@ -109,6 +110,7 @@ impl Fixture {
             lifecycle: NodeLifecycle::Member,
             instance_ready: true,
             placement_epoch: epoch(3),
+            server: None,
         });
         self.now.pools.push(PoolCapacityView {
             pool: other,
@@ -143,6 +145,7 @@ fn ct_top_12_a_stale_cluster_epoch_is_rejected() {
     assert_eq!(f.rejected().check(), 1);
 }
 
+/// CT-TOP-12, and CT-RPC-40 (unit part): a placement at a stale topology generation is rejected.
 #[test]
 fn ct_top_12_a_stale_topology_generation_is_rejected() {
     let mut f = Fixture::new();
@@ -351,6 +354,24 @@ fn ct_top_11_local_dev_slots_on_a_second_node_are_rejected() {
     // both nodes are members, current and granted: only the local-dev shape refuses it
     assert_eq!(f.rejected(), PlacementReject::NotOneNode);
     assert_eq!(f.rejected().check(), 3);
+}
+
+// S4.32 S1: the server policies now parse, but this guard validates local-dev only; a namespace and request under one of
+// them, even on three member nodes, are refused, never accepted under the local-dev shape
+#[test]
+fn ct_top_11_server_policies_are_not_accepted_before_their_checks_land() {
+    for id in [
+        ProtectionPolicyId::Replica3Server1,
+        ProtectionPolicyId::Ec4p2Server2,
+    ] {
+        let mut f = Fixture::new().with_second_node();
+        let policy = ProtectionPolicyRef { id, revision: 1 };
+        f.req.policy = policy;
+        f.ns.default_policy = policy;
+        f.p.slots[1].node = node_id(2);
+        f.p.slots[1].pool = OpaquePoolRef::new([0x0e; 16]);
+        assert_eq!(f.rejected(), PlacementReject::PolicyMismatch, "{id:?}");
+    }
 }
 
 #[test]

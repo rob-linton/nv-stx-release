@@ -26,6 +26,8 @@
     "MD_BUCKET_EXISTS": "0x03000016 already_exists no none",
     "MD_BUCKET_OWNED": "0x03000017 already_exists no none",
     "MD_BUCKET_NOT_EMPTY": "0x03000018 state_conflict no none",
-    "MD_SELECTION_MOVED": "0x03000019 overloaded backoff none"
+    "MD_SELECTION_MOVED": "0x03000019 overloaded backoff none",
+    "MD_TENANT_NAME_TAKEN": "0x0300001A already_exists no none",
+    "MD_NAMESPACE_NAME_TAKEN": "0x0300001B already_exists no none"
   }
 }

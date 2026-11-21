@@ -24,6 +24,14 @@ reason  = "one bounded log line per committed object the probe observes"
 version = "1"
 reason  = "one counter of the committed objects the probe observes"
 
+# The configuration callbacks src/main.rs implements (S2.9b): `pack` writes each as an `extension.callbacks[]` entry
+# and a descriptor `callbacks[]` entry for the bucket_binding scope. At most one per kind.
+[callbacks.probe_validate]
+kind = "validate"
+
+[callbacks.probe_options]
+kind = "options"
+
 # The probe's one approved metric (SEAM-16 §3.12.4): the binding's approved set is exactly this list.
 [[metrics]]
 name = "objects_committed"

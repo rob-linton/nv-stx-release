@@ -19,6 +19,9 @@
 //! descriptors over S3 likewise.
 //! S2.19 slice 4 adds `s3 bucket list|create|delete` and `s3 bucket policy|versioning|object-lock|limits …`
 //! ([`s3::bucket`]): a namespace's buckets and their configuration over S3 likewise.
+//! S2.19 slice 5 adds `s3 principal create`, `s3 lock acquire|heartbeat|release|reconcile|break` and
+//! `s3 object legal-hold|retention get|put` ([`s3::admin_b`]): tenant principals, writer locks and object Object Lock
+//! state over S3 likewise.
 //! Every other command is a usage error until the generated client and the global grammar arrive with WP-D0-06.
 //! S2.19 slice 1a adds `schema` ([`commands`]): every command, its arguments, transport and operations as one JSON
 //! document, printed from the one command table; it needs no endpoint, profile or credentials.
@@ -103,6 +106,8 @@ enum Family {
     Folder,
     /// S2.19 slice 4: `s3 bucket …`.
     Bucket,
+    /// S2.19 slice 5: `s3 principal|lock|object …`.
+    AdminB,
     /// Everything else: the profile grammar.
     Profile,
 }
@@ -139,13 +144,47 @@ fn family(argv: &[&str]) -> Family {
         Family::Folder
     } else if s3::bucket::is_s3_bucket(argv) {
         Family::Bucket
+    } else if s3::admin_b::is_admin_b(argv) {
+        Family::AdminB
     } else {
         Family::Profile
     }
 }
 
-/// Runs one local, S3 or offline family on `argv`, as `main` always has.
-fn dispatch(f: Family, argv: &[&str], mut out: &mut dyn Write, mut err: &mut dyn Write) -> u8 {
+/// The SSM helper of the S3 verbs (S2.19 slice 2): they take no profile, so `--credentials-ssm` and `--lock-token-ssm`
+/// use the `default_profile`'s `ssm_helper`. The profile file is read only when `argv` gives such a flag.
+///
+/// # Errors
+/// The profile file's refusal (a usage error).
+fn s3_helper(argv: &[&str], env: profile::Env<'_>) -> Result<Option<std::path::PathBuf>, String> {
+    if argv.iter().any(|a| secrets::is_ssm_flag(a)) {
+        profile::default_ssm_helper(env)
+    } else {
+        Ok(None)
+    }
+}
+
+/// Runs one local, S3 or offline family on `argv`, as `main` always has; `env` locates the profile file for the S3
+/// verbs' SSM helper ([`s3_helper`]).
+fn dispatch(
+    f: Family,
+    argv: &[&str],
+    env: profile::Env<'_>,
+    mut out: &mut dyn Write,
+    mut err: &mut dyn Write,
+) -> u8 {
+    let s3 = matches!(
+        f,
+        Family::Grant | Family::Identity | Family::Folder | Family::Bucket | Family::AdminB
+    );
+    let helper = match if s3 { s3_helper(argv, env) } else { Ok(None) } {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = writeln!(err, "nv-stxctl: {e}");
+            return remote::EXIT_USAGE;
+        }
+    };
+    let helper = helper.as_deref();
     match f {
         Family::Schema => commands::cli(argv, &mut out, &mut err),
         Family::Core => match crate::core::parse_argv(argv) {
@@ -178,10 +217,11 @@ fn dispatch(f: Family, argv: &[&str], mut out: &mut dyn Write, mut err: &mut dyn
         },
         Family::Backup => backup::cli(argv, &mut out, &mut err),
         Family::Package => package::cli(argv, &mut out, &mut err),
-        Family::Grant => s3::cli(argv, &mut out, &mut err),
-        Family::Identity => s3::identity::cli(argv, &mut out, &mut err),
-        Family::Folder => s3::folder::cli(argv, &mut out, &mut err),
-        Family::Bucket => s3::bucket::cli(argv, &mut out, &mut err),
+        Family::Grant => s3::cli(argv, helper, &mut out, &mut err),
+        Family::Identity => s3::identity::cli(argv, helper, &mut out, &mut err),
+        Family::Folder => s3::folder::cli(argv, helper, &mut out, &mut err),
+        Family::Bucket => s3::bucket::cli(argv, helper, &mut out, &mut err),
+        Family::AdminB => s3::admin_b::cli(argv, helper, &mut out, &mut err),
         Family::Profile => remote::EXIT_INTERNAL,
     }
 }
@@ -244,7 +284,7 @@ pub(crate) fn run_cli(
         mode,
         argv,
         command,
-        |o, e| dispatch(fam, &inner, o, e),
+        |o, e| dispatch(fam, &inner, env, o, e),
         out,
         err,
     )

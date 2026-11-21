@@ -405,7 +405,13 @@ fn the_activated_binary_pages_a_resume_within_the_hosts_max_body() {
         assert!(pages < 10, "paging must end");
     }
     assert!(pages >= 2, "three 1024-edge views span pages ({pages})");
-    assert_eq!(got, ["1", "2", "3"]);
+    // interval 4 closes 3.4 s after the anchor (period 1 s, close_after 400 ms), and every dispatch first closes what
+    // is due: a page dispatched after that also returns view 4, its collectors missing, which is correct. So views 1-3
+    // are all there and anything after them continues the sequence with no gap or repeat (the queue's red runs took
+    // 3.67-3.90 s, the green ones 3.25-3.56 s)
+    assert!(got.len() >= 3, "views 1-3 are all resumed: {got:?}");
+    let want: Vec<String> = (1..=got.len()).map(|k| k.to_string()).collect();
+    assert_eq!(got, want);
     session.shutdown(Duration::from_secs(5)).expect("shutdown");
     let _ = child.kill();
     let _ = child.wait();

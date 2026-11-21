@@ -12,8 +12,8 @@
 //!   `ERR_LIMIT_EXCEEDED`, never truncated); the reference this attempt's (else concealed); offsets in order from 0, a
 //!   resend only at a served offset with its `max_len` (else `ERR_REVISION_CONFLICT`, C4); the caps [`SERVED_MAX`] and
 //!   [`BYTES_MAX`] (`ERR_LIMIT_EXCEEDED`, C6). Then CP-019's point read of the row at `T`, lease checked before and
-//!   after (fenced: `ERR_SNAPSHOT_EXPIRED`, the attempt ends); its owner stamp in key and value is the ticket's (C1,
-//!   CP-019; and its record ID the reference's, else concealed); a Retired, encrypted, keyed or striped row is
+//!   after (fenced: the kernel abandons the attempt and answers `BAK_SNAPSHOT_FENCED`, S4.18 T6-1b); its owner stamp in
+//!   key and value is the ticket's (C1, CP-019; and its record ID the reference's, else concealed); a Retired, encrypted, keyed or striped row is
 //!   `ERR_FEATURE_PLANNED` before any byte is read (C3, S5). The read is `Drives::read_record` of the whole record
 //!   under the namespace's READ scopes, the row's placements in order (GET's failover; SEAM-04 ruling (a)); its header
 //!   and payload must be the row's record (else `IO_INTEGRITY_FAILURE`). The image is SEAM-04 `record_image_v1`
@@ -33,19 +33,33 @@
 //! - **Caps** (V3'): [`SERVED_MAX`] records and [`BYTES_MAX`] image bytes per attempt; the per-namespace retained
 //!   `rec/` total is the loopback bucket's durable quota at E8 (`ADM_QUOTA_EXCEEDED`). Orphan parts of an aborted or
 //!   expired attempt are kept until the §3.10.4 collector exists (V5', MINOR-LOG).
+//!
+//! S4.18 T2-1e-2a (the SEAM-04/SEAM-24 owner's rulings and nv-stx7's SEAM-15 P2-P6, 17 November 2026): an encrypted
+//! or keyed row is served too, its ciphertext verbatim (never decrypted, no KMS or `KeyProvider` call: P4). Its header
+//! must be sealed exactly (each key TLV once, the row's encryption code), its KEY_CONTEXT and WRAPPED_DEK must parse
+//! strictly with `nv-stx-kms-proto`'s parsers (the edge: SEAM-15 §3.1 dependency rules (L139: lb/storage link
+//! nv-stx-kms-client and nv-stx-kms-proto)), its scope must be the ticket's and the row's (P3), and a non-empty
+//! `key_ref` must agree with them (P6); else `IO_INTEGRITY_FAILURE`. The answer carries the record's envelope (its
+//! WRAPPED_DEK value) and its [`KeyDependency`] beside the image; the `env/` gate ([`check_env_part`]) admits a
+//! kind-13 part only when its body is exactly envelopes served to this attempt, each in one part; A13 holds the
+//! proposal's keys and envelopes to them.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nv_stx_backup::container::{self, ObjectKind};
-use nv_stx_backup::inventory::{Entry, OP_PRESENT, RecObject, ServedRecord};
+use nv_stx_backup::envelope::{self, EnvelopeEntry};
+use nv_stx_backup::inventory::{Entry, EnvObject, OP_PRESENT, RecObject, ServedRecord};
+use nv_stx_backup::proposal::KeyDependency;
 use nv_stx_encoded_store::store::{EncodedStore, ReadRequest, StoreScope};
 use nv_stx_errors::{ErrorCode, bak, err, io};
 use nv_stx_format::record::{
     ENCRYPTION_NONE, RecordHeaderV1, TLV_AEAD_PARAMS, TLV_KEY_CONTEXT, TLV_WRAPPED_DEK,
-    record_image_v1,
+    record_envelope_v1, record_image_v1,
 };
+use nv_stx_kms_proto::envelope::{KeyContext, WrappedDek};
+use nv_stx_kms_proto::keyref::KeyRef;
 use nv_stx_metadata::records::record_directory::{ProtectionState, RecordDirectoryEntry};
 use nv_stx_types::id::{RecordId, SecurityDomainId};
 use nv_stx_types::scope::NamespaceScope;
@@ -60,8 +74,6 @@ pub(crate) const BYTES_MAX: u64 = 1 << 30;
 pub(crate) const FETCH_BYTES_PER_SEC: u64 = 64 << 20;
 /// A kind-6 `rec/` object's bytes besides its body: the smallest `NXBK` header and `object_sha256`.
 const REC_OVERHEAD: usize = container::HEADER_LEN_MIN + 32;
-/// SEAM-02 §3.11 explicit `none` encryption, as a RecordDirectory row's representation names it.
-const REPR_ENCRYPTION_NONE: u32 = 0x0201;
 
 /// The largest chunk one `FetchRecords` answers under inline bound `inline_max`: a whole chunk fits one `rec/` part
 /// (the object bound, `min(960 KiB, B4)`, less the `NXBK` overhead).
@@ -82,10 +94,39 @@ struct Chunk {
     sha256: [u8; 32],
 }
 
+/// (S4.18 T2-1e-2) A sealed record's key version and envelope, taken from its header (never a KMS call, P4).
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Keyed {
+    /// The key version its header names.
+    pub(crate) key: KeyDependency,
+    /// Its stored `WRAPPED_DEK` value, verbatim.
+    pub(crate) envelope: Vec<u8>,
+}
+
+impl core::fmt::Debug for Keyed {
+    // SEAM-15 INV-KEY-27: (P5) a wrapped DEK and a key ID are never printed
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Keyed")
+            .field("envelope_len", &self.envelope.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Keyed {
+    /// Its envelope entry for record `rid`.
+    fn entry(&self, rid: [u8; 16]) -> EnvelopeEntry {
+        EnvelopeEntry {
+            record_id: rid,
+            envelope: self.envelope.clone(),
+        }
+    }
+}
+
 /// One served record.
 #[derive(Clone, Debug)]
 struct Served1 {
     entry: Entry,
+    keyed: Option<Keyed>,
     image_len: u64,
     chunks: Vec<Chunk>,
 }
@@ -110,6 +151,9 @@ pub(crate) enum Plan {
     Resend(usize),
 }
 
+/// One `env/` part put: its object SHA-256, size and the records whose envelopes it holds.
+type EnvPut = ([u8; 32], u64, Vec<[u8; 16]>);
+
 /// The served set of one attempt (module docs).
 #[derive(Debug)]
 pub(crate) struct Served {
@@ -120,6 +164,8 @@ pub(crate) struct Served {
     image: Option<([u8; 16], Arc<Vec<u8>>)>,
     /// Every `rec/` part this attempt put: key → (object SHA-256, size).
     rec: BTreeMap<String, ([u8; 32], u64)>,
+    /// (T2-1e-2) Every `env/` part this attempt put: key → (object SHA-256, size, the records whose envelopes it holds).
+    env: BTreeMap<String, EnvPut>,
     /// V4: the current one-second window's start and its new bytes.
     window: Option<(Instant, u64)>,
     /// C6: the caps ([`SERVED_MAX`], [`BYTES_MAX`]).
@@ -134,6 +180,7 @@ impl Default for Served {
             bytes: 0,
             image: None,
             rec: BTreeMap::new(),
+            env: BTreeMap::new(),
             window: None,
             max_records: SERVED_MAX,
             max_bytes: BYTES_MAX,
@@ -186,17 +233,15 @@ impl Served {
         Ok(Plan::Next)
     }
 
-    /// The inventory entry of `rid`, if it was served.
-    pub(crate) fn entry(&self, rid: &[u8; 16]) -> Option<Entry> {
-        self.records.get(rid).map(|r| r.entry)
-    }
-
-    /// The kept image of `rid`, if it is the last one read.
-    pub(crate) fn cached(&self, rid: &[u8; 16]) -> Option<Arc<Vec<u8>>> {
-        self.image
+    /// The kept image of `rid` (the last one read), with its served entry and key: what the next chunk answers.
+    pub(crate) fn kept(&self, rid: &[u8; 16]) -> Option<Kept> {
+        let image = self
+            .image
             .as_ref()
             .filter(|(r, _)| r == rid)
-            .map(|(_, i)| Arc::clone(i))
+            .map(|(_, i)| Arc::clone(i))?;
+        let r = self.records.get(rid)?;
+        Some((image, r.entry, r.keyed.clone()))
     }
 
     /// Serves `(offset, max_len)` of `entry`'s `image` under `plan` (re-checked here): the chunk's bytes and, on the last
@@ -207,8 +252,7 @@ impl Served {
     /// `T` cannot change) or a resend is not byte-identical.
     pub(crate) fn serve(
         &mut self,
-        entry: Entry,
-        image: Arc<Vec<u8>>,
+        (image, entry, keyed): Kept,
         offset: u64,
         max_len: u32,
     ) -> Result<Answered, ErrorCode> {
@@ -220,9 +264,21 @@ impl Served {
         if self
             .records
             .get(&rid)
-            .is_some_and(|r| r.entry != entry || r.image_len != image_len)
+            .is_some_and(|r| r.entry != entry || r.image_len != image_len || r.keyed != keyed)
         {
             tracing::error!(record = ?RecordId::from_bytes(rid).ok(), "recovery: a record's image changed between two reads at one T; refused");
+            return Err(io::IO_INTEGRITY_FAILURE);
+        }
+        // SEAM-15 INV-KEY-10: (nv-stx7's P6) one dependency per (key_id, key_version): two records naming one key
+        // version with any other field different is a header no writer of one key wrote
+        if let Some(k) = keyed.as_ref().map(|k| k.key)
+            && self.records.values().any(|r| {
+                r.keyed.as_ref().is_some_and(|o| {
+                    o.key.key_id == k.key_id && o.key.key_version == k.key_version && o.key != k
+                })
+            })
+        {
+            tracing::error!(record = ?RecordId::from_bytes(rid).ok(), "recovery: two records name one key version with different key fields; refused");
             return Err(io::IO_INTEGRITY_FAILURE);
         }
         let start = usize::try_from(offset).map_err(|_| err::ERR_REVISION_CONFLICT)?;
@@ -241,6 +297,7 @@ impl Served {
         };
         let r = self.records.entry(rid).or_insert_with(|| Served1 {
             entry,
+            keyed,
             image_len,
             chunks: Vec::new(),
         });
@@ -293,15 +350,58 @@ impl Served {
         self.rec.insert(key.to_owned(), (sha256, size));
     }
 
-    /// The set A13 checks: every served record (ascending) and every `rec/` part put (ascending by key).
-    pub(crate) fn snapshot(&self) -> (Vec<ServedRecord>, Vec<RecObject>) {
+    /// (T2-1e-2) The `env/` gate on the served set: `entries` (part `key`'s body, decoded) are exactly envelopes served
+    /// to this attempt, byte for byte, none of them already held by another part. Returns their record IDs.
+    ///
+    /// # Errors
+    /// The condition that refused: `E1` an entry whose record was not served sealed or whose bytes are not its served
+    /// envelope; `E2` an envelope another `env/` part of this attempt already holds.
+    pub(crate) fn check_env(
+        &self,
+        key: &str,
+        entries: &[EnvelopeEntry],
+    ) -> Result<Vec<[u8; 16]>, &'static str> {
+        let mut ids = Vec::with_capacity(entries.len());
+        for e in entries {
+            // SEAM-24 INV-BAK-10: (the owner's ruling) only the envelope the kernel served for this record, verbatim
+            let served = self
+                .records
+                .get(&e.record_id)
+                .and_then(|r| r.keyed.as_ref())
+                .is_some_and(|k| k.envelope == e.envelope);
+            if !served {
+                return Err("E1");
+            }
+            if self
+                .env
+                .iter()
+                .any(|(k, (_, _, held))| k != key && held.contains(&e.record_id))
+            {
+                return Err("E2");
+            }
+            ids.push(e.record_id);
+        }
+        Ok(ids)
+    }
+
+    /// (T2-1e-2) Records an `env/` part this attempt put and the records whose envelopes it holds.
+    pub(crate) fn note_env(&mut self, key: &str, sha256: [u8; 32], size: u64, ids: Vec<[u8; 16]>) {
+        self.env.insert(key.to_owned(), (sha256, size, ids));
+    }
+
+    /// The set A13 checks: every served record (ascending, with its key and envelope leaf), every `rec/` part put and
+    /// every `env/` part put (each ascending by key).
+    pub(crate) fn snapshot(&self) -> (Vec<ServedRecord>, Vec<RecObject>, Vec<EnvObject>) {
+        let sha = |b: &[u8]| sha256(b);
         let records = self
             .records
-            .values()
-            .map(|r| ServedRecord {
+            .iter()
+            .map(|(rid, r)| ServedRecord {
                 entry: r.entry,
                 parts: u32::try_from(r.chunks.len()).unwrap_or(u32::MAX),
                 complete: r.served_len() == r.image_len,
+                key: r.keyed.as_ref().map(|k| k.key),
+                envelope: r.keyed.as_ref().and_then(|k| k.entry(*rid).leaf_hash(&sha)),
             })
             .collect();
         let rec = self
@@ -309,7 +409,17 @@ impl Served {
             .iter()
             .map(|(k, (d, n))| (k.clone(), *d, *n))
             .collect();
-        (records, rec)
+        let env = self
+            .env
+            .iter()
+            .map(|(k, (d, n, ids))| EnvObject {
+                key: k.clone(),
+                sha256: *d,
+                size: *n,
+                records: ids.clone(),
+            })
+            .collect();
+        (records, rec, env)
     }
 
     /// C7: the records and new image bytes served.
@@ -318,40 +428,105 @@ impl Served {
     }
 }
 
-/// C3 and S5 on the row, before any byte is read: only a live, unencrypted, unkeyed, unstriped record is served now
-/// (e-2 and EC lift the rest).
+/// C3 on the row, before any byte is read: a live, unstriped record is served (T2-1e-2 lifts encrypted and keyed rows:
+/// their ciphertext is copied verbatim, never decrypted); a Retired or striped row stays planned (EC lifts striping).
 ///
 /// # Errors
 /// `ERR_FEATURE_PLANNED`.
 pub(crate) fn servable(e: &RecordDirectoryEntry) -> Result<(), ErrorCode> {
-    let plaintext = e
-        .representation
-        .as_ref()
-        .and_then(|r| r.encryption.as_ref())
-        .is_some_and(|t| t.code == REPR_ENCRYPTION_NONE);
-    // SEAM-24 INV-BAK-08: (C3, S5) a stored image only: never a record to decrypt, re-key or rebuild; fail closed
-    if e.state().ok() == Some(ProtectionState::Retired)
-        || e.state().is_err()
-        || !plaintext
-        || !e.key_ref.is_empty()
-        || e.stripe.is_some()
+    // SEAM-24 INV-BAK-08: (C3) a stored image only: never a record to decrypt, re-key or rebuild; fail closed
+    if e.state().ok() == Some(ProtectionState::Retired) || e.state().is_err() || e.stripe.is_some()
     {
         return Err(err::ERR_FEATURE_PLANNED);
     }
     Ok(())
 }
 
-/// The read record `(h, payload)` checked against row `e` of `ns`, as its `record_image_v1` and inventory entry.
+/// The value of `h`'s TLV `typ` when it appears exactly once.
+fn once(h: &RecordHeaderV1, typ: u16) -> Option<&[u8]> {
+    let mut it = h.tlvs.iter().filter(|t| t.typ == typ);
+    match (it.next(), it.next()) {
+        (Some(t), None) => Some(&t.value),
+        _ => None,
+    }
+}
+
+/// (T2-1e-2) The key version and envelope of sealed header `h` of row `e` in `ns`, from its KEY_CONTEXT and
+/// WRAPPED_DEK (nv-stx7's P2, P3, P6; the strict parsers' edge per SEAM-15 §3.1 dependency rules (L139: lb/storage
+/// link nv-stx-kms-client and nv-stx-kms-proto)): no lease, no KMS call.
 ///
 /// # Errors
-/// `IO_INTEGRITY_FAILURE` for a record that is not the row's (ID, scope, domain, length, CRC-32C);
-/// `ERR_FEATURE_PLANNED` for an encrypted header or key TLV (S5).
+/// `IO_INTEGRITY_FAILURE` for a value the strict SEAM-15 parsers refuse, or a `key_ref` that disagrees.
+fn keyed_of(
+    ns: &NamespaceScope,
+    e: &RecordDirectoryEntry,
+    h: &RecordHeaderV1,
+) -> Result<Keyed, ErrorCode> {
+    let bad = io::IO_INTEGRITY_FAILURE;
+    let rid = RecordId::from_bytes(h.record_id).ok();
+    let (Some(kc), Some(wd)) = (once(h, TLV_KEY_CONTEXT), once(h, TLV_WRAPPED_DEK)) else {
+        return Err(bad);
+    };
+    // SEAM-15 INV-KEY-25: the strict nv-stx-kms-proto parsers (linked per SEAM-15 §3.1 dependency rules (L139:
+    // lb/storage link nv-stx-kms-client and nv-stx-kms-proto)): envelope_version 1, reserved 0, a known wrap_alg at
+    // its fixed length, no unknown sub-TLV; a refused value fails the record (and so the checkpoint), never a dropped
+    // or partial dependency
+    let (Ok(kc), Ok(wd)) = (KeyContext::from_bytes(kc), WrappedDek::from_bytes(wd)) else {
+        tracing::warn!(record = ?rid, "recovery: a sealed header's key context or envelope does not parse; refused");
+        return Err(bad);
+    };
+    let key = KeyDependency {
+        security_domain: h.security_domain,
+        bep: *kc.bep.as_bytes(),
+        purpose: kc.purpose.code(),
+        key_id: *wd.key_id.as_bytes(),
+        key_version: wd.key_version.get(),
+        provider: *kc.key_provider.as_bytes(),
+        wrap_alg: wd.wrap_alg.code(),
+    };
+    // SEAM-15 INV-KEY-10: (P6) a key_ref the row carries names exactly this key version in this scope; an empty one
+    // (no writer sets it before nv-stx8's #2530) passes
+    if !e.key_ref.is_empty() {
+        let agrees = KeyRef::from_bytes(&e.key_ref).is_ok_and(|r| {
+            let d = r.domain();
+            let domain_ok = if d.purpose().is_namespace_wide() {
+                d.security_domain().is_none()
+            } else {
+                d.security_domain()
+                    .is_some_and(|sd| *sd.as_bytes() == h.security_domain)
+            };
+            *r.authority() == kc.key_provider
+                && *d.scope() == *ns
+                && domain_ok
+                && d.purpose() == kc.purpose
+                && *r.key_id() == wd.key_id
+                && r.version() == wd.key_version
+        });
+        if !agrees {
+            tracing::warn!(record = ?rid, "recovery: a row's key_ref disagrees with its sealed header; refused");
+            return Err(bad);
+        }
+    }
+    let envelope = record_envelope_v1(h).ok().flatten().ok_or(bad)?.to_vec();
+    Ok(Keyed { key, envelope })
+}
+
+/// What one served record answers: its image, inventory entry and (sealed) key and envelope.
+pub(crate) type Kept = (Arc<Vec<u8>>, Entry, Option<Keyed>);
+
+/// The read record `(h, payload)` checked against row `e` of `ns`, as its `record_image_v1`, inventory entry and, for a
+/// sealed record, its key version and envelope.
+///
+/// # Errors
+/// `IO_INTEGRITY_FAILURE` for a record that is not the row's (ID, scope, domain, length, CRC-32C, encryption code), a
+/// sealed header without each key TLV exactly once (or an unencrypted one with any), a key value the strict parsers
+/// refuse or a `key_ref` that disagrees.
 pub(crate) fn image_of(
     ns: &NamespaceScope,
     e: &RecordDirectoryEntry,
     h: &RecordHeaderV1,
     payload: &[u8],
-) -> Result<(Vec<u8>, Entry), ErrorCode> {
+) -> Result<(Vec<u8>, Entry, Option<Keyed>), ErrorCode> {
     let bad = io::IO_INTEGRITY_FAILURE;
     // SEAM-04 INV-PF-09: the record read is the row's, in the ticket's own namespace, byte for byte
     if h.record_id.as_slice() != e.record_id.as_slice()
@@ -364,14 +539,31 @@ pub(crate) fn image_of(
     {
         return Err(bad);
     }
-    // SEAM-24 INV-BAK-08: (S5) a header that says encrypted, or carries key TLVs, is never served in e-1
-    if h.encryption_code != ENCRYPTION_NONE
-        || h.tlvs
-            .iter()
-            .any(|t| [TLV_KEY_CONTEXT, TLV_WRAPPED_DEK, TLV_AEAD_PARAMS].contains(&t.typ))
-    {
-        return Err(err::ERR_FEATURE_PLANNED);
+    // SEAM-24 INV-BAK-08: (T2-1e-2) the header's encryption is the row's: a row saying none over a sealed header (or
+    // the reverse) is refused, never served as plaintext
+    let row_code = e
+        .representation
+        .as_ref()
+        .and_then(|r| r.encryption.as_ref())
+        .map(|t| t.code);
+    if row_code != Some(u32::from(h.encryption_code)) {
+        tracing::warn!(record = ?RecordId::from_bytes(h.record_id).ok(), "recovery: a record's encryption is not its row's; refused");
+        return Err(bad);
     }
+    let key_tlvs = [TLV_KEY_CONTEXT, TLV_AEAD_PARAMS, TLV_WRAPPED_DEK];
+    let sealed = h.encryption_code != ENCRYPTION_NONE;
+    // SEAM-04 INV-PF-25: sealed exactly: each key TLV once when encrypted, none (and no key_ref) when not
+    let keyed = if sealed {
+        if !key_tlvs.iter().all(|t| once(h, *t).is_some()) {
+            return Err(bad);
+        }
+        Some(keyed_of(ns, e, h)?)
+    } else {
+        if h.tlvs.iter().any(|t| key_tlvs.contains(&t.typ)) || !e.key_ref.is_empty() {
+            return Err(bad);
+        }
+        None
+    };
     let image = record_image_v1(h, payload).map_err(|_| bad)?;
     let entry = Entry {
         record_id: h.record_id,
@@ -381,7 +573,7 @@ pub(crate) fn image_of(
         security_domain: h.security_domain,
         op: OP_PRESENT,
     };
-    Ok((image, entry))
+    Ok((image, entry, keyed))
 }
 
 /// SEAM-04 ruling (a): `e`'s record read whole through `store`, its placements in order (the first, then each copy as
@@ -474,6 +666,40 @@ pub(crate) fn check_part(
         return Err(bad);
     }
     Ok(())
+}
+
+/// (T2-1e-2) The `env/` gate (the SEAM-24 owner's ruling): `bytes` (part `key`) is an `NXBK` kind-13 container of `ns`
+/// and `repository` at the attempt's sequence `seq`, explicit `none`, whose body is exactly envelopes served to this
+/// attempt ([`Served::check_env`]). Returns the record IDs it holds.
+///
+/// # Errors
+/// `BAK_REPOSITORY_INTEGRITY` with the condition: `E0` the container or body, `E1`/`E2` as [`Served::check_env`].
+pub(crate) fn check_env_part(
+    served: &Served,
+    ns: &NamespaceScope,
+    repository: &[u8; 16],
+    seq: u64,
+    key: &str,
+    bytes: &[u8],
+) -> Result<Vec<[u8; 16]>, (ErrorCode, &'static str)> {
+    let bad = |c| (bak::BAK_REPOSITORY_INTEGRITY, c);
+    let c = container::decode(bytes, &sha256).map_err(|_| bad("E0"))?;
+    let h = &c.header;
+    // SEAM-24 INV-BAK-27: one tenant, namespace and repository, this attempt's sequence; no trailer or capability
+    if h.kind != ObjectKind::EnvelopePart
+        || h.flags != 0
+        || h.tenant != ns.tenant
+        || h.namespace != ns.namespace
+        || h.subject.as_bytes() != repository
+        || h.checkpoint_seq != seq
+        || h.encryption_code != container::ENCRYPTION_NONE
+        || !h.required_caps.is_empty()
+        || !h.ext.is_empty()
+    {
+        return Err(bad("E0"));
+    }
+    let entries = envelope::decode_part(&c.body).ok_or(bad("E0"))?;
+    served.check_env(key, &entries).map_err(bad)
 }
 
 #[cfg(test)]
