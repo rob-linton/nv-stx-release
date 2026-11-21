@@ -5855,7 +5855,7 @@ pub const FAMILY_USAGE_COUNTER_SHARD: u8 = 0x61;
 /// The UsageReconciliation family tag (§3.4.4 `0x63`; SEAM-25 OD-BIL-11).
 pub const FAMILY_USAGE_RECONCILIATION: u8 = 0x63;
 /// The UsageDelta family tag (S4.19 metering-on follow-up; the §3.4.4 row follows in the daily docs PR): one metered
-/// growth of an unlimited bucket, keyed by its commit.
+/// change of an unlimited bucket (a growth, or (M32) a decrement), keyed by its commit.
 pub const FAMILY_USAGE_DELTA: u8 = 0x64;
 
 /// (S4.19 T3) The SEAM-21 §3.3 scope of an escrow key, inside the transaction's own namespace: the namespace itself
