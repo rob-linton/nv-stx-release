@@ -1635,3 +1635,7 @@ fn api_call_of_a_cluster_row_sends_if_match_as_the_agents_entity_tag() {
     assert_eq!(c.if_match_tag().as_deref(), Some("\"7\""));
     let _ = std::fs::remove_dir_all(d);
 }
+
+// S2.19 slice 14: the limits verbs' tests share this module's TLS fixture and helpers
+#[path = "../limits_tests.rs"]
+mod limits_tests;

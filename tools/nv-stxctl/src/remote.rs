@@ -313,6 +313,12 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      namespace security-profile set --namespace <namespace_id> --file <profile.json> --if-match <revision> [--idempotency-key <key>]   (--authority cluster; the file's exact bytes, at most 4096; key generated when absent)\n          \
      namespace role-bindings grant --namespace <namespace_id> --principal <principal_id> --role namespace.admin|namespace.key-admin [--idempotency-key <key>]   (--authority cluster; key generated when absent)\n          \
      namespace role-bindings revoke --namespace <namespace_id> <role_binding_id> [--idempotency-key <key>]   (--authority cluster; key generated when absent)\n          \
+     tenant limits show --tenant <tenant_id>   (--authority cluster; the ETag and the body's etag are \"r<n>\": n is the revision `tenant limits set` takes)\n          \
+     tenant limits set --tenant <tenant_id> --file <limits.json> --if-match <revision> [--idempotency-key <key>]   (--authority cluster, a super administrator; --if-match n of show's etag \"r<n>\", configured_generation + 1, 1 before any document; the file's exact bytes, at most 16384; key generated when absent)\n          \
+     namespace limits show --namespace <namespace_id>   (--authority cluster; the ETag and the body's etag are \"r<n>\": n is the revision `namespace limits set` takes)\n          \
+     namespace limits set --namespace <namespace_id> --file <limits.json> --if-match <revision> [--idempotency-key <key>]   (--authority cluster; --if-match n of show's etag \"r<n>\", configured_generation + 1, 1 before any document; the file's exact bytes, at most 16384; key generated when absent)\n          \
+     user limits show --tenant <tenant_id> --user <principal_id>   (--authority cluster; no ETag: each namespace's grant_generation)\n          \
+     user limits set --tenant <tenant_id> --user <principal_id> --file <limits.json> --if-match <revision> [--idempotency-key <key>]   (--authority cluster, the tenant root; --if-match is every changing entry's grant_generation + 1, 1 for no grant yet; the file's exact bytes, at most 16384; key generated when absent)\n          \
      trust show\n          \
      trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>] [--retry] [--timestamp <envelope.dsse.json>]   (key generated when absent; --retry: up to 3 attempts, same key; a changed freshness needs its root-signed timestamp)\n          \
      trust reprovision --file <policy.json> [--over-unreadable <n>]   (local: sudo, agent.admin.local; no --endpoint)\n          \
@@ -491,6 +497,12 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
         "namespace role-bindings revoke",
         "namespaces.role_bindings.revoke",
     ),
+    ("tenant limits show", "tenants.limits.get"),
+    ("tenant limits set", "tenants.limits.update"),
+    ("namespace limits show", "namespaces.limits.get"),
+    ("namespace limits set", "namespaces.limits.update"),
+    ("user limits show", "tenants.users.limits.get"),
+    ("user limits set", "tenants.users.limits.update"),
     ("trust show", "system.trust.get"),
     ("trust update", "system.trust.update"),
     ("operations list", "operations.list"),
@@ -850,6 +862,22 @@ pub(crate) enum Command {
         /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
         key: Option<String>,
     },
+    /// `tenant limits set --tenant <tn_…>`, `namespace limits set --namespace <ns_…>` and `user limits set --tenant
+    /// <tn_…> --user <pr_…>`, each with `--file <limits.json> --if-match <revision> [--idempotency-key <key>]` (S2.19
+    /// slice 14): `PATCH` of the scope's `/limits` path (`tenants.limits.update`, `namespaces.limits.update`,
+    /// `tenants.users.limits.update`) of the file's exact bytes under `If-Match: "r<revision>"`, at cluster authority
+    /// only (CP-023 judges the caller, CP-019 the body).
+    LimitsSet {
+        /// Whose limits.
+        scope: LimitsScope,
+        /// The `LimitsPatch` (tenant, namespace) or `UserLimitsPatch` (user) document, sent as it is.
+        file: PathBuf,
+        /// The revision, sent as its ETag `"r<revision>"`: the configured generation + 1 (tenant, namespace; the
+        /// show's ETag), or every changing entry's grant generation + 1 (user); 1 names no document or grant yet.
+        if_match: u64,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
     /// `system health show` (S6-R12): `GET /v1/system/health`.
     SystemHealthShow,
     /// `system diagnostics show` (S1.6 task 5): `GET /v1/system/diagnostics`. The table is [`diagnostics_table`]'s
@@ -960,8 +988,9 @@ pub(crate) enum Command {
         namespace: String,
         bucket_id: String,
     },
-    /// S4.19 task 1 (WP-D3-19): the read-only inventories, `tenant|namespace|bucket|user show|list`, cluster authority
-    /// only, as `bucket versions`. One `GET` of the registry row's path; the JSON body is printed.
+    /// S4.19 task 1 (WP-D3-19): the read-only inventories, `tenant|namespace|bucket|user show|list` (and S2.19 slice
+    /// 14's `tenant|namespace|user limits show`), cluster authority only, as `bucket versions`. One `GET` of the
+    /// registry row's path; the JSON body is printed.
     Inventory(Inventory),
     /// `trust show` (S6-R21): `GET /v1/system/trust`.
     TrustShow,
@@ -1881,6 +1910,44 @@ pub(crate) enum Inventory {
     UserShow { tenant: String, user: String },
     /// `user list --tenant <id>`: `GET /v1/tenants/{tenant_id}/users` (`tenants.users.list`).
     UserList { tenant: String },
+    /// `tenant|namespace|user limits show` (S2.19 slice 14): `GET` of the scope's `/limits` path (`tenants.limits.get`,
+    /// `namespaces.limits.get`, `tenants.users.limits.get`).
+    Limits(LimitsScope),
+}
+
+/// Whose limits a `limits show|set` verb names (S2.19 slice 14), each ID a checked SEAM-02 text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LimitsScope {
+    /// `tenant limits … --tenant <id>`: `/v1/tenants/{tenant_id}/limits`.
+    Tenant { tenant: String },
+    /// `namespace limits … --namespace <id>`: `/v1/namespaces/{namespace_id}/limits`.
+    Namespace { namespace: String },
+    /// `user limits … --tenant <id> --user <id>`: `/v1/tenants/{tenant_id}/users/{user_id}/limits`.
+    User { tenant: String, user: String },
+}
+
+impl LimitsScope {
+    /// The registry rows' path (the `GET` and the `PATCH` share it).
+    pub(crate) fn path(&self) -> String {
+        match self {
+            Self::Tenant { tenant } => format!("/v1/tenants/{tenant}/limits"),
+            Self::Namespace { namespace } => format!("/v1/namespaces/{namespace}/limits"),
+            Self::User { tenant, user } => format!("/v1/tenants/{tenant}/users/{user}/limits"),
+        }
+    }
+
+    /// The verb's noun and ID options as typed, for a replay line.
+    fn words(&self) -> String {
+        match self {
+            Self::Tenant { tenant } => format!("tenant limits set --tenant {tenant}"),
+            Self::Namespace { namespace } => {
+                format!("namespace limits set --namespace {namespace}")
+            }
+            Self::User { tenant, user } => {
+                format!("user limits set --tenant {tenant} --user {user}")
+            }
+        }
+    }
 }
 
 impl Inventory {
@@ -1894,12 +1961,17 @@ impl Inventory {
         bucket_id: Option<&str>,
         user: Option<&str>,
     ) -> Result<Self, String> {
+        // S2.19 slice 14: the `limits show|set` verbs name their scope with the same options
         let takes: &[&str] = match (noun, verb) {
-            ("tenant", "show") | ("namespace", "list") | ("user", "list") => &["--tenant"],
+            ("tenant", "show" | "limits show" | "limits set")
+            | ("namespace", "list")
+            | ("user", "list") => &["--tenant"],
             ("tenant", "list") => &[],
-            ("namespace", "show") | ("bucket", "list") => &["--namespace"],
+            ("namespace", "show" | "limits show" | "limits set") | ("bucket", "list") => {
+                &["--namespace"]
+            }
             ("bucket", "show") => &["--namespace", "--bucket-id"],
-            ("user", "show") => &["--tenant", "--user"],
+            ("user", "show" | "limits show" | "limits set") => &["--tenant", "--user"],
             _ => return Err(format!("`{noun} {verb}` is not an inventory verb")),
         };
         let given = [
@@ -1927,6 +1999,16 @@ impl Inventory {
                 .ok_or_else(|| format!("{flag} {v} is not {kind}"))
         };
         Ok(match (noun, verb) {
+            ("tenant", "limits show" | "limits set") => Self::Limits(LimitsScope::Tenant {
+                tenant: id("--tenant", tenant)?,
+            }),
+            ("namespace", "limits show" | "limits set") => Self::Limits(LimitsScope::Namespace {
+                namespace: id("--namespace", namespace)?,
+            }),
+            ("user", "limits show" | "limits set") => Self::Limits(LimitsScope::User {
+                tenant: id("--tenant", tenant)?,
+                user: id("--user", user)?,
+            }),
             ("tenant", "show") => Self::TenantShow {
                 tenant: id("--tenant", tenant)?,
             },
@@ -1968,6 +2050,7 @@ impl Inventory {
             Self::BucketList { namespace } => format!("/v1/namespaces/{namespace}/buckets"),
             Self::UserShow { tenant, user } => format!("/v1/tenants/{tenant}/users/{user}"),
             Self::UserList { tenant } => format!("/v1/tenants/{tenant}/users"),
+            Self::Limits(scope) => scope.path(),
         }
     }
 }
@@ -2092,6 +2175,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::NsSecurityProfileSet { .. }
         | Command::NsRoleBindingGrant { .. }
         | Command::NsRoleBindingRevoke { .. }
+        | Command::LimitsSet { .. }
         | Command::Install { .. }
         | Command::ServiceUpgradePlan { .. }
         | Command::ServiceUpgradeStart { .. }
@@ -2737,6 +2821,11 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--principal and --role belong to `namespace role-bindings grant` only".to_owned(),
         );
     }
+    // S2.19 slice 14: `tenant|namespace|user limits set` take --file, --if-match and the key
+    let limits_set = matches!(
+        words.as_slice(),
+        ["tenant" | "namespace" | "user", "limits", "set"]
+    );
     let registering = matches!(words.as_slice(), ["console", "register"]);
     if !registering && (url, ca_sha256, spki_sha256, groups) != (None, None, None, None) {
         return Err(
@@ -2791,22 +2880,23 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                     _
                 ]
         )
-        || ns_keyed;
+        || ns_keyed
+        || limits_set;
     // S2.14: `api call` takes the three options its registry row reads (call::parse checks each against the row)
     let calling = matches!(words.as_slice(), ["api", "call", ..]);
     if !matches!(words.as_slice(), ["trust", "update"])
         && !apply
         && !calling
-        && ((file.is_some() && !validate && !ns_profile_set)
-            || (if_match.is_some() && !set_state && !ns_profile_set)
+        && ((file.is_some() && !validate && !ns_profile_set && !limits_set)
+            || (if_match.is_some() && !set_state && !ns_profile_set && !limits_set)
             || (key.is_some() && !keyed_verb))
     {
         return Err(
             "--if-match belongs to `trust update`, `system observability apply`, `config apply`, `plugins \
-             installations set-state` and `namespace security-profile set` only, --file to `trust update`, `system observability apply`, `config apply`, `system observability validate`, `config validate` and `namespace security-profile set`, and --idempotency-key to `trust update`, `system \
+             installations set-state`, `namespace security-profile set` and `tenant|namespace|user limits set` only, --file to `trust update`, `system observability apply`, `config apply`, `system observability validate`, `config validate`, `namespace security-profile set` and `tenant|namespace|user limits set`, and --idempotency-key to `trust update`, `system \
              observability apply`, `config apply`, `plugins install`, `service-upgrades plan|start|cancel`, \
              `console register`, `upgrades plan|start`, `accounts create`, `accounts disable`, \
-             `plugins staged delete`, `plugins installations set-state|remove|revoke` and `namespace security-profile set|role-bindings grant|role-bindings revoke`"
+             `plugins staged delete`, `plugins installations set-state|remove|revoke`, `namespace security-profile set|role-bindings grant|role-bindings revoke` and `tenant|namespace|user limits set`"
                 .to_owned(),
         );
     }
@@ -3099,6 +3189,29 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         ) => Command::Inventory(Inventory::parse(
             noun, verb, tenant, namespace, bucket_id, user,
         )?),
+        // S2.19 slice 14: a scope's limits, read and changed (cluster authority only, profile.rs); the IDs are checked
+        // as the inventory verbs check theirs
+        ([noun @ ("tenant" | "namespace" | "user"), "limits", "show"], None) => Command::Inventory(
+            Inventory::parse(noun, "limits show", tenant, namespace, bucket_id, user)?,
+        ),
+        ([noun @ ("tenant" | "namespace" | "user"), "limits", "set"], None) => {
+            let Inventory::Limits(scope) =
+                Inventory::parse(noun, "limits set", tenant, namespace, bucket_id, user)?
+            else {
+                return Err(format!("`{noun} limits set` names no limits scope"));
+            };
+            let (Some(file), Some(g)) = (file, if_match) else {
+                return Err(format!(
+                    "{noun} limits set needs --file <limits.json> and --if-match <revision>"
+                ));
+            };
+            Command::LimitsSet {
+                scope,
+                file: PathBuf::from(file),
+                if_match: revision_arg(g)?,
+                key: valid_key(key)?,
+            }
+        }
         (["system", "metrics"], None) => Command::SystemMetrics,
         // S4.22 task 2 slices 2-3: as `racks snapshot`, the namespace is the only path parameter, checked text
         (["metrics"], None) => {
@@ -3529,17 +3642,25 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 | Command::IndexList { .. }
                 | Command::BucketVersions { .. }
                 | Command::Inventory(_)
+                | Command::LimitsSet { .. }
         )
     {
         return Err(
-            "--tenant and --namespace belong to `search`, `index list`, `bucket versions` and the `tenant`, \
-             `namespace`, `bucket` and `user` show and list verbs only (--namespace also to `racks snapshot`, `racks watch`, `metrics` and the \
+            "--tenant and --namespace belong to `search`, `index list`, `bucket versions`, the `tenant`, \
+             `namespace`, `bucket` and `user` show and list verbs and the `tenant`, `namespace` and `user` limits verbs only (--namespace also to `racks snapshot`, `racks watch`, `metrics` and the \
              `namespace` verbs, whose tenant is the caller's own)"
                 .to_owned(),
         );
     }
-    if user.is_some() && !matches!(command, Command::Inventory(Inventory::UserShow { .. })) {
-        return Err("--user belongs to `user show` only".to_owned());
+    // S2.19 slice 14: the limits verbs took their own ID options (Inventory::parse refused any other)
+    if user.is_some()
+        && !matches!(
+            command,
+            Command::Inventory(Inventory::UserShow { .. } | Inventory::Limits(_))
+                | Command::LimitsSet { .. }
+        )
+    {
+        return Err("--user belongs to `user show` and `user limits show|set` only".to_owned());
     }
     if (count_value.is_some() || duration.is_some())
         && !matches!(command, Command::RacksWatch { .. })
@@ -5040,17 +5161,23 @@ pub(crate) fn run_paced(
         | Command::InstallationRevoke { key, .. }
         | Command::NsSecurityProfileSet { key, .. }
         | Command::NsRoleBindingGrant { key, .. }
-        | Command::NsRoleBindingRevoke { key, .. } => {
-            // S2.19 slice 11: the profile file's exact bytes, read (and held to the row's bound) before anything is sent
+        | Command::NsRoleBindingRevoke { key, .. }
+        | Command::LimitsSet { key, .. } => {
+            // S2.19 slices 11 and 14: the profile or limits file's exact bytes, read (and held to the row's bound)
+            // before anything is sent
             let file_body = match &command {
-                Command::NsSecurityProfileSet { file, .. } => match read_profile(file) {
-                    Ok(b) => Some(b),
-                    Err(e) => {
-                        let _ = writeln!(err, "nv-stxctl: {e}");
-                        return EXIT_USAGE;
-                    }
-                },
+                Command::NsSecurityProfileSet { file, .. } => Some(read_profile(file)),
+                Command::LimitsSet { file, .. } => {
+                    Some(read_bounded(file, LIMITS_MAX_BYTES, "limits"))
+                }
                 _ => None,
+            };
+            let file_body = match file_body.transpose() {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: {e}");
+                    return EXIT_USAGE;
+                }
             };
             let key = match key.clone().map_or_else(idem::generate, Ok) {
                 Ok(k) => k,
@@ -5440,12 +5567,25 @@ pub(crate) const NS_PROFILE_MAX_BYTES: usize = 4096;
 /// `namespace security-profile set`'s file (S2.19 slice 11): its exact bytes, refused when unreadable or over
 /// [`NS_PROFILE_MAX_BYTES`] (the node would answer 413) so that nothing is sent.
 fn read_profile(file: &Path) -> Result<Vec<u8>, String> {
-    let b = std::fs::read(file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
-    if b.len() > NS_PROFILE_MAX_BYTES {
+    read_bounded(file, NS_PROFILE_MAX_BYTES, "security profile")
+}
+
+/// The largest limits document the three `/limits` `PATCH` routes take (each registry row's `BodyKind::Json {
+/// max_bytes }`; a test holds them equal).
+pub(crate) const LIMITS_MAX_BYTES: usize = 16384;
+
+/// A request body file's exact bytes (S2.19 slices 11 and 14), refused when unreadable or over `max` (the node would
+/// answer 413) so that nothing is sent; at most `max + 1` bytes are read.
+fn read_bounded(file: &Path, max: usize, route: &str) -> Result<Vec<u8>, String> {
+    let cannot = |e: io::Error| format!("cannot read {}: {e}", file.display());
+    let mut b = Vec::new();
+    std::fs::File::open(file)
+        .and_then(|f| f.take(max as u64 + 1).read_to_end(&mut b))
+        .map_err(cannot)?;
+    if b.len() > max {
         return Err(format!(
-            "{} is {} bytes; the security profile route takes at most {NS_PROFILE_MAX_BYTES}",
-            file.display(),
-            b.len()
+            "{} is over {max} bytes; the {route} route takes at most {max}",
+            file.display()
         ));
     }
     Ok(b)
@@ -5576,6 +5716,27 @@ pub(crate) fn installation_request(command: &Command) -> Option<InstallationRequ
             None,
             Some(serde_json::to_vec(&serde_json::json!({"role_binding_id": binding})).ok()?),
             format!("namespace role-bindings revoke --namespace {namespace} {binding}"),
+        ),
+        // S2.19 slice 14: the IDs were checked at parse; the agent reads only `"r<n>"` (`cluster_dispatch.rs`
+        // `revision_of`), and CP-023 takes n as the configured or grant generation + 1
+        Command::LimitsSet {
+            scope,
+            file,
+            if_match,
+            ..
+        } => (
+            Method::Patch,
+            scope.path(),
+            Some(
+                nv_stx_mgmt_api::meta::Revision::new(std::num::NonZeroU64::new(*if_match)?).etag(),
+            ),
+            // the file's bytes, which the caller reads (read_bounded)
+            None,
+            format!(
+                "{} --file {} --if-match {if_match}",
+                scope.words(),
+                file.display()
+            ),
         ),
         _ => return None,
     })

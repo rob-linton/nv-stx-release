@@ -1480,6 +1480,61 @@ fn cli_calls_resolve_to_their_operations() {
                 ),
             ),
         ),
+        // S2.19 slice 14: the limits verbs, each show's GET and each set's request as run builds it
+        (
+            "tenant limits show",
+            get(Command::Inventory(Inventory::Limits(LimitsScope::Tenant {
+                tenant: tenant_text(),
+            }))),
+        ),
+        (
+            "tenant limits set",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "tenant limits set --tenant {} --file /l.json --if-match 2",
+                    tenant_text()
+                ),
+            ),
+        ),
+        (
+            "namespace limits show",
+            get(Command::Inventory(Inventory::Limits(
+                LimitsScope::Namespace {
+                    namespace: namespace_text(),
+                },
+            ))),
+        ),
+        (
+            "namespace limits set",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "namespace limits set --namespace {} --file /l.json --if-match 2",
+                    namespace_text()
+                ),
+            ),
+        ),
+        (
+            "user limits show",
+            get(Command::Inventory(Inventory::Limits(LimitsScope::User {
+                tenant: tenant_text(),
+                user: PR.to_owned(),
+            }))),
+        ),
+        (
+            "user limits set",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "user limits set --tenant {} --user {PR} --file /l.json --if-match 1",
+                    tenant_text()
+                ),
+            ),
+        ),
         ("trust show", get(Command::TrustShow)),
         (
             "trust update",
