@@ -900,3 +900,47 @@ async fn s432_s2b_a_session_end_frees_its_stage() {
         Some(state::ABANDONED)
     );
 }
+
+/// The C4 acceptor arm's session end (`PeerServe::end`, called when `serve_peer` returns for any reason) releases a
+/// windowed stage the peer left in flight: its buffers and its node-budget reservation are freed at once, so a new stage
+/// on another session takes the budget immediately (it would otherwise be declined: 3 MiB + 3 MiB over a 4 MiB bound).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s432_s2b_peer_session_end_releases_a_windowed_stage_in_flight() {
+    use crate::acceptor::storage_peer::{BlockingTarget, PeerServe};
+    let mut b = bed("s2b-peer-end", [0xFA; 16]);
+    b.target = b.target.with_node_staged_bytes(4 << 20);
+    let mut w = Wire::ready();
+    let mut s = session(ServiceRole::Storage, COORD);
+    let p1 = payload_of(3 << 20, 1);
+    let o = open(&b, &mut w, &mut s, windowed_body(0x91, &[(1, &p1)]))
+        .await
+        .unwrap();
+    assert!(!o.grants.is_empty());
+    assert_eq!(
+        b.target.staged_bytes(),
+        3 << 20,
+        "the stage holds its reservation"
+    );
+
+    // the session ends with the stage in flight (no window posted): the acceptor arm's end hook
+    let blocking = BlockingTarget {
+        target: b.target,
+        rt: tokio::runtime::Handle::current(),
+    };
+    PeerServe::end(&blocking, &mut s);
+    b.target = blocking.target;
+    assert_eq!(b.target.staged_bytes(), 0, "buffers and reservation freed");
+    assert_eq!(
+        state_of(&stage_state(&b, &mut s).await, 0x91),
+        Some(state::ABANDONED),
+        "the stage is abandoned, never received"
+    );
+
+    // ALLOW: a new 3 MiB stage on another session is accepted at once and completes
+    let mut w2 = Wire::ready();
+    let mut s2 = session(ServiceRole::Storage, COORD);
+    let p2 = payload_of(3 << 20, 2);
+    let r = stage_windowed(&b, &mut w2, &mut s2, 0x92, &[(2, &p2)]).await;
+    check_receipt(&r, 0x92, &[(2, &p2)]);
+    assert_eq!(b.target.staged_bytes(), 0);
+}
