@@ -77,9 +77,14 @@ use crate::acceptor::{
 use crate::acceptor::{LB_ROLE, STORAGE_ROLE};
 use crate::config::IdentityStore;
 use crate::exec::audit_sealer::run_tests::{ctx, tid, write_ctx};
-use crate::exec::peer_client::{CallError, PeerConnector};
+use crate::exec::peer_client::breaker::{Breaker, PeerHealth, Tuning};
+use crate::exec::peer_client::plan::{CopyPlan, CopyTarget};
+use crate::exec::peer_client::{
+    CallError, MintFor, Minted, PeerConnector, SlotOutcome, SlotRequest, stage_peer_slots,
+};
 use crate::exec::peer_client::{PeerCall, PeerScope, StageError, StageInput, envelope, stage_once};
 use crate::exec::peer_stage::{PeerSession, PeerTarget, StageHost};
+use nv_stx_rpc::machine::SessionConfig;
 
 const PEER_NODE: [u8; 16] = [0x3D; 16];
 const STRANGER_NODE: [u8; 16] = [0x3E; 16];
@@ -470,6 +475,22 @@ impl PeerServe for Probe {
     fn end(&self, session: &mut PeerSession) {
         self.inner.end(session);
     }
+
+    fn cancel(&self, session: &mut PeerSession, stream: u64) {
+        self.inner.cancel(session, stream);
+    }
+
+    fn half_close(
+        &self,
+        session: &mut PeerSession,
+        stream: u64,
+    ) -> Option<proto::ResponseEnvelope> {
+        self.inner.half_close(session, stream)
+    }
+
+    fn expire_stalled(&self, session: &mut PeerSession) -> Option<(u64, proto::ResponseEnvelope)> {
+        self.inner.expire_stalled(session)
+    }
 }
 
 /// A `storage.rpc` acceptor over the identity in `store` (on `clock`, with `feed`), given `peers` (`None`: none).
@@ -480,11 +501,23 @@ fn acceptor_on(
     feed: Option<Arc<RunningFeed>>,
     peers: Option<StoragePeers>,
 ) -> (TcpAcceptor, std::net::SocketAddr, Arc<ProcessCtx>) {
+    acceptor_with(w, store, clock, feed, peers, SessionConfig::default())
+}
+
+/// [`acceptor_on`] whose sessions run `session` (MED-2's short liveness).
+fn acceptor_with(
+    w: &World,
+    store: &IdentityStore,
+    clock: Clock,
+    feed: Option<Arc<RunningFeed>>,
+    peers: Option<StoragePeers>,
+    session: SessionConfig,
+) -> (TcpAcceptor, std::net::SocketAddr, Arc<ProcessCtx>) {
     let mut ident = Identity::load_product(store, clock, "test").unwrap();
     ident.feed = feed;
     let cfg = ident.rpc_tls_config().unwrap();
     let path = w.dir.join("rpc.sock");
-    let mut ctx = product_ctx_from(ident, &path);
+    let mut ctx = product_ctx_from(ident, &path).with_session_config(session);
     if let Some(p) = peers {
         ctx = ctx.with_storage_peers(Arc::new(p));
     }
@@ -1599,5 +1632,265 @@ fn s432_lb_hello_unaffected_by_peer_admitted_set() {
         "PRESERVE: every node left"
     );
     drop(acc);
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
+// ---- S4.32 S5 prerequisites from #3672's and the base PR's reviews: MED-2 (idle sessions) and the in-flight check ----
+
+/// MED-4 follow-up DENY (SEAM-13 INV-ID-11, over the real mTLS acceptor and the real dialler): the peer is revoked by
+/// the dialler's own feed (a), or leaves the dialler's admitted set (b), AFTER the request was sent and before its
+/// response is read. The acceptor, which sees neither, serves the request and answers OK; the dialler's call is still
+/// `NotAdmitted` (`ID_ADMISSION_REVOKED`, `ID_ADMISSION_MISSING`), never `Ok`, and the session ends.
+#[test]
+fn s432_c4_in_flight_response_after_revocation_is_not_admitted() {
+    let w = World::new_tls("s432-inflight");
+    let rt = rt();
+    let set = Arc::new(PeerAdmittedSet::new([node(PEER_NODE)]));
+    let (acc, addr, ctx, probe) = probed_acceptor(&w, &set, None, at_now, &rt);
+    let p = peer(&w, "inflight", PEER_NODE, "storage", STORAGE_ROLE);
+
+    // (a) the dialler's own feed revokes the acceptor's node while the request is in flight
+    let dial_feed = test_feed();
+    let mut me = dial_identity(&w, &p);
+    me.trust = trust(&w, &p, Some(Arc::clone(&dial_feed)));
+    let mut conn = dial_at(&me, node(STORAGE_NODE), addr).expect("a Ready C4 session");
+    assert_ok(&conn.call(&stage_status(), 5_000), "(a) ALLOW before");
+    let served = probe.served.load(SeqCst);
+    let (conn, r) = in_flight(conn, &probe, || revoke(&dial_feed, STORAGE_NODE));
+    assert_eq!(
+        r.unwrap_err(),
+        CallError::NotAdmitted(REVOKED),
+        "(a) DENY: the target's answer after the revocation is never a success"
+    );
+    assert_eq!(
+        probe.served.load(SeqCst),
+        served + 1,
+        "(a) the request was sent and served: the refusal is the dialler's check after the response"
+    );
+    assert!(
+        peer_sessions_within(&ctx, 0, Duration::from_secs(2)),
+        "(a) the session ended"
+    );
+    drop(conn);
+
+    // (b) the acceptor's node leaves the dialler's admitted set while the request is in flight
+    let me = dial_identity(&w, &p);
+    let admitted = Arc::clone(&me.admitted);
+    let conn = dial_at(&me, node(STORAGE_NODE), addr).expect("a Ready C4 session");
+    let (conn, r) = in_flight(conn, &probe, || {
+        admitted.update([node(STRANGER_NODE)].into_iter().collect());
+    });
+    assert_eq!(
+        r.unwrap_err(),
+        CallError::NotAdmitted(MISSING),
+        "(b) DENY: never a success once the peer left"
+    );
+    assert!(
+        peer_sessions_within(&ctx, 0, Duration::from_secs(2)),
+        "(b) the session ended"
+    );
+    drop((conn, acc));
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
+/// MED-2's target: answers each `StageProtected` with a receipt the coordinator's own check accepts (this node, the
+/// stage, its generations, each record's id and the digest sent) and counts them; every other request, and the
+/// session's end, go to S2's target. The subject is the coordinator's session and breaker, not the target's write
+/// (S2's tests own that), so no pool is needed.
+struct Receipts {
+    inner: BlockingTarget<NoPools>,
+    staged: AtomicUsize,
+}
+
+impl PeerServe for Receipts {
+    fn serve(
+        &self,
+        session: &mut PeerSession,
+        stream: u64,
+        env: &proto::Envelope,
+    ) -> proto::ResponseEnvelope {
+        let Some(Req::StageProtected(b)) = env.body.as_ref() else {
+            return self.inner.serve(session, stream, env);
+        };
+        self.staged.fetch_add(1, SeqCst);
+        proto::ResponseEnvelope {
+            status: RpcStatus::Ok.to_wire(),
+            error: None,
+            required: None,
+            body: Some(Resp::StageReceipt(pp::StageReceipt {
+                stage_id: b.stage_id.clone(),
+                target: Some(proto::InstanceRef {
+                    instance_id: vec![0x42; 16],
+                    generation: 1,
+                }),
+                placement_generation: b.placement_generation,
+                topology_generation: b.topology_generation,
+                receipts: b
+                    .records
+                    .iter()
+                    .map(|r| pp::DurabilityReceipt {
+                        record_id: r.record_id.clone(),
+                        node: STORAGE_NODE.to_vec(),
+                        locator: vec![0; nv_stx_rpc::peer::LOCATOR_LEN],
+                        writer_epoch: 1,
+                        payload_sha256: r.payload_sha256.clone(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                target_node: STORAGE_NODE.to_vec(),
+            })),
+        }
+    }
+
+    fn end(&self, session: &mut PeerSession) {
+        self.inner.end(session);
+    }
+
+    fn cancel(&self, session: &mut PeerSession, stream: u64) {
+        self.inner.cancel(session, stream);
+    }
+
+    fn half_close(
+        &self,
+        session: &mut PeerSession,
+        stream: u64,
+    ) -> Option<proto::ResponseEnvelope> {
+        self.inner.half_close(session, stream)
+    }
+
+    fn expire_stalled(&self, session: &mut PeerSession) -> Option<(u64, proto::ResponseEnvelope)> {
+        self.inner.expire_stalled(session)
+    }
+}
+
+/// MED-2 DENY-style (S4.32 S5 prerequisite; SEAM-08 §3.6 rule 10), over the real mTLS acceptor running a short
+/// liveness (PING every 100 ms, closed after 2 missed; the product's is 5 s and 3, so about 20 s) and the real
+/// [`DialConnector`] holding its idle bound from that same configuration (`c4_idle_redial_ms`, 200 ms here, 15 s in
+/// product): no 20 s sleep.
+///
+/// A PUT stages on a fresh C4 session (held). The coordinator then sits idle and reads nothing, so it never answers
+/// the acceptor's PINGs, and the acceptor closes the session on its own (its C4 charge is released: the independent
+/// oracle). A control session dialled beside it and idle as long shows what a reuse would meet: its next call fails as
+/// a Transport fault. The next PUT through the connector redials the idle session first, without charging the
+/// breaker: the stage is held, the peer's breaker counted no failure and stays closed, and the acceptor holds exactly
+/// the one new session.
+#[test]
+fn s432_c4_idle_session_redials_without_breaker_failure() {
+    let w = World::new_tls("s432-med2-idle");
+    let rt = rt();
+    let short = SessionConfig {
+        ping_interval_ms: 100,
+        ping_miss_limit: 2,
+        ..SessionConfig::default()
+    };
+    let set = Arc::new(PeerAdmittedSet::new([node(PEER_NODE)]));
+    let target = Arc::new(Receipts {
+        inner: s2_target(STORAGE_NODE, &rt),
+        staged: AtomicUsize::new(0),
+    });
+    let peers = StoragePeers::new(
+        vec![node(PEER_NODE)],
+        Arc::clone(&set),
+        Arc::clone(&target) as Arc<dyn PeerServe>,
+    );
+    let (acc, addr, ctx) = acceptor_with(
+        &w,
+        &w.storage_tls(&w.content()),
+        at_now,
+        None,
+        Some(peers),
+        short,
+    );
+    let p = peer(&w, "med2-idle", PEER_NODE, "storage", STORAGE_ROLE);
+    let mut conn = DialConnector::new(
+        dial_identity(&w, &p),
+        PeerDirectory::new(vec![(node(STORAGE_NODE), addr)], ConfigGeneration::FIRST),
+        Arc::new(LoopbackForTest),
+        10_000,
+    )
+    .with_acceptor_config(&short);
+    let peer_node = node(STORAGE_NODE);
+    let mut health = PeerHealth::new(Tuning::default());
+    health.add_peer(peer_node);
+    let started = Instant::now();
+    let mut now = move || u64::try_from(started.elapsed().as_millis()).unwrap();
+    let mut mint = |m: &MintFor<'_>| {
+        Some(Minted {
+            stage_id: [u8::try_from(m.slot).unwrap() + 0x60; 16],
+            allocation: ALLOC,
+            capability: vec![0x01],
+        })
+    };
+    let recs = [staged()];
+    let sc = scope();
+    let mut put = |conn: &mut DialConnector, health: &mut PeerHealth| {
+        let mut plan = CopyPlan::new(
+            node(PEER_NODE),
+            &[CopyTarget::Local([0xEE; 16]), CopyTarget::Peer(peer_node)],
+        )
+        .unwrap();
+        stage_peer_slots(
+            &mut plan,
+            &[peer_node],
+            health,
+            &mut now,
+            conn,
+            &mut mint,
+            &SlotRequest {
+                scope: &sc,
+                placement_generation: 1,
+                topology_generation: 1,
+                records: &recs,
+                put_deadline_ms: 10_000,
+            },
+        )
+    };
+
+    let first = put(&mut conn, &mut health);
+    assert!(
+        matches!(&first[..], [SlotOutcome::Held { slot: 1, .. }]),
+        "harness: the first PUT's stage is held: {first:?}"
+    );
+    let mut control = dial_at(&dial_identity(&w, &p), peer_node, addr).expect("Ready");
+    assert_ok(
+        &control.call(&stage_status(), 5_000),
+        "control before idling",
+    );
+    assert_eq!(ctx.budget.held(), (0, 2), "both sessions held");
+    assert_eq!(health.failures(&peer_node), 0);
+
+    // idle: the acceptor's unanswered PINGs close both sessions on its side
+    assert!(
+        peer_sessions_within(&ctx, 0, Duration::from_secs(5)),
+        "the acceptor closed both idle sessions (its liveness)"
+    );
+    assert_eq!(
+        control.call(&stage_status(), 2_000).unwrap_err(),
+        CallError::Transport,
+        "the premise: a session reused after the acceptor's liveness close fails as a Transport fault"
+    );
+
+    let second = put(&mut conn, &mut health);
+    assert!(
+        matches!(&second[..], [SlotOutcome::Held { slot: 1, node: n, .. }] if *n == peer_node),
+        "DENY-style: the stage after the idle period is held, on a redialled session: {second:?}"
+    );
+    assert_eq!(
+        target.staged.load(SeqCst),
+        2,
+        "both stages reached the target"
+    );
+    assert_eq!(
+        health.failures(&peer_node),
+        0,
+        "the idle session cost the breaker nothing"
+    );
+    assert_eq!(health.breaker(&peer_node), Some(Breaker::Closed));
+    assert_eq!(
+        ctx.budget.held(),
+        (0, 1),
+        "the acceptor holds exactly the redialled session"
+    );
+    drop((conn, control, acc));
     let _ = std::fs::remove_dir_all(&w.dir);
 }

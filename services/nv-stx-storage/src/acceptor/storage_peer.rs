@@ -46,7 +46,7 @@ use nv_stx_identity::peer_binding::{
 };
 use nv_stx_rpc::exec::service;
 use nv_stx_rpc::features::{Feature, FeatureSet};
-use nv_stx_rpc::frame::{FrameHeader, FrameType, HARD_MAX_FRAME_BODY};
+use nv_stx_rpc::frame::{END_STREAM, FrameHeader, FrameType, HARD_MAX_FRAME_BODY};
 use nv_stx_rpc::hello::{self, LocalHello, ValidHello};
 use nv_stx_rpc::machine::{Action, GoAwayReason, Phase};
 use nv_stx_rpc::proto;
@@ -63,7 +63,7 @@ use super::{
     Recv, Refusal, STORAGE_ROLE, Watch, Wire, answer_unsupported, hello_refusal, id_refusal,
     internal, role_mismatch, send_meta, verify_role_credentials,
 };
-use crate::exec::peer_stage::{PeerSession, PeerTarget, StageHost};
+use crate::exec::peer_stage::{PeerSession, PeerTarget, StageHost, StageStall};
 
 /// This node's C4 target as the session thread calls it (one PEER request on its stream, its answer).
 pub(crate) trait PeerServe: Send + Sync {
@@ -77,6 +77,16 @@ pub(crate) trait PeerServe: Send + Sync {
     /// (S5.6-3a-R1) its C4 peer budget charge is released at once, never twice (the session's drop then releases
     /// nothing).
     fn end(&self, session: &mut PeerSession);
+    /// (S4.32 S5) The peer's CANCEL on `stream`: a windowed stage that stream opened is abandoned and its reservation
+    /// freed ([`PeerTarget::on_cancel`]).
+    fn cancel(&self, session: &mut PeerSession, stream: u64);
+    /// (S4.32 S5) The peer half-closed `stream`: a windowed stage still in flight on it is abandoned and freed, and the
+    /// answer to send is given ([`PeerTarget::on_half_close`]).
+    fn half_close(&self, session: &mut PeerSession, stream: u64)
+    -> Option<proto::ResponseEnvelope>;
+    /// (S4.32 S5) The stall bound: a windowed stage with no window progress for the bound is aborted and freed, and its
+    /// stream and typed answer are given ([`PeerTarget::expire_stalled`]).
+    fn expire_stalled(&self, session: &mut PeerSession) -> Option<(u64, proto::ResponseEnvelope)>;
 }
 
 /// S2's async target on a runtime the session thread blocks on (session threads are plain threads, never runtime
@@ -98,6 +108,22 @@ impl<H: StageHost> PeerServe for BlockingTarget<H> {
 
     fn end(&self, session: &mut PeerSession) {
         self.target.end_session(session);
+    }
+
+    fn cancel(&self, session: &mut PeerSession, stream: u64) {
+        self.target.on_cancel(session, stream);
+    }
+
+    fn half_close(
+        &self,
+        session: &mut PeerSession,
+        stream: u64,
+    ) -> Option<proto::ResponseEnvelope> {
+        self.target.on_half_close(session, stream)
+    }
+
+    fn expire_stalled(&self, session: &mut PeerSession) -> Option<(u64, proto::ResponseEnvelope)> {
+        self.target.expire_stalled(session)
     }
 }
 
@@ -218,9 +244,17 @@ pub(crate) struct PeerWatch {
     node: NodeId,
     admission: ExecAdmission,
     link: Arc<PeerLink>,
+    /// (S4.32 S5) The session's windowed-stage stall clock ([`PeerSession::stall`]).
+    stall: Arc<StageStall>,
 }
 
 impl PeerWatch {
+    /// (S4.32 S5) Whether the session's windowed stage in flight has passed its stall bound: the receive loop then wakes
+    /// the session thread, which aborts it ([`PeerServe::expire_stalled`]).
+    pub(crate) fn stall_due(&self) -> bool {
+        self.stall.due()
+    }
+
     /// Why the session must end now, if it must.
     pub(crate) fn ended(&self) -> Option<PeerEnd> {
         // SEAM-13 INV-ID-31: loads and a clock read, no signature check per request
@@ -555,6 +589,13 @@ pub(super) fn handshake_storage<S: Wire>(
         transport = "storage.rpc mTLS",
         "C4 storage peer session ready"
     );
+    let session = PeerSession::new(
+        ServiceRole::Storage,
+        peer.node,
+        cap_key,
+        negotiated.features,
+    )
+    .with_charge(charge);
     // SEAM-13 INV-ID-11: (MED-4) the session is held to the lb session's own expiry and revocation source from here on
     let watch = PeerWatch {
         node: peer.node,
@@ -565,17 +606,9 @@ pub(super) fn handshake_storage<S: Wire>(
             ident.feed.clone(),
         ),
         link: peer.link,
+        stall: session.stall(),
     };
-    Some(ReadyPeer {
-        session: PeerSession::new(
-            ServiceRole::Storage,
-            peer.node,
-            cap_key,
-            negotiated.features,
-        )
-        .with_charge(charge),
-        watch,
-    })
+    Some(ReadyPeer { session, watch })
 }
 
 /// The Ready C4 session: PEER requests to the target, everything else `METHOD_UNSUPPORTED`.
@@ -600,7 +633,18 @@ fn serve_peer_frames<S: Wire>(
         // SEAM-13 INV-ID-11: (MED-4, S5.6 3a-R2) every turn looks at both decisions and the admitted set
         match conn.recv_peer(stop, &ready.watch) {
             Recv::Closed => return,
-            Recv::Wake => {}
+            // SEAM-09 INV-TR-15: (S4.32 S5) the stall bound woke the loop: the stalled stage is aborted, abandoned and
+            // freed. Its typed answer is not sent: this arm sends every RESPONSE, `StageAccepted` included, with
+            // END_STREAM (`send_meta`), so the stage's stream is already ended on this side, and the coordinator's own
+            // slot deadline ends it there
+            Recv::Wake => {
+                if let Some((stream, _)) = peers.target.expire_stalled(&mut ready.session) {
+                    tracing::warn!(
+                        stream,
+                        "C4 stalled windowed stage released by the stall bound"
+                    );
+                }
+            }
             Recv::Stop => {
                 let now = conn.now();
                 let goaway = conn.session.start_drain(GoAwayReason::Drain, now);
@@ -617,10 +661,32 @@ fn serve_peer_frames<S: Wire>(
                     && conn.session.open_streams().contains(&id);
                 let env = opened.then(|| proto::Envelope::decode(conn.body(n)));
                 conn.wipe(n);
+                let half_closed = h.flags() & END_STREAM != 0;
+                // SEAM-08 INV-RPC-16: (S4.32 S5) the peer's CANCEL, or its half-close of a stream, ends a windowed stage
+                // that stream opened at once, so its node-budget reservation is never held for a stream no window can
+                // follow on. (This arm does not route EVENTs yet, and its stage's stream is already ended on this side,
+                // so nothing more is sent.)
+                if !opened {
+                    if h.frame_type() == FrameType::Cancel {
+                        peers.target.cancel(&mut ready.session, id);
+                    } else if half_closed {
+                        drop(peers.target.half_close(&mut ready.session, id));
+                    }
+                }
                 let answered = match env {
                     None => continue,
                     Some(Ok(env)) if env.service == service::PEER => {
                         let resp = peers.target.serve(&mut ready.session, id, &env);
+                        // a REQUEST that half-closed its stream can carry no window: a windowed stage it opened is
+                        // released here and answered as a short stream, never `StageAccepted` with nothing to follow
+                        let resp = if half_closed {
+                            peers
+                                .target
+                                .half_close(&mut ready.session, id)
+                                .unwrap_or(resp)
+                        } else {
+                            resp
+                        };
                         // SEAM-08 INV-RPC-24: a stage that was in flight when either side's admission ended or the peer
                         // left is never answered as a success; the session closes with the typed error instead
                         if conn.close_if_peer_ended(&ready.watch) {

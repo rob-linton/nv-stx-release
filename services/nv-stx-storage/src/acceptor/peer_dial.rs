@@ -251,8 +251,24 @@ pub(crate) struct PeerConn {
     started: Instant,
     /// (S5.6 3a-R2) Marked when the peer leaves the admitted set (which then shuts the TCP stream down).
     link: Arc<PeerLink>,
-    /// (MED-4) Both decisions' expiry and revocation, read before each REQUEST.
+    /// (MED-4) Both decisions' expiry and revocation, read before each REQUEST and after its RESPONSE.
     admission: ExecAdmission,
+    /// (MED-2) When this side last sent a frame: the acceptor's liveness counts from the last frame it received.
+    last_sent: Instant,
+}
+
+/// (S4.32 S5 prerequisite MED-2) How long a C4 session may sit idle before the coordinator redials it instead of using
+/// it: `ping_interval_ms × ping_miss_limit` of the acceptor's [`SessionConfig`] (15 s under the §3.25 defaults).
+///
+/// The acceptor PINGs after one `ping_interval_ms` with no frame from this side and closes `ping_miss_limit` intervals
+/// after that PING (`machine.rs` liveness), so no earlier than `(ping_miss_limit + 1) × ping_interval_ms` (20 s) after
+/// this side's last frame. An idle coordinator reads nothing, so it never answers that PING; a session older than this
+/// bound may already be closed, and staging on it would fail as a Transport error the breaker charges to a healthy
+/// peer. Redialling it first costs one handshake and keeps one interval of margin; no thread is held per idle session.
+pub(crate) fn c4_idle_redial_ms(acceptor: &SessionConfig) -> u64 {
+    acceptor
+        .ping_interval_ms
+        .saturating_mul(u64::from(acceptor.ping_miss_limit))
 }
 
 impl core::fmt::Debug for PeerConn {
@@ -510,13 +526,17 @@ pub(crate) fn dial(
         started,
         link,
         admission: me.trust.session_admission(&v.decision),
+        // the HELLO_FINISH was this side's last frame
+        last_sent: Instant::now(),
     })
 }
 
 impl PeerConn {
-    /// (S4.32 S5) Before each REQUEST: the peer still in the admitted set, and both decisions unexpired and unrevoked
-    /// (MED-4). A failure ends the session (its TCP stream shut down) and is the typed [`CallError::NotAdmitted`].
-    fn check(&mut self) -> Result<(), CallError> {
+    /// (S4.32 S5) Before each REQUEST, and again after its RESPONSE arrived (`when` says which): the peer still in the
+    /// admitted set, and both decisions unexpired and unrevoked (MED-4). A failure ends the session (its TCP stream shut
+    /// down) and is the typed [`CallError::NotAdmitted`], so an answer that arrived after the peer was revoked, expired
+    /// or left is never returned as a success.
+    fn check(&mut self, when: &'static str) -> Result<(), CallError> {
         let code = if self.link.left() {
             IdCode::AdmissionMissing
         } else {
@@ -526,16 +546,32 @@ impl PeerConn {
                 Err(e) => e.code(),
             }
         };
-        // SEAM-08 INV-RPC-24: no new stage on a session whose peer left or whose admission ended
+        // SEAM-08 INV-RPC-24: no stage sent, or counted, on a session whose peer left or whose admission ended
         tracing::warn!(
             role = "storage",
             peer_node = %self.peer.to_text(),
             code = code.as_str(),
-            "C4 request refused before it was sent, and the session ended: the peer left the admitted set, or this \
-             node's or the peer's admission decision expired or was revoked"
+            when,
+            "C4 request refused and the session ended: the peer left the admitted set, or this node's or the peer's \
+             admission decision expired or was revoked"
         );
         let _ = self.s.sock.shutdown(Shutdown::Both);
         Err(CallError::NotAdmitted(id_wire(code)))
+    }
+
+    /// Sends one frame. (S5.6 3a-R2) A send that fails because the close-on-leave hook shut the stream down is the typed
+    /// refusal, never a Transport fault the breaker would charge to the departed peer.
+    fn send(&mut self, h: &FrameHeader, body: &[u8]) -> Result<(), CallError> {
+        match send(&mut self.s, h, body) {
+            Ok(()) => {
+                self.last_sent = Instant::now();
+                Ok(())
+            }
+            Err(_) if self.link.left() => {
+                Err(CallError::NotAdmitted(id_wire(IdCode::AdmissionMissing)))
+            }
+            Err(_) => Err(CallError::Transport),
+        }
     }
 
     fn run(&mut self, actions: Vec<Action>) -> Result<(), CallError> {
@@ -551,7 +587,7 @@ impl PeerConn {
         for a in actions {
             match a {
                 Action::Send { header, body } => {
-                    send(&mut self.s, &header, &body).map_err(|_| CallError::Transport)?;
+                    self.send(&header, &body)?;
                 }
                 Action::Close { .. } | Action::PeerError { .. } | Action::Abandoned(_) => {
                     return Err(CallError::Transport);
@@ -581,7 +617,7 @@ impl PeerCall for PeerConn {
         env: &proto::Envelope,
         deadline_ms: u64,
     ) -> Result<proto::ResponseEnvelope, CallError> {
-        self.check()?;
+        self.check("before the request was sent")?;
         let deadline = Duration::from_millis(deadline_ms.max(1));
         let until = Instant::now() + deadline;
         let id = self
@@ -598,7 +634,7 @@ impl PeerCall for PeerConn {
             self.session.decode_limits(),
         )
         .map_err(|_| CallError::Transport)?;
-        send(&mut self.s, &h, &body).map_err(|_| CallError::Transport)?;
+        self.send(&h, &body)?;
         self.session
             .local_end(id)
             .map_err(|_| CallError::Transport)?;
@@ -626,8 +662,12 @@ impl PeerCall for PeerConn {
             let actions = self.session.on_frame(h, &body, now_ms(self.started));
             self.run(actions)?;
             if h.frame_type() == FrameType::Response && h.stream_id() == id {
-                return proto::ResponseEnvelope::decode(body.as_slice())
-                    .map_err(|_| CallError::Transport);
+                let r = proto::ResponseEnvelope::decode(body.as_slice())
+                    .map_err(|_| CallError::Transport)?;
+                // SEAM-13 INV-ID-11: (MED-4) a peer revoked, expired or departed while the request was in flight: its
+                // answer is never a success, whatever the target said
+                self.check("after its response arrived")?;
+                return Ok(r);
             }
         }
     }
@@ -640,6 +680,8 @@ pub(crate) struct DialConnector {
     /// Judges every address dialled: a product caller passes [`egress::ProductionPolicy`] (no loopback, ever).
     policy: Arc<dyn EgressPolicy + Send + Sync>,
     connect_ms: u64,
+    /// (MED-2) A cached session idle this long is redialled before use ([`c4_idle_redial_ms`]).
+    idle_redial_ms: u64,
     open: Vec<PeerConn>,
 }
 
@@ -655,8 +697,17 @@ impl DialConnector {
             directory,
             policy,
             connect_ms,
+            // every storage acceptor runs the §3.25 defaults (`tcp.rs`)
+            idle_redial_ms: c4_idle_redial_ms(&SessionConfig::default()),
             open: Vec::new(),
         }
+    }
+
+    /// The idle bound for peers whose acceptors run `acceptor` (a test's short liveness).
+    #[cfg(test)]
+    pub(crate) fn with_acceptor_config(mut self, acceptor: &SessionConfig) -> Self {
+        self.idle_redial_ms = c4_idle_redial_ms(acceptor);
+        self
     }
 }
 
@@ -669,6 +720,22 @@ impl PeerConnector for DialConnector {
         }
         // (S5.6 3a-R2) a cached session whose peer left the admitted set is never reused
         self.open.retain(|c| !c.link.left());
+        // (MED-2) nor one idle past the acceptor's keepalive bound: it may be closed already (its
+        // PINGs went unanswered), and a stage on it would fail as a Transport fault charged to a healthy peer's
+        // breaker. It is dropped (its TCP stream closed) and the node redialled below; a failed redial is the dial's
+        // own Unreachable
+        let idle = Duration::from_millis(self.idle_redial_ms);
+        self.open.retain(|c| {
+            let stale = c.peer == node && c.last_sent.elapsed() >= idle;
+            if stale {
+                tracing::info!(
+                    peer = ?node,
+                    idle_ms = u64::try_from(c.last_sent.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    "C4 session idle past the acceptor's keepalive bound: redialled before use"
+                );
+            }
+            !stale
+        });
         if let Some(i) = self.open.iter().position(|c| c.peer == node) {
             return self
                 .open
