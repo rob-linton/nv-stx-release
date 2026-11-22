@@ -1029,6 +1029,8 @@ mod tests {
             }
             // S48 (S4.18 T2-1b) needs the GC test timings (test-doubles)
             want.push("s48_backup_ticket");
+            // S58 (S4.32 S6r PR C L1) needs the test ProtectionAudit scope (test-doubles)
+            want.push("s58_protection_audit_pairing");
             assert_eq!(nb, want.as_slice());
         }
         assert_eq!(head["not_built"], serde_json::json!(nb));
