@@ -24,6 +24,12 @@
 //!
 //! A data-service role release's fragment ([`RELEASE_ROLE_SYSUSERS`]) has the same subset for the account of its
 //! [`ROLE_ACCOUNTS`] row, plus `g` lines for exactly the groups that row lets it create: [`parse_role_sysusers`].
+//!
+//! The same release's `tmpfiles.d` fragment ([`RELEASE_ROLE_TMPFILES`]) is held to its [`ROLE_TMPFILES`] row by
+//! [`parse_role_tmpfiles`]: `d`, `D`, `f` and `z` lines strictly under `/run/nv-stx/` or `/var/lib/nv-stx/`, owned by
+//! the role account, a group of the row, no setuid, sticky or world-write bit, age `-`, no modifier and no argument;
+//! `D` only under `/run/nv-stx/`; plus exactly the row's agent-owned services directory and, for storage only, the
+//! compiled `/srv/nv-stx/pools` line.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -184,7 +190,8 @@ pub enum FragmentRule {
     Specifier,
     /// A quote where none is allowed, or an unterminated or embedded quote.
     Quote,
-    /// A line type other than the subset's (`d`; or `g`, `u`, `m`; or `u`, `m` in a release's fragment).
+    /// A line type other than the subset's (`d`; or `g`, `u`, `m`; or `u`, `m` in a release's fragment; or `d`, `D`,
+    /// `f`, `z` in a role's `tmpfiles.d` fragment).
     LineType,
     /// The wrong number of fields for the line type.
     FieldCount,
@@ -194,7 +201,8 @@ pub enum FragmentRule {
     PathNotNormalised,
     /// A path byte outside ASCII letters, digits, `-`, `_`, `.` and `/`.
     PathCharacter,
-    /// A path that is neither one of [`ALLOWED_ROOTS`] nor under one.
+    /// A path that is neither one of [`ALLOWED_ROOTS`] nor under one; in a role's `tmpfiles.d` fragment, a path not
+    /// strictly under [`ROLE_TMPFILES_ROOTS`] that is not its row's [`RoleTmpfilesRow::extra`] line.
     PathOutsideRoots,
     /// A path, group, user or membership listed twice.
     Duplicate,
@@ -202,7 +210,8 @@ pub enum FragmentRule {
     ModeSyntax,
     /// A mode with the setuid, setgid or sticky bit.
     ModeSpecialBits,
-    /// A `tmpfiles.d` owner or group outside {`root`, `nvstx-agent`}.
+    /// A `tmpfiles.d` owner or group outside {`root`, `nvstx-agent`}; in a role's fragment, a user other than the
+    /// row's account (or the agent on its services line) or a group off the row's [`RoleTmpfilesRow::groups`].
     UnknownPrincipal,
     /// A `tmpfiles.d` age other than `-`.
     Age,
@@ -219,6 +228,19 @@ pub enum FragmentRule {
     Shell,
     /// The `sysusers.d` fragment has no `u` line.
     UserMissing,
+    /// A role `tmpfiles.d` line type carrying a modifier (`!`, `+`, `-`, `=`, `~`, `^`, `$`), as in `d!` or `z+`.
+    LineModifier,
+    /// A role `tmpfiles.d` line with an argument (a seventh field), such as an `f` line's content.
+    Argument,
+    /// A role `tmpfiles.d` `D` line outside `/run/nv-stx/`: only volatile directories may be emptied.
+    VolatileOutsideRun,
+    /// A role `tmpfiles.d` mode with the setuid or sticky bit (only setgid is allowed).
+    ModeSetuidOrSticky,
+    /// A role `tmpfiles.d` mode that others can write (the other bits must lie within `r-x`).
+    ModeWorldWritable,
+    /// A role `tmpfiles.d` line for the agent's account that is not exactly the row's services directory: type `d`,
+    /// group the role account, mode `2750`.
+    ServicesDir,
 }
 
 impl FragmentRule {
@@ -248,6 +270,12 @@ impl FragmentRule {
             Self::Home => "home",
             Self::Shell => "shell",
             Self::UserMissing => "user_missing",
+            Self::LineModifier => "line_modifier",
+            Self::Argument => "argument",
+            Self::VolatileOutsideRun => "volatile_outside_run",
+            Self::ModeSetuidOrSticky => "mode_setuid_or_sticky",
+            Self::ModeWorldWritable => "mode_world_writable",
+            Self::ServicesDir => "services_dir",
         }
     }
 }
@@ -364,7 +392,8 @@ fn exact<'a, const N: usize>(fields: &[Field<'a>]) -> Result<[Field<'a>; N], Fra
     <[Field<'a>; N]>::try_from(fields).map_err(|_| FragmentRule::FieldCount)
 }
 
-fn check_path(path: &str) -> Result<(), FragmentRule> {
+/// An absolute, normalised path of plain bytes: no empty, `.` or `..` component, no trailing `/`.
+fn path_shape(path: &str) -> Result<(), FragmentRule> {
     let rel = path
         .strip_prefix('/')
         .ok_or(FragmentRule::PathNotAbsolute)?;
@@ -380,6 +409,11 @@ fn check_path(path: &str) -> Result<(), FragmentRule> {
     {
         return Err(FragmentRule::PathNotNormalised);
     }
+    Ok(())
+}
+
+fn check_path(path: &str) -> Result<(), FragmentRule> {
+    path_shape(path)?;
     let allowed = ALLOWED_ROOTS.iter().any(|root| {
         path == *root
             || path
@@ -393,11 +427,16 @@ fn check_path(path: &str) -> Result<(), FragmentRule> {
     }
 }
 
-fn parse_mode(text: &str) -> Result<u16, FragmentRule> {
+/// Exactly four octal digits.
+fn mode_digits(text: &str) -> Result<u16, FragmentRule> {
     if text.len() != 4 || !text.bytes().all(|b| matches!(b, b'0'..=b'7')) {
         return Err(FragmentRule::ModeSyntax);
     }
-    let mode = u16::from_str_radix(text, 8).map_err(|_| FragmentRule::ModeSyntax)?;
+    u16::from_str_radix(text, 8).map_err(|_| FragmentRule::ModeSyntax)
+}
+
+fn parse_mode(text: &str) -> Result<u16, FragmentRule> {
+    let mode = mode_digits(text)?;
     // the prepare rules refuse a setuid, setgid or sticky directory mode
     if mode & 0o7000 != 0 {
         return Err(FragmentRule::ModeSpecialBits);
@@ -721,4 +760,213 @@ fn account_fragment(
         },
         created,
     ))
+}
+
+/// A role release's `tmpfiles.d` fragment, relative to its release tree (SEAM-19 §3.9; nv-stx3's ruling (b) and Q5,
+/// EX-D0-08): the directories its role unit needs. `nv-stx-helper` checks it with [`parse_role_tmpfiles`] against the
+/// [`ROLE_TMPFILES`] row of the unit the verified manifest names and applies it with `systemd-tmpfiles --create` on
+/// this fixed path below the installed release, at InstallRelease and again before each start of the role unit (its
+/// active release's file); never through a `tmpfiles.d` directory. `cargo xtask package-service` packs it.
+pub const RELEASE_ROLE_TMPFILES: &str = "share/tmpfiles.d/nv-stx-role.conf";
+
+/// The trees a role `tmpfiles.d` line may name a path strictly under (ruling (b)); the one exception is a row's
+/// compiled [`RoleTmpfilesRow::extra`] line.
+pub const ROLE_TMPFILES_ROOTS: [&str; 2] = ["/run/nv-stx", "/var/lib/nv-stx"];
+
+/// The only tree where a role `tmpfiles.d` fragment may have a `D` line (volatile; ruling (b) addition): under
+/// `/var/lib/nv-stx` a data directory is never emptied.
+pub const ROLE_VOLATILE_ROOT: &str = "/run/nv-stx";
+
+/// What a role release's `tmpfiles.d` fragment may declare (nv-stx3's SEAM-19 rulings (b), Q1-Q3 of 22 November
+/// 2026), compiled, never read from a release: the row's key is the role unit the verified manifest names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoleTmpfilesRow {
+    /// The role unit, as the release's manifest lists it in `units[]` (the [`ROLE_ACCOUNTS`] row of the same unit).
+    pub unit: &'static str,
+    /// The role account: the user of every line but the services directory and [`Self::extra`].
+    pub account: &'static str,
+    /// The role's effective-configuration directory (Q2): the one line whose user is the agent, exactly
+    /// `d <services_dir> 2750 nvstx-agent <account> -`.
+    pub services_dir: &'static str,
+    /// The groups a line may name (Q3).
+    pub groups: &'static [&'static str],
+    /// The one line outside [`ROLE_TMPFILES_ROOTS`] the fragment may carry, field for field (Q1): storage's pool
+    /// mounts' parent, root-owned. `None` for every other row.
+    pub extra: Option<&'static str>,
+}
+
+/// The role `tmpfiles.d` rows (nv-stx3's rulings Q1-Q3): storage and lb, the [`ROLE_ACCOUNTS`] units.
+pub const ROLE_TMPFILES: [RoleTmpfilesRow; 2] = [
+    RoleTmpfilesRow {
+        unit: "nv-stx-storage.service",
+        account: "nvstx-storage",
+        services_dir: "/var/lib/nv-stx/services/storage",
+        groups: &["nvstx-storage", "nvstx-lb", "nvstx-mdadmin", AGENT_ACCOUNT],
+        extra: Some("d /srv/nv-stx/pools 0755 root root -"),
+    },
+    RoleTmpfilesRow {
+        unit: "nv-stx-lb.service",
+        account: "nvstx-lb",
+        services_dir: "/var/lib/nv-stx/services/lb",
+        groups: &["nvstx-lb", AGENT_ACCOUNT],
+        extra: None,
+    },
+];
+
+/// The [`ROLE_TMPFILES`] row of `unit`, or `None`.
+#[must_use]
+pub fn role_tmpfiles(unit: &str) -> Option<&'static RoleTmpfilesRow> {
+    ROLE_TMPFILES.iter().find(|r| r.unit == unit)
+}
+
+/// The line types a role `tmpfiles.d` fragment may use (ruling (b)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoleTmpfilesType {
+    /// `d`: create a directory, adjusting its mode and owner.
+    Dir,
+    /// `D`: as `d`, and emptied by `--remove`, which the helper never passes; only under [`ROLE_VOLATILE_ROOT`].
+    VolatileDir,
+    /// `f`: create an empty file if absent (no argument, so no content).
+    File,
+    /// `z`: adjust an existing path's mode and owner.
+    Adjust,
+}
+
+/// One accepted line of a role `tmpfiles.d` fragment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleTmpfilesLine {
+    /// The line type.
+    pub kind: RoleTmpfilesType,
+    /// The absolute, normalised path.
+    pub path: String,
+    /// The mode bits (at most setgid besides `0o777`).
+    pub mode: u16,
+    /// The owner.
+    pub user: String,
+    /// The group.
+    pub group: String,
+}
+
+/// Whether `fields` are exactly the unquoted words of `line`.
+fn fields_are(fields: &[Field<'_>], line: &str) -> bool {
+    let words: Vec<&str> = line.split(' ').collect();
+    fields.len() == words.len()
+        && fields
+            .iter()
+            .zip(words)
+            .all(|(f, w)| !f.quoted && f.text == w)
+}
+
+fn role_tmpfiles_line(
+    fields: &[Field<'_>],
+    row: &RoleTmpfilesRow,
+) -> Result<RoleTmpfilesLine, FragmentRule> {
+    let ty = plain(fields.first().ok_or(FragmentRule::FieldCount)?)?;
+    let kind = match ty {
+        "d" => RoleTmpfilesType::Dir,
+        "D" => RoleTmpfilesType::VolatileDir,
+        "f" => RoleTmpfilesType::File,
+        "z" => RoleTmpfilesType::Adjust,
+        t if t
+            .get(1..)
+            .is_some_and(|m| !m.is_empty() && m.chars().all(|c| "!+-=~^$".contains(c))) =>
+        {
+            return Err(FragmentRule::LineModifier);
+        }
+        _ => return Err(FragmentRule::LineType),
+    };
+    if fields.len() > 6 {
+        return Err(FragmentRule::Argument);
+    }
+    let [_, path, mode, user, group, age] = exact::<6>(fields)?;
+    let path = plain(&path)?;
+    path_shape(path)?;
+    if !ROLE_TMPFILES_ROOTS.iter().any(|root| is_under(path, root)) {
+        return Err(FragmentRule::PathOutsideRoots);
+    }
+    if kind == RoleTmpfilesType::VolatileDir && !is_under(path, ROLE_VOLATILE_ROOT) {
+        return Err(FragmentRule::VolatileOutsideRun);
+    }
+    let mode = mode_digits(plain(&mode)?)?;
+    // ruling Q3: setgid allowed, setuid never; a sticky bit has no use once others cannot write
+    if mode & 0o5000 != 0 {
+        return Err(FragmentRule::ModeSetuidOrSticky);
+    }
+    if mode & 0o002 != 0 {
+        return Err(FragmentRule::ModeWorldWritable);
+    }
+    let user = plain(&user)?;
+    let group = plain(&group)?;
+    if user == AGENT_ACCOUNT && path == row.services_dir {
+        // ruling Q2: the agent owns exactly the services directory, type d, the role's group, 2750
+        if kind != RoleTmpfilesType::Dir || group != row.account || mode != 0o2750 {
+            return Err(FragmentRule::ServicesDir);
+        }
+    } else if user != row.account {
+        return Err(FragmentRule::UnknownPrincipal);
+    }
+    if !row.groups.contains(&group) {
+        return Err(FragmentRule::UnknownPrincipal);
+    }
+    if plain(&age)? != "-" {
+        return Err(FragmentRule::Age);
+    }
+    Ok(RoleTmpfilesLine {
+        kind,
+        path: path.to_owned(),
+        mode,
+        user: user.to_owned(),
+        group: group.to_owned(),
+    })
+}
+
+/// Parses a role release's `tmpfiles.d` fragment ([`RELEASE_ROLE_TMPFILES`]) against its compiled `row` (nv-stx3's
+/// SEAM-19 rulings (b) and Q1-Q3, 22 November 2026). Every non-comment line must be either the row's
+/// [`RoleTmpfilesRow::extra`] line, field for field and at most once, or a line where:
+/// - the type is exactly `d`, `D`, `f` or `z` (no `L`, `C`, `r`, `R`, `x` or other type, no `!` or `+` modifier);
+/// - there are exactly six fields: no argument, so an `f` line has no content;
+/// - the path is absolute, normalised (no `..`) and strictly under `/run/nv-stx/` or `/var/lib/nv-stx/`, and a `D`
+///   path is under `/run/nv-stx/`;
+/// - the mode is four octal digits with neither setuid nor sticky bit (setgid is allowed) and no other-write bit;
+/// - the user is the row's account, except exactly the row's services directory, which is `d`, user `nvstx-agent`,
+///   group the row's account and mode `2750`;
+/// - the group is one of the row's [`RoleTmpfilesRow::groups`];
+/// - the age is `-`.
+///
+/// A path listed twice is refused. One bad line refuses the whole fragment, so the caller applies nothing. Returns the
+/// lines in file order, the extra line included.
+///
+/// # Errors
+/// [`FragmentError`] naming the first line that breaks a rule, or line 0 for the size or encoding.
+pub fn parse_role_tmpfiles(
+    bytes: &[u8],
+    row: &RoleTmpfilesRow,
+) -> Result<Vec<RoleTmpfilesLine>, FragmentError> {
+    let mut out: Vec<RoleTmpfilesLine> = Vec::new();
+    let mut extra_seen = false;
+    for (number, fields) in lines(bytes)? {
+        let at = |rule| refuse(number, rule);
+        if row.extra.is_some_and(|extra| fields_are(&fields, extra)) {
+            if extra_seen {
+                return Err(at(FragmentRule::Duplicate));
+            }
+            extra_seen = true;
+            // the compiled extra line is a `d` line of six plain fields (`fields_are` matched them)
+            let [_, path, mode, user, group, _] = exact::<6>(&fields).map_err(at)?;
+            out.push(RoleTmpfilesLine {
+                kind: RoleTmpfilesType::Dir,
+                path: path.text.to_owned(),
+                mode: mode_digits(mode.text).map_err(at)?,
+                user: user.text.to_owned(),
+                group: group.text.to_owned(),
+            });
+            continue;
+        }
+        let line = role_tmpfiles_line(&fields, row).map_err(at)?;
+        if out.iter().any(|l| l.path == line.path) {
+            return Err(at(FragmentRule::Duplicate));
+        }
+        out.push(line);
+    }
+    Ok(out)
 }

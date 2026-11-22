@@ -64,8 +64,20 @@
 //!    installed file only, by its fixed path below `releases/` (never copied into a `sysusers.d` directory, so the boot
 //!    `systemd-sysusers.service` never reads it). An account that exists is left as it is, so a re-run of the same
 //!    InstallRelease changes nothing; nothing ever removes an account. Role eligibility stays at activation (ruling
-//!    3): the account now exists, so the role's activation passes `role_eligible`. The role's `tmpfiles.d` and base
-//!    units are later slices;
+//!    3): the account now exists, so the role's activation passes `role_eligible`. The role's base units are a later
+//!    slice;
+//!
+//!    7c. (EX-D0-08 PR 2; nv-stx3's SEAM-19 rulings (b) and Q1-Q5 of 22 November 2026) likewise a release whose
+//!    manifest lists `core_layout::RELEASE_ROLE_TMPFILES` must be a data-service release listing it 0444 whose
+//!    `units[]` names exactly one unit of the compiled `ROLE_TMPFILES`, a data-service role running as the row's
+//!    account; checked from the manifest before step 3. After step 6 the installed fragment (a root-owned regular file
+//!    no one else can write, read with no symlink) is held to `parse_role_tmpfiles` for that row, every line, before
+//!    anything is applied: steps 7b and 7c both check before the caller runs either program, so one bad line in either
+//!    fragment applies nothing. The caller then runs `systemd-tmpfiles --create` on the installed file only, by its
+//!    fixed path below `releases/` (never `--remove`, `--clean` or `--boot`, never a directory or a glob, never a
+//!    `tmpfiles.d` directory, so the boot `systemd-tmpfiles-setup.service` never reads it), after `systemd-sysusers`
+//!    of step 7b so the accounts it names exist. `unit_control.rs` re-checks and re-applies the active release's file
+//!    before each start of the role unit ([`active_role_tmpfiles`]), since `/run` is empty after a reboot;
 //! 8. (S4.28 R2b, XO q134) then, for an instance whose compiled row has a `credential_dir`, the caller resolves the
 //!    account it just applied from `/etc/passwd` and `/etc/group` and [`credential_dir`] makes the directory 0700
 //!    owned by that account. This is the first point where the account certainly exists (it comes only with the
@@ -156,8 +168,9 @@ use nv_stx_config::bootstrap::{
     interim_provider_service_account,
 };
 use nv_stx_config::core_layout::{
-    MAX_FRAGMENT_BYTES, RELEASE_ROLE_SYSUSERS, RELEASE_SYSUSERS, RoleAccountRow,
-    parse_release_sysusers, parse_role_sysusers, role_account,
+    MAX_FRAGMENT_BYTES, RELEASE_ROLE_SYSUSERS, RELEASE_ROLE_TMPFILES, RELEASE_SYSUSERS,
+    RoleAccountRow, RoleTmpfilesRow, parse_release_sysusers, parse_role_sysusers,
+    parse_role_tmpfiles, role_account, role_tmpfiles,
 };
 use nv_stx_config::helper::{HostedInstance, MAX_GENERATION};
 use nv_stx_package::digest::{Hasher, Sha256Bytes, hex};
@@ -318,10 +331,15 @@ pub(crate) fn dir_at(parent: &OwnedFd, name: &str, owner: u32) -> Result<OwnedFd
 
 /// `/var/lib/nv-stx`, every component root-owned, opened beneath its parent with no symlink.
 pub(crate) fn state_dir(root: &OwnedFd, o: &Owners) -> Result<OwnedFd, Refusal> {
-    trust(root, "the root directory", o.root_uid, FileType::Directory)?;
+    state_dir_of(root, o.root_uid)
+}
+
+/// [`state_dir`] for the owner `root_uid` alone.
+fn state_dir_of(root: &OwnedFd, root_uid: u32) -> Result<OwnedFd, Refusal> {
+    trust(root, "the root directory", root_uid, FileType::Directory)?;
     let mut cur: Option<OwnedFd> = None;
     for c in CARD_STATE {
-        let next = dir_at(cur.as_ref().unwrap_or(root), c, o.root_uid)?;
+        let next = dir_at(cur.as_ref().unwrap_or(root), c, root_uid)?;
         cur = Some(next);
     }
     cur.ok_or_else(|| Refusal::refused("no state directory"))
@@ -995,6 +1013,9 @@ pub(crate) struct Installed {
     /// Step 7b: the role account whose checked [`RELEASE_ROLE_SYSUSERS`] fragment the installed data-service release
     /// carries, which the caller applies next; `None` when it carries none.
     pub(crate) role_sysusers: Option<&'static str>,
+    /// Step 7c: whether the installed data-service release carries a checked [`RELEASE_ROLE_TMPFILES`] fragment, which
+    /// the caller applies after the role account.
+    pub(crate) role_tmpfiles: bool,
 }
 
 /// The one account a release's fragment may declare, derived from the verified manifest and the compiled tables.
@@ -1073,33 +1094,56 @@ fn check_fragment(releases: &OwnedFd, leaf: &str, a: &Account) -> Result<(), Ref
 /// account a data-service release's [`RELEASE_ROLE_SYSUSERS`] declares, derived from the verified manifest's
 /// `units[]` and the compiled tables only; `None` when the manifest lists no such fragment.
 fn role_fragment_row(m: &PinnedManifest) -> Result<Option<&'static RoleAccountRow>, Refusal> {
-    let Some(f) = m.files().iter().find(|f| f.path == RELEASE_ROLE_SYSUSERS) else {
+    role_release_row(m, RELEASE_ROLE_SYSUSERS, role_account, |r| {
+        (r.unit, r.account)
+    })
+}
+
+/// Step 7c's manifest half (module doc): the [`ROLE_TMPFILES`](nv_stx_config::core_layout::ROLE_TMPFILES) row a
+/// data-service release's [`RELEASE_ROLE_TMPFILES`] is held to, derived like step 7b's; `None` when the manifest lists
+/// no such fragment.
+fn role_tmpfiles_row(m: &PinnedManifest) -> Result<Option<&'static RoleTmpfilesRow>, Refusal> {
+    role_release_row(m, RELEASE_ROLE_TMPFILES, role_tmpfiles, |r| {
+        (r.unit, r.account)
+    })
+}
+
+/// Steps 7b and 7c's shared manifest rule: when the verified manifest lists `path`, it is a 0444 file of a data-service
+/// release whose `units[]` names exactly one unit with a compiled row (`lookup`), and that unit's `ROLE_UNITS` row is a
+/// data-service role running as the row's account (`unit_account`).
+fn role_release_row<R>(
+    m: &PinnedManifest,
+    path: &str,
+    lookup: fn(&str) -> Option<&'static R>,
+    unit_account: fn(&R) -> (&'static str, &'static str),
+) -> Result<Option<&'static R>, Refusal> {
+    let Some(f) = m.files().iter().find(|f| f.path == path) else {
         return Ok(None);
     };
-    // SEAM-19 INV-DEP-12: only a data-service release brings a role account, as a 0444 file of its verified tree
+    // SEAM-19 INV-DEP-12: only a data-service release brings a role fragment, as a 0444 file of its verified tree
     if m.kind() != ArtifactKind::DataService || f.mode != FileMode::ReadOnly {
         return Err(Refusal::refused(format!(
-            "{RELEASE_ROLE_SYSUSERS} is admitted only as a 0444 file of a data-service release"
+            "{path} is admitted only as a 0444 file of a data-service release"
         )));
     }
-    let rows: Vec<&'static RoleAccountRow> = m
+    let rows: Vec<&'static R> = m
         .manifest()
         .units
         .iter()
-        .filter_map(|u| role_account(&u.unit))
+        .filter_map(|u| lookup(&u.unit))
         .collect();
     let [row] = rows[..] else {
         return Err(Refusal::refused(format!(
-            "a release with {RELEASE_ROLE_SYSUSERS} lists {} role units with a compiled account, not exactly one",
+            "a release with {path} lists {} role units with a compiled row, not exactly one",
             rows.len()
         )));
     };
+    let (unit, account) = unit_account(row);
     // SEAM-19 INV-DEP-12: the account is the one the compiled role unit runs as (its User=), never another role's
-    match crate::unit_control::role_unit(row.unit) {
-        Some(r) if r.kind == ArtifactKind::DataService && r.account == row.account => Ok(Some(row)),
+    match crate::unit_control::role_unit(unit) {
+        Some(r) if r.kind == ArtifactKind::DataService && r.account == account => Ok(Some(row)),
         _ => Err(Refusal::refused(format!(
-            "{} is not a data-service role unit running as {}",
-            row.unit, row.account
+            "{unit} is not a data-service role unit running as {account}"
         ))),
     }
 }
@@ -1125,6 +1169,53 @@ fn check_role_fragment(
     Ok(())
 }
 
+/// Steps 7c's fragment half and the start's re-check: the `releases/<leaf>/`[`RELEASE_ROLE_TMPFILES`] beneath
+/// `releases`, read with no symlink in any component, must be a regular file owned by `root_uid` that no one else can
+/// write, and every line must pass [`parse_role_tmpfiles`] for `row`; one line outside the rules refuses it all, so
+/// nothing is applied. `Ok(false)` when the release has no such file (`absent_ok`; a release built before the
+/// fragment), else a refusal.
+fn check_role_tmpfiles(
+    releases: &OwnedFd,
+    leaf: &str,
+    row: &RoleTmpfilesRow,
+    root_uid: u32,
+    absent_ok: bool,
+) -> Result<bool, Refusal> {
+    let what = format!("releases/{leaf}/{RELEASE_ROLE_TMPFILES}");
+    let tree = openat(releases, leaf, dir_flags(), Mode::empty()).map_err(|e| errno(&what, e))?;
+    let fd = match fsview::open_file(&tree, RELEASE_ROLE_TMPFILES) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) if absent_ok => return Ok(false),
+        Err(e) => return Err(errno(&what, e)),
+    };
+    trust(&fd, &what, root_uid, FileType::RegularFile)?;
+    let bytes = fsview::read_bounded(fd, MAX_FRAGMENT_BYTES).map_err(|e| errno(&what, e))?;
+    // SEAM-19 INV-DEP-12: every line is checked before anything is applied; a refusal runs no systemd-tmpfiles
+    parse_role_tmpfiles(&bytes, row).map_err(|e| {
+        Refusal::refused(format!(
+            "{what} is not within {}'s role directories ({e})",
+            row.unit
+        ))
+    })?;
+    Ok(true)
+}
+
+/// The role start's half of step 7c (nv-stx3's ruling Q4): the active release `release` of `row`'s role unit (the
+/// release `roles/<role>/active` names, which the caller resolved) re-checked exactly as InstallRelease checked it,
+/// every time, so the caller can run `systemd-tmpfiles --create` on that one installed file before `systemctl start`.
+/// `Ok(true)` when it carries a fragment that passes; `Ok(false)` when it carries none (a release built before the
+/// fragment: nothing to apply); a refusal when the fragment is unreadable, untrusted or breaks a rule.
+pub(crate) fn active_role_tmpfiles(
+    root: &OwnedFd,
+    root_uid: u32,
+    release: &ArtifactDigest,
+    row: &RoleTmpfilesRow,
+) -> Result<bool, Refusal> {
+    let state = state_dir_of(root, root_uid)?;
+    let releases = dir_at(&state, "releases", root_uid)?;
+    check_role_tmpfiles(&releases, &hex(&release.0), row, root_uid, true)
+}
+
 /// InstallRelease (module doc).
 pub(crate) fn install_release(
     root: &OwnedFd,
@@ -1136,6 +1227,7 @@ pub(crate) fn install_release(
     let exp = expect(&m)?;
     let account = fragment_account(&m)?;
     let role_row = role_fragment_row(&m)?;
+    let tmpfiles_row = role_tmpfiles_row(&m)?;
     if m.kind() == ArtifactKind::ThirdPartyRuntime {
         third_party_rules(root, &m, o)?;
     }
@@ -1151,13 +1243,14 @@ pub(crate) fn install_release(
             leaf: rid,
             shown: format!("releases/{NATIVE_DEPS}/{name}/{rid}"),
         };
-        // a native-dependency is never a provider or a data-service release, so `fragment_account` and
-        // `role_fragment_row` have refused a fragment already
+        // a native-dependency is never a provider or a data-service release, so `fragment_account`,
+        // `role_fragment_row` and `role_tmpfiles_row` have refused a fragment already
         let detail = install_tree(root, &m, &exp, &dest, o, ports)?;
         return Ok(Installed {
             detail,
             sysusers: None,
             role_sysusers: None,
+            role_tmpfiles: false,
         });
     }
     let name = hex(&artifact.0);
@@ -1173,6 +1266,11 @@ pub(crate) fn install_release(
     if let Some(row) = role_row {
         check_role_fragment(&releases, &name, row)?;
     }
+    // step 7c: checked here, with 7b, before the caller applies either fragment
+    let role_tmpfiles = match tmpfiles_row {
+        Some(row) => check_role_tmpfiles(&releases, &name, row, o.root_uid, false)?,
+        None => false,
+    };
     // Rule (SEAM-19 ruling of 20 Nov 2026, nv-stx3, amendment C): a reinstalled plugin release is withdrawn no more,
     // and only once its tree verified (install_tree's Ok); a crash before this unlink leaves it withdrawn
     if m.kind() == ArtifactKind::Plugin && crate::withdraw::clear_marker(&state, o, &name)? {
@@ -1182,6 +1280,7 @@ pub(crate) fn install_release(
         detail,
         sysusers: account.map(|a| a.instance),
         role_sysusers: role_row.map(|r| r.account),
+        role_tmpfiles,
     })
 }
 
