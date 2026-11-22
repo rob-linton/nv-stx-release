@@ -6,6 +6,7 @@
 //! - ALLOW: the pinned CP-012 library loads, reports scheme 0x8001 v1, and round-trips every Cauchy case of the golden
 //!   fixture `schemas/records/fixtures/ext/cp-012/gf256-rs-records.v1.txt` (written by the independent
 //!   `tools/fixture-ref/cp012_ref.py`), working in place on the caller's own buffers (no staging copy).
+//! - The load line's `describe` field names the kernel the library runs (`; kernel=scalar` for this build).
 //!
 //! The library is CP-012's own crate built by a nested `cargo rustc --crate-type cdylib --features cabi-export`
 //! (`--offline --locked`, as the S2.8 probe test builds the PDK probe), so this crate has no Cargo edge to CP-012 of any
@@ -128,6 +129,24 @@ fn s412_a_cp012_library_whose_sha256_is_not_the_pinned_one_is_refused() {
         "{e}"
     );
     assert!(open(&good).is_ok(), "PRESERVE: the pinned library loads");
+}
+
+/// The cp-012 SIMD A/B's attribution (22 November 2026): storage's load line names the EC kernel the loaded library
+/// runs, read from the library itself through the provider's `describe`. The library this harness builds has no
+/// `simd-active`, so its kernel is `scalar`; the S4.12 text before it is unchanged.
+#[test]
+fn s412_the_load_line_names_the_kernel_the_library_runs() {
+    let provider = cp012_provider();
+    let want = "CP-012 software erasure coding: coding_scheme 0x8001 matrix 1 (OD-PF-14 provisional); \
+                kernel=scalar";
+    assert_eq!(open(&provider).unwrap().describe(), want);
+    let (loaded, logs) = crate::exec::tests::captured(|| super::load(&provider));
+    assert!(loaded.is_ok(), "{:?}", loaded.err());
+    let line = logs
+        .lines()
+        .find(|l| l.contains("the CP-012 provider is loaded"))
+        .unwrap_or_else(|| panic!("NO DATA: no load line in {logs}"));
+    assert!(line.contains(&format!("describe={want} ")), "{line}");
 }
 
 /// DENY: a well-formed provider library of another family, under its own correct pin, is refused as a family

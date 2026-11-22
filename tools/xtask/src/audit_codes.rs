@@ -241,6 +241,12 @@ pub const CODES: &[(u32, &str)] = &[
     // record (services/nv-stx-storage/src/scc_metadata/security_domain_registration.rs `ACTION`) and of the route
     // POST /v1/namespaces/{namespace_id}/keys/security-domains, whose registry row is b2-1b's
     (157, "namespaces.keys.security_domains.register"),
+    // S4.18 T4-2 (the SEAM-24 owner's ruling R-g of 22 November 2026): POST
+    // /v1/namespaces/{namespace_id}/restores/{restore_id}/validate and .../start, the actions of CP-019's
+    // bak.restore.validated and bak.restore.started records; 158 and 159 are free on main and every open PR branch (scan
+    // of 23 November 2026)
+    (158, "namespaces.restores.validate"),
+    (159, "namespaces.restores.start"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

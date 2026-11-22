@@ -664,3 +664,162 @@ fn a_policy_that_is_not_strict_server_copies_is_unsupported() {
         Err(LayoutRefusal::UnsupportedPolicy)
     );
 }
+
+// --- S4.32 S1e: ec4p2-server1 and step 2 per policy ------------------------------------------------------------------
+
+fn ec4p2_server1() -> ProtectionPolicy {
+    ProtectionPolicy::catalogue(ProtectionPolicyId::Ec4p2Server1).unwrap()
+}
+
+/// Slots 0.. on `(node, pool)` pairs.
+fn pooled_slots(at: &[(u8, u8)]) -> Vec<SlotTarget> {
+    at.iter()
+        .zip(0u8..)
+        .map(|(&(b, p), index)| SlotTarget {
+            index,
+            node: node_id(b),
+            pool: pool_of(b, p),
+            node_epoch: NodePlacementEpoch::FIRST,
+        })
+        .collect()
+}
+
+#[test]
+fn s1e_the_ec4p2_server1_catalogue_row() {
+    let e = ec4p2_server1();
+    assert_eq!(e.scheme, ProtectionScheme::Ec { k: 4, m: 2 });
+    assert_eq!(
+        (
+            e.domain,
+            e.tolerated_failures,
+            e.min_distinct_domains,
+            e.max_slots_per_domain
+        ),
+        (DomainLevel::Server, 1, 3, 2)
+    );
+    assert_eq!(e.label, PolicyLabel::NodeOnly);
+    assert_eq!(e.reference().id.as_str(), "ec4p2-server1");
+    assert_eq!(e.reference().revision, 1);
+}
+
+/// ALLOW: under `ec4p2-server1`, 2 + 2 + 2 pieces on 3 servers (distinct pools) and 2 + 1 + 1 + 1 + 1 on 5 pass.
+#[test]
+fn s1e_allow_two_pieces_per_server_on_distinct_pools() {
+    let s = snapshot_with_pools((1..=5).map(|b| view(b, Some(b))).collect(), 2);
+    let r = check(
+        &ec4p2_server1(),
+        &pooled_slots(&[(1, 0), (1, 1), (2, 0), (2, 1), (3, 0), (3, 1)]),
+        &s,
+    );
+    assert_eq!(r.data, DataVerdict::Pass);
+    assert_eq!(r.worst_case_loss, 2);
+    let r = check(
+        &ec4p2_server1(),
+        &pooled_slots(&[(1, 0), (1, 1), (2, 0), (3, 0), (4, 0), (5, 0)]),
+        &s,
+    );
+    assert_eq!(r.data, DataVerdict::Pass);
+    // two nodes in one server, one piece each, are two pieces on that server: allowed at max 2
+    let s = snapshot(vec![
+        view(1, Some(1)),
+        view(2, Some(1)),
+        view(3, Some(2)),
+        view(4, Some(2)),
+        view(5, Some(3)),
+        view(6, Some(3)),
+    ]);
+    let r = check(&ec4p2_server1(), &slots(&[1, 2, 3, 4, 5, 6]), &s);
+    assert_eq!(r.data, DataVerdict::Pass);
+}
+
+/// DENY: 3 pieces on one server under `ec4p2-server1` (nv-stx3 LOW-1 restated per policy): too many for the server
+/// and one loss removes 3 > m pieces.
+#[test]
+fn s1e_deny_three_pieces_on_one_server_under_ec4p2_server1() {
+    let s = snapshot_with_pools((1..=4).map(|b| view(b, Some(b))).collect(), 3);
+    let r = check(
+        &ec4p2_server1(),
+        &pooled_slots(&[(1, 0), (1, 1), (1, 2), (2, 0), (3, 0), (4, 0)]),
+        &s,
+    );
+    assert_eq!(
+        fails(&r.data),
+        &[
+            Infeasibility::TooManyPerDomain {
+                server: server(1),
+                slots: 3,
+                max: 2
+            },
+            Infeasibility::LossExceedsParity { loss: 3, m: 2 },
+        ]
+    );
+    // three nodes in one server, one piece each, are the same three pieces on one server
+    let s = snapshot(vec![
+        view(1, Some(1)),
+        view(2, Some(1)),
+        view(3, Some(1)),
+        view(4, Some(2)),
+        view(5, Some(3)),
+        view(6, Some(4)),
+    ]);
+    let r = check(&ec4p2_server1(), &slots(&[1, 2, 3, 4, 5, 6]), &s);
+    assert!(fails(&r.data).contains(&Infeasibility::TooManyPerDomain {
+        server: server(1),
+        slots: 3,
+        max: 2
+    }));
+    assert!(!r.data_feasible());
+}
+
+/// DENY: two pieces on one pool are one slot, never two, under `ec4p2-server1`.
+#[test]
+fn s1e_deny_two_pieces_on_one_pool_under_ec4p2_server1() {
+    let s = snapshot_with_pools((1..=3).map(|b| view(b, Some(b))).collect(), 2);
+    let r = check(
+        &ec4p2_server1(),
+        &pooled_slots(&[(1, 0), (1, 0), (2, 0), (2, 1), (3, 0), (3, 1)]),
+        &s,
+    );
+    assert_eq!(fails(&r.data), &[Infeasibility::SharedPool { index: 1 }]);
+}
+
+/// DENY: 2 slots on one server under each max-1 policy (nv-stx3 LOW-1 restated per policy; one test per policy for the
+/// shared `server_id` case): the step 2 per-policy rule keeps the max-1 policies strict.
+#[test]
+fn s1e_deny_two_slots_on_one_server_under_every_max_1_policy() {
+    // replica3-server1: nodes 2 and 3 share server 2
+    let s = snapshot(vec![
+        view(1, Some(1)),
+        view(2, Some(2)),
+        view(3, Some(2)),
+        view(4, Some(3)),
+    ]);
+    let r = check(&replica3(), &slots(&[1, 2, 3]), &s);
+    assert!(fails(&r.data).contains(&Infeasibility::SharedServer {
+        server: server(2),
+        slots: 2
+    }));
+    // ec4p2-server2: six slots on six nodes, nodes 6 and 7 share server 6
+    let s = snapshot((1..=7).map(|b| view(b, Some(b.min(6)))).collect());
+    let r = check(&ec4p2(), &slots(&[1, 2, 3, 4, 6, 7]), &s);
+    assert!(fails(&r.data).contains(&Infeasibility::SharedServer {
+        server: server(6),
+        slots: 2
+    }));
+    assert!(fails(&r.data).contains(&Infeasibility::TooManyPerDomain {
+        server: server(6),
+        slots: 2,
+        max: 1
+    }));
+    // and two pools of one node under ec4p2-server2
+    let s = snapshot_with_pools((1..=6).map(|b| view(b, Some(b))).collect(), 2);
+    let r = check(
+        &ec4p2(),
+        &pooled_slots(&[(1, 0), (1, 1), (2, 0), (3, 0), (4, 0), (5, 0)]),
+        &s,
+    );
+    assert!(fails(&r.data).contains(&Infeasibility::SharedServer {
+        server: server(1),
+        slots: 2
+    }));
+}

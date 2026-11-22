@@ -525,8 +525,9 @@ fn out_of_order() -> PutRefused {
     )
 }
 
-/// §21.3 F1: the status is `ExecError::status`'s, and each status has one code.
-fn permit_refusal(e: ExecError) -> PutRefused {
+/// §21.3 F1: the status is `ExecError::status`'s, and each status has one code. (S1.16) A gated Complete's permit
+/// refusal is rendered by it too (`serve::complete_permit`).
+pub(crate) fn permit_refusal(e: ExecError) -> PutRefused {
     let status = e.status();
     let (check, error) = match status {
         RpcStatus::PermitMismatch => {
@@ -552,6 +553,27 @@ pub(crate) fn part_leaves_admitted(declared_len: u64, limits: &EngineLimits) -> 
     let records =
         usize::try_from(declared_len.div_ceil(limits.record_size.max(1))).unwrap_or(usize::MAX);
     chunk_count(records) <= MAX_PART_LEAVES
+}
+
+/// S6.21 T1 (SEAM-05 ruling of the seam owner, 22 November 2026): whether a PUT into `bucket` may be answered one-sync
+/// by its transforms: none selected, or compression only and not a `part`. A compressed bucket's whole PutObject holds
+/// its single or last record, written through the session's codec (LZ4, or `none` when it does not shrink) with its
+/// OBJECT_META TLV in the header as a raw carrier's, never keyed, under one fdatasync. Encryption and dedup stay
+/// two-sync, and so does a compressed bucket's UploadPart (`accept_with` refuses one before any byte; this never holds
+/// it either). Erasure coding is excluded where the PUT is planned (`route_put`'s `ec_layout`, `early_eligible`).
+pub(crate) fn one_sync_transforms(
+    bucket: Option<&nv_stx_types::context::BucketContext>,
+    part: bool,
+) -> bool {
+    use nv_stx_types::context::EncryptionSummary;
+    use nv_stx_types::profile::Selection;
+    bucket.is_some_and(|b| {
+        matches!(b.deduplication, Selection::None)
+            && matches!(b.encryption.mode, EncryptionSummary::None)
+            // SEAM-05 INV-IO-09: a compressed carrier is the session's own codec output, so only a whole PutObject
+            // (never a part, whose carrier is raw)
+            && (matches!(b.compression, Selection::None) || !part)
+    })
 }
 
 /// The answer to a `WorkerPut` abandonment.
@@ -1795,7 +1817,9 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         let (scope, bucket) = self.read_scope();
         // a chunked PUT stages its chunks in transactions of their own before the version transaction's first attempt,
         // so its re-run stays before publication (nothing written before a refusal; SEAM-05 owner ruling (b))
-        let records = self.ready.as_ref().map_or(0, |r| r.receipts().len());
+        // SEAM-05 INV-IO-04: (S6.29) the records the publication will have, a held record `flush_deferred` turns into a
+        // receipt counted, never the receipts so far (16 + a held 17th is chunked: a fold would be refused)
+        let records = self.publish_records();
         if self.part.is_none() && chunk_count(records) == 0 {
             let folded = super::bed_authority::FoldedView::new(
                 reads,
@@ -2178,6 +2202,26 @@ impl PublishGate for RerunGate<'_> {
 }
 
 impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
+    /// S6.29: the records this PUT's synchronous publication has: its receipts, plus the held record when one is still
+    /// to be written and `flush_deferred` will add its receipt, i.e. unless the body is inline (its record is only the
+    /// commit mark, never a receipt of the body; `flush_deferred`'s own `inline` condition). Before and after that
+    /// flush the answer is the same, so the D36 fold choice and the chunk plan both read it. Built in every feature
+    /// set: its callers are (the zero-provider `--no-default-features` build, CT-WS-60).
+    fn publish_records(&self) -> usize {
+        let receipts = self.ready.as_ref().map_or(0, |r| r.receipts().len());
+        let inline = self.ready.as_ref().is_some_and(|r| r.inline().is_some());
+        receipts.saturating_add(usize::from(self.holds_deferred() && !inline))
+    }
+
+    /// Whether a held record is still to be written (BENCH ARM (A) 1-sync only; always `false` otherwise, and always
+    /// `false` without `data-path`, which has no held record).
+    fn holds_deferred(&self) -> bool {
+        #[cfg(feature = "data-path")]
+        return self.deferred.is_some();
+        #[cfg(not(feature = "data-path"))]
+        false
+    }
+
     /// S6.23 A2: whether this PUT's commit time is a raw TSO stamp: exactly when option (A) is configured, whose route
     /// takes every commit time from `route_put::ordered_at_ns` (a one-sync PUT's view TSO, a two-sync PUT's fresh one).
     fn tso_ordered(&self) -> bool {
@@ -2217,6 +2261,16 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         // a part's re-run runs in `prepare` (a part commit has no publication attempt to fold it into): a folded part
         // would commit without it, so it is a wiring fault, refused with nothing published
         if fold.is_some() && self.part.is_some() {
+            let r = internal(PutCheck::Order);
+            return PutAnswer::Refused(self.abandon(r));
+        }
+        // SEAM-05 INV-IO-04: (S6.29) a fold is one page's publication; one whose records (a held record counted) need
+        // chunks is a wiring fault, refused here, before the held record is written, never at object-io's guard
+        if fold.is_some() && chunk_count(self.publish_records()) != 0 {
+            tracing::error!(
+                records = self.publish_records(),
+                "exec put: a folded publication would be chunked"
+            );
             let r = internal(PutCheck::Order);
             return PutAnswer::Refused(self.abandon(r));
         }
@@ -2303,7 +2357,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         }
         // a whole PUT of more than one page's records is published in chunks, each with its own kernel-minted commit
         // and manifest (SEAM-02 INV-DM-32: object-io mints nothing)
-        let records = self.ready.as_ref().map_or(0, |r| r.receipts().len());
+        // SEAM-05 INV-IO-04: (S6.29) the count the fold choice used (`permit_over_reads`), so the two cannot disagree
+        let records = self.publish_records();
         let mut chunks = Vec::new();
         // q79 C4: a chained body's link records name the identities minted at admit: it publishes under those
         if self.part.is_none() && !self.chain_ids.is_empty() {
@@ -2500,6 +2555,16 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         let gate = match fold {
             None => None,
             Some(fold) => {
+                // SEAM-05 INV-IO-04: (S6.29) the planned chunks, after the held record was written: a gate with chunks
+                // is never sent to the publication (object-io refuses the pair as a wiring fault)
+                if !chunks.is_empty() {
+                    tracing::error!(
+                        chunks = chunks.len(),
+                        "exec put: a folded publication was planned chunked"
+                    );
+                    let r = internal(PutCheck::Order);
+                    return PutAnswer::Refused(self.abandon(r));
+                }
                 let Some(pass) = self.pass.as_ref() else {
                     return PutAnswer::Refused(self.abandon(capability_invalid()));
                 };
@@ -2897,21 +2962,16 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     }
 
     /// S6.28 A′: whether this stream may still be [`Self::early_eligible`] once its body is in: a PutObject (not a part),
-    /// unconditional, with no writer-lock token, into a raw bucket, whose outcome is open. The body-dependent half (one
+    /// unconditional, with no writer-lock token, into a raw bucket (S6.21 T1: or a compressed-only one), whose outcome
+    /// is open. The body-dependent half (one
     /// held record, no chunks, quota and gates) is checked by `early_eligible` after the body, which discards the early
     /// view and place of a stream that turned out ineligible. Only a PUT whose declared length is held as one record
     /// ([`Self::defer_for_bench`], decided at admit) is a candidate: a larger body never holds an early place while it
     /// streams, so a GET, listing or key writer of its key is not held behind it (review MED-1, XO 12 Nov 2026).
     #[cfg(feature = "data-path")]
     pub(crate) fn early_candidate(&self) -> bool {
-        let raw = self.ctx.bucket().is_some_and(|b| {
-            matches!(b.deduplication, nv_stx_types::profile::Selection::None)
-                && matches!(b.compression, nv_stx_types::profile::Selection::None)
-                && matches!(
-                    b.encryption.mode,
-                    nv_stx_types::context::EncryptionSummary::None
-                )
-        });
+        // S6.21 T1: a raw bucket's PutObject, or a compressed-only bucket's
+        let raw = one_sync_transforms(self.ctx.bucket(), self.part.is_some());
         self.outcome == Outcome::Pending
             && self.deferring
             // q79 slice 3: a multi-record body takes its place at the permit, never while it streams (review MED-1)
@@ -2931,19 +2991,14 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
 
     /// Whether this stream may be answered before its publication: a whole, unconditional PutObject (no `If-Match` /
     /// `If-None-Match`, guard G3), written as records (not B4 inline), in one publication (no chunks), with no selected
-    /// transform, whose body is complete and whose outcome is still open. Everything else takes the normal path.
+    /// transform but compression (S6.21 T1, [`one_sync_transforms`]), whose body is complete and whose outcome is still
+    /// open. Everything else takes the normal path.
     pub(crate) fn early_eligible(&self) -> bool {
         let Some(ready) = self.ready.as_ref() else {
             return false;
         };
-        let raw = self.ctx.bucket().is_some_and(|b| {
-            matches!(b.deduplication, nv_stx_types::profile::Selection::None)
-                && matches!(b.compression, nv_stx_types::profile::Selection::None)
-                && matches!(
-                    b.encryption.mode,
-                    nv_stx_types::context::EncryptionSummary::None
-                )
-        });
+        // S6.21 T1: no selected transform but compression, and a compressed bucket's whole PutObject only
+        let raw = one_sync_transforms(self.ctx.bucket(), self.part.is_some());
         // option (A): with the OBJECT_META asked for, only a PUT whose one record is held (it carries its OBJECT_META
         // under one fdatasync, and was checked to fit when it was held, `defer_for_bench`); any other keeps the
         // synchronous publication (the bench 2-sync form, a separate OBJECT_META record, is removed: never replayed)
@@ -3098,7 +3153,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
 
     /// Option (A) 1-sync: holds this PUT's one record until after its verdict, when it is written with its
     /// OBJECT_META under one `fdatasync` ([`Self::flush_deferred`]). Only a PUT that will be [`Self::early_eligible`]
-    /// whatever its body (a whole, unconditional, raw PutObject of one record whose metadata fits); called right after
+    /// whatever its body (a whole, unconditional PutObject of one record whose metadata fits, into a raw or, S6.21 T1, a
+    /// compressed-only bucket: [`one_sync_transforms`]); called right after
     /// [`Self::accept`], before any window. Returns whether the record is held.
     ///
     /// q79 slice 3: with `multi_record` (`object_meta_one_sync_multi_record`), a PutObject of 2..=16 records whose v5
@@ -3106,19 +3162,21 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     /// (SEAM-05 ruling (a) of lane nv-stx on #2169). An UploadPart keeps the single-record rule.
     #[cfg(feature = "data-path")]
     pub(crate) fn defer_for_bench(&mut self, multi_record: bool, chained: bool) -> bool {
-        let raw = self.ctx.bucket().is_some_and(|b| {
-            matches!(b.deduplication, nv_stx_types::profile::Selection::None)
-                && matches!(b.compression, nv_stx_types::profile::Selection::None)
-                && matches!(
-                    b.encryption.mode,
-                    nv_stx_types::context::EncryptionSummary::None
-                )
-        });
+        // S6.21 T1 (SEAM-05 owner ruling, 22 Nov 2026): a single or last record is held for a raw bucket, or for a
+        // compressed-only bucket's whole PutObject (its held record compressed through the session's codec); never for
+        // a compressed bucket's UploadPart, nor with encryption or dedup (two-sync)
+        let carrier = one_sync_transforms(self.ctx.bucket(), self.part.is_some());
+        // q79 C4: a chain's carriers stay raw only (the S6.21 T1 ruling covers single and last records)
+        let raw = carrier
+            && self
+                .ctx
+                .bucket()
+                .is_some_and(|b| matches!(b.compression, nv_stx_types::profile::Selection::None));
         // q87 MP1: an UploadPart is held as a PUT is (its OBJECT_META is v3, with the part section)
         // (S4.7 folder ACL slice B) a pinned PUT is never answered early (`early_eligible`), so it holds nothing either
         if matches!(self.req.conditional, PutCondition::None)
             && self.req.expected_head.is_none()
-            && raw
+            && carrier
             && self.object_meta_fits(0, false)
             && let Some(ingest) = self.ingest.as_mut()
         {
@@ -3133,7 +3191,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             && self.part.is_none()
             && earlier >= 1
             && matches!(self.req.conditional, PutCondition::None)
-            && raw
+            && carrier
             && self.object_meta_fits(earlier, false)
             && let Some(ingest) = self.ingest.as_mut()
         {
@@ -3182,14 +3240,6 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     #[cfg(feature = "data-path")]
     fn chained(&self) -> bool {
         !self.chain_ids.is_empty() && self.deferred.as_ref().is_some_and(|d| d.chain().is_some())
-    }
-
-    /// Whether a held record is still to be written (BENCH ARM (A) 1-sync only; always `false` otherwise).
-    fn holds_deferred(&self) -> bool {
-        #[cfg(feature = "data-path")]
-        return self.deferred.is_some();
-        #[cfg(not(feature = "data-path"))]
-        false
     }
 
     /// Option (A) 1-sync: writes the held record, with `meta` as its OBJECT_META (the early path) or plain

@@ -38,6 +38,19 @@ pub(crate) struct CabiCoder {
     module: EcModule,
 }
 
+/// The load log's `describe` field when the library's text cannot be read (the load never fails on it).
+const DESCRIBE_UNAVAILABLE: &str = "unavailable";
+
+impl CabiCoder {
+    /// The library's `describe` text for the load log, or [`DESCRIBE_UNAVAILABLE`]. CP-012 ends it with
+    /// `; kernel=<name>`, the EC kernel its engine runs (the cp-012 SIMD A/B's attribution, 22 November 2026).
+    fn describe(&self) -> String {
+        self.module
+            .describe()
+            .unwrap_or_else(|| DESCRIBE_UNAVAILABLE.to_owned())
+    }
+}
+
 /// The instances to load: one per available core, at most [`MAX_INSTANCES`].
 fn instances() -> usize {
     std::thread::available_parallelism()
@@ -103,6 +116,7 @@ pub(crate) fn load(provider: &EcProviderConfig) -> Result<Arc<dyn ParityCoder>, 
                 library = %provider.library.display(),
                 scheme = ?c.module.scheme(),
                 instances = c.module.instances(),
+                describe = %c.describe(),
                 "ec: the CP-012 provider is loaded through the provider C ABI (nv-stx.ec.v1)"
             );
             Ok(Arc::new(c))

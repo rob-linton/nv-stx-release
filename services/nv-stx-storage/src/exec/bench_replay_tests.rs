@@ -3730,6 +3730,9 @@ fn chained_record(r: &DurabilityReceipt, n: u8, seg: u8, crc: bool) -> (MetaEarl
     e.locator.segment_id = [seg; 16];
     e.locator.offset = 8192 + 4096 * u64::from(n);
     e.logical_length = 16;
+    // as CP-014 rebuilds a raw record's receipt: its stored length is its payload's, the logical one (S6.21 T1: the
+    // replay's entry check reads the stored length, which a compressed record has shorter)
+    e.stored_length = 16;
     let payload = vec![n; 16];
     e.payload_crc32c = nv_stx_format::crc32c::crc32c(&payload);
     let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &payload);

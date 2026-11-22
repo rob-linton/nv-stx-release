@@ -202,6 +202,10 @@ pub(crate) struct Double {
     pub(crate) list_script: Mutex<Vec<nv_stx_metadata::lb_adapter::ListObjectsAnswer>>,
     /// (WP-D3-02 task 7) Every `ListObjects` request's (`start_after`, `continuation`), in order.
     pub(crate) list_requests: Mutex<Vec<ListRequest>>,
+    /// (S6.28 short pages) Every `ListObjects` request's `max_keys`, in order.
+    pub(crate) list_max_keys: Mutex<Vec<u16>>,
+    /// (S6.28 short pages) The `ListObjects` calls (0-based, over the whole run) refused with a code instead.
+    pub(crate) list_refusals: Vec<(usize, ErrorCode)>,
     /// WP-D0-17: the bucket policy document every answered bucket carries instead of the golden answer's.
     pub(crate) policy_document: Option<Vec<u8>>,
     /// (S4.6 slice 2) The versioning state every answered bucket carries instead of the golden answer's Unversioned.
@@ -680,6 +684,8 @@ impl Double {
             list_entry: false,
             list_script: Mutex::new(Vec::new()),
             list_requests: Mutex::new(Vec::new()),
+            list_max_keys: Mutex::new(Vec::new()),
+            list_refusals: Vec::new(),
             policy_document: None,
             versioning: None,
             resolved_versions: Mutex::new(Vec::new()),
@@ -824,17 +830,22 @@ impl Double {
             .collect()
     }
 
-    /// One `ListObjects`: recorded, then the next scripted page, else [`list_page`].
+    /// One `ListObjects`: recorded, then a scripted refusal, the next scripted page, else [`list_page`].
     fn list_objects(&self, body: &[u8]) -> Vec<u8> {
         let req = wire::decode_list_objects(body).expect("harness: the lb's ListObjects");
         self.list_versions_mode
             .lock()
             .unwrap()
             .push(req.versions.is_some());
-        self.list_requests
-            .lock()
-            .unwrap()
-            .push((req.start_after, req.continuation));
+        self.list_max_keys.lock().unwrap().push(req.max_keys);
+        let n = {
+            let mut r = self.list_requests.lock().unwrap();
+            r.push((req.start_after, req.continuation));
+            r.len() - 1
+        };
+        if let Some((_, code)) = self.list_refusals.iter().find(|(i, _)| *i == n) {
+            return refusal(LIST_OBJECTS, *code);
+        }
         let mut script = self.list_script.lock().unwrap();
         if script.is_empty() {
             return list_page(body, self.list_entry);

@@ -726,6 +726,12 @@ pub mod audit_details {
         /// 0x0009000A `bak.export.started` (SEAM-24; S4.18 T5-1).
         #[prost(message, tag = "589834")]
         BakExportStarted(super::BakExportStarted),
+        /// 0x0009000D `bak.restore.validated` (SEAM-24; S4.18 T4-2).
+        #[prost(message, tag = "589837")]
+        BakRestoreValidated(super::BakRestoreValidated),
+        /// 0x0009000E `bak.restore.started` (SEAM-24; S4.18 T4-2).
+        #[prost(message, tag = "589838")]
+        BakRestoreStarted(super::BakRestoreStarted),
         /// 0x00070015 `mgt.namespace.limits_updated` (SEAM-17; WP-D3-19 task 2).
         #[prost(message, tag = "458773")]
         MgtNamespaceLimitsUpdated(super::MgtNamespaceLimitsUpdated),
@@ -1359,6 +1365,68 @@ pub struct BakExportStarted {
     pub snapshot_ts: u64,
     /// 8 B: the SEAM-20 key fingerprint, never the `Idempotency-Key`.
     #[prost(bytes = "vec", tag = "8")]
+    pub key_fingerprint: Vec<u8>,
+}
+
+/// `BakRestoreValidated` (SEAM-24 §3.14.2, §3.14.3, §3.19; S4.18 T4-2): the namespace owner's
+/// `POST N/restores/{id}/validate` passed V1-V6 over the plan's three repository objects, and the record was written
+/// Validated in the validate's own transaction (T1). Identifiers and numbers only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BakRestoreValidated {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B `RestoreId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub restore_id: Vec<u8>,
+    /// 16 B `BackupPolicyId`, never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub policy_id: Vec<u8>,
+    /// The restore's checkpoint sequence, ≥ 1.
+    #[prost(uint64, tag = "4")]
+    pub seq: u64,
+    /// 16 B `CheckpointId` the seal names, never all zero.
+    #[prost(bytes = "vec", tag = "5")]
+    pub checkpoint_id: Vec<u8>,
+    /// 32 B: the plan the restore validated.
+    #[prost(bytes = "vec", tag = "6")]
+    pub plan_digest: Vec<u8>,
+    /// The namespace profile version V3 matched, ≥ 1.
+    #[prost(uint64, tag = "7")]
+    pub profile_version: u64,
+    /// Repository objects read under the backup-read mint: exactly 3.
+    #[prost(uint32, tag = "8")]
+    pub objects_read: u32,
+    /// 8 B: the SEAM-20 key fingerprint, never the `Idempotency-Key`.
+    #[prost(bytes = "vec", tag = "9")]
+    pub key_fingerprint: Vec<u8>,
+}
+
+/// `BakRestoreStarted` (SEAM-24 §3.14.2, §3.19; S4.18 T4-2): the namespace owner's `POST N/restores/{id}/start` moved a
+/// Validated restore to Staging at generation 1, or a Staging one to its next generation, in the start's own
+/// transaction (T1). Identifiers and numbers only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BakRestoreStarted {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B `RestoreId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub restore_id: Vec<u8>,
+    /// 16 B `BackupPolicyId`, never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub policy_id: Vec<u8>,
+    /// The SEAM-24 restore state it left: 3 Validated or 4 Staging.
+    #[prost(uint32, tag = "4")]
+    pub from_state: u32,
+    /// The stage generation written, ≥ 1.
+    #[prost(uint64, tag = "5")]
+    pub stage_generation: u64,
+    /// 32 B: the plan staging is bound to.
+    #[prost(bytes = "vec", tag = "6")]
+    pub plan_digest: Vec<u8>,
+    /// 8 B: the SEAM-20 key fingerprint, never the `Idempotency-Key`.
+    #[prost(bytes = "vec", tag = "7")]
     pub key_fingerprint: Vec<u8>,
 }
 

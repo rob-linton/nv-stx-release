@@ -872,7 +872,17 @@ fn deny_end_to_end_failed_commit_yields_no_outcome() {
 #[derive(Default)]
 struct RoundTripStore {
     recs: Mutex<StoredRecords>,
+    /// S6.21 T1: every `write_records` call (so every `fdatasync`), in order: each record's ID and the TLV types it
+    /// carried.
+    #[cfg_attr(
+        not(feature = "object-meta"),
+        allow(dead_code, reason = "read by the one-sync tests only")
+    )]
+    calls: Mutex<Vec<WriteCall>>,
 }
+
+/// S6.21 T1: one `write_records` call of [`RoundTripStore`]: each record's ID and the TLV types it carried.
+type WriteCall = Vec<(RecordId, Vec<u16>)>;
 
 /// Record ID → (the header the write stated, the stored payload, its block table computed once at write time).
 type StoredRecords = std::collections::HashMap<[u8; 16], (RecordHeaderV1, Vec<u8>, Vec<u32>)>;
@@ -884,6 +894,13 @@ impl EncodedStore for RoundTripStore {
         batch: WriteBatch<'_>,
     ) -> Result<Vec<DurabilityReceipt>, NvStxError> {
         scope.ops.check(StoreOps::WRITE)?;
+        self.calls.lock().unwrap().push(
+            batch
+                .records
+                .iter()
+                .map(|r| (r.record_id, r.tlvs.iter().map(|t| t.typ).collect()))
+                .collect(),
+        );
         let mut recs = self.recs.lock().unwrap();
         let mut out = Vec::new();
         for r in batch.records {
