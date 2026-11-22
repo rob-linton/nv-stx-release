@@ -35,8 +35,8 @@ use rustls::pki_types::ServerName;
 
 use super::{
     Answer, Credentials, REGION, SERVICE, ToSign, USER_AGENT, amz_date, canonical_query,
-    client_config, endpoint, exchange, load_credentials_from, refused_exit, s3_code, sha256_hex,
-    sign_v4, uri_encode,
+    client_config, endpoint, exchange, lex_verb, load_credentials_from, refused_exit, s3_code,
+    sha256_hex, sign_v4, uri_encode,
 };
 use crate::remote::{EXIT_INTERNAL, EXIT_USAGE, OwnerCheck, transport_exit};
 use crate::secrets::SecretSource;
@@ -119,34 +119,12 @@ pub(crate) fn parse_argv_with(argv: &[&str], helper: Option<&Path>) -> Result<Fo
         ] => (*verb, rest),
         _ => return Err("s3 folder-security takes put, get or delete".to_owned()),
     };
-    let own: &[&str] = match verb {
-        "put" => &["--bucket", "--prefix", "--descriptor"],
-        "get" => &["--bucket", "--prefix", "--out"],
-        _ => &["--bucket", "--prefix"],
-    };
-    let common = [
-        "--endpoint",
-        "--sni",
-        "--ca",
-        "--credentials",
-        "--credentials-ssm",
-        "--output",
-    ];
-    let mut flags: Vec<(&str, &str)> = Vec::new();
-    let mut it = rest.iter();
-    while let Some(&flag) = it.next() {
-        if !own.contains(&flag) && !common.contains(&flag) {
-            return Err(format!("folder-security {verb}: unknown argument {flag}"));
-        }
-        if flags.iter().any(|(f, _)| *f == flag) {
-            return Err(format!("folder-security {verb}: {flag} given twice"));
-        }
-        let value = *it
-            .next()
-            .ok_or_else(|| format!("folder-security {verb}: {flag} needs a value"))?;
-        flags.push((flag, value));
+    // S2.19 slice 1c: exactly the flags the verb's row declares
+    let lx = lex_verb(&argv[..3], rest, &format!("folder-security {verb}"))?;
+    if let Some(w) = lx.words.first() {
+        return Err(format!("folder-security {verb}: unknown argument {w}"));
     }
-    let find = |f: &str| flags.iter().find(|(n, _)| *n == f).map(|(_, v)| *v);
+    let find = |f: &str| lx.declares(f).then(|| lx.one(f)).flatten();
     let get = |f: &str| find(f).ok_or_else(|| format!("folder-security {verb}: {f} is required"));
     let (host, port) = endpoint(get("--endpoint")?)
         .ok_or_else(|| format!("folder-security {verb}: --endpoint must be <host>:<port>"))?;

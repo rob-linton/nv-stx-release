@@ -542,7 +542,8 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
     // show and set), the S2.19 slice 16 verbs (system time-policy show|set, bucket integrity show|set, namespace
     // backup-policies create|show|verify), the S2.19 slice C18 verbs (user create, namespace keys list|show, racks
     // sessions create), the S2.19 slice C19 verbs (tenant create, namespace restores create|show|abort, bucket
-    // plugin-bindings config options), `bucket ownership transfer` (the S4.19 gap), the S2.19 tenant verbs (tenant
+    // plugin-bindings config options), `bucket ownership transfer` (the S4.19 gap), the S2.19 namespace key and export
+    // verbs (namespace keys rotate|revoke, namespace backups export|exports show), the S2.19 tenant verbs (tenant
     // plugin-installations enable|disable, namespace create, user s3-credentials create|revoke), `api call` of a
     // cluster row, and the login that gives their session and the logout that ends it; anything else at cluster
     // authority is refused here, before any connection
@@ -640,6 +641,10 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
             | remote::Command::BackupPolicyVerify { .. }
             | remote::Command::BackupCreate { .. }
             | remote::Command::BackupShow { .. }
+            | remote::Command::KeyRotate { .. }
+            | remote::Command::KeyRevoke { .. }
+            | remote::Command::BackupExport { .. }
+            | remote::Command::BackupExportShow { .. }
             | remote::Command::TenantInstallationCreate { .. }
             | remote::Command::TenantInstallationList { .. }
             | remote::Command::TenantInstallationShow { .. }
@@ -699,6 +704,10 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
             | remote::Command::BackupPolicyVerify { .. }
             | remote::Command::BackupCreate { .. }
             | remote::Command::BackupShow { .. }
+            | remote::Command::KeyRotate { .. }
+            | remote::Command::KeyRevoke { .. }
+            | remote::Command::BackupExport { .. }
+            | remote::Command::BackupExportShow { .. }
             | remote::Command::TenantInstallationCreate { .. }
             | remote::Command::TenantInstallationList { .. }
             | remote::Command::TenantInstallationShow { .. }
@@ -720,7 +729,8 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
 /// The refusal of a verb this build does not serve at cluster authority.
 const CLUSTER_UNSUPPORTED: &str = "authority cluster is not supported by this nv-stxctl build for this command: at \
                                    cluster authority it serves `login --username`, `logout`, `racks snapshot`, \
-                                   `racks watch`, `racks sessions create`, `user create`, `namespace keys list|show`, \
+                                   `racks watch`, `racks sessions create`, `user create`, `namespace keys \
+                                   list|show|rotate|revoke`, \
                                    `tenant create`, `namespace restores create|show|abort`, `bucket plugin-bindings \
                                    config options`, \
                                    `metrics`, `search`, `index list`, `bucket versions`, the `tenant`, \
@@ -730,9 +740,9 @@ const CLUSTER_UNSUPPORTED: &str = "authority cluster is not supported by this nv
                                    show|declare|drain|remove`, `system role-bindings grant`, `system \
                                    ingress-groups show|frontend-config|apply`, `system time-policy show|set`, \
                                    `bucket integrity show|set`, `namespace backup-policies create|show|verify`, \
-                                   `namespace backups create|show`, `tenant plugin-installations \
-                                   create|list|show|enable|disable`, `namespace create`, `user s3-credentials \
-                                   create|revoke`, \
+                                   `namespace backups create|show|export|exports show`, `tenant \
+                                   plugin-installations create|list|show|enable|disable`, `namespace create`, \
+                                   `user s3-credentials create|revoke`, \
                                    the `tenant`, `namespace` and `user` limits show and set verbs and `api call` of a \
                                    cluster-authority route only";
 

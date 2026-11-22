@@ -137,7 +137,7 @@ use Source::Registry;
 /// The operations with no command, each with its reason. A later slice that adds a command removes its entry: the
 /// contract fails while both exist.
 pub(super) const ALLOWLIST: &[Allow] = &[
-    // the route registry: 8
+    // the route registry: 4
     allow(
         Registry,
         "system.kms.admin_requests.create",
@@ -156,22 +156,6 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     ),
     allow(
         Registry,
-        "namespaces.keys.rotate",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only (with --idempotency-key); its nv-stxctl command comes in a later slice \
-         (S4.14 PR B added the route after slice 1)",
-    ),
-    allow(
-        Registry,
-        "namespaces.keys.revoke",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only (with --idempotency-key); its nv-stxctl command comes in a later slice \
-         (S4.14 PR B added the route after slice 1)",
-    ),
-    allow(
-        Registry,
         "namespaces.usage.get",
         ApiCallOnly,
         Some("a later slice"),
@@ -185,20 +169,6 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         Some("a later slice"),
         "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
          slice 1)",
-    ),
-    allow(
-        Registry,
-        "namespaces.backups.export",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only (S4.18 T5-1); its nv-stxctl command comes in a later slice",
-    ),
-    allow(
-        Registry,
-        "namespaces.backups.exports.get",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only (S4.18 T5-1); its nv-stxctl command comes in a later slice",
     ),
     // /dev/v1: 2
     // Test-clock slice (c) of SEAM-06: the card's development test-clock script; its console verb is a later slice

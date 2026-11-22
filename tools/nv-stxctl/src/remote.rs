@@ -331,6 +331,8 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      user create --tenant <tenant_id> --namespace <namespace_id> --secret-out <new file> [--idempotency-key <key>]   (--authority cluster, a system super administrator; the user and its first S3 credential in a namespace of the tenant, body {\"namespace_id\":…,\"initial_s3_credential\":true}; the secret goes only to --secret-out, a new 0600 file in the s3 --credentials form, and is never printed; a replay of a committed create answers its IDs with no secret; key generated when absent)\n          \
      namespace keys list --namespace <namespace_id>   (--authority cluster, namespace.key-admin; the key lineages, metadata only: Active and next version)\n          \
      namespace keys show --namespace <namespace_id> <key_id>   (--authority cluster, namespace.key-admin; one lineage and its versions' states, metadata only)\n          \
+     namespace keys rotate --namespace <namespace_id> <key_id> --idempotency-key <key>   (--authority cluster, namespace.key-admin; no body; the next version becomes Active; the key is required, never generated: rerun with the same key and the KMS answers the first rotation instead of rotating again)\n          \
+     namespace keys revoke --namespace <namespace_id> <key_id> --key-version <n> --reason <reason> --idempotency-key <key>   (--authority cluster, namespace.key-admin; body {\"version\":\"<n>\",\"reason\":…}; the reason is security_incident, key_compromised, admission_revoked, namespace_suspended, member_removed, policy_change or operator_request; the key is required, never generated)\n          \
      tenant create <tenant_name> [--idempotency-key <key>]   (--authority cluster, a system super administrator; body {\"name\":…}, a SEAM-02 tenant name; the 201 names the tenant and its root principal, which has no credential yet; key generated when absent)\n          \
      namespace restores create --namespace <namespace_id> <policy_id> --target-mode replace|rollback --trust-anchor <spki_base64> [--seq <n>] [--idempotency-key <key>]   (--authority cluster, the tenant root; plans a restore of the policy's latest accepted checkpoint, or of checkpoint n, into the same namespace, scope namespace; the anchor is the 124-character base64 DER SubjectPublicKeyInfo of a P-256 public key; key generated when absent)\n          \
      namespace restores show --namespace <namespace_id> <restore_id>   (--authority cluster, the tenant root; the anchor only as its fingerprint)\n          \
@@ -373,6 +375,8 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      namespace backup-policies verify --namespace <namespace_id> <policy_id> --seq <n> --trust-anchor <spki_base64>   (--authority cluster; non-mutating, no key; the anchor is the 124-character base64 DER SubjectPublicKeyInfo of a P-256 public key; exits 0 only when the answer says \"verified\": true, 14 (integrity failure) when it does not, and the usual HTTP and transport codes otherwise)\n          \
      namespace backups create --namespace <namespace_id> --policy <policy_id> [--idempotency-key <key>]   (--authority cluster; opens the policy's next Full checkpoint, body {\"policy_id\":…}; key generated when absent)\n          \
      namespace backups show --namespace <namespace_id> <checkpoint_id>   (--authority cluster; the checkpoint's state, sequence, kind and barrier)\n          \
+     namespace backups export --namespace <namespace_id> <checkpoint_id> [--idempotency-key <key>]   (--authority cluster, the tenant root; exports the namespace's current objects, the accepted checkpoint as provenance; no body; the 202 names the export, followed with `namespace backups exports show`; key generated when absent)\n          \
+     namespace backups exports show --namespace <namespace_id> <checkpoint_id> <export_id>   (--authority cluster, the tenant root; the export's state open, completed or failed, its package root and, once completed, its manifest digest and counts)\n          \
      tenant plugin-installations create --tenant <tenant_id> <sha256:…> --hooks <hook>[,<hook>]... [--idempotency-key <key>]   (--authority cluster, the tenant root; the release staged on the storage node and the 1-26 distinct hooks its bindings may subscribe; no If-Match: a create has no revision; key generated when absent)\n          \
      tenant plugin-installations list --tenant <tenant_id>   (--authority cluster, the tenant root; every installation, never paged)\n          \
      tenant plugin-installations show --tenant <tenant_id> <installation_id>   (--authority cluster, the tenant root; its ETag \"r<generation>\")\n          \
@@ -559,6 +563,9 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("user create", "tenants.users.create"),
     ("namespace keys list", "namespaces.keys.list"),
     ("namespace keys show", "namespaces.keys.get"),
+    // S2.19: the namespace key rotate and revoke (cluster authority, the caller's key required)
+    ("namespace keys rotate", "namespaces.keys.rotate"),
+    ("namespace keys revoke", "namespaces.keys.revoke"),
     // S2.19 slice C19: the tenant create, the namespace's restores and a binding field's option query (cluster
     // authority)
     ("tenant create", "tenants.create"),
@@ -665,6 +672,12 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     // S2.19 slice C17: the on-demand backup and the tenant plugin installations (cluster authority)
     ("namespace backups create", "namespaces.backups.create"),
     ("namespace backups show", "namespaces.backups.get"),
+    // S2.19: the namespace export and its state (cluster authority)
+    ("namespace backups export", "namespaces.backups.export"),
+    (
+        "namespace backups exports show",
+        "namespaces.backups.exports.get",
+    ),
     (
         "tenant plugin-installations create",
         "tenants.plugin_installations.create",
@@ -1087,6 +1100,34 @@ pub(crate) enum Command {
         /// The canonical `ky_…` text.
         key_id: String,
     },
+    /// `namespace keys rotate --namespace <ns_…> <ky_…> --idempotency-key <key>` (S2.19): `POST
+    /// /v1/namespaces/{namespace_id}/keys/{key_id}/rotate` with no body (the row's is `none`), no `If-Match`, at cluster
+    /// authority only. The caller's key is required and never generated: the agent derives the KMS request ID from it,
+    /// so the same command rerun after a lost answer replays the first rotation instead of rotating again.
+    KeyRotate {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `ky_…` text.
+        key_id: String,
+        /// The caller's key, already validated; always `Some` from the parser (rotate refuses to run without one).
+        key: Option<String>,
+    },
+    /// `namespace keys revoke --namespace <ns_…> <ky_…> --key-version <n> --reason <reason> --idempotency-key <key>`
+    /// (S2.19): `POST /v1/namespaces/{namespace_id}/keys/{key_id}/revoke` with the `KeyRevoke` body `{"version",
+    /// "reason"}` ([`key_revoke_body`]), no `If-Match`, at cluster authority only. The version is always the caller's
+    /// (no default, no "current"), and the key is required as for rotate.
+    KeyRevoke {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `ky_…` text.
+        key_id: String,
+        /// The version to revoke, at least 1.
+        version: u64,
+        /// One of [`KEY_REVOCATION_REASONS`].
+        reason: &'static str,
+        /// The caller's key, already validated; always `Some` from the parser (revoke refuses to run without one).
+        key: Option<String>,
+    },
     /// `tenant create <tenant_name> [--idempotency-key <key>]` (S2.19 slice C19): `POST /v1/tenants` with the
     /// `TenantCreate` body `{"name"}` ([`tenant_create_body`]), keyed, no `If-Match` (the row has no revision rule), at
     /// cluster authority only. The tenant and root IDs are the storage kernel's; the answer carries no secret (the root
@@ -1478,6 +1519,28 @@ pub(crate) enum Command {
         namespace: String,
         /// The canonical `ck_…` text.
         checkpoint: String,
+    },
+    /// `namespace backups export --namespace <ns_…> <ck_…> [--idempotency-key <key>]` (S2.19): `POST
+    /// /v1/namespaces/{namespace_id}/backups/{checkpoint_id}/export` with no body (the row's is `none`), keyed, no
+    /// `If-Match`, at cluster authority only. The 202 `BackupExportOpened` names the export; it is no operation, so the
+    /// export is followed with `namespace backups exports show`.
+    BackupExport {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `ck_…` text: the export's provenance checkpoint.
+        checkpoint: String,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `namespace backups exports show --namespace <ns_…> <ck_…> <xp_…>` (S2.19): `GET
+    /// /v1/namespaces/{namespace_id}/backups/{checkpoint_id}/exports/{export_id}`, at cluster authority only.
+    BackupExportShow {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `ck_…` text.
+        checkpoint: String,
+        /// The canonical `xp_…` text.
+        export: String,
     },
     /// `tenant plugin-installations create --tenant <tn_…> <sha256:…> --hooks <hook>[,<hook>]...
     /// [--idempotency-key <key>]` (S2.19 slice C17): `POST /v1/tenants/{tenant_id}/plugin-installations` with the
@@ -2482,8 +2545,8 @@ pub(crate) fn bucket_ownership_table(body: &[u8]) -> Option<String> {
     Some(s)
 }
 
-/// Key/value rows, the keys padded to the widest (the S2.19 tenant verbs' tables, as [`bucket_ownership_table`]).
-fn key_value_rows<const N: usize>(rows: [(&str, String); N]) -> String {
+/// Key/value rows, the keys padded to the longest, each line trimmed at its end.
+fn kv_rows(rows: &[(&str, String)]) -> String {
     let w = rows.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
     let mut s = String::new();
     for (k, val) in rows {
@@ -2519,7 +2582,7 @@ pub(crate) fn tenant_verb_table(command: &Command, body: &[u8]) -> Option<String
     Some(match command {
         Command::NamespaceCreate { .. } => {
             let v: NamespaceCreated = serde_json::from_slice(body).ok()?;
-            key_value_rows([
+            kv_rows(&[
                 ("NAMESPACE", v.namespace_id),
                 ("TENANT", v.tenant_id),
                 ("NAME", v.name),
@@ -2527,7 +2590,7 @@ pub(crate) fn tenant_verb_table(command: &Command, body: &[u8]) -> Option<String
         }
         Command::UserCredentialRevoke { .. } => {
             let v: CredentialRevoked = serde_json::from_slice(body).ok()?;
-            key_value_rows([
+            kv_rows(&[
                 ("CREDENTIAL", v.credential_id),
                 ("ACCESS KEY", v.access_key_id),
                 ("STATE", v.state),
@@ -2535,13 +2598,69 @@ pub(crate) fn tenant_verb_table(command: &Command, body: &[u8]) -> Option<String
         }
         Command::TenantInstallationEnable { .. } | Command::TenantInstallationDisable { .. } => {
             let v: InstallationChanged = serde_json::from_slice(body).ok()?;
-            key_value_rows([
+            kv_rows(&[
                 ("INSTALLATION", v.installation_id),
                 ("GENERATION", v.generation),
             ])
         }
         _ => return None,
     })
+}
+
+/// The `namespace keys rotate|revoke` table (S2.19): key/value rows KEY, CHANGE and AUDIT INDEX from a `KeyChanged`;
+/// `None` when the body lacks one of the three, and the raw body is printed instead. Members the schema adds later are
+/// ignored, as the other tables do.
+pub(crate) fn key_changed_table(body: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Changed {
+        key_id: String,
+        change: String,
+        audit_index: String,
+    }
+    let v: Changed = serde_json::from_slice(body).ok()?;
+    Some(kv_rows(&[
+        ("KEY", v.key_id),
+        ("CHANGE", v.change),
+        ("AUDIT INDEX", v.audit_index),
+    ]))
+}
+
+/// The `namespace backups export` and `namespace backups exports show` table (S2.19): key/value rows EXPORT,
+/// CHECKPOINT, SNAPSHOT and STATE from a `BackupExportOpened` or `BackupExportView`, then ROOT, MANIFEST, OBJECTS,
+/// BYTES and CODE where the answer has them; `None` when one of the first four is missing, and the raw body is printed
+/// instead. Members the schema adds later are ignored.
+pub(crate) fn backup_export_table(body: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Export {
+        export_id: String,
+        checkpoint_id: String,
+        snapshot_ts: String,
+        state: String,
+        export_root: Option<String>,
+        manifest_digest: Option<String>,
+        objects: Option<String>,
+        bytes: Option<String>,
+        code: Option<String>,
+    }
+    let v: Export = serde_json::from_slice(body).ok()?;
+    let mut rows = vec![
+        ("EXPORT", v.export_id),
+        ("CHECKPOINT", v.checkpoint_id),
+        ("SNAPSHOT", v.snapshot_ts),
+        ("STATE", v.state),
+    ];
+    for (k, val) in [
+        ("ROOT", v.export_root),
+        ("MANIFEST", v.manifest_digest),
+        ("OBJECTS", v.objects),
+        ("BYTES", v.bytes),
+        ("CODE", v.code),
+    ] {
+        if let Some(val) = val {
+            rows.push((k, val));
+        }
+    }
+    Some(kv_rows(&rows))
 }
 
 /// The `config show` table (S5c-R5, view v1): key/value rows NODE, GENERATION, DESIRED (`none` while no document is
@@ -2986,6 +3105,15 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
             namespace,
             checkpoint,
         } => Some(format!("{}/{checkpoint}", backups_path(namespace))),
+        // S2.19: the IDs were checked at parse (canonical `ns_…`, `ck_…`, `xp_…`), never percent-encoded
+        Command::BackupExportShow {
+            namespace,
+            checkpoint,
+            export,
+        } => Some(format!(
+            "{}/{checkpoint}/exports/{export}",
+            backups_path(namespace)
+        )),
         Command::TenantInstallationList { tenant } => Some(tenant_installations_path(tenant)),
         Command::TenantInstallationShow {
             tenant,
@@ -3050,6 +3178,9 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::BackupPolicyCreate { .. }
         | Command::BackupPolicyVerify { .. }
         | Command::BackupCreate { .. }
+        | Command::KeyRotate { .. }
+        | Command::KeyRevoke { .. }
+        | Command::BackupExport { .. }
         | Command::TenantInstallationCreate { .. }
         | Command::TenantInstallationEnable { .. }
         | Command::TenantInstallationDisable { .. }
@@ -3731,6 +3862,62 @@ fn key_id_arg(s: &str) -> Result<String, String> {
         .map_err(|_| format!("{s} is not a key ID (ky_…)"))
 }
 
+/// `KeyRevoke.reason`'s seven words (S2.19; the schema's enum, SEAM-22 §3.11 codes 1..7). Billing and licensing are no
+/// reason to revoke (INV-KMS-21) and have no word here.
+pub(crate) const KEY_REVOCATION_REASONS: [&str; 7] = [
+    "security_incident",
+    "key_compromised",
+    "admission_revoked",
+    "namespace_suspended",
+    "member_removed",
+    "policy_change",
+    "operator_request",
+];
+
+/// `namespace keys revoke`'s `--reason` (S2.19): required, one of [`KEY_REVOCATION_REASONS`].
+fn key_revocation_reason(v: Option<&str>) -> Result<&'static str, String> {
+    let r = v.ok_or("namespace keys revoke needs --reason <reason>")?;
+    KEY_REVOCATION_REASONS
+        .iter()
+        .copied()
+        .find(|w| *w == r)
+        .ok_or_else(|| {
+            format!(
+                "--reason {r} is not a key revocation reason (one of {})",
+                KEY_REVOCATION_REASONS.join(", ")
+            )
+        })
+}
+
+/// `namespace keys revoke`'s `--key-version` (S2.19): required, a decimal u64 of at least 1 with no leading zero (the
+/// schema's pattern), so the revoked version is always the one the caller named.
+fn key_version_arg(v: Option<&str>) -> Result<u64, String> {
+    let n = v.ok_or("namespace keys revoke needs --key-version <n>: the version to revoke")?;
+    n.parse::<u64>()
+        .ok()
+        .filter(|x| *x >= 1 && n.bytes().all(|b| b.is_ascii_digit()) && !n.starts_with('0'))
+        .ok_or_else(|| format!("--key-version {n} is not a key version (a decimal, at least 1)"))
+}
+
+/// `namespace keys rotate|revoke`'s `--idempotency-key` (S2.19): required, never generated. The agent derives the KMS
+/// request ID from it, so only the caller's own key lets a rerun after a lost answer replay the first change instead
+/// of making a second one.
+fn key_change_key<'k>(verb: &str, key: Option<&'k str>) -> Result<&'k str, String> {
+    key.ok_or_else(|| {
+        format!(
+            "namespace keys {verb} needs --idempotency-key <key>: the key is never generated for a key change, so \
+             a rerun with the same key replays the first answer instead of changing the key again"
+        )
+    })
+}
+
+/// An `xp_…` argument (S2.19): the canonical SEAM-02 `ExportId` text only, so no value can reshape the path.
+fn export_id_arg(s: &str) -> Result<String, String> {
+    nv_stx_types::id::ExportId::parse_text(s)
+        .map(|_| s.to_owned())
+        .map_err(|_| format!("{s} is not an export ID (xp_…)"))
+}
+
 /// `--publisher` (S2.19 slice C18): `RacksSessionCreate.publisher_id`, 32 lowercase hex (the schema's pattern).
 fn publisher_arg(p: &str) -> Result<String, String> {
     (p.len() == 32 && p.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
@@ -4207,6 +4394,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let backup_policy = lx.one("--policy");
     // S2.19 (the S4.19 gap): `bucket ownership transfer`'s new owner
     let new_owner = lx.one("--new-owner");
+    // S2.19: `namespace keys revoke`'s version (its --reason is the shared option above)
+    let key_version = lx.one("--key-version");
     // S2.19 slice C19: `namespace restores create`'s target mode, `bucket plugin-bindings config options`' field and
     // search text
     let target_mode = lx.one("--target-mode");
@@ -4251,10 +4440,21 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 .to_owned(),
         );
     }
-    if (reason, revoke_mode) != (None, None)
-        && !matches!(words.as_slice(), ["plugins", "installations", "revoke", _])
+    // S2.19: the key rotate and revoke take the caller's key; revoke takes --key-version and --reason too
+    let key_rotate = matches!(words.as_slice(), ["namespace", "keys", "rotate", _]);
+    let key_revoke = matches!(words.as_slice(), ["namespace", "keys", "revoke", _]);
+    let plugin_revoke = matches!(words.as_slice(), ["plugins", "installations", "revoke", _]);
+    if (reason.is_some() && !plugin_revoke && !key_revoke)
+        || (revoke_mode.is_some() && !plugin_revoke)
     {
-        return Err("--reason and --mode belong to `plugins installations revoke` only".to_owned());
+        return Err(
+            "--reason belongs to `plugins installations revoke` and `namespace keys revoke` only, --mode to \
+             `plugins installations revoke` only"
+                .to_owned(),
+        );
+    }
+    if key_version.is_some() && !key_revoke {
+        return Err("--key-version belongs to `namespace keys revoke` only".to_owned());
     }
     // S2.19 slice 11: the cluster namespace verbs' own options belong to them only
     let ns_profile_set = matches!(words.as_slice(), ["namespace", "security-profile", "set"]);
@@ -4334,6 +4534,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         ["tenant", "plugin-installations", "create", _]
     );
     let backup_create = matches!(words.as_slice(), ["namespace", "backups", "create"]);
+    // S2.19: the namespace export takes the key
+    let backup_export = matches!(words.as_slice(), ["namespace", "backups", "export", _]);
     if hooks_flag.is_some() && !tenant_install {
         return Err("--hooks belongs to `tenant plugin-installations create` only".to_owned());
     }
@@ -4448,6 +4650,9 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         || tenant_install
         || backup_create
         || ownership_transfer
+        || key_rotate
+        || key_revoke
+        || backup_export
         // S2.19 tenant verbs: each of the five is keyed
         || credential_create
         || matches!(
@@ -4491,7 +4696,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
              `tenant create`, `namespace restores create|abort`, \
              `plugins staged delete`, `plugins installations set-state|remove|revoke`, `namespace security-profile set|role-bindings grant|role-bindings revoke`, \
              `bucket plugin-bindings create|enable|disable|config set`, `system time-policy set`, \
-             `bucket integrity set`, `bucket ownership transfer`, `namespace backup-policies create`, `namespace backups create`, \
+             `bucket integrity set`, `bucket ownership transfer`, `namespace backup-policies create`, `namespace backups create|export`, \
+             `namespace keys rotate|revoke`, \
              `tenant plugin-installations create|enable|disable`, `namespace create`, `user s3-credentials create|revoke`, \
              `system membership declare|drain|remove`, `system role-bindings grant`, `system ingress-groups apply` and `tenant|namespace|user limits set`"
                 .to_owned(),
@@ -4765,6 +4971,20 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         (["namespace", "keys", "show", id], None) => Command::KeyShow {
             namespace: ns_arg("keys show", namespace)?,
             key_id: key_id_arg(id)?,
+        },
+        // S2.19: the key changes; the IDs, the version and the reason checked before any path or body is built, and
+        // the caller's key required (never generated)
+        (["namespace", "keys", "rotate", id], None) => Command::KeyRotate {
+            namespace: ns_arg("keys rotate", namespace)?,
+            key_id: key_id_arg(id)?,
+            key: valid_key(Some(key_change_key("rotate", key)?))?,
+        },
+        (["namespace", "keys", "revoke", id], None) => Command::KeyRevoke {
+            namespace: ns_arg("keys revoke", namespace)?,
+            key_id: key_id_arg(id)?,
+            version: key_version_arg(key_version)?,
+            reason: key_revocation_reason(reason)?,
+            key: valid_key(Some(key_change_key("revoke", key)?))?,
         },
         // S2.19 slice C19: the super administrator's tenant create; the name checked before any body is built
         (["tenant", "create", name], None) => Command::TenantCreate {
@@ -5358,6 +5578,17 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             namespace: ns_arg("backups show", namespace)?,
             checkpoint: checkpoint_id(id)?,
         },
+        // S2.19: the namespace export and its state; each ID checked before any path is built
+        (["namespace", "backups", "export", id], None) => Command::BackupExport {
+            namespace: ns_arg("backups export", namespace)?,
+            checkpoint: checkpoint_id(id)?,
+            key: valid_key(key)?,
+        },
+        (["namespace", "backups", "exports", "show", ck, xp], None) => Command::BackupExportShow {
+            namespace: ns_arg("backups exports show", namespace)?,
+            checkpoint: checkpoint_id(ck)?,
+            export: export_id_arg(xp)?,
+        },
         // S2.19 slice C17: a tenant's plugin installations; the release by digest only (never a name)
         (["tenant", "plugin-installations", "create", artifact], None) => {
             let tenant = tenant_arg("create", tenant)?;
@@ -5723,6 +5954,10 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             | Command::BackupCreate { .. }
             | Command::BackupShow { .. }
             | Command::BucketOwnershipTransfer { .. }
+            | Command::KeyRotate { .. }
+            | Command::KeyRevoke { .. }
+            | Command::BackupExport { .. }
+            | Command::BackupExportShow { .. }
     );
     // S2.19 slice 15: the plugin binding verbs take --namespace and --bucket-id (the tenant is the caller's own)
     let pb_verb = matches!(
@@ -7438,12 +7673,23 @@ pub(crate) fn run_paced(
         | Command::BucketOwnershipTransfer { key, .. }
         | Command::BackupPolicyCreate { key, .. }
         | Command::BackupCreate { key, .. }
+        | Command::KeyRotate { key, .. }
+        | Command::KeyRevoke { key, .. }
+        | Command::BackupExport { key, .. }
         | Command::TenantInstallationCreate { key, .. }
         // S2.19 tenant verbs: the bodiless enable and disable, and the typed namespace create and key revoke
         | Command::TenantInstallationEnable { key, .. }
         | Command::TenantInstallationDisable { key, .. }
         | Command::NamespaceCreate { key, .. }
         | Command::UserCredentialRevoke { key, .. } => {
+            // S2.19: a key change runs under the caller's key only (the parser requires it); never one generated here
+            if key.is_none() && matches!(command, Command::KeyRotate { .. } | Command::KeyRevoke { .. }) {
+                let _ = writeln!(
+                    err,
+                    "nv-stxctl: a key change needs the caller's --idempotency-key; nothing sent"
+                );
+                return EXIT_USAGE;
+            }
             // S2.19 slices 11, 13, 14, 15 and 16: the profile, ingress group, limits, binding create or config, time
             // policy, bucket integrity or backup policy file's exact bytes, read (and held to the row's bound) before
             // anything is sent
@@ -7875,6 +8121,12 @@ pub(crate) fn run_paced(
                     Command::AccountsList => accounts_table(&body),
                     Command::MeShow => me_table(&body),
                     Command::BucketOwnershipTransfer { .. } => bucket_ownership_table(&body),
+                    Command::KeyRotate { .. } | Command::KeyRevoke { .. } => {
+                        key_changed_table(&body)
+                    }
+                    Command::BackupExport { .. } | Command::BackupExportShow { .. } => {
+                        backup_export_table(&body)
+                    }
                     // S2.19 tenant verbs (the key add's table is deliver_secret's, without the secret)
                     Command::NamespaceCreate { .. }
                     | Command::UserCredentialRevoke { .. }
@@ -8708,6 +8960,43 @@ pub(crate) fn installation_request(command: &Command) -> Option<InstallationRequ
             Some(backup_create_body(policy)?),
             format!("namespace backups create --namespace {namespace} --policy {policy}"),
         ),
+        // S2.19: the key changes and the export; no If-Match (no row has a revision rule). The rotate and the export
+        // send no body (their rows' is `none`); the revoke's typed body is held to its row's bound
+        Command::KeyRotate {
+            namespace, key_id, ..
+        } => (
+            Method::Post,
+            format!("{}/{key_id}/rotate", keys_path(namespace)),
+            None,
+            None,
+            format!("namespace keys rotate --namespace {namespace} {key_id}"),
+        ),
+        Command::KeyRevoke {
+            namespace,
+            key_id,
+            version,
+            reason,
+            ..
+        } => (
+            Method::Post,
+            format!("{}/{key_id}/revoke", keys_path(namespace)),
+            None,
+            Some(key_revoke_body(*version, reason)?),
+            format!(
+                "namespace keys revoke --namespace {namespace} {key_id} --key-version {version} --reason {reason}"
+            ),
+        ),
+        Command::BackupExport {
+            namespace,
+            checkpoint,
+            ..
+        } => (
+            Method::Post,
+            format!("{}/{checkpoint}/export", backups_path(namespace)),
+            None,
+            None,
+            format!("namespace backups export --namespace {namespace} {checkpoint}"),
+        ),
         Command::TenantInstallationCreate {
             tenant,
             artifact,
@@ -8857,6 +9146,27 @@ pub(crate) fn backup_create_body(policy: &str) -> Option<Vec<u8>> {
     serde_json::to_vec(&serde_json::json!({ "policy_id": policy }))
         .ok()
         .filter(|b| b.len() <= BACKUP_CREATE_MAX_BYTES)
+}
+
+/// The largest `KeyRevoke` the key revoke takes (S2.19; held equal to its row).
+pub(crate) const KEY_REVOKE_MAX_BYTES: usize = 256;
+
+/// The `namespace keys revoke` body (S2.19): `KeyRevoke`, `{"version": "<n>", "reason": "<word>"}`, the version a
+/// decimal string as the schema has it. `None` when it does not encode or is over [`KEY_REVOKE_MAX_BYTES`] (a u64 and
+/// a reason word always fit).
+pub(crate) fn key_revoke_body(version: u64, reason: &str) -> Option<Vec<u8>> {
+    // a struct, so the members keep this order whatever serde_json's features
+    #[derive(serde::Serialize)]
+    struct KeyRevoke<'a> {
+        version: String,
+        reason: &'a str,
+    }
+    serde_json::to_vec(&KeyRevoke {
+        version: version.to_string(),
+        reason,
+    })
+    .ok()
+    .filter(|b| b.len() <= KEY_REVOKE_MAX_BYTES)
 }
 
 /// The largest `BucketOwnershipTransfer` the owner transfer takes (S2.19, the S4.19 gap; held equal to its row).

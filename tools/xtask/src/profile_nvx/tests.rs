@@ -30,6 +30,7 @@ const MGMT: Role = Role {
         b"[Unit]\nDescription=test management-service unit\n",
     )),
     launcher: None,
+    sysusers: None,
 };
 
 /// One pin the test wrote: its file, unsigned bytes and signing request.
