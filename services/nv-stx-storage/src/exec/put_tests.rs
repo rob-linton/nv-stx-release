@@ -4648,11 +4648,11 @@ mod bed_rerun {
                     };
                     let down = [B, C, D]
                         .into_iter()
-                        .find(|n| first.contains(&n.to_vec()))
+                        .find(|n| first.contains(n.as_slice()))
                         .unwrap();
                     let spare = [B, C, D]
                         .into_iter()
-                        .find(|n| !first.contains(&n.to_vec()))
+                        .find(|n| !first.contains(n.as_slice()))
                         .unwrap();
                     let w = world_with("rp1", &peers, &rt, false);
                     let i = peers.iter().position(|(n, _)| *n == down).unwrap();
@@ -4663,10 +4663,10 @@ mod bed_rerun {
                     let e = &md.mem.rows_of::<RecordDirectoryEntry>()[0];
                     let nodes = nodes_of(e);
                     assert!(
-                        nodes.contains(&spare.to_vec()),
+                        nodes.contains(spare.as_slice()),
                         "on the re-placed node: {e:?}"
                     );
-                    assert!(!nodes.contains(&down.to_vec()), "not on the down node");
+                    assert!(!nodes.contains(down.as_slice()), "not on the down node");
                     assert_eq!(nodes.len(), 3);
                     assert!(slots_replaced_count() > replaced0, "counted as re-placed");
                 }
@@ -4770,10 +4770,12 @@ mod bed_rerun {
                     use crate::acceptor::peer_admitted::PeerAdmittedSet;
                     use crate::config::server_of_label;
                     use crate::exec::bed_servers::BedServers;
-                    assert!(
-                        crate::exec::cross_server::COPIER_ACKS,
-                        "lifted for bed builds"
-                    );
+                    const {
+                        assert!(
+                            crate::exec::cross_server::COPIER_ACKS,
+                            "lifted for bed builds"
+                        )
+                    };
                     let rt = mt();
                     let w = world_with("bed", &[(B, 2), (C, 3)], &rt, true);
                     let admitted = Arc::new(PeerAdmittedSet::new([id(B), id(C)]));

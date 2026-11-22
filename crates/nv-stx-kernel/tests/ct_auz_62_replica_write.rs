@@ -23,7 +23,7 @@ use nv_stx_types::context::{AdmissionRef, OperationCode};
 use nv_stx_types::generation::{
     AdmissionGeneration, InstanceGeneration, PlacementGeneration, PolicyGeneration,
 };
-use nv_stx_types::id::{AllocationId, CommitId, IdKind, RecordId, ScopedCapabilityId, TypedId};
+use nv_stx_types::id::{CommitId, IdKind, RecordId, ScopedCapabilityId, TypedId};
 
 /// The allocation field of byte `n`: 0 is the target-chosen marker (S4.32 S5 part 3), any other a named allocation.
 fn alloc(n: u8) -> ReplicaAllocation {
@@ -448,7 +448,7 @@ fn ct_auz_62_replica_write_deny_kind_confusion() {
         &ReplicaWriteRequestFacts {
             scope: &scope(2),
             commit_id: &tid::<_>(0x30),
-            allocation: &tid::<_>(0xA1),
+            allocation: &alloc(0xA1),
             target: &target(5),
             placement: pg(7),
             record_ids: &ids,
