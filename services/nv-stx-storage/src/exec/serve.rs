@@ -9304,6 +9304,46 @@ impl<S: ExecSource> ExecConn for SessionExec<S> {
         answer
     }
 
+    /// S1.16 (G4 PR-1): EXEC 4, the fence of an uncertain commit (`reconcile_serve` module docs for the order).
+    fn reconcile(&mut self, env: &proto::Envelope, r: &px::Reconcile) -> proto::ResponseEnvelope {
+        let asked = match super::reconcile_serve::asked(env, r) {
+            Ok(a) => a,
+            Err(refused) => return *refused,
+        };
+        // SEAM-14 INV-AUZ-13: the reconcile context acts under the cluster's authority; a host with no admitted
+        // cluster mints none (retryable; the lb then answers its unknown outcome)
+        let Some(cluster) = self.host.cluster else {
+            tracing::warn!("exec: Reconcile refused, this host has no admitted cluster");
+            return code(
+                RpcStatus::AuthorityUnavailable,
+                md::MD_AUTHORITY_UNAVAILABLE,
+            );
+        };
+        let local = self.host.service;
+        // SEAM-02 INV-DM-18: storage's own live view of the scope and the bucket, before any marker read
+        let live = self.host.rt.block_on(self.host.reads.recovery_live(
+            local,
+            &*self.host.admitted,
+            asked.scope,
+            &[asked.bucket],
+        ));
+        let live = match live {
+            Ok(l) => l,
+            Err(f) => return failure(engine_status(&f.error), &f.error),
+        };
+        let ctx = match super::reconcile_serve::context(&live, &local, cluster, &asked) {
+            Ok(c) => c,
+            Err(refused) => return *refused,
+        };
+        let unversioned = !live.versioned.contains(&asked.bucket);
+        self.host.rt.block_on(super::reconcile_serve::settle(
+            self.host.meta.authority(),
+            &ctx,
+            &asked,
+            unversioned,
+        ))
+    }
+
     fn answered(&mut self, env: &proto::Envelope, resp: &proto::ResponseEnvelope) {
         if let Some(s1) = &self.host.s1 {
             super::audit_s1::audit_answer(s1, env, resp, self.lb_node);

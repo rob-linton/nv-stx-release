@@ -310,6 +310,7 @@ fn valid_requests_pass() {
         Body::Reconcile(Reconcile {
             commit_id: COMMIT.to_vec(),
             fence_if_unpublished: true,
+            ..Reconcile::default()
         }),
         method::RECONCILE,
     );
@@ -3128,6 +3129,7 @@ fn reserve_reconcile_and_grants() {
         Body::Reconcile(Reconcile {
             commit_id: COMMIT.to_vec(),
             fence_if_unpublished: true,
+            ..Reconcile::default()
         }),
         method::RECONCILE,
     );
@@ -3600,6 +3602,19 @@ fn completed_and_reconcile() {
     use reconcile_result::Outcome as R;
     let rr = |o| ReconcileResult { outcome: Some(o) };
     assert!(validate_reconcile_result(&rr(R::Committed(committed())), true).is_ok());
+    // S1.16: a reconciled commit whose version is gone carries no etag (allowed only here); a Completed still needs one
+    let gone = CommittedOutcome {
+        etag: Vec::new(),
+        public_version_id: Vec::new(),
+        ..committed()
+    };
+    assert!(validate_reconcile_result(&rr(R::Committed(gone.clone())), true).is_ok());
+    assert!(validate_committed(&gone).is_err());
+    let long = CommittedOutcome {
+        etag: vec![b'e'; MAX_ETAG + 1],
+        ..committed()
+    };
+    assert!(validate_reconcile_result(&rr(R::Committed(long)), true).is_err());
     assert!(validate_reconcile_result(&rr(R::Fenced(Fenced {})), true).is_ok());
     assert!(validate_reconcile_result(&rr(R::Pending(Pending {})), false).is_ok());
     assert_eq!(

@@ -192,6 +192,31 @@ pub(super) fn body_key<'r>(r: &Relay<'r, '_>) -> Result<&'r dyn SigningKeyProvid
     })
 }
 
+/// [`Pipeline::render_put`] through `adapter`.
+pub(super) fn render_put_with(
+    adapter: &impl nv_stx_s3::adapter::S3ProtocolAdapter,
+    committed: &super::exec::Committed,
+    request_id: &nv_stx_types::id::RequestId,
+) -> S3Response {
+    let mut rendered = adapter.render_success(
+        SuccessOutcome::PutObject {
+            etag: &committed.etag,
+            version_id: Some(committed.public_version_id.as_slice()),
+        },
+        request_id,
+    );
+    if committed.etag.is_empty() {
+        rendered
+            .headers
+            .retain(|(name, _)| !name.eq_ignore_ascii_case("etag"));
+    }
+    rendered
+}
+
+/// S1.16 (G4 PR-1): the `Retry-After` of a PutObject the reconcile fenced, in milliseconds (the q81 outage hint's
+/// value): the client retries a new PUT, which cannot duplicate the fenced one.
+const FENCED_RETRY_AFTER_MS: u32 = 1_000;
+
 pub(super) fn code(c: ErrorCode) -> S3Error {
     S3Error::code(c)
 }
@@ -256,6 +281,15 @@ pub(super) fn exec_err(e: ExecFail) -> S3Error {
     );
     // D503: a GET lost before storage answered anything keeps that fact (operator-only origin, never rendered), so
     // `relay_pooled` may run it once more elsewhere
+    // S1.16 (G4 PR-1): a fenced PUT is the retryable ServiceUnavailable 503 with Retry-After (dependency_unavailable
+    // renders Retry-After only with a hint, so it carries one), never SlowDown (throttling)
+    if e.rule == super::exec::RECONCILE_FENCED {
+        return S3Error::new(
+            NvStxError::builder(e.code)
+                .retry_after(FENCED_RETRY_AFTER_MS)
+                .build(),
+        );
+    }
     if e.lost_before_answer() {
         return S3Error::new(
             NvStxError::builder(e.code)
@@ -1880,22 +1914,17 @@ impl<C: MonotonicClock> Pipeline<C> {
                 Sink::Put(&mut put),
             )
             .await?;
-            let committed = put
-                .finish(
-                    peer,
-                    md5,
-                    ReceivedDigest::sha256(sha256),
-                    VALIDATED_FRAMING_LENGTH,
-                )
-                .await
-                .map_err(exec_err)?;
-            let mut rendered = self.adapter.render_success(
-                SuccessOutcome::PutObject {
-                    etag: &committed.etag,
-                    version_id: Some(committed.public_version_id.as_slice()),
-                },
-                &r.header.request_id,
-            );
+            // S1.16: boxed, so the relay future holds no reconcile inline (clippy large_futures)
+            let committed = Box::pin(put.finish(
+                peer,
+                md5,
+                ReceivedDigest::sha256(sha256),
+                VALIDATED_FRAMING_LENGTH,
+                self.exec.as_ref(),
+            ))
+            .await
+            .map_err(exec_err)?;
+            let mut rendered = self.render_put(&committed, &r.header.request_id);
             rendered
                 .headers
                 .push(("x-amz-rdma-reply", super::direct::reply(declared)));
@@ -1909,16 +1938,25 @@ impl<C: MonotonicClock> Pipeline<C> {
         timer.end("lb.body", pumped.is_ok());
         let (md5, sha256, validated) = pumped?;
         let timer = crate::spans::Timer::start();
-        let committed = put.finish(peer, md5, sha256, validated).await;
+        // S1.16: boxed, so the relay future holds no reconcile inline (clippy large_futures)
+        let committed =
+            Box::pin(put.finish(peer, md5, sha256, validated, self.exec.as_ref())).await;
         timer.end("exec.finish", committed.is_ok());
         let committed = committed.map_err(exec_err)?;
-        Ok(Relayed::Response(self.adapter.render_success(
-            SuccessOutcome::PutObject {
-                etag: &committed.etag,
-                version_id: Some(committed.public_version_id.as_slice()),
-            },
-            &r.header.request_id,
-        )))
+        Ok(Relayed::Response(
+            self.render_put(&committed, &r.header.request_id),
+        ))
+    }
+
+    /// A PutObject's 200 from `committed`. S1.16 (G4 PR-1, a SEAM-07 point chosen in note r3 §3.2): a reconciled commit
+    /// whose version is gone carries no ETag, and it renders with NO `ETag` header and no `x-amz-version-id`, never an
+    /// empty `ETag: ""` (some SDKs compare the ETag with Content-MD5). The commit happened, so it is still a success.
+    pub(super) fn render_put(
+        &self,
+        committed: &super::exec::Committed,
+        request_id: &nv_stx_types::id::RequestId,
+    ) -> S3Response {
+        render_put_with(&self.adapter, committed, request_id)
     }
 
     /// RDMA R3 (development-only; the SEAM-07 §3.20 dev row): a cuObject PutObject's body, read out of the client's

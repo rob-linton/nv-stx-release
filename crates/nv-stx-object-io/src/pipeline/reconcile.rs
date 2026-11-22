@@ -50,7 +50,7 @@ pub struct CommitTarget<'a> {
 }
 
 /// The settled outcome of one `CommitId`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Resolution {
     /// The commit happened. `version` is the version at the target's generation when it still exists:
     /// (`commit_id`, `version_seq`). A DELETE's version is gone by design.
@@ -60,6 +60,9 @@ pub enum Resolution {
         /// S4.6 slice 2: that version has a version ID of its own (`PublicVersionKind::Versioned`), so the answer
         /// names it, never `null`; `false` when it is `null` or gone.
         versioned: bool,
+        /// S1.16 (G4 PR-1): that version's ETag (`ObjectVersion.etag`), read in the same snapshot; empty when the
+        /// version is gone (superseded or deleted), since no other commit record holds one. Never invented.
+        etag: Vec<u8>,
     },
     /// An `Abandoned` marker was already there: the commit never happened and never will.
     Abandoned,
@@ -104,7 +107,8 @@ pub enum MarkerState {
     Abandoned,
 }
 
-/// BENCH ARM (A) ONLY: reads `commit_id`'s marker in one transaction that writes nothing (rolled back).
+/// Reads `commit_id`'s marker in one transaction that writes nothing (rolled back). S1.16: a product path too; the
+/// read-only `Reconcile` (fence_if_unpublished = false) takes [`marker_resolution`], which also reads the version.
 ///
 /// # Errors
 /// The store's; `IO_INTEGRITY_FAILURE` for a marker that names another bucket, key or generation (SEAM-05 INV-IO-44).
@@ -160,6 +164,97 @@ pub async fn marker_state_in<Md: MetadataAuthority>(
             }
         }
     })
+}
+
+/// S1.16 (G4 PR-1): what `commit_id`'s marker says, read only, in one transaction that writes nothing (rolled back):
+/// `None` when there is no marker (the commit can still happen: SEAM-08 `Pending`), else [`Resolution::Abandoned`] or
+/// [`Resolution::Committed`] with the version read in the same snapshot, exactly as [`reconcile_commit`] answers it.
+///
+/// # Errors
+/// The store's; `IO_INTEGRITY_FAILURE` for a marker that names another bucket, key or generation (SEAM-05 INV-IO-44).
+pub async fn marker_resolution<Md: MetadataAuthority>(
+    md: &Md,
+    ctx: &RequestContext,
+    commit_id: CommitId,
+    target: &CommitTarget<'_>,
+) -> Result<Option<Resolution>, NvStxError> {
+    // SEAM-03 INV-MD-02: the scope comes from the kernel-minted context only
+    let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo)?;
+    let mut txn = md
+        .begin(&scope, TxnOptions::publication(ctx.deadline()))
+        .await?;
+    let read = read_marker(&mut txn, commit_id, target).await;
+    let _ = txn.rollback().await;
+    read
+}
+
+/// The marker under `commit_id` in `txn`, and for a `Committed` one the version at the target's generation in the same
+/// snapshot (nothing is written; the caller ends `txn`). `None`: no marker.
+async fn read_marker<T: GuardedTxn>(
+    txn: &mut T,
+    commit_id: CommitId,
+    target: &CommitTarget<'_>,
+) -> Result<Option<Resolution>, NvStxError> {
+    // D37 K1: an object publication's marker is in its object's group, which the reconcile target names
+    let Some(m) = txn
+        .get::<PublicationMarker>(&PublicationMarkerKey::Object {
+            bucket: target.bucket,
+            key: target.key.clone(),
+            commit: commit_id,
+        })
+        .await?
+    else {
+        return Ok(None);
+    };
+    let named = m.record.bucket_id.as_slice() == target.bucket.as_bytes()
+        && m.record.key.as_slice() == target.key.as_bytes()
+        && m.record.generation.as_slice() == target.generation.as_bytes();
+    if !named {
+        // SEAM-05 INV-IO-44: one CommitId names one candidate; another candidate's marker is corruption
+        return Err(NvStxError::builder(io::IO_INTEGRITY_FAILURE)
+            .origin(ORIGIN)
+            .build());
+    }
+    if m.record.outcome == MarkerOutcome::Abandoned as i32 {
+        return Ok(Some(Resolution::Abandoned));
+    }
+    // SEAM-05 INV-IO-22: success only from a Committed marker (the body check admits only the two outcomes)
+    let version = txn
+        .get::<ObjectVersion>(&ObjectVersionKey {
+            bucket: target.bucket,
+            key: target.key.clone(),
+            generation: target.generation,
+        })
+        .await?;
+    let versioned = version.as_ref().is_some_and(|v| {
+        v.record.public_version
+            == nv_stx_metadata::records::publication::PublicVersionKind::Versioned as i32
+    });
+    // (nv-stx5's review point 1) a version gone since its commit leaves no etag in any commit record: empty, never invented
+    let etag = version
+        .as_ref()
+        .map(|v| v.record.etag.clone())
+        .unwrap_or_default();
+    let version = match version {
+        None => None,
+        Some(v) => {
+            let id: [u8; 16] = v
+                .record
+                .commit_id
+                .as_slice()
+                .try_into()
+                .map_err(|_| integrity())?;
+            Some((
+                CommitId::from_bytes(id).map_err(|_| integrity())?,
+                v.record.version_seq,
+            ))
+        }
+    };
+    Ok(Some(Resolution::Committed {
+        version,
+        versioned,
+        etag,
+    }))
 }
 
 pub(crate) async fn reconcile_paced<Md: MetadataAuthority, P: Pacer>(
@@ -228,74 +323,21 @@ async fn attempt<Md: MetadataAuthority>(
     let mut txn = md
         .begin(scope, TxnOptions::publication(ctx.deadline()))
         .await?;
-    let marker = match txn
-        // D37 K1: an object publication's marker is in its object's group, which the reconcile target names
-        .get::<PublicationMarker>(&PublicationMarkerKey::Object {
-            bucket: target.bucket,
-            key: target.key.clone(),
-            commit: commit_id,
-        })
-        .await
-    {
-        Ok(m) => m,
+    // S1.16: the marker (and a Committed one's version) as the read-only `marker_resolution` reads it
+    match read_marker(&mut txn, commit_id, target).await {
         Err(e) => {
             let _ = txn.rollback().await;
-            return Err(e);
+            Err(e)
         }
-    };
-    match marker {
-        Some(m) => {
-            let named = m.record.bucket_id.as_slice() == target.bucket.as_bytes()
-                && m.record.key.as_slice() == target.key.as_bytes()
-                && m.record.generation.as_slice() == target.generation.as_bytes();
-            if !named {
-                let _ = txn.rollback().await;
-                // SEAM-05 INV-IO-44: one CommitId names one candidate; another candidate's marker is corruption
-                return Err(NvStxError::builder(io::IO_INTEGRITY_FAILURE)
-                    .origin(ORIGIN)
-                    .build());
-            }
-            if m.record.outcome == MarkerOutcome::Abandoned as i32 {
-                let _ = txn.rollback().await;
-                // our own CAS that landed but lost its ack is still our withdrawal (the retryable 503, not a 500)
-                return Ok(Step::Done(if *cas_sent {
-                    Resolution::Withdrawn
-                } else {
-                    Resolution::Abandoned
-                }));
-            }
-            // SEAM-05 INV-IO-22: success only from a Committed marker (the body check admits only the two outcomes)
-            let version = txn
-                .get::<ObjectVersion>(&ObjectVersionKey {
-                    bucket: target.bucket,
-                    key: target.key.clone(),
-                    generation: target.generation,
-                })
-                .await;
+        Ok(Some(r)) => {
             let _ = txn.rollback().await;
-            let version = version?;
-            let versioned = version.as_ref().is_some_and(|v| {
-                v.record.public_version
-                    == nv_stx_metadata::records::publication::PublicVersionKind::Versioned as i32
-            });
-            let version = match version {
-                None => None,
-                Some(v) => {
-                    let id: [u8; 16] = v
-                        .record
-                        .commit_id
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| integrity())?;
-                    Some((
-                        CommitId::from_bytes(id).map_err(|_| integrity())?,
-                        v.record.version_seq,
-                    ))
-                }
-            };
-            Ok(Step::Done(Resolution::Committed { version, versioned }))
+            Ok(Step::Done(match r {
+                // our own CAS that landed but lost its ack is still our withdrawal (the retryable 503, not a 500)
+                Resolution::Abandoned if *cas_sent => Resolution::Withdrawn,
+                r => r,
+            }))
         }
-        None => {
+        Ok(None) => {
             // SEAM-05 INV-IO-44: abandonment writes the exclusion key by CAS on absence (CP-019 queues every
             // marker expected absent), so a commit that lands first makes this a conflict, never a second outcome
             // D37 K1: at the same grouped key the publication's own marker would take

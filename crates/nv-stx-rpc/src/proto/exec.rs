@@ -1147,6 +1147,15 @@ pub struct Reconcile {
     /// Fence the commit when it is not published.
     #[prost(bool, tag = "2")]
     pub fence_if_unpublished: bool,
+    /// S1.16: 16-byte `BucketId` of the candidate the marker names.
+    #[prost(bytes = "vec", tag = "3")]
+    pub bucket: Vec<u8>,
+    /// S1.16: the candidate's `ObjectKey`.
+    #[prost(bytes = "vec", tag = "4")]
+    pub key: Vec<u8>,
+    /// S1.16: 16-byte `InternalGenerationId` of the candidate.
+    #[prost(bytes = "vec", tag = "5")]
+    pub generation: Vec<u8>,
 }
 
 /// The `Reconcile` result.

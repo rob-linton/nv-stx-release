@@ -2173,6 +2173,10 @@ fn local_hello_for(meta_host: bool, meter: bool, relay: bool) -> Option<LocalHel
     if relay {
         supported = supported.with(Feature::TRANSPORT_LOCAL_RELAY);
     }
+    // SEAM-08 INV-RPC-05: (S1.16) bit 11 only from a build whose exec host serves method 4 (exec::reconcile_serve)
+    if cfg!(feature = "data-path") {
+        supported = supported.with(Feature::RECONCILE_FENCE);
+    }
     // D36 (c): bit 20 only with a nonzero cap, which the HELLO's max_early_windows names
     if early_windows_cap() > 0 {
         supported = supported.with(Feature::EXEC_EARLY_WINDOWS);
@@ -2289,6 +2293,14 @@ pub(crate) trait ExecConn: Send {
         kind: nv_stx_rpc::exec::TargetKind,
         io: &mut dyn crate::exec::route_put::StreamIo,
     ) -> proto::ResponseEnvelope;
+    /// S1.16: EXEC 4 `Reconcile`, the terminal answer. A connection that serves none answers `METHOD_UNSUPPORTED`.
+    fn reconcile(
+        &mut self,
+        _env: &proto::Envelope,
+        _r: &nv_stx_rpc::proto::exec::Reconcile,
+    ) -> proto::ResponseEnvelope {
+        method_unsupported()
+    }
     /// After the terminal answer `resp` to `env` was sent (SEAM-18 §3.7: a refusal's S1 record is handed over after
     /// the answer, never before and never waited on). Nothing by default.
     fn answered(&mut self, _env: &proto::Envelope, _resp: &proto::ResponseEnvelope) {}
@@ -4508,18 +4520,15 @@ fn answer_exec<S: Wire>(
             };
             exec.dispatch(env, d, kind, &mut io)
         }
-        // SEAM-08 INV-RPC-05: ReleaseCredits and Reconcile are not served in the pilot
-        Ok(_) => proto::ResponseEnvelope {
-            status: RpcStatus::MethodUnsupported.to_wire(),
-            error: Some(
-                NvStxError::builder(err::ERR_UNSUPPORTED)
-                    .build()
-                    .to_status()
-                    .into(),
-            ),
-            required: None,
-            body: None,
-        },
+        // SEAM-13 INV-ID-11: a Reconcile can write an Abandoned marker, so it is refused on an expired decision too
+        Ok(ExecRequest::Reconcile(_)) if expired.is_some() => exec_expired_answer(expired),
+        // SEAM-08 INV-RPC-07: (S1.16) the fence of an uncertain commit, never a replay (exec::reconcile_serve)
+        Ok(ExecRequest::Reconcile(r)) => {
+            ran = true;
+            exec.reconcile(env, r)
+        }
+        // SEAM-08 INV-RPC-05: ReleaseCredits is not served in the pilot
+        Ok(_) => method_unsupported(),
     };
     send_then_answered(
         |r| send_terminal(conn, ran.then_some(keys), stream_id, r),
@@ -4527,6 +4536,22 @@ fn answer_exec<S: Wire>(
         env,
         &resp,
     )
+}
+
+/// The `METHOD_UNSUPPORTED` answer (`ERR_UNSUPPORTED`) of an EXEC method this connection does not serve.
+#[cfg(feature = "data-path")]
+fn method_unsupported() -> proto::ResponseEnvelope {
+    proto::ResponseEnvelope {
+        status: RpcStatus::MethodUnsupported.to_wire(),
+        error: Some(
+            NvStxError::builder(err::ERR_UNSUPPORTED)
+                .build()
+                .to_status()
+                .into(),
+        ),
+        required: None,
+        body: None,
+    }
 }
 
 /// WP-D3-17 L2: the terminal answer of an exec request refused by [`ExecAdmission::check`]: `FAILED` with SEAM-13's
@@ -5385,6 +5410,11 @@ mod tests {
         assert!(s.contains(Feature::EXEC_PUT_PIN));
         // S3 If-None-Match: bit 26 (PutTarget field 11, CompleteTarget field 9) is supported, never required
         assert!(s.contains(Feature::EXEC_PUT_IF_NONE_MATCH));
+        // S1.16 (G4 PR-1): bit 11 (EXEC 4 Reconcile, served by exec::reconcile_serve) in a data-path build, never required
+        assert_eq!(
+            s.contains(Feature::RECONCILE_FENCE),
+            cfg!(feature = "data-path")
+        );
         assert!(!s.contains(Feature::META_POLICY_STATE));
         assert!(!s.contains(Feature::META_LIST_VERSIONS));
         assert!(!s.contains(Feature::META_RESOLVE_PIN));
