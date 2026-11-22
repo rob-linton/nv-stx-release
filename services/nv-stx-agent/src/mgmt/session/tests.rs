@@ -4631,6 +4631,12 @@ fn readiness_is_the_empty_host_with_the_development_mode() {
             admin
         );
         assert!(r.as_of.as_str().starts_with("2025-"), "{:?}", r.as_of);
+        // CT-MGT-41 (unit part): the single-card development profile with its limitation codes, and no HA
+        assert_eq!(
+            r.profile,
+            Some(nv_stx_mgmt_api::discovery::ProfileSummary::single_node_development())
+        );
+        assert_eq!(r.ha.as_deref(), Some("none"));
     }
 }
 
