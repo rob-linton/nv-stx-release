@@ -43,7 +43,7 @@ use crate::exec::audit_sealer::run_tests::ctx_for;
 use crate::exec::peer_stage::fetch::{FetchStep, NODE_FETCH_READ_BYTES};
 
 /// The records of every ALLOW: two 4 MiB records and one of 1,000 bytes (11 windows).
-const BIG: usize = 4 << 20;
+pub(super) const BIG: usize = 4 << 20;
 /// The object generation (`InternalGenerationId` `tid(GEN)`) the bed's records are written under.
 const GEN: u8 = 0x6E;
 
@@ -53,7 +53,7 @@ fn generation(n: u8) -> InternalGenerationId {
 
 /// Writes `(n, payload)` records into [`ALLOC`] on the bed's pool through the drive set (a local PUT's write path, its
 /// `fdatasync` and receipts) under object generation [`GEN`], and returns each record's kind-1 locator encoding.
-async fn store(b: &Bed, recs: &[(u8, &[u8])]) -> Vec<Vec<u8>> {
+pub(super) async fn store(b: &Bed, recs: &[(u8, &[u8])]) -> Vec<Vec<u8>> {
     store_under(b, recs, GEN).await
 }
 
@@ -113,7 +113,7 @@ async fn store_under(b: &Bed, recs: &[(u8, &[u8])], g: u8) -> Vec<Vec<u8>> {
 }
 
 /// What the coordinator's kernel binds in a `PeerFetch` token.
-struct FetchGrant {
+pub(super) struct FetchGrant {
     /// `None`: the context's own namespace; `Some(n)`: namespace `tid(n)` of the same tenant.
     namespace: Option<u8>,
     node: [u8; 16],
@@ -125,7 +125,7 @@ struct FetchGrant {
 }
 
 impl FetchGrant {
-    fn ok(purpose: FetchPurpose, records: &[u8]) -> Self {
+    pub(super) fn ok(purpose: FetchPurpose, records: &[u8]) -> Self {
         Self {
             namespace: None,
             node: NODE,
@@ -139,6 +139,11 @@ impl FetchGrant {
 
 /// A token from the coordinator kernel's issuer (`issue_peer_fetch`) for `g`.
 fn fetch_token(g: &FetchGrant) -> Vec<u8> {
+    fetch_token_under(g, &key())
+}
+
+/// [`fetch_token`] under the C4 session key `key`.
+pub(super) fn fetch_token_under(g: &FetchGrant, key: &SessionCapKey) -> Vec<u8> {
     let c = match g.namespace {
         None => ctx(),
         Some(n) => ctx_for(
@@ -186,14 +191,14 @@ fn fetch_token(g: &FetchGrant) -> Vec<u8> {
             ttl_ms: None,
         },
         tid(0x97),
-        &key(),
+        key,
     )
     .unwrap()
     .token()
     .to_vec()
 }
 
-fn fetch_body(
+pub(super) fn fetch_body(
     capability: Vec<u8>,
     purpose_code: u32,
     read_generation: u64,
@@ -221,7 +226,7 @@ fn fetch_env_in(body: pp::FetchSource, namespace: [u8; 16]) -> proto::Envelope {
     e
 }
 
-fn fetch_env(body: pp::FetchSource) -> proto::Envelope {
+pub(super) fn fetch_env(body: pp::FetchSource) -> proto::Envelope {
     fetch_env_in(body, own_namespace())
 }
 
@@ -238,7 +243,7 @@ async fn stored_bed(tag: &str, pool: [u8; 16]) -> (Bed, Vec<Vec<u8>>, Vec<Vec<u8
     (b, payloads, locators)
 }
 
-fn refs(locators: &[Vec<u8>]) -> Vec<(u8, &[u8])> {
+pub(super) fn refs(locators: &[Vec<u8>]) -> Vec<(u8, &[u8])> {
     locators
         .iter()
         .enumerate()
@@ -404,10 +409,13 @@ async fn fetch_on_wire(
 /// grant rounds; the holder's fetch budget is free again after the StreamEnd. The windowed time is logged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn s432_s2f_allow_a_fetch_returns_the_stored_bytes_through_the_session_machine() {
-    let _ = tracing_subscriber::fmt()
-        .with_test_writer()
-        .with_max_level(tracing::Level::INFO)
-        .try_init();
+    // this thread's subscriber only: a global one would break the crate's log-capture harness (`exec::tests::captured`)
+    let _log = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_test_writer()
+            .with_max_level(tracing::Level::INFO)
+            .finish(),
+    );
     let (b, payloads, locators) = stored_bed("f-allow", [0xF1; 16]).await;
     for p in [
         FetchPurpose::Read,
