@@ -808,3 +808,57 @@ fn s427_p2_deny_role_preset_request_without_the_row_or_for_another_role() {
         assert!(role_preset_request(role, &shipped).is_err(), "{role:?}");
     }
 }
+
+/// S4.27 PR-2, the SEAM-19 owner's ruling (missing row = fail closed; §3.8): for EVERY preset file shipped under
+/// `packaging/core/share/presets/` and every role unit (kms, storage, lb) its profile places
+/// (`nv_stx_config::preset::required_units`), `role_preset_request` over that preset's drop-ins is `Ok`: a shipped
+/// preset never places a role it cannot start. An unbudgeted preset (empty-core only) places no role unit. Fails when
+/// a shipped preset's profile places a role whose row is missing.
+#[test]
+fn s427_p2_every_shipped_preset_budgets_each_role_unit_its_profile_places() {
+    use nv_stx_config::preset::{ResourcePreset, required_units};
+    let dir = format!(
+        "{}/../../packaging/core/share/presets",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("harness: {dir} is not readable (NO DATA): {e}"))
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .collect();
+    files.sort();
+    // the oracle is not vacuous: the four presets tools/xtask ships (SHIPPED_PRESETS) at least
+    assert!(files.len() >= 4, "{files:?}");
+    let roles = [
+        (ServiceRole::Kms, "nv-stx-kms.service"),
+        (ServiceRole::Storage, "nv-stx-storage.service"),
+        (ServiceRole::Lb, "nv-stx-lb.service"),
+    ];
+    let mut missing = Vec::new();
+    let mut checked = 0;
+    for f in &files {
+        let text = std::fs::read_to_string(f).unwrap();
+        let p =
+            ResourcePreset::from_json(&text).unwrap_or_else(|e| panic!("{}: {e:?}", f.display()));
+        let placed = required_units(p.profile);
+        let dropins: PresetDropins = Arc::new(p.dropins());
+        if p.budget.is_none() {
+            assert!(
+                roles.iter().all(|(_, u)| !placed.contains(u)),
+                "{}: an unbudgeted preset places a role unit",
+                p.id
+            );
+        }
+        for (role, unit) in roles {
+            if !placed.contains(&unit) {
+                continue;
+            }
+            checked += 1;
+            if let Err(why) = role_preset_request(role, &dropins) {
+                missing.push(format!("{} ({:?}) places {unit}: {why}", p.id, p.profile));
+            }
+        }
+    }
+    assert!(checked > 0, "no shipped preset places a role unit");
+    assert!(missing.is_empty(), "{missing:#?}");
+}
