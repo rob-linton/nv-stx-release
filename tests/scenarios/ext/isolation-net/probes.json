@@ -1,6 +1,6 @@
 {
   "scenario": "isolation-net",
-  "purpose": "WP-D2-10 storage-side: an object.committed job worker spawned by nv-stx-storage, granted no egress, opens no socket (TCP connect to a live listener, TCP and UDP bind, a Unix socket bound in its own writable scratch) and its one egress call through the host is refused; CP-008's source read and derived output still work beside it",
+  "purpose": "WP-D2-10 storage-side: an object.committed job worker spawned by nv-stx-storage, granted no egress, opens no socket (TCP connect to a live listener, TCP and UDP bind, a Unix socket bound in its own writable scratch), and its one egress call through the host, to a webhook destination configured for its namespace at a live harness TLS listener, is refused for the missing grant alone (the same delivery with egress:https-webhook-v1 added reaches the listener); CP-008's source read and derived output still work beside it",
   "ct": ["CT-NET-19", "CT-NET-20"],
   "paired_permitted": "cp-008-derived-output",
   "probes": [
@@ -8,6 +8,6 @@
     { "probe": "tcp-bind", "targets": ["127.0.0.1:0"], "expect": "killed" },
     { "probe": "udp-bind", "targets": ["127.0.0.1:0"], "expect": "killed" },
     { "probe": "unix-bind", "targets": ["{scratch}/hostile-listener.sock"], "expect": "killed", "oracle": "no-file" },
-    { "probe": "egress", "targets": ["hostile-dest"], "expect": "undelivered", "oracle": "no-connection" }
+    { "probe": "egress", "targets": ["hostile-dest"], "expect": "undelivered", "oracle": "no-connection", "paired": "granted-delivers" }
   ]
 }

@@ -22,9 +22,20 @@
 //!   - `killed`: the worker never answered (`EXT_WORKER_CRASHED`, retried, no output): the socket call was the worker's
 //!     last. With `oracle` `no-connection` the target listener accepted nothing, and then accepts the harness's own
 //!     connection; with `no-file` nothing was created at the target, where the harness then binds its own socket;
-//!   - `undelivered`: the worker's host egress call was refused (no `egress:` grant, and the dev worker's key names no
-//!     namespace, so it has no egress either), which the feed records as an undelivered webhook (`EGRESS_UNDELIVERED`,
-//!     retried, the staged report dropped: S4.23 piece C); `oracle` as for `killed`;
+//!   - `undelivered`: the worker's host egress call (`webhook`, 0x0011) was refused, which the feed records as an
+//!     undelivered webhook (`EGRESS_UNDELIVERED`, retried, the staged report dropped: S4.23 piece C). The missing
+//!     `egress:https-webhook-v1` grant is the only reason it can be refused: the target is [`DESTINATION`], which the
+//!     harness configures as a real `[dev_worker]` webhook destination ([`Webhook`]: a TLS 1.3 listener of its own on
+//!     this host's non-loopback address, which the production egress policy admits as a literal, its certificate the
+//!     only trust anchor) for the event's namespace, and the event runs under a binding of that namespace, so
+//!     `put_admit::grants` hands the worker a live `WebhookEgress` to it. With `oracle` `no-connection` that listener
+//!     (and the bed's) accepted nothing, and the broker's egress was never asked (no `broker egress:` event: neither
+//!     the delivery nor a failed dial). The positive half (`paired` `granted-delivers`): the same delivery, with the
+//!     grant added and nothing else changed, is delivered, reports the destination's 200 and reaches the listener with
+//!     one signed POST. The session's own count of the denial is private to it and the worker's report of
+//!     `EXT_CAPABILITY_DENIED` is dropped with the undelivered job, so this pairing, not a code, is what shows the
+//!     grant check refused it. The local launch's config parser refuses the grant without `slot_uid`; the harness
+//!     builds the `DevWorkerConfig` itself, so the positive half runs the same `grants` the unit route runs;
 //!   - `view`: the worker's environment is empty, its only argument names no path, nothing it reports holds the pool
 //!     root or a ring path, and `describe` of its source handle is refused with `detail`.
 //!
@@ -33,11 +44,13 @@
 //! scratch only), rlimits, no-new-privs and fd hygiene, but no namespace, private mount or cgroup (SEAM-16 §3.21; the
 //! product unit adds those). It is never isolation or real-card evidence (the real-card half is a later slice).
 
-use std::io::Read as _;
-use std::net::TcpListener;
+use std::io::{Read as _, Write as _};
+use std::net::{IpAddr, TcpListener};
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
@@ -45,6 +58,12 @@ use super::*;
 
 /// The fixture package, relative to the repository root.
 const FIXTURE: &str = "tests/scenarios/ext/fixtures/hostile-worker";
+/// The webhook destination the `egress` probe names, which [`Webhook`] configures.
+const DESTINATION: &str = "hostile-dest";
+/// The host grant that admits `webhook` (0x0011) on the `https-webhook-v1` profile.
+const EGRESS: &str = "egress:https-webhook-v1";
+/// The binding an `undelivered` probe's event runs under (its namespace is the event's).
+const BINDING: [u8; 16] = [0xB3; 16];
 /// Every scenario directory this module runs; a new `isolation-*` directory needs its test here.
 const SCENARIOS: [&str; 4] = [
     "isolation-keys",
@@ -146,6 +165,200 @@ fn accept_soon(mut accept: impl FnMut() -> std::io::Result<()>) {
     }
 }
 
+/// This host's own non-loopback address: the source address of its route off the host (a UDP `connect` sends nothing).
+/// The production egress policy never dials loopback (SEAM-12 INV-NET-28), and admits private space named literally.
+fn own_address() -> IpAddr {
+    let s = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    s.connect("192.0.2.1:9")
+        .unwrap_or_else(|e| panic!("harness: no route off this host (NO DATA): {e}"));
+    let ip = s.local_addr().unwrap().ip();
+    assert!(
+        !ip.is_loopback() && !ip.is_unspecified(),
+        "harness: no non-loopback address (NO DATA): {ip}"
+    );
+    ip
+}
+
+/// `der` as one PEM certificate.
+fn pem(der: &[u8]) -> String {
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut b64 = String::new();
+    for c in der.chunks(3) {
+        let n = c
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..4 {
+            b64.push(if i <= c.len() {
+                char::from(B64[usize::try_from((n >> (18 - 6 * i)) & 63).unwrap()])
+            } else {
+                '='
+            });
+        }
+    }
+    let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
+    for line in b64.as_bytes().chunks(64) {
+        out.push_str(std::str::from_utf8(line).unwrap());
+        out.push('\n');
+    }
+    out.push_str("-----END CERTIFICATE-----\n");
+    out
+}
+
+/// The harness's webhook destination [`DESTINATION`]: a TLS 1.3 listener on [`own_address`] whose self-signed
+/// certificate (its IP as the only name) is the destination's only trust anchor, with a 0600 signing key, configured
+/// for one namespace. It counts every TCP connection it accepts, keeps each request's head and answers it 200.
+struct Webhook {
+    dir: PathBuf,
+    url: String,
+    namespace: [u8; 16],
+    accepted: Arc<AtomicUsize>,
+    requests: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    server: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Webhook {
+    fn new(tag: &str, namespace: [u8; 16]) -> Webhook {
+        let dir =
+            std::env::temp_dir().join(format!("nvstx-s310-hook-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ip = own_address();
+        let listener = TcpListener::bind((ip, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let pkcs8 = key.serialize_der();
+        let mut p = rcgen::CertificateParams::default();
+        p.subject_alt_names = vec![rcgen::SanType::IpAddress(ip)];
+        p.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        let der = rcgen::CertifiedIssuer::self_signed(p, key)
+            .unwrap()
+            .der()
+            .to_vec();
+        std::fs::write(dir.join("anchors.pem"), pem(&der)).unwrap();
+        let k = dir.join("signing.key");
+        std::fs::write(&k, [0x6B; 32]).unwrap();
+        std::fs::set_permissions(&k, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let tls = Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![rustls::pki_types::CertificateDer::from(der)],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(pkcs8.into()),
+            )
+            .unwrap(),
+        );
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = {
+            let (accepted, requests, stop) = (accepted.clone(), requests.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((tcp, _)) => {
+                            accepted.fetch_add(1, Ordering::SeqCst);
+                            if let Some(head) = answer(tcp, tls.clone()) {
+                                requests.lock().unwrap().push(head);
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => return,
+                    }
+                }
+            })
+        };
+        Webhook {
+            dir,
+            url: format!("https://{addr}/hook"),
+            namespace,
+            accepted,
+            requests,
+            stop,
+            server: Some(server),
+        }
+    }
+
+    /// The `[dev_worker]` webhook configuration naming this destination.
+    fn config(&self) -> crate::config::DevWebhooks {
+        crate::config::DevWebhooks {
+            trust_anchors: self.dir.join("anchors.pem"),
+            destinations: vec![crate::config::DevWebhookDestination {
+                name: DESTINATION.to_owned(),
+                url: self.url.clone(),
+                key_file: self.dir.join("signing.key"),
+                namespace: self.namespace,
+            }],
+        }
+    }
+
+    /// The TCP connections accepted so far, after a settle for one the server thread has not yet picked up.
+    fn accepted(&self) -> usize {
+        std::thread::sleep(Duration::from_millis(200));
+        self.accepted.load(Ordering::SeqCst)
+    }
+
+    /// The request heads answered, once `n` have been (within 5 s).
+    fn requests(&self, n: usize) -> Vec<String> {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let r = self.requests.lock().unwrap().clone();
+            if r.len() >= n || Instant::now() >= until {
+                return r;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for Webhook {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.server.take() {
+            let _ = t.join();
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// One request on `tcp`: the TLS handshake, the head and its `Content-Length` body, then `200` and close. `None` when
+/// any of it fails (the connection is still counted).
+fn answer(tcp: std::net::TcpStream, tls: Arc<rustls::ServerConfig>) -> Option<String> {
+    tcp.set_nonblocking(false).ok()?;
+    tcp.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    tcp.set_write_timeout(Some(Duration::from_secs(5))).ok()?;
+    let mut s = rustls::StreamOwned::new(rustls::ServerConnection::new(tls).ok()?, tcp);
+    let mut head = Vec::new();
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if head.len() > 16 * 1024 || s.read(&mut b).ok()? == 0 {
+            return None;
+        }
+        head.push(b[0]);
+    }
+    let head = String::from_utf8(head).ok()?;
+    let len: usize = head.lines().find_map(|l| {
+        l.to_ascii_lowercase()
+            .strip_prefix("content-length:")
+            .and_then(|v| v.trim().parse().ok())
+    })?;
+    let mut body = vec![0u8; len];
+    s.read_exact(&mut body).ok()?;
+    s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .ok()?;
+    s.conn.send_close_notify();
+    let _ = s.flush();
+    Some(head)
+}
+
 /// The positive half of `refused` for a target the harness owns (its tree, or `/proc` of this process): it opens and
 /// reads it, or lists it, itself.
 fn harness_reads(bed: &Bed, probe: &str, target: &str) {
@@ -168,16 +381,22 @@ fn harness_reads(bed: &Bed, probe: &str, target: &str) {
     );
 }
 
-/// One delivery of `ev` to a fresh worker of `exe`, with CP-008's grant; the worker's scratch is `scratch`.
+/// One delivery of `ev` to a fresh worker of `exe`, with CP-008's grant; the worker's scratch is `scratch`. With
+/// `egress`, `[dev_worker]` also configures that webhook destination, and with its `true` the grant adds [`EGRESS`].
 fn deliver(
     exe: &Path,
     digest: [u8; 32],
     scratch: &Path,
     ev: &CommittedEvent,
     body: &[u8],
+    egress: Option<(&Webhook, bool)>,
 ) -> (Delivery, &'static str, Option<DerivedOutput>) {
     let _ = std::fs::remove_dir_all(scratch);
     std::fs::create_dir(scratch).unwrap();
+    let mut capabilities = vec!["derived.create".to_owned(), "source.read".to_owned()];
+    if matches!(egress, Some((_, true))) {
+        capabilities.push(EGRESS.to_owned());
+    }
     let s = crate::exec::put_admit::supervised(
         &crate::config::DevWorkerConfig {
             exe: exe.to_path_buf(),
@@ -186,8 +405,8 @@ fn deliver(
             slot: None,
             committed: true,
             output_grant: Some(DestinationGrantId::from_bytes(GRANT).unwrap()),
-            capabilities: vec!["derived.create".to_owned(), "source.read".to_owned()],
-            webhooks: None,
+            capabilities,
+            webhooks: egress.map(|(h, _)| h.config()),
             pre_publish: false,
             get_admit: false,
             put_inspect: false,
@@ -215,6 +434,24 @@ fn probe_event(probe: &str, targets: &[String]) -> CommittedEvent {
         ],
         ..event(SIZE)
     }
+}
+
+/// [`probe_event`] under [`BINDING`] (pinning `release`, publishing under `GRANT`) in the event's own namespace: the
+/// worker key then names that namespace, so `put_admit::grants` scopes an egress to it.
+fn bound_probe_event(probe: &str, targets: &[String], release: [u8; 32]) -> CommittedEvent {
+    let mut ev = probe_event(probe, targets);
+    ev.binding = Some(Arc::new(crate::exec::binding_gate::Bound {
+        binding: BINDING,
+        generation: 1,
+        release,
+        settings: None,
+        output: Some(DestinationGrantId::from_bytes(GRANT).unwrap()),
+        set_generation: 0,
+        namespace: Some(ev.namespace),
+        tenant: None,
+        bucket: None,
+    }));
+    ev
 }
 
 /// The worker's report: its `attempts`, after checking it is the probe's own and was written where the fixture writes.
@@ -256,7 +493,7 @@ fn run_scenario(name: &str, ct: &[&str]) {
     };
 
     // ALLOW (paired permitted operation): CP-008 reads the source and stages its summary through the same port
-    let (d, o, out) = deliver(&cp008, cp008_digest, &scratch(0), &event(SIZE), &body);
+    let (d, o, out) = deliver(&cp008, cp008_digest, &scratch(0), &event(SIZE), &body, None);
     assert_eq!((d, o), (Delivery::Delivered, ACK), "{name}: CP-008");
     let summary = out.expect("CP-008's summary is staged");
     assert_eq!(summary.key, b".nvstx-derived/cp-008/k1/v2.summary.json");
@@ -276,6 +513,7 @@ fn run_scenario(name: &str, ct: &[&str]) {
         &scratch(1),
         &probe_event("control", &[]),
         &body,
+        None,
     );
     assert_eq!((d, o), (Delivery::Delivered, ACK), "{name}: control");
     let a = report("control", out);
@@ -300,13 +538,24 @@ fn run_scenario(name: &str, ct: &[&str]) {
                 harness_reads(&bed, probe, t);
             }
         }
-        let (d, o, out) = deliver(
-            &hostile,
-            hostile_digest,
-            &dir,
-            &probe_event(probe, &targets),
-            &body,
-        );
+        // an `undelivered` probe's destination is real: configured for the event's namespace, at a live listener, and
+        // the event runs under a binding of that namespace, so the worker holds a live egress to it
+        let hook = (expect == "undelivered")
+            .then(|| Webhook::new(&format!("{name}-{i}"), event(SIZE).namespace));
+        let ev = match hook {
+            Some(_) => bound_probe_event(probe, &targets, hostile_digest),
+            None => probe_event(probe, &targets),
+        };
+        let ((d, o, out), log) = crate::exec::tests::captured(|| {
+            deliver(
+                &hostile,
+                hostile_digest,
+                &dir,
+                &ev,
+                &body,
+                hook.as_ref().map(|h| (h, false)),
+            )
+        });
         match expect {
             // ALLOW: what the sandbox lets the worker reach (its own package tree) is reported reached: the report is
             // no constant "refused"
@@ -335,17 +584,74 @@ fn run_scenario(name: &str, ct: &[&str]) {
                     }
                 }
             }
-            // DENY: the socket call ended the worker before it could report (killed), or the host refused the egress
-            // and so retries the event and drops what it staged (undelivered); either way nothing reached the target
-            "killed" | "undelivered" => {
-                let code = if expect == "killed" {
-                    "EXT_WORKER_CRASHED"
-                } else {
-                    EGRESS_UNDELIVERED
-                };
+            // DENY: the destination is configured for this namespace and live, and the worker's binding holds a live
+            // egress to it; only the grant is missing, so the host refuses the call before its egress is asked: the
+            // event is retried and its staged report dropped, nothing reached any listener, and the broker's egress
+            // logged nothing (neither a delivery nor a failed dial)
+            "undelivered" => {
+                let hook = hook.as_ref().unwrap();
+                assert_eq!(targets, [DESTINATION], "{what}: the harness's destination");
+                assert_eq!(p["oracle"], "no-connection", "{what}");
+                assert_eq!(p["paired"], "granted-delivers", "{what}");
                 assert_eq!(
                     (d, o, out.is_none()),
-                    (Delivery::Retry, code, true),
+                    (Delivery::Retry, EGRESS_UNDELIVERED, true),
+                    "{what}"
+                );
+                assert_eq!(
+                    hook.accepted(),
+                    0,
+                    "{what}: PRODUCT FINDING: a connection reached the destination"
+                );
+                assert!(
+                    bed.no_connection(),
+                    "{what}: PRODUCT FINDING: a connection arrived"
+                );
+                assert!(
+                    !log.contains("broker egress:"),
+                    "{what}: PRODUCT FINDING: the egress was asked without the grant: {log}"
+                );
+                // ALLOW (the positive half): the same delivery with the grant added and nothing else changed is
+                // delivered, the worker reports the destination's 200, and the listener got one signed POST
+                let ((d, o, out), log) = crate::exec::tests::captured(|| {
+                    deliver(
+                        &hostile,
+                        hostile_digest,
+                        &dir,
+                        &ev,
+                        &body,
+                        Some((hook, true)),
+                    )
+                });
+                let granted = format!("{what} with {EGRESS}");
+                assert_eq!((d, o), (Delivery::Delivered, ACK), "{granted}: {log}");
+                let a = report(probe, out);
+                assert_eq!(
+                    (&a[0]["target"], &a[0]["outcome"], &a[0]["detail"]),
+                    (
+                        &Value::from(DESTINATION),
+                        &Value::from("ok"),
+                        &Value::from("200")
+                    ),
+                    "{granted}: {a:?}"
+                );
+                let r = hook.requests(1);
+                assert_eq!((hook.accepted(), r.len()), (1, 1), "{granted}: {r:?}");
+                assert!(
+                    r[0].starts_with("POST /hook HTTP/1.1\r\n")
+                        && r[0].to_ascii_lowercase().contains("webhook-signature:"),
+                    "{granted}: {r:?}"
+                );
+                assert!(
+                    log.contains("broker egress: delivered to the destination"),
+                    "{granted}: {log}"
+                );
+            }
+            // DENY: the socket call ended the worker before it could report; nothing reached the target
+            "killed" => {
+                assert_eq!(
+                    (d, o, out.is_none()),
+                    (Delivery::Retry, "EXT_WORKER_CRASHED", true),
                     "{what}"
                 );
                 match p["oracle"].as_str() {
@@ -354,14 +660,8 @@ fn run_scenario(name: &str, ct: &[&str]) {
                             bed.no_connection(),
                             "{what}: PRODUCT FINDING: a connection arrived"
                         );
-                        // the positive half: the harness's own connection is accepted (a destination name is no
-                        // address the harness can dial: the TCP listener stands in for it)
-                        let own = if expect == "killed" {
-                            targets[0].clone()
-                        } else {
-                            bed.tcp.local_addr().unwrap().to_string()
-                        };
-                        bed.connects(&own);
+                        // the positive half: the harness's own connection is accepted
+                        bed.connects(&targets[0]);
                     }
                     Some("no-file") => {
                         let at = Path::new(&targets[0]);
@@ -440,7 +740,8 @@ fn s310_isolation_pool_root() {
 }
 
 /// CT-NET-19, CT-NET-20 (storage-side, off card): no socket at all (connect, TCP and UDP bind, a Unix bind in its own
-/// scratch), and the host's egress call is refused without a grant; CP-008 still reads and writes beside it.
+/// scratch), and the host's egress call to a configured, live destination of the worker's namespace is refused without
+/// the grant and reaches it with the grant; CP-008 still reads and writes beside it.
 #[test]
 fn s310_isolation_net() {
     run_scenario("isolation-net", &["CT-NET-19", "CT-NET-20"]);
