@@ -80,6 +80,28 @@ pub(crate) trait PeerCall {
         env: &proto::Envelope,
         deadline_ms: u64,
     ) -> Result<proto::ResponseEnvelope, CallError>;
+    /// (S4.32 S5) Whether this session carries S2b windowed stages ([`Self::call_windowed`]). A session that does not
+    /// refuses a stage over the inline bound ([`StageError::NeedsS2b`]), nothing sent.
+    fn carries_windows(&self) -> bool {
+        false
+    }
+    /// (S4.32 S5, S2b over the real C4 session) Sends `env`, a windowed `StageProtected` (its records carry lengths and
+    /// digests only), leaving the stream open; on `StageAccepted` posts `payloads` (the records' payloads, request
+    /// order) in the target's granted windows, each inside one record and at most `MAX_WINDOW_POST` bytes, then
+    /// `StreamEnd` with END_STREAM; returns the stream's terminal answer, all within `deadline_ms`. Any other first
+    /// answer is returned as it is.
+    ///
+    /// # Errors
+    /// [`CallError`] when no terminal answer arrived.
+    fn call_windowed(
+        &mut self,
+        env: &proto::Envelope,
+        payloads: &[&[u8]],
+        deadline_ms: u64,
+    ) -> Result<proto::ResponseEnvelope, CallError> {
+        let _ = (env, payloads, deadline_ms);
+        Err(CallError::Transport)
+    }
 }
 
 /// The coordinator's C4 sessions, one per peer node, dialled at the address the bed source or catalog gives for that
@@ -148,8 +170,9 @@ pub(crate) enum StageError {
     BadReceipt(&'static str),
     /// The coordinator's own input is unusable (a record whose stated digest is not its payload's); nothing was sent.
     Input(&'static str),
-    /// The stage does not fit one inline `StageProtected` frame (SEAM-08 §3.3, 64 KiB): it needs the windowed path of
-    /// slice S2b, which is not built. Refused, fail closed; nothing was sent and nothing may be acked on it.
+    /// The stage does not fit one inline `StageProtected` frame (SEAM-08 §3.3, 64 KiB) and the session carries no
+    /// windowed stage (S2b, [`PeerCall::carries_windows`]). Refused, fail closed; nothing was sent and nothing may be
+    /// acked on it.
     NeedsS2b,
     /// No ReplicaWrite token could be minted for the target.
     Mint,
@@ -310,15 +333,17 @@ pub(crate) fn stage_within(
     budget: &mut PutBudget<'_>,
 ) -> Result<pp::StageReceipt, StageError> {
     // the coordinator's own oracle: the digest of the bytes it sends, never the record's stated one alone
-    // S2 M1 (SEAM-08 §3.3): a record over the derived inline payload bound needs the windowed path (S2b), not built:
-    // refused, fail closed, never sent inline
-    if s.records
+    // S2 M1 (SEAM-08 §3.3): a record over the derived inline payload bound needs the windowed path (S2b); (S4.32 S5) a
+    // session that carries windows sends the whole stage windowed (a record is never split across the two forms), any
+    // other refuses it, fail closed, never sent inline
+    let over = s
+        .records
         .iter()
-        .any(|r| r.payload.len() > peer::MAX_STAGED_PAYLOAD)
-    {
+        .any(|r| r.payload.len() > peer::MAX_STAGED_PAYLOAD);
+    if over && !call.carries_windows() {
         tracing::warn!(
             bound = peer::MAX_STAGED_PAYLOAD,
-            "C4 record over the inline payload bound refused: it needs the windowed path (S2b), not built"
+            "C4 record over the inline payload bound refused: this session carries no windowed stage (S2b)"
         );
         return Err(StageError::NeedsS2b);
     }
@@ -341,21 +366,45 @@ pub(crate) fn stage_within(
         tracing::warn!("C4 stage not sent: no time left before the PUT deadline");
         return Err(StageError::Call(CallError::Deadline));
     }
-    let env = envelope(
-        s.scope,
-        method::STAGE_PROTECTED,
-        deadline_ms,
-        Req::StageProtected(pp::StageProtected {
-            stage_id: s.stage_id.to_vec(),
-            allocation: s.allocation.to_vec(),
-            role: s.role,
-            index: s.index,
-            placement_generation: s.placement_generation,
-            topology_generation: s.topology_generation,
-            capability: s.capability.clone(),
-            records: s.records.to_vec(),
-        }),
+    let stage_env = |records: Vec<pp::StagedRecord>| {
+        envelope(
+            s.scope,
+            method::STAGE_PROTECTED,
+            deadline_ms,
+            Req::StageProtected(pp::StageProtected {
+                stage_id: s.stage_id.to_vec(),
+                allocation: s.allocation.to_vec(),
+                role: s.role,
+                index: s.index,
+                placement_generation: s.placement_generation,
+                topology_generation: s.topology_generation,
+                capability: s.capability.clone(),
+                records,
+            }),
+        )
+    };
+    let inline = stage_env(s.records.to_vec());
+    let fits = nv_stx_rpc::exec::body_within_bound(
+        nv_stx_rpc::frame::FrameType::Request,
+        &prost::Message::encode_to_vec(&inline),
     );
+    // (S4.32 S5, design §3.8a) above the inline bound the request carries per-record lengths and digests only, and the
+    // payload rides the target's granted windows on the same C4 stream
+    let windowed = (over || !fits) && call.carries_windows();
+    let env = if windowed {
+        stage_env(
+            s.records
+                .iter()
+                .map(|r| pp::StagedRecord {
+                    payload: Vec::new(),
+                    payload_len: u64::try_from(r.payload.len()).unwrap_or(u64::MAX),
+                    ..r.clone()
+                })
+                .collect(),
+        )
+    } else {
+        inline
+    };
     // SEAM-08 INV-RPC-28: a REQUEST over the 64 KiB bound is refused by the target's machine; never sent
     if !nv_stx_rpc::exec::body_within_bound(
         nv_stx_rpc::frame::FrameType::Request,
@@ -363,12 +412,18 @@ pub(crate) fn stage_within(
     ) {
         tracing::warn!(
             records = s.records.len(),
-            "C4 stage over the inline frame bound refused: it needs the windowed path (S2b), not built"
+            "C4 stage over the inline frame bound refused: this session carries no windowed stage (S2b)"
         );
         return Err(StageError::NeedsS2b);
     }
     let node = *call.peer_node().as_bytes();
-    let outcome = match call.call(&env, deadline_ms) {
+    let sent = if windowed {
+        let payloads: Vec<&[u8]> = s.records.iter().map(|r| r.payload.as_slice()).collect();
+        call.call_windowed(&env, &payloads, deadline_ms)
+    } else {
+        call.call(&env, deadline_ms)
+    };
+    let outcome = match sent {
         Err(e) => Err(StageError::Call(e)),
         Ok(r) if r.status != RpcStatus::Ok.to_wire() => Err(StageError::Refused(
             RpcStatus::from_wire(r.status).unwrap_or(RpcStatus::Internal),

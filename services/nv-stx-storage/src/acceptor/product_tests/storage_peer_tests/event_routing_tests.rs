@@ -2,7 +2,8 @@
 //! ([`crate::acceptor::storage_peer`]), dialled over loopback mTLS by the real initiator, with a C4 target over a real
 //! CP-014 pool behind it. The coordinator side is the test driver over the dialled session
 //! ([`crate::acceptor::peer_dial::open_stream`]), which leaves a REQUEST's stream open (the product `PeerConn::call`
-//! ends every REQUEST; nv-stx7 changes it in S5).
+//! ends every REQUEST; (S4.32 S5) the product dialler's windowed stage, `PeerConn::call_windowed`, is tested at the
+//! end of this file).
 //!
 //! - ALLOW: a windowed `StageProtected` of one record over the inline bound (2 MiB + 17 bytes) end to end:
 //!   `StageAccepted` with the stream left open, the windows, the releases and grants, `StreamEnd`, and the terminal
@@ -32,7 +33,7 @@ use super::*;
 use crate::acceptor::peer_dial::open_stream::Got;
 use crate::exec::serve::drive_tests::peer_stage_tests::acceptor_kit::{
     PooledTarget, WINDOW_POST, check_stage_receipt, fetch_envelope, payload, pooled_target,
-    record_id, windowed_stage_envelope,
+    record_id, stage_parts, target_node, windowed_stage_envelope,
 };
 
 fn post(seq: u32, offset: u64, bytes: &[u8]) -> px::StreamEvent {
@@ -631,6 +632,155 @@ fn s432_s5_an_end_stream_event_that_does_not_complete_the_stage_is_a_short_strea
         stage_state_on(&mut conn, 0x64),
         Some(nv_stx_rpc::peer::state::ABANDONED)
     );
+    drop(conn);
+    drop(acc);
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
+/// Harness only: `conn` with its peer node read as the pooled target's bed node ([`target_node`]), which the target's
+/// receipts name; the acceptor's TLS identity is another node in this world. Every call goes to `conn` unchanged.
+struct AsTarget<'a>(&'a mut PeerConn);
+
+impl PeerCall for AsTarget<'_> {
+    fn peer_node(&self) -> nv_stx_types::id::NodeId {
+        target_node()
+    }
+    fn cap_key(&self) -> &SessionCapKey {
+        self.0.cap_key()
+    }
+    fn negotiated(&self) -> nv_stx_rpc::features::FeatureSet {
+        self.0.negotiated()
+    }
+    fn call(
+        &mut self,
+        env: &proto::Envelope,
+        deadline_ms: u64,
+    ) -> Result<proto::ResponseEnvelope, crate::exec::peer_client::CallError> {
+        self.0.call(env, deadline_ms)
+    }
+    fn carries_windows(&self) -> bool {
+        self.0.carries_windows()
+    }
+    fn call_windowed(
+        &mut self,
+        env: &proto::Envelope,
+        payloads: &[&[u8]],
+        deadline_ms: u64,
+    ) -> Result<proto::ResponseEnvelope, crate::exec::peer_client::CallError> {
+        self.0.call_windowed(env, payloads, deadline_ms)
+    }
+}
+
+/// `stage_once` of `body` (its records inline, as the coordinator holds them) under `sc` on `conn`.
+fn stage_body(
+    conn: &mut PeerConn,
+    sc: &PeerScope,
+    body: &pp::StageProtected,
+) -> Result<pp::StageReceipt, StageError> {
+    let input = StageInput {
+        scope: sc,
+        stage_id: <[u8; 16]>::try_from(body.stage_id.as_slice()).unwrap(),
+        allocation: <[u8; 16]>::try_from(body.allocation.as_slice()).unwrap(),
+        role: body.role,
+        index: body.index,
+        placement_generation: body.placement_generation,
+        topology_generation: body.topology_generation,
+        capability: body.capability.clone(),
+        records: &body.records,
+    };
+    stage_once(&mut AsTarget(conn), &input, 20_000)
+}
+
+/// S4.32 S5 (TODO 2, S2b over the real C4 session) ALLOW: the PRODUCT dialler's `stage_once` sends a stage whose record
+/// is over the inline bound windowed (2 MiB + 17 bytes, and a 1,000-byte record after it in the same stage), end to
+/// end through the real acceptor: the receipt holds both records' synced digests. PRESERVE on the same session: a
+/// stage that fits inline is still sent inline and receipted, and `StageStatus` shows both stages durable.
+#[test]
+fn s432_s5_the_dialler_stages_a_record_over_the_inline_bound_windowed() {
+    let rt = rt();
+    let t = pooled_target("s5-dial-win", [0xE5; 16], &rt, &[]);
+    let (w, acc, addr, me) = world("s5-dial-win", &t);
+    let mut conn = dial_at(&me, node(STORAGE_NODE), addr).expect("a Ready C4 session");
+    assert!(conn.carries_windows());
+    let big = payload((2 << 20) + 17, 11);
+    let small = payload(1_000, 12);
+    assert!(big.len() > nv_stx_rpc::peer::MAX_STAGED_PAYLOAD);
+    let recs: [(u8, &[u8]); 2] = [(1, &big), (2, &small)];
+    let (sc, body) = stage_parts(conn.cap_key(), 0x71, &recs);
+    let t0 = Instant::now();
+    let rc = stage_body(&mut conn, &sc, &body).expect("a receipt for the windowed stage");
+    let elapsed = t0.elapsed();
+    let as_resp = |rc: pp::StageReceipt| proto::ResponseEnvelope {
+        status: RpcStatus::Ok.to_wire(),
+        body: Some(Resp::StageReceipt(rc)),
+        ..Default::default()
+    };
+    check_stage_receipt(&as_resp(rc), 0x71, &recs);
+    assert!(
+        conn.session_streams_idle(),
+        "no stream left open after the stage"
+    );
+    tracing::info!(
+        bytes = big.len() + small.len(),
+        elapsed_us = elapsed.as_micros() as u64,
+        "S5: windowed stage through the product dialler"
+    );
+    // PRESERVE: an inline stage on the same session
+    let inline: [(u8, &[u8]); 1] = [(3, &small)];
+    let (sc3, body3) = stage_parts(conn.cap_key(), 0x72, &inline);
+    let rc = stage_body(&mut conn, &sc3, &body3).expect("a receipt for the inline stage");
+    check_stage_receipt(&as_resp(rc), 0x72, &inline);
+    assert_eq!(
+        stage_state_on(&mut conn, 0x71),
+        Some(nv_stx_rpc::peer::state::DURABLE)
+    );
+    assert_eq!(
+        stage_state_on(&mut conn, 0x72),
+        Some(nv_stx_rpc::peer::state::DURABLE)
+    );
+    drop(conn);
+    drop(acc);
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
+/// S4.32 S5 (TODO 2) DENY: windows whose bytes are not the declared digest's get no receipt (the target's
+/// `PAYLOAD_INVALID`), the stage is abandoned, this side's half of the stream is closed (no stream left open), and the
+/// session still serves the next windowed stage, which is receipted.
+#[test]
+fn s432_s5_windowed_bytes_off_the_declared_digest_get_no_receipt() {
+    let rt = rt();
+    let t = pooled_target("s5-dial-deny", [0xE6; 16], &rt, &[]);
+    let (w, acc, addr, me) = world("s5-dial-deny", &t);
+    let mut conn = dial_at(&me, node(STORAGE_NODE), addr).expect("a Ready C4 session");
+    let p = payload((1 << 20) + 5, 21);
+    let mut forged = p.clone();
+    forged[700_000] ^= 0x01;
+    let recs: [(u8, &[u8]); 1] = [(1, &p)];
+    let env = windowed_stage_envelope(conn.cap_key(), 0x73, &recs);
+    let r = conn
+        .call_windowed(&env, &[&forged], 20_000)
+        .expect("an answer");
+    assert_eq!(r.status, RpcStatus::PayloadInvalid.to_wire(), "{r:?}");
+    assert_eq!(
+        r.error.as_ref().map(|e| e.code),
+        Some(nv_stx_errors::io::IO_INTEGRITY_FAILURE.get()),
+        "{r:?}"
+    );
+    assert!(!matches!(r.body, Some(Resp::StageReceipt(_))), "no receipt");
+    assert!(
+        conn.session_streams_idle(),
+        "no stream left open after the refusal"
+    );
+    assert_eq!(
+        stage_state_on(&mut conn, 0x73),
+        Some(nv_stx_rpc::peer::state::ABANDONED)
+    );
+    // ALLOW after it: the same session, the right bytes, a receipt
+    let recs2: [(u8, &[u8]); 1] = [(2, &p)];
+    let env2 = windowed_stage_envelope(conn.cap_key(), 0x74, &recs2);
+    let r2 = conn.call_windowed(&env2, &[&p], 20_000).expect("an answer");
+    assert_eq!(r2.status, RpcStatus::Ok.to_wire(), "{r2:?}");
+    check_stage_receipt(&r2, 0x74, &recs2);
     drop(conn);
     drop(acc);
     let _ = std::fs::remove_dir_all(&w.dir);
