@@ -468,8 +468,16 @@ fn refusal(
     error: NvStxError,
     security_event: bool,
 ) -> PutRefused {
-    // SEAM-08 INV-RPC-19: the check and the status only; never the key, the tag, the digest or the permit_id
-    tracing::warn!(check = ?check, status = status.name(), "exec put refused");
+    // SEAM-08 INV-RPC-19: the check, the status and the error's code, kind and effect only; never the key, the tag, the
+    // digest or the permit_id. (s629rf3 attempt 3: a Publish INTERNAL on 3 servers logged no cause; the code names it)
+    tracing::warn!(
+        check = ?check,
+        status = status.name(),
+        err.code = %error.code(),
+        err.kind = error.kind().public_code(),
+        err.effect = error.effect().name(),
+        "exec put refused"
+    );
     PutRefused {
         status,
         error,
@@ -2607,12 +2615,20 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 )
             }
             // §21.3 F5: an outcome that is not this stream's is never this stream's success; the outcome stays open
-            Ok(_) => PutAnswer::Refused(refusal(
-                PutCheck::Publish,
-                RpcStatus::Internal,
-                code(io::IO_INTEGRITY_FAILURE),
-                false,
-            )),
+            Ok(o) => {
+                // which half differs (s629rf3 attempt 3): booleans only, never the IDs' bytes
+                tracing::warn!(
+                    commit_matches = o.commit_id == self.commit_id,
+                    generation_matches = o.generation == self.req.generation,
+                    "exec put: the publisher's outcome is not this stream's"
+                );
+                PutAnswer::Refused(refusal(
+                    PutCheck::Publish,
+                    RpcStatus::Internal,
+                    code(io::IO_INTEGRITY_FAILURE),
+                    false,
+                ))
+            }
             // SEAM-05 INV-IO-21: an ambiguous commit is reconciled by CommitId through the marker, never replayed
             Err(e) if e.code() == io::IO_COMMIT_AMBIGUOUS || e.effect() == Effect::Unknown => {
                 self.reconcile(publisher, &prepared.etag, audit).await
