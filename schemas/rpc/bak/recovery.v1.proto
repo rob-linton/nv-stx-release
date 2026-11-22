@@ -329,6 +329,8 @@ message ExportTicket {
   uint32 trust_class = 10;            // SEAM-02 §3.16 code: 1 trusted-infrastructure, 2 confidential-namespace
   uint64 expires_at_tso_ms = 11;
   bytes node = 12;                    // the storage node whose leaf signs the manifest
+  uint32 object_max = 13;             // S4.18 T5-1b: the package object bound, min(960 KiB, B4), as CheckpointTicket 19;
+                                      // snapshotted at BeginExport; 0 = a host before T5-1b (CP-005 then uses its fallback)
 }
 
 // ExportRead request; an empty cursor is the start.
@@ -339,10 +341,13 @@ message ExportReadRequest {
 }
 
 // ExportRead page: decoded logical objects, never records, envelopes or RecordIds (INV-BAK-20).
+// S4.18 T5-1b: each entry of `objects` is one package container's body (a part); a page fits the session's max_body,
+// so it may end inside a multi-part object, whose next parts come first on the next page.
 message ExportPage {
   repeated ExportObject objects = 1;
   bytes next_cursor = 2;
   bool done = 3;
+  uint64 skipped_delete_markers = 4;  // S4.18 T5-1b: current delete markers this page walked, omitted (never exported)
 }
 
 // SignExportManifest request; the reply is a SignManifestAnswer over "nv-stx export-manifest v1" || SHA-256(body).
@@ -431,9 +436,15 @@ message ExportObjectMeta {
 }
 
 // §3.16 kind-11 body (path "obj/<n:016x>.xo"): the object and its decoded payload frames, in order.
+// S4.18 T5-1b (T5-1d folded): one logical object spans `parts` consecutive kind-11 containers (n, n+1, ...), each at
+// most the ticket's object_max; part 0 carries the meta and the first frames, parts 1..parts-1 frames only; the frames
+// are the payload cut at container boundaries, in order. `parts` 0 (absent) means 1: the whole object, part 0 (a T5-1
+// package). `parts` is at most the derived bound export::PARTS_MAX.
 message ExportObject {
   ExportObjectMeta meta = 1;
   repeated bytes frames = 2;
+  uint32 part = 3;
+  uint32 parts = 4;
 }
 
 // One manifest entry: a stored kind-11 container.
@@ -442,6 +453,8 @@ message ExportManifestEntry {
   bytes sha256 = 2;                   // of the stored container bytes
   uint64 size = 3;
   string bucket_name = 4;             // the object's bucket; one of ExportManifest.buckets
+  uint32 part = 5;                    // S4.18 T5-1b: the container's ExportObject.part
+  uint32 parts = 6;                   // S4.18 T5-1b: its ExportObject.parts (0 = 1, a whole object)
 }
 
 // §3.16 kind-12 body (path "manifest"), signed by storage's service leaf over
@@ -452,11 +465,12 @@ message ExportManifest {
   bytes namespace = 3;
   bytes header_sha256 = 4;            // of the stored kind-10 container
   uint64 header_size = 5;
-  repeated ExportManifestEntry entries = 6;   // obj/0..count-1 in order
-  uint64 count = 7;
-  uint64 payload_bytes = 8;
+  repeated ExportManifestEntry entries = 6;   // every container, obj/0.. in order
+  uint64 count = 7;                   // objects (part-0 entries), never containers
+  uint64 payload_bytes = 8;           // the objects' payload bytes (the part-0 metas' sizes)
   bytes merkle_root = 9;              // §3.10.3 over the entries' encodings
   repeated string buckets = 10;       // strictly ascending; exactly the set of entries[].bucket_name
+  uint64 skipped_delete_markers = 11; // S4.18 T5-1b: the pages' sum; the kernel refuses a manifest naming another
 }
 
 // §3.10.1 `repository` object body (NXBK kind 1, §3.3's RepositoryDescriptor meaning), S4.18: written once by the
