@@ -940,7 +940,9 @@ message DepUpgradeSettled {
   bytes to_digest = 4;                          // 32 B, the staged core's ArtifactDigest (0x8041 key 2)
   uint32 state = 5;                             // the 0x8041 state code it settled into: 7 completed,
                                                 // 12 reverted_uncommitted, 13 superseded_by_loaded
-  bytes loaded_digest = 6;                      // 32 B, the loaded core's ArtifactDigest (0x8041 key 11)
+  bytes loaded_digest = 6;                      // 32 B, the loaded core's ArtifactDigest (0x8041 key 11); empty
+                                                // only in state 12 with an all-zero from_digest (settled by the
+                                                // 0x0044 from fingerprint, key 11 absent)
 }
 
 // dev.os_action.reconciled (S2.12): one SSH/OS evidence item imported through POST /local/v1/audit/external-evidence
