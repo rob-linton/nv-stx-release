@@ -379,6 +379,7 @@ const DETAILS: Shape = Shape {
         (kinds::MGT_TENANT_NAMESPACE_CREATED, &MGT_MEMBER),
         (kinds::MGT_DEVMODE_TEST_CLOCK_SCRIPT_SET, &LEAF),
         (kinds::MGT_NAMESPACE_SECURITY_DOMAIN_REGISTERED, &LEAF),
+        (kinds::MGT_RECOVERY_RECONCILED, &LEAF),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
         (kinds::CON_BINDING_REMOVED, &LEAF),
@@ -538,6 +539,7 @@ fn member_number(d: &Details) -> u32 {
         Details::MgtNamespaceSecurityDomainRegistered(_) => {
             kinds::MGT_NAMESPACE_SECURITY_DOMAIN_REGISTERED
         }
+        Details::MgtRecoveryReconciled(_) => kinds::MGT_RECOVERY_RECONCILED,
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
         Details::ConBindingRemoved(_) => kinds::CON_BINDING_REMOVED,
@@ -1890,6 +1892,22 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(id16(&m.namespace_id), "details.namespace_id")?;
             ensure(id16(&m.security_domain_id), "details.security_domain_id")?;
             ensure(m.revision >= 1, "details.revision")
+        }
+        Details::MgtRecoveryReconciled(m) => {
+            // S2.12 N1: the previous run named by its boot ID, start count and timestamps only; an unclean exit has no
+            // stop time
+            ensure(matches!(m.previous_exit, 1 | 2), "details.previous_exit")?;
+            ensure(id16(&m.previous_boot_id), "details.previous_boot_id")?;
+            ensure(m.previous_run_count >= 1, "details.previous_run_count")?;
+            ensure(
+                m.previous_started_at_ms >= 1,
+                "details.previous_started_at_ms",
+            )?;
+            ensure(
+                m.previous_exit == 1 || m.previous_stopped_at_ms == 0,
+                "details.previous_stopped_at_ms",
+            )?;
+            ensure(m.session_context.len() <= 256, "details.session_context")
         }
         Details::MgtAccountCreated(m) | Details::MgtAccountDisabled(m) => {
             common_ok(m.common.as_ref())?;
