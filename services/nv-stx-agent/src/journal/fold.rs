@@ -9,7 +9,7 @@
 //!
 //! The per-type table:
 //! - **Folds under an owner rule:** [`FOLD_ELIGIBLE`] (`0x8013`, `0x8023` kind 4, `0x8060`, `0x0031`, `0x80B0`, `0x80B1`,
-//!   `0x8010`, `0x8081`), and
+//!   `0x8010`, `0x8081`, `0x0045`), and
 //!   nothing else. An eligible type with no owner is kept whole.
 //! - **May drop a whole group:** [`WHOLE_GROUP_ELIGIBLE`] (`0x0031` upload progress, whose owner in `mgmt/package.rs`
 //!   drops every frame of a settled upload): the owner's [`FoldOwner::drops_group`] says so for the group, and the
@@ -41,9 +41,11 @@ use nv_stx_journal::frame::Frame;
 // slice 2, nv-stx's must-have 1 as SEAM-19 owner, 15 November 2026: the `MK` rotation record, owned by the floors fold
 // `identity_floors::IdentityFloorsFold`, latest per NodeId), its §3.20 row owed to the docs PR; 0x8081
 // NodeDesiredConfig (S1.6 part 3, one document per node, the last frame) the same way, its owner
-// `mgmt::desired_config::DesiredConfigFold`, the §3.20 fold-table row owed to the docs PR
+// `mgmt::desired_config::DesiredConfigFold`, the §3.20 fold-table row owed to the docs PR; host-journal type 0x0045
+// WebhookFileDelivery (CP-001 / S4.23 T2 (b) P1, XO grant of 23 November 2026: the last record per (name, kind)), its
+// owner `mgmt::webhook_files::WebhookFileFold`, the §3.20 rows owed to the docs PR
 pub(crate) const FOLD_ELIGIBLE: &[u16] = &[
-    0x8013, 0x8023, 0x8060, 0x0031, 0x80B0, 0x80B1, 0x8010, 0x8081,
+    0x8013, 0x8023, 0x8060, 0x0031, 0x80B0, 0x80B1, 0x8010, 0x8081, 0x0045,
 ];
 
 // SEAM-19 INV-DEP-09: the fold-eligible types whose groups an owner may drop whole, max-seq frame included (0x0031:

@@ -48,4 +48,7 @@ pub mod trust_record;
 pub mod updater_journal;
 pub mod upgrade_record;
 pub mod upload_progress;
+/// The storage service's webhook files and the host-journal type `0x0045` `WebhookFileDelivery` payload (CP-001 /
+/// S4.23 T2 (b) P1).
+pub mod webhook_file;
 pub mod worker_slots;

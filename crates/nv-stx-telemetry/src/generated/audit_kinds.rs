@@ -322,6 +322,9 @@ pub const DEV_OS_ACTION_RECONCILED: u32 = 0x000A_000C;
 /// `dep.upgrade.settled` (owner SEAM-19).
 pub const DEP_UPGRADE_SETTLED: u32 = 0x000A_000D;
 
+/// `dep.storage.webhook_file_installed` (owner SEAM-19).
+pub const DEP_STORAGE_WEBHOOK_FILE_INSTALLED: u32 = 0x000A_000E;
+
 /// `con.binding.requested` (owner SEAM-23).
 pub const CON_BINDING_REQUESTED: u32 = 0x000B_0001;
 
@@ -1402,6 +1405,15 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Node],
         requirement: Requirement::A1,
         details_schema: "audit-event.v1.proto#DepUpgradeSettled",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-19",
+    },
+    KindRow {
+        code: DEP_STORAGE_WEBHOOK_FILE_INSTALLED,
+        name: "dep.storage.webhook_file_installed",
+        streams: &[Stream::Node],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#DepStorageWebhookFileInstalled",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-19",
     },
