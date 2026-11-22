@@ -6,7 +6,8 @@
 //!   `fit-bf3-8c@1` fits fsp01's 8 online CPUs with the expected sums; lb and storage may share CPUs; the §3.8
 //!   starting table fits its 16-CPU card and is refused on 8 online CPUs, naming the offline ones; the generic-host
 //!   `dev-generic-c7i-16xlarge@3` fits the c7i.16xlarge (facts from storage's own log on that host) and is refused on
-//!   8 CPUs / 16 GiB.
+//!   8 CPUs / 16 GiB; every budgeted shipped and generic c7i preset caps storage's open files at or above its need
+//!   (generic `@4` supersedes `@3`, S5.6-3a-R1).
 //! - Independent oracle: the fixtures' card totals equal the values the committed r3 BOM records, read here as plain
 //!   JSON (never through `nv-stx-config`).
 //! - Schema/parser agreement: `schemas/config/resource-preset.v1.schema.json` and `ResourcePreset::from_json` accept
@@ -294,62 +295,121 @@ const NOFILE_EXEMPT: [&str; 1] = [
     "dev-combined-bf3-b3220@2",
 ];
 
-/// S5.6-3a-R1 (a): every SHIPPED budgeted preset (`packaging/core/share/presets/`, read as shipped, plain JSON) caps
-/// `nv-stx-storage.service` at `nofile_max` ≥ storage's derived need, so storage never starts under a preset below the
-/// fd budget it is sized for. The directory is listed, so a preset added later is covered without editing this test;
-/// unbudgeted presets (no `slices`: `empty-core@1`, `@2`) have no cap to check. The generic evidence preset
-/// (`GENERIC_AT3`, storage `nofile_max` 65,536) is not shipped and is excluded: XO ruling of 21 November 2026, "(b)
-/// skipped".
-#[test]
-fn s56_3ar1_every_shipped_budgeted_preset_fits_storage_nofile_need() {
-    let dir = format!(
-        "{}/../../packaging/core/share/presets",
-        env!("CARGO_MANIFEST_DIR")
-    );
-    let mut checked = Vec::new();
-    let mut exempted = Vec::new();
-    for entry in std::fs::read_dir(&dir)
-        .unwrap_or_else(|e| panic!("harness: {dir} unreadable (NO DATA): {e}"))
-    {
-        let path = entry.unwrap().path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
-        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap())
-            .unwrap_or_else(|e| panic!("harness: {} is not JSON (NO DATA): {e}", path.display()));
-        let id = v["id"].as_str().expect("harness: preset id").to_owned();
-        let Some(slices) = v["slices"].as_array() else {
-            continue; // unbudgeted: no caps
-        };
-        if NOFILE_EXEMPT.contains(&id.as_str()) {
-            exempted.push(id);
-            continue;
-        }
-        let cap = slices
+/// The generic c7i evidence presets exempt from the storage open-file check, by name: published evidence, superseded
+/// by `@4`; their users moved (`@1`/`@2` carry no budget, so their users needed no move), or, for `@3`, the S1.20 kit
+/// that selects it is moved by its owner.
+const GENERIC_NOFILE_EXEMPT: [&str; 3] = [
+    "dev-generic-c7i-16xlarge@1",
+    "dev-generic-c7i-16xlarge@2",
+    "dev-generic-c7i-16xlarge@3",
+];
+
+const GENERIC_DIR: &str = "evidence/bom/generic-x86_64-c7i.16xlarge-dev";
+
+/// The `nofile_max` a preset (plain JSON) gives `nv-stx-storage.service`: `None` when the preset is unbudgeted (no
+/// `slices`); a budgeted preset without a storage cap is a failure naming it.
+fn storage_nofile_cap(v: &Value) -> Option<u64> {
+    let slices = v["slices"].as_array()?;
+    let id = v["id"].as_str().expect("harness: preset id");
+    Some(
+        slices
             .iter()
             .flat_map(|s| s["units"].as_array().into_iter().flatten())
             .find(|u| u["unit"] == "nv-stx-storage.service")
             .and_then(|u| u["nofile_max"].as_u64())
             .unwrap_or_else(|| {
                 panic!("{id}: a budgeted preset with no nv-stx-storage.service nofile_max")
-            });
+            }),
+    )
+}
+
+/// Lists `dir` (relative to the repository) and returns `(id, preset)` for every file ending in `suffix`.
+fn presets_in(dir: &str, suffix: &str) -> Vec<(String, Value)> {
+    let dir = format!("{}/../../{dir}", env!("CARGO_MANIFEST_DIR"));
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("harness: {dir} unreadable (NO DATA): {e}"))
+    {
+        let path = entry.unwrap().path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !name.ends_with(suffix) || name.starts_with("bom") {
+            continue;
+        }
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap())
+            .unwrap_or_else(|e| panic!("harness: {} is not JSON (NO DATA): {e}", path.display()));
+        let id = v["id"].as_str().expect("harness: preset id").to_owned();
+        out.push((id, v));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// S5.6-3a-R1 (a): every SHIPPED budgeted preset (`packaging/core/share/presets/`, read as shipped, plain JSON) and
+/// every generic c7i evidence preset (`evidence/bom/generic-x86_64-c7i.16xlarge-dev/`, which the bed and bench kits
+/// install) caps `nv-stx-storage.service` at `nofile_max` ≥ storage's derived need, so storage never starts under a
+/// preset below the fd budget it is sized for. Both directories are listed, so a preset added later is covered without
+/// editing this test; unbudgeted presets (no `slices`: `empty-core@1`, `@2`) have no cap to check. Generic `@4`
+/// (storage `nofile_max` 69,632) supersedes `@3` (65,536): XO ruling of 22 November 2026, fold into #3684. The
+/// exemptions are by name and must each still exist, so the test never passes vacuously.
+#[test]
+fn s56_3ar1_every_shipped_budgeted_preset_fits_storage_nofile_need() {
+    let mut checked = Vec::new();
+    let mut exempted = Vec::new();
+    let mut generic_exempted = Vec::new();
+    let shipped = presets_in("packaging/core/share/presets", ".json");
+    let generic = presets_in(GENERIC_DIR, ".json.raw");
+    for (id, v) in shipped.iter().chain(&generic) {
+        if GENERIC_NOFILE_EXEMPT.contains(&id.as_str()) {
+            generic_exempted.push(id.clone());
+            continue;
+        }
+        let Some(cap) = storage_nofile_cap(v) else {
+            continue; // unbudgeted: no caps
+        };
+        if NOFILE_EXEMPT.contains(&id.as_str()) {
+            exempted.push(id.clone());
+            continue;
+        }
         assert!(
             STORAGE_NOFILE_NEED <= cap,
             "{id}: storage nofile_max {cap} is below storage's derived need {STORAGE_NOFILE_NEED}"
         );
-        checked.push(id);
+        checked.push(id.clone());
     }
     checked.sort();
-    // never vacuous: @3 is checked, and the exemption names a preset that still ships
-    assert!(
-        checked.iter().any(|id| id == "dev-combined-bf3-b3220@3"),
-        "{checked:?}"
-    );
+    // never vacuous: dev-combined @3 and generic @4 are checked, and every exemption names a preset still on disk
+    for must in ["dev-combined-bf3-b3220@3", "dev-generic-c7i-16xlarge@4"] {
+        assert!(checked.iter().any(|id| id == must), "{must} in {checked:?}");
+    }
     assert_eq!(
         exempted, NOFILE_EXEMPT,
         "every exemption names a shipped budgeted preset"
     );
+    assert_eq!(
+        generic_exempted, GENERIC_NOFILE_EXEMPT,
+        "every generic exemption names a preset still in {GENERIC_DIR}"
+    );
+    // generic @4 is @3 with only the storage cap raised, to dev-combined-bf3-b3220@3's value
+    let at4: Value = serde_json::from_str(&repo(GENERIC_AT4)).unwrap();
+    assert_eq!(at4["id"], "dev-generic-c7i-16xlarge@4");
+    assert_eq!(storage_nofile_cap(&at4), Some(69_632));
+    let mut at3: Value = serde_json::from_str(&repo(GENERIC_AT3)).unwrap();
+    let at3_cap = storage_nofile_cap(&at3);
+    assert_eq!(at3_cap, Some(65_536));
+    assert!(
+        at3_cap < Some(STORAGE_NOFILE_NEED),
+        "the reason for @4: {at3_cap:?}"
+    );
+    at3["id"] = at4["id"].clone();
+    unit(&mut at3, "nv-stx-storage.service")["nofile_max"] = json!(69_632);
+    assert_eq!(
+        at3, at4,
+        "@4 differs from @3 in id and storage nofile_max only"
+    );
 }
+
+const GENERIC_AT4: &str =
+    "evidence/bom/generic-x86_64-c7i.16xlarge-dev/dev-generic-c7i-16xlarge@4.json.raw";
 
 const GENERIC_AT3: &str =
     "evidence/bom/generic-x86_64-c7i.16xlarge-dev/dev-generic-c7i-16xlarge@3.json.raw";
@@ -907,6 +967,7 @@ fn ct_dep_26_schema_and_parser_accept_the_same_presets() {
         "packaging/core/share/presets/dev-combined-bf3-b3220@3.json",
         "evidence/bom/generic-x86_64-c7i.16xlarge-dev/dev-generic-c7i-16xlarge@1.json.raw",
         GENERIC_AT3,
+        GENERIC_AT4,
         "schemas/config/fixtures/resource-preset/fit-bf3-8c@1.json",
         "schemas/config/fixtures/resource-preset/starting-table-16c@1.json",
     ] {

@@ -17,7 +17,8 @@
 //!   client's connections, log and state files): a reserve, not a measurement.
 //!
 //! 66,688 in all, a quarter of the unit's `LimitNOFILE` (262,144) with room; the opt-in preset
-//! `dev-combined-bf3-b3220@3` caps storage at 69,632 (`dev-combined-bf3-b3220@2`'s 65,536 is below the sum).
+//! `dev-combined-bf3-b3220@3` caps storage at 69,632 (`dev-combined-bf3-b3220@2`'s 65,536 is below the sum), as does the
+//! generic evidence preset `dev-generic-c7i-16xlarge@4` (its `@3`'s 65,536 is below the sum).
 
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
@@ -144,6 +145,96 @@ mod tests {
             .and_then(|v| v.trim().parse().ok())
             .expect("harness: the unit's LimitNOFILE");
         assert!(NEED <= limit, "NEED {NEED} over the unit's {limit}");
+    }
+
+    /// The generic c7i evidence presets the bed and bench kits install (relative to the repository).
+    const GENERIC_DIR: &str = "evidence/bom/generic-x86_64-c7i.16xlarge-dev";
+
+    /// The preset at `rel` (relative to the repository, plain JSON, read as committed): its id and the `LimitNOFILE` it
+    /// gives storage (`None`: unbudgeted, no `slices`).
+    fn preset_storage_cap(rel: &str) -> (String, Option<u64>) {
+        let path = format!("{}/../../{rel}", env!("CARGO_MANIFEST_DIR"));
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("harness: {path} unreadable (NO DATA): {e}"));
+        let v: serde_json::Value = serde_json::from_str(&text).expect("harness: preset JSON");
+        let id = v["id"].as_str().expect("harness: preset id").to_owned();
+        let Some(slices) = v["slices"].as_array() else {
+            return (id, None);
+        };
+        let cap = slices
+            .iter()
+            .flat_map(|s| s["units"].as_array().into_iter().flatten())
+            .find(|u| u["unit"] == UNIT)
+            .and_then(|u| u["nofile_max"].as_u64())
+            .unwrap_or_else(|| panic!("{rel}: a budgeted preset that does not budget {UNIT}"));
+        (id, Some(cap))
+    }
+
+    /// S5.6-3a-R1 (XO ruling of 22 November 2026, folded into #3684): every budgeted preset storage starts under (each
+    /// shipped one in `packaging/core/share/presets/`, listed, and the generic c7i `@4`) passes storage's own start
+    /// check with the `nofile_max` read from the file. Exempt by name, each asserted still on disk: the superseded
+    /// `dev-combined-bf3-b3220@2` and generic `@1`-`@3` (published evidence, superseded by generic `@4`). DENY: generic
+    /// `@3`'s 65,536, read from its file, is reported by the same check.
+    #[test]
+    fn s56_3ar1_every_budgeted_preset_passes_storages_start_check() {
+        const EXEMPT: [&str; 4] = [
+            "dev-combined-bf3-b3220@2",
+            "dev-generic-c7i-16xlarge@1",
+            "dev-generic-c7i-16xlarge@2",
+            "dev-generic-c7i-16xlarge@3",
+        ];
+        let shipped_dir = format!(
+            "{}/../../packaging/core/share/presets",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let mut rels: Vec<String> = std::fs::read_dir(&shipped_dir)
+            .unwrap_or_else(|e| panic!("harness: {shipped_dir} unreadable (NO DATA): {e}"))
+            .map(|e| e.expect("harness: dir entry").file_name())
+            .filter_map(|n| n.to_str().map(str::to_owned))
+            .filter(|n| n.ends_with(".json"))
+            .map(|n| format!("packaging/core/share/presets/{n}"))
+            .collect();
+        rels.sort();
+        rels.push(format!("{GENERIC_DIR}/dev-generic-c7i-16xlarge@4.json.raw"));
+        let mut checked = Vec::new();
+        let mut exempted = Vec::new();
+        for rel in &rels {
+            let (id, cap) = preset_storage_cap(rel);
+            if EXEMPT.contains(&id.as_str()) {
+                exempted.push(id);
+                continue;
+            }
+            let Some(cap) = cap else { continue }; // unbudgeted: no cap
+            assert!(
+                check(Some(cap), NEED, UNIT).is_ok(),
+                "{id}: storage's start check refuses its nofile_max {cap} (need {NEED})"
+            );
+            checked.push(id);
+        }
+        // never vacuous: both budgeted presets are checked, and every exemption still exists
+        assert!(
+            checked.iter().any(|i| i == "dev-combined-bf3-b3220@3"),
+            "{checked:?}"
+        );
+        assert!(
+            checked.iter().any(|i| i == "dev-generic-c7i-16xlarge@4"),
+            "{checked:?}"
+        );
+        for n in 1..=3 {
+            let rel = format!("{GENERIC_DIR}/dev-generic-c7i-16xlarge@{n}.json.raw");
+            exempted.push(preset_storage_cap(&rel).0);
+        }
+        exempted.sort();
+        assert_eq!(exempted, EXEMPT, "every exemption names a preset on disk");
+        // DENY: generic @3's cap, from its file, is below NEED and storage's check says so
+        let (id, at3) = preset_storage_cap(&format!(
+            "{GENERIC_DIR}/dev-generic-c7i-16xlarge@3.json.raw"
+        ));
+        assert_eq!(
+            (id.as_str(), at3),
+            ("dev-generic-c7i-16xlarge@3", Some(65_536))
+        );
+        assert!(check(at3, NEED, UNIT).is_err());
     }
 
     /// S5.6-3a-R1: nv-stx-config's preset-fit test checks every shipped budgeted preset against a mirror of [`NEED`]
