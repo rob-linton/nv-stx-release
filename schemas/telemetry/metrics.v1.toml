@@ -652,6 +652,16 @@ source_service = "storage"
 basis = "Repair backlog, under-protection; fallback placement is reported under-protected (MVP §16 L1093; MVP §11 L808, L810)"
 
 [[metric]]
+name = "nvstx_storage_lost_rows"
+type = "gauge"
+unit = "count"
+labels = []
+scope = ["ns", "sys"]
+owner_seam = "SEAM-18"
+source_service = "storage"
+basis = "Rows of the namespace no live node can serve (S4.32 S6r census; MVP §16 L1093)"
+
+[[metric]]
 name = "nvstx_backup_rpo_lag_seconds"
 type = "gauge"
 unit = "seconds"

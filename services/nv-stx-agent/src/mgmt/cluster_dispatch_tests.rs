@@ -2610,6 +2610,75 @@ fn s418_t41_a_restore_inner_operation_is_relayed_only_inside_its_own_route() {
     }
 }
 
+/// S4.18 T5-1 (the backup routes' binding, extended to the export routes). ALLOW: inside the export the one
+/// `metadata.backup.export`, inside the export get the one `metadata.backup.export_get`, each relayed byte for byte
+/// under origin `(0x0101, "cp-005", digest)`. DENY (violation, nothing relayed): the other export route's inner
+/// operation, the backup open and get inside either, and either export inner operation inside the backup create.
+#[test]
+fn s418_t51_an_inner_export_operation_is_relayed_only_inside_its_own_route() {
+    let export = row_as(ProviderRole::Backup, dispatch::OPERATION_BACKUPS_EXPORT);
+    let get = row_as(
+        ProviderRole::Backup,
+        dispatch::OPERATION_BACKUPS_EXPORTS_GET,
+    );
+    let create = row_as(ProviderRole::Backup, dispatch::OPERATION_BACKUPS_CREATE);
+    for (row, op) in [
+        (export, dispatch::OPERATION_BACKUP_EXPORT),
+        (get, dispatch::OPERATION_BACKUP_EXPORT_GET),
+    ] {
+        let nested = metadata_of(&outer_for(row), op);
+        let (r, h, s) = run_nested(
+            row,
+            dispatch::METHOD_METADATA_DISPATCH,
+            nested.encode_to_vec(),
+            stored(),
+        );
+        assert!(r.is_ok(), "{op}: {r:?}");
+        assert!(
+            matches!(
+                h.relayed.lock().unwrap().as_slice(),
+                [NestedAnswer::Respond(Ok(_))]
+            ),
+            "{op}"
+        );
+        let f = s.forwards.lock().unwrap();
+        let [(_, _, bytes, origin)] = f.as_slice() else {
+            panic!("{op}: {}", f.len())
+        };
+        assert_eq!(bytes, &nested.encode_to_vec(), "{op}");
+        assert_eq!(
+            (origin.provider_code, origin.provider.as_str()),
+            (0x0101, "cp-005")
+        );
+    }
+    for (row, op) in [
+        (export, dispatch::OPERATION_BACKUP_EXPORT_GET),
+        (export, dispatch::OPERATION_BACKUP_OPEN),
+        (export, dispatch::OPERATION_BACKUP_GET),
+        (get, dispatch::OPERATION_BACKUP_EXPORT),
+        (get, dispatch::OPERATION_BACKUP_OPEN),
+        (get, dispatch::OPERATION_BACKUP_GET),
+        (create, dispatch::OPERATION_BACKUP_EXPORT),
+        (create, dispatch::OPERATION_BACKUP_EXPORT_GET),
+    ] {
+        let (_, h, s) = run_nested(
+            row,
+            dispatch::METHOD_METADATA_DISPATCH,
+            metadata_of(&outer_for(row), op).encode_to_vec(),
+            stored(),
+        );
+        assert!(
+            matches!(
+                h.relayed.lock().unwrap().as_slice(),
+                [NestedAnswer::Violation(_)]
+            ),
+            "{} / {op}",
+            row.operation.0
+        );
+        assert!(s.forwards.lock().unwrap().is_empty(), "{op}");
+    }
+}
+
 /// S4.18 T4-1c. ALLOW: the restore create's 202 is answered with `Location` = the request path + `/` + the planned
 /// restore's ID; the get and abort carry `{restore_id}` as field 6. DENY: a 202 naming no restore is outcome unknown
 /// (the key fingerprint), never a 202 without its `Location`; a body over the row's 1024 bytes is 413 before any
@@ -2718,6 +2787,293 @@ fn s418_t41_the_restore_202_names_the_restore_in_location() {
             "{method}"
         );
     }
+}
+
+/// The test namespace's checkpoint `[0xC1; 16]` and export `[0xE1; 16]`, as text.
+fn export_ids() -> (String, String) {
+    let ck = nv_stx_types::id::CheckpointId::from_bytes([0xC1; 16])
+        .unwrap()
+        .to_text();
+    let xp = nv_stx_types::id::ExportId::from_bytes([0xE1; 16])
+        .unwrap()
+        .to_text();
+    (ck, xp)
+}
+
+/// Runs one export-route request `method path` as `who` (no body; `key` as its Idempotency-Key) against a CP-005
+/// stand-in answering `answer` after relaying `nested` (built from the request's own outer dispatch when given).
+fn run_export_route(
+    who: &VerifiedClusterSession,
+    method: &str,
+    path: &'static str,
+    key: Option<&'static str>,
+    nested: Option<&str>,
+    answer: DispatchResponse,
+) -> (Result<Routed, Refused>, Arc<Handler>, Arc<Storage>) {
+    let (row, p) = nv_stx_mgmt_api::route::resolve(method, path).unwrap();
+    let input = RouteInput {
+        row,
+        path,
+        params: &p,
+        if_match: Ok(None),
+        idempotency_key: Ok(key),
+        body: b"",
+        query: None,
+    };
+    let nested = nested
+        .and_then(|op| {
+            outer_request(who, &input, &rid(), 0)
+                .ok()
+                .map(|o| metadata_of(&o, op))
+        })
+        .map(|n| vec![n.encode_to_vec()])
+        .unwrap_or_default();
+    let h = Arc::new(Handler {
+        nested,
+        answer: Ok(answer),
+        relayed: Mutex::new(Vec::new()),
+        calls: Mutex::new(0),
+        roles: Mutex::new(Vec::new()),
+        method: dispatch::METHOD_METADATA_DISPATCH,
+    });
+    let s = Arc::new(Storage {
+        forwards: Mutex::new(Vec::new()),
+        answer: Ok(stored()),
+    });
+    let d = ClusterDispatch::new(
+        Arc::clone(&h) as Arc<dyn RouteHandler>,
+        Arc::clone(&s) as Arc<dyn StorageScc>,
+    );
+    (d.run(who, no_reresolve, &input, &rid()), h, s)
+}
+
+/// S4.18 T5-1. ALLOW: the export's 202 is answered with `Location` = the request path with `/export` replaced by
+/// `/exports/{export_id}`, the opened export's URL, and the body as it is. DENY: a 202 naming no export is outcome
+/// unknown (the key fingerprint), never a 202 without its `Location`.
+#[test]
+fn s418_t51_the_export_202_names_the_export_in_location() {
+    let (ck, xp) = export_ids();
+    let base = format!("/v1/namespaces/ns_01h00000000000000000000035/backups/{ck}");
+    let path: &'static str = Box::leak(format!("{base}/export").into_boxed_str());
+    let opened = |body: String| DispatchResponse {
+        status: 202,
+        body: body.into_bytes(),
+        etag_revision: None,
+        audit_ref: vec![0xA5; 40],
+    };
+    let body = format!(
+        r#"{{"export_id":"{xp}","checkpoint_id":"{ck}","snapshot_ts":"7","state":"open"}}"#
+    );
+    let (r, h, _) = run_export_route(
+        &session(),
+        "POST",
+        path,
+        Some(KEY),
+        None,
+        opened(body.clone()),
+    );
+    match r {
+        Ok(Routed::Located(202, b, location)) => {
+            assert_eq!(b, body.into_bytes());
+            assert_eq!(location, format!("{base}/exports/{xp}"));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(*h.roles.lock().unwrap(), [ProviderRole::Backup]);
+    let (r, _, _) = run_export_route(
+        &session(),
+        "POST",
+        path,
+        Some(KEY),
+        None,
+        opened(format!(r#"{{"checkpoint_id":"{ck}","state":"open"}}"#)),
+    );
+    assert!(matches!(r, Err(Refused::Unknown(_))), "{r:?}");
+}
+
+/// S4.18 T5-1 export get, ALLOW: the owner's GET of its own export is dispatched to CP-005 (role `backup`) with the
+/// chain [the session's tenant, the path's namespace] and the checkpoint and export as path parameters, in that order;
+/// no key, no `If-Match`, no body; the nested `metadata.backup.export_get` is relayed to storage once and the 200 view
+/// is answered as it is.
+#[test]
+fn s418_t51_the_export_get_relays_the_owners_own_export_on_the_backup_role() {
+    let (ck, xp) = export_ids();
+    let path: &'static str = Box::leak(
+        format!("/v1/namespaces/ns_01h00000000000000000000035/backups/{ck}/exports/{xp}")
+            .into_boxed_str(),
+    );
+    let (row, p) = nv_stx_mgmt_api::route::resolve("GET", path).unwrap();
+    assert_eq!(row.operation.0, dispatch::OPERATION_BACKUPS_EXPORTS_GET);
+    let o = outer_request(
+        &session(),
+        &RouteInput {
+            row,
+            path,
+            params: &p,
+            if_match: Ok(None),
+            idempotency_key: Ok(None),
+            body: b"",
+            query: None,
+        },
+        &rid(),
+        0,
+    )
+    .unwrap();
+    let kinds: Vec<i32> = o.target_chain.iter().map(|s| s.kind).collect();
+    assert_eq!(
+        kinds,
+        [ScopeKind::Tenant as i32, ScopeKind::Namespace as i32]
+    );
+    assert_eq!(o.target_chain[0].id, TENANT.to_vec());
+    assert_eq!(
+        o.path_params,
+        [
+            dispatch::PathParam {
+                name: "checkpoint_id".into(),
+                value: ck.clone(),
+            },
+            dispatch::PathParam {
+                name: "export_id".into(),
+                value: xp.clone(),
+            },
+        ]
+    );
+    assert!(o.idempotency.is_none() && o.if_match.is_none() && o.body.is_empty());
+    assert!(dispatch::check_request(&o).is_ok());
+    let view = format!(
+        r#"{{"export_id":"{xp}","checkpoint_id":"{ck}","snapshot_ts":"7","export_root":"bak/nvstx-exp/v1/{xp}/","state":"open"}}"#
+    );
+    let answer = DispatchResponse {
+        status: 200,
+        body: view.clone().into_bytes(),
+        etag_revision: None,
+        audit_ref: Vec::new(),
+    };
+    let (r, h, s) = run_export_route(
+        &session(),
+        "GET",
+        path,
+        None,
+        Some(dispatch::OPERATION_BACKUP_EXPORT_GET),
+        answer,
+    );
+    match r {
+        Ok(Routed::Ok(200, b, _)) => assert_eq!(b, view.into_bytes()),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(*h.roles.lock().unwrap(), [ProviderRole::Backup]);
+    assert!(matches!(
+        h.relayed.lock().unwrap().as_slice(),
+        [NestedAnswer::Respond(Ok(_))]
+    ));
+    assert_eq!(s.forwards.lock().unwrap().len(), 1);
+}
+
+/// S4.18 T5-1 export get, DENY (tenancy and role): another tenant's namespace is never named from the path (the chain
+/// is the session's own tenant, so the handler's owner check conceals it); a system principal is refused as on the
+/// backup get, and a checkpoint or export text that is no `CheckpointId`/`ExportId` is the concealed not-found, each
+/// before anything reaches CP-005 or storage; and the same row served on another role relays no nested
+/// `metadata.backup.export_get` (violation, nothing forwarded).
+#[test]
+fn s418_t51_the_export_get_refuses_another_tenant_and_another_role() {
+    let (ck, xp) = export_ids();
+    let at = |ns: &str, ck: &str, xp: &str| -> &'static str {
+        Box::leak(format!("/v1/namespaces/{ns}/backups/{ck}/exports/{xp}").into_boxed_str())
+    };
+    let foreign_ns = "ns_01h000000000000000000000zz";
+    let path = at(foreign_ns, &ck, &xp);
+    let o = with_get(path, |i| outer_request(&session(), i, &rid(), 0)).unwrap();
+    assert_eq!(o.target_chain[0].id, TENANT.to_vec());
+    assert!(
+        o.target_chain
+            .iter()
+            .all(|s| s.kind != ScopeKind::Bucket as i32)
+    );
+    let mut system = session();
+    system.principal_home = PrincipalHome::System;
+    let backup_get = format!("/v1/namespaces/ns_01h00000000000000000000035/backups/{ck}");
+    let backup_get: &'static str = Box::leak(backup_get.into_boxed_str());
+    let backup_refusal =
+        with_get(backup_get, |i| outer_request(&system, i, &rid(), 0)).unwrap_err();
+    let ns = "ns_01h00000000000000000000035";
+    let xp_as_ck = xp.replacen("xp_", "ck_", 1);
+    for (who, path, want) in [
+        (&system, at(ns, &ck, &xp), backup_refusal),
+        (
+            &session(),
+            at(ns, "ck_zzzzzzzzzzzzzzzzzzzzzzzzzz", &xp),
+            Refused::Code(err::ERR_CONCEALED_NOT_FOUND),
+        ),
+        (
+            &session(),
+            at(ns, &ck, "xp_0"),
+            Refused::Code(err::ERR_CONCEALED_NOT_FOUND),
+        ),
+        (
+            &session(),
+            at(ns, &ck, &xp_as_ck),
+            Refused::Code(err::ERR_CONCEALED_NOT_FOUND),
+        ),
+    ] {
+        let (r, h, s) = run_export_route(who, "GET", path, None, None, stored());
+        assert_eq!(r.unwrap_err(), want, "{path}");
+        assert_eq!(*h.calls.lock().unwrap(), 0, "{path}");
+        assert!(s.forwards.lock().unwrap().is_empty(), "{path}");
+    }
+    // the export get row, unchanged but for its role
+    let real = nv_stx_mgmt_api::route::resolve("GET", at(ns, &ck, &xp))
+        .unwrap()
+        .0;
+    let other: &'static RouteSpec = Box::leak(Box::new(RouteSpec {
+        class: RouteClass::ProductDispatch {
+            role: ProviderRole::ProductAdmin,
+        },
+        ..*real
+    }));
+    let path = at(ns, &ck, &xp);
+    let (_, h, s) = with_get(path, |i| {
+        let i = RouteInput { row: other, ..*i };
+        let nested = metadata_of(
+            &outer_request(&session(), &i, &rid(), 0).unwrap(),
+            dispatch::OPERATION_BACKUP_EXPORT_GET,
+        );
+        let h = Arc::new(Handler {
+            nested: vec![nested.encode_to_vec()],
+            answer: Ok(stored()),
+            relayed: Mutex::new(Vec::new()),
+            calls: Mutex::new(0),
+            roles: Mutex::new(Vec::new()),
+            method: dispatch::METHOD_METADATA_DISPATCH,
+        });
+        let s = Arc::new(Storage {
+            forwards: Mutex::new(Vec::new()),
+            answer: Ok(stored()),
+        });
+        let d = ClusterDispatch::new(
+            Arc::clone(&h) as Arc<dyn RouteHandler>,
+            Arc::clone(&s) as Arc<dyn StorageScc>,
+        );
+        (d.run(&session(), no_reresolve, &i, &rid()), h, s)
+    });
+    assert!(matches!(
+        h.relayed.lock().unwrap().as_slice(),
+        [NestedAnswer::Violation(_)]
+    ));
+    assert!(s.forwards.lock().unwrap().is_empty());
+}
+
+/// Runs `f` on the GET of `path` as a client sends it: no key, no `If-Match`, no body.
+fn with_get<T>(path: &'static str, f: impl FnOnce(&RouteInput<'_>) -> T) -> T {
+    let (row, p) = nv_stx_mgmt_api::route::resolve("GET", path).unwrap();
+    f(&RouteInput {
+        row,
+        path,
+        params: &p,
+        if_match: Ok(None),
+        idempotency_key: Ok(None),
+        body: b"",
+        query: None,
+    })
 }
 
 /// S4.7 slice 5: the `If-Match` rule is the row's. ALLOW: the role-binding create row (`revision: none`) dispatches

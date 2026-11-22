@@ -754,7 +754,8 @@ fn publisher_sites() -> Vec<(String, String, &'static str, String)> {
 /// Sites: `ExecHost::replay_scanned`'s `MdBackground` (the start's crash replay), `SessionExec::put`'s two-sync
 /// `MdPublisher` and its bench `MdBackground` (the one-sync background publication), and `MdBackground::port`'s
 /// `MdPublisher` (route_put.rs), and (S4.18 T2-1c-1) `RepositoryWriter::put`'s `MdPublisher` (repository_write.rs, a
-/// backup writer's repository object, E10 under the writer's switch). A new site fails the count until it is added here. PRESERVE: `ExecHost::build` (behind
+/// backup writer's repository object, E10 under the writer's switch), and (S4.18 T5-1) the export port's `put_object`
+/// `MdPublisher` (recovery_methods/export/product.rs, over the same writer's switch). A new site fails the count until it is added here. PRESERVE: `ExecHost::build` (behind
 /// `new` and `product`) stores `Disabled`, the only `Metering::` constant in the host, so a host built without
 /// `with_metering` meters nothing.
 #[test]
@@ -774,6 +775,11 @@ fn host_wiring_every_exec_host_publisher_carries_the_hosts_metering_switch() {
             ("exec/serve.rs", "put", "MdPublisher"),
             ("exec/serve.rs", "put", "MdBackground"),
             ("exec/serve.rs", "complete_one_sync", "MdBackground"),
+            (
+                "recovery_methods/export/product.rs",
+                "put_object",
+                "MdPublisher"
+            ),
         ],
         "every PUT publisher the product builds, in file order"
     );
@@ -829,6 +835,13 @@ fn host_wiring_every_exec_host_publisher_carries_the_hosts_metering_switch() {
     assert_eq!(
         repository[6], "self.metering",
         "RepositoryWriter::put's MdPublisher must carry its switch"
+    );
+    // (g) S4.18 T5-1: an export package object's publication carries its RepositoryWriter's switch, never a constant
+    let export = top_level(&sites[7].3);
+    assert_eq!(export.len(), 7, "{export:?}");
+    assert_eq!(
+        export[6], "w.metering",
+        "the export port's put_object MdPublisher must carry its writer's switch"
     );
 
     // the host's field: Disabled when built, written only by with_metering, never a constant at a site

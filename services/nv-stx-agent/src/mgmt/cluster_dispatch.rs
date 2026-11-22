@@ -167,7 +167,8 @@ pub(crate) fn policy_read_open(role: ProviderRole, operation: &str) -> bool {
 /// (`dispatch::BOUND_INNER_OPERATIONS`): nv-stx's CP-005 verify-ids ruling, condition 3 (inside an open verify or, S4.18
 /// B5, a policy get only `metadata.backup_policy.get`, and that operation nowhere else), and the same binding for S4.18
 /// T2-1d-3b's `metadata.backup.open` (only inside `namespaces.backups.create`) and `metadata.backup.get` (only inside
-/// `namespaces.backups.get`); every other operation is the allowlists' to judge, as before. A bound inner operation is
+/// `namespaces.backups.get`), and S4.18 T5-1's `metadata.backup.export` and `metadata.backup.export_get` (only inside
+/// `namespaces.backups.export` and `.exports.get`); every other operation is the allowlists' to judge, as before. A bound inner operation is
 /// relayed only on CP-005's session (role `backup`), whatever the outer row says (the policy-read scope's role check,
 /// kept explicit rather than implied by the registry).
 pub(crate) fn nested_metadata_op_ok(role: ProviderRole, outer: &str, operation: &str) -> bool {
@@ -632,6 +633,8 @@ impl ClusterDispatch {
 /// (S4.18 T2-1d-3b) The `POST N/backups` 202 with its `Location`, the opened checkpoint's URL under the request's own
 /// path; every other answer as it is. A 202 naming no `CheckpointId` committed something the caller cannot find:
 /// outcome unknown, reconciled by the key fingerprint (SEAM-20 INV-ERR-13), never a 202 without its `Location`.
+/// (S4.18 T5-1) The `POST N/backups/{checkpoint_id}/export` 202 the same way: the opened export's URL,
+/// `…/backups/{checkpoint_id}/exports/{export_id}`, from the request's own path and the answer's `ExportId`.
 /// (S4.18 T4-1c) The same for `POST N/restores`: its 202 names the `RestoreId`, the `Location` the restore's URL.
 fn located(
     input: &RouteInput<'_>,
@@ -646,31 +649,40 @@ fn located(
     struct Planned {
         restore_id: String,
     }
+    #[derive(serde::Deserialize)]
+    struct ExportOpened {
+        export_id: String,
+    }
     let operation = input.row.operation.0;
     match routed {
         Routed::Ok(202, body, _)
             if operation == dispatch::OPERATION_BACKUPS_CREATE
-                || operation == dispatch::OPERATION_RESTORES_CREATE =>
+                || operation == dispatch::OPERATION_RESTORES_CREATE
+                || operation == dispatch::OPERATION_BACKUPS_EXPORT =>
         {
-            let id = if operation == dispatch::OPERATION_BACKUPS_CREATE {
-                serde_json::from_slice::<Opened>(&body).ok().and_then(|o| {
-                    nv_stx_types::id::CheckpointId::parse_text(&o.checkpoint_id)
-                        .ok()
-                        .map(|c| c.to_text())
-                })
-            } else {
+            let path = input.path.trim_end_matches('/');
+            let url = if operation == dispatch::OPERATION_BACKUPS_CREATE {
+                serde_json::from_slice::<Opened>(&body)
+                    .ok()
+                    .and_then(|o| nv_stx_types::id::CheckpointId::parse_text(&o.checkpoint_id).ok())
+                    .map(|ck| format!("{path}/{}", ck.to_text()))
+            } else if operation == dispatch::OPERATION_RESTORES_CREATE {
                 serde_json::from_slice::<Planned>(&body).ok().and_then(|p| {
                     nv_stx_types::id::RestoreId::parse_text(&p.restore_id)
                         .ok()
-                        .map(|r| r.to_text())
+                        .map(|r| format!("{path}/{}", r.to_text()))
                 })
+            } else {
+                let xp = serde_json::from_slice::<ExportOpened>(&body)
+                    .ok()
+                    .and_then(|o| nv_stx_types::id::ExportId::parse_text(&o.export_id).ok());
+                match (path.strip_suffix("/export"), xp) {
+                    (Some(base), Some(xp)) => Some(format!("{base}/exports/{}", xp.to_text())),
+                    _ => None,
+                }
             };
-            match id {
-                Some(id) => Ok(Routed::Located(
-                    202,
-                    body,
-                    format!("{}/{}", input.path.trim_end_matches('/'), id),
-                )),
+            match url {
+                Some(url) => Ok(Routed::Located(202, body, url)),
                 None => {
                     tracing::error!(
                         operation,
@@ -1360,6 +1372,24 @@ fn tenant_target(
             let r = nv_stx_types::id::RestoreId::parse_text(r)
                 .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
             (chain, Some(("restore_id", r.to_text())))
+        }
+        // (S4.18 T5-1) the export GET rides `{checkpoint_id}` and `{export_id}` as field 6, in that order, the same way:
+        // a text that is no CheckpointId or ExportId is the concealed not-found here, an export of another namespace or
+        // checkpoint is the handler's
+        [("namespace_id", ns), ("checkpoint_id", c), ("export_id", x)] => {
+            let chain = namespace_chain(ns)?;
+            let c = nv_stx_types::id::CheckpointId::parse_text(c)
+                .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+            let x = nv_stx_types::id::ExportId::parse_text(x)
+                .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+            let params = [("checkpoint_id", c.to_text()), ("export_id", x.to_text())]
+                .into_iter()
+                .map(|(name, value)| dispatch::PathParam {
+                    name: name.to_owned(),
+                    value,
+                })
+                .collect();
+            return Ok((chain, params));
         }
         // (q143 PR 3) the bucket-integrity rows keep the chain [tenant, namespace] and ride `{bucket_id}` as field 6 (their
         // handler reads the bucket from field 6, not from a bucket scope): a text that is no BucketId is the concealed

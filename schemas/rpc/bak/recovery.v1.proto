@@ -292,6 +292,173 @@ message Manifest {
   Envelopes envelopes = 24;           // S4.18 T2-1e-2: the signed manifest binds the envelope root
 }
 
+// S4.18 T5-1 export (NXBK kinds 10-12; host methods 0x021B-0x021E)
+// Namespace export, SEAM-24 §3.16 and §3.6 begin_export / export_read; the Export DISPATCH. Method numbers: crates/nv-stx-backup recovery_family (EXPORT, BEGIN_EXPORT, EXPORT_READ, SIGN_EXPORT_MANIFEST,
+// PUT_EXPORT_OBJECT). Package bodies (NXBK kinds 10-12) and their codec: crates/nv-stx-backup export.
+
+// Export (DISPATCH, kernel -> CP-005) request: build the package of the export the kernel opened.
+message ExportRequest {
+  bytes export_id = 1;
+  bytes operation_id = 2;
+}
+
+// Export reply: what CP-005 stored. The kernel records it only after reading the stored manifest back itself.
+message ExportReport {
+  bytes export_id = 1;
+  bytes manifest_digest = 2;          // SHA-256 of the kind-12 body (what the signature covers)
+  uint64 objects = 3;
+  uint64 bytes = 4;                   // payload bytes of every exported object
+}
+
+// BeginExport request.
+message BeginExportRequest {
+  bytes export_id = 1;
+}
+
+// ExportTicket, the BeginExport reply: the export as the kernel opened it, under its Export snapshot lease.
+message ExportTicket {
+  bytes export_id = 1;
+  bytes tenant = 2;
+  bytes namespace = 3;
+  bytes checkpoint_id = 4;            // provenance: the source checkpoint (SEAM-24 L1024)
+  uint64 seq = 5;
+  uint64 barrier_ts = 6;
+  uint64 snapshot_ts = 7;             // the live snapshot the objects are read at
+  bytes profile_id = 8;
+  uint64 profile_version = 9;
+  uint32 trust_class = 10;            // SEAM-02 §3.16 code: 1 trusted-infrastructure, 2 confidential-namespace
+  uint64 expires_at_tso_ms = 11;
+  bytes node = 12;                    // the storage node whose leaf signs the manifest
+}
+
+// ExportRead request; an empty cursor is the start.
+message ExportReadRequest {
+  bytes export_id = 1;
+  bytes cursor = 2;
+  uint32 limit = 3;
+}
+
+// ExportRead page: decoded logical objects, never records, envelopes or RecordIds (INV-BAK-20).
+message ExportPage {
+  repeated ExportObject objects = 1;
+  bytes next_cursor = 2;
+  bool done = 3;
+}
+
+// SignExportManifest request; the reply is a SignManifestAnswer over "nv-stx export-manifest v1" || SHA-256(body).
+message SignExportManifestRequest {
+  bytes export_id = 1;
+  bytes manifest_body = 2;
+}
+
+// PutExportObject request: one package object at `path` under the export's root.
+message PutExportObjectRequest {
+  bytes export_id = 1;
+  string path = 2;                    // "export", "obj/<n:016x>.xo" or "manifest"
+  bytes bytes = 3;
+  bytes sha256 = 4;
+}
+
+// PutExportObject reply.
+message ExportPut {
+  string path = 1;
+  uint64 size = 2;
+  bytes sha256 = 3;
+  string etag = 4;
+}
+
+// §3.16 ExportHeader, the NXBK kind-10 body (path "export").
+message ExportHeader {
+  bytes export_id = 1;
+  bytes tenant = 2;
+  bytes namespace = 3;
+  bytes profile_id = 4;
+  uint64 profile_version = 5;
+  uint32 trust_class = 6;             // SEAM-02 §3.16 code
+  ExportProvenance provenance = 7;
+  ExportScope scope = 8;
+  uint32 content_mode = 9;            // 1 Logical; anything else is refused
+  uint32 export_encryption = 10;      // SEAM-02 §3.11 code; the baseline writes 0x0201 explicit none (OD-BAK-15)
+  ExportWriter writer = 11;
+}
+
+// The source checkpoint and the live snapshot the export read (SEAM-24 L1024; owner ruling Q7(b)).
+message ExportProvenance {
+  bytes checkpoint_id = 1;
+  uint64 seq = 2;
+  uint64 barrier_ts = 3;
+  uint64 snapshot_ts = 4;
+}
+
+// What the operator selected.
+message ExportScope {
+  repeated string buckets = 1;        // empty: every bucket of the namespace
+  uint32 versions = 2;                // 1 current versions only
+}
+
+// Who wrote the package.
+message ExportWriter {
+  bytes provider_release = 1;         // CP-005's admitted release digest (32 bytes)
+  bytes node = 2;                     // the storage node whose service leaf signs the manifest
+}
+
+// One name and value (user metadata, tags, selected rich metadata); no maps, so one byte form.
+message ExportMetaPair {
+  string name = 1;
+  string value = 2;
+}
+
+// Retention as the source held it (informational; the destination applies its own policy, I5).
+message ExportRetentionInfo {
+  uint32 mode = 1;                    // 0 none, 1 Compliance, 2 Governance
+  optional uint64 retain_until_ms = 2;
+  bool legal_hold = 3;
+}
+
+// The §3.16 logical object fields.
+message ExportObjectMeta {
+  string bucket_name = 1;
+  bytes key = 2;                      // the object key's bytes
+  string version_id = 3;
+  uint64 size = 4;
+  bytes sha256 = 5;                   // of the decoded payload
+  string content_type = 6;
+  repeated ExportMetaPair user_metadata = 7;
+  repeated ExportMetaPair tags = 8;
+  repeated ExportMetaPair rich_metadata = 9;
+  optional bytes acl_descriptor_export = 10;   // informational
+  optional ExportRetentionInfo retention_info = 11;  // informational
+}
+
+// §3.16 kind-11 body (path "obj/<n:016x>.xo"): the object and its decoded payload frames, in order.
+message ExportObject {
+  ExportObjectMeta meta = 1;
+  repeated bytes frames = 2;
+}
+
+// One manifest entry: a stored kind-11 container.
+message ExportManifestEntry {
+  string path = 1;
+  bytes sha256 = 2;                   // of the stored container bytes
+  uint64 size = 3;
+  string bucket_name = 4;             // the object's bucket; one of ExportManifest.buckets
+}
+
+// §3.16 kind-12 body (path "manifest"), signed by storage's service leaf over
+// "nv-stx export-manifest v1" || SHA-256(these bytes).
+message ExportManifest {
+  bytes export_id = 1;
+  bytes tenant = 2;
+  bytes namespace = 3;
+  bytes header_sha256 = 4;            // of the stored kind-10 container
+  uint64 header_size = 5;
+  repeated ExportManifestEntry entries = 6;   // obj/0..count-1 in order
+  uint64 count = 7;
+  uint64 payload_bytes = 8;
+  bytes merkle_root = 9;              // §3.10.3 over the entries' encodings
+  repeated string buckets = 10;       // strictly ascending; exactly the set of entries[].bucket_name
+}
+
 // §3.10.1 `repository` object body (NXBK kind 1, §3.3's RepositoryDescriptor meaning), S4.18: written once by the
 // storage kernel at the repository's first accepted checkpoint (activation), through the seal's writer, put if absent;
 // the container is signed by storage's service leaf (generic NXBK trailer input) and names the same tenant, namespace
