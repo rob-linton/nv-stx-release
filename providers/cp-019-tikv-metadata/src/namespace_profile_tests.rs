@@ -40,6 +40,7 @@ use nv_stx_metadata::records::tenant_record::{
 use nv_stx_types::id::{OutboxEventId, PrincipalId};
 use nv_stx_types::profile::{MetadataValueProtection, TrustClass};
 
+/// A selected encryption default the writer admits (S4.10b): the built-in CP-011 release, AES-256-GCM v1, no settings.
 pub(super) fn selected() -> EncryptionDefaultBody {
     let pr = |id: &str| {
         Some(ProfileRefBody {
@@ -49,15 +50,13 @@ pub(super) fn selected() -> EncryptionDefaultBody {
     };
     EncryptionDefaultBody {
         kind: ENCRYPTION_KIND_SELECTED,
-        provider: Some(ProviderRefBody {
-            package: vec![0x40; 16],
-            release: vec![0x41; 16],
-            release_digest: vec![0xD7; 32],
-        }),
+        provider: Some(ProviderRefBody::of(
+            &nv_stx_types::profile::BUILTIN_CP011_PROVIDER,
+        )),
         suite_code: 0x0202,
         suite_version: 1,
-        settings: vec![0xA0],
-        settings_digest: vec![0x5E; 32],
+        settings: Vec::new(),
+        settings_digest: nv_stx_types::profile::BUILTIN_CP011_SETTINGS_DIGEST.to_vec(),
         key_authority: Some(KeyAuthorityRefBody {
             authority: vec![0x62; 16],
             custody: pr("kms-custody-dedicated-dpu"),
@@ -1193,3 +1192,6 @@ mod bucket_integrity;
 // S4.8 task 3 slice B: the compression default, from the forwarded update to the new bucket's context
 #[path = "namespace_profile_compression_tests.rs"]
 mod compression;
+// S4.10b: a selected encryption default, from the forwarded update to the new bucket's 0xC1 row
+#[path = "namespace_profile_encryption_tests.rs"]
+mod encryption;

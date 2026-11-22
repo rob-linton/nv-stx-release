@@ -1305,12 +1305,40 @@ pub(crate) fn admit_compression(
         .map_err(|e| e.code())
 }
 
+/// (S4.10b) Whether this build may write `body`'s encryption default: `none` always; a selected profile only when this
+/// build links CP-011 (`linked`, feature `provider-cp-011`, an rlib until OD-EXT-03) and the selection is the built-in
+/// one (CP-019's `admit_encryption`, which its writer runs again). A refusal comes before the grant, so nothing is read
+/// or written.
+///
+/// # Errors
+/// `EXT_PROVIDER_MISSING` for a selected profile in a build without CP-011 or of another provider release;
+/// `ERR_UNSUPPORTED` for another suite or settings of the built-in release; `ERR_MALFORMED_MESSAGE` for a default its
+/// rules refuse.
+pub(crate) fn admit_encryption(
+    body: &nv_stx_metadata::records::namespace_security_profile::DefaultsUpdate,
+    linked: bool,
+) -> Result<(), ErrorCode> {
+    let (default, _) = body
+        .encryption
+        .selection()
+        .map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
+    if matches!(default, nv_stx_types::profile::EncryptionDefault::None) {
+        return Ok(());
+    }
+    // SEAM-02 INV-DM-16: a selected provider this build does not link is refused, never written as if it were
+    if !linked {
+        tracing::info!("profile update refused: this build does not link the encryption provider");
+        return Err(nv_stx_errors::ext::EXT_PROVIDER_MISSING);
+    }
+    nv_stx_cp_019_tikv_metadata::namespace_profile::admit_encryption(&default).map_err(|e| e.code())
+}
+
 /// `request`'s [`UpdateInput`].
 ///
 /// # Errors
 /// `ERR_MALFORMED_MESSAGE` for a target chain other than `[tenant, namespace]`, an absent or malformed principal
 /// (field 4) or idempotency binding (field 9), or a body the record's codec refuses; `ERR_PRECONDITION_REQUIRED`
-/// without `If-Match`; [`admit_compression`]'s refusals.
+/// without `If-Match`; [`admit_compression`]'s and [`admit_encryption`]'s refusals.
 fn update_input(request: &DispatchRequest) -> Result<UpdateInput, ErrorCode> {
     let scope = chain_scope(&request.target_chain).ok_or(err::ERR_MALFORMED_MESSAGE)?;
     // fields 4 and 9 (SEAM-17 §3.2.1): the agent fills both on this route; without them nothing is attributable or
@@ -1323,6 +1351,7 @@ fn update_input(request: &DispatchRequest) -> Result<UpdateInput, ErrorCode> {
         nv_stx_metadata::records::namespace_security_profile::decode_defaults_update(&request.body)
             .map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
     admit_compression(&body, cfg!(feature = "provider-cp-010"))?;
+    admit_encryption(&body, cfg!(feature = "provider-cp-011"))?;
     Ok(UpdateInput {
         scope,
         caller,

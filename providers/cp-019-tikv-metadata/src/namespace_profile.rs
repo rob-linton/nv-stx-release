@@ -41,6 +41,10 @@
 //!   host links statically ([`admit_compression`]: `EXT_PROVIDER_MISSING` for any other provider, `ERR_UNSUPPORTED`
 //!   for another codec of it), and a version selecting both compression and encryption is refused `ERR_UNSUPPORTED`;
 //!   both before anything is written.
+//! - **Encryption default** (S4.10b; the owners' M2 met by S4.10a's `0xC1` row). A selected encryption default is
+//!   admitted only if it is the release of CP-011 the host links statically, with AES-256-GCM v1 and no settings
+//!   ([`admit_encryption`]: `EXT_PROVIDER_MISSING` for any other provider, `ERR_UNSUPPORTED` for another suite or
+//!   settings), before anything is written. Registering its security domain with the KMS is not done here.
 
 use nv_stx_errors::{ErrorCode, NvStxError, auz, err, ext, md};
 use nv_stx_metadata::authority::{
@@ -57,9 +61,11 @@ use nv_stx_metadata::records::tenant_record::{TENANT_ACTIVE, TenantRecord};
 use nv_stx_types::error::DomainError;
 use nv_stx_types::id::PrincipalId;
 use nv_stx_types::profile::{
-    BUILTIN_CP010_CODEC, BUILTIN_CP010_PROVIDER, CodecSelection, EncryptionDefault,
-    MetadataValueProtection, Selection, TrustClass,
+    BUILTIN_CP010_CODEC, BUILTIN_CP010_PROVIDER, BUILTIN_CP011_PROVIDER,
+    BUILTIN_CP011_SETTINGS_DIGEST, CodecSelection, EncryptionDefault, MetadataValueProtection,
+    Selection, TrustClass,
 };
+use nv_stx_types::repr::ENCRYPTION_AES_256_GCM;
 
 /// (S4.8 task 3) Whether a namespace may name `selection` as its compression default: `none` always; a selected codec
 /// only if it is the release of CP-010 the host links statically, writing the codec it writes.
@@ -89,6 +95,39 @@ pub fn admit_compression(selection: &Selection<CodecSelection>) -> Result<(), Md
             codec = c.codec().code,
             version = c.codec().version,
             "namespace profile write refused: the built-in compression provider does not write this codec"
+        );
+        return Err(NvStxError::builder(err::ERR_UNSUPPORTED).build());
+    }
+    Ok(())
+}
+
+/// (S4.10b) Whether a namespace may name `default` as its encryption default: `none` always; a selected profile only if
+/// its provider is the release of CP-011 the host links statically, with the suite it seals (AES-256-GCM v1) and its
+/// settings (none: empty, with their digest). The interim of [`admit_compression`], for the same reason: no admission
+/// set (0xC0 field 11) is written yet. Storage also refuses it in a build that does not link CP-011 (`scc_metadata`).
+///
+/// # Errors
+/// `EXT_PROVIDER_MISSING` for any other provider release; `ERR_UNSUPPORTED` for the built-in release with another suite
+/// or with settings.
+pub fn admit_encryption(default: &EncryptionDefault) -> Result<(), MdError> {
+    let EncryptionDefault::Selected(p) = default else {
+        return Ok(());
+    };
+    // SEAM-02 INV-DM-16: a selected provider that is not installed is refused, never written as if it were
+    if p.provider != BUILTIN_CP011_PROVIDER {
+        tracing::info!("namespace profile write refused: the encryption provider is not installed");
+        return Err(NvStxError::builder(ext::EXT_PROVIDER_MISSING).build());
+    }
+    let suite = p.suite.tag();
+    if suite.code != ENCRYPTION_AES_256_GCM
+        || suite.version != 1
+        || !p.settings.as_bytes().is_empty()
+        || p.settings_digest != BUILTIN_CP011_SETTINGS_DIGEST
+    {
+        tracing::info!(
+            code = suite.code,
+            version = suite.version,
+            "namespace profile write refused: the built-in encryption provider does not take this suite or settings"
         );
         return Err(NvStxError::builder(err::ERR_UNSUPPORTED).build());
     }
@@ -231,6 +270,8 @@ impl<F: FnOnce(u64, u64) -> Result<(OutboxEventDraft, [u8; 16]), MdError> + Send
 /// - `MD_VALUE_MALFORMED`: `defaults` fails the record's checks, or a stored row fails its read; nothing is written.
 /// - (S4.8 task 3, [`admit_compression`]) `EXT_PROVIDER_MISSING` / `ERR_UNSUPPORTED` for a compression selection the
 ///   host does not link; `ERR_UNSUPPORTED` for a version selecting compression and encryption; nothing is written.
+/// - (S4.10b, [`admit_encryption`]) `EXT_PROVIDER_MISSING` / `ERR_UNSUPPORTED` for an encryption selection the host does
+///   not link; nothing is written.
 /// - (S4.15 MV-b, [`next_protection`]) `DM_IMMUTABLE` for a `protection` selection that changes the stored one;
 ///   `DM_PROFILE_UNSUPPORTED` for sealing under the confidential class; nothing is written.
 /// - the audit closure's refusal; `emit`'s (`MD_KEY_MALFORMED` for a partition outside the scope's); nothing written.
@@ -584,12 +625,13 @@ struct NextProfile {
 }
 
 /// (S4.8 task 3) The next version's body: `defaults`' encryption, its compression or (`None`) the stored profile's, and
-/// `protection`. A named compression selection must pass [`admit_compression`]; a body selecting both compression and
-/// encryption is refused; the body passes the record's own rules. All before anything is written.
+/// `protection`. A named compression selection must pass [`admit_compression`], the encryption default
+/// [`admit_encryption`] (S4.10b); a body selecting both compression and encryption is refused; the body passes the
+/// record's own rules. All before anything is written.
 ///
 /// # Errors
-/// [`admit_compression`]'s; `ERR_UNSUPPORTED` for compression with encryption; `MD_VALUE_MALFORMED` for a body the
-/// record's rules refuse.
+/// [`admit_compression`]'s and [`admit_encryption`]'s; `ERR_UNSUPPORTED` for compression with encryption;
+/// `MD_VALUE_MALFORMED` for a body the record's rules refuse.
 pub fn next_profile(
     stored: Option<&NamespaceSecurityProfile>,
     version: u64,
@@ -613,6 +655,8 @@ pub fn next_profile(
         .with_compression(compression);
     // fail closed before any write: the defaults must decode as the record's reader will (nv-stx5 condition 7)
     let (encryption, _) = row.encryption_default().map_err(MdError::from)?;
+    // (S4.10b) the default named is always this update's own (no keep): admitted like a compression selection
+    admit_encryption(&encryption)?;
     let compression = row.compression_default().map_err(MdError::from)?;
     // SEAM-05 INV-IO-09: no write path compresses an encrypted bucket's records yet, so no default selects both
     if matches!(compression, Selection::Selected(_))

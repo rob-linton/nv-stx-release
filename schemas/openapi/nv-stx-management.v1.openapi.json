@@ -1500,7 +1500,7 @@
       },
       "NamespaceSecurityProfileUpdate": {
         "additionalProperties": false,
-        "description": "PATCH /v1/namespaces/{namespace_id}/security-profile (KMS 2e (ii-a2), API-B14; SEAM-02 NamespaceSecurityProfile): the namespace's default encryption. kind none is explicit no encryption; selected is refused 501 at the handler until a later slice. (S4.8 task 3) compression_default, optional, is the default compression of buckets created afterwards: kind none, or kind selected with the provider release (SEAM-02 ProviderRef: package, release and release_digest in their text forms), codec and codec_version; absent keeps the stored default. A selected provider other than the release of CP-010 the host links statically is refused EXT_PROVIDER_MISSING (also in a build that does not link it), another codec of it ERR_UNSUPPORTED, compression with encryption ERR_UNSUPPORTED; nothing is stored. The row is ProductDispatch(ProductAdmin) at cluster authority: on this host it answers 501 ERR_FEATURE_PLANNED until the agent's dispatch to CP-023 ships",
+        "description": "PATCH /v1/namespaces/{namespace_id}/security-profile (KMS 2e (ii-a2), API-B14; SEAM-02 NamespaceSecurityProfile): the namespace's default encryption. kind none is explicit no encryption. (S4.10b) kind selected makes buckets created afterwards encrypted: the provider release (SEAM-02 ProviderRef in its text forms), suite and suite_version, key_authority (a KeyAuthorityId and its custody and transport ProfileRefs) and security_domain_id (the SecurityDomainId new buckets join), all required. A provider other than the release of CP-011 the host links statically is refused EXT_PROVIDER_MISSING (also in a build that does not link it), another suite ERR_UNSUPPORTED, a missing or zero security domain MGT_FIELD_INVALID, encryption with a selected compression_default ERR_UNSUPPORTED; nothing is stored. CP-011 takes no settings. The security domain is not registered with the KMS by this route. (S4.8 task 3) compression_default, optional, is the default compression of buckets created afterwards: kind none, or kind selected with the provider release (SEAM-02 ProviderRef: package, release and release_digest in their text forms), codec and codec_version; absent keeps the stored default. A selected provider other than the release of CP-010 the host links statically is refused EXT_PROVIDER_MISSING (also in a build that does not link it), another codec of it ERR_UNSUPPORTED, compression with encryption ERR_UNSUPPORTED; nothing is stored. The row is ProductDispatch(ProductAdmin) at cluster authority: on this host it answers 501 ERR_FEATURE_PLANNED until the agent's dispatch to CP-023 ships",
         "properties": {
           "compression_default": {
             "additionalProperties": false,
@@ -1540,7 +1540,60 @@
           },
           "encryption_default": {
             "additionalProperties": false,
-            "properties": { "kind": { "enum": ["none", "selected"], "type": "string" } },
+            "properties": {
+              "key_authority": {
+                "additionalProperties": false,
+                "properties": {
+                  "authority": { "pattern": "^ka_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+                  "custody": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "id": { "pattern": "^[a-z0-9-]{1,63}$", "type": "string" },
+                      "version": { "maximum": 65535, "minimum": 0, "type": "integer" }
+                    },
+                    "required": ["id", "version"],
+                    "type": "object"
+                  },
+                  "transport": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "id": { "pattern": "^[a-z0-9-]{1,63}$", "type": "string" },
+                      "version": { "maximum": 65535, "minimum": 0, "type": "integer" }
+                    },
+                    "required": ["id", "version"],
+                    "type": "object"
+                  }
+                },
+                "required": ["authority", "custody", "transport"],
+                "type": "object"
+              },
+              "kind": { "enum": ["none", "selected"], "type": "string" },
+              "provider": {
+                "additionalProperties": false,
+                "properties": {
+                  "package": {
+                    "description": "The built-in CP-011 provider's package, the only value accepted until OD-EXT-03 (nv_stx_types::profile::BUILTIN_CP011_PROVIDER).",
+                    "enum": ["pk_6d29kxy51baxdy3rardv24k2j0"],
+                    "type": "string"
+                  },
+                  "release": {
+                    "description": "The built-in CP-011 provider's release, the only value accepted until OD-EXT-03.",
+                    "enum": ["rl_1wn2ft1gbrvcas2r2mhhm2py7z"],
+                    "type": "string"
+                  },
+                  "release_digest": {
+                    "description": "The built-in CP-011 provider's release digest, the only value accepted until OD-EXT-03.",
+                    "enum": ["sha256:2a97eac09f654740c9e1e4e1f688a95eb0a8ae37a641d7f5023ae947fdc837ef"],
+                    "type": "string"
+                  }
+                },
+                "required": ["package", "release", "release_digest"],
+                "type": "object"
+              },
+              "security_domain_id": { "pattern": "^sd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+              "suite": { "enum": ["aes-256-gcm"], "type": "string" },
+              "suite_version": { "enum": [1], "type": "integer" }
+            },
             "required": ["kind"],
             "type": "object"
           }
@@ -1550,7 +1603,7 @@
       },
       "NamespaceSecurityProfileView": {
         "additionalProperties": false,
-        "description": "A namespace's security profile as recorded (KMS 2e (ii-a2), API-B14): its ID, its default encryption and its revision, the SEAM-17 §3.4 Revision as a JSON decimal string. (S4.8 task 3) compression_default, the kind of the compression default the version was written with, is present when the request named one",
+        "description": "A namespace's security profile as recorded (KMS 2e (ii-a2), API-B14): its ID, its default encryption and its revision, the SEAM-17 §3.4 Revision as a JSON decimal string. (S4.10b) encryption_default.kind is the kind the version was written with. (S4.8 task 3) compression_default, the kind of the compression default the version was written with, is present when the request named one",
         "properties": {
           "compression_default": {
             "additionalProperties": false,
@@ -7410,7 +7463,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "Set a namespace's default encryption (KMS 2e (ii-a2); SEAM-02 NamespaceSecurityProfile; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). On agent.mgmt.cluster, which has no session verifier yet, every request fails closed with 503 AUZ_DEPENDENCY_UNAVAILABLE before routing (OD-MGT-27: no route answers before authentication); once a verifier exists the row answers 501 ERR_FEATURE_PLANNED until the agent's dispatch to CP-023 ships (INV-MGT-34). encryption_default selected is refused 501 until a later slice. If-Match is required (428 missing, 412 stale) and so is Idempotency-Key",
+        "summary": "Set a namespace's default encryption (KMS 2e (ii-a2); SEAM-02 NamespaceSecurityProfile; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). On agent.mgmt.cluster, which has no session verifier yet, every request fails closed with 503 AUZ_DEPENDENCY_UNAVAILABLE before routing (OD-MGT-27: no route answers before authentication); once a verifier exists the row answers 501 ERR_FEATURE_PLANNED until the agent's dispatch to CP-023 ships (INV-MGT-34). encryption_default selected (S4.10b) takes the release of CP-011 the host links statically only; any other provider is refused EXT_PROVIDER_MISSING. If-Match is required (428 missing, 412 stale) and so is Idempotency-Key",
         "x-nv-stx-action": "mgmt:namespaces.security_profile.update",
         "x-nv-stx-authority": ["cluster"],
         "x-nv-stx-channel-delegable": false,
