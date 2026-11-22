@@ -2432,6 +2432,76 @@ fn outbox_class_page_keeps_one_class_and_reports_how_far_it_read() {
     assert_eq!((p.events.len(), p.through, p.more), (0, 4, false));
 }
 
+/// (S3.9 slice 5a, SEAM-03 owner ruling (ii) point 2) An `Unknown` row (a well-formed type of a class this binary
+/// does not register, which now decodes) is passed unseen by every read, while the read still reports it covered:
+/// - DENY delivery: a consumer registered for every class (`classes` empty) never receives it;
+/// - DENY class filter: no class filter matches it, not even one naming every registered class, and a consumer row
+///   cannot register its name (R2 refuses an unregistered class_filter name);
+/// - DENY LB stream: the LB's two classes never match it, and it has no `EventClass`, so no `InvalidationEvent` (whose
+///   class is an `EventClass` that `check_batch` requires `streams_to_lb`) can carry it.
+#[test]
+fn an_unknown_row_is_never_delivered_matched_or_streamed() {
+    use crate::records::outbox::{OutboxConsumer, OutboxType, type_of};
+    let ev = |order: u64, ty: &str| {
+        let id = OutboxEventId::from_bytes([u8::try_from(order).unwrap(); 16]).unwrap();
+        (
+            OutboxEventKey {
+                partition: 3,
+                commit_order: order,
+                event: id,
+            },
+            outbox::OutboxEvent {
+                id: id.as_bytes().to_vec(),
+                r#type: ty.to_string(),
+                time_ns: 1,
+                partition: 3,
+                commit_order: order,
+                commit_id: Vec::new(),
+                policy_generation: 1,
+                trace_id: Vec::new(),
+                data: Vec::new(),
+                bytes_through: None,
+            },
+        )
+    };
+    const LATER: &str = "nvstx.some-later-class.v1";
+    assert_eq!(
+        type_of(LATER),
+        Some(OutboxType::Unknown("some-later-class"))
+    );
+    let routing = outbox::event_type(EventClass::RoutingInvalidate);
+    let run = vec![ev(5, LATER), ev(6, &routing), ev(7, LATER)];
+    // delivery: a consumer of every class gets only the registered row, and the read covered both unknown rows
+    let p = outbox_classes_page(run.clone(), 4, 8, &[]);
+    let orders: Vec<u64> = p.events.iter().map(|(k, _)| k.commit_order).collect();
+    assert_eq!((orders, p.through), (vec![6], 7));
+    // class filter: even every registered class at once never matches it
+    let p = outbox_classes_page(run.clone(), 4, 8, EventClass::ALL);
+    let orders: Vec<u64> = p.events.iter().map(|(k, _)| k.commit_order).collect();
+    assert_eq!(orders, vec![6]);
+    let consumer = OutboxConsumer {
+        bytes_acked: None,
+        consumer_id: "later".into(),
+        mandatory: false,
+        class_filter: vec!["some-later-class".into()],
+        max_evidence_version: 0,
+        acked_order: 0,
+        consumer_fence: 1,
+        updated_ns: 1,
+    };
+    assert!(crate::records::publication::encode_body(&consumer).is_err());
+    // LB stream: its two classes never match it, and it names no EventClass an InvalidationEvent could carry
+    let lb: Vec<EventClass> = EventClass::ALL
+        .iter()
+        .copied()
+        .filter(|c| c.streams_to_lb())
+        .collect();
+    let p = outbox_classes_page(run, 4, 8, &lb);
+    let orders: Vec<u64> = p.events.iter().map(|(k, _)| k.commit_order).collect();
+    assert_eq!((orders, p.through), (vec![6], 7));
+    assert_eq!(outbox::class_of(LATER), None);
+}
+
 /// Slice 2c: a `GuardedTxn` without a range read (this test double) refuses both reads with `ERR_FEATURE_DISABLED`,
 /// never an empty answer (INV-MD-19).
 #[test]
@@ -3735,8 +3805,12 @@ fn s432_s6r_c_l1_a_protection_audit_commit_lands_its_event_and_head_move_togethe
         assert_eq!(stored_head().unwrap().0, want + 1);
     }
     let before = rows();
-    // DENY: the event alone (inserted at the head's next order, the head never moved)
+    // DENY: the event alone (inserted at the head's next order, read first as emit does; the head never moved)
     let mut t = begin();
+    let read = block_on(t.get_for_update::<outbox::OutboxPartitionHead>(&head_key))
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.record.next_order, 3);
     let ev = rows_lost_draft(&s, 0x63, 156);
     let body = outbox::OutboxEvent {
         id: ev.event_id.as_bytes().to_vec(),

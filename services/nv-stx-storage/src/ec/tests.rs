@@ -388,3 +388,44 @@ fn the_key_off_never_calls_the_loader() {
     let e = at_start(Some(l), None).unwrap_err();
     assert!(e.contains("no parity coder"), "{e}");
 }
+
+/// S4.32 S5 (XO, 22 Nov 2026): the start-up protection line. Without `ec_layout`, one copy on this node and no pool or
+/// server loss tolerated; with `4+2` (parsed as the operator writes it) and `2+1`, the configured k and m, `m + 1`
+/// copies of an uncoded body (Rob q125) and `m` pool losses, still on this node with no server loss tolerated. The
+/// message the S6.29 kit greps for is pinned.
+#[test]
+fn s432_s5_the_startup_line_names_the_protection_in_effect() {
+    use super::{PROTECTION_LINE, Protection, protection};
+    assert_eq!(PROTECTION_LINE, "storage protection in effect");
+    assert_eq!(
+        protection(None),
+        Protection {
+            layout: "copies",
+            copies: 1,
+            ec_k: 0,
+            ec_m: 0,
+            pools_tolerated: 0,
+            servers_tolerated: 0,
+            domain: "node",
+        }
+    );
+    let four_two = parse_layout("4+2", true, 6).unwrap();
+    assert_eq!(
+        protection(Some(four_two)),
+        Protection {
+            layout: "ec",
+            copies: 3,
+            ec_k: 4,
+            ec_m: 2,
+            pools_tolerated: 2,
+            servers_tolerated: 0,
+            domain: "node",
+        }
+    );
+    let p = protection(Some(EcLayout { k: 2, m: 1 }));
+    assert_eq!(
+        (p.layout, p.copies, p.ec_k, p.ec_m, p.pools_tolerated),
+        ("ec", 2, 2, 1, 1)
+    );
+    assert_eq!((p.servers_tolerated, p.domain), (0, "node"));
+}

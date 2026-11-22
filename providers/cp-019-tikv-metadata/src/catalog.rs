@@ -344,6 +344,17 @@ impl ProductStandIns {
         self.catalog().map(|c| c.tenant_namespaces(tenant))
     }
 
+    /// (S4.20 P1b-2a, the XO's ruling and SEAM-03 owner nv-stx5's R1 of 19 November 2026) The namespaces the verified
+    /// catalog assigns `node` (`assignments[]`), in file order: the only namespaces a product start registers a pinned
+    /// outbox consumer in. Empty without a catalog or for a node it does not assign, never a wildcard.
+    // SEAM-03 INV-MD-61 OD-MD-29: the same rows `is_assigned` answers from, never a wider set
+    #[must_use]
+    pub fn assigned_namespaces(&self, node: &nv_stx_types::id::NodeId) -> Vec<NamespaceScope> {
+        self.catalog()
+            .map(|c| c.assigned_namespaces(node))
+            .unwrap_or_default()
+    }
+
     /// (S4.19 T1 slice 6, a system caller's `namespaces.get`) The tenants the verified catalog lists `namespace` under
     /// (`namespaces[]` rows of that namespace ID, in file order; empty for a namespace it does not list); `None` without
     /// a catalog, and the system namespace read then fails closed.

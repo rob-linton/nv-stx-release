@@ -163,6 +163,9 @@ pub const CODES: &[(u32, &str)] = &[
     // S2.11 slice 3 (nv-stx3 as SEAM-18 owner, 18 November 2026): the card op
     // dev.profiles.start over the console channel, the action of its tel.profile.created record (not a registry row)
     (123, "dev.profiles.start"),
+    // S3.9 slice 5 (the XO's number, 18 November 2026): POST /v1/namespaces/{namespace_id}/jobs, the action of its
+    // mgt.namespace.job_requested record. 116-123 are held by other lanes.
+    (124, "namespaces.jobs.create"),
     // S4.19 T3 user grant (nv-stx3's SEAM-17 ledger, 18 November 2026): PATCH /v1/tenants/{tenant_id}/users/{user_id}/
     // limits, its T2 mgt.tenant.limits_updated event's action. 116-125 are held by other lanes.
     (126, "tenants.users.limits.update"),

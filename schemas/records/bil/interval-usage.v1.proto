@@ -1,0 +1,21 @@
+// x-nv-stx-seam: SEAM-25
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-25 §3.12.1 and §3.24 `IntervalUsage` (administrative family 0x16, tenant scope) value body v1, schema_id 0x1903
+// (OD-BIL-12). Key tuple after the family byte: `interval_start_ms:u64`, `meter_ordinal:u16`, `namespace_id`,
+// `bucket_id` (zero if none), `principal_kind:u8`, `principal_id` (zero if anonymous). Mutable while the interval is
+// open, immutable after close (INV-BIL-32). Rust: `nv_stx_billing::records`.
+//
+// For a level meter (`storage.*`), `quantity` is intake's partial integral Σ δ_e × (t1 − t_e) over the lifecycle
+// deltas of the interval, and `level_delta` is Σ δ_e; the closer adds L_open × (t1 − t0) when it closes the interval
+// (§3.12.1). For a counter meter, `quantity` is Σ delta of the applied checkpoints and `level_delta` is 0.
+// `quantity` is a canonical exact integer string (`0` or `-?[1-9][0-9]*`, i128), never a float (INV-BIL-06); any
+// other spelling is refused (MD_VALUE_MALFORMED).
+syntax = "proto3";
+
+package nvstx.bil.v1;
+
+message IntervalUsage {
+  string quantity = 1;                       // exact i128 in the meter's base unit, canonical decimal
+  sint64 level_delta = 2;                    // level meters: Σ δ in the interval; counter meters: 0
+}

@@ -325,6 +325,16 @@
       "data_access": false
     },
     {
+      "id": "mgmt:namespaces.jobs.create",
+      "plane": "mgmt",
+      "scope_kind": "namespace",
+      "system_only": false,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
+    },
+    {
       "id": "mgmt:tenants.namespaces.create",
       "plane": "mgmt",
       "scope_kind": "system",

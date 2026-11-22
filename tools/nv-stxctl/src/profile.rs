@@ -21,7 +21,7 @@
 //!   the authority on the wire, so a flag that differs from the profile's is a usage error. This build serves node
 //!   and console authority ([`crate::console`], WP-D1-14; S7-R8): each takes only its own verbs, decided before any
 //!   connection. At `cluster` authority (S4.21) it serves only `racks snapshot`, `racks watch`, `metrics` (S4.22),
-//!   the broker verbs, `api call` of a
+//!   `usage metered` (S4.20 P1b-3c1), the broker verbs, `api call` of a
 //!   cluster-authority registry row and the password `login` that opens their session, over the node transport's
 //!   endpoint, CA file and token rules (a cluster profile's `ca_file` is the serving node's MK until SEAM-13
 //!   OD-ID-23's cluster leaf exists); every other verb and an `api call` of a node-only row are refused there, and
@@ -534,7 +534,8 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
         (None, None) => Authority::Node,
     };
     // S7-R4, S7-R8: this build serves node and console authority, and at cluster authority only the S4.21 racks verbs,
-    // the S4.2 broker verbs (XO ruling A, 17 November 2026: search, index list, bucket versions), the S4.19 inventory
+    // the S4.2 broker verbs (XO ruling A, 17 November 2026: search, index list, bucket versions), (S3.9 slice 5) `job
+    // reprocess`, the S4.19 inventory
     // verbs (tenant, namespace, bucket and user show and list), the S2.19 slice 11 namespace writes (security-profile
     // set, role-bindings grant|revoke), the S2.19 slice 15 bucket plugin-binding verbs (create, show, enable, disable,
     // config show|set), the S2.19 slice 13 system verbs (membership show|declare|drain|remove, role-bindings grant,
@@ -560,9 +561,11 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
                 | ["tenant", "create", ..]
                 | ["namespace", "restores", ..]
                 | ["metrics"]
+                | ["usage", "metered"]
                 | ["search"]
                 | ["index", "list"]
                 | ["bucket", "versions"]
+                | ["job", "reprocess"]
                 | [
                     "namespace",
                     "security-profile" | "role-bindings" | "backup-policies" | "backups",
@@ -606,9 +609,11 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
             | remote::Command::RestoreAbort { .. }
             | remote::Command::PluginBindingConfigOptions { .. }
             | remote::Command::NsMetrics { .. }
+            | remote::Command::UsageMetered(_)
             | remote::Command::Search(_)
             | remote::Command::IndexList { .. }
             | remote::Command::BucketVersions { .. }
+            | remote::Command::JobReprocess { .. }
             | remote::Command::NsSecurityProfileSet { .. }
             | remote::Command::NsRoleBindingGrant { .. }
             | remote::Command::NsRoleBindingRevoke { .. }
@@ -664,9 +669,11 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
             | remote::Command::RestoreAbort { .. }
             | remote::Command::PluginBindingConfigOptions { .. }
             | remote::Command::NsMetrics { .. }
+            | remote::Command::UsageMetered(_)
             | remote::Command::Search(_)
             | remote::Command::IndexList { .. }
             | remote::Command::BucketVersions { .. }
+            | remote::Command::JobReprocess { .. }
             | remote::Command::NsSecurityProfileSet { .. }
             | remote::Command::NsRoleBindingGrant { .. }
             | remote::Command::NsRoleBindingRevoke { .. }
@@ -719,9 +726,9 @@ const CLUSTER_UNSUPPORTED: &str = "authority cluster is not supported by this nv
                                    list|show|rotate|revoke`, \
                                    `tenant create`, `namespace restores create|show|abort`, `bucket plugin-bindings \
                                    config options`, \
-                                   `metrics`, `search`, `index list`, `bucket versions`, the `tenant`, \
-                                   `namespace`, `bucket` and `user` show and list verbs, `namespace security-profile \
-                                   set`, `namespace role-bindings grant|revoke`, `bucket plugin-bindings \
+                                   `metrics`, `usage metered`, `search`, `index list`, `bucket versions`, \
+                                   `job reprocess`, the `tenant`, `namespace`, `bucket` and `user` show and list verbs, \
+                                   `namespace security-profile set`, `namespace role-bindings grant|revoke`, `bucket plugin-bindings \
                                    create|show|enable|disable|config show|config set`, `system membership \
                                    show|declare|drain|remove`, `system role-bindings grant`, `system \
                                    ingress-groups show|frontend-config|apply`, `system time-policy show|set`, \

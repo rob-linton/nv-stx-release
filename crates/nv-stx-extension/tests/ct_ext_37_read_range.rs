@@ -11,19 +11,30 @@
 //! `EXT_WORKER_RESOURCE_EXCEEDED`; without `source.read` (with `metadata.read`, so a handle is issued) and on
 //! `object.pre-publish` (no byte access, the hook mask) the read is `EXT_CAPABILITY_DENIED`; with no host bytes for
 //! the object it is `EXT_UNSUPPORTED`, never a fake read.
+//!
+//! S3.9 slice 3 (a job reads its committed source version through its lease, `JobLease::read_source`): ALLOW, in an
+//! `object.committed` job holding `source.read`, the reads are answered by the lease (the committed generation the job
+//! names), never by the session's own bytes, at exactly the offsets and lengths the broker checked; a lease that cannot
+//! read sources (`EXT_UNSUPPORTED`) falls back to the session's bytes. DENY: without `source.read` (with
+//! `metadata.read`, so a handle is issued) the read is `EXT_CAPABILITY_DENIED` and the lease is never asked; a hostile
+//! handle or a random offset is refused before the lease is asked; a lease answering short is
+//! `EXT_DEPENDENCY_UNAVAILABLE`, with no `DATA`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // an integration-test file; SEAM-01 §3.11
 
 use std::collections::BTreeMap;
 use std::os::unix::net::UnixDatagram;
+use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
 use nv_stx_extension::broker::handles::MemorySource;
+use nv_stx_extension::broker::job::JobLease;
 use nv_stx_extension::rpc::hello::BrokerOffer;
 use nv_stx_extension::rpc::proto as bp;
 use nv_stx_extension::rpc::session::{BrokerSession, HELLO_DEADLINE};
 use nv_stx_extension::sandbox::peer::ExpectedPeer;
 use nv_stx_extension_api::capability::{CapabilityName, CapabilitySet};
+use nv_stx_extension_api::errors::ExtError;
 use nv_stx_extension_api::hooks::HookId;
 use nv_stx_plugin_sdk_rt::frame::{
     END_STREAM, FrameHeader, FrameType, decode_header, encode_header,
@@ -95,6 +106,9 @@ fn committed(bucket: &str, key: &str, size: u64) -> bp::CommittedInput {
         user_metadata: BTreeMap::new(),
         source_handle: Vec::new(),
         job_handle: Vec::new(),
+        output_grant: Vec::new(),
+        version_seq: 0,
+        version_kind: 0,
     }
 }
 
@@ -400,4 +414,153 @@ fn s32_read_range_needs_source_read_byte_access_and_host_bytes() {
     assert!(!s.is_closed());
     let seen = fake.join().unwrap();
     assert_eq!(seen[0].1, vec![refused("EXT_CAPABILITY_DENIED")]);
+}
+
+/// (S3.9 slice 3) A job's lease as the host's source reader: it answers reads from `body` (`None`: it cannot read
+/// sources, `EXT_UNSUPPORTED`), one byte short when `short`, and records every read it is asked for.
+struct LeaseSource {
+    body: Option<Vec<u8>>,
+    short: bool,
+    asked: Mutex<Vec<(u64, u32)>>,
+}
+
+impl LeaseSource {
+    fn new(body: Option<&[u8]>, short: bool) -> LeaseSource {
+        LeaseSource {
+            body: body.map(<[u8]>::to_vec),
+            short,
+            asked: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn asked(&self) -> Vec<(u64, u32)> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+impl JobLease for LeaseSource {
+    fn heartbeat(&self) -> Result<(), ExtError> {
+        Ok(())
+    }
+
+    fn checkpoint(&self, _: &[u8]) -> Result<(), ExtError> {
+        Ok(())
+    }
+
+    fn read_source(&self, offset: u64, len: u32) -> Result<Vec<u8>, ExtError> {
+        self.asked.lock().unwrap().push((offset, len));
+        let body = self.body.as_ref().ok_or(ExtError::Unsupported)?;
+        let start = usize::try_from(offset).unwrap();
+        let mut end = start + usize::try_from(len).unwrap();
+        if self.short {
+            end -= 1;
+        }
+        Ok(body[start..end].to_vec())
+    }
+}
+
+/// One `object.committed` job invocation of `input` under `lease` in a new session holding `held`, with `source` as
+/// the session's own bytes, against a scripted worker. The job is acknowledged and the session stays open.
+fn job_session(
+    held: &[&str],
+    input: &bp::CommittedInput,
+    lease: &LeaseSource,
+    source: Option<MemorySource>,
+    plan: impl FnMut(usize, &[u8], &[Vec<u8>]) -> Vec<Call> + Send + 'static,
+) -> Vec<Answer> {
+    let (b, fake) = scripted(1, wp::hook_result::Result::Ack(wp::Ack::default()), plan);
+    let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE, &this_process()).unwrap();
+    s.set_host_capabilities(caps(held));
+    if let Some(src) = source {
+        s.set_source_bytes(Box::new(src));
+    }
+    assert_eq!(
+        s.notify_job(
+            hook("object.committed"),
+            ctx(1),
+            input.clone(),
+            Duration::from_secs(5),
+            lease,
+        ),
+        Ok(())
+    );
+    assert!(!s.is_closed(), "no read_range refusal ends the session");
+    fake.join().unwrap().remove(0).1
+}
+
+/// ALLOW (S3.9 slice 3): in a job holding `source.read`, `read_range` reads through the lease, the committed generation
+/// the job names, and never the session's own bytes (here another object's, which must never be answered); the lease
+/// is asked exactly the checked offsets and clamped lengths. DENY in the same invocation: a forged handle and a random
+/// offset are refused before the lease is asked. And a lease that cannot read sources falls back to the session's bytes.
+#[test]
+fn s39_a_jobs_read_range_reads_through_its_lease_after_every_check() {
+    let input = committed("logs", "a", 11);
+    let lease = LeaseSource::new(Some(BODY), false);
+    let seen = job_session(
+        &["source.read"],
+        &input,
+        &lease,
+        Some(MemorySource::new("logs", "a", b"WRONGBYTES!".to_vec())),
+        |_, own, _| {
+            let mut forged = own.to_vec();
+            forged[4] = forged[4].wrapping_add(1);
+            vec![
+                (forged, 0, 4),
+                (own.to_vec(), 4, 4), // not the bytes already read
+                (own.to_vec(), 0, 4),
+                (own.to_vec(), 4, 64), // the rest, clamped to 7 bytes
+                (own.to_vec(), 11, 4), // at the end: nothing, the lease not asked
+            ]
+        },
+    );
+    assert_eq!(
+        seen,
+        vec![
+            refused("EXT_HANDLE_INVALID"),
+            refused("EXT_CAPABILITY_DENIED"),
+            read_ok(b"hell", false),
+            read_ok(b"o world", true),
+            read_ok(b"", true),
+        ]
+    );
+    assert_eq!(
+        lease.asked(),
+        vec![(0, 4), (4, 7)],
+        "only the checked reads"
+    );
+
+    // a lease that reads no sources: the session's own bytes answer (local development)
+    let unsupported = LeaseSource::new(None, false);
+    let seen = job_session(
+        &["source.read"],
+        &input,
+        &unsupported,
+        Some(MemorySource::new("logs", "a", BODY.to_vec())),
+        |_, own, _| vec![(own.to_vec(), 0, 64)],
+    );
+    assert_eq!(seen, vec![read_ok(BODY, true)]);
+    assert_eq!(unsupported.asked(), vec![(0, 11)]);
+}
+
+/// DENY (S3.9 slice 3; the XO's condition: no read without `source.read`): a job holding `metadata.read` but not
+/// `source.read` is given a handle, and its `read_range` is `EXT_CAPABILITY_DENIED` with no bytes; the lease's
+/// `read_source` is never asked (count 0), so no GET is ever issued. A lease that answers one byte short is
+/// `EXT_DEPENDENCY_UNAVAILABLE`, with no `DATA`.
+#[test]
+fn s39_without_source_read_a_jobs_lease_is_never_asked_and_a_short_answer_is_refused() {
+    let input = committed("logs", "a", 11);
+    let lease = LeaseSource::new(Some(BODY), false);
+    let seen = job_session(&["metadata.read"], &input, &lease, None, |_, own, _| {
+        assert_eq!(own.len(), 17, "metadata.read issues the handle");
+        vec![(own.to_vec(), 0, 4), (own.to_vec(), 0, 64)]
+    });
+    assert_eq!(seen, vec![refused("EXT_CAPABILITY_DENIED"); 2]);
+    assert_eq!(lease.asked().len(), 0, "the lease is never asked");
+
+    let short = LeaseSource::new(Some(BODY), true);
+    let seen = job_session(&["source.read"], &input, &short, None, |_, own, _| {
+        vec![(own.to_vec(), 0, 4)]
+    });
+    assert_eq!(seen, vec![refused("EXT_DEPENDENCY_UNAVAILABLE")]);
+    assert_eq!(short.asked(), vec![(0, 4)]);
 }

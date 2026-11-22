@@ -104,6 +104,9 @@ pub(crate) struct Mem {
     on_begin: Mutex<Option<BeginHook>>,
     /// (S2.7 binding read) Each transaction's options as `begin` was asked for them, in order.
     opened: Mutex<Vec<TxnOptions>>,
+    /// (S85) When set, the next write commit fails with this code, after applying its writes when the flag is true (an
+    /// undetermined commit that landed) or without them (one that did not); taken once.
+    fail_write_commit: Mutex<Option<(ErrorCode, bool)>>,
 }
 
 /// A [`Mem::on_begin`] hook: the `begin` count it fires at, and the change.
@@ -116,6 +119,10 @@ impl Mem {
             gated: true,
             ..Self::default()
         }
+    }
+    /// (S85) The next write commit fails with `code`, its writes applied when `applied` (module field doc).
+    pub(crate) fn fail_next_write_commit(&self, code: ErrorCode, applied: bool) {
+        *self.fail_write_commit.lock().unwrap() = Some((code, applied));
     }
     /// (S4.19 T3 orchestration) Runs `f` once, just before the `n`th transaction (1-based, counting every `begin` so
     /// far) begins.
@@ -580,6 +587,7 @@ impl GuardedTxn for MemTxn<'_> {
                     .map(|(h, b)| (h.schema_version, b.as_slice())),
             }
         }))?;
+        let wrote = !self.writes.is_empty();
         let mut rows = self.mem.rows.lock().unwrap();
         let mut staged = rows.clone();
         for w in self.writes {
@@ -604,8 +612,30 @@ impl GuardedTxn for MemTxn<'_> {
                 }
             }
         }
-        *rows = staged;
-        Ok(CommitOutcome::Committed { commit_ts: 2 })
+        // (S85) an injected failure of this commit, its writes applied or not
+        let fail = if wrote {
+            self.mem.fail_write_commit.lock().unwrap().take()
+        } else {
+            None
+        };
+        match fail {
+            Some((code, applied)) => {
+                if applied {
+                    *rows = staged;
+                }
+                // as CP-019's commit: an undetermined commit names the scope's CommitId (INV-ERR-13)
+                match self.scope.self_marked_commit() {
+                    Some(c) if code == md::MD_AMBIGUOUS_COMMIT => {
+                        Err(nv_stx_metadata::authority::ambiguous_commit(c))
+                    }
+                    _ => Err(NvStxError::builder(code).build()),
+                }
+            }
+            None => {
+                *rows = staged;
+                Ok(CommitOutcome::Committed { commit_ts: 2 })
+            }
+        }
     }
     async fn rollback(self) -> Result<(), MdError> {
         Ok(())
@@ -719,6 +749,8 @@ impl MetadataAuthority for Mem {
             || scope.purpose() == nv_stx_metadata::authority::ScopePurpose::IngressGroupsWrite
             // (S3.6 slice 1a) and so does a TenantCreate transaction
             || scope.purpose() == nv_stx_metadata::authority::ScopePurpose::TenantCreate
+            // (S85) and so does a BindingState transaction
+            || scope.purpose() == nv_stx_metadata::authority::ScopePurpose::BindingState
             // (S3.6 slice 1b) and so does a NamespaceCreate transaction
             || scope.purpose() == nv_stx_metadata::authority::ScopePurpose::NamespaceCreate
         {
@@ -2818,6 +2850,11 @@ mod namespace_profile;
 #[cfg(test)]
 #[path = "plugin_binding_tests.rs"]
 mod plugin_binding;
+
+// S85: one binding's private state, BindingState 0x85 (BindingState scope, the real gate)
+#[cfg(test)]
+#[path = "binding_state_tests.rs"]
+mod binding_state;
 
 // S2.7 task 3 slice 1: the forwarded tenant installation create (InstallationAdmin grant scope, T2 audit)
 #[cfg(test)]

@@ -1,0 +1,6 @@
+# UsageBatch (administrative 0x15), tuple namespace_id:id128, cursor_kind:u8, cursor_key:esc, to_position:u64
+# expect: ok
+01 20 01 11 11 11 11 11 11 11 11 11 11 11 11 11
+11 11 11 15 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A 5A 01 61 2F 62 00 FF 63 00 01 00 00 00
+00 00 00 00 05

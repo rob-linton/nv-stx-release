@@ -1416,7 +1416,7 @@ this seam's [PROPOSED] content of SEAM-03's reserved range `0x10`-`0x1F`. Value 
 | `0x18` | LevelCarry | tenant | `namespace_id`, `bucket_id`, `principal_id`, `meter_ordinal:u16` | updated at close |
 | `0x19` | AttributionBoundary | tenant | `namespace_id`, `bucket_id`, `effective_ms:u64` | append-only |
 | `0x1A` | GapRecord | tenant | `namespace_id`, `gap_id` | append-only (resolution is a linked adjustment) |
-| `0x1B` | UsageCorrection | tenant | `interval_start_ms:u64`, `correction_id` | append-only |
+| `0x1B` | UsageCorrection | tenant | `namespace_id`, `interval_start_ms:u64`, `correction_id` | append-only (insert-only); ADMINISTRATIVE domain; namespace in key and value |
 | `0x1C` | Invoice | tenant | `invoice_id` | Draft mutable; Finalized immutable |
 | `0x1D` | InvoiceInputPage | tenant | `invoice_id`, `page:u32` | written once at finalization |
 | `0x1E` | BillingDocument | tenant | `doc_kind:u8` (1 adjustment, 2 credit note, 3 payment record, 4 reconciliation, 5 export), `doc_id` | append-only (export status fields are the only updates) |
