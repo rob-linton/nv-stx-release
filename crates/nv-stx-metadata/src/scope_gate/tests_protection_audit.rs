@@ -47,8 +47,13 @@ enum Shape {
     OtherKind,
 }
 
-/// A SEAM-18 event its codec accepts, of `shape`.
+/// A SEAM-18 event its codec accepts, of `shape`, action 155.
 fn audit(shape: Shape) -> Vec<u8> {
+    audit_action(shape, 155)
+}
+
+/// A SEAM-18 event its codec accepts, of `shape`, with `action`.
+fn audit_action(shape: Shape, action: u32) -> Vec<u8> {
     let scope = tp::TelemetryScope {
         kind: tp::ScopeKind::Namespace as i32,
         tenant_id: tenant().as_bytes().to_vec(),
@@ -108,7 +113,7 @@ fn audit(shape: Shape) -> Vec<u8> {
             scope: Some(scope),
             ..Default::default()
         }),
-        action: 155,
+        action,
         outcome: Some(tp::AuditOutcome {
             outcome: Some(Outcome::Succeeded(tp::Succeeded {})),
         }),
@@ -157,6 +162,32 @@ fn gate() -> (ScopeGate, MetadataScope) {
     (ScopeGate::new(&s).unwrap(), s)
 }
 
+/// A partition head whose next event takes `next_order`, valid under its codec (it names an event past order 1).
+fn head(next_order: u64) -> OutboxPartitionHead {
+    OutboxPartitionHead {
+        next_order,
+        last_event_id: if next_order > 1 {
+            vec![0xE2; 16]
+        } else {
+            Vec::new()
+        },
+        bytes_emitted: Some(64),
+    }
+}
+
+/// Partition 0's head as `emit` reads it: gated, then read as `head(next_order)` at `revision`.
+fn read_head(g: &mut ScopeGate, s: &MetadataScope, next_order: u64, revision: u64) {
+    let k = head_key(0, s);
+    g.get::<OutboxPartitionHead>(&k).unwrap();
+    g.read(
+        &k,
+        Some(&Versioned {
+            record: head(next_order),
+            revision,
+        }),
+    );
+}
+
 #[test]
 fn s432_s6r_c_the_protection_audit_table_is_exactly_the_ruled_set() {
     assert!(restricts(ScopePurpose::ProtectionAudit));
@@ -199,25 +230,19 @@ fn s432_s6r_c_one_rows_lost_event_in_partition_0_is_admitted() {
         Some(&CommitId::from_bytes([0x58; 16]).unwrap())
     );
     assert!(s.principal().is_none());
-    g.get::<OutboxPartitionHead>(&head_key(0, &s)).unwrap();
+    read_head(&mut g, &s, 5, 4);
     g.put(&event_key(0, 5, &s), &rows_lost(), Some(None))
         .unwrap();
-    g.put(
-        &head_key(0, &s),
-        &OutboxPartitionHead::default(),
-        Some(Some(4)),
-    )
-    .unwrap();
-    // an absent head is moved by insert-if-absent, also a compare-and-set
+    g.put(&head_key(0, &s), &head(6), Some(Some(4))).unwrap();
+    g.at_commit().unwrap();
+    // an absent head (read as order 1) is moved by insert-if-absent, also a compare-and-set
     let (mut g, s) = gate();
-    g.put(
-        &head_key(0, &s),
-        &OutboxPartitionHead::default(),
-        Some(None),
-    )
-    .unwrap();
+    g.get::<OutboxPartitionHead>(&head_key(0, &s)).unwrap();
+    g.read::<OutboxPartitionHead>(&head_key(0, &s), None);
+    g.put(&head_key(0, &s), &head(2), Some(None)).unwrap();
     g.put(&event_key(0, 1, &s), &rows_lost(), Some(None))
         .unwrap();
+    g.at_commit().unwrap();
 }
 
 /// DENY: a second event and a second head move in the same transaction.
@@ -230,18 +255,10 @@ fn s432_s6r_c_a_second_write_in_the_same_transaction_is_refused() {
         g.put(&event_key(0, 6, &s), &rows_lost(), Some(None)),
         "a second event",
     );
-    g.put(
-        &head_key(0, &s),
-        &OutboxPartitionHead::default(),
-        Some(Some(4)),
-    )
-    .unwrap();
+    read_head(&mut g, &s, 5, 4);
+    g.put(&head_key(0, &s), &head(6), Some(Some(4))).unwrap();
     scope_violation(
-        g.put(
-            &head_key(0, &s),
-            &OutboxPartitionHead::default(),
-            Some(Some(5)),
-        ),
+        g.put(&head_key(0, &s), &head(6), Some(Some(4))),
         "a second head move",
     );
 }
@@ -291,21 +308,19 @@ fn s432_s6r_c_only_the_one_kind_in_partition_0_by_insert() {
         g.get::<OutboxPartitionHead>(&head_key(3, &s)),
         "partition 3's head read",
     );
+    // partition 0's head read, so the two head moves below are refused for their partition and their blindness alone
+    read_head(&mut g, &s, 5, 4);
     scope_violation(
-        g.put(
-            &head_key(3, &s),
-            &OutboxPartitionHead::default(),
-            Some(Some(4)),
-        ),
+        g.put(&head_key(3, &s), &head(6), Some(Some(4))),
         "partition 3's head move",
     );
-    scope_violation(
-        g.put(&head_key(0, &s), &OutboxPartitionHead::default(), None),
-        "a blind head put",
-    );
-    // PRESERVE on the same gate: nothing above counted as the one event, so the real one is still admitted
+    scope_violation(g.put(&head_key(0, &s), &head(6), None), "a blind head put");
+    // PRESERVE on the same gate: nothing above counted as the one event or the one head move, so the real ones are
+    // still admitted
     g.put(&event_key(0, 5, &s), &rows_lost(), Some(None))
         .unwrap();
+    g.put(&head_key(0, &s), &head(6), Some(Some(4))).unwrap();
+    g.at_commit().unwrap();
 }
 
 /// DENY: reads of object rows (head, version, directory) and of the outbox; every range read; deletes; another
@@ -402,4 +417,134 @@ fn s432_s6r_c_the_census_and_the_audit_scope_never_stand_in_for_each_other() {
             op
         ));
     }
+}
+
+// ---- nv-stx-6e's L1 (MED): pairing at commit, advance by one, the two actions ----
+
+/// DENY at commit: the event without the head move, the head move without the event, and neither. ALLOW: both, in
+/// either order.
+#[test]
+fn s432_s6r_c_l1_the_event_and_the_head_move_commit_together_or_not_at_all() {
+    // the event alone
+    let (mut g, s) = gate();
+    read_head(&mut g, &s, 5, 4);
+    g.put(&event_key(0, 5, &s), &rows_lost(), Some(None))
+        .unwrap();
+    scope_violation(g.at_commit(), "an event without its head move");
+    // the head move alone
+    let (mut g, s) = gate();
+    read_head(&mut g, &s, 5, 4);
+    g.put(&head_key(0, &s), &head(6), Some(Some(4))).unwrap();
+    scope_violation(g.at_commit(), "a head move without its event");
+    // nothing written (the purpose exists only to write the pair)
+    let (g, _) = gate();
+    scope_violation(g.at_commit(), "an empty commit");
+    let (mut g, s) = gate();
+    read_head(&mut g, &s, 5, 4);
+    scope_violation(g.at_commit(), "a head read and nothing written");
+    // ALLOW: both, head first
+    let (mut g, s) = gate();
+    read_head(&mut g, &s, 5, 4);
+    g.put(&head_key(0, &s), &head(6), Some(Some(4))).unwrap();
+    g.put(&event_key(0, 5, &s), &rows_lost(), Some(None))
+        .unwrap();
+    g.at_commit().unwrap();
+}
+
+/// DENY: a head move that is not exactly one order past the head this transaction read (by two, by none, backwards),
+/// one at a revision other than the one read, and one with no head read at all. ALLOW on the same gate: by one.
+#[test]
+fn s432_s6r_c_l1_the_head_advances_by_exactly_one_from_the_head_read() {
+    let (mut g, s) = gate();
+    scope_violation(
+        g.put(&head_key(0, &s), &head(6), Some(Some(4))),
+        "a head move with no head read",
+    );
+    read_head(&mut g, &s, 5, 4);
+    for (what, next, rev) in [
+        ("an advance by two", 7, Some(4)),
+        ("an advance by none", 5, Some(4)),
+        ("a move backwards", 4, Some(4)),
+        ("a move at another revision", 6, Some(3)),
+        ("an insert over a head read present", 6, None),
+    ] {
+        scope_violation(g.put(&head_key(0, &s), &head(next), Some(rev)), what);
+    }
+    g.put(&head_key(0, &s), &head(6), Some(Some(4))).unwrap();
+    // an absent head reads as order 1: its insert must name order 2
+    let (mut g, s) = gate();
+    g.read::<OutboxPartitionHead>(&head_key(0, &s), None);
+    scope_violation(
+        g.put(&head_key(0, &s), &head(3), Some(None)),
+        "an absent head moved by two",
+    );
+    scope_violation(
+        g.put(&head_key(0, &s), &head(2), Some(Some(1))),
+        "an absent head moved at a revision",
+    );
+    g.put(&head_key(0, &s), &head(2), Some(None)).unwrap();
+    // a head read under another partition is no base for partition 0's move
+    let (mut g, s) = gate();
+    g.read(
+        &head_key(3, &s),
+        Some(&Versioned {
+            record: head(5),
+            revision: 4,
+        }),
+    );
+    scope_violation(
+        g.put(&head_key(0, &s), &head(6), Some(Some(4))),
+        "a base read from partition 3",
+    );
+}
+
+/// DENY: a `top.protection.rows_lost` event whose action is neither 155 (raised) nor 156 (cleared). ALLOW: each of
+/// the two.
+#[test]
+fn s432_s6r_c_l1_only_the_raised_and_cleared_actions_are_admitted() {
+    for action in [155, 156] {
+        let ev = outbox(
+            EventClass::AuditRequired,
+            0,
+            audit_action(Shape::RowsLost, action),
+        );
+        assert!(rows_lost_event(&ev), "{action}");
+        let (mut g, s) = gate();
+        g.put(&event_key(0, 5, &s), &ev, Some(None)).unwrap();
+    }
+    // (action 0 is refused by the SEAM-18 codec itself, before any gate)
+    for action in [1, 154, 157] {
+        let ev = outbox(
+            EventClass::AuditRequired,
+            0,
+            audit_action(Shape::RowsLost, action),
+        );
+        assert!(!rows_lost_event(&ev), "{action}");
+        let (mut g, s) = gate();
+        scope_violation(
+            g.put(&event_key(0, 5, &s), &ev, Some(None)),
+            &format!("action {action}"),
+        );
+    }
+}
+
+/// PRESERVE: every other purpose's commit is unaffected by the commit-time check (it answers `Ok` with nothing
+/// written); only the protection audit's is refused.
+#[test]
+fn s432_s6r_c_l1_the_commit_check_binds_the_protection_audit_only() {
+    let mut others = 0usize;
+    for p in EVERY_PURPOSE {
+        let s = scope(p, 2);
+        let Ok(g) = ScopeGate::new(&s) else {
+            continue;
+        };
+        if p == ScopePurpose::ProtectionAudit {
+            scope_violation(g.at_commit(), "the protection audit, nothing written");
+        } else {
+            g.at_commit().unwrap();
+            others += 1;
+        }
+    }
+    // every purpose whose test scope opens a gate (49 of them on 22 November 2026)
+    assert!(others >= 49, "{others}");
 }

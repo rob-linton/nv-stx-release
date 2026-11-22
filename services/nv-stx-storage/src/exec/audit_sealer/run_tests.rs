@@ -841,17 +841,27 @@ impl GuardedTxn for MemTxn<'_> {
         }
         // (S3.7 task 4a) the partition head as CP-019's emit_all reads it and moves it by compare-and-set, asked of the
         // purpose's gate only: the double keeps no head row, but a gated scope judges the head write as it would there
+        // (S4.32 S6r PR C L1: the head read as absent and moved as CP-019 moves an absent head, past each event)
         if failed.is_none()
             && let Some(p) = out.first().map(|o| o.partition)
         {
             use nv_stx_metadata::authority::OutboxPartitionHeadKey;
             use nv_stx_metadata::records::outbox::OutboxPartitionHead;
+            let moved = OutboxPartitionHead {
+                next_order: 1 + out.len() as u64,
+                last_event_id: self
+                    .emitted
+                    .last()
+                    .map(|(_, e)| e.id.clone())
+                    .unwrap_or_default(),
+                bytes_emitted: None,
+            };
             let head = OutboxPartitionHeadKey { partition: p }
                 .encode(&self.scope)
                 .and_then(|k| {
                     self.gate.get::<OutboxPartitionHead>(&k)?;
-                    self.gate
-                        .put(&k, &OutboxPartitionHead::default(), Some(None))
+                    self.gate.read::<OutboxPartitionHead>(&k, None);
+                    self.gate.put(&k, &moved, Some(None))
                 });
             failed = head.err();
         }
@@ -1127,6 +1137,8 @@ impl MemTxn<'_> {
             if let Some(m) = &marker {
                 self.gate.marker(m)?;
             }
+            // as CP-019's commit: the purpose's commit-time check, marker or not (S4.32 S6r PR C L1)
+            self.gate.at_commit()?;
             let mut rows = self.mem.rows.lock().unwrap();
             for (k, rev) in &self.reads {
                 if rows.get(k).map(|(r, _)| *r) != *rev {

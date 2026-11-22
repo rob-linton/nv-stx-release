@@ -1731,6 +1731,49 @@ fn cli_calls_resolve_to_their_operations() {
                 ),
             ),
         ),
+        // S2.19: the namespace key changes (the caller's key required) and the namespace export
+        (
+            "namespace keys rotate",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "namespace keys rotate --namespace {} ky_00000000000000000000000001 --idempotency-key {key}",
+                    namespace_text()
+                ),
+            ),
+        ),
+        (
+            "namespace keys revoke",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "namespace keys revoke --namespace {} ky_00000000000000000000000001 --key-version 1 --reason \
+                     operator_request --idempotency-key {key}",
+                    namespace_text()
+                ),
+            ),
+        ),
+        (
+            "namespace backups export",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "namespace backups export --namespace {} ck_00000000000000000000000001",
+                    namespace_text()
+                ),
+            ),
+        ),
+        (
+            "namespace backups exports show",
+            get(Command::BackupExportShow {
+                namespace: namespace_text(),
+                checkpoint: "ck_00000000000000000000000001".to_owned(),
+                export: "xp_00000000000000000000000001".to_owned(),
+            }),
+        ),
         (
             "namespace backup-policies create",
             slice9(
@@ -9940,3 +9983,8 @@ mod c19_tests;
 /// S2.19, the S4.19 gap: `bucket ownership transfer` (its own file, with this module's TLS card and helpers).
 #[path = "ownership_tests.rs"]
 mod ownership_tests;
+
+/// S2.19: `namespace keys rotate|revoke` and `namespace backups export|exports show` (their own file, with this
+/// module's TLS card and helpers).
+#[path = "namespace_key_backup_tests.rs"]
+mod namespace_key_backup_tests;

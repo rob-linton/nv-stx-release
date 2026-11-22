@@ -63,8 +63,8 @@ use zeroize::Zeroizing;
 
 use super::{
     Answer, Credentials, REGION, SERVICE, ToSign, USER_AGENT, amz_date, canonical_query,
-    client_config, endpoint, exchange, load_credentials_from, refused_exit, s3_code, sha256_hex,
-    sign_v4, uri_encode,
+    client_config, endpoint, exchange, lex_verb, load_credentials_from, refused_exit, s3_code,
+    sha256_hex, sign_v4, uri_encode,
 };
 use crate::remote::{EXIT_INTERNAL, EXIT_USAGE, OwnerCheck, read_secret_file, transport_exit};
 use crate::secrets::{SecretOut, SecretSource};
@@ -278,42 +278,11 @@ impl Verb {
         }
     }
 
-    /// The options this verb owns, each taking a value.
-    fn own(self) -> &'static [&'static str] {
-        match self {
-            Self::PrincipalCreate => &["--secret-out"],
-            Self::LockAcquire => &["--lock-token-out"],
-            Self::LockHeartbeat | Self::LockRelease => &["--lock-token-file", "--lock-token-ssm"],
-            Self::LockReconcile => &["--lock-token-file", "--lock-token-ssm", "--lock-token-out"],
-            Self::LockBreak => &["--expected-counter", "--reason"],
-            Self::LegalHoldGet | Self::RetentionGet => &["--version-id"],
-            Self::LegalHoldPut => &["--status", "--version-id"],
-            Self::RetentionPut => &["--mode", "--until", "--version-id"],
-        }
-    }
-
-    /// The switches this verb owns (no value).
-    fn switches(self) -> &'static [&'static str] {
-        match self {
-            Self::RetentionPut => &["--clear", "--bypass-governance"],
-            _ => &[],
-        }
-    }
-
     /// Whether it acts on a bucket and key.
     fn targeted(self) -> bool {
         self != Self::PrincipalCreate
     }
 }
-
-const COMMON: [&str; 6] = [
-    "--endpoint",
-    "--sni",
-    "--ca",
-    "--credentials",
-    "--credentials-ssm",
-    "--output",
-];
 
 /// A canonical decimal of at least 1 that fits a `u64` (no sign, no leading zero): CP-021's `expected_counter` rule.
 fn counter(s: &str) -> Option<u64> {
@@ -424,33 +393,11 @@ pub(crate) fn parse_argv_with(argv: &[&str], helper: Option<&Path>) -> Result<Ad
         }
     };
     let label = verb.label();
-    let mut flags: Vec<(&str, Option<&str>)> = Vec::new();
-    let mut positional: Vec<&str> = Vec::new();
-    let mut it = rest.iter();
-    while let Some(&tok) = it.next() {
-        if tok.starts_with("--") {
-            let switch = verb.switches().contains(&tok);
-            if !switch && !verb.own().contains(&tok) && !COMMON.contains(&tok) {
-                return Err(format!("{label}: unknown argument {tok}"));
-            }
-            if flags.iter().any(|(f, _)| *f == tok) {
-                return Err(format!("{label}: {tok} given twice"));
-            }
-            let value = if switch {
-                None
-            } else {
-                Some(
-                    *it.next()
-                        .ok_or_else(|| format!("{label}: {tok} needs a value"))?,
-                )
-            };
-            flags.push((tok, value));
-        } else {
-            positional.push(tok);
-        }
-    }
-    let find = |f: &str| flags.iter().find(|(n, _)| *n == f).and_then(|(_, v)| *v);
-    let has = |f: &str| flags.iter().any(|(n, _)| *n == f);
+    // S2.19 slice 1c: exactly the flags the verb's row declares, in its shapes
+    let lx = lex_verb(&argv[..argv.len() - rest.len()], rest, label)?;
+    let positional = &lx.words;
+    let find = |f: &str| lx.declares(f).then(|| lx.one(f)).flatten();
+    let has = |f: &str| lx.declares(f) && lx.on(f);
     let get = |f: &str| find(f).ok_or_else(|| format!("{label}: {f} is required"));
     let (host, port) = endpoint(get("--endpoint")?)
         .ok_or_else(|| format!("{label}: --endpoint must be <host>:<port>"))?;
