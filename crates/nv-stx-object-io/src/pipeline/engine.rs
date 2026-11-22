@@ -298,6 +298,20 @@ fn refuse(code: ErrorCode) -> NvStxError {
     NvStxError::builder(code).build()
 }
 
+/// (S4.18 T5-1b) Refuses a write, delete or publication under the kernel's export-read context (operation
+/// `OP_EXPORT_READ`, minted only by `mint_export_read_context` for a held export's object reads): it only ever reads.
+///
+/// # Errors
+/// `ERR_CONCEALED_DENIED` under an export-read context, before anything is read or written.
+// SEAM-14 INV-AUZ-13: (S4.18 T5-1b, SEAM-14 owner nv-stx7's C3) an export-read context is read-only on every object-io
+// write, delete and publication path; the metadata gate refuses every mutation under its scope as well (SEAM-03 C2)
+pub fn refuse_export_read(ctx: &RequestContext) -> Result<(), NvStxError> {
+    if ctx.operation() == nv_stx_metadata::authority::OP_EXPORT_READ {
+        return Err(refuse(err::ERR_CONCEALED_DENIED));
+    }
+    Ok(())
+}
+
 /// The bucket a request names must be the context's (SEAM-20 INV-ERR-06: a foreign bucket answers exactly like an absent
 /// object; SEAM-02 INV-DM-18: an ownership mismatch is a rejection).
 fn bind_bucket(bound: Option<&BucketId>, named: &BucketId) -> Result<(), NvStxError> {
@@ -368,11 +382,13 @@ fn plan_put(
 /// - `ERR_CONCEALED_NOT_FOUND`: the request names a bucket other than the context's, or the context has none.
 /// - `ERR_UNSUPPORTED`: the object needs more than `limits.max_inline_records` records.
 /// - `ERR_INTERNAL`: `limits` is invalid.
+/// - `ERR_CONCEALED_DENIED`: (S4.18 T5-1b) the context is the kernel's export-read context ([`refuse_export_read`]).
 pub fn admit_put(
     ctx: &RequestContext,
     req: &PutRequest,
     limits: &EngineLimits,
 ) -> Result<PutPlan, NvStxError> {
+    refuse_export_read(ctx)?;
     plan_put(ctx.bucket().map(|b| &b.bucket), req, limits)
 }
 
@@ -392,11 +408,21 @@ pub fn admit_get(ctx: &RequestContext, req: &GetRequest) -> Result<(), NvStxErro
 /// - `ERR_INTERNAL`: the scope belongs to another tenant or namespace, or a WRITE scope has no writer epoch. Neither is
 ///   reachable from a client request, so nothing is concealed.
 /// - `PF_OWNERSHIP_MISMATCH`: the scope does not grant `needed`, or carries a reserved op bit.
+/// - `ERR_CONCEALED_DENIED`: (S4.18 T5-1b) a write, reclaim or relocation bound to the kernel's export-read context
+///   ([`refuse_export_read`]); it binds READ only.
 pub fn bind_store_scope(
     ctx: &RequestContext,
     scope: &StoreScope,
     needed: StoreOps,
 ) -> Result<(), NvStxError> {
+    // SEAM-14 INV-AUZ-13: (S4.18 T5-1b, nv-stx7's C3) no pool record is written, reclaimed or relocated under an
+    // export-read context
+    if needed.contains(StoreOps::WRITE)
+        || needed.contains(StoreOps::RECLAIM)
+        || needed.contains(StoreOps::RELOCATE)
+    {
+        refuse_export_read(ctx)?;
+    }
     let own = ctx.scope();
     // SEAM-05 INV-IO-14: the records of a request live only in its own namespace's allocation
     if scope.tenant != own.tenant || scope.namespace != own.namespace {

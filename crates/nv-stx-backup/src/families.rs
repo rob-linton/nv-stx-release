@@ -91,6 +91,8 @@ pub const TABLE: &[(u8, Coverage)] = &[
     (0xC0, Coverage::Included),
     (0xC1, Coverage::Included),
     (0xC2, Coverage::Included),
+    // SEAM-24 INV-BAK-10: ids only (security_domain, suite, key_authority ref, kms_member_id, registered_by/at, revision), no key material; restored with the 0xC0/0xC1 rows whose encryption default binds to it
+    (0xC3, Coverage::Included),
 ];
 
 /// How `family` is backed up; a family §3.7.4 does not name is [`Coverage::Excluded`] (CT-BAK-46).

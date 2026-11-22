@@ -56,6 +56,7 @@ use nv_stx_kms_proto::registry::{
 };
 use nv_stx_locks::MonotonicClock;
 use nv_stx_types::id::{BucketEncryptionProfileId, InstanceId, KeyAuthorityId, NodeId};
+use nv_stx_types::profile::{KeyAuthorityRef, ProfileRef as DmProfileRef};
 use nv_stx_types::scope::NamespaceScope;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::sign::{CertifiedKey, SigningKey};
@@ -262,6 +263,12 @@ pub struct KmsSession {
     authority_id: Vec<u8>,
     /// The highest stamp seen (`HELLO_ACK`'s, then each grant's); `None` only before `HELLO_ACK`.
     highest_stamp: Option<AuthorityStamp>,
+    /// (nv-stx7's SEAM-15 condition Q4 (a)) This session's `HELLO_ACK.custody_profile`, set only in `run_hello` once
+    /// the ack's custody equalled its transport report's and the report met [`REQUIRED_PROFILE`]; `None` before then.
+    custody: Option<DmProfileRef>,
+    /// (nv-stx7's SEAM-15 condition Q4 (c)) The compiled [`REQUIRED_PROFILE`] as a SEAM-02 `ProfileRef`, set with
+    /// `custody` once the server's report met it; `None` before then.
+    transport: Option<DmProfileRef>,
     highest_revocation_seq: u64,
     max_body: u32,
     call_deadline_ms: u32,
@@ -349,6 +356,8 @@ impl KmsSession {
             client_spki_sha256,
             authority_id: Vec::new(),
             highest_stamp: None,
+            custody: None,
+            transport: None,
             highest_revocation_seq: 0,
             max_body: DEFAULT_MAX_BODY,
             call_deadline_ms: cfg.call_deadline_ms,
@@ -388,6 +397,29 @@ impl KmsSession {
         Some((authority, self.highest_stamp?.member_id()))
     }
 
+    /// (nv-stx7's SEAM-15 ruling Q4, 22 November 2026) Read only: the SEAM-02 `KeyAuthorityRef` of this session (the
+    /// authority its `HELLO_ACK` named, that ack's custody profile, and the compiled transport profile the server's
+    /// report met) with the deciding member, as [`Self::key_authority`]. Every value is this session's own, set by its
+    /// one `HELLO`; a new session (a reconnect) carries its own. `None` before `HELLO_ACK`, once the session is
+    /// unusable, or for an authority ID that is not a `KeyAuthorityId`: never a default custody or transport.
+    /// (nv-stx7's SEAM-15 condition Q4 (d)) Called by nv-stx-storage only.
+    #[must_use]
+    pub fn key_authority_ref(&self) -> Option<(KeyAuthorityRef, nv_stx_types::id::KmsMemberId)> {
+        // SEAM-15 INV-KEY-03: an unusable session names no authority; the caller fails explicitly
+        if !self.usable {
+            return None;
+        }
+        let (authority, member) = self.key_authority()?;
+        Some((
+            KeyAuthorityRef {
+                authority,
+                custody: self.custody.clone()?,
+                transport: self.transport.clone()?,
+            },
+            member,
+        ))
+    }
+
     /// (S4.12b part (b), nv-stx7's R1') The highest revocation sequence this session has seen, read only. Known limit:
     /// it moves only on `HELLO_ACK` and on lease grants (this client does not yet consume revocation notices), so an
     /// unchanged value is the best this session can say, never a proof that nothing was revoked.
@@ -403,6 +435,10 @@ impl KmsSession {
             .split_once('@')
             .and_then(|(id, v)| Some((id, v.parse::<u32>().ok()?)))
             .ok_or(ClientError::Unexpected("transport profile"))?;
+        let required = wire::ProfileRef {
+            id: profile_id.to_owned(),
+            version: profile_version,
+        };
         let mut purposes: Vec<u32> = h.purposes.iter().map(|p| u32::from(p.code())).collect();
         purposes.sort_unstable();
         purposes.dedup();
@@ -416,10 +452,7 @@ impl KmsSession {
             instance_id: h.instance_id.as_bytes().to_vec(),
             instance_generation: h.instance_generation,
             admission_result: h.admission_result.clone(),
-            transport_profile: Some(wire::ProfileRef {
-                id: profile_id.to_owned(),
-                version: profile_version,
-            }),
+            transport_profile: Some(required.clone()),
             node_mode: h.node_mode,
             development_epoch: h.development_epoch,
             max_body: DEFAULT_MAX_BODY,
@@ -434,9 +467,26 @@ impl KmsSession {
             _ => return Err(ClientError::Unexpected("HELLO answer")),
         };
         // SEAM-15 INV-KEY-15: the server's observation of the same handshake must meet the required profile too
-        ack.transport_report()?
+        let report = ack.transport_report()?;
+        report
             .meets_profile(REQUIRED_PROFILE)
             .map_err(ClientError::Transport)?;
+        // (nv-stx7's SEAM-15 condition Q4 (a)) the custody is taken only past the HelloAck::check equality (the ack's
+        // custody equals its report's, run when the frame decoded) and the profile check above; it is checked against
+        // the report again here, so no other path can set it
+        let custody = ack
+            .custody_profile
+            .as_ref()
+            .ok_or(ClientError::Unexpected("HELLO_ACK custody"))?
+            .to_typed("custody_profile")?;
+        if &custody != report.custody() {
+            return Err(ClientError::Unexpected("HELLO_ACK custody"));
+        }
+        // (nv-stx7's SEAM-15 condition Q4 (c)) the transport is the compiled REQUIRED_PROFILE the report just met
+        let transport = required.to_typed("transport_profile")?;
+        if &transport != report.profile() {
+            return Err(ClientError::Unexpected("HELLO_ACK transport"));
+        }
         let stamp = ack
             .stamp
             .as_ref()
@@ -448,6 +498,9 @@ impl KmsSession {
             .ok_or(ClientError::Unexpected("HELLO_ACK limits"))?;
         self.authority_id = ack.authority_id.clone();
         self.highest_stamp = Some(stamp);
+        // SEAM-15 INV-KEY-20: the custody is reported as the KMS stated it, separately from the transport
+        self.custody = Some(custody);
+        self.transport = Some(transport);
         self.highest_revocation_seq = ack.revocation_seq;
         self.max_body = DEFAULT_MAX_BODY.min(limits.max_body);
         Ok(())

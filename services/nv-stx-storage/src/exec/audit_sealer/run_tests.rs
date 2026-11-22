@@ -266,6 +266,26 @@ pub(crate) fn scrub_open_ctx_of(
     .expect("the kernel mints the scrub-open context")
 }
 
+/// (S4.18 T5-1b) The kernel's export-read context (`mint_export_read_context`, operation EXPORT_READ) for `bucket` in
+/// namespace `scope`, from [`scrub_live`] over `base`'s storage instance.
+pub(crate) fn export_read_ctx_of(
+    base: &RequestContext,
+    scope: NamespaceScope,
+    bucket: &BucketContext,
+) -> Arc<RequestContext> {
+    let (local, live) = scrub_live(base, scope, core::slice::from_ref(bucket));
+    nv_stx_kernel::authority::mint_export_read_context(
+        &live,
+        &local,
+        scope,
+        tid(0x12),
+        bucket.bucket,
+        tid(0x5E),
+        Deadline::after(Instant::now(), Duration::from_secs(30)),
+    )
+    .expect("the kernel mints the export-read context")
+}
+
 /// (S4.12b part (b)) The kernel's plain scrub context (`mint_scrub_context`, operation PARITY_SCRUB, no bucket) for
 /// `base`'s namespace.
 pub(crate) fn parity_scrub_ctx_of(base: &RequestContext) -> Arc<RequestContext> {

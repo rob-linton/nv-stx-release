@@ -48,6 +48,12 @@ audit-seal-mint = []
 # verify it before repair (operation SCRUB_OPEN, scope ParityScrub). Granted to nv-stx-storage alone in SEAM-01
 # `[kernel-features]`, enabled only by its `data-path` feature; check-layers refuses every other enabler (INV-WS-09)
 scrub-open-mint = []
+# S4.18 T5-1b (SEAM-14 owner nv-stx7's OK of 21 November 2026, C1-C7; SEAM-03 owner nv-stx's OK, C1-C6):
+# `authority::mint_export_read_context`, the per-object context a held namespace export reads one current object
+# version under through the GET engine (operation EXPORT_READ, read-only ObjectIo scope). Granted to nv-stx-storage
+# alone in SEAM-01 `[kernel-features]`, enabled only by its `data-path` feature and called only from its export product;
+# check-layers refuses every other enabler and call site (INV-WS-40)
+export-read-mint = []
 # S4.20 P1b-2a (SEAM-03 owner nv-stx5's R1 and SEAM-01 owner nv-stx's YES of 19 November 2026):
 # `authority::mint_outbox_consumer_register_grant`, the sealed grant (purpose OutboxConsumerRegister 49) the product start
 # inserts a statically pinned outbox consumer's absent rows under, in the node's assigned namespaces. Granted to

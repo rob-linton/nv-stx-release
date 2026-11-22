@@ -7,7 +7,9 @@
 //!   revision this transaction point-read there; a put of the envelope is insert-if-absent only. A range read is the
 //!   tenant's one prefix `[<infrastructure> 0A ‖ tenant, strinc(…))`, at most [`MAX_BUDGET_GRANT_SCAN`] + 1 rows.
 //! - Infrastructure AuditEvent `0x12`: one exact partition-0 event key, insert-if-absent only. AuditHead `0x13`: the
-//!   partition-0 head, point get and insert-if-absent or compare-and-set at the revision read.
+//!   partition-0 head, point get and insert-if-absent or compare-and-set at the revision read. (OD-TEL-24 follow-up)
+//!   AuditBatch `0x14`: one range read, exactly `infra_audit_batch_range(INFRA_AUDIT_PARTITION)` (the append's
+//!   newest-batch read); no point get or write.
 //! - Administrative: exact point gets of the tenant's own LimitsConfig `0x09` document, its TenantRecord `0x01` and the
 //!   actor's Principal `0x04` homed in the tenant.
 //!
@@ -28,6 +30,7 @@ use crate::key::{DomainClass, KeyRange, read_header, strinc};
 use crate::records::budget_grant::{GRANT_KIND_NAMESPACE, GRANT_KIND_PRINCIPAL_NAMESPACE};
 use crate::records::infra_audit::{
     FAMILY_INFRA_AUDIT_EVENT, FAMILY_INFRA_AUDIT_HEAD, INFRA_AUDIT_PARTITION,
+    infra_audit_batch_range,
 };
 
 use super::{
@@ -51,6 +54,8 @@ pub(super) struct BudgetGate {
     audit_head: Option<Vec<u8>>,
     /// `<infrastructure> 12 ‖ u16(0)`: the partition-0 event prefix (an event key is it plus a non-zero `u64`).
     audit_events: Option<Vec<u8>>,
+    /// (OD-TEL-24 follow-up) The partition-0 AuditBatch `0x14` range: the one `0x14` range read.
+    audit_batches: Option<KeyRange>,
     /// Each `0x0A` or `0x13` row this transaction point-read, with its revision (`None`: absent): the base a
     /// compare-and-set must move from.
     reads: Vec<(Vec<u8>, Option<u64>)>,
@@ -156,6 +161,8 @@ impl BudgetGate {
             admin,
             audit_head,
             audit_events,
+            // SEAM-03 INV-MD-07: (OD-TEL-24 follow-up) built from the partition constant, never the caller's range
+            audit_batches: infra_audit_batch_range(INFRA_AUDIT_PARTITION).ok(),
             reads: Vec::new(),
             envelope_body: None,
         }
@@ -274,5 +281,15 @@ impl BudgetGate {
             && limit >= 1
             && limit <= MAX_BUDGET_GRANT_SCAN.saturating_add(1);
         if ok { Ok(()) } else { Err(violation()) }
+    }
+
+    /// (OD-TEL-24 follow-up) Before the newest-batch range read of AuditBatch `0x14` over `range`.
+    // SEAM-03 INV-MD-07: (nv-stx5's condition 3) exactly partition 0's 0x14 range, both bounds; another partition, a
+    // widened, narrowed or shifted range is refused
+    pub(super) fn batch_scan(&self, range: &KeyRange) -> Result<(), MdError> {
+        match &self.audit_batches {
+            Some(r) if r.start == range.start && r.end == range.end => Ok(()),
+            _ => Err(violation()),
+        }
     }
 }

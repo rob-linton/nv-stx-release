@@ -436,6 +436,18 @@ const JOB_SOURCE_CALLERS: &[(&str, &str)] = &[(
 const REPLICA_WRITE_MINT: &str = "replica-write-mint";
 /// The one package that may enable [`REPLICA_WRITE_MINT`].
 const REPLICA_WRITE_MINT_GRANTEE: &str = "nv-stx-storage";
+/// S4.18 T5-1b (SEAM-14 owner nv-stx7's OK of 21 November 2026, C2; the XO's mint-seal condition): the kernel feature
+/// of the export-read mint, granted to nv-stx-storage alone and enabled there only by [`EXPORT_READ_MINT_FEATURE`].
+const EXPORT_READ_MINT: &str = "export-read-mint";
+/// The one package that may enable [`EXPORT_READ_MINT`].
+const EXPORT_READ_MINT_GRANTEE: &str = "nv-stx-storage";
+/// The grantee's one feature that may name it.
+const EXPORT_READ_MINT_FEATURE: &str = "data-path";
+/// The kernel function only the export product calls.
+const EXPORT_READ_FNS: [&str; 1] = ["mint_export_read_context"];
+/// `(package, file)` of its one product caller: storage's export product (the held export's object reads).
+const EXPORT_READ_CALLERS: &[(&str, &str)] =
+    &[("nv-stx-storage", "src/recovery_methods/export/product.rs")];
 /// The SEAM-14 crate whose `mint` feature is the generic capability minter (any kind).
 const AUTH: &str = "nv-stx-auth";
 /// S4.32 S2 (#3643 review): the one package that may enable a kernel feature reaching [`AUTH`]'s generic `mint`
@@ -2643,6 +2655,15 @@ fn check_feature_grants(ws: &Workspace, layers: &Layers) -> Findings {
                     p.name
                 ));
             }
+            // S4.18 T5-1b (nv-stx7's C2, the XO's mint seal): `export-read-mint` is storage's alone, whatever the
+            // enabler's row
+            if dep == KERNEL && feat == EXPORT_READ_MINT && p.name != EXPORT_READ_MINT_GRANTEE {
+                f.err(format!(
+                    "INV-WS-40: {} enables {KERNEL}/{EXPORT_READ_MINT}, granted to \
+                     {EXPORT_READ_MINT_GRANTEE} alone (S4.18 T5-1b)",
+                    p.name
+                ));
+            }
             // S4.32 S2 (#3643 review, MAJOR keys): the generic minter `nv-stx-auth/mint` (any kind) reaches a product
             // build only through a kernel feature, and only nv-stx-lb's. The `[mint]` grant above stops at the kernel
             // edge; Cargo unifies whatever a kernel feature turns on into every package of the enabler's graph, so
@@ -2657,6 +2678,32 @@ fn check_feature_grants(ws: &Workspace, layers: &Layers) -> Findings {
                      {GENERIC_MINT_GRANTEE} alone (S4.32 S2)",
                     p.name
                 ));
+            }
+        }
+        // ... and in storage only through its `data-path` feature: never a dependency edge, never another feature
+        if p.name == EXPORT_READ_MINT_GRANTEE {
+            let named = |v: &str| {
+                v.split_once('/').is_some_and(|(d, x)| {
+                    d.trim_end_matches('?') == KERNEL && x == EXPORT_READ_MINT
+                })
+            };
+            for d in p.deps.iter().filter(|d| d.name == KERNEL) {
+                if d.features.iter().any(|x| x == EXPORT_READ_MINT) {
+                    f.err(format!(
+                        "INV-WS-40: {} enables {KERNEL}/{EXPORT_READ_MINT} on a dependency edge; only its \
+                         {EXPORT_READ_MINT_FEATURE} feature may (S4.18 T5-1b)",
+                        p.name
+                    ));
+                }
+            }
+            for (name, list) in &p.features {
+                if name != EXPORT_READ_MINT_FEATURE && list.iter().any(|v| named(v)) {
+                    f.err(format!(
+                        "INV-WS-40: {} feature {name} enables {KERNEL}/{EXPORT_READ_MINT}; only \
+                         {EXPORT_READ_MINT_FEATURE} may (S4.18 T5-1b)",
+                        p.name
+                    ));
+                }
             }
         }
         // S3.9 slice 5b B2: in storage only through its development feature, never an edge or another feature
@@ -2746,6 +2793,12 @@ fn check_feature_grants(ws: &Workspace, layers: &Layers) -> Findings {
                     f.err(format!(
                         "INV-WS-40: {KERNEL} feature {name} implies {TENANT_CREATE_MINT}, granted to \
                          {TENANT_CREATE_MINT_GRANTEE} alone (S3.6 slice 1a)"
+                    ));
+                }
+                if name != EXPORT_READ_MINT && list.iter().any(|x| x == EXPORT_READ_MINT) {
+                    f.err(format!(
+                        "INV-WS-40: {KERNEL} feature {name} implies {EXPORT_READ_MINT}, granted to \
+                         {EXPORT_READ_MINT_GRANTEE} alone (S4.18 T5-1b)"
                     ));
                 }
             }
@@ -5058,6 +5111,7 @@ pub fn kernel_funnel_violations(
 fn mint_scan(pkg: &str, rel: &str, text: &str, test: bool, layers: &Layers) -> Vec<String> {
     let mut v = bootstrap_pair_violations(pkg, rel, text, test, layers);
     v.extend(backup_read_call_violations(pkg, rel, text, test));
+    v.extend(export_read_call_violations(pkg, rel, text, test));
     v.extend(lb_meter_call_violations(pkg, rel, text, test));
     v.extend(job_source_call_violations(pkg, rel, text, test));
     v.extend(binding_state_call_violations(pkg, rel, text, test));
@@ -5101,6 +5155,31 @@ fn backup_read_call_violations(pkg: &str, rel: &str, text: &str, test: bool) -> 
                 if !spans.iter().any(|&(s, e)| s <= m.start() && m.start() <= e) {
                     v.push(format!(
                         "{pkg} {rel} names {f} outside storage's repository.get handler (S4.18 B3a, INV-WS-40)"
+                    ));
+                }
+            }
+        }
+    }
+    v
+}
+
+/// S4.18 T5-1b (SEAM-14 owner nv-stx7's C2: the mint is reachable only from an open held export): the export-read mint
+/// ([`EXPORT_READ_FNS`]) is named in product code only by storage's export product ([`EXPORT_READ_CALLERS`]); the
+/// kernel, which defines it, a test target and a `#[cfg(test)]` item are not product callers. A call-site pin only: no
+/// caller is required.
+fn export_read_call_violations(pkg: &str, rel: &str, text: &str, test: bool) -> Vec<String> {
+    let mut v = Vec::new();
+    if pkg == KERNEL || test || is_dev_target(rel) || EXPORT_READ_CALLERS.contains(&(pkg, rel)) {
+        return v;
+    }
+    let code = scan_code(text);
+    let spans = cfg_test_spans(&code);
+    for f in EXPORT_READ_FNS {
+        if let Ok(re) = Regex::new(&format!(r"\b{f}\b")) {
+            for m in re.find_iter(&code) {
+                if !spans.iter().any(|&(s, e)| s <= m.start() && m.start() <= e) {
+                    v.push(format!(
+                        "{pkg} {rel} names {f} outside storage's export product (S4.18 T5-1b, INV-WS-40)"
                     ));
                 }
             }
@@ -9096,6 +9175,61 @@ mod tests {
         assert!(f.ok(), "the real tree: {f:?}");
     }
 
+    /// S4.18 T5-1b (SEAM-14 owner nv-stx7's C2; the XO's mint-seal condition): `nv-stx-kernel/export-read-mint` is
+    /// storage's alone, through its `data-path` feature alone. PRESERVE: storage's `data-path` naming it, and the real
+    /// tree (where `data-path` and the default set reach it). DENY: the lb, object-io and the agent enabling it (even
+    /// with the feature added to lb's `[kernel-features]` row), storage naming it from another feature or on its
+    /// dependency edge, and a kernel feature implying it.
+    #[test]
+    fn s418_t51b_export_read_mint_is_storage_data_path_only() {
+        let l = layers();
+        let kernel = || {
+            let mut p = test_pkg(KERNEL, json!({}), &["nv-stx-types"]);
+            p.features.insert(EXPORT_READ_MINT.into(), vec![]);
+            p.features.insert("object".into(), vec![]);
+            p
+        };
+        let named = format!("{KERNEL}/{EXPORT_READ_MINT}");
+        let with = |pkg: &str, feat: &str| {
+            let mut p = test_pkg(pkg, json!({}), &[KERNEL]);
+            p.features.insert(feat.into(), vec![named.clone()]);
+            p
+        };
+        let ok = check_feature_grants(
+            &ws(vec![kernel(), with(EXPORT_READ_MINT_GRANTEE, "data-path")]),
+            &l,
+        );
+        assert!(ok.ok(), "storage data-path: {ok:?}");
+        for pkg in ["nv-stx-lb", "nv-stx-object-io", "nv-stx-agent"] {
+            let bad = ws(vec![kernel(), with(pkg, "x")]);
+            assert!(check_feature_grants(&bad, &l).has("INV-WS-40"), "{pkg}");
+        }
+        // the grantee rule holds even where a [kernel-features] row would admit it
+        let mut granted = l.clone();
+        granted
+            .kernel_features
+            .entry("nv-stx-lb".into())
+            .or_default()
+            .push(EXPORT_READ_MINT.into());
+        let bad = ws(vec![kernel(), with("nv-stx-lb", "x")]);
+        assert!(check_feature_grants(&bad, &granted).has("INV-WS-40"));
+        // storage itself, from another feature
+        let bad = ws(vec![kernel(), with(EXPORT_READ_MINT_GRANTEE, "dev-gate")]);
+        assert!(check_feature_grants(&bad, &l).has("INV-WS-40"));
+        let mut implied = kernel();
+        implied
+            .features
+            .insert("object".into(), vec![EXPORT_READ_MINT.into()]);
+        let bad = ws(vec![implied, with(EXPORT_READ_MINT_GRANTEE, "data-path")]);
+        assert!(check_feature_grants(&bad, &l).has("INV-WS-40"));
+        let real = Workspace::load(&crate::root()).expect("workspace loads (harness)");
+        let storage = real.pkgs.get(EXPORT_READ_MINT_GRANTEE).expect("storage");
+        assert!(feature_closure(storage, "data-path").contains(&named));
+        assert!(feature_closure(storage, "default").contains(&named));
+        let f = check_feature_grants(&real, &l);
+        assert!(f.ok(), "the real tree: {f:?}");
+    }
+
     /// S4.32 S2 (#3643 review, MAJOR keys): `nv-stx-auth/mint`, the generic minter (any kind), reaches a product
     /// build only through a kernel feature nv-stx-lb enables. PRESERVE: lb enabling `capabilities`, storage enabling
     /// `replica-write-mint` when it reaches `nv-stx-auth/mint-replica-write` only, and the real tree. DENY: storage
@@ -9195,6 +9329,35 @@ mod tests {
         );
         let f = check_feature_grants(&real, &l);
         assert!(f.ok(), "the real tree: {f:?}");
+    }
+
+    /// S4.18 T5-1b (nv-stx7's C2, pin alone): the export-read mint is named in product code only by storage's export
+    /// product. PRESERVE: that file, the kernel, a test target, a `#[cfg(test)]` item. DENY: another storage file
+    /// (the export's own RPC module among them), object-io, the lb.
+    #[test]
+    fn s418_t51b_export_read_mint_has_one_call_site() {
+        let call = "fn f() { let _ = nv_stx_kernel::authority::mint_export_read_context(a, b, c, d, e, f, g); }";
+        let product = "src/recovery_methods/export/product.rs";
+        assert!(export_read_call_violations("nv-stx-storage", product, call, false).is_empty());
+        assert!(export_read_call_violations(KERNEL, "src/authority.rs", call, false).is_empty());
+        assert!(export_read_call_violations("nv-stx-storage", "tests/t.rs", call, true).is_empty());
+        let in_test = format!("#[cfg(test)]\nmod t {{\n    {call}\n}}\n");
+        assert!(
+            export_read_call_violations("nv-stx-storage", "src/cp011.rs", &in_test, false)
+                .is_empty()
+        );
+        for (pkg, rel) in [
+            ("nv-stx-storage", "src/recovery_methods/export.rs"),
+            ("nv-stx-storage", "src/exec/serve.rs"),
+            ("nv-stx-object-io", "src/pipeline/get.rs"),
+            ("nv-stx-lb", "src/pipeline/authz.rs"),
+        ] {
+            assert_eq!(
+                export_read_call_violations(pkg, rel, call, false).len(),
+                1,
+                "{pkg} {rel}"
+            );
+        }
     }
 
     /// S4.18 B3a (nv-stx's condition 2, CT fixture "second call site"): the mint and its acceptance are named in

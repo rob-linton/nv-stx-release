@@ -304,3 +304,75 @@ fn a_long_run_without_audit_events_pauses_at_the_skip_cap_and_reads_on_from_its_
     assert_eq!(scan_step(MAX_SKIP_PAGES, &fp(&with_audit)), Scan::Plan);
     assert_eq!(scan_step(0, &fp(&page(1)[..9])), Scan::Plan);
 }
+
+/// OD-TEL-24 (borrowed): an infrastructure T2 batch sealed by CP-019's pure half with this sealer's `svc` leaf signer
+/// (the closure `seal_infra` hands it) round-trips its MD row, verifies under the leaf it carries in
+/// `sealer_cert_chain` (ECDSA P-256 over `seal_input`) and passes the reader rule with the AuditEvent rows as its T2
+/// source. DENY: a changed sealing time fails the signature; a changed event fails the reader (`EventsDigest`). The
+/// test leaf is generated at test time (`BedCa`), never a fixture.
+#[test]
+fn an_infra_batch_signed_by_the_svc_leaf_verifies_and_a_tampered_one_does_not() {
+    use nv_stx_cp_019_tikv_metadata::authority::infra_seal::{
+        InfraSealOutcome, InfraSealer, infra_seal_apply, newest_batch,
+    };
+    use nv_stx_metadata::records::admin_audit::AdminAuditEvent;
+    use nv_stx_metadata::records::infra_audit::{encode_infra_audit_event, infra_audit_event_key};
+    use nv_stx_telemetry::audit::batch::VerifyFailure;
+    let rows: Vec<(Vec<u8>, Vec<u8>)> = (1..=3)
+        .map(|s| {
+            let k = infra_audit_event_key(0, s).unwrap();
+            let v =
+                encode_infra_audit_event(&k, &AdminAuditEvent::new(data(s)).unwrap(), 1).unwrap();
+            (k, v)
+        })
+        .collect();
+    let s = signer();
+    let sign = |b: &mut AuditBatch| s.sign(b);
+    let sealer = InfraSealer {
+        node: NODE,
+        sealed_unix_ns: 1_793_980_000_000_000_000,
+        sign: Some(&sign),
+    };
+    let (out, writes) = infra_seal_apply(0, None, &rows, None, &sealer).unwrap();
+    assert_eq!(
+        out,
+        InfraSealOutcome::Sealed {
+            batch_seq: 1,
+            first_seq: 1,
+            last_seq: 3
+        }
+    );
+    let b = newest_batch(0, &writes[0].0, &writes[0].1).unwrap();
+    let leaf = &b.sealer_cert_chain[0];
+    let by = b.sealed_by.as_ref().unwrap();
+    assert_eq!(by.sealer_cert_sha256, sha(leaf).to_vec());
+    assert_eq!(by.identity_key_id, leaf_spki_sha256(leaf).unwrap().to_vec());
+    assert_eq!((by.node_id.as_slice(), by.role), (&NODE[..], ROLE_STORAGE));
+    let spki = leaf_spki(leaf).unwrap();
+    let key = UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &spki[spki.len() - 65..]);
+    assert!(key.verify(&seal_input(&b), &b.signature).is_ok());
+    let src: Vec<(u64, Vec<u8>)> = (1..=3).map(|s| (s, data(s))).collect();
+    let check = |batches: &[AuditBatch]| {
+        let s: Vec<SourceEvent<'_>> = src
+            .iter()
+            .map(|(o, d)| SourceEvent {
+                commit_order: *o,
+                data: d,
+            })
+            .collect();
+        verify_chain(batches, ChainStart::GENESIS, Some(&s), sha)
+    };
+    let v = check(std::slice::from_ref(&b)).unwrap();
+    assert_eq!((v.events, v.signed_unchecked, v.unsigned), (3, 1, 0));
+    // DENY: the sealing time changed after signing
+    let mut late = b.clone();
+    late.sealed_unix_ns += 1;
+    assert!(key.verify(&seal_input(&late), &late.signature).is_err());
+    // DENY: an event changed inside the batch
+    let mut tampered = b.clone();
+    tampered.events[1][0] ^= 0x01;
+    assert_eq!(
+        check(std::slice::from_ref(&tampered)).unwrap_err(),
+        VerifyFailure::EventsDigest { batch_seq: 1 }
+    );
+}

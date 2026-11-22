@@ -664,6 +664,15 @@ pub enum ScopePurpose {
     /// event and marker is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Self-marked (its commit writes no `0x16`
     /// row). An in-process tag, not a wire value.
     ProtectionAudit = 58,
+    /// (S4.10b2-1; SEAM-03 owner nv-stx's ruling of 22 November 2026, Q1: 59, since 58 is `ProtectionAudit` and 59 was
+    /// free on main and every origin branch) One verified key-domain registration's record write under a kernel-minted
+    /// [`NamespaceProfileGrant`] of operation `SecurityDomainRegister` only
+    /// ([`MetadataScope::for_security_domain_registration`]): its own namespace's SecurityDomainRegistration `0xC3` rows
+    /// by exact key (point get, insert-if-absent), and outbox partition 0 (OutboxEvent `0x70` insert-if-absent, its
+    /// OutboxPartitionHead `0x71` get and compare-and-set) only after this transaction inserted a `0xC3` row: the
+    /// record's T1 audit row. Every scan, delete, overwrite, marker, other family, partition or namespace is
+    /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Self-marked. An in-process tag, not a wire value.
+    SecurityDomainRegistrationAdmin = 59,
 }
 
 /// (S1.14 task 3, pilot allocation) The nv-stx operation CreatePrincipal: a principal of the context's tenant, its
@@ -761,6 +770,14 @@ pub const OP_SCRUB_OPEN: OperationCode = OperationCode(0x7F03);
 /// ([`MetadataScope::from_verified`], `ObjectIo`): the step's SupersedingEnvelope `0x26` writes run under it, guarded as
 /// every rewrap's are (object-io `write_superseding`).
 pub const OP_KEY_REWRAP: OperationCode = OperationCode(0x7F04);
+/// (S4.18 T5-1b; SEAM-14 owner nv-stx7's OK of 21 November 2026, SEAM-03 owner nv-stx's OK, C1-C6, pilot allocation;
+/// 0x7F01-0x7F04 are taken) `ExportRead` (0x7F05): internal, no `S3OperationId`; the operation of the kernel's
+/// storage-minted export-read context (`mint_export_read_context`), one per object a held namespace export reads through
+/// the GET engine. Equal to the kernel's `op::EXPORT_READ`; its row in the SEAM-07 internal-operation table is owed in the
+/// daily docs PR. It opens the request scope ([`MetadataScope::from_verified`], `ObjectIo`) and nothing else, and that
+/// scope is read-only by enforcement ([`crate::scope_gate`]): only a read-only transaction opens under it, and every
+/// mutation through one is `MD_SCOPE_VIOLATION`.
+pub const OP_EXPORT_READ: OperationCode = OperationCode(0x7F05);
 /// The three folder-security operations a `FolderSecurityAdmin` scope may carry.
 pub const FOLDER_SECURITY_OPS: [OperationCode; 3] = [
     OP_PUT_FOLDER_SECURITY,
@@ -1529,6 +1546,22 @@ impl MetadataScope {
             purpose,
             operation,
         )
+    }
+
+    /// (S4.18 T5-1b) This test scope reshaped to `domain`, `tenant` and `namespace`: the gate's tests give an
+    /// [`OP_EXPORT_READ`] scope a namespace-free or administrative shape, which no product constructor builds. Never a
+    /// product path and never evidence of authority.
+    #[cfg(test)]
+    pub(crate) fn with_test_shape(
+        mut self,
+        domain: DomainClass,
+        tenant: Option<TenantId>,
+        namespace: Option<NamespaceId>,
+    ) -> Self {
+        self.domain = domain;
+        self.tenant = tenant;
+        self.namespace = namespace;
+        self
     }
 
     /// S6.28 L1: whether `other` names the same authority as this scope (domain, tenant, namespace, principal, purpose,
@@ -2432,6 +2465,46 @@ impl MetadataScope {
         let mut scope = Self::namespace_admin(grant, commit, actor);
         scope.purpose = ScopePurpose::BucketIntegrityAdmin;
         Ok(scope)
+    }
+
+    /// (S4.10b2-1; nv-stx's SEAM-03 ruling of 22 November 2026) The `SecurityDomainRegistrationAdmin` scope (purpose 59)
+    /// of a kernel-minted [`NamespaceProfileGrant`] (consumed: one grant, one scope), built as
+    /// [`MetadataScope::for_namespace_profile`] builds its own: the grant's tenant, namespace, epoch and deadline,
+    /// `commit` as its reconcile identity (self-marked), `actor` the verified assertion's principal. What the store
+    /// admits under it is [`crate::scope_gate`]'s (purpose 59).
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a grant minted for any other operation.
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_security_domain_registration(
+        grant: NamespaceProfileGrant,
+        commit: CommitId,
+        actor: PrincipalId,
+    ) -> Result<Self, MdError> {
+        // SEAM-03 INV-MD-02: (nv-stx's condition 7) only a SecurityDomainRegister grant builds purpose 59, and that
+        // grant builds no other scope
+        if grant.op() != NamespaceAdminOp::SecurityDomainRegister {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        let mut scope = Self::namespace_admin(grant, commit, actor);
+        scope.purpose = ScopePurpose::SecurityDomainRegistrationAdmin;
+        Ok(scope)
+    }
+
+    /// (S4.10b2-1) A test `SecurityDomainRegistrationAdmin` scope that no kernel minted, as
+    /// [`MetadataScope::for_security_domain_registration`] builds one. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_security_domain_registration(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        commit: CommitId,
+        deadline: Deadline,
+        actor: PrincipalId,
+    ) -> Self {
+        let mut s = Self::for_test_namespace_profile_as(tenant, namespace, commit, deadline, actor);
+        s.purpose = ScopePurpose::SecurityDomainRegistrationAdmin;
+        s
     }
 
     /// (q143 PR 3) A test `BucketIntegrityAdmin` scope that no kernel minted, as [`MetadataScope::for_bucket_integrity`]
@@ -7014,6 +7087,62 @@ impl Record for crate::records::namespace_security_profile::NamespaceSecurityPro
     }
 }
 
+/// (S4.10b2-1) The SecurityDomainRegistration family tag (§3.4.4 `0xC3`, pending the docs PR's row).
+pub const FAMILY_SECURITY_DOMAIN_REGISTRATION: u8 =
+    crate::records::security_domain_registration::SECURITY_DOMAIN_REGISTRATION_FAMILY;
+
+/// (S4.10b2-1) SecurityDomainRegistration `0xC3` key: `(security_domain)`, one record per (namespace, security domain).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SecurityDomainRegistrationKey {
+    pub security_domain: nv_stx_types::id::SecurityDomainId,
+}
+
+impl ReadSetKey for SecurityDomainRegistrationKey {
+    const FAMILY: u8 = FAMILY_SECURITY_DOMAIN_REGISTRATION;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.id(self.security_domain.as_bytes())?;
+        Ok(())
+    }
+}
+
+read_set_key!(SecurityDomainRegistrationKey);
+
+impl Record for crate::records::security_domain_registration::SecurityDomainRegistration {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_SECURITY_DOMAIN_REGISTRATION;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 =
+        crate::records::security_domain_registration::SECURITY_DOMAIN_REGISTRATION_SCHEMA_VERSION;
+    type Key = SecurityDomainRegistrationKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::security_domain_registration::SECURITY_DOMAIN_REGISTRATION_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<SecurityDomainRegistrationKey>, MdError> {
+        // SEAM-03 INV-MD-38: (nv-stx's condition 3) field 1 is the key's security domain: the store refuses a row
+        // written to or read from another key
+        Ok(Some(SecurityDomainRegistrationKey {
+            security_domain: self.security_domain()?,
+        }))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        // SEAM-03 INV-MD-38: the same check for a scope-free reader (OD-MD-30)
+        Ok(Some(
+            SecurityDomainRegistrationKey {
+                security_domain: self.security_domain()?,
+            }
+            .encode_in(ns)?,
+        ))
+    }
+}
+
 /// The whole NamespaceSecurityProfile `0xC0` range of `scope`'s namespace: every version, in version order, so a
 /// reverse scan of limit 1 reads the current one (nv-stx5 condition 4).
 ///
@@ -10021,6 +10150,10 @@ pub trait MetadataAuthority: Send + Sync + 'static {
 /// [`GuardedTxn::get_fenced_lock_ahead_also`]'s answer: the fenced record and the extra one, each `None` when absent.
 pub type FencedAlso<R, A> = (Option<Versioned<R>>, Option<Versioned<A>>);
 
+/// [`GuardedTxn::last_infra_audit_batch`]'s answer: the newest AuditBatch `0x14` row's raw `(key, value)`, `None` with no
+/// batch.
+pub type InfraBatchRaw = Option<(Vec<u8>, Vec<u8>)>;
+
 /// §3.7 `GuardedTxn`, the §3.7a subset plus §3.12 `emit` (WP-D0-11 (e)); `scan` is deferred.
 pub trait GuardedTxn: Send {
     fn start_ts(&self) -> u64;
@@ -10570,6 +10703,27 @@ pub trait GuardedTxn: Send {
     > + Send {
         let _ = partition;
         async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
+    }
+    /// (OD-TEL-24 follow-up) The newest infrastructure AuditBatch `0x14` row of `partition`, raw `(key, value)`: one
+    /// reverse read of limit 1 over [`infra_audit_batch_scope_range`], at the transaction's read timestamp (a snapshot
+    /// read, never locked), so a `BudgetGrantAdmin` append to the infrastructure stream learns `sealed_through`. The row
+    /// is answered undecoded: CP-019 parses it with its one `sealed_through` parser (`infra_seal::sealed_through`, the
+    /// same one its raw membership paths use), which checks the key, the value header and the batch against the
+    /// partition. A stale snapshot under-reports what is sealed, so the lag bound fails closed. `None`: no batch yet.
+    ///
+    /// The DEFAULT answers `Ok(None)`, never an error: an implementor without this read reports nothing sealed, so the
+    /// appender takes `sealed_through` 0 and counts every event since seq 1 as unsealed. That over-reports the lag, so
+    /// the reserve bound fails closed, exactly the behaviour before this read existed; it never weakens the bound.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` outside a `BudgetGrantAdmin` scope or for a range its gate does not pin (partition 0's
+    /// only); the store's failure class.
+    fn last_infra_audit_batch(
+        &mut self,
+        partition: u16,
+    ) -> impl Future<Output = Result<InfraBatchRaw, MdError>> + Send {
+        let _ = partition;
+        async { Ok(None) }
     }
     /// (S1.18 (C) slice 1) T2 sealer: at most `limit` (≤ [`MAX_OUTBOX_READ`]) Administrative AuditEvent `0x20` rows of
     /// `partition` with `seq > after`, in order, read (not locked) at the transaction's read timestamp, over
@@ -11577,8 +11731,9 @@ pub use ingress::IngressGroupKey;
 mod budget;
 pub use budget::{
     BudgetGrantKey, FAMILY_BUDGET_GRANT, FAMILY_GRANT_INSTANCE, GrantInstanceKey,
-    InfraAuditEventKey, InfraAuditEventRow, InfraAuditHeadKey, InfraAuditHeadRow,
-    MAX_BUDGET_GRANT_SCAN, MAX_USER_GRANT_BATCH,
+    InfraAuditBatchKey, InfraAuditBatchRow, InfraAuditEventKey, InfraAuditEventRow,
+    InfraAuditHeadKey, InfraAuditHeadRow, MAX_BUDGET_GRANT_SCAN, MAX_USER_GRANT_BATCH,
+    infra_audit_batch_scope_range,
 };
 
 #[cfg(test)]

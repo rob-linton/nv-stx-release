@@ -145,8 +145,13 @@
 //! any other unexpected exit is `ProductFailure`. A ctl step is a positive assertion. Its `steps.json.raw` line keeps
 //! the words as its `key` and carries `ctl` ([`CtlReport`]: the words, the argument counts, the expected and observed
 //! exit and the times), never an argument value, a bound argument, the program's path, stdout or stderr.
+//! A ctl S3 command with `actor` (S2.19 slice 15 (iii)) runs over the S3 connection of its `via` actor's endpoint with
+//! its own actor's credentials file and the run's [`Options::ca_file`]; an actor with no file, or a run with no CA
+//! file, runs nothing (`NotSent`). A negative ctl step is one negative assertion, its observed guard the S3 `<Code>`
+//! of nv-stxctl's refusal line (exit 0: [`OBSERVED_ACCEPTED`], `ProductFailure`; the guard unproven: `NoData`), and a
+//! positive one's `save`s join the placeholders as a `mgmt` step's do (`saved` names them).
 //!
-//! Cleanup: a run never silently leaves an object behind, and never deletes one it did not write. A key is live from
+//! Cleanup:a run never silently leaves an object behind, and never deletes one it did not write. A key is live from
 //! a `put` that answered 2xx until a `delete` of it answers 2xx. A `put` answered 4xx wrote nothing, so its key is not
 //! live: an object already there belongs to someone else. A sent `put` with an ambiguous outcome (5xx, another status,
 //! a broken exchange or a timeout) makes its key "left, unverified": recorded, never deleted. After the steps and
@@ -208,6 +213,9 @@ pub struct Endpoint {
     pub bucket: String,
     pub region: String,
     pub creds: Credentials,
+    /// The 0600 file `creds` was read from (`--actor`, `--creds`): a `ctl` S3 step with `actor` hands nv-stxctl this
+    /// path, never the secret (S2.19 slice 15 (iii)); `None` when the credentials were not read from a file.
+    pub creds_file: Option<PathBuf>,
 }
 
 /// A declared `[[actor]]` bound to its endpoint and credentials (`--actor`).
@@ -322,6 +330,9 @@ pub struct Options {
     /// command's `--endpoint`, `--sni`, `--ca`, `--credentials`), passed to every `ctl` step after its words and never
     /// recorded.
     pub nvstxctl_args: Vec<String>,
+    /// `--ca` (S2.19 slice 15 (iii)): the CA file a `ctl` S3 step with `actor` hands nv-stxctl as `--ca`; `None` runs
+    /// no such step ([`StepResult::NotSent`]).
+    pub ca_file: Option<PathBuf>,
 }
 
 /// The future a [`HostProbes`] call returns: the probe records of one pass.
@@ -1968,6 +1979,7 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
     // a request of actor `a` carried by actor `v`'s endpoint: v's address, name, TLS and bucket, a's credentials
     let endpoint = |a: usize, v: usize| Endpoint {
         creds: bound[a].1.creds.clone(),
+        creds_file: bound[a].1.creds_file.clone(),
         ..bound[v].1.clone()
     };
     // the probes run once per distinct endpoint (address and name)
@@ -2126,17 +2138,56 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                 continue;
             }
             if s.op == Op::Ctl {
-                let (result, detail, report) = super::ctl::ctl_step(
-                    s,
-                    opts.nvstxctl.as_deref(),
-                    &opts.nvstxctl_args,
-                    &vars,
-                    opts.step_timeout,
-                )
-                .await;
+                // S2.19 slice 15 (iii): an S3 command's actor binds its connection (via's endpoint, actor's creds)
+                let conn = match s.actor.as_deref() {
+                    None => Ok(Vec::new()),
+                    Some(a) if bound.is_empty() => Err(format!(
+                        "actor `{a}` has no S3 binding (--actor) to hand nv-stxctl: nothing was run"
+                    )),
+                    Some(a) => {
+                        let ep = endpoint(idx(Some(a)), idx(s.endpoint_actor()));
+                        match (&ep.creds_file, &opts.ca_file) {
+                            (Some(creds), Some(ca)) => Ok(super::ctl::connection(
+                                &ep.addr.to_string(),
+                                &ep.host,
+                                ca,
+                                creds,
+                            )),
+                            _ => Err(format!(
+                                "actor `{a}` has no credentials file or the run no --ca file to hand nv-stxctl: \
+                                 nothing was run"
+                            )),
+                        }
+                    }
+                };
+                let o = match conn {
+                    Ok(conn) => {
+                        super::ctl::ctl_step(
+                            s,
+                            opts.nvstxctl.as_deref(),
+                            &opts.nvstxctl_args,
+                            &conn,
+                            &vars,
+                            opts.step_timeout,
+                        )
+                        .await
+                    }
+                    Err(why) => super::ctl::CtlOutcome {
+                        result: StepResult::NotSent,
+                        detail: Some(why),
+                        report: None,
+                        observed_guard: None,
+                        saves: Vec::new(),
+                    },
+                };
                 let r = &mut steps[i];
-                (r.result, r.detail, r.ctl) = (result, detail, report);
-                if result != StepResult::AsExpected {
+                (r.result, r.detail, r.ctl, r.observed_guard) =
+                    (o.result, o.detail, o.report, o.observed_guard);
+                for (name, v) in o.saves {
+                    r.saved.push(name.clone());
+                    vars.insert(name, v);
+                }
+                if r.result != StepResult::AsExpected {
                     break;
                 }
                 continue;
@@ -2644,6 +2695,7 @@ mod tests {
             bucket: "bkt".to_owned(),
             region: "us-east-1".to_owned(),
             creds: Credentials::new("AKIDEXAMPLE", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"),
+            creds_file: None,
         }
     }
 

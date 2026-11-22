@@ -1004,6 +1004,14 @@ pub(crate) enum Reprovision {
     },
 }
 
+/// `ERR_RESERVE_EXHAUSTED` with `params.budget` naming the budget that is exhausted (DoD-2, EX-D0-04): `sessions`,
+/// `staging_bytes`, `journal_floor` or `busy`, so a refusal shows which one decided it. The call site logs the numbers.
+fn reserve_exhausted(budget: &'static str) -> Answer {
+    use nv_stx_errors::map::problem::ParamValue;
+    let params = BTreeMap::from([("budget".to_owned(), ParamValue::Text(budget.to_owned()))]);
+    Answer::RefusedWith(err::ERR_RESERVE_EXHAUSTED, params)
+}
+
 /// The code a refusal renders, by name from the registry (never a second local spelling).
 fn name(code: ErrorCode) -> String {
     registry::lookup(code).map_or_else(String::new, |e| e.name().to_owned())
@@ -3534,16 +3542,48 @@ impl PackageHost {
         // live verified one frees at its expiry or DELETE. So the answer is ERR_RESERVE_EXHAUSTED. A reservation
         // larger than the whole budget (above) can never fit and stays ERR_LIMIT_EXCEEDED (SEAM-17 owner ruling,
         // nv-stx3, 8 Nov 2026)
-        if inner.sessions.len() >= MAX_SESSIONS
-            || reserved.saturating_add(r.total_size) > self.staging_budget.get()
-        {
-            return refuse(Refusal::problem(err::ERR_RESERVE_EXHAUSTED));
+        if inner.sessions.len() >= MAX_SESSIONS {
+            tracing::warn!(
+                f.budget = "sessions",
+                f.sessions = inner.sessions.len(),
+                f.max_sessions = MAX_SESSIONS,
+                "package upload: reserve refused, the session bound is full"
+            );
+            return reserve_exhausted("sessions");
+        }
+        if reserved.saturating_add(r.total_size) > self.staging_budget.get() {
+            tracing::warn!(
+                f.budget = "staging_bytes",
+                f.reserved = reserved,
+                f.total_size = r.total_size,
+                f.staging_budget = self.staging_budget.get(),
+                "package upload: reserve refused, the open sessions' reserved bytes leave no room for this one"
+            );
+            return reserve_exhausted("staging_bytes");
         }
         // a new session needs JOURNAL_FLOOR left in the journal's state share, so uploads never crowd out the node's
         // other writes; a journal that cannot report its share refuses too
         let share = self.journal.lock().ok().and_then(|j| j.state_share());
-        if share.is_none_or(|(used, budget)| used.saturating_add(JOURNAL_FLOOR) >= budget) {
-            return refuse(Refusal::problem(err::ERR_RESERVE_EXHAUSTED));
+        match share {
+            None => {
+                tracing::warn!(
+                    f.budget = "journal_floor",
+                    f.journal_floor = JOURNAL_FLOOR,
+                    "package upload: reserve refused, the journal's state share is unreported"
+                );
+                return reserve_exhausted("journal_floor");
+            }
+            Some((used, budget)) if used.saturating_add(JOURNAL_FLOOR) >= budget => {
+                tracing::warn!(
+                    f.budget = "journal_floor",
+                    f.journal_used = used,
+                    f.journal_floor = JOURNAL_FLOOR,
+                    f.journal_budget = budget,
+                    "package upload: reserve refused, less than the floor is left in the journal's state share"
+                );
+                return reserve_exhausted("journal_floor");
+            }
+            Some(_) => {}
         }
         // SEAM-02 INV-DM-24: an unavailable CSPRNG yields no ID
         let Ok(upload_id) =
@@ -3809,7 +3849,8 @@ impl PackageHost {
         let busy = inner
             .sessions
             .iter()
-            .any(|(k, u)| k != id && u.state == UploadState::Completing);
+            .find(|(k, u)| *k != id && u.state == UploadState::Completing)
+            .map(|(k, _)| k.clone());
         let Inner {
             sessions,
             ops: store,
@@ -3870,8 +3911,14 @@ impl PackageHost {
         if !u.in_flight.is_empty() {
             return Answer::Refused(Refusal::problem(err::ERR_LIMIT_EXCEEDED));
         }
-        if busy {
-            return Answer::Refused(Refusal::problem(err::ERR_RESERVE_EXHAUSTED));
+        if let Some(other) = busy {
+            tracing::warn!(
+                f.budget = "busy",
+                f.upload_id = %id,
+                f.completing_upload_id = %other,
+                "package upload: complete refused, another session's verification is staging (one at a time)"
+            );
+            return reserve_exhausted("busy");
         }
         // SEAM-19 INV-DEP-13: only a fully received artifact is verified; nothing partial is ever staged
         let whole = ByteRange {

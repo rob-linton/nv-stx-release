@@ -430,6 +430,7 @@ fn serve(
         bucket: "scen".into(),
         region: "us-east-1".into(),
         creds: Credentials::new(ACCESS_KEY, SECRET),
+        creds_file: None,
     };
     Bed { rt, ep, double, ca }
 }
@@ -448,6 +449,7 @@ fn opts() -> Options {
         dry_run_faults: false,
         nvstxctl: None,
         nvstxctl_args: Vec::new(),
+        ca_file: None,
     }
 }
 
@@ -4290,4 +4292,358 @@ fn an_inflight_request_that_ends_before_its_mark_fires_nothing() {
         o.record.harness_failure
     );
     validated(&o, "inflight-early");
+}
+
+// ---- S2.19 slice 15 (iii): ctl S3 commands with an actor's connection, negative guards, stdout and save ----------
+
+/// The fake S3 nv-stxctl: logs its argv; call `n` (1-based) prints `out-<n>` on stdout and `err-<n>` on stderr and
+/// exits with `exit-<n>` (else 0); `probe` (the readiness check) exits 0 unlogged.
+const FAKE_S3_NVSTXCTL: &str = r#"#!/bin/sh
+d=$(dirname "$0")
+[ "$1" = probe ] && exit 0
+printf '%s\n' "$*" >> "$d/log"
+n=$(wc -l < "$d/log" | tr -d ' ')
+[ -e "$d/out-$n" ] && cat "$d/out-$n"
+[ -e "$d/err-$n" ] && cat "$d/err-$n" >&2
+[ -e "$d/exit-$n" ] && exit "$(cat "$d/exit-$n")"
+exit 0
+"#;
+
+/// A subject, a grant ID and a release digest the scenario fills from `--var` or a `save`: values never recorded.
+const S15_SUBJECT: &str = "principal:pr_0subjectvalueq9z00000000000";
+const S15_GRANT: &str = "gt_0grantvalueq9z0000000000000";
+const S15_RELEASE: &str = "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1";
+
+/// Actor a's own show (stdout read back), b's key over a's endpoint refused with a guard, a grant create whose
+/// stdout is saved and a revoke that uses it.
+const S15_SCENARIO: &str = r#"
+schema  = "nv-stx.scenario.v1"
+class   = "tier-b"
+code    = "s3"
+name    = "t"
+seed    = 1
+purpose = "p"
+
+[health]
+probes = ["s3-endpoint-reachable"]
+
+[[actor]]
+name = "a"
+
+[[actor]]
+name = "b"
+
+[[step]]
+id     = "a-show"
+op     = "ctl"
+actor  = "a"
+ctl    = ["s3", "identity-mappings", "show", "--subject", "{subject}"]
+expect = { stdout = ["{subject}\tS-1-5-32-544\t"] }
+
+[[step]]
+id       = "b-on-a"
+op       = "ctl"
+actor    = "b"
+via      = "a"
+ctl      = ["s3", "identity-mappings", "show", "--subject", "{subject}"]
+expect   = { exit = 4 }
+negative = { paired_positive = "a-show", pairing = "denied-vs-permitted-same-fixture", guard = "InvalidAccessKeyId", falsified_by = "known-invalid" }
+
+[[step]]
+id     = "create"
+op     = "ctl"
+actor  = "a"
+ctl    = ["grant", "create", "--bucket", "shared", "--release", "{release}"]
+save   = { g = "stdout" }
+expect = { stdout = ["gt_"] }
+
+[[step]]
+id    = "revoke"
+op    = "ctl"
+actor = "a"
+ctl   = ["grant", "revoke", "--bucket", "shared", "--grant", "{g}"]
+"#;
+
+struct FakeS3Ctl {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+impl FakeS3Ctl {
+    fn new(tag: &str) -> FakeS3Ctl {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch(tag);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nv-stxctl");
+        std::fs::write(&path, FAKE_S3_NVSTXCTL).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for _ in 0..200 {
+            match std::process::Command::new(&path).arg("probe").status() {
+                Ok(s) if s.success() => return FakeS3Ctl { dir, path },
+                _ => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        panic!("HARNESS: the fake nv-stxctl never ran");
+    }
+
+    fn log(&self) -> Vec<String> {
+        std::fs::read_to_string(self.dir.join("log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Call `n` prints `out`, `err` and exits `exit`.
+    fn call(&self, n: usize, out: &str, err: &str, exit: i32) {
+        std::fs::write(self.dir.join(format!("out-{n}")), out).unwrap();
+        std::fs::write(self.dir.join(format!("err-{n}")), err).unwrap();
+        std::fs::write(self.dir.join(format!("exit-{n}")), exit.to_string()).unwrap();
+    }
+
+    fn clear(&self) {
+        for e in std::fs::read_dir(&self.dir).unwrap() {
+            let p = e.unwrap().path();
+            if p != self.path {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+}
+
+impl Drop for FakeS3Ctl {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// bed2's actors with credentials files (the fake never reads them: only their paths reach nv-stxctl).
+fn s15_actors(actors: &[ActorEndpoint], dir: &Path) -> Vec<ActorEndpoint> {
+    actors
+        .iter()
+        .map(|a| ActorEndpoint {
+            endpoint: Endpoint {
+                creds_file: Some(dir.join(format!("creds-{}", a.name))),
+                ..a.endpoint.clone()
+            },
+            ..a.clone()
+        })
+        .collect()
+}
+
+fn s15_opts(nv: &FakeS3Ctl) -> Options {
+    Options {
+        nvstxctl: Some(nv.path.clone()),
+        nvstxctl_args: vec!["--profile".to_owned(), NV_PROFILE.to_owned()],
+        ca_file: Some(nv.dir.join("ca.pem")),
+        vars: [
+            ("subject".to_owned(), S15_SUBJECT.to_owned()),
+            ("release".to_owned(), S15_RELEASE.to_owned()),
+        ]
+        .into_iter()
+        .collect(),
+        ..opts()
+    }
+}
+
+/// ALLOW (S2.19 slice 15 (iii)): each ctl S3 step with `actor` runs as `<words> <bound args> --endpoint <via's address>
+/// --sni <via's name> --ca <the run's CA> --credentials <the actor's file> <step args>`; a's show passes on its stdout
+/// line, b's key over a's endpoint is a negative assertion whose guard is the refusal line's S3 `<Code>`, the create's
+/// one-token stdout is saved and fills the revoke. The record validates (the negative pairs with a-show), and neither
+/// it nor `steps.json.raw` holds stdout, stderr, a filled value, a path or the bound arguments.
+#[test]
+fn ctl_s3_commands_run_over_the_actors_connection_and_judge_guard_stdout_and_save() {
+    let (b, actors) = bed2(Faults::default());
+    let nv = FakeS3Ctl::new("s15-allow");
+    let actors = s15_actors(&actors, &nv.dir);
+    nv.call(
+        1,
+        &format!("{S15_SUBJECT}\tS-1-5-32-544\t2026-11-22T00:00:00.000Z\t1\n"),
+        "",
+        0,
+    );
+    nv.call(
+        2,
+        "",
+        "nv-stxctl: identity-mappings show: HTTP 403, Code InvalidAccessKeyId\n",
+        4,
+    );
+    nv.call(3, &format!("{S15_GRANT}\n"), "", 0);
+    let sc = Scenario::parse(S15_SCENARIO).unwrap();
+    let o =
+        b.rt.block_on(run::run_actors(&sc, &actors, &s15_opts(&nv)))
+            .unwrap();
+    assert_eq!(o.record.outcome, Outcome::Pass, "{:?}", o.steps);
+    let addr = actors[0].endpoint.addr.to_string();
+    let ca = nv.dir.join("ca.pem");
+    let conn = |who: &str| {
+        format!(
+            "--endpoint {addr} --sni {HOST_A} --ca {} --credentials {}",
+            ca.display(),
+            nv.dir.join(format!("creds-{who}")).display()
+        )
+    };
+    assert_eq!(
+        nv.log(),
+        [
+            format!(
+                "s3 identity-mappings show --profile {NV_PROFILE} {} --subject {S15_SUBJECT}",
+                conn("a")
+            ),
+            // b's credentials over a's endpoint (via)
+            format!(
+                "s3 identity-mappings show --profile {NV_PROFILE} {} --subject {S15_SUBJECT}",
+                conn("b")
+            ),
+            format!(
+                "grant create --profile {NV_PROFILE} {} --bucket shared --release {S15_RELEASE}",
+                conn("a")
+            ),
+            format!(
+                "grant revoke --profile {NV_PROFILE} {} --bucket shared --grant {S15_GRANT}",
+                conn("a")
+            ),
+        ]
+    );
+    let neg = &o.record.assertions[1];
+    assert_eq!(
+        (
+            neg.id.as_str(),
+            neg.paired_positive.as_deref(),
+            neg.expected_guard.as_deref(),
+            neg.observed_guard.as_deref(),
+            neg.passed
+        ),
+        (
+            "b-on-a",
+            Some("a-show"),
+            Some("InvalidAccessKeyId"),
+            Some("InvalidAccessKeyId"),
+            true
+        )
+    );
+    let (record, _) = validated(&o, "s15-allow");
+    let raw = raw_steps(&o);
+    assert_eq!(raw["steps"][0]["ctl"]["connection_args"], 8);
+    assert_eq!(raw["steps"][1]["via"], "a");
+    assert_eq!(raw["steps"][2]["saved"], serde_json::json!(["g"]));
+    let text = String::from_utf8_lossy(&o.steps_raw).into_owned() + &record.to_string();
+    for v in [
+        S15_SUBJECT,
+        S15_GRANT,
+        S15_RELEASE,
+        "S-1-5-32-544",
+        "HTTP 403",
+        NV_PROFILE,
+        "--credentials",
+        nv.dir.to_str().unwrap(),
+    ] {
+        assert!(!text.contains(v), "the evidence holds `{v}`");
+    }
+}
+
+/// DENY (S2.19 slice 15 (iii)): a stdout that lacks an expected line, and a save whose stdout is not one token, are
+/// ProductFailure; a negative step's forbidden command answering exit 0 is ProductFailure (observed
+/// `OBSERVED_ACCEPTED`), its refusal by another code NoData (guard unproven); a bound argument naming a connection
+/// flag, an actor without a credentials file and a run without a CA file run nothing (HarnessFailure, NotSent).
+/// PRESERVE: `ctl_s3_commands_run_over_the_actors_connection_and_judge_guard_stdout_and_save`.
+#[test]
+fn ctl_s3_command_failures_map_to_outcomes() {
+    let (b, actors) = bed2(Faults::default());
+    let nv = FakeS3Ctl::new("s15-deny");
+    let with_files = s15_actors(&actors, &nv.dir);
+    let sc = Scenario::parse(S15_SCENARIO).unwrap();
+    let good_show = format!("{S15_SUBJECT}\tS-1-5-32-544\t2026-11-22T00:00:00.000Z\t1\n");
+    let run = |actors: &[ActorEndpoint], opts: &Options| {
+        b.rt.block_on(run::run_actors(&sc, actors, opts)).unwrap()
+    };
+    // the expected line missing
+    nv.clear();
+    nv.call(1, &format!("{S15_SUBJECT}\tS-1-5-32-545\tx\t1\n"), "", 0);
+    let o = run(&with_files, &s15_opts(&nv));
+    assert_eq!(o.record.outcome, Outcome::ProductFailure);
+    let d = o.deciding_step().unwrap();
+    assert_eq!((d.step, d.result), (1, StepResult::Mismatch));
+    assert!(
+        d.detail
+            .as_deref()
+            .unwrap()
+            .contains("expect.stdout entry 1"),
+        "{d:?}"
+    );
+    assert!(!d.detail.as_deref().unwrap().contains(S15_SUBJECT));
+    validated(&o, "s15-stdout");
+    // the forbidden command accepted
+    nv.clear();
+    nv.call(1, &good_show, "", 0);
+    let o = run(&with_files, &s15_opts(&nv));
+    assert_eq!(o.record.outcome, Outcome::ProductFailure);
+    let d = o.deciding_step().unwrap();
+    assert_eq!((d.step, d.result), (2, StepResult::Mismatch));
+    assert_eq!(
+        o.record.assertions[1].observed_guard.as_deref(),
+        Some(evidence::OBSERVED_ACCEPTED)
+    );
+    validated(&o, "s15-accepted");
+    // refused, but by another code: the guard is unproven
+    nv.clear();
+    nv.call(1, &good_show, "", 0);
+    nv.call(
+        2,
+        "",
+        "nv-stxctl: identity-mappings show: HTTP 403, Code AccessDenied\n",
+        4,
+    );
+    let o = run(&with_files, &s15_opts(&nv));
+    assert_eq!(o.record.outcome, Outcome::NoData);
+    assert_eq!(o.deciding_step().unwrap().result, StepResult::GuardUnproven);
+    validated(&o, "s15-unproven");
+    // a save whose stdout is two tokens
+    nv.clear();
+    nv.call(1, &good_show, "", 0);
+    nv.call(
+        2,
+        "",
+        "nv-stxctl: identity-mappings show: HTTP 403, Code InvalidAccessKeyId\n",
+        4,
+    );
+    nv.call(3, &format!("{S15_GRANT} extra\n"), "", 0);
+    let o = run(&with_files, &s15_opts(&nv));
+    assert_eq!(o.record.outcome, Outcome::ProductFailure);
+    let d = o.deciding_step().unwrap();
+    assert_eq!((d.step, d.result), (3, StepResult::Mismatch));
+    assert!(d.detail.as_deref().unwrap().contains("save g"), "{d:?}");
+    assert_eq!(
+        nv.log().len(),
+        3,
+        "the revoke never ran with no saved grant"
+    );
+    // nothing run: a bound connection flag, no credentials file, no CA file
+    for (tag, actors, opts) in [
+        (
+            "bound",
+            &with_files,
+            Options {
+                nvstxctl_args: vec!["--endpoint=127.0.0.1:1".to_owned()],
+                ..s15_opts(&nv)
+            },
+        ),
+        ("no-creds-file", &actors, s15_opts(&nv)),
+        (
+            "no-ca",
+            &with_files,
+            Options {
+                ca_file: None,
+                ..s15_opts(&nv)
+            },
+        ),
+    ] {
+        nv.clear();
+        let o = run(actors, &opts);
+        assert_eq!(o.record.outcome, Outcome::HarnessFailure, "{tag}");
+        let d = o.deciding_step().unwrap();
+        assert_eq!((d.step, d.result), (1, StepResult::NotSent), "{tag}");
+        assert!(nv.log().is_empty(), "{tag}: nothing ran");
+        validated(&o, &format!("s15-{tag}"));
+    }
 }
