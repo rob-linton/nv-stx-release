@@ -147,6 +147,26 @@ fn last_modified_ms(now: &QualifiedNow) -> u64 {
     u64::try_from(now.upper().as_millis()).unwrap_or(0)
 }
 
+/// S1.16 (G4 PR-2, PR-1 review MED-1): a CopyObjectResult always carries its `<ETag>`, so a copy whose commit was
+/// reconciled `committed` after its version was superseded or deleted (an empty ETag, note r3 §3.2) is answered
+/// `ERR_OUTCOME_UNKNOWN`: never an empty `<ETag></ETag>`, and never a guessed one.
+fn copy_etag(committed: &super::exec::Committed) -> Result<(), S3Error> {
+    if !committed.etag.is_empty() {
+        return Ok(());
+    }
+    tracing::warn!("a reconciled copy has no ETag to render; its outcome is reported unknown");
+    // SEAM-20 INV-ERR-13: an unknown outcome names what reconciles it, the copy's CommitId
+    let e = match <[u8; 16]>::try_from(committed.commit_id.as_slice()) {
+        Ok(id) => nv_stx_errors::NvStxError::builder(err::ERR_OUTCOME_UNKNOWN)
+            .reconcile(nv_stx_errors::ReconcileRef::Commit {
+                commit_id: u128::from_be_bytes(id),
+            })
+            .build(),
+        Err(_) => nv_stx_errors::NvStxError::builder(err::ERR_INTERNAL).build(),
+    };
+    Err(S3Error::new(e))
+}
+
 impl<C: MonotonicClock> Pipeline<C> {
     /// One decision and its authority, for `op` on `bucket`/`key` in the request's namespace (mod.rs steps 6-7).
     async fn copy_side(
@@ -302,6 +322,8 @@ impl<C: MonotonicClock> Pipeline<C> {
             }
             other => other.map_err(at(Stage::Relay))?,
         };
+        // S1.16 (G4 PR-2, PR-1 review MED-1): a reconciled copy whose version is gone has no ETag to render
+        copy_etag(&committed).map_err(at(Stage::Relay))?;
         // the head's qualified time (`Copy::now`); the stored time is storage's, at most this request's duration apart
         let now = last_modified_ms(&c.now);
         let version = (!committed.public_version_id.is_empty())
@@ -932,6 +954,36 @@ mod m1_tests {
             2,
             "CopyObject and UploadPartCopy both render the head's time"
         );
+    }
+
+    /// CT-S3-33 (unit part), S1.16 G4 PR-2 (PR-1 review MED-1). DENY: a reconciled copy with an empty ETag is
+    /// `ERR_OUTCOME_UNKNOWN` (500 InternalError), never a CopyObjectResult with an empty `<ETag>`. ALLOW: a copy with its
+    /// ETag renders as before.
+    #[test]
+    fn ct_s3_33_a_reconciled_copy_with_no_etag_is_outcome_unknown() {
+        use super::super::exec::Committed;
+        let gone = Committed {
+            etag: Vec::new(),
+            public_version_id: Vec::new(),
+            commit_id: vec![0xC7; 16],
+        };
+        let e = super::copy_etag(&gone).expect_err("DENY: no empty <ETag>");
+        assert_eq!(e.error().code(), nv_stx_errors::err::ERR_OUTCOME_UNKNOWN);
+        assert_eq!(
+            e.error().reconcile(),
+            Some(&nv_stx_errors::ReconcileRef::Commit {
+                commit_id: u128::from_be_bytes([0xC7; 16])
+            })
+        );
+        let s3 =
+            nv_stx_errors::map::s3::to_s3(e.error(), nv_stx_errors::map::s3::S3Resource::Object);
+        assert_eq!(s3.http, 500);
+        let kept = Committed {
+            etag: b"\"e\"".to_vec(),
+            public_version_id: Vec::new(),
+            commit_id: vec![0xC7; 16],
+        };
+        assert!(super::copy_etag(&kept).is_ok());
     }
 }
 

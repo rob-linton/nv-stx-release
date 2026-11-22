@@ -314,6 +314,8 @@ pub(crate) struct Script {
     pub(crate) put_if_none_match: bool,
     /// (S1.16) Storage offers bit 11 `reconcile.fence` (a storage whose exec host serves EXEC 4 `Reconcile`).
     pub(crate) reconcile_fence: bool,
+    /// (S1.16 G4 PR-2) Storage offers bit 27 `exec.complete-permit` (a storage that gates a Complete on its permit).
+    pub(crate) complete_permit: bool,
     /// (S5.6-3a slice 1c) The `instance.id` HELLO_ACK asserts (normally [`STORAGE_INSTANCE`]).
     pub(crate) instance_id: [u8; 16],
     /// (S4.20) Storage offers feature bit 14 `meta.meter-checkpoint`, as a META host with meter ports does; off, it is
@@ -371,6 +373,7 @@ impl Script {
             put_pin: true,
             put_if_none_match: true,
             reconcile_fence: false,
+            complete_permit: false,
             instance_id: STORAGE_INSTANCE,
             meter_checkpoint: false,
         }
@@ -473,6 +476,9 @@ fn storage_hello(s: &Script) -> LocalHello {
     }
     if s.reconcile_fence {
         supported = supported.with(Feature::RECONCILE_FENCE);
+    }
+    if s.complete_permit {
+        supported = supported.with(Feature::EXEC_COMPLETE_PERMIT);
     }
     if s.exec_offer {
         supported = supported.with(Feature::EXEC_COMPLETE_CONTINUATION);

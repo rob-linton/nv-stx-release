@@ -297,6 +297,16 @@ pub(super) fn exec_err(e: ExecFail) -> S3Error {
                 .build(),
         );
     }
+    // SEAM-20 INV-ERR-13: an unknown outcome after a permit renders with the CommitId that reconciles it
+    if let (true, Some(id)) = (e.code == err::ERR_OUTCOME_UNKNOWN, e.commit) {
+        return S3Error::new(
+            NvStxError::builder(e.code)
+                .reconcile(nv_stx_errors::ReconcileRef::Commit {
+                    commit_id: u128::from_be_bytes(id),
+                })
+                .build(),
+        );
+    }
     code(e.code)
 }
 
@@ -2504,6 +2514,7 @@ mod stopped_after_head_tests {
         let gone = ExecFail {
             code: err::ERR_TRANSPORT_LOST,
             rule: CLIENT_GONE,
+            commit: None,
         };
         assert_eq!(level_of(&counts, &gone), "INFO");
         assert_eq!(counts.snapshot().client_aborts, 1);
@@ -2511,10 +2522,12 @@ mod stopped_after_head_tests {
             ExecFail {
                 code: err::ERR_TRANSPORT_LOST,
                 rule: "storage's session ended during the GET",
+                commit: None,
             },
             ExecFail {
                 code: err::ERR_DEADLINE_EXCEEDED,
                 rule: "the client took no GET body bytes within the idle bound",
+                commit: None,
             },
         ] {
             assert_eq!(level_of(&counts, &other), "WARN", "{}", other.rule);

@@ -525,8 +525,9 @@ fn out_of_order() -> PutRefused {
     )
 }
 
-/// §21.3 F1: the status is `ExecError::status`'s, and each status has one code.
-fn permit_refusal(e: ExecError) -> PutRefused {
+/// §21.3 F1: the status is `ExecError::status`'s, and each status has one code. (S1.16) A gated Complete's permit
+/// refusal is rendered by it too (`serve::complete_permit`).
+pub(crate) fn permit_refusal(e: ExecError) -> PutRefused {
     let status = e.status();
     let (check, error) = match status {
         RpcStatus::PermitMismatch => {

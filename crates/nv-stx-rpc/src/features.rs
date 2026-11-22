@@ -86,11 +86,16 @@ impl Feature {
     /// (412) otherwise. A storage without it would drop the field as unknown and overwrite, so the lb sends it only
     /// when this is negotiated and otherwise refuses the request `S3_HEADER_UNSUPPORTED` (501), as before.
     pub const EXEC_PUT_IF_NONE_MATCH: Feature = Feature(26);
+    /// (S1.16 G4 PR-2, nv-stx's SEAM-08 ruling of 23 November 2026) Bit 27 `exec.complete-permit`: a Complete `Dispatch`
+    /// that requires it is permit-gated. Storage answers one `Accepted{exec, commit_id}` and runs W6 only after the lb's
+    /// `PermitComplete`; with bit 27 negotiated, a unary answer to such a Complete is a protocol violation. Without it the
+    /// Complete stays unary. Bit 11 `reconcile.fence` keeps its own meaning (the `Reconcile` target fields only).
+    pub const EXEC_COMPLETE_PERMIT: Feature = Feature(27);
     /// Confidential extension context claims (C1, reserved).
     pub const CONF_EXT_CONTEXT: Feature = Feature(64);
 
     /// Every registered feature, in bit order.
-    pub const ALL: [Feature; 28] = [
+    pub const ALL: [Feature; 29] = [
         Feature::CORE_V1,
         Feature::TRANSPORT_LOCAL_OWNED,
         Feature::TRANSPORT_LOCAL_LOAN,
@@ -118,6 +123,7 @@ impl Feature {
         Feature::META_RESOLVE_PIN,
         Feature::EXEC_PUT_PIN,
         Feature::EXEC_PUT_IF_NONE_MATCH,
+        Feature::EXEC_COMPLETE_PERMIT,
         Feature::CONF_EXT_CONTEXT,
     ];
 
@@ -161,6 +167,7 @@ impl Feature {
             24 => "meta.resolve-pin",
             25 => "exec.put-pin",
             26 => "exec.put-if-none-match",
+            27 => "exec.complete-permit",
             64 => "conf.ext-context",
             _ => "reserved",
         }
@@ -179,8 +186,8 @@ pub struct FeatureSet(u128);
 impl FeatureSet {
     /// No bit.
     pub const EMPTY: FeatureSet = FeatureSet(0);
-    /// Every registered bit (bits 0-25 and 64).
-    pub const REGISTERED: FeatureSet = FeatureSet(0x0000_0000_0000_0001_0000_0000_07FF_FFFF);
+    /// Every registered bit (bits 0-27 and 64).
+    pub const REGISTERED: FeatureSet = FeatureSet(0x0000_0000_0000_0001_0000_0000_0FFF_FFFF);
 
     /// The raw 128-bit value.
     pub fn from_bits(bits: u128) -> FeatureSet {
@@ -344,7 +351,7 @@ mod tests {
         assert!(FeatureSet::EMPTY.is_empty() && !a.is_empty());
         let all = FeatureSet::from_bits(u128::MAX);
         assert_eq!(all.bits().count(), 128);
-        assert_eq!(all.unregistered().bits().count(), 128 - 28);
+        assert_eq!(all.unregistered().bits().count(), 128 - 29);
         assert!(!all.unregistered().bits().any(|b| b == 0
             || b == 16
             || b == 17
@@ -356,6 +363,7 @@ mod tests {
             || b == 24
             || b == 25
             || b == 26
+            || b == 27
             || b == 64));
         assert_eq!(
             FeatureSet::from_bits(1 << 30 | 1 << 127)
@@ -387,7 +395,11 @@ mod tests {
             Feature::from_bit(26).map(Feature::name),
             Some("exec.put-if-none-match")
         );
-        assert_eq!(Feature::from_bit(27), None, "bit 27 is still reserved");
+        assert_eq!(
+            Feature::from_bit(27).map(Feature::name),
+            Some("exec.complete-permit")
+        );
+        assert_eq!(Feature::from_bit(28), None, "bit 28 is still reserved");
         assert_eq!(
             Feature::from_bit(19).map(Feature::name),
             Some("transport.local-relay")
