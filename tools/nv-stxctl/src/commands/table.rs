@@ -859,6 +859,35 @@ pub(crate) const COMMANDS: &[Command] = &[
         ],
         "One key lineage of the namespace and its versions' states (metadata only; namespace.key-admin).",
     ),
+    // S2.19: the namespace key changes, cluster authority only, each under the caller's own key (never generated)
+    cluster(
+        "namespace.keys.rotate",
+        &["namespace", "keys", "rotate"],
+        &[R("namespaces.keys.rotate")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::pos("key_id"),
+            Arg::req("--idempotency-key", "idempotency_key_required"),
+        ],
+        "Rotates one key lineage of the namespace: its next version becomes Active and the previous one DecryptOnly \
+         (namespace.key-admin; the key is required, so a rerun replays the first rotation).",
+    ),
+    cluster(
+        "namespace.keys.revoke",
+        &["namespace", "keys", "revoke"],
+        &[R("namespaces.keys.revoke")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::pos("key_id"),
+            Arg::req("--key-version", "key_version"),
+            Arg::req("--reason", "key_revocation_reason"),
+            Arg::req("--idempotency-key", "idempotency_key_required"),
+        ],
+        "Revokes one version of a key lineage of the namespace; every later lease of it is refused \
+         (namespace.key-admin; the key is required, so a rerun replays the first revocation).",
+    ),
     // S2.19 slice C19: the tenant create, the namespace's restores and a binding field's option query, cluster
     // authority only
     cluster(
@@ -1819,6 +1848,34 @@ pub(crate) const COMMANDS: &[Command] = &[
             Arg::pos("checkpoint_id"),
         ],
         "One backup checkpoint's state, sequence, kind and barrier.",
+    ),
+    // S2.19: the namespace export and its state, cluster authority only
+    cluster(
+        "namespace.backups.export",
+        &["namespace", "backups", "export"],
+        &[R("namespaces.backups.export")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::pos("checkpoint_id"),
+            KEY,
+        ],
+        "Exports the namespace's current objects as a signed logical package under the accepted checkpoint's policy \
+         destination (the tenant root only); the answer names the export, which `namespace backups exports show` \
+         follows.",
+    ),
+    cluster(
+        "namespace.backups.exports.show",
+        &["namespace", "backups", "exports", "show"],
+        &[R("namespaces.backups.exports.get")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::pos("checkpoint_id"),
+            Arg::pos("export_id"),
+        ],
+        "One export's state (open, completed or failed), package root and, once completed, its manifest digest and \
+         counts (the tenant root only).",
     ),
     cluster(
         "tenant.plugin-installations.create",
@@ -4100,6 +4157,11 @@ pub(crate) const VALUES: &[Value] = &[
         "sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
     ),
     v("event_count", "baseline events, 1..=1000 (default 10)", "5"),
+    v(
+        "export_id",
+        "a namespace export ID (xp_…)",
+        "xp_00000000000000000000000001",
+    ),
     v("facet", "a search facet field", "content_type"),
     v(
         "failpoint",
@@ -4193,6 +4255,12 @@ pub(crate) const VALUES: &[Value] = &[
         "ik_0123456789ABCDEFGHJKMNPQRS",
     ),
     v(
+        "idempotency_key_required",
+        "an Idempotency-Key, 16-128 of [A-Za-z0-9._~-]; required and never generated, so a rerun with the same key \
+         replays the first answer",
+        "ik_0123456789ABCDEFGHJKMNPQRS",
+    ),
+    v(
         "import_timeout",
         "the import's wait in whole seconds, 1..=86400 (default 1800)",
         "60",
@@ -4236,6 +4304,17 @@ pub(crate) const VALUES: &[Value] = &[
         "ky_00000000000000000000000001",
     ),
     v("key_prefix", "an object key prefix", "docs/"),
+    v(
+        "key_revocation_reason",
+        "a key revocation reason: security_incident, key_compromised, admission_revoked, namespace_suspended, \
+         member_removed, policy_change or operator_request",
+        "operator_request",
+    ),
+    v(
+        "key_version",
+        "a key lineage's version (namespace keys show's version), a decimal, at least 1",
+        "1",
+    ),
     v("label", "a label key=value", "site=lab1"),
     v("label_filter", "a label filter key:value", "site:lab1"),
     v("legal_hold_status", "ON or OFF", "ON"),
