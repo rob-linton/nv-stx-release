@@ -12,8 +12,8 @@ use crate::admin_audit::{
 use crate::authority::{
     AdminIdempotencyKey, AdminIdempotencyRecord, FAMILY_NAMESPACE_NAME_INDEX,
     FAMILY_NAMESPACE_OWNERSHIP, FAMILY_TENANT_RECORD, NamespaceFenceKey, NamespaceNameIndexKey,
-    NamespaceOwnershipKey, NamespaceSecurityProfileKey, PrincipalKey, RoleBindingKey, ScopedRange,
-    TenantRecordKey,
+    NamespaceOwnershipKey, NamespaceSecurityProfileKey, PrincipalKey, PrincipalMirrorKey,
+    RoleBindingKey, ScopedRange, TenantRecordKey,
 };
 use crate::key::{AdminScope, KeyBuf};
 use crate::records::admin_audit::{AdminAuditBatch, AdminAuditEvent, AdminAuditHead};
@@ -22,6 +22,7 @@ use crate::records::idempotency::IdempotencyRecord;
 use crate::records::namespace_create::{NamespaceNameIndex, NamespaceOwnership};
 use crate::records::namespace_fence::NamespaceFence;
 use crate::records::namespace_security_profile::NamespaceSecurityProfile;
+use crate::records::principal_mirror::PrincipalMirror;
 use crate::records::publication::PolicyStripe;
 use crate::records::role_binding::RoleBinding;
 use crate::records::tenant_record::TenantRecord;
@@ -71,13 +72,22 @@ fn ownership_key(t: [u8; 16], n: [u8; 16]) -> Vec<u8> {
     k.id(&t).unwrap().id(&n).unwrap();
     k.finish().unwrap()
 }
+/// A principal mirror key written out from the layout: `<namespace header (t, n)> 05 03 ‖ who ‖ stripe`.
+fn mirror_key(t: [u8; 16], n: [u8; 16], who: [u8; 16], stripe: u16) -> Vec<u8> {
+    let mut k = KeyBuf::namespace(&t, &n, crate::authority::FAMILY_POLICY_STRIPE).unwrap();
+    k.u8(crate::authority::STRIPE_SCOPE_PRINCIPAL)
+        .id(&who)
+        .unwrap()
+        .u16(stripe);
+    k.finish().unwrap()
+}
 fn profile() -> NamespaceSecurityProfile {
     NamespaceSecurityProfile::initial(MetadataValueProtection::None)
 }
 
 /// ALLOW: the actor's system-home `0x04`; a System `0x06` row and range; the tenant's `0x01` (get); the tenant's name row
-/// (get, insert); the exact ownership row (get, insert); the new namespace's fence, profile version 1 and every
-/// namespace stripe (get, insert); the actor's System `0x0B` (get, insert); the system's T2 head (get, compare-and-set),
+/// (get, insert); the exact ownership row (get, insert); the new namespace's fence, profile version 1, every
+/// namespace stripe and (S2.x-M) a principal mirror at stripe 0 (get, insert); the actor's System `0x0B` (get, insert); the system's T2 head (get, compare-and-set),
 /// an event insert and the newest-batch range; each key built byte for byte as the layout says.
 #[test]
 fn s36b_the_namespace_create_reaches_its_rows() {
@@ -154,6 +164,16 @@ fn s36b_the_namespace_create_reaches_its_rows() {
         )
         .unwrap();
     }
+    // (S2.x-M) a principal mirror of the new namespace at stripe 0 (the tenant root's; CP-019 names which), get and
+    // insert, its key built byte for byte as the layout says
+    let m = PrincipalMirrorKey {
+        principal: pid(OTHER),
+    }
+    .encode(&s)
+    .unwrap();
+    assert_eq!(m, mirror_key([1; 16], [2; 16], OTHER, 0));
+    g.get::<PrincipalMirror>(&m).unwrap();
+    g.put(&m, &PrincipalMirror::default(), Some(None)).unwrap();
 
     let idem = AdminIdempotencyKey {
         actor_id: ACTOR,
@@ -198,7 +218,8 @@ fn s36b_the_namespace_create_reaches_its_rows() {
 }
 
 /// DENY on the same scope: another tenant's `0x01`, name row or ownership row (codec and forged), another namespace's
-/// ownership row and fence, a bucket stripe, profile version 2, another principal's `0x04`, a tenant `0x01` write,
+/// ownership row and fence, a bucket stripe, profile version 2, (S2.x-M) a principal mirror of another namespace or
+/// tenant, at stripe 1 or with a trailing byte, and an overwrite, plain put or delete of its own, another principal's `0x04`, a tenant `0x01` write,
 /// another actor's or the tenant's `0x0B`, the tenant's own T2 head, a System `0x06` insert, an overwrite, plain put or
 /// delete of each inserted row, a range read of its own rows, other families and the unchecked operations and marker.
 #[test]
@@ -281,6 +302,38 @@ fn s36b_the_namespace_create_refuses_every_other_key_and_write() {
         .encode(&s)
         .unwrap();
     scope_violation(g.put(&v2, &profile(), Some(None)), "profile version 2");
+    // (S2.x-M) a principal mirror of another namespace or tenant, at another stripe, or with trailing bytes; and an
+    // overwrite, plain put or delete of the new namespace's own
+    let mut trailing = mirror_key([1; 16], [2; 16], OTHER, 0);
+    trailing.push(0);
+    for (k, what) in [
+        (
+            mirror_key([1; 16], [3; 16], OTHER, 0),
+            "another namespace's mirror",
+        ),
+        (
+            mirror_key([0x71; 16], [2; 16], OTHER, 0),
+            "another tenant's mirror",
+        ),
+        (
+            mirror_key([1; 16], [2; 16], OTHER, 1),
+            "a mirror at stripe 1",
+        ),
+        (trailing, "a mirror key with a trailing byte"),
+    ] {
+        scope_violation(g.get::<PrincipalMirror>(&k), what);
+        scope_violation(g.put(&k, &PrincipalMirror::default(), Some(None)), what);
+    }
+    let own_mirror = mirror_key([1; 16], [2; 16], OTHER, 0);
+    scope_violation(
+        g.put(&own_mirror, &PrincipalMirror::default(), Some(Some(1))),
+        "a mirror overwrite",
+    );
+    scope_violation(
+        g.put(&own_mirror, &PrincipalMirror::default(), None),
+        "a mirror plain put",
+    );
+    scope_violation(g.delete::<PrincipalMirror>(&own_mirror), "a mirror delete");
     // principals other than the actor at the system home
     for (admin, who, what) in [
         (AdminScope::System, OTHER, "another system principal"),

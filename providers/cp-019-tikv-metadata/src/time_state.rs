@@ -98,6 +98,7 @@ use nv_stx_telemetry::audit::proto::{
 use nv_stx_types::id::AuditEventId;
 use tikv_client::{CheckLevel, TimestampExt, TransactionOptions};
 
+use crate::authority::infra_seal::read_sealed_through;
 use crate::authority::{TikvAuthority, decode_record, map_client_error};
 use crate::ingress_groups::{binding_stands, principal_stands};
 use crate::lb_adapter::PolicySnapshot;
@@ -384,7 +385,7 @@ pub(crate) fn discard_event(
 
 /// The audit writes of a `Delete` step (pure): the record of [`discard_event`] appended to the infrastructure stream
 /// over the locked head `head` at `head_key` ([`infra_append`]; `row_at_next`: the AuditEvent row at its `next_seq`
-/// exists). The frontier's delete is the caller's.
+/// exists; `sealed_through`: the newest batch's `last_audit_seq`, OD-TEL-24). The frontier's delete is the caller's.
 ///
 /// # Errors
 /// As [`discard_event`] and [`infra_append`] (`TEL_AUDIT_RESERVE_FULL` at the reserve floors: nothing is deleted).
@@ -392,13 +393,14 @@ pub(crate) fn discard_audit_writes(
     head_key: &[u8],
     head: Option<&[u8]>,
     row_at_next: bool,
+    sealed_through: u64,
     node: &[u8; 16],
     generation: u64,
     ids: &DiscardAuditIds,
 ) -> Result<Writes, MdError> {
     let event = discard_event(node, generation, ids)?;
     // SEAM-17 INV-MGT-12: the discard and its record commit together or not at all
-    infra_append(head_key, head, row_at_next, event).map(|(_, w)| w)
+    infra_append(head_key, head, row_at_next, sealed_through, event).map(|(_, w)| w)
 }
 
 fn production_read(
@@ -649,15 +651,29 @@ impl TikvAuthority {
                 return Err(e);
             }
         };
-        let writes =
-            match discard_audit_writes(&hkey, head.as_deref(), row_at_next, &node, generation, ids)
-            {
-                Ok(w) => w,
-                Err(e) => {
-                    let _ = txn.rollback().await;
-                    return Err(e);
-                }
-            };
+        // OD-TEL-24: the newest infrastructure batch, a snapshot read (never locked)
+        let sealed_through = match read_sealed_through(&mut txn, INFRA_AUDIT_PARTITION).await {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(e);
+            }
+        };
+        let writes = match discard_audit_writes(
+            &hkey,
+            head.as_deref(),
+            row_at_next,
+            sealed_through,
+            &node,
+            generation,
+            ids,
+        ) {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(e);
+            }
+        };
         if let Err(e) = txn.delete(key).await {
             let _ = txn.rollback().await;
             return Err(map_client_error(&e, None));
@@ -1131,14 +1147,23 @@ impl TikvAuthority {
                 return Err(e);
             }
         };
-        // SEAM-17 INV-MGT-12: (nv-stx5's condition 3) the change and its record commit together or not at all
-        let (appended, writes) = match infra_append(&hkey, head.as_deref(), row_at_next, event) {
-            Ok(a) => a,
+        // OD-TEL-24: the newest infrastructure batch, a snapshot read (never locked)
+        let sealed_through = match read_sealed_through(&mut txn, INFRA_AUDIT_PARTITION).await {
+            Ok(s) => s,
             Err(e) => {
                 let _ = txn.rollback().await;
                 return Err(e);
             }
         };
+        // SEAM-17 INV-MGT-12: (nv-stx5's condition 3) the change and its record commit together or not at all
+        let (appended, writes) =
+            match infra_append(&hkey, head.as_deref(), row_at_next, sealed_through, event) {
+                Ok(a) => a,
+                Err(e) => {
+                    let _ = txn.rollback().await;
+                    return Err(e);
+                }
+            };
         if let Err(e) = txn.put(key.clone(), value).await {
             let _ = txn.rollback().await;
             return Err(map_client_error(&e, None));
@@ -1546,7 +1571,7 @@ mod tests {
     fn tclk_a_a_discard_writes_one_audit_row_with_the_generation_and_the_node() {
         use nv_stx_metadata::records::infra_audit::decode_infra_audit_event;
         let hkey = infra_audit_head_key(INFRA_AUDIT_PARTITION).unwrap();
-        let writes = discard_audit_writes(&hkey, None, false, &ME, 9, &ids()).unwrap();
+        let writes = discard_audit_writes(&hkey, None, false, 0, &ME, 9, &ids()).unwrap();
         assert_eq!(writes.len(), 2);
         let ekey = infra_audit_event_key(INFRA_AUDIT_PARTITION, 1).unwrap();
         let rows: Vec<_> = writes.iter().filter(|(k, _)| *k == ekey).collect();
@@ -1577,7 +1602,7 @@ mod tests {
             1,
         )
         .unwrap();
-        assert!(discard_audit_writes(&hkey, Some(&full), false, &ME, 9, &ids()).is_err());
+        assert!(discard_audit_writes(&hkey, Some(&full), false, 0, &ME, 9, &ids()).is_err());
     }
 
     /// DENY (nv-stx's condition, 11 November 2026: never overwrite a stored value, own node included): a stored
@@ -2130,7 +2155,7 @@ mod ttp_tests {
         let key = time_policy_key().unwrap();
         let (old, new, _) = written(decide_policy_update(&key, None, 0, two()).unwrap());
         let hkey = infra_audit_head_key(INFRA_AUDIT_PARTITION).unwrap();
-        let (a, writes) = infra_append(&hkey, None, false, event(old, new)).unwrap();
+        let (a, writes) = infra_append(&hkey, None, false, 0, event(old, new)).unwrap();
         assert_eq!((a.seq, writes.len()), (1, 2));
         let ekey = infra_audit_event_key(INFRA_AUDIT_PARTITION, 1).unwrap();
         let rows: Vec<_> = writes.iter().filter(|(k, _)| *k == ekey).collect();
@@ -2154,6 +2179,6 @@ mod ttp_tests {
             1,
         )
         .unwrap();
-        assert!(infra_append(&hkey, Some(&full), false, event(old, new)).is_err());
+        assert!(infra_append(&hkey, Some(&full), false, 0, event(old, new)).is_err());
     }
 }

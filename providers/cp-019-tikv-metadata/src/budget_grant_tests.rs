@@ -434,6 +434,210 @@ fn deny_an_audit_reserve_floor_refuses_the_issue_and_writes_nothing() {
     assert_nothing_written(&mem, 2);
 }
 
+/// Partition 0's AuditHead at `next_seq` (revision 1), as CP-019 stores it.
+fn plant_head(mem: &Mem, next_seq: u64) {
+    plant(
+        mem,
+        InfraAuditHeadKey {
+            partition: INFRA_AUDIT_PARTITION,
+        }
+        .encode(&budget_scope())
+        .unwrap(),
+        &InfraAuditHeadRow(AdminAuditHead { next_seq }),
+        [0; 16],
+        1,
+    );
+}
+
+/// The stored head's `next_seq`.
+fn head_next_seq(mem: &Mem) -> u64 {
+    let k =
+        nv_stx_metadata::records::infra_audit::infra_audit_head_key(INFRA_AUDIT_PARTITION).unwrap();
+    let v = mem.snapshot()[&k].clone();
+    nv_stx_metadata::records::infra_audit::decode_infra_audit_head(&k, &v)
+        .unwrap()
+        .0
+        .next_seq
+}
+
+/// Seals events `1..=n` of partition 0 through the infrastructure sealer's own pure half (`infra_seal_apply`, the
+/// seal's genesis): the event rows are stored as the raw appender stores them, then the one AuditBatch `0x14` row the
+/// sealer writes. Answers the seal's outcome.
+fn seal_events(mem: &Mem, n: u64) -> crate::authority::infra_seal::InfraSealOutcome {
+    use crate::authority::infra_seal::{InfraSealer, infra_seal_apply};
+    use crate::membership_audit::{ReleaseAuditIds, ReleaseFacts, release_event};
+    use nv_stx_metadata::records::infra_audit::{encode_infra_audit_event, infra_audit_event_key};
+    let ids = ReleaseAuditIds {
+        event_id: AuditEventId::from_bytes([0xA7; 16]).unwrap(),
+        occurred_ns: 1_793_000_000_000_000_000,
+    };
+    let rows: Vec<(Vec<u8>, Vec<u8>)> = (1..=n)
+        .map(|seq| {
+            let ev = release_event(
+                &ReleaseFacts {
+                    writer: &[0x58; 16],
+                    victim: &[0x59; 16],
+                    cluster_epoch: 4,
+                    pending_buckets: 1,
+                    release_tso: seq,
+                },
+                &ids,
+            )
+            .unwrap();
+            let k = infra_audit_event_key(INFRA_AUDIT_PARTITION, seq).unwrap();
+            let v = encode_infra_audit_event(&k, &AdminAuditEvent::new(ev).unwrap(), 1).unwrap();
+            (k, v)
+        })
+        .collect();
+    for (k, v) in &rows {
+        mem.insert_value(k.clone(), v.clone());
+    }
+    let sealer = InfraSealer {
+        node: [0x4E; 16],
+        sealed_unix_ns: 1_793_000_000_000_000_000,
+        sign: None,
+    };
+    let (out, writes) =
+        infra_seal_apply(INFRA_AUDIT_PARTITION, None, &rows, None, &sealer).unwrap();
+    for (k, v) in writes {
+        mem.insert_value(k, v);
+    }
+    out
+}
+
+/// One typed append of `event` to the infrastructure stream under the issue scope, committed on Ok (rolled back
+/// otherwise).
+fn append_one(mem: &Mem, event: Vec<u8>) -> Result<InfraAppend, MdError> {
+    block_on(async {
+        let mut t = mem
+            .begin(&budget_scope(), TxnOptions::publication(deadline()))
+            .await?;
+        match append_infra_audit(&mut t, event).await {
+            Ok(a) => {
+                t.commit(None).await?;
+                Ok(a)
+            }
+            Err(e) => {
+                t.rollback().await?;
+                Err(e)
+            }
+        }
+    })
+}
+
+/// (OD-TEL-24 follow-up) DENY (SEAM-18 INV-TEL-02): an unsealed backlog past the mutation floor (head `next_seq` 1000,
+/// no AuditBatch `0x14`: lag 999 ≥ 922) refuses the grant edit with `TEL_AUDIT_RESERVE_FULL` and writes nothing. ALLOW:
+/// once a batch sealing 1..=256 is stored, the SAME edit on the same store commits (lag 999 − 256 = 743): its one event
+/// at seq 1000, the head moved to 1001, the grant accepted and the document at generation 1. The batch is read through
+/// the double's `last_infra_audit_batch` (the shared range-and-gate helper `TikvTxn` uses) and parsed by the one
+/// `sealed_through` parser.
+#[test]
+fn od_tel_24_a_sealed_batch_lowers_the_lag_and_the_refused_edit_then_commits() {
+    let mem = owned();
+    plant_head(&mem, 1000);
+    // DENY: nothing sealed
+    let before = mem.snapshot();
+    assert_eq!(code(put(&mem, 2, 0, 4096, 1)), tel::TEL_AUDIT_RESERVE_FULL);
+    assert_eq!(mem.snapshot(), before, "nothing written at the floor");
+    assert_eq!(doc_generation(&mem, 2), 0);
+    assert!(grant(&mem, 2).is_none());
+    // the seal
+    assert_eq!(
+        seal_events(&mem, 256),
+        crate::authority::infra_seal::InfraSealOutcome::Sealed {
+            batch_seq: 1,
+            first_seq: 1,
+            last_seq: 256,
+        }
+    );
+    // ALLOW: the same edit, the same head
+    let reads_before = mem.infra_batch_reads().len();
+    let w = put(&mem, 2, 0, 4096, 2).unwrap();
+    assert_eq!((w.generation, w.replayed), (1, false));
+    assert!(
+        mem.infra_batch_reads().len() > reads_before,
+        "the batch was read"
+    );
+    assert_eq!(head_next_seq(&mem), 1001);
+    let ek =
+        nv_stx_metadata::records::infra_audit::infra_audit_event_key(INFRA_AUDIT_PARTITION, 1000)
+            .unwrap();
+    assert!(mem.snapshot().contains_key(&ek), "the event at seq 1000");
+    assert_eq!(grant(&mem, 2).unwrap().record.state, GRANT_STATE_ACCEPTED);
+    assert_eq!(doc_generation(&mem, 2), 1);
+}
+
+/// (OD-TEL-24 follow-up, nv-stx5's condition 4) The typed append's seq, lag and tier against the batch: the head is read
+/// locked first, then the batch unlocked; lag 921 (Warn) commits and 922 (the mutation floor) is refused with nothing
+/// written; a batch the transaction's start-timestamp snapshot does not see over-reports the lag (fails closed).
+#[test]
+fn od_tel_24_the_typed_append_counts_from_the_sealed_batch() {
+    let head_key =
+        nv_stx_metadata::records::infra_audit::infra_audit_head_key(INFRA_AUDIT_PARTITION).unwrap();
+    // ALLOW: 256 sealed, head 1000: seq 1000, lag 743, Normal
+    let mem = owned();
+    plant_head(&mem, 1000);
+    seal_events(&mem, 256);
+    let log_from = mem.read_log().len();
+    let a = append_one(&mem, vec![0xA5; 24]).unwrap();
+    assert_eq!((a.seq, a.lag, a.tier), (1000, 743, ReserveTier::Normal));
+    // the order: the head locked, then the batch read (no point read between)
+    let at = *mem.infra_batch_reads().last().unwrap();
+    assert_eq!(at, log_from + 1);
+    assert_eq!(mem.read_log()[log_from], (head_key.clone(), true));
+    assert_eq!(head_next_seq(&mem), 1001);
+    // the boundary: lag 921 is Warn and commits; lag 922 is the mutation floor, refused, nothing written
+    let mem = owned();
+    plant_head(&mem, 256 + 922);
+    seal_events(&mem, 256);
+    let a = append_one(&mem, vec![0xA5; 24]).unwrap();
+    assert_eq!((a.seq, a.lag, a.tier), (1178, 921, ReserveTier::Warn));
+    let before = mem.snapshot();
+    assert_eq!(
+        code(append_one(&mem, vec![0xA5; 24])),
+        tel::TEL_AUDIT_RESERVE_FULL
+    );
+    assert_eq!(mem.snapshot(), before);
+    // a start-timestamp snapshot taken before the batch was stored: no batch seen, lag 999, refused (fails closed);
+    // the head is read locked, so it is the latest
+    let mem = owned();
+    plant_head(&mem, 1000);
+    mem.freeze();
+    seal_events(&mem, 256);
+    let before = mem.snapshot();
+    assert_eq!(
+        code(append_one(&mem, vec![0xA5; 24])),
+        tel::TEL_AUDIT_RESERVE_FULL
+    );
+    assert_eq!(mem.snapshot(), before);
+    mem.thaw();
+    assert_eq!(append_one(&mem, vec![0xA5; 24]).unwrap().lag, 743);
+}
+
+/// (OD-TEL-24 follow-up, nv-stx5's condition 4) DENY: a batch that seals past the head (256 sealed, head `next_seq` 200)
+/// is corruption (`MD_VALUE_MALFORMED`), never a negative lag: the edit is refused and nothing is written. PRESERVE: a
+/// batch exactly at the head (lag 0) appends.
+#[test]
+fn od_tel_24_a_batch_past_the_head_is_corruption_and_writes_nothing() {
+    let mem = owned();
+    plant_head(&mem, 200);
+    seal_events(&mem, 256);
+    let before = mem.snapshot();
+    assert_eq!(code(put(&mem, 2, 0, 4096, 1)), md::MD_VALUE_MALFORMED);
+    assert_eq!(mem.snapshot(), before);
+    assert_eq!(
+        code(append_one(&mem, vec![0xA5; 24])),
+        md::MD_VALUE_MALFORMED
+    );
+    assert_eq!(mem.snapshot(), before);
+    // PRESERVE: head at 257 (everything sealed): lag 0
+    let mem = owned();
+    plant_head(&mem, 257);
+    seal_events(&mem, 256);
+    let a = append_one(&mem, vec![0xA5; 24]).unwrap();
+    assert_eq!((a.seq, a.lag, a.tier), (257, 0, ReserveTier::Normal));
+}
+
 /// The candidate a PRE check over the planted owner rows (revision 1 each) would capture, for `amounts`.
 fn candidate(amounts: Vec<GrantAmount>, source_generation: u64) -> Candidate {
     Candidate {
