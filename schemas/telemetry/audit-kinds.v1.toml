@@ -1247,7 +1247,7 @@ stream         = "namespace"
 requirement    = "A1"
 details_schema = "audit-event.v1.proto#MgtNamespaceSecurityDomainRegistered"
 owner_seam     = "SEAM-17"
-arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1091 (namespace security changes audited per namespace); SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit)"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1091 (namespace security changes audited per namespace); SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit); SEAM-18 §3.6 (allocation by nv-stx3, 22 November 2026, code first under pilot)"
 
 # `ineligible` (S1.8 task 7, ruling R6): the disable sequence ended, a persisted transition to production_ineligible at
 # the disabling record's epoch, in the batch of its 0x8050 record and 0x8013 floor advance; `action` 6 (it completes
