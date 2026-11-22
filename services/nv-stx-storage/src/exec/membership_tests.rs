@@ -21,7 +21,9 @@ use nv_stx_types::NamespaceScope;
 use nv_stx_types::id::{BucketId, NamespaceId, NodeId, TenantId};
 
 use super::bench_ack::{BenchAck, object_meta_gate, starts_window};
-use super::membership::{Join, MEMBERSHIP_PROTOCOL, MembershipPort, join_once, joined_record};
+use super::membership::{
+    FLOOR_TARGET, Join, MEMBERSHIP_PROTOCOL, MembershipPort, join_once, joined_record,
+};
 use super::node_window::{NodeWindows, WindowClock};
 use super::node_window_tests::MapPort;
 use super::writer_lease::{
@@ -405,7 +407,7 @@ fn s623_m2_the_record_is_created_from_the_seed_once_under_a_race() {
     );
     assert_eq!(
         (rec.cluster_epoch, rec.protocol_floor, rec.created_on_empty),
-        (1, MEMBERSHIP_PROTOCOL, true)
+        (1, FLOOR_TARGET, true)
     );
     // a join that keeps losing gives up after its bounded attempts (MD_CONFLICT), never loops
     *store.stale.lock().unwrap() = 100;
@@ -1428,7 +1430,7 @@ fn skew_two_sole_joins_on_an_empty_record_give_exactly_one_flag() {
         .unwrap();
     assert_eq!(store.conflicts.load(Ordering::SeqCst), 1, "X's create lost");
     let (rec, _) = store.get();
-    assert_eq!(rec.protocol_floor, MEMBERSHIP_PROTOCOL);
+    assert_eq!(rec.protocol_floor, FLOOR_TARGET);
     assert!(rec.member(&Y).unwrap().windowless_acks, "the creator, sole");
     assert!(!rec.member(&X).unwrap().windowless_acks, "the loser");
     assert!(y.windowless && !x.windowless);
@@ -1490,11 +1492,11 @@ fn skew_only_a_sole_windowless_join_at_floor_2_sets_the_flag() {
         true
     )
     .unwrap()));
-    // q162 C2 (L2): a sole join lifts a floor-1 record to this binary's protocol first (no member that may hold an ack
-    // runs below it), so the flag is never set under floor 2: it is set at floor 3
+    // q162 C2 (L2): a sole join lifts a floor-1 record to FLOOR_TARGET (3; S4.32 S5a: never this binary's protocol 4)
+    // first (no member that may hold an ack runs below it), so the flag is never set under floor 2: it is set at floor 3
     let low = with(Member::declared_api(Y), 1);
     let raised = joined_record_as(Some(&low), id(X), 1, &[], false, true).unwrap();
-    assert_eq!(raised.protocol_floor, MEMBERSHIP_PROTOCOL);
+    assert_eq!(raised.protocol_floor, FLOOR_TARGET);
     assert!(own(&raised));
 }
 
@@ -1734,4 +1736,269 @@ fn s624_slice2_bed_a_join_puts_a_bucket_lifted_at_run_time_back_on_two_sync() {
         !change().lift(Versioning::Enabled),
         "a lift after the membership grew"
     );
+}
+
+// ---- S4.32 S5a: the coverage protocol floor (RecordDirectory `0x22` field 16, decode only) ----
+
+/// The protocol every storage binary ran before S4.32 S5a (main's `MEMBERSHIP_PROTOCOL`).
+const PROTOCOL_BEFORE_S5A: u32 = 3;
+
+fn floor4(members: Vec<Member>) -> ClusterMembership {
+    use nv_stx_metadata::records::cluster_membership::COVERAGE_PROTOCOL;
+    ClusterMembership {
+        cluster_epoch: 1,
+        protocol_floor: COVERAGE_PROTOCOL,
+        created_on_empty: false,
+        members,
+    }
+}
+
+/// S4.32 S5a (SEAM-03 grant condition (d); SEAM-11 condition 2). DENY: a floor-4 cluster refuses a protocol-3 member:
+/// the M7 check a protocol-3 binary runs refuses the record (never joined, never acked on), and a protocol-3 entry
+/// that is in the record anyway keeps every other member from going Active (below the floor). ALLOW: a floor-3
+/// record still admits protocol 3 (the rollout's start), and this binary (protocol 4) joins the floor-4 record at 4.
+#[test]
+fn s432_s5a_a_floor_4_cluster_refuses_a_protocol_3_member() {
+    use super::membership::{active_check, refuse_protocol};
+    use nv_stx_metadata::records::cluster_membership::COVERAGE_PROTOCOL;
+    assert_eq!(
+        MEMBERSHIP_PROTOCOL, COVERAGE_PROTOCOL,
+        "this binary decodes field 16"
+    );
+    // DENY: M7 at protocol 3 over floor 4
+    assert!(refuse_protocol(COVERAGE_PROTOCOL, PROTOCOL_BEFORE_S5A));
+    // ALLOW: the rollout's start, and this binary
+    assert!(!refuse_protocol(PROTOCOL_BEFORE_S5A, PROTOCOL_BEFORE_S5A));
+    assert!(!refuse_protocol(COVERAGE_PROTOCOL, MEMBERSHIP_PROTOCOL));
+    // ALLOW end to end: this binary joins a floor-4 record at its protocol, the floor kept
+    let clock = Clock::default();
+    let store = Arc::new(Record::default());
+    *store.rec.lock().unwrap() = Some((floor4(vec![Member::seeded(X), Member::seeded(Y)]), 5));
+    join_once(&join(&store, &[X, Y], false), id(X), 1, &clock).unwrap();
+    let (rec, _) = store.get();
+    assert_eq!(rec.protocol_floor, COVERAGE_PROTOCOL);
+    assert_eq!(rec.member(&X).unwrap().protocol, MEMBERSHIP_PROTOCOL);
+    // DENY: a protocol-3 entry (Joining, its lease live) blocks the other member's Active check under floor 4
+    let mut beside = rec.clone();
+    *beside
+        .members
+        .iter_mut()
+        .find(|m| m.node.as_slice() == Y)
+        .unwrap() = Member {
+        state: MemberState::Joining as i32,
+        instance_generation: 1,
+        protocol: PROTOCOL_BEFORE_S5A,
+        ..Member::seeded(Y)
+    };
+    let live: std::collections::BTreeSet<[u8; 16]> = [Y].into_iter().collect();
+    assert!(
+        !active_check(&beside, id(X), &live).active,
+        "below the floor"
+    );
+    beside.members[1].protocol = MEMBERSHIP_PROTOCOL;
+    assert!(active_check(&beside, id(X), &live).active, "ALLOW at 4");
+}
+
+/// S4.32 S5a (SEAM-03 grant condition (d): the floor is monotonic). `raise_floor` never lowers a floor-4 record (made
+/// here as S4.32 S5 will), even beside a protocol-3 member; this binary's join over it writes 4; CP-019's own-entry rule
+/// refuses any write lowering it (nothing written). S5a itself never raises 3 to 4: `raise_floor` keeps a floor-3
+/// record at 3 even once every member runs 4; CP-019 allows the raise from 3 to 4 (S5's write) only once every member
+/// that may hold an ack runs 4.
+#[test]
+fn s432_s5a_the_floor_never_drops() {
+    use super::membership::raise_floor;
+    use nv_stx_metadata::records::cluster_membership::COVERAGE_PROTOCOL;
+    let at = |n: [u8; 16], protocol: u32| Member {
+        state: MemberState::Active as i32,
+        instance_generation: 1,
+        protocol,
+        ..Member::seeded(n)
+    };
+    let mut r = floor4(vec![at(Y, PROTOCOL_BEFORE_S5A)]);
+    raise_floor(&mut r);
+    assert_eq!(
+        r.protocol_floor, COVERAGE_PROTOCOL,
+        "raise_floor never lowers"
+    );
+    let mut all4 = floor4(vec![at(X, MEMBERSHIP_PROTOCOL), at(Y, MEMBERSHIP_PROTOCOL)]);
+    raise_floor(&mut all4);
+    assert_eq!(
+        all4.protocol_floor, COVERAGE_PROTOCOL,
+        "a floor-4 record stays 4"
+    );
+    let joined = joined_record(Some(&r), id(X), 1, &[], false).unwrap();
+    assert_eq!(joined.protocol_floor, COVERAGE_PROTOCOL);
+    // DENY: a write lowering the floor, by any writer
+    for w in [X, Y] {
+        let mut lowered = joined.clone();
+        lowered.protocol_floor = PROTOCOL_BEFORE_S5A;
+        assert!(check_own_change(Some(&joined), &lowered, &w).is_err());
+    }
+    // DENY: the raise to 4 beside a member at 3; ALLOW once it runs 4 (X's write, its own entry at 4)
+    let three = ClusterMembership {
+        protocol_floor: PROTOCOL_BEFORE_S5A,
+        ..floor4(vec![at(X, PROTOCOL_BEFORE_S5A), at(Y, PROTOCOL_BEFORE_S5A)])
+    };
+    let mut up = three.clone();
+    up.members[0].protocol = MEMBERSHIP_PROTOCOL;
+    up.protocol_floor = COVERAGE_PROTOCOL;
+    assert!(
+        check_own_change(Some(&three), &up, &X).is_err(),
+        "Y still at 3"
+    );
+    let mut y4 = three.clone();
+    y4.members[1].protocol = MEMBERSHIP_PROTOCOL;
+    let mut up = y4.clone();
+    up.members[0].protocol = MEMBERSHIP_PROTOCOL;
+    // S5a: every member at 4, and still no raise above FLOOR_TARGET
+    raise_floor(&mut up);
+    assert_eq!(FLOOR_TARGET, PROTOCOL_BEFORE_S5A);
+    assert_eq!(up.protocol_floor, FLOOR_TARGET, "S5a never raises 3 to 4");
+    check_own_change(Some(&y4), &up, &X).unwrap();
+    // the raise S5 makes behind its own gate is admitted
+    up.protocol_floor = COVERAGE_PROTOCOL;
+    check_own_change(Some(&y4), &up, &X).unwrap();
+}
+
+/// S4.32 S5a PRESERVE (a 1-member cluster): a lone node creates, joins and goes Active in one pass exactly as main
+/// does; the record is main's lone-node record (floor 3) but for the protocol number on its own entry (4).
+#[test]
+fn s432_s5a_preserve_a_lone_node_record_is_unchanged_but_its_protocol() {
+    let clock = Arc::new(Clock::default());
+    let store = Arc::new(Record::default());
+    let (_ack, lease) = bed_lease(X, &clock);
+    let j = join(&store, &[X], true);
+    assert_eq!(
+        renew_and_join(&lease, &Grant(3), Some(&j)),
+        Renewal::Renewed
+    );
+    assert!(lease.active());
+    let (rec, _) = store.get();
+    // main's lone-node record (floor 3, created on empty), with this binary's protocol on its own entry
+    let expected = ClusterMembership {
+        cluster_epoch: 1,
+        protocol_floor: PROTOCOL_BEFORE_S5A,
+        created_on_empty: true,
+        members: vec![Member {
+            state: MemberState::Active as i32,
+            instance_generation: 3,
+            protocol: MEMBERSHIP_PROTOCOL,
+            ..Member::seeded(X)
+        }],
+    };
+    assert_eq!(rec, expected);
+    assert_eq!(store.creates.load(Ordering::SeqCst), 1);
+}
+
+/// S4.32 S5a REGRESSION (the bed case: the fsp01 card keeps its TiKV/PD state between runs). After an S5a node created
+/// the record alone, or joined one a protocol-3 binary made, the floor is 3, so a protocol-3 binary's M7 check
+/// (`refuse_protocol(floor, 3)`) passes and its own join (an older pinned kit restarting the same node, or the other
+/// node rejoining at 3) is admitted by CP-019's rule; the floor stays 3.
+#[test]
+fn s432_s5a_regression_a_protocol_3_binary_still_joins_after_an_s5a_node() {
+    use super::membership::{raise_floor, refuse_protocol};
+    let old_join = |rec: &ClusterMembership, n: [u8; 16], generation: u64| {
+        let mut next = rec.clone();
+        let own = Member {
+            state: MemberState::Joining as i32,
+            instance_generation: generation,
+            protocol: PROTOCOL_BEFORE_S5A,
+            ..Member::seeded(n)
+        };
+        match next.members.iter_mut().find(|m| m.node.as_slice() == n) {
+            Some(m) => *m = own,
+            None => next.members.push(own),
+        }
+        raise_floor(&mut next);
+        next
+    };
+    // (1) an S5a node created the record alone (the card's first S5a run)
+    let clock = Arc::new(Clock::default());
+    let store = Arc::new(Record::default());
+    let (_ack, lease) = bed_lease(X, &clock);
+    let j = join(&store, &[X], true);
+    assert_eq!(
+        renew_and_join(&lease, &Grant(3), Some(&j)),
+        Renewal::Renewed
+    );
+    let (rec, rev) = store.get();
+    assert_eq!(rec.protocol_floor, PROTOCOL_BEFORE_S5A);
+    assert!(
+        !refuse_protocol(rec.protocol_floor, PROTOCOL_BEFORE_S5A),
+        "a protocol-3 binary still joins"
+    );
+    // the next run with an older pinned kit: the same node restarts at protocol 3
+    let next = old_join(&rec, X, 4);
+    store.put(id(X), Some(rev), &next).unwrap();
+    let (after, _) = store.get();
+    assert_eq!(after.protocol_floor, PROTOCOL_BEFORE_S5A);
+    assert_eq!(after.member(&X).unwrap().protocol, PROTOCOL_BEFORE_S5A);
+    // (2) an S5a node joined a record a protocol-3 binary created (floor 3, Y at 3)
+    let store = Arc::new(Record::default());
+    let y3 = ClusterMembership {
+        cluster_epoch: 1,
+        protocol_floor: PROTOCOL_BEFORE_S5A,
+        created_on_empty: false,
+        members: vec![
+            Member::seeded(X),
+            Member {
+                state: MemberState::Active as i32,
+                instance_generation: 1,
+                protocol: PROTOCOL_BEFORE_S5A,
+                ..Member::seeded(Y)
+            },
+        ],
+    };
+    *store.rec.lock().unwrap() = Some((y3, 5));
+    join_once(&join(&store, &[X, Y], false), id(X), 1, &*clock).unwrap();
+    let (rec, rev) = store.get();
+    assert_eq!(rec.protocol_floor, PROTOCOL_BEFORE_S5A);
+    assert_eq!(rec.member(&X).unwrap().protocol, MEMBERSHIP_PROTOCOL);
+    assert!(!refuse_protocol(rec.protocol_floor, PROTOCOL_BEFORE_S5A));
+    // Y (protocol 3) rejoins at a new generation beside the S5a node
+    store.put(id(Y), Some(rev), &old_join(&rec, Y, 2)).unwrap();
+    assert_eq!(store.get().0.protocol_floor, PROTOCOL_BEFORE_S5A);
+}
+
+/// S4.32 S5a (closes the review's LOW-1): a mixed 3/4 cluster at floor 2 is raised to 3 once every member that may hold
+/// an ack runs at least 3, by either binary's write; never to 4, and not while a member that may hold an ack is at 2.
+#[test]
+fn s432_s5a_a_mixed_3_4_cluster_at_floor_2_is_raised_to_3() {
+    use super::membership::raise_floor;
+    let at = |n: [u8; 16], protocol: u32| Member {
+        state: MemberState::Active as i32,
+        instance_generation: 1,
+        protocol,
+        ..Member::seeded(n)
+    };
+    let two = |members: Vec<Member>| ClusterMembership {
+        cluster_epoch: 1,
+        protocol_floor: 2,
+        created_on_empty: false,
+        members,
+    };
+    // DENY: a member at 2 keeps it
+    let mut r = two(vec![at(X, MEMBERSHIP_PROTOCOL), at(Y, 2)]);
+    raise_floor(&mut r);
+    assert_eq!(r.protocol_floor, 2);
+    // ALLOW: 3 and 4 raise it to 3 (FLOOR_TARGET), and CP-019 admits the S5a writer's raise
+    let old = two(vec![at(X, PROTOCOL_BEFORE_S5A), at(Y, PROTOCOL_BEFORE_S5A)]);
+    let mut r = old.clone();
+    r.members[0].protocol = MEMBERSHIP_PROTOCOL;
+    raise_floor(&mut r);
+    assert_eq!(r.protocol_floor, FLOOR_TARGET);
+    assert_eq!(r.protocol_floor, PROTOCOL_BEFORE_S5A);
+    check_own_change(Some(&old), &r, &X).unwrap();
+    // ALLOW end to end: the S5a node joins the floor-2 record beside Y at 3
+    let clock = Clock::default();
+    let store = Arc::new(Record::default());
+    *store.rec.lock().unwrap() =
+        Some((two(vec![Member::seeded(X), at(Y, PROTOCOL_BEFORE_S5A)]), 5));
+    join_once(&join(&store, &[X, Y], false), id(X), 1, &clock).unwrap();
+    let (rec, _) = store.get();
+    assert_eq!(
+        rec.protocol_floor, PROTOCOL_BEFORE_S5A,
+        "raised to 3, never 4"
+    );
+    assert_eq!(rec.member(&X).unwrap().protocol, MEMBERSHIP_PROTOCOL);
 }
