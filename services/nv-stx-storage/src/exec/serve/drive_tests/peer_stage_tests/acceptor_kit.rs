@@ -115,3 +115,278 @@ pub(crate) fn stage_parts(
 pub(crate) fn target_node() -> NodeId {
     node(NODE)
 }
+
+/// (S4.32 S5 copier) A C4 target over one real CP-014 pool of node `me`, answering as the identity `facts` names (its
+/// instance, admission and device context digest: the facts a dialled session reads from this node's HELLO_ACK and
+/// decision), so a token minted from those facts verifies here and the receipts name `me`.
+pub(crate) struct Holder {
+    pub(crate) serve: Arc<dyn PeerServe>,
+    inner: Arc<BlockingTarget<PoolsStageHost>>,
+    pub(crate) set: Arc<DriveSet<nv_stx_cp_014_xfs_store::store::XfsStore>>,
+    pub(crate) node: NodeId,
+    pub(crate) pool: DriveId,
+    pub(crate) alloc: [u8; 16],
+    _root: Root,
+}
+
+/// [`Holder`] of node `me` on a fresh pool `pool` holding allocation `alloc` of the test namespace, at placement
+/// generation 1, its async calls on `rt`.
+pub(crate) fn holder(
+    tag: &str,
+    me: [u8; 16],
+    pool: DriveId,
+    alloc: [u8; 16],
+    rt: &tokio::runtime::Runtime,
+    facts: &ReplicaTarget,
+) -> Holder {
+    let ids = Arc::new(super::super::SegIds(AtomicU64::new(0)));
+    let (root, store) =
+        super::super::real_pool_on(&format!("s5h-{tag}"), pool, alloc, &ids, 1 << 26, me);
+    let set = Arc::new(DriveSet::new(vec![store], DriveConfig::GENERIC).unwrap());
+    let host = PoolsStageHost {
+        pools: vec![PoolData {
+            id: pool,
+            allocations: vec![allocation(alloc)],
+            placement: None,
+        }],
+        drives: Arc::clone(&set) as Arc<dyn DynDriveIo>,
+        placement: pg(1),
+        reader: Some(Arc::clone(&set) as Arc<dyn StoredReader>),
+        owners: None,
+    };
+    let inner = Arc::new(BlockingTarget {
+        target: PeerTarget::new(
+            node(me),
+            facts.instance,
+            facts.device_context_digest,
+            facts.admission,
+            host,
+        ),
+        rt: rt.handle().clone(),
+    });
+    Holder {
+        serve: Arc::clone(&inner) as Arc<dyn PeerServe>,
+        inner,
+        set,
+        node: node(me),
+        pool,
+        alloc,
+        _root: root,
+    }
+}
+
+impl Holder {
+    /// Every stage this target remembers: (commit, stage, state).
+    pub(crate) fn stages(&self) -> Vec<([u8; 16], [u8; 16], u32)> {
+        self.inner.target.stages()
+    }
+
+    /// The node's windowed peer-stage bytes held now.
+    pub(crate) fn staged_bytes(&self) -> u64 {
+        self.inner.target.staged_bytes()
+    }
+
+    /// `StageStatus` of `commit` as the coordinator node `coordinator` sees it (each stage it opened, and its state),
+    /// served by this target to a session of that node.
+    pub(crate) fn status(&self, coordinator: NodeId, commit: [u8; 16]) -> Vec<([u8; 16], u32)> {
+        let mut s = PeerSession::new(ServiceRole::Storage, coordinator, key(), negotiated());
+        let mut env = envelope(
+            method::STAGE_STATUS,
+            Req::StageStatus(pp::StageStatus {}),
+            own_namespace(),
+        );
+        if let Some(ids) = env.ids.as_mut() {
+            ids.commit_id = commit.to_vec();
+        }
+        let r = self.serve.serve(&mut s, 1, &env);
+        match r.body {
+            Some(Resp::StageStatusAnswer(ref a)) => a
+                .stages
+                .iter()
+                .map(|x| {
+                    (
+                        <[u8; 16]>::try_from(x.stage_id.as_slice()).unwrap(),
+                        x.state,
+                    )
+                })
+                .collect(),
+            _ => panic!("StageStatus: {r:?}"),
+        }
+    }
+
+    /// The stored bytes of the record at `locator` (`record`, `domain`) read back from this node's own pool.
+    pub(crate) fn read(
+        &self,
+        rt: &tokio::runtime::Runtime,
+        record: RecordId,
+        domain: SecurityDomainId,
+        locator: nv_stx_format::locator::RecordLocatorV1,
+        len: usize,
+    ) -> Vec<u8> {
+        let scope = StoreScope {
+            capability: tid(0x99),
+            tenant: ctx().scope().tenant,
+            namespace: ctx().scope().namespace,
+            allocation: AllocationId::from_bytes(self.alloc).unwrap(),
+            allocation_generation: 1,
+            ops: StoreOps::READ,
+            writer_epoch: None,
+        };
+        let mut buf = vec![0u8; len + 4096];
+        let got = rt
+            .block_on(self.set.read_record(
+                &scope,
+                ReadRequest {
+                    record_id: record,
+                    security_domain: domain,
+                    locator,
+                    range: None,
+                },
+                &mut buf,
+            ))
+            .unwrap();
+        got.payload[..len].to_vec()
+    }
+}
+
+/// (S4.32 S5 copier) What an in-process connector does to one node: `down` makes it unreachable (no session opens);
+/// `fail_stage` > 0 fails that many next `StageProtected` calls as a lost session (Transport), sending nothing.
+#[derive(Default)]
+pub(crate) struct NodeFault {
+    pub(crate) down: std::sync::atomic::AtomicBool,
+    pub(crate) fail_stage: std::sync::atomic::AtomicUsize,
+    /// The session carries no verified holder facts (`PeerCall::replica_target` is `None`).
+    pub(crate) no_facts: std::sync::atomic::AtomicBool,
+    /// `StageProtected` calls that reached the target.
+    pub(crate) staged: std::sync::atomic::AtomicUsize,
+}
+
+/// One in-process session to a [`Holder`]: its `call` is the target's own `serve` (the real C4 target machine, no
+/// TLS), its holder facts the target's.
+pub(crate) struct InProcCall {
+    serve: Arc<dyn PeerServe>,
+    session: PeerSession,
+    /// The key the target's session holds (both ends of a real session hold the TLS exporter's).
+    key: SessionCapKey,
+    node: NodeId,
+    facts: ReplicaTarget,
+    fault: Arc<NodeFault>,
+}
+
+impl crate::exec::peer_client::PeerCall for InProcCall {
+    fn peer_node(&self) -> NodeId {
+        self.node
+    }
+    fn cap_key(&self) -> &SessionCapKey {
+        &self.key
+    }
+    fn negotiated(&self) -> FeatureSet {
+        negotiated()
+    }
+    fn replica_target(&self) -> Option<ReplicaTarget> {
+        (!self
+            .fault
+            .no_facts
+            .load(std::sync::atomic::Ordering::SeqCst))
+        .then_some(self.facts)
+    }
+    fn call(
+        &mut self,
+        env: &proto::Envelope,
+        _deadline_ms: u64,
+    ) -> Result<proto::ResponseEnvelope, crate::exec::peer_client::CallError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if env.method == method::STAGE_PROTECTED {
+            let n = self.fault.fail_stage.load(SeqCst);
+            if n > 0 {
+                self.fault.fail_stage.store(n - 1, SeqCst);
+                return Err(crate::exec::peer_client::CallError::Transport);
+            }
+            self.fault.staged.fetch_add(1, SeqCst);
+        }
+        Ok(self.serve.serve(&mut self.session, 1, env))
+    }
+}
+
+/// One holder an [`InProcConnector`] reaches: its target, node, holder facts and fault.
+type InProcNode = (Arc<dyn PeerServe>, NodeId, ReplicaTarget, Arc<NodeFault>);
+
+/// The coordinator `coordinator`'s in-process sessions to its holders, each with its [`NodeFault`].
+pub(crate) struct InProcConnector {
+    coordinator: NodeId,
+    nodes: Vec<InProcNode>,
+    open: Vec<InProcCall>,
+}
+
+impl InProcConnector {
+    pub(crate) fn new(coordinator: NodeId) -> Self {
+        Self {
+            coordinator,
+            nodes: Vec::new(),
+            open: Vec::new(),
+        }
+    }
+
+    /// Adds `h` (its holder facts `facts`) with a fresh fault, returned.
+    pub(crate) fn with(&mut self, h: &Holder, facts: ReplicaTarget) -> Arc<NodeFault> {
+        let f = Arc::new(NodeFault::default());
+        self.nodes
+            .push((Arc::clone(&h.serve), h.node, facts, Arc::clone(&f)));
+        f
+    }
+}
+
+impl crate::exec::peer_client::PeerConnector for InProcConnector {
+    fn session(
+        &mut self,
+        n: NodeId,
+        _within_ms: u64,
+    ) -> Result<&mut dyn crate::exec::peer_client::PeerCall, crate::exec::peer_client::CallError>
+    {
+        use crate::exec::peer_client::CallError;
+        if n == self.coordinator {
+            return Err(CallError::OwnNode);
+        }
+        let Some((serve, node, facts, fault)) = self.nodes.iter().find(|x| x.1 == n).cloned()
+        else {
+            return Err(CallError::Unreachable);
+        };
+        if fault.down.load(std::sync::atomic::Ordering::SeqCst) {
+            self.open.retain(|c| c.node != n);
+            return Err(CallError::Unreachable);
+        }
+        if let Some(i) = self.open.iter().position(|c| c.node == n) {
+            return Ok(&mut self.open[i]);
+        }
+        self.open.push(InProcCall {
+            serve,
+            session: PeerSession::new(ServiceRole::Storage, self.coordinator, key(), negotiated()),
+            key: key(),
+            node,
+            facts,
+            fault,
+        });
+        Ok(self.open.last_mut().unwrap())
+    }
+
+    fn drop_session(&mut self, n: &NodeId) {
+        self.open.retain(|c| c.node != *n);
+    }
+}
+
+/// The holder facts of node `me` in these tests (its instance, admission and device digest).
+pub(crate) fn facts_of(me: [u8; 16]) -> ReplicaTarget {
+    let service = ServiceInstanceRef {
+        node: node(me),
+        role: ServiceRole::Storage,
+    };
+    ReplicaTarget {
+        instance: instance(),
+        service,
+        admission: AdmissionRef {
+            service,
+            ..admission()
+        },
+        device_context_digest: DEVICE,
+    }
+}

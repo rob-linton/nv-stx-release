@@ -32,6 +32,7 @@ mod plan_tests;
 
 use aws_lc_rs::digest;
 use nv_stx_auth::capability::SessionCapKey;
+use nv_stx_kernel::authority::replica_write::ReplicaTarget;
 use nv_stx_rpc::exec::service;
 use nv_stx_rpc::features::{Feature, FeatureSet};
 use nv_stx_rpc::peer::{self, ReceiptExpect, method};
@@ -71,6 +72,12 @@ pub(crate) trait PeerCall {
     fn cap_key(&self) -> &SessionCapKey;
     /// The negotiated features (bit 6 `peer.protect-v1` on every C4 session).
     fn negotiated(&self) -> FeatureSet;
+    /// (S4.32 S5 copier) The peer's `ReplicaWrite` holder facts (instance, service, admission, device context digest),
+    /// each from the HELLO_ACK and decision the session VERIFIED, never from a later answer; `None` (the default) when
+    /// the session has none, and then the coordinator mints nothing for it.
+    fn replica_target(&self) -> Option<ReplicaTarget> {
+        None
+    }
     /// Sends `env` as one REQUEST and returns its RESPONSE, within `deadline_ms`.
     ///
     /// # Errors
@@ -472,6 +479,8 @@ pub(crate) struct MintFor<'a> {
     pub(crate) node: NodeId,
     pub(crate) slot: usize,
     pub(crate) cap_key: &'a SessionCapKey,
+    /// (S4.32 S5 copier) The session's verified holder facts ([`PeerCall::replica_target`]): the token's target.
+    pub(crate) replica_target: Option<ReplicaTarget>,
 }
 
 /// What the caller minted for one target.
@@ -628,6 +637,7 @@ fn attempt(
             node,
             slot,
             cap_key: call.cap_key(),
+            replica_target: call.replica_target(),
         }) {
             None => Err(StageError::Mint),
             Some(m) => {

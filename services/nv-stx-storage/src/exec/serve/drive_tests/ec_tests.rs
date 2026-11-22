@@ -57,6 +57,47 @@ pub(in crate::exec) struct Bed {
     pools: Vec<PoolData>,
 }
 
+/// (S4.32 S5 copier) The stored bytes (`len` of them) of record `record` (`domain`) at `locator`, read back from the
+/// bed's own pool the locator names, under that pool's allocation.
+pub(in crate::exec) async fn stored_bytes(
+    bed: &Bed,
+    record: RecordId,
+    domain: nv_stx_types::id::SecurityDomainId,
+    locator: nv_stx_format::locator::RecordLocatorV1,
+    len: usize,
+) -> Vec<u8> {
+    let alloc = bed
+        .pools
+        .iter()
+        .find(|p| p.id == locator.pool_id)
+        .and_then(|p| p.allocations.first())
+        .expect("a placement names one of the bed's pools");
+    let scope = StoreScope {
+        capability: nv_stx_types::id::ScopedCapabilityId::from_bytes(CAP).unwrap(),
+        tenant: nv_stx_types::id::TenantId::from_bytes(alloc.tenant).unwrap(),
+        namespace: nv_stx_types::id::NamespaceId::from_bytes(alloc.namespace).unwrap(),
+        allocation: nv_stx_types::id::AllocationId::from_bytes(alloc.id).unwrap(),
+        allocation_generation: alloc.generation,
+        ops: nv_stx_encoded_store::store::StoreOps::READ,
+        writer_epoch: None,
+    };
+    let mut buf = vec![0u8; len + 4096];
+    let got = nv_stx_encoded_store::store::EncodedStore::read_record(
+        &*bed.set,
+        &scope,
+        nv_stx_encoded_store::store::ReadRequest {
+            record_id: record,
+            security_domain: domain,
+            locator,
+            range: None,
+        },
+        &mut buf,
+    )
+    .await
+    .unwrap();
+    got.payload[..len].to_vec()
+}
+
 pub(in crate::exec) fn bed(tag: &str) -> Bed {
     bed_sized(tag, 1 << 26)
 }

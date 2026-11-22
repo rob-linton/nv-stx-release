@@ -399,7 +399,22 @@ pub(crate) enum PutCheck {
     PartReady,
     /// S5.9 task 7: a SEAM-05 §3.29 write-phase failpoint armed for the key fired (bed only).
     Failpoint,
+    /// S4.32 S5: the W6 re-check of a cross-server copied PUT's held copies refused (DESIGN §3.5 rule 2).
+    Protection,
 }
+
+/// S4.32 S5: a cross-server copied PUT's W6 re-check over each record's receipt and its copies
+/// ([`PutExec::set_copies_check`]).
+#[cfg(feature = "data-path")]
+pub(crate) type CopiesCheck<'s> = Box<
+    dyn Fn(
+            &[nv_stx_encoded_store::receipt::DurabilityReceipt],
+            Option<&nv_stx_object_io::pipeline::ec::CopyRows>,
+        ) -> bool
+        + Send
+        + Sync
+        + 's,
+>;
 
 /// SEAM-16 §3.10 (merge rule): the `x-nvstx-plugin-<binding>-*` metadata names only a binding's gate may write.
 pub(crate) const PLUGIN_METADATA_PREFIX: &[u8] = b"x-nvstx-plugin-";
@@ -858,6 +873,10 @@ pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
     /// with its binding's receipt book; the release at W5 needs each one's receipt for the candidate.
     #[cfg(feature = "data-path")]
     prior: Vec<super::receipts::PriorGate>,
+    /// S4.32 S5: a cross-server copied PUT's W6 re-check over the copies it holds (`exec::copier`), run after the last
+    /// copy is durable and before the publication opens; `None` for every other PUT.
+    #[cfg(feature = "data-path")]
+    copies_check: Option<CopiesCheck<'s>>,
     /// S3.7 task 4b: where the W5 `object.pre-publish` refusal goes as `ext.hook.denied`; `None` hands none over.
     #[cfg(feature = "data-path")]
     hook_audit: Option<Arc<dyn super::hook_denied::DenialSink>>,
@@ -1144,9 +1163,45 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             #[cfg(feature = "data-path")]
             prior: Vec::new(),
             #[cfg(feature = "data-path")]
+            copies_check: None,
+            #[cfg(feature = "data-path")]
             hook_audit: None,
             points: PhaseSet::EMPTY,
         })
+    }
+
+    /// S4.32 S5: `check` is this cross-server copied PUT's W6 re-check (DESIGN §3.5 rule 2), given each record's
+    /// receipt and its copies; it runs once every copy is durable, before the publication opens, and a refusal abandons
+    /// the PUT retryable (`IO_ADMISSION_REJECTED` with Retry-After) with nothing published.
+    #[cfg(feature = "data-path")]
+    pub(crate) fn set_copies_check(&mut self, check: CopiesCheck<'s>) {
+        self.copies_check = Some(check);
+    }
+
+    /// S4.32 S5: whether the W6 re-check, when one is set, holds over `receipts` and `copies` (always, without one).
+    #[cfg(feature = "data-path")]
+    fn copies_hold(
+        &self,
+        receipts: &[nv_stx_encoded_store::receipt::DurabilityReceipt],
+        copies: Option<&nv_stx_object_io::pipeline::ec::CopyRows>,
+    ) -> bool {
+        self.copies_check
+            .as_ref()
+            .is_none_or(|c| c(receipts, copies))
+    }
+
+    /// S4.32 S5: the refusal of a PUT whose W6 re-check failed: retryable, never an ack on fewer copies.
+    #[cfg(feature = "data-path")]
+    fn protection_refused(&mut self) -> PutRefused {
+        let r = refusal(
+            PutCheck::Protection,
+            RpcStatus::Failed,
+            NvStxError::builder(nv_stx_errors::io::IO_ADMISSION_REJECTED)
+                .retry_after(super::cross_server::REFUSE_RETRY_AFTER_S * 1000)
+                .build(),
+            false,
+        );
+        self.abandon(r)
     }
 
     /// WP-D2-02 slice 2: runs `gate` as this PUT's `object.pre-publish` at W5 (SEAM-16 §3.9 0x0006).
@@ -2475,6 +2530,11 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             if self.points.has(Wp::AfterValidate) {
                 return PutAnswer::Refused(self.phase_point_hit(Wp::AfterValidate));
             }
+            // SEAM-05 INV-IO-17: (S4.32 S5, DESIGN §3.5 rule 2) the W6 re-check of the copies held, before the commit
+            #[cfg(feature = "data-path")]
+            if !self.copies_hold(ready.receipts(), ready.copies()) {
+                return PutAnswer::Refused(self.protection_refused());
+            }
             // §21.3 F2: from here until the outcome is known, only part_staged() or fenced() reaches WorkerPut
             self.outcome = Outcome::Publishing;
             let committed = publisher.commit_part(&req).await;
@@ -2609,6 +2669,11 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         // transaction (and any chunk staging) not opened
         if self.points.has(Wp::AfterValidate) {
             return PutAnswer::Refused(self.phase_point_hit(Wp::AfterValidate));
+        }
+        // SEAM-05 INV-IO-17: (S4.32 S5, DESIGN §3.5 rule 2) the W6 re-check of the copies held, before the publication
+        #[cfg(feature = "data-path")]
+        if !self.copies_hold(ready.receipts(), ready.copies()) {
+            return PutAnswer::Refused(self.protection_refused());
         }
         // §21.3 F2: from here until the outcome is known, only committed() or fenced() reaches WorkerPut
         self.outcome = Outcome::Publishing;

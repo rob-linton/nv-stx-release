@@ -2007,3 +2007,7 @@ fn s432_c4_idle_session_redials_without_breaker_failure() {
 
 // S4.32 S2f round 2 (5): the PEER EVENT routing end to end through this acceptor
 mod event_routing_tests;
+
+// S4.32 S5 part 2: the copier's holder facts and its stages over this acceptor and the real dial
+#[cfg(test)]
+mod copier_dial_tests;
