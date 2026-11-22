@@ -1064,6 +1064,7 @@
         "nv-stxctl capabilities show",
         "nv-stxctl config export",
         "nv-stxctl config show",
+        "nv-stxctl config webhook-file put",
         "nv-stxctl core disable",
         "nv-stxctl core enable",
         "nv-stxctl health show",

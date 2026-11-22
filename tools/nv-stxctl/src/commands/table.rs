@@ -656,6 +656,21 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[Arg::req("--file", "path")],
         "Validates a candidate desired configuration document (no side effects).",
     ),
+    // CP-001 / S4.23 T2 (b) P1: the storage service's webhook files, the content never printed
+    node(
+        "config.webhook-file.put",
+        &["config", "webhook-file", "put"],
+        &[R("system.config.webhook_files.put")],
+        &[
+            Arg::pos("webhook_file_name"),
+            Arg::req("--kind", "webhook_file_kind"),
+            Arg::req("--file", "path"),
+            KEY,
+        ],
+        "Delivers one storage webhook file, a destination's signing key (from a 0600 file the caller owns) or its \
+         trust anchors, written 0600 for the storage service; prints the path, the SHA-256 and the length, never the \
+         content.",
+    ),
     node(
         "accounts.list",
         &["accounts", "list"],
@@ -4834,6 +4849,17 @@ pub(crate) const VALUES: &[Value] = &[
         "the wait's limit in whole seconds, 1..=3600 (default 600)",
         "600",
     ),
+    v(
+        "webhook_file_kind",
+        "a storage webhook file's kind: key (a destination's signing key, 24-64 bytes) or trust-anchor (PEM \
+         certificates, at most 65536 bytes)",
+        "key",
+    ),
+    v(
+        "webhook_file_name",
+        "a storage webhook destination name, [a-z0-9][a-z0-9._-]{0,63}",
+        "hooks",
+    ),
     v("workspace", "a workspace name", "ws-lab-1"),
 ];
 
@@ -4851,6 +4877,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("system.config.export", "NodeConfigExport"),
     ("system.config.apply", "NodeConfigApplied"),
     ("system.config.validate", "NodeConfigValidation"),
+    ("system.config.webhook_files.put", "WebhookFileDelivered"),
     ("system.nodes.get", "NodeView"),
     ("system.nodes.roles.list", "NodeRoles"),
     ("system.nodes.services.list", "NodeServices"),

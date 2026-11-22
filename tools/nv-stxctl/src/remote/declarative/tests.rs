@@ -1239,3 +1239,156 @@ fn p1_config_apply_merge_usage_is_checked_before_any_connection() {
         assert!(reqs.is_empty(), "{bad:?}");
     }
 }
+
+// CP-001 / S4.23 T2 (b) P1: `config webhook-file put <name> --kind key|trust-anchor --file <path>`
+
+/// A key file of `content` in the bed, mode `mode`.
+fn webhook_file(bed: &Bed, name: &str, content: &[u8], mode: u32) -> String {
+    let p = bed.dir.join(name);
+    std::fs::write(&p, content).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+    p.to_str().unwrap().to_owned()
+}
+
+const WEBHOOK_KEY: &[u8] = b"webhook-cli-key-canary-0123456789abcdef";
+
+/// ALLOW: a key put is one `PUT /v1/system/config/webhook-files/hooks` with an Idempotency-Key and the body
+/// `{"kind":"key","content_b64":<the file's bytes, padded standard base64>}`; the answer prints (its SHA-256), and
+/// neither stdout nor stderr holds the key or its base64. A trust-anchor put sends the wire word `trust_anchor`.
+#[test]
+fn p1_webhook_file_put_sends_the_content_once_and_never_prints_it() {
+    let bed = Bed::new("webhook-put", "{}");
+    let key = webhook_file(&bed, "hooks.key", WEBHOOK_KEY, 0o600);
+    let b64 = nv_stx_mgmt_api::webhook_files::b64_std_encode(WEBHOOK_KEY);
+    let answer = json!({"name": "hooks", "kind": "key",
+        "path": "/var/lib/nv-stx/services/storage/webhook/hooks.key",
+        "sha256": "ab".repeat(32), "bytes": WEBHOOK_KEY.len()});
+    let (code, out, err, reqs) = bed.run(
+        vec![Some((200, answer.to_string()))],
+        &[
+            "config",
+            "webhook-file",
+            "put",
+            "hooks",
+            "--kind",
+            "key",
+            "--file",
+            &key,
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(reqs.len(), 1);
+    let (head, body) = split(&reqs[0]);
+    assert!(
+        head.starts_with("PUT /v1/system/config/webhook-files/hooks HTTP/1.1\r\n"),
+        "{head}"
+    );
+    assert!(
+        header(&head, "idempotency-key").is_some_and(|k| k.len() >= 16),
+        "{head}"
+    );
+    assert_eq!(header(&head, "content-type"), Some("application/json"));
+    let sent: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(sent, json!({"kind": "key", "content_b64": b64}));
+    assert!(out.contains(&"ab".repeat(32)), "the answer prints: {out}");
+    let leaked = |s: &str| s.contains(&b64) || s.contains("webhook-cli-key-canary");
+    assert!(!leaked(&out) && !leaked(&err), "{out}\n{err}");
+
+    // the anchors' kind word on the wire, under the caller's key
+    let pem = webhook_file(
+        &bed,
+        "hooks-ca.pem",
+        b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+        0o644,
+    );
+    let (code, _, err, reqs) = bed.run(
+        vec![Some((200, "{}".to_owned()))],
+        &[
+            "config",
+            "webhook-file",
+            "put",
+            "hooks",
+            "--kind",
+            "trust-anchor",
+            "--file",
+            &pem,
+            "--idempotency-key",
+            "ik-webhook-cli-0001",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    let (head, body) = split(&reqs[0]);
+    assert_eq!(
+        header(&head, "idempotency-key"),
+        Some("ik-webhook-cli-0001")
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["kind"],
+        "trust_anchor"
+    );
+}
+
+/// DENY, before any connection (exit 2, no request): a name outside the grammar, a kind outside {key, trust-anchor},
+/// no --kind or no --file, --if-match, a key file others can read or that is a link, a key outside 24-64 bytes, and an
+/// anchor file over 65 536 bytes. No refusal echoes the key.
+#[test]
+fn p1_webhook_file_put_refuses_before_any_connection() {
+    let bed = Bed::new("webhook-deny", "{}");
+    let key = webhook_file(&bed, "ok.key", WEBHOOK_KEY, 0o600);
+    let open = webhook_file(&bed, "open.key", WEBHOOK_KEY, 0o644);
+    let short = webhook_file(&bed, "short.key", &WEBHOOK_KEY[..23], 0o600);
+    let long = webhook_file(&bed, "long.key", &[b'k'; 65], 0o600);
+    let big = webhook_file(&bed, "big.pem", &vec![b'a'; 65_537], 0o644);
+    let link = bed.dir.join("link.key");
+    std::os::unix::fs::symlink(&key, &link).unwrap();
+    let link = link.to_str().unwrap().to_owned();
+    let put = |name: &'static str, kind: &'static str, file: &str| -> Vec<String> {
+        [
+            "config",
+            "webhook-file",
+            "put",
+            name,
+            "--kind",
+            kind,
+            "--file",
+            file,
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
+    };
+    let mut cases: Vec<Vec<String>> = vec![
+        put("../x", "key", &key),
+        put("a/b", "key", &key),
+        put("Hooks", "key", &key),
+        put(".hooks", "key", &key),
+        put("hooks", "ca", &key),
+        put("hooks", "trust_anchor", &key),
+        put("hooks", "key", &open),
+        put("hooks", "key", &link),
+        put("hooks", "key", &short),
+        put("hooks", "key", &long),
+        put("hooks", "trust-anchor", &big),
+    ];
+    let mut no_kind = put("hooks", "key", &key);
+    no_kind.drain(4..6);
+    cases.push(no_kind);
+    let mut no_file = put("hooks", "key", &key);
+    no_file.truncate(6);
+    cases.push(no_file);
+    let mut if_match = put("hooks", "key", &key);
+    if_match.extend(["--if-match".to_owned(), "1".to_owned()]);
+    cases.push(if_match);
+    for bad in &cases {
+        let (code, out, err, reqs) = bed.run(vec![Some((200, "{}".to_owned()))], &words(bad));
+        assert_eq!(code, 2, "{bad:?}: {err}");
+        assert!(reqs.is_empty(), "{bad:?}");
+        assert!(!err.contains("webhook-cli-key-canary") && !out.contains("webhook-cli-key-canary"));
+    }
+    // ALLOW: the same key file through the same parser
+    let (code, _, err, reqs) = bed.run(
+        vec![Some((200, "{}".to_owned()))],
+        &words(&put("hooks", "key", &key)),
+    );
+    assert_eq!((code, reqs.len()), (0, 1), "{err}");
+}

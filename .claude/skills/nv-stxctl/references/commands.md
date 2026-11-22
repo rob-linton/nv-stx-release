@@ -14,7 +14,7 @@ Do not edit between the markers: regenerate with `nv-stxctl --output raw schema 
 output in place. `cargo test -p nv-stxctl` (`commands::skill_tests::the_skill_index_is_generated`) fails on any drift.
 
 <!-- generated:commands -->
-### Node authority (`agent.mgmt`) (76)
+### Node authority (`agent.mgmt`) (77)
 
 - `accounts create --login <login> --roles <node_roles> [--password-file <secret_file>] [--password-ssm <ssm_parameter>] [--idempotency-key <idempotency_key>]`: Creates a local account; the password only from a 0600 file or the operator host's SSM helper (one of the two is required).
 - `accounts disable <principal_id> [--idempotency-key <idempotency_key>]`: Disables a local account.
@@ -29,6 +29,7 @@ output in place. `cargo test -p nv-stxctl` (`commands::skill_tests::the_skill_in
 - `config export`: The node's redacted desired configuration document.
 - `config show`: The node's configuration state.
 - `config validate --file <path>`: Validates a candidate desired configuration document (no side effects).
+- `config webhook-file put <webhook_file_name> --kind <webhook_file_kind> --file <path> [--idempotency-key <idempotency_key>]`: Delivers one storage webhook file, a destination's signing key (from a 0600 file the caller owns) or its trust anchors, written 0600 for the storage service; prints the path, the SHA-256 and the length, never the content.
 - `console bindings show <binding_id>`: The card's console binding.
 - `console register --url <https_url> --ca-sha256 <hex64> [--spki-sha256 <hex64>] [--groups <channel_groups>] [--idempotency-key <idempotency_key>]`: Registers the card with a console; the 202 names the user code, the card's fingerprint and its request nonce digest (request_nonce_sha256), the approval's inputs.
 - `events watch [--last-event-id <count>] [--max-seconds <stream_seconds>]`: The node's event stream, one line per event, for at most --max-seconds.

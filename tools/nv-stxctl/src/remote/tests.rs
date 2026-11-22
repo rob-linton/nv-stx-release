@@ -1364,6 +1364,10 @@ fn cli_calls_resolve_to_their_operations() {
         ),
         ("config apply", client.config_apply_head(0, key, 2).unwrap()),
         ("config validate", client.config_validate_head(2).unwrap()),
+        (
+            "config webhook-file put",
+            client.webhook_file_put_head("hooks", key, 2).unwrap(),
+        ),
         ("accounts list", get(Command::AccountsList)),
         (
             "accounts create",
