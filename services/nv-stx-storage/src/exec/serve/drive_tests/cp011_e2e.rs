@@ -1476,3 +1476,8 @@ pub(in crate::exec) fn sealed_rows(
         _keep: (bed, root),
     }
 }
+
+// S4.10c: the encrypted bucket a user creates (registration, PATCH, CreateBucket, read-back, sealed PUT, GET) over the
+// pinned real TiKV/PD and this module's KMS bed (`#[ignore]`, run with `--ignored`)
+#[cfg(test)]
+mod s410c;
