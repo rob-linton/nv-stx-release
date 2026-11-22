@@ -913,8 +913,8 @@ fn s219_slice16_refusals_bad_ids_missing_options_and_option_ownership() {
     // the --bucket-id list is shared with slice 15 (plugin bindings): the whole message names both
     assert!(
         e.contains(
-            "--bucket-id belongs to `index list`, `bucket versions`, `bucket show`, `bucket integrity show|set` and \
-             the `bucket plugin-bindings` verbs only"
+            "--bucket-id belongs to `index list`, `bucket versions`, `bucket show`, `bucket integrity show|set`, `bucket \
+             ownership transfer` and the `bucket plugin-bindings` verbs only"
         ),
         "{e}"
     );

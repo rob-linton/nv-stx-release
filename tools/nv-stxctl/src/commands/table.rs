@@ -1742,6 +1742,22 @@ pub(crate) const COMMANDS: &[Command] = &[
         ],
         "Sets or clears one bucket's \"requires whole SHA-256\" setting from the file's document, at its revision.",
     ),
+    // S2.19 (S4.19 gap, XO 21 November): a bucket's owner transfer within its namespace, cluster authority only
+    cluster(
+        "bucket.ownership.transfer",
+        &["bucket", "ownership", "transfer"],
+        &[R("namespaces.buckets.ownership.transfer")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--bucket-id", "bucket_id"),
+            Arg::req("--new-owner", "principal_id"),
+            Arg::req("--if-match", "bucket_policy_generation"),
+            KEY,
+        ],
+        "Transfers one bucket to another principal of its namespace at the bucket's policy generation (the bucket's \
+         owner or a namespace.admin; the owner level and usage move with it).",
+    ),
     cluster(
         "namespace.backup-policies.create",
         &["namespace", "backup-policies", "create"],
@@ -3994,6 +4010,12 @@ pub(crate) const VALUES: &[Value] = &[
         "bk_00000000000000000000000001",
     ),
     v("bucket_name", "a bucket name", "photos"),
+    v(
+        "bucket_policy_generation",
+        "a bucket's policy generation (bucket integrity show's revision, its ETag r<n> without the r), a decimal, at \
+         least 1",
+        "1",
+    ),
     v("build_profile", "dev or release", "dev"),
     v("bundle_label", "a bundle label", "repro-1"),
     v("bytes", "a size in bytes, a decimal", "1024"),
