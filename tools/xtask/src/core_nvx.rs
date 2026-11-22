@@ -95,14 +95,18 @@ fn entry_kind(bin: &str) -> &'static str {
 /// One packaged file: its `.nvx` path, mode and bytes.
 pub type PackFile = (String, FileMode, Vec<u8>);
 
-/// The unsigned manifest template and the files, in `.nvx` order.
+/// The unsigned manifest template and the files, in `.nvx` order. `development_only` is `package-core
+/// --development-only`; the manifest's `development_only` is also `true` whenever a record is a dev or fault point
+/// build ([`crate::package_core::is_development_core`]).
 pub fn assemble(
     d: &[DistOutput; 3],
     deb_name: &str,
     deb: &[u8],
     ids: &Identities,
     o: &NvxOpts,
+    development_only: bool,
 ) -> Result<(ArtifactManifest, Vec<PackFile>)> {
+    let development_only = crate::package_core::is_development_core(d, development_only);
     let recs: Vec<Value> = d
         .iter()
         .map(|x| {
@@ -206,8 +210,9 @@ pub fn assemble(
         },
         "sbom": {"path": "share/sbom.nv-stx-agent.cdx.json", "format": "cyclonedx-json"},
         "license": {"spdx": o.license_spdx, "redistribution": false},
-        // SEAM-19 INV-DEP-11: a clean release build (check_dists) under a production policy
-        "development_only": false,
+        // SEAM-19 INV-DEP-11: false only for a release core (check_dists: clean release builds, no fault point), which
+        // production admission takes; a development core (SEAM-17 §3.18.6) is true and refused there (step 14)
+        "development_only": development_only,
         "security_version": o.security_version,
         "total_size_bytes": 0
     });
@@ -270,15 +275,17 @@ pub fn load_identities(path: &Path) -> Result<Identities> {
 }
 
 /// Writes the unsigned `nv-stx-core_<v>_<arch>.nvx` and `signing-request.json` into `out`; returns the `.nvx` name.
+/// `development_only` as [`assemble`].
 pub fn write(
     out: &Path,
     d: &[DistOutput; 3],
     deb_name: &str,
     deb: &[u8],
     o: &NvxOpts,
+    development_only: bool,
 ) -> Result<String> {
     let ids = load_identities(&o.trust_policy)?;
-    let (template, files) = assemble(d, deb_name, deb, &ids, o)?;
+    let (template, files) = assemble(d, deb_name, deb, &ids, o, development_only)?;
     let name = deb_name
         .strip_suffix(".deb")
         .map(|s| format!("{s}.nvx"))
@@ -419,7 +426,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("core-nvx-check-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        write(&dir, &d, &name, &bytes, &opts()).unwrap();
+        write(&dir, &d, &name, &bytes, &opts(), false).unwrap();
         let req: Value =
             serde_json::from_slice(&std::fs::read(dir.join("signing-request.json")).unwrap())
                 .unwrap();
@@ -439,7 +446,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let deb = b"!<arch>\ndebian-binary".to_vec();
         let deb_name = "nv-stx-core_0.1.0_amd64.deb";
-        let name = write(&dir, &three(), deb_name, &deb, &opts()).unwrap();
+        let name = write(&dir, &three(), deb_name, &deb, &opts(), false).unwrap();
         assert_eq!(name, "nv-stx-core_0.1.0_amd64.nvx");
         let req: Value =
             serde_json::from_slice(&std::fs::read(dir.join("signing-request.json")).unwrap())
@@ -488,6 +495,64 @@ mod tests {
         let ext = &p["predicate"]["buildDefinition"]["externalParameters"];
         assert_eq!(ext["source_repository"], "github.com/rob-linton/nv-stx");
         assert_eq!(ext["source_revision"], m["build"]["source_revision"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// SEAM-17 §3.18.6, SEAM-19 INV-DEP-11: the core manifest's `development_only`. ALLOW: `--development-only` over
+    /// the S2.13 fault point records (dev, dirty, `dev-failpoints`) writes `true`, and so does the flag over release
+    /// records. DENY: dev or fault point records never write `false`, even without the flag (the package step refuses
+    /// them first; this is the manifest's own rule). PRESERVE: clean release records without the flag write `false`.
+    #[test]
+    fn the_core_manifest_is_development_only_for_a_development_core() {
+        let ids = load_identities(&policy_path()).unwrap();
+        let deb = b"!<arch>\ndebian-binary".to_vec();
+        let flag = |d: &[DistOutput; 3], development_only: bool| {
+            let (m, _) = assemble(
+                d,
+                "nv-stx-core_0.1.0_amd64.deb",
+                &deb,
+                &ids,
+                &opts(),
+                development_only,
+            )
+            .unwrap();
+            m.development_only
+        };
+        let mut fp = three();
+        for o in &mut fp {
+            o.record.profile = "dev".into();
+            o.record.source.dirty = true;
+            let mut v: Value = serde_json::from_slice(&o.record_bytes).unwrap();
+            v["profile"] = json!("dev");
+            v["source"]["dirty"] = json!(true);
+            o.record_bytes = serde_json::to_vec(&v).unwrap();
+        }
+        fp[0].record.features.push("dev-failpoints".into());
+        assert!(flag(&fp, true), "ALLOW: the fault point development core");
+        assert!(flag(&three(), true), "ALLOW: the flag over release records");
+        assert!(
+            flag(&fp, false),
+            "DENY: a fault point build is never development_only = false"
+        );
+        assert!(!flag(&three(), false), "PRESERVE: the release core");
+        // the .nvx written for the development core carries it in its manifest bytes
+        let dir = std::env::temp_dir().join(format!("core-nvx-dev-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write(
+            &dir,
+            &fp,
+            "nv-stx-core_0.1.0_amd64.deb",
+            &deb,
+            &opts(),
+            true,
+        )
+        .unwrap();
+        let req: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("signing-request.json")).unwrap())
+                .unwrap();
+        let m: Value = serde_json::from_slice(&b64d(&req["manifest"])).unwrap();
+        assert_eq!(m["development_only"], true);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

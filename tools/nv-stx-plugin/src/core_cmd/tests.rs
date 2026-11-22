@@ -639,3 +639,28 @@ fn bootstrap_trusts_only_a_core_the_policy_signs() {
         "nothing reached the card or console"
     );
 }
+
+/// SEAM-19 INV-DEP-11 (verification step 14), at `run_bootstrap`'s own check (`verify_core`, production with the
+/// trust policy): a card that has no core yet has no development mode, so a development core never bootstraps. DENY:
+/// the fixture publisher's signed `development_only` core is refused `DEP_DEV_ONLY_ARTIFACT` under the policy that
+/// admits the same publisher's release core. PRESERVE: `core update`'s workstation check (development mode, no
+/// policy) passes both, leaving the decision to the card's agent, which verifies under the card's own mode.
+#[test]
+fn bootstrap_refuses_a_development_only_core() {
+    let policy =
+        TrustPolicy::from_json(&std::fs::read(fixture("policy-fixture.json")).unwrap()).unwrap();
+    let dev_only = std::fs::read(fixture("dev-only-production.nvx")).unwrap();
+    let release = std::fs::read(fixture("valid-signed-fixture.nvx")).unwrap();
+    let f = verify_core_at(&dev_only, Some(&policy), 1_793_491_200).unwrap_err();
+    assert!(
+        f.detail.contains("DEP_DEV_ONLY_ARTIFACT (step 14)"),
+        "{}",
+        f.detail
+    );
+    assert_eq!(f.effect, Effect::None);
+    verify_core_at(&release, Some(&policy), 1_793_491_200).unwrap();
+    for core in [&dev_only, &release] {
+        let v = verify_core_at(core, None, 1_793_491_200).unwrap();
+        assert_eq!(v.manifest.development_only, core == &dev_only);
+    }
+}

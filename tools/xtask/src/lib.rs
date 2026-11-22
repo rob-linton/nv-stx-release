@@ -102,10 +102,14 @@ const USAGE: &str = "usage: cargo xtask <command>
                                     per-artifact build, ELF checks, debug split, SBOM, inventory, build record (§3.16)
   dist-compare A.json B.json        same declared payload from two builders (CT-WS-29)
   package-core --agent DIR --helper DIR --ctl DIR --out DIR --source-date-epoch N [--version V]
+       [--development-only]
        [--nvx --trust-policy FILE --kernel-min M.N --memory-bytes N --cpu-milli N --security-version N
         --license SPDX]
                                     core-only .deb from three dist outputs, installed-bytes budget (SEAM-19 §3.16);
-                                    --nvx also the unsigned core .nvx and its signing-request.json (WP-D0-02)
+                                    --nvx also the unsigned core .nvx and its signing-request.json (WP-D0-02);
+                                    without --development-only a release core (clean release builds, no fault
+                                    point); with it a development core (dev or fault point builds allowed),
+                                    development_only = true, refused by production admission (SEAM-17 §3.18.6)
   package-provider --nvx --instance cp-023|cp-020|authn-reference --dist DIR --out DIR --trust-policy FILE --kernel-min M.N
        --memory-bytes N --cpu-milli N --security-version N --license SPDX [--deployment-profile P]
                                     the unsigned provider .nvx (SEAM-19 core, SEAM-16 extension) of one dist
@@ -379,6 +383,7 @@ pub fn run(args: &[String]) -> Result<bool> {
                     version: flag(args, "--version"),
                     source_date_epoch,
                     nvx,
+                    development_only: has("--development-only"),
                 },
             )
         }
