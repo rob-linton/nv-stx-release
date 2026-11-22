@@ -518,6 +518,27 @@ pub fn over_budget(rows: &[(&'static str, u64, u64)]) -> Vec<String> {
         .collect()
 }
 
+/// The §3.16 decision for rows over budget (S2.13, XO ruling of 22 November 2026): a core whose three dist records
+/// are all the `dev` profile (development_only by profile: opt-level 0 and debuginfo, never a footprint claim) packs,
+/// and its over-budget rows are returned as findings for the report; any other core over budget is refused, with
+/// `--development-only` or without it, so the flag is no way around the budget.
+///
+/// # Errors
+/// The refusal lines, when a row is over budget and some record is not the `dev` profile.
+pub fn budget_decision(d: &[DistOutput; 3], over: &[String]) -> Result<Vec<String>, Vec<String>> {
+    if over.is_empty() {
+        return Ok(Vec::new());
+    }
+    if d.iter().all(|o| o.record.profile == "dev") {
+        Ok(over
+            .iter()
+            .map(|m| format!("FINDING (dev-profile core, opt-level 0 + debuginfo, not a footprint claim): {m}"))
+            .collect())
+    } else {
+        Err(over.to_vec())
+    }
+}
+
 /// The control fields of the core package.
 pub fn control(version: &str, architecture: &str) -> Control {
     Control {
@@ -562,11 +583,17 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
     for (r, b, l) in &rows {
         println!("package-core: {r:<14} {b:>10} bytes (budget {l})");
     }
-    if !over.is_empty() {
-        for m in &over {
-            eprintln!("package-core: {m}");
+    let budget_findings = match budget_decision(&d, &over) {
+        Ok(findings) => findings,
+        Err(refusals) => {
+            for m in &refusals {
+                eprintln!("package-core: {m}");
+            }
+            return Ok(false);
         }
-        return Ok(false);
+    };
+    for m in &budget_findings {
+        eprintln!("package-core: {m}");
     }
     let a = &d[0].record;
     let development_only = is_development_core(&d, o.development_only);
@@ -598,6 +625,7 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
         "source_revision": a.source.revision, "source_date_epoch": o.source_date_epoch,
         "development_only": development_only,
         "installed_bytes": rows.iter().map(|(r, b, l)| json!({"row": r, "bytes": b, "budget": l})).collect::<Vec<_>>(),
+        "budget_findings": budget_findings,
         "files": files,
     });
     // write the package then the report, each by atomic rename, so a report's presence implies the package
@@ -742,6 +770,50 @@ pub(crate) mod tests {
             assert_eq!(over.len(), 1, "row {} one byte over: {over:?}", at[i].0);
             assert!(over[0].starts_with(at[i].0));
         }
+    }
+
+    /// The §3.16 size refusal of SEAM-19 (S2.13, XO ruling 22 Nov 2026) is skipped only for a core that is dev BY
+    /// PROFILE. DENY: a release core over budget is refused without `--development-only` and with it (the flag makes
+    /// it a development core, never a smaller one), and so is a core with one release record among dev ones. ALLOW:
+    /// the dev-profile fault point core over budget packs, each over-budget row a FINDING; under budget, no finding.
+    #[test]
+    fn a_dev_profile_core_packs_over_budget_with_findings_and_no_other_core_does() {
+        let over = vec![
+            "nv-stx-agent: 56187328 bytes over its budget of 37748736 (SEAM-19 §3.16)".to_owned(),
+        ];
+        let release = three();
+        assert!(!is_development_core(&release, false));
+        assert_eq!(
+            budget_decision(&release, &over),
+            Err(over.clone()),
+            "DENY release core, no flag"
+        );
+        assert!(
+            is_development_core(&release, true),
+            "the flag makes it a development core"
+        );
+        assert_eq!(
+            budget_decision(&release, &over),
+            Err(over.clone()),
+            "DENY release core, --development-only"
+        );
+        let mut mixed = dev_failpoint_three();
+        mixed[2].record.profile = "release".into();
+        assert_eq!(
+            budget_decision(&mixed, &over),
+            Err(over.clone()),
+            "DENY one release record"
+        );
+        let dev = dev_failpoint_three();
+        let f = budget_decision(&dev, &over).expect("ALLOW dev-profile core over budget");
+        assert_eq!(f.len(), 1);
+        assert!(f[0].starts_with("FINDING (dev-profile core"), "{f:?}");
+        assert!(
+            f[0].contains("nv-stx-agent: 56187328 bytes over its budget of 37748736"),
+            "{f:?}"
+        );
+        assert_eq!(budget_decision(&dev, &[]), Ok(Vec::new()));
+        assert_eq!(budget_decision(&release, &[]), Ok(Vec::new()));
     }
 
     /// S2.13 condition (2), an oracle independent of the build records: the manifests of the core package's three
