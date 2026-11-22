@@ -29,6 +29,8 @@ pub const PERMIT_TAG_LEN: usize = 32;
 const TARGET_PUT: u8 = 1;
 /// `PermitTarget` kind code of a multipart part in the MAC input (pilot).
 const TARGET_PART: u8 = 2;
+/// `PermitTarget` kind code of a bit-11 Complete in the MAC input (S1.16, G4 PR-2).
+const TARGET_COMPLETE: u8 = 3;
 
 /// The system RNG failed while generating a permit key ([`PermitKey::generate`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,6 +244,13 @@ pub fn permit_mac_input(p: &px::FinalValidationPermit) -> Result<Vec<u8>, ExecEr
                 });
             }
             target.extend_from_slice(&t.part_number.to_be_bytes());
+            target.extend_from_slice(id(&t.generation, "target.generation")?);
+        }
+        // S1.16 (G4 PR-2): a Complete's commit ‖ upload_id ‖ generation
+        Some(px::permit_target::Kind::Complete(t)) => {
+            target.push(TARGET_COMPLETE);
+            target.extend_from_slice(id(&t.commit_id, "target.commit_id")?);
+            target.extend_from_slice(id(&t.upload_id, "target.upload_id")?);
             target.extend_from_slice(id(&t.generation, "target.generation")?);
         }
         None => return Err(ExecError::UnknownVariant { field: "target" }),

@@ -741,6 +741,73 @@ impl Operation {
         Ok(self.finish(State::PermitSent, Step::Send(events)))
     }
 
+    /// S1.16 (G4 PR-2): a gated Complete's one `Accepted` (bit 11, [`exec::complete_gated`]): its `ExecutionRef` and
+    /// storage's CommitId, which its permit and any later `Reconcile` name. Only for a Complete, only once, before any
+    /// permit; every other event on a Complete stays a protocol violation (the caller's).
+    pub fn on_complete_accepted(&mut self, a: &px::Accepted) -> Result<Step, OrderError> {
+        self.expect("on_complete_accepted", &[State::Dispatched])?;
+        if !matches!(self.kind, Kind::Complete { .. }) {
+            return Err(OrderError::Invalid(ExecError::BodyMismatch));
+        }
+        exec::validate_complete_accepted(a).map_err(OrderError::Invalid)?;
+        let exec_ref = a
+            .exec
+            .clone()
+            .ok_or(OrderError::Invalid(ExecError::Missing { field: "exec" }))?;
+        self.accepted = Some((exec_ref, a.commit_id.clone()));
+        Ok(self.finish(State::Streaming, Step::Continue))
+    }
+
+    /// S1.16 (G4 PR-2): a gated Complete's permit, signed under the session's permit key: a `PermitComplete` naming
+    /// the `Accepted` commit, the dispatched generation and an upload, with the body-less terms
+    /// ([`exec::validate_permit_complete`]). The returned event ends the lb's half of the stream.
+    pub fn complete_permit(
+        &mut self,
+        mut permit: px::FinalValidationPermit,
+        key: &PermitKey,
+    ) -> Result<Step, OrderError> {
+        self.expect("complete_permit", &[State::Streaming])?;
+        let Kind::Complete { generation } = &self.kind else {
+            return Err(OrderError::NotNow {
+                input: "complete_permit (not a Complete)",
+                state: self.state,
+            });
+        };
+        let Some(px::permit_target::Kind::Complete(t)) =
+            permit.target.as_ref().and_then(|t| t.kind.as_ref())
+        else {
+            return Err(OrderError::Invalid(ExecError::PermitBinding {
+                field: "target",
+            }));
+        };
+        // SEAM-08 INV-RPC-06: the permit binds the generation this Complete was dispatched for
+        let target = px::CompleteTarget {
+            upload_id: t.upload_id.clone(),
+            generation: generation.clone(),
+            ..px::CompleteTarget::default()
+        };
+        let (exec_ref, commit_id) = self.accepted.clone().ok_or(OrderError::NotNow {
+            input: "complete_permit before Accepted",
+            state: self.state,
+        })?;
+        let issuer = permit.issuer.clone().unwrap_or_default();
+        let cx = exec::PermitContext {
+            scope: &self.scope,
+            exec: &exec_ref,
+            commit_id: &commit_id,
+            total_len: 0,
+            issuer: &issuer,
+            digest_alg: exec::DIGEST_SHA256,
+        };
+        permit::sign_permit(&mut permit, key).map_err(OrderError::Invalid)?;
+        exec::validate_permit_binding(&permit, &cx).map_err(OrderError::Invalid)?;
+        exec::validate_permit_complete(&permit, &target).map_err(OrderError::Invalid)?;
+        let events = vec![event(px::stream_event::Event::FinalValidationPermit(
+            permit,
+        ))];
+        Ok(self.finish(State::PermitSent, Step::Send(events)))
+    }
+
     /// GET: the worker posted a window (contiguous, never past the expected bytes).
     pub fn on_window_posted(&mut self, w: &px::WindowPosted) -> Result<Step, OrderError> {
         self.expect("on_window_posted", &[State::Streaming])?;
@@ -815,8 +882,10 @@ impl Operation {
             | Kind::WriterLock
             | Kind::IdentityMapping
             | Kind::FolderSecurity
-            | Kind::Upload { .. }
-            | Kind::Complete { .. } => State::Dispatched,
+            | Kind::Upload { .. } => State::Dispatched,
+            // S1.16 (G4 PR-2): a gated Complete answers only after its permit
+            Kind::Complete { .. } if self.accepted.is_some() => State::PermitSent,
+            Kind::Complete { .. } => State::Dispatched,
         };
         self.expect("on_completed", &[ready])?;
         let commit_id = self.commit_id().unwrap_or_default().to_vec();
@@ -966,7 +1035,14 @@ impl Operation {
         match (&self.kind, self.state) {
             // SEAM-08 INV-RPC-07: the permit was delivered, so the outcome is uncertain: reconcile, never replay
             // (§3.19 row 7)
-            (Kind::Put { .. }, State::PermitSent | State::Uncertain) => Ok(self.uncertain()),
+            // S1.16 (G4 PR-2): so is a gated Complete's after its permit
+            (Kind::Put { .. } | Kind::Complete { .. }, State::PermitSent | State::Uncertain) => {
+                Ok(self.uncertain())
+            }
+            // S1.16 (G4 PR-2): a gated Complete before its permit published nothing (W6 waits for the permit)
+            (Kind::Complete { .. }, State::Streaming) => {
+                Ok(self.finish(State::Failed, Step::Fail(Failure::SessionLostBeforePermit)))
+            }
             // Nothing was sent yet: selection simply continues.
             (_, State::Selecting) => Ok(Step::Continue),
             // Pilot multipart: a dispatched Create, Abort or Complete may have committed, and a second one is refused

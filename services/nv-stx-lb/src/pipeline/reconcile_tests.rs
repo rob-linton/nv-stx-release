@@ -171,6 +171,7 @@ fn ct_s3_33_a_cut_after_the_permit_reconciles_committed_to_200() {
             Committed {
                 etag: b"\"e\"".to_vec(),
                 public_version_id: b"null".to_vec(),
+                commit_id: COMMIT.to_vec(),
             }
         );
         assert_eq!(peers.attempts(), 1, "{cut:?}");
@@ -326,6 +327,188 @@ fn ct_rpc_14_a_reconcile_on_the_wire_names_its_commit_and_target() {
             .contains(Feature::RECONCILE_FENCE)
     );
     assert_eq!(e.body, Some(proto::envelope::Body::Reconcile(ask())));
+}
+
+/// S1.16 (G4 PR-2): a Complete's settle over scripted peers, for the target [`ask`] names.
+fn settle(
+    peers: Option<&Peers>,
+    done: Result<px::outcome::Kind, ExecFail>,
+    commit: Option<Vec<u8>>,
+) -> Result<super::SettledComplete, ExecFail> {
+    let a = ask();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(super::settle_complete(
+            peers.map(|p| p as &(dyn ReconcilePeers + Sync)),
+            &header(),
+            done,
+            commit,
+            (a.bucket, a.key, a.generation),
+        ))
+}
+
+/// CT-RPC-14 and CT-S3-33 (unit part), S1.16 G4 PR-2 (note r3 §3.3 A1). ALLOW: each of the four cuts after a gated
+/// Complete's permit (storage's `Cancel`, a lost session, the answer deadline, `IO_COMMIT_AMBIGUOUS`) is reconciled by
+/// the `Accepted` CommitId and the CompleteTarget's bucket, key and generation: `committed` is the Complete's 200,
+/// `fenced` the retryable 503 with Retry-After. PRESERVE: with no CommitId (a session without bit 11, or a cut before
+/// the permit) the failure passes through with no reconcile, and a definite refusal is never reconciled. DENY: a
+/// gated cut with no pool is `ERR_OUTCOME_UNKNOWN`, never a guess.
+#[test]
+fn ct_s3_33_a_cut_after_a_completes_permit_reconciles_to_200_or_503() {
+    for cut in cuts() {
+        let peers = Peers::new(vec![Some(Ok(committed(b"\"m-2\"", b"")))]);
+        let Ok(super::SettledComplete::Reconciled(c)) =
+            settle(Some(&peers), Err(cut), Some(COMMIT.to_vec()))
+        else {
+            panic!("{}: committed", cut.rule);
+        };
+        assert_eq!(c.etag, b"\"m-2\"".to_vec());
+        assert_eq!(
+            peers.asked.lock().unwrap().as_slice(),
+            [ask()],
+            "{}",
+            cut.rule
+        );
+        let peers = Peers::new(vec![Some(Ok(fenced()))]);
+        let f = settle(Some(&peers), Err(cut), Some(COMMIT.to_vec())).unwrap_err();
+        assert_eq!(f.rule, RECONCILE_FENCED, "{}", cut.rule);
+        let m = to_s3(super::super::relay::exec_err(f).error(), S3Resource::Object);
+        assert_eq!((m.http, m.code), (503, "ServiceUnavailable"));
+        // PRESERVE: no CommitId held, no reconcile: the failure as it was
+        let peers = Peers::new(vec![Some(Ok(committed(b"\"m-2\"", b"")))]);
+        let f = settle(Some(&peers), Err(cut), None).unwrap_err();
+        assert_eq!((f.code, f.rule), (cut.code, cut.rule));
+        assert_eq!(peers.attempts(), 0);
+        // DENY: a gated cut with no pool stays unknown
+        let f = settle(None, Err(cut), Some(COMMIT.to_vec())).unwrap_err();
+        assert_eq!(f.code, err::ERR_OUTCOME_UNKNOWN);
+    }
+    // PRESERVE: a definite refusal after the permit (a permit mismatch) is answered as it is
+    let peers = Peers::new(vec![Some(Ok(committed(b"\"m-2\"", b"")))]);
+    let refused = fail(err::ERR_MALFORMED_MESSAGE, "storage refused the operation");
+    let f = settle(Some(&peers), Err(refused), Some(COMMIT.to_vec())).unwrap_err();
+    assert_eq!(f.code, err::ERR_MALFORMED_MESSAGE);
+    assert_eq!(peers.attempts(), 0);
+}
+
+/// CT-S3-33 (unit part), S1.16 G4 PR-2 (note r3 §3.2): a Complete reconciled `committed` whose version is gone (an
+/// empty ETag) is a 200 whose CompleteMultipartUploadResult omits `<ETag>` (never an empty element) and carries no
+/// `x-amz-version-id`. The exact XML is pinned.
+#[test]
+fn ct_s3_33_a_reconciled_complete_with_no_etag_renders_no_etag_element() {
+    use nv_stx_s3::adapter::{S3ProtocolAdapter as _, SuccessOutcome};
+    let peers = Peers::new(vec![Some(Ok(committed(b"", b"")))]);
+    let Ok(super::SettledComplete::Reconciled(c)) =
+        settle(Some(&peers), Err(cuts()[1]), Some(COMMIT.to_vec()))
+    else {
+        panic!("committed with an empty etag");
+    };
+    assert!(c.etag.is_empty() && c.public_version_id.is_empty());
+    let key = nv_stx_types::name::ObjectKey::from_wire_bytes(b"big.bin").unwrap();
+    let h = header();
+    let r = adapter().render_success(
+        SuccessOutcome::CompleteMultipartUpload {
+            bucket: "own",
+            key: &key,
+            etag: &c.etag,
+            version_id: None,
+        },
+        &h.request_id,
+    );
+    assert_eq!(r.status, 200);
+    assert!(!has(&r, "x-amz-version-id") && !has(&r, "etag"));
+    assert_eq!(
+        String::from_utf8(r.body).unwrap(),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<CompleteMultipartUploadResult \
+xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Bucket>own</Bucket><Key>big.bin</Key>\
+</CompleteMultipartUploadResult>"
+    );
+}
+
+/// CT-RPC-14 (unit part), S1.16 G4 PR-2. ALLOW: a gated Complete's first event is its `Accepted` (exec and CommitId
+/// only). DENY: any other event (a `StreamEnd`), and an `Accepted` with a body term, stay protocol violations.
+/// PRESERVE: only a session that negotiated bit 11 makes a Complete require it (and so be gated); a PUT never does.
+#[test]
+fn ct_rpc_14_a_complete_takes_only_its_accepted_and_bit_11_gates_it() {
+    use nv_stx_rpc::exec::client::Operation;
+    use nv_stx_rpc::features::{Feature, FeatureSet};
+    use prost::Message as _;
+    let dispatched = || {
+        let mut op = Operation::complete(header().scope, GENERATION.to_vec());
+        op.reserve().unwrap();
+        op.credit_granted(&px::CreditGrant {
+            grant_id: 9,
+            credits: 1,
+            staging_bytes: 1 << 20,
+            ttl_ms: 2_000,
+        })
+        .unwrap();
+        op
+    };
+    let body = |e: px::stream_event::Event| px::StreamEvent { event: Some(e) }.encode_to_vec();
+    let exec_ref = px::ExecutionRef {
+        worker: vec![0x2B; 16],
+        instance_generation: 1,
+        execution_generation: 9,
+    };
+    let accepted = px::Accepted {
+        exec: Some(exec_ref),
+        commit_id: COMMIT.to_vec(),
+        ..px::Accepted::default()
+    };
+    let mut op = dispatched();
+    let a = super::complete_accepted(
+        &mut op,
+        &body(px::stream_event::Event::Accepted(accepted.clone())),
+    )
+    .expect("ALLOW: the Accepted");
+    assert_eq!(a.commit_id, COMMIT.to_vec());
+    assert_eq!(op.commit_id(), Some(COMMIT.as_slice()));
+    let other = super::complete_accepted(
+        &mut dispatched(),
+        &body(px::stream_event::Event::StreamEnd(px::StreamEnd::default())),
+    )
+    .unwrap_err();
+    assert_eq!(
+        (other.code, other.rule),
+        (
+            err::ERR_INTERNAL,
+            "storage sent a stream event on a unary operation"
+        )
+    );
+    let mut granted = accepted;
+    granted.windows = vec![px::WindowGrantEntry::default()];
+    assert!(
+        super::complete_accepted(
+            &mut dispatched(),
+            &body(px::stream_event::Event::Accepted(granted))
+        )
+        .is_err(),
+        "DENY: an Accepted with a grant"
+    );
+    let complete = proto::envelope::Body::Dispatch(px::Dispatch {
+        target: Some(px::TargetIdentity {
+            kind: Some(px::target_identity::Kind::Complete(
+                px::CompleteTarget::default(),
+            )),
+        }),
+        ..px::Dispatch::default()
+    });
+    let put = proto::envelope::Body::Dispatch(px::Dispatch {
+        target: Some(px::TargetIdentity {
+            kind: Some(px::target_identity::Kind::Put(px::PutTarget::default())),
+        }),
+        ..px::Dispatch::default()
+    });
+    let on = FeatureSet::EMPTY
+        .with(Feature::CORE_V1)
+        .with(Feature::RECONCILE_FENCE);
+    let off = FeatureSet::EMPTY.with(Feature::CORE_V1);
+    assert!(super::required_features(&complete, on).contains(Feature::RECONCILE_FENCE));
+    assert!(!super::required_features(&complete, off).contains(Feature::RECONCILE_FENCE));
+    assert!(!super::required_features(&put, on).contains(Feature::RECONCILE_FENCE));
 }
 
 /// Never a guess: an `NvStxError` of the fenced answer carries no effect or reconcile reference of its own.

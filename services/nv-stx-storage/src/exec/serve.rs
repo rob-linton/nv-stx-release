@@ -8110,6 +8110,105 @@ impl<S: ExecSource> SessionExec<S> {
         upload_answer(op, upload_id, done)
     }
 
+    /// S1.16 (G4 PR-2): [`complete_permit_gate`] for this execution, under the session's permit key and its lb.
+    fn complete_permit(
+        &self,
+        a: &Admitted,
+        t: &px::CompleteTarget,
+        scope: &proto::EnvelopeScope,
+        commit_id: &[u8],
+        io: &mut dyn StreamIo,
+    ) -> Result<(), proto::ResponseEnvelope> {
+        let gate = PermitGate {
+            exec: self.execution_ref(a),
+            scope,
+            commit_id,
+            issuer: &self.lb_instance,
+            key: self.session.permit_key(),
+        };
+        complete_permit_gate(&gate, t, io)
+    }
+}
+
+/// S1.16 (G4 PR-2): what a gated Complete's permit is held to.
+pub(crate) struct PermitGate<'a> {
+    /// This execution (`Accepted.exec`).
+    pub(crate) exec: px::ExecutionRef,
+    /// The stream's envelope scope.
+    pub(crate) scope: &'a proto::EnvelopeScope,
+    /// Storage's CommitId for this Complete (`Accepted.commit_id`).
+    pub(crate) commit_id: &'a [u8],
+    /// The session's lb, from its verified HELLO (the permit's issuer).
+    pub(crate) issuer: &'a proto::InstanceRef,
+    /// The session's permit key.
+    pub(crate) key: &'a PermitKey,
+}
+
+/// S1.16 (G4 PR-2, note r3 §3.3 A1): a gated Complete's permit gate, before W6. Sends one `Accepted{exec, commit_id}`
+/// (the message a PUT gets), then takes the next event: it must be a `FinalValidationPermit` that verifies under the
+/// session's permit key, from the session's lb (`issuer`), bound to the scope, this execution and the commit, and names
+/// this `t` (upload, generation) with the body-less terms. `Err` is the answer, with nothing published: a lost stream
+/// (`ERR_TRANSPORT_LOST`), another event (a protocol violation) or a refused permit (its `ExecError` status, as a
+/// PUT's).
+pub(crate) fn complete_permit_gate(
+    g: &PermitGate<'_>,
+    t: &px::CompleteTarget,
+    io: &mut dyn StreamIo,
+) -> Result<(), proto::ResponseEnvelope> {
+    let accepted = px::StreamEvent {
+        event: Some(px::stream_event::Event::Accepted(px::Accepted {
+            exec: Some(g.exec.clone()),
+            commit_id: g.commit_id.to_vec(),
+            ..px::Accepted::default()
+        })),
+    };
+    if !io.send_event(accepted) {
+        return Err(send_lost(io));
+    }
+    let p = match io.recv_event() {
+        Ok(px::StreamEvent {
+            event: Some(px::stream_event::Event::FinalValidationPermit(p)),
+        }) => p,
+        Ok(_) => {
+            tracing::warn!(
+                "storage: a gated Complete's next event is not its permit; nothing published"
+            );
+            return Err(code(
+                RpcStatus::ProtocolViolation,
+                err::ERR_MALFORMED_MESSAGE,
+            ));
+        }
+        Err(_) => {
+            tracing::warn!(
+                "storage: a gated Complete's stream ended before its permit; nothing published"
+            );
+            return Err(code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST));
+        }
+    };
+    let cx = nv_stx_rpc::exec::PermitContext {
+        scope: g.scope,
+        exec: &g.exec,
+        commit_id: g.commit_id,
+        total_len: 0,
+        issuer: g.issuer,
+        digest_alg: nv_stx_rpc::exec::DIGEST_SHA256,
+    };
+    // SEAM-08 INV-RPC-06: (S1.16) no Complete publication on a bit-11 session without a permit verified under the
+    // session key and matched to this Complete's commit, upload and generation
+    let verified = nv_stx_rpc::permit::verify_permit(&p, &cx, g.key)
+        .and_then(|()| nv_stx_rpc::exec::validate_permit_complete(&p, t));
+    if let Err(e) = verified {
+        tracing::warn!(
+            rule = e.name(),
+            "storage: a gated Complete's permit is refused; nothing published"
+        );
+        let r = super::put::permit_refusal(e);
+        return Err(failure(r.status, &r.error));
+    }
+    Ok(())
+}
+
+impl<S: ExecSource> SessionExec<S> {
     /// PILOT multipart S2: the unary CompleteMultipartUpload, one object-io transaction (`complete_upload`) under a
     /// fresh storage-minted `CommitId` and assembly `ManifestId`. Admission verified the `ObjectPublish` token for
     /// operation 33 and ran W1 just before, so (as the unary DELETE) there is no PUBLISH re-run.
@@ -8123,6 +8222,7 @@ impl<S: ExecSource> SessionExec<S> {
             UploadId,
             Option<nv_stx_object_io::pipeline::engine::ExpectedHead>,
         ),
+        gated: Option<&proto::EnvelopeScope>,
         io: &mut dyn StreamIo,
     ) -> proto::ResponseEnvelope {
         let (Some(bucket), Ok(key)) = (
@@ -8201,6 +8301,13 @@ impl<S: ExecSource> SessionExec<S> {
             }
             _ => (None, None),
         };
+        // S1.16 (G4 PR-2, note r3 §3.3 A1): a gated Complete (bit 11) names its CommitId in one Accepted and runs W6,
+        // on either path below, only after a permit naming it; a missing or mismatched permit publishes nothing
+        if let Some(scope) = gated
+            && let Err(answer) = self.complete_permit(a, t, scope, commit_id.as_bytes(), io)
+        {
+            return answer;
+        }
         // q87 MP2b (option (A) only): one fdatasync, answered before the publication; `None` is two-sync below. Bench
         // arm only, as the PR shipped it: a product build answers no Complete before its publication (the replay side
         // is data-path because main's product crash replay reads carriers on every build)
@@ -9750,11 +9857,16 @@ impl<S: ExecSource> SessionExec<S> {
                 if let Err(answer) = self.open_writer(&mut admitted) {
                     return *answer;
                 }
+                // S1.16 (G4 PR-2): a Complete that requires bit 11 is permit-gated; without it, unary as before
+                let gated = nv_stx_rpc::exec::complete_gated(env)
+                    .then_some(env.scope.as_ref())
+                    .flatten();
                 self.complete(
                     &admitted,
                     t,
                     &parts,
                     (generation, upload_id, expected_head),
+                    gated,
                     io,
                 )
             }
@@ -10277,6 +10389,190 @@ mod tests {
         fn send_event(&mut self, _: px::StreamEvent) -> bool {
             true
         }
+    }
+
+    /// S1.16 (G4 PR-2): a gated Complete's stream: the lb's events in, storage's events recorded.
+    struct GateIo {
+        lb: std::collections::VecDeque<Option<px::StreamEvent>>,
+        sent: Vec<px::StreamEvent>,
+    }
+
+    impl StreamIo for GateIo {
+        fn recv_event(&mut self) -> Result<px::StreamEvent, StreamClosed> {
+            self.lb.pop_front().flatten().ok_or(StreamClosed)
+        }
+        fn send_event(&mut self, ev: px::StreamEvent) -> bool {
+            self.sent.push(ev);
+            true
+        }
+    }
+
+    /// CT-RPC-14 (unit part), S1.16 G4 PR-2 (note r3 §3.3 A1): the gate a bit-11 Complete passes before W6, which
+    /// both W6 paths (`complete_upload` two-sync and `complete_upload_ordered` one-sync) follow in `complete`.
+    /// ALLOW: storage sends one `Accepted{exec, commit_id}` first, and a permit signed under the session key by the
+    /// session's lb for this commit, upload and generation passes. DENY (the gate answers, so nothing is published):
+    /// another upload or generation, a PUT's permit, another commit, a foreign issuer, another key, a body term, no
+    /// permit (the stream lost) and another event first. PRESERVE: only a Complete requiring bit 11 is gated.
+    #[test]
+    fn ct_rpc_14_a_gated_complete_publishes_only_after_its_permit() {
+        use core::num::NonZeroU64;
+        use nv_stx_rpc::features::{Feature, FeatureSet};
+        const COMMIT: [u8; 16] = [0xC0; 16];
+        let key = PermitKey::new([0x60; 16], NonZeroU64::new(7).unwrap(), [0x6B; 32]);
+        let other_key = PermitKey::new([0x60; 16], NonZeroU64::new(7).unwrap(), [0x6C; 32]);
+        let scope = proto::EnvelopeScope {
+            tenant: vec![0x11; 16],
+            namespace: vec![0x22; 16],
+            ..Default::default()
+        };
+        let lb = proto::InstanceRef {
+            instance_id: vec![0x12; 16],
+            generation: 1,
+        };
+        let exec = px::ExecutionRef {
+            worker: vec![0x2B; 16],
+            instance_generation: 1,
+            execution_generation: 9,
+        };
+        let t = px::CompleteTarget {
+            upload_id: vec![0x55; 16],
+            generation: vec![0x77; 16],
+            ..Default::default()
+        };
+        let gate = PermitGate {
+            exec: exec.clone(),
+            scope: &scope,
+            commit_id: &COMMIT,
+            issuer: &lb,
+            key: &key,
+        };
+        let permit = |kind: px::permit_target::Kind, signer: &PermitKey| {
+            let mut p = px::FinalValidationPermit {
+                permit_id: vec![0xDD; 16],
+                tenant: scope.tenant.clone(),
+                namespace: scope.namespace.clone(),
+                target: Some(px::PermitTarget { kind: Some(kind) }),
+                exec: Some(exec.clone()),
+                actual_len: 0,
+                digest: Some(px::Digest {
+                    alg: nv_stx_rpc::exec::DIGEST_SHA256,
+                    value: nv_stx_rpc::exec::COMPLETE_PERMIT_SHA256.to_vec(),
+                }),
+                content_md5: nv_stx_rpc::exec::COMPLETE_PERMIT_MD5.to_vec(),
+                checksums: Vec::new(),
+                validated: 0,
+                issuer: Some(lb.clone()),
+                auth: None,
+            };
+            nv_stx_rpc::permit::sign_permit(&mut p, signer).unwrap();
+            p
+        };
+        let complete = |commit: [u8; 16], upload: u8, generation: u8| {
+            px::permit_target::Kind::Complete(px::PermitComplete {
+                commit_id: commit.to_vec(),
+                upload_id: vec![upload; 16],
+                generation: vec![generation; 16],
+            })
+        };
+        let ev = |p: px::FinalValidationPermit| {
+            Some(px::StreamEvent {
+                event: Some(px::stream_event::Event::FinalValidationPermit(p)),
+            })
+        };
+        let run = |lb_events: Vec<Option<px::StreamEvent>>| {
+            let mut io = GateIo {
+                lb: lb_events.into(),
+                sent: Vec::new(),
+            };
+            let got = complete_permit_gate(&gate, &t, &mut io);
+            // storage's Accepted always goes first, naming the execution and the commit and nothing of a body
+            assert_eq!(
+                io.sent,
+                [px::StreamEvent {
+                    event: Some(px::stream_event::Event::Accepted(px::Accepted {
+                        exec: Some(exec.clone()),
+                        commit_id: COMMIT.to_vec(),
+                        ..Default::default()
+                    })),
+                }]
+            );
+            got.map_err(|r| r.status)
+        };
+        // ALLOW
+        assert_eq!(
+            run(vec![ev(permit(complete(COMMIT, 0x55, 0x77), &key))]),
+            Ok(())
+        );
+        // DENY: each refused before W6, with the permit-mismatch or the protocol status
+        let mut body = permit(complete(COMMIT, 0x55, 0x77), &key);
+        body.validated = 1;
+        nv_stx_rpc::permit::sign_permit(&mut body, &key).unwrap();
+        let mut foreign = permit(complete(COMMIT, 0x55, 0x77), &key);
+        foreign.issuer = Some(proto::InstanceRef {
+            instance_id: vec![0x13; 16],
+            generation: 1,
+        });
+        nv_stx_rpc::permit::sign_permit(&mut foreign, &key).unwrap();
+        let put = px::permit_target::Kind::Put(px::PermitPut {
+            commit_id: COMMIT.to_vec(),
+        });
+        let streamend = Some(px::StreamEvent {
+            event: Some(px::stream_event::Event::StreamEnd(px::StreamEnd::default())),
+        });
+        for (why, events) in [
+            (
+                "another upload",
+                vec![ev(permit(complete(COMMIT, 0x56, 0x77), &key))],
+            ),
+            (
+                "another generation",
+                vec![ev(permit(complete(COMMIT, 0x55, 0x78), &key))],
+            ),
+            ("a PUT's permit", vec![ev(permit(put, &key))]),
+            (
+                "another commit",
+                vec![ev(permit(complete([0xC1; 16], 0x55, 0x77), &key))],
+            ),
+            ("a foreign issuer", vec![ev(foreign)]),
+            (
+                "another key",
+                vec![ev(permit(complete(COMMIT, 0x55, 0x77), &other_key))],
+            ),
+            ("a body term", vec![ev(body)]),
+            ("no permit", vec![None]),
+            ("another event first", vec![streamend]),
+        ] {
+            let got = run(events);
+            assert!(got.is_err(), "DENY {why}: refused before W6");
+            assert_ne!(got, Err(RpcStatus::Ok.to_wire()), "{why}");
+        }
+        assert_eq!(run(vec![None]), Err(RpcStatus::Failed.to_wire()));
+        // PRESERVE: the gate is chosen by bit 11 in the Complete's `required`, and only for a Complete
+        let dispatch = |kind: px::target_identity::Kind, bits: &[Feature]| proto::Envelope {
+            required: Some(
+                bits.iter()
+                    .fold(FeatureSet::EMPTY, |s, b| s.with(*b))
+                    .into(),
+            ),
+            body: Some(proto::envelope::Body::Dispatch(px::Dispatch {
+                target: Some(px::TargetIdentity { kind: Some(kind) }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let c = || px::target_identity::Kind::Complete(t.clone());
+        assert!(nv_stx_rpc::exec::complete_gated(&dispatch(
+            c(),
+            &[Feature::CORE_V1, Feature::RECONCILE_FENCE]
+        )));
+        assert!(!nv_stx_rpc::exec::complete_gated(&dispatch(
+            c(),
+            &[Feature::CORE_V1]
+        )));
+        assert!(!nv_stx_rpc::exec::complete_gated(&dispatch(
+            px::target_identity::Kind::Put(px::PutTarget::default()),
+            &[Feature::CORE_V1, Feature::RECONCILE_FENCE]
+        )));
     }
 
     fn cp(n: u32) -> px::CompletedPart {

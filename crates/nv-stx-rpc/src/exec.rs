@@ -2446,6 +2446,105 @@ pub fn validate_permit_part(p: &px::FinalValidationPermit, part: &px::PartTarget
     Ok(())
 }
 
+/// S1.16 (G4 PR-2): a Complete's permit digest, the SHA-256 of no bytes (a Complete carries no body).
+pub const COMPLETE_PERMIT_SHA256: [u8; SHA256_LEN] = [
+    0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9, 0x24,
+    0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55,
+];
+/// S1.16 (G4 PR-2): a Complete's permit `content_md5`, the MD5 of no bytes.
+pub const COMPLETE_PERMIT_MD5: [u8; 16] = [
+    0xd4, 0x1d, 0x8c, 0xd9, 0x8f, 0x00, 0xb2, 0x04, 0xe9, 0x80, 0x09, 0x98, 0xec, 0xf8, 0x42, 0x7e,
+];
+
+/// S1.16 (G4 PR-2): whether `e` is a Complete `Dispatch` gated by a permit: one that requires bit 11
+/// `reconcile.fence`, which the lb sets on every Complete of a session that negotiated it (validate_envelope held
+/// `required` to the negotiated set). Storage then answers one `Accepted{exec, commit_id}` and runs W6 only after a
+/// [`validate_permit_complete`] permit; without bit 11 the Complete stays unary.
+pub fn complete_gated(e: &proto::Envelope) -> bool {
+    matches!(&e.body, Some(proto::envelope::Body::Dispatch(d))
+        if matches!(d.target.as_ref().and_then(|t| t.kind.as_ref()),
+            Some(px::target_identity::Kind::Complete(_))))
+        && e.required
+            .is_some_and(|r| FeatureSet::from(r).contains(Feature::RECONCILE_FENCE))
+}
+
+/// S1.16 (G4 PR-2): the one `Accepted` of a gated Complete: its `ExecutionRef` and storage's CommitId, and nothing of
+/// a body (no grants, head, payload token, inline flag or early windows).
+///
+/// # Errors
+/// The first field outside that shape.
+pub fn validate_complete_accepted(a: &px::Accepted) -> Result<()> {
+    validate_exec_ref(need(&a.exec, "exec")?, "exec")?;
+    id(&a.commit_id, "commit_id")?;
+    if !a.windows.is_empty() {
+        return Err(ExecError::Unexpected { field: "windows" });
+    }
+    if a.head.is_some() {
+        return Err(ExecError::Unexpected { field: "head" });
+    }
+    if a.payload_bind.is_some() {
+        return Err(ExecError::Unexpected {
+            field: "payload_bind",
+        });
+    }
+    if a.served_inline {
+        return Err(ExecError::Unexpected {
+            field: "served_inline",
+        });
+    }
+    if a.first_granted_seq != 0 {
+        return Err(ExecError::Unexpected {
+            field: "first_granted_seq",
+        });
+    }
+    Ok(())
+}
+
+/// S1.16 (G4 PR-2): the permit names exactly this worker's Complete (SEAM-08 INV-RPC-06: upload, generation and
+/// commit) and carries the body-less terms ([`COMPLETE_PERMIT_SHA256`], [`COMPLETE_PERMIT_MD5`], `validated` 0, no
+/// checksums). The worker calls it after [`validate_permit`] (which bound the commit, exec, `actual_len` 0 and the
+/// SHA-256 algorithm) and before W6; a Put or Part permit never stands for a Complete.
+///
+/// # Errors
+/// [`ExecError::PermitBinding`] naming the first field that differs.
+pub fn validate_permit_complete(
+    p: &px::FinalValidationPermit,
+    complete: &px::CompleteTarget,
+) -> Result<()> {
+    let Some(px::permit_target::Kind::Complete(t)) =
+        p.target.as_ref().and_then(|t| t.kind.as_ref())
+    else {
+        return Err(ExecError::PermitBinding { field: "target" });
+    };
+    if t.upload_id != complete.upload_id {
+        return Err(ExecError::PermitBinding { field: "upload_id" });
+    }
+    if t.generation != complete.generation {
+        return Err(ExecError::PermitBinding {
+            field: "generation",
+        });
+    }
+    if p.actual_len != 0 {
+        return Err(ExecError::PermitBinding {
+            field: "actual_len",
+        });
+    }
+    if p.digest.as_ref().is_none_or(|d| {
+        d.alg != DIGEST_SHA256 || d.value.as_slice() != COMPLETE_PERMIT_SHA256.as_slice()
+    }) {
+        return Err(ExecError::PermitBinding { field: "digest" });
+    }
+    if p.content_md5.as_slice() != COMPLETE_PERMIT_MD5.as_slice() {
+        return Err(ExecError::PermitBinding {
+            field: "content_md5",
+        });
+    }
+    if p.validated != 0 || !p.checksums.is_empty() {
+        return Err(ExecError::PermitBinding { field: "validated" });
+    }
+    Ok(())
+}
+
 /// Checks a `FinalValidationPermit`'s structure and its binding to the stream (§3.14), everything but `auth`.
 ///
 /// This is not the SEAM-09 §3.10 match: the worker still compares `actual_len` and `digest` with its own stream
@@ -2475,6 +2574,15 @@ pub fn validate_permit_binding(
             }
             id(&t.upload_id, "target.upload_id")?;
             part_number(t.part_number, "target.part_number")?;
+            id(&t.generation, "target.generation")?;
+        }
+        // S1.16 (G4 PR-2): a bit-11 Complete's commit binds here; its upload and generation bind to the worker's own
+        // CompleteTarget in validate_permit_complete, before W6
+        Some(px::permit_target::Kind::Complete(t)) => {
+            if id(&t.commit_id, "target.commit_id")?.as_slice() != cx.commit_id {
+                return Err(ExecError::PermitBinding { field: "commit_id" });
+            }
+            id(&t.upload_id, "target.upload_id")?;
             id(&t.generation, "target.generation")?;
         }
         None => return Err(ExecError::UnknownVariant { field: "target" }),
@@ -2641,7 +2749,15 @@ pub fn validate_completed(c: &px::Completed, kind: TargetKind, commit_id: &[u8])
             }
         }
         // the assembled object's publication: its generation, storage's own commit (no Accepted), the multipart ETag
-        (Some(px::outcome::Kind::Committed(o)), TargetKind::Complete) => validate_committed(o)?,
+        // S1.16 (G4 PR-2): a gated Complete's (`commit_id` from its Accepted, non-empty) names that commit
+        (Some(px::outcome::Kind::Committed(o)), TargetKind::Complete) => {
+            validate_committed(o)?;
+            if !commit_id.is_empty() && o.commit_id.as_slice() != commit_id {
+                return Err(ExecError::Inconsistent {
+                    rule: "Completed.commit_id == Accepted.commit_id",
+                });
+            }
+        }
         (Some(px::outcome::Kind::Meta(m)), TargetKind::Upload) => {
             id(&m.upload_id, "upload_id")?;
         }
