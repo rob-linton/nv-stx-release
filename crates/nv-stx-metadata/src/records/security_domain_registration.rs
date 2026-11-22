@@ -170,16 +170,17 @@ impl SecurityDomainRegistration {
         .map_err(|_| bad("registered_by is not a PrincipalId"))
     }
 
-    /// Whether `other` registers the same thing: fields 1-5 equal (security domain, suite, key authority and KMS
-    /// member). Who registered, when, and the revision are not compared: an idempotent retry differs in them only.
+    /// Whether `other` registers the same thing: the same security domain and the same suite (code and version), and
+    /// nothing else. The key authority, the KMS member, who registered, when, and the revision are not compared: the
+    /// deciding member moves on a KMS leader change, so a legitimate retry differs in them.
     #[must_use]
     pub fn same_registration(&self, other: &Self) -> bool {
+        // (nv-stx3's SEAM-17 ruling Q5 (b), 22 November 2026) IDENTICAL is the security domain and the suite only; the
+        // kms_member_id and key authority are not compared (b2-1 review M1: a retry after a leader change is idempotent)
         // (nv-stx's SEAM-03 condition 2) registered_at_ms is informational: never compared
         self.security_domain_id == other.security_domain_id
             && self.suite_code == other.suite_code
             && self.suite_version == other.suite_version
-            && self.key_authority == other.key_authority
-            && self.kms_member_id == other.kms_member_id
     }
 }
 

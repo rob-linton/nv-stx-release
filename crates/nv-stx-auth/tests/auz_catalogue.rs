@@ -91,8 +91,8 @@ fn the_builtin_roles_equal_the_json_and_key_admin_holds_only_the_route() {
     let key_admin = catalogue::builtin_role(&RoleId::from_bytes(ROLE_NAMESPACE_KEY_ADMIN).unwrap())
         .expect("namespace.key-admin");
     assert_eq!(key_admin.name, "namespace.key-admin");
-    // the security-profile route, (S4.14) the namespace key list and item, rotation and revocation and (S4.3 slices
-    // (a)+(b)) the key-rewrap step, nothing else
+    // the security-profile route, (S4.14) the namespace key list and item, rotation and revocation, (S4.10)
+    // security-domain registration and (S4.3 slices (a)+(b)) the key-rewrap step, nothing else
     assert_eq!(
         key_admin.actions,
         &[
@@ -101,6 +101,7 @@ fn the_builtin_roles_equal_the_json_and_key_admin_holds_only_the_route() {
             "mgmt:namespaces.keys.get",
             "mgmt:namespaces.keys.rotate",
             "mgmt:namespaces.keys.revoke",
+            "mgmt:namespaces.keys.security_domains.register",
             "mgmt:namespaces.keys.rewrap"
         ]
     );
@@ -274,8 +275,9 @@ fn the_keys_get_row_is_held_by_key_admin_only() {
     assert_eq!(json_holders, ["namespace.key-admin"]);
 }
 
-/// (S4.14) key rotation and revocation: each row in both files, namespace scope, assurance 1, no reason; held by
-/// `namespace.key-admin` alone (ALLOW), never by `namespace.admin` or any system role (DENY, INV-AUZ-47).
+/// (S4.14) key rotation and revocation, (S4.10) security-domain registration: each row in both files, namespace scope,
+/// assurance 1, no reason; held by `namespace.key-admin` alone (ALLOW), never by `namespace.admin` or any system role
+/// (DENY, INV-AUZ-47).
 #[test]
 fn the_keys_rotate_and_revoke_rows_are_held_by_key_admin_only() {
     let actions = load("actions.v1.json");
@@ -288,6 +290,10 @@ fn the_keys_rotate_and_revoke_rows_are_held_by_key_admin_only() {
         (
             "mgmt:namespaces.keys.revoke",
             catalogue::ACTION_NAMESPACE_KEYS_REVOKE,
+        ),
+        (
+            "mgmt:namespaces.keys.security_domains.register",
+            catalogue::ACTION_NAMESPACE_KEYS_SECURITY_DOMAINS_REGISTER,
         ),
     ] {
         let row = actions["actions"]
