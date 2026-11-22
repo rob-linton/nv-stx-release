@@ -261,12 +261,14 @@ fn s219_plan4_parse_refuses_bad_forms() {
         &["photos", "--file", "l.json"],
         "--if-match is required",
     );
-    for s in ["enabled", "ENABLED", "Disabled", ""] {
-        deny(
-            &["versioning", "put"],
-            &["photos", "--status", s],
-            "--status must be",
-        );
+    // S2.19 slice 1c: an empty value is refused by the table lexer, as a missing one
+    for (s, why) in [
+        ("enabled", "--status must be"),
+        ("ENABLED", "--status must be"),
+        ("Disabled", "--status must be"),
+        ("", "--status needs a value"),
+    ] {
+        deny(&["versioning", "put"], &["photos", "--status", s], why);
     }
     deny(
         &["object-lock", "put"],
@@ -274,10 +276,16 @@ fn s219_plan4_parse_refuses_bad_forms() {
         "--mode must be",
     );
     for d in ["0", "36501", "030", "-1", "1.5", ""] {
+        // S2.19 slice 1c: an empty value is refused by the table lexer, as a missing one
+        let why = if d.is_empty() {
+            "--days needs a value"
+        } else {
+            "--days must be"
+        };
         deny(
             &["object-lock", "put"],
             &["photos", "--mode", "GOVERNANCE", "--days", d],
-            "--days must be",
+            why,
         );
     }
     for y in ["0", "101", "01"] {
@@ -308,10 +316,16 @@ fn s219_plan4_parse_refuses_bad_forms() {
         );
     }
     for g in ["01", "-1", "x", "\"lim-1\"", "18446744073709551616", ""] {
+        // S2.19 slice 1c: an empty value is refused by the table lexer, as a missing one
+        let why = if g.is_empty() {
+            "--if-match needs a value"
+        } else {
+            "--if-match must be"
+        };
         deny(
             &["limits", "put"],
             &["photos", "--file", "l.json", "--if-match", g],
-            "--if-match must be",
+            why,
         );
     }
     // option ownership: each verb takes only its own options
