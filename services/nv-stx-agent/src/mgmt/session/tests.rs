@@ -1200,6 +1200,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         // S4.18 T5-2: an import's admission (CP-005)
         "POST /v1/namespaces/{namespace_id}/imports",
         "POST /v1/namespaces/{namespace_id}/jobs",
+        // S4.10b2-1b: the key-domain registration (ProductAdmin with the KMS hop, keys_dispatch)
+        "POST /v1/namespaces/{namespace_id}/keys/security-domains",
         "POST /v1/namespaces/{namespace_id}/keys/{key_id}/revoke",
         "POST /v1/namespaces/{namespace_id}/keys/{key_id}/rewrap",
         "POST /v1/namespaces/{namespace_id}/keys/{key_id}/rotate",

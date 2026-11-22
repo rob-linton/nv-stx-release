@@ -196,6 +196,20 @@ impl From<PutRefused> for PutFailure {
     }
 }
 
+/// A silent `ERR_INTERNAL` of the PUT path (an event or metering ID not minted, a bench publish not served), named by
+/// its raise site (s629rf3 attempt 3: 3-server PUTs refused at Publish with a plain ERR_INTERNAL and no cause logged).
+/// Source location only, never a key, bucket or request byte (SEAM-18 INV-TEL-10).
+#[track_caller]
+fn raised_internal() -> NvStxError {
+    let at = core::panic::Location::caller();
+    tracing::warn!(
+        at.file = at.file(),
+        at.line = at.line(),
+        "exec put: an internal refusal raised"
+    );
+    NvStxError::builder(err::ERR_INTERNAL).build()
+}
+
 fn failure(status: RpcStatus, code: ErrorCode) -> PutFailure {
     PutFailure {
         status,
@@ -301,7 +315,7 @@ impl<Md: MetadataAuthority> MdPublisher<'_, Md> {
         let req = match minted {
             Some(id) => {
                 let Some(id) = id else {
-                    return Err(NvStxError::builder(err::ERR_INTERNAL).build());
+                    return Err(raised_internal());
                 };
                 with_event = PublishRequest {
                     committed_event_id: Some(id),
@@ -317,7 +331,7 @@ impl<Md: MetadataAuthority> MdPublisher<'_, Md> {
         let req = match self.6 {
             Metering::Enabled => {
                 let id = ids::mint::<Storage, OutboxEventKind>(&mut OsEntropy::new())
-                    .map_err(|_| NvStxError::builder(err::ERR_INTERNAL).build())?;
+                    .map_err(|_| raised_internal())?;
                 metered = PublishRequest {
                     metering_event_id: Some(id),
                     ..req.clone()
@@ -400,7 +414,7 @@ impl<Md: MetadataAuthority> MdPublisher<'_, Md> {
         use publication::GroupOutcome;
         let disabled =
             || GroupOutcome::Failed(NvStxError::builder(err::ERR_FEATURE_DISABLED).build());
-        let internal = || GroupOutcome::Failed(NvStxError::builder(err::ERR_INTERNAL).build());
+        let internal = || GroupOutcome::Failed(raised_internal());
         let Some(first) = reqs.first() else {
             return internal();
         };
@@ -614,7 +628,7 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
         let req = match minted {
             Some(id) => {
                 let Some(id) = id else {
-                    return Err(NvStxError::builder(err::ERR_INTERNAL).build());
+                    return Err(raised_internal());
                 };
                 with_event = multipart::OrderedComplete {
                     committed_event_id: Some(id),
@@ -1646,7 +1660,7 @@ where
                     let rt = a.rt;
                     let published =
                         super::serve::serving(io, move || unsent.publish_inline(publisher, rt))
-                            .unwrap_or_else(|| Err(NvStxError::builder(err::ERR_INTERNAL).build()));
+                            .unwrap_or_else(|| Err(raised_internal()));
                     if let Err(e) = published {
                         // review MED-2: the carrier is durable, so the next start's replay may publish it
                         let e = unknown_after_flush(e, put.commit_id());
@@ -1671,9 +1685,7 @@ where
                         let rt = a.rt;
                         let published =
                             super::serve::serving(io, move || unsent.publish_inline(publisher, rt))
-                                .unwrap_or_else(|| {
-                                    Err(NvStxError::builder(err::ERR_INTERNAL).build())
-                                });
+                                .unwrap_or_else(|| Err(raised_internal()));
                         // published before the answer: a two-sync answer, which needs no lease
                         if published.is_ok() {
                             return BenchStep::Done(Ok(*c));
@@ -1705,7 +1717,7 @@ where
                     let rt = a.rt;
                     let published =
                         super::serve::serving(io, move || unsent.publish_inline(publisher, rt))
-                            .unwrap_or_else(|| Err(NvStxError::builder(err::ERR_INTERNAL).build()));
+                            .unwrap_or_else(|| Err(raised_internal()));
                     if let Err(e) = published {
                         // E3b-3 (false-safe after durability, as MED-2; nv-stx5 10 Nov): the carrier is durable, so the
                         // next start's replay may publish it, mark or no mark: the answer is always outcome-unknown

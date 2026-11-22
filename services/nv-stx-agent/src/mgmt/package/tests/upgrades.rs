@@ -1791,3 +1791,144 @@ fn a_session_whose_core_facts_did_not_change_stays_open() {
     );
     assert_eq!(format!("{close:?}"), "Ended");
 }
+
+/// `dev-only-production.nvx`: the fixture publisher's signed core with `development_only = true` (its expect file,
+/// `tools/fixture-ref/nvx.py`: production `DEP_DEV_ONLY_ARTIFACT` at step 14, development `ok`).
+#[cfg(feature = "bed-probe-root")]
+const DEV_ONLY_DIGEST: &str =
+    "sha256:5fd9cd637fa1d8794d2bf90d585d5f9365d745f52f825fd6c62a775d2addcb0a";
+
+/// A claim host over a development-capable test card under `d` (its mode from the card's journal, as the agent
+/// reads it) whose packages store trusts `policy-fixture.json`, verifies with the card facts, takes the all-pass
+/// upgrade facts and queues into `d/queue`.
+#[cfg(feature = "bed-probe-root")]
+fn dev_upgrade_host(d: &Path) -> (Arc<ClaimHost>, crate::devmode::tests::DevCard) {
+    let c = crate::devmode::tests::dev_card(&d.join("card"), true);
+    let trust = d.join("trust");
+    fs::create_dir_all(&trust).unwrap();
+    fs::write(trust.join("policy.json"), fixture("policy-fixture.json")).unwrap();
+    let packages = d.join("packages");
+    fs::create_dir_all(&packages).unwrap();
+    fs::create_dir_all(d.join("queue")).unwrap();
+    let p = PackageHost::open(
+        &packages,
+        trust.join("policy.json"),
+        card_facts(),
+        NOW_MS,
+        c.dyn_journal(),
+    )
+    .unwrap()
+    .with_devmode(Some(Arc::clone(&c.dev)))
+    .with_upgrade_sources(Arc::new(at(0, 0)), d.join("queue"));
+    let node = NodeId::from_bytes(crate::devmode::tests::NODE).unwrap();
+    let h = ClaimHost::open(c.dyn_journal(), node, 1_762_400_000_000)
+        .unwrap()
+        .0;
+    (Arc::new(h.with_packages(Some(Arc::new(p)))), c)
+}
+
+/// SEAM-19 INV-DEP-11, INV-DEP-14 through the agent's own core path (the upload a `core update` delivers, then the
+/// start that queues the root updater's request): a `development_only` core (what `cargo xtask package-core
+/// --development-only` builds) installs only on a node in development mode, which the agent reads from its own
+/// journal. DENY: in `Production` its upload is refused `DEP_DEV_ONLY_ARTIFACT` at step 14 and nothing is staged, so
+/// no upgrade starts: no `0x8041` record and no request for the updater. ALLOW: after a local enable the same bytes are
+/// verified and staged at the new epoch, and the upgrade starts and queues one request at that epoch.
+#[cfg(feature = "bed-probe-root")]
+#[test]
+fn a_development_only_core_installs_only_in_development_mode() {
+    let artifact = fixture("dev-only-production.nvx");
+    let digest = ArtifactDigest::from_str(DEV_ONLY_DIGEST).unwrap();
+    let body = reservation("core", "0.3.0", DEV_ONLY_DIGEST, artifact.len());
+    let d = tmp("upgrade-dev-only");
+    let (h, c) = dev_upgrade_host(&d.0);
+    let (_, admin) = tokens(&h);
+    let p = Arc::clone(h.packages.as_ref().unwrap());
+    let queue = d.0.join("queue");
+    // DENY: the node is in Production
+    assert_eq!(c.dev.state().mode, NodeMode::Production);
+    let v = upload(&h, &admin, "ik_devonly_prod_012345", &body, &artifact);
+    assert_eq!(
+        (
+            v["state"].as_str(),
+            v["failure"]["code"].as_str(),
+            v["failure"]["step"].as_u64()
+        ),
+        (Some("failed"), Some("DEP_DEV_ONLY_ARTIFACT"), Some(14)),
+        "{v}"
+    );
+    assert!(staged(&d.0).is_empty());
+    assert!(staged_records(&c).is_empty());
+    assert_eq!(
+        p.start_core_update(&digest, &queue, (1, 1), p.upgrade_sources())
+            .unwrap_err(),
+        CoreUpdateRefusal::Code(err::ERR_CONCEALED_NOT_FOUND)
+    );
+    let (_, _, b) = post(
+        &h,
+        &admin,
+        UPGRADES_PATH,
+        KEY,
+        &plan_body(&digest, "0", Some("0")),
+    );
+    assert_eq!(field(&b), "staged_artifact_digest", "{b}");
+    assert!(upgrade_records(&h).is_empty());
+    assert_eq!(queued(&d.0), 0);
+    // ALLOW: in Development, at the enable's epoch
+    let mode = dev_enable(&c);
+    assert_eq!(mode.mode, NodeMode::Development);
+    let v = upload(&h, &admin, "ik_devonly_dev_0123456", &body, &artifact);
+    assert_eq!(v["state"], "verified", "{v}");
+    assert_eq!(staged(&d.0), vec![DEV_ONLY_DIGEST.to_owned()]);
+    assert_eq!(
+        p.staged_record(&digest)
+            .map(|r| (r.mode, r.development_epoch)),
+        Ok((Mode::Development, Some(mode.epoch.get())))
+    );
+    p.start_core_update(&digest, &queue, (1, 1), p.upgrade_sources())
+        .unwrap();
+    let r = upgrade_records(&h).pop().unwrap();
+    assert_eq!(
+        (r.state, r.to_digest, r.expected_development_epoch.get()),
+        (urec::StateCode::Started, digest.0, mode.epoch.get())
+    );
+    assert_eq!(queued(&d.0), 1);
+}
+
+/// PRESERVE for the test above: the same publisher's signed release core (`valid-signed-fixture.nvx`,
+/// `development_only = false`) is verified, staged and started in both modes, so the development-only refusal does
+/// not touch a release core.
+#[cfg(feature = "bed-probe-root")]
+#[test]
+fn a_release_core_installs_in_both_modes() {
+    let artifact = fixture("valid-signed-fixture.nvx");
+    let digest = ArtifactDigest::from_str(SIGNED_DIGEST).unwrap();
+    let body = reservation("core", "0.3.0", SIGNED_DIGEST, artifact.len());
+    for development in [false, true] {
+        let d = tmp(if development {
+            "upgrade-release-dev"
+        } else {
+            "upgrade-release-prod"
+        });
+        let (h, c) = dev_upgrade_host(&d.0);
+        let (_, admin) = tokens(&h);
+        if development {
+            dev_enable(&c);
+        }
+        assert_eq!(
+            c.dev.state().mode == NodeMode::Development,
+            development,
+            "the node's mode"
+        );
+        let v = upload(&h, &admin, "ik_release_core_012345", &body, &artifact);
+        assert_eq!(v["state"], "verified", "development {development}: {v}");
+        let p = Arc::clone(h.packages.as_ref().unwrap());
+        p.start_core_update(&digest, &d.0.join("queue"), (1, 1), p.upgrade_sources())
+            .unwrap();
+        assert_eq!(
+            upgrade_records(&h).pop().map(|r| r.state),
+            Some(urec::StateCode::Started),
+            "development {development}"
+        );
+        assert_eq!(queued(&d.0), 1, "development {development}");
+    }
+}

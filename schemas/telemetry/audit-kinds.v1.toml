@@ -1056,7 +1056,8 @@ arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP
 # (S4.3, below); 0x0007001F-22 are taken or reserved (SEAM-18 ledger, nv-stx3, 20 November 2026), among them
 # 0x0007001F = `mgt.devmode.test_clock_frontier_discarded` (test-clock slice (a), below; nv-stx3, 19 November 2026);
 # 0x00070023 = `mgt.frontend_config.internal_read` (S5.8 slice 9, below); 0x00070024 =
-# `mgt.namespace.security_domain_registered` (S4.10b2-1, below); 0x00070025 is the next free code.
+# `mgt.namespace.security_domain_registered` (S4.10b2-1, below); 0x00070025 = `mgt.recovery.reconciled` (S2.12 N1,
+# below); 0x00070026 is the next free code.
 [[kind]]
 code           = 0x00070016
 name           = "mgt.dev.fault"
@@ -1278,6 +1279,23 @@ requirement    = "A1"
 details_schema = "audit-event.v1.proto#MgtNamespaceSecurityDomainRegistered"
 owner_seam     = "SEAM-17"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1091 (namespace security changes audited per namespace); SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit); SEAM-18 §3.6 (allocation by nv-stx3, 22 November 2026, code first under pilot)"
+
+# S2.12 N1 (WP-D1-12; SEAM-19 §3.22): after an SSH/OS recovery the restarted agent records one event, before READY,
+# naming the previous run from its run marker (`<agent state dir>/run-marker.json`): the same kernel boot (any exit), or
+# another boot after a run that never stopped cleanly. A first start, an orderly reboot (another boot after a clean
+# stop) and an unreadable marker record none. One event per recovered run: a start that crashes after the append and
+# before READY does not record it again. J1, the audit-only one-frame event; actor the system `agent`, target the
+# node, `action` 1 (unrouted). Details: the previous exit (clean or unclean), whether it was the same boot, the previous
+# run's boot ID, same-boot start count and READY/stop times, and the operator's session context (empty when the tool
+# supplies none). Never key bytes, a token or a path. Code 0x00070025, the ledger's next free code (above).
+[[kind]]
+code           = 0x00070025
+name           = "mgt.recovery.reconciled"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtRecoveryReconciled"
+owner_seam     = "SEAM-19"
+arch_source    = "SEAM-19 §3.22"
 
 # `ineligible` (S1.8 task 7, ruling R6): the disable sequence ended, a persisted transition to production_ineligible at
 # the disabling record's epoch, in the batch of its 0x8050 record and 0x8013 floor advance; `action` 6 (it completes

@@ -85,13 +85,14 @@ fn dist(root: &Path) -> PathBuf {
     d
 }
 
-fn pack_args<'a>(dist: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
+/// The pack command line for `dist` as kind `kind`.
+fn pack_kind<'a>(dist: &'a str, kind: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
     let mut a = vec![
         "pack",
         "--dist",
         dist,
         "--kind",
-        "core",
+        kind,
         "--class",
         "core",
         "--kernel-min",
@@ -103,6 +104,12 @@ fn pack_args<'a>(dist: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
     ];
     a.extend_from_slice(extra);
     a
+}
+
+/// A dist output packs as a management-service artifact (nv-stxctl's own kind); `--kind core` from a dist is refused
+/// (a core needs the payload .deb that only `cargo xtask package-core --nvx` builds).
+fn pack_args<'a>(dist: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
+    pack_kind(dist, "management-service", extra)
 }
 
 #[test]
@@ -203,5 +210,30 @@ fn pack_refusals_exit_with_their_kind() {
     std::fs::write(&rec, good).unwrap();
     let (code, err) = run(&pack_args(&ds, &[]));
     assert_eq!(code, 0, "{err}");
+    std::fs::remove_dir_all(&t).unwrap();
+}
+
+/// SEAM-19 INV-DEP-51: `pack --dist ... --kind core` assembles a core with no payload/*.deb, which the root updater
+/// refuses on the card (core_update.rs, core_deb.rs); pack refuses it first and names `cargo xtask package-core --nvx`.
+#[test]
+fn pack_kind_core_from_a_dist_is_refused_and_names_package_core() {
+    let t = scratch("pack-core-no-deb");
+    let d = dist(&t);
+    let ds = s(&d).to_owned();
+    // DENY: a deb-less core is refused as invalid input, and nothing is written
+    let (code, err) = run(&pack_kind(&ds, "core", &[]));
+    assert_eq!(code, 2, "{err}");
+    assert!(
+        err.contains("(validation_failed)")
+            && err.contains("payload/*.deb")
+            && err.contains("cargo xtask package-core --nvx")
+            && err.contains("--development-only"),
+        "{err}"
+    );
+    assert!(!t.join("nv-stxctl.nvx").exists() && !t.join("nv-stxctl.nvx.json").exists());
+    // ALLOW: the same dist output as a non-core kind packs and self-verifies
+    let (code, err) = run(&pack_args(&ds, &[]));
+    assert_eq!(code, 0, "{err}");
+    assert!(t.join("nv-stxctl.nvx").is_file());
     std::fs::remove_dir_all(&t).unwrap();
 }

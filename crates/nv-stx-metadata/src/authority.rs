@@ -2063,6 +2063,14 @@ impl MetadataScope {
     /// The scope both namespace-admin purposes start from: the grant's tenant, namespace, epoch and deadline,
     /// self-marked with `commit`, acting as `actor`, purpose `NamespaceProfileAdmin`.
     fn namespace_admin(grant: NamespaceProfileGrant, commit: CommitId, actor: PrincipalId) -> Self {
+        let mut scope = Self::namespace_admin_reads(grant, actor);
+        scope.self_marked = Some(commit);
+        scope
+    }
+
+    /// [`MetadataScope::namespace_admin`] with no `CommitId` (not self-marked): (S4.10b2-1b) the base of the read-only
+    /// purpose-59 check scope.
+    fn namespace_admin_reads(grant: NamespaceProfileGrant, actor: PrincipalId) -> Self {
         let s = grant.scope();
         let mut scope = Self::build(
             ScopeParts {
@@ -2076,7 +2084,6 @@ impl MetadataScope {
             ScopePurpose::NamespaceProfileAdmin,
             None,
         );
-        scope.self_marked = Some(commit);
         scope.profile_actor = Some(actor);
         scope
     }
@@ -2556,6 +2563,28 @@ impl MetadataScope {
         Ok(scope)
     }
 
+    /// (S4.10b2-1b; nv-stx's SEAM-03 ruling of 22 November 2026 (b)) The READ-ONLY purpose-59 scope of the route's
+    /// pre-KMS check (`metadata.security_domain_registration.check`), built from the same kernel-minted grant as
+    /// [`MetadataScope::for_security_domain_registration`] but with no `CommitId`: it is not self-marked, so
+    /// [`crate::scope_gate`] refuses every write under it (point gets of `0xC3` and of the actor's own `0x0B` only).
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a grant minted for any other operation.
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_security_domain_registration_check(
+        grant: NamespaceProfileGrant,
+        actor: PrincipalId,
+    ) -> Result<Self, MdError> {
+        // SEAM-03 INV-MD-02: (S4.10b2-1b) the check and the record share the one grant operation; only the record's
+        // scope carries the CommitId that lets the gate admit a write
+        if grant.op() != NamespaceAdminOp::SecurityDomainRegister {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        let mut scope = Self::namespace_admin_reads(grant, actor);
+        scope.purpose = ScopePurpose::SecurityDomainRegistrationAdmin;
+        Ok(scope)
+    }
+
     /// (S4.10b2-1) A test `SecurityDomainRegistrationAdmin` scope that no kernel minted, as
     /// [`MetadataScope::for_security_domain_registration`] builds one. `test-doubles` only.
     // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
@@ -2569,6 +2598,24 @@ impl MetadataScope {
     ) -> Self {
         let mut s = Self::for_test_namespace_profile_as(tenant, namespace, commit, deadline, actor);
         s.purpose = ScopePurpose::SecurityDomainRegistrationAdmin;
+        s
+    }
+
+    /// (S4.10b2-1b) A test READ-ONLY purpose-59 scope that no kernel minted, as
+    /// [`MetadataScope::for_security_domain_registration_check`] builds one: `commit` is dropped, so the scope is not
+    /// self-marked. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_security_domain_registration_check(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        commit: CommitId,
+        deadline: Deadline,
+        actor: PrincipalId,
+    ) -> Self {
+        let mut s =
+            Self::for_test_security_domain_registration(tenant, namespace, commit, deadline, actor);
+        s.self_marked = None;
         s
     }
 

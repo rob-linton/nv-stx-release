@@ -130,7 +130,8 @@ impl Publisher {
 }
 
 /// Writes `bytes` to `dir/name` through a temporary file in `dir` (0600), `fsync`, rename and a directory `fsync`.
-fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+/// The run marker (`recovery::reconciled`) is written the same way.
+pub(crate) fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
     let written = (|| {
         let mut f = OpenOptions::new()

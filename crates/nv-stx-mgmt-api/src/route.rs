@@ -743,6 +743,46 @@ mod tests {
         ));
     }
 
+    /// S4.10b2-1b: the key-domain registration row is CP-023's (`ProductAdmin`), cluster authority, its body a JSON of
+    /// at most 256 bytes, an `Idempotency-Key` required, audit code 157 (nv-stx3's SEAM-18 allocation). DENY: its two
+    /// inner operations are relayed inside no dispatch by the general relay ([`crate::dispatch::inner_operation_allowed`]),
+    /// its own included (the key route relays them itself, check then record).
+    #[test]
+    fn s410b2_1b_the_registration_row_and_its_inner_operations() {
+        let ns = "ns_01h00000000000000000000035";
+        let path = format!("/v1/namespaces/{ns}/keys/security-domains");
+        let (r, params) = resolve("POST", &path).unwrap();
+        assert_eq!(r.operation.0, "namespaces.keys.security_domains.register");
+        assert!(matches!(params.as_slice(), [("namespace_id", p)] if *p == ns));
+        assert_eq!(
+            r.class,
+            RouteClass::ProductDispatch {
+                role: crate::discovery::ProviderRole::ProductAdmin
+            }
+        );
+        assert_eq!(r.body, BodyKind::Json { max_bytes: 256 });
+        assert_eq!(r.idempotency, IdempotencyRule::Required);
+        assert_eq!(r.audit_code, Some(157));
+        use crate::dispatch::{
+            OPERATION_BACKUP_POLICY_GET, OPERATION_BACKUP_POLICY_VERIFY, OPERATION_SDR_CHECK,
+            OPERATION_SDR_RECORD, inner_operation_allowed as ok,
+        };
+        for inner in [OPERATION_SDR_CHECK, OPERATION_SDR_RECORD] {
+            for outer in [
+                "namespaces.keys.security_domains.register",
+                "namespaces.security_profile.update",
+                OPERATION_BACKUP_POLICY_VERIFY,
+            ] {
+                assert!(!ok(outer, inner), "{outer} {inner}");
+            }
+        }
+        // PRESERVE: a bound pair is unchanged
+        assert!(ok(
+            OPERATION_BACKUP_POLICY_VERIFY,
+            OPERATION_BACKUP_POLICY_GET
+        ));
+    }
+
     /// S4.18 B3a (the verify route ruled 15 November 2026, conditions 1 and 2): the interim verify row is appended,
     /// CP-005's (`backup`), cluster authority only, non-mutating (no Idempotency-Key, no If-Match, synchronous), with
     /// audit code 99 (95-98 are taken or reserved on main and in #2458), and its operation is the one the agent lists `repository.get` under.

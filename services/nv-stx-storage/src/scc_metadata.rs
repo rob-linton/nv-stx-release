@@ -175,6 +175,12 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             security_domain_registration::OP_SDR_RECORD,
         ),
+        // (S4.10b2-1b) its pre-KMS check, reads only; storage verifies the relayed assertion first
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            security_domain_registration::OP_SDR_CHECK,
+        ),
         // (S4.18 B4) the backup-policy create, relayed by CP-005 only
         (
             HOST_METHOD_METADATA_DISPATCH,
@@ -2239,7 +2245,11 @@ impl MetadataHandler for ProductHandler {
             key_rewrap::OP_KEY_REWRAP => self.key_rewrap(&id, request),
             // (S4.10b2-1) admitted for CP-023 only (`allowed`); storage checks the relayed evidence before any write
             security_domain_registration::OP_SDR_RECORD => {
-                self.record_security_domain(&id, request)
+                self.security_domain(&id, request, security_domain_registration::Mode::Record)
+            }
+            // (S4.10b2-1b) admitted for CP-023 only (`allowed`); the same evidence checks, then reads only
+            security_domain_registration::OP_SDR_CHECK => {
+                self.security_domain(&id, request, security_domain_registration::Mode::Check)
             }
             backup_policy::OP_BACKUP_POLICY_CREATE => self.create_backup_policy(&id, request),
             dispatch::OPERATION_BACKUP_POLICY_GET => self.backup_policy_get(&id, request),
