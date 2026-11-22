@@ -406,6 +406,9 @@ pub const TEL_CAPTURE_CREATED: u32 = 0x000C_0004;
 /// `tel.profile.created` (owner SEAM-18).
 pub const TEL_PROFILE_CREATED: u32 = 0x000C_0005;
 
+/// `top.protection.rows_lost` (owner SEAM-11).
+pub const TOP_PROTECTION_ROWS_LOST: u32 = 0x000D_0001;
+
 /// `rpc.request.rejected` (owner SEAM-08).
 pub const RPC_REQUEST_REJECTED: u32 = 0x000F_0001;
 
@@ -1635,6 +1638,15 @@ pub const KINDS: &[KindRow] = &[
         details_schema: "audit-event.v1.proto#TelProfileCreated",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-18",
+    },
+    KindRow {
+        code: TOP_PROTECTION_ROWS_LOST,
+        name: "top.protection.rows_lost",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A2,
+        details_schema: "none",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-11",
     },
     KindRow {
         code: RPC_REQUEST_REJECTED,
