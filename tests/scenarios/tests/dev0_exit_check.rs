@@ -364,9 +364,15 @@ fn the_committed_ex_d0_01_card_half_names_its_owed_clauses() {
         .iter()
         .filter(|c| c["covered"] == true)
         .collect();
-    assert_eq!(covered.len(), 1);
+    // nv-stx's clause review of 22 Nov 2026 (XO DoD-2): the on-card .nvx clause is covered by the dcr-01-fsp01-20261113
+    // record published from that run's existing outputs; the off-card one stays owed
+    assert_eq!(covered.len(), 2);
     assert_eq!(
         covered[0]["clause"],
+        "the signed core-only .nvx verifies under the trust policy on card"
+    );
+    assert_eq!(
+        covered[1]["clause"],
         "one package-manager install on the existing OS"
     );
     assert!(h["why"].as_str().unwrap().starts_with("clauses owed: "));
@@ -384,7 +390,8 @@ fn the_committed_ex_d0_15_generic_half_counts_the_s0g_r2_probe_and_stays_partial
         counted[0]["path"],
         "evidence/runs/dev0-wp-d0-03-probe-generic-x86_64-2/run-record.json"
     );
-    assert!(h["why"].as_str().unwrap().starts_with("clause review owed"));
+    // the clause review of 22 Nov 2026 is done; the owed clauses are named
+    assert!(h["why"].as_str().unwrap().starts_with("clauses owed: "));
 }
 
 #[test]
@@ -401,7 +408,8 @@ fn the_committed_ex_d0_10_card_half_counts_only_ct_pf_11_and_stays_partial() {
             .unwrap()
             .starts_with("evidence/runs/m0-pf-xfs-")
     }));
-    assert!(h["why"].as_str().unwrap().starts_with("clause review owed"));
+    // the clause review of 22 Nov 2026 is done; the owed clauses are named
+    assert!(h["why"].as_str().unwrap().starts_with("clauses owed: "));
 }
 
 #[test]
@@ -424,7 +432,8 @@ fn the_committed_ex_d0_10_generic_half_counts_the_three_s1_19_kills_and_stays_pa
             "evidence/runs/d0b-b5-23-generic-x86_64-1/run-record.json"
         ]
     );
-    assert!(h["why"].as_str().unwrap().starts_with("clause review owed"));
+    // the clause review of 22 Nov 2026 is done; the owed clauses are named
+    assert!(h["why"].as_str().unwrap().starts_with("clauses owed: "));
 }
 
 #[test]
@@ -444,10 +453,12 @@ fn the_committed_ex_d0_03_card_half_counts_the_claim_and_login_and_stays_partial
         [
             "evidence/runs/ex07-20261107-02-claim/run-record.json",
             "evidence/runs/ex07r2-20261107-01-upgrade/run-record.json",
-            "evidence/runs/ex07r2-20261107-02-login/run-record.json"
+            "evidence/runs/ex07r2-20261107-02-login/run-record.json",
+            // linked by nv-stx's clause review of 22 Nov 2026: the node token refused at the console
+            "evidence/runs/dev0-exd05r-08-negatives/run-record.json"
         ]
     );
-    assert!(h["why"].as_str().unwrap().starts_with("clause review owed"));
+    assert!(h["why"].as_str().unwrap().starts_with("clauses owed: "));
 }
 
 #[test]
@@ -462,7 +473,8 @@ fn the_committed_ex_d0_15_card_half_counts_dcr_14s_probe_and_stays_partial() {
         counted[0]["path"],
         "evidence/runs/dev0-wp-d0-03-probe-card-fsp01-3/run-record.json"
     );
-    assert!(h["why"].as_str().unwrap().starts_with("clause review owed"));
+    // the clause review of 22 Nov 2026 is done; the owed clauses are named
+    assert!(h["why"].as_str().unwrap().starts_with("clauses owed: "));
 }
 
 #[test]
