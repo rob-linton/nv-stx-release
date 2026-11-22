@@ -9,12 +9,21 @@
 //!   The publication is admitted on the locked rows of the source checkpoint (`Accepted`, this policy and checkpoint),
 //!   the policy and the Destination as the pre-read named them, and no binding set on the bucket; the ExportRecord is
 //!   read `Open` (unexpired) before the publication and re-read by the close, which is the export's revocation point.
+//! - **Pool payloads** (S4.18 T5-1b) are read through the exec server's GET engine (`DataPath::export_payload`): one
+//!   export-read context per object from [`BlockingWriter::export_read_context`] (the kernel's
+//!   `mint_export_read_context`, op `EXPORT_READ` `0x7F05`, its only call site), `VersionSelector::Generation` of the
+//!   version the page named, in the snapshot held at the export's own `T` (`HeldSnapshot::at_export`, from the live
+//!   ExportRecord under the `BackupTicket` scope). A fenced or expired lease is `ERR_SNAPSHOT_EXPIRED`, never an empty
+//!   read.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nv_stx_backup::wire::ExportPut;
-use nv_stx_cp_019_tikv_metadata::backup_export::{ExportClose, ExportOutcome, ExportPageRows};
+use nv_stx_cp_019_tikv_metadata::backup_export::{
+    ExportClose, ExportOutcome, ExportPageRows, ExportedObject,
+};
+use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::HeldSnapshot;
 use nv_stx_cp_019_tikv_metadata::lb_adapter::{GuardStandIns, PolicyStateStore};
 use nv_stx_errors::{Deadline, ErrorCode, NvStxError, bak, err, io, lk, md};
 use nv_stx_kernel::authority::{
@@ -46,7 +55,7 @@ use nv_stx_types::principal::AuthorityScope;
 use nv_stx_types::profile::NamespaceProfileRef;
 use nv_stx_types::scope::{BucketScope, NamespaceScope};
 
-use super::{ExportBinding, ExportPort};
+use super::{ExportBinding, ExportPort, is_repository_or_package_key};
 use crate::exec::entropy::OsEntropy;
 use crate::exec::put::Publish;
 use crate::exec::repository_write::{existing_answer, loopback, principal_of, stored_bytes};
@@ -55,6 +64,9 @@ use crate::recovery_methods::BlockingWriter;
 
 /// How long one export metadata call's grant, or one package publication, lives.
 const CALL: Duration = Duration::from_secs(10);
+/// How long one pool payload read's export-read context lives (at most the kernel's `EXPORT_READ_MAX_DEADLINE`, 30 s,
+/// the SEAM-14 owner's condition C5).
+const PAYLOAD_READ: Duration = Duration::from_secs(30);
 /// The export writer principal's hash domain (the backup writer's is `nvstx-bak-writer-principal-v1`).
 const PRINCIPAL_DOMAIN: &[u8] = b"nvstx-exp-writer-principal-v1";
 
@@ -140,6 +152,16 @@ impl PublishBackup for ExportRows {
             tracing::warn!(code = ?code, checkpoint = ?self.checkpoint, "recovery: an export object is refused on its rows");
             NvStxError::builder(code).build()
         })
+    }
+}
+
+/// A CP-019 export read's refusal as the answer's code.
+fn snapshot_code(e: &NvStxError) -> ErrorCode {
+    // SEAM-24 INV-BAK-05: a fenced lease fails the read, never a short page or an empty answer
+    if e.code() == md::MD_LEASE_FENCED {
+        err::ERR_SNAPSHOT_EXPIRED
+    } else {
+        e.code()
     }
 }
 
@@ -344,6 +366,100 @@ where
             return Err(err::ERR_SNAPSHOT_EXPIRED);
         }
         Ok(r)
+    }
+
+    /// (S4.18 T5-1b) The export-read context of one pool payload read of bucket `bucket` in the export's namespace
+    /// `scope`, valid until `deadline` (at most 30 s away): the kernel's `mint_export_read_context` on a live view of
+    /// this instance's admission now (storage admitted, `scope` the live namespace, `bucket` owned by it, access Read,
+    /// no grant or capability). The ONE place the export mints it.
+    ///
+    /// # Errors
+    /// The registered code to answer; until part A lands, `ERR_FEATURE_PLANNED` (no pool payload is read).
+    #[allow(
+        clippy::unused_async,
+        reason = "T5-1b part A: the mint reads the live view asynchronously"
+    )]
+    async fn export_read_context(
+        &self,
+        scope: NamespaceScope,
+        bucket: BucketId,
+        deadline: Deadline,
+    ) -> Result<Arc<RequestContext>, ErrorCode> {
+        use nv_stx_types::id::IdEntropy as _;
+        let w = &self.writer;
+        // SEAM-14 INV-AUZ-13: (nv-stx7's C5) the instance's own admitted cluster; none refuses the read
+        let cluster = w.cluster.ok_or(err::ERR_CONCEALED_NOT_FOUND)?;
+        let live = w
+            .reads
+            .recovery_live(w.service, &*w.admitted, scope, &[bucket])
+            .await
+            .map_err(|f| f.error.code())?;
+        let mut request = [0u8; 16];
+        OsEntropy::new()
+            .fill(&mut request)
+            .map_err(|_| err::ERR_INTERNAL)?;
+        let request =
+            nv_stx_types::id::RequestId::from_bytes(request).map_err(|_| err::ERR_INTERNAL)?;
+        // SEAM-14 INV-AUZ-13: (nv-stx7's C1-C7) the one call site of the export-read mint (check-layers pins it here)
+        nv_stx_kernel::authority::mint_export_read_context(
+            &live, &w.service, scope, cluster, bucket, request, deadline,
+        )
+        .map_err(|e| {
+            tracing::warn!(
+                namespace = %scope.namespace,
+                request_id = ?request,
+                error = ?e,
+                "export: the export-read mint was refused"
+            );
+            match e {
+                DomainError::StaleGeneration => nv_stx_errors::auz::AUZ_POLICY_CHANGED,
+                _ => err::ERR_CONCEALED_NOT_FOUND,
+            }
+        })
+    }
+
+    /// (S4.18 T5-1b) The decoded payload of pool object `o` of `export` (module docs "Pool payloads").
+    async fn pool_payload(
+        &self,
+        b: &ExportBinding,
+        export: ExportId,
+        o: &ExportedObject,
+        max: u64,
+    ) -> Result<Vec<u8>, ErrorCode> {
+        let w = &self.writer;
+        let deadline = Deadline::after(Instant::now(), PAYLOAD_READ);
+        let ctx = self
+            .export_read_context(b.scope, o.bucket, deadline)
+            .await
+            .inspect_err(|code| {
+                // (nv-stx7's SEAM-14 condition C7) a refused mint is audited by namespace and export, never by key
+                tracing::warn!(
+                    export = %export.to_text(),
+                    tenant = %b.scope.tenant.to_text(),
+                    namespace = %b.scope.namespace.to_text(),
+                    code = ?code,
+                    "recovery: an export-read context was refused"
+                );
+            })?;
+        let Some(data) = w.data.get() else {
+            return Err(err::ERR_DEPENDENCY_UNAVAILABLE);
+        };
+        let key = ObjectKey::from_wire_bytes(&o.key).map_err(|_| err::ERR_LIMIT_EXCEEDED)?;
+        let (s, _) = self.export_scope(b.scope).await?;
+        // SEAM-24 INV-BAK-20: (design (a)/(b)) the snapshot is the export's own T, from its live owner-checked record
+        let held = HeldSnapshot::at_export(w.meta.authority(), &s, export)
+            .await
+            .map_err(|e| snapshot_code(&e))?;
+        data.export_payload(
+            ctx,
+            o.bucket,
+            key,
+            o.generation,
+            &w.executions,
+            crate::meta_serve::HeldView(held),
+            max,
+        )
+        .await
     }
 
     async fn put_object(
@@ -559,14 +675,49 @@ where
                 .authority()
                 .export_page(&s, export, after, limit, max_bytes)
                 .await
-                .map_err(|e| {
-                    // SEAM-24 INV-BAK-05: a fenced lease fails the read, never a short page
-                    if e.code() == md::MD_LEASE_FENCED {
-                        err::ERR_SNAPSHOT_EXPIRED
-                    } else {
-                        e.code()
-                    }
+                .map_err(|e| snapshot_code(&e))
+        })
+    }
+    fn object_max(&self) -> u32 {
+        // SEAM-24 INV-BAK-20: (the owner's ruling (a)) the OpenCheckpoint answer's own derivation, no second min()
+        crate::exec::repository_write::ticket_object_max(
+            crate::recovery_methods::RepositoryPut::inline_max(self),
+        )
+    }
+    fn oversize(&self, b: &ExportBinding, export: ExportId, limit: u64) -> Result<u64, ErrorCode> {
+        self.rt.block_on(async {
+            let (s, _) = self.export_scope(b.scope).await?;
+            let destination = b.bucket().as_bytes();
+            self.writer
+                .meta
+                .authority()
+                .export_oversize(&s, export, limit, |bucket: &[u8], key: &[u8]| {
+                    bucket == destination && is_repository_or_package_key(key)
                 })
+                .await
+                .map_err(|e| snapshot_code(&e))
+        })
+    }
+    fn payload(
+        &self,
+        b: &ExportBinding,
+        export: ExportId,
+        o: &ExportedObject,
+        max: u64,
+    ) -> Result<Vec<u8>, ErrorCode> {
+        self.rt
+            .block_on(Box::pin(self.pool_payload(b, export, o, max)))
+    }
+    fn leased(&self, b: &ExportBinding, export: ExportId) -> Result<(), ErrorCode> {
+        self.rt.block_on(async {
+            let (s, _) = self.export_scope(b.scope).await?;
+            self.writer
+                .meta
+                .authority()
+                .export_leased(&s, export)
+                .await
+                .map(|_| ())
+                .map_err(|e| snapshot_code(&e))
         })
     }
     fn put(

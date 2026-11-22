@@ -317,8 +317,8 @@ pub struct Capabilities {
 /// The exact v1 members of [`Readiness`], in wire order. A response view: a reader tolerates members it does not know
 /// (SEAM-17 §3 "response types tolerate unknown members on read"; new optional response fields are additive within v1;
 /// SEAM-17 owner ruling R40, 18 November 2026), so the view and its parts do not deny unknown fields; these lists pin
-/// what v1 emits.
-pub const READINESS_MEMBERS: [&str; 8] = [
+/// what v1 emits. `profile` and `ha` are additive and omitted when absent.
+pub const READINESS_MEMBERS: [&str; 10] = [
     "authority_scope",
     "node_id",
     "as_of",
@@ -327,6 +327,8 @@ pub const READINESS_MEMBERS: [&str; 8] = [
     "roles",
     "installed_count",
     "development",
+    "profile",
+    "ha",
 ];
 /// The exact members of [`ManagementReadiness`] (`management`), in wire order; `clock` is omitted when absent.
 pub const MANAGEMENT_MEMBERS: [&str; 3] = ["ready", "listeners", "clock"];
@@ -450,6 +452,48 @@ pub struct DevelopmentSummary {
     pub development_epoch: String,
 }
 
+/// The exact members of [`ProfileSummary`] (`profile`), in wire order.
+pub const PROFILE_MEMBERS: [&str; 2] = ["name", "single_node_development"];
+/// `profile.name` of the single-card development profile.
+pub const PROFILE_SINGLE_NODE_DEVELOPMENT: &str = "single_node_development";
+/// The limitation codes `profile.single_node_development` lists (§3.11; MVP §3 L232), in this order.
+pub const SINGLE_NODE_LIMITATIONS: [&str; 5] = [
+    "no_node_failure_tolerance",
+    "no_independent_successor",
+    "single_publisher",
+    "no_production_durability",
+    "direct_ingress_without_haproxy",
+];
+/// `ha` of [`Readiness`]: no HA claim (SEAM-11 `HaClaim::None`), the only value a single-card profile reports.
+pub const HA_NONE: &str = "none";
+
+/// `profile` of [`Readiness`] (§3.11): the node's operating profile and, for the single-card development profile, its
+/// limitation codes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileSummary {
+    /// The profile's name, e.g. [`PROFILE_SINGLE_NODE_DEVELOPMENT`].
+    pub name: String,
+    /// The limitation codes while a single-card development profile is active; `null` for any other profile.
+    pub single_node_development: Option<Vec<String>>,
+}
+
+impl ProfileSummary {
+    /// The single-card development profile with every [`SINGLE_NODE_LIMITATIONS`] code.
+    #[must_use]
+    pub fn single_node_development() -> Self {
+        Self {
+            name: PROFILE_SINGLE_NODE_DEVELOPMENT.to_owned(),
+            // SEAM-17 INV-MGT-41: a single-card development profile reports its limitations
+            single_node_development: Some(
+                SINGLE_NODE_LIMITATIONS
+                    .iter()
+                    .map(|c| (*c).to_owned())
+                    .collect(),
+            ),
+        }
+    }
+}
+
 /// `GET /v1/readiness` (§3.11 `Readiness`, trimmed v1).
 ///
 /// `C` is the type of `installed_count`: `u32` for `GET /v1/readiness`, the node view and the support bundle (an
@@ -479,6 +523,13 @@ pub struct Readiness<C = u32> {
     pub installed_count: C,
     /// The development-mode projection.
     pub development: DevelopmentSummary,
+    /// The node's operating profile. Additive: omitted when `None`, and absent in an older view decodes as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<ProfileSummary>,
+    /// The node's HA claim, [`HA_NONE`] on a single card. Additive: omitted when `None`, and absent in an older view
+    /// decodes as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ha: Option<String>,
 }
 
 /// Decodes a member as `C` itself; used through `deserialize_with` only so that serde refuses the member's absence.
@@ -504,6 +555,8 @@ impl<C> Readiness<C> {
             roles,
             installed_count: _,
             development,
+            profile,
+            ha,
         } = self;
         Readiness {
             authority_scope,
@@ -514,6 +567,8 @@ impl<C> Readiness<C> {
             roles,
             installed_count,
             development,
+            profile,
+            ha,
         }
     }
 }
@@ -546,6 +601,8 @@ impl Readiness {
             roles: crate::node::empty_host_roles(),
             installed_count: 0,
             development,
+            profile: None,
+            ha: None,
         }
     }
 
@@ -1348,7 +1405,56 @@ mod tests {
             }),
             mgmt_leaf_not_after: t(3_000),
         });
+        r.profile = Some(ProfileSummary::single_node_development());
+        r.ha = Some(HA_NONE.to_owned());
         r
+    }
+
+    /// CT-MGT-41 (unit part): the single-card development profile's readiness lists every MVP §3 L232 limitation code
+    /// under `profile.single_node_development` and reports `ha` as `none`. DENY: no HA word other than `none` and no
+    /// limitation code is missing; the members round-trip.
+    #[test]
+    fn ct_mgt_41_single_card_profile_lists_limitations_and_no_ha() {
+        let r = full_readiness();
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["profile"]["name"], "single_node_development");
+        assert_eq!(
+            v["profile"]["single_node_development"],
+            serde_json::json!([
+                "no_node_failure_tolerance",
+                "no_independent_successor",
+                "single_publisher",
+                "no_production_durability",
+                "direct_ingress_without_haproxy"
+            ])
+        );
+        assert_eq!(v["ha"], "none");
+        assert_eq!(serde_json::from_value::<Readiness>(v).unwrap(), r);
+        // another profile carries an explicit null, never an empty list
+        let other = ProfileSummary {
+            name: "empty-host".to_owned(),
+            single_node_development: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&other).unwrap(),
+            serde_json::json!({"name": "empty-host", "single_node_development": null})
+        );
+    }
+
+    /// Lenient decode: a view written before `profile` and `ha` existed still decodes, for the `u32` form and the
+    /// resume form, with both `None`; and a `None` member is omitted on the wire, so such a view re-encodes unchanged.
+    #[test]
+    fn an_older_readiness_without_profile_and_ha_still_decodes() {
+        use crate::recovery::ResumeReadiness;
+        let mut v = serde_json::to_value(full_readiness()).unwrap();
+        let o = v.as_object_mut().unwrap();
+        o.remove("profile");
+        o.remove("ha");
+        let r = serde_json::from_value::<Readiness>(v.clone()).unwrap();
+        assert_eq!((r.profile.as_ref(), r.ha.as_ref()), (None, None));
+        assert_eq!(serde_json::to_value(&r).unwrap(), v);
+        let resume = serde_json::from_value::<ResumeReadiness>(v).unwrap();
+        assert_eq!((resume.profile, resume.ha), (None, None));
     }
 
     /// R40: `management.clock` is additive and advisory. PRESERVE: a host with no observation omits it, and a body
@@ -1393,6 +1499,7 @@ mod tests {
             Some("clock"),
             Some("data"),
             Some("development"),
+            Some("profile"),
             Some("roles"),
         ] {
             let mut v = base.clone();
@@ -1444,6 +1551,7 @@ mod tests {
         assert_eq!(keys(&v["data"]), set(&DATA_MEMBERS));
         assert_eq!(keys(&v["roles"][0]), set(&ROLE_MEMBERS));
         assert_eq!(keys(&v["development"]), set(&DEVELOPMENT_MEMBERS));
+        assert_eq!(keys(&v["profile"]), set(&PROFILE_MEMBERS));
         assert_eq!(keys(&v["management"]["clock"]), set(&CLOCK_MEMBERS));
         assert_eq!(
             keys(&v["management"]["clock"]["last_discontinuity"]),

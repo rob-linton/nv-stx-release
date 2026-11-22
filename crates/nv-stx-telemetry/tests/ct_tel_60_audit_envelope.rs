@@ -965,6 +965,13 @@ impl Flat {
                     f.b(&format!("{p}key_id"), &x.key_id);
                     f.u(&format!("{p}to_version"), x.to_version);
                 }
+                Some(Details::MgtNamespaceSecurityDomainRegistered(x)) => {
+                    let p = f.m("details.mgt_namespace_security_domain_registered");
+                    f.b(&format!("{p}namespace_id"), &x.namespace_id);
+                    f.b(&format!("{p}security_domain_id"), &x.security_domain_id);
+                    f.u(&format!("{p}kms_audit_index"), x.kms_audit_index);
+                    f.u(&format!("{p}revision"), x.revision);
+                }
                 Some(Details::MgtDevFault(x)) => {
                     let p = f.m("details.mgt_dev_fault");
                     if let Some(c) = &x.common {
