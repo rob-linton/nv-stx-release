@@ -223,5 +223,47 @@ pub(crate) fn setup(
     }))
 }
 
+/// S4.32 S5 (XO ruling, 22 November 2026: a run reads the protection from the product rather than declaring it): the
+/// message of the one start-up INFO line that names the object-data protection this node serves with ([`protection`]).
+pub(crate) const PROTECTION_LINE: &str = "storage protection in effect";
+
+/// The object-data protection a node serves with, as its start-up line ([`PROTECTION_LINE`]) names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Protection {
+    /// `"copies"` without `ec_layout`; `"ec"` with it.
+    pub(crate) layout: &'static str,
+    /// The full copies of a body that is not erasure coded: 1 without `ec_layout`; `m + 1` on `m + 1` distinct pools
+    /// with it (Rob q125: under an EC layout no body is acknowledged as one copy).
+    pub(crate) copies: u8,
+    /// The configured data fragments per stripe (0 without `ec_layout`).
+    pub(crate) ec_k: u8,
+    /// The configured parity fragments per stripe (0 without `ec_layout`).
+    pub(crate) ec_m: u8,
+    /// The pool losses on this node an acknowledged body survives: 0 without `ec_layout`, `m` with it.
+    pub(crate) pools_tolerated: u8,
+    /// The server losses an acknowledged body survives: 0, since every fragment and copy is on this node (S4.32's
+    /// cross-server placement is not wired in the product).
+    pub(crate) servers_tolerated: u8,
+    /// Where the fragments and copies of one body are placed: `"node"` (this node's pools).
+    pub(crate) domain: &'static str,
+}
+
+/// The protection a node with this `ec_layout` (`None`: the key absent) serves with.
+pub(crate) fn protection(layout: Option<EcLayout>) -> Protection {
+    let (layout, copies, k, m) = match layout {
+        None => ("copies", 1, 0, 0),
+        Some(l) => ("ec", l.m.saturating_add(1), l.k, l.m),
+    };
+    Protection {
+        layout,
+        copies,
+        ec_k: k,
+        ec_m: m,
+        pools_tolerated: m,
+        servers_tolerated: 0,
+        domain: "node",
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests;

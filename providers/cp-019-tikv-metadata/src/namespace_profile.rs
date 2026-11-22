@@ -333,12 +333,16 @@ pub(crate) async fn owner_check<T: BucketAdminTxn>(
     .await
 }
 
-/// [`owner_check`] for the SEAM-14 `action` a member's role binding must grant (S4.3: the key-rewrap step's own); the
+/// [`owner_check`] for the route whose catalogue action is `action`: the tenant's Active root, or an Active member at
+/// its session's generation granted `action` by a role binding of the scope's namespace, read locked in `txn`. The
 /// tenant's Active root passes it for every action.
 ///
+/// (S3.9 slice 5b review HIGH, nv-stx7's SEAM-14 ruling of 19 November 2026) The job request decides
+/// `mgmt:namespaces.jobs.create` here ([`crate::jobs_admin`]); (S4.3) the key-rewrap step decides its own action.
+///
 /// # Errors
-/// As [`owner_check`].
-pub(crate) async fn owner_check_for<T: BucketAdminTxn>(
+/// `AUZ_DENIED` for every way the check fails; a store failure as the store's own error.
+pub(crate) async fn owner_check_for<T: GuardedTxn>(
     txn: &mut T,
     scope: &MetadataScope,
     idem: &ProfileIdempotency,
@@ -459,7 +463,7 @@ const OWN_BINDINGS_MAX: usize = 32;
 /// [`effective_permission`](nv_stx_auth::rbac::effective_permission). Reads this namespace's `0x43` rows in the
 /// write's own transaction and re-reads the caller's own `Active` ones locked, so a concurrent revoke conflicts with
 /// this commit instead of racing it. No trusted time reaches this check, so a time-bound binding grants nothing.
-pub(crate) async fn role_grants<T: BucketAdminTxn>(
+pub(crate) async fn role_grants<T: GuardedTxn>(
     txn: &mut T,
     scope: &MetadataScope,
     tenant: nv_stx_types::id::TenantId,

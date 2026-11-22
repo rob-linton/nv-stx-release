@@ -6362,28 +6362,34 @@ pub(crate) mod put_admit_gate {
     /// test builds into the same directory, so cargo's own lock serialises their builds.
     #[cfg(feature = "dev-worker")]
     pub(super) fn build_cp007() -> (std::path::PathBuf, [u8; 32]) {
+        build_plugin("cp-007-validator", "s3-8-cp007")
+    }
+
+    /// (S3.9) As [`build_cp007`], for `plugins/<dir>` (package `nv-stx-<dir>`) into `target/<target>`.
+    #[cfg(feature = "dev-worker")]
+    pub(crate) fn build_plugin(dir: &str, target: &str) -> (std::path::PathBuf, [u8; 32]) {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let cp007 = root.join("plugins/cp-007-validator");
+        let plugin = root.join("plugins").join(dir);
         assert!(
-            cp007.join("Cargo.toml").is_file(),
+            plugin.join("Cargo.toml").is_file(),
             "harness: {} is missing (NO DATA)",
-            cp007.display()
+            plugin.display()
         );
-        let target_dir = root.join("target/s3-8-cp007");
+        let target_dir = root.join("target").join(target);
         // the plugin's directory is the working directory, so rustup honours the plugins workspace's toolchain file
         let built = std::process::Command::new("cargo")
             .args(["build", "--offline", "--locked", "--manifest-path"])
-            .arg(cp007.join("Cargo.toml"))
+            .arg(plugin.join("Cargo.toml"))
             .env("CARGO_TARGET_DIR", &target_dir)
-            .current_dir(&cp007)
+            .current_dir(&plugin)
             .output()
             .unwrap_or_else(|e| panic!("harness: cargo did not start (NO DATA): {e}"));
         assert!(
             built.status.success(),
-            "harness: CP-007 did not build (NO DATA): {}",
+            "harness: plugins/{dir} did not build (NO DATA): {}",
             String::from_utf8_lossy(&built.stderr)
         );
-        let exe = target_dir.join("debug/nv-stx-cp-007-validator");
+        let exe = target_dir.join("debug").join(format!("nv-stx-{dir}"));
         let bytes = std::fs::read(&exe).unwrap();
         let mut digest = [0u8; 32];
         digest.copy_from_slice(

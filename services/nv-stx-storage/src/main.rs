@@ -257,6 +257,23 @@ fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> u8 {
                 versioning = cfg.versioning,
                 "configuration valid"
             );
+            // S4.32 S5 (XO, 22 Nov 2026): the object-data protection this node serves with, named once at start, so a
+            // run reads it from the product rather than declaring it
+            #[cfg(feature = "data-path")]
+            {
+                let p = ec::protection(cfg.ec_layout);
+                tracing::info!(
+                    protection.layout = p.layout,
+                    protection.copies = p.copies,
+                    protection.ec_k = p.ec_k,
+                    protection.ec_m = p.ec_m,
+                    protection.pools_tolerated = p.pools_tolerated,
+                    protection.servers_tolerated = p.servers_tolerated,
+                    protection.domain = p.domain,
+                    "{}",
+                    ec::PROTECTION_LINE
+                );
+            }
             // S4.6 (Rob, q140): `[metadata] versioning`, set before the first request is served
             #[cfg(feature = "data-path")]
             exec::versioning::set_enabled(cfg.versioning);

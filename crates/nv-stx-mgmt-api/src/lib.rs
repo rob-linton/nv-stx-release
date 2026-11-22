@@ -47,6 +47,8 @@ pub mod installation;
 /// `GET /v1/system/nodes/{node_id}/inventory`.
 pub mod inventory;
 pub mod jcs;
+/// One user-callable `job.requested` job (S3.9 slice 5, API-P04): `POST /v1/namespaces/{namespace_id}/jobs`.
+pub mod jobs;
 /// One officer unseal share for the card's own sealed nv-stx-kms (SEAM-22 §3.14 U2; WP-D3-14 task 5):
 /// `POST /v1/system/kms/unseal-shares`, and its progress read `GET /v1/system/kms/status`.
 pub mod kms;
@@ -71,6 +73,9 @@ pub mod pcfg;
 /// The node's platform baseline as the admitted preset states it (SEAM-17 §3.12 node routes; SEAM-26 §3.10, §3.26):
 /// `GET /v1/system/nodes/{node_id}/platform-baseline`.
 pub mod platform_baseline;
+/// (S4.20 P1b-1) The bodies of the generic provider operations a provider forwards to storage over `0x0101`:
+/// `outbox.consumer_read`, `outbox.consumer_ack` and `records.commit`.
+pub mod provider_records;
 /// The node's package staging reservations (SEAM-17 §3.12 node routes):
 /// `GET /v1/system/nodes/{node_id}/reservations`.
 pub mod reservations;

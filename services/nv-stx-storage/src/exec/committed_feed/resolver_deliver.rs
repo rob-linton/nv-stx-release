@@ -91,6 +91,8 @@ impl ResolverDeliver {
             size: ev.size,
             content_type: &ev.content_type,
             user_metadata: &md,
+            version_seq: ev.version_seq,
+            version_kind: ev.version_kind,
         };
         // S4.23 t5 slice 2 (S3.2 output methods, S3.5 part (c)): the job's port answers its own binding's grant only,
         // and its lease pins the release the worker was resolved for (nv-stx6's SEAM-16 condition 1)

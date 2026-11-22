@@ -31,7 +31,8 @@ SHAPE = {("namespace", 0x05): "policy-stripe", ("namespace", 0x07): "identity-ma
          ("namespace", 0x80): "plugin-binding", ("namespace", 0x81): "processing-state",
          ("namespace", 0xB0): "backup-record", ("infrastructure", 0x0A): "budget-grant",
          ("administrative", 0x0C): "account-mapping", ("namespace", 0xE7): "object-group",
-         ("namespace", 0x1A): "read-lease"}
+         ("namespace", 0x1A): "read-lease", ("administrative", 0x16): "interval-usage",
+         ("administrative", 0x18): "level-carry"}
 # Rows the code carries ahead of the document (order-free, CLAUDE.md "contracts follow code"): each is used only while
 # the document has no row for its (domain, tag); the daily docs PR adds the row and this entry then stops applying.
 PENDING = [dict(domain="namespace", tag=0xE7, name="ObjectGroup",
@@ -86,6 +87,36 @@ PENDING = [dict(domain="namespace", tag=0xE7, name="ObjectGroup",
            dict(domain="namespace", tag=0x64, name="UsageDelta",
                 tuple=["scope_kind:u8", "scope_id:id128", "dimension:u16", "commit_id:id128"], alt=[],
                 shape="quota-scope", optional=False),
+           # S4.20 P1b-1 (SEAM-03 owner nv-stx5's yes with changes, 18 Nov 2026): the first four SEAM-25 administrative
+           # families of the reserved 0x10-0x1F range, CP-023's intake ledger (SEAM-25 §3.24; tuples from
+           # schemas/records/bil/families.v1.toml); the §3.4.6 rows follow in the daily docs PR. IntervalUsage's
+           # bucket_id and principal_id are zero when absent (a meter with no bucket; an anonymous principal)
+           dict(domain="administrative", tag=0x14, name="IntakeCursor",
+                tuple=["namespace_id:id128", "cursor_kind:u8", "cursor_key:esc"], alt=[], shape="plain",
+                optional=False),
+           dict(domain="administrative", tag=0x15, name="UsageBatch",
+                tuple=["namespace_id:id128", "cursor_kind:u8", "cursor_key:esc", "to_position:u64"], alt=[],
+                shape="plain", optional=False),
+           dict(domain="administrative", tag=0x16, name="IntervalUsage",
+                tuple=["interval_start_ms:u64", "meter_ordinal:u16", "namespace_id:id128", "bucket_id:id128",
+                       "principal_kind:u8", "principal_id:id128"], alt=[], shape="interval-usage", optional=False),
+           # S4.20 P2-2 (SEAM-03 owner nv-stx5's Q2 yes, 19 Nov 2026, tags free on main and every PR branch): CP-023's
+           # interval closure rows, insert-if-absent and compare-and-set only (SEAM-25 §3.24; tuples from
+           # schemas/records/bil/families.v1.toml); the §3.4.6 rows follow in the daily docs PR. LevelCarry's bucket_id
+           # and principal_id are zero when absent, as IntervalUsage's (the series it carries)
+           dict(domain="administrative", tag=0x17, name="IntervalStatus",
+                tuple=["namespace_id:id128", "interval_start_ms:u64"], alt=[], shape="plain", optional=False),
+           dict(domain="administrative", tag=0x18, name="LevelCarry",
+                tuple=["namespace_id:id128", "bucket_id:id128", "principal_id:id128", "meter_ordinal:u16"], alt=[],
+                shape="level-carry", optional=False),
+           dict(domain="administrative", tag=0x1A, name="GapRecord",
+                tuple=["namespace_id:id128", "gap_id:id128"], alt=[], shape="plain", optional=False),
+           # S4.20 P2-5 (SEAM-03 owner nv-stx5's Q4 yes, 19 Nov 2026): CP-023's late-evidence UsageCorrection, INSERT-ONLY
+           # (no replace, no delete), ADMINISTRATIVE domain (the namespace-domain 0x1B NodeWindow is another family);
+           # tuple from schemas/records/bil/families.v1.toml (SEAM-25 owner ruling: namespace first)
+           dict(domain="administrative", tag=0x1B, name="UsageCorrection",
+                tuple=["namespace_id:id128", "interval_start_ms:u64", "correction_id:id128"], alt=[], shape="plain",
+                optional=False),
            # S4.2-D (the XO's and nv-stx7's SEAM-14 rulings of 18 November 2026, SEAM-03 approval): the cluster's one
            # system-home root record (tuple none); tag cleared against main and every origin branch (18 November
            # 2026); the §3.4.6 row follows in the daily docs PR
@@ -118,7 +149,24 @@ PENDING_BODIES = {
     # 0x0344, checked free against main and every open PR branch, 17 November 2026)
     ("infrastructure", 0x0E): [(0x0343, 1, "ServiceAssignment", "service-assignment.v1.proto")],
     ("infrastructure", 0x11): [(0x0344, 1, "TelemetryAssignment", "telemetry-assignment.v1.proto")],
+    # S4.20 P1b-1: SEAM-25's intake ledger bodies (OD-BIL-12: 0x19xx), the owner's own proto files (§3.6.11: MD keeps
+    # no copy)
+    ("administrative", 0x14): [(0x1901, 1, "IntakeCursor", "schemas/records/bil/intake-cursor.v1.proto")],
+    ("administrative", 0x15): [(0x1902, 1, "UsageBatch", "schemas/records/bil/usage-batch.v1.proto")],
+    ("administrative", 0x16): [(0x1903, 1, "IntervalUsage", "schemas/records/bil/interval-usage.v1.proto")],
+    ("administrative", 0x1A): [(0x1904, 1, "GapRecord", "schemas/records/bil/gap-record.v1.proto")],
+    # S4.20 P2-2: the interval closure bodies (S4.20 P2-1's 0x1905, 0x1906)
+    ("administrative", 0x17): [(0x1905, 1, "IntervalStatus", "schemas/records/bil/interval-status.v1.proto")],
+    ("administrative", 0x18): [(0x1906, 1, "LevelCarry", "schemas/records/bil/level-carry.v1.proto")],
+    # S4.20 P2-5: the UsageCorrection body
+    ("administrative", 0x1B): [(0x1907, 1, "UsageCorrection", "schemas/records/bil/usage-correction.v1.proto")],
+    # S85 (the SEAM-03 owner nv-stx5's ruling of 19 November 2026): one plugin binding's private state key, SEAM-16
+    # §3.12.4; 0x034A is HeldKeyMarker's, the next free is 0x034C
+    ("namespace", 0x85): [(0x034B, 1, "BindingStateValue", "binding-state.v1.proto")],
 }
+# The administrative families whose pending bodies carry SEAM-25's high byte 0x19 (S4.20 P1b-1, P2-2, P2-5), and nothing
+# else may.
+BILLING_BODIES = (0x14, 0x15, 0x16, 0x17, 0x18, 0x1A, 0x1B)
 # Rows whose §3.4.4 cell describes the tuple in prose (no backticked components): the tuple, reviewed by hand. The
 # ReadLease row (#1140) is the leased record's family byte followed by that record's own key remainder, which the
 # read-lease shape validates as that family's key.
@@ -203,10 +251,13 @@ def rows(exact=True):
     # pending administrative SystemFirstGrant 0x2C (S4.2-C); 146 with the pending namespace UsageDelta 0x64 (S4.19
     # metering-on follow-up); 147 with the pending administrative SystemRoot 0x2D (S4.2-D); 148 with the pending
     # namespace HeldKeyMarker 0x1D (S6.23 MAJOR-B); 149 with the pending infrastructure MetaRollLease 0x25 (OQ-D0-17
-    # (B) slice 3); 150 with the pending administrative NamespaceNameIndex 0x2E (S3.6 slice 1b). --check-lead lets the
-    # document lead: more rows there than in the code is not an error.
+    # (B) slice 3); 153 with the pending administrative IntakeCursor 0x14, UsageBatch 0x15, IntervalUsage 0x16 and
+    # GapRecord 0x1A (S4.20 P1b-1); 155 with the pending administrative IntervalStatus 0x17 and LevelCarry 0x18 (S4.20
+    # P2-2); 156 with the pending administrative UsageCorrection 0x1B (S4.20 P2-5); 157 with the pending administrative
+    # NamespaceNameIndex 0x2E (S3.6 slice 1b). --check-lead lets the document lead: more rows there than in the code is
+    # not an error.
     if exact:
-        assert len(out) == 150, f"expected 150 families, found {len(out)}"
+        assert len(out) == 157, f"expected 157 families, found {len(out)}"
     return out
 
 
@@ -268,6 +319,10 @@ def body_schemas(fams):
             if sid >> 8 == 0x0E:
                 assert (dom, tag) in (("administrative", 0x06), ("namespace", 0x43)), (
                     f"pending schema_id 0x{sid:04X}: 0x0Exx only for the SEAM-14 role bindings"
+                )
+            elif sid >> 8 == 0x19:
+                assert dom == "administrative" and tag in BILLING_BODIES, (
+                    f"pending schema_id 0x{sid:04X}: 0x19xx only for the SEAM-25 intake ledger families"
                 )
             else:
                 assert sid >> 8 == 0x03, f"pending schema_id 0x{sid:04X}: an MD body's high byte is 0x03"
@@ -495,7 +550,8 @@ def fixtures(fams):
     ns = header("namespace")
     neg = {
         "neg-unknown-namespace-tag.hex": ("namespace tag 0x33 is not registered", ns + b"\x33"),
-        "neg-billing-reserved-tag.hex": ("administrative 0x15 is reserved for SEAM-25", header("administrative") + b"\x15"),
+        # S4.20 P1b-1: 0x15 is registered now; 0x10 (MeterDefinition) is still reserved, with no row
+        "neg-billing-reserved-tag.hex": ("administrative 0x10 is reserved for SEAM-25", header("administrative") + b"\x10"),
         "neg-zero-bucket-id.hex": ("ObjectHead with an all-zero bucket_id", ns + b"\x10" + bytes(16) + esc(b"k")),
         "neg-policy-stripe-bucket-zero-scope.hex": ("PolicyStripe Bucket kind with a zero scope_id",
                                                      ns + b"\x05\x02" + bytes(16) + b"\x00\x01"),
@@ -526,6 +582,15 @@ def fixtures(fams):
         "pos-read-lease-release-row.hex": ("ReadLease row of the version release row (0x81, zero binding)",
                                            ns + b"\x1a\x81" + bytes(16) + bytes(8) + bytes([0x5A] * 16) + esc(b"k")
                                            + bytes([0x5B] * 16)),
+        # S4.20 P1b-1: an IntervalUsage row of a meter with no bucket, charged to the anonymous principal (kind 2)
+        "pos-interval-usage-zero-bucket-anonymous.hex": ("IntervalUsage with a zero bucket_id and a zero principal_id",
+                                                         header("administrative") + b"\x16" + (5).to_bytes(8, "big")
+                                                         + b"\x00\x02" + bytes([0x5A] * 16) + bytes(16) + b"\x02"
+                                                         + bytes(16)),
+        # S4.20 P2-2: the LevelCarry row of a level series with no bucket, charged to the anonymous principal
+        "pos-level-carry-zero-bucket-anonymous.hex": ("LevelCarry with a zero bucket_id and a zero principal_id",
+                                                      header("administrative") + b"\x18" + bytes([0x5A] * 16)
+                                                      + bytes(16) + bytes(16) + b"\x00\x02"),
     }
     for name, (desc, key) in pos.items():
         out[name] = ([desc, "expect: ok"], key)

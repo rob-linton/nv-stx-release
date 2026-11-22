@@ -2426,6 +2426,11 @@ fn a_start_with_no_tso_is_retried_and_never_served_unseeded() {
 #[cfg(feature = "bed-config-source")]
 mod metering;
 
+// S4.20 P1b-3c2 (XO): a product PUT's metering.evidence through CP-023's intake tick and its usage route, over storage's
+// own provider operations and the product start's registration (the product feature set: `provider-cp-019`)
+#[cfg(feature = "provider-cp-019")]
+mod intake_e2e;
+
 // SEAM-13 INV-ID-09: storage's own admission "now" (`own_admission::admitted_at`, the bed's `OwnAdmission`), the answer
 // a recovery view's `admission` takes (INV-ID-10 feed, INV-ID-56 no feed). Each DENY is paired with an ALLOW.
 
