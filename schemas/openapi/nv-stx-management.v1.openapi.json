@@ -3855,7 +3855,7 @@
       },
       "RestoreView": {
         "additionalProperties": false,
-        "description": "One restore as the kernel holds it (S4.18 T4-1, API-B22; SEAM-24 §3.14.2 RestoreRecord): state; source (the policy, the resolved checkpoint sequence as a decimal string and, once planned, the sealed checkpoint and its manifest digest); target mode; the plan digest (hex) once planned; failure.code (a registered SEAM-20 code name) exactly when failed; dependencies (each list empty unless a later slice fills it; unsupported_schemas names what V4 refused); the trust anchor only as trust_anchor_fingerprint, the SHA-256 of its SubjectPublicKeyInfo DER (never the key)",
+        "description": "One restore as the kernel holds it (S4.18 T4-1, API-B22; SEAM-24 §3.14.2 RestoreRecord): state; source (the policy, the resolved checkpoint sequence as a decimal string and, once planned, the sealed checkpoint and its manifest digest); target mode; the plan digest (hex) once planned; failure.code (a registered SEAM-20 code name) exactly when failed; dependencies (each list empty unless a later slice fills it; unsupported_schemas names what V4 refused); the trust anchor only as trust_anchor_fingerprint, the SHA-256 of its SubjectPublicKeyInfo DER (never the key); stage_generation (S4.18 T4-2), a decimal string: 0 until the restore is started, then the generation each start moved it to (a resume fences every staging writer of an older one)",
         "properties": {
           "dependencies": {
             "additionalProperties": false,
@@ -3899,6 +3899,7 @@
             "required": ["policy_id", "seq"],
             "type": "object"
           },
+          "stage_generation": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
           "state": {
             "enum": [
               "planning",
@@ -3922,7 +3923,8 @@
           "source",
           "mode",
           "dependencies",
-          "trust_anchor_fingerprint"
+          "trust_anchor_fingerprint",
+          "stage_generation"
         ],
         "type": "object"
       },
@@ -7740,6 +7742,116 @@
         "security": [{ "session": [] }],
         "summary": "Abort a planned restore of the namespace (S4.18 T4-1; SEAM-24 §3.14.2, §3.18; SEAM-17 §3.2 ProductDispatch(Backup), CP-005 forwarding metadata.restore.abort). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only: a caller that is not the tenant's active root, a restore of another namespace and an unknown restore are the same 404. One transaction moves the restore to aborted, frees the namespace's restore slot and writes its T1 audit row and idempotency record; a restore already failed, aborted or completed is 409 BAK_RESTORE_STATE_CONFLICT and nothing is written. Idempotency-Key is required; a replay answers the first 200",
         "x-nv-stx-action": "mgmt:namespaces.restores.abort",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B22",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
+    },
+    "/v1/namespaces/{namespace_id}/restores/{restore_id}/start": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "restore_id",
+          "required": true,
+          "schema": { "pattern": "^rd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "namespaces.restores.start",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/RestoreView" } }
+            },
+            "description": "The restore, staging, with its stage generation"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Start, or resume, staging a validated restore of the namespace (S4.18 T4-2; SEAM-24 §3.14.2, §3.18; SEAM-17 §3.2 ProductDispatch(Backup), CP-005 forwarding metadata.restore.start). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only: a caller that is not the tenant's active root, a restore of another namespace and an unknown restore are the same 404. One transaction moves a validated restore to staging at stage generation 1, or a staging restore to the next generation (which fences every staging writer still holding the old one), with its T1 audit row and idempotency record; no data is staged yet. A restore that is neither validated nor staging is 409 BAK_RESTORE_STATE_CONFLICT and nothing is written. Idempotency-Key is required; a replay answers the first 202 and does not move the generation",
+        "x-nv-stx-action": "mgmt:namespaces.restores.start",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B22",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
+    },
+    "/v1/namespaces/{namespace_id}/restores/{restore_id}/validate": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "restore_id",
+          "required": true,
+          "schema": { "pattern": "^rd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "namespaces.restores.validate",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/RestoreView" } }
+            },
+            "description": "The restore, validated or failed"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Validate a planned restore of the namespace (S4.18 T4-2; SEAM-24 §3.14.2, §3.14.3 V1-V6, §3.18; SEAM-17 §3.2 ProductDispatch(Backup), CP-005 forwarding metadata.restore.validate). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only: a caller that is not the tenant's active root, a restore of another namespace and an unknown restore are the same 404, and nothing is read or written. Storage re-reads the same three repository objects and the kernel re-checks the plan (V1, V2, V4 under current floors) and runs V3 (the backup's profile version is the target's and the target is a baseline namespace), V5 (no key dependency) and V6 (storage's own admission). One transaction writes the restore validated, or failed with the refusal's registered code (a changed plan digest or a checkpoint no longer accepted is BAK_REPOSITORY_INTEGRITY), with its T1 audit row and idempotency record. A restore that is not planned is 409 BAK_RESTORE_STATE_CONFLICT; storage without current admission is 403 BAK_TARGET_NOT_ADMITTED and a read the repository could not answer is 503, each with nothing written. Idempotency-Key is required; a replay answers the first 200 before anything is read",
+        "x-nv-stx-action": "mgmt:namespaces.restores.validate",
         "x-nv-stx-authority": ["cluster"],
         "x-nv-stx-channel-delegable": false,
         "x-nv-stx-dev-only": false,

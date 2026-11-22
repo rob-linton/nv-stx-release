@@ -930,8 +930,8 @@ fn create_bucket_writes_the_bucket_rows() {
         )
         .unwrap();
     assert_eq!(m.record.outcome, MarkerOutcome::Committed as i32);
-    // 0x02 + 0x03 + 16 stripes + 0x06 + the marker, nothing else
-    assert_eq!(mem.snapshot().len(), 20);
+    // 0x02 + 0x03 + (S4.10a) 0xC1 + 16 stripes + 0x06 + the marker, nothing else
+    assert_eq!(mem.snapshot().len(), 21);
 }
 
 #[test]
@@ -2600,8 +2600,8 @@ fn a_lock_enabled_create_writes_enabled_and_field_64_with_its_event_in_the_creat
     assert_eq!(ev.commit_id, commit(0x50).as_bytes().to_vec());
     assert_eq!(ev.trace_id, vec![0x7E; 16]);
     assert_eq!(ev.policy_generation, 4);
-    // the plain create's 20 rows, the event and its partition head
-    assert_eq!(mem.snapshot().len(), 22);
+    // the plain create's 21 rows, the event and its partition head
+    assert_eq!(mem.snapshot().len(), 23);
 }
 
 /// S4.6 Object Lock slice 2, PutObjectLockConfiguration. ALLOW: on an Enabled bucket the decision sees the record's

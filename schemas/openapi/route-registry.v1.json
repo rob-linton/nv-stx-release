@@ -2796,6 +2796,56 @@
       }
     },
     {
+      "operation": "namespaces.restores.validate",
+      "method": "POST",
+      "path_template": "/v1/namespaces/{namespace_id}/restores/{restore_id}/validate",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "backup" },
+      "action": { "fixed": "mgmt:namespaces.restores.validate" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B22",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 158,
+      "response_schema": "RestoreView",
+      "openapi": {
+        "summary": "Validate a planned restore of the namespace (S4.18 T4-2; SEAM-24 §3.14.2, §3.14.3 V1-V6, §3.18; SEAM-17 §3.2 ProductDispatch(Backup), CP-005 forwarding metadata.restore.validate). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only: a caller that is not the tenant's active root, a restore of another namespace and an unknown restore are the same 404, and nothing is read or written. Storage re-reads the same three repository objects and the kernel re-checks the plan (V1, V2, V4 under current floors) and runs V3 (the backup's profile version is the target's and the target is a baseline namespace), V5 (no key dependency) and V6 (storage's own admission). One transaction writes the restore validated, or failed with the refusal's registered code (a changed plan digest or a checkpoint no longer accepted is BAK_REPOSITORY_INTEGRITY), with its T1 audit row and idempotency record. A restore that is not planned is 409 BAK_RESTORE_STATE_CONFLICT; storage without current admission is 403 BAK_TARGET_NOT_ADMITTED and a read the repository could not answer is 503, each with nothing written. Idempotency-Key is required; a replay answers the first 200 before anything is read",
+        "success": { "status": 200, "description": "The restore, validated or failed" },
+        "problems": [400, 401, 403, 404, 409, 421, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "namespaces.restores.start",
+      "method": "POST",
+      "path_template": "/v1/namespaces/{namespace_id}/restores/{restore_id}/start",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "backup" },
+      "action": { "fixed": "mgmt:namespaces.restores.start" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B22",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 159,
+      "response_schema": "RestoreView",
+      "openapi": {
+        "summary": "Start, or resume, staging a validated restore of the namespace (S4.18 T4-2; SEAM-24 §3.14.2, §3.18; SEAM-17 §3.2 ProductDispatch(Backup), CP-005 forwarding metadata.restore.start). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only: a caller that is not the tenant's active root, a restore of another namespace and an unknown restore are the same 404. One transaction moves a validated restore to staging at stage generation 1, or a staging restore to the next generation (which fences every staging writer still holding the old one), with its T1 audit row and idempotency record; no data is staged yet. A restore that is neither validated nor staging is 409 BAK_RESTORE_STATE_CONFLICT and nothing is written. Idempotency-Key is required; a replay answers the first 202 and does not move the generation",
+        "success": { "status": 202, "description": "The restore, staging, with its stage generation" },
+        "problems": [400, 401, 403, 404, 409, 421, 500, 501, 503]
+      }
+    },
+    {
       "operation": "namespaces.backups.export",
       "method": "POST",
       "path_template": "/v1/namespaces/{namespace_id}/backups/{checkpoint_id}/export",

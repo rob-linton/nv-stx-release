@@ -449,3 +449,102 @@ fn the_get_and_abort_forward_the_restore() {
         "ERR_DEPENDENCY_UNAVAILABLE"
     );
 }
+
+/// S4.18 T4-2 ALLOW: the validate forwards one `metadata.restore.validate` and the start one `metadata.restore.start`,
+/// each with field 9 and `{restore_id}`, and passes its audited 200 or 202 through.
+#[test]
+fn s418_t42_the_validate_and_start_forward_the_restore() {
+    for (op, inner_op, status) in [
+        (
+            OPERATION_VALIDATE,
+            dispatch::OPERATION_RESTORE_VALIDATE,
+            200,
+        ),
+        (OPERATION_START, dispatch::OPERATION_RESTORE_START, 202),
+    ] {
+        let f =
+            Fwd::new(move || answered(status, br#"{"state":"staging"}"#.to_vec(), t1(TENANT, NS)));
+        let req = restore_request(op, &rd_text());
+        let r = if op == OPERATION_VALIDATE {
+            validate(&req, &f)
+        } else {
+            start(&req, &f)
+        };
+        assert_eq!(r.status, status, "{op}");
+        assert_eq!(r.audit_ref, t1(TENANT, NS));
+        let seen = f.seen.borrow();
+        let [inner] = seen.as_slice() else {
+            panic!("{op}: {}", seen.len())
+        };
+        assert_eq!(inner.operation, inner_op);
+        assert_eq!(inner.idempotency, req.idempotency);
+        let b: serde_json::Value = serde_json::from_slice(&inner.body).unwrap();
+        assert_eq!(b, serde_json::json!({ "restore_id": rd_text() }));
+    }
+}
+
+/// S4.18 T4-2 DENY: a caller of another tenant and a restore text of another kind are the concealed 404, a missing key
+/// is `ERR_MALFORMED_MESSAGE`, each with nothing forwarded; storage's 409 passes through; a 2xx without this
+/// namespace's T1 audit reference, or no answer, is `ERR_OUTCOME_UNKNOWN`.
+#[test]
+fn s418_t42_validate_and_start_refusals() {
+    let run = |op: &str, req: &DispatchRequest, f: &Fwd| {
+        if op == OPERATION_VALIDATE {
+            validate(req, f)
+        } else {
+            start(req, f)
+        }
+    };
+    for (op, status) in [(OPERATION_VALIDATE, 200), (OPERATION_START, 202)] {
+        let f = Fwd::new(move || answered(status, Vec::new(), t1(TENANT, NS)));
+        let mut foreign = restore_request(op, &rd_text());
+        foreign.principal = Some(principal([0x62; 16]));
+        assert_eq!(run(op, &foreign, &f).status, 404, "{op}");
+        assert_eq!(
+            run(op, &restore_request(op, &policy_text()), &f).status,
+            404,
+            "{op}"
+        );
+        let mut keyless = restore_request(op, &rd_text());
+        keyless.idempotency = None;
+        assert_eq!(
+            code_of(&run(op, &keyless, &f)),
+            "ERR_MALFORMED_MESSAGE",
+            "{op}"
+        );
+        assert!(f.seen.borrow().is_empty(), "{op}");
+        // storage's refusal passes through unchanged
+        let conflict = DispatchResponse {
+            status: 409,
+            body: br#"{"code":"state_conflict","detail_code":"BAK_RESTORE_STATE_CONFLICT"}"#
+                .to_vec(),
+            etag_revision: None,
+            audit_ref: Vec::new(),
+        };
+        let c2 = conflict.clone();
+        let f = Fwd::new(move || Forwarded::Answered(c2.clone()));
+        let r = run(op, &restore_request(op, &rd_text()), &f);
+        assert_eq!((r.status, &r.body), (409, &conflict.body), "{op}");
+        // a 2xx of another namespace's audit, none, or no answer is never a success
+        let cases: [(Answer, &str); 3] = [
+            (
+                Box::new(move || answered(status, Vec::new(), t1(TENANT, [0x82; 16]))),
+                "ERR_OUTCOME_UNKNOWN",
+            ),
+            (
+                Box::new(move || answered(status, Vec::new(), Vec::new())),
+                "ERR_OUTCOME_UNKNOWN",
+            ),
+            (Box::new(|| Forwarded::Unknown), "ERR_OUTCOME_UNKNOWN"),
+        ];
+        for (answer, want) in cases {
+            let f = Fwd {
+                seen: RefCell::new(Vec::new()),
+                answer,
+            };
+            let r = run(op, &restore_request(op, &rd_text()), &f);
+            assert_ne!(r.status, status, "{op}");
+            assert_eq!(code_of(&r), want, "{op}");
+        }
+    }
+}

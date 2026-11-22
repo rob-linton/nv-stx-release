@@ -539,11 +539,14 @@ fn s432_s4_a_peer_failing_mid_stage_is_abandoned_and_re_placed_once() {
     for e in &eligible {
         health.add_peer(*e);
     }
-    let mut plan = CopyPlan::new(&[
-        CopyTarget::Local([0xEE; 16]),
-        CopyTarget::Peer(node(bad.node)),
-        CopyTarget::Peer(node(good.node)),
-    ])
+    let mut plan = CopyPlan::new(
+        node(COORD),
+        &[
+            CopyTarget::Local([0xEE; 16]),
+            CopyTarget::Peer(node(bad.node)),
+            CopyTarget::Peer(node(good.node)),
+        ],
+    )
     .unwrap();
     let recs = records();
     let sc = scope();
@@ -611,10 +614,13 @@ fn s432_s4_a_peer_failing_mid_stage_is_abandoned_and_re_placed_once() {
             .collect(),
         dials: Vec::new(),
     };
-    let mut plan = CopyPlan::new(&[
-        CopyTarget::Local([0xEE; 16]),
-        CopyTarget::Peer(node(lone_bad.node)),
-    ])
+    let mut plan = CopyPlan::new(
+        node(COORD),
+        &[
+            CopyTarget::Local([0xEE; 16]),
+            CopyTarget::Peer(node(lone_bad.node)),
+        ],
+    )
     .unwrap();
     let mut health = PeerHealth::new(Tuning::default());
     health.add_peer(node(lone_bad.node));
@@ -673,10 +679,13 @@ fn s432_s4_an_open_breaker_keeps_the_peer_out_of_later_puts() {
     let mut mint = mint_on(allocs(&[&bad, &good]));
     for put in 0..4 {
         conn.dials.clear();
-        let mut plan = CopyPlan::new(&[
-            CopyTarget::Local([0xEE; 16]),
-            CopyTarget::Peer(node(bad.node)),
-        ])
+        let mut plan = CopyPlan::new(
+            node(COORD),
+            &[
+                CopyTarget::Local([0xEE; 16]),
+                CopyTarget::Peer(node(bad.node)),
+            ],
+        )
         .unwrap();
         let out = stage_peer_slots(
             &mut plan,
@@ -739,8 +748,11 @@ fn s432_s4_a_needs_s2b_probe_does_not_wedge_a_half_open_peer() {
     big.payload_sha256 = sha(&big.payload);
     big.logical_length = big.payload.len() as u64;
     for (recs, want_held) in [(vec![big], false), (records(), true)] {
-        let mut plan =
-            CopyPlan::new(&[CopyTarget::Local([0xEE; 16]), CopyTarget::Peer(p)]).unwrap();
+        let mut plan = CopyPlan::new(
+            node(COORD),
+            &[CopyTarget::Local([0xEE; 16]), CopyTarget::Peer(p)],
+        )
+        .unwrap();
         let out = stage_peer_slots(
             &mut plan,
             &eligible,
@@ -832,4 +844,250 @@ fn s432_s4_an_over_bound_stage_needs_s2b_and_is_never_sent() {
     );
     assert_eq!(got, Err(StageError::NeedsS2b));
     assert!(s.calls.is_empty(), "nothing sent");
+}
+
+// ---- S4.32 S5 prerequisite MED-3: one PUT deadline across slots, attempts and abandons ----
+
+/// One PEER call a [`Slow`] peer saw: its method, the shared clock when it arrived, and the deadline it was given.
+type Seen = (u32, u64, u64);
+
+/// MED-3's peer, on a clock shared with the coordinator (no sleeps): each `StageProtected` either hangs, spending its
+/// whole deadline and answering nothing (`answer_after_ms` `None`), or is refused `FAILED` after `answer_after_ms`; an
+/// `AbandonStage` answers in 1 ms. Every call is logged.
+struct Slow {
+    peer: [u8; 16],
+    clock: std::rc::Rc<std::cell::Cell<u64>>,
+    answer_after_ms: Option<u64>,
+    key: SessionCapKey,
+    log: std::rc::Rc<std::cell::RefCell<Vec<Seen>>>,
+}
+
+impl PeerCall for Slow {
+    fn peer_node(&self) -> NodeId {
+        node(self.peer)
+    }
+    fn cap_key(&self) -> &SessionCapKey {
+        &self.key
+    }
+    fn negotiated(&self) -> FeatureSet {
+        negotiated()
+    }
+    fn call(
+        &mut self,
+        env: &proto::Envelope,
+        deadline_ms: u64,
+    ) -> Result<proto::ResponseEnvelope, CallError> {
+        let at = self.clock.get();
+        self.log.borrow_mut().push((env.method, at, deadline_ms));
+        if env.method != method::STAGE_PROTECTED {
+            self.clock.set(at + 1);
+            return Ok(proto::ResponseEnvelope {
+                status: RpcStatus::Ok.to_wire(),
+                error: None,
+                required: None,
+                body: Some(Resp::StageAbandoned(pp::StageAbandoned { abandoned: 1 })),
+            });
+        }
+        match self.answer_after_ms {
+            Some(d) if d < deadline_ms => {
+                self.clock.set(at + d);
+                Ok(proto::ResponseEnvelope {
+                    status: RpcStatus::Failed.to_wire(),
+                    error: Some(
+                        nv_stx_errors::NvStxError::builder(nv_stx_errors::err::ERR_INTERNAL)
+                            .build()
+                            .to_status()
+                            .into(),
+                    ),
+                    required: None,
+                    body: None,
+                })
+            }
+            _ => {
+                self.clock.set(at + deadline_ms);
+                Err(CallError::Deadline)
+            }
+        }
+    }
+}
+
+struct SlowConnector {
+    sessions: HashMap<[u8; 16], Slow>,
+}
+
+impl PeerConnector for SlowConnector {
+    fn session(&mut self, n: NodeId) -> Result<&mut dyn PeerCall, CallError> {
+        self.sessions
+            .get_mut(n.as_bytes())
+            .map(|s| s as &mut dyn PeerCall)
+            .ok_or(CallError::Unreachable)
+    }
+    fn drop_session(&mut self, _: &NodeId) {}
+}
+
+/// The coordinator side of a PUT of `peers` (node, answer_after_ms), every peer eligible and one slot each, staged
+/// under `put_deadline_ms` from clock 1 000: the outcomes, the clock at the end, the calls the peers saw and the
+/// breaker state.
+fn slow_put(
+    peers: &[([u8; 16], Option<u64>)],
+    put_deadline_ms: u64,
+) -> (Vec<SlotOutcome>, u64, Vec<Seen>, PeerHealth) {
+    let clock = std::rc::Rc::new(std::cell::Cell::new(1_000u64));
+    let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut conn = SlowConnector {
+        sessions: peers
+            .iter()
+            .map(|(n, after)| {
+                (
+                    *n,
+                    Slow {
+                        peer: *n,
+                        clock: std::rc::Rc::clone(&clock),
+                        answer_after_ms: *after,
+                        key: key(),
+                        log: std::rc::Rc::clone(&log),
+                    },
+                )
+            })
+            .collect(),
+    };
+    let eligible: Vec<NodeId> = peers.iter().map(|(n, _)| node(*n)).collect();
+    let mut health = PeerHealth::new(Tuning::default());
+    for e in &eligible {
+        health.add_peer(*e);
+    }
+    let mut targets = vec![CopyTarget::Local([0xEE; 16])];
+    targets.extend(eligible.iter().map(|n| CopyTarget::Peer(*n)));
+    let mut plan = CopyPlan::new(node(COORD), &targets).unwrap();
+    let recs = records();
+    let sc = scope();
+    let c = std::rc::Rc::clone(&clock);
+    let mut now = move || c.get();
+    let mut mint = |m: &MintFor<'_>| {
+        Some(Minted {
+            stage_id: [m.node.as_bytes()[0]; 16],
+            allocation: [0xA5; 16],
+            capability: vec![0x01],
+        })
+    };
+    let out = stage_peer_slots(
+        &mut plan,
+        &eligible,
+        &mut health,
+        &mut now,
+        &mut conn,
+        &mut mint,
+        &SlotRequest {
+            scope: &sc,
+            placement_generation: 1,
+            topology_generation: 1,
+            records: &recs,
+            put_deadline_ms,
+        },
+    );
+    let log = log.borrow().clone();
+    (out, clock.get(), log, health)
+}
+
+/// DENY (MED-3, design §3.5): two hung peer slots of one PUT run one after another, each with a ~2 s slot deadline,
+/// under a 3 s PUT deadline. Together they never outlast it: the first slot gets its full slot deadline, the second
+/// only what is left, the first slot's abandon runs inside the remainder, and no call of the PUT (stage or abandon)
+/// has a deadline reaching past the PUT's end. The first peer's timeout counts against its breaker; the second's, cut
+/// short by the PUT's own budget, does not (no health signal).
+#[test]
+fn s432_put_deadline_spans_slots() {
+    let (a, b) = ([0x71; 16], [0x72; 16]);
+    let (out, end, log, health) = slow_put(&[(a, None), (b, None)], 3_000);
+    let put_end = 1_000 + 3_000;
+    assert!(
+        matches!(
+            &out[..],
+            [
+                SlotOutcome::Failed {
+                    slot: 1,
+                    error: StageError::Call(CallError::Deadline)
+                },
+                SlotOutcome::Failed {
+                    slot: 2,
+                    error: StageError::Call(CallError::Deadline)
+                }
+            ]
+        ),
+        "{out:?}"
+    );
+    assert!(
+        end <= put_end,
+        "the slots together never outlast the PUT deadline: ended at {end}, deadline {put_end}"
+    );
+    for (m, at, d) in &log {
+        assert!(
+            at + d <= put_end,
+            "a call (method {m}) at {at} with deadline {d} reaches past the PUT's end {put_end}: {log:?}"
+        );
+    }
+    let stages: Vec<&Seen> = log
+        .iter()
+        .filter(|(m, _, _)| *m == method::STAGE_PROTECTED)
+        .collect();
+    assert_eq!(stages.len(), 2, "{log:?}");
+    assert_eq!(stages[0].2, 2_000, "the first slot: its own slot deadline");
+    assert!(
+        stages[1].2 < 2_000,
+        "the second slot: only what was left, {log:?}"
+    );
+    assert_eq!(health.failures(&node(a)), 1, "a full slot deadline missed");
+    assert_eq!(
+        health.failures(&node(b)),
+        0,
+        "a deadline the PUT's own budget cut short is not the peer's failure"
+    );
+}
+
+/// DENY (MED-3; #3672 review L1): an `AbandonStage` gets no fresh budget of its own. A peer that refuses after 1.2 s of
+/// a 1.5 s PUT gets its abandon with the 0.3 s left, never a second full deadline; a peer that hangs through the whole
+/// PUT deadline gets no abandon at all (nothing is left; its records stay orphans for the reclaimer). Either way no
+/// call reaches past the PUT's end.
+#[test]
+fn s432_abandon_stays_inside_put_deadline() {
+    let p = [0x73; 16];
+    let put_end = 1_000 + 1_500;
+    // refused after 1.2 s: the abandon gets the rest
+    let (out, end, log, _) = slow_put(&[(p, Some(1_200))], 1_500);
+    assert!(
+        matches!(
+            &out[..],
+            [SlotOutcome::Failed {
+                slot: 1,
+                error: StageError::Refused(RpcStatus::Failed, _)
+            }]
+        ),
+        "{out:?}"
+    );
+    assert_eq!(
+        log,
+        vec![
+            (method::STAGE_PROTECTED, 1_000, 1_500),
+            (method::ABANDON_STAGE, 2_200, 300)
+        ],
+        "the abandon runs inside the 300 ms left"
+    );
+    assert!(end <= put_end);
+    // hung through the whole deadline: nothing left, no abandon sent
+    let (out, end, log, _) = slow_put(&[(p, None)], 1_500);
+    assert!(
+        matches!(
+            &out[..],
+            [SlotOutcome::Failed {
+                slot: 1,
+                error: StageError::Call(CallError::Deadline)
+            }]
+        ),
+        "{out:?}"
+    );
+    assert_eq!(
+        log,
+        vec![(method::STAGE_PROTECTED, 1_000, 1_500)],
+        "no abandon past the PUT deadline"
+    );
+    assert_eq!(end, put_end);
 }

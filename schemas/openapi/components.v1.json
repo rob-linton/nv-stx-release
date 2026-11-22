@@ -3939,8 +3939,8 @@
       "RestoreView": {
         "type": "object",
         "additionalProperties": false,
-        "description": "One restore as the kernel holds it (S4.18 T4-1, API-B22; SEAM-24 §3.14.2 RestoreRecord): state; source (the policy, the resolved checkpoint sequence as a decimal string and, once planned, the sealed checkpoint and its manifest digest); target mode; the plan digest (hex) once planned; failure.code (a registered SEAM-20 code name) exactly when failed; dependencies (each list empty unless a later slice fills it; unsupported_schemas names what V4 refused); the trust anchor only as trust_anchor_fingerprint, the SHA-256 of its SubjectPublicKeyInfo DER (never the key)",
-        "required": ["restore_id", "state", "source", "mode", "dependencies", "trust_anchor_fingerprint"],
+        "description": "One restore as the kernel holds it (S4.18 T4-1, API-B22; SEAM-24 §3.14.2 RestoreRecord): state; source (the policy, the resolved checkpoint sequence as a decimal string and, once planned, the sealed checkpoint and its manifest digest); target mode; the plan digest (hex) once planned; failure.code (a registered SEAM-20 code name) exactly when failed; dependencies (each list empty unless a later slice fills it; unsupported_schemas names what V4 refused); the trust anchor only as trust_anchor_fingerprint, the SHA-256 of its SubjectPublicKeyInfo DER (never the key); stage_generation (S4.18 T4-2), a decimal string: 0 until the restore is started, then the generation each start moved it to (a resume fences every staging writer of an older one)",
+        "required": ["restore_id", "state", "source", "mode", "dependencies", "trust_anchor_fingerprint", "stage_generation"],
         "properties": {
           "restore_id": { "type": "string", "pattern": "^rd_[0-9a-hjkmnp-tv-z]{26}$" },
           "state": { "type": "string", "enum": ["planning", "planned", "validated", "staging", "staged", "verified", "promoting", "completed", "failed", "aborted"] },
@@ -3975,7 +3975,8 @@
               "unsupported_schemas": { "type": "array", "maxItems": 64, "items": { "type": "string", "minLength": 1, "maxLength": 128 } }
             }
           },
-          "trust_anchor_fingerprint": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+          "trust_anchor_fingerprint": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "stage_generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }
         }
       },
       "BackupPolicyVerify": {

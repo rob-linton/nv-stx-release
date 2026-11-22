@@ -839,12 +839,15 @@ fn a_bad_allowlist_entry_fails_the_contract() {
         allow.push(extra);
         assert_eq!(contract::check(&served, COMMANDS, &allow), [want]);
     }
-    // an existing entry with its reason emptied, its slice dropped, or listed twice
+    // an existing entry with its reason emptied, its slice dropped, or listed twice. Since S2.19's test-clock row typed
+    // the last two pending dev operations no entry is pending_slice, so the first entry is made one (a later slice's
+    // entry for a served operation) before its slice is dropped
     let first = ALLOWLIST
         .iter()
         .position(|a| a.reason == Reason::PendingSlice)
-        .unwrap();
+        .unwrap_or(0);
     let mut allow = ALLOWLIST.to_vec();
+    allow[first].reason = Reason::PendingSlice;
     allow[first].why = " ";
     allow[first].until = None;
     allow.push(ALLOWLIST[first]);
@@ -896,6 +899,71 @@ fn a_bad_command_fails_the_contract() {
             "uncovered: Registry system.plugin_installations.create has no command and no allowlist entry",
             "uncovered: Registry system.plugin_installations.revoke has no command and no allowlist entry",
             "uncovered: Registry system.plugin_installations.update has no command and no allowlist entry",
+        ]
+    );
+}
+
+/// S2.19's test-clock row (SEAM-06 test-clock slice (c)): the dev OpenAPI's two test-clock operations are typed as
+/// `console dev sessions test-clock get|set`, over the console. ALLOW: each has exactly that command and no allowlist
+/// entry. DENY: their old pending-slice entries back on the allowlist fail the contract ("has a command now"), and the
+/// two commands removed leave both operations uncovered.
+#[test]
+fn the_test_clock_operations_have_their_console_commands() {
+    let served = Served::real().unwrap();
+    let ops = [
+        (
+            "dev.sessions.cards.test_clock.get",
+            "console.dev.sessions.test-clock.get",
+        ),
+        (
+            "dev.sessions.cards.test_clock.set",
+            "console.dev.sessions.test-clock.set",
+        ),
+    ];
+    for (op, id) in ops {
+        assert!(served.dev.contains(op), "{op} is a dev OpenAPI operation");
+        let typed: Vec<&str> = COMMANDS
+            .iter()
+            .filter(|c| c.ops.contains(&Op::Dev(op)))
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(typed, [id], "{op}");
+        let c = COMMANDS.iter().find(|c| c.id == id).unwrap();
+        assert_eq!(c.transport, Transport::Console, "{id}");
+        assert!(
+            !ALLOWLIST
+                .iter()
+                .any(|a| a.source == Source::Dev && a.op == op),
+            "{op} has a command: no allowlist entry"
+        );
+    }
+    let mut allow = ALLOWLIST.to_vec();
+    for (op, _) in ops {
+        allow.push(Allow {
+            source: Source::Dev,
+            op,
+            reason: Reason::PendingSlice,
+            until: Some("a later slice"),
+            why: "a /dev/v1 operation with no console dev verb yet",
+        });
+    }
+    assert_eq!(
+        contract::check(&served, COMMANDS, &allow),
+        [
+            "allowlist: Dev dev.sessions.cards.test_clock.get has a command now: remove its entry",
+            "allowlist: Dev dev.sessions.cards.test_clock.set has a command now: remove its entry",
+        ]
+    );
+    let without: Vec<Command> = COMMANDS
+        .iter()
+        .filter(|c| !ops.iter().any(|(_, id)| *id == c.id))
+        .copied()
+        .collect();
+    assert_eq!(
+        contract::check(&served, &without, ALLOWLIST),
+        [
+            "uncovered: Dev dev.sessions.cards.test_clock.get has no command and no allowlist entry",
+            "uncovered: Dev dev.sessions.cards.test_clock.set has no command and no allowlist entry",
         ]
     );
 }

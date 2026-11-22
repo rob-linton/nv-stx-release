@@ -921,6 +921,32 @@ impl Flat {
                     f.s(&format!("{p}code"), &x.code);
                     f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
                 }
+                Some(Details::BakRestoreValidated(x)) => {
+                    let p = f.m("details.bak_restore_validated");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}restore_id"), &x.restore_id);
+                    f.b(&format!("{p}policy_id"), &x.policy_id);
+                    f.u(&format!("{p}seq"), x.seq);
+                    f.b(&format!("{p}checkpoint_id"), &x.checkpoint_id);
+                    f.b(&format!("{p}plan_digest"), &x.plan_digest);
+                    f.u(&format!("{p}profile_version"), x.profile_version);
+                    f.u(&format!("{p}objects_read"), u64::from(x.objects_read));
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                }
+                Some(Details::BakRestoreStarted(x)) => {
+                    let p = f.m("details.bak_restore_started");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}restore_id"), &x.restore_id);
+                    f.b(&format!("{p}policy_id"), &x.policy_id);
+                    f.u(&format!("{p}from_state"), u64::from(x.from_state));
+                    f.u(&format!("{p}stage_generation"), x.stage_generation);
+                    f.b(&format!("{p}plan_digest"), &x.plan_digest);
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                }
                 Some(Details::MgtNamespaceLimitsUpdated(x)) => {
                     let p = f.m("details.mgt_namespace_limits_updated");
                     if let Some(c) = &x.common {

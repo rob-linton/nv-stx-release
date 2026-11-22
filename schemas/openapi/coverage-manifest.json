@@ -1014,13 +1014,16 @@
       "notes": [
         "POST /v1/namespaces/{namespace_id}/restores, GET /v1/namespaces/{namespace_id}/restores/{restore_id} and POST /v1/namespaces/{namespace_id}/restores/{restore_id}/abort (namespaces.restores.create, .get, .abort, S4.18 T4-1): ProductDispatch(Backup) at cluster authority only;",
         "CP-005 forwards metadata.restore.create (storage reads the seal, the manifest and the repository descriptor of the policy's own repository, the kernel plans V1/V2/V4 and CP-019 writes the restore planned or failed in one transaction), metadata.restore.get and metadata.restore.abort.",
-        "The feature stays planned until validation, staging and promotion land.",
-        "Planned: validate, stage, verify, promote, fence evidence, imports, disaster promotion and replacement."
+        "POST /v1/namespaces/{namespace_id}/restores/{restore_id}/validate and POST /v1/namespaces/{namespace_id}/restores/{restore_id}/start (namespaces.restores.validate, .start, S4.18 T4-2): CP-005 forwards metadata.restore.validate (storage re-reads the three objects, the kernel runs V1-V6 and CP-019 writes the restore validated or failed) and metadata.restore.start (Validated or Staging to Staging at the next stage generation); abort now also stops a validated or staging restore.",
+        "The feature stays planned until staging, verification and promotion land.",
+        "Planned: stage, verify, promote, fence evidence, imports, disaster promotion and replacement."
       ],
       "operations": [
         "namespaces.restores.abort",
         "namespaces.restores.create",
-        "namespaces.restores.get"
+        "namespaces.restores.get",
+        "namespaces.restores.start",
+        "namespaces.restores.validate"
       ],
       "requirement_refs": [
         "COV API-B22"
@@ -1033,6 +1036,11 @@
         "s418_t41_allow_the_owners_create_plans_reading_exactly_the_three_objects",
         "s418_t41_deny_non_owner_foreign_tenant_other_policy_concealed_reads_nothing",
         "s418_t41_m3_create_get_abort_through_cp005_and_storage",
+        "s418_t42_a_restore_validate_or_start_is_relayed_only_inside_its_own_route",
+        "s418_t42_allow_the_owners_validate_reads_exactly_the_three_objects",
+        "s418_t42_deny_non_owner_foreign_tenant_validate_and_start_concealed_reads_nothing",
+        "s418_t42_m3_validate_start_abort_through_cp005_and_storage",
+        "s418_t42_the_validate_and_start_forward_the_restore",
         "the_restores_rows_are_cluster_backup_dispatches"
       ],
       "title": "restore, disaster promotion and replacement"

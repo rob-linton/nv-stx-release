@@ -978,3 +978,122 @@ fn early_windows_post_before_accepted_and_accepted_names_k() {
         Ok(Step::Reselect)
     );
 }
+
+/// S1.16 (G4 PR-2): a gated Complete's `Accepted` (no body terms) and its body-less permit.
+fn accepted_complete() -> Accepted {
+    Accepted {
+        exec: Some(exec_ref()),
+        commit_id: COMMIT.to_vec(),
+        ..Accepted::default()
+    }
+}
+
+fn complete_permit(upload: &[u8], generation: &[u8]) -> FinalValidationPermit {
+    FinalValidationPermit {
+        target: Some(PermitTarget {
+            kind: Some(permit_target::Kind::Complete(PermitComplete {
+                commit_id: COMMIT.to_vec(),
+                upload_id: upload.to_vec(),
+                generation: generation.to_vec(),
+            })),
+        }),
+        digest: Some(Digest {
+            alg: exec::DIGEST_SHA256,
+            value: exec::COMPLETE_PERMIT_SHA256.to_vec(),
+        }),
+        content_md5: exec::COMPLETE_PERMIT_MD5.to_vec(),
+        validated: 0,
+        ..permit(0)
+    }
+}
+
+fn complete_committed(commit: &[u8]) -> Completed {
+    completed(outcome::Kind::Committed(CommittedOutcome {
+        public_version_id: Vec::new(),
+        ..committed(commit)
+    }))
+}
+
+/// CT-RPC-14 (unit part), S1.16 G4 PR-2. ALLOW: a gated Complete takes one `Accepted`, sends one signed
+/// `PermitComplete` that ends its half, and completes only for the `Accepted` commit; a session lost after the permit is
+/// uncertain (a `Reconcile` naming that commit), before it nothing was published. DENY: a second `Accepted`, an
+/// `Accepted` with a body term, a permit for another generation or a PUT's permit, and a `Completed` for another
+/// commit. PRESERVE: an ungated Complete still completes straight from `Dispatched`.
+#[test]
+fn ct_rpc_14_a_gated_complete_takes_one_accepted_then_its_permit() {
+    let gen_ = GEN.to_vec();
+    let fresh = || dispatched(Operation::complete(scope(), gen_.clone()));
+    let mut op = fresh();
+    assert_eq!(
+        op.on_complete_accepted(&accepted_complete()),
+        Ok(Step::Continue)
+    );
+    assert_eq!(op.commit_id(), Some(COMMIT.as_slice()));
+    assert!(
+        op.clone()
+            .on_complete_accepted(&accepted_complete())
+            .is_err(),
+        "DENY: a second Accepted"
+    );
+    assert!(
+        op.clone()
+            .on_completed(&complete_committed(&COMMIT))
+            .is_err(),
+        "DENY: Completed before the permit"
+    );
+    for (p, why) in [
+        (complete_permit(&UPLOAD, &[0x78; 16]), "another generation"),
+        (permit(0), "a PUT's permit"),
+    ] {
+        assert!(
+            op.clone().complete_permit(p, &key()).is_err(),
+            "DENY: {why}"
+        );
+    }
+    let Ok(Step::Send(events)) = op.complete_permit(complete_permit(&UPLOAD, &GEN), &key()) else {
+        panic!("the permit is sent");
+    };
+    assert_eq!(events.len(), 1, "the permit alone");
+    let Some(stream_event::Event::FinalValidationPermit(p)) = &events[0].event else {
+        panic!("a permit event");
+    };
+    assert!(p.auth.is_some(), "signed");
+    assert_eq!(op.state(), State::PermitSent);
+    assert!(
+        op.clone()
+            .on_completed(&complete_committed(&[0xC1; 16]))
+            .is_err(),
+        "DENY: another commit"
+    );
+    let Ok(Step::Reconcile(r)) = op.clone().session_lost() else {
+        panic!("a cut after the permit is uncertain");
+    };
+    assert_eq!(r.commit_id, COMMIT.to_vec());
+    assert!(r.fence_if_unpublished);
+    assert!(matches!(
+        op.on_completed(&complete_committed(&COMMIT)),
+        Ok(Step::Done(outcome::Kind::Committed(_)))
+    ));
+    // before the permit: nothing published, never a reconcile
+    let mut early = fresh();
+    early
+        .on_complete_accepted(&accepted_complete())
+        .expect("accepted");
+    assert_eq!(
+        early.session_lost(),
+        Ok(Step::Fail(Failure::SessionLostBeforePermit))
+    );
+    // DENY: an Accepted with a body term (a PUT's, carrying its payload token)
+    assert!(fresh().on_complete_accepted(&accepted_put()).is_err());
+    // DENY: only a Complete takes it
+    assert!(
+        dispatched_put()
+            .on_complete_accepted(&accepted_complete())
+            .is_err()
+    );
+    // PRESERVE: the ungated Complete is unary, as before
+    assert!(matches!(
+        fresh().on_completed(&complete_committed(&[0xC1; 16])),
+        Ok(Step::Done(outcome::Kind::Committed(_)))
+    ));
+}

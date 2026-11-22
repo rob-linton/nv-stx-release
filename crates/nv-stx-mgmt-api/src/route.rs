@@ -534,15 +534,17 @@ mod tests {
     /// S4.18 T4-1c (nv-stx3's SEAM-17 ruling R2 and R7): `POST N/restores` (keyed, a 1024-byte JSON body, audited as
     /// 149), `GET N/restores/{restore_id}` (a read: no key, no audit) and `POST N/restores/{restore_id}/abort` (keyed, no
     /// body, audited as 150) are CP-005's (`backup`), at cluster authority only; each binds its own inner metadata
-    /// operation and the others' are refused inside it.
+    /// operation and the others' are refused inside it. T4-2 adds `POST N/restores/{restore_id}/validate` (audited as
+    /// 158) and `POST N/restores/{restore_id}/start` (audited as 159), both keyed with no body.
     #[test]
     fn the_restores_rows_are_cluster_backup_dispatches() {
         use crate::discovery::ProviderRole;
         use crate::dispatch::{
             OPERATION_BACKUP_OPEN, OPERATION_BACKUPS_CREATE, OPERATION_RESTORE_ABORT,
-            OPERATION_RESTORE_CREATE, OPERATION_RESTORE_GET, OPERATION_RESTORES_ABORT,
-            OPERATION_RESTORES_CREATE, OPERATION_RESTORES_GET, RESTORE_CREATE_MAX_BODY_BYTES,
-            inner_operation_allowed as ok,
+            OPERATION_RESTORE_CREATE, OPERATION_RESTORE_GET, OPERATION_RESTORE_START,
+            OPERATION_RESTORE_VALIDATE, OPERATION_RESTORES_ABORT, OPERATION_RESTORES_CREATE,
+            OPERATION_RESTORES_GET, OPERATION_RESTORES_START, OPERATION_RESTORES_VALIDATE,
+            RESTORE_CREATE_MAX_BODY_BYTES, inner_operation_allowed as ok,
         };
         let ns = "ns_01h00000000000000000000000";
         let rd = "rd_01h00000000000000000000000";
@@ -558,7 +560,15 @@ mod tests {
         let (a, ps) = resolve("POST", &abort_path).unwrap();
         assert_eq!(a.operation.0, OPERATION_RESTORES_ABORT);
         assert_eq!(ps, vec![("namespace_id", ns), ("restore_id", rd)]);
-        for r in [c, g, a] {
+        let validate_path = format!("/v1/namespaces/{ns}/restores/{rd}/validate");
+        let (v, ps) = resolve("POST", &validate_path).unwrap();
+        assert_eq!(v.operation.0, OPERATION_RESTORES_VALIDATE);
+        assert_eq!(ps, vec![("namespace_id", ns), ("restore_id", rd)]);
+        let start_path = format!("/v1/namespaces/{ns}/restores/{rd}/start");
+        let (s, ps) = resolve("POST", &start_path).unwrap();
+        assert_eq!(s.operation.0, OPERATION_RESTORES_START);
+        assert_eq!(ps, vec![("namespace_id", ns), ("restore_id", rd)]);
+        for r in [c, g, a, v, s] {
             assert_eq!(
                 r.class,
                 RouteClass::ProductDispatch {
@@ -588,15 +598,28 @@ mod tests {
         assert_eq!(a.idempotency, IdempotencyRule::Required);
         assert_eq!(a.audit_code, Some(150));
         assert_eq!(a.body, BodyKind::None);
+        for (r, code) in [(v, 158), (s, 159)] {
+            assert_eq!(r.idempotency, IdempotencyRule::Required);
+            assert_eq!(r.audit_code, Some(code));
+            assert_eq!(r.body, BodyKind::None);
+        }
+        assert!(resolve("GET", &validate_path).is_none());
+        assert!(resolve("GET", &start_path).is_none());
         assert!(resolve("DELETE", &format!("/v1/namespaces/{ns}/restores/{rd}")).is_none());
         // ALLOW: each route's own inner operation
         assert!(ok(OPERATION_RESTORES_CREATE, OPERATION_RESTORE_CREATE));
         assert!(ok(OPERATION_RESTORES_GET, OPERATION_RESTORE_GET));
         assert!(ok(OPERATION_RESTORES_ABORT, OPERATION_RESTORE_ABORT));
+        assert!(ok(OPERATION_RESTORES_VALIDATE, OPERATION_RESTORE_VALIDATE));
+        assert!(ok(OPERATION_RESTORES_START, OPERATION_RESTORE_START));
         // DENY: another route's inner operation, and a bound inner operation outside its route
         assert!(!ok(OPERATION_RESTORES_CREATE, OPERATION_RESTORE_ABORT));
         assert!(!ok(OPERATION_RESTORES_GET, OPERATION_RESTORE_CREATE));
         assert!(!ok(OPERATION_RESTORES_ABORT, OPERATION_RESTORE_GET));
+        assert!(!ok(OPERATION_RESTORES_VALIDATE, OPERATION_RESTORE_START));
+        assert!(!ok(OPERATION_RESTORES_START, OPERATION_RESTORE_VALIDATE));
+        assert!(!ok(OPERATION_RESTORES_ABORT, OPERATION_RESTORE_START));
+        assert!(!ok(OPERATION_RESTORES_VALIDATE, OPERATION_RESTORE_ABORT));
         assert!(!ok(OPERATION_RESTORES_CREATE, OPERATION_BACKUP_OPEN));
         assert!(!ok(OPERATION_BACKUPS_CREATE, OPERATION_RESTORE_CREATE));
         assert!(!ok(

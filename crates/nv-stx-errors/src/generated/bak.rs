@@ -43,6 +43,11 @@ pub const BAK_SCHEMA_UNSUPPORTED: ErrorCode = ErrorCode::registered(DOMAIN, 18);
 /// Source: \[ARCH\] no automatic downgrade into an ordinary namespace (CONF §14 C6 L589; CONF §15.3 L635); SEAM-24 §3.14.3 V3, §3.16 I3 and §6.1 row 19 (unsupported_feature, no); OD-BAK-24; SEAM-20 §3.5 domain 0x18
 pub const BAK_TRUST_CLASS_MISMATCH: ErrorCode = ErrorCode::registered(DOMAIN, 19);
 
+/// The restore target lacks current admission. Kind `permission_denied`.
+///
+/// Source: \[PROPOSED\] SEAM-24 §6.1 row 21 (permission_denied, after_change), §3.14.3 V6 and INV-BAK-24; SEAM-20 §3.5 domain 0x18
+pub const BAK_TARGET_NOT_ADMITTED: ErrorCode = ErrorCode::registered(DOMAIN, 21);
+
 /// The restore cannot make this transition, or another restore of the namespace is open. Kind `state_conflict`.
 ///
 /// Source: \[PROPOSED\] SEAM-24 §6.1 row 24 (state_conflict, no), §3.14.2 (at most one non-terminal restore per namespace; promotion forward-only); SEAM-20 §3.5 domain 0x18
@@ -54,7 +59,7 @@ pub const BAK_RESTORE_STATE_CONFLICT: ErrorCode = ErrorCode::registered(DOMAIN, 
 pub const BAK_IMPORT_NOT_ADMITTED: ErrorCode = ErrorCode::registered(DOMAIN, 25);
 
 /// Registry entries of this domain, sorted by ordinal (active and retired).
-pub(crate) static ENTRIES: [CodeEntry; 8] = [
+pub(crate) static ENTRIES: [CodeEntry; 9] = [
     CodeEntry::new(
         BAK_SNAPSHOT_FENCED,
         "BAK_SNAPSHOT_FENCED",
@@ -125,6 +130,18 @@ pub(crate) static ENTRIES: [CodeEntry; 8] = [
         &[],
         "bak.trust_class_mismatch",
         "The trust class or profile transition is not admitted for this restore or import.",
+        CodeStatus::Active,
+    ),
+    CodeEntry::new(
+        BAK_TARGET_NOT_ADMITTED,
+        "BAK_TARGET_NOT_ADMITTED",
+        ErrorKind::PermissionDenied,
+        RetryClass::AfterChange,
+        &[RetryClass::AfterChange],
+        Effect::None,
+        &[],
+        "bak.target_not_admitted",
+        "The restore target lacks current admission.",
         CodeStatus::Active,
     ),
     CodeEntry::new(

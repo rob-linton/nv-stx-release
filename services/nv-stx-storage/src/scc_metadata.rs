@@ -234,6 +234,17 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             restores::CP_005,
             dispatch::OPERATION_RESTORE_ABORT,
         ),
+        // (S4.18 T4-2) the owner's restore validate and start, relayed by CP-005 only, each inside its own route
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            restores::CP_005,
+            dispatch::OPERATION_RESTORE_VALIDATE,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            restores::CP_005,
+            dispatch::OPERATION_RESTORE_START,
+        ),
         // (S4.18 B3a) the repository read, relayed by CP-005 only inside an open verify; (F1) a `backup-loopback` build
         // only (`dev-gate` implies it)
         #[cfg(feature = "backup-loopback")]
@@ -2260,6 +2271,8 @@ impl MetadataHandler for ProductHandler {
             dispatch::OPERATION_RESTORE_CREATE => self.restore_create(&id, request),
             dispatch::OPERATION_RESTORE_GET => self.restore_get(&id, request),
             dispatch::OPERATION_RESTORE_ABORT => self.restore_abort(&id, request),
+            dispatch::OPERATION_RESTORE_VALIDATE => self.restore_validate(&id, request),
+            dispatch::OPERATION_RESTORE_START => self.restore_start(&id, request),
             #[cfg(feature = "backup-loopback")]
             dispatch::OPERATION_REPOSITORY_GET => self.repository_get(&id, request),
             #[cfg(all(feature = "dev-gate", feature = "data-path"))]

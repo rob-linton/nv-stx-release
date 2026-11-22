@@ -1209,6 +1209,9 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         // S4.18 T4-1c: the restore create and abort (Backup)
         "POST /v1/namespaces/{namespace_id}/restores",
         "POST /v1/namespaces/{namespace_id}/restores/{restore_id}/abort",
+        // S4.18 T4-2: the restore start and validate (Backup)
+        "POST /v1/namespaces/{namespace_id}/restores/{restore_id}/start",
+        "POST /v1/namespaces/{namespace_id}/restores/{restore_id}/validate",
         "POST /v1/namespaces/{namespace_id}/role-binding-revocations",
         "POST /v1/namespaces/{namespace_id}/role-bindings",
         "POST /v1/search",

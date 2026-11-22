@@ -3610,6 +3610,39 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[DS, Arg::pos("node_id")],
         "A session card's hosted provider processes (providers only in this build), relayed from the card.",
     ),
+    // test-clock slice (c) of SEAM-06: the card's development test-clock script
+    console(
+        "console.dev.sessions.test-clock.get",
+        &["console", "dev", "sessions", "test-clock", "get"],
+        &[D("dev.sessions.cards.test_clock.get")],
+        &[DS, Arg::pos("node_id")],
+        "A session card's development test-clock script, relayed from the card.",
+    ),
+    console(
+        "console.dev.sessions.test-clock.set",
+        &["console", "dev", "sessions", "test-clock", "set"],
+        &[D("dev.sessions.cards.test_clock.set")],
+        &[DS, Arg::pos("node_id"), Arg::req("--file", "path")],
+        "Sets a session card's development test-clock script from a JSON file ({offset_ms, uncertainty_ms, steps}; \
+         64-bit members as decimal strings), relayed to the card, which checks its bounds.",
+    )
+    .exits(&[
+        (0, "the card installed the script; its answer is printed"),
+        (
+            2,
+            "the file is unreadable, over 64 KiB or not the script form (nothing sent), or the card refused its bounds \
+             (MGT_FIELD_INVALID)",
+        ),
+        (
+            5,
+            "the concealed 404: no active session of the caller's pins that card",
+        ),
+        (
+            12,
+            "the answer was lost: read the script back with test-clock get before setting it again",
+        ),
+        (13, "no connection: nothing was sent"),
+    ]),
     console(
         "console.dev.sessions.start",
         &["console", "dev", "sessions", "start"],
@@ -4934,6 +4967,8 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("namespaces.restores.create", "RestoreCreated"),
     ("namespaces.restores.get", "RestoreView"),
     ("namespaces.restores.abort", "RestoreView"),
+    ("namespaces.restores.validate", "RestoreView"),
+    ("namespaces.restores.start", "RestoreView"),
     ("namespaces.backups.export", "BackupExportOpened"),
     ("namespaces.backups.exports.get", "BackupExportView"),
     ("namespaces.imports.create", "ImportView"),

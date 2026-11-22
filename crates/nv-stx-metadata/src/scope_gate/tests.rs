@@ -2477,6 +2477,10 @@ mod budget_grant;
 #[path = "tests_user_grant.rs"]
 mod user_grant;
 
+// (S4.10a) BucketEncryptionProfile 0xC1: inserted by a CreateBucket scope only
+#[path = "tests_bucket_encryption_profile.rs"]
+mod bucket_encryption_profile;
+
 /// (SEAM-06 §3.15.5; nv-stx5's condition 4) The `TimePolicyWrite` scope reaches nothing through the gate: every family
 /// of every domain, by every operation, is refused, and so is its marker. Its writer is named only by its own purpose:
 /// ALLOW the product-shaped scope's [`MetadataScope::time_policy_writer`]; DENY every other purpose's (`None`).

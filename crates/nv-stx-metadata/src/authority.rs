@@ -76,6 +76,9 @@ use crate::records::audit_batch::{
     AUDIT_BATCH_SCHEMA_ID, AUDIT_BATCH_SCHEMA_VERSION, AuditBatchBody,
 };
 use crate::records::backup;
+use crate::records::bucket_encryption_profile::{
+    BUCKET_ENCRYPTION_PROFILE_SCHEMA_ID, BUCKET_ENCRYPTION_PROFILE_SCHEMA_VERSION,
+};
 use crate::records::credential;
 use crate::records::multipart;
 use crate::records::namespace_fence;
@@ -6036,11 +6039,15 @@ impl RecordKey for TenantRecordKey {
         // (S3.6 slice 1b) or the NamespaceCreate scope's tenant's (read only: the tenant must exist and be Active)
         // (S4.19 T1 slice 5, purpose 44) or the system inventory read's, any tenant's 0x01 by its exact key (the read
         // reaches every tenant by design; its gate pins the key shape)
+        // (S2.x-M2) or an add-credential scope's own tenant's (read only: the root backfill's root check)
         if !profile_admin_of(scope, &self.tenant)
             && bootstrap_tenant(scope) != Some(&self.tenant)
             && crate::admin_audit::created_tenant(scope) != Some(self.tenant)
             && crate::admin_audit::created_namespace(scope).map(|s| s.tenant) != Some(self.tenant)
             && !system_inventory_of(scope)
+            && !(scope.purpose() == ScopePurpose::PrincipalAdmin
+                && scope.tenant_user_credential_principal().is_some()
+                && scope.tenant_id() == Some(self.tenant))
         {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
@@ -7325,6 +7332,64 @@ pub fn namespace_security_profile_range(
     let start = scope.key(FAMILY_NAMESPACE_SECURITY_PROFILE)?.finish()?;
     let end = crate::key::strinc(&start)?;
     Ok(crate::key::KeyRange { start, end })
+}
+
+/// The BucketEncryptionProfile family tag (§3.4.4 `0xC1`; SEAM-02 §3.10).
+pub const FAMILY_BUCKET_ENCRYPTION_PROFILE: u8 = 0xC1;
+
+/// BucketEncryptionProfile `0xC1` key (§3.4.4): `bucket_id`. One row per bucket, written at creation and never updated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BucketEncryptionProfileKey {
+    pub bucket: BucketId,
+}
+
+impl ReadSetKey for BucketEncryptionProfileKey {
+    const FAMILY: u8 = FAMILY_BUCKET_ENCRYPTION_PROFILE;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.id(self.bucket.as_bytes())?;
+        Ok(())
+    }
+}
+
+read_set_key!(BucketEncryptionProfileKey);
+
+impl Record for nv_stx_types::profile::BucketEncryptionProfile {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_BUCKET_ENCRYPTION_PROFILE;
+    const SCHEMA_ID: u16 = BUCKET_ENCRYPTION_PROFILE_SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = BUCKET_ENCRYPTION_PROFILE_SCHEMA_VERSION;
+    type Key = BucketEncryptionProfileKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        // SEAM-03 INV-MD-38: SEAM-02's canonical bytes, the one encoding the decoder below accepts
+        out.extend_from_slice(&nv_stx_types::Cbe::to_cbe_vec(self));
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, Self::SCHEMA_VERSION)?;
+        // SEAM-02 INV-DM-14: a truncated, trailing or zeroed body is refused, never read as mode `none`
+        <Self as nv_stx_types::Cbe>::from_cbe_slice(body).map_err(|_| {
+            MdCodecError::ValueMalformed("bucket encryption profile body does not decode").into()
+        })
+    }
+    fn self_key(&self) -> Result<Option<BucketEncryptionProfileKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body names the bucket it is stored under; a row under another bucket is refused
+        Ok(Some(BucketEncryptionProfileKey {
+            bucket: self.bucket(),
+        }))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        // SEAM-03 INV-MD-05: the body's `owner` is checked against the value header's owner stamp (§3.5 neighbour
+        // rule), so a profile naming another namespace is never released
+        if self.owner() != ns {
+            return Err(MdCodecError::OwnershipMismatch.into());
+        }
+        Ok(Some(
+            BucketEncryptionProfileKey {
+                bucket: self.bucket(),
+            }
+            .encode_in(ns)?,
+        ))
+    }
 }
 
 /// The namespace-domain Idempotency family tag (§3.4.4 `0x0B`; SEAM-17 §3.6, SEAM-20 §3.16).
