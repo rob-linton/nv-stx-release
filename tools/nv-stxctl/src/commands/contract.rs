@@ -137,7 +137,7 @@ use Source::Registry;
 /// The operations with no command, each with its reason. A later slice that adds a command removes its entry: the
 /// contract fails while both exist.
 pub(super) const ALLOWLIST: &[Allow] = &[
-    // the route registry: 14
+    // the route registry: 13
     allow(
         Registry,
         "system.kms.admin_requests.create",
@@ -153,13 +153,6 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         Some("a later slice"),
         "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
          a later slice",
-    ),
-    allow(
-        Registry,
-        "namespaces.buckets.ownership.transfer",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S4.19 T3 added the route)",
     ),
     allow(
         Registry,
