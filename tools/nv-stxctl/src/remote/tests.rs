@@ -5809,6 +5809,28 @@ fn the_output_flag_is_table_or_json() {
     }
 }
 
+/// CT-MGT-41 (CLI part): `readiness show` prints the single-card profile's limitation codes and `ha` `none` as the
+/// agent sent them, in table and JSON output.
+#[test]
+fn readiness_show_prints_the_single_card_profile_and_no_ha() {
+    let body = r#"{"installed_count":0,"profile":{"name":"single_node_development","single_node_development":["no_node_failure_tolerance","no_independent_successor","single_publisher","no_production_durability","direct_ingress_without_haproxy"]},"ha":"none"}"#;
+    for output in [Output::Table, Output::Json] {
+        let (code, out, _) = run_seq(
+            Command::ReadinessShow,
+            output,
+            vec![(200, body.to_owned())],
+            "ready41",
+        );
+        assert_eq!(code, 0, "{output:?}");
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.contains(r#""single_node_development":["no_node_failure_tolerance","#),
+            "{out}"
+        );
+        assert!(out.contains(r#""ha":"none""#), "{out}");
+    }
+}
+
 /// `system health show`, `node roles [<node_id>]` and `node services [<node_id>]` (S6-R12). ALLOW: each verb parses
 /// and builds its request (`GET /v1/system/health`, `.../nodes/<id>/roles`, `.../nodes/<id>/services`); without an ID
 /// the readiness request goes first and the item uses the ID it names, on the same session; `--output json` prints
