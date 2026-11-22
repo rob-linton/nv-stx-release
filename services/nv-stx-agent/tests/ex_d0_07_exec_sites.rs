@@ -161,9 +161,10 @@ const EXPECTED: &[Site] = &[
         file: UNIT_CONTROL,
         primitive: "run_bounded",
         count: 1,
-        programs: &[HELPER_SYSTEMCTL, SYSUSERS],
-        why: "SystemSystemctl::run: unit_control's Call::argv, systemctl verbs on compiled unit names and \
-              systemd-sysusers on the installed release's fixed sysusers path",
+        programs: &[HELPER_SYSTEMCTL, SYSUSERS, TMPFILES],
+        why: "SystemSystemctl::run: unit_control's Call::argv, systemctl verbs on compiled unit names, \
+              systemd-sysusers on the installed release's fixed sysusers path and systemd-tmpfiles --create on a \
+              role release's fixed tmpfiles path",
     },
     Site {
         file: "services/nv-stx-agent/src/footprint/host.rs",

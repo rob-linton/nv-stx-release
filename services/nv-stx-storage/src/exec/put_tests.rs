@@ -3775,6 +3775,185 @@ mod bed_rerun {
                 )
             }
 
+            /// S5.9 task 7 (CT-IO-52 tier A): the SEAM-05 §3.29 write-phase failpoints (W1..W5), armed by the bed's
+            /// `NVSTX_BED_FAILPOINTS` parse and handed to the PUT arm by the port (`Publish::phase_points`, as
+            /// `MdPublisher` does), on the whole arm (`route_put_with` → W1 → ingest thread → `StreamEnd` → permit).
+            mod s59_write_phases {
+                use super::*;
+
+                use crate::exec::failpoint::Failpoints;
+                use crate::exec::phase_point::{PhaseSet, Wp};
+
+                /// `inner` with the write-phase arms of the bed spec `fp` (every other step `inner`'s).
+                struct Armed<'p> {
+                    inner: &'p Pub,
+                    fp: Failpoints,
+                }
+
+                impl Publish for Armed<'_> {
+                    async fn publish(
+                        &self,
+                        req: &PublishRequest<'_>,
+                    ) -> Result<PublishOutcome, NvStxError> {
+                        self.inner.publish(req).await
+                    }
+                    fn phase_points(&self, key: &nv_stx_types::name::ObjectKey) -> PhaseSet {
+                        self.fp.phases(key)
+                    }
+                    async fn reconcile(
+                        &self,
+                        ctx: &RequestContext,
+                        put: &PutRequest,
+                        commit_id: CommitId,
+                    ) -> Result<Reconciled, NvStxError> {
+                        self.inner.reconcile(ctx, put, commit_id).await
+                    }
+                    async fn quota_reserve(
+                        &self,
+                        req: &ReserveRequest<'_>,
+                    ) -> Result<Option<QuotaCommit>, NvStxError> {
+                        self.inner.quota_reserve(req).await
+                    }
+                    async fn quota_ceiling(
+                        &self,
+                        ctx: &RequestContext,
+                        bucket: BucketId,
+                    ) -> Result<Option<u64>, NvStxError> {
+                        self.inner.quota_ceiling(ctx, bucket).await
+                    }
+                    async fn quota_release(
+                        &self,
+                        req: &ReleaseRequest<'_>,
+                    ) -> Result<Released, NvStxError> {
+                        self.inner.quota_release(req).await
+                    }
+                }
+
+                /// The admitted PUT of `k` (the fixture's key) with `body` as its windows, one record per byte,
+                /// under the bed spec `spec` over `publisher`: its answer and the records it wrote.
+                fn run(
+                    spec: &str,
+                    publisher: &Pub,
+                    body: fn(&mut Script),
+                ) -> (Result<px::Completed, PutFailure>, usize) {
+                    let rt = runtime();
+                    let store = MemStore::default();
+                    let armed = Armed {
+                        inner: publisher,
+                        fp: Failpoints::parse(spec),
+                    };
+                    let mut s = Script::default();
+                    body(&mut s);
+                    let one_byte = EngineLimits {
+                        record_size: 1,
+                        ..RECORD_PATH
+                    };
+                    let r = serve_bench_wired(
+                        &mut s,
+                        &armed,
+                        None,
+                        &rt,
+                        one_byte,
+                        bed_view::store(BucketState::Active),
+                        |_| {},
+                        |_| Wiring {
+                            store: &store,
+                            scope: store_scope(),
+                            stripe: None,
+                            ec: None,
+                        },
+                    );
+                    let written = store.written.lock().unwrap().len();
+                    (r, written)
+                }
+
+                fn two_windows(s: &mut Script) {
+                    let _ = split_abc_put(s);
+                }
+
+                /// For EACH point, armed on the key's prefix: the two-window PUT fails at that phase with
+                /// `IO_CANDIDATE_ABANDONED`, effect `none` (definitely not applied: no reconcile), and nothing
+                /// is published; W1 fires for an unlimited bucket (no reserve) and for a limited one, whose
+                /// reservation is then released; the records written show the phase (none at W1, never the
+                /// second window at W2, at least one at W4 local, the whole body from W4 all on). PRESERVE: the
+                /// same PUT with the point armed on a prefix the key does not start with commits, published once.
+                #[test]
+                fn s59_each_write_phase_point_fails_an_armed_put_at_its_phase_with_nothing_published()
+                 {
+                    let key = String::from_utf8(KEY.to_vec()).unwrap();
+                    for p in Wp::ALL {
+                        for w1 in [None, Some(W1::Decide(reserved_quota(3)))] {
+                            let mut publisher = Pub::new(Then::Commit);
+                            publisher.w1 = w1;
+                            let (r, written) =
+                                run(&format!("{}={key}", p.name()), &publisher, two_windows);
+                            let f = r.expect_err(p.name());
+                            assert_eq!(f.error.code(), io::IO_CANDIDATE_ABANDONED, "{}", p.name());
+                            assert_eq!(f.error.effect(), Effect::None, "{}", p.name());
+                            assert!(f.error.reconcile().is_none(), "{}", p.name());
+                            assert_eq!(f.status, RpcStatus::Internal, "{}", p.name());
+                            assert_eq!(publisher.count(), 0, "{}: nothing published", p.name());
+                            assert!(
+                                publisher.reads.borrow().is_empty(),
+                                "{}: no marker reconcile",
+                                p.name()
+                            );
+                            // a reservation taken at W1 is returned: the PUT ended unpublished
+                            let released = publisher.released.borrow().len();
+                            assert_eq!(released, usize::from(w1.is_some()), "{}", p.name());
+                            match p {
+                                Wp::AfterReserve => assert_eq!(written, 0, "before any byte"),
+                                Wp::MidStream => {
+                                    assert!(
+                                        written < 3,
+                                        "the second window is never written: {written}"
+                                    );
+                                }
+                                // the three records are one batch (one fdatasync), durable with the second window
+                                Wp::AfterLocalReceipt => {
+                                    assert!(written >= 1, "a record is durable: {written}");
+                                }
+                                Wp::AfterAllReceipts
+                                | Wp::AfterManifestStaged
+                                | Wp::AfterValidate => {
+                                    assert_eq!(written, 3, "{}: the whole body durable", p.name());
+                                }
+                            }
+                        }
+                        // PRESERVE: a key matching no armed prefix runs as today
+                        let publisher = Pub::new(Then::Commit);
+                        let (r, written) =
+                            run(&format!("{}=zz-{key}", p.name()), &publisher, two_windows);
+                        assert_eq!(
+                            committed_put(&r.unwrap_or_else(|f| panic!(
+                                "{} unarmed key: {:?}",
+                                p.name(),
+                                f.error.code()
+                            )))
+                            .etag,
+                            pv("etag-abc")
+                        );
+                        assert_eq!((publisher.count(), written), (1, 3), "{}", p.name());
+                    }
+                }
+
+                /// `io.w2.mid_stream` fires only once a window has been received: a one-window body never reaches it
+                /// and commits, while the two-window one is refused at its second window.
+                #[test]
+                fn s59_mid_stream_needs_a_second_window() {
+                    let key = String::from_utf8(KEY.to_vec()).unwrap();
+                    let spec = format!("io.w2.mid_stream={key}");
+                    let publisher = Pub::new(Then::Commit);
+                    let (r, written) = run(&spec, &publisher, three_byte_put);
+                    assert!(r.is_ok(), "one window: W2 never reached");
+                    assert_eq!((publisher.count(), written), (1, 3));
+                    let publisher = Pub::new(Then::Commit);
+                    let (r, _) = run(&spec, &publisher, two_windows);
+                    assert_eq!(r.unwrap_err().error.code(), io::IO_CANDIDATE_ABANDONED);
+                    assert_eq!(publisher.count(), 0);
+                }
+            }
+
             /// S6.24: `token-put-stage-a` for generation `raw(generation)` instead of `GEN`, tagged as the published
             /// vector's reference tags it (`tools/fixture-ref/d91_dispatch_admission_ref.py` `token()`: HMAC-SHA256 under
             /// the published test key `[0x5A; 32]` over `NXCAP1 || header || body`); the binding's generation follows
