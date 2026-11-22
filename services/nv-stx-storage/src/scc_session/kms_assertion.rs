@@ -89,6 +89,11 @@ pub(crate) const KEY_ACTION_OPS: &[(&str, u16)] = &[
     (nv_stx_auth::catalogue::ACTION_NAMESPACE_KEYS_GET, 0x0228),
     (nv_stx_auth::catalogue::ACTION_NAMESPACE_KEYS_ROTATE, 0x0220),
     (nv_stx_auth::catalogue::ACTION_NAMESPACE_KEYS_REVOKE, 0x0222),
+    // (S4.10b2-1b; nv-stx7's SEAM-14 ruling Q3 (b)) the registration action alone mints for RegisterSecurityDomain
+    (
+        nv_stx_auth::catalogue::ACTION_NAMESPACE_KEYS_SECURITY_DOMAINS_REGISTER,
+        0x0201,
+    ),
 ];
 
 impl NoMint {

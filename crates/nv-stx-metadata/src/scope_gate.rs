@@ -89,6 +89,8 @@
 //! (purpose 59) reaches its own namespace's SecurityDomainRegistration `0xC3` rows by exact key only (point get, and a
 //! write as insert-if-absent), and outbox partition 0 (OutboxEvent `0x70` insert-if-absent, its OutboxPartitionHead
 //! `0x71` get and compare-and-set) only once this transaction has inserted a `0xC3` row: the record's own T1 audit row.
+//! (S4.10b2-1b, the route's SEAM-20 replay) It also reaches its own actor's Idempotency `0x0B` rows: point get, and an
+//! insert only once this transaction has inserted the `0xC3` row.
 //! Every range read, delete, overwrite, marker, other family, partition, namespace and unchecked operation is refused;
 //! its commit is self-marked. No other purpose names `0xC3` at all.
 //!
@@ -1339,10 +1341,12 @@ pub fn family_admitted(
         // SEAM-03 INV-MD-02: (S4.10b2-1, purpose 59; nv-stx's condition 6) the namespace's own 0xC3 rows by exact key,
         // point get and a write `ScopeGate::put` narrows to insert-if-absent, and the record's T1 audit row (outbox
         // partition 0: event insert-if-absent, head compare-and-set), which `ScopeGate::put` admits only after this
-        // transaction's 0xC3 insert; no scan, no delete, no other family
+        // transaction's 0xC3 insert; no scan, no delete, no other family. (S4.10b2-1b, the route's SEAM-20 replay) and
+        // the scope's own actor's Idempotency 0x0B rows: point get, and an insert only after the 0xC3 insert
         ScopePurpose::SecurityDomainRegistrationAdmin => matches!(
             (family, op),
             (FAMILY_SECURITY_DOMAIN_REGISTRATION, Get | Put)
+                | (FAMILY_IDEMPOTENCY, Get | Put)
                 | (FAMILY_OUTBOX_EVENT, Put)
                 | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
         ),
@@ -1376,6 +1380,9 @@ pub struct ScopeGate {
     /// `SecurityDomainRegistrationAdmin` (S4.10b2-1): whether this transaction inserted a `0xC3` row; its outbox writes
     /// (the record's T1 audit row) are admitted only after it.
     sdr_inserted: bool,
+    /// `SecurityDomainRegistrationAdmin` (S4.10b2-1b): the scope is the route's pre-KMS check (no `CommitId`, not
+    /// self-marked), under which every write is refused.
+    sdr_read_only: bool,
     /// `NamespaceProfileAdmin` (KMS 2e (ii-a2)): the key prefix of the scope's own actor's Idempotency `0x0B` rows
     /// (`header ‖ 0x0B ‖ actor_id`); `None` when the scope names no actor, so no `0x0B` row is reachable.
     profile_idem: Option<Vec<u8>>,
@@ -1849,6 +1856,8 @@ impl ScopeGate {
                             | ScopePurpose::BackupTicket
                             // (S4.18 T4-1b) a restore create's or abort's actor too
                             | ScopePurpose::RestoreAdmin
+                            // (S4.10b2-1b) a key-domain registration's actor too
+                            | ScopePurpose::SecurityDomainRegistrationAdmin
                     ))
                     && !header.is_empty() =>
             {
@@ -2311,6 +2320,8 @@ impl ScopeGate {
             cursors: Vec::new(),
             wrote: false,
             sdr_inserted: false,
+            sdr_read_only: scope.purpose() == ScopePurpose::SecurityDomainRegistrationAdmin
+                && scope.self_marked_commit().is_none(),
             profile_idem,
             limits_target,
             limits_parent,
@@ -2433,6 +2444,11 @@ impl ScopeGate {
                 // SEAM-03 INV-MD-02: (S4.10b2-1, nv-stx's condition 6) one exact 0xC3 key: a 16-byte security domain,
                 // never a prefix or a widened key
                 FAMILY_SECURITY_DOMAIN_REGISTRATION => tail.len() == 16,
+                // SEAM-03 INV-MD-02: (S4.10b2-1b) only the scope's own actor's idempotency records
+                FAMILY_IDEMPOTENCY => self
+                    .profile_idem
+                    .as_ref()
+                    .is_some_and(|p| key.len() > p.len() && key.starts_with(p.as_slice())),
                 // SEAM-03 INV-MD-30: the namespace-level partition 0 only: its head, its events
                 FAMILY_OUTBOX_PARTITION_HEAD => tail == PROFILE_PARTITION,
                 FAMILY_OUTBOX_EVENT => tail.len() > 2 && tail.starts_with(&PROFILE_PARTITION),
@@ -4058,6 +4074,11 @@ impl ScopeGate {
         expected: Option<Option<u64>>,
     ) -> Result<(), MdError> {
         self.refuse_export_write()?;
+        // SEAM-03 INV-MD-02: (S4.10b2-1b; nv-stx's SEAM-03 ruling of 22 November 2026 (b)) the route's pre-KMS check
+        // scope is read-only: no write of any family under it, the 0xC3 insert included
+        if self.sdr_read_only {
+            return Err(violation());
+        }
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Put)?;
         self.principal_admin_fence(R::DOMAIN, R::FAMILY, None)?;
         self.principal_admin_allow(R::DOMAIN, R::FAMILY, None)?;
