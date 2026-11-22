@@ -91,6 +91,11 @@ impl TestMinter {
         Self::new(NOW_S + DAY)
     }
 
+    /// The signing leaf's DER (S4.10b2-1: the own leaf the relayed assertion is checked against).
+    pub(crate) fn leaf_der(&self) -> &[u8] {
+        &self.leaf.cert_der
+    }
+
     fn without_kms(mut self) -> Self {
         self.authority = None;
         self

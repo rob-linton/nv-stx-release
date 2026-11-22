@@ -344,6 +344,32 @@ impl KmsProvider {
             .ok_or(KeyError::AuthorityUnavailable)
     }
 
+    /// (nv-stx7's SEAM-15 ruling Q4, 22 November 2026) The SEAM-02 `KeyAuthorityRef` (authority, custody, transport)
+    /// and the deciding `KmsMemberId` of `scope`'s session (opened first if needed), read only from that session's
+    /// `HELLO_ACK` ([`KmsSession::key_authority_ref`]): a reconnect yields the new session's values, never a cached or
+    /// default one. (nv-stx7's SEAM-15 condition Q4 (d)) Called by nv-stx-storage only, which maps the error to
+    /// `503 ERR_DEPENDENCY_UNAVAILABLE`.
+    ///
+    /// # Errors
+    /// [`KeyError::AuthorityUnavailable`]: no session could be opened, or the session has no usable value.
+    pub fn key_authority_ref(
+        &self,
+        scope: &NamespaceScope,
+    ) -> Result<
+        (
+            nv_stx_types::profile::KeyAuthorityRef,
+            nv_stx_types::id::KmsMemberId,
+        ),
+        KeyError,
+    > {
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let session = self.session(&mut sessions, scope)?;
+        // SEAM-15 INV-KEY-03: no session or no value is an explicit failure, never a default authority or custody
+        session
+            .key_authority_ref()
+            .ok_or(KeyError::AuthorityUnavailable)
+    }
+
     /// The data-KMS status: whether the last connect and `HELLO` succeeded.
     #[must_use]
     pub fn status(&self) -> DataKmsStatus {

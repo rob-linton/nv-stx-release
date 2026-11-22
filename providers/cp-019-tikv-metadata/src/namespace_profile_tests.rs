@@ -1197,6 +1197,9 @@ mod namespace_authz;
 // S4.3 slices (a)+(b): the key-rewrap step's decision, admit and finish (purpose 48), on these fixtures
 #[path = "key_rewrap_tests.rs"]
 mod key_rewrap;
+// S4.10b2-1: the key-domain registration record write (purpose 59), on these fixtures
+#[path = "security_domain_registration_tests.rs"]
+mod security_domain_registration;
 // q143 PR 3: the root's bucket-integrity read and write (purpose 36), on these fixtures
 #[path = "bucket_integrity_tests.rs"]
 mod bucket_integrity;
