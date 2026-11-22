@@ -774,6 +774,9 @@ pub mod audit_details {
         /// 0x00070024 `mgt.namespace.security_domain_registered` (SEAM-17; S4.10b2-1).
         #[prost(message, tag = "458788")]
         MgtNamespaceSecurityDomainRegistered(super::MgtNamespaceSecurityDomainRegistered),
+        /// 0x00070025 `mgt.recovery.reconciled` (SEAM-19; S2.12 N1).
+        #[prost(message, tag = "458789")]
+        MgtRecoveryReconciled(super::MgtRecoveryReconciled),
         /// 0x000B0001 `con.binding.requested` (SEAM-23).
         #[prost(message, tag = "720897")]
         ConBindingRequested(super::ConBindingRequested),
@@ -1033,6 +1036,33 @@ pub struct MgtRecoveryResumed {
     /// `sha256:` and the 64 lowercase hex SHA-256 of the session's recovery public key.
     #[prost(string, tag = "3")]
     pub key_id: String,
+}
+
+/// `MgtRecoveryReconciled` (S2.12 N1; SEAM-19 §3.22): the agent's restart after a recovery, naming the previous run from
+/// its run marker. Never key bytes, a token or a path.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtRecoveryReconciled {
+    /// 1 clean (the previous run stopped on SIGTERM or SIGINT), 2 unclean.
+    #[prost(uint32, tag = "1")]
+    pub previous_exit: u32,
+    /// The previous run was in this kernel boot.
+    #[prost(bool, tag = "2")]
+    pub same_boot: bool,
+    /// 16 B: the previous run's kernel boot ID, never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub previous_boot_id: Vec<u8>,
+    /// >= 1: the previous run's same-boot start count.
+    #[prost(uint64, tag = "4")]
+    pub previous_run_count: u64,
+    /// >= 1: when the previous run reached READY, Unix ms.
+    #[prost(uint64, tag = "5")]
+    pub previous_started_at_ms: u64,
+    /// When the previous run stopped cleanly, Unix ms; 0 for an unclean exit.
+    #[prost(uint64, tag = "6")]
+    pub previous_stopped_at_ms: u64,
+    /// At most 256 B: the session context the operator or tool supplied; empty when none was.
+    #[prost(string, tag = "7")]
+    pub session_context: String,
 }
 
 /// `MgtRecoveryJournalRebuilt` (WP-D1-18 S2.18): never key bytes, a token, a nonce or a file path.
