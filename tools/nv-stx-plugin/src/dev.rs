@@ -1092,6 +1092,9 @@ fn run_invoke(a: &DevArgs, name: &str, binding: &DevBinding) -> Result<Value, Fa
                     source_handle: Vec::new(),
                     // not a job: `nv-stx-plugin dev` delivers no job (S3.4)
                     job_handle: Vec::new(),
+                    output_grant: Vec::new(),
+                    version_seq: 0,
+                    version_kind: 0,
                 };
                 if let Some(path) = &a.body {
                     let bytes = std::fs::read(path)

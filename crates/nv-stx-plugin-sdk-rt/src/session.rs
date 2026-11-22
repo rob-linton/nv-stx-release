@@ -559,3 +559,14 @@ with_extensions!(
     proto::FinishOutputValue,
     proto::EgressRequestValue
 );
+
+// (S4.24 slice 1) a catalog page: its own map and every entry's
+impl HasExtensions for proto::CatalogSnapshotValue {
+    fn has_unknown_critical(&self) -> bool {
+        has_unknown_critical(&self.extensions)
+            || self
+                .entries
+                .iter()
+                .any(|e| has_unknown_critical(&e.extensions))
+    }
+}

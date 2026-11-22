@@ -174,8 +174,11 @@ struct PathBeneathAttr {
 
 const LANDLOCK_RULE_PATH_BENEATH: c_long = 1;
 const SECCOMP_SET_MODE_FILTER: c_long = 1;
-/// Source fds are moved at or above this number before `clone3`, so moving them onto 0-5 never clobbers one.
-const HIGH_FD: RawFd = 100;
+/// Source fds are moved at or above this number before `clone3`, so moving them onto 0-5 never clobbers one. It is
+/// the lowest such floor, not a high one: the launcher moves them inside its `nvstx-worker@` unit, under the unit's
+/// `LimitNOFILE` (64 in the template), and `F_DUPFD_CLOEXEC` refuses a floor at or above the soft limit with EINVAL;
+/// a floor of 100 failed every in-unit launch with `Spawn(Setup(InvalidInput))` (S2.6 run 17, 22 Nov 2026).
+const HIGH_FD: RawFd = 6;
 
 /// The spawn window: from the creation of a spawn's exec-status pipe until the parent has dropped the child's copies
 /// after clone3. A sibling cloned inside another spawn's window inherits that pipe's child end and keeps it until its

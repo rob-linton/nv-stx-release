@@ -5,8 +5,13 @@
 //! Hand-written from the `.proto`, held to it by the golden fixtures in `schemas/records/md/fixtures/record-bodies/v1/`
 //! (laid without a protobuf library by `tools/fixture-ref/md_record_bodies.py`). Decoding and encoding use
 //! [`super::publication::decode_body`] / [`super::publication::encode_body`]: wire decode, the canonical re-encode
-//! check (R4), then [`Body::check`] (R1-R2, R9-R11). The key half of R9 (`record_id` equals the key's) is
-//! `Record::self_key`, which CP-019 checks against the stored key.
+//! check (R4), then [`Body::check`] (R1-R2, R9-R11, and the S4.32 coverage rule for field 16). The key half of R9
+//! (`record_id` equals the key's) is `Record::self_key`, which CP-019 checks against the stored key.
+//!
+//! Field 16 stays at `schema_version` 1 behind the ClusterMembership protocol floor (S4.32 S5a, the SEAM-03 grant of
+//! 21 November 2026): R4 makes a decoder from before it refuse a row carrying it (`MD_VALUE_MALFORMED`), so it is
+//! written only under [`coverage_writable`], and only nv-stx-storage, which joins the membership record, decodes 0x22
+//! bodies (`tests/s432_coverage_oracle.rs`).
 
 use super::publication::{Body, at_most, bad, id, in_range, required_enum};
 use crate::error::MdCodecError;
@@ -186,6 +191,66 @@ pub struct RecordDirectoryEntry {
     pub protection_receipt_generation: u64,
     #[prost(uint32, tag = "15")]
     pub payload_crc32c: u32,
+    /// S4.32 S5a: the record's cross-server coverage; `None` before S4.32 and on a 1-member `local-dev` cluster. Decoded
+    /// only: a writer sets it only where [`coverage_writable`] holds for the record's floor (S5).
+    #[prost(message, optional, tag = "16")]
+    pub coverage: Option<ProtectionCoverage>,
+}
+
+/// S4.32 §3.6: SEAM-11 §3.12 `DomainLevel`, in its order (`record-directory.v1.proto` `CoverageLevel`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum CoverageLevel {
+    Unspecified = 0,
+    Pool = 1,
+    Node = 2,
+    Server = 3,
+    Rack = 4,
+    Site = 5,
+}
+
+/// S4.32 §3.6 field 16: the coverage a record really has, beside (never instead of) `protection_state`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ProtectionCoverage {
+    /// Below the policy's target layout (cases D2, D1 and U).
+    #[prost(bool, tag = "1")]
+    pub below_policy: bool,
+    /// Distinct servers holding a placement; 0 when unbound.
+    #[prost(uint32, tag = "2")]
+    pub distinct_servers: u32,
+    /// Whole-server losses the data survives.
+    #[prost(uint32, tag = "3")]
+    pub tolerated_servers: u32,
+    #[prost(enumeration = "CoverageLevel", tag = "4")]
+    pub level: i32,
+}
+
+impl ProtectionCoverage {
+    /// The S4.32 coverage rule (S5a; the docs PR numbers it in §3.6.11): `level` required and known; `distinct_servers`
+    /// at most `placements`; `tolerated_servers` below `distinct_servers` (0 when that is 0).
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` naming the rule broken.
+    fn check(&self, placements: usize) -> Result<(), MdCodecError> {
+        // SEAM-03 INV-MD-38: an absent or unknown level is refused, never read as some level
+        required_enum::<CoverageLevel>(self.level, "coverage level unspecified or unknown")?;
+        if !usize::try_from(self.distinct_servers).is_ok_and(|d| d <= placements) {
+            return Err(bad("coverage distinct_servers above the placements"));
+        }
+        if self.tolerated_servers >= self.distinct_servers.max(1) {
+            return Err(bad("coverage tolerated_servers not below distinct_servers"));
+        }
+        Ok(())
+    }
+}
+
+/// S4.32 S5a: whether a record write may set [`RecordDirectoryEntry::coverage`] under a ClusterMembership record whose
+/// `protocol_floor` is `floor`, read in the writing transaction (never this binary's own protocol): only at
+/// [`super::cluster_membership::COVERAGE_PROTOCOL`] or above, where every member that may hold an ack decodes field 16.
+/// Below it a protocol-4 binary writes the row byte-identical to a protocol-3 binary's.
+#[must_use]
+pub fn coverage_writable(floor: u32) -> bool {
+    floor >= super::cluster_membership::COVERAGE_PROTOCOL
 }
 
 impl RecordDirectoryEntry {
@@ -261,6 +326,10 @@ impl Body for RecordDirectoryEntry {
         }
         if let Some(s) = &self.stripe {
             check_stripe(s)?;
+        }
+        // the S4.32 coverage rule (S5a): field 16, when present
+        if let Some(c) = &self.coverage {
+            c.check(self.placements.len())?;
         }
         Ok(())
     }

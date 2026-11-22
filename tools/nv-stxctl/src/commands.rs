@@ -7,19 +7,28 @@
 //!   route), and its arguments.
 //! - `nv-stxctl schema` prints that table as one JSON document on stdout, `schema` member first. It needs no endpoint,
 //!   no credentials and no network, and reads no file. The order is fixed: commands by `id`, values by name.
-//! - The node remote grammar is lexed from this table (slice 1b, [`lex`]): `remote::parse_argv_with` accepts exactly
-//!   the flags the `agent.mgmt` rows declare, in the shape they declare, plus the connection options. The console,
-//!   local, S3 and offline parsers still lex argv by hand; the tests in `commands/tests.rs` hold them to the table:
-//!   every command's example argv parses through the real parser of its family, every declared option is accepted,
-//!   and every command and option a usage text names is in the table.
+//!   `nv-stxctl schema --format skill-index` (S2.19 slice 3, [`skill_index`]) prints the same table as the markdown
+//!   command index of the nv-stxctl skill (`.claude/skills/nv-stxctl/`); no other argument is accepted.
+//! - The node, console and S3 grammars are lexed from this table ([`lex`]). `remote::parse_argv_with` (slice 1b) and
+//!   `console::parse_argv_with` (slice 1c) accept exactly the flags their family's rows declare (`agent.mgmt`, and
+//!   console), in the shape they declare, plus the connection options, and bind each flag from the lexed argv; which
+//!   verb a flag belongs to stays each parser's check. Each S3 parser (`grant`, `s3 identity-mappings`,
+//!   `s3 folder-security`, `s3 bucket`, `s3 principal|lock|object`; slice 1c) lexes on its verb's own row, so a verb
+//!   accepts exactly that row's flags. The local and offline parsers still lex argv by hand; the tests in
+//!   `commands/tests.rs` hold every family to the table: every command's example argv parses through the real parser
+//!   of its family, every declared option is accepted, an undeclared one is refused, and every command and option a
+//!   usage text names is in the table.
 //! - `commands/contract.rs` is the coverage contract: every operation the route registry, the dev OpenAPI, the agent's
 //!   local path constants and nv-stx-lb's `SERVED` array define has a command here or a reasoned allowlist entry.
 
 pub(crate) mod lex;
+mod skill_index;
 mod table;
 
 #[cfg(test)]
 mod contract;
+#[cfg(test)]
+mod skill_tests;
 #[cfg(test)]
 mod tests;
 
@@ -27,6 +36,7 @@ use std::io::Write;
 
 use serde::Serialize;
 
+pub(crate) use skill_index::skill_index;
 pub(crate) use table::{COMMANDS, RESULT_SCHEMAS, VALUES};
 
 /// The `schema` member: a member is only ever added; a removal or a change of meaning is `nv-stxctl.schema.v2`.
@@ -520,23 +530,46 @@ pub(crate) fn schema_json() -> String {
     serde_json::to_string_pretty(&doc).unwrap_or_default()
 }
 
-/// Whether `argv` is the `schema` command (with or without arguments; [`cli`] refuses any).
+/// Whether `argv` is the `schema` command (with or without arguments; [`cli`] refuses all but `--format skill-index`).
 pub(crate) fn is_schema(argv: &[&str]) -> bool {
     argv.first() == Some(&"schema")
 }
 
-/// `nv-stxctl schema`: the document on stdout, exit 0; any argument is a usage error (2) with nothing printed on
-/// stdout.
-pub(crate) fn cli(argv: &[&str], out: &mut impl Write, err: &mut impl Write) -> u8 {
-    if argv != ["schema"] {
-        let _ = writeln!(
-            err,
-            "nv-stxctl: schema takes no arguments: it needs no endpoint, profile or credentials\n\
-             usage: nv-stxctl schema"
-        );
-        return crate::remote::EXIT_USAGE;
+/// What `schema` prints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SchemaFormat {
+    /// The JSON document ([`schema_json`]).
+    Json,
+    /// S2.19 slice 3: the skill's markdown command index ([`skill_index::skill_index`]).
+    SkillIndex,
+}
+
+/// `schema`'s argv: `schema` alone, or `schema --format skill-index`; anything else is a usage message.
+///
+/// # Errors
+/// The usage message, for any other argument.
+pub(crate) fn parse_schema(argv: &[&str]) -> Result<SchemaFormat, String> {
+    match argv {
+        ["schema"] => Ok(SchemaFormat::Json),
+        ["schema", "--format", "skill-index"] => Ok(SchemaFormat::SkillIndex),
+        _ => Err("schema takes no arguments but --format skill-index: it needs no endpoint, profile or credentials\n\
+                  usage: nv-stxctl schema [--format skill-index]"
+            .to_owned()),
     }
-    match writeln!(out, "{}", schema_json()) {
+}
+
+/// `nv-stxctl schema`: the document on stdout, exit 0; `schema --format skill-index`: the skill's command index on
+/// stdout, exit 0; any other argument is a usage error (2) with nothing printed on stdout.
+pub(crate) fn cli(argv: &[&str], out: &mut impl Write, err: &mut impl Write) -> u8 {
+    let printed = match parse_schema(argv) {
+        Ok(SchemaFormat::Json) => writeln!(out, "{}", schema_json()),
+        Ok(SchemaFormat::SkillIndex) => write!(out, "{}", skill_index()),
+        Err(e) => {
+            let _ = writeln!(err, "nv-stxctl: {e}");
+            return crate::remote::EXIT_USAGE;
+        }
+    };
+    match printed {
         Ok(()) => 0,
         Err(_) => crate::remote::EXIT_INTERNAL,
     }

@@ -22,6 +22,8 @@ fn event(binding: Option<Bound>, md: &[(&[u8], &[u8])]) -> CommittedEvent {
         binding: binding.map(Arc::new),
         namespace: EV_NS,
         invoker: None,
+        version_seq: 0,
+        version_kind: 0,
     }
 }
 

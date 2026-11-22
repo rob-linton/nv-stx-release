@@ -3515,7 +3515,8 @@ pub(crate) async fn run(
     // future with it, past clippy's large_futures bound
     out.push((
         "s26_first_lock_meets_a_newer_write",
-        // boxed: S3.6 slice 3's credential principal grew the scope past clippy's large_futures bound
+        // boxed (clippy large_futures): the scope gate's provider-owned and binding arms, and S3.6 slice 3's credential
+        // principal, grew this future
         Box::pin(s26_first_lock_meets_a_newer_write(auth, &a, bucket)).await,
     ));
     out.push((
@@ -3679,6 +3680,12 @@ pub(crate) async fn run(
     // broker lease; about 70 s (it waits out a ticket's 60 s lease)
     #[cfg(feature = "test-doubles")]
     out.push(("s48_backup_ticket", Box::pin(s48_backup_ticket(raw)).await));
+    // S58 (S4.32 S6r PR C, nv-stx-6e's L1): purpose 58's event and head move commit together, through commit_many
+    #[cfg(feature = "test-doubles")]
+    out.push((
+        "s58_protection_audit_pairing",
+        Box::pin(s58_protection_audit_pairing(auth, raw)).await,
+    ));
     // S49 (S6.23 L1): a product member released after its silence, never while it renews, once
     out.push((
         "s49_release_member_product",
@@ -4866,9 +4873,9 @@ async fn s45_member_methods_product(
         );
     }
     let before = infra_next_seq(raw).await?;
-    // boxed: S3.6 slice 4's revoke target grew the scope past clippy's large_futures bound
-    // boxed (clippy large_futures): with #3237 the scope measured 16472 bytes (over 16384) in the queue's u951 probe;
-    // 16408 bytes on main after the scope gained the TimePolicyWrite slot (SEAM-06 §3.15.5)
+    // boxed (clippy large_futures): S3.9 5b's job-mint pins, S4.20's provider-owned rows in the scope gate and S3.6
+    // slice 4's revoke target grew it; with #3237 the scope measured 16472 bytes (over 16384) in the queue's u951
+    // probe; 16408 bytes on main after the scope gained the TimePolicyWrite slot (SEAM-06 §3.15.5)
     let result = Box::pin(async {
         let fa = TikvAuthority::new(raw.clone());
         fa.install_member_fence(fnode, 0);
@@ -7508,6 +7515,204 @@ async fn s24_mvcc_safe_point(raw: &TransactionClient, a: &MetadataScope) -> Resu
     Ok(())
 }
 
+/// S58's `top.protection.rows_lost` draft in `s`'s namespace by the system actor `storage`, with `action`, as storage's
+/// `lost_rows::audit::draft` builds it.
+#[cfg(feature = "test-doubles")]
+fn s58_draft(
+    s: &MetadataScope,
+    tag: u8,
+    action: u32,
+) -> Result<nv_stx_metadata::authority::OutboxEventDraft, String> {
+    use nv_stx_telemetry::audit::proto::{
+        self as tp, actor::Actor as ActorForm, audit_outcome::Outcome, audit_source::Source,
+        mode_stamp::Mode,
+    };
+    let scope_t = tp::TelemetryScope {
+        kind: tp::ScopeKind::Namespace as i32,
+        tenant_id: s.tenant_id().ok_or("tenant")?.as_bytes().to_vec(),
+        namespace_id: s.namespace_id().ok_or("namespace")?.as_bytes().to_vec(),
+        ..Default::default()
+    };
+    let ev = tp::AuditEvent {
+        schema_version: nv_stx_telemetry::audit::SCHEMA_VERSION,
+        event_id: run_bytes(tag)?.to_vec(),
+        kind_code: nv_stx_telemetry::audit::kinds::TOP_PROTECTION_ROWS_LOST,
+        stream: Some(tp::AuditStreamRef {
+            scope: Some(scope_t.clone()),
+            stream_kind: tp::StreamKind::T1 as i32,
+            partition: vec![0, 0],
+        }),
+        occurred_unix_ns: 1_800_000_000_000_000_000,
+        clock: Some(tp::ClockQualityStamp {
+            state: tp::ClockState::Unqualified as i32,
+            uncertainty_ns: None,
+            policy_generation: 0,
+        }),
+        source: Some(tp::AuditSource {
+            source: Some(Source::Live(tp::LiveSource {
+                node_id: vec![0x6E; 16],
+                service: "storage".into(),
+                boot_epoch: 0,
+                console_id: Vec::new(),
+            })),
+        }),
+        actor: Some(tp::Actor {
+            actor: Some(ActorForm::System(tp::SystemActor {
+                service: "storage".into(),
+            })),
+        }),
+        target: Some(tp::AuditTarget {
+            scope: Some(scope_t),
+            ..Default::default()
+        }),
+        action,
+        outcome: Some(tp::AuditOutcome {
+            outcome: Some(Outcome::Succeeded(tp::Succeeded {})),
+        }),
+        mode: Some(tp::ModeStamp {
+            mode: Some(Mode::Production(tp::Production {})),
+        }),
+        ..Default::default()
+    };
+    Ok(nv_stx_metadata::authority::OutboxEventDraft {
+        event_id: ids(
+            nv_stx_types::id::OutboxEventId::from_bytes(run_bytes(tag)?),
+            "event",
+        )?,
+        class: nv_stx_metadata::outbox::EventClass::AuditRequired,
+        partition: 0,
+        time_ns: 1,
+        commit_id: s.self_marked_commit().copied(),
+        policy_generation: 1,
+        trace_id: None,
+        data: nv_stx_telemetry::audit::encode(&ev).map_err(|e| format!("audit encode: {e:?}"))?,
+    })
+}
+
+/// S58 (S4.32 S6r PR C, nv-stx-6e's L1): purpose 58's commit-time pairing through CP-019's own `commit_many` on real
+/// TiKV. The `ProtectionAudit` scope is self-marked, so its commit never reaches `ScopeGate::marker`; `commit_many`
+/// asks `ScopeGate::at_commit` before anything is applied. In a fresh namespace:
+/// - DENY (`MD_SCOPE_VIOLATION`, nothing stored): the event alone, the head move alone (read, then +1 at its
+///   revision), an empty commit; an event of action 157 is refused at its write.
+/// - ALLOW: `emit` of one event (action 155, then 156) commits self-marked; the head advances by one each time.
+#[cfg(feature = "test-doubles")]
+async fn s58_protection_audit_pairing(
+    auth: &TikvAuthority,
+    raw: &TransactionClient,
+) -> Result<(), String> {
+    use nv_stx_metadata::authority::{OutboxEventKey, OutboxPartitionHeadKey};
+    use nv_stx_metadata::records::outbox::{OutboxEvent, OutboxPartitionHead, event_type};
+    let tenant = [1u8; 16];
+    let namespace = run_bytes(0x58)?;
+    let s = MetadataScope::for_test_protection_audit(
+        ids(TenantId::from_bytes(tenant), "tenant")?,
+        ids(NamespaceId::from_bytes(namespace), "namespace")?,
+        ids(CommitId::from_bytes(run_bytes(0x59)?), "commit")?,
+        Deadline::after(Instant::now(), Duration::from_secs(30)),
+    );
+    let head_key = OutboxPartitionHeadKey { partition: 0 };
+    let begin = || async {
+        auth.begin(&s, TxnOptions::publication(s.deadline()))
+            .await
+            .map_err(|e| format!("begin: {:?}", e.code()))
+    };
+    let refused = |what: &str, r: Result<CommitOutcome, MdError>| match r {
+        Err(e) if e.code() == md::MD_SCOPE_VIOLATION => Ok(()),
+        other => Err(format!(
+            "{what}: {:?}, not MD_SCOPE_VIOLATION",
+            other.map_err(|e| e.code())
+        )),
+    };
+    // DENY: the event alone, inserted at order 1 of the absent head (read first, as emit does: S4.32 S5, #3770 MED-1)
+    let mut t = begin().await?;
+    let _: Option<Versioned<OutboxPartitionHead>> = t
+        .get_for_update(&head_key)
+        .await
+        .map_err(|e| format!("head read: {:?}", e.code()))?;
+    let d = s58_draft(&s, 0x5A, 155)?;
+    let body = OutboxEvent {
+        id: d.event_id.as_bytes().to_vec(),
+        r#type: event_type(d.class),
+        time_ns: d.time_ns,
+        partition: 0,
+        commit_order: 1,
+        policy_generation: 1,
+        data: d.data,
+        ..OutboxEvent::default()
+    };
+    let at_one = OutboxEventKey {
+        partition: 0,
+        commit_order: 1,
+        event: d.event_id,
+    };
+    if let Err(e) = t.put_if_revision(&at_one, &body, None) {
+        return Err(format!("the event's put: {:?}", e.code()));
+    }
+    refused("an event without its head move", t.commit(None).await)?;
+    // DENY: the head move alone, read and advanced by one
+    let mut t = begin().await?;
+    let read: Option<Versioned<OutboxPartitionHead>> = t
+        .get_for_update(&head_key)
+        .await
+        .map_err(|e| format!("head read: {:?}", e.code()))?;
+    if read.is_some() {
+        return Err("a fresh namespace has a partition 0 head".into());
+    }
+    let moved = OutboxPartitionHead {
+        next_order: 2,
+        last_event_id: at_one.event.as_bytes().to_vec(),
+        bytes_emitted: Some(1),
+    };
+    if let Err(e) = t.put_if_revision(&head_key, &moved, None) {
+        return Err(format!("the head's put: {:?}", e.code()));
+    }
+    refused("a head move without its event", t.commit(None).await)?;
+    // DENY: a commit that wrote nothing
+    refused("an empty commit", begin().await?.commit(None).await)?;
+    // DENY: action 157, at its write
+    let mut t = begin().await?;
+    match t.emit(s58_draft(&s, 0x5B, 157)?).await {
+        Err(e) if e.code() == md::MD_SCOPE_VIOLATION => {}
+        other => return Err(format!("action 157: {:?}", other.map_err(|e| e.code()))),
+    }
+    let _ = t.rollback().await;
+    // nothing refused reached the store
+    let pairs = namespace_pairs(raw, tenant, namespace).await?;
+    if !pairs.is_empty() {
+        return Err(format!("{} rows stored by refused commits", pairs.len()));
+    }
+    // ALLOW: one event and its head move, each commit self-marked; the head advances by one
+    for (tag, action, order) in [(0x5C, 155, 1), (0x5D, 156, 2)] {
+        let mut t = begin().await?;
+        let at = match t.emit(s58_draft(&s, tag, action)?).await {
+            Ok(at) => at,
+            Err(e) => {
+                let _ = t.rollback().await;
+                return Err(format!("emit action {action}: {:?}", e.code()));
+            }
+        };
+        t.commit(None)
+            .await
+            .map_err(|e| format!("commit action {action}: {:?}", e.code()))?;
+        if at.commit_order != order {
+            return Err(format!("action {action} at order {}", at.commit_order));
+        }
+    }
+    let mut t = begin().await?;
+    let head: Option<Versioned<OutboxPartitionHead>> = t
+        .get(&head_key)
+        .await
+        .map_err(|e| format!("head read: {:?}", e.code()))?;
+    let _ = t.rollback().await;
+    match head {
+        Some(h) if h.record.next_order == 3 => Ok(()),
+        other => Err(format!(
+            "head after two emits: {:?}",
+            other.map(|h| h.record.next_order)
+        )),
+    }
+}
+
 /// Why a scenario of this build's run plan was not built (empty in a `test-doubles` build).
 pub(crate) const NOT_BUILT_REASON: &str =
     "not-built: needs CP-019 test-doubles (the sealed GuardStandIns door)";
@@ -7536,6 +7741,7 @@ pub(crate) fn not_built() -> &'static [&'static str] {
             "s42_listing_vs_delete_bucket",
             "s43_listing_after_delete_bucket_lock",
             "s48_backup_ticket",
+            "s58_protection_audit_pairing",
         ]
     }
     #[cfg(all(not(feature = "test-doubles"), not(feature = "bed-config-source")))]
@@ -7549,6 +7755,7 @@ pub(crate) fn not_built() -> &'static [&'static str] {
             "s24_mvcc_safe_point",
             "s32_bed_replay_reads",
             "s48_backup_ticket",
+            "s58_protection_audit_pairing",
         ]
     }
 }

@@ -3525,6 +3525,7 @@ mod s29b_real_probe {
             _slot: u32,
             exe: PinnedExecutable,
             _capabilities: &[String],
+            _state: Option<crate::exec::resolver::StateGrant>,
         ) -> Result<Box<dyn WorkerLauncher>, ExtError> {
             let inner = LocalDevLauncher::new(exe.path.clone(), self.scratch.clone())
                 .map_err(|_| ExtError::ProviderUnavailable)?;

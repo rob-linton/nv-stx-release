@@ -732,3 +732,144 @@ fn step_3_refuses_a_metric_outside_the_schema() {
     let many: Vec<(&str, &str, &str)> = names.iter().map(|n| (n.as_str(), "gauge", "m")).collect();
     refused_at_step_3(&pkg().with_metrics(&many, true));
 }
+
+// ---- S4.20 P1b-2b: the host-driven provider tick (`tick_s`, `tick_capabilities`), refused or admitted at verify
+
+/// SEAM-16's own valid operator-installed `provider-process` product service (the CP-023 shape): its fixture's
+/// `extension` and `privileges`, `artifact_kind = provider`, and a `service` entrypoint the hosting names.
+fn provider_process() -> Pkg {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        "../../schemas/records/fixtures/ext/package-manifest/valid/product-service-provider-process.json",
+    );
+    let f: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let mut p = pkg();
+    p.manifest["artifact_kind"] = f["artifact_kind"].clone();
+    p.manifest["execution_class"] = f["execution_class"].clone();
+    p.manifest["extension"] = f["extension"].clone();
+    p.manifest["extension"]["hosting"]["entry"] = json!("worker");
+    p.manifest["privileges"] = f["privileges"].clone();
+    p.manifest["entrypoints"][0]["kind"] = json!("service");
+    p
+}
+
+/// Written out, not taken from `TICK_CAPABILITIES`: the names the seam's closed set holds (P1b-2b's four and P1b-3b's
+/// `records.read`).
+const ALL_TICK_CAPABILITIES: [&str; 5] = [
+    "outbox.consumer_read",
+    "outbox.consumer_ack",
+    "records.commit",
+    "outbox.consumer_namespaces",
+    "records.read",
+];
+
+impl Pkg {
+    /// Sets `tick_s` (when given) and `tick_capabilities` (when given) on the `extension` object.
+    fn with_tick(mut self, tick_s: Option<u64>, caps: Option<&[&str]>) -> Self {
+        if let Some(t) = tick_s {
+            self.manifest["extension"]["tick_s"] = json!(t);
+        }
+        if let Some(caps) = caps {
+            let caps: Vec<Value> = caps
+                .iter()
+                .map(|n| json!({"name": n, "version": "1", "reason": "billing intake"}))
+                .collect();
+            self.manifest["extension"]["tick_capabilities"] = json!(caps);
+        }
+        self
+    }
+}
+
+/// ALLOW (S4.20 P1b-2b): an operator-installed provider-process provider with `tick_s` 60 and the four tick
+/// capabilities is admitted, and so are the bounds themselves (5 and 3600); its `privileges` projection is unchanged
+/// (tick capabilities are not §3.14.1 registry capabilities).
+#[test]
+fn s420_p1b2b_a_provider_with_tick_s_60_and_the_four_tick_capabilities_is_admitted() {
+    assert_eq!(node(&provider_process()), Ok(()));
+    let p = provider_process().with_tick(Some(60), Some(&ALL_TICK_CAPABILITIES));
+    assert_eq!(p.manifest["privileges"]["capabilities"], json!([]));
+    assert_eq!(node(&p), Ok(()));
+    for t in [5, 3600] {
+        assert_eq!(
+            node(&provider_process().with_tick(Some(t), Some(&["outbox.consumer_read"]))),
+            Ok(())
+        );
+    }
+}
+
+/// DENY (SEAM-16 owner nv-stx6's (1)a, SEAM-17 co-owner nv-stx's condition 4): `tick_s` 4 and 3601 are refused at
+/// step 3, never clamped; so is a tick capability outside the closed set or at another version, and an empty set.
+#[test]
+fn s420_p1b2b_tick_s_out_of_bounds_is_refused_never_clamped() {
+    for t in [0, 4, 3601, 86_400] {
+        let detail =
+            refused_at_step_3(&provider_process().with_tick(Some(t), Some(&ALL_TICK_CAPABILITIES)));
+        assert!(detail.contains("/tick_s"), "{t}: {detail}");
+    }
+    refused_at_step_3(&provider_process().with_tick(Some(60), Some(&["metadata.dispatch"])));
+    refused_at_step_3(&provider_process().with_tick(Some(60), Some(&[])));
+    let mut v2 = provider_process().with_tick(Some(60), Some(&["records.commit"]));
+    v2.manifest["extension"]["tick_capabilities"][0]["version"] = json!("2");
+    refused_at_step_3(&v2);
+}
+
+/// ALLOW (S4.20 P1b-3b): `records.read` is a tick capability, alone or with the other four, and the closed set holds
+/// exactly these five names; a sixth entry (one named twice) is refused.
+#[test]
+fn s420_p1b3b_records_read_is_a_tick_capability() {
+    assert_eq!(
+        nv_stx_package::extension::manifest::TICK_CAPABILITIES,
+        ALL_TICK_CAPABILITIES
+    );
+    assert_eq!(
+        node(&provider_process().with_tick(Some(30), Some(&["records.read"]))),
+        Ok(())
+    );
+    assert_eq!(
+        node(&provider_process().with_tick(Some(30), Some(&ALL_TICK_CAPABILITIES))),
+        Ok(())
+    );
+    let mut six = ALL_TICK_CAPABILITIES.to_vec();
+    six.push("records.read");
+    refused_at_step_3(&provider_process().with_tick(Some(30), Some(&six)));
+}
+
+/// DENY (nv-stx6's (1)a): a plugin manifest (`nvwk/1` bucket plugin) carrying `tick_s` is refused at verify (V10,
+/// `manifest_inconsistent`), with or without tick capabilities; the same plugin without it is admitted.
+#[test]
+fn s420_p1b2b_a_plugin_manifest_with_tick_s_is_refused() {
+    assert_eq!(node(&pkg()), Ok(()));
+    for p in [
+        pkg().with_tick(Some(60), Some(&ALL_TICK_CAPABILITIES)),
+        pkg().with_tick(Some(60), None),
+    ] {
+        refused_with(
+            node(&p),
+            "manifest_inconsistent",
+            "a bucket plugin may not declare a host tick",
+        );
+    }
+}
+
+/// DENY (the brief's rule): `tick_s` with no tick capability is refused (V10); so are tick capabilities without
+/// `tick_s`, and one named twice.
+#[test]
+fn s420_p1b2b_tick_s_without_a_tick_capability_is_refused() {
+    refused_with(
+        node(&provider_process().with_tick(Some(60), None)),
+        "manifest_inconsistent",
+        "tick_s without a tick capability",
+    );
+    refused_with(
+        node(&provider_process().with_tick(None, Some(&["records.commit"]))),
+        "manifest_inconsistent",
+        "tick_capabilities without tick_s",
+    );
+    let mut twice =
+        provider_process().with_tick(Some(60), Some(&["records.commit", "records.commit"]));
+    twice.manifest["extension"]["tick_capabilities"][1]["reason"] = json!("again");
+    refused_with(
+        node(&twice),
+        "manifest_inconsistent",
+        "a tick capability named twice",
+    );
+}

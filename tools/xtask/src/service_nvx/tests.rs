@@ -636,3 +636,54 @@ fn s423_a_storage_release_carries_its_own_builds_worker_launcher() {
     assert!(!check_launcher(&kd, Some(&l), k).ok());
     assert!(check_launcher(&kd, None, k).ok());
 }
+
+/// EX-D0-08 (the XO's q134; nv-stx3's SEAM-19 ruling option (2)): the storage and lb releases carry their role's
+/// shipped `sysusers.d` fragment, byte for byte, 0444, at the one path `nv-stx-helper`'s InstallRelease reads
+/// (`share/sysusers.d/nv-stx-role.conf`, spelled out here), and the signed release is still admitted; kms, verifier
+/// and console carry none.
+#[test]
+fn ex_d0_08_the_storage_and_lb_releases_carry_their_shipped_account_fragment() {
+    for (name, shipped) in [
+        (
+            "storage",
+            &include_bytes!("../../../../packaging/storage/sysusers.d/nv-stx-storage.conf")[..],
+        ),
+        (
+            "lb",
+            &include_bytes!("../../../../packaging/lb/sysusers.d/nv-stx-lb.conf")[..],
+        ),
+    ] {
+        let r = role(name).unwrap();
+        assert_eq!(r.sysusers, Some(shipped), "{name}");
+        let d = dist_with(
+            (r.package, r.package),
+            inventory(r.package, json!([]), json!([])),
+            |_| {},
+        )
+        .dist;
+        let launcher = r.launcher.map(|bin| launcher_dist(r.package, bin, |_| {}));
+        let (_, files) = assemble(r, &d, launcher.as_ref(), &ids(), &opts()).unwrap();
+        let packed: Vec<_> = files
+            .iter()
+            .filter(|(p, _, _)| p == "share/sysusers.d/nv-stx-role.conf")
+            .collect();
+        assert_eq!(packed.len(), 1, "{name}");
+        assert_eq!(packed[0].1, FileMode::ReadOnly, "{name}");
+        assert_eq!(packed[0].2, shipped, "{name}");
+        let k = keys();
+        let (_, policy) = fixture_policy(&k);
+        let (unsigned, req, _) = produce_role(r, &d, name, |_| {});
+        let v = verdict(&sign(&req, &unsigned, &k), &policy)
+            .unwrap_or_else(|e| panic!("{name} refused: {e:?}"));
+        assert!(
+            v.manifest
+                .files
+                .iter()
+                .any(|f| f.path == ROLE_SYSUSERS_PATH && f.mode == FileMode::ReadOnly),
+            "{name}"
+        );
+    }
+    for name in ["kms", "verifier", "console"] {
+        assert_eq!(role(name).unwrap().sysusers, None, "{name}");
+    }
+}

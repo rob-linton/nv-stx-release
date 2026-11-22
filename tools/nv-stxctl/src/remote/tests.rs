@@ -1385,6 +1385,10 @@ fn cli_calls_resolve_to_their_operations() {
         ("keys unseal-share status", get(Command::UnsealStatus)),
         ("me show", get(Command::MeShow)),
         ("search", client.search_head(2).unwrap()),
+        (
+            "job reprocess",
+            client.job_create_head(&namespace_text(), key, 2).unwrap(),
+        ),
         ("index list", get(index_list_command())),
         (
             "bucket versions",
@@ -1456,6 +1460,22 @@ fn cli_calls_resolve_to_their_operations() {
             get(Command::NsMetrics {
                 namespace: namespace_text(),
             }),
+        ),
+        // S4.20 P1b-3c1: one namespace's metered usage, one GET with its query words
+        (
+            "usage metered",
+            get(Command::UsageMetered(
+                super::usage::parse(
+                    Some(&tenant_text()),
+                    Some(&namespace_text()),
+                    Some("1"),
+                    Some("2"),
+                    Some("requests.read"),
+                    Some("0a"),
+                    Some("5"),
+                )
+                .unwrap(),
+            )),
         ),
         (
             "racks watch",
@@ -1710,6 +1730,49 @@ fn cli_calls_resolve_to_their_operations() {
                     namespace_text()
                 ),
             ),
+        ),
+        // S2.19: the namespace key changes (the caller's key required) and the namespace export
+        (
+            "namespace keys rotate",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "namespace keys rotate --namespace {} ky_00000000000000000000000001 --idempotency-key {key}",
+                    namespace_text()
+                ),
+            ),
+        ),
+        (
+            "namespace keys revoke",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "namespace keys revoke --namespace {} ky_00000000000000000000000001 --key-version 1 --reason \
+                     operator_request --idempotency-key {key}",
+                    namespace_text()
+                ),
+            ),
+        ),
+        (
+            "namespace backups export",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "namespace backups export --namespace {} ck_00000000000000000000000001",
+                    namespace_text()
+                ),
+            ),
+        ),
+        (
+            "namespace backups exports show",
+            get(Command::BackupExportShow {
+                namespace: namespace_text(),
+                checkpoint: "ck_00000000000000000000000001".to_owned(),
+                export: "xp_00000000000000000000000001".to_owned(),
+            }),
         ),
         (
             "namespace backup-policies create",
@@ -6948,6 +7011,94 @@ fn the_bucket_versions_verb_parses_sends_its_target_and_renders_its_table() {
     assert!(!String::from_utf8(out).unwrap().contains("VERSIONS"));
 }
 
+/// `job reprocess` (S3.9 slice 5, API-P04). ALLOW: the verb parses (with the caller's key, or none: one is made at
+/// send), takes `null` as a version, and sends `POST /v1/namespaces/{namespace_id}/jobs`. DENY: a missing option, a
+/// `--tenant` (the tenant is the session's), a namespace or bucket of the wrong kind or one that would reshape the target,
+/// an empty or over-long object key (refused, never truncated), a version that is no version ID (`latest`), a malformed
+/// key, and `--object-key`/`--version-id` on another verb are usage errors; the concealed 404 exits non-zero.
+#[test]
+fn s39_5_the_job_reprocess_verb_parses_and_sends_its_target() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let (tn, ns, bk) = (tenant_text(), namespace_text(), bucket_id_text());
+    let (tn, ns, bk) = (tn.as_str(), ns.as_str(), bk.as_str());
+    let base = [
+        "job",
+        "reprocess",
+        "--namespace",
+        ns,
+        "--bucket-id",
+        bk,
+        "--object-key",
+        "in/a b.txt",
+        "--version-id",
+        "null",
+    ];
+    let command = |key: Option<&str>| Command::JobReprocess {
+        namespace: ns.to_owned(),
+        body: nv_stx_mgmt_api::jobs::JobCreate {
+            bucket_id: bk.to_owned(),
+            key: "in/a b.txt".to_owned(),
+            version_id: "null".to_owned(),
+        },
+        key: key.map(str::to_owned),
+    };
+    assert_eq!(parse(&base), Ok(command(None)));
+    assert_eq!(
+        parse(&[&base[..], &["--idempotency-key", "job-reprocess-key-0001"]].concat()),
+        Ok(command(Some("job-reprocess-key-0001")))
+    );
+    assert!(USAGE.contains("job reprocess --namespace <namespace_id> --bucket-id <bucket_id>"));
+    let long = "k".repeat(1025);
+    let other_bucket = format!("{bk}/../{bk}");
+    for (opt, v) in [
+        ("--namespace", bk),
+        ("--namespace", "ns_x"),
+        ("--bucket-id", ns),
+        ("--bucket-id", other_bucket.as_str()),
+        ("--object-key", long.as_str()),
+        ("--version-id", "latest"),
+    ] {
+        let mut words = base;
+        let at = words.iter().position(|w| *w == opt).unwrap() + 1;
+        words[at] = v;
+        assert!(parse(&words).is_err(), "{opt} {v:.40}");
+    }
+    for bad in [
+        &base[..8],
+        &[&base[..], &["--tenant", tn]].concat(),
+        &[&base[..], &["--idempotency-key", "bad key\r\n"]].concat(),
+        &["trust", "show", "--object-key", "a"],
+        &["trust", "show", "--version-id", "null"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    // the round trip: one POST of the documented target
+    let view = format!(
+        r#"{{"job_id":"jb_00000000000000000000000001","state":"queued","hook":"job.requested","bucket_id":"{bk}","version_id":"null"}}"#
+    );
+    let (code, _, lines) = run_seq(
+        command(Some("job-reprocess-key-0001")),
+        Output::Json,
+        vec![(201, view)],
+        "job-reprocess",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        lines,
+        vec![format!("POST /v1/namespaces/{ns}/jobs HTTP/1.1")]
+    );
+    // DENY: storage's concealed refusal is a 404 problem
+    let problem = r#"{"type":"about:blank","title":"Not Found","status":404,"code":"not_found","detail_code":"ERR_CONCEALED_NOT_FOUND"}"#;
+    let (code, _, _) = run_seq(
+        command(Some("job-reprocess-key-0001")),
+        Output::Json,
+        vec![(404, problem.to_owned())],
+        "job-reprocess-404",
+    );
+    assert_ne!(code, 0);
+}
+
 /// The S4.19 task 1 inventory verbs (`tenant`, `namespace`, `bucket` and `user` show and list). ALLOW: each parses to
 /// its [`Inventory`] at `--authority cluster` with exactly its registry row's path parameters, and `user show` sends
 /// one `GET /v1/tenants/{tenant_id}/users/{user_id}` and prints the body. DENY: each is refused at node authority
@@ -9832,3 +9983,8 @@ mod c19_tests;
 /// S2.19, the S4.19 gap: `bucket ownership transfer` (its own file, with this module's TLS card and helpers).
 #[path = "ownership_tests.rs"]
 mod ownership_tests;
+
+/// S2.19: `namespace keys rotate|revoke` and `namespace backups export|exports show` (their own file, with this
+/// module's TLS card and helpers).
+#[path = "namespace_key_backup_tests.rs"]
+mod namespace_key_backup_tests;

@@ -60,10 +60,13 @@ pub use nv_stx_types::context::LimitsAdminGrant;
 pub use nv_stx_types::context::NamespaceAdminOp;
 pub use nv_stx_types::context::NamespaceAuthzReadGrant;
 pub use nv_stx_types::context::NamespaceProfileGrant;
+pub use nv_stx_types::context::OutboxConsumerRegisterGrant;
 pub use nv_stx_types::context::OutboxScanGrant;
 pub use nv_stx_types::context::OutboxScanPass;
 pub use nv_stx_types::context::ProtectionAuditGrant;
 pub use nv_stx_types::context::ProtectionCensusGrant;
+pub use nv_stx_types::context::ProviderOwnedReadGrant;
+pub use nv_stx_types::context::ProviderOwnedRecordsGrant;
 pub use nv_stx_types::context::RetireCensusGrant;
 pub use nv_stx_types::context::RoleBindingReadGrant;
 pub use nv_stx_types::context::SystemInventoryReadGrant;
@@ -1044,6 +1047,17 @@ pub use backup_read::{
     mint_backup_read_context,
 };
 
+/// (S3.9 slice 5b B2) The requested job's source-context mint: the read-only context a `job.requested` job's source is
+/// read under (kernel feature `job-source-mint`, nv-stx-storage's `dev-gate` alone).
+#[cfg(feature = "job-source-mint")]
+mod job_source;
+#[cfg(feature = "job-source-mint")]
+pub use job_source::{
+    JobMintError, JobMintRefusal, RequestedBinding, RequestedGrantRow, RequestedJobFacts,
+    RequestedJobRow, RequestedPrincipalRow, RequestedSessionRow, RequestedSource,
+    mint_requested_job_source_context,
+};
+
 /// (S4.18 T2-1c-1) The backup write mint: the context storage's recovery host method 0x0219 publishes one repository
 /// object under, for one live checkpoint ticket (a sibling of [`mint_job_context`]).
 mod backup_write;
@@ -1816,9 +1830,11 @@ pub fn mint_audit_seal_context(
     feature = "cluster-session-mint",
     feature = "backup-policy-mint",
     feature = "backup-read-mint",
+    feature = "job-source-mint",
     feature = "bucket-binding-mint",
     feature = "installation-admin-mint",
     feature = "retire-census-mint",
+    feature = "consumer-register-mint",
     feature = "protection-census-mint",
     feature = "protection-audit-mint"
 ))]
@@ -2295,8 +2311,12 @@ pub fn mint_system_role_binding_grant(
 
 /// The longest a [`ClusterSessionReadGrant`] lives, whatever deadline its dispatch carries (nv-stx5's condition 1;
 /// nv-stx7's SEAM-14 bound of at most 5 s for the resolve): [`mint_cluster_session_read_grant`] cuts a later deadline
-/// to this.
-#[cfg(feature = "cluster-session-mint")]
+/// to this. (S4.20 P1b-1) The provider dispatch grants are cut to it too ([`cluster_grant_deadline`]).
+#[cfg(any(
+    feature = "cluster-session-mint",
+    feature = "namespace-profile-mint",
+    feature = "consumer-register-mint"
+))]
 pub const CLUSTER_SESSION_GRANT_MAX: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// S1.18 cluster session verifier, step 3 (SEAM-03 owner nv-stx5's ruling of 13 November 2026, conditions 1-4; kernel
@@ -2331,8 +2351,13 @@ pub fn mint_cluster_session_read_grant(
 }
 
 /// The checks every `cluster-session-mint` grant shares: an admitted storage instance, now, and a deadline not yet
-/// spent, cut to [`CLUSTER_SESSION_GRANT_MAX`] whatever the caller passes.
-#[cfg(feature = "cluster-session-mint")]
+/// spent, cut to [`CLUSTER_SESSION_GRANT_MAX`] whatever the caller passes. (S4.20 P1b-1) The provider dispatch grants
+/// of `namespace-profile-mint` share it too (nv-stx5's B1: capped by it).
+#[cfg(any(
+    feature = "cluster-session-mint",
+    feature = "namespace-profile-mint",
+    feature = "consumer-register-mint"
+))]
 fn cluster_grant_deadline(
     live: &dyn LiveAuthority,
     local: &LocalService,
@@ -2668,6 +2693,209 @@ pub fn mint_ingress_groups_read_grant(
     // SEAM-14 INV-AUZ-34: the grant lives no longer than the dispatch, and never more than NAMESPACE_PROFILE_GRANT_MAX
     let deadline = deadline.earliest(Deadline::after(now, NAMESPACE_PROFILE_GRANT_MAX));
     Ok(IngressGroupReadGrant::mint(&SEAL, local.issuer, deadline))
+}
+
+/// The provider a forwarded provider dispatch names, when `origin` is one under host method `0x0101`; `None` for the
+/// agent's own dispatch and any other host method.
+#[cfg(feature = "namespace-profile-mint")]
+fn metadata_dispatch_provider<'a>(origin: DispatchOriginRef<'a>) -> Option<&'a str> {
+    match origin {
+        DispatchOriginRef::Provider { code, provider }
+            if code == METADATA_DISPATCH_HOST_METHOD && !provider.is_empty() =>
+        {
+            Some(provider)
+        }
+        _ => None,
+    }
+}
+
+/// S4.20 P1b-1 `outbox.consumer_read` (SEAM-03 owner nv-stx5's ruling A1 of 18 November 2026; SEAM-16 owner nv-stx6's
+/// (2)b; kernel feature `namespace-profile-mint`, the provider-forwarded metadata dispatch's mint feature, enabled only
+/// by nv-stx-storage's CP-019 build): the read-only [`OutboxScanGrant`] ONE forwarded provider dispatch reads one
+/// namespace's outbox events and its consumer's cursor rows under (`MetadataScope::for_outbox_scan`: no write of any
+/// family). Its caller, storage's supervisor endpoint, mints it once per dispatch, after its static consumer table
+/// named the dispatch's origin provider as the consumer's, and never caches or reuses it. The origin must be a provider
+/// under host method `0x0101`; the namespace and its values come from the live view; the deadline is the dispatch's,
+/// cut to [`CLUSTER_SESSION_GRANT_MAX`].
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): the origin is the agent's own dispatch or another host method, this instance is not
+///   an admitted storage instance, or the namespace is unknown, another tenant's or not `Active`.
+/// - `StaleGeneration`: this instance's admission is not the live one, or `deadline` has already passed.
+// SEAM-02 INV-DM-09: the grant takes its authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-34: a provider's dispatch, through an admitted storage instance, now, for an Active namespace
+#[cfg(feature = "namespace-profile-mint")]
+pub fn mint_provider_outbox_read_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    origin: DispatchOriginRef<'_>,
+    scope: NamespaceScope,
+    deadline: Deadline,
+) -> Result<OutboxScanGrant, DomainError> {
+    // SEAM-03 INV-MD-02: (nv-stx5's A1) a forwarded provider dispatch only, never the agent's own
+    if metadata_dispatch_provider(origin).is_none() {
+        tracing::warn!(
+            ?origin,
+            "provider outbox read grant refused: not a provider dispatch"
+        );
+        return Err(DomainError::ScopeMismatch);
+    }
+    let deadline = cluster_grant_deadline(live, local, deadline)?;
+    let ns = live.namespace(&scope).ok_or(DomainError::ScopeMismatch)?;
+    Ok(OutboxScanGrant::mint(
+        &SEAL,
+        nv_stx_types::context::OutboxScanGrantParts {
+            scope,
+            namespace_epoch: ns.namespace_epoch,
+            policy_generation: ns.policy_generation,
+            minted_by: local.issuer,
+            deadline,
+        },
+    ))
+}
+
+/// S4.20 P1b-1 `records.commit` and `outbox.consumer_ack` (SEAM-03 owner nv-stx5's ruling B1 of 18 November 2026,
+/// purpose `ProviderOwnedRecords` 47; kernel feature `namespace-profile-mint`, enabled only by nv-stx-storage's CP-019
+/// build): the [`ProviderOwnedRecordsGrant`] ONE forwarded provider dispatch writes one namespace's provider-owned rows
+/// and moves its own consumer's cursor under (`MetadataScope::for_provider_owned_records`). Minted for the origin
+/// provider only: the grant names the dispatch's own provider, which the caller cannot replace. Its caller, storage's
+/// supervisor endpoint, mints it once per dispatch and never caches or reuses it. The namespace and its values come
+/// from the live view; the deadline is the dispatch's, cut to [`CLUSTER_SESSION_GRANT_MAX`] (5 s).
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): the origin is the agent's own dispatch or another host method, this instance is not
+///   an admitted storage instance, or the namespace is unknown, another tenant's or not `Active`.
+/// - `StaleGeneration`: this instance's admission is not the live one, or `deadline` has already passed.
+// SEAM-02 INV-DM-09: the grant takes its authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-34: the origin provider's dispatch, through an admitted storage instance, now, for an Active namespace
+#[cfg(feature = "namespace-profile-mint")]
+pub fn mint_provider_owned_records_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    origin: DispatchOriginRef<'_>,
+    scope: NamespaceScope,
+    deadline: Deadline,
+) -> Result<ProviderOwnedRecordsGrant, DomainError> {
+    // SEAM-03 INV-MD-02: (nv-stx5's B1) for the origin provider only, never the agent's own dispatch
+    let Some(provider) = metadata_dispatch_provider(origin) else {
+        tracing::warn!(
+            ?origin,
+            "provider-owned records grant refused: not a provider dispatch"
+        );
+        return Err(DomainError::ScopeMismatch);
+    };
+    let deadline = cluster_grant_deadline(live, local, deadline)?;
+    let ns = live.namespace(&scope).ok_or(DomainError::ScopeMismatch)?;
+    Ok(ProviderOwnedRecordsGrant::mint(
+        &SEAL,
+        nv_stx_types::context::ProviderOwnedRecordsGrantParts {
+            scope,
+            namespace_epoch: ns.namespace_epoch,
+            policy_generation: ns.policy_generation,
+            provider: provider.to_owned(),
+            minted_by: local.issuer,
+            deadline,
+        },
+    ))
+}
+
+/// S4.20 P1b-3a `records.read` (SEAM-03 owner nv-stx5's YES of 19 November 2026, purpose `ProviderOwnedRead` 50;
+/// kernel feature `namespace-profile-mint`, enabled only by nv-stx-storage's CP-019 build, as purpose 47's grant): the
+/// [`ProviderOwnedReadGrant`] ONE forwarded provider dispatch reads one namespace's provider-owned rows under
+/// (`MetadataScope::for_provider_owned_read`: point gets and one bounded range read, no write). Minted for the origin
+/// provider only. Its caller, storage's supervisor endpoint, mints it once per dispatch after its (provider, origin)
+/// table and its origin checks, and never caches or reuses it. The namespace and its values come from the live view
+/// (an unknown namespace, or one of another tenant, is no namespace of it); the deadline is the dispatch's, cut to
+/// [`CLUSTER_SESSION_GRANT_MAX`] (5 s).
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): the origin is the agent's own dispatch or another host method, this instance is not
+///   an admitted storage instance, or the namespace is unknown, another tenant's or not `Active`.
+/// - `StaleGeneration`: this instance's admission is not the live one, or `deadline` has already passed.
+// SEAM-02 INV-DM-09: the grant takes its authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-34: the origin provider's dispatch, through an admitted storage instance, now, for an Active namespace
+#[cfg(feature = "namespace-profile-mint")]
+pub fn mint_provider_owned_read_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    origin: DispatchOriginRef<'_>,
+    scope: NamespaceScope,
+    deadline: Deadline,
+) -> Result<ProviderOwnedReadGrant, DomainError> {
+    // SEAM-03 INV-MD-02: for the origin provider only, never the agent's own dispatch
+    let Some(provider) = metadata_dispatch_provider(origin) else {
+        tracing::warn!(
+            ?origin,
+            "provider-owned read grant refused: not a provider dispatch"
+        );
+        return Err(DomainError::ScopeMismatch);
+    };
+    let deadline = cluster_grant_deadline(live, local, deadline)?;
+    let ns = live.namespace(&scope).ok_or(DomainError::ScopeMismatch)?;
+    Ok(ProviderOwnedReadGrant::mint(
+        &SEAL,
+        nv_stx_types::context::ProviderOwnedReadGrantParts {
+            scope,
+            namespace_epoch: ns.namespace_epoch,
+            policy_generation: ns.policy_generation,
+            provider: provider.to_owned(),
+            minted_by: local.issuer,
+            deadline,
+        },
+    ))
+}
+
+/// S4.20 P1b-2a, the product start's registration of a pinned outbox consumer (SEAM-03 owner nv-stx5's R1 of 19
+/// November 2026, purpose `OutboxConsumerRegister` 49; the XO's ruling of the same day; SEAM-01 owner nv-stx's YES;
+/// kernel feature `consumer-register-mint`, enabled only by nv-stx-storage's `data-path` feature): the
+/// [`OutboxConsumerRegisterGrant`] ONE registration of `consumer` in ONE namespace writes under
+/// (`MetadataScope::for_outbox_consumer_register`: insert of the consumer's absent rows only). Its caller, storage's product start, mints it per namespace and per attempt, after
+/// its static consumer table pinned `consumer`, and never caches or reuses it. `assigned` is the node's signed catalog
+/// assignment; the namespace must be one of it. The namespace and its values come from the live view; the deadline is
+/// the start's, cut to [`CLUSTER_SESSION_GRANT_MAX`].
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): the namespace is not in `assigned`, `consumer` is not a consumer ID (1..=64 printable
+///   ASCII bytes), this instance is not an admitted storage instance, or the namespace is unknown, another tenant's or
+///   not `Active`.
+/// - `StaleGeneration`: this instance's admission is not the live one, or `deadline` has already passed.
+// SEAM-02 INV-DM-09: the grant takes its authority from the live view and the signed assignment only
+// SEAM-14 INV-AUZ-34: an admitted storage instance, now, for an assigned Active namespace
+#[cfg(feature = "consumer-register-mint")]
+pub fn mint_outbox_consumer_register_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    assigned: &[NamespaceScope],
+    consumer: &str,
+    scope: NamespaceScope,
+    deadline: Deadline,
+) -> Result<OutboxConsumerRegisterGrant, DomainError> {
+    // SEAM-03 INV-MD-02: (nv-stx5's R1) a namespace of this node's signed catalog assignment only, never a wildcard
+    if !assigned.contains(&scope) {
+        tracing::warn!(
+            "outbox consumer register grant refused: the namespace is not assigned to this node"
+        );
+        return Err(DomainError::ScopeMismatch);
+    }
+    let id_ok =
+        (1..=64).contains(&consumer.len()) && consumer.bytes().all(|b| b.is_ascii_graphic());
+    if !id_ok {
+        tracing::warn!("outbox consumer register grant refused: not a consumer ID");
+        return Err(DomainError::ScopeMismatch);
+    }
+    let deadline = cluster_grant_deadline(live, local, deadline)?;
+    let ns = live.namespace(&scope).ok_or(DomainError::ScopeMismatch)?;
+    Ok(OutboxConsumerRegisterGrant::mint(
+        &SEAL,
+        nv_stx_types::context::OutboxConsumerRegisterGrantParts {
+            scope,
+            namespace_epoch: ns.namespace_epoch,
+            policy_generation: ns.policy_generation,
+            consumer: consumer.to_owned(),
+            minted_by: local.issuer,
+            deadline,
+        },
+    ))
 }
 
 /// S5.8 slice 2: the one action an [`IngressGroupWriteGrant`] is minted for (SEAM-14 §3.9, `mgmt:` + SEAM-17's

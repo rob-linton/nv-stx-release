@@ -119,8 +119,9 @@ use nv_stx_types::id::{BucketId, CommitId, InternalGenerationId, NamespaceId, Te
 use nv_stx_types::{NamespaceScope, PublicVersionSelector, VersionKind};
 use tikv_client::{CheckLevel, TimestampExt, Transaction, TransactionClient, TransactionOptions};
 
-/// The most keys one start-time transaction holds (the bed's `TikvAuthority::bed_rewrite_index_definitions` and every
-/// build's [`TikvAuthority::register_outbox_consumer`]; inside SEAM-03's 256 mutations, INV-MD-08).
+/// The most keys one start-time transaction holds ([`TikvAuthority::bed_rewrite_index_definitions`] and
+/// [`TikvAuthority::bed_register_outbox_consumer`]; inside SEAM-03's 256 mutations, INV-MD-08).
+#[cfg(feature = "bed-config-source")]
 pub const START_REWRITE_BATCH: usize = 128;
 
 /// One transaction's part of [`TikvAuthority::bed_rewrite_index_definitions`]: each key of `chunk` read locked, judged
@@ -172,8 +173,9 @@ async fn rewrite_chunk(
     Ok(n)
 }
 
-/// One transaction's part of [`TikvAuthority::register_outbox_consumer`]: each consumer row of `chunk` read
+/// One transaction's part of [`TikvAuthority::bed_register_outbox_consumer`]: each consumer row of `chunk` read
 /// locked and judged by `consumer_registration`; an absent one is written at revision 1. Returns how many it wrote.
+#[cfg(feature = "bed-config-source")]
 async fn register_chunk(
     txn: &mut Transaction,
     scope: &NamespaceScope,
@@ -1126,9 +1128,14 @@ pub(crate) fn header_of<R: Record>(scope: &MetadataScope) -> Result<ValueHeader,
         }
         // SEAM-03 INV-MD-05: (WP-D3-19 task 2) a tenant administrative value's owner is the tenant, with no namespace,
         // also when a namespace target's limits scope writes it beside that namespace's own rows
+        // (S4.20 P1b-1) as a provider's ProviderOwnedRecords scope writes its rows beside its namespace's cursor
         (_, Some(t), _)
             if R::DOMAIN == DomainClass::Administrative
-                && scope.purpose() == nv_stx_metadata::authority::ScopePurpose::LimitsAdmin =>
+                && matches!(
+                    scope.purpose(),
+                    nv_stx_metadata::authority::ScopePurpose::LimitsAdmin
+                        | nv_stx_metadata::authority::ScopePurpose::ProviderOwnedRecords
+                ) =>
         {
             (*t.as_bytes(), [0u8; 16])
         }
@@ -4378,11 +4385,12 @@ impl TikvAuthority {
         Ok(rewritten)
     }
 
-    /// WP-D3-02 task 2 (every build since S4.19): registers `consumer_id` for `classes` in every outbox partition of
-    /// `scope` (OutboxConsumer `0x72`, one row per partition), and returns how many rows it wrote. A storage node runs it
-    /// once at its start, before it serves (a bed node beside `bed_rewrite_index_definitions`, a product node for the
-    /// signed catalog's namespaces), for the consumers whose events must be retained before their reader first runs
-    /// (`cp023.metering`). The rule is `nv_stx_metadata::authority::consumer_registration`, the
+    /// BED ONLY (WP-D3-02 task 2): registers `consumer_id` for `classes` in every outbox partition of `scope`
+    /// (OutboxConsumer `0x72`, one row per partition), and returns how many rows it wrote. A bed storage node runs it
+    /// once at its start, beside [`Self::bed_rewrite_index_definitions`], for the consumers whose events must be retained
+    /// before their reader first runs (`cp023.metering`). A product node never calls it: its start registers the consumer
+    /// through the scoped purpose-49 `OutboxConsumerRegister` grant over its assigned namespaces only (S4.20 P1b-2a;
+    /// SEAM-03 owner nv-stx5's ruling on #3148). The rule is `nv_stx_metadata::authority::consumer_registration`, the
     /// one `GuardedTxn::register_outbox_consumer` applies: an absent row is written at revision 1 (cursor 0, fence 1), a
     /// row of the same classes is kept (its cursor and fence are never reset), a row of other classes is `MD_CONFLICT`.
     /// The rows commit in pessimistic transactions of at most [`START_REWRITE_BATCH`] keys (INV-MD-08), each read locked
@@ -4392,7 +4400,8 @@ impl TikvAuthority {
     /// # Errors
     /// The key codec's refusal of `scope` or `consumer_id`; `MD_CONFLICT`; `MD_VALUE_MALFORMED` for a row that does not
     /// decode; the broker lease's refusal; the metadata store's.
-    pub async fn register_outbox_consumer(
+    #[cfg(feature = "bed-config-source")]
+    pub async fn bed_register_outbox_consumer(
         &self,
         scope: &NamespaceScope,
         consumer_id: &str,
@@ -6346,6 +6355,11 @@ impl GuardedTxn for TikvTxn<'_> {
             if let Err(e) = self.gate.marker(m) {
                 return Err(self.abort(e).await);
             }
+        }
+        // SEAM-03 INV-MD-02: (S4.32 S6r PR C, nv-stx-6e's L1) the purpose's commit-time check, marker or not: a
+        // self-marked commit never reaches `marker` above
+        if let Err(e) = self.gate.at_commit() {
+            return Err(self.abort(e).await);
         }
         // (P9 9b-1) a self-marked scope (the ClusterBootstrap latch) is its own reconcile identity: the row it writes
         // records this CommitId, so an undetermined commit is ambiguous under it and settled by reading that row. A
