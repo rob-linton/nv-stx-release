@@ -1563,6 +1563,59 @@ impl crate::exec::serve::DataSink for CountingSink {
     }
 }
 
+/// Records each drive's started writer threads from the store the host hands over (S6.27 `drive_threads`).
+#[cfg(feature = "data-path")]
+#[derive(Default)]
+struct ThreadsSink(std::sync::Mutex<Option<Vec<usize>>>);
+
+#[cfg(feature = "data-path")]
+impl crate::exec::serve::DataSink for ThreadsSink {
+    fn hosted(
+        self: Arc<Self>,
+        _: Arc<dyn std::any::Any + Send + Sync>,
+        store: Arc<dyn std::any::Any + Send + Sync>,
+    ) {
+        let set = store
+            .downcast::<crate::drives::DriveSet<TestPool>>()
+            .expect("the host hands over its DriveSet");
+        *self.0.lock().unwrap() = Some(set.threads_per_drive());
+    }
+}
+
+/// S6.27 (XO, 22 November 2026): the `drive_threads` setting reaches the `DriveConfig` the host starts its drives
+/// with. Absent (the host's default) every drive starts the generic profile's 4 writer threads; 8 and 16 start 8 and
+/// 16 on each of the two pools.
+#[cfg(feature = "data-path")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s627_drive_threads_sets_the_writer_threads_each_drive_starts() {
+    for (threads, want) in [(None, 4usize), (Some(8), 8), (Some(16), 16)] {
+        let sink = Arc::new(ThreadsSink::default());
+        let mut host = GetHost::new(NoMeta, Handle::current()).with_drive_writers(true);
+        if let Some(t) = threads {
+            host = host.with_drive_threads(t);
+        }
+        let mut o = get_opening(
+            &[(A, Act::Open), (B, Act::Open)],
+            &[A, B],
+            host.with_sink(Some(
+                Arc::clone(&sink) as Arc<dyn crate::exec::serve::DataSink>
+            )),
+        );
+        let r = run_until(&mut o, 2, Duration::from_secs(1)).await;
+        assert_eq!(
+            r.statuses.last(),
+            Some(&DataReady::Ready),
+            "{:?}",
+            r.statuses
+        );
+        assert_eq!(
+            sink.0.lock().unwrap().clone(),
+            Some(vec![want, want]),
+            "drive_threads {threads:?}"
+        );
+    }
+}
+
 /// C0 DENY (q79 design note 2, review M1; lane nv-stx's flip blocker on #2186). The feared loss: a node whose
 /// carrier pool stays unopened past `RECLAIM_DELAY` while its reclaimer sweeps the other pools would take a v5
 /// carrier's earlier records there as row-less orphans. It cannot happen. With one of two configured pools refused, the
