@@ -1044,7 +1044,7 @@ mod backup_read;
 #[cfg(feature = "backup-read-mint")]
 pub use backup_read::{
     ACTION_GET_OBJECT, ACTION_GET_OBJECT_VERSION, BackupReadTarget, ExportReadTarget,
-    backup_export_root, backup_repository_root, mint_backup_read_context, mint_export_read_context,
+    backup_export_root, backup_repository_root, mint_backup_read_context, mint_import_read_context,
 };
 
 /// (S3.9 slice 5b B2) The requested job's source-context mint: the read-only context a `job.requested` job's source is

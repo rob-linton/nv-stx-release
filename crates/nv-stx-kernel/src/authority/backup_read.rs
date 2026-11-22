@@ -20,7 +20,7 @@
 //!    compared byte for byte on the `ObjectKey`: no normalising, no decoding of `/` or `..`, and the root alone is not
 //!    a key under it.
 //!
-//! (S4.18 T5-2; nv-stx5's SEAM-24 ruling (i), nv-stx's kernel conditions) [`mint_export_read_context`] is the import's
+//! (S4.18 T5-2; nv-stx5's SEAM-24 ruling (i), nv-stx's kernel conditions) [`mint_import_read_context`] is the import's
 //! sibling: the same steps 1-5 in the same order, its root the export package root `<prefix>/nvstx-exp/v1/<export_id>/`
 //! (SEAM-24 §3.16 L1020, outside every repository root) and its selector `Current`; storage reads only the package's
 //! header and manifest under it, at admission. The repository mint is unchanged byte for byte.
@@ -171,7 +171,7 @@ pub fn backup_export_root(prefix: &str, export: ExportId) -> String {
 /// As [`mint_backup_read_context`].
 // SEAM-02 INV-DM-09: authority from the live view only; the caller names, never grants
 // SEAM-14 INV-AUZ-21: no context without the kernel's acceptance of this read's decision
-pub fn mint_export_read_context(
+pub fn mint_import_read_context(
     live: &dyn LiveAuthority,
     local: &LocalService,
     target: ExportReadTarget<'_>,

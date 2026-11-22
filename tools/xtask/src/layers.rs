@@ -407,10 +407,12 @@ const IMPORT_ADMIT_HANDLER: (&str, &str) = ("nv-stx-storage", "src/scc_metadata/
 /// may name the decision acceptance only, never `mint_backup_read_context`.
 const JOB_REQUEST_HANDLER: (&str, &str) = ("nv-stx-storage", "src/scc_metadata/job_request.rs");
 /// The kernel functions of the backup read feature, each with its product callers: the repository mint only in the
-/// `repository.get` handler, the import package mint only in the import handler, and the decision acceptance both run.
+/// `repository.get` handler, the import package mint only in the import handler, and the decision acceptance both run
+/// (and, as main has it, the job request handler). The import never names main's export-read mint
+/// (`mint_export_read_context`, [`EXPORT_READ_FNS`]): the SEAM-14 owner nv-stx7's ruling of 22 November 2026.
 const BACKUP_READ_FNS: [(&str, &[(&str, &str)]); 3] = [
     ("mint_backup_read_context", &[REPOSITORY_GET_HANDLER]),
-    ("mint_export_read_context", &[IMPORT_ADMIT_HANDLER]),
+    ("mint_import_read_context", &[IMPORT_ADMIT_HANDLER]),
     (
         "accept_owner_read_decision",
         &[
@@ -9402,16 +9404,16 @@ mod tests {
     /// another storage file, the repository mint in the import handler.
     #[test]
     fn t52_the_import_package_mint_has_one_call_site() {
-        let export = "fn f() { let _ = authority::mint_export_read_context(a, b, c, d, e, f, g); }";
+        let import = "fn f() { let _ = authority::mint_import_read_context(a, b, c, d, e, f, g); }";
         let repo = "fn f() { let _ = authority::mint_backup_read_context(a, b, c, d, e, f, g); }";
         let accept =
             "fn f() { let _ = authority::accept_owner_read_decision(a, b, c, d, e, f, g); }";
         let imports = "src/scc_metadata/imports.rs";
         let repo_get = "src/scc_metadata/repository_get.rs";
-        assert!(backup_read_call_violations("nv-stx-storage", imports, export, false).is_empty());
+        assert!(backup_read_call_violations("nv-stx-storage", imports, import, false).is_empty());
         assert!(backup_read_call_violations("nv-stx-storage", imports, accept, false).is_empty());
         assert_eq!(
-            backup_read_call_violations("nv-stx-storage", repo_get, export, false).len(),
+            backup_read_call_violations("nv-stx-storage", repo_get, import, false).len(),
             1
         );
         assert_eq!(
@@ -9419,10 +9421,42 @@ mod tests {
             1
         );
         assert_eq!(
-            backup_read_call_violations("nv-stx-storage", "src/scc_metadata.rs", export, false)
+            backup_read_call_violations("nv-stx-storage", "src/scc_metadata.rs", import, false)
                 .len(),
             1
         );
+    }
+
+    /// S4.18 T5-2 (the SEAM-14 owner nv-stx7's ruling of 22 November 2026, points 1-4): the import handler names its own
+    /// mint, never main's ServiceIdentity export-read mint, and main's export product keeps main's. Both scans of
+    /// `mint_scan` that own these names run. DENY: `imports.rs` naming `mint_export_read_context`; the export product
+    /// naming `mint_import_read_context`. ALLOW: `imports.rs` naming `mint_import_read_context`; the export product
+    /// naming `mint_export_read_context` (main's rule, unchanged).
+    #[test]
+    fn t52_imports_names_the_import_mint_never_mains_export_read_mint() {
+        let scan = |rel: &str, text: &str| {
+            let mut v = backup_read_call_violations("nv-stx-storage", rel, text, false);
+            v.extend(export_read_call_violations(
+                "nv-stx-storage",
+                rel,
+                text,
+                false,
+            ));
+            v
+        };
+        let export = "fn f() { let _ = nv_stx_kernel::authority::mint_export_read_context(a, b, c, d, e, f, g); }";
+        let import = "fn f() { let _ = nv_stx_kernel::authority::mint_import_read_context(a, b, c, d, e, f, g); }";
+        let imports = "src/scc_metadata/imports.rs";
+        let product = "src/recovery_methods/export/product.rs";
+        // DENY: the import handler naming main's export-read mint
+        let deny = scan(imports, export);
+        assert_eq!(deny.len(), 1, "{deny:?}");
+        assert!(deny[0].contains("mint_export_read_context"), "{deny:?}");
+        // ALLOW: the import handler naming its own mint
+        assert!(scan(imports, import).is_empty());
+        // main's export product keeps main's mint and never names the import's
+        assert!(scan(product, export).is_empty());
+        assert_eq!(scan(product, import).len(), 1);
     }
 
     /// S3.9 slice 5b B2: `nv-stx-kernel/job-source-mint` is storage's alone and only through its `dev-gate`; the mint

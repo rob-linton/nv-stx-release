@@ -17,7 +17,7 @@
 //!    and then the manifest (`manifest`, kind 12), and nothing else: CP-019's `read_import_source` in one snapshot (this
 //!    namespace's cp-005 E-11 development-loopback Destination `dest_id`, the #2308 owner check, the Active bucket, the
 //!    owner's `s3:GetObject` decision over the R4 guards), the kernel's `accept_owner_read_decision`, then
-//!    `mint_export_read_context` (the key strictly under `<prefix>/nvstx-exp/v1/<export_id>/`, the prefix from the
+//!    `mint_import_read_context` (the key strictly under `<prefix>/nvstx-exp/v1/<export_id>/`, the prefix from the
 //!    live Destination record only), then `GetEngine::get` with the size cap checked from the head before any body byte
 //!    ([`MAX_HEADER_BYTES`], [`MAX_MANIFEST_BYTES`]).
 //!    - Before the mint (another namespace's or a non-loopback Destination, a non-owner, an inactive namespace): the
@@ -566,7 +566,7 @@ pub(crate) fn admit<O: ImportOps>(
         // nv-stx7 condition 8 as amended: a key the mint's root check refused is an integrity refusal with its row
         PackageRead::RootRefused => {
             tracing::error!(
-                "SCC import admit: the export mint refused a package key; refused at I2"
+                "SCC import admit: the import mint refused a package key; refused at I2"
             );
             Verified {
                 source: ImportSource {
@@ -770,7 +770,7 @@ mod package {
     use nv_stx_errors::{Deadline, auz, err};
     use nv_stx_kernel::authority::{
         AcceptRefusal, ExportReadTarget, LiveNamespace, accept_owner_read_decision,
-        backup_export_root, mint_export_read_context,
+        backup_export_root, mint_import_read_context,
     };
     use nv_stx_types::DomainError;
     use nv_stx_types::context::StorageFormatVersion;
@@ -885,7 +885,7 @@ mod package {
             },
             bucket,
         };
-        let ctx = mint_export_read_context(
+        let ctx = mint_import_read_context(
             &live,
             deps.local,
             ExportReadTarget {
@@ -907,12 +907,12 @@ mod package {
             DomainError::StaleGeneration => {
                 tracing::warn!(
                     cause = "stale generation or admission",
-                    "SCC import admit: the export mint refused; retryable"
+                    "SCC import admit: the import mint refused; retryable"
                 );
                 PackageRead::Refused(auz::AUZ_POLICY_CHANGED)
             }
             other => {
-                tracing::warn!(refusal = ?other, "SCC import admit: the export mint refused");
+                tracing::warn!(refusal = ?other, "SCC import admit: the import mint refused");
                 PackageRead::Refused(err::ERR_INTERNAL)
             }
         })?;

@@ -480,7 +480,7 @@ fn t52_the_package_root_is_the_loopback_destinations_export_root_only() {
 
 /// nv-stx5 (e), nv-stx7 conditions 6 and 7 and the M3 ruling's condition 5, through storage's real package read
 /// (`package::read`: CP-019's snapshot and owner check over the in-memory backup-read world, the kernel's acceptance and
-/// export mint) with a recording reader. ALLOW: this namespace's own development-loopback Destination reads the header
+/// import mint) with a recording reader. ALLOW: this namespace's own development-loopback Destination reads the header
 /// and the manifest, each capped, and nothing else. DENY: a Destination that is not a development loopback (a remote
 /// nv-stx cluster: a cross-cluster source) and another namespace's Destination are concealed before anything is read.
 #[cfg(feature = "backup-loopback")]

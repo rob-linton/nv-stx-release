@@ -1,6 +1,6 @@
 //! S4.18 T5-2 (nv-stx5's SEAM-24 ruling (i), nv-stx's kernel conditions, nv-stx7's SEAM-14 conditions 1-8): the import
-//! package mint [`mint_export_read_context`]. ALLOW: the owner's read of its own package's header and manifest, under
-//! the export root. DENY (concealed): a key under the repository root through the export mint and a key under the
+//! package mint [`mint_import_read_context`]. ALLOW: the owner's read of its own package's header and manifest, under
+//! the export root. DENY (concealed): a key under the repository root through the import mint and a key under the
 //! export root through the repository mint (cross-root); the root alone; another export's root; another prefix; another
 //! namespace's bucket. The root join of [`backup_export_root`] for an empty and a non-empty prefix.
 
@@ -30,7 +30,7 @@ fn emint(
     t: ExportReadTarget<'_>,
     a: &AcceptedDecision,
 ) -> Result<std::sync::Arc<nv_stx_types::context::RequestContext>, DomainError> {
-    mint_export_read_context(
+    mint_import_read_context(
         &live(),
         &local(),
         t,
@@ -70,7 +70,7 @@ fn t52_allow_the_owner_reads_its_own_package_header_and_manifest() {
     }
 }
 
-/// DENY (nv-stx7 condition 3; concealed): a repository key through the export mint, and an export key through the
+/// DENY (nv-stx7 condition 3; concealed): a repository key through the import mint, and an export key through the
 /// repository mint, each with a decision accepted for exactly that key.
 #[test]
 fn t52_deny_a_key_of_the_other_root_through_either_mint() {
