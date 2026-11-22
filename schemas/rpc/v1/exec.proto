@@ -487,6 +487,12 @@ message RouteDecisionRecord {
 message Reconcile {
   bytes commit_id = 1;                        // 16-byte CommitId; also in Envelope.ids.commit_id
   bool fence_if_unpublished = 2;
+  // S1.16 (G4 PR-1, additive): the candidate the CommitId's PublicationMarker names, from the PutTarget (or
+  // CompleteTarget) fields 1, 2 and 4. A worker that advertises bit 11 refuses a Reconcile missing or with a malformed
+  // one (PROTOCOL_VIOLATION, no marker write); it never derives or guesses them.
+  bytes bucket = 3;                           // 16-byte BucketId
+  bytes key = 4;                              // ObjectKey, 1..=1024 bytes
+  bytes generation = 5;                       // 16-byte InternalGenerationId
 }
 
 message ReconcileResult {

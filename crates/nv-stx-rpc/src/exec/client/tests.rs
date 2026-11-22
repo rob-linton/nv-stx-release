@@ -546,6 +546,7 @@ fn uncertain_put_reconciles_and_never_replays() {
         Ok(Step::Reconcile(Reconcile {
             commit_id: COMMIT.to_vec(),
             fence_if_unpublished: true,
+            ..Reconcile::default()
         }))
     );
     assert_eq!(op.state(), State::Uncertain);

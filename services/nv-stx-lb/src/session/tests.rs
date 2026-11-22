@@ -851,6 +851,8 @@ fn the_lb_offers_the_agreed_features() {
             .with(Feature::EXEC_COMPLETE_CONTINUATION)
             .with(Feature::PERMIT_CRC32C)
             .with(Feature::EXEC_RESERVE_INLINE)
+            // S1.16 (G4 PR-1): bit 11, so a PUT's uncertain ending is reconciled only with a storage offering it too
+            .with(Feature::RECONCILE_FENCE)
             // operator q44 R-E: an exec session offers the relay (NVSTX_IPC_RELAY unset in the test environment)
             .with(Feature::TRANSPORT_LOCAL_RELAY)
             // D36 (c): an exec session posts early windows when storage offers bit 20 and a cap

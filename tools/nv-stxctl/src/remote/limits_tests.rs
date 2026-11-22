@@ -467,6 +467,15 @@ fn serve_with_body(
 /// One verb at cluster authority against `response`, through the real profile grammar and runner: the exit, stdout,
 /// stderr, and the request head and body sent.
 fn run_cluster(words: &[&str], response: Vec<u8>) -> (u8, String, String, String, Vec<u8>) {
+    run_cluster_output("json", words, response)
+}
+
+/// [`run_cluster`] under `--output <output>` (S2.19: the usage verbs' tests run it under `table` too).
+pub(super) fn run_cluster_output(
+    output: &str,
+    words: &[&str],
+    response: Vec<u8>,
+) -> (u8, String, String, String, Vec<u8>) {
     let d = tmp("limits");
     let (cfg, ca) = card(&d);
     let tok = token_file(&d);
@@ -482,7 +491,7 @@ fn run_cluster(words: &[&str], response: Vec<u8>) -> (u8, String, String, String
         "--token-file",
         tok.to_str().unwrap(),
         "--output",
-        "json",
+        output,
     ];
     argv.extend_from_slice(words);
     let Ok(Invocation::Remote(r)) = profile::parse(&argv, &no_env) else {

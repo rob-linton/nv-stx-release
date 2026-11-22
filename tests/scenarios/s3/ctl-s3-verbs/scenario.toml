@@ -1,0 +1,766 @@
+# S2.19 slice 15 (iii), XO ruling (D) of 22 November 2026: the nine S3-served nv-stxctl verbs (grant create|revoke,
+# s3 identity-mappings set|show|delete|list, s3 folder-security put|get|delete; the S3_OWED rows of
+# services/nv-stx-agent/src/mgmt/node_e2e/mod.rs) driven by the tier-B `ctl` step against a real bed (nv-stx-lb +
+# nv-stx-storage + TiKV/PD). Format: tests/scenarios/src/scenario/mod.rs, "ctl S3 commands". Kit and run commands:
+# tools/bench/s219s15/README.md.
+#
+# Actors (each `--actor <name>=<ip:port>,<sni>,<0600 creds file>,<bucket>`, bound by tools/bench/s219s15/host.sh):
+#   a  tenant A's namespace owner on A's endpoint (bucket {bucket_a})
+#   n  a principal of A's namespace that is not its owner (minted by A's owner with `nv-stxctl s3 principal create`)
+#   b  tenant B's namespace owner on B's own endpoint (bucket {bucket_b}, another namespace)
+#   x  a key ID no namespace knows (A's owner key ID with one character changed), on A's endpoint
+#   s  A's owner key ID with a wrong secret, on A's endpoint
+# A ctl step with `actor` signs with that actor's credentials over its `via` actor's endpoint (default its own).
+#
+# Rows per verb: ALLOW (exit 0 and a read-back: put/set then get/show prints the stored value, delete then get/show is
+# the concealed not-found, list prints the mappings in subject order) and DENY, each asserting nv-stxctl's exit
+# (schemas/errors/cli-exit-codes.v1.toml) and, as its guard, the S3 <Code> of nv-stxctl's refusal line:
+#   (a)  unknown key / bad signature: authn, 403 InvalidAccessKeyId / SignatureDoesNotMatch, exit 4
+#   (b)  the namespace's non-owner: authz, 403 AccessDenied, exit 4
+#   (c)  tenant B's valid key on A's endpoint: authn, 403 InvalidAccessKeyId, exit 4 (as
+#        services/nv-stx-lb/src/pipeline/folder_security_tests.rs `folder_security_of_another_namespace_or_tenant_...`)
+#   (c2) KEPT: B on B's OWN endpoint naming A's bucket (folder security, grants) or A's subject (identity mappings):
+#        buckets and mappings are keyed per namespace, so B's endpoint can name them and gets the concealed
+#        not-found (404 NoSuchKey; a grant create, about its bucket, NoSuchBucket), exit 5: never A's data and never
+#        a 403 that would confirm A's resource exists
+#   (d)  an absent record or bucket: ERR_CONCEALED_NOT_FOUND, 404 NoSuchKey (grant create: NoSuchBucket), exit 5
+#   (c2) and (d) are not rows of `identity-mappings list` (it names no record) or `set` (it creates the record, in the
+#        endpoint's own namespace: B naming A's subject on B's endpoint writes B's realm, never A's, so there is
+#        nothing to conceal; whether a foreign principal may be mapped there is not this scenario's question)
+#   (e)  identity-mappings set of a SID already mapped to another subject: AUZ_SID_IN_USE, 409 (SEAM-20's
+#        already_exists rendering, BucketAlreadyOwnedByYou), exit 6
+# Oracle independence: the S3 steps at the top sign with the runner's own SigV4 client (tests/scenarios/src/sigv4.rs),
+# never nv-stxctl's builders, and show each actor's credentials and endpoint do what the ctl authn rows rely on (a, b
+# admitted on their own endpoints; x, s and b-on-a refused with the same codes). The stored mappings, descriptors and
+# grants have no read path but these verbs (no S3 object operation and no /v1 route reads them), so their read-back
+# is the CLI's own get/show/list output; the kit adds a byte compare of each `folder-security get --out` file with
+# the descriptor file that was put.
+#
+# --var (the kit sets every one): bucket_a, bucket_b, bucket_absent, subject_1 < subject_2 (A's owner and non-owner
+# principals as principal:pr_ texts, sorted), subject_absent, release (64 hex), absent_grant (a gt_ never created),
+# sd_owner, sd_owner_group (descriptor files), fsdir (a fresh directory for the get --out files).
+schema  = "nv-stx.scenario.v1"
+class   = "tier-b"
+code    = "s3"
+name    = "ctl-s3-verbs"
+seed    = 20261122
+purpose = "The nine S3-served nv-stxctl verbs (destination grants, identity mappings, folder security) are allowed for the namespace or bucket owner with their stored state read back, and refused for an unknown key, a bad signature, a non-owner and another tenant's key, with absent records and another tenant's names concealed."
+
+[health]
+probes = ["s3-endpoint-reachable"]
+
+[[actor]]
+name = "a"
+
+[[actor]]
+name = "n"
+
+[[actor]]
+name = "b"
+
+[[actor]]
+name = "x"
+
+[[actor]]
+name = "s"
+
+# ---- the bed's credentials and endpoints through the runner's own SigV4 client (tests/scenarios/src/sigv4.rs):
+# the independent oracle of the authentication rows; nv-stxctl's s3.rs builders sign none of these
+[[step]]
+id    = "s3-a-put"
+actor = "a"
+op    = "put"
+key   = "scenarios/s3/ctl-s3-verbs/probe-1"
+size  = 4096
+
+[[step]]
+id    = "s3-a-get"
+actor = "a"
+op    = "get"
+key   = "scenarios/s3/ctl-s3-verbs/probe-1"
+expect = { status = 200, body = "same-as-put" }
+
+[[step]]
+id    = "s3-b-put"
+actor = "b"
+op    = "put"
+key   = "scenarios/s3/ctl-s3-verbs/probe-1"
+size  = 4096
+
+[[step]]
+id    = "s3-b-get"
+actor = "b"
+op    = "get"
+key   = "scenarios/s3/ctl-s3-verbs/probe-1"
+expect = { status = 200, body = "same-as-put" }
+
+[[step]]
+id    = "s3-x-get"
+actor = "x"
+op    = "get"
+key   = "scenarios/s3/ctl-s3-verbs/probe-1"
+expect = { status = 403 }
+negative = { paired_positive = "s3-a-get", pairing = "denied-vs-permitted-same-fixture", guard = "InvalidAccessKeyId", falsified_by = "known-invalid" }
+
+[[step]]
+id    = "s3-s-get"
+actor = "s"
+op    = "get"
+key   = "scenarios/s3/ctl-s3-verbs/probe-1"
+expect = { status = 403 }
+negative = { paired_positive = "s3-a-get", pairing = "denied-vs-permitted-same-fixture", guard = "SignatureDoesNotMatch", falsified_by = "known-invalid" }
+
+[[step]]
+id    = "s3-b-on-a-get"
+actor = "b"
+via   = "a"
+op    = "get"
+key   = "scenarios/s3/ctl-s3-verbs/probe-1"
+expect = { status = 403 }
+negative = { paired_positive = "s3-b-get", pairing = "denied-vs-permitted-same-fixture", guard = "InvalidAccessKeyId", falsified_by = "known-invalid" }
+
+[[step]]
+id    = "s3-a-delete"
+actor = "a"
+op    = "delete"
+key   = "scenarios/s3/ctl-s3-verbs/probe-1"
+expect = { status = 204 }
+
+[[step]]
+id    = "s3-b-delete"
+actor = "b"
+op    = "delete"
+key   = "scenarios/s3/ctl-s3-verbs/probe-1"
+expect = { status = 204 }
+
+# ---- s3 identity-mappings set|show|delete|list (the namespace owner only; SEAM-14 §3.14 SID realm)
+[[step]]
+id    = "im-set-1"
+op    = "ctl"
+actor = "a"
+ctl   = ["s3", "identity-mappings", "set", "--subject", "{subject_1}", "--sid", "S-1-5-21-1-2-3-1001"]
+expect = { stdout = ["{subject_1}\tS-1-5-21-1-2-3-1001\t"] }
+
+# read-back: the show prints what the set stored
+[[step]]
+id    = "im-show-1"
+op    = "ctl"
+actor = "a"
+ctl   = ["s3", "identity-mappings", "show", "--subject", "{subject_1}"]
+expect = { stdout = ["{subject_1}\tS-1-5-21-1-2-3-1001\t"] }
+
+[[step]]
+id    = "im-set-2"
+op    = "ctl"
+actor = "a"
+ctl   = ["s3", "identity-mappings", "set", "--subject", "{subject_2}", "--sid", "S-1-5-21-1-2-3-1002"]
+expect = { stdout = ["{subject_2}\tS-1-5-21-1-2-3-1002\t"] }
+
+# subject order (the kit passes subject_1 < subject_2, both principal:pr_ texts, whose text order is their byte order)
+[[step]]
+id    = "im-list-1"
+op    = "ctl"
+actor = "a"
+ctl   = ["s3", "identity-mappings", "list"]
+expect = { stdout = ["{subject_1}\tS-1-5-21-1-2-3-1001\t", "{subject_2}\tS-1-5-21-1-2-3-1002\t"] }
+
+[[step]]
+id    = "im-delete-2"
+op    = "ctl"
+actor = "a"
+ctl   = ["s3", "identity-mappings", "delete", "--subject", "{subject_2}"]
+
+# read-back: a deleted mapping is the concealed not-found (ERR_CONCEALED_NOT_FOUND, 404 NoSuchKey)
+[[step]]
+id    = "im-show-2-deleted"
+op    = "ctl"
+actor = "a"
+ctl   = ["s3", "identity-mappings", "show", "--subject", "{subject_2}"]
+expect = { exit = 5 }
+negative = { paired_positive = "im-show-1", pairing = "denied-vs-permitted-same-fixture", guard = "NoSuchKey", falsified_by = "deliberate-omission" }
+
+# the subject mapped again (a fresh SID: a SID once named stays Retired), so the delete DENY rows below act on a record
+[[step]]
+id    = "im-set-2b"
+op    = "ctl"
+actor = "a"
+ctl   = ["s3", "identity-mappings", "set", "--subject", "{subject_2}", "--sid", "S-1-5-21-1-2-3-1004"]
+expect = { stdout = ["{subject_2}\tS-1-5-21-1-2-3-1004\t"] }
+
+# (e) a SID already mapped to another subject: AUZ_SID_IN_USE (already_exists, SEAM-20: 409 BucketAlreadyOwnedByYou; exit 6)
+[[step]]
+id    = "im-set-sid-in-use"
+op    = "ctl"
+actor = "a"
+ctl   = ["s3", "identity-mappings", "set", "--subject", "{subject_2}", "--sid", "S-1-5-21-1-2-3-1001"]
+expect = { exit = 6 }
+negative = { paired_positive = "im-set-2", pairing = "denied-vs-permitted-same-fixture", guard = "BucketAlreadyOwnedByYou", falsified_by = "known-invalid" }
+
+# (a) set: a key no namespace knows (authn)
+[[step]]
+id    = "im-set-unknown-key"
+op    = "ctl"
+actor = "x"
+ctl   = ["s3", "identity-mappings", "set", "--subject", "{subject_1}", "--sid", "S-1-5-21-1-2-3-1003"]
+expect = { exit = 4 }
+negative = { paired_positive = "im-set-1", pairing = "denied-vs-permitted-same-fixture", guard = "InvalidAccessKeyId", falsified_by = "known-invalid" }
+
+# (a) set: the owner's key ID with a wrong secret (authn)
+[[step]]
+id    = "im-set-bad-signature"
+op    = "ctl"
+actor = "s"
+ctl   = ["s3", "identity-mappings", "set", "--subject", "{subject_1}", "--sid", "S-1-5-21-1-2-3-1003"]
+expect = { exit = 4 }
+negative = { paired_positive = "im-set-1", pairing = "denied-vs-permitted-same-fixture", guard = "SignatureDoesNotMatch", falsified_by = "known-invalid" }
+
+# (b) set: a member of A's namespace that is not its owner (authz)
+[[step]]
+id    = "im-set-non-owner"
+op    = "ctl"
+actor = "n"
+ctl   = ["s3", "identity-mappings", "set", "--subject", "{subject_1}", "--sid", "S-1-5-21-1-2-3-1003"]
+expect = { exit = 4 }
+negative = { paired_positive = "im-set-1", pairing = "denied-vs-permitted-same-fixture", guard = "AccessDenied", falsified_by = "known-invalid" }
+
+# (c) set: tenant B's valid key on A's endpoint (authn: a key of another namespace is unknown here)
+[[step]]
+id    = "im-set-b-on-a"
+op    = "ctl"
+actor = "b"
+via   = "a"
+ctl   = ["s3", "identity-mappings", "set", "--subject", "{subject_1}", "--sid", "S-1-5-21-1-2-3-1003"]
+expect = { exit = 4 }
+negative = { paired_positive = "im-set-1", pairing = "denied-vs-permitted-same-fixture", guard = "InvalidAccessKeyId", falsified_by = "known-invalid" }
+
+# (a) show: a key no namespace knows (authn)
+[[step]]
+id    = "im-show-unknown-key"
+op    = "ctl"
+actor = "x"
+ctl   = ["s3", "identity-mappings", "show", "--subject", "{subject_1}"]
+expect = { exit = 4 }
+negative = { paired_positive = "im-show-1", pairing = "denied-vs-permitted-same-fixture", guard = "InvalidAccessKeyId", falsified_by = "known-invalid" }
+
+# (a) show: the owner's key ID with a wrong secret (authn)
+[[step]]
+id    = "im-show-bad-signature"
+op    = "ctl"
+actor = "s"
+ctl   = ["s3", "identity-mappings", "show", "--subject", "{subject_1}"]
+expect = { exit = 4 }
+negative = { paired_positive = "im-show-1", pairing = "denied-vs-permitted-same-fixture", guard = "SignatureDoesNotMatch", falsified_by = "known-invalid" }
+
+# (b) show: a member of A's namespace that is not its owner (authz)
+[[step]]
+id    = "im-show-non-owner"
+op    = "ctl"
+actor = "n"
+ctl   = ["s3", "identity-mappings", "show", "--subject", "{subject_1}"]
+expect = { exit = 4 }
+negative = { paired_positive = "im-show-1", pairing = "denied-vs-permitted-same-fixture", guard = "AccessDenied", falsified_by = "known-invalid" }
+
+# (c) show: tenant B's valid key on A's endpoint (authn: a key of another namespace is unknown here)
+[[step]]
+id    = "im-show-b-on-a"
+op    = "ctl"
+actor = "b"
+via   = "a"
+ctl   = ["s3", "identity-mappings", "show", "--subject", "{subject_1}"]
+expect = { exit = 4 }
+negative = { paired_positive = "im-show-1", pairing = "denied-vs-permitted-same-fixture", guard = "InvalidAccessKeyId", falsified_by = "known-invalid" }
+
+# (a) delete: a key no namespace knows (authn)
+[[step]]
+id    = "im-delete-unknown-key"
+op    = "ctl"
+actor = "x"
+ctl   = ["s3", "identity-mappings", "delete", "--subject", "{subject_2}"]
+expect = { exit = 4 }
+negative = { paired_positive = "im-delete-2", pairing = "denied-vs-permitted-same-fixture", guard = "InvalidAccessKeyId", falsified_by = "known-invalid" }
+
+# (a) delete: the owner's key ID with a wrong secret (authn)
+[[step]]
+id    = "im-delete-bad-signature"
+op    = "ctl"
+actor = "s"
+ctl   = ["s3", "identity-mappings", "delete", "--subject", "{subject_2}"]
+expect = { exit = 4 }
+negative = { paired_positive = "im-delete-2", pairing = "denied-vs-permitted-same-fixture", guard = "SignatureDoesNotMatch", falsified_by = "known-invalid" }
+
+# (b) delete: a member of A's namespace that is not its owner (authz)
+[[step]]
+id    = "im-delete-non-owner"
+op    = "ctl"
+actor = "n"
+ctl   = ["s3", "identity-mappings", "delete", "--subject", "{subject_2}"]
+expect = { exit = 4 }
+negative = { paired_positive = "im-delete-2", pairing = "denied-vs-permitted-same-fixture", guard = "AccessDenied", falsified_by = "known-invalid" }
+
+# (c) delete: tenant B's valid key on A's endpoint (authn: a key of another namespace is unknown here)
+[[step]]
+id    = "im-delete-b-on-a"
+op    = "ctl"
+actor = "b"
+via   = "a"
+ctl   = ["s3", "identity-mappings", "delete", "--subject", "{subject_2}"]
+expect = { exit = 4 }
+negative = { paired_positive = "im-delete-2", pairing = "denied-vs-permitted-same-fixture", guard = "InvalidAccessKeyId", falsified_by = "known-invalid" }
+
+# (a) list: a key no namespace knows (authn)
+[[step]]
+id    = "im-list-unknown-key"
+op    = "ctl"
+actor = "x"
+ctl   = ["s3", "identity-mappings", "list"]
+expect = { exit = 4 }
+negative = { paired_positive = "im-list-1", pairing = "denied-vs-permitted-same-fixture", guard = "InvalidAccessKeyId", falsified_by = "known-invalid" }
+
+# (a) list: the owner's key ID with a wrong secret (authn)
+[[step]]
+id    = "im-list-bad-signature"
+op    = "ctl"
+actor = "s"
+ctl   = ["s3", "identity-mappings", "list"]
+expect = { exit = 4 }
+negative = { paired_positive = "im-list-1", pairing = "denied-vs-permitted-same-fixture", guard = "SignatureDoesNotMatch", falsified_by = "known-invalid" }
+
+# (b) list: a member of A's namespace that is not its owner (authz)
+[[step]]
+id    = "im-list-non-owner"
+op    = "ctl"
+actor = "n"
+ctl   = ["s3", "identity-mappings", "list"]
+expect = { exit = 4 }
+negative = { paired_positive = "im-list-1", pairing = "denied-vs-permitted-same-fixture", guard = "AccessDenied", falsified_by = "known-invalid" }
+
+# (c) list: tenant B's valid key on A's endpoint (authn: a key of another namespace is unknown here)
+[[step]]
+id    = "im-list-b-on-a"
+op    = "ctl"
+actor = "b"
+via   = "a"
+ctl   = ["s3", "identity-mappings", "list"]
+expect = { exit = 4 }
+negative = { paired_positive = "im-list-1", pairing = "denied-vs-permitted-same-fixture", guard = "InvalidAccessKeyId", falsified_by = "known-invalid" }
+
+# (c2) B on its own endpoint names A's subject: B's namespace has no such mapping (concealed, never A's SID)
+[[step]]
+id    = "im-show-b-own"
+op    = "ctl"
+actor = "b"
+ctl   = ["s3", "identity-mappings", "show", "--subject", "{subject_1}"]
+expect = { exit = 5 }
+negative = { paired_positive = "im-show-1", pairing = "denied-vs-permitted-same-fixture", guard = "NoSuchKey", falsified_by = "deliberate-omission" }
+
+# (c2) B's delete of A's subject on B's endpoint: concealed not-found, A's mapping untouched (im-list-final)
+[[step]]
+id    = "im-delete-b-own"
+op    = "ctl"
+actor = "b"
+ctl   = ["s3", "identity-mappings", "delete", "--subject", "{subject_1}"]
+expect = { exit = 5 }
+negative = { paired_positive = "im-delete-2", pairing = "denied-vs-permitted-same-fixture", guard = "NoSuchKey", falsified_by = "deliberate-omission" }
+
+# (d) a subject with no mapping: ERR_CONCEALED_NOT_FOUND
+[[step]]
+id    = "im-show-absent"
+op    = "ctl"
+actor = "a"
+ctl   = ["s3", "identity-mappings", "show", "--subject", "{subject_absent}"]
+expect = { exit = 5 }
+negative = { paired_positive = "im-show-1", pairing = "denied-vs-permitted-same-fixture", guard = "NoSuchKey", falsified_by = "deliberate-omission" }
+
+# (d) delete of a subject with no mapping: ERR_CONCEALED_NOT_FOUND
+[[step]]
+id    = "im-delete-absent"
+op    = "ctl"
+actor = "a"
+ctl   = ["s3", "identity-mappings", "delete", "--subject", "{subject_absent}"]
+expect = { exit = 5 }
+negative = { paired_positive = "im-delete-2", pairing = "denied-vs-permitted-same-fixture", guard = "NoSuchKey", falsified_by = "deliberate-omission" }
+
+# read-back after every DENY row: A's two mappings as A's owner left them, in subject order
+[[step]]
+id    = "im-list-final"
+op    = "ctl"
+actor = "a"
+ctl   = ["s3", "identity-mappings", "list"]
+expect = { stdout = ["{subject_1}\tS-1-5-21-1-2-3-1001\t", "{subject_2}\tS-1-5-21-1-2-3-1004\t"] }
+
+[[step]]
+id    = "im-delete-1"
+op    = "ctl"
+actor = "a"
+ctl   = ["s3", "identity-mappings", "delete", "--subject", "{subject_1}"]
+
+[[step]]
+id    = "im-delete-2b"
+op    = "ctl"
+actor = "a"
+ctl   = ["s3", "identity-mappings", "delete", "--subject", "{subject_2}"]
+
+# ---- s3 folder-security put|get|delete (bucket A, prefix s15/a/; the descriptors are the kit's binary self-relative
+# SDs, owner S-1-5-32-544 and owner + group S-1-5-32-545; the kit compares each --out file with what was put)
+[[step]]
+id    = "fs-put-1"
+op    = "ctl"
+actor = "a"
+ctl   = ["s3", "folder-security", "put", "--bucket", "{bucket_a}", "--prefix", "s15/a/", "--descriptor", "{sd_owner}"]
+expect = { stdout = ["1\t"] }
+
+# read-back: descriptor generation 1; the bytes go to get-1 (the kit: cmp get-1 sd-owner)
+[[step]]
+id    = "fs-get-1"
+op    = "ctl"
+actor = "a"
+ctl   = ["s3", "folder-security", "get", "--bucket", "{bucket_a}", "--prefix", "s15/a/", "--out", "{fsdir}/get-1"]
+expect = { stdout = ["1\t"] }
+
+[[step]]
+id    = "fs-put-2"
+op    = "ctl"
+actor = "a"
+ctl   = ["s3", "folder-security", "put", "--bucket", "{bucket_a}", "--prefix", "s15/a/", "--descriptor", "{sd_owner_group}"]
+expect = { stdout = ["2\t"] }
+
+# read-back: the replacement, generation 2 (the kit: cmp get-2 sd-owner-group)
+[[step]]
+id    = "fs-get-2"
+op    = "ctl"
+actor = "a"
+ctl   = ["s3", "folder-security", "get", "--bucket", "{bucket_a}", "--prefix", "s15/a/", "--out", "{fsdir}/get-2"]
+expect = { stdout = ["2\t"] }
+
+[[step]]
+id    = "fs-delete-1"
+op    = "ctl"
+actor = "a"
+ctl   = ["s3", "folder-security", "delete", "--bucket", "{bucket_a}", "--prefix", "s15/a/"]
+
+# read-back: a deleted record is the concealed not-found
+[[step]]
+id    = "fs-get-deleted"
+op    = "ctl"
+actor = "a"
+ctl   = ["s3", "folder-security", "get", "--bucket", "{bucket_a}", "--prefix", "s15/a/", "--out", "{fsdir}/get-3"]
+expect = { exit = 5 }
+negative = { paired_positive = "fs-get-1", pairing = "denied-vs-permitted-same-fixture", guard = "NoSuchKey", falsified_by = "deliberate-omission" }
+
+# the record again, so the DENY rows below act on one
+[[step]]
+id    = "fs-put-3"
+op    = "ctl"
+actor = "a"
+ctl   = ["s3", "folder-security", "put", "--bucket", "{bucket_a}", "--prefix", "s15/a/", "--descriptor", "{sd_owner}"]
+
+# (a) put: a key no namespace knows (authn)
+[[step]]
+id    = "fs-put-unknown-key"
+op    = "ctl"
+actor = "x"
+ctl   = ["s3", "folder-security", "put", "--bucket", "{bucket_a}", "--prefix", "s15/a/", "--descriptor", "{sd_owner_group}"]
+expect = { exit = 4 }
+negative = { paired_positive = "fs-put-1", pairing = "denied-vs-permitted-same-fixture", guard = "InvalidAccessKeyId", falsified_by = "known-invalid" }
+
+# (a) put: the owner's key ID with a wrong secret (authn)
+[[step]]
+id    = "fs-put-bad-signature"
+op    = "ctl"
+actor = "s"
+ctl   = ["s3", "folder-security", "put", "--bucket", "{bucket_a}", "--prefix", "s15/a/", "--descriptor", "{sd_owner_group}"]
+expect = { exit = 4 }
+negative = { paired_positive = "fs-put-1", pairing = "denied-vs-permitted-same-fixture", guard = "SignatureDoesNotMatch", falsified_by = "known-invalid" }
+
+# (b) put: a member of A's namespace that is not its owner (authz)
+[[step]]
+id    = "fs-put-non-owner"
+op    = "ctl"
+actor = "n"
+ctl   = ["s3", "folder-security", "put", "--bucket", "{bucket_a}", "--prefix", "s15/a/", "--descriptor", "{sd_owner_group}"]
+expect = { exit = 4 }
+negative = { paired_positive = "fs-put-1", pairing = "denied-vs-permitted-same-fixture", guard = "AccessDenied", falsified_by = "known-invalid" }
+
+# (c) put: tenant B's valid key on A's endpoint (authn)
+[[step]]
+id    = "fs-put-b-on-a"
+op    = "ctl"
+actor = "b"
+via   = "a"
+ctl   = ["s3", "folder-security", "put", "--bucket", "{bucket_a}", "--prefix", "s15/a/", "--descriptor", "{sd_owner_group}"]
+expect = { exit = 4 }
+negative = { paired_positive = "fs-put-1", pairing = "denied-vs-permitted-same-fixture", guard = "InvalidAccessKeyId", falsified_by = "known-invalid" }
+
+# (c2) put: B on its own endpoint names A's bucket, which B's namespace does not hold: concealed not-found
+[[step]]
+id    = "fs-put-b-own"
+op    = "ctl"
+actor = "b"
+ctl   = ["s3", "folder-security", "put", "--bucket", "{bucket_a}", "--prefix", "s15/a/", "--descriptor", "{sd_owner_group}"]
+expect = { exit = 5 }
+negative = { paired_positive = "fs-put-1", pairing = "denied-vs-permitted-same-fixture", guard = "NoSuchKey", falsified_by = "deliberate-omission" }
+
+# (a) get: a key no namespace knows (authn)
+[[step]]
+id    = "fs-get-unknown-key"
+op    = "ctl"
+actor = "x"
+ctl   = ["s3", "folder-security", "get", "--bucket", "{bucket_a}", "--prefix", "s15/a/", "--out", "{fsdir}/get-4"]
+expect = { exit = 4 }
+negative = { paired_positive = "fs-get-1", pairing = "denied-vs-permitted-same-fixture", guard = "InvalidAccessKeyId", falsified_by = "known-invalid" }
+
+# (a) get: the owner's key ID with a wrong secret (authn)
+[[step]]
+id    = "fs-get-bad-signature"
+op    = "ctl"
+actor = "s"
+ctl   = ["s3", "folder-security", "get", "--bucket", "{bucket_a}", "--prefix", "s15/a/", "--out", "{fsdir}/get-5"]
+expect = { exit = 4 }
+negative = { paired_positive = "fs-get-1", pairing = "denied-vs-permitted-same-fixture", guard = "SignatureDoesNotMatch", falsified_by = "known-invalid" }
+
+# (b) get: a member of A's namespace that is not its owner (authz)
+[[step]]
+id    = "fs-get-non-owner"
+op    = "ctl"
+actor = "n"
+ctl   = ["s3", "folder-security", "get", "--bucket", "{bucket_a}", "--prefix", "s15/a/", "--out", "{fsdir}/get-6"]
+expect = { exit = 4 }
+negative = { paired_positive = "fs-get-1", pairing = "denied-vs-permitted-same-fixture", guard = "AccessDenied", falsified_by = "known-invalid" }
+
+# (c) get: tenant B's valid key on A's endpoint (authn)
+[[step]]
+id    = "fs-get-b-on-a"
+op    = "ctl"
+actor = "b"
+via   = "a"
+ctl   = ["s3", "folder-security", "get", "--bucket", "{bucket_a}", "--prefix", "s15/a/", "--out", "{fsdir}/get-7"]
+expect = { exit = 4 }
+negative = { paired_positive = "fs-get-1", pairing = "denied-vs-permitted-same-fixture", guard = "InvalidAccessKeyId", falsified_by = "known-invalid" }
+
+# (c2) get: B on its own endpoint names A's bucket, which B's namespace does not hold: concealed not-found
+[[step]]
+id    = "fs-get-b-own"
+op    = "ctl"
+actor = "b"
+ctl   = ["s3", "folder-security", "get", "--bucket", "{bucket_a}", "--prefix", "s15/a/", "--out", "{fsdir}/get-8"]
+expect = { exit = 5 }
+negative = { paired_positive = "fs-get-1", pairing = "denied-vs-permitted-same-fixture", guard = "NoSuchKey", falsified_by = "deliberate-omission" }
+
+# (a) delete: a key no namespace knows (authn)
+[[step]]
+id    = "fs-delete-unknown-key"
+op    = "ctl"
+actor = "x"
+ctl   = ["s3", "folder-security", "delete", "--bucket", "{bucket_a}", "--prefix", "s15/a/"]
+expect = { exit = 4 }
+negative = { paired_positive = "fs-delete-1", pairing = "denied-vs-permitted-same-fixture", guard = "InvalidAccessKeyId", falsified_by = "known-invalid" }
+
+# (a) delete: the owner's key ID with a wrong secret (authn)
+[[step]]
+id    = "fs-delete-bad-signature"
+op    = "ctl"
+actor = "s"
+ctl   = ["s3", "folder-security", "delete", "--bucket", "{bucket_a}", "--prefix", "s15/a/"]
+expect = { exit = 4 }
+negative = { paired_positive = "fs-delete-1", pairing = "denied-vs-permitted-same-fixture", guard = "SignatureDoesNotMatch", falsified_by = "known-invalid" }
+
+# (b) delete: a member of A's namespace that is not its owner (authz)
+[[step]]
+id    = "fs-delete-non-owner"
+op    = "ctl"
+actor = "n"
+ctl   = ["s3", "folder-security", "delete", "--bucket", "{bucket_a}", "--prefix", "s15/a/"]
+expect = { exit = 4 }
+negative = { paired_positive = "fs-delete-1", pairing = "denied-vs-permitted-same-fixture", guard = "AccessDenied", falsified_by = "known-invalid" }
+
+# (c) delete: tenant B's valid key on A's endpoint (authn)
+[[step]]
+id    = "fs-delete-b-on-a"
+op    = "ctl"
+actor = "b"
+via   = "a"
+ctl   = ["s3", "folder-security", "delete", "--bucket", "{bucket_a}", "--prefix", "s15/a/"]
+expect = { exit = 4 }
+negative = { paired_positive = "fs-delete-1", pairing = "denied-vs-permitted-same-fixture", guard = "InvalidAccessKeyId", falsified_by = "known-invalid" }
+
+# (c2) delete: B on its own endpoint names A's bucket, which B's namespace does not hold: concealed not-found
+[[step]]
+id    = "fs-delete-b-own"
+op    = "ctl"
+actor = "b"
+ctl   = ["s3", "folder-security", "delete", "--bucket", "{bucket_a}", "--prefix", "s15/a/"]
+expect = { exit = 5 }
+negative = { paired_positive = "fs-delete-1", pairing = "denied-vs-permitted-same-fixture", guard = "NoSuchKey", falsified_by = "deliberate-omission" }
+
+# (d) a prefix with no record
+[[step]]
+id    = "fs-get-absent"
+op    = "ctl"
+actor = "a"
+ctl   = ["s3", "folder-security", "get", "--bucket", "{bucket_a}", "--prefix", "s15/none/", "--out", "{fsdir}/get-9"]
+expect = { exit = 5 }
+negative = { paired_positive = "fs-get-1", pairing = "denied-vs-permitted-same-fixture", guard = "NoSuchKey", falsified_by = "deliberate-omission" }
+
+# (d) delete of a prefix with no record
+[[step]]
+id    = "fs-delete-absent"
+op    = "ctl"
+actor = "a"
+ctl   = ["s3", "folder-security", "delete", "--bucket", "{bucket_a}", "--prefix", "s15/none/"]
+expect = { exit = 5 }
+negative = { paired_positive = "fs-delete-1", pairing = "denied-vs-permitted-same-fixture", guard = "NoSuchKey", falsified_by = "deliberate-omission" }
+
+# (d) a bucket A's namespace does not hold (absent bucket and record are one 404)
+[[step]]
+id    = "fs-put-absent-bucket"
+op    = "ctl"
+actor = "a"
+ctl   = ["s3", "folder-security", "put", "--bucket", "{bucket_absent}", "--prefix", "s15/a/", "--descriptor", "{sd_owner}"]
+expect = { exit = 5 }
+negative = { paired_positive = "fs-put-1", pairing = "denied-vs-permitted-same-fixture", guard = "NoSuchKey", falsified_by = "deliberate-omission" }
+
+# read-back after every DENY row: the record fs-put-3 stored (the kit: cmp get-final sd-owner)
+[[step]]
+id    = "fs-get-final"
+op    = "ctl"
+actor = "a"
+ctl   = ["s3", "folder-security", "get", "--bucket", "{bucket_a}", "--prefix", "s15/a/", "--out", "{fsdir}/get-final"]
+
+[[step]]
+id    = "fs-delete-final"
+op    = "ctl"
+actor = "a"
+ctl   = ["s3", "folder-security", "delete", "--bucket", "{bucket_a}", "--prefix", "s15/a/"]
+
+# ---- grant create|revoke (the bucket owner only; WP-D2-05 destination grants). No verb reads a grant back: the
+# revoke of the saved ID answering 204 where a never-created ID is the concealed 404 (gr-revoke-absent) is the read-back
+[[step]]
+id    = "gr-create"
+op    = "ctl"
+actor = "a"
+ctl   = ["grant", "create", "--bucket", "{bucket_a}", "--release", "{release}"]
+expect = { stdout = ["gt_"] }
+save  = { a_grant = "stdout" }
+
+[[step]]
+id    = "gr-revoke"
+op    = "ctl"
+actor = "a"
+ctl   = ["grant", "revoke", "--bucket", "{bucket_a}", "--grant", "{a_grant}"]
+
+# (a) create: a key no namespace knows (authn)
+[[step]]
+id    = "gr-create-unknown-key"
+op    = "ctl"
+actor = "x"
+ctl   = ["grant", "create", "--bucket", "{bucket_a}", "--release", "{release}"]
+expect = { exit = 4 }
+negative = { paired_positive = "gr-create", pairing = "denied-vs-permitted-same-fixture", guard = "InvalidAccessKeyId", falsified_by = "known-invalid" }
+
+# (a) create: the owner's key ID with a wrong secret (authn)
+[[step]]
+id    = "gr-create-bad-signature"
+op    = "ctl"
+actor = "s"
+ctl   = ["grant", "create", "--bucket", "{bucket_a}", "--release", "{release}"]
+expect = { exit = 4 }
+negative = { paired_positive = "gr-create", pairing = "denied-vs-permitted-same-fixture", guard = "SignatureDoesNotMatch", falsified_by = "known-invalid" }
+
+# (b) create: a member of A's namespace that does not own the bucket (authz)
+[[step]]
+id    = "gr-create-non-owner"
+op    = "ctl"
+actor = "n"
+ctl   = ["grant", "create", "--bucket", "{bucket_a}", "--release", "{release}"]
+expect = { exit = 4 }
+negative = { paired_positive = "gr-create", pairing = "denied-vs-permitted-same-fixture", guard = "AccessDenied", falsified_by = "known-invalid" }
+
+# (c) create: tenant B's valid key on A's endpoint (authn)
+[[step]]
+id    = "gr-create-b-on-a"
+op    = "ctl"
+actor = "b"
+via   = "a"
+ctl   = ["grant", "create", "--bucket", "{bucket_a}", "--release", "{release}"]
+expect = { exit = 4 }
+negative = { paired_positive = "gr-create", pairing = "denied-vs-permitted-same-fixture", guard = "InvalidAccessKeyId", falsified_by = "known-invalid" }
+
+# (a) revoke: a key no namespace knows (authn)
+[[step]]
+id    = "gr-revoke-unknown-key"
+op    = "ctl"
+actor = "x"
+ctl   = ["grant", "revoke", "--bucket", "{bucket_a}", "--grant", "{a_grant}"]
+expect = { exit = 4 }
+negative = { paired_positive = "gr-revoke", pairing = "denied-vs-permitted-same-fixture", guard = "InvalidAccessKeyId", falsified_by = "known-invalid" }
+
+# (a) revoke: the owner's key ID with a wrong secret (authn)
+[[step]]
+id    = "gr-revoke-bad-signature"
+op    = "ctl"
+actor = "s"
+ctl   = ["grant", "revoke", "--bucket", "{bucket_a}", "--grant", "{a_grant}"]
+expect = { exit = 4 }
+negative = { paired_positive = "gr-revoke", pairing = "denied-vs-permitted-same-fixture", guard = "SignatureDoesNotMatch", falsified_by = "known-invalid" }
+
+# (b) revoke: a member of A's namespace that does not own the bucket (authz)
+[[step]]
+id    = "gr-revoke-non-owner"
+op    = "ctl"
+actor = "n"
+ctl   = ["grant", "revoke", "--bucket", "{bucket_a}", "--grant", "{a_grant}"]
+expect = { exit = 4 }
+negative = { paired_positive = "gr-revoke", pairing = "denied-vs-permitted-same-fixture", guard = "AccessDenied", falsified_by = "known-invalid" }
+
+# (c) revoke: tenant B's valid key on A's endpoint (authn)
+[[step]]
+id    = "gr-revoke-b-on-a"
+op    = "ctl"
+actor = "b"
+via   = "a"
+ctl   = ["grant", "revoke", "--bucket", "{bucket_a}", "--grant", "{a_grant}"]
+expect = { exit = 4 }
+negative = { paired_positive = "gr-revoke", pairing = "denied-vs-permitted-same-fixture", guard = "InvalidAccessKeyId", falsified_by = "known-invalid" }
+
+# (c2) create: B on its own endpoint names A's bucket: absent in B's namespace (a grant is created on its bucket: NoSuchBucket)
+[[step]]
+id    = "gr-create-b-own"
+op    = "ctl"
+actor = "b"
+ctl   = ["grant", "create", "--bucket", "{bucket_a}", "--release", "{release}"]
+expect = { exit = 5 }
+negative = { paired_positive = "gr-create", pairing = "denied-vs-permitted-same-fixture", guard = "NoSuchBucket", falsified_by = "deliberate-omission" }
+
+# (c2) revoke: B on its own endpoint names A's bucket and grant: concealed (a revoke names a grant: NoSuchKey)
+[[step]]
+id    = "gr-revoke-b-own"
+op    = "ctl"
+actor = "b"
+ctl   = ["grant", "revoke", "--bucket", "{bucket_a}", "--grant", "{a_grant}"]
+expect = { exit = 5 }
+negative = { paired_positive = "gr-revoke", pairing = "denied-vs-permitted-same-fixture", guard = "NoSuchKey", falsified_by = "deliberate-omission" }
+
+# (d) create on a bucket A's namespace does not hold
+[[step]]
+id    = "gr-create-absent-bucket"
+op    = "ctl"
+actor = "a"
+ctl   = ["grant", "create", "--bucket", "{bucket_absent}", "--release", "{release}"]
+expect = { exit = 5 }
+negative = { paired_positive = "gr-create", pairing = "denied-vs-permitted-same-fixture", guard = "NoSuchBucket", falsified_by = "deliberate-omission" }
+
+# (d) revoke of a grant ID never created: ERR_CONCEALED_NOT_FOUND
+[[step]]
+id    = "gr-revoke-absent"
+op    = "ctl"
+actor = "a"
+ctl   = ["grant", "revoke", "--bucket", "{bucket_a}", "--grant", "{absent_grant}"]
+expect = { exit = 5 }
+negative = { paired_positive = "gr-revoke", pairing = "denied-vs-permitted-same-fixture", guard = "NoSuchKey", falsified_by = "deliberate-omission" }
+
+# read-back: the saved grant still exists for its owner (revoked stays revoked, 204; an unknown ID is 404 above)
+[[step]]
+id    = "gr-revoke-again"
+op    = "ctl"
+actor = "a"
+ctl   = ["grant", "revoke", "--bucket", "{bucket_a}", "--grant", "{a_grant}"]
