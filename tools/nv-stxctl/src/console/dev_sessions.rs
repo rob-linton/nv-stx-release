@@ -45,6 +45,18 @@
 //!   created new, mode 0600 (an existing path is refused before any connection); the first chunk names the core's size
 //!   and its SHA-256 from the card's `tel.capture.created` record, and the whole file must match both, else it is
 //!   removed and the exit is 14 (integrity). The core may hold the provider's secrets: keep the file private.
+//! - `console dev sessions test-clock get <ds> <nd>`: `GET /dev/v1/sessions/{ds}/cards/{nd}/test-clock` (SEAM-06
+//!   test-clock slice (c)), the same read for `dev.test_clock.get`: the card's development test-clock script
+//!   `{offset_ms, uncertainty_ms, steps: [{at_ms, jump_ms}]}`, the 64-bit members decimal strings. A card with no
+//!   script answers the concealed 404 (5), as the console relays it.
+//! - `console dev sessions test-clock set <ds> <nd> --file <script.json>`: `PUT /dev/v1/sessions/{ds}/cards/{nd}/
+//!   test-clock` with the file's script. The file is a regular file of at most [`MAX_TEST_CLOCK_FILE`] bytes holding
+//!   exactly the console's `TestClockView` form (no other member; `offset_ms` and each `jump_ms` a canonical i64
+//!   decimal string, each `at_ms` a canonical u64 one, `uncertainty_ms` a u32 JSON integer), read and checked before
+//!   any connection (else exit 2, nothing sent); the script is sent re-serialized from those checked members. The
+//!   bounds (step count, order, zero jumps, uncertainty) are the card's, which refuses a script out of them with
+//!   `MGT_FIELD_INVALID` (2). The card's 200 (the script its storage now holds) is printed. A lost answer is
+//!   `outcome_unknown` (12): the card may have installed the script; read it back with `test-clock get`.
 //! - `console dev sessions reset <ds>` and `reseed <ds>`: `POST /dev/v1/sessions/{ds}/reset` (or `/reseed`) `{}`. The
 //!   console records the session's next workspace generation; the card side stays `pending` until the card frame
 //!   exists. Each call is a new generation; a created or active session only.
@@ -56,14 +68,16 @@
 //! 43 base64), a login account (`[a-z_][a-z0-9_-]{0,31}`), 1-2 distinct actions of `inspect` and `restart`, and a
 //! recovery card that is one of the session's cards (named when the session has several). The nine create options
 //! belong to `create` only; `--installation`, exactly once and an `in_…` ID, belongs to `dumps capture` and `profiles
-//! start` only, and `--seconds` (1-5) and `--hz` (1-999), each at most once, to `profiles start` only.
+//! start` only, and `--seconds` (1-5) and `--hz` (1-999), each at most once, to `profiles start` only; `--file`,
+//! exactly once, belongs to `test-clock set` only.
 //!
 //! What the console answers (exits per SEAM-20 §3.26 through `problem_exit`): only a `pdk` console serves `/dev/v1`,
 //! and any other answers the concealed 404 (5); a card the console has not registered is the concealed 404 (5); a
 //! card whose binding does not delegate `dev` is `CON_ACTION_NOT_DELEGATED` (4); another administrator's session, or
 //! none, is the concealed 404 (5) on show, start, stop, reset and reseed alike, and on a card read so is a session that
 //! is not active or does not pin the card. A lost answer to create, start, stop,
-//! reset, reseed or a dump capture is `outcome_unknown` (12), with a stderr line saying what the console may have done.
+//! reset, reseed, a dump capture, a profile or a test-clock set is `outcome_unknown` (12), with a stderr line saying
+//! what the console or the card may have done.
 
 use std::io::Write;
 use std::ops::RangeInclusive;
@@ -103,6 +117,13 @@ pub(crate) const PROFILE_FLAGS: [&str; 2] = ["--seconds", "--hz"];
 const PROFILES_SUFFIX: &str = "/profiles";
 /// The option of `dumps fetch`.
 const OUT_FLAG: &str = "--out";
+/// `D/cards/{node_id}/test-clock`: `GET` reads the card's development test-clock script, `PUT` sets one.
+const TEST_CLOCK_SUFFIX: &str = "/test-clock";
+/// The option of `test-clock set`: the script's JSON file.
+const FILE_FLAG: &str = "--file";
+/// The largest script file `test-clock set` reads, the bound of the console's other `--file` documents. The largest
+/// script the card accepts (16 steps), even pretty-printed, is a few KiB.
+pub(crate) const MAX_TEST_CLOCK_FILE: u64 = 64 * 1024;
 /// The bytes `dumps fetch` asks for per request (`nv_stx_console_proto::envelope::MAX_DEV_DUMP_CHUNK`).
 const FETCH_CHUNK: u64 = 61_440;
 /// The longest core `dumps fetch` accepts (`nv_stx_config::dev_dump::MAX_CORE_FILE_BYTES`: 512 MiB + 4 MiB).
@@ -136,7 +157,8 @@ pub(super) const USAGE: &str = "console dev sessions serves `create --card nd_�
                      `capabilities <ds> <nd>`, `state <ds> <nd>`, `dumps list <ds> <nd>`, `dumps capture <ds> <nd> \
                      --installation <in_…>`, `dumps fetch <ds> <nd> <cp_…> --out <file>`, `processes <ds> <nd>` \
                      (providers only in this build), `profiles start <ds> <nd> --installation <in_…> --seconds <1..=5> \
-                     [--hz <1..=999>]`, `start <ds>`, `stop <ds>`, `reset <ds>` and `reseed <ds>`";
+                     [--hz <1..=999>]`, `test-clock get <ds> <nd>`, `test-clock set <ds> <nd> --file <script.json>`, \
+                     `start <ds>`, `stop <ds>`, `reset <ds>` and `reseed <ds>`";
 
 /// A `console dev sessions` command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,6 +194,11 @@ pub(crate) enum DevSessionsCommand {
     /// `profiles start <ds> <nd> --installation <in_…> --seconds <s> [--hz <hz>]`: the session, the card, the
     /// installation, the seconds and the frequency.
     ProfilesStart(String, String, String, u64, u64),
+    /// `test-clock get <ds> <nd>`: the session, then the card.
+    TestClockGet(String, String),
+    /// `test-clock set <ds> <nd> --file <script.json>`: the session, the card, then the script's file (read and
+    /// checked by [`run`], before any connection).
+    TestClockSet(String, String, std::path::PathBuf),
 }
 
 /// A checked `create` request.
@@ -403,8 +430,13 @@ pub(crate) fn parse(words: &[&str], flags: &[(&str, &str)]) -> Result<DevSession
     if let ["profiles", "start", ds, nd] = words {
         return profiles_start(ds, nd, flags);
     }
+    if let ["test-clock", "set", ds, nd] = words {
+        return test_clock_set(ds, nd, flags);
+    }
     if let (Some((f, _)), false) = (flags.first(), words == ["create"]) {
-        return Err(if *f == INSTALLATION_FLAG {
+        return Err(if *f == FILE_FLAG {
+            format!("{f} belongs to `console dev sessions test-clock set` only")
+        } else if *f == INSTALLATION_FLAG {
             format!("{f} belongs to `console dev sessions dumps capture` and `profiles start` only")
         } else if PROFILE_FLAGS.contains(f) {
             format!("{f} belongs to `console dev sessions profiles start` only")
@@ -427,8 +459,116 @@ pub(crate) fn parse(words: &[&str], flags: &[(&str, &str)]) -> Result<DevSession
         ["state", ds, nd] => DevSessionsCommand::State(session_id(ds)?, card_id(nd)?),
         ["processes", ds, nd] => DevSessionsCommand::Processes(session_id(ds)?, card_id(nd)?),
         ["dumps", "list", ds, nd] => DevSessionsCommand::DumpsList(session_id(ds)?, card_id(nd)?),
+        ["test-clock", "get", ds, nd] => {
+            DevSessionsCommand::TestClockGet(session_id(ds)?, card_id(nd)?)
+        }
         _ => return Err(USAGE.to_owned()),
     })
+}
+
+/// `test-clock set <ds> <nd>` with its one option, `--file <script.json>`, given exactly once. The file is read and
+/// checked by [`run`] ([`test_clock_body`]), before any connection.
+fn test_clock_set(
+    ds: &str,
+    nd: &str,
+    flags: &[(&str, &str)],
+) -> Result<DevSessionsCommand, String> {
+    let (ds, nd) = (session_id(ds)?, card_id(nd)?);
+    let mut file = None;
+    for &(f, v) in flags {
+        if f != FILE_FLAG {
+            return Err(format!(
+                "{f} does not apply to `console dev sessions test-clock set`"
+            ));
+        }
+        if file.replace(v).is_some() {
+            return Err(format!("{f} given twice"));
+        }
+    }
+    let v = file.ok_or("test-clock set needs --file <script.json>")?;
+    if v.is_empty() {
+        return Err("--file is empty".to_owned());
+    }
+    Ok(DevSessionsCommand::TestClockSet(
+        ds,
+        nd,
+        std::path::PathBuf::from(v),
+    ))
+}
+
+/// The console's `TestClockView` (`nv-stx-console` `api/dev.rs`): the body of `PUT D/cards/{node_id}/test-clock`.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TestClockScript {
+    offset_ms: String,
+    uncertainty_ms: u32,
+    steps: Vec<TestClockStep>,
+}
+
+/// One step of a [`TestClockScript`].
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TestClockStep {
+    at_ms: String,
+    jump_ms: String,
+}
+
+/// A canonical u64 decimal string, the console's form (`"0"`, `"42"`; never `"01"`, `"+1"`, `""` or an overflow).
+fn u64_text(s: &str) -> bool {
+    digits(s) && s.parse::<u64>().is_ok()
+}
+
+/// A canonical i64 decimal string, the console's form (`"0"`, `"-5"`; never `"-0"`, `"+5"`, `"05"` or an overflow).
+fn i64_text(s: &str) -> bool {
+    digits(s.strip_prefix('-').unwrap_or(s)) && s != "-0" && s.parse::<i64>().is_ok()
+}
+
+/// One or more ASCII digits with no leading zero (`"0"` itself is canonical).
+fn digits(s: &str) -> bool {
+    let canonical = s == "0" || !s.starts_with('0');
+    !s.is_empty() && canonical && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The body `test-clock set` sends for the file `path`: a regular file of at most [`MAX_TEST_CLOCK_FILE`] bytes holding
+/// one script in the console's form, re-serialized from its checked members.
+///
+/// # Errors
+/// Why it is refused (never the file's contents).
+pub(crate) fn test_clock_body(path: &std::path::Path) -> Result<String, String> {
+    use std::io::Read as _;
+    let shown = path.display();
+    let f = std::fs::File::open(path).map_err(|e| format!("--file {shown}: {}", e.kind()))?;
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("--file {shown}: {}", e.kind()))?;
+    if !meta.is_file() {
+        return Err(format!("--file {shown} is not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    f.take(MAX_TEST_CLOCK_FILE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("--file {shown}: {}", e.kind()))?;
+    if bytes.len() as u64 > MAX_TEST_CLOCK_FILE {
+        return Err(format!(
+            "--file {shown} is over {MAX_TEST_CLOCK_FILE} bytes"
+        ));
+    }
+    let form = "one test-clock script {\"offset_ms\": \"<i64>\", \"uncertainty_ms\": <u32>, \"steps\": [{\"at_ms\": \
+                \"<u64>\", \"jump_ms\": \"<i64>\"}, …]} with no other member, each 64-bit member a decimal string";
+    let script: TestClockScript =
+        serde_json::from_slice(&bytes).map_err(|_| format!("--file {shown}: not {form}"))?;
+    if !i64_text(&script.offset_ms)
+        || !script
+            .steps
+            .iter()
+            .all(|s| u64_text(&s.at_ms) && i64_text(&s.jump_ms))
+    {
+        return Err(format!(
+            "--file {shown}: a 64-bit member is not a canonical decimal string (no sign but a leading -, no leading \
+             zero, within its range)"
+        ));
+    }
+    serde_json::to_string(&script).map_err(|_| format!("--file {shown}: not {form}"))
 }
 
 /// `dumps capture <ds> <nd>` with its one option, `--installation <in_…>`, given exactly once.
@@ -695,6 +835,46 @@ fn fetch_into(
     0
 }
 
+/// `test-clock set`: the file read and checked ([`test_clock_body`]; exit 2 with no connection), then one
+/// `PUT D/cards/{nd}/test-clock` with it; the console's answer exits by its status and problem. A lost answer is 12:
+/// the card may have installed the script.
+fn set_test_clock(
+    c: &ConsoleRemote,
+    (ds, nd): (&str, &str),
+    file: &std::path::Path,
+    host: &str,
+    token: Option<&str>,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    let body = match test_clock_body(file) {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = writeln!(err, "nv-stxctl: {e}");
+            return EXIT_USAGE;
+        }
+    };
+    let path = format!("{DEV_SESSIONS_PATH}/{ds}{CARDS_SEGMENT}{nd}{TEST_CLOCK_SUFFIX}");
+    let Some(head) = head_for("PUT", &path, host, token, Some(body.len())) else {
+        let _ = writeln!(err, "nv-stxctl: {host}: not a valid request");
+        return EXIT_USAGE;
+    };
+    match send(c, &[head.as_bytes(), body.as_bytes()]) {
+        Ok((status, b)) => answer(c, host, status, &b, out, err),
+        Err(f) => {
+            // a lost answer to a write is never "nothing done" (per SEAM-20 INV-ERR-14)
+            if f.sent {
+                let _ = writeln!(
+                    err,
+                    "nv-stxctl: the card may have installed the test-clock script: run `console dev sessions \
+                     test-clock get` before setting it again"
+                );
+            }
+            failed(host, &f, true, err)
+        }
+    }
+}
+
 fn hex_of(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -711,9 +891,19 @@ pub(crate) fn run(
     if let DevSessionsCommand::DumpsFetch(ds, nd, cp, file) = d {
         return fetch_core(c, (ds, nd, cp), file, host, token, out, err);
     }
+    if let DevSessionsCommand::TestClockSet(ds, nd, file) = d {
+        return set_test_clock(c, (ds, nd), file, host, token, out, err);
+    }
     let (path, body, lost) = match d {
         // run above
-        DevSessionsCommand::DumpsFetch(..) => return EXIT_INTERNAL,
+        DevSessionsCommand::DumpsFetch(..) | DevSessionsCommand::TestClockSet(..) => {
+            return EXIT_INTERNAL;
+        }
+        DevSessionsCommand::TestClockGet(ds, nd) => (
+            format!("{DEV_SESSIONS_PATH}/{ds}{CARDS_SEGMENT}{nd}{TEST_CLOCK_SUFFIX}"),
+            None,
+            None,
+        ),
         DevSessionsCommand::List => (DEV_SESSIONS_PATH.to_owned(), None, None),
         DevSessionsCommand::Show(ds) => (format!("{DEV_SESSIONS_PATH}/{ds}"), None, None),
         DevSessionsCommand::Readiness(ds) => (

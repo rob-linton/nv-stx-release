@@ -168,7 +168,7 @@ output in place. `cargo test -p nv-stxctl` (`commands::skill_tests::the_skill_in
 - `user s3-credentials revoke --authority <authority_cluster> --tenant <tenant_id> --user <principal_id> --namespace <namespace_id> <credential_id> [--idempotency-key <idempotency_key>]`: Revokes one S3 credential of a tenant user (a system super administrator only); the same answer for a credential already revoked.
 - `user show --authority <authority_cluster> --tenant <tenant_id> --user <principal_id>`: One user of a tenant.
 
-### Console authority (`--authority console`) (103)
+### Console authority (`--authority console`) (105)
 
 - `console administrators create <login> --role <console_role> [--password-file <secret_file>] [--password-ssm <ssm_parameter>]`: Creates a console administrator; the password only from a 0600 file or the operator host's SSM helper (one of the two is required).
 - `console administrators set-role <principal_id> <console_role>`: Changes a console administrator's role.
@@ -230,6 +230,8 @@ output in place. `cargo test -p nv-stxctl` (`commands::skill_tests::the_skill_in
 - `console dev sessions start <session_id>`: Starts a development session (pins each card's development epoch).
 - `console dev sessions state <session_id> <node_id>`: A session card's development state snapshot, relayed from the card.
 - `console dev sessions stop <session_id>`: Stops a development session.
+- `console dev sessions test-clock get <session_id> <node_id>`: A session card's development test-clock script, relayed from the card.
+- `console dev sessions test-clock set <session_id> <node_id> --file <path>`: Sets a session card's development test-clock script from a JSON file ({offset_ms, uncertainty_ms, steps}; 64-bit members as decimal strings), relayed to the card, which checks its bounds.
 - `console dev traces query <session_id>`: A session's traces (planned: unsupported_feature, exit 9).
 - `console devices desired-state apply <node_id> --file <path> [--dry-run] [--idempotency-key <idempotency_key>]`: Replaces a card's desired state declaratively: reads it first and compares the canonical documents; nothing is sent when they are equal (result.changed false); else one PUT with If-Match = the revision read and an Idempotency-Key (the caller's or generated, echoed). --dry-run: no write; the RFC 6902 diff with validated_by none (the console has no validate route).
 - `console devices desired-state get <node_id>`: A card's desired state and its ETag.

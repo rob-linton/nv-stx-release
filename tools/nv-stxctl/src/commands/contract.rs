@@ -121,6 +121,9 @@ const fn s3_data(op: &'static str) -> Allow {
     )
 }
 
+/// A `/dev/v1` operation whose console verb a later slice adds. No entry uses it since S2.19's test-clock row typed the
+/// last two; it stays for the next dev operation main adds before its verb, as `Reason::ReservedPlanned` stays.
+#[allow(dead_code)]
 const fn dev(op: &'static str, slice: &'static str) -> Allow {
     allow(
         Source::Dev,
@@ -170,10 +173,8 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
          slice 1)",
     ),
-    // /dev/v1: 2
-    // Test-clock slice (c) of SEAM-06: the card's development test-clock script; its console verb is a later slice
-    dev("dev.sessions.cards.test_clock.get", "a later slice"),
-    dev("dev.sessions.cards.test_clock.set", "a later slice"),
+    // /dev/v1: none (S2.19's test-clock row typed the two test-clock operations as `console dev sessions test-clock
+    // get|set`)
     // the agent's local paths: 1
     allow(
         Source::Local,

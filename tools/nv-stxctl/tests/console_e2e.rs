@@ -1835,6 +1835,229 @@ fn dev_sessions_start_and_card_reads_on_an_unstarted_session_on_the_real_console
     );
 }
 
+/// S2.19's `/dev/v1` test-clock row (SEAM-06 test-clock slice (c)): `console dev sessions test-clock get|set` on the
+/// REAL console, as far as it goes with no card on a live `nvcc/1` channel, each CLI answer equal to the console's own
+/// answer to the same request over this test's pinned client:
+///
+/// - ALLOW (setup): a card registered through the real ceremony, `dev` requested and delegated; a session created on
+///   it (201, `created`) and `show` byte for byte the console's view.
+/// - DENY (no development authority): get and set with no session token are the console's 401, exit 3, before any
+///   session or card is looked at.
+/// - DENY (unstarted session, its own card): get and set are the concealed 404, exit 5 (the session pins no epoch until
+///   it starts, so it holds no card for `dev.test_clock.*`); set gets an answer, so stderr never says "may have".
+/// - DENY (wrong card): a card the session does not pin is the same concealed 404, exit 5.
+/// - DENY (wrong session): a session the console does not hold is the same concealed 404, exit 5.
+/// - Nothing changed: the session is byte for byte what it was.
+///
+/// No real ALLOW of the relay itself: it needs the card's live channel in development mode. The console's own test
+/// (`services/nv-stx-console` `dev_test_clock_relays_to_the_pinned_card_and_renders_its_answer`) covers that half,
+/// and the CLI's ALLOW against a scripted console is `dev_sessions_test_clock_{get_reads_the_cards_script,
+/// set_sends_the_files_script}`.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn dev_sessions_test_clock_on_an_unstarted_session_on_the_real_console() {
+    let console = RealConsole::start_in("devclock");
+    let url = console.url();
+    let pin = format!("sha256:{}", console.pin_hex());
+    let token_file = console.dir.join("token");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&token_file)
+        .unwrap()
+        .write_all(format!("{}\n", console.admin_token()).as_bytes())
+        .unwrap();
+    let tf = token_file.to_str().unwrap();
+    let token = std::fs::read_to_string(&token_file).unwrap();
+    let run = |with_token: bool, verb: &[&str]| {
+        let mut a = vec!["--authority", "console", "--endpoint", &url, "--pin", &pin];
+        if with_token {
+            a.extend(["--token-file", tf]);
+        }
+        a.extend(["--output", "json"]);
+        a.extend(verb);
+        ctl(&console.dir, &a)
+    };
+    let auth = |verb: &[&str]| run(true, verb);
+    let nd = register_card_delegating(&console, &auth, 0x35, Some(&["observe", "dev"]));
+
+    // ALLOW (setup): the session admission passes (registered here, `dev` delegated); the session is `created`
+    let o = auth(&[
+        "console",
+        "dev",
+        "sessions",
+        "create",
+        "--card",
+        &nd,
+        "--workspace",
+        "ws-clock",
+        "--operations",
+        "builds",
+    ]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "create: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let created: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(created["state"], "created", "{created}");
+    assert_eq!(created["cards"], serde_json::json!([nd]), "{created}");
+    let ds = created["session_id"].as_str().unwrap().to_owned();
+    let get_req = |p: &str| {
+        format!(
+            "GET {p} HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {}\r\nconnection: close\r\n\r\n",
+            console.port,
+            token.trim_end()
+        )
+    };
+    let item = format!("/dev/v1/sessions/{ds}");
+    let (st, before) = console.ask(&get_req(&item));
+    assert_eq!(st, 200, "{before}");
+    let o = auth(&["console", "dev", "sessions", "show", &ds]);
+    assert_eq!(o.status.code(), Some(0));
+    assert_eq!(String::from_utf8(o.stdout).unwrap(), before);
+
+    // the script `set` sends, in the console's form, and the compact body the CLI sends for it
+    let script = r#"{"offset_ms":"-1500","uncertainty_ms":250,"steps":[{"at_ms":"1000","jump_ms":"60000"}]}"#;
+    let script_path = console.dir.join("script.json");
+    std::fs::write(&script_path, script).unwrap();
+    let sp = script_path.to_str().unwrap();
+    let put_req = |p: &str, bearer: bool| {
+        let bearer_line = if bearer {
+            format!("authorization: Bearer {}\r\n", token.trim_end())
+        } else {
+            String::new()
+        };
+        format!(
+            "PUT {p} HTTP/1.1\r\nhost: {NAME}:{}\r\n{bearer_line}content-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{script}",
+            console.port,
+            script.len()
+        )
+    };
+    let other_card = if nd == "nd_00000000000000000000000001" {
+        "nd_00000000000000000000000002"
+    } else {
+        "nd_00000000000000000000000001"
+    };
+    let other_session = "ds_00000000000000000000000001";
+    assert_ne!(ds, other_session);
+
+    // DENY: each case through the CLI (its exit and stderr) against the console's own answer to the same request
+    let cases: Vec<(&str, bool, String, String, u16, i32)> = vec![
+        // no development authority: no session token
+        ("get, no token", false, ds.clone(), nd.clone(), 401, 3),
+        ("set, no token", false, ds.clone(), nd.clone(), 401, 3),
+        // the session's own card, on the unstarted session
+        ("get, unstarted", true, ds.clone(), nd.clone(), 404, 5),
+        ("set, unstarted", true, ds.clone(), nd.clone(), 404, 5),
+        // a card the session does not pin
+        (
+            "get, wrong card",
+            true,
+            ds.clone(),
+            other_card.to_owned(),
+            404,
+            5,
+        ),
+        (
+            "set, wrong card",
+            true,
+            ds.clone(),
+            other_card.to_owned(),
+            404,
+            5,
+        ),
+        // a session the console does not hold
+        (
+            "get, wrong session",
+            true,
+            other_session.to_owned(),
+            nd.clone(),
+            404,
+            5,
+        ),
+        (
+            "set, wrong session",
+            true,
+            other_session.to_owned(),
+            nd.clone(),
+            404,
+            5,
+        ),
+    ];
+    for (what, with_token, s, card, status, exit) in &cases {
+        let is_set = what.starts_with("set");
+        let mut verb = vec![
+            "console",
+            "dev",
+            "sessions",
+            "test-clock",
+            if is_set { "set" } else { "get" },
+            s.as_str(),
+            card.as_str(),
+        ];
+        if is_set {
+            verb.extend(["--file", sp]);
+        }
+        let o = run(*with_token, &verb);
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(*exit), "{what}: {stderr}");
+        assert!(
+            stderr.contains(&format!("HTTP {status}")),
+            "{what}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("may have"),
+            "{what}: an answer came: {stderr}"
+        );
+        let ours: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        let path = format!("/dev/v1/sessions/{s}/cards/{card}/test-clock");
+        let req = match (is_set, *with_token) {
+            (true, b) => put_req(&path, b),
+            (false, true) => get_req(&path),
+            (false, false) => format!(
+                "GET {path} HTTP/1.1\r\nhost: {NAME}:{}\r\nconnection: close\r\n\r\n",
+                console.port
+            ),
+        };
+        let (st, oracle) = console.ask(&req);
+        assert_eq!(st, *status, "{what}: {oracle}");
+        let theirs: serde_json::Value = serde_json::from_str(&oracle).unwrap();
+        assert_eq!(
+            (
+                &ours["code"],
+                &ours["status"],
+                &ours["detail"],
+                &ours["detail_code"],
+                &ours["effect"]
+            ),
+            (
+                &theirs["code"],
+                &theirs["status"],
+                &theirs["detail"],
+                &theirs["detail_code"],
+                &theirs["effect"]
+            ),
+            "{what}"
+        );
+        if *status == 404 {
+            assert_eq!(ours["code"], "not_found", "{what}: {ours}");
+            assert!(
+                ours.get("detail_code").is_none(),
+                "{what}: concealed: {ours}"
+            );
+        }
+    }
+    assert_eq!(
+        console.ask(&get_req(&item)),
+        (200, before),
+        "the test-clock calls changed nothing"
+    );
+}
+
 /// S2.19 plan slice 7 (`console dev checkpoints|explain|traces|logs|events …`, `console dev bundles restore`): the PDK
 /// console's planned `/dev/v1` rows through the real console, each CLI answer equal to the console's own answer to
 /// the same request.

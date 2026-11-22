@@ -59,7 +59,8 @@
 //!   fingerprints and delegated actions; never the signed grant or its digest). Read-only; an unknown grant is the
 //!   console's concealed 404, exit 5. The ID is checked as an `EnrollmentGrantId` before any connection.
 //! - `console dev sessions create|list|show|readiness|capabilities|state|dumps list|dumps capture|processes|profiles start|
-//!   start|stop|reset|reseed` (WP-D1-04, S2.11, [`dev_sessions`]): the PDK console's `/dev/v1/sessions`.
+//!   test-clock get|test-clock set|start|stop|reset|reseed` (WP-D1-04, S2.11, SEAM-06 test-clock slice (c),
+//!   [`dev_sessions`]): the PDK console's `/dev/v1/sessions`.
 //! - `console groups …` (WP-D3-29 task 5): the console's device groups ([`groups`]).
 //! - `console administrators create <login> --role <role> --password-file <path>|--password-ssm <name>` and
 //!   `console administrators set-role <principal_id> <role>` (WP-D1-14, S2.14): the console's administrators
@@ -690,6 +691,11 @@ pub(crate) fn parse_argv_with(
             if let Some(o) = out_file.take() {
                 dev_flags.push(("--out", o));
             }
+            // `--file` is also `trust set`'s, `sources create|update`'s and `devices desired-state put|apply`'s flag
+            // and the scan above filed it there; `test-clock set` takes it here
+            if let Some(f) = file_flag.take() {
+                dev_flags.push(("--file", f));
+            }
             ConsoleCommand::DevSessions(dev_sessions::parse(rest, &dev_flags)?)
         }
         ["console", "dev", "os-actions", rest @ ..] => {
@@ -1038,8 +1044,8 @@ pub(crate) fn parse_argv_with(
     }
     if file_flag.is_some() {
         return Err(
-            "--file belongs to `console trust set`, `console sources create|update` and `console devices \
-             desired-state put|apply` only"
+            "--file belongs to `console trust set`, `console sources create|update`, `console devices \
+             desired-state put|apply` and `console dev sessions test-clock set` only"
                 .to_owned(),
         );
     }
