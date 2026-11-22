@@ -1052,9 +1052,11 @@ impl Operation {
         let commit_id = self.commit_id().unwrap_or_default().to_vec();
         self.finish(
             State::Uncertain,
+            // (S1.16) the caller fills bucket, key and generation from the stream's target before it sends this
             Step::Reconcile(px::Reconcile {
                 commit_id,
                 fence_if_unpublished: true,
+                ..px::Reconcile::default()
             }),
         )
     }
