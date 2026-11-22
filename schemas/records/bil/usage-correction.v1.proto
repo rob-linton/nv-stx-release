@@ -1,0 +1,39 @@
+// x-nv-stx-seam: SEAM-25
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-25 §3.12.3 and §3.24 `UsageCorrection` (ADMINISTRATIVE family 0x1B, tenant scope; not the namespace-domain 0x1B
+// NodeWindow) value body v1, schema_id 0x1907 (OD-BIL-12; S4.20 P2-5). Key tuple after the family byte:
+// `namespace_id`, `interval_start_ms:u64` big-endian, `correction_id` (schemas/records/bil/families.v1.toml; owner
+// ruling of 19 November 2026, SEAM-03 owner nv-stx5's Q4). Late evidence for a production-CLOSED interval becomes one
+// insert-only row per affected IntervalUsage series, linked to the closed interval it corrects ([ARCH], §3.12.3): the
+// closed IntervalUsage and IntervalStatus rows are never edited (INV-BIL-32). Insert-if-absent only: no replace, no
+// delete. Rust: `nv_stx_billing::records` (hand-written from this file, prost).
+//
+// Rules (`nv_stx_billing::records::decode_usage_correction`, refusals are MD_VALUE_MALFORMED):
+// - `namespace_id` and `correction_id` are 16 bytes, never zero, and with `interval_start_ms` (<= i64::MAX) equal the
+//   key's (ownership and the link in key and value; the storage host refuses a write or answers no read where they
+//   differ); `correction_id` is a SEAM-02 UsageCorrectionId (0x009C) the host's kernel lent to the tick;
+// - the series and the delta obey an IntervalUsage row's rules (usage-batch.v1.proto `UsageRow`); the delta is not zero;
+// - `source_cursor_kind` 1 (partition batch: no producer fields) or 2 (producer-epoch batch: `producer_id` 16 non-zero
+//   bytes and `boot_epoch` != 0); `seq` != 0; `partition` <= 65535.
+syntax = "proto3";
+
+package nvstx.bil.v1;
+
+message UsageCorrection {
+  bytes namespace_id = 1;                    // the key's namespace_id, 16 bytes
+  uint64 interval_start_ms = 2;              // the key's interval: the CLOSED interval corrected (UTC epoch ms)
+  bytes correction_id = 3;                   // the key's correction_id (lent 0x009C), 16 bytes
+  uint32 meter_ordinal = 4;                  // the series' meter
+  bytes bucket_id = 5;                       // the series' bucket; empty = none
+  uint32 principal_kind = 6;                 // 1 principal, 2 anonymous
+  bytes principal_id = 7;                    // empty when anonymous
+  string quantity = 8;                       // canonical exact i128, the IntervalUsage.quantity type
+  sint64 level_delta = 9;                    // the IntervalUsage.level_delta type; 0 on a counter meter
+  uint32 source_cursor_kind = 10;            // the source UsageBatch's cursor: 1 partition, 2 producer epoch
+  bytes producer_id = 11;                    // a producer-epoch batch's producer, 16 bytes; empty otherwise
+  fixed64 boot_epoch = 12;                   // a producer-epoch batch's packed ProducerEpoch; 0 otherwise
+  uint64 seq = 13;                           // the source batch's to_position: last seq (producer) or commit order
+  uint32 partition = 14;                     // the outbox partition the evidence was read from
+  bool development_interval = 15;            // the corrected interval is a development-run interval
+}

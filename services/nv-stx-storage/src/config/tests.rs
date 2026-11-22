@@ -2177,22 +2177,22 @@ fn s419_prb_a_default_storage_config_starts_with_metering_off() {
     );
 }
 
-/// S4.19: a product build (`data-path` without the bed's file identity) takes `[billing] metering_enabled`. ALLOW:
-/// absent and an empty `[billing]` are OFF (the XO's ruling of 19 November 2026: off until CP-023's intake reads the
-/// evidence, or the held trim grows the outbox without bound); `false` is off; `true` is on. DENY: a value that is not
-/// a boolean is refused, and another key inside `[billing]` is an unknown key; every refusal is `main::run`'s exit 78
-/// (`EXIT_CONFIG`), never read as on or off.
+/// S4.19, S4.20: a product build (`data-path` without the bed's file identity) takes `[billing] metering_enabled`.
+/// ALLOW: absent and an empty `[billing]` are ON (S4.20, the XO's ruling of 19 November 2026: CP-023's intake now
+/// reads and acks the evidence, so the trim releases it); an explicit `false` is off; `true` is on. DENY: a value that
+/// is not a boolean is refused, and another key inside `[billing]` is an unknown key; every refusal is `main::run`'s
+/// exit 78 (`EXIT_CONFIG`), never read as on or off.
 #[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
 #[test]
-fn product_config_takes_the_metering_switch_default_off() {
+fn product_config_takes_the_metering_switch_default_on() {
     assert!(
-        !parse_t(&file(values("p-meter-absent"), ROLE))
+        parse_t(&file(values("p-meter-absent"), ROLE))
             .expect("valid")
             .metering_enabled,
-        "S4.19: absent is off in product until CP-023's intake lands"
+        "S4.20: absent is on in product now that CP-023's intake reads the evidence"
     );
     for (tag, billing, on) in [
-        ("p-meter-empty", json!({}), false),
+        ("p-meter-empty", json!({}), true),
         ("p-meter-off", json!({ "metering_enabled": false }), false),
         ("p-meter-on", json!({ "metering_enabled": true }), true),
     ] {
@@ -2940,12 +2940,11 @@ fn dev_worker_output_grant_is_one_grant_id_or_nothing() {
     }
 }
 
-/// S4.23 piece B: `[dev_worker]`'s grant and webhook destinations. ALLOW: capabilities the worker unit implements with
-/// a slot, and destinations with absolute paths, an `ns_` namespace and trust anchors; absent, no grant and no
-/// destination; (S3.8) a grant without a slot. DENY (exit 78): a capability the unit does not implement, the webhook
-/// egress without a slot, a destination without
-/// trust anchors, a relative key file, a namespace that is not an `ns_` ID, two destinations of one name, an unknown
-/// destination key.
+/// S4.23 piece B: `[dev_worker]`'s grant and webhook destinations. ALLOW: capabilities a supervised worker implements,
+/// with a slot or (S3.9) without one, and destinations with absolute paths, an `ns_` namespace and trust anchors;
+/// absent, no grant and no destination. DENY (exit 78): a capability the worker does not implement, the webhook
+/// egress without a slot, a destination without trust anchors, a relative key file, a namespace that is not an `ns_`
+/// ID, two destinations of one name, an unknown destination key.
 #[cfg(feature = "dev-worker")]
 #[test]
 fn s423_the_dev_worker_grant_and_webhook_destinations_are_checked() {
@@ -2997,7 +2996,7 @@ fn s423_the_dev_worker_grant_and_webhook_destinations_are_checked() {
     assert!(c.capabilities.is_empty() && c.webhooks.is_none());
     let anchors = json!("/etc/nv-stx/anchors.pem");
     for bad in [
-        json!({"capabilities": ["source.read"]}),
+        json!({"capabilities": ["metadata.read"]}),
         json!({"capabilities": ["egress:s3-replica-v1"]}),
         json!({"webhook_destination": [dest("a", "/k", ns)]}),
         json!({"webhook_trust_anchors": anchors, "webhook_destination": [dest("a", "k", ns)]}),
@@ -3012,15 +3011,18 @@ fn s423_the_dev_worker_grant_and_webhook_destinations_are_checked() {
             "{bad} was accepted"
         );
     }
-    // S3.8: a grant without a slot applies on the local route (state.private for a request's correlated state), but
-    // the webhook egress is the worker unit route's only
+    // S3.9: a grant without a slot is the local launch's, which applies it too (derived.create among them); (S3.8)
+    // `state.private` too, but the webhook egress is the worker unit route's only
     let mut v = values("dw-grant-noslot");
-    v["dev_worker"] = json!({"exe": "/w", "scratch": "/s", "release_digest": d, "capabilities": ["log.emit", "state.private"]});
+    v["dev_worker"] = json!({"exe": "/w", "scratch": "/s", "release_digest": d, "capabilities": ["log.emit", "derived.create", "state.private"]});
     let c = parse_t(&file(v, ROLE))
         .expect("valid")
         .dev_worker
         .expect("present");
-    assert_eq!(c.capabilities, ["log.emit", "state.private"]);
+    assert_eq!(
+        c.capabilities,
+        ["log.emit", "derived.create", "state.private"]
+    );
     let mut v = values("dw-grant-noslot-egress");
     v["dev_worker"] = json!({"exe": "/w", "scratch": "/s", "release_digest": d, "capabilities": ["egress:https-webhook-v1"]});
     assert!(matches!(refused(v), StorageConfigError::Field { key, .. } if key == DEV_WORKER_KEY));
@@ -3721,4 +3723,30 @@ fn s413_a_cp015_build_takes_the_shim_release_selector() {
         );
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// (S3.9 slice 5) `[jobs] requested_events`: absent (no table, or a table without the key) is off; `true` turns it
+/// on; a non-boolean and an unknown key are refused.
+#[cfg(feature = "dev-gate")]
+#[test]
+fn s39_5_requested_events_is_off_unless_set() {
+    assert!(
+        !parse_t(&file(values("jobs-absent"), ROLE))
+            .expect("valid")
+            .requested_events
+    );
+    let mut v = values("jobs-empty");
+    v["jobs"] = json!({});
+    assert!(!parse_t(&file(v, ROLE)).expect("valid").requested_events);
+    let mut v = values("jobs-on");
+    v["jobs"] = json!({"requested_events": true});
+    assert!(parse_t(&file(v, ROLE)).expect("valid").requested_events);
+    for bad in [
+        json!({"requested_events": "yes"}),
+        json!({"requested": true}),
+    ] {
+        let mut v = values("jobs-bad");
+        v["jobs"] = bad.clone();
+        assert!(parse_t(&file(v, ROLE)).is_err(), "{bad}");
+    }
 }

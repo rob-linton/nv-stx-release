@@ -12,8 +12,21 @@ entry     = "bin/nv-stx-cp-008-derived-output"
 # gates, not SEAM-16 rules: choose them per hook.
 [hooks]
 "object.committed" = { bundle = "observe", required = false }
+# S3.9 slice 5a: an authorised reprocessing request (POST N/jobs) re-summarises one pinned version
+"job.requested" = { bundle = "observe", required = false }
 
 # Capabilities gate host methods (SEAM-16 §3.14). The template's hooks read only the context they are
 # given, so they request none; add one only when the code calls the host method it gates.
 [capabilities]
 request = []
+
+# WP-D2-09 (S3.9 slice 1): the summary is the job's one derived output, opened, written and closed through 0x0003-0x0005
+# under the destination grant the host names.
+[capabilities."derived.create"]
+version = "1"
+reason  = "one JSON summary per committed object, written under the binding's destination grant"
+
+# S3.9 slice 3: the summary carries the SHA-256 of the committed version's bytes, read sequentially through read_range.
+[capabilities."source.read"]
+version = "1"
+reason  = "hash the committed object's bytes into its summary"

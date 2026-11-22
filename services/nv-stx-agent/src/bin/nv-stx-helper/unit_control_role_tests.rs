@@ -2071,3 +2071,7 @@ fn lb_activate_generation_passes_the_role_check() {
     assert_eq!(link(&b), before);
     assert!(!b.dir.join("var/lib/nv-stx/roles/lb/generation").exists());
 }
+
+/// EX-D0-08 PR 2: the role's directories re-created before each storage or lb start, on this module's beds.
+#[path = "unit_control_role_tmpfiles_tests.rs"]
+mod role_tmpfiles;

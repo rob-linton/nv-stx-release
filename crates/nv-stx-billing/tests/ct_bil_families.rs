@@ -134,19 +134,39 @@ fn the_families_fill_seam_03s_reservation_and_nothing_else() {
             i64::from(*FAMILY_TAGS.end())
         )
     );
-    // the metadata seam itself (SEAM-03) defines no administrative family inside the range
-    let md_tags: Vec<u8> = v["family"]
+    // the metadata seam (SEAM-03) registers inside the range only SEAM-25's own families, by tag and name (S4.20
+    // P1b-1, nv-stx5's yes of 18 Nov: 0x14, 0x15, 0x16 and 0x1A as rows of the key layout); none of its own
+    let md_admin: Vec<(u8, String)> = v["family"]
         .as_array()
         .unwrap()
         .iter()
         .map(|f| f.as_table().unwrap())
         .filter(|t| t["domain"].as_str() == Some("administrative"))
-        .map(|t| u8::try_from(t["tag"].as_integer().unwrap()).unwrap())
+        .map(|t| {
+            (
+                u8::try_from(t["tag"].as_integer().unwrap()).unwrap(),
+                t["name"].as_str().unwrap().to_owned(),
+            )
+        })
         .collect();
-    assert!(!md_tags.is_empty());
-    assert!(
-        md_tags.iter().all(|t| !FAMILY_TAGS.contains(t)),
-        "{md_tags:?}"
+    assert!(md_admin.iter().any(|(t, _)| !FAMILY_TAGS.contains(t)));
+    let in_range: Vec<&(u8, String)> = md_admin
+        .iter()
+        .filter(|(t, _)| FAMILY_TAGS.contains(t))
+        .collect();
+    for (tag, name) in &in_range {
+        assert_eq!(
+            by_tag(*tag).map(|f| f.name),
+            Some(name.as_str()),
+            "SEAM-03 row {tag:#04x} {name} is not SEAM-25's family"
+        );
+    }
+    assert_eq!(
+        in_range.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
+        // S4.20 P2-2 (nv-stx5's Q2 yes of 19 Nov): IntervalStatus 0x17 and LevelCarry 0x18; S4.20 P2-5 (nv-stx5's Q4
+        // yes): UsageCorrection 0x1B
+        vec![0x14, 0x15, 0x16, 0x17, 0x18, 0x1A, 0x1B],
+        "the SEAM-25 families SEAM-03 registers"
     );
     // every reserved tag assigned once, in order
     let tags: Vec<u8> = FAMILIES_V1.iter().map(|f| f.tag).collect();

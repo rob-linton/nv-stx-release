@@ -189,6 +189,73 @@ pub fn principal_row(m: &mut MemPolicyStore, who: u8, state: u32, generation: u6
     );
 }
 
+/// (S3.9 slice 5b B2) The system-scope Session `0x28` key of session `id`.
+#[must_use]
+#[allow(clippy::unwrap_used)]
+pub fn session_key(id: [u8; 16]) -> Vec<u8> {
+    let mut k = KeyBuf::administrative(
+        AdminScope::System,
+        nv_stx_metadata::authority::FAMILY_SESSION,
+    )
+    .unwrap();
+    k.id(&id).unwrap();
+    k.finish().unwrap()
+}
+
+/// (S3.9 slice 5b B2) Session `id` of `who` (homed in the tenant), in `state`, issued at principal state `generation`:
+/// a system row (no owner tenant or namespace), as the cluster session issue stores it.
+#[allow(clippy::unwrap_used)]
+pub fn session_row(m: &mut MemPolicyStore, id: [u8; 16], who: u8, state: u32, generation: u64) {
+    use nv_stx_metadata::records::cluster_session::ClusterSessionRecord;
+    type R = ClusterSessionRecord;
+    let t0 = 1_800_000_000_000;
+    let record = ClusterSessionRecord {
+        session_id: id.to_vec(),
+        principal_id: vec![who; 16],
+        home_tenant_id: TENANT.to_vec(),
+        cluster_id: vec![0x0c; 16],
+        realm_id: vec![0x71; 16],
+        provider_instance_id: vec![],
+        provider_generation: 0,
+        aal: 2,
+        factors: 3,
+        auth_time_ms: t0,
+        principal_state_generation: generation,
+        access_hash: vec![0xA5; 32],
+        access_expires_at_ms: t0 + 15 * 60_000,
+        refresh_hash: vec![0xB6; 32],
+        refresh_seq: 0,
+        prior_refresh: vec![],
+        idle_expires_at_ms: t0 + 60 * 60_000,
+        absolute_expires_at_ms: t0 + 12 * 3_600_000,
+        state,
+        revoke_reason: 0,
+        restriction: 0,
+        mapped_groups: vec![],
+        commit_id: Vec::new(),
+    };
+    let key = session_key(id);
+    let mut body = Vec::new();
+    record.encode_body(&mut body).unwrap();
+    let header = ValueHeader {
+        domain: <R as Record>::DOMAIN,
+        family: <R as Record>::FAMILY,
+        protection: ValueProtection::None,
+        schema_id: <R as Record>::SCHEMA_ID,
+        schema_version: <R as Record>::SCHEMA_VERSION,
+        flags: 0,
+        owner_tenant: [0; 16],
+        owner_namespace: [0; 16],
+        record_revision: 1,
+        required_caps: Vec::new(),
+        ext: Vec::new(),
+    };
+    let (kh, _) = validate_key(&key).unwrap();
+    let bytes = encode_value(&kh, &header, &body).unwrap();
+    crate::authority::decode_record::<R>(&key, &bytes).unwrap();
+    m.insert(key, bytes);
+}
+
 /// The cp-005 E-11 Destination `d` with the SEAM-24 profile bytes `profile`.
 #[must_use]
 pub fn destination(d: [u8; 16], profile: Vec<u8>) -> Destination {
@@ -368,6 +435,126 @@ pub fn store(profile_a: Vec<u8>, profile_b: Vec<u8>) -> MemPolicyStore {
     principal_row(&mut m, OWNER, PRINCIPAL_ACTIVE, PSG);
     principal_row(&mut m, OTHER, PRINCIPAL_ACTIVE, PSG);
     m
+}
+
+/// (S3.9 slice 5) The key of the job request's source in A's bucket [`BUCKET`].
+pub const JOB_KEY: &[u8] = b"src/a.txt";
+/// (S3.9 slice 5) The versioned object version of [`JOB_KEY`] (seq 2, 5 bytes).
+pub const JOB_GEN: u8 = 0x61;
+/// (S3.9 slice 5) The delete marker of [`JOB_KEY`] (seq 3, the current version).
+pub const JOB_MARKER: u8 = 0x62;
+/// (S3.9 slice 5) The null object version of [`JOB_KEY`] (seq 1) when seeded.
+pub const JOB_NULL: u8 = 0x63;
+
+#[allow(clippy::unwrap_used)]
+fn job_version(
+    g: u8,
+    seq: u64,
+    public: nv_stx_metadata::records::publication::PublicVersionKind,
+    kind: nv_stx_metadata::records::publication::EntryKind,
+) -> nv_stx_metadata::records::publication::ObjectVersion {
+    use nv_stx_metadata::records::publication::{EntryKind, ObjectVersion, Representation};
+    let object = kind == EntryKind::Object;
+    let payload: &[u8] = if object { b"hello" } else { b"" };
+    let sha = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, payload);
+    ObjectVersion {
+        generation: vec![g; 16],
+        version_seq: seq,
+        public_version: public as i32,
+        kind: kind as i32,
+        commit_id: vec![0x98; 16],
+        committed_at_ns: 1_762_000_000_123_456_789,
+        logical_length: if object { 5 } else { 0 },
+        etag: if object { b"\"s1\"".to_vec() } else { vec![] },
+        representation: Some(Representation {
+            encryption_profile: vec![0x36; 16],
+            pipeline_digest_alg: 1,
+            pipeline_digest: vec![0x37; 32],
+            record_format_version: 1,
+        }),
+        policy_generation: 4,
+        placement_generation: 9,
+        owner_principal: vec![OWNER; 16],
+        payload_sha256: if object {
+            sha.as_ref().to_vec()
+        } else {
+            vec![]
+        },
+        inline_payload: payload.to_vec(),
+        ..Default::default()
+    }
+}
+
+/// (S3.9 slice 5) Seeds, under A's bucket [`BUCKET`] and [`JOB_KEY`]: the versioned object [`JOB_GEN`], the delete
+/// marker [`JOB_MARKER`] (current) and, when `with_null`, the null object [`JOB_NULL`] the head names.
+#[allow(clippy::unwrap_used)]
+pub fn seed_job_source(m: &mut MemPolicyStore, with_null: bool) {
+    use nv_stx_metadata::authority::{ObjectHeadKey, ObjectVersionKey};
+    use nv_stx_metadata::records::publication::{
+        EntryKind, HeadSummary, ObjectHead, PublicVersionKind,
+    };
+    let s = ns_a();
+    let bucket = BucketId::from_bytes([BUCKET; 16]).unwrap();
+    let key = nv_stx_types::name::ObjectKey::from_wire_bytes(JOB_KEY).unwrap();
+    let at = |g: u8| {
+        ObjectVersionKey {
+            bucket,
+            key: key.clone(),
+            generation: nv_stx_types::id::InternalGenerationId::from_bytes([g; 16]).unwrap(),
+        }
+        .encode_in(&s)
+        .unwrap()
+    };
+    let mut rows = vec![
+        (
+            JOB_GEN,
+            job_version(JOB_GEN, 2, PublicVersionKind::Versioned, EntryKind::Object),
+        ),
+        (
+            JOB_MARKER,
+            job_version(
+                JOB_MARKER,
+                3,
+                PublicVersionKind::Versioned,
+                EntryKind::DeleteMarker,
+            ),
+        ),
+    ];
+    if with_null {
+        rows.push((
+            JOB_NULL,
+            job_version(JOB_NULL, 1, PublicVersionKind::Null, EntryKind::Object),
+        ));
+    }
+    for (g, v) in rows {
+        put(m, &s, at(g), &v);
+    }
+    let head = ObjectHead {
+        current: vec![JOB_MARKER; 16],
+        current_kind: EntryKind::DeleteMarker as i32,
+        last_version_seq: 3,
+        summary: Some(HeadSummary {
+            logical_length: 0,
+            etag: vec![],
+            last_modified_ns: 1,
+            storage_class: 0,
+            tso_ordered: false,
+        }),
+        head_revision: 1,
+        last_commit_id: vec![0x98; 16],
+        null_version: if with_null {
+            vec![JOB_NULL; 16]
+        } else {
+            Vec::new()
+        },
+        ..Default::default()
+    };
+    put(
+        m,
+        &s,
+        ObjectHeadKey { bucket, key }.encode_in(&s).unwrap(),
+        &head,
+    );
 }
 
 /// The namespace stand-in: owner-only (`Selection::None`), or the selected `provider`.

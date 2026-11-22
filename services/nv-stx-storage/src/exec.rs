@@ -172,6 +172,10 @@ pub(crate) mod jobs;
 // data-path with the put.admit gate and the committed feed that read it (P3b-2 S4)
 #[cfg(feature = "data-path")]
 pub(crate) mod binding_gate;
+// S3.9 slice 5: the job.requested event's data (the pinned source and the POST decision's binding)
+#[cfg(feature = "data-path")]
+#[cfg_attr(not(feature = "dev-gate"), allow(dead_code))]
+pub(crate) mod requested_event;
 // S6.25 (F): the sealed read-only outbox grant of an idle namespace after a restart (mint, per-page revalidation, the
 // OutboxScan probe and the FeedDelivery scope of one page); data-path with the committed feed it serves (P3b-2 S4)
 #[cfg(feature = "data-path")]
@@ -194,6 +198,8 @@ pub(crate) mod lock_fp;
 // (only a bed reads `NVSTX_BED_FAILPOINTS`; a product host has `Failpoints::none()`)
 #[cfg(feature = "data-path")]
 pub(crate) mod failpoint;
+// S5.9 task 7: the SEAM-05 §3.29 write-phase failpoints (W1..W5) a PUT checks; armed only by the bed's failpoint parse
+pub(crate) mod phase_point;
 #[cfg(feature = "data-path")]
 pub(crate) mod serve;
 // S4.6: the version-lifecycle provider that decides a PutBucketVersioning and object writes (installed in default
@@ -232,6 +238,9 @@ pub(crate) mod pre_publish;
 // S2.7 3e: the binding resolver, a bound bucket's gates on its binding's own supervised worker (product starts)
 #[cfg(feature = "data-path")]
 pub(crate) mod resolver;
+// S85: the product binding state store (SEAM-16 §3.12.4 over MD 0x85), built per binding by the resolver's grant
+#[cfg(feature = "data-path")]
+pub(crate) mod binding_state_store;
 // WP-D2-03 task 3: put.inspect at W2 on a whole PUT's first window (gate set on a `dev-gate` bed only)
 #[cfg(feature = "data-path")]
 pub(crate) mod put_inspect;
