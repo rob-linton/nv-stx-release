@@ -89,6 +89,12 @@ impl PeerConn {
         }
     }
 
+    /// Returns `events` event credits on stream `id` in one STREAM_CREDIT frame, and sends nothing else.
+    pub(crate) fn send_credit(&mut self, id: u64, events: u32) {
+        let a = self.session.grant_credit(id, events).unwrap();
+        self.run(vec![a]).unwrap();
+    }
+
     /// Sends one frame as given, bypassing this side's machine (a DENY test's malformed peer).
     pub(crate) fn send_raw(&mut self, h: &FrameHeader, body: &[u8]) {
         send(&mut self.s, h, body).unwrap();
@@ -97,6 +103,12 @@ impl PeerConn {
     /// The next RESPONSE or EVENT the acceptor sends (any stream), after feeding every frame to this side's machine;
     /// an EVENT's credit goes back unless it ended the stream. `Closed` when the session ends or `timeout_ms` passes.
     pub(crate) fn next(&mut self, timeout_ms: u64) -> Got {
+        self.next_with(timeout_ms, true)
+    }
+
+    /// [`Self::next`], returning an EVENT's credit only with `credit` (a test that withholds it, then returns it with
+    /// [`Self::send_credit`]).
+    pub(crate) fn next_with(&mut self, timeout_ms: u64, credit: bool) -> Got {
         loop {
             self.s
                 .sock
@@ -122,7 +134,7 @@ impl PeerConn {
                     };
                 }
                 FrameType::Event => {
-                    if !end {
+                    if credit && !end {
                         let a = self.session.grant_credit(stream, 1).unwrap();
                         self.run(vec![a]).unwrap();
                     }

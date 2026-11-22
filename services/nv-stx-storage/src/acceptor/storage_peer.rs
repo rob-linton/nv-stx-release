@@ -503,7 +503,14 @@ fn serve_peer_frames<S: Wire>(
                 let env = opened.then(|| proto::Envelope::decode(conn.body(n)));
                 conn.wipe(n);
                 let answered = match env {
-                    None => continue,
+                    // SEAM-08 §3.12: a frame the machine accepted that is not a REQUEST (a STREAM_CREDIT above all) may
+                    // have returned the event credit a queued EVENT waits for, so the queue flushes here too
+                    None => {
+                        if !ready.out.is_empty() && !flush(conn, ready) {
+                            return;
+                        }
+                        continue;
+                    }
                     Some(Ok(env)) if env.service == service::PEER => {
                         let resp = peers.target.serve(&mut ready.session, id, &env);
                         if opens_windows(&resp) {
@@ -574,7 +581,8 @@ fn flush<S: Wire>(conn: &mut Conn<S>, ready: &mut ReadyPeer) -> bool {
         let sent = match next {
             Out::Event { stream, ev, end } => match conn.session.send_event(*stream) {
                 Ok(()) => send_event(conn, *stream, ev, *end),
-                // the coordinator returns credit as it reads; a STREAM_CREDIT frame flushes again
+                // the coordinator returns credit as it reads: the loop flushes again after the next frame the machine
+                // accepts (a STREAM_CREDIT, an EVENT or a REQUEST)
                 Err(LocalError::NoCredit) => return true,
                 Err(_) => {
                     tracing::warn!(

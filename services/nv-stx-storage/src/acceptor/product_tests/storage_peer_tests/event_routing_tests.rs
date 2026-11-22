@@ -394,3 +394,94 @@ fn s432_s2f_r2_deny_an_event_for_another_stream_session_or_an_unknown_stream() {
     drop(acc);
     let _ = std::fs::remove_dir_all(&w.dir);
 }
+
+/// ALLOW (review M1): the coordinator withholds event credit, so the holder spends its initial credits on posts and
+/// its next post queues on `NoCredit`; one bare STREAM_CREDIT, with no further EVENT or REQUEST, lets it go. The wait
+/// is bounded, so a queue that only flushes on an EVENT or REQUEST fails here rather than hanging.
+#[test]
+fn s432_s2f_r2_allow_a_bare_stream_credit_flushes_a_queued_event() {
+    let rt = rt();
+    let credits = crate::acceptor::INITIAL_EVENT_CREDITS as usize;
+    // five 4 MiB records: 25 posts (none spans two records), more than the holder's event credits
+    let ps: Vec<Vec<u8>> = (0..5u8).map(|i| payload(4 << 20, 20 + i)).collect();
+    let recs: Vec<(u8, &[u8])> = ps
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (i as u8 + 1, p.as_slice()))
+        .collect();
+    let t = pooled_target("r2-acc-credit", [0xE4; 16], &rt, &recs);
+    let (w, acc, addr, me) = world("r2-acc-credit", &t);
+    let mut conn = dial(&me, node(STORAGE_NODE), addr, 10_000).expect("a Ready C4 session");
+    let (sid, total) = open_fetch(&mut conn, &t);
+    assert!(
+        total > (credits * WINDOW_POST) as u64,
+        "more posts than credits"
+    );
+    let all: Vec<u8> = ps.concat();
+    let mut ledger = GrantLedger::new(PEER_WINDOW, PEER_WINDOW_CREDITS).unwrap();
+    let mut seen = Vec::new();
+    let mut offset = 0u64;
+    // the next post on `sid`, its credit withheld: checked against the records written, then released
+    let mut take =
+        |conn: &mut PeerConn, ledger: &mut GrantLedger, timeout_ms: u64| -> Option<u32> {
+            let Got::Event {
+                stream,
+                ev,
+                end: false,
+            } = conn.next_with(timeout_ms, false)
+            else {
+                return None;
+            };
+            assert_eq!(stream, sid);
+            let StageWindow::Posted {
+                seq,
+                offset: at,
+                bytes,
+                crc32c,
+            } = stage_window(&ev).unwrap()
+            else {
+                panic!("a post")
+            };
+            assert_eq!(nv_stx_format::crc32c::crc32c(bytes), crc32c);
+            assert_eq!(at, offset, "posted at the next offset");
+            assert!(
+                bytes == &all[at as usize..at as usize + bytes.len()],
+                "the bytes written"
+            );
+            ledger.posted(seq, at, bytes.len() as u32).unwrap();
+            ledger.released(seq).unwrap();
+            offset += bytes.len() as u64;
+            Some(seq)
+        };
+    // the holder spends every initial credit on posts; none goes back (the coordinator's releases still flow)
+    let mut posted = 0usize;
+    while posted < credits {
+        let n = (credits - posted).min(usize::from(PEER_WINDOW_CREDITS));
+        let seqs: Vec<u32> = (0..n).map(|_| ledger.grant().unwrap()).collect();
+        conn.send_stream_event(sid, &grant(&seqs), false, &mut seen);
+        for _ in 0..n {
+            let seq =
+                take(&mut conn, &mut ledger, 10_000).expect("a post within the holder's credits");
+            conn.send_stream_event(sid, &release(seq), false, &mut seen);
+        }
+        posted += n;
+    }
+    // one more window: the holder has the bytes but no event credit, so its post queues
+    let next = ledger.grant().unwrap();
+    conn.send_stream_event(sid, &grant(&[next]), false, &mut seen);
+    assert!(
+        take(&mut conn, &mut ledger, 500).is_none(),
+        "the post waits for event credit"
+    );
+    // a bare STREAM_CREDIT and nothing else: the queued post arrives
+    conn.send_credit(sid, 1);
+    assert_eq!(
+        take(&mut conn, &mut ledger, 2_000),
+        Some(next),
+        "the queued post went out on the STREAM_CREDIT alone"
+    );
+    assert!(seen.is_empty(), "{seen:?}");
+    drop(conn);
+    drop(acc);
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
