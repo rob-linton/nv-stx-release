@@ -281,6 +281,12 @@
 //! ObjectGroup `0xE7` form) through a read snapshot, and nothing else: no StagingLease range, no pin check, no `0x26` or
 //! `0x2B`, no write, delete or marker.
 //!
+//! (S4.32 S6r PR C; XO ruling option 1 of 22 November 2026, purpose 58) [`ScopePurpose::ProtectionAudit`] writes one
+//! thing: ONE OutboxEvent `0x70` insert into its own namespace's partition 0, which must be an `audit.required` event
+//! of kind `top.protection.rows_lost` by the system actor `storage`, beside partition 0's head as `emit` reads it and
+//! moves it by compare-and-set (once). No other read, range read, write, delete, family, partition or marker (its
+//! commit is self-marked), and no second event.
+//!
 //! (S4.3 PR-C slice C1; SEAM-03 owner nv-stx5's ruling R-S43C1 of 16 November 2026) [`ScopePurpose::RetireCensus`] is
 //! read-only: point gets and range reads of its own namespace's RecordDirectory `0x22` (plain and in its ObjectGroup
 //! `0xE7` form), StagingLease `0x24` and SupersedingEnvelope `0x26` rows. Every write, delete, marker and unchecked
@@ -597,6 +603,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::RestoreAdmin
             | ScopePurpose::RetireCensus
             | ScopePurpose::ProtectionCensus
+            | ScopePurpose::ProtectionAudit
             | ScopePurpose::RoleBindingAdmin
             | ScopePurpose::RoleBindingRead
             | ScopePurpose::SystemInventoryRead
@@ -884,6 +891,16 @@ pub fn family_admitted(
             && matches!(
                 (family, op),
                 (FAMILY_RECORD_DIRECTORY, Get | Scan) | (STRIPE_DESCRIPTOR_FAMILY, Get)
+            );
+    }
+    if purpose == ScopePurpose::ProtectionAudit {
+        // SEAM-03 INV-MD-02: (S4.32 S6r PR C, XO ruling option 1, purpose 58) the outbox emit of one audit event and
+        // nothing else: the event put and partition 0's head get and put, in its own namespace. `ScopeGate` pins the
+        // partition, the event's kind and actor, insert-if-absent, the head's compare-and-set and one of each
+        return domain == DomainClass::Namespace
+            && matches!(
+                (family, op),
+                (FAMILY_OUTBOX_EVENT, Put) | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
             );
     }
     if purpose == ScopePurpose::IngressGroups {
@@ -1414,6 +1431,9 @@ pub struct ScopeGate {
     /// allocated on first use (boxed so every other purpose's gate, and each transaction future holding one, stays
     /// its old size; `None` reads as nothing read or written).
     feed_audit: Option<Box<FeedAudit>>,
+    /// `ProtectionAudit` (S4.32 S6r PR C): whether this transaction already inserted its one event and moved partition
+    /// 0's head (each at most once).
+    rows_lost: RowsLostWrites,
     /// (S3.6 slice 3) A grant-built add-credential `PrincipalAdmin` scope
     /// ([`MetadataScope::tenant_user_credential_principal`]): the exact key of its one principal's mirror (PolicyStripe
     /// `0x05`, `scope_kind` `0x03`, stripe 0) under its own namespace, the one PolicyStripe key it may point-get.
@@ -1474,6 +1494,15 @@ struct FeedAudit {
     job_audited: Option<Vec<u8>>,
     /// Whether this transaction moved outbox partition 0's head.
     head_moved: bool,
+}
+
+/// `ProtectionAudit` (S4.32 S6r PR C): the transaction's two writes, each admitted once.
+#[derive(Clone, Copy, Debug, Default)]
+struct RowsLostWrites {
+    /// The one `top.protection.rows_lost` event was inserted.
+    event: bool,
+    /// Partition 0's head was moved.
+    head: bool,
 }
 
 /// The keys a `BucketOwnershipAdmin` scope may name (S4.19 T3): its bucket's `0x03`, its bucket's policy stripes (the
@@ -2246,6 +2275,7 @@ impl ScopeGate {
             limits_installed: false,
             limits_emitted: false,
             feed_audit: None,
+            rows_lost: RowsLostWrites::default(),
             credential_mirror,
             credential_revoke,
         })
@@ -3200,9 +3230,12 @@ impl ScopeGate {
         {
             return Err(violation());
         }
-        // SEAM-03 INV-MD-30: (S3.7 task 4a) a delivery reads partition 0's head only, the one its audit emit moves
-        if self.purpose == ScopePurpose::FeedDelivery
-            && R::FAMILY == FAMILY_OUTBOX_PARTITION_HEAD
+        // SEAM-03 INV-MD-30: (S3.7 task 4a) a delivery reads partition 0's head only, the one its audit emit moves;
+        // (S4.32 S6r PR C) and so does the protection audit, whose one read this is
+        if matches!(
+            self.purpose,
+            ScopePurpose::FeedDelivery | ScopePurpose::ProtectionAudit
+        ) && R::FAMILY == FAMILY_OUTBOX_PARTITION_HEAD
             && !self.partition_zero(R::FAMILY, key)
         {
             return Err(violation());
@@ -3220,6 +3253,42 @@ impl ScopeGate {
         expected == Some(None)
             && self.own_cursor(key)
             && cursor_of(v).is_some_and(|c| c.consumer_id == own && c.acked_order == 0)
+    }
+
+    /// Under `ProtectionAudit` (S4.32 S6r PR C): a write of `v` (`R`) at `key` (already checked to be this scope's
+    /// namespace and an admitted family) that is the transaction's one outbox emit: the insert into partition 0 of one
+    /// `audit.required` event of kind `top.protection.rows_lost` by the system actor `storage`, and partition 0's head
+    /// moved by compare-and-set; each once.
+    fn rows_lost_write<R: Record>(
+        &mut self,
+        key: &[u8],
+        v: &R,
+        expected: Option<Option<u64>>,
+    ) -> Result<(), MdError> {
+        match R::FAMILY {
+            // SEAM-03 INV-MD-31: the head moves only by compare-and-set at the revision read, never a blind put; once
+            FAMILY_OUTBOX_PARTITION_HEAD => {
+                if expected.is_none() || !self.partition_zero(R::FAMILY, key) || self.rows_lost.head
+                {
+                    return Err(violation());
+                }
+                self.rows_lost.head = true;
+                Ok(())
+            }
+            FAMILY_OUTBOX_EVENT => {
+                // SEAM-03 INV-MD-02: inserted, never overwritten; partition 0; one event per transaction, of the one kind
+                if expected != Some(None)
+                    || !self.partition_zero(R::FAMILY, key)
+                    || self.rows_lost.event
+                    || !outbox_of(v).is_some_and(|e| rows_lost_event(&e))
+                {
+                    return Err(violation());
+                }
+                self.rows_lost.event = true;
+                Ok(())
+            }
+            _ => Err(violation()),
+        }
     }
 
     /// Whether the purpose moves its own consumer's cursor forward from the value it read, by compare-and-set at the
@@ -3907,6 +3976,10 @@ impl ScopeGate {
                 return Err(violation());
             }
         }
+        // SEAM-03 INV-MD-02: (S4.32 S6r PR C, XO ruling option 1) the protection audit's one event and its head move
+        if self.purpose == ScopePurpose::ProtectionAudit {
+            self.rows_lost_write(key, v, expected)?;
+        }
         // SEAM-03 INV-MD-02: (S4.19 T3) a BudgetGrantAdmin write is insert-if-absent or a compare-and-set at the revision
         // this transaction read, per key (`budget`); never an unconditional put
         if let Some(b) = &self.budget {
@@ -4446,6 +4519,8 @@ impl ScopeGate {
             | ScopePurpose::RetireCensus
             // (S4.32 S6r) and so is the protection census
             | ScopePurpose::ProtectionCensus
+            // (S4.32 S6r PR C) the protection audit's commit is self-marked (its scope's CommitId): no 0x16 row
+            | ScopePurpose::ProtectionAudit
             // (S1.18 (C)) both audit scopes are self-marked: an Administrative scope has no marker row
             | ScopePurpose::AdminAudit
             | ScopePurpose::AdminAuditSeal
@@ -4843,6 +4918,25 @@ fn job_finished_of(e: &OutboxEvent) -> Option<Vec<u8>> {
         Some(Details::ExtJobFinished(j)) => Some(j.job_id.clone()),
         _ => None,
     }
+}
+
+/// (S4.32 S6r PR C) Whether `e` is the one outbox event a `ProtectionAudit` transaction may insert: partition 0, class
+/// `audit.required`, carrying a SEAM-18 event that its codec accepts, of kind `top.protection.rows_lost`, by the system
+/// actor `storage` (never a principal under a grant).
+fn rows_lost_event(e: &OutboxEvent) -> bool {
+    use nv_stx_telemetry::audit::proto::actor::Actor as ActorForm;
+    if e.partition != 0 || class_of(&e.r#type) != Some(EventClass::AuditRequired) {
+        return false;
+    }
+    let Ok(d) = nv_stx_telemetry::audit::decode(&e.data) else {
+        return false;
+    };
+    let ev = d.event();
+    ev.kind_code == nv_stx_telemetry::audit::kinds::TOP_PROTECTION_ROWS_LOST
+        && matches!(
+            ev.actor.as_ref().and_then(|a| a.actor.as_ref()),
+            Some(ActorForm::System(s)) if s.service == "storage"
+        )
 }
 
 // the hand-written allow-list over every family code (ruling D3), and the cursor rules
