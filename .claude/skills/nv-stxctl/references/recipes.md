@@ -10,11 +10,12 @@ Paths like `/var/tmp/admin.password` stand for regular files of mode 0600 that y
 
 ## 1. Claim a node and log in
 
-On the card (local socket, node-root), once, with the first administrator's password from a 0600 file on descriptor
-3:
+On the card (local socket, node-root), once, with the first administrator's password from a 0600 file on standard
+input (descriptor 0). Not a higher descriptor: sudo closes inherited descriptors from 3 up, so `--password-fd 3` under
+sudo fails with "No such file or directory" and nothing is sent:
 
 ```sh
-sudo nv-stxctl node claim --admin admin --password-fd 3 3< /var/tmp/admin.password
+sudo nv-stxctl node claim --admin admin --password-fd 0 < /var/tmp/admin.password
 ```
 
 On the operator host, a profile for the node (`ca_file` is the node's MK certificate; `ssm_helper` enables `-ssm`):
