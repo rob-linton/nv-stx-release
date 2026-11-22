@@ -639,7 +639,19 @@ pub struct PublicationSet {
     pub marker: PublicationMarker,
 }
 
+#[track_caller]
 fn refuse(code: nv_stx_errors::ErrorCode) -> NvStxError {
+    // s629rf3 attempt 3: 3-server PUTs refused at Publish with a plain ERR_INTERNAL, which over 60 sites raise (each a
+    // wiring fault); the raise site names which. Source location only, never a key, bucket or request byte (INV-TEL-10)
+    if code == err::ERR_INTERNAL {
+        let at = core::panic::Location::caller();
+        tracing::warn!(
+            origin = ORIGIN,
+            at.file = at.file(),
+            at.line = at.line(),
+            "io.publish: an internal refusal raised"
+        );
+    }
     NvStxError::builder(code).build()
 }
 

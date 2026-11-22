@@ -328,6 +328,7 @@ message AuditDetails {
     MgtTenantNamespaceCreated mgt_tenant_namespace_created = 458785;  // 0x00070021, SEAM-17 (S3.6 slice 1b)
     MgtDevmodeTestClockScriptSet mgt_devmode_test_clock_script_set = 458786;  // 0x00070022, SEAM-17 (test clock (c))
     MgtNamespaceSecurityDomainRegistered mgt_namespace_security_domain_registered = 458788;  // 0x00070024, SEAM-17 (S4.10b2-1)
+    MgtRecoveryReconciled mgt_recovery_reconciled = 458789;  // 0x00070025, SEAM-19 (S2.12 N1)
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
     IoReplayRecordQuarantined io_replay_record_quarantined = 131074;  // 0x00020002, SEAM-05
     IoPublicationSuperseded io_publication_superseded = 131075;       // 0x00020003, SEAM-05
@@ -455,6 +456,19 @@ message MgtRecoveryResumed {
   bool reconcile_requested = 2;                 // the provider ticker was asked to recompute the run set
   string key_id = 3;                            // 71 B: "sha256:" and the 64 lowercase hex SHA-256 of the session's
                                                 // recovery public key
+}
+
+// mgt.recovery.reconciled (S2.12 N1; SEAM-19 §3.22): the agent restarted after a recovery (the previous run of the same
+// boot ended, cleanly or not, or a run that never stopped cleanly was followed by a reboot) and names that run from its
+// run marker. Never key bytes, a token or a path.
+message MgtRecoveryReconciled {
+  uint32 previous_exit = 1;                     // 1 clean (the previous run stopped on SIGTERM/SIGINT), 2 unclean
+  bool same_boot = 2;                           // the previous run was in this kernel boot
+  bytes previous_boot_id = 3;                   // 16 B: the previous run's kernel boot ID, never all zero
+  uint64 previous_run_count = 4;                // >= 1: the previous run's same-boot start count
+  uint64 previous_started_at_ms = 5;            // >= 1: when the previous run reached READY, Unix ms
+  uint64 previous_stopped_at_ms = 6;            // when it stopped cleanly, Unix ms; 0 for an unclean exit
+  string session_context = 7;                   // at most 256 B: the operator's or tool's session context; empty if none
 }
 
 // mgt.recovery.journal_rebuilt (WP-D1-18 S2.18): a recovery session rebuilt a read-only host journal in place; never key

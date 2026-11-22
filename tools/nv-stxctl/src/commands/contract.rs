@@ -154,6 +154,14 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
          a later slice",
     ),
+    allow(
+        Registry,
+        "namespaces.keys.security_domains.register",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only (with --idempotency-key); its nv-stxctl command comes in a later slice \
+         (S4.10b2-1b added the route after slice 1)",
+    ),
     // /dev/v1: 2
     // Test-clock slice (c) of SEAM-06: the card's development test-clock script; its console verb is a later slice
     dev("dev.sessions.cards.test_clock.get", "a later slice"),

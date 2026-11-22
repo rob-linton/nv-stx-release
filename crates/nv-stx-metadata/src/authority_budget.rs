@@ -9,6 +9,10 @@
 //!   infrastructure domain and families, so the bytes a generic write stores are exactly the ones
 //!   `records::infra_audit::{decode_infra_audit_event, decode_infra_audit_head}` read (same schema IDs and version, all
 //!   zero owner). Their keys are built only under `BudgetGrantAdmin` (the membership raw path does not use them).
+//! - [`InfraAuditBatchRow`] (OD-TEL-24 follow-up): the infrastructure AuditBatch `0x14` record type the gate checks a
+//!   `BudgetGrantAdmin` newest-batch read against (`GuardedTxn::last_infra_audit_batch`); its one range is
+//!   [`infra_audit_batch_scope_range`]. The row is never decoded through it: CP-019's one `sealed_through` parser reads
+//!   the raw row.
 //!
 //! Every body names its own key (R9, `Record::self_key`), so a body is never released under another key (INV-MD-38).
 
@@ -22,8 +26,13 @@ use super::{
     ScanKey, ScopePurpose, ScopedRange, bodies, check_schema_version,
 };
 use crate::error::MdCodecError;
+use crate::key::KeyRange;
+use crate::records::admin_audit::AdminAuditBatch;
 use crate::records::admin_audit::{
     ADMIN_AUDIT_EVENT_SCHEMA_ID, ADMIN_AUDIT_SCHEMA_VERSION, AdminAuditEvent, AdminAuditHead,
+};
+use crate::records::audit_batch::{
+    AUDIT_BATCH_SCHEMA_ID, AUDIT_BATCH_SCHEMA_VERSION, AuditBatchBody,
 };
 use crate::records::budget_grant::{
     BUDGET_GRANT_SCHEMA_VERSION, BudgetGrant, GRANT_INSTANCE_SCHEMA_VERSION, GRANT_KIND_NAMESPACE,
@@ -31,7 +40,8 @@ use crate::records::budget_grant::{
     GrantInstance,
 };
 use crate::records::infra_audit::{
-    FAMILY_INFRA_AUDIT_EVENT, FAMILY_INFRA_AUDIT_HEAD, infra_audit_event_key, infra_audit_head_key,
+    FAMILY_INFRA_AUDIT_BATCH, FAMILY_INFRA_AUDIT_EVENT, FAMILY_INFRA_AUDIT_HEAD,
+    infra_audit_batch_key, infra_audit_batch_range, infra_audit_event_key, infra_audit_head_key,
 };
 
 /// The BudgetGrant family tag (§3.4.5 infrastructure `0x0A`; SEAM-21 §3.8.1; families table row "BudgetGrant").
@@ -555,6 +565,65 @@ impl Record for InfraAuditHeadRow {
     fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
         check_schema_version(schema_version, ADMIN_AUDIT_SCHEMA_VERSION)?;
         Ok(Self(bodies::decode_body(body)?))
+    }
+}
+
+/// Infrastructure AuditBatch `0x14` key (`records::infra_audit`): `(partition, batch_seq)`, `batch_seq >= 1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InfraAuditBatchKey {
+    pub partition: u16,
+    pub batch_seq: u64,
+}
+
+impl RecordKey for InfraAuditBatchKey {
+    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+        // SEAM-03 INV-MD-02: (OD-TEL-24 follow-up) as InfraAuditEventKey: only a BudgetGrantAdmin scope names a 0x14 key
+        // through the typed path (and its gate admits no point get or write of it, only the one range read)
+        if !budget_admin_of(scope, None) {
+            return Err(scope_violation());
+        }
+        Ok(infra_audit_batch_key(self.partition, self.batch_seq)?)
+    }
+}
+
+/// (OD-TEL-24 follow-up) Every AuditBatch `0x14` key of `partition`, the range of a `BudgetGrantAdmin` transaction's
+/// newest-batch read (`GuardedTxn::last_infra_audit_batch`): [`infra_audit_batch_range`], built only under a
+/// `BudgetGrantAdmin` scope. The scope's gate then pins it to partition 0 (`ScopeGate::scan_range`).
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION` under any other scope; the key codec's.
+// SEAM-03 INV-MD-02: (OD-TEL-24 follow-up) as the 0x12/0x13 keys: no other scope builds a 0x14 range through the typed
+// path, so an unrestricted purpose's gate never sees one
+pub fn infra_audit_batch_scope_range(
+    scope: &MetadataScope,
+    partition: u16,
+) -> Result<KeyRange, MdError> {
+    if !budget_admin_of(scope, None) {
+        return Err(scope_violation());
+    }
+    Ok(infra_audit_batch_range(partition)?)
+}
+
+/// An infrastructure AuditBatch `0x14` row: SEAM-18's `AuditBatch` bytes verbatim (0x1201 v1, INV-MD-59), the type
+/// [`crate::scope_gate::ScopeGate`] checks a `0x14` access against. CP-019 reads a batch row raw, through its one
+/// `sealed_through` parser (`infra_seal::sealed_through`), never through this type's decode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InfraAuditBatchRow(pub AdminAuditBatch);
+
+impl Record for InfraAuditBatchRow {
+    const DOMAIN: DomainClass = DomainClass::Infrastructure;
+    const FAMILY: u8 = FAMILY_INFRA_AUDIT_BATCH;
+    const SCHEMA_ID: u16 = AUDIT_BATCH_SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = AUDIT_BATCH_SCHEMA_VERSION;
+    type Key = InfraAuditBatchKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        // SEAM-03 INV-MD-59: SEAM-18's batch bytes verbatim; MD never decodes or re-encodes them
+        out.extend_from_slice(self.0.as_bytes());
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, AUDIT_BATCH_SCHEMA_VERSION)?;
+        Ok(Self(AdminAuditBatch(AuditBatchBody::new(body.to_vec())?)))
     }
 }
 
