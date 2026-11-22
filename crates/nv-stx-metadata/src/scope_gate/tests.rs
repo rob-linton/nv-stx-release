@@ -1695,6 +1695,7 @@ every_purpose! {
     NamespaceCreate,
     ProtectionCensus,
     ProtectionAudit,
+    SecurityDomainRegistrationAdmin,
 }
 
 /// KMS 2e (ii-a1), nv-stx5's ask (a): CP-019's `TikvTxn::current_namespace_profile` (the one 0xC0 read, CreateBucket's
