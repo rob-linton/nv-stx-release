@@ -206,6 +206,18 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             backups::CP_005,
             dispatch::OPERATION_BACKUP_GET,
         ),
+        // (S4.18 T5-2) the owner's import admission and its state read, relayed by CP-005 only, each inside its own
+        // route (`dispatch::BOUND_INNER_OPERATIONS`)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            imports::CP_005,
+            dispatch::OPERATION_IMPORT_ADMIT,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            imports::CP_005,
+            dispatch::OPERATION_IMPORT_GET,
+        ),
         // (S4.18 T4-1c) the owner's restore create, read and abort, relayed by CP-005 only, each inside its own route
         (
             HOST_METHOD_METADATA_DISPATCH,
@@ -2254,6 +2266,8 @@ impl MetadataHandler for ProductHandler {
             dispatch::OPERATION_BACKUP_POLICY_GET => self.backup_policy_get(&id, request),
             dispatch::OPERATION_BACKUP_OPEN => self.backup_open(&id, request),
             dispatch::OPERATION_BACKUP_GET => self.backup_get(&id, request),
+            dispatch::OPERATION_IMPORT_ADMIT => self.import_admit(&id, request),
+            dispatch::OPERATION_IMPORT_GET => self.import_get(&id, request),
             dispatch::OPERATION_RESTORE_CREATE => self.restore_create(&id, request),
             dispatch::OPERATION_RESTORE_GET => self.restore_get(&id, request),
             dispatch::OPERATION_RESTORE_ABORT => self.restore_abort(&id, request),
@@ -2594,9 +2608,11 @@ fn spawn(
 pub(crate) mod backup_policy;
 // S4.18 T2-1d-3b: `metadata.backup.open` and `metadata.backup.get`, behind `POST`/`GET N/backups`
 pub(crate) mod backups;
+// (S4.18 T5-2) the import admission and its state read
 pub(crate) mod descriptor;
 // S4.18 T5-1: `metadata.backup.export` and `metadata.backup.export_get`, behind `POST N/backups/{ck}/export` and its GET
 pub(crate) mod exports;
+pub(crate) mod imports;
 mod plugin_binding;
 pub(crate) mod policy_get;
 #[cfg(feature = "backup-loopback")]

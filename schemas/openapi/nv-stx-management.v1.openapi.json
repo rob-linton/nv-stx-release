@@ -771,6 +771,60 @@
         "required": ["status"],
         "type": "object"
       },
+      "ImportCreate": {
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/imports (S4.18 T5-2, API-C11; SEAM-24 §3.16 ImportAdmission): source names the export package through a Destination row of THIS namespace (dest_id, 32 lowercase hex digits; the package root is its bucket/prefix + nvstx-exp/v1/{export_id}/; a row of another namespace is the concealed 404 and nothing is read); source_anchor_spki is the operator-supplied SubjectPublicKeyInfo (DER, standard base64) of the storage leaf that signed the export manifest (I2; never trust on first use); bucket_mapping maps every bucket the package holds, once, onto an existing bucket of this namespace (I5). Unknown members are refused",
+        "properties": {
+          "bucket_mapping": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "destination": { "maxLength": 63, "minLength": 3, "type": "string" },
+                "source": { "maxLength": 63, "minLength": 3, "type": "string" }
+              },
+              "required": ["source", "destination"],
+              "type": "object"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "type": "array"
+          },
+          "source": {
+            "additionalProperties": false,
+            "properties": {
+              "dest_id": { "pattern": "^[0-9a-f]{32}$", "type": "string" },
+              "export_id": { "pattern": "^xp_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+            },
+            "required": ["dest_id", "export_id"],
+            "type": "object"
+          },
+          "source_anchor_spki": {
+            "maxLength": 2048,
+            "minLength": 4,
+            "pattern": "^[A-Za-z0-9+/]+={0,2}$",
+            "type": "string"
+          }
+        },
+        "required": ["source", "source_anchor_spki", "bucket_mapping"],
+        "type": "object"
+      },
+      "ImportView": {
+        "additionalProperties": false,
+        "description": "One import into this namespace as the kernel holds it (S4.18 T5-2, API-C11; SEAM-24 §3.16): its ID, the export it reads, and state admitted, refused, publishing, completed or failed. refused is ImportAdmission's refusal (I1-I5), terminal; code names the SEAM-20 code of a refused or failed import and nothing more; objects_published and objects_total (decimal strings) count the package's objects published through PublishImport so far and in the verified manifest",
+        "properties": {
+          "code": { "pattern": "^[A-Z][A-Z0-9_]{0,63}$", "type": "string" },
+          "export_id": { "pattern": "^xp_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "import_id": { "pattern": "^im_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "objects_published": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "objects_total": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "state": {
+            "enum": ["admitted", "refused", "publishing", "completed", "failed"],
+            "type": "string"
+          }
+        },
+        "required": ["import_id", "export_id", "state", "objects_published", "objects_total"],
+        "type": "object"
+      },
       "IndexList": {
         "description": "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes (ADMIN B/metadata-indexes, S4.2 slice g, API-B09): nv-stx-mgmt-api `indexes::IndexListView`, the bucket's typed indexes (SEAM-03 §3.11 state and watermark, INV-MD-28). Empty when the bucket has none. A response view: clients ignore members they do not know",
         "properties": {
@@ -6784,6 +6838,116 @@
           "name": "bucket_id",
           "required": true,
           "schema": { "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/namespaces/{namespace_id}/imports": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "namespaces.imports.create",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/ImportCreate" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/ImportView" } }
+            },
+            "description": "The import is admitted and its publication started: its ID, the export ID and state admitted (or the replay of the same key and body)",
+            "headers": {
+              "Location": {
+                "description": "the import's URL, `/v1/namespaces/{namespace_id}/imports/{import_id}`",
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Import an export package into this namespace, the destination (S4.18 T5-2; SEAM-24 §3.16 ImportAdmission, §3.18; SEAM-17 §3.20, §3.2 ProductDispatch(Backup), CP-005). The package is read only through a Destination record this namespace holds itself (source.destination_id), at its bucket/prefix + nvstx-exp/v1/{export_id}/; a destination of another namespace and an unknown one are the same 404, and nothing is read. The destination kernel admits it (I1 destination Active and never the source namespace, I2 the export manifest's signature under the operator-supplied source_anchor_spki, I3 baseline to baseline only, I4 this action, I5 bucket_mapping covers every package bucket once onto existing buckets), writes the import record with its T1 audit row (bak.import.admitted or bak.import.refused), then publishes every object through IO PublishImport (the PUT publication: new IDs and generations, the destination's policies, quota reserved) on CP-005's recovery session without waiting. Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Idempotency-Key is required; a replay answers the first 202",
+        "x-nv-stx-action": "mgmt:namespaces.imports.create",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-C11",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 16384,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
+    },
+    "/v1/namespaces/{namespace_id}/imports/{import_id}": {
+      "get": {
+        "operationId": "namespaces.imports.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/ImportView" } }
+            },
+            "description": "The import's state and counts"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "One import into this namespace as the kernel holds it (S4.18 T5-2; SEAM-24 §3.16, §3.18; SEAM-17 §3.20, §3.2 ProductDispatch(Backup), CP-005 forwarding metadata.import.get). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). An import of another namespace and an unknown import are the same 404. Read-only, not audited. state is admitted, publishing, completed or failed (the last with the code that ended it), with the counts of published and package objects",
+        "x-nv-stx-action": "mgmt:namespaces.imports.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-C11",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "import_id",
+          "required": true,
+          "schema": { "pattern": "^im_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
         }
       ]
     },

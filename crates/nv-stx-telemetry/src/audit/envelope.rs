@@ -364,6 +364,8 @@ const DETAILS: Shape = Shape {
         (kinds::BAK_RESTORE_ABORTED, &MGT_MEMBER),
         (kinds::BAK_RESTORE_FAILED, &MGT_MEMBER),
         (kinds::BAK_EXPORT_STARTED, &MGT_MEMBER),
+        (kinds::BAK_IMPORT_ADMITTED, &MGT_MEMBER),
+        (kinds::BAK_IMPORT_REFUSED, &MGT_MEMBER),
         (kinds::BAK_RESTORE_VALIDATED, &MGT_MEMBER),
         (kinds::BAK_RESTORE_STARTED, &MGT_MEMBER),
         (kinds::MGT_NAMESPACE_LIMITS_UPDATED, &MGT_MEMBER),
@@ -519,6 +521,8 @@ fn member_number(d: &Details) -> u32 {
         Details::BakRestoreAborted(_) => kinds::BAK_RESTORE_ABORTED,
         Details::BakRestoreFailed(_) => kinds::BAK_RESTORE_FAILED,
         Details::BakExportStarted(_) => kinds::BAK_EXPORT_STARTED,
+        Details::BakImportAdmitted(_) => kinds::BAK_IMPORT_ADMITTED,
+        Details::BakImportRefused(_) => kinds::BAK_IMPORT_REFUSED,
         Details::BakRestoreValidated(_) => kinds::BAK_RESTORE_VALIDATED,
         Details::BakRestoreStarted(_) => kinds::BAK_RESTORE_STARTED,
         Details::MgtNamespaceLimitsUpdated(_) => kinds::MGT_NAMESPACE_LIMITS_UPDATED,
@@ -1470,7 +1474,15 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 &m.to_digest,
             )?;
             ensure(matches!(m.state, 7 | 12 | 13), "details.state")?;
-            ensure(m.loaded_digest.len() == 32, "details.loaded_digest")
+            // 32 bytes; empty only for reverted_uncommitted (12) from the all-zero bootstrap from_digest, settled by
+            // its 0x0044 from fingerprint with no loaded digest (SEAM-19, XO ruling on #3905's MAJOR)
+            ensure(
+                m.loaded_digest.len() == 32
+                    || (m.loaded_digest.is_empty()
+                        && m.state == 12
+                        && m.from_digest.iter().all(|b| *b == 0)),
+                "details.loaded_digest",
+            )
         }
         // S2.12, per SEAM-17 §3.18.7: the session, the action, the command and the body's digest, never the body
         Details::DevOsActionReconciled(m) => {
@@ -1742,6 +1754,24 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(m.scope_digest.len() == 32, "details.scope_digest")?;
             ensure(matches!(m.trust_class, 1 | 2), "details.trust_class")?;
             ensure(m.snapshot_ts >= 1, "details.snapshot_ts")?;
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
+        Details::BakImportAdmitted(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-24 INV-BAK-10: identifiers and numbers only; objects_total may be 0 (an empty verified manifest)
+            ensure(id16(&m.import_id), "details.import_id")?;
+            ensure(id16(&m.export_id), "details.export_id")?;
+            // the key's 8-byte fingerprint (SEAM-20 §3.16), never the key
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
+        Details::BakImportRefused(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-24 INV-BAK-10: identifiers and numbers only
+            ensure(id16(&m.import_id), "details.import_id")?;
+            ensure(id16(&m.export_id), "details.export_id")?;
+            // The first failed ImportAdmission check (SEAM-24 §3.16), 1..=5 = I1..I5
+            ensure((1..=5).contains(&m.check), "details.check")?;
+            ensure(error_code_ok(&m.code), "details.code")?;
             ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
         }
         Details::BakRestoreValidated(m) => {

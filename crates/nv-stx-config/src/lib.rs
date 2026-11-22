@@ -46,6 +46,9 @@ pub(crate) mod strict_json;
 pub mod supervision;
 pub mod trust_record;
 pub mod updater_journal;
+/// The `0x0044 CoreUpgradeFromFingerprint` record: the running agent's executable SHA-256 at a start from the bootstrap
+/// core (non-critical; XO ruling on #3905's MAJOR).
+pub mod upgrade_from_fingerprint;
 pub mod upgrade_record;
 pub mod upload_progress;
 pub mod worker_slots;
