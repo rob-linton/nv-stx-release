@@ -361,12 +361,41 @@ fn pack(a: &PackArgs) -> Result<(PathBuf, serde_json::Value), Failure> {
     write_package(pkg, out, a.force)
 }
 
+/// SEAM-19 INV-DEP-51: a `core` artifact is installable only with exactly one `payload/*.deb` (the root updater's
+/// `core_deb::check_core_deb`, core_update.rs), so a core package without one is refused here, before it is written,
+/// rather than by the updater on the card. A dist output never carries the core `.deb`: `cargo xtask package-core
+/// --nvx` builds the core `.nvx` from the agent, helper and ctl dist outputs.
+fn require_core_payload<'a>(
+    kind: nv_stx_package::manifest::ArtifactKind,
+    paths: impl IntoIterator<Item = &'a str>,
+) -> Result<(), Failure> {
+    if kind != nv_stx_package::manifest::ArtifactKind::Core {
+        return Ok(());
+    }
+    let debs = paths
+        .into_iter()
+        .filter(|p| p.starts_with("payload/") && p.ends_with(".deb"))
+        .count();
+    if debs == 1 {
+        return Ok(());
+    }
+    Err(Failure::invalid(format!(
+        "a core artifact carries exactly one payload/*.deb and this package has {debs}: the root updater would \
+         refuse it; build the core .nvx with `cargo xtask package-core --nvx` (from the agent, helper and ctl dist \
+         outputs) instead of `pack --dist ... --kind core`"
+    )))
+}
+
 /// Writes an assembled package after it passes the development-mode self-verify; returns (path, summary).
 fn write_package(
     pkg: DevPackage,
     out: PathBuf,
     force: bool,
 ) -> Result<(PathBuf, serde_json::Value), Failure> {
+    require_core_payload(
+        pkg.manifest.artifact_kind,
+        pkg.files.iter().map(|(p, _, _)| p.as_str()),
+    )?;
     let files: Vec<WriterFile<'_>> = pkg
         .files
         .iter()
@@ -702,5 +731,35 @@ mod tests {
         let mut a = v(OK);
         a.pop();
         assert!(parse_pack(&a).unwrap_err().contains("--cpu-milli"));
+    }
+
+    /// SEAM-19 INV-DEP-51: a core package needs exactly one payload/*.deb (the root updater's rule).
+    #[test]
+    fn a_core_package_without_exactly_one_payload_deb_is_refused() {
+        use nv_stx_package::manifest::ArtifactKind;
+        // DENY: what `pack --dist ... --kind core` assembles (the binary and share/*, no payload)
+        let dist = [
+            "bin/nv-stx-agent",
+            "share/build-record.v1.json",
+            "share/sbom.cdx.json",
+        ];
+        let e = require_core_payload(ArtifactKind::Core, dist).unwrap_err();
+        assert!(
+            e.to_string().contains("cargo xtask package-core --nvx")
+                && e.to_string().contains("has 0"),
+            "{e}"
+        );
+        // DENY: two debs are as wrong as none
+        let two = ["payload/a.deb", "payload/b.deb"];
+        assert!(require_core_payload(ArtifactKind::Core, two).is_err());
+        // ALLOW: a package-core-style layout, one payload deb beside the share files
+        let core = [
+            "payload/nv-stx-core_0.1.0_arm64.deb",
+            "share/build-record.v1.json",
+        ];
+        require_core_payload(ArtifactKind::Core, core).unwrap();
+        // ALLOW: every other kind keeps packing a dist output unchanged
+        require_core_payload(ArtifactKind::ManagementService, dist).unwrap();
+        require_core_payload(ArtifactKind::Plugin, dist).unwrap();
     }
 }
