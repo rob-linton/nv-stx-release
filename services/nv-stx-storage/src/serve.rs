@@ -2474,6 +2474,7 @@ async fn start_and_serve(
             cfg.large_record_lanes,
             cfg.data_io,
             cfg.drive_writers,
+            cfg.drive_threads,
             b,
             h,
             exec_host
@@ -2498,6 +2499,8 @@ async fn start_and_serve(
             (Some((meta, sink)), Some(read)) => Box::new(
                 crate::pools::GetHost::new(meta, read)
                     .with_drive_writers(cfg.drive_writers)
+                    // S6.27: the writer threads per drive (`drive_threads`, absent: 4)
+                    .with_drive_threads(cfg.drive_threads)
                     .with_sink(Some(sink)),
             ),
             (sink, read) => {
