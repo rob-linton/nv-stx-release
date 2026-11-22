@@ -380,8 +380,10 @@ impl MemTxn<'_> {
         // TikvTxn's rule for a ticket scope (S4.18 T2-1b): every put passes the real ScopeGate, which admits a `0xB0`
         // row only by insert-if-absent or compare-and-set (s48 concurrent-accept: a plain put of 0x0C was refused there);
         // a gated store's own gate below already checks it, so only an ungated one checks it here
-        if self.scope_of::<R>().purpose() == ScopePurpose::BackupTicket
-            && self.gate.is_none()
+        if matches!(
+            self.scope_of::<R>().purpose(),
+            ScopePurpose::BackupTicket | ScopePurpose::ImportAdmit
+        ) && self.gate.is_none()
             && let Some(v) = v
         {
             nv_stx_metadata::scope_gate::ScopeGate::new(self.scope_of::<R>())?.put(
@@ -2981,6 +2983,11 @@ mod backup_ticket;
 #[cfg(test)]
 #[path = "restore_tests.rs"]
 mod restore;
+
+// S4.18 T5-2: the import admission (ImportRecord 0xB0 kind 0x08 under the ImportAdmit scope)
+#[cfg(test)]
+#[path = "import_admit_tests.rs"]
+mod import_admit;
 
 // The folder-security unit half reuses it too (S4.7, WP-D3-07)
 #[cfg(test)]

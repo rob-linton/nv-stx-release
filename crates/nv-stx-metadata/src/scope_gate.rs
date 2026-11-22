@@ -427,6 +427,7 @@ use crate::admin_audit::created_tenant;
 use crate::authority::BACKUP_KIND_CHECKPOINT;
 use crate::authority::BACKUP_KIND_COVERAGE;
 use crate::authority::BACKUP_KIND_EXPORT;
+use crate::authority::BACKUP_KIND_IMPORT;
 use crate::authority::BACKUP_KIND_KEY_DEPENDENCY;
 use crate::authority::BACKUP_KIND_POLICY;
 use crate::authority::BACKUP_KIND_RESTORE;
@@ -627,6 +628,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::ClusterSessionRevoke
             | ScopePurpose::FeedDelivery
             | ScopePurpose::HeldKeyMarker
+            | ScopePurpose::ImportAdmit
             | ScopePurpose::IngressGroups
             | ScopePurpose::IngressGroupsWrite
             | ScopePurpose::InstallationAdmin
@@ -1340,6 +1342,20 @@ pub fn family_admitted(
                 | (FAMILY_OUTBOX_EVENT, Put)
                 | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
         ),
+        // SEAM-03 INV-MD-02: (S4.18 T5-2, nv-stx5's purpose 56) the destination namespace's own ImportRecord 0xB0 rows
+        // (kind narrowed by `ScopeGate`), its fence, Destination, bucket-name and bucket rows read only, the actor's
+        // idempotency record and outbox partition 0; no range read, no delete
+        ScopePurpose::ImportAdmit => matches!(
+            (family, op),
+            (FAMILY_BACKUP_RECORD, Get | Put)
+                | (FAMILY_NAMESPACE_FENCE, Get)
+                | (FAMILY_DESTINATION, Get)
+                | (crate::authority::FAMILY_BUCKET_NAME_CATALOG, Get)
+                | (FAMILY_BUCKET_RECORD, Get)
+                | (FAMILY_IDEMPOTENCY, Get | Put)
+                | (FAMILY_OUTBOX_EVENT, Put)
+                | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
+        ),
         // SEAM-03 INV-MD-02: (S2.7 task 3, nv-stx5's conditions 1-4) the bucket's binding rows and head row, its
         // BucketRecord read only, the mutation's own idempotency record and its outbox emit; `ScopeGate` narrows each
         // to the scope's bucket, actor and partition 0. (S3.5 (b)) A point get of one DestinationGrant 0x44 row of the
@@ -1924,6 +1940,7 @@ impl ScopeGate {
                             | ScopePurpose::BackupTicket
                             // (S4.18 T4-1b) a restore create's or abort's actor too
                             | ScopePurpose::RestoreAdmin
+                            | ScopePurpose::ImportAdmit
                             // (S4.10b2-1b) a key-domain registration's actor too
                             | ScopePurpose::SecurityDomainRegistrationAdmin
                     ))
@@ -2532,6 +2549,9 @@ impl ScopeGate {
         if ticketed(self.purpose) {
             return self.ticket_key(family, key, false);
         }
+        if self.purpose == ScopePurpose::ImportAdmit {
+            return self.import_key(family, key, false);
+        }
         if self.purpose == ScopePurpose::BindingAdmin {
             return self.binding_key(family, key);
         }
@@ -2729,6 +2749,33 @@ impl ScopeGate {
                 _ => false,
             },
             FAMILY_DESTINATION => !write,
+            FAMILY_IDEMPOTENCY => self
+                .profile_idem
+                .as_ref()
+                .is_some_and(|p| key.len() > p.len() && key.starts_with(p.as_slice())),
+            // SEAM-03 INV-MD-30: the namespace-level partition 0 only: its head, its events
+            FAMILY_OUTBOX_PARTITION_HEAD => tail == PROFILE_PARTITION,
+            FAMILY_OUTBOX_EVENT => tail.len() > 2 && tail.starts_with(&PROFILE_PARTITION),
+            _ => false,
+        };
+        if ok { Ok(()) } else { Err(violation()) }
+    }
+
+    /// Under `ImportAdmit` (S4.18 T5-2): `key` (of `family`, already checked to be this scope's) is one the scope may
+    /// name, for a write when `write`: a `0xB0` row of kind `0x08` (ImportRecord) only; the namespace's own fence row (its
+    /// one key), a `0x0E` Destination, `0x02` bucket-name or `0x03` bucket row read only; an Idempotency `0x0B` row of its
+    /// own actor; outbox partition 0's head, or an event in it.
+    fn import_key(&self, family: u8, key: &[u8], write: bool) -> Result<(), MdError> {
+        let tail = key
+            .get(self.header.len().saturating_add(1)..)
+            .unwrap_or_default();
+        let ok = match family {
+            // SEAM-03 INV-MD-02: SEAM-24 INV-BAK-19: an import writes its own record only, never another 0xB0 kind
+            FAMILY_BACKUP_RECORD => tail.first() == Some(&BACKUP_KIND_IMPORT),
+            // The destination namespace's fence (SEAM-06), its one row (empty tail), read for I1 in the admit's txn
+            FAMILY_NAMESPACE_FENCE => !write && tail.is_empty(),
+            FAMILY_DESTINATION | FAMILY_BUCKET_RECORD => !write,
+            crate::authority::FAMILY_BUCKET_NAME_CATALOG => !write,
             FAMILY_IDEMPOTENCY => self
                 .profile_idem
                 .as_ref()
@@ -4346,6 +4393,19 @@ impl ScopeGate {
                 return Err(violation());
             }
         }
+        // SEAM-03 INV-MD-02: (S4.18 T5-2) an import's record, idempotency record and outbox events are inserted only
+        // (never a plain put, an overwrite or a compare-and-set of a record); the partition head moves by
+        // compare-and-set (INV-MD-31)
+        if self.purpose == ScopePurpose::ImportAdmit {
+            self.import_key(R::FAMILY, key, true)?;
+            let ok = match R::FAMILY {
+                FAMILY_OUTBOX_PARTITION_HEAD => expected.is_some(),
+                _ => expected == Some(None),
+            };
+            if !ok {
+                return Err(violation());
+            }
+        }
         self.meter_key(R::FAMILY, key)?;
         // SEAM-03 INV-MD-02: (S3.9 slice 5, nv-stx7's SEAM-14 condition 2 of 18 November 2026) OutboxEvent has no
         // producer field, so the producer is the purpose: only a job request's own scope (purpose 43) appends a
@@ -4963,6 +5023,8 @@ impl ScopeGate {
             | ScopePurpose::BackupTicket
             // (S4.18 T4-1b) as the restore create and abort are
             | ScopePurpose::RestoreAdmin
+            // (S4.18 T5-2) the import admit's commit is self-marked
+            | ScopePurpose::ImportAdmit
             | ScopePurpose::LimitsAdmin
             // (S4.19 T3) self-marked: the infrastructure domain has no marker row
             | ScopePurpose::BudgetGrantAdmin

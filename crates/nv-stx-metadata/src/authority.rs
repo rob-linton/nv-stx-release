@@ -325,6 +325,14 @@ pub enum ScopePurpose {
     /// family, kind, range read, plain overwrite, delete and marker is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
     /// Self-marked.
     BackupTicket = 35,
+    /// (S4.18 T5-2; SEAM-03 owner nv-stx5's number of 21 November 2026, 55 being RestoreAdmin on an open branch) One
+    /// forwarded `metadata.import.admit` under a kernel-minted [`BackupPolicyGrant`] ([`MetadataScope::for_import_admit`]):
+    /// the destination namespace's ImportRecord `0xB0` kind `0x08` rows (point get, insert-if-absent only), its
+    /// NamespaceFence `0x0F` row (the scope's own exact point get), its Destination `0x0E` rows and BucketRecord `0x03`
+    /// and BucketName `0x02` rows (point gets), its actor's Idempotency `0x0B` rows and outbox partition 0 as `emit`
+    /// writes it; every other family, kind, range read, overwrite, compare-and-set, delete and marker is
+    /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Self-marked.
+    ImportAdmit = 56,
     /// (S2.7 task 3; nv-stx5's SEAM-03 ruling of 14 November 2026, conditions 1-5) One forwarded
     /// `metadata.plugin_bindings.*` mutation under a kernel-minted [`BucketBindingGrant`]
     /// ([`MetadataScope::for_binding_admin`]): its one bucket's PluginBinding `0x80` rows and head row (point gets,
@@ -2155,6 +2163,63 @@ impl MetadataScope {
         scope.self_marked = Some(commit);
         scope.profile_actor = actor;
         scope
+    }
+
+    /// (S4.18 T5-2; SEAM-03 owner nv-stx5, 21 November 2026) The `ImportAdmit` scope (purpose 56) of a kernel-minted
+    /// [`BackupPolicyGrant`] (consumed: one grant, one scope): the destination namespace's backup grant, whose mint
+    /// already refuses a namespace that is not Active, the grant's tenant, namespace, epoch and deadline, no principal,
+    /// `commit` its reconcile identity (self-marked), and `actor` the `POST N/imports` caller whose `0x0B` rows the admit
+    /// writes. The store admits under it only what [`ScopePurpose::ImportAdmit`] names ([`crate::scope_gate`]).
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_import_admit(
+        grant: BackupPolicyGrant,
+        commit: CommitId,
+        actor: PrincipalId,
+    ) -> Self {
+        let s = grant.scope();
+        let mut scope = Self::build(
+            ScopeParts {
+                tenant: s.tenant,
+                namespace: s.namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: grant.namespace_epoch(),
+                deadline: grant.deadline(),
+            },
+            ScopePurpose::ImportAdmit,
+            None,
+        );
+        scope.self_marked = Some(commit);
+        scope.profile_actor = Some(actor);
+        scope
+    }
+
+    /// (S4.18 T5-2) A test `ImportAdmit` scope that no kernel minted, as [`MetadataScope::for_import_admit`] builds one
+    /// from a grant. `test-doubles` only, like [`MetadataScope::for_test`].
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_import_admit(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        commit: CommitId,
+        deadline: Deadline,
+        actor: PrincipalId,
+    ) -> Self {
+        let mut s = Self::build(
+            ScopeParts {
+                tenant,
+                namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: NamespaceEpoch::FIRST,
+                deadline,
+            },
+            ScopePurpose::ImportAdmit,
+            None,
+        );
+        s.self_marked = Some(commit);
+        s.profile_actor = Some(actor);
+        s
     }
 
     /// (S4.18 T4-1b; SEAM-03 owner nv-stx5, ruling R4 of 21 November 2026) The `RestoreAdmin` scope (purpose 55) of a
@@ -5468,6 +5533,23 @@ impl ReadSetKey for ExportRecordKey {
     }
 }
 
+/// BackupRecord kind `0x08` ImportRecord (SEAM-24 §3.3, §3.16; S4.18 T5-2).
+pub const BACKUP_KIND_IMPORT: u8 = 0x08;
+
+/// ImportRecord key (SEAM-24 §3.3): `(kind 0x08, id = import_id)`, in the destination namespace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImportRecordKey {
+    pub import: nv_stx_types::id::ImportId,
+}
+
+impl ReadSetKey for ImportRecordKey {
+    const FAMILY: u8 = FAMILY_BACKUP_RECORD;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.u8(BACKUP_KIND_IMPORT).id(self.import.as_bytes())?;
+        Ok(())
+    }
+}
+
 read_set_key!(
     BackupCoverageKey,
     BackupKeyDependencyKey,
@@ -5476,7 +5558,8 @@ read_set_key!(
     CheckpointKey,
     RestoreRecordKey,
     RestoreHeadKey,
-    ExportRecordKey
+    ExportRecordKey,
+    ImportRecordKey
 );
 
 /// The 16-byte id field `b` of a body as a typed id, refused `MD_VALUE_MALFORMED` (SEAM-03 INV-MD-38's self-key reads).
@@ -5656,6 +5739,47 @@ impl crate::records::backup_policy::BackupPolicy {
         Ok(BackupPolicyKey {
             policy: nv_stx_types::id::BackupPolicyId::from_bytes(id)
                 .map_err(|_| MdCodecError::ValueMalformed("policy_id is not a BackupPolicyId"))?,
+        })
+    }
+}
+
+impl Record for crate::records::backup_import::ImportRecord {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_BACKUP_RECORD;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::backup_import::IMPORT_RECORD_SCHEMA_VERSION;
+    type Key = ImportRecordKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::backup_import::IMPORT_RECORD_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<ImportRecordKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body names the import it is stored under; a row naming another is refused
+        Ok(Some(self.own_key()?))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        // SEAM-03 INV-MD-38: the same check for a scope-free reader (OD-MD-30)
+        Ok(Some(self.own_key()?.encode_in(ns)?))
+    }
+}
+
+impl crate::records::backup_import::ImportRecord {
+    fn own_key(&self) -> Result<ImportRecordKey, MdError> {
+        let id: [u8; 16] = self
+            .import_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| MdCodecError::ValueMalformed("import_id is not 16 bytes"))?;
+        Ok(ImportRecordKey {
+            import: nv_stx_types::id::ImportId::from_bytes(id)
+                .map_err(|_| MdCodecError::ValueMalformed("import_id is not an ImportId"))?,
         })
     }
 }

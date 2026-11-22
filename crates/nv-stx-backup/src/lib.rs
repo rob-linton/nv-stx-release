@@ -14,6 +14,7 @@ pub mod destination_codec;
 pub mod envelope;
 pub mod export;
 pub mod families;
+pub mod import;
 pub mod inventory;
 pub mod manifest;
 pub mod proposal;

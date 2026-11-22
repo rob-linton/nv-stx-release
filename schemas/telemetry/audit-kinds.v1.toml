@@ -1987,6 +1987,32 @@ details_schema = "audit-event.v1.proto#BakExportStarted"
 owner_seam     = "SEAM-24"
 arch_source    = "SEAM-24 §3.16 (namespace export); SEAM-24 §3.19 L1130 (bak.export.*: export IDs, scope digest, counts, trust classes); MVP §16 L1091"
 
+# S4.18 T5-2 (SEAM-24 §3.16 ImportAdmission, INV-BAK-10; SEAM-18 allocation by nv-stx3): an operator-directed namespace
+# import admitted by `POST /v1/namespaces/{namespace_id}/imports` (SEAM-17 audit code 152 `namespaces.imports.create`),
+# written by the destination kernel with the import record after ImportAdmission I1-I5 passed. Details the import, the
+# source export, the verified manifest's object count and the Idempotency-Key's fingerprint; identifiers and numbers
+# only, never a path, name, key or address.
+[[kind]]
+code           = 0x0009000B
+name           = "bak.import.admitted"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#BakImportAdmitted"
+owner_seam     = "SEAM-24"
+arch_source    = "SEAM-24 §3.16 ImportAdmission; MVP §4 L347 (operator-directed import)"
+
+# S4.18 T5-2 (SEAM-24 §3.16 ImportAdmission, INV-BAK-10; SEAM-18 allocation by nv-stx3): an operator-directed namespace
+# import refused by ImportAdmission. Details the import, the source export, the first failed check (1..5 = I1..I5),
+# its SEAM-20 code and the Idempotency-Key's fingerprint; identifiers and numbers only.
+[[kind]]
+code           = 0x0009000C
+name           = "bak.import.refused"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#BakImportRefused"
+owner_seam     = "SEAM-24"
+arch_source    = "SEAM-24 §3.16 ImportAdmission; MVP §4 L347 (operator-directed import)"
+
 # S4.18 T4-2 (SEAM-24 §3.14.2, §3.14.3, §3.19; the SEAM-24 owner's ruling R-g of 22 November 2026): a planned restore
 # validated by the namespace owner's `POST /v1/namespaces/{namespace_id}/restores/{restore_id}/validate` (SEAM-17 audit
 # code 158 `namespaces.restores.validate`), written by CP-019 in the validate's own transaction (T1, partition 0) with

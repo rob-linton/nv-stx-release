@@ -1774,6 +1774,7 @@ every_purpose! {
     GcPlanning,
     HeldKeyMarker,
     IdentityAdmin,
+    ImportAdmit,
     IngressGroups,
     IngressGroupsWrite,
     InstallationAdmin,
@@ -2293,6 +2294,10 @@ mod restore_admin;
 // (S4.18 T4-3a) the RestoreStage scope (purpose 60)
 #[path = "tests_restore_stage.rs"]
 mod restore_stage;
+
+// (S4.18 T5-2) the ImportAdmit scope (purpose 56)
+#[path = "tests_import_admit.rs"]
+mod import_admit;
 
 // (S2.7 task 3 slice 1) the InstallationAdmin table, its tenant, actor, insert-only and deadline rules
 #[path = "tests_installation_admin.rs"]
