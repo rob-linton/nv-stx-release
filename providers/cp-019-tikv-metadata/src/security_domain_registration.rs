@@ -15,9 +15,10 @@
 //!   the idempotent result, nothing written, no second audit row ([`RegistrationOutcome::Identical`]);
 //! - **present and different:** refused, nothing written ([`RegistrationOutcome::Conflict`]).
 //!
-//! [`check_registration`] (S4.10b2-1b) is the same reads with no write, asked before CP-023 posts op `0x0201`: the
-//! route answers a replay, an identical record (no KMS call) or a conflict (409 `KMS_STATE_CONFLICT`, the KMS never
-//! asked) from it, and only an absent record goes on to the KMS.
+//! [`check_registration`] (S4.10b2-1b) is the same reads with no write, under the read-only check scope (no CommitId:
+//! the gate refuses any write; nv-stx's SEAM-03 ruling of 22 November 2026 (b)), asked before CP-023 posts op
+//! `0x0201`: the route answers a replay, an identical record (no KMS call) or a conflict (409 `KMS_STATE_CONFLICT`, the
+//! KMS never asked) from it, and only an absent record goes on to the KMS.
 //!
 //! There is no rewrite: a later change is a compare-and-set on `revision` with a named reason, owner-ruled when needed.
 
@@ -103,11 +104,17 @@ fn code(c: nv_stx_errors::ErrorCode) -> MdError {
     NvStxError::builder(c).build()
 }
 
-/// Only the grant's purpose-59 scope, self-marked, acting as `idem`'s actor.
-// SEAM-03 INV-MD-02: (nv-stx's condition 7) purpose 59 only, never another scope
-fn scope_checked(scope: &MetadataScope, idem: &ProfileIdempotency) -> Result<(), MdError> {
+/// Only the grant's purpose-59 scope acting as `idem`'s actor: self-marked for the record (`write`), and (S4.10b2-1b)
+/// the read-only check scope, with no CommitId, for the check.
+// SEAM-03 INV-MD-02: (nv-stx's condition 7) purpose 59 only, never another scope; (nv-stx's SEAM-03 ruling of 22
+// November 2026 (b)) the check reads under the read-only scope only, and only the record's scope writes
+fn scope_checked(
+    scope: &MetadataScope,
+    idem: &ProfileIdempotency,
+    write: bool,
+) -> Result<(), MdError> {
     if scope.purpose() != ScopePurpose::SecurityDomainRegistrationAdmin
-        || scope.self_marked_commit().is_none()
+        || scope.self_marked_commit().is_some() != write
         || scope.profile_actor() != Some(&idem.actor)
     {
         return Err(code(md::MD_SCOPE_VIOLATION));
@@ -121,7 +128,7 @@ fn checked(
     r: &SecurityDomainRegistration,
     idem: &ProfileIdempotency,
 ) -> Result<(), MdError> {
-    scope_checked(scope, idem)?;
+    scope_checked(scope, idem, true)?;
     if r.registered_by()? != idem.actor {
         return Err(code(md::MD_SCOPE_VIOLATION));
     }
@@ -178,8 +185,9 @@ async fn prior_answer<T: GuardedTxn>(
 /// (S4.10b2-1b) The registration's state before CP-023 asks the KMS (module docs): reads only, nothing written.
 ///
 /// # Errors
-/// `MD_SCOPE_VIOLATION` for any scope but a self-marked purpose-59 one acting as `idem`'s actor;
-/// `ERR_IDEMPOTENCY_KEY_REUSED`; the store's.
+/// `MD_SCOPE_VIOLATION` for any scope but the read-only purpose-59 check scope (no CommitId;
+/// `MetadataScope::for_security_domain_registration_check`) acting as `idem`'s actor; `ERR_IDEMPOTENCY_KEY_REUSED`;
+/// the store's.
 pub async fn check_registration<A: MetadataAuthority>(
     authority: &A,
     scope: &MetadataScope,
@@ -187,7 +195,7 @@ pub async fn check_registration<A: MetadataAuthority>(
     suite: ReprTag,
     idem: &ProfileIdempotency,
 ) -> Result<RegistrationCheck, MdError> {
-    scope_checked(scope, idem)?;
+    scope_checked(scope, idem, false)?;
     let mut txn = authority
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
@@ -196,21 +204,19 @@ pub async fn check_registration<A: MetadataAuthority>(
             return Ok(RegistrationCheck::Replayed { answer, audit });
         }
         let key = SecurityDomainRegistrationKey { security_domain };
-        Ok::<_, MdError>(
-            match txn.get::<SecurityDomainRegistration>(&key).await? {
-                None => RegistrationCheck::Absent,
-                // (nv-stx3's SEAM-17 ruling Q5 (b)) IDENTICAL is the security domain and the suite only
-                Some(prior)
-                    if prior.record.suite_code == u32::from(suite.code)
-                        && prior.record.suite_version == u32::from(suite.version) =>
-                {
-                    RegistrationCheck::Identical(Box::new(prior.record))
-                }
-                Some(prior) => RegistrationCheck::Conflict {
-                    revision: prior.revision,
-                },
+        Ok::<_, MdError>(match txn.get::<SecurityDomainRegistration>(&key).await? {
+            None => RegistrationCheck::Absent,
+            // (nv-stx3's SEAM-17 ruling Q5 (b)) IDENTICAL is the security domain and the suite only
+            Some(prior)
+                if prior.record.suite_code == u32::from(suite.code)
+                    && prior.record.suite_version == u32::from(suite.version) =>
+            {
+                RegistrationCheck::Identical(Box::new(prior.record))
+            }
+            Some(prior) => RegistrationCheck::Conflict {
+                revision: prior.revision,
             },
-        )
+        })
     }
     .await;
     let _ = txn.rollback().await;

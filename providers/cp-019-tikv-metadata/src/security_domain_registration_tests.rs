@@ -36,6 +36,17 @@ fn sdr_scope(ns: u8, who: PrincipalId) -> MetadataScope {
     )
 }
 
+/// (S4.10b2-1b) The read-only check scope of namespace `ns` acting as `who` (no CommitId).
+fn check_scope(ns: u8, who: PrincipalId) -> MetadataScope {
+    MetadataScope::for_test_security_domain_registration_check(
+        TenantId::from_bytes(TENANT).unwrap(),
+        NamespaceId::from_bytes([ns; 16]).unwrap(),
+        commit(0x77),
+        Deadline::after(Instant::now(), Duration::from_secs(5)),
+        who,
+    )
+}
+
 fn sd() -> SecurityDomainId {
     SecurityDomainId::from_bytes([0x0C; 16]).unwrap()
 }
@@ -191,7 +202,13 @@ fn s410b2_1b_a_retry_after_a_kms_member_change_is_the_idempotent_result() {
         ..reg(actor(), 1_795_000_001_000, 0x63)
     };
     assert_eq!(
-        write_as(&mem, &sdr_scope(2, actor()), &moved, &idem(actor(), 0x12, 0xB2)).unwrap(),
+        write_as(
+            &mem,
+            &sdr_scope(2, actor()),
+            &moved,
+            &idem(actor(), 0x12, 0xB2)
+        )
+        .unwrap(),
         RegistrationOutcome::Identical { revision: 1 }
     );
     assert_eq!(stored(&mem, 2).unwrap(), first);
@@ -209,7 +226,11 @@ fn s410b2_1b_the_same_key_replays_the_first_answer_and_its_audit_row() {
     else {
         panic!("expected the insert");
     };
-    assert_eq!(rows_of(&mem, IDEM), 1, "the idempotency record beside the insert");
+    assert_eq!(
+        rows_of(&mem, IDEM),
+        1,
+        "the idempotency record beside the insert"
+    );
     let again = reg(actor(), 1_795_000_005_000, 0x62);
     let replay = RegistrationOutcome::Replayed {
         answer: ANSWER.to_vec(),
@@ -217,15 +238,33 @@ fn s410b2_1b_the_same_key_replays_the_first_answer_and_its_audit_row() {
     };
     assert_eq!(write(&mem, &sdr_scope(2, actor()), &again).unwrap(), replay);
     assert_eq!(
-        check(&mem, &sdr_scope(2, actor()), SUITE, &idem(actor(), 0x11, 0xB1)).unwrap(),
+        check(
+            &mem,
+            &check_scope(2, actor()),
+            SUITE,
+            &idem(actor(), 0x11, 0xB1)
+        )
+        .unwrap(),
         RegistrationCheck::Replayed {
             answer: ANSWER.to_vec(),
             audit: first,
         }
     );
     for e in [
-        write_as(&mem, &sdr_scope(2, actor()), &again, &idem(actor(), 0x11, 0xB9)).unwrap_err(),
-        check(&mem, &sdr_scope(2, actor()), SUITE, &idem(actor(), 0x11, 0xB9)).unwrap_err(),
+        write_as(
+            &mem,
+            &sdr_scope(2, actor()),
+            &again,
+            &idem(actor(), 0x11, 0xB9),
+        )
+        .unwrap_err(),
+        check(
+            &mem,
+            &check_scope(2, actor()),
+            SUITE,
+            &idem(actor(), 0x11, 0xB9),
+        )
+        .unwrap_err(),
     ] {
         assert_eq!(e.code(), nv_stx_errors::err::ERR_IDEMPOTENCY_KEY_REUSED);
     }
@@ -241,13 +280,13 @@ fn s410b2_1b_the_check_reads_absent_identical_or_conflict_and_writes_nothing() {
     let mem = Mem::gated();
     let new_key = idem(actor(), 0x12, 0xB2);
     assert_eq!(
-        check(&mem, &sdr_scope(2, actor()), SUITE, &new_key).unwrap(),
+        check(&mem, &check_scope(2, actor()), SUITE, &new_key).unwrap(),
         RegistrationCheck::Absent
     );
     let r = reg(actor(), 1_795_000_000_000, 0x62);
     write(&mem, &sdr_scope(2, actor()), &r).unwrap();
     assert_eq!(
-        check(&mem, &sdr_scope(2, actor()), SUITE, &new_key).unwrap(),
+        check(&mem, &check_scope(2, actor()), SUITE, &new_key).unwrap(),
         RegistrationCheck::Identical(Box::new(r))
     );
     for suite in [
@@ -261,17 +300,17 @@ fn s410b2_1b_the_check_reads_absent_identical_or_conflict_and_writes_nothing() {
         },
     ] {
         assert_eq!(
-            check(&mem, &sdr_scope(2, actor()), suite, &new_key).unwrap(),
+            check(&mem, &check_scope(2, actor()), suite, &new_key).unwrap(),
             RegistrationCheck::Conflict { revision: 1 }
         );
     }
     assert_eq!(
-        check(&mem, &sdr_scope(3, actor()), SUITE, &new_key).unwrap(),
+        check(&mem, &check_scope(3, actor()), SUITE, &new_key).unwrap(),
         RegistrationCheck::Absent
     );
     let other = PrincipalId::from_bytes([0x5B; 16]).unwrap();
     assert_eq!(
-        check(&mem, &sdr_scope(2, other), SUITE, &new_key)
+        check(&mem, &check_scope(2, other), SUITE, &new_key)
             .unwrap_err()
             .code(),
         md::MD_SCOPE_VIOLATION
@@ -285,6 +324,87 @@ fn s410b2_1b_the_check_reads_absent_identical_or_conflict_and_writes_nothing() {
     assert_eq!(rows_of(&mem, SDR), 1);
     assert_eq!(rows_of(&mem, OUTBOX_EVENT), 1);
     assert_eq!(rows_of(&mem, IDEM), 1);
+}
+
+/// (S4.10b2-1b; nv-stx's SEAM-03 ruling of 22 November 2026 (b)) DENY: the record refuses the read-only check scope
+/// (nothing written) and the check refuses the record's self-marked scope. ALLOW: the record writes under its own
+/// scope, and the check then reads it under the check scope.
+#[test]
+fn s410b2_1b_only_the_record_scope_writes_and_the_check_scope_only_reads() {
+    let mem = Mem::gated();
+    let r = reg(actor(), 1_795_000_000_000, 0x62);
+    assert_eq!(
+        write(&mem, &check_scope(2, actor()), &r)
+            .unwrap_err()
+            .code(),
+        md::MD_SCOPE_VIOLATION
+    );
+    nothing_written(&mem, "a record under the check scope");
+    assert_eq!(rows_of(&mem, IDEM), 0);
+    assert_eq!(
+        check(
+            &mem,
+            &sdr_scope(2, actor()),
+            SUITE,
+            &idem(actor(), 0x12, 0xB2)
+        )
+        .unwrap_err()
+        .code(),
+        md::MD_SCOPE_VIOLATION
+    );
+    assert!(matches!(
+        write(&mem, &sdr_scope(2, actor()), &r).unwrap(),
+        RegistrationOutcome::Inserted(_)
+    ));
+    assert_eq!(
+        check(
+            &mem,
+            &check_scope(2, actor()),
+            SUITE,
+            &idem(actor(), 0x12, 0xB2)
+        )
+        .unwrap(),
+        RegistrationCheck::Identical(Box::new(r))
+    );
+}
+
+/// (S4.10b2-1b; nv-stx's SEAM-03 ruling of 22 November 2026 (a) 1) a key's 0x0B row is its own actor's: another
+/// principal of the namespace presenting the SAME key (same fingerprint and binding) never replays the first actor's
+/// answer or audit row; it reads its own (absent) record and the stored registration (`Identical`). PRESERVE: the first
+/// actor's same key still replays its own first answer.
+#[test]
+fn s410b2_1b_another_actors_same_key_never_replays_and_the_own_actor_does() {
+    let mem = Mem::gated();
+    let r = reg(actor(), 1_795_000_000_000, 0x62);
+    let RegistrationOutcome::Inserted(first) = write(&mem, &sdr_scope(2, actor()), &r).unwrap()
+    else {
+        panic!("expected the insert");
+    };
+    let other = PrincipalId::from_bytes([0x5B; 16]).unwrap();
+    let same_key = |who| idem(who, 0x11, 0xB1);
+    assert_eq!(
+        check(&mem, &check_scope(2, other), SUITE, &same_key(other)).unwrap(),
+        RegistrationCheck::Identical(Box::new(r.clone()))
+    );
+    assert_eq!(
+        write_as(
+            &mem,
+            &sdr_scope(2, other),
+            &reg(other, 1_795_000_001_000, 0x62),
+            &same_key(other)
+        )
+        .unwrap(),
+        RegistrationOutcome::Identical { revision: 1 }
+    );
+    assert_eq!(
+        check(&mem, &check_scope(2, actor()), SUITE, &same_key(actor())).unwrap(),
+        RegistrationCheck::Replayed {
+            answer: ANSWER.to_vec(),
+            audit: first,
+        }
+    );
+    assert_eq!(rows_of(&mem, IDEM), 1);
+    assert_eq!(rows_of(&mem, OUTBOX_EVENT), 1);
 }
 
 /// DENY: a different registration of the same security domain (another suite code or version) is refused and changes

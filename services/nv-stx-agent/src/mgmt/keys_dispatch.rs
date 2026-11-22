@@ -32,6 +32,17 @@
 //!   (field 9); CP-023 derives the KMS `request_id` from its key fingerprint, so a retry answers what the KMS committed.
 //!   200 `KeyChanged` is `{key_id, change, audit_index}`; the KMS's `KMS_STATE_CONFLICT` and
 //!   `ERR_IDEMPOTENCY_KEY_REUSED` are 409.
+//! - **Security-domain registration (S4.10b2-1b).** `POST …/keys/security-domains` (operation
+//!   `namespaces.keys.security_domains.register`, op `0x0201`) builds `RegisterSecurityDomainBody {sd, no BEP, suite}`
+//!   from the strict body `{"security_domain_id": "sd_…", "suite": "aes-256-gcm", "suite_version": <1..=65535>}`
+//!   (anything else, a key-authority field or `bep_id` included, is 422 `MGT_FIELD_INVALID`; over 256 bytes 413; an
+//!   `Idempotency-Key` required) and takes the same evaluate and hop. Its relay ([`register_relay`]) is the one place
+//!   a key route admits nested requests: exactly CP-023's `metadata.dispatch` of
+//!   `metadata.security_domain_registration.check`, then, only after storage answered that check 204, one of
+//!   `….record`, each carrying the open dispatch's chain and fields 1, 4, 9 and 14 byte for byte and no field 3 or 15;
+//!   anything else is a protocol violation and closes the session. The 200 is storage's `SecurityDomainRegistered`
+//!   JSON as relayed (`changed: true` with its `audit_ref` only for this key's registration); a KMS refusal maps as
+//!   rotate's.
 
 use std::sync::Arc;
 
@@ -41,26 +52,28 @@ use nv_stx_errors::idempotency::{ActorScope, AuthorityScope as BindingAuthority,
 use nv_stx_errors::{ErrorCode, auz, dm, err, ext, mgt};
 use nv_stx_extension_api::provider_channel::host::{NestedAnswer, NestedRequest};
 use nv_stx_kms_proto::admin::{
-    self as kms, GetKeyAnswer, GetKeyBody, KmsAdminResult, ListKeysAnswer, RevokeKeyBody,
-    RotateKeyBody, STATUS_OK, STATUS_REFUSED,
+    self as kms, GetKeyAnswer, GetKeyBody, KmsAdminResult, ListKeysAnswer,
+    RegisterSecurityDomainBody, RevokeKeyBody, RotateKeyBody, STATUS_OK, STATUS_REFUSED,
 };
 use nv_stx_kms_proto::messages::Body as _;
+use nv_stx_mgmt_api::dispatch::DispatchResponse;
 use nv_stx_mgmt_api::dispatch::{
     self, DEADLINE_NO_WALL_CLOCK, DispatchRequest, IdempotencyBinding, KmsAdminHop, ScopeKind,
     ScopeRef,
 };
 use nv_stx_mgmt_api::route::{ActionSelector, BodyKind, IdempotencyRule};
+use nv_stx_mgmt_api::scc::{HOST_METHOD_METADATA_DISPATCH, HandlerRole, ProviderOrigin};
 use nv_stx_types::action::ActionId;
 use nv_stx_types::generation::CredentialGeneration;
-use nv_stx_types::id::{KeyId, NamespaceId, RequestId};
+use nv_stx_types::id::{KeyId, NamespaceId, RequestId, SecurityDomainId};
 use nv_stx_types::principal::{AuthorityScope, CredentialRef, PrincipalContext, PrincipalHome};
 
 use super::cluster_dispatch::{
     CLUSTER_SESSION_CREDENTIAL_GENERATION, Refused, RouteFailure, RouteHandler, RouteInput, Routed,
     actor_key_digest,
 };
-use super::cluster_session::StorageScc;
 use super::cluster_session::evaluate::{self, KeyRouteOp, PathTarget};
+use super::cluster_session::{SccFailure, StorageScc};
 
 /// The list route's operation (the registry row's, and CP-023's `kms_admin::KEYS_LIST_OPERATION`).
 pub(crate) const OPERATION: &str = "namespaces.keys.list";
@@ -71,6 +84,9 @@ pub(crate) const GET_OPERATION: &str = "namespaces.keys.get";
 pub(crate) const ROTATE_OPERATION: &str = "namespaces.keys.rotate";
 /// The revocation route's operation (S4.14 PR B; the registry row's, and CP-023's `kms_admin::KEYS_REVOKE_OPERATION`).
 pub(crate) const REVOKE_OPERATION: &str = "namespaces.keys.revoke";
+/// The security-domain registration route's operation (S4.10b2-1b; CP-023's
+/// `kms_admin::KEYS_SECURITY_DOMAINS_REGISTER_OPERATION`).
+pub(crate) const REGISTER_OPERATION: &str = "namespaces.keys.security_domains.register";
 
 /// Which key route a row is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +95,7 @@ enum KeyRoute {
     Get,
     Rotate,
     Revoke,
+    RegisterSecurityDomain,
 }
 
 impl KeyRoute {
@@ -88,6 +105,7 @@ impl KeyRoute {
             GET_OPERATION => Self::Get,
             ROTATE_OPERATION => Self::Rotate,
             REVOKE_OPERATION => Self::Revoke,
+            REGISTER_OPERATION => Self::RegisterSecurityDomain,
             _ => return None,
         })
     }
@@ -98,12 +116,16 @@ impl KeyRoute {
             Self::List | Self::Get => kms::OP_GET_KEY,
             Self::Rotate => kms::OP_ROTATE_KEY,
             Self::Revoke => kms::OP_REVOKE_KEY,
+            Self::RegisterSecurityDomain => kms::OP_REGISTER_SECURITY_DOMAIN,
         }
     }
 
     /// Whether the route changes key state (its registry row requires an `Idempotency-Key`).
     fn keyed(self) -> bool {
-        matches!(self, Self::Rotate | Self::Revoke)
+        matches!(
+            self,
+            Self::Rotate | Self::Revoke | Self::RegisterSecurityDomain
+        )
     }
 }
 
@@ -172,6 +194,53 @@ pub(crate) fn revoke_op_body(key: KeyId, body: &[u8]) -> Result<Vec<u8>, ErrorCo
     .encode_body()
     .map(|b| b.to_vec())
     .map_err(|_| err::ERR_INTERNAL)
+}
+
+/// A registration's op body, its security domain and its suite `(code, version)`.
+pub(crate) type Registering = (Vec<u8>, SecurityDomainId, (u16, u16));
+
+/// The registration op's `op_body` from the request body `SecurityDomainRegister` (S4.10b2-1b): exactly
+/// `{"security_domain_id": "sd_…", "suite": "aes-256-gcm", "suite_version": <1..=65535>}`, nothing else; the op body
+/// names no BEP. The security domain and the suite are returned with it.
+///
+/// # Errors
+/// `MGT_FIELD_INVALID` (422) for any other body, a key-authority field or `bep_id` included; `ERR_INTERNAL` if the op
+/// body does not encode.
+pub(crate) fn register_op_body(body: &[u8]) -> Result<Registering, ErrorCode> {
+    let invalid = mgt::MGT_FIELD_INVALID;
+    // strict: a duplicate member, trailing bytes or a null is no body this route takes
+    let v = nv_stx_package::json::parse_strict(body, false).map_err(|_| invalid)?;
+    let o = v.as_object().ok_or(invalid)?;
+    // (nv-stx7's SEAM-14 ruling Q3 (d)) the key authority is storage's own KMS client's and the BEP is never the
+    // route's: any member beyond the three is refused
+    if o.len() != 3 {
+        return Err(invalid);
+    }
+    let sd = o
+        .get("security_domain_id")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|t| SecurityDomainId::parse_text(t).ok())
+        .ok_or(invalid)?;
+    let code = match o.get("suite").and_then(serde_json::Value::as_str) {
+        Some("aes-256-gcm") => nv_stx_types::repr::ENCRYPTION_AES_256_GCM,
+        _ => return Err(invalid),
+    };
+    let version = o
+        .get("suite_version")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|v| u16::try_from(v).ok())
+        .filter(|v| *v >= 1)
+        .ok_or(invalid)?;
+    let op_body = RegisterSecurityDomainBody {
+        security_domain_id: sd.as_bytes().to_vec(),
+        bep_id: Vec::new(),
+        suite_code: u32::from(code),
+        suite_version: u32::from(version),
+    }
+    .encode_body()
+    .map(|b| b.to_vec())
+    .map_err(|_| err::ERR_INTERNAL)?;
+    Ok((op_body, sd, (code, version)))
 }
 
 /// The list op's `op_body` (module docs): built by the agent alone.
@@ -297,7 +366,9 @@ impl KeysDispatch {
         };
         // the item's `{key_id}` is checked before anything is asked: a malformed one is never sent on
         let (namespace, key) = match (route, input.params) {
-            (KeyRoute::List, [("namespace_id", ns)]) => (namespace(ns)?, None),
+            (KeyRoute::List | KeyRoute::RegisterSecurityDomain, [("namespace_id", ns)]) => {
+                (namespace(ns)?, None)
+            }
             (
                 KeyRoute::Get | KeyRoute::Rotate | KeyRoute::Revoke,
                 [("namespace_id", ns), ("key_id", k)],
@@ -316,11 +387,19 @@ impl KeysDispatch {
             .map_err(|_| early("action_unparsable", err::ERR_INTERNAL))?;
         let target = PathTarget { tenant, namespace };
         // the op body comes from the path alone, and for a revocation from its strict two-member body
+        // (S4.10b2-1b) a registration's security domain and suite, from its strict body
+        let mut registering = None;
         let op_body = match (route, key) {
             (KeyRoute::List, None) => list_op_body(),
             (KeyRoute::Get, Some(key)) => get_op_body(key),
             (KeyRoute::Rotate, Some(key)) => rotate_op_body(key),
             (KeyRoute::Revoke, Some(key)) => revoke_op_body(key, input.body),
+            (KeyRoute::RegisterSecurityDomain, None) => {
+                register_op_body(input.body).map(|(b, sd, suite)| {
+                    registering = Some((sd, suite));
+                    b
+                })
+            }
             _ => Err(err::ERR_INTERNAL),
         }
         .map_err(|code| early("op_body", code))?;
@@ -441,11 +520,27 @@ impl KeysDispatch {
             );
             NestedAnswer::Violation("a key route has no host methods")
         };
+        let mut register = if route == KeyRoute::RegisterSecurityDomain {
+            Some(register_relay(&outer, Arc::clone(&self.storage))?)
+        } else {
+            None
+        };
+        let relay: &mut dyn FnMut(&[u8; 32], NestedRequest<'_>) -> NestedAnswer =
+            match register.as_mut() {
+                Some(r) => r,
+                None => &mut no_relay,
+            };
         match self.handler.dispatch(
             nv_stx_mgmt_api::discovery::ProviderRole::ProductAdmin,
             &outer,
-            &mut no_relay,
+            relay,
         ) {
+            Ok(r) if r.status == 200 && route == KeyRoute::RegisterSecurityDomain => {
+                let Some((sd, suite)) = registering else {
+                    return Err(Refused::Code(err::ERR_INTERNAL));
+                };
+                security_domain_registered(&r, sd, suite).map(|b| Routed::Ok(200, b, None))
+            }
             Ok(r) if r.status == 200 => match (route, key) {
                 (KeyRoute::List, _) => key_list(&r.body),
                 (KeyRoute::Get, Some(key)) => key_detail(&r.body, key),
@@ -475,6 +570,159 @@ impl KeysDispatch {
             Err(RouteFailure::Refused(code)) => Err(Refused::Code(code)),
         }
     }
+}
+
+/// The open dispatch's caller as the inner hop must repeat it byte for byte (fields 1, 4, 9 and 14) and its chain.
+struct OwnHop {
+    request_id: Vec<u8>,
+    principal: Vec<u8>,
+    idempotency: Vec<u8>,
+    principal_state_generation: u64,
+    chain: Vec<Vec<u8>>,
+}
+
+/// Where the registration's relay stands (S4.10b2-1b): the check is due, the record is due (the check answered 204),
+/// or nothing more is admitted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelayStep {
+    Check,
+    Record,
+    Done,
+}
+
+/// The relay of a registration's `outer` dispatch (module docs): CP-023's check, then (only after its 204) its record,
+/// each relayed to storage's Metadata role once it carried the open dispatch's caller and chain; anything else a
+/// violation.
+///
+/// # Errors
+/// `ERR_INTERNAL` if the open dispatch's own fields do not read back.
+fn register_relay(
+    outer: &DispatchRequest,
+    storage: Arc<dyn StorageScc>,
+) -> Result<impl FnMut(&[u8; 32], NestedRequest<'_>) -> NestedAnswer, Refused> {
+    let encoded = prost::Message::encode_to_vec(outer);
+    let own = dispatch::inner_hop_fields(&encoded).map_err(|_| Refused::Code(err::ERR_INTERNAL))?;
+    let own = OwnHop {
+        request_id: own.request_id.to_vec(),
+        principal: own.principal.to_vec(),
+        idempotency: own.idempotency.to_vec(),
+        principal_state_generation: own.principal_state_generation,
+        chain: dispatch::target_chain_fields(&encoded)
+            .map_err(|_| Refused::Code(err::ERR_INTERNAL))?
+            .into_iter()
+            .map(<[u8]>::to_vec)
+            .collect(),
+    };
+    let mut step = RelayStep::Check;
+    Ok(
+        move |digest: &[u8; 32], n: NestedRequest<'_>| -> NestedAnswer {
+            let violation = |why: &'static str| {
+                tracing::warn!(
+                    f.reason = why,
+                    "keys route: the registration's nested request is refused; session closed"
+                );
+                NestedAnswer::Violation(why)
+            };
+            // SEAM-16 INV-EXT-80: metadata.dispatch only, never another host method
+            if n.method != dispatch::METHOD_METADATA_DISPATCH {
+                return violation("a key route admits metadata.dispatch only");
+            }
+            // The SEAM-16 §3.19.5 inner hop: the open dispatch's caller byte for byte, before any byte goes out
+            let Ok(f) = dispatch::inner_hop_fields(n.body) else {
+                return violation("a nested request that does not decode");
+            };
+            // SEAM-14 INV-AUZ-15: the nested request is the open dispatch's caller, and never carries field 3 or 15
+            if f.principal.is_empty()
+                || f.idempotency.is_empty()
+                || f.principal != own.principal.as_slice()
+                || f.idempotency != own.idempotency.as_slice()
+                || f.principal_state_generation != own.principal_state_generation
+                || f.request_id != own.request_id.as_slice()
+                || !f.authority.is_empty()
+                || f.kms_admin.is_some()
+            {
+                return violation("a nested request for another caller");
+            }
+            let same_chain = dispatch::target_chain_fields(n.body).is_ok_and(|c| {
+                c.len() == own.chain.len()
+                    && c.iter().zip(&own.chain).all(|(a, b)| *a == b.as_slice())
+            });
+            if !same_chain {
+                return violation("a nested request for another target");
+            }
+            let Ok(id) = <[u8; 16]>::try_from(f.request_id) else {
+                return violation("a nested request without its ID");
+            };
+            let due = match step {
+                RelayStep::Check => dispatch::OPERATION_SDR_CHECK,
+                RelayStep::Record => dispatch::OPERATION_SDR_RECORD,
+                RelayStep::Done => {
+                    return violation("a nested request after the registration's own");
+                }
+            };
+            if !dispatch::decode_request(n.body).is_ok_and(|r| r.operation == due) {
+                return violation("a nested operation the registration does not admit here");
+            }
+            let origin = ProviderOrigin {
+                provider_code: HOST_METHOD_METADATA_DISPATCH,
+                provider: "cp-023".to_owned(),
+                release_digest: digest.to_vec(),
+            };
+            let answer = storage.forward(HandlerRole::Metadata, &id, n.body, origin);
+            // (nv-stx3's SEAM-17 ruling Q5 (b)) the record is admitted only after the check found nothing recorded
+            step = match (step, &answer) {
+                (RelayStep::Check, Ok(a)) if a.status == 204 => RelayStep::Record,
+                _ => RelayStep::Done,
+            };
+            match answer {
+                Ok(a) => NestedAnswer::Respond(Ok(prost::Message::encode_to_vec(&a))),
+                Err(SccFailure::Busy | SccFailure::NotSent) => {
+                    NestedAnswer::Respond(Err("ERR_DEPENDENCY_UNAVAILABLE"))
+                }
+                Err(SccFailure::Unknown) => NestedAnswer::Respond(Err("ERR_OUTCOME_UNKNOWN")),
+            }
+        },
+    )
+}
+
+/// The route's 200 for a registration of `sd` with `suite` (S4.10b2-1b): storage's `SecurityDomainRegistered` JSON as
+/// CP-023 relayed it, once it names this registration and carries its `audit_ref` exactly when `changed` (this key's
+/// own registration; nv-stx3's condition 2: an identical registration under a new key has none); a `KmsAdminResult`
+/// (the KMS's refusal, which CP-023 answers unchanged) maps as [`kms_refusal`].
+///
+/// # Errors
+/// [`kms_refusal`]'s code; `EXT_PROVIDER_UNAVAILABLE` for anything else.
+fn security_domain_registered(
+    r: &DispatchResponse,
+    sd: SecurityDomainId,
+    (code, version): (u16, u16),
+) -> Result<Vec<u8>, Refused> {
+    if KmsAdminResult::decode_body(&r.body).is_ok() {
+        // a STATUS_OK never comes back here: CP-023 forwards the record on it
+        kms_ok(&r.body)?;
+        return Err(unavailable("kms_ok_unrecorded"));
+    }
+    let v = nv_stx_package::json::parse_strict(&r.body, false).map_err(|_| unavailable("body"))?;
+    let o = v.as_object().ok_or_else(|| unavailable("body"))?;
+    let changed = o
+        .get("changed")
+        .and_then(serde_json::Value::as_bool)
+        .ok_or_else(|| unavailable("changed"))?;
+    let names_this = o
+        .get("security_domain_id")
+        .and_then(serde_json::Value::as_str)
+        == Some(sd.to_text().as_str())
+        && code == nv_stx_types::repr::ENCRYPTION_AES_256_GCM
+        && o.get("suite").and_then(serde_json::Value::as_str) == Some("aes-256-gcm")
+        && o.get("suite_version").and_then(serde_json::Value::as_u64) == Some(u64::from(version));
+    if !names_this {
+        return Err(unavailable("registration_not_asked"));
+    }
+    // SEAM-17 INV-MGT-12: this key's registration carries its audit row; an unchanged answer carries none
+    if changed != o.contains_key("audit_ref") || changed == r.audit_ref.is_empty() {
+        return Err(unavailable("audit_ref"));
+    }
+    Ok(r.body.clone())
 }
 
 /// The route's code for a KMS refusal (`KmsAdminResult.detail` carries the KMS's code name). Only the KMS's own

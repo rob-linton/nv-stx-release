@@ -145,7 +145,7 @@ fn input(minter: &TestMinter, a: &KmsAdminAssertion, op_body: Vec<u8>) -> Regist
 }
 
 /// The source double: storage's leaf and its KMS client's authority (`None`: no client or session).
-struct Source {
+pub(crate) struct Source {
     leaf: Vec<u8>,
     authority: Option<(KeyAuthorityRef, KmsMemberId)>,
 }
@@ -159,7 +159,7 @@ impl RegistrationSource for Source {
     }
 }
 
-fn client_authority() -> (KeyAuthorityRef, KmsMemberId) {
+pub(crate) fn client_authority() -> (KeyAuthorityRef, KmsMemberId) {
     (
         KeyAuthorityRef {
             authority: KeyAuthorityId::from_bytes(AUTHORITY).unwrap(),
@@ -176,7 +176,7 @@ fn client_authority() -> (KeyAuthorityRef, KmsMemberId) {
     )
 }
 
-fn source(minter: &TestMinter) -> Source {
+pub(crate) fn source(minter: &TestMinter) -> Source {
     Source {
         leaf: minter.leaf_der().to_vec(),
         authority: Some(client_authority()),
@@ -594,8 +594,7 @@ fn s410b2_1b_the_answer_carries_the_audit_ref_only_for_this_keys_registration() 
         registered_by: principal(),
         registered_at_ms: 1_795_000_000_000,
     });
-    let unchanged: serde_json::Value =
-        serde_json::Value::Object(answer_core(&r, None).unwrap());
+    let unchanged: serde_json::Value = serde_json::Value::Object(answer_core(&r, None).unwrap());
     assert_eq!(unchanged["changed"], false);
     assert_eq!(unchanged["suite"], "aes-256-gcm");
     assert_eq!(unchanged["suite_version"], 1);

@@ -958,6 +958,299 @@ mod s414 {
     }
 }
 
+// ---- S4.10b2-1b: the key-domain registration's storage halves through the real evaluate ---------------------------
+
+mod s410b2_1b {
+    use super::*;
+    use crate::scc_metadata::security_domain_registration::tests::source;
+    use crate::scc_metadata::security_domain_registration::{Mode, Sources, prepare, store};
+    use crate::scc_session::kms_assertion::tests::{TestMinter, kms_verifies};
+    use nv_stx_auth::authz_evaluate::{KmsOp, Minted};
+    use nv_stx_types::id::{AuditEventId, BucketId, CommitId, CredentialId, OutboxEventId};
+
+    const REGISTER: &str = "mgmt:namespaces.keys.security_domains.register";
+    const RID: [u8; 16] = [0x41; 16];
+
+    /// The route's op body as the agent builds it: security domain 0x0C.., no BEP, AES-256-GCM version 1.
+    fn op_body() -> Vec<u8> {
+        nv_stx_kms_proto::admin::RegisterSecurityDomainBody {
+            security_domain_id: vec![0x0C; 16],
+            bep_id: Vec::new(),
+            suite_code: u32::from(nv_stx_types::repr::ENCRYPTION_AES_256_GCM),
+            suite_version: 1,
+        }
+        .encode_to_vec()
+    }
+
+    /// The agent's evaluate for the registration of `ns`: field 5 names op 0x0201 over [`op_body`].
+    fn register_rq(rid: [u8; 16], ns: [u8; 16]) -> EvaluateRequest {
+        EvaluateRequest {
+            action: REGISTER.parse().unwrap(),
+            kms_op: Some(KmsOp {
+                op: 0x0201,
+                op_digest: nv_stx_auth::assertion::op_digest(&op_body()),
+                session_id: CredentialId::from_bytes(SID).unwrap(),
+            }),
+            ..rq(rid, TENANT, ns, GEN)
+        }
+    }
+
+    fn minted(resp: &DispatchResponse, r: &EvaluateRequest) -> Minted {
+        assert_eq!(resp.status, 200, "{:?}", detail_code(resp));
+        decode_result(&resp.body)
+            .unwrap()
+            .checked_minted(r)
+            .unwrap()
+    }
+
+    fn with_minter(d: Deps) -> (Deps, std::sync::Arc<TestMinter>) {
+        let m = std::sync::Arc::new(TestMinter::valid());
+        let mut d = d;
+        d.minter = Some(m.clone());
+        (d, m)
+    }
+
+    /// One evaluate of the registration of `ns` by a fresh session over `d`.
+    fn decide(d: &Deps, ns: [u8; 16]) -> (EvaluateRequest, Minted) {
+        let l = launch();
+        let mut s = opened(&l, d);
+        let r = register_rq(fresh(), ns);
+        let m = minted(&evaluate_as(&mut s, &host(), &r), &r);
+        (r, m)
+    }
+
+    /// A binding of the subject to `namespace.key-admin` scoped to one BUCKET of `NS_A`.
+    fn bind_bucket_key_admin(d: &Deps) {
+        let b = NamespaceRoleBinding {
+            binding_id: vec![0x39; 16],
+            subject: Some(Subject::PrincipalId(PID.to_vec())),
+            role_id: ROLE_NAMESPACE_KEY_ADMIN.to_vec(),
+            scope: Some(BindingScope {
+                kind: BindingScopeKind::Bucket as i32,
+                tenant_id: TENANT.to_vec(),
+                namespace_id: NS_A.to_vec(),
+                bucket_id: BucketId::from_bytes([0xB1; 16])
+                    .unwrap()
+                    .as_bytes()
+                    .to_vec(),
+                prefix: Vec::new(),
+            }),
+            conditions: Vec::new(),
+            delegable: false,
+            granted_by: vec![0x5A; 16],
+            generation: 1,
+            state: RoleBindingState::Active as i32,
+            not_after_ns: None,
+        };
+        d.put_in(
+            &d.authz_scope(TENANT, NS_A),
+            &NamespaceRoleBindingKey {
+                binding: RoleBindingId::from_bytes([0x39; 16]).unwrap(),
+            },
+            &b,
+        );
+    }
+
+    /// (nv-stx7's SEAM-14 ruling Q3 (a), (d)) ALLOW: `namespace.key-admin` of the namespace mints for op 0x0201 an
+    /// assertion the KMS verifies, with roles exactly {"namespace.key-admin"}. DENY (concealed, nothing minted): a
+    /// namespace admin without key-admin, another namespace's key-admin, and a key-admin binding scoped to a bucket.
+    #[test]
+    fn s410b2_1b_only_the_namespaces_key_admin_mints_the_registration() {
+        let (d, m) = with_minter(deps());
+        d.bind(TENANT, NS_A, 0x31, ROLE_NAMESPACE_KEY_ADMIN, Vec::new());
+        let (r, got) = decide(&d, NS_A);
+        let Minted::Allow { assertion, .. } = got else {
+            panic!("not an allow: {got:?}")
+        };
+        let a = kms_verifies(
+            &m.ca,
+            &assertion,
+            0x0201,
+            &op_body(),
+            scope_of(TENANT, NS_A),
+        )
+        .unwrap();
+        assert_eq!(
+            a.roles,
+            ["namespace.key-admin".to_owned()].into_iter().collect()
+        );
+        assert_eq!(a.principal_id, r.principal);
+        let concealed = Minted::Other(Answer::Concealed);
+        // DENY: a namespace admin without key-admin
+        let (d, _m) = with_minter(deps());
+        d.bind(TENANT, NS_A, 0x32, ROLE_NAMESPACE_ADMIN, Vec::new());
+        assert_eq!(decide(&d, NS_A).1, concealed, "namespace admin");
+        // DENY: another namespace's key-admin
+        let (d, _m) = with_minter(deps());
+        d.bind(TENANT, NS_B, 0x33, ROLE_NAMESPACE_KEY_ADMIN, Vec::new());
+        assert_eq!(
+            decide(&d, NS_A).1,
+            concealed,
+            "another namespace's key-admin"
+        );
+        // DENY: a bucket-scoped key-admin
+        let (d, _m) = with_minter(deps());
+        bind_bucket_key_admin(&d);
+        assert_eq!(decide(&d, NS_A).1, concealed, "a bucket-scoped key-admin");
+    }
+
+    /// The forwarded inner request CP-023 sends for `mode` (fields 4, 9 and 14 of the open dispatch), carrying
+    /// `assertion` over [`op_body`] and the KMS audit index.
+    fn forward(mode: Mode, assertion: &[u8], kms_audit_index: u64) -> DispatchRequest {
+        use nv_stx_mgmt_api::dispatch::{self as d, ScopeKind, ScopeRef};
+        DispatchRequest {
+            request_id: RID.to_vec(),
+            operation: match mode {
+                Mode::Check => "metadata.security_domain_registration.check",
+                Mode::Record => "metadata.security_domain_registration.record",
+            }
+            .into(),
+            target_chain: vec![
+                ScopeRef {
+                    kind: ScopeKind::Tenant as i32,
+                    id: TENANT.to_vec(),
+                },
+                ScopeRef {
+                    kind: ScopeKind::Namespace as i32,
+                    id: NS_A.to_vec(),
+                },
+            ],
+            principal: Some(d::PrincipalContext {
+                principal_id: PID.to_vec(),
+                kind: d::PrincipalKind::LocalUser as i32,
+                home_tenant_id: TENANT.to_vec(),
+                credential_id: SID.to_vec(),
+                credential_generation: 3,
+                authority: Some(d::AuthorityScope {
+                    kind: d::AuthorityKind::Cluster as i32,
+                    id: CLUSTER.to_vec(),
+                }),
+            }),
+            idempotency: Some(d::IdempotencyBinding {
+                key_fingerprint: vec![0xA1; 8],
+                binding_digest: vec![0xD1; 32],
+                actor_key_digest: vec![0xA7; 32],
+            }),
+            body: nv_stx_metadata::records::security_domain_registration::RegistrationForward {
+                op_body: op_body(),
+                assertion: assertion.to_vec(),
+                kms_audit_index,
+            }
+            .encode_to_vec(),
+            deadline_unix_ms: T0 + 5_000,
+            principal_state_generation: GEN,
+            ..DispatchRequest::default()
+        }
+    }
+
+    /// Storage's REAL check or record (`security_domain_registration::{prepare, store}`) of `forward` over the deps'
+    /// gated store, under the purpose-59 scope the kernel's grant would build for `mode`.
+    fn serve(d: &Deps, m: &TestMinter, mode: Mode, req: &DispatchRequest) -> DispatchResponse {
+        let own = source(m);
+        let (p, src) = match prepare(&RID, req, mode, || {
+            Ok(Sources {
+                source: &own,
+                boot_epoch: 1,
+                now: AT,
+                node: [0x4E; 16],
+            })
+        }) {
+            Ok(x) => x,
+            Err(r) => return r,
+        };
+        let commit = CommitId::from_bytes([0x77; 16]).unwrap();
+        let deadline = nv_stx_errors::Deadline::after(
+            std::time::Instant::now(),
+            std::time::Duration::from_secs(5),
+        );
+        let ns = (
+            TenantId::from_bytes(TENANT).unwrap(),
+            NamespaceId::from_bytes(NS_A).unwrap(),
+        );
+        let principal = PrincipalId::from_bytes(PID).unwrap();
+        let scope = match mode {
+            Mode::Check => MetadataScope::for_test_security_domain_registration_check(
+                ns.0, ns.1, commit, deadline, principal,
+            ),
+            Mode::Record => MetadataScope::for_test_security_domain_registration(
+                ns.0, ns.1, commit, deadline, principal,
+            ),
+        };
+        let ids = (
+            commit,
+            AuditEventId::from_bytes([0xAE; 16]).unwrap(),
+            OutboxEventId::from_bytes([0xE3; 16]).unwrap(),
+        );
+        d.rt.block_on(store(&d.store, &RID, &p, &src, &scope, POLICY, ids))
+    }
+
+    fn rows(d: &Deps) -> usize {
+        d.store.rows.lock().unwrap().len()
+    }
+
+    /// (XO Q7, nv-stx3's conditions 2-4; nv-stx's SEAM-03 ruling (a) 4-5) The route's storage halves for real: storage's
+    /// evaluate mints the key-admin's 0x0201 assertion, then CP-023's check (204: absent, nothing written) and, after
+    /// the KMS's STATUS_OK, its record: 200 `changed: true` with the T1 AuditRef and the KMS K1 index, the 0xC3 row,
+    /// its idempotency row and ONE audit row (event and head) in one commit. The same key replays the first answer
+    /// with nothing written, at the check and at the record. DENY twin: a namespace admin without key-admin gets no
+    /// assertion (the route's concealed answer), so nothing is relayed and nothing is written.
+    #[test]
+    fn s410b2_1b_the_real_storage_halves_record_for_a_key_admin_and_nothing_for_another() {
+        let (d, m) = with_minter(deps());
+        d.bind(TENANT, NS_A, 0x31, ROLE_NAMESPACE_KEY_ADMIN, Vec::new());
+        d.store.writable.store(true, Ordering::SeqCst);
+        let Minted::Allow { assertion, .. } = decide(&d, NS_A).1 else {
+            panic!("not an allow")
+        };
+        let seeded = rows(&d);
+        let check = serve(&d, &m, Mode::Check, &forward(Mode::Check, &assertion, 0));
+        assert_eq!(check.status, 204, "absent: CP-023 may ask the KMS");
+        assert_eq!(rows(&d), seeded, "the check writes nothing");
+        let rec = serve(&d, &m, Mode::Record, &forward(Mode::Record, &assertion, 41));
+        assert_eq!(rec.status, 200, "{:?}", String::from_utf8_lossy(&rec.body));
+        assert!(
+            !rec.audit_ref.is_empty(),
+            "this key's registration carries its AuditRef"
+        );
+        let v: serde_json::Value = serde_json::from_slice(&rec.body).unwrap();
+        assert_eq!(v["changed"], true);
+        assert_eq!(v["kms_audit_index"], "41");
+        assert_eq!(v["suite"], "aes-256-gcm");
+        assert_eq!(
+            v["security_domain_id"],
+            nv_stx_types::id::SecurityDomainId::from_bytes([0x0C; 16])
+                .unwrap()
+                .to_text()
+        );
+        assert!(v["audit_ref"].is_object());
+        assert_eq!(
+            rows(&d),
+            seeded + 4,
+            "the 0xC3 row, its 0x0B row, one audit event and its partition head"
+        );
+        // the same key: the first answer and its AuditRef, nothing written (the check answers it before the KMS)
+        let again = serve(&d, &m, Mode::Check, &forward(Mode::Check, &assertion, 0));
+        assert_eq!(
+            (again.status, &again.body, &again.audit_ref),
+            (200, &rec.body, &rec.audit_ref)
+        );
+        let again = serve(&d, &m, Mode::Record, &forward(Mode::Record, &assertion, 41));
+        assert_eq!(
+            (again.status, &again.body, &again.audit_ref),
+            (200, &rec.body, &rec.audit_ref)
+        );
+        assert_eq!(rows(&d), seeded + 4);
+
+        // DENY twin: a namespace admin without key-admin
+        let (d, _m) = with_minter(deps());
+        d.bind(TENANT, NS_A, 0x32, ROLE_NAMESPACE_ADMIN, Vec::new());
+        d.store.writable.store(true, Ordering::SeqCst);
+        let seeded = rows(&d);
+        assert_eq!(decide(&d, NS_A).1, Minted::Other(Answer::Concealed));
+        assert_eq!(rows(&d), seeded, "nothing written");
+    }
+}
+
 /// S2.7 task 3 slice 3 (nv-stx3's SEAM-17 ruling of 16 November 2026): fields 6 and 7 are never evaluate inputs.
 /// DENY: an evaluate dispatch carrying a path parameter, a query parameter or both is `ERR_MALFORMED_MESSAGE` before
 /// any read, even with a body that would be allowed. PRESERVE: the same body with neither field is the ALLOW, at the

@@ -1215,6 +1215,9 @@ pub struct ScopeGate {
     /// `SecurityDomainRegistrationAdmin` (S4.10b2-1): whether this transaction inserted a `0xC3` row; its outbox writes
     /// (the record's T1 audit row) are admitted only after it.
     sdr_inserted: bool,
+    /// `SecurityDomainRegistrationAdmin` (S4.10b2-1b): the scope is the route's pre-KMS check (no `CommitId`, not
+    /// self-marked), under which every write is refused.
+    sdr_read_only: bool,
     /// `NamespaceProfileAdmin` (KMS 2e (ii-a2)): the key prefix of the scope's own actor's Idempotency `0x0B` rows
     /// (`header ‖ 0x0B ‖ actor_id`); `None` when the scope names no actor, so no `0x0B` row is reachable.
     profile_idem: Option<Vec<u8>>,
@@ -2023,6 +2026,8 @@ impl ScopeGate {
             cursors: Vec::new(),
             wrote: false,
             sdr_inserted: false,
+            sdr_read_only: scope.purpose() == ScopePurpose::SecurityDomainRegistrationAdmin
+                && scope.self_marked_commit().is_none(),
             profile_idem,
             limits_target,
             limits_parent,
@@ -3536,6 +3541,11 @@ impl ScopeGate {
         v: &R,
         expected: Option<Option<u64>>,
     ) -> Result<(), MdError> {
+        // SEAM-03 INV-MD-02: (S4.10b2-1b; nv-stx's SEAM-03 ruling of 22 November 2026 (b)) the route's pre-KMS check
+        // scope is read-only: no write of any family under it, the 0xC3 insert included
+        if self.sdr_read_only {
+            return Err(violation());
+        }
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Put)?;
         self.principal_admin_fence(R::DOMAIN, R::FAMILY, None)?;
         self.principal_admin_allow(R::DOMAIN, R::FAMILY, None)?;

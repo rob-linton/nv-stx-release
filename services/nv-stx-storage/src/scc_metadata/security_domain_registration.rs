@@ -76,12 +76,12 @@ pub(crate) trait RegistrationSource: Send + Sync {
 
 /// Why a registration was refused before anything was written: the code answered and the reason logged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Refusal {
-    pub(super) code: ErrorCode,
-    pub(super) reason: &'static str,
+pub(crate) struct Refusal {
+    pub(crate) code: ErrorCode,
+    pub(crate) reason: &'static str,
 }
 
-const fn refusal(code: ErrorCode, reason: &'static str) -> Refusal {
+pub(crate) const fn refusal(code: ErrorCode, reason: &'static str) -> Refusal {
     Refusal { code, reason }
 }
 
@@ -443,8 +443,8 @@ fn mint_ids() -> Option<(
 
 /// Which of CP-023's two inner operations a request is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Mode {
-    /// (S4.10b2-1b) [`OP_SDR_CHECK`]: before the KMS is asked; reads only.
+pub(crate) enum Mode {
+    /// (S4.10b2-1b) [`OP_SDR_CHECK`]: before the KMS is asked; reads only, under the read-only check scope.
     Check,
     /// [`OP_SDR_RECORD`]: after the KMS's `STATUS_OK`; the write.
     Record,
@@ -460,91 +460,276 @@ fn ok_answer(body: Vec<u8>, audit_ref: Vec<u8>) -> DispatchResponse {
     }
 }
 
+/// `code`'s problem answer to request `id`.
+fn refuse(id: &[u8; 16], code: ErrorCode) -> DispatchResponse {
+    dispatch::problem_response(code, id).unwrap_or_else(|| {
+        tracing::error!(code = %code, "SCC security domain registration: a refusal rendered no problem document");
+        DispatchResponse {
+            status: 500,
+            body: Vec::new(),
+            etag_revision: None,
+            audit_ref: Vec::new(),
+        }
+    })
+}
+
+/// `r`'s problem answer, its reason logged.
+fn refused(id: &[u8; 16], mode: Mode, r: Refusal) -> DispatchResponse {
+    tracing::warn!(code = %r.code, reason = r.reason, ?mode, "SCC security domain registration refused; nothing written");
+    refuse(id, r.code)
+}
+
+/// What this process brings to a registration (module docs, step 2), read before anything is verified.
+pub(crate) struct Sources<'a> {
+    /// Storage's own signing leaf and data-KMS client.
+    pub(crate) source: &'a dyn RegistrationSource,
+    /// The audit spool's boot epoch (>= 1).
+    pub(crate) boot_epoch: u32,
+    /// The usable trusted-time reading ([`usable_time`]).
+    pub(crate) now: wire::ServedTime,
+    /// This node's ID (the audit event's source).
+    pub(crate) node: [u8; 16],
+}
+
+/// A request that passed steps 1-4 (module docs): its input, the verified security domain and suite, and (the record
+/// only) the row storage built from its own KMS client.
+pub(crate) struct Prepared {
+    mode: Mode,
+    input: RegistrationInput,
+    security_domain: SecurityDomainId,
+    suite: nv_stx_types::ReprTag,
+    record: Option<SecurityDomainRegistration>,
+}
+
+impl Prepared {
+    /// The namespace the request names (the grant's scope, step 5).
+    pub(crate) fn scope(&self) -> NamespaceScope {
+        self.input.scope
+    }
+    /// The dispatch's principal (field 4), the purpose-59 scope's actor.
+    pub(crate) fn principal(&self) -> PrincipalId {
+        self.input.caller.principal
+    }
+}
+
+/// Steps 1-4 (module docs): the request, the sources, the relayed evidence and (the record only) the authority. Nothing
+/// is read or written here.
+///
+/// # Errors
+/// The refusal's problem answer.
+pub(crate) fn prepare<'a>(
+    id: &[u8; 16],
+    request: &DispatchRequest,
+    mode: Mode,
+    sources: impl FnOnce() -> Result<Sources<'a>, Refusal>,
+) -> Result<(Prepared, Sources<'a>), DispatchResponse> {
+    // step 1
+    let input = registration_input(request).map_err(|code| refuse(id, code))?;
+    // step 2
+    let src = sources().map_err(|r| refused(id, mode, r))?;
+    // step 3 (both modes: the check discloses the record only to the holder of storage's own fresh assertion)
+    let evidence = verify_forward(&input, src.source.own_leaf(), &src.now)
+        .map_err(|r| refused(id, mode, r))?;
+    // step 4 (the record only: the check asks no KMS authority)
+    let record = match mode {
+        Mode::Check => None,
+        Mode::Record => Some(
+            registration_of(
+                &evidence,
+                &input.scope,
+                input.caller.principal,
+                src.source,
+                &src.now,
+            )
+            .map_err(|r| refused(id, mode, r))?,
+        ),
+    };
+    Ok((
+        Prepared {
+            mode,
+            security_domain: evidence.security_domain,
+            suite: evidence.suite,
+            input,
+            record,
+        },
+        src,
+    ))
+}
+
+/// The three IDs one registration draws from the storage kernel: a commit, an audit event and an outbox event.
+pub(crate) type Ids = (
+    nv_stx_types::id::CommitId,
+    nv_stx_types::id::AuditEventId,
+    nv_stx_types::id::OutboxEventId,
+);
+
+/// Step 6 (module docs) under `md_scope`, the purpose-59 scope step 5 built from the kernel's grant (the read-only check
+/// scope for [`Mode::Check`], the self-marked record scope for [`Mode::Record`]): CP-019's check or record over
+/// `authority`, rendered as the route's answer.
+pub(crate) async fn store<A: nv_stx_metadata::authority::MetadataAuthority>(
+    authority: &A,
+    id: &[u8; 16],
+    p: &Prepared,
+    src: &Sources<'_>,
+    md_scope: &nv_stx_metadata::authority::MetadataScope,
+    policy_generation: u64,
+    (commit, audit_event, outbox_event): Ids,
+) -> DispatchResponse {
+    use nv_stx_cp_019_tikv_metadata::security_domain_registration::{
+        RegistrationCheck, RegistrationOutcome, check_registration, record_registration,
+    };
+    let mode = p.mode;
+    let input = &p.input;
+    // SEAM-20 INV-ERR-24: (S4.10b2-1b) the route's key and binding, never the key itself
+    let idem = nv_stx_cp_019_tikv_metadata::namespace_profile::ProfileIdempotency {
+        actor: input.caller.principal,
+        key_fingerprint: input.caller.fingerprint,
+        binding_digest: input.caller.digest,
+        operation: ROUTE_OPERATION.into(),
+        committed_unix_ms: (crate::exec::audit_s1::wall_ns() / 1_000_000).max(1),
+        principal_state_generation: input.caller.principal_state_generation,
+    };
+    let replayed = |answer: &[u8], audit| match with_audit_ref(answer, &audit) {
+        Some(body) => {
+            tracing::info!(
+                ?mode,
+                "SCC security domain registration: the key's first answer replayed"
+            );
+            ok_answer(body, audit_ref(input.scope, &audit))
+        }
+        None => refuse(id, err::ERR_INTERNAL),
+    };
+    let unchanged = |r: &SecurityDomainRegistration| match answer_core(r, None)
+        .and_then(|m| serde_json::to_vec(&m).ok())
+    {
+        Some(body) => ok_answer(body, Vec::new()),
+        None => refuse(id, err::ERR_INTERNAL),
+    };
+    let Some(record) = p.record.as_ref() else {
+        // the check (S4.10b2-1b; nv-stx3's SEAM-17 ruling Q5 (b)): only an absent record goes on to the KMS
+        return match check_registration(authority, md_scope, p.security_domain, p.suite, &idem)
+            .await
+        {
+            Ok(RegistrationCheck::Absent) => DispatchResponse {
+                status: 204,
+                body: Vec::new(),
+                etag_revision: None,
+                audit_ref: Vec::new(),
+            },
+            Ok(RegistrationCheck::Replayed { answer, audit }) => replayed(&answer, audit),
+            Ok(RegistrationCheck::Identical(r)) => {
+                tracing::info!(
+                    "SCC security domain registration check: already recorded (idempotent, no KMS call)"
+                );
+                unchanged(&r)
+            }
+            Ok(RegistrationCheck::Conflict { revision }) => {
+                tracing::warn!(
+                    revision,
+                    "SCC security domain registration check: a different registration is recorded; refused before the KMS"
+                );
+                refuse(id, kms::KMS_STATE_CONFLICT)
+            }
+            Err(e) => {
+                tracing::warn!(code = %e.code(), "SCC security domain registration check refused by CP-019");
+                refuse(id, e.code())
+            }
+        };
+    };
+    // step 6
+    let Some(answer) = answer_core(record, Some(input.forward.kms_audit_index))
+        .and_then(|m| serde_json::to_vec(&m).ok())
+    else {
+        return refuse(id, err::ERR_INTERNAL);
+    };
+    let event = RegisteredEvent {
+        event_id: *audit_event.as_bytes(),
+        outbox_event_id: outbox_event,
+        commit,
+        policy_generation,
+        node: src.node,
+        boot_epoch: src.boot_epoch,
+        scope: input.scope,
+        actor: *input.caller.principal.as_bytes(),
+        security_domain: p.security_domain,
+        kms_audit_index: input.forward.kms_audit_index,
+        request_id: *id,
+        occurred_unix_ns: crate::exec::audit_s1::wall_ns(),
+        idempotency_digest: input.caller.actor_key_digest,
+    };
+    match record_registration(authority, md_scope, record, &idem, &answer, move || {
+        event.draft()
+    })
+    .await
+    {
+        Ok(RegistrationOutcome::Inserted(audit)) => {
+            tracing::info!("SCC security domain registration recorded");
+            replayed(&answer, audit)
+        }
+        Ok(RegistrationOutcome::Replayed { answer, audit }) => replayed(&answer, audit),
+        Ok(RegistrationOutcome::Identical { revision }) => {
+            tracing::info!(
+                revision,
+                "SCC security domain registration: already recorded (idempotent)"
+            );
+            unchanged(record)
+        }
+        Ok(RegistrationOutcome::Conflict { .. }) => refuse(id, kms::KMS_STATE_CONFLICT),
+        Err(e) => {
+            tracing::warn!(code = %e.code(), "SCC security domain registration refused by CP-019");
+            refuse(id, e.code())
+        }
+    }
+}
+
 impl ProductHandler {
-    /// One forwarded registration check or record (module docs).
-    #[allow(clippy::too_many_lines)]
+    /// One forwarded registration check or record (module docs): [`prepare`], the kernel's grant (step 5), [`store`].
     pub(super) fn security_domain(
         &self,
         id: &[u8; 16],
         request: &DispatchRequest,
         mode: Mode,
     ) -> DispatchResponse {
-        use nv_stx_cp_019_tikv_metadata::security_domain_registration::{
-            RegistrationCheck, RegistrationOutcome, check_registration, record_registration,
-        };
-        let refuse = |code: ErrorCode| {
-            dispatch::problem_response(code, id).unwrap_or_else(|| {
-                tracing::error!(code = %code, "SCC security domain registration: a refusal rendered no problem document");
-                DispatchResponse {
-                    status: 500,
-                    body: Vec::new(),
-                    etag_revision: None,
-                    audit_ref: Vec::new(),
-                }
-            })
-        };
-        let refused = |r: Refusal| {
-            tracing::warn!(code = %r.code, reason = r.reason, ?mode, "SCC security domain registration refused; nothing written");
-            refuse(r.code)
-        };
-        // step 1
-        let input = match registration_input(request) {
-            Ok(i) => i,
-            Err(code) => return refuse(code),
-        };
-        // step 2
-        let Some(source) = self.kms_minter.as_deref() else {
-            return refused(refusal(err::ERR_DEPENDENCY_UNAVAILABLE, "no_kms_client"));
-        };
-        let Some(boot_epoch) = boot_epoch_of(self.boot_epoch) else {
-            return refused(refusal(
+        let sources = || {
+            let source: &dyn RegistrationSource = self
+                .kms_minter
+                .as_deref()
+                .ok_or(refusal(err::ERR_DEPENDENCY_UNAVAILABLE, "no_kms_client"))?;
+            let boot_epoch = boot_epoch_of(self.boot_epoch).ok_or(refusal(
                 err::ERR_DEPENDENCY_UNAVAILABLE,
                 "no_audit_boot_epoch",
-            ));
-        };
-        let development =
-            crate::node_mode::at_start().mode == nv_stx_config::devmode::NodeMode::Development;
-        let reading = self
-            .time
-            .now()
-            .ok()
-            .and_then(|(q, quality)| crate::scc_session::served_time(&q, quality));
-        let Some(now) = usable_time(reading, development) else {
-            return refused(refusal(err::ERR_DEPENDENCY_UNAVAILABLE, "time_unqualified"));
-        };
-        // step 3 (both modes: the check discloses the record only to the holder of storage's own fresh assertion)
-        let source: &dyn RegistrationSource = source;
-        let evidence = match verify_forward(&input, source.own_leaf(), &now) {
-            Ok(ev) => ev,
-            Err(r) => return refused(r),
-        };
-        let security_domain = evidence.security_domain;
-        let suite = evidence.suite;
-        // step 4 (the record only: the check asks no KMS authority)
-        let record = match mode {
-            Mode::Check => None,
-            Mode::Record => match registration_of(
-                &evidence,
-                &input.scope,
-                input.caller.principal,
+            ))?;
+            let development =
+                crate::node_mode::at_start().mode == nv_stx_config::devmode::NodeMode::Development;
+            let reading = self
+                .time
+                .now()
+                .ok()
+                .and_then(|(q, quality)| crate::scc_session::served_time(&q, quality));
+            let now = usable_time(reading, development)
+                .ok_or(refusal(err::ERR_DEPENDENCY_UNAVAILABLE, "time_unqualified"))?;
+            Ok(Sources {
                 source,
-                &now,
-            ) {
-                Ok(r) => Some(r),
-                Err(r) => return refused(r),
-            },
+                boot_epoch,
+                now,
+                node: *self.local.issuer.node.as_bytes(),
+            })
+        };
+        let (p, src) = match prepare(id, request, mode, sources) {
+            Ok(x) => x,
+            Err(answer) => return answer,
         };
         // step 5
-        let Some((commit, audit_event, outbox_event)) = mint_ids() else {
+        let Some(ids) = mint_ids() else {
             tracing::error!(
                 "SCC security domain registration: no CommitId, AuditEventId or OutboxEventId drawn"
             );
-            return refuse(err::ERR_INTERNAL);
+            return refuse(id, err::ERR_INTERNAL);
         };
         let policy = std::cell::Cell::new(None);
         let grant = match grant_for_op(
             nv_stx_types::context::NamespaceAdminOp::SecurityDomainRegister,
-            input.scope,
+            p.scope(),
             request.deadline_unix_ms,
             nv_stx_kernel_clock::read(),
             |s| {
@@ -555,130 +740,42 @@ impl ProductHandler {
             &self.local,
         ) {
             Ok(g) => g,
-            Err(code) => return refuse(code),
+            Err(code) => return refuse(id, code),
         };
-        // SEAM-03 INV-MD-02: (nv-stx's condition 7) the grant carries SecurityDomainRegister, so only purpose 59 builds
-        let md_scope =
-            match nv_stx_metadata::authority::MetadataScope::for_security_domain_registration(
-                grant,
-                commit,
-                input.caller.principal,
-            ) {
-                Ok(s) => s,
-                Err(_) => return refuse(err::ERR_INTERNAL),
-            };
+        // SEAM-03 INV-MD-02: (nv-stx's condition 7) the grant carries SecurityDomainRegister, so only purpose 59 builds;
+        // (nv-stx's SEAM-03 ruling of 22 November 2026 (b)) the check's scope has no CommitId: the gate refuses any write
+        let built = match mode {
+            Mode::Check => {
+                nv_stx_metadata::authority::MetadataScope::for_security_domain_registration_check(
+                    grant,
+                    p.principal(),
+                )
+            }
+            Mode::Record => {
+                nv_stx_metadata::authority::MetadataScope::for_security_domain_registration(
+                    grant,
+                    ids.0,
+                    p.principal(),
+                )
+            }
+        };
+        let Ok(md_scope) = built else {
+            return refuse(id, err::ERR_INTERNAL);
+        };
         let Some(policy_generation) = policy.get() else {
-            return refuse(err::ERR_INTERNAL);
+            return refuse(id, err::ERR_INTERNAL);
         };
-        // SEAM-20 INV-ERR-24: (S4.10b2-1b) the route's key and binding, never the key itself
-        let idem = nv_stx_cp_019_tikv_metadata::namespace_profile::ProfileIdempotency {
-            actor: input.caller.principal,
-            key_fingerprint: input.caller.fingerprint,
-            binding_digest: input.caller.digest,
-            operation: ROUTE_OPERATION.into(),
-            committed_unix_ms: i64::try_from(crate::exec::audit_s1::wall_ns() / 1_000_000)
-                .unwrap_or(i64::MAX)
-                .max(1),
-            principal_state_generation: input.caller.principal_state_generation,
-        };
-        let authority = self.authority.authority();
-        let replayed = |answer: &[u8], audit| match with_audit_ref(answer, &audit) {
-            Some(body) => {
-                tracing::info!(?mode, "SCC security domain registration: the key's first answer replayed");
-                ok_answer(body, audit_ref(input.scope, &audit))
-            }
-            None => refuse(err::ERR_INTERNAL),
-        };
-        let unchanged = |r: &SecurityDomainRegistration| {
-            match answer_core(r, None).and_then(|m| serde_json::to_vec(&m).ok()) {
-                Some(body) => ok_answer(body, Vec::new()),
-                None => refuse(err::ERR_INTERNAL),
-            }
-        };
-        let Some(record) = record else {
-            // the check (S4.10b2-1b; nv-stx3's SEAM-17 ruling Q5 (b)): only an absent record goes on to the KMS
-            return match self.rt.block_on(check_registration(
-                authority,
-                &md_scope,
-                security_domain,
-                suite,
-                &idem,
-            )) {
-                Ok(RegistrationCheck::Absent) => DispatchResponse {
-                    status: 204,
-                    body: Vec::new(),
-                    etag_revision: None,
-                    audit_ref: Vec::new(),
-                },
-                Ok(RegistrationCheck::Replayed { answer, audit }) => replayed(&answer, audit),
-                Ok(RegistrationCheck::Identical(r)) => {
-                    tracing::info!(
-                        "SCC security domain registration check: already recorded (idempotent, no KMS call)"
-                    );
-                    unchanged(&r)
-                }
-                Ok(RegistrationCheck::Conflict { revision }) => {
-                    tracing::warn!(
-                        revision,
-                        "SCC security domain registration check: a different registration is recorded; refused before the KMS"
-                    );
-                    refuse(kms::KMS_STATE_CONFLICT)
-                }
-                Err(e) => {
-                    tracing::warn!(code = %e.code(), "SCC security domain registration check refused by CP-019");
-                    refuse(e.code())
-                }
-            };
-        };
-        // step 6
-        let Some(answer) = answer_core(&record, Some(input.forward.kms_audit_index))
-            .and_then(|m| serde_json::to_vec(&m).ok())
-        else {
-            return refuse(err::ERR_INTERNAL);
-        };
-        let event = RegisteredEvent {
-            event_id: *audit_event.as_bytes(),
-            outbox_event_id: outbox_event,
-            commit,
-            policy_generation,
-            node: *self.local.issuer.node.as_bytes(),
-            boot_epoch,
-            scope: input.scope,
-            actor: *input.caller.principal.as_bytes(),
-            security_domain,
-            kms_audit_index: input.forward.kms_audit_index,
-            request_id: *id,
-            occurred_unix_ns: crate::exec::audit_s1::wall_ns(),
-            idempotency_digest: input.caller.actor_key_digest,
-        };
-        match self.rt.block_on(record_registration(
-            authority,
+        self.rt.block_on(store(
+            self.authority.authority(),
+            id,
+            &p,
+            &src,
             &md_scope,
-            &record,
-            &idem,
-            &answer,
-            move || event.draft(),
-        )) {
-            Ok(RegistrationOutcome::Inserted(audit)) => {
-                tracing::info!("SCC security domain registration recorded");
-                replayed(&answer, audit)
-            }
-            Ok(RegistrationOutcome::Replayed { answer, audit }) => replayed(&answer, audit),
-            Ok(RegistrationOutcome::Identical { revision }) => {
-                tracing::info!(
-                    revision,
-                    "SCC security domain registration: already recorded (idempotent)"
-                );
-                unchanged(&record)
-            }
-            Ok(RegistrationOutcome::Conflict { .. }) => refuse(kms::KMS_STATE_CONFLICT),
-            Err(e) => {
-                tracing::warn!(code = %e.code(), "SCC security domain registration refused by CP-019");
-                refuse(e.code())
-            }
-        }
+            policy_generation,
+            ids,
+        ))
     }
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

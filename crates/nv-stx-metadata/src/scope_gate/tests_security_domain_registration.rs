@@ -224,6 +224,61 @@ fn s410b2_1b_the_idempotency_record_is_the_actors_own_and_beside_the_insert() {
     scope_violation(g.delete::<IdempotencyRecord>(&own), "a 0x0B delete");
 }
 
+/// (S4.10b2-1b; nv-stx's SEAM-03 ruling of 22 November 2026 (b)) DENY: under the route's pre-KMS check scope (purpose
+/// 59, no CommitId) every write is refused: the 0xC3 insert, the actor's own 0x0B insert, the outbox event and head,
+/// a delete and a marker. ALLOW: its point gets of the 0xC3 row and of the actor's own 0x0B row; and the record scope
+/// (self-marked) inserts the same rows.
+#[test]
+fn s410b2_1b_the_check_scope_reads_and_never_writes() {
+    use crate::authority::IdempotencyRecordKey;
+    use crate::records::idempotency::IdempotencyRecord;
+    let s = MetadataScope::for_test_security_domain_registration_check(
+        tenant(),
+        ns(2),
+        CommitId::from_bytes([0x77; 16]).unwrap(),
+        deadline(),
+        actor(),
+    );
+    assert_eq!(s.purpose(), ScopePurpose::SecurityDomainRegistrationAdmin);
+    assert!(s.self_marked_commit().is_none());
+    let idem = IdempotencyRecordKey {
+        actor_id: *actor().as_bytes(),
+        idem_key: "register-key-0001".into(),
+    }
+    .encode(&s)
+    .unwrap();
+    let own = sdr_key(&s, 0x0C);
+    let mut g = ScopeGate::new(&s).unwrap();
+    // ALLOW: the two point gets
+    g.get::<SecurityDomainRegistration>(&own).unwrap();
+    g.get::<IdempotencyRecord>(&idem).unwrap();
+    // DENY: every write, the 0xC3 insert first
+    scope_violation(g.put(&own, &row(), Some(None)), "a 0xC3 insert");
+    scope_violation(
+        g.put(&idem, &IdempotencyRecord::default(), Some(None)),
+        "a 0x0B insert",
+    );
+    scope_violation(
+        g.put(&event_key(&s, 0), &OutboxEvent::default(), Some(None)),
+        "an outbox event",
+    );
+    let head = OutboxPartitionHeadKey { partition: 0 }.encode(&s).unwrap();
+    scope_violation(
+        g.put(&head, &OutboxPartitionHead::default(), Some(Some(1))),
+        "an outbox head move",
+    );
+    scope_violation(
+        g.delete::<SecurityDomainRegistration>(&own),
+        "a 0xC3 delete",
+    );
+    // ALLOW: the record scope writes the same rows (insert, its 0x0B beside it)
+    let r = sdr_scope(2);
+    let mut w = ScopeGate::new(&r).unwrap();
+    w.put(&sdr_key(&r, 0x0C), &row(), Some(None)).unwrap();
+    w.put(&idem, &IdempotencyRecord::default(), Some(None))
+        .unwrap();
+}
+
 /// (nv-stx's condition 6) DENY: no other purpose writes, deletes or range-reads a 0xC3 row: the namespace profile and
 /// bucket integrity admins (restricted), and the unrestricted object-io and bucket-admin scopes. PRESERVE: an
 /// unrestricted purpose keeps its point get, and its own families stay open.
