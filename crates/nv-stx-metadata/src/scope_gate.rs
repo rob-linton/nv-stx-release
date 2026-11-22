@@ -370,6 +370,13 @@
 //! event its audit `emit` writes; its own fence's point get. No range read (so no `0x08` scan), no other principal's
 //! mirror or stripe, no mirror write, no delete, no other family, and no untyped operation. The administrative domain
 //! keeps the three arms above, unchanged; the user create's and the S3 CreatePrincipal's scopes are untouched.
+//! (S2.x-M2, XO order of 22 November 2026: the tenant root's mirror backfill for namespaces created before S2.x-M) Two
+//! exceptions under that scope only: a point get of its own tenant's TenantRecord `0x01` (exactly `01 20 01 ‖ tenant ‖
+//! 01`), and ONE insert-if-absent of its grant principal's mirror key, admitted only after this transaction read that
+//! mirror absent and read the TenantRecord naming the grant principal as the root of an Active tenant, its value
+//! exactly the row a namespace create writes (generation 1, `LocalUser`, home the scope's tenant, `Active`). Never an
+//! overwrite, a compare-and-set, a second insert, another principal's row or any other value; a gate without both
+//! reads admits no mirror write at all.
 //!
 //! (S3.6 slice 4; SEAM-03 owner nv-stx's rulings 14a Q1-Q3 of 20 November 2026) A sixth `PrincipalAdmin` arm, for the
 //! grant-built revoke-credential scope of `POST .../users/{user_id}/s3-credentials/{credential_id}/revoke` only
@@ -1443,13 +1450,33 @@ pub struct ScopeGate {
     rows_lost: Option<Box<RowsLostWrites>>,
     /// (S3.6 slice 3) A grant-built add-credential `PrincipalAdmin` scope
     /// ([`MetadataScope::tenant_user_credential_principal`]): the exact key of its one principal's mirror (PolicyStripe
-    /// `0x05`, `scope_kind` `0x03`, stripe 0) under its own namespace, the one PolicyStripe key it may point-get.
-    /// `Some` marks the gate as that scope's ([`ScopeGate::principal_admin_credential`]); `None` for every other.
-    credential_mirror: Option<Vec<u8>>,
+    /// `0x05`, `scope_kind` `0x03`, stripe 0) under its own namespace, the one PolicyStripe key it may point-get, and
+    /// (S2.x-M2) the root backfill's state ([`CredentialArm`]). `Some` marks the gate as that scope's
+    /// ([`ScopeGate::principal_admin_credential`]); `None` for every other (boxed, as `feed_audit`).
+    credential_mirror: Option<Box<CredentialArm>>,
     /// (S3.6 slice 4) A grant-built revoke-credential `PrincipalAdmin` scope
     /// ([`MetadataScope::tenant_user_credential_revoke`]): its three exact keys and its two writes. `Some` marks the gate
     /// as that scope's ([`ScopeGate::principal_admin_revoke`]); `None` for every other (boxed, as `feed_audit`).
     credential_revoke: Option<Box<RevokeArm>>,
+}
+
+/// (S3.6 slice 3; S2.x-M2) The add-credential arm's keys, each built by the codec under the verified scope from the
+/// grant alone, and what the transaction read toward the one root-mirror backfill ([`backfills_root_mirror`]).
+#[derive(Debug)]
+struct CredentialArm {
+    /// The grant principal's mirror key (stripe 0) under the scope's own namespace.
+    mirror: Vec<u8>,
+    /// The scope's own tenant's TenantRecord `0x01` key, `01 20 01 ‖ tenant ‖ 01`.
+    tenant_record: Vec<u8>,
+    /// The grant's principal and the scope's tenant: the only mirror value a backfill may insert names them.
+    principal: nv_stx_types::id::PrincipalId,
+    tenant: nv_stx_types::id::TenantId,
+    /// The last read of `tenant_record` answered an Active tenant whose `root_principal` is `principal`.
+    root_read: bool,
+    /// The last read of `mirror` answered absent.
+    mirror_absent: bool,
+    /// The one backfill insert is staged (at most once per transaction).
+    backfilled: bool,
 }
 
 /// (S3.6 slice 4; SEAM-03 owner nv-stx's ruling 14a Q2) The revoke-credential arm's keys, each built by the codec under
@@ -2207,9 +2234,21 @@ impl ScopeGate {
         };
         // SEAM-03 INV-MD-02: (S3.6 slice 3, nv-stx's Q2') an add-credential scope's one mirror key, built by the codec
         // under the verified scope from the grant's principal alone (stripe 0); every other scope gets none
+        // (S2.x-M2) and its own tenant's TenantRecord key, the one administrative row the root backfill reads
         let credential_mirror = match (scope.purpose(), scope.tenant_user_credential_principal()) {
             (ScopePurpose::PrincipalAdmin, Some(principal)) => {
-                Some(PrincipalMirrorKey { principal }.encode(scope)?)
+                let Some(tenant) = scope.tenant_id() else {
+                    return Err(violation());
+                };
+                Some(Box::new(CredentialArm {
+                    mirror: PrincipalMirrorKey { principal }.encode(scope)?,
+                    tenant_record: TenantRecordKey { tenant }.encode(scope)?,
+                    principal,
+                    tenant,
+                    root_read: false,
+                    mirror_absent: false,
+                    backfilled: false,
+                }))
             }
             _ => None,
         };
@@ -3047,7 +3086,8 @@ impl ScopeGate {
     /// point get (`op` = `Get`) or insert-if-absent put (`op` = `Put`, `insert`). A range read, an overwrite, a delete,
     /// another actor's or tenant's `0x0B`, the System header's, and any other administrative family (a TenantRecord
     /// `0x01`, a LimitsConfig `0x09`, ...) are refused, as is every `0x0B` key under the S3 CreatePrincipal scope (no
-    /// allow, no prefix). The namespace domain is unchanged.
+    /// allow, no prefix). (S2.x-M2) One exception: an add-credential scope also point-gets its own tenant's
+    /// TenantRecord `0x01` (exactly that key). The namespace domain is unchanged.
     // SEAM-03 INV-MD-02: (nv-stx's M1 ruling (iii)) the grant's own tenant's 0x0B of its own actor, Get and Put only
     fn principal_admin_idem(
         &self,
@@ -3075,7 +3115,20 @@ impl ScopeGate {
                     .as_ref()
                     .is_some_and(|p| k.len() > p.len() && k.starts_with(p.as_slice()))
             });
-        if own { Ok(()) } else { Err(violation()) }
+        // SEAM-03 INV-MD-02: (S2.x-M2) an add-credential scope's one more administrative read: its own tenant's
+        // TenantRecord 0x01, by exact point get (the root backfill's root check); never a range read, a write, a delete
+        // or another tenant's row, and no other scope of the purpose reaches it
+        let root_check = family == FAMILY_TENANT_RECORD
+            && op == FamilyOp::Get
+            && self
+                .credential_mirror
+                .as_deref()
+                .is_some_and(|arm| key == Some(arm.tenant_record.as_slice()));
+        if own || root_check {
+            Ok(())
+        } else {
+            Err(violation())
+        }
     }
 
     /// (S3.6 slice 3; SEAM-03 owner nv-stx's rulings Q2 and Q2' of 20 November 2026) The add-credential arm: under a
@@ -3083,7 +3136,10 @@ impl ScopeGate {
     /// create's and the S3 CreatePrincipal's included, is unchanged), the namespace domain is closed to all but the
     /// rows the add writes and reads:
     /// - PolicyStripe `0x05`: exactly one key, the grant principal's mirror at stripe 0, by point get (`op` = `Get`);
-    ///   another principal's mirror, another stripe, an NsPolicy stripe, a range read, a write or a delete is refused;
+    ///   another principal's mirror, another stripe, an NsPolicy stripe, a range read, a write or a delete is refused,
+    ///   but (S2.x-M2) the one root backfill: an insert-if-absent of that key after this transaction read it absent and
+    ///   read its tenant's record naming the grant principal as the Active tenant's root, its value exactly
+    ///   [`backfills_root_mirror`]'s, at most once;
     /// - S3Credential `0x08` and S3CredentialById `0x45`: point get and insert-if-absent put only (`insert`); a range
     ///   read (the `0x08` scan that would enumerate the namespace's keys), an overwrite and a delete are refused;
     /// - the outbox's partition head and event (the T1 audit row's `emit`): point get and put, no range read or delete;
@@ -3091,7 +3147,8 @@ impl ScopeGate {
     /// - NamespaceFence `0x0F`: point get only, its key left to [`ScopeGate::principal_admin_fence`];
     /// - every other namespace family: refused.
     ///
-    /// The administrative domain is the allow and idempotency arms', unchanged.
+    /// The administrative domain is the allow and idempotency arms', and (S2.x-M2) the idempotency arm's one exception:
+    /// the point get of the scope's own tenant's TenantRecord.
     // SEAM-03 INV-MD-02: (nv-stx's Q2') one locked mirror Get from the grant, inserts of the new 0x08 + 0x45, nothing else
     fn principal_admin_credential(
         &self,
@@ -3101,14 +3158,25 @@ impl ScopeGate {
         key: Option<&[u8]>,
         insert: bool,
     ) -> Result<(), MdError> {
-        let Some(mirror) = self.credential_mirror.as_ref() else {
+        let Some(arm) = self.credential_mirror.as_deref() else {
             return Ok(());
         };
         if self.purpose != ScopePurpose::PrincipalAdmin || domain != DomainClass::Namespace {
             return Ok(());
         }
+        let mirror = &arm.mirror;
         let ok = match (family, op) {
             (FAMILY_POLICY_STRIPE, FamilyOp::Get) => key.is_some_and(|k| k == mirror.as_slice()),
+            // SEAM-03 INV-MD-16: (S2.x-M2) the one root backfill: insert-if-absent of the grant's own mirror key, only
+            // after this transaction read it absent and read its tenant's record naming the grant principal as the
+            // Active tenant's root; its value is `backfills_root_mirror`'s, checked in `put`
+            (FAMILY_POLICY_STRIPE, FamilyOp::Put) => {
+                insert
+                    && key.is_some_and(|k| k == mirror.as_slice())
+                    && arm.root_read
+                    && arm.mirror_absent
+                    && !arm.backfilled
+            }
             (FAMILY_S3_CREDENTIAL | FAMILY_S3_CREDENTIAL_BY_ID, FamilyOp::Get) => key.is_some(),
             (FAMILY_S3_CREDENTIAL | FAMILY_S3_CREDENTIAL_BY_ID, FamilyOp::Put) => {
                 key.is_some() && insert
@@ -3467,6 +3535,30 @@ impl ScopeGate {
     /// After a point read of `R` at `key` answered `got`: a `FeedDelivery` gate remembers each own cursor row's value,
     /// the base its compare-and-set must move forward from.
     pub fn read<R: Record>(&mut self, key: &[u8], got: Option<&Versioned<R>>) {
+        // (S2.x-M2) an add-credential gate remembers whether its mirror read answered absent, and whether its tenant's
+        // record read named the grant principal as the Active tenant's root: the root backfill's two preconditions
+        if let Some(arm) = self.credential_mirror.as_deref_mut() {
+            if R::DOMAIN == DomainClass::Namespace
+                && R::FAMILY == FAMILY_POLICY_STRIPE
+                && key == arm.mirror.as_slice()
+            {
+                arm.mirror_absent = got.is_none();
+            } else if R::DOMAIN == DomainClass::Administrative
+                && R::FAMILY == FAMILY_TENANT_RECORD
+                && key == arm.tenant_record.as_slice()
+            {
+                // SEAM-14 INV-AUZ-15: the root comes from the scope's own tenant's record (Active, naming exactly this
+                // principal), never from the route or a field
+                arm.root_read = got
+                    .and_then(|v| tenant_record_of(&v.record))
+                    .is_some_and(|t| {
+                        t.state == crate::records::tenant_record::TENANT_ACTIVE
+                            && t.tenant_id.as_slice() == arm.tenant.as_bytes().as_slice()
+                            && t.root_principal.as_slice() == arm.principal.as_bytes().as_slice()
+                    });
+            }
+            return;
+        }
         // (S3.6 slice 4) a revoke gate learns its one 0x08 key from its grant credential's 0x45 read, and remembers that
         // 0x08 row as read: its compare-and-set's base
         if R::DOMAIN == DomainClass::Namespace
@@ -3946,6 +4038,17 @@ impl ScopeGate {
             Some(key),
             expected == Some(None),
         )?;
+        // SEAM-03 INV-MD-16: (S2.x-M2) an add-credential scope's one mirror write is the root backfill's exact row,
+        // once
+        if R::DOMAIN == DomainClass::Namespace
+            && R::FAMILY == FAMILY_POLICY_STRIPE
+            && let Some(arm) = self.credential_mirror.as_deref_mut()
+        {
+            if !backfills_root_mirror(arm, v) {
+                return Err(violation());
+            }
+            arm.backfilled = true;
+        }
         // SEAM-03 INV-MD-02: (S3.6 slice 4) a revoke scope's one 0x08 write is exactly its revoke of the row it read,
         // and (nv-stx's 14d A1) its one 0x45 write the R18 re-put of the row it read, unchanged
         let revoke = self.credential_revoke.is_some()
@@ -4913,6 +5016,41 @@ fn idempotency_of<R: Record>(v: &R) -> Option<IdempotencyRecord> {
 
 /// (S3.6 slice 4) The body of a namespace S3Credential `0x08` record, through its own codec (`None` for any other record
 /// or a body that fails it).
+/// (S2.x-M2) An administrative TenantRecord `0x01` record's body, through its own codec (`None` for any other record or
+/// a body that fails it).
+fn tenant_record_of<R: Record>(v: &R) -> Option<crate::records::tenant_record::TenantRecord> {
+    use crate::records::tenant_record::TenantRecord;
+    if R::DOMAIN != DomainClass::Administrative || R::FAMILY != FAMILY_TENANT_RECORD {
+        return None;
+    }
+    let mut body = Vec::new();
+    v.encode_body(&mut body).ok()?;
+    <TenantRecord as Record>::decode_body(&body, <TenantRecord as Record>::SCHEMA_VERSION).ok()
+}
+
+/// (S2.x-M2; XO order of 22 November 2026) Under an add-credential scope: whether `v` is exactly the tenant root's
+/// principal mirror the backfill writes, the row a namespace create writes since S2.x-M: the grant principal,
+/// generation 1, `LocalUser`, home `Tenant(scope tenant)`, membership `Active`, as a PrincipalMirror record (its
+/// schema, never an NsPolicy stripe's). Any other value (another principal, generation, kind, home or state) is
+/// refused.
+// SEAM-03 INV-MD-16: the one insert carries only this exact row, never another value
+fn backfills_root_mirror<R: Record>(arm: &CredentialArm, v: &R) -> bool {
+    use crate::records::principal_mirror::PrincipalMirror;
+    let want = PrincipalMirror::new(
+        &arm.principal,
+        1,
+        nv_stx_types::principal::PrincipalKind::LocalUser,
+        nv_stx_types::principal::PrincipalHome::Tenant(arm.tenant),
+        true,
+    );
+    let (mut got, mut exact) = (Vec::new(), Vec::new());
+    R::SCHEMA_ID == <PrincipalMirror as Record>::SCHEMA_ID
+        && R::SCHEMA_VERSION == <PrincipalMirror as Record>::SCHEMA_VERSION
+        && v.encode_body(&mut got).is_ok()
+        && want.encode_body(&mut exact).is_ok()
+        && got == exact
+}
+
 fn credential_of<R: Record>(v: &R) -> Option<S3CredentialBody> {
     if R::DOMAIN != DomainClass::Namespace || R::FAMILY != FAMILY_S3_CREDENTIAL {
         return None;

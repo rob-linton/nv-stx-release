@@ -5792,11 +5792,15 @@ impl RecordKey for TenantRecordKey {
         // (S3.6 slice 1b) or the NamespaceCreate scope's tenant's (read only: the tenant must exist and be Active)
         // (S4.19 T1 slice 5, purpose 44) or the system inventory read's, any tenant's 0x01 by its exact key (the read
         // reaches every tenant by design; its gate pins the key shape)
+        // (S2.x-M2) or an add-credential scope's own tenant's (read only: the root backfill's root check)
         if !profile_admin_of(scope, &self.tenant)
             && bootstrap_tenant(scope) != Some(&self.tenant)
             && crate::admin_audit::created_tenant(scope) != Some(self.tenant)
             && crate::admin_audit::created_namespace(scope).map(|s| s.tenant) != Some(self.tenant)
             && !system_inventory_of(scope)
+            && !(scope.purpose() == ScopePurpose::PrincipalAdmin
+                && scope.tenant_user_credential_principal().is_some()
+                && scope.tenant_id() == Some(self.tenant))
         {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
