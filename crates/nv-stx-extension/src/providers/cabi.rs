@@ -840,12 +840,16 @@ mod tests {
         extern "C" fn text(out: *mut c_void, size: u64) -> Status {
             let d = b"double; kernel=scalar";
             assert!(size as usize >= d.len());
-            // SAFETY: test double: `out` is the host's buffer of `size` >= d.len() bytes (asserted above).
+            // SAFETY: ownership: `out` is the host's buffer, lent for this call; `d` is a static. bounds: `size` >=
+            // d.len() bytes (asserted above). aliasing: a static and the host's local array never overlap. lifetime:
+            // both outlive the copy.
             unsafe { std::ptr::copy_nonoverlapping(d.as_ptr(), out.cast::<u8>(), d.len()) };
             NVSTX_OK
         }
         fn write(out: *mut c_void, d: &[u8]) -> Status {
-            // SAFETY: test double: every caller's `d` is shorter than MAX_DESCRIBE_BYTES, the host's buffer.
+            // SAFETY: ownership: `out` is the host's buffer, lent for this call; `d` is a static. bounds: every
+            // caller's `d` is shorter than MAX_DESCRIBE_BYTES, the host's buffer. aliasing: a static and the host's
+            // local array never overlap. lifetime: both outlive the copy.
             unsafe { std::ptr::copy_nonoverlapping(d.as_ptr(), out.cast::<u8>(), d.len()) };
             NVSTX_OK
         }
