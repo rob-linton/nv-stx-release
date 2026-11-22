@@ -1470,7 +1470,15 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 &m.to_digest,
             )?;
             ensure(matches!(m.state, 7 | 12 | 13), "details.state")?;
-            ensure(m.loaded_digest.len() == 32, "details.loaded_digest")
+            // 32 bytes; empty only for reverted_uncommitted (12) from the all-zero bootstrap from_digest, settled by
+            // its 0x0044 from fingerprint with no loaded digest (SEAM-19, XO ruling on #3905's MAJOR)
+            ensure(
+                m.loaded_digest.len() == 32
+                    || (m.loaded_digest.is_empty()
+                        && m.state == 12
+                        && m.from_digest.iter().all(|b| *b == 0)),
+                "details.loaded_digest",
+            )
         }
         // S2.12, per SEAM-17 §3.18.7: the session, the action, the command and the body's digest, never the body
         Details::DevOsActionReconciled(m) => {

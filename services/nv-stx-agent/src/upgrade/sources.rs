@@ -300,6 +300,10 @@ impl PlanSources for CardSources {
 }
 
 impl UpgradeSources for CardSources {
+    fn exe_sha256(&self) -> Option<[u8; 32]> {
+        self.exe_sha256
+    }
+
     fn loaded(&self) -> Loaded {
         let Some(exe) = self.exe_sha256 else {
             return Loaded::Unknown;
