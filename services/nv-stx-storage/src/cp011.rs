@@ -22,10 +22,12 @@
 //!
 //! Not claimed here: SEAM-15 OD-KEY-23 (the AES key schedule aws-lc-rs builds lives in its own heap, outside the locked
 //! arena); the KMS calls block the PUT's ingest thread and the GET's verify worker (one `IssueDekBatch` per up to 256
-//! records, one `UnwrapDeks` per record). Multipart and COPY of an encrypted bucket never reach this module: the lb
-//! refuses CreateMultipartUpload on an encrypted bucket (`nv-stx-lb` `pipeline/mod.rs`) and every CopyObject and
-//! UploadPartCopy with an encrypted source or destination (`pipeline/copy.rs` `refuse_encrypted`, interim until a
-//! re-seal copy exists), each `ERR_UNSUPPORTED`; storage refuses an UploadPart into one ([`sealer_for`]).
+//! records, one `UnwrapDeks` per record). Multipart of an encrypted bucket never reaches this module: the lb refuses
+//! CreateMultipartUpload on an encrypted bucket (`nv-stx-lb` `pipeline/mod.rs`) and every UploadPartCopy with an
+//! encrypted source or destination (`pipeline/copy.rs` `refuse_encrypted`), each `ERR_UNSUPPORTED`; storage refuses an
+//! UploadPart into one ([`sealer_for`]). (S4.10d) A CopyObject into an encrypted bucket is a plain PUT here: its write
+//! arrives as any PutObject's and is sealed by [`sealer_for`] under the destination bucket's BEP; the lb still refuses
+//! an encrypted source into an unencrypted destination.
 
 use aws_lc_rs::aead::{AES_256_GCM, LessSafeKey, UnboundKey};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};

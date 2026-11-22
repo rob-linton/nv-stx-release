@@ -207,7 +207,10 @@ fn id16(v: &[u8]) -> [u8; 16] {
 pub(in crate::exec) struct Fixture {
     scope: NamespaceScope,
     pub(in crate::exec) bep: BucketEncryptionProfileId,
-    other_bep: BucketEncryptionProfileId,
+    /// Namespace B's BEP: a BEP the bed's namespace does not hold, so the KMS refuses `IssueDekBatch` for it.
+    pub(in crate::exec) other_bep: BucketEncryptionProfileId,
+    /// (S4.10d) The namespace's second BEP (a `second-bep` bed only).
+    pub(in crate::exec) second_bep: Option<BucketEncryptionProfileId>,
     pub(in crate::exec) security_domain: SecurityDomainId,
     pub(in crate::exec) keys: KeyProviderHandle,
     /// S4.12b C2b-2: the manifest-auth working key's lineage (a `manifest-auth` bed only).
@@ -216,7 +219,7 @@ pub(in crate::exec) struct Fixture {
 
 /// Starts the bed under a scratch directory named by `tag` (one per test, as tests of one binary share its pid).
 fn start_bed(tag: &str) -> (Bed, Fixture) {
-    start_bed_tagged(tag, None, None)
+    start_bed_tagged(tag, &[], None)
 }
 
 /// [`start_bed`] with the bed's genesis option (S4.12b C2b-2: `manifest-auth`, `manifest-auth-revoked`) and, with
@@ -225,19 +228,25 @@ pub(in crate::exec) fn start_bed_with(
     option: Option<&str>,
     pin: Option<NamespaceScope>,
 ) -> (Bed, Fixture) {
-    start_bed_tagged("", option, pin)
+    start_bed_tagged("", option.as_slice(), pin)
 }
 
-fn start_bed_tagged(
+/// The bed under a scratch directory named by `tag` with the genesis `options` (each at most once: `manifest-auth`
+/// or `manifest-auth-revoked`, and (S4.10d) `second-bep`) and, with `pin`, the domain's namespace pinned to it.
+pub(in crate::exec) fn start_bed_tagged(
     tag: &str,
-    option: Option<&str>,
+    options: &[&str],
     pin: Option<NamespaceScope>,
 ) -> (Bed, Fixture) {
     let (serve, example) = build_kms();
+    let named = if options.is_empty() {
+        "pool".to_owned()
+    } else {
+        options.join("-")
+    };
     let out = std::env::temp_dir().join(format!(
-        "nvstx-cp011-bed-{tag}-{}-{}{}",
+        "nvstx-cp011-bed-{tag}-{}-{named}{}",
         std::process::id(),
-        option.unwrap_or("pool"),
         if pin.is_some() { "-scoped" } else { "" }
     ));
     let _ = std::fs::remove_dir_all(&out);
@@ -254,7 +263,7 @@ fn start_bed_tagged(
     let mut child = Command::new(&example)
         .arg(&serve)
         .arg(&out)
-        .args(option)
+        .args(options)
         .args(scope_arg)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -299,6 +308,11 @@ fn start_bed_tagged(
         scope,
         bep: BucketEncryptionProfileId::from_bytes(id16(&get("bep"))).unwrap(),
         other_bep: BucketEncryptionProfileId::from_bytes(id16(&get("other_bep"))).unwrap(),
+        second_bep: text
+            .lines()
+            .find_map(|l| l.strip_prefix("second_bep="))
+            .filter(|h| !h.is_empty())
+            .map(|h| BucketEncryptionProfileId::from_bytes(id16(&unhex(h))).unwrap()),
         security_domain: SecurityDomainId::from_bytes(id16(&get("security_domain"))).unwrap(),
         keys,
         working_id: text
@@ -1192,6 +1206,205 @@ async fn cp011_e2e_rewrap_then_retire_keeps_the_object_readable_and_the_segment_
         matches!(read, GetError::Integrity(Integrity::Sealed)),
         "the rewrap's read of a mismatched row: {read:?}"
     );
+    drop(bed);
+}
+
+/// The BEP each of `receipts`' records names in its KEY_CONTEXT, read back from the store (after asserting the record
+/// is sealed with this build's suite).
+async fn record_beps(
+    set: &Arc<DriveSet<XfsStore>>,
+    rscope: &nv_stx_encoded_store::store::StoreScope,
+    receipts: &[nv_stx_encoded_store::receipt::DurabilityReceipt],
+) -> Vec<BucketEncryptionProfileId> {
+    let mut beps = Vec::new();
+    for rc in receipts {
+        assert_eq!(rc.representation.encryption, crate::cp011::SUITE);
+        let mut raw = vec![0u8; rc.stored_length as usize];
+        let rec = set
+            .read_record(
+                rscope,
+                ReadRequest {
+                    record_id: rc.record_id,
+                    security_domain: rc.security_domain,
+                    locator: rc.locator,
+                    range: None,
+                },
+                &mut raw,
+            )
+            .await
+            .unwrap();
+        let kc = rec
+            .header
+            .tlvs
+            .iter()
+            .find(|t| t.typ == TLV_KEY_CONTEXT)
+            .expect("a sealed record carries KEY_CONTEXT");
+        beps.push(
+            nv_stx_kms_proto::envelope::KeyContext::from_bytes(&kc.value)
+                .unwrap()
+                .bep,
+        );
+    }
+    beps
+}
+
+/// S4.10d (SEAM-05 INV-IO-09, INV-IO-13, INV-IO-15; SEAM-15 INV-KEY-03; nv-stx5's SEAM-05 ruling of 22 November 2026),
+/// the storage half of a CopyObject between two encrypted buckets of one namespace under different BEPs, against the
+/// real KMS (a `second-bep` bed) over a real CP-014 pool. The copy is a GET of the source and a plain PUT of the
+/// destination (the lb's `copy_write`): here the source's GET through the engine with storage's opener under the
+/// source bucket's context, then a PUT of exactly the bytes it returned under the destination bucket's context, sealed
+/// by `cp011::sealer_for` (the branch `route_put` takes). The two bucket contexts differ in their BEP, the only bucket
+/// input the sealer reads besides the namespace and security domain (`cp011::bucket_keys`).
+/// ALLOW: the destination's GET returns the source's bytes; every destination record is sealed with the suite and its
+/// KEY_CONTEXT names the destination BEP, never the source's, while every source record still names the source BEP (no
+/// record shared or rewrapped); no 64-byte window of the plaintext is in any pool file.
+/// DENY: a destination whose KMS refuses `IssueDekBatch` (a bucket naming namespace B's BEP, which this namespace does
+/// not hold) fails its first record with the explicit `ERR_DEPENDENCY_UNAVAILABLE`, and not one byte under the pool root
+/// changes (no sealed record, no raw one).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cp011_e2e_s410d_a_copy_reseals_under_its_bep_and_a_refused_batch_writes_nothing() {
+    const RECORD: u64 = 64 << 10;
+    let (bed, f) = start_bed_tagged("s410d", &["second-bep"], None);
+    let second = f
+        .second_bep
+        .expect("harness: a second-bep bed names its second BEP");
+    assert_ne!(second, f.bep, "harness: two BEPs");
+    let src_ctx = encrypted_ctx(&f, f.bep);
+    let dst_ctx = encrypted_ctx(&f, second);
+    let ids = Arc::new(SegIds(AtomicU64::new(0)));
+    let (pool_id, alloc) = ([0x96; 16], [0xA6; 16]);
+    let (root, store, allocation) = sealed_pool(&f.scope, pool_id, alloc, &ids, "s410d");
+    let set = Arc::new(DriveSet::new(vec![store], DriveConfig::GENERIC).unwrap());
+    let pools = vec![PoolData {
+        id: pool_id,
+        allocations: vec![allocation],
+        placement: None,
+    }];
+    set.bind_allocation(alloc, pool_id).unwrap();
+    let home = write_scopes(&pools, &dst_ctx, CAP).unwrap()[0].1.clone();
+    let limits = EngineLimits {
+        record_size: RECORD,
+        ..EngineLimits::DEFAULT
+    };
+    let len = (2 * RECORD + 777) as usize;
+    let body: Vec<u8> = (0..len)
+        .map(|i| (i % 239) as u8 ^ (i >> 10) as u8)
+        .collect();
+    // the branch `route_put` takes for an encrypted bucket's PUT
+    let sealer = |ctx: &Arc<RequestContext>| -> Box<dyn RecordSealer> {
+        Box::new(
+            crate::cp011::sealer_for(&f.keys, ctx, false, len as u64, RECORD)
+                .unwrap()
+                .expect("an encrypted bucket's PUT gets a sealer"),
+        )
+    };
+    let get_key = |key: &[u8]| GetRequest {
+        bucket: super::bucket(),
+        key: nv_stx_types::name::ObjectKey::from_wire_bytes(key).unwrap(),
+        version: VersionSelector::Current,
+        range: None.into(),
+    };
+    let md = Mem::default();
+    let src = put_publish(
+        &set,
+        home.clone(),
+        &src_ctx,
+        &md,
+        b"src",
+        &body,
+        &limits,
+        sealer(&src_ctx),
+        0,
+    )
+    .await;
+    assert_eq!(src.len(), 3);
+    // the copy's read: the source's GET under the source bucket's context
+    let (copied, e) = drain(
+        &opening_engine(&md, &set, &f.keys),
+        &src_ctx,
+        &get_key(b"src"),
+        read_scopes(&pools, &src_ctx, CAP).unwrap(),
+    )
+    .await;
+    assert!(e.is_none(), "{e:?}");
+    assert!(
+        copied == body,
+        "{} bytes read from the source",
+        copied.len()
+    );
+    // the copy's write: a PUT of exactly those bytes into the destination bucket
+    let dst = put_publish(
+        &set,
+        home.clone(),
+        &dst_ctx,
+        &md,
+        b"dst",
+        &copied,
+        &limits,
+        sealer(&dst_ctx),
+        1,
+    )
+    .await;
+    assert_eq!(dst.len(), 3);
+    // ALLOW: the destination reads back the bytes under its own bucket context
+    let (got, e) = drain(
+        &opening_engine(&md, &set, &f.keys),
+        &dst_ctx,
+        &get_key(b"dst"),
+        read_scopes(&pools, &dst_ctx, CAP).unwrap(),
+    )
+    .await;
+    assert!(e.is_none(), "{e:?}");
+    assert!(got == body, "{} bytes read from the destination", got.len());
+    // ALLOW: sealed under the destination BEP, never the source's; the source's records keep the source BEP
+    let rscope = super::store_scope_only(&pools[0], &dst_ctx);
+    assert_eq!(record_beps(&set, &rscope, &dst).await, vec![second; 3]);
+    assert_eq!(record_beps(&set, &rscope, &src).await, vec![f.bep; 3]);
+    let src_ids: Vec<_> = src.iter().map(|r| r.record_id).collect();
+    assert!(
+        dst.iter().all(|r| !src_ids.contains(&r.record_id)),
+        "no record shared"
+    );
+    // ALLOW: no plaintext on the pool
+    let disk = all_bytes(&root.0);
+    for at in [0, 4096, RECORD as usize + 17, 2 * RECORD as usize + 700] {
+        assert!(
+            !contains(&disk, &body[at..at + 64]),
+            "plaintext at {at} is on disk"
+        );
+    }
+    // DENY: the destination KMS refuses IssueDekBatch; explicit, and nothing reaches the pool
+    let refused_ctx = encrypted_ctx(&f, f.other_bep);
+    let before = pool_sha256(&root.0);
+    let mut req = put_req(len as u64, b"refused");
+    req.generation = nv_stx_types::id::InternalGenerationId::from_bytes([0x1F; 16]).unwrap();
+    let mut s = PutSession::begin_sealed(
+        &refused_ctx,
+        &*set,
+        home.clone(),
+        &req,
+        &limits,
+        StagingLeaseId::from_bytes([0x4F; 16]).unwrap(),
+        sealer(&refused_ctx),
+    )
+    .unwrap();
+    let mut rids = Ids(0xE1, 0);
+    let mut failed = None;
+    for w in copied.chunks(100_000) {
+        if let Err(e) = s.write(w, &mut rids).await {
+            failed = Some(e);
+            break;
+        }
+    }
+    let e = match failed {
+        Some(e) => e,
+        None => s
+            .finish()
+            .map(|_| ())
+            .expect_err("a refused batch never finishes the PUT"),
+    };
+    assert_eq!(e.code(), err::ERR_DEPENDENCY_UNAVAILABLE, "{e:?}");
+    assert_eq!(pool_sha256(&root.0), before, "a byte reached the pool");
     drop(bed);
 }
 
