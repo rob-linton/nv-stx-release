@@ -629,7 +629,11 @@ def validate_member(name, m):
         need(len(m.get("from_digest", b"")) == 32, "details.from_digest")
         need(len(m.get("to_digest", b"")) == 32, "details.to_digest")
         need(m.get("state", 0) in (7, 12, 13), "details.state")
-        need(len(m.get("loaded_digest", b"")) == 32, "details.loaded_digest")
+        # 32 bytes; absent only for reverted_uncommitted (12) from the all-zero bootstrap from_digest, settled by its
+        # 0x0044 from fingerprint with no loaded digest (XO ruling on #3905's MAJOR)
+        loaded = m.get("loaded_digest", b"")
+        need(len(loaded) == 32 or (len(loaded) == 0 and m.get("state") == 12
+                                   and m.get("from_digest", b"") == bytes(32)), "details.loaded_digest")
     elif name == "dev_os_action_reconciled":
         # S2.12 (SEAM-17 §3.18.7): the session, the action, the command, its exit and the 0x0043 body's digest and length
         common_ok(m.get("common"))
@@ -3089,6 +3093,14 @@ def goldens():
     ev["details"]["dep_upgrade_settled"].update(from_digest=bytes(32), state=13,
                                                 loaded_digest=bytes(range(0x80, 0xa0)))
     g["dep-upgrade-settled-superseded"] = ev
+    # XO ruling on #3905's MAJOR: a first upgrade from a dpkg-installed core (from all zero) failed after the boundary
+    # and the old core runs again; its 0x0044 from fingerprint matches, so it settles reverted_uncommitted (12) with no
+    # loaded digest (key 11 absent; an executable hash is never an artifact digest)
+    ev = _copy(g["kind-dep-upgrade-settled"])
+    ev.update(event_id=eid(54), occurred_unix_ns=T0 + 54)
+    ev["details"]["dep_upgrade_settled"].update(from_digest=bytes(32), state=12)
+    ev["details"]["dep_upgrade_settled"].pop("loaded_digest")
+    g["dep-upgrade-settled-reverted-bootstrap"] = ev
     # WP-D1-01 C3 (R-C3-8): the card applied a console's con.delegation.update (the system agent, action 10, the binding
     # as the target); the approval {observe, dev} meets a ceiling without dev, so the effective set is {observe}
     ev = base(46, K_CON_DELEGATION_UPDATED)
@@ -3808,6 +3820,16 @@ def refusals(g):
            lambda e: e["details"][sm].pop("loaded_digest"))
     mutate("refuse-upgrade-settled-loaded-31", settled, "Invalid(details.loaded_digest)",
            lambda e: e["details"][sm].update(loaded_digest=TO_CORE[:31]))
+    # the absent loaded digest is reverted_uncommitted from the all-zero from_digest only: a real from, or state 13
+    def settled_without_loaded(state, from_digest):
+        def m(e):
+            e["details"][sm].update(state=state, from_digest=from_digest)
+            e["details"][sm].pop("loaded_digest")
+        return m
+    mutate("refuse-upgrade-settled-reverted-loaded-missing-real-from", settled, "Invalid(details.loaded_digest)",
+           settled_without_loaded(12, ARTIFACT))
+    mutate("refuse-upgrade-settled-superseded-loaded-missing-zero-from", settled, "Invalid(details.loaded_digest)",
+           settled_without_loaded(13, bytes(32)))
     # the revoke writer: ExtInstallationRevoked's installation, digest, prior state (active only) and floor (>= 1)
     irv, irw = "kind-ext-installation-revoked", "ext_installation_revoked"
     mutate("refuse-installation-revoked-id-zero", irv, "Invalid(details.installation_id)",

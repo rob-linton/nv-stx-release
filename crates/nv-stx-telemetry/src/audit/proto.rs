@@ -1008,7 +1008,8 @@ pub struct DepUpgradeSettled {
     /// The `0x8041` state code it settled into: 7 completed, 12 reverted_uncommitted, 13 superseded_by_loaded.
     #[prost(uint32, tag = "5")]
     pub state: u32,
-    /// 32 bytes: the loaded core's `ArtifactDigest` (`0x8041` key 11).
+    /// 32 bytes: the loaded core's `ArtifactDigest` (`0x8041` key 11). Empty only in state 12 with an all-zero
+    /// `from_digest`: settled by the `0x0044` from fingerprint, key 11 absent.
     #[prost(bytes = "vec", tag = "6")]
     pub loaded_digest: Vec<u8>,
 }
