@@ -225,10 +225,11 @@ fn s419_t3_budget_grant_admin_issue_allow_and_deny() {
     // no other family or domain at all
     for (domain, family) in [
         (DomainClass::Infrastructure, 0x0B),
-        (DomainClass::Infrastructure, 0x14),
         (DomainClass::Namespace, 0x61),
         (DomainClass::Namespace, 0x62),
         (DomainClass::Administrative, 0x0A),
+        (DomainClass::Administrative, 0x14),
+        (DomainClass::Namespace, 0x14),
     ] {
         for op in OPS {
             assert!(
@@ -236,6 +237,20 @@ fn s419_t3_budget_grant_admin_issue_allow_and_deny() {
                 "{domain:?} {family:#04x} {op:?}"
             );
         }
+    }
+    // (OD-TEL-24 follow-up, nv-stx5's condition 3) infrastructure AuditBatch 0x14: the one range read (its range pinned
+    // by `scan_range`, od_tel_24_budget_grant_admin_reads_partition_0_batches_only) and no other operation
+    for op in OPS {
+        assert_eq!(
+            family_admitted(
+                ScopePurpose::BudgetGrantAdmin,
+                DomainClass::Infrastructure,
+                0x14,
+                op
+            ),
+            op == Scan,
+            "Infrastructure 0x14 {op:?}"
+        );
     }
     assert!(!family_admitted(
         ScopePurpose::BudgetGrantAdmin,
@@ -323,6 +338,123 @@ fn s419_t3_budget_grant_admin_scan_is_the_tenant_prefix_within_the_cap() {
     let io = ScopeGate::new(&scope(ScopePurpose::ObjectIo, 2)).unwrap();
     io.scan_bounded::<BudgetGrant>(&wide, crate::authority::MAX_SCAN_READ)
         .unwrap();
+}
+
+/// (OD-TEL-24 follow-up, nv-stx5's condition 3) ALLOW: the append's newest-batch read, exactly partition 0's AuditBatch
+/// `0x14` range (written out from its layout). DENY: partition 1's range, a range widened to the whole family (either
+/// bound), a narrowed or shifted range, an empty range, a `0x14` point get, put or delete, the range built under another
+/// purpose's scope, and another restricted purpose's `0x14` range read.
+#[test]
+fn od_tel_24_budget_grant_admin_reads_partition_0_batches_only() {
+    use crate::authority::{InfraAuditBatchKey, InfraAuditBatchRow, infra_audit_batch_scope_range};
+    use crate::records::admin_audit::AdminAuditBatch;
+    use crate::records::audit_batch::AuditBatchBody;
+    use crate::records::infra_audit::{
+        INFRA_AUDIT_PARTITION, infra_audit_batch_key, infra_audit_batch_range,
+    };
+    let s = budget();
+    let mut g = ScopeGate::new(&s).unwrap();
+    // `01 10 14 ‖ u16(0)` and its strinc, from the layout
+    let mut p = KeyBuf::infrastructure(0x14);
+    p.u16(0);
+    let part0 = KeyRange {
+        start: p.as_bytes().to_vec(),
+        end: crate::key::strinc(p.as_bytes()).unwrap(),
+    };
+    // ALLOW
+    let own = infra_audit_batch_scope_range(&s, INFRA_AUDIT_PARTITION).unwrap();
+    assert_eq!(own, part0);
+    g.scan_range::<InfraAuditBatchRow>(&own).unwrap();
+    // DENY: ranges
+    scope_violation(
+        g.scan_range::<InfraAuditBatchRow>(&infra_audit_batch_range(1).unwrap()),
+        "partition 1",
+    );
+    scope_violation(
+        g.scan_range::<InfraAuditBatchRow>(&infra_audit_scope_range_or_panic(&s, 1)),
+        "partition 1 built under the scope",
+    );
+    let family = KeyBuf::infrastructure(0x14).as_bytes().to_vec();
+    let family_end = crate::key::strinc(&family).unwrap();
+    scope_violation(
+        g.scan_range::<InfraAuditBatchRow>(&KeyRange {
+            start: family.clone(),
+            end: family_end.clone(),
+        }),
+        "the whole family",
+    );
+    scope_violation(
+        g.scan_range::<InfraAuditBatchRow>(&KeyRange {
+            start: own.start.clone(),
+            end: family_end,
+        }),
+        "a widened end",
+    );
+    scope_violation(
+        g.scan_range::<InfraAuditBatchRow>(&KeyRange {
+            start: family,
+            end: own.end.clone(),
+        }),
+        "a widened start",
+    );
+    scope_violation(
+        g.scan_range::<InfraAuditBatchRow>(&KeyRange {
+            start: infra_audit_batch_key(0, 5).unwrap(),
+            end: own.end.clone(),
+        }),
+        "a narrowed start",
+    );
+    scope_violation(
+        g.scan_range::<InfraAuditBatchRow>(&KeyRange {
+            start: own.start.clone(),
+            end: own.start.clone(),
+        }),
+        "an empty range",
+    );
+    // DENY: point access
+    let k = InfraAuditBatchKey {
+        partition: INFRA_AUDIT_PARTITION,
+        batch_seq: 1,
+    }
+    .encode(&s)
+    .unwrap();
+    assert_eq!(k, infra_audit_batch_key(0, 1).unwrap());
+    scope_violation(g.get::<InfraAuditBatchRow>(&k), "a 0x14 point get");
+    let row = InfraAuditBatchRow(AdminAuditBatch(AuditBatchBody::new(vec![1; 8]).unwrap()));
+    scope_violation(g.put(&k, &row, Some(None)), "a 0x14 insert");
+    scope_violation(g.put(&k, &row, None), "a 0x14 put");
+    scope_violation(g.delete::<InfraAuditBatchRow>(&k), "a 0x14 delete");
+    // DENY: another purpose's scope builds no 0x14 key or range; a restricted one's gate refuses the range read
+    let io = scope(ScopePurpose::ObjectIo, 2);
+    scope_violation(
+        infra_audit_batch_scope_range(&io, INFRA_AUDIT_PARTITION).map(|_| ()),
+        "the range under ObjectIo",
+    );
+    scope_violation(
+        InfraAuditBatchKey {
+            partition: 0,
+            batch_seq: 1,
+        }
+        .encode(&io)
+        .map(|_| ()),
+        "a key under ObjectIo",
+    );
+    let limits = MetadataScope::for_test_limits_admin(
+        tenant(),
+        Some(ns(2)),
+        commit(),
+        deadline(),
+        Some(actor()),
+    );
+    let lg = ScopeGate::new(&limits).unwrap();
+    scope_violation(
+        lg.scan_range::<InfraAuditBatchRow>(&own),
+        "a LimitsAdmin 0x14 range read",
+    );
+}
+
+fn infra_audit_scope_range_or_panic(s: &MetadataScope, partition: u16) -> KeyRange {
+    crate::authority::infra_audit_batch_scope_range(s, partition).unwrap()
 }
 
 /// ALLOW the install under a namespace target's LimitsAdmin: GrantInstance 0x62 get and insert-if-absent and its OWN

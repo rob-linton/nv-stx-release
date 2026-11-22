@@ -88,6 +88,9 @@ pub(crate) struct Mem {
     read_log: Mutex<Vec<(Vec<u8>, bool)>>,
     /// (S6.29-P4b) For each fresh NodeWindow scan, how many point reads `read_log` held when it ran.
     scan_at: Mutex<Vec<usize>>,
+    /// (OD-TEL-24 follow-up) For each newest infrastructure AuditBatch read, how many point reads `read_log` held when
+    /// it ran.
+    infra_batch_at: Mutex<Vec<usize>>,
     /// (KMS 2e (ii-a2)) Guards a transaction asked to bind (every one is refused here).
     guards: AtomicUsize,
     /// (S4.7 slice 5) When set, what an unlocked read (`get`, `scan`) sees: a start-timestamp snapshot taken before
@@ -196,6 +199,10 @@ impl Mem {
     /// Every point read so far: its key and whether it was locking.
     pub(crate) fn read_log(&self) -> Vec<(Vec<u8>, bool)> {
         self.read_log.lock().unwrap().clone()
+    }
+    /// (OD-TEL-24 follow-up) Each newest infrastructure AuditBatch read so far: how many point reads preceded it.
+    pub(crate) fn infra_batch_reads(&self) -> Vec<usize> {
+        self.infra_batch_at.lock().unwrap().clone()
     }
     /// How many guards transactions asked to bind.
     pub(crate) fn guards(&self) -> usize {
@@ -510,6 +517,26 @@ impl GuardedTxn for MemTxn<'_> {
         >(k, v)?
         .record;
         Ok(Some((key, body)))
+    }
+    // (OD-TEL-24 follow-up) `TikvTxn`'s newest infrastructure AuditBatch read: the same shared range-and-gate helper, then
+    // the newest stored 0x14 row of that range as an unlocked (start-timestamp) read sees it, answered raw for the one
+    // `sealed_through` parser
+    async fn last_infra_audit_batch(
+        &mut self,
+        partition: u16,
+    ) -> Result<nv_stx_metadata::authority::InfraBatchRaw, MdError> {
+        let Some(g) = self.gate.as_ref() else {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        };
+        let r = crate::authority::infra_seal::gated_batch_range(&self.scope, g, partition)?;
+        let at = self.mem.read_log.lock().unwrap().len();
+        self.mem.infra_batch_at.lock().unwrap().push(at);
+        Ok(self
+            .mem
+            .visible()
+            .range(r.start..r.end)
+            .next_back()
+            .map(|(k, v)| (k.clone(), v.clone())))
     }
     fn put<R: Record>(&mut self, k: &R::Key, v: &R) -> Result<(), MdError> {
         self.queue(k, Some(v), Expect::Any)

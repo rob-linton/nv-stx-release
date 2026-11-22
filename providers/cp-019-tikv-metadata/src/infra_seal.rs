@@ -18,8 +18,11 @@
 //!   The head is never locked: appenders never serialise with the sealer.
 
 use nv_stx_errors::{NvStxError, err};
-use nv_stx_metadata::authority::MdError;
+use nv_stx_metadata::authority::{
+    InfraAuditBatchRow, MdError, MetadataScope, infra_audit_batch_scope_range,
+};
 use nv_stx_metadata::error::MdCodecError;
+use nv_stx_metadata::key::KeyRange;
 use nv_stx_metadata::records::admin_audit::AdminAuditBatch;
 use nv_stx_metadata::records::audit_batch::{AuditBatchBody, MAX_AUDIT_BATCH_BODY};
 use nv_stx_metadata::records::infra_audit::{
@@ -27,6 +30,7 @@ use nv_stx_metadata::records::infra_audit::{
     decode_infra_audit_event_key, encode_infra_audit_batch, infra_audit_batch_key,
     infra_audit_batch_range, infra_audit_event_range,
 };
+use nv_stx_metadata::scope_gate::ScopeGate;
 use nv_stx_telemetry::audit::batch::{
     AuditBatch, HeadRange, MAX_BATCH_EVENTS, ROLE_STORAGE, SealHeader, SealedBy, SourceRange,
     decode_batch, encode_batch, seal, source_range,
@@ -162,6 +166,25 @@ async fn newest_row(
         let (k, v): (tikv_client::Key, tikv_client::Value) = p.into();
         (Vec::<u8>::from(k), v)
     }))
+}
+
+/// (OD-TEL-24 follow-up) The range of a typed transaction's newest-batch read (`GuardedTxn::last_infra_audit_batch`):
+/// `partition`'s AuditBatch `0x14` range, built only under a `BudgetGrantAdmin` `scope` and passed through the
+/// transaction's own `gate` before the store is asked. `TikvTxn` and the in-memory doubles share it, so the read they
+/// answer is the one the parser ([`sealed_through`]) then holds to its partition.
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION` under another scope or for a range the gate does not pin (partition 0's only).
+pub(crate) fn gated_batch_range(
+    scope: &MetadataScope,
+    gate: &ScopeGate,
+    partition: u16,
+) -> Result<KeyRange, MdError> {
+    // SEAM-03 INV-MD-07: one partition of the 0x14 family, built under the scope and pinned by its gate
+    let r = infra_audit_batch_scope_range(scope, partition)?;
+    // SEAM-03 INV-MD-02: (nv-stx5's condition 3) the purpose's family gate and its exact partition-0 range
+    gate.scan_range::<InfraAuditBatchRow>(&r)?;
+    Ok(r)
 }
 
 /// `sealed_through` of `partition` in the caller's open transaction `txn`: its newest batch, snapshot-read (module doc;
