@@ -99,6 +99,9 @@ impl IssuedPeerFetch {
 
 fn check(req: &PeerFetchIssue<'_>) -> Result<(u32, Vec<RecordId>), (&'static str, &'static str)> {
     let access = req.ctx.access();
+    // SEAM-14 INV-AUZ-68: S6e tightening point: R1 lets any Read or Write context mint Reconstruct or Repair (nv-stx7's
+    // interim ruling of 23 November 2026); S6e mints the re-protector's own context and narrows R1 to it (pinned by
+    // storage's `s432_s2f_pin_a_read_context_minting_repair_succeeds_today`)
     let fits = match req.purpose {
         FetchPurpose::Read => access == AccessClass::Read,
         FetchPurpose::Reconstruct | FetchPurpose::Repair => {

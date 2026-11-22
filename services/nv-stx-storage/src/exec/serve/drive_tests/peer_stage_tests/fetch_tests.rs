@@ -884,6 +884,33 @@ async fn s432_s2f_deny_a_fetch_over_the_node_budget() {
     assert!(accepted(&answer_of(&b, &mut s, &fetch_env(body)).await));
 }
 
+/// PIN (nv-stx7's interim ruling R1, an S6e tightening point at `authority::peer_fetch::check`): today a client read
+/// context (`AccessClass::Read`) mints a Repair and a Reconstruct token, and the holder serves it. When S6e narrows R1
+/// to the re-protector's own context, this test is the one that changes (to a DENY).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s432_s2f_pin_a_read_context_minting_repair_succeeds_today() {
+    let (b, _, locators) = stored_bed("f-pin-r1", [0xFB; 16]).await;
+    let all = refs(&locators);
+    assert_eq!(
+        ctx().access(),
+        nv_stx_types::context::AccessClass::Read,
+        "the bed's context is a client read context"
+    );
+    for p in [FetchPurpose::Repair, FetchPurpose::Reconstruct] {
+        let mut s = session(ServiceRole::Storage, COORD);
+        let body = fetch_body(
+            fetch_token(&FetchGrant::ok(p, &[1, 2, 3])),
+            purpose_code(p),
+            1,
+            &all,
+        );
+        assert!(
+            accepted(&answer_of(&b, &mut s, &fetch_env(body)).await),
+            "{p:?}: a read context mints and the holder serves it today"
+        );
+    }
+}
+
 /// DENY, the coordinator kernel's issuer (`issue_peer_fetch`) mints nothing for: R1 a Read fetch under a write context
 /// (a client read is a read), R2 an lb holder or one whose admission names another service, R3 no record or 129, R4 a
 /// lifetime of 0 or over 300 s. ALLOW: a Read fetch under the read context, and Repair and Reconstruct under a read
