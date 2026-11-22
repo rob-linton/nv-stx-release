@@ -21,7 +21,10 @@
 //!   whose ALLOW needs a state this stack cannot reach has its DENY rows only and an [`OWED_ALLOW`] entry naming why.
 //!   The local-socket verbs are [`LOCAL_VERBS`] (`agent.mgmt.local`, `agent.recovery.local` and `agent.admin.local`,
 //!   driven by the socket tests), each with its ALLOW driven or owed; a verb with no row at all (the S3-served
-//!   destination grants, identity mappings and folder security, `plugins import-dir`) is an [`OWED_VERBS`] entry.
+//!   destination grants, identity mappings and folder security, `plugins import-dir`) is an [`OWED_VERBS`] entry: why it
+//!   is owed, or (the nine S3-served verbs, XO ruling (D) of 22 November 2026) the tier-B scenario that holds its rows
+//!   and that scenario's counted run ([`Owed::Elsewhere`]): its PLANNED register row until the run lands, then its
+//!   passing run record under `evidence/runs/`, each checked against the tree.
 //!   [`every_backfill_verb_has_rows_or_an_owed_entry`] holds all of it to the shipping CLI's own command table
 //!   (`nv-stxctl schema`): a typed verb of these families with neither rows nor an owed entry fails it.
 #![allow(
@@ -481,25 +484,154 @@ const LOCAL_VERBS: &[(&str, &str, Option<&str>)] = &[
     ),
 ];
 
-/// The verbs of the backfill's families with no row at all, and why (S2.19 plan slice 15).
-const OWED_VERBS: &[(&str, &str)] = &[
+/// Where a backfill verb with no row in this harness stands (S2.19 plan slice 15).
+#[derive(Debug, Clone, Copy)]
+enum Owed {
+    /// No row anywhere yet, and why.
+    Why(&'static str),
+    /// Rows elsewhere (XO ruling (D) of 22 November 2026): the tier-B `scenario` (a repo path) that drives the verb's
+    /// ALLOW and DENY rows, and where its counted run's evidence is ([`owed_elsewhere_refusal`] checks both against
+    /// the tree).
+    Elsewhere {
+        scenario: &'static str,
+        evidence: Evidence,
+    },
+}
+
+/// The counted run of an [`Owed::Elsewhere`] scenario.
+#[derive(Debug, Clone, Copy)]
+enum Evidence {
+    /// Not landed yet: the PLANNED row of `tests/benchmarks/m0/APPROVAL-REGISTER.md` (its `(row **<id>**` text) that
+    /// runs it. Never evidence: it says only that the run is planned in the register.
+    Pending { register_row: &'static str },
+    /// `evidence/runs/<dir>`, holding the scenario's own `run-record.json` (its `run_id` begins `<code>.<name>.` of
+    /// the scenario's header) with outcome `Pass` and every assertion passed.
+    Run(&'static str),
+}
+
+/// The verbs of the backfill's families with no row in this harness, and why or where their rows are.
+const OWED_VERBS: &[(&str, Owed)] = &[
     (
         "plugins.import-dir",
-        "needs a profile-bundle directory of verifiable .nvx files (as plugins upload)",
+        Owed::Why("needs a profile-bundle directory of verifiable .nvx files (as plugins upload)"),
     ),
-    ("grant.create", S3_OWED),
-    ("grant.revoke", S3_OWED),
-    ("s3.identity-mappings.set", S3_OWED),
-    ("s3.identity-mappings.show", S3_OWED),
-    ("s3.identity-mappings.delete", S3_OWED),
-    ("s3.identity-mappings.list", S3_OWED),
-    ("s3.folder-security.put", S3_OWED),
-    ("s3.folder-security.get", S3_OWED),
-    ("s3.folder-security.delete", S3_OWED),
+    ("grant.create", S3_ROWS),
+    ("grant.revoke", S3_ROWS),
+    ("s3.identity-mappings.set", S3_ROWS),
+    ("s3.identity-mappings.show", S3_ROWS),
+    ("s3.identity-mappings.delete", S3_ROWS),
+    ("s3.identity-mappings.list", S3_ROWS),
+    ("s3.folder-security.put", S3_ROWS),
+    ("s3.folder-security.get", S3_ROWS),
+    ("s3.folder-security.delete", S3_ROWS),
 ];
 /// Why a recovery session verb's ALLOW is owed: the stack has no recovery policy, so no session can be issued.
 const RECOVERY_SESSION: &str = "needs a recovery session (the recovery fixture)";
-const S3_OWED: &str = "S3-served by nv-stx-lb (SigV4), not agent.mgmt: the whole row is owed to the S3 fixture, outside this harness";
+/// The S3-served verbs (nv-stx-lb, SigV4; not agent.mgmt): their rows are the tier-B scenario's, run on a real bed
+/// (tools/bench/s219s15/) under the register row s219s15. Once the counted run lands, the records PR sets `evidence`
+/// to `Evidence::Run("evidence/runs/<dir>")`.
+const S3_ROWS: Owed = Owed::Elsewhere {
+    scenario: "tests/scenarios/s3/ctl-s3-verbs/scenario.toml",
+    evidence: Evidence::Pending {
+        register_row: "s219s15",
+    },
+};
+
+/// The approval register a [`Evidence::Pending`] entry names its row in.
+const REGISTER: &str = "tests/benchmarks/m0/APPROVAL-REGISTER.md";
+
+/// Why an [`Owed::Elsewhere`] entry is refused, or `None`. Its scenario must be a `scenario.toml` under
+/// `tests/scenarios/` in the tree (under `root`, the repository; relative, no empty or `..` segment). A pending entry
+/// must name a register row whose line says PLANNED. A run must be a directory under `evidence/runs/` holding a
+/// `run-record.json` of this scenario (`run_id` beginning `<code>.<name>.`, read from the scenario's header, not
+/// from the entry) with outcome `Pass` and at least one assertion, every one passed.
+fn owed_elsewhere_refusal(
+    root: &std::path::Path,
+    scenario: &str,
+    evidence: Evidence,
+) -> Option<String> {
+    let in_tree = |p: &str| {
+        !p.is_empty()
+            && !p.starts_with('/')
+            && !p.split('/').any(|s| s.is_empty() || s == "..")
+            && root.join(p).exists()
+    };
+    let text = (scenario.starts_with("tests/scenarios/")
+        && scenario.ends_with("/scenario.toml")
+        && in_tree(scenario))
+    .then(|| std::fs::read_to_string(root.join(scenario)).ok())
+    .flatten();
+    let Some(text) = text else {
+        return Some(format!(
+            "scenario `{scenario}` is not a scenario.toml under tests/scenarios/ in the tree"
+        ));
+    };
+    // the header's `code` and `name`: the top-level keys before the first table
+    let header = |key: &str| {
+        text.lines()
+            .take_while(|l| !l.trim_start().starts_with('['))
+            .find_map(|l| {
+                let (k, v) = l.split_once('=')?;
+                (k.trim() == key).then(|| v.trim().trim_matches('"').to_owned())
+            })
+    };
+    let (Some(code), Some(name)) = (header("code"), header("name")) else {
+        return Some(format!("scenario `{scenario}` has no header code and name"));
+    };
+    match evidence {
+        Evidence::Pending { register_row } => {
+            let planned = !register_row.is_empty()
+                && std::fs::read_to_string(root.join(REGISTER)).is_ok_and(|r| {
+                    r.lines().any(|l| {
+                        l.contains(&format!("(row **{register_row}**")) && l.contains("PLANNED")
+                    })
+                });
+            (!planned).then(|| {
+                format!(
+                    "pending evidence names no PLANNED register row `{register_row}` in {REGISTER}"
+                )
+            })
+        }
+        Evidence::Run(dir) => {
+            if !(dir.starts_with("evidence/runs/") && in_tree(dir) && root.join(dir).is_dir()) {
+                return Some(format!(
+                    "evidence `{dir}` is no directory under evidence/runs/ in the tree"
+                ));
+            }
+            let record = std::fs::read_to_string(root.join(dir).join("run-record.json"))
+                .ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok());
+            let Some(record) = record else {
+                return Some(format!(
+                    "evidence `{dir}` holds no readable run-record.json"
+                ));
+            };
+            let prefix = format!("{code}.{name}.");
+            if !record["run_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with(&prefix))
+            {
+                return Some(format!(
+                    "evidence `{dir}`'s run record is not a run of {prefix}* ({})",
+                    record["run_id"]
+                ));
+            }
+            if record["outcome"] != "Pass" {
+                return Some(format!(
+                    "evidence `{dir}`'s run outcome is {}, not Pass",
+                    record["outcome"]
+                ));
+            }
+            let assertions = record["assertions"].as_array();
+            if !assertions.is_some_and(|a| !a.is_empty() && a.iter().all(|x| x["passed"] == true)) {
+                return Some(format!(
+                    "evidence `{dir}`'s run record has no assertions, or one did not pass"
+                ));
+            }
+            None
+        }
+    }
+}
 
 /// The command-ID prefixes of the backfill's families (plan slice 15: accounts, plugins upload, observability,
 /// diagnostics, recovery, grants, identity mappings, folder security); every `local` command is one too.
@@ -1640,4 +1772,220 @@ fn every_backfill_verb_has_rows_or_an_owed_entry() {
         family.len(),
         missing.join("\n")
     );
+}
+
+/// The repository root (this crate is `services/nv-stx-agent`).
+fn repo_root() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// S2.19 slice 15 (iii), XO ruling (D), ALLOW: every [`Owed::Elsewhere`] entry names a `scenario.toml` under
+/// `tests/scenarios/` in the tree and evidence [`owed_elsewhere_refusal`] accepts (a PLANNED register row, or the
+/// scenario's own passing run record under `evidence/runs/`), and its scenario has a `ctl` step of the verb's own
+/// words (the command ID's dot-separated words, as `nv-stxctl schema` names them); the nine S3-served verbs are such
+/// entries; every other entry says why it is owed.
+#[test]
+fn owed_elsewhere_entries_name_a_scenario_and_evidence_in_the_tree() {
+    let root = repo_root();
+    let mut elsewhere = 0;
+    for (id, owed) in OWED_VERBS {
+        let (scenario, evidence) = match owed {
+            Owed::Why(why) => {
+                assert!(!why.is_empty(), "{id}: an owed verb says why");
+                continue;
+            }
+            Owed::Elsewhere { scenario, evidence } => (scenario, *evidence),
+        };
+        elsewhere += 1;
+        assert_eq!(
+            owed_elsewhere_refusal(&root, scenario, evidence),
+            None,
+            "{id}"
+        );
+        let text = std::fs::read_to_string(root.join(scenario)).unwrap();
+        let words = id
+            .split('.')
+            .map(|w| format!("\"{w}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert!(
+            text.lines().any(|l| {
+                l.trim_start().starts_with("ctl ")
+                    && (l.contains(&format!("[{words},")) || l.contains(&format!("[{words}]")))
+            }),
+            "{id}: {scenario} has no ctl step `{words}`"
+        );
+    }
+    assert_eq!(
+        elsewhere, 9,
+        "the nine S3-served verbs have their rows elsewhere"
+    );
+}
+
+/// S2.19 slice 15 (iii) DENY: an [`Owed::Elsewhere`] entry is refused when its scenario is not a `scenario.toml`
+/// under `tests/scenarios/` in the tree; when it is pending on a register row that is absent or not PLANNED; or when
+/// its run is not a directory under `evidence/runs/` (empty, absolute, `..`, elsewhere in the tree, absent), holds no
+/// readable `run-record.json`, or holds another scenario's run, a run whose outcome is not `Pass`, or one with no or a
+/// failed assertion. PRESERVE: the planned row and the scenario's own passing run in the same fixture tree, and
+/// `owed_elsewhere_entries_name_a_scenario_and_evidence_in_the_tree` on the real one.
+#[test]
+fn owed_elsewhere_entry_without_evidence_in_the_tree_is_refused() {
+    let root = stack::tmp_dir("owed");
+    let put = |p: &str, text: &str| {
+        let f = root.join(p);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, text).unwrap();
+    };
+    let sc = "tests/scenarios/s3/v/scenario.toml";
+    put(
+        sc,
+        "schema = \"nv-stx.scenario.v1\"\ncode    = \"s3\"\nname    = \"v\"\n\n[[actor]]\nname = \"a\"\n",
+    );
+    put("tests/scenarios/s3/w/scenario.toml", "schema = \"x\"\n");
+    put(
+        REGISTER,
+        "| 2026 (row **planned-1**, PLANNED; append-only) | a | b | c | d | e |\n\
+         | 2026 (row **done-1**, OUTCOME) | a | b | c | d | e |\n",
+    );
+    let record = |run_id: &str, outcome: &str, passed: &[bool]| {
+        let a: Vec<Value> = passed
+            .iter()
+            .map(|p| json!({"id": "x", "passed": p}))
+            .collect();
+        json!({"run_id": run_id, "outcome": outcome, "assertions": a}).to_string()
+    };
+    put(
+        "evidence/runs/good/run-record.json",
+        &record("s3.v.20261123T000000Z", "Pass", &[true, true]),
+    );
+    put(
+        "evidence/runs/failed-run/run-record.json",
+        &record("s3.v.20261123T000000Z", "ProductFailure", &[true, false]),
+    );
+    put(
+        "evidence/runs/no-data/run-record.json",
+        &record("s3.v.20261123T000000Z", "NoData", &[]),
+    );
+    put(
+        "evidence/runs/other-scenario/run-record.json",
+        &record("s3.vv.20261123T000000Z", "Pass", &[true]),
+    );
+    put(
+        "evidence/runs/no-assertions/run-record.json",
+        &record("s3.v.20261123T000000Z", "Pass", &[]),
+    );
+    put(
+        "evidence/runs/one-failed/run-record.json",
+        &record("s3.v.20261123T000000Z", "Pass", &[true, false]),
+    );
+    put("evidence/runs/garbled/run-record.json", "not json");
+    std::fs::create_dir_all(root.join("evidence/runs/empty")).unwrap();
+    put(
+        "tests/elsewhere/run/run-record.json",
+        &record("s3.v.20261123T000000Z", "Pass", &[true]),
+    );
+    let pending = |register_row| Evidence::Pending { register_row };
+    for (scenario, evidence, why) in [
+        (
+            "tests/scenarios/s3/none/scenario.toml",
+            Evidence::Run("evidence/runs/good"),
+            "is not a scenario.toml under tests/scenarios/",
+        ),
+        (
+            REGISTER,
+            Evidence::Run("evidence/runs/good"),
+            "is not a scenario.toml under tests/scenarios/",
+        ),
+        (
+            "tests/scenarios/s3/w/scenario.toml",
+            Evidence::Run("evidence/runs/good"),
+            "has no header code and name",
+        ),
+        (sc, pending(""), "names no PLANNED register row ``"),
+        (
+            sc,
+            pending("absent-1"),
+            "no PLANNED register row `absent-1`",
+        ),
+        (sc, pending("done-1"), "no PLANNED register row `done-1`"),
+        (
+            sc,
+            Evidence::Run(""),
+            "is no directory under evidence/runs/",
+        ),
+        (
+            sc,
+            Evidence::Run("/etc"),
+            "is no directory under evidence/runs/",
+        ),
+        (
+            sc,
+            Evidence::Run("evidence/runs/../runs/good"),
+            "is no directory under evidence/runs/",
+        ),
+        (
+            sc,
+            Evidence::Run("evidence/runs/never-ran"),
+            "is no directory under evidence/runs/",
+        ),
+        (
+            sc,
+            Evidence::Run("evidence/runs/good/run-record.json"),
+            "is no directory under evidence/runs/",
+        ),
+        (
+            sc,
+            Evidence::Run("tests/elsewhere/run"),
+            "is no directory under evidence/runs/",
+        ),
+        (
+            sc,
+            Evidence::Run("evidence/runs/empty"),
+            "holds no readable run-record.json",
+        ),
+        (
+            sc,
+            Evidence::Run("evidence/runs/garbled"),
+            "holds no readable run-record.json",
+        ),
+        (
+            sc,
+            Evidence::Run("evidence/runs/other-scenario"),
+            "is not a run of s3.v.*",
+        ),
+        (
+            sc,
+            Evidence::Run("evidence/runs/failed-run"),
+            "outcome is \"ProductFailure\", not Pass",
+        ),
+        (
+            sc,
+            Evidence::Run("evidence/runs/no-data"),
+            "outcome is \"NoData\", not Pass",
+        ),
+        (
+            sc,
+            Evidence::Run("evidence/runs/no-assertions"),
+            "has no assertions, or one did not pass",
+        ),
+        (
+            sc,
+            Evidence::Run("evidence/runs/one-failed"),
+            "has no assertions, or one did not pass",
+        ),
+    ] {
+        let e = owed_elsewhere_refusal(&root, scenario, evidence)
+            .unwrap_or_else(|| panic!("{scenario} / {evidence:?} was accepted"));
+        assert!(e.contains(why), "{scenario} / {evidence:?}: {e}");
+    }
+    // PRESERVE: the planned row, and the scenario's own passing run
+    assert_eq!(
+        owed_elsewhere_refusal(&root, sc, pending("planned-1")),
+        None
+    );
+    assert_eq!(
+        owed_elsewhere_refusal(&root, sc, Evidence::Run("evidence/runs/good")),
+        None
+    );
+    std::fs::remove_dir_all(&root).unwrap();
 }
