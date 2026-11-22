@@ -138,9 +138,13 @@ struct Seen {
     scope: NamespaceScope,
     verified: bool,
     source: ImportSource,
+    /// The destination trust class the admission was asked with (I3).
+    destination: TrustClass,
     buckets: Vec<BucketName>,
     objects_total: u64,
     anchor_sha: [u8; 32],
+    /// The T1 row's outcome: `Ok(())` Succeeded, `Err(code)` Failed with that code.
+    outcome: Result<(), String>,
 }
 
 /// The scripted CP-019: the package read answers `read`; the admission runs the real I1-I5 over the destination's
@@ -189,24 +193,17 @@ impl ImportOps for Fake {
     ) -> Result<ImportAdmitted, MdError> {
         assert_eq!(req.idem.operation, dispatch::OPERATION_IMPORTS_CREATE);
         assert_eq!(req.idem.key_fingerprint, FP);
-        self.seen.borrow_mut().push(Seen {
-            scope,
-            verified: req.manifest_verified,
-            source: req.source,
-            buckets: req.package_buckets.to_vec(),
-            objects_total: req.objects_total,
-            anchor_sha: req.anchor_spki_sha256,
-        });
         let existing = [
             BucketName::new("photos-copy").unwrap(),
             BucketName::new("archive").unwrap(),
         ];
+        // as CP-019's admit_import: the destination class is the request's live one, never a default
         let refusal = admission(&ImportFacts {
             destination: ImportDestination {
                 tenant: scope.tenant,
                 namespace: scope.namespace,
                 state: NamespaceState::Active,
-                trust_class: TrustClass::TrustedInfrastructure,
+                trust_class: req.destination_trust_class,
             },
             source: req.source,
             manifest_verified: req.manifest_verified,
@@ -223,7 +220,25 @@ impl ImportOps for Fake {
             },
             9,
         )?;
-        nv_stx_telemetry::audit::decode(&draft.data).unwrap();
+        let row = nv_stx_telemetry::audit::decode(&draft.data).unwrap();
+        let outcome = {
+            use nv_stx_telemetry::audit::proto::audit_outcome::Outcome;
+            match row.event().outcome.clone().and_then(|o| o.outcome) {
+                Some(Outcome::Succeeded(_)) => Ok(()),
+                Some(Outcome::Failed(f)) => Err(f.error_code),
+                other => Err(format!("unexpected outcome {other:?}")),
+            }
+        };
+        self.seen.borrow_mut().push(Seen {
+            scope,
+            verified: req.manifest_verified,
+            source: req.source,
+            destination: req.destination_trust_class,
+            buckets: req.package_buckets.to_vec(),
+            objects_total: req.objects_total,
+            anchor_sha: req.anchor_spki_sha256,
+            outcome,
+        });
         let record = ImportRecord {
             import_id: req.import.as_bytes().to_vec(),
             export_id: req.source.export_id.as_bytes().to_vec(),
@@ -315,7 +330,7 @@ fn detail(r: &DispatchResponse) -> String {
 fn t52_allow_a_package_verified_under_the_anchor_is_admitted_and_read_back() {
     let kp = key();
     let (header, manifest) = package(&kp, XP, SRC_NS);
-    let f = Fake::new(PackageRead::Read { header, manifest });
+    let f = Fake::new(read_ok(header, manifest));
     let r = run_admit(&f, &admit_request(&xp().to_text(), &spki(&kp)));
     assert_eq!(r.status, 202, "{}", String::from_utf8_lossy(&r.body));
     assert!(!r.audit_ref.is_empty());
@@ -365,21 +380,21 @@ fn t52_refusals_commit_a_refused_record_answered_with_its_code() {
     let cases = [
         (
             "another key's anchor",
-            PackageRead::Read {
-                header: header.clone(),
-                manifest: manifest.clone(),
-            },
+            read_ok(header.clone(), manifest.clone()),
             spki(&key()),
         ),
         (
             "a package naming another export",
-            PackageRead::Read {
-                header: other_header,
-                manifest: other_manifest,
+            read_ok(other_header, other_manifest),
+            spki(&kp),
+        ),
+        (
+            "the mint's root check",
+            PackageRead::RootRefused {
+                destination: TrustClass::TrustedInfrastructure,
             },
             spki(&kp),
         ),
-        ("the mint's root check", PackageRead::RootRefused, spki(&kp)),
     ];
     for (name, read, anchor) in cases {
         let f = Fake::new(read);
@@ -389,7 +404,62 @@ fn t52_refusals_commit_a_refused_record_answered_with_its_code() {
         let rows = f.rows.borrow();
         assert_eq!((rows[0].state, rows[0].check), (STATE_REFUSED, 2), "{name}");
         assert!(!f.seen.borrow()[0].verified, "{name}");
+        // XO ruling on #3639 (M1): a refused import's T1 row says Failed with its code, never Succeeded
+        assert_eq!(
+            f.seen.borrow()[0].outcome,
+            Err("BAK_REPOSITORY_INTEGRITY".to_owned()),
+            "{name}"
+        );
     }
+}
+
+/// A package read of `header` and `manifest` in a trusted-infrastructure (baseline) namespace.
+fn read_ok(header: Vec<u8>, manifest: Vec<u8>) -> PackageRead {
+    PackageRead::Read {
+        header,
+        manifest,
+        destination: TrustClass::TrustedInfrastructure,
+    }
+}
+
+// nv-stx7 SEAM-14/24 ruling on #3639 (22 Nov, M3 HIGH; XO: MAJOR, tenancy): I3 uses the live namespace trust class
+#[test]
+fn t52_m3_deny_a_confidential_destination_refuses_a_baseline_package() {
+    let kp = key();
+    let (header, manifest) = package(&kp, XP, SRC_NS);
+    let f = Fake::new(PackageRead::Read {
+        header,
+        manifest,
+        destination: TrustClass::ConfidentialNamespace,
+    });
+    let r = run_admit(&f, &admit_request(&xp().to_text(), &spki(&kp)));
+    assert_ne!(r.status, 202);
+    assert_eq!(detail(&r), "BAK_TRUST_CLASS_MISMATCH");
+    let s = f.seen.borrow()[0].clone();
+    // the package verified (baseline source); the live confidential destination reached the admission
+    assert!(s.verified);
+    assert_eq!(s.source.trust_class, TrustClass::TrustedInfrastructure);
+    assert_eq!(s.destination, TrustClass::ConfidentialNamespace);
+    let rows = f.rows.borrow();
+    assert_eq!(
+        (rows[0].state, rows[0].check, rows[0].code.as_str()),
+        (STATE_REFUSED, 3, "BAK_TRUST_CLASS_MISMATCH")
+    );
+    assert!(rows[0].mapping.is_empty());
+    assert_eq!(s.outcome, Err("BAK_TRUST_CLASS_MISMATCH".to_owned()));
+}
+
+#[test]
+fn t52_m3_allow_a_trusted_infrastructure_destination_accepts_a_baseline_package() {
+    let kp = key();
+    let (header, manifest) = package(&kp, XP, SRC_NS);
+    let f = Fake::new(read_ok(header, manifest));
+    let r = run_admit(&f, &admit_request(&xp().to_text(), &spki(&kp)));
+    assert_eq!(r.status, 202, "{}", String::from_utf8_lossy(&r.body));
+    let s = f.seen.borrow()[0].clone();
+    assert_eq!(s.destination, TrustClass::TrustedInfrastructure);
+    assert_eq!(f.rows.borrow()[0].state, STATE_ADMITTED);
+    assert_eq!(s.outcome, Ok(()));
 }
 
 #[test]
@@ -426,7 +496,7 @@ fn t52_deny_header_data_is_never_authority() {
     let dest_ns = *grant_scope().namespace.as_bytes();
     for src in [[0x99; 16], dest_ns] {
         let (header, manifest) = package(&kp, XP, src);
-        let f = Fake::new(PackageRead::Read { header, manifest });
+        let f = Fake::new(read_ok(header, manifest));
         let r = run_admit(&f, &admit_request(&xp().to_text(), &spki(&kp)));
         assert_eq!(
             f.reads.borrow().as_slice(),
@@ -614,6 +684,8 @@ mod package_read {
             PackageRead::Read {
                 header: key("export").into_bytes(),
                 manifest: key("manifest").into_bytes(),
+                // the stored namespace's own trust class, as the snapshot read it (I3)
+                destination: TrustClass::TrustedInfrastructure,
             }
         );
         assert_eq!(

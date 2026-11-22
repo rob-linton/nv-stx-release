@@ -175,6 +175,8 @@ fn draft(e: u8) -> OutboxEventDraft {
 
 struct Ask {
     source: ImportSource,
+    /// The importing namespace's live trust class (I3).
+    destination: TrustClass,
     verified: bool,
     mapping: Vec<BucketMapping>,
 }
@@ -182,6 +184,7 @@ struct Ask {
 fn ask_ok() -> Ask {
     Ask {
         source: source(SRC, TrustClass::TrustedInfrastructure),
+        destination: TrustClass::TrustedInfrastructure,
         verified: true,
         mapping: vec![BucketMapping {
             source: bn("photos"),
@@ -201,6 +204,7 @@ fn run(
     let req = ImportAdmitRequest {
         import: im(i),
         dest_id: [DEST; 16],
+        destination_trust_class: ask.destination,
         source: ask.source,
         manifest_verified: ask.verified,
         package_buckets: &pkg,
@@ -322,6 +326,39 @@ fn t52_refusals_commit_a_refused_record_with_check_and_code() {
         assert!(again.replayed, "{name}");
         assert_eq!(again.record, r, "{name}");
     }
+}
+
+// nv-stx7 SEAM-14/24 ruling on #3639 (22 Nov, M3 HIGH): I3 reads the live destination class, never a default
+#[test]
+fn t52_m3_deny_a_baseline_package_into_a_confidential_namespace_is_refused_at_i3() {
+    let mem = seeded(NS, Some(FenceState::Active));
+    let s = iscope(NS);
+    let id = import_idem(0x5601, 0x33);
+    let ask = Ask {
+        destination: TrustClass::ConfidentialNamespace,
+        ..ask_ok()
+    };
+    let a = run(&mem, &s, 0x61, &ask, &id).unwrap();
+    let r = record(&mem, &s, 0x61).unwrap();
+    assert_eq!(r.state, STATE_REFUSED);
+    assert_eq!((r.check, r.code.as_str()), (3, "BAK_TRUST_CLASS_MISMATCH"));
+    // nothing is admitted: no bucket mapping is recorded, so no data path is ever opened for it
+    assert!(r.mapping.is_empty());
+    assert_ne!(a.record.state, STATE_ADMITTED);
+}
+
+#[test]
+fn t52_m3_allow_a_baseline_package_into_a_trusted_infrastructure_namespace_is_admitted() {
+    let mem = seeded(NS, Some(FenceState::Active));
+    let s = iscope(NS);
+    let id = import_idem(0x5602, 0x34);
+    let ask = Ask {
+        destination: TrustClass::TrustedInfrastructure,
+        ..ask_ok()
+    };
+    let a = run(&mem, &s, 0x62, &ask, &id).unwrap();
+    assert_eq!(a.record.state, STATE_ADMITTED);
+    assert_eq!(record(&mem, &s, 0x62).unwrap().mapping.len(), 1);
 }
 
 #[test]

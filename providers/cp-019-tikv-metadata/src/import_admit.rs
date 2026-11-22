@@ -55,6 +55,9 @@ pub struct ImportAdmitRequest<'a> {
     pub import: ImportId,
     /// The MD `0x0E` Destination row of the importing namespace the package was read through.
     pub dest_id: [u8; 16],
+    /// The importing namespace's live trust class, from its profile in the snapshot the package was read under (I3);
+    /// the caller has no default for it (nv-stx7 SEAM-14/24 ruling on #3639: fail closed).
+    pub destination_trust_class: TrustClass,
     /// The source, as the verified header names it (meaningful only when `manifest_verified`).
     pub source: ImportSource,
     /// The package verified under the operator-supplied anchor (I2).
@@ -257,8 +260,9 @@ async fn stage<T: GuardedTxn, F: AdmitAudit>(
             tenant: *t,
             namespace: *n,
             state: NamespaceState::Active,
-            // SEAM-24 OD-BAK-24: v1 namespaces are baseline; the confidential layer is reserved
-            trust_class: TrustClass::TrustedInfrastructure,
+            // SEAM-24 INV-BAK-10 I3: the live namespace's class (nv-stx7 ruling on #3639, 22 Nov), never a default: a
+            // ConfidentialNamespace refuses a baseline package with BAK_TRUST_CLASS_MISMATCH
+            trust_class: req.destination_trust_class,
         },
         source: req.source,
         manifest_verified: req.manifest_verified,

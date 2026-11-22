@@ -341,8 +341,15 @@ impl AdmitEvent {
                 resource_id: f.import.as_bytes().to_vec(),
             }),
             action: ACTION_IMPORTS_CREATE,
+            // a refused import's row says it failed, with the refusal's registered code (XO ruling on #3639, 22 Nov; as
+            // main's bak.restore.failed rows), never Succeeded
             outcome: Some(proto::AuditOutcome {
-                outcome: Some(Outcome::Succeeded(proto::Succeeded {})),
+                outcome: Some(match f.refusal {
+                    None => Outcome::Succeeded(proto::Succeeded {}),
+                    Some(r) => Outcome::Failed(proto::Failed {
+                        error_code: r.code.name().into(),
+                    }),
+                }),
             }),
             request_id: self.request_id.to_vec(),
             idempotency_digest: self
@@ -383,12 +390,18 @@ impl AdmitEvent {
 #[cfg_attr(not(feature = "backup-loopback"), allow(dead_code))] // the package read is a backup-loopback build's only
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PackageRead {
-    /// The header (kind 10) and manifest (kind 12) container bytes.
-    Read { header: Vec<u8>, manifest: Vec<u8> },
+    /// The header (kind 10) and manifest (kind 12) container bytes, and the importing namespace's live trust class
+    /// (its profile, read with the namespace the mint ran under) for I3.
+    Read {
+        header: Vec<u8>,
+        manifest: Vec<u8>,
+        destination: TrustClass,
+    },
     /// Refused before the mint: the concealed not-found, no record.
     Concealed,
-    /// The mint's root check refused the key: the import is refused at I2 with its record.
-    RootRefused,
+    /// The mint's root check refused the key: the import is refused at I2 with its record (the live trust class
+    /// rides along so the record never names a defaulted one).
+    RootRefused { destination: TrustClass },
     /// A refusal that writes no record (stale generation or admission, a store failure, no data path, a size cap):
     /// answered with this code.
     Refused(ErrorCode),
@@ -558,28 +571,38 @@ pub(crate) fn admit<O: ImportOps>(
         Ok(d) => d,
         Err(code) => return refusal(code, id),
     };
-    let v = match ops.read_package(&input, deadline) {
-        PackageRead::Read { header, manifest } => verify(&input, &header, &manifest),
+    // SEAM-24 INV-BAK-10 I3: the destination's trust class is the live namespace's, read with the package, never a
+    // default (nv-stx7 SEAM-14/24 ruling on #3639, 22 Nov: fail closed)
+    let (v, destination) = match ops.read_package(&input, deadline) {
+        PackageRead::Read {
+            header,
+            manifest,
+            destination,
+        } => (verify(&input, &header, &manifest), destination),
         // SEAM-20 INV-ERR-06: a foreign or missing Destination, a non-owner and an inactive namespace are one answer
         PackageRead::Concealed => return refusal(err::ERR_CONCEALED_NOT_FOUND, id),
         PackageRead::Refused(code) => return refusal(code, id),
         // nv-stx7 condition 8 as amended: a key the mint's root check refused is an integrity refusal with its row
-        PackageRead::RootRefused => {
+        PackageRead::RootRefused { destination } => {
             tracing::error!(
                 "SCC import admit: the import mint refused a package key; refused at I2"
             );
-            Verified {
-                source: ImportSource {
-                    export_id: input.export,
-                    tenant: input.scope.tenant,
-                    namespace: input.scope.namespace,
-                    trust_class: TrustClass::TrustedInfrastructure,
+            (
+                Verified {
+                    // read only when verified (ImportFacts): the destination stands in, never a header field
+                    source: ImportSource {
+                        export_id: input.export,
+                        tenant: input.scope.tenant,
+                        namespace: input.scope.namespace,
+                        trust_class: destination,
+                    },
+                    verified: false,
+                    package_buckets: Vec::new(),
+                    objects_total: 0,
+                    manifest_digest: [0; 32],
                 },
-                verified: false,
-                package_buckets: Vec::new(),
-                objects_total: 0,
-                manifest_digest: [0; 32],
-            }
+                destination,
+            )
         }
     };
     let Ok(ids) = draw_ids(entropy) else {
@@ -612,6 +635,7 @@ pub(crate) fn admit<O: ImportOps>(
     let req = ImportAdmitRequest {
         import: ids.import,
         dest_id: input.dest_id,
+        destination_trust_class: destination,
         source: v.source,
         manifest_verified: v.verified,
         package_buckets: &v.package_buckets,
@@ -776,7 +800,7 @@ mod package {
     use nv_stx_types::context::StorageFormatVersion;
     use nv_stx_types::id::ExportId;
     use nv_stx_types::name::{BucketName, ObjectKey};
-    use nv_stx_types::profile::NamespaceProfileRef;
+    use nv_stx_types::profile::{NamespaceProfileRef, TrustClass};
     use std::str::FromStr as _;
 
     use super::super::repository_get::{Authorized, BackupLive, Deps, RepositoryRead, store_code};
@@ -804,13 +828,14 @@ mod package {
         Some((profile.bucket, full, profile.prefix))
     }
 
-    /// One package key's authorization: the snapshot, the acceptance, the mint.
+    /// One package key's authorization: the snapshot, the acceptance, the mint; and the importing namespace's live
+    /// trust class from that snapshot (I3).
     async fn authorize<S, G>(
         deps: &Deps<'_, S, G>,
         input: &AdmitInput,
         deadline: Deadline,
         rel: &str,
-    ) -> Result<Authorized, PackageRead>
+    ) -> Result<(Authorized, TrustClass), PackageRead>
     where
         S: nv_stx_cp_019_tikv_metadata::lb_adapter::PolicyStateStore,
         G: nv_stx_cp_019_tikv_metadata::lb_adapter::GuardStandIns,
@@ -869,6 +894,7 @@ mod package {
             })
         })?;
         let bucket_id = bucket.bucket;
+        let destination = namespace.trust_class;
         let live = BackupLive {
             local: *deps.local,
             admission: deps.admission,
@@ -902,7 +928,7 @@ mod package {
         )
         .map_err(|e| match e {
             // nv-stx7 condition 8 as amended: a root-check refusal is an integrity refusal with its record
-            DomainError::ScopeMismatch => PackageRead::RootRefused,
+            DomainError::ScopeMismatch => PackageRead::RootRefused { destination },
             // retryable, no record: the same key runs the admission again
             DomainError::StaleGeneration => {
                 tracing::warn!(
@@ -916,11 +942,14 @@ mod package {
                 PackageRead::Refused(err::ERR_INTERNAL)
             }
         })?;
-        Ok(Authorized {
-            ctx,
-            bucket: bucket_id,
-            key,
-        })
+        Ok((
+            Authorized {
+                ctx,
+                bucket: bucket_id,
+                key,
+            },
+            destination,
+        ))
     }
 
     /// The header and then the manifest, each under its own snapshot, acceptance and mint, each capped from its head.
@@ -935,6 +964,7 @@ mod package {
         G: nv_stx_cp_019_tikv_metadata::lb_adapter::GuardStandIns,
     {
         let mut got: Vec<Vec<u8>> = Vec::with_capacity(2);
+        let mut destination: Option<TrustClass> = None;
         for (rel, max) in [
             (nv_stx_backup::export::HEADER_PATH, super::MAX_HEADER_BYTES),
             (
@@ -942,18 +972,34 @@ mod package {
                 super::MAX_MANIFEST_BYTES,
             ),
         ] {
-            let a = match authorize(deps, input, deadline, rel).await {
+            let (a, class) = match authorize(deps, input, deadline, rel).await {
                 Ok(a) => a,
                 Err(r) => return r,
             };
+            // the two snapshots must agree on the namespace's trust class; a profile change between them is a
+            // retryable refusal, never one of the two picked
+            match destination {
+                Some(seen) if seen != class => {
+                    tracing::warn!(
+                        "SCC import admit: the namespace trust class changed between the package reads; retryable"
+                    );
+                    return PackageRead::Refused(auz::AUZ_POLICY_CHANGED);
+                }
+                _ => destination = Some(class),
+            }
             match reader.read(a.ctx, a.bucket, a.key, max) {
                 Ok(b) => got.push(b),
                 Err(code) => return PackageRead::Refused(code),
             }
         }
-        match <[Vec<u8>; 2]>::try_from(got) {
-            Ok([header, manifest]) => PackageRead::Read { header, manifest },
-            Err(_) => PackageRead::Refused(err::ERR_INTERNAL),
+        match (<[Vec<u8>; 2]>::try_from(got), destination) {
+            (Ok([header, manifest]), Some(destination)) => PackageRead::Read {
+                header,
+                manifest,
+                destination,
+            },
+            // SEAM-24 INV-BAK-10: no live trust class read is a refusal, never a defaulted one
+            _ => PackageRead::Refused(err::ERR_INTERNAL),
         }
     }
 }
