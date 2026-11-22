@@ -716,7 +716,7 @@ impl DialConnector {
 }
 
 impl PeerConnector for DialConnector {
-    fn session(&mut self, node: NodeId) -> Result<&mut dyn PeerCall, CallError> {
+    fn session(&mut self, node: NodeId, within_ms: u64) -> Result<&mut dyn PeerCall, CallError> {
         // S4.32 M1: refused before any lookup or connect
         if node.as_bytes() == &self.me.node_id {
             tracing::warn!(peer = ?node, "C4 session to this node's own id refused");
@@ -763,7 +763,8 @@ impl PeerConnector for DialConnector {
             return Err(CallError::Unreachable);
         };
         let c =
-            dial(&self.me, node, &grant, addr, &*self.policy, self.connect_ms).map_err(|e| {
+            // SEAM-08 INV-RPC-27: (S4.32 S5, #3900 M2) the dial is bounded by min(connect_ms, the slot's time left)
+            dial(&self.me, node, &grant, addr, &*self.policy, self.connect_ms.min(within_ms.max(1))).map_err(|e| {
                 tracing::warn!(peer = ?node, error = ?e, "C4 dial to a storage peer failed");
                 match e {
                     DialError::OwnNode => CallError::OwnNode,

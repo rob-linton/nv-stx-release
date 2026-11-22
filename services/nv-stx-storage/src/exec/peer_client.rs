@@ -85,12 +85,13 @@ pub(crate) trait PeerCall {
 /// The coordinator's C4 sessions, one per peer node, dialled at the address the bed source or catalog gives for that
 /// node.
 pub(crate) trait PeerConnector {
-    /// The Ready session to `node`, opened if needed.
+    /// The Ready session to `node`, opened if needed; (S4.32 S5, #3900 M2) a dial takes at most `within_ms` (the
+    /// slot's time left), never its own full connect bound past the PUT deadline.
     ///
     /// # Errors
     /// [`CallError::OwnNode`] when `node` is the coordinator's own; [`CallError::Unreachable`] when it cannot be
     /// opened.
-    fn session(&mut self, node: NodeId) -> Result<&mut dyn PeerCall, CallError>;
+    fn session(&mut self, node: NodeId, within_ms: u64) -> Result<&mut dyn PeerCall, CallError>;
     /// Forgets the session to `node` (after a transport failure), so the next use dials again.
     fn drop_session(&mut self, node: &NodeId);
 }
@@ -261,14 +262,16 @@ pub(crate) fn abandon(
 
 /// (MED-3) `AbandonStage` inside what is left of the PUT's budget, never a fresh one; with nothing left it is not sent
 /// and the records stay orphans under the expired staging lease (design §3.5: the abandon happens inside the PUT
-/// deadline; SEAM-05 §3.25).
+/// deadline; SEAM-05 §3.25). (S4.32 S5, #3900 M1) It gets at most `slot_ms` (the slot's own deadline), so a hung
+/// peer that ignores the abandon never uses up the rest of the PUT.
 fn abandon_within(
     call: &mut dyn PeerCall,
     scope: &PeerScope,
     stage_id: [u8; 16],
+    slot_ms: u64,
     budget: &mut PutBudget<'_>,
 ) {
-    let left = budget.left_ms();
+    let left = budget.left_ms().min(slot_ms);
     if left == 0 {
         tracing::warn!(
             "C4 AbandonStage not sent: the PUT deadline has passed; the records stay orphans for the reclaimer"
@@ -402,7 +405,7 @@ pub(crate) fn stage_within(
             )
         ) {
             // (MED-3) inside what is left of the PUT's budget, never a fresh deadline (#3672 review L1)
-            abandon_within(call, s.scope, s.stage_id, budget);
+            abandon_within(call, s.scope, s.stage_id, deadline_ms, budget);
         }
     }
     outcome
@@ -563,7 +566,8 @@ fn attempt(
     // a deadline the PUT's own budget cut short says nothing about the peer (below)
     let cut_short = deadline < health.slot_deadline_ms(bytes, u64::MAX);
     let started = budget.now();
-    let result = match connector.session(node) {
+    // (#3900 M2) the dial spends the slot's deadline, never more
+    let result = match connector.session(node, deadline) {
         Err(e) => Err(StageError::Call(e)),
         Ok(call) => match mint(&MintFor {
             node,
@@ -611,7 +615,12 @@ fn attempt(
             health.release_probe(&node);
             None
         }
-        Err(StageError::Call(CallError::Deadline)) if cut_short => {
+        // (S4.32 S5, #3900 L1) unless the cut deadline still gave the peer at least the base slot deadline of an
+        // empty stage: then the peer had a fair chance and is charged, so a blackholed peer under tight PUT budgets
+        // still trips its breaker
+        Err(StageError::Call(CallError::Deadline))
+            if cut_short && deadline < health.slot_deadline_ms(0, u64::MAX) =>
+        {
             health.release_probe(&node);
             None
         }
@@ -630,8 +639,9 @@ fn attempt(
     match result {
         Ok(_) if elapsed > deadline => {
             // (MED-3) the abandon runs inside what is left of the PUT's budget, never a second full slot deadline
-            if let Ok(call) = connector.session(node) {
-                abandon_within(call, req.scope, stage_of(&result), budget);
+            let left = budget.left_ms();
+            if let Ok(call) = connector.session(node, left) {
+                abandon_within(call, req.scope, stage_of(&result), deadline, budget);
             }
             Err(StageError::Call(CallError::Deadline))
         }

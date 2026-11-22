@@ -485,3 +485,153 @@ fn s432_s2f_r2_allow_a_bare_stream_credit_flushes_a_queued_event() {
     drop(acc);
     let _ = std::fs::remove_dir_all(&w.dir);
 }
+
+/// The stage `stage`'s state in a `StageStatus` on `conn`.
+fn stage_state_on(conn: &mut PeerConn, stage: u8) -> Option<u32> {
+    let st = envelope(
+        &scope(),
+        method::STAGE_STATUS,
+        5_000,
+        Req::StageStatus(pp::StageStatus {}),
+    );
+    let r = conn.call(&st, 5_000).unwrap();
+    let Some(Resp::StageStatusAnswer(ref a)) = r.body else {
+        panic!("{r:?}")
+    };
+    a.stages
+        .iter()
+        .find(|s| s.stage_id == [stage; 16])
+        .map(|s| s.state)
+}
+
+/// Opens windowed stage `stage` of one 2 MiB + 17 byte record on `conn`; its stream and its first grants.
+fn open_windowed(conn: &mut PeerConn, stage: u8, p: &[u8]) -> (u64, VecDeque<u32>) {
+    let recs: [(u8, &[u8]); 1] = [(1, p)];
+    let env = windowed_stage_envelope(conn.cap_key(), stage, &recs);
+    let sid = conn.open_request(&env, false);
+    let Got::Response {
+        end: false,
+        resp:
+            proto::ResponseEnvelope {
+                body: Some(Resp::StageAccepted(ref accepted)),
+                ..
+            },
+        ..
+    } = next_on(conn, sid)
+    else {
+        panic!("a non-terminal StageAccepted")
+    };
+    (sid, accepted.windows.iter().map(|g| g.window_seq).collect())
+}
+
+/// S4.32 S5 (#3900 L4; nv-stx8's design-accepted choice (a)), DENY through the REAL acceptor: a windowed stage whose
+/// coordinator posts nothing is released by the stall bound when the acceptor's receive loop wakes, and the stage's
+/// still-open stream gets the typed terminal `DEADLINE_EXCEEDED` RESPONSE (never a receipt); the stage is Abandoned.
+#[test]
+fn s432_s5_the_stall_wake_answers_deadline_exceeded_on_the_open_stage_stream() {
+    let rt = rt();
+    let t = pooled_target("s5-acc-stall", [0xE4; 16], &rt, &[]);
+    let (w, acc, addr, me) = world("s5-acc-stall", &t);
+    let mut conn = dial_at(&me, node(STORAGE_NODE), addr).expect("a Ready C4 session");
+    let p = payload((2 << 20) + 17, 9);
+    let (sid, _grants) = open_windowed(&mut conn, 0x63, &p);
+    let t0 = Instant::now();
+    // nothing is posted: the acceptor's wake answers within the bound plus a receive slice
+    let bound = u64::from(crate::exec::peer_stage::PEER_STAGE_STALL_MS);
+    let resp = loop {
+        match conn.next(bound + 5_000) {
+            Got::Response { stream, end, resp } => {
+                assert_eq!(stream, sid);
+                assert!(end, "terminal");
+                break resp;
+            }
+            Got::Event { .. } => {}
+            Got::Closed => panic!("the session ended instead"),
+        }
+    };
+    assert!(
+        t0.elapsed() >= Duration::from_millis(bound / 2),
+        "answered by the stall bound, not at once"
+    );
+    assert_eq!(
+        resp.status,
+        RpcStatus::DeadlineExceeded.to_wire(),
+        "{resp:?}"
+    );
+    assert!(resp.body.is_none(), "never a receipt");
+    assert_eq!(
+        stage_state_on(&mut conn, 0x63),
+        Some(nv_stx_rpc::peer::state::ABANDONED)
+    );
+    drop(conn);
+    drop(acc);
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
+/// S4.32 S5 (#3900 L2/L4; nv-stx8's design-accepted choice (b)), DENY through the REAL acceptor: the coordinator
+/// half-closes the stage's stream with a window EVENT that does not complete the stage (END_STREAM, no `StreamEnd`).
+/// The window is fed to the stage first (#3900 L2: `on_event` before `half_close`), then the stage is released and the
+/// stream answered as a short stream (`PAYLOAD_INVALID`, terminal), and the window's queued release and grant are
+/// dropped, never sent; the stage is Abandoned. PRESERVE: the stage's earlier window got its release as usual.
+#[test]
+fn s432_s5_an_end_stream_event_that_does_not_complete_the_stage_is_a_short_stream() {
+    let rt = rt();
+    let t = pooled_target("s5-acc-half", [0xE5; 16], &rt, &[]);
+    let (w, acc, addr, me) = world("s5-acc-half", &t);
+    let mut conn = dial_at(&me, node(STORAGE_NODE), addr).expect("a Ready C4 session");
+    let p = payload((2 << 20) + 17, 11);
+    let (sid, mut grants) = open_windowed(&mut conn, 0x64, &p);
+    let mut seen = Vec::new();
+    // PRESERVE: the first window is released as usual
+    let first = grants.pop_front().unwrap();
+    conn.send_stream_event(sid, &post(first, 0, &p[..WINDOW_POST]), false, &mut seen);
+    loop {
+        let Got::Event { ev, end: false, .. } = next_on(&mut conn, sid) else {
+            panic!("a release")
+        };
+        match ev.event {
+            Some(px::stream_event::Event::WindowReleased(r)) => {
+                assert_eq!(r.seq, first);
+                break;
+            }
+            Some(px::stream_event::Event::WindowGrant(g)) => {
+                grants.extend(g.grants.iter().map(|x| x.window_seq));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    // DENY: the second window carries END_STREAM and the stage is not complete
+    let second = grants.pop_front().unwrap();
+    conn.send_stream_event(
+        sid,
+        &post(second, WINDOW_POST as u64, &p[WINDOW_POST..2 * WINDOW_POST]),
+        true,
+        &mut seen,
+    );
+    let resp = loop {
+        match next_on(&mut conn, sid) {
+            Got::Response { end, resp, .. } => {
+                assert!(end, "terminal");
+                break resp;
+            }
+            Got::Event { ev, .. } => assert!(
+                !matches!(
+                    ev.event,
+                    Some(px::stream_event::Event::WindowReleased(ref r)) if r.seq == second
+                ),
+                "the half-closing window's release is dropped, never sent: {ev:?}"
+            ),
+            Got::Closed => panic!("the session ended"),
+        }
+    };
+    assert_eq!(resp.status, RpcStatus::PayloadInvalid.to_wire(), "{resp:?}");
+    assert!(resp.body.is_none(), "never a receipt");
+    assert!(seen.is_empty(), "{seen:?}");
+    assert_eq!(
+        stage_state_on(&mut conn, 0x64),
+        Some(nv_stx_rpc::peer::state::ABANDONED)
+    );
+    drop(conn);
+    drop(acc);
+    let _ = std::fs::remove_dir_all(&w.dir);
+}

@@ -884,6 +884,34 @@ fn s432_s4_deny_an_lb_or_unadmitted_peer_cannot_open_a_storage_session() {
     let _ = std::fs::remove_dir_all(&w.dir);
 }
 
+/// S4.32 S5 (#3900 M2): the dial is bounded by min(connect_ms, the slot's time left). A granted peer address that
+/// accepts TCP and never answers the handshake (a hung peer) ends the session attempt within the slot's 300 ms, never
+/// the connector's 10 s connect bound; the connection was made (the grant is honoured), only its wait is cut.
+#[test]
+fn s432_s5_the_dial_is_bounded_by_the_slots_time_left() {
+    let w = World::new_tls("s432-dial-bound");
+    let p = peer(&w, "dial-bound", PEER_NODE, "storage", STORAGE_ROLE);
+    let (l, addr) = bare_listener();
+    let mut c = DialConnector::new(
+        dial_identity(&w, &p),
+        PeerDirectory::new(vec![(node(STORAGE_NODE), addr)], ConfigGeneration::FIRST),
+        Arc::new(LoopbackForTest),
+        10_000,
+    );
+    let t = Instant::now();
+    assert_eq!(
+        c.session(node(STORAGE_NODE), 300).err(),
+        Some(CallError::Unreachable)
+    );
+    let took = t.elapsed();
+    assert!(
+        took < Duration::from_secs(3),
+        "bounded by the slot's 300 ms, not connect_ms 10 s: {took:?}"
+    );
+    assert!(l.accept().is_ok(), "the granted address was dialled");
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
 /// S4.32 S5 prerequisite (the XO's ruling (b) on #3672), SEAM-12 INV-NET-28 DENY: a C4 dial with no E-08 grant
 /// covering its target is refused before any TCP connect, and the listener at the target never sees a connection:
 /// (a) the directory has no row for the node; (b) the grant covers another address than the one dialled; (c) the
@@ -908,7 +936,7 @@ fn s432_c4_dial_without_grant_is_refused() {
         10_000,
     );
     assert_eq!(
-        c.session(node(STORAGE_NODE)).err(),
+        c.session(node(STORAGE_NODE), 10_000).err(),
         Some(CallError::Unreachable)
     );
     assert_never_connected(&other, "no row");
@@ -950,7 +978,7 @@ fn s432_c4_dial_without_grant_is_refused() {
         10_000,
     );
     assert_eq!(
-        prod.session(node(STORAGE_NODE)).err(),
+        prod.session(node(STORAGE_NODE), 10_000).err(),
         Some(CallError::Unreachable)
     );
     assert_never_connected(&l, "a policy refusal");
@@ -1000,7 +1028,7 @@ fn s432_c4_granted_dial_connects() {
         10_000,
     );
     let conn = c
-        .session(node(STORAGE_NODE))
+        .session(node(STORAGE_NODE), 10_000)
         .expect("a Ready C4 session under the row's E-08 grant");
     assert_eq!(conn.peer_node(), node(STORAGE_NODE));
     let st = envelope(
@@ -1030,7 +1058,10 @@ fn s432_c4_dial_to_own_node_is_refused() {
         Arc::new(LoopbackForTest),
         10_000,
     );
-    assert_eq!(c.session(node(PEER_NODE)).err(), Some(CallError::OwnNode));
+    assert_eq!(
+        c.session(node(PEER_NODE), 10_000).err(),
+        Some(CallError::OwnNode)
+    );
     assert_eq!(
         dial_at(&dial_identity(&w, &p), node(PEER_NODE), addr).unwrap_err(),
         DialError::OwnNode
@@ -1439,7 +1470,7 @@ fn s432_c4_dial_to_fenced_or_removed_peer_is_refused() {
             10_000,
         );
         assert_eq!(
-            c.session(node(STORAGE_NODE)).err(),
+            c.session(node(STORAGE_NODE), 10_000).err(),
             Some(CallError::NotAdmitted(MISSING)),
             "DENY {state:?}: the connector"
         );
@@ -1559,7 +1590,7 @@ fn s432_c4_live_session_closes_when_peer_leaves_admitted_set() {
         10_000,
     );
     assert_eq!(
-        c.session(node(STORAGE_NODE)).err(),
+        c.session(node(STORAGE_NODE), 10_000).err(),
         Some(CallError::NotAdmitted(MISSING)),
         "(c) DENY: no new session"
     );
@@ -1617,7 +1648,7 @@ fn s432_c4_active_peer_connects_both_directions() {
         Arc::new(LoopbackForTest),
         10_000,
     );
-    let to_b = c.session(node(PEER_NODE)).expect("ALLOW: A to B");
+    let to_b = c.session(node(PEER_NODE), 10_000).expect("ALLOW: A to B");
     assert_eq!(to_b.peer_node(), node(PEER_NODE));
     assert_ok(&to_b.call(&stage_status(), 5_000), "ALLOW: A to B");
     drop((to_a, c, acc_a, acc_b));
