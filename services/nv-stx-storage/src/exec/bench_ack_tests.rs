@@ -2000,3 +2000,123 @@ fn s624_med3_a_two_holder_bed_keeps_the_enabled_fallback() {
     assert!(!ack.puts_only(bucket(2)));
     assert!(place(1).is_some(), "Unversioned keeps one-sync");
 }
+
+/// S4.32 S9 (DESIGN §3.8, §7 Q11; nv-stx7's rulings (1)-(2)): the ack-mode rule over every input. `two-sync` (the
+/// default, and a fresh process's value) changes nothing. `one-sync-holders` sends an EC write to two-sync whatever
+/// else holds; a write that is not over bound copies (a single node, or case U) is unchanged, so it keeps q90
+/// one-sync; a write over bound copies takes two-sync while the S6.26 cross-server gate is closed (it is). Only the
+/// gate-closed fallback is counted, one per write. The ERROR is logged at the change to `one-sync-holders`, once per
+/// change, never per write, and never at a change to `two-sync`.
+#[test]
+fn s432_s9_the_ack_mode_rule() {
+    use super::bench_ack::{AckModeEffect, ack_mode_effect, cross_server_one_sync_open};
+    use nv_stx_metadata::catalog::AckMode;
+    assert!(
+        !cross_server_one_sync_open(),
+        "S6.26's cross-server gate stays closed in S9's pure part"
+    );
+    assert_eq!(
+        BenchAck::default().ack_mode(),
+        AckMode::TwoSync,
+        "a process starts at the default"
+    );
+    for ec in [false, true] {
+        for bound in [false, true] {
+            for open in [false, true] {
+                let want = |mode| match mode {
+                    AckMode::TwoSync => AckModeEffect::Unchanged,
+                    AckMode::OneSyncHolders if ec => AckModeEffect::EcTwoSync,
+                    AckMode::OneSyncHolders if bound && !open => AckModeEffect::GateClosed,
+                    AckMode::OneSyncHolders => AckModeEffect::Unchanged,
+                };
+                for mode in [AckMode::TwoSync, AckMode::OneSyncHolders] {
+                    assert_eq!(
+                        ack_mode_effect(mode, ec, bound, open),
+                        want(mode),
+                        "{mode:?} ec {ec} bound {bound} open {open}"
+                    );
+                }
+            }
+        }
+    }
+    // the rows the rulings name, spelled out
+    assert_eq!(
+        ack_mode_effect(AckMode::OneSyncHolders, false, false, false),
+        AckModeEffect::Unchanged,
+        "case U under one-sync-holders keeps q90 one-sync"
+    );
+    assert_eq!(
+        ack_mode_effect(AckMode::OneSyncHolders, false, true, false),
+        AckModeEffect::GateClosed
+    );
+    assert_eq!(
+        ack_mode_effect(AckMode::OneSyncHolders, true, true, true),
+        AckModeEffect::EcTwoSync
+    );
+    let ack = BenchAck::default();
+    let (_, log) = logged_all(|| {
+        assert!(!ack.ack_mode_two_sync(false) && !ack.ack_mode_two_sync(true));
+        ack.set_ack_mode(AckMode::OneSyncHolders);
+        ack.set_ack_mode(AckMode::OneSyncHolders);
+        assert!(
+            !ack.ack_mode_two_sync(false),
+            "not bound: q90 one-sync unchanged"
+        );
+        assert!(ack.ack_mode_two_sync(true), "EC: two-sync");
+        assert_eq!(
+            ack.ack_mode_two_sync_count(),
+            0,
+            "neither is the gate-closed fallback"
+        );
+        ack.set_bound_copies(true);
+        assert!(ack.ack_mode_two_sync(false) && ack.ack_mode_two_sync(false));
+        assert_eq!(ack.ack_mode_two_sync_count(), 2, "one per write");
+        ack.set_ack_mode(AckMode::TwoSync);
+        assert!(
+            !ack.ack_mode_two_sync(false),
+            "a live change applies to the next write"
+        );
+        assert_eq!(ack.ack_mode_two_sync_count(), 2);
+    });
+    assert_eq!(
+        log.matches("ERROR").count(),
+        1,
+        "one ERROR for one change: {log}"
+    );
+    assert!(
+        log.contains("protection.ack_mode") && log.contains("two-sync is used"),
+        "{log}"
+    );
+    let (_, log) = logged_all(|| ack.set_ack_mode(AckMode::OneSyncHolders));
+    assert_eq!(
+        log.matches("ERROR").count(),
+        1,
+        "a new change logs again: {log}"
+    );
+}
+
+/// `f`'s result and what it logged on this thread at WARN or above, as plain text (a scoped subscriber, so the
+/// callsites it reaches never cache "no interest").
+fn logged_all<T>(f: impl FnOnce() -> T) -> (T, String) {
+    #[derive(Clone, Default)]
+    struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let log = Log::default();
+    let w = log.clone();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(move || w.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    let out = tracing::subscriber::with_default(sub, f);
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    (out, text)
+}
