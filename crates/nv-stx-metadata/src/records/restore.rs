@@ -6,9 +6,12 @@
 //!
 //! The T4-1 subset: a record is stored `Planned`, `Failed` or `Aborted` only. `Planning` is never durable (planning
 //! writes the record already `Planned` or `Failed` in one transaction, ruling R8), and the later states arrive with
-//! their slices. Only a sealed (`allow_unsealed` false), namespace-scope restore is stored. The body refuses what v1 does
-//! not run rather than store a value nobody enforces. The tenant and namespace are the value header's (INV-MD-05). Only
-//! CP-019's restore create and abort transactions write either row (`ScopePurpose::RestoreAdmin`).
+//! their slices. S4.18 T4-2 adds `Validated` and `Staging` (without a `schema_version` bump, the SEAM-24 owner's ruling
+//! R-f of 22 November 2026: no T4-1 binary is deployed elsewhere) and the stage generation: 0 while `Planned` or
+//! `Validated`, ≥ 1 while `Staging`, any value once `Failed` or `Aborted`. Only a sealed (`allow_unsealed` false),
+//! namespace-scope restore is stored. The body refuses what v1 does not run rather than store a value nobody enforces.
+//! The tenant and namespace are the value header's (INV-MD-05). Only CP-019's restore create, abort, validate and start
+//! transactions write either row (`ScopePurpose::RestoreAdmin`).
 
 use super::backup_state::MAX_CODE_LEN;
 use super::publication::{Body, bad, id};
@@ -38,8 +41,8 @@ pub const MAX_DEPENDENCIES: usize = 64;
 /// The longest dependency entry.
 pub const MAX_DEPENDENCY_LEN: usize = 128;
 
-/// A restore's state (SEAM-24 §3.14.2, in the diagram's order). 0 is invalid. v1 stores `Planned`, `Failed` and
-/// `Aborted` only ([`RestoreRecordState::stored_in_v1`]).
+/// A restore's state (SEAM-24 §3.14.2, in the diagram's order). 0 is invalid. v1 stores `Planned`, `Validated`,
+/// `Staging`, `Failed` and `Aborted` only ([`RestoreRecordState::stored_in_v1`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum RestoreRecordState {
@@ -60,7 +63,10 @@ impl RestoreRecordState {
     /// Whether v1 stores this state.
     #[must_use]
     pub const fn stored_in_v1(self) -> bool {
-        matches!(self, Self::Planned | Self::Failed | Self::Aborted)
+        matches!(
+            self,
+            Self::Planned | Self::Validated | Self::Staging | Self::Failed | Self::Aborted
+        )
     }
 
     /// Whether the restore is over (`Completed`, `Failed`, `Aborted`): it no longer holds the namespace's open slot.
@@ -144,7 +150,8 @@ pub struct RestoreRecord {
     /// 32 B: required when `Planned`, empty or 32 B otherwise.
     #[prost(bytes = "vec", tag = "16")]
     pub plan_digest: Vec<u8>,
-    /// 0 in v1.
+    /// 0 while `Planned` or `Validated`, ≥ 1 while `Staging` (each `start` moves it to the next generation), any value
+    /// once `Failed` or `Aborted`.
     #[prost(uint64, tag = "17")]
     pub stage_generation: u64,
     #[prost(enumeration = "RestoreRecordState", tag = "18")]
@@ -271,13 +278,25 @@ impl Body for RestoreRecord {
         if self.trust_anchor_sha256.len() != 32 {
             return Err(bad("restore trust_anchor_sha256 is not 32 bytes"));
         }
-        if self.stage_generation != 0 {
-            return Err(bad("restore stage_generation is not 0 (v1)"));
-        }
         let state = RestoreRecordState::try_from(self.state)
             .ok()
             .filter(|s| s.stored_in_v1())
-            .ok_or_else(|| bad("restore state is not Planned, Failed or Aborted (v1)"))?;
+            .ok_or_else(|| {
+                bad("restore state is not Planned, Validated, Staging, Failed or Aborted (v1)")
+            })?;
+        // SEAM-24 INV-BAK-12: (T4-2, ruling R-a) only a Staging restore has a live stage generation, and it is never 0
+        let generation_ok = match state {
+            RestoreRecordState::Planned | RestoreRecordState::Validated => {
+                self.stage_generation == 0
+            }
+            RestoreRecordState::Staging => self.stage_generation >= 1,
+            _ => true,
+        };
+        if !generation_ok {
+            return Err(bad(
+                "restore stage_generation is not 0 before Staging or is 0 while Staging",
+            ));
+        }
         empty_or(
             &self.checkpoint_id,
             16,
@@ -292,15 +311,20 @@ impl Body for RestoreRecord {
             "restore manifest_digest is not 32 bytes",
         )?;
         empty_or(&self.plan_digest, 32, "restore plan_digest is not 32 bytes")?;
-        // SEAM-24 INV-BAK-07: a planned restore names the one sealed Full checkpoint its plan digest binds
-        if state == RestoreRecordState::Planned
-            && (self.checkpoint_id.is_empty()
-                || self.manifest_digest.is_empty()
-                || self.plan_digest.is_empty()
-                || self.base_seq != self.resolved_seq)
+        // SEAM-24 INV-BAK-07: a planned, validated or staging restore names the one sealed Full checkpoint its plan
+        // digest binds
+        if matches!(
+            state,
+            RestoreRecordState::Planned
+                | RestoreRecordState::Validated
+                | RestoreRecordState::Staging
+        ) && (self.checkpoint_id.is_empty()
+            || self.manifest_digest.is_empty()
+            || self.plan_digest.is_empty()
+            || self.base_seq != self.resolved_seq)
         {
             return Err(bad(
-                "a Planned restore lacks its checkpoint, manifest digest, plan digest or Full base",
+                "a Planned, Validated or Staging restore lacks its checkpoint, manifest digest, plan digest or Full base",
             ));
         }
         let failed = state == RestoreRecordState::Failed;

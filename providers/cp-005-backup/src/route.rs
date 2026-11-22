@@ -88,6 +88,8 @@ pub fn route(
         restores::OPERATION_CREATE => restores::create(&request, forward),
         restores::OPERATION_GET => restores::get(&request, forward),
         restores::OPERATION_ABORT => restores::abort(&request, forward),
+        restores::OPERATION_VALIDATE => restores::validate(&request, forward),
+        restores::OPERATION_START => restores::start(&request, forward),
         exports::OPERATION_EXPORT => exports::export(&request, forward),
         exports::OPERATION_GET => exports::get(&request, forward),
         backup_policy_get::OPERATION => backup_policy_get::get(&request, forward),
