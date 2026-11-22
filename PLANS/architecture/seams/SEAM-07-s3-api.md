@@ -854,7 +854,7 @@ internal stage that must exercise the operation on the card / public contract st
 | 27 | PutObjectTagging | `PUT /{b}/{k}?tagging` | C | DEV-3 / M1 | `mutation.admit` applies [ARCH] (MKT §6 L210) |
 | 28 | DeleteObjectTagging | `DELETE /{b}/{k}?tagging` | C | DEV-3 / M1 | |
 | 30 | CreateMultipartUpload | `POST /{b}/{k}?uploads` | C | DEV-0 / M1 | Pins processing profile [ARCH] (MKT §6 L237) |
-| 31 | UploadPart | `PUT /{b}/{k}?partNumber&uploadId` | D | DEV-0 / M1 | Per-part independent routing [ARCH] (MVP §12 L916) |
+| 31 | UploadPart | `PUT /{b}/{k}?partNumber&uploadId` | D | DEV-0 / M1 | Per-upload server affinity: the part goes to the storage server chosen at Create [ARCH] (MVP §12 L916, q182) |
 | 32 | UploadPartCopy | `PUT ...?partNumber&uploadId` + `x-amz-copy-source` | C | DEV-1 / M1 | Same namespace only [ARCH] (MVP §6 L450). [PROPOSED] (#1063) Served (S4.6, pilot): the source range (or the whole source with no range) is read and written as the part. Both sides are decided separately (`s3:GetObject` on the source, the upload's `s3:PutObject` on the destination) under the pilot `COPY_LIMIT` (256 MiB). The only source condition served is `x-amz-copy-source-if-match`, checked against the pinned source; every other `x-amz-copy-source-*` condition is 501. A bad `x-amz-copy-source-range` is ordinal 42 (§3.23) |
 | 33 | CompleteMultipartUpload | `POST /{b}/{k}?uploadId` | C | DEV-0 / M1 | Validates ordered whole candidate [ARCH] (MVP §9 L599) |
 | 34 | AbortMultipartUpload | `DELETE /{b}/{k}?uploadId` | C | DEV-0 / M1 | |
@@ -1480,7 +1480,7 @@ S3 wire requirements on that token [PROPOSED unless tagged]:
 | Rule | Tag |
 |---|---|
 | Initiate, upload part, upload-part-copy, list parts/uploads, complete and abort; any node handles any step | [ARCH] (MVP §7 L511) |
-| No upload-wide node/rack affinity; each part routed by the rack of the receiving LB | [ARCH] (MVP §12 L916) |
+| Per-upload server affinity: CreateMultipartUpload is routed as a new write; UploadPart, UploadPartCopy, Complete and Abort go to the storage server chosen at Create, whichever LB receives them (no client stickiness, INV-S3-28 holds); a retryable `503` when membership routes nothing to that server | [ARCH] (MVP §12 L916, amended by operator ruling q182, 22 November 2026) |
 | Parts, completion and later requests may reach different LB members; no LB-local multipart state | [ARCH] (MVP §12 L830; §18 test 13 L1309) |
 | Part numbers 1..=10,000; non-final part 5 MiB..=5 GiB; final part ≥ 0 bytes, ≤ 5 GiB | [ARCH] (MVP §8 L578) |
 | Part size violations: over 5 GiB at UploadPart `400 EntityTooLarge`; under 5 MiB (non-final) detected at Complete `400 EntityTooSmall` | [PROPOSED] (AWS timing) |
@@ -2457,7 +2457,7 @@ A change to this seam updates, in the same change set (see router skill `nv-stx-
 | Inspection gateway profile | MVP §12 L876 |
 | Routing hints never authority; miss never NoSuchKey | MVP §12 L882 |
 | One alternate candidate then retryable overload | MVP §12 L896 |
-| Rack-local PUT preference; cuObject PUT destination before RDMA; per-part routing | MVP §12 L906, L912, L916 |
+| Rack-local PUT preference; cuObject PUT destination before RDMA; per-upload server affinity for multipart (q182) | MVP §12 L906, L912, L916 |
 | Delivery paths; gateway split; descriptor lifetime; no redirects | MVP §12 L922-L930 |
 | Same-DPU parity | MVP §12 L938 |
 | cuObject for client RDMA; transfer table | MVP §12 L942-L949 |

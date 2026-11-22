@@ -1149,7 +1149,7 @@ stateDiagram-v2
 
 | Operation | Routing and RPC rule | Tag |
 |---|---|---|
-| UploadPart | Independent selection per part using the receiving LB's rack; `Part` target with part generation, attempt and logical offsets; no upload-wide affinity | [ARCH] (MVP §12 L916; MVP §9 L599) |
+| UploadPart | Per-upload server affinity: the session to the storage server chosen at Create (the one holding the upload, lb `pick_upload_step`), never a per-part selection; a retryable `503` when membership routes nothing to it, never another server; `Part` target with part generation, attempt and logical offsets | [ARCH] (MVP §12 L916, amended by operator ruling q182, 22 November 2026; MVP §9 L599) |
 | CompleteMultipartUpload | `Complete` target referencing protected part manifests; any worker; no payload gathering into one rack; authoritative commit path with writer fencing | [ARCH] (MVP §12 L916, L967) |
 | Initiate, ListParts, ListMultipartUploads, Abort | metadata path; all state in namespace authority; any LB/worker can handle each step | [ARCH] (MVP §7 L511; MVP §12 L830) |
 | COPY, UploadPartCopy | source-data-aware; may prefer source locality within the namespace | [ARCH] (MVP §12 L916, L967) |
