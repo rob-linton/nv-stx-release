@@ -22,8 +22,9 @@ pub use namespace::{
 };
 mod bucket;
 pub use bucket::{
-    BucketEncryptionProfile, BucketTransformConfig, CanonicalSettings, CreateTransforms,
-    EncryptedProfile, EncryptionMode, KeyAuthorityRef, ResolvedTransforms, reuse_compatible,
+    BUCKET_ENCRYPTION_PROFILE_CODE, BUCKET_ENCRYPTION_PROFILE_VERSION, BucketEncryptionProfile,
+    BucketTransformConfig, CanonicalSettings, CreateTransforms, EncryptedProfile, EncryptionMode,
+    KeyAuthorityRef, ResolvedTransforms, reuse_compatible,
 };
 
 /// A profile identifier such as `trusted-infrastructure` or `kms-custody-dedicated-dpu`.
