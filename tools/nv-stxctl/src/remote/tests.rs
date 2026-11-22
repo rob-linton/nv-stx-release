@@ -1692,6 +1692,19 @@ fn cli_calls_resolve_to_their_operations() {
                 ),
             ),
         ),
+        // S2.19: the usage verbs' GETs
+        (
+            "tenant usage show",
+            get(Command::Inventory(Inventory::TenantUsage {
+                tenant: tenant_text(),
+            })),
+        ),
+        (
+            "namespace usage show",
+            get(Command::Inventory(Inventory::NamespaceUsage {
+                namespace: namespace_text(),
+            })),
+        ),
         // S2.19 slice 16: the time policy, bucket integrity and backup policy verbs, as run builds them
         ("system time-policy show", get(Command::TimePolicyShow)),
         (
