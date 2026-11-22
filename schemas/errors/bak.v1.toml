@@ -13,6 +13,8 @@ x-nv-stx-seam-version = "1.0"
 #   repository object's digest, header CRC, field rules or signed trailer do not verify (S4.18 task 3; the
 #   `nv_stx_backup::container` codec); CP-005's verify job, restore and import raise it from the same function later.
 #   Effect `none`: verification reads and writes nothing.
+# - Ordinals 19 BAK_TRUST_CLASS_MISMATCH and 21 BAK_TARGET_NOT_ADMITTED (S4.18 T4-2): the restore validation's V3 and
+#   V6 refusals (`nv_stx_backup::restore::ValidationCode`); 19 is also the import admission's I3 refusal (T5-2).
 # - Ordinals 6 BAK_SCOPE_MISMATCH, 18 BAK_SCHEMA_UNSUPPORTED and 24 BAK_RESTORE_STATE_CONFLICT (S4.18 T4-1; nv-stx's
 #   SEAM-20 ruling R6 of 21 November 2026): the restore plan's V2 and V4 refusals (`nv_stx_backup::restore::PlanCode`)
 #   and the one-open-restore and abort transitions of CP-019's restore transactions. Retry `no`, no per-code HTTP
@@ -106,8 +108,49 @@ status         = "active"
 since          = "1.0"
 source         = "[PROPOSED] SEAM-24 §6.1 row 18 (unsupported_feature, no), §3.14.3 V4 and INV-BAK-09 (nothing unknown is read as a default); SEAM-20 §3.5 domain 0x18"
 
+# - Ordinal 19, BAK_TRUST_CLASS_MISMATCH, the nineteenth §6.1 code, raised by two kernel checks:
+#   - restore validation V3 (S4.18 T4-2; `nv_stx_backup::restore::check_validation`): the backup's profile version is
+#     not the target namespace's, or the target is not a TrustedInfrastructure (baseline) namespace (the SEAM-24
+#     owner's ruling R-b of 22 November 2026); the restore is written Failed with this code;
+#   - the destination kernel's import admission at I3 when the trust-class transition is not baseline -> baseline
+#     (S4.18 T5-2; `nv_stx_backup::import::admit`): baseline -> confidential needs the confidential layer's admission,
+#     confidential -> baseline is refused (OD-BAK-24).
+[[code]]
+name           = "BAK_TRUST_CLASS_MISMATCH"
+ordinal        = 19
+kind           = "unsupported_feature"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "bak.trust_class_mismatch"
+message        = "The trust class or profile transition is not admitted for this restore or import."
+status         = "active"
+since          = "1.0"
+source         = "[ARCH] no automatic downgrade into an ordinary namespace (CONF §14 C6 L589; CONF §15.3 L635); SEAM-24 §3.14.3 V3, §3.16 I3 and §6.1 row 19 (unsupported_feature, no); OD-BAK-24; SEAM-20 §3.5 domain 0x18"
+
+# - Ordinal 21, BAK_TARGET_NOT_ADMITTED, the twenty-first §6.1 code: restore validation V6 (S4.18 T4-2,
+#   `nv_stx_backup::restore::check_validation`) when nv-stx-storage's own `admitted_now()` is false (the SEAM-24 owner's
+#   ruling R-d of 22 November 2026; CP-005's admission through its session comes in T4-3). Nothing is written: the
+#   restore stays Planned, and a validate after the admission returns may pass. Ordinal 20 stays open for §6.1's
+#   twentieth code.
+[[code]]
+name           = "BAK_TARGET_NOT_ADMITTED"
+ordinal        = 21
+kind           = "permission_denied"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "bak.target_not_admitted"
+message        = "The restore target lacks current admission."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED] SEAM-24 §6.1 row 21 (permission_denied, after_change), §3.14.3 V6 and INV-BAK-24; SEAM-20 §3.5 domain 0x18"
+
 # - Ordinal 24, BAK_RESTORE_STATE_CONFLICT, the twenty-fourth §6.1 code: a restore create while another restore of the
-#   namespace is not terminal, or an abort of a restore that is over (S4.18 T4-1, SEAM-24 §3.14.2, INV-BAK-12).
+#   namespace is not terminal, or an abort of a restore that is over (S4.18 T4-1, SEAM-24 §3.14.2, INV-BAK-12). S4.18
+#   T4-2 raises it too: a validate of a restore that is not Planned, or whose plan digest changed; a start of a restore
+#   that is neither Validated nor Staging; and a staging write whose stage fence is stale (another generation, another
+#   plan digest, or a restore no longer Staging: the SEAM-24 owner's ruling R-c, a stale writer stops).
 [[code]]
 name           = "BAK_RESTORE_STATE_CONFLICT"
 ordinal        = 24

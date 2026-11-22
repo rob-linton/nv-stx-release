@@ -2648,6 +2648,80 @@ fn s418_t41_a_restore_inner_operation_is_relayed_only_inside_its_own_route() {
     }
 }
 
+/// S4.18 T4-2 (the restore binding, extended to validate and start). ALLOW: inside the validate the one
+/// `metadata.restore.validate`, inside the start the one `metadata.restore.start`, each relayed byte for byte under
+/// origin `(0x0101, "cp-005", digest)`. DENY (violation, nothing relayed): the other's inner operation, the abort's,
+/// the create's and the get's inside either, and either inner operation inside the abort, the create and the backup
+/// create.
+#[test]
+fn s418_t42_a_restore_validate_or_start_is_relayed_only_inside_its_own_route() {
+    let validate = row_as(ProviderRole::Backup, dispatch::OPERATION_RESTORES_VALIDATE);
+    let start = row_as(ProviderRole::Backup, dispatch::OPERATION_RESTORES_START);
+    let abort = row_as(ProviderRole::Backup, dispatch::OPERATION_RESTORES_ABORT);
+    let create = row_as(ProviderRole::Backup, dispatch::OPERATION_RESTORES_CREATE);
+    let backups = row_as(ProviderRole::Backup, dispatch::OPERATION_BACKUPS_CREATE);
+    for (row, op) in [
+        (validate, dispatch::OPERATION_RESTORE_VALIDATE),
+        (start, dispatch::OPERATION_RESTORE_START),
+    ] {
+        let nested = metadata_of(&outer_for(row), op);
+        let (r, h, s) = run_nested(
+            row,
+            dispatch::METHOD_METADATA_DISPATCH,
+            nested.encode_to_vec(),
+            stored(),
+        );
+        assert!(r.is_ok(), "{op}: {r:?}");
+        assert!(
+            matches!(
+                h.relayed.lock().unwrap().as_slice(),
+                [NestedAnswer::Respond(Ok(_))]
+            ),
+            "{op}"
+        );
+        let f = s.forwards.lock().unwrap();
+        let [(_, _, bytes, origin)] = f.as_slice() else {
+            panic!("{op}: {}", f.len())
+        };
+        assert_eq!(bytes, &nested.encode_to_vec(), "{op}");
+        assert_eq!(
+            (origin.provider_code, origin.provider.as_str()),
+            (0x0101, "cp-005")
+        );
+    }
+    for (row, op) in [
+        (validate, dispatch::OPERATION_RESTORE_START),
+        (validate, dispatch::OPERATION_RESTORE_ABORT),
+        (validate, dispatch::OPERATION_RESTORE_CREATE),
+        (validate, dispatch::OPERATION_RESTORE_GET),
+        (start, dispatch::OPERATION_RESTORE_VALIDATE),
+        (start, dispatch::OPERATION_RESTORE_ABORT),
+        (start, dispatch::OPERATION_RESTORE_GET),
+        (abort, dispatch::OPERATION_RESTORE_VALIDATE),
+        (abort, dispatch::OPERATION_RESTORE_START),
+        (create, dispatch::OPERATION_RESTORE_VALIDATE),
+        (create, dispatch::OPERATION_RESTORE_START),
+        (backups, dispatch::OPERATION_RESTORE_VALIDATE),
+        (backups, dispatch::OPERATION_RESTORE_START),
+    ] {
+        let (_, h, s) = run_nested(
+            row,
+            dispatch::METHOD_METADATA_DISPATCH,
+            metadata_of(&outer_for(row), op).encode_to_vec(),
+            stored(),
+        );
+        assert!(
+            matches!(
+                h.relayed.lock().unwrap().as_slice(),
+                [NestedAnswer::Violation(_)]
+            ),
+            "{} / {op}",
+            row.operation.0
+        );
+        assert!(s.forwards.lock().unwrap().is_empty(), "{op}");
+    }
+}
+
 /// S4.18 T5-1 (the backup routes' binding, extended to the export routes). ALLOW: inside the export the one
 /// `metadata.backup.export`, inside the export get the one `metadata.backup.export_get`, each relayed byte for byte
 /// under origin `(0x0101, "cp-005", digest)`. DENY (violation, nothing relayed): the other export route's inner

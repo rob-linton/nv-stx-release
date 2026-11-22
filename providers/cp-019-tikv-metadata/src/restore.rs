@@ -21,10 +21,33 @@
 //!    `0x0B` record written naming the restore (status 202).
 //!
 //! **Abort** ([`TikvAuthority::abort_restore`]), in one transaction: the idempotency replay as above; the record
-//! (absent: `ERR_CONCEALED_NOT_FOUND`) moves `Planned` → `Aborted` by compare-and-set, a terminal one is
-//! `BAK_RESTORE_STATE_CONFLICT`; the head is cleared by compare-and-set when it names this restore; the caller's audit
-//! row (`bak.restore.aborted`) and the `0x0B` record (status 200) commit with it.
+//! (absent: `ERR_CONCEALED_NOT_FOUND`) moves `Planned`, `Validated` or `Staging` (S4.18 T4-2) → `Aborted` by
+//! compare-and-set, a terminal one is `BAK_RESTORE_STATE_CONFLICT`; the head is cleared by compare-and-set when it names
+//! this restore; the caller's audit row (`bak.restore.aborted`) and the `0x0B` record (status 200) commit with it.
+//! Nothing is staged before T4-3, so an abort discards nothing.
+//!
+//! **Validate** ([`TikvAuthority::validate_restore`], S4.18 T4-2), in one transaction: the idempotency replay; the
+//! record (absent: concealed) must be `Planned` and still bound to the plan digest the caller validated (another
+//! state or digest: `BAK_RESTORE_STATE_CONFLICT`, nothing written). The caller's outcome is written by compare-and-set:
+//! `Validated` (the head untouched), unless the same-cluster cross-check of step 4 above no longer holds, which writes
+//! `Failed{BAK_REPOSITORY_INTEGRITY}`; or the caller's own `Failed{code}`. A `Failed` restore clears the head by
+//! compare-and-set as abort does. The caller's audit row (`bak.restore.validated` or `.failed`, by
+//! [`ValidatedFacts::state`]) and the `0x0B` record (status 200) commit with it.
+//!
+//! **Start** ([`TikvAuthority::start_restore`], S4.18 T4-2; the SEAM-24 owner's ruling R-a), in one transaction: the
+//! idempotency replay (a replay never moves the generation); the record (absent: concealed) moves `Validated` →
+//! `Staging` at stage generation 1, whose head must name it (else `MD_VALUE_MALFORMED`), or `Staging(g)` →
+//! `Staging(g + 1)` by compare-and-set at the revision read (a resume, fencing every writer of `g`); any other state is
+//! `BAK_RESTORE_STATE_CONFLICT`. The caller's `bak.restore.started` row and the `0x0B` record (status 202) commit with
+//! it.
+//!
+//! **Stage fence** ([`check_stage`], for T4-3's staging writers): inside the writer's own transaction, the record read
+//! for update must be `Staging` at the fence's generation and plan digest; anything else is
+//! `BAK_RESTORE_STATE_CONFLICT` (ruling R-c: a stale writer stops, it never refreshes).
 
+use core::num::NonZeroU64;
+
+use nv_stx_backup::restore::{RestoreState, StageFence};
 use nv_stx_errors::{NvStxError, bak, err, md};
 use nv_stx_metadata::authority::{
     BackupPolicyKey, CheckpointKey, GuardedTxn, IdempotencyRecordKey, MdError, MetadataAuthority,
@@ -85,12 +108,72 @@ impl<F: FnOnce(&AbortedFacts) -> Result<(OutboxEventDraft, [u8; 16]), MdError> +
 {
 }
 
-/// The answer of a create or an abort.
+/// What the caller's audit row of a validate names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidatedFacts {
+    pub restore: RestoreId,
+    /// `Validated` (`bak.restore.validated`) or `Failed` (`bak.restore.failed`), as written.
+    pub state: RestoreRecordState,
+    pub policy: BackupPolicyId,
+    pub resolved_seq: u64,
+    /// The failure's code name when `Failed`, else empty.
+    pub failure_code: String,
+}
+
+/// What the caller's audit row of a start names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StartedFacts {
+    pub restore: RestoreId,
+    pub policy: BackupPolicyId,
+    /// The state the start left: `Validated` or `Staging`.
+    pub from: RestoreRecordState,
+    /// The stage generation written.
+    pub stage_generation: NonZeroU64,
+    /// The plan digest staging is bound to.
+    pub plan_digest: [u8; 32],
+}
+
+/// The caller's audit row of one validate (partition 0) and its 16-byte SEAM-18 event ID.
+pub trait ValidateAudit:
+    FnOnce(&ValidatedFacts) -> Result<(OutboxEventDraft, [u8; 16]), MdError> + Send
+{
+}
+impl<F: FnOnce(&ValidatedFacts) -> Result<(OutboxEventDraft, [u8; 16]), MdError> + Send>
+    ValidateAudit for F
+{
+}
+
+/// The caller's audit row of one start (partition 0) and its 16-byte SEAM-18 event ID.
+pub trait StartAudit:
+    FnOnce(&StartedFacts) -> Result<(OutboxEventDraft, [u8; 16]), MdError> + Send
+{
+}
+impl<F: FnOnce(&StartedFacts) -> Result<(OutboxEventDraft, [u8; 16]), MdError> + Send> StartAudit
+    for F
+{
+}
+
+/// The outcome the caller's validation reached (S4.18 T4-2): the plan re-checked and V3/V5/V6 passed, or the refusal it
+/// records. A V6 refusal is never passed here: it writes nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ValidateOutcome {
+    /// Every check passed; CP-019's same-cluster cross-check runs once more.
+    Validated,
+    /// The registered code name the record is written `Failed` with, and the unsupported items it lists.
+    Failed {
+        code: String,
+        unsupported: Vec<String>,
+    },
+}
+
+/// The answer of a create, an abort, a validate or a start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RestoreWritten {
     pub restore: RestoreId,
     /// The record's state as written (or, for a replay, as stored now).
     pub state: RestoreRecordState,
+    /// (T4-2) The record's stage generation as written (or, for a replay, as stored now).
+    pub stage_generation: u64,
     /// The audit row's outbox position.
     pub audit: OutboxPosition,
     pub audit_event_id: [u8; 16],
@@ -164,6 +247,75 @@ impl TikvAuthority {
     ) -> Result<RestoreWritten, MdError> {
         abort(self, scope, restore, idem, audit).await
     }
+
+    /// Writes a planned restore `Validated` or `Failed` (module docs "Validate", S4.18 T4-2).
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION`; `MD_VALUE_MALFORMED`; `ERR_CONCEALED_NOT_FOUND`; `ERR_IDEMPOTENCY_KEY_REUSED`;
+    /// `BAK_RESTORE_STATE_CONFLICT`; the audit closure's refusal; `MD_DEADLINE`; the store's class. Nothing is written on
+    /// any of them.
+    pub async fn validate_restore<F: ValidateAudit>(
+        &self,
+        scope: &MetadataScope,
+        ask: ValidateAsk,
+        idem: &ProfileIdempotency,
+        audit: F,
+    ) -> Result<RestoreWritten, MdError> {
+        validate(self, scope, ask, idem, audit).await
+    }
+
+    /// Moves a validated or staging restore to its next stage generation (module docs "Start", S4.18 T4-2).
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION`; `MD_VALUE_MALFORMED`; `ERR_CONCEALED_NOT_FOUND`; `ERR_IDEMPOTENCY_KEY_REUSED`;
+    /// `BAK_RESTORE_STATE_CONFLICT`; `DM_GENERATION_OVERFLOW`; the audit closure's refusal; `MD_DEADLINE`; the store's
+    /// class. Nothing is written on any of them.
+    pub async fn start_restore<F: StartAudit>(
+        &self,
+        scope: &MetadataScope,
+        restore: RestoreId,
+        idem: &ProfileIdempotency,
+        audit: F,
+    ) -> Result<RestoreWritten, MdError> {
+        start(self, scope, restore, idem, audit).await
+    }
+
+    /// The idempotent replay of `idem`'s key alone, read before a validate reads anything else (S4.18 T4-2; the T4-1
+    /// review's M1 for this route): `Some` answers the first request, `None` when the key is unused.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION`; `ERR_IDEMPOTENCY_KEY_REUSED`; `MD_VALUE_MALFORMED`; `MD_DEADLINE`; the store's class.
+    pub async fn restore_replay(
+        &self,
+        scope: &MetadataScope,
+        idem: &ProfileIdempotency,
+    ) -> Result<Option<RestoreWritten>, MdError> {
+        replay_only(self, scope, idem).await
+    }
+}
+
+/// [`TikvAuthority::restore_replay`] over any store: one read-only transaction, always rolled back.
+pub(crate) async fn replay_only<A: MetadataAuthority>(
+    store: &A,
+    scope: &MetadataScope,
+    idem: &ProfileIdempotency,
+) -> Result<Option<RestoreWritten>, MdError> {
+    restore_ns(scope, idem)?;
+    within(scope.deadline())?;
+    let mut txn = store
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let idem_key = IdempotencyRecordKey {
+        actor_id: *idem.actor.as_bytes(),
+        idem_key: idem_key_of(&idem.key_fingerprint),
+    };
+    let answer = match txn.get::<IdempotencyRecord>(&idem_key).await {
+        Ok(Some(prior)) => replay(&mut txn, &prior.record, idem).await.map(Some),
+        Ok(None) => Ok(None),
+        Err(e) => Err(e),
+    };
+    let _ = txn.rollback().await;
+    answer
 }
 
 /// Commits `staged` when it wrote, rolls back otherwise.
@@ -311,6 +463,7 @@ async fn stage_create<T: GuardedTxn, F: CreateAudit>(
     Ok(RestoreWritten {
         restore: key.restore,
         state,
+        stage_generation: record.stage_generation,
         audit: at,
         audit_event_id,
         replayed: false,
@@ -403,6 +556,7 @@ async fn replay<T: GuardedTxn>(
     Ok(RestoreWritten {
         restore,
         state: stored.record.state(),
+        stage_generation: stored.record.stage_generation,
         audit: OutboxPosition {
             partition,
             commit_order: r.audit_commit_order,
@@ -456,10 +610,14 @@ async fn stage_abort<T: GuardedTxn, F: AbortAudit>(
     };
     let mut record = row.record;
     let from = record.state();
-    // SEAM-24 INV-BAK-12: only a restore that is not over is aborted (promotion is forward-only; v1 stores Planned)
+    // SEAM-24 INV-BAK-12: only a restore that is not over is aborted (promotion is forward-only; v1 stores Planned,
+    // Validated and Staging, and nothing is staged before T4-3, so the abort discards nothing)
     if !matches!(
         from,
-        RestoreRecordState::Planning | RestoreRecordState::Planned
+        RestoreRecordState::Planning
+            | RestoreRecordState::Planned
+            | RestoreRecordState::Validated
+            | RestoreRecordState::Staging
     ) {
         return Err(conflict());
     }
@@ -494,8 +652,289 @@ async fn stage_abort<T: GuardedTxn, F: AbortAudit>(
     Ok(RestoreWritten {
         restore,
         state: RestoreRecordState::Aborted,
+        stage_generation: record.stage_generation,
         audit: at,
         audit_event_id,
         replayed: false,
     })
+}
+
+/// [`TikvAuthority::validate_restore`] over any store.
+pub(crate) async fn validate<A, F>(
+    store: &A,
+    scope: &MetadataScope,
+    ask: ValidateAsk,
+    idem: &ProfileIdempotency,
+    audit: F,
+) -> Result<RestoreWritten, MdError>
+where
+    A: MetadataAuthority,
+    F: ValidateAudit,
+{
+    let n = restore_ns(scope, idem)?;
+    if let ValidateOutcome::Failed { code, .. } = &ask.outcome
+        && !code_name(code)
+    {
+        return Err(malformed("a failed validate names no code"));
+    }
+    within(scope.deadline())?;
+    let mut txn = store
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let staged = stage_validate(&mut txn, scope, n, ask, idem, audit).await;
+    finish(txn, staged, "validate").await
+}
+
+/// What a validate writes: the restore, the plan digest the caller validated and its outcome.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidateAsk {
+    pub restore: RestoreId,
+    /// The record's plan digest as the caller read it and validated it.
+    pub plan_digest: [u8; 32],
+    pub outcome: ValidateOutcome,
+}
+
+/// Whether `code` has the SEAM-20 code-name shape `[A-Z][A-Z0-9_]{0,63}`.
+fn code_name(code: &str) -> bool {
+    let b = code.as_bytes();
+    b.first().is_some_and(u8::is_ascii_uppercase)
+        && b.len() <= 64
+        && b.iter()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_')
+}
+
+/// The id of `record`'s policy.
+fn policy_of(record: &RestoreRecord) -> Result<BackupPolicyId, MdError> {
+    BackupPolicyId::from_bytes(id16(&record.policy_id, "restore policy_id")?)
+        .map_err(|_| malformed("restore policy_id is not a BackupPolicyId"))
+}
+
+/// Clears the namespace's head by compare-and-set when it names `restore`.
+async fn free_head<T: GuardedTxn>(
+    txn: &mut T,
+    n: NamespaceId,
+    restore: RestoreId,
+) -> Result<(), MdError> {
+    let head_key = RestoreHeadKey { namespace: n };
+    if let Some(h) = txn.get_for_update::<RestoreHead>(&head_key).await?
+        && h.record.open.as_deref() == Some(restore.as_bytes().as_slice())
+    {
+        txn.put_if_revision(&head_key, &RestoreHead { open: None }, Some(h.revision))?;
+    }
+    Ok(())
+}
+
+async fn stage_validate<T: GuardedTxn, F: ValidateAudit>(
+    txn: &mut T,
+    scope: &MetadataScope,
+    n: NamespaceId,
+    ask: ValidateAsk,
+    idem: &ProfileIdempotency,
+    audit: F,
+) -> Result<RestoreWritten, MdError> {
+    let idem_key = IdempotencyRecordKey {
+        actor_id: *idem.actor.as_bytes(),
+        idem_key: idem_key_of(&idem.key_fingerprint),
+    };
+    // SEAM-20 INV-ERR-24: a key already used answers its first validate, or refuses a changed request
+    if let Some(prior) = txn.get::<IdempotencyRecord>(&idem_key).await? {
+        return replay(txn, &prior.record, idem).await;
+    }
+    let key = RestoreRecordKey {
+        restore: ask.restore,
+    };
+    // SEAM-03 INV-MD-05: another namespace's restore is not under this key: the same answer as none
+    let Some(row) = txn.get_for_update::<RestoreRecord>(&key).await? else {
+        return Err(concealed());
+    };
+    let mut record = row.record;
+    // SEAM-24 INV-BAK-07: only a Planned restore still bound to the plan the caller validated is validated
+    if record.state() != RestoreRecordState::Planned
+        || record.plan_digest.as_slice() != ask.plan_digest.as_slice()
+    {
+        return Err(conflict());
+    }
+    let policy = policy_of(&record)?;
+    match ask.outcome {
+        ValidateOutcome::Validated if accepted_here(txn, &record).await? => {
+            record.state = RestoreRecordState::Validated as i32;
+        }
+        // SEAM-24 INV-BAK-07: (V1, same cluster) a checkpoint no longer this cluster's accepted one fails the restore
+        ValidateOutcome::Validated => {
+            record.state = RestoreRecordState::Failed as i32;
+            CODE_REPOSITORY_INTEGRITY.clone_into(&mut record.failure_code);
+        }
+        ValidateOutcome::Failed { code, unsupported } => {
+            record.state = RestoreRecordState::Failed as i32;
+            record.failure_code = code;
+            if !unsupported.is_empty() {
+                record
+                    .dependencies
+                    .get_or_insert_with(Default::default)
+                    .unsupported_schemas = unsupported;
+            }
+        }
+    }
+    let state = record.state();
+    // SEAM-03 INV-MD-12: the record by compare-and-set at the revision read; a failed restore frees the head
+    txn.put_if_revision(&key, &record, Some(row.revision))?;
+    if state == RestoreRecordState::Failed {
+        free_head(txn, n, ask.restore).await?;
+    }
+    // SEAM-18 INV-TEL-02: the request's T1 audit row commits with the record or not at all
+    let (draft, audit_event_id) = audit(&ValidatedFacts {
+        restore: ask.restore,
+        state,
+        policy,
+        resolved_seq: record.resolved_seq,
+        failure_code: record.failure_code.clone(),
+    })?;
+    let at = emit_one(txn, draft).await?;
+    put_idempotency(
+        txn,
+        scope,
+        &idem_key,
+        idem,
+        200,
+        ask.restore,
+        audit_event_id,
+        at,
+    )?;
+    Ok(RestoreWritten {
+        restore: ask.restore,
+        state,
+        stage_generation: record.stage_generation,
+        audit: at,
+        audit_event_id,
+        replayed: false,
+    })
+}
+
+/// [`TikvAuthority::start_restore`] over any store.
+pub(crate) async fn start<A, F>(
+    store: &A,
+    scope: &MetadataScope,
+    restore: RestoreId,
+    idem: &ProfileIdempotency,
+    audit: F,
+) -> Result<RestoreWritten, MdError>
+where
+    A: MetadataAuthority,
+    F: StartAudit,
+{
+    let n = restore_ns(scope, idem)?;
+    within(scope.deadline())?;
+    let mut txn = store
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let staged = stage_start(&mut txn, scope, n, restore, idem, audit).await;
+    finish(txn, staged, "start").await
+}
+
+async fn stage_start<T: GuardedTxn, F: StartAudit>(
+    txn: &mut T,
+    scope: &MetadataScope,
+    n: NamespaceId,
+    restore: RestoreId,
+    idem: &ProfileIdempotency,
+    audit: F,
+) -> Result<RestoreWritten, MdError> {
+    let idem_key = IdempotencyRecordKey {
+        actor_id: *idem.actor.as_bytes(),
+        idem_key: idem_key_of(&idem.key_fingerprint),
+    };
+    // SEAM-20 INV-ERR-24: a key already used answers its first start and never moves the generation again (R-a)
+    if let Some(prior) = txn.get::<IdempotencyRecord>(&idem_key).await? {
+        return replay(txn, &prior.record, idem).await;
+    }
+    let key = RestoreRecordKey { restore };
+    // SEAM-03 INV-MD-05: another namespace's restore is not under this key: the same answer as none
+    let Some(row) = txn.get_for_update::<RestoreRecord>(&key).await? else {
+        return Err(concealed());
+    };
+    let mut record = row.record;
+    let from = record.state();
+    match from {
+        RestoreRecordState::Validated => {
+            // SEAM-24 INV-BAK-12: a validated restore holds the namespace's head; one that does not is corrupt
+            let head = txn
+                .get::<RestoreHead>(&RestoreHeadKey { namespace: n })
+                .await?;
+            if head.and_then(|h| h.record.open).as_deref() != Some(restore.as_bytes().as_slice()) {
+                return Err(malformed(
+                    "a validated restore is not the namespace's open restore",
+                ));
+            }
+        }
+        RestoreRecordState::Staging => {}
+        _ => return Err(conflict()),
+    }
+    let policy = policy_of(&record)?;
+    let plan_digest = <[u8; 32]>::try_from(record.plan_digest.as_slice())
+        .map_err(|_| malformed("restore plan_digest is not 32 bytes"))?;
+    // SEAM-24 INV-BAK-12: (ruling R-a) every start moves to a fresh generation, fencing every writer of the old one
+    let generation = nv_stx_backup::restore::next_stage_generation(record.stage_generation)
+        .map_err(MdError::from)?;
+    record.state = RestoreRecordState::Staging as i32;
+    record.stage_generation = generation.get();
+    // SEAM-03 INV-MD-12: by compare-and-set at the revision read: two concurrent starts never both commit
+    txn.put_if_revision(&key, &record, Some(row.revision))?;
+    // SEAM-18 INV-TEL-02: bak.restore.started commits with the Staging record or not at all
+    let (draft, audit_event_id) = audit(&StartedFacts {
+        restore,
+        policy,
+        from,
+        stage_generation: generation,
+        plan_digest,
+    })?;
+    let at = emit_one(txn, draft).await?;
+    put_idempotency(
+        txn,
+        scope,
+        &idem_key,
+        idem,
+        202,
+        restore,
+        audit_event_id,
+        at,
+    )?;
+    Ok(RestoreWritten {
+        restore,
+        state: RestoreRecordState::Staging,
+        stage_generation: generation.get(),
+        audit: at,
+        audit_event_id,
+        replayed: false,
+    })
+}
+
+/// The stage fence (module docs "Stage fence"): inside `txn`, whose scope is the restore's namespace, the restore must be
+/// `Staging` at `fence`'s generation and plan digest. T4-3's staging writers call it before every write.
+///
+/// # Errors
+/// `BAK_RESTORE_STATE_CONFLICT` for a stale or foreign fence (an absent record included); the store's class.
+pub async fn check_stage<T: GuardedTxn>(txn: &mut T, fence: &StageFence) -> Result<(), MdError> {
+    let row = txn
+        .get_for_update::<RestoreRecord>(&RestoreRecordKey {
+            restore: fence.restore,
+        })
+        .await?;
+    // SEAM-24 INV-BAK-12: (ruling R-c) a stale writer stops: only the record's own generation and plan are current
+    let current = row.is_some_and(|r| {
+        let digest = <[u8; 32]>::try_from(r.record.plan_digest.as_slice()).ok();
+        r.record.state() == RestoreRecordState::Staging
+            && digest.is_some_and(|d| {
+                fence.is_current(RestoreState::Staging, r.record.stage_generation, &d)
+            })
+    });
+    if current {
+        Ok(())
+    } else {
+        tracing::warn!(
+            restore = %fence.restore.to_text(),
+            generation = fence.generation.get(),
+            "cp-019: a stale stage fence was refused"
+        );
+        Err(conflict())
+    }
 }

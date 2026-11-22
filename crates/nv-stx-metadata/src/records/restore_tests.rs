@@ -221,9 +221,18 @@ fn t41_restore_record_v1_rules_are_refused() {
             },
         ),
         (
-            "Validated (a later slice's)",
+            "Staged (a later slice's)",
             RestoreRecord {
-                state: RestoreRecordState::Validated as i32,
+                state: RestoreRecordState::Staged as i32,
+                stage_generation: 1,
+                ..p()
+            },
+        ),
+        (
+            "Verified (a later slice's)",
+            RestoreRecord {
+                state: RestoreRecordState::Verified as i32,
+                stage_generation: 1,
                 ..p()
             },
         ),
@@ -329,4 +338,103 @@ fn t41_restore_head_under_another_namespace_is_refused() {
     assert_eq!(r.self_key_in(&a).unwrap(), Some(key.clone()));
     r.restore_id = vec![0xD7; 16];
     assert_ne!(r.self_key_in(&a).unwrap(), Some(key));
+}
+
+/// S4.18 T4-2 ALLOW: Validated (generation 0) and Staging (generation ≥ 1) are stored, and a Failed or Aborted restore
+/// keeps whatever generation it reached.
+#[test]
+fn t42_validated_and_staging_are_stored() {
+    let validated = RestoreRecord {
+        state: RestoreRecordState::Validated as i32,
+        ..planned()
+    };
+    round_trip(&validated);
+    for g in [1, 2, u64::MAX] {
+        round_trip(&RestoreRecord {
+            state: RestoreRecordState::Staging as i32,
+            stage_generation: g,
+            ..planned()
+        });
+        round_trip(&RestoreRecord {
+            state: RestoreRecordState::Aborted as i32,
+            stage_generation: g,
+            ..planned()
+        });
+        round_trip(&RestoreRecord {
+            stage_generation: g,
+            ..failed()
+        });
+    }
+    assert!(RestoreRecordState::Validated.stored_in_v1());
+    assert!(RestoreRecordState::Staging.stored_in_v1());
+    assert!(!RestoreRecordState::Staged.stored_in_v1());
+}
+
+/// S4.18 T4-2 DENY: Staging at generation 0, Validated or Planned at a non-zero generation, and Validated or Staging
+/// without the plan's checkpoint, manifest digest or plan digest are refused.
+#[test]
+fn t42_stage_generation_and_planned_fields_are_enforced() {
+    let validated = || RestoreRecord {
+        state: RestoreRecordState::Validated as i32,
+        ..planned()
+    };
+    let staging = || RestoreRecord {
+        state: RestoreRecordState::Staging as i32,
+        stage_generation: 1,
+        ..planned()
+    };
+    let cases: Vec<(&str, RestoreRecord)> = vec![
+        (
+            "staging at generation 0",
+            RestoreRecord {
+                stage_generation: 0,
+                ..staging()
+            },
+        ),
+        (
+            "validated at generation 1",
+            RestoreRecord {
+                stage_generation: 1,
+                ..validated()
+            },
+        ),
+        (
+            "planned at generation 2",
+            RestoreRecord {
+                stage_generation: 2,
+                ..planned()
+            },
+        ),
+        (
+            "validated without a plan digest",
+            RestoreRecord {
+                plan_digest: Vec::new(),
+                ..validated()
+            },
+        ),
+        (
+            "validated without a checkpoint",
+            RestoreRecord {
+                checkpoint_id: Vec::new(),
+                ..validated()
+            },
+        ),
+        (
+            "staging without a manifest digest",
+            RestoreRecord {
+                manifest_digest: Vec::new(),
+                ..staging()
+            },
+        ),
+        (
+            "staging with a failure code",
+            RestoreRecord {
+                failure_code: "BAK_X".into(),
+                ..staging()
+            },
+        ),
+    ];
+    for (what, r) in cases {
+        assert!(encode_body(&r).is_err(), "{what}");
+    }
 }

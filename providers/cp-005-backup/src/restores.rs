@@ -1,8 +1,10 @@
-//! S4.18 T4-1c: CP-005's handlers for the three restore routes (SEAM-24 §3.14.2, §3.18; SEAM-17 API-B22), each
-//! `ProductDispatch(Backup)` at cluster authority:
+//! S4.18 T4-1c and T4-2: CP-005's handlers for the five restore routes (SEAM-24 §3.14.2, §3.18; SEAM-17 API-B22),
+//! each `ProductDispatch(Backup)` at cluster authority:
 //! - `POST /v1/namespaces/{namespace_id}/restores` (`namespaces.restores.create`, audit code 149);
 //! - `GET /v1/namespaces/{namespace_id}/restores/{restore_id}` (`namespaces.restores.get`, a read, unaudited);
-//! - `POST /v1/namespaces/{namespace_id}/restores/{restore_id}/abort` (`namespaces.restores.abort`, audit code 150).
+//! - `POST /v1/namespaces/{namespace_id}/restores/{restore_id}/abort` (`namespaces.restores.abort`, audit code 150);
+//! - (T4-2) `POST .../restores/{restore_id}/validate` (`namespaces.restores.validate`, audit code 158) and
+//!   `POST .../restores/{restore_id}/start` (`namespaces.restores.start`, audit code 159).
 //!
 //! CP-005 judges the request; the plan and the record are the storage kernel's (the nv-stx5 ruling R1: storage reads,
 //! the kernel plans, CP-005's own `PlanRestore` comes with staging). Each route forwards exactly one inner request
@@ -16,6 +18,11 @@
 //! - **get** → `metadata.restore.get` with `{restore_id}`: storage's owner-checked read; its `200` passes through.
 //! - **abort** → `metadata.restore.abort` with `{restore_id}`: CP-019 moves a `Planned` restore to `Aborted` and frees
 //!   the namespace's restore slot; its `200` view passes through with its `audit_ref`.
+//! - **validate** → `metadata.restore.validate` with `{restore_id}`: storage re-reads the same three objects, the kernel
+//!   re-checks the plan and runs V3/V5/V6, and CP-019 writes the restore `Validated` or `Failed`; its `200` view passes
+//!   through with its `audit_ref`.
+//! - **start** → `metadata.restore.start` with `{restore_id}`: CP-019 moves the restore to `Staging` at its next stage
+//!   generation; its `202` view (no operation) passes through with its `audit_ref`.
 //!
 //! Order (each refusal forwards nothing): the target chain is exactly `[tenant, namespace]` and the agent filled fields
 //! 3, 4 and 14 (and 9 for the two mutations), else `ERR_MALFORMED_MESSAGE`; a caller of another tenant is the concealed
@@ -27,7 +34,7 @@
 //! - a `trust_anchor` that is not one P-256 SubjectPublicKeyInfo ([`crate::trust_anchor::Anchor::parse`]) is
 //!   `DM_MALFORMED_ENCODING`. The anchor is forwarded as hex DER; only its fingerprint is ever logged (condition (d)).
 //!
-//! The get's and abort's `restore_id` (field 6) that is no `RestoreId` is concealed.
+//! The `restore_id` (field 6) of the get, the abort, the validate and the start that is no `RestoreId` is concealed.
 //!
 //! A mutation's 2xx without this namespace's T1 audit reference (INV-MGT-12), or a create 202 naming no restore, is
 //! `ERR_OUTCOME_UNKNOWN`, never a success; a forward never sent is `ERR_DEPENDENCY_UNAVAILABLE` (nothing written); a
@@ -48,6 +55,10 @@ pub const OPERATION_CREATE: &str = dispatch::OPERATION_RESTORES_CREATE;
 pub const OPERATION_GET: &str = dispatch::OPERATION_RESTORES_GET;
 /// The abort route's operation.
 pub const OPERATION_ABORT: &str = dispatch::OPERATION_RESTORES_ABORT;
+/// (S4.18 T4-2) The validate route's operation.
+pub const OPERATION_VALIDATE: &str = dispatch::OPERATION_RESTORES_VALIDATE;
+/// (S4.18 T4-2) The start route's operation.
+pub const OPERATION_START: &str = dispatch::OPERATION_RESTORES_START;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -245,6 +256,27 @@ pub fn get(request: &DispatchRequest, forward: &dyn MetadataForward) -> Dispatch
 
 /// Handles one `POST /v1/namespaces/{namespace_id}/restores/{restore_id}/abort` (module docs).
 pub fn abort(request: &DispatchRequest, forward: &dyn MetadataForward) -> DispatchResponse {
+    keyed(request, forward, dispatch::OPERATION_RESTORE_ABORT, 200)
+}
+
+/// (S4.18 T4-2) Handles one `POST /v1/namespaces/{namespace_id}/restores/{restore_id}/validate` (module docs).
+pub fn validate(request: &DispatchRequest, forward: &dyn MetadataForward) -> DispatchResponse {
+    keyed(request, forward, dispatch::OPERATION_RESTORE_VALIDATE, 200)
+}
+
+/// (S4.18 T4-2) Handles one `POST /v1/namespaces/{namespace_id}/restores/{restore_id}/start` (module docs).
+pub fn start(request: &DispatchRequest, forward: &dyn MetadataForward) -> DispatchResponse {
+    keyed(request, forward, dispatch::OPERATION_RESTORE_START, 202)
+}
+
+/// One keyed mutation of one restore, no body: the inner `operation` with `{restore_id}`, its `status` with this
+/// namespace's T1 audit reference passed through (module docs).
+fn keyed(
+    request: &DispatchRequest,
+    forward: &dyn MetadataForward,
+    operation: &str,
+    status: u32,
+) -> DispatchResponse {
     let a = match admitted(request) {
         Ok(a) => a,
         Err(r) => return r,
@@ -256,12 +288,12 @@ pub fn abort(request: &DispatchRequest, forward: &dyn MetadataForward) -> Dispat
         Ok(r) => r,
         Err(r) => return r,
     };
-    let abort = inner(
+    let mutation = inner(
         request,
-        dispatch::OPERATION_RESTORE_ABORT,
+        operation,
         &serde_json::json!({ "restore_id": restore.to_text() }),
     );
-    mutation_answer(&a, &fp, forward.forward(&abort), 200, false)
+    mutation_answer(&a, &fp, forward.forward(&mutation), status, false)
 }
 
 #[cfg(test)]
