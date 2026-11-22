@@ -197,6 +197,11 @@ impl PeerHealth {
         self.peers.get(node).map(|p| p.breaker)
     }
 
+    /// `node`'s counted failures in its breaker's current window (0 for an unknown node).
+    pub(crate) fn failures(&self, node: &NodeId) -> usize {
+        self.peers.get(node).map_or(0, |p| p.failures.len())
+    }
+
     /// How many breakers are not closed (the design's open-breaker count gauge, no node label).
     pub(crate) fn open_count(&self) -> usize {
         self.peers

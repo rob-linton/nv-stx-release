@@ -37,7 +37,7 @@ use nv_stx_identity::service_peer::{
 };
 use nv_stx_identity::tls::mgmt::KeyStoreTlsKey;
 use nv_stx_rpc::frame::{DecodeLimits, HARD_MAX_FRAME_BODY, HEADER_LEN, StreamDecoder};
-use nv_stx_rpc::machine::{Session, SessionConfig};
+use nv_stx_rpc::machine::Session;
 use nv_stx_rpc::session::Side;
 use nv_stx_transport::local_ipc::seqpacket::SeqpacketError;
 use nv_stx_types::id::ClusterId;
@@ -545,7 +545,7 @@ fn serve_tcp(
     };
     let mut conn = Conn {
         sock: wire,
-        session: Session::new(Side::Acceptor, SessionConfig::default(), 0),
+        session: Session::new(Side::Acceptor, ctx.session_config, 0),
         started: Instant::now(),
         buf: Zeroizing::new(Vec::new()),
         reading_since: std::cell::Cell::new(None),

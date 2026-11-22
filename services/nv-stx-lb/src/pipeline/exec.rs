@@ -334,10 +334,16 @@ pub(crate) struct ExecFail {
     pub(crate) code: ErrorCode,
     /// Why, for the one log line (never a byte of a body).
     pub(crate) rule: &'static str,
+    /// The CommitId an `ERR_OUTCOME_UNKNOWN` after a permit is reconciled by (`Accepted`'s), when the lb holds one.
+    pub(crate) commit: Option<[u8; 16]>,
 }
 
 fn fail(code: ErrorCode, rule: &'static str) -> ExecFail {
-    ExecFail { code, rule }
+    ExecFail {
+        code,
+        rule,
+        commit: None,
+    }
 }
 
 /// D503: the rule of a GET whose storage session was lost before storage sent anything for it: its reservation could
@@ -363,6 +369,14 @@ impl ExecFail {
             fail(err::ERR_TRANSPORT_LOST, GET_LOST_BEFORE_ANSWER)
         } else {
             self
+        }
+    }
+
+    /// S1.16: this failure naming `commit` (a 16-byte CommitId) as what reconciles it; any other length names none.
+    fn reconciled_by(self, commit: Option<&[u8]>) -> ExecFail {
+        ExecFail {
+            commit: commit.and_then(|c| <[u8; 16]>::try_from(c).ok()),
+            ..self
         }
     }
 }
@@ -392,6 +406,11 @@ fn internal(rule: &'static str) -> ExecFail {
 /// with `Retry-After` (`relay::exec_err`), never `SlowDown`. Its retry is a new PUT with a new CommitId.
 pub(crate) const RECONCILE_FENCED: &str =
     "the reconcile fenced the PUT's commit after its permit: nothing was published";
+/// S1.16 (G4 PR-2): the rule of a permit-gated Complete (bit 27 negotiated) that storage answered with success before
+/// its `Accepted` and permit: a protocol violation, refused, never the Complete's answer.
+pub(crate) const COMPLETE_UNPERMITTED: &str =
+    "storage answered a permit-gated Complete with success before its Accepted";
+
 /// S1.16: at most this many `Reconcile` attempts settle one PutObject, each through a live session whose storage
 /// advertises bit 11 (note r3 §3.4).
 pub(crate) const RECONCILE_ATTEMPTS: u32 = 3;
@@ -417,15 +436,18 @@ pub(crate) fn uncertain_after_permit(f: &ExecFail) -> bool {
 }
 
 /// S1.16: the honest answer when no reconcile settled the outcome (no bit-11 session, every attempt failed, or a
-/// protocol violation): `ERR_OUTCOME_UNKNOWN`, as before the reconcile existed; never a guess.
-fn unknown_after(f: ExecFail, why: &'static str) -> ExecFail {
+/// protocol violation): `ERR_OUTCOME_UNKNOWN`, as before the reconcile existed; never a guess. It names `commit`, the
+/// CommitId the PUT or Complete was accepted under, as what reconciles it.
+fn unknown_after(f: ExecFail, commit: &[u8], why: &'static str) -> ExecFail {
     tracing::warn!(
         err.code = f.code.name(),
         rule = f.rule,
         why,
+        commit = %hex16(commit),
         "a PUT's outcome stays unknown"
     );
-    fail(err::ERR_OUTCOME_UNKNOWN, why)
+    // SEAM-20 INV-ERR-13: an unknown outcome names what reconciles it, the CommitId
+    fail(err::ERR_OUTCOME_UNKNOWN, why).reconciled_by(Some(commit))
 }
 
 /// S1.16: one `Reconcile` attempt in flight: its `ReconcileResult`, or why there is none.
@@ -479,11 +501,16 @@ pub(crate) async fn reconcile_put(
     let mut tried = 0u32;
     let settled = loop {
         if tried == RECONCILE_ATTEMPTS {
-            break Err(unknown_after(after, "every reconcile attempt failed"));
+            break Err(unknown_after(
+                after,
+                &ask.commit_id,
+                "every reconcile attempt failed",
+            ));
         }
         let Some(call) = peers.attempt(&header, ask) else {
             break Err(unknown_after(
                 after,
+                &ask.commit_id,
                 "no live storage session advertises reconcile.fence",
             ));
         };
@@ -494,7 +521,13 @@ pub(crate) async fn reconcile_put(
                 tracing::warn!(commit = %commit, attempt = tried, err.code = f.code.name(), rule = f.rule,
                     "a PUT's reconcile attempt failed");
             }
-            Err(_) => break Err(unknown_after(after, "the reconcile ran out of its budget")),
+            Err(_) => {
+                break Err(unknown_after(
+                    after,
+                    &ask.commit_id,
+                    "the reconcile ran out of its budget",
+                ));
+            }
         }
     };
     let result = match &settled {
@@ -520,11 +553,16 @@ fn judge(
             "storage answered Pending to a Reconcile with fence_if_unpublished: a protocol violation");
         return Err(unknown_after(
             after,
+            &ask.commit_id,
             "storage answered Pending after a fence",
         ));
     }
     if exec::validate_reconcile_result(r, true).is_err() {
-        return Err(unknown_after(after, "a ReconcileResult outside its shape"));
+        return Err(unknown_after(
+            after,
+            &ask.commit_id,
+            "a ReconcileResult outside its shape",
+        ));
     }
     match &r.outcome {
         Some(Outcome::Committed(o))
@@ -533,10 +571,15 @@ fn judge(
             Ok(Committed {
                 etag: o.etag.clone(),
                 public_version_id: o.public_version_id.clone(),
+                commit_id: o.commit_id.clone(),
             })
         }
         Some(Outcome::Fenced(_)) => Err(fail(err::ERR_DEPENDENCY_UNAVAILABLE, RECONCILE_FENCED)),
-        _ => Err(unknown_after(after, "a ReconcileResult for another commit")),
+        _ => Err(unknown_after(
+            after,
+            &ask.commit_id,
+            "a ReconcileResult for another commit",
+        )),
     }
 }
 
@@ -637,9 +680,16 @@ fn is_continued_complete(body: &proto::envelope::Body) -> bool {
     )
 }
 
-/// The `required` set of an EXEC request: `CORE_V1`, plus every feature the body cannot be served without.
-fn required_features(body: &proto::envelope::Body) -> FeatureSet {
+/// The `required` set of an EXEC request on a session that `negotiated` these features: `CORE_V1`, plus every feature
+/// the body cannot be served without.
+fn required_features(body: &proto::envelope::Body, negotiated: FeatureSet) -> FeatureSet {
     let mut required = FeatureSet::EMPTY.with(Feature::CORE_V1);
+    // SEAM-08 INV-RPC-05: (S1.16 G4 PR-2, note r3 §3.3 A1) a Complete on a session that negotiated bit 27
+    // `exec.complete-permit` requires it: storage then answers one Accepted and publishes only after the permit
+    // (`ExecClient::unary`); a session without bit 27 keeps the unary Complete. Bit 11 never gates a Complete.
+    if is_complete(body) && negotiated.contains(Feature::EXEC_COMPLETE_PERMIT) {
+        required = required.with(Feature::EXEC_COMPLETE_PERMIT);
+    }
     // SEAM-08 INV-RPC-05: a continued Complete requires bit 17, so a worker without it refuses the Dispatch
     // instead of publishing the first chunk alone
     if is_continued_complete(body) {
@@ -903,6 +953,9 @@ pub(crate) struct Committed {
     pub(crate) etag: Vec<u8>,
     /// The public version ID; empty for an unversioned bucket.
     pub(crate) public_version_id: Vec<u8>,
+    /// S1.16 (G4 PR-2): the commit's 16-byte CommitId (`CommittedOutcome.commit_id`), the `ReconcileRef` of an outcome
+    /// the lb cannot render (a reconciled copy with no ETag, `copy::copy_etag`).
+    pub(crate) commit_id: Vec<u8>,
 }
 
 /// The lb's exec client over its one storage session.
@@ -2097,7 +2150,7 @@ impl ExecClient {
             .forward(now, &HopReserve::STANDARD)
             .map_err(|_| fail(err::ERR_DEADLINE_EXCEEDED, "no budget left to forward"))?;
         // SEAM-08 INV-RPC-05: bits 17 and 18 required where the body needs them
-        let required = required_features(&body);
+        let required = required_features(&body, negotiated);
         let e = proto::Envelope {
             service: service::EXEC,
             method: m,
@@ -2336,7 +2389,10 @@ impl ExecClient {
                 &target,
                 px::target_identity::Kind::Put(_) | px::target_identity::Kind::Part(_)
             )
-            && !matches!(&target, px::target_identity::Kind::Complete(c) if c.continued);
+            && !matches!(&target, px::target_identity::Kind::Complete(c) if c.continued)
+            // S1.16 (G4 PR-2): a bit-27 Complete's half ends with its permit
+            && !(matches!(&target, px::target_identity::Kind::Complete(_))
+                && self.negotiated(Feature::EXEC_COMPLETE_PERMIT));
         // a PUT, a part or a GET carries a body; a DELETE and the other upload operations are unary
         let stream = matches!(
             target,
@@ -3276,8 +3332,10 @@ impl ExecClient {
     /// with END_STREAM (SEAM-08 §3.3), before it waits for the answer.
     ///
     /// S1.16 (G4 PR-1): an `IO_COMMIT_AMBIGUOUS` carrying the CommitId is reconciled through `pool` (fence = true), as a
-    /// PutObject's ([`reconcile_put`]). A lost session or timeout is still final here: the lb holds no CommitId for a
-    /// Complete until PR-2's `Accepted` (note r3 §3.3).
+    /// PutObject's ([`reconcile_put`]). (G4 PR-2, note r3 §3.3 A1) On a bit-27 session the Complete is permit-gated: after
+    /// its permit, a `Cancel`, lost session or timeout is reconciled by its `Accepted` CommitId too
+    /// ([`settle_complete`]), and a unary success is refused ([`COMPLETE_UNPERMITTED`]); a session without bit 27 keeps
+    /// the unary Complete, whose lost session stays final.
     pub(crate) async fn complete(
         &self,
         h: &MetaHeader,
@@ -3313,37 +3371,51 @@ impl ExecClient {
                 &mut ambiguous,
             )
             .await;
-        let done = match (done, ambiguous, pool) {
-            // SEAM-08 INV-RPC-07: (S1.16) storage's own ambiguous commit names its CommitId: reconciled, never replayed
-            (Err(f), Some(commit_id), Some(pool))
-                if f.code == nv_stx_errors::io::IO_COMMIT_AMBIGUOUS =>
-            {
-                let ask = px::Reconcile {
-                    commit_id,
-                    fence_if_unpublished: true,
-                    bucket,
-                    key,
-                    generation,
-                };
-                return match Box::pin(reconcile_put(pool, h, &ask, f)).await {
-                    // (note r3 §3.2) the Complete XML's empty-ETag form (no <ETag> element) is PR-2's rendering: until
-                    // then a reconciled Complete whose version is gone keeps its unknown outcome, never `<ETag></ETag>`
-                    Ok(c) if c.etag.is_empty() => Err(unknown_after(
-                        f,
-                        "a reconciled Complete whose version is gone (no ETag to render)",
-                    )),
-                    other => other,
-                };
-            }
-            (done, _, _) => done?,
-        };
+        let pool = pool.map(|p| p as &(dyn ReconcilePeers + Sync));
+        let done = settle_complete(pool, h, done, ambiguous, (bucket, key, generation)).await?;
         match done {
-            px::outcome::Kind::Committed(o) => Ok(Committed {
+            SettledComplete::Answered(px::outcome::Kind::Committed(o)) => Ok(Committed {
                 etag: o.etag,
                 public_version_id: o.public_version_id,
+                commit_id: o.commit_id,
             }),
-            _ => Err(internal("a Complete Completed outside its shape")),
+            SettledComplete::Reconciled(c) => Ok(c),
+            SettledComplete::Answered(_) => Err(internal("a Complete Completed outside its shape")),
         }
+    }
+
+    /// S1.16 (G4 PR-2, note r3 §3.3 A1): a gated Complete's first event `body` must be its `Accepted`; the lb then signs
+    /// its permit (`PermitComplete` for `upload_id` and `generation`, same key and issuer as a PUT's) and sends it on
+    /// `stream` with END_STREAM. `ambiguous` takes the `Accepted` CommitId before the permit goes out: from then an
+    /// uncertain ending is reconciled by it ([`settle_complete`]), never replayed.
+    async fn complete_gate(
+        &self,
+        h: &MetaHeader,
+        op: &mut Operation,
+        stream: &Stream,
+        body: &[u8],
+        (upload_id, generation): (Vec<u8>, Vec<u8>),
+        ambiguous: &mut Option<Vec<u8>>,
+    ) -> Result<(), ExecFail> {
+        let a = complete_accepted(op, body)?;
+        let key = self
+            .peer
+            .permit_key
+            .as_ref()
+            .ok_or_else(|| fail(err::ERR_UNSUPPORTED, "storage sent no permit key at HELLO"))?;
+        let permit = complete_permit(&self.peer, &h.scope, &a, upload_id, generation)?;
+        let Ok(Step::Send(events)) = op.complete_permit(permit, key) else {
+            return Err(internal(
+                "the Complete's permit could not be signed or bound",
+            ));
+        };
+        // SEAM-08 INV-RPC-07: from here the outcome may be storage's: reconciled by this CommitId, never replayed
+        *ambiguous = Some(a.commit_id);
+        let last = events.len().saturating_sub(1);
+        for (i, e) in events.into_iter().enumerate() {
+            send(stream, e, i == last, idle()).await?;
+        }
+        Ok(())
     }
 
     /// Reserve (write), then a unary `Dispatch` whose only answer is `Completed`, checked by `op`. `trailer` (a
@@ -3364,6 +3436,16 @@ impl ExecClient {
         let h = &held.header;
         let until = until(h.deadline);
         let complete = matches!(target, px::target_identity::Kind::Complete(_));
+        // S1.16 (G4 PR-2, note r3 §3.3 A1): a Complete on a bit-27 session is permit-gated (its Dispatch requires bit
+        // 27): storage's one Accepted names its CommitId, then the lb's permit ends the lb's half
+        let gated = match &target {
+            px::target_identity::Kind::Complete(c)
+                if self.negotiated(Feature::EXEC_COMPLETE_PERMIT) =>
+            {
+                Some((c.upload_id.clone(), c.generation.clone()))
+            }
+            _ => None,
+        };
         // S4.6 Object Lock slice 1: a GetObjectLegalHold is a read, paid from a Read grant (storage refuses a Write one)
         let class = match &target {
             px::target_identity::Kind::Metadata(m) if m.op == px::METADATA_OP_GET_LEGAL_HOLD => {
@@ -3379,18 +3461,38 @@ impl ExecClient {
         );
         let n = trailer.len();
         for (i, ev) in trailer.into_iter().enumerate() {
-            send(&stream.0, ev, i + 1 == n, until).await?;
+            send(&stream.0, ev, i + 1 == n && gated.is_none(), until).await?;
         }
         // a Complete's one transaction grows with its part count (about 37 s for 10,000 parts on b1), past the 30 s head
         // deadline: its answer is awaited for BODY_IDLE from here, while storage answers PING (a dead storage still ends
         // the session); a Complete that commits is never answered with a timeout
         let answer_by = if complete { until.max(idle()) } else { until };
-        match recv_until(&mut stream, answer_by).await? {
+        let mut frame =
+            recv_until(&mut stream, if gated.is_some() { until } else { answer_by }).await?;
+        // S1.16 (G4 PR-2): a gated Complete's Accepted (storage's refusal before it stays the terminal answer below)
+        let mut unpermitted = gated.is_some();
+        if let (Some(target), Inbound::Event { body, .. }) = (gated, &frame) {
+            // boxed: the gate's state stays out of every unary operation's future
+            Box::pin(self.complete_gate(h, &mut op, &stream.0, body, target, ambiguous)).await?;
+            unpermitted = false;
+            frame = recv_until(&mut stream, answer_by).await?;
+        }
+        match frame {
             Inbound::Response { body, .. } => {
-                if complete {
-                    *ambiguous = ambiguous_commit(&body);
+                // S1.16: storage's own ambiguous commit names its CommitId (a gated Complete's is the Accepted one)
+                if complete && let Some(commit) = ambiguous_commit(&body) {
+                    *ambiguous = Some(commit);
                 }
                 let c = completed(&body, "a unary operation")?;
+                // SEAM-08 INV-RPC-05: (S1.16 G4 PR-2) a Complete that required bit 27 succeeds only after its Accepted
+                // and permit: a unary success is a protocol violation, refused (fail closed), never taken as the
+                // Complete's answer and never a fallback to the unary flow
+                if unpermitted {
+                    tracing::error!(
+                        "storage answered a permit-gated Complete (bit 27) with success before its Accepted and permit: a protocol violation"
+                    );
+                    return Err(internal(COMPLETE_UNPERMITTED));
+                }
                 match op.on_completed(&c) {
                     Ok(Step::Done(kind)) => Ok(kind),
                     other => {
@@ -3402,12 +3504,124 @@ impl ExecClient {
             Inbound::Event { .. } => {
                 Err(internal("storage sent a stream event on a unary operation"))
             }
+            // SEAM-08 INV-RPC-07: (S1.16) after a gated Complete's permit the outcome is storage's: uncertain
+            // SEAM-20 INV-ERR-13: an unknown outcome names what reconciles it, the Complete's CommitId
+            Inbound::Cancel { .. } if ambiguous.is_some() => Err(fail(
+                err::ERR_OUTCOME_UNKNOWN,
+                "storage cancelled the Complete after its permit",
+            )
+            .reconciled_by(ambiguous.as_deref())),
             Inbound::Cancel { .. } => Err(fail(
                 err::ERR_CANCELLED,
                 "storage cancelled a unary operation",
             )),
         }
     }
+}
+
+/// S1.16: a Complete's answer `done`, settled. A failure that leaves the outcome to storage (`uncertain_after_permit`)
+/// with a CommitId the lb holds (`commit`: storage's `IO_COMMIT_AMBIGUOUS` one, or (G4 PR-2) a gated Complete's from its
+/// `Accepted`, once its permit was sent) is reconciled through `pool` by that CommitId and the `CompleteTarget`'s
+/// (`bucket`, `key`, `generation`), as a PutObject's ([`reconcile_put`]); never replayed. `committed` is the Complete's
+/// success (an empty ETag renders the result without `<ETag>`, note r3 §3.2), `fenced` the retryable 503. Every other
+/// answer passes through as before.
+///
+/// # Errors
+/// The reconcile's, or `done`'s own failure.
+pub(crate) async fn settle_complete(
+    pool: Option<&(dyn ReconcilePeers + Sync)>,
+    h: &MetaHeader,
+    done: Result<px::outcome::Kind, ExecFail>,
+    commit: Option<Vec<u8>>,
+    (bucket, key, generation): (Vec<u8>, Vec<u8>, Vec<u8>),
+) -> Result<SettledComplete, ExecFail> {
+    match (done, commit, pool) {
+        // SEAM-08 INV-RPC-07: (S1.16) an uncertain Complete names its CommitId: reconciled, never replayed
+        (Err(f), Some(commit_id), Some(pool)) if uncertain_after_permit(&f) => {
+            let ask = px::Reconcile {
+                commit_id,
+                fence_if_unpublished: true,
+                bucket,
+                key,
+                generation,
+            };
+            Box::pin(reconcile_put(pool, h, &ask, f))
+                .await
+                .map(SettledComplete::Reconciled)
+        }
+        (Err(f), Some(commit_id), None) if uncertain_after_permit(&f) => Err(unknown_after(
+            f,
+            &commit_id,
+            "no storage pool to reconcile through",
+        )),
+        (done, _, _) => done.map(SettledComplete::Answered),
+    }
+}
+
+/// S1.16: a settled Complete: storage's own answer, or the reconciled commit.
+#[derive(Debug)]
+pub(crate) enum SettledComplete {
+    /// Storage's `Completed` outcome.
+    Answered(px::outcome::Kind),
+    /// The reconcile's `committed`.
+    Reconciled(Committed),
+}
+
+/// S1.16 (G4 PR-2): a gated Complete's first event `body`, which must be its one `Accepted` (`op` checks its shape and
+/// order). Any other event stays a protocol violation, as on every unary operation.
+///
+/// # Errors
+/// `ERR_INTERNAL` for another event or an `Accepted` outside its shape or order; a body that does not decode.
+pub(crate) fn complete_accepted(op: &mut Operation, body: &[u8]) -> Result<px::Accepted, ExecFail> {
+    match event_of(body)? {
+        px::stream_event::Event::Accepted(a) => {
+            op.on_complete_accepted(&a)
+                .map_err(|_| internal("a Complete's Accepted outside its shape or order"))?;
+            Ok(a)
+        }
+        _ => Err(internal("storage sent a stream event on a unary operation")),
+    }
+}
+
+/// S1.16 (G4 PR-2): the unsigned permit of a gated Complete accepted as `a`: a `PermitComplete` naming its commit,
+/// `upload_id` and `generation`, with a Complete's body-less terms, issued by this lb (`peer.own`) under `scope`.
+///
+/// # Errors
+/// `ERR_INTERNAL` when no random permit ID could be drawn.
+pub(crate) fn complete_permit(
+    peer: &ExecPeer,
+    scope: &proto::EnvelopeScope,
+    a: &px::Accepted,
+    upload_id: Vec<u8>,
+    generation: Vec<u8>,
+) -> Result<px::FinalValidationPermit, ExecFail> {
+    Ok(px::FinalValidationPermit {
+        permit_id: random_vec(16)?,
+        tenant: scope.tenant.clone(),
+        namespace: scope.namespace.clone(),
+        target: Some(px::PermitTarget {
+            kind: Some(px::permit_target::Kind::Complete(px::PermitComplete {
+                commit_id: a.commit_id.clone(),
+                upload_id,
+                generation,
+            })),
+        }),
+        exec: a.exec.clone(),
+        actual_len: 0,
+        digest: Some(px::Digest {
+            alg: exec::DIGEST_SHA256,
+            value: exec::COMPLETE_PERMIT_SHA256.to_vec(),
+        }),
+        content_md5: exec::COMPLETE_PERMIT_MD5.to_vec(),
+        checksums: Vec::new(),
+        validated: 0,
+        // SEAM-08 INV-RPC-06: the issuer is the lb, the session peer storage verified at HELLO (as a PUT's)
+        issuer: Some(proto::InstanceRef {
+            instance_id: peer.own.id.as_bytes().to_vec(),
+            generation: peer.own.generation.get(),
+        }),
+        auth: None,
+    })
 }
 
 /// What a part's permit names besides its commit (SEAM-08 `PermitPart`).
@@ -3694,6 +3908,7 @@ impl PutStream {
             Ok(px::outcome::Kind::Committed(o)) => Ok(Committed {
                 etag: o.etag,
                 public_version_id: o.public_version_id,
+                commit_id: o.commit_id,
             }),
             Ok(_) => Err(internal("a PUT Completed that is not its commit")),
             Err(f) => {
@@ -3705,7 +3920,11 @@ impl PutStream {
                 drop(self);
                 match pool {
                     Some(pool) => Box::pin(reconcile_put(pool, &header, &ask, f)).await,
-                    None => Err(unknown_after(f, "no storage pool to reconcile through")),
+                    None => Err(unknown_after(
+                        f,
+                        &ask.commit_id,
+                        "no storage pool to reconcile through",
+                    )),
                 }
             }
         }
@@ -3854,10 +4073,12 @@ impl PutStream {
                 }
                 Inbound::Cancel { .. } => {
                     // SEAM-08 INV-RPC-07: after the permit the outcome is storage's; never replayed
+                    // SEAM-20 INV-ERR-13: an unknown outcome names what reconciles it, the Accepted CommitId
                     return Err(fail(
                         err::ERR_OUTCOME_UNKNOWN,
                         "storage cancelled the PUT after its permit",
-                    ));
+                    )
+                    .reconciled_by(self.op.commit_id()));
                 }
             }
         }
@@ -6116,7 +6337,8 @@ mod required_tests {
     /// so it never needs the bit.
     #[test]
     fn a_crc32c_put_requires_bit_18_and_a_sha256_put_does_not() {
-        let crc = required_features(&put_with(exec::DIGEST_CRC32C));
+        let all = FeatureSet::EMPTY.with(Feature::RECONCILE_FENCE);
+        let crc = required_features(&put_with(exec::DIGEST_CRC32C), all);
         assert_eq!(
             crc,
             FeatureSet::EMPTY
@@ -6126,7 +6348,7 @@ mod required_tests {
         let offer = crate::session::local_hello(crate::session::SessionKind::Exec).expect("offer");
         assert!(offer.offer.supported().contains(Feature::PERMIT_CRC32C));
         assert_eq!(
-            required_features(&put_with(exec::DIGEST_SHA256)),
+            required_features(&put_with(exec::DIGEST_SHA256), all),
             FeatureSet::EMPTY.with(Feature::CORE_V1)
         );
     }

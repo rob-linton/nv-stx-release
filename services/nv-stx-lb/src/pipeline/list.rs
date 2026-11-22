@@ -43,10 +43,10 @@ pub(super) struct List<'a> {
 }
 
 impl<C: MonotonicClock> Pipeline<C> {
-    /// One ListObjectsV2 page.
+    /// One ListObjectsV2 page, filled to max-keys over at most [`LIST_FILL_CALLS`] C2 `ListObjects` calls (S6.28).
     ///
     /// # Errors
-    /// [`S3Error`]: a token CP-019 could not have sealed (`MD_TOKEN_INVALID`), the C2 refusal by
+    /// [`S3Error`]: a token CP-019 could not have sealed (`MD_TOKEN_INVALID`), any call's C2 refusal by
     /// [`crate::meta::MetaError::list_code`], or a page `list_document` refuses.
     pub(super) async fn list(&self, l: List<'_>) -> Result<S3Response, S3Error> {
         // SEAM-07 INV-S3-13: a token longer than any sealed envelope is the one token refusal, before any call
@@ -61,7 +61,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             scope: envelope_scope(&l.scope, &l.decided.view),
             ..l.header.clone()
         };
-        let req = ListObjects {
+        let mut req = ListObjects {
             // SEAM-02 INV-DM-09: the context comes from the authority and the accepted decision, never the request
             ctx: LbVerifiedContext {
                 endpoint: l.ev.endpoint,
@@ -84,24 +84,68 @@ impl<C: MonotonicClock> Pipeline<C> {
             encoding_url: l.args.encoding_url,
             versions: None,
         };
-        let a = self.meta.list_objects(&eh, &req).await.map_err(|e| {
-            tracing::debug!(class = e.class(), "ListObjects refused");
-            S3Error::code(e.list_code())
-        })?;
+        // S6.28 short pages: one C2 answer holds at most CP-019's items budget (about 375 warp-sized keys), so a
+        // truncated answer short of max-keys is continued with CP-019's own token, at most LIST_FILL_CALLS calls
+        // within LIST_FILL_BUDGET. The S3 page's truncation and token are the last call's; any call's refusal fails
+        // the request, never a partial page answered as a success
+        let started = Instant::now();
+        let mut c2 = Duration::ZERO;
+        let mut calls: u32 = 0;
+        let mut entries: Vec<ListV2Entry> = Vec::new();
+        let mut common_prefixes: Vec<Vec<u8>> = Vec::new();
+        let (is_truncated, next_continuation) = loop {
+            calls = calls.saturating_add(1);
+            let at = Instant::now();
+            let answer = self.meta.list_objects(&eh, &req).await;
+            c2 = c2.saturating_add(at.elapsed());
+            let a = answer.map_err(|e| {
+                tracing::debug!(class = e.class(), calls, "ListObjects refused");
+                S3Error::code(e.list_code())
+            })?;
+            entries.extend(a.entries.into_iter().map(|e| ListV2Entry {
+                key: e.key,
+                size: e.logical_length,
+                etag: e.etag,
+                last_modified_ms: e.last_modified_ms,
+            }));
+            // a prefix that ended one answer is resumed after (strinc), so it never starts the next; deduped anyway
+            for p in a.common_prefixes {
+                if !common_prefixes.contains(&p) {
+                    common_prefixes.push(p);
+                }
+            }
+            let items = u16::try_from(entries.len().saturating_add(common_prefixes.len()))
+                .unwrap_or(u16::MAX);
+            match a.next_continuation {
+                Some(next)
+                    if a.is_truncated
+                        && items < l.args.max_keys
+                        && calls < LIST_FILL_CALLS
+                        && started.elapsed() < LIST_FILL_BUDGET =>
+                {
+                    // SEAM-07 INV-S3-13: CP-019's token, passed back opaque, wins over start-after (SEAM-03 §3.10 step
+                    // 1) and binds prefix, delimiter and encoding, never max-keys; the follow-up asks only for what the
+                    // page still lacks
+                    req.continuation = Some(next);
+                    req.start_after = Vec::new();
+                    req.max_keys = l.args.max_keys.saturating_sub(items);
+                }
+                next => break (a.is_truncated, next),
+            }
+        };
+        tracing::debug!(
+            calls,
+            c2_us = u64::try_from(c2.as_micros()).unwrap_or(u64::MAX),
+            items = entries.len().saturating_add(common_prefixes.len()),
+            truncated = is_truncated,
+            "ListObjectsV2 page"
+        );
+        // SEAM-07 INV-S3-12: `list_document_for` refuses a page past max-keys, or a token without truncation
         let page = ListV2Page {
-            entries: a
-                .entries
-                .into_iter()
-                .map(|e| ListV2Entry {
-                    key: e.key,
-                    size: e.logical_length,
-                    etag: e.etag,
-                    last_modified_ms: e.last_modified_ms,
-                })
-                .collect(),
-            common_prefixes: a.common_prefixes,
-            is_truncated: a.is_truncated,
-            next_continuation: a.next_continuation,
+            entries,
+            common_prefixes,
+            is_truncated,
+            next_continuation,
         };
         // fetch-owner=true: every object's owner is the bucket's (no object ACLs; S3's BucketOwnerEnforced), the
         // owner the accepted decision was read with in this request's namespace, never one the request names
@@ -247,6 +291,13 @@ impl<C: MonotonicClock> Pipeline<C> {
         Ok(self.adapter.render_success(outcome, &l.header.request_id))
     }
 }
+
+/// (S6.28 short pages, XO option (a)) The most C2 `ListObjects` calls one ListObjectsV2 page makes to fill max-keys:
+/// one answer holds at most CP-019's `ITEMS_BUDGET` (about 375 keys of 51 bytes with a quoted ETag), so four fill a
+/// 1,000-key page at those lengths. At the cap the page is returned truncated with the last call's token.
+pub(super) const LIST_FILL_CALLS: u32 = 4;
+/// (S6.28) The time after which one ListObjectsV2 page makes no further fill call (its first call always runs).
+pub(super) const LIST_FILL_BUDGET: Duration = Duration::from_secs(2);
 
 /// The most C2 `ListObjects` calls one ListObjectVersions page makes (each scans at most CP-019's own budget).
 pub(super) const VERSIONS_CALLS: u32 = 10;

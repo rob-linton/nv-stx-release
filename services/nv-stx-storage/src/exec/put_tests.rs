@@ -200,7 +200,9 @@ impl EncodedStore for MemStore {
                 },
                 allocation_generation: scope.allocation_generation,
                 logical_length: r.logical_length,
-                stored_length: r.logical_length,
+                // the stored payload's own length, as CP-014's lane issues it (the logical length for a raw record;
+                // S6.21 T1: shorter for a compressed one)
+                stored_length: r.payload.len() as u64,
                 prefix_crc32c: 1,
                 // the whole stored payload's CRC-32C, as CP-014's lane issues it (q79 slice 3: the OBJECT_META v7/v8
                 // entries carry it)
@@ -1450,9 +1452,23 @@ fn open_crc32c_with<'s>(
 }
 
 /// The admitted alg-2 PUT of [`open_crc32c_with`]: `len` bytes presenting `token` under a claim of `range`.
-fn admit_crc32c(fx: &mut Fx, (token, range): (Vec<u8>, u64), len: u64) -> Admitted {
+fn admit_crc32c(fx: &mut Fx, token: (Vec<u8>, u64), len: u64) -> Admitted {
+    admit_crc32c_in(fx, token, len, None)
+}
+
+/// [`admit_crc32c`] with the lb claim's bucket context `bucket` (S6.21 T1: a compressed bucket's); the live authority
+/// `fx` was built from must hold the same context ([`fx_with_bucket`]).
+fn admit_crc32c_in(
+    fx: &mut Fx,
+    (token, range): (Vec<u8>, u64),
+    len: u64,
+    bucket: Option<&BucketContext>,
+) -> Admitted {
     let g = reserve_write(fx, A, 1);
     let mut claim = lb_claim_ranged(A, BUCKET, KEY, REQUEST, ByteRange::new(0, range));
+    if let Some(b) = bucket {
+        claim.bucket = Some(b.clone());
+    }
     claim.operation = OperationCode(20);
     claim.access = AccessClass::Write;
     let mut env = put_with(A, &claim, token, GEN, Some(len), g);
@@ -4183,10 +4199,40 @@ mod bed_rerun {
                 store: &MemStore,
                 len: u64,
             ) -> Result<px::Completed, PutFailure> {
+                serve_bench_crc32c_in(script, publisher, bench, rt, store, len, RECORD_PATH, None)
+            }
+
+            /// [`serve_bench_crc32c`] at `limits`, into `bucket` when `Some` (S6.21 T1: a compressed bucket), whose
+            /// context the live authority and the lb claim both hold (the admission compares them).
+            #[cfg(feature = "data-path")]
+            #[allow(clippy::too_many_arguments, reason = "the harness's inputs, one each")]
+            fn serve_bench_crc32c_in(
+                script: &mut Script,
+                publisher: &Pub,
+                bench: Option<BenchPut>,
+                rt: &tokio::runtime::Runtime,
+                store: &MemStore,
+                len: u64,
+                limits: EngineLimits,
+                bucket: Option<BucketContext>,
+            ) -> Result<px::Completed, PutFailure> {
                 let stand_ins = bed_view::fixture();
                 let reads = ExecReads::new(bed_view::store(BucketState::Active), &stand_ins);
-                let mut fx = Fx::from(spec());
-                let a = admit_crc32c(&mut fx, (pv("token-put-a-range-1m"), 1 << 20), len);
+                let mut sp = spec();
+                if let Some(b) = &bucket {
+                    sp.live
+                        .as_mut()
+                        .expect("harness: spec() has a live authority")
+                        .buckets
+                        .insert((ns(A), tid(BUCKET)), b.clone());
+                }
+                let mut fx = Fx::from(sp);
+                let a = admit_crc32c_in(
+                    &mut fx,
+                    (pv("token-put-a-range-1m"), 1 << 20),
+                    len,
+                    bucket.as_ref(),
+                );
                 let meters = PutMeters::default();
                 route_put_with(
                     PutArgs {
@@ -4205,7 +4251,7 @@ mod bed_rerun {
                         keys: &KeyProviderHandle::Absent,
                         meters: &meters,
                         live: None,
-                        limits: RECORD_PATH,
+                        limits,
                         quota_ceilings: &QuotaCeilingCache::default(),
                         bench,
                         stamp: crate::stamp::tests::ANY,
@@ -4296,6 +4342,290 @@ mod bed_rerun {
                 let m = ObjectMetaV1::decode(&value).unwrap();
                 assert_eq!(m.sha256.map(|d| d.to_vec()), Some(unhex(SHA256_ABC)));
                 assert_eq!(digest.map(|d| d.to_vec()), Some(unhex(SHA256_ABC)));
+            }
+
+            /// S6.21 T1: the fixtures' bucket with the built-in CP-010 codec selected (compression its only transform).
+            fn s621_compressed_bucket() -> BucketContext {
+                let mut b = bucket_ctx(BUCKET);
+                b.compression = nv_stx_types::profile::Selection::Selected(
+                    nv_stx_types::profile::CodecSelection::new(
+                        nv_stx_types::profile::BUILTIN_CP010_PROVIDER,
+                        nv_stx_types::profile::BUILTIN_CP010_CODEC,
+                    )
+                    .unwrap(),
+                );
+                b
+            }
+
+            /// S6.21 T1: 64 KiB of repetitive text (LZ4 shrinks it), as `cp010_e2e`'s bodies.
+            #[cfg(feature = "provider-cp-010")]
+            fn s621_text() -> Vec<u8> {
+                b"nv-stx stores objects on BlueField DPUs; lz4 shrinks repetitive records. "
+                    .iter()
+                    .copied()
+                    .cycle()
+                    .take(64 << 10)
+                    .collect()
+            }
+
+            /// ALLOW (S6.21 T1, the SEAM-05 owner's ruling of 22 November 2026), `provider-cp-010` builds: a whole,
+            /// unconditional PutObject into a compressed bucket is answered one-sync, as a raw bucket's is. As one
+            /// record (64 KiB of text) it writes exactly one record in one `write_records` call (one fdatasync)
+            /// before its answer, with nothing published yet. With `object_meta_one_sync_multi_record` on, as four
+            /// 16 KiB records, its last record is the carrier, written after the three earlier ones. Either way every
+            /// record is stored LZ4 (the receipt's code 0x0102 v3, fewer stored than logical bytes) and CP-010's
+            /// decoder turns each record's stored bytes back into its slice of the body (the test's own bytes). Only
+            /// the last record carries the OBJECT_META, a v9 value of the body's length and the answered ETag, naming
+            /// the carrier as the whole object (one record) or listing the three earlier records with their logical
+            /// length and the CRC-32C of their stored bytes (the byte-table reference CRC). The PUT is then published
+            /// in the background.
+            #[cfg(feature = "provider-cp-010")]
+            #[test]
+            fn s621_a_compressed_put_is_answered_one_sync_with_its_carrier_compressed() {
+                use nv_stx_format::object_meta::{EntryCheck, ObjectMetaV1};
+                let lz4 = nv_stx_types::profile::BUILTIN_CP010_CODEC;
+                let decode = |stored: &[u8], n: usize| {
+                    let mut out = vec![0u8; n];
+                    crate::cp010::decoder()
+                        .decode(lz4, stored, &mut out)
+                        .unwrap();
+                    out
+                };
+                let body = s621_text();
+                for (multi, record) in [(false, 64usize << 10), (true, 16 << 10)] {
+                    let rt = runtime();
+                    let held = Arc::new(Held::default());
+                    let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                    ack.set_multi_record(multi);
+                    let sync = Pub::new(Then::Commit);
+                    let store = MemStore::default();
+                    let mut s = Script::default();
+                    let mut at = 0u64;
+                    // route_put's MAX_WINDOW is 60 KiB
+                    for (seq, w) in body.chunks(60 << 10).enumerate() {
+                        s.inbox.push_back(ev(Event::WindowPosted(px::WindowPosted {
+                            seq: seq as u32,
+                            logical_offset: at,
+                            len: w.len() as u32,
+                            window: w.to_vec(),
+                            crc32c: crc32c(w),
+                        })));
+                        at += w.len() as u64;
+                    }
+                    s.inbox.extend([
+                        ev(Event::StreamEnd(px::StreamEnd { total_len: at })),
+                        ev(Event::FinalValidationPermit(permit_crc32c_len(
+                            crc32c(&body),
+                            at,
+                        ))),
+                    ]);
+                    let limits = EngineLimits {
+                        record_size: record as u64,
+                        ..RECORD_PATH
+                    };
+                    let c = serve_bench_crc32c_in(
+                        &mut s,
+                        &sync,
+                        Some(bench(&ack, &held, None, &rt)),
+                        &rt,
+                        &store,
+                        at,
+                        limits,
+                        Some(s621_compressed_bucket()),
+                    )
+                    .unwrap_or_else(|f| panic!("{multi}: refused {:?}", f.error.code()));
+                    let answered = committed_put(&c).clone();
+                    assert!(
+                        held.seen().is_empty(),
+                        "{multi}: answered before the publication"
+                    );
+                    let written = store.written.lock().unwrap().clone();
+                    let metas = store.metas.lock().unwrap().clone();
+                    let carriers = store.meta_receipts.lock().unwrap().clone();
+                    let n = body.len() / record;
+                    assert_eq!(written.len(), n, "{multi}: {n} records");
+                    if !multi {
+                        assert_eq!(
+                            store.flat_calls(),
+                            1,
+                            "one record, one write, one fdatasync"
+                        );
+                    }
+                    for (k, w) in written.iter().enumerate() {
+                        assert!(
+                            w.1.len() < record / 4,
+                            "{multi}: record {k} stored compressed"
+                        );
+                        assert!(
+                            decode(&w.1, record) == body[k * record..(k + 1) * record],
+                            "{multi}: record {k} decodes to its slice of the body"
+                        );
+                    }
+                    assert_eq!(metas.len(), 1, "{multi}: one carrier");
+                    assert_eq!(
+                        metas[0].0,
+                        written[n - 1].0,
+                        "{multi}: the last record carries the mark"
+                    );
+                    let r = &carriers[0];
+                    assert_eq!(
+                        r.representation.compression, lz4,
+                        "{multi}: the carrier is LZ4"
+                    );
+                    assert_eq!(
+                        (r.logical_length, r.stored_length),
+                        (record as u64, written[n - 1].1.len() as u64),
+                        "{multi}"
+                    );
+                    assert_eq!(
+                        metas[0].1.get(8..10),
+                        Some(&[9u8, 0][..]),
+                        "{multi}: a v9 value"
+                    );
+                    let m = ObjectMetaV1::decode(&metas[0].1).unwrap();
+                    assert_eq!(
+                        (m.logical_length, &m.etag),
+                        (body.len() as u64, &answered.etag)
+                    );
+                    if multi {
+                        assert!(!m.carrier_is_object && m.records.is_empty());
+                        let want: Vec<EntryCheck> = written[..n - 1]
+                            .iter()
+                            .map(|w| EntryCheck::Crc {
+                                logical_length: record as u64,
+                                payload_crc32c: nv_stx_format::crc32c::crc32c_table(0, &w.1),
+                            })
+                            .collect();
+                        let got: Vec<EntryCheck> = m.earlier.iter().map(|e| e.check).collect();
+                        assert_eq!(got, want, "the earlier records' entries");
+                    } else {
+                        assert!(m.carrier_is_object && m.earlier.is_empty());
+                    }
+                    held.release();
+                    assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                    assert_eq!(held.seen().len(), 1, "{multi}: published in the background");
+                    assert_eq!(sync.count(), 0, "{multi}");
+                }
+            }
+
+            /// DENY (S6.21 T1; SEAM-05 INV-IO-09): a compressed bucket's whole PUT with no codec (as a build without
+            /// CP-010 has none) is refused `ERR_UNSUPPORTED` at accept, before any byte and before the one-sync hold is
+            /// considered: nothing is written, so no partial record. PRESERVE: the same PUT into the fixtures' raw
+            /// bucket is accepted and holds its one record (nothing written either).
+            #[test]
+            fn s621_a_compressed_put_without_a_codec_is_refused_before_any_write() {
+                for (bucket, accepted) in [(Some(s621_compressed_bucket()), false), (None, true)] {
+                    let mut sp = spec();
+                    if let Some(b) = &bucket {
+                        sp.live
+                            .as_mut()
+                            .expect("harness: spec() has a live authority")
+                            .buckets
+                            .insert((ns(A), tid(BUCKET)), b.clone());
+                    }
+                    let mut fx = Fx::from(sp);
+                    let a = admit_crc32c_in(
+                        &mut fx,
+                        (pv("token-put-a-range-1m"), 1 << 20),
+                        1000,
+                        bucket.as_ref(),
+                    );
+                    let store = MemStore::default();
+                    let put = PutExec::accept(
+                        &fx.s,
+                        a,
+                        &store,
+                        store_scope(),
+                        lb_peer(),
+                        Timeouts::default(),
+                        &RECORD_PATH,
+                        Seq(0xC1),
+                        fx.at(1),
+                    );
+                    match (put, accepted) {
+                        (Err(r), false) => assert_eq!(r.error.code(), err::ERR_UNSUPPORTED),
+                        #[cfg(feature = "data-path")]
+                        (Ok(mut p), true) => {
+                            assert!(p.defer_for_bench(false, false), "a raw PUT holds")
+                        }
+                        #[cfg(not(feature = "data-path"))]
+                        (Ok(_), true) => {}
+                        (Err(r), true) => panic!("the raw PUT was refused: {:?}", r.error.code()),
+                        (Ok(_), false) => panic!("a compressed PUT with no codec was accepted"),
+                    }
+                    assert!(store.written.lock().unwrap().is_empty(), "nothing written");
+                    assert_eq!(store.flat_calls(), 0);
+                }
+            }
+
+            /// PRESERVE (S6.21 T1 scope: compression only): `one_sync_transforms`, which `early_candidate`,
+            /// `early_eligible` and `defer_for_bench` all ask, admits a raw bucket's PutObject and UploadPart (as
+            /// before) and a compressed-only bucket's PutObject. It refuses a compressed bucket's UploadPart, and every
+            /// bucket that selects encryption or dedup, with or without compression, whole PUT or part, so these stay
+            /// two-sync; and a request with no bucket. (Erasure coding: a compressed PUT under an EC layout is refused
+            /// before any byte by `route_put`'s `compression_codec`, `s48_a_cp010_build_compresses_a_whole_put_only`,
+            /// and `defer_for_bench` is never asked under an EC layout.)
+            #[test]
+            fn s621_only_compression_joins_raw_buckets_on_the_one_sync_path() {
+                use crate::exec::put::one_sync_transforms;
+                use nv_stx_types::profile::{DedupSelection, Selection};
+                let encrypted = |mut b: BucketContext| {
+                    b.encryption.mode = nv_stx_types::context::EncryptionSummary::encrypted(
+                        nv_stx_types::ReprTag {
+                            code: 0x0202,
+                            version: 1,
+                        },
+                    )
+                    .unwrap();
+                    b
+                };
+                let deduplicated = |mut b: BucketContext| {
+                    b.deduplication = Selection::Selected(
+                        DedupSelection::new(
+                            nv_stx_types::profile::BUILTIN_CP010_PROVIDER,
+                            nv_stx_types::ReprTag {
+                                code: 0x0302,
+                                version: 1,
+                            },
+                        )
+                        .unwrap(),
+                    );
+                    b
+                };
+                let raw = bucket_ctx(BUCKET);
+                let compressed = s621_compressed_bucket();
+                // (bucket, whole PutObject one-sync, UploadPart one-sync)
+                let cases = [
+                    ("raw", raw.clone(), true, true),
+                    ("compressed", compressed.clone(), true, false),
+                    ("encrypted", encrypted(raw.clone()), false, false),
+                    (
+                        "compressed and encrypted",
+                        encrypted(compressed.clone()),
+                        false,
+                        false,
+                    ),
+                    ("dedup", deduplicated(raw.clone()), false, false),
+                    (
+                        "compressed and dedup",
+                        deduplicated(compressed),
+                        false,
+                        false,
+                    ),
+                ];
+                for (name, b, whole, part) in cases {
+                    assert_eq!(
+                        one_sync_transforms(Some(&b), false),
+                        whole,
+                        "{name}: PutObject"
+                    );
+                    assert_eq!(
+                        one_sync_transforms(Some(&b), true),
+                        part,
+                        "{name}: UploadPart"
+                    );
+                }
+                assert!(!one_sync_transforms(None, false), "no bucket");
             }
 
             /// q79, DENY: with `object_meta_one_sync_multi_record = false` (the start never turns it on), the same
@@ -6995,6 +7325,9 @@ mod bed_rerun {
                 outcomes: Mutex<Vec<PublishOutcome>>,
                 /// E3b-2: each publication's (context, request), in publication order.
                 requests: Mutex<Vec<(RequestContext, PutRequest)>>,
+                /// S6.29: each publication's shape as the port received it (whether it carried the D36 fold's gate,
+                /// and its chunk count), in publication order, before the publication ran.
+                shapes: Mutex<Vec<(bool, usize)>>,
             }
 
             impl Outbox {
@@ -7052,6 +7385,10 @@ mod bed_rerun {
                         .lock()
                         .unwrap()
                         .push((req.ctx.clone(), req.put.clone()));
+                    self.shapes
+                        .lock()
+                        .unwrap()
+                        .push((req.gate.is_some(), req.chunks.len()));
                     let out = crate::exec::route_put::MdPublisher(
                         &self.mem,
                         None,
@@ -7609,6 +7946,174 @@ mod bed_rerun {
                             got.len()
                         );
                     }
+                }
+            }
+
+            /// S4.32 S9 (DESIGN §3.8, §7 Q11; nv-stx5 rulings 5(a)-(c)): an EC-layout PUT (`ec_layout = "4+2"`, the
+            /// coded one-stripe body of `s412_m1_..._is_stored_as_k_plus_m`) under the default one-sync start is
+            /// two-sync under `protection.ack_mode = one-sync-holders` and under the default alike: never held, never
+            /// answered early (published before the answer: no place, no background publication), no HeldKeyMarker
+            /// `0x1D` row and nothing in the held set, stored as its stripe; never counted as the gate-closed fallback.
+            #[test]
+            fn s432_s9_an_ec_put_is_two_sync_and_writes_no_held_marker_under_every_ack_mode() {
+                use nv_stx_cp_019_tikv_metadata::record_value::encode_owned;
+                use nv_stx_metadata::authority::{
+                    BucketRecordKey, GuardedTxn, MarkerPut, MetadataAuthority, MetadataScope,
+                    NamespaceKey, PolicyStripeKey, ScopePurpose, StripeScope, TxnOptions,
+                    commit_placed,
+                };
+                use nv_stx_metadata::catalog::AckMode;
+                use nv_stx_metadata::records::held_key_marker::HeldKeyMarker;
+                use nv_stx_metadata::records::policy_state::Versioning;
+                use nv_stx_metadata::records::publication::{
+                    MarkerOutcome, ObjectVersion, PublicationMarker,
+                };
+                use nv_stx_metadata::records::record_directory::StripeDescriptorBody;
+
+                use crate::exec::audit_sealer::run_tests::ctx;
+                use crate::exec::serve::drive_tests::ec_tests::{bed as six_pools, route_wiring};
+                use crate::exec::tests::bed_view;
+
+                const LEN: usize = 1000;
+                let body: Vec<u8> = (0..LEN).map(|i| (i * 131 % 251) as u8).collect();
+                let sha = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &body)
+                    .as_ref()
+                    .to_vec();
+                let md5 = vec![0x3D; 16];
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(4)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let bucket: BucketId = tid(BUCKET);
+                // harness: the namespace's NsPolicy stripe 0 and its unversioned, Active bucket record in both stores
+                let mut record = bed_view::bucket_record(BucketState::Active);
+                record.versioning = Versioning::Unversioned as i32;
+                let bucket_key = BucketRecordKey { bucket };
+                let policy = || {
+                    let mut m = bed_view::store(BucketState::Active);
+                    let key = bucket_key.encode_in(&ns(A)).unwrap();
+                    let value = encode_owned(&ns(A), &key, &record).unwrap();
+                    m.insert(key, value);
+                    m
+                };
+                let seed = |md: &Outbox| {
+                    let sc = MetadataScope::from_verified(&ctx(), ScopePurpose::ObjectIo).unwrap();
+                    let mut t = rt
+                        .block_on(md.mem.begin(&sc, TxnOptions::publication(sc.deadline())))
+                        .unwrap();
+                    let stripe0 = PolicyStripeKey {
+                        scope: StripeScope::Namespace,
+                        stripe: 0,
+                    };
+                    t.put(&stripe0, &bed_view::stripe0(4)).unwrap();
+                    t.put(&bucket_key, &record).unwrap();
+                    rt.block_on(commit_placed(
+                        t,
+                        MarkerPut::standalone,
+                        PublicationMarker {
+                            commit_id: raw(0x67).to_vec(),
+                            outcome: MarkerOutcome::Committed as i32,
+                            bucket_id: bucket.as_bytes().to_vec(),
+                            key: Vec::new(),
+                            generation: raw(0x67).to_vec(),
+                            expires_after_ns: 0,
+                        },
+                    ))
+                    .unwrap();
+                };
+                for mode in [AckMode::OneSyncHolders, AckMode::TwoSync] {
+                    let bed = six_pools(&format!("s9-ec-{}", mode.as_str()));
+                    let md = Arc::new(Outbox::default());
+                    seed(&md);
+                    let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                    assert!(ack.one_sync(), "the default start's one-sync arm");
+                    // bound copies too: EC wins over the gate-closed fallback (never counted as it)
+                    ack.set_bound_copies(true);
+                    let b = BenchPut {
+                        ack: Arc::clone(&ack),
+                        publisher: Arc::clone(&md) as Arc<dyn BgPublish>,
+                        live: None,
+                        rt: rt.handle().clone(),
+                        #[cfg(feature = "dev-failpoints")]
+                        failpoints: Arc::default(),
+                    };
+                    let mut p = permit(LEN as u64, sha.clone(), md5.clone(), Vec::new());
+                    sign_permit(&mut p, &permit_key()).unwrap();
+                    let mut s = Script::default();
+                    s.inbox.extend([
+                        window(&body, crc32c(&body)),
+                        ev(Event::StreamEnd(px::StreamEnd {
+                            total_len: LEN as u64,
+                        })),
+                        ev(Event::FinalValidationPermit(p)),
+                    ]);
+                    let (r, log) = captured_log(|| {
+                        ack.set_ack_mode(mode);
+                        serve_bench_wired(
+                            &mut s,
+                            &*md,
+                            Some(b),
+                            &rt,
+                            RECORD_PATH,
+                            policy(),
+                            |t| t.declared_len = Some(LEN as u64),
+                            |a| {
+                                let (store, scope, ec, stripe) =
+                                    route_wiring(&bed, &a.ctx, a.placement, true);
+                                assert!(
+                                    ec.as_ref().is_some_and(|w| w.coded.is_some()),
+                                    "the arm's EC plan"
+                                );
+                                Wiring {
+                                    store,
+                                    scope,
+                                    stripe: Some(stripe),
+                                    ec,
+                                }
+                            },
+                        )
+                    });
+                    let m = mode.as_str();
+                    let c = r.unwrap_or_else(|f| {
+                        panic!("{m}: {:?} {}; log: {log}", f.status, f.error.code())
+                    });
+                    assert_eq!(committed_put(&c).commit_id, vec![0xC1; 16], "{m}");
+                    assert_eq!(
+                        md.outcomes.lock().unwrap().len(),
+                        1,
+                        "{m}: published before the answer"
+                    );
+                    assert_eq!(ack.pending(bucket), 0, "{m}: no early place");
+                    assert_eq!(ack.counts(), (0, 0), "{m}: no background publication");
+                    assert_eq!(
+                        ack.fallbacks(),
+                        0,
+                        "{m}: never eligible for an early answer"
+                    );
+                    assert!(ack.held.is_empty(), "{m}: nothing held");
+                    assert!(
+                        md.mem.rows_of::<HeldKeyMarker>().is_empty(),
+                        "{m}: no HeldKeyMarker 0x1D row"
+                    );
+                    assert_eq!(
+                        ack.ack_mode_two_sync_count(),
+                        0,
+                        "{m}: an EC write is not the gate-closed fallback"
+                    );
+                    // the only ERROR is the change to one-sync-holders's own line, none from the EC write
+                    let errors = usize::from(mode == AckMode::OneSyncHolders);
+                    assert_eq!(log.matches("ERROR").count(), errors, "{m}: {log}");
+                    assert_eq!(
+                        md.mem.rows_of::<ObjectVersion>().len(),
+                        1,
+                        "{m}: one version"
+                    );
+                    assert_eq!(
+                        md.mem.rows_of::<StripeDescriptorBody>().len(),
+                        1,
+                        "{m}: stored as its stripe (EC)"
+                    );
                 }
             }
 
@@ -9653,6 +10158,260 @@ mod bed_rerun {
                         1,
                         "on {on}: published once"
                     );
+                }
+            }
+
+            /// S6.29: what one [`s629_fallback_put`] did: the route's answer, each publication's (fold gate, chunk count)
+            /// as the REAL port received it, the records written, the OBJECT_META marks, the committed versions, the
+            /// fallbacks counted and the WARN log.
+            struct S629Run {
+                result: Result<px::Completed, PutFailure>,
+                shapes: Vec<(bool, usize)>,
+                written: usize,
+                metas: usize,
+                versions: usize,
+                fell_back: u64,
+                log: String,
+            }
+
+            /// S6.29 (s629put3, 22 November 2026): a PutObject of `len` bytes under `limits` through the REAL
+            /// `route_put_with` and the REAL publication port (`MdPublisher` over the in-memory store, so object-io's
+            /// `publish_metered_paced` and its no-gate-with-chunks wiring guard run), under an option (A) one-sync start
+            /// with `object_meta_one_sync_multi_record` = `multi_record` and `object_meta_one_sync_chained` = `chained`,
+            /// and every early place taken: the multi-holder fallback, where a held record is written plain by
+            /// `flush_deferred` inside the synchronous publication (`permit_over_reads` → `publish_folded`).
+            fn s629_fallback_put(
+                len: usize,
+                limits: EngineLimits,
+                multi_record: bool,
+                chained: bool,
+            ) -> S629Run {
+                use nv_stx_cp_019_tikv_metadata::record_value::encode_owned;
+                use nv_stx_metadata::authority::{
+                    BucketRecordKey, GuardedTxn, MarkerPut, MetadataAuthority, MetadataScope,
+                    NamespaceKey, PolicyStripeKey, ScopePurpose, StripeScope, TxnOptions,
+                    commit_placed,
+                };
+                use nv_stx_metadata::records::policy_state::Versioning;
+                use nv_stx_metadata::records::publication::{
+                    MarkerOutcome, ObjectVersion, PublicationMarker,
+                };
+
+                use crate::exec::audit_sealer::run_tests::ctx;
+                use crate::exec::tests::bed_view;
+
+                let body: Vec<u8> = (0..len).map(|i| (i * 131 % 251) as u8).collect();
+                let sha = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &body)
+                    .as_ref()
+                    .to_vec();
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(4)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let bucket: BucketId = tid(BUCKET);
+                let mut record = bed_view::bucket_record(BucketState::Active);
+                record.versioning = Versioning::Unversioned as i32;
+                let bucket_key = BucketRecordKey { bucket };
+                let mut policy = bed_view::store(BucketState::Active);
+                let key = bucket_key.encode_in(&ns(A)).unwrap();
+                let value = encode_owned(&ns(A), &key, &record).unwrap();
+                policy.insert(key, value);
+                let md = Arc::new(Outbox::default());
+                {
+                    let sc = MetadataScope::from_verified(&ctx(), ScopePurpose::ObjectIo).unwrap();
+                    let mut t = rt
+                        .block_on(md.mem.begin(&sc, TxnOptions::publication(sc.deadline())))
+                        .unwrap();
+                    let stripe0 = PolicyStripeKey {
+                        scope: StripeScope::Namespace,
+                        stripe: 0,
+                    };
+                    t.put(&stripe0, &bed_view::stripe0(4)).unwrap();
+                    t.put(&bucket_key, &record).unwrap();
+                    rt.block_on(commit_placed(
+                        t,
+                        MarkerPut::standalone,
+                        PublicationMarker {
+                            commit_id: raw(0x67).to_vec(),
+                            outcome: MarkerOutcome::Committed as i32,
+                            bucket_id: bucket.as_bytes().to_vec(),
+                            key: Vec::new(),
+                            generation: raw(0x67).to_vec(),
+                            expires_after_ns: 0,
+                        },
+                    ))
+                    .unwrap();
+                }
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                ack.set_multi_record(multi_record);
+                ack.set_chained(chained);
+                // the multi-holder fallback: no early place for this PUT (as a node whose bucket has other holders)
+                let full: Vec<_> = (0..crate::exec::bench_ack::MAX_PENDING)
+                    .map(|_| ack.admit(bucket, b"another-key").expect("harness: a place"))
+                    .collect();
+                assert!(ack.admit(bucket, b"another-key").is_none(), "harness: full");
+                let before = ack.fallbacks();
+                let b = BenchPut {
+                    ack: Arc::clone(&ack),
+                    publisher: Arc::clone(&md) as Arc<dyn BgPublish>,
+                    live: None,
+                    rt: rt.handle().clone(),
+                    #[cfg(feature = "dev-failpoints")]
+                    failpoints: Arc::default(),
+                };
+                let mut p = permit(len as u64, sha, vec![0x3D; 16], Vec::new());
+                sign_permit(&mut p, &permit_key()).unwrap();
+                let mut s = Script::default();
+                s.inbox.extend([
+                    window(&body, crc32c(&body)),
+                    ev(Event::StreamEnd(px::StreamEnd {
+                        total_len: len as u64,
+                    })),
+                    ev(Event::FinalValidationPermit(p)),
+                ]);
+                let store = MemStore::default();
+                let (result, log) = captured_log(|| {
+                    serve_bench_wired(
+                        &mut s,
+                        &*md,
+                        Some(b),
+                        &rt,
+                        limits,
+                        policy,
+                        |t| t.declared_len = Some(len as u64),
+                        |_| Wiring {
+                            store: &store,
+                            scope: store_scope(),
+                            stripe: None,
+                            ec: None,
+                        },
+                    )
+                });
+                let fell_back = ack.fallbacks() - before;
+                for t in &full {
+                    ack.finish(t);
+                }
+                let shapes = md.shapes.lock().unwrap().clone();
+                let written = store.written.lock().unwrap().len();
+                let metas = store.metas.lock().unwrap().len();
+                let versions = md.mem.rows_of::<ObjectVersion>().len();
+                S629Run {
+                    result,
+                    shapes,
+                    written,
+                    metas,
+                    versions,
+                    fell_back,
+                    log,
+                }
+            }
+
+            /// S6.29 the 16-byte record path: `records` records of 16 bytes, no inline body.
+            const S629_RECORD: usize = 16;
+
+            /// S6.29: [`s629_fallback_put`] of `records` 16-byte records with multi-record and chained one-sync on (a
+            /// held last record for 2..=16 records, a held chain tail above), asserting it is Completed and published
+            /// once; returns the run.
+            fn s629_held_run(records: usize) -> S629Run {
+                let limits = EngineLimits {
+                    record_size: S629_RECORD as u64,
+                    ..RECORD_PATH
+                };
+                let run = s629_fallback_put(records * S629_RECORD, limits, true, true);
+                let c = run.result.as_ref().unwrap_or_else(|f| {
+                    panic!(
+                        "{records} records: refused {:?} {} (shapes {:?}); log: {}",
+                        f.status,
+                        f.error.code(),
+                        run.shapes,
+                        run.log
+                    )
+                });
+                assert_eq!(
+                    committed_put(c).commit_id,
+                    vec![0xC1; 16],
+                    "{records} records"
+                );
+                assert_eq!(run.fell_back, 1, "{records} records: the fallback");
+                assert_eq!(run.metas, 0, "{records} records: no mark on the fallback");
+                assert_eq!(
+                    run.written, records,
+                    "{records} records: every record written"
+                );
+                assert_eq!(run.versions, 1, "{records} records: one version");
+                assert_eq!(run.shapes.len(), 1, "{records} records: published once");
+                run
+            }
+
+            /// S6.29 (s629put3, 22 November 2026; SEAM-05 INV-IO-04, the D36 fold), ALLOW, the bug: a PutObject of 17
+            /// records whose last record is held (the q79 C4 chain tail) and falls back to the synchronous publication
+            /// has 16 receipts at its permit and 17 once `flush_deferred` writes the held record, so it publishes in
+            /// 2 chunks; the fold choice counts the held record, so it is published UNfolded with its chunks and
+            /// Completed, never refused ERR_INTERNAL by object-io's no-gate-with-chunks guard.
+            #[test]
+            fn s629_held_record_17th_publishes_chunked() {
+                let run = s629_held_run(17);
+                assert_eq!(run.shapes, vec![(false, 2)], "unfolded, 2 chunks");
+            }
+
+            /// S6.29, PRESERVE: a PutObject of 16 records with no held record (multi-record and chained one-sync off)
+            /// on the same fallback still takes the D36 fold: one gated publication with no chunks.
+            #[test]
+            fn s629_sixteen_records_with_no_held_record_still_folds() {
+                let limits = EngineLimits {
+                    record_size: S629_RECORD as u64,
+                    ..RECORD_PATH
+                };
+                let run = s629_fallback_put(16 * S629_RECORD, limits, false, false);
+                let c = run.result.as_ref().unwrap_or_else(|f| {
+                    panic!("{:?} {}; log: {}", f.status, f.error.code(), run.log)
+                });
+                assert_eq!(committed_put(c).commit_id, vec![0xC1; 16]);
+                assert_eq!((run.written, run.metas, run.versions), (16, 0, 1));
+                assert_eq!(run.shapes, vec![(true, 0)], "folded, no chunks");
+            }
+
+            /// S6.29, PRESERVE: an inline body held for its commit mark (S6.21) that falls back writes no record (its
+            /// mark is never a receipt of the body, so it adds nothing to the chunk count) and still folds.
+            #[test]
+            fn s629_an_inline_body_with_a_held_mark_still_folds() {
+                let run = s629_fallback_put(3, EngineLimits::DEFAULT, true, true);
+                let c = run.result.as_ref().unwrap_or_else(|f| {
+                    panic!("{:?} {}; log: {}", f.status, f.error.code(), run.log)
+                });
+                assert_eq!(committed_put(c).commit_id, vec![0xC1; 16]);
+                assert_eq!(run.fell_back, 1, "the fallback");
+                assert_eq!(
+                    (run.written, run.metas, run.versions),
+                    (0, 0, 1),
+                    "inline: no record"
+                );
+                assert_eq!(run.shapes, vec![(true, 0)], "folded, no chunks");
+            }
+
+            /// S6.29 (XO required sweep): 15, 16, 17 and 18 records with a held (non-inline) last record on the
+            /// multi-holder fallback each either fold with no chunks (15, 16: one page with the held record) or
+            /// publish unfolded with chunks (17, 18), and are Completed: no size reaches publication with both a fold
+            /// gate and chunks.
+            #[test]
+            fn s629_fold_choice_boundary_sweep_15_to_18() {
+                for records in 15..=18 {
+                    let run = s629_held_run(records);
+                    for &(gated, chunks) in &run.shapes {
+                        assert!(
+                            !(gated && chunks > 0),
+                            "{records} records: a fold gate with {chunks} chunks"
+                        );
+                    }
+                    // one page holds MAX_INLINE_RECORDS records (object-io's `chunk_count`)
+                    let page = nv_stx_object_io::pipeline::engine::MAX_INLINE_RECORDS as usize;
+                    let want = if records <= page {
+                        (true, 0)
+                    } else {
+                        (false, records.div_ceil(page))
+                    };
+                    assert_eq!(run.shapes, vec![want], "{records} records");
                 }
             }
 
@@ -13398,6 +14157,152 @@ mod bed_rerun {
                     assert!(sync.seen.borrow()[0].inline.is_some(), "inline kept");
                     assert!(store.written.lock().unwrap().is_empty(), "no record");
                     assert!(held.seen().is_empty());
+                }
+            }
+
+            /// S4.32 S9 (DESIGN §3.8), the gate-closed fallback: with `protection.ack_mode = one-sync-holders`, the S6.26
+            /// cross-server gate closed and this node's writes over bound copies (the S5 copies wiring's flag, set here
+            /// by the harness), each small PUT a default one-sync start would hold and answer early is served two-sync
+            /// (published before its answer, no held record, no background publication), counted once per PUT, with ONE
+            /// ERROR, at the change, for the three PUTs; the process keeps serving. Live change: the next PUT's W1 pin
+            /// reads a change back to `two-sync` and is answered one-sync again (counted no more), and a change to
+            /// `one-sync-holders` again logs its ERROR once more and sends the next PUT to two-sync.
+            #[cfg(feature = "data-path")]
+            #[test]
+            fn s432_s9_one_sync_holders_with_the_gate_closed_takes_two_sync_and_a_live_change_applies_to_the_next_put()
+             {
+                use nv_stx_metadata::catalog::AckMode;
+                assert!(
+                    !crate::exec::bench_ack::cross_server_one_sync_open(),
+                    "the S6.26 cross-server gate is closed"
+                );
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                ack.set_bound_copies(true);
+                let sync = Pub::new(Then::Commit);
+                let store = MemStore::default();
+                let put = || {
+                    let mut s = Script::default();
+                    three_byte_put(&mut s);
+                    let c = serve_bench_on(
+                        &mut s,
+                        &sync,
+                        Some(bench(&ack, &held, None, &rt)),
+                        &rt,
+                        EngineLimits::DEFAULT,
+                        &store,
+                    )
+                    .unwrap();
+                    assert_eq!(committed_put(&c).etag, pv("etag-abc"), "served");
+                };
+                let ((), log) = captured_log(|| {
+                    ack.set_ack_mode(AckMode::OneSyncHolders);
+                    for n in 1..=3 {
+                        put();
+                        assert_eq!(sync.count(), n, "PUT {n}: published before its answer");
+                        assert_eq!(ack.ack_mode_two_sync_count(), n as u64, "PUT {n}: counted");
+                    }
+                });
+                assert!(store.written.lock().unwrap().is_empty(), "no held record");
+                assert!(held.seen().is_empty(), "no background publication");
+                assert_eq!(ack.counts(), (0, 0));
+                assert_eq!(
+                    log.matches("ERROR").count(),
+                    1,
+                    "one ERROR, not one per PUT: {log}"
+                );
+                assert!(
+                    log.contains("protection.ack_mode") && log.contains("two-sync is used"),
+                    "{log}"
+                );
+                // a live change back to the default: the next PUT is answered one-sync, before its publication
+                let ((), log) = captured_log(|| {
+                    ack.set_ack_mode(AckMode::TwoSync);
+                    put();
+                });
+                assert_eq!(
+                    sync.count(),
+                    3,
+                    "no synchronous publication: one-sync again"
+                );
+                assert_eq!(
+                    store.written.lock().unwrap().len(),
+                    1,
+                    "its one held record"
+                );
+                assert!(held.seen().is_empty(), "answered before the publication");
+                held.release();
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                assert_eq!(held.seen().len(), 1, "published in the background");
+                assert_eq!(
+                    ack.ack_mode_two_sync_count(),
+                    3,
+                    "the default counts nothing"
+                );
+                assert!(!log.contains("ERROR"), "{log}");
+                // and a change to one-sync-holders again logs its ERROR once more (once per change of the value)
+                let ((), log) = captured_log(|| {
+                    ack.set_ack_mode(AckMode::OneSyncHolders);
+                    put();
+                });
+                assert_eq!(sync.count(), 4, "two-sync again");
+                assert_eq!(ack.ack_mode_two_sync_count(), 4);
+                assert_eq!(log.matches("ERROR").count(), 1, "{log}");
+            }
+
+            /// S4.32 S9, nv-stx7's ruling (2) (PRESERVE): a case U write (no server binding: on main, every multi-node
+            /// write, and a single node's) keeps main's q90 single-copy one-sync exactly, under `one-sync-holders` as
+            /// under the default: the small PUT is held, answered after its one sync before its publication, published
+            /// in the background, and never counted as the gate-closed fallback. `one-sync-holders` still logs its one
+            /// ERROR at the change (the gate is closed for the writes it governs).
+            #[cfg(feature = "data-path")]
+            #[test]
+            fn s432_s9_a_case_u_write_keeps_q90_one_sync_under_every_ack_mode() {
+                use nv_stx_metadata::catalog::AckMode;
+                for mode in [AckMode::OneSyncHolders, AckMode::TwoSync] {
+                    let m = mode.as_str();
+                    let rt = runtime();
+                    let held = Arc::new(Held::default());
+                    let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                    let sync = Pub::new(Then::Commit);
+                    let store = MemStore::default();
+                    let ((), log) = captured_log(|| {
+                        ack.set_ack_mode(mode);
+                        let mut s = Script::default();
+                        three_byte_put(&mut s);
+                        let c = serve_bench_on(
+                            &mut s,
+                            &sync,
+                            Some(bench(&ack, &held, None, &rt)),
+                            &rt,
+                            EngineLimits::DEFAULT,
+                            &store,
+                        )
+                        .unwrap();
+                        assert_eq!(committed_put(&c).etag, pv("etag-abc"), "{m}");
+                    });
+                    assert!(
+                        held.seen().is_empty(),
+                        "{m}: answered before the publication"
+                    );
+                    assert_eq!(sync.count(), 0, "{m}: no synchronous publication");
+                    assert_eq!(
+                        store.written.lock().unwrap().len(),
+                        1,
+                        "{m}: its one held record"
+                    );
+                    held.release();
+                    assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                    assert_eq!(held.seen().len(), 1, "{m}: published in the background");
+                    assert_eq!(ack.counts(), (1, 0), "{m}");
+                    assert_eq!(
+                        ack.ack_mode_two_sync_count(),
+                        0,
+                        "{m}: not the gate-closed fallback"
+                    );
+                    let errors = usize::from(mode == AckMode::OneSyncHolders);
+                    assert_eq!(log.matches("ERROR").count(), errors, "{m}: {log}");
                 }
             }
 

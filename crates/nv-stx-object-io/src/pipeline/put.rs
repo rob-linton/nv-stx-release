@@ -814,7 +814,8 @@ pub struct PutSession<'s, St: EncodedStore> {
     oldest_lease_deadline_ns: Option<u64>,
     /// S4.8 task 3: the codec of a compressed bucket's PUT ([`Self::begin_compressed`]); `None` for every other PUT. A
     /// compressed session writes each record from its own buffer through `store`, compressed when that shrinks it and
-    /// raw otherwise: never inline, never held, striped, erasure-coded, copied or gathered from shared windows.
+    /// raw otherwise: never inline, chained, striped, erasure-coded, copied or gathered from shared windows. S6.21 T1:
+    /// its single or last record may be held one-sync, and is compressed through this codec when it is handed over.
     codec: Option<std::sync::Arc<dyn RecordCodec>>,
 }
 
@@ -854,6 +855,63 @@ impl<St: EncodedStore> core::fmt::Debug for PutSession<'_, St> {
 
 fn refuse(code: nv_stx_errors::ErrorCode) -> NvStxError {
     NvStxError::builder(code).build()
+}
+
+/// S4.8 task 3: one record of a compressed session as it is written: its stored bytes under `codec`'s tag when they are
+/// shorter than its logical bytes, or its logical bytes raw (`compression = none`) when the codec cannot shrink it. The
+/// one encoding of every record a compressed session writes, the held one-sync carrier included (S6.21 T1), so a
+/// carrier's bytes are exactly what the two-sync path writes for the same record.
+///
+/// # Errors
+/// `ERR_INTERNAL` for a codec failure or an output that is not shorter than its input; nothing is written.
+fn encode_record(
+    codec: &dyn RecordCodec,
+    buf: Vec<u8>,
+) -> Result<(Representation, Vec<u8>), NvStxError> {
+    // SEAM-05 INV-IO-09: the representation is the one applied to this record, never the bucket's selection alone: a
+    // record the codec cannot shrink says `none`
+    match codec.encode(&buf) {
+        Ok(Encoded::Compressed(c)) if c.len() < buf.len() && !c.is_empty() => Ok((
+            Representation {
+                compression: codec.tag(),
+                ..RAW
+            },
+            c,
+        )),
+        Ok(Encoded::Incompressible) => Ok((RAW, buf)),
+        Ok(Encoded::Compressed(_)) => {
+            tracing::error!(
+                err.code = "ERR_INTERNAL",
+                "io.put: the record codec's output is not shorter than its input; nothing is written"
+            );
+            Err(refuse(err::ERR_INTERNAL))
+        }
+        Err(e) => {
+            tracing::warn!(error = ?e, "io.put: the record codec failed; the PUT fails, nothing is written");
+            Err(refuse(err::ERR_INTERNAL))
+        }
+    }
+}
+
+/// S6.21 T1: a held record as it is written (its representation, logical length and stored bytes): compressed through
+/// `codec`, the session's, as [`PutSession::write_compressed`] writes every other record of a compressed session, or raw
+/// for a raw session (`None`). A codec failure refuses here, before the carrier is written.
+///
+/// # Errors
+/// [`encode_record`]'s; `ERR_INTERNAL` for a length that does not fit `u64`.
+#[cfg(feature = "object-meta")]
+fn held_record(
+    codec: Option<&dyn RecordCodec>,
+    payload: Vec<u8>,
+) -> Result<(Representation, u64, Vec<u8>), NvStxError> {
+    let logical_length = u64::try_from(payload.len()).map_err(|_| refuse(err::ERR_INTERNAL))?;
+    let (representation, payload) = match codec {
+        // SEAM-05 INV-IO-09: the held record takes the codec every other record of the session takes, never raw in its
+        // place; INV-IO-11: `none` when the codec cannot shrink it
+        Some(codec) => encode_record(codec, payload)?,
+        None => (RAW, payload),
+    };
+    Ok((representation, logical_length, payload))
 }
 
 /// The 40-byte SEAM-04 §3.9 PROFILE_CONTEXT value: profile ID, profile version (u64 LE), trust class (u16 LE, 1 for
@@ -1136,6 +1194,17 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
     /// never inline, held, chained, striped or gathered from shared windows.
     fn transformed(&self) -> bool {
         self.sealer.is_some() || self.codec.is_some()
+    }
+
+    /// S6.21 T1 (SEAM-05 ruling of the seam owner, 22 November 2026): whether this session's single or last record may
+    /// be held as the one-sync carrier of its OBJECT_META. A raw session's may, and a compressed one's (compression the
+    /// only transform: [`Self::begin_inner`] refuses dedup always and encryption with compression), whose held record
+    /// is compressed through the session's codec when it is handed over ([`Self::finish_deferred`]). A sealed session's
+    /// never is: its carrier would be keyed (SEAM-04 INV-PF-05), so encryption stays two-sync. Erasure coding, copies,
+    /// streams and chains keep their own exclusions at each hold.
+    #[cfg(feature = "object-meta")]
+    fn holds_as_carrier(&self) -> bool {
+        self.sealer.is_none()
     }
 
     /// The stream this session writes on (SEAM-04 0.14): `Some` exactly for a PUT of more records than one page, unless
@@ -1879,10 +1948,6 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             .codec
             .clone()
             .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
-        let compressed = Representation {
-            compression: codec.tag(),
-            ..RAW
-        };
         let payloads = core::mem::take(&mut self.pending);
         let mut encoded: Vec<(RecordId, Representation, u64, Vec<u8>)> =
             Vec::with_capacity(payloads.len());
@@ -1893,25 +1958,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             };
             let logical = u64::try_from(buf.len()).map_err(|_| refuse(err::ERR_INTERNAL))?;
             let record_id = ids.record_id()?;
-            // SEAM-05 INV-IO-09: the representation is the one applied to this record, never the bucket's selection
-            // alone: a record the codec cannot shrink says `none`
-            match codec.encode(&buf) {
-                Ok(Encoded::Compressed(c)) if c.len() < buf.len() && !c.is_empty() => {
-                    encoded.push((record_id, compressed, logical, c));
-                }
-                Ok(Encoded::Incompressible) => encoded.push((record_id, RAW, logical, buf)),
-                Ok(Encoded::Compressed(_)) => {
-                    tracing::error!(
-                        err.code = "ERR_INTERNAL",
-                        "io.put: the record codec's output is not shorter than its input; nothing is written"
-                    );
-                    return Err(refuse(err::ERR_INTERNAL));
-                }
-                Err(e) => {
-                    tracing::warn!(error = ?e, "io.put: the record codec failed; the PUT fails, nothing is written");
-                    return Err(refuse(err::ERR_INTERNAL));
-                }
-            }
+            let (representation, stored) = encode_record(&*codec, buf)?;
+            encoded.push((record_id, representation, logical, stored));
         }
         let tlvs = [self.profile_context.clone()];
         let records: Vec<RecordWrite<'_>> = encoded
@@ -2131,13 +2179,15 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
     }
 
     /// BENCH ARM (A) 1-sync ONLY: holds the body's record for the caller when the body is exactly one record on the
-    /// shared lane (not inline, no stream lane) and nothing is gathered or written yet. Returns whether it holds.
+    /// shared lane (not inline, no stream lane), the session is raw or compressed (never sealed, S6.21 T1) and nothing
+    /// is gathered or written yet. Returns whether it holds.
     pub fn defer_single_record(&mut self) -> bool {
         // S6.21 (q79): an inline body (B4) is held too: its bytes are also written as the one record that carries the
         // OBJECT_META, so it is durable under one fdatasync before the answer, and it is still published inline
         if self.stream.is_none()
-            // the held record is written raw after the verdict; a sealed or compressed PUT never holds one
-            && !self.transformed()
+            // S6.21 T1 (SEAM-05 owner ruling, 22 Nov 2026): a raw or compressed-only session holds its one record, a
+            // compressed one written through the session's codec; a sealed PUT never holds one (stays two-sync)
+            && self.holds_as_carrier()
             // Rob q125: a copied PUT is never held (its held record would be written on one pool only)
             && !self.copied()
             && self.planned == 1
@@ -2153,7 +2203,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
 
     /// q79 slice 2 (one-sync for a multi-record body, design note S6.19-q79-design-multirecord, SEAM-05 ruling (a)):
     /// holds the body's LAST record for the caller when the body is 2..=16 records on the shared lane (not inline, no
-    /// stream lane, not erasure-coded, not sealed, no single-record hold) and no record is cut yet. The earlier records
+    /// stream lane, not erasure-coded, not sealed (S6.21 T1: a compressed session is held too), no single-record hold)
+    /// and no record is cut yet. The earlier records
     /// are written as usual (batched, or over the stripe); the write that cuts the last record writes the earlier ones
     /// still gathered and then waits for every earlier write still in flight, all at once, so [`Self::finish_deferred`]
     /// hands the last record over only once every earlier record has its receipt. A body of one record is never held
@@ -2164,10 +2215,12 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         #[cfg(not(feature = "ec-provisional"))]
         let coded = false;
         let max = nv_stx_format::object_meta::MAX_EARLIER_RECORDS.saturating_add(1);
-        // q79 slice 3 option (a) (lane nv-stx's SEAM-05 ruling, condition 1: raw carriers only): a sealed session is
-        // never held, so no OBJECT_META v7 entry ever names a keyed record (and its last record is never written raw)
+        // q79 slice 3 option (a) (lane nv-stx's SEAM-05 ruling, condition 1: raw carriers only; S6.21 T1, the owner's
+        // ruling of 22 Nov 2026: compressed carriers too, never keyed): a sealed session is never held, so no
+        // OBJECT_META v7 entry ever names a keyed record (and its last record is never written raw); a compressed
+        // session's earlier records and its held last record all take the session's codec
         if !self.defer
-            && !self.transformed()
+            && self.holds_as_carrier()
             && !coded
             && !self.copied()
             && self.stream.is_none()
@@ -2280,6 +2333,9 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                 },
                 Some(DeferredRecord {
                     lane,
+                    // SEAM-04 INV-PF-05: only a raw body is inline (`begin_object`), so its record is raw
+                    representation: RAW,
+                    logical_length,
                     payload: bytes,
                     earlier: Vec::new(),
                     chain: None,
@@ -2298,6 +2354,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         if u64::try_from(payload.len()).ok() != Some(logical_length) {
             return Err(refuse(err::ERR_INTERNAL));
         }
+        // S6.21 T1: a compressed session's one record, through its codec (before any carrier write)
+        let (representation, record_length, payload) = held_record(self.codec.as_deref(), payload)?;
         Ok((
             PutReady {
                 logical_length,
@@ -2317,6 +2375,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                     security_domain: self.security_domain,
                     staging_lease: self.staging_lease,
                 },
+                representation,
+                logical_length: record_length,
                 payload,
                 earlier: Vec::new(),
                 chain: None,
@@ -2547,6 +2607,9 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             .iter()
             .map(earlier_entry)
             .collect();
+        // S6.21 T1: a compressed session's last record, through its codec as its earlier records were (before any
+        // carrier write)
+        let (representation, record_length, payload) = held_record(self.codec.as_deref(), payload)?;
         Ok((
             PutReady {
                 logical_length,
@@ -2566,6 +2629,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                     security_domain: self.security_domain,
                     staging_lease: self.staging_lease,
                 },
+                representation,
+                logical_length: record_length,
                 payload,
                 earlier,
                 chain,
@@ -2579,6 +2644,12 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
 #[cfg(feature = "object-meta")]
 pub struct DeferredRecord<'s, St: EncodedStore> {
     lane: CommitLane<'s, St>,
+    /// S6.21 T1: the representation the held record is written under: raw, or (a compressed session) the codec's tag
+    /// when it shrank the record and `none` when it did not (SEAM-05 INV-IO-11).
+    representation: Representation,
+    /// The held record's logical length (its bytes before any compression).
+    logical_length: u64,
+    /// The held record's stored bytes: its logical bytes, or their compressed form.
     payload: Vec<u8>,
     /// q79 slice 3 option (a): a held last record's earlier records as OBJECT_META v7/v8 entries, in object order, each
     /// from its receipt ([`earlier_entry`]; empty for a single record; a chained body's final chunk only, q79 C2).
@@ -2618,8 +2689,9 @@ const CHUNK_WIDTH: usize = MAX_INLINE_RECORDS as usize;
 /// q79 slice 3 option (a) (lane nv-stx's SEAM-05 ruling: the entry binds the record ID, the locator, the logical
 /// length and the whole-payload CRC-32C): a durable record as an OBJECT_META v7/v8 or CHUNK_LINK v2 entry, all from its
 /// receipt, so no pass over the bytes. `payload_crc32c` is the CRC of the record's WHOLE stored payload (SEAM-04 §3.8,
-/// CP-014's lane), never a block's. Only a raw record (unkeyed, unsealed, not erasure-coded) is ever an entry: the held
-/// paths that build these refuse every other plan.
+/// CP-014's lane), never a block's; `logical_length` is the record's logical length (for a compressed record, S6.21 T1,
+/// its stored payload is shorter). Only an unkeyed, unsealed, not erasure-coded record, raw or compressed, is ever an
+/// entry: the held paths that build these refuse every other plan.
 #[cfg(feature = "object-meta")]
 #[must_use]
 pub fn earlier_entry(r: &DurabilityReceipt) -> MetaEarlierRecord {
@@ -2688,13 +2760,14 @@ impl<St: EncodedStore> DeferredRecord<'_, St> {
                 value,
             });
         }
+        // S6.21 T1: a compressed session's held record is written as its session encoded it (`held_record`); its
+        // OBJECT_META TLV goes in the header exactly as a raw carrier's, never keyed, under the same one fdatasync
         let records = [RecordWrite {
             record_id,
             kind: RecordKind::DataChunk,
             security_domain: self.lane.security_domain,
-            representation: RAW,
-            logical_length: u64::try_from(self.payload.len())
-                .map_err(|_| failed(refuse(err::ERR_INTERNAL), false))?,
+            representation: self.representation,
+            logical_length: self.logical_length,
             payload: &self.payload,
             tlvs: &tlvs,
             staging_lease: self.lane.staging_lease,
@@ -2714,9 +2787,13 @@ impl<St: EncodedStore> DeferredRecord<'_, St> {
             )
             .await
             .map_err(|e| failed(e, false))?;
-        // SEAM-04 INV-PF-11: one receipt for the one record, after its fdatasync
+        // SEAM-04 INV-PF-11: one receipt for the one record, after its fdatasync, under the representation written
         match (receipts.pop(), receipts.is_empty()) {
-            (Some(r), true) if r.record_id == record_id => Ok(r),
+            (Some(r), true)
+                if r.record_id == record_id && r.representation == self.representation =>
+            {
+                Ok(r)
+            }
             _ => Err(failed(refuse(err::ERR_INTERNAL), true)),
         }
     }

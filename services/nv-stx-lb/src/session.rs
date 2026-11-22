@@ -1591,7 +1591,9 @@ fn local_hello_for(kind: SessionKind, relay: bool, meter: bool) -> Option<LocalH
         // OD-RPC-15 (b): with storage offering bit 12 too, a Dispatch reserves its own credit (no ReserveCredits trip)
         .with(Feature::EXEC_RESERVE_INLINE)
         // S1.16 (G4 PR-1): a PUT's uncertain ending is settled by Reconcile(fence = true) with a storage offering bit 11
-        .with(Feature::RECONCILE_FENCE);
+        .with(Feature::RECONCILE_FENCE)
+        // S1.16 (G4 PR-2): a Complete is permit-gated only on a session that negotiated bit 27 (pipeline::exec)
+        .with(Feature::EXEC_COMPLETE_PERMIT);
     // operator q44 R-E: an exec session offers bit 19 unless NVSTX_IPC_RELAY=0, and binds its GET relay pool after Ready
     if kind == SessionKind::Exec && relay {
         supported = supported.with(Feature::TRANSPORT_LOCAL_RELAY);

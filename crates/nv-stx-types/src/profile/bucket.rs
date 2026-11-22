@@ -10,7 +10,7 @@ use super::{
     CodecSelection, DedupSelection, EncryptionDefault, NamespaceSecurityProfile, ProfileRef,
     ProviderRef, SchemaVersion, Selection,
 };
-use crate::canon::{Cbe, Reader, Writer};
+use crate::canon::{Cbe, Reader, StructCode, Writer};
 use crate::context::{BucketContext, BucketEncryptionSummary, EncryptionSummary, PayloadSuite};
 use crate::error::DomainError;
 use crate::generation::{BucketGeneration, PipelineGeneration, PolicyGeneration, ProfileVersion};
@@ -218,6 +218,64 @@ impl BucketEncryptionProfile {
         } else {
             Err(DomainError::EncryptionProfileImmutable)
         }
+    }
+}
+
+/// DM-CBE struct code of `BucketEncryptionProfile v1` (SEAM-02 §3.16a, the first of the DM profile-record codes).
+pub const BUCKET_ENCRYPTION_PROFILE_CODE: u16 = 0x0204;
+/// The only struct version of [`BUCKET_ENCRYPTION_PROFILE_CODE`].
+pub const BUCKET_ENCRYPTION_PROFILE_VERSION: u16 = 1;
+
+/// The validated struct code, checked at compile time: an invalid code would fail the build, never a request.
+#[allow(
+    clippy::panic,
+    reason = "const evaluation: a panic here is a compile error, unreachable at run time"
+)]
+const PROFILE_CODE: StructCode = match StructCode::new(BUCKET_ENCRYPTION_PROFILE_CODE) {
+    Ok(code) => code,
+    Err(_) => panic!("BUCKET_ENCRYPTION_PROFILE_CODE is not a valid struct code"),
+};
+
+impl Cbe for BucketEncryptionProfile {
+    /// Struct code `0x0204`, version 1, then the fields in declared order (§3.10, §3.16): `schema` as major u16 and
+    /// minor u16, `id` (16), `owner` as `NamespaceScope` (32), `bucket` (16), `mode` as [`EncryptionMode`],
+    /// `security_domain` (16), then `created_with` as `ProfileVersion` u64 and `PolicyGeneration` u64. Decode exactly
+    /// one with [`Cbe::from_cbe_slice`], which refuses a trailing byte.
+    fn encode(&self, w: &mut Writer) {
+        w.struct_header(PROFILE_CODE, BUCKET_ENCRYPTION_PROFILE_VERSION);
+        w.u16(self.schema.major);
+        w.u16(self.schema.minor);
+        self.id.encode(w);
+        self.owner.encode(w);
+        self.bucket.encode(w);
+        self.mode.encode(w);
+        self.security_domain.encode(w);
+        self.created_with.0.encode(w);
+        self.created_with.1.encode(w);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        if r.struct_header(PROFILE_CODE)? != BUCKET_ENCRYPTION_PROFILE_VERSION {
+            return Err(DomainError::UnsupportedSchema);
+        }
+        let schema = SchemaVersion {
+            major: r.u16()?,
+            minor: r.u16()?,
+        };
+        // SEAM-02 INV-DM-10: only schema 1.0 is known, and the bytes carry no room for an unknown minor field, so
+        // any other schema is refused rather than read with fields skipped
+        if schema != SchemaVersion::V1_0 {
+            return Err(DomainError::UnsupportedSchema);
+        }
+        Ok(Self {
+            schema,
+            id: BucketEncryptionProfileId::decode(r)?,
+            owner: NamespaceScope::decode(r)?,
+            bucket: BucketId::decode(r)?,
+            // SEAM-02 INV-DM-14: the mode is explicit; a zeroed mode is MissingRepresentation, never `none`
+            mode: EncryptionMode::decode(r)?,
+            security_domain: SecurityDomainId::decode(r)?,
+            created_with: (ProfileVersion::decode(r)?, PolicyGeneration::decode(r)?),
+        })
     }
 }
 

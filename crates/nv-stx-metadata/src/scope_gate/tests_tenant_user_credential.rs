@@ -4,6 +4,10 @@
 //! namespace: no `0x08` scan, no other principal's mirror or stripe, no mirror write. The user create's scope and the S3
 //! CreatePrincipal context (the same purpose) are unchanged. Keys are written out from their layout where a forgery is the
 //! point (never derived from the gate).
+//!
+//! (S2.x-M2) The root backfill's two exceptions: its own tenant's TenantRecord point get, and ONE insert-if-absent of
+//! the grant principal's exact root mirror, only after the mirror read absent and the record named it the Active
+//! tenant's root.
 
 use super::*;
 use crate::authority::{
@@ -21,11 +25,13 @@ use crate::records::policy_state::{BucketRecord, S3CredentialById};
 use crate::records::principal_mirror::PrincipalMirror;
 use crate::records::publication::{ObjectHead, PolicyStripe};
 use crate::records::role_binding::RoleBinding;
+use crate::records::tenant_record::TenantRecord;
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::id::{
     BucketId, CommitId, CredentialId, OutboxEventId, PrincipalId, RoleBindingId,
 };
 use nv_stx_types::name::ObjectKey;
+use nv_stx_types::principal::{PrincipalHome, PrincipalKind};
 
 const ACTOR: [u8; 16] = [0xA1; 16];
 /// The existing principal the credential is added to.
@@ -348,4 +354,229 @@ fn s36c_the_user_create_and_op55_scopes_are_unchanged() {
         g.scan_of::<S3CredentialBody>().unwrap();
         g.unchecked().unwrap();
     }
+}
+
+/// (S2.x-M2) The TenantRecord of [`tenant`] (or `tenant_id`) naming `root`, in `state`.
+fn tenant_rec(tenant_id: [u8; 16], root: [u8; 16], state: u32) -> TenantRecord {
+    TenantRecord {
+        tenant_id: tenant_id.to_vec(),
+        root_principal: root.to_vec(),
+        state,
+        state_generation: 2,
+        name: "acme".into(),
+    }
+}
+
+/// (S2.x-M2) The exact row the backfill (and a namespace create) writes for `who` homed in `home`.
+fn root_mirror(
+    who: [u8; 16],
+    generation: u64,
+    home: PrincipalHome,
+    active: bool,
+) -> PrincipalMirror {
+    PrincipalMirror::new(
+        &PrincipalId::from_bytes(who).unwrap(),
+        generation,
+        PrincipalKind::LocalUser,
+        home,
+        active,
+    )
+}
+
+/// (S2.x-M2) A fresh add-credential gate of namespace 2 that read its mirror as `mirror` and its tenant's record as
+/// `record` (each read skipped when `None` is given for the outer option).
+fn backfill_gate(
+    mirror: Option<Option<PrincipalMirror>>,
+    record: Option<Option<TenantRecord>>,
+) -> (ScopeGate, Vec<u8>) {
+    let s = cred_scope(2);
+    let mut g = ScopeGate::new(&s).unwrap();
+    let own = mirror_at(2, USER, 0);
+    let trk = TenantRecordKey { tenant: tenant() }.encode(&s).unwrap();
+    if let Some(m) = mirror {
+        g.get::<PrincipalMirror>(&own).unwrap();
+        let v = m.map(|record| Versioned {
+            record,
+            revision: 4,
+        });
+        g.read::<PrincipalMirror>(&own, v.as_ref());
+    }
+    if let Some(t) = record {
+        g.get::<TenantRecord>(&trk).unwrap();
+        let v = t.map(|record| Versioned {
+            record,
+            revision: 1,
+        });
+        g.read::<TenantRecord>(&trk, v.as_ref());
+    }
+    (g, own)
+}
+
+/// (S2.x-M2) ALLOW: once the mirror read answered absent and the tenant's own record named the grant principal as the
+/// Active tenant's root, ONE insert-if-absent of exactly the root's mirror (generation 1, `LocalUser`, home the tenant,
+/// `Active`). DENY on the same gate, before and after: any other value (another generation, state, home, kind,
+/// principal, an NsPolicy stripe body), an overwrite, a compare-and-set, a plain put, a second insert, a delete.
+/// PRESERVE: the own mirror get after every refusal.
+#[test]
+fn s2xm2_the_backfill_inserts_only_the_roots_exact_mirror_once() {
+    let home = PrincipalHome::Tenant(tenant());
+    let want = root_mirror(USER, 1, home, true);
+    // DENY: no reads, no write (the S3.6 slice-3 gate as it was)
+    let s = cred_scope(2);
+    let mut cold = ScopeGate::new(&s).unwrap();
+    scope_violation(
+        cold.put(&mirror_at(2, USER, 0), &want, Some(None)),
+        "a backfill before either read",
+    );
+    let (mut g, own) = backfill_gate(
+        Some(None),
+        Some(Some(tenant_rec(*tenant().as_bytes(), USER, 1))),
+    );
+    // DENY: any other value, every write form but insert-if-absent
+    let mut wrong_kind = want.clone();
+    wrong_kind.kind = root_mirror(USER, 1, home, true).kind + 1;
+    for (v, what) in [
+        (root_mirror(USER, 2, home, true), "another generation"),
+        (root_mirror(USER, 1, home, false), "an Inactive membership"),
+        (
+            root_mirror(USER, 1, PrincipalHome::System, true),
+            "the system home",
+        ),
+        (
+            root_mirror(
+                USER,
+                1,
+                PrincipalHome::Tenant(TenantId::from_bytes([2; 16]).unwrap()),
+                true,
+            ),
+            "another tenant's home",
+        ),
+        (
+            root_mirror(ACTOR, 1, home, true),
+            "another principal's body",
+        ),
+        (wrong_kind, "another kind"),
+    ] {
+        scope_violation(g.put(&own, &v, Some(None)), what);
+    }
+    scope_violation(
+        g.put(&own, &PolicyStripe::default(), Some(None)),
+        "an NsPolicy stripe body",
+    );
+    for expected in [None, Some(Some(4))] {
+        scope_violation(g.put(&own, &want, expected), "an overwrite of the mirror");
+    }
+    scope_violation(
+        g.put(
+            &mirror_at(2, ACTOR, 0),
+            &root_mirror(ACTOR, 1, home, true),
+            Some(None),
+        ),
+        "another principal's mirror",
+    );
+    // ALLOW, once
+    g.put(&own, &want, Some(None)).unwrap();
+    scope_violation(g.put(&own, &want, Some(None)), "a second insert");
+    scope_violation(g.delete::<PrincipalMirror>(&own), "a mirror delete");
+    // PRESERVE
+    g.get::<PrincipalMirror>(&own).unwrap();
+}
+
+/// (S2.x-M2) DENY the backfill insert unless BOTH preconditions hold, each on its own fresh gate: a mirror read that
+/// answered present (an Inactive one: never resurrected), no mirror read, no record read, an absent record, a record
+/// naming another root, a Suspended or Deleted tenant, a record of another tenant ID. ALLOW on the same fixture: both
+/// reads as required.
+#[test]
+fn s2xm2_the_backfill_needs_an_absent_mirror_and_the_active_tenants_own_root() {
+    let home = PrincipalHome::Tenant(tenant());
+    let want = root_mirror(USER, 1, home, true);
+    let t = *tenant().as_bytes();
+    let good = Some(Some(tenant_rec(t, USER, 1)));
+    for (mirror, record, what) in [
+        (
+            Some(Some(root_mirror(USER, 4, home, false))),
+            good.clone(),
+            "a present Inactive mirror",
+        ),
+        (
+            Some(Some(want.clone())),
+            good.clone(),
+            "a present Active mirror",
+        ),
+        (None, good.clone(), "no mirror read"),
+        (Some(None), None, "no record read"),
+        (Some(None), Some(None), "an absent tenant record"),
+        (
+            Some(None),
+            Some(Some(tenant_rec(t, ACTOR, 1))),
+            "a record naming another root",
+        ),
+        (
+            Some(None),
+            Some(Some(tenant_rec(t, USER, 2))),
+            "a Suspended tenant",
+        ),
+        (
+            Some(None),
+            Some(Some(tenant_rec(t, USER, 3))),
+            "a Deleted tenant",
+        ),
+        (
+            Some(None),
+            Some(Some(tenant_rec([2; 16], USER, 1))),
+            "a record of another tenant ID",
+        ),
+    ] {
+        let (mut g, own) = backfill_gate(mirror, record);
+        scope_violation(g.put(&own, &want, Some(None)), what);
+    }
+    // ALLOW: the same fixture with both reads as required
+    let (mut g, own) = backfill_gate(Some(None), good);
+    g.put(&own, &want, Some(None)).unwrap();
+}
+
+/// (S2.x-M2) ALLOW the add-credential scope's point get of its own tenant's TenantRecord. DENY: another tenant's record
+/// (written out, and by the codec), a TenantRecord range read, write or delete; and the record get under the user
+/// create's and the S3 CreatePrincipal's scopes (no credential arm). PRESERVE: the own get after every refusal.
+#[test]
+fn s2xm2_only_the_scopes_own_tenant_record_is_read() {
+    let s = cred_scope(2);
+    let mut g = ScopeGate::new(&s).unwrap();
+    let own = TenantRecordKey { tenant: tenant() }.encode(&s).unwrap();
+    let other_tenant = TenantId::from_bytes([2; 16]).unwrap();
+    let other = TenantRecordKey {
+        tenant: other_tenant,
+    }
+    .key_bytes()
+    .unwrap();
+    g.get::<TenantRecord>(&own).unwrap();
+    scope_violation(g.get::<TenantRecord>(&other), "another tenant's record");
+    scope_violation(
+        TenantRecordKey {
+            tenant: other_tenant,
+        }
+        .encode(&s)
+        .map(|_| ()),
+        "another tenant's record key",
+    );
+    let mut longer = own.clone();
+    longer.push(0);
+    scope_violation(g.get::<TenantRecord>(&longer), "the record with a tail");
+    scope_violation(g.scan_of::<TenantRecord>(), "a 0x01 range read");
+    for expected in [Some(None), None, Some(Some(1))] {
+        scope_violation(
+            g.put(&own, &tenant_rec(*tenant().as_bytes(), USER, 1), expected),
+            "a TenantRecord write",
+        );
+    }
+    scope_violation(g.delete::<TenantRecord>(&own), "a TenantRecord delete");
+    for other_scope in [user_scope(2), op55_scope(2)] {
+        let g = ScopeGate::new(&other_scope).unwrap();
+        scope_violation(
+            g.get::<TenantRecord>(&own),
+            "a TenantRecord get without the credential arm",
+        );
+    }
+    // PRESERVE
+    g.get::<TenantRecord>(&own).unwrap();
 }
