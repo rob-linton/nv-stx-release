@@ -740,12 +740,15 @@ impl<C: MonotonicClock> Pipeline<C> {
         let md5: [u8; 16] = <[u8; 16]>::try_from(md5.finalize().as_slice())
             .map_err(|_| S3Error::code(err::ERR_INTERNAL))?;
         // SEAM-05 INV-IO-19: the permit carries the length and digest of exactly the bytes posted; storage matches its own
-        put.finish(
+        // S1.16: an uncertain ending after the permit is reconciled through the pool, as a PutObject's (boxed: no
+        // reconcile held inline in the copy's future)
+        Box::pin(put.finish(
             peer,
             md5,
             nv_stx_s3::adapter::ReceivedDigest::sha256(sha256),
             VALIDATED_FRAMING_LENGTH,
-        )
+            self.exec.as_ref(),
+        ))
         .await
         .map_err(exec_err)
     }

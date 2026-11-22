@@ -18,7 +18,11 @@
 //!   `Active`), the tenant's NamespaceNameIndex `0x2E` row for the canonical name, the new namespace's NamespaceFence
 //!   `0x0F` (`Active` at epoch 1), its NamespaceSecurityProfile `0xC0` version 1 (explicit `none`) and its `STRIPES`
 //!   namespace PolicyStripe `0x05` rows at generation 1 (the fixed count `bed_source`'s `PolicyStripes::BED_DEFAULT`
-//!   is), every one insert-if-absent. A name the tenant's index already holds is `MD_NAMESPACE_NAME_TAKEN` (409),
+//!   is), and (S2.x-M, XO GO of 22 November 2026) the tenant root's principal mirror (PolicyStripe `0x05`,
+//!   `scope_kind` `0x03`, stripe 0, under the new namespace's header: `LocalUser`, home the tenant, membership `Active`,
+//!   generation 1, as CreatePrincipal writes one; the root is the TenantRecord's `root_principal` as this transaction
+//!   read it), so the root, the namespace owner (SEAM-14 §3.3), can add its own S3 credential; every one
+//!   insert-if-absent. A name the tenant's index already holds is `MD_NAMESPACE_NAME_TAKEN` (409),
 //!   raised only here, after the decision, echoing no ID; another tenant's same name is no conflict. A drawn namespace
 //!   that already has rows is `MD_CONFLICT` (a retry draws another). Nothing is written on any refusal.
 //! - **Replay.** A committed request under the same actor, key and digest answers its stored outcome (the namespace the
@@ -31,8 +35,8 @@ use nv_stx_metadata::admin_audit::{T2_PARTITION, created_namespace};
 use nv_stx_metadata::authority::{
     AdminIdempotencyKey, AdminIdempotencyRecord, GuardedTxn, MdError, MetadataAuthority,
     MetadataScope, NamespaceFenceKey, NamespaceNameIndexKey, NamespaceOwnershipKey,
-    NamespaceSecurityProfileKey, PolicyStripeKey, STRIPES, ScopePurpose, StripeScope,
-    TenantRecordKey, TxnMode, TxnOptions,
+    NamespaceSecurityProfileKey, PolicyStripeKey, PrincipalMirrorKey, STRIPES, ScopePurpose,
+    StripeScope, TenantRecordKey, TxnMode, TxnOptions,
 };
 use nv_stx_metadata::records::cluster_session::PRINCIPAL_ACTIVE;
 use nv_stx_metadata::records::idempotency::{IdempotencyRecord, idem_key_of};
@@ -41,6 +45,7 @@ use nv_stx_metadata::records::namespace_create::{
 };
 use nv_stx_metadata::records::namespace_fence::NamespaceFence;
 use nv_stx_metadata::records::namespace_security_profile::NamespaceSecurityProfile;
+use nv_stx_metadata::records::principal_mirror::PrincipalMirror;
 use nv_stx_metadata::records::publication::PolicyStripe;
 use nv_stx_metadata::records::role_binding::{
     BindingBody as _, BindingScope, BindingScopeKind, RoleBinding, RoleBindingState,
@@ -50,6 +55,7 @@ use nv_stx_metadata::records::tenant_record::{TENANT_ACTIVE, TenantRecord};
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::id::{NamespaceId, PrincipalId, TenantId};
 use nv_stx_types::name::NamespaceName;
+use nv_stx_types::principal::{PrincipalHome, PrincipalKind};
 
 use crate::audit_t2::{AdminAuditDraft, append_admin_audit};
 use crate::bucket_admin::{BucketAdminTxn, integrity, refuse};
@@ -239,10 +245,15 @@ where
     let tenant = txn
         .get::<TenantRecord>(&TenantRecordKey { tenant: ns.tenant })
         .await?;
-    if tenant.is_none_or(|t| t.record.state != TENANT_ACTIVE) {
+    let Some(tenant) = tenant.filter(|t| t.record.state == TENANT_ACTIVE) else {
         tracing::info!("namespace create refused: no Active tenant at the path's ID; concealed");
         return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
-    }
+    };
+    // (S2.x-M) the tenant root, from the record this transaction read (its body check holds it 16 non-zero bytes)
+    let root = <[u8; 16]>::try_from(tenant.record.root_principal.as_slice())
+        .ok()
+        .and_then(|b| PrincipalId::from_bytes(b).ok())
+        .ok_or_else(|| integrity("tenant record names no root principal"))?;
     // (4) SEAM-03 INV-MD-12: the tenant's name row, insert-if-absent; a held name is the one 409, echoing no ID
     let name_key = NamespaceNameIndexKey { name: name.clone() };
     if txn.get::<NamespaceNameIndex>(&name_key).await?.is_some() {
@@ -306,6 +317,22 @@ where
             None,
         )?;
     }
+    // SEAM-14 INV-AUZ-62: (S2.x-M, XO GO of 22 November 2026) the tenant root, the namespace owner (§3.3), is an Active
+    // member of its tenant's new namespace from the create's own commit: its mirror (OD-MD-24 (a)), as CreatePrincipal
+    // writes one, so the root's own S3 credential create finds it
+    // SEAM-02 INV-DM-30: homed in the scope's own tenant, never another
+    // SEAM-03 INV-MD-16: insert-if-absent, never an overwrite
+    txn.put_if_revision(
+        &PrincipalMirrorKey { principal: root },
+        &PrincipalMirror::new(
+            &root,
+            1,
+            PrincipalKind::LocalUser,
+            PrincipalHome::Tenant(ns.tenant),
+            true,
+        ),
+        None,
+    )?;
     // (6) SEAM-18 INV-TEL-02: the create's T2 event commits with it or not at all (SEAM-17 INV-MGT-12)
     let (draft, audit_event_id) = audit(&NamespaceCreateAudit {
         tenant: ns.tenant,

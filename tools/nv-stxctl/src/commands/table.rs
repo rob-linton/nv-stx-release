@@ -4983,6 +4983,10 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("namespaces.keys.rotate", "KeyChanged"),
     ("namespaces.keys.revoke", "KeyChanged"),
     (
+        "namespaces.keys.security_domains.register",
+        "SecurityDomainRegistered",
+    ),
+    (
         "namespaces.observability.racks.sessions.create",
         "RacksSessionTicket",
     ),

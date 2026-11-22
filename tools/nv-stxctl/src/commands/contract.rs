@@ -157,6 +157,14 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
          a later slice",
     ),
+    allow(
+        Registry,
+        "namespaces.keys.security_domains.register",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only (with --idempotency-key); its nv-stxctl command comes in a later slice \
+         (S4.10b2-1b added the route after slice 1)",
+    ),
     // /dev/v1: none (S2.19's test-clock row typed the two test-clock operations as `console dev sessions test-clock
     // get|set`)
     // the agent's local paths: 1
