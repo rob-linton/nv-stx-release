@@ -173,6 +173,8 @@ pub(crate) struct Double {
     /// D503: with `serves_plan`, the plan names no holder (its pages carry no candidate: an inline version, which any
     /// storage serves).
     pub(crate) plan_holderless: bool,
+    /// S4.32 S3: with `serves_plan`, page 0's candidates are these holders, in this order (`None`: the golden plan's).
+    pub(crate) plan_holders: Option<Vec<nv_stx_types::topology::InstanceRef>>,
     /// With `serves_plan` (S4.6 slice 2): every `ResolveRead` answers the golden delete-marker plan.
     pub(crate) serves_marker: bool,
     /// (S3.5 slice 3a) With `serves_plan`: the version is a derived one (the plan carries `lineage_ref`); a request that
@@ -472,6 +474,7 @@ fn resolved_plan(
     body: &[u8],
     metadata: Option<bool>,
     holderless: bool,
+    holders: Option<&[nv_stx_types::topology::InstanceRef]>,
     lineage: Option<&[nv_stx_metadata::lb_adapter::LineageSource]>,
     empty: bool,
     head: Option<nv_stx_types::id::InternalGenerationId>,
@@ -496,6 +499,15 @@ fn resolved_plan(
         for p in &mut plan.pages {
             p.candidates.clear();
         }
+    }
+    if let (Some(h), Some(p)) = (holders, plan.pages.first_mut()) {
+        p.candidates = h
+            .iter()
+            .map(|w| nv_stx_metadata::lb_adapter::CandidateHolder {
+                worker: *w,
+                local_encoded_bytes: 5,
+            })
+            .collect();
     }
     // S4.6 slice 3a: a named version resolves to the generation its token names, as CP-019's `build_plan` selects it
     if let nv_stx_types::PublicVersionSelector::Id(t) = req.version {
@@ -660,6 +672,7 @@ impl Double {
             lineage_aware: Mutex::new(Vec::new()),
             plan_metadata: None,
             plan_holderless: false,
+            plan_holders: None,
             resolve_refusals: Vec::new(),
             resolve_errors: Vec::new(),
             serves_marker_only: false,
@@ -748,6 +761,16 @@ impl Double {
     pub(crate) fn serving_plan_holderless(mut self) -> Self {
         self.serves_plan = true;
         self.plan_holderless = true;
+        self
+    }
+
+    /// S4.32 S3: [`Double::serving_plan`], page 0 naming `holders` as its candidates, in that order.
+    pub(crate) fn serving_plan_holders(
+        mut self,
+        holders: Vec<nv_stx_types::topology::InstanceRef>,
+    ) -> Self {
+        self.serves_plan = true;
+        self.plan_holders = Some(holders);
         self
     }
 
@@ -921,6 +944,7 @@ impl Double {
                         body,
                         self.plan_metadata,
                         self.plan_holderless,
+                        self.plan_holders.as_deref(),
                         self.plan_lineage.then_some(&self.plan_sources[..]),
                         self.plan_empty,
                         self.head.lock().unwrap().0,

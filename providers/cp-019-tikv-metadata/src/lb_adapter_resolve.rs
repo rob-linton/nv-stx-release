@@ -91,7 +91,12 @@ async fn prime_resolve<P: PolicySnapshot>(
         key,
         generation,
         &guard_keys,
-        Vec::new(),
+        // S4.32 S3: the ClusterMembership 0x22 record rides round 1, so `drop_released_holders` (and a held key's
+        // answer) read it from this batch, never in a round trip of its own
+        nv_stx_metadata::records::cluster_membership::cluster_membership_key()
+            .ok()
+            .into_iter()
+            .collect(),
         req.expected_selection,
     )
     .await
@@ -479,6 +484,37 @@ const _: () = assert!((PLAN_TTL_MS as u64) < TOKEN_LIFETIME_MS);
 pub const LAYOUT_V1: u8 = 0x01;
 /// At most this many candidates per page (§3.16 `PageSummary`).
 const CANDIDATES_MAX: usize = 4;
+
+/// S4.32 S3: drops from `candidates` each holder whose node the ClusterMembership `0x22` record, read in `snap`, has
+/// Fenced or Removed, so the lb's walk of page 0 does not lead with a released node. No record: nothing is dropped. When
+/// every candidate is released, the list stays as it is: an empty list would tell the lb that any storage serves the
+/// version (SEAM-03 §3.16), and the lb's own membership view still routes nothing to those nodes (its 503).
+///
+/// # Errors
+/// The store's failure class, or a record that does not decode (fail closed, as every other read of this snapshot).
+async fn drop_released_holders<Q: PolicySnapshot>(
+    snap: &mut Q,
+    candidates: &mut Vec<(NodeId, CandidateHolder)>,
+) -> Result<(), MdError> {
+    use nv_stx_metadata::records::cluster_membership::{
+        MemberState, cluster_membership_key, decode_cluster_membership,
+    };
+    let key = cluster_membership_key()?;
+    let Some(v) = PolicySnapshot::get(snap, key.clone()).await? else {
+        return Ok(());
+    };
+    let (record, _) = decode_cluster_membership(&key, &v)?;
+    // SEAM-03 INV-MD-33: a hint, never authority: a released holder is passed over only while a live one remains
+    let released = |n: &NodeId| {
+        record
+            .member(n.as_bytes())
+            .is_some_and(|m| matches!(m.member_state(), MemberState::Fenced | MemberState::Removed))
+    };
+    if candidates.iter().any(|(n, _)| !released(n)) {
+        candidates.retain(|(n, _)| !released(n));
+    }
+    Ok(())
+}
 
 /// S6.23 MAJOR-B: what a not-found read of `(bucket, key)` answers from the key's HeldKeyMarker `0x1D` and (only when
 /// one is present) the ClusterMembership `0x22` record, both read in `snap` ([`crate::held_marker::not_found_answer`]).
@@ -1176,6 +1212,11 @@ where
                     },
                 )),
             }
+        }
+        // S4.32 S3: with more than one candidate, a holder the membership has Fenced or Removed is dropped before the
+        // cap, so it neither leads the list nor takes a live holder's place. A single holder reads nothing more
+        if candidates.len() > 1 {
+            drop_released_holders(snap, &mut candidates).await?;
         }
         candidates.sort_by(|(na, a), (nb, b)| {
             b.local_encoded_bytes
