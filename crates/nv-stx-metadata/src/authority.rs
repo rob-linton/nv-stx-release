@@ -5173,6 +5173,23 @@ impl ReadSetKey for RestoreHeadKey {
     }
 }
 
+/// BackupRecord kind `0x07` ExportRecord (SEAM-24 §3.3, §3.16; S4.18 T5-1).
+pub const BACKUP_KIND_EXPORT: u8 = 0x07;
+
+/// ExportRecord key (SEAM-24 §3.3): `(kind 0x07, id = export_id)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExportRecordKey {
+    pub export: nv_stx_types::id::ExportId,
+}
+
+impl ReadSetKey for ExportRecordKey {
+    const FAMILY: u8 = FAMILY_BACKUP_RECORD;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.u8(BACKUP_KIND_EXPORT).id(self.export.as_bytes())?;
+        Ok(())
+    }
+}
+
 read_set_key!(
     BackupCoverageKey,
     BackupKeyDependencyKey,
@@ -5180,7 +5197,8 @@ read_set_key!(
     BackupStateKey,
     CheckpointKey,
     RestoreRecordKey,
-    RestoreHeadKey
+    RestoreHeadKey,
+    ExportRecordKey
 );
 
 /// The 16-byte id field `b` of a body as a typed id, refused `MD_VALUE_MALFORMED` (SEAM-03 INV-MD-38's self-key reads).
@@ -5245,6 +5263,14 @@ backup_state_record!(
     nv_stx_types::id::CheckpointKind,
     "checkpoint_id is not a CheckpointId",
     |checkpoint| CheckpointKey { checkpoint }
+);
+backup_state_record!(
+    crate::records::backup_state::ExportRecord,
+    ExportRecordKey,
+    export_id,
+    nv_stx_types::id::ExportKind,
+    "export_id is not an ExportId",
+    |export| ExportRecordKey { export }
 );
 
 impl Record for crate::records::restore::RestoreRecord {

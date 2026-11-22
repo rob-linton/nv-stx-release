@@ -486,6 +486,18 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             job_request::OP_JOB_CREATE,
         ),
+        // (S4.18 T5-1) the owner's export open and its state read, relayed by CP-005 only, each inside its own route
+        // (`dispatch::BOUND_INNER_OPERATIONS`)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            backups::CP_005,
+            dispatch::OPERATION_BACKUP_EXPORT,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            backups::CP_005,
+            dispatch::OPERATION_BACKUP_EXPORT_GET,
+        ),
     ];
     // test-clock slice (a) (nv-stx3's SCC-op ruling, 19 November 2026): the local agent's production re-entry inspects
     // and discards a development test clock's TimeFrontier; the only operation served to the agent's own dispatches
@@ -2399,6 +2411,9 @@ impl MetadataHandler for ProductHandler {
             test_clock_script::OP_TEST_CLOCK_SCRIPT => {
                 test_clock_script::answer(self, origin, &id, request)
             }
+            // (S4.18 T5-1) admitted for CP-005 only (`allowed`), each inside its own route
+            dispatch::OPERATION_BACKUP_EXPORT => self.backup_export(&id, request),
+            dispatch::OPERATION_BACKUP_EXPORT_GET => self.backup_export_get(&id, request),
             // the allowlists name nothing else; a new entry needs its own arm here
             _ => {
                 dispatch::problem_response(err::ERR_UNSUPPORTED, &id).unwrap_or(DispatchResponse {
@@ -2547,6 +2562,8 @@ pub(crate) mod backup_policy;
 // S4.18 T2-1d-3b: `metadata.backup.open` and `metadata.backup.get`, behind `POST`/`GET N/backups`
 pub(crate) mod backups;
 pub(crate) mod descriptor;
+// S4.18 T5-1: `metadata.backup.export` and `metadata.backup.export_get`, behind `POST N/backups/{ck}/export` and its GET
+pub(crate) mod exports;
 mod plugin_binding;
 pub(crate) mod policy_get;
 #[cfg(feature = "backup-loopback")]

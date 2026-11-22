@@ -88,6 +88,9 @@ pub mod tenant_create;
 pub mod assign_cache;
 /// S4.18 T2-1b-3: a checkpoint's ACCEPT transaction (the kernel decides; CP-019 reads and writes in one commit).
 pub mod backup_accept;
+/// S4.18 T5-1: a namespace export opened (Export lease, ExportRecord `0xB0` kind `0x07`), read as logical objects at
+/// its snapshot, and closed.
+pub mod backup_export;
 /// S4.18 B4: a namespace's BackupPolicy `0xB0` kind `0x01` and its Destination `0x0E`, under the kernel-minted grant
 /// scope.
 pub mod backup_policy;
@@ -131,6 +134,8 @@ pub mod namespace_profile;
 /// S4.21 5b-2: the record half of C2 `OwnMeterProducer`, an lb's own `LbRelay` producer found in or added to the
 /// TelemetryAssignment `0x11` family (IDs minted by the caller's issuer port).
 pub mod own_producer;
+/// S4.19 PR-B: a bucket ownership transfer's usage checks and its `AttributionTransfer` evidence, in its transaction.
+pub mod owner_transfer;
 /// S2.7 task 3 slice 1: a bucket's new PluginBinding `0x80`, under the kernel-minted BindingAdmin grant scope.
 pub mod plugin_binding;
 /// CreatePrincipal metadata: a principal mirror row and its first S3 credential in one transaction (S1.14 task 3).

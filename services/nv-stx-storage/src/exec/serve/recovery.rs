@@ -43,14 +43,27 @@ impl<S: ExecSource> ExecHost<S> {
             node: *self.service.issuer.node.as_bytes(),
             boot_epoch: self.s1_boot.unwrap_or(0),
         });
-        Arc::new(StorageRecoveryMethods::new(
-            attempts,
-            BlockingWriter {
+        let sealer = sealer.map(Arc::new);
+        // S4.18 T5-1: the export methods in front of the checkpoint methods, over the same writer and seal signer
+        let export = crate::recovery_methods::export::ExportMethods {
+            port: BlockingWriter {
                 rt: self.rt.clone(),
-                writer,
+                writer: Arc::clone(&writer),
             },
-            ArtifactDigest(release),
-            sealer.map(Arc::new),
-        ))
+            sealer: sealer.clone(),
+            exports: crate::recovery_methods::export::open_exports(),
+        };
+        Arc::new(crate::recovery_methods::export::WithExports {
+            base: StorageRecoveryMethods::new(
+                attempts,
+                BlockingWriter {
+                    rt: self.rt.clone(),
+                    writer,
+                },
+                ArtifactDigest(release),
+                sealer,
+            ),
+            export,
+        })
     }
 }

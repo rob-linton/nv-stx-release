@@ -723,6 +723,9 @@ pub mod audit_details {
         /// 0x00090009 `bak.restore.failed` (SEAM-24; S4.18 T4-1c).
         #[prost(message, tag = "589833")]
         BakRestoreFailed(super::BakRestoreFailed),
+        /// 0x0009000A `bak.export.started` (SEAM-24; S4.18 T5-1).
+        #[prost(message, tag = "589834")]
+        BakExportStarted(super::BakExportStarted),
         /// 0x00070015 `mgt.namespace.limits_updated` (SEAM-17; WP-D3-19 task 2).
         #[prost(message, tag = "458773")]
         MgtNamespaceLimitsUpdated(super::MgtNamespaceLimitsUpdated),
@@ -1291,6 +1294,36 @@ pub struct BakRestoreFailed {
     /// 32 B: SHA-256 of the trust anchor's DER SPKI, never the key.
     #[prost(bytes = "vec", tag = "7")]
     pub anchor_fingerprint: Vec<u8>,
+    /// 8 B: the SEAM-20 key fingerprint, never the `Idempotency-Key`.
+    #[prost(bytes = "vec", tag = "8")]
+    pub key_fingerprint: Vec<u8>,
+}
+
+/// `BakExportStarted` (SEAM-24 §3.16, §3.19; S4.18 T5-1): the namespace owner's `POST N/backups/{checkpoint_id}/export`
+/// opened an export, in the open's own transaction (T1). Identifiers and numbers only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BakExportStarted {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B `ExportId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub export_id: Vec<u8>,
+    /// 16 B source `CheckpointId` (provenance), never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub checkpoint_id: Vec<u8>,
+    /// 32 B: SHA-256 of the canonical `ExportScope` body.
+    #[prost(bytes = "vec", tag = "4")]
+    pub scope_digest: Vec<u8>,
+    /// The named buckets in the scope; 0 = every bucket of the namespace.
+    #[prost(uint64, tag = "5")]
+    pub buckets: u64,
+    /// The SEAM-24 trust class code: 1 trusted infrastructure, 2 confidential namespace.
+    #[prost(uint32, tag = "6")]
+    pub trust_class: u32,
+    /// The export snapshot's PD TSO, ≥ 1.
+    #[prost(uint64, tag = "7")]
+    pub snapshot_ts: u64,
     /// 8 B: the SEAM-20 key fingerprint, never the `Idempotency-Key`.
     #[prost(bytes = "vec", tag = "8")]
     pub key_fingerprint: Vec<u8>,

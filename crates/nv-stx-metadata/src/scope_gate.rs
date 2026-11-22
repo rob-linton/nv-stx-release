@@ -88,7 +88,8 @@
 //! (S4.18 T2-1b; SEAM-03 owner nv-stx5) [`ScopePurpose::BackupTicket`], CP-019's backup ticket and acceptance: its
 //! namespace's `0xB0` rows of kinds `0x01` (point get only), `0x03` BackupState, `0x04` Checkpoint, `0x0B`
 //! BackupKeyDependency (which the acceptance alone writes, SEAM-24 INV-BAK-28; SEAM-03/SEAM-24 owner ruling of 17
-//! November 2026) and `0x0C` BackupCoverage (point get; insert-if-absent or compare-and-set, never a plain put), its
+//! November 2026), `0x0C` BackupCoverage and (S4.18 T5-1) `0x07` ExportRecord (point get; insert-if-absent or
+//! compare-and-set, never a plain put), its
 //! Destination `0x0E` rows (point get only), its actor's Idempotency `0x0B` rows and outbox partition 0 as the profile
 //! update reaches them. No range read, no delete, no marker (self-marked), never any other `0xB0` kind.
 //!
@@ -379,6 +380,7 @@ use crate::admin_audit::created_namespace;
 use crate::admin_audit::created_tenant;
 use crate::authority::BACKUP_KIND_CHECKPOINT;
 use crate::authority::BACKUP_KIND_COVERAGE;
+use crate::authority::BACKUP_KIND_EXPORT;
 use crate::authority::BACKUP_KIND_KEY_DEPENDENCY;
 use crate::authority::BACKUP_KIND_POLICY;
 use crate::authority::BACKUP_KIND_RESTORE;
@@ -464,6 +466,7 @@ use crate::authority::ScopePurpose;
 use crate::authority::StripeScope;
 use crate::authority::SystemFirstGrantKey;
 use crate::authority::TenantRecordKey;
+use crate::authority::UsageCounterShardKey;
 use crate::authority::Versioned;
 use crate::authority::job_mint_marker_key;
 use crate::key::{AdminScope, DomainClass, KeyRange, ScopeHeader, read_header};
@@ -1185,9 +1188,14 @@ pub fn family_admitted(
         // policy stripes and its target's principal mirror (both PolicyStripe 0x05; `ScopeGate` pins which), the
         // namespace's 0x43 rows read only (the namespace.admin grant), the actor's own idempotency record and outbox
         // partition 0; no range read but the 0x43 one, no delete, no new family
+        // (S4.19 PR-B, nv-stx8's SEAM-21 condition (5)) plus, read only: its bucket's UsageCounterShard 0x61 rows (point
+        // get, pinned by `ScopeGate` to that bucket, and range read) for the level it moves, and the namespace's 0x03
+        // and 0x61 range reads for the new owner's level when it has a finite allowance; no 0x61 write
         ScopePurpose::BucketOwnershipAdmin => matches!(
             (family, op),
             (FAMILY_BUCKET_RECORD | FAMILY_BUCKET_NAME_CATALOG, Get | Put)
+                | (FAMILY_BUCKET_RECORD | FAMILY_USAGE_COUNTER_SHARD, Scan)
+                | (FAMILY_USAGE_COUNTER_SHARD, Get)
                 | (FAMILY_POLICY_STRIPE, Get | Put)
                 | (FAMILY_NAMESPACE_ROLE_BINDING, Get | Scan)
                 | (FAMILY_IDEMPOTENCY, Get | Put)
@@ -1451,6 +1459,8 @@ struct FeedAudit {
 struct OwnershipKeys {
     record: Vec<u8>,
     stripe_prefix: Vec<u8>,
+    /// (S4.19 PR-B) Its bucket's UsageCounterShard `0x61` key less its dimension and shard (`... 61 04 bucket`).
+    shard_prefix: Vec<u8>,
     mirror: Vec<u8>,
     bucket: [u8; 16],
     target: [u8; 16],
@@ -2054,9 +2064,13 @@ impl ScopeGate {
                 .encode(scope)?;
                 // the stripe number is the key's last two bytes (SEAM-03 §3.4.4)
                 stripe_prefix.truncate(stripe_prefix.len().saturating_sub(2));
+                let mut shard_prefix = UsageCounterShardKey::bucket(*bucket, 0, 0).encode(scope)?;
+                // the dimension and the shard are the key's last four bytes (SEAM-03 §3.4.4)
+                shard_prefix.truncate(shard_prefix.len().saturating_sub(4));
                 Some(Box::new(OwnershipKeys {
                     record: BucketRecordKey { bucket: *bucket }.encode(scope)?,
                     stripe_prefix,
+                    shard_prefix,
                     mirror: PrincipalMirrorKey { principal: *target }.encode(scope)?,
                     bucket: *bucket.as_bytes(),
                     target: *target.as_bytes(),
@@ -2332,11 +2346,11 @@ impl ScopeGate {
             }
             // SEAM-03 INV-MD-02: (S4.19 T3) a counter of one of its buckets (0x04; `put` keeps those read-only) or of
             // its OWN namespace (0x03 and the scope's namespace ID); another namespace's 0x03 shard is refused
-            FAMILY_USAGE_COUNTER_SHARD => {
-                self.purpose == ScopePurpose::LimitsAdmin
-                    && (tail.first() == Some(&QUOTA_SCOPE_BUCKET)
-                        || self.own_namespace_shard(tail)
-                        || self.own_user_shard(tail))
+            // (merge of #3040 and the fold) guarded, so a BucketOwnershipAdmin transfer reaches its own arm below
+            FAMILY_USAGE_COUNTER_SHARD if self.purpose == ScopePurpose::LimitsAdmin => {
+                tail.first() == Some(&QUOTA_SCOPE_BUCKET)
+                    || self.own_namespace_shard(tail)
+                    || self.own_user_shard(tail)
             }
             // SEAM-03 INV-MD-02: (S4.19 T3) the accepted grant's instance, a namespace target's own namespace only
             // (`own_key` pinned the header); (user grant) a point key names the install's own kind: 0x01 for the
@@ -2356,6 +2370,12 @@ impl ScopeGate {
                 .ownership
                 .as_ref()
                 .is_some_and(|o| key == o.record.as_slice()),
+            // SEAM-03 INV-MD-02: (S4.19 PR-B) a transfer's point gets of counter shards name its own bucket's only:
+            // that bucket's shard prefix and one (dimension, shard) pair
+            FAMILY_USAGE_COUNTER_SHARD => self.ownership.as_ref().is_some_and(|o| {
+                key.len() == o.shard_prefix.len().saturating_add(4)
+                    && key.starts_with(&o.shard_prefix)
+            }),
             // SEAM-03 INV-MD-02: (S4.19 T3) the name entry is keyed by name, so it is pinned at the put: only the entry
             // this transaction read, naming the scope's bucket, moves ([`Self::moves_owner`])
             FAMILY_BUCKET_NAME_CATALOG => self.ownership.is_some(),
@@ -2385,12 +2405,15 @@ impl ScopeGate {
             // SEAM-03 INV-MD-02: (S4.18 T2-1b) the ticket's own kinds, with the key-dependency 0x0B kind the acceptance
             // alone writes (SEAM-24 INV-BAK-28; owner ruling of 17 November 2026) under the coverage 0x0C rules; the
             // policy and destination read only
+            // SEAM-24 INV-BAK-20: (S4.18 T5-1) and the ExportRecord 0x07 the export open and close write, under the same
+            // point-get-then-compare-and-set rules (the SEAM-03 owner's ruling Q2, 21 November 2026)
             FAMILY_BACKUP_RECORD => match tail.first().copied() {
                 Some(
                     BACKUP_KIND_STATE
                     | BACKUP_KIND_CHECKPOINT
                     | BACKUP_KIND_KEY_DEPENDENCY
-                    | BACKUP_KIND_COVERAGE,
+                    | BACKUP_KIND_COVERAGE
+                    | BACKUP_KIND_EXPORT,
                 ) => true,
                 Some(BACKUP_KIND_POLICY) => !write,
                 _ => false,

@@ -565,8 +565,9 @@ mod tests {
                 "ADM_",
                 0x15,
                 // ordinals 6 and 8, (SEAM-21 slice 1, bucket limits) 14, 15 and 19, (slice 2, quota
-                // enforcement) 1 and 12, and (WP-D3-19, tenant/namespace limits) 3
-                8,
+                // enforcement) 1 and 12, (WP-D3-19, tenant/namespace limits) 3, and (S4.19 PR-B, ownership
+                // transfer) 5
+                9,
             ),
             (
                 include_str!("../../../schemas/errors/fixtures/con/codes.v1.json"),
