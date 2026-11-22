@@ -786,3 +786,159 @@ fn s2xm_a_new_namespace_lets_its_tenant_root_mint_its_own_s3_key_and_no_other_ro
     // PRESERVE: B's root in B's namespace
     root_adds_own_key(&mem, B, 0x72, root_of(B), 0xC5, AKID_B).unwrap();
 }
+
+/// (S2.x-M2) The stored key of `who`'s mirror in `(t, n)`.
+fn mirror_key(t: u8, n: u8, who: [u8; 16]) -> Vec<u8> {
+    PrincipalMirrorKey {
+        principal: pid(who),
+    }
+    .encode(&create_scope(t, n, P))
+    .unwrap()
+}
+
+/// (S2.x-M2) `(t, n)` created as a namespace create wrote it before S2.x-M: every row of the create but its root's
+/// mirror (removed after the create, so the rest is byte for byte the product's).
+fn pre_fix_namespace(mem: &Mem, t: u8, n: u8, name: &str, fp: u64) {
+    create(mem, P, t, n, name, fp).unwrap();
+    mem.remove_value(&mirror_key(t, n, root_of(t)));
+    assert!(mirror_of(mem, t, n, root_of(t)).is_none());
+}
+
+/// The number of principal mirror rows (PolicyStripe `0x05`, `scope_kind` `0x03`) stored under `(t, n)`.
+fn mirror_rows(mem: &Mem, t: u8, n: u8) -> usize {
+    let key = mirror_key(t, n, root_of(t));
+    // the namespace header, the family byte and `scope_kind`: every mirror of the namespace shares them
+    let prefix = key.get(..key.len() - 18).unwrap();
+    mem.snapshot()
+        .keys()
+        .filter(|k| k.starts_with(prefix))
+        .count()
+}
+
+/// (S2.x-M2, XO order of 22 November 2026; SEAM-14 INV-AUZ-62) ALLOW: in a namespace created before S2.x-M (no root
+/// mirror), the tenant root's first add-credential backfills its mirror exactly once, the row a create writes since
+/// S2.x-M, and the root mints its own S3 key. A second run is a no-op: the replay writes nothing at all, and a second
+/// credential under a new key leaves the mirror's stored bytes unchanged (no rewrite, still one mirror row).
+#[test]
+fn s2xm2_a_pre_fix_namespace_backfills_its_root_mirror_once_and_the_root_mints_its_key() {
+    const AKID_1: &str = "NXKKKKKKKKKKKKKKKKKK";
+    const AKID_2: &str = "NXLLLLLLLLLLLLLLLLLL";
+    let mem = store();
+    pre_fix_namespace(&mem, A, 0x71, "analytics", 1);
+    assert_eq!(mirror_rows(&mem, A, 0x71), 0);
+    // ALLOW: the root mints its own key; its mirror is backfilled with the add
+    let out = root_adds_own_key(&mem, A, 0x71, root_of(A), 0xC1, AKID_1).unwrap();
+    assert_eq!(
+        (out.principal, out.access_key_id.as_str(), out.replayed),
+        (pid(root_of(A)), AKID_1, false)
+    );
+    assert_eq!(
+        mirror_of(&mem, A, 0x71, root_of(A)),
+        Some(PrincipalMirror::new(
+            &pid(root_of(A)),
+            1,
+            PrincipalKind::LocalUser,
+            PrincipalHome::Tenant(tid(A)),
+            true
+        ))
+    );
+    assert_eq!(mirror_rows(&mem, A, 0x71), 1, "exactly the root's row");
+    // a second run: the replay is a no-op, store byte-identical
+    let before = mem.snapshot();
+    let again = root_adds_own_key(&mem, A, 0x71, root_of(A), 0xC1, AKID_1).unwrap();
+    assert!(again.replayed);
+    assert_eq!(mem.snapshot(), before, "a replay writes nothing");
+    // and a second credential under a new key never rewrites the mirror
+    let stored = before.get(&mirror_key(A, 0x71, root_of(A))).cloned();
+    root_adds_own_key(&mem, A, 0x71, root_of(A), 0xC2, AKID_2).unwrap();
+    assert_eq!(
+        mem.snapshot()
+            .get(&mirror_key(A, 0x71, root_of(A)))
+            .cloned(),
+        stored,
+        "the mirror's bytes are unchanged"
+    );
+    assert_eq!(mirror_rows(&mem, A, 0x71), 1);
+}
+
+/// (S2.x-M2) Never an overwrite: an existing root mirror in another state is untouched. An Inactive one answers the
+/// concealed `ERR_CONCEALED_NOT_FOUND` with the store byte-identical (no resurrection); an Active one at another
+/// generation lets the add proceed and keeps its stored bytes (never rewritten to generation 1).
+#[test]
+fn s2xm2_an_existing_root_mirror_in_any_state_is_never_rewritten() {
+    const AKID_1: &str = "NXMMMMMMMMMMMMMMMMMM";
+    let mem = store();
+    pre_fix_namespace(&mem, A, 0x71, "analytics", 1);
+    let key = mirror_key(A, 0x71, root_of(A));
+    let plant = |generation: u64, active: bool| {
+        let m = PrincipalMirror::new(
+            &pid(root_of(A)),
+            generation,
+            PrincipalKind::LocalUser,
+            PrincipalHome::Tenant(tid(A)),
+            active,
+        );
+        mem.insert_value(
+            key.clone(),
+            crate::record_value::encode_owned(&pair(A, 0x71), &key, &m).unwrap(),
+        );
+    };
+    // DENY: an Inactive membership stays Inactive and concealed, nothing written
+    plant(4, false);
+    let before = mem.snapshot();
+    assert_eq!(
+        code(root_adds_own_key(&mem, A, 0x71, root_of(A), 0xC1, AKID_1)),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    assert_eq!(
+        mem.snapshot(),
+        before,
+        "nothing written, the mirror untouched"
+    );
+    // PRESERVE: an Active mirror at generation 5 admits the add and is not rewritten
+    plant(5, true);
+    let stored = mem.snapshot().get(&key).cloned();
+    root_adds_own_key(&mem, A, 0x71, root_of(A), 0xC2, AKID_1).unwrap();
+    assert_eq!(mem.snapshot().get(&key).cloned(), stored);
+    assert_eq!(mirror_of(&mem, A, 0x71, root_of(A)).unwrap().generation, 5);
+}
+
+/// (S2.x-M2; SEAM-14 INV-AUZ-15) DENY: in tenant A's pre-fix namespace, tenant B's root (a root, but of another
+/// tenant) and a principal that is no root at all each get the concealed `ERR_CONCEALED_NOT_FOUND`, the store
+/// byte-identical and no mirror of theirs added. PRESERVE on the same fixture: A's own root is backfilled and mints its
+/// key, and B's root still mints its own in B's pre-fix namespace, each adding only its own mirror.
+#[test]
+fn s2xm2_the_backfill_never_adds_another_tenants_root_or_a_non_root() {
+    const AKID_A: &str = "NXNNNNNNNNNNNNNNNNNN";
+    const AKID_B: &str = "NXPPPPPPPPPPPPPPPPPP";
+    const NOBODY: [u8; 16] = [0x77; 16];
+    let mem = store();
+    pre_fix_namespace(&mem, A, 0x71, "analytics", 1);
+    pre_fix_namespace(&mem, B, 0x72, "analytics", 2);
+    let before = mem.snapshot();
+    for (who, c, what) in [
+        (root_of(B), 0xC1, "another tenant's root"),
+        (NOBODY, 0xC2, "no root"),
+    ] {
+        assert_eq!(
+            code(root_adds_own_key(&mem, A, 0x71, who, c, AKID_B)),
+            err::ERR_CONCEALED_NOT_FOUND,
+            "{what}"
+        );
+        assert_eq!(mem.snapshot(), before, "{what}: nothing written");
+        assert!(mirror_of(&mem, A, 0x71, who).is_none(), "{what}");
+    }
+    // and A's root in B's namespace
+    assert_eq!(
+        code(root_adds_own_key(&mem, B, 0x72, root_of(A), 0xC3, AKID_A)),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    assert_eq!(mem.snapshot(), before);
+    // PRESERVE: each root in its own tenant's namespace, one mirror each
+    root_adds_own_key(&mem, A, 0x71, root_of(A), 0xC4, AKID_A).unwrap();
+    root_adds_own_key(&mem, B, 0x72, root_of(B), 0xC5, AKID_B).unwrap();
+    assert_eq!(mirror_rows(&mem, A, 0x71), 1);
+    assert_eq!(mirror_rows(&mem, B, 0x72), 1);
+    assert!(mirror_of(&mem, A, 0x71, root_of(B)).is_none());
+    assert!(mirror_of(&mem, B, 0x72, root_of(A)).is_none());
+}
