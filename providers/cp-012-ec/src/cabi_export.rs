@@ -22,8 +22,19 @@ use nv_stx_provider_abi::{CAbiProvider, Submitted};
 
 use crate::{
     CODING_MATRIX_VERSION_CAUCHY_PROVISIONAL, CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, EcError,
-    Field, ParityMatrix, Reconstruction, SoftwareEngine,
+    Field, Kernel, ParityMatrix, Reconstruction, SoftwareEngine,
 };
+
+/// The `describe` text naming `$kernel`: the S4.12 text byte for byte, then `; kernel=` and the kernel's name.
+macro_rules! describe_text {
+    ($kernel:literal) => {
+        concat!(
+            "CP-012 software erasure coding: coding_scheme 0x8001 matrix 1 (OD-PF-14 provisional)",
+            "; kernel=",
+            $kernel
+        )
+    };
+}
 
 /// The exported provider: the software engine with the provisional Cauchy matrix of each batch's `k + m`, the last
 /// one kept so a steady shape builds no matrix per batch.
@@ -135,8 +146,17 @@ impl CAbiProvider for CabiEc {
     const FAMILY_MAJOR: u16 = EC_FAMILY_MAJOR;
     const FAMILY_MINOR: u16 = EC_FAMILY_MINOR;
 
+    /// The S4.12 text, unchanged, then `; kernel=<name>`: the [`Kernel::active`] kernel this library's engine runs
+    /// (`Kernel::name`), so the host's load log names it (the cp-012 SIMD A/B's attribution, 22 November 2026).
     fn describe() -> &'static [u8] {
-        b"CP-012 software erasure coding: coding_scheme 0x8001 matrix 1 (OD-PF-14 provisional)"
+        match Kernel::active() {
+            Kernel::Scalar => describe_text!("scalar"),
+            Kernel::Gfni512 => describe_text!("gfni512"),
+            Kernel::Gfni256 => describe_text!("gfni256"),
+            Kernel::Avx2 => describe_text!("avx2"),
+            Kernel::Neon => describe_text!("neon"),
+        }
+        .as_bytes()
     }
 
     fn init(cfg: &[u8]) -> Result<Self, Status> {

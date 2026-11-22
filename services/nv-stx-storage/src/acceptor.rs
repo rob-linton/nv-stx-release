@@ -2186,8 +2186,12 @@ fn local_hello_for(meta_host: bool, meter: bool, relay: bool) -> Option<LocalHel
         supported = supported.with(Feature::TRANSPORT_LOCAL_RELAY);
     }
     // SEAM-08 INV-RPC-05: (S1.16) bit 11 only from a build whose exec host serves method 4 (exec::reconcile_serve)
+    // SEAM-08 INV-RPC-05: (S1.16 G4 PR-2) bit 27 from the same builds: a Complete that requires it is permit-gated
+    // (exec::serve, `complete_gated`), and its uncertain ending is reconciled through method 4
     if cfg!(feature = "data-path") {
-        supported = supported.with(Feature::RECONCILE_FENCE);
+        supported = supported
+            .with(Feature::RECONCILE_FENCE)
+            .with(Feature::EXEC_COMPLETE_PERMIT);
     }
     // D36 (c): bit 20 only with a nonzero cap, which the HELLO's max_early_windows names
     if early_windows_cap() > 0 {
@@ -5477,6 +5481,11 @@ mod tests {
         // S1.16 (G4 PR-1): bit 11 (EXEC 4 Reconcile, served by exec::reconcile_serve) in a data-path build, never required
         assert_eq!(
             s.contains(Feature::RECONCILE_FENCE),
+            cfg!(feature = "data-path")
+        );
+        // S1.16 (G4 PR-2): bit 27 (the permit-gated Complete) wherever bit 11 is offered, never required
+        assert_eq!(
+            s.contains(Feature::EXEC_COMPLETE_PERMIT),
             cfg!(feature = "data-path")
         );
         assert!(!s.contains(Feature::META_POLICY_STATE));

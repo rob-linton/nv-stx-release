@@ -188,6 +188,12 @@ impl EcModule {
         self.slots.len()
     }
 
+    /// The library's `describe` text (CP-012 names its active kernel there), read through a free instance; `None`
+    /// when it cannot be read ([`CAbiModule::describe`]). Information for the load log only: nothing decides on it.
+    pub fn describe(&self) -> Option<String> {
+        self.slot().module.describe()
+    }
+
     fn query(&self) -> Result<(u16, u16), CAbiError> {
         let mut slot = self.slot();
         let out = vec![vec![0u8; 4].into_boxed_slice()];

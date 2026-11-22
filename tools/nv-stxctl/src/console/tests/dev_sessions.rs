@@ -7,6 +7,8 @@
 //! - DENY: stop by another administrator is the concealed 404 (the router's owner rule), exit 5; a card without `dev`
 //!   is `CON_ACTION_NOT_DELEGATED`, exit 4; an unknown card or session, and a console that is not `pdk`, are the
 //!   concealed 404, exit 5; a lost answer to create or stop is 12; every malformed argument is 2 with no connection.
+//! - SEAM-06 test-clock slice (c): `test-clock get` reads the card's script; `test-clock set --file` sends the file's
+//!   checked script by `PUT`; a file out of its bound or form is 2 with no connection, a lost set 12.
 
 use std::io::Read as _;
 use std::net::TcpListener;
@@ -1110,6 +1112,364 @@ fn dev_sessions_dumps_fetch_writes_a_checked_0600_file() {
         ],
     ] {
         let (code, _, err) = f.call(&f.pin, &verb);
+        assert_eq!(code, EXIT_USAGE, "{verb:?}: {err}");
+        assert!(no_connection(&f.l), "{verb:?} connected");
+    }
+    let _ = std::fs::remove_dir_all(&f.d);
+}
+
+/// `test-clock get` of the session's card.
+const CLOCK_GET: [&str; 7] = ["console", "dev", "sessions", "test-clock", "get", DS, ND1];
+/// A development test-clock script as the console renders it (its `TestClockView`): an offset, an uncertainty and two
+/// steps, a forward jump then a rollback.
+const SCRIPT: &str = r#"{"offset_ms":"-1500","uncertainty_ms":250,"steps":[{"at_ms":"1000","jump_ms":"60000"},{"at_ms":"2000","jump_ms":"-120000"}]}"#;
+/// `MGT_FIELD_INVALID` as the console renders it: the card refused the script's bounds.
+const FIELD_INVALID: &str = "{\"type\":\"urn:nv-stx:problem:validation_failed\",\"title\":\"Validation failed\",\
+\"status\":422,\"code\":\"validation_failed\",\"detail_code\":\"MGT_FIELD_INVALID\",\
+\"detail\":\"One or more fields failed validation.\",\"request_id\":\"rq_00000000000000000000000000\",\
+\"retry\":{\"class\":\"no\"},\"effect\":\"none\"}";
+
+/// A new file `name` under `f.d` holding `text`, its path.
+fn script_file(f: &Fixture, name: &str, text: &[u8]) -> String {
+    let p = f.d.join(name);
+    std::fs::write(&p, text).unwrap();
+    p.to_str().unwrap().to_owned()
+}
+
+/// Test-clock slice (c) of SEAM-06, ALLOW: `test-clock get <ds> <nd>` sends `GET /dev/v1/sessions/{ds}/cards/{nd}/
+/// test-clock` with the bearer and no body, and the card's script is printed byte for byte, exit 0.
+#[test]
+fn dev_sessions_test_clock_get_reads_the_cards_script() {
+    let f = Fixture::new("ds-clock-get");
+    let got = serve_script(&f.l, &f.cfg, vec![(200, SCRIPT)]);
+    let (code, out, err) = f.call(&f.pin, &CLOCK_GET);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, format!("{SCRIPT}\n"));
+    let (head, body) = sent(&got.recv().unwrap());
+    assert!(
+        head.starts_with(&format!(
+            "GET /dev/v1/sessions/{DS}/cards/{ND1}/test-clock HTTP/1.1\r\n"
+        )),
+        "{head}"
+    );
+    assert!(
+        head.contains("\r\nAuthorization: Bearer nvx1a_adminsecret"),
+        "{head}"
+    );
+    assert!(!head.contains("Content-Length"), "{head}");
+    assert_eq!(body, "");
+    let _ = std::fs::remove_dir_all(&f.d);
+}
+
+/// Test-clock slice (c) of SEAM-06, ALLOW: `test-clock set <ds> <nd> --file <script.json>` sends
+/// `PUT /dev/v1/sessions/{ds}/cards/{nd}/test-clock` with the bearer, a JSON content type and exactly the file's script
+/// (a pretty-printed file is sent compact, member for member), whether `--file` comes before or after the IDs; the
+/// card's 200 is printed and the exit is 0. A file of exactly the 64 KiB bound is still read and sent.
+#[test]
+fn dev_sessions_test_clock_set_sends_the_files_script() {
+    let f = Fixture::new("ds-clock-set");
+    let pretty = serde_json::to_string_pretty(&json(SCRIPT)).unwrap();
+    let file = script_file(&f, "script.json", pretty.as_bytes());
+    // the same script padded with whitespace to exactly the bound
+    let bound = usize::try_from(super::super::dev_sessions::MAX_TEST_CLOCK_FILE).unwrap();
+    let mut padded = SCRIPT.as_bytes().to_vec();
+    padded.resize(bound, b' ');
+    let at_bound = script_file(&f, "at-bound.json", &padded);
+    for verb in [
+        vec![
+            "console",
+            "dev",
+            "sessions",
+            "test-clock",
+            "set",
+            DS,
+            ND1,
+            "--file",
+            &file,
+        ],
+        vec![
+            "console",
+            "dev",
+            "sessions",
+            "test-clock",
+            "set",
+            "--file",
+            &at_bound,
+            DS,
+            ND1,
+        ],
+    ] {
+        let got = serve_script(&f.l, &f.cfg, vec![(200, SCRIPT)]);
+        let (code, out, err) = f.call(&f.pin, &verb);
+        assert_eq!(code, 0, "{verb:?}: {err}");
+        assert_eq!(out, format!("{SCRIPT}\n"), "{verb:?}");
+        let (head, body) = sent(&got.recv().unwrap());
+        assert!(
+            head.starts_with(&format!(
+                "PUT /dev/v1/sessions/{DS}/cards/{ND1}/test-clock HTTP/1.1\r\n"
+            )),
+            "{head}"
+        );
+        assert!(
+            head.contains("\r\nAuthorization: Bearer nvx1a_adminsecret"),
+            "{head}"
+        );
+        assert!(
+            head.contains("\r\nContent-Type: application/json\r\n"),
+            "{head}"
+        );
+        assert!(
+            head.contains(&format!("\r\nContent-Length: {}\r\n", body.len())),
+            "{head}"
+        );
+        assert_eq!(body, SCRIPT, "{verb:?}: compact, member for member");
+    }
+    let _ = std::fs::remove_dir_all(&f.d);
+}
+
+/// Test-clock slice (c) of SEAM-06, DENY: what the console refuses never exits 0. A session that is not the caller's,
+/// not active or not pinning the card is the concealed 404 (5) on get and set alike, as is a card with no script on
+/// get; a script out of the card's bounds is `MGT_FIELD_INVALID` (2); a card out of `Development` at the pinned epoch is
+/// `CON_MODE_EPOCH_STALE`, `fenced` (by SEAM-20 §3.26's table, not 0).
+#[test]
+fn dev_sessions_test_clock_refusals_exit_by_their_problem() {
+    let f = Fixture::new("ds-clock-deny");
+    let file = script_file(&f, "script.json", SCRIPT.as_bytes());
+    let set = [
+        "console",
+        "dev",
+        "sessions",
+        "test-clock",
+        "set",
+        DS,
+        ND1,
+        "--file",
+        &file,
+    ];
+    let stale = "{\"type\":\"urn:nv-stx:problem:fenced\",\"title\":\"Fenced\",\"status\":409,\"code\":\"fenced\",\
+\"detail_code\":\"CON_MODE_EPOCH_STALE\",\"detail\":\"The card's mode or development epoch is stale.\",\
+\"request_id\":\"rq_00000000000000000000000000\",\"retry\":{\"class\":\"no\"},\"effect\":\"none\"}";
+    // the oracle: nv-stx-errors' SEAM-20 CLI table, not this crate's code
+    let fenced = nv_stx_errors::map::cli::exit_code(
+        nv_stx_errors::ErrorKind::Fenced,
+        nv_stx_errors::Effect::None,
+    )
+    .unwrap();
+    for (verb, status, problem, exit, needle) in [
+        (&CLOCK_GET[..], 404, CONCEALED, 5, "not_found"),
+        (&set[..], 404, CONCEALED, 5, "not_found"),
+        (&set[..], 422, FIELD_INVALID, 2, "MGT_FIELD_INVALID"),
+        (&set[..], 409, stale, fenced, "CON_MODE_EPOCH_STALE"),
+    ] {
+        let got = serve_script(&f.l, &f.cfg, vec![(status, problem)]);
+        let (code, out, err) = f.call(&f.pin, verb);
+        assert_eq!(code, exit, "{verb:?} {status}: {err}");
+        assert_ne!(code, 0);
+        assert!(out.contains(needle), "{verb:?}: {out}");
+        assert!(!err.contains("may have"), "an answer was received: {err}");
+        let _ = got.recv().unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&f.d);
+}
+
+/// Test-clock slice (c) of SEAM-06, DENY: a set whose answer was lost after the request went out is `outcome_unknown`
+/// (12), never 0 and never "nothing done", and stderr says the card may have installed the script; a lost get is a
+/// read (13).
+#[test]
+fn a_lost_answer_to_a_test_clock_set_is_outcome_unknown() {
+    let f = Fixture::new("ds-clock-lost");
+    let file = script_file(&f, "script.json", SCRIPT.as_bytes());
+    let set = [
+        "console",
+        "dev",
+        "sessions",
+        "test-clock",
+        "set",
+        DS,
+        ND1,
+        "--file",
+        &file,
+    ];
+    for (verb, exit, what) in [
+        (
+            &set[..],
+            12,
+            Some("may have installed the test-clock script"),
+        ),
+        (&CLOCK_GET[..], 13, None),
+    ] {
+        let got = serve_and_drop(&f.l, &f.cfg);
+        let (code, out, err) = f.call(&f.pin, verb);
+        assert_eq!(code, exit, "{verb:?}: {err}");
+        assert!(out.is_empty(), "{verb:?}");
+        assert!(err.contains("no response"), "{err}");
+        match what {
+            Some(w) => assert!(err.contains(w), "{err}"),
+            None => assert!(!err.contains("may have"), "{err}"),
+        }
+        let sent = got.recv().unwrap();
+        assert!(!sent.is_empty(), "the request went out");
+        if verb == &set[..] {
+            assert!(String::from_utf8(sent).unwrap().ends_with(SCRIPT));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&f.d);
+}
+
+/// Test-clock slice (c) of SEAM-06, DENY: the `--file` bound and form, and the verb's arguments, are checked before any
+/// connection (exit 2, nothing sent): a missing file, a directory, a file one byte over 64 KiB, a file that is not
+/// JSON or not one script, a member the console's form does not have or lacks, a 64-bit member as a JSON number or
+/// in a non-canonical decimal form (a `+`, a leading zero, `-0`, an empty string, out of its range), an uncertainty
+/// that is not a u32; no `--file`, `--file` twice or empty, `--file` on `test-clock get` or another verb, and a
+/// session or card that is not an ID.
+#[test]
+fn dev_sessions_test_clock_set_checks_its_file_before_any_connection() {
+    let f = Fixture::new("ds-clock-file");
+    let bound = usize::try_from(super::super::dev_sessions::MAX_TEST_CLOCK_FILE).unwrap();
+    let mut over = SCRIPT.as_bytes().to_vec();
+    over.resize(bound + 1, b' ');
+    let script = |offset: &str, unc: &str, at: &str, jump: &str| {
+        format!(
+            r#"{{"offset_ms":{offset},"uncertainty_ms":{unc},"steps":[{{"at_ms":{at},"jump_ms":{jump}}}]}}"#
+        )
+    };
+    let good = script("\"0\"", "0", "\"1\"", "\"-1\"");
+    // the base form is accepted by the check (it is the ALLOW of this family)
+    let ok = script_file(&f, "ok.json", good.as_bytes());
+    assert!(super::super::dev_sessions::test_clock_body(std::path::Path::new(&ok)).is_ok());
+    let bodies: Vec<(&str, Vec<u8>)> = vec![
+        ("over", over),
+        ("not-json", b"offset_ms=0".to_vec()),
+        ("array", format!("[{good}]").into_bytes()),
+        ("two", format!("{good}{good}").into_bytes()),
+        (
+            "extra",
+            br#"{"offset_ms":"0","uncertainty_ms":0,"steps":[],"source":"x"}"#.to_vec(),
+        ),
+        (
+            "step-extra",
+            br#"{"offset_ms":"0","uncertainty_ms":0,"steps":[{"at_ms":"1","jump_ms":"1","x":1}]}"#
+                .to_vec(),
+        ),
+        (
+            "no-steps",
+            br#"{"offset_ms":"0","uncertainty_ms":0}"#.to_vec(),
+        ),
+        ("no-offset", br#"{"uncertainty_ms":0,"steps":[]}"#.to_vec()),
+        (
+            "offset-number",
+            script("0", "0", "\"1\"", "\"1\"").into_bytes(),
+        ),
+        ("at-number", script("\"0\"", "0", "1", "\"1\"").into_bytes()),
+        (
+            "jump-number",
+            script("\"0\"", "0", "\"1\"", "1").into_bytes(),
+        ),
+        ("plus", script("\"+5\"", "0", "\"1\"", "\"1\"").into_bytes()),
+        (
+            "lead-zero",
+            script("\"05\"", "0", "\"1\"", "\"1\"").into_bytes(),
+        ),
+        (
+            "neg-zero",
+            script("\"-0\"", "0", "\"1\"", "\"1\"").into_bytes(),
+        ),
+        ("empty", script("\"\"", "0", "\"1\"", "\"1\"").into_bytes()),
+        (
+            "at-negative",
+            script("\"0\"", "0", "\"-1\"", "\"1\"").into_bytes(),
+        ),
+        (
+            "at-lead-zero",
+            script("\"0\"", "0", "\"01\"", "\"1\"").into_bytes(),
+        ),
+        (
+            "at-overflow",
+            script("\"0\"", "0", "\"18446744073709551616\"", "\"1\"").into_bytes(),
+        ),
+        (
+            "jump-overflow",
+            script("\"0\"", "0", "\"1\"", "\"9223372036854775808\"").into_bytes(),
+        ),
+        (
+            "unc-string",
+            script("\"0\"", "\"0\"", "\"1\"", "\"1\"").into_bytes(),
+        ),
+        (
+            "unc-negative",
+            script("\"0\"", "-1", "\"1\"", "\"1\"").into_bytes(),
+        ),
+        (
+            "unc-over",
+            script("\"0\"", "4294967296", "\"1\"", "\"1\"").into_bytes(),
+        ),
+    ];
+    let mut paths: Vec<(String, String)> = bodies
+        .into_iter()
+        .map(|(n, b)| (n.to_owned(), script_file(&f, &format!("{n}.json"), &b)))
+        .collect();
+    paths.push((
+        "missing".to_owned(),
+        f.d.join("no-such.json").to_str().unwrap().to_owned(),
+    ));
+    paths.push(("directory".to_owned(), f.d.to_str().unwrap().to_owned()));
+    for (why, p) in &paths {
+        let verb = [
+            "console",
+            "dev",
+            "sessions",
+            "test-clock",
+            "set",
+            DS,
+            ND1,
+            "--file",
+            p.as_str(),
+        ];
+        let (code, _, err) = f.call(&f.pin, &verb);
+        assert_eq!(code, EXIT_USAGE, "{why}: {err}");
+        assert!(err.contains("--file"), "{why}: {err}");
+        assert!(no_connection(&f.l), "{why} connected");
+    }
+    let set = |extra: &[&'static str]| -> Vec<&'static str> {
+        ["console", "dev", "sessions", "test-clock", "set", DS, ND1]
+            .into_iter()
+            .chain(extra.iter().copied())
+            .collect()
+    };
+    let okp: &'static str = Box::leak(ok.into_boxed_str());
+    let bad: Vec<Vec<&str>> = vec![
+        set(&[]),
+        set(&["--file", ""]),
+        set(&["--file", okp, "--file", okp]),
+        CLOCK_GET.iter().copied().chain(["--file", okp]).collect(),
+        CREATE.iter().copied().chain(["--file", okp]).collect(),
+        vec![
+            "console",
+            "dev",
+            "sessions",
+            "test-clock",
+            "set",
+            "ds_x",
+            ND1,
+            "--file",
+            okp,
+        ],
+        vec![
+            "console",
+            "dev",
+            "sessions",
+            "test-clock",
+            "set",
+            DS,
+            "../registered-devices",
+            "--file",
+            okp,
+        ],
+        vec!["console", "dev", "sessions", "test-clock", "get", DS],
+        vec!["console", "dev", "sessions", "test-clock", "unset", DS, ND1],
+    ];
+    for verb in &bad {
+        let (code, _, err) = f.call(&f.pin, verb);
         assert_eq!(code, EXIT_USAGE, "{verb:?}: {err}");
         assert!(no_connection(&f.l), "{verb:?} connected");
     }

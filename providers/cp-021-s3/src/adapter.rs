@@ -2748,9 +2748,15 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 xml_text(bucket, &mut body);
                 body.push_str("</Bucket><Key>");
                 xml_text(key.as_str(), &mut body);
-                body.push_str("</Key><ETag>");
-                xml_text(&etag, &mut body);
-                body.push_str("</ETag></CompleteMultipartUploadResult>");
+                body.push_str("</Key>");
+                // S1.16 (G4 PR-2, note r3 §3.2): a Complete reconciled `committed` after its version was superseded or
+                // deleted has no ETag (storage never invents one): the element is omitted, never rendered empty
+                if !etag.is_empty() {
+                    body.push_str("<ETag>");
+                    xml_text(&etag, &mut body);
+                    body.push_str("</ETag>");
+                }
+                body.push_str("</CompleteMultipartUploadResult>");
                 headers.push(("Content-Type", "application/xml".to_owned()));
                 S3Response {
                     status: 200,
