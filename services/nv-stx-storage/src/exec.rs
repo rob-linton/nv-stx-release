@@ -194,6 +194,8 @@ pub(crate) mod lock_fp;
 // (only a bed reads `NVSTX_BED_FAILPOINTS`; a product host has `Failpoints::none()`)
 #[cfg(feature = "data-path")]
 pub(crate) mod failpoint;
+// S5.9 task 7: the SEAM-05 §3.29 write-phase failpoints (W1..W5) a PUT checks; armed only by the bed's failpoint parse
+pub(crate) mod phase_point;
 #[cfg(feature = "data-path")]
 pub(crate) mod serve;
 // S4.6: the version-lifecycle provider that decides a PutBucketVersioning and object writes (installed in default

@@ -62,6 +62,7 @@ use super::committed_feed::CommittedFeed;
 use super::entropy::OsEntropy;
 use super::failpoint::{self, Failpoints, W6};
 use super::index_feed::IndexFeed;
+use super::phase_point::PhaseSet;
 use super::put::{Outcome, Publish, PutAnswer, PutExec, PutRefused, Reconciled};
 use super::quota_cache::QuotaCeilingCache;
 use super::reclaim::Reclaimer;
@@ -228,7 +229,8 @@ pub(crate) fn complete_ordered_to_sealer(
 /// the lb's `ResolveRead` read. With a [`Reclaimer`] and the request's capability, a committed unversioned overwrite
 /// hands the version it took out of the head to CP-017 after the commit (WP-D0-13 task 6; no read is added to the
 /// commit transaction, and a crash before the handoff leaves that version's records `Protected`, the named residual).
-/// With [`Failpoints`], a key armed at a W6 failpoint leaves its commit undetermined (bed evidence only). With an
+/// With [`Failpoints`], a key armed at a W6 failpoint leaves its commit undetermined, and one armed at a write-phase
+/// point (W1..W5, S5.9 task 7) is refused at that phase ([`Publish::phase_points`]) (bed evidence only). With an
 /// [`AuditSealer`], a committed publication queues the outbox partition of its T1 event for sealing (WP-D0-11 (e)
 /// slice 2c-2; nothing is added to the commit). With a [`CommittedFeed`] (WP-D1-07 task 5 slice 2), the publication
 /// also writes its `object.committed` outbox event (one more key in the same emit), and its partition is queued for
@@ -546,6 +548,10 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
         self.publish_within(req, None).await
     }
 
+    fn phase_points(&self, key: &nv_stx_types::name::ObjectKey) -> PhaseSet {
+        self.2.map_or(PhaseSet::EMPTY, |f| f.phases(key))
+    }
+
     async fn commit_part(&self, req: &PartCommitRequest<'_>) -> Result<PartOutcome, NvStxError> {
         let t = super::spans::Timer::start();
         let out = multipart::commit_part(self.0, req).await;
@@ -769,6 +775,10 @@ impl<A: BackgroundAuthority> Publish for MdBackground<A> {
         req: &ReserveRequest<'_>,
     ) -> Result<Option<QuotaCommit>, NvStxError> {
         self.port().quota_reserve(req).await
+    }
+
+    fn phase_points(&self, key: &nv_stx_types::name::ObjectKey) -> PhaseSet {
+        self.port().phase_points(key)
     }
 
     async fn quota_ceiling(
@@ -1053,6 +1063,9 @@ where
         None,
         codec,
     )?;
+    // S5.9 task 7: the SEAM-05 §3.29 write-phase failpoints the bed armed for this key (none on a product host)
+    let points = a.publisher.phase_points(put.object_key());
+    put.set_phase_points(points);
     // SEAM-21 INV-ADM-01: (W1, R3) the bucket's logical_total_bytes reservation, before Accepted; a refusal is answered
     // FAILED with nothing written. S2.10 c: the whole W1 step is the `kernel.quota.reserve` span, with its outcome
     let w1_timer = super::spans::Timer::start();
@@ -1271,6 +1284,29 @@ pub(crate) fn quota_outcome(ok: bool, q: Option<QuotaCommit>) -> QuotaOutcome {
 /// with no CP-019 read; any other bucket is probed (read-only, no gate), and only a limited one (or a failed probe)
 /// goes on to the reserve, whose own transaction re-reads the ceiling.
 pub(crate) fn quota_w1<St: EncodedStore, E: IdEntropy, Pb: Publish>(
+    put: &mut PutExec<'_, St, E>,
+    publisher: &Pb,
+    rt: &tokio::runtime::Handle,
+    ceilings: &QuotaCeilingCache,
+    now: Instant,
+    #[cfg(feature = "data-path")] bench: Option<&super::bench_ack::BenchPut>,
+) -> Result<(), PutRefused> {
+    reserve_w1(
+        put,
+        publisher,
+        rt,
+        ceilings,
+        now,
+        #[cfg(feature = "data-path")]
+        bench,
+    )?;
+    // io.w1.after_reserve (SEAM-05 §3.29): after the reserve step, taken or skipped (an unlimited bucket, a part); a
+    // hit is refused like a W1 refusal, so the caller releases a reservation it took
+    put.after_reserve()
+}
+
+/// [`quota_w1`]'s reserve step.
+fn reserve_w1<St: EncodedStore, E: IdEntropy, Pb: Publish>(
     put: &mut PutExec<'_, St, E>,
     publisher: &Pb,
     rt: &tokio::runtime::Handle,
