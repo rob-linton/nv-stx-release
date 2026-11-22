@@ -8118,7 +8118,7 @@ impl<S: ExecSource> SessionExec<S> {
         scope: &proto::EnvelopeScope,
         commit_id: &[u8],
         io: &mut dyn StreamIo,
-    ) -> Result<(), proto::ResponseEnvelope> {
+    ) -> Result<(), Box<proto::ResponseEnvelope>> {
         let gate = PermitGate {
             exec: self.execution_ref(a),
             scope,
@@ -8154,7 +8154,7 @@ pub(crate) fn complete_permit_gate(
     g: &PermitGate<'_>,
     t: &px::CompleteTarget,
     io: &mut dyn StreamIo,
-) -> Result<(), proto::ResponseEnvelope> {
+) -> Result<(), Box<proto::ResponseEnvelope>> {
     let accepted = px::StreamEvent {
         event: Some(px::stream_event::Event::Accepted(px::Accepted {
             exec: Some(g.exec.clone()),
@@ -8163,7 +8163,7 @@ pub(crate) fn complete_permit_gate(
         })),
     };
     if !io.send_event(accepted) {
-        return Err(send_lost(io));
+        return Err(Box::new(send_lost(io)));
     }
     let p = match io.recv_event() {
         Ok(px::StreamEvent {
@@ -8173,16 +8173,16 @@ pub(crate) fn complete_permit_gate(
             tracing::warn!(
                 "storage: a gated Complete's next event is not its permit; nothing published"
             );
-            return Err(code(
+            return Err(Box::new(code(
                 RpcStatus::ProtocolViolation,
                 err::ERR_MALFORMED_MESSAGE,
-            ));
+            )));
         }
         Err(_) => {
             tracing::warn!(
                 "storage: a gated Complete's stream ended before its permit; nothing published"
             );
-            return Err(code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST));
+            return Err(Box::new(code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST)));
         }
     };
     let cx = nv_stx_rpc::exec::PermitContext {
@@ -8203,7 +8203,7 @@ pub(crate) fn complete_permit_gate(
             "storage: a gated Complete's permit is refused; nothing published"
         );
         let r = super::put::permit_refusal(e);
-        return Err(failure(r.status, &r.error));
+        return Err(Box::new(failure(r.status, &r.error)));
     }
     Ok(())
 }
@@ -8306,7 +8306,7 @@ impl<S: ExecSource> SessionExec<S> {
         if let Some(scope) = gated
             && let Err(answer) = self.complete_permit(a, t, scope, commit_id.as_bytes(), io)
         {
-            return answer;
+            return *answer;
         }
         // q87 MP2b (option (A) only): one fdatasync, answered before the publication; `None` is two-sync below. Bench
         // arm only, as the PR shipped it: a product build answers no Complete before its publication (the replay side

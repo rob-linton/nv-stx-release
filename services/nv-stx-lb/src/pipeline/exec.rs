@@ -3341,6 +3341,40 @@ impl ExecClient {
         }
     }
 
+    /// S1.16 (G4 PR-2, note r3 §3.3 A1): a gated Complete's first event `body` must be its `Accepted`; the lb then signs
+    /// its permit (`PermitComplete` for `upload_id` and `generation`, same key and issuer as a PUT's) and sends it on
+    /// `stream` with END_STREAM. `ambiguous` takes the `Accepted` CommitId before the permit goes out: from then an
+    /// uncertain ending is reconciled by it ([`settle_complete`]), never replayed.
+    async fn complete_gate(
+        &self,
+        h: &MetaHeader,
+        op: &mut Operation,
+        stream: &Stream,
+        body: &[u8],
+        (upload_id, generation): (Vec<u8>, Vec<u8>),
+        ambiguous: &mut Option<Vec<u8>>,
+    ) -> Result<(), ExecFail> {
+        let a = complete_accepted(op, body)?;
+        let key = self
+            .peer
+            .permit_key
+            .as_ref()
+            .ok_or_else(|| fail(err::ERR_UNSUPPORTED, "storage sent no permit key at HELLO"))?;
+        let permit = complete_permit(&self.peer, &h.scope, &a, upload_id, generation)?;
+        let Ok(Step::Send(events)) = op.complete_permit(permit, key) else {
+            return Err(internal(
+                "the Complete's permit could not be signed or bound",
+            ));
+        };
+        // SEAM-08 INV-RPC-07: from here the outcome may be storage's: reconciled by this CommitId, never replayed
+        *ambiguous = Some(a.commit_id);
+        let last = events.len().saturating_sub(1);
+        for (i, e) in events.into_iter().enumerate() {
+            send(stream, e, i == last, idle()).await?;
+        }
+        Ok(())
+    }
+
     /// Reserve (write), then a unary `Dispatch` whose only answer is `Completed`, checked by `op`. `trailer` (a
     /// continued Complete's `CompleteParts`; empty otherwise, and the Dispatch half-closes) follows the Dispatch, the
     /// last event with END_STREAM.
@@ -3391,28 +3425,9 @@ impl ExecClient {
         let mut frame =
             recv_until(&mut stream, if gated.is_some() { until } else { answer_by }).await?;
         // S1.16 (G4 PR-2): a gated Complete's Accepted (storage's refusal before it stays the terminal answer below)
-        if let (Some((upload_id, generation)), Inbound::Event { body, .. }) = (gated, &frame) {
-            let a = complete_accepted(&mut op, body)?;
-            let key =
-                self.peer.permit_key.as_ref().ok_or_else(|| {
-                    fail(err::ERR_UNSUPPORTED, "storage sent no permit key at HELLO")
-                })?;
-            let permit = complete_permit(&self.peer, &h.scope, &a, upload_id, generation)?;
-            let events = match op.complete_permit(permit, key) {
-                Ok(Step::Send(events)) => events,
-                _ => {
-                    return Err(internal(
-                        "the Complete's permit could not be signed or bound",
-                    ));
-                }
-            };
-            // SEAM-08 INV-RPC-07: from here the outcome may be storage's: an uncertain ending is reconciled by this
-            // CommitId (`complete`), never replayed
-            *ambiguous = Some(a.commit_id);
-            let last = events.len().saturating_sub(1);
-            for (i, e) in events.into_iter().enumerate() {
-                send(&stream.0, e, i == last, idle()).await?;
-            }
+        if let (Some(target), Inbound::Event { body, .. }) = (gated, &frame) {
+            // boxed: the gate's state stays out of every unary operation's future
+            Box::pin(self.complete_gate(h, &mut op, &stream.0, body, target, ambiguous)).await?;
             frame = recv_until(&mut stream, answer_by).await?;
         }
         match frame {
