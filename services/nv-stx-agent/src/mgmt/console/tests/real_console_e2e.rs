@@ -1485,13 +1485,19 @@ fn the_card_renews_its_credential_over_the_channel_and_reconnects_with_it() {
             dev["credential_generation"] == 2 && dev["channel"]["state"] == "connected"
         },
     );
+    // the journal holds generation 2 and the view says connected from the renewal's RESPONSE on, while the renewing
+    // session still runs: its GOAWAY and the reconnect follow. Wait for the close as well, so the view read is the
+    // reconnected session's (u2418, 22 Nov 2026: the probe was read inside that window and saw no close yet)
     wait_for(
-        "the card's view at generation 2, connected",
+        "the card's view at generation 2, connected, after the renewal's close",
         &console,
         || {
-            renewing.view(&binding_id).is_ok_and(|v| {
-                v.channel == "connected" && v.credential_generation.as_deref() == Some("2")
-            })
+            renewing
+                .channel_probe()
+                .is_some_and(|(_, _, last)| last == Some(console_channel::Close::Renewed))
+                && renewing.view(&binding_id).is_ok_and(|v| {
+                    v.channel == "connected" && v.credential_generation.as_deref() == Some("2")
+                })
         },
     );
     let (bound, running, last) = renewing.channel_probe().expect("a channel task");

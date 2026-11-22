@@ -629,7 +629,11 @@ def validate_member(name, m):
         need(len(m.get("from_digest", b"")) == 32, "details.from_digest")
         need(len(m.get("to_digest", b"")) == 32, "details.to_digest")
         need(m.get("state", 0) in (7, 12, 13), "details.state")
-        need(len(m.get("loaded_digest", b"")) == 32, "details.loaded_digest")
+        # 32 bytes; absent only for reverted_uncommitted (12) from the all-zero bootstrap from_digest, settled by its
+        # 0x0044 from fingerprint with no loaded digest (XO ruling on #3905's MAJOR)
+        loaded = m.get("loaded_digest", b"")
+        need(len(loaded) == 32 or (len(loaded) == 0 and m.get("state") == 12
+                                   and m.get("from_digest", b"") == bytes(32)), "details.loaded_digest")
     elif name == "dep_storage_webhook_file_installed":
         # CP-001 / S4.23 T2 (b) P1: the destination name, the kind (1 key, 2 trust_anchor), the content's 32-byte digest
         # and its length (1-65536); never the content
@@ -846,6 +850,22 @@ def validate_member(name, m):
         need(len(m.get("scope_digest", b"")) == 32, "details.scope_digest")
         need(m.get("trust_class", 0) in (1, 2), "details.trust_class")
         need(m.get("snapshot_ts", 0) >= 1, "details.snapshot_ts")
+        need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
+    elif name == "bak_import_admitted":
+        # S4.18 T5-2 (SEAM-24 §3.16, INV-BAK-10): identifiers and numbers only; objects_total may be 0; the request
+        # key's 8-byte fingerprint, never the key
+        common_ok(m.get("common"))
+        need(id16(m.get("import_id", b"")), "details.import_id")
+        need(id16(m.get("export_id", b"")), "details.export_id")
+        need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
+    elif name == "bak_import_refused":
+        # S4.18 T5-2 (SEAM-24 §3.16, INV-BAK-10): the first failed ImportAdmission check 1..5 = I1..I5, a SEAM-20 code
+        # name, the request key's 8-byte fingerprint
+        common_ok(m.get("common"))
+        need(id16(m.get("import_id", b"")), "details.import_id")
+        need(id16(m.get("export_id", b"")), "details.export_id")
+        need(1 <= m.get("check", 0) <= 5, "details.check")
+        need(re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", m.get("code", "")) is not None, "details.code")
         need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
     elif name == "mgt_namespace_limits_updated":
         # WP-D3-19 task 2: the old and new generations (appended, never skipped) and the request key's 8-byte
@@ -1529,6 +1549,10 @@ RESTORES_CREATE, RESTORES_ABORT = 149, 150
 # S4.18 T5-1: POST /v1/namespaces/{namespace_id}/backups/{checkpoint_id}/export's T1 record in the export open's
 # transaction, action 151
 K_BAK_EXPORT_STARTED, BACKUPS_EXPORT = 0x0009000A, 151
+# S4.18 T5-2 (SEAM-18 allocation by nv-stx3): POST /v1/namespaces/{namespace_id}/imports' T1 record, action 152
+# (SEAM-17 audit_code namespaces.imports.create): admitted after ImportAdmission I1-I5, or refused at the first failed
+# check
+K_BAK_IMPORT_ADMITTED, K_BAK_IMPORT_REFUSED, IMPORTS_CREATE = 0x0009000B, 0x0009000C, 152
 # S4.18 T4-2: POST .../restores/{restore_id}/validate (action 158) and .../start (action 159), each a T1 record in the
 # restore's own validate or start transaction
 K_BAK_RESTORE_VALIDATED, K_BAK_RESTORE_STARTED = 0x0009000D, 0x0009000E
@@ -2701,6 +2725,27 @@ def goldens():
         "checkpoint_id": checkpoint_id, "scope_digest": bytes(range(0x40, 0x60)), "buckets": 0, "trust_class": 1,
         "snapshot_ts": 0x0663_2B1C_0005_0001, "key_fingerprint": bytes.fromhex("a1b2c3d401020307")}}
     g["kind-bak-export-started"] = ev
+    # S4.18 T5-2: the namespace owner's POST /v1/namespaces/{namespace_id}/imports, admitted after ImportAdmission
+    # I1-I5 or refused at its first failed check: one T1 record by the destination kernel with the import record, outbox
+    # partition 0; actor the dispatch's principal, target the import, action 152, origin http-cluster
+    import_id = bytes([0xB4]) + bytes(14) + bytes([0x0B])
+    export_id = bytes([0xB3]) + bytes(14) + bytes([0x0A])
+    for n, kind, outcome, member, details in (
+            (193, K_BAK_IMPORT_ADMITTED, {"succeeded": {}}, "bak_import_admitted", {
+                "common": common("namespaces.imports.create", origin=2), "import_id": import_id,
+                "export_id": export_id, "objects_total": 4096, "key_fingerprint": bytes.fromhex("a1b2c3d40102030b")}),
+            (194, K_BAK_IMPORT_REFUSED, {"denied": {"reason": "BAK_IMPORT_NOT_ADMITTED"}}, "bak_import_refused", {
+                "common": common("namespaces.imports.create", origin=2), "import_id": import_id,
+                "export_id": export_id, "check": 3, "code": "BAK_IMPORT_NOT_ADMITTED",
+                "key_fingerprint": bytes.fromhex("a1b2c3d40102030c")})):
+        ev = base(n, kind)
+        ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+                  source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+                  actor={"principal": {"principal_id": PRINCIPAL}},
+                  target={"scope": dict(profile_ns), "resource_kind": "namespace_import", "resource_id": import_id},
+                  action=IMPORTS_CREATE, outcome=outcome, request_id=REQ, trace_id=REQ)
+        ev["details"] = {member: details}
+        g["kind-" + member.replace("_", "-")] = ev
     # WP-D3-19 task 2: CP-019 commits a namespace's limits generation 2, its T1 record the generation transaction's own
     # audit.required event in outbox partition 0; actor the dispatch's principal, target the namespace
     ev = base(83, K_NS_LIMITS_UPDATED)
@@ -3102,6 +3147,14 @@ def goldens():
     ev["details"]["dep_upgrade_settled"].update(from_digest=bytes(32), state=13,
                                                 loaded_digest=bytes(range(0x80, 0xa0)))
     g["dep-upgrade-settled-superseded"] = ev
+    # XO ruling on #3905's MAJOR: a first upgrade from a dpkg-installed core (from all zero) failed after the boundary
+    # and the old core runs again; its 0x0044 from fingerprint matches, so it settles reverted_uncommitted (12) with no
+    # loaded digest (key 11 absent; an executable hash is never an artifact digest)
+    ev = _copy(g["kind-dep-upgrade-settled"])
+    ev.update(event_id=eid(54), occurred_unix_ns=T0 + 54)
+    ev["details"]["dep_upgrade_settled"].update(from_digest=bytes(32), state=12)
+    ev["details"]["dep_upgrade_settled"].pop("loaded_digest")
+    g["dep-upgrade-settled-reverted-bootstrap"] = ev
     # CP-001 / S4.23 T2 (b) P1: a node.admin session delivers destination hooks' signing key (kind 1, 32 bytes) over
     # agent.mgmt, in the batch of its host-journal type 0x0045 record; the node as the target, the digest and length
     # only; then the same destination's trust anchors (kind 2, 1,234 bytes)
@@ -3836,6 +3889,16 @@ def refusals(g):
            lambda e: e["details"][sm].pop("loaded_digest"))
     mutate("refuse-upgrade-settled-loaded-31", settled, "Invalid(details.loaded_digest)",
            lambda e: e["details"][sm].update(loaded_digest=TO_CORE[:31]))
+    # the absent loaded digest is reverted_uncommitted from the all-zero from_digest only: a real from, or state 13
+    def settled_without_loaded(state, from_digest):
+        def m(e):
+            e["details"][sm].update(state=state, from_digest=from_digest)
+            e["details"][sm].pop("loaded_digest")
+        return m
+    mutate("refuse-upgrade-settled-reverted-loaded-missing-real-from", settled, "Invalid(details.loaded_digest)",
+           settled_without_loaded(12, ARTIFACT))
+    mutate("refuse-upgrade-settled-superseded-loaded-missing-zero-from", settled, "Invalid(details.loaded_digest)",
+           settled_without_loaded(13, bytes(32)))
     # CP-001 / S4.23 T2 (b) P1: the webhook file's name grammar, kind, 32-byte digest and 1-65536 length
     wh, wm = "kind-dep-storage-webhook-file-installed", "dep_storage_webhook_file_installed"
     mutate("refuse-webhook-file-no-common", wh, "Missing(details.common)",

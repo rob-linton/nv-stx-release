@@ -26,6 +26,7 @@
     "checkpoint_id": { "type": "string", "pattern": "^ck_[0-9a-hjkmnp-tv-z]{26}$" },
     "restore_id": { "type": "string", "pattern": "^rd_[0-9a-hjkmnp-tv-z]{26}$" },
     "export_id": { "type": "string", "pattern": "^xp_[0-9a-hjkmnp-tv-z]{26}$" },
+    "import_id": { "type": "string", "pattern": "^im_[0-9a-hjkmnp-tv-z]{26}$" },
     "user_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" },
     "credential_id": { "type": "string", "pattern": "^cr_[0-9a-hjkmnp-tv-z]{26}$" },
     "key_id": { "type": "string", "pattern": "^ky_[0-9a-hjkmnp-tv-z]{26}$" },
@@ -2925,6 +2926,63 @@
       "openapi": {
         "summary": "One export of the namespace as the kernel holds it (S4.18 T5-1; SEAM-24 §3.16; SEAM-17 §3.2 ProductDispatch(Backup), CP-005 forwarding metadata.backup.export_get). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only: a caller that is not the tenant's active root, an export of another namespace or checkpoint and an unknown export are the same 404. Read-only, not audited. state is open, completed (with the manifest digest and the object and byte counts) or failed (with the code that ended it)",
         "success": { "status": 200, "description": "The export's state, provenance checkpoint, snapshot timestamp and package root" },
+        "problems": [400, 401, 403, 404, 421, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "namespaces.imports.create",
+      "method": "POST",
+      "path_template": "/v1/namespaces/{namespace_id}/imports",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "backup" },
+      "action": { "fixed": "mgmt:namespaces.imports.create" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 16384 },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-C11",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 152,
+      "request_schema": "ImportCreate",
+      "response_schema": "ImportView",
+      "openapi": {
+        "summary": "Import an export package into this namespace, the destination (S4.18 T5-2; SEAM-24 §3.16 ImportAdmission, §3.18; SEAM-17 §3.20, §3.2 ProductDispatch(Backup), CP-005). The package is read only through a Destination record this namespace holds itself (source.destination_id), at its bucket/prefix + nvstx-exp/v1/{export_id}/; a destination of another namespace and an unknown one are the same 404, and nothing is read. The destination kernel admits it (I1 destination Active and never the source namespace, I2 the export manifest's signature under the operator-supplied source_anchor_spki, I3 baseline to baseline only, I4 this action, I5 bucket_mapping covers every package bucket once onto existing buckets), writes the import record with its T1 audit row (bak.import.admitted or bak.import.refused), then publishes every object through IO PublishImport (the PUT publication: new IDs and generations, the destination's policies, quota reserved) on CP-005's recovery session without waiting. Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Idempotency-Key is required; a replay answers the first 202",
+        "success": {
+          "status": 202,
+          "description": "The import is admitted and its publication started: its ID, the export ID and state admitted (or the replay of the same key and body)",
+          "headers": [
+            { "name": "Location", "description": "the import's URL, `/v1/namespaces/{namespace_id}/imports/{import_id}`" }
+          ]
+        },
+        "problems": [400, 401, 403, 404, 409, 413, 421, 422, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "namespaces.imports.get",
+      "method": "GET",
+      "path_template": "/v1/namespaces/{namespace_id}/imports/{import_id}",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "backup" },
+      "action": { "fixed": "mgmt:namespaces.imports.get" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-C11",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "ImportView",
+      "openapi": {
+        "summary": "One import into this namespace as the kernel holds it (S4.18 T5-2; SEAM-24 §3.16, §3.18; SEAM-17 §3.20, §3.2 ProductDispatch(Backup), CP-005 forwarding metadata.import.get). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). An import of another namespace and an unknown import are the same 404. Read-only, not audited. state is admitted, publishing, completed or failed (the last with the code that ended it), with the counts of published and package objects",
+        "success": { "status": 200, "description": "The import's state and counts" },
         "problems": [400, 401, 403, 404, 421, 500, 501, 503]
       }
     },

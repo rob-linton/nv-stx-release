@@ -312,6 +312,8 @@ message AuditDetails {
     BakRestoreAborted bak_restore_aborted = 589832;                   // 0x00090008, SEAM-24 (S4.18 T4-1c)
     BakRestoreFailed bak_restore_failed = 589833;                     // 0x00090009, SEAM-24 (S4.18 T4-1c)
     BakExportStarted bak_export_started = 589834;                     // 0x0009000A, SEAM-24 (S4.18 T5-1)
+    BakImportAdmitted bak_import_admitted = 589835;                   // 0x0009000B, SEAM-24 (S4.18 T5-2)
+    BakImportRefused bak_import_refused = 589836;                     // 0x0009000C, SEAM-24 (S4.18 T5-2)
     BakRestoreValidated bak_restore_validated = 589837;               // 0x0009000D, SEAM-24 (S4.18 T4-2)
     BakRestoreStarted bak_restore_started = 589838;                   // 0x0009000E, SEAM-24 (S4.18 T4-2)
     MgtNamespaceLimitsUpdated mgt_namespace_limits_updated = 458773;  // 0x00070015, SEAM-17 (WP-D3-19 task 2)
@@ -622,6 +624,27 @@ message BakExportStarted {
   uint32 trust_class = 6;                       // 1 trusted_infrastructure, 2 confidential_namespace
   uint64 snapshot_ts = 7;                       // the export snapshot's PD TSO, >= 1
   bytes key_fingerprint = 8;                    // 8 B: the SEAM-20 key fingerprint, never the Idempotency-Key
+}
+
+// bak.import.admitted (S4.18 T5-2; SEAM-24 §3.16, INV-BAK-10): the destination kernel admitted an operator-directed
+// namespace import after ImportAdmission I1-I5 passed, written with the import record. Identifiers and numbers only.
+message BakImportAdmitted {
+  MgtCommon common = 1;                         // required
+  bytes import_id = 2;                          // 16 B ImportId, never all zero
+  bytes export_id = 3;                          // 16 B ExportId, never all zero
+  uint64 objects_total = 4;                     // the verified manifest's object count (may be 0)
+  bytes key_fingerprint = 5;                    // 8 B: the SEAM-20 key fingerprint, never the Idempotency-Key
+}
+
+// bak.import.refused (S4.18 T5-2; SEAM-24 §3.16, INV-BAK-10): ImportAdmission refused an operator-directed namespace
+// import at its first failed check. Identifiers and numbers only.
+message BakImportRefused {
+  MgtCommon common = 1;                         // required
+  bytes import_id = 2;                          // 16 B ImportId, never all zero
+  bytes export_id = 3;                          // 16 B ExportId, never all zero
+  uint32 check = 4;                             // 1..5 = I1..I5, the first failed ImportAdmission check; 0 invalid
+  string code = 5;                              // a SEAM-20 code name [A-Z][A-Z0-9_]{0,63}
+  bytes key_fingerprint = 6;                    // 8 B: the SEAM-20 key fingerprint, never the Idempotency-Key
 }
 
 // bak.restore.validated (S4.18 T4-2; SEAM-24 §3.14.2, §3.14.3, §3.19): the namespace owner's
@@ -941,7 +964,9 @@ message DepUpgradeSettled {
   bytes to_digest = 4;                          // 32 B, the staged core's ArtifactDigest (0x8041 key 2)
   uint32 state = 5;                             // the 0x8041 state code it settled into: 7 completed,
                                                 // 12 reverted_uncommitted, 13 superseded_by_loaded
-  bytes loaded_digest = 6;                      // 32 B, the loaded core's ArtifactDigest (0x8041 key 11)
+  bytes loaded_digest = 6;                      // 32 B, the loaded core's ArtifactDigest (0x8041 key 11); empty
+                                                // only in state 12 with an all-zero from_digest (settled by the
+                                                // 0x0044 from fingerprint, key 11 absent)
 }
 
 // dep.storage.webhook_file_installed (CP-001 / S4.23 T2 (b) P1): one of the storage service's webhook files delivered

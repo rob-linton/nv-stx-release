@@ -2945,13 +2945,21 @@
     {
       "feature_id": "API-C11",
       "interface_class": "public-management",
-      "operations": [],
+      "operations": [
+        "namespaces.imports.create",
+        "namespaces.imports.get"
+      ],
       "requirement_refs": [
-        "COV API-C11"
+        "COV API-C11",
+        "SEAM-24 §3.16 ImportAdmission"
       ],
       "stage": "C6",
       "state": "planned",
-      "tests": [],
+      "tests": [
+        "ct_bak_30_allow_baseline_to_baseline_into_another_namespace",
+        "ct_bak_30_deny_import_into_the_source_namespace",
+        "the_imports_rows_are_cluster_backup_dispatches"
+      ],
       "title": "Operator-directed new-namespace import"
     },
     {

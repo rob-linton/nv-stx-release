@@ -921,6 +921,27 @@ impl Flat {
                     f.u(&format!("{p}snapshot_ts"), x.snapshot_ts);
                     f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
                 }
+                Some(Details::BakImportAdmitted(x)) => {
+                    let p = f.m("details.bak_import_admitted");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}import_id"), &x.import_id);
+                    f.b(&format!("{p}export_id"), &x.export_id);
+                    f.u(&format!("{p}objects_total"), x.objects_total);
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                }
+                Some(Details::BakImportRefused(x)) => {
+                    let p = f.m("details.bak_import_refused");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}import_id"), &x.import_id);
+                    f.b(&format!("{p}export_id"), &x.export_id);
+                    f.u(&format!("{p}check"), u64::from(x.check));
+                    f.s(&format!("{p}code"), &x.code);
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                }
                 Some(Details::BakRestoreValidated(x)) => {
                     let p = f.m("details.bak_restore_validated");
                     if let Some(c) = &x.common {

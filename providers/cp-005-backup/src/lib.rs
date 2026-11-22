@@ -33,6 +33,7 @@ pub mod exports;
 /// S4.18 T6-1: the builder's fault points (development builds only).
 #[cfg(feature = "failpoints")]
 pub mod failpoints;
+pub mod imports;
 pub mod provider;
 pub mod restores;
 pub mod route;

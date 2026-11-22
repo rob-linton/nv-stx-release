@@ -9,10 +9,11 @@
 //!
 //! The per-type table:
 //! - **Folds under an owner rule:** [`FOLD_ELIGIBLE`] (`0x8013`, `0x8023` kind 4, `0x8060`, `0x0031`, `0x80B0`, `0x80B1`,
-//!   `0x8010`, `0x8081`, `0x0045`), and
+//!   `0x8010`, `0x8081`, `0x0044`, `0x0045`), and
 //!   nothing else. An eligible type with no owner is kept whole.
 //! - **May drop a whole group:** [`WHOLE_GROUP_ELIGIBLE`] (`0x0031` upload progress, whose owner in `mgmt/package.rs`
-//!   drops every frame of a settled upload): the owner's [`FoldOwner::drops_group`] says so for the group, and the
+//!   drops every frame of a settled upload; `0x0044` from fingerprints, whose owner in `upgrade/fingerprint.rs` drops
+//!   those of a settled upgrade): the owner's [`FoldOwner::drops_group`] says so for the group, and the
 //!   post-condition re-derives it. Every other type keeps its groups' max-seq frames.
 //! - **Never folds:** the event-type security records (`0x8050` mode transitions, `0x8020` consumed claims, `0x8012`
 //!   recovery policy, `0x80A2` NVP controller tasks), `0x0100` audit (moved to `audit-`, never dropped) and the store's
@@ -41,16 +42,20 @@ use nv_stx_journal::frame::Frame;
 // slice 2, nv-stx's must-have 1 as SEAM-19 owner, 15 November 2026: the `MK` rotation record, owned by the floors fold
 // `identity_floors::IdentityFloorsFold`, latest per NodeId), its §3.20 row owed to the docs PR; 0x8081
 // NodeDesiredConfig (S1.6 part 3, one document per node, the last frame) the same way, its owner
-// `mgmt::desired_config::DesiredConfigFold`, the §3.20 fold-table row owed to the docs PR; host-journal type 0x0045
+// `mgmt::desired_config::DesiredConfigFold`, the §3.20 fold-table row owed to the docs PR; 0x0044
+// CoreUpgradeFromFingerprint (the XO's ruling on #3905's MAJOR, point 5: kept while its upgrade is unsettled, dropped
+// once it is settled), its owner `upgrade::fingerprint::FromFingerprintFold`, the §3.20 rows owed to the docs PR
+// host-journal type 0x0045
 // WebhookFileDelivery (CP-001 / S4.23 T2 (b) P1, XO grant of 23 November 2026: the last record per (name, kind)), its
 // owner `mgmt::webhook_files::WebhookFileFold`, the §3.20 rows owed to the docs PR
 pub(crate) const FOLD_ELIGIBLE: &[u16] = &[
-    0x8013, 0x8023, 0x8060, 0x0031, 0x80B0, 0x80B1, 0x8010, 0x8081, 0x0045,
+    0x8013, 0x8023, 0x8060, 0x0031, 0x80B0, 0x80B1, 0x8010, 0x8081, 0x0044, 0x0045,
 ];
 
 // SEAM-19 INV-DEP-09: the fold-eligible types whose groups an owner may drop whole, max-seq frame included (0x0031:
-// a settled upload proves nothing a restart could resume); the open-time re-verify exempts only these from LOW-8
-pub(crate) const WHOLE_GROUP_ELIGIBLE: &[u16] = &[0x0031];
+// a settled upload proves nothing a restart could resume; 0x0044: a settled upgrade's from fingerprint decides
+// nothing more); the open-time re-verify exempts only these from LOW-8
+pub(crate) const WHOLE_GROUP_ELIGIBLE: &[u16] = &[0x0031, 0x0044];
 
 /// An owner-defined key, opaque to the store: frames of one record type with equal keys are copies of one live value.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
