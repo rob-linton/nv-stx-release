@@ -361,7 +361,7 @@ fn t52_allow_a_package_verified_under_the_anchor_is_admitted_and_read_back() {
 fn t52_refusals_commit_a_refused_record_answered_with_its_code() {
     let kp = key();
     let (header, manifest) = package(&kp, XP, SRC_NS);
-    let (h2, m2) = package(&kp, [0x85; 16], SRC_NS);
+    let (other_header, other_manifest) = package(&kp, [0x85; 16], SRC_NS);
     let cases = [
         (
             "another key's anchor",
@@ -374,8 +374,8 @@ fn t52_refusals_commit_a_refused_record_answered_with_its_code() {
         (
             "a package naming another export",
             PackageRead::Read {
-                header: h2,
-                manifest: m2,
+                header: other_header,
+                manifest: other_manifest,
             },
             spki(&kp),
         ),
