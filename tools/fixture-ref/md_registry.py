@@ -171,6 +171,9 @@ PENDING_BODIES = {
     # S4.10b2-1 (nv-stx's SEAM-03 ruling of 22 November 2026, Q1): the SecurityDomainRegistration 0xC3 body, 0x0353
     # (0x0351 is held by an open branch; 0x0353-0x0358 checked free against main and every origin branch)
     ("namespace", 0xC3): [(0x0353, 1, "SecurityDomainRegistration", "security-domain-registration.v1.proto")],
+    # S4.10a (WP-D3-10; SEAM-02/SEAM-03 owner nv-stx's ruling of 22 November 2026, Q1): the BucketEncryptionProfile
+    # 0xC1 body is SEAM-02's bucket-encryption-profile.v1 DM-CBE bytes verbatim, under SEAM-02's high byte 0x02
+    ("namespace", 0xC1): [(0x0201, 1, "BucketEncryptionProfile", "crates/nv-stx-types/src/profile/bucket.rs")],
 }
 # The administrative families whose pending bodies carry SEAM-25's high byte 0x19 (S4.20 P1b-1, P2-2, P2-5), and nothing
 # else may.
@@ -327,6 +330,11 @@ def body_schemas(fams):
             if sid >> 8 == 0x0E:
                 assert (dom, tag) in (("administrative", 0x06), ("namespace", 0x43)), (
                     f"pending schema_id 0x{sid:04X}: 0x0Exx only for the SEAM-14 role bindings"
+                )
+            elif sid >> 8 == 0x02:
+                # S4.10a: SEAM-02's high byte only for the BucketEncryptionProfile 0xC1 body (nv-stx's Q1 ruling)
+                assert (dom, tag) == ("namespace", 0xC1), (
+                    f"pending schema_id 0x{sid:04X}: 0x02xx only for the SEAM-02 BucketEncryptionProfile body"
                 )
             elif sid >> 8 == 0x19:
                 assert dom == "administrative" and tag in BILLING_BODIES, (

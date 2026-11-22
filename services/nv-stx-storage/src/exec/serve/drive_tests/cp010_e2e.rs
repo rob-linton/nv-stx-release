@@ -125,10 +125,26 @@ fn bed(tag: &str, repr: Arc<dyn ReprRegistry + Send + Sync>) -> Bed {
     )
     .unwrap();
     std::fs::create_dir(path.join("t")).unwrap();
-    let root = std::os::fd::OwnedFd::from(std::fs::File::open(&path).unwrap());
+    let store = store_at(&path, pool_id, repr);
+    let set = Arc::new(DriveSet::new(vec![store], DriveConfig::GENERIC).unwrap());
+    set.bind_allocation(alloc, pool_id).unwrap();
+    Bed {
+        root: Root(path),
+        set,
+        pools: vec![PoolData {
+            id: pool_id,
+            allocations: vec![a],
+            placement: None,
+        }],
+    }
+}
+
+/// A CP-014 store over the pool root `path` as it is on disk, with registry `repr` (S6.21 T1: reopened after a crash).
+fn store_at(path: &Path, pool_id: [u8; 16], repr: Arc<dyn ReprRegistry + Send + Sync>) -> XfsStore {
+    let root = std::os::fd::OwnedFd::from(std::fs::File::open(path).unwrap());
     let segment_source: Arc<dyn nv_stx_cp_014_xfs_store::store::SegmentIdSource> =
         Arc::new(SegIds(AtomicU64::new(0)));
-    let store = XfsStore::new(
+    XfsStore::new(
         root,
         XfsStoreConfig {
             node: NodeId::from_bytes([8; 16]).unwrap(),
@@ -143,18 +159,7 @@ fn bed(tag: &str, repr: Arc<dyn ReprRegistry + Send + Sync>) -> Bed {
         },
         segment_source,
         repr,
-    );
-    let set = Arc::new(DriveSet::new(vec![store], DriveConfig::GENERIC).unwrap());
-    set.bind_allocation(alloc, pool_id).unwrap();
-    Bed {
-        root: Root(path),
-        set,
-        pools: vec![PoolData {
-            id: pool_id,
-            allocations: vec![a],
-            placement: None,
-        }],
-    }
+    )
 }
 
 fn product_repr() -> Arc<dyn ReprRegistry + Send + Sync> {
@@ -232,14 +237,31 @@ async fn put_publish(
     }
     let ready = s.finish().unwrap();
     let sha = *ready.sha256().expect("whole digest");
-    let commit = CommitId::from_bytes([0x61 + n; 16]).unwrap();
     let verdict = ready
-        .verdict(commit, [0x5A; 16], body.len() as u64, &sha)
+        .verdict(commit_of(n), [0x5A; 16], body.len() as u64, &sha)
         .unwrap();
+    publish_as(md, ctx, &req, &ready, &verdict, n).await;
+    ready.receipts().to_vec()
+}
+
+/// The `CommitId` of the publication drawn from `n`.
+fn commit_of(n: u8) -> CommitId {
+    CommitId::from_bytes([0x61 + n; 16]).unwrap()
+}
+
+/// Publishes `ready`, its permit matched by `verdict`, as object `req` into `md` under IDs drawn from `n`.
+async fn publish_as(
+    md: &Mem,
+    ctx: &RequestContext,
+    req: &nv_stx_object_io::pipeline::engine::PutRequest,
+    ready: &nv_stx_object_io::pipeline::put::PutReady,
+    verdict: &nv_stx_object_io::pipeline::put::PermitVerdict,
+    n: u8,
+) {
     publish(
         md,
         &PublishRequest {
-            commit_id: commit,
+            commit_id: commit_of(n),
             manifest_id: ManifestId::from_bytes([0x71 + n; 16]).unwrap(),
             receipts: ready.receipts(),
             key_refs: ready.key_refs(),
@@ -250,12 +272,11 @@ async fn put_publish(
             outbox_event_id: OutboxEventId::from_bytes([0x22 + 4 * n; 16]).unwrap(),
             handoff_event_id: OutboxEventId::from_bytes([0x23 + 4 * n; 16]).unwrap(),
             staged_event_id: Some(OutboxEventId::from_bytes([0x24 + 4 * n; 16]).unwrap()),
-            ..publish_request_default(ctx, &req, &verdict)
+            ..publish_request_default(ctx, req, verdict)
         },
     )
     .await
     .unwrap();
-    ready.receipts().to_vec()
 }
 
 /// What a GET of `key` (by `range`) delivered before it ended, the failure that ended it, and its payload check.
@@ -646,4 +667,241 @@ async fn cp010_e2e_a_baseline_registry_refuses_lz4_records_and_writes_raw() {
         r.representation == nv_stx_object_io::pipeline::put::RAW
             && r.stored_length == r.logical_length
     }));
+}
+
+/// What `md` published, for comparing a live publication with a replayed one (SEAM-05 INV-IO-09): each version's
+/// generation, logical length, representation and whole digest, and each record's ID, representation, logical and
+/// stored lengths and stored CRC-32C, in key order.
+#[allow(
+    clippy::type_complexity,
+    reason = "the compared fields, one tuple each"
+)]
+fn published(
+    md: &Mem,
+) -> (
+    Vec<(
+        Vec<u8>,
+        u64,
+        Option<nv_stx_metadata::records::publication::Representation>,
+        Vec<u8>,
+    )>,
+    Vec<(
+        Vec<u8>,
+        Option<nv_stx_metadata::records::record_directory::RecordRepresentation>,
+        u64,
+        u64,
+        u32,
+    )>,
+) {
+    use nv_stx_metadata::records::publication::ObjectVersion;
+    use nv_stx_metadata::records::record_directory::RecordDirectoryEntry;
+    let versions = md
+        .rows_of::<ObjectVersion>()
+        .into_iter()
+        .map(|v| {
+            (
+                v.generation,
+                v.logical_length,
+                v.representation,
+                v.payload_sha256,
+            )
+        })
+        .collect();
+    let records = md
+        .rows_of::<RecordDirectoryEntry>()
+        .into_iter()
+        .map(|e| {
+            (
+                e.record_id,
+                e.representation,
+                e.logical_length,
+                e.stored_length,
+                e.payload_crc32c,
+            )
+        })
+        .collect();
+    (versions, records)
+}
+
+/// ALLOW and INV-IO-09 (S6.21 T1, the SEAM-05 owner's ruling of 22 November 2026; plan questions Q1 and Q3), over a
+/// real CP-014 pool with the product registry and the real CP-010 codec. Three compressed one-sync PUTs each hold their
+/// one record or their last, and write it through the session's codec with a v9 OBJECT_META carrier in its header:
+/// - "one": one compressible record, its carrier LZ4;
+/// - "three": two full compressible records and a short one, the carrier the short LZ4 record listing the other two;
+/// - "tail": a compressible record then an incompressible one, the carrier stored `none` (stored == logical, INV-IO-11).
+///
+/// Each is published live and read back byte for byte. The process then "crashes": every store is dropped, and the pool
+/// is reopened from disk. The scan finds the three carriers, each with the representation its header records and its
+/// logical length; the replay's own reader (`serve::read_earlier`) checks each earlier record against its CRC entry;
+/// and each body, rebuilt from those receipts alone (`PutReady::recovered_records`), is published under the same
+/// identities into a fresh metadata store. That publication equals the live one: each version's generation, length,
+/// representation and digest, and each record's ID, representation, logical and stored lengths and CRC. Each object
+/// then reads back byte for byte from the reopened pool. The oracles are the bodies (the test's own bytes) and the record
+/// headers read back from disk.
+#[cfg(feature = "data-path")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cp010_e2e_s621_a_one_sync_compressed_put_replays_to_the_version_it_published_live() {
+    use nv_stx_format::object_meta::{MetaAudit, ObjectMetaV1};
+    use nv_stx_object_io::pipeline::put::{PutReady, RAW};
+    let b = bed("s621", product_repr());
+    let ctx = ctx(true);
+    let lz4 = Representation {
+        compression: BUILTIN_CP010_CODEC,
+        ..RAW
+    };
+    let r = RECORD as usize;
+    let mut tail = text(r);
+    tail.extend(noise(9000, 5));
+    let objects: [(&[u8], Vec<u8>, Representation); 3] = [
+        (b"one", text(100_000), lz4),
+        (b"three", text(2 * r + 70_001), lz4),
+        (b"tail", tail, RAW),
+    ];
+    let req_of = |n: u8, key: &[u8], len: usize| {
+        let mut req = put_req(len as u64, key);
+        req.generation =
+            nv_stx_types::id::InternalGenerationId::from_bytes([0x11 + n; 16]).unwrap();
+        req
+    };
+    let live = Mem::default();
+    for (n, (key, body, carrier)) in (0u8..).zip(&objects) {
+        let home = write_scopes(&b.pools, &ctx, CAP).unwrap()[0].1.clone();
+        let req = req_of(n, key, body.len());
+        let codec = crate::cp010::codec_for(&ctx, false, false)
+            .unwrap()
+            .expect("a compressed bucket");
+        let mut s = PutSession::begin_compressed(
+            &ctx,
+            &*b.set,
+            home,
+            &req,
+            &limits(),
+            StagingLeaseId::from_bytes([0x41 + n; 16]).unwrap(),
+            codec,
+        )
+        .unwrap();
+        let single = s.planned() == 1;
+        let holds = if single {
+            s.defer_single_record()
+        } else {
+            s.defer_last_record()
+        };
+        assert!(holds, "{n}: the compressed body is held one-sync");
+        let mut rids = Ids(0xC5 + n, 0);
+        for w in body.chunks(100_000) {
+            s.write(w, &mut rids).await.unwrap();
+        }
+        let (mut ready, held) = s.finish_deferred().unwrap();
+        let held = held.expect("the held record is handed over");
+        let meta = ObjectMetaV1 {
+            bucket: *req.bucket.as_bytes(),
+            generation: *req.generation.as_bytes(),
+            commit_id: *commit_of(n).as_bytes(),
+            manifest_id: [0x71 + n; 16],
+            policy_generation: 1,
+            placement_generation: 1,
+            committed_at_ns: 1,
+            logical_length: ready.logical_length(),
+            sha256: ready.sha256().copied(),
+            etag: b"\"e\"".to_vec(),
+            key: key.to_vec(),
+            content_type: Vec::new(),
+            principal: vec![0x16; 59],
+            user_metadata: Vec::new(),
+            tags: Vec::new(),
+            records: Vec::new(),
+            carrier_is_object: single,
+            audit: Some(MetaAudit {
+                request_id: [0x23 + n; 16],
+                audit_event_id: [0xA3 + n; 16],
+            }),
+            part: None,
+            complete: None,
+            earlier: held.earlier().to_vec(),
+            chain: None,
+        };
+        let id = nv_stx_types::id::RecordId::from_bytes([0xE0 + n; 16]).unwrap();
+        let rc = held.write(id, Some(meta.encode().unwrap())).await.unwrap();
+        assert_eq!(
+            rc.representation, *carrier,
+            "{n}: the carrier's representation"
+        );
+        let h = header_of(&b, &ctx, &rc).await;
+        assert_eq!(
+            (h.compression_code, h.compression_version),
+            (carrier.compression.code, carrier.compression.version),
+            "{n}: the carrier's header on disk"
+        );
+        assert!(
+            h.tlvs
+                .iter()
+                .any(|t| t.typ == nv_stx_format::object_meta::TLV_OBJECT_META),
+            "{n}: the carrier's header holds the mark"
+        );
+        ready.push_deferred_receipt(rc).unwrap();
+        let sha = *ready.sha256().expect("whole digest");
+        let verdict = ready
+            .verdict(commit_of(n), [0x5A; 16], body.len() as u64, &sha)
+            .unwrap();
+        publish_as(&live, &ctx, &req, &ready, &verdict, n).await;
+    }
+    let with = engine(copy_of(&live), &b);
+    assert!(with.set_record_codec(decoder()));
+    for (key, body, _) in &objects {
+        let (bytes, failure, check) = get(&with, &b, &ctx, key, None).await;
+        assert!(failure.is_none(), "live: {failure:?}");
+        assert!(bytes == *body, "live: {} bytes back", bytes.len());
+        assert_eq!(check, Some(PayloadCheck::DigestVerified));
+    }
+    // the crash: every store is closed
+    drop(with);
+    let Bed { root, set, pools } = b;
+    let (pool_id, alloc) = (pools[0].id, pools[0].allocations[0].id);
+    drop(set);
+    // the restart: the carriers, from the pool's blocks alone
+    let st = store_at(&root.0, pool_id, product_repr());
+    let read = super::store_scope_only(&pools[0], &ctx);
+    let found = st.scan_object_meta_blocking(&read).unwrap();
+    assert_eq!(found.len(), objects.len(), "one carrier per object");
+    let node: Vec<(&XfsStore, &[Allocation])> = vec![(&st, pools[0].allocations.as_slice())];
+    let replayed = Mem::default();
+    for (n, (key, body, carrier)) in (0u8..).zip(&objects) {
+        let (m, rc) = found
+            .iter()
+            .find(|(m, _)| m.key == *key)
+            .expect("the object's carrier");
+        assert_eq!(m.logical_length, body.len() as u64, "{n}");
+        assert_eq!(rc.representation, *carrier, "{n}: rebuilt from its header");
+        // the replay's own reader checks each earlier record against its entry
+        let mut receipts = if m.earlier.is_empty() {
+            Vec::new()
+        } else {
+            crate::exec::serve::read_earlier(&node, CAP, &m.earlier, rc)
+                .unwrap_or_else(|e| panic!("{n}: an earlier record refused: {}", e.code()))
+        };
+        receipts.push(rc.clone());
+        let commit = CommitId::from_bytes(m.commit_id).unwrap();
+        let (ready, verdict) =
+            PutReady::recovered_records(commit, m.logical_length, m.sha256, receipts).unwrap();
+        let req = req_of(n, key, body.len());
+        publish_as(&replayed, &ctx, &req, &ready, &verdict, n).await;
+    }
+    // SEAM-05 INV-IO-09: the replayed publication is the live one
+    let (lv, lr) = published(&live);
+    assert_eq!(lv.len(), objects.len());
+    assert_eq!(published(&replayed), (lv, lr), "replayed == live");
+    drop(node);
+    drop(st);
+    let store = store_at(&root.0, pool_id, product_repr());
+    let set = Arc::new(DriveSet::new(vec![store], DriveConfig::GENERIC).unwrap());
+    set.bind_allocation(alloc, pool_id).unwrap();
+    let b = Bed { root, set, pools };
+    let after = engine(replayed, &b);
+    assert!(after.set_record_codec(decoder()));
+    for (key, body, _) in &objects {
+        let (bytes, failure, check) = get(&after, &b, &ctx, key, None).await;
+        assert!(failure.is_none(), "replayed: {failure:?}");
+        assert!(bytes == *body, "replayed: {} bytes back", bytes.len());
+        assert_eq!(check, Some(PayloadCheck::DigestVerified));
+    }
 }

@@ -25,7 +25,11 @@
 //! - **(b) memory.** It reserves its declared bytes, rounded up to the window ([`PEER_WINDOW`]), from this node's
 //!   peer-stage budget ([`NODE_STAGED_BYTES`]); over it the answer is `DECLINED_OVERLOAD` and no `StageAccepted` is
 //!   sent. Its buffers never exceed the declared lengths. The reservation is freed when the stage ends in any way: a
-//!   receipt, a refusal, `AbandonStage`, or the session's end ([`PeerTarget::end_session`]).
+//!   receipt, a refusal, `AbandonStage`, the session's end ([`PeerTarget::end_session`]), and (S4.32 S5) the
+//!   coordinator's CANCEL ([`PeerTarget::on_cancel`]), its half-close of the stage's stream
+//!   ([`PeerTarget::on_half_close`]), or no window progress for [`PEER_STAGE_STALL_MS`] (the stall bound,
+//!   [`PeerTarget::expire_stalled`], answered `DEADLINE_EXCEEDED`), so a peer that stops sending never holds the node
+//!   budget past the bound.
 //! - **(a) credits.** It holds the C4 session's own window credits: one `GrantLedger` of [`PEER_WINDOW_CREDITS`]
 //!   windows of [`PEER_WINDOW`] (SEAM-09 OD-TR-02) per C4 session, so one windowed stage per session is in flight (a
 //!   second is `DECLINED_OVERLOAD` before Accepted). No C1 structure (`WorkerCredits`, the lease pools, a C1 stream's
@@ -60,6 +64,7 @@
 )]
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -112,8 +117,72 @@ const SEEN_PER_SESSION: usize = 1024;
 /// own it, as `windows::DEFAULT_WINDOW`; not a measured value.
 pub(crate) const NODE_STAGED_BYTES: u64 = 64 << 20;
 
+/// S4.32 S5 prerequisite (the S2b review MED, XO 22 Nov): the stall bound of a windowed stage. With no window progress
+/// (no accepted `WindowPosted`, counted from `StageAccepted` or the last one) for this long, the stage is aborted: it
+/// is abandoned, its buffers and its [`NODE_STAGED_BYTES`] reservation are freed, and its stream is answered
+/// `DEADLINE_EXCEEDED` (`ERR_DEADLINE_EXCEEDED`), never a receipt. Derived from SEAM-09 §3.9's `window_stall_ms`
+/// default ([`nv_stx_transport::window::DEFAULT_STALL_MS`], 2 s): the coordinator relays its own client's stream, whose
+/// sender may wait one full `window_stall_ms` for a grant before the coordinator has the next bytes to post, so the
+/// target allows twice that before it calls the stage stalled.
+pub(crate) const PEER_STAGE_STALL_MS: u32 = 2 * nv_stx_transport::window::DEFAULT_STALL_MS;
+
 // the windowed record bound is SEAM-04's record bound: a declared length the store would refuse is refused at the wire
 const _: () = assert!(MAX_WINDOWED_PAYLOAD == nv_stx_format::record::MAX_RECORD_PAYLOAD);
+
+/// (S4.32 S5, the S2b stall bound) When one C4 session's windowed stage in flight is due to be called stalled, on the
+/// session's own monotonic clock. The target arms it at `StageAccepted` and at each accepted window and disarms it when
+/// the stage ends; the acceptor's receive loop reads it on every turn ([`Self::due`]), so a stalled stage is aborted
+/// within one receive slice even when the coordinator sends nothing more.
+#[derive(Debug)]
+pub(crate) struct StageStall {
+    started: Instant,
+    /// The bound, in milliseconds ([`PEER_STAGE_STALL_MS`]).
+    bound_ms: u64,
+    /// Milliseconds since `started` at which the stage in flight is stalled; 0 while none is in flight.
+    due_ms: AtomicU64,
+    /// A test clock's advance over `started` (always 0 outside tests).
+    skew_ms: AtomicU64,
+}
+
+impl StageStall {
+    fn new(bound_ms: u64) -> Self {
+        Self {
+            started: Instant::now(),
+            bound_ms,
+            due_ms: AtomicU64::new(0),
+            skew_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis())
+            .unwrap_or(u64::MAX)
+            .saturating_add(self.skew_ms.load(Ordering::Acquire))
+    }
+
+    /// Progress (or the stage's start): stalled `bound_ms` from now.
+    fn arm(&self) {
+        let due = self.now_ms().saturating_add(self.bound_ms).max(1);
+        self.due_ms.store(due, Ordering::Release);
+    }
+
+    /// No stage in flight.
+    fn disarm(&self) {
+        self.due_ms.store(0, Ordering::Release);
+    }
+
+    /// Whether the session's stage in flight has made no progress for the bound.
+    pub(crate) fn due(&self) -> bool {
+        let due = self.due_ms.load(Ordering::Acquire);
+        due != 0 && self.now_ms() >= due
+    }
+
+    /// Test clock: moves this session's clock on by `ms`.
+    #[cfg(test)]
+    pub(crate) fn advance(&self, ms: u64) {
+        self.skew_ms.fetch_add(ms, Ordering::AcqRel);
+    }
+}
 
 /// The node's peer-stage memory budget (S2b (b), (c)): its own class, apart from `WorkerCredits` and its `Meta` share.
 #[derive(Debug)]
@@ -281,6 +350,8 @@ pub(crate) struct PeerSession {
     windowed: Option<WindowedStage>,
     /// S2f: the session's one fetch in flight, holding its read bytes and budget reservation.
     fetching: Option<fetch::FetchInFlight>,
+    /// (S4.32 S5) The stall bound of `windowed`, shared with the acceptor's receive loop.
+    stall: Arc<StageStall>,
     /// S5.6-3a-R1: the session's charge to the acceptor's C4 peer budget. [`PeerTarget::end_session`] takes and
     /// releases it at once, so the drop of an ended session releases nothing a second time.
     charge: Option<RoleCharge>,
@@ -303,8 +374,14 @@ impl PeerSession {
             started: Instant::now(),
             windowed: None,
             fetching: None,
+            stall: Arc::new(StageStall::new(u64::from(PEER_STAGE_STALL_MS))),
             charge: None,
         }
+    }
+
+    /// (S4.32 S5) The session's stall clock, for the acceptor's receive loop to read on every turn.
+    pub(crate) fn stall(&self) -> Arc<StageStall> {
+        Arc::clone(&self.stall)
     }
 
     /// S5.6-3a-R1: the session holds `charge` (its C4 peer budget charge) until [`PeerTarget::end_session`], or until
@@ -901,6 +978,8 @@ impl<H: StageHost> PeerTarget<H> {
             topology_generation: w.topology_generation,
             reserved,
         });
+        // SEAM-09 INV-TR-15: (S4.32 S5) the stage holds the node budget only while windows keep arriving
+        session.stall.arm();
         Ok(ok(proto::response_envelope::Body::StageAccepted(
             pp::StageAccepted {
                 windows,
@@ -928,9 +1007,18 @@ impl<H: StageHost> PeerTarget<H> {
             );
             return StageStep::Done(Box::new(answer(malformed.0, malformed.1)));
         };
+        // SEAM-09 INV-TR-15: (S4.32 S5) an event after the stall bound finds the stage aborted, whatever it carries
+        let stalled = session.stall.due();
+        // the stage is out of the session from here on, and back in only after progress
+        session.stall.disarm();
+        if stalled {
+            return StageStep::Done(Box::new(self.abort_stalled(st)));
+        }
         match self.step(&mut st, ev) {
             Ok(Some(events)) => {
                 session.windowed = Some(st);
+                // progress: a window was accepted
+                session.stall.arm();
                 StageStep::Events(events)
             }
             Ok(None) => {
@@ -1101,17 +1189,99 @@ impl<H: StageHost> PeerTarget<H> {
     }
 
     /// The C4 session ended (closed, or its peer gone): its windowed stage in flight, if any, is abandoned and its
-    /// buffers and reservation freed. The acceptor's C4 arm (a follow-up) calls it at teardown.
+    /// buffers and reservation freed. The acceptor's C4 arm calls it at teardown, whatever ended the session.
     ///
     /// S5.6-3a-R1: the session's C4 peer budget charge is released here at once (taken, so a later drop of the
     /// session releases nothing); a second call is a no-op.
     pub(crate) fn end_session(&self, session: &mut PeerSession) {
-        if let Some(st) = session.windowed.take() {
-            self.set_state(st.commit, st.stage, state::ABANDONED);
-        }
+        self.release_windowed(session, None, "session end");
         // S2f: a fetch in flight frees its read bytes and its budget reservation
         drop(session.fetching.take());
         drop(session.charge.take());
+    }
+
+    /// (S4.32 S5) The one release of a windowed stage that ends without a receipt: the session's stage (on `stream`
+    /// when given) is abandoned, its buffers and its node-budget reservation are freed now (the stage drops), and its
+    /// stall clock is disarmed. `true` when there was one. Session end, CANCEL, half-close and the stall bound all come
+    /// here.
+    fn release_windowed(
+        &self,
+        session: &mut PeerSession,
+        stream: Option<u64>,
+        why: &'static str,
+    ) -> bool {
+        let Some(st) = session
+            .windowed
+            .take_if(|s| stream.is_none_or(|x| x == s.stream))
+        else {
+            return false;
+        };
+        session.stall.disarm();
+        self.set_state(st.commit, st.stage, state::ABANDONED);
+        tracing::warn!(
+            why,
+            stream = st.stream,
+            received = st.received,
+            declared = st.total,
+            freed = st.reserved.bytes,
+            "C4 windowed stage abandoned without a receipt; its buffers and node-budget reservation are freed"
+        );
+        // SEAM-08 INV-RPC-16: the reservation goes with the stage, so a peer that stops never holds the node's budget
+        drop(st);
+        true
+    }
+
+    /// A stage the stall bound caught: abandoned and freed, answered `DEADLINE_EXCEEDED`.
+    fn abort_stalled(&self, st: WindowedStage) -> proto::ResponseEnvelope {
+        self.set_state(st.commit, st.stage, state::ABANDONED);
+        tracing::warn!(
+            stream = st.stream,
+            received = st.received,
+            declared = st.total,
+            freed = st.reserved.bytes,
+            bound_ms = PEER_STAGE_STALL_MS,
+            "C4 windowed stage stalled (no window progress within the bound): abandoned, its buffers and node-budget \
+             reservation freed, answered DEADLINE_EXCEEDED"
+        );
+        drop(st);
+        answer(RpcStatus::DeadlineExceeded, err::ERR_DEADLINE_EXCEEDED)
+    }
+
+    /// (S4.32 S5, the S2b stall bound) When `session`'s windowed stage has made no window progress for
+    /// [`PEER_STAGE_STALL_MS`]: aborts it (abandoned, buffers and reservation freed) and gives its stream and the typed
+    /// answer, `DEADLINE_EXCEEDED`, to send. The acceptor's receive loop calls it when [`StageStall::due`] says so.
+    pub(crate) fn expire_stalled(
+        &self,
+        session: &mut PeerSession,
+    ) -> Option<(u64, proto::ResponseEnvelope)> {
+        if !session.stall.due() {
+            return None;
+        }
+        session.stall.disarm();
+        let st = session.windowed.take()?;
+        let stream = st.stream;
+        // SEAM-09 INV-TR-15: (S4.32 S5) a stalled stage never holds the node budget past the bound
+        Some((stream, self.abort_stalled(st)))
+    }
+
+    /// (S4.32 S5) The coordinator's CANCEL on `stream`: the windowed stage that stream opened, if any, is abandoned and
+    /// freed at once (no answer is owed). `true` when there was one.
+    pub(crate) fn on_cancel(&self, session: &mut PeerSession, stream: u64) -> bool {
+        self.release_windowed(session, Some(stream), "cancel")
+    }
+
+    /// (S4.32 S5) The coordinator half-closed `stream` (END_STREAM), and the stage it opened is still in flight: no
+    /// window can follow, so the stage is abandoned and freed, and answered as a short stream at FIN (S2b (d):
+    /// `PAYLOAD_INVALID`, `IO_INTEGRITY_FAILURE`, no receipt). The caller feeds the frame that carried END_STREAM to
+    /// [`Self::on_event`] first, so a complete `StreamEnd` finishes its stage before this finds nothing. `None` when no
+    /// stage of `stream` was in flight.
+    pub(crate) fn on_half_close(
+        &self,
+        session: &mut PeerSession,
+        stream: u64,
+    ) -> Option<proto::ResponseEnvelope> {
+        self.release_windowed(session, Some(stream), "half-close")
+            .then(|| answer(RpcStatus::PayloadInvalid, io::IO_INTEGRITY_FAILURE))
     }
 
     fn stage_state(&self, commit: [u8; 16], stage: [u8; 16]) -> Option<u32> {
@@ -1169,11 +1339,13 @@ impl<H: StageHost> PeerTarget<H> {
     ) -> proto::ResponseEnvelope {
         // S2b: this session's windowed stage of the commit stops here: its buffers and reservation are freed now, and a
         // later window on its stream finds no stage (no receipt); one on another session finds it Abandoned
-        drop(
-            session
-                .windowed
-                .take_if(|w| w.commit == commit && stage.is_none_or(|x| x == w.stage)),
-        );
+        if session
+            .windowed
+            .take_if(|w| w.commit == commit && stage.is_none_or(|x| x == w.stage))
+            .is_some()
+        {
+            session.stall.disarm();
+        }
         let mut s = self.stages.lock().unwrap_or_else(|p| p.into_inner());
         let mut n = 0u32;
         for ((c, st), e) in &mut s.map {

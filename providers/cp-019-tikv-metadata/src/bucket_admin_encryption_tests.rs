@@ -251,6 +251,88 @@ fn deny_a_row_stamped_for_another_namespace_fails_the_create_closed() {
     assert_eq!(mem.snapshot(), before);
 }
 
+fn profile_of(mem: &Mem, s: &MetadataScope, b: u8) -> Option<BucketEncryptionProfile> {
+    mem.get::<BucketEncryptionProfile>(s, &BucketEncryptionProfileKey { bucket: bucket(b) })
+        .map(|v| v.record)
+}
+
+/// (S4.10a) PRESERVE, through the real `ScopeGate`: a create under no `0xC0` row writes the BucketEncryptionProfile
+/// `0xC1` row with explicit mode `none`: the ID the BucketRecord and the catalog entry name, the scope's namespace, the
+/// bucket, storage's stand-in domain, created under profile version 1 (the namespace's implicit `none`) and the
+/// context's policy generation; the record's encryption summary is the row's projection.
+#[test]
+fn s410a_a_create_without_a_namespace_profile_writes_a_none_encryption_profile_row() {
+    let mem = Mem::gated();
+    let s = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    create_photos(&mem, &s).unwrap();
+    let p = profile_of(&mem, &s, 0x30).expect("the 0xC1 row");
+    let rec = mem
+        .get::<BucketRecord>(
+            &s,
+            &BucketRecordKey {
+                bucket: bucket(0x30),
+            },
+        )
+        .unwrap()
+        .record;
+    let entry = mem
+        .get::<BucketNameEntry>(
+            &s,
+            &BucketNameKey {
+                name: b"photos".to_vec(),
+            },
+        )
+        .unwrap()
+        .record;
+    assert_eq!(
+        p.id().as_bytes().as_slice(),
+        rec.encryption_profile.as_slice()
+    );
+    assert_eq!(rec.encryption_profile, entry.encryption_profile);
+    assert_eq!(*p.mode(), EncryptionMode::None);
+    assert_eq!(p.bucket(), bucket(0x30));
+    assert_eq!(p.owner().tenant, s.tenant_id().unwrap());
+    assert_eq!(p.owner().namespace.as_bytes(), &[A; 16]);
+    assert_eq!(p.security_domain().as_bytes(), &[0x41; 16]);
+    assert_eq!(p.created_with().0.get(), 1);
+    assert_eq!(p.created_with().1, s.policy_generation());
+    assert_eq!(context_of(&mem, &s, 0x30).encryption, p.summary());
+}
+
+/// (S4.10a) PRESERVE, through the real `ScopeGate`: a create under a selected namespace default writes an encrypted
+/// `0xC1` row: exactly the default's profile, in the namespace's security domain, created under the profile's version.
+#[test]
+fn s410a_a_create_under_a_selected_default_writes_an_encrypted_profile_row() {
+    let mem = Mem::gated();
+    let s = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    put(&mem, &s, &NamespaceSecurityProfile::initial_none());
+    put(&mem, &s, &selected_at(2, SD_X));
+    create_photos(&mem, &s).unwrap();
+    let p = profile_of(&mem, &s, 0x30).expect("the 0xC1 row");
+    let (default, _) = selected_at(2, SD_X).encryption_default().unwrap();
+    let EncryptionDefault::Selected(want) = default else {
+        panic!("the fixture default is selected")
+    };
+    assert_eq!(*p.mode(), EncryptionMode::Encrypted(want));
+    assert_eq!(p.security_domain().as_bytes(), &SD_X);
+    assert_eq!(p.created_with().0.get(), 2);
+    assert_eq!(p.id().as_bytes(), &[0x40; 16]);
+    assert_eq!(context_of(&mem, &s, 0x30).encryption, p.summary());
+}
+
+/// (S4.10a) DENY: a second create with the same bucket ID (another name) conflicts and writes nothing: the `0xC1` row,
+/// like the record, is insert-if-absent, never overwritten.
+#[test]
+fn s410a_a_second_create_with_the_same_bucket_id_writes_nothing() {
+    let mem = Mem::gated();
+    let s = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    create_photos(&mem, &s).unwrap();
+    let before = mem.snapshot();
+    let again = block_on(create_bucket(&mem, &create(&s, 0x30, b"videos", 0x51)));
+    assert_eq!(code(again), md::MD_CONFLICT);
+    assert_eq!(mem.snapshot(), before, "a conflicting create wrote rows");
+}
+
 // the only namespace-creation path on main is the bed seed (`bed-config-source`)
 #[cfg(feature = "bed-config-source")]
 #[test]

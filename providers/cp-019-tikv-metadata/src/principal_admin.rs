@@ -21,7 +21,11 @@
 //! NamespaceMembership record arrives with the administrative domain.
 //!
 //! (S3.6 slice 3) [`add_tenant_user_credential`] writes one more credential of an EXISTING user through the same
-//! [`stage_credential_rows`], after one locked read of that user's mirror; it never writes the mirror.
+//! [`stage_credential_rows`], after one locked read of that user's mirror; it never writes the mirror, but for one case
+//! (S2.x-M2, XO order of 22 November 2026): a namespace created before S2.x-M holds no mirror of its tenant's root, so
+//! when that read answers absent AND the user is the root its tenant's TenantRecord names (read in the same
+//! transaction), the root's mirror is inserted-if-absent with the credential (`backfill_root_mirror`). A mirror that
+//! exists, in any state, is never written, and no other principal ever gains one.
 //!
 //! **Retries.** None: `MD_CONFLICT` (a reused principal, credential or access key ID) reaches the caller, which owns the
 //! one retry layer (SEAM-20 §3.10). An undetermined commit is `MD_AMBIGUOUS_COMMIT` carrying the `CommitId`.
@@ -35,7 +39,7 @@ use nv_stx_metadata::authority::{
     AdminIdempotencyKey, AdminIdempotencyRecord, CommitOutcome, GuardedTxn, MarkerPut, MdError,
     MetadataAuthority, MetadataScope, NamespaceFenceKey, OP_CREATE_PRINCIPAL, OutboxEventDraft,
     OutboxPosition, PrincipalMirrorKey, S3CredentialByIdKey, S3CredentialKey, ScopePurpose,
-    TxnOptions, commit_placed,
+    TenantRecordKey, TxnOptions, commit_placed,
 };
 use nv_stx_metadata::records::credential::S3CredentialBody;
 use nv_stx_metadata::records::idempotency::{IdempotencyRecord, idem_key_of};
@@ -43,6 +47,7 @@ use nv_stx_metadata::records::namespace_fence::{FenceState, NamespaceFence};
 use nv_stx_metadata::records::policy_state::S3CredentialById;
 use nv_stx_metadata::records::principal_mirror::PrincipalMirror;
 use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
+use nv_stx_metadata::records::tenant_record::{TENANT_ACTIVE, TenantRecord};
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::generation::CredentialGeneration;
 use nv_stx_types::id::{CommitId, CredentialId, PrincipalId};
@@ -464,7 +469,8 @@ where
 
 /// (S3.6 slice 3, `POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials`; SEAM-03 owner nv-stx's rulings Q1 and
 /// Q2' of 20 November 2026, SEAM-14 owner nv-stx7's rulings Q1-Q5 of the same day) One more S3 credential of an EXISTING
-/// tenant user: the coupled `0x08` + `0x45` rows only (never the mirror), plus the mutation's T1 audit row and
+/// tenant user: the coupled `0x08` + `0x45` rows only (never the mirror, but for step 4a's root backfill), plus the
+/// mutation's T1 audit row and
 /// idempotency record, in one guarded transaction. `req.principal` is the user (the scope's
 /// [`MetadataScope::tenant_user_credential_principal`]); its credential, access key ID, secret and CommitId are the
 /// caller's.
@@ -485,6 +491,10 @@ where
 ///    a concurrent disable conflicts with the commit): absent (a user of another tenant or namespace, or none), not an
 ///    Active member, homed anywhere but the grant's tenant, naming another principal, or undecodable is
 ///    `ERR_CONCEALED_NOT_FOUND`, nothing written (an unauthorized caller never gets here: storage decided first).
+///    (S2.x-M2) 4a. Absent only: ONE locked point read of the tenant's TenantRecord `0x01`; if the tenant is Active and
+///    its `root_principal` is the user, the root's mirror (generation 1, `LocalUser`, home the tenant, `Active`) is
+///    staged insert-if-absent and the add proceeds; otherwise the same concealed answer, nothing written. A present
+///    mirror in any state (an Inactive one included) is never written, so it is never resurrected.
 /// 5. The credential record, sealed by `sealer` (`Permanent`, `Active`, generation 1); no `Active` ring member is
 ///    `AUZ_DEPENDENCY_UNAVAILABLE`, nothing written.
 /// 6. The `0x08` and `0x45` rows, insert-if-absent ([`stage_credential_rows`]): a reused access key ID or credential ID
@@ -567,6 +577,53 @@ fn member_of(
         && matches!(m.principal_home(), Ok(PrincipalHome::Tenant(t)) if t == tenant)
 }
 
+/// (S2.x-M2; XO order of 22 November 2026) [`add_tenant_user_credential`] step 4a, run only when the user's mirror
+/// read answered absent: whether `principal` is the root of the scope's tenant, an Active tenant, by ONE locked point
+/// read of the tenant's own TenantRecord `0x01` in this transaction; if so, the root's mirror is staged
+/// insert-if-absent, the exact row a namespace create writes since S2.x-M (generation 1, `LocalUser`, home the
+/// tenant, `Active`), and `true` is returned. Any other principal, an absent or non-Active tenant: `false` (the
+/// caller's concealed answer), nothing staged. The insert commits with the credential or not at all, so a refused add
+/// leaves no mirror behind.
+///
+/// Why here and not a start-up sweep: a namespace's root needs its mirror only to hold an S3 credential, and this route
+/// is the one way it gets one; first touch needs no enumeration of namespaces across tenants (INV-MD-07), no new
+/// [`ScopePurpose`], and no process start hook, only two exact keys on this scope's gate (its tenant's TenantRecord,
+/// its one mirror key's insert after both reads), the row a pre-S2.x-M create would have written.
+// SEAM-14 INV-AUZ-15: only the scope's own tenant's root, resolved from its record in this transaction; never another
+// principal, another tenant's root or a route's claim
+async fn backfill_root_mirror<T: GuardedTxn + Send>(
+    txn: &mut T,
+    principal: PrincipalId,
+    ns: NamespaceScope,
+) -> Result<bool, MdError> {
+    let tenant = txn
+        .get_for_update::<TenantRecord>(&TenantRecordKey { tenant: ns.tenant })
+        .await?;
+    let root = tenant.is_some_and(|t| {
+        t.record.state == TENANT_ACTIVE
+            && t.record.root_principal.as_slice() == principal.as_bytes().as_slice()
+    });
+    if !root {
+        return Ok(false);
+    }
+    // SEAM-03 INV-MD-16: insert-if-absent, never an overwrite: a mirror that exists in any state is never written here
+    txn.put_if_revision(
+        &PrincipalMirrorKey { principal },
+        &PrincipalMirror::new(
+            &principal,
+            1,
+            PrincipalKind::LocalUser,
+            PrincipalHome::Tenant(ns.tenant),
+            true,
+        ),
+        None,
+    )?;
+    tracing::info!(
+        "tenant user credential create: the tenant root's namespace mirror was absent (pre-S2.x-M); backfilled"
+    );
+    Ok(true)
+}
+
 /// [`add_tenant_user_credential`]'s steps 1 (the re-check) to 8 in `txn`; `None` for the marker: a replay, nothing
 /// queued.
 async fn stage_add_credential<T, F>(
@@ -625,8 +682,14 @@ where
             principal: req.principal,
         })
         .await?;
+    // (S2.x-M2) a namespace created before S2.x-M holds no mirror of its tenant's root: an absent one is backfilled
+    // here when, and only when, the path's user is that root; a present mirror, in any state, is never touched
+    let member = match mirror {
+        Some(m) => member_of(&m.record, req.principal, ns.tenant),
+        None => backfill_root_mirror(txn, req.principal, ns).await?,
+    };
     // SEAM-14 INV-AUZ-41: absent, not an Active member, or not the tenant's: the same concealed answer, nothing written
-    if !mirror.is_some_and(|m| member_of(&m.record, req.principal, ns.tenant)) {
+    if !member {
         tracing::info!(
             "tenant user credential create: the user is not an Active member of this tenant's namespace; concealed"
         );

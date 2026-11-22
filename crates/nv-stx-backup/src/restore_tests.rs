@@ -294,6 +294,8 @@ fn ct_bak_28_allow_a_sealed_full_checkpoint_under_the_anchor_plans() {
             checkpoint_id: ck,
             manifest_digest: digest_of(&m),
             base_seq: SEQ,
+            profile_version: 0,
+            key_dependencies: 0,
         }
     );
     assert_eq!(p.manifest_digest, sealed.manifest_digest);
@@ -642,6 +644,7 @@ fn t41_restore_transitions_follow_the_3_14_2_diagram() {
         (S::Planned, S::Failed),
         (S::Validated, S::Staging),
         (S::Staging, S::Staged),
+        (S::Staging, S::Staging),
         (S::Staged, S::Verified),
         (S::Staging, S::Failed),
         (S::Staged, S::Failed),
@@ -711,6 +714,8 @@ fn t41_plan_digest_changes_when_any_input_changes() {
         checkpoint_id: CheckpointId::from_bytes(CK).unwrap(),
         manifest_digest: [0x4D; 32],
         base_seq: SEQ,
+        profile_version: 3,
+        key_dependencies: 0,
     };
     let anchor_sha = [0xA5; 32];
     let base = plan_digest(&rd, &p, TargetMode::Replace, &anchor_sha, &sha);
@@ -755,5 +760,204 @@ fn t41_plan_digest_changes_when_any_input_changes() {
         changed.len(),
         7,
         "every input change gives a distinct digest"
+    );
+}
+
+/// (S4.18 T4-2) The plan carries the manifest's profile version and key-dependency count, and the digest input stays
+/// the T4-1 layout (neither new field is bound into it).
+#[test]
+fn t42_plan_carries_the_manifest_profile_version() {
+    let op = key();
+    let a = anchor(&op);
+    let m = wire::Manifest {
+        profile_version: 5,
+        ..manifest(HOME)
+    };
+    let p = plan(&repo_of(&op, &m, HOME), &a).unwrap();
+    assert_eq!(p.profile_version, 5);
+    assert_eq!(p.key_dependencies, 0);
+    let rd = RestoreId::from_bytes([0xD1; 16]).unwrap();
+    let other = Plan {
+        profile_version: 6,
+        key_dependencies: 1,
+        ..p
+    };
+    assert_eq!(
+        plan_digest_input(&rd, &p, TargetMode::Replace, &[0xA5; 32]),
+        plan_digest_input(&rd, &other, TargetMode::Replace, &[0xA5; 32])
+    );
+}
+
+fn validation(plan: Plan) -> ValidationInput {
+    ValidationInput {
+        plan,
+        target_profile_version: plan.profile_version,
+        target_baseline: true,
+        storage_admitted: true,
+    }
+}
+
+fn a_plan() -> Plan {
+    Plan {
+        seq: SEQ,
+        checkpoint_id: CheckpointId::from_bytes(CK).unwrap(),
+        manifest_digest: [0x4D; 32],
+        base_seq: SEQ,
+        profile_version: 4,
+        key_dependencies: 0,
+    }
+}
+
+/// CT-BAK-28 V3 ALLOW / DENY (the SEAM-24 owner's ruling R-b): the same profile version into a baseline namespace
+/// passes; another profile version, or a target that is not TrustedInfrastructure, is BAK_TRUST_CLASS_MISMATCH.
+#[test]
+fn ct_bak_28_v3_profile_and_trust_class() {
+    assert_eq!(check_validation(validation(a_plan())), Ok(()));
+    for target_profile_version in [3, 5, 0] {
+        let i = ValidationInput {
+            target_profile_version,
+            ..validation(a_plan())
+        };
+        assert_eq!(check_validation(i), Err(ValidationCode::TrustClassMismatch));
+    }
+    let confidential = ValidationInput {
+        target_baseline: false,
+        ..validation(a_plan())
+    };
+    assert_eq!(
+        check_validation(confidential),
+        Err(ValidationCode::TrustClassMismatch)
+    );
+    assert_eq!(
+        ValidationCode::TrustClassMismatch.as_str(),
+        "BAK_TRUST_CLASS_MISMATCH"
+    );
+}
+
+/// CT-BAK-28 V6 ALLOW / DENY (ruling R-d): storage's own admission gates validation.
+#[test]
+fn ct_bak_28_v6_storage_admission() {
+    let denied = ValidationInput {
+        storage_admitted: false,
+        ..validation(a_plan())
+    };
+    assert_eq!(
+        check_validation(denied),
+        Err(ValidationCode::TargetNotAdmitted)
+    );
+    assert_eq!(
+        ValidationCode::TargetNotAdmitted.as_str(),
+        "BAK_TARGET_NOT_ADMITTED"
+    );
+    assert_eq!(check_validation(validation(a_plan())), Ok(()));
+    // V3 runs first: a profile mismatch on an unadmitted target is still the V3 refusal
+    let both = ValidationInput {
+        target_profile_version: 9,
+        storage_admitted: false,
+        ..validation(a_plan())
+    };
+    assert_eq!(
+        check_validation(both),
+        Err(ValidationCode::TrustClassMismatch)
+    );
+}
+
+/// CT-BAK-28 V5 (defense in depth): a plan listing a key dependency is refused, never sent to a KMS.
+#[test]
+fn ct_bak_28_v5_refuses_key_dependencies() {
+    let keyed = Plan {
+        key_dependencies: 1,
+        ..a_plan()
+    };
+    assert_eq!(
+        check_validation(validation(keyed)),
+        Err(ValidationCode::SchemaUnsupported)
+    );
+    assert_eq!(
+        ValidationCode::SchemaUnsupported.as_str(),
+        "BAK_SCHEMA_UNSUPPORTED"
+    );
+}
+
+/// The stage fence's §3.3 payload: 56 bytes, big-endian generation, round-trips; zero IDs, generation 0 and other
+/// lengths are refused.
+#[test]
+fn t42_stage_fence_payload_round_trips() {
+    let f = StageFence {
+        restore: RestoreId::from_bytes([0xD1; 16]).unwrap(),
+        plan_digest: [0x5E; 32],
+        generation: NonZeroU64::new(0x0102_0304_0506_0708).unwrap(),
+    };
+    let b = f.handle_payload();
+    assert_eq!(b.len(), STAGE_FENCE_PAYLOAD_LEN);
+    assert_eq!(STAGE_FENCE_PAYLOAD_LEN, 56);
+    assert_eq!(&b[..16], &[0xD1; 16]);
+    assert_eq!(&b[16..48], &[0x5E; 32]);
+    assert_eq!(&b[48..], &[1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(StageFence::from_payload(&b), Ok(f));
+    assert_eq!(
+        StageFence::from_payload(&b[..55]),
+        Err(StageFenceError::Length)
+    );
+    let mut long = b.to_vec();
+    long.push(0);
+    assert_eq!(
+        StageFence::from_payload(&long),
+        Err(StageFenceError::Length)
+    );
+    let mut zero_id = b;
+    zero_id[..16].fill(0);
+    assert_eq!(
+        StageFence::from_payload(&zero_id),
+        Err(StageFenceError::ZeroId)
+    );
+    let mut zero_g = b;
+    zero_g[48..].fill(0);
+    assert_eq!(
+        StageFence::from_payload(&zero_g),
+        Err(StageFenceError::ZeroGeneration)
+    );
+}
+
+/// The stage fence (ruling R-c): only the record's own generation and plan, in Staging, are current; a stale
+/// generation, another plan or another state is refused.
+#[test]
+fn t42_stage_fence_refuses_a_stale_generation() {
+    let g1 = StageFence {
+        restore: RestoreId::from_bytes([0xD1; 16]).unwrap(),
+        plan_digest: [0x5E; 32],
+        generation: NonZeroU64::new(1).unwrap(),
+    };
+    assert!(g1.is_current(RestoreState::Staging, 1, &[0x5E; 32]));
+    assert!(!g1.is_current(RestoreState::Staging, 2, &[0x5E; 32]));
+    assert!(!g1.is_current(RestoreState::Staging, 1, &[0x5F; 32]));
+    for s in ALL_STATES {
+        if s != RestoreState::Staging {
+            assert!(!g1.is_current(s, 1, &[0x5E; 32]), "{s:?}");
+        }
+    }
+}
+
+/// (T4-2) The resume edge Staging -> Staging exists, and nothing goes back from Staging to Validated or Planned.
+#[test]
+fn t42_staging_resumes_and_never_goes_back() {
+    use RestoreState as S;
+    assert_eq!(S::Staging.check_transition(S::Staging), Ok(()));
+    assert_eq!(S::Validated.check_transition(S::Staging), Ok(()));
+    for back in [S::Validated, S::Planned, S::Planning] {
+        assert!(S::Staging.check_transition(back).is_err(), "{back:?}");
+    }
+    assert!(S::Validated.check_transition(S::Validated).is_err());
+}
+
+/// (T4-2, ruling R-a) start moves 0 → 1 and g → g + 1, and refuses to wrap at the maximum.
+#[test]
+fn t42_next_stage_generation_never_wraps() {
+    assert_eq!(next_stage_generation(0).unwrap().get(), 1);
+    assert_eq!(next_stage_generation(1).unwrap().get(), 2);
+    assert_eq!(next_stage_generation(u64::MAX - 1).unwrap().get(), u64::MAX);
+    assert_eq!(
+        next_stage_generation(u64::MAX),
+        Err(DomainError::GenerationOverflow)
     );
 }

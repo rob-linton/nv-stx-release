@@ -1483,6 +1483,228 @@ fn list_object_versions_stops_at_the_scan_budget_and_refuses_a_malformed_marker_
     );
 }
 
+/// (S6.28 short pages) The owner's ListObjectsV2 with `query` (sorted, without `list-type=2`), answered by `script`.
+fn list_v2_filled(
+    tag: &str,
+    query: &str,
+    script: Vec<nv_stx_metadata::lb_adapter::ListObjectsAnswer>,
+    refusals: Vec<(usize, nv_stx_errors::ErrorCode)>,
+) -> (Answer, Arc<Double>, String) {
+    let mut d = world();
+    *d.list_script.lock().unwrap() = script;
+    d.list_refusals = refusals;
+    let q = if query.is_empty() {
+        "list-type=2".to_owned()
+    } else {
+        format!("list-type=2&{query}")
+    };
+    let mut parts: Vec<&str> = q.split('&').collect();
+    parts.sort_unstable();
+    let q = parts.join("&");
+    let (a, d) = one(
+        tag,
+        d,
+        signed_query_at("GET", NAME, "/own", &q, &[], OWNER_KEY, SECRET, 0),
+    );
+    let body = String::from_utf8(a.response.body.clone()).unwrap();
+    (a, d, body)
+}
+
+/// The texts between each `open` and the next `close` of `body`, in order.
+fn xml_texts(body: &str, open: &str, close: &str) -> Vec<String> {
+    body.split(open)
+        .skip(1)
+        .filter_map(|r| r.split_once(close).map(|(t, _)| t.to_owned()))
+        .collect()
+}
+
+/// (S6.28 short pages) A page CP-019 cut at its items budget is filled to max-keys over further C2 calls: every key
+/// once, in order; the follow-ups carry the previous answer's token, no `start-after` and only the remaining count;
+/// the client sees the last call's truncation and token, never an intermediate one. A script entry past the full page
+/// is never asked for.
+#[test]
+fn list_v2_fills_a_budget_cut_page_to_max_keys_across_c2_calls() {
+    let (a, d, body) = list_v2_filled(
+        "p-list-fill",
+        "max-keys=5&start-after=0",
+        vec![
+            list_answer(&["a", "b"], &[], Some(b"t1")),
+            list_answer(&["c", "d"], &[], Some(b"t2")),
+            list_answer(&["e"], &[], Some(b"t3")),
+            list_answer(&["f"], &[], None),
+        ],
+        Vec::new(),
+    );
+    assert_eq!((a.response.status, a.stage), (200, Stage::Served), "{body}");
+    assert_eq!(
+        xml_texts(&body, "<Key>", "</Key>"),
+        ["a", "b", "c", "d", "e"],
+        "{body}"
+    );
+    assert!(
+        body.contains("<MaxKeys>5</MaxKeys><KeyCount>5</KeyCount>")
+            && body.contains("<IsTruncated>true</IsTruncated>")
+            && body.contains("<StartAfter>0</StartAfter>"),
+        "{body}"
+    );
+    let tok = |t: &[u8]| nv_stx_cp_021_s3::list::token_text(t);
+    assert_eq!(
+        xml_texts(&body, "<NextContinuationToken>", "</NextContinuationToken>"),
+        [tok(b"t3")],
+        "the last call's token"
+    );
+    assert!(!body.contains(&tok(b"t1")) && !body.contains(&tok(b"t2")));
+    assert_eq!(d.calls(double::LIST_OBJECTS), 3);
+    assert_eq!(
+        *d.list_requests.lock().unwrap(),
+        vec![
+            (b"0".to_vec(), None),
+            (Vec::new(), Some(b"t1".to_vec())),
+            (Vec::new(), Some(b"t2".to_vec())),
+        ],
+        "the token passes through and start-after is dropped on a follow-up"
+    );
+    assert_eq!(*d.list_max_keys.lock().unwrap(), [5, 3, 1]);
+}
+
+/// (S6.28 short pages) A common prefix that ends one C2 answer and starts the next is listed once, and the page's
+/// items (keys and prefixes alike, S3's count) stay in order; a non-truncated follow-up ends the page untruncated.
+#[test]
+fn list_v2_merges_common_prefixes_across_c2_calls_without_duplicates() {
+    let (a, d, body) = list_v2_filled(
+        "p-list-fill-cp",
+        "delimiter=%2F&max-keys=10",
+        vec![
+            list_answer(&["a"], &["p/"], Some(b"t1")),
+            list_answer(&["r"], &["p/", "q/"], None),
+        ],
+        Vec::new(),
+    );
+    assert_eq!((a.response.status, a.stage), (200, Stage::Served), "{body}");
+    assert_eq!(xml_texts(&body, "<Key>", "</Key>"), ["a", "r"], "{body}");
+    assert_eq!(
+        xml_texts(&body, "<CommonPrefixes><Prefix>", "</Prefix>"),
+        ["p/", "q/"],
+        "{body}"
+    );
+    assert!(
+        body.contains("<KeyCount>4</KeyCount>")
+            && body.contains("<IsTruncated>false</IsTruncated>")
+            && !body.contains("<NextContinuationToken>"),
+        "{body}"
+    );
+    assert_eq!(d.calls(double::LIST_OBJECTS), 2);
+    assert_eq!(*d.list_max_keys.lock().unwrap(), [10, 8]);
+}
+
+/// (S6.28 short pages) The fill stops at `LIST_FILL_CALLS`: short answers (one empty but truncated, the scan budget
+/// spent, which is continued within the cap) leave the page short, returned truncated with the last call's token and
+/// never a further call.
+#[test]
+fn list_v2_fill_stops_at_the_call_cap_truncated_with_the_last_token() {
+    let (a, d, body) = list_v2_filled(
+        "p-list-fill-cap",
+        "max-keys=100",
+        vec![
+            list_answer(&["a"], &[], Some(b"t1")),
+            list_answer(&[], &[], Some(b"t2")),
+            list_answer(&["b"], &[], Some(b"t3")),
+            list_answer(&["c"], &[], Some(b"t4")),
+            list_answer(&["d"], &[], Some(b"t5")),
+        ],
+        Vec::new(),
+    );
+    assert_eq!((a.response.status, a.stage), (200, Stage::Served), "{body}");
+    assert_eq!(
+        d.calls(double::LIST_OBJECTS),
+        usize::try_from(list::LIST_FILL_CALLS).unwrap()
+    );
+    assert_eq!(list::LIST_FILL_CALLS, 4);
+    assert_eq!(
+        xml_texts(&body, "<Key>", "</Key>"),
+        ["a", "b", "c"],
+        "{body}"
+    );
+    assert!(body.contains("<IsTruncated>true</IsTruncated>"), "{body}");
+    assert_eq!(
+        xml_texts(&body, "<NextContinuationToken>", "</NextContinuationToken>"),
+        [nv_stx_cp_021_s3::list::token_text(b"t4")]
+    );
+    assert_eq!(*d.list_max_keys.lock().unwrap(), [100, 99, 99, 98]);
+}
+
+/// (S6.28 short pages) DENY: a follow-up C2 call's refusal fails the whole request exactly as the first call's does,
+/// never a partial page answered 200. PRESERVE: the same script with no refusal is served.
+#[test]
+fn list_v2_a_follow_up_c2_refusal_fails_the_request() {
+    let script = || {
+        vec![
+            list_answer(&["a"], &[], Some(b"t1")),
+            list_answer(&["b"], &[], None),
+        ]
+    };
+    let (first, _, _) = list_v2_filled(
+        "p-list-fill-err0",
+        "max-keys=5",
+        script(),
+        vec![(0, auz::AUZ_POLICY_CHANGED)],
+    );
+    let (follow, d, body) = list_v2_filled(
+        "p-list-fill-err1",
+        "max-keys=5",
+        script(),
+        vec![(1, auz::AUZ_POLICY_CHANGED)],
+    );
+    assert_ne!(follow.response.status, 200, "{body}");
+    assert!(!body.contains("<ListBucketResult"), "{body}");
+    assert_eq!(d.calls(double::LIST_OBJECTS), 2);
+    assert_eq!(
+        (follow.response.status, s3_code(&follow), follow.code),
+        (first.response.status, s3_code(&first), first.code),
+        "a follow-up refusal answers as the first call's"
+    );
+    assert_eq!(follow.code, auz::AUZ_POLICY_CHANGED);
+    let (ok, d, body) = list_v2_filled("p-list-fill-ok", "max-keys=5", script(), Vec::new());
+    assert_eq!(
+        (ok.response.status, ok.stage),
+        (200, Stage::Served),
+        "{body}"
+    );
+    assert_eq!(xml_texts(&body, "<Key>", "</Key>"), ["a", "b"], "{body}");
+    assert_eq!(d.calls(double::LIST_OBJECTS), 2);
+}
+
+/// (S6.28 short pages) `max-keys=0` makes one call as before (even an answer claiming truncation is not continued),
+/// and an untruncated first answer makes exactly one call.
+#[test]
+fn list_v2_max_keys_zero_and_an_untruncated_answer_make_one_call() {
+    let (a, d, body) = list_v2_filled(
+        "p-list-fill-0",
+        "max-keys=0",
+        vec![
+            list_answer(&[], &[], Some(b"t1")),
+            list_answer(&["a"], &[], None),
+        ],
+        Vec::new(),
+    );
+    assert_eq!((a.response.status, a.stage), (200, Stage::Served), "{body}");
+    assert_eq!(d.calls(double::LIST_OBJECTS), 1);
+    assert_eq!(*d.list_max_keys.lock().unwrap(), [0]);
+    let (a, d, body) = list_v2_filled(
+        "p-list-fill-one",
+        "max-keys=5",
+        vec![
+            list_answer(&["a", "b"], &[], None),
+            list_answer(&["c"], &[], None),
+        ],
+        Vec::new(),
+    );
+    assert_eq!((a.response.status, a.stage), (200, Stage::Served), "{body}");
+    assert_eq!(d.calls(double::LIST_OBJECTS), 1);
+    assert_eq!(xml_texts(&body, "<Key>", "</Key>"), ["a", "b"], "{body}");
+    assert!(body.contains("<IsTruncated>false</IsTruncated>"), "{body}");
+}
+
 /// The owner's LIST past authorization. With an authority (`from_s3` built one: the principal's facts are served,
 /// #738) it is one C2 `ListObjects` and a served `200` `ListBucketResult` (the double's empty page); without one, the
 /// not-ready `503` and no `ListObjects` call. The probe, not the answer, decides which applies.
@@ -12693,8 +12915,9 @@ fn s432_instance(b: u8) -> nv_stx_types::topology::InstanceRef {
 /// S4.32 S3 ALLOW: a GET whose plan names three holders, the first with no live session (its storage refused the
 /// session at connect, so the lb has it marked lost, or the lb has no session of it at all), is served by the second.
 /// Nothing is sent to the first or the third, and the next GET's hint names the second (no second ResolveRead).
-/// PRESERVE: a first holder whose session is not yet known lost is still tried (a send failure is not walked): its
-/// Dispatch is lost before any answer and the GET answers today's 503, never the second holder's read.
+/// A first holder whose session is not yet known lost is still tried first. S4.32 S3b (closing #3624 review M1): its
+/// Dispatch is lost before any answer, so the GET advances to the second holder, which serves it; the first is sent
+/// one Dispatch only. (Before S3b this case answered the first holder's 503.)
 #[test]
 fn s432_s3_a_get_walks_past_a_dead_first_holder_to_the_second() {
     let (holder1, holder2, holder3) = (
@@ -12742,7 +12965,9 @@ fn s432_s3_a_get_walks_past_a_dead_first_holder_to_the_second() {
     );
     d503_served(&run, "the first holder absent: served by the second");
     assert_eq!(run.dead_opens, 0, "nothing sent to the third holder");
-    // PRESERVE: the first holder's session is not yet marked: it is tried once, and its loss is the answer
+    // the first holder's session is not yet marked: it is tried once. S4.32 S3b (#3624 review M1, the one changed
+    // expectation of this test): its loss before any answer advances the GET to the second holder, which serves it
+    // (was: today's 503 ERR_TRANSPORT_LOST, never the second holder's read)
     let run = d503_run_with(
         "s432-walk-unmarked",
         plan(),
@@ -12754,17 +12979,10 @@ fn s432_s3_a_get_walks_past_a_dead_first_holder_to_the_second() {
         2,
         |sc| sc,
     );
-    let (a, written) = &run.answers[0];
-    assert_eq!(a.response.status, 503, "{:?}", a.code.name());
-    assert_eq!(a.code, err::ERR_TRANSPORT_LOST);
-    assert!(
-        !written
-            .windows(SERVED_BYTES.len())
-            .any(|w| w == SERVED_BYTES)
-    );
+    d503_served(&run, "the first holder lost at send: served by the second");
     assert_eq!(
         run.dead_opens, 1,
-        "one Dispatch to the first holder, no walk after a send"
+        "one Dispatch to the first holder, never a second"
     );
 }
 
@@ -12913,6 +13131,384 @@ fn s432_s3_a_failure_after_the_head_never_moves_to_the_next_holder() {
         run.dead_opens, 0,
         "the second holder is never sent anything after the head"
     );
+}
+
+/// S4.32 S3b: page 0 naming `holders`, in that order.
+fn s432b_plan(holders: Vec<nv_stx_types::topology::InstanceRef>) -> Arc<Double> {
+    Arc::new(world().serving_plan_holders(holders))
+}
+
+/// S4.32 S3b: a 503 `ERR_TRANSPORT_LOST` with no object byte on the connection (today's answer of a lost GET).
+fn s432b_lost(run: &D503Run, what: &str) {
+    for (i, (a, written)) in run.answers.iter().enumerate() {
+        assert_eq!(
+            a.response.status,
+            503,
+            "{what}, GET {i}: {:?}",
+            a.code.name()
+        );
+        assert_eq!(a.code, err::ERR_TRANSPORT_LOST, "{what}, GET {i}");
+        assert!(
+            !written
+                .windows(SERVED_BYTES.len())
+                .any(|w| w == SERVED_BYTES),
+            "{what}, GET {i}: no object byte"
+        );
+    }
+}
+
+/// S4.32 S3b ALLOW: the first read candidate's session is lost before storage answers anything of the GET (its stream
+/// cannot open; the lb does not yet know the session lost). The GET advances to the second candidate, which serves it
+/// (200, the version's bytes). The first is sent one Dispatch, the third nothing, and the next GET's hint names the
+/// second (served with no second ResolveRead).
+#[test]
+fn s432_s3b_a_pre_first_byte_loss_on_holder_1_advances_to_holder_2() {
+    let (holder1, holder2, holder3) = (
+        s432_instance(0xC1),
+        s432_instance(0xC2),
+        s432_instance(0xC3),
+    );
+    let run = d503_run_with(
+        "s432b-advance-one",
+        s432b_plan(vec![holder1, holder2, holder3]),
+        holder2,
+        vec![
+            (1, D503Place::Dead(holder1)),
+            (0, D503Place::Live),
+            (2, D503Place::Dead(holder3)),
+        ],
+        Vec::new(),
+        None,
+        2,
+        3,
+        |sc| sc,
+    );
+    d503_served(&run, "holder 1 lost before any answer: served by holder 2");
+    assert_eq!(
+        run.dead_opens, 1,
+        "one Dispatch to holder 1, never again; nothing to holder 3"
+    );
+    assert_eq!(
+        run.resolves, 1,
+        "the second GET takes the hint naming holder 2, with no ResolveRead"
+    );
+}
+
+/// S4.32 S3b ALLOW: holders 1 and 2 are both lost before any answer; the GET advances twice, in page-0 order, and
+/// holder 3 serves it. Each lost holder is sent exactly one Dispatch.
+#[test]
+fn s432_s3b_holders_1_and_2_lost_before_any_answer_holder_3_serves() {
+    let (holder1, holder2, holder3) = (
+        s432_instance(0xC1),
+        s432_instance(0xC2),
+        s432_instance(0xC3),
+    );
+    let run = d503_run_with(
+        "s432b-advance-two",
+        s432b_plan(vec![holder1, holder2, holder3]),
+        holder3,
+        vec![
+            (1, D503Place::Dead(holder1)),
+            (2, D503Place::Dead(holder2)),
+            (0, D503Place::Live),
+        ],
+        Vec::new(),
+        None,
+        1,
+        3,
+        |sc| sc,
+    );
+    d503_served(&run, "holders 1 and 2 lost: served by holder 3");
+    assert_eq!(run.dead_opens, 2, "one Dispatch each to holders 1 and 2");
+}
+
+/// S4.32 S3b (design owner's rule): the hinted holder's attempt counts as that holder's one attempt. The hint names
+/// holder 1, whose session is lost before any answer; the GET is routed by ResolveRead, whose walk passes holder 1
+/// over (never tried again) and takes holder 2, which serves it. Holder 3 is never sent anything.
+#[test]
+fn s432_s3b_a_hinted_holder_lost_before_any_answer_is_one_attempt_and_never_tried_again() {
+    let (holder1, holder2, holder3) = (
+        s432_instance(0xC1),
+        s432_instance(0xC2),
+        s432_instance(0xC3),
+    );
+    let run = d503_run_with(
+        "s432b-hint",
+        s432b_plan(vec![holder1, holder2, holder3]),
+        holder2,
+        vec![
+            (1, D503Place::Dead(holder1)),
+            (0, D503Place::Live),
+            (2, D503Place::Dead(holder3)),
+        ],
+        Vec::new(),
+        Some(holder1),
+        1,
+        3,
+        |sc| sc,
+    );
+    d503_served(&run, "the hinted holder 1 lost: served by holder 2");
+    assert_eq!(
+        run.dead_opens, 1,
+        "the hint's one Dispatch to holder 1; the walk never sends to it again, nor to holder 3"
+    );
+    assert_eq!(run.resolves, 1, "the hint's fallback resolves once");
+}
+
+/// S4.32 S3b DENY (bounded): every read candidate is lost before any answer. The GET answers today's 503
+/// (`ERR_TRANSPORT_LOST`, no object byte), never a node's read that is not a candidate, after exactly one Dispatch per
+/// candidate plus at most D503's one same-holder re-pick:
+/// - one place each: 3 Dispatches (the last holder has no other place, so no re-pick);
+/// - the last holder with a second place: 4 (three candidates, then the one re-pick), never more;
+/// - with the hint naming holder 1: 3 (the hint's attempt is holder 1's one).
+#[test]
+fn s432_s3b_every_candidate_lost_before_any_answer_answers_503_after_one_attempt_each() {
+    let (holder1, holder2, holder3) = (
+        s432_instance(0xC1),
+        s432_instance(0xC2),
+        s432_instance(0xC3),
+    );
+    let other = d503_other_instance();
+    let holders = || vec![holder1, holder2, holder3];
+    let one_each = || {
+        vec![
+            (1, D503Place::Dead(holder1)),
+            (2, D503Place::Dead(holder2)),
+            (3, D503Place::Dead(holder3)),
+            (0, D503Place::Live),
+        ]
+    };
+    let run = d503_run_with(
+        "s432b-all-lost",
+        s432b_plan(holders()),
+        other,
+        one_each(),
+        Vec::new(),
+        None,
+        1,
+        4,
+        |sc| sc,
+    );
+    s432b_lost(&run, "every candidate lost, one place each");
+    assert_eq!(run.dead_opens, 3, "one Dispatch per candidate, no more");
+    let run = d503_run_with(
+        "s432b-all-lost-two",
+        s432b_plan(holders()),
+        other,
+        vec![
+            (1, D503Place::Dead(holder1)),
+            (2, D503Place::Dead(holder2)),
+            (3, D503Place::Dead(holder3)),
+            (3, D503Place::Dead(holder3)),
+            (0, D503Place::Live),
+        ],
+        Vec::new(),
+        None,
+        1,
+        4,
+        |sc| sc,
+    );
+    s432b_lost(&run, "every candidate lost, holder 3 on two places");
+    assert_eq!(
+        run.dead_opens, 4,
+        "one Dispatch per candidate, then D503's one re-pick on holder 3's other place"
+    );
+    let run = d503_run_with(
+        "s432b-all-lost-hint",
+        s432b_plan(holders()),
+        other,
+        one_each(),
+        Vec::new(),
+        Some(holder1),
+        1,
+        4,
+        |sc| sc,
+    );
+    s432b_lost(&run, "every candidate lost, the hint naming holder 1");
+    assert_eq!(
+        run.dead_opens, 3,
+        "the hint's attempt is holder 1's one; one Dispatch each to holders 2 and 3"
+    );
+}
+
+/// S4.32 S3b PRESERVE: a plan naming one holder keeps D503's behaviour. The holder's two places are both lost before
+/// any answer: exactly one re-pick on its other place, then today's 503; the live session of another node is never
+/// read from.
+#[test]
+fn s432_s3b_a_single_holder_plan_keeps_d503s_one_same_holder_retry() {
+    let holder1 = s432_instance(0xC1);
+    let run = d503_run_with(
+        "s432b-single",
+        s432b_plan(vec![holder1]),
+        d503_other_instance(),
+        vec![
+            (1, D503Place::Dead(holder1)),
+            (1, D503Place::Dead(holder1)),
+            (0, D503Place::Live),
+        ],
+        Vec::new(),
+        None,
+        1,
+        2,
+        |sc| sc,
+    );
+    s432b_lost(&run, "the single holder lost on both places");
+    assert_eq!(
+        run.dead_opens, 2,
+        "the first attempt and D503's one re-pick"
+    );
+}
+
+/// S4.32 S3b PRESERVE and DENY: only a GET lost before storage answered anything may go to another candidate. A
+/// PutObject, a key DELETE or any other operation never advances, even with the same failure, and a GET's transport
+/// loss without the before-any-answer mark (a loss after an answer byte) never does.
+#[test]
+fn s432_s3b_only_a_get_lost_before_any_answer_may_advance() {
+    use super::relay::{LOST_BEFORE_ANSWER_ORIGIN, may_advance};
+    let lost = S3Error::new(
+        NvStxError::builder(err::ERR_TRANSPORT_LOST)
+            .origin(LOST_BEFORE_ANSWER_ORIGIN)
+            .build(),
+    );
+    let after = S3Error::new(NvStxError::builder(err::ERR_TRANSPORT_LOST).build());
+    assert!(may_advance(S3OperationId::GetObject, &lost), "ALLOW: a GET");
+    for op in [
+        S3OperationId::PutObject,
+        S3OperationId::DeleteObject,
+        S3OperationId::CopyObject,
+        S3OperationId::UploadPart,
+        S3OperationId::HeadObject,
+    ] {
+        assert!(!may_advance(op, &lost), "{op:?} never advances");
+    }
+    assert!(
+        !may_advance(S3OperationId::GetObject, &after),
+        "a loss after an answer byte never advances"
+    );
+}
+
+/// S4.32 S3b: [`d503_run_with`]'s tweak for the INV-S3-19 tests: the live holder serves the version in windows of
+/// `lens` bytes (their sum is the object's length, as `StreamEnd` still says), and its connection is cut right after
+/// window `cut_after` (0-based) is sent: storage lost mid-stream, after the lb has put bytes on the client connection.
+fn s432b_cut(lens: &'static [usize], cut_after: u32) -> impl FnOnce(Script) -> Script {
+    use nv_stx_rpc::proto::exec as px;
+    use nv_stx_transport::local_ipc::channel::{Crc32c, WindowCrc as _};
+    use prost::Message as _;
+    move |mut sc| {
+        let inner = sc.events.take().expect("harness: the GET's events");
+        sc.events = Some(Arc::new(move |m| {
+            let windows = || {
+                let mut at = 0;
+                lens.iter()
+                    .enumerate()
+                    .map(|(seq, &len)| {
+                        let bytes = SERVED_BYTES[at..at + len].to_vec();
+                        let w = px::StreamEvent {
+                            event: Some(px::stream_event::Event::WindowPosted(px::WindowPosted {
+                                seq: seq as u32,
+                                logical_offset: at as u64,
+                                len: len as u32,
+                                crc32c: Crc32c.crc32c(&bytes),
+                                window: bytes,
+                            })),
+                        }
+                        .encode_to_vec();
+                        at += len;
+                        w
+                    })
+                    .collect::<Vec<_>>()
+            };
+            inner(m)
+                .into_iter()
+                .flat_map(|bytes| {
+                    let e =
+                        px::StreamEvent::decode(bytes.as_slice()).expect("harness: a StreamEvent");
+                    match e.event {
+                        Some(px::stream_event::Event::WindowPosted(_)) => windows(),
+                        _ => vec![bytes],
+                    }
+                })
+                .collect()
+        }));
+        // the events sent: Accepted, then the windows up to and including `cut_after`
+        sc.cut_after_events = Some(cut_after + 2);
+        sc
+    }
+}
+
+/// S4.32 S3b: the run's one answer ended after the head with exactly `body` on the connection: status 200 (the head
+/// went out), the stream aborted (terminated, not completed) with the transport loss, the connection not reused, and
+/// no byte after `body` (no other holder's bytes spliced in); holder 2 was never sent anything.
+fn s432b_terminated_after(run: &D503Run, body: &[u8], what: &str) {
+    let (a, written) = &run.answers[0];
+    assert_eq!(a.response.status, 200, "{what}: the head went out");
+    assert_eq!(
+        a.streamed,
+        Some(Streamed::Aborted { client_gone: false }),
+        "{what}: the stream is terminated, not completed"
+    );
+    assert_eq!(
+        a.code,
+        err::ERR_TRANSPORT_LOST,
+        "{what}: the loss is surfaced"
+    );
+    assert!(!a.keep_alive, "{what}: the connection is aborted");
+    let head_end = written
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| i + 4)
+        .unwrap_or_else(|| panic!("{what}: a response head on the connection"));
+    assert_eq!(
+        &written[head_end..],
+        body,
+        "{what}: exactly holder 1's bytes so far after the head, nothing spliced after them"
+    );
+    assert_eq!(
+        run.dead_opens, 0,
+        "{what}: holder 2 is never sent anything after the first byte"
+    );
+}
+
+/// S4.32 S3b DENY (SEAM-07 INV-S3-19, case a): holder 1's session is lost right after the 200 head went to the client
+/// (with the first window, the earliest the lb writes the head). No advance: the response ends there, holder 2 (an
+/// unmarked session, so it would be picked) is never opened, and no other holder's bytes follow.
+#[test]
+fn s432_s3b_a_transport_loss_right_after_the_head_never_advances() {
+    let (holder1, holder2) = (s432_instance(0xC1), s432_instance(0xC2));
+    // windows of 1 and 4 bytes, cut after the second: the lb wrote the head and the first window when it arrived
+    let run = d503_run_with(
+        "s432b-after-head",
+        s432b_plan(vec![holder1, holder2]),
+        holder1,
+        vec![(0, D503Place::Live), (1, D503Place::Dead(holder2))],
+        Vec::new(),
+        None,
+        1,
+        2,
+        s432b_cut(&[1, 4], 1),
+    );
+    s432b_terminated_after(&run, &SERVED_BYTES[..1], "lost right after the head");
+}
+
+/// S4.32 S3b DENY (SEAM-07 INV-S3-19, case b): holder 1's session is lost mid-body, after three body bytes went to the
+/// client. No advance and no splice: the response ends short, holder 2 is never opened, and nothing follows the three
+/// bytes.
+#[test]
+fn s432_s3b_a_transport_loss_mid_body_never_advances() {
+    let (holder1, holder2) = (s432_instance(0xC1), s432_instance(0xC2));
+    // windows of 2, 1, 1 and 1 bytes, cut after the third: the lb wrote the head and the first two windows
+    let run = d503_run_with(
+        "s432b-mid-body",
+        s432b_plan(vec![holder1, holder2]),
+        holder1,
+        vec![(0, D503Place::Live), (1, D503Place::Dead(holder2))],
+        Vec::new(),
+        None,
+        1,
+        2,
+        s432b_cut(&[2, 1, 1, 1], 2),
+    );
+    s432b_terminated_after(&run, &SERVED_BYTES[..3], "lost mid-body");
 }
 
 /// S2.7 B3 (OD-EXT-04 (a)): the lb's pool is its own slots only. DENY: root, every storage slot and the uids next to
