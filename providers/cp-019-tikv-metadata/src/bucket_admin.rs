@@ -4,7 +4,8 @@
 //!
 //! - [`create_bucket`] writes BucketNameCatalog `0x02`, BucketRecord `0x03` (`Active`, generation 1), the bucket's `S`
 //!   PolicyStripes `0x05` and its owner-only PolicyDocument `0x06`, each insert-if-absent, the same record set the bed
-//!   seed writes (one shared builder, [`new_bucket_records`]). The name entry is read for update, so of two concurrent
+//!   seed writes (one shared builder, [`new_bucket_records`]), and (S4.10a) its BucketEncryptionProfile `0xC1`, which
+//!   the bed seed does not write ([`encryption_profile_record`]). The name entry is read for update, so of two concurrent
 //!   creates of one name exactly one commits and the other conflicts (`MD_CONFLICT`) or, once the first has committed,
 //!   sees the name taken. A taken name is `MD_BUCKET_OWNED` when the existing bucket's owner is the caller and
 //!   `MD_BUCKET_EXISTS` otherwise. Names are unique per namespace (SEAM-02 INV-DM-04): the same name in another
@@ -39,13 +40,13 @@ use nv_stx_metadata::MdCodecError;
 #[cfg(test)]
 use nv_stx_metadata::authority::NamespaceSecurityProfileKey;
 use nv_stx_metadata::authority::{
-    BucketNameKey, BucketPolicyDocumentKey, BucketRecordKey, CommitOutcome, DestinationGrantKey,
-    GuardedTxn, MarkerPut, MdError, MetadataAuthority, MetadataScope, OP_CREATE_BUCKET,
-    OP_CREATE_DESTINATION_GRANT, OP_DELETE_BUCKET, OP_DELETE_BUCKET_POLICY,
-    OP_GET_OBJECT_LOCK_CONFIGURATION, OP_PUT_BUCKET_POLICY, OP_PUT_BUCKET_VERSIONING,
-    OP_PUT_OBJECT_LOCK_CONFIGURATION, OP_REVOKE_DESTINATION_GRANT, OutboxEventDraft,
-    PolicyStripeKey, STRIPES, ScopePurpose, StripeScope, TxnOptions, UsageCounterShardKey,
-    bucket_content_ranges, commit_placed,
+    BucketEncryptionProfileKey, BucketNameKey, BucketPolicyDocumentKey, BucketRecordKey,
+    CommitOutcome, DestinationGrantKey, GuardedTxn, MarkerPut, MdError, MetadataAuthority,
+    MetadataScope, OP_CREATE_BUCKET, OP_CREATE_DESTINATION_GRANT, OP_DELETE_BUCKET,
+    OP_DELETE_BUCKET_POLICY, OP_GET_OBJECT_LOCK_CONFIGURATION, OP_PUT_BUCKET_POLICY,
+    OP_PUT_BUCKET_VERSIONING, OP_PUT_OBJECT_LOCK_CONFIGURATION, OP_REVOKE_DESTINATION_GRANT,
+    OutboxEventDraft, PolicyStripeKey, STRIPES, ScopePurpose, StripeScope, TxnOptions,
+    UsageCounterShardKey, bucket_content_ranges, commit_placed,
 };
 use nv_stx_metadata::key::KeyRange;
 use nv_stx_metadata::outbox::EventClass;
@@ -63,14 +64,16 @@ use nv_stx_metadata::records::publication::{
 use nv_stx_metadata::records::quota::{
     COVERAGE_SINCE_CREATE, SCOPE_KIND_BUCKET, UsageCounterShard,
 };
+use nv_stx_types::NamespaceScope;
 use nv_stx_types::context::OperationCode;
-use nv_stx_types::generation::{BucketGeneration, PipelineGeneration};
+use nv_stx_types::generation::{BucketGeneration, PipelineGeneration, ProfileVersion};
 use nv_stx_types::id::{
     BucketEncryptionProfileId, BucketId, CommitId, DestinationGrantId, OutboxEventId, PrincipalId,
     SecurityDomainId,
 };
 use nv_stx_types::profile::{
-    BucketTransformConfig, CodecSelection, EncryptionDefault, EncryptionMode,
+    BucketEncryptionProfile, BucketTransformConfig, CodecSelection, EncryptionDefault,
+    EncryptionMode,
 };
 use nv_stx_types::{Cbe, Selection};
 
@@ -599,6 +602,46 @@ pub fn compression_for_new_bucket(
     Ok(compression)
 }
 
+/// (S4.10a) The new bucket's BucketEncryptionProfile `0xC1` record (SEAM-02 §3.10): the request's profile ID, the
+/// scope's namespace as owner, the encryption and security domain [`resolve_encryption`] chose, created under the
+/// namespace profile's version and the context's policy generation. A namespace with no `0xC0` row is read as its
+/// explicit-`none` version 1 (`NamespaceSecurityProfile::initial_none`), which is what [`resolve_encryption`] already
+/// does for its encryption.
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION` for a scope with no namespace; `MD_VALUE_MALFORMED` for a profile row at version 0 (its own
+/// read refuses one first).
+fn encryption_profile_record(
+    req: &CreateBucketRequest<'_>,
+    profile: Option<&NamespaceSecurityProfile>,
+    encryption: &EncryptionMode,
+    security_domain: SecurityDomainId,
+) -> Result<BucketEncryptionProfile, MdError> {
+    let owner = NamespaceScope {
+        tenant: req
+            .scope
+            .tenant_id()
+            .ok_or_else(|| refuse(md::MD_SCOPE_VIOLATION))?,
+        namespace: req
+            .scope
+            .namespace_id()
+            .ok_or_else(|| refuse(md::MD_SCOPE_VIOLATION))?,
+    };
+    let version = match profile {
+        Some(p) => ProfileVersion::new(p.profile_version)
+            .ok_or_else(|| integrity("a namespace profile row is at version 0"))?,
+        None => ProfileVersion::FIRST,
+    };
+    Ok(BucketEncryptionProfile::create(
+        req.encryption_profile,
+        owner,
+        req.bucket,
+        encryption.clone(),
+        security_domain,
+        (version, req.scope.policy_generation()),
+    ))
+}
+
 /// (S4.19 PR-A) The shard 0 a bucket created while metering is on starts with: nothing counted, coverage SINCE_CREATE.
 fn coverage_row(bucket: BucketId) -> UsageCounterShard {
     UsageCounterShard {
@@ -655,6 +698,8 @@ pub(crate) async fn stage_create<T: BucketAdminTxn>(
     let profile = txn.current_namespace_profile().await?;
     let (encryption, security_domain) = resolve_encryption(profile.as_ref(), req.security_domain)?;
     let compression = compression_for_new_bucket(profile.as_ref(), &encryption)?;
+    let encryption_record =
+        encryption_profile_record(req, profile.as_ref(), &encryption, security_domain)?;
     let mut new = new_bucket_records(&NewBucket {
         bucket: req.bucket,
         name: req.name,
@@ -681,6 +726,13 @@ pub(crate) async fn stage_create<T: BucketAdminTxn>(
     // SEAM-03 INV-MD-16: every record is insert-if-absent, so a reused bucket ID conflicts instead of overwriting
     txn.put_if_revision(&name_key, &new.catalog, None)?;
     txn.put_if_revision(&BucketRecordKey { bucket: req.bucket }, &new.record, None)?;
+    // SEAM-02 INV-DM-13: (S4.10a) the creation-time encryption profile, mode `none` included, written with the catalog
+    // entry and the record in this one transaction, insert-if-absent and never updated (SEAM-03 §3.6.1)
+    txn.put_if_revision(
+        &BucketEncryptionProfileKey { bucket: req.bucket },
+        &encryption_record,
+        None,
+    )?;
     // SEAM-03 INV-MD-16 OD-MD-07: the bucket's S stripes exist by construction (§3.8 (b1)), all at generation 1
     for stripe in 0..STRIPES {
         txn.put_if_revision(
