@@ -13904,8 +13904,9 @@ mod bed_rerun {
             /// by the harness), each small PUT a default one-sync start would hold and answer early is served two-sync
             /// (published before its answer, no held record, no background publication), counted once per PUT, with ONE
             /// ERROR, at the change, for the three PUTs; the process keeps serving. Live change: the next PUT's W1 pin
-            /// reads a change back to `two-sync` and is answered one-sync again (counted no more), and a change to
-            /// `one-sync-holders` again logs its ERROR once more and sends the next PUT to two-sync.
+            /// reads a change back to `two-sync`, which S4.32 S5 makes two-sync for bound copies as well (nv-stx5
+            /// MED-2; counted no more), and a change to `one-sync-holders` again logs its ERROR once more and sends the
+            /// next PUT to two-sync.
             #[cfg(feature = "data-path")]
             #[test]
             fn s432_s9_one_sync_holders_with_the_gate_closed_takes_two_sync_and_a_live_change_applies_to_the_next_put()
@@ -13955,25 +13956,20 @@ mod bed_rerun {
                     log.contains("protection.ack_mode") && log.contains("two-sync is used"),
                     "{log}"
                 );
-                // a live change back to the default: the next PUT is answered one-sync, before its publication
+                // a live change back to the default: S4.32 S5 (nv-stx5 MED-2) ends the q90 single-copy one-sync for
+                // bound copies, so the next PUT over them takes two-sync too, published before its answer, and the
+                // default counts nothing (a case U write keeps q90 one-sync: the PRESERVE test below)
                 let ((), log) = captured_log(|| {
                     ack.set_ack_mode(AckMode::TwoSync);
                     put();
                 });
                 assert_eq!(
                     sync.count(),
-                    3,
-                    "no synchronous publication: one-sync again"
+                    4,
+                    "S5: bound copies under two-sync are published before the answer"
                 );
-                assert_eq!(
-                    store.written.lock().unwrap().len(),
-                    1,
-                    "its one held record"
-                );
-                assert!(held.seen().is_empty(), "answered before the publication");
-                held.release();
-                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
-                assert_eq!(held.seen().len(), 1, "published in the background");
+                assert!(store.written.lock().unwrap().is_empty(), "no held record");
+                assert!(held.seen().is_empty(), "no background publication");
                 assert_eq!(
                     ack.ack_mode_two_sync_count(),
                     3,
@@ -13985,7 +13981,7 @@ mod bed_rerun {
                     ack.set_ack_mode(AckMode::OneSyncHolders);
                     put();
                 });
-                assert_eq!(sync.count(), 4, "two-sync again");
+                assert_eq!(sync.count(), 5, "two-sync again");
                 assert_eq!(ack.ack_mode_two_sync_count(), 4);
                 assert_eq!(log.matches("ERROR").count(), 1, "{log}");
             }

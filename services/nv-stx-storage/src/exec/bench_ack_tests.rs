@@ -2022,35 +2022,56 @@ fn s432_s9_the_ack_mode_rule() {
     );
     for ec in [false, true] {
         for bound in [false, true] {
-            for open in [false, true] {
-                let want = |mode| match mode {
-                    AckMode::TwoSync => AckModeEffect::Unchanged,
-                    AckMode::OneSyncHolders if ec => AckModeEffect::EcTwoSync,
-                    AckMode::OneSyncHolders if bound && !open => AckModeEffect::GateClosed,
-                    AckMode::OneSyncHolders => AckModeEffect::Unchanged,
-                };
-                for mode in [AckMode::TwoSync, AckMode::OneSyncHolders] {
-                    assert_eq!(
-                        ack_mode_effect(mode, ec, bound, open),
-                        want(mode),
-                        "{mode:?} ec {ec} bound {bound} open {open}"
-                    );
+            for below in [false, true] {
+                for open in [false, true] {
+                    let want = |mode| match mode {
+                        // S4.32 S5 (nv-stx5 MED-2): the q90 single-copy one-sync ends for bound copies
+                        AckMode::TwoSync if bound && !ec => AckModeEffect::BoundTwoSync,
+                        AckMode::TwoSync => AckModeEffect::Unchanged,
+                        AckMode::OneSyncHolders if ec => AckModeEffect::EcTwoSync,
+                        // S4.32 S5 (ruling (1)): below policy is decided before the gate
+                        AckMode::OneSyncHolders if bound && below => AckModeEffect::BelowPolicy,
+                        AckMode::OneSyncHolders if bound && !open => AckModeEffect::GateClosed,
+                        AckMode::OneSyncHolders => AckModeEffect::Unchanged,
+                    };
+                    for mode in [AckMode::TwoSync, AckMode::OneSyncHolders] {
+                        assert_eq!(
+                            ack_mode_effect(mode, ec, bound, below, open),
+                            want(mode),
+                            "{mode:?} ec {ec} bound {bound} below {below} open {open}"
+                        );
+                    }
                 }
             }
         }
     }
     // the rows the rulings name, spelled out
     assert_eq!(
-        ack_mode_effect(AckMode::OneSyncHolders, false, false, false),
+        ack_mode_effect(AckMode::OneSyncHolders, false, false, false, false),
         AckModeEffect::Unchanged,
         "case U under one-sync-holders keeps q90 one-sync"
     );
     assert_eq!(
-        ack_mode_effect(AckMode::OneSyncHolders, false, true, false),
+        ack_mode_effect(AckMode::TwoSync, false, false, true, false),
+        AckModeEffect::Unchanged,
+        "case U under two-sync keeps q90 one-sync"
+    );
+    assert_eq!(
+        ack_mode_effect(AckMode::OneSyncHolders, false, true, false, false),
         AckModeEffect::GateClosed
     );
     assert_eq!(
-        ack_mode_effect(AckMode::OneSyncHolders, true, true, true),
+        ack_mode_effect(AckMode::TwoSync, false, true, false, false),
+        AckModeEffect::BoundTwoSync,
+        "S5: bound copies under the default take two-sync, not q90's one-sync"
+    );
+    assert_eq!(
+        ack_mode_effect(AckMode::OneSyncHolders, false, true, true, true),
+        AckModeEffect::BelowPolicy,
+        "S5: D2 under one-sync-holders is two-sync even with the gate open"
+    );
+    assert_eq!(
+        ack_mode_effect(AckMode::OneSyncHolders, true, true, true, true),
         AckModeEffect::EcTwoSync
     );
     let ack = BenchAck::default();
@@ -2071,12 +2092,30 @@ fn s432_s9_the_ack_mode_rule() {
         ack.set_bound_copies(true);
         assert!(ack.ack_mode_two_sync(false) && ack.ack_mode_two_sync(false));
         assert_eq!(ack.ack_mode_two_sync_count(), 2, "one per write");
+        // S4.32 S5 (ruling (1)): a bound write below policy (D2) is two-sync, counted apart from the gate fallback
+        assert!(ack.ack_mode_two_sync_at(false, true, true), "D2: two-sync");
+        assert_eq!(
+            (
+                ack.ack_mode_two_sync_count(),
+                ack.below_policy_two_sync_count()
+            ),
+            (2, 1),
+            "below policy is counted apart from the gate-closed fallback"
+        );
         ack.set_ack_mode(AckMode::TwoSync);
         assert!(
-            !ack.ack_mode_two_sync(false),
-            "a live change applies to the next write"
+            ack.ack_mode_two_sync(false),
+            "S5: bound copies under the default two-sync take two-sync (q90 one-sync ends for bound clusters)"
         );
-        assert_eq!(ack.ack_mode_two_sync_count(), 2);
+        assert!(
+            !ack.ack_mode_two_sync_at(false, false, false),
+            "a live change applies to the next write: an unbound write keeps q90 one-sync"
+        );
+        assert_eq!(
+            ack.ack_mode_two_sync_count(),
+            2,
+            "the default counts nothing"
+        );
     });
     assert_eq!(
         log.matches("ERROR").count(),
