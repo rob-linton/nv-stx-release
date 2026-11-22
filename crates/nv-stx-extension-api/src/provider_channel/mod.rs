@@ -17,6 +17,13 @@ pub mod frame;
 pub mod host;
 pub mod proto;
 
+/// (S4.20 P1b-2b) The host-driven tick's `DISPATCH` method number, the same on every family and taken by no family's own
+/// method: the host (nv-stx-agent) sends it to a trusted `provider-process` provider whose manifest declares `tick_s`,
+/// at most one at a time, and serves only host method `0x0101` `metadata.dispatch` inside it; the body is the family's
+/// tick body (on `nv-stx.mgmt-handler.v1` an encoded `DispatchRequest` of operation `provider.tick`). The provider SDK
+/// routes it to `nvpv::Session::tick`, whose default answers `ERR_UNSUPPORTED`.
+pub const METHOD_TICK: u16 = 0x00F0;
+
 use std::io::{self, Read, Write};
 
 use frame::{FrameError, FrameHeader, FrameType, HEADER_LEN};

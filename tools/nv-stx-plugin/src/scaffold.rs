@@ -1054,19 +1054,53 @@ mod tests {
     }
 
     /// WP-D2-01 task 2, CP-008: `plugins/cp-008-derived-output` is the `async-worker` template's render for its
-    /// package name, byte for byte: the author manifest, the descriptor and (until WP-D2-09 grows it into the derived
-    /// output) the source. Its `Cargo.toml` and pin are the nested workspace's shape (SEAM-01 §3.1), not compared.
+    /// package name: the descriptor byte for byte, and the author manifest keeps every rendered line, in order. WP-D2-09
+    /// (S3.9) grows the manifest past the render (the `derived.create` capability is the author's, MKT §11) and the
+    /// source into the derived output, so the source is held to the template's hooks (every `#[hook(…)]` the render
+    /// declares is still declared) and to its own manifest (every hook it declares is a `[hooks]` key there), as
+    /// CP-007's is. Its `Cargo.toml` and pin are the nested workspace's shape (SEAM-01 §3.1), not compared.
     #[test]
     fn the_cp008_derived_output_is_what_the_async_worker_template_renders() {
         let name = "nv-stx-cp-008-derived-output";
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/cp-008-derived-output");
         let f = render(name, ASYNC_WORKER, None).unwrap();
-        for rel in ["nv-stx-plugin.toml", "config.schema.json", "src/main.rs"] {
-            let checked_in = std::fs::read(dir.join(rel)).unwrap();
-            assert_eq!(
-                std::str::from_utf8(&checked_in).unwrap(),
-                file(&f, rel),
-                "plugins/cp-008-derived-output/{rel} differs from the async-worker template's render"
+        let read = |rel: &str| String::from_utf8(std::fs::read(dir.join(rel)).unwrap()).unwrap();
+        assert_eq!(
+            read("config.schema.json"),
+            file(&f, "config.schema.json"),
+            "plugins/cp-008-derived-output/config.schema.json differs from the async-worker template's render"
+        );
+        let manifest = read("nv-stx-plugin.toml");
+        let mut rest = manifest.lines();
+        for line in file(&f, "nv-stx-plugin.toml").lines() {
+            assert!(
+                rest.any(|l| l == line),
+                "plugins/cp-008-derived-output/nv-stx-plugin.toml lost or reordered the rendered line {line:?}"
+            );
+        }
+        let hooks = |text: &str| -> std::collections::BTreeSet<String> {
+            text.lines()
+                .map(str::trim)
+                .filter(|l| l.starts_with("#[hook("))
+                .map(str::to_owned)
+                .collect()
+        };
+        let rendered = hooks(file(&f, "src/main.rs"));
+        assert!(!rendered.is_empty(), "harness: the template declares hooks");
+        let declared = hooks(&read("src/main.rs"));
+        assert!(
+            declared.is_superset(&rendered),
+            "plugins/cp-008-derived-output/src/main.rs dropped a template hook: {rendered:?} not all in {declared:?}"
+        );
+        let listed: toml::Table = toml::from_str(&manifest).unwrap();
+        let listed = listed["hooks"].as_table().unwrap();
+        for attr in &declared {
+            let hook = attr
+                .trim_start_matches("#[hook(\"")
+                .trim_end_matches("\")]");
+            assert!(
+                listed.contains_key(hook),
+                "plugins/cp-008-derived-output/src/main.rs declares {hook:?}, which nv-stx-plugin.toml does not list"
             );
         }
     }
