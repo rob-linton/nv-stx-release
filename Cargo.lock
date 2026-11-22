@@ -2948,6 +2948,7 @@ name = "nv-stx-plugin"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "nv-stx-build",
  "nv-stx-config",
  "nv-stx-dev-gate",

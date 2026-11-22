@@ -1162,13 +1162,14 @@ pub(crate) const COMMANDS: &[Command] = &[
         ],
         &[
             Arg::pos("digest"),
-            Arg::req("--instance", "instance"),
+            Arg::opt("--instance", "instance"),
             Arg::opt("--expected-generation", "generation"),
             KEY,
             OP_WAIT,
         ],
-        "Installs a staged release as a provider instance (an operation to follow with operations show --wait, or \
-         --wait here, which polls it until terminal; a limit reached first exits 17).",
+        "Installs a staged release: a provider as the --instance named, a plugin with no --instance (an operation \
+         to follow with operations show --wait, or --wait here, which polls it until terminal; a limit reached first \
+         exits 17).",
     )
     .exits(OP_WAIT_EXITS),
     node(

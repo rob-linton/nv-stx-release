@@ -1929,7 +1929,7 @@
         "the helper's InstallRelease then ActivateGeneration, then 0x8032 active or failed with the helper's code, the operation's terminal rev and the matching audit record in one batch;",
         "no result in time leaves activating and the operation awaiting_reconciliation.",
         "Each accepted create mints a fresh InstallationId (0x0042).",
-        "`nv-stxctl plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>] [--idempotency-key <key>]` calls it.",
+        "`nv-stxctl plugins install <sha256:…> [--instance <cp-NNN>] [--expected-generation <n>] [--idempotency-key <key>]` calls it (the provider form with --instance, the plugin form without).",
         "Tested against a fake helper;",
         "not run on a card.",
         "PATCH /v1/system/plugin-installations/{installation_id} (system.plugin_installations.update, S2.2 task 5b) records desired_state enabled or disabled (removed, release and config ERR_UNSUPPORTED) and never the effective state, which follows the provider unit (ADMIN §3 L103;",

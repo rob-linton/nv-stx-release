@@ -153,10 +153,11 @@
 //!   3); a refused handshake or a failed connection is 13 (`transport_failure`, nothing done), but a mutation whose
 //!   request was sent and whose answer never came is 12 (`outcome_unknown`); usage and an unreadable CA file are 2; an
 //!   unrecognisable response is 1.
-//! - `plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>] [--idempotency-key <key>]` (WP-D0-07
+//! - `plugins install <sha256:…> [--instance <cp-NNN>] [--expected-generation <n>] [--idempotency-key <key>]` (WP-D0-07
 //!   S1.7 PR-2): `POST /v1/system/plugin-installations` with the v1 `InstallationCreate` body (desired state
-//!   `active`; `--expected-generation` defaults to 0, the SEAM-17 owner ruling). The instance must be a SEAM-19
-//!   `HOSTABLE_PROVIDERS` entry. As for `trust update` (SEAM-17 §3.24.1), the key is the one given, else one from the
+//!   `active`; `--expected-generation` defaults to 0, the SEAM-17 owner ruling). The instance, when given (the provider
+//!   form), must be a SEAM-19 `HOSTABLE_PROVIDERS` entry; without it (the plugin form, S4.23 T2 P4) the body names no
+//!   `target_instance` and the agent decides by the staged release's kind. As for `trust update` (SEAM-17 §3.24.1), the key is the one given, else one from the
 //!   OS CSPRNG ([`idem`]); every failure after the request was built ends with one stderr line naming the key and the
 //!   replay command. The 202 names the operation to follow with `operations show <op_id> --wait`.
 //! - `--wait[=<seconds>]` on `plugins install`, `plugins installations set-state` and `plugins installations revoke`
@@ -403,7 +404,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      plugins uploads show <upload_id>\n          \
      plugins uploads delete <upload_id>\n          \
      plugins staged show <sha256:…>   (a staged artifact's identity and configuration descriptor)\n          \
-     plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>] [--idempotency-key <key>] [--wait[=<seconds>]]   (default generation 0; key generated when absent; --wait polls the answer's operation as operations show --wait does)\n          \
+     plugins install <sha256:…> [--instance <cp-NNN>] [--expected-generation <n>] [--idempotency-key <key>] [--wait[=<seconds>]]   (--instance for a provider release, none for a plugin; default generation 0; key generated when absent; --wait polls the answer's operation as operations show --wait does)\n          \
      plugins staged delete <sha256:…> [--idempotency-key <key>]   (a staged artifact no installation references; key generated when absent)\n          \
      plugins installations list [--page-size <n>] [--cursor <cursor>]   (one page; the next cursor goes to stderr)\n          \
      plugins installations show <installation_id>\n          \
@@ -900,13 +901,14 @@ pub(crate) enum Command {
         /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
         key: Option<String>,
     },
-    /// `plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>] [--idempotency-key <key>]` (S1.7
-    /// PR-2): `POST /v1/system/plugin-installations`.
+    /// `plugins install <sha256:…> [--instance <cp-NNN>] [--expected-generation <n>] [--idempotency-key <key>]` (S1.7
+    /// PR-2; the plugin form without `--instance`, S4.23 T2 P4): `POST /v1/system/plugin-installations`.
     Install {
         /// The staged artifact, canonical `sha256:<hex>` text.
         artifact: String,
-        /// A `HOSTABLE_PROVIDERS` entry.
-        instance: String,
+        /// A `HOSTABLE_PROVIDERS` entry (the provider form); `None` is the plugin form, whose body names no
+        /// `target_instance` (the agent decides by the staged release's kind).
+        instance: Option<String>,
         /// The generation the caller expects current (default 0).
         expected_generation: u64,
         /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
@@ -5866,14 +5868,15 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                     format!("{artifact} is not a sha256:<64 lowercase hex> artifact digest")
                 })?
                 .to_string();
-            let Some(i) = instance else {
-                return Err("plugins install needs --instance <cp-NNN>".to_owned());
-            };
-            // SEAM-19 INV-DEP-36: only an entry of the closed list is ever sent
-            let instance = nv_stx_config::helper::HostedInstance::from_str(i)
-                .map_err(|_| format!("--instance {i} is not a hosted provider instance"))?
-                .as_str()
-                .to_owned();
+            // S4.23 T2 P4: without --instance, the plugin form (no `target_instance`; the agent's kind check decides,
+            // installations.rs); SEAM-19 INV-DEP-36: with it, only an entry of the closed list is ever sent
+            let instance = instance
+                .map(|i| {
+                    nv_stx_config::helper::HostedInstance::from_str(i)
+                        .map(|h| h.as_str().to_owned())
+                        .map_err(|_| format!("--instance {i} is not a hosted provider instance"))
+                })
+                .transpose()?;
             // the SEAM-17 owner's ruling of 10 November 2026: absent is 0; a canonical decimal otherwise
             let expected_generation = match expected_generation {
                 None => 0,
@@ -8062,7 +8065,7 @@ pub(crate) fn run_paced(
             expected_generation,
             key,
         } => {
-            payload = match install_body(artifact, instance, *expected_generation) {
+            payload = match install_body(artifact, instance.as_deref(), *expected_generation) {
                 Some(b) => b,
                 None => return EXIT_INTERNAL,
             };
@@ -8076,7 +8079,7 @@ pub(crate) fn run_paced(
             replay = Some(install_replay_line(
                 &key,
                 artifact,
-                instance,
+                instance.as_deref(),
                 *expected_generation,
             ));
             (client.install_head(&key, payload.len()), true)
@@ -9349,19 +9352,24 @@ pub(crate) fn installation_request(command: &Command) -> Option<InstallationRequ
     })
 }
 
-/// The `plugins install` body (S1.7 PR-2): SEAM-17's v1 `InstallationCreate`, desired state `active`.
+/// The `plugins install` body (S1.7 PR-2): SEAM-17's v1 `InstallationCreate`, desired state `active`. `instance`
+/// `None` is the plugin form (S4.23 T2 P4): no `target_instance` member at all, never an empty or `null` one
+/// (`InstallationCreate::target_instance`: required exactly for a provider release).
 pub(crate) fn install_body(
     artifact: &str,
-    instance: &str,
+    instance: Option<&str>,
     expected_generation: u64,
 ) -> Option<Vec<u8>> {
-    serde_json::to_vec(&serde_json::json!({
+    let mut body = serde_json::json!({
         "release": {"artifact_digest": artifact},
-        "target_instance": instance,
         "expected_generation": expected_generation.to_string(),
         "desired_state": nv_stx_mgmt_api::installation::DESIRED_ACTIVE,
-    }))
-    .ok()
+    });
+    if let Some(i) = instance {
+        body.as_object_mut()?
+            .insert("target_instance".into(), i.into());
+    }
+    serde_json::to_vec(&body).ok()
 }
 
 /// The largest `TenantInstallationCreate` the tenant installation create takes (S2.19 slice C17; held equal to its row).
@@ -9471,11 +9479,12 @@ pub(crate) fn core_upgrade_plan_body(
 pub(crate) fn install_replay_line(
     key: &str,
     artifact: &str,
-    instance: &str,
+    instance: Option<&str>,
     expected_generation: u64,
 ) -> String {
+    let instance = instance.map_or_else(String::new, |i| format!(" --instance {i}"));
     format!(
-        "idempotency key: {key} (replay: nv-stxctl ... plugins install {artifact} --instance {instance} \
+        "idempotency key: {key} (replay: nv-stxctl ... plugins install {artifact}{instance} \
          --expected-generation {expected_generation} --idempotency-key {key})"
     )
 }
