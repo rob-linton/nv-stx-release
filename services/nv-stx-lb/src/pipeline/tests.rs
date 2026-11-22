@@ -1483,6 +1483,228 @@ fn list_object_versions_stops_at_the_scan_budget_and_refuses_a_malformed_marker_
     );
 }
 
+/// (S6.28 short pages) The owner's ListObjectsV2 with `query` (sorted, without `list-type=2`), answered by `script`.
+fn list_v2_filled(
+    tag: &str,
+    query: &str,
+    script: Vec<nv_stx_metadata::lb_adapter::ListObjectsAnswer>,
+    refusals: Vec<(usize, nv_stx_errors::ErrorCode)>,
+) -> (Answer, Arc<Double>, String) {
+    let mut d = world();
+    *d.list_script.lock().unwrap() = script;
+    d.list_refusals = refusals;
+    let q = if query.is_empty() {
+        "list-type=2".to_owned()
+    } else {
+        format!("list-type=2&{query}")
+    };
+    let mut parts: Vec<&str> = q.split('&').collect();
+    parts.sort_unstable();
+    let q = parts.join("&");
+    let (a, d) = one(
+        tag,
+        d,
+        signed_query_at("GET", NAME, "/own", &q, &[], OWNER_KEY, SECRET, 0),
+    );
+    let body = String::from_utf8(a.response.body.clone()).unwrap();
+    (a, d, body)
+}
+
+/// The texts between each `open` and the next `close` of `body`, in order.
+fn xml_texts(body: &str, open: &str, close: &str) -> Vec<String> {
+    body.split(open)
+        .skip(1)
+        .filter_map(|r| r.split_once(close).map(|(t, _)| t.to_owned()))
+        .collect()
+}
+
+/// (S6.28 short pages) A page CP-019 cut at its items budget is filled to max-keys over further C2 calls: every key
+/// once, in order; the follow-ups carry the previous answer's token, no `start-after` and only the remaining count;
+/// the client sees the last call's truncation and token, never an intermediate one. A script entry past the full page
+/// is never asked for.
+#[test]
+fn list_v2_fills_a_budget_cut_page_to_max_keys_across_c2_calls() {
+    let (a, d, body) = list_v2_filled(
+        "p-list-fill",
+        "max-keys=5&start-after=0",
+        vec![
+            list_answer(&["a", "b"], &[], Some(b"t1")),
+            list_answer(&["c", "d"], &[], Some(b"t2")),
+            list_answer(&["e"], &[], Some(b"t3")),
+            list_answer(&["f"], &[], None),
+        ],
+        Vec::new(),
+    );
+    assert_eq!((a.response.status, a.stage), (200, Stage::Served), "{body}");
+    assert_eq!(
+        xml_texts(&body, "<Key>", "</Key>"),
+        ["a", "b", "c", "d", "e"],
+        "{body}"
+    );
+    assert!(
+        body.contains("<MaxKeys>5</MaxKeys><KeyCount>5</KeyCount>")
+            && body.contains("<IsTruncated>true</IsTruncated>")
+            && body.contains("<StartAfter>0</StartAfter>"),
+        "{body}"
+    );
+    let tok = |t: &[u8]| nv_stx_cp_021_s3::list::token_text(t);
+    assert_eq!(
+        xml_texts(&body, "<NextContinuationToken>", "</NextContinuationToken>"),
+        [tok(b"t3")],
+        "the last call's token"
+    );
+    assert!(!body.contains(&tok(b"t1")) && !body.contains(&tok(b"t2")));
+    assert_eq!(d.calls(double::LIST_OBJECTS), 3);
+    assert_eq!(
+        *d.list_requests.lock().unwrap(),
+        vec![
+            (b"0".to_vec(), None),
+            (Vec::new(), Some(b"t1".to_vec())),
+            (Vec::new(), Some(b"t2".to_vec())),
+        ],
+        "the token passes through and start-after is dropped on a follow-up"
+    );
+    assert_eq!(*d.list_max_keys.lock().unwrap(), [5, 3, 1]);
+}
+
+/// (S6.28 short pages) A common prefix that ends one C2 answer and starts the next is listed once, and the page's
+/// items (keys and prefixes alike, S3's count) stay in order; a non-truncated follow-up ends the page untruncated.
+#[test]
+fn list_v2_merges_common_prefixes_across_c2_calls_without_duplicates() {
+    let (a, d, body) = list_v2_filled(
+        "p-list-fill-cp",
+        "delimiter=%2F&max-keys=10",
+        vec![
+            list_answer(&["a"], &["p/"], Some(b"t1")),
+            list_answer(&["r"], &["p/", "q/"], None),
+        ],
+        Vec::new(),
+    );
+    assert_eq!((a.response.status, a.stage), (200, Stage::Served), "{body}");
+    assert_eq!(xml_texts(&body, "<Key>", "</Key>"), ["a", "r"], "{body}");
+    assert_eq!(
+        xml_texts(&body, "<CommonPrefixes><Prefix>", "</Prefix>"),
+        ["p/", "q/"],
+        "{body}"
+    );
+    assert!(
+        body.contains("<KeyCount>4</KeyCount>")
+            && body.contains("<IsTruncated>false</IsTruncated>")
+            && !body.contains("<NextContinuationToken>"),
+        "{body}"
+    );
+    assert_eq!(d.calls(double::LIST_OBJECTS), 2);
+    assert_eq!(*d.list_max_keys.lock().unwrap(), [10, 8]);
+}
+
+/// (S6.28 short pages) The fill stops at `LIST_FILL_CALLS`: short answers (one empty but truncated, the scan budget
+/// spent, which is continued within the cap) leave the page short, returned truncated with the last call's token and
+/// never a further call.
+#[test]
+fn list_v2_fill_stops_at_the_call_cap_truncated_with_the_last_token() {
+    let (a, d, body) = list_v2_filled(
+        "p-list-fill-cap",
+        "max-keys=100",
+        vec![
+            list_answer(&["a"], &[], Some(b"t1")),
+            list_answer(&[], &[], Some(b"t2")),
+            list_answer(&["b"], &[], Some(b"t3")),
+            list_answer(&["c"], &[], Some(b"t4")),
+            list_answer(&["d"], &[], Some(b"t5")),
+        ],
+        Vec::new(),
+    );
+    assert_eq!((a.response.status, a.stage), (200, Stage::Served), "{body}");
+    assert_eq!(
+        d.calls(double::LIST_OBJECTS),
+        usize::try_from(list::LIST_FILL_CALLS).unwrap()
+    );
+    assert_eq!(list::LIST_FILL_CALLS, 4);
+    assert_eq!(
+        xml_texts(&body, "<Key>", "</Key>"),
+        ["a", "b", "c"],
+        "{body}"
+    );
+    assert!(body.contains("<IsTruncated>true</IsTruncated>"), "{body}");
+    assert_eq!(
+        xml_texts(&body, "<NextContinuationToken>", "</NextContinuationToken>"),
+        [nv_stx_cp_021_s3::list::token_text(b"t4")]
+    );
+    assert_eq!(*d.list_max_keys.lock().unwrap(), [100, 99, 99, 98]);
+}
+
+/// (S6.28 short pages) DENY: a follow-up C2 call's refusal fails the whole request exactly as the first call's does,
+/// never a partial page answered 200. PRESERVE: the same script with no refusal is served.
+#[test]
+fn list_v2_a_follow_up_c2_refusal_fails_the_request() {
+    let script = || {
+        vec![
+            list_answer(&["a"], &[], Some(b"t1")),
+            list_answer(&["b"], &[], None),
+        ]
+    };
+    let (first, _, _) = list_v2_filled(
+        "p-list-fill-err0",
+        "max-keys=5",
+        script(),
+        vec![(0, auz::AUZ_POLICY_CHANGED)],
+    );
+    let (follow, d, body) = list_v2_filled(
+        "p-list-fill-err1",
+        "max-keys=5",
+        script(),
+        vec![(1, auz::AUZ_POLICY_CHANGED)],
+    );
+    assert_ne!(follow.response.status, 200, "{body}");
+    assert!(!body.contains("<ListBucketResult"), "{body}");
+    assert_eq!(d.calls(double::LIST_OBJECTS), 2);
+    assert_eq!(
+        (follow.response.status, s3_code(&follow), follow.code),
+        (first.response.status, s3_code(&first), first.code),
+        "a follow-up refusal answers as the first call's"
+    );
+    assert_eq!(follow.code, auz::AUZ_POLICY_CHANGED);
+    let (ok, d, body) = list_v2_filled("p-list-fill-ok", "max-keys=5", script(), Vec::new());
+    assert_eq!(
+        (ok.response.status, ok.stage),
+        (200, Stage::Served),
+        "{body}"
+    );
+    assert_eq!(xml_texts(&body, "<Key>", "</Key>"), ["a", "b"], "{body}");
+    assert_eq!(d.calls(double::LIST_OBJECTS), 2);
+}
+
+/// (S6.28 short pages) `max-keys=0` makes one call as before (even an answer claiming truncation is not continued),
+/// and an untruncated first answer makes exactly one call.
+#[test]
+fn list_v2_max_keys_zero_and_an_untruncated_answer_make_one_call() {
+    let (a, d, body) = list_v2_filled(
+        "p-list-fill-0",
+        "max-keys=0",
+        vec![
+            list_answer(&[], &[], Some(b"t1")),
+            list_answer(&["a"], &[], None),
+        ],
+        Vec::new(),
+    );
+    assert_eq!((a.response.status, a.stage), (200, Stage::Served), "{body}");
+    assert_eq!(d.calls(double::LIST_OBJECTS), 1);
+    assert_eq!(*d.list_max_keys.lock().unwrap(), [0]);
+    let (a, d, body) = list_v2_filled(
+        "p-list-fill-one",
+        "max-keys=5",
+        vec![
+            list_answer(&["a", "b"], &[], None),
+            list_answer(&["c"], &[], None),
+        ],
+        Vec::new(),
+    );
+    assert_eq!((a.response.status, a.stage), (200, Stage::Served), "{body}");
+    assert_eq!(d.calls(double::LIST_OBJECTS), 1);
+    assert_eq!(xml_texts(&body, "<Key>", "</Key>"), ["a", "b"], "{body}");
+    assert!(body.contains("<IsTruncated>false</IsTruncated>"), "{body}");
+}
+
 /// The owner's LIST past authorization. With an authority (`from_s3` built one: the principal's facts are served,
 /// #738) it is one C2 `ListObjects` and a served `200` `ListBucketResult` (the double's empty page); without one, the
 /// not-ready `503` and no `ListObjects` call. The probe, not the answer, decides which applies.
