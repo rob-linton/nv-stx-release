@@ -621,6 +621,15 @@ def validate_member(name, m):
         need(id16(m.get("upgrade_id", b"")), "details.upgrade_id")
         need(len(m.get("from_digest", b"")) == 32, "details.from_digest")
         need(len(m.get("to_digest", b"")) == 32, "details.to_digest")
+    elif name == "dep_upgrade_settled":
+        # q134: the planned/started fields, the state it settled into (7 completed, 12 reverted_uncommitted,
+        # 13 superseded_by_loaded) and the loaded core's 32-byte digest
+        common_ok(m.get("common"))
+        need(id16(m.get("upgrade_id", b"")), "details.upgrade_id")
+        need(len(m.get("from_digest", b"")) == 32, "details.from_digest")
+        need(len(m.get("to_digest", b"")) == 32, "details.to_digest")
+        need(m.get("state", 0) in (7, 12, 13), "details.state")
+        need(len(m.get("loaded_digest", b"")) == 32, "details.loaded_digest")
     elif name == "dev_os_action_reconciled":
         # S2.12 (SEAM-17 §3.18.7): the session, the action, the command, its exit and the 0x0043 body's digest and length
         common_ok(m.get("common"))
@@ -1665,6 +1674,10 @@ LOCAL_IDENTITY_ROTATE_MK = 103
 # 77 taken by #1909)
 K_UPGRADE_PLANNED, K_UPGRADE_STARTED = 0x000A0009, 0x000A000A
 SYSTEM_UPGRADES_CREATE, SYSTEM_UPGRADES_START = 82, 78
+# q134: the agent settles a core upgrade's 0x8041 record by itself after the unsafe boundary; kind 0x000A000D and
+# action 160 = agent.upgrade.settle (SEAM-17 MGT audit_code, not a route-registry row) from the XO register, 23 Nov 2026
+K_UPGRADE_SETTLED = 0x000A000D
+AGENT_UPGRADE_SETTLE = 160
 TO_CORE = bytes(range(0x60, 0x80))  # the staged core's 32-byte ArtifactDigest
 LOCAL_DEVELOPMENT_ENABLE, LOCAL_DEVELOPMENT_DISABLE = 5, 6
 # SEAM-23 console registration (ruling R3): con.binding.requested; action 10 = system.console_bindings.create
@@ -3059,6 +3072,23 @@ def goldens():
         "common": common("system.upgrades.start", origin=4, accepted_async=True), "upgrade_id": OPER,
         "from_digest": ARTIFACT, "to_digest": TO_CORE, "drain_required": True}}
     g["kind-dep-upgrade-started"] = ev
+    # q134: the agent itself (the system agent, no request) settles the started upgrade after the unsafe boundary: the
+    # loaded core is to_digest and readiness came within the gate, so the record moves to completed (state 7); then a
+    # second upgrade from the bootstrap's unknown core settles superseded_by_loaded (13) on another accepted core
+    ev = base(52, K_UPGRADE_SETTLED)
+    ev.update(source=agent, actor={"system": {"service": "agent"}}, action=AGENT_UPGRADE_SETTLE,
+              operation_id=OPER, request_id=b"", claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "core_upgrade", "resource_id": OPER},
+              mode={"development": {"epoch": 2, "signature_policy": 2}})
+    ev["details"] = {"dep_upgrade_settled": {
+        "common": common("agent.upgrade.settle"), "upgrade_id": OPER, "from_digest": ARTIFACT,
+        "to_digest": TO_CORE, "state": 7, "loaded_digest": TO_CORE}}
+    g["kind-dep-upgrade-settled"] = ev
+    ev = _copy(g["kind-dep-upgrade-settled"])
+    ev.update(event_id=eid(53), occurred_unix_ns=T0 + 53, mode={"production": {}})
+    ev["details"]["dep_upgrade_settled"].update(from_digest=bytes(32), state=13,
+                                                loaded_digest=bytes(range(0x80, 0xa0)))
+    g["dep-upgrade-settled-superseded"] = ev
     # WP-D1-01 C3 (R-C3-8): the card applied a console's con.delegation.update (the system agent, action 10, the binding
     # as the target); the approval {observe, dev} meets a ceiling without dev, so the effective set is {observe}
     ev = base(46, K_CON_DELEGATION_UPDATED)
@@ -3764,6 +3794,20 @@ def refusals(g):
            lambda e: e["details"]["dep_upgrade_started"].pop("from_digest"))
     mutate("refuse-upgrade-started-no-common", started, "Missing(details.common)",
            lambda e: e["details"]["dep_upgrade_started"].pop("common"))
+    # q134: the settled record's state is 7, 12 or 13 only and its loaded digest 32 bytes
+    settled, sm = "kind-dep-upgrade-settled", "dep_upgrade_settled"
+    mutate("refuse-upgrade-settled-from-digest-missing", settled, "Invalid(details.from_digest)",
+           lambda e: e["details"][sm].pop("from_digest"))
+    mutate("refuse-upgrade-settled-no-common", settled, "Missing(details.common)",
+           lambda e: e["details"][sm].pop("common"))
+    mutate("refuse-upgrade-settled-state-8", settled, "Invalid(details.state)",
+           lambda e: e["details"][sm].update(state=8))
+    mutate("refuse-upgrade-settled-state-missing", settled, "Invalid(details.state)",
+           lambda e: e["details"][sm].pop("state"))
+    mutate("refuse-upgrade-settled-loaded-missing", settled, "Invalid(details.loaded_digest)",
+           lambda e: e["details"][sm].pop("loaded_digest"))
+    mutate("refuse-upgrade-settled-loaded-31", settled, "Invalid(details.loaded_digest)",
+           lambda e: e["details"][sm].update(loaded_digest=TO_CORE[:31]))
     # the revoke writer: ExtInstallationRevoked's installation, digest, prior state (active only) and floor (>= 1)
     irv, irw = "kind-ext-installation-revoked", "ext_installation_revoked"
     mutate("refuse-installation-revoked-id-zero", irv, "Invalid(details.installation_id)",

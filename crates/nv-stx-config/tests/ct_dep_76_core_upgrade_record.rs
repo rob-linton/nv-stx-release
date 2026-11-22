@@ -83,7 +83,8 @@ fn ct_dep_76_preserve_accept_vectors_round_trip() {
     }
     // every state, the drain and detail bounds, core generation 0, config generation 0 (XO ruling on SEAM-17,
     // 9 November 2026: no config applied) and each loaded-digest variant (SEAM-19 CT-DEP-76)
-    assert_eq!(n, 19, "accept vectors read");
+    // (20 since q134's superseded_by_loaded, code 13, XO 22 November 2026)
+    assert_eq!(n, 20, "accept vectors read");
 }
 
 #[test]
@@ -337,7 +338,36 @@ fn ct_dep_76_oracle_state_codes_equal_seam_19_table() {
         assert_eq!(StateCode::from_code(u64::from(s.code())), Some(s));
     }
     assert_eq!(StateCode::from_code(0), None);
-    assert_eq!(StateCode::from_code(13), None);
+    // 13 is superseded_by_loaded since q134 (XO 22 November 2026); the first free code stays refused
+    assert_eq!(StateCode::from_code(14), None);
+}
+
+/// q134 (XO 22 November 2026): the one meaning of "settled". ALLOW: completed, cancelled, failed_before_boundary,
+/// reverted_uncommitted and superseded_by_loaded. DENY: activation_uncertain and failed_after_boundary await the
+/// self-settle, and planned and the in-flight states are not settled. superseded_by_loaded passed the boundary,
+/// carries no dep_code and requires its loaded digest.
+#[test]
+fn ct_dep_76_settled_is_one_list_and_superseded_by_loaded_is_settled() {
+    use nv_stx_config::upgrade_record::Presence;
+    let settled: Vec<&str> = StateCode::ALL
+        .into_iter()
+        .filter(|s| s.is_settled())
+        .map(StateCode::name)
+        .collect();
+    assert_eq!(
+        settled,
+        [
+            "completed",
+            "cancelled",
+            "failed_before_boundary",
+            "reverted_uncommitted",
+            "superseded_by_loaded"
+        ]
+    );
+    let s = StateCode::SupersededByLoaded;
+    assert_eq!((s.code(), s.name()), (13, "superseded_by_loaded"));
+    assert!(s.boundary_passed() && !s.is_failed());
+    assert_eq!(s.loaded_digest(), Presence::Required);
 }
 
 #[test]

@@ -247,6 +247,9 @@ pub const CODES: &[(u32, &str)] = &[
     // of 23 November 2026)
     (158, "namespaces.restores.validate"),
     (159, "namespaces.restores.start"),
+    // q134 (XO register, 23 November 2026): the action of the agent's dep.upgrade.settled record (0x000A000D), the
+    // agent settling a core upgrade's 0x8041 record by itself after the unsafe boundary; no route
+    (160, "agent.upgrade.settle"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).
