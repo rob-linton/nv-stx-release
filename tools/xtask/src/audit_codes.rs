@@ -257,6 +257,9 @@ pub const CODES: &[(u32, &str)] = &[
     // /v1/system/config/webhook-files/{webhook_file_name}, the action of the agent's dep.storage.webhook_file_installed
     // record (0x000A000E)
     (162, "system.config.webhook_files.put"),
+    // CP-001 / S4.23 T2 (b) P2 (XO number register, 23 November 2026): the action of the agent's dep.storage.relaunched
+    // record (0x000A000F), the agent relaunching storage after an applied configuration changed its values; no route
+    (163, "agent.storage.relaunch"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

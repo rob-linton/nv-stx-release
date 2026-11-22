@@ -650,6 +650,16 @@ impl Flat {
                     f.b(&format!("{p}sha256"), &x.sha256);
                     f.u(&format!("{p}content_len"), x.content_len);
                 }
+                Some(Details::DepStorageRelaunched(x)) => {
+                    let p = f.m("details.dep_storage_relaunched");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.u(&format!("{p}reason"), u64::from(x.reason));
+                    f.u(&format!("{p}from_generation"), x.from_generation);
+                    f.u(&format!("{p}to_generation"), x.to_generation);
+                    f.b(&format!("{p}values_sha256"), &x.values_sha256);
+                }
                 Some(Details::DevOsActionReconciled(x)) => {
                     let p = f.m("details.dev_os_action_reconciled");
                     if let Some(c) = &x.common {

@@ -1419,6 +1419,22 @@ details_schema = "audit-event.v1.proto#DepStorageWebhookFileInstalled"
 owner_seam     = "SEAM-19"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-17 INV-MGT-13 (no secret in audit); SEAM-19 §3.6 (root effects through typed helper requests); operator ruling on CP-001 (webhook CA and key delivery is a product route)"
 
+# CP-001 / S4.23 T2 (b) P2 (code 0x000A000F and MGT audit_code 163 from the XO number register, 23 Nov 2026): the agent
+# relaunched nv-stx-storage by itself because an applied desired configuration changed storage's values (relaunch on
+# apply, q134: one user step, no operator restart). Written by the agent as its own J1 batch after the helper executed
+# the relaunch's restart. `action` 163; actor the system (the agent); target the node (resource_kind storage_launch).
+# Details the reason (1 config_applied), the effective generation storage ran before and the one the relaunch
+# installed, and the SHA-256 of the new storage values' canonical bytes (empty when the document has no storage entry):
+# digests only, never a value.
+[[kind]]
+code           = 0x000A000F
+name           = "dep.storage.relaunched"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#DepStorageRelaunched"
+owner_seam     = "SEAM-19"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-19 §3.10 (+1 per rendered change), §3.7 (a fresh token per launch); SEAM-17 INV-MGT-13 (no secret in audit); q134 (XO 23 Nov 2026: relaunch on apply, no operator restart)"
+
 # MASTER_PLAN §9.4.19 task 1, slice 1 (nv-stx3's ruling R3, 7 November 2026): the card-side record of `POST
 # /v1/system/console-bindings`, written by the agent in the register batch beside the pending 0x8021 binding and its
 # 0x8023 console_pairing claim. The first CON row; `action` 10 = system.console_bindings.create (SEAM-17 MGT

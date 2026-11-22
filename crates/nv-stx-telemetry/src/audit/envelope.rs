@@ -342,6 +342,7 @@ const DETAILS: Shape = Shape {
         (kinds::DEP_UPGRADE_STARTED, &MGT_MEMBER),
         (kinds::DEP_UPGRADE_SETTLED, &MGT_MEMBER),
         (kinds::DEP_STORAGE_WEBHOOK_FILE_INSTALLED, &MGT_MEMBER),
+        (kinds::DEP_STORAGE_RELAUNCHED, &MGT_MEMBER),
         (kinds::DEV_OS_ACTION_RECONCILED, &MGT_MEMBER),
         (kinds::MGT_CLAIM_RENEWED, &MGT_MEMBER),
         (kinds::MGT_LOCAL_ONLY_REFUSED, &MGT_MEMBER),
@@ -498,6 +499,7 @@ fn member_number(d: &Details) -> u32 {
         Details::DepUpgradeStarted(_) => kinds::DEP_UPGRADE_STARTED,
         Details::DepUpgradeSettled(_) => kinds::DEP_UPGRADE_SETTLED,
         Details::DepStorageWebhookFileInstalled(_) => kinds::DEP_STORAGE_WEBHOOK_FILE_INSTALLED,
+        Details::DepStorageRelaunched(_) => kinds::DEP_STORAGE_RELAUNCHED,
         Details::DevOsActionReconciled(_) => kinds::DEV_OS_ACTION_RECONCILED,
         Details::MgtClaimRenewed(_) => kinds::MGT_CLAIM_RENEWED,
         Details::MgtLocalOnlyRefused(_) => kinds::MGT_LOCAL_ONLY_REFUSED,
@@ -1507,6 +1509,19 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(
                 (1..=MAX_WEBHOOK_FILE_BYTES).contains(&m.content_len),
                 "details.content_len",
+            )
+        }
+        // CP-001 / S4.23 T2 (b) P2: the reason, the effective generations and the new values' digest, never a value
+        Details::DepStorageRelaunched(m) => {
+            common_ok(m.common.as_ref())?;
+            ensure(m.reason == 1, "details.reason")?;
+            ensure(
+                m.to_generation >= m.from_generation,
+                "details.to_generation",
+            )?;
+            ensure(
+                m.values_sha256.is_empty() || m.values_sha256.len() == 32,
+                "details.values_sha256",
             )
         }
         // S2.12, per SEAM-17 §3.18.7: the session, the action, the command and the body's digest, never the body

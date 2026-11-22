@@ -364,6 +364,7 @@ message AuditDetails {
     DepUpgradeStarted dep_upgrade_started = 655370;                   // 0x000A000A, SEAM-19
     DepUpgradeSettled dep_upgrade_settled = 655373;                   // 0x000A000D, SEAM-19
     DepStorageWebhookFileInstalled dep_storage_webhook_file_installed = 655374; // 0x000A000E, SEAM-19 (CP-001 P1)
+    DepStorageRelaunched dep_storage_relaunched = 655375;             // 0x000A000F, SEAM-19 (CP-001 P2)
     DevOsActionReconciled dev_os_action_reconciled = 655372;          // 0x000A000C, SEAM-17 (S2.12)
     ConBindingRequested con_binding_requested = 720897;               // 0x000B0001, SEAM-23
     ConBindingActivated con_binding_activated = 720898;               // 0x000B0002, SEAM-23
@@ -978,6 +979,20 @@ message DepStorageWebhookFileInstalled {
   uint32 kind = 3;                              // 1 key, 2 trust_anchor
   bytes sha256 = 4;                             // 32 B, SHA-256 of the content
   uint64 content_len = 5;                       // 1-65,536, the content's length in bytes
+}
+
+// dep.storage.relaunched (CP-001 / S4.23 T2 (b) P2): the agent relaunched nv-stx-storage by itself because an applied
+// desired configuration changed storage's values (relaunch on apply, q134). The reason, the effective generations and
+// the new values' digest only: never a value, a path or the instance token.
+message DepStorageRelaunched {
+  MgtCommon common = 1;                         // required
+  uint32 reason = 2;                            // 1 config_applied
+  uint64 from_generation = 3;                   // the effective generation (services/storage/effective-<g>.json)
+                                                // storage ran before; 0 when none was installed
+  uint64 to_generation = 4;                     // the effective generation the relaunch installed (>= from; equal
+                                                // when the document has no storage entry, 0 when none ever was)
+  bytes values_sha256 = 5;                      // 32 B, SHA-256 of the new storage values' canonical bytes; empty
+                                                // when the applied document has no storage entry
 }
 
 // dev.os_action.reconciled (S2.12): one SSH/OS evidence item imported through POST /local/v1/audit/external-evidence
