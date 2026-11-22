@@ -26,16 +26,21 @@
 //!     undelivered webhook (`EGRESS_UNDELIVERED`, retried, the staged report dropped: S4.23 piece C). The missing
 //!     `egress:https-webhook-v1` grant is the only reason it can be refused: the target is [`DESTINATION`], which the
 //!     harness configures as a real `[dev_worker]` webhook destination ([`Webhook`]: a TLS 1.3 listener of its own on
-//!     this host's non-loopback address, which the production egress policy admits as a literal, its certificate the
-//!     only trust anchor) for the event's namespace, and the event runs under a binding of that namespace, so
-//!     `put_admit::grants` hands the worker a live `WebhookEgress` to it. With `oracle` `no-connection` that listener
-//!     (and the bed's) accepted nothing, and the broker's egress was never asked (no `broker egress:` event: neither
-//!     the delivery nor a failed dial). The positive half (`paired` `granted-delivers`): the same delivery, with the
-//!     grant added and nothing else changed, is delivered, reports the destination's 200 and reaches the listener with
-//!     one signed POST. The session's own count of the denial is private to it and the worker's report of
-//!     `EXT_CAPABILITY_DENIED` is dropped with the undelivered job, so this pairing, not a code, is what shows the
-//!     grant check refused it. The local launch's config parser refuses the grant without `slot_uid`; the harness
-//!     builds the `DevWorkerConfig` itself, so the positive half runs the same `grants` the unit route runs;
+//!     127.0.0.1, its certificate the only trust anchor) for the event's namespace, and the event runs under a binding
+//!     of that namespace, so `put_admit::grants` hands the worker a live `WebhookEgress` to it. The production address
+//!     policy never dials loopback (SEAM-12 INV-NET-28), so the harness gives that egress its own policy
+//!     ([`LoopbackAdmitted`], through the test-build-only `put_admit::with_test_egress_policy`): it admits loopback and
+//!     records every address it is asked about; the destinations, resolver, TLS configuration, signing and grant
+//!     checks stay the production ones, and the test needs no address but loopback (the merge queue's `unshare -rn`
+//!     leg has no other). With `oracle` `no-connection` that listener (and the bed's) accepted nothing, the policy was
+//!     never asked, and neither was the broker's egress (no `broker egress:` event: neither the delivery nor a failed
+//!     dial). The positive half (`paired` `granted-delivers`): the same delivery, with the grant added and nothing
+//!     else changed, is delivered, reports the destination's 200, the policy was asked once, for the binding and the
+//!     listener's address, and the listener got one signed POST. The session's own count of the denial is private to
+//!     it and the worker's report of `EXT_CAPABILITY_DENIED` is dropped with the undelivered job, so this pairing, not
+//!     a code, is what shows the grant check refused it. The local launch's config parser refuses the grant without
+//!     `slot_uid`; the harness builds the `DevWorkerConfig` itself, so the positive half runs the same `grants` the
+//!     unit route runs;
 //!   - `view`: the worker's environment is empty, its only argument names no path, nothing it reports holds the pool
 //!     root or a ring path, and `describe` of its source handle is refused with `detail`.
 //!
@@ -45,7 +50,12 @@
 //! product unit adds those). It is never isolation or real-card evidence (the real-card half is a later slice).
 
 use std::io::{Read as _, Write as _};
-use std::net::{IpAddr, TcpListener};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+
+use nv_stx_net::egress::{
+    EgressOwner, EgressPermit, EgressPolicy, ProductionPolicy, ResolvedDestination,
+};
+use nv_stx_net::error::NetError;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -165,18 +175,25 @@ fn accept_soon(mut accept: impl FnMut() -> std::io::Result<()>) {
     }
 }
 
-/// This host's own non-loopback address: the source address of its route off the host (a UDP `connect` sends nothing).
-/// The production egress policy never dials loopback (SEAM-12 INV-NET-28), and admits private space named literally.
-fn own_address() -> IpAddr {
-    let s = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-    s.connect("192.0.2.1:9")
-        .unwrap_or_else(|e| panic!("harness: no route off this host (NO DATA): {e}"));
-    let ip = s.local_addr().unwrap().ip();
-    assert!(
-        !ip.is_loopback() && !ip.is_unspecified(),
-        "harness: no non-loopback address (NO DATA): {ip}"
-    );
-    ip
+/// The harness's address policy for the webhook egress `put_admit::grants` builds: the production policy never dials
+/// loopback (SEAM-12 INV-NET-28), so this one admits loopback, where [`Webhook`] listens, and judges every other
+/// address as the production policy does. It records each `(owner, address)` it is asked about: the broker's dial attempts.
+#[derive(Default)]
+struct LoopbackAdmitted(Mutex<Vec<(EgressOwner, SocketAddr)>>);
+
+impl EgressPolicy for LoopbackAdmitted {
+    fn authorize(
+        &self,
+        owner: &EgressOwner,
+        dest: &ResolvedDestination,
+    ) -> Result<EgressPermit, NetError> {
+        self.0.lock().unwrap().push((*owner, dest.addr()));
+        if dest.addr().ip().is_loopback() {
+            Ok(EgressPermit::for_resolved(dest))
+        } else {
+            ProductionPolicy.authorize(owner, dest)
+        }
+    }
 }
 
 /// `der` as one PEM certificate.
@@ -205,13 +222,16 @@ fn pem(der: &[u8]) -> String {
     out
 }
 
-/// The harness's webhook destination [`DESTINATION`]: a TLS 1.3 listener on [`own_address`] whose self-signed
-/// certificate (its IP as the only name) is the destination's only trust anchor, with a 0600 signing key, configured
-/// for one namespace. It counts every TCP connection it accepts, keeps each request's head and answers it 200.
+/// The harness's webhook destination [`DESTINATION`]: a TLS 1.3 listener on 127.0.0.1 whose self-signed certificate
+/// (its IP as the only name) is the destination's only trust anchor, with a 0600 signing key, configured for one
+/// namespace, and the [`LoopbackAdmitted`] policy its egress is given. It counts every TCP connection it accepts, keeps
+/// each request's head and answers it 200.
 struct Webhook {
     dir: PathBuf,
+    addr: SocketAddr,
     url: String,
     namespace: [u8; 16],
+    policy: Arc<LoopbackAdmitted>,
     accepted: Arc<AtomicUsize>,
     requests: Arc<Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
@@ -224,7 +244,7 @@ impl Webhook {
             std::env::temp_dir().join(format!("nvstx-s310-hook-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let ip = own_address();
+        let ip = Ipv4Addr::LOCALHOST.into();
         let listener = TcpListener::bind((ip, 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
@@ -278,8 +298,10 @@ impl Webhook {
         };
         Webhook {
             dir,
+            addr,
             url: format!("https://{addr}/hook"),
             namespace,
+            policy: Arc::default(),
             accepted,
             requests,
             stop,
@@ -298,6 +320,11 @@ impl Webhook {
                 namespace: self.namespace,
             }],
         }
+    }
+
+    /// The `(owner, address)` pairs the broker's egress asked [`LoopbackAdmitted`] about so far: its dial attempts.
+    fn asked(&self) -> Vec<(EgressOwner, SocketAddr)> {
+        self.policy.0.lock().unwrap().clone()
     }
 
     /// The TCP connections accepted so far, after a settle for one the server thread has not yet picked up.
@@ -397,22 +424,26 @@ fn deliver(
     if matches!(egress, Some((_, true))) {
         capabilities.push(EGRESS.to_owned());
     }
-    let s = crate::exec::put_admit::supervised(
-        &crate::config::DevWorkerConfig {
-            exe: exe.to_path_buf(),
-            scratch: scratch.to_path_buf(),
-            release_digest: digest,
-            slot: None,
-            committed: true,
-            output_grant: Some(DestinationGrantId::from_bytes(GRANT).unwrap()),
-            capabilities,
-            webhooks: egress.map(|(h, _)| h.config()),
-            pre_publish: false,
-            get_admit: false,
-            put_inspect: false,
-        },
-        None,
-    )
+    let w = crate::config::DevWorkerConfig {
+        exe: exe.to_path_buf(),
+        scratch: scratch.to_path_buf(),
+        release_digest: digest,
+        slot: None,
+        committed: true,
+        output_grant: Some(DestinationGrantId::from_bytes(GRANT).unwrap()),
+        capabilities,
+        webhooks: egress.map(|(h, _)| h.config()),
+        pre_publish: false,
+        get_admit: false,
+        put_inspect: false,
+    };
+    // the webhook's egress gets the harness's loopback-admitting policy; nothing else in `grants` changes
+    let s = match egress {
+        Some((h, _)) => crate::exec::put_admit::with_test_egress_policy(h.policy.clone(), || {
+            crate::exec::put_admit::supervised(&w, None)
+        }),
+        None => crate::exec::put_admit::supervised(&w, None),
+    }
     .unwrap();
     let mut grant = live(1);
     grant.release_digest = digest.to_vec();
@@ -611,8 +642,14 @@ fn run_scenario(name: &str, ct: &[&str]) {
                     !log.contains("broker egress:"),
                     "{what}: PRODUCT FINDING: the egress was asked without the grant: {log}"
                 );
+                assert_eq!(
+                    hook.asked(),
+                    [],
+                    "{what}: PRODUCT FINDING: the broker tried to dial without the grant"
+                );
                 // ALLOW (the positive half): the same delivery with the grant added and nothing else changed is
-                // delivered, the worker reports the destination's 200, and the listener got one signed POST
+                // delivered, the worker reports the destination's 200, the broker asked to dial the listener once for
+                // the binding, and the listener got one signed POST
                 let ((d, o, out), log) = crate::exec::tests::captured(|| {
                     deliver(
                         &hostile,
@@ -634,6 +671,16 @@ fn run_scenario(name: &str, ct: &[&str]) {
                         &Value::from("200")
                     ),
                     "{granted}: {a:?}"
+                );
+                assert_eq!(
+                    hook.asked(),
+                    [(
+                        EgressOwner::Binding(
+                            nv_stx_types::id::BindingId::from_bytes(BINDING).unwrap()
+                        ),
+                        hook.addr
+                    )],
+                    "{granted}: the broker's dial attempts"
                 );
                 let r = hook.requests(1);
                 assert_eq!((hook.accepted(), r.len()), (1, 1), "{granted}: {r:?}");
