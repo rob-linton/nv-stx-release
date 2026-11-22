@@ -226,7 +226,8 @@ fn pack_kind_core_from_a_dist_is_refused_and_names_package_core() {
     assert!(
         err.contains("(validation_failed)")
             && err.contains("payload/*.deb")
-            && err.contains("cargo xtask package-core --nvx"),
+            && err.contains("cargo xtask package-core --nvx")
+            && err.contains("--development-only"),
         "{err}"
     );
     assert!(!t.join("nv-stxctl.nvx").exists() && !t.join("nv-stxctl.nvx.json").exists());

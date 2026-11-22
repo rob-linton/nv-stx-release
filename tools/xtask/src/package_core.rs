@@ -11,6 +11,12 @@
 //!
 //! With `--nvx` it also writes the unsigned core `.nvx` around the `.deb` and its signing request (`core_nvx`, SEAM-19
 //! OD-DEP-34 default (a)); signing is never done on a builder (SEAM-19 §3.15).
+//!
+//! With `--development-only` it builds a development core instead: the records may be `dev` profile builds (from a
+//! dirty tree too) and fault point builds (`dev-failpoints`), and the package records `development_only = true` in
+//! `package-core.json` and the core manifest (SEAM-17 §3.18.6), so a production node refuses it (SEAM-19 INV-DEP-11,
+//! verification step 14). Every other rule (one revision, target and profile, `card` class, the base-OS `NEEDED`
+//! allowlist, the byte bindings, the tree binding, the stamps and the §3.16 budgets) is the same.
 
 use crate::util::{Findings, sha256_hex};
 use anyhow::{Context, Result, bail};
@@ -112,6 +118,10 @@ pub struct Opts {
     pub source_date_epoch: u64,
     /// `--nvx`: also write the unsigned core `.nvx` and its signing request (WP-D0-02 task 2).
     pub nvx: Option<crate::core_nvx::NvxOpts>,
+    /// `--development-only`: a development core. It takes `dev` profile records (from a dirty tree too, as `xtask
+    /// dist` allows at that profile) and fault point builds, and is stamped `development_only = true` (SEAM-17
+    /// §3.18.6, SEAM-19 INV-DEP-11), which production admission refuses. Without it the core is a release core.
+    pub development_only: bool,
 }
 
 /// One dist output, read into memory.
@@ -140,8 +150,13 @@ pub fn read_dist(dir: &Path, bin: &str) -> Result<DistOutput> {
     })
 }
 
-/// Every reason the three dist outputs cannot become one core package (empty when they can).
+/// Every reason the three dist outputs cannot become one release core package (empty when they can).
 pub fn check_dists(d: &[DistOutput; 3]) -> Findings {
+    check_dists_as(d, false)
+}
+
+/// [`check_dists`] for a release core (`development_only` false) or a development core (`--development-only`).
+pub fn check_dists_as(d: &[DistOutput; 3], development_only: bool) -> Findings {
     let mut f = Findings::default();
     for ((bin, pkg), o) in CORE_BINARIES.iter().zip(d) {
         let r = &o.record;
@@ -159,9 +174,18 @@ pub fn check_dists(d: &[DistOutput; 3]) -> Findings {
                 "{bin}: an example record is test tooling and is never packaged (SEAM-01 INV-WS-50)"
             ));
         }
-        if r.profile != "release" || r.source.dirty {
+        if development_only {
+            // a development core takes what `xtask dist` builds: a clean release build, or a dev build from any tree
+            if !(r.profile == "dev" || (r.profile == "release" && !r.source.dirty)) {
+                f.err(format!(
+                    "{bin}: a development core takes dev builds or clean release builds (profile {}, dirty {})",
+                    r.profile, r.source.dirty
+                ));
+            }
+        } else if r.profile != "release" || r.source.dirty {
             f.err(format!(
-                "{bin}: the core package takes clean release builds only (profile {}, dirty {})",
+                "{bin}: the core package takes clean release builds only (profile {}, dirty {}); a dev or fault \
+                 point build packs only as a development core (--development-only)",
                 r.profile, r.source.dirty
             ));
         }
@@ -171,16 +195,19 @@ pub fn check_dists(d: &[DistOutput; 3]) -> Findings {
                 r.artifact_class
             ));
         }
-        // S2.13 condition (2), SEAM-17 §3.18.6: the release core is built with dev-failpoints (and every other fault
-        // point feature) OFF; the record's resolved root features are checked here, at the package step, as well as
-        // dist's graph audit, so a record from any build path is refused
+        // SEAM-19 INV-DEP-11: the release core never carries a fault point build (S2.13 condition (2)): it is built
+        // with dev-failpoints and every other fault point feature OFF, checked here on the record's resolved root
+        // features as well as by dist's graph audit, so a record from any build path is refused. `--development-only`
+        // makes a development core instead, which may carry one and is stamped `development_only = true` (SEAM-17
+        // §3.18.6, SEAM-19 §3.14), so production admission refuses it (verification step 14)
         for feat in r
             .features
             .iter()
-            .filter(|x| nv_stx_build::graph::failpoint_feature(x))
+            .filter(|x| !development_only && nv_stx_build::graph::failpoint_feature(x))
         {
             f.err(format!(
-                "{bin}: feature {feat} is resolved; the core package never carries a fault point build"
+                "{bin}: feature {feat} is resolved; the release core never carries a fault point build (a \
+                 development core does: --development-only)"
             ));
         }
         // SEAM-19 INV-DEP-51: the record binds exactly these bytes
@@ -230,6 +257,15 @@ pub fn check_dists(d: &[DistOutput; 3]) -> Findings {
         }
     }
     f
+}
+
+/// The package's `development_only`: `--development-only`, or any of the three records a dev or fault point build
+/// (`nv_stx_package::assemble::is_development_only`, SEAM-17 §3.18.6). A dev or fault point record never yields
+/// `false`, whichever way it reached the package step.
+pub fn is_development_core(d: &[DistOutput; 3], flag: bool) -> bool {
+    d.iter().fold(flag, |acc, o| {
+        nv_stx_package::assemble::is_development_only(&o.record.profile, &o.record.features, acc)
+    })
 }
 
 /// Reads `packaging/rel`, which must be a regular file: a symlink under packaging/ would pull bytes from outside the
@@ -508,7 +544,7 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
         read_dist(&o.dists[1], CORE_BINARIES[1].0)?,
         read_dist(&o.dists[2], CORE_BINARIES[2].0)?,
     ];
-    let mut f = check_dists(&d);
+    let mut f = check_dists_as(&d, o.development_only);
     if f.ok() {
         // the units and fragments are the same revision as the binaries, and the mtime is its time (SEAM-19 §3.16)
         f.extend(tree_binding(
@@ -533,6 +569,7 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
         return Ok(false);
     }
     let a = &d[0].record;
+    let development_only = is_development_core(&d, o.development_only);
     let arch = deb::debian_arch(&a.target).context("target triple")?;
     let version = o.version.clone().unwrap_or_else(|| a.version.clone());
     let spec = DebSpec {
@@ -559,6 +596,7 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
         "package": "nv-stx-core", "version": version, "architecture": arch, "target": a.target,
         "deployment_profile": a.deployment_profile.clone().unwrap_or_else(|| "bluefield".into()),
         "source_revision": a.source.revision, "source_date_epoch": o.source_date_epoch,
+        "development_only": development_only,
         "installed_bytes": rows.iter().map(|(r, b, l)| json!({"row": r, "bytes": b, "budget": l})).collect::<Vec<_>>(),
         "files": files,
     });
@@ -574,7 +612,7 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
     // WP-D0-02 task 2: the core .nvx wraps exactly the .deb written above; it is written before the report, so the
     // report's presence still implies every output
     if let Some(n) = &o.nvx {
-        crate::core_nvx::write(&o.out, &d, &name, &bytes, n)?;
+        crate::core_nvx::write(&o.out, &d, &name, &bytes, n, development_only)?;
     }
     write(
         "package-core.json",
@@ -612,6 +650,7 @@ pub(crate) mod tests {
             version: None,
             source_date_epoch: 0,
             nvx: None,
+            development_only: false,
         };
         let e = run(&s.0, &o)
             .expect_err("PRESERVE: a stamped tree passes the gate and reads the dists");
@@ -822,6 +861,95 @@ pub(crate) mod tests {
             &|d| d[0].record.artifact_kind = Some(ArtifactKind::Example),
             "example record",
         );
+        // the release core's refusals name the development core as the way for a dev or fault point build
+        refuse(
+            &|d| d[1].record.profile = "dev".into(),
+            "a dev or fault point build packs only as a development core (--development-only)",
+        );
+        refuse(
+            &|d| d[0].record.features.push("dev-failpoints".into()),
+            "a development core does: --development-only",
+        );
+    }
+
+    /// The S2.13 fault point build as `xtask dist` makes it at the dev profile: `dev-failpoints` on the agent, every
+    /// record a dev build of one dirty tree.
+    fn dev_failpoint_three() -> [DistOutput; 3] {
+        let mut d = three();
+        for o in &mut d {
+            o.record.profile = "dev".into();
+            o.record.source.dirty = true;
+        }
+        d[0].record.features.push("dev-failpoints".into());
+        d
+    }
+
+    /// SEAM-17 §3.18.6, SEAM-19 INV-DEP-11: `--development-only` takes the S2.13 fault point build. ALLOW: dev,
+    /// dirty, `dev-failpoints` records pass as a development core, and so do clean release records. DENY
+    /// (PRESERVE of the release core): the same fault point records are refused without the flag, for the profile,
+    /// the dirty tree and the feature alike. DENY under the flag: a dirty release record (as `xtask dist` never
+    /// writes one), a profile dist has no such build for, and every other rule (here a revision mismatch and an
+    /// unbound binary) still holds.
+    #[test]
+    fn a_development_core_takes_dev_and_fault_point_builds_and_the_release_core_does_not() {
+        let fp = dev_failpoint_three();
+        let f = check_dists_as(&fp, true);
+        assert!(f.ok(), "ALLOW: {:?}", f.errors);
+        assert!(
+            check_dists_as(&three(), true).ok(),
+            "ALLOW: release records"
+        );
+        let f = check_dists(&fp);
+        for want in [
+            "nv-stx-agent: the core package takes clean release builds only (profile dev, dirty true)",
+            "nv-stx-helper: the core package takes clean release builds only",
+            "nv-stxctl: the core package takes clean release builds only",
+            "nv-stx-agent: feature dev-failpoints is resolved; the release core never carries a fault point build",
+        ] {
+            assert!(
+                f.has(want),
+                "DENY without the flag: want {want:?} in {:?}",
+                f.errors
+            );
+        }
+        let refuse = |edit: &dyn Fn(&mut [DistOutput; 3]), want: &str| {
+            let mut d = dev_failpoint_three();
+            edit(&mut d);
+            let f = check_dists_as(&d, true);
+            assert!(f.has(want), "want {want:?} in {:?}", f.errors);
+        };
+        refuse(
+            &|d| d[2].record.profile = "release".into(),
+            "nv-stxctl: a development core takes dev builds or clean release builds (profile release, dirty true)",
+        );
+        refuse(
+            &|d| d[1].record.profile = "bench".into(),
+            "nv-stx-helper: a development core takes dev builds or clean release builds (profile bench",
+        );
+        refuse(
+            &|d| d[1].record.source.revision = "1".repeat(40),
+            "nv-stx-helper: source revision",
+        );
+        refuse(&|d| d[0].binary.push(0), "nv-stx-agent: binary.sha256");
+    }
+
+    /// The package's `development_only` is never `false` for a dev or fault point record, with or without the flag;
+    /// it is `false` only for clean release records without the flag (the release core).
+    #[test]
+    fn a_dev_or_fault_point_record_is_never_a_release_core() {
+        assert!(
+            !is_development_core(&three(), false),
+            "PRESERVE: the release core"
+        );
+        assert!(is_development_core(&three(), true));
+        assert!(is_development_core(&dev_failpoint_three(), false));
+        assert!(is_development_core(&dev_failpoint_three(), true));
+        let mut d = three();
+        d[2].record.profile = "dev".into();
+        assert!(is_development_core(&d, false), "a dev record");
+        let mut d = three();
+        d[1].record.features.push("failpoints".into());
+        assert!(is_development_core(&d, false), "a fault point record");
     }
 
     #[test]

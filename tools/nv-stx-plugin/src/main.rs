@@ -382,7 +382,7 @@ fn require_core_payload<'a>(
     Err(Failure::invalid(format!(
         "a core artifact carries exactly one payload/*.deb and this package has {debs}: the root updater would \
          refuse it; build the core .nvx with `cargo xtask package-core --nvx` (from the agent, helper and ctl dist \
-         outputs) instead of `pack --dist ... --kind core`"
+         outputs; add `--development-only` for a dev or fault point core) instead of `pack --dist ... --kind core`"
     )))
 }
 
