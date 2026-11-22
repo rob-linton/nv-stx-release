@@ -539,11 +539,14 @@ fn s432_s4_a_peer_failing_mid_stage_is_abandoned_and_re_placed_once() {
     for e in &eligible {
         health.add_peer(*e);
     }
-    let mut plan = CopyPlan::new(&[
-        CopyTarget::Local([0xEE; 16]),
-        CopyTarget::Peer(node(bad.node)),
-        CopyTarget::Peer(node(good.node)),
-    ])
+    let mut plan = CopyPlan::new(
+        node(COORD),
+        &[
+            CopyTarget::Local([0xEE; 16]),
+            CopyTarget::Peer(node(bad.node)),
+            CopyTarget::Peer(node(good.node)),
+        ],
+    )
     .unwrap();
     let recs = records();
     let sc = scope();
@@ -611,10 +614,13 @@ fn s432_s4_a_peer_failing_mid_stage_is_abandoned_and_re_placed_once() {
             .collect(),
         dials: Vec::new(),
     };
-    let mut plan = CopyPlan::new(&[
-        CopyTarget::Local([0xEE; 16]),
-        CopyTarget::Peer(node(lone_bad.node)),
-    ])
+    let mut plan = CopyPlan::new(
+        node(COORD),
+        &[
+            CopyTarget::Local([0xEE; 16]),
+            CopyTarget::Peer(node(lone_bad.node)),
+        ],
+    )
     .unwrap();
     let mut health = PeerHealth::new(Tuning::default());
     health.add_peer(node(lone_bad.node));
@@ -673,10 +679,13 @@ fn s432_s4_an_open_breaker_keeps_the_peer_out_of_later_puts() {
     let mut mint = mint_on(allocs(&[&bad, &good]));
     for put in 0..4 {
         conn.dials.clear();
-        let mut plan = CopyPlan::new(&[
-            CopyTarget::Local([0xEE; 16]),
-            CopyTarget::Peer(node(bad.node)),
-        ])
+        let mut plan = CopyPlan::new(
+            node(COORD),
+            &[
+                CopyTarget::Local([0xEE; 16]),
+                CopyTarget::Peer(node(bad.node)),
+            ],
+        )
         .unwrap();
         let out = stage_peer_slots(
             &mut plan,
@@ -739,8 +748,11 @@ fn s432_s4_a_needs_s2b_probe_does_not_wedge_a_half_open_peer() {
     big.payload_sha256 = sha(&big.payload);
     big.logical_length = big.payload.len() as u64;
     for (recs, want_held) in [(vec![big], false), (records(), true)] {
-        let mut plan =
-            CopyPlan::new(&[CopyTarget::Local([0xEE; 16]), CopyTarget::Peer(p)]).unwrap();
+        let mut plan = CopyPlan::new(
+            node(COORD),
+            &[CopyTarget::Local([0xEE; 16]), CopyTarget::Peer(p)],
+        )
+        .unwrap();
         let out = stage_peer_slots(
             &mut plan,
             &eligible,
