@@ -335,3 +335,280 @@ async fn s48_publication_refuses_a_compressed_record_outside_its_bucket() {
         .unwrap_err();
     assert_eq!(e.code(), err::ERR_INTERNAL);
 }
+
+/// S6.21 T1: the TLV type of a one-sync carrier's commit mark.
+#[cfg(feature = "object-meta")]
+const META: u16 = nv_stx_format::object_meta::TLV_OBJECT_META;
+
+/// S6.21 T1: a written record's representation, logical length and stored length.
+#[cfg(feature = "object-meta")]
+type Shape = (Representation, u64, u64);
+
+/// S6.21 T1: PUTs `b` one-sync into `ctx`'s compressed bucket with `codec`. The session holds its one record (a
+/// one-record body) or its last one (2..=16 records), hands it over, and it is written with a commit mark; the body is
+/// then published into `md`. Returns the receipts in object order and the `write_records` calls made before the
+/// carrier's.
+#[cfg(feature = "object-meta")]
+async fn put_one_sync(
+    ctx: &Arc<RequestContext>,
+    md: &Mem,
+    store: &RoundTripStore,
+    b: &[u8],
+    codec: Arc<dyn RecordCodec>,
+) -> (Vec<DurabilityReceipt>, usize) {
+    let put = put_req(b.len() as u64);
+    let mut s =
+        PutSession::begin_compressed(ctx, store, scope(2), &put, &LIMITS, lease(), codec).unwrap();
+    let holds = if s.planned() == 1 {
+        s.defer_single_record()
+    } else {
+        s.defer_last_record()
+    };
+    assert!(
+        holds,
+        "a compressed body of {} records is held",
+        s.planned()
+    );
+    let mut ids = Counter(0);
+    for w in b.chunks(1000) {
+        s.write(w, &mut ids).await.unwrap();
+    }
+    let (mut ready, held) = s.finish_deferred().unwrap();
+    let held = held.expect("the held record is handed over");
+    let before = store.calls.lock().unwrap().len();
+    let carrier = RecordId::from_bytes([0x77; 16]).unwrap();
+    let r = held.write(carrier, Some(b"meta".to_vec())).await.unwrap();
+    ready.push_deferred_receipt(r).unwrap();
+    let sha = *ready.sha256().unwrap();
+    let v = ready
+        .verdict(commit(), [0x5A; 16], b.len() as u64, &sha)
+        .unwrap();
+    publish(md, &publish_req(ctx, &put, &ready, &v))
+        .await
+        .unwrap();
+    (ready.receipts().to_vec(), before)
+}
+
+/// ALLOW (S6.21 T1; SEAM-05 owner ruling of 22 November 2026; INV-IO-09, INV-IO-11): a compressed bucket's whole PUT
+/// holds its one record, or its last of three, and writes that held record through the session's codec in ONE
+/// `write_records` call (one fdatasync) that carries the commit mark, after every earlier record; no earlier record
+/// carries a mark, and a one-record body writes nothing before its carrier. The records are the codec's fixed encoding
+/// (the test's oracle: a run is 5 stored bytes; a pattern is `none`, stored == logical), and the same as the two-sync
+/// path's for the same body, representation, lengths and stored bytes alike. Published, the body reads back byte for
+/// byte with the codec, digest verified.
+#[cfg(feature = "object-meta")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s621_a_compressed_put_is_held_one_sync_and_writes_what_two_sync_writes() {
+    let compressed = Representation {
+        compression: LZ4_V3,
+        ..RAW
+    };
+    let cases: [(&str, Vec<u8>, Vec<Shape>); 3] = [
+        (
+            "one compressible record",
+            vec![b'q'; 4096],
+            vec![(compressed, 4096, 5)],
+        ),
+        (
+            "one incompressible record",
+            body(4096),
+            vec![(RAW, 4096, 4096)],
+        ),
+        (
+            "three records, the held last one compressible",
+            mixed_body(),
+            vec![
+                (compressed, 4096, 5),
+                (RAW, 4096, 4096),
+                (compressed, 1000, 5),
+            ],
+        ),
+    ];
+    let codec = || Arc::new(RunCodec { poison: false }) as Arc<dyn RecordCodec>;
+    let shape = |rs: &[DurabilityReceipt]| -> Vec<Shape> {
+        rs.iter()
+            .map(|r| (r.representation, r.logical_length, r.stored_length))
+            .collect()
+    };
+    let stored = |s: &RoundTripStore, rs: &[DurabilityReceipt]| -> Vec<Vec<u8>> {
+        let recs = s.recs.lock().unwrap();
+        rs.iter()
+            .map(|r| recs[r.record_id.as_bytes()].1.clone())
+            .collect()
+    };
+    for (name, b, want) in cases {
+        let ctx = context_with(compressed_bucket(LZ4_V3), TrustClass::TrustedInfrastructure);
+        let md = Mem::default();
+        let store = Arc::new(RoundTripStore::default());
+        let (receipts, before) = put_one_sync(&ctx, &md, &store, &b, codec()).await;
+        assert_eq!(shape(&receipts), want, "{name}");
+        let calls = store.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), before + 1, "{name}: the carrier is one write");
+        let last = receipts.last().unwrap().record_id;
+        assert!(
+            matches!(&calls[before][..], [(id, tlvs)] if *id == last && tlvs.contains(&META)),
+            "{name}: the held record alone carries the mark: {calls:?}"
+        );
+        assert!(
+            calls[..before]
+                .iter()
+                .flatten()
+                .all(|(_, t)| !t.contains(&META)),
+            "{name}: earlier records carry no mark"
+        );
+        if receipts.len() == 1 {
+            assert_eq!(before, 0, "{name}: nothing is written before the carrier");
+        }
+        // the two-sync path's records for the same body
+        let store2 = RoundTripStore::default();
+        let receipts2 = put_compressed(&ctx, &Mem::default(), &store2, &b, codec()).await;
+        assert_eq!(shape(&receipts2), want, "{name}: two-sync");
+        assert!(
+            stored(&store, &receipts) == stored(&store2, &receipts2),
+            "{name}: the one-sync records' stored bytes are the two-sync ones'"
+        );
+        let engine = engine_over(&md, &store);
+        assert!(engine.set_record_codec(codec()));
+        let (bytes, failure, check) = drain(&engine, &ctx, None).await;
+        assert!(failure.is_none(), "{name}: {failure:?}");
+        assert!(bytes == b, "{name}: {} bytes back", bytes.len());
+        assert_eq!(check, Some(PayloadCheck::DigestVerified), "{name}");
+    }
+}
+
+/// PRESERVE (S6.21 T1 scope, compression only): a sealed session never holds a carrier, neither its one record nor its
+/// last of three (encryption stays two-sync; its carrier would be keyed); a compressed body over one page (a stream
+/// lane) is never held as a chain, nor its records; a raw session's one record is still held, nothing written.
+#[cfg(feature = "object-meta")]
+#[test]
+fn s621_sealed_sessions_and_compressed_chains_are_never_held() {
+    for len in [100u64, 3 * 4096] {
+        let ctx = encrypted_ctx();
+        let st = MemStore::default();
+        let mut s = PutSession::begin_sealed(
+            &ctx,
+            &st,
+            scope(2),
+            &put_req(len),
+            &LIMITS,
+            lease(),
+            Box::new(XorSealer::default()),
+        )
+        .unwrap();
+        assert!(
+            !s.defer_single_record(),
+            "{len}: a sealed record is never held"
+        );
+        assert!(!s.defer_last_record(), "{len}: nor a sealed last record");
+        assert!(st.0.lock().unwrap().payloads.is_empty());
+    }
+    let ctx = context_with(compressed_bucket(LZ4_V3), TrustClass::TrustedInfrastructure);
+    let st = MemStore::default();
+    let mut s = PutSession::begin_compressed(
+        &ctx,
+        &st,
+        scope(2),
+        &put_req(17 * 4096 + 1),
+        &LIMITS,
+        lease(),
+        Arc::new(RunCodec { poison: false }),
+    )
+    .unwrap();
+    assert!(s.stream().is_some(), "harness: a body over one page");
+    let ids = (0..chunk_count(s.planned()))
+        .map(|i| {
+            let i = u8::try_from(i).unwrap();
+            ChunkIds {
+                commit_id: CommitId::from_bytes([0x61 + i; 16]).unwrap(),
+                manifest_id: ManifestId::from_bytes([0x71 + i; 16]).unwrap(),
+            }
+        })
+        .collect();
+    assert!(!s.defer_chained(ids), "a compressed chain is never held");
+    assert!(!s.defer_single_record() && !s.defer_last_record());
+    // PRESERVE: a raw session's one record is held as before
+    let ctx = context();
+    let st = MemStore::default();
+    let mut s = PutSession::begin(&ctx, &st, scope(2), &put_req(100), &LIMITS, lease()).unwrap();
+    assert!(s.defer_single_record());
+    assert!(st.0.lock().unwrap().payloads.is_empty());
+}
+
+/// [`RunCodec`]'s encoding, failing (`CodecError::Encode`) for a record shorter than 4096 bytes.
+#[cfg(feature = "object-meta")]
+struct ShortFails;
+
+#[cfg(feature = "object-meta")]
+impl RecordCodec for ShortFails {
+    fn tag(&self) -> ReprTag {
+        LZ4_V3
+    }
+    fn encode(&self, plain: &[u8]) -> Result<Encoded, CodecError> {
+        if plain.len() < 4096 {
+            return Err(CodecError::Encode);
+        }
+        RunCodec { poison: false }.encode(plain)
+    }
+    fn decode(&self, tag: ReprTag, stored: &[u8], out: &mut [u8]) -> Result<(), CodecError> {
+        RunCodec { poison: false }.decode(tag, stored, out)
+    }
+}
+
+/// DENY (S6.21 T1; SEAM-05 INV-IO-09): a held record whose codec fails is refused (`ERR_INTERNAL`) when the session
+/// hands it over, before any carrier is written: a one-record body writes nothing at all, and a two-record body only its
+/// earlier record, which no mark names. It is never written raw in the codec's place. DENY: with no codec, a compressed
+/// bucket's whole PUT session is refused before any write, so nothing is ever held.
+#[cfg(feature = "object-meta")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s621_a_held_record_whose_codec_fails_is_refused_before_its_carrier_is_written() {
+    let ctx = context_with(compressed_bucket(LZ4_V3), TrustClass::TrustedInfrastructure);
+    let cases = [
+        ("one record", vec![b'z'; 1000], 0usize),
+        (
+            "two records",
+            [vec![b'a'; 4096], vec![b'b'; 1000]].concat(),
+            1,
+        ),
+    ];
+    for (name, b, written) in cases {
+        let store = RoundTripStore::default();
+        let put = put_req(b.len() as u64);
+        let mut s = PutSession::begin_compressed(
+            &ctx,
+            &store,
+            scope(2),
+            &put,
+            &LIMITS,
+            lease(),
+            Arc::new(ShortFails),
+        )
+        .unwrap();
+        let holds = if s.planned() == 1 {
+            s.defer_single_record()
+        } else {
+            s.defer_last_record()
+        };
+        assert!(holds, "{name}");
+        let mut ids = Counter(0);
+        for w in b.chunks(1000) {
+            s.write(w, &mut ids).await.unwrap();
+        }
+        let Err(e) = s.finish_deferred() else {
+            panic!("{name}: a record the codec failed was handed over");
+        };
+        assert_eq!(e.code(), err::ERR_INTERNAL, "{name}");
+        let calls = store.calls.lock().unwrap().clone();
+        assert_eq!(calls.iter().flatten().count(), written, "{name}: {calls:?}");
+        assert!(
+            calls.iter().flatten().all(|(_, t)| !t.contains(&META)),
+            "{name}: no carrier"
+        );
+        assert_eq!(store.recs.lock().unwrap().len(), written, "{name}");
+    }
+    // no codec: the plain whole-PUT session of a compressed bucket is refused before any write
+    let st = MemStore::default();
+    let e = PutSession::begin_object(&ctx, &st, scope(2), &put_req(1000), &LIMITS, lease())
+        .unwrap_err();
+    assert_eq!(e.code(), err::ERR_UNSUPPORTED);
+    assert!(st.0.lock().unwrap().payloads.is_empty());
+}
