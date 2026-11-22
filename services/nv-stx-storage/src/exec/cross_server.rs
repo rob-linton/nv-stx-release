@@ -405,5 +405,4 @@ impl ResolvedPlacement {
 }
 
 #[cfg(test)]
-#[path = "cross_server_tests.rs"]
 mod tests;
