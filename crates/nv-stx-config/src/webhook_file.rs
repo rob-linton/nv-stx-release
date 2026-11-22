@@ -40,8 +40,15 @@ pub const WEBHOOK_DIR: &str = "/var/lib/nv-stx/services/storage/webhook";
 /// The directory, below the agent's StateDirectory (`/var/lib/nv-stx/agent`, 0700 `nvstx-agent`), where the agent
 /// stages a file's content for the helper, as `<sha256 hex>`.
 pub const STAGED_DIR: &str = "/var/lib/nv-stx/agent/webhook-staged";
+/// [`STAGED_DIR`]'s last component, below the agent's state root (the helper walks `var/lib/nv-stx`, `agent`, then
+/// this, each beneath its parent's descriptor).
+pub const STAGED_LEAF: &str = "webhook-staged";
+/// [`WEBHOOK_DIR`]'s components below `/var/lib/nv-stx`, in order: the helper walks them beneath descriptors.
+pub const WEBHOOK_COMPONENTS: [&str; 3] = ["services", "storage", "webhook"];
 /// The role unit whose account owns every webhook file (`core_layout::role_account`).
 pub const STORAGE_UNIT: &str = "nv-stx-storage.service";
+/// The one service with webhook files: the helper request's `service` (`install_webhook_file`).
+pub const SERVICE: &str = "storage";
 /// The longest name.
 pub const MAX_NAME: usize = 64;
 /// The shortest signing key (the webhook signer's `KEY_MIN`).

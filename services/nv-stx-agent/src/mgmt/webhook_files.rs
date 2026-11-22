@@ -52,8 +52,6 @@ pub(crate) const ACTION_WEBHOOK_FILES_PUT: u32 = 162;
 const REPLAYS: usize = 64;
 
 /// What the privileged step came to.
-// constructed by the helper's `install_webhook_file` client (the same change's helper part)
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Installed {
     /// The helper wrote the file.
@@ -134,8 +132,6 @@ pub(crate) fn check_content(kind: WebhookFileKind, content: &[u8]) -> Result<(),
 impl WebhookFiles {
     /// The deliveries over `journal`, staging below `staged_dir`, the files in `webhook_dir`, the privileged step
     /// `install`.
-    // attached by `lifecycle::serve` with the helper's `install_webhook_file` (the same change's helper part)
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(
         journal: Arc<Mutex<dyn Journal>>,
         staged_dir: PathBuf,
@@ -488,6 +484,84 @@ fn installed_audit_record(
     let version = u16::try_from(SCHEMA_VERSION)
         .map_err(|_| CoreAuditError::Codec(AuditCodecError::Invalid("schema_version")))?;
     Ok((crate::journal::store::AUDIT_RECORD, version, bytes))
+}
+
+/// Production [`Install`]: the helper's `install_webhook_file` through the SEAM-19 §3.6 queue, bound to the `0x0045`
+/// record at `journal_seq`, under the persisted development epoch (read under the packages store's mode lock, as every
+/// installation step reads it). A refusal is the helper's registered code (else `DEP_HELPER_REFUSED`); a request
+/// provably never with the helper (systemd refused its start, or it is withdrawn from the queue now) is
+/// `DEP_HELPER_REFUSED`; no result in time, or one that may be with the helper, is an unknown outcome.
+pub(crate) struct HelperInstall {
+    packages: Arc<super::package::PackageHost>,
+}
+
+impl HelperInstall {
+    /// The helper behind `packages`' queue.
+    pub(crate) fn new(packages: Arc<super::package::PackageHost>) -> Self {
+        Self { packages }
+    }
+}
+
+impl Install for HelperInstall {
+    fn install(&self, node: NodeId, journal_seq: u64, record: &WebhookFileDelivery) -> Installed {
+        use nv_stx_config::helper::{self, HelperAction, HelperRequest, Outcome, Waited};
+        use nv_stx_errors::{dep, registry};
+        let p = &self.packages;
+        // SEAM-19 OD-DEP-12: the epoch the helper checks against the persisted one
+        let epoch = match p.install_txn(|t| Ok(t.mode.epoch)) {
+            Ok(e) => e,
+            Err(code) => return Installed::Refused(code),
+        };
+        let Ok(request_id) = nv_stx_types::id::OperationId::generate(
+            &mut super::listener::OsEntropy(aws_lc_rs::rand::SystemRandom::new()),
+        ) else {
+            return Installed::Refused(err::ERR_INTERNAL);
+        };
+        let req = HelperRequest {
+            request_id,
+            node_id: node,
+            journal_seq,
+            expected_development_epoch: epoch,
+            action: HelperAction::InstallWebhookFile {
+                service: wf::SERVICE,
+                name: record.name.clone(),
+                kind: record.kind,
+                sha256: record.sha256,
+            },
+        };
+        let (queue, results, wait) = p.helper();
+        match helper::submit_watched(queue, results, &req, wait, &mut || p.helper_start_refused()) {
+            Ok(Waited::Answered(a)) if a.outcome == Outcome::Executed => Installed::Executed,
+            Ok(Waited::Answered(a)) => {
+                // the helper's registered code only, else its generic refusal
+                let code = a
+                    .code
+                    .as_deref()
+                    .and_then(registry::lookup_name)
+                    .map_or(dep::DEP_HELPER_REFUSED, |e| e.code());
+                tracing::warn!(f.journal_seq = journal_seq, f.request_id = %request_id,
+                    f.transient = a.transient, "webhook file: the helper refused install_webhook_file");
+                Installed::Refused(code)
+            }
+            Ok(Waited::StartRefused(reason)) => {
+                tracing::error!(f.request_id = %request_id, reason = %reason,
+                    "webhook file: the helper's unit could not start; the request was withdrawn");
+                Installed::Refused(dep::DEP_HELPER_REFUSED)
+            }
+            Ok(Waited::NoResult) => Installed::Unknown,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Installed::Unknown,
+            Err(e) => {
+                // SEAM-20 INV-ERR-13: a refusal only when the request is provably not with the helper
+                let withdrawn = std::fs::remove_file(queue.join(req.file_name())).is_ok();
+                tracing::error!(error = %e, withdrawn, "webhook file: the helper request failed");
+                if withdrawn {
+                    Installed::Refused(dep::DEP_HELPER_REFUSED)
+                } else {
+                    Installed::Unknown
+                }
+            }
+        }
+    }
 }
 
 /// The host-journal type `0x0045` fold owner (XO grant: the last record per (name, kind)).

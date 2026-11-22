@@ -802,8 +802,6 @@ impl ClaimHost {
     }
 
     /// The host with its webhook-file deliveries (CP-001 / S4.23 T2 (b) P1).
-    // attached by `lifecycle::serve` with the helper's `install_webhook_file` (the same change's helper part)
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn with_webhook_files(
         mut self,
         files: Option<Arc<super::webhook_files::WebhookFiles>>,
