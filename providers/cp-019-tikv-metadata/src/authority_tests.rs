@@ -2193,6 +2193,7 @@ fn s623_m6a_release_apply_writes_only_over_the_observation() {
                 &ReleaseAudit {
                     head: (&hkey, None),
                     row_at_next: false,
+                    sealed_through: 0,
                     ids: &ids,
                 },
             )
@@ -2358,6 +2359,7 @@ fn s623_m6a_release_rule_is_per_victim_inside_the_transaction() {
             &ReleaseAudit {
                 head: (&hkey, None),
                 row_at_next: false,
+                sealed_through: 0,
                 ids: &ids,
             },
         )
@@ -2560,6 +2562,7 @@ fn s623_m6b1_a_release_and_its_provisional_record_are_one_write_set() {
             &ReleaseAudit {
                 head: (&hkey, head),
                 row_at_next,
+                sealed_through: 0,
                 ids: &ids,
             },
         )
@@ -4010,7 +4013,7 @@ fn s623_m6b2_a_rejoin_writes_one_final_over_its_provisional_or_nothing() {
             (&rkey, Some(&rval)),
             (&lkey, Some(&lval)),
             rows,
-            (&hkey, head.as_deref(), false),
+            (&hkey, head.as_deref(), false, 0),
             &rejoin,
         )
     };

@@ -149,6 +149,7 @@ fn run(
         &ReleaseAudit {
             head: (&hkey, head.as_deref()),
             row_at_next,
+            sealed_through: 0,
             ids: &ids,
         },
     )
