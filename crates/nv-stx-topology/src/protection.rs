@@ -3,18 +3,18 @@
 //! Two pure functions over a snapshot the caller hands in; neither reads a clock, a socket, a lease or any other runtime
 //! state (INV-TOP-46):
 //! - [`check`] is the §3.12 feasibility evaluator, steps 1-4 and 6 (step 5, the metadata quorum verdict, is reported
-//!   `NotEvaluated`, INV-TOP-10). It runs over proposed or received slots, with their pools.
+//!   `NotEvaluated`, INV-TOP-10). It runs over proposed or received slots, with their pools. Step 2 is per policy
+//!   (S4.32 S1e): one slot per server under the max-1 policies, distinct pools within a server under `ec4p2-server1`.
 //! - [`select_copies`] is the copies branch of the S4.32 layout rule (DESIGN §3.2 step 4 under strict distinct
 //!   servers, with the §3.3 rotation) plus its refusal (step 5): `replica3-server1` puts its 3 copies on 3 distinct
-//!   servers or refuses. EC narrowing is deferred (DESIGN §8 MED-1); `ec4p2-server2` is evaluated by [`check`] but
-//!   never selected here.
+//!   servers or refuses. It never selects an EC policy; the EC layouts are [`crate::layout::select_layout`]'s.
 //!
 //! The server binding is [`NodeView::server`](crate::placement::NodeView::server): the coordinator fills it from the
 //! catalog or the bed source, never from a peer's own claim. The eligible set (members with a live peer session and
 //! lease) is the coordinator's input snapshot; a node outside it is never chosen, and the binding of a node in it still
 //! comes from the topology snapshot, not from the set.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nv_stx_types::generation::TopologyGeneration;
 use nv_stx_types::id::{NodeId, ServerId};
@@ -121,6 +121,18 @@ impl ProtectionPolicy {
                 max_slots_per_domain: 1,
                 label: PolicyLabel::NodeOnly,
             }),
+            // S4.32 S1e (q169): three to five servers, at most two pieces per server on distinct pools; one server's
+            // loss removes at most 2 = m pieces
+            ProtectionPolicyId::Ec4p2Server1 => Some(Self {
+                id,
+                revision: CATALOGUE_V1_REVISION,
+                scheme: ProtectionScheme::Ec { k: 4, m: 2 },
+                domain: DomainLevel::Server,
+                tolerated_failures: 1,
+                min_distinct_domains: 3,
+                max_slots_per_domain: 2,
+                label: PolicyLabel::NodeOnly,
+            }),
         }
     }
 
@@ -182,12 +194,18 @@ pub enum Infeasibility {
     /// Step 1: the policy's domain is above `Server` and this snapshot carries no valid rack or site tags, so every
     /// slot is `Unknown` there.
     DomainNotEvaluated,
-    /// Step 2: more than one slot on one server.
+    /// Step 2, under a policy of at most one slot per server: more than one slot on one server.
     SharedServer {
         /// The server.
         server: ServerId,
         /// Its slots.
         slots: usize,
+    },
+    /// Step 2, under a policy of more than one slot per server: the slot names a pool an earlier slot already holds
+    /// (two slots on one server go to two distinct pools).
+    SharedPool {
+        /// The slot.
+        index: u8,
     },
     /// Step 3: fewer distinct domains than the policy's minimum (`Unknown` slots add none).
     TooFewDomains {
@@ -291,6 +309,8 @@ pub fn check(
     // Step 1: resolve every slot to (pool, node, server).
     let mut per_server: BTreeMap<ServerId, usize> = BTreeMap::new();
     let mut unknown = 0usize;
+    let mut pools_seen: BTreeSet<[u8; 16]> = BTreeSet::new();
+    let mut repeated_pools: Vec<u8> = Vec::new();
     for slot in slots {
         let index = slot.index;
         let Some(node) = snapshot.node(&slot.node) else {
@@ -316,7 +336,12 @@ pub fn check(
             _ => why.push(Infeasibility::UnknownPool { index }),
         }
         match node.server {
-            Some(server) => *per_server.entry(server).or_default() += 1,
+            Some(server) => {
+                *per_server.entry(server).or_default() += 1;
+                if !pools_seen.insert(*slot.pool.as_bytes()) {
+                    repeated_pools.push(index);
+                }
+            }
             None => {
                 // SEAM-11 INV-TOP-04: no valid server binding is Unknown, and Unknown counts as SameDomain
                 why.push(Infeasibility::ServerUnknown { index });
@@ -329,16 +354,24 @@ pub fn check(
         why.push(Infeasibility::DomainNotEvaluated);
     }
 
-    // Step 2: every non-dev slot on a distinct server.
-    for (&server, &n) in &per_server {
-        if n > 1 {
-            // SEAM-11 INV-TOP-05: two pools or two nodes in one server never count as independent slots
-            why.push(Infeasibility::SharedServer { server, slots: n });
+    // Step 2, per policy (S4.32 S1e): under at most one slot per server, every non-dev slot on a distinct server;
+    // under more, the slots of one server on distinct pools (their count is step 3's).
+    if policy.max_slots_per_domain <= 1 {
+        for (&server, &n) in &per_server {
+            if n > 1 {
+                // SEAM-11 INV-TOP-05: two pools or two nodes in one server never count as independent slots
+                why.push(Infeasibility::SharedServer { server, slots: n });
+            }
+        }
+    } else {
+        for &index in &repeated_pools {
+            // SEAM-11 INV-TOP-05: two slots on one pool are one slot; the slots a server holds are on distinct pools
+            why.push(Infeasibility::SharedPool { index });
         }
     }
 
     // Step 3: distinct domains and slots per domain at the policy's level (Server: the levels above are refused in
-    // step 1, and step 2 already makes Pool and Node counts one per server).
+    // step 1, and every slot of one server counts against that server, whatever its pool or node).
     if per_server.len() < usize::from(policy.min_distinct_domains) {
         why.push(Infeasibility::TooFewDomains {
             have: per_server.len(),
