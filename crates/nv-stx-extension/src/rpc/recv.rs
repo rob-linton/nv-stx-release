@@ -378,6 +378,42 @@ pub fn read_begin_output_args(body: &[u8]) -> R<BeginOutputArgsView<'_>> {
     Ok(v)
 }
 
+/// The args of host method 0x0010 `catalog_snapshot` (`CatalogSnapshotArgs`), read in place from a `HOST_CALL`'s
+/// `args` (S4.24 slice 1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CatalogArgsView<'a> {
+    /// Field 1, the Job `HandleRef`, borrowed.
+    pub job_handle: &'a [u8],
+    /// Field 2, the op: 1 open, 2 scan, 3 close.
+    pub op: u32,
+    /// Field 3, the snapshot handle, borrowed.
+    pub snapshot_handle: &'a [u8],
+    /// Field 4, a scan's row limit.
+    pub limit: u32,
+    /// As [`HelloView::unknown_critical`].
+    pub unknown_critical: bool,
+}
+
+/// Reads a `CatalogSnapshotArgs` body.
+pub fn read_catalog_args(body: &[u8]) -> R<CatalogArgsView<'_>> {
+    let mut v = CatalogArgsView::default();
+    let mut ext = Extensions::default();
+    let mut c = Cur::new(body);
+    while !c.done() {
+        let (tag, wt) = c.key()?;
+        match tag {
+            1 => v.job_handle = c.bytes(wt)?,
+            2 => v.op = c.uint32(wt)?,
+            3 => v.snapshot_handle = c.bytes(wt)?,
+            4 => v.limit = c.uint32(wt)?,
+            EXTENSIONS => ext.entry(&mut c, RECURSION_LIMIT)?,
+            _ => c.skip(wt, tag, RECURSION_LIMIT)?,
+        }
+    }
+    v.unknown_critical = ext.any_critical();
+    Ok(v)
+}
+
 /// The args of host methods 0x0004 `write_output` (`WriteOutputArgs`) and 0x0005 `finish_output` (`FinishOutputArgs`),
 /// read in place from a `HOST_CALL`'s `args` (S3.2 output methods). Both carry the output handle as field 1; field 2 is
 /// `write_output`'s data or `finish_output`'s SHA-256.

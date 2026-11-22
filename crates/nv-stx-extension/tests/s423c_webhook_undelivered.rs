@@ -82,6 +82,8 @@ fn committed(key: &str) -> bp::CommittedInput {
         user_metadata: BTreeMap::new(),
         source_handle: Vec::new(),
         job_handle: Vec::new(),
+        // the fields S3.9 adds (output_grant, the version fields): this observer reads none of them
+        ..Default::default()
     }
 }
 

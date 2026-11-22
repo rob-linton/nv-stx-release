@@ -188,6 +188,9 @@ pub struct PrincipalRecord {
     #[prost(uint32, tag = "4")]
     pub state: u32,
     /// PrincipalStateGeneration, non-zero: the `Principal(p)` guard of SEAM-14 §3.12, bumped on every state change.
+    /// Rule (SEAM-14, nv-stx7 18 Nov): only a security-relevant change (state, kind, home) bumps it; a future
+    /// `display_name`/`login_name` writer (a rename, fields 6-10) must leave it unchanged, because the `job.requested`
+    /// source-context mint compares it EQUAL to the generation the POST's session was verified at.
     #[prost(uint64, tag = "5")]
     pub state_generation: u64,
 }

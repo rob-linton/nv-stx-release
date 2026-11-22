@@ -101,6 +101,11 @@ message CommittedInput {
   map<string, string> user_metadata = 5;
   bytes source_handle = 6;  // S3.2 describe: this object's Source handle (HandleRef), or empty (see DescribeArgs)
   bytes job_handle = 7;     // S3.4: this delivery's Job handle (HandleRef kind 3), or empty: not a job (see HeartbeatArgs)
+  bytes output_grant = 8;   // S3.9: the 16-byte DestinationGrantId this job's begin_output must name (the host names
+                            // it, the worker never picks it), or empty: no Job handle, or a lease with no output grant
+  uint64 version_seq = 9;   // S3.9 slice 2: the source version's place in its key's version order (SEAM-03
+                            // ObjectVersion.version_seq, >= 1), or 0: unknown
+  uint32 version_kind = 10; // S3.9 slice 2: the source version's PublicVersionKind (1 null, 2 versioned), or 0: unknown
 }
 
 // What an `object.pre-publish` gate sees of the exact candidate (WP-D2-02 slice 1, SEAM-16 §3.9 0x0006, W5 before
@@ -471,5 +476,43 @@ message EgressRequestArgs {
 // 0x0011 egress_request's OK value.
 message EgressRequestValue {
   uint32 status = 1;  // the destination's HTTP status; 2xx is delivered, a 3xx is never followed
+  map<string, Extension> extensions = 100;
+}
+
+// 0x0010 catalog_snapshot (S4.24 slice 1; SEAM-16 §3.12.4, capability catalog.snapshot, job context only): one
+// bounded-lifetime snapshot of the job's own bucket's current objects, read in key order. OPEN pins one metadata
+// timestamp and answers a snapshot handle and its remaining lease; SCAN answers the next page after the last key this
+// handle answered (the cursor is the broker's, never the worker's); CLOSE ends it. The bucket and namespace are the
+// job's (the host mints the read's context for the job's own bucket), never the worker's. The snapshot's lease ends at
+// the earlier of the metadata hold (300 s from OPEN) and the job's lease; a SCAN past it is ERR_SNAPSHOT_EXPIRED with no
+// rows (the host maps either bound to it). At most one snapshot is open per invocation. Refusals: args over 128 bytes or
+// that do not read, an op outside 1..=3, a limit outside 1..=256: EXT_WORKER_RESOURCE_EXCEEDED; a job handle that is not
+// this invocation's, or a snapshot handle this invocation did not open or already closed: EXT_HANDLE_INVALID; a second
+// OPEN while one is open: EXT_WORKER_RESOURCE_EXCEEDED; a host with no catalog: EXT_UNSUPPORTED.
+message CatalogSnapshotArgs {
+  bytes job_handle = 1;       // the Job HandleRef of this invocation
+  uint32 op = 2;              // 1 OPEN, 2 SCAN, 3 CLOSE
+  bytes snapshot_handle = 3;  // 16 bytes (SCAN, CLOSE): the handle OPEN answered
+  uint32 limit = 4;           // SCAN: 1..=256 rows
+  map<string, Extension> extensions = 100;
+}
+
+// One current object of a catalog snapshot (SEAM-03 owner's condition C6: exactly these fields).
+message CatalogEntry {
+  bytes key = 1;              // the object key
+  uint64 logical_length = 2;  // its current version's length
+  bytes etag = 3;             // <= 64 bytes
+  int64 last_modified_ns = 4;
+  uint32 storage_class = 5;
+  map<string, Extension> extensions = 100;
+}
+
+// 0x0010 catalog_snapshot's value: OPEN fills snapshot_handle and expires_in_ms; SCAN fills entries and done; CLOSE is
+// empty.
+message CatalogSnapshotValue {
+  bytes snapshot_handle = 1;          // 16 opaque bytes, meaningful only in this invocation
+  uint64 expires_in_ms = 2;           // the snapshot's remaining lease at OPEN
+  repeated CatalogEntry entries = 3;  // the page, in key order
+  bool done = 4;                      // no entries follow this page
   map<string, Extension> extensions = 100;
 }

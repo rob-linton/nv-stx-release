@@ -939,6 +939,26 @@ def validate_member(name, m):
         else:
             need(False, "details.outcome")
         need(len(m.get("member_id", b"")) in (0, 16), "details.member_id")
+    elif name == "mgt_namespace_job_requested":
+        # S3.9 slice 5: the job, the source's bucket and public versionId (never the object key) and the request
+        # key's 8-byte fingerprint, never the key
+        common_ok(m.get("common"))
+        need(id16(m.get("job_id", b"")), "details.job_id")
+        need(id16(m.get("bucket_id", b"")), "details.bucket_id")
+        v = m.get("source_version_id", "")
+        need(v == "null" or utf8len(v) == 27, "details.source_version_id")
+        need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
+    elif name == "ext_job_requested_minted":
+        # S3.9 slice 5b: ids and closed sets only; a mint names no refusal, a refusal one the enum defines
+        need(id16(m.get("job_id", b"")), "details.job_id")
+        need(id16(m.get("request_audit_event_id", b"")), "details.request_audit_event_id")
+        o, r = m.get("outcome", 0), m.get("refusal", 0)
+        if o == MINT_MINTED:
+            need(r == 0, "details.refusal")
+        elif o == MINT_REFUSED:
+            need(r in MINT_REFUSALS, "details.refusal")
+        else:
+            need(False, "details.outcome")
     elif name == "tel_audit_reserve_tier_changed":
         f, t = m.get("from_tier", 0), m.get("to_tier", 0)
         need(f in (1, 2, 3, 4) and t in (1, 2, 3, 4) and f != t, "details.tier")
@@ -1357,6 +1377,7 @@ K_S3_ALLOWED, K_S3_DENIED = 0x00010001, 0x00010002
 K_SEAL_INTEGRITY, K_PEER_NS_MISMATCH = 0x00010003, 0x00010004  # 0.16
 C2_LOOKUP_CREDENTIAL = 0x0204  # SEAM-08 nvrpc/1: META (2) x 0x100 + LookupCredential (4)
 BUCKET = bytes.fromhex("626b0000000000000000000000000009")
+JOB = bytes.fromhex("6a620000000000000000000000000054")  # S3.9 slice 5: the requested job
 GET_OBJECT = 21  # nv_stx_s3::op::S3OperationId::GetObject
 NODE_SCOPE = {"kind": 2, "node_id": NODE}
 # 0.15
@@ -1463,6 +1484,15 @@ K_MGT_DEV_FAULT, LOCAL_DEVELOPMENT_DISABLE = 0x00070016, 6  # S2.13 PR-3: the ca
 K_BUCKET_INTEGRITY_UPDATED, BUCKET_INTEGRITY_UPDATE = 0x00070017, 125
 # WP-D3-14 task 5: POST /v1/system/kms/unseal-shares's J1 record, action 116 (SEAM-17 MGT audit_code)
 K_KMS_UNSEAL_SHARE_SUBMITTED, SYSTEM_KMS_UNSEAL_SHARES_CREATE = 0x00040002, 116
+# S3.9 slice 5: POST /v1/namespaces/{namespace_id}/jobs's T1 record, action 124 (SEAM-17 MGT audit_code)
+K_NS_JOB_REQUESTED, NAMESPACE_JOBS_CREATE = 0x0007001C, 124
+# S3.9 slice 5b: storage's T1 record of a job.requested job's source-context mint, or of its refusal; action 124, the
+# request the job came from. ExtJobMintOutcome and ExtJobMintRefusal (closed, 0 refused).
+K_JOB_MINTED = 0x00080013
+MINT_MINTED, MINT_REFUSED = 1, 2
+# (B2, nv-stx7's SEAM-14 ruling (a)) 7 = credential gone, 8 = credential changed
+MINT_REFUSALS = (1, 2, 3, 4, 5, 6, 7, 8)
+MINT_REFUSAL_EVENT_TRIMMED = 4
 # S4.2-B: PATCH /v1/tenants/{tenant_id}/limits's T2 record, action 100 (SEAM-17 MGT audit_code); no details message
 K_TENANT_LIMITS_UPDATED, TENANT_LIMITS_UPDATE = 0x00070018, 100
 # S4.2-C: POST /v1/system/role-bindings's T2 record, action 119 (SEAM-17 MGT audit_code); the built-in system.super-admin
@@ -2590,6 +2620,33 @@ def goldens():
         "common": common("namespaces.limits.update", origin=2), "from_generation": 1, "to_generation": 2,
         "key_fingerprint": bytes.fromhex("a1b2c3d401020304")}}
     g["kind-mgt-namespace-limits-updated"] = ev
+    # S3.9 slice 5: storage records a job.requested job over a bucket's versioned source in the request's own
+    # transaction, its T1 record in outbox partition 0; actor the dispatch's principal, target the job; the source by
+    # its bucket and public versionId, never the object key
+    ev = base(84, K_NS_JOB_REQUESTED)
+    ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": dict(profile_ns), "resource_kind": "job", "resource_id": JOB},
+              action=NAMESPACE_JOBS_CREATE, request_id=REQ, trace_id=REQ)
+    ev["details"] = {"mgt_namespace_job_requested": {
+        "common": common("namespaces.jobs.create", origin=2), "job_id": JOB, "bucket_id": BUCKET,
+        "source_version_id": "101h00000000000000000000039", "key_fingerprint": bytes.fromhex("a1b2c3d401020304")}}
+    g["kind-mgt-namespace-job-requested"] = ev
+    # S3.9 slice 5b: storage minted that job's source context (85), or refused the mint because the request's event was
+    # trimmed (86), each in the mint's own transaction; the job and the POST's record by ID only
+    for n, name, outcome, details in (
+            (85, "kind-ext-job-requested-minted", {"succeeded": {}}, {"outcome": MINT_MINTED}),
+            (86, "kind-ext-job-requested-minted-refused", {"failed": {"error_code": "MD_FEED_GAP"}},
+             {"outcome": MINT_REFUSED, "refusal": MINT_REFUSAL_EVENT_TRIMMED})):
+        ev = base(n, K_JOB_MINTED)
+        ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+                  source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+                  actor={"principal": {"principal_id": PRINCIPAL}},
+                  target={"scope": dict(profile_ns), "resource_kind": "job", "resource_id": JOB},
+                  action=NAMESPACE_JOBS_CREATE, outcome=outcome, request_id=b"")
+        ev["details"] = {"ext_job_requested_minted": dict(job_id=JOB, request_audit_event_id=eid(84), **details)}
+        g[name] = ev
     # q143 PR 3: CP-019 sets a bucket's "requires whole SHA-256" setting, its policy generation 1 -> 2, its T1 record the
     # write transaction's own audit.required event in outbox partition 0; actor the dispatch's principal, target the
     # bucket
@@ -3335,6 +3392,26 @@ def refusals(g):
            "Invalid(details.role_id)", lambda e: e["details"][srb].update(role_id=b""))
     mutate("refuse-system-role-binding-first-grant-expiry", "kind-mgt-system-role-binding-created-first",
            "Invalid(details.not_after_ns)", lambda e: e["details"][srb].update(not_after_ns=1))
+    # S3.9 slice 5: a job request record naming an object key for its version, or carrying the key itself
+    nsj = "mgt_namespace_job_requested"
+    mutate("refuse-namespace-job-requested-version-is-a-key", "kind-mgt-namespace-job-requested",
+           "Invalid(details.source_version_id)",
+           lambda e: e["details"][nsj].update(source_version_id="photos/a.jpg"))
+    mutate("refuse-namespace-job-requested-key-not-fingerprint", "kind-mgt-namespace-job-requested",
+           "Invalid(details.key_fingerprint)",
+           lambda e: e["details"][nsj].update(key_fingerprint=b"ik_0123456789ABCDEFGHJKMNPQRS"))
+    # S3.9 slice 5b: a mint record naming a refusal, a refusal naming none or one outside the set, no outcome, a short id
+    jm, jr, jmm = "kind-ext-job-requested-minted", "kind-ext-job-requested-minted-refused", "ext_job_requested_minted"
+    mutate("refuse-job-minted-with-a-refusal", jm, "Invalid(details.refusal)",
+           lambda e: e["details"][jmm].update(refusal=MINT_REFUSAL_EVENT_TRIMMED))
+    mutate("refuse-job-mint-refused-without-a-reason", jr, "Invalid(details.refusal)",
+           lambda e: e["details"][jmm].update(refusal=0))
+    mutate("refuse-job-mint-refused-reason-outside-the-set", jr, "Invalid(details.refusal)",
+           lambda e: e["details"][jmm].update(refusal=9))
+    mutate("refuse-job-mint-outcome-unspecified", jm, "Invalid(details.outcome)",
+           lambda e: e["details"][jmm].update(outcome=0))
+    mutate("refuse-job-mint-request-audit-id-short", jm, "Invalid(details.request_audit_event_id)",
+           lambda e: e["details"][jmm].update(request_audit_event_id=bytes([1] * 15)))
     # S4.19 T3: an ownership record whose bucket is not a 16-byte ID, or that names no new owner
     bot = "mgt_bucket_ownership_transferred"
     mutate("refuse-bucket-ownership-bucket-short", "kind-mgt-bucket-ownership-transferred",

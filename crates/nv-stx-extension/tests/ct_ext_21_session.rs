@@ -2717,6 +2717,51 @@ fn wp_d2_02_state_without_state_private_is_denied_and_the_third_denial_ends_the_
     );
 }
 
+/// S85 (the product binding store's hook path): a unit worker's host grant carries the binding's state store, and
+/// installing the grant on the session is what the worker's state calls reach. ALLOW: a grant of `state.private` with
+/// a store round-trips through the real SDK worker (create 1, read back, replace 2), the value read back through the
+/// store itself. DENY: a store offered with a grant that lacks `state.private` is never installed: the state calls
+/// are `EXT_CAPABILITY_DENIED` and the store stays empty; a name the unit does not implement is not granted.
+#[test]
+fn s85_a_unit_grant_installs_the_binding_state_store_the_worker_reaches() {
+    use nv_stx_extension::sandbox::unit_launch::HostGrant;
+    let store = MemoryStateStore::new();
+    let (b, w) = pair();
+    let worker =
+        thread::spawn(move || session::run(w, &[state_ops::ENTRY, state_observer::ENTRY], &cfg()));
+    let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE, &this_process()).unwrap();
+    let grant = HostGrant::of(
+        &["state.private".to_owned(), "native.map-window".to_owned()],
+        None,
+    )
+    .with_state(Box::new(store.clone()));
+    assert!(grant.state.is_some());
+    assert!(!grant.capabilities.contains("native.map-window"));
+    grant.install(&mut s);
+    assert_eq!(op(&mut s, &[("op", "create:a")]).unwrap(), "ok 1");
+    assert_eq!(op(&mut s, &[("op", "get")]).unwrap(), "1:a");
+    assert_eq!(op(&mut s, &[("op", "replace:1:b")]).unwrap(), "ok 2");
+    assert_eq!(store.get(b"counter"), Ok(Some((2, b"b".to_vec()))));
+    drop(s);
+    assert_eq!(worker.join().unwrap(), Ok(Exit::PeerClosed));
+    // DENY: no state.private in the grant: the store is dropped, never installed
+    let other = MemoryStateStore::new();
+    let grant = HostGrant::of(&["log.emit".to_owned()], None).with_state(Box::new(other.clone()));
+    assert!(grant.state.is_none());
+    let (b, w) = pair();
+    let worker =
+        thread::spawn(move || session::run(w, &[state_ops::ENTRY, state_observer::ENTRY], &cfg()));
+    let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE, &this_process()).unwrap();
+    grant.install(&mut s);
+    assert_eq!(
+        op(&mut s, &[("op", "create:a")]).unwrap(),
+        "EXT_CAPABILITY_DENIED"
+    );
+    assert!(other.is_empty(), "a denied call stores nothing");
+    drop(s);
+    let _ = worker.join().unwrap();
+}
+
 /// DENY: the 65th state call in one invocation is `EXT_WORKER_RESOURCE_EXCEEDED` (64 are served); the count is per
 /// invocation, so the next invocation is served 64 again. Paired positive: the 64 before it were served.
 #[test]

@@ -23,7 +23,7 @@ use proc_macro::{Delimiter, TokenStream, TokenTree};
 const SEAM_VERSION: &str = "1.0";
 
 /// The hooks the worker runtime serves, with their SEAM-16 §3.9 codes.
-const SUPPORTED: [(&str, u16); 10] = [
+const SUPPORTED: [(&str, u16); 11] = [
     ("put.admit", 0x0001),
     ("put.inspect", 0x0002),
     ("multipart.part-ready", 0x0004),
@@ -34,11 +34,13 @@ const SUPPORTED: [(&str, u16); 10] = [
     ("mutation.admit", 0x0012),
     ("head.admit", 0x0018),
     ("list.admit", 0x0019),
+    // S3.9 slice 5a: an authorised explicit reprocessing job of one pinned version, observed as object.committed is
+    ("job.requested", 0x0016),
 ];
 
 /// The supported hooks whose handler is an observer (`fn(&CommittedEvent) -> Result<(), Reason>`); every other
 /// supported hook is a metadata gate (`fn(&MetadataContext) -> Decision`).
-const OBSERVERS: [&str; 1] = ["object.committed"];
+const OBSERVERS: [&str; 2] = ["object.committed", "job.requested"];
 
 /// The supported hooks whose handler is a candidate gate (`fn(&CandidateContext) -> Result<PrePublish, Reason>`,
 /// WP-D2-02 slice 1).
@@ -220,8 +222,8 @@ fn validate(name: &str) -> Result<u16, String> {
         Err(format!(
             "#[hook(\"{name}\")]: catalogued, but this SDK runtime serves only the synchronous metadata gates \
              (put.admit, get.admit, get.prepare, mutation.admit, head.admit, list.admit), the candidate gate \
-             object.pre-publish, the window gate put.inspect, the part gate multipart.part-ready and the observer \
-             object.committed"
+             object.pre-publish, the window gate put.inspect, the part gate multipart.part-ready and the observers \
+             object.committed and job.requested"
         ))
     } else {
         Err(format!("#[hook(\"{name}\")]: not a SEAM-16 §3.9 hook name"))
@@ -398,6 +400,7 @@ mod tests {
         assert_eq!(validate("put.admit"), Ok(0x0001));
         assert_eq!(validate("list.admit"), Ok(0x0019));
         assert_eq!(validate("object.committed"), Ok(0x0008));
+        assert_eq!(validate("job.requested"), Ok(0x0016));
         assert_eq!(validate("object.pre-publish"), Ok(0x0006));
         assert!(validate("get.completed").is_err_and(|e| e.contains("catalogued")));
         assert_eq!(validate("put.inspect"), Ok(0x0002));
