@@ -1596,6 +1596,36 @@ Byte windows apply to `DATA` only: per stream initial 1 MiB, per session 8 MiB, 
 Control frames are not window-limited but bounded by stream concurrency. The sender schedules control frames ahead
 of `DATA` so a large transfer never delays a cancel, ping or small request.
 
+[PROPOSED] (#3816, merge daecee81f4; `services/nv-stx-agent/src/mgmt/console_channel.rs` on main) **Card output and
+the h2 window, as built.** The card does not serve the `nvcc/1` byte windows above yet: it refuses a console
+`WINDOW_UPDATE` with `ERR_UNSUPPORTED` (R-C3, L1725-1727). Its output is bounded by h2's own stream flow control,
+whose window sizes #3816 leaves unchanged.
+
+- **RESPONSE.** A RESPONSE to a console REQUEST is never queued past the stream's send capacity. It reserves capacity
+  and waits on h2 `poll_capacity` while the capacity is 0. Each time, it hands h2 at most the granted capacity, so a
+  frame larger than the whole window goes out in pieces (`Session::respond`, L1172-1224). A `dev.dumps.fetch` chunk's
+  RESPONSE is about 61.5 KB against h2's default 65,535-byte window. The console's `FrameReader` reassembles frames
+  across DATA frames from the byte stream (`services/nv-stx-console/src/api/channel.rs` L806-846).
+- **Wait bound.** The session's dead-console limit, 3 × the HELLO_ACK heartbeat (`SILENCE_HEARTBEATS`, L103;
+  `silence`, L1375), bounds the wait. It counts the total time for the whole frame, not time without progress. When
+  it passes, the card resets the stream, closes the session with `Close::Backpressure` and reconnects. A RESPONSE that
+  had to wait refreshes the session's last-seen time, since a console that returns window is reading (L1715-1722).
+- **Nothing else meanwhile.** While a RESPONSE waits, the session loop handles nothing else: no PING, no release
+  notice, no renewal. The wait is inline in the loop, like the handler's other awaits (#3816 review L2).
+- **Session frames and card REQUESTs** keep the 16 KiB `OUTGOING_LIMIT` count (L107). They are queued at once, and
+  once more than 16 KiB sits past the send capacity the session closes `backpressure` (`send_frame_on`, L1136-1170).
+  The card limit "close after 16 KiB of data buffered past the send capacity" (#1171, §3.8) no longer applies to a
+  RESPONSE.
+- **Log.** The close's WARN `nvcc/1 channel closed` (cause `backpressure`, L877-886) carries five members of SEAM-18
+  §3.4's `f` object:
+  - `f.frame_type`;
+  - `f.frame_len`, header included;
+  - `f.capacity`;
+  - `f.queued`: the bytes past the capacity for a session frame, or the RESPONSE's bytes not yet handed to h2;
+  - `f.waited_ms`: 0 for a session frame (`Backlog`, L638-651).
+
+The on-card trigger of the 26a run 3 close (a console window update arriving late) is a hypothesis until 26a run 4.
+
 #### 3.14.2 Queues
 
 | Queue | Bound [PROPOSED] | On full |

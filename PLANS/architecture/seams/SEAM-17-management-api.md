@@ -1418,7 +1418,8 @@ agent unit's service state, read over its existing operator session, and on a co
   "installed_count": 0,
   "admission": {"production_eligible": false, "reason": "not_admitted", "source": "nv-stx-verifier"},
   "development": {"mode": "production", "development_epoch": "1", "transition": null, "verification_policy": "production_signed"},
-  "profile": {"name": "empty-host", "single_node_development": null},
+  "profile": {"name": "single_node_development", "single_node_development": ["no_node_failure_tolerance", "no_independent_successor", "single_publisher", "no_production_durability", "direct_ingress_without_haproxy"]},
+  "ha": "none",
   "journal": {"state": "writable", "used_bytes": 412311, "budget_bytes": 16777216}
 }
 ```
@@ -1442,11 +1443,25 @@ the support bundle's `readiness.json` carry it as an integer. When a `0x8032` re
 is `null` when the fold fails, never 0 for an unknown count. The same response's `providers` section is then
 `unavailable` (`nv_stx_mgmt_api::discovery::Readiness<C>`, `ResumeReadiness`; `session.rs` `resume_readiness_body`).
 
-[PROPOSED] When a single-card development profile is active, `profile.single_node_development` lists the
-limitations from MVP §3 L232 as stable codes: `no_node_failure_tolerance`, `no_independent_successor`,
-`single_publisher`, `no_production_durability`, `direct_ingress_without_haproxy`; and, on fsp01,
-`data_disk_host_exported_nvmeof_not_qualified` (brief §6; MVP §1 constraint 3). Readiness never reports HA
-for this profile [ARCH] (MVP §11 L762).
+[PROPOSED] (SEAM-17 owner rulings, nv-stx, 22 November 2026; as built by #3812, merge 2ded11d8b1) **Single-node
+profile.** A node that runs single-node reports the profile `single_node_development` in every mode, production
+included, because its limitations are facts of the topology, not of the mode. The example above is a production node
+and still carries it. `profile.name` is `single_node_development`, and `profile.single_node_development` lists the
+limitations from MVP §3 L232 as stable codes, in this order: `no_node_failure_tolerance`, `no_independent_successor`,
+`single_publisher`, `no_production_durability`, `direct_ingress_without_haproxy`
+(`nv_stx_mgmt_api::discovery::SINGLE_NODE_LIMITATIONS` and `ProfileSummary::single_node_development`,
+`crates/nv-stx-mgmt-api/src/discovery.rs:456-495`); the list is `null` for any other profile. Readiness never reports HA
+for this profile [ARCH] (MVP §11 L762): its `ha` member is `none` (`HA_NONE`, `discovery.rs:468`), mapped from the
+SEAM-11 `HaClaim` of the node's rack pool (`nv_stx_topology::node_rack_pool`, which builds only `HaClaim::None`). Any
+other claim is logged at ERROR and `ha` is omitted, never reported. `profile` and `ha` are additive members
+(`READINESS_MEMBERS`, `discovery.rs:321-332`): omitted when absent, and a view without them still decodes. The agent
+serves one card, so it sets both unconditionally in `readiness_with`, which `GET /v1/readiness`, the node view, the
+support bundle's `readiness.json` and the readiness member of `POST /v1/recovery/resume` share
+(`services/nv-stx-agent/src/mgmt/session.rs:1173-1176`, `ha_word` `:1183-1199`).
+
+On fsp01 the list also owes `data_disk_host_exported_nvmeof_not_qualified` (brief §6; MVP §1 constraint 3). That code
+is emitted only from a host fact the agent is given, never guessed. Main gives the agent no such fact and does not emit
+the code; the input is a follow-up.
 
 ```rust
 // crates/nv-stx-mgmt-api/src/discovery.rs
@@ -1872,7 +1887,7 @@ pub struct UploadSession {
 
 | Step | Request | Rule [PROPOSED unless tagged] |
 |---|---|---|
-| Reserve | `POST .../uploads` + `Idempotency-Key`; body `UploadReservation` | The permission action and channel group depend on `artifact_kind` (table below); `total_size` ≤ 2 GiB (§3.27); reserved bytes count against the staging budget at reservation time. Refusals as built (#1405): a single `total_size` above the whole effective staging budget can never fit and is 413 `ERR_LIMIT_EXCEEDED`. An aggregate refusal is the transient `ERR_RESERVE_EXHAUSTED` (kind `resource_exhausted`, retry `after_change`) at its registry status. It covers the sum of open and completing reservations plus this one exceeding the budget, and the host already holding 32 sessions. Either refusal journals and creates nothing. Reconciling this with SEAM-19 §6 `DEP_STAGING_BUDGET_EXHAUSTED` is owed until SEAM-19 classifies that code |
+| Reserve | `POST .../uploads` + `Idempotency-Key`; body `UploadReservation` | The permission action and channel group depend on `artifact_kind` (table below); `total_size` ≤ 2 GiB (§3.27); reserved bytes count against the staging budget at reservation time. Refusals as built (#1405): a single `total_size` above the whole effective staging budget can never fit and is 413 `ERR_LIMIT_EXCEEDED`. An aggregate refusal is the transient `ERR_RESERVE_EXHAUSTED` (kind `resource_exhausted`, retry `after_change`) at its registry status. It covers the sum of open and completing reservations plus this one exceeding the budget, and the host already holding 32 sessions. Either refusal journals and creates nothing. Reconciling this with SEAM-19 §6 `DEP_STAGING_BUDGET_EXHAUSTED` is owed until SEAM-19 classifies that code. As built (#915, commit 34aa2ea071), one verification stages at a time, so the staging budget is also the aggregate one: a Complete of an `Open` session (current mode and epoch, no chunk write in flight) while another session on the host is `Completing` is refused with `ERR_RESERVE_EXHAUSTED` (retry `after_change`), before the coverage check and before any operation or journal write. A repeated Complete of the session that is itself completing still answers its 202 and operation (`services/nv-stx-agent/src/mgmt/package.rs` `complete`, L3808-3812 and L3873-3875) |
 | Chunk | `PUT .../uploads/{upload_id}/chunks/{offset}`; headers `Content-Length`, `nv-stx-chunk-sha256: <hex>` | `offset + len ≤ total_size`; `len ≤ max_chunk_bytes`; digest checked before the range is recorded; identical overlapping bytes → 200 (idempotent); different bytes → 409 kind `state_conflict` (`MGT_UPLOAD_RANGE_CONFLICT`); at most 4 concurrent chunk writes per session |
 | Inspect | `GET .../uploads/{upload_id}` | Returns `received` ranges so a client resumes by digest and offset [ARCH] (MVP §15 L1033) |
 | Complete | `POST .../uploads/{upload_id}/complete` + `Idempotency-Key` | 202 + operation; requires full coverage; verifies whole-artifact digest, then layout/extraction safety, target/ABI, signatures/provenance under the current mode policy [ARCH] (DIST §4 L117-L121); result is a `StagedArtifact` record, nothing is installed |
