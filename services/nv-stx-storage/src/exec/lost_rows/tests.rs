@@ -1359,3 +1359,278 @@ async fn s432_s6r_m1_a_non_owner_retries_nothing() {
         );
     }
 }
+
+// ---- S4.32 S6r PR C (XO ruling option 1): the per-transition audit record ----
+
+/// The audit port over the in-memory metadata double (its transactions run the real `ScopeGate`, so the
+/// `ProtectionAudit` gate row decides what the record may write) and a T1 sealer with a mint port.
+struct MemAudit {
+    mem: crate::exec::audit_sealer::run_tests::Mem,
+    sealer: crate::exec::audit_sealer::AuditSealer,
+}
+
+/// A seal mint port that never mints (the sealer then keeps a resumed namespace queued).
+struct NoMint;
+
+impl crate::exec::audit_sealer::SealMint for NoMint {
+    fn mint(&self, _: NamespaceScope) -> crate::exec::audit_sealer::SealMinted<'_> {
+        Box::pin(async { crate::exec::audit_sealer::Minted::Unavailable })
+    }
+}
+
+impl MemAudit {
+    fn new() -> Self {
+        let sealer = crate::exec::audit_sealer::AuditSealer::new(
+            [LIVE; 16],
+            None,
+            None,
+            crate::stamp::tests::ANY,
+        );
+        assert!(sealer.set_mint(Box::new(NoMint)));
+        Self {
+            mem: crate::exec::audit_sealer::run_tests::Mem::default(),
+            sealer,
+        }
+    }
+
+    /// The committed outbox events, decoded by the SEAM-18 codec: (partition, class, event).
+    fn records(&self) -> Vec<(u32, String, nv_stx_telemetry::audit::proto::AuditEvent)> {
+        self.mem
+            .outbox
+            .lock()
+            .unwrap()
+            .values()
+            .map(|(_, e)| {
+                let d = nv_stx_telemetry::audit::decode(&e.data).expect("a SEAM-18 event");
+                (e.partition, e.r#type.clone(), d.event().clone())
+            })
+            .collect()
+    }
+}
+
+impl audit::TransitionAudit for MemAudit {
+    fn record<'a>(
+        &'a self,
+        grants: &'a dyn GrantLive,
+        ns: NamespaceScope,
+        t: audit::Transition,
+    ) -> audit::AuditFuture<'a> {
+        Box::pin(audit::record(
+            &self.mem,
+            &self.sealer,
+            grants,
+            (
+                NodeId::from_bytes([LIVE; 16]).unwrap(),
+                crate::stamp::tests::ANY,
+            ),
+            ns,
+            t,
+        ))
+    }
+}
+
+/// One census run of `store` over `ns()` by the owner [`LIVE`], its events.
+async fn owner_run(c: &mut LostRows, store: &Store) -> Vec<Event> {
+    let mut events = Vec::new();
+    c.run(
+        &Grants,
+        store,
+        &listing(Some(vec![ns()]), &[]),
+        &live(),
+        CENSUS_MAX_ROWS,
+        &mut events,
+    )
+    .await;
+    events
+}
+
+/// The namespace stream's scope of `ns()`, as the event carries it.
+fn ns_telemetry_scope() -> nv_stx_telemetry::audit::proto::TelemetryScope {
+    nv_stx_telemetry::audit::proto::TelemetryScope {
+        kind: nv_stx_telemetry::audit::proto::ScopeKind::Namespace as i32,
+        tenant_id: T.to_vec(),
+        namespace_id: N.to_vec(),
+        ..Default::default()
+    }
+}
+
+/// ALLOW: the owner's raised transition writes ONE record, kind 0x000D0001 action 155, on the namespace's T1 stream
+/// (partition 0, `audit.required`), by the system actor `storage`, targeting the namespace, no details, and queues the
+/// namespace on the sealer; a run with the same count writes none; the clear writes ONE more, action 156. Oracle: the
+/// SEAM-18 allocation as literals (code, actions), never the producer's constants.
+#[tokio::test]
+async fn s432_s6r_c_each_transition_writes_one_audit_record() {
+    use nv_stx_telemetry::audit::proto::{actor::Actor as ActorForm, audit_outcome::Outcome};
+    let a = MemAudit::new();
+    let lost = Store::default()
+        .plain(&entry(0x11, ProtectionState::Protected, &[DEAD], None))
+        .plain(&entry(0x12, ProtectionState::Protected, &[LIVE], None));
+    let mut c = census(LIVE);
+    let events = owner_run(&mut c, &lost).await;
+    assert!(
+        matches!(events.as_slice(), [Event::Raised(..)]),
+        "{events:?}"
+    );
+    assert_eq!(audit_transitions(&a, &Grants, &events).await, 1);
+    let recs = a.records();
+    assert_eq!(recs.len(), 1, "one record per transition");
+    let (partition, class, ev) = &recs[0];
+    assert_eq!(*partition, 0);
+    assert_eq!(class, "nvstx.audit.required.v1");
+    assert_eq!(ev.kind_code, 0x000D_0001);
+    assert_eq!(ev.action, 155);
+    let stream = ev.stream.as_ref().unwrap();
+    assert_eq!(
+        stream.stream_kind,
+        nv_stx_telemetry::audit::proto::StreamKind::T1 as i32
+    );
+    assert_eq!(stream.partition, [0, 0]);
+    assert_eq!(stream.scope.as_ref(), Some(&ns_telemetry_scope()));
+    assert!(matches!(
+        ev.actor.as_ref().and_then(|x| x.actor.as_ref()),
+        Some(ActorForm::System(s)) if s.service == "storage"
+    ));
+    let target = ev.target.as_ref().unwrap();
+    assert_eq!(target.scope.as_ref(), Some(&ns_telemetry_scope()));
+    assert!(target.resource_id.is_empty(), "no bucket");
+    assert!(matches!(
+        ev.outcome.as_ref().and_then(|o| o.outcome.as_ref()),
+        Some(Outcome::Succeeded(_))
+    ));
+    assert!(ev.details.is_none(), "no details");
+    // SEAM-18 INV-TEL-03: the committed event's namespace is queued for sealing (partition 0 among its partitions)
+    assert!(a.sealer.queued((T, N)).contains(&0));
+    // the same count again: no transition, no record
+    let again = owner_run(&mut c, &lost).await;
+    assert_eq!(audit_transitions(&a, &Grants, &again).await, 0);
+    assert_eq!(a.records().len(), 1);
+    // the rows served again: the clear's one record
+    let served = Store::default().plain(&entry(0x11, ProtectionState::Protected, &[LIVE], None));
+    let cleared = owner_run(&mut c, &served).await;
+    assert!(
+        matches!(cleared.as_slice(), [Event::Cleared(..)]),
+        "{cleared:?}"
+    );
+    assert_eq!(audit_transitions(&a, &Grants, &cleared).await, 1);
+    let actions: Vec<u32> = a.records().iter().map(|(_, _, e)| e.action).collect();
+    assert_eq!(actions, [155, 156]);
+    assert!(
+        a.records()
+            .iter()
+            .all(|(_, _, e)| e.kind_code == 0x000D_0001)
+    );
+}
+
+/// DENY: a node that is not the census owner, and a minority node, write no record however long a member stays absent
+/// over a store with lost rows (their ticks make no transition). PRESERVE on the same store: the owner's tick does.
+#[tokio::test]
+async fn s432_s6r_c_a_non_owner_or_minority_node_writes_no_record() {
+    let a = MemAudit::new();
+    let lost = Store::default().plain(&entry(0x11, ProtectionState::Protected, &[DEAD], None));
+    // 0x05 is live and lower than this node: not the owner
+    let not_owner = view(
+        node(LIVE),
+        &set(&[0x05, LIVE, 0x15, DEAD]),
+        &set(&[0x05, 0x15]),
+        &set(&[DEAD]),
+    );
+    // five members, two live: a minority
+    let minority = view(
+        node(LIVE),
+        &set(&[LIVE, 0x15, DEAD, 0x30, 0x40]),
+        &set(&[0x15]),
+        &set(&[DEAD]),
+    );
+    for v in [&not_owner, &minority] {
+        let mut c = census(LIVE);
+        for m in 0..30 {
+            let mut events = Vec::new();
+            let _ = tick(&mut c, v, MINUTE * m, &lost, &mut events).await;
+            assert_eq!(audit_transitions(&a, &Grants, &events).await, 0);
+        }
+        assert!(a.records().is_empty());
+    }
+    // PRESERVE: the owner on the same store writes the raised record at the crossing
+    let mut c = census(LIVE);
+    let mut written = 0;
+    for m in 0..30 {
+        let mut events = Vec::new();
+        let _ = tick(&mut c, &owned_with_dead(), MINUTE * m, &lost, &mut events).await;
+        written += audit_transitions(&a, &Grants, &events).await;
+    }
+    assert_eq!(written, 1);
+    assert_eq!(a.records().len(), 1);
+}
+
+/// DENY: a failed audit commit (the double's membership fence refuses the write) and a refused grant (a namespace the
+/// live view does not answer) write nothing and change nothing the census decided: the raised transition stands, its
+/// count stays lost and the advisory stays set. PRESERVE: the fence lifted, the same transition's record is written.
+#[tokio::test]
+async fn s432_s6r_c_a_failed_audit_record_leaves_the_census_unchanged() {
+    let a = MemAudit::new();
+    a.mem
+        .fenced
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let lost = Store::default().plain(&entry(0x11, ProtectionState::Protected, &[DEAD], None));
+    let mut c = census(LIVE);
+    let events = owner_run(&mut c, &lost).await;
+    assert!(
+        matches!(events.as_slice(), [Event::Raised(..)]),
+        "{events:?}"
+    );
+    assert_eq!(audit_transitions(&a, &Grants, &events).await, 0);
+    assert!(a.records().is_empty());
+    assert!(c.flag.load(Ordering::Relaxed), "the advisory stands");
+    assert!(c.states.any_lost(), "the lost count stands");
+    // the next run with the same count is still no transition: the failed record did not undo the raise
+    let again = owner_run(&mut c, &lost).await;
+    assert!(again.is_empty(), "{again:?}");
+    // a refused grant: the live view answers no other namespace
+    let other = NamespaceScope {
+        tenant: TenantId::from_bytes(T).unwrap(),
+        namespace: NamespaceId::from_bytes([0x82; 16]).unwrap(),
+    };
+    let unknown = [Event::Raised(other, Count::default())];
+    a.mem
+        .fenced
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(audit_transitions(&a, &Grants, &unknown).await, 0);
+    assert!(a.records().is_empty());
+    // PRESERVE: the fence lifted, the raised transition's record is written
+    assert_eq!(audit_transitions(&a, &Grants, &events).await, 1);
+    assert_eq!(a.records().len(), 1);
+    assert!(c.flag.load(Ordering::Relaxed));
+}
+
+/// The draft alone: the SEAM-18 codec accepts both transitions' events, and the `ProtectionAudit` gate admits exactly
+/// them (an event the gate would refuse is never built here).
+#[test]
+fn s432_s6r_c_the_draft_is_a_rows_lost_event_of_its_action() {
+    let scope = nv_stx_metadata::authority::MetadataScope::for_protection_audit(
+        nv_stx_kernel::authority::mint_protection_audit_grant(
+            &Live,
+            &local(),
+            ns(),
+            Deadline::after(Instant::now(), Duration::from_secs(5)),
+        )
+        .unwrap(),
+        nv_stx_types::id::CommitId::from_bytes([0x58; 16]).unwrap(),
+    );
+    for (t, action) in [
+        (audit::Transition::Raised, 155),
+        (audit::Transition::Cleared, 156),
+    ] {
+        let d = audit::draft(
+            &scope,
+            NodeId::from_bytes([LIVE; 16]).unwrap(),
+            t,
+            1_800_000_000_000_000_000,
+        )
+        .unwrap();
+        assert_eq!(d.partition, 0);
+        assert_eq!(d.policy_generation, 5);
+        let ev = nv_stx_telemetry::audit::decode(&d.data).unwrap();
+        assert_eq!(ev.event().kind_code, 0x000D_0001);
+        assert_eq!(ev.event().action, action);
+    }
+}

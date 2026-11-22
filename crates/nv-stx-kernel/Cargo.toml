@@ -105,6 +105,10 @@ retire-census-mint = []
 # the sealed read-only grant one lost-rows census reads a namespace's RecordDirectory 0x22 rows under. Granted to
 # nv-stx-storage alone in SEAM-01 `[kernel-features]`; check-layers refuses every other enabler (INV-WS-09)
 protection-census-mint = []
+# S4.32 S6r PR C (XO ruling option 1, 22 November 2026): `authority::mint_protection_audit_grant`, the sealed grant
+# under which the lost-rows census owner writes one `top.protection.rows_lost` event into a namespace's outbox
+# partition 0. Granted to nv-stx-storage alone in SEAM-01 `[kernel-features]`; check-layers refuses every other enabler
+protection-audit-mint = []
 # P9 9b-2 (nv-stx's SEAM-02 ruling on Q3 (a), 9 November 2026): the first-tenant bootstrap funnel [`bootstrap`], the
 # only place a TenantId 0x0001 and a NamespaceId 0x0002 are drawn (the storage marker admits the pair only under this
 # feature). Granted to nv-stx-storage alone in SEAM-01 `[kernel-features]`; check-layers refuses any other enabler and

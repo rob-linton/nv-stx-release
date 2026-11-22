@@ -1,12 +1,16 @@
-//! The node grammar, lexed from the command table (S2.19 slice 1b; plan
+//! The node, console and S3 grammars, lexed from the command table (S2.19 slices 1b and 1c; plan
 //! `PLANS/implementation/notes/S2.19-agent-cli.md` §3, D8).
 //!
 //! [`Grammar::node`] takes every flag the `agent.mgmt` rows of [`COMMANDS`] declare (node and cluster authority), with
 //! the connection options the caller adds, and [`lex`] splits argv on it: the command words, and each flag with its
-//! value. A flag no row declares is an unknown option, so an option a verb gains is accepted only once its row
-//! declares it. Which verb an option belongs to is still the parser's check (`remote::parse_argv_with`).
+//! value. [`Grammar::console`] does the same for the console rows (slice 1c). A flag no row of the family declares is
+//! an unknown option, so an option a verb gains is accepted only once its row declares it. Which verb an option
+//! belongs to is still the family parser's check (`remote::parse_argv_with`, `console::parse_argv_with`).
+//!
+//! [`Grammar::s3`] is one S3 verb's own row (slice 1c): each S3 parser knows its verb before it reads a flag, so it
+//! accepts exactly the flags that verb's row declares, the connection options included.
 
-use super::{ArgKind, COMMANDS, Transport};
+use super::{ArgKind, COMMANDS, Command, Transport};
 
 /// Options a layer above the node parser takes off argv before it runs (`profile::parse`): never node options here.
 const CONSUMED_ABOVE: &[&str] = &["--authority", "--profile"];
@@ -30,7 +34,8 @@ impl Shape {
     fn merge(self, other: Self) -> Option<Self> {
         match (self, other) {
             (a, b) if a == b => Some(a),
-            (Self::Value { .. }, Self::Value { .. }) => None,
+            // one row takes it once and another repeats it: lexed as repeatable (see [`Grammar::widened`])
+            (Self::Value { .. }, Self::Value { .. }) => Some(Self::Value { repeat: true }),
             (Self::Attached, Self::Switch) | (Self::Switch, Self::Attached) => Some(Self::Attached),
             (Self::Value { repeat: false }, Self::Switch | Self::DecimalOrSwitch)
             | (Self::Switch | Self::DecimalOrSwitch, Self::Value { repeat: false }) => {
@@ -47,17 +52,46 @@ pub(crate) struct Grammar {
     flags: Vec<(&'static str, Shape)>,
     /// Flags two rows declare in shapes no single shape lexes (kept at the first row's shape); empty on a sound table.
     conflicts: Vec<&'static str>,
+    /// Flags one row takes once and another repeats: the family lexes them as repeatable and the verb's own parser
+    /// holds the once (S2.19 slice 1c: the console's `--card` and `--fingerprint`).
+    widened: Vec<&'static str>,
+    /// The refusal of a flag the grammar does not have.
+    unknown: fn(&str) -> String,
 }
 
 impl Grammar {
     /// The node grammar: every flag of the `agent.mgmt` rows, then `globals`.
     pub(crate) fn node(globals: &[(&'static str, Shape)]) -> Self {
+        Self::rows(|c| c.transport == Transport::Mgmt, globals)
+    }
+
+    /// The console grammar (S2.19 slice 1c): every flag of the console rows, then `globals`; a flag it does not have
+    /// does not apply at console authority.
+    pub(crate) fn console(globals: &[(&'static str, Shape)]) -> Self {
+        Self {
+            unknown: |a| format!("{a} does not apply at console authority"),
+            ..Self::rows(|c| c.transport == Transport::Console, globals)
+        }
+    }
+
+    /// One S3 verb's grammar (S2.19 slice 1c): the flags of the S3 row whose words are `words`, connection options
+    /// included (every S3 row declares its own); a flag it does not have is an unknown argument.
+    pub(crate) fn s3(words: &[&str]) -> Self {
+        Self {
+            unknown: |a| format!("unknown argument {a}"),
+            ..Self::rows(|c| c.transport == Transport::S3 && c.words == words, &[])
+        }
+    }
+
+    /// Every flag of the rows `pick` takes, in the shape they declare, then `globals`.
+    fn rows(pick: impl Fn(&Command) -> bool, globals: &[(&'static str, Shape)]) -> Self {
         let mut g = Self {
             flags: Vec::new(),
             conflicts: Vec::new(),
+            widened: Vec::new(),
+            unknown: |a| format!("unknown option {a}"),
         };
-        let rows = COMMANDS.iter().filter(|c| c.transport == Transport::Mgmt);
-        for arg in rows.flat_map(|c| c.args) {
+        for arg in COMMANDS.iter().filter(|c| pick(c)).flat_map(|c| c.args) {
             let Some(flag) = arg.flag.filter(|f| !CONSUMED_ABOVE.contains(f)) else {
                 continue;
             };
@@ -79,7 +113,14 @@ impl Grammar {
         match self.flags.iter_mut().find(|(f, _)| *f == flag) {
             None => self.flags.push((flag, shape)),
             Some((_, have)) => match have.merge(shape) {
-                Some(s) => *have = s,
+                Some(s) => {
+                    if matches!((*have, shape), (Shape::Value { repeat: a }, Shape::Value { repeat: b }) if a != b)
+                        && !self.widened.contains(&flag)
+                    {
+                        self.widened.push(flag);
+                    }
+                    *have = s;
+                }
                 None => self.conflicts.push(flag),
             },
         }
@@ -100,6 +141,12 @@ impl Grammar {
     #[cfg(test)]
     pub(crate) fn conflicts(&self) -> &[&'static str] {
         &self.conflicts
+    }
+
+    /// Flags one row takes once and another repeats.
+    #[cfg(test)]
+    pub(crate) fn widened(&self) -> &[&'static str] {
+        &self.widened
     }
 }
 
@@ -139,6 +186,24 @@ impl<'a> Lexed<'a> {
         self.given.iter().any(|(f, v)| *f == flag && v.is_none())
     }
 
+    /// Whether the grammar has `flag`: an S3 parser reads a flag some of its verbs take only after asking.
+    pub(crate) fn declares(&self, flag: &str) -> bool {
+        self.grammar.shape(flag).is_some()
+    }
+
+    /// Every flag given whose name `pick` takes, with its value, in argv order (the console's `devices set` and `dev`
+    /// flag lists, which their verbs' parsers read in that order).
+    pub(crate) fn given_in(
+        &self,
+        pick: impl Fn(&str) -> bool,
+    ) -> Vec<(&'static str, Option<&'a str>)> {
+        self.given
+            .iter()
+            .filter(|&&(f, _)| pick(f))
+            .copied()
+            .collect()
+    }
+
     /// A parser reads only flags its grammar has: a misspelt read would otherwise be silently absent.
     fn check(&self, flag: &str) {
         debug_assert!(
@@ -150,7 +215,7 @@ impl<'a> Lexed<'a> {
 
 /// Splits `argv` on `grammar`. Each argument starting `--` is, in this order: an `Attached` flag (`--flag` or
 /// `--flag=…`); refused with `refuse`'s message; refused as `--flag=value` (the value is never echoed); a flag of the
-/// grammar; otherwise an unknown option. Every other argument is a word.
+/// grammar; otherwise refused with the grammar's unknown-flag message. Every other argument is a word.
 ///
 /// # Errors
 /// A usage message: a refused, unknown or valueless option, or one not repeatable given twice.
@@ -183,7 +248,7 @@ pub(crate) fn lex<'a>(
                 ));
             }
             let Some(&(flag, shape)) = grammar.flags.iter().find(|(f, _)| *f == a) else {
-                return Err(format!("unknown option {a}"));
+                return Err((grammar.unknown)(a));
             };
             let value = match shape {
                 Shape::Value { .. } => Some(
@@ -227,7 +292,8 @@ pub(crate) fn lex<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{Grammar, Shape, lex};
+    use super::{CONSUMED_ABOVE, Grammar, Shape, lex};
+    use crate::commands::{ArgKind, COMMANDS, Command, Transport};
 
     fn none(_: &str) -> Option<String> {
         None
@@ -240,6 +306,11 @@ mod tests {
     fn the_node_grammar_has_one_shape_per_flag() {
         let g = Grammar::node(&[]);
         assert_eq!(g.conflicts(), &[] as &[&str]);
+        assert_eq!(
+            g.widened(),
+            &[] as &[&str],
+            "every node flag repeats in all rows or none"
+        );
         let either: Vec<_> = g
             .flags()
             .iter()
@@ -324,5 +395,227 @@ mod tests {
         );
         // a value and a switch of the decimal-or-switch flag are two things, as before 1b
         assert!(lex(&["--count", "2", "--count"], g(), none).is_ok());
+    }
+
+    /// The grammar a row's family lexes it with: its family's for node and console rows, its own for an S3 row.
+    fn family_of(c: &Command) -> Option<Grammar> {
+        match c.transport {
+            Transport::Mgmt => Some(Grammar::node(&[])),
+            Transport::Console => Some(Grammar::console(&[])),
+            Transport::S3 => Some(Grammar::s3(c.words)),
+            Transport::Local(_) | Transport::None => None,
+        }
+    }
+
+    /// S2.19 slice 1c: the console rows declare each flag in one shape; `--card` and `--fingerprint` are taken once by
+    /// one verb and repeated by another (`dev os-actions report` and `dev sessions create`, `authorizations approve`
+    /// and `grants create`), so the family lexes them as repeatable and those verbs' parsers hold the once.
+    #[test]
+    fn the_console_grammar_has_one_shape_per_flag() {
+        let g = Grammar::console(&[]);
+        assert_eq!(g.conflicts(), &[] as &[&str]);
+        let mut widened = g.widened().to_vec();
+        widened.sort_unstable();
+        assert_eq!(widened, ["--card", "--fingerprint"]);
+        assert_eq!(g.shape("--card"), Some(Shape::Value { repeat: true }));
+        assert_eq!(g.shape("--wait"), Some(Shape::Attached));
+        assert_eq!(g.shape("--dry-run"), Some(Shape::Switch));
+        assert_eq!(g.shape("--label"), Some(Shape::Value { repeat: true }));
+        assert_eq!(g.shape("--username"), Some(Shape::Value { repeat: false }));
+        assert!(
+            g.flags().iter().all(|(_, s)| *s != Shape::DecimalOrSwitch),
+            "no console flag is a value in one verb and a switch in another"
+        );
+        // the connection options are the parser's globals, never a row's; a node's MK pin is no console option
+        for f in [
+            "--endpoint",
+            "--pin",
+            "--ca-file",
+            "--authority",
+            "--profile",
+        ] {
+            assert_eq!(g.shape(f), None, "{f}");
+        }
+    }
+
+    /// S2.19 slice 1c: each S3 verb lexes on its own row, which declares its connection options itself.
+    #[test]
+    fn each_s3_verb_has_its_own_grammar() {
+        let rows: Vec<_> = COMMANDS
+            .iter()
+            .filter(|c| c.transport == Transport::S3)
+            .collect();
+        assert!(rows.len() >= 30, "{}", rows.len());
+        for c in rows {
+            let g = Grammar::s3(c.words);
+            assert_eq!(g.conflicts(), &[] as &[&str], "{}", c.id);
+            assert_eq!(g.widened(), &[] as &[&str], "{}", c.id);
+            let declared = c.args.iter().filter(|a| a.flag.is_some()).count();
+            assert_eq!(
+                g.flags().len(),
+                declared,
+                "{}: one row, each flag once",
+                c.id
+            );
+            for f in [
+                "--endpoint",
+                "--sni",
+                "--ca",
+                "--credentials",
+                "--credentials-ssm",
+            ] {
+                assert!(g.shape(f).is_some(), "{}: {f}", c.id);
+            }
+        }
+        assert_eq!(
+            Grammar::s3(&["s3", "bucket", "create"]).shape("--object-lock"),
+            Some(Shape::Switch)
+        );
+        assert_eq!(
+            Grammar::s3(&["s3", "bucket", "list"]).shape("--object-lock"),
+            None
+        );
+        assert_eq!(Grammar::s3(&["grant", "revoke"]).shape("--output"), None);
+        assert!(Grammar::s3(&["s3", "no-such-verb"]).flags().is_empty());
+    }
+
+    /// Every flag every node, console and S3 row declares is in the grammar its family lexes it with, in a shape that
+    /// lexes the row's form: a row's flag dropped from its grammar, or lexed in another shape, fails here.
+    #[test]
+    fn every_row_flag_is_in_its_grammar() {
+        let mut bad = Vec::new();
+        for c in COMMANDS {
+            let Some(g) = family_of(c) else {
+                continue;
+            };
+            for a in c.args {
+                let Some(flag) = a.flag.filter(|f| !CONSUMED_ABOVE.contains(f)) else {
+                    continue;
+                };
+                let ok = match (a.kind, g.shape(flag)) {
+                    (ArgKind::Option, Some(Shape::Value { repeat })) => repeat || !a.repeat,
+                    (ArgKind::Option, Some(Shape::DecimalOrSwitch)) => !a.repeat,
+                    (
+                        ArgKind::Switch,
+                        Some(Shape::Switch | Shape::Attached | Shape::DecimalOrSwitch),
+                    )
+                    | (ArgKind::Attached, Some(Shape::Attached)) => true,
+                    _ => false,
+                };
+                if !ok {
+                    bad.push(format!(
+                        "{}: {flag} {:?} lexed as {:?}",
+                        c.id,
+                        a.kind,
+                        g.shape(flag)
+                    ));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    /// DENY: the console grammar refuses an undeclared option with the console's message, a value attached to a
+    /// switch, a missing or empty value, and a flag that does not repeat given twice; ALLOW: it splits a declared form
+    /// and takes a widened flag more than once.
+    #[test]
+    fn the_console_grammar_refuses_what_no_console_row_declares() {
+        let g = || Grammar::console(&[("--endpoint", Shape::Value { repeat: false })]);
+        let err = |argv: &[&str]| lex(argv, g(), none).unwrap_err();
+        assert_eq!(
+            err(&["--nope", "x"]),
+            "--nope does not apply at console authority"
+        );
+        // `--secret-out` is a node and S3 option, never a console one
+        assert_eq!(
+            err(&["--secret-out", "/tmp/x"]),
+            "--secret-out does not apply at console authority"
+        );
+        let e = err(&["--dry-run=yes"]);
+        assert!(e.starts_with("--dry-run=…") && !e.contains("yes"), "{e}");
+        assert_eq!(err(&["--username"]), "--username needs a value");
+        assert_eq!(err(&["--username", ""]), "--username needs a value");
+        assert_eq!(
+            err(&["--username", "a", "--username", "b"]),
+            "--username given twice"
+        );
+        assert_eq!(err(&["--dry-run", "--dry-run"]), "--dry-run given twice");
+        assert_eq!(
+            err(&["--no-labels", "--no-labels"]),
+            "--no-labels given twice"
+        );
+        assert_eq!(
+            err(&["--endpoint", "a", "--endpoint", "b"]),
+            "--endpoint given twice"
+        );
+        let lx = lex(
+            &[
+                "console",
+                "dev",
+                "os-actions",
+                "report",
+                "--card",
+                "nd_a",
+                "--card",
+                "nd_b",
+                "--wait=5",
+                "--label",
+                "a=1",
+                "--no-groups",
+                "--label",
+                "b=2",
+            ],
+            g(),
+            none,
+        )
+        .unwrap();
+        assert_eq!(lx.words, ["console", "dev", "os-actions", "report"]);
+        assert_eq!(lx.all("--card"), ["nd_a", "nd_b"]);
+        assert_eq!(lx.one("--wait"), Some("--wait=5"));
+        assert_eq!(
+            lx.given_in(|f| matches!(f, "--label" | "--no-groups")),
+            [
+                ("--label", Some("a=1")),
+                ("--no-groups", None),
+                ("--label", Some("b=2"))
+            ]
+        );
+        // a value after a switch is a word: the verb's parser refuses it
+        let lx = lex(&["--dry-run", "yes"], g(), none).unwrap();
+        assert_eq!(
+            (lx.words.as_slice(), lx.on("--dry-run")),
+            (["yes"].as_slice(), true)
+        );
+    }
+
+    /// DENY: an S3 verb's grammar refuses another verb's flag, a value attached to a switch, a missing value and a
+    /// repeat; ALLOW: it lexes its own flags.
+    #[test]
+    fn an_s3_grammar_refuses_what_its_row_does_not_declare() {
+        let create = || Grammar::s3(&["s3", "bucket", "create"]);
+        let err = |argv: &[&str]| lex(argv, create(), none).unwrap_err();
+        assert_eq!(err(&["--file", "p.json"]), "unknown argument --file");
+        assert_eq!(err(&["--dry-run"]), "unknown argument --dry-run");
+        let e = err(&["--object-lock=yes"]);
+        assert!(
+            e.starts_with("--object-lock=…") && !e.contains("yes"),
+            "{e}"
+        );
+        assert_eq!(err(&["--sni"]), "--sni needs a value");
+        assert_eq!(
+            err(&["--object-lock", "--object-lock"]),
+            "--object-lock given twice"
+        );
+        assert_eq!(err(&["--sni", "a", "--sni", "b"]), "--sni given twice");
+        let lx = lex(
+            &["photos", "--object-lock", "--sni", "s3.example"],
+            create(),
+            none,
+        )
+        .unwrap();
+        assert_eq!(lx.words, ["photos"]);
+        assert!(lx.on("--object-lock"));
+        assert_eq!(lx.one("--sni"), Some("s3.example"));
+        assert!(lx.declares("--object-lock") && !lx.declares("--file"));
     }
 }

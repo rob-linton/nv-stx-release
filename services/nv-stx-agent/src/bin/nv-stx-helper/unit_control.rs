@@ -109,7 +109,9 @@ use nv_stx_config::bootstrap::{
     MAX_BOOTSTRAP_BYTES, MGMT_DATA_HOSTS, NodeBootstrap, frontend_environment,
     interim_provider_service_account, interim_provider_unit,
 };
-use nv_stx_config::core_layout::{AGENT_HOME, RELEASE_SYSUSERS, SYSTEMD_SYSUSERS};
+use nv_stx_config::core_layout::{
+    AGENT_HOME, RELEASE_ROLE_SYSUSERS, RELEASE_SYSUSERS, SYSTEMD_SYSUSERS,
+};
 use nv_stx_config::devmode::{NEVER_ENTERED, NodeMode};
 use nv_stx_config::devmode_record;
 use nv_stx_config::helper::{
@@ -321,6 +323,9 @@ pub(crate) enum Call {
     ReloadFrontend,
     /// `systemd-sysusers` on the installed `releases/<digest>/`[`RELEASE_SYSUSERS`], after `install.rs` checked it.
     Sysusers(ArtifactDigest),
+    /// `systemd-sysusers` on the installed `releases/<digest>/`[`RELEASE_ROLE_SYSUSERS`] of a data-service release,
+    /// after `install.rs` checked it (step 7b).
+    RoleSysusers(ArtifactDigest),
     /// `systemd-sysusers --inline <line>`: a compiled row's own account line
     /// ([`InterimProviderUnit::helper_account`]), never request text.
     SysusersInline(&'static str),
@@ -347,6 +352,13 @@ impl Call {
                 SYSTEMD_SYSUSERS.to_owned(),
                 format!(
                     "{INTERIM_RELEASES_DIR}/{}/{RELEASE_SYSUSERS}",
+                    nv_stx_package::digest::hex(&d.0)
+                ),
+            ],
+            Self::RoleSysusers(d) => vec![
+                SYSTEMD_SYSUSERS.to_owned(),
+                format!(
+                    "{INTERIM_RELEASES_DIR}/{}/{RELEASE_ROLE_SYSUSERS}",
                     nv_stx_package::digest::hex(&d.0)
                 ),
             ],
@@ -2094,6 +2106,13 @@ fn act(
         HelperAction::InstallRelease { artifact } => {
             epoch_current(req, journal)?;
             let done = install::install_release(&h.root, &owners, artifact, ports)?;
+            if let Some(account) = done.role_sysusers {
+                // SEAM-19 INV-DEP-01: the role account is applied here, at InstallRelease, from the installed and
+                // checked release file by its fixed path; never at boot, and never through a sysusers.d directory
+                let call = Call::RoleSysusers(*artifact);
+                ran(sys.run(call), call)?;
+                return Ok(format!("{}; its role account {account} applied", done.detail));
+            }
             let Some(instance) = done.sysusers else {
                 return Ok(done.detail);
             };

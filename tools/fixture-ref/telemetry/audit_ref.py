@@ -1584,6 +1584,11 @@ HOOK_BINDING = bytes.fromhex("70620000000000000000000000000021")
 # queued), written by storage in the replay's own T1 transaction (outbox partition 0); action 135 (no route drives
 # it); the target is the bucket
 K_JOB_REPLAYED, JOB_REPLAYED_ACTION = 0x00080016, 135
+# S4.32 S6r PR C (nv-stx3's SEAM-18 allocation of 22 November 2026; XO ruling option 1): top.protection.rows_lost, the
+# lost-rows census owner's record of one namespace transition, written by storage in a transaction of its own on the
+# namespace's T1 stream (outbox partition 0); actions 155 raised and 156 cleared (no route drives them); the target is
+# the namespace; no details
+K_ROWS_LOST, ROWS_LOST_RAISED, ROWS_LOST_CLEARED = 0x000D0001, 155, 156
 PLUGIN_INSTALLATIONS_REVOKE = 77
 # S2.7 3e B1: the plugin form of POST /v1/system/plugin-installations journalled a plugin's version-5 installed record
 # (ExtInstallationChange: instance "plugin", generation 1, no code); action 73, the create row's
@@ -1827,6 +1832,16 @@ def goldens():
                   actor={"system": {"service": "storage"}},
                   target={"scope": dict(ns_stream), "resource_kind": "bucket", "resource_id": BUCKET},
                   action=JOB_REPLAYED_ACTION, details={"ext_job_replayed": details})
+        ev.pop("request_id", None)
+        g[name] = ev
+    # S4.32 S6r PR C: top.protection.rows_lost, the census owner's record of a namespace's lost rows raised and cleared
+    # (T1, partition 0; system actor `storage`; the target is the namespace; no details, no request)
+    for n, name, action in ((178, "kind-top-protection-rows-lost", ROWS_LOST_RAISED),
+                            (179, "kind-top-protection-rows-lost-cleared", ROWS_LOST_CLEARED)):
+        ev = base(n, K_ROWS_LOST)
+        ev.update(stream={"scope": dict(ns_stream), "stream_kind": 1, "partition": b"\x00\x00"},
+                  source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+                  actor={"system": {"service": "storage"}}, target={"scope": dict(ns_stream)}, action=action)
         ev.pop("request_id", None)
         g[name] = ev
     # S3.7 task 4b: ext.hook.denied, storage's S1 record of a metadata gate's refusals (one per (namespace, bucket,

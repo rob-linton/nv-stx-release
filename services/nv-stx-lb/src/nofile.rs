@@ -41,7 +41,7 @@ pub(crate) fn raise_to_hard() -> Rlimit {
 pub(crate) const UNIT: &str = "nv-stx-lb.service";
 
 /// The open descriptors the lb is sized for (operator order, 19 November 2026): the shipped preset's `LimitNOFILE` for
-/// this unit (`dev-combined-bf3-b3220@2`: 65,536), far above the S6.29 bench's ~768 concurrent client connections that
+/// this unit (`dev-combined-bf3-b3220@2` and `@3`: 65,536), far above the S6.29 bench's ~768 concurrent client connections that
 /// met the inherited soft 1,024.
 pub(crate) const NEED: u64 = 65_536;
 
