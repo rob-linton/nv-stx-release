@@ -58,7 +58,7 @@ impl DataPath {
         let req = GetRequest {
             bucket,
             key,
-            // SEAM-14 C4: the version the export's page named at T, never the latest
+            // (nv-stx7's SEAM-14 condition C4) the version the export's page named at T, never the latest
             version: VersionSelector::Generation(generation),
             range: ReadRange::Whole,
         };

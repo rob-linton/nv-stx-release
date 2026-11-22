@@ -222,7 +222,7 @@ impl ExportPort for Port {
     ) -> Result<Vec<u8>, ErrorCode> {
         self.pool_reads.lock().unwrap().push(o.key.clone());
         let (generation, bytes) = self.pool.get(&o.key).ok_or(err::ERR_CONCEALED_NOT_FOUND)?;
-        // SEAM-14 C4: the version the page named, by its generation
+        // (nv-stx7's SEAM-14 condition C4) the version the page named, by its generation
         assert_eq!(*generation, o.generation, "read by another generation");
         if bytes.len() as u64 > max {
             return Err(err::ERR_LIMIT_EXCEEDED);

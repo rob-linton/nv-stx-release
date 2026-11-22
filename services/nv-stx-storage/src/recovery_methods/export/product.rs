@@ -432,7 +432,7 @@ where
             .export_read_context(b.scope, o.bucket, deadline)
             .await
             .inspect_err(|code| {
-                // SEAM-14 C7: a refused mint is audited by namespace and export, never by key
+                // (nv-stx7's SEAM-14 condition C7) a refused mint is audited by namespace and export, never by key
                 tracing::warn!(
                     export = %export.to_text(),
                     tenant = %b.scope.tenant.to_text(),
