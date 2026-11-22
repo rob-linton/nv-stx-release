@@ -204,8 +204,9 @@ fn the_committed_map_reads_open_and_no_row_passes_before_its_clause_review() {
     assert_eq!(row(&rep, "EX-D0-02")["result"], "Pass");
     assert_eq!(row(&rep, "EX-D0-02")["halves"][0]["result"], "Partial");
     assert_eq!(row(&rep, "EX-D0-02")["halves"][1]["result"], "Pass");
-    // the counted task 6 fit stays Partial until its own clause review (`missing` names it)
-    assert_eq!(row(&rep, "EX-D0-12")["result"], "Partial");
+    // s120-owed-r1 booking 1's fit (s120-fit-x86-2-20261122, #3903) is a ProductFailure (big_object:agent UNFIT,
+    // comparator under-sampled, hypothesis; re-graded after the measurement run): a ProductFailure makes its half Fail
+    assert_eq!(row(&rep, "EX-D0-12")["result"], "Fail");
     // the EX-D0-02 r1 enable failure is shown as superseded, never dropped
     assert_eq!(
         row(&rep, "EX-D0-02")["superseded"][0]["path"],
