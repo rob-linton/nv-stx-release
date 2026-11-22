@@ -47,6 +47,7 @@ use nv_stx_types::id::NodeId;
 use nv_stx_types::topology::ServiceRole;
 use prost::Message;
 
+use super::session_budget::BudgetRole;
 use super::tcp::TlsFacts;
 use super::{
     Conn, INITIAL_EVENT_CREDITS, KEY_NAME, MAX_STREAMS, ProcessCtx, Recv, Refusal, STORAGE_ROLE,
@@ -63,7 +64,9 @@ pub(crate) trait PeerServe: Send + Sync {
         stream: u64,
         env: &proto::Envelope,
     ) -> proto::ResponseEnvelope;
-    /// The session ended: a windowed stage it left in flight (S2b) is abandoned and its reservation freed.
+    /// The session ended: a windowed stage it left in flight (S2b) is abandoned and its reservation freed, and
+    /// (S5.6-3a-R1) its C4 peer budget charge is released at once, never twice (the session's drop then releases
+    /// nothing).
     fn end(&self, session: &mut PeerSession);
 }
 
@@ -106,10 +109,22 @@ impl StoragePeers {
     pub(crate) fn admits(&self, node: &NodeId) -> bool {
         self.admitted.contains(node)
     }
+
+    /// How many distinct storage peers are admitted (S5.6-3a-R1: the C4 session budget is 2 per peer, at most 16).
+    pub(crate) fn admitted_count(&self) -> usize {
+        let mut nodes: Vec<&NodeId> = Vec::with_capacity(self.admitted.len());
+        for n in &self.admitted {
+            if !nodes.contains(&n) {
+                nodes.push(n);
+            }
+        }
+        nodes.len()
+    }
 }
 
 /// A Ready C4 session's state at the acceptor.
 pub(super) struct ReadyPeer {
+    /// S5.6-3a-R1: holds the session's C4 peer budget charge, released by [`PeerServe::end`].
     session: PeerSession,
 }
 
@@ -218,6 +233,9 @@ pub(super) fn handshake_storage<S: Wire>(
             return None;
         }
     };
+    // S5.6-3a-R1 (SEAM-08 INV-RPC-16): charged to the C4 peer budget (and its node's 2) by the verified role, before
+    // HELLO_ACK; a full budget closes the session as the accept-level cap does, and never borrows an lb slot
+    let charge = ctx.budget.admit(BudgetRole::Peer, peer.node)?;
     let Some(ours) = peer_hello() else {
         conn.refuse(internal(), "local offer");
         return None;
@@ -392,7 +410,8 @@ pub(super) fn handshake_storage<S: Wire>(
             peer.node,
             cap_key,
             negotiated.features,
-        ),
+        )
+        .with_charge(charge),
     })
 }
 

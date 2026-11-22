@@ -92,6 +92,8 @@ use nv_stx_types::repr::ReprTag;
 use nv_stx_types::scope::NamespaceScope;
 use nv_stx_types::topology::{InstanceRef, ServiceInstanceRef, ServiceRole};
 
+use crate::acceptor::session_budget::RoleCharge;
+
 /// The most stages one target remembers (Reserved, Durable or Abandoned); a full table first forgets its terminal
 /// entries and then refuses a new stage (`DECLINED_OVERLOAD`), never a live one.
 pub(crate) const MAX_STAGES: usize = 4096;
@@ -218,6 +220,9 @@ pub(crate) struct PeerSession {
     started: Instant,
     /// S2b: the session's one windowed stage in flight, holding the session's window credits.
     windowed: Option<WindowedStage>,
+    /// S5.6-3a-R1: the session's charge to the acceptor's C4 peer budget. [`PeerTarget::end_session`] takes and
+    /// releases it at once, so the drop of an ended session releases nothing a second time.
+    charge: Option<RoleCharge>,
 }
 
 impl PeerSession {
@@ -236,7 +241,15 @@ impl PeerSession {
             seen: SeenTable::new(SEEN_PER_SESSION),
             started: Instant::now(),
             windowed: None,
+            charge: None,
         }
+    }
+
+    /// S5.6-3a-R1: the session holds `charge` (its C4 peer budget charge) until [`PeerTarget::end_session`], or until
+    /// it drops if it never ends.
+    pub(crate) fn with_charge(mut self, charge: RoleCharge) -> Self {
+        self.charge = Some(charge);
+        self
     }
 
     fn now_ns(&self) -> u64 {
@@ -993,10 +1006,14 @@ impl<H: StageHost> PeerTarget<H> {
 
     /// The C4 session ended (closed, or its peer gone): its windowed stage in flight, if any, is abandoned and its
     /// buffers and reservation freed. The acceptor's C4 arm (a follow-up) calls it at teardown.
+    ///
+    /// S5.6-3a-R1: the session's C4 peer budget charge is released here at once (taken, so a later drop of the
+    /// session releases nothing); a second call is a no-op.
     pub(crate) fn end_session(&self, session: &mut PeerSession) {
         if let Some(st) = session.windowed.take() {
             self.set_state(st.commit, st.stage, state::ABANDONED);
         }
+        drop(session.charge.take());
     }
 
     fn stage_state(&self, commit: [u8; 16], stage: [u8; 16]) -> Option<u32> {
