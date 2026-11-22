@@ -7942,6 +7942,174 @@ mod bed_rerun {
                 }
             }
 
+            /// S4.32 S9 (DESIGN §3.8, §7 Q11; nv-stx5 rulings 5(a)-(c)): an EC-layout PUT (`ec_layout = "4+2"`, the
+            /// coded one-stripe body of `s412_m1_..._is_stored_as_k_plus_m`) under the default one-sync start is
+            /// two-sync under `protection.ack_mode = one-sync-holders` and under the default alike: never held, never
+            /// answered early (published before the answer: no place, no background publication), no HeldKeyMarker
+            /// `0x1D` row and nothing in the held set, stored as its stripe; never counted as the gate-closed fallback.
+            #[test]
+            fn s432_s9_an_ec_put_is_two_sync_and_writes_no_held_marker_under_every_ack_mode() {
+                use nv_stx_cp_019_tikv_metadata::record_value::encode_owned;
+                use nv_stx_metadata::authority::{
+                    BucketRecordKey, GuardedTxn, MarkerPut, MetadataAuthority, MetadataScope,
+                    NamespaceKey, PolicyStripeKey, ScopePurpose, StripeScope, TxnOptions,
+                    commit_placed,
+                };
+                use nv_stx_metadata::catalog::AckMode;
+                use nv_stx_metadata::records::held_key_marker::HeldKeyMarker;
+                use nv_stx_metadata::records::policy_state::Versioning;
+                use nv_stx_metadata::records::publication::{
+                    MarkerOutcome, ObjectVersion, PublicationMarker,
+                };
+                use nv_stx_metadata::records::record_directory::StripeDescriptorBody;
+
+                use crate::exec::audit_sealer::run_tests::ctx;
+                use crate::exec::serve::drive_tests::ec_tests::{bed as six_pools, route_wiring};
+                use crate::exec::tests::bed_view;
+
+                const LEN: usize = 1000;
+                let body: Vec<u8> = (0..LEN).map(|i| (i * 131 % 251) as u8).collect();
+                let sha = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &body)
+                    .as_ref()
+                    .to_vec();
+                let md5 = vec![0x3D; 16];
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(4)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let bucket: BucketId = tid(BUCKET);
+                // harness: the namespace's NsPolicy stripe 0 and its unversioned, Active bucket record in both stores
+                let mut record = bed_view::bucket_record(BucketState::Active);
+                record.versioning = Versioning::Unversioned as i32;
+                let bucket_key = BucketRecordKey { bucket };
+                let policy = || {
+                    let mut m = bed_view::store(BucketState::Active);
+                    let key = bucket_key.encode_in(&ns(A)).unwrap();
+                    let value = encode_owned(&ns(A), &key, &record).unwrap();
+                    m.insert(key, value);
+                    m
+                };
+                let seed = |md: &Outbox| {
+                    let sc = MetadataScope::from_verified(&ctx(), ScopePurpose::ObjectIo).unwrap();
+                    let mut t = rt
+                        .block_on(md.mem.begin(&sc, TxnOptions::publication(sc.deadline())))
+                        .unwrap();
+                    let stripe0 = PolicyStripeKey {
+                        scope: StripeScope::Namespace,
+                        stripe: 0,
+                    };
+                    t.put(&stripe0, &bed_view::stripe0(4)).unwrap();
+                    t.put(&bucket_key, &record).unwrap();
+                    rt.block_on(commit_placed(
+                        t,
+                        MarkerPut::standalone,
+                        PublicationMarker {
+                            commit_id: raw(0x67).to_vec(),
+                            outcome: MarkerOutcome::Committed as i32,
+                            bucket_id: bucket.as_bytes().to_vec(),
+                            key: Vec::new(),
+                            generation: raw(0x67).to_vec(),
+                            expires_after_ns: 0,
+                        },
+                    ))
+                    .unwrap();
+                };
+                for mode in [AckMode::OneSyncHolders, AckMode::TwoSync] {
+                    let bed = six_pools(&format!("s9-ec-{}", mode.as_str()));
+                    let md = Arc::new(Outbox::default());
+                    seed(&md);
+                    let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                    assert!(ack.one_sync(), "the default start's one-sync arm");
+                    // bound copies too: EC wins over the gate-closed fallback (never counted as it)
+                    ack.set_bound_copies(true);
+                    let b = BenchPut {
+                        ack: Arc::clone(&ack),
+                        publisher: Arc::clone(&md) as Arc<dyn BgPublish>,
+                        live: None,
+                        rt: rt.handle().clone(),
+                        #[cfg(feature = "dev-failpoints")]
+                        failpoints: Arc::default(),
+                    };
+                    let mut p = permit(LEN as u64, sha.clone(), md5.clone(), Vec::new());
+                    sign_permit(&mut p, &permit_key()).unwrap();
+                    let mut s = Script::default();
+                    s.inbox.extend([
+                        window(&body, crc32c(&body)),
+                        ev(Event::StreamEnd(px::StreamEnd {
+                            total_len: LEN as u64,
+                        })),
+                        ev(Event::FinalValidationPermit(p)),
+                    ]);
+                    let (r, log) = captured_log(|| {
+                        ack.set_ack_mode(mode);
+                        serve_bench_wired(
+                            &mut s,
+                            &*md,
+                            Some(b),
+                            &rt,
+                            RECORD_PATH,
+                            policy(),
+                            |t| t.declared_len = Some(LEN as u64),
+                            |a| {
+                                let (store, scope, ec, stripe) =
+                                    route_wiring(&bed, &a.ctx, a.placement, true);
+                                assert!(
+                                    ec.as_ref().is_some_and(|w| w.coded.is_some()),
+                                    "the arm's EC plan"
+                                );
+                                Wiring {
+                                    store,
+                                    scope,
+                                    stripe: Some(stripe),
+                                    ec,
+                                }
+                            },
+                        )
+                    });
+                    let m = mode.as_str();
+                    let c = r.unwrap_or_else(|f| {
+                        panic!("{m}: {:?} {}; log: {log}", f.status, f.error.code())
+                    });
+                    assert_eq!(committed_put(&c).commit_id, vec![0xC1; 16], "{m}");
+                    assert_eq!(
+                        md.outcomes.lock().unwrap().len(),
+                        1,
+                        "{m}: published before the answer"
+                    );
+                    assert_eq!(ack.pending(bucket), 0, "{m}: no early place");
+                    assert_eq!(ack.counts(), (0, 0), "{m}: no background publication");
+                    assert_eq!(
+                        ack.fallbacks(),
+                        0,
+                        "{m}: never eligible for an early answer"
+                    );
+                    assert!(ack.held.is_empty(), "{m}: nothing held");
+                    assert!(
+                        md.mem.rows_of::<HeldKeyMarker>().is_empty(),
+                        "{m}: no HeldKeyMarker 0x1D row"
+                    );
+                    assert_eq!(
+                        ack.ack_mode_two_sync_count(),
+                        0,
+                        "{m}: an EC write is not the gate-closed fallback"
+                    );
+                    // the only ERROR is the change to one-sync-holders's own line, none from the EC write
+                    let errors = usize::from(mode == AckMode::OneSyncHolders);
+                    assert_eq!(log.matches("ERROR").count(), errors, "{m}: {log}");
+                    assert_eq!(
+                        md.mem.rows_of::<ObjectVersion>().len(),
+                        1,
+                        "{m}: one version"
+                    );
+                    assert_eq!(
+                        md.mem.rows_of::<StripeDescriptorBody>().len(),
+                        1,
+                        "{m}: stored as its stripe (EC)"
+                    );
+                }
+            }
+
             /// q79 C7 (XO ruling of 13 November 2026: paged two-sync parts reachable from S3). ALLOW: an UploadPart of 63
             /// records (1,000 bytes in 16-byte records: four leaf pages of 16, 16, 16 and 15; paging is by record count,
             /// and the fixture's oracle-signed stage token binds [0, 1024), so the 128 MiB shape is the C9 bed run's)
@@ -13728,6 +13896,152 @@ mod bed_rerun {
                     assert!(sync.seen.borrow()[0].inline.is_some(), "inline kept");
                     assert!(store.written.lock().unwrap().is_empty(), "no record");
                     assert!(held.seen().is_empty());
+                }
+            }
+
+            /// S4.32 S9 (DESIGN §3.8), the gate-closed fallback: with `protection.ack_mode = one-sync-holders`, the S6.26
+            /// cross-server gate closed and this node's writes over bound copies (the S5 copies wiring's flag, set here
+            /// by the harness), each small PUT a default one-sync start would hold and answer early is served two-sync
+            /// (published before its answer, no held record, no background publication), counted once per PUT, with ONE
+            /// ERROR, at the change, for the three PUTs; the process keeps serving. Live change: the next PUT's W1 pin
+            /// reads a change back to `two-sync` and is answered one-sync again (counted no more), and a change to
+            /// `one-sync-holders` again logs its ERROR once more and sends the next PUT to two-sync.
+            #[cfg(feature = "data-path")]
+            #[test]
+            fn s432_s9_one_sync_holders_with_the_gate_closed_takes_two_sync_and_a_live_change_applies_to_the_next_put()
+             {
+                use nv_stx_metadata::catalog::AckMode;
+                assert!(
+                    !crate::exec::bench_ack::cross_server_one_sync_open(),
+                    "the S6.26 cross-server gate is closed"
+                );
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                ack.set_bound_copies(true);
+                let sync = Pub::new(Then::Commit);
+                let store = MemStore::default();
+                let put = || {
+                    let mut s = Script::default();
+                    three_byte_put(&mut s);
+                    let c = serve_bench_on(
+                        &mut s,
+                        &sync,
+                        Some(bench(&ack, &held, None, &rt)),
+                        &rt,
+                        EngineLimits::DEFAULT,
+                        &store,
+                    )
+                    .unwrap();
+                    assert_eq!(committed_put(&c).etag, pv("etag-abc"), "served");
+                };
+                let ((), log) = captured_log(|| {
+                    ack.set_ack_mode(AckMode::OneSyncHolders);
+                    for n in 1..=3 {
+                        put();
+                        assert_eq!(sync.count(), n, "PUT {n}: published before its answer");
+                        assert_eq!(ack.ack_mode_two_sync_count(), n as u64, "PUT {n}: counted");
+                    }
+                });
+                assert!(store.written.lock().unwrap().is_empty(), "no held record");
+                assert!(held.seen().is_empty(), "no background publication");
+                assert_eq!(ack.counts(), (0, 0));
+                assert_eq!(
+                    log.matches("ERROR").count(),
+                    1,
+                    "one ERROR, not one per PUT: {log}"
+                );
+                assert!(
+                    log.contains("protection.ack_mode") && log.contains("two-sync is used"),
+                    "{log}"
+                );
+                // a live change back to the default: the next PUT is answered one-sync, before its publication
+                let ((), log) = captured_log(|| {
+                    ack.set_ack_mode(AckMode::TwoSync);
+                    put();
+                });
+                assert_eq!(
+                    sync.count(),
+                    3,
+                    "no synchronous publication: one-sync again"
+                );
+                assert_eq!(
+                    store.written.lock().unwrap().len(),
+                    1,
+                    "its one held record"
+                );
+                assert!(held.seen().is_empty(), "answered before the publication");
+                held.release();
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                assert_eq!(held.seen().len(), 1, "published in the background");
+                assert_eq!(
+                    ack.ack_mode_two_sync_count(),
+                    3,
+                    "the default counts nothing"
+                );
+                assert!(!log.contains("ERROR"), "{log}");
+                // and a change to one-sync-holders again logs its ERROR once more (once per change of the value)
+                let ((), log) = captured_log(|| {
+                    ack.set_ack_mode(AckMode::OneSyncHolders);
+                    put();
+                });
+                assert_eq!(sync.count(), 4, "two-sync again");
+                assert_eq!(ack.ack_mode_two_sync_count(), 4);
+                assert_eq!(log.matches("ERROR").count(), 1, "{log}");
+            }
+
+            /// S4.32 S9, nv-stx7's ruling (2) (PRESERVE): a case U write (no server binding: on main, every multi-node
+            /// write, and a single node's) keeps main's q90 single-copy one-sync exactly, under `one-sync-holders` as
+            /// under the default: the small PUT is held, answered after its one sync before its publication, published
+            /// in the background, and never counted as the gate-closed fallback. `one-sync-holders` still logs its one
+            /// ERROR at the change (the gate is closed for the writes it governs).
+            #[cfg(feature = "data-path")]
+            #[test]
+            fn s432_s9_a_case_u_write_keeps_q90_one_sync_under_every_ack_mode() {
+                use nv_stx_metadata::catalog::AckMode;
+                for mode in [AckMode::OneSyncHolders, AckMode::TwoSync] {
+                    let m = mode.as_str();
+                    let rt = runtime();
+                    let held = Arc::new(Held::default());
+                    let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                    let sync = Pub::new(Then::Commit);
+                    let store = MemStore::default();
+                    let ((), log) = captured_log(|| {
+                        ack.set_ack_mode(mode);
+                        let mut s = Script::default();
+                        three_byte_put(&mut s);
+                        let c = serve_bench_on(
+                            &mut s,
+                            &sync,
+                            Some(bench(&ack, &held, None, &rt)),
+                            &rt,
+                            EngineLimits::DEFAULT,
+                            &store,
+                        )
+                        .unwrap();
+                        assert_eq!(committed_put(&c).etag, pv("etag-abc"), "{m}");
+                    });
+                    assert!(
+                        held.seen().is_empty(),
+                        "{m}: answered before the publication"
+                    );
+                    assert_eq!(sync.count(), 0, "{m}: no synchronous publication");
+                    assert_eq!(
+                        store.written.lock().unwrap().len(),
+                        1,
+                        "{m}: its one held record"
+                    );
+                    held.release();
+                    assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                    assert_eq!(held.seen().len(), 1, "{m}: published in the background");
+                    assert_eq!(ack.counts(), (1, 0), "{m}");
+                    assert_eq!(
+                        ack.ack_mode_two_sync_count(),
+                        0,
+                        "{m}: not the gate-closed fallback"
+                    );
+                    let errors = usize::from(mode == AckMode::OneSyncHolders);
+                    assert_eq!(log.matches("ERROR").count(), errors, "{m}: {log}");
                 }
             }
 

@@ -1101,8 +1101,15 @@ where
     // BENCH ARM (A) 1-sync ONLY: a PUT certain to be eligible holds its one record until after its verdict, when it is
     // written with its OBJECT_META under one fdatasync (before any window, so nothing is written yet). R6: a PUT holding
     // a durable reservation is never eligible, so it never holds its record
-    // Rob q125: never under an EC layout, whose PUT is coded or copied (a held record is written on one pool)
+    // Rob q125: never under an EC layout, whose PUT is coded or copied (a held record is written on one pool). S4.32 S9:
+    // the cluster's protection.ack_mode is read here, at the W1 pin of every PUT; under one-sync-holders a PUT over
+    // bound copies with the S6.26 cross-server gate closed holds nothing, so it takes two-sync (an EC one is two-sync
+    // under every mode; a single-node or case U PUT keeps q90 one-sync)
     if w1.is_ok()
+        && !a
+            .bench
+            .as_ref()
+            .is_some_and(|b| b.ack.ack_mode_two_sync(ec_layout))
         && !ec_layout
         && a.bench.as_ref().is_some_and(|b| b.ack.one_sync())
         && !matches!(
