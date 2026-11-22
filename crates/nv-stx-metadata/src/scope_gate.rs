@@ -508,7 +508,9 @@ use crate::records::cluster_session::{
 use crate::records::credential::{CredentialState, S3CredentialBody};
 use crate::records::idempotency::IdempotencyRecord;
 use crate::records::idempotency::METER_CHECKPOINT_OPERATION;
-use crate::records::infra_audit::{FAMILY_INFRA_AUDIT_EVENT, FAMILY_INFRA_AUDIT_HEAD};
+use crate::records::infra_audit::{
+    FAMILY_INFRA_AUDIT_BATCH, FAMILY_INFRA_AUDIT_EVENT, FAMILY_INFRA_AUDIT_HEAD,
+};
 use crate::records::ingress_group::FAMILY_INGRESS_GROUP;
 use crate::records::job::{Job, JobState};
 use crate::records::limits_changed::LimitsChanged;
@@ -883,12 +885,16 @@ pub fn family_admitted(
         // bounded tenant range read), the infrastructure audit partition 0 (event put, head get and put) and the three
         // exact administrative point gets; `ScopeGate` pins every key, expect and range (`budget`). No delete, no other
         // family or domain
+        // SEAM-03 INV-MD-02: (OD-TEL-24 follow-up, nv-stx5's yes, condition 3) and the one range read of partition 0's
+        // AuditBatch 0x14 rows (the append's newest-batch read, `ScopeGate::scan_range` pins the range exactly); never a
+        // 0x14 point get or write
         return match domain {
             DomainClass::Infrastructure => matches!(
                 (family, op),
                 (FAMILY_BUDGET_GRANT, Get | Put | Scan)
                     | (FAMILY_INFRA_AUDIT_EVENT, Put)
                     | (FAMILY_INFRA_AUDIT_HEAD, Get | Put)
+                    | (FAMILY_INFRA_AUDIT_BATCH, Scan)
             ),
             DomainClass::Administrative => {
                 matches!(
@@ -3803,6 +3809,18 @@ impl ScopeGate {
         self.principal_admin_idem(R::DOMAIN, R::FAMILY, FamilyOp::Scan, None, false)?;
         self.principal_admin_credential(R::DOMAIN, R::FAMILY, FamilyOp::Scan, None, false)?;
         self.principal_admin_revoke(R::DOMAIN, R::FAMILY, FamilyOp::Scan, None, false)?;
+        if self.purpose == ScopePurpose::BudgetGrantAdmin
+            && R::DOMAIN == DomainClass::Infrastructure
+            && R::FAMILY == FAMILY_INFRA_AUDIT_BATCH
+        {
+            // SEAM-03 INV-MD-07: (OD-TEL-24 follow-up, nv-stx5's condition 3) the append's newest-batch read is exactly
+            // partition 0's 0x14 range, pinned by the gate from the constant: another partition, a widened or narrowed
+            // range never reaches the store (checked before `scan_of`, whose family rule passes it)
+            return match &self.budget {
+                Some(b) => b.batch_scan(range),
+                None => Err(violation()),
+            };
+        }
         if self.purpose == ScopePurpose::BindingAdmin {
             // SEAM-03 INV-MD-02: a BindingAdmin scope range-reads its own bucket's binding rows only
             let Some((prefix, _)) = &self.binding else {

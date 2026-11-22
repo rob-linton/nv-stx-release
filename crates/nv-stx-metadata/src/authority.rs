@@ -10150,6 +10150,10 @@ pub trait MetadataAuthority: Send + Sync + 'static {
 /// [`GuardedTxn::get_fenced_lock_ahead_also`]'s answer: the fenced record and the extra one, each `None` when absent.
 pub type FencedAlso<R, A> = (Option<Versioned<R>>, Option<Versioned<A>>);
 
+/// [`GuardedTxn::last_infra_audit_batch`]'s answer: the newest AuditBatch `0x14` row's raw `(key, value)`, `None` with no
+/// batch.
+pub type InfraBatchRaw = Option<(Vec<u8>, Vec<u8>)>;
+
 /// §3.7 `GuardedTxn`, the §3.7a subset plus §3.12 `emit` (WP-D0-11 (e)); `scan` is deferred.
 pub trait GuardedTxn: Send {
     fn start_ts(&self) -> u64;
@@ -10699,6 +10703,27 @@ pub trait GuardedTxn: Send {
     > + Send {
         let _ = partition;
         async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
+    }
+    /// (OD-TEL-24 follow-up) The newest infrastructure AuditBatch `0x14` row of `partition`, raw `(key, value)`: one
+    /// reverse read of limit 1 over [`infra_audit_batch_scope_range`], at the transaction's read timestamp (a snapshot
+    /// read, never locked), so a `BudgetGrantAdmin` append to the infrastructure stream learns `sealed_through`. The row
+    /// is answered undecoded: CP-019 parses it with its one `sealed_through` parser (`infra_seal::sealed_through`, the
+    /// same one its raw membership paths use), which checks the key, the value header and the batch against the
+    /// partition. A stale snapshot under-reports what is sealed, so the lag bound fails closed. `None`: no batch yet.
+    ///
+    /// The DEFAULT answers `Ok(None)`, never an error: an implementor without this read reports nothing sealed, so the
+    /// appender takes `sealed_through` 0 and counts every event since seq 1 as unsealed. That over-reports the lag, so
+    /// the reserve bound fails closed, exactly the behaviour before this read existed; it never weakens the bound.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` outside a `BudgetGrantAdmin` scope or for a range its gate does not pin (partition 0's
+    /// only); the store's failure class.
+    fn last_infra_audit_batch(
+        &mut self,
+        partition: u16,
+    ) -> impl Future<Output = Result<InfraBatchRaw, MdError>> + Send {
+        let _ = partition;
+        async { Ok(None) }
     }
     /// (S1.18 (C) slice 1) T2 sealer: at most `limit` (≤ [`MAX_OUTBOX_READ`]) Administrative AuditEvent `0x20` rows of
     /// `partition` with `seq > after`, in order, read (not locked) at the transaction's read timestamp, over
@@ -11706,8 +11731,9 @@ pub use ingress::IngressGroupKey;
 mod budget;
 pub use budget::{
     BudgetGrantKey, FAMILY_BUDGET_GRANT, FAMILY_GRANT_INSTANCE, GrantInstanceKey,
-    InfraAuditEventKey, InfraAuditEventRow, InfraAuditHeadKey, InfraAuditHeadRow,
-    MAX_BUDGET_GRANT_SCAN, MAX_USER_GRANT_BATCH,
+    InfraAuditBatchKey, InfraAuditBatchRow, InfraAuditEventKey, InfraAuditEventRow,
+    InfraAuditHeadKey, InfraAuditHeadRow, MAX_BUDGET_GRANT_SCAN, MAX_USER_GRANT_BATCH,
+    infra_audit_batch_scope_range,
 };
 
 #[cfg(test)]
