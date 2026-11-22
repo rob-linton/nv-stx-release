@@ -1755,6 +1755,9 @@ pub(crate) struct ProcessCtx {
     /// in this slice): a Storage-role HELLO is refused as before.
     #[cfg(feature = "data-path")]
     storage_peers: Option<Arc<storage_peer::StoragePeers>>,
+    /// The `storage.rpc` sessions' SEAM-08 §3.25 tunables: the defaults in every product start (a C4 coordinator's
+    /// idle bound, `peer_dial::c4_idle_redial_ms`, is derived from them); a test may shorten the liveness.
+    session_config: SessionConfig,
 }
 
 /// One of the accept-level session slots ([`session_budget::SessionBudget::accept_cap`]: the lb pool plus the C4 peer
@@ -1819,6 +1822,7 @@ impl ProcessCtx {
             agent: None,
             #[cfg(feature = "data-path")]
             storage_peers: None,
+            session_config: SessionConfig::default(),
         })
     }
 
@@ -1838,6 +1842,14 @@ impl ProcessCtx {
             peers.admitted_count(),
         ));
         self.storage_peers = Some(peers);
+        self
+    }
+
+    /// The `storage.rpc` sessions run `config` (a test's short PING interval, so an idle session's liveness close is
+    /// seen in well under a second).
+    #[cfg(test)]
+    pub(crate) fn with_session_config(mut self, config: SessionConfig) -> Self {
+        self.session_config = config;
         self
     }
 
@@ -3106,6 +3118,14 @@ impl<S: Wire> Conn<S> {
             // SEAM-13 INV-ID-11: (CT-ID-12) a revoked lb's session is closed within one slice, not only refused per request
             if peer.is_some_and(|k| self.close_if_watched(k)) {
                 return Recv::Closed;
+            }
+            // SEAM-09 INV-TR-15: (S4.32 S5) a C4 session's windowed stage past its stall bound wakes the session thread,
+            // which aborts it and frees its node budget, with no frame of the peer's to trigger it
+            #[cfg(feature = "data-path")]
+            if let Some(Watch::Peer(p)) = peer
+                && p.stall_due()
+            {
+                return Recv::Wake;
             }
             if wake.is_some_and(|w| matches!(poll_in(w, 0), Ok(true))) {
                 return Recv::Wake;
