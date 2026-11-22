@@ -143,6 +143,26 @@ fn has(r: &nv_stx_s3::adapter::S3Response, name: &str) -> bool {
     r.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(name))
 }
 
+/// SEAM-20 INV-ERR-13: an unknown outcome after a permit `f`, rendered through relay's `exec_err` (no debug panic),
+/// stays `ERR_OUTCOME_UNKNOWN` with effect unknown and names [`COMMIT`] as its reconcile reference: never a 500
+/// `ERR_INTERNAL`.
+fn assert_renders_unknown_with_commit(f: ExecFail) {
+    assert_eq!(f.code, err::ERR_OUTCOME_UNKNOWN, "{}", f.rule);
+    let e = super::super::relay::exec_err(f);
+    assert_eq!(e.error().code(), err::ERR_OUTCOME_UNKNOWN, "{}", f.rule);
+    assert_eq!(e.error().effect(), nv_stx_errors::Effect::Unknown);
+    assert_eq!(
+        e.error().reconcile(),
+        Some(&nv_stx_errors::ReconcileRef::Commit {
+            commit_id: u128::from_be_bytes(COMMIT),
+        }),
+        "{}",
+        f.rule
+    );
+    let m = to_s3(e.error(), S3Resource::Object);
+    assert_eq!((m.http, m.code), (500, "InternalError"));
+}
+
 /// Which failures after the permit are uncertain (reconciled) and which are definite (answered as they are).
 #[test]
 fn ct_rpc_14_only_an_uncertain_ending_after_the_permit_is_reconciled() {
@@ -198,13 +218,20 @@ fn ct_s3_33_a_fenced_put_is_a_retryable_503_with_retry_after() {
     assert!(e.error().retry_after().is_some(), "Retry-After is rendered");
 }
 
-/// No live session advertises bit 11: `ERR_OUTCOME_UNKNOWN`, as before the reconcile, with no attempt.
+/// No live session advertises bit 11: `ERR_OUTCOME_UNKNOWN`, as before the reconcile, with no attempt. SEAM-20
+/// INV-ERR-13 (PUT after the permit): every cut, and storage's own `Cancel` before any reconcile, renders through
+/// relay's `exec_err` as `ERR_OUTCOME_UNKNOWN` naming the PUT's CommitId, never a debug panic or a 500 `ERR_INTERNAL`.
 #[test]
 fn ct_rpc_14_no_bit_11_peer_stays_outcome_unknown() {
     let peers = Peers::new(vec![None]);
     let f = run(&peers, cuts()[0]).unwrap_err();
     assert_eq!(f.code, err::ERR_OUTCOME_UNKNOWN);
     assert_eq!(peers.attempts(), 0);
+    for cut in cuts() {
+        assert_renders_unknown_with_commit(run(&Peers::new(vec![None]), cut).unwrap_err());
+    }
+    // the Cancel arm's own answer, as the PUT stream builds it from its Accepted CommitId
+    assert_renders_unknown_with_commit(cuts()[0].reconciled_by(Some(&COMMIT)));
 }
 
 /// `Pending` after a fence is a protocol violation: refused (`ERR_OUTCOME_UNKNOWN`), never success, never retried.
@@ -217,6 +244,7 @@ fn ct_rpc_14_pending_after_a_fence_is_refused() {
     let f = run(&peers, cuts()[2]).unwrap_err();
     assert_eq!(f.code, err::ERR_OUTCOME_UNKNOWN);
     assert_eq!(peers.attempts(), 1);
+    assert_renders_unknown_with_commit(f);
 }
 
 /// At most three attempts: failed attempts move to the next live session; every one failing stays unknown. A
@@ -233,6 +261,7 @@ fn ct_rpc_14_attempts_are_bounded_and_a_foreign_answer_is_refused() {
     let f = run(&peers, cuts()[1]).unwrap_err();
     assert_eq!(f.code, err::ERR_OUTCOME_UNKNOWN);
     assert_eq!(peers.attempts(), RECONCILE_ATTEMPTS as usize);
+    assert_renders_unknown_with_commit(f);
     // ALLOW: a failed attempt then a committed one
     let peers = Peers::new(vec![lost(), Some(Ok(committed(b"\"e\"", b"")))]);
     assert!(run(&peers, cuts()[1]).is_ok());
@@ -381,9 +410,18 @@ fn ct_s3_33_a_cut_after_a_completes_permit_reconciles_to_200_or_503() {
         let f = settle(Some(&peers), Err(cut), None).unwrap_err();
         assert_eq!((f.code, f.rule), (cut.code, cut.rule));
         assert_eq!(peers.attempts(), 0);
-        // DENY: a gated cut with no pool stays unknown
+        // DENY: a gated cut with no pool stays unknown, rendered (SEAM-20 INV-ERR-13) with the Complete's CommitId
         let f = settle(None, Err(cut), Some(COMMIT.to_vec())).unwrap_err();
         assert_eq!(f.code, err::ERR_OUTCOME_UNKNOWN);
+        assert_renders_unknown_with_commit(f);
+        // and a reconcile that settles nothing (no bit-11 peer) as well
+        let f = settle(
+            Some(&Peers::new(vec![None])),
+            Err(cut),
+            Some(COMMIT.to_vec()),
+        )
+        .unwrap_err();
+        assert_renders_unknown_with_commit(f);
     }
     // PRESERVE: a definite refusal after the permit (a permit mismatch) is answered as it is
     let peers = Peers::new(vec![Some(Ok(committed(b"\"m-2\"", b"")))]);

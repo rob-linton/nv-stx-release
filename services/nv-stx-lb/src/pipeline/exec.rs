@@ -334,10 +334,16 @@ pub(crate) struct ExecFail {
     pub(crate) code: ErrorCode,
     /// Why, for the one log line (never a byte of a body).
     pub(crate) rule: &'static str,
+    /// The CommitId an `ERR_OUTCOME_UNKNOWN` after a permit is reconciled by (`Accepted`'s), when the lb holds one.
+    pub(crate) commit: Option<[u8; 16]>,
 }
 
 fn fail(code: ErrorCode, rule: &'static str) -> ExecFail {
-    ExecFail { code, rule }
+    ExecFail {
+        code,
+        rule,
+        commit: None,
+    }
 }
 
 /// D503: the rule of a GET whose storage session was lost before storage sent anything for it: its reservation could
@@ -363,6 +369,14 @@ impl ExecFail {
             fail(err::ERR_TRANSPORT_LOST, GET_LOST_BEFORE_ANSWER)
         } else {
             self
+        }
+    }
+
+    /// S1.16: this failure naming `commit` (a 16-byte CommitId) as what reconciles it; any other length names none.
+    fn reconciled_by(self, commit: Option<&[u8]>) -> ExecFail {
+        ExecFail {
+            commit: commit.and_then(|c| <[u8; 16]>::try_from(c).ok()),
+            ..self
         }
     }
 }
@@ -417,15 +431,18 @@ pub(crate) fn uncertain_after_permit(f: &ExecFail) -> bool {
 }
 
 /// S1.16: the honest answer when no reconcile settled the outcome (no bit-11 session, every attempt failed, or a
-/// protocol violation): `ERR_OUTCOME_UNKNOWN`, as before the reconcile existed; never a guess.
-fn unknown_after(f: ExecFail, why: &'static str) -> ExecFail {
+/// protocol violation): `ERR_OUTCOME_UNKNOWN`, as before the reconcile existed; never a guess. It names `commit`, the
+/// CommitId the PUT or Complete was accepted under, as what reconciles it.
+fn unknown_after(f: ExecFail, commit: &[u8], why: &'static str) -> ExecFail {
     tracing::warn!(
         err.code = f.code.name(),
         rule = f.rule,
         why,
+        commit = %hex16(commit),
         "a PUT's outcome stays unknown"
     );
-    fail(err::ERR_OUTCOME_UNKNOWN, why)
+    // SEAM-20 INV-ERR-13: an unknown outcome names what reconciles it, the CommitId
+    fail(err::ERR_OUTCOME_UNKNOWN, why).reconciled_by(Some(commit))
 }
 
 /// S1.16: one `Reconcile` attempt in flight: its `ReconcileResult`, or why there is none.
@@ -479,11 +496,16 @@ pub(crate) async fn reconcile_put(
     let mut tried = 0u32;
     let settled = loop {
         if tried == RECONCILE_ATTEMPTS {
-            break Err(unknown_after(after, "every reconcile attempt failed"));
+            break Err(unknown_after(
+                after,
+                &ask.commit_id,
+                "every reconcile attempt failed",
+            ));
         }
         let Some(call) = peers.attempt(&header, ask) else {
             break Err(unknown_after(
                 after,
+                &ask.commit_id,
                 "no live storage session advertises reconcile.fence",
             ));
         };
@@ -494,7 +516,13 @@ pub(crate) async fn reconcile_put(
                 tracing::warn!(commit = %commit, attempt = tried, err.code = f.code.name(), rule = f.rule,
                     "a PUT's reconcile attempt failed");
             }
-            Err(_) => break Err(unknown_after(after, "the reconcile ran out of its budget")),
+            Err(_) => {
+                break Err(unknown_after(
+                    after,
+                    &ask.commit_id,
+                    "the reconcile ran out of its budget",
+                ));
+            }
         }
     };
     let result = match &settled {
@@ -520,11 +548,16 @@ fn judge(
             "storage answered Pending to a Reconcile with fence_if_unpublished: a protocol violation");
         return Err(unknown_after(
             after,
+            &ask.commit_id,
             "storage answered Pending after a fence",
         ));
     }
     if exec::validate_reconcile_result(r, true).is_err() {
-        return Err(unknown_after(after, "a ReconcileResult outside its shape"));
+        return Err(unknown_after(
+            after,
+            &ask.commit_id,
+            "a ReconcileResult outside its shape",
+        ));
     }
     match &r.outcome {
         Some(Outcome::Committed(o))
@@ -537,7 +570,11 @@ fn judge(
             })
         }
         Some(Outcome::Fenced(_)) => Err(fail(err::ERR_DEPENDENCY_UNAVAILABLE, RECONCILE_FENCED)),
-        _ => Err(unknown_after(after, "a ReconcileResult for another commit")),
+        _ => Err(unknown_after(
+            after,
+            &ask.commit_id,
+            "a ReconcileResult for another commit",
+        )),
     }
 }
 
@@ -3449,10 +3486,12 @@ impl ExecClient {
                 Err(internal("storage sent a stream event on a unary operation"))
             }
             // SEAM-08 INV-RPC-07: (S1.16) after a gated Complete's permit the outcome is storage's: uncertain
+            // SEAM-20 INV-ERR-13: an unknown outcome names what reconciles it, the Complete's CommitId
             Inbound::Cancel { .. } if ambiguous.is_some() => Err(fail(
                 err::ERR_OUTCOME_UNKNOWN,
                 "storage cancelled the Complete after its permit",
-            )),
+            )
+            .reconciled_by(ambiguous.as_deref())),
             Inbound::Cancel { .. } => Err(fail(
                 err::ERR_CANCELLED,
                 "storage cancelled a unary operation",
@@ -3491,9 +3530,11 @@ pub(crate) async fn settle_complete(
                 .await
                 .map(SettledComplete::Reconciled)
         }
-        (Err(f), Some(_), None) if uncertain_after_permit(&f) => {
-            Err(unknown_after(f, "no storage pool to reconcile through"))
-        }
+        (Err(f), Some(commit_id), None) if uncertain_after_permit(&f) => Err(unknown_after(
+            f,
+            &commit_id,
+            "no storage pool to reconcile through",
+        )),
         (done, _, _) => done.map(SettledComplete::Answered),
     }
 }
@@ -3860,7 +3901,11 @@ impl PutStream {
                 drop(self);
                 match pool {
                     Some(pool) => Box::pin(reconcile_put(pool, &header, &ask, f)).await,
-                    None => Err(unknown_after(f, "no storage pool to reconcile through")),
+                    None => Err(unknown_after(
+                        f,
+                        &ask.commit_id,
+                        "no storage pool to reconcile through",
+                    )),
                 }
             }
         }
@@ -4009,10 +4054,12 @@ impl PutStream {
                 }
                 Inbound::Cancel { .. } => {
                     // SEAM-08 INV-RPC-07: after the permit the outcome is storage's; never replayed
+                    // SEAM-20 INV-ERR-13: an unknown outcome names what reconciles it, the Accepted CommitId
                     return Err(fail(
                         err::ERR_OUTCOME_UNKNOWN,
                         "storage cancelled the PUT after its permit",
-                    ));
+                    )
+                    .reconciled_by(self.op.commit_id()));
                 }
             }
         }
