@@ -2178,7 +2178,7 @@ impl ScopeGate {
         let ok = match family {
             // SEAM-03 INV-MD-02: SEAM-24 INV-BAK-19: an import writes its own record only, never another 0xB0 kind
             FAMILY_BACKUP_RECORD => tail.first() == Some(&BACKUP_KIND_IMPORT),
-            // SEAM-06: the destination namespace's fence, its one row (empty tail), read for I1 in the admit's txn
+            // The destination namespace's fence (SEAM-06), its one row (empty tail), read for I1 in the admit's txn
             FAMILY_NAMESPACE_FENCE => !write && tail.is_empty(),
             FAMILY_DESTINATION | FAMILY_BUCKET_RECORD => !write,
             crate::authority::FAMILY_BUCKET_NAME_CATALOG => !write,

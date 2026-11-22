@@ -153,18 +153,18 @@ pub fn admit(f: &ImportFacts<'_>) -> Result<(), ImportRefusal> {
     use ImportCode as C;
     let d = &f.destination;
     let s = &f.source;
-    // SEAM-24 INV-BAK-19 I1: restore is the same-namespace path; an import never lands in its own source. The source is
-    // the verified header's only: an unverified package names no source (header data is never authority, nv-stx7's
-    // SEAM-14 condition 5), so its I1 is the destination's state alone and I2 refuses it
+    // SEAM-24 INV-BAK-19: I1: restore is the same-namespace path; an import never lands in its own source. The source
+    // is the verified header's only: an unverified package names no source (header data is never authority, nv-stx7's
+    // condition 5 under SEAM-14), so its I1 is the destination's state alone and I2 refuses it
     let own_source = f.manifest_verified && d.tenant == s.tenant && d.namespace == s.namespace;
     refuse(
         d.state == NamespaceState::Active && !own_source,
         I1,
         C::ImportNotAdmitted,
     )?;
-    // SEAM-24 I2: the operator-supplied anchor, never trust on first use
+    // I2 (SEAM-24 §3.16): the operator-supplied anchor, never trust on first use
     refuse(f.manifest_verified, I2, C::RepositoryIntegrity)?;
-    // SEAM-24 INV-BAK-19 I3 OD-BAK-24: baseline -> baseline only. baseline -> confidential needs the confidential
+    // SEAM-24 INV-BAK-19 OD-BAK-24: I3: baseline -> baseline only. baseline -> confidential needs the confidential
     // layer's admission (reserved, unsupported here); confidential -> baseline is refused by the baseline policy
     refuse(
         s.trust_class == TrustClass::TrustedInfrastructure
@@ -172,10 +172,10 @@ pub fn admit(f: &ImportFacts<'_>) -> Result<(), ImportRefusal> {
         I3,
         C::TrustClassMismatch,
     )?;
-    // SEAM-24 I4: administrative rights over two namespaces alone create no sharing (MVP §6 L450)
+    // I4 (SEAM-24 §3.16): administrative rights over two namespaces alone create no sharing (MVP §6 L450)
     refuse(f.import_authorized, I4, C::ImportNotAdmitted)?;
-    // SEAM-24 I5: every package bucket mapped exactly once onto a destination bucket that exists; no entry for a bucket
-    // the package does not hold
+    // I5 (SEAM-24 §3.16): every package bucket mapped exactly once onto a destination bucket that exists; no entry for
+    // a bucket the package does not hold
     let mapped_once = f
         .package_buckets
         .iter()

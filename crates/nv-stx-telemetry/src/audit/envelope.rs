@@ -1734,7 +1734,7 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             // SEAM-24 INV-BAK-10: identifiers and numbers only
             ensure(id16(&m.import_id), "details.import_id")?;
             ensure(id16(&m.export_id), "details.export_id")?;
-            // SEAM-24 §3.16: the first failed ImportAdmission check, 1..=5 = I1..I5
+            // The first failed ImportAdmission check (SEAM-24 §3.16), 1..=5 = I1..I5
             ensure((1..=5).contains(&m.check), "details.check")?;
             ensure(error_code_ok(&m.code), "details.code")?;
             ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")

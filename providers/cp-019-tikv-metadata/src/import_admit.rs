@@ -198,8 +198,8 @@ async fn stage<T: GuardedTxn, F: AdmitAudit>(
     if let Some(prior) = txn.get::<IdempotencyRecord>(&key).await? {
         return replay(txn, &prior.record, idem).await;
     }
-    // SEAM-06 §3.17: SEAM-24 INV-BAK-19 I1: the destination's own fence, Active; anything else is concealed and writes
-    // nothing (nv-stx5's ruling)
+    // SEAM-24 INV-BAK-19: I1: the destination's own fence (SEAM-06 §3.17), Active; anything else is concealed and
+    // writes nothing (nv-stx5's ruling)
     match txn.get::<NamespaceFence>(&NamespaceFenceKey).await? {
         Some(f) if f.record.state()? == FenceState::Active => {}
         _ => {
@@ -228,7 +228,7 @@ async fn stage<T: GuardedTxn, F: AdmitAudit>(
             return Err(concealed());
         }
     }
-    // SEAM-24 I5: the mapped destination buckets that exist and are Active, with their IDs
+    // I5 (SEAM-24 §3.16): the mapped destination buckets that exist and are Active, with their IDs
     let mut existing: Vec<(BucketName, Vec<u8>)> = Vec::new();
     for m in req.mapping {
         if existing.iter().any(|(b, _)| b == &m.destination) {
@@ -262,8 +262,8 @@ async fn stage<T: GuardedTxn, F: AdmitAudit>(
         },
         source: req.source,
         manifest_verified: req.manifest_verified,
-        // SEAM-24 I4: the route's authorization admitted the request before dispatch; a caller without the action
-        // never reaches storage (the agent's concealed answer)
+        // I4 (SEAM-24 §3.16): the route's authorization admitted the request before dispatch; a caller without the
+        // action never reaches storage (the agent's concealed answer)
         import_authorized: true,
         package_buckets: req.package_buckets,
         mapping: req.mapping,

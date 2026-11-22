@@ -230,7 +230,7 @@ fn draw_ids(
     use nv_stx_types::id::{AuditEventKind, CommitKind, ImportKind, OutboxEventKind};
     Ok(AdmitIds {
         commit: ids::mint::<Storage, CommitKind>(entropy)?,
-        // SEAM-24 §3.16: the destination kernel issues the import's ID; CP-005 never selects it
+        // The destination kernel issues the import's ID (SEAM-24 §3.16); CP-005 never selects it
         import: ids::mint::<Storage, ImportKind>(entropy)?,
         audit_event: *ids::mint::<Storage, AuditEventKind>(entropy)?.as_bytes(),
         outbox: ids::mint::<Storage, OutboxEventKind>(entropy)?,
@@ -982,7 +982,7 @@ impl ImportOps for super::ProductHandler {
             local: &self.local,
             // SEAM-13 INV-ID-09: expired, revoked or invalid: the kernel refuses the mint
             admission: self.own.admitted_now().ok(),
-            // SEAM-19 INV-DEP-14 (S4.18 F1): the current decision, read for this request; off refuses before the mint
+            // SEAM-19 INV-DEP-14: the current decision, read for this request; off refuses before the mint
             development: self.backup_development.on(),
         };
         self.rt
