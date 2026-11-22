@@ -658,6 +658,42 @@ pub(crate) fn pick_read_holder<'a>(
     pool.pick_holder(plan_holder(plan))
 }
 
+/// S4.32 S3b: the session of the next page-0 read candidate, in page-0 order, that this request has not tried
+/// (`tried`) and that has a live place the membership routes ([`ExecPool::pick_live`]); `None` when there is none.
+/// Each candidate is looked at once per call, and a tried one never.
+pub(crate) fn next_read_candidate<'a>(
+    pool: &'a ExecPool,
+    plan: &LbReadPlan,
+    tried: &[nv_stx_types::topology::InstanceRef],
+) -> Option<Picked<'a, ExecClient>> {
+    plan.pages
+        .first()
+        .map_or(&[][..], |p| p.candidates.as_slice())
+        .iter()
+        .filter(|c| !tried.contains(&c.worker))
+        .find_map(|c| pool.pick_live(|s| s.peer().storage.instance == c.worker))
+}
+
+/// S4.32 S3b: whether a relayed `op` that failed with `e` may go to another read candidate. Only a GET, and only one
+/// lost before storage answered anything of it ([`lost_before_answer`]): then nothing reached the client. A failure
+/// after the first response byte is never marked so (SEAM-07 INV-S3-19), and a PutObject, a key DELETE or any other
+/// operation never advances.
+pub(crate) fn may_advance(op: S3OperationId, e: &S3Error) -> bool {
+    op == S3OperationId::GetObject && lost_before_answer(e)
+}
+
+/// S4.32 S3b: a GET lost before any answer, as [`Pipeline::relay_pooled`] goes on with it. It is built at the GET's
+/// first such failure, never on a send that succeeds.
+struct LostGet {
+    /// The holders the GET was sent to and lost before any answer (a lost hint's holder first), in order: each is sent
+    /// one attempt, and the advance never returns to one.
+    tried: Vec<nv_stx_types::topology::InstanceRef>,
+    /// D503's one same-holder re-pick is spent (once per request).
+    repick_spent: bool,
+    /// The sends this request has made, the current one included (its `route_attempt` in the log lines).
+    attempt: u32,
+}
+
 impl<C: MonotonicClock> Pipeline<C> {
     /// E4b (multi-node bed): the session a relayed `op` on `key_bytes` runs on, and the plan it was routed by.
     /// - One storage target: the pool's least-loaded session and no plan (unchanged; B3's GET resolves nothing).
@@ -1001,6 +1037,11 @@ impl<C: MonotonicClock> Pipeline<C> {
     /// E4b: [`Self::relay`] on the session [`Self::route`] picks from `pool` (one session for the whole relay, D9-4c),
     /// with the plan it was routed by.
     ///
+    /// S4.32 S3b: a GET lost before storage answered anything of it ([`may_advance`]) goes to the next page-0 read
+    /// candidate it has not tried ([`next_read_candidate`]), at most one attempt per candidate (the hint's attempt
+    /// counts) and none once the request's deadline has passed. Only when no other candidate qualifies does it take
+    /// D503's one same-holder re-pick, once per request. Nothing is sent again after the first response byte.
+    ///
     /// # Errors
     /// The [`S3Error`] the client's response renders.
     pub(crate) async fn relay_pooled<R: AsyncBufRead + AsyncWrite + Unpin>(
@@ -1024,8 +1065,11 @@ impl<C: MonotonicClock> Pipeline<C> {
             super::holder_hint::slot(r.authority.scope(), &r.decided.bucket.bucket, key_bytes)
         });
         // D503 (XO bound: one transport-loss retry per request): set when the hinted node's session was lost and the
-        // GET fell back to ResolveRead, so that fallback is this request's one retry and the re-pick below never runs
-        let mut lost_retry_spent = false;
+        // GET fell back to ResolveRead, so that fallback is this request's one retry and the re-pick below never runs.
+        // S4.32 S3b (design owner nv-stx7: one attempt per page-0 candidate, deadline-bounded): it names the hinted
+        // holder, whose attempt is that holder's one; a fallback routed to another holder is an advance instead, and
+        // the one same-holder re-pick stays unspent
+        let mut lost_hint: Option<nv_stx_types::topology::InstanceRef> = None;
         if let Some(slot) = &hint
             && let Some(holder) = self.holder_hints.get(slot)
         {
@@ -1059,7 +1103,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                                  ResolveRead"
                             );
                             self.holder_hints.forget(slot);
-                            lost_retry_spent = true;
+                            lost_hint = Some(holder);
                         }
                         done => return done,
                     },
@@ -1067,11 +1111,26 @@ impl<C: MonotonicClock> Pipeline<C> {
                 },
             }
         }
-        let (exec, plan) = self.route(pool, &r, r.p.op(), key_bytes).await?;
+        let (mut exec, plan) = self.route(pool, &r, r.p.op(), key_bytes).await?;
         // S4.32 S3: the hint names the holder the GET was routed to (page 0's first candidate unless it was skipped)
         if let (Some(slot), Some(Ok(p))) = (hint, &plan)
             && plan_holder(p).is_some()
         {
+            // S4.32 S3b: the walk came back to the hinted holder its lost attempt was sent to: the next candidate not
+            // tried takes the GET instead, when one qualifies (else the hinted holder again, D503's one retry)
+            if let Some(lost) = lost_hint
+                && exec.peer().storage.instance == lost
+                && let Some(next) = next_read_candidate(pool, p, &[lost])
+            {
+                tracing::warn!(
+                    storage.instance = %lost.id,
+                    next.instance = %next.peer().storage.instance.id,
+                    reason = "transport lost before any answer",
+                    route_attempt = 2u32,
+                    "S4.32 S3b: a GET lost on its hinted holder before any answer advances to the next read candidate"
+                );
+                exec = next;
+            }
             self.holder_hints.put(slot, exec.peer().storage.instance);
         }
         // E4 (a): a PutObject answered 2xx hints its key to the node that stored it (`HolderHints::seed_put`)
@@ -1085,38 +1144,78 @@ impl<C: MonotonicClock> Pipeline<C> {
             resolved: plan.as_ref(),
             ..r
         };
-        let answered = match self.relay(&exec, r, body).await {
-            // D503: a GET whose session was lost before storage answered anything runs once more, on another live
-            // session (the plan's holder's, or for a plan with no holder any node's), never twice and never after an
-            // answer byte; with none, the first failure is the answer
-            Err(e)
-                if r.p.op() == S3OperationId::GetObject
-                    && !lost_retry_spent
-                    && lost_before_answer(&e) =>
-            {
-                // S4.32 S3: the holder the GET was routed to; the one retry stays on that holder's other places
-                let holder = plan
-                    .as_ref()
-                    .and_then(|p| p.as_ref().ok())
-                    .and_then(plan_holder)
-                    .map(|_| exec.peer().storage.instance);
-                match pool.repick_get(holder, &exec) {
-                    Some(again) => {
-                        tracing::warn!(
-                            storage.instance = %exec.peer().storage.instance.id,
-                            retry.instance = %again.peer().storage.instance.id,
-                            holder_named = holder.is_some(),
-                            reason = "transport lost before any answer",
-                            route_attempt = 2u32,
-                            "D503: a GET's session was lost before any answer; it runs once on another live session"
-                        );
-                        drop(exec);
-                        self.relay(&again, r, body).await
+        // S4.32 S3b: what a GET lost before any answer goes on with, built only on its first such failure
+        let mut lost_get: Option<LostGet> = None;
+        let answered = loop {
+            let e = match self.relay(&exec, r, &mut *body).await {
+                // S4.32 S3b, D503: only a GET lost before storage answered anything of it is sent again; nothing
+                // reached the client. After the first response byte a failure is the answer (SEAM-07 INV-S3-19)
+                Err(e) if may_advance(r.p.op(), &e) => e,
+                other => break other,
+            };
+            let failed = exec.peer().storage.instance;
+            // the plan a GET advances along: one that names a holder (a plan with no candidate, or no plan, keeps
+            // D503's any-session retry)
+            let named = plan
+                .as_ref()
+                .and_then(|p| p.as_ref().ok())
+                .filter(|p| plan_holder(p).is_some());
+            let state = lost_get.get_or_insert_with(|| LostGet {
+                tried: lost_hint.into_iter().collect(),
+                // D503: after a lost hint, a GET routed back to the hinted holder (no other candidate qualified), or
+                // by a plan naming no holder, was the request's one retry, as before S3b
+                repick_spent: lost_hint.is_some_and(|h| named.is_none() || h == failed),
+                attempt: u32::from(lost_hint.is_some()).saturating_add(1),
+            });
+            // S4.32 S3b: the GET advances to the next page-0 read candidate it has not tried that has a live place the
+            // membership routes: one attempt per candidate, each inside the request's own deadline
+            if let Some(p) = named {
+                if !state.tried.contains(&failed) {
+                    state.tried.push(failed);
+                }
+                if !r.header.deadline.expired(std::time::Instant::now())
+                    && let Some(next) = next_read_candidate(pool, p, &state.tried)
+                {
+                    state.attempt = state.attempt.saturating_add(1);
+                    tracing::warn!(
+                        storage.instance = %failed.id,
+                        next.instance = %next.peer().storage.instance.id,
+                        reason = "transport lost before any answer",
+                        route_attempt = state.attempt,
+                        "S4.32 S3b: a GET lost before any answer advances to the next read candidate"
+                    );
+                    // the hint names the holder the GET is now sent to
+                    if let Some(slot) = hint {
+                        self.holder_hints.put(slot, next.peer().storage.instance);
                     }
-                    None => Err(e),
+                    exec = next;
+                    continue;
                 }
             }
-            other => other,
+            // D503: no other candidate qualifies. The GET runs once more, on another live session (the holder's
+            // other places, or for a plan with no holder any node's), once per request and never after an answer
+            // byte; with none, the failure is the answer
+            if state.repick_spent {
+                break Err(e);
+            }
+            state.repick_spent = true;
+            // S4.32 S3: the holder the GET was sent to; the one retry stays on that holder's other places
+            let holder = named.map(|_| failed);
+            match pool.repick_get(holder, &exec) {
+                Some(again) => {
+                    state.attempt = state.attempt.saturating_add(1);
+                    tracing::warn!(
+                        storage.instance = %failed.id,
+                        retry.instance = %again.peer().storage.instance.id,
+                        holder_named = holder.is_some(),
+                        reason = "transport lost before any answer",
+                        route_attempt = state.attempt,
+                        "D503: a GET's session was lost before any answer; it runs once on another live session"
+                    );
+                    exec = again;
+                }
+                None => break Err(e),
+            }
         };
         if let Some((slot, holder)) = seed {
             self.holder_hints.seed_put(slot, holder, &answered);
