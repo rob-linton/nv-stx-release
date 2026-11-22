@@ -10,8 +10,16 @@
 //!    the decision under the bundle's admission members bound to that leaf, its role `Storage`, the HELLO
 //!    `admission_ref` naming it; and the TLS leaf's identity and admission URIs naming that node and admission;
 //! 4. the node the verified decision names is one of the admitted peers, which come from the bed source or catalog
-//!    (`holders[]`), never from the peer's own claim (nv-stx3's §8 condition);
+//!    (`holders[]`), never from the peer's own claim (nv-stx3's §8 condition); and (S4.32 S5, S5.6 3a-R2) it is in the
+//!    admitted set ([`super::peer_admitted`]): its `0x22` member entry is neither Fenced nor Removed, otherwise the
+//!    HELLO is refused `ID_ADMISSION_MISSING` with one warn naming the role and the node;
 //! 5. the negotiation agrees bit 6 `peer.protect-v1`, which this side requires.
+//!
+//! (S4.32 S5, MED-4) A Ready C4 session is then held, on every receive turn and before each answer is sent
+//! ([`PeerWatch`]), to the lb session's own checks (`ExecAdmission`): storage's own decision unexpired and unrevoked, and
+//! the peer's decision as verified at HELLO unexpired and unrevoked by the feed; and to the admitted set. The first
+//! failure closes the session (GOAWAY, then SESSION_ERROR with the SEAM-13 code), and a stage in flight is never
+//! answered.
 //!
 //! The HELLO_ACK carries no permit key (SEAM-08 §3.6 rule 14: only an lb initiator gets one), no chain and no key
 //! share (mTLS), and no payload transport (the records ride inline under the declared compat profile). The C4
@@ -40,19 +48,20 @@ use nv_stx_rpc::exec::service;
 use nv_stx_rpc::features::{Feature, FeatureSet};
 use nv_stx_rpc::frame::{FrameHeader, FrameType, HARD_MAX_FRAME_BODY};
 use nv_stx_rpc::hello::{self, LocalHello, ValidHello};
-use nv_stx_rpc::machine::GoAwayReason;
+use nv_stx_rpc::machine::{Action, GoAwayReason, Phase};
 use nv_stx_rpc::proto;
 use nv_stx_rpc::session::{Limits, Offer, Versions};
 use nv_stx_types::id::NodeId;
 use nv_stx_types::topology::ServiceRole;
 use prost::Message;
 
+use super::peer_admitted::{PeerAdmittedSet, PeerLink};
 use super::session_budget::BudgetRole;
 use super::tcp::TlsFacts;
 use super::{
-    Conn, INITIAL_EVENT_CREDITS, KEY_NAME, MAX_STREAMS, ProcessCtx, Recv, Refusal, STORAGE_ROLE,
-    Wire, answer_unsupported, hello_refusal, id_refusal, internal, role_mismatch, send_meta,
-    verify_role_credentials,
+    Conn, ExecAdmission, ExecExpired, INITIAL_EVENT_CREDITS, KEY_NAME, MAX_STREAMS, ProcessCtx,
+    Recv, Refusal, STORAGE_ROLE, Watch, Wire, answer_unsupported, hello_refusal, id_refusal,
+    internal, role_mismatch, send_meta, verify_role_credentials,
 };
 use crate::exec::peer_stage::{PeerSession, PeerTarget, StageHost};
 
@@ -96,18 +105,49 @@ impl<H: StageHost> PeerServe for BlockingTarget<H> {
 pub(crate) struct StoragePeers {
     /// The peer nodes the bed source or catalog names (`holders[]`), never a peer's claim.
     admitted: Vec<NodeId>,
+    /// (S4.32 S5, S5.6 3a-R2) The peers whose `0x22` member entry is neither Fenced nor Removed, shared with the
+    /// dialler; it closes a departed peer's live sessions.
+    set: Arc<PeerAdmittedSet>,
     target: Arc<dyn PeerServe>,
 }
 
 impl StoragePeers {
-    /// `admitted` from the bed source or catalog; `target` this node's C4 target.
-    pub(crate) fn new(admitted: Vec<NodeId>, target: Arc<dyn PeerServe>) -> Self {
-        Self { admitted, target }
+    /// `admitted` from the bed source or catalog; `set` the admitted set fed from the `0x22` record; `target` this
+    /// node's C4 target.
+    pub(crate) fn new(
+        admitted: Vec<NodeId>,
+        set: Arc<PeerAdmittedSet>,
+        target: Arc<dyn PeerServe>,
+    ) -> Self {
+        Self {
+            admitted,
+            set,
+            target,
+        }
     }
 
     /// Whether `node` is an admitted storage peer.
     pub(crate) fn admits(&self, node: &NodeId) -> bool {
         self.admitted.contains(node)
+    }
+
+    /// (S4.32 S5, S5.6 3a-R2) The admitted set's link for a new C4 session from `node`, or the refusal of a node the set
+    /// does not admit (its `0x22` entry Fenced, Removed or absent), logged once at warn with the role and the node.
+    ///
+    /// # Errors
+    /// `ID_ADMISSION_MISSING` when the set does not admit `node`.
+    pub(crate) fn link_admitted(&self, node: NodeId) -> Result<Arc<PeerLink>, Refusal> {
+        // SEAM-13 INV-ID-57: a peer is admitted by the cluster's record, never by its own claim; a Fenced or Removed
+        // member opens no C4 session
+        self.set.link(node).ok_or_else(|| {
+            tracing::warn!(
+                role = "storage",
+                peer_node = %node.to_text(),
+                "C4 HELLO refused: the peer is not in the admitted set (its 0x22 member entry is Fenced, Removed or \
+                 absent)"
+            );
+            id_refusal(IdCode::AdmissionMissing)
+        })
     }
 
     /// How many distinct storage peers are admitted (S5.6-3a-R1: the C4 session budget is 2 per peer, at most 16).
@@ -126,6 +166,110 @@ impl StoragePeers {
 pub(super) struct ReadyPeer {
     /// S5.6-3a-R1: holds the session's C4 peer budget charge, released by [`PeerServe::end`].
     session: PeerSession,
+    /// (S4.32 S5) What ends the session on its own.
+    watch: PeerWatch,
+}
+
+/// Why a Ready C4 session must end now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PeerEnd {
+    /// (MED-4) Storage's own or the peer's decision expired or was revoked, or there is no trusted time.
+    Admission(ExecExpired),
+    /// (S5.6 3a-R2) The peer left the admitted set (its `0x22` entry Fenced, Removed or gone).
+    Left,
+}
+
+impl PeerEnd {
+    /// The GOAWAY reason: `REVOKED` for a revocation or a departure, `ADMISSION_REFRESH_FAILED` for an expiry.
+    fn goaway(self) -> GoAwayReason {
+        match self {
+            Self::Admission(ExecExpired::Own | ExecExpired::Peer | ExecExpired::NoTrustedTime) => {
+                GoAwayReason::AdmissionRefreshFailed
+            }
+            Self::Admission(ExecExpired::PeerRevoked | ExecExpired::OwnRevoked) | Self::Left => {
+                GoAwayReason::Revoked
+            }
+        }
+    }
+
+    /// The SEAM-13 code of the SESSION_ERROR.
+    pub(crate) fn code(self) -> IdCode {
+        match self {
+            Self::Admission(e) => e.code(),
+            Self::Left => IdCode::AdmissionMissing,
+        }
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Admission(ExecExpired::Peer) => "the storage peer's admission decision expired",
+            Self::Admission(ExecExpired::PeerRevoked) => {
+                "the revocation feed revoked the storage peer's admission decision"
+            }
+            Self::Admission(e) => e.reason(),
+            Self::Left => "the storage peer left the admitted set (0x22 Fenced, Removed or gone)",
+        }
+    }
+}
+
+/// (S4.32 S5) A Ready C4 session's checks, read in O(1) on every receive turn and before each answer: the lb session's
+/// [`ExecAdmission`] over storage's own decision and the peer's verified one, then the peer's admitted-set link.
+pub(crate) struct PeerWatch {
+    node: NodeId,
+    admission: ExecAdmission,
+    link: Arc<PeerLink>,
+}
+
+impl PeerWatch {
+    /// Why the session must end now, if it must.
+    pub(crate) fn ended(&self) -> Option<PeerEnd> {
+        // SEAM-13 INV-ID-31: loads and a clock read, no signature check per request
+        if let Err(e) = self.admission.check() {
+            return Some(PeerEnd::Admission(e));
+        }
+        self.link.left().then_some(PeerEnd::Left)
+    }
+}
+
+impl<S: Wire> Conn<S> {
+    /// (S4.32 S5) When the C4 session's [`PeerWatch`] says it must end, closes it and returns `true`; otherwise `false`
+    /// and nothing is sent. The close is the lb session's revocation close: GOAWAY (`REVOKED`, or
+    /// `ADMISSION_REFRESH_FAILED` for an expiry; budget 0 for `REVOKED`) naming the last stream accepted, then the
+    /// machine's SESSION_ERROR `FAILED` with the SEAM-13 code (`ID_ADMISSION_REVOKED`, `ID_ADMISSION_EXPIRED`,
+    /// `ID_TIME_UNTRUSTED` or `ID_ADMISSION_MISSING`), logged once at warn with the peer node and the reason.
+    pub(super) fn close_if_peer_ended(&mut self, w: &PeerWatch) -> bool {
+        let Some(end) = w.ended() else {
+            return false;
+        };
+        if self.session.phase() == Phase::Closed {
+            return true;
+        }
+        let code = end.code();
+        // SEAM-13 INV-ID-11: an expired or revoked side, or a departed peer, drains and fences the C4 session
+        tracing::warn!(
+            side = "storage",
+            role = "storage",
+            peer_node = %w.node.to_text(),
+            reason = end.reason(),
+            code = code.as_str(),
+            "C4 storage peer session closed: GOAWAY and SESSION_ERROR"
+        );
+        let now = self.now();
+        let goaway = self.session.start_drain(end.goaway(), now);
+        let _ = self.exec(goaway);
+        let (status, error) = id_refusal(code);
+        for a in self.session.session_error(status, &error) {
+            if let Action::Send { header, body } = a {
+                let _ = self.send_frame(&header, &body);
+            }
+        }
+        true
+    }
+
+    /// [`Conn::recv_or_wake`] for a Ready C4 session, closing it once `w` says so.
+    fn recv_peer(&mut self, stop: &AtomicBool, w: &PeerWatch) -> Recv {
+        self.recv_into(stop, None, true, None, Some(Watch::Peer(w)))
+    }
 }
 
 /// The offer on a C4 session, either side: core and bit 6, both required; the hard frame cap (the §3.3 bound keeps
@@ -150,11 +294,14 @@ pub(crate) fn peer_hello() -> Option<LocalHello> {
     })
 }
 
-/// A verified storage peer: its leaf's SPKI, its transcript endpoint and its node, all from the verified decision.
+/// A verified storage peer: its leaf's SPKI, its transcript endpoint and its node, all from the verified decision; the
+/// decision itself (MED-4: the session's expiry and revocation check), and its admitted-set link.
 struct VerifiedStorage {
     spki: Vec<u8>,
     endpoint: Endpoint,
     node: NodeId,
+    decision: nv_stx_identity::decision::AdmissionDecision,
+    link: Arc<PeerLink>,
 }
 
 /// Checks 3 and 4 of the module doc on a Storage-role HELLO over mTLS.
@@ -205,6 +352,8 @@ fn verify_storage(
         );
         return Err(id_refusal(IdCode::AdmissionMissing));
     }
+    // S4.32 S5 (S5.6 3a-R2): and a member the 0x22 record neither fences nor removes
+    let link = peers.link_admitted(node)?;
     Ok(VerifiedStorage {
         spki,
         endpoint: Endpoint {
@@ -213,6 +362,8 @@ fn verify_storage(
             instance_generation: vh.instance.generation.get(),
         },
         node,
+        decision: v.decision.clone(),
+        link,
     })
 }
 
@@ -404,6 +555,17 @@ pub(super) fn handshake_storage<S: Wire>(
         transport = "storage.rpc mTLS",
         "C4 storage peer session ready"
     );
+    // SEAM-13 INV-ID-11: (MED-4) the session is held to the lb session's own expiry and revocation source from here on
+    let watch = PeerWatch {
+        node: peer.node,
+        admission: ExecAdmission::of_peer(
+            Arc::clone(&ident.held),
+            ident.clock,
+            &peer.decision,
+            ident.feed.clone(),
+        ),
+        link: peer.link,
+    };
     Some(ReadyPeer {
         session: PeerSession::new(
             ServiceRole::Storage,
@@ -412,6 +574,7 @@ pub(super) fn handshake_storage<S: Wire>(
             negotiated.features,
         )
         .with_charge(charge),
+        watch,
     })
 }
 
@@ -434,7 +597,8 @@ fn serve_peer_frames<S: Wire>(
     stop: &AtomicBool,
 ) {
     loop {
-        match conn.recv_or_wake(stop, None, None) {
+        // SEAM-13 INV-ID-11: (MED-4, S5.6 3a-R2) every turn looks at both decisions and the admitted set
+        match conn.recv_peer(stop, &ready.watch) {
             Recv::Closed => return,
             Recv::Wake => {}
             Recv::Stop => {
@@ -457,6 +621,11 @@ fn serve_peer_frames<S: Wire>(
                     None => continue,
                     Some(Ok(env)) if env.service == service::PEER => {
                         let resp = peers.target.serve(&mut ready.session, id, &env);
+                        // SEAM-08 INV-RPC-24: a stage that was in flight when either side's admission ended or the peer
+                        // left is never answered as a success; the session closes with the typed error instead
+                        if conn.close_if_peer_ended(&ready.watch) {
+                            return;
+                        }
                         send_meta(conn, id, &resp.encode_to_vec())
                     }
                     Some(_) => answer_unsupported(conn, id),

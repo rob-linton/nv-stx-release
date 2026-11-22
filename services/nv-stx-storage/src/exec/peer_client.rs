@@ -56,6 +56,11 @@ pub(crate) enum CallError {
     Transport,
     /// The node asked for is the coordinator's own: never a peer, never dialled (S4.32 M1).
     OwnNode,
+    /// (S4.32 S5) The peer is not, or no longer, an admitted C4 peer: it is not in the admitted set or left it (its
+    /// `0x22` entry Fenced, Removed or gone), or this node's or the peer's admission decision expired or was revoked.
+    /// The session is ended; the SEAM-13 wire code says which (`ID_ADMISSION_MISSING`, `ID_ADMISSION_REVOKED`,
+    /// `ID_ADMISSION_EXPIRED`, `ID_TIME_UNTRUSTED`). Never a success, even for a stage that was in flight.
+    NotAdmitted(u32),
 }
 
 /// One Ready C4 session to a peer storage node (the initiator's end).
@@ -317,9 +322,12 @@ pub(crate) fn stage_once(
     };
     if let Err(e) = &outcome {
         tracing::warn!(error = ?e, "C4 stage failed; abandoning it");
+        // a session that is gone (or, S4.32 S5, ended for admission) carries no abandon
         if !matches!(
             e,
-            StageError::Call(CallError::Transport | CallError::Unreachable)
+            StageError::Call(
+                CallError::Transport | CallError::Unreachable | CallError::NotAdmitted(_)
+            )
         ) {
             abandon(call, s.scope, s.stage_id, deadline_ms);
         }
@@ -491,12 +499,13 @@ fn attempt(
     let t = match &result {
         Ok(_) => health.on_complete(&node, bytes, elapsed, deadline, now),
         // the coordinator's own input or its kernel's refusal is no fault of the peer, and nothing was sent: a probe
-        // the admit took goes back (#3672 review H1), so a half-open breaker never wedges with its probe out
+        // the admit took goes back (#3672 review H1), so a half-open breaker never wedges with its probe out. (S4.32
+        // S5) An admission refusal is no health signal either: the peer is re-placed, never counted as failing
         Err(
             StageError::Input(_)
             | StageError::NeedsS2b
             | StageError::Mint
-            | StageError::Call(CallError::OwnNode),
+            | StageError::Call(CallError::OwnNode | CallError::NotAdmitted(_)),
         ) => {
             health.release_probe(&node);
             None
@@ -506,7 +515,9 @@ fn attempt(
     log_transition(&node, t, health);
     if matches!(
         result,
-        Err(StageError::Call(CallError::Transport | CallError::Deadline))
+        Err(StageError::Call(
+            CallError::Transport | CallError::Deadline | CallError::NotAdmitted(_)
+        ))
     ) {
         connector.drop_session(&node);
     }
