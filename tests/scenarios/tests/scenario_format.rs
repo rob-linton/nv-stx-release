@@ -339,6 +339,116 @@ fn every_shipped_scenario_sits_under_a_registered_seam_code() {
         found.contains(&"ext/receipts-required-gates".to_owned()),
         "the S3.3 required-gate scenario was not discovered: {found:?}"
     );
+    assert!(
+        found.contains(&"s3/ctl-s3-verbs".to_owned()),
+        "the S2.19 slice 15 S3-verbs scenario was not discovered: {found:?}"
+    );
+}
+
+/// S2.19 slice 15 (iii), XO ruling (D): the shipped `s3/ctl-s3-verbs` is tier-B and, for each of the nine S3-served
+/// verbs (every allowlisted `grant`/`s3` command, `ctl::is_s3_command`, an oracle independent of this file), has an
+/// ALLOW row (exit 0, the owner `a`) and the DENY rows (a) unknown key and bad signature (403 InvalidAccessKeyId /
+/// SignatureDoesNotMatch, exit 4), (b) the non-owner (403 AccessDenied, exit 4) and (c) B's key on A's endpoint (403
+/// InvalidAccessKeyId, exit 4); every verb that names an existing record or bucket (all but `identity-mappings list`
+/// and `set`) has (c2) B on its own endpoint concealed and (d) an absent one concealed (exit 5), and
+/// `identity-mappings set` has (e) (exit 6). Every DENY
+/// is a negative assertion with an explicit exit and guard; every ALLOW's actor is `a`.
+#[test]
+fn the_s3_verbs_scenario_has_allow_and_deny_rows_per_verb() {
+    use nv_stx_scenarios::scenario::ctl;
+    let sc = Scenario::load(Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/s3/ctl-s3-verbs/scenario.toml"
+    )))
+    .unwrap();
+    assert_eq!(
+        (sc.code.as_str(), sc.class),
+        ("s3", Some(nv_stx_scenarios::scenario::Class::TierB))
+    );
+    let verbs: Vec<&[&str]> = ctl::ALLOWED
+        .iter()
+        .copied()
+        .filter(|w| ctl::is_s3_command(w))
+        .collect();
+    assert_eq!(verbs.len(), 9);
+    /// (verb words, actor, via, exit, guard) of one ctl step.
+    type Row<'a> = (Vec<&'a str>, &'a str, Option<&'a str>, i32, Option<&'a str>);
+    let rows: Vec<Row<'_>> = sc
+        .steps
+        .iter()
+        .filter(|s| s.op == Op::Ctl)
+        .map(|s| {
+            let (w, _) = ctl::command(s.ctl.as_deref().unwrap()).unwrap();
+            assert!(ctl::is_s3_command(w), "{w:?} is not an S3 verb");
+            let actor = s.actor.as_deref().expect("every ctl step names its actor");
+            (
+                w.to_vec(),
+                actor,
+                s.via.as_deref(),
+                ctl::expected_exit(s),
+                s.negative.as_ref().map(|n| n.guard.as_str()),
+            )
+        })
+        .collect();
+    for (w, actor, _, exit, guard) in &rows {
+        assert_eq!(
+            *exit == 0,
+            guard.is_none(),
+            "{w:?}: a DENY row (exit {exit}) is a negative step with a guard, an ALLOW one is not"
+        );
+        if guard.is_none() {
+            assert_eq!(*actor, "a", "{w:?}: an ALLOW row is the owner's");
+        }
+    }
+    let has = |w: &[&str], actor: &str, via: Option<&str>, exit: i32, guard: Option<&str>| {
+        rows.iter()
+            .any(|r| r.0 == w && r.1 == actor && r.2 == via && r.3 == exit && r.4 == guard)
+    };
+    for w in verbs {
+        let name = w.join(" ");
+        assert!(has(w, "a", None, 0, None), "{name}: ALLOW");
+        assert!(
+            has(w, "x", None, 4, Some("InvalidAccessKeyId")),
+            "{name}: (a) unknown key"
+        );
+        assert!(
+            has(w, "s", None, 4, Some("SignatureDoesNotMatch")),
+            "{name}: (a) bad signature"
+        );
+        assert!(
+            has(w, "n", None, 4, Some("AccessDenied")),
+            "{name}: (b) non-owner"
+        );
+        assert!(
+            has(w, "b", Some("a"), 4, Some("InvalidAccessKeyId")),
+            "{name}: (c) B on A"
+        );
+        // `list` names no record, and `set` creates one in the endpoint's own namespace: neither has a concealed row
+        if !matches!(
+            name.as_str(),
+            "s3 identity-mappings list" | "s3 identity-mappings set"
+        ) {
+            let concealed = |actor: &str| {
+                has(w, actor, None, 5, Some("NoSuchKey"))
+                    || has(w, actor, None, 5, Some("NoSuchBucket"))
+            };
+            assert!(
+                concealed("b"),
+                "{name}: (c2) B on its own endpoint, concealed"
+            );
+            assert!(
+                concealed("a"),
+                "{name}: (d) absent record or bucket, concealed"
+            );
+        }
+    }
+    assert!(has(
+        &["s3", "identity-mappings", "set"],
+        "a",
+        None,
+        6,
+        Some("BucketAlreadyOwnedByYou")
+    ));
 }
 
 /// The shipped S3.3 required-gate scenario (SEAM-16 code `ext`): an install, a bind with a required sync `put.admit`

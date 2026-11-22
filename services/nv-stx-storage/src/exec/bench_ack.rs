@@ -4167,7 +4167,7 @@ fn answered_chunks(job: &Job) -> Option<AnsweredChunks> {
 }
 
 /// The publication request of `job`, for `put` (the job's own, or with the arm's head-age guard).
-fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> {
+pub(crate) fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> {
     PublishRequest {
         // S4.3 C2 (R-S43C1-c): an answered PUT is never refused for its lease (`answered` below); the census blocks on
         // it instead while it is pending ([`BenchAck::pending_sealed_under`])

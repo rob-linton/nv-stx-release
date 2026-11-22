@@ -34,11 +34,27 @@
 //! The record ([`CtlReport`], a step's `ctl` in `steps.json.raw`) holds the words, the argument counts, the expected
 //! and observed exit and the times. It never holds an argument value, a bound argument, stdout, stderr or the program's
 //! path (`<nvstxctl>`): any of them may name an endpoint or a credential source.
+//!
+//! S3 commands (S2.19 slice 15 (iii), [`is_s3_command`]; `super`'s module docs, "ctl S3 commands"):
+//! - a step with `actor` runs as `<path> <words…> <bound args…> <connection…> <step args…>`, the connection being
+//!   [`CONNECTION_FLAGS`] with the values of the actor's `--actor` binding ([`connection`]); a bound argument naming one
+//!   of those flags runs nothing ([`StepResult::NotSent`]), so a run never passes nv-stxctl two of them;
+//! - stdout (at most [`MAX_STDOUT_BYTES`] kept) and stderr (at most [`MAX_STDERR_BYTES`]) are read, never recorded;
+//! - a negative step ([`judge_negative`]) observes as its guard the S3 `<Code>` of nv-stxctl's refusal line on stderr,
+//!   else its `x-nv-stx-error-code` ([`stderr_guard`]): exit 0 is the forbidden command accepted
+//!   ([`StepResult::Mismatch`], observed [`OBSERVED_ACCEPTED`]); the expected exit with the guard passes; the guard with
+//!   another exit fails; any other code, or none, leaves the guard unproven ([`StepResult::GuardUnproven`], NO DATA);
+//!   2, 9, 13, a kill or a signal keep [`judge`]'s results;
+//! - a positive step that exited as expected then checks `expect.stdout` ([`stdout_mismatch`]) and takes each `save`
+//!   from its one-token stdout ([`stdout_token`]); either failing is [`StepResult::Mismatch`], its detail naming the
+//!   entry or placeholder, never a value.
 
 use super::run::{StepResult, utc};
 use super::{Step, failpoint_like, fill, tier_b_path_refusal};
+use nv_stx_testkit::evidence::OBSERVED_ACCEPTED;
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
@@ -194,6 +210,88 @@ pub const EXIT_TRANSPORT: i32 = 13;
 pub const MAX_ARGS: usize = 64;
 /// The longest argument, written or filled.
 pub const MAX_ARG_BYTES: usize = 4096;
+/// The S3 connection flags a step's `actor` binds (tools/nv-stxctl/src/s3.rs: every S3 verb's `--endpoint`, `--sni`,
+/// `--ca`, `--credentials`), in the order they are passed.
+pub const CONNECTION_FLAGS: [&str; 4] = ["--endpoint", "--sni", "--ca", "--credentials"];
+/// A ctl `save`'s only source: the whole stdout, one token ([`stdout_token`]).
+pub const SAVE_STDOUT: &str = "stdout";
+/// The most `expect.stdout` entries a step may name.
+pub const MAX_STDOUT_EXPECT: usize = 16;
+/// The most stdout kept to judge (the rest is read and dropped).
+pub const MAX_STDOUT_BYTES: usize = 64 << 10;
+/// The most stderr kept to find a refusal's codes in.
+pub const MAX_STDERR_BYTES: usize = 4096;
+
+/// Whether a command's words are an S3-served command (`grant …`, `s3 …`): the commands whose connection an actor
+/// binds and whose refusal line names the S3 `<Code>`.
+pub fn is_s3_command(words: &[&str]) -> bool {
+    matches!(words.first(), Some(&"grant") | Some(&"s3"))
+}
+
+/// An `expect.stdout` entry, written or filled: 1-[`MAX_ARG_BYTES`] bytes of printable ASCII or tab.
+pub fn valid_stdout_prefix(p: &str) -> bool {
+    !p.is_empty()
+        && p.len() <= MAX_ARG_BYTES
+        && p.bytes().all(|b| b == b'\t' || (0x20..=0x7e).contains(&b))
+}
+
+/// The S3 connection arguments of an actor's binding: [`CONNECTION_FLAGS`] with the endpoint's address and SNI, the
+/// run's CA file and the actor's credentials file.
+pub fn connection(addr: &str, sni: &str, ca: &Path, creds: &Path) -> Vec<String> {
+    let mut v = Vec::with_capacity(8);
+    for (f, x) in CONNECTION_FLAGS.iter().zip([
+        addr.to_owned(),
+        sni.to_owned(),
+        ca.display().to_string(),
+        creds.display().to_string(),
+    ]) {
+        v.push((*f).to_owned());
+        v.push(x);
+    }
+    v
+}
+
+/// The guard nv-stxctl's refusal line on stderr names (`… HTTP <s>, Code <C>, x-nv-stx-error-code <E>`, s3.rs
+/// `classify`): the S3 `<Code>` (1-64 ASCII letters and digits), else the `x-nv-stx-error-code` (1-64 of
+/// `[A-Z0-9_]`), else `None`. Nothing else of stderr is ever returned.
+pub fn stderr_guard(stderr: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(stderr);
+    let token = |marker: &str, ok: fn(u8) -> bool| {
+        text.match_indices(marker).find_map(|(i, m)| {
+            let t: String = text[i + m.len()..]
+                .bytes()
+                .take_while(|b| ok(*b))
+                .map(char::from)
+                .collect();
+            (1..=64).contains(&t.len()).then_some(t)
+        })
+    };
+    token(", Code ", |b| b.is_ascii_alphanumeric()).or_else(|| {
+        token(", x-nv-stx-error-code ", |b| {
+            b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'
+        })
+    })
+}
+
+/// The 0-based index of the first `prefixes` entry no stdout line after the previous entry's starts with, or `None`
+/// when every entry matched in order.
+pub fn stdout_mismatch(stdout: &[u8], prefixes: &[String]) -> Option<usize> {
+    let text = String::from_utf8_lossy(stdout);
+    let mut lines = text.lines();
+    prefixes
+        .iter()
+        .position(|p| !lines.by_ref().any(|l| l.starts_with(p.as_str())))
+}
+
+/// The one token a `save` takes: stdout less its trailing line end, 1-[`MAX_ARG_BYTES`] bytes of visible ASCII (no
+/// space, tab or second line), else `None`.
+pub fn stdout_token(stdout: &[u8]) -> Option<String> {
+    let t = std::str::from_utf8(stdout).ok()?;
+    let t = t.strip_suffix('\n').unwrap_or(t);
+    let t = t.strip_suffix('\r').unwrap_or(t);
+    (!t.is_empty() && t.len() <= MAX_ARG_BYTES && t.bytes().all(|b| (0x21..=0x7e).contains(&b)))
+        .then(|| t.to_owned())
+}
 
 /// The allowlisted command `argv` starts with (the longest that matches) and the arguments after it.
 pub fn command(argv: &[String]) -> Option<(&'static [&'static str], &[String])> {
@@ -344,6 +442,10 @@ pub struct CtlReport {
     pub args: usize,
     /// How many `--nvstxctl-arg` arguments were bound (never their values).
     pub bound_args: usize,
+    /// How many S3 connection arguments the step's `actor` bound ([`connection`]; never their values); absent when
+    /// none.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub connection_args: usize,
     pub expected_exit: i32,
     /// The exit code; `None` when it was not run or did not exit by itself (killed at the timeout, a signal).
     pub exit: Option<i32>,
@@ -361,17 +463,59 @@ pub fn expected_exit(s: &Step) -> i32 {
     s.expect.as_ref().and_then(|x| x.exit).unwrap_or(0)
 }
 
-/// Runs one `ctl` step (module docs): `program` is the bound nv-stxctl, `bound` the `--nvstxctl-arg` arguments.
-/// Returns the step's result, its detail and its record.
+/// What one `ctl` step came to: its result, detail and record, the guard a negative step observed and the
+/// placeholders a positive step saved.
+#[derive(Debug)]
+pub(crate) struct CtlOutcome {
+    pub(crate) result: StepResult,
+    pub(crate) detail: Option<String>,
+    pub(crate) report: Option<CtlReport>,
+    pub(crate) observed_guard: Option<String>,
+    pub(crate) saves: Vec<(String, String)>,
+}
+
+impl CtlOutcome {
+    fn new(result: StepResult, detail: Option<String>, report: Option<CtlReport>) -> Self {
+        CtlOutcome {
+            result,
+            detail,
+            report,
+            observed_guard: None,
+            saves: Vec::new(),
+        }
+    }
+}
+
+/// `r`'s first `cap` bytes, read to its end on its own thread (so a full pipe never blocks the child).
+fn drain(mut r: impl Read + Send + 'static, cap: usize) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match r.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(k) => {
+                    let room = cap.saturating_sub(kept.len()).min(k);
+                    kept.extend_from_slice(buf.get(..room).unwrap_or_default());
+                }
+            }
+        }
+        kept
+    })
+}
+
+/// Runs one `ctl` step (module docs): `program` is the bound nv-stxctl, `bound` the `--nvstxctl-arg` arguments and
+/// `conn` the step actor's S3 connection ([`connection`]; empty without an `actor`).
 pub(crate) async fn ctl_step(
     s: &Step,
     program: Option<&Path>,
     bound: &[String],
+    conn: &[String],
     vars: &BTreeMap<String, String>,
     timeout: Duration,
-) -> (StepResult, Option<String>, Option<CtlReport>) {
+) -> CtlOutcome {
     let Some((words, args)) = s.ctl.as_deref().and_then(command) else {
-        return (
+        return CtlOutcome::new(
             StepResult::NotSent,
             Some("not an allowlisted ctl step (Scenario::parse refuses it)".to_owned()),
             None,
@@ -383,6 +527,7 @@ pub(crate) async fn ctl_step(
         words: words.to_vec(),
         args: args.len(),
         bound_args: bound.len(),
+        connection_args: conn.len(),
         expected_exit: expected,
         exit: None,
         started_utc: None,
@@ -394,14 +539,60 @@ pub(crate) async fn ctl_step(
         .into_iter()
         .next()
     {
-        return (StepResult::NotSent, Some(why), Some(r));
+        return CtlOutcome::new(StepResult::NotSent, Some(why), Some(r));
+    }
+    // nv-stxctl given a connection flag twice: which one wins is its parser's business, never the run's
+    if !conn.is_empty()
+        && bound.iter().any(|b| {
+            let name = b.split('=').next().unwrap_or(b);
+            CONNECTION_FLAGS.contains(&name)
+        })
+    {
+        return CtlOutcome::new(
+            StepResult::NotSent,
+            Some(
+                "the step's actor binds the S3 connection, and an --nvstxctl-arg names one of its flags too: \
+                 nothing was run"
+                    .to_owned(),
+            ),
+            Some(r),
+        );
     }
     let filled = match fill_args(args, vars) {
         Ok(f) => f,
-        Err(why) => return (StepResult::NotSent, Some(why), Some(r)),
+        Err(why) => return CtlOutcome::new(StepResult::NotSent, Some(why), Some(r)),
+    };
+    let stdout_expect = match s
+        .expect
+        .as_ref()
+        .map_or(&[][..], |x| &x.stdout[..])
+        .iter()
+        .enumerate()
+        .map(|(k, p)| {
+            fill(p, |n| vars.get(n).cloned())
+                .map_err(|e| format!("expect.stdout entry {}: {e}", k + 1))
+                .and_then(|v| {
+                    valid_stdout_prefix(&v).then_some(v).ok_or_else(|| {
+                        format!(
+                            "expect.stdout entry {} as filled is not printable ASCII or tab",
+                            k + 1
+                        )
+                    })
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(v) => v,
+        Err(why) => {
+            return CtlOutcome::new(
+                StepResult::NotSent,
+                Some(format!("{why}; nothing was run")),
+                Some(r),
+            );
+        }
     };
     let Some(program) = program else {
-        return (
+        return CtlOutcome::new(
             StepResult::NotSent,
             Some("no --nvstxctl is bound: nothing was run".to_owned()),
             Some(r),
@@ -414,10 +605,11 @@ pub(crate) async fn ctl_step(
     let spawned = Command::new(program)
         .args(words)
         .args(bound)
+        .args(conn)
         .args(&filled)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn();
     let stamp = |r: &mut CtlReport| {
         #[allow(clippy::disallowed_methods)] // the driver clock of the record
@@ -431,13 +623,16 @@ pub(crate) async fn ctl_step(
         Err(e) => {
             stamp(&mut r);
             // an io::Error's text names its kind, never the path
-            return (
+            return CtlOutcome::new(
                 StepResult::CtlFailed,
                 Some(format!("nv-stxctl did not start: {e}; nothing was run")),
                 Some(r),
             );
         }
     };
+    // read on their own threads; never joined after a kill (a grandchild may hold a pipe open)
+    let out = child.stdout.take().map(|p| drain(p, MAX_STDOUT_BYTES));
+    let err = child.stderr.take().map(|p| drain(p, MAX_STDERR_BYTES));
     let deadline = t0 + timeout;
     let status = loop {
         match child.try_wait() {
@@ -449,7 +644,7 @@ pub(crate) async fn ctl_step(
                 let _ = child.kill();
                 let _ = child.wait();
                 stamp(&mut r);
-                return (
+                return CtlOutcome::new(
                     StepResult::CtlFailed,
                     Some(format!(
                         "nv-stxctl did not exit within {timeout:?} and was killed"
@@ -461,7 +656,7 @@ pub(crate) async fn ctl_step(
                 let _ = child.kill();
                 let _ = child.wait();
                 stamp(&mut r);
-                return (
+                return CtlOutcome::new(
                     StepResult::CtlFailed,
                     Some(format!("nv-stxctl's wait failed: {e}")),
                     Some(r),
@@ -471,8 +666,116 @@ pub(crate) async fn ctl_step(
     };
     stamp(&mut r);
     r.exit = status.code();
-    let (result, detail) = judge(status.code(), expected);
-    (result, detail, Some(r))
+    let joined = |h: Option<std::thread::JoinHandle<Vec<u8>>>| {
+        h.and_then(|h| h.join().ok()).unwrap_or_default()
+    };
+    let (stdout, stderr) = (joined(out), joined(err));
+    let mut o = match &s.negative {
+        Some(neg) => {
+            let (result, detail, observed) =
+                judge_negative(status.code(), expected, &neg.guard, &stderr);
+            CtlOutcome {
+                observed_guard: observed,
+                ..CtlOutcome::new(result, detail, None)
+            }
+        }
+        None => {
+            let (result, detail) = judge(status.code(), expected);
+            judge_output(result, detail, s, &stdout, &stdout_expect)
+        }
+    };
+    o.report = Some(r);
+    o
+}
+
+/// A positive step's stdout once its exit held (module docs): `expect.stdout` (already filled), then each `save`.
+fn judge_output(
+    result: StepResult,
+    detail: Option<String>,
+    s: &Step,
+    stdout: &[u8],
+    stdout_expect: &[String],
+) -> CtlOutcome {
+    if result != StepResult::AsExpected {
+        return CtlOutcome::new(result, detail, None);
+    }
+    if let Some(k) = stdout_mismatch(stdout, stdout_expect) {
+        return CtlOutcome::new(
+            StepResult::Mismatch,
+            Some(format!(
+                "nv-stxctl's stdout holds no line for expect.stdout entry {} after the entries before it",
+                k + 1
+            )),
+            None,
+        );
+    }
+    let mut saves = Vec::new();
+    for name in s.save.keys() {
+        match stdout_token(stdout) {
+            Some(v) => saves.push((name.clone(), v)),
+            None => {
+                return CtlOutcome::new(
+                    StepResult::Mismatch,
+                    Some(format!(
+                        "save {name}: nv-stxctl's stdout is not one token of visible ASCII"
+                    )),
+                    None,
+                );
+            }
+        }
+    }
+    CtlOutcome {
+        saves,
+        ..CtlOutcome::new(result, None, None)
+    }
+}
+
+/// Judges a negative step (module docs): (result, detail, observed guard). The detail names exits and codes only.
+pub fn judge_negative(
+    code: Option<i32>,
+    expected: i32,
+    guard: &str,
+    stderr: &[u8],
+) -> (StepResult, Option<String>, Option<String>) {
+    if code == Some(0) {
+        return (
+            StepResult::Mismatch,
+            Some(format!(
+                "nv-stxctl exited 0: the forbidden command was accepted, expected exit {expected} {guard}"
+            )),
+            Some(OBSERVED_ACCEPTED.to_owned()),
+        );
+    }
+    let observed = stderr_guard(stderr);
+    match code {
+        None | Some(EXIT_USAGE | EXIT_UNSUPPORTED | EXIT_TRANSPORT) if code != Some(expected) => {
+            let (result, detail) = judge(code, expected);
+            (result, detail, observed)
+        }
+        Some(c) if observed.as_deref() == Some(guard) && c == expected => {
+            (StepResult::AsExpected, None, observed)
+        }
+        Some(c) if observed.as_deref() == Some(guard) => (
+            StepResult::Mismatch,
+            Some(format!(
+                "nv-stxctl exited {c} {guard}, expected exit {expected}"
+            )),
+            observed,
+        ),
+        c => (
+            StepResult::GuardUnproven,
+            Some(format!(
+                "nv-stxctl exited {} refused by {}, not by the expected guard {guard}",
+                c.map_or_else(|| "by a signal".to_owned(), |c| c.to_string()),
+                observed.as_deref().unwrap_or("no error code")
+            )),
+            observed,
+        ),
+    }
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// Judges an exit code against the expected one (module docs).
@@ -773,6 +1076,164 @@ mod tests {
             fill_args(&argv(&["{w}"]), &vars).unwrap_err(),
             "ctl argument 1: placeholder `{w}` has no value"
         );
+    }
+
+    /// S2.19 slice 15 (iii): the S3 commands are the `grant` and `s3` rows of the allowlist, and every one of them is
+    /// a `s3(...)` row of nv-stxctl's table (the oracle of
+    /// `the_allowlist_is_node_cluster_and_s3_rows_of_the_nv_stxctl_table`); no node or cluster command is one.
+    #[test]
+    fn the_s3_commands_are_the_tables_s3_rows() {
+        let rows = table_rows();
+        let s3: Vec<&&[&str]> = ALLOWED.iter().filter(|w| is_s3_command(w)).collect();
+        assert_eq!(s3.len(), 9, "the nine S3-served verbs of S2.19 slice 15");
+        for w in ALLOWED {
+            let ctors: Vec<&str> = rows
+                .iter()
+                .filter(|r| r.words == *w)
+                .map(|r| r.ctor)
+                .collect();
+            assert_eq!(
+                is_s3_command(w),
+                ctors.iter().all(|c| *c == "s3"),
+                "`{}`: {ctors:?}",
+                w.join(" ")
+            );
+        }
+    }
+
+    /// The guard of a refusal line is its S3 `<Code>`, else its `x-nv-stx-error-code`; nothing else of stderr (a
+    /// path, a host, free text) is ever taken, and a malformed or over-long code is none.
+    #[test]
+    fn the_stderr_guard_is_the_refusal_lines_code() {
+        let g = |s: &str| stderr_guard(s.as_bytes());
+        assert_eq!(
+            g("nv-stxctl: grant create: HTTP 403, Code InvalidAccessKeyId\n").as_deref(),
+            Some("InvalidAccessKeyId")
+        );
+        assert_eq!(
+            g("nv-stxctl: identity-mappings set: HTTP 409, Code BucketAlreadyOwnedByYou, x-nv-stx-error-code AUZ_SID_IN_USE\n")
+                .as_deref(),
+            Some("BucketAlreadyOwnedByYou")
+        );
+        assert_eq!(
+            g("nv-stxctl: folder-security put: HTTP 503, x-nv-stx-error-code IO_PUBLISH_CONFLICT\n").as_deref(),
+            Some("IO_PUBLISH_CONFLICT")
+        );
+        for none in [
+            "",
+            "nv-stxctl: grant create: 10.0.0.1:443: no verified connection: refused\n",
+            "nv-stxctl: grant create: HTTP 500\n",
+            "Code NoSuchKey without the line's comma\n",
+            &format!("x: HTTP 404, Code {}\n", "A".repeat(65)),
+        ] {
+            assert_eq!(g(none), None, "{none:?}");
+        }
+        assert_eq!(
+            stderr_guard(b"x: HTTP 404, Code NoSuchKey\xff\n").as_deref(),
+            Some("NoSuchKey")
+        );
+    }
+
+    /// `expect.stdout` entries match line prefixes in order, each on a later line; `save` takes one visible token.
+    #[test]
+    fn stdout_prefixes_and_the_saved_token() {
+        let out = b"principal:pr_1\tS-1-5-21-1001\t2026-11-22T00:00:00Z\t1\nprincipal:pr_2\tS-1-5-21-1002\tx\t1\n";
+        let v = |p: &[&str]| p.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(stdout_mismatch(out, &[]), None);
+        assert_eq!(
+            stdout_mismatch(
+                out,
+                &v(&["principal:pr_1\tS-1-5-21-1001\t", "principal:pr_2\t"])
+            ),
+            None
+        );
+        // the wrong order, a value that is not a line's start, a second match of one line
+        assert_eq!(
+            stdout_mismatch(out, &v(&["principal:pr_2\t", "principal:pr_1\t"])),
+            Some(1)
+        );
+        assert_eq!(stdout_mismatch(out, &v(&["S-1-5-21-1001"])), Some(0));
+        assert_eq!(
+            stdout_mismatch(out, &v(&["principal:pr_2", "principal:pr_2"])),
+            Some(1)
+        );
+        assert_eq!(
+            stdout_token(b"gt_0123456789abcdefghjkmnpqrs\n").as_deref(),
+            Some("gt_0123456789abcdefghjkmnpqrs")
+        );
+        for bad in [&b""[..], b"\n", b"a b\n", b"a\tb\n", b"a\nb\n", b"\xff\n"] {
+            assert_eq!(stdout_token(bad), None, "{bad:?}");
+        }
+        assert!(
+            valid_stdout_prefix("a\tb") && !valid_stdout_prefix("a\nb") && !valid_stdout_prefix("")
+        );
+    }
+
+    /// A negative step's judgement: exit 0 is the forbidden command accepted; the expected exit with the guard passes;
+    /// the guard with another exit fails; another code or none is unproven; 2, 9, 13 and a signal keep `judge`'s.
+    #[test]
+    fn negative_exits_are_judged() {
+        let line = b"nv-stxctl: grant revoke: HTTP 403, Code AccessDenied\n";
+        let j = |code, err: &[u8]| judge_negative(code, 4, "AccessDenied", err);
+        assert_eq!(
+            j(Some(4), line),
+            (
+                StepResult::AsExpected,
+                None,
+                Some("AccessDenied".to_owned())
+            )
+        );
+        let (r, _, o) = j(Some(0), b"");
+        assert_eq!(
+            (r, o.as_deref()),
+            (StepResult::Mismatch, Some(OBSERVED_ACCEPTED))
+        );
+        assert_eq!(j(Some(5), line).0, StepResult::Mismatch);
+        let (r, d, o) = j(
+            Some(4),
+            b"nv-stxctl: grant revoke: HTTP 403, Code InvalidAccessKeyId\n",
+        );
+        assert_eq!(
+            (r, o.as_deref()),
+            (StepResult::GuardUnproven, Some("InvalidAccessKeyId"))
+        );
+        assert!(
+            d.unwrap()
+                .contains("not by the expected guard AccessDenied")
+        );
+        assert_eq!(j(Some(4), b"").0, StepResult::GuardUnproven);
+        assert_eq!(j(Some(2), line).0, StepResult::CtlFailed);
+        assert_eq!(j(Some(9), line).0, StepResult::Unsupported);
+        assert_eq!(j(Some(13), line).0, StepResult::NotReached);
+        assert_eq!(j(None, line).0, StepResult::CtlFailed);
+    }
+
+    /// The connection an actor binds: the four S3 flags, in order, with the endpoint, SNI, CA and credentials file.
+    #[test]
+    fn an_actors_connection_is_the_four_s3_flags() {
+        let c = connection(
+            "127.0.0.1:443",
+            "bed.s3.local",
+            Path::new("/r/ca.pem"),
+            Path::new("/r/creds-n"),
+        );
+        assert_eq!(
+            c,
+            [
+                "--endpoint",
+                "127.0.0.1:443",
+                "--sni",
+                "bed.s3.local",
+                "--ca",
+                "/r/ca.pem",
+                "--credentials",
+                "/r/creds-n"
+            ]
+        );
+        // each is a target flag: a scenario can never write one itself
+        for f in CONNECTION_FLAGS {
+            assert!(TARGET_FLAGS.contains(&f), "{f}");
+        }
     }
 
     /// The exit judgement (SEAM-20 §3.26).

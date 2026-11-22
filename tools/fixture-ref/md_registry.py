@@ -133,7 +133,12 @@ PENDING = [dict(domain="namespace", tag=0xE7, name="ObjectGroup",
            # cleared against main and every open PR branch (0x2D is SystemRoot's on #2957/#3116, 20 November 2026);
            # the §3.4.6 row follows in the daily docs PR
            dict(domain="administrative", tag=0x2E, name="NamespaceNameIndex",
-                tuple=["name:esc"], alt=[], shape="plain", optional=False)]
+                tuple=["name:esc"], alt=[], shape="plain", optional=False),
+           # S4.10b2-1 (nv-stx's SEAM-03 ruling of 22 November 2026, Q1): one (namespace, security domain) key-domain
+           # registration, SecurityDomainRegistration; tag 0xC3 cleared against main and every origin branch (22
+           # November 2026); the §3.4.4 row follows in the daily docs PR
+           dict(domain="namespace", tag=0xC3, name="SecurityDomainRegistration",
+                tuple=["security_domain:id128"], alt=[], shape="plain", optional=False)]
 # Body schemas the code carries ahead of the §3.6.11 table (order-free, as PENDING): each is used only while the
 # document lists no body for its (domain, tag); the daily docs PR adds the §3.6.11 row and the entry then stops applying.
 # (domain, tag) -> [(schema_id, schema_version, message, file)].
@@ -163,6 +168,9 @@ PENDING_BODIES = {
     # S85 (the SEAM-03 owner nv-stx5's ruling of 19 November 2026): one plugin binding's private state key, SEAM-16
     # §3.12.4; 0x034A is HeldKeyMarker's, the next free is 0x034C
     ("namespace", 0x85): [(0x034B, 1, "BindingStateValue", "binding-state.v1.proto")],
+    # S4.10b2-1 (nv-stx's SEAM-03 ruling of 22 November 2026, Q1): the SecurityDomainRegistration 0xC3 body, 0x0353
+    # (0x0351 is held by an open branch; 0x0353-0x0358 checked free against main and every origin branch)
+    ("namespace", 0xC3): [(0x0353, 1, "SecurityDomainRegistration", "security-domain-registration.v1.proto")],
 }
 # The administrative families whose pending bodies carry SEAM-25's high byte 0x19 (S4.20 P1b-1, P2-2, P2-5), and nothing
 # else may.
@@ -254,10 +262,10 @@ def rows(exact=True):
     # (B) slice 3); 153 with the pending administrative IntakeCursor 0x14, UsageBatch 0x15, IntervalUsage 0x16 and
     # GapRecord 0x1A (S4.20 P1b-1); 155 with the pending administrative IntervalStatus 0x17 and LevelCarry 0x18 (S4.20
     # P2-2); 156 with the pending administrative UsageCorrection 0x1B (S4.20 P2-5); 157 with the pending administrative
-    # NamespaceNameIndex 0x2E (S3.6 slice 1b). --check-lead lets the document lead: more rows there than in the code is
-    # not an error.
+    # NamespaceNameIndex 0x2E (S3.6 slice 1b); 158 with the pending namespace SecurityDomainRegistration 0xC3
+    # (S4.10b2-1). --check-lead lets the document lead: more rows there than in the code is not an error.
     if exact:
-        assert len(out) == 157, f"expected 157 families, found {len(out)}"
+        assert len(out) == 158, f"expected 158 families, found {len(out)}"
     return out
 
 
