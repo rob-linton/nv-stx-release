@@ -729,6 +729,12 @@ pub mod audit_details {
         /// 0x0009000A `bak.export.started` (SEAM-24; S4.18 T5-1).
         #[prost(message, tag = "589834")]
         BakExportStarted(super::BakExportStarted),
+        /// 0x0009000B `bak.import.admitted` (SEAM-24; S4.18 T5-2).
+        #[prost(message, tag = "589835")]
+        BakImportAdmitted(super::BakImportAdmitted),
+        /// 0x0009000C `bak.import.refused` (SEAM-24; S4.18 T5-2).
+        #[prost(message, tag = "589836")]
+        BakImportRefused(super::BakImportRefused),
         /// 0x0009000D `bak.restore.validated` (SEAM-24; S4.18 T4-2).
         #[prost(message, tag = "589837")]
         BakRestoreValidated(super::BakRestoreValidated),
@@ -1393,6 +1399,51 @@ pub struct BakExportStarted {
     pub snapshot_ts: u64,
     /// 8 B: the SEAM-20 key fingerprint, never the `Idempotency-Key`.
     #[prost(bytes = "vec", tag = "8")]
+    pub key_fingerprint: Vec<u8>,
+}
+
+/// `BakImportAdmitted` (SEAM-24 §3.16, INV-BAK-10; S4.18 T5-2): the destination kernel admitted an operator-directed
+/// namespace import after `ImportAdmission` I1-I5 passed, written with the import record. Identifiers and numbers only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BakImportAdmitted {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B `ImportId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub import_id: Vec<u8>,
+    /// 16 B `ExportId`, never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub export_id: Vec<u8>,
+    /// The verified manifest's object count (may be 0).
+    #[prost(uint64, tag = "4")]
+    pub objects_total: u64,
+    /// 8 B: the SEAM-20 key fingerprint, never the `Idempotency-Key`.
+    #[prost(bytes = "vec", tag = "5")]
+    pub key_fingerprint: Vec<u8>,
+}
+
+/// `BakImportRefused` (SEAM-24 §3.16, INV-BAK-10; S4.18 T5-2): `ImportAdmission` refused an operator-directed
+/// namespace import at its first failed check. Identifiers and numbers only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BakImportRefused {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B `ImportId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub import_id: Vec<u8>,
+    /// 16 B `ExportId`, never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub export_id: Vec<u8>,
+    /// 1..=5 = I1..I5, the first failed `ImportAdmission` check.
+    #[prost(uint32, tag = "4")]
+    pub check: u32,
+    /// A SEAM-20 code name, `[A-Z][A-Z0-9_]{0,63}`.
+    #[prost(string, tag = "5")]
+    pub code: ::prost::alloc::string::String,
+    /// 8 B: the SEAM-20 key fingerprint, never the `Idempotency-Key`.
+    #[prost(bytes = "vec", tag = "6")]
     pub key_fingerprint: Vec<u8>,
 }
 

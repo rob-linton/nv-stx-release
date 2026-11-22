@@ -228,6 +228,9 @@ pub const CODES: &[(u32, &str)] = &[
     // /v1/namespaces/{namespace_id}/backups/{checkpoint_id}/export, the action of CP-019's bak.export.started record.
     // 148-150 are taken on open PR branches
     (151, "namespaces.backups.export"),
+    // S4.18 T5-2 (SEAM-24 §3.16; nv-stx3's SEAM-18 allocation of 21 November 2026): POST
+    // /v1/namespaces/{namespace_id}/imports. 148-150 are taken on open PR branches (restore 149/150)
+    (152, "namespaces.imports.create"),
     // S4.14 (#3081): POST /v1/namespaces/{namespace_id}/keys/{key_id}/rotate and /revoke; 148 (s36 revoke), 149/150
     // (restores, landed) and 151/152 (S4.18 T5 export/import branches) are taken, so 153/154 (scan of 22 November 2026)
     (153, "namespaces.keys.rotate"),
