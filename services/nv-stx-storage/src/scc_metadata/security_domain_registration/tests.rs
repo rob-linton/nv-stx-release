@@ -21,9 +21,9 @@ use std::collections::BTreeSet;
 use std::str::FromStr as _;
 
 use nv_stx_auth::assertion::{AssertionScope, KmsAdminAssertion, audience_for, op_digest};
+use nv_stx_metadata::records::security_domain_registration::RegistrationForward;
 use nv_stx_mgmt_api::dispatch::{ScopeKind, ScopeRef};
 use nv_stx_mgmt_api::scc::HOST_METHOD_METADATA_DISPATCH;
-use nv_stx_metadata::records::security_domain_registration::RegistrationForward;
 use nv_stx_types::id::{ClusterId, CredentialId, KeyAuthorityId, NamespaceId, TenantId};
 use nv_stx_types::principal::AuthorityScope;
 use nv_stx_types::{ProfileId, ProfileRef};
@@ -63,10 +63,18 @@ fn op_body() -> Vec<u8> {
 }
 
 /// Storage's assertion for `op` over `body` in `scope`, by `principal`, issued at `issued`.
-fn assertion_for(op: u16, body: &[u8], scope: NamespaceScope, principal: [u8; 16], issued: u64) -> KmsAdminAssertion {
+fn assertion_for(
+    op: u16,
+    body: &[u8],
+    scope: NamespaceScope,
+    principal: [u8; 16],
+    issued: u64,
+) -> KmsAdminAssertion {
     KmsAdminAssertion {
         principal_id: PrincipalId::from_bytes(principal).unwrap(),
-        roles: ["namespace.key-admin".to_owned()].into_iter().collect::<BTreeSet<_>>(),
+        roles: ["namespace.key-admin".to_owned()]
+            .into_iter()
+            .collect::<BTreeSet<_>>(),
         session_id: CredentialId::from_bytes([0x28; 16]).unwrap(),
         authority: AuthorityScope::Cluster(ClusterId::from_bytes(CLUSTER).unwrap()),
         audience: audience_for(&KeyAuthorityId::from_bytes(AUTHORITY).unwrap()),
@@ -187,7 +195,10 @@ fn s410b2_cp023s_inner_record_is_allowlisted_and_nothing_else() {
         provider: provider.into(),
         release_digest: [0xc2; 32],
     };
-    assert_eq!(OP_SDR_RECORD, "metadata.security_domain_registration.record");
+    assert_eq!(
+        OP_SDR_RECORD,
+        "metadata.security_domain_registration.record"
+    );
     assert!(allowed(&origin("cp-023"), OP_SDR_RECORD));
     assert!(!allowed(&origin("cp-005"), OP_SDR_RECORD));
     assert!(!allowed(&Origin::Host, OP_SDR_RECORD));
@@ -208,9 +219,15 @@ fn s410b2_a_request_of_the_chain_the_fields_and_a_canonical_forward_is_admitted(
     let malformed = err::ERR_MALFORMED_MESSAGE;
     let mut cases: Vec<(&str, DispatchRequest)> = vec![
         ("empty", request(Vec::new())),
-        ("no assertion", request(forward_bytes(op_body(), Vec::new()))),
+        (
+            "no assertion",
+            request(forward_bytes(op_body(), Vec::new())),
+        ),
         ("no op body", request(forward_bytes(Vec::new(), vec![1]))),
-        ("trailing field", request([body.clone(), vec![0x20, 0x01]].concat())),
+        (
+            "trailing field",
+            request([body.clone(), vec![0x20, 0x01]].concat()),
+        ),
         ("not protobuf", request(b"{\"op_body\":1}".to_vec())),
     ];
     let mut r = request(body.clone());
@@ -271,36 +288,102 @@ fn s410b2_deny_every_evidence_mismatch() {
     let n = bytes.len();
     bytes[n - 1] ^= 0x01;
     let i = registration_input(&request(forward_bytes(op_body(), bytes))).unwrap();
-    assert_eq!(denied_reason(verify_forward(&i, &leaf, &QUALIFIED)), "assertion_signature");
+    assert_eq!(
+        denied_reason(verify_forward(&i, &leaf, &QUALIFIED)),
+        "assertion_signature"
+    );
     // another storage leaf of the same kind signed it
     let other = TestMinter::valid();
     let i = input(&other, &good(), op_body());
-    assert_eq!(denied_reason(verify_forward(&i, &leaf, &QUALIFIED)), "assertion_signature");
+    assert_eq!(
+        denied_reason(verify_forward(&i, &leaf, &QUALIFIED)),
+        "assertion_signature"
+    );
     // the wrong op (a rotation's grant replayed onto a registration)
-    let i = input(&m, &assertion_for(0x0220, &op_body(), scope(), PRINCIPAL, NOW_MS - 20), op_body());
-    assert_eq!(denied_reason(verify_forward(&i, &leaf, &QUALIFIED)), "assertion_op");
+    let i = input(
+        &m,
+        &assertion_for(0x0220, &op_body(), scope(), PRINCIPAL, NOW_MS - 20),
+        op_body(),
+    );
+    assert_eq!(
+        denied_reason(verify_forward(&i, &leaf, &QUALIFIED)),
+        "assertion_op"
+    );
     // the wrong digest: the relayed body is another domain's
     let i = input(&m, &good(), op_body_of([0x0d; 16], Vec::new(), 0x0202));
-    assert_eq!(denied_reason(verify_forward(&i, &leaf, &QUALIFIED)), "assertion_op_digest");
+    assert_eq!(
+        denied_reason(verify_forward(&i, &leaf, &QUALIFIED)),
+        "assertion_op_digest"
+    );
     // another namespace
     let elsewhere = NamespaceScope {
         namespace: NamespaceId::from_bytes([0x82; 16]).unwrap(),
         ..scope()
     };
-    let i = input(&m, &assertion_for(OP_REGISTER, &op_body(), elsewhere, PRINCIPAL, NOW_MS - 20), op_body());
-    assert_eq!(denied_reason(verify_forward(&i, &leaf, &QUALIFIED)), "assertion_scope");
+    let i = input(
+        &m,
+        &assertion_for(OP_REGISTER, &op_body(), elsewhere, PRINCIPAL, NOW_MS - 20),
+        op_body(),
+    );
+    assert_eq!(
+        denied_reason(verify_forward(&i, &leaf, &QUALIFIED)),
+        "assertion_scope"
+    );
     // another principal than field 4
-    let i = input(&m, &assertion_for(OP_REGISTER, &op_body(), scope(), [0x5b; 16], NOW_MS - 20), op_body());
-    assert_eq!(denied_reason(verify_forward(&i, &leaf, &QUALIFIED)), "assertion_principal");
+    let i = input(
+        &m,
+        &assertion_for(OP_REGISTER, &op_body(), scope(), [0x5b; 16], NOW_MS - 20),
+        op_body(),
+    );
+    assert_eq!(
+        denied_reason(verify_forward(&i, &leaf, &QUALIFIED)),
+        "assertion_principal"
+    );
     // expired: issued 30 s before the latest the present may be
-    let i = input(&m, &assertion_for(OP_REGISTER, &op_body(), scope(), PRINCIPAL, QUALIFIED.upper_ms - 30_000), op_body());
-    assert_eq!(denied_reason(verify_forward(&i, &leaf, &QUALIFIED)), "assertion_expired");
+    let i = input(
+        &m,
+        &assertion_for(
+            OP_REGISTER,
+            &op_body(),
+            scope(),
+            PRINCIPAL,
+            QUALIFIED.upper_ms - 30_000,
+        ),
+        op_body(),
+    );
+    assert_eq!(
+        denied_reason(verify_forward(&i, &leaf, &QUALIFIED)),
+        "assertion_expired"
+    );
     // PRESERVE: one millisecond younger passes
-    let i = input(&m, &assertion_for(OP_REGISTER, &op_body(), scope(), PRINCIPAL, QUALIFIED.upper_ms - 29_999), op_body());
+    let i = input(
+        &m,
+        &assertion_for(
+            OP_REGISTER,
+            &op_body(),
+            scope(),
+            PRINCIPAL,
+            QUALIFIED.upper_ms - 29_999,
+        ),
+        op_body(),
+    );
     assert!(verify_forward(&i, &leaf, &QUALIFIED).is_ok());
     // not yet valid
-    let i = input(&m, &assertion_for(OP_REGISTER, &op_body(), scope(), PRINCIPAL, QUALIFIED.upper_ms + 1), op_body());
-    assert_eq!(denied_reason(verify_forward(&i, &leaf, &QUALIFIED)), "assertion_not_yet_valid");
+    let i = input(
+        &m,
+        &assertion_for(
+            OP_REGISTER,
+            &op_body(),
+            scope(),
+            PRINCIPAL,
+            QUALIFIED.upper_ms + 1,
+        ),
+        op_body(),
+    );
+    assert_eq!(
+        denied_reason(verify_forward(&i, &leaf, &QUALIFIED)),
+        "assertion_not_yet_valid"
+    );
 }
 
 /// DENY: an op body naming a BEP (b2-2's), the `none` suite or suite version 0 is `ERR_MALFORMED_MESSAGE`, even under a
@@ -308,7 +391,8 @@ fn s410b2_deny_every_evidence_mismatch() {
 #[test]
 fn s410b2_deny_an_op_body_that_is_not_a_b2_registration() {
     let m = TestMinter::valid();
-    let mut zero_version = nv_stx_kms_proto::admin::RegisterSecurityDomainBody::decode(op_body().as_slice()).unwrap();
+    let mut zero_version =
+        nv_stx_kms_proto::admin::RegisterSecurityDomainBody::decode(op_body().as_slice()).unwrap();
     zero_version.suite_version = 0;
     for body in [
         op_body_of(SD, vec![0x0b; 16], 0x0202),
@@ -345,7 +429,10 @@ fn s410b2_deny_no_kms_authority_and_another_authority_or_member() {
     assert_eq!(e.code, auz::AUZ_DENIED);
     let other_member = Source {
         leaf: m.leaf_der().to_vec(),
-        authority: Some((client_authority().0, KmsMemberId::from_bytes([0xb8; 16]).unwrap())),
+        authority: Some((
+            client_authority().0,
+            KmsMemberId::from_bytes([0xb8; 16]).unwrap(),
+        )),
     };
     let e = registration_of(&ev, &scope(), principal(), &other_member, &QUALIFIED).unwrap_err();
     assert_eq!(e.code, auz::AUZ_DENIED);

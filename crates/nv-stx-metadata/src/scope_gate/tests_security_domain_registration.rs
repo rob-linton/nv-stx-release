@@ -96,8 +96,14 @@ fn s410b2_purpose_59_inserts_its_own_namespaces_registration_only() {
     g.put(&own, &row(), Some(None)).unwrap();
     scope_violation(g.put(&own, &row(), None), "a 0xC3 plain put");
     scope_violation(g.put(&own, &row(), Some(Some(1))), "a 0xC3 compare-and-set");
-    scope_violation(g.scan_of::<SecurityDomainRegistration>(), "a 0xC3 range read");
-    scope_violation(g.delete::<SecurityDomainRegistration>(&own), "a 0xC3 delete");
+    scope_violation(
+        g.scan_of::<SecurityDomainRegistration>(),
+        "a 0xC3 range read",
+    );
+    scope_violation(
+        g.delete::<SecurityDomainRegistration>(&own),
+        "a 0xC3 delete",
+    );
     // DENY (nv-stx's condition 6): another namespace's key, read or written
     let foreign = sdr_key(&sdr_scope(3), 0x0C);
     scope_violation(
@@ -113,10 +119,7 @@ fn s410b2_purpose_59_inserts_its_own_namespaces_registration_only() {
     scope_violation(g.get::<SecurityDomainRegistration>(prefix), "a 0xC3 prefix");
     let mut widened = own.clone();
     widened.push(0);
-    scope_violation(
-        g.put(&widened, &row(), Some(None)),
-        "a widened 0xC3 key",
-    );
+    scope_violation(g.put(&widened, &row(), Some(None)), "a widened 0xC3 key");
     // DENY: another family of its own namespace
     let c0 = NamespaceSecurityProfileKey { profile_version: 1 }
         .encode(&s)
@@ -144,10 +147,7 @@ fn s410b2_the_audit_append_is_admitted_only_beside_the_0xc3_insert() {
         "a head move without the 0xC3 insert",
     );
     // a refused 0xC3 write does not open the outbox either
-    scope_violation(
-        g.put(&sdr_key(&s, 0x0C), &row(), None),
-        "a 0xC3 plain put",
-    );
+    scope_violation(g.put(&sdr_key(&s, 0x0C), &row(), None), "a 0xC3 plain put");
     scope_violation(
         g.put(&event_key(&s, 0), &OutboxEvent::default(), Some(None)),
         "an audit event after a refused 0xC3 write",
@@ -187,7 +187,10 @@ fn s410b2_no_other_purpose_puts_a_0xc3_row() {
         let s = MetadataScope::for_grant_test(tenant(), ns(2), purpose, None, deadline());
         let mut g = ScopeGate::new(&s).unwrap();
         let k = sdr_key(&s, 0x0C);
-        scope_violation(g.put(&k, &row(), Some(None)), "another purpose's 0xC3 insert");
+        scope_violation(
+            g.put(&k, &row(), Some(None)),
+            "another purpose's 0xC3 insert",
+        );
         scope_violation(g.put(&k, &row(), None), "another purpose's 0xC3 put");
         scope_violation(
             g.delete::<SecurityDomainRegistration>(&k),

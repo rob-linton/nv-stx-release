@@ -77,7 +77,11 @@ fn draft() -> Result<(OutboxEventDraft, [u8; 16]), MdError> {
     ))
 }
 
-fn write(mem: &Mem, s: &MetadataScope, r: &SecurityDomainRegistration) -> Result<RegistrationOutcome, MdError> {
+fn write(
+    mem: &Mem,
+    s: &MetadataScope,
+    r: &SecurityDomainRegistration,
+) -> Result<RegistrationOutcome, MdError> {
     block_on(record_registration(mem, s, r, draft))
 }
 
@@ -194,7 +198,15 @@ fn s410b2_deny_another_scope_actor_body_or_audit_writes_nothing() {
     let failing = || -> Result<(OutboxEventDraft, [u8; 16]), MdError> {
         Err(NvStxError::builder(nv_stx_errors::err::ERR_INTERNAL).build())
     };
-    assert!(block_on(record_registration(&mem, &sdr_scope(2, actor()), &r, failing)).is_err());
+    assert!(
+        block_on(record_registration(
+            &mem,
+            &sdr_scope(2, actor()),
+            &r,
+            failing
+        ))
+        .is_err()
+    );
     nothing_written(&mem, "a failing audit draft");
     // PRESERVE: the same registration then writes
     assert!(matches!(
@@ -207,10 +219,20 @@ fn s410b2_deny_another_scope_actor_body_or_audit_writes_nothing() {
 #[test]
 fn s410b2_a_registration_is_its_namespaces_own() {
     let mem = Mem::gated();
-    write(&mem, &sdr_scope(2, actor()), &reg(actor(), 1_795_000_000_000, 0x62)).unwrap();
+    write(
+        &mem,
+        &sdr_scope(2, actor()),
+        &reg(actor(), 1_795_000_000_000, 0x62),
+    )
+    .unwrap();
     assert!(stored(&mem, 3).is_none());
     assert!(matches!(
-        write(&mem, &sdr_scope(3, actor()), &reg(actor(), 1_795_000_000_000, 0x63)).unwrap(),
+        write(
+            &mem,
+            &sdr_scope(3, actor()),
+            &reg(actor(), 1_795_000_000_000, 0x63)
+        )
+        .unwrap(),
         RegistrationOutcome::Inserted(_)
     ));
     assert_eq!(rows_of(&mem, SDR), 2);

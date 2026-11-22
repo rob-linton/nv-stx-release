@@ -2982,7 +2982,10 @@ mod tests {
         let d = decode(&bytes).unwrap();
         assert_eq!(d.bytes(), bytes.as_slice());
         assert_eq!(d.event(), &ev);
-        assert_eq!(d.kind().to_string(), "mgt.namespace.security_domain_registered");
+        assert_eq!(
+            d.kind().to_string(),
+            "mgt.namespace.security_domain_registered"
+        );
         // DENY: a zero security_domain_id and a zero revision, at the encoder and on bytes written past it
         for (bad, field) in [
             (register(vec![0; 16], 1), "details.security_domain_id"),

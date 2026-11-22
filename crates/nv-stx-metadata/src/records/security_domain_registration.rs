@@ -208,9 +208,7 @@ fn key_matches(
 ) -> Result<(), MdCodecError> {
     // SEAM-03 INV-MD-05: (nv-stx's condition 3) the body names the record its key names, on read and on write
     if b.security_domain()? != key_security_domain {
-        return Err(bad(
-            "security_domain_id is not the key's security domain",
-        ));
+        return Err(bad("security_domain_id is not the key's security domain"));
     }
     Ok(())
 }

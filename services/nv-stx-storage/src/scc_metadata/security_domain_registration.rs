@@ -91,7 +91,9 @@ pub(super) struct RegistrationInput {
 ///
 /// # Errors
 /// `ERR_MALFORMED_MESSAGE` for anything else.
-pub(super) fn registration_input(request: &DispatchRequest) -> Result<RegistrationInput, ErrorCode> {
+pub(super) fn registration_input(
+    request: &DispatchRequest,
+) -> Result<RegistrationInput, ErrorCode> {
     let malformed = err::ERR_MALFORMED_MESSAGE;
     let scope = chain_scope(&request.target_chain).ok_or(malformed)?;
     let caller = caller_of(request).ok_or(malformed)?;
@@ -116,7 +118,10 @@ pub(super) struct Evidence {
 
 /// The trusted-time reading a registration is judged on: qualified, or the test clock on a development node (the
 /// minter's rule, `kms_assertion::mint`); `None` otherwise.
-pub(super) fn usable_time(now: Option<wire::ServedTime>, development: bool) -> Option<wire::ServedTime> {
+pub(super) fn usable_time(
+    now: Option<wire::ServedTime>,
+    development: bool,
+) -> Option<wire::ServedTime> {
     now.filter(|t| {
         t.lower_ms != 0
             && (t.quality == wire::QUALITY_QUALIFIED
@@ -199,10 +204,9 @@ pub(super) fn registration_of(
     now: &wire::ServedTime,
 ) -> Result<SecurityDomainRegistration, Refusal> {
     // SEAM-15 INV-KEY-03: (nv-stx7's Q2 (b)) only storage's own client's current session, never the forward or a default
-    let (key_authority, member) = source.key_authority_ref(scope).ok_or(refusal(
-        err::ERR_DEPENDENCY_UNAVAILABLE,
-        "no_kms_authority",
-    ))?;
+    let (key_authority, member) = source
+        .key_authority_ref(scope)
+        .ok_or(refusal(err::ERR_DEPENDENCY_UNAVAILABLE, "no_kms_authority"))?;
     // SEAM-14 OD-AUZ-27: the KMS that accepted the assertion is the authority recorded
     if ev.assertion.audience != assertion::audience_for(&key_authority.authority)
         || ev.assertion.member != member
@@ -417,10 +421,13 @@ impl ProductHandler {
             return refused(refusal(err::ERR_DEPENDENCY_UNAVAILABLE, "no_kms_client"));
         };
         let Some(boot_epoch) = boot_epoch_of(self.boot_epoch) else {
-            return refused(refusal(err::ERR_DEPENDENCY_UNAVAILABLE, "no_audit_boot_epoch"));
+            return refused(refusal(
+                err::ERR_DEPENDENCY_UNAVAILABLE,
+                "no_audit_boot_epoch",
+            ));
         };
-        let development = crate::node_mode::at_start().mode
-            == nv_stx_config::devmode::NodeMode::Development;
+        let development =
+            crate::node_mode::at_start().mode == nv_stx_config::devmode::NodeMode::Development;
         let reading = self
             .time
             .now()
@@ -431,9 +438,9 @@ impl ProductHandler {
         };
         // steps 3 and 4
         let source: &dyn RegistrationSource = source;
-        let record = match verify_forward(&input, source.own_leaf(), &now).and_then(|ev| {
-            registration_of(&ev, &input.scope, input.caller.principal, source, &now)
-        }) {
+        let record = match verify_forward(&input, source.own_leaf(), &now)
+            .and_then(|ev| registration_of(&ev, &input.scope, input.caller.principal, source, &now))
+        {
             Ok(r) => r,
             Err(r) => return refused(r),
         };
@@ -464,14 +471,15 @@ impl ProductHandler {
             Err(code) => return refuse(code),
         };
         // SEAM-03 INV-MD-02: (nv-stx's condition 7) the grant carries SecurityDomainRegister, so only purpose 59 builds
-        let md_scope = match nv_stx_metadata::authority::MetadataScope::for_security_domain_registration(
-            grant,
-            commit,
-            input.caller.principal,
-        ) {
-            Ok(s) => s,
-            Err(_) => return refuse(err::ERR_INTERNAL),
-        };
+        let md_scope =
+            match nv_stx_metadata::authority::MetadataScope::for_security_domain_registration(
+                grant,
+                commit,
+                input.caller.principal,
+            ) {
+                Ok(s) => s,
+                Err(_) => return refuse(err::ERR_INTERNAL),
+            };
         let Some(policy_generation) = policy.get() else {
             return refuse(err::ERR_INTERNAL);
         };
@@ -508,7 +516,10 @@ impl ProductHandler {
                 }
             }
             Ok(RegistrationOutcome::Identical { revision }) => {
-                tracing::info!(revision, "SCC security domain registration: already recorded (idempotent)");
+                tracing::info!(
+                    revision,
+                    "SCC security domain registration: already recorded (idempotent)"
+                );
                 DispatchResponse {
                     status: 200,
                     body: answer_json(&security_domain, revision, false),

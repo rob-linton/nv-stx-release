@@ -116,12 +116,17 @@ fn s410b2_suite_none_zero_and_out_of_range_are_refused_both_ways() {
     ] {
         let b = with(code, version);
         malformed(encode_body(&b));
-        malformed(decode_body::<SecurityDomainRegistration>(&prost::Message::encode_to_vec(&b)));
+        malformed(decode_body::<SecurityDomainRegistration>(
+            &prost::Message::encode_to_vec(&b),
+        ));
     }
     for (code, version) in [(0x0202, 1), (0x0203, 0xFFFF)] {
         let b = with(code, version);
         let bytes = encode_body(&b).unwrap();
-        assert_eq!(decode_body::<SecurityDomainRegistration>(&bytes).unwrap(), b);
+        assert_eq!(
+            decode_body::<SecurityDomainRegistration>(&bytes).unwrap(),
+            b
+        );
     }
 }
 
@@ -194,7 +199,9 @@ fn s410b2_absent_zero_and_trailing_fields_are_refused() {
     ];
     for b in cases {
         malformed(encode_body(&b));
-        malformed(decode_body::<SecurityDomainRegistration>(&prost::Message::encode_to_vec(&b)));
+        malformed(decode_body::<SecurityDomainRegistration>(
+            &prost::Message::encode_to_vec(&b),
+        ));
     }
     // R4: trailing bytes (an unknown field 99) are refused, never stripped
     let mut bytes = fixture("registered-v1.hex");
