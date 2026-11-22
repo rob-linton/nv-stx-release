@@ -9,8 +9,12 @@ All cases go in one file, `schemas/records/md/fixtures/record-bodies/v1/cases.he
     python3 -I tools/fixture-ref/md_record_bodies.py --check   fail if the committed file differs
 
 `expect: ok` cases must decode in the Rust mirror to the values listed in the test and re-encode byte for byte.
-`expect: MD_VALUE_MALFORMED` cases break one rule each (`why` names it: R1-R4, R9-R11). The locator bytes are test
-filler: MD carries the SEAM-04 80-byte locator verbatim and never interprets it (R10).
+`expect: MD_VALUE_MALFORMED` cases break one rule each (`why` names it: R1-R4, R9-R11, or `coverage:` for the S4.32
+coverage rule). The locator bytes are test filler: MD carries the SEAM-04 80-byte locator verbatim and never interprets
+it (R10).
+
+S4.32 S5a: field 16 `coverage` (ProtectionCoverage) is laid by `coverage`; the cases without it are byte-identical to
+the cases before it.
 """
 import os
 import sys
@@ -70,6 +74,11 @@ def placement(p):
             + f_varint(7, p.get("qual", 0)) + f_varint(8, p.get("epoch", 0)))
 
 
+def coverage(c):
+    return (f_varint(1, 1 if c.get("below") else 0) + f_varint(2, c.get("distinct", 0))
+            + f_varint(3, c.get("tol", 0)) + f_varint(4, c.get("level", 0)))
+
+
 def entry(e):
     return (f_bytes(1, e.get("record", b"")) + f_bytes(2, e.get("domain", b""))
             + f_msg(3, None if e.get("repr") is None else representation(e["repr"]))
@@ -79,7 +88,8 @@ def entry(e):
             + f_opt_varint(9, e.get("retiring"))
             + f_varint(10, e.get("pins", 0)) + f_bytes(11, e.get("key_ref", b"")) + f_bytes(12, e.get("fp", b""))
             + f_msg(13, None if e.get("stripe") is None else (f_bytes(1, e["stripe"]) + f_varint(2, 1)))
-            + f_varint(14, e.get("prg", 0)) + f_varint(15, e.get("crc", 0)))
+            + f_varint(14, e.get("prg", 0)) + f_varint(15, e.get("crc", 0))
+            + f_msg(16, None if e.get("cov") is None else coverage(e["cov"])))
 
 
 RECORD = bytes([0x52] * 16)
@@ -104,10 +114,17 @@ def drop(base, k):
     return x
 
 
+# S4.32 S5a: three copies on three nodes; coverage levels are SEAM-11 DomainLevel codes (2 NODE, 3 SERVER)
+THREE = [PLACE, d(PLACE, node=bytes([0x4F] * 16)), d(PLACE, node=bytes([0x51] * 16))]
+SERVER3 = {"distinct": 3, "tol": 2, "level": 3}
+UNBOUND = {"below": True, "distinct": 0, "tol": 0, "level": 2}
+
 OK = {
     "live-protected": entry(LIVE),
     "retiring-with-key-ref": entry(d(LIVE, state=4, retiring=0, key_ref=bytes([0x4B] * 96), fp=bytes([0x46] * 32),
                                      placements=[PLACE, d(PLACE, node=bytes([0x4F] * 16), flush=99, qual=2)])),
+    "coverage-server-three": entry(d(LIVE, placements=THREE, cov=SERVER3)),
+    "coverage-below-policy-unbound": entry(d(LIVE, cov=UNBOUND)),
 }
 
 BAD = {
@@ -138,6 +155,15 @@ BAD = {
     "noncanonical-unknown-field": (entry(LIVE) + f_varint(99, 1), "R4 unknown field"),
     "noncanonical-explicit-default": (entry(LIVE) + key(10, 0) + b"\x00", "R4 pin_count_hint 0 encoded"),
     "truncated": (entry(LIVE)[:-1], "wire: truncated"),
+    "coverage-empty": (entry(d(LIVE, cov={})), "coverage: level absent (an empty message)"),
+    "coverage-level-6": (entry(d(LIVE, cov=d(UNBOUND, level=6))), "coverage: unknown level"),
+    "coverage-tolerates-all": (entry(d(LIVE, cov={"distinct": 1, "tol": 1, "level": 3})),
+                               "coverage: tolerated_servers not below distinct_servers"),
+    "coverage-tolerates-unbound": (entry(d(LIVE, cov=d(UNBOUND, tol=1))), "coverage: tolerated_servers above 0 when unbound"),
+    "coverage-distinct-above-placements": (entry(d(LIVE, cov={"distinct": 2, "tol": 1, "level": 3})),
+                                           "coverage: distinct_servers above the placements"),
+    "coverage-explicit-false": (entry(LIVE) + key(16, 2) + varint(4) + key(1, 0) + b"\x00" + f_varint(4, 3),
+                                "R4 below_policy false encoded"),
 }
 
 

@@ -19,13 +19,15 @@
 )]
 
 use nv_stx_errors::md;
+use nv_stx_metadata::MdCodecError;
 use nv_stx_metadata::authority::{
     FAMILY_RECORD_DIRECTORY, FAMILY_RECORD_OWNER, ManifestPageKey, NamespaceKey, Record,
 };
 use nv_stx_metadata::records::publication::{Body, decode_body, encode_body};
 use nv_stx_metadata::records::record_directory::{
-    MANIFEST_PAGE_SCHEMA_ID, MAX_MANIFEST_PAGE_BYTES, ManifestPageBody, Placement, ProtectionState,
-    RecordDirectoryEntry, RecordOwner, RecordRepresentation, ReprTag,
+    CoverageLevel, MANIFEST_PAGE_SCHEMA_ID, MAX_MANIFEST_PAGE_BYTES, ManifestPageBody, Placement,
+    ProtectionCoverage, ProtectionState, RecordDirectoryEntry, RecordOwner, RecordRepresentation,
+    ReprTag, StripeRef,
 };
 use nv_stx_metadata::value::FAMILY_MANIFEST_PAGE;
 use std::path::PathBuf;
@@ -112,6 +114,30 @@ fn live() -> RecordDirectoryEntry {
         stripe: None,
         protection_receipt_generation: 9,
         payload_crc32c: 0x1EDC_6F41,
+        coverage: None,
+    }
+}
+
+/// S4.32 S5a: three copies on three nodes (the reference's `THREE`).
+fn three() -> Vec<Placement> {
+    vec![
+        placement(0x4E, 1, 1),
+        placement(0x4F, 1, 1),
+        placement(0x51, 1, 1),
+    ]
+}
+
+fn coverage(
+    below: bool,
+    distinct: u32,
+    tolerated: u32,
+    level: CoverageLevel,
+) -> ProtectionCoverage {
+    ProtectionCoverage {
+        below_policy: below,
+        distinct_servers: distinct,
+        tolerated_servers: tolerated,
+        level: level as i32,
     }
 }
 
@@ -126,6 +152,15 @@ fn expected(name: &str) -> RecordDirectoryEntry {
             placements: vec![placement(0x4E, 1, 1), placement(0x4F, 99, 2)],
             ..live()
         },
+        "coverage-server-three" => RecordDirectoryEntry {
+            placements: three(),
+            coverage: Some(coverage(false, 3, 2, CoverageLevel::Server)),
+            ..live()
+        },
+        "coverage-below-policy-unbound" => RecordDirectoryEntry {
+            coverage: Some(coverage(true, 0, 0, CoverageLevel::Node)),
+            ..live()
+        },
         other => panic!("no expected value for ok case {other}"),
     }
 }
@@ -134,7 +169,7 @@ fn expected(name: &str) -> RecordDirectoryEntry {
 fn ct_md_04_record_directory_golden() {
     let all = cases();
     let (ok, bad): (Vec<_>, Vec<_>) = all.iter().partition(|c| c.ok);
-    assert_eq!((ok.len(), bad.len()), (2, 25), "case set changed");
+    assert_eq!((ok.len(), bad.len()), (4, 31), "case set changed");
     for c in ok {
         let e: RecordDirectoryEntry =
             decode_body(&c.bytes).unwrap_or_else(|e| panic!("{}: {e:?}", c.name));
@@ -548,4 +583,211 @@ fn the_stripe_descriptor_body_is_stored_verbatim() {
     let _ = StripeDescriptorKey {
         stripe: nv_stx_types::id::EcGroupId::from_bytes([0x0B; 16]).unwrap(),
     };
+}
+
+// ---- S4.32 S5a: RecordDirectoryEntry field 16 `coverage`, decode only, behind the protocol floor ----
+
+/// The RecordDirectoryEntry message exactly as every decoder before S4.32 S5a has it (fields 1-15, main at
+/// `40e2d93c17`), so the strict decoder (`decode_body`: wire decode, R4's canonical re-encode, then the rules) runs here
+/// as a protocol-3 storage runs it.
+#[derive(Clone, PartialEq, ::prost::Message)]
+struct EntryBeforeS5a {
+    #[prost(bytes = "vec", tag = "1")]
+    record_id: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    security_domain: Vec<u8>,
+    #[prost(message, optional, tag = "3")]
+    representation: Option<RecordRepresentation>,
+    #[prost(uint64, tag = "4")]
+    logical_length: u64,
+    #[prost(uint64, tag = "5")]
+    stored_length: u64,
+    #[prost(message, repeated, tag = "6")]
+    placements: Vec<Placement>,
+    #[prost(enumeration = "ProtectionState", tag = "7")]
+    protection_state: i32,
+    #[prost(uint64, tag = "8")]
+    live_generation: u64,
+    #[prost(uint64, optional, tag = "9")]
+    retiring_since_ts: Option<u64>,
+    #[prost(uint32, tag = "10")]
+    pin_count_hint: u32,
+    #[prost(bytes = "vec", tag = "11")]
+    key_ref: Vec<u8>,
+    #[prost(bytes = "vec", tag = "12")]
+    fingerprint: Vec<u8>,
+    #[prost(message, optional, tag = "13")]
+    stripe: Option<StripeRef>,
+    #[prost(uint64, tag = "14")]
+    protection_receipt_generation: u64,
+    #[prost(uint32, tag = "15")]
+    payload_crc32c: u32,
+}
+
+impl EntryBeforeS5a {
+    fn now(&self) -> RecordDirectoryEntry {
+        RecordDirectoryEntry {
+            record_id: self.record_id.clone(),
+            security_domain: self.security_domain.clone(),
+            representation: self.representation.clone(),
+            logical_length: self.logical_length,
+            stored_length: self.stored_length,
+            placements: self.placements.clone(),
+            protection_state: self.protection_state,
+            live_generation: self.live_generation,
+            retiring_since_ts: self.retiring_since_ts,
+            pin_count_hint: self.pin_count_hint,
+            key_ref: self.key_ref.clone(),
+            fingerprint: self.fingerprint.clone(),
+            stripe: self.stripe.clone(),
+            protection_receipt_generation: self.protection_receipt_generation,
+            payload_crc32c: self.payload_crc32c,
+            coverage: None,
+        }
+    }
+}
+
+/// main's strict decoder (`publication::decode_body`, publication.rs:811-819 at `40e2d93c17`) over main's message:
+/// wire decode, R4's canonical re-encode compare (an unknown field is refused, never stripped), then the rules, which
+/// for a fieldless entry are today's (R1-R2, R9-R11). A copy, not a `Body` impl: one `schema_id` has one body (§3.5,
+/// `md_registry.py`).
+fn decode_before_s5a(bytes: &[u8]) -> Result<EntryBeforeS5a, MdCodecError> {
+    use prost::Message as _;
+    let b = EntryBeforeS5a::decode(bytes)
+        .map_err(|_| MdCodecError::ValueMalformed("body does not decode"))?;
+    if b.encode_to_vec() != bytes {
+        return Err(MdCodecError::ValueMalformed(
+            "body is not in canonical form",
+        ));
+    }
+    b.now().check()?;
+    Ok(b)
+}
+
+/// main's encoder over main's message (`publication::encode_body`: the rules, then the bytes).
+fn encode_before_s5a(b: &EntryBeforeS5a) -> Vec<u8> {
+    use prost::Message as _;
+    b.now().check().unwrap();
+    b.encode_to_vec()
+}
+
+fn golden(name: &str) -> Vec<u8> {
+    cases()
+        .into_iter()
+        .find(|c| c.name == name)
+        .unwrap_or_else(|| panic!("no case {name}"))
+        .bytes
+}
+
+/// S4.32 S5a RED (the reason for the floor gate): a protocol-3 decoder refuses every row carrying field 16
+/// (`MD_VALUE_MALFORMED`, R4: the unknown field is refused, never stripped), fail closed. The new decoder accepts the
+/// same bytes and re-encodes them byte for byte.
+#[test]
+fn s432_s5a_a_protocol_3_decoder_refuses_a_coverage_row_and_the_new_one_round_trips_it() {
+    for name in ["coverage-server-three", "coverage-below-policy-unbound"] {
+        let bytes = golden(name);
+        let err = decode_before_s5a(&bytes).expect_err(name);
+        assert_eq!(
+            nv_stx_errors::NvStxError::from(err).code(),
+            md::MD_VALUE_MALFORMED,
+            "{name}: RED, the old decoder"
+        );
+        let e: RecordDirectoryEntry = decode_body(&bytes).unwrap();
+        assert!(e.coverage.is_some(), "{name}");
+        assert_eq!(encode_body(&e).unwrap(), bytes, "{name}: byte for byte");
+        let mut out = Vec::new();
+        Record::encode_body(&e, &mut out).unwrap();
+        assert_eq!(out, bytes, "{name}: through Record");
+        assert_eq!(
+            <RecordDirectoryEntry as Record>::decode_body(&bytes, 1).unwrap(),
+            e
+        );
+    }
+}
+
+/// S4.32 S5a PRESERVE: a row without field 16 is the same bytes under both decoders and both encoders: the old decoder
+/// still reads every fieldless golden (a protocol-3 storage keeps reading what a protocol-4 one writes below the
+/// floor), each re-encodes byte-identical, and the new value carries no coverage.
+#[test]
+fn s432_s5a_preserve_a_fieldless_row_is_byte_identical() {
+    for name in ["live-protected", "retiring-with-key-ref"] {
+        let bytes = golden(name);
+        let old = decode_before_s5a(&bytes).unwrap();
+        let new: RecordDirectoryEntry = decode_body(&bytes).unwrap();
+        assert_eq!(old.now(), new, "{name}");
+        assert!(new.coverage.is_none(), "{name}");
+        assert_eq!(encode_before_s5a(&old), bytes, "{name}: old encoder");
+        assert_eq!(encode_body(&new).unwrap(), bytes, "{name}: new encoder");
+    }
+    // a value built today without coverage encodes exactly as the old message
+    let today = live();
+    let old = decode_before_s5a(&encode_body(&today).unwrap()).unwrap();
+    assert_eq!(encode_before_s5a(&old), encode_body(&today).unwrap());
+}
+
+/// S4.32 S5a coverage rule, writer half: `encode_body` refuses the coverage the decoder refuses (nothing written), and the two
+/// accepted shapes write.
+#[test]
+fn s432_s5a_writers_refuse_the_coverage_readers_refuse() {
+    let with = |c: ProtectionCoverage, placements: Vec<Placement>| RecordDirectoryEntry {
+        placements,
+        coverage: Some(c),
+        ..live()
+    };
+    for (what, e) in [
+        (
+            "level unspecified",
+            with(coverage(true, 0, 0, CoverageLevel::Unspecified), three()),
+        ),
+        (
+            "unknown level",
+            with(
+                ProtectionCoverage {
+                    level: 6,
+                    ..coverage(true, 0, 0, CoverageLevel::Node)
+                },
+                three(),
+            ),
+        ),
+        (
+            "tolerates every server",
+            with(coverage(false, 3, 3, CoverageLevel::Server), three()),
+        ),
+        (
+            "tolerates a loss unbound",
+            with(coverage(true, 0, 1, CoverageLevel::Node), three()),
+        ),
+        (
+            "more servers than placements",
+            with(
+                coverage(false, 3, 2, CoverageLevel::Server),
+                vec![placement(0x4E, 1, 1)],
+            ),
+        ),
+    ] {
+        assert!(encode_body(&e).is_err(), "{what}");
+        let mut out = Vec::new();
+        assert!(Record::encode_body(&e, &mut out).is_err(), "{what}");
+        assert!(out.is_empty(), "{what}: nothing written");
+    }
+    // ALLOW: F (3 servers, tolerates 2) and D2 (2 servers over 3 copies, tolerates 1)
+    encode_body(&with(coverage(false, 3, 2, CoverageLevel::Server), three())).unwrap();
+    encode_body(&with(coverage(true, 2, 1, CoverageLevel::Server), three())).unwrap();
+}
+
+/// S4.32 S5a (the SEAM-11 condition 1 helper for S5): field 16 is writable only under a record floor of at least
+/// `COVERAGE_PROTOCOL` (4); every floor a pre-S5a cluster can hold refuses it.
+#[test]
+fn s432_s5a_coverage_is_writable_only_at_floor_4() {
+    use nv_stx_metadata::records::cluster_membership::{
+        COVERAGE_PROTOCOL, PENDING_LIST_PROTOCOL, WINDOWLESS_PROTOCOL,
+    };
+    use nv_stx_metadata::records::record_directory::coverage_writable;
+    assert_eq!(COVERAGE_PROTOCOL, 4);
+    for floor in [0, 1, WINDOWLESS_PROTOCOL, PENDING_LIST_PROTOCOL] {
+        assert!(!coverage_writable(floor), "DENY floor {floor}");
+    }
+    for floor in [COVERAGE_PROTOCOL, COVERAGE_PROTOCOL + 1, u32::MAX] {
+        assert!(coverage_writable(floor), "ALLOW floor {floor}");
+    }
 }

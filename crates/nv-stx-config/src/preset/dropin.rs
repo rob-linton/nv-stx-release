@@ -242,6 +242,40 @@ mod tests {
         }
     }
 
+    /// S5.6-3a-R1 (XO ruling): `dev-combined-bf3-b3220@3` renders `@2`'s drop-ins but for its own name and storage's
+    /// `LimitNOFILE`, raised from 65,536 to 69,632 (storage's derived fd budget, 66,688, with a margin). The oracle is
+    /// the `@2` rendering above, by hand.
+    #[test]
+    fn ct_dep_26_the_dev_combined_at3_preset_raises_only_the_storage_fd_cap() {
+        let (at2, at3) = (
+            shipped("dev-combined-bf3-b3220@2").dropins(),
+            shipped("dev-combined-bf3-b3220@3").dropins(),
+        );
+        assert_eq!(
+            at3.keys().collect::<Vec<_>>(),
+            at2.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            at3["nv-stx-storage.service"].render(),
+            "# nv-stx preset=dev-combined-bf3-b3220@3\n[Service]\nAllowedCPUs=5-6\nCPUWeight=100\nCPUQuota=150%\n\
+             MemoryHigh=3221225472\nMemoryMax=4294967296\nLimitMEMLOCK=335544320\nTasksMax=512\nLimitNOFILE=69632\n\
+             IOWeight=100\n"
+        );
+        for (unit, x) in &at3 {
+            assert_eq!(x.check(), Ok(()), "{unit}");
+            if unit != "nv-stx-storage.service" {
+                assert_eq!(
+                    x.render(),
+                    at2[unit].render().replace(
+                        "preset=dev-combined-bf3-b3220@2",
+                        "preset=dev-combined-bf3-b3220@3"
+                    ),
+                    "{unit}"
+                );
+            }
+        }
+    }
+
     /// The shipped `empty-core` presets carry no budget, so they render no drop-in at all.
     #[test]
     fn an_unbudgeted_preset_renders_nothing() {
