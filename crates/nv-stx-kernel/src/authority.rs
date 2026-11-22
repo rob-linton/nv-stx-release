@@ -60,9 +60,13 @@ pub use nv_stx_types::context::LimitsAdminGrant;
 pub use nv_stx_types::context::NamespaceAdminOp;
 pub use nv_stx_types::context::NamespaceAuthzReadGrant;
 pub use nv_stx_types::context::NamespaceProfileGrant;
+pub use nv_stx_types::context::OutboxConsumerRegisterGrant;
 pub use nv_stx_types::context::OutboxScanGrant;
 pub use nv_stx_types::context::OutboxScanPass;
+pub use nv_stx_types::context::ProtectionAuditGrant;
 pub use nv_stx_types::context::ProtectionCensusGrant;
+pub use nv_stx_types::context::ProviderOwnedReadGrant;
+pub use nv_stx_types::context::ProviderOwnedRecordsGrant;
 pub use nv_stx_types::context::RetireCensusGrant;
 pub use nv_stx_types::context::RoleBindingReadGrant;
 pub use nv_stx_types::context::SystemInventoryReadGrant;
@@ -214,6 +218,13 @@ pub mod op {
     /// `0x26` rows). A request (`mint_request_context`) or a claim (`revalidate`) naming it is refused. Equal to
     /// `nv-stx-metadata`'s `OP_KEY_REWRAP`.
     pub const KEY_REWRAP: OperationCode = OperationCode(0x7F04);
+    /// (S4.18 T5-1b; SEAM-14 owner nv-stx7's OK of 21 November 2026, C1-C7, pilot allocation; 0x7F01-0x7F04 are taken)
+    /// internal, no `S3OperationId`; SEAM-07 §3.9 row owed in the docs PR. The operation of
+    /// `mint_export_read_context` only, its one minter: a namespace export's read of one current object version of the
+    /// context's bucket through the GET engine. A request (`mint_request_context`) or a claim (`revalidate`) naming it is
+    /// refused; `nv-stx-metadata` opens only its read-only `ObjectIo` request scope for it, and every object-io write,
+    /// delete and publication path refuses it. Equal to `nv-stx-metadata`'s `OP_EXPORT_READ`.
+    pub const EXPORT_READ: OperationCode = OperationCode(0x7F05);
 }
 
 /// What authentication and the credential binding established for one request: the namespace the credential and the
@@ -464,10 +475,13 @@ pub fn mint_request_context(
     // `mint_scrub_open_context`
     // SEAM-14 INV-AUZ-13: (S4.3, nv-stx7's condition 3) nor the key-rewrap operation, whose one minter is
     // `mint_rewrap_context`
+    // SEAM-14 INV-AUZ-13: (S4.18 T5-1b, nv-stx7's C6) nor the export-read operation, whose one minter is
+    // `mint_export_read_context`
     if req.operation == op::PARITY_SCRUB
         || req.operation == op::AUDIT_SEAL
         || req.operation == op::SCRUB_OPEN
         || req.operation == op::KEY_REWRAP
+        || req.operation == op::EXPORT_READ
     {
         return Err(DomainError::ScopeMismatch);
     }
@@ -1033,6 +1047,17 @@ pub use backup_read::{
     mint_backup_read_context,
 };
 
+/// (S3.9 slice 5b B2) The requested job's source-context mint: the read-only context a `job.requested` job's source is
+/// read under (kernel feature `job-source-mint`, nv-stx-storage's `dev-gate` alone).
+#[cfg(feature = "job-source-mint")]
+mod job_source;
+#[cfg(feature = "job-source-mint")]
+pub use job_source::{
+    JobMintError, JobMintRefusal, RequestedBinding, RequestedGrantRow, RequestedJobFacts,
+    RequestedJobRow, RequestedPrincipalRow, RequestedSessionRow, RequestedSource,
+    mint_requested_job_source_context,
+};
+
 /// (S4.18 T2-1c-1) The backup write mint: the context storage's recovery host method 0x0219 publishes one repository
 /// object under, for one live checkpoint ticket (a sibling of [`mint_job_context`]).
 mod backup_write;
@@ -1188,10 +1213,13 @@ pub fn revalidate(
     // `mint_scrub_open_context` on the node that scrubs, so a claim naming it is refused
     // SEAM-14 INV-AUZ-13: (S4.3, nv-stx7's condition 3) likewise the key-rewrap operation, minted only by
     // `mint_rewrap_context` on the node that runs the step
+    // SEAM-14 INV-AUZ-13: (S4.18 T5-1b, nv-stx7's C6) likewise the export-read operation, minted only by
+    // `mint_export_read_context` on the node that runs the export
     if claim.operation == op::PARITY_SCRUB
         || claim.operation == op::AUDIT_SEAL
         || claim.operation == op::SCRUB_OPEN
         || claim.operation == op::KEY_REWRAP
+        || claim.operation == op::EXPORT_READ
     {
         return Err(DomainError::ScopeMismatch);
     }
@@ -1421,7 +1449,11 @@ pub fn mint_scrub_context(
 /// storage instance whose admission names it, admitted now at that admission; the namespace is `Active` in the live
 /// view; and the principal is this instance's own admitted identity, kind `ServiceIdentity`, under `cluster`'s
 /// authority (never a node's), homed in the scope's tenant.
-#[cfg(any(feature = "recovery-mint", feature = "scrub-open-mint"))]
+#[cfg(any(
+    feature = "recovery-mint",
+    feature = "scrub-open-mint",
+    feature = "export-read-mint"
+))]
 fn scrub_authority(
     live: &dyn LiveAuthority,
     local: &LocalService,
@@ -1509,6 +1541,103 @@ pub fn mint_scrub_open_context(
             storage_format: ns.storage_format,
             principal,
             operation: op::SCRUB_OPEN,
+            access: AccessClass::Read,
+            bucket: Some(bucket),
+            object: None,
+            authorized_range: None,
+            fencing: FencingRef {
+                namespace_epoch: ns.namespace_epoch,
+                writer: None,
+                placement: None,
+            },
+            admission: local.admission,
+            deadline,
+        },
+    )?;
+    Ok(Arc::new(ctx))
+}
+
+/// (S4.18 T5-1b) The longest deadline an export-read context may carry: one object's read, never an export's.
+#[cfg(feature = "export-read-mint")]
+pub const EXPORT_READ_MAX_DEADLINE: core::time::Duration = core::time::Duration::from_secs(30);
+
+/// S4.18 T5-1b (SEAM-14 owner nv-stx7's OK of 21 November 2026, C1-C7; SEAM-03 owner nv-stx's OK, C1-C6; kernel feature
+/// `export-read-mint`, enabled only by nv-stx-storage's data path and called only from its export product,
+/// `src/recovery_methods/export/product.rs`): the context a held namespace export reads ONE current object version of
+/// `bucket` under, through the object-io GET engine. Its only minter (C6): `mint_request_context` and `revalidate`
+/// refuse [`op::EXPORT_READ`]. Every value comes from the live view or this instance's own admission, exactly as for
+/// [`mint_scrub_open_context`] (admitted storage at its live admission, `StaleGeneration`, an `Active` namespace, this
+/// instance's own identity, kind `ServiceIdentity`, under the cluster's authority, INV-AUZ-13), plus the bucket context
+/// the live view answers for a bucket this namespace owns (never another's, INV-DM-18, C5). The operation is
+/// [`op::EXPORT_READ`], access `Read` (C3), with no endpoint, object, range, writer fence or placement pin. The caller
+/// draws a fresh `request_id` per object, and `deadline` is bounded by [`EXPORT_READ_MAX_DEADLINE`] (C5). It is a
+/// kernel-internal context: no authorization, bucket policy, grant or capability decision is taken on it (C3); it opens
+/// only the read-only `ObjectIo` metadata scope, every object-io write, delete and publication path refuses it, and
+/// CP-011's opener refuses it before any key call (C1: an encrypted record is never opened under it).
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): as [`mint_scrub_open_context`]; a bucket the namespace does not own or the live view
+///   does not know; a deadline already passed or further than [`EXPORT_READ_MAX_DEADLINE`].
+/// - `StaleGeneration`: this instance's admission is not the live one.
+///
+/// Each refusal is logged (C7: `tracing::warn!` with the namespace and `request_id`, never a key).
+// SEAM-02 INV-DM-09: an export-read context takes its authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-13: the cluster's authority, never a node's, at namespace scope
+#[cfg(feature = "export-read-mint")]
+pub fn mint_export_read_context(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    scope: NamespaceScope,
+    cluster: ClusterId,
+    bucket: BucketId,
+    request_id: RequestId,
+    deadline: Deadline,
+) -> Result<Arc<RequestContext>, DomainError> {
+    let minted = export_read_context(live, local, scope, cluster, bucket, request_id, deadline);
+    if let Err(e) = &minted {
+        // SEAM-14 INV-AUZ-13: (nv-stx7's C7) every refused mint is audited by namespace and request, never by key
+        tracing::warn!(
+            namespace = ?scope.namespace,
+            request_id = ?request_id,
+            error = ?e,
+            "kernel: export-read context refused"
+        );
+    }
+    minted
+}
+
+#[cfg(feature = "export-read-mint")]
+fn export_read_context(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    scope: NamespaceScope,
+    cluster: ClusterId,
+    bucket: BucketId,
+    request_id: RequestId,
+    deadline: Deadline,
+) -> Result<Arc<RequestContext>, DomainError> {
+    // SEAM-14 INV-AUZ-13: (nv-stx7's C5) a bounded deadline per object, never a standing context, and never one passed
+    match deadline.remaining(std::time::Instant::now()) {
+        Some(left) if left <= EXPORT_READ_MAX_DEADLINE => {}
+        _ => return Err(DomainError::ScopeMismatch),
+    }
+    let (ns, principal) = scrub_authority(live, local, scope, cluster)?;
+    // SEAM-02 INV-DM-18: (nv-stx7's C5) the live view answers only a bucket this namespace owns
+    let bucket = live
+        .bucket(&scope, bucket)
+        .ok_or(DomainError::ScopeMismatch)?;
+    let ctx = RequestContext::mint(
+        &SEAL,
+        RequestContextParts {
+            request_id,
+            issuer: local.issuer,
+            scope,
+            endpoint: None,
+            profile: ns.profile,
+            policy_generation: ns.policy_generation,
+            storage_format: ns.storage_format,
+            principal,
+            operation: op::EXPORT_READ,
             access: AccessClass::Read,
             bucket: Some(bucket),
             object: None,
@@ -1701,9 +1830,13 @@ pub fn mint_audit_seal_context(
     feature = "cluster-session-mint",
     feature = "backup-policy-mint",
     feature = "backup-read-mint",
+    feature = "job-source-mint",
     feature = "bucket-binding-mint",
     feature = "installation-admin-mint",
-    feature = "retire-census-mint"
+    feature = "retire-census-mint",
+    feature = "consumer-register-mint",
+    feature = "protection-census-mint",
+    feature = "protection-audit-mint"
 ))]
 pub(crate) fn storage_admitted_now(
     live: &dyn LiveAuthority,
@@ -2178,8 +2311,12 @@ pub fn mint_system_role_binding_grant(
 
 /// The longest a [`ClusterSessionReadGrant`] lives, whatever deadline its dispatch carries (nv-stx5's condition 1;
 /// nv-stx7's SEAM-14 bound of at most 5 s for the resolve): [`mint_cluster_session_read_grant`] cuts a later deadline
-/// to this.
-#[cfg(feature = "cluster-session-mint")]
+/// to this. (S4.20 P1b-1) The provider dispatch grants are cut to it too ([`cluster_grant_deadline`]).
+#[cfg(any(
+    feature = "cluster-session-mint",
+    feature = "namespace-profile-mint",
+    feature = "consumer-register-mint"
+))]
 pub const CLUSTER_SESSION_GRANT_MAX: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// S1.18 cluster session verifier, step 3 (SEAM-03 owner nv-stx5's ruling of 13 November 2026, conditions 1-4; kernel
@@ -2214,8 +2351,13 @@ pub fn mint_cluster_session_read_grant(
 }
 
 /// The checks every `cluster-session-mint` grant shares: an admitted storage instance, now, and a deadline not yet
-/// spent, cut to [`CLUSTER_SESSION_GRANT_MAX`] whatever the caller passes.
-#[cfg(feature = "cluster-session-mint")]
+/// spent, cut to [`CLUSTER_SESSION_GRANT_MAX`] whatever the caller passes. (S4.20 P1b-1) The provider dispatch grants
+/// of `namespace-profile-mint` share it too (nv-stx5's B1: capped by it).
+#[cfg(any(
+    feature = "cluster-session-mint",
+    feature = "namespace-profile-mint",
+    feature = "consumer-register-mint"
+))]
 fn cluster_grant_deadline(
     live: &dyn LiveAuthority,
     local: &LocalService,
@@ -2433,6 +2575,53 @@ pub fn mint_protection_census_grant(
     ))
 }
 
+/// The longest a [`ProtectionAuditGrant`] lives, whatever deadline its caller passes: one short transaction that writes
+/// one outbox event.
+#[cfg(feature = "protection-audit-mint")]
+pub const PROTECTION_AUDIT_GRANT_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// S4.32 S6r PR C (the lost-rows census's per-transition audit record; XO ruling option 1, 22 November 2026; kernel
+/// feature `protection-audit-mint`, granted to nv-stx-storage alone): the [`ProtectionAuditGrant`] under which the census
+/// owner writes ONE `top.protection.rows_lost` event into one namespace's outbox partition 0, in a transaction of its
+/// own (`MetadataScope::for_protection_audit`, purpose `ProtectionAudit`). Shaped like [`mint_protection_census_grant`]
+/// and [`mint_audit_seal_context`]: every value comes from the live view or this instance's own admission, never from
+/// the caller, who names only the namespace; no bucket, no principal (the writer is this storage instance, the event's
+/// actor the system service `storage`), and a deadline capped at [`PROTECTION_AUDIT_GRANT_MAX`]. It does not require
+/// that this node serve the namespace: the census owner counts every listed namespace (M3), and records each
+/// transition it counts.
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): this instance is not a storage instance whose admission names it, it holds no live
+///   admission, or the namespace is unknown to the live view or not `Active`.
+/// - `StaleGeneration`: this instance's admission is not the live one, or `deadline` has already passed.
+// SEAM-02 INV-DM-09: the grant takes its authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-34: an admitted storage instance, now, for an Active namespace; nothing else
+#[cfg(feature = "protection-audit-mint")]
+pub fn mint_protection_audit_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    scope: NamespaceScope,
+    deadline: Deadline,
+) -> Result<ProtectionAuditGrant, DomainError> {
+    storage_admitted_now(live, local)?;
+    let ns = live.namespace(&scope).ok_or(DomainError::ScopeMismatch)?;
+    let now = std::time::Instant::now();
+    if deadline.expired(now) {
+        return Err(DomainError::StaleGeneration);
+    }
+    // SEAM-14 INV-AUZ-34: the grant lives no longer than the caller's deadline, and never more than
+    // PROTECTION_AUDIT_GRANT_MAX, whatever deadline the caller passes
+    let deadline = deadline.earliest(Deadline::after(now, PROTECTION_AUDIT_GRANT_MAX));
+    Ok(ProtectionAuditGrant::mint(
+        &SEAL,
+        scope,
+        ns.namespace_epoch,
+        ns.policy_generation,
+        local.issuer,
+        deadline,
+    ))
+}
+
 /// (S5.8 slice 1) Who caused the dispatch a grant is asked for, as storage's supervisor endpoint checked it
 /// (`nv_stx_mgmt_api::scc::check_origin`, which the kernel does not link): the agent's own dispatch, or a forwarded
 /// provider `REQUEST` with its host method's code and its admitted provider instance. It attests who caused the
@@ -2504,6 +2693,209 @@ pub fn mint_ingress_groups_read_grant(
     // SEAM-14 INV-AUZ-34: the grant lives no longer than the dispatch, and never more than NAMESPACE_PROFILE_GRANT_MAX
     let deadline = deadline.earliest(Deadline::after(now, NAMESPACE_PROFILE_GRANT_MAX));
     Ok(IngressGroupReadGrant::mint(&SEAL, local.issuer, deadline))
+}
+
+/// The provider a forwarded provider dispatch names, when `origin` is one under host method `0x0101`; `None` for the
+/// agent's own dispatch and any other host method.
+#[cfg(feature = "namespace-profile-mint")]
+fn metadata_dispatch_provider<'a>(origin: DispatchOriginRef<'a>) -> Option<&'a str> {
+    match origin {
+        DispatchOriginRef::Provider { code, provider }
+            if code == METADATA_DISPATCH_HOST_METHOD && !provider.is_empty() =>
+        {
+            Some(provider)
+        }
+        _ => None,
+    }
+}
+
+/// S4.20 P1b-1 `outbox.consumer_read` (SEAM-03 owner nv-stx5's ruling A1 of 18 November 2026; SEAM-16 owner nv-stx6's
+/// (2)b; kernel feature `namespace-profile-mint`, the provider-forwarded metadata dispatch's mint feature, enabled only
+/// by nv-stx-storage's CP-019 build): the read-only [`OutboxScanGrant`] ONE forwarded provider dispatch reads one
+/// namespace's outbox events and its consumer's cursor rows under (`MetadataScope::for_outbox_scan`: no write of any
+/// family). Its caller, storage's supervisor endpoint, mints it once per dispatch, after its static consumer table
+/// named the dispatch's origin provider as the consumer's, and never caches or reuses it. The origin must be a provider
+/// under host method `0x0101`; the namespace and its values come from the live view; the deadline is the dispatch's,
+/// cut to [`CLUSTER_SESSION_GRANT_MAX`].
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): the origin is the agent's own dispatch or another host method, this instance is not
+///   an admitted storage instance, or the namespace is unknown, another tenant's or not `Active`.
+/// - `StaleGeneration`: this instance's admission is not the live one, or `deadline` has already passed.
+// SEAM-02 INV-DM-09: the grant takes its authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-34: a provider's dispatch, through an admitted storage instance, now, for an Active namespace
+#[cfg(feature = "namespace-profile-mint")]
+pub fn mint_provider_outbox_read_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    origin: DispatchOriginRef<'_>,
+    scope: NamespaceScope,
+    deadline: Deadline,
+) -> Result<OutboxScanGrant, DomainError> {
+    // SEAM-03 INV-MD-02: (nv-stx5's A1) a forwarded provider dispatch only, never the agent's own
+    if metadata_dispatch_provider(origin).is_none() {
+        tracing::warn!(
+            ?origin,
+            "provider outbox read grant refused: not a provider dispatch"
+        );
+        return Err(DomainError::ScopeMismatch);
+    }
+    let deadline = cluster_grant_deadline(live, local, deadline)?;
+    let ns = live.namespace(&scope).ok_or(DomainError::ScopeMismatch)?;
+    Ok(OutboxScanGrant::mint(
+        &SEAL,
+        nv_stx_types::context::OutboxScanGrantParts {
+            scope,
+            namespace_epoch: ns.namespace_epoch,
+            policy_generation: ns.policy_generation,
+            minted_by: local.issuer,
+            deadline,
+        },
+    ))
+}
+
+/// S4.20 P1b-1 `records.commit` and `outbox.consumer_ack` (SEAM-03 owner nv-stx5's ruling B1 of 18 November 2026,
+/// purpose `ProviderOwnedRecords` 47; kernel feature `namespace-profile-mint`, enabled only by nv-stx-storage's CP-019
+/// build): the [`ProviderOwnedRecordsGrant`] ONE forwarded provider dispatch writes one namespace's provider-owned rows
+/// and moves its own consumer's cursor under (`MetadataScope::for_provider_owned_records`). Minted for the origin
+/// provider only: the grant names the dispatch's own provider, which the caller cannot replace. Its caller, storage's
+/// supervisor endpoint, mints it once per dispatch and never caches or reuses it. The namespace and its values come
+/// from the live view; the deadline is the dispatch's, cut to [`CLUSTER_SESSION_GRANT_MAX`] (5 s).
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): the origin is the agent's own dispatch or another host method, this instance is not
+///   an admitted storage instance, or the namespace is unknown, another tenant's or not `Active`.
+/// - `StaleGeneration`: this instance's admission is not the live one, or `deadline` has already passed.
+// SEAM-02 INV-DM-09: the grant takes its authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-34: the origin provider's dispatch, through an admitted storage instance, now, for an Active namespace
+#[cfg(feature = "namespace-profile-mint")]
+pub fn mint_provider_owned_records_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    origin: DispatchOriginRef<'_>,
+    scope: NamespaceScope,
+    deadline: Deadline,
+) -> Result<ProviderOwnedRecordsGrant, DomainError> {
+    // SEAM-03 INV-MD-02: (nv-stx5's B1) for the origin provider only, never the agent's own dispatch
+    let Some(provider) = metadata_dispatch_provider(origin) else {
+        tracing::warn!(
+            ?origin,
+            "provider-owned records grant refused: not a provider dispatch"
+        );
+        return Err(DomainError::ScopeMismatch);
+    };
+    let deadline = cluster_grant_deadline(live, local, deadline)?;
+    let ns = live.namespace(&scope).ok_or(DomainError::ScopeMismatch)?;
+    Ok(ProviderOwnedRecordsGrant::mint(
+        &SEAL,
+        nv_stx_types::context::ProviderOwnedRecordsGrantParts {
+            scope,
+            namespace_epoch: ns.namespace_epoch,
+            policy_generation: ns.policy_generation,
+            provider: provider.to_owned(),
+            minted_by: local.issuer,
+            deadline,
+        },
+    ))
+}
+
+/// S4.20 P1b-3a `records.read` (SEAM-03 owner nv-stx5's YES of 19 November 2026, purpose `ProviderOwnedRead` 50;
+/// kernel feature `namespace-profile-mint`, enabled only by nv-stx-storage's CP-019 build, as purpose 47's grant): the
+/// [`ProviderOwnedReadGrant`] ONE forwarded provider dispatch reads one namespace's provider-owned rows under
+/// (`MetadataScope::for_provider_owned_read`: point gets and one bounded range read, no write). Minted for the origin
+/// provider only. Its caller, storage's supervisor endpoint, mints it once per dispatch after its (provider, origin)
+/// table and its origin checks, and never caches or reuses it. The namespace and its values come from the live view
+/// (an unknown namespace, or one of another tenant, is no namespace of it); the deadline is the dispatch's, cut to
+/// [`CLUSTER_SESSION_GRANT_MAX`] (5 s).
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): the origin is the agent's own dispatch or another host method, this instance is not
+///   an admitted storage instance, or the namespace is unknown, another tenant's or not `Active`.
+/// - `StaleGeneration`: this instance's admission is not the live one, or `deadline` has already passed.
+// SEAM-02 INV-DM-09: the grant takes its authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-34: the origin provider's dispatch, through an admitted storage instance, now, for an Active namespace
+#[cfg(feature = "namespace-profile-mint")]
+pub fn mint_provider_owned_read_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    origin: DispatchOriginRef<'_>,
+    scope: NamespaceScope,
+    deadline: Deadline,
+) -> Result<ProviderOwnedReadGrant, DomainError> {
+    // SEAM-03 INV-MD-02: for the origin provider only, never the agent's own dispatch
+    let Some(provider) = metadata_dispatch_provider(origin) else {
+        tracing::warn!(
+            ?origin,
+            "provider-owned read grant refused: not a provider dispatch"
+        );
+        return Err(DomainError::ScopeMismatch);
+    };
+    let deadline = cluster_grant_deadline(live, local, deadline)?;
+    let ns = live.namespace(&scope).ok_or(DomainError::ScopeMismatch)?;
+    Ok(ProviderOwnedReadGrant::mint(
+        &SEAL,
+        nv_stx_types::context::ProviderOwnedReadGrantParts {
+            scope,
+            namespace_epoch: ns.namespace_epoch,
+            policy_generation: ns.policy_generation,
+            provider: provider.to_owned(),
+            minted_by: local.issuer,
+            deadline,
+        },
+    ))
+}
+
+/// S4.20 P1b-2a, the product start's registration of a pinned outbox consumer (SEAM-03 owner nv-stx5's R1 of 19
+/// November 2026, purpose `OutboxConsumerRegister` 49; the XO's ruling of the same day; SEAM-01 owner nv-stx's YES;
+/// kernel feature `consumer-register-mint`, enabled only by nv-stx-storage's `data-path` feature): the
+/// [`OutboxConsumerRegisterGrant`] ONE registration of `consumer` in ONE namespace writes under
+/// (`MetadataScope::for_outbox_consumer_register`: insert of the consumer's absent rows only). Its caller, storage's product start, mints it per namespace and per attempt, after
+/// its static consumer table pinned `consumer`, and never caches or reuses it. `assigned` is the node's signed catalog
+/// assignment; the namespace must be one of it. The namespace and its values come from the live view; the deadline is
+/// the start's, cut to [`CLUSTER_SESSION_GRANT_MAX`].
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): the namespace is not in `assigned`, `consumer` is not a consumer ID (1..=64 printable
+///   ASCII bytes), this instance is not an admitted storage instance, or the namespace is unknown, another tenant's or
+///   not `Active`.
+/// - `StaleGeneration`: this instance's admission is not the live one, or `deadline` has already passed.
+// SEAM-02 INV-DM-09: the grant takes its authority from the live view and the signed assignment only
+// SEAM-14 INV-AUZ-34: an admitted storage instance, now, for an assigned Active namespace
+#[cfg(feature = "consumer-register-mint")]
+pub fn mint_outbox_consumer_register_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    assigned: &[NamespaceScope],
+    consumer: &str,
+    scope: NamespaceScope,
+    deadline: Deadline,
+) -> Result<OutboxConsumerRegisterGrant, DomainError> {
+    // SEAM-03 INV-MD-02: (nv-stx5's R1) a namespace of this node's signed catalog assignment only, never a wildcard
+    if !assigned.contains(&scope) {
+        tracing::warn!(
+            "outbox consumer register grant refused: the namespace is not assigned to this node"
+        );
+        return Err(DomainError::ScopeMismatch);
+    }
+    let id_ok =
+        (1..=64).contains(&consumer.len()) && consumer.bytes().all(|b| b.is_ascii_graphic());
+    if !id_ok {
+        tracing::warn!("outbox consumer register grant refused: not a consumer ID");
+        return Err(DomainError::ScopeMismatch);
+    }
+    let deadline = cluster_grant_deadline(live, local, deadline)?;
+    let ns = live.namespace(&scope).ok_or(DomainError::ScopeMismatch)?;
+    Ok(OutboxConsumerRegisterGrant::mint(
+        &SEAL,
+        nv_stx_types::context::OutboxConsumerRegisterGrantParts {
+            scope,
+            namespace_epoch: ns.namespace_epoch,
+            policy_generation: ns.policy_generation,
+            consumer: consumer.to_owned(),
+            minted_by: local.issuer,
+            deadline,
+        },
+    ))
 }
 
 /// S5.8 slice 2: the one action an [`IngressGroupWriteGrant`] is minted for (SEAM-14 §3.9, `mgmt:` + SEAM-17's
@@ -4207,7 +4599,8 @@ mod tests {
             feature = "installation-admin-mint",
             feature = "audit-seal-mint",
             feature = "scrub-open-mint",
-            feature = "retire-census-mint"
+            feature = "retire-census-mint",
+            feature = "export-read-mint"
         ))]
         fn storage_live() -> Live {
             let mut l = live();
@@ -4898,6 +5291,204 @@ mod tests {
             // PRESERVE
             assert!(scrub_open(&l, &local(), ns(2), 20, deadline()).is_ok());
             assert!(scrub_open(&other_ns, &local(), ns(3), 21, deadline()).is_ok());
+            assert!(mint_request_context(&authority(2, 1), &local(), parts(2)).is_ok());
+            assert!(check(&claim(), &peer(), &live()).is_ok());
+        }
+
+        /// S4.18 T5-1b: the export-read mint on the same live view, for this instance's cluster and bucket `bucket`.
+        #[cfg(feature = "export-read-mint")]
+        fn export_read(
+            l: &Live,
+            local: &LocalService,
+            scope: NamespaceScope,
+            bucket: u8,
+            deadline: Deadline,
+        ) -> Result<Arc<RequestContext>, DomainError> {
+            mint_export_read_context(
+                l,
+                local,
+                scope,
+                ClusterId::from_bytes([18; 16]).unwrap(),
+                BucketId::from_bytes([bucket; 16]).unwrap(),
+                RequestId::from_bytes([64; 16]).unwrap(),
+                deadline,
+            )
+        }
+
+        /// S4.18 T5-1b ALLOW (SEAM-14 owner nv-stx7's C3, C5; SEAM-03 owner nv-stx's C1, C4): an admitted storage
+        /// instance mints an export-read context for its Active namespace's own bucket: the operation is EXPORT_READ
+        /// (0x7F05, no SEAM-07 code, equal to metadata's OP_EXPORT_READ), access Read, the bucket context the live view's,
+        /// the principal this instance's admitted identity (ServiceIdentity) under the cluster's authority, no endpoint,
+        /// object, range or fence. It opens the ObjectIo request scope (the GET engine's) and the store's gate admits it;
+        /// its maintenance scope (GcPlanning) opens no gate.
+        #[cfg(feature = "export-read-mint")]
+        #[test]
+        fn s418_t51b_export_read_context_is_this_instances_identity_bound_to_the_namespaces_own_bucket()
+         {
+            use nv_stx_metadata::authority::{MetadataScope, OP_EXPORT_READ, ScopePurpose};
+            use nv_stx_metadata::scope_gate::ScopeGate;
+            // independent oracle: the pilot allocation written as a literal; no S3 operation has it, nor 0x7F01-0x7F04
+            assert_eq!(op::EXPORT_READ, OperationCode(0x7F05));
+            assert_eq!(op::EXPORT_READ, OP_EXPORT_READ);
+            for other in [
+                op::PARITY_SCRUB,
+                op::AUDIT_SEAL,
+                op::SCRUB_OPEN,
+                op::KEY_REWRAP,
+            ] {
+                assert_ne!(op::EXPORT_READ, other);
+            }
+            assert!(nv_stx_s3::op::S3OperationId::from_code(0x7F05).is_none());
+            let ctx = export_read(&storage_live(), &local(), ns(2), 20, deadline()).unwrap();
+            assert_eq!(*ctx.scope(), ns(2));
+            assert_eq!(ctx.operation(), op::EXPORT_READ);
+            assert_eq!(ctx.access(), AccessClass::Read);
+            assert_eq!(ctx.bucket(), Some(&owned_bucket(2, 20).context));
+            let p = ctx.principal();
+            assert_eq!(p.kind, PrincipalKind::ServiceIdentity);
+            assert_eq!(
+                *p.principal.as_bytes(),
+                *local().admission.admission.as_bytes()
+            );
+            assert_eq!(p.home, PrincipalHome::Tenant(ns(2).tenant));
+            assert_eq!(
+                p.authority,
+                AuthorityScope::Cluster(ClusterId::from_bytes([18; 16]).unwrap())
+            );
+            assert!(ctx.object().is_none() && ctx.endpoint().is_none());
+            assert!(ctx.authorized_range().is_none());
+            assert!(ctx.fencing().writer.is_none() && ctx.fencing().placement.is_none());
+            let s = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
+            assert_eq!(s.operation(), Some(op::EXPORT_READ));
+            assert!(ScopeGate::new(&s).is_ok(), "the GET engine's scope opens");
+            let m = MetadataScope::for_maintenance(&ctx, deadline());
+            assert_eq!(
+                ScopeGate::new(&m).unwrap_err().code(),
+                nv_stx_errors::md::MD_SCOPE_VIOLATION,
+                "an export-read context opens no maintenance gate"
+            );
+        }
+
+        /// S4.18 T5-1b DENY (nv-stx7's C5, C6): a bucket the namespace does not own (namespace 2 naming namespace 3's
+        /// bucket), a bucket unknown to the live view, a deadline past EXPORT_READ_MAX_DEADLINE or already passed,
+        /// another tenant's namespace, an inactive namespace, a stale or absent admission and an lb mint nothing; and a
+        /// request or a claim naming EXPORT_READ is refused. PRESERVE on the same fixtures: the namespace's own bucket at
+        /// exactly the bound, and the request parts and claim with their own operations.
+        #[cfg(feature = "export-read-mint")]
+        #[test]
+        fn s418_t51b_export_read_context_is_refused_outside_its_namespace_bucket_and_deadline() {
+            let l = storage_live();
+            let mut other_ns = l.clone();
+            other_ns
+                .namespaces
+                .insert(ns(3), *l.namespaces.get(&ns(2)).unwrap());
+            other_ns.buckets.insert(
+                (ns(3), owned_bucket(3, 21).scope.bucket),
+                owned_bucket(3, 21).context,
+            );
+            let deny = |r: Result<Arc<RequestContext>, DomainError>, want, what: &str| {
+                assert_eq!(r.unwrap_err(), want, "{what}");
+            };
+            let mismatch = DomainError::ScopeMismatch;
+            deny(
+                export_read(&other_ns, &local(), ns(2), 21, deadline()),
+                mismatch,
+                "another namespace's bucket",
+            );
+            deny(
+                export_read(&l, &local(), ns(2), 22, deadline()),
+                mismatch,
+                "a bucket the live view does not know",
+            );
+            let now = Instant::now();
+            deny(
+                export_read(
+                    &l,
+                    &local(),
+                    ns(2),
+                    20,
+                    Deadline::after(now, EXPORT_READ_MAX_DEADLINE + Duration::from_secs(1)),
+                ),
+                mismatch,
+                "a deadline past the 30 s bound",
+            );
+            deny(
+                export_read(
+                    &l,
+                    &local(),
+                    ns(2),
+                    20,
+                    Deadline::after(now, Duration::ZERO),
+                ),
+                mismatch,
+                "a deadline already passed",
+            );
+            let other_tenant = NamespaceScope {
+                tenant: TenantId::from_bytes([2; 16]).unwrap(),
+                namespace: ns(2).namespace,
+            };
+            deny(
+                export_read(&l, &local(), other_tenant, 20, deadline()),
+                mismatch,
+                "another tenant's namespace of the same ID",
+            );
+            let mut inactive = l.clone();
+            inactive.namespaces.remove(&ns(2));
+            deny(
+                export_read(&inactive, &local(), ns(2), 20, deadline()),
+                mismatch,
+                "an inactive namespace",
+            );
+            let mut stale = l.clone();
+            let mut a = local().admission;
+            a.generation = AdmissionGeneration::new(9).unwrap();
+            stale.admissions.insert(local().issuer, a);
+            deny(
+                export_read(&stale, &local(), ns(2), 20, deadline()),
+                DomainError::StaleGeneration,
+                "a stale admission",
+            );
+            deny(
+                export_read(&live(), &local(), ns(2), 20, deadline()),
+                mismatch,
+                "storage not admitted",
+            );
+            let mut lb_admitted = l.clone();
+            lb_admitted.admissions.insert(lb().issuer, lb().admission);
+            deny(
+                export_read(&lb_admitted, &lb(), ns(2), 20, deadline()),
+                mismatch,
+                "an lb never mints an export-read context",
+            );
+            // (nv-stx7's C6) the mint is EXPORT_READ's only minter
+            let mut p = parts(2);
+            p.operation = op::EXPORT_READ;
+            assert_eq!(
+                mint_request_context(&authority(2, 1), &local(), p).unwrap_err(),
+                mismatch,
+                "mint_request_context never mints EXPORT_READ"
+            );
+            let mut c = claim();
+            c.operation = op::EXPORT_READ;
+            assert_eq!(
+                check(&c, &peer(), &live()).unwrap_err(),
+                mismatch,
+                "a claim never carries EXPORT_READ"
+            );
+            // PRESERVE
+            assert!(export_read(&l, &local(), ns(2), 20, deadline()).is_ok());
+            assert!(
+                export_read(
+                    &l,
+                    &local(),
+                    ns(2),
+                    20,
+                    Deadline::after(Instant::now(), EXPORT_READ_MAX_DEADLINE),
+                )
+                .is_ok(),
+                "a deadline at the bound"
+            );
+            assert!(export_read(&other_ns, &local(), ns(3), 21, deadline()).is_ok());
             assert!(mint_request_context(&authority(2, 1), &local(), parts(2)).is_ok());
             assert!(check(&claim(), &peer(), &live()).is_ok());
         }
@@ -5985,6 +6576,66 @@ mod tests {
             assert_eq!(g.scope(), ns(2));
             assert_eq!(g.namespace_epoch(), live_ns.namespace_epoch);
             assert_eq!(g.policy_generation(), live_ns.policy_generation);
+        }
+
+        /// S4.32 S6r PR C (XO ruling option 1). DENY: an lb instance (admitted), a storage instance with no live
+        /// admission, one at a stale admission, a namespace the live view does not answer (unknown or not Active) and a
+        /// spent deadline are each refused; a deadline an hour away is cut to PROTECTION_AUDIT_GRANT_MAX. ALLOW: an
+        /// admitted storage instance mints a grant for the Active namespace at its live epoch and policy generation,
+        /// writer itself, and its scope is the self-marked ProtectionAudit scope of that namespace with no principal.
+        #[cfg(feature = "protection-audit-mint")]
+        #[test]
+        fn s432_s6r_protection_audit_grant_is_minted_only_by_an_admitted_storage_instance() {
+            use nv_stx_metadata::authority::{MetadataScope, ScopePurpose};
+            use nv_stx_types::id::CommitId;
+            let l = storage_live();
+            let mut lb_admitted = l.clone();
+            lb_admitted.admissions.insert(lb().issuer, lb().admission);
+            let mut stale = l.clone();
+            let mut a = local().admission;
+            a.generation = AdmissionGeneration::new(9).unwrap();
+            stale.admissions.insert(local().issuer, a);
+            let spent = Deadline::after(Instant::now(), Duration::ZERO);
+            std::thread::sleep(Duration::from_millis(2));
+            for (live, who, n, d, want) in [
+                (
+                    &lb_admitted,
+                    lb(),
+                    2,
+                    deadline(),
+                    DomainError::ScopeMismatch,
+                ),
+                (&live(), local(), 2, deadline(), DomainError::ScopeMismatch),
+                (&stale, local(), 2, deadline(), DomainError::StaleGeneration),
+                (&l, local(), 3, deadline(), DomainError::ScopeMismatch),
+                (&l, local(), 2, spent, DomainError::StaleGeneration),
+            ] {
+                assert_eq!(
+                    mint_protection_audit_grant(live, &who, ns(n), d).unwrap_err(),
+                    want
+                );
+            }
+            let far = Deadline::after(Instant::now(), Duration::from_secs(3600));
+            let g = mint_protection_audit_grant(&l, &local(), ns(2), far).unwrap();
+            assert!(
+                g.deadline()
+                    .expired(Instant::now() + PROTECTION_AUDIT_GRANT_MAX)
+            );
+            // PRESERVE on the same fixtures
+            let near = Deadline::after(Instant::now(), Duration::from_secs(2));
+            let g = mint_protection_audit_grant(&l, &local(), ns(2), near).unwrap();
+            let live_ns = l.namespaces[&ns(2)];
+            assert_eq!(g.deadline(), near);
+            assert_eq!(g.minted_by(), local().issuer);
+            assert_eq!(g.scope(), ns(2));
+            assert_eq!(g.namespace_epoch(), live_ns.namespace_epoch);
+            assert_eq!(g.policy_generation(), live_ns.policy_generation);
+            let commit = CommitId::from_bytes([0x58; 16]).unwrap();
+            let s = MetadataScope::for_protection_audit(g, commit);
+            assert_eq!(s.purpose(), ScopePurpose::ProtectionAudit);
+            assert_eq!(s.self_marked_commit(), Some(&commit));
+            assert!(s.principal().is_none());
+            assert_eq!(s.namespace_id(), Some(ns(2).namespace));
         }
 
         /// S5.8 slice 1 (nv-stx5's SEAM-03 ruling of 15 November 2026, item 3 (a)). ALLOW: CP-023's forwarded dispatch

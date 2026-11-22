@@ -119,8 +119,9 @@ use nv_stx_types::id::{BucketId, CommitId, InternalGenerationId, NamespaceId, Te
 use nv_stx_types::{NamespaceScope, PublicVersionSelector, VersionKind};
 use tikv_client::{CheckLevel, TimestampExt, Transaction, TransactionClient, TransactionOptions};
 
-/// The most keys one start-time transaction holds (the bed's `TikvAuthority::bed_rewrite_index_definitions` and every
-/// build's [`TikvAuthority::register_outbox_consumer`]; inside SEAM-03's 256 mutations, INV-MD-08).
+/// The most keys one start-time transaction holds ([`TikvAuthority::bed_rewrite_index_definitions`] and
+/// [`TikvAuthority::bed_register_outbox_consumer`]; inside SEAM-03's 256 mutations, INV-MD-08).
+#[cfg(feature = "bed-config-source")]
 pub const START_REWRITE_BATCH: usize = 128;
 
 /// One transaction's part of [`TikvAuthority::bed_rewrite_index_definitions`]: each key of `chunk` read locked, judged
@@ -172,8 +173,9 @@ async fn rewrite_chunk(
     Ok(n)
 }
 
-/// One transaction's part of [`TikvAuthority::register_outbox_consumer`]: each consumer row of `chunk` read
+/// One transaction's part of [`TikvAuthority::bed_register_outbox_consumer`]: each consumer row of `chunk` read
 /// locked and judged by `consumer_registration`; an absent one is written at revision 1. Returns how many it wrote.
+#[cfg(feature = "bed-config-source")]
 async fn register_chunk(
     txn: &mut Transaction,
     scope: &NamespaceScope,
@@ -1126,9 +1128,14 @@ pub(crate) fn header_of<R: Record>(scope: &MetadataScope) -> Result<ValueHeader,
         }
         // SEAM-03 INV-MD-05: (WP-D3-19 task 2) a tenant administrative value's owner is the tenant, with no namespace,
         // also when a namespace target's limits scope writes it beside that namespace's own rows
+        // (S4.20 P1b-1) as a provider's ProviderOwnedRecords scope writes its rows beside its namespace's cursor
         (_, Some(t), _)
             if R::DOMAIN == DomainClass::Administrative
-                && scope.purpose() == nv_stx_metadata::authority::ScopePurpose::LimitsAdmin =>
+                && matches!(
+                    scope.purpose(),
+                    nv_stx_metadata::authority::ScopePurpose::LimitsAdmin
+                        | nv_stx_metadata::authority::ScopePurpose::ProviderOwnedRecords
+                ) =>
         {
             (*t.as_bytes(), [0u8; 16])
         }
@@ -2208,6 +2215,7 @@ pub(crate) fn release_apply(
         audit.head.0,
         audit.head.1,
         audit.row_at_next,
+        audit.sealed_through,
         event,
     )?;
     writes.extend(audit_writes);
@@ -2253,7 +2261,7 @@ pub(crate) fn rejoin_final_apply(
     record: (&[u8], Option<&[u8]>),
     lease: (&[u8], Option<&[u8]>),
     rows: &[(u64, Vec<u8>)],
-    audit: (&[u8], Option<&[u8]>, bool),
+    audit: (&[u8], Option<&[u8]>, bool, u64),
     r: &Rejoin<'_>,
 ) -> Result<(MemberLeaseCas, Option<u64>, Vec<(Vec<u8>, Vec<u8>)>), MdError> {
     let fenced = record
@@ -2295,18 +2303,20 @@ pub(crate) fn rejoin_final_apply(
     }
     let event = crate::membership_audit::final_event(r.node, &release, &r.counts, r.ids)?;
     let (appended, audit_writes) =
-        crate::membership_audit::infra_append(audit.0, audit.1, audit.2, event)?;
+        crate::membership_audit::infra_append(audit.0, audit.1, audit.2, audit.3, event)?;
     let mut writes = vec![(lease.0.to_vec(), value)];
     writes.extend(audit_writes);
     Ok((cas, Some(appended.seq), writes))
 }
 
 /// (S6.23 M6b-1): what [`release_apply`] appends its record over: the infrastructure AuditHead `0x13`
-/// (`(key, value)`, read locked), whether the AuditEvent row at that head's `next_seq` exists (read locked too), and
-/// the caller's IDs.
+/// (`(key, value)`, read locked), whether the AuditEvent row at that head's `next_seq` exists (read locked too), the
+/// newest batch's `sealed_through` (OD-TEL-24, snapshot-read: [`infra_seal::read_sealed_through`]), and the caller's
+/// IDs.
 pub(crate) struct ReleaseAudit<'a> {
     pub(crate) head: (&'a [u8], Option<&'a [u8]>),
     pub(crate) row_at_next: bool,
+    pub(crate) sealed_through: u64,
     pub(crate) ids: &'a crate::membership_audit::ReleaseAuditIds,
 }
 
@@ -2439,6 +2449,8 @@ pub(crate) struct HeadRead<'a> {
     pub(crate) value: Option<&'a [u8]>,
     /// Whether the AuditEvent row at the head's `next_seq` exists.
     pub(crate) row_at_next: bool,
+    /// OD-TEL-24: the newest batch's `last_audit_seq` ([`infra_seal::read_sealed_through`]).
+    pub(crate) sealed_through: u64,
 }
 
 /// SKEW-STALE-READ (nv-stx3's R38; the pure half of [`TikvAuthority::put_cluster_membership_product`]):
@@ -2483,8 +2495,13 @@ pub(crate) fn product_membership_apply(
     if let Some(c) = change {
         // SEAM-18 INV-TEL-02: no seed or self-add without its record, in the same transaction
         let event = crate::membership_audit::self_event(c, writer, new.cluster_epoch, ids)?;
-        let (_, audit) =
-            crate::membership_audit::infra_append(head.key, head.value, head.row_at_next, event)?;
+        let (_, audit) = crate::membership_audit::infra_append(
+            head.key,
+            head.value,
+            head.row_at_next,
+            head.sealed_through,
+            event,
+        )?;
         writes.extend(audit);
     }
     Ok((revision, change, writes))
@@ -3432,6 +3449,15 @@ impl TikvAuthority {
                 return Err(e.into());
             }
         };
+        // OD-TEL-24: the newest infrastructure batch, a snapshot read (never locked)
+        let sealed_through =
+            match infra_seal::read_sealed_through(&mut txn, INFRA_AUDIT_PARTITION).await {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = txn.rollback().await;
+                    return Err(e);
+                }
+            };
         // S6.23 (b2), as `put_cluster_membership`: a seed or self-add is an add under the S6.23 floor (the joiner's
         // capabilities row checked and its added_tso written in this transaction, or nothing is written)
         let added = match membership_added(&key, stored.as_deref(), &new) {
@@ -3459,6 +3485,7 @@ impl TikvAuthority {
                     key: &hkey,
                     value: head.as_deref(),
                     row_at_next,
+                    sealed_through,
                 },
                 ids,
             ),
@@ -3614,6 +3641,15 @@ impl TikvAuthority {
                 return Err(e.into());
             }
         };
+        // OD-TEL-24: the newest infrastructure batch, a snapshot read (never locked)
+        let sealed_through =
+            match infra_seal::read_sealed_through(&mut txn, INFRA_AUDIT_PARTITION).await {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = txn.rollback().await;
+                    return Err(e);
+                }
+            };
         let mut read = read.into_iter();
         let (r, l) = (read.next().flatten(), read.next().flatten());
         let windows: Vec<_> = namespaces
@@ -3634,6 +3670,7 @@ impl TikvAuthority {
             &ReleaseAudit {
                 head: (&hkey, head.as_deref()),
                 row_at_next,
+                sealed_through,
                 ids,
             },
         );
@@ -3823,6 +3860,9 @@ impl TikvAuthority {
                 .await
                 .map_err(|e| map_client_error(&e, None))?
                 .is_some();
+            // OD-TEL-24: the newest infrastructure batch, a snapshot read (never locked)
+            let sealed_through =
+                infra_seal::read_sealed_through(&mut txn, INFRA_AUDIT_PARTITION).await?;
             // the rows at the latest for_update_ts: at or above every lock taken, so above the head's last append
             let x = txn
                 .for_update_timestamp()
@@ -3838,7 +3878,7 @@ impl TikvAuthority {
                 (&rkey, r.as_deref()),
                 (&lkey, l.as_deref()),
                 &rows,
-                (&hkey, head.as_deref(), row_at_next),
+                (&hkey, head.as_deref(), row_at_next, sealed_through),
                 &Rejoin {
                     node: &n,
                     instance: &instance,
@@ -4378,11 +4418,12 @@ impl TikvAuthority {
         Ok(rewritten)
     }
 
-    /// WP-D3-02 task 2 (every build since S4.19): registers `consumer_id` for `classes` in every outbox partition of
-    /// `scope` (OutboxConsumer `0x72`, one row per partition), and returns how many rows it wrote. A storage node runs it
-    /// once at its start, before it serves (a bed node beside `bed_rewrite_index_definitions`, a product node for the
-    /// signed catalog's namespaces), for the consumers whose events must be retained before their reader first runs
-    /// (`cp023.metering`). The rule is `nv_stx_metadata::authority::consumer_registration`, the
+    /// BED ONLY (WP-D3-02 task 2): registers `consumer_id` for `classes` in every outbox partition of `scope`
+    /// (OutboxConsumer `0x72`, one row per partition), and returns how many rows it wrote. A bed storage node runs it
+    /// once at its start, beside [`Self::bed_rewrite_index_definitions`], for the consumers whose events must be retained
+    /// before their reader first runs (`cp023.metering`). A product node never calls it: its start registers the consumer
+    /// through the scoped purpose-49 `OutboxConsumerRegister` grant over its assigned namespaces only (S4.20 P1b-2a;
+    /// SEAM-03 owner nv-stx5's ruling on #3148). The rule is `nv_stx_metadata::authority::consumer_registration`, the
     /// one `GuardedTxn::register_outbox_consumer` applies: an absent row is written at revision 1 (cursor 0, fence 1), a
     /// row of the same classes is kept (its cursor and fence are never reset), a row of other classes is `MD_CONFLICT`.
     /// The rows commit in pessimistic transactions of at most [`START_REWRITE_BATCH`] keys (INV-MD-08), each read locked
@@ -4392,7 +4433,8 @@ impl TikvAuthority {
     /// # Errors
     /// The key codec's refusal of `scope` or `consumer_id`; `MD_CONFLICT`; `MD_VALUE_MALFORMED` for a row that does not
     /// decode; the broker lease's refusal; the metadata store's.
-    pub async fn register_outbox_consumer(
+    #[cfg(feature = "bed-config-source")]
+    pub async fn bed_register_outbox_consumer(
         &self,
         scope: &NamespaceScope,
         consumer_id: &str,
@@ -4719,6 +4761,8 @@ impl MetadataAuthority for TikvAuthority {
         }
         // S6.25 (F) D3: the gate exists before the transaction does (no write is declared up front, so begin admits)
         let gate = ScopeGate::new(scope)?;
+        // SEAM-03 INV-MD-02: (S4.18 T5-1b, nv-stx's C2) an export-read scope opens only a read-only transaction
+        gate.admit_txn(&opts)?;
         let t = Instant::now();
         // SEAM-03 INV-MD-21: in the broker lease's active set before the start timestamp is requested
         let active = self.gc_enter()?;
@@ -6301,6 +6345,27 @@ impl GuardedTxn for TikvTxn<'_> {
         Ok(Some((key, body)))
     }
 
+    async fn last_infra_audit_batch(
+        &mut self,
+        partition: u16,
+    ) -> Result<nv_stx_metadata::authority::InfraBatchRaw, MdError> {
+        // SEAM-03 INV-MD-02: (OD-TEL-24 follow-up, nv-stx5's condition 3) built under a BudgetGrantAdmin scope and
+        // pinned by its gate to partition 0's 0x14 range, before the store is asked
+        let r = infra_seal::gated_batch_range(&self.scope, &self.gate, partition)?;
+        // SEAM-03 INV-MD-07: one partition, newest first, one row, read at the start timestamp (condition 4: never
+        // locked; a stale read over-reports the lag, so the bound fails closed). Answered raw: the caller parses it with
+        // `infra_seal::sealed_through` (condition 1: the one parser), which holds the row to the partition
+        let mut pairs = self
+            .txn
+            .scan_reverse(r.start..r.end, 1)
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        Ok(pairs.next().map(|p| {
+            let (k, v): (tikv_client::Key, tikv_client::Value) = p.into();
+            (Vec::<u8>::from(k), v)
+        }))
+    }
+
     async fn admin_audit_events_after(
         &mut self,
         partition: u16,
@@ -6344,6 +6409,11 @@ impl GuardedTxn for TikvTxn<'_> {
             if let Err(e) = self.gate.marker(m) {
                 return Err(self.abort(e).await);
             }
+        }
+        // SEAM-03 INV-MD-02: (S4.32 S6r PR C, nv-stx-6e's L1) the purpose's commit-time check, marker or not: a
+        // self-marked commit never reaches `marker` above
+        if let Err(e) = self.gate.at_commit() {
+            return Err(self.abort(e).await);
         }
         // (P9 9b-1) a self-marked scope (the ClusterBootstrap latch) is its own reconcile identity: the row it writes
         // records this CommitId, so an undetermined commit is ambiguous under it and settled by reading that row. A
@@ -6616,6 +6686,10 @@ pub mod membership_declare;
 // S6.23 (b2): the join declaration (advertise), the S6.23 floor, the add's floor rule and the absent-head bound
 #[path = "delete_mark_floor.rs"]
 pub mod delete_mark_floor;
+/// OD-TEL-24 (borrowed): the infrastructure T2 audit sealer's CP-019 half (AuditBatch `0x14`) and the appenders'
+/// `sealed_through`, a child module so its pessimistic transaction runs on this authority's own client.
+#[path = "infra_seal.rs"]
+pub mod infra_seal;
 /// q163 = B: the automatic, audited expiry of a Fenced member's pending bucket list, a child module so its pessimistic
 /// transaction runs on this authority's own client.
 #[path = "membership_unblock.rs"]

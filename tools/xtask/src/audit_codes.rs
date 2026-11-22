@@ -163,6 +163,9 @@ pub const CODES: &[(u32, &str)] = &[
     // S2.11 slice 3 (nv-stx3 as SEAM-18 owner, 18 November 2026): the card op
     // dev.profiles.start over the console channel, the action of its tel.profile.created record (not a registry row)
     (123, "dev.profiles.start"),
+    // S3.9 slice 5 (the XO's number, 18 November 2026): POST /v1/namespaces/{namespace_id}/jobs, the action of its
+    // mgt.namespace.job_requested record. 116-123 are held by other lanes.
+    (124, "namespaces.jobs.create"),
     // S4.19 T3 user grant (nv-stx3's SEAM-17 ledger, 18 November 2026): PATCH /v1/tenants/{tenant_id}/users/{user_id}/
     // limits, its T2 mgt.tenant.limits_updated event's action. 116-125 are held by other lanes.
     (126, "tenants.users.limits.update"),
@@ -229,6 +232,15 @@ pub const CODES: &[(u32, &str)] = &[
     // (restores, landed) and 151/152 (S4.18 T5 export/import branches) are taken, so 153/154 (scan of 22 November 2026)
     (153, "namespaces.keys.rotate"),
     (154, "namespaces.keys.revoke"),
+    // S4.32 S6r PR C (nv-stx3's SEAM-18 allocation of 22 November 2026): the actions of storage's
+    // top.protection.rows_lost record (services/nv-stx-storage/src/exec/lost_rows/audit.rs `ACTION_ROWS_LOST_RAISED`,
+    // `ACTION_ROWS_LOST_CLEARED`); no route
+    (155, "protection.rows_lost.raised"),
+    (156, "protection.rows_lost.cleared"),
+    // S4.10 (nv-stx3's SEAM-17/18 allocation of 22 November 2026): the action of storage's SecurityDomainRegistration
+    // record (services/nv-stx-storage/src/scc_metadata/security_domain_registration.rs `ACTION`) and of the route
+    // POST /v1/namespaces/{namespace_id}/keys/security-domains, whose registry row is b2-1b's
+    (157, "namespaces.keys.security_domains.register"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

@@ -74,6 +74,7 @@ use nv_stx_types::id::{
 use nv_stx_types::scope::{BucketScope, NamespaceScope};
 use nv_stx_types::version::ObjectIdentity;
 
+use super::phase_point::{self, PhaseSet, Wp};
 use super::quota_cache::QuotaCeilingCache;
 use super::{Admitted, AdmittedTarget, AuthoritySource, ExecSession};
 #[cfg(feature = "data-path")]
@@ -97,6 +98,12 @@ pub(crate) const PERMIT_MISMATCH_INTERIM: ErrorCode = dm::DM_MALFORMED_ENCODING;
 pub(crate) trait Publish {
     /// SEAM-05 W6-W7 for one PUT (`nv_stx_object_io::pipeline::publication::publish`).
     async fn publish(&self, req: &PublishRequest<'_>) -> Result<PublishOutcome, NvStxError>;
+    /// S5.9 task 7: the SEAM-05 §3.29 write-phase failpoints armed for a PUT or UploadPart of `key` (the bed's
+    /// `NVSTX_BED_FAILPOINTS`, `MdPublisher`). A port without failpoints arms none.
+    fn phase_points(&self, key: &nv_stx_types::name::ObjectKey) -> PhaseSet {
+        let _ = key;
+        PhaseSet::EMPTY
+    }
     /// PILOT multipart: an UploadPart's commit in place of the publication
     /// (`nv_stx_object_io::pipeline::multipart::commit_part`). A port without it refuses every part.
     async fn commit_part(&self, req: &PartCommitRequest<'_>) -> Result<PartOutcome, NvStxError> {
@@ -390,6 +397,8 @@ pub(crate) enum PutCheck {
     PutInspect,
     /// `multipart.part-ready` (a staged part, before its commit) denied or failed.
     PartReady,
+    /// S5.9 task 7: a SEAM-05 §3.29 write-phase failpoint armed for the key fired (bed only).
+    Failpoint,
 }
 
 /// SEAM-16 §3.10 (merge rule): the `x-nvstx-plugin-<binding>-*` metadata names only a binding's gate may write.
@@ -459,8 +468,17 @@ fn refusal(
     error: NvStxError,
     security_event: bool,
 ) -> PutRefused {
-    // SEAM-08 INV-RPC-19: the check and the status only; never the key, the tag, the digest or the permit_id
-    tracing::warn!(check = ?check, status = status.name(), "exec put refused");
+    // SEAM-08 INV-RPC-19: the check, the status and the error's code, kind and effect only; never the key, the tag, the
+    // digest or the permit_id. (s629rf3 attempt 3: a Publish INTERNAL on 3 servers logged no cause; the code names it)
+    tracing::warn!(
+        check = ?check,
+        status = status.name(),
+        err.code = %error.code(),
+        err.kind = error.kind().public_code(),
+        err.effect = error.effect().name(),
+        err.origin = error.origin().unwrap_or("-"),
+        "exec put refused"
+    );
     PutRefused {
         status,
         error,
@@ -821,6 +839,9 @@ pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
     /// S3.7 task 4b: where the W5 `object.pre-publish` refusal goes as `ext.hook.denied`; `None` hands none over.
     #[cfg(feature = "data-path")]
     hook_audit: Option<Arc<dyn super::hook_denied::DenialSink>>,
+    /// S5.9 task 7: the SEAM-05 §3.29 write-phase failpoints armed for this stream's key ([`Self::set_phase_points`]);
+    /// empty unless a bed armed one.
+    points: PhaseSet,
 }
 
 impl<St: EncodedStore, E: IdEntropy> core::fmt::Debug for PutExec<'_, St, E> {
@@ -1102,6 +1123,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             prior: Vec::new(),
             #[cfg(feature = "data-path")]
             hook_audit: None,
+            points: PhaseSet::EMPTY,
         })
     }
 
@@ -1163,6 +1185,44 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
     #[cfg(feature = "data-path")]
     pub(crate) fn set_hook_audit(&mut self, sink: Option<Arc<dyn super::hook_denied::DenialSink>>) {
         self.hook_audit = sink;
+    }
+
+    /// S5.9 task 7: arms `points` (the port's [`Publish::phase_points`] for this stream's key), before W1.
+    #[cfg_attr(
+        not(feature = "data-path"),
+        allow(dead_code, reason = "the PUT arm (route_put) is a data-path module")
+    )]
+    pub(crate) fn set_phase_points(&mut self, points: PhaseSet) {
+        self.points = points;
+    }
+
+    /// SEAM-05 §3.29 `io.w1.after_reserve`, run by the PUT arm after its W1 step (the reserve taken, or skipped for an
+    /// unlimited bucket or a part).
+    ///
+    /// # Errors
+    /// The failpoint's refusal, when it is armed for this stream; the stream is then abandoned.
+    #[cfg_attr(
+        not(feature = "data-path"),
+        allow(dead_code, reason = "the PUT arm (route_put) is a data-path module")
+    )]
+    pub(crate) fn after_reserve(&mut self) -> Result<(), PutRefused> {
+        self.phase_point(Wp::AfterReserve)
+    }
+
+    /// S5.9 task 7: `p`, when armed for this stream, refuses it here (nothing published, no commit attempted) through
+    /// the stream's normal abandonment; otherwise nothing.
+    fn phase_point(&mut self, p: Wp) -> Result<(), PutRefused> {
+        if !self.points.has(p) {
+            return Ok(());
+        }
+        Err(self.phase_point_hit(p))
+    }
+
+    /// [`Self::phase_point`]'s refusal of an armed `p`: the stream abandoned.
+    fn phase_point_hit(&mut self, p: Wp) -> PutRefused {
+        let e = phase_point::hit(p);
+        let r = refusal(PutCheck::Failpoint, engine_status(&e), e, false);
+        self.abandon(r)
     }
 
     /// The `Accepted` body (D9-4 adds `windows` and `payload_bind`).
@@ -1503,6 +1563,11 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         // duplicated or reordered window changes it (SEAM-08 bit 18)
         self.received_crc32c =
             crc32c_combine(self.received_crc32c, posted.crc32c, u64::from(posted.len));
+        // io.w2.mid_stream (SEAM-05 §3.29): a window after the first (on_window held its offset to the bytes already
+        // received, so a non-zero one follows at least one received window), before it is written
+        if posted.logical_offset > 0 {
+            self.phase_point(Wp::MidStream)?;
+        }
         // WP-D2-03 task 3, W2 (SEAM-16 §3.9 0x0002, M1 bounded inspection): a whole PUT's first window goes to the bed's
         // put.inspect gate before it is staged; a veto or a failure abandons the PUT with nothing published
         #[cfg(feature = "data-path")]
@@ -1524,6 +1589,9 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             WindowBody::Copied(b) => ingest.write(b, &mut Minted(&mut self.entropy)).await,
             WindowBody::Shared(b) => ingest.write_shared(b, &mut Minted(&mut self.entropy)).await,
         };
+        // io.w4.after_local_receipt (SEAM-05 §3.29): the stream's first record is durable (a window's write returns
+        // after its records' fdatasync); an armed stream never gets past its first, so this fires once at most
+        let local_durable = !ingest.receipts().is_empty();
         if self.stream.is_some() {
             for r in ingest.receipts() {
                 let s = SegmentRef::of(r);
@@ -1543,6 +1611,9 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         if let Err(e) = written {
             let r = refusal(PutCheck::Engine, engine_status(&e), e, false);
             return Err(self.abandon(r));
+        }
+        if local_durable {
+            self.phase_point(Wp::AfterLocalReceipt)?;
         }
         Ok(())
     }
@@ -1639,15 +1710,28 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
                 return Err(self.abandon(r));
             }
         }
+        // io.w4.after_local_receipt (SEAM-05 §3.29): a body whose first record became durable only at its end (shorter
+        // than a record, or written in one batch); one durable during its windows was refused there
+        if self
+            .ready
+            .as_ref()
+            .is_some_and(|r| !r.receipts().is_empty())
+        {
+            self.phase_point(Wp::AfterLocalReceipt)?;
+        }
         #[cfg(feature = "data-path")]
         if self.deferred.is_some() {
             return Ok(());
         }
         // MVP §9 step 4: every receipt is durable (PutSession::write returns after each record's fdatasync)
+        // io.w4.after_all_receipts (SEAM-05 §3.29, DataDurable): before the manifest is staged
+        self.phase_point(Wp::AfterAllReceipts)?;
         if self.worker.manifest_staged().is_err() {
             let r = internal(PutCheck::Order);
             return Err(self.abandon(r));
         }
+        // io.w4.after_manifest_staged (SEAM-05 §3.29, ManifestStaged)
+        self.phase_point(Wp::AfterManifestStaged)?;
         Ok(())
     }
 
@@ -2365,6 +2449,10 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 checksum_alg: part.wire.checksum_alg,
                 checksum: prepared.part_checksum.as_deref(),
             };
+            // io.w5.after_validate (SEAM-05 §3.29): the part validated, its commit transaction not opened
+            if self.points.has(Wp::AfterValidate) {
+                return PutAnswer::Refused(self.phase_point_hit(Wp::AfterValidate));
+            }
             // §21.3 F2: from here until the outcome is known, only part_staged() or fenced() reaches WorkerPut
             self.outcome = Outcome::Publishing;
             let committed = publisher.commit_part(&req).await;
@@ -2495,6 +2583,11 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             release: release.as_ref(),
             held_marker: false,
         };
+        // io.w5.after_validate (SEAM-05 §3.29): the candidate validated and its receipts collected, the publication
+        // transaction (and any chunk staging) not opened
+        if self.points.has(Wp::AfterValidate) {
+            return PutAnswer::Refused(self.phase_point_hit(Wp::AfterValidate));
+        }
         // §21.3 F2: from here until the outcome is known, only committed() or fenced() reaches WorkerPut
         self.outcome = Outcome::Publishing;
         // from here metadata may reference the records (chunk staging included): the stream's segments are kept
@@ -2523,12 +2616,20 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 )
             }
             // §21.3 F5: an outcome that is not this stream's is never this stream's success; the outcome stays open
-            Ok(_) => PutAnswer::Refused(refusal(
-                PutCheck::Publish,
-                RpcStatus::Internal,
-                code(io::IO_INTEGRITY_FAILURE),
-                false,
-            )),
+            Ok(o) => {
+                // which half differs (s629rf3 attempt 3): booleans only, never the IDs' bytes
+                tracing::warn!(
+                    commit_matches = o.commit_id == self.commit_id,
+                    generation_matches = o.generation == self.req.generation,
+                    "exec put: the publisher's outcome is not this stream's"
+                );
+                PutAnswer::Refused(refusal(
+                    PutCheck::Publish,
+                    RpcStatus::Internal,
+                    code(io::IO_INTEGRITY_FAILURE),
+                    false,
+                ))
+            }
             // SEAM-05 INV-IO-21: an ambiguous commit is reconciled by CommitId through the marker, never replayed
             Err(e) if e.code() == io::IO_COMMIT_AMBIGUOUS || e.effect() == Effect::Unknown => {
                 self.reconcile(publisher, &prepared.etag, audit).await

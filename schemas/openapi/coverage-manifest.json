@@ -667,7 +667,8 @@
         "S3.6 slice 1b adds POST /v1/tenants/{tenant_id}/namespaces (tenants.namespaces.create), ProductDispatch(ProductAdmin) at cluster authority: a super administrator only (mgmt:tenants.namespaces.create, System scope, decided in the create's one CP-019 transaction on the System rows it locks, exactly like tenants.create) creates a namespace named by its SEAM-02 NamespaceName in the path's tenant; the tenant comes from the path only (the agent's chain [Tenant(path)], a non-canonical tenant ID the concealed 404 with nothing sent) and a body naming a tenant is refused 422 MGT_FIELD_INVALID; the storage kernel draws the NamespaceId; the name is unique within the tenant (409 MD_NAMESPACE_NAME_TAKEN) and may exist in another tenant; NamespaceOwnership, the per-tenant name index, the namespace's fence, its explicit-none security profile v1 and policy stripes and its T2 audit event (mgt.tenant.namespace_created, audit_code 142) commit together or nothing does.",
         "S4.3 slices (a)+(b) add POST /v1/namespaces/{namespace_id}/keys/{key_id}/rewrap (namespaces.keys.rewrap, audit_code 139), ProductDispatch(ProductAdmin) at cluster authority: one synchronous, bounded rewrap step of the namespace's key to to_version ({\"to_version\": u64 >= 1}, at most 256 bytes, 413 ERR_LIMIT_EXCEEDED above it before dispatch).",
         "CP-023 checks the caller is a principal of the tenant, the key_id and the body, then forwards metadata.namespace_key.rewrap with a 24-byte body (the key's 16 bytes, to_version big-endian) and passes through CP-019's answer (rewrapped, refused by error code, outstanding, complete) only with this namespace's T1 audit reference; the namespace.key-admin decision is CP-019's.",
-        "S4.14 PR B adds POST /v1/namespaces/{namespace_id}/keys/{key_id}/rotate and /revoke (namespaces.keys.rotate and .revoke, held by namespace.key-admin) on the same path with RotateKeyBody and RevokeKeyBody: Idempotency-Key is required and the KMS request_id is derived from it, so a retry answers the change nv-stx-kms committed (SEAM-22 RequestDedup); the agent maps the KmsAdminResult to KeyChanged."
+        "S4.14 PR B adds POST /v1/namespaces/{namespace_id}/keys/{key_id}/rotate and /revoke (namespaces.keys.rotate and .revoke, held by namespace.key-admin) on the same path with RotateKeyBody and RevokeKeyBody: Idempotency-Key is required and the KMS request_id is derived from it, so a retry answers the change nv-stx-kms committed (SEAM-22 RequestDedup); the agent maps the KmsAdminResult to KeyChanged.",
+        "S4.10b2-1b adds POST /v1/namespaces/{namespace_id}/keys/security-domains (namespaces.keys.security_domains.register, audit_code 157, held by namespace.key-admin): RegisterSecurityDomainBody (op 0x0201) from the strict body {security_domain_id, suite, suite_version}; CP-023 asks storage for the 0xC3 record first (a replay, an identical record or a 409 conflict never reaches the KMS), posts to the KMS, and on STATUS_OK forwards the record write, whose answer is SecurityDomainRegistered."
       ],
       "operations": [
         "namespaces.keys.get",
@@ -675,6 +676,7 @@
         "namespaces.keys.revoke",
         "namespaces.keys.rewrap",
         "namespaces.keys.rotate",
+        "namespaces.keys.security_domains.register",
         "namespaces.role_bindings.create",
         "namespaces.role_bindings.revoke",
         "namespaces.security_profile.update",
@@ -1365,15 +1367,54 @@
       "title": "remote administration, zero-plugin boot and local recovery"
     },
     {
+      "cli_commands": [
+        "nv-stxctl usage metered"
+      ],
       "feature_id": "API-B25",
       "interface_class": "public-management",
-      "operations": [],
+      "notes": [
+        "S4.20 P1b-3c1: GET /v1/tenants/{tenant_id}/billing/usage?namespace_id=&from=&to= (SEAM-25 §3.25), ProductDispatch(ProductAdmin) (CP-023) at cluster authority only, the chain [path tenant, namespace_id];",
+        "CP-023 reads its own IntervalUsage 0x16 and GapRecord 0x1A rows through storage's records.read (ROUTE origin), after CP-019's owner check (the tenant's Active root only, as tenants.limits.get).",
+        "S4.20 P2-6 (additive, SEAM-17 Q9): each row carries its interval's interval_state (from the IntervalStatus 0x17 rows read by key; absent = open), labels (gap and producer-silent with counts) and provisional (false only for closed or closed_with_gaps not labelled development_clock or time-unqualified);",
+        "the view is provisional unless every interval of the window is final, and watermark_ms is the end of the leading run of production-closed intervals, never the wall clock;",
+        "S4.20 P2-5 (additive, the SEAM-17 co-owner's corrections[] conditions): corrections lists the UsageCorrections (0x1B, read by the exact namespace ‖ interval prefix) of the production-closed intervals a page enters, on that page only, the namespace's own only, correction_id as uc_ text, at most 256 a page (corrections_truncated when one interval holds more);",
+        "metering capture stays off in product builds until the metering default flip (P1b-3c2), so a product answer is empty until then."
+      ],
+      "operations": [
+        "tenants.billing.usage.get"
+      ],
       "requirement_refs": [
-        "COV API-B25"
+        "COV API-B25",
+        "SEAM-25 §3.25"
       ],
       "stage": "M1",
       "state": "planned",
-      "tests": [],
+      "tests": [
+        "s420_p2_5_allow_the_corrected_interval_carries_its_linked_correction_and_stays_closed",
+        "s420_p2_5_corrections_are_bounded_per_page_and_never_split",
+        "s420_p2_5_corrections_ride_the_page_that_enters_their_interval",
+        "s420_p2_5_deny_another_namespaces_correction_is_never_returned",
+        "s420c1_allow_the_billing_usage_chain_is_the_home_tenant_and_the_query_namespace",
+        "s420c1_allow_the_root_reads_the_intakes_usage_and_gaps",
+        "s420c1_deny_a_tenant_principal_that_is_not_the_root",
+        "s420c1_deny_another_tenant_a_bad_namespace_word_and_a_nested_read_off_the_chain",
+        "s420c1_deny_another_tenants_namespace_under_your_path_is_concealed",
+        "s420c1_deny_another_tenants_principal_before_anything_is_sent",
+        "s420c1_limit_1_over_3_rows_gives_three_pages",
+        "s420c1_query_rules_refuse_before_anything_is_sent",
+        "s420c1_usage_metered_parses_and_builds_its_request_target",
+        "s420c1_usage_metered_refuses_bad_arguments_and_node_authority",
+        "s420c1_usage_metered_table_lists_rows_then_gaps",
+        "s420c1_usage_metered_without_namespace_exits_2",
+        "s420p26_a_development_clock_closure_is_never_served_final",
+        "s420p26_all_closed_is_final_and_any_open_or_closing_interval_is_provisional",
+        "s420p26_an_empty_window_is_provisional",
+        "s420p26_another_tenants_interval_status_reads_as_absent",
+        "s420p26_gap_labels_carry_their_counts_on_every_page",
+        "s420p26_p1_answer_fields_are_unchanged_and_the_new_ones_additive",
+        "s420p26_the_watermark_comes_from_the_closed_rows_not_a_clock",
+        "s420p26_usage_metered_table_shows_the_state_per_row_and_the_watermark"
+      ],
       "title": "native billing and metering"
     },
     {
@@ -2351,15 +2392,47 @@
       "title": "Representations/lineage"
     },
     {
+      "cli_commands": [
+        "nv-stxctl job reprocess"
+      ],
       "feature_id": "API-P04",
       "interface_class": "public-management",
-      "operations": [],
+      "notes": [
+        "POST /v1/namespaces/{namespace_id}/jobs (namespaces.jobs.create, S3.9 slice 5): ProductDispatch(ProductAdmin) (CP-023) at cluster authority only.",
+        "CP-023 forwards metadata.namespace_job.create to storage, which answers a source the caller cannot read (s3:GetObjectVersion on the exact version) with the same 404 as a missing one, then 403 without a covering job.requested binding,",
+        "and writes the idempotency record, the mgt.namespace.job_requested T1 audit row and one job.requested outbox event in one transaction; the requested feed queues the job.",
+        "Off unless storage's [jobs] requested_events is on.",
+        "The feature stays planned (a ProductDispatch row never makes its feature implemented;",
+        "the served document omits it).",
+        "Planned: workflows, schedules, job list and get."
+      ],
+      "operations": [
+        "namespaces.jobs.create"
+      ],
       "requirement_refs": [
         "COV API-P04"
       ],
       "stage": "M1",
       "state": "planned",
-      "tests": [],
+      "tests": [
+        "s39_5_allow_a_request_forwards_the_body_unchanged_and_answers_201_queued",
+        "s39_5_allow_one_request_writes_its_record_audit_row_and_event_and_a_replay_writes_nothing",
+        "s39_5_allow_the_owner_with_read_passes_for_the_versioned_and_the_null_version",
+        "s39_5_deny_a_201_without_its_audit_reference_or_job_is_outcome_unknown",
+        "s39_5_deny_a_body_outside_the_shape_forwards_nothing",
+        "s39_5_deny_a_foreign_tenant_is_the_concealed_not_found_and_forwards_nothing",
+        "s39_5_deny_a_reused_key_or_drafts_outside_the_shape_write_nothing",
+        "s39_5_deny_every_hidden_source_is_one_byte_identical_404",
+        "s39_5_deny_no_covering_binding_is_capability_denied_and_writes_nothing",
+        "s39_5_deny_the_acceptance_refuses_a_decision_that_is_not_this_requests",
+        "s39_5_the_403_needs_this_release_and_a_covering_grant",
+        "s39_5_the_job_reprocess_verb_parses_and_sends_its_target",
+        "s39_5_the_job_request_row_dispatches_with_its_key_under_the_sessions_tenant",
+        "s39_5_the_switch_off_refuses_before_the_request_is_read",
+        "s39_5b_a_job_whose_request_event_was_trimmed_is_refused_never_run",
+        "s39_5b_a_request_is_acked_at_enqueue_and_its_job_delivered_from_its_row",
+        "s39_5b_a_second_job_row_reaching_a_used_event_is_refused"
+      ],
       "title": "Workflows/schedules/replay"
     },
     {

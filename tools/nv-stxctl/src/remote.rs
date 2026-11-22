@@ -271,6 +271,8 @@ mod family;
 mod unseal;
 // S4.21: `racks snapshot` and `racks watch`, the commands this build serves at cluster authority
 pub(crate) mod racks;
+// S4.20 P1b-3c1: `usage metered`, one namespace's metered usage at cluster authority
+pub(crate) mod usage;
 
 /// The usage line.
 pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority node|console|cluster] --endpoint https://<host>[:<port>] --ca-file <path> [--token-file <path> | --token-ssm <parameter>] [--output agent|table|json|raw] <command>\n       \
@@ -320,6 +322,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--content-type <t> | [--size-min <bytes>] [--size-max <bytes>]] [--page-size <n>] [--cursor <cursor>] [--count] [--facet <field>]...   (--authority cluster: the agent.mgmt.cluster endpoint)\n          \
      index list --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>   (--authority cluster)\n          \
      bucket versions --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>   (--authority cluster)\n          \
+     job reprocess --namespace <namespace_id> --bucket-id <bucket_id> --object-key <key> --version-id <version_id|null> [--idempotency-key <key>]   (--authority cluster; queues one job.requested job of that exact version; null is the null version, never the latest)\n          \
      tenant show --tenant <tenant_id>   (--authority cluster)\n          \
      tenant list   (--authority cluster)\n          \
      namespace show --namespace <namespace_id>   (--authority cluster; the tenant is the caller's own)\n          \
@@ -331,6 +334,8 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      user create --tenant <tenant_id> --namespace <namespace_id> --secret-out <new file> [--idempotency-key <key>]   (--authority cluster, a system super administrator; the user and its first S3 credential in a namespace of the tenant, body {\"namespace_id\":…,\"initial_s3_credential\":true}; the secret goes only to --secret-out, a new 0600 file in the s3 --credentials form, and is never printed; a replay of a committed create answers its IDs with no secret; key generated when absent)\n          \
      namespace keys list --namespace <namespace_id>   (--authority cluster, namespace.key-admin; the key lineages, metadata only: Active and next version)\n          \
      namespace keys show --namespace <namespace_id> <key_id>   (--authority cluster, namespace.key-admin; one lineage and its versions' states, metadata only)\n          \
+     namespace keys rotate --namespace <namespace_id> <key_id> --idempotency-key <key>   (--authority cluster, namespace.key-admin; no body; the next version becomes Active; the key is required, never generated: rerun with the same key and the KMS answers the first rotation instead of rotating again)\n          \
+     namespace keys revoke --namespace <namespace_id> <key_id> --key-version <n> --reason <reason> --idempotency-key <key>   (--authority cluster, namespace.key-admin; body {\"version\":\"<n>\",\"reason\":…}; the reason is security_incident, key_compromised, admission_revoked, namespace_suspended, member_removed, policy_change or operator_request; the key is required, never generated)\n          \
      tenant create <tenant_name> [--idempotency-key <key>]   (--authority cluster, a system super administrator; body {\"name\":…}, a SEAM-02 tenant name; the 201 names the tenant and its root principal, which has no credential yet; key generated when absent)\n          \
      namespace restores create --namespace <namespace_id> <policy_id> --target-mode replace|rollback --trust-anchor <spki_base64> [--seq <n>] [--idempotency-key <key>]   (--authority cluster, the tenant root; plans a restore of the policy's latest accepted checkpoint, or of checkpoint n, into the same namespace, scope namespace; the anchor is the 124-character base64 DER SubjectPublicKeyInfo of a P-256 public key; key generated when absent)\n          \
      namespace restores show --namespace <namespace_id> <restore_id>   (--authority cluster, the tenant root; the anchor only as its fingerprint)\n          \
@@ -340,6 +345,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      racks watch --namespace <namespace_id> [--count <n>] [--duration <s>]   (--authority cluster; stops after n baseline events, 1..=1000, default 10, or s seconds, 1..=300, default 300)\n          \
      racks sessions create --namespace <namespace_id> --ticket-out <new file> [--publisher <publisher_id>]   (--authority cluster; a 30 Hz fast-session ticket for a native client, no key: it changes no state; the ticket is a credential and goes only to --ticket-out, a new 0600 file; its expiry, URL and endpoint digest are printed)\n          \
      metrics --namespace <namespace_id>   (--authority cluster; the namespace's Prometheus text, or `not recorded (recorder cap)`)\n          \
+     usage metered --tenant <tenant_id> --namespace <namespace_id> --from <epoch_ms> --to <epoch_ms> [--meter <meter_id>] [--after <cursor>] [--limit <n>]   (--authority cluster; provisional, at most 24 ledger intervals; the next cursor on stderr)\n          \
      namespace security-profile set --namespace <namespace_id> --file <profile.json> --if-match <revision> [--idempotency-key <key>]   (--authority cluster; the file's exact bytes, at most 4096; key generated when absent)\n          \
      namespace role-bindings grant --namespace <namespace_id> --principal <principal_id> --role namespace.admin|namespace.key-admin [--idempotency-key <key>]   (--authority cluster; key generated when absent)\n          \
      namespace role-bindings revoke --namespace <namespace_id> <role_binding_id> [--idempotency-key <key>]   (--authority cluster; key generated when absent)\n          \
@@ -363,18 +369,28 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      namespace limits set --namespace <namespace_id> --file <limits.json> --if-match <revision> [--idempotency-key <key>]   (--authority cluster; --if-match n of show's etag \"r<n>\", configured_generation + 1, 1 before any document; the file's exact bytes, at most 16384; key generated when absent)\n          \
      user limits show --tenant <tenant_id> --user <principal_id>   (--authority cluster; no ETag: each namespace's grant_generation)\n          \
      user limits set --tenant <tenant_id> --user <principal_id> --file <limits.json> --if-match <revision> [--idempotency-key <key>]   (--authority cluster, the tenant root; --if-match is every changing entry's grant_generation + 1, 1 for no grant yet; the file's exact bytes, at most 16384; key generated when absent)\n          \
+     tenant usage show --tenant <tenant_id>   (--authority cluster; the sum of the tenant's namespaces', a lower bound when coverage is partial; no ETag)\n          \
+     namespace usage show --namespace <namespace_id>   (--authority cluster; per dimension and bucket owner, a lower bound when coverage is partial; no ETag)\n          \
      system time-policy show   (--authority cluster; the cluster's trusted-time policy, its ETag \"r<generation>\")\n          \
      system time-policy set --file <policy.json> --if-match <generation> [--idempotency-key <key>]   (--authority cluster; the file's exact bytes, at most 16384; --if-match 0 expects no policy, n the generation `time-policy show` answered; key generated when absent)\n          \
      bucket integrity show --namespace <namespace_id> --bucket-id <bucket_id>   (--authority cluster; its ETag \"r<bucket_policy_generation>\")\n          \
      bucket integrity set --namespace <namespace_id> --bucket-id <bucket_id> --file <integrity.json> --if-match <revision> [--idempotency-key <key>]   (--authority cluster; the file's exact bytes, at most 4096; --if-match the revision `bucket integrity show` answered; key generated when absent)\n          \
+     bucket ownership transfer --namespace <namespace_id> --bucket-id <bucket_id> --new-owner <principal_id> --if-match <generation> [--idempotency-key <key>]   (--authority cluster; body {\"new_owner_principal_id\":…}; --if-match the bucket's policy generation, the revision `bucket integrity show` answered; key generated when absent)\n          \
      namespace backup-policies create --namespace <namespace_id> --file <policy.json> [--idempotency-key <key>]   (--authority cluster; the file's exact bytes, at most 4096; key generated when absent)\n          \
      namespace backup-policies show --namespace <namespace_id> <policy_id>   (--authority cluster)\n          \
      namespace backup-policies verify --namespace <namespace_id> <policy_id> --seq <n> --trust-anchor <spki_base64>   (--authority cluster; non-mutating, no key; the anchor is the 124-character base64 DER SubjectPublicKeyInfo of a P-256 public key; exits 0 only when the answer says \"verified\": true, 14 (integrity failure) when it does not, and the usual HTTP and transport codes otherwise)\n          \
      namespace backups create --namespace <namespace_id> --policy <policy_id> [--idempotency-key <key>]   (--authority cluster; opens the policy's next Full checkpoint, body {\"policy_id\":…}; key generated when absent)\n          \
      namespace backups show --namespace <namespace_id> <checkpoint_id>   (--authority cluster; the checkpoint's state, sequence, kind and barrier)\n          \
+     namespace backups export --namespace <namespace_id> <checkpoint_id> [--idempotency-key <key>]   (--authority cluster, the tenant root; exports the namespace's current objects, the accepted checkpoint as provenance; no body; the 202 names the export, followed with `namespace backups exports show`; key generated when absent)\n          \
+     namespace backups exports show --namespace <namespace_id> <checkpoint_id> <export_id>   (--authority cluster, the tenant root; the export's state open, completed or failed, its package root and, once completed, its manifest digest and counts)\n          \
      tenant plugin-installations create --tenant <tenant_id> <sha256:…> --hooks <hook>[,<hook>]... [--idempotency-key <key>]   (--authority cluster, the tenant root; the release staged on the storage node and the 1-26 distinct hooks its bindings may subscribe; no If-Match: a create has no revision; key generated when absent)\n          \
      tenant plugin-installations list --tenant <tenant_id>   (--authority cluster, the tenant root; every installation, never paged)\n          \
      tenant plugin-installations show --tenant <tenant_id> <installation_id>   (--authority cluster, the tenant root; its ETag \"r<generation>\")\n          \
+     tenant plugin-installations enable --tenant <tenant_id> <installation_id> [--idempotency-key <key>]   (--authority cluster, the tenant root; no body, no If-Match; the generation after the change; key generated when absent)\n          \
+     tenant plugin-installations disable --tenant <tenant_id> <installation_id> [--idempotency-key <key>]   (--authority cluster, the tenant root; no body, no If-Match; the generation after the change; key generated when absent)\n          \
+     namespace create --tenant <tenant_id> <namespace_name> [--idempotency-key <key>]   (--authority cluster, a system super administrator; body {\"name\":…}, a SEAM-02 namespace name; the namespace ID is the storage kernel's; key generated when absent)\n          \
+     user s3-credentials create --tenant <tenant_id> --user <principal_id> --namespace <namespace_id> --secret-out <new file> [--idempotency-key <key>]   (--authority cluster, a system super administrator; body {\"namespace_id\":…}; the secret goes only to --secret-out, a new 0600 file in the s3 --credentials form, and is never printed; a replay answers the IDs with no secret; key generated when absent)\n          \
+     user s3-credentials revoke --tenant <tenant_id> --user <principal_id> --namespace <namespace_id> <credential_id> [--idempotency-key <key>]   (--authority cluster, a system super administrator; body {\"namespace_id\":…}; the same answer for a credential already revoked; key generated when absent)\n          \
      trust show\n          \
      trust get\n          \
      trust apply --file <policy.json> [--dry-run] [--idempotency-key <key>] [--timestamp <envelope.dsse.json>]   (reads first, writes only a change under If-Match = the generation read; --dry-run: the RFC 6902 diff, no write, validated_by none: the node has no trust validate route)\n          \
@@ -541,6 +557,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("search", "search.query"),
     ("index list", "namespaces.buckets.metadata_indexes.list"),
     ("bucket versions", "namespaces.buckets.version_counts.get"),
+    ("job reprocess", "namespaces.jobs.create"),
     ("tenant show", "tenants.get"),
     ("tenant list", "tenants.list"),
     ("namespace show", "namespaces.get"),
@@ -553,6 +570,9 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("user create", "tenants.users.create"),
     ("namespace keys list", "namespaces.keys.list"),
     ("namespace keys show", "namespaces.keys.get"),
+    // S2.19: the namespace key rotate and revoke (cluster authority, the caller's key required)
+    ("namespace keys rotate", "namespaces.keys.rotate"),
+    ("namespace keys revoke", "namespaces.keys.revoke"),
     // S2.19 slice C19: the tenant create, the namespace's restores and a binding field's option query (cluster
     // authority)
     ("tenant create", "tenants.create"),
@@ -570,6 +590,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
         "namespaces.observability.racks.sessions.create",
     ),
     ("metrics", "namespaces.observability.metrics.get"),
+    ("usage metered", "tenants.billing.usage.get"),
     (
         "namespace security-profile set",
         "namespaces.security_profile.update",
@@ -633,12 +654,18 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("namespace limits set", "namespaces.limits.update"),
     ("user limits show", "tenants.users.limits.get"),
     ("user limits set", "tenants.users.limits.update"),
+    ("tenant usage show", "tenants.usage.get"),
+    ("namespace usage show", "namespaces.usage.get"),
     ("system time-policy show", "system.time_policy.get"),
     ("system time-policy set", "system.time_policy.update"),
     ("bucket integrity show", "namespaces.buckets.integrity.get"),
     (
         "bucket integrity set",
         "namespaces.buckets.integrity.update",
+    ),
+    (
+        "bucket ownership transfer",
+        "namespaces.buckets.ownership.transfer",
     ),
     (
         "namespace backup-policies create",
@@ -655,6 +682,12 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     // S2.19 slice C17: the on-demand backup and the tenant plugin installations (cluster authority)
     ("namespace backups create", "namespaces.backups.create"),
     ("namespace backups show", "namespaces.backups.get"),
+    // S2.19: the namespace export and its state (cluster authority)
+    ("namespace backups export", "namespaces.backups.export"),
+    (
+        "namespace backups exports show",
+        "namespaces.backups.exports.get",
+    ),
     (
         "tenant plugin-installations create",
         "tenants.plugin_installations.create",
@@ -666,6 +699,25 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     (
         "tenant plugin-installations show",
         "tenants.plugin_installations.get",
+    ),
+    // S2.19 tenant verbs: the installation enable and disable, the namespace create and a tenant user's S3 key add
+    // and revoke (cluster authority)
+    (
+        "tenant plugin-installations enable",
+        "tenants.plugin_installations.enable",
+    ),
+    (
+        "tenant plugin-installations disable",
+        "tenants.plugin_installations.disable",
+    ),
+    ("namespace create", "tenants.namespaces.create"),
+    (
+        "user s3-credentials create",
+        "tenants.users.s3_credentials.create",
+    ),
+    (
+        "user s3-credentials revoke",
+        "tenants.users.s3_credentials.revoke",
     ),
     ("trust show", "system.trust.get"),
     // S2.19 slice 13: the declarative read, and the apply that reads first and writes only a change
@@ -1058,6 +1110,34 @@ pub(crate) enum Command {
         /// The canonical `ky_…` text.
         key_id: String,
     },
+    /// `namespace keys rotate --namespace <ns_…> <ky_…> --idempotency-key <key>` (S2.19): `POST
+    /// /v1/namespaces/{namespace_id}/keys/{key_id}/rotate` with no body (the row's is `none`), no `If-Match`, at cluster
+    /// authority only. The caller's key is required and never generated: the agent derives the KMS request ID from it,
+    /// so the same command rerun after a lost answer replays the first rotation instead of rotating again.
+    KeyRotate {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `ky_…` text.
+        key_id: String,
+        /// The caller's key, already validated; always `Some` from the parser (rotate refuses to run without one).
+        key: Option<String>,
+    },
+    /// `namespace keys revoke --namespace <ns_…> <ky_…> --key-version <n> --reason <reason> --idempotency-key <key>`
+    /// (S2.19): `POST /v1/namespaces/{namespace_id}/keys/{key_id}/revoke` with the `KeyRevoke` body `{"version",
+    /// "reason"}` ([`key_revoke_body`]), no `If-Match`, at cluster authority only. The version is always the caller's
+    /// (no default, no "current"), and the key is required as for rotate.
+    KeyRevoke {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `ky_…` text.
+        key_id: String,
+        /// The version to revoke, at least 1.
+        version: u64,
+        /// One of [`KEY_REVOCATION_REASONS`].
+        reason: &'static str,
+        /// The caller's key, already validated; always `Some` from the parser (revoke refuses to run without one).
+        key: Option<String>,
+    },
     /// `tenant create <tenant_name> [--idempotency-key <key>]` (S2.19 slice C19): `POST /v1/tenants` with the
     /// `TenantCreate` body `{"name"}` ([`tenant_create_body`]), keyed, no `If-Match` (the row has no revision rule), at
     /// cluster authority only. The tenant and root IDs are the storage kernel's; the answer carries no secret (the root
@@ -1133,6 +1213,11 @@ pub(crate) enum Command {
         /// The canonical `ns_…` text.
         namespace: String,
     },
+    /// `usage metered --tenant <tn_…> --namespace <ns_…> --from <ms> --to <ms> [--meter <id>] [--after <cursor>]
+    /// [--limit <n>]` (S4.20 P1b-3c1; SEAM-25 §3.25): `GET /v1/tenants/{tenant_id}/billing/usage?namespace_id=…`, at
+    /// cluster authority ([`usage`]). The table is one line per usage row, then the gaps; the next cursor goes to
+    /// stderr.
+    UsageMetered(usage::Metered),
     /// `namespace security-profile set --namespace <ns_…> --file <profile.json> --if-match <revision>
     /// [--idempotency-key <key>]` (S2.19 slice 11): `PATCH /v1/namespaces/{namespace_id}/security-profile` of the file's
     /// exact bytes under `If-Match: "r<revision>"`, at cluster authority only (CP-023 judges the body).
@@ -1381,6 +1466,23 @@ pub(crate) enum Command {
         /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
         key: Option<String>,
     },
+    /// `bucket ownership transfer --namespace <ns_…> --bucket-id <bk_…> --new-owner <pr_…> --if-match <generation>
+    /// [--idempotency-key <key>]` (S2.19, the S4.19 gap): `POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/ownership`
+    /// with the `BucketOwnershipTransfer` body `{"new_owner_principal_id"}` ([`ownership_transfer_body`]) under
+    /// `If-Match: "r<generation>"` (the bucket's policy generation, `bucket integrity show`'s revision), keyed, at cluster
+    /// authority only. The agent judges who may transfer (the owner or a namespace.admin) and whom to.
+    BucketOwnershipTransfer {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `bk_…` text.
+        bucket_id: String,
+        /// The canonical `pr_…` text of the principal that becomes the owner.
+        new_owner: String,
+        /// The bucket's policy generation the caller read, sent as its ETag `"r<generation>"`.
+        if_match: u64,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
     /// `namespace backup-policies create --namespace <ns_…> --file <policy.json> [--idempotency-key <key>]` (S2.19 slice
     /// 16): `POST /v1/namespaces/{namespace_id}/backup-policies` of the file's exact bytes, no `If-Match` (the row has
     /// no revision rule), at cluster authority only (CP-005 and storage judge the body).
@@ -1433,6 +1535,28 @@ pub(crate) enum Command {
         /// The canonical `ck_…` text.
         checkpoint: String,
     },
+    /// `namespace backups export --namespace <ns_…> <ck_…> [--idempotency-key <key>]` (S2.19): `POST
+    /// /v1/namespaces/{namespace_id}/backups/{checkpoint_id}/export` with no body (the row's is `none`), keyed, no
+    /// `If-Match`, at cluster authority only. The 202 `BackupExportOpened` names the export; it is no operation, so the
+    /// export is followed with `namespace backups exports show`.
+    BackupExport {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `ck_…` text: the export's provenance checkpoint.
+        checkpoint: String,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `namespace backups exports show --namespace <ns_…> <ck_…> <xp_…>` (S2.19): `GET
+    /// /v1/namespaces/{namespace_id}/backups/{checkpoint_id}/exports/{export_id}`, at cluster authority only.
+    BackupExportShow {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `ck_…` text.
+        checkpoint: String,
+        /// The canonical `xp_…` text.
+        export: String,
+    },
     /// `tenant plugin-installations create --tenant <tn_…> <sha256:…> --hooks <hook>[,<hook>]...
     /// [--idempotency-key <key>]` (S2.19 slice C17): `POST /v1/tenants/{tenant_id}/plugin-installations` with the
     /// `TenantInstallationCreate` body ([`tenant_install_body`]). No `If-Match`: the row's revision rule is `create`,
@@ -1460,6 +1584,72 @@ pub(crate) enum Command {
         tenant: String,
         /// The canonical `in_…` text.
         installation: String,
+    },
+    /// `tenant plugin-installations enable --tenant <tn_…> <in_…> [--idempotency-key <key>]` (S2.19 tenant verbs):
+    /// `POST /v1/tenants/{tenant_id}/plugin-installations/{installation_id}/enable`, no body and no `If-Match` (the
+    /// row's body is `none` and it has no revision rule), keyed, at cluster authority only (the tenant root).
+    TenantInstallationEnable {
+        /// The canonical `tn_…` text.
+        tenant: String,
+        /// The canonical `in_…` text.
+        installation: String,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `tenant plugin-installations disable --tenant <tn_…> <in_…> [--idempotency-key <key>]` (S2.19 tenant verbs):
+    /// `POST /v1/tenants/{tenant_id}/plugin-installations/{installation_id}/disable`, as the enable.
+    TenantInstallationDisable {
+        /// The canonical `tn_…` text.
+        tenant: String,
+        /// The canonical `in_…` text.
+        installation: String,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `namespace create --tenant <tn_…> <namespace_name> [--idempotency-key <key>]` (S2.19 tenant verbs): `POST
+    /// /v1/tenants/{tenant_id}/namespaces` with the `TenantNamespaceCreate` body `{"name"}`
+    /// ([`namespace_create_body`]), keyed, no `If-Match`, at cluster authority only (a system super administrator). The
+    /// namespace ID is the storage kernel's; the tenant is the path's only.
+    NamespaceCreate {
+        /// The canonical `tn_…` text.
+        tenant: String,
+        /// The SEAM-02 namespace name, checked at parse (never folded).
+        name: String,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `user s3-credentials create --tenant <tn_…> --user <pr_…> --namespace <ns_…> --secret-out <new file>
+    /// [--idempotency-key <key>]` (S2.19 tenant verbs): `POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials`
+    /// with the `TenantUserS3CredentialCreate` body `{"namespace_id"}` ([`credential_body`]), keyed, no `If-Match`, at
+    /// cluster authority only. The request carries no secret; the answer's S3 secret goes only to `secret_out`
+    /// ([`deliver_secret`]), never to stdout.
+    UserCredentialCreate {
+        /// The canonical `tn_…` text.
+        tenant: String,
+        /// The canonical `pr_…` text of the tenant user.
+        user: String,
+        /// The canonical `ns_…` text: the namespace of the tenant the key is for.
+        namespace: String,
+        /// The new 0600 file the credential goes to, reserved before anything is sent.
+        secret_out: PathBuf,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `user s3-credentials revoke --tenant <tn_…> --user <pr_…> --namespace <ns_…> <cr_…> [--idempotency-key <key>]`
+    /// (S2.19 tenant verbs): `POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials/{credential_id}/revoke` with
+    /// the `TenantUserS3CredentialRevoke` body `{"namespace_id"}` ([`credential_body`]), keyed, no `If-Match`, at
+    /// cluster authority only. Nothing secret travels either way.
+    UserCredentialRevoke {
+        /// The canonical `tn_…` text.
+        tenant: String,
+        /// The canonical `pr_…` text of the tenant user.
+        user: String,
+        /// The canonical `ns_…` text: the namespace of the tenant the key is for.
+        namespace: String,
+        /// The canonical `cr_…` text.
+        credential: String,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
     },
     /// `system health show` (S6-R12): `GET /v1/system/health`.
     SystemHealthShow,
@@ -1570,6 +1760,19 @@ pub(crate) enum Command {
         tenant: String,
         namespace: String,
         bucket_id: String,
+    },
+    /// `job reprocess --namespace <id> --bucket-id <id> --object-key <key> --version-id <id|null> [--idempotency-key
+    /// <key>]` (S3.9 slice 5, API-P04): `POST /v1/namespaces/{namespace_id}/jobs` with a [`JobCreate`] body, at cluster
+    /// authority (the tenant is the session's). The namespace and bucket are checked SEAM-02 ID texts, the object key
+    /// 1-1,024 bytes (refused, never truncated), the version a public version ID or `null` (the null version, never the
+    /// latest).
+    ///
+    /// [`JobCreate`]: nv_stx_mgmt_api::jobs::JobCreate
+    JobReprocess {
+        namespace: String,
+        body: nv_stx_mgmt_api::jobs::JobCreate,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
     },
     /// S4.19 task 1 (WP-D3-19): the read-only inventories, `tenant|namespace|bucket|user show|list` (and S2.19 slice
     /// 14's `tenant|namespace|user limits show`), cluster authority only, as `bucket versions`. One `GET` of the
@@ -2345,6 +2548,240 @@ pub(crate) fn me_table(body: &[u8]) -> Option<String> {
     Some(s)
 }
 
+/// The `bucket ownership transfer` table (S2.19, the S4.19 gap): key/value rows BUCKET, OWNER and ETAG from a
+/// `BucketOwnershipTransferred`; `None` when the body lacks one of the three, and the raw body is printed instead.
+/// Members the schema adds later are ignored, as the other tables do.
+pub(crate) fn bucket_ownership_table(body: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Transferred {
+        bucket_id: String,
+        owner_principal_id: String,
+        etag: String,
+    }
+    let v: Transferred = serde_json::from_slice(body).ok()?;
+    let rows = [
+        ("BUCKET", v.bucket_id),
+        ("OWNER", v.owner_principal_id),
+        ("ETAG", v.etag),
+    ];
+    let w = rows.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    let mut s = String::new();
+    for (k, val) in rows {
+        s.push_str(format!("{k:<w$}  {val}").trim_end());
+        s.push('\n');
+    }
+    Some(s)
+}
+
+/// Key/value rows, the keys padded to the longest, each line trimmed at its end.
+fn kv_rows(rows: &[(&str, String)]) -> String {
+    let w = rows.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    let mut s = String::new();
+    for (k, val) in rows {
+        s.push_str(format!("{k:<w$}  {val}").trim_end());
+        s.push('\n');
+    }
+    s
+}
+
+/// The S2.19 tenant verbs' tables, each from its answer's schema: `namespace create`'s NAMESPACE, TENANT and NAME (a
+/// `TenantNamespaceCreated`), `user s3-credentials revoke`'s CREDENTIAL, ACCESS KEY and STATE (a
+/// `TenantUserS3CredentialRevoked`), and `tenant plugin-installations enable|disable`'s INSTALLATION and GENERATION (a
+/// `TenantInstallationChanged`). `None` when the body lacks a member, and the raw body is printed instead; members
+/// the schema adds later are ignored, as the other tables do.
+pub(crate) fn tenant_verb_table(command: &Command, body: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct NamespaceCreated {
+        namespace_id: String,
+        tenant_id: String,
+        name: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct CredentialRevoked {
+        credential_id: String,
+        access_key_id: String,
+        state: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct InstallationChanged {
+        installation_id: String,
+        generation: String,
+    }
+    Some(match command {
+        Command::NamespaceCreate { .. } => {
+            let v: NamespaceCreated = serde_json::from_slice(body).ok()?;
+            kv_rows(&[
+                ("NAMESPACE", v.namespace_id),
+                ("TENANT", v.tenant_id),
+                ("NAME", v.name),
+            ])
+        }
+        Command::UserCredentialRevoke { .. } => {
+            let v: CredentialRevoked = serde_json::from_slice(body).ok()?;
+            kv_rows(&[
+                ("CREDENTIAL", v.credential_id),
+                ("ACCESS KEY", v.access_key_id),
+                ("STATE", v.state),
+            ])
+        }
+        Command::TenantInstallationEnable { .. } | Command::TenantInstallationDisable { .. } => {
+            let v: InstallationChanged = serde_json::from_slice(body).ok()?;
+            kv_rows(&[
+                ("INSTALLATION", v.installation_id),
+                ("GENERATION", v.generation),
+            ])
+        }
+        _ => return None,
+    })
+}
+
+/// The `namespace keys rotate|revoke` table (S2.19): key/value rows KEY, CHANGE and AUDIT INDEX from a `KeyChanged`;
+/// `None` when the body lacks one of the three, and the raw body is printed instead. Members the schema adds later are
+/// ignored, as the other tables do.
+pub(crate) fn key_changed_table(body: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Changed {
+        key_id: String,
+        change: String,
+        audit_index: String,
+    }
+    let v: Changed = serde_json::from_slice(body).ok()?;
+    Some(kv_rows(&[
+        ("KEY", v.key_id),
+        ("CHANGE", v.change),
+        ("AUDIT INDEX", v.audit_index),
+    ]))
+}
+
+/// The `namespace backups export` and `namespace backups exports show` table (S2.19): key/value rows EXPORT,
+/// CHECKPOINT, SNAPSHOT and STATE from a `BackupExportOpened` or `BackupExportView`, then ROOT, MANIFEST, OBJECTS,
+/// BYTES and CODE where the answer has them; `None` when one of the first four is missing, and the raw body is printed
+/// instead. Members the schema adds later are ignored.
+pub(crate) fn backup_export_table(body: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Export {
+        export_id: String,
+        checkpoint_id: String,
+        snapshot_ts: String,
+        state: String,
+        export_root: Option<String>,
+        manifest_digest: Option<String>,
+        objects: Option<String>,
+        bytes: Option<String>,
+        code: Option<String>,
+    }
+    let v: Export = serde_json::from_slice(body).ok()?;
+    let mut rows = vec![
+        ("EXPORT", v.export_id),
+        ("CHECKPOINT", v.checkpoint_id),
+        ("SNAPSHOT", v.snapshot_ts),
+        ("STATE", v.state),
+    ];
+    for (k, val) in [
+        ("ROOT", v.export_root),
+        ("MANIFEST", v.manifest_digest),
+        ("OBJECTS", v.objects),
+        ("BYTES", v.bytes),
+        ("CODE", v.code),
+    ] {
+        if let Some(val) = val {
+            rows.push((k, val));
+        }
+    }
+    Some(kv_rows(&rows))
+}
+
+/// The `tenant usage show` and `namespace usage show` table (S2.19), from a `UsageView`: SCOPE, then one row per
+/// dimension (DIMENSION UNIT COMMITTED RESERVED COVERAGE UNCOUNTED-BUCKETS UNREADABLE-NAMESPACES, `-` where the scope
+/// has no such count), then, when any dimension lists bucket owners (a namespace's view), one row per owner (OWNER
+/// DIMENSION BUCKETS COMMITTED RESERVED COUNTED). The numbers are the server's decimal strings, as received. `None` when
+/// the body is not a `UsageView`, and the raw body is printed instead; members the schema adds later are ignored.
+pub(crate) fn scope_usage_table(body: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct View {
+        scope: String,
+        dimensions: Vec<Dimension>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Dimension {
+        dimension: String,
+        unit: String,
+        usage: Usage,
+        #[serde(default)]
+        owners: Vec<Owner>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Usage {
+        committed: String,
+        reserved: String,
+        coverage: String,
+        uncounted_buckets: String,
+        unreadable_namespaces: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Owner {
+        principal_id: String,
+        buckets: String,
+        committed: String,
+        reserved: String,
+        counted: bool,
+    }
+    let v: View = serde_json::from_slice(body).ok()?;
+    let mut s = kv_rows(&[("SCOPE", v.scope)]);
+    s.push_str(&columns(
+        [
+            "DIMENSION",
+            "UNIT",
+            "COMMITTED",
+            "RESERVED",
+            "COVERAGE",
+            "UNCOUNTED-BUCKETS",
+            "UNREADABLE-NAMESPACES",
+        ]
+        .map(str::to_owned),
+        v.dimensions.iter().map(|d| {
+            [
+                d.dimension.clone(),
+                d.unit.clone(),
+                d.usage.committed.clone(),
+                d.usage.reserved.clone(),
+                d.usage.coverage.clone(),
+                d.usage.uncounted_buckets.clone(),
+                d.usage
+                    .unreadable_namespaces
+                    .clone()
+                    .unwrap_or_else(|| "-".to_owned()),
+            ]
+        }),
+    ));
+    if v.dimensions.iter().any(|d| !d.owners.is_empty()) {
+        s.push_str(&columns(
+            [
+                "OWNER",
+                "DIMENSION",
+                "BUCKETS",
+                "COMMITTED",
+                "RESERVED",
+                "COUNTED",
+            ]
+            .map(str::to_owned),
+            v.dimensions.iter().flat_map(|d| {
+                d.owners.iter().map(|o| {
+                    [
+                        o.principal_id.clone(),
+                        d.dimension.clone(),
+                        o.buckets.clone(),
+                        o.committed.clone(),
+                        o.reserved.clone(),
+                        if o.counted { "yes" } else { "no" }.to_owned(),
+                    ]
+                })
+            }),
+        ));
+    }
+    Some(s)
+}
+
 /// The `config show` table (S5c-R5, view v1): key/value rows NODE, GENERATION, DESIRED (`none` while no document is
 /// applied, else `services: <roles>`), DEVELOPMENT (`<mode> (epoch <n>)`) and VERIFICATION (the policy's mode), then the footprint as
 /// `node footprint` prints it (the JSON object and a newline). The view is decoded strictly: `None` when the body is
@@ -2508,6 +2945,11 @@ pub(crate) enum Inventory {
     /// `tenant|namespace|user limits show` (S2.19 slice 14): `GET` of the scope's `/limits` path (`tenants.limits.get`,
     /// `namespaces.limits.get`, `tenants.users.limits.get`).
     Limits(LimitsScope),
+    /// `tenant usage show --tenant <id>` (S2.19): `GET /v1/tenants/{tenant_id}/usage` (`tenants.usage.get`).
+    TenantUsage { tenant: String },
+    /// `namespace usage show --namespace <id>` (S2.19): `GET /v1/namespaces/{namespace_id}/usage`
+    /// (`namespaces.usage.get`).
+    NamespaceUsage { namespace: String },
 }
 
 /// Whose limits a `limits show|set` verb names (S2.19 slice 14), each ID a checked SEAM-02 text.
@@ -2557,14 +2999,14 @@ impl Inventory {
         user: Option<&str>,
     ) -> Result<Self, String> {
         // S2.19 slice 14: the `limits show|set` verbs name their scope with the same options
+        // S2.19: so do the `usage show` verbs
         let takes: &[&str] = match (noun, verb) {
-            ("tenant", "show" | "limits show" | "limits set")
+            ("tenant", "show" | "limits show" | "limits set" | "usage show")
             | ("namespace", "list")
             | ("user", "list") => &["--tenant"],
             ("tenant", "list") => &[],
-            ("namespace", "show" | "limits show" | "limits set") | ("bucket", "list") => {
-                &["--namespace"]
-            }
+            ("namespace", "show" | "limits show" | "limits set" | "usage show")
+            | ("bucket", "list") => &["--namespace"],
             ("bucket", "show") => &["--namespace", "--bucket-id"],
             ("user", "show" | "limits show" | "limits set") => &["--tenant", "--user"],
             _ => return Err(format!("`{noun} {verb}` is not an inventory verb")),
@@ -2604,6 +3046,12 @@ impl Inventory {
                 tenant: id("--tenant", tenant)?,
                 user: id("--user", user)?,
             }),
+            ("tenant", "usage show") => Self::TenantUsage {
+                tenant: id("--tenant", tenant)?,
+            },
+            ("namespace", "usage show") => Self::NamespaceUsage {
+                namespace: id("--namespace", namespace)?,
+            },
             ("tenant", "show") => Self::TenantShow {
                 tenant: id("--tenant", tenant)?,
             },
@@ -2646,6 +3094,8 @@ impl Inventory {
             Self::UserShow { tenant, user } => format!("/v1/tenants/{tenant}/users/{user}"),
             Self::UserList { tenant } => format!("/v1/tenants/{tenant}/users"),
             Self::Limits(scope) => scope.path(),
+            Self::TenantUsage { tenant } => format!("/v1/tenants/{tenant}/usage"),
+            Self::NamespaceUsage { namespace } => format!("/v1/namespaces/{namespace}/usage"),
         }
     }
 }
@@ -2679,6 +3129,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::NsMetrics { namespace } => {
             Some(nv_stx_mgmt_api::metrics::ns_metrics_path(namespace))
         }
+        Command::UsageMetered(m) => Some(usage::target(m)),
         // S2.19 slice 13: the IDs and the token were checked at parse, so none can reshape the target
         Command::MembershipShow => Some(MEMBERSHIP_PATH.to_owned()),
         Command::IngressGroupShow { group } => Some(format!("{INGRESS_GROUPS_PATH}/{group}")),
@@ -2787,6 +3238,15 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
             namespace,
             checkpoint,
         } => Some(format!("{}/{checkpoint}", backups_path(namespace))),
+        // S2.19: the IDs were checked at parse (canonical `ns_…`, `ck_…`, `xp_…`), never percent-encoded
+        Command::BackupExportShow {
+            namespace,
+            checkpoint,
+            export,
+        } => Some(format!(
+            "{}/{checkpoint}/exports/{export}",
+            backups_path(namespace)
+        )),
         Command::TenantInstallationList { tenant } => Some(tenant_installations_path(tenant)),
         Command::TenantInstallationShow {
             tenant,
@@ -2847,10 +3307,19 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::LimitsSet { .. }
         | Command::TimePolicySet { .. }
         | Command::BucketIntegritySet { .. }
+        | Command::BucketOwnershipTransfer { .. }
         | Command::BackupPolicyCreate { .. }
         | Command::BackupPolicyVerify { .. }
         | Command::BackupCreate { .. }
+        | Command::KeyRotate { .. }
+        | Command::KeyRevoke { .. }
+        | Command::BackupExport { .. }
         | Command::TenantInstallationCreate { .. }
+        | Command::TenantInstallationEnable { .. }
+        | Command::TenantInstallationDisable { .. }
+        | Command::NamespaceCreate { .. }
+        | Command::UserCredentialCreate { .. }
+        | Command::UserCredentialRevoke { .. }
         | Command::Install { .. }
         | Command::ServiceUpgradePlan { .. }
         | Command::ServiceUpgradeStart { .. }
@@ -2859,6 +3328,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::CoreUpgradePlan { .. }
         | Command::CoreUpgradeStart { .. }
         | Command::Search(_)
+        | Command::JobReprocess { .. }
         | Command::ConfigExport
         | Command::ConfigApply { .. }
         | Command::ConfigValidate { .. }
@@ -3393,6 +3863,11 @@ fn bucket_integrity_path(namespace: &str, bucket_id: &str) -> String {
     format!("/v1/namespaces/{namespace}/buckets/{bucket_id}/integrity")
 }
 
+/// `namespaces.buckets.ownership.transfer`'s path (S2.19, the S4.19 gap), for checked `ns_…` and `bk_…` texts.
+fn bucket_ownership_path(namespace: &str, bucket_id: &str) -> String {
+    format!("/v1/namespaces/{namespace}/buckets/{bucket_id}/ownership")
+}
+
 /// `namespaces.backup_policies.create`'s path (S2.19 slice 16), the prefix of the get and verify paths, for a checked
 /// `ns_…` text.
 fn backup_policies_path(namespace: &str) -> String {
@@ -3474,8 +3949,8 @@ fn time_policy_generation(g: &str) -> Result<u64, String> {
     })
 }
 
-/// `bucket integrity show|set`'s `--namespace` and `--bucket-id` (S2.19 slice 16): both required, each the canonical
-/// SEAM-02 text only.
+/// `bucket integrity show|set`'s and `bucket ownership transfer`'s `--namespace` and `--bucket-id` (S2.19 slice 16):
+/// both required, each the canonical SEAM-02 text only.
 fn integrity_ids(
     verb: &str,
     namespace: Option<&str>,
@@ -3483,7 +3958,7 @@ fn integrity_ids(
 ) -> Result<(String, String), String> {
     let (Some(n), Some(b)) = (namespace, bucket_id) else {
         return Err(format!(
-            "bucket integrity {verb} needs --namespace <namespace_id> and --bucket-id <bucket_id>"
+            "bucket {verb} needs --namespace <namespace_id> and --bucket-id <bucket_id>"
         ));
     };
     NamespaceId::parse_text(n)
@@ -3519,6 +3994,62 @@ fn key_id_arg(s: &str) -> Result<String, String> {
     nv_stx_types::id::KeyId::parse_text(s)
         .map(|_| s.to_owned())
         .map_err(|_| format!("{s} is not a key ID (ky_…)"))
+}
+
+/// `KeyRevoke.reason`'s seven words (S2.19; the schema's enum, SEAM-22 §3.11 codes 1..7). Billing and licensing are no
+/// reason to revoke (INV-KMS-21) and have no word here.
+pub(crate) const KEY_REVOCATION_REASONS: [&str; 7] = [
+    "security_incident",
+    "key_compromised",
+    "admission_revoked",
+    "namespace_suspended",
+    "member_removed",
+    "policy_change",
+    "operator_request",
+];
+
+/// `namespace keys revoke`'s `--reason` (S2.19): required, one of [`KEY_REVOCATION_REASONS`].
+fn key_revocation_reason(v: Option<&str>) -> Result<&'static str, String> {
+    let r = v.ok_or("namespace keys revoke needs --reason <reason>")?;
+    KEY_REVOCATION_REASONS
+        .iter()
+        .copied()
+        .find(|w| *w == r)
+        .ok_or_else(|| {
+            format!(
+                "--reason {r} is not a key revocation reason (one of {})",
+                KEY_REVOCATION_REASONS.join(", ")
+            )
+        })
+}
+
+/// `namespace keys revoke`'s `--key-version` (S2.19): required, a decimal u64 of at least 1 with no leading zero (the
+/// schema's pattern), so the revoked version is always the one the caller named.
+fn key_version_arg(v: Option<&str>) -> Result<u64, String> {
+    let n = v.ok_or("namespace keys revoke needs --key-version <n>: the version to revoke")?;
+    n.parse::<u64>()
+        .ok()
+        .filter(|x| *x >= 1 && n.bytes().all(|b| b.is_ascii_digit()) && !n.starts_with('0'))
+        .ok_or_else(|| format!("--key-version {n} is not a key version (a decimal, at least 1)"))
+}
+
+/// `namespace keys rotate|revoke`'s `--idempotency-key` (S2.19): required, never generated. The agent derives the KMS
+/// request ID from it, so only the caller's own key lets a rerun after a lost answer replay the first change instead
+/// of making a second one.
+fn key_change_key<'k>(verb: &str, key: Option<&'k str>) -> Result<&'k str, String> {
+    key.ok_or_else(|| {
+        format!(
+            "namespace keys {verb} needs --idempotency-key <key>: the key is never generated for a key change, so \
+             a rerun with the same key replays the first answer instead of changing the key again"
+        )
+    })
+}
+
+/// An `xp_…` argument (S2.19): the canonical SEAM-02 `ExportId` text only, so no value can reshape the path.
+fn export_id_arg(s: &str) -> Result<String, String> {
+    nv_stx_types::id::ExportId::parse_text(s)
+        .map(|_| s.to_owned())
+        .map_err(|_| format!("{s} is not an export ID (xp_…)"))
 }
 
 /// `--publisher` (S2.19 slice C18): `RacksSessionCreate.publisher_id`, 32 lowercase hex (the schema's pattern).
@@ -3690,6 +4221,84 @@ pub(crate) fn tenant_create_body(name: &str) -> Option<Vec<u8>> {
     serde_json::to_vec(&serde_json::json!({ "name": name }))
         .ok()
         .filter(|b| b.len() <= TENANT_CREATE_MAX_BYTES)
+}
+
+/// The largest `TenantNamespaceCreate` the namespace create takes (S2.19 tenant verbs; held equal to its row).
+pub(crate) const NAMESPACE_CREATE_MAX_BYTES: usize = 1024;
+/// The largest `TenantUserS3CredentialCreate` or `TenantUserS3CredentialRevoke` a tenant user's key add or revoke
+/// takes (S2.19 tenant verbs; held equal to both rows).
+pub(crate) const CREDENTIAL_MAX_BYTES: usize = 1024;
+
+/// The `namespace create` body (S2.19 tenant verbs): `TenantNamespaceCreate`, `{"name": "<namespace name>"}` and
+/// nothing else (CP-023 refuses a tenant in the body, even the path's, and the ID is the storage kernel's). `None` when
+/// it does not encode or is over [`NAMESPACE_CREATE_MAX_BYTES`] (a 63-byte name always fits).
+pub(crate) fn namespace_create_body(name: &str) -> Option<Vec<u8>> {
+    serde_json::to_vec(&serde_json::json!({ "name": name }))
+        .ok()
+        .filter(|b| b.len() <= NAMESPACE_CREATE_MAX_BYTES)
+}
+
+/// The `user s3-credentials create|revoke` body (S2.19 tenant verbs): `TenantUserS3CredentialCreate` and
+/// `TenantUserS3CredentialRevoke` are both `{"namespace_id": "<ns_…>"}` and nothing else (CP-023 answers any other
+/// field 400). No secret travels in it. `None` when it does not encode or is over [`CREDENTIAL_MAX_BYTES`].
+pub(crate) fn credential_body(namespace: &str) -> Option<Vec<u8>> {
+    serde_json::to_vec(&serde_json::json!({ "namespace_id": namespace }))
+        .ok()
+        .filter(|b| b.len() <= CREDENTIAL_MAX_BYTES)
+}
+
+/// `tenants.namespaces.create`'s path (S2.19 tenant verbs), for a checked `tn_…` text.
+fn tenant_namespaces_path(tenant: &str) -> String {
+    format!("/v1/tenants/{tenant}/namespaces")
+}
+
+/// `tenants.users.s3_credentials.create`'s path (S2.19 tenant verbs), the prefix of the revoke's, for checked `tn_…`
+/// and `pr_…` texts.
+fn user_credentials_path(tenant: &str, user: &str) -> String {
+    format!("{}/{user}/s3-credentials", users_path(tenant))
+}
+
+/// `namespace create`'s name (S2.19 tenant verbs): a SEAM-02 §3.3 namespace name exactly as given (lowercase, never
+/// folded: an uppercase name is refused, as CP-023 refuses it).
+fn namespace_name_arg(s: &str) -> Result<String, String> {
+    nv_stx_types::name::NamespaceName::parse(s)
+        .ok()
+        .filter(|n| n.as_str() == s)
+        .map(|_| s.to_owned())
+        .ok_or_else(|| {
+            format!(
+                "{s:?} is not a namespace name (1-63 of [a-z0-9-], starting and ending with a letter or digit)"
+            )
+        })
+}
+
+/// A `cr_…` argument (S2.19 tenant verbs): the canonical SEAM-02 `CredentialId` text only, so no value can reshape the
+/// path.
+fn credential_id_arg(s: &str) -> Result<String, String> {
+    nv_stx_types::id::CredentialId::parse_text(s)
+        .map(|_| s.to_owned())
+        .map_err(|_| format!("{s} is not a credential ID (cr_…)"))
+}
+
+/// `user s3-credentials create|revoke`'s `--tenant`, `--user` and `--namespace` (S2.19 tenant verbs): all three
+/// required, each the canonical SEAM-02 text only.
+fn credential_scope(
+    verb: &str,
+    tenant: Option<&str>,
+    user: Option<&str>,
+    namespace: Option<&str>,
+) -> Result<(String, String, String), String> {
+    let (Some(t), Some(u), Some(n)) = (tenant, user, namespace) else {
+        return Err(format!(
+            "user s3-credentials {verb} needs --tenant <tenant_id>, --user <principal_id> and --namespace \
+             <namespace_id>"
+        ));
+    };
+    TenantId::parse_text(t).map_err(|_| format!("--tenant {t} is not a tenant ID (tn_…)"))?;
+    let u = principal_id(u).map_err(|e| format!("--user {e}"))?;
+    NamespaceId::parse_text(n)
+        .map_err(|_| format!("--namespace {n} is not a namespace ID (ns_…)"))?;
+    Ok((t.to_owned(), u, n.to_owned()))
 }
 
 /// The `namespace restores create` body (S2.19 slice C19): `RestoreCreate` with the policy, the selector (`{"latest":
@@ -3881,6 +4490,9 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let namespace = lx.one("--namespace");
     let bucket = lx.one("--bucket");
     let bucket_id = lx.one("--bucket-id");
+    // S3.9 slice 5: `job reprocess`'s object key and version (with --namespace, --bucket-id and --idempotency-key)
+    let object_key = lx.one("--object-key");
+    let version_id = lx.one("--version-id");
     let user = lx.one("--user");
     let prefix = lx.one("--prefix");
     let login = lx.one("--login");
@@ -3905,6 +4517,12 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let share_fd_flag = lx.one("--share-fd");
     let mut su_kind = lx.one("--kind");
     let wait_timeout_s = lx.one("--wait-timeout-s");
+    // S4.20 P1b-3c1: `usage metered`'s own options (with --tenant and --namespace)
+    let usage_from = lx.one("--from");
+    let usage_to = lx.one("--to");
+    let usage_meter = lx.one("--meter");
+    let usage_after = lx.one("--after");
+    let usage_limit = lx.one("--limit");
     let desired = lx.one("--desired");
     let teardown = lx.one("--teardown");
     let reason = lx.one("--reason");
@@ -3917,6 +4535,10 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let trust_anchor = lx.one("--trust-anchor");
     let hooks_flag = lx.one("--hooks");
     let backup_policy = lx.one("--policy");
+    // S2.19 (the S4.19 gap): `bucket ownership transfer`'s new owner
+    let new_owner = lx.one("--new-owner");
+    // S2.19: `namespace keys revoke`'s version (its --reason is the shared option above)
+    let key_version = lx.one("--key-version");
     // S2.19 slice C19: `namespace restores create`'s target mode, `bucket plugin-bindings config options`' field and
     // search text
     let target_mode = lx.one("--target-mode");
@@ -3961,10 +4583,21 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 .to_owned(),
         );
     }
-    if (reason, revoke_mode) != (None, None)
-        && !matches!(words.as_slice(), ["plugins", "installations", "revoke", _])
+    // S2.19: the key rotate and revoke take the caller's key; revoke takes --key-version and --reason too
+    let key_rotate = matches!(words.as_slice(), ["namespace", "keys", "rotate", _]);
+    let key_revoke = matches!(words.as_slice(), ["namespace", "keys", "revoke", _]);
+    let plugin_revoke = matches!(words.as_slice(), ["plugins", "installations", "revoke", _]);
+    if (reason.is_some() && !plugin_revoke && !key_revoke)
+        || (revoke_mode.is_some() && !plugin_revoke)
     {
-        return Err("--reason and --mode belong to `plugins installations revoke` only".to_owned());
+        return Err(
+            "--reason belongs to `plugins installations revoke` and `namespace keys revoke` only, --mode to \
+             `plugins installations revoke` only"
+                .to_owned(),
+        );
+    }
+    if key_version.is_some() && !key_revoke {
+        return Err("--key-version belongs to `namespace keys revoke` only".to_owned());
     }
     // S2.19 slice 11: the cluster namespace verbs' own options belong to them only
     let ns_profile_set = matches!(words.as_slice(), ["namespace", "security-profile", "set"]);
@@ -4044,11 +4677,18 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         ["tenant", "plugin-installations", "create", _]
     );
     let backup_create = matches!(words.as_slice(), ["namespace", "backups", "create"]);
+    // S2.19: the namespace export takes the key
+    let backup_export = matches!(words.as_slice(), ["namespace", "backups", "export", _]);
     if hooks_flag.is_some() && !tenant_install {
         return Err("--hooks belongs to `tenant plugin-installations create` only".to_owned());
     }
     if backup_policy.is_some() && !backup_create {
         return Err("--policy belongs to `namespace backups create` only".to_owned());
+    }
+    // S2.19 (the S4.19 gap): the owner transfer takes --new-owner, --if-match and the key
+    let ownership_transfer = matches!(words.as_slice(), ["bucket", "ownership", "transfer"]);
+    if new_owner.is_some() && !ownership_transfer {
+        return Err("--new-owner belongs to `bucket ownership transfer` only".to_owned());
     }
     let registering = matches!(words.as_slice(), ["console", "register"]);
     if !registering && (url, ca_sha256, spki_sha256, groups) != (None, None, None, None) {
@@ -4061,9 +4701,13 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         return Err("--share-fd belongs to `keys unseal-share submit` only".to_owned());
     }
     // S2.19 slice C18: the two verbs whose answer carries a secret own their output file's option
-    if secret_out.is_some() && !matches!(words.as_slice(), ["user", "create"]) {
+    // S2.19 tenant verbs: a tenant user's added S3 key is the third
+    let credential_create = matches!(words.as_slice(), ["user", "s3-credentials", "create"]);
+    if secret_out.is_some() && !matches!(words.as_slice(), ["user", "create"]) && !credential_create
+    {
         return Err(
-            "--secret-out belongs to `user create` only (among the remote verbs; `node claim-info` takes its own)"
+            "--secret-out belongs to `user create` and `user s3-credentials create` only (among the remote verbs; \
+             `node claim-info` takes its own)"
                 .to_owned(),
         );
     }
@@ -4132,6 +4776,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 | ["accounts", "disable", _]
                 | ["service-upgrades", "plan" | "start" | "cancel", _]
                 | ["upgrades", "plan" | "start", _]
+                | ["job", "reprocess"]
                 | ["plugins", "staged", "delete", _]
                 | [
                     "plugins",
@@ -4147,7 +4792,19 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         || sys_keyed
         || limits_set
         || tenant_install
-        || backup_create;
+        || backup_create
+        || ownership_transfer
+        || key_rotate
+        || key_revoke
+        || backup_export
+        // S2.19 tenant verbs: each of the five is keyed
+        || credential_create
+        || matches!(
+            words.as_slice(),
+            ["tenant", "plugin-installations", "enable" | "disable", _]
+                | ["namespace", "create", _]
+                | ["user", "s3-credentials", "revoke", _]
+        );
     // S2.14: `api call` takes the three options its registry row reads (call::parse checks each against the row)
     let calling = matches!(words.as_slice(), ["api", "call", ..]);
     if !matches!(words.as_slice(), ["trust", "update"])
@@ -4169,21 +4826,23 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 && !revisioned_set
                 && !ig_apply
                 && !membership_write
-                && !limits_set)
+                && !limits_set
+                && !ownership_transfer)
             || (key.is_some() && !keyed_verb))
     {
         return Err(
             "--if-match belongs to `trust update`, `system observability apply`, `config apply`, `plugins \
              installations set-state`, `namespace security-profile set`, `bucket plugin-bindings config set`, `system time-policy set`, `bucket \
-             integrity set`, `system membership declare|drain|remove`, `system ingress-groups apply` and `tenant|namespace|user limits set` only, --file to `trust update|apply`, `system observability apply`, `config apply`, `system observability validate`, `config validate`, `namespace security-profile set`, `bucket plugin-bindings create|config set`, `system time-policy set`, `bucket integrity set`, \
+             integrity set`, `bucket ownership transfer`, `system membership declare|drain|remove`, `system ingress-groups apply` and `tenant|namespace|user limits set` only, --file to `trust update|apply`, `system observability apply`, `config apply`, `system observability validate`, `config validate`, `namespace security-profile set`, `bucket plugin-bindings create|config set`, `system time-policy set`, `bucket integrity set`, \
              `namespace backup-policies create`, `system ingress-groups apply` and `tenant|namespace|user limits set`, and --idempotency-key to `trust update|apply`, `system \
              observability apply`, `config apply`, `plugins install`, `service-upgrades plan|start|cancel`, \
              `console register`, `upgrades plan|start`, `accounts create`, `accounts disable`, `user create`, \
              `tenant create`, `namespace restores create|abort`, \
-             `plugins staged delete`, `plugins installations set-state|remove|revoke`, `namespace security-profile set|role-bindings grant|role-bindings revoke`, \
+             `plugins staged delete`, `plugins installations set-state|remove|revoke`, `job reprocess`, `namespace security-profile set|role-bindings grant|role-bindings revoke`, \
              `bucket plugin-bindings create|enable|disable|config set`, `system time-policy set`, \
-             `bucket integrity set`, `namespace backup-policies create`, `namespace backups create`, \
-             `tenant plugin-installations create`, \
+             `bucket integrity set`, `bucket ownership transfer`, `namespace backup-policies create`, `namespace backups create|export`, \
+             `namespace keys rotate|revoke`, \
+             `tenant plugin-installations create|enable|disable`, `namespace create`, `user s3-credentials create|revoke`, \
              `system membership declare|drain|remove`, `system role-bindings grant`, `system ingress-groups apply` and `tenant|namespace|user limits set`"
                 .to_owned(),
         );
@@ -4457,6 +5116,20 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             namespace: ns_arg("keys show", namespace)?,
             key_id: key_id_arg(id)?,
         },
+        // S2.19: the key changes; the IDs, the version and the reason checked before any path or body is built, and
+        // the caller's key required (never generated)
+        (["namespace", "keys", "rotate", id], None) => Command::KeyRotate {
+            namespace: ns_arg("keys rotate", namespace)?,
+            key_id: key_id_arg(id)?,
+            key: valid_key(Some(key_change_key("rotate", key)?))?,
+        },
+        (["namespace", "keys", "revoke", id], None) => Command::KeyRevoke {
+            namespace: ns_arg("keys revoke", namespace)?,
+            key_id: key_id_arg(id)?,
+            version: key_version_arg(key_version)?,
+            reason: key_revocation_reason(reason)?,
+            key: valid_key(Some(key_change_key("revoke", key)?))?,
+        },
         // S2.19 slice C19: the super administrator's tenant create; the name checked before any body is built
         (["tenant", "create", name], None) => Command::TenantCreate {
             name: tenant_name_arg(name)?,
@@ -4591,6 +5264,37 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 bucket_id: b.to_owned(),
             }
         }
+        // S3.9 slice 5: the tenant is the session's, so there is no --tenant
+        (["job", "reprocess"], None) => {
+            let (Some(n), Some(b), Some(k), Some(v)) =
+                (namespace, bucket_id, object_key, version_id)
+            else {
+                return Err(
+                    "job reprocess needs --namespace, --bucket-id, --object-key and --version-id"
+                        .to_owned(),
+                );
+            };
+            // the namespace goes into the request target: only checked text, never percent-encoded
+            NamespaceId::parse_text(n)
+                .map_err(|_| format!("--namespace {n} is not a namespace ID (ns_…)"))?;
+            BucketId::parse_text(b)
+                .map_err(|_| format!("--bucket-id {b} is not a bucket ID (bk_…)"))?;
+            // SEAM-02 INV-DM-05: 1-1,024 bytes, refused rather than truncated (the key's value is not echoed)
+            nv_stx_types::name::ObjectKey::from_wire_bytes(k.as_bytes())
+                .map_err(|_| "--object-key is not an object key (1 to 1024 bytes)".to_owned())?;
+            // `null` is the null version, never the latest
+            v.parse::<nv_stx_types::version::PublicVersionId>()
+                .map_err(|_| format!("--version-id {v} is not a version ID (or null)"))?;
+            Command::JobReprocess {
+                namespace: n.to_owned(),
+                body: nv_stx_mgmt_api::jobs::JobCreate {
+                    bucket_id: b.to_owned(),
+                    key: k.to_owned(),
+                    version_id: v.to_owned(),
+                },
+                key: valid_key(key)?,
+            }
+        }
         (
             [
                 noun @ ("tenant" | "namespace" | "bucket" | "user"),
@@ -4604,6 +5308,10 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         // as the inventory verbs check theirs
         ([noun @ ("tenant" | "namespace" | "user"), "limits", "show"], None) => Command::Inventory(
             Inventory::parse(noun, "limits show", tenant, namespace, bucket_id, user)?,
+        ),
+        // S2.19: a tenant's or a namespace's usage (cluster authority only, profile.rs), its ID checked the same way
+        ([noun @ ("tenant" | "namespace"), "usage", "show"], None) => Command::Inventory(
+            Inventory::parse(noun, "usage show", tenant, namespace, bucket_id, user)?,
         ),
         ([noun @ ("tenant" | "namespace" | "user"), "limits", "set"], None) => {
             let Inventory::Limits(scope) =
@@ -4624,6 +5332,16 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             }
         }
         (["system", "metrics"], None) => Command::SystemMetrics,
+        // S4.20 P1b-3c1: every value checked text (`usage::parse`); the server owns the ranges
+        (["usage", "metered"], None) => Command::UsageMetered(usage::parse(
+            tenant,
+            namespace,
+            usage_from,
+            usage_to,
+            usage_meter,
+            usage_after,
+            usage_limit,
+        )?),
         // S4.22 task 2 slices 2-3: as `racks snapshot`, the namespace is the only path parameter, checked text
         (["metrics"], None) => {
             let n = namespace.ok_or("metrics needs --namespace <namespace_id>")?;
@@ -4964,14 +5682,14 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             }
         }
         (["bucket", "integrity", "show"], None) => {
-            let (namespace, bucket_id) = integrity_ids("show", namespace, bucket_id)?;
+            let (namespace, bucket_id) = integrity_ids("integrity show", namespace, bucket_id)?;
             Command::BucketIntegrityShow {
                 namespace,
                 bucket_id,
             }
         }
         (["bucket", "integrity", "set"], None) => {
-            let (namespace, bucket_id) = integrity_ids("set", namespace, bucket_id)?;
+            let (namespace, bucket_id) = integrity_ids("integrity set", namespace, bucket_id)?;
             let (Some(file), Some(g)) = (file, if_match) else {
                 return Err(
                     "bucket integrity set needs --file <integrity.json> and --if-match <revision>"
@@ -4982,6 +5700,23 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 namespace,
                 bucket_id,
                 file: PathBuf::from(file),
+                if_match: revision_arg(g)?,
+                key: valid_key(key)?,
+            }
+        }
+        // S2.19 (the S4.19 gap): the IDs and the new owner checked before any path or body is built
+        (["bucket", "ownership", "transfer"], None) => {
+            let (namespace, bucket_id) = integrity_ids("ownership transfer", namespace, bucket_id)?;
+            let (Some(o), Some(g)) = (new_owner, if_match) else {
+                return Err(
+                    "bucket ownership transfer needs --new-owner <principal_id> and --if-match <generation>"
+                        .to_owned(),
+                );
+            };
+            Command::BucketOwnershipTransfer {
+                namespace,
+                bucket_id,
+                new_owner: principal_id(o).map_err(|e| format!("--new-owner {e}"))?,
                 if_match: revision_arg(g)?,
                 key: valid_key(key)?,
             }
@@ -5032,6 +5767,17 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             namespace: ns_arg("backups show", namespace)?,
             checkpoint: checkpoint_id(id)?,
         },
+        // S2.19: the namespace export and its state; each ID checked before any path is built
+        (["namespace", "backups", "export", id], None) => Command::BackupExport {
+            namespace: ns_arg("backups export", namespace)?,
+            checkpoint: checkpoint_id(id)?,
+            key: valid_key(key)?,
+        },
+        (["namespace", "backups", "exports", "show", ck, xp], None) => Command::BackupExportShow {
+            namespace: ns_arg("backups exports show", namespace)?,
+            checkpoint: checkpoint_id(ck)?,
+            export: export_id_arg(xp)?,
+        },
         // S2.19 slice C17: a tenant's plugin installations; the release by digest only (never a name)
         (["tenant", "plugin-installations", "create", artifact], None) => {
             let tenant = tenant_arg("create", tenant)?;
@@ -5060,6 +5806,60 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             tenant: tenant_arg("show", tenant)?,
             installation: installation_id(id)?,
         },
+        // S2.19 tenant verbs: the installation's enable and disable, the namespace create and a tenant user's S3 key
+        // add and revoke; each ID and the name checked before any path or body is built
+        (["tenant", "plugin-installations", "enable", id], None) => {
+            Command::TenantInstallationEnable {
+                tenant: tenant_arg("enable", tenant)?,
+                installation: installation_id(id)?,
+                key: valid_key(key)?,
+            }
+        }
+        (["tenant", "plugin-installations", "disable", id], None) => {
+            Command::TenantInstallationDisable {
+                tenant: tenant_arg("disable", tenant)?,
+                installation: installation_id(id)?,
+                key: valid_key(key)?,
+            }
+        }
+        (["namespace", "create", name], None) => {
+            let t = tenant.ok_or("namespace create needs --tenant <tenant_id>")?;
+            TenantId::parse_text(t)
+                .map_err(|_| format!("--tenant {t} is not a tenant ID (tn_…)"))?;
+            Command::NamespaceCreate {
+                tenant: t.to_owned(),
+                name: namespace_name_arg(name)?,
+                key: valid_key(key)?,
+            }
+        }
+        (["user", "s3-credentials", "create"], None) => {
+            let (tenant, user, namespace) = credential_scope("create", tenant, user, namespace)?;
+            // the secret file is required: the new key's secret is never printed
+            let Some(s) = secret_out else {
+                return Err(
+                    "user s3-credentials create needs --secret-out <new file>: the new credential's secret is \
+                     written only to a new 0600 file"
+                        .to_owned(),
+                );
+            };
+            Command::UserCredentialCreate {
+                tenant,
+                user,
+                namespace,
+                secret_out: PathBuf::from(s),
+                key: valid_key(key)?,
+            }
+        }
+        (["user", "s3-credentials", "revoke", id], None) => {
+            let (tenant, user, namespace) = credential_scope("revoke", tenant, user, namespace)?;
+            Command::UserCredentialRevoke {
+                tenant,
+                user,
+                namespace,
+                credential: credential_id_arg(id)?,
+                key: valid_key(key)?,
+            }
+        }
         (["plugins", "install", artifact], None) => {
             let artifact = nv_stx_types::ArtifactDigest::from_str(artifact)
                 .map_err(|_| {
@@ -5283,6 +6083,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                  `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>] [--size-min <bytes>] [--size-max <bytes>] [--count] [--facet <field>]`, \
                  `index list --tenant <id> --namespace <id> --bucket-id <id>`, \
                  `bucket versions --tenant <id> --namespace <id> --bucket-id <id>`, \
+                 `job reprocess --namespace <id> --bucket-id <id> --object-key <key> --version-id <id|null>`, \
                  `tenant show --tenant <id>`, `tenant list`, `namespace show --namespace <id>`, \
                  `namespace list --tenant <id>`, `bucket show --namespace <id> --bucket-id <id>`, \
                  `bucket list --namespace <id>`, `user show --tenant <id> --user <id>`, `user list --tenant <id>`, \
@@ -5326,6 +6127,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         Command::RacksSnapshot { .. }
             | Command::RacksWatch { .. }
             | Command::NsMetrics { .. }
+            | Command::JobReprocess { .. }
             | Command::RacksSessionCreate { .. }
             | Command::KeyList { .. }
             | Command::KeyShow { .. }
@@ -5342,6 +6144,11 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             | Command::BackupPolicyVerify { .. }
             | Command::BackupCreate { .. }
             | Command::BackupShow { .. }
+            | Command::BucketOwnershipTransfer { .. }
+            | Command::KeyRotate { .. }
+            | Command::KeyRevoke { .. }
+            | Command::BackupExport { .. }
+            | Command::BackupExportShow { .. }
     );
     // S2.19 slice 15: the plugin binding verbs take --namespace and --bucket-id (the tenant is the caller's own)
     let pb_verb = matches!(
@@ -5361,23 +6168,39 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 | Command::UserCreate { .. }
                 | Command::IndexList { .. }
                 | Command::BucketVersions { .. }
+                | Command::UsageMetered(_)
                 | Command::Inventory(_)
                 | Command::LimitsSet { .. }
+                // S2.19 tenant verbs: a tenant user's S3 key takes --tenant and --namespace
+                | Command::UserCredentialCreate { .. }
+                | Command::UserCredentialRevoke { .. }
         )
-        // S2.19 slice C17: the `tenant plugin-installations` verbs take --tenant, never --namespace
+        // S2.19 slice C17: the `tenant plugin-installations` verbs take --tenant, never --namespace; so does the S2.19
+        // tenant verbs' `namespace create`
         && !(namespace.is_none()
             && matches!(
                 command,
                 Command::TenantInstallationCreate { .. }
                     | Command::TenantInstallationList { .. }
                     | Command::TenantInstallationShow { .. }
+                    | Command::TenantInstallationEnable { .. }
+                    | Command::TenantInstallationDisable { .. }
+                    | Command::NamespaceCreate { .. }
             ))
     {
         return Err(
-            "--tenant and --namespace belong to `search`, `index list`, `bucket versions`, the `tenant`, \
-             `namespace`, `bucket` and `user` show and list verbs and the `tenant`, `namespace` and `user` limits verbs only (--tenant also to the `tenant plugin-installations` verbs; --namespace also to `racks snapshot`, `racks watch`, `metrics`, \
+            "--tenant and --namespace belong to `search`, `index list`, `bucket versions`, `usage metered`, the `tenant`, \
+             `namespace`, `bucket` and `user` show and list verbs, `user s3-credentials create|revoke`, the `tenant`, `namespace` and `user` limits verbs and the `tenant` and `namespace` usage show verbs only (--tenant also to the `tenant plugin-installations` verbs and `namespace create`; --namespace also to `racks snapshot`, `racks watch`, `metrics`, `job reprocess`, \
              `bucket integrity show|set`, the `namespace` verbs and the `bucket plugin-bindings` verbs, whose tenant is the caller's own)"
                 .to_owned(),
+        );
+    }
+    if (usage_from, usage_to, usage_meter, usage_after, usage_limit)
+        != (None, None, None, None, None)
+        && !matches!(command, Command::UsageMetered(_))
+    {
+        return Err(
+            "--from, --to, --meter, --after and --limit belong to `usage metered` only".to_owned(),
         );
     }
     // S2.19 slice 14: the limits verbs took their own ID options (Inventory::parse refused any other)
@@ -5386,9 +6209,14 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             command,
             Command::Inventory(Inventory::UserShow { .. } | Inventory::Limits(_))
                 | Command::LimitsSet { .. }
+                | Command::UserCredentialCreate { .. }
+                | Command::UserCredentialRevoke { .. }
         )
     {
-        return Err("--user belongs to `user show` and `user limits show|set` only".to_owned());
+        return Err(
+            "--user belongs to `user show`, `user limits show|set` and `user s3-credentials create|revoke` only"
+                .to_owned(),
+        );
     }
     if (count_value.is_some() || duration.is_some())
         && !matches!(command, Command::RacksWatch { .. })
@@ -5415,16 +6243,23 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             command,
             Command::IndexList { .. }
                 | Command::BucketVersions { .. }
+                | Command::JobReprocess { .. }
                 | Command::Inventory(Inventory::BucketShow { .. })
                 | Command::BucketIntegrityShow { .. }
                 | Command::BucketIntegritySet { .. }
+                | Command::BucketOwnershipTransfer { .. }
         )
     {
         return Err(
-            "--bucket-id belongs to `index list`, `bucket versions`, `bucket show`, `bucket integrity show|set` and the \
-             `bucket plugin-bindings` verbs only"
+            "--bucket-id belongs to `index list`, `bucket versions`, `bucket show`, `bucket integrity show|set`, `bucket \
+             ownership transfer` and the `bucket plugin-bindings` verbs only (and `job reprocess`)"
                 .to_owned(),
         );
+    }
+    if (object_key.is_some() || version_id.is_some())
+        && !matches!(command, Command::JobReprocess { .. })
+    {
+        return Err("--object-key and --version-id belong to `job reprocess` only".to_owned());
     }
     // S2.19 slice 2: the `login --username` and `accounts create` arms took --password-ssm; one left was given elsewhere
     if password_ssm.is_some() {
@@ -6928,6 +7763,29 @@ pub(crate) fn run_paced(
             replay = Some(account_create_replay_line(&key, login, roles));
             (client.account_create_head(&key, payload.len()), true)
         }
+        // S3.9 slice 5: the job request's JSON body under the caller's key, or one from the OS CSPRNG
+        Command::JobReprocess {
+            namespace,
+            body,
+            key,
+        } => {
+            payload = match serde_json::to_vec(body) {
+                Ok(b) => b,
+                Err(_) => return EXIT_INTERNAL,
+            };
+            let key = match key.clone().map_or_else(idem::generate, Ok) {
+                Ok(k) => k,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: {e}");
+                    return EXIT_INTERNAL;
+                }
+            };
+            // the object key is the caller's own text, so the replay line names the flags, never the key's value
+            replay = Some(format!(
+                "idempotency key: {key} (replay: nv-stxctl ... job reprocess with the same flags --idempotency-key {key})"
+            ));
+            (client.job_create_head(namespace, &key, payload.len()), true)
+        }
         Command::AccountDisable { principal, key } => {
             let key = match key.clone().map_or_else(idem::generate, Ok) {
                 Ok(k) => k,
@@ -7041,9 +7899,26 @@ pub(crate) fn run_paced(
         | Command::LimitsSet { key, .. }
         | Command::TimePolicySet { key, .. }
         | Command::BucketIntegritySet { key, .. }
+        | Command::BucketOwnershipTransfer { key, .. }
         | Command::BackupPolicyCreate { key, .. }
         | Command::BackupCreate { key, .. }
-        | Command::TenantInstallationCreate { key, .. } => {
+        | Command::KeyRotate { key, .. }
+        | Command::KeyRevoke { key, .. }
+        | Command::BackupExport { key, .. }
+        | Command::TenantInstallationCreate { key, .. }
+        // S2.19 tenant verbs: the bodiless enable and disable, and the typed namespace create and key revoke
+        | Command::TenantInstallationEnable { key, .. }
+        | Command::TenantInstallationDisable { key, .. }
+        | Command::NamespaceCreate { key, .. }
+        | Command::UserCredentialRevoke { key, .. } => {
+            // S2.19: a key change runs under the caller's key only (the parser requires it); never one generated here
+            if key.is_none() && matches!(command, Command::KeyRotate { .. } | Command::KeyRevoke { .. }) {
+                let _ = writeln!(
+                    err,
+                    "nv-stxctl: a key change needs the caller's --idempotency-key; nothing sent"
+                );
+                return EXIT_USAGE;
+            }
             // S2.19 slices 11, 13, 14, 15 and 16: the profile, ingress group, limits, binding create or config, time
             // policy, bucket integrity or backup policy file's exact bytes, read (and held to the row's bound) before
             // anything is sent
@@ -7111,7 +7986,11 @@ pub(crate) fn run_paced(
         // S2.19 slice C18 (plan §2 rule 6): the two verbs whose answer carries a secret; its file is reserved first,
         // so an existing path is refused with nothing sent and a secret the server returned is never lost to a failed
         // create. The user create is keyed; the session create is not (its row reads no key)
+        // S2.19 tenant verbs: a tenant user's added S3 key, handled as the user create's
         Command::UserCreate {
+            secret_out, key, ..
+        }
+        | Command::UserCredentialCreate {
             secret_out, key, ..
         } => {
             reserved = match reserve_secret_out("--secret-out", secret_out) {
@@ -7470,16 +8349,41 @@ pub(crate) fn run_paced(
                     Command::ConfigShow => config_table(&body),
                     Command::AccountsList => accounts_table(&body),
                     Command::MeShow => me_table(&body),
+                    Command::BucketOwnershipTransfer { .. } => bucket_ownership_table(&body),
+                    Command::KeyRotate { .. } | Command::KeyRevoke { .. } => {
+                        key_changed_table(&body)
+                    }
+                    Command::BackupExport { .. } | Command::BackupExportShow { .. } => {
+                        backup_export_table(&body)
+                    }
+                    Command::Inventory(
+                        Inventory::TenantUsage { .. } | Inventory::NamespaceUsage { .. },
+                    ) => scope_usage_table(&body),
+                    // S2.19 tenant verbs (the key add's table is deliver_secret's, without the secret)
+                    Command::NamespaceCreate { .. }
+                    | Command::UserCredentialRevoke { .. }
+                    | Command::TenantInstallationEnable { .. }
+                    | Command::TenantInstallationDisable { .. } => {
+                        tenant_verb_table(&command, &body)
+                    }
                     Command::UnsealStatus => unseal::status_table(&body),
                     Command::Search(_) => search_table(&body),
                     Command::IndexList { .. } => index_table(&body),
                     Command::BucketVersions { .. } => versions_table(&body),
+                    Command::UsageMetered(_) => usage::table(&body),
                     Command::RacksSnapshot { .. } => {
                         racks::snapshot_table(&body, racks::wall_now_ms())
                     }
                     _ => None,
                 })
                 .flatten();
+            // S4.20 P1b-3c1: as the search, the next page's cursor goes to stderr
+            if matches!(command, Command::UsageMetered(_))
+                && (200..300).contains(&status)
+                && let Some(c) = usage::next_cursor(&body)
+            {
+                let _ = writeln!(err, "next cursor: {c}");
+            }
             // S4.2 c: as the audit list, the next page's cursor goes to stderr
             if matches!(command, Command::Search(_))
                 && (200..300).contains(&status)
@@ -7582,6 +8486,10 @@ pub(crate) fn run_paced(
 /// The `TenantUserCreated` members `user create` prints (S2.19 slice C18): every one but `secret`.
 pub(crate) const USER_CREATED_PUBLIC: [&str; 4] =
     ["user_id", "credential_id", "access_key_id", "secret_status"];
+/// The `TenantUserS3CredentialCreated` members `user s3-credentials create` prints (S2.19 tenant verbs): every one but
+/// `secret`.
+pub(crate) const CREDENTIAL_CREATED_PUBLIC: [&str; 3] =
+    ["credential_id", "access_key_id", "secret_status"];
 /// The `RacksSessionTicket` members `racks sessions create` prints (S2.19 slice C18): every one but `ticket`.
 pub(crate) const TICKET_PUBLIC: [&str; 7] = [
     "expires",
@@ -7601,10 +8509,12 @@ fn secret_line_safe(s: &str) -> bool {
 }
 
 /// S2.19 slice C18 (plan §2 rule 6; SEAM-17 INV-MGT-37, SEAM-14 INV-AUZ-42, SEAM-18 S5): a 2xx answer that carries a
-/// secret, `user create`'s S3 secret or `racks sessions create`'s ticket. The secret goes only to `slot`, the new
+/// secret, `user create`'s or (S2.19 tenant verbs) `user s3-credentials create`'s S3 secret or `racks sessions
+/// create`'s ticket. The secret goes only to `slot`, the new
 /// 0600 file reserved before the request was sent (the user's credential in the s3 `--credentials` form,
 /// `access_key_id=…` then `secret_access_key=…`; the ticket's text). Stdout gets only the answer's listed non-secret
-/// members ([`USER_CREATED_PUBLIC`], [`TICKET_PUBLIC`]) and the file's path (`secret_out` or `ticket_out`): one JSON
+/// members ([`USER_CREATED_PUBLIC`], [`CREDENTIAL_CREATED_PUBLIC`], [`TICKET_PUBLIC`]) and the file's path
+/// (`secret_out` or `ticket_out`): one JSON
 /// object, or under `--output table` one `name<TAB>value` row each. The body is wiped once parsed and the secret held
 /// in a buffer wiped on drop. A user create replay (`"secret": null` with `secret_status` `already_delivered`) writes
 /// nothing, removes the reserved file and says so on stderr (exit 0). An answer of any other shape prints nothing of
@@ -7621,13 +8531,23 @@ fn deliver_secret(
     use zeroize::{Zeroize, Zeroizing};
     let parsed = serde_json::from_slice::<Value>(&body);
     body.zeroize();
-    let user = matches!(command, Command::UserCreate { .. });
-    let (secret_member, out_member, verb, public): (&str, &str, &str, &[&str]) = if user {
+    // S2.19 tenant verbs: `user s3-credentials create`'s answer is the user create's without `user_id`
+    let user_create = matches!(command, Command::UserCreate { .. });
+    let key_add = matches!(command, Command::UserCredentialCreate { .. });
+    let user = user_create || key_add;
+    let (secret_member, out_member, verb, public): (&str, &str, &str, &[&str]) = if user_create {
         (
             "secret",
             "secret_out",
             "user create",
             &USER_CREATED_PUBLIC[..],
+        )
+    } else if key_add {
+        (
+            "secret",
+            "secret_out",
+            "user s3-credentials create",
+            &CREDENTIAL_CREATED_PUBLIC[..],
         )
     } else {
         (
@@ -7638,9 +8558,11 @@ fn deliver_secret(
         )
     };
     let unrecognised = |err: &mut dyn Write| {
-        let lost = if user {
+        let lost = if user_create {
             "; the user and its credential may have been created, but the secret was not saved and cannot be \
              shown again"
+        } else if key_add {
+            "; the credential may have been created, but the secret was not saved and cannot be shown again"
         } else {
             "; ask for a new ticket"
         };
@@ -7670,7 +8592,8 @@ fn deliver_secret(
                     .skip(2)
                     .all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b))
         });
-        let ids_ok = text("user_id").is_some() && text("credential_id").is_some();
+        // the key add's answer names no user (the path does)
+        let ids_ok = (text("user_id").is_some() || key_add) && text("credential_id").is_some();
         let secret_ok = match &secret {
             Some(s) => {
                 s.len() == USER_SECRET_LEN && secret_line_safe(s.as_str()) && status.is_none()
@@ -7699,8 +8622,10 @@ fn deliver_secret(
                 Zeroizing::new(s.as_str().to_owned())
             };
             if let Err(e) = slot.write(content.as_bytes()) {
-                let lost = if user {
+                let lost = if user_create {
                     "the user was created but its secret was not saved; it cannot be shown again"
+                } else if key_add {
+                    "the credential was created but its secret was not saved; it cannot be shown again"
                 } else {
                     "the ticket was issued but not saved; ask for a new one"
                 };
@@ -8232,6 +9157,26 @@ pub(crate) fn installation_request(command: &Command) -> Option<InstallationRequ
                 file.display()
             ),
         ),
+        // S2.19 (the S4.19 gap): the typed body, held to its row's bound, under the bucket's policy generation
+        Command::BucketOwnershipTransfer {
+            namespace,
+            bucket_id,
+            new_owner,
+            if_match,
+            ..
+        } => (
+            Method::Post,
+            bucket_ownership_path(namespace, bucket_id),
+            // SEAM-17 INV-MGT-11: the agent compares If-Match with the policy generation's ETag exactly
+            Some(
+                nv_stx_mgmt_api::meta::Revision::new(std::num::NonZeroU64::new(*if_match)?).etag(),
+            ),
+            Some(ownership_transfer_body(new_owner)?),
+            format!(
+                "bucket ownership transfer --namespace {namespace} --bucket-id {bucket_id} --new-owner {new_owner} \
+                 --if-match {if_match}"
+            ),
+        ),
         Command::BackupPolicyCreate {
             namespace, file, ..
         } => (
@@ -8255,6 +9200,43 @@ pub(crate) fn installation_request(command: &Command) -> Option<InstallationRequ
             Some(backup_create_body(policy)?),
             format!("namespace backups create --namespace {namespace} --policy {policy}"),
         ),
+        // S2.19: the key changes and the export; no If-Match (no row has a revision rule). The rotate and the export
+        // send no body (their rows' is `none`); the revoke's typed body is held to its row's bound
+        Command::KeyRotate {
+            namespace, key_id, ..
+        } => (
+            Method::Post,
+            format!("{}/{key_id}/rotate", keys_path(namespace)),
+            None,
+            None,
+            format!("namespace keys rotate --namespace {namespace} {key_id}"),
+        ),
+        Command::KeyRevoke {
+            namespace,
+            key_id,
+            version,
+            reason,
+            ..
+        } => (
+            Method::Post,
+            format!("{}/{key_id}/revoke", keys_path(namespace)),
+            None,
+            Some(key_revoke_body(*version, reason)?),
+            format!(
+                "namespace keys revoke --namespace {namespace} {key_id} --key-version {version} --reason {reason}"
+            ),
+        ),
+        Command::BackupExport {
+            namespace,
+            checkpoint,
+            ..
+        } => (
+            Method::Post,
+            format!("{}/{checkpoint}/export", backups_path(namespace)),
+            None,
+            None,
+            format!("namespace backups export --namespace {namespace} {checkpoint}"),
+        ),
         Command::TenantInstallationCreate {
             tenant,
             artifact,
@@ -8268,6 +9250,77 @@ pub(crate) fn installation_request(command: &Command) -> Option<InstallationRequ
             format!(
                 "tenant plugin-installations create --tenant {tenant} {artifact} --hooks {}",
                 hooks.join(",")
+            ),
+        ),
+        // S2.19 tenant verbs: the enable and disable bodiless (their rows' body is `none`), the namespace create and
+        // the key add and revoke typed and held to their rows' bound; no If-Match (no row has a revision rule). The
+        // key add's replay names the secret file's flag, never a path that a failed run removed
+        Command::TenantInstallationEnable {
+            tenant,
+            installation,
+            ..
+        } => (
+            Method::Post,
+            format!(
+                "{}/{installation}/enable",
+                tenant_installations_path(tenant)
+            ),
+            None,
+            None,
+            format!("tenant plugin-installations enable --tenant {tenant} {installation}"),
+        ),
+        Command::TenantInstallationDisable {
+            tenant,
+            installation,
+            ..
+        } => (
+            Method::Post,
+            format!(
+                "{}/{installation}/disable",
+                tenant_installations_path(tenant)
+            ),
+            None,
+            None,
+            format!("tenant plugin-installations disable --tenant {tenant} {installation}"),
+        ),
+        Command::NamespaceCreate { tenant, name, .. } => (
+            Method::Post,
+            tenant_namespaces_path(tenant),
+            None,
+            Some(namespace_create_body(name)?),
+            format!("namespace create --tenant {tenant} {name}"),
+        ),
+        Command::UserCredentialCreate {
+            tenant,
+            user,
+            namespace,
+            ..
+        } => (
+            Method::Post,
+            user_credentials_path(tenant, user),
+            None,
+            Some(credential_body(namespace)?),
+            format!(
+                "user s3-credentials create --tenant {tenant} --user {user} --namespace {namespace} --secret-out \
+                 <a new file>"
+            ),
+        ),
+        Command::UserCredentialRevoke {
+            tenant,
+            user,
+            namespace,
+            credential,
+            ..
+        } => (
+            Method::Post,
+            format!(
+                "{}/{credential}/revoke",
+                user_credentials_path(tenant, user)
+            ),
+            None,
+            Some(credential_body(namespace)?),
+            format!(
+                "user s3-credentials revoke --tenant {tenant} --user {user} --namespace {namespace} {credential}"
             ),
         ),
         Command::BackupPolicyVerify {
@@ -8333,6 +9386,39 @@ pub(crate) fn backup_create_body(policy: &str) -> Option<Vec<u8>> {
     serde_json::to_vec(&serde_json::json!({ "policy_id": policy }))
         .ok()
         .filter(|b| b.len() <= BACKUP_CREATE_MAX_BYTES)
+}
+
+/// The largest `KeyRevoke` the key revoke takes (S2.19; held equal to its row).
+pub(crate) const KEY_REVOKE_MAX_BYTES: usize = 256;
+
+/// The `namespace keys revoke` body (S2.19): `KeyRevoke`, `{"version": "<n>", "reason": "<word>"}`, the version a
+/// decimal string as the schema has it. `None` when it does not encode or is over [`KEY_REVOKE_MAX_BYTES`] (a u64 and
+/// a reason word always fit).
+pub(crate) fn key_revoke_body(version: u64, reason: &str) -> Option<Vec<u8>> {
+    // a struct, so the members keep this order whatever serde_json's features
+    #[derive(serde::Serialize)]
+    struct KeyRevoke<'a> {
+        version: String,
+        reason: &'a str,
+    }
+    serde_json::to_vec(&KeyRevoke {
+        version: version.to_string(),
+        reason,
+    })
+    .ok()
+    .filter(|b| b.len() <= KEY_REVOKE_MAX_BYTES)
+}
+
+/// The largest `BucketOwnershipTransfer` the owner transfer takes (S2.19, the S4.19 gap; held equal to its row).
+pub(crate) const BUCKET_OWNERSHIP_MAX_BYTES: usize = 1024;
+
+/// The `bucket ownership transfer` body (S2.19, the S4.19 gap): `BucketOwnershipTransfer`,
+/// `{"new_owner_principal_id": "<pr_…>"}`. `None` when it does not encode or is over [`BUCKET_OWNERSHIP_MAX_BYTES`]
+/// (a canonical `pr_…` text always fits).
+pub(crate) fn ownership_transfer_body(new_owner: &str) -> Option<Vec<u8>> {
+    serde_json::to_vec(&serde_json::json!({ "new_owner_principal_id": new_owner }))
+        .ok()
+        .filter(|b| b.len() <= BUCKET_OWNERSHIP_MAX_BYTES)
 }
 
 /// The `service-upgrades plan` body (S2.2 task 7b): a `ServiceUpgradePlanRequest` for a staged native dependency or

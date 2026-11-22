@@ -213,10 +213,7 @@ pub(crate) async fn probe<P: PolicySnapshot>(
     let h = ScopeHeader::namespace(t.as_bytes(), n.as_bytes())?;
     // SEAM-24 INV-BAK-28: (the SEAM-03 owner's ruling) any 0x26 is refused at open, before anything is written: a
     // superseding envelope's key version would be needed and cannot be read without its codec
-    let (lo, hi) = family_range(&h, FAMILY_SUPERSEDING_ENVELOPE)?;
-    let superseded = walk(snap, lo, hi, deadline, |_, _| Ok(false))
-        .await?
-        .is_some();
+    let superseded = superseding_envelope(snap, &h, deadline).await?;
     if superseded || striped_record(snap, &h, deadline).await? {
         return Ok(Probe {
             planned: true,
@@ -344,9 +341,48 @@ async fn striped_record<P: PolicySnapshot>(
     Ok(found)
 }
 
-/// (S4.18 T5-1) Whether namespace `n` has any live RecordDirectory `0x22` row at `snap`'s timestamp. A namespace export
-/// reads inline, unencrypted namespaces only (XO R6), which e-2's narrowing of [`probe`] no longer enforces.
-pub(crate) async fn has_live_record<P: PolicySnapshot>(
+/// Whether namespace header `h` has any SupersedingEnvelope `0x26` row at `snap`'s timestamp; the walk stops at the
+/// first.
+async fn superseding_envelope<P: PolicySnapshot>(
+    snap: &mut P,
+    h: &ScopeHeader,
+    deadline: Deadline,
+) -> Result<bool, MdError> {
+    let (lo, hi) = family_range(h, FAMILY_SUPERSEDING_ENVELOPE)?;
+    Ok(walk(snap, lo, hi, deadline, |_, _| Ok(false))
+        .await?
+        .is_some())
+}
+
+/// (S4.18 T5-1b) Whether namespace `n` has a SupersedingEnvelope `0x26` row at `snap`'s timestamp (a re-wrapped, so
+/// encrypted, record).
+pub(crate) async fn has_superseding_envelope<P: PolicySnapshot>(
+    snap: &mut P,
+    t: &TenantId,
+    n: &NamespaceId,
+    deadline: Deadline,
+) -> Result<bool, MdError> {
+    let h = ScopeHeader::namespace(t.as_bytes(), n.as_bytes())?;
+    superseding_envelope(snap, &h, deadline).await
+}
+
+/// (S4.18 T5-1b) A live `0x22` row a namespace export cannot read yet (until T5-1c): an encrypted one, whose
+/// representation names an encryption other than SEAM-02's explicit `none`, or that names a key version. A row with
+/// no representation or no encryption tag is counted encrypted (never read as none, SEAM-24 INV-BAK-09).
+fn encrypted(e: &RecordDirectoryEntry) -> bool {
+    let none = u32::from(nv_stx_types::repr::ENCRYPTION_NONE);
+    let tag = e
+        .representation
+        .as_ref()
+        .and_then(|r| r.encryption.as_ref());
+    !e.key_ref.is_empty() || tag.is_none_or(|t| t.code != none)
+}
+
+/// (S4.18 T5-1b) Whether namespace `n` has a live [`encrypted`] RecordDirectory `0x22` row (top level or in an object
+/// group) at `snap`'s timestamp; the walk stops at the first. A namespace export reads unencrypted namespaces only
+/// (XO R6 as narrowed by T5-1b: unencrypted pool records, replica and erasure-coded, are read through the GET engine),
+/// which e-2's narrowing of [`probe`] no longer enforces.
+pub(crate) async fn has_encrypted_record<P: PolicySnapshot>(
     snap: &mut P,
     t: &TenantId,
     n: &NamespaceId,
@@ -354,9 +390,10 @@ pub(crate) async fn has_live_record<P: PolicySnapshot>(
 ) -> Result<bool, MdError> {
     let h = ScopeHeader::namespace(t.as_bytes(), n.as_bytes())?;
     let mut found = false;
-    each_live_record(snap, &h, deadline, |_| {
-        found = true;
-        Ok(false)
+    each_live_record(snap, &h, deadline, |e| {
+        // SEAM-24 INV-BAK-08: an encrypted record is refused at the export's open, before anything is written
+        found = encrypted(e);
+        Ok(!found)
     })
     .await?;
     Ok(found)

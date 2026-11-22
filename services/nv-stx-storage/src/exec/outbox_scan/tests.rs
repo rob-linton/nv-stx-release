@@ -900,6 +900,9 @@ fn s625f_condition_3_end_to_end_a_delivery_under_the_grant_equals_one_under_a_li
             namespace: *ctx().scope().namespace.as_bytes(),
             // (S4.7, SEAM-14 §3.16) the source version's own owner, read with the page
             invoker: Some(nv_stx_types::id::PrincipalId::from_bytes([6; 16]).unwrap()),
+            // (S3.9 slice 2) the version row's own sequence and public kind (versioned)
+            version_seq: 1,
+            version_kind: 2,
         }]
     );
     let (jg, jc) = (jobs(&granted), jobs(&noted));
@@ -1265,4 +1268,141 @@ fn s34_m2_the_1025th_idle_namespace_is_probed_and_its_event_delivered_without_a_
     );
     assert_eq!(passes(&f, &mem).delivered, 0, "never delivered twice");
     delivered_once(&mem, &seen, 1, 1);
+}
+
+/// (S3.9 slice 5b) A `job.requested` event at `order` of `P`, as a POST N/jobs commits it in another process: a job on
+/// `k`'s version whose CommitId (the job's ID) is `commit`.
+fn requested_at(mem: &Mem, order: u64, commit: u8) {
+    use crate::exec::requested_event::{JobBinding, RequestedEvent};
+    bucket_row(mem);
+    version_row(mem, b"k");
+    let data = RequestedEvent {
+        source: Committed {
+            bucket: bucket(),
+            key: ObjectKey::from_wire_bytes(b"k").unwrap(),
+            generation: InternalGenerationId::from_bytes([commit.wrapping_sub(1); 16]).unwrap(),
+            commit_id: CommitId::from_bytes([commit; 16]).unwrap(),
+            version_seq: 1,
+            length: 5,
+        },
+        binding: JobBinding {
+            principal: nv_stx_types::id::PrincipalId::from_bytes([0x5A; 16]).unwrap(),
+            policy_generation: 1,
+            target_digest: [0x0D; 32],
+            action: "s3:GetObjectVersion".into(),
+            audit_event_id: [0xAE; 16],
+            credential_id: nv_stx_types::id::CredentialId::from_bytes([0xCE; 16]).unwrap(),
+            credential_generation: 1,
+            principal_state_generation: 1,
+            namespace_epoch: 1,
+            null_version: false,
+            grant: nv_stx_types::id::DestinationGrantId::from_bytes([0xD8; 16]).unwrap(),
+        },
+    }
+    .encode()
+    .unwrap();
+    event_at(mem, order, EventClass::JobRequested, data);
+}
+
+/// (S3.9 slice 5b) A started process's `job.requested` feed with the grant path (every view Active at epoch 1); the
+/// page's own source stands in for the mint (the mint has its own tests).
+fn requested_feed() -> (CommittedFeed, Arc<Seen>) {
+    use crate::exec::committed_feed::{FeedKind, RequestedMint};
+    let (f, seen) = feed(Some(steady()));
+    (
+        f.with_kind(FeedKind::REQUESTED)
+            .with_requested_mint(RequestedMint::Pass),
+        seen,
+    )
+}
+
+/// (S3.9 slice 5b; the SEAM-14 owner's bounded-interval condition) ALLOW: a request POSTed after its namespace's
+/// partitions drained wakes no pass here (control: [`FEED_PASSES`] deliver nothing), and is delivered by the FIRST pass
+/// after one re-scan (`CommittedFeed::rescan_listed`, every `REQUESTED_RESCAN` on the feed thread), with no restart:
+/// the bound REQUESTED_RESCAN + one tick + one pass. A namespace already waiting is not queued twice, and a further
+/// re-scan redelivers nothing.
+#[test]
+fn s39_5b_rescan_a_request_after_its_namespace_drained_is_delivered_without_a_restart() {
+    let mem = Mem::default();
+    requested_at(&mem, 1, 0x46);
+    let (f, seen) = requested_feed();
+    f.scan_idle(&[ns()]);
+    assert_eq!(passes(&f, &mem).delivered, 1);
+    assert_eq!(f.tracked(), (1, 0), "held, drained");
+    // the second POST, committed by another process
+    requested_at(&mem, 2, 0x56);
+    assert_eq!(
+        passes(&f, &mem).delivered,
+        0,
+        "control: no pass alone picks up a request in a drained namespace"
+    );
+    assert_eq!(f.rescan_listed(Ok(vec![ns()])), 1);
+    assert_eq!(f.tracked(), (0, 1), "re-adopted under a fresh grant");
+    assert_eq!(
+        f.rescan_listed(Ok(vec![ns()])),
+        0,
+        "already waiting: not queued twice"
+    );
+    assert_eq!(
+        block_on(f.run_once(&mem)).delivered,
+        1,
+        "delivered by the first pass after the re-scan"
+    );
+    let s = seen.0.lock().unwrap().clone();
+    assert_eq!(
+        s.iter().map(|e| e.operation_id).collect::<Vec<_>>(),
+        vec![
+            u128::from_be_bytes([0x46; 16]),
+            u128::from_be_bytes([0x56; 16])
+        ]
+    );
+    assert_eq!(mem.rows_of::<Job>().len(), 2, "one job per request");
+    // a further re-scan of the drained namespace delivers nothing again
+    assert_eq!(f.rescan_listed(Ok(vec![ns()])), 1);
+    assert_eq!(passes(&f, &mem).delivered, 0, "never delivered twice");
+    assert_eq!(mem.rows_of::<Job>().len(), 2);
+}
+
+/// (S3.9 slice 5b) ALLOW: a namespace created after the start (not in the start replay's hand-over) is picked up by
+/// the next re-scan that lists it, and its request delivered by the first pass after it, with no restart.
+#[test]
+fn s39_5b_rescan_a_namespace_created_after_the_start_is_picked_up() {
+    let mem = Mem::default();
+    let (f, seen) = requested_feed();
+    // the start handed over no namespace (the double's outbox is not separated by namespace, so none other is listed)
+    f.scan_idle(&[]);
+    requested_at(&mem, 1, 0x46);
+    assert_eq!(
+        passes(&f, &mem).delivered,
+        0,
+        "control: a namespace the feed never heard of is not read"
+    );
+    assert_eq!(f.tracked(), (0, 0));
+    assert_eq!(f.rescan_listed(Ok(vec![ns()])), 1);
+    assert_eq!(block_on(f.run_once(&mem)).delivered, 1);
+    assert_eq!(seen.0.lock().unwrap().len(), 1);
+    assert_eq!(mem.rows_of::<Job>().len(), 1);
+}
+
+/// (S3.9 slice 5b; the owner's condition (b)) A namespace-list read that fails changes nothing: the namespace the
+/// feed holds stays held (never cleared), nothing is queued, and the next good read re-adopts it as usual.
+#[test]
+fn s39_5b_rescan_a_list_read_error_keeps_the_set() {
+    let mem = Mem::default();
+    requested_at(&mem, 1, 0x46);
+    let (f, _seen) = requested_feed();
+    f.scan_idle(&[ns()]);
+    assert_eq!(passes(&f, &mem).delivered, 1);
+    assert_eq!(f.tracked(), (1, 0));
+    requested_at(&mem, 2, 0x56);
+    assert_eq!(
+        f.rescan_listed(Err(std::io::Error::other(
+            "allocation directory unreadable"
+        ))),
+        0
+    );
+    assert_eq!(f.tracked(), (1, 0), "the held namespace is kept");
+    assert_eq!(passes(&f, &mem).delivered, 0);
+    assert_eq!(f.rescan_listed(Ok(vec![ns()])), 1);
+    assert_eq!(block_on(f.run_once(&mem)).delivered, 1);
 }

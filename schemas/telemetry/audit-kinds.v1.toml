@@ -672,6 +672,21 @@ details_schema = "audit-event.v1.proto#ExtInstallationChange"
 owner_seam     = "SEAM-16"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MKT §8 L269 (package lifecycle audited); SEAM-19 §3.17 (installation records)"
 
+# `job.requested_minted` (S3.9 slice 5b; nv-stx3 as SEAM-18 owner, 18 Nov 2026, code first under pilot): storage minted
+# a job.requested job's source context, or refused that mint, in the mint's own transaction (T1; INV-TEL-02: no record,
+# no mint), one record per mint and per refusal at the mint. `action` 124 = namespaces.jobs.create, the request the
+# job came from; the actor is the requester's principal; the target is the job (`resource_kind` "job", its ID).
+# Details: the job, the POST's mgt.namespace.job_requested event ID, the outcome and, when refused, its closed reason;
+# never the context, a token or free text. 0x00080012 is held by another lane's open PR.
+[[kind]]
+code           = 0x00080013
+name           = "ext.job.requested_minted"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ExtJobRequestedMinted"
+owner_seam     = "SEAM-16"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited: the job request's grant); SEAM-14 B2/B4 (nv-stx7, 18 Nov 2026: each mint audited, referencing the POST's audit record)"
+
 # `finished` (S3.7 task 4a, WP-D2-07; nv-stx3's SEAM-18 allocation of 18 November 2026, conditions 1-6): a hook
 # delivery job ended (SEAM-16 §3.18.1): `succeeded`, `dead_letter` (a refusal, or its attempts spent) or `cancelled`.
 # Written by nv-stx-storage on the namespace's T1 stream, outbox partition 0, in the same transaction as the job step
@@ -1040,7 +1055,9 @@ arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP
 # 0x0007001D = `mgt.system.ingress_group_updated` (S5.8 slice 2, below), 0x0007001E = `mgt.namespace.key_rewrap_step`
 # (S4.3, below); 0x0007001F-22 are taken or reserved (SEAM-18 ledger, nv-stx3, 20 November 2026), among them
 # 0x0007001F = `mgt.devmode.test_clock_frontier_discarded` (test-clock slice (a), below; nv-stx3, 19 November 2026);
-# 0x00070023 = `mgt.frontend_config.internal_read` (S5.8 slice 9, below); 0x00070024 is the next free code.
+# 0x00070023 = `mgt.frontend_config.internal_read` (S5.8 slice 9, below); 0x00070024 =
+# `mgt.namespace.security_domain_registered` (S4.10b2-1, below); 0x00070025 = `mgt.recovery.reconciled` (S2.12 N1,
+# below); 0x00070026 is the next free code.
 [[kind]]
 code           = 0x00070016
 name           = "mgt.dev.fault"
@@ -1080,6 +1097,21 @@ requirement    = "A1"
 details_schema = "none"
 owner_seam     = "SEAM-17"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); ADMIN §6 L208 (the super administrator sets tenant ceilings); SEAM-18 §3.7 T2; SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit)"
+# `job_requested` (S3.9 slice 5; nv-stx3 as SEAM-18 owner, 18 Nov 2026, code first under pilot): a job.requested job
+# requested over `POST /v1/namespaces/{namespace_id}/jobs` (MGT audit_code 124), written by storage in the request's
+# own transaction (T1) with its idempotency record and its one job.requested outbox event. Never sampled. Actor the
+# dispatch's principal, target the job (`resource_kind` "job", its ID), `action` 124, origin http-cluster. Details: the
+# job, the bucket, the source's public version ID and the request key's fingerprint; never the object key or the
+# Idempotency-Key. A refused or concealed request writes nothing, and an idempotent replay no second record.
+# 0x00070017-1B are held by other lanes' open PRs; 0x0007001D is the next free code.
+[[kind]]
+code           = 0x0007001C
+name           = "mgt.namespace.job_requested"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtNamespaceJobRequested"
+owner_seam     = "SEAM-16"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit)"
 
 # S4.2-C (nv-stx7's SEAM-14 owner ruling of 18 November 2026): a System-scope `system.super-admin` RoleBinding 0x06
 # created for a system-home principal (`POST /v1/system/role-bindings`, MGT audit_code 119), by the system root's
@@ -1230,6 +1262,40 @@ requirement    = "A1"
 details_schema = "none"
 owner_seam     = "SEAM-12"
 arch_source    = "MVP §16 L1087 (security audit); SEAM-18 §3.7 J1; SEAM-12 §3.10.4 Managed (OD-NET-01 interim delivery (a)); SEAM-14 owner ruling, nv-stx7, 20 Nov 2026 (S5.8 slice 9, option b), condition 5"
+
+# S4.10b2-1 (nv-stx3's SEAM-18 ruling of 22 November 2026): the first registration of one (namespace, security domain)
+# key-domain registration record 0xC3, written by CP-019 as the `audit.required` outbox event (T1, outbox partition 0)
+# in the same transaction as the 0xC3 insert; an idempotent replay of an identical record writes none. Never sampled.
+# Actor the dispatch's principal (registered_by), target the security domain (`resource_kind` "security_domain",
+# resource_id the 16-byte SecurityDomainId), `action` 157 (`namespaces.keys.security_domains.register`, allocated by
+# nv-stx3; the route row lands with b2-1b). Details: namespace_id, security_domain_id, the KMS K1 audit_index of the
+# 0x0201 registration and the record's revision; ids and counters only, never key material. Code 0x00070024, the
+# ledger's next free code (above).
+[[kind]]
+code           = 0x00070024
+name           = "mgt.namespace.security_domain_registered"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtNamespaceSecurityDomainRegistered"
+owner_seam     = "SEAM-17"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1091 (namespace security changes audited per namespace); SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit); SEAM-18 §3.6 (allocation by nv-stx3, 22 November 2026, code first under pilot)"
+
+# S2.12 N1 (WP-D1-12; SEAM-19 §3.22): after an SSH/OS recovery the restarted agent records one event, before READY,
+# naming the previous run from its run marker (`<agent state dir>/run-marker.json`): the same kernel boot (any exit), or
+# another boot after a run that never stopped cleanly. A first start, an orderly reboot (another boot after a clean
+# stop) and an unreadable marker record none. One event per recovered run: a start that crashes after the append and
+# before READY does not record it again. J1, the audit-only one-frame event; actor the system `agent`, target the
+# node, `action` 1 (unrouted). Details: the previous exit (clean or unclean), whether it was the same boot, the previous
+# run's boot ID, same-boot start count and READY/stop times, and the operator's session context (empty when the tool
+# supplies none). Never key bytes, a token or a path. Code 0x00070025, the ledger's next free code (above).
+[[kind]]
+code           = 0x00070025
+name           = "mgt.recovery.reconciled"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtRecoveryReconciled"
+owner_seam     = "SEAM-19"
+arch_source    = "SEAM-19 §3.22"
 
 # `ineligible` (S1.8 task 7, ruling R6): the disable sequence ended, a persisted transition to production_ineligible at
 # the disabling record's epoch, in the batch of its 0x8050 record and 0x8013 floor advance; `action` 6 (it completes
@@ -1971,3 +2037,21 @@ requirement    = "A1"
 details_schema = "audit-event.v1.proto#AdmBudgetGrantIssued"
 owner_seam     = "SEAM-21"
 arch_source    = "MVP §6 L458 (infrastructure allocates fenced namespace budgets); ADMIN §3 L106 (every administrative mutation is audited); SEAM-21 §3.8.2"
+
+# (S4.32 S6r PR C, the lost-rows census; nv-stx3 as SEAM-18 owner, 21 Nov 2026, code 0x000D0001; XO ruling option 1):
+# one namespace's protection-rows-lost transition as the census owner (the lowest live NodeId of a live majority) counts
+# it: `action` 155 `protection.rows_lost.raised` (the namespace's lost count went from none to some) or 156
+# `protection.rows_lost.cleared` (back to none), exactly where the census logs its per-namespace ERROR line; one record
+# per transition, never per run. Written by nv-stx-storage on the namespace's T1 stream (outbox partition 0,
+# `audit.required`) in a transaction of its own under the kernel's ProtectionAuditGrant (SEAM-03 purpose 58), and
+# sealed by the namespace's T1 sealer. A2, not A1: a monitoring signal only; nothing is acknowledged and a failed write
+# changes no count, gauge or advisory. The actor is the system service `storage`; the target is the namespace (no
+# bucket); outcome succeeded. No details: the counts stay in the census's log line and gauge.
+[[kind]]
+code           = 0x000D0001
+name           = "top.protection.rows_lost"
+stream         = "namespace"
+requirement    = "A2"
+details_schema = "none"
+owner_seam     = "SEAM-11"
+arch_source    = "MVP §16 L1095 (security-relevant events audited); SEAM-18 §3.6 (namespace T1 stream, A2; code 0x000D0001 and actions 155/156 allocated by nv-stx3 as SEAM-18 owner, 21 Nov 2026, code first under pilot); SEAM-11 §3.12 (protection policies and feasibility: a cluster protection fact, so the top. prefix); S4.32 S6r (the lost-rows census, one ERROR per namespace transition)"

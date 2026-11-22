@@ -593,3 +593,45 @@ fn ct_id_52_deny_an_assertion_that_outlives_its_issuing_ca() {
         Err(SignerRefusal::Id(IdCode::CertExpired))
     );
 }
+
+/// (S4.10b2-1, nv-stx7's SEAM-14 Q2 (a)) ALLOW: storage's own relayed assertion yields its payload. DENY: a flipped
+/// signature byte, another key under the own leaf's chain, another storage leaf of the same CA (its own valid
+/// signature), another content type, a chain of one, and an unreadable object.
+#[test]
+fn s410b2_own_assertion_verifies_only_under_the_own_leaf() {
+    let fx = Fx::new();
+    let own = fx.storage();
+    let b = assertion(&own, &fx.ca);
+    assert_eq!(verify_own_authz_assertion(&b, &own.der), Ok(payload()));
+    let pop = SignerRefusal::Id(IdCode::KeyPossessionFailed);
+    let chain = SignerRefusal::Id(IdCode::CertChainInvalid);
+    let mut flipped = b.clone();
+    let n = flipped.len();
+    flipped[n - 1] ^= 0x01;
+    assert_eq!(verify_own_authz_assertion(&flipped, &own.der), Err(pop));
+    let other_key = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+    let forged = sign_with(
+        &other_key,
+        CONTENT_TYPE,
+        vec![own.der.clone(), fx.ca.der.clone()],
+        &payload(),
+    );
+    assert_eq!(verify_own_authz_assertion(&forged, &own.der), Err(pop));
+    // another storage leaf of the same CA: valid for the KMS, never storage's own
+    let peer = fx.storage();
+    let theirs = assertion(&peer, &fx.ca);
+    assert!(verify_authz_assertion(&theirs, &fx.env(), SignerAuthority::Cluster).is_ok());
+    assert_eq!(verify_own_authz_assertion(&theirs, &own.der), Err(chain));
+    let ct = sign_with(
+        &own.key,
+        "application/nvstx-admission+cbor;v=1",
+        vec![own.der.clone(), fx.ca.der.clone()],
+        &payload(),
+    );
+    assert_eq!(verify_own_authz_assertion(&ct, &own.der), Err(pop));
+    let one = sign_with(&own.key, CONTENT_TYPE, vec![own.der.clone()], &payload());
+    assert_eq!(verify_own_authz_assertion(&one, &own.der), Err(chain));
+    for junk in [&b""[..], b"\x84\x40\xa0\x40\x40", b"not cbor"] {
+        assert_eq!(verify_own_authz_assertion(junk, &own.der), Err(pop));
+    }
+}

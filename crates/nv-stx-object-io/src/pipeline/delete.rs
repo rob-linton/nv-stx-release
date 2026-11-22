@@ -922,6 +922,8 @@ pub async fn delete_current_ordered<Md: MetadataAuthority>(
     if req.ctx.principal().kind == nv_stx_types::principal::PrincipalKind::BackupWriter {
         return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
     }
+    // SEAM-14 INV-AUZ-13: (S4.18 T5-1b, nv-stx7's C3) an export-read context never deletes, before anything is read
+    super::engine::refuse_export_read(req.ctx)?;
     // SEAM-05 INV-IO-14: the DELETE never leaves the context's bucket, so never its namespace
     match req.ctx.bucket() {
         Some(b) if b.bucket == req.bucket => {}

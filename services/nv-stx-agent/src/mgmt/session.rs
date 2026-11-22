@@ -1170,7 +1170,33 @@ fn readiness_with<C>(host: &ClaimHost, installed: C) -> Option<discovery::Readin
         let reason = nv_stx_config::readiness::ReasonCode::ClockUntrusted.name();
         body.data.reasons.push(reason.to_owned());
     }
+    // SEAM-17 INV-MGT-41: the agent serves one card, so it reports the single-card development profile with its
+    // limitation codes, and its HA claim is the rack pool's, never HA
+    body.profile = Some(discovery::ProfileSummary::single_node_development());
+    body.ha = ha_word(host).map(str::to_owned);
     Some(body)
+}
+
+/// Readiness's `ha` word: this node's rack pool's HA claim (`nv_stx_topology::node_rack_pool` of node.toml's site and
+/// rack tags, the pool the topology view reads; no tags without a topology source). `HaClaim::None`, the only claim
+/// `node_rack_pool` builds, is `none`; any other claim is logged and `ha` is omitted rather than reported.
+fn ha_word(host: &ClaimHost) -> Option<&'static str> {
+    let tags = host.topology.as_ref().map(|s| &s.tags);
+    let pool = nv_stx_topology::node_rack_pool(
+        tags.and_then(|t| t.site.as_deref()),
+        tags.and_then(|t| t.rack.as_deref()),
+    );
+    match pool.ha_claim {
+        nv_stx_topology::HaClaim::None => Some(discovery::HA_NONE),
+        // SEAM-17 INV-MGT-41: a single-card development profile never reports HA
+        other => {
+            tracing::error!(
+                ha_claim = ?other,
+                "readiness: the rack pool claims HA on a single card; ha omitted"
+            );
+            None
+        }
+    }
 }
 
 /// Whether the node is in development now (the development state machine's mode; production without one).

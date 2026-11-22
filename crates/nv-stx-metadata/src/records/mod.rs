@@ -47,6 +47,9 @@ pub mod platform;
 pub mod index;
 // The SEAM-16 §3.18 job substrate: Job 0x82 and its JobQueueIndex 0x83 entry (WP-D2-04 task 2).
 pub mod job;
+// S85: one plugin binding's private state key, BindingState 0x85 (SEAM-16 §3.12.4; pilot schema 0x034B, the SEAM-03
+// owner nv-stx5's ruling of 19 November 2026).
+pub mod binding_state;
 // The SEAM-14 §3.16 derived-output grant: DestinationGrant 0x44 (WP-D2-05 task 2; pilot schema 0x0321).
 pub mod destination_grant;
 // An outbound connector destination, Destination 0x0E (SEAM-16 §3.8, §3.24; S4.18 B3a; pilot schema 0x033E).
@@ -62,6 +65,9 @@ pub mod derived_artifact;
 // KMS slice 2e: a namespace's default bucket encryption, NamespaceSecurityProfile 0xC0 (partial v1; pilot schema
 // 0x032D).
 pub mod namespace_security_profile;
+// S4.10b2-1: one (namespace, security domain) key-domain registration, SecurityDomainRegistration 0xC3 (pilot schema
+// 0x0353), and its forwarded dispatch body.
+pub mod security_domain_registration;
 // KMS slice 2e (ii-a2): a cluster-authority management mutation's idempotency record, Idempotency 0x0B (pilot schema
 // 0x032E), written in the mutation's own transaction (SEAM-17 §3.6).
 pub mod idempotency;
@@ -151,3 +157,6 @@ pub mod role_binding;
 // S5.8 slice 1: the infrastructure IngressGroup 0x0B body, SEAM-12 §3.9 `IngressGroupNet` schema 1 plus SEAM-11's
 // revision (schema 0x0340, the SEAM-03 owner nv-stx5's ruling of 15 November 2026), read only under IngressGroups.
 pub mod ingress_group;
+// S4.20 P1b-1: the generic provider-owned administrative row (key and body), written only under ProviderOwnedRecords
+// (purpose 47, the SEAM-03 owner nv-stx5's ruling B1-B4 of 18 November 2026).
+pub mod provider_owned;

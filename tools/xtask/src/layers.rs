@@ -401,13 +401,53 @@ const BACKUP_READ_MINT_FEATURE: &str = "backup-loopback";
 /// The kernel functions only the backup read handler calls: the mint and its decision acceptance.
 const BACKUP_READ_FNS: [&str; 2] = ["mint_backup_read_context", "accept_owner_read_decision"];
 /// `(package, file)` of their one product caller: storage's `repository.get` (0x0102) handler.
-const BACKUP_READ_CALLERS: &[(&str, &str)] =
-    &[("nv-stx-storage", "src/scc_metadata/repository_get.rs")];
+const BACKUP_READ_CALLERS: &[(&str, &str)] = &[
+    ("nv-stx-storage", "src/scc_metadata/repository_get.rs"),
+    // S3.9 slice 5 (nv-stx's kernel ruling (A) and nv-stx7's A1, 18 November 2026): the job request handler, which
+    // may name only [`JOB_ACCEPT_FNS`] (never the backup read mint)
+    ("nv-stx-storage", "src/scc_metadata/job_request.rs"),
+];
+/// S3.9 slice 5 (ruling (A)): of [`BACKUP_READ_FNS`], the one the job request handler may name: the decision
+/// acceptance, never `mint_backup_read_context`.
+const JOB_ACCEPT_FNS: [&str; 1] = ["accept_owner_read_decision"];
+/// `(package, file)` of the job request handler, held to [`JOB_ACCEPT_FNS`].
+const JOB_ACCEPT_CALLERS: &[(&str, &str)] =
+    &[("nv-stx-storage", "src/scc_metadata/job_request.rs")];
+/// S3.9 slice 5b B2 (nv-stx7's SEAM-14 B5, nv-stx5's SEAM-03 purpose 45): the kernel feature of the requested job's
+/// source-context mint, granted to nv-stx-storage alone and enabled there only by its `dev-gate` feature
+/// ([`JOB_SOURCE_MINT_FEATURE`]).
+const JOB_SOURCE_MINT: &str = "job-source-mint";
+/// The grantee's one feature that may name [`JOB_SOURCE_MINT`]: `dev-gate` (S4.18 F1 moved the backup read mint to
+/// `backup-loopback`; the job source mint stays bed-only under `dev-gate`).
+const JOB_SOURCE_MINT_FEATURE: &str = "dev-gate";
+/// The kernel mint and the SEAM-03 scope constructor of purpose 45, named in product code only by
+/// [`JOB_SOURCE_CALLERS`]; their definers (the kernel and nv-stx-metadata) are not callers.
+const JOB_SOURCE_FNS: [&str; 2] = [
+    "mint_requested_job_source_context",
+    "for_job_requested_mint",
+];
+/// `(package, file)` of their one product caller: the requested feed's mint module, in its wake path.
+const JOB_SOURCE_CALLERS: &[(&str, &str)] = &[(
+    "nv-stx-storage",
+    "src/exec/committed_feed/requested_mint.rs",
+)];
 /// S4.32 slice S2 (the SEAM-14 owner's condition, 21 November 2026): the kernel feature of the coordinator's
 /// `ReplicaWrite` (kind 6) issuer, granted to nv-stx-storage alone.
 const REPLICA_WRITE_MINT: &str = "replica-write-mint";
 /// The one package that may enable [`REPLICA_WRITE_MINT`].
 const REPLICA_WRITE_MINT_GRANTEE: &str = "nv-stx-storage";
+/// S4.18 T5-1b (SEAM-14 owner nv-stx7's OK of 21 November 2026, C2; the XO's mint-seal condition): the kernel feature
+/// of the export-read mint, granted to nv-stx-storage alone and enabled there only by [`EXPORT_READ_MINT_FEATURE`].
+const EXPORT_READ_MINT: &str = "export-read-mint";
+/// The one package that may enable [`EXPORT_READ_MINT`].
+const EXPORT_READ_MINT_GRANTEE: &str = "nv-stx-storage";
+/// The grantee's one feature that may name it.
+const EXPORT_READ_MINT_FEATURE: &str = "data-path";
+/// The kernel function only the export product calls.
+const EXPORT_READ_FNS: [&str; 1] = ["mint_export_read_context"];
+/// `(package, file)` of its one product caller: storage's export product (the held export's object reads).
+const EXPORT_READ_CALLERS: &[(&str, &str)] =
+    &[("nv-stx-storage", "src/recovery_methods/export/product.rs")];
 /// The SEAM-14 crate whose `mint` feature is the generic capability minter (any kind).
 const AUTH: &str = "nv-stx-auth";
 /// S4.32 S2 (#3643 review): the one package that may enable a kernel feature reaching [`AUTH`]'s generic `mint`
@@ -423,6 +463,16 @@ const LB_METER_FNS: [&str; 1] = ["for_lb_meter_append"];
 /// acceptance rule.
 const LB_METER_CALLERS: &[(&str, &str)] =
     &[("nv-stx-cp-019-tikv-metadata", "src/lb_adapter_meter.rs")];
+/// S85 (nv-stx5's SEAM-03 owner ruling of 19 November 2026): the package that defines the BindingState scope's
+/// constructor. It needs no grant (the broker session's binding is its authority), so this call-site scan is what
+/// keeps it with the one store that serves a worker's state calls.
+const BINDING_STATE_DEFINER: &str = "nv-stx-metadata";
+/// The constructor of the `BindingState` scope of one plugin binding's state call (SEAM-16 §3.12.4).
+const BINDING_STATE_FNS: [&str; 1] = ["for_binding_state"];
+/// `(package, file)` of its one product caller: storage's binding state store, built per binding by the product
+/// resolver's grant.
+const BINDING_STATE_CALLERS: &[(&str, &str)] =
+    &[("nv-stx-storage", "src/exec/binding_state_store.rs")];
 
 /// Bin targets scanned as their own package (SEAM-01 0.53): `nv-stx-helper` is a bin of the agent package, holds no
 /// mint grant and draws no ID, so its files (`src/bin/` of the agent; the agent's own bin is `src/main.rs`) are read
@@ -2588,12 +2638,29 @@ fn check_feature_grants(ws: &Workspace, layers: &Layers) -> Findings {
                     p.name
                 ));
             }
+            // S3.9 slice 5b B2: `job-source-mint` is storage's alone, the same way
+            if dep == KERNEL && feat == JOB_SOURCE_MINT && p.name != BACKUP_READ_MINT_GRANTEE {
+                f.err(format!(
+                    "INV-WS-40: {} enables {KERNEL}/{JOB_SOURCE_MINT}, granted to {BACKUP_READ_MINT_GRANTEE} \
+                     alone (S3.9 slice 5b B2)",
+                    p.name
+                ));
+            }
             // S4.32 S2 (the SEAM-14 owner's condition): `replica-write-mint` is storage's alone, whatever the
             // enabler's row
             if dep == KERNEL && feat == REPLICA_WRITE_MINT && p.name != REPLICA_WRITE_MINT_GRANTEE {
                 f.err(format!(
                     "INV-WS-40: {} enables {KERNEL}/{REPLICA_WRITE_MINT}, granted to \
                      {REPLICA_WRITE_MINT_GRANTEE} alone (S4.32 S2)",
+                    p.name
+                ));
+            }
+            // S4.18 T5-1b (nv-stx7's C2, the XO's mint seal): `export-read-mint` is storage's alone, whatever the
+            // enabler's row
+            if dep == KERNEL && feat == EXPORT_READ_MINT && p.name != EXPORT_READ_MINT_GRANTEE {
+                f.err(format!(
+                    "INV-WS-40: {} enables {KERNEL}/{EXPORT_READ_MINT}, granted to \
+                     {EXPORT_READ_MINT_GRANTEE} alone (S4.18 T5-1b)",
                     p.name
                 ));
             }
@@ -2611,6 +2678,67 @@ fn check_feature_grants(ws: &Workspace, layers: &Layers) -> Findings {
                      {GENERIC_MINT_GRANTEE} alone (S4.32 S2)",
                     p.name
                 ));
+            }
+        }
+        // ... and in storage only through its `data-path` feature: never a dependency edge, never another feature
+        if p.name == EXPORT_READ_MINT_GRANTEE {
+            let named = |v: &str| {
+                v.split_once('/').is_some_and(|(d, x)| {
+                    d.trim_end_matches('?') == KERNEL && x == EXPORT_READ_MINT
+                })
+            };
+            for d in p.deps.iter().filter(|d| d.name == KERNEL) {
+                if d.features.iter().any(|x| x == EXPORT_READ_MINT) {
+                    f.err(format!(
+                        "INV-WS-40: {} enables {KERNEL}/{EXPORT_READ_MINT} on a dependency edge; only its \
+                         {EXPORT_READ_MINT_FEATURE} feature may (S4.18 T5-1b)",
+                        p.name
+                    ));
+                }
+            }
+            for (name, list) in &p.features {
+                if name != EXPORT_READ_MINT_FEATURE && list.iter().any(|v| named(v)) {
+                    f.err(format!(
+                        "INV-WS-40: {} feature {name} enables {KERNEL}/{EXPORT_READ_MINT}; only \
+                         {EXPORT_READ_MINT_FEATURE} may (S4.18 T5-1b)",
+                        p.name
+                    ));
+                }
+            }
+        }
+        // S3.9 slice 5b B2: in storage only through its development feature, never an edge or another feature
+        if p.name == BACKUP_READ_MINT_GRANTEE {
+            let named = |v: &str| {
+                v.split_once('/')
+                    .is_some_and(|(d, x)| d.trim_end_matches('?') == KERNEL && x == JOB_SOURCE_MINT)
+            };
+            for d in p.deps.iter().filter(|d| d.name == KERNEL) {
+                if d.features.iter().any(|x| x == JOB_SOURCE_MINT) {
+                    f.err(format!(
+                        "INV-WS-40: {} enables {KERNEL}/{JOB_SOURCE_MINT} on a dependency edge; only its \
+                         {JOB_SOURCE_MINT_FEATURE} feature may (S3.9 slice 5b B2)",
+                        p.name
+                    ));
+                }
+            }
+            for (name, list) in &p.features {
+                if name != JOB_SOURCE_MINT_FEATURE && list.iter().any(|v| named(v)) {
+                    f.err(format!(
+                        "INV-WS-40: {} feature {name} enables {KERNEL}/{JOB_SOURCE_MINT}; only \
+                         {JOB_SOURCE_MINT_FEATURE} may (S3.9 slice 5b B2)",
+                        p.name
+                    ));
+                }
+            }
+        }
+        if p.name == KERNEL {
+            for (name, list) in &p.features {
+                if name != JOB_SOURCE_MINT && list.iter().any(|x| x == JOB_SOURCE_MINT) {
+                    f.err(format!(
+                        "INV-WS-40: {KERNEL} feature {name} implies {JOB_SOURCE_MINT}, granted to \
+                         {BACKUP_READ_MINT_GRANTEE} alone (S3.9 slice 5b B2)"
+                    ));
+                }
             }
         }
         // ... and in storage only through its development feature: never a normal edge, never another feature
@@ -2665,6 +2793,12 @@ fn check_feature_grants(ws: &Workspace, layers: &Layers) -> Findings {
                     f.err(format!(
                         "INV-WS-40: {KERNEL} feature {name} implies {TENANT_CREATE_MINT}, granted to \
                          {TENANT_CREATE_MINT_GRANTEE} alone (S3.6 slice 1a)"
+                    ));
+                }
+                if name != EXPORT_READ_MINT && list.iter().any(|x| x == EXPORT_READ_MINT) {
+                    f.err(format!(
+                        "INV-WS-40: {KERNEL} feature {name} implies {EXPORT_READ_MINT}, granted to \
+                         {EXPORT_READ_MINT_GRANTEE} alone (S4.18 T5-1b)"
                     ));
                 }
             }
@@ -4977,7 +5111,10 @@ pub fn kernel_funnel_violations(
 fn mint_scan(pkg: &str, rel: &str, text: &str, test: bool, layers: &Layers) -> Vec<String> {
     let mut v = bootstrap_pair_violations(pkg, rel, text, test, layers);
     v.extend(backup_read_call_violations(pkg, rel, text, test));
+    v.extend(export_read_call_violations(pkg, rel, text, test));
     v.extend(lb_meter_call_violations(pkg, rel, text, test));
+    v.extend(job_source_call_violations(pkg, rel, text, test));
+    v.extend(binding_state_call_violations(pkg, rel, text, test));
     v.extend(match pkg {
         KERNEL => kernel_funnel_violations(rel, text, test, layers),
         TYPES => Vec::new(),
@@ -4998,17 +5135,81 @@ fn mint_scan(pkg: &str, rel: &str, text: &str, test: bool, layers: &Layers) -> V
 /// defines them, a test target and a `#[cfg(test)]` item are not product callers.
 fn backup_read_call_violations(pkg: &str, rel: &str, text: &str, test: bool) -> Vec<String> {
     let mut v = Vec::new();
-    if pkg == KERNEL || test || is_dev_target(rel) || BACKUP_READ_CALLERS.contains(&(pkg, rel)) {
+    // S3.9 slice 5 (ruling (A)): the job request handler is a caller of the acceptance only
+    let job = JOB_ACCEPT_CALLERS.contains(&(pkg, rel));
+    if pkg == KERNEL
+        || test
+        || is_dev_target(rel)
+        || (BACKUP_READ_CALLERS.contains(&(pkg, rel)) && !job)
+    {
         return v;
     }
     let code = scan_code(text);
     let spans = cfg_test_spans(&code);
     for f in BACKUP_READ_FNS {
+        if job && JOB_ACCEPT_FNS.contains(&f) {
+            continue;
+        }
         if let Ok(re) = Regex::new(&format!(r"\b{f}\b")) {
             for m in re.find_iter(&code) {
                 if !spans.iter().any(|&(s, e)| s <= m.start() && m.start() <= e) {
                     v.push(format!(
                         "{pkg} {rel} names {f} outside storage's repository.get handler (S4.18 B3a, INV-WS-40)"
+                    ));
+                }
+            }
+        }
+    }
+    v
+}
+
+/// S4.18 T5-1b (SEAM-14 owner nv-stx7's C2: the mint is reachable only from an open held export): the export-read mint
+/// ([`EXPORT_READ_FNS`]) is named in product code only by storage's export product ([`EXPORT_READ_CALLERS`]); the
+/// kernel, which defines it, a test target and a `#[cfg(test)]` item are not product callers. A call-site pin only: no
+/// caller is required.
+fn export_read_call_violations(pkg: &str, rel: &str, text: &str, test: bool) -> Vec<String> {
+    let mut v = Vec::new();
+    if pkg == KERNEL || test || is_dev_target(rel) || EXPORT_READ_CALLERS.contains(&(pkg, rel)) {
+        return v;
+    }
+    let code = scan_code(text);
+    let spans = cfg_test_spans(&code);
+    for f in EXPORT_READ_FNS {
+        if let Ok(re) = Regex::new(&format!(r"\b{f}\b")) {
+            for m in re.find_iter(&code) {
+                if !spans.iter().any(|&(s, e)| s <= m.start() && m.start() <= e) {
+                    v.push(format!(
+                        "{pkg} {rel} names {f} outside storage's export product (S4.18 T5-1b, INV-WS-40)"
+                    ));
+                }
+            }
+        }
+    }
+    v
+}
+
+/// S3.9 slice 5b B2 (nv-stx7's B5, nv-stx5's purpose 45): the requested job's source-context mint and the purpose-45
+/// scope constructor ([`JOB_SOURCE_FNS`]) are named in product code only by the requested feed's mint module
+/// ([`JOB_SOURCE_CALLERS`]); their definers, a test target and a `#[cfg(test)]` item are not product callers.
+fn job_source_call_violations(pkg: &str, rel: &str, text: &str, test: bool) -> Vec<String> {
+    let mut v = Vec::new();
+    if pkg == KERNEL
+        || pkg == LB_METER_DEFINER
+        || test
+        || is_dev_target(rel)
+        || JOB_SOURCE_CALLERS.contains(&(pkg, rel))
+    {
+        return v;
+    }
+    let code = scan_code(text);
+    let spans = cfg_test_spans(&code);
+    for f in JOB_SOURCE_FNS {
+        if let Ok(re) = Regex::new(&format!(r"\b{f}\b")) {
+            for m in re.find_iter(&code) {
+                if !spans.iter().any(|&(s, e)| s <= m.start() && m.start() <= e) {
+                    v.push(format!(
+                        "{pkg} {rel} names {f} outside the requested feed's mint module (S3.9 slice 5b B2, \
+                         INV-WS-40)"
                     ));
                 }
             }
@@ -5038,6 +5239,35 @@ fn lb_meter_call_violations(pkg: &str, rel: &str, text: &str, test: bool) -> Vec
                 if !spans.iter().any(|&(s, e)| s <= m.start() && m.start() <= e) {
                     v.push(format!(
                         "{pkg} {rel} names {f} outside CP-019's adapter meter path (S4.20, SEAM-03 INV-MD-61)"
+                    ));
+                }
+            }
+        }
+    }
+    v
+}
+
+/// S85 (nv-stx5's SEAM-03 owner ruling of 19 November 2026): the BindingState scope's constructor
+/// ([`BINDING_STATE_FNS`]) is named in product code only by storage's binding state store ([`BINDING_STATE_CALLERS`]);
+/// the package that defines it, a test target and a `#[cfg(test)]` item are not product callers. Every other file,
+/// CP-019's included, is refused: a scope of a binding no broker session serves is never built.
+fn binding_state_call_violations(pkg: &str, rel: &str, text: &str, test: bool) -> Vec<String> {
+    let mut v = Vec::new();
+    if pkg == BINDING_STATE_DEFINER
+        || test
+        || is_dev_target(rel)
+        || BINDING_STATE_CALLERS.contains(&(pkg, rel))
+    {
+        return v;
+    }
+    let code = scan_code(text);
+    let spans = cfg_test_spans(&code);
+    for f in BINDING_STATE_FNS {
+        if let Ok(re) = Regex::new(&format!(r"\b{f}\b")) {
+            for m in re.find_iter(&code) {
+                if !spans.iter().any(|&(s, e)| s <= m.start() && m.start() <= e) {
+                    v.push(format!(
+                        "{pkg} {rel} names {f} outside storage's binding state store (S85, SEAM-03 INV-MD-02)"
                     ));
                 }
             }
@@ -8945,6 +9175,61 @@ mod tests {
         assert!(f.ok(), "the real tree: {f:?}");
     }
 
+    /// S4.18 T5-1b (SEAM-14 owner nv-stx7's C2; the XO's mint-seal condition): `nv-stx-kernel/export-read-mint` is
+    /// storage's alone, through its `data-path` feature alone. PRESERVE: storage's `data-path` naming it, and the real
+    /// tree (where `data-path` and the default set reach it). DENY: the lb, object-io and the agent enabling it (even
+    /// with the feature added to lb's `[kernel-features]` row), storage naming it from another feature or on its
+    /// dependency edge, and a kernel feature implying it.
+    #[test]
+    fn s418_t51b_export_read_mint_is_storage_data_path_only() {
+        let l = layers();
+        let kernel = || {
+            let mut p = test_pkg(KERNEL, json!({}), &["nv-stx-types"]);
+            p.features.insert(EXPORT_READ_MINT.into(), vec![]);
+            p.features.insert("object".into(), vec![]);
+            p
+        };
+        let named = format!("{KERNEL}/{EXPORT_READ_MINT}");
+        let with = |pkg: &str, feat: &str| {
+            let mut p = test_pkg(pkg, json!({}), &[KERNEL]);
+            p.features.insert(feat.into(), vec![named.clone()]);
+            p
+        };
+        let ok = check_feature_grants(
+            &ws(vec![kernel(), with(EXPORT_READ_MINT_GRANTEE, "data-path")]),
+            &l,
+        );
+        assert!(ok.ok(), "storage data-path: {ok:?}");
+        for pkg in ["nv-stx-lb", "nv-stx-object-io", "nv-stx-agent"] {
+            let bad = ws(vec![kernel(), with(pkg, "x")]);
+            assert!(check_feature_grants(&bad, &l).has("INV-WS-40"), "{pkg}");
+        }
+        // the grantee rule holds even where a [kernel-features] row would admit it
+        let mut granted = l.clone();
+        granted
+            .kernel_features
+            .entry("nv-stx-lb".into())
+            .or_default()
+            .push(EXPORT_READ_MINT.into());
+        let bad = ws(vec![kernel(), with("nv-stx-lb", "x")]);
+        assert!(check_feature_grants(&bad, &granted).has("INV-WS-40"));
+        // storage itself, from another feature
+        let bad = ws(vec![kernel(), with(EXPORT_READ_MINT_GRANTEE, "dev-gate")]);
+        assert!(check_feature_grants(&bad, &l).has("INV-WS-40"));
+        let mut implied = kernel();
+        implied
+            .features
+            .insert("object".into(), vec![EXPORT_READ_MINT.into()]);
+        let bad = ws(vec![implied, with(EXPORT_READ_MINT_GRANTEE, "data-path")]);
+        assert!(check_feature_grants(&bad, &l).has("INV-WS-40"));
+        let real = Workspace::load(&crate::root()).expect("workspace loads (harness)");
+        let storage = real.pkgs.get(EXPORT_READ_MINT_GRANTEE).expect("storage");
+        assert!(feature_closure(storage, "data-path").contains(&named));
+        assert!(feature_closure(storage, "default").contains(&named));
+        let f = check_feature_grants(&real, &l);
+        assert!(f.ok(), "the real tree: {f:?}");
+    }
+
     /// S4.32 S2 (#3643 review, MAJOR keys): `nv-stx-auth/mint`, the generic minter (any kind), reaches a product
     /// build only through a kernel feature nv-stx-lb enables. PRESERVE: lb enabling `capabilities`, storage enabling
     /// `replica-write-mint` when it reaches `nv-stx-auth/mint-replica-write` only, and the real tree. DENY: storage
@@ -9046,6 +9331,35 @@ mod tests {
         assert!(f.ok(), "the real tree: {f:?}");
     }
 
+    /// S4.18 T5-1b (nv-stx7's C2, pin alone): the export-read mint is named in product code only by storage's export
+    /// product. PRESERVE: that file, the kernel, a test target, a `#[cfg(test)]` item. DENY: another storage file
+    /// (the export's own RPC module among them), object-io, the lb.
+    #[test]
+    fn s418_t51b_export_read_mint_has_one_call_site() {
+        let call = "fn f() { let _ = nv_stx_kernel::authority::mint_export_read_context(a, b, c, d, e, f, g); }";
+        let product = "src/recovery_methods/export/product.rs";
+        assert!(export_read_call_violations("nv-stx-storage", product, call, false).is_empty());
+        assert!(export_read_call_violations(KERNEL, "src/authority.rs", call, false).is_empty());
+        assert!(export_read_call_violations("nv-stx-storage", "tests/t.rs", call, true).is_empty());
+        let in_test = format!("#[cfg(test)]\nmod t {{\n    {call}\n}}\n");
+        assert!(
+            export_read_call_violations("nv-stx-storage", "src/cp011.rs", &in_test, false)
+                .is_empty()
+        );
+        for (pkg, rel) in [
+            ("nv-stx-storage", "src/recovery_methods/export.rs"),
+            ("nv-stx-storage", "src/exec/serve.rs"),
+            ("nv-stx-object-io", "src/pipeline/get.rs"),
+            ("nv-stx-lb", "src/pipeline/authz.rs"),
+        ] {
+            assert_eq!(
+                export_read_call_violations(pkg, rel, call, false).len(),
+                1,
+                "{pkg} {rel}"
+            );
+        }
+    }
+
     /// S4.18 B3a (nv-stx's condition 2, CT fixture "second call site"): the mint and its acceptance are named in
     /// product code only by storage's `repository.get` handler. PRESERVE: that file, the kernel, a test target, a
     /// `#[cfg(test)]` item. DENY: another storage file, another package.
@@ -9077,6 +9391,105 @@ mod tests {
         );
         assert_eq!(
             backup_read_call_violations("nv-stx-lb", "src/pipeline/authz.rs", accept, false).len(),
+            1
+        );
+    }
+
+    /// S3.9 slice 5b B2: `nv-stx-kernel/job-source-mint` is storage's alone and only through its `dev-gate`; the mint
+    /// and the purpose-45 constructor are named only by the requested feed's mint module. ALLOW: storage's `dev-gate`,
+    /// the mint module, the definers, a test target, a `#[cfg(test)]` item, and the real tree. DENY: another package's
+    /// enabler, another storage feature, a dependency edge, a kernel feature implying it; another storage file (the
+    /// feed itself, the job request handler) and another package (CP-019).
+    #[test]
+    fn s39b2_job_source_mint_is_storage_dev_gate_only_with_one_call_site() {
+        let l = layers();
+        let kernel = || {
+            let mut p = test_pkg("nv-stx-kernel", json!({}), &["nv-stx-types"]);
+            p.features.insert(JOB_SOURCE_MINT.into(), vec![]);
+            p.features.insert("object".into(), vec![]);
+            p
+        };
+        let named = format!("nv-stx-kernel/{JOB_SOURCE_MINT}");
+        let with = |pkg: &str, feat: &str| {
+            let mut p = test_pkg(pkg, json!({}), &["nv-stx-kernel"]);
+            p.features.insert(feat.into(), vec![named.clone()]);
+            p
+        };
+        let ok = check_feature_grants(&ws(vec![kernel(), with("nv-stx-storage", "dev-gate")]), &l);
+        assert!(ok.ok(), "storage dev-gate: {ok:?}");
+        for pkg in ["nv-stx-lb", "nv-stx-object-io"] {
+            let bad = ws(vec![kernel(), with(pkg, "x")]);
+            assert!(check_feature_grants(&bad, &l).has("INV-WS-40"), "{pkg}");
+        }
+        let other = ws(vec![kernel(), with("nv-stx-storage", "data-path")]);
+        assert!(check_feature_grants(&other, &l).has("INV-WS-40"));
+        let edge = ws(vec![
+            kernel(),
+            test_pkg("nv-stx-storage", json!({}), &[named.as_str()]),
+        ]);
+        assert!(check_feature_grants(&edge, &l).has("INV-WS-40"));
+        let mut implied = kernel();
+        implied
+            .features
+            .insert("object".into(), vec![JOB_SOURCE_MINT.into()]);
+        let bad = ws(vec![implied, with("nv-stx-storage", "dev-gate")]);
+        assert!(check_feature_grants(&bad, &l).has("INV-WS-40"));
+        let real = Workspace::load(&crate::root()).expect("workspace loads (harness)");
+        let storage = real.pkgs.get("nv-stx-storage").expect("storage");
+        assert!(feature_closure(storage, "dev-gate").contains(&named));
+        assert!(!feature_closure(storage, "default").contains(&named));
+        let mint =
+            "fn f() { let _ = authority::mint_requested_job_source_context(a, b, c, d, e, f); }";
+        let ctor = "fn f() { let _ = MetadataScope::for_job_requested_mint(&p, pins, c); }";
+        let module = "src/exec/committed_feed/requested_mint.rs";
+        for call in [mint, ctor] {
+            assert!(job_source_call_violations("nv-stx-storage", module, call, false).is_empty());
+            assert!(
+                job_source_call_violations("nv-stx-storage", "tests/t.rs", call, true).is_empty()
+            );
+            let in_test = format!("#[cfg(test)]\nmod t {{\n    {call}\n}}\n");
+            assert!(
+                job_source_call_violations("nv-stx-storage", "src/lib.rs", &in_test, false)
+                    .is_empty()
+            );
+            for (pkg, rel) in [
+                ("nv-stx-storage", "src/exec/committed_feed.rs"),
+                ("nv-stx-storage", "src/scc_metadata/job_request.rs"),
+                ("nv-stx-cp-019-tikv-metadata", "src/job_mint.rs"),
+            ] {
+                assert_eq!(
+                    job_source_call_violations(pkg, rel, call, false).len(),
+                    1,
+                    "{pkg} {rel}"
+                );
+            }
+        }
+        assert!(
+            job_source_call_violations(KERNEL, "src/authority/job_source.rs", mint, false)
+                .is_empty()
+        );
+        assert!(
+            job_source_call_violations("nv-stx-metadata", "src/authority.rs", ctor, false)
+                .is_empty()
+        );
+    }
+
+    /// S3.9 slice 5 (nv-stx's kernel ruling (A), nv-stx7's A1): storage's job request handler may name the decision
+    /// acceptance and nothing else of the pair. ALLOW: `accept_owner_read_decision` there. DENY: the backup read mint
+    /// there, and the acceptance in any other job file.
+    #[test]
+    fn s39_5_the_job_request_handler_names_only_the_acceptance() {
+        let call = "fn f() { let _ = nv_stx_kernel::authority::mint_backup_read_context(a, b, c, d, e, f, g); }";
+        let accept =
+            "fn f() { let _ = authority::accept_owner_read_decision(a, b, c, d, e, f, g); }";
+        let job = "src/scc_metadata/job_request.rs";
+        assert!(backup_read_call_violations("nv-stx-storage", job, accept, false).is_empty());
+        assert_eq!(
+            backup_read_call_violations("nv-stx-storage", job, call, false).len(),
+            1
+        );
+        assert_eq!(
+            backup_read_call_violations("nv-stx-storage", "src/exec/jobs.rs", accept, false).len(),
             1
         );
     }
@@ -9246,6 +9659,40 @@ mod tests {
             .len(),
             1
         );
+    }
+
+    /// S85 (nv-stx5's SEAM-03 owner ruling of 19 November 2026): the BindingState scope is built in product code only
+    /// by storage's binding state store. PRESERVE: that file, the defining package, a test target, a `#[cfg(test)]`
+    /// item. DENY: another storage file, CP-019 (which serves the scope but never builds one), the extension crate.
+    #[test]
+    fn s85_binding_state_scope_has_one_call_site() {
+        let call = "fn f() { let _ = MetadataScope::for_binding_state(t, n, b, binding, commit, deadline); }";
+        let storage = "nv-stx-storage";
+        assert!(
+            binding_state_call_violations(storage, "src/exec/binding_state_store.rs", call, false)
+                .is_empty()
+        );
+        assert!(
+            binding_state_call_violations("nv-stx-metadata", "src/authority.rs", call, false)
+                .is_empty()
+        );
+        assert!(binding_state_call_violations(storage, "tests/t.rs", call, true).is_empty());
+        let in_test = format!("#[cfg(test)]\nmod t {{\n    {call}\n}}\n");
+        assert!(
+            binding_state_call_violations(storage, "src/exec/resolver.rs", &in_test, false)
+                .is_empty()
+        );
+        for (pkg, rel) in [
+            (storage, "src/exec/resolver.rs"),
+            ("nv-stx-cp-019-tikv-metadata", "src/binding_state.rs"),
+            ("nv-stx-extension", "src/broker/state.rs"),
+        ] {
+            assert_eq!(
+                binding_state_call_violations(pkg, rel, call, false).len(),
+                1,
+                "{pkg} {rel}"
+            );
+        }
     }
 
     /// S3.6 slice 1b (nv-stx's SEAM-02 Q1 YES): the tenant-create funnel draws a NamespaceKind only in its one
@@ -11213,6 +11660,25 @@ mod tests {
         out
     }
 
+    /// The kind codes of the kernel's `AGENT_PILOT_ISSUED` list in `ids_rs`, each `<X>Kind` resolved through the DM
+    /// registry (S4.20 P1b-3b2).
+    fn agent_pilot_issued(ids_rs: &str, l: &Layers) -> BTreeSet<u16> {
+        let list = ids_rs
+            .split_once("pub const AGENT_PILOT_ISSUED: &[u16] = &[")
+            .and_then(|(_, rest)| rest.split_once("];"))
+            .map(|(list, _)| list)
+            .expect("ids.rs declares AGENT_PILOT_ISSUED");
+        Regex::new(r"([A-Za-z]+Kind) as IdKind")
+            .unwrap()
+            .captures_iter(list)
+            .map(|c| {
+                let (code, active) = l.kinds.marker(&c[1]).expect("a DM registry kind marker");
+                assert!(active, "{} is retired", &c[1]);
+                code
+            })
+            .collect()
+    }
+
     /// CT-WS-65 (SEAM-01 0.53; SEAM-02 0.29 §3.2): every `[mint.kernel-kinds]` row equals the kernel-issued
     /// single-kind §3.2 rows whose cell names its package or says "kernel-linked services"; storage's row is `"*"`; and
     /// every row's marker is a `pub enum <M> {}` of `crates/nv-stx-kernel/src/ids.rs`, and every such enum has a row.
@@ -11249,13 +11715,26 @@ mod tests {
                 .iter()
                 .map(|c| u16::try_from(parse_code(c).unwrap()).unwrap())
                 .collect();
-            let want: BTreeSet<u16> = doc
+            let mut want: BTreeSet<u16> = doc
                 .iter()
                 .filter(|(_, cell)| {
                     cell.contains(pkg.as_str()) || cell.contains("kernel-linked services")
                 })
                 .map(|(c, _)| *c)
                 .collect();
+            // S4.20 P1b-3b2 (pilot; nv-stx's SEAM-01/02 YES of 19 November 2026): the agent's row also holds the kinds
+            // of its kernel's AGENT_PILOT_ISSUED list (read from ids.rs, resolved through the DM registry), whose
+            // §3.2 row is owed in the docs PR; that list is exactly GapRecordId 0x009B and (S4.20 P2-5, nv-stx's Q8b YES)
+            // UsageCorrectionId 0x009C
+            if pkg == "nv-stx-agent" {
+                let pilot = agent_pilot_issued(ids_rs, &l);
+                assert_eq!(
+                    pilot,
+                    BTreeSet::from([0x009B, 0x009C]),
+                    "AGENT_PILOT_ISSUED"
+                );
+                want.extend(pilot);
+            }
             assert_eq!(got, want, "{pkg}: [mint.kernel-kinds] vs SEAM-02 §3.2");
         }
         assert_eq!(markers, enums, "every ids.rs marker has a row and back");
@@ -11560,6 +12039,26 @@ mod tests {
             "let s = ids::mint::<Agent, ScopedCapabilityKind>(&mut e)?;",
             "outside its [mint.kernel-kinds]",
         );
+        // S4.20 P1b-3b2 (nv-stx's SEAM-01 YES): the agent draws the GapRecordIds it lends to a tick and (S4.20 P2-5,
+        // nv-stx's Q8b YES) the UsageCorrectionIds, and no other BIL kind
+        for lent in ["GapRecordKind", "UsageCorrectionKind"] {
+            pass(
+                "nv-stx-agent",
+                &format!("let g = ids::mint::<Agent, {lent}>(&mut e)?;"),
+            );
+        }
+        for other in [
+            "BillingAccountKind",
+            "ReconciliationKind",
+            "EntitlementKind",
+            "BillingContactKind",
+        ] {
+            deny(
+                "nv-stx-agent",
+                &format!("let g = ids::mint::<Agent, {other}>(&mut e)?;"),
+                "outside its [mint.kernel-kinds]",
+            );
+        }
         deny(
             "nv-stx-agent",
             "let r = ids::mint::<Lb, RequestKind>(&mut e)?;",

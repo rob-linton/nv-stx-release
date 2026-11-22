@@ -912,9 +912,24 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     if let Some(event) = pending {
         return stop(event, &notifier, None);
     }
+    // S2.12 N1, per SEAM-19 §3.22: the previous run's marker decides whether this start follows a recovery; if so its
+    // mgt.recovery.reconciled record is appended through the journal now, before READY (a failure is logged, never
+    // fatal), and the new marker is written only at READY
+    let mut run_marker = {
+        use mgmt::idempotency::BootSource as _;
+        crate::recovery::reconciled::at_start(
+            &claim_host.store,
+            node.node_id,
+            &root,
+            mgmt::idempotency::SystemBoot::read().boot_id(),
+        )
+    };
     // READY=1 means local startup is done and agent.mgmt is bound (SEAM-19 §3.5, §3.12)
     if let Err(e) = notifier.ready() {
         return terminal(Some(&notifier), exit::INTERNAL, None, &e);
+    }
+    if let Some(r) = run_marker.as_mut() {
+        r.ready(crate::recovery::reconciled::unix_ms(&claim_host.store));
     }
     // S2.12, per SEAM-19 §3.22: the supervision state file in the agent's state directory, at READY and then after every
     // durable mode transition, so SSH/OS recovery can prove the card even after this process has crashed. Without the
@@ -1045,6 +1060,13 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         dm.attach_storage_faults(std::sync::Arc::clone(&storage_scc)
             as std::sync::Arc<dyn mgmt::console::faults::StorageFaults>);
     }
+    // S4.20 P1b-2b: the host-driven provider ticks (a provider whose running release declares tick_s), their nested
+    // 0x0101 calls relayed over this same storage SCC under the per-installation tick grant
+    provider_set.start_ticks(
+        std::sync::Arc::clone(&storage_scc)
+            as std::sync::Arc<dyn mgmt::cluster_session::StorageScc>,
+        node.node_id,
+    );
     // S4.22 task 2 slice 1b (ruling R10): the lb's SCC handle behind the namespace metric store. On an lb card the lb
     // launcher below (S4.22, the lb an activated role) holds each launch's token here; until then it holds none, dials
     // nothing and the store stays empty
@@ -1615,6 +1637,12 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                 // S1.18 slice 1: the provider supervisors end off the runtime, sending SHUTDOWN on an open session
                 let set = std::sync::Arc::clone(&provider_set);
                 let _ = tokio::task::spawn_blocking(move || set.stop_all()).await;
+                // S2.12 N1: a clean stop's run marker (the end of the signal stream leaves it saying running)
+                if matches!(event, Some(SignalEvent::Stop(_)))
+                    && let Some(r) = run_marker.as_ref()
+                {
+                    r.stopped(crate::recovery::reconciled::unix_ms(&at_stop.store));
+                }
                 return stop(event, &notifier, watchdog);
             }
         }

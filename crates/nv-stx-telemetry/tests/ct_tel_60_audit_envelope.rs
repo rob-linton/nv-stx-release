@@ -965,6 +965,29 @@ impl Flat {
                     f.b(&format!("{p}key_id"), &x.key_id);
                     f.u(&format!("{p}to_version"), x.to_version);
                 }
+                Some(Details::MgtNamespaceSecurityDomainRegistered(x)) => {
+                    let p = f.m("details.mgt_namespace_security_domain_registered");
+                    f.b(&format!("{p}namespace_id"), &x.namespace_id);
+                    f.b(&format!("{p}security_domain_id"), &x.security_domain_id);
+                    f.u(&format!("{p}kms_audit_index"), x.kms_audit_index);
+                    f.u(&format!("{p}revision"), x.revision);
+                }
+                Some(Details::MgtRecoveryReconciled(x)) => {
+                    let p = f.m("details.mgt_recovery_reconciled");
+                    f.u(&format!("{p}previous_exit"), u64::from(x.previous_exit));
+                    f.t(&format!("{p}same_boot"), x.same_boot);
+                    f.b(&format!("{p}previous_boot_id"), &x.previous_boot_id);
+                    f.u(&format!("{p}previous_run_count"), x.previous_run_count);
+                    f.u(
+                        &format!("{p}previous_started_at_ms"),
+                        x.previous_started_at_ms,
+                    );
+                    f.u(
+                        &format!("{p}previous_stopped_at_ms"),
+                        x.previous_stopped_at_ms,
+                    );
+                    f.s(&format!("{p}session_context"), &x.session_context);
+                }
                 Some(Details::MgtDevFault(x)) => {
                     let p = f.m("details.mgt_dev_fault");
                     if let Some(c) = &x.common {
@@ -1028,6 +1051,16 @@ impl Flat {
                     f.u(&format!("{p}threshold"), u64::from(x.threshold));
                     f.u(&format!("{p}seal_state"), u64::from(x.seal_state));
                     f.b(&format!("{p}member_id"), &x.member_id);
+                }
+                Some(Details::MgtNamespaceJobRequested(x)) => {
+                    let p = f.m("details.mgt_namespace_job_requested");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}job_id"), &x.job_id);
+                    f.b(&format!("{p}bucket_id"), &x.bucket_id);
+                    f.s(&format!("{p}source_version_id"), &x.source_version_id);
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
                 }
                 Some(Details::MgtBucketOwnershipTransferred(x)) => {
                     let p = f.m("details.mgt_bucket_ownership_transferred");
@@ -1243,6 +1276,16 @@ impl Flat {
                     f.b(&format!("{p}artifact"), &x.artifact);
                     f.u(&format!("{p}generation"), x.generation);
                     f.s(&format!("{p}code"), &x.code);
+                }
+                Some(Details::ExtJobRequestedMinted(x)) => {
+                    let p = f.m("details.ext_job_requested_minted");
+                    f.b(&format!("{p}job_id"), &x.job_id);
+                    f.b(
+                        &format!("{p}request_audit_event_id"),
+                        &x.request_audit_event_id,
+                    );
+                    f.e(&format!("{p}outcome"), x.outcome);
+                    f.e(&format!("{p}refusal"), x.refusal);
                 }
                 Some(Details::ExtJobFinished(x)) => {
                     let p = f.m("details.ext_job_finished");

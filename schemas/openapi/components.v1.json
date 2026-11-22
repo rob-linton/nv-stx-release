@@ -2637,6 +2637,30 @@
           "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
         }
       },
+      "JobCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/jobs (S3.9 slice 5, API-P04; SEAM-16 hook job.requested): the exact object version a job.requested job reads. key is the object key, 1 to 1024 bytes of UTF-8 (a longer or invalid key is 422, never truncated). version_id is required: \"null\" is the null version, never the latest",
+        "required": ["bucket_id", "key", "version_id"],
+        "properties": {
+          "bucket_id": { "type": "string", "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$" },
+          "key": { "type": "string", "minLength": 1, "maxLength": 1024 },
+          "version_id": { "type": "string", "pattern": "^(null|1[0-7][0-9a-hjkmnp-tv-z]{25})$" }
+        }
+      },
+      "JobView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A job.requested job as queued (S3.9 slice 5, API-P04): its ID, its state, its hook and the exact source version it reads. The job runs later, under the bucket's job.requested binding",
+        "required": ["job_id", "state", "hook", "bucket_id", "version_id"],
+        "properties": {
+          "job_id": { "type": "string", "pattern": "^jb_[0-9a-hjkmnp-tv-z]{26}$" },
+          "state": { "type": "string", "enum": ["queued"] },
+          "hook": { "type": "string", "enum": ["job.requested"] },
+          "bucket_id": { "type": "string", "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$" },
+          "version_id": { "type": "string", "pattern": "^(null|1[0-7][0-9a-hjkmnp-tv-z]{25})$" }
+        }
+      },
       "NamespaceSecurityProfileView": {
         "type": "object",
         "additionalProperties": false,
@@ -3312,6 +3336,104 @@
           }
         }
       },
+      "BillingUsageView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One namespace's metered usage (S4.20 P1b-3c1; SEAM-25 §3.25, the owner's rulings of 19 November 2026): CP-023's IntervalUsage rows of the window [from_ms, to_ms), from_ms floored to the ledger interval interval_ms, in (interval_start_ms, meter ordinal, key) order, and the namespace's GapRecords that overlap the window (first page only, at most 256; gaps_truncated when more exist). (S4.20 P2-6, additive) Each row carries its interval's interval_state (open, closing, closed, closed_with_gaps; an interval with no IntervalStatus row is open; clients treat an unknown value as provisional), its labels and its provisional flag, false only for closed and closed_with_gaps intervals not labelled development_clock or time-unqualified. labels name the interval's close reasons (gap and producer-silent with count, the GapRecords of that kind overlapping the interval, and count_complete, false when the namespace holds more GapRecords than a page reads so count is a lower bound; reconciliation-not-run; time-unqualified) and development_clock. provisional is false only when every interval of the window qualifies. watermark_ms is the end of the window's leading run of production-closed intervals (closed or closed_with_gaps, not development_clock: the interval closer's cursor as the window sees it, from trusted time, never the wall clock), absent when the window's first interval is not production-closed. A meter is its base-catalogue ID; bucket_id and principal_id are null when the row has none (principal_kind anonymous). Quantities are exact decimal strings in the meter's base unit, never numbers. A gap's to_ms is null when open-ended; producer_id and boot_epoch are null on a gap of no producer. next is the opaque cursor of the next page, absent at the end. (S4.20 P2-5, additive and optional) corrections lists the UsageCorrections (SEAM-25 §3.12.3) linked to the production-closed intervals this page enters: late evidence for a closed interval is a correction, never an edit, so the corrected interval's rows keep their state, quantity and provisional flag. They ride the page that enters their interval (never a page of their own; a page with no room for an interval holding corrections ends before it), are the namespace's own only, follow the meter filter, at most 256 a page; corrections_truncated is true when one interval holds more. Both are absent when the page holds none",
+        "required": ["tenant_id", "namespace_id", "interval_ms", "from_ms", "to_ms", "provisional", "usage", "gaps", "gaps_truncated"],
+        "properties": {
+          "tenant_id": { "type": "string", "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$" },
+          "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" },
+          "interval_ms": { "type": "integer", "minimum": 1 },
+          "from_ms": { "type": "integer", "minimum": 0 },
+          "to_ms": { "type": "integer", "minimum": 1 },
+          "provisional": { "type": "boolean" },
+          "usage": {
+            "type": "array",
+            "maxItems": 256,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["interval_start_ms", "meter", "bucket_id", "principal_kind", "principal_id", "quantity", "interval_state", "provisional", "labels"],
+              "properties": {
+                "interval_start_ms": { "type": "integer", "minimum": 0 },
+                "meter": { "type": "string", "maxLength": 64 },
+                "bucket_id": { "type": ["string", "null"], "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$" },
+                "principal_kind": { "type": "string", "enum": ["principal", "anonymous"] },
+                "principal_id": { "type": ["string", "null"], "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" },
+                "quantity": { "type": "string", "pattern": "^-?(0|[1-9][0-9]{0,38})$" },
+                "interval_state": {
+                  "type": "string",
+                  "enum": ["open", "closing", "closed", "closed_with_gaps"],
+                  "description": "A closed enum; clients treat an unknown value as provisional"
+                },
+                "provisional": { "type": "boolean" },
+                "labels": {
+                  "type": "array",
+                  "maxItems": 5,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["label"],
+                    "properties": {
+                      "label": {
+                        "type": "string",
+                        "enum": ["gap", "producer-silent", "reconciliation-not-run", "time-unqualified", "development_clock"]
+                      },
+                      "count": { "type": "integer", "minimum": 0 },
+                      "count_complete": { "type": "boolean" }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "gaps": {
+            "type": "array",
+            "maxItems": 256,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["gap_id", "reason", "from_ms", "to_ms", "reset_seen", "producer_id", "boot_epoch"],
+              "properties": {
+                "gap_id": { "type": "string", "pattern": "^bg_[0-9a-hjkmnp-tv-z]{26}$" },
+                "reason": {
+                  "type": "string",
+                  "enum": ["producer-restart", "producer-silent", "cumulative-mismatch", "feed-reset", "metering-disabled", "restore-rebaseline", "attribution-overflow"]
+                },
+                "from_ms": { "type": "integer" },
+                "to_ms": { "type": ["integer", "null"] },
+                "reset_seen": { "type": "boolean" },
+                "producer_id": { "type": ["string", "null"], "pattern": "^tp_[0-9a-hjkmnp-tv-z]{26}$" },
+                "boot_epoch": { "type": ["string", "null"], "pattern": "^(0|[1-9][0-9]{0,19})$" }
+              }
+            }
+          },
+          "gaps_truncated": { "type": "boolean" },
+          "next": { "type": "string", "pattern": "^[0-9a-f]{2,1024}$" },
+          "watermark_ms": { "type": "integer", "minimum": 1, "description": "The end of the window's leading run of production-closed intervals (closed or closed_with_gaps, not development_clock): the interval closer's cursor (closed_through_ms) as the window sees it, capped at to_ms, derived from the window's IntervalStatus rows and never the wall clock. Absent means unknown: never 0 and never from_ms. It is absent when the window's first interval is not production-closed, including when that interval's IntervalStatus row is missing or trimmed (fails closed, never above the closer's cursor). The IntervalStatus read is bounded by the window's interval count (at most 24 keys, read by key), never an unbounded scan" },
+          "corrections": {
+            "type": "array",
+            "maxItems": 256,
+            "description": "(S4.20 P2-5) The UsageCorrections of the production-closed intervals this page enters, in (interval_start_ms, correction_id) key order; absent when none",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["correction_id", "interval_start_ms", "meter", "bucket_id", "principal_kind", "principal_id", "quantity"],
+              "properties": {
+                "correction_id": { "type": "string", "pattern": "^uc_[0-9a-hjkmnp-tv-z]{26}$" },
+                "interval_start_ms": { "type": "integer", "minimum": 0, "description": "The production-closed interval the correction links to" },
+                "meter": { "type": "string", "maxLength": 64 },
+                "bucket_id": { "type": ["string", "null"], "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$" },
+                "principal_kind": { "type": "string", "enum": ["principal", "anonymous"] },
+                "principal_id": { "type": ["string", "null"], "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" },
+                "quantity": { "type": "string", "pattern": "^-?(0|[1-9][0-9]{0,38})$", "description": "The late delta in the meter's base unit, an exact decimal string" }
+              }
+            }
+          },
+          "corrections_truncated": { "type": "boolean", "description": "(S4.20 P2-5) Present (true) only when an interval this page enters holds more corrections than a page answers" }
+        }
+      },
       "RacksSnapshot": {
         "type": "object",
         "description": "A namespace's reliable rack view (S4.21; SEAM-18 §3.21 racks-snapshot.v1, [PROPOSED] shape), built by CP-020 from its baseline: schema nvstx.racks.snapshot.v1; scope the path's namespace and the caller's home tenant; baseline_epoch 16 hex digits; cursor the reliable cursor after the newest closed interval; retained the ring's actual range (null while it holds none); view the newest closed interval (null while none). generated_at is null and clock unavailable while CP-020 holds no qualified wall clock. topology, dictionary, assignment, placement and publishers are {state: unavailable, reason} until their sources exist, never an empty list",
@@ -3405,6 +3527,50 @@
         "properties": {
           "version": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
           "reason": { "type": "string", "enum": ["security_incident", "key_compromised", "admission_revoked", "namespace_suspended", "member_removed", "policy_change", "operator_request"] }
+        }
+      },
+      "SecurityDomainRegister": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/keys/security-domains (S4.10; SEAM-22 §3.19 op 0x0201 RegisterSecurityDomain): the security domain to register into the namespace's existing KMS key domain, its suite and the suite version",
+        "required": ["security_domain_id", "suite", "suite_version"],
+        "properties": {
+          "security_domain_id": { "type": "string", "pattern": "^sd_[0-9a-hjkmnp-tv-z]{26}$" },
+          "suite": { "type": "string", "enum": ["aes-256-gcm"] },
+          "suite_version": { "type": "integer", "minimum": 1, "maximum": 65535 }
+        }
+      },
+      "SecurityDomainRegistered": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/keys/security-domains (S4.10; SEAM-22 §3.19 op 0x0201 RegisterSecurityDomain): the namespace's registration of the security domain and the key authority it answers to. changed is false when an identical registration already stood; kms_audit_index (a decimal string) and audit_ref are present only when changed is true",
+        "required": ["security_domain_id", "suite", "suite_version", "key_authority", "changed"],
+        "properties": {
+          "security_domain_id": { "type": "string" },
+          "suite": { "type": "string" },
+          "suite_version": { "type": "integer" },
+          "key_authority": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["authority_id", "custody_profile", "transport_profile"],
+            "properties": {
+              "authority_id": { "type": "string" },
+              "custody_profile": { "type": "string" },
+              "transport_profile": { "type": "string" }
+            }
+          },
+          "kms_audit_index": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "changed": { "type": "boolean" },
+          "audit_ref": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["event_id", "partition", "commit_order"],
+            "properties": {
+              "event_id": { "type": "string" },
+              "partition": { "type": "integer", "minimum": 0, "maximum": 65535 },
+              "commit_order": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }
+            }
+          }
         }
       },
       "IngressGroupView": {

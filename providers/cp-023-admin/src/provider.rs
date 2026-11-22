@@ -15,8 +15,10 @@ use nv_stx_mgmt_api::dispatch::{
     OPERATION_FRONTEND_CONFIG_INTERNAL,
 };
 use nv_stx_provider_sdk::nvpv::{
-    self, HandlerResult, ProviderHello, RequestError, Requester, ServeEnd,
+    self, HandlerResult, ProviderHello, RequestError, Requester, ServeEnd, TickContext,
 };
+
+use crate::billing::intake::{self, Intake};
 
 use crate::ingress_groups::FrontendBinding;
 use crate::security_profile::{self, Forwarded, MetadataForward, TenantHomePrecheck};
@@ -305,9 +307,9 @@ pub fn route_full(
                 .ok_or("ERR_INTERNAL");
         }
         Ok(Some(_)) => {
-            return Ok(prost::Message::encode_to_vec(&crate::kms_admin::route(
-                request, relay,
-            )));
+            return Ok(prost::Message::encode_to_vec(
+                &crate::kms_admin::route_forwarded(request, relay, forward),
+            ));
         }
         Ok(None) => {}
     }
@@ -328,6 +330,16 @@ pub fn route_full(
         return Ok(prost::Message::encode_to_vec(&crate::limits::route(
             &request, forward,
         )));
+    }
+    // S4.20 P1b-3c1: the billing usage read, at the interval the product intake cuts (`Intake::new`, one hour)
+    if request.operation == crate::billing::usage_route::OPERATION {
+        return Ok(prost::Message::encode_to_vec(
+            &crate::billing::usage_route::route(
+                &request,
+                forward,
+                nv_stx_billing::ledger::LedgerInterval::RELEASE,
+            ),
+        ));
     }
     // S4.19 T3: the owner-only bucket ownership transfer
     if crate::bucket_ownership::serves(&request.operation) {
@@ -373,6 +385,7 @@ pub fn route_full(
         }
         // (S3.6 slice 1a) the tenant create: a system-home pre-check, then CP-019's in-transaction decision
         crate::tenant_create::OPERATION => crate::tenant_create::create(&request, forward),
+        crate::jobs::OPERATION => crate::jobs::create(&request, &TenantHomePrecheck, forward),
         // (S3.6 slice 1b) the tenant namespace create: the same pre-check, then CP-019's in-transaction decision
         crate::tenant_namespace_create::OPERATION => {
             crate::tenant_namespace_create::create(&request, forward)
@@ -514,13 +527,15 @@ const NOT_SENT: [&str; 3] = [
     "ERR_LIMIT_EXCEEDED",
 ];
 
-/// CP-023's side of one agent session: [`route`] for each `DISPATCH`, forwarding through the session's [`Requester`].
+/// CP-023's side of one agent session: [`route`] for each `DISPATCH`, forwarding through the session's [`Requester`],
+/// and (S4.20 P1b-3b2) the billing [`intake`] for each host tick.
 pub struct RouteSession {
     requester: Requester,
     /// (S4.14) The KMS card's relay client for the cluster key routes.
     relay: std::sync::Arc<dyn crate::kms_admin::KmsRelay>,
     /// (S5.8 slice 9) The process's frontend binding, for the closed internal op.
     frontend: Option<FrontendBinding>,
+    intake: Intake,
 }
 
 impl fmt::Debug for RouteSession {
@@ -528,6 +543,7 @@ impl fmt::Debug for RouteSession {
         f.debug_struct("RouteSession")
             .field("requester", &self.requester)
             .field("frontend", &self.frontend)
+            .field("intake", &self.intake)
             .finish_non_exhaustive()
     }
 }
@@ -549,6 +565,7 @@ impl RouteSession {
             requester,
             relay,
             frontend: None,
+            intake: Intake::new(),
         }
     }
 
@@ -574,6 +591,22 @@ impl nvpv::Session for RouteSession {
             self.frontend.as_ref(),
             &*self.relay,
         )
+    }
+
+    /// (S4.20 P1b-3b2) One host tick: the billing intake, its nested calls through `requester` inside the open tick.
+    fn tick(&mut self, ctx: &TickContext<'_>, requester: &Requester) -> HandlerResult {
+        let Ok(request) = <DispatchRequest as prost::Message>::decode(ctx.body) else {
+            return Err("ERR_MALFORMED_MESSAGE");
+        };
+        if request.operation != dispatch::OPERATION_PROVIDER_TICK {
+            return Err("ERR_MALFORMED_MESSAGE");
+        }
+        let forward = HostForward {
+            requester,
+            family: ctx.family,
+        };
+        intake::tick(&mut self.intake, &request, &forward);
+        Ok(Vec::new())
     }
 
     fn config_apply(&mut self, _family: u16, generation: u64, _body: &[u8]) {
@@ -671,4 +704,4 @@ pub fn serve_one_with(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

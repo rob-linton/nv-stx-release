@@ -20,7 +20,7 @@ use crate::records::policy_state::BucketRecord;
 use crate::records::publication::{ObjectHead, ObjectVersion, PublicationMarker};
 use nv_stx_errors::Deadline;
 use nv_stx_types::id::{
-    BucketId, InternalGenerationId, JobId, NamespaceId, OutboxEventId, TenantId,
+    BucketId, CommitId, InternalGenerationId, JobId, NamespaceId, OutboxEventId, TenantId,
 };
 use nv_stx_types::name::ObjectKey;
 use std::time::{Duration, Instant};
@@ -118,6 +118,12 @@ const BINDING_ADMIN_ALLOWS: &[(u8, FamilyOp)] = &[
 /// BindingAdmin in the administrative domain (nv-stx5's item 3): TenantInstallation 0x07 point get only (pinned to the
 /// scope tenant's prefix and one install_id by `ScopeGate`).
 const BINDING_ADMIN_ADMIN_DOMAIN_ALLOWS: &[(u8, FamilyOp)] = &[(0x07, Get)];
+/// BindingState (S85, nv-stx5's SEAM-03 owner ruling of 19 November 2026, purpose 53): BindingState 0x85 get and put
+/// (the put narrowed to insert-if-absent or compare-and-set by `ScopeGate::put`; keys pinned to the scope's binding),
+/// PluginBinding 0x80 get and range read (the Active check, pinned to the scope's bucket and binding). No range read or
+/// delete of 0x85, no administrative family, nothing else.
+const BINDING_STATE_ALLOWS: &[(u8, FamilyOp)] =
+    &[(0x80, Get), (0x80, Scan), (0x85, Get), (0x85, Put)];
 /// RoleBindingAdmin (S4.7 slice 5, nv-stx5's ruling of 14 November 2026, purpose 26): NamespaceRoleBinding 0x43 get,
 /// range read and put (narrowed by `ScopeGate::put` to insert-if-absent or Active -> Revoked), PolicyStripe 0x05 get
 /// and put (the all-stripe NsPolicy bump, namespace stripes only), Idempotency 0x0B get and put, OutboxEvent 0x70 put
@@ -133,6 +139,22 @@ const ROLE_BINDING_ALLOWS: &[(u8, FamilyOp)] = &[
     (0x70, Put),
     (0x71, Get),
     (0x71, Put),
+];
+
+/// JobRequestAdmin (S3.9 slice 5, nv-stx5's SEAM-03 option (a) of 18 November 2026, purpose 43): Idempotency 0x0B get
+/// and put, OutboxEvent 0x70 put and OutboxPartitionHead 0x71 get and put; nothing administrative, no delete.
+const JOB_REQUEST_ALLOWS: &[(u8, FamilyOp)] = &[
+    (0x0B, Get),
+    (0x0B, Put),
+    (0x70, Put),
+    (0x71, Get),
+    (0x71, Put),
+    (0x80, Get),
+    (0x80, Scan),
+    (0x44, Get),
+    // (5b review HIGH, nv-stx5's ruling of 19 November 2026) the action check's role bindings, read only
+    (0x43, Get),
+    (0x43, Scan),
 ];
 
 /// BucketOwnershipAdmin (S4.19 T3, nv-stx5's conditions C1-C6 of 18 November 2026, purpose 40): BucketNameCatalog
@@ -283,6 +305,17 @@ fn scope(purpose: ScopePurpose, n: u8) -> MetadataScope {
     if purpose == ScopePurpose::TenantCreate {
         return tenant_create::create_scope();
     }
+    // (S85) the binding state scope always names its bucket and binding, as its product constructor builds it
+    if purpose == ScopePurpose::BindingState {
+        return MetadataScope::for_binding_state(
+            tenant(),
+            ns(n),
+            BucketId::from_bytes([3; 16]).unwrap(),
+            nv_stx_types::id::BindingId::from_bytes([0xB1; 16]).unwrap(),
+            nv_stx_types::id::CommitId::from_bytes([0xC2; 16]).unwrap(),
+            deadline(),
+        );
+    }
     // (S3.6 slice 1b) the namespace create's scope, as its product constructor builds it
     if purpose == ScopePurpose::NamespaceCreate {
         return namespace_create::create_scope(n);
@@ -296,6 +329,73 @@ fn scope(purpose: ScopePurpose, n: u8) -> MetadataScope {
             ns(n),
             deadline(),
         );
+    }
+    // (S4.20 P1b-1) a provider's commit always names its consumer and its table row's families, as its product
+    // constructor does
+    if purpose == ScopePurpose::ProviderOwnedRecords {
+        return MetadataScope::for_test_provider_owned_records(
+            nv_stx_types::NamespaceScope {
+                tenant: tenant(),
+                namespace: ns(n),
+            },
+            CommitId::from_bytes([0x47; 16]).unwrap(),
+            OWN,
+            &[0x14, 0x15, 0x16, 0x1A],
+            deadline(),
+        )
+        .unwrap();
+    }
+    // (S4.20 P1b-3a) a provider's read always names its (provider, origin) row's families, as its product constructor
+    // does
+    if purpose == ScopePurpose::ProviderOwnedRead {
+        return MetadataScope::for_test_provider_owned_read(
+            nv_stx_types::NamespaceScope {
+                tenant: tenant(),
+                namespace: ns(n),
+            },
+            &[0x14, 0x16],
+            deadline(),
+        )
+        .unwrap();
+    }
+    // (S4.20 P1b-2a) a registration always names its pinned consumer, as its product constructor does
+    if purpose == ScopePurpose::OutboxConsumerRegister {
+        return MetadataScope::for_test_outbox_consumer_register(
+            nv_stx_types::NamespaceScope {
+                tenant: tenant(),
+                namespace: ns(n),
+            },
+            CommitId::from_bytes([0x49; 16]).unwrap(),
+            OWN,
+            deadline(),
+        )
+        .unwrap();
+    }
+    // (S3.9 slice 5b B2) the mint's scope always carries its pins, as its product constructor builds it from a feed page
+    if purpose == ScopePurpose::JobRequestedMint {
+        let page = MetadataScope::for_grant_test(
+            tenant(),
+            ns(n),
+            ScopePurpose::FeedDelivery,
+            Some(OWN),
+            deadline(),
+        );
+        return MetadataScope::for_job_requested_mint(
+            &page,
+            crate::authority::JobMintPins {
+                event: OutboxEventKey {
+                    partition: 0,
+                    commit_order: 9,
+                    event: OutboxEventId::from_bytes([0xE9; 16]).unwrap(),
+                },
+                job: job_id(),
+                principal: nv_stx_types::id::PrincipalId::from_bytes([0x5A; 16]).unwrap(),
+                session: nv_stx_types::id::CredentialId::from_bytes([0x5E; 16]).unwrap(),
+                grant: nv_stx_types::id::DestinationGrantId::from_bytes([0x44; 16]).unwrap(),
+            },
+            nv_stx_types::id::CommitId::from_bytes([0x78; 16]).unwrap(),
+        )
+        .unwrap();
     }
     let consumer = (purpose == ScopePurpose::FeedDelivery).then_some(OWN);
     MetadataScope::for_grant_test(tenant(), ns(n), purpose, consumer, deadline())
@@ -338,6 +438,7 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
                 for (purpose, allows) in [
                     (ScopePurpose::BucketOwnershipAdmin, BUCKET_OWNERSHIP_ALLOWS),
                     (ScopePurpose::FeedDelivery, FEED_DELIVERY_ALLOWS),
+                    (ScopePurpose::JobRequestAdmin, JOB_REQUEST_ALLOWS),
                     (ScopePurpose::LbAdapter, LB_METER_ALLOWS),
                     (ScopePurpose::MeteringReconcile, METERING_RECONCILE_ALLOWS),
                     (
@@ -345,14 +446,17 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
                         NAMESPACE_PROFILE_ALLOWS,
                     ),
                     (ScopePurpose::BindingAdmin, BINDING_ADMIN_ALLOWS),
+                    (ScopePurpose::BindingState, BINDING_STATE_ALLOWS),
                     (ScopePurpose::OutboxScan, OUTBOX_SCAN_ALLOWS),
                     (ScopePurpose::RoleBindingAdmin, ROLE_BINDING_ALLOWS),
                 ] {
                     let admin_reads = domain == DomainClass::Administrative
                         && match purpose {
+                            // (5b review HIGH) a job request's owner check reads the same two rows
                             ScopePurpose::BucketOwnershipAdmin
                             | ScopePurpose::NamespaceProfileAdmin
-                            | ScopePurpose::RoleBindingAdmin => {
+                            | ScopePurpose::RoleBindingAdmin
+                            | ScopePurpose::JobRequestAdmin => {
                                 NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS.contains(&(family, op))
                             }
                             ScopePurpose::BindingAdmin => {
@@ -369,9 +473,15 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
                     );
                     allowed += usize::from(want);
                 }
+                // (S4.10b2-1, nv-stx's condition 6) the one exception: a SecurityDomainRegistration 0xC3 write,
+                // delete or range read is purpose 59's alone; an unrestricted purpose keeps its point get
+                let sdr_only = domain == DomainClass::Namespace
+                    && family == FAMILY_SECURITY_DOMAIN_REGISTRATION
+                    && op != Get;
                 for purpose in UNRESTRICTED {
-                    assert!(
+                    assert_eq!(
                         family_admitted(purpose, domain, family, op),
+                        !sdr_only,
                         "PRESERVE {purpose:?} {domain:?} {family:#04x} {op:?}"
                     );
                 }
@@ -381,14 +491,16 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
     // the two lists, exactly once each: nothing outside them was admitted
     assert_eq!(
         allowed,
-        3 * NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS.len()
+        4 * NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS.len()
             + BUCKET_OWNERSHIP_ALLOWS.len()
             + FEED_DELIVERY_ALLOWS.len()
+            + JOB_REQUEST_ALLOWS.len()
             + LB_METER_ALLOWS.len()
             + METERING_RECONCILE_ALLOWS.len()
             + NAMESPACE_PROFILE_ALLOWS.len()
             + BINDING_ADMIN_ALLOWS.len()
             + BINDING_ADMIN_ADMIN_DOMAIN_ALLOWS.len()
+            + BINDING_STATE_ALLOWS.len()
             + OUTBOX_SCAN_ALLOWS.len()
             + ROLE_BINDING_ALLOWS.len()
     );
@@ -1645,6 +1757,7 @@ every_purpose! {
     BackupRead,
     BackupTicket,
     BindingAdmin,
+    BindingState,
     BudgetGrantAdmin,
     BucketAdmin,
     BucketIntegrityAdmin,
@@ -1664,6 +1777,8 @@ every_purpose! {
     IngressGroups,
     IngressGroupsWrite,
     InstallationAdmin,
+    JobRequestAdmin,
+    JobRequestedMint,
     KeyRewrapAdmin,
     LbAdapter,
     LimitsAdmin,
@@ -1673,9 +1788,12 @@ every_purpose! {
     NamespaceAuthzRead,
     NamespaceProfileAdmin,
     ObjectIo,
+    OutboxConsumerRegister,
     OutboxScan,
     ParityScrub,
     PrincipalAdmin,
+    ProviderOwnedRead,
+    ProviderOwnedRecords,
     Restore,
     RestoreAdmin,
     RetireCensus,
@@ -1688,6 +1806,8 @@ every_purpose! {
     TimePolicyWrite,
     NamespaceCreate,
     ProtectionCensus,
+    ProtectionAudit,
+    SecurityDomainRegistrationAdmin,
 }
 
 /// KMS 2e (ii-a1), nv-stx5's ask (a): CP-019's `TikvTxn::current_namespace_profile` (the one 0xC0 read, CreateBucket's
@@ -2145,6 +2265,10 @@ mod admin_audit;
 #[path = "tests_binding_admin.rs"]
 mod binding_admin;
 
+// (S85) the BindingState (53) scope: its binding's 0x85 rows, its 0x80 Active check, its writes and its deadline
+#[path = "tests_binding_state.rs"]
+mod binding_state;
+
 // (S1.18 issuer) the ClusterAccountLookup and ClusterSessionIssue tables and their exact-key rule
 #[path = "tests_cluster_issue.rs"]
 mod cluster_issue;
@@ -2177,6 +2301,10 @@ mod retire_census;
 #[path = "tests_protection_census.rs"]
 mod protection_census;
 
+// (S4.32 S6r PR C, purpose 58, XO ruling option 1) the ProtectionAudit scope's one audit event
+#[path = "tests_protection_audit.rs"]
+mod protection_audit;
+
 // (S4.19 T1 slice 3, purpose 42, C1-C3) the TenantInventoryRead scope
 #[path = "tests_inventory.rs"]
 mod inventory;
@@ -2205,6 +2333,14 @@ mod feed_audit;
 #[path = "tests_namespace_authz.rs"]
 mod namespace_authz;
 
+// (S3.9 slice 5) the JobRequestAdmin scope (purpose 43) and the job.requested producer rule
+#[path = "tests_job_request.rs"]
+mod job_request;
+
+// (S3.9 slice 5b B2) the JobRequestedMint scope (purpose 45)
+#[path = "tests_job_mint.rs"]
+mod job_mint;
+
 // (S4.7 slice 5) the RoleBindingAdmin scope (purpose 26)
 #[path = "tests_role_binding.rs"]
 mod role_binding;
@@ -2224,6 +2360,9 @@ mod s58_reads;
 // (q143 PR 3) the BucketIntegrityAdmin scope (purpose 36)
 #[path = "tests_bucket_integrity.rs"]
 mod bucket_integrity;
+// (S4.10b2-1) the SecurityDomainRegistrationAdmin scope (purpose 59)
+#[path = "tests_security_domain_registration.rs"]
+mod security_domain_registration;
 // (S5.8 slice 2) the IngressGroupsWrite (46) scope and the product AdminAudit scope of the system's stream
 #[path = "tests_s58_writes.rs"]
 pub(super) mod s58_writes;
@@ -2236,6 +2375,18 @@ mod limits_tenant;
 // AdminIdempotency 0x0B and the System T2 append
 #[path = "tests_system_grant.rs"]
 mod system_grant;
+
+// (S4.20 P1b-1) the ProviderOwnedRecords scope (purpose 47): its families, write kinds, namespace and own cursor
+#[path = "tests_provider_owned.rs"]
+mod provider_owned;
+
+// (S4.20 P1b-3a) the ProviderOwnedRead scope (purpose 50): point gets and lead-bounded range reads of its row's families
+#[path = "tests_provider_owned_read.rs"]
+mod provider_owned_read;
+
+// (S4.20 P1b-2a) the OutboxConsumerRegister scope (purpose 49): insert-if-absent of its own consumer's fresh rows only
+#[path = "tests_consumer_register.rs"]
+mod consumer_register;
 
 // (S3.6 slice 1a) the tenant create's scope: its actor's system-home 0x04, the System 0x06 rows, the new tenant's 0x01
 // and root 0x04, the system name index 0x02, its AdminIdempotency 0x0B and the System T2 append
@@ -2308,6 +2459,10 @@ fn s412b_parity_scrub_and_the_scrub_operations_are_paired_both_ways() {
     // harness: every other purpose was tried with both operations
     assert_eq!(refused, 2 * (EVERY_PURPOSE.len() - 1));
 }
+
+// S4.18 T5-1b: the export-read scope is read-only by enforcement (nv-stx's C1-C3)
+#[path = "tests_export_read.rs"]
+mod export_read;
 
 // S4.19 T3: the BudgetGrantAdmin gate and the LimitsAdmin install (nv-stx5's C5)
 #[path = "tests_budget_grant.rs"]

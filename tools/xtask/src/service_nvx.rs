@@ -51,6 +51,16 @@ pub struct Role {
     /// trusted worker launcher, which the worker template execs from `roles/storage/active/bin/`. A release of a role
     /// that names one is refused without it.
     pub launcher: Option<&'static str>,
+    /// The role's `sysusers.d` fragment, byte for byte the shipped `packaging/<role>/sysusers.d/` file, packed as
+    /// `core_layout::RELEASE_ROLE_SYSUSERS` 0444: the role account `nv-stx-helper`'s InstallRelease checks against its
+    /// compiled `ROLE_ACCOUNTS` row and applies (the XO's q134, EX-D0-08). Only a data-service role with a row carries
+    /// one; `None` for every other.
+    pub sysusers: Option<&'static [u8]>,
+    /// The role's `tmpfiles.d` fragment, byte for byte the shipped `packaging/<role>/tmpfiles.d/` file, packed as
+    /// `core_layout::RELEASE_ROLE_TMPFILES` 0444: the role directories `nv-stx-helper` checks against its compiled
+    /// `ROLE_TMPFILES` row and creates at InstallRelease and before each start of the role (EX-D0-08 PR 2; nv-stx3's
+    /// ruling Q5). Only a data-service role with a row carries one; `None` for every other.
+    pub tmpfiles: Option<&'static [u8]>,
 }
 
 /// The roles `package-service` packages (SEAM-19 §3.2's process table: kind, class, entrypoint and unit). kms is the
@@ -75,6 +85,8 @@ pub const ROLES: [Role; 5] = [
             include_bytes!("../../../packaging/kms/systemd/nv-stx-kms.service"),
         )),
         launcher: None,
+        sysusers: None,
+        tmpfiles: None,
     },
     Role {
         name: "storage",
@@ -87,6 +99,12 @@ pub const ROLES: [Role; 5] = [
             include_bytes!("../../../packaging/storage/systemd/nv-stx-storage.service"),
         )),
         launcher: Some("nv-stx-worker-launch"),
+        sysusers: Some(include_bytes!(
+            "../../../packaging/storage/sysusers.d/nv-stx-storage.conf"
+        )),
+        tmpfiles: Some(include_bytes!(
+            "../../../packaging/storage/tmpfiles.d/nv-stx-storage.conf"
+        )),
     },
     Role {
         name: "lb",
@@ -99,6 +117,12 @@ pub const ROLES: [Role; 5] = [
             include_bytes!("../../../packaging/lb/systemd/nv-stx-lb.service"),
         )),
         launcher: None,
+        sysusers: Some(include_bytes!(
+            "../../../packaging/lb/sysusers.d/nv-stx-lb.conf"
+        )),
+        tmpfiles: Some(include_bytes!(
+            "../../../packaging/lb/tmpfiles.d/nv-stx-lb.conf"
+        )),
     },
     Role {
         name: "verifier",
@@ -111,6 +135,8 @@ pub const ROLES: [Role; 5] = [
             include_bytes!("../../../packaging/verifier/systemd/nv-stx-verifier.service"),
         )),
         launcher: None,
+        sysusers: None,
+        tmpfiles: None,
     },
     Role {
         name: "console",
@@ -126,11 +152,20 @@ pub const ROLES: [Role; 5] = [
             include_bytes!("../../../packaging/console/systemd/nv-stx-console.service"),
         )),
         launcher: None,
+        sysusers: None,
+        tmpfiles: None,
     },
 ];
 
 /// Where the unit file sits in the release (the path `nv-stx-helper`'s role tests lay out).
 pub const UNIT_DIR: &str = "units";
+/// Where a role's `sysusers.d` fragment ([`Role::sysusers`]) sits in the release: `nv_stx_config::core_layout::
+/// RELEASE_ROLE_SYSUSERS`, the one path `nv-stx-helper`'s InstallRelease reads it from (spelled out here, as the
+/// helper's tests spell it out, since xtask does not link `nv-stx-config`).
+pub const ROLE_SYSUSERS_PATH: &str = "share/sysusers.d/nv-stx-role.conf";
+/// Where a role's `tmpfiles.d` fragment ([`Role::tmpfiles`]) sits in the release: `nv_stx_config::core_layout::
+/// RELEASE_ROLE_TMPFILES`, spelled out for the same reason.
+pub const ROLE_TMPFILES_PATH: &str = "share/tmpfiles.d/nv-stx-role.conf";
 /// The configless descriptor, as `package-core` packs it.
 pub const CONFIG_PATH: &str = "share/config.schema.json";
 /// The configless descriptor's bytes (also `package-profile`'s).
@@ -345,6 +380,23 @@ pub fn assemble(
     let mut files = vec![(entry_path, FileMode::Executable, d.binary.clone())];
     if let Some((_, path, text)) = unit {
         files.push((path, FileMode::ReadOnly, text.to_vec()));
+    }
+    // SEAM-19 INV-DEP-12: the role's account fragment, 0444, which the helper's InstallRelease checks line by line
+    // against its compiled row before it applies it
+    if let Some(text) = role.sysusers {
+        files.push((
+            ROLE_SYSUSERS_PATH.to_owned(),
+            FileMode::ReadOnly,
+            text.to_vec(),
+        ));
+    }
+    // SEAM-19 INV-DEP-12: the role's directories fragment, 0444, likewise checked line by line before it is applied
+    if let Some(text) = role.tmpfiles {
+        files.push((
+            ROLE_TMPFILES_PATH.to_owned(),
+            FileMode::ReadOnly,
+            text.to_vec(),
+        ));
     }
     files.extend([
         (

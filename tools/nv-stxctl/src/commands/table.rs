@@ -311,8 +311,10 @@ pub(crate) const COMMANDS: &[Command] = &[
     offline(
         "schema",
         &["schema"],
-        &[],
-        "Print this document: every command, its arguments, transport and operations (no endpoint, no network).",
+        // S2.19 slice 3: the skill's command index instead of the document
+        &[Arg::opt("--format", "schema_format")],
+        "Print this document: every command, its arguments, transport and operations (no endpoint, no network); \
+         --format skill-index prints the nv-stxctl skill's markdown command index instead.",
     ),
     // --- the node's agent.mgmt (SEAM-17 §3.24.1) ---
     node(
@@ -823,6 +825,22 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[CLUSTER, Arg::req("--tenant", "tenant_id")],
         "A tenant's users.",
     ),
+    // S3.9 slice 5 (API-P04): one job.requested job of one exact version; the tenant is the session's
+    cluster(
+        "job.reprocess",
+        &["job", "reprocess"],
+        &[R("namespaces.jobs.create")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--bucket-id", "bucket_id"),
+            Arg::req("--object-key", "object_key"),
+            Arg::req("--version-id", "version_id"),
+            KEY,
+        ],
+        "Queues one job.requested job that reprocesses the exact object version (null: the null version, never the \
+         latest); a version you cannot read answers as missing.",
+    ),
     // S2.19 slice C18: the tenant user's create and the namespace's key reads, cluster authority only
     cluster(
         "user.create",
@@ -856,6 +874,35 @@ pub(crate) const COMMANDS: &[Command] = &[
             Arg::pos("key_id"),
         ],
         "One key lineage of the namespace and its versions' states (metadata only; namespace.key-admin).",
+    ),
+    // S2.19: the namespace key changes, cluster authority only, each under the caller's own key (never generated)
+    cluster(
+        "namespace.keys.rotate",
+        &["namespace", "keys", "rotate"],
+        &[R("namespaces.keys.rotate")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::pos("key_id"),
+            Arg::req("--idempotency-key", "idempotency_key_required"),
+        ],
+        "Rotates one key lineage of the namespace: its next version becomes Active and the previous one DecryptOnly \
+         (namespace.key-admin; the key is required, so a rerun replays the first rotation).",
+    ),
+    cluster(
+        "namespace.keys.revoke",
+        &["namespace", "keys", "revoke"],
+        &[R("namespaces.keys.revoke")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::pos("key_id"),
+            Arg::req("--key-version", "key_version"),
+            Arg::req("--reason", "key_revocation_reason"),
+            Arg::req("--idempotency-key", "idempotency_key_required"),
+        ],
+        "Revokes one version of a key lineage of the namespace; every later lease of it is refused \
+         (namespace.key-admin; the key is required, so a rerun replays the first revocation).",
     ),
     // S2.19 slice C19: the tenant create, the namespace's restores and a binding field's option query, cluster
     // authority only
@@ -1415,6 +1462,23 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[CLUSTER, Arg::req("--namespace", "namespace_id")],
         "A namespace's metrics (Prometheus text), or `not recorded (recorder cap)`.",
     ),
+    // S4.20 P1b-3c1: one namespace's metered usage, cluster authority only (SEAM-25 §3.25)
+    cluster(
+        "usage.metered",
+        &["usage", "metered"],
+        &[R("tenants.billing.usage.get")],
+        &[
+            CLUSTER,
+            Arg::req("--tenant", "tenant_id"),
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--from", "epoch_ms"),
+            Arg::req("--to", "epoch_ms"),
+            Arg::opt("--meter", "meter_id"),
+            Arg::opt("--after", "usage_cursor"),
+            Arg::opt("--limit", "usage_limit"),
+        ],
+        "A namespace's metered usage: one line per row with its interval state, then its gaps and the watermark; the next cursor on stderr.",
+    ),
     // S2.19 slice 11: the namespace's security profile and role bindings, cluster authority only (CP-023 judges each)
     cluster(
         "namespace.security-profile.set",
@@ -1696,6 +1760,22 @@ pub(crate) const COMMANDS: &[Command] = &[
         ],
         "Changes a tenant user's grants in 1 to 64 namespaces with the file's UserLimitsPatch (the tenant root only).",
     ),
+    // S2.19: a tenant's and a namespace's usage, cluster authority only (CP-023 judges the caller, CP-019 counts)
+    cluster(
+        "tenant.usage.show",
+        &["tenant", "usage", "show"],
+        &[R("tenants.usage.get")],
+        &[CLUSTER, Arg::req("--tenant", "tenant_id")],
+        "A tenant's usage, the sum of its namespaces' (coverage partial: the sums are a lower bound); no ETag.",
+    ),
+    cluster(
+        "namespace.usage.show",
+        &["namespace", "usage", "show"],
+        &[R("namespaces.usage.get")],
+        &[CLUSTER, Arg::req("--namespace", "namespace_id")],
+        "A namespace's usage per dimension and per bucket owner (coverage partial: the sums are a lower bound); no \
+         ETag.",
+    ),
     // S2.19 slice 16: the cluster's trusted-time policy, a bucket's integrity setting and a namespace's backup
     // policies, cluster authority only (CP-023, CP-005 and storage judge each)
     cluster(
@@ -1741,6 +1821,22 @@ pub(crate) const COMMANDS: &[Command] = &[
             KEY,
         ],
         "Sets or clears one bucket's \"requires whole SHA-256\" setting from the file's document, at its revision.",
+    ),
+    // S2.19 (S4.19 gap, XO 21 November): a bucket's owner transfer within its namespace, cluster authority only
+    cluster(
+        "bucket.ownership.transfer",
+        &["bucket", "ownership", "transfer"],
+        &[R("namespaces.buckets.ownership.transfer")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--bucket-id", "bucket_id"),
+            Arg::req("--new-owner", "principal_id"),
+            Arg::req("--if-match", "bucket_policy_generation"),
+            KEY,
+        ],
+        "Transfers one bucket to another principal of its namespace at the bucket's policy generation (the bucket's \
+         owner or a namespace.admin; the owner level and usage move with it).",
     ),
     cluster(
         "namespace.backup-policies.create",
@@ -1802,6 +1898,34 @@ pub(crate) const COMMANDS: &[Command] = &[
         ],
         "One backup checkpoint's state, sequence, kind and barrier.",
     ),
+    // S2.19: the namespace export and its state, cluster authority only
+    cluster(
+        "namespace.backups.export",
+        &["namespace", "backups", "export"],
+        &[R("namespaces.backups.export")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::pos("checkpoint_id"),
+            KEY,
+        ],
+        "Exports the namespace's current objects as a signed logical package under the accepted checkpoint's policy \
+         destination (the tenant root only); the answer names the export, which `namespace backups exports show` \
+         follows.",
+    ),
+    cluster(
+        "namespace.backups.exports.show",
+        &["namespace", "backups", "exports", "show"],
+        &[R("namespaces.backups.exports.get")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::pos("checkpoint_id"),
+            Arg::pos("export_id"),
+        ],
+        "One export's state (open, completed or failed), package root and, once completed, its manifest digest and \
+         counts (the tenant root only).",
+    ),
     cluster(
         "tenant.plugin-installations.create",
         &["tenant", "plugin-installations", "create"],
@@ -1832,6 +1956,74 @@ pub(crate) const COMMANDS: &[Command] = &[
             Arg::pos("installation_id"),
         ],
         "One plugin installation of the tenant, with its generation as the ETag (the tenant root only).",
+    ),
+    // S2.19 tenant verbs: five operations that were reachable through `api call` only, cluster authority only
+    cluster(
+        "tenant.plugin-installations.enable",
+        &["tenant", "plugin-installations", "enable"],
+        &[R("tenants.plugin_installations.enable")],
+        &[
+            CLUSTER,
+            Arg::req("--tenant", "tenant_id"),
+            Arg::pos("installation_id"),
+            KEY,
+        ],
+        "Enables one plugin installation of the tenant; its generation after the change (the tenant root only).",
+    ),
+    cluster(
+        "tenant.plugin-installations.disable",
+        &["tenant", "plugin-installations", "disable"],
+        &[R("tenants.plugin_installations.disable")],
+        &[
+            CLUSTER,
+            Arg::req("--tenant", "tenant_id"),
+            Arg::pos("installation_id"),
+            KEY,
+        ],
+        "Disables one plugin installation of the tenant; its generation after the change (the tenant root only).",
+    ),
+    cluster(
+        "namespace.create",
+        &["namespace", "create"],
+        &[R("tenants.namespaces.create")],
+        &[
+            CLUSTER,
+            Arg::req("--tenant", "tenant_id"),
+            Arg::pos("namespace_name"),
+            KEY,
+        ],
+        "Creates a namespace in the tenant (a system super administrator only); the namespace ID is the storage \
+         kernel's.",
+    ),
+    cluster(
+        "user.s3-credentials.create",
+        &["user", "s3-credentials", "create"],
+        &[R("tenants.users.s3_credentials.create")],
+        &[
+            CLUSTER,
+            Arg::req("--tenant", "tenant_id"),
+            Arg::req("--user", "principal_id"),
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--secret-out", "new_file"),
+            KEY,
+        ],
+        "Adds an S3 credential for a tenant user in a namespace of the tenant (a system super administrator only); \
+         the secret goes only to --secret-out, a new 0600 file in the s3 --credentials form, and is never printed.",
+    ),
+    cluster(
+        "user.s3-credentials.revoke",
+        &["user", "s3-credentials", "revoke"],
+        &[R("tenants.users.s3_credentials.revoke")],
+        &[
+            CLUSTER,
+            Arg::req("--tenant", "tenant_id"),
+            Arg::req("--user", "principal_id"),
+            Arg::req("--namespace", "namespace_id"),
+            Arg::pos("credential_id"),
+            KEY,
+        ],
+        "Revokes one S3 credential of a tenant user (a system super administrator only); the same answer for a \
+         credential already revoked.",
     ),
     node(
         "logout",
@@ -3994,6 +4186,12 @@ pub(crate) const VALUES: &[Value] = &[
         "bk_00000000000000000000000001",
     ),
     v("bucket_name", "a bucket name", "photos"),
+    v(
+        "bucket_policy_generation",
+        "a bucket's policy generation (bucket integrity show's revision, its ETag r<n> without the r), a decimal, at \
+         least 1",
+        "1",
+    ),
     v("build_profile", "dev or release", "dev"),
     v("bundle_label", "a bundle label", "repro-1"),
     v("bytes", "a size in bytes, a decimal", "1024"),
@@ -4029,6 +4227,11 @@ pub(crate) const VALUES: &[Value] = &[
     ),
     v("content_type", "a media type", "text/plain"),
     v("count", "a non-negative decimal", "1"),
+    v(
+        "credential_id",
+        "an S3 credential ID (cr_…)",
+        "cr_00000000000000000000000001",
+    ),
     v(
         "cursor",
         "a cursor the previous page printed, at most 256 of [A-Za-z0-9_-]",
@@ -4075,7 +4278,13 @@ pub(crate) const VALUES: &[Value] = &[
         "an artifact digest, sha256: and 64 lowercase hex digits",
         "sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
     ),
+    v("epoch_ms", "epoch milliseconds, a decimal", "1790812800000"),
     v("event_count", "baseline events, 1..=1000 (default 10)", "5"),
+    v(
+        "export_id",
+        "a namespace export ID (xp_…)",
+        "xp_00000000000000000000000001",
+    ),
     v("facet", "a search facet field", "content_type"),
     v(
         "failpoint",
@@ -4169,6 +4378,12 @@ pub(crate) const VALUES: &[Value] = &[
         "ik_0123456789ABCDEFGHJKMNPQRS",
     ),
     v(
+        "idempotency_key_required",
+        "an Idempotency-Key, 16-128 of [A-Za-z0-9._~-]; required and never generated, so a rerun with the same key \
+         replays the first answer",
+        "ik_0123456789ABCDEFGHJKMNPQRS",
+    ),
+    v(
         "import_timeout",
         "the import's wait in whole seconds, 1..=86400 (default 1800)",
         "60",
@@ -4212,6 +4427,17 @@ pub(crate) const VALUES: &[Value] = &[
         "ky_00000000000000000000000001",
     ),
     v("key_prefix", "an object key prefix", "docs/"),
+    v(
+        "key_revocation_reason",
+        "a key revocation reason: security_incident, key_compromised, admission_revoked, namespace_suspended, \
+         member_removed, policy_change or operator_request",
+        "operator_request",
+    ),
+    v(
+        "key_version",
+        "a key lineage's version (namespace keys show's version), a decimal, at least 1",
+        "1",
+    ),
     v("label", "a label key=value", "site=lab1"),
     v("label_filter", "a label filter key:value", "site:lab1"),
     v("legal_hold_status", "ON or OFF", "ON"),
@@ -4246,6 +4472,11 @@ pub(crate) const VALUES: &[Value] = &[
         "1",
     ),
     v(
+        "meter_id",
+        "a meter ID of the base catalogue",
+        "requests.read",
+    ),
+    v(
         "milliseconds",
         "a duration in milliseconds, a decimal",
         "60000",
@@ -4254,6 +4485,11 @@ pub(crate) const VALUES: &[Value] = &[
         "namespace_id",
         "a namespace ID (ns_…)",
         "ns_00000000000000000000000001",
+    ),
+    v(
+        "namespace_name",
+        "a namespace name, 1-63 of [a-z0-9-] starting and ending with a letter or digit",
+        "photos-prod",
     ),
     v(
         "namespace_role",
@@ -4410,6 +4646,12 @@ pub(crate) const VALUES: &[Value] = &[
     v("run_seconds", "whole seconds, 1..=1800", "15"),
     v("s3_endpoint", "<host>:<port>", "s3.example:9443"),
     v("scenario", "a scenario code/name", "mgt/login"),
+    v(
+        "schema_format",
+        "schema's output: skill-index, the nv-stxctl skill's markdown command index (without --format, the JSON \
+         document)",
+        "skill-index",
+    ),
     v("seconds", "whole seconds, at least 1", "600"),
     s(
         "secret_fd",
@@ -4502,6 +4744,12 @@ pub(crate) const VALUES: &[Value] = &[
     ),
     v("trust_anchor", "a trust anchor name", "nv-stx-dev-root"),
     v("unit", "a systemd unit", "nv-stx-agent.service"),
+    v(
+        "usage_cursor",
+        "the lowercase-hex cursor the previous page printed",
+        "0a1b",
+    ),
+    v("usage_limit", "rows per page, 1..=256 (default 100)", "10"),
     v(
         "upgrade_id",
         "an upgrade's operation ID (op_…)",
@@ -4673,6 +4921,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ),
     ("namespaces.role_bindings.create", "RoleBindingView"),
     ("namespaces.role_bindings.revoke", "RoleBindingView"),
+    ("namespaces.jobs.create", "JobView"),
     ("namespaces.keys.rewrap", "KeyRewrapStepResult"),
     ("namespaces.backup_policies.create", "BackupPolicyCreated"),
     (
@@ -4701,6 +4950,10 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("namespaces.keys.rotate", "KeyChanged"),
     ("namespaces.keys.revoke", "KeyChanged"),
     (
+        "namespaces.keys.security_domains.register",
+        "SecurityDomainRegistered",
+    ),
+    (
         "namespaces.observability.racks.sessions.create",
         "RacksSessionTicket",
     ),
@@ -4725,6 +4978,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "TenantInstallationList",
     ),
     ("tenants.usage.get", "UsageView"),
+    ("tenants.billing.usage.get", "BillingUsageView"),
     ("tenants.get", "TenantView"),
     ("tenants.list", "TenantList"),
     ("namespaces.buckets.get", "BucketView"),

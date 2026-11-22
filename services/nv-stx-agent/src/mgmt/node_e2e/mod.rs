@@ -6,7 +6,9 @@
 //!   later slice adds rows, not functions.
 //! - **ALLOW**: exit 0, and the envelope's `result` equals the body the test's own pinned client gets for the same
 //!   request ([`stack::NodeStack::ask`]; method and path from the operation's registry row, never the CLI's builders),
-//!   `operation` names the row's operation, and `http_status` is the oracle's.
+//!   `operation` names the row's operation, and `http_status` is the oracle's. Two ALLOWs cannot ask the same request
+//!   after the CLI's (plan slice 15 part (i), [`Oracle`]): the declarative `system observability apply`
+//!   ([`run_declarative`]) and `plugins uploads delete` ([`run_gone`]).
 //! - **DENY**: the exit code `schemas/errors/cli-exit-codes.v1.toml` gives the kind ([`stack::exit_for`]), `error.kind`
 //!   is that kind, and `error.problem` is the problem the oracle gets for the same request with the same credential
 //!   (request ID aside).
@@ -21,7 +23,10 @@
 //!   whose ALLOW needs a state this stack cannot reach has its DENY rows only and an [`OWED_ALLOW`] entry naming why.
 //!   The local-socket verbs are [`LOCAL_VERBS`] (`agent.mgmt.local`, `agent.recovery.local` and `agent.admin.local`,
 //!   driven by the socket tests), each with its ALLOW driven or owed; a verb with no row at all (the S3-served
-//!   destination grants, identity mappings and folder security, `plugins import-dir`) is an [`OWED_VERBS`] entry.
+//!   destination grants, identity mappings and folder security, `plugins import-dir`) is an [`OWED_VERBS`] entry: why it
+//!   is owed, or (the nine S3-served verbs, XO ruling (D) of 22 November 2026) the tier-B scenario that holds its rows
+//!   and that scenario's counted run ([`Owed::Elsewhere`]): its PLANNED register row until the run lands, then its
+//!   passing run record under `evidence/runs/`, each checked against the tree.
 //!   [`every_backfill_verb_has_rows_or_an_owed_entry`] holds all of it to the shipping CLI's own command table
 //!   (`nv-stxctl schema`): a typed verb of these families with neither rows nor an owed entry fails it.
 #![allow(
@@ -63,11 +68,24 @@ const UPLOAD_KEY: &str = "ik_nodee2euploaddeny0000001";
 const STAGED_DIGEST: &str =
     "sha256:2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881";
 
+/// How an ALLOW row's oracle is asked (S2.19 plan slice 15 part (i) adds the two that are not the same request).
+#[derive(Clone, Copy, Debug)]
+enum Oracle {
+    /// The same request, after the CLI's: `result` is its body ([`run_case`]).
+    Same,
+    /// A declarative write: read, the CLI's write, the identical write replayed, read back, and a re-apply that
+    /// changes nothing ([`run_declarative`]).
+    Declarative,
+    /// A delete: a fresh session the oracle sees before, gone after, a twin session the oracle deletes itself for the
+    /// status and body, and the shared session untouched ([`run_gone`]).
+    Gone,
+}
+
 /// What a row expects.
 #[derive(Clone, Copy, Debug)]
 enum Expect {
-    /// Exit 0, `result` the oracle's body.
-    Allow,
+    /// Exit 0, and `result` as the oracle says.
+    Allow(Oracle),
     /// Refused with this error kind.
     Deny(&'static str),
 }
@@ -83,12 +101,7 @@ struct Case {
 }
 
 const fn allow(op: &'static str, argv: &'static [&'static str]) -> Case {
-    Case {
-        op,
-        argv,
-        who: Who::Admin,
-        expect: Expect::Allow,
-    }
+    allow_by(op, argv, Oracle::Same)
 }
 
 /// An ALLOW row run as `who` (a row whose roles admit more than `node.admin`).
@@ -97,7 +110,17 @@ const fn allow_as(op: &'static str, argv: &'static [&'static str], who: Who) -> 
         op,
         argv,
         who,
-        expect: Expect::Allow,
+        expect: Expect::Allow(Oracle::Same),
+    }
+}
+
+/// An ALLOW row of `node.admin` whose oracle is `oracle`.
+const fn allow_by(op: &'static str, argv: &'static [&'static str], oracle: Oracle) -> Case {
+    Case {
+        op,
+        argv,
+        who: Who::Admin,
+        expect: Expect::Allow(oracle),
     }
 }
 
@@ -286,6 +309,8 @@ const OBS_APPLY: &[&str] = &[
 
 /// S2.19 plan slice 15: the five `system observability` verbs (node.admin only). `show` and `get` are the same read;
 /// `apply` reads first and is refused there, so its DENY rows are the refusal the write route gives the same caller.
+/// Its ALLOW (part (i)) is declarative ([`run_declarative`]) and runs last: it stores the configuration the reads
+/// before it found absent.
 #[rustfmt::skip]
 const OBSERVABILITY: &[Case] = &[
     allow("system.observability.config.get", OBS_SHOW),
@@ -307,6 +332,7 @@ const OBSERVABILITY: &[Case] = &[
     deny("system.observability.config.update", OBS_APPLY, Who::Unknown, UNAUTH),
     deny("system.observability.config.update", OBS_APPLY, Who::Restricted, DENIED),
     deny("system.observability.config.update", OBS_APPLY, Who::Operator, DENIED),
+    allow_by("system.observability.config.update", OBS_APPLY, Oracle::Declarative),
 ];
 
 const DIAG_SHOW: &[&str] = &["system", "diagnostics", "show"];
@@ -324,11 +350,14 @@ const DIAGNOSTICS: &[Case] = &[
 const UPLOAD: &[&str] = &["plugins", "upload", "{nvx}"];
 const UPLOAD_SHOW: &[&str] = &["plugins", "uploads", "show", "{upload}"];
 const UPLOAD_DELETE: &[&str] = &["plugins", "uploads", "delete", "{upload}"];
+/// The ALLOW of `uploads delete`: `{fresh}` is a session [`run_gone`] reserves for this row alone.
+const UPLOAD_DELETE_FRESH: &[&str] = &["plugins", "uploads", "delete", "{fresh}"];
 const STAGED_SHOW: &[&str] = &["plugins", "staged", "show", STAGED_DIGEST];
 
 /// S2.19 plan slice 15: `plugins upload` and the upload-session and staged reads (node.admin only). `plugins upload`
 /// is refused at its reservation, so its DENY rows are the reservation's refusal; the `uploads delete` DENY rows run
-/// before `uploads show` reads the same session.
+/// before `uploads show` reads the same session. The `uploads delete` ALLOW (part (i)) deletes a session of its own
+/// ([`run_gone`]), never the shared one.
 #[rustfmt::skip]
 const UPLOADS: &[Case] = &[
     deny("system.plugin_packages.uploads.create", UPLOAD, Who::Unknown, UNAUTH),
@@ -337,6 +366,7 @@ const UPLOADS: &[Case] = &[
     deny("system.plugin_packages.uploads.delete", UPLOAD_DELETE, Who::Unknown, UNAUTH),
     deny("system.plugin_packages.uploads.delete", UPLOAD_DELETE, Who::Restricted, DENIED),
     deny("system.plugin_packages.uploads.delete", UPLOAD_DELETE, Who::Operator, DENIED),
+    allow_by("system.plugin_packages.uploads.delete", UPLOAD_DELETE_FRESH, Oracle::Gone),
     allow("system.plugin_packages.uploads.get", UPLOAD_SHOW),
     deny("system.plugin_packages.uploads.get", UPLOAD_SHOW, Who::Unknown, UNAUTH),
     deny("system.plugin_packages.uploads.get", UPLOAD_SHOW, Who::Restricted, DENIED),
@@ -352,19 +382,9 @@ const TABLES: &[&[Case]] = &[SYSTEM, NODE, ACCOUNTS, OBSERVABILITY, DIAGNOSTICS,
 /// S2.19 plan slice 15: the operations whose rows are DENY rows only, and why their ALLOW is owed (a later slice).
 const OWED_ALLOW: &[(&str, &str)] = &[
     (
-        "system.observability.config.update",
-        "`system observability apply` answers a declarative result (changed, diff), not one response body: it needs \
-         the declarative oracle (plan slice 13), not this row's",
-    ),
-    (
         "system.plugin_packages.uploads.create",
         "`plugins upload` exits 0 only on a verified upload: it needs a signed .nvx this stack's generic-host facts and \
          trust policy verify (the fixtures target the BF3 card facts)",
-    ),
-    (
-        "system.plugin_packages.uploads.delete",
-        "a DELETE with no Idempotency-Key: the oracle's identical request after the CLI's finds no session (404), so \
-         it needs a before/after oracle",
     ),
     (
         "system.plugin_packages.staged.get",
@@ -481,25 +501,154 @@ const LOCAL_VERBS: &[(&str, &str, Option<&str>)] = &[
     ),
 ];
 
-/// The verbs of the backfill's families with no row at all, and why (S2.19 plan slice 15).
-const OWED_VERBS: &[(&str, &str)] = &[
+/// Where a backfill verb with no row in this harness stands (S2.19 plan slice 15).
+#[derive(Debug, Clone, Copy)]
+enum Owed {
+    /// No row anywhere yet, and why.
+    Why(&'static str),
+    /// Rows elsewhere (XO ruling (D) of 22 November 2026): the tier-B `scenario` (a repo path) that drives the verb's
+    /// ALLOW and DENY rows, and where its counted run's evidence is ([`owed_elsewhere_refusal`] checks both against
+    /// the tree).
+    Elsewhere {
+        scenario: &'static str,
+        evidence: Evidence,
+    },
+}
+
+/// The counted run of an [`Owed::Elsewhere`] scenario.
+#[derive(Debug, Clone, Copy)]
+enum Evidence {
+    /// Not landed yet: the PLANNED row of `tests/benchmarks/m0/APPROVAL-REGISTER.md` (its `(row **<id>**` text) that
+    /// runs it. Never evidence: it says only that the run is planned in the register.
+    Pending { register_row: &'static str },
+    /// `evidence/runs/<dir>`, holding the scenario's own `run-record.json` (its `run_id` begins `<code>.<name>.` of
+    /// the scenario's header) with outcome `Pass` and every assertion passed.
+    Run(&'static str),
+}
+
+/// The verbs of the backfill's families with no row in this harness, and why or where their rows are.
+const OWED_VERBS: &[(&str, Owed)] = &[
     (
         "plugins.import-dir",
-        "needs a profile-bundle directory of verifiable .nvx files (as plugins upload)",
+        Owed::Why("needs a profile-bundle directory of verifiable .nvx files (as plugins upload)"),
     ),
-    ("grant.create", S3_OWED),
-    ("grant.revoke", S3_OWED),
-    ("s3.identity-mappings.set", S3_OWED),
-    ("s3.identity-mappings.show", S3_OWED),
-    ("s3.identity-mappings.delete", S3_OWED),
-    ("s3.identity-mappings.list", S3_OWED),
-    ("s3.folder-security.put", S3_OWED),
-    ("s3.folder-security.get", S3_OWED),
-    ("s3.folder-security.delete", S3_OWED),
+    ("grant.create", S3_ROWS),
+    ("grant.revoke", S3_ROWS),
+    ("s3.identity-mappings.set", S3_ROWS),
+    ("s3.identity-mappings.show", S3_ROWS),
+    ("s3.identity-mappings.delete", S3_ROWS),
+    ("s3.identity-mappings.list", S3_ROWS),
+    ("s3.folder-security.put", S3_ROWS),
+    ("s3.folder-security.get", S3_ROWS),
+    ("s3.folder-security.delete", S3_ROWS),
 ];
 /// Why a recovery session verb's ALLOW is owed: the stack has no recovery policy, so no session can be issued.
 const RECOVERY_SESSION: &str = "needs a recovery session (the recovery fixture)";
-const S3_OWED: &str = "S3-served by nv-stx-lb (SigV4), not agent.mgmt: the whole row is owed to the S3 fixture, outside this harness";
+/// The S3-served verbs (nv-stx-lb, SigV4; not agent.mgmt): their rows are the tier-B scenario's, run on a real bed
+/// (tools/bench/s219s15/) under the register row s219s15. Once the counted run lands, the records PR sets `evidence`
+/// to `Evidence::Run("evidence/runs/<dir>")`.
+const S3_ROWS: Owed = Owed::Elsewhere {
+    scenario: "tests/scenarios/s3/ctl-s3-verbs/scenario.toml",
+    evidence: Evidence::Pending {
+        register_row: "s219s15",
+    },
+};
+
+/// The approval register a [`Evidence::Pending`] entry names its row in.
+const REGISTER: &str = "tests/benchmarks/m0/APPROVAL-REGISTER.md";
+
+/// Why an [`Owed::Elsewhere`] entry is refused, or `None`. Its scenario must be a `scenario.toml` under
+/// `tests/scenarios/` in the tree (under `root`, the repository; relative, no empty or `..` segment). A pending entry
+/// must name a register row whose line says PLANNED. A run must be a directory under `evidence/runs/` holding a
+/// `run-record.json` of this scenario (`run_id` beginning `<code>.<name>.`, read from the scenario's header, not
+/// from the entry) with outcome `Pass` and at least one assertion, every one passed.
+fn owed_elsewhere_refusal(
+    root: &std::path::Path,
+    scenario: &str,
+    evidence: Evidence,
+) -> Option<String> {
+    let in_tree = |p: &str| {
+        !p.is_empty()
+            && !p.starts_with('/')
+            && !p.split('/').any(|s| s.is_empty() || s == "..")
+            && root.join(p).exists()
+    };
+    let text = (scenario.starts_with("tests/scenarios/")
+        && scenario.ends_with("/scenario.toml")
+        && in_tree(scenario))
+    .then(|| std::fs::read_to_string(root.join(scenario)).ok())
+    .flatten();
+    let Some(text) = text else {
+        return Some(format!(
+            "scenario `{scenario}` is not a scenario.toml under tests/scenarios/ in the tree"
+        ));
+    };
+    // the header's `code` and `name`: the top-level keys before the first table
+    let header = |key: &str| {
+        text.lines()
+            .take_while(|l| !l.trim_start().starts_with('['))
+            .find_map(|l| {
+                let (k, v) = l.split_once('=')?;
+                (k.trim() == key).then(|| v.trim().trim_matches('"').to_owned())
+            })
+    };
+    let (Some(code), Some(name)) = (header("code"), header("name")) else {
+        return Some(format!("scenario `{scenario}` has no header code and name"));
+    };
+    match evidence {
+        Evidence::Pending { register_row } => {
+            let planned = !register_row.is_empty()
+                && std::fs::read_to_string(root.join(REGISTER)).is_ok_and(|r| {
+                    r.lines().any(|l| {
+                        l.contains(&format!("(row **{register_row}**")) && l.contains("PLANNED")
+                    })
+                });
+            (!planned).then(|| {
+                format!(
+                    "pending evidence names no PLANNED register row `{register_row}` in {REGISTER}"
+                )
+            })
+        }
+        Evidence::Run(dir) => {
+            if !(dir.starts_with("evidence/runs/") && in_tree(dir) && root.join(dir).is_dir()) {
+                return Some(format!(
+                    "evidence `{dir}` is no directory under evidence/runs/ in the tree"
+                ));
+            }
+            let record = std::fs::read_to_string(root.join(dir).join("run-record.json"))
+                .ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok());
+            let Some(record) = record else {
+                return Some(format!(
+                    "evidence `{dir}` holds no readable run-record.json"
+                ));
+            };
+            let prefix = format!("{code}.{name}.");
+            if !record["run_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with(&prefix))
+            {
+                return Some(format!(
+                    "evidence `{dir}`'s run record is not a run of {prefix}* ({})",
+                    record["run_id"]
+                ));
+            }
+            if record["outcome"] != "Pass" {
+                return Some(format!(
+                    "evidence `{dir}`'s run outcome is {}, not Pass",
+                    record["outcome"]
+                ));
+            }
+            let assertions = record["assertions"].as_array();
+            if !assertions.is_some_and(|a| !a.is_empty() && a.iter().all(|x| x["passed"] == true)) {
+                return Some(format!(
+                    "evidence `{dir}`'s run record has no assertions, or one did not pass"
+                ));
+            }
+            None
+        }
+    }
+}
 
 /// The command-ID prefixes of the backfill's families (plan slice 15: accounts, plugins upload, observability,
 /// diagnostics, recovery, grants, identity mappings, folder security); every `local` command is one too.
@@ -580,33 +729,12 @@ fn oracle_request(s: &NodeStack, op: &str) -> (Vec<(&'static str, String)>, Vec<
 
 /// Runs one row against the stack: `Err` names what differs.
 fn run_case(s: &NodeStack, c: &Case) -> Result<(), String> {
-    let policy = s.next_policy.to_str().unwrap().to_owned();
-    let pwfile = s.password_file.to_str().unwrap().to_owned();
-    let sinks = s.sinks_file.to_str().unwrap().to_owned();
-    let nvx = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../schemas/formats/fixtures/artifact/valid-signed-fixture.nvx");
-    let nvx = nvx.to_str().unwrap().to_owned();
-    let argv: Vec<&str> = c
-        .argv
-        .iter()
-        .map(|a| match *a {
-            "{op}" => s.op_id.as_str(),
-            "{policy}" => policy.as_str(),
-            "{pwfile}" => pwfile.as_str(),
-            "{sinks}" => sinks.as_str(),
-            "{nvx}" => nvx.as_str(),
-            "{spare}" => s.spare_id.as_str(),
-            "{upload}" => s.upload_id.as_str(),
-            other => other,
-        })
-        .collect();
-    let ran = s.run_ctl_as(c.who, &argv);
-    let env: Value = serde_json::from_str(&ran.stdout).map_err(|e| {
-        format!(
-            "no envelope ({e}): exit {} stdout {:?} stderr {:?}",
-            ran.code, ran.stdout, ran.stderr
-        )
-    })?;
+    match c.expect {
+        Expect::Allow(Oracle::Declarative) => return run_declarative(s, c),
+        Expect::Allow(Oracle::Gone) => return run_gone(s, c),
+        Expect::Allow(Oracle::Same) | Expect::Deny(_) => {}
+    }
+    let (ran, env) = run_cli(s, c, None)?;
     // the oracle: the same request from this test's own pinned client, method and path from the registry row
     let row = spec(c.op);
     let target = row
@@ -629,13 +757,8 @@ fn run_case(s: &NodeStack, c: &Case) -> Result<(), String> {
         return Err(format!("http_status differs from the oracle's: {}", ctx()));
     }
     match c.expect {
-        Expect::Allow => {
-            if ran.code != 0 || env["ok"] != json!(true) {
-                return Err(format!("ALLOW refused: {}", ctx()));
-            }
-            if env["operation"] != json!(c.op) {
-                return Err(format!("operation is not {}: {}", c.op, ctx()));
-            }
+        Expect::Allow(_) => {
+            allowed(&ran, &env, c.op).map_err(|e| format!("{e}: {}", ctx()))?;
             if !(200..300).contains(&oracle.status) {
                 return Err(format!("the oracle was refused: {}", ctx()));
             }
@@ -662,6 +785,312 @@ fn run_case(s: &NodeStack, c: &Case) -> Result<(), String> {
                 ));
             }
         }
+    }
+    Ok(())
+}
+
+/// An ALLOW's envelope: exit 0, `ok`, and `operation` the row's.
+fn allowed(ran: &stack::Ran, env: &Value, op: &str) -> Result<(), String> {
+    if ran.code != 0 || env["ok"] != json!(true) {
+        return Err("ALLOW refused".to_owned());
+    }
+    if env["operation"] != json!(op) {
+        return Err(format!("operation is not {op}"));
+    }
+    Ok(())
+}
+
+/// Runs row `c`'s argv with its placeholders filled (`{fresh}` is `fresh`, a session of the row's own) as `c.who`: the
+/// run and its envelope.
+fn run_cli(s: &NodeStack, c: &Case, fresh: Option<&str>) -> Result<(stack::Ran, Value), String> {
+    let policy = s.next_policy.to_str().unwrap().to_owned();
+    let pwfile = s.password_file.to_str().unwrap().to_owned();
+    let sinks = s.sinks_file.to_str().unwrap().to_owned();
+    let nvx = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../schemas/formats/fixtures/artifact/valid-signed-fixture.nvx");
+    let nvx = nvx.to_str().unwrap().to_owned();
+    let argv: Vec<&str> = c
+        .argv
+        .iter()
+        .map(|a| match *a {
+            "{op}" => s.op_id.as_str(),
+            "{policy}" => policy.as_str(),
+            "{pwfile}" => pwfile.as_str(),
+            "{sinks}" => sinks.as_str(),
+            "{nvx}" => nvx.as_str(),
+            "{spare}" => s.spare_id.as_str(),
+            "{upload}" => s.upload_id.as_str(),
+            "{fresh}" => fresh.expect("a {fresh} row is run by run_gone"),
+            other => other,
+        })
+        .collect();
+    let ran = s.run_ctl_as(c.who, &argv);
+    let env: Value = serde_json::from_str(&ran.stdout).map_err(|e| {
+        format!(
+            "no envelope ({e}): exit {} stdout {:?} stderr {:?}",
+            ran.code, ran.stdout, ran.stderr
+        )
+    })?;
+    Ok((ran, env))
+}
+
+/// The member paths `system observability apply` reports `unverifiable` for the stack's `sinks_file`: its one sink's
+/// `endpoint`, which the read never serves (SEAM-18 §3.2 class S3), so the CLI never proves the document stored.
+const SINKS_UNVERIFIABLE: &[&str] = &["/sinks/0/endpoint"];
+
+/// The ALLOW of `system observability apply` (`system.observability.config.update`, S2.19 plan slice 15 part (i)), a
+/// declarative write (`nv-stxctl` `remote/declarative.rs`: read, compare, `PUT` under `If-Match` = the generation
+/// read). Its `result` is the CLI's line (`changed`, `if_match`, `unverifiable`, `response`), not one body, so:
+/// - **Before.** The oracle reads the configuration (`system.observability.config.get`'s row): generation `g`.
+/// - **The write.** Exit 0, `operation` the row's, the key sent is [`SINKS_KEY`], and `result` is
+///   `{"changed":true,"if_match":"g","unverifiable":[..],"response":B}` where `B` and `http_status` are the oracle's
+///   identical `PUT` (the row's method and path, If-Match `"g"`, the key and the file's bytes), which the node answers
+///   by replaying the stored answer (SEAM-17 INV-MGT-10). `B` names generation `g + 1`.
+/// - **Took effect.** The oracle's read now says generation `g + 1` and each sink's `name`, `kind`, `planes` and
+///   `audit_ack` are the file's.
+/// - **Re-apply.** The same command again reads `g + 1` and writes again (the endpoint is unverifiable, so the CLI
+///   never skips: `changed` stays true), now under If-Match `"g + 1"`; the node replays the first answer byte for byte
+///   and stores nothing: the oracle's identical request answers the same `B`, and the read still says `g + 1`.
+fn run_declarative(s: &NodeStack, c: &Case) -> Result<(), String> {
+    let get = spec("system.observability.config.get");
+    let read = || -> Result<Value, String> {
+        let r = s.ask(
+            get.method.as_str(),
+            get.path_template,
+            Some(Who::Admin),
+            &[],
+            b"",
+        );
+        if r.status == 200 {
+            Ok(r.json())
+        } else {
+            Err(format!(
+                "the oracle's read was refused: {} {}",
+                r.status, r.body
+            ))
+        }
+    };
+    let generation = |v: &Value| -> Result<u64, String> {
+        v["generation"]
+            .as_str()
+            .and_then(|g| g.parse::<u64>().ok())
+            .ok_or_else(|| format!("no decimal generation: {v}"))
+    };
+    let g = generation(&read()?)?;
+    let stored = g + 1;
+    let file: Value = serde_json::from_slice(&std::fs::read(&s.sinks_file).unwrap()).unwrap();
+    let wanted: Vec<Value> = file["sinks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| json!({"name": x["name"], "kind": x["kind"], "planes": x["planes"], "audit_ack": x["audit_ack"]}))
+        .collect();
+    let row = spec(c.op);
+    let mut first: Option<Value> = None;
+    for (pass, if_match) in [("apply", g), ("re-apply", stored)] {
+        let (ran, env) = run_cli(s, c, None)?;
+        // the oracle: the CLI's own write, with the If-Match it read
+        let (mut extra, body) = oracle_request(s, c.op);
+        extra.push(("if-match", format!("\"{if_match}\"")));
+        let extra: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let oracle = s.ask(
+            row.method.as_str(),
+            row.path_template,
+            Some(c.who),
+            &extra,
+            &body,
+        );
+        let ctx = || {
+            format!(
+                "{pass}: exit {}, envelope {env}, oracle {} {}",
+                ran.code, oracle.status, oracle.body
+            )
+        };
+        allowed(&ran, &env, c.op).map_err(|e| format!("{e}: {}", ctx()))?;
+        if env["http_status"] != json!(oracle.status) {
+            return Err(format!("http_status differs from the oracle's: {}", ctx()));
+        }
+        if oracle.status != 200 {
+            return Err(format!("the oracle was refused: {}", ctx()));
+        }
+        if env["idempotency_key"] != json!(SINKS_KEY) {
+            return Err(format!("the key sent is not {SINKS_KEY}: {}", ctx()));
+        }
+        let b = oracle.json();
+        if b["generation"] != json!(stored.to_string()) {
+            return Err(format!(
+                "the answer does not name generation {stored}: {}",
+                ctx()
+            ));
+        }
+        let expected = json!({
+            "changed": true,
+            "if_match": if_match.to_string(),
+            "unverifiable": SINKS_UNVERIFIABLE,
+            "response": b,
+        });
+        if masked(env["result"].clone()) != masked(expected) {
+            return Err(format!(
+                "result is not the write's line over the oracle body: {}",
+                ctx()
+            ));
+        }
+        // the re-apply stored nothing: the node answered the first write's answer again
+        match &first {
+            None => first = Some(b),
+            Some(f) if *f == b => {}
+            Some(f) => {
+                return Err(format!(
+                    "the re-apply's answer is not the first {f}: {}",
+                    ctx()
+                ));
+            }
+        }
+        let after = read()?;
+        if generation(&after)? != stored {
+            return Err(format!(
+                "{pass}: the read after is not generation {stored}: {after}"
+            ));
+        }
+        let sinks: Vec<Value> = after["sinks"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|x| json!({"name": x["name"], "kind": x["kind"], "planes": x["planes"], "audit_ack": x["audit_ack"]}))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if sinks != wanted {
+            return Err(format!(
+                "{pass}: the stored sinks are not the file's {wanted:?}: {after}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The reservation keys of [`run_gone`]'s two sessions.
+const GONE_KEY: &str = "ik_nodee2euploaddelete00001";
+const TWIN_KEY: &str = "ik_nodee2euploaddelete00002";
+/// A well-formed upload ID no session has (the concealed answer's reference).
+const NO_UPLOAD: &str = "pu_00000000000000000000000001";
+
+/// The ALLOW of `plugins uploads delete` (`system.plugin_packages.uploads.delete`, S2.19 plan slice 15 part (i)). The
+/// DELETE carries no Idempotency-Key, so the identical request after the CLI's finds nothing: a before/after oracle,
+/// on sessions of the row's own (the shared [`NodeStack::upload_id`] other rows read is never deleted).
+/// - **Twin.** The oracle reserves a session and deletes it with the row's method and path: the status and body the
+///   same request answers.
+/// - **Before.** The oracle reserves the row's session and reads it (`system.plugin_packages.uploads.get`'s row): 200,
+///   `open`.
+/// - **The delete.** Exit 0, `operation` the row's, `http_status` the twin's, and `result` the twin's body (`null` for
+///   none).
+/// - **After.** The oracle's read and its identical DELETE are both 404 `not_found`, the problem a never-issued ID gets
+///   (SEAM-17 INV-MGT-09: deleted and absent look the same); the shared session still reads 200.
+fn run_gone(s: &NodeStack, c: &Case) -> Result<(), String> {
+    let row = spec(c.op);
+    let get = spec("system.plugin_packages.uploads.get");
+    let at = |path: &str, id: &str| path.replace("{upload_id}", id);
+    let twin_id = s.reserve_upload(TWIN_KEY);
+    let twin = s.ask(
+        row.method.as_str(),
+        &at(row.path_template, &twin_id),
+        Some(c.who),
+        &[],
+        b"",
+    );
+    if !(200..300).contains(&twin.status) {
+        return Err(format!(
+            "the oracle's own delete was refused: {} {}",
+            twin.status, twin.body
+        ));
+    }
+    let twin_result = if twin.body.trim().is_empty() {
+        Value::Null
+    } else {
+        twin.json()
+    };
+    let id = s.reserve_upload(GONE_KEY);
+    let before = s.ask(
+        get.method.as_str(),
+        &at(get.path_template, &id),
+        Some(c.who),
+        &[],
+        b"",
+    );
+    if before.status != 200 || before.json()["state"] != json!("open") {
+        return Err(format!(
+            "before: the session is not open: {} {}",
+            before.status, before.body
+        ));
+    }
+    let (ran, env) = run_cli(s, c, Some(&id))?;
+    let ctx = || {
+        format!(
+            "exit {}, envelope {env}, twin {} {:?}",
+            ran.code, twin.status, twin.body
+        )
+    };
+    allowed(&ran, &env, c.op).map_err(|e| format!("{e}: {}", ctx()))?;
+    if env["http_status"] != json!(twin.status) {
+        return Err(format!("http_status differs from the oracle's: {}", ctx()));
+    }
+    if masked(env["result"].clone()) != masked(twin_result) {
+        return Err(format!("result differs from the oracle's: {}", ctx()));
+    }
+    let absent = s.ask(
+        get.method.as_str(),
+        &at(get.path_template, NO_UPLOAD),
+        Some(c.who),
+        &[],
+        b"",
+    );
+    if absent.status != 404 || absent.json()["code"] != json!("not_found") {
+        return Err(format!(
+            "a never-issued ID is not the concealed 404: {} {}",
+            absent.status, absent.body
+        ));
+    }
+    for (what, r) in [
+        (
+            "read",
+            s.ask(
+                get.method.as_str(),
+                &at(get.path_template, &id),
+                Some(c.who),
+                &[],
+                b"",
+            ),
+        ),
+        (
+            "delete",
+            s.ask(
+                row.method.as_str(),
+                &at(row.path_template, &id),
+                Some(c.who),
+                &[],
+                b"",
+            ),
+        ),
+    ] {
+        if r.status != absent.status || masked(r.json()) != masked(absent.json()) {
+            return Err(format!(
+                "after: the oracle's {what} is not the concealed {} {}: {} {}",
+                absent.status, absent.body, r.status, r.body
+            ));
+        }
+    }
+    let shared = s.ask(
+        get.method.as_str(),
+        &at(get.path_template, &s.upload_id),
+        Some(Who::Admin),
+        &[],
+        b"",
+    );
+    if shared.status != 200 {
+        return Err(format!(
+            "the shared session is gone: {} {}",
+            shared.status, shared.body
+        ));
     }
     Ok(())
 }
@@ -834,7 +1263,7 @@ fn every_verb_has_the_cases_its_route_spec_requires() {
         let rows: Vec<&Case> = all().filter(|c| c.op == op).collect();
         let has = |k: Option<&str>| {
             rows.iter().any(|c| match (c.expect, k) {
-                (Expect::Allow, None) => true,
+                (Expect::Allow(_), None) => true,
                 (Expect::Deny(x), Some(y)) => x == y,
                 _ => false,
             })
@@ -1640,4 +2069,220 @@ fn every_backfill_verb_has_rows_or_an_owed_entry() {
         family.len(),
         missing.join("\n")
     );
+}
+
+/// The repository root (this crate is `services/nv-stx-agent`).
+fn repo_root() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// S2.19 slice 15 (iii), XO ruling (D), ALLOW: every [`Owed::Elsewhere`] entry names a `scenario.toml` under
+/// `tests/scenarios/` in the tree and evidence [`owed_elsewhere_refusal`] accepts (a PLANNED register row, or the
+/// scenario's own passing run record under `evidence/runs/`), and its scenario has a `ctl` step of the verb's own
+/// words (the command ID's dot-separated words, as `nv-stxctl schema` names them); the nine S3-served verbs are such
+/// entries; every other entry says why it is owed.
+#[test]
+fn owed_elsewhere_entries_name_a_scenario_and_evidence_in_the_tree() {
+    let root = repo_root();
+    let mut elsewhere = 0;
+    for (id, owed) in OWED_VERBS {
+        let (scenario, evidence) = match owed {
+            Owed::Why(why) => {
+                assert!(!why.is_empty(), "{id}: an owed verb says why");
+                continue;
+            }
+            Owed::Elsewhere { scenario, evidence } => (scenario, *evidence),
+        };
+        elsewhere += 1;
+        assert_eq!(
+            owed_elsewhere_refusal(&root, scenario, evidence),
+            None,
+            "{id}"
+        );
+        let text = std::fs::read_to_string(root.join(scenario)).unwrap();
+        let words = id
+            .split('.')
+            .map(|w| format!("\"{w}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert!(
+            text.lines().any(|l| {
+                l.trim_start().starts_with("ctl ")
+                    && (l.contains(&format!("[{words},")) || l.contains(&format!("[{words}]")))
+            }),
+            "{id}: {scenario} has no ctl step `{words}`"
+        );
+    }
+    assert_eq!(
+        elsewhere, 9,
+        "the nine S3-served verbs have their rows elsewhere"
+    );
+}
+
+/// S2.19 slice 15 (iii) DENY: an [`Owed::Elsewhere`] entry is refused when its scenario is not a `scenario.toml`
+/// under `tests/scenarios/` in the tree; when it is pending on a register row that is absent or not PLANNED; or when
+/// its run is not a directory under `evidence/runs/` (empty, absolute, `..`, elsewhere in the tree, absent), holds no
+/// readable `run-record.json`, or holds another scenario's run, a run whose outcome is not `Pass`, or one with no or a
+/// failed assertion. PRESERVE: the planned row and the scenario's own passing run in the same fixture tree, and
+/// `owed_elsewhere_entries_name_a_scenario_and_evidence_in_the_tree` on the real one.
+#[test]
+fn owed_elsewhere_entry_without_evidence_in_the_tree_is_refused() {
+    let root = stack::tmp_dir("owed");
+    let put = |p: &str, text: &str| {
+        let f = root.join(p);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, text).unwrap();
+    };
+    let sc = "tests/scenarios/s3/v/scenario.toml";
+    put(
+        sc,
+        "schema = \"nv-stx.scenario.v1\"\ncode    = \"s3\"\nname    = \"v\"\n\n[[actor]]\nname = \"a\"\n",
+    );
+    put("tests/scenarios/s3/w/scenario.toml", "schema = \"x\"\n");
+    put(
+        REGISTER,
+        "| 2026 (row **planned-1**, PLANNED; append-only) | a | b | c | d | e |\n\
+         | 2026 (row **done-1**, OUTCOME) | a | b | c | d | e |\n",
+    );
+    let record = |run_id: &str, outcome: &str, passed: &[bool]| {
+        let a: Vec<Value> = passed
+            .iter()
+            .map(|p| json!({"id": "x", "passed": p}))
+            .collect();
+        json!({"run_id": run_id, "outcome": outcome, "assertions": a}).to_string()
+    };
+    put(
+        "evidence/runs/good/run-record.json",
+        &record("s3.v.20261123T000000Z", "Pass", &[true, true]),
+    );
+    put(
+        "evidence/runs/failed-run/run-record.json",
+        &record("s3.v.20261123T000000Z", "ProductFailure", &[true, false]),
+    );
+    put(
+        "evidence/runs/no-data/run-record.json",
+        &record("s3.v.20261123T000000Z", "NoData", &[]),
+    );
+    put(
+        "evidence/runs/other-scenario/run-record.json",
+        &record("s3.vv.20261123T000000Z", "Pass", &[true]),
+    );
+    put(
+        "evidence/runs/no-assertions/run-record.json",
+        &record("s3.v.20261123T000000Z", "Pass", &[]),
+    );
+    put(
+        "evidence/runs/one-failed/run-record.json",
+        &record("s3.v.20261123T000000Z", "Pass", &[true, false]),
+    );
+    put("evidence/runs/garbled/run-record.json", "not json");
+    std::fs::create_dir_all(root.join("evidence/runs/empty")).unwrap();
+    put(
+        "tests/elsewhere/run/run-record.json",
+        &record("s3.v.20261123T000000Z", "Pass", &[true]),
+    );
+    let pending = |register_row| Evidence::Pending { register_row };
+    for (scenario, evidence, why) in [
+        (
+            "tests/scenarios/s3/none/scenario.toml",
+            Evidence::Run("evidence/runs/good"),
+            "is not a scenario.toml under tests/scenarios/",
+        ),
+        (
+            REGISTER,
+            Evidence::Run("evidence/runs/good"),
+            "is not a scenario.toml under tests/scenarios/",
+        ),
+        (
+            "tests/scenarios/s3/w/scenario.toml",
+            Evidence::Run("evidence/runs/good"),
+            "has no header code and name",
+        ),
+        (sc, pending(""), "names no PLANNED register row ``"),
+        (
+            sc,
+            pending("absent-1"),
+            "no PLANNED register row `absent-1`",
+        ),
+        (sc, pending("done-1"), "no PLANNED register row `done-1`"),
+        (
+            sc,
+            Evidence::Run(""),
+            "is no directory under evidence/runs/",
+        ),
+        (
+            sc,
+            Evidence::Run("/etc"),
+            "is no directory under evidence/runs/",
+        ),
+        (
+            sc,
+            Evidence::Run("evidence/runs/../runs/good"),
+            "is no directory under evidence/runs/",
+        ),
+        (
+            sc,
+            Evidence::Run("evidence/runs/never-ran"),
+            "is no directory under evidence/runs/",
+        ),
+        (
+            sc,
+            Evidence::Run("evidence/runs/good/run-record.json"),
+            "is no directory under evidence/runs/",
+        ),
+        (
+            sc,
+            Evidence::Run("tests/elsewhere/run"),
+            "is no directory under evidence/runs/",
+        ),
+        (
+            sc,
+            Evidence::Run("evidence/runs/empty"),
+            "holds no readable run-record.json",
+        ),
+        (
+            sc,
+            Evidence::Run("evidence/runs/garbled"),
+            "holds no readable run-record.json",
+        ),
+        (
+            sc,
+            Evidence::Run("evidence/runs/other-scenario"),
+            "is not a run of s3.v.*",
+        ),
+        (
+            sc,
+            Evidence::Run("evidence/runs/failed-run"),
+            "outcome is \"ProductFailure\", not Pass",
+        ),
+        (
+            sc,
+            Evidence::Run("evidence/runs/no-data"),
+            "outcome is \"NoData\", not Pass",
+        ),
+        (
+            sc,
+            Evidence::Run("evidence/runs/no-assertions"),
+            "has no assertions, or one did not pass",
+        ),
+        (
+            sc,
+            Evidence::Run("evidence/runs/one-failed"),
+            "has no assertions, or one did not pass",
+        ),
+    ] {
+        let e = owed_elsewhere_refusal(&root, scenario, evidence)
+            .unwrap_or_else(|| panic!("{scenario} / {evidence:?} was accepted"));
+        assert!(e.contains(why), "{scenario} / {evidence:?}: {e}");
+    }
+    // PRESERVE: the planned row, and the scenario's own passing run
+    assert_eq!(
+        owed_elsewhere_refusal(&root, sc, pending("planned-1")),
+        None
+    );
+    assert_eq!(
+        owed_elsewhere_refusal(&root, sc, Evidence::Run("evidence/runs/good")),
+        None
+    );
+    std::fs::remove_dir_all(&root).unwrap();
 }

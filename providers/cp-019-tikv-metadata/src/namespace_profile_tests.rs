@@ -1176,6 +1176,16 @@ fn s47_namespace_key_admin_updates_the_profile_and_nothing_else_does() {
 #[path = "role_binding_admin_tests.rs"]
 mod role_binding_admin;
 
+// S3.9 slice 5: the job request's one transaction (purpose 43), on these fixtures
+#[path = "jobs_admin_tests.rs"]
+mod jobs_admin;
+
+// S3.9 slice 5b B2: the requested job's mint transaction (purpose 45), on these fixtures (`cfg(test)` spelled out, so
+// check-layers reads the file as test-only, not as a caller of the purpose-45 constructor)
+#[cfg(test)]
+#[path = "job_mint_tests.rs"]
+mod job_mint;
+
 // S4.19 T3: the bucket ownership transfer (purpose 40), on these fixtures
 #[path = "bucket_ownership_tests.rs"]
 mod bucket_ownership;
@@ -1187,6 +1197,9 @@ mod namespace_authz;
 // S4.3 slices (a)+(b): the key-rewrap step's decision, admit and finish (purpose 48), on these fixtures
 #[path = "key_rewrap_tests.rs"]
 mod key_rewrap;
+// S4.10b2-1: the key-domain registration record write (purpose 59), on these fixtures
+#[path = "security_domain_registration_tests.rs"]
+mod security_domain_registration;
 // q143 PR 3: the root's bucket-integrity read and write (purpose 36), on these fixtures
 #[path = "bucket_integrity_tests.rs"]
 mod bucket_integrity;

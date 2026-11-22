@@ -398,12 +398,14 @@ pub(crate) struct IssueInput<'a> {
 }
 
 /// Appends `event` to the infrastructure audit stream (partition 0) inside `txn`: the head locked, the reserve tier
-/// checked first (at either floor `TEL_AUDIT_RESERVE_FULL` and nothing is queued), the event inserted only if absent at
-/// the head's `next_seq`, the head moved by compare-and-set (or inserted). The typed equivalent of
+/// checked first (at either floor `TEL_AUDIT_RESERVE_FULL` and nothing is queued) against the lag after the newest
+/// AuditBatch `0x14` (`GuardedTxn::last_infra_audit_batch`, snapshot-read), the event inserted only if absent at the
+/// head's `next_seq`, the head moved by compare-and-set (or inserted). The typed equivalent of
 /// [`crate::membership_audit::infra_append`].
 ///
 /// # Errors
-/// `TEL_AUDIT_RESERVE_FULL`; `MD_VALUE_MALFORMED` for a head at seq 0 or an event outside the body bound;
+/// `TEL_AUDIT_RESERVE_FULL`; `MD_VALUE_MALFORMED` for a head at seq 0, a batch row that does not parse or seals past the
+/// head, or an event outside the body bound;
 /// `MD_BOUND_EXCEEDED` for an exhausted seq; the transaction's read and write errors.
 pub(crate) async fn append_infra_audit<T: GuardedTxn>(
     txn: &mut T,
@@ -442,10 +444,25 @@ pub(crate) async fn append_infra_audits<T: GuardedTxn>(
         None => (1, None),
         Some(v) => (v.record.0.next_seq, Some(v.revision)),
     };
-    // no sealer yet (OD-TEL-24): every event since seq 1 is unsealed
-    let lag = next_seq.checked_sub(1).ok_or(MdCodecError::ValueMalformed(
-        "infrastructure audit head next_seq is 0",
-    ))?;
+    // OD-TEL-24: the events after the newest AuditBatch 0x14 are unsealed. The head is locked first, then the batch is
+    // read at the start timestamp, never locked (a stale read over-reports the lag, so the bound fails closed), and
+    // parsed by the one `sealed_through` parser the raw paths use (nv-stx5's conditions 1 and 4). A transaction without
+    // the read answers no batch: sealed_through 0, every event since seq 1 unsealed, the bound fails closed
+    let newest = txn.last_infra_audit_batch(INFRA_AUDIT_PARTITION).await?;
+    let sealed_through = crate::authority::infra_seal::sealed_through(
+        INFRA_AUDIT_PARTITION,
+        newest.as_ref().map(|(k, v)| (k.as_slice(), v.as_slice())),
+    )?;
+    // a batch that seals past the head is corruption, never a negative lag (as `infra_append`); nothing is written
+    let lag = next_seq
+        .checked_sub(1)
+        .ok_or(MdCodecError::ValueMalformed(
+            "infrastructure audit head next_seq is 0",
+        ))?
+        .checked_sub(sealed_through)
+        .ok_or(MdCodecError::ValueMalformed(
+            "infrastructure audit batch seals past the head",
+        ))?;
     // SEAM-18 INV-TEL-02: §3.9's one classifier and floors, before anything is queued; at either floor nothing is
     // written and the change is refused rather than performed unaudited
     let last_lag = lag.checked_add(extra).ok_or(MdCodecError::BoundExceeded(

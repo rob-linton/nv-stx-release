@@ -157,6 +157,9 @@ pub const MGT_BUCKET_OWNERSHIP_TRANSFERRED: u32 = 0x0007_001A;
 /// `adm.budget_grant.issued` (owner SEAM-21).
 pub const ADM_BUDGET_GRANT_ISSUED: u32 = 0x0007_001B;
 
+/// `mgt.namespace.job_requested` (owner SEAM-16).
+pub const MGT_NAMESPACE_JOB_REQUESTED: u32 = 0x0007_001C;
+
 /// `mgt.system.ingress_group_updated` (owner SEAM-17).
 pub const MGT_SYSTEM_INGRESS_GROUP_UPDATED: u32 = 0x0007_001D;
 
@@ -177,6 +180,12 @@ pub const MGT_DEVMODE_TEST_CLOCK_SCRIPT_SET: u32 = 0x0007_0022;
 
 /// `mgt.frontend_config.internal_read` (owner SEAM-12).
 pub const MGT_FRONTEND_CONFIG_INTERNAL_READ: u32 = 0x0007_0023;
+
+/// `mgt.namespace.security_domain_registered` (owner SEAM-17).
+pub const MGT_NAMESPACE_SECURITY_DOMAIN_REGISTERED: u32 = 0x0007_0024;
+
+/// `mgt.recovery.reconciled` (owner SEAM-19).
+pub const MGT_RECOVERY_RECONCILED: u32 = 0x0007_0025;
 
 /// `ext.package.verified` (owner SEAM-16).
 pub const EXT_PACKAGE_VERIFIED: u32 = 0x0008_0001;
@@ -228,6 +237,9 @@ pub const EXT_INSTALLATION_INSTALLED: u32 = 0x0008_0011;
 
 /// `ext.binding.config_updated` (owner SEAM-16).
 pub const EXT_BINDING_CONFIG_UPDATED: u32 = 0x0008_0012;
+
+/// `ext.job.requested_minted` (owner SEAM-16).
+pub const EXT_JOB_REQUESTED_MINTED: u32 = 0x0008_0013;
 
 /// `ext.job.finished` (owner SEAM-16).
 pub const EXT_JOB_FINISHED: u32 = 0x0008_0014;
@@ -402,6 +414,9 @@ pub const TEL_CAPTURE_CREATED: u32 = 0x000C_0004;
 
 /// `tel.profile.created` (owner SEAM-18).
 pub const TEL_PROFILE_CREATED: u32 = 0x000C_0005;
+
+/// `top.protection.rows_lost` (owner SEAM-11).
+pub const TOP_PROTECTION_ROWS_LOST: u32 = 0x000D_0001;
 
 /// `rpc.request.rejected` (owner SEAM-08).
 pub const RPC_REQUEST_REJECTED: u32 = 0x000F_0001;
@@ -887,6 +902,15 @@ pub const KINDS: &[KindRow] = &[
         owner_seam: "SEAM-21",
     },
     KindRow {
+        code: MGT_NAMESPACE_JOB_REQUESTED,
+        name: "mgt.namespace.job_requested",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#MgtNamespaceJobRequested",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-16",
+    },
+    KindRow {
         code: MGT_SYSTEM_INGRESS_GROUP_UPDATED,
         name: "mgt.system.ingress_group_updated",
         streams: &[Stream::Administrative],
@@ -948,6 +972,24 @@ pub const KINDS: &[KindRow] = &[
         details_schema: "none",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-12",
+    },
+    KindRow {
+        code: MGT_NAMESPACE_SECURITY_DOMAIN_REGISTERED,
+        name: "mgt.namespace.security_domain_registered",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#MgtNamespaceSecurityDomainRegistered",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-17",
+    },
+    KindRow {
+        code: MGT_RECOVERY_RECONCILED,
+        name: "mgt.recovery.reconciled",
+        streams: &[Stream::Node],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#MgtRecoveryReconciled",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-19",
     },
     KindRow {
         code: EXT_PACKAGE_VERIFIED,
@@ -1099,6 +1141,15 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Namespace],
         requirement: Requirement::A1,
         details_schema: "audit-event.v1.proto#ExtBindingConfigUpdated",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-16",
+    },
+    KindRow {
+        code: EXT_JOB_REQUESTED_MINTED,
+        name: "ext.job.requested_minted",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#ExtJobRequestedMinted",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-16",
     },
@@ -1623,6 +1674,15 @@ pub const KINDS: &[KindRow] = &[
         details_schema: "audit-event.v1.proto#TelProfileCreated",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-18",
+    },
+    KindRow {
+        code: TOP_PROTECTION_ROWS_LOST,
+        name: "top.protection.rows_lost",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A2,
+        details_schema: "none",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-11",
     },
     KindRow {
         code: RPC_REQUEST_REJECTED,

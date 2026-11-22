@@ -11,7 +11,8 @@
 //!
 //! 1. `SO_PEERCRED` ([`admit_peer`], by the process's [`PeerRule`]): on the bed the peer runs as storage's own uid; in
 //!    a product build it runs as the `nvstx-lb` account's uid, never storage's own (SEAM-09 OD-TR-05); else close with
-//!    no bytes; at most [`max_sessions`] sessions, a further connection closed at once;
+//!    no bytes; at most the lb pool ([`max_sessions`]) plus the C4 peer budget sessions, a further connection closed at
+//!    once (S5.6-3a-R1: each session is then charged to its role's budget at HELLO, [`session_budget`]);
 //! 2. HELLO within the 5 s handshake deadline (`SessionConfig::hello_timeout_ms`, enforced by `Session::poll`);
 //! 3. the lb's chain to storage's `trust_bundle` (clientAuth), its decision bound to that leaf, role `Lb`, the
 //!    `admission_ref` naming it, then `negotiate_hello` with storage's own offer;
@@ -1742,6 +1743,9 @@ pub(crate) struct ProcessCtx {
     epoch: AtomicU64,
     /// The sessions holding a [`SessionSlot`].
     active: Arc<AtomicUsize>,
+    /// S5.6-3a-R1: the per-role session budgets (lb pool, C4 peer budget), charged at HELLO; their sum is the
+    /// accept-level cap [`SessionSlot::claim`] holds `active` to.
+    budget: Arc<session_budget::SessionBudget>,
     /// D9-4 PILOT: the exec server, when this build and config have one.
     #[cfg(feature = "data-path")]
     exec: Option<Arc<dyn ExecServe>>,
@@ -1753,14 +1757,15 @@ pub(crate) struct ProcessCtx {
     storage_peers: Option<Arc<storage_peer::StoragePeers>>,
 }
 
-/// One of the [`max_sessions`] session slots. It is released on drop, so a session thread that unwinds from a panic,
-/// or a thread that never starts, still gives its slot back.
+/// One of the accept-level session slots ([`session_budget::SessionBudget::accept_cap`]: the lb pool plus the C4 peer
+/// budget). It is released on drop, so a session thread that unwinds from a panic, or a thread that never starts, still
+/// gives its slot back.
 struct SessionSlot(Arc<AtomicUsize>);
 
 impl SessionSlot {
-    /// Takes a slot, or `None` when all [`max_sessions`] are held (the count is left unchanged).
-    fn claim(active: &Arc<AtomicUsize>) -> Option<Self> {
-        if active.fetch_add(1, Ordering::AcqRel) >= max_sessions() {
+    /// Takes a slot, or `None` when all `cap` are held (the count is left unchanged).
+    fn claim(active: &Arc<AtomicUsize>, cap: usize) -> Option<Self> {
+        if active.fetch_add(1, Ordering::AcqRel) >= cap {
             active.fetch_sub(1, Ordering::AcqRel);
             return None;
         }
@@ -1807,6 +1812,8 @@ impl ProcessCtx {
             topology,
             epoch: AtomicU64::new(1),
             active: Arc::new(AtomicUsize::new(0)),
+            // S5.6-3a-R1: no admitted storage peers until `with_storage_peers` names them, so no C4 budget
+            budget: Arc::new(session_budget::SessionBudget::new(max_sessions(), 0)),
             #[cfg(feature = "data-path")]
             exec: None,
             agent: None,
@@ -1825,6 +1832,11 @@ impl ProcessCtx {
         )
     )]
     pub(crate) fn with_storage_peers(mut self, peers: Arc<storage_peer::StoragePeers>) -> Self {
+        // S5.6-3a-R1: the C4 peer budget is 2 per admitted storage peer, at most 16; the lb pool is unchanged
+        self.budget = Arc::new(session_budget::SessionBudget::new(
+            self.budget.lb_max(),
+            peers.admitted_count(),
+        ));
         self.storage_peers = Some(peers);
         self
     }
@@ -2054,11 +2066,11 @@ fn accept_loop(listener: &SeqpacketListener, ctx: &Arc<ProcessCtx>, stop: &Arc<A
                 continue;
             }
         };
-        // SEAM-08 INV-RPC-16: bounded: at most max_sessions() sessions; a further connection is closed at once
-        let Some(slot) = SessionSlot::claim(&ctx.active) else {
+        // SEAM-08 INV-RPC-16: bounded: at most the lb pool plus the C4 peer budget; a further connection is closed at once
+        let Some(slot) = SessionSlot::claim(&ctx.active, ctx.budget.accept_cap()) else {
             drop(sock);
             tracing::warn!(
-                limit = max_sessions(),
+                limit = ctx.budget.accept_cap(),
                 "nvrpc/1 connection closed: session limit"
             );
             continue;
@@ -2160,6 +2172,10 @@ fn local_hello_for(meta_host: bool, meter: bool, relay: bool) -> Option<LocalHel
     // operator q44 R-E: bit 19 is offered unless NVSTX_IPC_RELAY=0; a session then binds the lb's pool after Ready
     if relay {
         supported = supported.with(Feature::TRANSPORT_LOCAL_RELAY);
+    }
+    // SEAM-08 INV-RPC-05: (S1.16) bit 11 only from a build whose exec host serves method 4 (exec::reconcile_serve)
+    if cfg!(feature = "data-path") {
+        supported = supported.with(Feature::RECONCILE_FENCE);
     }
     // D36 (c): bit 20 only with a nonzero cap, which the HELLO's max_early_windows names
     if early_windows_cap() > 0 {
@@ -2277,6 +2293,14 @@ pub(crate) trait ExecConn: Send {
         kind: nv_stx_rpc::exec::TargetKind,
         io: &mut dyn crate::exec::route_put::StreamIo,
     ) -> proto::ResponseEnvelope;
+    /// S1.16: EXEC 4 `Reconcile`, the terminal answer. A connection that serves none answers `METHOD_UNSUPPORTED`.
+    fn reconcile(
+        &mut self,
+        _env: &proto::Envelope,
+        _r: &nv_stx_rpc::proto::exec::Reconcile,
+    ) -> proto::ResponseEnvelope {
+        method_unsupported()
+    }
     /// After the terminal answer `resp` to `env` was sent (SEAM-18 §3.7: a refusal's S1 record is handed over after
     /// the answer, never before and never waited on). Nothing by default.
     fn answered(&mut self, _env: &proto::Envelope, _resp: &proto::ResponseEnvelope) {}
@@ -3228,6 +3252,8 @@ struct ReadyKeys {
     /// WP-D3-17 L2: storage as the exec worker under the decision this session's HELLO_ACK presented.
     #[cfg(feature = "data-path")]
     own_local: Option<(nv_stx_kernel::authority::LocalService, [u8; 16])>,
+    /// S5.6-3a-R1: the session's charge to the lb pool, released when the session's keys drop.
+    _charge: session_budget::RoleCharge,
 }
 
 /// WP-D3-17 L2a and L2b: what every exec request of a session is held to, read in O(1) with no signature check (SEAM-13
@@ -3619,6 +3645,9 @@ fn handshake<S: Wire>(
             return None;
         }
     };
+    // S5.6-3a-R1 (SEAM-08 INV-RPC-16): charged to the lb pool by the verified role, before HELLO_ACK; a full pool
+    // closes the session as the accept-level cap does
+    let charge = ctx.budget.admit(session_budget::BudgetRole::Lb, lb.node)?;
     // S5.6-3a: a TCP session never offers bit 19 (the lb's relay pool is a local descriptor)
     let Some(ours) = local_hello_for(
         ctx.meta.is_some(),
@@ -3907,6 +3936,7 @@ fn handshake<S: Wire>(
         },
         #[cfg(feature = "data-path")]
         own_local: ident.local_of(&own),
+        _charge: charge,
     }))
 }
 
@@ -4490,18 +4520,15 @@ fn answer_exec<S: Wire>(
             };
             exec.dispatch(env, d, kind, &mut io)
         }
-        // SEAM-08 INV-RPC-05: ReleaseCredits and Reconcile are not served in the pilot
-        Ok(_) => proto::ResponseEnvelope {
-            status: RpcStatus::MethodUnsupported.to_wire(),
-            error: Some(
-                NvStxError::builder(err::ERR_UNSUPPORTED)
-                    .build()
-                    .to_status()
-                    .into(),
-            ),
-            required: None,
-            body: None,
-        },
+        // SEAM-13 INV-ID-11: a Reconcile can write an Abandoned marker, so it is refused on an expired decision too
+        Ok(ExecRequest::Reconcile(_)) if expired.is_some() => exec_expired_answer(expired),
+        // SEAM-08 INV-RPC-07: (S1.16) the fence of an uncertain commit, never a replay (exec::reconcile_serve)
+        Ok(ExecRequest::Reconcile(r)) => {
+            ran = true;
+            exec.reconcile(env, r)
+        }
+        // SEAM-08 INV-RPC-05: ReleaseCredits is not served in the pilot
+        Ok(_) => method_unsupported(),
     };
     send_then_answered(
         |r| send_terminal(conn, ran.then_some(keys), stream_id, r),
@@ -4509,6 +4536,22 @@ fn answer_exec<S: Wire>(
         env,
         &resp,
     )
+}
+
+/// The `METHOD_UNSUPPORTED` answer (`ERR_UNSUPPORTED`) of an EXEC method this connection does not serve.
+#[cfg(feature = "data-path")]
+fn method_unsupported() -> proto::ResponseEnvelope {
+    proto::ResponseEnvelope {
+        status: RpcStatus::MethodUnsupported.to_wire(),
+        error: Some(
+            NvStxError::builder(err::ERR_UNSUPPORTED)
+                .build()
+                .to_status()
+                .into(),
+        ),
+        required: None,
+        body: None,
+    }
 }
 
 /// WP-D3-17 L2: the terminal answer of an exec request refused by [`ExecAdmission::check`]: `FAILED` with SEAM-13's
@@ -5275,6 +5318,9 @@ mod frame_pool;
 // S5.6-3a slice 1a: the TCP `storage.rpc` listener (SEAM-12 0x0020) over `tls.service` mTLS
 pub(crate) mod tcp;
 
+// S5.6-3a-R1: the per-role session budgets (lb pool, C4 peer budget)
+pub(crate) mod session_budget;
+
 // S4.32 slice S4: the Storage-role HELLO admission and the C4 session (target side), and the initiator's dial
 #[cfg(feature = "data-path")]
 pub(crate) mod peer_dial;
@@ -5364,6 +5410,11 @@ mod tests {
         assert!(s.contains(Feature::EXEC_PUT_PIN));
         // S3 If-None-Match: bit 26 (PutTarget field 11, CompleteTarget field 9) is supported, never required
         assert!(s.contains(Feature::EXEC_PUT_IF_NONE_MATCH));
+        // S1.16 (G4 PR-1): bit 11 (EXEC 4 Reconcile, served by exec::reconcile_serve) in a data-path build, never required
+        assert_eq!(
+            s.contains(Feature::RECONCILE_FENCE),
+            cfg!(feature = "data-path")
+        );
         assert!(!s.contains(Feature::META_POLICY_STATE));
         assert!(!s.contains(Feature::META_LIST_VERSIONS));
         assert!(!s.contains(Feature::META_RESOLVE_PIN));
@@ -5841,10 +5892,10 @@ mod tests {
         let active = Arc::new(AtomicUsize::new(0));
         let limit = max_sessions();
         let mut slots: Vec<SessionSlot> = (0..limit)
-            .map(|_| SessionSlot::claim(&active).expect("a free slot"))
+            .map(|_| SessionSlot::claim(&active, limit).expect("a free slot"))
             .collect();
-        // DENY: a claim beyond max_sessions() is refused and leaves the count at the limit
-        assert!(SessionSlot::claim(&active).is_none());
+        // DENY: a claim beyond the cap is refused and leaves the count at the limit
+        assert!(SessionSlot::claim(&active, limit).is_none());
         assert_eq!(active.load(Ordering::Acquire), limit);
         // a session thread that panics while holding its slot still releases it (the unwind runs the guard)
         let one = slots.pop().expect("a held slot");
@@ -5856,7 +5907,7 @@ mod tests {
         assert!(joined.is_err());
         assert_eq!(active.load(Ordering::Acquire), limit - 1);
         // PRESERVE: the freed slot can be claimed again, and dropping every slot returns the count to zero
-        let again = SessionSlot::claim(&active).expect("the freed slot");
+        let again = SessionSlot::claim(&active, limit).expect("the freed slot");
         drop(again);
         drop(slots);
         assert_eq!(active.load(Ordering::Acquire), 0);
@@ -6255,6 +6306,9 @@ mod tests {
             },
             #[cfg(feature = "data-path")]
             own_local: None,
+            _charge: Arc::new(session_budget::SessionBudget::new(1, 0))
+                .charge(session_budget::BudgetRole::Lb, node)
+                .expect("an lb slot"),
         }
     }
 

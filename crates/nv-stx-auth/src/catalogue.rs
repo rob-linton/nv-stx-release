@@ -9,7 +9,8 @@
 //! November 2026): `mgmt:namespaces.security_profile.update`, held by the built-in `namespace.key-admin` at its
 //! reserved [`ROLE_NAMESPACE_KEY_ADMIN`]. That role holds only that action (and, S4.14, the namespace key list
 //! [`ACTION_NAMESPACE_KEYS_LIST`], key item [`ACTION_NAMESPACE_KEYS_GET`], rotation [`ACTION_NAMESPACE_KEYS_ROTATE`],
-//! revocation [`ACTION_NAMESPACE_KEYS_REVOKE`]; S4.3, the key-rewrap step [`ACTION_NAMESPACE_KEYS_REWRAP`])
+//! revocation [`ACTION_NAMESPACE_KEYS_REVOKE`]; S4.10, security-domain registration
+//! [`ACTION_NAMESPACE_KEYS_SECURITY_DOMAINS_REGISTER`]; S4.3, the key-rewrap step [`ACTION_NAMESPACE_KEYS_REWRAP`])
 //! and is never combined with `namespace.admin`
 //! in a preset (SEAM-14 §3.9 role table; [ARCH] storage and key administrators separate, MVP §18 L1321).
 
@@ -51,6 +52,12 @@ pub const ACTION_NAMESPACE_KEYS_LIST: &str = "mgmt:namespaces.keys.list";
 /// `namespace.admin` binding on the namespace, decided by the same `internal.auz.evaluate`.
 pub const ACTION_NAMESPACE_METRICS_GET: &str = "mgmt:namespaces.observability.metrics.get";
 
+/// (S3.9 slice 5b review HIGH; nv-stx7's SEAM-14 owner ruling of 19 November 2026) The namespace job request, `POST
+/// /v1/namespaces/{namespace_id}/jobs`: `mgmt:` + SEAM-17 `namespaces.jobs.create`. Held by the built-in
+/// `namespace.admin` only (never `namespace.key-admin`, never a system role); decided in CP-019's job-request
+/// transaction after the source's concealed visibility check and before the covering-grant check.
+pub const ACTION_NAMESPACE_JOBS_CREATE: &str = "mgmt:namespaces.jobs.create";
+
 /// (S5.8 slice 1, SEAM-14 part I; nv-stx7's owner ruling of 15 November 2026; SEAM-14 §3.22 row
 /// `S/ingress-groups/...`, `mgmt:system.ingress_groups.*`) The cluster's ingress-group reads (`GET
 /// S/ingress-groups/{ingress_group_id}` and its `/frontend-config`): scope System, system-only. Held by the built-in
@@ -81,6 +88,14 @@ pub const ACTION_NAMESPACE_KEYS_ROTATE: &str = "mgmt:namespaces.keys.rotate";
 /// CP-023. Held by the built-in `namespace.key-admin` only (SEAM-22 §3.19 row 0x0222 names `system.kms-admin` too; that
 /// path is owed with the KMS's own, and never `namespace.admin`, INV-AUZ-47).
 pub const ACTION_NAMESPACE_KEYS_REVOKE: &str = "mgmt:namespaces.keys.revoke";
+
+/// (S4.10) A security domain's registration into the namespace's existing key domain: `mgmt:` + SEAM-17
+/// `namespaces.keys.security_domains.register`, the cluster route
+/// `POST /v1/namespaces/{namespace_id}/keys/security-domains` that reaches nv-stx-kms's op 0x0201
+/// (RegisterSecurityDomain) through CP-023. It registers into an existing key domain only, never creates one. Held by
+/// the built-in `namespace.key-admin` only (never `namespace.admin`, never a system role, INV-AUZ-47).
+pub const ACTION_NAMESPACE_KEYS_SECURITY_DOMAINS_REGISTER: &str =
+    "mgmt:namespaces.keys.security_domains.register";
 
 /// (S5.8 slice 2; nv-stx7's SEAM-14 owner ruling, 16 November 2026: §3.9 L1372 "ingress", the §3.22 route row
 /// `S/ingress-groups/...`, `mgmt:system.ingress_groups.*`) The cluster's ingress-group write (`PUT
@@ -378,6 +393,15 @@ pub static ACTIONS: &[ActionRow] = &[
         data_access: false,
     },
     ActionRow {
+        id: ACTION_NAMESPACE_KEYS_SECURITY_DOMAINS_REGISTER,
+        scope_kind: ScopeKind::Namespace,
+        system_only: false,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    ActionRow {
         id: ACTION_SYSTEM_INGRESS_GROUPS_READ,
         scope_kind: ScopeKind::System,
         system_only: true,
@@ -594,6 +618,15 @@ pub static ACTIONS: &[ActionRow] = &[
         separation_of_duties: false,
         data_access: false,
     },
+    ActionRow {
+        id: ACTION_NAMESPACE_JOBS_CREATE,
+        scope_kind: ScopeKind::Namespace,
+        system_only: false,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
     // (S3.6 slice 1b, XO ruling of 19 November 2026, option (b)) the tenant is the route path's; no reason is ruled
     // TODO(tenant.admin): the tenant.admin slice adds a Tenant-scope action with a new id; this System action stays super-admin only
     ActionRow {
@@ -677,13 +710,15 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
         scope_kind: ScopeKind::Namespace,
         system_only: false,
         // (S4.14) plus the namespace key list and item, rotation and revocation: the KMS's ListKeys and GetKey,
-        // RotateKey and RevokeKey (SEAM-22 §3.19 "key-admin")
+        // RotateKey and RevokeKey (SEAM-22 §3.19 "key-admin"); (S4.10) security-domain registration, the KMS's
+        // RegisterSecurityDomain (op 0x0201)
         actions: &[
             ACTION_NAMESPACE_SECURITY_PROFILE_UPDATE,
             ACTION_NAMESPACE_KEYS_LIST,
             ACTION_NAMESPACE_KEYS_GET,
             ACTION_NAMESPACE_KEYS_ROTATE,
             ACTION_NAMESPACE_KEYS_REVOKE,
+            ACTION_NAMESPACE_KEYS_SECURITY_DOMAINS_REGISTER,
             ACTION_NAMESPACE_KEYS_REWRAP,
         ],
         never_combined_with: &["namespace.admin"],
@@ -703,6 +738,8 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
             ACTION_PUT_BUCKET_LIMITS,
             ACTION_NAMESPACE_RACKS_READ,
             ACTION_NAMESPACE_METRICS_GET,
+            // (S3.9 slice 5b review HIGH, nv-stx7's ruling of 19 November 2026) the namespace job request
+            ACTION_NAMESPACE_JOBS_CREATE,
             ACTION_NAMESPACE_BUCKET_OWNERSHIP_TRANSFER,
         ],
         never_combined_with: &["namespace.key-admin"],

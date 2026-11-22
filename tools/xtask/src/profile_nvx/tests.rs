@@ -30,6 +30,8 @@ const MGMT: Role = Role {
         b"[Unit]\nDescription=test management-service unit\n",
     )),
     launcher: None,
+    sysusers: None,
+    tmpfiles: None,
 };
 
 /// One pin the test wrote: its file, unsigned bytes and signing request.
@@ -82,9 +84,15 @@ fn core_pin(dir: &Path) -> Written {
         dist("nv-stxctl", "nv-stxctl", |_| {}),
     ];
     let deb = b"!<arch>\ntest core deb".to_vec();
-    let (t, files) =
-        crate::core_nvx::assemble(&d, "nv-stx-core_0.1.0_amd64.deb", &deb, &ids(), &opts())
-            .unwrap();
+    let (t, files) = crate::core_nvx::assemble(
+        &d,
+        "nv-stx-core_0.1.0_amd64.deb",
+        &deb,
+        &ids(),
+        &opts(),
+        false,
+    )
+    .unwrap();
     write(dir, "core", t, &files)
 }
 

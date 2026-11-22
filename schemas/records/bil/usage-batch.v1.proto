@@ -1,0 +1,41 @@
+// x-nv-stx-seam: SEAM-25
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-25 §3.11 and §3.24 `UsageBatch` (administrative family 0x15, tenant scope) value body v1, schema_id 0x1902
+// (OD-BIL-12). Key tuple after the family byte: `namespace_id`, `cursor_kind:u8`, `cursor_key:esc`, `to_position:u64`.
+// The append-only provenance log of intake: one row per intake cursor a batch advanced, with the position range it
+// applied and the per-row deltas it added to `IntervalUsage` (interval-usage.v1.proto). The key includes `to_position`,
+// so writing the same batch twice collides with the existing key and is refused before it can double count
+// (INV-BIL-03). Rust: `nv_stx_billing::records`.
+//
+// Rules (`nv_stx_billing::records::decode_usage_batch`, refusals are MD_VALUE_MALFORMED):
+// - `cursor_kind` is 1 or 2 and `from_position` < `to_position`;
+// - each row's `bucket_id` is 16 non-zero bytes or empty (none); `principal_kind` is 1 (principal, `principal_id` 16
+//   non-zero bytes) or 2 (anonymous, `principal_id` empty); `meter_ordinal` is in the §3.6 catalogue;
+//   `interval_start_ms` <= i64::MAX; `quantity` is a canonical exact integer string (`0` or
+//   `-?[1-9][0-9]*`, i128); `level_delta` is 0 for a counter meter;
+// - rows are in strictly ascending key order (interval_start_ms, meter_ordinal, bucket_id, principal_kind,
+//   principal_id), so no key repeats;
+// - `rows_digest` is 32 bytes: SHA-256 (the §3.27 digest algorithm, computed by CP-023 through the identity facade;
+//   `nv-stx-billing` holds no crypto) over the protobuf encoding of the `rows` field (its field 4 entries, in order).
+syntax = "proto3";
+
+package nvstx.bil.v1;
+
+message UsageBatch {
+  uint32 cursor_kind = 1;                    // the key's cursor_kind
+  uint64 from_position = 2;                  // exclusive: the cursor before this batch (commit_order or seq)
+  uint64 to_position = 3;                    // inclusive: the cursor after it; equals the key's to_position
+  repeated UsageRow rows = 4;                // the deltas this batch added, one per IntervalUsage key
+  bytes rows_digest = 5;                     // SHA-256 over the encoded `rows` entries
+}
+
+message UsageRow {
+  uint64 interval_start_ms = 1;              // ledger interval start (UTC epoch ms)
+  uint32 meter_ordinal = 2;                  // §3.6 catalogue ordinal (u16)
+  bytes bucket_id = 3;                       // 16 bytes; empty = none
+  uint32 principal_kind = 4;                 // 1 principal, 2 anonymous
+  bytes principal_id = 5;                    // 16 bytes; empty when anonymous
+  string quantity = 6;                       // exact i128 in the meter's base unit, canonical decimal
+  sint64 level_delta = 7;                    // level meters: Σ δ of the batch; counter meters: 0
+}

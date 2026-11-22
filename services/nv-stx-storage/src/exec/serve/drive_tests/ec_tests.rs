@@ -10087,6 +10087,148 @@ async fn s412_d1_a1_four_write_pools_cut_16_mib_plus_1_into_three_2_plus_2_strip
     d1_multi_stripe("d1-a1-four", &[4, 5], 2, 3).await;
 }
 
+// S3.9 slice 3: a job's source read (`serve::source_read::read_pinned`) over real CP-014 pools and real PUTs
+#[cfg(feature = "dev-gate")]
+mod s3_9_source_read {
+    use super::*;
+    use crate::exec::audit_sealer::run_tests::{ctx_for, tid};
+    use crate::exec::committed_feed::SourceReadError;
+    use crate::exec::serve::source_read::{PinnedSource, read_pinned};
+    use nv_stx_metadata::records::policy_state::Versioning;
+    use nv_stx_types::scope::NamespaceScope;
+
+    async fn read(
+        engine: &GetEngine<Snaps>,
+        ctx: Arc<nv_stx_types::context::RequestContext>,
+        scopes: ReadScopes,
+        src: PinnedSource<'_>,
+        offset: u64,
+        len: u32,
+    ) -> Result<Vec<u8>, SourceReadError> {
+        let exec = ExecutionGeneration::new(1).unwrap();
+        read_pinned(engine, ctx, scopes, exec, src, offset, len).await
+    }
+
+    /// S3.9 slice 3 (SEAM-16 INV-EXT-32/33; the XO's condition: exact-range, generation-pinned, no fallback). In a
+    /// versioning-Enabled bucket, two real PUTs to one key (generation 1, then generation 2 over it, each plain on the
+    /// real pools), read back through the GET engine under the kernel READ scopes.
+    /// - ALLOW: generation 1, read after generation 2 was published (so the key's current version is 2), returns
+    ///   generation 1's bytes, whole and as an exact sub-range; generation 2 reads its own.
+    /// - DENY, each refused with no bytes: an unknown generation of the same key and bucket (never the current version
+    ///   in its place); generation 1 named in another bucket (the context is the event's bucket's: refused before any
+    ///   read); generation 1 read under a context of another namespace (its READ scopes are not that namespace's);
+    ///   a length that is not the version's; a range past the version's end.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn s3_9_source_read_reads_the_events_generation_and_never_another() {
+        let bed = bed("s39-source-read");
+        let md = Mem::default();
+        seed_bucket(&md, Versioning::Enabled);
+        let one = body_of(70_000);
+        let two: Vec<u8> = one.iter().rev().map(|b| b ^ 0x5A).collect();
+        let key: &[u8] = b"s39/k";
+        let (r1, _) = put_into_with(&bed, &md, key, &one, false, 0xE1, 0x51, Some(&S3Rows)).await;
+        let (r2, _) = put_into_with(&bed, &md, key, &two, false, 0xE2, 0x52, Some(&S3Rows)).await;
+        assert_ne!(one, two, "harness: two different bodies");
+        let engine = engine(&bed, md);
+        let at = |generation: InternalGenerationId, size: usize| PinnedSource {
+            bucket: bucket(),
+            key,
+            generation: *generation.as_bytes(),
+            size: size as u64,
+        };
+        let scopes = || scopes_without(&bed.pools, &[]);
+        let whole = |n: usize| u32::try_from(n).unwrap();
+        // ALLOW: generation 1 after generation 2 was published, whole and an exact sub-range
+        let got = read(
+            &engine,
+            ctx(),
+            scopes(),
+            at(r1.generation, one.len()),
+            0,
+            whole(one.len()),
+        )
+        .await;
+        assert!(
+            got.as_deref() == Ok(one.as_slice()),
+            "generation 1 whole: {:?}",
+            got.map(|b| b.len())
+        );
+        let got = read(
+            &engine,
+            ctx(),
+            scopes(),
+            at(r1.generation, one.len()),
+            4_096,
+            10_000,
+        )
+        .await;
+        assert!(
+            got.as_deref() == Ok(&one[4_096..14_096]),
+            "generation 1's range"
+        );
+        let got = read(
+            &engine,
+            ctx(),
+            scopes(),
+            at(r2.generation, two.len()),
+            0,
+            whole(two.len()),
+        )
+        .await;
+        assert!(got.as_deref() == Ok(two.as_slice()), "generation 2 whole");
+        // DENY: an unknown generation of the same key: refused, never the current version's bytes
+        let unknown = InternalGenerationId::from_bytes([0x5F; 16]).unwrap();
+        let got = read(&engine, ctx(), scopes(), at(unknown, two.len()), 0, 16).await;
+        assert_eq!(got, Err(SourceReadError::Refused), "an unknown generation");
+        // DENY: generation 1 named in another bucket
+        let other_bucket = PinnedSource {
+            bucket: tid(0x6B),
+            ..at(r1.generation, one.len())
+        };
+        let got = read(&engine, ctx(), scopes(), other_bucket, 0, 16).await;
+        assert_eq!(got, Err(SourceReadError::Refused), "another bucket");
+        // DENY: generation 1 under a context of another namespace (same bucket ID and key)
+        let other_ns = ctx_for(
+            NamespaceScope {
+                tenant: tid(0x01),
+                namespace: tid(0x03),
+            },
+            ctx().bucket().unwrap().encryption,
+        );
+        let got = read(
+            &engine,
+            other_ns,
+            scopes(),
+            at(r1.generation, one.len()),
+            0,
+            16,
+        )
+        .await;
+        assert_eq!(got, Err(SourceReadError::Refused), "another namespace");
+        // DENY: a length that is not the version's, and a range past its end
+        let got = read(
+            &engine,
+            ctx(),
+            scopes(),
+            at(r1.generation, one.len() + 1),
+            0,
+            16,
+        )
+        .await;
+        assert_eq!(got, Err(SourceReadError::Refused), "another length");
+        let got = read(
+            &engine,
+            ctx(),
+            scopes(),
+            at(r1.generation, one.len()),
+            69_990,
+            16,
+        )
+        .await;
+        assert_eq!(got, Err(SourceReadError::Refused), "past the end");
+    }
+}
+
 // ---- S4.12b B2: every multipart part is coded, in several 4+2 stripes, within one page or over it (its leaf pages) ----
 // nv-stx5's B2 tests of 15 November 2026 (6ea8a1691a), group digests per R-F, plus the page-crossing cases on A2's rule
 

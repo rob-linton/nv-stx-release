@@ -13,11 +13,13 @@
 //! - **The append** ([`infra_append`]): the head `0x13` is read locked (absent: `next_seq` 1); the event goes to `0x12`
 //!   at `next_seq` (a row already there is corruption: the head is locked and nothing else writes the family) and the
 //!   head to `next_seq + 1`, both in the release's writes.
-//! - **The reserve** (SEAM-18 §3.9, INV-TEL-02, nv-stx3's condition): there is no infrastructure sealer yet (OD-TEL-24),
-//!   so every appended event is unsealed: lag = `next_seq - 1`, classified by `tier_of` against [`INFRA_HEAD_BUDGET`]
-//!   (the T2 budget, 1024). At `mutation-floor` (lag 922, so after about 921 releases on one bed) or `recovery-floor`
-//!   the release answers `TEL_AUDIT_RESERVE_FULL` and its transaction writes nothing: no membership change without
-//!   its record.
+//! - **The reserve** (SEAM-18 §3.9, INV-TEL-02, nv-stx3's condition): lag = `next_seq - 1 - sealed_through`, where
+//!   `sealed_through` is the newest AuditBatch `0x14`'s `last_audit_seq` (0 with none), snapshot-read in the appender's
+//!   own transaction (OD-TEL-24, the infrastructure sealer: `crate::authority::infra_seal`; a stale snapshot
+//!   over-reports the lag, so the bound fails closed, and a batch sealing past the head is corruption). The lag is
+//!   classified by `tier_of` against [`INFRA_HEAD_BUDGET`] (the T2 budget, 1024). At `mutation-floor` (lag 922: about
+//!   921 unsealed events) or `recovery-floor` the release answers `TEL_AUDIT_RESERVE_FULL` and its transaction writes
+//!   nothing: no membership change without its record.
 //! - **The FINAL** (S6.23 M6b-2, nv-stx3's rulings; [`last_release`], [`final_event`]): the released member's return
 //!   (`TikvAuthority::rejoin_member_with_final`) appends, with its rejoin's lease write, the FINAL record of its
 //!   last release: the PROVISIONAL's epoch, TSO, N and releaser repeated, written by the member itself, action 112
@@ -355,23 +357,29 @@ pub struct InfraAppend {
 pub type Writes = Vec<(Vec<u8>, Vec<u8>)>;
 
 /// The writes that append `event` to the infrastructure stream over the locked head `head` at `head_key`; `row_at_next`
-/// is whether the AuditEvent row at the head's `next_seq` exists (module doc).
+/// is whether the AuditEvent row at the head's `next_seq` exists, and `sealed_through` the newest batch's
+/// `last_audit_seq` (`crate::authority::infra_seal::read_sealed_through`, 0 with none; module doc).
 ///
 /// # Errors
 /// - `TEL_AUDIT_RESERVE_FULL` at SEAM-18 §3.9's `mutation-floor` or `recovery-floor`: nothing to write.
-/// - `MD_VALUE_MALFORMED`: a head that does not decode, a row already at `next_seq`, an event outside the body bound.
+/// - `MD_VALUE_MALFORMED`: a head that does not decode, a batch sealing past the head, a row already at `next_seq`, an
+///   event outside the body bound.
 /// - `MD_BOUND_EXCEEDED`: the seq or the head's revision is exhausted.
 pub fn infra_append(
     head_key: &[u8],
     head: Option<&[u8]>,
     row_at_next: bool,
+    sealed_through: u64,
     event: Vec<u8>,
 ) -> Result<(InfraAppend, Writes), MdError> {
     let (next_seq, revision) = infra_head(head_key, head)?;
-    // no sealer yet (OD-TEL-24): every event since seq 1 is unsealed
+    // OD-TEL-24: the events after the newest batch are unsealed; a batch that seals past the head is corruption, never a
+    // negative lag
     let lag = next_seq
         .checked_sub(1)
-        .ok_or_else(|| corruption("infrastructure audit head next_seq is 0"))?;
+        .ok_or_else(|| corruption("infrastructure audit head next_seq is 0"))?
+        .checked_sub(sealed_through)
+        .ok_or_else(|| corruption("infrastructure audit batch seals past the head"))?;
     // SEAM-18 INV-TEL-02: §3.9's one classifier and floors; at either floor the release writes nothing
     let tier = tier_of(lag, INFRA_HEAD_BUDGET);
     if matches!(

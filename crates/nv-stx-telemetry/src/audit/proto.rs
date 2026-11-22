@@ -633,6 +633,9 @@ pub mod audit_details {
         /// 0x00080011 `ext.installation.installed` (SEAM-16; S2.7 3e B1, a plugin create).
         #[prost(message, tag = "524305")]
         ExtInstallationInstalled(super::ExtInstallationChange),
+        /// 0x00080013 `ext.job.requested_minted` (SEAM-16; S3.9 slice 5b).
+        #[prost(message, tag = "524307")]
+        ExtJobRequestedMinted(super::ExtJobRequestedMinted),
         /// 0x00080014 `ext.job.finished` (SEAM-16; S3.7 task 4a).
         #[prost(message, tag = "524308")]
         ExtJobFinished(super::ExtJobFinished),
@@ -735,6 +738,9 @@ pub mod audit_details {
         /// 0x00070019 `mgt.system.role_binding_created` (SEAM-17; S4.2-C).
         #[prost(message, tag = "458777")]
         MgtSystemRoleBindingCreated(super::MgtSystemRoleBindingCreated),
+        /// 0x0007001C `mgt.namespace.job_requested` (SEAM-16; S3.9 slice 5).
+        #[prost(message, tag = "458780")]
+        MgtNamespaceJobRequested(super::MgtNamespaceJobRequested),
         /// 0x0007001A `mgt.bucket.ownership_transferred` (SEAM-14; S4.19 T3).
         #[prost(message, tag = "458778")]
         MgtBucketOwnershipTransferred(super::MgtBucketOwnershipTransferred),
@@ -765,6 +771,12 @@ pub mod audit_details {
         /// 0x00070022 `mgt.devmode.test_clock_script_set` (SEAM-17; test-clock slice (c)).
         #[prost(message, tag = "458786")]
         MgtDevmodeTestClockScriptSet(super::MgtDevmodeTestClockScriptSet),
+        /// 0x00070024 `mgt.namespace.security_domain_registered` (SEAM-17; S4.10b2-1).
+        #[prost(message, tag = "458788")]
+        MgtNamespaceSecurityDomainRegistered(super::MgtNamespaceSecurityDomainRegistered),
+        /// 0x00070025 `mgt.recovery.reconciled` (SEAM-19; S2.12 N1).
+        #[prost(message, tag = "458789")]
+        MgtRecoveryReconciled(super::MgtRecoveryReconciled),
         /// 0x000B0001 `con.binding.requested` (SEAM-23).
         #[prost(message, tag = "720897")]
         ConBindingRequested(super::ConBindingRequested),
@@ -1024,6 +1036,33 @@ pub struct MgtRecoveryResumed {
     /// `sha256:` and the 64 lowercase hex SHA-256 of the session's recovery public key.
     #[prost(string, tag = "3")]
     pub key_id: String,
+}
+
+/// `MgtRecoveryReconciled` (S2.12 N1; SEAM-19 §3.22): the agent's restart after a recovery, naming the previous run from
+/// its run marker. Never key bytes, a token or a path.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtRecoveryReconciled {
+    /// 1 clean (the previous run stopped on SIGTERM or SIGINT), 2 unclean.
+    #[prost(uint32, tag = "1")]
+    pub previous_exit: u32,
+    /// The previous run was in this kernel boot.
+    #[prost(bool, tag = "2")]
+    pub same_boot: bool,
+    /// 16 B: the previous run's kernel boot ID, never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub previous_boot_id: Vec<u8>,
+    /// >= 1: the previous run's same-boot start count.
+    #[prost(uint64, tag = "4")]
+    pub previous_run_count: u64,
+    /// >= 1: when the previous run reached READY, Unix ms.
+    #[prost(uint64, tag = "5")]
+    pub previous_started_at_ms: u64,
+    /// When the previous run stopped cleanly, Unix ms; 0 for an unclean exit.
+    #[prost(uint64, tag = "6")]
+    pub previous_stopped_at_ms: u64,
+    /// At most 256 B: the session context the operator or tool supplied; empty when none was.
+    #[prost(string, tag = "7")]
+    pub session_context: String,
 }
 
 /// `MgtRecoveryJournalRebuilt` (WP-D1-18 S2.18): never key bytes, a token, a nonce or a file path.
@@ -1549,6 +1588,28 @@ pub struct MgtSystemRoleBindingCreated {
     pub not_after_ns: u64,
 }
 
+/// `MgtNamespaceJobRequested` (S3.9 slice 5; nv-stx3 as SEAM-18 owner, 18 Nov 2026, code first under pilot): a
+/// job.requested job requested over `POST /v1/namespaces/{namespace_id}/jobs`, written by storage in the request's own
+/// transaction (T1). Never the object key, and the key's fingerprint, never the `Idempotency-Key`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtNamespaceJobRequested {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// The 16-byte `JobId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub job_id: Vec<u8>,
+    /// The 16-byte `BucketId` of the source, never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub bucket_id: Vec<u8>,
+    /// The source's public `versionId`: `null` or 27 characters.
+    #[prost(string, tag = "4")]
+    pub source_version_id: String,
+    /// The SEAM-20 8-byte key fingerprint of the request's `Idempotency-Key`.
+    #[prost(bytes = "vec", tag = "5")]
+    pub key_fingerprint: Vec<u8>,
+}
+
 /// `MgtNamespaceKeyRewrapStep` (S4.3 slices (a)+(b)): the admit of one key-rewrap step, committed by CP-019 in the
 /// step's admit transaction (T1) before any rewrap work. The key is the envelope's target (`resource_kind` "key", its
 /// KeyId). Identifiers and the target version only: never key or DEK bytes, never an object key or name.
@@ -1595,6 +1656,27 @@ pub struct MgtDevmodeTestClockScriptSet {
     /// The held script's offset from the real clock, ms (0 is a real value).
     #[prost(int64, tag = "4")]
     pub offset_ms: i64,
+}
+
+/// `MgtNamespaceSecurityDomainRegistered` (S4.10b2-1; nv-stx3's SEAM-18 ruling of 22 November 2026): the first
+/// registration of one (namespace, security domain) key-domain registration record 0xC3, committed by CP-019 in the
+/// 0xC3 insert's own transaction (T1); an idempotent replay of an identical record writes none. The security domain is
+/// the envelope's target (`resource_kind` "security_domain", its SecurityDomainId). Identifiers and counters only:
+/// never key material.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtNamespaceSecurityDomainRegistered {
+    /// 16 B: the namespace, never all zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub namespace_id: Vec<u8>,
+    /// 16 B: the SecurityDomainId, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub security_domain_id: Vec<u8>,
+    /// The KMS K1 `audit_index` of the 0x0201 registration (any value).
+    #[prost(uint64, tag = "3")]
+    pub kms_audit_index: u64,
+    /// >= 1: the 0xC3 record's revision.
+    #[prost(uint64, tag = "4")]
+    pub revision: u64,
 }
 
 /// `MgtDevFault` (S2.13 PR-3): the card's relay of a storage failpoint; never the key prefix's bytes, a principal or a
@@ -2588,6 +2670,61 @@ pub struct ExtInstallationChange {
     /// `failed` only: the registered SEAM-20 code name that failed it; empty otherwise.
     #[prost(string, tag = "4")]
     pub code: String,
+}
+
+/// `ExtJobRequestedMinted` (S3.9 slice 5b; nv-stx3 as SEAM-18 owner, 18 Nov 2026, code first under pilot): one mint of
+/// a job.requested job's source context, or one refusal at that mint, written by storage in the mint's own transaction
+/// (T1). Ids and closed sets only: never the context, a token or free text. The job is also the envelope's target.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExtJobRequestedMinted {
+    /// The 16-byte `JobId`, never all zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub job_id: Vec<u8>,
+    /// The 16-byte event ID of the POST's `mgt.namespace.job_requested` record, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub request_audit_event_id: Vec<u8>,
+    /// [`ExtJobMintOutcome`], required.
+    #[prost(enumeration = "ExtJobMintOutcome", tag = "3")]
+    pub outcome: i32,
+    /// [`ExtJobMintRefusal`]: non-zero exactly when `outcome` is `Refused`.
+    #[prost(enumeration = "ExtJobMintRefusal", tag = "4")]
+    pub refusal: i32,
+}
+
+/// `ExtJobMintOutcome` (S3.9 slice 5b): closed and append-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ExtJobMintOutcome {
+    /// Invalid on the wire.
+    Unspecified = 0,
+    /// The context was minted.
+    Minted = 1,
+    /// The mint was refused; nothing was minted.
+    Refused = 2,
+}
+
+/// `ExtJobMintRefusal` (S3.9 slice 5b; SEAM-14 B2/B3 re-checks): closed and append-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ExtJobMintRefusal {
+    /// Invalid on the wire (and the value of a mint).
+    Unspecified = 0,
+    /// The requester's principal is no longer Active.
+    PrincipalInactive = 1,
+    /// The tenant or namespace is suspended or gone.
+    ScopeSuspended = 2,
+    /// The recorded policy generation is no longer live.
+    PolicyChanged = 3,
+    /// The request's event is gone (trimmed): never minted unbound.
+    EventTrimmed = 4,
+    /// The event, its binding and the job row do not name one request.
+    BindingMismatch = 5,
+    /// No job.requested binding with a covering grant any more.
+    CapabilityGone = 6,
+    /// (B2, nv-stx7's SEAM-14 ruling (a)) The POST's credential is revoked or deleted: the requester re-POSTs.
+    CredentialGone = 7,
+    /// (B2) The POST's credential generation moved since the POST (equal, never newer): the requester re-POSTs.
+    CredentialChanged = 8,
 }
 
 /// `ExtDesiredState` (S2.2 task 5b): the desired state an installation PATCH recorded; closed and append-only.

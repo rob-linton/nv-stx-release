@@ -18,6 +18,8 @@ use crate::pipeline::publication::tests::{
 use crate::pipeline::publication::{publish, publish_paced};
 
 const GEN: u8 = 0x21;
+/// The ETag the publication tests' `Case` publishes.
+const ETAG: &[u8] = b"\"0123456789abcdef0123456789abcdef\"";
 const PUT_COMMIT: u8 = 0x51;
 const DELETE_COMMIT: u8 = 0xD1;
 
@@ -131,6 +133,8 @@ fn put_applied_then_ack_lost_reconciles_committed() {
         Resolution::Committed {
             version: Some((commit(PUT_COMMIT), 1)),
             versioned: false,
+            // S1.16: the version's own ETag, read in the marker's snapshot
+            etag: ETAG.to_vec(),
         }
     );
     assert_eq!(
@@ -219,6 +223,7 @@ fn delete_applied_then_ack_lost_reconciles_committed() {
         Resolution::Committed {
             version: None,
             versioned: false,
+            etag: Vec::new(),
         }
     );
     assert!(current(&md, &ctx).is_empty(), "the object is deleted");
@@ -293,4 +298,55 @@ fn a_marker_naming_another_candidate_is_an_integrity_failure() {
     block_on(publish(&md, &Case::new(GEN, PUT_COMMIT, &[5]).req(&ctx))).unwrap();
     let e = reconcile(&md, &ctx, PUT_COMMIT, GEN + 1).unwrap_err();
     assert_eq!(e.code(), io::IO_INTEGRITY_FAILURE);
+}
+
+/// The read-only `marker_resolution` of commit `c` at generation `g`.
+fn peek(md: &Mem, ctx: &RequestContext, c: u8, g: u8) -> Result<Option<Resolution>, NvStxError> {
+    let k = key();
+    let target = CommitTarget {
+        bucket: bucket_ctx().bucket,
+        key: &k,
+        generation: generation(g),
+        chunks: None,
+    };
+    block_on(marker_resolution(md, ctx, commit(c), &target))
+}
+
+/// CT-RPC-14 (unit part), S1.16 G4 PR-1: the read-only reconcile (`fence_if_unpublished = false`). No marker is
+/// `None` (SEAM-08 `Pending`) and writes nothing; a published commit is `Committed` with its version and ETag; a fenced
+/// one is `Abandoned`; a wrong generation under the right CommitId is the INV-IO-44 integrity failure, with no write.
+#[test]
+fn ct_rpc_14_marker_resolution_reads_and_never_writes() {
+    let ctx = context();
+    let md = Mem::default();
+    let commits = md.0.lock().unwrap().commits;
+    assert_eq!(peek(&md, &ctx, PUT_COMMIT, GEN).unwrap(), None);
+    assert_eq!(
+        md.0.lock().unwrap().commits,
+        commits,
+        "pending writes nothing"
+    );
+    assert_eq!(marker(&md, &ctx, PUT_COMMIT), None);
+    block_on(publish(&md, &Case::new(GEN, PUT_COMMIT, &[5]).req(&ctx))).unwrap();
+    let commits = md.0.lock().unwrap().commits;
+    assert_eq!(
+        peek(&md, &ctx, PUT_COMMIT, GEN).unwrap(),
+        Some(Resolution::Committed {
+            version: Some((commit(PUT_COMMIT), 1)),
+            versioned: false,
+            etag: ETAG.to_vec(),
+        })
+    );
+    let e = peek(&md, &ctx, PUT_COMMIT, GEN + 1).unwrap_err();
+    assert_eq!(e.code(), io::IO_INTEGRITY_FAILURE);
+    assert_eq!(md.0.lock().unwrap().commits, commits, "nothing written");
+    // fenced by a reconcile: read back as Abandoned
+    assert_eq!(
+        reconcile(&md, &ctx, 0x52, GEN + 2).unwrap(),
+        Resolution::Withdrawn
+    );
+    assert_eq!(
+        peek(&md, &ctx, 0x52, GEN + 2).unwrap(),
+        Some(Resolution::Abandoned)
+    );
 }

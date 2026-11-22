@@ -1590,6 +1590,9 @@ pub enum NamespaceAdminOp {
     SecurityProfileUpdate,
     /// `metadata.namespace_role_binding.create` or `.revoke` (`0x43`).
     RoleBindingWrite,
+    /// (S3.9 slice 5) `metadata.namespace_job.create`: a job request's idempotency record, T1 audit row and one
+    /// `job.requested` outbox event (ScopePurpose 43).
+    JobRequest,
     /// (S4.19 T3) `metadata.bucket_ownership.transfer` (`0x03` and `0x02` owner, the bucket's policy stripes).
     BucketOwnershipTransfer,
     /// (S4.3 slices (a)+(b); the SEAM-02 owner's condition) `metadata.namespace_key.rewrap`, one key-rewrap step. Its
@@ -1601,6 +1604,11 @@ pub enum NamespaceAdminOp {
     /// (q143 PR 3) `metadata.bucket_integrity.get` or `.update`: one bucket's BucketRecord `0x03` field 12
     /// `require_whole_sha256` and, for an update, its `bucket_policy_generation` and bucket PolicyStripes.
     BucketIntegrity,
+    /// (S4.10b2-1; nv-stx's SEAM-02/SEAM-03 rulings of 22 November 2026) `metadata.security_domain_registration.record`:
+    /// one SecurityDomainRegistration `0xC3` insert-if-absent and its T1 audit row, after storage verified the relayed
+    /// KMS registration (op `0x0201`). Its `SecurityDomainRegistrationAdmin` metadata scope is built only from a grant of
+    /// this operation, and no other operation's grant builds it.
+    SecurityDomainRegister,
 }
 
 impl NamespaceProfileGrant {
@@ -2824,6 +2832,120 @@ impl core::fmt::Debug for ProtectionCensusGrant {
     }
 }
 
+/// (S4.32 S6r PR C, the lost-rows census's per-transition audit record; XO ruling option 1, 22 November 2026) A storage
+/// instance's authority to write, in ONE transaction of its own, ONE `top.protection.rows_lost` audit event into one
+/// namespace's outbox partition 0 (`MetadataScope::for_protection_audit`, purpose `ProtectionAudit`), and nothing else:
+/// no read of any record, no other family, partition or namespace. It is a separate authority from
+/// [`ProtectionCensusGrant`], which reads and never writes: neither builds the other's scope. It is NOT a
+/// [`RequestContext`] and names no principal; its actor is [`ProtectionAuditGrant::minted_by`], the storage instance
+/// (the event's actor is the system service `storage`). The kernel mints it from its live view only
+/// (`nv_stx_kernel::authority::mint_protection_audit_grant`, kernel feature `protection-audit-mint`, storage's alone),
+/// for an `Active` namespace, at that namespace's live epoch and policy generation; its deadline is capped by the
+/// kernel.
+///
+/// It is neither `Clone` nor `Copy`, has no serde, DM-CBE or prost form, and the scope built from it consumes it. Its
+/// `Debug` prints nothing but its name.
+///
+/// Not passable where a request context is taken:
+/// ```compile_fail
+/// use nv_stx_types::context::{ProtectionAuditGrant, RequestContext};
+/// fn wants_ctx(_: &RequestContext) {}
+/// fn give(g: &ProtectionAuditGrant) { wants_ctx(g) }
+/// ```
+/// Not a protection census grant (the census reads, this writes):
+/// ```compile_fail
+/// use nv_stx_types::context::{ProtectionAuditGrant, ProtectionCensusGrant};
+/// fn wants(_: ProtectionCensusGrant) {}
+/// fn give(g: ProtectionAuditGrant) { wants(g) }
+/// ```
+/// Nor the other way round:
+/// ```compile_fail
+/// use nv_stx_types::context::{ProtectionAuditGrant, ProtectionCensusGrant};
+/// fn wants(_: ProtectionAuditGrant) {}
+/// fn give(g: ProtectionCensusGrant) { wants(g) }
+/// ```
+/// Not a retirement census grant:
+/// ```compile_fail
+/// use nv_stx_types::context::{ProtectionAuditGrant, RetireCensusGrant};
+/// fn wants(_: RetireCensusGrant) {}
+/// fn give(g: ProtectionAuditGrant) { wants(g) }
+/// ```
+/// Not constructible outside the kernel:
+/// ```compile_fail
+/// use nv_stx_types::context::ProtectionAuditGrant;
+/// let _ = ProtectionAuditGrant::default();
+/// ```
+/// Not `Clone`:
+/// ```compile_fail
+/// fn needs_clone<T: Clone>() {}
+/// needs_clone::<nv_stx_types::context::ProtectionAuditGrant>();
+/// ```
+/// The paired positive:
+/// ```
+/// fn needs_debug<T: core::fmt::Debug>() {}
+/// needs_debug::<nv_stx_types::context::ProtectionAuditGrant>();
+/// fn by(g: &nv_stx_types::context::ProtectionAuditGrant) -> nv_stx_errors::Deadline { g.deadline() }
+/// ```
+// SEAM-02 INV-DM-32: kernel-minted only (the token is the seal); SEAM-14: never a principal's authority
+pub struct ProtectionAuditGrant {
+    scope: NamespaceScope,
+    namespace_epoch: NamespaceEpoch,
+    policy_generation: PolicyGeneration,
+    minted_by: ServiceInstanceRef,
+    deadline: nv_stx_errors::Deadline,
+}
+
+impl ProtectionAuditGrant {
+    /// The kernel's constructor. The values are the kernel's live view's (its caller checks them); `deadline` is the
+    /// kernel's, already capped.
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint(
+        _seal: &crate::MintToken,
+        scope: NamespaceScope,
+        namespace_epoch: NamespaceEpoch,
+        policy_generation: PolicyGeneration,
+        minted_by: ServiceInstanceRef,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Self {
+        Self {
+            scope,
+            namespace_epoch,
+            policy_generation,
+            minted_by,
+            deadline,
+        }
+    }
+
+    /// The one namespace whose outbox the record is written into.
+    pub fn scope(&self) -> NamespaceScope {
+        self.scope
+    }
+    /// The namespace epoch the grant was minted at.
+    pub fn namespace_epoch(&self) -> NamespaceEpoch {
+        self.namespace_epoch
+    }
+    /// The policy generation the grant was minted at.
+    pub fn policy_generation(&self) -> PolicyGeneration {
+        self.policy_generation
+    }
+    /// The storage instance that minted it: the writer of the record (never a principal).
+    pub fn minted_by(&self) -> ServiceInstanceRef {
+        self.minted_by
+    }
+    /// The grant's deadline.
+    pub fn deadline(&self) -> nv_stx_errors::Deadline {
+        self.deadline
+    }
+}
+
+impl core::fmt::Debug for ProtectionAuditGrant {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ProtectionAuditGrant")
+            .finish_non_exhaustive()
+    }
+}
+
 /// (S5.8 slice 1, `GET S/ingress-groups/{ig}` and `.../frontend-config`; SEAM-03 owner nv-stx5's ruling of 15 November
 /// 2026, item 3) CP-023's authority to read, for ONE management dispatch, infrastructure IngressGroup `0x0B` rows by
 /// exact point get, and nothing else: no range read, no write, no other family or domain. It is NOT a
@@ -2889,6 +3011,337 @@ impl IngressGroupReadGrant {
 impl core::fmt::Debug for IngressGroupReadGrant {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("IngressGroupReadGrant")
+            .finish_non_exhaustive()
+    }
+}
+
+/// (S4.20 P1b-1; SEAM-03 owner nv-stx5's ruling B1 of 18 November 2026, purpose 47) The authority of ONE forwarded
+/// provider dispatch to write the provider-owned rows of ONE namespace (its own administrative families, by
+/// insert-if-absent or compare-and-set only) and to move its own outbox consumer's cursor forward, in one transaction.
+/// Which families and which consumer are the provider's is the minting storage's static table, applied when the
+/// scope is built (`MetadataScope::for_provider_owned_records`). It is NOT a [`RequestContext`] and names no principal;
+/// its actor is [`ProviderOwnedRecordsGrant::minted_by`] on behalf of [`ProviderOwnedRecordsGrant::provider`]. The
+/// kernel mints it for the dispatch's origin provider only; it lives no longer than the dispatch (at most 5 s) and is
+/// never cached or reused.
+///
+/// It is neither `Clone` nor `Copy`, has no serde, DM-CBE or prost form, and the scope built from it consumes it. Its
+/// `Debug` prints nothing but its name.
+///
+/// Not passable where a request context is taken:
+/// ```compile_fail
+/// use nv_stx_types::context::{ProviderOwnedRecordsGrant, RequestContext};
+/// fn wants_ctx(_: &RequestContext) {}
+/// fn give(g: &ProviderOwnedRecordsGrant) { wants_ctx(g) }
+/// ```
+/// Not constructible outside the kernel:
+/// ```compile_fail
+/// use nv_stx_types::context::ProviderOwnedRecordsGrant;
+/// let _ = ProviderOwnedRecordsGrant::default();
+/// ```
+/// Not `Clone`:
+/// ```compile_fail
+/// fn needs_clone<T: Clone>() {}
+/// needs_clone::<nv_stx_types::context::ProviderOwnedRecordsGrant>();
+/// ```
+/// The paired positive:
+/// ```
+/// fn needs_debug<T: core::fmt::Debug>() {}
+/// needs_debug::<nv_stx_types::context::ProviderOwnedRecordsGrant>();
+/// fn by(g: &nv_stx_types::context::ProviderOwnedRecordsGrant) -> &str { g.provider() }
+/// ```
+// SEAM-02 INV-DM-32: kernel-minted only (the token is the seal); SEAM-14: never a principal's authority
+pub struct ProviderOwnedRecordsGrant {
+    scope: NamespaceScope,
+    namespace_epoch: NamespaceEpoch,
+    policy_generation: PolicyGeneration,
+    provider: String,
+    minted_by: ServiceInstanceRef,
+    deadline: nv_stx_errors::Deadline,
+}
+
+/// The values of a [`ProviderOwnedRecordsGrant`], for the kernel's constructor. Building one is harmless: only
+/// [`ProviderOwnedRecordsGrant::mint`] (kernel-only) turns it into a grant.
+#[derive(Clone, Debug)]
+pub struct ProviderOwnedRecordsGrantParts {
+    /// The one namespace the dispatch writes.
+    pub scope: NamespaceScope,
+    /// The live namespace epoch the grant was minted at.
+    pub namespace_epoch: NamespaceEpoch,
+    /// The live policy generation the grant was minted at.
+    pub policy_generation: PolicyGeneration,
+    /// The dispatch's origin provider (`cp-NNN`), the only one the grant acts for.
+    pub provider: String,
+    /// The storage instance that minted it.
+    pub minted_by: ServiceInstanceRef,
+    /// The kernel's deadline, already capped.
+    pub deadline: nv_stx_errors::Deadline,
+}
+
+impl ProviderOwnedRecordsGrant {
+    /// The kernel's constructor. The values are the kernel's live view's and the verified dispatch's (its caller
+    /// checks them).
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint(_seal: &crate::MintToken, p: ProviderOwnedRecordsGrantParts) -> Self {
+        Self {
+            scope: p.scope,
+            namespace_epoch: p.namespace_epoch,
+            policy_generation: p.policy_generation,
+            provider: p.provider,
+            minted_by: p.minted_by,
+            deadline: p.deadline,
+        }
+    }
+
+    /// The one namespace the dispatch writes.
+    pub fn scope(&self) -> NamespaceScope {
+        self.scope
+    }
+    /// The namespace epoch the grant was minted at.
+    pub fn namespace_epoch(&self) -> NamespaceEpoch {
+        self.namespace_epoch
+    }
+    /// The policy generation the grant was minted at.
+    pub fn policy_generation(&self) -> PolicyGeneration {
+        self.policy_generation
+    }
+    /// The provider the grant acts for: the verified dispatch's origin.
+    pub fn provider(&self) -> &str {
+        &self.provider
+    }
+    /// The storage instance that minted it: the actor of the write (never a principal).
+    pub fn minted_by(&self) -> ServiceInstanceRef {
+        self.minted_by
+    }
+    /// The grant's deadline, no later than the dispatch's own.
+    pub fn deadline(&self) -> nv_stx_errors::Deadline {
+        self.deadline
+    }
+}
+
+impl core::fmt::Debug for ProviderOwnedRecordsGrant {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ProviderOwnedRecordsGrant")
+            .finish_non_exhaustive()
+    }
+}
+
+/// (S4.20 P1b-3a; SEAM-03 owner nv-stx5's YES of 19 November 2026, purpose 50) The authority of ONE forwarded provider
+/// dispatch to READ the provider-owned rows of ONE namespace: point gets and one bounded range read of the families the
+/// minting storage's static table gives the dispatch's (provider, origin), applied when the scope is built
+/// (`MetadataScope::for_provider_owned_read`); no write of any kind. It is NOT a [`RequestContext`] and names no
+/// principal; its actor is [`ProviderOwnedReadGrant::minted_by`] on behalf of [`ProviderOwnedReadGrant::provider`]. The
+/// kernel mints it for the dispatch's origin provider only; it lives no longer than the dispatch (at most 5 s) and is
+/// never cached or reused.
+///
+/// It is neither `Clone` nor `Copy`, has no serde, DM-CBE or prost form, and the scope built from it consumes it. Its
+/// `Debug` prints nothing but its name.
+///
+/// Not passable where a request context is taken:
+/// ```compile_fail
+/// use nv_stx_types::context::{ProviderOwnedReadGrant, RequestContext};
+/// fn wants_ctx(_: &RequestContext) {}
+/// fn give(g: &ProviderOwnedReadGrant) { wants_ctx(g) }
+/// ```
+/// Not constructible outside the kernel:
+/// ```compile_fail
+/// use nv_stx_types::context::ProviderOwnedReadGrant;
+/// let _ = ProviderOwnedReadGrant::default();
+/// ```
+/// Not `Clone`:
+/// ```compile_fail
+/// fn needs_clone<T: Clone>() {}
+/// needs_clone::<nv_stx_types::context::ProviderOwnedReadGrant>();
+/// ```
+/// The paired positive:
+/// ```
+/// fn needs_debug<T: core::fmt::Debug>() {}
+/// needs_debug::<nv_stx_types::context::ProviderOwnedReadGrant>();
+/// fn by(g: &nv_stx_types::context::ProviderOwnedReadGrant) -> &str { g.provider() }
+/// ```
+// SEAM-02 INV-DM-32: kernel-minted only (the token is the seal); SEAM-14: never a principal's authority
+pub struct ProviderOwnedReadGrant {
+    scope: NamespaceScope,
+    namespace_epoch: NamespaceEpoch,
+    policy_generation: PolicyGeneration,
+    provider: String,
+    minted_by: ServiceInstanceRef,
+    deadline: nv_stx_errors::Deadline,
+}
+
+/// The values of a [`ProviderOwnedReadGrant`], for the kernel's constructor. Building one is harmless: only
+/// [`ProviderOwnedReadGrant::mint`] (kernel-only) turns it into a grant.
+#[derive(Clone, Debug)]
+pub struct ProviderOwnedReadGrantParts {
+    /// The one namespace the dispatch reads.
+    pub scope: NamespaceScope,
+    /// The live namespace epoch the grant was minted at.
+    pub namespace_epoch: NamespaceEpoch,
+    /// The live policy generation the grant was minted at.
+    pub policy_generation: PolicyGeneration,
+    /// The dispatch's origin provider (`cp-NNN`), the only one the grant acts for.
+    pub provider: String,
+    /// The storage instance that minted it.
+    pub minted_by: ServiceInstanceRef,
+    /// The kernel's deadline, already capped.
+    pub deadline: nv_stx_errors::Deadline,
+}
+
+impl ProviderOwnedReadGrant {
+    /// The kernel's constructor. The values are the kernel's live view's and the verified dispatch's (its caller
+    /// checks them).
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint(_seal: &crate::MintToken, p: ProviderOwnedReadGrantParts) -> Self {
+        Self {
+            scope: p.scope,
+            namespace_epoch: p.namespace_epoch,
+            policy_generation: p.policy_generation,
+            provider: p.provider,
+            minted_by: p.minted_by,
+            deadline: p.deadline,
+        }
+    }
+
+    /// The one namespace the dispatch reads.
+    pub fn scope(&self) -> NamespaceScope {
+        self.scope
+    }
+    /// The namespace epoch the grant was minted at.
+    pub fn namespace_epoch(&self) -> NamespaceEpoch {
+        self.namespace_epoch
+    }
+    /// The policy generation the grant was minted at.
+    pub fn policy_generation(&self) -> PolicyGeneration {
+        self.policy_generation
+    }
+    /// The provider the grant acts for: the verified dispatch's origin.
+    pub fn provider(&self) -> &str {
+        &self.provider
+    }
+    /// The storage instance that minted it: the actor of the read (never a principal).
+    pub fn minted_by(&self) -> ServiceInstanceRef {
+        self.minted_by
+    }
+    /// The grant's deadline, no later than the dispatch's own.
+    pub fn deadline(&self) -> nv_stx_errors::Deadline {
+        self.deadline
+    }
+}
+
+impl core::fmt::Debug for ProviderOwnedReadGrant {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ProviderOwnedReadGrant")
+            .finish_non_exhaustive()
+    }
+}
+
+/// (S4.20 P1b-2a; SEAM-03 owner nv-stx5's R1 of 19 November 2026, purpose 49) The authority of ONE storage start to
+/// register ONE statically pinned outbox consumer in ONE namespace of the node's signed catalog assignment: insert its
+/// OutboxConsumer `0x72` rows where absent, never overwrite one (a stored cursor is kept), and nothing else
+/// (`MetadataScope::for_outbox_consumer_register`). Which consumer is pinned is the minting storage's static table,
+/// checked before the mint. It is NOT a [`RequestContext`] and names no principal; its actor is
+/// [`OutboxConsumerRegisterGrant::minted_by`]. The kernel mints it per namespace and per call; it lives no longer than
+/// the start's deadline (at most 5 s) and is never cached or reused.
+///
+/// It is neither `Clone` nor `Copy`, has no serde, DM-CBE or prost form, and the scope built from it consumes it. Its
+/// `Debug` prints nothing but its name.
+///
+/// Not passable where a request context is taken:
+/// ```compile_fail
+/// use nv_stx_types::context::{OutboxConsumerRegisterGrant, RequestContext};
+/// fn wants_ctx(_: &RequestContext) {}
+/// fn give(g: &OutboxConsumerRegisterGrant) { wants_ctx(g) }
+/// ```
+/// Not constructible outside the kernel:
+/// ```compile_fail
+/// use nv_stx_types::context::OutboxConsumerRegisterGrant;
+/// let _ = OutboxConsumerRegisterGrant::default();
+/// ```
+/// Not `Clone`:
+/// ```compile_fail
+/// fn needs_clone<T: Clone>() {}
+/// needs_clone::<nv_stx_types::context::OutboxConsumerRegisterGrant>();
+/// ```
+/// The paired positive:
+/// ```
+/// fn needs_debug<T: core::fmt::Debug>() {}
+/// needs_debug::<nv_stx_types::context::OutboxConsumerRegisterGrant>();
+/// fn of(g: &nv_stx_types::context::OutboxConsumerRegisterGrant) -> &str { g.consumer() }
+/// ```
+// SEAM-02 INV-DM-32: kernel-minted only (the token is the seal); SEAM-14: never a principal's authority
+pub struct OutboxConsumerRegisterGrant {
+    scope: NamespaceScope,
+    namespace_epoch: NamespaceEpoch,
+    policy_generation: PolicyGeneration,
+    consumer: String,
+    minted_by: ServiceInstanceRef,
+    deadline: nv_stx_errors::Deadline,
+}
+
+/// The values of an [`OutboxConsumerRegisterGrant`], for the kernel's constructor. Building one is harmless: only
+/// [`OutboxConsumerRegisterGrant::mint`] (kernel-only) turns it into a grant.
+#[derive(Clone, Debug)]
+pub struct OutboxConsumerRegisterGrantParts {
+    /// The one namespace the registration writes, one of the node's assigned namespaces.
+    pub scope: NamespaceScope,
+    /// The live namespace epoch the grant was minted at.
+    pub namespace_epoch: NamespaceEpoch,
+    /// The live policy generation the grant was minted at.
+    pub policy_generation: PolicyGeneration,
+    /// The pinned consumer, the only one whose rows the grant inserts.
+    pub consumer: String,
+    /// The storage instance that minted it.
+    pub minted_by: ServiceInstanceRef,
+    /// The kernel's deadline, already capped.
+    pub deadline: nv_stx_errors::Deadline,
+}
+
+impl OutboxConsumerRegisterGrant {
+    /// The kernel's constructor. The values are the kernel's live view's and the minting storage's static table's
+    /// (its caller checks them).
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint(_seal: &crate::MintToken, p: OutboxConsumerRegisterGrantParts) -> Self {
+        Self {
+            scope: p.scope,
+            namespace_epoch: p.namespace_epoch,
+            policy_generation: p.policy_generation,
+            consumer: p.consumer,
+            minted_by: p.minted_by,
+            deadline: p.deadline,
+        }
+    }
+
+    /// The one namespace the registration writes.
+    pub fn scope(&self) -> NamespaceScope {
+        self.scope
+    }
+    /// The namespace epoch the grant was minted at.
+    pub fn namespace_epoch(&self) -> NamespaceEpoch {
+        self.namespace_epoch
+    }
+    /// The policy generation the grant was minted at.
+    pub fn policy_generation(&self) -> PolicyGeneration {
+        self.policy_generation
+    }
+    /// The pinned consumer whose rows the grant inserts.
+    pub fn consumer(&self) -> &str {
+        &self.consumer
+    }
+    /// The storage instance that minted it: the actor of the write (never a principal).
+    pub fn minted_by(&self) -> ServiceInstanceRef {
+        self.minted_by
+    }
+    /// The grant's deadline.
+    pub fn deadline(&self) -> nv_stx_errors::Deadline {
+        self.deadline
+    }
+}
+
+impl core::fmt::Debug for OutboxConsumerRegisterGrant {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("OutboxConsumerRegisterGrant")
             .finish_non_exhaustive()
     }
 }

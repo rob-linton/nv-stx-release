@@ -32,8 +32,9 @@ pub use writer::{
 };
 
 pub use time::{
-    BlockReason, Evaluator, InvertedInterval, MonotonicClock, QualifiedNow, SourceKind,
-    SourceRefusal, TimeEvidenceId, TimeQuality, TimeSource, TimeState, TimeUnavailable, UnixMillis,
+    BlockReason, Evaluator, InvertedInterval, MonotonicClock, QualifiedNow, ReadTime,
+    ReadTimeRefusal, SourceKind, SourceRefusal, TimeEvidenceId, TimeQuality, TimeSource, TimeState,
+    TimeUnavailable, UnixMillis,
 };
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-06-locking-fencing.md`).

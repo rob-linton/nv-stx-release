@@ -70,7 +70,12 @@
 //!    both resolved from the installed accounts ([`host_uid`]), and `systemctl start` of that socket before the
 //!    `nvpv/1` socket; on `Stop`, `systemctl stop` of it between the `nvpv/1` socket and the service (skipped when its
 //!    unit file was never written). A request naming the management socket itself is refused by the unit rule. A
-//!    role unit's `Start` or `Restart` writes the token to [`LAUNCH_DIR`]`/<unit>.env` (root 0600 in a root 0700
+//!    role unit's `Start` or `Restart` of a row of the compiled `ROLE_TMPFILES` (storage, lb; nv-stx3's SEAM-19 ruling
+//!    Q4, EX-D0-08 PR 2) first re-checks the admitted release's installed `share/tmpfiles.d/nv-stx-role.conf` against
+//!    the entry of that release's pinned manifest and with the InstallRelease validator and runs
+//!    `/usr/bin/systemd-tmpfiles --create <that file>` (a release whose manifest lists none applies nothing); a refused
+//!    fragment or a failed run refuses the launch before anything else is written. It then
+//!    writes the token to [`LAUNCH_DIR`]`/<unit>.env` (root 0600 in a root 0700
 //!    directory, exactly `NVSTX_INSTANCE_TOKEN=<64 hex>`) and the runtime drop-in
 //!    `/run/systemd/system/<unit>.d/`[`TOKEN_DROPIN`] holding only `EnvironmentFile=` of that file (never
 //!    `Environment=`, which `systemctl show` prints to any local user), each through a temporary name, `fsync` and
@@ -87,6 +92,8 @@
 //! the persisted epoch ([`JournalSource`]; `DEP_MODE_EPOCH_STALE` when it differs) and then run the writer in
 //! `install.rs`. An installed provider release that carries its `sysusers.d` fragment, which `install.rs` has checked,
 //! then gets `/usr/bin/systemd-sysusers <that installed file>` (SEAM-19 §3.4), the way `prepare` applies the core's.
+//! A data-service role release's checked fragments get `systemd-sysusers` then `systemd-tmpfiles --create`, each on
+//! its installed file (`install.rs` steps 7b and 7c).
 //! An `activate_generation` of a role (slice (b0)) also needs, at its `journal_seq`, the role's latest
 //! `RoleActivation` record, `activating` with the request's artifact ([`authorize_role_activation`]); its generation is
 //! the one written. `install_unit` (S1.4 (a)) checks the epoch the same way and then writes the unit's preset drop-in
@@ -109,7 +116,10 @@ use nv_stx_config::bootstrap::{
     MAX_BOOTSTRAP_BYTES, MGMT_DATA_HOSTS, NodeBootstrap, frontend_environment,
     interim_provider_service_account, interim_provider_unit,
 };
-use nv_stx_config::core_layout::{AGENT_HOME, RELEASE_SYSUSERS, SYSTEMD_SYSUSERS};
+use nv_stx_config::core_layout::{
+    AGENT_HOME, RELEASE_ROLE_SYSUSERS, RELEASE_ROLE_TMPFILES, RELEASE_SYSUSERS, SYSTEMD_SYSUSERS,
+    SYSTEMD_TMPFILES, role_tmpfiles,
+};
 use nv_stx_config::devmode::{NEVER_ENTERED, NodeMode};
 use nv_stx_config::devmode_record;
 use nv_stx_config::helper::{
@@ -300,8 +310,8 @@ pub(crate) const RUNTIME_UNIT_DIR_REL: &str = "run/systemd/system";
 /// The role unit's runtime drop-in naming its launch environment file.
 pub(crate) const TOKEN_DROPIN: &str = "60-nv-stx-instance-token.conf";
 
-/// The fixed calls: systemctl, each on a unit of a compiled row, and systemd-sysusers on an installed release's own
-/// fragment; nothing else is ever run.
+/// The fixed calls: systemctl, each on a unit of a compiled row, and systemd-sysusers and systemd-tmpfiles on an
+/// installed release's own fragment; nothing else is ever run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Call {
     DaemonReload,
@@ -321,6 +331,13 @@ pub(crate) enum Call {
     ReloadFrontend,
     /// `systemd-sysusers` on the installed `releases/<digest>/`[`RELEASE_SYSUSERS`], after `install.rs` checked it.
     Sysusers(ArtifactDigest),
+    /// `systemd-sysusers` on the installed `releases/<digest>/`[`RELEASE_ROLE_SYSUSERS`] of a data-service release,
+    /// after `install.rs` checked it (step 7b).
+    RoleSysusers(ArtifactDigest),
+    /// `systemd-tmpfiles --create` on the installed `releases/<digest>/`[`RELEASE_ROLE_TMPFILES`] of a data-service
+    /// release, after `install.rs` checked it: at InstallRelease (step 7c) and before each start of its role unit.
+    /// Never `--remove`, `--clean` or `--boot`, never a directory or a glob.
+    RoleTmpfiles(ArtifactDigest),
     /// `systemd-sysusers --inline <line>`: a compiled row's own account line
     /// ([`InterimProviderUnit::helper_account`]), never request text.
     SysusersInline(&'static str),
@@ -347,6 +364,21 @@ impl Call {
                 SYSTEMD_SYSUSERS.to_owned(),
                 format!(
                     "{INTERIM_RELEASES_DIR}/{}/{RELEASE_SYSUSERS}",
+                    nv_stx_package::digest::hex(&d.0)
+                ),
+            ],
+            Self::RoleSysusers(d) => vec![
+                SYSTEMD_SYSUSERS.to_owned(),
+                format!(
+                    "{INTERIM_RELEASES_DIR}/{}/{RELEASE_ROLE_SYSUSERS}",
+                    nv_stx_package::digest::hex(&d.0)
+                ),
+            ],
+            Self::RoleTmpfiles(d) => vec![
+                SYSTEMD_TMPFILES.to_owned(),
+                "--create".to_owned(),
+                format!(
+                    "{INTERIM_RELEASES_DIR}/{}/{RELEASE_ROLE_TMPFILES}",
                     nv_stx_package::digest::hex(&d.0)
                 ),
             ],
@@ -1929,6 +1961,49 @@ pub(crate) fn ran(s: Result<ChildStatus, Refusal>, call: Call) -> Result<(), Ref
     }
 }
 
+/// Before a role unit's start or restart (nv-stx3's SEAM-19 ruling Q4, EX-D0-08 PR 2): for a row of the compiled
+/// `ROLE_TMPFILES`, the active release `release` (the one `roles/<role>/active` names, resolved at authorization) has
+/// its installed [`RELEASE_ROLE_TMPFILES`] re-checked by `install::active_role_tmpfiles` against the same entry of that
+/// release's pinned manifest and with the InstallRelease validator, then `systemd-tmpfiles --create` runs on that one
+/// file ([`Call::RoleTmpfiles`]). A release whose manifest lists no fragment (built before it) applies nothing. A
+/// refused fragment (listed but missing, present but unlisted, a digest or rule mismatch) or a failed run refuses the
+/// start.
+fn role_directories(
+    h: &Host,
+    unit: &RoleUnit,
+    release: &ArtifactDigest,
+    sys: &mut dyn Systemctl,
+) -> Result<(), Refusal> {
+    let Some(row) = role_tmpfiles(unit.unit) else {
+        return Ok(());
+    };
+    let listed = install::active_role_tmpfiles(&h.root, h.root_uid, release, row).inspect_err(|r| {
+        tracing::error!(
+            svc = "agent",
+            instance = "nv-stx-helper",
+            origin = "core",
+            role = unit.role,
+            f.unit = unit.unit,
+            f.code = r.code,
+            f.detail = %r.detail,
+            "drain-queue: the active role release's tmpfiles fragment is refused; the start is refused"
+        );
+    })?;
+    if !listed {
+        tracing::info!(
+            svc = "agent",
+            instance = "nv-stx-helper",
+            origin = "core",
+            role = unit.role,
+            f.unit = unit.unit,
+            "drain-queue: the active role release's manifest lists no tmpfiles fragment; none applied"
+        );
+        return Ok(());
+    }
+    let call = Call::RoleTmpfiles(*release);
+    ran(sys.run(call), call)
+}
+
 /// Acts on an authorized plan.
 fn execute(h: &Host, plan: &Plan, sys: &mut dyn Systemctl) -> Result<String, Refusal> {
     match plan {
@@ -2019,6 +2094,10 @@ fn execute(h: &Host, plan: &Plan, sys: &mut dyn Systemctl) -> Result<String, Ref
             } else {
                 Call::StartRole(unit)
             };
+            // nv-stx3's ruling Q4: /run is empty after a reboot, so the role's directories are re-created before every
+            // start, from the active release's own fragment only, re-checked first; a failure refuses the start
+            // before the token is placed, so the unit never starts with missing directories
+            role_directories(h, unit, release, sys)?;
             let launched = place_token(h, unit, token)
                 .and_then(|()| ran(sys.run(Call::DaemonReload), Call::DaemonReload))
                 .and_then(|()| ran(sys.run(call), call));
@@ -2094,6 +2173,25 @@ fn act(
         HelperAction::InstallRelease { artifact } => {
             epoch_current(req, journal)?;
             let done = install::install_release(&h.root, &owners, artifact, ports)?;
+            if done.role_sysusers.is_some() || done.role_tmpfiles {
+                // install.rs checked both role fragments (steps 7b, 7c) before either is applied here
+                let mut detail = done.detail;
+                if let Some(account) = done.role_sysusers {
+                    // SEAM-19 INV-DEP-01: the role account is applied here, at InstallRelease, from the installed and
+                    // checked release file by its fixed path; never at boot, and never through a sysusers.d directory
+                    let call = Call::RoleSysusers(*artifact);
+                    ran(sys.run(call), call)?;
+                    detail.push_str(&format!("; its role account {account} applied"));
+                }
+                if done.role_tmpfiles {
+                    // SEAM-19 INV-DEP-01: the role directories likewise, after the accounts they name, by the
+                    // installed file's fixed path only (never a tmpfiles.d directory the boot service reads)
+                    let call = Call::RoleTmpfiles(*artifact);
+                    ran(sys.run(call), call)?;
+                    detail.push_str("; its role directories created");
+                }
+                return Ok(detail);
+            }
             let Some(instance) = done.sysusers else {
                 return Ok(done.detail);
             };

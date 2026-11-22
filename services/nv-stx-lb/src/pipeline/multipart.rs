@@ -307,7 +307,9 @@ impl<C: MonotonicClock> Pipeline<C> {
                 let plan =
                     plan_complete(target, m.exec.request_cap(), m.exec.complete_continuation())?;
                 token(none, CapKind::ObjectPublish)?;
-                let committed = m.exec.complete(m.eh, parts, plan).await.map_err(exec_err)?;
+                let committed = Box::pin(m.exec.complete(m.eh, parts, plan, self.exec.as_ref()))
+                    .await
+                    .map_err(exec_err)?;
                 let object = object_key(m.key)?;
                 let version = (!committed.public_version_id.is_empty())
                     .then_some(committed.public_version_id);

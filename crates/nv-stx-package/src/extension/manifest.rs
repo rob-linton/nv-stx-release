@@ -310,6 +310,26 @@ pub const METRIC_RESERVED_PREFIX: &str = "nvstx_";
 /// The capability that host method 0x000A needs, requested exactly when `metrics` is non-empty (V10).
 pub const METRIC_EMIT: &str = "metric.emit";
 
+/// The least `tick_s` a provider may declare (S4.20 P1b-2b; SEAM-17 co-owner nv-stx's condition 4, SEAM-16 owner
+/// nv-stx6's (1)d): below it the manifest is refused at verify, never clamped.
+pub const TICK_S_MIN: u32 = 5;
+/// The largest `tick_s` a provider may declare (S4.20 P1b-2b; condition 4): above it the manifest is refused, never
+/// clamped.
+pub const TICK_S_MAX: u32 = 3600;
+/// The closed set of host-tick capability names (S4.20 P1b-2b; SEAM-16 owner nv-stx6's (A)): the nested `0x0101`
+/// `metadata.dispatch` operations a provider may name inside a host-driven tick. `tick_capabilities[].name` is one of
+/// these; the agent's relay grants at most the declared ones, capped per installation. These are not §3.14.1 registry
+/// capabilities (those are `nvwk/1` broker calls of bucket plugins), so they are declared in their own array.
+/// (S4.20 P1b-3b) `records.read` joins the set: the tick reads its own cursor rows before it commits (SEAM-03 owner
+/// nv-stx5's C1; storage's (provider, caller) table stays the outer ceiling of which families it reads).
+pub const TICK_CAPABILITIES: [&str; 5] = [
+    "outbox.consumer_read",
+    "outbox.consumer_ack",
+    "records.commit",
+    "outbox.consumer_namespaces",
+    "records.read",
+];
+
 /// Whether `name` matches `^[a-z][a-z0-9_]{0,47}$` (the schema's `metric_decl.name` pattern).
 pub fn metric_name_ok(name: &str) -> bool {
     pat(
@@ -364,6 +384,15 @@ pub struct ExtensionManifest {
     pub integration: Option<SchemaRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upgrade_guidance: Option<String>,
+    /// (S4.20 P1b-2b) A trusted provider process's host-driven tick period in seconds, [`TICK_S_MIN`]..=[`TICK_S_MAX`]
+    /// (step 3); V10 refuses it on a bucket plugin, on a class not hosted as a `provider-process`, and without
+    /// `tick_capabilities`. Absent: the host never ticks the provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tick_s: Option<u32>,
+    /// (S4.20 P1b-2b) The nested operations the provider calls inside a tick, in the `capabilities[]` entry shape, each
+    /// name one of [`TICK_CAPABILITIES`] at version `1`; present exactly with `tick_s` (V10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tick_capabilities: Option<Vec<CapabilityRequest>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extensions: Option<BTreeMap<String, ManifestExtension>>,
 }
@@ -939,6 +968,32 @@ impl ExtensionManifest {
         if let Some(g) = &self.upgrade_guidance {
             check(chars_le(g, 4096), "/upgrade_guidance", "maxLength")?;
         }
+        // S4.20 P1b-2b (condition 4): out of bounds is refused, never clamped
+        if let Some(t) = self.tick_s {
+            range(
+                u64::from(t),
+                u64::from(TICK_S_MIN),
+                u64::from(TICK_S_MAX),
+                "/tick_s",
+            )?;
+        }
+        if let Some(caps) = &self.tick_capabilities {
+            array(caps, "/tick_capabilities", 1, TICK_CAPABILITIES.len(), true)?;
+            for (i, c) in caps.iter().enumerate() {
+                let at = format!("/tick_capabilities/{i}");
+                check(
+                    TICK_CAPABILITIES.contains(&c.name.as_str()),
+                    format!("{at}/name"),
+                    "enum",
+                )?;
+                check(c.version == "1", format!("{at}/version"), "const")?;
+                check(
+                    chars_le(&c.reason, 256),
+                    format!("{at}/reason"),
+                    "maxLength",
+                )?;
+            }
+        }
         if let Some(x) = &self.extensions {
             check(x.len() <= 64, "/extensions", "maxProperties")?;
             for k in x.keys() {
@@ -1057,6 +1112,9 @@ pub enum ConsistencyProblem {
     MetricReservedPrefix(String),
     /// `metric.emit` requested without a declared metric, or metrics declared without `metric.emit` (WP-D2-02 slice 7).
     MetricEmitMismatch,
+    /// (S4.20 P1b-2b) `tick_s`/`tick_capabilities` on a package that may not be ticked, or one without the other, or a
+    /// tick capability named twice; the text names the rule.
+    Tick(&'static str),
 }
 
 impl fmt::Display for ConsistencyProblem {
@@ -1116,6 +1174,7 @@ impl fmt::Display for ConsistencyProblem {
             ConsistencyProblem::MetricEmitMismatch => f.write_str(
                 "metrics: declared exactly when the capability metric.emit is requested",
             ),
+            ConsistencyProblem::Tick(why) => write!(f, "tick_s: {why}"),
         }
     }
 }
@@ -1153,6 +1212,7 @@ impl ExtensionManifest {
         if linked != self.hosting.service.is_some() {
             return Err(P::HostingService);
         }
+        self.check_tick()?;
         check_metric_declarations(
             self.metrics.as_deref().unwrap_or_default(),
             self.capabilities.iter().map(|c| c.name.as_str()),
@@ -1230,6 +1290,50 @@ impl ExtensionManifest {
         }
         Ok(())
     }
+
+    /// V10's tick rules (S4.20 P1b-2b; SEAM-16 owner nv-stx6's (1)a-c): only a trusted provider hosted as a
+    /// `provider-process` (`nvpv/1`, operator-installed) may declare `tick_s`, never a bucket plugin (`nvwk/1`); `tick_s`
+    /// and `tick_capabilities` come together; no tick capability is named twice. The bounds and the closed name set
+    /// are step 3's ([`TICK_S_MIN`], [`TICK_S_MAX`], [`TICK_CAPABILITIES`]).
+    fn check_tick(&self) -> Result<(), ConsistencyProblem> {
+        use ConsistencyProblem as P;
+        if self.tick_s.is_none() && self.tick_capabilities.is_none() {
+            return Ok(());
+        }
+        // SEAM-16 INV-EXT-01: a tenant plugin worker is never ticked by the host; a plugin manifest with tick_s is refused
+        if self.class == ExtensionClass::BucketPlugin {
+            return Err(P::Tick("a bucket plugin may not declare a host tick"));
+        }
+        if !self
+            .hosting
+            .modes
+            .contains(&HostingModeKind::ProviderProcess)
+        {
+            return Err(P::Tick(
+                "only a provider-process provider may declare a host tick",
+            ));
+        }
+        let Some(caps) = &self.tick_capabilities else {
+            return Err(P::Tick("tick_s without a tick capability"));
+        };
+        if self.tick_s.is_none() {
+            return Err(P::Tick("tick_capabilities without tick_s"));
+        }
+        let names: BTreeSet<&str> = caps.iter().map(|c| c.name.as_str()).collect();
+        if names.len() != caps.len() {
+            return Err(P::Tick("a tick capability named twice"));
+        }
+        Ok(())
+    }
+
+    /// The declared host-tick capability names (S4.20 P1b-2b), empty without a tick.
+    pub fn tick_capability_names(&self) -> BTreeSet<&str> {
+        self.tick_capabilities
+            .iter()
+            .flatten()
+            .map(|c| c.name.as_str())
+            .collect()
+    }
 }
 
 /// V10's metric rules (WP-D2-02 slice 7; SEAM-16 owner's ruling and SEAM-18 owner's conditions, 10 November 2026):
@@ -1269,6 +1373,8 @@ pub enum DeclaredTextProblem {
     /// `metrics[index].help` is not plain text by the `errors[].message` rule: longer than 256 bytes, or a Cc or Cf
     /// character, or `{`/`}` (WP-D2-02 slice 7).
     MetricHelp { index: usize },
+    /// (S4.20 P1b-2b) `tick_capabilities[index].reason`, by the `capabilities[].reason` rule.
+    TickCapabilityReason { index: usize },
 }
 
 impl fmt::Display for DeclaredTextProblem {
@@ -1284,6 +1390,10 @@ impl fmt::Display for DeclaredTextProblem {
             DeclaredTextProblem::MetricHelp { index } => write!(
                 f,
                 "metrics[{index}].help: not plain text of at most 256 bytes"
+            ),
+            DeclaredTextProblem::TickCapabilityReason { index } => write!(
+                f,
+                "tick_capabilities[{index}].reason: not plain text of at most 256 bytes"
             ),
         }
     }
@@ -1307,6 +1417,15 @@ impl ExtensionManifest {
                     .any(|ch| ch.is_control() || is_format_char(ch))
             {
                 return Err(DeclaredTextProblem::CapabilityReason { index });
+            }
+        }
+        for (index, c) in self.tick_capabilities.iter().flatten().enumerate() {
+            if c.reason.len() > MAX_REASON_BYTES
+                || c.reason
+                    .chars()
+                    .any(|ch| ch.is_control() || is_format_char(ch))
+            {
+                return Err(DeclaredTextProblem::TickCapabilityReason { index });
             }
         }
         if let Some(g) = &self.upgrade_guidance

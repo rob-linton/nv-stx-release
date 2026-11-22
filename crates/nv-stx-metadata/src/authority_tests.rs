@@ -883,6 +883,8 @@ impl GuardedTxn for MemTxn<'_> {
             if let Some(m) = &marker {
                 self.gate.marker(m)?;
             }
+            // as CP-019's commit: the purpose's commit-time check, marker or not
+            self.gate.at_commit()?;
             let mut rows = self.mem.rows.lock().unwrap();
             // every read (and expected revision) must still hold: otherwise another writer won (MD_CONFLICT)
             for (k, rev) in &self.reads {
@@ -2430,6 +2432,76 @@ fn outbox_class_page_keeps_one_class_and_reports_how_far_it_read() {
     assert_eq!((p.events.len(), p.through, p.more), (0, 4, false));
 }
 
+/// (S3.9 slice 5a, SEAM-03 owner ruling (ii) point 2) An `Unknown` row (a well-formed type of a class this binary
+/// does not register, which now decodes) is passed unseen by every read, while the read still reports it covered:
+/// - DENY delivery: a consumer registered for every class (`classes` empty) never receives it;
+/// - DENY class filter: no class filter matches it, not even one naming every registered class, and a consumer row
+///   cannot register its name (R2 refuses an unregistered class_filter name);
+/// - DENY LB stream: the LB's two classes never match it, and it has no `EventClass`, so no `InvalidationEvent` (whose
+///   class is an `EventClass` that `check_batch` requires `streams_to_lb`) can carry it.
+#[test]
+fn an_unknown_row_is_never_delivered_matched_or_streamed() {
+    use crate::records::outbox::{OutboxConsumer, OutboxType, type_of};
+    let ev = |order: u64, ty: &str| {
+        let id = OutboxEventId::from_bytes([u8::try_from(order).unwrap(); 16]).unwrap();
+        (
+            OutboxEventKey {
+                partition: 3,
+                commit_order: order,
+                event: id,
+            },
+            outbox::OutboxEvent {
+                id: id.as_bytes().to_vec(),
+                r#type: ty.to_string(),
+                time_ns: 1,
+                partition: 3,
+                commit_order: order,
+                commit_id: Vec::new(),
+                policy_generation: 1,
+                trace_id: Vec::new(),
+                data: Vec::new(),
+                bytes_through: None,
+            },
+        )
+    };
+    const LATER: &str = "nvstx.some-later-class.v1";
+    assert_eq!(
+        type_of(LATER),
+        Some(OutboxType::Unknown("some-later-class"))
+    );
+    let routing = outbox::event_type(EventClass::RoutingInvalidate);
+    let run = vec![ev(5, LATER), ev(6, &routing), ev(7, LATER)];
+    // delivery: a consumer of every class gets only the registered row, and the read covered both unknown rows
+    let p = outbox_classes_page(run.clone(), 4, 8, &[]);
+    let orders: Vec<u64> = p.events.iter().map(|(k, _)| k.commit_order).collect();
+    assert_eq!((orders, p.through), (vec![6], 7));
+    // class filter: even every registered class at once never matches it
+    let p = outbox_classes_page(run.clone(), 4, 8, EventClass::ALL);
+    let orders: Vec<u64> = p.events.iter().map(|(k, _)| k.commit_order).collect();
+    assert_eq!(orders, vec![6]);
+    let consumer = OutboxConsumer {
+        bytes_acked: None,
+        consumer_id: "later".into(),
+        mandatory: false,
+        class_filter: vec!["some-later-class".into()],
+        max_evidence_version: 0,
+        acked_order: 0,
+        consumer_fence: 1,
+        updated_ns: 1,
+    };
+    assert!(crate::records::publication::encode_body(&consumer).is_err());
+    // LB stream: its two classes never match it, and it names no EventClass an InvalidationEvent could carry
+    let lb: Vec<EventClass> = EventClass::ALL
+        .iter()
+        .copied()
+        .filter(|c| c.streams_to_lb())
+        .collect();
+    let p = outbox_classes_page(run, 4, 8, &lb);
+    let orders: Vec<u64> = p.events.iter().map(|(k, _)| k.commit_order).collect();
+    assert_eq!((orders, p.through), (vec![6], 7));
+    assert_eq!(outbox::class_of(LATER), None);
+}
+
 /// Slice 2c: a `GuardedTxn` without a range read (this test double) refuses both reads with `ERR_FEATURE_DISABLED`,
 /// never an empty answer (INV-MD-19).
 #[test]
@@ -3629,4 +3701,161 @@ fn a_snapshot_without_a_range_read_refuses_scan() {
     }
     let e = block_on(snap.scan_staging_leases(None, 1)).unwrap_err();
     assert_eq!(e.code(), nv_stx_errors::err::ERR_FEATURE_DISABLED);
+}
+
+/// (S4.32 S6r PR C, nv-stx-6e's L1) The outbox draft of a `top.protection.rows_lost` event in `s`'s namespace by the
+/// system actor `storage`, with `action`, as storage's `lost_rows::audit::draft` builds it.
+fn rows_lost_draft(s: &MetadataScope, event: u8, action: u32) -> OutboxEventDraft {
+    use nv_stx_telemetry::audit::proto::{
+        self as tp, actor::Actor as ActorForm, audit_outcome::Outcome, audit_source::Source,
+        mode_stamp::Mode,
+    };
+    let scope_t = tp::TelemetryScope {
+        kind: tp::ScopeKind::Namespace as i32,
+        tenant_id: s.tenant_id().unwrap().as_bytes().to_vec(),
+        namespace_id: s.namespace_id().unwrap().as_bytes().to_vec(),
+        ..Default::default()
+    };
+    let ev = tp::AuditEvent {
+        schema_version: nv_stx_telemetry::audit::SCHEMA_VERSION,
+        event_id: vec![event; 16],
+        kind_code: nv_stx_telemetry::audit::kinds::TOP_PROTECTION_ROWS_LOST,
+        stream: Some(tp::AuditStreamRef {
+            scope: Some(scope_t.clone()),
+            stream_kind: tp::StreamKind::T1 as i32,
+            partition: vec![0, 0],
+        }),
+        occurred_unix_ns: 1_800_000_000_000_000_000,
+        clock: Some(tp::ClockQualityStamp {
+            state: tp::ClockState::Unqualified as i32,
+            uncertainty_ns: None,
+            policy_generation: 0,
+        }),
+        source: Some(tp::AuditSource {
+            source: Some(Source::Live(tp::LiveSource {
+                node_id: vec![0x6E; 16],
+                service: "storage".into(),
+                boot_epoch: 0,
+                console_id: Vec::new(),
+            })),
+        }),
+        actor: Some(tp::Actor {
+            actor: Some(ActorForm::System(tp::SystemActor {
+                service: "storage".into(),
+            })),
+        }),
+        target: Some(tp::AuditTarget {
+            scope: Some(scope_t),
+            ..Default::default()
+        }),
+        action,
+        outcome: Some(tp::AuditOutcome {
+            outcome: Some(Outcome::Succeeded(tp::Succeeded {})),
+        }),
+        mode: Some(tp::ModeStamp {
+            mode: Some(Mode::Production(tp::Production {})),
+        }),
+        ..Default::default()
+    };
+    OutboxEventDraft {
+        event_id: id(event),
+        class: EventClass::AuditRequired,
+        partition: 0,
+        time_ns: 7,
+        commit_id: None,
+        policy_generation: 1,
+        trace_id: None,
+        data: nv_stx_telemetry::audit::encode(&ev).unwrap(),
+    }
+}
+
+/// (S4.32 S6r PR C, nv-stx-6e's L1) At commit, through the in-memory double that commits as CP-019 does (the gate's
+/// `at_commit` after any marker): ALLOW the `emit` of one rows-lost event (event and head move together), twice, the
+/// head advancing by one each time; DENY (`MD_SCOPE_VIOLATION`, nothing stored) the event without its head move, the
+/// head move without its event, and an empty commit; DENY an event of action 157 at its write.
+#[test]
+fn s432_s6r_c_l1_a_protection_audit_commit_lands_its_event_and_head_move_together() {
+    let mem = Mem::default();
+    let s = MetadataScope::for_test_protection_audit(
+        id(1),
+        id(0x2A),
+        id(0x58),
+        Deadline::after(Instant::now(), Duration::from_secs(5)),
+    );
+    let head_key = OutboxPartitionHeadKey { partition: 0 };
+    let begin = || block_on(mem.begin(&s, TxnOptions::publication(s.deadline()))).unwrap();
+    let stored_head = || {
+        let k = head_key.encode(&s).unwrap();
+        mem.rows.lock().unwrap().get(&k).map(|(rev, body)| {
+            let h = outbox::OutboxPartitionHead::decode_body(
+                body,
+                <outbox::OutboxPartitionHead as Record>::SCHEMA_VERSION,
+            )
+            .unwrap();
+            (h.next_order, *rev)
+        })
+    };
+    let rows = || mem.rows.lock().unwrap().len();
+    // ALLOW: emit, as storage's lost-rows record does, then the self-marked commit
+    for (event, want) in [(0x61, 1), (0x62, 2)] {
+        let mut t = begin();
+        let pos = block_on(t.emit(rows_lost_draft(&s, event, 155))).unwrap();
+        assert_eq!(pos.commit_order, want);
+        block_on(t.commit(None)).unwrap();
+        assert_eq!(stored_head().unwrap().0, want + 1);
+    }
+    let before = rows();
+    // DENY: the event alone (inserted at the head's next order, read first as emit does; the head never moved)
+    let mut t = begin();
+    let read = block_on(t.get_for_update::<outbox::OutboxPartitionHead>(&head_key))
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.record.next_order, 3);
+    let ev = rows_lost_draft(&s, 0x63, 156);
+    let body = outbox::OutboxEvent {
+        id: ev.event_id.as_bytes().to_vec(),
+        r#type: outbox::event_type(ev.class),
+        time_ns: ev.time_ns,
+        partition: 0,
+        commit_order: 3,
+        policy_generation: 1,
+        data: ev.data,
+        ..outbox::OutboxEvent::default()
+    };
+    t.put_if_revision(
+        &OutboxEventKey {
+            partition: 0,
+            commit_order: 3,
+            event: ev.event_id,
+        },
+        &body,
+        None,
+    )
+    .unwrap();
+    let e = block_on(t.commit(None)).unwrap_err();
+    assert_eq!(code(&e), md::MD_SCOPE_VIOLATION, "an event alone");
+    // DENY: the head move alone (read, advanced by one at its revision)
+    let mut t = begin();
+    let read = block_on(t.get_for_update::<outbox::OutboxPartitionHead>(&head_key))
+        .unwrap()
+        .unwrap();
+    let moved = outbox::OutboxPartitionHead {
+        next_order: read.record.next_order + 1,
+        ..read.record.clone()
+    };
+    t.put_if_revision(&head_key, &moved, Some(read.revision))
+        .unwrap();
+    let e = block_on(t.commit(None)).unwrap_err();
+    assert_eq!(code(&e), md::MD_SCOPE_VIOLATION, "a head move alone");
+    // DENY: a commit that wrote nothing
+    let e = block_on(begin().commit(None)).unwrap_err();
+    assert_eq!(code(&e), md::MD_SCOPE_VIOLATION, "an empty commit");
+    // DENY: action 157 is refused at its write, before any commit
+    let mut t = begin();
+    let e = block_on(t.emit(rows_lost_draft(&s, 0x64, 157))).unwrap_err();
+    assert_eq!(code(&e), md::MD_SCOPE_VIOLATION, "action 157");
+    block_on(t.rollback()).unwrap();
+    // nothing refused was stored: the head is where the two ALLOWs left it
+    assert_eq!(rows(), before);
+    assert_eq!(stored_head().unwrap().0, 3);
 }

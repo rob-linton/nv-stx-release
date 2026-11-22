@@ -266,6 +266,26 @@ pub(crate) fn scrub_open_ctx_of(
     .expect("the kernel mints the scrub-open context")
 }
 
+/// (S4.18 T5-1b) The kernel's export-read context (`mint_export_read_context`, operation EXPORT_READ) for `bucket` in
+/// namespace `scope`, from [`scrub_live`] over `base`'s storage instance.
+pub(crate) fn export_read_ctx_of(
+    base: &RequestContext,
+    scope: NamespaceScope,
+    bucket: &BucketContext,
+) -> Arc<RequestContext> {
+    let (local, live) = scrub_live(base, scope, core::slice::from_ref(bucket));
+    nv_stx_kernel::authority::mint_export_read_context(
+        &live,
+        &local,
+        scope,
+        tid(0x12),
+        bucket.bucket,
+        tid(0x5E),
+        Deadline::after(Instant::now(), Duration::from_secs(30)),
+    )
+    .expect("the kernel mints the export-read context")
+}
+
 /// (S4.12b part (b)) The kernel's plain scrub context (`mint_scrub_context`, operation PARITY_SCRUB, no bucket) for
 /// `base`'s namespace.
 pub(crate) fn parity_scrub_ctx_of(base: &RequestContext) -> Arc<RequestContext> {
@@ -362,6 +382,10 @@ pub(crate) struct Mem {
     /// S6.23 (the md.cleared_at gate, C1): the ClusterMembership record revision a transaction reads
     /// (`GuardedTxn::cluster_membership_revision`); 0 answers no record.
     pub(crate) membership_revision: std::sync::atomic::AtomicU64,
+    /// S1.16 (G4 PR-1): `true`: a commit's marker is also a row, written expected absent as CP-019 writes it (a marker
+    /// already there is the commit's `MD_CONFLICT`), so a later transaction reads it back (`reconcile_commit`,
+    /// `marker_resolution`). `false` (the default): markers are kept in [`Mem::markers`] only, as before.
+    pub(crate) markers_as_rows: std::sync::atomic::AtomicBool,
 }
 
 /// One buffered write of [`Mem::last_writes`]: (key, put body or `None` for a delete, expected absent).
@@ -719,9 +743,11 @@ impl GuardedTxn for MemTxn<'_> {
     {
         let got = (|| {
             check_scan_limit(limit)?;
-            // S6.25 (F) D3: the purpose's family gate, as CP-019 asks it
-            self.gate.scan_of::<R>()?;
+            // S6.25 (F) D3: the purpose's family gate, as CP-019 asks it; (S4.20 P1b-3c2) in TikvTxn::scan's order, the
+            // bounds under this scope first and the gate with them (`scan_range`), so a purpose whose range reads are
+            // bounded (ProviderOwnedRead, BindingAdmin) is judged on its bounds, as on TiKV
             let b = r.bounds(&self.scope)?;
+            self.gate.scan_range::<R>(&b)?;
             let rows = self.mem.rows.lock().unwrap();
             rows.range(b.start..b.end)
                 .take(usize::try_from(limit).unwrap())
@@ -787,9 +813,55 @@ impl GuardedTxn for MemTxn<'_> {
         evs: Vec<nv_stx_metadata::authority::OutboxEventDraft>,
     ) -> impl Future<Output = Result<Vec<nv_stx_metadata::authority::OutboxPosition>, MdError>> + Send
     {
+        use nv_stx_metadata::authority::OutboxPartitionHeadKey;
+        use nv_stx_metadata::records::outbox::OutboxPartitionHead;
         let mut out = Vec::new();
         let mut failed = None;
+        // (S3.7 task 4a) the partition head as CP-019's emit_all reads it and moves it by compare-and-set, asked of the
+        // purpose's gate only: the double keeps no head row, but a gated scope judges the head as it would there.
+        // (S4.32 S5, #3770 MED-1) Read FIRST, as CP-019 does, so the gate judges each event against the order the read
+        // gives: absent while the partition holds no event, else naming the order after its last event, at that order
+        // as its revision.
+        let mut head = None;
+        if let Some(p) = evs.first().map(|e| e.partition) {
+            let last = {
+                let outbox = self.mem.outbox.lock().unwrap();
+                let stored = outbox
+                    .range((p, 0)..=(p, u64::MAX))
+                    .next_back()
+                    .map(|(k, (_, e))| (k.1, e.id.clone()));
+                let pending = self
+                    .emitted
+                    .iter()
+                    .filter(|(k, _)| k.partition == p)
+                    .max_by_key(|(k, _)| k.commit_order)
+                    .map(|(k, e)| (k.commit_order, e.id.clone()));
+                stored.into_iter().chain(pending).max_by_key(|s| s.0)
+            };
+            let read = last.map(|(order, id)| Versioned {
+                record: OutboxPartitionHead {
+                    next_order: order + 1,
+                    last_event_id: id,
+                    bytes_emitted: None,
+                },
+                revision: order,
+            });
+            let key = (OutboxPartitionHeadKey { partition: p })
+                .encode(&self.scope)
+                .and_then(|k| {
+                    self.gate.get::<OutboxPartitionHead>(&k)?;
+                    self.gate.read::<OutboxPartitionHead>(&k, read.as_ref());
+                    Ok(k)
+                });
+            match key {
+                Ok(k) => head = Some((k, read)),
+                Err(e) => failed = Some(e),
+            }
+        }
         for ev in evs {
+            if failed.is_some() {
+                break;
+            }
             let p = ev.partition;
             let next = {
                 let outbox = self.mem.outbox.lock().unwrap();
@@ -837,21 +909,25 @@ impl GuardedTxn for MemTxn<'_> {
                 commit_order: next,
             });
         }
-        // (S3.7 task 4a) the partition head as CP-019's emit_all reads it and moves it by compare-and-set, asked of the
-        // purpose's gate only: the double keeps no head row, but a gated scope judges the head write as it would there
+        // (S4.32 S6r PR C L1) the head moved as CP-019 moves it, from the order read, past each event, at the revision
+        // read (insert-if-absent for an absent head)
         if failed.is_none()
-            && let Some(p) = out.first().map(|o| o.partition)
+            && !out.is_empty()
+            && let Some((k, read)) = head
         {
-            use nv_stx_metadata::authority::OutboxPartitionHeadKey;
-            use nv_stx_metadata::records::outbox::OutboxPartitionHead;
-            let head = OutboxPartitionHeadKey { partition: p }
-                .encode(&self.scope)
-                .and_then(|k| {
-                    self.gate.get::<OutboxPartitionHead>(&k)?;
-                    self.gate
-                        .put(&k, &OutboxPartitionHead::default(), Some(None))
-                });
-            failed = head.err();
+            let moved = OutboxPartitionHead {
+                next_order: read.as_ref().map_or(1, |v| v.record.next_order) + out.len() as u64,
+                last_event_id: self
+                    .emitted
+                    .last()
+                    .map(|(_, e)| e.id.clone())
+                    .unwrap_or_default(),
+                bytes_emitted: None,
+            };
+            failed = self
+                .gate
+                .put(&k, &moved, Some(read.map(|v| v.revision)))
+                .err();
         }
         async move { failed.map_or(Ok(out), Err) }
     }
@@ -1125,12 +1201,27 @@ impl MemTxn<'_> {
             if let Some(m) = &marker {
                 self.gate.marker(m)?;
             }
+            // as CP-019's commit: the purpose's commit-time check, marker or not (S4.32 S6r PR C L1)
+            self.gate.at_commit()?;
             let mut rows = self.mem.rows.lock().unwrap();
             for (k, rev) in &self.reads {
                 if rows.get(k).map(|(r, _)| *r) != *rev {
                     return Err(conflict());
                 }
             }
+            // S1.16: the marker as a row, expected absent (INV-MD-60), when the test asks for it
+            let marker_row = match &marker {
+                Some(m) if self.mem.markers_as_rows.load(Ordering::SeqCst) => {
+                    let k = m.key().encode(&self.scope)?;
+                    if rows.contains_key(&k) {
+                        return Err(conflict());
+                    }
+                    let mut b = Vec::new();
+                    m.body().encode_body(&mut b)?;
+                    Some((k, b))
+                }
+                _ => None,
+            };
             // as CP-019's commit: a marker is required unless the scope is self-marked (the first-tenant latch, P6)
             assert!(
                 marker.is_some() || self.scope.self_marked_commit().is_some(),
@@ -1242,6 +1333,9 @@ impl MemTxn<'_> {
                         rows.remove(&k);
                     }
                 }
+            }
+            if let Some((k, b)) = marker_row {
+                rows.insert(k, (1, b));
             }
             self.mem.commits.fetch_add(1, Ordering::SeqCst);
             Ok(CommitOutcome::Committed { commit_ts: 1 })

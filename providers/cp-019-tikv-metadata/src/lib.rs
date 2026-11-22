@@ -36,6 +36,8 @@ pub mod bed_source;
 /// login rows (`0x05`, `0x25`), and (S2.9) a second tenant's rows with its root's login: only with `bed-config-source`.
 #[cfg(feature = "bed-config-source")]
 pub mod bed_system_seed;
+/// S85: one plugin binding's private state, BindingState `0x85` (SEAM-16 §3.12.4), under the BindingState scope.
+pub mod binding_state;
 /// CreateBucket and DeleteBucket metadata, the two `BucketAdmin` transactions (SEAM-03 §3.6.1, 0.32).
 pub mod bucket_admin;
 /// A bucket's limits document, GetBucketLimits and PutBucketLimits (SEAM-21 slice 1; SEAM-03 `0x0A` / `0x0100`).
@@ -102,6 +104,11 @@ pub mod folder_admin;
 /// S4.21 5a: the writers of the infrastructure ServiceAssignment `0x0E` and TelemetryAssignment `0x11` records
 /// (revision and generation compare-and-set, one transaction each) and the store port they run over.
 pub mod infra_assign;
+/// S3.9 slice 5b B2: one `job.requested` job's source-context mint transaction (purpose 45): its pinned reads, its
+/// T1 audit row and its dedupe marker.
+pub mod job_mint;
+/// S3.9 slice 5: one job request's idempotency record, T1 audit row and `job.requested` event (purpose 43).
+pub mod jobs_admin;
 /// S4.3 slices (a)+(b): one key-rewrap step's decision, admit (idempotency record and T1 audit row) and finish, under
 /// the kernel-minted `KeyRewrapAdmin` grant scope (purpose 48).
 pub mod key_rewrap;
@@ -148,6 +155,9 @@ pub mod role_binding_admin;
 pub mod scope_limits;
 /// S4.19 slice (c): a namespace's `/usage` (SEAM-21 §3.20, owner ruling (B)).
 pub mod scope_usage;
+/// S4.10b2-1: one verified key-domain registration's SecurityDomainRegistration `0xC3` row and its T1 audit row, under
+/// the kernel-minted `SecurityDomainRegistrationAdmin` grant scope (purpose 59).
+pub mod security_domain_registration;
 /// S5.8 slice 1 (SEAM-14 part I): a `[System]` evaluate's subject `0x04` and System `0x06` rows, one snapshot, read-only.
 pub mod system_authz;
 /// S4.19 T1 slice 6: a tenant's namespaces and one namespace for a system-role caller storage already authorized, from

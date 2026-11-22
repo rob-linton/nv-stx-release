@@ -332,6 +332,7 @@ const DETAILS: Shape = Shape {
         (kinds::EXT_BINDING_DISABLED, &LEAF),
         (kinds::EXT_BINDING_CONFIG_UPDATED, &LEAF),
         (kinds::EXT_INSTALLATION_INSTALLED, &LEAF),
+        (kinds::EXT_JOB_REQUESTED_MINTED, &LEAF),
         (kinds::EXT_JOB_FINISHED, &LEAF),
         (kinds::EXT_HOOK_DENIED, &LEAF),
         (kinds::EXT_JOB_REPLAYED, &LEAF),
@@ -366,6 +367,7 @@ const DETAILS: Shape = Shape {
         (kinds::MGT_DEV_FAULT, &MGT_MEMBER),
         (kinds::MGT_BUCKET_INTEGRITY_UPDATED, &MGT_MEMBER),
         (kinds::MGT_SYSTEM_ROLE_BINDING_CREATED, &MGT_MEMBER),
+        (kinds::MGT_NAMESPACE_JOB_REQUESTED, &MGT_MEMBER),
         (kinds::MGT_BUCKET_OWNERSHIP_TRANSFERRED, &MGT_MEMBER),
         (kinds::ADM_BUDGET_GRANT_ISSUED, &LEAF),
         (kinds::MGT_SYSTEM_INGRESS_GROUP_UPDATED, &MGT_MEMBER),
@@ -374,6 +376,8 @@ const DETAILS: Shape = Shape {
         (kinds::MGT_TENANT_CREATED, &MGT_MEMBER),
         (kinds::MGT_TENANT_NAMESPACE_CREATED, &MGT_MEMBER),
         (kinds::MGT_DEVMODE_TEST_CLOCK_SCRIPT_SET, &LEAF),
+        (kinds::MGT_NAMESPACE_SECURITY_DOMAIN_REGISTERED, &LEAF),
+        (kinds::MGT_RECOVERY_RECONCILED, &LEAF),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
         (kinds::CON_BINDING_REMOVED, &LEAF),
@@ -478,6 +482,7 @@ fn member_number(d: &Details) -> u32 {
         Details::ExtBindingDisabled(_) => kinds::EXT_BINDING_DISABLED,
         Details::ExtBindingConfigUpdated(_) => kinds::EXT_BINDING_CONFIG_UPDATED,
         Details::ExtInstallationInstalled(_) => kinds::EXT_INSTALLATION_INSTALLED,
+        Details::ExtJobRequestedMinted(_) => kinds::EXT_JOB_REQUESTED_MINTED,
         Details::ExtJobFinished(_) => kinds::EXT_JOB_FINISHED,
         Details::ExtHookDenied(_) => kinds::EXT_HOOK_DENIED,
         Details::ExtJobReplayed(_) => kinds::EXT_JOB_REPLAYED,
@@ -514,6 +519,7 @@ fn member_number(d: &Details) -> u32 {
         Details::MgtDevFault(_) => kinds::MGT_DEV_FAULT,
         Details::MgtBucketIntegrityUpdated(_) => kinds::MGT_BUCKET_INTEGRITY_UPDATED,
         Details::MgtSystemRoleBindingCreated(_) => kinds::MGT_SYSTEM_ROLE_BINDING_CREATED,
+        Details::MgtNamespaceJobRequested(_) => kinds::MGT_NAMESPACE_JOB_REQUESTED,
         Details::MgtBucketOwnershipTransferred(_) => kinds::MGT_BUCKET_OWNERSHIP_TRANSFERRED,
         Details::AdmBudgetGrantIssued(_) => kinds::ADM_BUDGET_GRANT_ISSUED,
         Details::AuzSystemReadAllowed(_) => kinds::AUZ_SYSTEM_READ_ALLOWED,
@@ -526,6 +532,10 @@ fn member_number(d: &Details) -> u32 {
         Details::MgtTenantCreated(_) => kinds::MGT_TENANT_CREATED,
         Details::MgtTenantNamespaceCreated(_) => kinds::MGT_TENANT_NAMESPACE_CREATED,
         Details::MgtDevmodeTestClockScriptSet(_) => kinds::MGT_DEVMODE_TEST_CLOCK_SCRIPT_SET,
+        Details::MgtNamespaceSecurityDomainRegistered(_) => {
+            kinds::MGT_NAMESPACE_SECURITY_DOMAIN_REGISTERED
+        }
+        Details::MgtRecoveryReconciled(_) => kinds::MGT_RECOVERY_RECONCILED,
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
         Details::ConBindingRemoved(_) => kinds::CON_BINDING_REMOVED,
@@ -1824,6 +1834,18 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 "details.not_after_ns",
             )
         }
+        Details::MgtNamespaceJobRequested(m) => {
+            common_ok(m.common.as_ref())?;
+            ensure(id16(&m.job_id), "details.job_id")?;
+            ensure(id16(&m.bucket_id), "details.bucket_id")?;
+            // the public versionId only: `null` or `1` plus 26 digits, never an object key
+            ensure(
+                m.source_version_id == "null" || m.source_version_id.len() == 27,
+                "details.source_version_id",
+            )?;
+            // the key's 8-byte fingerprint (SEAM-20 §3.16), never the key
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
         Details::MgtBucketOwnershipTransferred(m) => {
             common_ok(m.common.as_ref())?;
             // S4.19 T3: IDs only, the bucket and the owners before and after; never a name, key or policy
@@ -1836,6 +1858,29 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(id16(&m.namespace_id), "details.namespace_id")?;
             ensure(id16(&m.key_id), "details.key_id")?;
             ensure(m.to_version >= 1, "details.to_version")
+        }
+        Details::MgtNamespaceSecurityDomainRegistered(m) => {
+            // SEAM-18 INV-TEL-07: (S4.10b2-1) the namespace and the security domain by their 16-byte IDs, the KMS
+            // audit index and the record's revision only, never key material
+            ensure(id16(&m.namespace_id), "details.namespace_id")?;
+            ensure(id16(&m.security_domain_id), "details.security_domain_id")?;
+            ensure(m.revision >= 1, "details.revision")
+        }
+        Details::MgtRecoveryReconciled(m) => {
+            // S2.12 N1: the previous run named by its boot ID, start count and timestamps only; an unclean exit has no
+            // stop time
+            ensure(matches!(m.previous_exit, 1 | 2), "details.previous_exit")?;
+            ensure(id16(&m.previous_boot_id), "details.previous_boot_id")?;
+            ensure(m.previous_run_count >= 1, "details.previous_run_count")?;
+            ensure(
+                m.previous_started_at_ms >= 1,
+                "details.previous_started_at_ms",
+            )?;
+            ensure(
+                m.previous_exit == 1 || m.previous_stopped_at_ms == 0,
+                "details.previous_stopped_at_ms",
+            )?;
+            ensure(m.session_context.len() <= 256, "details.session_context")
         }
         Details::MgtAccountCreated(m) | Details::MgtAccountDisabled(m) => {
             common_ok(m.common.as_ref())?;
@@ -2248,6 +2293,22 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         Details::ExtInstallationRevoked(r) => installation_revoked_ok(r),
         Details::ExtBindingCreated(b) => binding_created_ok(b),
         Details::ExtTenantInstallationCreated(t) => tenant_installation_created_ok(t),
+        Details::ExtJobRequestedMinted(m) => {
+            ensure(id16(&m.job_id), "details.job_id")?;
+            ensure(
+                id16(&m.request_audit_event_id),
+                "details.request_audit_event_id",
+            )?;
+            // closed sets: a mint names no refusal, a refusal names one the enum defines
+            match proto::ExtJobMintOutcome::try_from(m.outcome) {
+                Ok(proto::ExtJobMintOutcome::Minted) => ensure(m.refusal == 0, "details.refusal"),
+                Ok(proto::ExtJobMintOutcome::Refused) => ensure(
+                    m.refusal != 0 && proto::ExtJobMintRefusal::try_from(m.refusal).is_ok(),
+                    "details.refusal",
+                ),
+                _ => Err(AuditCodecError::Invalid("details.outcome")),
+            }
+        }
         Details::ExtJobFinished(j) => job_finished_ok(j),
         Details::ExtHookDenied(h) => hook_denied_ok(h),
         Details::ExtJobReplayed(j) => job_replayed_ok(j),
@@ -2906,6 +2967,92 @@ mod tests {
         let mismatch = AuditCodecError::DetailsMismatch {
             kind_code: kinds::MGT_NAMESPACE_LIMITS_UPDATED,
             member: Some(kinds::MGT_NAMESPACE_KEY_REWRAP_STEP),
+        };
+        assert_eq!(encode(&other), Err(mismatch.clone()));
+        assert_eq!(decode(&other.encode_to_vec()).map(|_| ()), Err(mismatch));
+    }
+
+    /// CT-TEL-60 ALLOW/DENY (S4.10b2-1): a `mgt.namespace.security_domain_registered` record (T1, namespace stream,
+    /// target the security domain) round-trips keeping its bytes; a zero `security_domain_id`, a zero `revision` and
+    /// the details under another kind's code are refused by the encoder and the decoder.
+    #[test]
+    fn ct_tel_60_security_domain_registered_allow_and_deny() {
+        let (tenant, namespace, domain) = (vec![0x74; 16], vec![0x6e; 16], vec![0x73; 16]);
+        let register = |security_domain_id: Vec<u8>, revision: u64| {
+            let scope = TelemetryScope {
+                kind: proto::ScopeKind::Namespace as i32,
+                tenant_id: tenant.clone(),
+                namespace_id: namespace.clone(),
+                ..Default::default()
+            };
+            let mut ev = base();
+            ev.kind_code = kinds::MGT_NAMESPACE_SECURITY_DOMAIN_REGISTERED;
+            ev.stream = Some(proto::AuditStreamRef {
+                scope: Some(scope.clone()),
+                stream_kind: proto::StreamKind::T1 as i32,
+                partition: vec![0, 0],
+            });
+            ev.source = Some(proto::AuditSource {
+                source: Some(Source::Live(proto::LiveSource {
+                    node_id: vec![7; 16],
+                    service: "storage".into(),
+                    boot_epoch: 2,
+                    console_id: Vec::new(),
+                })),
+            });
+            ev.actor = Some(proto::Actor {
+                actor: Some(ActorForm::Principal(proto::PrincipalActor {
+                    principal_id: vec![0x70; 16],
+                    ..Default::default()
+                })),
+            });
+            ev.target = Some(proto::AuditTarget {
+                scope: Some(scope),
+                resource_kind: "security_domain".into(),
+                resource_id: domain.clone(),
+            });
+            ev.action = 157;
+            ev.request_id = vec![0x72; 16];
+            ev.idempotency_digest = vec![0x1d; 32];
+            ev.details = Some(AuditDetails {
+                details: Some(Details::MgtNamespaceSecurityDomainRegistered(
+                    proto::MgtNamespaceSecurityDomainRegistered {
+                        namespace_id: namespace.clone(),
+                        security_domain_id,
+                        kms_audit_index: 41,
+                        revision,
+                    },
+                )),
+            });
+            ev
+        };
+        // ALLOW: the record encodes, decodes to the same event, keeps its bytes and renders its kind
+        let ev = register(domain.clone(), 1);
+        let bytes = encode(&ev).unwrap();
+        let d = decode(&bytes).unwrap();
+        assert_eq!(d.bytes(), bytes.as_slice());
+        assert_eq!(d.event(), &ev);
+        assert_eq!(
+            d.kind().to_string(),
+            "mgt.namespace.security_domain_registered"
+        );
+        // DENY: a zero security_domain_id and a zero revision, at the encoder and on bytes written past it
+        for (bad, field) in [
+            (register(vec![0; 16], 1), "details.security_domain_id"),
+            (register(domain.clone(), 0), "details.revision"),
+        ] {
+            assert_eq!(encode(&bad), Err(AuditCodecError::Invalid(field)));
+            assert_eq!(
+                decode(&bad.encode_to_vec()).map(|_| ()),
+                Err(AuditCodecError::Invalid(field))
+            );
+        }
+        // DENY: the same details under another kind's code never pair with that kind
+        let mut other = register(domain.clone(), 1);
+        other.kind_code = kinds::MGT_NAMESPACE_LIMITS_UPDATED;
+        let mismatch = AuditCodecError::DetailsMismatch {
+            kind_code: kinds::MGT_NAMESPACE_LIMITS_UPDATED,
+            member: Some(kinds::MGT_NAMESPACE_SECURITY_DOMAIN_REGISTERED),
         };
         assert_eq!(encode(&other), Err(mismatch.clone()));
         assert_eq!(decode(&other.encode_to_vec()).map(|_| ()), Err(mismatch));

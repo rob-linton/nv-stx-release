@@ -663,6 +663,30 @@ pub(crate) fn remember_reads<S: PolicySnapshot>(
 }
 
 impl HeldSnapshot {
+    /// (S4.18 T5-1b) The snapshot a namespace export's GET reads a pool payload in: at the export's own `T`, taken from
+    /// its live, owner-checked ExportRecord under the `BackupTicket` scope `scope` and opened only while its `Export`
+    /// lease protects exactly `T` (`crate::backup_export::export_snapshot`, the SEAM-24 owner's design conditions (a) and
+    /// (b)). The GET engine then re-scopes it to its own export-read context ([`HeldSnapshot::into_scoped`]), so a
+    /// version published after the export opened is never seen. Held no longer than `MAX_SNAPSHOT_HOLD` from now.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a scope of another purpose; `MD_LEASE_FENCED` for an absent, closed, expired or fenced
+    /// export (never an empty read); `MD_DEADLINE`; the store's class.
+    pub async fn at_export(
+        authority: &TikvAuthority,
+        scope: &MetadataScope,
+        export: nv_stx_types::id::ExportId,
+    ) -> Result<Self, MdError> {
+        // before the snapshot, so the hold bound is never later than the snapshot's real age allows
+        let opened = Instant::now();
+        let (ts, raw) = crate::backup_export::export_snapshot(authority, scope, export).await?;
+        Ok(Self {
+            raw: Prefetch::new(raw),
+            ts,
+            opened,
+        })
+    }
+
     /// The §3.7b snapshot of `scope` at the view's timestamp, held no longer than `MAX_SNAPSHOT_HOLD` from the view's
     /// open.
     ///

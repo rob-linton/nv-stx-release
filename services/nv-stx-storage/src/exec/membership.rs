@@ -2,8 +2,9 @@
 //! ClusterMembership `0x22` record (`nv_stx_metadata::records::cluster_membership`), on a bed.
 //!
 //! - **Seed.** A process that finds no record creates it from the bed source's `holders[]` as Declared-seeded members
-//!   (cluster epoch 1, protocol floor [`MEMBERSHIP_PROTOCOL`], `created_on_empty` when the bed source names no
-//!   namespace yet), with its own entry already Joining, in one CAS on absence. A loser (`MD_CONFLICT`) re-reads.
+//!   (cluster epoch 1, protocol floor 2 raised to [`FLOOR_TARGET`] by [`raise_floor`], `created_on_empty` when the
+//!   bed source names no namespace yet), with its own entry already Joining, in one CAS on absence. A loser
+//!   (`MD_CONFLICT`) re-reads.
 //! - **Join.** Otherwise it CASes its own entry to Joining with its lease generation (the writer lease's, this
 //!   process's instance generation) and [`MEMBERSHIP_PROTOCOL`] at the revision it read; a node the seed does not name
 //!   adds itself (the bed config it started from declared it). The CAS is retried on `MD_CONFLICT` with a bounded
@@ -40,19 +41,23 @@
 //!   the release as `TEL_AUDIT_RESERVE_FULL` at the stream's mutation-floor), and a WARN naming its seq
 //!   ([`LossReport`]). From its release a
 //!   process commits no write: CP-019's membership fence refuses it (`MD_INSTANCE_FENCED`), its records kept for M6b.
-//! - **Return** (S6.23 M6a): a released process whose start replay left nothing unpublished acquires a new lease
-//!   generation over the fenced row (`WriterLease::allow_rejoin`) and rejoins Joining at it (M8 allows Fenced ->
-//!   Joining at a new generation). S6.23 M6b-2 (option R-a, never a late publish): its replay first withdraws every ack
-//!   the fence refused (object-io `withdraw_reconciled`: each `Abandoned` marker with its `io.object.withdrawn` record,
-//!   the node's system actor and action 112 `membership.reconcile`; CP-019 admits exactly that write set through the
-//!   fence), and the lease's rejoin commits the release's FINAL `top.membership.changed` record with it (CP-019
-//!   `rejoin_member_with_final`: once per member and epoch, `dropped` = the acks withdrawn, `late_published` 0).
-//!   A failed withdrawal, or no PROVISIONAL record to finish, keeps C1's stop-for-good.
+//! - **Return** (S6.23 M6a; XO design B, reconcile on return, which replaced M6b-2's option R-a): a released process
+//!   acquires a new lease generation over the fenced row (`WriterLease::allow_rejoin`) and rejoins Joining at it (M8
+//!   allows Fenced -> Joining at a new generation). Its fenced first replay pass HOLDS every answered PUT the membership
+//!   fence refused (`bench_replay`'s `member_fenced` arm: never withdrawn, its record kept, only its own segments off the
+//!   floor), withdraws only the ones a newer version or a later DELETE's order stamp superseded (`io.object.withdrawn`,
+//!   action 112 `membership.reconcile`), and holds as `held_unresolved` the ones it cannot order. The lease's rejoin
+//!   commits the release's FINAL `top.membership.changed` record with it (CP-019 `rejoin_member_with_final`: once per
+//!   member and epoch, with the four counts `late_published`, `superseded`, `dropped` (true loss only) and
+//!   `held_unresolved`), and the second pass after the rejoin publishes the held acks late (`late_published`). A failed
+//!   superseded withdrawal, or no PROVISIONAL record to finish, keeps C1's stop-for-good.
 //! - **Pending buckets** (q162 C2, [`PendingList`]): a windowless process lists each bucket on its own entry (CP-019
 //!   `add_pending_bucket`, the ack waiting on the commit) before its first one-sync ack in it, and rechecks the flag
 //!   period right before the ack (else the write takes two-sync); the start empties the list only once its replay
-//!   settled ([`windowless_pass`]); this binary runs protocol 3 and raises the floor to 3 only when every member that
-//!   may hold an ack runs 3 ([`raise_floor`]).
+//!   settled ([`windowless_pass`]); the floor is raised to [`FLOOR_TARGET`] (3) only when every member that may hold
+//!   an ack runs at least 3 ([`raise_floor`]). S4.32 S5a advertises protocol 4 (it decodes RecordDirectory
+//!   `coverage`) but never raises a floor above 3, so a protocol-3 binary still joins any record it created or joined;
+//!   S4.32 S5 (the first coverage write) raises it to 4 behind its own gate.
 //! - **Unblock after the timeout** (q163 = B, the operator's ruling of 20 November 2026; [`unblock_pass`]): a released
 //!   member's kept list makes every other member refuse its buckets (retryable) until it returns. When it stays absent
 //!   for `membership.unblock_after_ms` (default 24 h, [`check_unblock_after`]), observed by an Active member on TiKV
@@ -74,7 +79,8 @@ use nv_stx_cp_019_tikv_metadata::membership_audit::ReleaseAuditIds;
 use nv_stx_errors::{NvStxError, err, md, tel};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::records::cluster_membership::{
-    ClusterMembership, Member, MemberState, PENDING_LIST_PROTOCOL, WINDOWLESS_PROTOCOL,
+    COVERAGE_PROTOCOL, ClusterMembership, Member, MemberState, PENDING_LIST_PROTOCOL,
+    WINDOWLESS_PROTOCOL,
 };
 use nv_stx_metadata::records::member_lease::{
     ACK_MARGIN_MS, FAILURE_DECLARATION_MIN_MS, MemberLease,
@@ -89,12 +95,34 @@ use super::writer_lease::WriterLease;
 /// condition 1): at least 2, the first protocol that knows `Member::windowless_acks` (tag 6). q162 C2 (C1 review L2):
 /// 3, the first that knows the pending bucket list (tags 7 and 8). A record this binary creates carries floor 2
 /// ([`WINDOWLESS_PROTOCOL`]), raised to 3 by a write of this binary only once every member that may hold an ack runs 3
-/// ([`raise_floor`]): no binary that would drop a field the floor allows ever writes the record (M7).
-pub(crate) const MEMBERSHIP_PROTOCOL: u32 = 3;
+/// ([`raise_floor`]): no binary that would drop a field the floor allows ever writes the record (M7). S4.32 S5a: 4
+/// ([`COVERAGE_PROTOCOL`]), the first that decodes RecordDirectory `0x22` field 16 (`coverage`), advertised on this
+/// binary's own entry; but [`raise_floor`] lifts a record only to [`FLOOR_TARGET`] (3), never to 4, so an S5a node
+/// never locks an older (protocol-3) binary out of a record it created or joined. M7 ([`refuse_protocol`]) keeps every
+/// protocol-3 binary out of a floor-4 record once S4.32 S5 raises one. Nothing writes field 16 in this binary.
+pub(crate) const MEMBERSHIP_PROTOCOL: u32 = 4;
 const _: () = assert!(
     MEMBERSHIP_PROTOCOL >= nv_stx_metadata::records::cluster_membership::WINDOWLESS_PROTOCOL
         && MEMBERSHIP_PROTOCOL >= PENDING_LIST_PROTOCOL
+        && MEMBERSHIP_PROTOCOL >= COVERAGE_PROTOCOL
 );
+
+/// S4.32 S5a: the highest `protocol_floor` this binary raises a ClusterMembership record to ([`raise_floor`]):
+/// [`PENDING_LIST_PROTOCOL`] (3), below its own [`MEMBERSHIP_PROTOCOL`] (4). Safe because the ClusterMembership record
+/// gains no protocol-4 field (coverage lives in the RecordDirectory `0x22` row, not in this record), so a protocol-3
+/// writer of this record drops nothing; and a record kept at 3 stays joinable by a protocol-3 binary (a pinned older kit
+/// on a bed whose TiKV/PD state survives between runs). S4.32 S5 (the first coverage write) raises the floor to
+/// [`COVERAGE_PROTOCOL`] behind its own gate.
+pub(crate) const FLOOR_TARGET: u32 = PENDING_LIST_PROTOCOL;
+const _: () = assert!(FLOOR_TARGET <= MEMBERSHIP_PROTOCOL);
+
+/// M7 (pure): whether a binary running `protocol` refuses a record whose `protocol_floor` is `floor`: never joined,
+/// never acked on (`MD_SCHEMA_TOO_NEW`). This binary calls it with [`MEMBERSHIP_PROTOCOL`]; a protocol-3 binary's
+/// identical check is what keeps it out of a floor-4 (S4.32 S5a) cluster.
+#[must_use]
+pub(crate) const fn refuse_protocol(floor: u32, protocol: u32) -> bool {
+    floor > protocol
+}
 /// q162 C2: how many add CASes one listing makes ([`PendingList::list`]) before its write takes two-sync.
 pub(crate) const LIST_TRIES: u32 = 4;
 /// q162 C2: the pause before the second listing CAS (doubled per attempt, plus up to as much jitter).
@@ -838,18 +866,19 @@ pub(crate) fn joined_record_as(
 }
 
 /// q162 C2 (C1 review L2; the SEAM-11 co-owner's floor condition), pure: lifts `rec`'s `protocol_floor` to
-/// [`MEMBERSHIP_PROTOCOL`] when every member that may hold an ack (this node's own entry, written at it, among them) runs
-/// at least that protocol; a Declared-seeded member (protocol 0) keeps it where it is. Never lowers it. CP-019's
+/// [`FLOOR_TARGET`] (3; S4.32 S5a: never to this binary's [`MEMBERSHIP_PROTOCOL`] 4) when every member that may hold an
+/// ack (this node's own entry, written at [`MEMBERSHIP_PROTOCOL`], among them) runs at least [`FLOOR_TARGET`]; a
+/// Declared-seeded member (protocol 0) keeps it where it is. Never lowers it (a floor-4 record stays 4). CP-019's
 /// own-entry rule checks the same (`floor_raise_ok`).
 pub(crate) fn raise_floor(rec: &mut ClusterMembership) {
-    if rec.protocol_floor < MEMBERSHIP_PROTOCOL
+    if rec.protocol_floor < FLOOR_TARGET
         && rec
             .members
             .iter()
             .filter(|m| may_hold_ack(m.member_state()))
-            .all(|m| m.protocol >= MEMBERSHIP_PROTOCOL)
+            .all(|m| m.protocol >= FLOOR_TARGET)
     {
-        rec.protocol_floor = MEMBERSHIP_PROTOCOL;
+        rec.protocol_floor = FLOOR_TARGET;
     }
 }
 
@@ -985,7 +1014,7 @@ pub(crate) fn join_once_as(
         let stored = join.port.read()?;
         // M7: a record above this binary's protocol is never joined (so never acked on)
         if let Some((r, _)) = &stored
-            && r.protocol_floor > MEMBERSHIP_PROTOCOL
+            && refuse_protocol(r.protocol_floor, MEMBERSHIP_PROTOCOL)
         {
             return Err(NvStxError::builder(md::MD_SCHEMA_TOO_NEW).build());
         }

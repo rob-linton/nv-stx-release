@@ -144,6 +144,7 @@ use nv_stx_mgmt_api::health::get_request;
 use nv_stx_mgmt_api::package::UploadClient;
 use nv_stx_types::id::{DeviceAuthorizationId, DeviceGroupId, EnrollmentGrantId, PackageUploadId};
 
+use crate::commands::lex;
 use crate::remote::login::{self, Wire};
 use crate::remote::upload::{Link, run_over};
 use crate::remote::{
@@ -473,6 +474,35 @@ pub(crate) fn pin_text(pin: &[u8; 32]) -> String {
     format!("sha256:{hex}")
 }
 
+/// The connection options every console verb takes besides its row's own (S2.19 slice 1c): a profile gives each of
+/// them when the flag does not.
+const CONNECTION_OPTIONS: &[(&str, lex::Shape)] = &[
+    ("--endpoint", lex::Shape::Value { repeat: false }),
+    ("--pin", lex::Shape::Value { repeat: false }),
+    ("--token-file", lex::Shape::Value { repeat: false }),
+    // S2.19 slice 2: the session token's SSM source
+    ("--token-ssm", lex::Shape::Value { repeat: false }),
+    ("--output", lex::Shape::Value { repeat: false }),
+];
+
+/// The refusal of an argument that would put a secret on the command line, or a node's connection option, checked
+/// before any grammar lookup (S2.19 slice 1c: the console parser's refusals, unchanged).
+fn refused_option(a: &str) -> Option<String> {
+    // SEAM-17 INV-MGT-37: no flag carries a secret, and a refused option never echoes its value
+    if a == "--password" || a.starts_with("--password=") || a.starts_with("--password-file=") {
+        return Some(login::PASSWORD_ARGUMENT.to_owned());
+    }
+    if matches!(a, "--current-password" | "--new-password") {
+        return Some(ME_PASSWORD_ARGUMENT.to_owned());
+    }
+    if a == "--ca-file" {
+        return Some(
+            "--ca-file pins a node's MK: the console is pinned by --pin sha256:<anchor>".to_owned(),
+        );
+    }
+    None
+}
+
 /// Parses argv (without the program name, `--profile` and `--authority`, which [`crate::profile::parse`] took),
 /// taking each value a flag does not give from `fb`.
 ///
@@ -482,191 +512,114 @@ pub(crate) fn parse_argv_with(
     argv: &[&str],
     fb: &ConsoleFallback,
 ) -> Result<ConsoleRemote, String> {
-    let (mut endpoint, mut pin, mut token_file, mut output_flag) = (None, None, None, None);
+    // S2.19 slice 1c: the console grammar is the command table's (`commands::lex`), plus the connection options and
+    // the secret-bearing spellings refused before any lookup; which verb a flag belongs to is checked below
+    let lx = lex::lex(
+        argv,
+        lex::Grammar::console(CONNECTION_OPTIONS),
+        refused_option,
+    )?;
+    let words = lx.words.clone();
+    let (endpoint, pin, token_file, output_flag) = (
+        lx.one("--endpoint"),
+        lx.one("--pin"),
+        lx.one("--token-file"),
+        lx.one("--output"),
+    );
     // S2.19 slice 2: the session token's SSM source, instead of `--token-file`
-    let mut token_ssm = None;
+    let token_ssm = lx.one("--token-ssm");
     // slice 2: the authorization verbs' own options
-    let (mut code_flag, mut actions_flag, mut reason) = (None, None, None);
+    let (code_flag, mut actions_flag, mut reason) = (
+        lx.one("--user-code"),
+        lx.one("--actions"),
+        lx.one("--reason"),
+    );
     // `authorizations approve`'s request nonce digest (SEAM-23 §3.4.3; nv-stx3's ruling, 21 November 2026)
-    let mut nonce_flag = None;
+    let mut nonce_flag = lx.one("--request-nonce-sha256");
     // slice 7: `packages upload`'s own option
-    let mut resume = None;
+    let resume = lx.one("--resume");
     // `--if-match` serves `console groups rename|delete`, `console devices set` and `console trust set`
-    let mut if_match = None;
+    let mut if_match = lx.one("--if-match");
     // WP-D3-29 task 4 and task 2, S2.1 task 5: `--file`, the document file of `console trust set`, of `console sources
-    // create|update` and of `console devices desired-state put`; one slot, because a second `"--file"` match arm
-    // would never be reached
-    let mut file_flag = None;
+    // create|update` and of `console devices desired-state put`
+    let mut file_flag = lx.one("--file");
     // F3 of #2150: `console trust set`'s trust timestamp envelope file
-    let mut timestamp_flag = None;
+    let mut timestamp_flag = lx.one("--timestamp");
     // `devices set`'s repeated flags and switches, in argv order; `--label` and `--group` are also `devices list`'s
     // filters, taken from here by that verb (#1581)
-    let mut set_flags = Vec::new();
-    let mut dev_flags = Vec::new();
+    let mut set_flags =
+        lx.given_in(|f| devices_set::SWITCHES.contains(&f) || devices_set::REPEATED.contains(&f));
+    // the `console dev` verbs' options, in the order given, in ONE list (`--card` belongs to both `dev sessions create`
+    // and `dev os-actions report`): each verb's parser takes its own and refuses the rest. `--ttl` and `--action` are
+    // also `grants create`'s and `deploy`'s and are filed there; the dev verbs that take them add them below
+    let mut dev_flags: Vec<(&str, &str)> = lx
+        .given_in(|f| {
+            !matches!(f, "--ttl" | "--action")
+                && (dev_sessions::FLAGS.contains(&f)
+                    || dev_os_actions::FLAGS.contains(&f)
+                    || dev_artifacts::FLAGS.contains(&f)
+                    || dev_bundles::FLAGS.contains(&f)
+                    || dev_core_bootstraps::FLAGS.contains(&f)
+                    || dev_deployments::FLAGS.contains(&f)
+                    || dev_builds::FLAGS.contains(&f)
+                    || dev_runs::FLAGS.contains(&f)
+                    || dev_faults::FLAGS.contains(&f)
+                    || dev_sessions::PROFILE_FLAGS.contains(&f))
+        })
+        .into_iter()
+        .filter_map(|(f, v)| Some((f, v?)))
+        .collect();
     // WP-D1-14 task 2: `login`'s own options; `--password-file` is also `administrators create`'s, and `--role` is
     // that verb's alone. The password itself never comes from argv
-    let (mut username, mut password_file, mut role_flag) = (None, None, None);
+    let (username, mut password_file, mut role_flag) = (
+        lx.one("--username"),
+        lx.one("--password-file"),
+        lx.one("--role"),
+    );
     // S2.19 slice 2: `login`'s other two password sources
-    let (mut password_ssm, mut password_prompt) = (None, false);
+    let (mut password_ssm, mut password_prompt) =
+        (lx.one("--password-ssm"), lx.on("--password-prompt"));
     // S2.19 plan slice 14: `me login-credentials set`'s two password files (the passwords themselves never on argv)
-    let (mut current_password_file, mut new_password_file) = (None, None);
+    let (mut current_password_file, mut new_password_file) = (
+        lx.one("--current-password-file"),
+        lx.one("--new-password-file"),
+    );
     // S2.19 slice C19: their `-ssm` twins, each the operator host's SSM helper (the parameter name, never a value)
-    let (mut current_password_ssm, mut new_password_ssm) = (None, None);
+    let (mut current_password_ssm, mut new_password_ssm) = (
+        lx.one("--current-password-ssm"),
+        lx.one("--new-password-ssm"),
+    );
     // `--fingerprint` repeats for `grants create`; `--ttl` and `--out` are its own
-    let (mut fingerprints, mut ttl, mut out_file) = (Vec::new(), None, None);
+    let (mut fingerprints, mut ttl, mut out_file) =
+        (lx.all("--fingerprint"), lx.one("--ttl"), lx.one("--out"));
     // WP-D1-02: `console deploy`'s own options
-    let (mut targets, mut action, mut idempotency_key) = (None, None, None);
+    let (mut targets, mut action, mut idempotency_key) = (
+        lx.one("--targets"),
+        lx.one("--action"),
+        lx.one("--idempotency-key"),
+    );
     // WP-D1-14 (S2.14): its plugin-installation actions' options (`set_state` also takes `--if-match`)
-    let (mut instance, mut expected_generation, mut installation, mut desired) =
-        (None, None, None, None);
+    let (mut instance, mut expected_generation, mut installation, mut desired) = (
+        lx.one("--instance"),
+        lx.one("--expected-generation"),
+        lx.one("--installation"),
+        lx.one("--desired"),
+    );
     // slice 2 (WP-D3-29): `console packages import`'s own options
-    let (mut source_flag, mut reference_flag, mut digest_flag, mut size_flag) =
-        (None, None, None, None);
+    let (mut source_flag, mut reference_flag, mut digest_flag, mut size_flag) = (
+        lx.one("--source"),
+        lx.one("--reference"),
+        lx.one("--digest"),
+        lx.one("--size"),
+    );
     // slice 3a: the import's poll bound
-    let mut timeout_flag = None;
+    let mut timeout_flag = lx.one("--timeout");
     // WP-D1-14 task 3: `console deploy --wait[=<seconds>]`, one token (the node verbs' flag, [`remote::is_wait_flag`])
-    let mut wait_flag = None;
+    let mut wait_flag = lx.one("--wait");
     // WP-D1-02 task 8: `console profile deploy`'s card and its repeated `--install`, in argv order
-    let (mut device_flag, mut install_flags) = (None, Vec::new());
+    let (mut device_flag, mut install_flags) = (lx.one("--device"), lx.all("--install"));
     // S2.19 slice 13: `console devices desired-state apply`'s `--dry-run`
-    let mut dry_run = false;
-    let mut it = argv.iter();
-    let mut words = Vec::new();
-    while let Some(&a) = it.next() {
-        if devices_set::SWITCHES.contains(&a) {
-            set_flags.push((a, None));
-            continue;
-        }
-        if devices_set::REPEATED.contains(&a) {
-            let v = it
-                .next()
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| format!("{a} needs a value"))?;
-            set_flags.push((a, Some(*v)));
-            continue;
-        }
-        if crate::remote::is_wait_flag(a) {
-            if wait_flag.replace(a).is_some() {
-                return Err("--wait given twice".to_owned());
-            }
-            continue;
-        }
-        // S2.19 slice 13: `console devices desired-state apply`'s `--dry-run`, a bare flag
-        if a == "--dry-run" {
-            if dry_run {
-                return Err("--dry-run given twice".to_owned());
-            }
-            dry_run = true;
-            continue;
-        }
-        // S2.19 slice 2 (D2): `login`'s opt-in prompt, a bare flag
-        if a == "--password-prompt" {
-            if password_prompt {
-                return Err("--password-prompt given twice".to_owned());
-            }
-            password_prompt = true;
-            continue;
-        }
-        if a == "--fingerprint" {
-            let v = it.next().filter(|v| !v.is_empty());
-            fingerprints.push(*v.ok_or("--fingerprint needs a value")?);
-            continue;
-        }
-        if a == "--install" {
-            let v = it.next().filter(|v| !v.is_empty());
-            install_flags.push(*v.ok_or("--install needs a value")?);
-            continue;
-        }
-        let slot = match a {
-            "--username" => &mut username,
-            "--password-file" => &mut password_file,
-            "--password-ssm" => &mut password_ssm,
-            "--current-password-file" => &mut current_password_file,
-            "--new-password-file" => &mut new_password_file,
-            "--current-password-ssm" => &mut current_password_ssm,
-            "--new-password-ssm" => &mut new_password_ssm,
-            // SEAM-17 INV-MGT-37: no flag carries a secret, and a refused option never echoes its value
-            "--password" => return Err(login::PASSWORD_ARGUMENT.to_owned()),
-            "--current-password" | "--new-password" => {
-                return Err(ME_PASSWORD_ARGUMENT.to_owned());
-            }
-            _ if a.starts_with("--password=") || a.starts_with("--password-file=") => {
-                return Err(login::PASSWORD_ARGUMENT.to_owned());
-            }
-            _ if a.starts_with("--") && a.contains('=') => {
-                return Err(format!(
-                    "{}=…: an option and its value are two arguments (the value is not shown)",
-                    a.split('=').next().unwrap_or("--")
-                ));
-            }
-            "--endpoint" => &mut endpoint,
-            "--pin" => &mut pin,
-            "--token-file" => &mut token_file,
-            "--token-ssm" => &mut token_ssm,
-            "--output" => &mut output_flag,
-            "--user-code" => &mut code_flag,
-            "--request-nonce-sha256" => &mut nonce_flag,
-            "--actions" => &mut actions_flag,
-            "--ttl" => &mut ttl,
-            "--out" => &mut out_file,
-            "--reason" => &mut reason,
-            "--resume" => &mut resume,
-            "--if-match" => &mut if_match,
-            "--file" => &mut file_flag,
-            "--timestamp" => &mut timestamp_flag,
-            "--role" => &mut role_flag,
-            "--targets" => &mut targets,
-            "--device" => &mut device_flag,
-            "--action" => &mut action,
-            "--idempotency-key" => &mut idempotency_key,
-            "--instance" => &mut instance,
-            "--expected-generation" => &mut expected_generation,
-            "--installation" => &mut installation,
-            "--desired" => &mut desired,
-            "--source" => &mut source_flag,
-            "--reference" => &mut reference_flag,
-            "--digest" => &mut digest_flag,
-            "--size" => &mut size_flag,
-            "--timeout" => &mut timeout_flag,
-            "--ca-file" => {
-                return Err(
-                    "--ca-file pins a node's MK: the console is pinned by --pin sha256:<anchor>"
-                        .to_owned(),
-                );
-            }
-            // the `console dev` verbs' options, in the order given, in ONE list (`--card` belongs to both
-            // `dev sessions create` and `dev os-actions report`): each verb's parser takes its own and refuses the rest
-            _ if dev_sessions::FLAGS.contains(&a)
-                || dev_os_actions::FLAGS.contains(&a)
-                || dev_artifacts::FLAGS.contains(&a)
-                || dev_bundles::FLAGS.contains(&a)
-                || dev_core_bootstraps::FLAGS.contains(&a)
-                || dev_deployments::FLAGS.contains(&a)
-                || dev_builds::FLAGS.contains(&a)
-                || dev_runs::FLAGS.contains(&a)
-                || dev_faults::FLAGS.contains(&a)
-                || dev_sessions::PROFILE_FLAGS.contains(&a) =>
-            {
-                let v = it.next().filter(|v| !v.is_empty());
-                dev_flags.push((a, *v.ok_or_else(|| format!("{a} needs a value"))?));
-                continue;
-            }
-            _ if a.starts_with("--") => {
-                return Err(format!("{a} does not apply at console authority"));
-            }
-            _ => {
-                words.push(a);
-                continue;
-            }
-        };
-        let v = it
-            .next()
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| format!("{a} needs a value"))?;
-        if slot.replace(*v).is_some() {
-            return Err(format!("{a} given twice"));
-        }
-    }
+    let mut dry_run = lx.on("--dry-run");
     let command = match words.as_slice() {
         // per SEAM-17 §3.24.1, a token-shaped argument is refused and never echoed
         ["login" | "logout"] if argv.iter().any(|a| login::looks_secret(a)) => {

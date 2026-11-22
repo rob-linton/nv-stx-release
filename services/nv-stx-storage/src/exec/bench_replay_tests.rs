@@ -71,7 +71,7 @@ mod committed_once;
 #[cfg(feature = "bed-config-source")]
 pub(super) mod restart_cluster;
 
-fn tid<K: IdKind>(n: u8) -> TypedId<K> {
+pub(crate) fn tid<K: IdKind>(n: u8) -> TypedId<K> {
     let mut b = [0u8; 16];
     b[15] = n;
     TypedId::from_bytes(b).unwrap()
@@ -116,7 +116,7 @@ fn bucket_ctx(b: u8) -> BucketContext {
     }
 }
 
-fn local() -> LocalService {
+pub(crate) fn local() -> LocalService {
     let issuer = ServiceInstanceRef {
         node: tid(0x05),
         role: ServiceRole::Storage,
@@ -132,7 +132,7 @@ fn local() -> LocalService {
 }
 
 /// Namespace NS's live view, owning BUCKET only.
-fn live() -> RecoveryLive {
+pub(crate) fn live() -> RecoveryLive {
     RecoveryLive {
         local: local(),
         // admitted now (the probe's ALLOW), given explicitly
@@ -540,7 +540,7 @@ fn run_on(
 }
 
 /// S6.24 slice 1 (d): [`live`] with BUCKET's versioning Enabled (any state but Unversioned takes the versioned rule).
-fn versioned_live() -> RecoveryLive {
+pub(crate) fn versioned_live() -> RecoveryLive {
     RecoveryLive {
         versioned: std::collections::HashSet::from([tid(BUCKET)]),
         ..live()
@@ -2425,6 +2425,11 @@ fn a_start_with_no_tso_is_retried_and_never_served_unseeded() {
 // reads both starts)
 #[cfg(feature = "bed-config-source")]
 mod metering;
+
+// S4.20 P1b-3c2 (XO): a product PUT's metering.evidence through CP-023's intake tick and its usage route, over storage's
+// own provider operations and the product start's registration (the product feature set: `provider-cp-019`)
+#[cfg(feature = "provider-cp-019")]
+mod intake_e2e;
 
 // SEAM-13 INV-ID-09: storage's own admission "now" (`own_admission::admitted_at`, the bed's `OwnAdmission`), the answer
 // a recovery view's `admission` takes (INV-ID-10 feed, INV-ID-56 no feed). Each DENY is paired with an ALLOW.

@@ -192,6 +192,31 @@ pub(super) fn body_key<'r>(r: &Relay<'r, '_>) -> Result<&'r dyn SigningKeyProvid
     })
 }
 
+/// [`Pipeline::render_put`] through `adapter`.
+pub(super) fn render_put_with(
+    adapter: &impl nv_stx_s3::adapter::S3ProtocolAdapter,
+    committed: &super::exec::Committed,
+    request_id: &nv_stx_types::id::RequestId,
+) -> S3Response {
+    let mut rendered = adapter.render_success(
+        SuccessOutcome::PutObject {
+            etag: &committed.etag,
+            version_id: Some(committed.public_version_id.as_slice()),
+        },
+        request_id,
+    );
+    if committed.etag.is_empty() {
+        rendered
+            .headers
+            .retain(|(name, _)| !name.eq_ignore_ascii_case("etag"));
+    }
+    rendered
+}
+
+/// S1.16 (G4 PR-1): the `Retry-After` of a PutObject the reconcile fenced, in milliseconds (the q81 outage hint's
+/// value): the client retries a new PUT, which cannot duplicate the fenced one.
+const FENCED_RETRY_AFTER_MS: u32 = 1_000;
+
 pub(super) fn code(c: ErrorCode) -> S3Error {
     S3Error::code(c)
 }
@@ -256,6 +281,15 @@ pub(super) fn exec_err(e: ExecFail) -> S3Error {
     );
     // D503: a GET lost before storage answered anything keeps that fact (operator-only origin, never rendered), so
     // `relay_pooled` may run it once more elsewhere
+    // S1.16 (G4 PR-1): a fenced PUT is the retryable ServiceUnavailable 503 with Retry-After (dependency_unavailable
+    // renders Retry-After only with a hint, so it carries one), never SlowDown (throttling)
+    if e.rule == super::exec::RECONCILE_FENCED {
+        return S3Error::new(
+            NvStxError::builder(e.code)
+                .retry_after(FENCED_RETRY_AFTER_MS)
+                .build(),
+        );
+    }
     if e.lost_before_answer() {
         return S3Error::new(
             NvStxError::builder(e.code)
@@ -584,11 +618,52 @@ pub(crate) fn plan_holder(plan: &LbReadPlan) -> Option<nv_stx_types::topology::I
         .map(|c| c.worker)
 }
 
+/// S4.32 S3: how many GETs [`pick_read_holder`] routed past page 0's first candidate (the WARN fires at each power of
+/// two, so a down holder's keys log a bounded number of lines).
+static READ_FAILOVERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// S4.32 S3: the session a GET with a resolved plan runs on. Page 0's candidates are walked in order, and the first
+/// with a live place the membership routes is taken. A candidate is skipped only on what is known before anything is
+/// sent: every place of it lost, or its node routed nothing (Fenced, Removed, not a member). Each candidate is looked
+/// at once, and nothing here runs again after a send. With no such candidate, page 0's first candidate exactly as
+/// before ([`ExecPool::pick_holder`]: its lost place, whose relay then fails, or `None`, the caller's 503); a plan with
+/// no candidate goes to any session. When the first candidate has a live routed place, the pick is the one
+/// [`ExecPool::pick_holder`] makes.
+pub(crate) fn pick_read_holder<'a>(
+    pool: &'a ExecPool,
+    plan: &LbReadPlan,
+) -> Option<Picked<'a, ExecClient>> {
+    let candidates = plan
+        .pages
+        .first()
+        .map_or(&[][..], |p| p.candidates.as_slice());
+    for (i, c) in candidates.iter().enumerate() {
+        if let Some(picked) = pool.pick_live(|s| s.peer().storage.instance == c.worker) {
+            if i > 0 {
+                let n = READ_FAILOVERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::warn!(
+                        read_failovers = n,
+                        candidate = i,
+                        candidates = candidates.len(),
+                        storage.instance = %c.worker.id,
+                        "S4.32: a GET's first read candidates have no live routed session; served by a later \
+                         candidate"
+                    );
+                }
+            }
+            return Some(picked);
+        }
+    }
+    pool.pick_holder(plan_holder(plan))
+}
+
 impl<C: MonotonicClock> Pipeline<C> {
     /// E4b (multi-node bed): the session a relayed `op` on `key_bytes` runs on, and the plan it was routed by.
     /// - One storage target: the pool's least-loaded session and no plan (unchanged; B3's GET resolves nothing).
     /// - A GET or key DELETE on several targets: C2 `ResolveRead` first, then the least-loaded session of the plan's
-    ///   holder ([`plan_holder`]), with the plan, so the relay resolves nothing again. A holder no session of the pool is
+    ///   holder ([`plan_holder`]; S4.32 S3: a GET takes the first candidate with a live routed session,
+    ///   [`pick_read_holder`]), with the plan, so the relay resolves nothing again. A holder no session of the pool is
     ///   is 503 (retryable), never another node's miss. A plan with no candidate (an inline or empty version, which any
     ///   storage serves from its own snapshot; a multi-page manifest, page-0 hints only, OD-MD-29) goes to any session,
     ///   as SEAM-03 §3.16 says (E4b-1 review H1). A GET's refused resolution is its answer (as the relay's own resolved
@@ -670,7 +745,14 @@ impl<C: MonotonicClock> Pipeline<C> {
                 other => return Ok((pool.pick(), Some(other))),
             }
         };
-        let Some(picked) = pool.pick_holder(plan_holder(&plan)) else {
+        // S4.32 S3: a GET walks page 0's candidates before its 503 ([`pick_read_holder`]); a key DELETE keeps page 0's
+        // first candidate
+        let picked = if get {
+            pick_read_holder(pool, &plan)
+        } else {
+            pool.pick_holder(plan_holder(&plan))
+        };
+        let Some(picked) = picked else {
             tracing::warn!("E4b: the key's holder is no session of this lb; answered 503");
             return Err(code(nv_stx_errors::dep::DEP_NOT_READY));
         };
@@ -986,10 +1068,11 @@ impl<C: MonotonicClock> Pipeline<C> {
             }
         }
         let (exec, plan) = self.route(pool, &r, r.p.op(), key_bytes).await?;
+        // S4.32 S3: the hint names the holder the GET was routed to (page 0's first candidate unless it was skipped)
         if let (Some(slot), Some(Ok(p))) = (hint, &plan)
-            && let Some(holder) = plan_holder(p)
+            && plan_holder(p).is_some()
         {
-            self.holder_hints.put(slot, holder);
+            self.holder_hints.put(slot, exec.peer().storage.instance);
         }
         // E4 (a): a PutObject answered 2xx hints its key to the node that stored it (`HolderHints::seed_put`)
         let seed = (pool.targets() > 1 && r.p.op() == S3OperationId::PutObject).then(|| {
@@ -1011,10 +1094,12 @@ impl<C: MonotonicClock> Pipeline<C> {
                     && !lost_retry_spent
                     && lost_before_answer(&e) =>
             {
+                // S4.32 S3: the holder the GET was routed to; the one retry stays on that holder's other places
                 let holder = plan
                     .as_ref()
                     .and_then(|p| p.as_ref().ok())
-                    .and_then(plan_holder);
+                    .and_then(plan_holder)
+                    .map(|_| exec.peer().storage.instance);
                 match pool.repick_get(holder, &exec) {
                     Some(again) => {
                         tracing::warn!(
@@ -1829,22 +1914,17 @@ impl<C: MonotonicClock> Pipeline<C> {
                 Sink::Put(&mut put),
             )
             .await?;
-            let committed = put
-                .finish(
-                    peer,
-                    md5,
-                    ReceivedDigest::sha256(sha256),
-                    VALIDATED_FRAMING_LENGTH,
-                )
-                .await
-                .map_err(exec_err)?;
-            let mut rendered = self.adapter.render_success(
-                SuccessOutcome::PutObject {
-                    etag: &committed.etag,
-                    version_id: Some(committed.public_version_id.as_slice()),
-                },
-                &r.header.request_id,
-            );
+            // S1.16: boxed, so the relay future holds no reconcile inline (clippy large_futures)
+            let committed = Box::pin(put.finish(
+                peer,
+                md5,
+                ReceivedDigest::sha256(sha256),
+                VALIDATED_FRAMING_LENGTH,
+                self.exec.as_ref(),
+            ))
+            .await
+            .map_err(exec_err)?;
+            let mut rendered = self.render_put(&committed, &r.header.request_id);
             rendered
                 .headers
                 .push(("x-amz-rdma-reply", super::direct::reply(declared)));
@@ -1858,16 +1938,25 @@ impl<C: MonotonicClock> Pipeline<C> {
         timer.end("lb.body", pumped.is_ok());
         let (md5, sha256, validated) = pumped?;
         let timer = crate::spans::Timer::start();
-        let committed = put.finish(peer, md5, sha256, validated).await;
+        // S1.16: boxed, so the relay future holds no reconcile inline (clippy large_futures)
+        let committed =
+            Box::pin(put.finish(peer, md5, sha256, validated, self.exec.as_ref())).await;
         timer.end("exec.finish", committed.is_ok());
         let committed = committed.map_err(exec_err)?;
-        Ok(Relayed::Response(self.adapter.render_success(
-            SuccessOutcome::PutObject {
-                etag: &committed.etag,
-                version_id: Some(committed.public_version_id.as_slice()),
-            },
-            &r.header.request_id,
-        )))
+        Ok(Relayed::Response(
+            self.render_put(&committed, &r.header.request_id),
+        ))
+    }
+
+    /// A PutObject's 200 from `committed`. S1.16 (G4 PR-1, a SEAM-07 point chosen in note r3 §3.2): a reconciled commit
+    /// whose version is gone carries no ETag, and it renders with NO `ETag` header and no `x-amz-version-id`, never an
+    /// empty `ETag: ""` (some SDKs compare the ETag with Content-MD5). The commit happened, so it is still a success.
+    pub(super) fn render_put(
+        &self,
+        committed: &super::exec::Committed,
+        request_id: &nv_stx_types::id::RequestId,
+    ) -> S3Response {
+        render_put_with(&self.adapter, committed, request_id)
     }
 
     /// RDMA R3 (development-only; the SEAM-07 §3.20 dev row): a cuObject PutObject's body, read out of the client's

@@ -2515,6 +2515,98 @@ fn l8_two_nodes_on_one_instance_are_one_candidate_with_the_summed_bytes() {
     );
 }
 
+/// S4.32 S3: ResolveRead drops a holder the ClusterMembership `0x22` record has Fenced or Removed from page 0's
+/// candidates while another holder remains. `object()`: node 0x5A (instance 0x5A) holds 4,096 bytes and leads, node
+/// 0x5B (instance 0x5B) holds 2,048.
+/// - DENY: 0x5A Fenced, or Removed: only 0x5B is a candidate.
+/// - PRESERVE: no record, or 0x5A Joining, Active or Draining: both, in byte order.
+/// - PRESERVE: both released: the list is unchanged (an empty list would mean "any storage serves it").
+/// - PRESERVE: a single holder that is Fenced is still answered (nothing more is read for one holder).
+#[test]
+fn s432_s3_resolve_read_drops_a_fenced_or_removed_holder_while_another_remains() {
+    use nv_stx_metadata::records::cluster_membership::{
+        ClusterMembership, Member, MemberState, cluster_membership_key, encode_cluster_membership,
+    };
+    let both = vec![
+        CandidateHolder {
+            worker: instance(0x5A, 3),
+            local_encoded_bytes: 4_096,
+        },
+        CandidateHolder {
+            worker: instance(0x5B, 1),
+            local_encoded_bytes: 2_048,
+        },
+    ];
+    let with_states = |states: &[(u8, MemberState)]| {
+        let mut m = store_with(&[object(a())]);
+        if !states.is_empty() {
+            let key = cluster_membership_key().unwrap();
+            let record = ClusterMembership {
+                cluster_epoch: 1,
+                protocol_floor: 1,
+                created_on_empty: false,
+                members: states
+                    .iter()
+                    .map(|&(n, s)| Member {
+                        state: s as i32,
+                        instance_generation: 3,
+                        protocol: 1,
+                        fenced_at_generation: if s == MemberState::Fenced { 3 } else { 0 },
+                        ..Member::seeded([n; 16])
+                    })
+                    .collect(),
+            };
+            let v = encode_cluster_membership(&key, &record, 1).unwrap();
+            m.insert(key, v);
+        }
+        m
+    };
+    let candidates = |fx: &LbAdapterFixture, store: MemPolicyStore| {
+        let ad = adapter(fx, store);
+        let p = ask(&ad, &lb(), &req()).unwrap();
+        (p.pages[0].candidates.clone(), p.confidence)
+    };
+    let fx = fixture();
+    // DENY: the released holder is no candidate, and the live one is answered with full confidence
+    for s in [MemberState::Fenced, MemberState::Removed] {
+        assert_eq!(
+            candidates(&fx, with_states(&[(0x5A, s), (0x5B, MemberState::Active)])),
+            (vec![both[1]], 100),
+            "{s:?}"
+        );
+    }
+    // PRESERVE: no record, or 0x5A in a state the membership still routes reads to
+    assert_eq!(candidates(&fx, with_states(&[])), (both.clone(), 100));
+    for s in [
+        MemberState::Joining,
+        MemberState::Active,
+        MemberState::Draining,
+    ] {
+        assert_eq!(
+            candidates(&fx, with_states(&[(0x5A, s), (0x5B, MemberState::Active)])),
+            (both.clone(), 100),
+            "{s:?}"
+        );
+    }
+    // PRESERVE: every holder released: unchanged, never an empty list
+    assert_eq!(
+        candidates(
+            &fx,
+            with_states(&[(0x5A, MemberState::Fenced), (0x5B, MemberState::Removed)])
+        ),
+        (both.clone(), 100)
+    );
+    // PRESERVE: a single holder (node 0x5B unmapped), Fenced: still its one candidate
+    let one = fixture_with(vec![(node(0x5A), instance(0x5A, 3))]);
+    assert_eq!(
+        candidates(
+            &one,
+            with_states(&[(0x5A, MemberState::Fenced), (0x5B, MemberState::Active)])
+        ),
+        (vec![both[0]], 100)
+    );
+}
+
 /// A test-only subscriber recording the field names of every ERROR event.
 #[derive(Default)]
 struct ErrorFields(std::sync::Mutex<Vec<Vec<&'static str>>>);

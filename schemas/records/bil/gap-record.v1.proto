@@ -1,0 +1,29 @@
+// x-nv-stx-seam: SEAM-25
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-25 §3.11 and §3.24 `GapRecord` (administrative family 0x1A, tenant scope) value body v1, schema_id 0x1904
+// (OD-BIL-12). Key tuple after the family byte: `namespace_id`, `gap_id` (SEAM-02 GapRecordId 0x009B `bg`, drawn by
+// the kernel; the body does not repeat it). Append-only: a gap is never filled, interpolated or zeroed, and its
+// resolution is a linked adjustment (INV-BIL-04). Rust: `nv_stx_billing::records`.
+//
+// `reason` codes, append-only, never 0, in the order of the §3.11 gap table, then §3.24's overflow reason:
+// 1 producer-restart, 2 producer-silent, 3 cumulative-mismatch, 4 feed-reset, 5 metering-disabled,
+// 6 restore-rebaseline, 7 attribution-overflow.
+// Rules (`nv_stx_billing::records::decode_gap_record`, refusals are MD_VALUE_MALFORMED):
+// - reasons 1-3 name the producer: `producer_id` 16 non-zero bytes and `boot_epoch` != 0 (the epoch whose evidence is
+//   missing); every other reason leaves both empty;
+// - `reset_seen` only with reason 1 (an equal or lower boot_seq with another boot_nonce, SEAM-18 OD-TEL-11);
+// - `to_ms` 0 is an open-ended gap (restore-rebaseline: until the §3.13 rebaseline, OD-BIL-24 (b)); otherwise
+//   `to_ms` >= `from_ms`.
+syntax = "proto3";
+
+package nvstx.bil.v1;
+
+message GapRecord {
+  uint32 reason = 1;                         // 1..=7, see above
+  int64 from_ms = 2;                         // start of the uncovered range (trusted time, UTC epoch ms)
+  int64 to_ms = 3;                           // end of it; 0 = open-ended
+  bool reset_seen = 4;                       // producer-restart with lost producer state
+  bytes producer_id = 5;                     // reasons 1-3: SEAM-18 ProducerId, 16 bytes
+  fixed64 boot_epoch = 6;                    // reasons 1-3: packed SEAM-18 ProducerEpoch of the epoch with the gap
+}
