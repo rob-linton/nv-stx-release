@@ -118,6 +118,9 @@ PENDING_BODIES = {
     # 0x0344, checked free against main and every open PR branch, 17 November 2026)
     ("infrastructure", 0x0E): [(0x0343, 1, "ServiceAssignment", "service-assignment.v1.proto")],
     ("infrastructure", 0x11): [(0x0344, 1, "TelemetryAssignment", "telemetry-assignment.v1.proto")],
+    # S4.10a (WP-D3-10; SEAM-02/SEAM-03 owner nv-stx's ruling of 22 November 2026, Q1): the BucketEncryptionProfile
+    # 0xC1 body is SEAM-02's bucket-encryption-profile.v1 DM-CBE bytes verbatim, under SEAM-02's high byte 0x02
+    ("namespace", 0xC1): [(0x0201, 1, "BucketEncryptionProfile", "crates/nv-stx-types/src/profile/bucket.rs")],
 }
 # Rows whose §3.4.4 cell describes the tuple in prose (no backticked components): the tuple, reviewed by hand. The
 # ReadLease row (#1140) is the leased record's family byte followed by that record's own key remainder, which the
@@ -268,6 +271,11 @@ def body_schemas(fams):
             if sid >> 8 == 0x0E:
                 assert (dom, tag) in (("administrative", 0x06), ("namespace", 0x43)), (
                     f"pending schema_id 0x{sid:04X}: 0x0Exx only for the SEAM-14 role bindings"
+                )
+            elif sid >> 8 == 0x02:
+                # S4.10a: SEAM-02's high byte only for the BucketEncryptionProfile 0xC1 body (nv-stx's Q1 ruling)
+                assert (dom, tag) == ("namespace", 0xC1), (
+                    f"pending schema_id 0x{sid:04X}: 0x02xx only for the SEAM-02 BucketEncryptionProfile body"
                 )
             else:
                 assert sid >> 8 == 0x03, f"pending schema_id 0x{sid:04X}: an MD body's high byte is 0x03"

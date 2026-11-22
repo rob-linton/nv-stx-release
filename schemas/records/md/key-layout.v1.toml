@@ -81,7 +81,7 @@ family = [
   { domain = "namespace", tag = 0xA0, name = "RoutingHint", tuple = ["bucket_id:id128", "key:esc", "generation:id128", "page:u32"], shape = "plain", optional = false, schemas = [] },
   { domain = "namespace", tag = 0xB0, name = "BackupRecord", tuple = ["kind:u8", "id:id128"], shape = "backup-record", optional = false, schemas = [] },
   { domain = "namespace", tag = 0xC0, name = "NamespaceSecurityProfile", tuple = ["profile_version:u64"], shape = "plain", optional = false, schemas = [] },
-  { domain = "namespace", tag = 0xC1, name = "BucketEncryptionProfile", tuple = ["bucket_id:id128"], shape = "plain", optional = false, schemas = [] },
+  { domain = "namespace", tag = 0xC1, name = "BucketEncryptionProfile", tuple = ["bucket_id:id128"], shape = "plain", optional = false, schemas = [{ id = 0x0201, version = 1, file = "crates/nv-stx-types/src/profile/bucket.rs", message = "BucketEncryptionProfile" }] },
   { domain = "namespace", tag = 0xC2, name = "BucketTransformConfig", tuple = ["bucket_id:id128", "pipeline_generation:inv_u64"], shape = "plain", optional = false, schemas = [] },
   { domain = "namespace", tag = 0xE7, name = "ObjectGroup", tuple = ["bucket_id:id128", "key:esc", "family:u8"], shape = "object-group", optional = false, schemas = [] },
   { domain = "infrastructure", tag = 0x01, name = "TenantOwnership", tuple = ["tenant_id:id128"], shape = "plain", optional = false, schemas = [] },
