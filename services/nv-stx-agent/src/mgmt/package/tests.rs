@@ -2809,6 +2809,7 @@ fn an_upload_over_a_lowered_staging_budget_is_refused() {
     let more = reservation("core", "0.3.1", SIGNED_DIGEST, 1);
     let (s, b) = reserve(&h, &admin, "ik_more_0123456789ab", &more);
     assert_eq!(detail(&b), "ERR_RESERVE_EXHAUSTED", "{s} {b}");
+    assert_eq!(json(&b)["params"]["budget"], "staging_bytes", "{b}");
     assert_eq!(frame_count(&h), frames);
     assert_eq!(upload_dirs(&d.0).len(), 1);
 
@@ -2874,6 +2875,8 @@ fn the_reservation_sum_may_reach_the_staging_budget_exactly() {
     let more = reservation("core", "0.3.2", SIGNED_DIGEST, 1);
     let (s, b) = reserve(&h, &admin, "ik_sum_c_0123456789a", &more);
     assert_eq!(detail(&b), "ERR_RESERVE_EXHAUSTED", "{s} {b}");
+    // DoD-2 EX-D0-04: the refusal names the exhausted budget, the staging bytes, not the session bound
+    assert_eq!(json(&b)["params"]["budget"], "staging_bytes", "{b}");
     assert!(!(200..300).contains(&s) && s != 413, "{s} {b}");
     assert_eq!(frame_count(&h), frames, "a refused create journals nothing");
     assert_eq!(upload_dirs(&d.0).len(), 2);
@@ -2950,6 +2953,8 @@ fn settled_sessions_give_their_slots_back_at_the_session_bound() {
         &reservation("core", "0.6.2", SIGNED_DIGEST, 16),
     );
     assert_eq!(detail(&b), "ERR_RESERVE_EXHAUSTED", "{s} {b}");
+    // DoD-2 EX-D0-04: the refusal names the exhausted budget, the session bound (16 bytes each fit the staging budget)
+    assert_eq!(json(&b)["params"]["budget"], "sessions", "{b}");
     assert_eq!(frame_count(&h), frames, "a refused create journals nothing");
     for id in &open {
         assert_eq!(
@@ -4171,6 +4176,8 @@ fn a_reserve_is_refused_near_the_journal_budget() {
     }
     let (s, b) = reserve(&h, &admin, "ik_floor_second_012", &body);
     assert_eq!(detail(&b), "ERR_RESERVE_EXHAUSTED", "{s} {b}");
+    // DoD-2 EX-D0-04: the refusal names the exhausted budget, the journal's state share floor
+    assert_eq!(json(&b)["params"]["budget"], "journal_floor", "{b}");
     // ALLOW: a chunk that grows the ranges writes no journal record, so the floor does not stop it
     let used = store.lock().unwrap().usage().journal_used;
     let (s, b) = put(&h, &admin, &id, 8, &signed[8..16], None);
