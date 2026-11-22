@@ -70,7 +70,9 @@ pub fn forbidden_feature(name: &str) -> bool {
             // storage's bench ceiling (XO GO 8 November 2026): acknowledges a PUT before its publication, not
             // crash-safe; a bench build is a plain `cargo build`, never an artifact
             "bench-ack-before-publish",
-            // storage's SEAM-05 §3.29 `io.w7.after_ack` failpoint (S6.20 E3): bed fault path only, never an artifact
+            // storage's SEAM-05 §3.29 `io.w7.after_ack` failpoint (S6.20 E3) and the agent's SEAM-17 §3.18.6 fault
+            // points: never a release artifact; a fault point, so `xtask dist` admits it in a `dev` (development_only)
+            // build only (`audit_built_graph`, S2.13)
             "dev-failpoints",
         ]
         .contains(&name)
