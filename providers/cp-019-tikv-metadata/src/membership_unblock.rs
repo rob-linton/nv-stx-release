@@ -191,8 +191,13 @@ pub(crate) fn list_expiry_apply(
         },
         audit.ids,
     )?;
-    let (appended, audit_writes) =
-        infra_append(audit.head.0, audit.head.1, audit.row_at_next, event)?;
+    let (appended, audit_writes) = infra_append(
+        audit.head.0,
+        audit.head.1,
+        audit.row_at_next,
+        audit.sealed_through,
+        event,
+    )?;
     let mut writes = vec![(record.0.to_vec(), value)];
     writes.extend(audit_writes);
     Ok((
@@ -285,6 +290,15 @@ impl TikvAuthority {
                 return Err(e.into());
             }
         };
+        // OD-TEL-24: the newest infrastructure batch, a snapshot read (never locked)
+        let sealed_through =
+            match super::infra_seal::read_sealed_through(&mut txn, INFRA_AUDIT_PARTITION).await {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = txn.rollback().await;
+                    return Err(e);
+                }
+            };
         let mut read = read.into_iter();
         let (r, l) = (read.next().flatten(), read.next().flatten());
         let windows: Vec<_> = namespaces
@@ -305,6 +319,7 @@ impl TikvAuthority {
             &ReleaseAudit {
                 head: (&hkey, head.as_deref()),
                 row_at_next,
+                sealed_through,
                 ids,
             },
         );

@@ -242,6 +242,56 @@ fn a_generic_pass_closes_the_row_and_the_card_half_stays_a_deferred_rerun() {
     assert_eq!(r["result"], "Absent");
 }
 
+/// XO DoD-2 ruling (22 November 2026): a card half that waits on a deferred card re-run reads DEFERRED_DCR, counted
+/// apart from the evidence results and never as a Pass; the row result and the verdict do not move.
+#[test]
+fn a_card_half_owed_by_a_dcr_reads_deferred_and_never_counts_as_a_pass() {
+    let d = scratch("deferred-dcr");
+    let g = record(&d, "b1-generic", generic("Pass"));
+    let nd = record(&d, "fsp01-nodata", card("NoData"));
+    // every synthetic card half names DCR-01: 14 empty card halves and EX-D0-03's NoData-only one are all deferred
+    let m = map(&d, &[&g], &[&nd], json!([]));
+    let (rc, rep, err) = check(&[&d, &m]);
+    assert_eq!(rc, 0, "stderr: {err}");
+    let r = row(&rep, "EX-D0-03");
+    assert_eq!(r["halves"][1]["result"], "Absent"); // the evidence result is kept
+    assert_eq!(r["halves"][1]["status"], "DEFERRED_DCR");
+    assert_eq!(r["result"], "Pass"); // ruling A: the generic Pass still closes the row
+    assert_eq!(
+        rep["half_counts"]["card"],
+        json!({"Pass": 0, "Partial": 0, "Fail": 0, "Absent": 0, "DEFERRED_DCR": 15})
+    );
+    assert_eq!(
+        rep["half_counts"]["generic"],
+        json!({"Pass": 1, "Partial": 0, "Fail": 0, "Absent": 14})
+    );
+    assert_eq!(rep["counts"]["Pass"], 1);
+    assert_eq!(rep["verdict"], "OPEN");
+
+    // a card Pass stays a Pass, a card failure stays a Fail: neither is deferred
+    let cp = record(&d, "fsp01-pass", card("Pass"));
+    let m = map(&d, &[], &[&cp], json!([]));
+    let rep = check(&[&d, &m]).1;
+    assert_eq!(row(&rep, "EX-D0-03")["halves"][1]["status"], "Pass");
+    assert_eq!(rep["half_counts"]["card"]["Pass"], 1);
+    assert_eq!(rep["half_counts"]["card"]["DEFERRED_DCR"], 14);
+    let cf = record(&d, "fsp01-fail", card("ProductFailure"));
+    let m = map(&d, &[], &[&cf], json!([]));
+    let rep = check(&[&d, &m]).1;
+    assert_eq!(row(&rep, "EX-D0-03")["halves"][1]["status"], "Fail");
+    assert_eq!(rep["half_counts"]["card"]["Fail"], 1);
+
+    // a card half that names no deferred re-run keeps its plain result
+    let m = map(&d, &[], &[], json!([]));
+    let mut v: Value = serde_json::from_slice(&std::fs::read(&m).unwrap()).unwrap();
+    v["rows"][2]["halves"][1]["dcr"] = json!([]);
+    std::fs::write(&m, serde_json::to_vec(&v).unwrap()).unwrap();
+    let rep = check(&[&d, &m]).1;
+    assert_eq!(row(&rep, "EX-D0-03")["halves"][1]["status"], "Absent");
+    assert_eq!(rep["half_counts"]["card"]["Absent"], 1);
+    assert_eq!(rep["half_counts"]["card"]["DEFERRED_DCR"], 14);
+}
+
 #[test]
 fn a_failure_is_superseded_only_by_a_named_linked_pass() {
     let d = scratch("supersede");
@@ -314,9 +364,15 @@ fn the_committed_ex_d0_01_card_half_names_its_owed_clauses() {
         .iter()
         .filter(|c| c["covered"] == true)
         .collect();
-    assert_eq!(covered.len(), 1);
+    // nv-stx's clause review of 22 Nov 2026 (XO DoD-2): the on-card .nvx clause is covered by the dcr-01-fsp01-20261113
+    // record published from that run's existing outputs; the off-card one stays owed
+    assert_eq!(covered.len(), 2);
     assert_eq!(
         covered[0]["clause"],
+        "the signed core-only .nvx verifies under the trust policy on card"
+    );
+    assert_eq!(
+        covered[1]["clause"],
         "one package-manager install on the existing OS"
     );
     assert!(h["why"].as_str().unwrap().starts_with("clauses owed: "));
@@ -334,7 +390,8 @@ fn the_committed_ex_d0_15_generic_half_counts_the_s0g_r2_probe_and_stays_partial
         counted[0]["path"],
         "evidence/runs/dev0-wp-d0-03-probe-generic-x86_64-2/run-record.json"
     );
-    assert!(h["why"].as_str().unwrap().starts_with("clause review owed"));
+    // the clause review of 22 Nov 2026 is done; the owed clauses are named
+    assert!(h["why"].as_str().unwrap().starts_with("clauses owed: "));
 }
 
 #[test]
@@ -351,7 +408,8 @@ fn the_committed_ex_d0_10_card_half_counts_only_ct_pf_11_and_stays_partial() {
             .unwrap()
             .starts_with("evidence/runs/m0-pf-xfs-")
     }));
-    assert!(h["why"].as_str().unwrap().starts_with("clause review owed"));
+    // the clause review of 22 Nov 2026 is done; the owed clauses are named
+    assert!(h["why"].as_str().unwrap().starts_with("clauses owed: "));
 }
 
 #[test]
@@ -374,7 +432,8 @@ fn the_committed_ex_d0_10_generic_half_counts_the_three_s1_19_kills_and_stays_pa
             "evidence/runs/d0b-b5-23-generic-x86_64-1/run-record.json"
         ]
     );
-    assert!(h["why"].as_str().unwrap().starts_with("clause review owed"));
+    // the clause review of 22 Nov 2026 is done; the owed clauses are named
+    assert!(h["why"].as_str().unwrap().starts_with("clauses owed: "));
 }
 
 #[test]
@@ -394,10 +453,12 @@ fn the_committed_ex_d0_03_card_half_counts_the_claim_and_login_and_stays_partial
         [
             "evidence/runs/ex07-20261107-02-claim/run-record.json",
             "evidence/runs/ex07r2-20261107-01-upgrade/run-record.json",
-            "evidence/runs/ex07r2-20261107-02-login/run-record.json"
+            "evidence/runs/ex07r2-20261107-02-login/run-record.json",
+            // linked by nv-stx's clause review of 22 Nov 2026: the node token refused at the console
+            "evidence/runs/dev0-exd05r-08-negatives/run-record.json"
         ]
     );
-    assert!(h["why"].as_str().unwrap().starts_with("clause review owed"));
+    assert!(h["why"].as_str().unwrap().starts_with("clauses owed: "));
 }
 
 #[test]
@@ -412,7 +473,8 @@ fn the_committed_ex_d0_15_card_half_counts_dcr_14s_probe_and_stays_partial() {
         counted[0]["path"],
         "evidence/runs/dev0-wp-d0-03-probe-card-fsp01-3/run-record.json"
     );
-    assert!(h["why"].as_str().unwrap().starts_with("clause review owed"));
+    // the clause review of 22 Nov 2026 is done; the owed clauses are named
+    assert!(h["why"].as_str().unwrap().starts_with("clauses owed: "));
 }
 
 #[test]

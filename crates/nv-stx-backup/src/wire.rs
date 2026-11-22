@@ -1077,6 +1077,11 @@ pub struct ExportTicket {
     /// The storage node whose service leaf signs the manifest.
     #[prost(bytes = "vec", tag = "12")]
     pub node: Vec<u8>,
+    /// (S4.18 T5-1b) The package object bound, `min(960 KiB, B4)`, from the same derivation as `CheckpointTicket` field
+    /// 19, snapshotted at `BeginExport`: every package put is judged against it. 0: a host before T5-1b
+    /// ([`crate::export::effective_object_max`] then gives the fallback).
+    #[prost(uint32, tag = "13")]
+    pub object_max: u32,
 }
 
 /// `ExportRead` request; an empty cursor is the start.
@@ -1093,12 +1098,18 @@ pub struct ExportReadRequest {
 /// `ExportRead` page: decoded logical objects only (INV-BAK-20).
 #[derive(Clone, PartialEq, Eq, Message)]
 pub struct ExportPage {
+    /// (S4.18 T5-1b) One package container body each (a whole object or one part of one); a page fits the session's
+    /// `max_body`, so it may end inside a multi-part object, whose next parts open the next page.
     #[prost(message, repeated, tag = "1")]
     pub objects: Vec<crate::export::ExportObject>,
     #[prost(bytes = "vec", tag = "2")]
     pub next_cursor: Vec<u8>,
     #[prost(bool, tag = "3")]
     pub done: bool,
+    /// (S4.18 T5-1b) The heads this page walked whose current entry is a delete marker: omitted, never exported (the
+    /// SEAM-24 owner's ruling Q2); CP-005 sums them into the manifest.
+    #[prost(uint64, tag = "4")]
+    pub skipped_delete_markers: u64,
 }
 
 /// `SignExportManifest` request; the reply is a [`SignManifestAnswer`] over the export tag.

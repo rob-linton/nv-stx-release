@@ -1444,6 +1444,42 @@ fn s627_idle_trim_after_s_is_on_at_60_s_by_default_and_bounded() {
     }
 }
 
+/// S6.27 (XO, 22 November 2026, the drive-thread A/B): `drive_threads` is 4 when absent, the generic profile's value,
+/// so a start without it runs as before. ALLOW: 1, 8, 16 and the bound 64 load as given. DENY: 0, 65, a negative
+/// number, a string and a boolean refuse the start (exit 78), never clamped or read as the default.
+#[cfg(feature = "data-path")]
+#[test]
+fn s627_drive_threads_is_4_by_default_and_bounded() {
+    let d = parse_t(&file(values("dthr-default"), ROLE)).expect("the default config starts");
+    assert_eq!(
+        (d.drive_threads, crate::drives::DriveConfig::GENERIC.threads),
+        (4, 4),
+        "drive_threads must default to the generic profile's 4"
+    );
+    for ok in [1u32, 8, 16, MAX_DRIVE_THREADS] {
+        let mut v = values("dthr-set");
+        v[DRIVE_THREADS_KEY] = json!(ok);
+        let c = parse_t(&file(v, ROLE)).expect("drive_threads loads");
+        assert_eq!(c.drive_threads, ok as usize);
+    }
+    for over in [0u32, MAX_DRIVE_THREADS + 1] {
+        let mut v = values("dthr-out");
+        v[DRIVE_THREADS_KEY] = json!(over);
+        assert!(
+            matches!(
+                refused(v),
+                StorageConfigError::Field { key, .. } if key == DRIVE_THREADS_KEY
+            ),
+            "{over} must be refused with the key's name"
+        );
+    }
+    for bad in [json!(-1), json!("8"), json!(true)] {
+        let mut v = values("dthr-bad");
+        v[DRIVE_THREADS_KEY] = bad;
+        let _ = refused(v);
+    }
+}
+
 /// S4.4 slice 2: `[scrub] bytes_per_s` is 0 (off) when the table or the key is absent. ALLOW: 0 and a rate load as
 /// given. DENY: a negative number, a string, a boolean and an unknown key in the table refuse the start (exit 78).
 #[cfg(feature = "data-path")]

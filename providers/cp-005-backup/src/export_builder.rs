@@ -5,23 +5,33 @@
 //! Inside the open `DISPATCH`, through the session's [`Requester`] (host methods nested in it, each with a bounded
 //! wait), in this order:
 //! 1. `BeginExport` ([`BEGIN_EXPORT`]) for the export the dispatch names: the host answers the kernel's
-//!    [`ExportTicket`] (the source scope, the source checkpoint as provenance, the live snapshot, the profile and the
-//!    storage node). The kernel opened the export; CP-005 never chooses its namespace or snapshot.
+//!    [`ExportTicket`] (the source scope, the source checkpoint as provenance, the live snapshot, the profile, the
+//!    storage node and (S4.18 T5-1b) the package object bound `object_max`, whose effective value
+//!    ([`export::effective_object_max`]) every put is held to). The kernel opened the export; CP-005 never chooses its namespace or snapshot.
 //! 2. `ExportRead` ([`EXPORT_READ`]) from the empty cursor until `done`: pages of decoded logical objects. Each object,
 //!    as it comes, is stored as an `NXBK` kind-11 container at `obj/<n:016x>.xo` (`PutExportObject`,
-//!    [`PUT_EXPORT_OBJECT`]); only its bucket name, stored size and digest are kept, never the payload.
+//!    [`PUT_EXPORT_OBJECT`]); only its bucket name, stored size and digest are kept, never the payload. (S4.18 T5-1b)
+//!    Each page's `skipped_delete_markers` (current delete markers the kernel omitted) is summed. (S4.18 T5-1b, T5-1d
+//!    folded) An object over the bound arrives as the kernel cut it, part 0 and frames-only parts, possibly over
+//!    several pages: each part is its own container (`n` counts containers) and manifest entry (`part`/`parts`), and
+//!    the parts are checked as a chain ([`PartChain`]) before their put.
 //! 3. The kind-10 header ([`export::HEADER_PATH`]): the scope's bucket names (sorted, deduplicated), current versions,
 //!    logical content, explicit `none` export encryption, and the writer (this release, the ticket's node).
-//! 4. The kind-12 manifest body over the header and the objects; `SignExportManifest` ([`SIGN_EXPORT_MANIFEST`]) of it:
+//! 4. The kind-12 manifest body over the header and the objects, carrying the summed `skipped_delete_markers` (field
+//!    11, which the kernel checks against its own sum at the manifest's put); `SignExportManifest`
+//!    ([`SIGN_EXPORT_MANIFEST`]) of it:
 //!    storage's service leaf answers the trailer over the export domain tag (CP-005 never signs and holds no key), and
 //!    the signed container is put last ([`export::MANIFEST_PATH`]): the kernel finalizes the export on that put.
-//! 5. The answer is the [`ExportReport`] (the manifest digest, the object count, the payload bytes).
+//! 5. The answer is the [`ExportReport`] (the manifest digest, the object count, the payload bytes; objects, never
+//!    containers).
 //!
 //! Any refusal (the host's, or the builder's own) answers the refusal's code; nothing is put after a failed step, so a
-//! package without its manifest is never complete.
+//! package without its manifest is never complete. That includes the kernel's `ERR_LIMIT_EXCEEDED` (an object over the
+//! export object limit, refused at `BeginExport` before any object is put, or on a page) and a fenced snapshot.
 //!
-//! Scope (S4.18 T5-1): the kernel reads inline, unencrypted namespaces only; a stored object over the object bound is
-//! refused (`ERR_LIMIT_EXCEEDED`) before its put, never truncated.
+//! Scope (S4.18 T5-1b): the kernel reads unencrypted namespaces, inline or pool payloads of up to 4 MiB
+//! (`export::OBJECT_PAYLOAD_MAX`), current versions only; a stored container over the object bound is refused
+//! (`ERR_LIMIT_EXCEEDED`) before its put, never truncated.
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -29,7 +39,8 @@ use std::time::Duration;
 use nv_stx_backup::container::{SIG_ALG_ECDSA_P256_SHA256, SignedTrailer};
 use nv_stx_backup::export::{
     self, CONTENT_MODE_LOGICAL, EXPORT_ENCRYPTION_NONE, ExportHeader, ExportObject,
-    ExportProvenance, ExportScope, ExportWriter, PackageScope, VERSIONS_CURRENT,
+    ExportProvenance, ExportScope, ExportWriter, PackageEntry, PackageScope, PartChain,
+    VERSIONS_CURRENT,
 };
 use nv_stx_backup::recovery_family::{
     BEGIN_EXPORT, EXPORT, EXPORT_READ, PUT_EXPORT_OBJECT, SIGN_EXPORT_MANIFEST,
@@ -42,7 +53,7 @@ use nv_stx_provider_sdk::nvpv::{self, HandlerResult, Reply, RequestError, Reques
 use nv_stx_types::id::{ExportId, NamespaceId, TenantId};
 use prost::Message as _;
 
-use crate::builder::{INLINE_MAX_DEFAULT, RecoveryCalls, RecoverySession, part_bound};
+use crate::builder::{RecoveryCalls, RecoverySession};
 
 /// How long one host method waits for its `RESPONSE` (the SDK also bounds it by the `DISPATCH`'s remaining budget).
 const NESTED_WAIT: Duration = Duration::from_secs(30);
@@ -159,14 +170,9 @@ fn sign(
 ///
 /// # Errors
 /// `ERR_MALFORMED_MESSAGE` for a body or a host answer that does not decode or names another export; the host's own
-/// refusal code; `ERR_LIMIT_EXCEEDED` for an object over the bound; a request with no answer
+/// refusal code; `ERR_LIMIT_EXCEEDED` for an object over the ticket's bound; a request with no answer
 /// (`ERR_DEADLINE_EXCEEDED`, `ERR_DEPENDENCY_UNAVAILABLE`).
-pub fn build(
-    body: &[u8],
-    release: [u8; 32],
-    host: &dyn RecoveryCalls,
-    inline_max: usize,
-) -> HandlerResult {
+pub fn build(body: &[u8], release: [u8; 32], host: &dyn RecoveryCalls) -> HandlerResult {
     let req = ExportRequest::decode(body).map_err(|_| MALFORMED)?;
     let export = id16(&req.export_id)?;
     if export == [0; 16] {
@@ -182,9 +188,14 @@ pub fn build(
     if t.node.len() != 16 || t.profile_id.len() != 16 || t.checkpoint_id.len() != 16 {
         return Err(MALFORMED);
     }
-    let bound = part_bound(inline_max);
-    let mut objects: Vec<(String, u64, [u8; 32])> = Vec::new();
-    let mut payload_bytes = 0u64;
+    // SEAM-24 INV-BAK-20: (S4.18 T5-1b, the owner's ruling (b)) the one effective bound the kernel's ticket names (its
+    // object_max, snapshotted at BeginExport; the fallback for a host before T5-1b), never a bound of CP-005's own
+    let bound = export::effective_object_max(t.object_max);
+    // (S4.18 T5-1b, T5-1d folded) every container the host's pages carry, in order: whole objects or the parts of one
+    // (the kernel cuts them; an answer may stop inside an object), each its own `obj/<n>` put and manifest entry
+    let mut containers: Vec<PackageEntry> = Vec::new();
+    let mut chain = PartChain::new();
+    let mut skipped_delete_markers = 0u64;
     let mut cursor = Vec::new();
     loop {
         let read = ExportReadRequest {
@@ -194,10 +205,20 @@ pub fn build(
         };
         let page = call_ok(host, EXPORT_READ, &read.encode_to_vec())?;
         let page = ExportPage::decode(page.as_slice()).map_err(|_| MALFORMED)?;
+        // SEAM-24 INV-BAK-20: (the owner's ruling Q2) omitted delete markers are counted in the manifest, never exported
+        skipped_delete_markers = skipped_delete_markers
+            .checked_add(page.skipped_delete_markers)
+            .ok_or(LIMIT)?;
         for o in page.objects {
-            let s = put_object(host, &scope, &export, &o, objects.len(), bound)?;
-            payload_bytes = payload_bytes.checked_add(s.payload).ok_or(LIMIT)?;
-            objects.push((s.bucket, s.size, s.sha256));
+            containers.push(put_object(
+                host,
+                &scope,
+                &export,
+                &o,
+                containers.len(),
+                bound,
+                &mut chain,
+            )?);
         }
         if page.done {
             break;
@@ -208,7 +229,17 @@ pub fn build(
         }
         cursor = page.next_cursor;
     }
-    let buckets: BTreeSet<String> = objects.iter().map(|(b, _, _)| b.clone()).collect();
+    // SEAM-24 INV-BAK-20: (the owner's ruling (c)) the manifest counts objects and their payload bytes, never containers;
+    // the last object's parts all arrived
+    let (count, payload_bytes) = chain.finish().map_err(|e| {
+        tracing::warn!(
+            provider = "cp-005",
+            reason = e.reason(),
+            "export: the host's pages end inside an object"
+        );
+        MALFORMED
+    })?;
+    let buckets: BTreeSet<String> = containers.iter().map(|e| e.bucket_name.clone()).collect();
     let header = ExportHeader {
         export_id: export.to_vec(),
         tenant: t.tenant.clone(),
@@ -249,9 +280,10 @@ pub fn build(
         header_bytes.clone(),
         bound,
     )?;
-    let manifest = export::manifest_body(&scope, &header_bytes, &objects, payload_bytes)
-        .map_err(|_| INTERNAL)?
-        .encode_to_vec();
+    let mut manifest = export::manifest_body_of(&scope, &header_bytes, &containers, payload_bytes)
+        .map_err(|_| INTERNAL)?;
+    manifest.skipped_delete_markers = skipped_delete_markers;
+    let manifest = manifest.encode_to_vec();
     let trailer = sign(host, &export, &manifest)?;
     let digest = export::sha256(&manifest);
     let container = export::encode_manifest(&scope, manifest, trailer).map_err(|_| INTERNAL)?;
@@ -262,11 +294,12 @@ pub fn build(
         container,
         bound,
     )?;
-    let count = u64::try_from(objects.len()).map_err(|_| LIMIT)?;
     tracing::info!(
         provider = "cp-005",
         objects = count,
+        containers = containers.len(),
         bytes = payload_bytes,
+        skipped_delete_markers,
         "export: the package is stored"
     );
     Ok(ExportReport {
@@ -278,15 +311,8 @@ pub fn build(
     .encode_to_vec())
 }
 
-/// One stored object: what the manifest lists of it, and its payload size.
-struct StoredObject {
-    bucket: String,
-    size: u64,
-    sha256: [u8; 32],
-    payload: u64,
-}
-
-/// Stores object `n` of the page.
+/// Stores container `n` of the package (a whole object or one part of one, in the host's order) and answers what the
+/// manifest lists of it.
 fn put_object(
     host: &dyn RecoveryCalls,
     scope: &PackageScope,
@@ -294,24 +320,30 @@ fn put_object(
     o: &ExportObject,
     n: usize,
     bound: usize,
-) -> Result<StoredObject, &'static str> {
-    let meta = o.meta.as_ref().ok_or(MALFORMED)?;
+    chain: &mut PartChain,
+) -> Result<PackageEntry, &'static str> {
+    let refused = |what: &'static str| {
+        move |e: export::BakError| {
+            tracing::warn!(provider = "cp-005", reason = e.reason(), "{what}");
+            MALFORMED
+        }
+    };
     // SEAM-24 INV-BAK-20: a logical object only: its meta and decoded payload frames, checked by the codec
-    let bytes = export::encode_object(scope, o).map_err(|e| {
-        tracing::warn!(
-            provider = "cp-005",
-            reason = e.reason(),
-            "export: the host gave an object that does not encode"
-        );
-        MALFORMED
-    })?;
+    let bytes = export::encode_object(scope, o).map_err(refused(
+        "export: the host gave an object that does not encode",
+    ))?;
+    // (S4.18 T5-1b) the host's parts form chains (in order, meta on part 0 only, lengths and digest of each object)
+    chain
+        .push(o)
+        .map_err(refused("export: the host gave object parts out of chain"))?;
     let n = u64::try_from(n).map_err(|_| LIMIT)?;
-    let (size, sha) = put(host, export, export::object_path(n), bytes, bound)?;
-    Ok(StoredObject {
-        bucket: meta.bucket_name.clone(),
+    let (size, sha256) = put(host, export, export::object_path(n), bytes, bound)?;
+    Ok(PackageEntry {
+        bucket_name: chain.bucket().to_owned(),
         size,
-        sha256: sha,
-        payload: meta.size,
+        sha256,
+        part: o.part,
+        parts: o.parts,
     })
 }
 
@@ -323,7 +355,7 @@ fn dispatch_export(
     release: [u8; 32],
     host: &dyn RecoveryCalls,
 ) -> Option<HandlerResult> {
-    (method == EXPORT).then(|| build(body, release, host, INLINE_MAX_DEFAULT))
+    (method == EXPORT).then(|| build(body, release, host))
 }
 
 /// The host methods of the open session: nested in the open `DISPATCH`, each waiting at most [`NESTED_WAIT`].

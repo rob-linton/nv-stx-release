@@ -1589,7 +1589,9 @@ fn local_hello_for(kind: SessionKind, relay: bool, meter: bool) -> Option<LocalH
         // §3.14 rule 14: an unsigned PutObject's permit digest may be CRC-32C (alg 2) once storage offers it too
         .with(Feature::PERMIT_CRC32C)
         // OD-RPC-15 (b): with storage offering bit 12 too, a Dispatch reserves its own credit (no ReserveCredits trip)
-        .with(Feature::EXEC_RESERVE_INLINE);
+        .with(Feature::EXEC_RESERVE_INLINE)
+        // S1.16 (G4 PR-1): a PUT's uncertain ending is settled by Reconcile(fence = true) with a storage offering bit 11
+        .with(Feature::RECONCILE_FENCE);
     // operator q44 R-E: an exec session offers bit 19 unless NVSTX_IPC_RELAY=0, and binds its GET relay pool after Ready
     if kind == SessionKind::Exec && relay {
         supported = supported.with(Feature::TRANSPORT_LOCAL_RELAY);
