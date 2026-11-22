@@ -167,6 +167,7 @@ fn main() {
     // domain's namespace scope (otherwise random), each option at most once
     let mut genesis_of = POOL;
     let (mut option, mut scope) = (false, false);
+    let mut other_namespace = false;
     for arg in args {
         let arg = arg
             .to_str()
@@ -177,6 +178,9 @@ fn main() {
                 genesis_of.manifest_auth = true;
                 genesis_of.revoke_v1 = arg == "manifest-auth-revoked";
             }
+            // (S4.10c) `other-namespace`: bed.txt also names namespace B of the pool genesis (assigned to this instance,
+            // so its storage session is admitted) and B's object-record security domain; off by default
+            "other-namespace" if !other_namespace => other_namespace = true,
             _ if !scope && arg.starts_with("scope=") => {
                 scope = true;
                 genesis_of.scope = Some(
@@ -329,6 +333,31 @@ fn main() {
         format!("security_domain={}", hex(sd.as_bytes())),
         format!("bep={}", hex(pool.bep.as_bytes())),
         format!("other_bep={}", hex(pool.other_bep.as_bytes())),
+        // S4.10c: namespace B and its own object-record security domain, with `other-namespace` (empty otherwise)
+        format!(
+            "other_tenant={}",
+            if other_namespace {
+                hex(pool.other_scope.tenant.as_bytes())
+            } else {
+                String::new()
+            }
+        ),
+        format!(
+            "other_namespace={}",
+            if other_namespace {
+                hex(pool.other_scope.namespace.as_bytes())
+            } else {
+                String::new()
+            }
+        ),
+        format!(
+            "other_security_domain={}",
+            pool.other_domain
+                .security_domain()
+                .filter(|_| other_namespace)
+                .map(|d| hex(d.as_bytes()))
+                .unwrap_or_default()
+        ),
         format!("kms_uri={}", hex(kms_uri.as_bytes())),
         format!("socket={}", hex(socket.as_os_str().as_encoded_bytes())),
         // S4.12b C2b-2: the manifest-auth working key's lineage, when the genesis has one

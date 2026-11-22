@@ -19,7 +19,8 @@
 //!
 //! The store holds the backup-read world's rows (`test_doubles::backup_read::store`: tenant [`TENANT`] with root
 //! [`OWNER`] Active at [`PSG`], namespaces A and B with their stripes), written raw. The KMS bed is pinned to namespace
-//! A. Object rows (the publication) go to this module's in-memory store, as in the other tests of this module: the
+//! A and started with `other-namespace`, so it also names its own namespace B (assigned by the pool genesis; not the
+//! metadata world's B). Object rows (the publication) go to this module's in-memory store, as in the other tests of this module: the
 //! join under test is the bucket's encryption, not object publication.
 //!
 //! **The KMS first-use path is NOT exercised.** The bed has no channel for a `KmsAdmin` op `0x0201` registration (no
@@ -32,11 +33,17 @@
 //! - The 0xC1 row's BEP and security domain are the ones sealing used: each record's KEY_CONTEXT names the row's BEP
 //!   and each receipt the row's security domain; the read-back context is the row's projection, in the registered
 //!   domain and not the create's stand-in.
-//! - DENY: a record read back and opened under a context of another namespace (another key domain) fails and releases
-//!   no byte (the buffer is zeroed).
-//! - PRESERVE (not repeated here): a bucket created before the PATCH stays `none`, the profile being read at creation
-//!   only: CP-019 `bucket_admin_encryption_tests.rs` `allow_no_profile_or_a_none_default_keeps_explicit_none` and
-//!   `s410a_a_create_without_a_namespace_profile_writes_a_none_encryption_profile_row`.
+//! - DENY, cross-namespace, against the bed's namespace B, whose storage session the KMS admits (the pool genesis
+//!   assigns B to this instance). Through storage's opener (the GET's decrypt step; not a GET through the engine,
+//!   whose metadata read under B finds no object): A's record opened under a B context carrying A's bucket encryption
+//!   fails with its buffer zeroed. That context asks the KMS for key domain (B, A's security domain), which B holds no
+//!   key policy for: the KMS refuses the request at its key-domain row, `DENIED_ROLE`, asserted on that exact
+//!   `UnwrapDeks` sent through storage's provider (the opener renders every whole-request refusal as
+//!   `ERR_DEPENDENCY_UNAVAILABLE`, `cp011.rs` `key_refusal`). And A's envelope asked under B's OWN key domain reaches
+//!   the per-envelope check, which refuses that item `NAMESPACE_MISMATCH` (A's BEP is no profile of B), no DEK.
+//!   PRESERVE: the same envelope under A's key domain unwraps, and the record opens to its plaintext under A.
+//! - PRESERVE (review M1): a bucket created before the PATCH is read back after it still `none` (the profile is read
+//!   at creation only; also CP-019 `bucket_admin_encryption_tests.rs`).
 //!
 //! Harness failures panic `NO DATA`; product findings panic `PRODUCT FAILURE`. Level generic-host (an x86_64 AWS
 //! builder), not a card.
@@ -76,13 +83,16 @@ use nv_stx_cp_019_tikv_metadata::security_domain_registration::{
     RegistrationOutcome, record_registration,
 };
 use nv_stx_cp_019_tikv_metadata::test_doubles::backup_read::{
-    OWNER, PSG, TENANT, fixture, ns_a, ns_b, principal, store,
+    OWNER, PSG, TENANT, fixture, ns_a, principal, store,
 };
 use nv_stx_cp_019_tikv_metadata::test_doubles::{put_raw_rows, scan_raw_rows};
 use nv_stx_kernel::authority::{
     AuthenticatedNamespaceAuthority, LiveNamespace, LocalService, OwnedBucket, RequestParts,
     mint_request_context,
 };
+use nv_stx_kms_client::provider::{KeyPurpose, KeyStatus};
+use nv_stx_kms_client::session::ClientError;
+use nv_stx_kms_proto::keyref::KeyDomain;
 use nv_stx_metadata::authority::{
     BucketEncryptionProfileKey, MetadataScope, NamespaceKey as _, OP_CREATE_BUCKET,
     OutboxEventDraft, Record as _,
@@ -313,6 +323,26 @@ async fn run(t: &real_tikv::RealTikv, f: &Fixture) -> Result<Vec<String>, Failur
         namespace_epoch: view.namespace_epoch,
     };
 
+    // CreateBucket under a kernel-minted CreateBucket context, given the stand-in domain and (encrypted) the bed's BEP
+    let create_ctx = minted(s, &ns, OP_CREATE_BUCKET, AccessClass::Write, None)?;
+    let create_scope = MetadataScope::for_bucket_admin(&create_ctx).map_err(product("scope"))?;
+    let create = |b: BucketId, name: &'static [u8], commit: u8| CreateBucketRequest {
+        scope: &create_scope,
+        bucket: b,
+        name,
+        encryption_profile: f.bep,
+        security_domain: SecurityDomainId::from_bytes(STAND_IN_SD).unwrap(),
+        created_at_ns: 1_800_000_000_000_000_000,
+        commit_id: CommitId::from_bytes([commit; 16]).unwrap(),
+        object_lock: None,
+        metered: false,
+    };
+    // review M1: a bucket created BEFORE the PATCH (re-read after it below)
+    let before: BucketId = tid(0x15);
+    create_bucket(&a, &create(before, b"s410c-before", 0xCA))
+        .await
+        .map_err(product("create_bucket before the PATCH"))?;
+
     // 1. the b2-1 writer: namespace A's registration of the bed's security domain at the CP-011 suite
     let (key_authority, kms_member) = client_authority();
     let reg_commit = CommitId::from_bytes([0xC3; 16]).unwrap();
@@ -391,25 +421,24 @@ async fn run(t: &real_tikv::RealTikv, f: &Fixture) -> Result<Vec<String>, Failur
         "2 PATCH: namespace profile version 1 selects CP-011 in the registered domain".to_owned(),
     );
 
-    // 3. CreateBucket under a kernel-minted CreateBucket context, given the stand-in domain and the bed's BEP ID
-    let create_ctx = minted(s, &ns, OP_CREATE_BUCKET, AccessClass::Write, None)?;
-    let create_scope = MetadataScope::for_bucket_admin(&create_ctx).map_err(product("scope"))?;
-    create_bucket(
-        &a,
-        &CreateBucketRequest {
-            scope: &create_scope,
-            bucket: bucket(),
-            name: b"s410c-encrypted",
-            encryption_profile: f.bep,
-            security_domain: SecurityDomainId::from_bytes(STAND_IN_SD).unwrap(),
-            created_at_ns: 1_800_000_000_000_000_000,
-            commit_id: CommitId::from_bytes([0xCB; 16]).unwrap(),
-            object_lock: None,
-            metered: false,
-        },
-    )
-    .await
-    .map_err(product("create_bucket"))?;
+    // PRESERVE (review M1): the bucket created before the PATCH is still explicit none after it
+    let old = read_exec_facts(&a, &&fx, &s, Some(before))
+        .await
+        .map_err(product("read_exec_facts before"))?
+        .bucket
+        .ok_or_else(|| Failure::Product("the bucket created before the PATCH is gone".into()))?;
+    check(old.encryption.mode == EncryptionSummary::None, || {
+        format!(
+            "a bucket created before the PATCH reads {:?}",
+            old.encryption.mode
+        )
+    })?;
+    lines.push("PRESERVE M1: the bucket created before the PATCH still reads none".to_owned());
+
+    // 3. CreateBucket of the encrypted bucket
+    create_bucket(&a, &create(bucket(), b"s410c-encrypted", 0xCB))
+        .await
+        .map_err(product("create_bucket"))?;
     lines.push("3 CreateBucket: committed".to_owned());
 
     // 4. the 0x03 context read back by storage's live-view read, and the 0xC1 row
@@ -565,15 +594,93 @@ async fn run(t: &real_tikv::RealTikv, f: &Fixture) -> Result<Vec<String>, Failur
     })?;
     lines.push(format!("ALLOW GET: {len} bytes back, equal to the body"));
 
-    // DENY: the first record opened under a context of namespace B (another key domain) releases nothing
+    // DENY, cross-namespace, against the bed's namespace B (a session the KMS admits)
     let (header, stored) = first.ok_or_else(|| Failure::NoData("no record read back".into()))?;
-    let other = minted(ns_b(), &ns, PUT_OBJECT, AccessClass::Read, Some(context))?;
+    let (Some(b_scope), Some(b_sd)) = (f.other_scope, f.other_security_domain) else {
+        return Err(Failure::NoData("the bed names no namespace B".into()));
+    };
+    let tlv = |typ: u16| {
+        header
+            .tlvs
+            .iter()
+            .find(|t| t.typ == typ)
+            .map(|t| t.value.clone())
+            .ok_or_else(|| Failure::Product(format!("the record has no TLV {typ:#06x}")))
+    };
+    let item = nv_stx_kms_client::pool::UnwrapRequest {
+        bep: row.id(),
+        key_context: tlv(TLV_KEY_CONTEXT)?
+            .as_slice()
+            .try_into()
+            .map_err(product("KEY_CONTEXT length"))?,
+        wrapped_dek_value: tlv(TLV_WRAPPED_DEK)?,
+        record_id: nv_stx_types::id::RecordId::from_bytes(header.record_id)
+            .map_err(product("record id"))?,
+    };
+    let domain = |scope: NamespaceScope, sd: SecurityDomainId| {
+        KeyDomain::new(scope, Some(sd), KeyPurpose::ObjectRecord).map_err(product("key domain"))
+    };
+    // (a) through storage's opener: A's record under a B context carrying A's bucket encryption; zero bytes
+    let other = minted(b_scope, &ns, PUT_OBJECT, AccessClass::Read, Some(context))?;
     let mut buf = stored.clone();
-    let r = opener.open(&other, &header, None, &mut buf);
-    check(r.is_err(), || "a record opened under namespace B".into())?;
+    let opened = opener.open(&other, &header, None, &mut buf);
+    check(opened.is_err(), || {
+        "a record opened under namespace B".into()
+    })?;
     check(buf.iter().all(|b| *b == 0), || {
         "bytes survived a failed open under namespace B".into()
     })?;
+    // ... and the exact UnwrapDeks that open sends, key domain (B, A's security domain), is refused by the KMS at its
+    // key-domain row: B holds no key policy there (DENIED_ROLE), never a transport or session failure
+    let asked = f.keys.unwrap_deks(
+        domain(b_scope, f.security_domain)?,
+        core::slice::from_ref(&item),
+        [0; 32],
+    );
+    check(
+        matches!(
+            asked,
+            Err(ClientError::Refused {
+                status: KeyStatus::DeniedRole,
+                ..
+            })
+        ),
+        || format!("B's request for A's key domain: {:?}", asked.as_ref().err()),
+    )?;
+    // (b) A's envelope under B's OWN key domain reaches the per-envelope check: A's BEP is no profile of B
+    let per_item = f
+        .keys
+        .unwrap_deks(
+            domain(b_scope, b_sd)?,
+            core::slice::from_ref(&item),
+            [0; 32],
+        )
+        .map_err(|e| Failure::Product(format!("B's own key domain refused whole: {e:?}")))?;
+    check(
+        matches!(per_item.as_slice(), [Err(KeyStatus::NamespaceMismatch)]),
+        || {
+            format!(
+                "A's envelope under B's key domain: {:?}",
+                per_item
+                    .iter()
+                    .map(|r| r.as_ref().err())
+                    .collect::<Vec<_>>()
+            )
+        },
+    )?;
+    // PRESERVE: the same envelope under A's key domain unwraps
+    let own = f
+        .keys
+        .unwrap_deks(
+            domain(s, f.security_domain)?,
+            core::slice::from_ref(&item),
+            [0; 32],
+        )
+        .map_err(|e| Failure::Product(format!("A's own unwrap refused: {e:?}")))?;
+    check(matches!(own.as_slice(), [Ok(_)]), || {
+        "A's envelope does not unwrap under A's key domain".into()
+    })?;
+    drop(own);
     // PRESERVE: the same record opens under its own context
     let mut buf = stored;
     opener
@@ -583,8 +690,9 @@ async fn run(t: &real_tikv::RealTikv, f: &Fixture) -> Result<Vec<String>, Failur
         "the first record does not open to its plaintext".into()
     })?;
     lines.push(format!(
-        "DENY open under namespace B: {:?}, zero bytes; PRESERVE under A: plaintext",
-        r.err()
+        "DENY ns B (KMS-admitted): opener {:?}, zero bytes; that UnwrapDeks (B, A's domain) = DENIED_ROLE; \
+         A's envelope under B's own key domain = [NAMESPACE_MISMATCH]; PRESERVE: unwraps and opens under A",
+        opened.err()
     ));
     Ok(lines)
 }
@@ -600,7 +708,7 @@ fn target_tmp() -> PathBuf {
 #[ignore = "real TiKV/PD (downloads the pinned x86_64 v8.5.8, CP-019's harness) and a real nv-stx-kms serve (nested build); run with --ignored (XO GO 3 Nov 2026)"]
 fn s410c_encrypted_bucket_e2e_on_pinned_tikv_pd_and_real_kms() {
     // the KMS bed first (its nested build is the long step), pinned to namespace A of the metadata world
-    let (bed, f) = start_bed_tagged("s410c", None, Some(ns_a()));
+    let (bed, f) = start_bed_tagged("s410c", Some("other-namespace"), Some(ns_a()));
     let t = real_tikv::start(&target_tmp(), "s410c");
     let rt = nv_stx_runtime::service::build_runtime(&nv_stx_runtime::service::RuntimeSpec::new(
         "storage-s410c-test",

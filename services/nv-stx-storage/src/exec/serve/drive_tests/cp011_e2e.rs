@@ -208,6 +208,10 @@ pub(in crate::exec) struct Fixture {
     scope: NamespaceScope,
     pub(in crate::exec) bep: BucketEncryptionProfileId,
     other_bep: BucketEncryptionProfileId,
+    /// S4.10c: the bed's namespace B (admitted by the KMS) and its own object-record security domain (an
+    /// `other-namespace` bed only).
+    other_scope: Option<NamespaceScope>,
+    other_security_domain: Option<SecurityDomainId>,
     pub(in crate::exec) security_domain: SecurityDomainId,
     pub(in crate::exec) keys: KeyProviderHandle,
     /// S4.12b C2b-2: the manifest-auth working key's lineage (a `manifest-auth` bed only).
@@ -299,6 +303,14 @@ fn start_bed_tagged(
         scope,
         bep: BucketEncryptionProfileId::from_bytes(id16(&get("bep"))).unwrap(),
         other_bep: BucketEncryptionProfileId::from_bytes(id16(&get("other_bep"))).unwrap(),
+        other_scope: bed_opt(&text, "other_tenant")
+            .zip(bed_opt(&text, "other_namespace"))
+            .map(|(t, n)| NamespaceScope {
+                tenant: nv_stx_types::id::TenantId::from_bytes(t).unwrap(),
+                namespace: nv_stx_types::id::NamespaceId::from_bytes(n).unwrap(),
+            }),
+        other_security_domain: bed_opt(&text, "other_security_domain")
+            .map(|d| SecurityDomainId::from_bytes(d).unwrap()),
         security_domain: SecurityDomainId::from_bytes(id16(&get("security_domain"))).unwrap(),
         keys,
         working_id: text
@@ -314,6 +326,14 @@ fn start_bed_tagged(
         );
     }
     (bed, fixture)
+}
+
+/// (S4.10c) One optional 16-byte `name=hex` value of the bed's `bed.txt` (empty: absent).
+fn bed_opt(text: &str, k: &str) -> Option<[u8; 16]> {
+    text.lines()
+        .find_map(|l| l.strip_prefix(&format!("{k}=")))
+        .filter(|h| !h.is_empty())
+        .map(|h| id16(&unhex(h)))
 }
 
 /// One `name=hex` value of the bed's `bed.txt`.
