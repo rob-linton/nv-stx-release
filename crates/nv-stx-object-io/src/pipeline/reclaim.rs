@@ -62,8 +62,8 @@ use nv_stx_metadata::authority::{
     BACKUP_KIND_STATE, BucketRecordKey, GuardedTxn, MAX_MUTATIONS, MAX_OUTBOX_READ, MAX_SCAN_READ,
     ManifestPageKey, MarkerPut, MetadataAuthority, MetadataScope, MultipartPartKey,
     MultipartUploadKey, ObjectHeadKey, ObjectTagsKey, ObjectVersionKey, ObjectVersionOrderKey,
-    OutboxConsumerKey, PublicationMarkerKey, RecordDirectoryKey, RecordOwnerKey, ScopePurpose,
-    ScopedRange, TxnOptions, VersionReleaseRowKey, Versioned, commit_placed,
+    OutboxConsumerKey, PublicationMarkerKey, RecordDirectoryKey, RecordOwnerKey, RecordPinKey,
+    ScopePurpose, ScopedRange, TxnOptions, VersionReleaseRowKey, Versioned, commit_placed,
 };
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::backup_state::{BackupState, KIND_FULL};
@@ -79,7 +79,7 @@ use nv_stx_metadata::records::publication::{
     PublicVersionKind, PublicationMarker, VersionReleaseRow,
 };
 use nv_stx_metadata::records::record_directory::{
-    ManifestPageBody, ProtectionState, RecordDirectoryEntry, RecordOwner,
+    ManifestPageBody, PinKind, ProtectionState, RecordDirectoryEntry, RecordOwner,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
@@ -1577,8 +1577,104 @@ async fn no_version<T: GuardedTxn>(txn: &mut T, c: &StagedChunks) -> Result<bool
         .is_none())
 }
 
-/// Flips every `Protected` row of `records` to `Retiring` at `now_ms`, in batches of [`ROWS_PER_TXN`], each its own
-/// transaction that runs `check` first and commits under a fresh `CommitId` from `mint`. Stops when `check` fails.
+/// The row writes one flip transaction may queue: SEAM-03 §3.23's 256 mutations less the marker.
+const FLIP_WRITE_BUDGET: usize = MAX_MUTATIONS as usize - 1;
+
+/// The most row writes one record's flip queues: its entry and (S4.9 slice 1) the release of its version pin.
+const FLIP_WRITES_PER_RECORD: usize = 2;
+
+/// What [`flip_one`] queued for one record.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FlipOne {
+    /// Row writes queued (the entry, a released pin row).
+    writes: usize,
+    /// Whether the entry was queued `Retiring`.
+    retiring: bool,
+}
+
+/// One record of a flip, in `txn` (which ran `check` first): its RecordDirectory `0x22` entry read locked, under the
+/// object's own group or (S4.9 slice 1, a record a dedup PUT reused) the owner's in the same bucket, found through the
+/// record's RecordOwner `0x2B` row. A held row is turned `Retiring` only when no RecordPin `0x23` row remains (a
+/// version's retire first releases its own version pin); a row still pinned is kept, written back only when this
+/// retire released a pin. An absent or unheld row is left as it is.
+async fn flip_one<T: GuardedTxn>(
+    txn: &mut T,
+    check: Recheck<'_>,
+    record: RecordId,
+    now_ms: u64,
+) -> Result<FlipOne, NvStxError> {
+    let obj = check.obj();
+    let own = obj.directory(record);
+    let (key, row) = match txn.get_for_update::<RecordDirectoryEntry>(&own).await? {
+        Some(row) => (own, row),
+        None => {
+            // S4.9 slice 1: a reused record has no entry under the reuser's object; its owner row names the group that
+            // holds it. SEAM-05 INV-IO-14: only an owner in this object's own bucket (and the scope's namespace) is
+            // followed (slice 1 reuses within one bucket); any other is left as an absent row is
+            let Some(owner) = txn.get::<RecordOwner>(&RecordOwnerKey { record }).await? else {
+                return Ok(FlipOne::default());
+            };
+            let key = nv_stx_metadata::record_pins::record_entry_key(&owner.record, record)?;
+            if key.bucket != obj.bucket || key.key == *obj.key {
+                return Ok(FlipOne::default());
+            }
+            let Some(row) = txn.get_for_update::<RecordDirectoryEntry>(&key).await? else {
+                return Ok(FlipOne::default());
+            };
+            (key, row)
+        }
+    };
+    if !held(row.record.protection_state) {
+        return Ok(FlipOne::default());
+    }
+    let mut entry = row.record;
+    // SEAM-05 INV-IO-33: the pins are rechecked in the transaction that retires, under the entry lock just taken: the
+    // bounded RecordPin read is the proof that nothing holds the record, and `pin_count_hint` only fast-paths "keep"
+    // (SEAM-03 L808/L819). A failed pin read fails the retire, so the record is kept, never retired
+    let (released, pinned) = match check {
+        Recheck::Version(s) => {
+            let mine = RecordPinKey {
+                record,
+                kind: PinKind::Version,
+                holder: *s.generation.as_bytes(),
+            };
+            let u = nv_stx_metadata::record_pins::unpin_record(txn, &mut entry, &mine).await?;
+            (u.released, u.pinned)
+        }
+        _ => (
+            false,
+            entry.pin_count_hint > 0
+                || nv_stx_metadata::record_pins::others_pinned(txn, record, &[]).await?,
+        ),
+    };
+    let release = usize::from(released);
+    if pinned {
+        if !released {
+            return Ok(FlipOne::default());
+        }
+        // SEAM-05 INV-IO-34: the release writes the entry a concurrent pin writes, so exactly one of them commits
+        txn.put_if_revision(&key, &entry, Some(row.revision))?;
+        return Ok(FlipOne {
+            writes: release + 1,
+            retiring: false,
+        });
+    }
+    let retiring = RecordDirectoryEntry {
+        protection_state: ProtectionState::Retiring as i32,
+        retiring_since_ts: Some(now_ms),
+        ..entry
+    };
+    txn.put_if_revision(&key, &retiring, Some(row.revision))?;
+    Ok(FlipOne {
+        writes: release + 1,
+        retiring: true,
+    })
+}
+
+/// Flips every held row of `records` that no pin holds to `Retiring` at `now_ms` ([`flip_one`]), at most
+/// [`ROWS_PER_TXN`] records (and [`FLIP_WRITE_BUDGET`] row writes) per transaction, each of which runs `check` first and
+/// commits under a fresh `CommitId` from `mint`; a record named twice is flipped once. A transaction that only
+/// released pins commits too. Stops when `check` fails. Returns the rows turned `Retiring`.
 async fn flip<M: MetadataAuthority>(
     md: &M,
     scope: &MetadataScope,
@@ -1587,8 +1683,15 @@ async fn flip<M: MetadataAuthority>(
     mint: &mut impl FnMut() -> Result<CommitId, NvStxError>,
     check: Recheck<'_>,
 ) -> Result<usize, NvStxError> {
+    let mut seen = HashSet::with_capacity(records.len());
+    let records: Vec<RecordId> = records
+        .iter()
+        .copied()
+        .filter(|r| seen.insert(*r))
+        .collect();
     let mut flipped = 0usize;
-    for batch in records.chunks(ROWS_PER_TXN) {
+    let mut next = 0usize;
+    while next < records.len() {
         let mut txn = md
             .begin(scope, TxnOptions::publication(scope.deadline()))
             .await?;
@@ -1604,32 +1707,25 @@ async fn flip<M: MetadataAuthority>(
                 return Err(e);
             }
         }
-        let mut n = 0usize;
-        for r in batch {
-            let key = check.obj().directory(*r);
-            let row = match txn.get_for_update::<RecordDirectoryEntry>(&key).await {
-                Ok(row) => row,
+        let (mut n, mut writes, mut taken) = (0usize, 0usize, 0usize);
+        while let Some(&r) = records.get(next) {
+            if taken == ROWS_PER_TXN || writes + FLIP_WRITES_PER_RECORD > FLIP_WRITE_BUDGET {
+                break;
+            }
+            next += 1;
+            taken += 1;
+            match flip_one(&mut txn, check, r, now_ms).await {
+                Ok(one) => {
+                    writes += one.writes;
+                    n += usize::from(one.retiring);
+                }
                 Err(e) => {
                     let _ = txn.rollback().await;
                     return Err(e);
                 }
-            };
-            let Some(row) = row else { continue };
-            if !held(row.record.protection_state) {
-                continue;
             }
-            let retiring = RecordDirectoryEntry {
-                protection_state: ProtectionState::Retiring as i32,
-                retiring_since_ts: Some(now_ms),
-                ..row.record
-            };
-            if let Err(e) = txn.put_if_revision(&key, &retiring, Some(row.revision)) {
-                let _ = txn.rollback().await;
-                return Err(e);
-            }
-            n += 1;
         }
-        if n == 0 {
+        if writes == 0 {
             let _ = txn.rollback().await;
             continue;
         }

@@ -25,9 +25,9 @@ provider-cp-018 = ["dep:nv-stx-cp-018-authz"]
 # kernel drawing the tenant and its root (`scc_metadata/tenant_create.rs`); granted to this package in SEAM-01
 # [kernel-features]
 provider-cp-019 = ["dep:nv-stx-cp-019-tikv-metadata", "nv-stx-kernel/namespace-profile-mint", "nv-stx-kernel/cluster-session-mint", "nv-stx-kernel/bucket-binding-mint", "nv-stx-kernel/installation-admin-mint", "nv-stx-kernel/backup-policy-mint", "nv-stx-kernel/tenant-create-mint"]
-default = ["provider-cp-013", "provider-cp-014", "provider-cp-015", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "provider-cp-011", "provider-cp-010", "data-path", "first-tenant", "provider-version-lifecycle"]
+default = ["provider-cp-013", "provider-cp-014", "provider-cp-015", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "provider-cp-011", "provider-cp-010", "provider-cp-009", "data-path", "first-tenant", "provider-version-lifecycle"]
 # SEAM-01 0.14 §3.22 (D35, XO ruling R-H): the named feature set of a `generic-host` build; no NVIDIA code (CP-015)
-generic = ["provider-cp-013", "provider-cp-014", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "provider-cp-011", "provider-cp-010", "data-path", "first-tenant", "provider-version-lifecycle"]
+generic = ["provider-cp-013", "provider-cp-014", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "provider-cp-011", "provider-cp-010", "provider-cp-009", "data-path", "first-tenant", "provider-version-lifecycle"]
 # P9 9b-2: the first-tenant driver (`src/first_tenant.rs`) and the kernel's `bootstrap-mint` funnel, granted to this
 # crate alone in SEAM-01 `[kernel-features]`; it needs CP-019's latch
 first-tenant = ["provider-cp-019", "nv-stx-kernel/bootstrap-mint"]
@@ -82,6 +82,8 @@ provider-cp-011 = ["data-path", "dep:nv-stx-cp-011-crypto-at-rest", "nv-stx-kern
 # linked as an rlib, as CP-011 is (S4.12b C3 precedent), until OD-EXT-03. A build without it refuses every PUT to a
 # compressed bucket with nothing written and reads no compressed record. No other crate names CP-010.
 provider-cp-010 = ["data-path", "dep:nv-stx-cp-010-compression"]
+# S4.9 slice 1: CP-009 dedup (fixed-size v1, chunk = record; `src/cp009.rs`), rlib until OD-EXT-03; without it a dedup PUT is refused.
+provider-cp-009 = ["data-path", "dep:nv-stx-cp-009-dedup"]
 # D35 item 4 (SEAM-10 §3.24; SEAM-01 §3.3 [fabric-providers]): the non-NVIDIA RDMA provider. In neither `default`
 # nor `generic`; with the null-backend fabric shim only, it cannot register on any host.
 provider-fabric = ["dep:nv-stx-fabric-transport"]
@@ -198,6 +200,7 @@ nv-stx-malloc-trim = { workspace = true }
 nv-stx-net = { workspace = true }
 nv-stx-types = { workspace = true }
 nv-stx-errors = { workspace = true }
+nv-stx-cp-009-dedup = { workspace = true, optional = true }
 nv-stx-cp-010-compression = { workspace = true, optional = true }
 nv-stx-cp-011-crypto-at-rest = { workspace = true, optional = true }
 nv-stx-cp-013-placement = { workspace = true, optional = true }

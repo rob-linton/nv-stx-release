@@ -110,6 +110,7 @@ const BODIES: &[(&str, u16)] = bodies![
     record_directory::RecordDirectoryEntry,
     record_directory::RecordOwner,
     record_directory::RecordPin,
+    fingerprint_index::FingerprintIndexEntry,
     record_directory::SupersedingEnvelope,
     restore::RestoreHead,
     restore::RestoreRecord,

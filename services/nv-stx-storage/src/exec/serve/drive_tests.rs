@@ -71,6 +71,10 @@ mod peer_client_tests;
 #[cfg(feature = "provider-cp-010")]
 #[cfg(test)]
 pub(in crate::exec) mod cp010_e2e;
+// S4.9 slice 1: CP-009 dedup on PUT end to end (default and generic builds)
+#[cfg(feature = "provider-cp-009")]
+#[cfg(test)]
+pub(in crate::exec) mod cp009_e2e;
 
 /// The one full literal of a [`PublishRequest`] in this crate's tests (the same values as object-io's own
 /// `PublishRequest::test_default`, which another crate cannot see): fixed non-zero test IDs, no records, `None` and
@@ -113,6 +117,7 @@ pub(in crate::exec) fn publish_request_default<'a>(
         copies: None,
         release: None,
         held_marker: false,
+        dedup: None,
     }
 }
 

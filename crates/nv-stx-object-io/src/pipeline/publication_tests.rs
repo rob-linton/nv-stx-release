@@ -377,6 +377,36 @@ impl GuardedTxn for MemTxn {
             })
             .collect()
     }
+    /// (S4.9 slice 1) As CP-019: the record's own RecordPin prefix, committed rows only (the latest state this double
+    /// has), bounded by the trait's limit rule.
+    async fn record_pins_locked(
+        &mut self,
+        record: nv_stx_types::id::RecordId,
+        limit: u32,
+    ) -> Result<
+        nv_stx_metadata::authority::ScanRows<nv_stx_metadata::records::record_directory::RecordPin>,
+        NvStxError,
+    > {
+        use nv_stx_metadata::authority::{RecordPinKey, ScanKey};
+        nv_stx_metadata::authority::check_record_pin_limit(limit)?;
+        let r = nv_stx_metadata::authority::record_pin_range(&self.scope, record)?;
+        let s = self.store.lock().unwrap();
+        s.rows
+            .range(r.start..r.end)
+            .take(usize::try_from(limit).unwrap())
+            .map(|(k, (body, revision))| {
+                Ok((
+                    RecordPinKey::decode_under(&self.scope, k)?,
+                    Versioned {
+                        record: <nv_stx_metadata::records::record_directory::RecordPin as Record>::decode_body(
+                            body, 1,
+                        )?,
+                        revision: *revision,
+                    },
+                ))
+            })
+            .collect()
+    }
     async fn get_many<R: Record>(
         &mut self,
         ks: &[R::Key],
@@ -486,6 +516,25 @@ impl GuardedTxn for MemTxn {
                 let k = WriterLockKey { bucket, key }.encode(&self.scope)?;
                 self.held.push((k, holder));
                 Ok(())
+            }
+            // (S4.9 slice 1) as CP-019: the record's entry, found through its RecordOwner 0x2B row, is present,
+            // `Protected` and at the expected live generation (`record_pins::record_live`), else MD_CONFLICT
+            Guard::RecordLive {
+                record,
+                live_generation,
+            } => {
+                let owner = self.read::<RecordOwner>(&RecordOwnerKey { record })?;
+                let entry = match owner {
+                    Some(o) => self
+                        .read::<nv_stx_metadata::records::record_directory::RecordDirectoryEntry>(
+                        &nv_stx_metadata::record_pins::record_entry_key(&o.record, record)?,
+                    )?,
+                    None => None,
+                };
+                nv_stx_metadata::record_pins::record_live(
+                    entry.as_ref().map(|e| &e.record),
+                    live_generation,
+                )
             }
             _ => Err(refuse(err::ERR_FEATURE_DISABLED)),
         }
