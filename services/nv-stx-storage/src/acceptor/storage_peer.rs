@@ -214,11 +214,11 @@ impl StoragePeers {
 pub(super) struct ReadyPeer {
     /// S5.6-3a-R1: holds the session's C4 peer budget charge, released by [`PeerServe::end`].
     session: PeerSession,
+    /// (S4.32 S5) What ends the session on its own.
+    watch: PeerWatch,
     /// S2f r2 (5): the target's frames not yet sent, in order (an EVENT waits here for its stream's event credit).
     /// Empty, and never allocated, on a session that runs no windowed operation.
     out: VecDeque<Out>,
-    /// (S4.32 S5) What ends the session on its own.
-    watch: PeerWatch,
 }
 
 /// One frame the target asked to send on a C4 stream.
@@ -650,8 +650,8 @@ pub(super) fn handshake_storage<S: Wire>(
     };
     Some(ReadyPeer {
         session,
-        out: VecDeque::new(),
         watch,
+        out: VecDeque::new(),
     })
 }
 
@@ -678,8 +678,9 @@ fn serve_peer_frames<S: Wire>(
         match conn.recv_peer(stop, &ready.watch) {
             Recv::Closed => return,
             // SEAM-09 INV-TR-15: (S4.32 S5) the stall bound woke the loop: the stalled stage is aborted, abandoned and
-            // freed. S2f leaves a `StageAccepted` stream open on this side, so its typed answer (`DEADLINE_EXCEEDED`)
-            // is the stream's terminal RESPONSE
+            // freed. (S2f r2 (5)) `StageAccepted` left its stream open, so its typed answer (`DEADLINE_EXCEEDED`) goes
+            // out on it through the session's queue, after any EVENT queued before it; a stream whose local half is
+            // already closed gets nothing (`flush`)
             Recv::Wake => {
                 if let Some((stream, resp)) = peers.target.expire_stalled(&mut ready.session) {
                     tracing::warn!(
@@ -715,8 +716,8 @@ fn serve_peer_frames<S: Wire>(
                     if !route_event(conn, peers, ready, id, ev, end) {
                         return;
                     }
-                    // SEAM-08 INV-RPC-24: a stage an EVENT finished while either side's admission ended or the peer
-                    // left is never answered as a success; the session closes with the typed error instead
+                    // SEAM-08 INV-RPC-24: (S4.32 S5) an answer the event produced is never sent once either side's
+                    // admission ended or the peer left; the session closes with the typed error instead
                     if conn.close_if_peer_ended(&ready.watch) || !flush(conn, ready) {
                         return;
                     }
@@ -729,18 +730,13 @@ fn serve_peer_frames<S: Wire>(
                 let half_closed = h.flags() & END_STREAM != 0;
                 // SEAM-08 INV-RPC-16: (S4.32 S5) the peer's CANCEL, or its half-close of a stream, ends a windowed stage
                 // that stream opened at once, so its node-budget reservation is never held for a stream no window can
-                // follow on. A CANCEL is owed no answer; a half-close is answered as a short stream on the stream S2f
-                // left open on this side
+                // follow on. A CANCEL is owed no answer; an EVENT's half-close is handled in `route_event`. (A fetch's
+                // CANCEL and stall release are S5's; a fetch is released at session end.)
                 if !opened {
                     if h.frame_type() == FrameType::Cancel {
                         peers.target.cancel(&mut ready.session, id);
-                    } else if half_closed
-                        && let Some(resp) = peers.target.half_close(&mut ready.session, id)
-                    {
-                        ready.out.push_back(Out::Response {
-                            stream: id,
-                            resp: Box::new(resp),
-                        });
+                    } else if half_closed {
+                        drop(peers.target.half_close(&mut ready.session, id));
                     }
                 }
                 let answered = match env {
@@ -815,13 +811,28 @@ fn route_event<S: Wire>(
     });
     // SEAM-09 INV-TR-28: the event binds to this session's operation on the stream it arrived on, never one it names
     match peers.target.event(&mut ready.session, id, &ev) {
-        PeerStep::Events { events, end } => {
+        PeerStep::Events {
+            events,
+            end: last_end,
+        } => {
             let last = events.len();
             for (i, ev) in events.into_iter().enumerate() {
                 ready.out.push_back(Out::Event {
                     stream: id,
                     ev: Box::new(ev),
-                    end: end && i + 1 == last,
+                    end: last_end && i + 1 == last,
+                });
+            }
+            // SEAM-08 INV-RPC-16: (S4.32 S5) the peer half-closed the stream with a window and no `StreamEnd`: no
+            // window can follow, so a windowed stage still in flight on it is released and answered as a short stream
+            // (the window events just queued for it belong to the released stage and are not sent)
+            if end && let Some(resp) = peers.target.half_close(&mut ready.session, id) {
+                ready
+                    .out
+                    .retain(|o| !matches!(o, Out::Event { stream, .. } if *stream == id));
+                ready.out.push_back(Out::Response {
+                    stream: id,
+                    resp: Box::new(resp),
                 });
             }
         }

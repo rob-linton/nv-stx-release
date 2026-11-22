@@ -80,7 +80,7 @@ fn stream_end(total_len: u64) -> px::StreamEvent {
 /// A test world: the acceptor with `t` behind it, admitting [`PEER_NODE`], and a dialler for that peer.
 fn world(tag: &str, t: &PooledTarget) -> (World, TcpAcceptor, std::net::SocketAddr, DialIdentity) {
     let w = World::new_tls(tag);
-    let (acc, addr) = acceptor_serving(&w, Some((vec![PEER_NODE], Arc::clone(&t.target))));
+    let (acc, addr) = acceptor_target(&w, Some((vec![PEER_NODE], Arc::clone(&t.target))));
     let p = peer(&w, tag, PEER_NODE, "storage", STORAGE_ROLE);
     let me = dial_identity(&w, &p);
     (w, acc, addr, me)

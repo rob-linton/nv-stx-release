@@ -83,7 +83,7 @@ use crate::exec::peer_client::{
     CallError, MintFor, Minted, PeerConnector, SlotOutcome, SlotRequest, stage_peer_slots,
 };
 use crate::exec::peer_client::{PeerCall, PeerScope, StageError, StageInput, envelope, stage_once};
-use crate::exec::peer_stage::{PeerSession, PeerStep, PeerTarget, StageHost};
+use crate::exec::peer_stage::{PeerSession, PeerTarget, StageHost};
 use nv_stx_rpc::machine::SessionConfig;
 
 const PEER_NODE: [u8; 16] = [0x3D; 16];
@@ -477,7 +477,7 @@ impl PeerServe for Probe {
         session: &mut PeerSession,
         stream: u64,
         ev: &nv_stx_rpc::proto::exec::StreamEvent,
-    ) -> PeerStep {
+    ) -> crate::exec::peer_stage::PeerStep {
         self.inner.event(session, stream, ev)
     }
 
@@ -562,12 +562,9 @@ type AdmittedPeers = (
     Arc<dyn crate::acceptor::storage_peer::PeerServe>,
 );
 
-/// S2f r2 (5): storage's `storage.rpc` acceptor (node `STORAGE_NODE`) admitting the given storage peers (its admitted
-/// set the same nodes) with `target` behind it (`None`: no storage peers given).
-fn acceptor_serving(
-    w: &World,
-    peers: Option<AdmittedPeers>,
-) -> (TcpAcceptor, std::net::SocketAddr) {
+/// Storage's `storage.rpc` acceptor (node `STORAGE_NODE`) admitting the given storage peers (its admitted set the same
+/// nodes) with `target` behind it (`None`: no storage peers given).
+fn acceptor_target(w: &World, peers: Option<AdmittedPeers>) -> (TcpAcceptor, std::net::SocketAddr) {
     let peers = peers.map(|(a, target)| {
         let set = Arc::new(PeerAdmittedSet::new(a.iter().copied().map(node)));
         StoragePeers::new(a.into_iter().map(node).collect(), set, target)
@@ -1776,7 +1773,7 @@ impl PeerServe for Receipts {
         session: &mut PeerSession,
         stream: u64,
         ev: &nv_stx_rpc::proto::exec::StreamEvent,
-    ) -> PeerStep {
+    ) -> crate::exec::peer_stage::PeerStep {
         self.inner.event(session, stream, ev)
     }
 

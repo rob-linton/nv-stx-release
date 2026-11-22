@@ -1195,7 +1195,8 @@ impl<H: StageHost> PeerTarget<H> {
     /// session releases nothing); a second call is a no-op.
     pub(crate) fn end_session(&self, session: &mut PeerSession) {
         self.release_windowed(session, None, "session end");
-        // S2f: a fetch in flight frees its read bytes and its budget reservation
+        // S2f: a fetch in flight frees its read bytes and its budget reservation (session end only; its stall and
+        // CANCEL release is S5's)
         drop(session.fetching.take());
         drop(session.charge.take());
     }
