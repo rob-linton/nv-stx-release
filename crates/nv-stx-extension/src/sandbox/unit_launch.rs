@@ -40,20 +40,31 @@ use super::plan::{PlanError, SpawnPlan};
 use super::policy::{DEFAULT_LIMITS, SandboxPolicy};
 use super::spawn::{SpawnError, exec_in_place};
 use crate::broker::egress::Egress;
+use crate::broker::state::StateStore;
 use crate::rpc::hello::{BindingConfigOffer, BrokerOffer};
 use crate::rpc::proto;
-use crate::rpc::session::{BrokerSession, HELLO_DEADLINE, StartFailure};
+use crate::rpc::session::{BrokerSession, HELLO_DEADLINE, StartFailure, Transport};
 use nv_stx_extension_api::capability::{CapabilityName, CapabilitySet};
 
 /// The capabilities a unit worker's session implements and so can be granted (S4.23 piece B): `log.emit` (0x000B),
 /// `metric.emit` (0x000A; `EXT_UNSUPPORTED` until a binding's declared metrics reach the host, a recorded follow-up),
-/// `egress:https-webhook-v1` (0x0011, through the grant's [`Egress`], else `EXT_UNSUPPORTED`) and `state.private`
-/// (0x0006/0x0007, S3.8: the request context of a gated request, its correlation key only; a binding-private key is
-/// `EXT_UNSUPPORTED` until the binding store, MD family 0x85, reaches the host).
-pub const UNIT_PLATFORM_CAPABILITIES: [&str; 4] = [
+/// `egress:https-webhook-v1` (0x0011, through the grant's [`Egress`], else `EXT_UNSUPPORTED`) and `derived.create`
+/// (0x0003-0x0005, S3.9: only in a job invocation whose lease names an output grant, else `EXT_UNSUPPORTED`; the hook
+/// mask keeps it to `object.committed`), and `source.read` (0x0001 `read_range`, S3.9 slice 3: in a job invocation,
+/// through its lease's `JobLease::read_source`, the committed generation the job's event names; else the session's own
+/// bytes, else `EXT_UNSUPPORTED`; the hook mask keeps it to source-read hooks), and `catalog.snapshot` (0x0010, S4.24
+/// slice 1: in a job invocation, through its lease's `JobLease::catalog_open`/`catalog_scan`, one snapshot of the
+/// job's own bucket; else `EXT_UNSUPPORTED`), and `state.private` (0x0006/0x0007, S3.8: the request context of a gated
+/// request, its correlation key; S85: a binding-private key reaches the grant's [`HostGrant::state`], the binding's MD
+/// family 0x85 store, else `EXT_UNSUPPORTED`). The local-development launch of a supervised worker applies the same
+/// grant.
+pub const UNIT_PLATFORM_CAPABILITIES: [&str; 7] = [
     "log.emit",
     "metric.emit",
     "egress:https-webhook-v1",
+    "derived.create",
+    "source.read",
+    "catalog.snapshot",
     "state.private",
 ];
 
@@ -65,6 +76,10 @@ pub struct HostGrant {
     pub capabilities: CapabilitySet,
     /// The binding's egress, scoped to its namespace; `None` answers `egress_request` with `EXT_UNSUPPORTED`.
     pub egress: Option<Box<dyn Egress>>,
+    /// (S85) The binding's private state (SEAM-16 §3.12.4), the store of exactly this binding; `None` answers a
+    /// binding-private `state_get` / `state_compare_exchange` with `EXT_UNSUPPORTED`. The capability `state.private` is
+    /// checked first either way.
+    pub state: Option<Box<dyn StateStore>>,
 }
 
 impl HostGrant {
@@ -79,6 +94,28 @@ impl HostGrant {
         Self {
             capabilities: CapabilitySet::from_names(granted),
             egress,
+            state: None,
+        }
+    }
+
+    /// (S85) This grant with the binding's private state `store`, only when `state.private` is granted: a store
+    /// without the capability is dropped, never installed (SEAM-16 INV-EXT-14).
+    #[must_use]
+    pub fn with_state(mut self, store: Box<dyn StateStore>) -> Self {
+        if self.capabilities.contains("state.private") {
+            self.state = Some(store);
+        }
+        self
+    }
+
+    /// Installs this grant on `session`, before any invocation: its capabilities, its egress and its state store.
+    pub fn install<T: Transport>(self, session: &mut BrokerSession<T>) {
+        session.set_host_capabilities(self.capabilities);
+        if let Some(e) = self.egress {
+            session.set_egress(e);
+        }
+        if let Some(s) = self.state {
+            session.set_state_store(s);
         }
     }
 }
@@ -89,6 +126,7 @@ impl std::fmt::Debug for HostGrant {
         f.debug_struct("HostGrant")
             .field("capabilities", &self.capabilities)
             .field("egress", &self.egress.is_some())
+            .field("state", &self.state.is_some())
             .finish()
     }
 }
@@ -784,11 +822,9 @@ pub(crate) fn start_checked(
     let mut session = BrokerSession::start(UnixDatagram::from(conn), &offer, HELLO_DEADLINE, &peer)
         .map_err(UnitStartError::Hello)?;
     // S4.23 piece B: the binding's host policy, before any invocation; without a grant every host call stays denied
+    // (S85) and its private state store, which the session's state methods reach
     if let Some(g) = grant {
-        session.set_host_capabilities(g.capabilities);
-        if let Some(e) = g.egress {
-            session.set_egress(e);
-        }
+        g.install(&mut session);
     }
     guard.armed = false;
     drop(guard);

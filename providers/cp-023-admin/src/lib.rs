@@ -18,6 +18,8 @@ pub mod bucket_integrity;
 pub mod kms_admin;
 // S5.8 slice 1 part F: the ingress-group reads (`get`, `frontend_config`)
 pub mod ingress_groups;
+// S3.9 slice 5: the namespace job request (`POST /v1/namespaces/{namespace_id}/jobs`)
+pub mod jobs;
 /// S4.3 slices (a)+(b): `POST /v1/namespaces/{namespace_id}/keys/{key_id}/rewrap`, one bounded rewrap step (CP-019
 /// decides and runs it).
 pub mod keys_rewrap;

@@ -638,6 +638,33 @@ fn lineage_with(
     )
 }
 
+/// (S3.9 slice 5a, the XO's lineage-on check) The record [`lineage_of`] builds with `[dev_gate] lineage` on for an
+/// output a feed proposed for the source `(bucket, key, generation)`, in [`scope`] with `bucket` its own, the owner
+/// allowed to read it: what the DerivedSink writes as field 24 and the `0x17` row for that proposal.
+pub(crate) fn lineage_on_for(
+    bucket: BucketId,
+    key: &[u8],
+    generation: [u8; 16],
+) -> DerivedArtifact {
+    let sources = [(bucket, key, generation)];
+    let facts = allowing(&sources);
+    lineage_of(
+        Some(&lineage_on()),
+        &scope(),
+        &[bucket],
+        &scope(),
+        &sources,
+        Some(OwnerRead {
+            facts: &facts,
+            admitted: None,
+        }),
+        ext().release_digest,
+        &mut OsEntropy::new(),
+    )
+    .expect("allowed")
+    .expect("the key is on")
+}
+
 /// [`lineage_of`] for one source `(bucket, SOURCE_KEY, SOURCE_GENERATION)` of an output in [`scope`]'s `bucket()`, the
 /// owner allowed to read it.
 fn lineage_one(

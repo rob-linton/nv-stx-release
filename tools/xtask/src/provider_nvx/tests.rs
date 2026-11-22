@@ -582,6 +582,31 @@ fn the_manifest_has_the_approved_shape() {
         );
         assert_eq!(x["provides"], json!([]));
         assert_eq!(x["capabilities"], json!([]));
+        // S4.20 P1b-3b2: cp-023 alone declares the host tick, 30 s, with the five intake operations
+        if name == "cp-023" {
+            assert_eq!(x["tick_s"], 30);
+            let names: Vec<&str> = x["tick_capabilities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| {
+                    assert_eq!(c["version"], "1");
+                    c["name"].as_str().unwrap()
+                })
+                .collect();
+            assert_eq!(
+                names,
+                [
+                    "outbox.consumer_read",
+                    "outbox.consumer_ack",
+                    "records.commit",
+                    "outbox.consumer_namespaces",
+                    "records.read"
+                ]
+            );
+        } else {
+            assert!(x.get("tick_s").is_none() && x.get("tick_capabilities").is_none());
+        }
         assert_eq!(
             x["properties"],
             json!({"deterministic": false, "range_independent": false, "streaming": false})

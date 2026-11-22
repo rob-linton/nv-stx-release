@@ -27,16 +27,19 @@ pub const SEAM_VERSION: &str = "1.0";
 
 pub mod context;
 pub mod decision;
+pub mod digest;
 pub mod host;
 pub mod options;
 pub mod prepublish;
 pub mod settings;
 pub mod validate;
 
-pub use context::{CandidateContext, CommittedEvent, MetadataContext, PartContext, WindowContext};
+pub use context::{
+    CandidateContext, CommittedEvent, MetadataContext, PartContext, VersionKind, WindowContext,
+};
 pub use host::{
-    BindingKey, HostError, JobHandle, Level, OutputHandle, PermittedMetadata, ReadChunk,
-    SourceHandle,
+    BindingKey, CatalogEntry, CatalogSnapshot, HostError, JobHandle, Level, OutputHandle,
+    PermittedMetadata, ReadChunk, SourceHandle,
 };
 pub use nv_stx_plugin_sdk_macros::{callback, config, hook};
 pub use nv_stx_plugin_sdk_rt::HookEntry;
@@ -227,10 +230,10 @@ pub mod __private {
 pub mod prelude {
     pub use crate::decision::{Code, Decision, Reason};
     pub use crate::{
-        BindingKey, CandidateContext, Choice, CommittedEvent, Finding, HookEntry, HostError,
-        JobHandle, Level, MetadataContext, OptionsPage, OptionsQuery, OutputHandle, PartContext,
-        PermittedMetadata, PrePublish, ReadChunk, SourceHandle, ValidateQuery, ValidateVerdict,
-        WindowContext,
+        BindingKey, CandidateContext, CatalogEntry, CatalogSnapshot, Choice, CommittedEvent,
+        Finding, HookEntry, HostError, JobHandle, Level, MetadataContext, OptionsPage,
+        OptionsQuery, OutputHandle, PartContext, PermittedMetadata, PrePublish, ReadChunk,
+        SourceHandle, ValidateQuery, ValidateVerdict, VersionKind, WindowContext,
     };
     pub use crate::{Config, ConfigError, Decimal, callback, config, hook};
 }

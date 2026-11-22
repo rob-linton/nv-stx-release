@@ -57,6 +57,17 @@
 //! re-adopted from a NEW grant, minted from a fresh live view, once its backoff passed ([`IDLE_BACKOFF_MS`] doubling to
 //! [`IDLE_BACKOFF_CAP_MS`], so a namespace refused for good costs one live-view read a minute). The backoff starts
 //! again after a successful mint and probe. A namespace a commit notes meanwhile runs under that context instead.
+//!
+//! (S3.9 slice 5b; SEAM-03 owner nv-stx5's conditions 1-3 and SEAM-14 owner nv-stx7's conditions 3 and 5, 18 November
+//! 2026) The `job.requested` feed ([`FeedKind::REQUESTED`]) acknowledges a request event once its job row is committed
+//! (enqueue), not when the job ends: step 2 enqueues each event's job, whose ID is the request's own CommitId (the ID
+//! the POST answered), and step 3 advances the cursor past them. The job is then owed, and delivered from its row and
+//! the event it names, read together in one transaction ([`CommittedFeed::deliver_owed`]): a job whose event the
+//! retention trim removed, or whose row and event do not name each other, is refused for good (dead-lettered with
+//! `MD_FEED_GAP` or `EXT_CAPABILITY_DENIED`), never run without its event. Its dead-letter replay moves no cursor (under
+//! a context or a grant), and a dead-letter whose event was trimmed is not replayed: the replay fails with `MD_FEED_GAP`
+//! and one WARN naming the job. While it runs (only with `[jobs] requested_events` on) its consumer holds the outbox
+//! trim of its class (`reclaim::REQUESTED_HELD`), so a request is never trimmed before its job exists.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -70,12 +81,12 @@ use nv_stx_kernel::authority::OutboxScanGrant;
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::authority::{
     BucketRecordKey, DestinationGrantKey, GuardedTxn, MAX_OUTBOX_READ, MarkerPut,
-    MetadataAuthority, MetadataScope, ObjectVersionKey, OutboxConsumerKey, TxnOptions,
-    commit_placed,
+    MetadataAuthority, MetadataScope, ObjectVersionKey, OutboxConsumerKey, OutboxEventKey,
+    TxnOptions, commit_placed,
 };
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::destination_grant::DestinationGrant;
-use nv_stx_metadata::records::outbox::OutboxConsumer;
+use nv_stx_metadata::records::outbox::{OutboxConsumer, OutboxEvent, class_of};
 use nv_stx_metadata::records::policy_state::BucketRecord;
 use nv_stx_metadata::records::publication::{MarkerOutcome, ObjectVersion, PublicationMarker};
 use nv_stx_object_io::pipeline::committed_event::Committed;
@@ -85,18 +96,30 @@ use nv_stx_types::id::{
 };
 use nv_stx_types::scope::NamespaceScope;
 
-use super::binding_gate::{Bound, Plan, Serves, committed_plan_in, committed_plan_resolved_in};
+use super::binding_gate::{
+    Bound, JOB_REQUESTED, OBJECT_COMMITTED, Plan, Serves, committed_plan_in,
+    committed_plan_resolved_in,
+};
 use super::entropy::OsEntropy;
 use super::gate_buckets::GateBuckets;
 use super::jobs::{AuditNode, Finish, JobInput, Jobs, Lease};
 use super::outbox_scan::{self, GrantLive, Minted, ProbeStop};
 use super::spans::{self, ExecSpans};
-use nv_stx_extension::broker::job::JobLease;
+use nv_stx_extension::broker::job::{CatalogPage, JobLease};
 use nv_stx_extension_api::errors::ExtError;
 use nv_stx_metadata::records::job::JobState;
 
 /// How often the feed thread looks for queued partitions.
 pub(crate) const FEED_TICK: Duration = Duration::from_millis(200);
+/// (S3.9 slice 5b; the SEAM-14 owner's bounded-interval condition, nv-stx7 19 Nov) How often the `job.requested`
+/// feed's thread re-reads this node's namespace list ([`CommittedFeed::rescan`]): a POST N/jobs commits its request in
+/// another process and never wakes this one, so a namespace created after the start, or one whose partitions drained,
+/// is re-adopted under a fresh grant and probed. Worst case from a request's commit to its delivery:
+/// `REQUESTED_RESCAN` (5 s) + one [`FEED_TICK`] (200 ms) + one pass (the adopting pass, which enqueues and delivers
+/// it), stretched only by a pass still running when the interval ends (the thread runs one pass at a time) and, past
+/// [`ADOPT_PER_PASS`] namespaces due at once, by one pass per further `ADOPT_PER_PASS`.
+#[cfg_attr(not(feature = "dev-gate"), allow(dead_code))]
+pub(crate) const REQUESTED_RESCAN: Duration = Duration::from_secs(5);
 /// The consumer ID of the feed's cursor rows (SEAM-03 §3.12; 1..=64 printable ASCII).
 pub(crate) const CONSUMER: &str = "dev-gate/object.committed";
 /// One step's metadata deadline.
@@ -116,8 +139,60 @@ const PENDING_CAP: usize = 4_096;
 const LAG_LOG_EVERY_MS: u64 = 60_000;
 /// (Slice 5) The most dead-letter jobs one look replays.
 const REVIVE_CAP: usize = 64;
-/// The hook a delivery job delivers.
+/// (S3.9 slice 5b) The most owed jobs of one partition one pass delivers ([`CommittedFeed::deliver_owed`]).
+const OWED_PER_PASS: usize = 16;
+/// The hook a delivery job of the `object.committed` feed delivers.
 const HOOK: &str = "object.committed";
+
+/// (S3.9 slice 5a) Which outbox class a feed consumes and the hook its jobs deliver. The feed's whole machinery (pages,
+/// cursor, jobs, resume, publication) is the same for each; only these differ, so two consumers never share a cursor, a
+/// job or a hook.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FeedKind {
+    /// The one class its pages read (SEAM-03 INV-MD-31: the class-filtered read) and its cursor registers.
+    pub(crate) class: EventClass,
+    /// The hook its jobs deliver (SEAM-16 hook catalogue name) and its code.
+    pub(crate) hook: &'static str,
+    pub(crate) hook_code: u32,
+    /// Its OutboxConsumer `0x72` consumer ID (1..=64 printable ASCII).
+    pub(crate) consumer: &'static str,
+    /// The PublicationMarker key of its cursor commits.
+    pub(crate) marker: &'static [u8],
+}
+
+impl FeedKind {
+    /// Each committed object version, delivered once to `object.committed`.
+    pub(crate) const COMMITTED: Self = Self {
+        class: EventClass::ObjectCommitted,
+        hook: HOOK,
+        hook_code: OBJECT_COMMITTED,
+        consumer: CONSUMER,
+        marker: MARKER_KEY,
+    };
+    /// (S3.9 slice 5a) Each authorised explicit reprocessing request (`job.requested` event, the pinned version's
+    /// `object.committed` data), delivered to `job.requested` (0x0016).
+    pub(crate) const REQUESTED: Self = Self {
+        class: EventClass::JobRequested,
+        hook: "job.requested",
+        hook_code: JOB_REQUESTED,
+        consumer: "dev-gate/job.requested",
+        marker: b"job-requested-feed",
+    };
+
+    /// The SEAM-16 §3.18.3 key of the job delivering `ev` in namespace `ns`. `object.committed`: one per version, never
+    /// the event's ID or order (a crash replay resolves to the first attempt's job). `job.requested`: one per request,
+    /// so a rerun of a version already summarised is a new job and a new output version, never a dedupe to the
+    /// original: the action is the hook and the processing revision the low 64 bits of the request's own commit ID
+    /// (the event carries it; a replay of the same request event keeps it).
+    pub(crate) fn idempotency(self, ns: &[u8; 16], ev: &CommittedEvent) -> Option<[u8; 32]> {
+        let revision = if self.class == EventClass::JobRequested {
+            u64::try_from(ev.operation_id & u128::from(u64::MAX)).ok()?
+        } else {
+            0
+        };
+        super::jobs::idempotency_key(ns, None, Some(&ev.generation), revision, self.hook)
+    }
+}
 /// (S6.25 (F)) How long an idle namespace's grant lives (its deadline; every page revalidates it).
 pub(crate) const GRANT_TTL: Duration = Duration::from_secs(3_600);
 /// (S3.4) The first wait before an idle namespace with no grant (not minted, probe failed, refused) is tried again.
@@ -225,6 +300,11 @@ pub(crate) struct CommittedEvent {
     /// principal whose PUT, COPY or Complete published it); `None` when the version row is absent or names no valid
     /// principal. A derived output in a bucket with folders is decided for it.
     pub(crate) invoker: Option<nv_stx_types::id::PrincipalId>,
+    /// (S3.9 slice 2) The version's place in its key's version order: the version row's `version_seq`, else the
+    /// event's (>= 1); 0 when neither names one.
+    pub(crate) version_seq: u64,
+    /// (S3.9 slice 2) The version row's `PublicVersionKind` (1 null, 2 versioned); 0 when the row is absent.
+    pub(crate) version_kind: u32,
 }
 
 /// What one delivery came to.
@@ -310,18 +390,128 @@ pub(crate) trait FeedLease: JobLease {
     ) -> Result<Option<DestinationGrant>, ExtError>;
 }
 
+/// (S3.9 slice 3) Why a job's source read gave no bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SourceReadError {
+    /// Refused for good: the generation is gone or unknown, not this bucket's or namespace's, not released, or the job
+    /// context was not minted. The worker gets no bytes (`EXT_HANDLE_INVALID`).
+    Refused,
+    /// Not readable now (no source context under an outbox grant, the data path not open, a metadata or store outage):
+    /// the worker gets no bytes (`EXT_DEPENDENCY_UNAVAILABLE`) and the event is delivered again.
+    Retry,
+}
+
+/// (S3.9 slice 3) Where a job's `read_range` reads its source (SEAM-16 INV-EXT-32/33): exactly the committed generation
+/// the event names (`CommittedEvent::generation`), at the event's key in the event's own bucket, as a context the host
+/// mints for this job from `source` (the page's kernel-minted context: only its tenant, namespace and epoch carry over),
+/// never the key's current version and never another version on a miss. `offset + len` is within the event's size (the
+/// broker checked it). `source` is `None` under an outbox grant (no source context): a reader answers
+/// [`SourceReadError::Retry`].
+pub(crate) trait SourceRead: Send + Sync {
+    /// `len` bytes at `offset` of `ev`'s committed version, exactly, or why not.
+    fn read<'a>(
+        &'a self,
+        source: Option<&'a RequestContext>,
+        ev: &'a CommittedEvent,
+        offset: u64,
+        len: u32,
+    ) -> core::pin::Pin<
+        Box<dyn core::future::Future<Output = Result<Vec<u8>, SourceReadError>> + Send + 'a>,
+    >;
+}
+
+/// (S4.24 slice 1) Why a catalog page was not read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CatalogReadError {
+    /// The snapshot's metadata hold ended (`MD_SNAPSHOT_TOO_OLD`): the worker gets `ERR_SNAPSHOT_EXPIRED` (SEAM-20
+    /// owner's condition 1: never the MD code).
+    Expired,
+    /// Refused for good (the job's context was not minted for its bucket, a malformed cursor or row): no rows.
+    Refused,
+    /// Not readable now (no source context under an outbox grant, the data path not open, a metadata outage).
+    Retry,
+}
+
+/// (S4.24 slice 2) One catalog page's bounds: at most `limit` rows and `max_bytes` bytes, read under a context that
+/// ends at `until` (the snapshot's own end).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PageBound {
+    pub(crate) limit: u32,
+    pub(crate) max_bytes: usize,
+    pub(crate) until: std::time::Instant,
+}
+
+/// (S4.24 slice 1) Where a job's `catalog_snapshot` reads (SEAM-16 §3.12.4 0x0010; SEAM-03 owner's conditions C1-C6 of
+/// 19 November 2026): one page of the current objects of the job's own bucket `bucket` (the event's), as a context
+/// the host mints for this job from `source` (only its tenant, namespace and epoch carry over), at `at` (`None` on the
+/// first page: a fresh timestamp, which the page answers so later pages pin it; never a fresh one mid-snapshot,
+/// rider (a)). Rows are strictly after `after` (a key an earlier page of this snapshot answered), at most `limit`
+/// rows and `max_bytes` bytes (`CatalogRow::size`); only heads whose current version is an object (no delete
+/// marker, no cleared head); every row decodes with the §3.5 owner check or fails the page (C4). (S4.24 slice 2) The
+/// job's context is minted to end at `until`, the snapshot's own end, so the first page's timestamp is held exactly as
+/// long as the snapshot the worker was told of (min(SEAM-03's hold, the job's lease)); a page scans at most
+/// `MAX_SCAN_READ` heads and names [`CatalogPage::resume`] when it ended past its last row.
+pub(crate) trait CatalogRead: Send + Sync {
+    /// The page, the timestamp it read at and whether it is the last.
+    #[allow(clippy::type_complexity)]
+    fn page<'a>(
+        &'a self,
+        source: Option<&'a RequestContext>,
+        bucket: BucketId,
+        at: Option<nv_stx_metadata::authority::ReadTs>,
+        after: Option<&'a [u8]>,
+        bound: PageBound,
+    ) -> core::pin::Pin<
+        Box<
+            dyn core::future::Future<
+                    Output = Result<
+                        (nv_stx_metadata::authority::ReadTs, CatalogPage),
+                        CatalogReadError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    >;
+}
+
 /// (S3.4) One step a job's worker asks of its lease, from the delivery thread to the feed's coordinator.
 enum LeaseStep {
     Heartbeat,
     Checkpoint(Vec<u8>),
     /// (S3.2 output methods) A read of a DestinationGrant record ([`FeedLease::destination_grant`]).
     Grant(nv_stx_types::id::DestinationGrantId),
+    /// (S3.9 slice 3) A read of the job's source version ([`JobLease::read_source`]).
+    Read {
+        offset: u64,
+        len: u32,
+    },
+    /// (S4.24 slice 1) The catalog snapshot's open ([`JobLease::catalog_open`]).
+    CatalogOpen,
+    /// (S4.24 slice 1) A catalog page ([`JobLease::catalog_scan`]).
+    CatalogScan {
+        after: Option<Vec<u8>>,
+        limit: u32,
+        max_bytes: usize,
+    },
+    /// (S4.24 slice 1) The catalog snapshot's close ([`JobLease::catalog_close`]).
+    CatalogClose,
 }
 
-/// (S3.4) A step and where its answer goes: the grant read answers its record, the lease steps `None`.
+/// (S3.4) What a lease step answers: a lease step nothing, the grant read its record, a source read its bytes.
+enum StepAnswer {
+    Done,
+    Grant(Option<DestinationGrant>),
+    Bytes(Vec<u8>),
+    /// (S4.24 slice 1) The catalog snapshot's lease.
+    Ttl(std::time::Duration),
+    /// (S4.24 slice 1) A catalog page.
+    Page(CatalogPage),
+}
+
+/// (S3.4) A step and where its answer goes.
 type LeaseCall = (
     LeaseStep,
-    std::sync::mpsc::Sender<Result<Option<DestinationGrant>, ExtError>>,
+    std::sync::mpsc::Sender<Result<StepAnswer, ExtError>>,
 );
 
 /// (S3.4) The [`JobLease`] a delivery thread hands the port: each step goes to the feed's task, which runs it through the
@@ -332,7 +522,7 @@ struct ChannelLease {
 }
 
 impl ChannelLease {
-    fn ask(&self, step: LeaseStep) -> Result<Option<DestinationGrant>, ExtError> {
+    fn ask(&self, step: LeaseStep) -> Result<StepAnswer, ExtError> {
         let (reply, answer) = std::sync::mpsc::channel();
         self.tx
             .blocking_send((step, reply))
@@ -350,6 +540,40 @@ impl JobLease for ChannelLease {
         self.ask(LeaseStep::Checkpoint(progress.to_vec()))
             .map(|_| ())
     }
+
+    fn read_source(&self, offset: u64, len: u32) -> Result<Vec<u8>, ExtError> {
+        match self.ask(LeaseStep::Read { offset, len })? {
+            StepAnswer::Bytes(b) => Ok(b),
+            _ => Err(ExtError::DependencyUnavailable),
+        }
+    }
+
+    fn catalog_open(&self) -> Result<std::time::Duration, ExtError> {
+        match self.ask(LeaseStep::CatalogOpen)? {
+            StepAnswer::Ttl(t) => Ok(t),
+            _ => Err(ExtError::DependencyUnavailable),
+        }
+    }
+
+    fn catalog_scan(
+        &self,
+        after: Option<&[u8]>,
+        limit: u32,
+        max_bytes: usize,
+    ) -> Result<CatalogPage, ExtError> {
+        match self.ask(LeaseStep::CatalogScan {
+            after: after.map(<[u8]>::to_vec),
+            limit,
+            max_bytes,
+        })? {
+            StepAnswer::Page(p) => Ok(p),
+            _ => Err(ExtError::DependencyUnavailable),
+        }
+    }
+
+    fn catalog_close(&self) {
+        let _ = self.ask(LeaseStep::CatalogClose);
+    }
 }
 
 impl FeedLease for ChannelLease {
@@ -357,7 +581,10 @@ impl FeedLease for ChannelLease {
         &self,
         grant: nv_stx_types::id::DestinationGrantId,
     ) -> Result<Option<DestinationGrant>, ExtError> {
-        self.ask(LeaseStep::Grant(grant))
+        match self.ask(LeaseStep::Grant(grant))? {
+            StepAnswer::Grant(g) => Ok(g),
+            _ => Err(ExtError::DependencyUnavailable),
+        }
     }
 }
 
@@ -378,6 +605,55 @@ async fn read_destination_grant<M: MetadataAuthority>(
     Ok(got?.map(|v| v.record))
 }
 
+/// (S4.24 slice 1) A job's open catalog snapshot, kept by the feed task for its one delivery.
+struct Snapshot {
+    expires: std::time::Instant,
+    at: Option<nv_stx_metadata::authority::ReadTs>,
+    last: Option<Vec<u8>>,
+}
+
+impl Snapshot {
+    /// Whether a scan naming the cursor `after` may read at `now`: the cursor must be the last key this snapshot
+    /// answered (SEAM-03 owner's condition C2: never a worker's, or a broker's, choice; else `EXT_HANDLE_INVALID`), and
+    /// the snapshot's lease must not have ended (`ERR_SNAPSHOT_EXPIRED`).
+    fn check(&self, after: Option<&[u8]>, now: std::time::Instant) -> Result<(), ExtError> {
+        if after != self.last.as_deref() {
+            tracing::warn!(
+                "object.committed feed: a catalog scan named a cursor this snapshot did not answer; refused"
+            );
+            return Err(ExtError::HandleInvalid);
+        }
+        if now >= self.expires {
+            return Err(ExtError::SnapshotExpired);
+        }
+        Ok(())
+    }
+}
+
+/// (S4.24 slice 1) A catalog snapshot's lease: SEAM-03's hold (`MAX_SNAPSHOT_HOLD`), and never longer than what a
+/// successful heartbeat guarantees of the job's lease (`LEASE_MS - RENEW_MIN_MS`: a renewal may be skipped within
+/// `RENEW_MIN_MS` of the last write), so a snapshot never outlives its job's lease.
+pub(crate) fn snapshot_ttl() -> std::time::Duration {
+    let lease = std::time::Duration::from_millis(
+        super::jobs::LEASE_MS.saturating_sub(super::jobs::RENEW_MIN_MS),
+    );
+    lease.min(nv_stx_metadata::authority::MAX_SNAPSHOT_HOLD)
+}
+
+/// (S4.24 slice 1) A refused lease check during a catalog snapshot, as the worker sees it: the job's lease gone is the
+/// snapshot's end (`ERR_SNAPSHOT_EXPIRED`, SEAM-20 owner's condition 1); any other failure is the coordinator's own.
+fn snapshot_refusal(e: &NvStxError) -> ExtError {
+    match lease_refusal(e) {
+        ExtError::LeaseFenced => {
+            tracing::warn!(
+                "object.committed feed: a job's lease ended during its catalog snapshot"
+            );
+            ExtError::SnapshotExpired
+        }
+        other => other,
+    }
+}
+
 /// (S3.4) The coordinator's refusal of a worker's step, as the worker sees it: a lease the coordinator no longer holds
 /// (`MD_LEASE_FENCED`, SEAM-03's code, which the coordinator keeps) is `EXT_LEASE_FENCED`; any other failure is the coordinator's own
 /// (`EXT_DEPENDENCY_UNAVAILABLE`), never a pass.
@@ -389,14 +665,22 @@ fn lease_refusal(e: &NvStxError) -> ExtError {
     }
 }
 
+/// (S3.4) A refused lease step, logged, as the worker sees it ([`lease_refusal`]).
+fn step_refused(e: &NvStxError) -> ExtError {
+    tracing::warn!(code = %e.code(), "object.committed feed: a job worker's lease step was refused");
+    lease_refusal(e)
+}
+
 /// (S3.4) What a job delivery's lease steps run under: the coordinator, the page's metadata, scope and bucket, and the
-/// event's lease.
+/// event's lease; (S3.9 slice 3) and the page's source context a source read mints the job's context from (`None`
+/// under an outbox grant).
 struct JobStep<'a, M> {
     jobs: &'a Jobs,
     md: &'a M,
     scope: &'a MetadataScope,
     bucket: BucketId,
     lease: &'a Lease,
+    ctx: Option<&'a RequestContext>,
 }
 
 /// The outcome of a delivery the observer acknowledged.
@@ -480,6 +764,11 @@ pub(crate) struct FeedRun {
     /// (WP-D1-07 task 3 part 2) Events of a bucket whose stored binding records observe nothing now: consumed with no
     /// job and no delivery.
     pub(crate) skipped: usize,
+    /// (S3.9 slice 5b) Request events whose job this pass enqueued (and so acknowledged) on the `job.requested` feed.
+    pub(crate) enqueued: usize,
+    /// (S3.9 slice 5b) Dead-letter `job.requested` jobs whose replay was refused because the retention trim removed
+    /// their request event (`MD_FEED_GAP`).
+    pub(crate) replay_refused: usize,
     /// (S3.7, WP-D2-07 task 3) Settled events delivered a second time by the `ext.outbox.duplicate` failpoint (0 in a
     /// build without `dev-failpoints`).
     pub(crate) duplicated: usize,
@@ -514,6 +803,11 @@ pub(crate) struct CommittedFeed {
     /// (WP-D2-05 slice 1) Where an observer's derived output is published; `None` refuses every output
     /// (`EXT_CAPABILITY_DENIED`, the job dead-lettered, never `Done`).
     sink: Option<Arc<dyn PublicationSink>>,
+    /// (S3.9 slice 3) Where a job's worker reads its source version (`read_range`); `None`: every source read answers
+    /// `EXT_UNSUPPORTED`.
+    source: Option<Arc<dyn SourceRead>>,
+    /// (S4.24 slice 1) Where the job workers' catalog snapshots read; `None`: `EXT_UNSUPPORTED`.
+    catalog: Option<Arc<dyn CatalogRead>>,
     /// (P3b-2 S2) The cursor's `updated_ns` clock: a tick with no reading skips, delivering and writing nothing.
     stamp: crate::stamp::TickStamp,
     /// (S6.25 (F)) The live view grants are minted and revalidated against; `None`: no namespace is granted.
@@ -523,9 +817,52 @@ pub(crate) struct CommittedFeed {
     idle: Mutex<IdleList>,
     /// (S3.4) The lifetime of the grants this feed mints, in ms: [`GRANT_TTL`] (a test shortens it).
     grant_ttl_ms: AtomicU64,
+    /// (S3.9 slice 5a) The class this feed consumes and the hook it delivers: [`FeedKind::COMMITTED`] unless built
+    /// [`Self::with_kind`].
+    kind: FeedKind,
+    /// (S3.9 slice 5b) Dead-letter jobs whose replay was refused for a trimmed request event: not looked at again by
+    /// this process (each was logged once).
+    unreplayable: Mutex<std::collections::HashSet<nv_stx_types::id::JobId>>,
+    /// (S3.9 slice 5b B2) How a `job.requested` job's source context is minted before it is delivered:
+    /// [`RequestedMint::Off`] (the default) delivers none.
+    requested_mint: RequestedMint,
+    /// (S3.9 slice 5b) The node's namespace list [`Self::rescan`] reads every [`REQUESTED_RESCAN`]: set once, at the
+    /// start replay's hand-over, on the `job.requested` feed only; unset, no re-scan runs.
+    namespace_list: std::sync::OnceLock<NamespaceList>,
     /// (S3.7, WP-D2-07 task 3) The object-key prefixes `ext.outbox.duplicate` is armed for ([`Self::with_duplicates`]).
     #[cfg(feature = "dev-failpoints")]
     duplicate: Vec<Vec<u8>>,
+}
+
+/// (S3.9 slice 5b) A read of the node's namespace list: the namespaces of its pools' active allocations, as the start
+/// replay hands them over.
+pub(crate) type NamespaceList = Box<dyn Fn() -> std::io::Result<Vec<NamespaceScope>> + Send + Sync>;
+
+/// (S3.9 slice 5b B2) How the `job.requested` feed mints each owed job's source context (`requested_mint`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RequestedMint {
+    /// No mint: a requested job is never delivered (fail closed; logged, tried again).
+    #[default]
+    Off,
+    /// The kernel's mint in its own purpose-45 transaction, as this process names it.
+    #[cfg(feature = "dev-gate")]
+    Host(requested_mint::MintIdentity),
+    /// A test of another rule: the page's own source context stands in for the minted one (harness only).
+    #[cfg(test)]
+    Pass,
+}
+
+/// (S3.9 slice 5b B2) One owed requested job's mint step.
+enum MintStep {
+    /// The job's minted source context.
+    Context(Arc<RequestContext>),
+    /// (tests only) The page's own source context.
+    #[cfg(test)]
+    PageSource,
+    /// Refused: the job ends refused with this code.
+    Refused(&'static str),
+    /// Not now.
+    Retry,
 }
 
 impl core::fmt::Debug for CommittedFeed {
@@ -548,13 +885,25 @@ impl CommittedFeed {
             jobs: Jobs::new(stamp),
             pending: Mutex::new(HashMap::new()),
             sink: None,
+            source: None,
+            catalog: None,
             stamp: crate::stamp::TickStamp::new(stamp, "object.committed feed"),
             grant_live: None,
             idle: Mutex::new(IdleList::default()),
             grant_ttl_ms: AtomicU64::new(GRANT_TTL.as_secs().saturating_mul(1_000)),
+            kind: FeedKind::COMMITTED,
+            unreplayable: Mutex::new(std::collections::HashSet::new()),
+            requested_mint: RequestedMint::Off,
+            namespace_list: std::sync::OnceLock::new(),
             #[cfg(feature = "dev-failpoints")]
             duplicate: Vec::new(),
         }
+    }
+
+    /// (S3.9 slice 5a) This feed consuming `kind`'s class under its own cursor and delivering its hook.
+    pub(crate) fn with_kind(mut self, kind: FeedKind) -> Self {
+        self.kind = kind;
+        self
     }
 
     /// (S3.7, WP-D2-07 task 3; SEAM-20 §3.28 `ext.outbox.duplicate`, CT-ERR-30) This feed with the failpoint armed for
@@ -599,6 +948,61 @@ impl CommittedFeed {
         self
     }
 
+    /// (S3.9 slice 5b B2) This `job.requested` feed minting each owed job's source context as `mint` says.
+    pub(crate) fn with_requested_mint(mut self, mint: RequestedMint) -> Self {
+        self.requested_mint = mint;
+        self
+    }
+
+    /// (S3.9 slice 5b B2) The source context the owed `job` of `request` (its event at `event`) runs under, minted under
+    /// `scope`'s page by the kernel (`requested_mint`), or why not. Only the `job.requested` feed calls it.
+    #[cfg_attr(not(feature = "dev-gate"), allow(unused_variables))]
+    async fn mint_owed<M: MetadataAuthority>(
+        &self,
+        md: &M,
+        scope: &MetadataScope,
+        job: nv_stx_types::id::JobId,
+        request: Option<&(OutboxEventKey, super::requested_event::RequestedEvent)>,
+    ) -> MintStep {
+        // nv-stx7's condition 2: a requested job is never run without its event's binding
+        let Some((event, request)) = request else {
+            return MintStep::Refused(code_name(nv_stx_errors::ext::EXT_CAPABILITY_DENIED));
+        };
+        match self.requested_mint {
+            RequestedMint::Off => {
+                tracing::warn!(job = %job.to_text(), "job.requested feed: no source mint on this process; not delivered");
+                MintStep::Retry
+            }
+            #[cfg(feature = "dev-gate")]
+            RequestedMint::Host(id) => {
+                let Some(port) = self.grant_live.as_deref() else {
+                    return MintStep::Retry;
+                };
+                match requested_mint::mint(
+                    md,
+                    scope,
+                    port,
+                    id,
+                    *event,
+                    job,
+                    request,
+                    self.deliver.package(),
+                )
+                .await
+                {
+                    requested_mint::Minted::Context(c) => MintStep::Context(c),
+                    requested_mint::Minted::Refused(code) => MintStep::Refused(code),
+                    requested_mint::Minted::Retry => MintStep::Retry,
+                }
+            }
+            #[cfg(test)]
+            RequestedMint::Pass => {
+                let _ = (event, request);
+                MintStep::PageSource
+            }
+        }
+    }
+
     /// (S6.25 (F)) After the start replay: `scopes` (the replay's namespaces) are granted and probed on the next pass;
     /// each one with an undelivered event is then drained under its grant until a commit hands over a context.
     pub(crate) fn scan_idle(&self, scopes: &[NamespaceScope]) {
@@ -612,6 +1016,77 @@ impl CommittedFeed {
             // due at the first pass with a clock reading
             idle.push(scope, None, 0);
         }
+    }
+
+    /// (S3.9 slice 5b) Installs the node's namespace list [`Self::rescan`] reads, once (a second call is ignored). Only
+    /// the `job.requested` feed takes one: its requests are committed by another process and wake no pass here.
+    pub(crate) fn set_namespace_list(&self, list: NamespaceList) {
+        if self.acks_at_enqueue() {
+            let _ = self.namespace_list.set(list);
+        }
+    }
+
+    /// (S3.9 slice 5b) The periodic re-scan, every [`REQUESTED_RESCAN`] from the feed's thread: reads the namespace
+    /// list once and hands it to [`Self::rescan_listed`]. Nothing when no list was installed (any feed but
+    /// `job.requested`, or before the start replay's hand-over).
+    #[cfg_attr(not(feature = "dev-gate"), allow(dead_code))]
+    pub(crate) fn rescan(&self) {
+        if let Some(list) = self.namespace_list.get() {
+            self.rescan_listed(list());
+        }
+    }
+
+    /// (S3.9 slice 5b) One re-scan of `listed`, the namespace list just read: each listed namespace this feed does not
+    /// hold or list as idle, and each it holds drained (no queued partition), goes on the idle list, due at the next
+    /// pass, which mints its grant from a fresh live view and probes its partitions read-only (`adopt_idle`): only the
+    /// owed ones are queued, never every partition. A namespace still queued, or already waiting on the idle list (its
+    /// backoff kept), is left as it is. A failed read changes nothing (one WARN line). Returns how many it queued.
+    #[cfg_attr(not(feature = "dev-gate"), allow(dead_code))]
+    pub(crate) fn rescan_listed(&self, listed: std::io::Result<Vec<NamespaceScope>>) -> usize {
+        let scopes = match listed {
+            Ok(scopes) => scopes,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "job.requested feed: the namespace list was not read; the namespaces it holds are kept, read again at the next re-scan"
+                );
+                return 0;
+            }
+        };
+        if self.grant_live.is_none() || !self.acks_at_enqueue() {
+            return 0;
+        }
+        // the lock order of `adopt_idle`: the idle list, then the table
+        let queued = match (self.idle.lock(), self.spaces.lock()) {
+            (Ok(mut idle), Ok(mut spaces)) => {
+                let mut queued = 0usize;
+                for &scope in &scopes {
+                    let ns = ns_key(&scope);
+                    if idle.entries.contains_key(&ns) {
+                        continue;
+                    }
+                    match spaces.get(&ns) {
+                        Some(s) if !s.dirty.is_empty() => continue,
+                        // drained: re-adopted under a fresh grant (the dead-letter look and the job-queue resume come
+                        // with it, as at the start)
+                        Some(_) => {
+                            spaces.remove(&ns);
+                        }
+                        None => {}
+                    }
+                    idle.push(scope, None, 0);
+                    queued = queued.saturating_add(1);
+                }
+                queued
+            }
+            _ => return 0,
+        };
+        tracing::debug!(
+            namespaces = scopes.len(),
+            queued,
+            "job.requested feed: namespace re-scan"
+        );
+        queued
     }
 
     /// (S3.4) `scope` had no grant this time (not minted, probe failed, refused at a page): back on the idle list, due
@@ -661,8 +1136,11 @@ impl CommittedFeed {
                     continue;
                 }
             };
-            match outbox_scan::owed_partitions(md, port, &grant, CONSUMER).await {
-                Ok(owed) if owed.is_empty() => {}
+            match outbox_scan::owed_partitions(md, port, &grant, self.kind.consumer).await {
+                // (S3.9 slice 5b) the job.requested feed acknowledged its events at enqueue, so a namespace with no new
+                // event may still owe jobs: it is adopted all the same, and its first pass resumes them from the job
+                // queue (and looks for dead-letters to replay)
+                Ok(owed) if owed.is_empty() && !self.acks_at_enqueue() => {}
                 Ok(owed) => {
                     if entry.backoff > 0 {
                         tracing::info!(
@@ -709,21 +1187,32 @@ impl CommittedFeed {
             );
             return false;
         }
-        tracing::info!(
-            namespace = %grant.namespace(),
-            namespace_epoch = grant.namespace_epoch().get(),
-            actor = ?grant.minted_by(),
-            partitions = owed.len(),
-            "object.committed feed: an idle namespace's undelivered events are delivered under its outbox grant"
-        );
+        if owed.is_empty() {
+            // (S3.9 slice 5b) a job.requested namespace adopted with no new event (at the start, or at every re-scan
+            // while it stays drained): no INFO line each time
+            tracing::debug!(
+                namespace = %grant.namespace(),
+                namespace_epoch = grant.namespace_epoch().get(),
+                "object.committed feed: an idle namespace is adopted under its outbox grant with nothing owed"
+            );
+        } else {
+            tracing::info!(
+                namespace = %grant.namespace(),
+                namespace_epoch = grant.namespace_epoch().get(),
+                actor = ?grant.minted_by(),
+                partitions = owed.len(),
+                "object.committed feed: an idle namespace's undelivered events are delivered under its outbox grant"
+            );
+        }
         spaces.insert(
             ns,
             Space {
                 auth: FeedAuthority::Grant(Arc::new(grant)),
                 dirty: owed.into_iter().collect(),
                 resumed: false,
-                // no dead-letter replay under a grant (module doc)
-                revive_at: None,
+                // no dead-letter replay under a grant (module doc); (S3.9 slice 5b) but the job.requested feed's moves
+                // no cursor, so it looks on its first pass
+                revive_at: self.acks_at_enqueue().then_some(0),
                 lag_logged: None,
             },
         );
@@ -773,8 +1262,13 @@ impl CommittedFeed {
                     Err(e) => return PageScope::Failed(e),
                 };
                 // SEAM-14 INV-AUZ-30: S6.25 (F) condition 1, revalidated before every page; a refusal is logged there
-                match outbox_scan::delivery_scope(&*live, &port.local(), grant, CONSUMER, deadline)
-                {
+                match outbox_scan::delivery_scope(
+                    &*live,
+                    &port.local(),
+                    grant,
+                    self.kind.consumer,
+                    deadline,
+                ) {
                     Ok(s) => PageScope::Ready(Box::new(s), None),
                     Err(_) => PageScope::Dropped,
                 }
@@ -785,6 +1279,18 @@ impl CommittedFeed {
     /// (WP-D2-05 slice 1) This feed publishing its observer's derived outputs through `sink`.
     pub(crate) fn with_sink(mut self, sink: Arc<dyn PublicationSink>) -> Self {
         self.sink = Some(sink);
+        self
+    }
+
+    /// (S3.9 slice 3) This feed answering its job workers' source reads through `source`.
+    pub(crate) fn with_source(mut self, source: Arc<dyn SourceRead>) -> Self {
+        self.source = Some(source);
+        self
+    }
+
+    /// (S4.24 slice 1) This feed answering its job workers' catalog snapshots through `catalog`.
+    pub(crate) fn with_catalog(mut self, catalog: Arc<dyn CatalogRead>) -> Self {
+        self.catalog = Some(catalog);
         self
     }
 
@@ -801,6 +1307,15 @@ impl CommittedFeed {
     pub(crate) fn with_jobs(mut self, jobs: Jobs) -> Self {
         self.jobs = Some(jobs);
         self
+    }
+
+    /// (S3.9 slice 5b) How many namespaces the feed holds (its table) and lists idle.
+    #[cfg(test)]
+    pub(crate) fn tracked(&self) -> (usize, usize) {
+        (
+            self.spaces.lock().map_or(0, |s| s.len()),
+            self.idle.lock().map_or(0, |i| i.entries.len()),
+        )
     }
 
     /// The job of the event at (`ns`'s tenant and namespace, `partition`, `order`), while it has not succeeded.
@@ -932,41 +1447,202 @@ impl CommittedFeed {
             );
             return (Delivery::Retry, "ERR_INTERNAL", None);
         }
+        // S3.9 slice 3: a source read that was not answered now (retryable) makes the delivery a retry, whatever the
+        // worker answered without those bytes, so a summary is never lost to an outage
+        let mut read_retry = false;
+        // S3.9 slice 3 (#2987 review M2, XO MAJOR): a source read refused for good, after which the worker answered
+        // with no output, ends the job refused (dead-lettered), never `succeeded` with its output missing
+        let mut read_refused = false;
+        // S4.24 slice 1: the job's catalog snapshot, kept here (never the worker's): when its lease ends, the timestamp
+        // its first page read at (rider (a): every later page pins it) and the last key it answered (C2: the cursor
+        // a scan names must be this one)
+        let mut snapshot: Option<Snapshot> = None;
         loop {
             tokio::select! {
                 r = &mut done => {
-                    return r.unwrap_or((Delivery::Retry, "ERR_INTERNAL", None));
+                    let r = r.unwrap_or((Delivery::Retry, "ERR_INTERNAL", None));
+                    if read_retry && r.0 == Delivery::Delivered {
+                        tracing::warn!("object.committed feed: a job's source read was not answered now; delivered again");
+                        return (Delivery::Retry, "EXT_DEPENDENCY_UNAVAILABLE", None);
+                    }
+                    if read_refused && r.0 == Delivery::Delivered && r.2.is_none() {
+                        tracing::warn!("object.committed feed: a job's source read was refused and it answered no output; dead-lettered");
+                        return (Delivery::Refused, "EXT_HANDLE_INVALID", None);
+                    }
+                    return r;
                 }
                 Some((step, reply)) = steps.recv() => {
                     let at = (spans::now_unix_ns(), Instant::now());
-                    let (r, name) = match step {
-                        LeaseStep::Heartbeat => (
-                            job.jobs.heartbeat(job.md, job.scope, job.bucket, job.lease).await.map(|_| None),
-                            Some("heartbeat"),
-                        ),
-                        LeaseStep::Checkpoint(p) => (
+                    // the span line of a step under the lease: (step, ok, refusal code); a read has none
+                    let mut span: Option<(&'static str, bool, Option<&'static str>)> = None;
+                    let r = match step {
+                        LeaseStep::Heartbeat => {
+                            let b = job
+                                .jobs
+                                .heartbeat(job.md, job.scope, job.bucket, job.lease)
+                                .await;
+                            span = Some(("heartbeat", b.is_ok(), Self::refused(&b)));
+                            b.map(|_| StepAnswer::Done).map_err(|e| step_refused(&e))
+                        }
+                        LeaseStep::Checkpoint(p) => {
                             // slice 5b: the worker's checkpoint is rate bounded; the feed's own outcome write is not
-                            job.jobs.worker_checkpoint(job.md, job.scope, job.bucket, job.lease, &p).await.map(|_| None),
-                            Some("checkpoint"),
-                        ),
+                            let c = job
+                                .jobs
+                                .worker_checkpoint(job.md, job.scope, job.bucket, job.lease, &p)
+                                .await;
+                            span = Some(("checkpoint", c.is_ok(), Self::refused(&c)));
+                            c.map(|_| StepAnswer::Done).map_err(|e| step_refused(&e))
+                        }
                         // S3.2 output methods: the output port's grant read, under the job's own namespace scope; a
                         // read, not a step under the lease, so it has no span line
-                        LeaseStep::Grant(g) => (read_destination_grant(job.md, job.scope, g).await, None),
+                        LeaseStep::Grant(g) => read_destination_grant(job.md, job.scope, g)
+                            .await
+                            .map(StepAnswer::Grant)
+                            .map_err(|e| step_refused(&e)),
+                        // S3.9 slice 3: the event's own committed generation, read as the job (never the key's current)
+                        LeaseStep::CatalogOpen => self.catalog_open(&job, &mut snapshot).await,
+                        LeaseStep::CatalogScan { after, limit, max_bytes } => {
+                            self.catalog_scan(&job, ev, &mut snapshot, after, limit, max_bytes).await
+                        }
+                        LeaseStep::CatalogClose => {
+                            snapshot = None;
+                            Ok(StepAnswer::Done)
+                        }
+                        LeaseStep::Read { offset, len } => match self.source.as_ref() {
+                            None => Err(ExtError::Unsupported),
+                            Some(source) => match source.read(job.ctx, ev, offset, len).await {
+                                Ok(b) => Ok(StepAnswer::Bytes(b)),
+                                Err(SourceReadError::Refused) => {
+                                    read_refused = true;
+                                    tracing::warn!("object.committed feed: a job worker's source read was refused");
+                                    Err(ExtError::HandleInvalid)
+                                }
+                                Err(SourceReadError::Retry) => {
+                                    read_retry = true;
+                                    tracing::warn!("object.committed feed: a job worker's source read is not available now");
+                                    Err(ExtError::DependencyUnavailable)
+                                }
+                            },
+                        },
                     };
                     // S3.7 (WP-D2-07 task 1): the worker's step under the job's lease
-                    if let Some(name) = name {
-                        self.lease_step(ev, job.lease, at, r.is_ok(), spans::JobStepSpan {
-                            step: name,
-                            by: "worker",
-                            code: Self::refused(&r),
-                        });
+                    if let Some((name, ok, code)) = span {
+                        self.lease_step(
+                            ev,
+                            job.lease,
+                            at,
+                            ok,
+                            spans::JobStepSpan {
+                                step: name,
+                                by: "worker",
+                                code,
+                            },
+                        );
                     }
-                    if let Err(e) = &r {
-                        tracing::warn!(code = %e.code(), "object.committed feed: a job worker's lease step was refused");
-                    }
-                    let _ = reply.send(r.map_err(|e| lease_refusal(&e)));
+                    let _ = reply.send(r);
                 }
             }
+        }
+    }
+
+    /// (S4.24 slice 1) Opens the job's catalog snapshot: the job's lease is checked (and renewed) through the
+    /// coordinator first, then the snapshot's lease is the earlier of SEAM-03's hold (`MAX_SNAPSHOT_HOLD`) and what a
+    /// renewal guarantees of the job's lease (`LEASE_MS - RENEW_MIN_MS`), so it never outlives the job's lease. Its
+    /// timestamp is pinned by its first page. No catalog: `EXT_UNSUPPORTED`; a lease the coordinator no longer holds:
+    /// `ERR_SNAPSHOT_EXPIRED` (SEAM-20 owner's condition 1).
+    async fn catalog_open<M: MetadataAuthority>(
+        &self,
+        job: &JobStep<'_, M>,
+        snapshot: &mut Option<Snapshot>,
+    ) -> Result<StepAnswer, ExtError> {
+        if self.catalog.is_none() {
+            return Err(ExtError::Unsupported);
+        }
+        if let Err(e) = job
+            .jobs
+            .heartbeat(job.md, job.scope, job.bucket, job.lease)
+            .await
+        {
+            return Err(snapshot_refusal(&e));
+        }
+        let ttl = snapshot_ttl();
+        *snapshot = Some(Snapshot {
+            expires: std::time::Instant::now() + ttl,
+            at: None,
+            last: None,
+        });
+        Ok(StepAnswer::Ttl(ttl))
+    }
+
+    /// (S4.24 slice 1) One page of the open catalog snapshot: past its lease, or with the job's lease gone,
+    /// `ERR_SNAPSHOT_EXPIRED` and no rows (the snapshot is dropped); a cursor that is not the last key this snapshot
+    /// answered is refused (`EXT_HANDLE_INVALID`, C2); then the page through [`CatalogRead`] at the pinned timestamp.
+    async fn catalog_scan<M: MetadataAuthority>(
+        &self,
+        job: &JobStep<'_, M>,
+        ev: &CommittedEvent,
+        snapshot: &mut Option<Snapshot>,
+        after: Option<Vec<u8>>,
+        limit: u32,
+        max_bytes: usize,
+    ) -> Result<StepAnswer, ExtError> {
+        let Some(catalog) = self.catalog.as_ref() else {
+            return Err(ExtError::Unsupported);
+        };
+        let Some(snap) = snapshot.as_mut() else {
+            return Err(ExtError::HandleInvalid);
+        };
+        if let Err(e) = snap.check(after.as_deref(), std::time::Instant::now()) {
+            if e == ExtError::SnapshotExpired {
+                *snapshot = None;
+            }
+            return Err(e);
+        }
+        // the job's lease, on every page (renewed through the coordinator; gone: the snapshot ends)
+        if let Err(e) = job
+            .jobs
+            .heartbeat(job.md, job.scope, job.bucket, job.lease)
+            .await
+        {
+            *snapshot = None;
+            return Err(snapshot_refusal(&e));
+        }
+        let page = catalog
+            .page(
+                job.ctx,
+                ev.bucket_id,
+                snap.at,
+                after.as_deref(),
+                PageBound {
+                    limit,
+                    max_bytes,
+                    until: snap.expires,
+                },
+            )
+            .await;
+        match page {
+            Ok((at, page)) => {
+                snap.at = Some(at);
+                // (S4.24 slice 2) the next page's cursor: the host's resume key when the page ended past its last row
+                // (the broker checks it is after that row), else the last row
+                if let Some(k) = page
+                    .resume
+                    .clone()
+                    .or_else(|| page.rows.last().map(|r| r.key.clone()))
+                {
+                    snap.last = Some(k);
+                }
+                Ok(StepAnswer::Page(page))
+            }
+            Err(CatalogReadError::Expired) => {
+                *snapshot = None;
+                Err(ExtError::SnapshotExpired)
+            }
+            Err(CatalogReadError::Refused) => {
+                *snapshot = None;
+                Err(ExtError::HandleInvalid)
+            }
+            Err(CatalogReadError::Retry) => Err(ExtError::DependencyUnavailable),
         }
     }
 
@@ -997,9 +1673,7 @@ impl CommittedFeed {
             );
             return Some((Delivery::Refused, "EXT_CAPABILITY_DENIED"));
         };
-        let Some(idempotency) =
-            super::jobs::idempotency_key(&ns.1, None, Some(&ev.generation), 0, HOOK)
-        else {
+        let Some(idempotency) = self.kind.idempotency(&ns.1, ev) else {
             return Some((Delivery::Retry, "ERR_INTERNAL"));
         };
         let proposal = DerivedOutputProposal {
@@ -1116,14 +1790,12 @@ impl CommittedFeed {
             Some(j) => j,
             None => {
                 // slice 5: the §3.18.3 key of this version's delivery; never the event's ID or order
-                let Some(idempotency) =
-                    super::jobs::idempotency_key(&ns.1, None, Some(&ev.generation), 0, HOOK)
-                else {
+                let Some(idempotency) = self.kind.idempotency(&ns.1, ev) else {
                     return Settled::Retry;
                 };
                 let input = JobInput {
                     binding: None,
-                    hook: HOOK,
+                    hook: self.kind.hook,
                     partition,
                     order,
                     commit_id: Some(ev.operation_id.to_be_bytes()),
@@ -1194,6 +1866,7 @@ impl CommittedFeed {
             scope,
             bucket,
             lease: &lease,
+            ctx,
         };
         let (delivery, outcome, output) = self.deliver_one(ev, step).await;
         // WP-D2-05 slice 1: an output is published under this lease before the job ends; an answer that was not a
@@ -1256,6 +1929,397 @@ impl CommittedFeed {
         // the event's job stays in `pending` until the cursor has moved past it ([`Self::drain_page`]), so a failed
         // cursor commit settles it again from its durable job and never enqueues a second one (review M4)
         settled
+    }
+
+    /// (S3.9 slice 5b) Whether this feed acknowledges an event once its job is durably enqueued, not once the job ends:
+    /// the `job.requested` feed (SEAM-03 owner nv-stx5's condition 2 of 18 November 2026). Its jobs are then delivered
+    /// from the job rows ([`Self::deliver_owed`]), never from the page that enqueued them.
+    fn acks_at_enqueue(&self) -> bool {
+        self.kind.class == EventClass::JobRequested
+    }
+
+    /// (S3.9 slice 5b) Step 2 of a feed that acknowledges at enqueue: the request event `ev` at `order` of `partition`
+    /// becomes its job, whose ID is the request's own CommitId (the job ID the POST answered; nv-stx's ruling: one event,
+    /// one job), and the job is remembered as owed for [`Self::deliver_owed`]. `true` once the job row is committed
+    /// (the event may then be acknowledged); `false` leaves the event unacknowledged (read again next pass): the job was
+    /// not enqueued, or this process tracks [`PENDING_CAP`] owed jobs already, so the cursor never passes a job it does
+    /// not track.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one call site; the page's scope, bucket and position"
+    )]
+    async fn enqueue_requested<M: MetadataAuthority>(
+        &self,
+        md: &M,
+        scope: &MetadataScope,
+        bucket: BucketId,
+        ns: NsKey,
+        partition: u16,
+        order: u64,
+        ev: &CommittedEvent,
+    ) -> bool {
+        let at = (ns, partition, order);
+        let Ok((known, full)) = self
+            .pending
+            .lock()
+            .map(|p| (p.contains_key(&at), p.len() >= PENDING_CAP))
+        else {
+            return false;
+        };
+        if known {
+            return true;
+        }
+        if full {
+            tracing::warn!(
+                partition,
+                order,
+                "job.requested feed: owed jobs at their cap; the request is enqueued on a later pass"
+            );
+            return false;
+        }
+        let Some(jobs) = self.jobs.as_ref() else {
+            tracing::warn!("job.requested feed: no job coordinator; not enqueued");
+            return false;
+        };
+        let commit = ev.operation_id.to_be_bytes();
+        let (Ok(id), Some(idempotency)) = (
+            nv_stx_types::id::JobId::from_bytes(commit),
+            self.kind.idempotency(&ns.1, ev),
+        ) else {
+            return false;
+        };
+        let input = JobInput {
+            binding: None,
+            hook: self.kind.hook,
+            partition,
+            order,
+            commit_id: Some(commit),
+            idempotency,
+        };
+        match jobs.enqueue_as(md, scope, bucket, input, id).await {
+            Ok(j) => {
+                // a request met again (its key resolved to its job) is owed once, at the position its row names
+                if let Ok(mut p) = self.pending.lock()
+                    && !p.values().any(|v| *v == j)
+                {
+                    p.insert(at, j);
+                }
+                true
+            }
+            Err(e) => {
+                tracing::warn!(code = %e.code(), job = %id.to_text(), "job.requested feed: the request's job was not enqueued");
+                false
+            }
+        }
+    }
+
+    /// (S3.9 slice 5b) Delivers the owed jobs of `ns`'s `partition` (enqueued, resumed or replayed and not yet settled), in
+    /// commit order, each from its own job row and the request event it names, read together in one transaction
+    /// ([`owed_read`]), and each under a fresh page scope. At most [`OWED_PER_PASS`] a pass; the first one not settled
+    /// stops the partition until the next pass. A job whose event the retention trim removed, or whose row and event do
+    /// not name each other, is refused for good (dead-lettered with its reason), never delivered without its event.
+    async fn deliver_owed<M: MetadataAuthority>(
+        &self,
+        md: &M,
+        auth: &FeedAuthority,
+        ns: NsKey,
+        partition: u16,
+        run: &mut FeedRun,
+    ) -> Result<(), Option<NvStxError>> {
+        let owed: Vec<(u64, nv_stx_types::id::JobId)> = match self.pending.lock() {
+            Ok(p) => {
+                let mut o: Vec<_> = p
+                    .iter()
+                    .filter(|((n, q, _), _)| *n == ns && *q == partition)
+                    .map(|((_, _, o), j)| (*o, *j))
+                    .collect();
+                o.sort_unstable_by_key(|(o, _)| *o);
+                o.truncate(OWED_PER_PASS);
+                o
+            }
+            Err(_) => return Ok(()),
+        };
+        let node = audit_node(auth);
+        for (order, job) in owed {
+            let (scope, bucket) = match self.page_scope(auth).await {
+                PageScope::Ready(scope, bucket) => (scope, bucket),
+                PageScope::Dropped => return Err(None),
+                PageScope::Failed(e) => return Err(Some(e)),
+            };
+            let source = match auth {
+                FeedAuthority::Live { ctx, .. } => Some(&**ctx),
+                FeedAuthority::Grant(_) => None,
+            };
+            let mut t = md
+                .begin(&scope, TxnOptions::publication(scope.deadline()))
+                .await
+                .map_err(Some)?;
+            let read = owed_read(
+                &mut t,
+                job,
+                partition,
+                order,
+                self.deliver.package(),
+                ns.1,
+                self.kind,
+            )
+            .await;
+            let _ = t.rollback().await;
+            let at = (ns, partition, order);
+            let settled = match read.map_err(Some)? {
+                Owed::Gone => {
+                    tracing::warn!(job = %job.to_text(), "job.requested feed: an owed job has no row; forgotten");
+                    Settled::Recorded
+                }
+                Owed::Ended(JobState::Succeeded) => Settled::Delivered,
+                Owed::Ended(_) => Settled::Recorded,
+                Owed::Trimmed => {
+                    // (SEAM-14 nv-stx7's condition 5; nv-stx5's SEAM-03 condition 3) fail closed, explicitly
+                    tracing::warn!(
+                        job = %job.to_text(),
+                        code = "MD_FEED_GAP",
+                        "job.requested feed: the job's request event was trimmed from the outbox; refused, never run without it"
+                    );
+                    self.refuse_owed(
+                        md,
+                        &scope,
+                        bucket,
+                        job,
+                        code_name(nv_stx_errors::md::MD_FEED_GAP),
+                        node,
+                    )
+                    .await
+                }
+                Owed::Mismatch => {
+                    // (SEAM-14 nv-stx7's condition 3) one event backs at most one job context
+                    tracing::warn!(
+                        job = %job.to_text(),
+                        "job.requested feed: the job's row and its request event do not name each other; refused"
+                    );
+                    self.refuse_owed(
+                        md,
+                        &scope,
+                        bucket,
+                        job,
+                        code_name(nv_stx_errors::ext::EXT_CAPABILITY_DENIED),
+                        node,
+                    )
+                    .await
+                }
+                Owed::Event(plan, ev, request) => {
+                    let bucket = bucket.unwrap_or(ev.bucket_id);
+                    // S3.9 slice 5b B2: a requested job runs only under the source context the kernel mints for it
+                    let minted = if self.kind.class == EventClass::JobRequested {
+                        Some(self.mint_owed(md, &scope, job, request.as_deref()).await)
+                    } else {
+                        None
+                    };
+                    match minted {
+                        Some(MintStep::Refused(code)) => {
+                            self.refuse_owed(md, &scope, Some(bucket), job, code, node)
+                                .await
+                        }
+                        Some(MintStep::Retry) => Settled::Retry,
+                        Some(MintStep::Context(c)) => {
+                            self.deliver_job(
+                                md,
+                                (Some(&*c), node),
+                                &scope,
+                                bucket,
+                                ns,
+                                partition,
+                                order,
+                                (plan, &*ev),
+                            )
+                            .await
+                        }
+                        #[cfg(test)]
+                        Some(MintStep::PageSource) | None => {
+                            self.deliver_job(
+                                md,
+                                (source, node),
+                                &scope,
+                                bucket,
+                                ns,
+                                partition,
+                                order,
+                                (plan, &*ev),
+                            )
+                            .await
+                        }
+                        #[cfg(not(test))]
+                        None => {
+                            self.deliver_job(
+                                md,
+                                (source, node),
+                                &scope,
+                                bucket,
+                                ns,
+                                partition,
+                                order,
+                                (plan, &*ev),
+                            )
+                            .await
+                        }
+                    }
+                }
+            };
+            match settled {
+                Settled::Delivered => run.delivered = run.delivered.saturating_add(1),
+                Settled::Recorded => {
+                    run.recorded = run.recorded.saturating_add(1);
+                    self.note_recorded(ns);
+                }
+                Settled::Skipped => run.skipped = run.skipped.saturating_add(1),
+                Settled::Retry => {
+                    run.retried = run.retried.saturating_add(1);
+                    self.requeue(ns, partition);
+                    return Ok(());
+                }
+            }
+            if let Ok(mut p) = self.pending.lock() {
+                p.remove(&at);
+            }
+        }
+        // more owed than one pass delivers: the partition is looked at again
+        if self
+            .pending
+            .lock()
+            .is_ok_and(|p| p.keys().any(|(n, q, _)| *n == ns && *q == partition))
+        {
+            self.requeue(ns, partition);
+        }
+        Ok(())
+    }
+
+    /// (S3.9 slice 5b) Ends the owed `job` refused with `code` (dead-lettered, never replayed automatically: `code` is not
+    /// in `jobs::REPLAYABLE`), under a lease of its own. With no bucket to name the commit's marker (an outbox grant
+    /// whose event is gone), or a claim refused (another holder's live lease), it is tried again on a later pass.
+    async fn refuse_owed<M: MetadataAuthority>(
+        &self,
+        md: &M,
+        scope: &MetadataScope,
+        bucket: Option<BucketId>,
+        job: nv_stx_types::id::JobId,
+        code: &'static str,
+        node: AuditNode,
+    ) -> Settled {
+        let (Some(jobs), Some(bucket)) = (self.jobs.as_ref(), bucket) else {
+            return Settled::Retry;
+        };
+        let Ok(lease) = jobs.claim(md, scope, bucket, job).await else {
+            return Settled::Retry;
+        };
+        match jobs
+            .finish(md, scope, bucket, &lease, Finish::Refused(code), node)
+            .await
+        {
+            Ok(_) => Settled::Recorded,
+            Err(_) => Settled::Retry,
+        }
+    }
+
+    /// (S3.9 slice 5b) The `job.requested` feed's dead-letter replay (as [`Self::revive`], under a context or a grant):
+    /// its jobs are delivered from their rows, so no cursor moves back; each due job is queued again and owed. A job
+    /// whose request event the retention trim removed is never replayed and never rebuilt: the replay fails explicitly
+    /// (`MD_FEED_GAP`, one WARN naming the job), the job stays dead-letter, and this process does not look at it again
+    /// (SEAM-03 owner nv-stx5's condition 3).
+    async fn revive_requested<M: MetadataAuthority>(
+        &self,
+        md: &M,
+        auth: &FeedAuthority,
+        ns: NsKey,
+        run: &mut FeedRun,
+    ) {
+        let Some(jobs) = self.jobs.as_ref() else {
+            return;
+        };
+        let Some(now) = jobs.clock() else {
+            return;
+        };
+        let retry_at = now.saturating_add(super::jobs::REVIVE_BASE_MS);
+        let scope = match self.page_scope(auth).await {
+            PageScope::Ready(scope, _) => scope,
+            PageScope::Dropped | PageScope::Failed(_) => {
+                self.set_revive(ns, Some(retry_at));
+                return;
+            }
+        };
+        let found = match jobs.replayable(md, &scope, REVIVE_CAP).await {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::warn!(code = %e.code(), "job.requested feed: dead-letters not read; retried later");
+                self.set_revive(ns, Some(retry_at));
+                return;
+            }
+        };
+        let refused = self
+            .unreplayable
+            .lock()
+            .map(|u| u.clone())
+            .unwrap_or_default();
+        let (due, later): (Vec<_>, Vec<_>) = found
+            .into_iter()
+            .filter(|(job, j)| j.hook == self.kind.hook && !refused.contains(job))
+            .partition(|(_, j)| super::jobs::revive_due_ms(j) <= now);
+        let next = later
+            .iter()
+            .map(|(_, j)| super::jobs::revive_due_ms(j))
+            .min();
+        let mut revived = 0usize;
+        for (job, j) in &due {
+            let Ok(partition) = u16::try_from(j.input_partition) else {
+                continue;
+            };
+            match replay_requested(
+                md,
+                &scope,
+                jobs,
+                *job,
+                j,
+                partition,
+                (self.kind, audit_node(auth)),
+            )
+            .await
+            {
+                Ok(()) => {
+                    if let Ok(mut p) = self.pending.lock() {
+                        p.insert((ns, partition, j.input_order), *job);
+                    }
+                    self.requeue(ns, partition);
+                    revived = revived.saturating_add(1);
+                }
+                Err(e) if e.code() == nv_stx_errors::md::MD_FEED_GAP => {
+                    tracing::warn!(
+                        job = %job.to_text(),
+                        code = %e.code(),
+                        "job.requested feed: a dead-letter's request event was trimmed; it cannot be replayed (stays dead-letter)"
+                    );
+                    run.replay_refused = run.replay_refused.saturating_add(1);
+                    if let Ok(mut u) = self.unreplayable.lock() {
+                        u.insert(*job);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(job = %job.to_text(), code = %e.code(), "job.requested feed: a dead-letter was not replayed; retried later");
+                }
+            }
+        }
+        run.revived = run.revived.saturating_add(revived);
+        if revived > 0 {
+            tracing::info!(
+                jobs = revived,
+                "job.requested feed: dead-letter jobs replayed"
+            );
+        }
+        self.set_revive(
+            ns,
+            if due.is_empty() {
+                next
+            } else {
+                Some(next.map_or(retry_at, |n| n.min(retry_at)))
+            },
+        );
     }
 
     /// A fresh `object.committed` event ID for one publication (SEAM-02 0x0022, the storage kernel's); `None` when the
@@ -1329,10 +2393,11 @@ impl CommittedFeed {
         };
         // S6.25 (F): the idle namespaces handed over after the start replay are granted and probed first
         self.adopt_idle(md).await;
-        // no dead-letter replay under a grant (module doc)
+        // no dead-letter replay under a grant (module doc); (S3.9 slice 5b) the job.requested feed's replay moves no
+        // cursor, so it replays under a grant too
         let revive_due = |s: &Space| {
             self.jobs.is_some()
-                && matches!(s.auth, FeedAuthority::Live { .. })
+                && (matches!(s.auth, FeedAuthority::Live { .. }) || self.acks_at_enqueue())
                 && s.revive_at.is_some_and(|t| now >= t)
         };
         let work: Vec<Work> = match self.spaces.lock() {
@@ -1353,7 +2418,7 @@ impl CommittedFeed {
         for Work {
             ns,
             auth,
-            partitions,
+            mut partitions,
             resumed,
             revive,
         } in work
@@ -1385,6 +2450,23 @@ impl CommittedFeed {
                     run.backlog_oldest_ns = oldest_before;
                     run.backlog_more |= more_before;
                     continue;
+                }
+                // (S3.9 slice 5b) the owed jobs a restart left are delivered from their partitions this pass
+                if self.acks_at_enqueue() {
+                    let owed: BTreeSet<u16> = self.pending.lock().map_or_else(
+                        |_| BTreeSet::new(),
+                        |p| {
+                            p.keys()
+                                .filter(|(n, _, _)| *n == ns)
+                                .map(|(_, q, _)| *q)
+                                .collect()
+                        },
+                    );
+                    for q in owed {
+                        if !partitions.contains(&q) {
+                            partitions.push(q);
+                        }
+                    }
                 }
             }
             // a failed page leaves this namespace's backlog unknown: it is neither reported nor caught up
@@ -1442,11 +2524,30 @@ impl CommittedFeed {
                         }
                     }
                 }
+                // (S3.9 slice 5b) the job.requested feed delivers its owed jobs from their rows, after the pages that
+                // enqueued them (a stopped page leaves its earlier jobs owed all the same)
+                if self.acks_at_enqueue() {
+                    match self.deliver_owed(md, &auth, ns, p, &mut run).await {
+                        Ok(()) => {}
+                        Err(None) => {
+                            dropped = true;
+                            break 'partitions;
+                        }
+                        Err(Some(e)) => {
+                            tracing::warn!(partition = p, code = %e.code(), "job.requested feed: an owed job was not read; retried next tick");
+                            run.failed = run.failed.saturating_add(1);
+                            self.requeue(ns, p);
+                            errored = true;
+                        }
+                    }
+                }
             }
             if dropped {
                 // the grant was refused: the namespace's backlog is unknown, and it leaves the table
                 self.drop_grant(ns);
                 errored = true;
+            } else if revive && self.acks_at_enqueue() {
+                self.revive_requested(md, &auth, ns, &mut run).await;
             } else if revive && let FeedAuthority::Live { ctx, bucket } = &auth {
                 self.revive(md, ns, ctx, *bucket, &mut run).await;
             }
@@ -1548,7 +2649,7 @@ impl CommittedFeed {
         };
         let (due, later): (Vec<_>, Vec<_>) = found
             .into_iter()
-            .filter(|(_, j)| j.hook == HOOK)
+            .filter(|(_, j)| j.hook == self.kind.hook)
             .partition(|(_, j)| super::jobs::revive_due_ms(j) <= now);
         let next = later
             .iter()
@@ -1637,7 +2738,7 @@ impl CommittedFeed {
         to: u64,
     ) -> Result<(), NvStxError> {
         let ck = OutboxConsumerKey {
-            consumer_id: CONSUMER.into(),
+            consumer_id: self.kind.consumer.into(),
             partition,
         };
         let mut t = md
@@ -1674,7 +2775,7 @@ impl CommittedFeed {
                 let Ok(partition) = u16::try_from(j.input_partition) else {
                     continue;
                 };
-                if j.hook != HOOK || p.len() >= PENDING_CAP {
+                if j.hook != self.kind.hook || p.len() >= PENDING_CAP {
                     continue;
                 }
                 if let std::collections::hash_map::Entry::Vacant(v) =
@@ -1726,7 +2827,7 @@ impl CommittedFeed {
         run: &mut FeedRun,
     ) -> Result<Drained, NvStxError> {
         let ck = OutboxConsumerKey {
-            consumer_id: CONSUMER.into(),
+            consumer_id: self.kind.consumer.into(),
             partition,
         };
         // step 1: read, then roll back; no transaction is open while the observer runs
@@ -1738,13 +2839,13 @@ impl CommittedFeed {
         } else {
             Serves::One(self.deliver.package())
         };
-        let page = read_page(&mut t, &ck, partition, serves, ns.1).await;
+        let page = read_page(&mut t, &ck, partition, serves, ns.1, self.kind).await;
         // S3.4: under a grant a full page with no object.committed event looks ahead in the same read for one; the
         // bucket is this namespace's own, read from its outbox under the page's FeedDelivery scope
         let ahead = match &page {
             Ok(p) if bucket.is_none() && p.first_bucket.is_none() && p.full => {
                 // from the last order the page's read covered (its other classes included)
-                Some(bucket_ahead(&mut t, partition, p.through).await)
+                Some(bucket_ahead(&mut t, partition, p.through, self.kind.class).await)
             }
             _ => None,
         };
@@ -1784,6 +2885,20 @@ impl CommittedFeed {
         let mut again = Vec::new();
         for (i, (order, ev)) in events.iter().enumerate() {
             let Some((plan, ev)) = ev else { continue };
+            // (S3.9 slice 5b, SEAM-03 nv-stx5's condition 2) the job.requested feed acknowledges an event once its job
+            // row is committed; the job is delivered from that row ([`Self::deliver_owed`]), never at its finish
+            if self.acks_at_enqueue() {
+                if self
+                    .enqueue_requested(md, scope, bucket, ns, partition, *order, ev)
+                    .await
+                {
+                    run.enqueued = run.enqueued.saturating_add(1);
+                    continue;
+                }
+                stopped = Some(i);
+                last = order.saturating_sub(1);
+                break;
+            }
             match self
                 .deliver_job(
                     md,
@@ -1856,7 +2971,10 @@ impl CommittedFeed {
         // once that commits are the settled events' jobs forgotten
         if last > acked {
             self.advance(md, scope, bucket, &ck, acked, last).await?;
-            if let Ok(mut p) = self.pending.lock() {
+            // (S3.9 slice 5b) an acknowledged request's job stays owed until it settles
+            if !self.acks_at_enqueue()
+                && let Ok(mut p) = self.pending.lock()
+            {
                 p.retain(|&(n, q, o), _| !(n == ns && q == partition && o > acked && o <= last));
             }
         }
@@ -1912,9 +3030,11 @@ impl CommittedFeed {
                 ck,
                 &OutboxConsumer {
                     bytes_acked: None,
-                    consumer_id: CONSUMER.into(),
-                    mandatory: false,
-                    class_filter: vec![EventClass::ObjectCommitted.as_str().into()],
+                    consumer_id: self.kind.consumer.into(),
+                    // (S3.9 slice 5b) the job.requested feed runs only with its switch on, and then holds the trim of
+                    // its class (`reclaim::REQUESTED_HELD`)
+                    mandatory: self.acks_at_enqueue(),
+                    class_filter: vec![self.kind.class.as_str().into()],
                     max_evidence_version: 0,
                     acked_order: to,
                     consumer_fence: fence,
@@ -1934,7 +3054,7 @@ impl CommittedFeed {
             commit_id: mint_bytes::<CommitKind>()?.to_vec(),
             outcome: MarkerOutcome::Committed as i32,
             bucket_id: bucket.as_bytes().to_vec(),
-            key: MARKER_KEY.to_vec(),
+            key: self.kind.marker.to_vec(),
             generation: mint_bytes::<InternalGenerationKind>()?.to_vec(),
             expires_after_ns: 0,
         };
@@ -1981,21 +3101,18 @@ async fn bucket_ahead<T: GuardedTxn + Send>(
     t: &mut T,
     partition: u16,
     mut after: u64,
+    class: EventClass,
 ) -> Result<Ahead, NvStxError> {
     for _ in 0..LOOKAHEAD_PAGES {
         // SEAM-03 INV-MD-31: the same class-filtered read as the page's own; the other classes are passed unseen
         let rows = t
-            .outbox_class_after(
-                partition,
-                after,
-                MAX_OUTBOX_READ,
-                EventClass::ObjectCommitted,
-            )
+            .outbox_class_after(partition, after, MAX_OUTBOX_READ, class)
             .await?;
         if let Some(c) = rows
             .events
             .iter()
-            .find_map(|(_, ev)| Committed::decode(&ev.data))
+            .filter(|(_, ev)| of_class(ev, class))
+            .find_map(|(_, ev)| source_of(class, &ev.data).map(|(c, _)| c))
         {
             return Ok(Ahead::Bucket(c.bucket));
         }
@@ -2005,6 +3122,149 @@ async fn bucket_ahead<T: GuardedTxn + Send>(
         after = rows.through;
     }
     Ok(Ahead::Bound)
+}
+
+/// (S3.9 slice 5b) What [`owed_read`] found for one owed job.
+enum Owed {
+    /// The job has no row.
+    Gone,
+    /// The job already ended (succeeded, dead-letter or cancelled).
+    Ended(JobState),
+    /// The request event the job names is no longer in the outbox: the retention trim passed it.
+    Trimmed,
+    /// The job row and the event at its position do not name each other.
+    Mismatch,
+    /// The event to deliver the job with, and its bucket's binding plan; (S3.9 slice 5b B2) for a `job.requested` job
+    /// also the event's outbox key and its decoded request (source and binding), the mint's pins.
+    Event(
+        Plan,
+        Box<CommittedEvent>,
+        Option<Box<(OutboxEventKey, super::requested_event::RequestedEvent)>>,
+    ),
+}
+
+/// (S3.9 slice 5b) The owed `job` of a feed of `kind` and the request event at `order` of `partition` it names, read
+/// together in `t` (one snapshot). One event backs one job (SEAM-14, nv-stx7's condition 3): the event must be of the
+/// feed's class with a valid binding, at exactly the job's input position, and its request CommitId must be both the job's
+/// ID and its recorded input commit; anything else is [`Owed::Mismatch`]. An event gone from that position is
+/// [`Owed::Trimmed`] (only the retention trim deletes an outbox event).
+async fn owed_read<T: GuardedTxn + Send>(
+    t: &mut T,
+    job: nv_stx_types::id::JobId,
+    partition: u16,
+    order: u64,
+    package: Option<[u8; 32]>,
+    namespace: [u8; 16],
+    kind: FeedKind,
+) -> Result<Owed, NvStxError> {
+    use nv_stx_metadata::authority::JobKey;
+    use nv_stx_metadata::records::job::Job;
+    let Some(row) = t.get::<Job>(&JobKey { job }).await? else {
+        return Ok(Owed::Gone);
+    };
+    let row = row.record;
+    if let Some(s @ (JobState::Succeeded | JobState::DeadLetter | JobState::Cancelled)) =
+        row.job_state()
+    {
+        return Ok(Owed::Ended(s));
+    }
+    let Some((key, ev)) = t
+        .outbox_from(partition, order.max(1), 1)
+        .await?
+        .into_iter()
+        .find(|(k, _)| k.commit_order == order)
+    else {
+        return Ok(Owed::Trimmed);
+    };
+    let commit = source_of(kind.class, &ev.data).map(|(c, _)| *c.commit_id.as_bytes());
+    let names_it = of_class(&ev, kind.class)
+        && row.hook == kind.hook
+        && row.input_partition == u32::from(partition)
+        && row.input_order == order
+        && commit.is_some_and(|c| c == *job.as_bytes() && row.input_commit_id == c);
+    if !names_it {
+        return Ok(Owed::Mismatch);
+    }
+    let got = delivery_of(
+        t,
+        partition,
+        order,
+        &ev,
+        Serves::One(package),
+        namespace,
+        kind,
+        &mut PageReads::default(),
+    )
+    .await?;
+    // S3.9 slice 5b B2: the request's own key and binding, the mint's pins (a requested event without them names none)
+    let request = (kind.class == EventClass::JobRequested)
+        .then(|| super::requested_event::RequestedEvent::decode(&ev.data))
+        .flatten()
+        .map(|r| Box::new((key, r)));
+    Ok(got.map_or(Owed::Mismatch, |(plan, e)| {
+        Owed::Event(plan, Box::new(e), request)
+    }))
+}
+
+/// (S3.7 task 4a; SEAM-14 condition 2: never a principal) The storage instance a job's audit event names as its source:
+/// the live context's issuer, or the grant's minter.
+fn audit_node(auth: &FeedAuthority) -> AuditNode {
+    AuditNode(match auth {
+        FeedAuthority::Live { ctx, .. } => ctx.issuer().node,
+        FeedAuthority::Grant(g) => g.minted_by().node,
+    })
+}
+
+/// (S3.9 slice 5b) Replays the dead-letter `job` (row `j`) of a feed of `kind`, at `partition`: its request event is
+/// read first, under `scope`; one the retention trim removed refuses the replay with `MD_FEED_GAP` and nothing written
+/// (never a rebuild of the event, never a replay without it); otherwise the job is queued again
+/// ([`super::jobs::Jobs::replay`]), its commit's marker naming the event's bucket.
+async fn replay_requested<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    jobs: &Jobs,
+    job: nv_stx_types::id::JobId,
+    j: &nv_stx_metadata::records::job::Job,
+    partition: u16,
+    (kind, node): (FeedKind, AuditNode),
+) -> Result<(), NvStxError> {
+    let mut t = md
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let read = t.outbox_from(partition, j.input_order.max(1), 1).await;
+    let _ = t.rollback().await;
+    let Some((_, ev)) = read?
+        .into_iter()
+        .find(|(k, _)| k.commit_order == j.input_order)
+    else {
+        return Err(NvStxError::builder(nv_stx_errors::md::MD_FEED_GAP).build());
+    };
+    // an event that is not this job's request is never replayed (its delivery would refuse it: `owed_read`)
+    let bucket = Some(&ev)
+        .filter(|ev| of_class(ev, kind.class))
+        .and_then(|ev| source_of(kind.class, &ev.data))
+        .map(|(c, _)| c.bucket)
+        .ok_or_else(|| internal("a dead-letter's position holds no request event of its class"))?;
+    jobs.replay(md, scope, bucket, job, node).await
+}
+
+/// (S3.9 slice 5a) Whether `ev`'s `type` names exactly `class` (a feed decodes only its own class's events).
+fn of_class(ev: &OutboxEvent, class: EventClass) -> bool {
+    class_of(&ev.r#type) == Some(class)
+}
+
+/// (S3.9 slice 5) The source version `data` names for a feed of `class`: an `object.committed` event's payload, or a
+/// `job.requested` event's source with the POST decision's binding (`super::requested_event`). A requested event without
+/// a valid binding names nothing (nv-stx7's condition 2: never run unbound).
+fn source_of(
+    class: EventClass,
+    data: &[u8],
+) -> Option<(Committed, Option<super::requested_event::JobBinding>)> {
+    if class == EventClass::JobRequested {
+        super::requested_event::RequestedEvent::decode(data).map(|r| (r.source, Some(r.binding)))
+    } else {
+        Committed::decode(data).map(|c| (c, None))
+    }
 }
 
 /// One page read in step 1: the cursor, each `object.committed` event's commit order with its bucket's binding plan
@@ -2022,6 +3282,127 @@ struct Page {
     first_bucket: Option<BucketId>,
 }
 
+/// What one read transaction already read for its events: each bucket's name and binding plan, read once.
+#[derive(Default)]
+struct PageReads {
+    names: HashMap<[u8; 16], Vec<u8>>,
+    plans: HashMap<[u8; 16], (Plan, Option<Arc<Bound>>)>,
+}
+
+/// The delivery of the outbox event `ev` at `order` of `partition` for a feed of `kind`, read in `t`: its bucket's
+/// binding plan and the [`CommittedEvent`] the observer receives, or `None` for an event the feed consumes unseen
+/// (another class, a derived output, a payload that does not decode).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the page's transaction, position, event, port release, namespace, kind and per-read cache"
+)]
+async fn delivery_of<T: GuardedTxn + Send>(
+    t: &mut T,
+    partition: u16,
+    order: u64,
+    ev: &OutboxEvent,
+    serves: Serves,
+    namespace: [u8; 16],
+    kind: FeedKind,
+    seen: &mut PageReads,
+) -> Result<Option<(Plan, CommittedEvent)>, NvStxError> {
+    // (S3.9 slice 5a) the class is checked before the shared data shape is decoded: the read is class-filtered, and
+    // this holds without it, so the object.committed feed never delivers a job.requested event, nor the reverse (each
+    // consumes the other's events unseen)
+    if !of_class(ev, kind.class) {
+        return Ok(None);
+    }
+    // WP-D2-05 slice 1 (SEAM-16 INV-EXT-35): an extension's own output never re-triggers the hook. Only a derived
+    // publication writes the v2 origin byte (nothing a client sends reaches it), so a client's object under the
+    // generated prefix is still delivered
+    if Committed::is_derived(&ev.data) {
+        return Ok(None);
+    }
+    let Some((c, _binding)) = source_of(kind.class, &ev.data) else {
+        tracing::warn!(
+            partition,
+            order,
+            "object.committed feed: an event payload does not decode; skipped"
+        );
+        return Ok(None);
+    };
+    let name = match seen.names.get(c.bucket.as_bytes()) {
+        Some(n) => n.clone(),
+        None => {
+            let n = t
+                .get::<BucketRecord>(&BucketRecordKey { bucket: c.bucket })
+                .await?
+                .map_or_else(|| hex(c.bucket.as_bytes()), |b| b.record.name);
+            seen.names.insert(*c.bucket.as_bytes(), n.clone());
+            n
+        }
+    };
+    // part 2: a read failure fails the page, so its events are held and read again (never guessed, INV-EXT-18)
+    let (plan, binding) = match seen.plans.get(c.bucket.as_bytes()) {
+        Some(p) => p.clone(),
+        None => {
+            let (p, b) = match serves {
+                Serves::One(package) => {
+                    committed_plan_in(t, c.bucket, package, kind.hook_code).await?
+                }
+                Serves::Resolved => committed_plan_resolved_in(t, c.bucket, namespace).await?,
+            };
+            let p = (p, b.map(Arc::new));
+            seen.plans.insert(*c.bucket.as_bytes(), p.clone());
+            p
+        }
+    };
+    let version = t
+        .get::<ObjectVersion>(&ObjectVersionKey {
+            bucket: c.bucket,
+            key: c.key.clone(),
+            generation: c.generation,
+        })
+        .await?;
+    // per SEAM-14 §3.16: the version's own owner, the principal whose request published it (never a provider's word)
+    let invoker = version.as_ref().and_then(|v| {
+        <[u8; 16]>::try_from(v.record.owner_principal.as_slice())
+            .ok()
+            .and_then(|p| nv_stx_types::id::PrincipalId::from_bytes(p).ok())
+    });
+    // S3.9 slice 2: the version's place in its key's version order and its public kind, from the row the publication
+    // wrote (the event's own sequence when the row is absent; kind then unknown)
+    let (version_seq, version_kind) = version.as_ref().map_or((c.version_seq, 0), |v| {
+        (
+            v.record.version_seq,
+            u32::try_from(v.record.public_version).unwrap_or(0),
+        )
+    });
+    let (content_type, user_metadata) = version.map_or_else(Default::default, |v| {
+        (
+            v.record.content_type,
+            v.record
+                .user_metadata
+                .into_iter()
+                .map(|e| (e.name, e.value))
+                .collect(),
+        )
+    });
+    Ok(Some((
+        plan,
+        CommittedEvent {
+            operation_id: u128::from_be_bytes(*c.commit_id.as_bytes()),
+            bucket: name,
+            key: c.key.as_bytes().to_vec(),
+            size: c.length,
+            content_type,
+            user_metadata,
+            generation: *c.generation.as_bytes(),
+            bucket_id: c.bucket,
+            binding,
+            namespace,
+            invoker,
+            version_seq,
+            version_kind,
+        },
+    )))
+}
+
 /// Step 1 for `partition`; `serves` is the release the feed's port delivers to (`binding_gate::committed_plan_in`), or
 /// (S4.23 task 5) every release, resolved per binding (`binding_gate::committed_plan_resolved_in`); `namespace` the
 /// namespace whose outbox `t` reads (each event carries it).
@@ -2031,6 +3412,7 @@ async fn read_page<T: GuardedTxn + Send>(
     partition: u16,
     serves: Serves,
     namespace: [u8; 16],
+    kind: FeedKind,
 ) -> Result<Page, NvStxError> {
     let acked = t
         .get::<OutboxConsumer>(ck)
@@ -2044,100 +3426,31 @@ async fn read_page<T: GuardedTxn + Send>(
         partition,
         acked,
         MAX_OUTBOX_READ,
-        EventClass::ObjectCommitted,
+        kind.class,
     )
     .await?;
     let (through, full) = (rows.through, rows.more);
-    let mut names: HashMap<[u8; 16], Vec<u8>> = HashMap::new();
-    let mut plans: HashMap<[u8; 16], (Plan, Option<Arc<Bound>>)> = HashMap::new();
+    let mut seen = PageReads::default();
     let mut events = Vec::with_capacity(rows.events.len());
     let mut times = Vec::with_capacity(rows.events.len());
     let mut first_bucket = None;
     for (k, ev) in rows.events {
         times.push(ev.time_ns);
-        // WP-D2-05 slice 1 (SEAM-16 INV-EXT-35): an extension's own output never re-triggers the hook. Only a derived
-        // publication writes the v2 origin byte (nothing a client sends reaches it), so a client's object under the
-        // generated prefix is still delivered
-        if Committed::is_derived(&ev.data) {
-            events.push((k.commit_order, None));
-            continue;
-        }
-        let Some(c) = Committed::decode(&ev.data) else {
-            tracing::warn!(
-                partition,
-                order = k.commit_order,
-                "object.committed feed: an event payload does not decode; skipped"
-            );
-            events.push((k.commit_order, None));
-            continue;
-        };
-        first_bucket = first_bucket.or(Some(c.bucket));
-        let name = match names.get(c.bucket.as_bytes()) {
-            Some(n) => n.clone(),
-            None => {
-                let n = t
-                    .get::<BucketRecord>(&BucketRecordKey { bucket: c.bucket })
-                    .await?
-                    .map_or_else(|| hex(c.bucket.as_bytes()), |b| b.record.name);
-                names.insert(*c.bucket.as_bytes(), n.clone());
-                n
-            }
-        };
-        // part 2: a read failure fails the page, so its events are held and read again (never guessed, INV-EXT-18)
-        let (plan, binding) = match plans.get(c.bucket.as_bytes()) {
-            Some(p) => p.clone(),
-            None => {
-                let (p, b) = match serves {
-                    Serves::One(package) => committed_plan_in(t, c.bucket, package).await?,
-                    Serves::Resolved => committed_plan_resolved_in(t, c.bucket, namespace).await?,
-                };
-                let p = (p, b.map(Arc::new));
-                plans.insert(*c.bucket.as_bytes(), p.clone());
-                p
-            }
-        };
-        let version = t
-            .get::<ObjectVersion>(&ObjectVersionKey {
-                bucket: c.bucket,
-                key: c.key.clone(),
-                generation: c.generation,
-            })
-            .await?;
-        // per SEAM-14 §3.16: the version's own owner, the principal whose request published it (never a provider's word)
-        let invoker = version.as_ref().and_then(|v| {
-            <[u8; 16]>::try_from(v.record.owner_principal.as_slice())
-                .ok()
-                .and_then(|p| nv_stx_types::id::PrincipalId::from_bytes(p).ok())
-        });
-        let (content_type, user_metadata) = version.map_or_else(Default::default, |v| {
-            (
-                v.record.content_type,
-                v.record
-                    .user_metadata
-                    .into_iter()
-                    .map(|e| (e.name, e.value))
-                    .collect(),
-            )
-        });
-        events.push((
+        let got = delivery_of(
+            t,
+            partition,
             k.commit_order,
-            Some((
-                plan,
-                CommittedEvent {
-                    operation_id: u128::from_be_bytes(*c.commit_id.as_bytes()),
-                    bucket: name,
-                    key: c.key.as_bytes().to_vec(),
-                    size: c.length,
-                    content_type,
-                    user_metadata,
-                    generation: *c.generation.as_bytes(),
-                    bucket_id: c.bucket,
-                    binding,
-                    namespace,
-                    invoker,
-                },
-            )),
-        ));
+            &ev,
+            serves,
+            namespace,
+            kind,
+            &mut seen,
+        )
+        .await?;
+        if let Some((_, e)) = got.as_ref() {
+            first_bucket = first_bucket.or(Some(e.bucket_id));
+        }
+        events.push((k.commit_order, got));
     }
     Ok(Page {
         acked,
@@ -2478,6 +3791,13 @@ impl WorkerDeliver {
         })
     }
 
+    /// (S3.9 slice 5a) This port delivering `kind`'s hook (the `job.requested` feed's: 0x0016) instead of
+    /// `object.committed`; `None` if the catalogue lacks it.
+    pub(crate) fn for_kind(mut self, kind: FeedKind) -> Option<Self> {
+        self.hook = nv_stx_extension_api::hooks::HookId::from_name(kind.hook)?;
+        Some(self)
+    }
+
     /// (S3.2 output methods) This port with the worker's derived output published on `output`'s terms (`[dev_worker]
     /// output_grant`): a job's worker may stage one output under exactly that grant, which the feed then publishes
     /// through its sink. `None` keeps every output call `EXT_UNSUPPORTED`.
@@ -2513,6 +3833,8 @@ impl WorkerDeliver {
             size: ev.size,
             content_type: &ev.content_type,
             user_metadata: &md,
+            version_seq: ev.version_seq,
+            version_kind: ev.version_kind,
         };
         // S4.23 slice 1b: under the bucket's own binding, its worker launched with the binding's settings (`{}` for a
         // configless one); a bucket with no records keeps the port's own key
@@ -2675,6 +3997,29 @@ impl JobLease for OutputLease<'_> {
         self.inner.checkpoint(progress)
     }
 
+    // S3.9 slice 3: the job's source version, read by the feed (the broker checked the call first)
+    fn read_source(&self, offset: u64, len: u32) -> Result<Vec<u8>, ExtError> {
+        self.inner.read_source(offset, len)
+    }
+
+    // S4.24 slice 1: the job's catalog snapshot, read by the feed (the broker checked the call first)
+    fn catalog_open(&self) -> Result<std::time::Duration, ExtError> {
+        self.inner.catalog_open()
+    }
+
+    fn catalog_scan(
+        &self,
+        after: Option<&[u8]>,
+        limit: u32,
+        max_bytes: usize,
+    ) -> Result<CatalogPage, ExtError> {
+        self.inner.catalog_scan(after, limit, max_bytes)
+    }
+
+    fn catalog_close(&self) {
+        self.inner.catalog_close();
+    }
+
     fn output_grant(&self) -> Option<[u8; 16]> {
         self.port.map(|p| *p.grant.as_bytes())
     }
@@ -2800,6 +4145,11 @@ impl Deliver for WorkerDeliver {
     }
 }
 
+// S3.9 slice 5b B2: the requested job's source mint, the one call site of the kernel's mint and of purpose 45
+#[cfg(feature = "dev-gate")]
+pub(crate) mod requested_mint;
+#[cfg(feature = "dev-gate")]
+pub(crate) use requested_mint::MintIdentity;
 // S4.23 task 5 slice 1c: the product port, each event on its own binding's supervised worker
 mod resolver_deliver;
 pub(crate) use resolver_deliver::ResolverDeliver;
@@ -2807,3 +4157,65 @@ pub(crate) use resolver_deliver::ResolverDeliver;
 // the run loop over an in-memory metadata double: deliver, stop and resume, advance the cursor
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod catalog_step_tests {
+    #![allow(clippy::unwrap_used)] // unit tests; SEAM-01 §3.11
+
+    use super::*;
+
+    /// (S4.24 slice 1, the XO's lease condition) A catalog snapshot never outlives its job's lease: its lease is at most
+    /// what a successful heartbeat guarantees of the job's lease (`LEASE_MS - RENEW_MIN_MS`) and at most SEAM-03's hold.
+    #[test]
+    fn s424_the_snapshot_lease_never_outlives_the_job_lease() {
+        let ttl = snapshot_ttl();
+        assert!(ttl <= Duration::from_millis(super::super::jobs::LEASE_MS));
+        assert!(
+            ttl <= Duration::from_millis(
+                super::super::jobs::LEASE_MS - super::super::jobs::RENEW_MIN_MS
+            )
+        );
+        assert!(ttl <= nv_stx_metadata::authority::MAX_SNAPSHOT_HOLD);
+        assert!(ttl > Duration::ZERO);
+    }
+
+    /// (S4.24 slice 1, SEAM-03 owner's condition C2; SEAM-20 owner's conditions 1 and 3) DENY: a scan naming a cursor
+    /// this snapshot never answered (a foreign or forged cursor, or a first page that names one) is `EXT_HANDLE_INVALID`;
+    /// a scan past the snapshot's lease is `ERR_SNAPSHOT_EXPIRED`; the job's lease gone is `ERR_SNAPSHOT_EXPIRED` too,
+    /// never the MD code. ALLOW: the snapshot's own last key, within its lease, may be read.
+    #[test]
+    fn s424_a_scan_needs_the_snapshots_own_cursor_within_its_lease() {
+        let now = Instant::now();
+        let snap = Snapshot {
+            expires: now + Duration::from_secs(10),
+            at: None,
+            last: Some(b"obj-1".to_vec()),
+        };
+        // ALLOW
+        assert_eq!(snap.check(Some(b"obj-1"), now), Ok(()));
+        // DENY: another cursor (another bucket's key, a forged one), or none after a page was answered
+        assert_eq!(
+            snap.check(Some(b"obj-0"), now),
+            Err(ExtError::HandleInvalid)
+        );
+        assert_eq!(snap.check(Some(b"zzz"), now), Err(ExtError::HandleInvalid));
+        assert_eq!(snap.check(None, now), Err(ExtError::HandleInvalid));
+        let fresh = Snapshot {
+            expires: now + Duration::from_secs(10),
+            at: None,
+            last: None,
+        };
+        assert_eq!(fresh.check(None, now), Ok(()));
+        assert_eq!(fresh.check(Some(b"a"), now), Err(ExtError::HandleInvalid));
+        // DENY: past the lease
+        assert_eq!(
+            snap.check(Some(b"obj-1"), now + Duration::from_secs(10)),
+            Err(ExtError::SnapshotExpired)
+        );
+        // DENY: the job's lease gone (the coordinator's MD_LEASE_FENCED) is the snapshot's end
+        let fenced = NvStxError::builder(nv_stx_errors::md::MD_LEASE_FENCED).build();
+        assert_eq!(snapshot_refusal(&fenced), ExtError::SnapshotExpired);
+        let outage = NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE).build();
+        assert_eq!(snapshot_refusal(&outage), ExtError::DependencyUnavailable);
+    }
+}

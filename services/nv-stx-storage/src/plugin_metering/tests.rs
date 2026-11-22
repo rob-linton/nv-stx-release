@@ -163,6 +163,8 @@ fn s34t7_m1_a_metering_table_builds_the_producer_and_a_counted_hook_call_is_seal
         size: 1,
         content_type: b"",
         user_metadata: &[],
+        version_seq: 1,
+        version_kind: 1,
     };
     let hook = HookId::from_name("object.committed").expect("hook");
     // ALLOW: one delivery on the bucket's binding, charged to its bucket
