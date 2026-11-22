@@ -550,3 +550,57 @@ fn s418_t51b_c3_an_export_read_context_is_refused_on_the_put_and_delete_paths() 
         "the request context's DELETE is not refused for its context"
     );
 }
+
+/// S4.10e (nv-stx7's ruling of 22 November 2026; SEAM-15 §6 rows 2-4, SEAM-20 INV-ERR-06): the whole-request key-path
+/// refusal [`key_refusal`] that the PUT's `IssueDekBatch`, the GET's `UnwrapDeks`, `RewrapEnvelopes` and the issuing-key
+/// read all return, over every `KeyStatus` the KMS (or the client role filter, with no `ErrorStatus`) can refuse with.
+/// - DENY: `DENIED_ROLE`, `DENIED_POLICY` and `NAMESPACE_MISMATCH` are `ERR_CONCEALED_DENIED`: kind `permission_denied`,
+///   retry `no`, rendered as S3 `AccessDenied` 403, never a retryable 503.
+/// - PRESERVE: every other status (`UNAVAILABLE`, `OVERLOADED`, `RATE_LIMITED`, `LEASE_UNKNOWN`, `DENIED_ADMISSION`, ...)
+///   and every transport, session or lease fault is still `ERR_DEPENDENCY_UNAVAILABLE` with retry `backoff` (S3 503);
+///   no provider is still `ERR_FEATURE_NOT_INSTALLED`.
+#[test]
+fn s410e_a_kms_policy_deny_is_a_concealed_non_retryable_deny_and_an_outage_still_backs_off() {
+    use nv_stx_errors::map::s3::{S3Resource, to_s3};
+    use nv_stx_errors::{ErrorKind, RetryClass};
+    let deny = [
+        KeyStatus::DeniedRole,
+        KeyStatus::DeniedPolicy,
+        KeyStatus::NamespaceMismatch,
+    ];
+    for status in KeyStatus::ALL {
+        // as the KMS sends it (its ErrorStatus code) and as the client role filter answers (code and retry 0)
+        for (error_code, retry) in [(0, 0), (err::ERR_CONCEALED_DENIED.get(), 1)] {
+            let e = key_refusal(&ClientError::Refused {
+                status,
+                error_code,
+                retry,
+            });
+            let s3 = to_s3(&e, S3Resource::Object);
+            if deny.contains(&status) {
+                assert_eq!(e.code(), err::ERR_CONCEALED_DENIED, "{status:?}");
+                assert_eq!(e.kind(), ErrorKind::PermissionDenied, "{status:?}");
+                assert_eq!(e.retry(), RetryClass::No, "{status:?}");
+                assert_eq!((s3.code, s3.http), ("AccessDenied", 403), "{status:?}");
+            } else {
+                assert_eq!(e.code(), err::ERR_DEPENDENCY_UNAVAILABLE, "{status:?}");
+                assert_eq!(e.retry(), RetryClass::Backoff, "{status:?}");
+                assert_eq!(s3.http, 503, "{status:?}");
+            }
+        }
+    }
+    // PRESERVE: transport, session and lease faults back off; no provider is a missing feature
+    for fault in [
+        ClientError::Io(std::io::Error::from(std::io::ErrorKind::ConnectionRefused)),
+        ClientError::SessionClosed(9),
+        ClientError::Unusable,
+        ClientError::Key(KeyError::AuthorityUnavailable),
+        ClientError::Key(KeyError::LeaseExpired),
+    ] {
+        let e = key_refusal(&fault);
+        assert_eq!(e.code(), err::ERR_DEPENDENCY_UNAVAILABLE, "{fault:?}");
+        assert_eq!(e.retry(), RetryClass::Backoff, "{fault:?}");
+    }
+    let e = key_refusal(&ClientError::Key(KeyError::NotConfigured));
+    assert_eq!(e.code(), err::ERR_FEATURE_NOT_INSTALLED);
+}
