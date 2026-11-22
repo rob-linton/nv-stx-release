@@ -880,7 +880,16 @@ fn mgmt_step_rules_are_enforced() {
         &mgmt_edited("method          = \"POST\"", "method          = \"post\""),
         "unknown variant `post`",
     );
-    for not_v1 in ["/v2/tenants", "v1/tenants", "/dev/v1/x", "/v1/a b"] {
+    for not_v1 in [
+        "/v2/tenants",
+        "v1/tenants",
+        "/dev/v2/x",
+        "/dev/x",
+        "/devv1/x",
+        "dev/v1/x",
+        "/dev/v1/a b",
+        "/v1/a b",
+    ] {
         refused(
             &mgmt_edited(
                 "\"/v1/tenants/{tenant}/plugin-installations\"",
@@ -889,6 +898,17 @@ fn mgmt_step_rules_are_enforced() {
             "is not a `/v1/` route of visible ASCII",
         );
     }
+    // ALLOW (S3.11): the development class may name a route of the PDK console's `/dev/v1` API, placeholders included
+    // (tier B still refuses it: `tier_b_refuses_dev_v1_local_and_failpoints`)
+    let dev = Scenario::parse(&mgmt_edited(
+        "\"/v1/tenants/{tenant}/plugin-installations\"",
+        "\"/dev/v1/sessions/{tenant}/runs\"",
+    ))
+    .unwrap();
+    assert_eq!(
+        dev.steps[0].path.as_deref(),
+        Some("/dev/v1/sessions/{tenant}/runs")
+    );
     refused(
         &mgmt_edited(
             "expect          = { status = 201, json",
