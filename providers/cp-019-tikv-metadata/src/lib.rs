@@ -101,6 +101,9 @@ pub mod backup_snapshot;
 pub mod backup_ticket;
 /// S4.7 (WP-D3-07): a bucket's FolderSecurity `0x40` and SecurityDescriptor `0x41` records, owner-only.
 pub mod folder_admin;
+/// S4.18 T5-2: a namespace import's admission (ImportRecord `0xB0` kind `0x08`, `ImportAdmission` I1-I5) in one
+/// transaction under the destination's `ImportAdmit` scope.
+pub mod import_admit;
 /// S4.21 5a: the writers of the infrastructure ServiceAssignment `0x0E` and TelemetryAssignment `0x11` records
 /// (revision and generation compare-and-set, one transaction each) and the store port they run over.
 pub mod infra_assign;
