@@ -1148,6 +1148,229 @@ fn s418_t41_m3_create_get_abort_through_cp005_and_storage() {
     assert_eq!(fake.audits.borrow().len(), 2);
 }
 
+/// S4.18 T4-2 M3: validate, start and the widened abort end to end, in process, over the same rig as the T4-1c test
+/// above: CP-005's REAL route handlers forward their one inner operation through the agent's binding to storage's REAL
+/// handlers, which re-read the three `NXBK` objects and run the kernel's real V1-V6 check; CP-019 is scripted.
+///
+/// Flow: create → validate (200 validated, the three objects re-read, `bak.restore.validated`) → start (202 staging at
+/// generation "1") → start under a new key (a resume: "2") → GET staging at "2" → abort (200 aborted, the slot freed)
+/// → a second create plans again; and the deny half: another tenant's validate and start are refused by CP-005 with
+/// nothing forwarded and nothing read, and a start relayed inside the validate route is never sent.
+#[test]
+fn s418_t42_m3_validate_start_abort_through_cp005_and_storage() {
+    use crate::scc_metadata::restores::{self, tests as rt};
+    use nv_stx_cp_005_backup::restores as cp005;
+    use nv_stx_cp_005_backup::route::{Forwarded, MetadataForward};
+    use std::cell::RefCell;
+
+    /// The agent's relay of one route's dispatch: only its own inner operation reaches storage.
+    struct Relay<'a> {
+        outer: &'static str,
+        fake: &'a rt::Fake,
+        seen: RefCell<Vec<String>>,
+    }
+    impl MetadataForward for Relay<'_> {
+        fn forward(&self, inner: &DispatchRequest) -> Forwarded {
+            self.seen.borrow_mut().push(inner.operation.clone());
+            if !dispatch::inner_operation_allowed(self.outer, &inner.operation) {
+                return Forwarded::NotSent;
+            }
+            let id = <[u8; 16]>::try_from(inner.request_id.as_slice()).unwrap();
+            let mut e = crate::exec::entropy::OsEntropy::new();
+            let now = 1_800_000_000_000_000_000;
+            let f = self.fake;
+            Forwarded::Answered(match inner.operation.as_str() {
+                dispatch::OPERATION_RESTORE_CREATE => {
+                    restores::create(f, &id, inner, rt::clock(), &mut e, now)
+                }
+                dispatch::OPERATION_RESTORE_GET => restores::get(f, &id, inner, rt::clock()),
+                dispatch::OPERATION_RESTORE_ABORT => {
+                    restores::abort(f, &id, inner, rt::clock(), &mut e, now)
+                }
+                dispatch::OPERATION_RESTORE_VALIDATE => {
+                    restores::validate(f, &id, inner, rt::clock(), &mut e, now)
+                }
+                dispatch::OPERATION_RESTORE_START => {
+                    restores::start(f, &id, inner, rt::clock(), &mut e, now)
+                }
+                _ => return Forwarded::NotSent,
+            })
+        }
+    }
+
+    let op = rt::key();
+    let der = rt::spki(&op);
+    let fake = rt::Fake::new(rt::repository(&op, rt::TENANT));
+    let relay = |outer| Relay {
+        outer,
+        fake: &fake,
+        seen: RefCell::new(Vec::new()),
+    };
+    // the outer dispatch as the agent sends it, under its own key `k` when keyed
+    let outer = |operation: &str, body: String, params: Vec<(&str, String)>, k: Option<u8>| {
+        let mut r = rt::request(operation, body, 0xD1);
+        r.authority = Some(dispatch::AuthorityScope {
+            kind: dispatch::AuthorityKind::Cluster as i32,
+            id: vec![0x0C; 16],
+        });
+        r.path_params = params
+            .into_iter()
+            .map(|(name, value)| dispatch::PathParam {
+                name: name.into(),
+                value,
+            })
+            .collect();
+        match k {
+            // the real CP-019 keys a record by actor and key fingerprint, whatever the operation
+            Some(k) => {
+                let b = r.idempotency.as_mut().unwrap();
+                b.binding_digest = vec![k; 32];
+                b.key_fingerprint = vec![k; 8];
+            }
+            None => r.idempotency = None,
+        }
+        r
+    };
+    let body = format!(
+        r#"{{"policy_id":"{}","selector":{{"latest":{{}}}},"target_mode":"replace","scope":"namespace","trust_anchor":"{}"}}"#,
+        BackupPolicyId::from_bytes(rt::POLICY).unwrap().to_text(),
+        nv_stx_cp_005_backup::trust_anchor::encode(&der),
+    );
+    let on = |operation: &'static str, rd: &str, k: u8| {
+        outer(
+            operation,
+            String::new(),
+            vec![("restore_id", rd.to_owned())],
+            Some(k),
+        )
+    };
+    let json = |r: &dispatch::DispatchResponse| -> serde_json::Value {
+        serde_json::from_slice(&r.body).unwrap()
+    };
+
+    // 1. create: 202 planned
+    let r = relay(dispatch::OPERATION_RESTORES_CREATE);
+    let created = cp005::create(
+        &outer(
+            dispatch::OPERATION_RESTORES_CREATE,
+            body.clone(),
+            vec![],
+            Some(0xC1),
+        ),
+        &r,
+    );
+    assert_eq!(
+        created.status,
+        202,
+        "{}",
+        String::from_utf8_lossy(&created.body)
+    );
+    let rd = json(&created)["restore_id"].as_str().unwrap().to_owned();
+    fake.reads.borrow_mut().clear();
+
+    // DENY: another tenant's validate and start; CP-005 refuses, nothing forwarded, nothing read or written
+    let writes = fake.writes.get();
+    for (route, f) in [
+        (
+            dispatch::OPERATION_RESTORES_VALIDATE,
+            cp005::validate
+                as fn(&DispatchRequest, &dyn MetadataForward) -> dispatch::DispatchResponse,
+        ),
+        (dispatch::OPERATION_RESTORES_START, cp005::start),
+    ] {
+        let r = relay(route);
+        let mut foreign = on(route, &rd, 0x31);
+        foreign.principal.as_mut().unwrap().home_tenant_id = vec![0x12; 16];
+        assert_eq!(f(&foreign, &r).status, 404);
+        assert!(r.seen.borrow().is_empty());
+    }
+    // DENY: a start relayed inside the validate route never reaches storage
+    let r = relay(dispatch::OPERATION_RESTORES_VALIDATE);
+    assert_ne!(
+        cp005::start(&on(dispatch::OPERATION_RESTORES_START, &rd, 0x32), &r).status,
+        202
+    );
+    assert_eq!(*r.seen.borrow(), vec![dispatch::OPERATION_RESTORE_START]);
+    assert!(fake.reads.borrow().is_empty());
+    assert_eq!(fake.writes.get(), writes);
+
+    // 2. validate: 200 validated with its T1 AuditRef, exactly the three objects re-read
+    let r = relay(dispatch::OPERATION_RESTORES_VALIDATE);
+    let v = cp005::validate(&on(dispatch::OPERATION_RESTORES_VALIDATE, &rd, 0x21), &r);
+    assert_eq!(v.status, 200, "{}", String::from_utf8_lossy(&v.body));
+    assert_eq!(*r.seen.borrow(), vec![dispatch::OPERATION_RESTORE_VALIDATE]);
+    assert!(!v.audit_ref.is_empty());
+    assert_eq!(json(&v)["state"], "validated");
+    assert_eq!(json(&v)["stage_generation"], "0");
+    assert_eq!(*fake.reads.borrow(), rt::plan_keys());
+
+    // 3. start: 202 staging at "1"; 4. a new key resumes at "2"
+    let r = relay(dispatch::OPERATION_RESTORES_START);
+    let s1 = cp005::start(&on(dispatch::OPERATION_RESTORES_START, &rd, 0x51), &r);
+    assert_eq!(s1.status, 202, "{}", String::from_utf8_lossy(&s1.body));
+    assert!(!s1.audit_ref.is_empty());
+    assert_eq!(
+        (
+            json(&s1)["state"].as_str(),
+            json(&s1)["stage_generation"].as_str()
+        ),
+        (Some("staging"), Some("1"))
+    );
+    let r = relay(dispatch::OPERATION_RESTORES_START);
+    let s2 = cp005::start(&on(dispatch::OPERATION_RESTORES_START, &rd, 0x52), &r);
+    assert_eq!(s2.status, 202);
+    assert_eq!(json(&s2)["stage_generation"], "2");
+
+    // 5. get: staging at "2"
+    let r = relay(dispatch::OPERATION_RESTORES_GET);
+    let g = cp005::get(
+        &outer(
+            dispatch::OPERATION_RESTORES_GET,
+            String::new(),
+            vec![("restore_id", rd.clone())],
+            None,
+        ),
+        &r,
+    );
+    assert_eq!(g.status, 200);
+    assert_eq!(
+        (
+            json(&g)["state"].as_str(),
+            json(&g)["stage_generation"].as_str()
+        ),
+        (Some("staging"), Some("2"))
+    );
+
+    // 6. abort from Staging: 200 aborted, the namespace's slot freed
+    let r = relay(dispatch::OPERATION_RESTORES_ABORT);
+    let a = cp005::abort(&on(dispatch::OPERATION_RESTORES_ABORT, &rd, 0xE1), &r);
+    assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
+    assert_eq!(json(&a)["state"], "aborted");
+    assert_eq!(*fake.head.borrow(), None);
+
+    // 7. the freed slot takes a second create
+    let r = relay(dispatch::OPERATION_RESTORES_CREATE);
+    let again = cp005::create(
+        &outer(
+            dispatch::OPERATION_RESTORES_CREATE,
+            body,
+            vec![],
+            Some(0xC2),
+        ),
+        &r,
+    );
+    assert_eq!(
+        again.status,
+        202,
+        "{}",
+        String::from_utf8_lossy(&again.body)
+    );
+    assert_eq!(json(&again)["state"], "planned");
+    assert_ne!(json(&again)["restore_id"].as_str(), Some(rd.as_str()));
+    // create, validate, two starts, abort and the second create: one T1 row each
+    assert_eq!(fake.audits.borrow().len(), 6);
+}
+
 // ---- S4.18 T6-1a (WP-D3-18 task 6): CT-BAK-06, CP-005 killed at three points -------------------------------------
 //
 // Each test runs CP-005's REAL provider with the builder's `bak.builder.*` fault points (the `failpoints` feature of the

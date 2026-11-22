@@ -1,6 +1,7 @@
-//! S4.18 T4-1c: storage's answers to CP-005's three restore inner operations (host method 0x0101), each relayed by the
-//! agent only inside its own route (`nv_stx_mgmt_api::dispatch::BOUND_INNER_OPERATIONS`). SEAM-24 §3.14.2: a restore of
-//! one sealed `Full` checkpoint into the same namespace, planned (V1/V2/V4) and recorded, never staged in T4-1.
+//! S4.18 T4-1c and T4-2: storage's answers to CP-005's five restore inner operations (host method 0x0101), each
+//! relayed by the agent only inside its own route (`nv_stx_mgmt_api::dispatch::BOUND_INNER_OPERATIONS`). SEAM-24
+//! §3.14.2: a restore of one sealed `Full` checkpoint into the same namespace, planned (V1/V2/V4), validated (V1-V6)
+//! and started, never staged before T4-3.
 //!
 //! **`metadata.restore.create`** (`POST /v1/namespaces/{namespace_id}/restores`, audit code 149), in this order, each
 //! refusal before anything after it is read or written:
@@ -42,19 +43,41 @@
 //!
 //! **`metadata.restore.abort`** (`POST .../restores/{restore_id}/abort`, audit code 150): the request (fields 4, 9 and
 //! 14), admission and deadline, the owner's read of the restore (concealed otherwise; nothing written), then CP-019's
-//! `abort_restore` in one transaction (`Planned` → `Aborted`, the head cleared, the `bak.restore.aborted` T1 row and the
-//! 0x0B record; a terminal restore `BAK_RESTORE_STATE_CONFLICT`, 409), answered `200` with the restore's view.
+//! `abort_restore` in one transaction (`Planned`, `Validated` or `Staging` → `Aborted`, the head cleared, the
+//! `bak.restore.aborted` T1 row and the 0x0B record; a terminal restore `BAK_RESTORE_STATE_CONFLICT`, 409), answered
+//! `200` with the restore's view.
+//!
+//! **`metadata.restore.validate`** (S4.18 T4-2; `POST .../restores/{restore_id}/validate`, audit code 158), in this
+//! order: the request, the audit boot epoch and storage's own admission (V6, the SEAM-24 owner's ruling R-d: without it
+//! 403 `BAK_TARGET_NOT_ADMITTED`, nothing read or written), the deadline; the owner's read of the restore (concealed
+//! otherwise, nothing read); CP-019's `restore_replay` of the key, so a retried validate answers its first result
+//! before any repository object is read (the T4-1 review's M1); a restore that is not `Planned` is 409; then the same
+//! three objects of the record's repository, read as the create reads them ([`PlanSource`]), the plan re-checked
+//! (V1/V2/V4) and its digest recomputed (a different one: `Failed{BAK_REPOSITORY_INTEGRITY}`), and the kernel's
+//! `check_validation` (V3 profile version and baseline trust class, V5, V6) against the live view's profile; then
+//! CP-019's `validate_restore` (`Validated`, or `Failed{code}` with the head freed, the `bak.restore.validated` or
+//! `.failed` T1 row and the 0x0B record), answered `200` with the restore's view. A read that could not complete
+//! writes nothing (503).
+//!
+//! **`metadata.restore.start`** (S4.18 T4-2; `POST .../restores/{restore_id}/start`, audit code 159): as the abort,
+//! then CP-019's `start_restore` (`Validated` → `Staging` at stage generation 1, `Staging(g)` → `Staging(g + 1)`, the
+//! `bak.restore.started` T1 row and the 0x0B record; another state 409), answered `202` with the restore's view and no
+//! operation (ruling R-h). Nothing is staged before T4-3.
 
 use nv_stx_backup::restore::{
     self as plan, Plan, PlanInput, PlanRefusal, RepositoryObject, Selector, TargetMode,
+    ValidationCode, ValidationInput,
 };
 use nv_stx_backup::verify::{self, TrailerCrypto, TrustAnchor};
 use nv_stx_cp_019_tikv_metadata::lb_adapter::backup_read::{
     PolicyAsk, RestoreAsk, RestoreSourceView,
 };
 use nv_stx_cp_019_tikv_metadata::namespace_profile::ProfileIdempotency;
-use nv_stx_cp_019_tikv_metadata::restore::{AbortedFacts, CreatedFacts, RestoreWritten};
-use nv_stx_errors::{Deadline, ErrorCode, auz, err, io, md};
+use nv_stx_cp_019_tikv_metadata::restore::{
+    AbortedFacts, CODE_REPOSITORY_INTEGRITY, CreatedFacts, RestoreWritten, StartedFacts,
+    ValidateAsk, ValidateOutcome, ValidatedFacts,
+};
+use nv_stx_errors::{Deadline, ErrorCode, auz, bak, err, io, md};
 use nv_stx_metadata::authority::{MdError, OutboxEventDraft};
 use nv_stx_metadata::records::restore::{
     MAX_DEPENDENCIES, MAX_DEPENDENCY_LEN, RestoreDependenciesBody, RestoreRecord,
@@ -67,6 +90,7 @@ use nv_stx_types::id::{
     BackupPolicyId, CheckpointId, CommitId, OutboxEventId, RepositoryId, RequestId, RestoreId,
 };
 use nv_stx_types::principal::{AuthorityScope, PrincipalContext};
+use nv_stx_types::profile::{NamespaceProfileRef, TrustClass};
 
 use super::backups::store_code;
 use super::{Caller, caller_of, chain_scope, deadline_of};
@@ -77,6 +101,10 @@ pub(crate) const CP_005: &str = super::backup_policy::CP_005;
 pub(crate) const ACTION_RESTORES_CREATE: u32 = 149;
 /// The abort route's registry `audit_code`.
 pub(crate) const ACTION_RESTORES_ABORT: u32 = 150;
+/// (S4.18 T4-2) The validate route's registry `audit_code` (xtask audit_codes CODES; the SEAM-24 owner's ruling R-g).
+pub(crate) const ACTION_RESTORES_VALIDATE: u32 = 158;
+/// (S4.18 T4-2) The start route's registry `audit_code`.
+pub(crate) const ACTION_RESTORES_START: u32 = 159;
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -361,6 +389,70 @@ impl RestoreEvent {
         }
     }
 
+    /// The `bak.restore.failed` row of `f` (a create's or, S4.18 T4-2, a validate's).
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL` when the codec refuses the event: nothing commits.
+    fn failed_draft(
+        &self,
+        f: &Failure<'_>,
+        policy_generation: u64,
+    ) -> Result<(OutboxEventDraft, [u8; 16]), MdError> {
+        use nv_stx_telemetry::audit::proto::{
+            self, audit_details::Details, audit_outcome::Outcome,
+        };
+        // SEAM-24 INV-BAK-07: the registered code only (nv-stx's ruling R6), never which part differed
+        self.draft(
+            nv_stx_telemetry::audit::kinds::BAK_RESTORE_FAILED,
+            f.action,
+            f.restore,
+            Outcome::Failed(proto::Failed {
+                error_code: f.code.to_owned(),
+            }),
+            Details::BakRestoreFailed(proto::BakRestoreFailed {
+                common: Some(Self::common(f.operation)),
+                restore_id: f.restore.as_bytes().to_vec(),
+                policy_id: f.policy.as_bytes().to_vec(),
+                seq: f.seq,
+                code: f.code.to_owned(),
+                objects_read: f.objects_read,
+                anchor_fingerprint: f.anchor_fingerprint.to_vec(),
+                key_fingerprint: self.key_fingerprint.to_vec(),
+            }),
+            policy_generation,
+        )
+    }
+
+    /// (S4.18 T4-2) The start's `bak.restore.started` row of `f` (CP-019's `StartAudit`).
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL` when the codec refuses the event: nothing commits.
+    pub(crate) fn start_draft(
+        &self,
+        f: &StartedFacts,
+        policy_generation: u64,
+    ) -> Result<(OutboxEventDraft, [u8; 16]), MdError> {
+        use nv_stx_telemetry::audit::proto::{
+            self, audit_details::Details, audit_outcome::Outcome,
+        };
+        self.draft(
+            nv_stx_telemetry::audit::kinds::BAK_RESTORE_STARTED,
+            ACTION_RESTORES_START,
+            f.restore,
+            Outcome::Succeeded(proto::Succeeded {}),
+            Details::BakRestoreStarted(proto::BakRestoreStarted {
+                common: Some(Self::common(dispatch::OPERATION_RESTORES_START)),
+                restore_id: f.restore.as_bytes().to_vec(),
+                policy_id: f.policy.as_bytes().to_vec(),
+                from_state: u32::try_from(f.from as i32).unwrap_or(0),
+                stage_generation: f.stage_generation.get(),
+                plan_digest: f.plan_digest.to_vec(),
+                key_fingerprint: self.key_fingerprint.to_vec(),
+            }),
+            policy_generation,
+        )
+    }
+
     /// The abort's `bak.restore.aborted` row of `f` (CP-019's `AbortAudit`).
     ///
     /// # Errors
@@ -387,6 +479,84 @@ impl RestoreEvent {
             }),
             policy_generation,
         )
+    }
+}
+
+/// What a `bak.restore.failed` row names (a create's or a validate's).
+struct Failure<'a> {
+    operation: &'static str,
+    action: u32,
+    restore: RestoreId,
+    policy: BackupPolicyId,
+    seq: u64,
+    code: &'a str,
+    objects_read: u32,
+    anchor_fingerprint: [u8; 32],
+}
+
+/// (S4.18 T4-2) What a validate's row carries beside [`RestoreEvent`]: the plan's checkpoint and digest, the profile
+/// version V3 matched, the anchor's fingerprint and the objects read.
+pub(crate) struct ValidateEvent {
+    pub(crate) base: RestoreEvent,
+    checkpoint: CheckpointId,
+    plan_digest: [u8; 32],
+    profile_version: u64,
+    anchor_fingerprint: [u8; 32],
+    objects_read: u32,
+}
+
+impl ValidateEvent {
+    /// The validate's row of `f` (CP-019's `ValidateAudit`): `bak.restore.validated` for a `Validated` record,
+    /// `bak.restore.failed` for a `Failed` one (the kernel's refusal, or CP-019's cross-check).
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL` when the codec refuses the event or `f` is neither: nothing commits.
+    pub(crate) fn draft(
+        &self,
+        f: &ValidatedFacts,
+        policy_generation: u64,
+    ) -> Result<(OutboxEventDraft, [u8; 16]), MdError> {
+        use nv_stx_telemetry::audit::proto::{
+            self, audit_details::Details, audit_outcome::Outcome,
+        };
+        match f.state {
+            // SEAM-24 INV-BAK-10: identifiers and numbers only
+            RestoreRecordState::Validated => self.base.draft(
+                nv_stx_telemetry::audit::kinds::BAK_RESTORE_VALIDATED,
+                ACTION_RESTORES_VALIDATE,
+                f.restore,
+                Outcome::Succeeded(proto::Succeeded {}),
+                Details::BakRestoreValidated(proto::BakRestoreValidated {
+                    common: Some(RestoreEvent::common(dispatch::OPERATION_RESTORES_VALIDATE)),
+                    restore_id: f.restore.as_bytes().to_vec(),
+                    policy_id: f.policy.as_bytes().to_vec(),
+                    seq: f.resolved_seq,
+                    checkpoint_id: self.checkpoint.as_bytes().to_vec(),
+                    plan_digest: self.plan_digest.to_vec(),
+                    profile_version: self.profile_version,
+                    objects_read: self.objects_read,
+                    key_fingerprint: self.base.key_fingerprint.to_vec(),
+                }),
+                policy_generation,
+            ),
+            RestoreRecordState::Failed => self.base.failed_draft(
+                &Failure {
+                    operation: dispatch::OPERATION_RESTORES_VALIDATE,
+                    action: ACTION_RESTORES_VALIDATE,
+                    restore: f.restore,
+                    policy: f.policy,
+                    seq: f.resolved_seq,
+                    code: &f.failure_code,
+                    objects_read: self.objects_read,
+                    anchor_fingerprint: self.anchor_fingerprint,
+                },
+                policy_generation,
+            ),
+            other => {
+                tracing::error!(state = ?other, "SCC restore validate: no audit row for this state");
+                Err(nv_stx_errors::NvStxError::builder(err::ERR_INTERNAL).build())
+            }
+        }
     }
 }
 
@@ -427,24 +597,17 @@ impl CreateEvent {
                 }),
                 policy_generation,
             ),
-            // SEAM-24 INV-BAK-07: the registered code only (nv-stx's ruling R6), never which part differed
-            (RestoreRecordState::Failed, _, _) => self.base.draft(
-                kinds::BAK_RESTORE_FAILED,
-                ACTION_RESTORES_CREATE,
-                f.restore,
-                Outcome::Failed(proto::Failed {
-                    error_code: f.failure_code.clone(),
-                }),
-                Details::BakRestoreFailed(proto::BakRestoreFailed {
-                    common,
-                    restore_id: f.restore.as_bytes().to_vec(),
-                    policy_id: f.policy.as_bytes().to_vec(),
+            (RestoreRecordState::Failed, _, _) => self.base.failed_draft(
+                &Failure {
+                    operation: dispatch::OPERATION_RESTORES_CREATE,
+                    action: ACTION_RESTORES_CREATE,
+                    restore: f.restore,
+                    policy: f.policy,
                     seq: f.resolved_seq,
-                    code: f.failure_code.clone(),
+                    code: &f.failure_code,
                     objects_read: self.objects_read,
-                    anchor_fingerprint: self.anchor_fingerprint.to_vec(),
-                    key_fingerprint: self.base.key_fingerprint.to_vec(),
-                }),
+                    anchor_fingerprint: self.anchor_fingerprint,
+                },
                 policy_generation,
             ),
             _ => {
@@ -506,6 +669,50 @@ pub(crate) trait RestoreOps {
     /// # Errors
     /// The registered code to answer.
     fn restore(&self, ask: &RestoreAsk) -> Result<Option<RestoreRecord>, ErrorCode>;
+    /// (S4.18 T4-2) The target namespace's current security profile and whether this instance's admission verifies
+    /// now, from the kernel's live view (V3 and V6).
+    ///
+    /// # Errors
+    /// The registered code to answer (an unknown namespace is concealed).
+    fn target(&self, scope: NamespaceScope) -> Result<(NamespaceProfileRef, bool), ErrorCode>;
+    /// (S4.18 T4-2) CP-019's `restore_replay` of `idem`'s key under the restore scope, as [`RestoreOps::create`]: the
+    /// first answer when the key was used, before anything else is read.
+    ///
+    /// # Errors
+    /// The grant's or CP-019's error (`ERR_IDEMPOTENCY_KEY_REUSED` for another body under the key).
+    fn replay(
+        &self,
+        scope: NamespaceScope,
+        commit: CommitId,
+        deadline: Deadline,
+        idem: &ProfileIdempotency,
+    ) -> Result<Option<RestoreWritten>, MdError>;
+    /// (S4.18 T4-2) CP-019's `validate_restore` of `ask` in `scope`, as [`RestoreOps::create`].
+    ///
+    /// # Errors
+    /// The grant's or CP-019's error (nothing written).
+    fn validate(
+        &self,
+        scope: NamespaceScope,
+        commit: CommitId,
+        deadline: Deadline,
+        ask: ValidateAsk,
+        idem: &ProfileIdempotency,
+        audit: &ValidateEvent,
+    ) -> Result<RestoreWritten, MdError>;
+    /// (S4.18 T4-2) CP-019's `start_restore` of `restore` in `scope`, as [`RestoreOps::create`].
+    ///
+    /// # Errors
+    /// The grant's or CP-019's error (nothing written).
+    fn start(
+        &self,
+        scope: NamespaceScope,
+        commit: CommitId,
+        deadline: Deadline,
+        restore: RestoreId,
+        idem: &ProfileIdempotency,
+        audit: &RestoreEvent,
+    ) -> Result<RestoreWritten, MdError>;
 }
 
 /// A response with no problem document (the renderer refused even `ERR_INTERNAL`).
@@ -566,15 +773,25 @@ struct Planning {
     objects_read: u32,
 }
 
+/// What a plan reads and checks against (S4.18 T4-2: shared by the create and the validate): the target namespace,
+/// the operator's anchor, the policy's Destination and repository, the caller and the request.
+pub(crate) struct PlanSource<'a> {
+    pub(crate) scope: NamespaceScope,
+    pub(crate) anchor: &'a TrustAnchor,
+    pub(crate) dest_id: [u8; 16],
+    pub(crate) repository: RepositoryId,
+    pub(crate) principal: PrincipalContext,
+    pub(crate) psg: u64,
+    pub(crate) request_id: RequestId,
+}
+
 /// Module docs steps 6 and 7: the three reads and the pure check.
 ///
 /// # Errors
 /// The code of a read that did not complete (nothing is written).
 fn plan_of<O: RestoreOps>(
     ops: &O,
-    input: &CreateInput,
-    principal: PrincipalContext,
-    source: &RestoreSourceView,
+    src: &PlanSource<'_>,
     seq: u64,
     restore: RestoreId,
     deadline: Deadline,
@@ -585,16 +802,16 @@ fn plan_of<O: RestoreOps>(
         tracing::info!(
             restore = %restore.to_text(),
             key,
-            "SCC restore create: reading a repository object for the restore"
+            "SCC restore: reading a repository object for the restore"
         );
         ops.read_object(&ObjectAsk {
-            scope: input.scope,
-            principal,
-            principal_state_generation: input.caller.principal_state_generation,
-            dest_id: source.policy.dest_id,
-            repository: source.policy.repository,
+            scope: src.scope,
+            principal: src.principal,
+            principal_state_generation: src.psg,
+            dest_id: src.dest_id,
+            repository: src.repository,
             key,
-            request_id: input.request_id,
+            request_id: src.request_id,
             deadline,
         })
         .map_err(read_code)
@@ -612,7 +829,7 @@ fn plan_of<O: RestoreOps>(
         });
     };
     // SEAM-24 INV-BAK-24 OD-BAK-11: only a seal under the operator's anchor names the manifest to read
-    let sealed = match plan::read_seal(seq, &seal, &input.anchor, &crypto) {
+    let sealed = match plan::read_seal(seq, &seal, src.anchor, &crypto) {
         Ok(s) => s,
         Err(r) => {
             return Ok(Planning {
@@ -628,10 +845,10 @@ fn plan_of<O: RestoreOps>(
         seal: Some(&seal),
         manifest: manifest.as_deref(),
         descriptor: descriptor.as_deref(),
-        anchor: &input.anchor,
-        tenant: input.scope.tenant,
-        namespace: input.scope.namespace,
-        repository: source.policy.repository,
+        anchor: src.anchor,
+        tenant: src.scope.tenant,
+        namespace: src.scope.namespace,
+        repository: src.repository,
         crypto: &crypto,
     });
     Ok(Planning {
@@ -691,15 +908,8 @@ fn record_of(
             r.state = RestoreRecordState::Failed as i32;
             r.failure_code =
                 nv_stx_kernel::protection::recovery::plan_error_code(refused.code).to_string();
-            // the record's bounds: at most 64 entries, each 1..=128 bytes
             r.dependencies = Some(RestoreDependenciesBody {
-                unsupported_schemas: refused
-                    .unsupported
-                    .iter()
-                    .filter(|u| !u.is_empty())
-                    .map(|u| u.chars().take(MAX_DEPENDENCY_LEN).collect())
-                    .take(MAX_DEPENDENCIES)
-                    .collect(),
+                unsupported_schemas: bounded(&refused.unsupported),
                 ..RestoreDependenciesBody::default()
             });
             (r, None, None)
@@ -756,7 +966,16 @@ pub(crate) fn create<O: RestoreOps>(
         tracing::error!("SCC restore create: the kernel drew no IDs");
         return refusal(err::ERR_INTERNAL, id);
     };
-    let planning = match plan_of(ops, &input, principal, &source, seq, ids.restore, deadline) {
+    let src = PlanSource {
+        scope: input.scope,
+        anchor: &input.anchor,
+        dest_id: source.policy.dest_id,
+        repository: source.policy.repository,
+        principal,
+        psg: input.caller.principal_state_generation,
+        request_id: input.request_id,
+    };
+    let planning = match plan_of(ops, &src, seq, ids.restore, deadline) {
         Ok(p) => p,
         Err(code) => return refusal(code, id),
     };
@@ -932,6 +1151,8 @@ pub(crate) fn view(r: &RestoreRecord) -> Result<serde_json::Value, ErrorCode> {
             "unsupported_schemas": deps.unsupported_schemas,
         },
         "trust_anchor_fingerprint": hex(&r.trust_anchor_sha256),
+        // (S4.18 T4-2) a decimal string: 0 until started, then the generation the last start wrote
+        "stage_generation": r.stage_generation.to_string(),
     });
     if !r.plan_digest.is_empty() {
         v["plan_digest"] = hex(&r.plan_digest).into();
@@ -1072,6 +1293,365 @@ pub(crate) fn abort<O: RestoreOps>(
     }
 }
 
+/// What a validate or a start checked before it reads the restore (as the abort's): the owner's ask, the caller, its
+/// principal, the audit boot epoch and the deadline.
+struct Keyed {
+    ask: RestoreAsk,
+    caller: Caller,
+    principal: PrincipalContext,
+    request_id: RequestId,
+    boot_epoch: u32,
+    deadline: Deadline,
+}
+
+/// The request, the audit boot epoch, the admission (refused with `unadmitted`), the deadline and the concealed
+/// node-authority principal, each refusal before anything is read.
+fn keyed<O: RestoreOps>(
+    ops: &O,
+    id: &[u8; 16],
+    request: &DispatchRequest,
+    clock: std::io::Result<nv_stx_kernel_clock::KernelClockReading>,
+    unadmitted: ErrorCode,
+) -> Result<Keyed, DispatchResponse> {
+    let (ask, caller, principal) = match (
+        restore_ask(request),
+        caller_of(request),
+        cluster_principal(request),
+    ) {
+        (Ok(a), Some(c), Ok(p)) => (a, c, p),
+        (Err(code), _, _) | (_, _, Err(code)) => return Err(refusal(code, id)),
+        (Ok(_), None, _) => return Err(refusal(err::ERR_MALFORMED_MESSAGE, id)),
+    };
+    let Some(request_id) = <[u8; 16]>::try_from(request.request_id.as_slice())
+        .ok()
+        .and_then(|b| RequestId::from_bytes(b).ok())
+    else {
+        return Err(refusal(err::ERR_MALFORMED_MESSAGE, id));
+    };
+    let Some(boot_epoch) = super::boot_epoch_of(ops.boot_epoch()) else {
+        return Err(refusal(err::ERR_DEPENDENCY_UNAVAILABLE, id));
+    };
+    if !ops.admitted() {
+        return Err(refusal(unadmitted, id));
+    }
+    let deadline = deadline_of(request.deadline_unix_ms, clock).map_err(|c| refusal(c, id))?;
+    match (ask, principal) {
+        (Some(ask), Some(principal)) => Ok(Keyed {
+            ask,
+            caller,
+            principal,
+            request_id,
+            boot_epoch,
+            deadline,
+        }),
+        _ => Err(refusal(err::ERR_CONCEALED_NOT_FOUND, id)),
+    }
+}
+
+/// The IDs one validate or start draws from the storage kernel: the CommitId and the audit and outbox event IDs.
+fn draw_event_ids(
+    entropy: &mut impl nv_stx_types::id::IdEntropy,
+) -> Option<(CommitId, [u8; 16], OutboxEventId)> {
+    use nv_stx_kernel::ids::{self, Storage};
+    use nv_stx_types::id::{AuditEventKind, CommitKind, OutboxEventKind};
+    let drawn = (|| {
+        Ok::<_, nv_stx_types::DomainError>((
+            ids::mint::<Storage, CommitKind>(entropy)?,
+            *ids::mint::<Storage, AuditEventKind>(entropy)?.as_bytes(),
+            ids::mint::<Storage, OutboxEventKind>(entropy)?,
+        ))
+    })();
+    drawn.ok()
+}
+
+impl Keyed {
+    fn event(
+        &self,
+        node: [u8; 16],
+        id: &[u8; 16],
+        occurred_unix_ns: i64,
+        ids: (CommitId, [u8; 16], OutboxEventId),
+    ) -> RestoreEvent {
+        RestoreEvent {
+            scope: self.ask.scope,
+            node,
+            boot_epoch: self.boot_epoch,
+            actor: *self.caller.principal.as_bytes(),
+            request_id: *id,
+            occurred_unix_ns,
+            commit: ids.0,
+            key_fingerprint: self.caller.fingerprint,
+            idempotency_digest: self.caller.actor_key_digest,
+            audit_event: ids.1,
+            outbox: ids.2,
+        }
+    }
+
+    fn idem(&self, operation: &str, occurred_unix_ns: i64) -> ProfileIdempotency {
+        ProfileIdempotency {
+            actor: self.caller.principal,
+            key_fingerprint: self.caller.fingerprint,
+            binding_digest: self.caller.digest,
+            operation: operation.into(),
+            committed_unix_ms: occurred_unix_ns.div_euclid(1_000_000).max(1),
+            principal_state_generation: self.caller.principal_state_generation,
+        }
+    }
+}
+
+/// `now`'s view answered with `status` and the T1 row of `w`.
+fn answered(
+    scope: NamespaceScope,
+    now: &RestoreRecord,
+    w: &RestoreWritten,
+    status: u32,
+    id: &[u8; 16],
+) -> DispatchResponse {
+    match view(now) {
+        Ok(v) => DispatchResponse {
+            status,
+            body: v.to_string().into_bytes(),
+            etag_revision: None,
+            audit_ref: audit_ref(scope, w),
+        },
+        Err(code) => refusal(code, id),
+    }
+}
+
+/// The record's bounds on a dependency list: at most 64 entries, each 1..=128 bytes.
+fn bounded(items: &[String]) -> Vec<String> {
+    items
+        .iter()
+        .filter(|u| !u.is_empty())
+        .map(|u| u.chars().take(MAX_DEPENDENCY_LEN).collect())
+        .take(MAX_DEPENDENCIES)
+        .collect()
+}
+
+/// What a planned record names that the validation re-checks: its anchor, plan digest, checkpoint, Destination,
+/// repository and mode.
+struct PlannedFacts {
+    anchor: TrustAnchor,
+    plan_digest: [u8; 32],
+    checkpoint: CheckpointId,
+    dest_id: [u8; 16],
+    repository: RepositoryId,
+    mode: TargetMode,
+}
+
+fn planned_facts(r: &RestoreRecord) -> Option<PlannedFacts> {
+    Some(PlannedFacts {
+        // SEAM-24 INV-BAK-24: the operator's anchor the create recorded, never one the repository names
+        anchor: TrustAnchor::from_spki_der(&r.trust_anchor_spki).ok()?,
+        plan_digest: r.plan_digest.as_slice().try_into().ok()?,
+        checkpoint: id16::<nv_stx_types::id::CheckpointKind>(&r.checkpoint_id)?,
+        dest_id: r.dest_id.as_slice().try_into().ok()?,
+        repository: id16::<nv_stx_types::id::RepositoryKind>(&r.repository_id)?,
+        mode: match r.target_mode {
+            TARGET_REPLACE => TargetMode::Replace,
+            TARGET_ROLLBACK => TargetMode::Rollback,
+            _ => return None,
+        },
+    })
+}
+
+/// (S4.18 T4-2) The whole validate for `request` (module docs), with the kernel clock `clock` and the entropy
+/// `entropy`.
+pub(crate) fn validate<O: RestoreOps>(
+    ops: &O,
+    id: &[u8; 16],
+    request: &DispatchRequest,
+    clock: std::io::Result<nv_stx_kernel_clock::KernelClockReading>,
+    entropy: &mut impl nv_stx_types::id::IdEntropy,
+    occurred_unix_ns: i64,
+) -> DispatchResponse {
+    // SEAM-24 INV-BAK-24: (V6, ruling R-d) an instance without current admission validates nothing: 403, nothing read
+    // or written, the restore stays Planned
+    let k = match keyed(ops, id, request, clock, bak::BAK_TARGET_NOT_ADMITTED) {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    // SEAM-14 INV-AUZ-62: the owner's restore first; anyone else reads and writes nothing (concealed)
+    let held = match ops.restore(&k.ask) {
+        Ok(Some(r)) => r,
+        Ok(None) => return refusal(err::ERR_CONCEALED_NOT_FOUND, id),
+        Err(code) => return refusal(code, id),
+    };
+    let Some(ids) = draw_event_ids(entropy) else {
+        tracing::error!("SCC restore validate: the kernel drew no IDs");
+        return refusal(err::ERR_INTERNAL, id);
+    };
+    let scope = k.ask.scope;
+    let restore = k.ask.restore;
+    let idem = k.idem(dispatch::OPERATION_RESTORES_VALIDATE, occurred_unix_ns);
+    // SEAM-20 INV-ERR-24: a retried validate answers its first result before any repository object is read
+    match ops.replay(scope, ids.0, k.deadline, &idem) {
+        Ok(Some(w)) => return answered(scope, &held, &w, 200, id),
+        Ok(None) => {}
+        Err(e) => return written_refusal(&e, ids.0, id, "validate"),
+    }
+    // SEAM-24 INV-BAK-12: only a Planned restore is validated; nothing is read for another
+    if held.state != RestoreRecordState::Planned as i32 {
+        return refusal(bak::BAK_RESTORE_STATE_CONFLICT, id);
+    }
+    let Some(facts) = planned_facts(&held) else {
+        tracing::error!("SCC restore validate: a planned record breaks its rules");
+        return refusal(err::ERR_INTERNAL, id);
+    };
+    let src = PlanSource {
+        scope,
+        anchor: &facts.anchor,
+        dest_id: facts.dest_id,
+        repository: facts.repository,
+        principal: k.principal,
+        psg: k.caller.principal_state_generation,
+        request_id: k.request_id,
+    };
+    // V1, V2 and V4 again, under current floors: the same three objects
+    let planning = match plan_of(ops, &src, held.resolved_seq, restore, k.deadline) {
+        Ok(p) => p,
+        Err(code) => return refusal(code, id),
+    };
+    let (profile, admitted) = match ops.target(scope) {
+        Ok(t) => t,
+        Err(code) => return refusal(code, id),
+    };
+    let anchor_sha256 = AwsLc.sha256(facts.anchor.spki_der());
+    let outcome = match &planning.outcome {
+        Err(r) => ValidateOutcome::Failed {
+            code: nv_stx_kernel::protection::recovery::plan_error_code(r.code).to_string(),
+            unsupported: bounded(&r.unsupported),
+        },
+        Ok(p) => {
+            let digest = plan::plan_digest(&restore, p, facts.mode, &anchor_sha256, &|b| {
+                AwsLc.sha256(b)
+            });
+            // SEAM-24 INV-BAK-07: a plan that is no longer the one the restore recorded fails V1
+            if digest != facts.plan_digest {
+                ValidateOutcome::Failed {
+                    code: CODE_REPOSITORY_INTEGRITY.to_owned(),
+                    unsupported: Vec::new(),
+                }
+            } else {
+                match plan::check_validation(ValidationInput {
+                    plan: *p,
+                    target_profile_version: profile.profile_version.get(),
+                    target_baseline: profile.trust_class == TrustClass::TrustedInfrastructure,
+                    storage_admitted: admitted,
+                }) {
+                    Ok(()) => ValidateOutcome::Validated,
+                    // SEAM-24 INV-BAK-24: (ruling R-d) admission lost mid-request: 403, nothing written
+                    Err(ValidationCode::TargetNotAdmitted) => {
+                        return refusal(bak::BAK_TARGET_NOT_ADMITTED, id);
+                    }
+                    Err(c) => ValidateOutcome::Failed {
+                        code: nv_stx_kernel::protection::recovery::validation_error_code(c)
+                            .to_string(),
+                        unsupported: Vec::new(),
+                    },
+                }
+            }
+        }
+    };
+    if let ValidateOutcome::Failed { code, .. } = &outcome {
+        tracing::info!(
+            restore = %restore.to_text(),
+            code = code.as_str(),
+            "SCC restore validate: the validation was refused; the restore is recorded failed"
+        );
+    }
+    let event = ValidateEvent {
+        base: k.event(ops.node(), id, occurred_unix_ns, ids),
+        checkpoint: facts.checkpoint,
+        plan_digest: facts.plan_digest,
+        profile_version: profile.profile_version.get(),
+        anchor_fingerprint: anchor_sha256,
+        objects_read: planning.objects_read,
+    };
+    let ask = ValidateAsk {
+        restore,
+        plan_digest: facts.plan_digest,
+        outcome: outcome.clone(),
+    };
+    match ops.validate(scope, ids.0, k.deadline, ask, &idem, &event) {
+        Ok(w) if w.replayed => match ops.restore(&k.ask) {
+            Ok(Some(now)) => answered(scope, &now, &w, 200, id),
+            Ok(None) => refusal(err::ERR_CONCEALED_NOT_FOUND, id),
+            Err(code) => refusal(code, id),
+        },
+        Ok(w) => {
+            let mut now = held;
+            now.state = w.state as i32;
+            if w.state == RestoreRecordState::Failed {
+                // CP-019 writes the caller's code, or its own cross-check's
+                let (code, unsupported) = match outcome {
+                    ValidateOutcome::Failed { code, unsupported } => (code, unsupported),
+                    ValidateOutcome::Validated => {
+                        (CODE_REPOSITORY_INTEGRITY.to_owned(), Vec::new())
+                    }
+                };
+                now.failure_code = code;
+                if !unsupported.is_empty() {
+                    now.dependencies
+                        .get_or_insert_with(Default::default)
+                        .unsupported_schemas = unsupported;
+                }
+            }
+            tracing::info!(
+                restore = %w.restore.to_text(),
+                state = ?w.state,
+                audit.partition = w.audit.partition,
+                audit.commit_order = w.audit.commit_order,
+                "SCC restore validate: the restore is recorded with its T1 row and idempotency record"
+            );
+            answered(scope, &now, &w, 200, id)
+        }
+        Err(e) => written_refusal(&e, ids.0, id, "validate"),
+    }
+}
+
+/// (S4.18 T4-2) The whole start for `request` (module docs), with the kernel clock `clock` and the entropy `entropy`.
+pub(crate) fn start<O: RestoreOps>(
+    ops: &O,
+    id: &[u8; 16],
+    request: &DispatchRequest,
+    clock: std::io::Result<nv_stx_kernel_clock::KernelClockReading>,
+    entropy: &mut impl nv_stx_types::id::IdEntropy,
+    occurred_unix_ns: i64,
+) -> DispatchResponse {
+    let k = match keyed(ops, id, request, clock, err::ERR_DEPENDENCY_UNAVAILABLE) {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    // SEAM-14 INV-AUZ-62: the owner's restore first; anyone else writes nothing (concealed)
+    let held = match ops.restore(&k.ask) {
+        Ok(Some(r)) => r,
+        Ok(None) => return refusal(err::ERR_CONCEALED_NOT_FOUND, id),
+        Err(code) => return refusal(code, id),
+    };
+    let Some(ids) = draw_event_ids(entropy) else {
+        tracing::error!("SCC restore start: the kernel drew no IDs");
+        return refusal(err::ERR_INTERNAL, id);
+    };
+    let event = k.event(ops.node(), id, occurred_unix_ns, ids);
+    let idem = k.idem(dispatch::OPERATION_RESTORES_START, occurred_unix_ns);
+    match ops.start(k.ask.scope, ids.0, k.deadline, k.ask.restore, &idem, &event) {
+        Ok(w) => {
+            let mut now = held;
+            now.state = w.state as i32;
+            now.stage_generation = w.stage_generation;
+            tracing::info!(
+                restore = %w.restore.to_text(),
+                stage_generation = w.stage_generation,
+                replayed = w.replayed,
+                "SCC restore start: the restore is staging with its T1 row and idempotency record"
+            );
+            answered(k.ask.scope, &now, &w, 202, id)
+        }
+        Err(e) => written_refusal(&e, ids.0, id, "start"),
+    }
+}
+
 impl super::ProductHandler {
     /// The `RestoreAdmin` scope of `scope` from the kernel's grant on the live view, and the namespace's policy
     /// generation (the audit draft's).
@@ -1134,6 +1714,38 @@ impl super::ProductHandler {
     /// (S4.18 T4-1c) The admitted `metadata.restore.get` (module docs).
     pub(crate) fn restore_get(&self, id: &[u8; 16], request: &DispatchRequest) -> DispatchResponse {
         get(self, id, request, nv_stx_kernel_clock::read())
+    }
+
+    /// (S4.18 T4-2) The admitted `metadata.restore.validate` (module docs).
+    pub(crate) fn restore_validate(
+        &self,
+        id: &[u8; 16],
+        request: &DispatchRequest,
+    ) -> DispatchResponse {
+        validate(
+            self,
+            id,
+            request,
+            nv_stx_kernel_clock::read(),
+            &mut crate::exec::entropy::OsEntropy::new(),
+            crate::exec::audit_s1::wall_ns(),
+        )
+    }
+
+    /// (S4.18 T4-2) The admitted `metadata.restore.start` (module docs).
+    pub(crate) fn restore_start(
+        &self,
+        id: &[u8; 16],
+        request: &DispatchRequest,
+    ) -> DispatchResponse {
+        start(
+            self,
+            id,
+            request,
+            nv_stx_kernel_clock::read(),
+            &mut crate::exec::entropy::OsEntropy::new(),
+            crate::exec::audit_s1::wall_ns(),
+        )
     }
 
     /// (S4.18 T4-1c) The admitted `metadata.restore.abort` (module docs).
@@ -1266,6 +1878,64 @@ impl RestoreOps for super::ProductHandler {
                 ),
             )
             .map_err(|e| store_code(&e))
+    }
+    fn target(&self, scope: NamespaceScope) -> Result<(NamespaceProfileRef, bool), ErrorCode> {
+        let live = self.live(scope)?;
+        // SEAM-13 INV-ID-09: this request's own admission probe (R-d), never the instance's echoed one
+        let admitted = live.admission.is_some();
+        let profile = live
+            .namespace
+            .map(|n| n.profile)
+            .ok_or(err::ERR_CONCEALED_NOT_FOUND)?;
+        Ok((profile, admitted))
+    }
+    fn replay(
+        &self,
+        scope: NamespaceScope,
+        commit: CommitId,
+        deadline: Deadline,
+        idem: &ProfileIdempotency,
+    ) -> Result<Option<RestoreWritten>, MdError> {
+        let (md_scope, _) = self.restore_scope(scope, commit, deadline, idem.actor)?;
+        self.rt
+            .block_on(self.authority.authority().restore_replay(&md_scope, idem))
+    }
+    fn validate(
+        &self,
+        scope: NamespaceScope,
+        commit: CommitId,
+        deadline: Deadline,
+        ask: ValidateAsk,
+        idem: &ProfileIdempotency,
+        audit: &ValidateEvent,
+    ) -> Result<RestoreWritten, MdError> {
+        let (md_scope, policy_generation) =
+            self.restore_scope(scope, commit, deadline, idem.actor)?;
+        self.rt
+            .block_on(self.authority.authority().validate_restore(
+                &md_scope,
+                ask,
+                idem,
+                |f: &ValidatedFacts| audit.draft(f, policy_generation),
+            ))
+    }
+    fn start(
+        &self,
+        scope: NamespaceScope,
+        commit: CommitId,
+        deadline: Deadline,
+        restore: RestoreId,
+        idem: &ProfileIdempotency,
+        audit: &RestoreEvent,
+    ) -> Result<RestoreWritten, MdError> {
+        let (md_scope, policy_generation) =
+            self.restore_scope(scope, commit, deadline, idem.actor)?;
+        self.rt.block_on(self.authority.authority().start_restore(
+            &md_scope,
+            restore,
+            idem,
+            |f: &StartedFacts| audit.start_draft(f, policy_generation),
+        ))
     }
 }
 

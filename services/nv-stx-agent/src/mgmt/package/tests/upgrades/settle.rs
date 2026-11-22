@@ -122,16 +122,16 @@ fn settled_audit(
 }
 
 /// Asserts the newest `dep.upgrade.settled` event settled `id` into `state` with `loaded`, from the system agent with
-/// action 158 and kind 0x000A000D, in the batch of the settling record.
+/// action 160 and kind 0x000A000D, in the batch of the settling record.
 fn assert_settled(h: &Arc<ClaimHost>, id: &str, state: S, loaded: [u8; 32]) {
     use nv_stx_telemetry::audit::proto::actor::Actor as ActorForm;
     let all = settled_audit(h);
     let (seq, e, m) = all.last().expect("a dep.upgrade.settled event");
     assert_eq!(
         (e.kind_code, e.action),
-        (nv_stx_telemetry::audit::kinds::DEP_UPGRADE_SETTLED, 158)
+        (nv_stx_telemetry::audit::kinds::DEP_UPGRADE_SETTLED, 160)
     );
-    assert_eq!((e.kind_code, e.action), (0x000A_000D, 158));
+    assert_eq!((e.kind_code, e.action), (0x000A_000D, 160));
     assert!(
         matches!(e.actor.as_ref().and_then(|a| a.actor.as_ref()), Some(ActorForm::System(s)) if s.service == "agent"),
         "{e:?}"

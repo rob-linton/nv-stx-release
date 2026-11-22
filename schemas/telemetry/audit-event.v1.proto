@@ -312,6 +312,8 @@ message AuditDetails {
     BakRestoreAborted bak_restore_aborted = 589832;                   // 0x00090008, SEAM-24 (S4.18 T4-1c)
     BakRestoreFailed bak_restore_failed = 589833;                     // 0x00090009, SEAM-24 (S4.18 T4-1c)
     BakExportStarted bak_export_started = 589834;                     // 0x0009000A, SEAM-24 (S4.18 T5-1)
+    BakRestoreValidated bak_restore_validated = 589837;               // 0x0009000D, SEAM-24 (S4.18 T4-2)
+    BakRestoreStarted bak_restore_started = 589838;                   // 0x0009000E, SEAM-24 (S4.18 T4-2)
     MgtNamespaceLimitsUpdated mgt_namespace_limits_updated = 458773;  // 0x00070015, SEAM-17 (WP-D3-19 task 2)
     MgtDevFault mgt_dev_fault = 458774;                               // 0x00070016, SEAM-17 (S2.13 PR-3)
     MgtBucketIntegrityUpdated mgt_bucket_integrity_updated = 458775;  // 0x00070017, SEAM-17 (q143 PR 3)
@@ -619,6 +621,34 @@ message BakExportStarted {
   uint32 trust_class = 6;                       // 1 trusted_infrastructure, 2 confidential_namespace
   uint64 snapshot_ts = 7;                       // the export snapshot's PD TSO, >= 1
   bytes key_fingerprint = 8;                    // 8 B: the SEAM-20 key fingerprint, never the Idempotency-Key
+}
+
+// bak.restore.validated (S4.18 T4-2; SEAM-24 §3.14.2, §3.14.3, §3.19): the namespace owner's
+// POST N/restores/{restore_id}/validate re-read the plan's three repository objects, the kernel passed V1-V6 and the
+// record was written Validated in the validate's own transaction (T1). Identifiers and numbers only.
+message BakRestoreValidated {
+  MgtCommon common = 1;                         // required
+  bytes restore_id = 2;                         // 16 B RestoreId, never all zero
+  bytes policy_id = 3;                          // 16 B BackupPolicyId, never all zero
+  uint64 seq = 4;                               // the restore's checkpoint sequence, >= 1
+  bytes checkpoint_id = 5;                      // 16 B CheckpointId the seal names, never all zero
+  bytes plan_digest = 6;                        // 32 B: the plan the restore validated (unchanged since planning)
+  uint64 profile_version = 7;                   // the namespace profile version V3 matched, >= 1
+  uint32 objects_read = 8;                      // repository objects read under the backup-read mint: exactly 3
+  bytes key_fingerprint = 9;                    // 8 B: the SEAM-20 key fingerprint, never the Idempotency-Key
+}
+
+// bak.restore.started (S4.18 T4-2; SEAM-24 §3.14.2, §3.19): the namespace owner's POST N/restores/{restore_id}/start
+// moved a Validated restore to Staging at stage generation 1, or a Staging restore to its next generation (a resume,
+// fencing every staging writer of the old one), in the start's own transaction (T1). Identifiers and numbers only.
+message BakRestoreStarted {
+  MgtCommon common = 1;                         // required
+  bytes restore_id = 2;                         // 16 B RestoreId, never all zero
+  bytes policy_id = 3;                          // 16 B BackupPolicyId, never all zero
+  uint32 from_state = 4;                        // SEAM-24 restore state left: 3 Validated or 4 Staging; 0 invalid
+  uint64 stage_generation = 5;                  // the generation written, >= 1
+  bytes plan_digest = 6;                        // 32 B: the plan staging is bound to
+  bytes key_fingerprint = 7;                    // 8 B: the SEAM-20 key fingerprint, never the Idempotency-Key
 }
 
 // mgt.namespace.limits_updated (WP-D3-19 task 2; SEAM-18 owner ruling of 14 November 2026): a namespace's configured

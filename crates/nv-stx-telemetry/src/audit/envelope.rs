@@ -364,6 +364,8 @@ const DETAILS: Shape = Shape {
         (kinds::BAK_RESTORE_ABORTED, &MGT_MEMBER),
         (kinds::BAK_RESTORE_FAILED, &MGT_MEMBER),
         (kinds::BAK_EXPORT_STARTED, &MGT_MEMBER),
+        (kinds::BAK_RESTORE_VALIDATED, &MGT_MEMBER),
+        (kinds::BAK_RESTORE_STARTED, &MGT_MEMBER),
         (kinds::MGT_NAMESPACE_LIMITS_UPDATED, &MGT_MEMBER),
         (kinds::MGT_DEV_FAULT, &MGT_MEMBER),
         (kinds::MGT_BUCKET_INTEGRITY_UPDATED, &MGT_MEMBER),
@@ -517,6 +519,8 @@ fn member_number(d: &Details) -> u32 {
         Details::BakRestoreAborted(_) => kinds::BAK_RESTORE_ABORTED,
         Details::BakRestoreFailed(_) => kinds::BAK_RESTORE_FAILED,
         Details::BakExportStarted(_) => kinds::BAK_EXPORT_STARTED,
+        Details::BakRestoreValidated(_) => kinds::BAK_RESTORE_VALIDATED,
+        Details::BakRestoreStarted(_) => kinds::BAK_RESTORE_STARTED,
         Details::MgtNamespaceLimitsUpdated(_) => kinds::MGT_NAMESPACE_LIMITS_UPDATED,
         Details::MgtDevFault(_) => kinds::MGT_DEV_FAULT,
         Details::MgtBucketIntegrityUpdated(_) => kinds::MGT_BUCKET_INTEGRITY_UPDATED,
@@ -1738,6 +1742,29 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(m.scope_digest.len() == 32, "details.scope_digest")?;
             ensure(matches!(m.trust_class, 1 | 2), "details.trust_class")?;
             ensure(m.snapshot_ts >= 1, "details.snapshot_ts")?;
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
+        Details::BakRestoreValidated(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-24 INV-BAK-10: identifiers and numbers only; the plan digest, never a trust anchor or object byte
+            ensure(id16(&m.restore_id), "details.restore_id")?;
+            ensure(id16(&m.policy_id), "details.policy_id")?;
+            ensure(m.seq >= 1, "details.seq")?;
+            ensure(id16(&m.checkpoint_id), "details.checkpoint_id")?;
+            ensure(m.plan_digest.len() == 32, "details.plan_digest")?;
+            ensure(m.profile_version >= 1, "details.profile_version")?;
+            // SEAM-24 INV-BAK-10: validation re-reads exactly the plan's seal, manifest and descriptor
+            ensure(m.objects_read == 3, "details.objects_read")?;
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
+        Details::BakRestoreStarted(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-24 INV-BAK-12: a start leaves Validated (3) or Staging (4) only, at a generation >= 1
+            ensure(id16(&m.restore_id), "details.restore_id")?;
+            ensure(id16(&m.policy_id), "details.policy_id")?;
+            ensure(matches!(m.from_state, 3 | 4), "details.from_state")?;
+            ensure(m.stage_generation >= 1, "details.stage_generation")?;
+            ensure(m.plan_digest.len() == 32, "details.plan_digest")?;
             ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
         }
         Details::MgtNamespaceLimitsUpdated(m) => {
