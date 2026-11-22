@@ -54,6 +54,8 @@ pub(crate) enum CallError {
     Deadline,
     /// The session failed mid-call (reset, SESSION_ERROR, GOAWAY, a frame the machine refused).
     Transport,
+    /// The node asked for is the coordinator's own: never a peer, never dialled (S4.32 M1).
+    OwnNode,
 }
 
 /// One Ready C4 session to a peer storage node (the initiator's end).
@@ -81,7 +83,8 @@ pub(crate) trait PeerConnector {
     /// The Ready session to `node`, opened if needed.
     ///
     /// # Errors
-    /// [`CallError::Unreachable`] when it cannot be opened.
+    /// [`CallError::OwnNode`] when `node` is the coordinator's own; [`CallError::Unreachable`] when it cannot be
+    /// opened.
     fn session(&mut self, node: NodeId) -> Result<&mut dyn PeerCall, CallError>;
     /// Forgets the session to `node` (after a transport failure), so the next use dials again.
     fn drop_session(&mut self, node: &NodeId);
@@ -489,7 +492,12 @@ fn attempt(
         Ok(_) => health.on_complete(&node, bytes, elapsed, deadline, now),
         // the coordinator's own input or its kernel's refusal is no fault of the peer, and nothing was sent: a probe
         // the admit took goes back (#3672 review H1), so a half-open breaker never wedges with its probe out
-        Err(StageError::Input(_) | StageError::NeedsS2b | StageError::Mint) => {
+        Err(
+            StageError::Input(_)
+            | StageError::NeedsS2b
+            | StageError::Mint
+            | StageError::Call(CallError::OwnNode),
+        ) => {
             health.release_probe(&node);
             None
         }

@@ -46,10 +46,21 @@ use super::{
     ADMISSION, CLUSTER, Identity, LB_NODE, MEMBER_ID, NOW_MS, NOW_S, STORAGE_NODE, TD, TLS_NB,
     World, adm_uri, at_now, pki, product_ctx_from, uri,
 };
-use crate::acceptor::peer_dial::{DialError, DialIdentity, DialTrust, PeerConn, dial};
+use nv_stx_net::egress::{
+    self, Destination, EgressGrant, EgressOwner, EgressPermit, EgressPolicy, EgressPurpose,
+    ResolvedDestination, ServerIdentity,
+};
+use nv_stx_net::error::NetError;
+use nv_stx_net::plane::NetworkPlane;
+use nv_stx_types::generation::ConfigGeneration;
+
+use crate::acceptor::peer_dial::{
+    DialConnector, DialError, DialIdentity, DialTrust, PeerConn, PeerDirectory, dial,
+};
 use crate::acceptor::storage_peer::{BlockingTarget, StoragePeers};
 use crate::acceptor::{LB_ROLE, STORAGE_ROLE, tcp::TcpAcceptor};
 use crate::exec::audit_sealer::run_tests::{ctx, tid, write_ctx};
+use crate::exec::peer_client::{CallError, PeerConnector};
 use crate::exec::peer_client::{PeerCall, PeerScope, StageError, StageInput, envelope, stage_once};
 use crate::exec::peer_stage::{PeerTarget, StageHost};
 
@@ -62,6 +73,57 @@ const COMMIT: [u8; 16] = [0xC0; 16];
 
 fn node(b: [u8; 16]) -> NodeId {
     NodeId::from_bytes(b).unwrap()
+}
+
+/// Test only: the acceptor listens on 127.0.0.1, which [`egress::ProductionPolicy`] never admits; this policy admits a
+/// loopback address and judges every other one by the production policy unchanged (the lb's bed allowance, here in a
+/// test build only).
+struct LoopbackForTest;
+
+impl EgressPolicy for LoopbackForTest {
+    fn authorize(
+        &self,
+        owner: &EgressOwner,
+        dest: &ResolvedDestination,
+    ) -> Result<EgressPermit, NetError> {
+        if dest.addr().ip().is_loopback() {
+            return Ok(EgressPermit::for_resolved(dest));
+        }
+        egress::ProductionPolicy.authorize(owner, dest)
+    }
+}
+
+/// The E-08 grant of a one-row directory `(n, addr)`.
+fn grant_for(n: NodeId, addr: std::net::SocketAddr) -> EgressGrant {
+    PeerDirectory::new(vec![(n, addr)], ConfigGeneration::FIRST)
+        .grant(&n)
+        .unwrap()
+        .0
+}
+
+/// `dial` of `n` at `addr` under its directory row's E-08 grant, loopback admitted.
+fn dial_at(
+    me: &DialIdentity,
+    n: NodeId,
+    addr: std::net::SocketAddr,
+) -> Result<PeerConn, DialError> {
+    dial(me, n, &grant_for(n, addr), addr, &LoopbackForTest, 10_000)
+}
+
+/// A plain TCP listener that only records whether anything connected (nonblocking: `accept` never waits).
+fn bare_listener() -> (std::net::TcpListener, std::net::SocketAddr) {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.set_nonblocking(true).unwrap();
+    let a = l.local_addr().unwrap();
+    (l, a)
+}
+
+/// No TCP connection ever reached `l` (a completed connect sits in the accept queue before `connect` returns).
+fn assert_never_connected(l: &std::net::TcpListener, what: &str) {
+    match l.accept() {
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+        other => panic!("{what}: the listener saw a connection: {other:?}"),
+    }
 }
 
 /// No pool: every write scope is refused (`IO_ADMISSION_REJECTED`), after the capability verified.
@@ -415,7 +477,7 @@ fn s432_s4_allow_an_admitted_storage_peer_opens_a_c4_session() {
     let (acc, addr) = acceptor(&w, Some(vec![PEER_NODE]), &rt);
     let p = peer(&w, "allow", PEER_NODE, "storage", STORAGE_ROLE);
     let me = dial_identity(&w, &p);
-    let mut conn = dial(&me, node(STORAGE_NODE), addr, 10_000).expect("a Ready C4 session");
+    let mut conn = dial_at(&me, node(STORAGE_NODE), addr).expect("a Ready C4 session");
     assert_eq!(conn.peer_node(), node(STORAGE_NODE));
     let st = envelope(
         &scope(),
@@ -443,7 +505,7 @@ fn s432_s4_allow_an_admitted_storage_peer_opens_a_c4_session() {
     );
     // DENY on the coordinator's side: the address answers as STORAGE_NODE, not the node the directory named
     assert_eq!(
-        dial(&me, node(STRANGER_NODE), addr, 10_000).unwrap_err(),
+        dial_at(&me, node(STRANGER_NODE), addr).unwrap_err(),
         DialError::Identity(IdCode::AdmissionMissing)
     );
     drop(acc);
@@ -461,18 +523,12 @@ fn s432_s4_deny_an_lb_or_unadmitted_peer_cannot_open_a_storage_session() {
     let (acc, addr) = acceptor(&w, Some(vec![PEER_NODE]), &rt);
     let lb = peer(&w, "lb", LB_NODE, "lb", LB_ROLE);
     assert_eq!(
-        dial(&dial_identity(&w, &lb), node(STORAGE_NODE), addr, 10_000).unwrap_err(),
+        dial_at(&dial_identity(&w, &lb), node(STORAGE_NODE), addr).unwrap_err(),
         DialError::Refused(nv_stx_errors::id::ID_ROLE_MISMATCH.get())
     );
     let stranger = peer(&w, "stranger", STRANGER_NODE, "storage", STORAGE_ROLE);
     assert_eq!(
-        dial(
-            &dial_identity(&w, &stranger),
-            node(STORAGE_NODE),
-            addr,
-            10_000
-        )
-        .unwrap_err(),
+        dial_at(&dial_identity(&w, &stranger), node(STORAGE_NODE), addr).unwrap_err(),
         DialError::Refused(nv_stx_errors::id::ID_ADMISSION_MISSING.get())
     );
     drop(acc);
@@ -481,10 +537,165 @@ fn s432_s4_deny_an_lb_or_unadmitted_peer_cannot_open_a_storage_session() {
     let (acc, addr) = acceptor(&w, None, &rt);
     let p = peer(&w, "preserve", PEER_NODE, "storage", STORAGE_ROLE);
     assert_eq!(
-        dial(&dial_identity(&w, &p), node(STORAGE_NODE), addr, 10_000).unwrap_err(),
+        dial_at(&dial_identity(&w, &p), node(STORAGE_NODE), addr).unwrap_err(),
         DialError::Refused(nv_stx_errors::id::ID_ROLE_MISMATCH.get())
     );
     drop(acc);
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
+/// S4.32 S5 prerequisite (the XO's ruling (b) on #3672), SEAM-12 INV-NET-28 DENY: a C4 dial with no E-08 grant
+/// covering its target is refused before any TCP connect, and the listener at the target never sees a connection:
+/// (a) the directory has no row for the node; (b) the grant covers another address than the one dialled; (c) the
+/// production policy refuses the (loopback) address the row names; (d) a grant of another egress row (the lb's E-07)
+/// for the exact address.
+#[test]
+fn s432_c4_dial_without_grant_is_refused() {
+    let w = World::new_tls("s432-egress-deny");
+    let p = peer(&w, "egress-deny", PEER_NODE, "storage", STORAGE_ROLE);
+    let me = dial_identity(&w, &p);
+    let (l, addr) = bare_listener();
+    let (other, other_addr) = bare_listener();
+
+    // (a) no row for STORAGE_NODE (only STRANGER_NODE has one): no grant, no dial
+    let mut c = DialConnector::new(
+        dial_identity(&w, &p),
+        PeerDirectory::new(
+            vec![(node(STRANGER_NODE), other_addr)],
+            ConfigGeneration::FIRST,
+        ),
+        Arc::new(LoopbackForTest),
+        10_000,
+    );
+    assert_eq!(
+        c.session(node(STORAGE_NODE)).err(),
+        Some(CallError::Unreachable)
+    );
+    assert_never_connected(&other, "no row");
+    assert_never_connected(&l, "no row");
+
+    // (b) the grant names `other_addr`; the dial targets `addr`
+    assert_eq!(
+        dial(
+            &me,
+            node(STORAGE_NODE),
+            &grant_for(node(STORAGE_NODE), other_addr),
+            addr,
+            &LoopbackForTest,
+            10_000
+        )
+        .unwrap_err(),
+        DialError::Connect
+    );
+    assert_never_connected(&l, "an address outside the grant");
+    assert_never_connected(&other, "an address outside the grant");
+
+    // (c) the row's grant covers `addr`, but the production policy never admits loopback
+    assert_eq!(
+        dial(
+            &me,
+            node(STORAGE_NODE),
+            &grant_for(node(STORAGE_NODE), addr),
+            addr,
+            &egress::ProductionPolicy,
+            10_000
+        )
+        .unwrap_err(),
+        DialError::Connect
+    );
+    let mut prod = DialConnector::new(
+        dial_identity(&w, &p),
+        PeerDirectory::new(vec![(node(STORAGE_NODE), addr)], ConfigGeneration::FIRST),
+        Arc::new(egress::ProductionPolicy),
+        10_000,
+    );
+    assert_eq!(
+        prod.session(node(STORAGE_NODE)).err(),
+        Some(CallError::Unreachable)
+    );
+    assert_never_connected(&l, "a policy refusal");
+
+    // (d) the exact address, but under the lb's E-07 grant: not a storage E-08 grant
+    let e07 = EgressGrant::new(
+        None,
+        EgressOwner::Lb,
+        EgressPurpose::E07,
+        NetworkPlane::Control,
+        Destination::Addr(addr),
+        ServerIdentity {
+            dns_name: addr.ip().to_string(),
+            trust_anchor: "svc-plane".to_owned(),
+        },
+        ConfigGeneration::FIRST,
+    );
+    assert_eq!(
+        dial(
+            &me,
+            node(STORAGE_NODE),
+            &e07,
+            addr,
+            &LoopbackForTest,
+            10_000
+        )
+        .unwrap_err(),
+        DialError::Connect
+    );
+    assert_never_connected(&l, "another row's grant");
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
+/// S4.32 S5 prerequisite, SEAM-12 INV-NET-28 ALLOW (one input from the DENY: the directory row of the node dialled,
+/// whose grant covers the acceptor's address, under a policy that admits it): the connector dials through the egress
+/// funnel and the C4 session reaches Ready, held to the node dialled, and serves PEER.
+#[test]
+fn s432_c4_granted_dial_connects() {
+    let w = World::new_tls("s432-egress-allow");
+    let rt = rt();
+    let (acc, addr) = acceptor(&w, Some(vec![PEER_NODE]), &rt);
+    let p = peer(&w, "egress-allow", PEER_NODE, "storage", STORAGE_ROLE);
+    let mut c = DialConnector::new(
+        dial_identity(&w, &p),
+        PeerDirectory::new(vec![(node(STORAGE_NODE), addr)], ConfigGeneration::FIRST),
+        Arc::new(LoopbackForTest),
+        10_000,
+    );
+    let conn = c
+        .session(node(STORAGE_NODE))
+        .expect("a Ready C4 session under the row's E-08 grant");
+    assert_eq!(conn.peer_node(), node(STORAGE_NODE));
+    let st = envelope(
+        &scope(),
+        method::STAGE_STATUS,
+        5_000,
+        Req::StageStatus(pp::StageStatus {}),
+    );
+    let r = conn.call(&st, 5_000).unwrap();
+    assert_eq!(r.status, RpcStatus::Ok.to_wire(), "{r:?}");
+    drop(c);
+    drop(acc);
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
+/// S4.32 M1 DENY: a coordinator never dials its own node, even when the directory has a row (and so a grant) for it
+/// and the policy admits the address: the connector answers `CallError::OwnNode` and `dial` `DialError::OwnNode`, and
+/// the listener at the row's address never sees a connection.
+#[test]
+fn s432_c4_dial_to_own_node_is_refused() {
+    let w = World::new_tls("s432-own-node");
+    let p = peer(&w, "own-node", PEER_NODE, "storage", STORAGE_ROLE);
+    let (l, addr) = bare_listener();
+    let mut c = DialConnector::new(
+        dial_identity(&w, &p),
+        PeerDirectory::new(vec![(node(PEER_NODE), addr)], ConfigGeneration::FIRST),
+        Arc::new(LoopbackForTest),
+        10_000,
+    );
+    assert_eq!(c.session(node(PEER_NODE)).err(), Some(CallError::OwnNode));
+    assert_eq!(
+        dial_at(&dial_identity(&w, &p), node(PEER_NODE), addr).unwrap_err(),
+        DialError::OwnNode
+    );
+    assert_never_connected(&l, "this node's own id");
     let _ = std::fs::remove_dir_all(&w.dir);
 }
 
@@ -499,10 +710,10 @@ fn s56_3ar1_deny_a_third_c4_session_from_one_peer_over_the_real_acceptor() {
     let p = peer(&w, "cap", PEER_NODE, "storage", STORAGE_ROLE);
     let me = dial_identity(&w, &p);
     let mut held: Vec<PeerConn> = (0..2)
-        .map(|_| dial(&me, node(STORAGE_NODE), addr, 10_000).expect("within the C4 budget"))
+        .map(|_| dial_at(&me, node(STORAGE_NODE), addr).expect("within the C4 budget"))
         .collect();
     assert_eq!(
-        dial(&me, node(STORAGE_NODE), addr, 10_000).unwrap_err(),
+        dial_at(&me, node(STORAGE_NODE), addr).unwrap_err(),
         DialError::Refused(0),
         "the 3rd C4 session from one peer is closed at HELLO"
     );
@@ -520,7 +731,7 @@ fn s56_3ar1_deny_a_third_c4_session_from_one_peer_over_the_real_acceptor() {
     // the acceptor releases the charge when the session thread sees the close (within its receive slice)
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let again = loop {
-        match dial(&me, node(STORAGE_NODE), addr, 10_000) {
+        match dial_at(&me, node(STORAGE_NODE), addr) {
             Ok(c) => break c,
             Err(e) if std::time::Instant::now() >= deadline => {
                 panic!("the freed C4 slot was never reusable: {e:?}")
