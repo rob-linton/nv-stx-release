@@ -229,6 +229,11 @@ pub const CODES: &[(u32, &str)] = &[
     // (restores, landed) and 151/152 (S4.18 T5 export/import branches) are taken, so 153/154 (scan of 22 November 2026)
     (153, "namespaces.keys.rotate"),
     (154, "namespaces.keys.revoke"),
+    // S4.32 S6r PR C (nv-stx3's SEAM-18 allocation of 22 November 2026): the actions of storage's
+    // top.protection.rows_lost record (services/nv-stx-storage/src/exec/lost_rows/audit.rs `ACTION_ROWS_LOST_RAISED`,
+    // `ACTION_ROWS_LOST_CLEARED`); no route
+    (155, "protection.rows_lost.raised"),
+    (156, "protection.rows_lost.cleared"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

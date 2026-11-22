@@ -39,7 +39,12 @@
 //!   [`RETRY_FAST`] times in a row, then hourly until they are counted or another run counts them. A stale lost count
 //!   and its advisory therefore stay up only until a census of that namespace actually counts.
 //!
-//! LOST is a monitoring signal only. Read only: the census holds snapshots, no transaction, and logs counts and IDs.
+//! - **Audit (PR C, XO ruling option 1).** Each ERROR transition also writes one `top.protection.rows_lost` audit
+//!   record into its namespace's outbox ([`audit`]), in a transaction of its own; a failed write is a WARN and changes
+//!   nothing the census decided.
+//!
+//! LOST is a monitoring signal only. The count itself is read only: the census holds snapshots, no transaction, and
+//! logs counts and IDs.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -974,6 +979,37 @@ async fn mint(
     })
 }
 
+/// S4.32 S6r PR C (XO ruling option 1): one `top.protection.rows_lost` audit record per namespace transition in
+/// `events`, exactly the [`Event::Raised`] and [`Event::Cleared`] the census logs as its ERROR lines (only the owner's
+/// run makes them: no second decision here), each written through `audit` under a grant from `grants`' live view.
+/// A record not written is one WARN naming the namespace and the transition; it changes no count, gauge or advisory
+/// (monitoring signal only). Answers how many records were written.
+pub(crate) async fn audit_transitions(
+    audit: &dyn audit::TransitionAudit,
+    grants: &dyn GrantLive,
+    events: &[Event],
+) -> usize {
+    let mut written = 0;
+    for e in events {
+        let (ns, t) = match e {
+            Event::Raised(ns, _) => (*ns, audit::Transition::Raised),
+            Event::Cleared(ns, _) => (*ns, audit::Transition::Cleared),
+            _ => continue,
+        };
+        match audit.record(grants, ns, t).await {
+            Ok(()) => written += 1,
+            Err(err) => tracing::warn!(
+                tenant = %ns.tenant,
+                namespace = %ns.namespace,
+                transition = t.name(),
+                code = %err.code(),
+                "storage: lost-rows census: the transition's audit record was not written; the count and the advisory stand"
+            ),
+        }
+    }
+    written
+}
+
 /// What the census thread runs over.
 pub(crate) struct Host<S> {
     pub(crate) own: [u8; 16],
@@ -991,6 +1027,8 @@ pub(crate) struct Host<S> {
     /// Below the lease TTL, above its renewal interval.
     pub(crate) probe: Duration,
     pub(crate) rt: tokio::runtime::Handle,
+    /// (PR C) Where each namespace transition's audit record is written.
+    pub(crate) audit: Box<dyn audit::TransitionAudit>,
 }
 
 /// Starts the census thread (`nvstx-lost-rows`), one tick every [`TICK`] for the life of the process.
@@ -1018,6 +1056,9 @@ pub(crate) fn spawn<S: SnapshotSource>(host: Host<S>) {
                 for e in &events {
                     e.emit();
                 }
+                // (PR C) each ERROR transition just logged gets its one audit record
+                host.rt
+                    .block_on(audit_transitions(&*host.audit, &*host.grants, &events));
                 if let Some(t) = total {
                     t.emit();
                 }
@@ -1029,6 +1070,8 @@ pub(crate) fn spawn<S: SnapshotSource>(host: Host<S>) {
         );
     }
 }
+
+pub(crate) mod audit;
 
 #[cfg(test)]
 mod tests;

@@ -3324,6 +3324,14 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
                 // below the lease TTL and above its renewal: a live holder renews between the two reads
                 probe: std::time::Duration::from_millis(u64::from(self.member_lease.1) / 2),
                 rt: self.rt.clone(),
+                // S4.32 S6r PR C: each namespace transition's top.protection.rows_lost record, sealed by this node's
+                // T1 sealer
+                audit: Box::new(super::lost_rows::audit::MdTransitionAudit {
+                    meta: self.meta.clone(),
+                    sealer: Arc::clone(&self.sealer),
+                    node: self.service.issuer.node,
+                    stamp: self.stamp,
+                }),
             });
         }
         // S4.4 slice 2: the scrub, only when `[scrub] bytes_per_s` is above 0 (off by default: no disk reader is added)
