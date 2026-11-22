@@ -604,3 +604,83 @@ fn s410e_a_kms_policy_deny_is_a_concealed_non_retryable_deny_and_an_outage_still
     let e = key_refusal(&ClientError::Key(KeyError::NotConfigured));
     assert_eq!(e.code(), err::ERR_FEATURE_NOT_INSTALLED);
 }
+
+/// S4.10e, nv-stx7's condition 1: a key-path refusal is logged once per (namespace, status) with its count, so a
+/// namespace the KMS never admits or always denies is visible without one line per request.
+/// - Two identical refusals: the first is logged with count 1, the second with count 2 (a power of two); the third is
+///   counted, not logged; the fourth is logged with count 4. Counts 5-7 are quiet, 8 logs.
+/// - A quiet repeat logs again once `REFUSAL_REPEAT` has passed since the last logged one, with its running count.
+/// - Another namespace or another status is its own pair (count 1, logged).
+/// - The map is bounded at `REFUSAL_KEYS` pairs: one more pair starts it over.
+/// - The status of the pair is the KMS's `KeyStatus` name for a refusal, the client-side class otherwise.
+#[test]
+fn s410e_a_key_path_refusal_is_logged_once_per_namespace_and_status_with_a_count() {
+    let log = RefusalLog::default();
+    let a = scope();
+    let mut b = a;
+    b.namespace = tid(0x5B);
+    let t0 = Instant::now();
+    let logged: Vec<Option<u64>> = (0..8).map(|_| log.note(a, "DENIED_ROLE", t0)).collect();
+    assert_eq!(
+        logged,
+        [Some(1), Some(2), None, Some(4), None, None, None, Some(8)]
+    );
+    assert_eq!(
+        log.note(a, "DENIED_ROLE", t0 + REFUSAL_REPEAT),
+        Some(9),
+        "the time bound"
+    );
+    assert_eq!(log.note(a, "DENIED_ROLE", t0 + REFUSAL_REPEAT), None);
+    assert_eq!(log.note(b, "DENIED_ROLE", t0), Some(1), "another namespace");
+    assert_eq!(log.note(a, "UNAVAILABLE", t0), Some(1), "another status");
+    assert_eq!(log.len(), 3);
+    // bounded
+    let full = RefusalLog::default();
+    for n in 0..REFUSAL_KEYS {
+        let mut s = a;
+        s.namespace = nv_stx_types::id::NamespaceId::from_bytes({
+            let mut id = [0x10; 16];
+            id[..8].copy_from_slice(&(n as u64 + 1).to_be_bytes());
+            id
+        })
+        .unwrap();
+        full.note(s, "DENIED_ROLE", t0);
+    }
+    assert_eq!(full.len(), REFUSAL_KEYS);
+    assert_eq!(full.note(b, "DENIED_ROLE", t0), Some(1));
+    assert_eq!(full.len(), 1, "a full map starts over");
+    // the pair's status
+    let refused = |status| ClientError::Refused {
+        status,
+        error_code: 0,
+        retry: 0,
+    };
+    assert_eq!(
+        refusal_status(&refused(KeyStatus::DeniedRole)),
+        "DENIED_ROLE"
+    );
+    assert_eq!(
+        refusal_status(&refused(KeyStatus::DeniedAdmission)),
+        "DENIED_ADMISSION"
+    );
+    assert_eq!(
+        refusal_status(&ClientError::Key(KeyError::AuthorityUnavailable)),
+        "AUTHORITY_UNAVAILABLE"
+    );
+    // the process's log, through the call sites' path: two identical refusals of one fresh namespace count 1 and 2
+    let mut fresh = a;
+    fresh.namespace = tid(0x5C);
+    let e = refused(KeyStatus::DeniedRole);
+    let r = key_refusal(&e);
+    note_refusal(&fresh, "UnwrapDeks", &e, &r);
+    note_refusal(&fresh, "UnwrapDeks", &e, &r);
+    assert_eq!(
+        refusal_log().note(fresh, "DENIED_ROLE", Instant::now()),
+        None,
+        "the third is counted and quiet: the first two were counted"
+    );
+    assert_eq!(
+        refusal_log().note(fresh, "DENIED_ROLE", Instant::now()),
+        Some(4)
+    );
+}

@@ -1377,6 +1377,38 @@ fn cp011_e2e_stripe_descriptor_tag_against_a_real_kms() {
         encode_descriptor(&other, true, Some(&auth)).is_err(),
         "no manifest-auth key for the domain: the write is refused"
     );
+    // S4.10e (the review's MED on the sibling path): the KMS's policy deny of that lease is the concealed,
+    // non-retryable deny on the PUT's tag and on the GET's check, never a retryable 503
+    {
+        use nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth as _;
+        let denied = |e: nv_stx_errors::NvStxError, what: &str| {
+            assert_eq!(e.code(), err::ERR_CONCEALED_DENIED, "{what}: {e:?}");
+            assert_eq!(e.retry(), nv_stx_errors::RetryClass::No, "{what}");
+        };
+        denied(
+            auth.signing_key(&other).unwrap_err(),
+            "the PUT's signing key",
+        );
+        let key = StripeAuthKey {
+            key_id: working,
+            key_version: 1,
+        };
+        denied(
+            auth.verify(&other, &key, b"descriptor", &[0; STRIPE_AUTH_TAG_LEN])
+                .unwrap_err(),
+            "the GET's tag check",
+        );
+        // PRESERVE: the key authority unreachable is still unavailable, with backoff
+        let KeyProviderHandle::Present(p) = crate::cp011::tests::unreachable_keys("s410e-desc")
+        else {
+            unreachable!()
+        };
+        let e = crate::stripe_auth::KmsDescriptorAuth::new(p)
+            .signing_key(&d)
+            .unwrap_err();
+        assert_eq!(e.code(), err::ERR_DEPENDENCY_UNAVAILABLE, "{e:?}");
+        assert_eq!(e.retry(), nv_stx_errors::RetryClass::Backoff);
+    }
     drop(bed);
 
     let (bed, f) = start_bed_with(Some("manifest-auth-revoked"), None);
