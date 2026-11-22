@@ -3342,6 +3342,71 @@ fn s623_majb_c_a_local_write_of_a_held_key_is_refused_503_other_keys_unaffected(
     }
 }
 
+/// S6.23 MAJOR-B (#2997 review M1): a held carrier the publication finds Superseded OUTSIDE the withdrawal (not
+/// release-era: X answered k after its release, so the second pass does not withdraw it) is resolved all the same, and
+/// its key's gate opens. X's fenced first pass holds k (answered at order 2_000, after RELEASE_NS); after the rejoin Y's
+/// newer PUT of k (order 3_000) lands, and the background pass's head read races it (stale: no head), so the
+/// publication's head-age guard answers Superseded. DENY: X's k is never published over Y's. ALLOW: the carrier is
+/// counted superseded, and k leaves X's held set (writes 200 and reads 404 on X, never 503 until a restart).
+#[test]
+fn s623_majb_m1_a_held_carrier_superseded_outside_the_withdrawal_opens_its_key_gate() {
+    use majb::*;
+    let mem = Mem::default();
+    let reader = job_of(meta(BUCKET, b"k", 1, 2_000));
+    let keys = Arc::new(crate::exec::held_keys::HeldKeys::default());
+    mem.fenced.store(true, std::sync::atomic::Ordering::SeqCst);
+    let first = Proc {
+        keys: Some(Arc::clone(&keys)),
+        ..released(&mem, first_pass())
+    };
+    let r = replay(&first, &live(), vec![meta(BUCKET, b"k", 1, 2_000)], 10);
+    assert_eq!(r.held, 1, "{r:?}");
+    assert_eq!(keys.count(), 1, "k held by the first pass");
+    let scope = live().scope;
+    assert_eq!(reads(&keys, &scope, b"k"), 503, "held: 503 on X");
+    assert_eq!(writes(&keys, &put(b"k")), 503, "held: a local PUT 503");
+    // the rejoin: the fence lifts; Y's newer PUT of k lands before the background pass
+    mem.fenced.store(false, std::sync::atomic::Ordering::SeqCst);
+    {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        crate::exec::bench_ack::publish_settled(
+            &Proc::new(&mem),
+            rt.handle(),
+            &job_of(meta(BUCKET, b"k", 9, 3_000)),
+        )
+        .unwrap();
+    }
+    let bg = Proc {
+        keys: Some(Arc::clone(&keys)),
+        stale_head: true,
+        ..released(
+            &mem,
+            Reconcile {
+                background: true,
+                ..second_pass()
+            },
+        )
+    };
+    let r = replay(&bg, &live(), keys.metas_of(&HELD_ALLOCATION), 20);
+    assert_eq!(
+        (r.superseded, r.reconciled_superseded, r.published, r.held),
+        (1, 0, 0, 0),
+        "{r:?}"
+    );
+    // DENY: Y's newer k stays current
+    assert_eq!(object_of(&mem, &reader, b"k"), acked(9), "Y's k stays");
+    // ALLOW: the superseded carrier is resolved, so its key's gate opens
+    assert!(
+        keys.is_empty(),
+        "a superseded held carrier opens its key's gate"
+    );
+    assert_eq!(reads(&keys, &scope, b"k"), 404, "X: no longer held");
+    assert_eq!(writes(&keys, &put(b"k")), 200, "X: a local PUT is served");
+}
+
 /// S6.23 (b2): a TSO at `ms` physical milliseconds (order time `ms` × 10⁶ ns).
 const fn tso_ms(ms: u64) -> u64 {
     ms << 18

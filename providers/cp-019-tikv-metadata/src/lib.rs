@@ -155,6 +155,9 @@ pub mod role_binding_admin;
 pub mod scope_limits;
 /// S4.19 slice (c): a namespace's `/usage` (SEAM-21 §3.20, owner ruling (B)).
 pub mod scope_usage;
+/// S4.10b2-1: one verified key-domain registration's SecurityDomainRegistration `0xC3` row and its T1 audit row, under
+/// the kernel-minted `SecurityDomainRegistrationAdmin` grant scope (purpose 59).
+pub mod security_domain_registration;
 /// S5.8 slice 1 (SEAM-14 part I): a `[System]` evaluate's subject `0x04` and System `0x06` rows, one snapshot, read-only.
 pub mod system_authz;
 /// S4.19 T1 slice 6: a tenant's namespaces and one namespace for a system-role caller storage already authorized, from

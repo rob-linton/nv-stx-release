@@ -1030,6 +1030,13 @@ fn schema_ids_match_the_generated_registry() {
             1u16,
             "UsageCorrection".to_string(),
         ),
+        // S4.10b2-1 (nv-stx's SEAM-03 ruling of 22 November 2026, Q1): the namespace SecurityDomainRegistration body
+        // (security-domain-registration.v1.proto), from its code constant; last because its key-layout row is last
+        ns(
+            0xC3,
+            nv_stx_metadata::records::security_domain_registration::SECURITY_DOMAIN_REGISTRATION_SCHEMA_ID,
+            "SecurityDomainRegistration",
+        ),
     ];
     assert_eq!(listed, want);
     let mut ids: Vec<u16> = listed.iter().map(|r| r.2).collect();

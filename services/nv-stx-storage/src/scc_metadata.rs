@@ -169,6 +169,12 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             key_rewrap::OP_KEY_REWRAP,
         ),
+        // (S4.10b2-1) the record of one KMS-accepted key-domain registration; storage verifies the relayed assertion
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            security_domain_registration::OP_SDR_RECORD,
+        ),
         // (S4.18 B4) the backup-policy create, relayed by CP-005 only
         (
             HOST_METHOD_METADATA_DISPATCH,
@@ -2219,6 +2225,10 @@ impl MetadataHandler for ProductHandler {
             role_binding::OP_ROLE_BINDING_REVOKE => self.role_binding(&id, request, false),
             // (S4.3 slices (a)+(b)) admitted for CP-023 only (`allowed`); the decision is CP-019's
             key_rewrap::OP_KEY_REWRAP => self.key_rewrap(&id, request),
+            // (S4.10b2-1) admitted for CP-023 only (`allowed`); storage checks the relayed evidence before any write
+            security_domain_registration::OP_SDR_RECORD => {
+                self.record_security_domain(&id, request)
+            }
             backup_policy::OP_BACKUP_POLICY_CREATE => self.create_backup_policy(&id, request),
             dispatch::OPERATION_BACKUP_POLICY_GET => self.backup_policy_get(&id, request),
             dispatch::OPERATION_BACKUP_OPEN => self.backup_open(&id, request),
@@ -2578,6 +2588,8 @@ mod tenant_installation;
 mod role_binding;
 // S4.3 slices (a)+(b): the key-rewrap step
 pub(crate) mod key_rewrap;
+// S4.10b2-1: the key-domain registration record (0xC3)
+pub(crate) mod security_domain_registration;
 // WP-D3-19 task 2: the tenant and namespace limits operations
 mod limits;
 // S4.19 T3: the bucket ownership transfer

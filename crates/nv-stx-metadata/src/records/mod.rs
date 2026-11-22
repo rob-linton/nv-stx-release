@@ -63,6 +63,9 @@ pub mod derived_artifact;
 // KMS slice 2e: a namespace's default bucket encryption, NamespaceSecurityProfile 0xC0 (partial v1; pilot schema
 // 0x032D).
 pub mod namespace_security_profile;
+// S4.10b2-1: one (namespace, security domain) key-domain registration, SecurityDomainRegistration 0xC3 (pilot schema
+// 0x0353), and its forwarded dispatch body.
+pub mod security_domain_registration;
 // KMS slice 2e (ii-a2): a cluster-authority management mutation's idempotency record, Idempotency 0x0B (pilot schema
 // 0x032E), written in the mutation's own transaction (SEAM-17 §3.6).
 pub mod idempotency;

@@ -85,6 +85,13 @@
 //! revision read (never inserted, never a plain overwrite), and that namespace's bucket PolicyStripes `0x05` by put
 //! (never a namespace stripe); no range read, no delete.
 //!
+//! (S4.10b2-1; SEAM-03 owner nv-stx's ruling of 22 November 2026, conditions 1-7) [`ScopePurpose::SecurityDomainRegistrationAdmin`]
+//! (purpose 59) reaches its own namespace's SecurityDomainRegistration `0xC3` rows by exact key only (point get, and a
+//! write as insert-if-absent), and outbox partition 0 (OutboxEvent `0x70` insert-if-absent, its OutboxPartitionHead
+//! `0x71` get and compare-and-set) only once this transaction has inserted a `0xC3` row: the record's own T1 audit row.
+//! Every range read, delete, overwrite, marker, other family, partition, namespace and unchecked operation is refused;
+//! its commit is self-marked. No other purpose names `0xC3` at all.
+//!
 //! (S4.18 T2-1b; SEAM-03 owner nv-stx5) [`ScopePurpose::BackupTicket`], CP-019's backup ticket and acceptance: its
 //! namespace's `0xB0` rows of kinds `0x01` (point get only), `0x03` BackupState, `0x04` Checkpoint, `0x0B`
 //! BackupKeyDependency (which the acceptance alone writes, SEAM-24 INV-BAK-28; SEAM-03/SEAM-24 owner ruling of 17
@@ -446,6 +453,7 @@ use crate::authority::FAMILY_RECORD_DIRECTORY;
 use crate::authority::FAMILY_RECORD_OWNER;
 use crate::authority::FAMILY_S3_CREDENTIAL;
 use crate::authority::FAMILY_S3_CREDENTIAL_BY_ID;
+use crate::authority::FAMILY_SECURITY_DOMAIN_REGISTRATION;
 use crate::authority::FAMILY_SESSION;
 use crate::authority::FAMILY_STAGING_LEASE;
 use crate::authority::FAMILY_SUPERSEDING_ENVELOPE;
@@ -620,6 +628,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::ProtectionAudit
             | ScopePurpose::RoleBindingAdmin
             | ScopePurpose::RoleBindingRead
+            | ScopePurpose::SecurityDomainRegistrationAdmin
             | ScopePurpose::SystemInventoryRead
             | ScopePurpose::TenantInventoryRead
             | ScopePurpose::SystemRoleBindingAdmin
@@ -643,13 +652,14 @@ pub fn admin_audit_rights(family: u8, op: FamilyOp) -> bool {
 }
 
 /// The grant-scoped single-namespace mutators that write insert-if-absent: `NamespaceProfileAdmin`, (S4.18 B4)
-/// `BackupPolicyAdmin` and (S3.9 slice 5) `JobRequestAdmin`. `RoleBindingAdmin` has its own put rule (revoke by
-/// compare-and-set), so it is not one.
+/// `BackupPolicyAdmin`, (S3.9 slice 5) `JobRequestAdmin` and (S4.10b2-1) `SecurityDomainRegistrationAdmin`.
+/// `RoleBindingAdmin` has its own put rule (revoke by compare-and-set), so it is not one.
 fn admin_mutator(purpose: ScopePurpose) -> bool {
     matches!(
         purpose,
         ScopePurpose::NamespaceProfileAdmin
             | ScopePurpose::BackupPolicyAdmin
+            | ScopePurpose::SecurityDomainRegistrationAdmin
             | ScopePurpose::JobRequestAdmin
             | ScopePurpose::JobRequestedMint
     )
@@ -702,6 +712,16 @@ pub fn family_admitted(
     op: FamilyOp,
 ) -> bool {
     use FamilyOp::{Delete, Get, Put, Scan};
+    // SEAM-03 INV-MD-02: (S4.10b2-1, nv-stx's condition 6) only purpose 59 writes a SecurityDomainRegistration 0xC3
+    // row; every other purpose, restricted or not, is refused any 0xC3 write, delete or range read (an unrestricted
+    // purpose keeps its point get; a restricted one has none unless its own arm names it)
+    if domain == DomainClass::Namespace
+        && family == FAMILY_SECURITY_DOMAIN_REGISTRATION
+        && purpose != ScopePurpose::SecurityDomainRegistrationAdmin
+        && op != Get
+    {
+        return false;
+    }
     if !restricts(purpose) {
         return true;
     }
@@ -1314,6 +1334,16 @@ pub fn family_admitted(
                 | (FAMILY_OUTBOX_EVENT, Put)
                 | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
         ),
+        // SEAM-03 INV-MD-02: (S4.10b2-1, purpose 59; nv-stx's condition 6) the namespace's own 0xC3 rows by exact key,
+        // point get and a write `ScopeGate::put` narrows to insert-if-absent, and the record's T1 audit row (outbox
+        // partition 0: event insert-if-absent, head compare-and-set), which `ScopeGate::put` admits only after this
+        // transaction's 0xC3 insert; no scan, no delete, no other family
+        ScopePurpose::SecurityDomainRegistrationAdmin => matches!(
+            (family, op),
+            (FAMILY_SECURITY_DOMAIN_REGISTRATION, Get | Put)
+                | (FAMILY_OUTBOX_EVENT, Put)
+                | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
+        ),
         _ => true,
     }
 }
@@ -1341,6 +1371,9 @@ pub struct ScopeGate {
     /// Whether this transaction wrote (put or deleted) a row the gate admitted: a `FeedDelivery` commit writes its
     /// marker only then.
     wrote: bool,
+    /// `SecurityDomainRegistrationAdmin` (S4.10b2-1): whether this transaction inserted a `0xC3` row; its outbox writes
+    /// (the record's T1 audit row) are admitted only after it.
+    sdr_inserted: bool,
     /// `NamespaceProfileAdmin` (KMS 2e (ii-a2)): the key prefix of the scope's own actor's Idempotency `0x0B` rows
     /// (`header ‖ 0x0B ‖ actor_id`); `None` when the scope names no actor, so no `0x0B` row is reachable.
     profile_idem: Option<Vec<u8>>,
@@ -2275,6 +2308,7 @@ impl ScopeGate {
             own_cursor,
             cursors: Vec::new(),
             wrote: false,
+            sdr_inserted: false,
             profile_idem,
             limits_target,
             limits_parent,
@@ -2387,6 +2421,22 @@ impl ScopeGate {
         }
         if self.purpose == ScopePurpose::BindingAdmin {
             return self.binding_key(family, key);
+        }
+        if self.purpose == ScopePurpose::SecurityDomainRegistrationAdmin {
+            // `own_key` already pinned the key to the scope's own namespace header and family
+            let tail = key
+                .get(self.header.len().saturating_add(1)..)
+                .unwrap_or_default();
+            let ok = match family {
+                // SEAM-03 INV-MD-02: (S4.10b2-1, nv-stx's condition 6) one exact 0xC3 key: a 16-byte security domain,
+                // never a prefix or a widened key
+                FAMILY_SECURITY_DOMAIN_REGISTRATION => tail.len() == 16,
+                // SEAM-03 INV-MD-30: the namespace-level partition 0 only: its head, its events
+                FAMILY_OUTBOX_PARTITION_HEAD => tail == PROFILE_PARTITION,
+                FAMILY_OUTBOX_EVENT => tail.len() > 2 && tail.starts_with(&PROFILE_PARTITION),
+                _ => false,
+            };
+            return if ok { Ok(()) } else { Err(violation()) };
         }
         if !owner_checked(self.purpose) {
             return Ok(());
@@ -4331,6 +4381,16 @@ impl ScopeGate {
                 return Err(violation());
             }
         }
+        // SEAM-03 INV-MD-02: (S4.10b2-1, nv-stx's condition 6; nv-stx3's SEAM-18 ruling Q6) the outbox is widened for the
+        // 0xC3 record's own T1 audit row only: an event or head move is admitted only after this transaction inserted
+        // a 0xC3 row (`admin_mutator` already narrowed the insert to expected-absent and the head to compare-and-set)
+        if self.purpose == ScopePurpose::SecurityDomainRegistrationAdmin {
+            if R::FAMILY == FAMILY_SECURITY_DOMAIN_REGISTRATION {
+                self.sdr_inserted = true;
+            } else if !self.sdr_inserted {
+                return Err(violation());
+            }
+        }
         // SEAM-03 INV-MD-02: (q143 PR 3) a bucket record is rewritten only by a compare-and-set at the revision this
         // transaction read, never inserted or plainly overwritten; the idempotency record and the outbox event are
         // inserted, the partition head moves by compare-and-set, the bucket stripes are put
@@ -4686,7 +4746,9 @@ impl ScopeGate {
             // (S6.23 MAJOR-B) the marker write is self-marked: an upsert, re-run after a crash
             | ScopePurpose::HeldKeyMarker
             // (S3.6 slice 1b) and the namespace create's likewise
-            | ScopePurpose::NamespaceCreate => Err(violation()),
+            | ScopePurpose::NamespaceCreate
+            // (S4.10b2-1) the registration record's commit is self-marked (its scope's CommitId)
+            | ScopePurpose::SecurityDomainRegistrationAdmin => Err(violation()),
             ScopePurpose::FeedDelivery
                 if !self.wrote || !matches!(m.key(), PublicationMarkerKey::Standalone { .. }) =>
             {
