@@ -15,6 +15,9 @@
 //!   identity wrote, over std TCP, never the CLI's code (as `tools/nv-stxctl/tests/console_e2e.rs:5-6`).
 //! - **nv-stxctl.** Built once per test binary by [`build_bin`] with the cargo that runs the tests (`$CARGO`), the
 //!   executable taken from cargo's own `compiler-artifact` message. A failed or stalled build PANICS, never a skip.
+//! - **Packages** (S2.19 plan slice 15 part (ii)): the signed generic-host `.nvx` files `nvx_fixture` writes at start
+//!   with ephemeral keys; both trust policies ([`policy_json`]) list those keys, and the package store verifies against
+//!   [`host_facts`].
 //! - **Exit codes** come from `schemas/errors/cli-exit-codes.v1.toml`, parsed here ([`exit_for`]), never literals.
 //!
 //! The temporary directory lives as long as the test binary (the stack is a static) and is not removed.
@@ -46,6 +49,10 @@ pub(crate) const BUILD_TIMEOUT: Duration = Duration::from_secs(900);
 pub(crate) const PW: &str = "correct horse battery staple";
 /// The wall origin the claim hosts are opened at (as the session tests).
 const WALL_ORIGIN_MS: u64 = 1_762_400_000_000;
+/// The trust policies' freshness window starts here, a minute before the wall origin, and lasts a day: the package
+/// store's clock (the wall origin plus the time since it opened) is inside it while the test binary runs (S2.19 plan
+/// slice 15 part (ii): production verification checks it at SEAM-19 §3.15 step 12).
+pub(crate) const FRESH_FROM_S: u64 = WALL_ORIGIN_MS / 1000 - 60;
 /// The staging budget node.toml's `[resources]` declares (and the packages store enforces).
 const STAGING_BUDGET: u64 = 1 << 30;
 /// The trust policy generation in force when the stack starts (`trust update` moves it to the next one).
@@ -138,6 +145,8 @@ pub(crate) struct NodeStack {
     pub(crate) sinks_file: PathBuf,
     /// The policy `trust update` sends: generation [`TRUST_GENERATION`] + 1.
     pub(crate) next_policy: PathBuf,
+    /// The signed generic-host packages (S2.19 plan slice 15 part (ii)), whose ephemeral keys both policies list.
+    pub(crate) nvx: super::nvx_fixture::Fixtures,
 }
 
 impl NodeStack {
@@ -236,6 +245,7 @@ impl NodeStack {
             password_file: dir.join("account-password"),
             sinks_file: dir.join("sinks.json"),
             next_policy: dir.join("policy-next.json"),
+            nvx: super::nvx_fixture::Fixtures::write(&dir.join("nvx")),
             dir,
         };
         std::fs::create_dir_all(stack.dir.join("tokens")).unwrap();
@@ -291,13 +301,17 @@ impl NodeStack {
             ),
         )
         .unwrap();
-        // the trust policy in force, and the next one `trust update` sends
+        // the trust policy in force, and the next one `trust update` sends; both admit the stack's signed packages
         std::fs::write(
             stack.dir.join("trust/policy.json"),
-            policy_json(TRUST_GENERATION),
+            policy_json(TRUST_GENERATION, &stack.nvx),
         )
         .unwrap();
-        std::fs::write(&stack.next_policy, policy_json(TRUST_GENERATION + 1)).unwrap();
+        std::fs::write(
+            &stack.next_policy,
+            policy_json(TRUST_GENERATION + 1, &stack.nvx),
+        )
+        .unwrap();
         (stack.upload_id, stack.op_id) = stack.one_operation();
         tracing::info!(
             elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -460,13 +474,10 @@ pub(crate) fn dev_mode(id: &NodeIdentity, dir: &Path) -> Arc<crate::devmode::Dev
     )
 }
 
-/// The claim host with the stores the node and system verbs read, as `lifecycle/serve.rs` wires them on a generic host.
-fn wired_host(dir: &Path, id: &NodeIdentity) -> Arc<ClaimHost> {
-    use nv_stx_config::bootstrap::{PresetRef, Resources, Topology};
-    use nv_stx_package::DeploymentProfile;
-    use nv_stx_platform::ownership::{Registry, RegistryGuard, m0_baseline};
-    let facts = nv_stx_package::PlatformFacts {
-        deployment_profile: DeploymentProfile::GenericHost,
+/// The generic-host platform facts the stack's package store verifies against (the signed packages target them).
+pub(crate) fn host_facts() -> nv_stx_package::PlatformFacts {
+    nv_stx_package::PlatformFacts {
+        deployment_profile: nv_stx_package::DeploymentProfile::GenericHost,
         host_class: Some("generic-x86_64-nvme".to_owned()),
         triple: "x86_64-unknown-linux-gnu".to_owned(),
         cpu_features: Vec::new(),
@@ -479,7 +490,15 @@ fn wired_host(dir: &Path, id: &NodeIdentity) -> Arc<ClaimHost> {
         installed_abis: BTreeMap::new(),
         installed_dependencies: Vec::new(),
         vendor_linked_dependencies: Vec::new(),
-    };
+    }
+}
+
+/// The claim host with the stores the node and system verbs read, as `lifecycle/serve.rs` wires them on a generic host.
+fn wired_host(dir: &Path, id: &NodeIdentity) -> Arc<ClaimHost> {
+    use nv_stx_config::bootstrap::{PresetRef, Resources, Topology};
+    use nv_stx_package::DeploymentProfile;
+    use nv_stx_platform::ownership::{Registry, RegistryGuard, m0_baseline};
+    let facts = host_facts();
     let packages = dir.join("packages");
     std::fs::create_dir_all(&packages).unwrap();
     std::fs::create_dir_all(dir.join("trust")).unwrap();
@@ -727,13 +746,22 @@ pub(crate) fn tmp_dir(tag: &str) -> PathBuf {
 }
 
 /// An admissible (pre-release) trust policy at `generation` whose publisher key is also its root, from the shipped
-/// fixture with a non-reserved key ID (as `package/tests.rs`'s `admissible_policy_json`).
-fn policy_json(generation: u64) -> Vec<u8> {
+/// fixture with a non-reserved key ID (as `package/tests.rs`'s `admissible_policy_json`). S2.19 plan slice 15 part
+/// (ii): it also lists `nvx`'s ephemeral publisher and builder keys, and its freshness window holds the package store's
+/// clock ([`FRESH_FROM_S`]).
+pub(crate) fn policy_json(generation: u64, nvx: &super::nvx_fixture::Fixtures) -> Vec<u8> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../schemas/formats/fixtures/artifact/policy-pre-release-with-fixture-key.json");
     let mut v: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     v["publishers"][0]["keys"][0]["key_id"] = json!("node-e2e-publisher-1");
     v["roots"] = v["publishers"][0]["keys"].clone();
+    v["publishers"]
+        .as_array_mut()
+        .unwrap()
+        .push(nvx.publisher.clone());
+    v["builders"] = json!([nvx.builder]);
+    v["freshness"]["issued_at_s"] = json!(FRESH_FROM_S);
+    v["freshness"]["expires_at_s"] = json!(FRESH_FROM_S + 86_400);
     v["generation"] = json!(generation);
     serde_json::to_vec(&v).unwrap()
 }

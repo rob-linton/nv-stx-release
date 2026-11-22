@@ -21,7 +21,12 @@
 //!   whose ALLOW needs a state this stack cannot reach has its DENY rows only and an [`OWED_ALLOW`] entry naming why.
 //!   The local-socket verbs are [`LOCAL_VERBS`] (`agent.mgmt.local`, `agent.recovery.local` and `agent.admin.local`,
 //!   driven by the socket tests), each with its ALLOW driven or owed; a verb with no row at all (the S3-served
-//!   destination grants, identity mappings and folder security, `plugins import-dir`) is an [`OWED_VERBS`] entry.
+//!   destination grants, identity mappings and folder security) is an [`OWED_VERBS`] entry.
+//! - **Part (ii)** adds signed generic-host packages built at test time with ephemeral keys ([`nvx_fixture`]), which
+//!   the stack's trust policy lists: the ALLOW rows of `plugins upload`, `plugins staged show` and `plugins import-dir`
+//!   ([`UPLOADS`], oracle [`staging_allow`]), and their DENY: a package signed by an unlisted key, by another key under
+//!   the listed key ID, or changed after signing is refused through the same CLI and route, and nothing is staged
+//!   ([`untrusted_or_tampered_packages_are_refused_through_the_real_stack`]).
 //!   [`every_backfill_verb_has_rows_or_an_owed_entry`] holds all of it to the shipping CLI's own command table
 //!   (`nv-stxctl schema`): a typed verb of these families with neither rows nor an owed entry fails it.
 #![allow(
@@ -35,6 +40,8 @@
 // a `*_tests.rs` file: the EX-D0-07 exec-site scanner skips test files, and this one runs cargo and nv-stxctl
 mod stack_tests;
 use stack_tests as stack;
+// S2.19 plan slice 15 part (ii): the signed generic-host packages, built at test time with ephemeral keys
+mod nvx_fixture;
 
 use std::sync::Arc;
 
@@ -324,16 +331,28 @@ const DIAGNOSTICS: &[Case] = &[
 const UPLOAD: &[&str] = &["plugins", "upload", "{nvx}"];
 const UPLOAD_SHOW: &[&str] = &["plugins", "uploads", "show", "{upload}"];
 const UPLOAD_DELETE: &[&str] = &["plugins", "uploads", "delete", "{upload}"];
-const STAGED_SHOW: &[&str] = &["plugins", "staged", "show", STAGED_DIGEST];
+const STAGED_SHOW: &[&str] = &["plugins", "staged", "show", "{staged}"];
+const IMPORT_DIR: &[&str] = &["plugins", "import-dir", "{bundle}"];
 
-/// S2.19 plan slice 15: `plugins upload` and the upload-session and staged reads (node.admin only). `plugins upload`
-/// is refused at its reservation, so its DENY rows are the reservation's refusal; the `uploads delete` DENY rows run
-/// before `uploads show` reads the same session.
+/// S2.19 plan slice 15: `plugins upload`, `plugins import-dir` and the upload-session and staged reads (node.admin
+/// only). `plugins upload` and `plugins import-dir` are refused at their first reservation, so their DENY rows are the
+/// reservation's refusal; the `uploads delete` DENY rows run before `uploads show` reads the same session. Part (ii):
+/// the ALLOW of `plugins upload` stages the stack's signed core package, which the `staged show` ALLOW then reads, and
+/// the ALLOW of `plugins import-dir` stages the signed profile bundle ([`staging_allow`] is their oracle).
 #[rustfmt::skip]
 const UPLOADS: &[Case] = &[
     deny("system.plugin_packages.uploads.create", UPLOAD, Who::Unknown, UNAUTH),
     deny("system.plugin_packages.uploads.create", UPLOAD, Who::Restricted, DENIED),
     deny("system.plugin_packages.uploads.create", UPLOAD, Who::Operator, DENIED),
+    allow("system.plugin_packages.uploads.create", UPLOAD),
+    deny("system.plugin_packages.staged.get", STAGED_SHOW, Who::Unknown, UNAUTH),
+    deny("system.plugin_packages.staged.get", STAGED_SHOW, Who::Restricted, DENIED),
+    deny("system.plugin_packages.staged.get", STAGED_SHOW, Who::Operator, DENIED),
+    allow("system.plugin_packages.staged.get", STAGED_SHOW),
+    deny("system.plugin_packages.uploads.create", IMPORT_DIR, Who::Unknown, UNAUTH),
+    deny("system.plugin_packages.uploads.create", IMPORT_DIR, Who::Restricted, DENIED),
+    deny("system.plugin_packages.uploads.create", IMPORT_DIR, Who::Operator, DENIED),
+    allow("system.plugin_packages.uploads.create", IMPORT_DIR),
     deny("system.plugin_packages.uploads.delete", UPLOAD_DELETE, Who::Unknown, UNAUTH),
     deny("system.plugin_packages.uploads.delete", UPLOAD_DELETE, Who::Restricted, DENIED),
     deny("system.plugin_packages.uploads.delete", UPLOAD_DELETE, Who::Operator, DENIED),
@@ -341,10 +360,15 @@ const UPLOADS: &[Case] = &[
     deny("system.plugin_packages.uploads.get", UPLOAD_SHOW, Who::Unknown, UNAUTH),
     deny("system.plugin_packages.uploads.get", UPLOAD_SHOW, Who::Restricted, DENIED),
     deny("system.plugin_packages.uploads.get", UPLOAD_SHOW, Who::Operator, DENIED),
-    deny("system.plugin_packages.staged.get", STAGED_SHOW, Who::Unknown, UNAUTH),
-    deny("system.plugin_packages.staged.get", STAGED_SHOW, Who::Restricted, DENIED),
-    deny("system.plugin_packages.staged.get", STAGED_SHOW, Who::Operator, DENIED),
 ];
+
+/// The operation a multi-request staging command's envelope names: nv-stxctl names a command's last operation
+/// (`agent.rs`, `ops.last()`), and `plugins upload` and `plugins import-dir` end on the session read.
+const STAGING_ENVELOPE_OP: &str = "system.plugin_packages.uploads.get";
+
+/// Serializes the tests that complete uploads: the package store verifies one completing session at a time and refuses
+/// another with `ERR_RESERVE_EXHAUSTED` (package.rs `complete`).
+static STAGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Every table [`every_verb_has_the_cases_its_route_spec_requires`] holds to the registry.
 const TABLES: &[&[Case]] = &[SYSTEM, NODE, ACCOUNTS, OBSERVABILITY, DIAGNOSTICS, UPLOADS];
@@ -357,18 +381,9 @@ const OWED_ALLOW: &[(&str, &str)] = &[
          the declarative oracle (plan slice 13), not this row's",
     ),
     (
-        "system.plugin_packages.uploads.create",
-        "`plugins upload` exits 0 only on a verified upload: it needs a signed .nvx this stack's generic-host facts and \
-         trust policy verify (the fixtures target the BF3 card facts)",
-    ),
-    (
         "system.plugin_packages.uploads.delete",
         "a DELETE with no Idempotency-Key: the oracle's identical request after the CLI's finds no session (404), so \
          it needs a before/after oracle",
-    ),
-    (
-        "system.plugin_packages.staged.get",
-        "needs a staged artifact, so a verified upload (as `plugins upload`)",
     ),
 ];
 
@@ -483,10 +498,6 @@ const LOCAL_VERBS: &[(&str, &str, Option<&str>)] = &[
 
 /// The verbs of the backfill's families with no row at all, and why (S2.19 plan slice 15).
 const OWED_VERBS: &[(&str, &str)] = &[
-    (
-        "plugins.import-dir",
-        "needs a profile-bundle directory of verifiable .nvx files (as plugins upload)",
-    ),
     ("grant.create", S3_OWED),
     ("grant.revoke", S3_OWED),
     ("s3.identity-mappings.set", S3_OWED),
@@ -583,9 +594,9 @@ fn run_case(s: &NodeStack, c: &Case) -> Result<(), String> {
     let policy = s.next_policy.to_str().unwrap().to_owned();
     let pwfile = s.password_file.to_str().unwrap().to_owned();
     let sinks = s.sinks_file.to_str().unwrap().to_owned();
-    let nvx = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../schemas/formats/fixtures/artifact/valid-signed-fixture.nvx");
-    let nvx = nvx.to_str().unwrap().to_owned();
+    let nvx = s.nvx.core.path.to_str().unwrap().to_owned();
+    let bundle = s.nvx.bundle.to_str().unwrap().to_owned();
+    let staged = s.nvx.core.digest.to_string();
     let argv: Vec<&str> = c
         .argv
         .iter()
@@ -595,6 +606,8 @@ fn run_case(s: &NodeStack, c: &Case) -> Result<(), String> {
             "{pwfile}" => pwfile.as_str(),
             "{sinks}" => sinks.as_str(),
             "{nvx}" => nvx.as_str(),
+            "{bundle}" => bundle.as_str(),
+            "{staged}" => staged.as_str(),
             "{spare}" => s.spare_id.as_str(),
             "{upload}" => s.upload_id.as_str(),
             other => other,
@@ -607,6 +620,15 @@ fn run_case(s: &NodeStack, c: &Case) -> Result<(), String> {
             ran.code, ran.stdout, ran.stderr
         )
     })?;
+    let import_dir = c.argv.starts_with(IMPORT_DIR);
+    if matches!(c.expect, Expect::Allow) && (c.argv.starts_with(UPLOAD) || import_dir) {
+        let members: Vec<&nvx_fixture::Nvx> = if import_dir {
+            s.nvx.bundle_order().to_vec()
+        } else {
+            vec![&s.nvx.core]
+        };
+        return staging_allow(s, &ran, &env, &members, import_dir);
+    }
     // the oracle: the same request from this test's own pinned client, method and path from the registry row
     let row = spec(c.op);
     let target = row
@@ -615,7 +637,7 @@ fn run_case(s: &NodeStack, c: &Case) -> Result<(), String> {
         .replace("{operation_id}", &s.op_id)
         .replace("{principal_id}", &s.spare_id)
         .replace("{upload_id}", &s.upload_id)
-        .replace("{artifact_digest}", STAGED_DIGEST);
+        .replace("{artifact_digest}", &staged);
     let (extra, body) = oracle_request(s, c.op);
     let extra: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let oracle = s.ask(row.method.as_str(), &target, Some(c.who), &extra, &body);
@@ -655,13 +677,215 @@ fn run_case(s: &NodeStack, c: &Case) -> Result<(), String> {
             if env["error"]["kind"] != json!(kind) {
                 return Err(format!("error.kind is not {kind}: {}", ctx()));
             }
-            if masked(env["error"]["problem"].clone()) != masked(oracle.json()) {
+            // `plugins import-dir` prints its summary, which carries the refused reservation's problem under the first
+            // artifact (import_dir.rs `outcome`)
+            let problem = if import_dir {
+                env["result"]["artifacts"][0]["problem"].clone()
+            } else {
+                env["error"]["problem"].clone()
+            };
+            if masked(problem) != masked(oracle.json()) {
                 return Err(format!(
                     "error.problem differs from the oracle's problem: {}",
                     ctx()
                 ));
             }
         }
+    }
+    Ok(())
+}
+
+/// The upload session the reservation of `m` names, as the oracle reads it: the reservation replayed with the key
+/// `nv-stx-mgmt-api` derives from these bytes and the same body (SEAM-17 INV-MGT-10: the same key and body replay the
+/// session the first reservation opened), then `GET` of that session. Its ID and the read.
+fn session_of(s: &NodeStack, m: &nvx_fixture::Nvx) -> Result<(String, stack::Reply), String> {
+    use nv_stx_mgmt_api::package::UPLOADS_PATH;
+    let key = m.reserve_key();
+    let r = s.ask(
+        "POST",
+        UPLOADS_PATH,
+        Some(Who::Admin),
+        &[
+            ("content-type", "application/json"),
+            ("idempotency-key", &key),
+        ],
+        &m.reserve_body(),
+    );
+    if !(200..300).contains(&r.status) {
+        return Err(format!(
+            "{}: the oracle's replay of the reservation was refused: {} {}",
+            m.path.display(),
+            r.status,
+            r.body
+        ));
+    }
+    let id = r.json()["upload_id"]
+        .as_str()
+        .ok_or_else(|| format!("the replayed reservation names no session: {}", r.body))?
+        .to_owned();
+    let session = s.ask(
+        "GET",
+        &format!("{UPLOADS_PATH}/{id}"),
+        Some(Who::Admin),
+        &[],
+        b"",
+    );
+    Ok((id, session))
+}
+
+/// The ALLOW oracle of `plugins upload` and `plugins import-dir` (S2.19 plan slice 15 part (ii)): exit 0, and for each
+/// package (`members`, in the order the command stages them) the session its reservation names ([`session_of`]) is
+/// `verified` for its digest with signature and provenance `verified` (production verification under the stack's
+/// trust policy), and `GET` of its staged entry answers 200. `plugins upload`: `result` is that session's body and
+/// `http_status` its read's. `plugins import-dir`: the summary names each package in order, staged, under that
+/// session's ID, the profile last, nothing installed and the trust envelope not applied.
+fn staging_allow(
+    s: &NodeStack,
+    ran: &stack::Ran,
+    env: &Value,
+    members: &[&nvx_fixture::Nvx],
+    import_dir: bool,
+) -> Result<(), String> {
+    use nv_stx_mgmt_api::package::STAGED_PATH;
+    let ctx = || format!("exit {}, envelope {env}, stderr {:?}", ran.code, ran.stderr);
+    if ran.code != 0 || env["ok"] != json!(true) {
+        return Err(format!("ALLOW refused: {}", ctx()));
+    }
+    if env["operation"] != json!(STAGING_ENVELOPE_OP) {
+        return Err(format!("operation is not {STAGING_ENVELOPE_OP}: {}", ctx()));
+    }
+    let mut last = None;
+    for (i, m) in members.iter().enumerate() {
+        let (id, session) = session_of(s, m)?;
+        let v = session.json();
+        let digest = json!(m.digest.to_string());
+        if session.status != 200
+            || v["state"] != json!("verified")
+            || v["verification"]["artifact_digest"] != digest
+            || v["verification"]["signature_status"] != json!("verified")
+            || v["verification"]["provenance_status"] != json!("verified")
+        {
+            return Err(format!(
+                "{}: the oracle's session is not a production-verified one: {} {}",
+                m.path.display(),
+                session.status,
+                session.body
+            ));
+        }
+        let staged = s.ask(
+            "GET",
+            &format!("{STAGED_PATH}/{}", m.digest),
+            Some(Who::Admin),
+            &[],
+            b"",
+        );
+        if staged.status != 200 {
+            return Err(format!(
+                "{}: not staged: {} {}",
+                m.path.display(),
+                staged.status,
+                staged.body
+            ));
+        }
+        if import_dir {
+            let a = &env["result"]["artifacts"][i];
+            if a["digest"] != digest || a["state"] != json!("staged") || a["upload_id"] != json!(id)
+            {
+                return Err(format!(
+                    "summary artifact {i} is not {} staged under {id}: {}",
+                    m.digest,
+                    ctx()
+                ));
+            }
+        }
+        last = Some((session.status, v));
+    }
+    let Some((status, body)) = last else {
+        return Err("no package".to_owned());
+    };
+    if env["http_status"] != json!(status) {
+        return Err(format!(
+            "http_status differs from the oracle's session read: {}",
+            ctx()
+        ));
+    }
+    if import_dir {
+        let r = &env["result"];
+        let profile = members.last().map(|m| m.digest.to_string());
+        if r["artifacts"].as_array().map(Vec::len) != Some(members.len())
+            || r["profile"]["digest"] != json!(profile)
+            || r["installed"] != json!(0)
+            || r["trust"]["applied"] != json!(false)
+        {
+            return Err(format!("the import-dir summary: {}", ctx()));
+        }
+    } else if masked(env["result"].clone()) != masked(body) {
+        return Err(format!(
+            "result differs from the oracle's session: {}",
+            ctx()
+        ));
+    }
+    Ok(())
+}
+
+/// One refused package through the real stack (S2.19 plan slice 15 part (ii)): `plugins upload` exits with the code
+/// SEAM-20 §3.26 gives the refusal's kind, its result is the failed session naming the golden's code and step, that
+/// session is the one the oracle's replayed reservation names (byte for byte, request IDs aside), and the digest is not
+/// staged (SEAM-19 INV-DEP-13).
+fn refused_upload(s: &NodeStack, r: &nvx_fixture::Refused) -> Result<(), String> {
+    use nv_stx_mgmt_api::package::STAGED_PATH;
+    let ran = s.run_ctl(&["plugins", "upload", r.nvx.path.to_str().unwrap()]);
+    let env: Value = serde_json::from_str(&ran.stdout).map_err(|e| {
+        format!(
+            "no envelope ({e}): exit {} stdout {:?} stderr {:?}",
+            ran.code, ran.stdout, ran.stderr
+        )
+    })?;
+    let ctx = || format!("exit {}, envelope {env}", ran.code);
+    let kind = nv_stx_errors::registry::lookup_name(r.code)
+        .map(|e| e.kind().public_code())
+        .ok_or_else(|| format!("{} is not a registered code", r.code))?;
+    if ran.code != exit_for(kind) || env["ok"] != json!(false) {
+        return Err(format!(
+            "exit {} not {} ({kind}): {}",
+            ran.code,
+            exit_for(kind),
+            ctx()
+        ));
+    }
+    let res = &env["result"];
+    if res["state"] != json!("failed")
+        || res["failure"]["code"] != json!(r.code)
+        || res["failure"]["step"] != json!(r.step)
+    {
+        return Err(format!(
+            "the result is not the session failed {} at step {}: {}",
+            r.code,
+            r.step,
+            ctx()
+        ));
+    }
+    let (id, session) = session_of(s, &r.nvx)?;
+    if res["upload_id"] != json!(id) || masked(res.clone()) != masked(session.json()) {
+        return Err(format!(
+            "the result is not the oracle's session {id} ({} {}): {}",
+            session.status,
+            session.body,
+            ctx()
+        ));
+    }
+    let staged = s.ask(
+        "GET",
+        &format!("{STAGED_PATH}/{}", r.nvx.digest),
+        Some(Who::Admin),
+        &[],
+        b"",
+    );
+    if staged.status != 404 {
+        return Err(format!(
+            "{} answers {} after a refused upload: {}",
+            r.nvx.digest, staged.status, staged.body
+        ));
     }
     Ok(())
 }
@@ -791,15 +1015,49 @@ fn diagnostics_verbs_allow_and_deny_through_the_real_stack() {
     run_table(DIAGNOSTICS);
 }
 
-/// S2.19 plan slice 15: `plugins upload` and the upload-session and staged reads through the real stack, per
-/// [`UPLOADS`]; then the session the refused deletes named is still there.
+/// S2.19 plan slice 15: `plugins upload`, `plugins import-dir` and the upload-session and staged reads through the
+/// real stack, per [`UPLOADS`]; then the session the refused deletes named is still there.
 #[test]
 fn upload_verbs_allow_and_deny_through_the_real_stack() {
-    run_table(UPLOADS);
     let s = NodeStack::get();
+    let staging = STAGING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    run_table(UPLOADS);
+    drop(staging);
     let target = format!("{}/{}", nv_stx_mgmt_api::package::UPLOADS_PATH, s.upload_id);
     let r = s.ask("GET", &target, Some(Who::Admin), &[], b"");
     assert_eq!(r.status, 200, "{}", r.body);
+}
+
+/// S2.19 plan slice 15 part (ii), the DENY of the signed packages: each [`nvx_fixture::Fixtures::refused`] package (a
+/// release signed by a key the policy does not list, by another key under the listed key ID, and a payload byte changed
+/// after signing) is refused through the same CLI verb and route the ALLOW row of `plugins upload` stages through
+/// ([`refused_upload`]). The ALLOW half is that row.
+#[test]
+fn untrusted_or_tampered_packages_are_refused_through_the_real_stack() {
+    let s = NodeStack::get();
+    let staging = STAGING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let failed: Vec<String> = s
+        .nvx
+        .refused
+        .iter()
+        .filter_map(|r| {
+            refused_upload(s, r)
+                .err()
+                .map(|e| format!("[{}] {e}", r.what))
+        })
+        .collect();
+    drop(staging);
+    assert!(
+        failed.is_empty(),
+        "{} of {} refused packages:\n{}",
+        failed.len(),
+        s.nvx.refused.len(),
+        failed.join("\n")
+    );
 }
 
 /// The tables against the registry (no stack needed): each `agent.mgmt` operation of the tables (slice 8's 20 and plan
