@@ -120,7 +120,9 @@ fn mint_from(target: ReplicaTarget, alloc: [u8; 16], key: &SessionCapKey) -> Vec
         &ReplicaWriteIssue {
             ctx: &c,
             commit_id: CommitId::from_bytes(COMMIT).unwrap(),
-            allocation: AllocationId::from_bytes(alloc).unwrap(),
+            allocation: nv_stx_auth::capability::ReplicaAllocation::Named(
+                AllocationId::from_bytes(alloc).unwrap(),
+            ),
             placement: PlacementGeneration::new(1).unwrap(),
             record_ids: &ids,
             target,
@@ -231,52 +233,90 @@ fn srv(b: u8) -> ServerId {
 
 /// The copier over the real dial: a C3 placement of the coordinator and two dialled peers; its peer drives stage one
 /// job on each peer (each receipt the peer's own, on its pool, under a token minted from the session's verified facts);
-/// then the PUT's release abandons both stages over their sessions, and each target shows them ABANDONED.
+/// then the PUT's release abandons both stages over their sessions, and each target shows them ABANDONED. PRESERVE:
+/// the named-allocation path (each peer's allocation given to the copier).
 #[test]
 fn s432_s5_the_copier_stages_and_releases_over_the_real_dial() {
+    copier_over_the_real_dial("s5-cdial", false);
+}
+
+/// S4.32 S5 part 3 (item 3) ALLOW over the real dial and acceptor: the live allocation source
+/// (`TargetChosenAllocations`, the marker in both `StageProtected.allocation` and the token) needs no knowledge of a
+/// peer: each peer stages into ITS OWN allocation on its own pool, and the receipt's locator names that location (the
+/// location of record), never the job's synthetic routing pool.
+#[test]
+fn s432_s5_the_copier_stages_target_chosen_over_the_real_dial() {
+    copier_over_the_real_dial("s5-cdtc", true);
+}
+
+fn copier_over_the_real_dial(tag: &str, target_chosen: bool) {
     let rt = rt();
-    let w = World::new_tls("s5-cdial");
-    let b = storage_node(&w, "s5-cdial-b", B, 0x4B, ([0xD2; 16], [0x62; 16]), &rt);
-    let c = storage_node(&w, "s5-cdial-c", C, 0x4C, ([0xD3; 16], [0x63; 16]), &rt);
+    let w = World::new_tls(tag);
+    let b = storage_node(
+        &w,
+        &format!("{tag}-b"),
+        B,
+        0x4B,
+        ([0xD2; 16], [0x62; 16]),
+        &rt,
+    );
+    let c = storage_node(
+        &w,
+        &format!("{tag}-c"),
+        C,
+        0x4C,
+        ([0xD3; 16], [0x63; 16]),
+        &rt,
+    );
     // the coordinator's own pool, written by its local drives
     let own = facts(
-        &peer(&w, "s5-cdial-own", COORD, "storage", STORAGE_ROLE),
+        &peer(&w, &format!("{tag}-own"), COORD, "storage", STORAGE_ROLE),
         0x4D,
     );
-    let local = holder("s5-cdial-own", COORD, [0xD1; 16], [0x61; 16], &rt, &own);
-    let connector = DialConnector::new(
-        coordinator(&w, &[B, C]),
-        PeerDirectory::new(
-            vec![(node(B), b.addr), (node(C), c.addr)],
-            ConfigGeneration::FIRST,
-        ),
-        Arc::new(LoopbackForTest),
-        10_000,
+    let local = holder(
+        &format!("{tag}-own"),
+        COORD,
+        [0xD1; 16],
+        [0x61; 16],
+        &rt,
+        &own,
     );
+    // (MED-2) one dialler per peer lane, each under that peer's E-08 grant
+    let me = coordinator(&w, &[B, C]);
+    let directory = PeerDirectory::new(
+        vec![(node(B), b.addr), (node(C), c.addr)],
+        ConfigGeneration::FIRST,
+    );
+    let named = |h: &Holder| PeerPool {
+        pool: h.pool,
+        allocation: nv_stx_auth::capability::ReplicaAllocation::Named(
+            AllocationId::from_bytes(h.alloc).unwrap(),
+        ),
+    };
+    let allocations: Arc<dyn PeerAllocations> = if target_chosen {
+        Arc::new(crate::exec::copier::TargetChosenAllocations)
+    } else {
+        Arc::new(Allocs(vec![
+            (node(B), named(&b.holder)),
+            (node(C), named(&c.holder)),
+        ]))
+    };
     let copier = Arc::new(Copier::new(
         node(COORD),
         InstanceRef {
             id: tid(0x42),
             generation: InstanceGeneration::new(1).unwrap(),
         },
-        Box::new(connector),
+        Box::new(move |_| {
+            Box::new(DialConnector::new(
+                me.clone(),
+                directory.clone(),
+                Arc::new(LoopbackForTest),
+                10_000,
+            )) as Box<dyn crate::exec::peer_client::PeerConnector + Send>
+        }),
         crate::exec::copier::default_tuning(),
-        Arc::new(Allocs(vec![
-            (
-                node(B),
-                PeerPool {
-                    pool: b.holder.pool,
-                    allocation: b.holder.alloc,
-                },
-            ),
-            (
-                node(C),
-                PeerPool {
-                    pool: c.holder.pool,
-                    allocation: c.holder.alloc,
-                },
-            ),
-        ])),
+        allocations,
         30_000,
     ));
     let members = [
@@ -361,14 +401,26 @@ fn s432_s5_the_copier_stages_and_releases_over_the_real_dial() {
         let receipts = done.receipts.expect("the peer's receipt");
         assert_eq!(receipts.len(), 1);
         let r = &receipts[0];
-        assert_eq!(r.locator.pool_id, *pool, "on the peer's own pool");
-        assert_eq!(
-            r.locator.allocation_id,
-            *scope.allocation.as_bytes(),
-            "in its own allocation"
-        );
-        let want = if *pool == b.holder.pool { B } else { C };
-        assert_eq!(*r.node.as_bytes(), want, "the peer's own receipt");
+        let h = if *r.node.as_bytes() == B {
+            &b.holder
+        } else {
+            &c.holder
+        };
+        assert!([B, C].contains(r.node.as_bytes()), "the peer's own receipt");
+        assert_eq!(r.locator.pool_id, h.pool, "on the peer's own pool");
+        assert_eq!(r.locator.allocation_id, h.alloc, "in its own allocation");
+        if target_chosen {
+            assert_ne!(*pool, h.pool, "the job was routed by a synthetic pool only");
+            assert!(
+                nv_stx_object_io::pipeline::drive_io::DynDriveIo::target_chosen(
+                    &prepared.drives,
+                    *pool
+                )
+            );
+        } else {
+            assert_eq!(*pool, h.pool);
+            assert_eq!(r.locator.allocation_id, *scope.allocation.as_bytes());
+        }
     }
     let put = Arc::clone(prepared.drives.put());
     assert!(!put.failed());

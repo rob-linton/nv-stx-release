@@ -35,11 +35,14 @@ use nv_stx_types::id::{CommitId, NodeId, ServerId};
 /// interval.
 pub(crate) const REFUSE_RETRY_AFTER_S: u32 = 5;
 
-/// (S4.32 S5 part 2; XO wrap-up order of 23 November 2026) Whether a bound copies PUT may be ACKED through the
-/// cross-server copier. `false` in every shipped and bed build: the `copier_missing` refusal (503, Retry-After 5) stays
-/// in place until the commit-time versioning re-read of slice G's review (a bound write that reads Enabled at commit
-/// runs two-sync, with its DENY test) lands in the same series. Only this crate's tests drive the copier's ack.
-pub(crate) const COPIER_ACKS: bool = cfg!(test);
+/// (S4.32 S5 part 2; XO wrap-up order of 23 November 2026; lifted for bed builds by part 3) Whether a bound copies PUT
+/// may be ACKED through the cross-server copier. `true` in a bed build (`bed-config-source`) and this crate's tests,
+/// now that the commit-time versioning re-read holds (part 3 item 1: a bound write that reads a versioned bucket at
+/// commit runs two-sync, `Early::BoundVersioned`) and the copier needs no prior knowledge of its peers (item 3, the
+/// target-chosen marker). `false` in every product build (no feature): the `copier_missing` refusal (503, Retry-After
+/// 5) stays, and a product start has no W1 source anyway until S5b.
+// SEAM-05 INV-IO-17: never acked on fewer copies; a product build refuses a bound copies PUT retryable
+pub(crate) const COPIER_ACKS: bool = cfg!(any(test, feature = "bed-config-source"));
 
 /// `protection.ec_gate_open` (DESIGN §3.2 M3): a compiled constant, false until the gate PR (S7g).
 pub(crate) const EC_GATE_OPEN: bool = false;

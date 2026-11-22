@@ -1214,10 +1214,12 @@ where
             None => b.ack.ack_mode_two_sync(ec_layout, versioned),
         }
     };
+    // S6.23 slice G decides (and counts) for every W1-admitted PUT, a copied one too
+    let g_two_sync = w1.is_ok() && a.bench.as_ref().is_some_and(ack_two_sync);
     // S4.32 S5: a cross-server copied PUT is two-sync: it waits for every slot and never holds a record
     if w1.is_ok()
         && cross.is_none()
-        && !a.bench.as_ref().is_some_and(ack_two_sync)
+        && !g_two_sync
         && !ec_layout
         && a.bench.as_ref().is_some_and(|b| b.ack.one_sync())
         && !matches!(

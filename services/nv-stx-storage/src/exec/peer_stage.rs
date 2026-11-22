@@ -373,6 +373,18 @@ pub(crate) trait StageHost: Send + Sync {
         allocation: AllocationId,
         capability: ScopedCapabilityId,
     ) -> Option<(DriveId, StoreScope)>;
+    /// (S4.32 S5 part 3) This node's OWN current write allocation of `scope`'s namespace, for a stage that carries the
+    /// target-chosen marker: the pool and kernel WRITE store scope [`Self::write_scope`] gives for the first allocation
+    /// of the namespace that takes writes here (its placement verdict valid), under `capability`; `None` when no
+    /// allocation of the namespace takes writes on this node. The default has none (fail closed).
+    fn own_write_scope(
+        &self,
+        scope: &NamespaceScope,
+        capability: ScopedCapabilityId,
+    ) -> Option<(DriveId, StoreScope)> {
+        let _ = (scope, capability);
+        None
+    }
     /// This node's current placement generation (SEAM-11 §3.20); `None` when it cannot be read (fail closed).
     fn placement_generation(&self) -> Option<PlacementGeneration>;
     /// This node's drives; (S4.32 S5) `None` before its data path opened (a stage then fails, nothing written).
@@ -872,8 +884,9 @@ impl<H: StageHost> PeerTarget<H> {
         let malformed = (RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
         let stage_id = id16(&body.stage_id).ok_or(malformed)?;
         let commit_id = CommitId::from_bytes(commit).map_err(|_| malformed)?;
+        // S4.32 S5 part 3: 16 bytes, all zero the target-chosen marker, anything else a named allocation of this node's
         let allocation = id16(&body.allocation)
-            .and_then(|a| AllocationId::from_bytes(a).ok())
+            .map(nv_stx_auth::capability::ReplicaAllocation::from_wire)
             .ok_or(malformed)?;
         let placement = PlacementGeneration::new(body.placement_generation).ok_or(malformed)?;
         let record_ids = body
@@ -921,10 +934,28 @@ impl<H: StageHost> PeerTarget<H> {
         .map_err(capability_refusal)?;
         // SEAM-11 INV-TOP-12: the target's own allocation of the namespace, with a valid placement verdict; never a
         // reference to the coordinator's allocation
-        let (pool, store_scope) = self
-            .host
-            .write_scope(scope, allocation, cap.header().capability_id)
-            .ok_or((RpcStatus::Failed, io::IO_ADMISSION_REJECTED))?;
+        // SEAM-08 INV-RPC-03: (S4.32 S5 part 3, nv-stx8's ruling (a) condition 2) with the marker, which the verified
+        // token binds too, the target picks ITS OWN current write allocation of the namespace through the same
+        // write-scope path and placement verdict; none is IO_ADMISSION_REJECTED, nothing written and no receipt. A named
+        // allocation takes the path it always took (condition 4)
+        let resolved = match allocation {
+            nv_stx_auth::capability::ReplicaAllocation::Named(a) => {
+                self.host.write_scope(scope, a, cap.header().capability_id)
+            }
+            nv_stx_auth::capability::ReplicaAllocation::TargetChosen => {
+                self.host.own_write_scope(scope, cap.header().capability_id)
+            }
+        };
+        let Some((pool, store_scope)) = resolved else {
+            tracing::warn!(
+                target_chosen = matches!(
+                    allocation,
+                    nv_stx_auth::capability::ReplicaAllocation::TargetChosen
+                ),
+                "C4 stage refused: no write allocation of the namespace on this node; nothing written"
+            );
+            return Err((RpcStatus::Failed, io::IO_ADMISSION_REJECTED));
+        };
         // S4.32 S2b: a windowed stage reserves its memory, opens and answers StageAccepted; its bytes follow as EVENTs
         if peer::is_windowed(body) {
             return self.accept_windowed(

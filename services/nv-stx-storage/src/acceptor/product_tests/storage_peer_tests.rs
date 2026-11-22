@@ -757,7 +757,9 @@ fn token(key: &SessionCapKey) -> Vec<u8> {
         &ReplicaWriteIssue {
             ctx: &c,
             commit_id: CommitId::from_bytes(COMMIT).unwrap(),
-            allocation: AllocationId::from_bytes(ALLOC).unwrap(),
+            allocation: nv_stx_auth::capability::ReplicaAllocation::Named(
+                AllocationId::from_bytes(ALLOC).unwrap(),
+            ),
             placement: PlacementGeneration::new(1).unwrap(),
             record_ids: &ids,
             target: ReplicaTarget {

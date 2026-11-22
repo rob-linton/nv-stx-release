@@ -2380,16 +2380,28 @@ async fn start_and_serve(
         };
         #[cfg(feature = "bed-config-source")]
         let ctx = match &c4_peers {
-            Some(p) => ctx.with_storage_peers(Arc::clone(p)),
+            Some((p, _)) => ctx.with_storage_peers(Arc::clone(p)),
             None => ctx,
         };
         // WP-D3-17 L2: the decision refresh polls the agent
         ctx.with_agent(agent.clone())
     })
     .and_then(|ctx| {
+        let ctx = Arc::new(ctx);
+        // S4.32 S5 part 3: a bed whose config binds servers writes its bound copies through the copier, which dials its
+        // peers as this acceptor's identity
+        #[cfg(feature = "bed-config-source")]
+        wire_copier(
+            cfg,
+            bed.as_ref().map(|b| b.own_node),
+            bed_instance,
+            &ctx,
+            exec_host.as_ref(),
+            c4_peers.as_ref().map(|(_, set)| set),
+        );
         spawn_acceptors(
             rpc_listener,
-            Arc::new(ctx),
+            ctx,
             cfg.rpc_tcp.as_ref().map(|t| (t, cfg.compat_profile)),
         )
     });
@@ -2780,7 +2792,10 @@ fn c4_storage_peers(
             crate::exec::serve::ExecHost<nv_stx_cp_019_tikv_metadata::bed_source::SharedBedSource>,
         >,
     >,
-) -> Option<Arc<crate::acceptor::storage_peer::StoragePeers>> {
+) -> Option<(
+    Arc<crate::acceptor::storage_peer::StoragePeers>,
+    Arc<crate::acceptor::peer_admitted::PeerAdmittedSet>,
+)> {
     if cfg.storage_peers.is_empty() {
         return None;
     }
@@ -2819,14 +2834,95 @@ fn c4_storage_peers(
         "S4.32 S5 (INTERIM, bed): storage_peers opens this node's C4 target to its configured peers, each admitted only \
          while 0x22 shows it Active"
     );
-    Some(Arc::new(crate::acceptor::storage_peer::StoragePeers::new(
+    let peers = Arc::new(crate::acceptor::storage_peer::StoragePeers::new(
         configured,
-        set,
+        Arc::clone(&set),
         Arc::new(crate::acceptor::storage_peer::BlockingTarget {
             target,
             rt: tokio::runtime::Handle::current(),
         }),
-    )))
+    ));
+    Some((peers, set))
+}
+
+/// (S4.32 S5 part 3) Each copied PUT's C4 budget (every stage, re-place and abandon of it), and one dial's bound.
+// S4.32 INTERIM: removed by S5b (peer addresses derived from 0x22 Active members)
+#[cfg(feature = "bed-config-source")]
+const COPIER_PUT_BUDGET_MS: u64 = 30_000;
+#[cfg(feature = "bed-config-source")]
+const COPIER_CONNECT_MS: u64 = 5_000;
+
+/// (S4.32 S5 part 3) Wires the bed's cross-server copies: with `[[storage_peers]]` (C4 opened, `admitted` its 0x22-fed
+/// set) AND `server` labels on this node and every peer, the exec host's W1 pin reads [`BedServers`] (the labelled
+/// binding), and bound copies placements (C3, D2) are written through a [`Copier`] whose lanes dial each peer under its
+/// E-08 grant (the egress funnel, `ProductionPolicy`) as this acceptor's identity (`ctx`), with the target-chosen
+/// allocation marker. Without labels nothing is wired (every PUT keeps case U); without C4 or an exec host, nothing.
+///
+/// [`BedServers`]: crate::exec::bed_servers::BedServers
+/// [`Copier`]: crate::exec::copier::Copier
+// S4.32 INTERIM: removed by S5b (peer addresses derived from 0x22 Active members)
+#[cfg(feature = "bed-config-source")]
+fn wire_copier(
+    cfg: &StorageConfig,
+    own_node: Option<[u8; 16]>,
+    instance: Option<nv_stx_types::topology::InstanceRef>,
+    ctx: &Arc<crate::acceptor::ProcessCtx>,
+    exec_host: Option<
+        &Arc<
+            crate::exec::serve::ExecHost<nv_stx_cp_019_tikv_metadata::bed_source::SharedBedSource>,
+        >,
+    >,
+    admitted: Option<&Arc<crate::acceptor::peer_admitted::PeerAdmittedSet>>,
+) {
+    use crate::acceptor::peer_dial::{DialConnector, PeerDirectory};
+    use crate::exec::copier::{Copier, TargetChosenAllocations, default_tuning};
+    let (Some(host), Some(own), Some(instance), Some(admitted)) = (
+        exec_host,
+        own_node.and_then(|n| nv_stx_types::id::NodeId::from_bytes(n).ok()),
+        instance,
+        admitted,
+    ) else {
+        return;
+    };
+    let Some(bed) =
+        crate::exec::bed_servers::BedServers::from_config(own, cfg, Arc::clone(admitted))
+    else {
+        tracing::info!(
+            "S4.32 S5: storage_peers carry no server labels; no server binding, every PUT takes case U"
+        );
+        return;
+    };
+    let Some(me) = ctx.dial_identity(Arc::clone(admitted)) else {
+        return;
+    };
+    let directory = PeerDirectory::new(
+        cfg.storage_peers.iter().map(|p| (p.node, p.addr)).collect(),
+        nv_stx_types::generation::ConfigGeneration::FIRST,
+    );
+    let policy: Arc<dyn nv_stx_net::egress::EgressPolicy + Send + Sync> =
+        Arc::new(nv_stx_net::egress::ProductionPolicy);
+    let copier = Copier::new(
+        own,
+        instance,
+        Box::new(move |_peer| {
+            Box::new(DialConnector::new(
+                me.clone(),
+                directory.clone(),
+                Arc::clone(&policy),
+                COPIER_CONNECT_MS,
+            )) as Box<dyn crate::exec::peer_client::PeerConnector + Send>
+        }),
+        default_tuning(),
+        Arc::new(TargetChosenAllocations),
+        COPIER_PUT_BUDGET_MS,
+    );
+    bed.set_copier(Arc::new(copier));
+    host.set_cross_server(Arc::new(bed));
+    tracing::warn!(
+        peers = cfg.storage_peers.len(),
+        "S4.32 S5 (INTERIM, bed): server labels bind this node and its storage_peers; bound copies (C3, D2) are written \
+         through the cross-server copier and acknowledged two-sync"
+    );
 }
 
 #[cfg(test)]

@@ -32,16 +32,10 @@ use crate::acceptor::peer_admitted::PeerAdmittedSet;
 /// orders by it (a full pool refuses the write itself).
 const BED_POOL_BYTES: u64 = 1 << 50;
 
-/// The synthetic pool a bed snapshot gives peer `node`: a fixed tag and the node's own bytes, never a pool of this node
-/// and never written (the peer chooses its own allocation).
+/// The synthetic pool a bed snapshot gives peer `node` ([`super::copier::target_chosen_pool`]): never a pool of this
+/// node and never written (the peer chooses its own allocation).
 pub(crate) fn peer_pool(node: &NodeId) -> [u8; 16] {
-    let mut b = *node.as_bytes();
-    b[0] ^= 0xA5;
-    b[15] ^= 0x5A;
-    if b == *node.as_bytes() || b == [0; 16] {
-        b[1] ^= 0xFF;
-    }
-    b
+    super::copier::target_chosen_pool(node)
 }
 
 /// The bed's server binding and the facts a W1 view reads from it (module doc).

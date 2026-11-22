@@ -196,7 +196,9 @@ impl DialTrust for ProcessCtx {
     }
 }
 
-/// What the coordinator presents and checks when it dials.
+/// What the coordinator presents and checks when it dials. (S4.32 S5 part 3, MED-2) Cloned into each peer lane's own
+/// dialler; every field is shared or cheap to copy.
+#[derive(Clone)]
 pub(crate) struct DialIdentity {
     pub(crate) node_id: [u8; 16],
     pub(crate) instance_id: [u8; 16],
@@ -214,6 +216,48 @@ pub(crate) struct DialIdentity {
     pub(crate) trust: Arc<dyn DialTrust>,
     /// (S4.32 S5, S5.6 3a-R2) The admitted C4 peers, fed from the `0x22` record (shared with this node's acceptor).
     pub(crate) admitted: Arc<PeerAdmittedSet>,
+}
+
+impl ProcessCtx {
+    /// (S4.32 S5 part 3) This node's dial identity for its C4 coordinator, from the identity its acceptor serves: its
+    /// node, instance and `[topology]` labels, its svc leaf and key-store key ([`super::Identity::rpc_client_config`]),
+    /// its trust-bundle generation, its CURRENT own decision and the `admission_ref` naming it, this context as the
+    /// [`DialTrust`] (the acceptor's own decision checks), and `admitted`, the 0x22-fed set its acceptor admits by.
+    /// `None` when the client configuration cannot be built (logged): the start then wires no copier.
+    pub(crate) fn dial_identity(
+        self: &Arc<Self>,
+        admitted: Arc<PeerAdmittedSet>,
+    ) -> Option<DialIdentity> {
+        let ident = &self.ident;
+        let client = match ident.rpc_client_config() {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!(error = ?e, "S4.32 S5: no C4 client configuration; no copier is wired");
+                return None;
+            }
+        };
+        let own = ident.held.current();
+        let t = &self.topology;
+        Some(DialIdentity {
+            node_id: ident.node_id,
+            instance_id: self.instance_id,
+            instance_generation: self.instance_generation,
+            topology: proto::Topology {
+                site: t.site.clone(),
+                rack: t.rack.clone(),
+                server: t.server.clone(),
+                topology_generation: crate::exec::topology_generation().get(),
+            },
+            keystore: Arc::clone(&ident.keystore),
+            key_name: super::KEY_NAME.into(),
+            bundle_generation: ident.bundle_generation,
+            decision: own.bytes.clone(),
+            admission_ref: ident.admission_ref(&own),
+            client,
+            trust: Arc::clone(self) as Arc<dyn DialTrust>,
+            admitted,
+        })
+    }
 }
 
 /// Why a dial did not reach Ready.

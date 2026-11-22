@@ -311,6 +311,8 @@ fn s432_s2_peer_envelope_checks_both_halves() {
     let body_deny: &[(&str, StageEdit, &str)] = &[
         ("zero stage", |b| b.stage_id = vec![0; 16], "BadId"),
         ("short allocation", |b| b.allocation = vec![1; 15], "BadId"),
+        ("long allocation", |b| b.allocation = vec![1; 17], "BadId"),
+        ("no allocation", |b| b.allocation.clear(), "BadId"),
         ("role 3", |b| b.role = 3, "BadCode"),
         ("placement 0", |b| b.placement_generation = 0, "Zero"),
         ("topology 0", |b| b.topology_generation = 0, "Zero"),
@@ -352,6 +354,11 @@ fn s432_s2_peer_envelope_checks_both_halves() {
     // PRESERVE: 128 records
     let mut b = stage();
     b.records = (1..=128u8).map(record).collect();
+    let e = envelope(method::STAGE_PROTECTED, Req::StageProtected(b));
+    assert_eq!(name(&e, negotiated()), "ok");
+    // ALLOW (S4.32 S5, SEAM-08 INV-RPC-03): the all-zero allocation is the target-chosen marker, 16 bytes like any other
+    let mut b = stage();
+    b.allocation = vec![0; 16];
     let e = envelope(method::STAGE_PROTECTED, Req::StageProtected(b));
     assert_eq!(name(&e, negotiated()), "ok");
 }

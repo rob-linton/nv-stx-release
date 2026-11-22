@@ -4028,14 +4028,15 @@ mod bed_rerun {
                 use nv_stx_types::id::{NodeId, ServerId};
 
                 use crate::exec::copier::{
-                    Copier, PeerAllocations, PeerPool, below_policy_count, copies_placed_count,
+                    Copier, PeerAllocations, PeerPool, TargetChosenAllocations, below_policy_count,
+                    copies_placed_count, slots_replaced_count,
                 };
                 use crate::exec::cross_server::{W1Source, W1View};
                 use crate::exec::serve::drive_tests::ec_tests::{
                     Bed, bed as six_pools, ec_plain_body, route_wiring_any, stored_bytes,
                 };
                 use crate::exec::serve::drive_tests::peer_stage_tests::acceptor_kit::{
-                    Holder, InProcConnector, NodeFault, facts_of, holder,
+                    Holder, InProcConnector, NodeFault, Rendezvous, facts_of, holder,
                 };
 
                 /// The coordinator: the node every bed pool's store names.
@@ -4071,10 +4072,18 @@ mod bed_rerun {
                     members: Vec<([u8; 16], u8, Vec<[u8; 16]>)>,
                     eligible: Mutex<Vec<[u8; 16]>>,
                     copier: Option<Arc<Copier>>,
+                    /// (S4.32 S5 part 3, MED-1) `(n, node)`: from the n-th view on (0 is the W1 pin's, 1 the W6
+                    /// re-check's), `node` reads Fenced.
+                    fence_from: Mutex<Option<(usize, [u8; 16])>>,
+                    views: std::sync::atomic::AtomicUsize,
                 }
 
                 impl W1Source for Cluster {
                     fn view(&self) -> Option<W1View> {
+                        let call = self.views.fetch_add(1, SeqCst);
+                        let fenced = (*self.fence_from.lock().unwrap())
+                            .filter(|(from, _)| call >= *from)
+                            .map(|(_, n)| n);
                         let snapshot = TopologySnapshot {
                             generation: TopologyGeneration::new(9).unwrap(),
                             cluster_epoch: ClusterEpoch::FIRST,
@@ -4083,7 +4092,11 @@ mod bed_rerun {
                                 .iter()
                                 .map(|(n, s, _)| NodeView {
                                     node: id(*n),
-                                    lifecycle: NodeLifecycle::Member,
+                                    lifecycle: if fenced == Some(*n) {
+                                        NodeLifecycle::Fenced
+                                    } else {
+                                        NodeLifecycle::Member
+                                    },
                                     instance_ready: true,
                                     placement_epoch: NodePlacementEpoch::FIRST,
                                     server: Some(srv(*s)),
@@ -4142,6 +4155,22 @@ mod bed_rerun {
                 }
 
                 fn world(tag: &str, peers: &[[u8; 16]], rt: &tokio::runtime::Runtime) -> World {
+                    let placed: Vec<([u8; 16], u8)> = peers
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| (*p, 2 + i as u8))
+                        .collect();
+                    world_with(tag, &placed, rt, false)
+                }
+
+                /// [`world`] with each peer on the server byte it names, and (S4.32 S5 part 3) the copier's peer
+                /// allocations target-chosen (the live source, the SEAM-08 marker) or named (each holder's own).
+                fn world_with(
+                    tag: &str,
+                    peers: &[([u8; 16], u8)],
+                    rt: &tokio::runtime::Runtime,
+                    target_chosen: bool,
+                ) -> World {
                     let pin = crate::exec::cross_server::W1_PIN_LOCK
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -4152,7 +4181,7 @@ mod bed_rerun {
                     let mut allocs = Vec::new();
                     let mut members =
                         vec![(COORD, 1u8, (0..6u8).map(|i| [0x90 + i; 16]).collect())];
-                    for (i, p) in peers.iter().enumerate() {
+                    for (i, (p, server)) in peers.iter().enumerate() {
                         let i = i as u8;
                         let (pool, alloc) = ([0xD0 + i; 16], [0x60 + i; 16]);
                         let h = holder(&format!("{tag}-{i}"), *p, pool, alloc, rt, &facts_of(*p));
@@ -4161,12 +4190,19 @@ mod bed_rerun {
                             id(*p),
                             PeerPool {
                                 pool,
-                                allocation: alloc,
+                                allocation: nv_stx_auth::capability::ReplicaAllocation::Named(
+                                    nv_stx_types::id::AllocationId::from_bytes(alloc).unwrap(),
+                                ),
                             },
                         ));
-                        members.push((*p, 2 + i, vec![pool]));
+                        members.push((*p, *server, vec![pool]));
                         holders.push(h);
                     }
+                    let allocations: Arc<dyn PeerAllocations> = if target_chosen {
+                        Arc::new(TargetChosenAllocations)
+                    } else {
+                        Arc::new(Allocs(allocs))
+                    };
                     let copier = Copier::new(
                         id(COORD),
                         nv_stx_types::topology::InstanceRef {
@@ -4174,9 +4210,9 @@ mod bed_rerun {
                             generation: nv_stx_types::generation::InstanceGeneration::new(1)
                                 .unwrap(),
                         },
-                        Box::new(conn),
+                        conn.factory(),
                         crate::exec::copier::default_tuning(),
-                        Arc::new(Allocs(allocs)),
+                        allocations,
                         30_000,
                     );
                     World {
@@ -4186,8 +4222,10 @@ mod bed_rerun {
                         faults,
                         cluster: Cluster {
                             members,
-                            eligible: Mutex::new(peers.to_vec()),
+                            eligible: Mutex::new(peers.iter().map(|(p, _)| *p).collect()),
                             copier: Some(Arc::new(copier)),
+                            fence_from: Mutex::new(None),
+                            views: std::sync::atomic::AtomicUsize::new(0),
                         },
                     }
                 }
@@ -4223,6 +4261,34 @@ mod bed_rerun {
                             }
                         },
                         Some(&w.cluster),
+                    )
+                }
+
+                /// [`put`] with its W1 pin reading `src` and the start's `ack`.
+                fn put_via(
+                    rt: &tokio::runtime::Runtime,
+                    w: &World,
+                    body: &[u8],
+                    src: &dyn W1Source,
+                    ack: Arc<crate::exec::bench_ack::BenchAck>,
+                ) -> (Result<px::Completed, PutFailure>, Arc<Outbox>) {
+                    ec_plain_route_put_acked(
+                        rt,
+                        body,
+                        RECORD_PATH,
+                        None,
+                        |a| {
+                            let (store, scope, _ec, stripe, _n) =
+                                route_wiring_any(&w.bed, &a.ctx, a.placement, None);
+                            Wiring {
+                                store,
+                                scope,
+                                stripe: Some(stripe),
+                                ec: None,
+                            }
+                        },
+                        Some(src),
+                        ack,
                     )
                 }
 
@@ -4455,6 +4521,296 @@ mod bed_rerun {
                     assert!(
                         w.holders.is_empty() && w.faults.is_empty(),
                         "harness: no peer"
+                    );
+                }
+
+                /// The peer placements of `e`, each `(node, pool, allocation)` from its locator.
+                fn peer_locations(e: &RecordDirectoryEntry) -> Vec<([u8; 16], [u8; 16], [u8; 16])> {
+                    e.placements
+                        .iter()
+                        .filter(|p| p.node_id != COORD.to_vec())
+                        .map(|p| {
+                            let loc = nv_stx_format::locator::decode_locator(&p.locator).unwrap();
+                            (
+                                <[u8; 16]>::try_from(p.node_id.as_slice()).unwrap(),
+                                loc.pool_id,
+                                loc.allocation_id,
+                            )
+                        })
+                        .collect()
+                }
+
+                /// S4.32 S5 part 3 (item 3) ALLOW through the REAL route_put: with the live allocation source (the
+                /// target-chosen marker) the copier knows nothing of its peers' pools, yet the C3 PUT is acknowledged
+                /// with every copy durable, and each peer placement the publication records is that peer's OWN
+                /// location (its pool and allocation, from its receipt's locator), never the marker or the synthetic
+                /// routing pool.
+                #[test]
+                fn s432_s5_target_chosen_c3_records_each_peers_own_location() {
+                    let rt = mt();
+                    let w = world_with("tc3", &[(B, 2), (C, 3)], &rt, true);
+                    let body = ec_plain_body(1000, 0x5C7);
+                    let (r, md) = put(&rt, &w, &body, RECORD_PATH);
+                    r.expect("acknowledged with every copy durable");
+                    let e = &md.mem.rows_of::<RecordDirectoryEntry>()[0];
+                    assert_eq!(nodes_of(e).len(), 3, "3 nodes: {e:?}");
+                    let got = peer_locations(e);
+                    assert_eq!(got.len(), 2);
+                    for (node, pool, alloc) in got {
+                        let h = w
+                            .holders
+                            .iter()
+                            .find(|h| *h.node.as_bytes() == node)
+                            .unwrap();
+                        assert_eq!(
+                            (pool, alloc),
+                            (h.pool, h.alloc),
+                            "{node:?}: its own location"
+                        );
+                        assert_ne!(alloc, [0; 16], "never the marker");
+                        assert_ne!(
+                            pool,
+                            crate::exec::copier::target_chosen_pool(&h.node),
+                            "never the routing pool"
+                        );
+                    }
+                    // (item 4) the PUT's ProtectionReceipt, built at W6 from the receipts it is published with
+                    let pr = w
+                        .cluster
+                        .copier
+                        .as_ref()
+                        .unwrap()
+                        .last_receipt()
+                        .expect("a protection receipt");
+                    assert_eq!(pr.case, nv_stx_topology::layout::Case::C3);
+                    assert_eq!(pr.ack_mode, nv_stx_metadata::catalog::AckMode::TwoSync);
+                    assert!(!pr.below_policy);
+                    assert_eq!(pr.slots.len(), 3);
+                    assert_eq!(pr.slots[0].node, id(COORD), "slot 0 the coordinator's");
+                    let slot_nodes: std::collections::BTreeSet<_> =
+                        pr.slots.iter().map(|s| s.node).collect();
+                    assert_eq!(slot_nodes.len(), 3);
+                    for sl in &pr.slots[1..] {
+                        let h = w.holders.iter().find(|h| h.node == sl.node).unwrap();
+                        assert_eq!(
+                            (sl.pool, sl.allocation),
+                            (h.pool, h.alloc),
+                            "from the locator"
+                        );
+                    }
+                    assert!(
+                        pr.slots.windows(2).all(|x| x[0].digest == x[1].digest),
+                        "every slot holds the same records"
+                    );
+                }
+
+                /// S4.32 S5 part 3 (MED-1 (i)) DENY: a holder fenced between W1 and W6 (the W6 re-check reads the
+                /// snapshot again) refuses the PUT with PutCheck::Protection: retryable 503 (Retry-After 5), nothing
+                /// published, and every peer stage the PUT held abandoned.
+                #[test]
+                fn s432_s5_a_w6_refusal_publishes_nothing_and_abandons() {
+                    let rt = mt();
+                    let w = world("w6", &[B, C], &rt);
+                    *w.cluster.fence_from.lock().unwrap() = Some((1, C));
+                    let body = ec_plain_body(1000, 0x5F6);
+                    let (r, md) = put(&rt, &w, &body, RECORD_PATH);
+                    retryable_503(&r, "W6 refused");
+                    assert!(
+                        w.cluster.views.load(SeqCst) >= 2,
+                        "harness: W1 and W6 both read the view"
+                    );
+                    assert!(
+                        md.mem.rows_of::<RecordDirectoryEntry>().is_empty(),
+                        "nothing published"
+                    );
+                    for h in &w.holders {
+                        let st = h.stages();
+                        assert_eq!(st.len(), 1, "harness: each peer held its stage before W6");
+                        assert_eq!(st[0].2, state::ABANDONED, "abandoned on {:?}", h.node);
+                    }
+                }
+
+                /// S4.32 S5 part 3 (MED-1 (ii)) ALLOW: a peer slot whose node is down at the W1 pin is re-placed
+                /// ONCE, before any byte, on the free eligible node of a free server; the re-placed PUT is acknowledged,
+                /// its publication names the re-placed node, and the W6 re-check (held to the slots as re-placed)
+                /// passes. The first PUT, with every peer up, shows which nodes the placement picks.
+                #[test]
+                fn s432_s5_a_replaced_slot_publishes_and_passes_w6() {
+                    const D: [u8; 16] = [0xB4; 16];
+                    let rt = mt();
+                    let peers = [(B, 2), (C, 3), (D, 4)];
+                    let body = ec_plain_body(1000, 0x5E7);
+                    let first = {
+                        let w = world_with("rp0", &peers, &rt, false);
+                        let (r, md) = put(&rt, &w, &body, RECORD_PATH);
+                        r.expect("harness: acknowledged");
+                        nodes_of(&md.mem.rows_of::<RecordDirectoryEntry>()[0])
+                    };
+                    let down = [B, C, D]
+                        .into_iter()
+                        .find(|n| first.contains(&n.to_vec()))
+                        .unwrap();
+                    let spare = [B, C, D]
+                        .into_iter()
+                        .find(|n| !first.contains(&n.to_vec()))
+                        .unwrap();
+                    let w = world_with("rp1", &peers, &rt, false);
+                    let i = peers.iter().position(|(n, _)| *n == down).unwrap();
+                    w.faults[i].down.store(true, SeqCst);
+                    let replaced0 = slots_replaced_count();
+                    let (r, md) = put(&rt, &w, &body, RECORD_PATH);
+                    r.expect("the re-placed PUT is acknowledged (W6 passed)");
+                    let e = &md.mem.rows_of::<RecordDirectoryEntry>()[0];
+                    let nodes = nodes_of(e);
+                    assert!(
+                        nodes.contains(&spare.to_vec()),
+                        "on the re-placed node: {e:?}"
+                    );
+                    assert!(!nodes.contains(&down.to_vec()), "not on the down node");
+                    assert_eq!(nodes.len(), 3);
+                    assert!(slots_replaced_count() > replaced0, "counted as re-placed");
+                }
+
+                /// S4.32 S5 part 3 (LOW-3) DENY: a re-place never lands on a server another slot already holds. B is
+                /// the only node of server 2; C and D share server 3. With B down, the only free node is on server 3,
+                /// which holds a slot: no re-place, the PUT is refused retryable BEFORE any byte (no stage reached any
+                /// target), never written and then refused at W6.
+                #[test]
+                fn s432_s5_a_replace_never_lands_on_a_held_server() {
+                    const D: [u8; 16] = [0xB4; 16];
+                    let rt = mt();
+                    let w = world_with("rps", &[(B, 2), (C, 3), (D, 3)], &rt, false);
+                    w.faults[0].down.store(true, SeqCst);
+                    let replaced0 = slots_replaced_count();
+                    let body = ec_plain_body(1000, 0x5E8);
+                    let (r, md) = put(&rt, &w, &body, RECORD_PATH);
+                    retryable_503(&r, "no re-place on a free server");
+                    assert!(md.mem.rows_of::<RecordDirectoryEntry>().is_empty());
+                    for f in &w.faults {
+                        assert_eq!(f.staged.load(SeqCst), 0, "before any byte");
+                    }
+                    assert_eq!(slots_replaced_count(), replaced0, "nothing re-placed");
+                }
+
+                /// S4.32 S5 part 3 (MED-2): a C3 PUT's two peer slots stage CONCURRENTLY: each stage waits at a
+                /// rendezvous of two, and both meet there (both in flight before either ends), so no lock is held
+                /// across one peer's stage. The PUT is acknowledged on three nodes.
+                #[test]
+                fn s432_s5_c3_slots_stage_concurrently() {
+                    let rt = mt();
+                    let w = world("conc", &[B, C], &rt);
+                    let meet = Rendezvous::new(2, std::time::Duration::from_secs(10));
+                    for f in &w.faults {
+                        *f.rendezvous.lock().unwrap() = Some(Arc::clone(&meet));
+                    }
+                    let body = ec_plain_body(1000, 0x5CC);
+                    let (r, md) = put(&rt, &w, &body, RECORD_PATH);
+                    r.expect("acknowledged");
+                    assert_eq!(
+                        meet.met.load(SeqCst),
+                        2,
+                        "both stages were in flight at once"
+                    );
+                    assert_eq!(
+                        nodes_of(&md.mem.rows_of::<RecordDirectoryEntry>()[0]).len(),
+                        3
+                    );
+                }
+
+                /// S4.32 S5 part 3 (item 6), slice G's decision through the REAL route_put with the bed-opened gate,
+                /// `protection.ack_mode = one-sync-holders` and an unversioned bucket:
+                /// - ALLOW (C3): 3 holders at policy: G's decision keeps the write's own one-sync decision (no
+                ///   below-policy, gate-closed, too-few-holders or versioned two-sync is counted); the copied PUT is
+                ///   acknowledged with every copy durable (S9 brings the holders' one-sync answer);
+                /// - DENY (D2): below policy: refused one-sync, two-sync counted `below_policy`, acknowledged two-sync.
+                #[cfg(feature = "bed-config-source")]
+                #[test]
+                fn s432_s5_g_c3_gate_open_keeps_one_sync_and_d2_is_two_sync() {
+                    use nv_stx_metadata::catalog::AckMode;
+                    let rt = mt();
+                    let w = world("g6", &[B, C], &rt);
+                    let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                    ack.open_cross_server_gate_on_bed();
+                    ack.set_ack_mode(AckMode::OneSyncHolders);
+                    assert!(ack.cross_server_gate_open(), "harness: bed-opened");
+                    let counts = |a: &crate::exec::bench_ack::BenchAck| {
+                        (
+                            a.below_policy_two_sync_count(),
+                            a.ack_mode_two_sync_count(),
+                            a.too_few_holders_two_sync_count(),
+                            a.versioned_holders_two_sync_count(),
+                        )
+                    };
+                    let body = ec_plain_body(1000, 0x5C6);
+                    let (r, md) = put_via(&rt, &w, &body, &w.cluster, Arc::clone(&ack));
+                    r.expect("C3 acknowledged");
+                    assert_eq!(
+                        nodes_of(&md.mem.rows_of::<RecordDirectoryEntry>()[0]).len(),
+                        3
+                    );
+                    assert_eq!(counts(&ack), (0, 0, 0, 0), "C3: one-sync allowed by G");
+                    *w.cluster.eligible.lock().unwrap() = vec![B];
+                    let (r, _) = put_via(&rt, &w, &body, &w.cluster, Arc::clone(&ack));
+                    r.expect("D2 acknowledged two-sync");
+                    assert_eq!(counts(&ack), (1, 0, 0, 0), "D2: two-sync, below policy");
+                    let pr = w.cluster.copier.as_ref().unwrap().last_receipt().unwrap();
+                    assert_eq!(pr.case, nv_stx_topology::layout::Case::D2);
+                    assert!(pr.below_policy, "the receipt says below policy");
+                }
+
+                /// S4.32 S5 part 3 (items 2, 3 and 5) END TO END on a bed build: the W1 view comes from the bed's
+                /// `server` labels (`BedServers`: this node and two peers on three labelled servers, both admitted by
+                /// the 0x22-fed set), the copier stages with the live target-chosen allocations, and the refusal is
+                /// lifted for bed builds (`COPIER_ACKS`): the PUT resolves C3 and is ACKNOWLEDGED with three
+                /// placements on three nodes, each peer's at its own location. PRESERVE: the same bed with no labels
+                /// builds no source, so the W1 pin has no bound view and the PUT takes main's one placement.
+                #[cfg(feature = "bed-config-source")]
+                #[test]
+                fn s432_s5_a_bed_with_server_labels_acks_c3_copies_end_to_end() {
+                    use crate::acceptor::peer_admitted::PeerAdmittedSet;
+                    use crate::config::server_of_label;
+                    use crate::exec::bed_servers::BedServers;
+                    assert!(
+                        crate::exec::cross_server::COPIER_ACKS,
+                        "lifted for bed builds"
+                    );
+                    let rt = mt();
+                    let w = world_with("bed", &[(B, 2), (C, 3)], &rt, true);
+                    let admitted = Arc::new(PeerAdmittedSet::new([id(B), id(C)]));
+                    let peers = [
+                        (id(B), server_of_label("srv-b")),
+                        (id(C), server_of_label("srv-c")),
+                    ];
+                    let bed = BedServers::new(
+                        id(COORD),
+                        server_of_label("srv-a"),
+                        &peers,
+                        Arc::clone(&admitted),
+                    )
+                    .expect("three labelled servers");
+                    let own: Vec<[u8; 16]> = (0..6u8).map(|i| [0x90 + i; 16]).collect();
+                    bed.note_own_pools(&own);
+                    bed.set_copier(Arc::clone(w.cluster.copier.as_ref().unwrap()));
+                    let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                    let body = ec_plain_body(1000, 0x5BE);
+                    let (r, md) = put_via(&rt, &w, &body, &bed, ack);
+                    r.expect("C3 acknowledged with every copy durable");
+                    let e = &md.mem.rows_of::<RecordDirectoryEntry>()[0];
+                    let want: std::collections::BTreeSet<Vec<u8>> =
+                        [COORD, B, C].iter().map(|n| n.to_vec()).collect();
+                    assert_eq!(nodes_of(e), want, "3 placements on 3 nodes");
+                    for (node, pool, alloc) in peer_locations(e) {
+                        let h = w
+                            .holders
+                            .iter()
+                            .find(|h| *h.node.as_bytes() == node)
+                            .unwrap();
+                        assert_eq!((pool, alloc), (h.pool, h.alloc), "its own location");
+                    }
+                    // PRESERVE: no labels, no source, main's path
+                    assert!(
+                        BedServers::new(id(COORD), None, &[(id(B), None), (id(C), None)], admitted)
+                            .is_none()
                     );
                 }
             }
@@ -9078,6 +9434,21 @@ mod bed_rerun {
                 wire: impl FnOnce(&crate::exec::Admitted) -> Wiring<'w, St>,
                 cross: Option<&dyn crate::exec::cross_server::W1Source>,
             ) -> (Result<px::Completed, PutFailure>, Arc<Outbox>) {
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                ec_plain_route_put_acked(rt, body, limits, keyed, wire, cross, ack)
+            }
+
+            /// [`ec_plain_route_put_crossed`] under the start's `ack` (S4.32 S5 part 3: its ack mode and gate set by the
+            /// test).
+            fn ec_plain_route_put_acked<'w, St: EncodedStore>(
+                rt: &tokio::runtime::Runtime,
+                body: &[u8],
+                limits: EngineLimits,
+                keyed: Option<Keyed<'_>>,
+                wire: impl FnOnce(&crate::exec::Admitted) -> Wiring<'w, St>,
+                cross: Option<&dyn crate::exec::cross_server::W1Source>,
+                ack: Arc<crate::exec::bench_ack::BenchAck>,
+            ) -> (Result<px::Completed, PutFailure>, Arc<Outbox>) {
                 use nv_stx_cp_019_tikv_metadata::record_value::encode_owned;
                 use nv_stx_metadata::authority::{
                     BucketRecordKey, GuardedTxn, MarkerPut, MetadataAuthority, MetadataScope,
@@ -9130,7 +9501,6 @@ mod bed_rerun {
                     ))
                     .unwrap();
                 }
-                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
                 let b = BenchPut {
                     ack: Arc::clone(&ack),
                     publisher: Arc::clone(&md) as Arc<dyn BgPublish>,
