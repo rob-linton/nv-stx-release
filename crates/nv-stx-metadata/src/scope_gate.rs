@@ -195,8 +195,10 @@
 //! `0x01` (point get) and one of its NamespaceNameIndex `0x2E` rows (point get, insert-if-absent) under the tenant's
 //! header; the infrastructure NamespaceOwnership `0x02` row of its exact pair; and its new namespace's NamespaceFence
 //! `0x0F`, NamespaceSecurityProfile `0xC0` version 1 and namespace PolicyStripe `0x05` rows (point get,
-//! insert-if-absent). No delete, overwrite, plain put, marker, range read of its own rows, other tenant, namespace,
-//! principal, bucket stripe, profile version or family.
+//! insert-if-absent), and (S2.x-M) a principal mirror row of its new namespace at stripe 0 (point get,
+//! insert-if-absent; CP-019 writes only the tenant root's, named by the TenantRecord it reads). No delete, overwrite,
+//! plain put, marker, range read of its own rows, other tenant, namespace, principal, bucket stripe, profile version or
+//! family.
 //!
 //! (S5.8 slice 1; nv-stx5's SEAM-03 ruling of 15 November 2026, item 3) [`ScopePurpose::IngressGroups`] is read-only
 //! and exact: point gets of infrastructure IngressGroup `0x0B` rows, each key exactly `<infrastructure> 0B ‖ group_id`
@@ -2877,6 +2879,12 @@ impl ScopeGate {
                     FAMILY_ADMIN_AUDIT_EVENT
                     | FAMILY_ADMIN_AUDIT_HEAD
                     | FAMILY_ADMIN_AUDIT_BATCH => exact_admin_audit_key(&self.header, family, key),
+                    // (S2.x-M) and one principal mirror row of its new namespace (stripe 0): the tenant root's, which
+                    // CP-019 names from the TenantRecord this transaction reads (the grant does not carry the root)
+                    FAMILY_POLICY_STRIPE => self.authz_exact.iter().any(|(f, k)| {
+                        (*f == family && k.as_slice() == key)
+                            || (*f == FAMILY_NAMESPACE_FENCE && new_namespace_mirror_key(key, k))
+                    }),
                     _ => self
                         .authz_exact
                         .iter()
@@ -4853,6 +4861,29 @@ fn tenant_name_row_key(key: &[u8], tenant: &[u8]) -> bool {
             && r.esc().is_ok_and(|name| !name.is_empty())
             && r.finish().is_ok()
     })
+}
+
+/// Under `NamespaceCreate` (S2.x-M): `key` is one principal mirror row, `<namespace header> 05 03 ‖ principal ‖ 00 00`
+/// (PolicyStripe `0x05`, `scope_kind` `0x03`, stripe 0), of exactly the namespace whose NamespaceFence key is `fence`
+/// (the scope's new namespace, pinned at construction); another namespace's or tenant's mirror, another stripe, an
+/// NsPolicy or bucket stripe, or trailing bytes are not one. Which principal is CP-019's to decide (the tenant root).
+// SEAM-03 INV-MD-02: the new namespace's own mirror rows only; the gate narrows every write to insert-if-absent
+fn new_namespace_mirror_key(key: &[u8], fence: &[u8]) -> bool {
+    let (Ok((f, _)), Ok((h, mut r))) = (read_header(fence), read_header(key)) else {
+        return false;
+    };
+    f.domain == DomainClass::Namespace
+        && f.family == FAMILY_NAMESPACE_FENCE
+        && h.domain == DomainClass::Namespace
+        && h.tenant == f.tenant
+        && h.namespace == f.namespace
+        && h.family == FAMILY_POLICY_STRIPE
+        && h.record_family == FAMILY_POLICY_STRIPE
+        && r.byte()
+            .is_ok_and(|k| k == crate::authority::STRIPE_SCOPE_PRINCIPAL)
+        && r.id().is_ok()
+        && r.u16().is_ok_and(|s| s == 0)
+        && r.finish().is_ok()
 }
 
 /// Under `ClusterSessionRead`: `key` is exactly one row of `family` (module doc). A `0x29` key is the system scope's
