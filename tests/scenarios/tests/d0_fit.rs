@@ -2190,16 +2190,33 @@ fn an_unread_sample_never_hides_a_limit() {
         s[7]["phase"] = json!(phase);
         s
     };
-    let doc = scored(&four("big-put"), "four big-put samples");
+    // like for like (XO ruling (c), row s120-owed-r1-bigobj): four big-put samples against three comparator ones
+    // are no comparison, so `unavailable` with both counts, never met or not met
+    let c = cond(
+        &scored(&four("big-put"), "four big-put, three comparator"),
+        "big_object:lb",
+    );
+    assert_eq!(
+        c["status"], "unavailable",
+        "four big-put, three comparator: {c}"
+    );
+    assert_eq!(c["samples"], json!({"big-put": 4, "big-put-comparator": 3}));
+    // so the four big-put rows below also relabel s[8] (multipart) into the comparator: four of each
+    let matched = || {
+        let mut s = four("big-put");
+        s[8]["phase"] = json!("big-put-comparator");
+        s
+    };
+    let doc = scored(&matched(), "four big-put samples");
     let c = cond(&doc, "big_object:lb");
     assert_eq!(c["status"], "met", "four big-put samples: {c}");
     assert!(c["charge"]["big_peak"].is_u64(), "compared: {c}");
-    let mut s = four("big-put");
+    let mut s = matched();
     unread(&mut s, 5, "memory_current");
     let c = cond(&scored(&s, "a big-put charge unread"), "big_object:lb");
     assert_eq!(c["status"], "unavailable", "a big-put charge unread: {c}");
     // a measured breach in the readable big-put samples still fails with one unread
-    let mut s = four("big-put");
+    let mut s = matched();
     unread(&mut s, 5, "memory_current");
     s[6]["units"]["lb"]["memory_current"] = json!(1000 * MIB);
     let c = cond(&scored(&s, "a breach and a charge unread"), "big_object:lb");
