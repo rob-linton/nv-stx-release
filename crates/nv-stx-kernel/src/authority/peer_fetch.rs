@@ -16,7 +16,10 @@
 //! - **R4** the lifetime is 1..=300,000 ms (default 30 s).
 //!
 //! The read generation is the coordinator's validated placement generation for the holder (SEAM-11 §3.20); this issuer
-//! binds it as given and the holder checks it against its own (step 6).
+//! binds it as given and the holder checks it against its own (step 6). The object generation is, likewise, the
+//! publication the coordinator resolved the records under (its ObjectVersion and RecordDirectory reads), bound as given;
+//! the holder checks each record against its own RecordOwner `0x2B` row of that record, so a token naming another
+//! generation fetches nothing (nv-stx7's SEAM-14 ruling of 23 November 2026).
 
 use nv_stx_auth::capability::{
     DEFAULT_TTL_MS, FetchPurpose, HolderBinding, MAX_FETCH_RECORDS, MAX_TTL_MS, PeerFetchBinding,
@@ -25,7 +28,7 @@ use nv_stx_auth::capability::{
 use nv_stx_auth::error::AuthError;
 use nv_stx_types::context::{AccessClass, AdmissionRef, RequestContext};
 use nv_stx_types::generation::PlacementGeneration;
-use nv_stx_types::id::{RecordId, ScopedCapabilityId};
+use nv_stx_types::id::{InternalGenerationId, RecordId, ScopedCapabilityId};
 use nv_stx_types::topology::{InstanceRef, ServiceInstanceRef, ServiceRole};
 
 /// The peer holder a `PeerFetch` token is for: from the holder's verified C4 HELLO_ACK and admission decision (never
@@ -51,6 +54,8 @@ pub struct PeerFetchIssue<'a> {
     pub purpose: FetchPurpose,
     /// The placement generation the holder was resolved under.
     pub read_generation: PlacementGeneration,
+    /// The object generation (`InternalGenerationId`) every record was written under.
+    pub generation: InternalGenerationId,
     /// The records the holder may return.
     pub record_ids: &'a [RecordId],
     /// The holder.
@@ -155,6 +160,8 @@ pub fn issue_peer_fetch(
         scope: *req.ctx.scope(),
         target: req.holder.service,
         read_generation: req.read_generation,
+        // SEAM-14 INV-AUZ-31: the token binds the internal generation the records were written under
+        generation: req.generation,
         purpose: req.purpose,
         record_ids,
     };

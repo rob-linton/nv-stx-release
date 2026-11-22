@@ -1,6 +1,6 @@
 //! SEAM-14 CT-AUZ-62, kind 7 `PeerFetch` (S4.32 slice S2f): the peer-fetch token minted through
 //! `nv_stx_auth::capability::mint_peer_fetch` and verified with `verify_peer_fetch`, both halves. DENY: a token for
-//! another namespace, node, read generation, purpose or record, a stale read generation (step 6), a renewable kind 7
+//! another namespace, node, read generation, object generation, purpose or record, a stale read generation (step 6), a renewable kind 7
 //! header, malformed bindings at mint, a kind 6 token presented as kind 7, and a kind 7 token presented to `verify`,
 //! `verify_replica_write`, `verify_bucket_admin` and `verify_writer_lock`. ALLOW: the fetch the token was minted for,
 //! each purpose, and a subset of its records. The issuer's rules (`authority::peer_fetch`, which needs a kernel-minted
@@ -66,6 +66,7 @@ fn binding(purpose: FetchPurpose) -> PeerFetchBinding {
         scope: scope(2),
         target: target(5),
         read_generation: pg(7),
+        generation: tid::<_>(0x70),
         purpose,
         record_ids: records(&[0x61, 0x62, 0x63]),
     }
@@ -188,6 +189,7 @@ struct Fetch {
     ns: u8,
     node: u8,
     read_generation: u64,
+    generation: u8,
     purpose: FetchPurpose,
     records: Vec<u8>,
 }
@@ -198,6 +200,7 @@ impl Fetch {
             ns: 2,
             node: 5,
             read_generation: 7,
+            generation: 0x70,
             purpose,
             records: vec![0x61, 0x62, 0x63],
         }
@@ -208,6 +211,7 @@ fn check(t: &[u8], f: &Fetch, current: u64) -> Result<PeerFetchBodyClaim, Refusa
     let key = key();
     let mut seen = SeenTable::new(8);
     let ids = records(&f.records);
+    let generation = tid::<_>(f.generation);
     verify_peer_fetch(
         t,
         &holder_ctx(&key),
@@ -215,6 +219,7 @@ fn check(t: &[u8], f: &Fetch, current: u64) -> Result<PeerFetchBodyClaim, Refusa
             scope: &scope(f.ns),
             target: &target(f.node),
             read_generation: pg(f.read_generation),
+            generation: &generation,
             purpose: f.purpose,
             record_ids: &ids,
         },
@@ -290,6 +295,13 @@ fn ct_auz_62_peer_fetch_deny_another_namespace_node_generation_purpose_or_record
             "another read generation named by the fetch",
             Fetch {
                 read_generation: 8,
+                ..Fetch::ok(FetchPurpose::Read)
+            },
+        ),
+        (
+            "another object generation named by the fetch",
+            Fetch {
+                generation: 0x71,
                 ..Fetch::ok(FetchPurpose::Read)
             },
         ),

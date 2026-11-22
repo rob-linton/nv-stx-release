@@ -11,7 +11,9 @@
 //! - DENY, each beside an ALLOW on the same bed: an lb-role session; a token for another namespace, record or node; a
 //!   stale read generation; a wrong purpose; a kind-6 `ReplicaWrite` token and every other kind (kind 1 included)
 //!   presented for a fetch; a kind-7 token presented to a stage (`verify_replica_write`); a locator not on this node; a
-//!   grant or release off the fetch's own stream; a fetch over the purpose's node budget.
+//!   grant or release off the fetch's own stream; a fetch over the purpose's node budget; a token for another object
+//!   generation than the stored records were written under (by the holder's RecordOwner rows), and a record of another
+//!   publication or with no owner row inside an otherwise valid fetch.
 #![allow(clippy::arithmetic_side_effects, clippy::cast_possible_truncation)]
 
 use std::time::Instant;
@@ -33,7 +35,6 @@ use nv_stx_rpc::proto::exec as px;
 use nv_stx_transport::window::GrantLedger;
 use nv_stx_types::context::{BucketEncryptionSummary, EncryptionSummary};
 use nv_stx_types::id::StagingLeaseId;
-use nv_stx_types::scope::NamespaceScope;
 use prost::Message;
 
 use super::window_tests::{Wire, feed, payload_of};
@@ -43,11 +44,29 @@ use crate::exec::peer_stage::fetch::{FetchStep, NODE_FETCH_READ_BYTES};
 
 /// The records of every ALLOW: two 4 MiB records and one of 1,000 bytes (11 windows).
 const BIG: usize = 4 << 20;
+/// The object generation (`InternalGenerationId` `tid(GEN)`) the bed's records are written under.
+const GEN: u8 = 0x6E;
+
+fn generation(n: u8) -> InternalGenerationId {
+    tid(n)
+}
 
 /// Writes `(n, payload)` records into [`ALLOC`] on the bed's pool through the drive set (a local PUT's write path, its
-/// `fdatasync` and receipts), and returns each record's kind-1 locator encoding.
+/// `fdatasync` and receipts) under object generation [`GEN`], and returns each record's kind-1 locator encoding.
 async fn store(b: &Bed, recs: &[(u8, &[u8])]) -> Vec<Vec<u8>> {
+    store_under(b, recs, GEN).await
+}
+
+/// [`store`] under object generation `tid(g)`: each record's RecordOwner row names it, as the PUT's intent row does.
+async fn store_under(b: &Bed, recs: &[(u8, &[u8])], g: u8) -> Vec<Vec<u8>> {
     let c = ctx();
+    for (n, _) in recs {
+        b.owners.insert(
+            c.scope(),
+            RecordId::from_bytes(record_id(*n)).unwrap(),
+            generation(g),
+        );
+    }
     let s = c.scope();
     let scope = StoreScope {
         capability: tid(0x98),
@@ -99,6 +118,8 @@ struct FetchGrant {
     namespace: Option<u8>,
     node: [u8; 16],
     read_generation: u64,
+    /// The object generation `tid(generation)`.
+    generation: u8,
     purpose: FetchPurpose,
     records: Vec<u8>,
 }
@@ -109,6 +130,7 @@ impl FetchGrant {
             namespace: None,
             node: NODE,
             read_generation: 1,
+            generation: GEN,
             purpose,
             records: records.to_vec(),
         }
@@ -145,6 +167,7 @@ fn fetch_token(g: &FetchGrant) -> Vec<u8> {
             ctx: &c,
             purpose: g.purpose,
             read_generation: pg(g.read_generation),
+            generation: generation(g.generation),
             record_ids: &ids,
             holder: FetchHolder {
                 instance: instance(),
@@ -188,6 +211,7 @@ fn fetch_body(
                 locator: loc.to_vec(),
             })
             .collect(),
+        generation: generation(GEN).as_bytes().to_vec(),
     }
 }
 
@@ -547,6 +571,79 @@ async fn s432_s2f_deny_a_stale_read_generation() {
     assert!(accepted(&answer_of(&b, &mut s, &fetch_env(body)).await));
 }
 
+/// DENY (nv-stx7's SEAM-14 ruling of 23 November 2026: the holder checks the object generation): the stored records
+/// were written under generation `GEN` (their RecordOwner rows). A token and request both naming another generation
+/// pass the capability steps but fetch nothing (SOURCE_MOVED, IO_NOT_FOUND, no fetch held); a request naming another
+/// generation than its token is AUZ_CAPABILITY_INVALID; inside a fetch for `GEN`, a record whose owner row names
+/// another publication, or a record with no owner row, refuses the whole fetch. ALLOW beside each: the token for `GEN`
+/// and the records written under it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s432_s2f_deny_a_token_for_another_object_generation() {
+    let (b, _, locators) = stored_bed("f-objgen", [0xFA; 16]).await;
+    let all = refs(&locators);
+    let mut s = session(ServiceRole::Storage, COORD);
+    let not_here = (RpcStatus::SourceMoved, code(io::IO_NOT_FOUND));
+    let grant = |g: u8, recs: &[u8]| FetchGrant {
+        generation: g,
+        ..FetchGrant::ok(FetchPurpose::Read, recs)
+    };
+    let body_at = |g: u8, token_g: u8, recs: &[(u8, &[u8])]| {
+        let ids: Vec<u8> = recs.iter().map(|(n, _)| *n).collect();
+        let mut body = fetch_body(fetch_token(&grant(token_g, &ids)), purpose::READ, 1, recs);
+        body.generation = generation(g).as_bytes().to_vec();
+        body
+    };
+    // ALLOW: the generation the records were written under
+    assert!(accepted(
+        &answer_of(&b, &mut s, &fetch_env(body_at(GEN, GEN, &all))).await
+    ));
+    // DENY: token and request agree on another generation; the holder's own rows refuse it
+    let r = b
+        .target
+        .serve(&mut s, &fetch_env(body_at(0x6F, 0x6F, &all)))
+        .await;
+    assert_eq!(
+        refusal(&r),
+        not_here,
+        "a token for another object generation"
+    );
+    assert!(s.fetching_is_none(), "nothing is held for a refused fetch");
+    b.target.end_session(&mut s);
+    // DENY: the request names another generation than its token
+    assert_eq!(
+        refusal(&answer_of(&b, &mut s, &fetch_env(body_at(0x6F, GEN, &all))).await).0,
+        RpcStatus::CapabilityInvalid,
+        "the request names another object generation than its token"
+    );
+    // DENY: record 2 now belongs to another publication; a GEN fetch naming it refuses whole
+    b.owners.insert(
+        ctx().scope(),
+        RecordId::from_bytes(record_id(2)).unwrap(),
+        generation(0x6F),
+    );
+    assert_eq!(
+        refusal(&answer_of(&b, &mut s, &fetch_env(body_at(GEN, GEN, &all))).await),
+        not_here,
+        "a record of another publication inside the fetch"
+    );
+    // ALLOW: the records still written under GEN
+    let kept = [all[0], all[2]];
+    assert!(accepted(
+        &answer_of(&b, &mut s, &fetch_env(body_at(GEN, GEN, &kept))).await
+    ));
+    // DENY: a record with no owner row (written to the pool, its intent row absent)
+    let payload = payload_of(1_000, 4);
+    let loc4 = store(&b, &[(4, &payload)]).await;
+    b.owners
+        .remove(ctx().scope(), RecordId::from_bytes(record_id(4)).unwrap());
+    let four = [(4u8, loc4[0].as_slice())];
+    assert_eq!(
+        refusal(&answer_of(&b, &mut s, &fetch_env(body_at(GEN, GEN, &four))).await),
+        not_here,
+        "a record with no owner row"
+    );
+}
+
 /// DENY: a wrong purpose. Every pair of distinct purposes: a token bound to one, presented for another, is
 /// AUZ_CAPABILITY_INVALID (a Read token never serves Repair or Reconstruct, and the reverse). ALLOW: each token for its
 /// own purpose.
@@ -816,6 +913,7 @@ fn s432_s2f_deny_the_issuers_refusal_rules() {
                 ctx: c,
                 purpose: p,
                 read_generation: pg(1),
+                generation: generation(GEN),
                 record_ids: ids,
                 holder,
                 issuer: InstanceRef {

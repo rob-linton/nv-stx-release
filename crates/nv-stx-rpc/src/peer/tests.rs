@@ -154,6 +154,7 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("peer", "FetchSource", "read_generation", 2),
     ("peer", "FetchSource", "capability", 3),
     ("peer", "FetchSource", "records", 4),
+    ("peer", "FetchSource", "generation", 6),
     ("peer", "FetchedRecord", "record_id", 1),
     ("peer", "FetchedRecord", "kind", 2),
     ("peer", "FetchedRecord", "representation", 3),
@@ -597,6 +598,7 @@ fn fetch() -> pp::FetchSource {
         read_generation: 3,
         capability: vec![0xCA; 200],
         records: vec![fetch_ref(1), fetch_ref(2)],
+        generation: vec![0x6E; 16],
     }
 }
 
@@ -637,6 +639,7 @@ fn s432_s2f_fetch_bodies_round_trip_byte_exact() {
 
 /// S2f, both halves of the holder's request check. ALLOW: each served purpose, 128 records, and the request after a
 /// wire round trip. DENY: ComputeOffload (not served), purpose 0 and 5, a commit named on a fetch, read generation 0,
+/// no or a zero object generation,
 /// no or an over-long token, no or 129 records, a repeated record, a zero ID or security domain, a short locator, a
 /// stage body under method 2 and a fetch body under method 1.
 #[test]
@@ -665,6 +668,8 @@ fn s432_s2f_fetch_source_checks_both_halves() {
         ("purpose 0", |b| b.purpose = purpose::UNSPECIFIED, "BadCode"),
         ("purpose 5", |b| b.purpose = 5, "BadCode"),
         ("read generation 0", |b| b.read_generation = 0, "Zero"),
+        ("no object generation", |b| b.generation.clear(), "BadId"),
+        ("zero object generation", |b| b.generation = vec![0; 16], "BadId"),
         ("no capability", |b| b.capability.clear(), "Length"),
         ("capability 4097", |b| b.capability = vec![1; 4097], "Length"),
         ("no records", |b| b.records.clear(), "Length"),

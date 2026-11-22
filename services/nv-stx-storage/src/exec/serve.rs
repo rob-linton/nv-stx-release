@@ -646,6 +646,9 @@ pub(in crate::exec) struct PoolsStageHost {
     placement: nv_stx_types::generation::PlacementGeneration,
     /// S4.32 S2f: the record reader a fetch reads stored bytes through (the node's `DriveSet`); `None` serves no fetch.
     reader: Option<Arc<dyn super::peer_stage::fetch::StoredReader>>,
+    /// S4.32 S2f: the RecordOwner `0x2B` source a fetch checks each record's object generation against; `None` serves
+    /// no fetch. Its CP-019 reader comes with this host's product construction (the acceptor's C4 arm).
+    owners: Option<Arc<dyn super::peer_stage::fetch::RecordOwners>>,
 }
 
 impl super::peer_stage::StageHost for PoolsStageHost {
@@ -678,6 +681,10 @@ impl super::peer_stage::StageHost for PoolsStageHost {
 
     fn reader(&self) -> Option<&dyn super::peer_stage::fetch::StoredReader> {
         self.reader.as_deref()
+    }
+
+    fn owners(&self) -> Option<&dyn super::peer_stage::fetch::RecordOwners> {
+        self.owners.as_deref()
     }
 }
 

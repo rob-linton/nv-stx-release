@@ -11,7 +11,9 @@
 //! 4. holds one fetch per C4 session, and reserves the records' spans (rounded up to [`PEER_WINDOW`]) from this
 //!    node's fetch budget of the purpose's class ([`FetchBudgets`]: `Read` apart from `Reconstruct`/`Repair`, so a client
 //!    GET never waits behind re-protection); over it the answer is `DECLINED_OVERLOAD` before any read;
-//! 5. reads each record whole, AS STORED, from this node's own allocation of the namespace (the locator's pool and
+//! 5. checks each record was written under the token's object generation, from this node's RecordOwner `0x2B` row of
+//!    the record ([`RecordOwners`]; neither the record header nor its AAD carries the generation), then
+//!    reads each record whole, AS STORED, from this node's own allocation of the namespace (the locator's pool and
 //!    allocation must be this node's READ scope of that namespace; the store re-checks owner, record and domain,
 //!    SEAM-04 INV-PF-09). Nothing is decoded: the bytes are the stored payload the store verified, with the
 //!    representation and TLVs it was written with (SEAM-08 INV-RPC-31);
@@ -33,7 +35,7 @@ use nv_stx_auth::capability::{
 };
 use nv_stx_auth::error::AuthError;
 use nv_stx_encoded_store::store::{EncodedStore, PfError, ReadRequest, StoreScope};
-use nv_stx_errors::{err, io};
+use nv_stx_errors::{ErrorCode, err, io};
 use nv_stx_format::locator::{RecordLocatorV1, decode_locator};
 use nv_stx_format::record::RecordHeaderV1;
 use nv_stx_object_io::pipeline::drive_io::DriveId;
@@ -47,7 +49,9 @@ use nv_stx_rpc::proto::peer as pp;
 use nv_stx_rpc::status::RpcStatus;
 use nv_stx_types::context::AdmissionRef;
 use nv_stx_types::generation::PlacementGeneration;
-use nv_stx_types::id::{AllocationId, RecordId, ScopedCapabilityId, SecurityDomainId};
+use nv_stx_types::id::{
+    AllocationId, InternalGenerationId, RecordId, ScopedCapabilityId, SecurityDomainId,
+};
 use nv_stx_types::scope::NamespaceScope;
 use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
 use prost::Message;
@@ -107,6 +111,20 @@ impl<T: EncodedStore + Send + Sync> StoredReader for T {
             Ok(StoredRecord { header, payload })
         })
     }
+}
+
+/// A [`RecordOwners::written_under`] future.
+pub(crate) type OwnerFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<InternalGenerationId>, ErrorCode>> + Send + 'a>>;
+
+/// What a fetch needs of this node's metadata: the object generation a record was written under. SEAM-04's record
+/// header (`RecordHeaderV1`) and AAD carry no object generation, and the RecordDirectory `0x22` row's key and value
+/// carry none either (`live_generation` is its reuse/retire counter); the record's RecordOwner `0x2B` intent row does
+/// (field 4 `generation`, "InternalGenerationId of the attempt that wrote the record"; SEAM-03 D37 K-2).
+pub(crate) trait RecordOwners: Send + Sync {
+    /// The `InternalGenerationId` `record` of `scope` was written under, from its RecordOwner row; `Ok(None)` without
+    /// one; `Err` for a failed read.
+    fn written_under<'a>(&'a self, scope: &'a NamespaceScope, record: RecordId) -> OwnerFuture<'a>;
 }
 
 /// The node's fetch budgets, one per class.
@@ -318,6 +336,9 @@ impl<H: StageHost> PeerTarget<H> {
         let not_here = (RpcStatus::SourceMoved, io::IO_NOT_FOUND);
         let purpose = FetchPurpose::from_code(body.purpose).ok_or(malformed)?;
         let read_generation = PlacementGeneration::new(body.read_generation).ok_or(malformed)?;
+        let generation = id16(&body.generation)
+            .and_then(|b| InternalGenerationId::from_bytes(b).ok())
+            .ok_or(malformed)?;
         let wanted = body
             .records
             .iter()
@@ -347,6 +368,7 @@ impl<H: StageHost> PeerTarget<H> {
             scope,
             target: &me,
             read_generation,
+            generation: &generation,
             purpose,
             record_ids: &record_ids,
         };
@@ -371,10 +393,33 @@ impl<H: StageHost> PeerTarget<H> {
             );
             return Err(overload);
         }
-        let Some(reader) = self.host.reader() else {
-            tracing::warn!("C4 fetch refused: this node has no record reader");
+        let (Some(reader), Some(owners)) = (self.host.reader(), self.host.owners()) else {
+            tracing::warn!(
+                "C4 fetch refused: this node has no record reader or record owner source"
+            );
             return Err((RpcStatus::MethodUnsupported, err::ERR_UNSUPPORTED));
         };
+        // SEAM-14 INV-AUZ-31: every record was written under the token's object generation, by this holder's own
+        // record of it (its RecordOwner row), never the coordinator's word; checked before any budget or byte is held
+        for w in &wanted {
+            match owners.written_under(scope, w.id).await {
+                Ok(Some(g)) if g == generation => {}
+                Ok(found) => {
+                    tracing::warn!(
+                        owner_row = found.is_some(),
+                        "C4 fetch refused: a record was not written under the token's object generation"
+                    );
+                    return Err(not_here);
+                }
+                Err(code) => {
+                    tracing::warn!(
+                        code = code.get(),
+                        "C4 fetch refused: a record's owner row could not be read"
+                    );
+                    return Err((RpcStatus::AuthorityUnavailable, code));
+                }
+            }
+        }
         // SEAM-08 INV-RPC-36: the fetch budget is its own class per purpose, never WorkerCredits' reserved Meta share;
         // over the node bound the fetch is declined BEFORE any read, so memory is bounded by the declared spans
         let window = u64::from(PEER_WINDOW);

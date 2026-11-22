@@ -180,6 +180,8 @@ message FetchSource {
   bytes capability = 3;                 // SEAM-14 PeerFetch (kind 7) token, 1..4096 bytes
   repeated FetchRecordRef records = 4;  // 1..128, no record twice
   reserved 5;                           // §3.23 `transport: TransportPlan` (the RDMA / relay slice)
+  bytes generation = 6;                 // 16-byte SEAM-02 InternalGenerationId every record was written under (the
+                                        // token's object generation); the holder checks each record's own
 }
 
 // S2f: one fetched record as the holder stored it (SEAM-04 §3.21a EncodedRecord's header facts); its stored bytes

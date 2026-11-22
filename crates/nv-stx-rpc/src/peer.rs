@@ -481,7 +481,8 @@ pub fn validate_peer_envelope(
     }
 }
 
-/// Checks a `FetchSource` body (PEER 2, S2f): a served purpose, a non-zero read generation, a token of 1 to
+/// Checks a `FetchSource` body (PEER 2, S2f): a served purpose, a non-zero read generation, a 16-byte non-zero object
+/// generation, a token of 1 to
 /// [`MAX_CAPABILITY`] bytes, and 1 to [`MAX_FETCH_RECORDS`] records, each with a non-zero ID and security domain and an
 /// 80-byte locator, no record twice.
 ///
@@ -502,6 +503,7 @@ pub fn validate_fetch_source(b: &pp::FetchSource) -> Result<()> {
         });
     }
     nonzero(b.read_generation, "read_generation")?;
+    id(&b.generation, "generation")?;
     bounded(&b.capability, 1, MAX_CAPABILITY, "capability")?;
     if b.records.is_empty() || b.records.len() > MAX_FETCH_RECORDS {
         return Err(ExecError::Length { field: "records" });

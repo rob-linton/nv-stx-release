@@ -8,12 +8,13 @@
 //! - **Binding** (struct `0x1406` v1, the next free code of SEAM-14's `0x1403-0x14FF` block after `0x1403`
 //!   BucketAdmin, `0x1404` WriterLock and `0x1405` ReplicaWrite): the namespace, the holder node (role `Storage` only),
 //!   the read generation (the SEAM-11 placement generation the coordinator's kernel resolved the holder under), the
-//!   purpose (Reconstruct, Repair or Read) and the record IDs (1..=[`MAX_FETCH_RECORDS`], strictly ascending, so the
+//!   object generation (the SEAM-02 `InternalGenerationId` every named record was written under; nv-stx7's SEAM-14
+//!   ruling of 23 November 2026 on DESIGN's v8 capability bullet), the purpose (Reconstruct, Repair or Read) and the record IDs (1..=[`MAX_FETCH_RECORDS`], strictly ascending, so the
 //!   encoding is canonical).
 //! - **Body**: the binding, the holder's admission, ops exactly [`CapOps::FETCH`] (never `READ`), no `io`, the empty
 //!   extension context. No principal and no guard digest: a peer fetch carries no S3 key and returns stored bytes only.
 //! - **Header**: never renewable; a renewable kind 7 header is refused at step 1.
-//! - **Step 5**: the request's scope, holder, read generation and purpose equal the token's, and every record it
+//! - **Step 5**: the request's scope, holder, read generation, object generation and purpose equal the token's, and every record it
 //!   fetches is one the token names. **Step 6**: the holder's admission and the read generation are current
 //!   ([`PeerFetchCurrencyCheck`]); a stale one is `AUZ_STALE_GENERATION`.
 
@@ -23,7 +24,7 @@ use nv_stx_types::canon::Writer;
 use nv_stx_types::canon::{Reader, StructCode};
 use nv_stx_types::context::{AdmissionRef, ExtensionContext};
 use nv_stx_types::generation::PlacementGeneration;
-use nv_stx_types::id::{RecordId, ScopedCapabilityId};
+use nv_stx_types::id::{InternalGenerationId, RecordId, ScopedCapabilityId};
 use nv_stx_types::scope::NamespaceScope;
 #[cfg(feature = "mint-peer-fetch")]
 use nv_stx_types::topology::InstanceRef;
@@ -88,6 +89,9 @@ pub struct PeerFetchBinding {
     /// The read generation: the placement generation the coordinator's kernel resolved this holder under (SEAM-11
     /// §3.20).
     pub read_generation: PlacementGeneration,
+    /// The object generation: the publication (`InternalGenerationId`) every named record was written under. The
+    /// holder also checks each record against its own record of that generation (SEAM-08 §3.23 holder rule).
+    pub generation: InternalGenerationId,
     /// Why the coordinator fetches; the request's purpose must equal it.
     pub purpose: FetchPurpose,
     /// The records the coordinator may fetch from the holder: 1..=128, strictly ascending.
@@ -120,6 +124,7 @@ impl PeerFetchBinding {
         self.scope.encode(w);
         self.target.encode(w);
         self.read_generation.encode(w);
+        self.generation.encode(w);
         w.u8(self.purpose.code());
         let n = u16::try_from(self.record_ids.len()).map_err(|_| invalid())?;
         w.u16(n);
@@ -136,6 +141,7 @@ impl PeerFetchBinding {
         let scope = NamespaceScope::decode(r).map_err(dm)?;
         let target = ServiceInstanceRef::decode(r).map_err(dm)?;
         let read_generation = PlacementGeneration::decode(r).map_err(dm)?;
+        let generation = InternalGenerationId::decode(r).map_err(dm)?;
         // an unknown or unbindable purpose is refused, never defaulted
         let purpose =
             FetchPurpose::from_code(u32::from(r.u8().map_err(dm)?)).ok_or_else(invalid)?;
@@ -153,6 +159,7 @@ impl PeerFetchBinding {
             scope,
             target,
             read_generation,
+            generation,
             purpose,
             record_ids,
         })
@@ -269,6 +276,8 @@ pub struct PeerFetchRequestFacts<'a> {
     pub target: &'a ServiceInstanceRef,
     /// The read generation the request names.
     pub read_generation: PlacementGeneration,
+    /// The object generation the request names.
+    pub generation: &'a InternalGenerationId,
     /// The purpose the request names.
     pub purpose: FetchPurpose,
     /// The records the request fetches.
@@ -347,13 +356,15 @@ pub fn verify_peer_fetch(
         holder,
         Some(seen),
     )?;
-    // step 5: the fetch is the token's: same namespace, holder, read generation and purpose, and every record it reads
+    // step 5: the fetch is the token's: same namespace, holder, read generation, object generation and purpose, and every record it reads
     // is one the token names (binary search over the canonical ascending list)
     let claim = &body.binding;
-    // SEAM-14 INV-AUZ-31: a token for another namespace, node, generation, purpose or record fetches nothing
+    // SEAM-14 INV-AUZ-31: a token for another namespace, node, read or object generation, purpose or record fetches
+    // nothing
     if claim.scope != *request.scope
         || claim.target != *request.target
         || claim.read_generation != request.read_generation
+        || claim.generation != *request.generation
         || claim.purpose != request.purpose
         || body.ops != CapOps::FETCH
         || request.record_ids.is_empty()

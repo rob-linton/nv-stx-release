@@ -283,6 +283,9 @@ pub struct FetchSource {
     /// 1..=128.
     #[prost(message, repeated, tag = "4")]
     pub records: Vec<FetchRecordRef>,
+    /// The `InternalGenerationId` (16 bytes) every record was written under.
+    #[prost(bytes = "vec", tag = "6")]
+    pub generation: Vec<u8>,
 }
 
 /// S2f: one fetched record as the holder stored it.

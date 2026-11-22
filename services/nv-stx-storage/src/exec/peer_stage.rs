@@ -230,6 +230,11 @@ pub(crate) trait StageHost: Send + Sync {
     fn reader(&self) -> Option<&dyn fetch::StoredReader> {
         None
     }
+    /// S2f: this node's record owner source (the object generation each record was written under); `None` serves no
+    /// fetch. The default has none.
+    fn owners(&self) -> Option<&dyn fetch::RecordOwners> {
+        None
+    }
 }
 
 /// One C4 session's state at the target: the verified peer, the session capability key, the first-seen and
