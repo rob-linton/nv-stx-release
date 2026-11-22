@@ -93,7 +93,7 @@ output in place. `cargo test -p nv-stxctl` (`commands::skill_tests::the_skill_in
 - `upgrades show <upgrade_id> [--wait] [--wait-timeout-s <wait_timeout_seconds>]`: One core upgrade; --wait reads it every 2 s until completed, cancelled, reverted or failed (a limit reached first exits 17).
 - `upgrades start <upgrade_id> [--idempotency-key <idempotency_key>]`: Starts a planned core upgrade.
 
-### Cluster authority (`--authority cluster`, `agent.mgmt.cluster`) (61)
+### Cluster authority (`--authority cluster`, `agent.mgmt.cluster`) (65)
 
 - `bucket integrity set --authority <authority_cluster> --namespace <namespace_id> --bucket-id <bucket_id> --file <path> --if-match <integrity_revision> [--idempotency-key <idempotency_key>]`: Sets or clears one bucket's "requires whole SHA-256" setting from the file's document, at its revision.
 - `bucket integrity show --authority <authority_cluster> --namespace <namespace_id> --bucket-id <bucket_id>`: One bucket's "requires whole SHA-256" setting and its revision (the tenant root only).
@@ -116,8 +116,12 @@ output in place. `cargo test -p nv-stxctl` (`commands::skill_tests::the_skill_in
 - `namespace backup-policies show --authority <authority_cluster> --namespace <namespace_id> <backup_policy_id>`: One backup policy's public fields.
 - `namespace backup-policies verify --authority <authority_cluster> --namespace <namespace_id> <backup_policy_id> --seq <checkpoint_seq> --trust-anchor <spki_base64>`: Verifies one checkpoint of a backup policy's repository against the trust anchor (non-mutating); exits 0 only when it verified, 14 (integrity failure) when it did not.
 - `namespace backups create --authority <authority_cluster> --namespace <namespace_id> --policy <backup_policy_id> [--idempotency-key <idempotency_key>]`: Opens the next Full checkpoint of one of the namespace's backup policies and starts its build.
+- `namespace backups export --authority <authority_cluster> --namespace <namespace_id> <checkpoint_id> [--idempotency-key <idempotency_key>]`: Exports the namespace's current objects as a signed logical package under the accepted checkpoint's policy destination (the tenant root only); the answer names the export, which `namespace backups exports show` follows.
+- `namespace backups exports show --authority <authority_cluster> --namespace <namespace_id> <checkpoint_id> <export_id>`: One export's state (open, completed or failed), package root and, once completed, its manifest digest and counts (the tenant root only).
 - `namespace backups show --authority <authority_cluster> --namespace <namespace_id> <checkpoint_id>`: One backup checkpoint's state, sequence, kind and barrier.
 - `namespace keys list --authority <authority_cluster> --namespace <namespace_id>`: The namespace's key lineages with their Active and next versions (metadata only; namespace.key-admin).
+- `namespace keys revoke --authority <authority_cluster> --namespace <namespace_id> <key_id> --key-version <key_version> --reason <key_revocation_reason> --idempotency-key <idempotency_key_required>`: Revokes one version of a key lineage of the namespace; every later lease of it is refused (namespace.key-admin; the key is required, so a rerun replays the first revocation).
+- `namespace keys rotate --authority <authority_cluster> --namespace <namespace_id> <key_id> --idempotency-key <idempotency_key_required>`: Rotates one key lineage of the namespace: its next version becomes Active and the previous one DecryptOnly (namespace.key-admin; the key is required, so a rerun replays the first rotation).
 - `namespace keys show --authority <authority_cluster> --namespace <namespace_id> <key_id>`: One key lineage of the namespace and its versions' states (metadata only; namespace.key-admin).
 - `namespace limits set --authority <authority_cluster> --namespace <namespace_id> --file <path> --if-match <limits_revision> [--idempotency-key <idempotency_key>]`: Changes a namespace's configured limits with the file's LimitsPatch.
 - `namespace limits show --authority <authority_cluster> --namespace <namespace_id>`: A namespace's configured limits; its etag "r<n>" gives `namespace limits set` its --if-match n.
