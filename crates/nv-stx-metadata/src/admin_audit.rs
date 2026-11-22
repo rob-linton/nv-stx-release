@@ -125,6 +125,26 @@ pub fn created_tenant(scope: &MetadataScope) -> Option<nv_stx_types::id::TenantI
     scope.tenant_id()
 }
 
+/// (S3.6 slice 1b) The new namespace of a `NamespaceCreate` scope (purpose 52): namespace domain, its tenant and new
+/// namespace named, an actor and a CommitId named, no subject; `None` for every other scope. Such a scope appends its
+/// create's T2 event to the SYSTEM's administrative stream in its own transaction (never a tenant's), so it builds the
+/// system's AuditEvent `0x20` and AuditHead `0x21` keys and AuditBatch `0x22` range.
+#[must_use]
+pub fn created_namespace(scope: &MetadataScope) -> Option<nv_stx_types::scope::NamespaceScope> {
+    let shape = scope.purpose() == ScopePurpose::NamespaceCreate
+        && scope.domain() == DomainClass::Namespace
+        && scope.profile_actor().is_some()
+        && scope.binding_subject().is_none()
+        && scope.self_marked_commit().is_some();
+    if !shape {
+        return None;
+    }
+    Some(nv_stx_types::scope::NamespaceScope {
+        tenant: scope.tenant_id()?,
+        namespace: scope.namespace_id()?,
+    })
+}
+
 /// The Administrative scope of an Administrative audit scope: its tenant's, or the system's when it names no tenant.
 ///
 /// # Errors
@@ -132,9 +152,10 @@ pub fn created_tenant(scope: &MetadataScope) -> Option<nv_stx_types::id::TenantI
 // SEAM-03 INV-MD-02: only the two audit purposes, Administrative and namespace-free, build these keys; the tenant comes
 // from the scope, never from the key's caller. (S4.2-B) A tenant target's LimitsAdmin scope too, its tenant's only;
 // (S4.2-C) a SystemRoleBindingAdmin scope too, the system's only (it names no tenant); (S3.6 slice 1a) a TenantCreate
-// scope too, the system's only, though it names its new tenant
+// scope too, the system's only, though it names its new tenant; (S3.6 slice 1b) a NamespaceCreate scope too, the
+// system's only, though it names a tenant and its new namespace
 pub fn admin_scope_of(scope: &MetadataScope) -> Result<AdminScope, MdError> {
-    if created_tenant(scope).is_some() {
+    if created_tenant(scope).is_some() || created_namespace(scope).is_some() {
         return Ok(AdminScope::System);
     }
     if !(is_admin_audit(scope.purpose())

@@ -248,6 +248,17 @@ fn an_unreadable_capacity_is_refused_as_capacity_and_re_checked() {
     );
 }
 
+/// CT-RPC-40 (unit part, one source): the placement snapshot's topology generation is the worker's one current
+/// generation, the one its HELLO names (asserted on the wire in `acceptor::product_tests::lb_handshake_then`) and its
+/// Dispatch topology pin check compares with.
+#[test]
+fn ct_rpc_40_the_placement_snapshot_reads_the_one_topology_generation() {
+    assert_eq!(
+        local_snapshot(node(), POOL, 100 * GIB, 50 * GIB).generation,
+        crate::exec::topology_generation()
+    );
+}
+
 #[test]
 fn the_guard_refuses_a_stale_epoch_or_a_pool_no_longer_active() {
     // the cluster epoch advanced, or the pool started draining, between CP-013's proposal and the kernel's

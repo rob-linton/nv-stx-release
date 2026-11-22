@@ -117,21 +117,25 @@ fn s43c1_reads_pass_and_every_write_is_refused() {
     scope_violation(refuse_grant_scope(&s), "resolve");
 }
 
-/// ALLOW: a read snapshot opens under ObjectIo (unchanged) and RetireCensus. DENY: every other purpose there is.
+/// ALLOW: a read snapshot opens under ObjectIo (unchanged), RetireCensus and (S4.32 S6r, P2) ProtectionCensus. DENY:
+/// every other purpose there is.
 #[test]
-fn s43c1_a_snapshot_opens_under_object_io_and_retire_census_only() {
+fn s43c1_a_snapshot_opens_under_object_io_and_the_censuses_only() {
     let now = Instant::now();
     let mut opened = 0usize;
     for p in EVERY_PURPOSE {
         let r = snapshot_scope(&scope(p, 2), None, now);
-        if matches!(p, ScopePurpose::ObjectIo | ScopePurpose::RetireCensus) {
+        if matches!(
+            p,
+            ScopePurpose::ObjectIo | ScopePurpose::RetireCensus | ScopePurpose::ProtectionCensus
+        ) {
             assert_eq!(r.unwrap().purpose(), p);
             opened += 1;
         } else {
             scope_violation(r.map(|_| ()), &format!("{p:?} snapshot"));
         }
     }
-    assert_eq!(opened, 2);
+    assert_eq!(opened, 3);
 }
 
 /// ALLOW: a census snapshot's key and range builders take 0x22 (grouped key) and 0x26; ObjectIo still takes the head

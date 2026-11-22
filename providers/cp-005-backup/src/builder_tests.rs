@@ -9,7 +9,11 @@
 //! - DENY: a fetched image whose SHA-256 is not the one the last answer names abandons with no inventory or manifest.
 //! - DENY: a `ReadSnapshot` refusal abandons and answers that code; a put refusal abandons and proposes nothing; a single
 //!   frame over the bound is refused with nothing put; a proposal with no answer is `ERR_OUTCOME_UNKNOWN` and abandons
-//!   nothing; a non-`BuildCheckpoint` method or a malformed body calls no host method.
+//!   nothing (S4.18 T6-1b: once its identical resends are spent); a non-`BuildCheckpoint` method or a malformed body
+//!   calls no host method.
+//! - (S4.18 T6-1b, ruling D-2) ALLOW: one transient put refusal is retried byte-identical and the build is accepted; a
+//!   lost proposal answer is resolved by one identical resend. DENY: an exhausted put budget abandons with nothing
+//!   signed or proposed; a non-transient refusal or a put with no answer is never retried.
 //! - (S4.18 T2-1e-2b) ALLOW: sealed records' envelopes go in one kind-13 `env/` part and their key versions (two
 //!   providers) are listed with digest v2, bound by the signed manifest; a plaintext checkpoint puts no `env/` part and
 //!   lists no key. DENY: an envelope or key that changes between a record's chunks, or an envelope with no key, fails
@@ -150,6 +154,8 @@ struct Host {
     /// (T2-1e-2b) Every answer after a record's first changes its envelope (`Some(false)`) or its key (`Some(true)`).
     drift: Option<bool>,
     fault: Option<(u16, usize, Fault)>,
+    /// (S4.18 T6-1b) How many calls from the `nth` the fault answers (1 unless [`Host::failing_times`]).
+    fault_times: usize,
     calls: RefCell<Vec<(u16, Vec<u8>)>>,
     stored: RefCell<Vec<(String, Vec<u8>)>>,
     leaf: EcdsaKeyPair,
@@ -168,6 +174,7 @@ impl Host {
             sealed: Vec::new(),
             drift: None,
             fault: None,
+            fault_times: 1,
             calls: RefCell::default(),
             stored: RefCell::default(),
             leaf: EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).unwrap(),
@@ -186,6 +193,12 @@ impl Host {
     }
     fn failing(mut self, method: u16, nth: usize, f: Fault) -> Self {
         self.fault = Some((method, nth, f));
+        self
+    }
+    /// (S4.18 T6-1b) [`Host::failing`] for `times` calls of `method` from the `nth`.
+    fn failing_times(mut self, method: u16, nth: usize, times: usize, f: Fault) -> Self {
+        self.fault = Some((method, nth, f));
+        self.fault_times = times;
         self
     }
     fn methods(&self) -> Vec<u16> {
@@ -207,7 +220,7 @@ impl RecoveryCalls for Host {
         self.calls.borrow_mut().push((method, body.to_vec()));
         if let Some((m, n, f)) = &self.fault
             && *m == method
-            && *n == nth
+            && (*n..*n + self.fault_times).contains(&nth)
         {
             return match f {
                 Fault::Status(code) => Ok(Reply {
@@ -791,10 +804,13 @@ fn deny_an_image_digest_other_than_the_fetched_bytes_abandons_with_no_inventory_
 
 #[test]
 fn deny_a_proposal_with_no_answer_is_outcome_unknown_and_abandons_nothing() {
+    // (S4.18 T6-1b) no answer to the proposal and to each of its identical resends
+    let tries = 1 + PROPOSE_RESENDS as usize;
     let (_, pages) = five_frames();
-    let host = Host::new(pages).failing(
+    let host = Host::new(pages).failing_times(
         PROPOSE_CHECKPOINT,
         0,
+        tries,
         Fault::NoAnswer(RequestError::Timeout),
     );
     assert_eq!(
@@ -802,6 +818,23 @@ fn deny_a_proposal_with_no_answer_is_outcome_unknown_and_abandons_nothing() {
         Err("ERR_OUTCOME_UNKNOWN")
     );
     assert_eq!(host.methods().last(), Some(&PROPOSE_CHECKPOINT));
+    assert!(!host.methods().contains(&ABANDON_CHECKPOINT));
+    let sent = host.bodies(PROPOSE_CHECKPOINT);
+    assert_eq!(sent.len(), tries, "bounded: the proposal and its resends");
+    assert!(sent.iter().all(|b| *b == sent[0]), "every resend identical");
+    // (T6-1b) a session gone with the answer is never resent: nothing more can reach the host
+    let (_, pages) = five_frames();
+    let host = Host::new(pages).failing(
+        PROPOSE_CHECKPOINT,
+        0,
+        Fault::NoAnswer(RequestError::SessionEnded),
+    );
+    assert_eq!(
+        dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+        Err("ERR_OUTCOME_UNKNOWN")
+    );
+    assert_eq!(host.bodies(PROPOSE_CHECKPOINT).len(), 1);
+    assert!(!host.methods().contains(&ABANDON_CHECKPOINT));
     // PRESERVE: a host refusal of the proposal abandons
     let (_, pages) = five_frames();
     let host = Host::new(pages).failing(
@@ -814,6 +847,126 @@ fn deny_a_proposal_with_no_answer_is_outcome_unknown_and_abandons_nothing() {
         Err("ERR_FAILED_PREREQUISITE")
     );
     assert_eq!(host.methods().last(), Some(&ABANDON_CHECKPOINT));
+}
+
+/// S4.18 T6-1b (ruling D-2, SEAM-24 §6.2 INV-BAK-04) ALLOW: a lost proposal answer is resolved by one identical resend,
+/// whose answer (the kernel's committed acceptance) is the build's; nothing is abandoned.
+#[test]
+fn d2_allow_a_lost_proposal_answer_is_resolved_by_one_identical_resend() {
+    let (_, pages) = five_frames();
+    let host = Host::new(pages).failing(
+        PROPOSE_CHECKPOINT,
+        0,
+        Fault::NoAnswer(RequestError::Timeout),
+    );
+    assert_eq!(
+        dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+        Ok(ACCEPTANCE.to_vec())
+    );
+    let sent = host.bodies(PROPOSE_CHECKPOINT);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0], sent[1], "the resend is the identical proposal");
+    assert!(!host.methods().contains(&ABANDON_CHECKPOINT));
+    // DENY: a refused resend after a lost answer proves nothing about the first send: unknown, never abandoned
+    let (_, pages) = five_frames();
+    let host = Host::new(pages).failing(
+        PROPOSE_CHECKPOINT,
+        1,
+        Fault::Status("ERR_CONCEALED_NOT_FOUND"),
+    );
+    // the first send reaches the host and its answer is lost; the fault answers the resend
+    let first = std::cell::Cell::new(true);
+    struct LoseFirst<'a> {
+        host: &'a Host,
+        first: &'a std::cell::Cell<bool>,
+    }
+    impl RecoveryCalls for LoseFirst<'_> {
+        fn call(&self, method: u16, body: &[u8]) -> Result<Reply, RequestError> {
+            let r = self.host.call(method, body);
+            if method == PROPOSE_CHECKPOINT && self.first.replace(false) {
+                return Err(RequestError::Timeout);
+            }
+            r
+        }
+    }
+    let lose = LoseFirst {
+        host: &host,
+        first: &first,
+    };
+    assert_eq!(
+        dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &lose, INLINE),
+        Err("ERR_OUTCOME_UNKNOWN")
+    );
+    assert_eq!(host.bodies(PROPOSE_CHECKPOINT).len(), 2);
+    assert!(!host.methods().contains(&ABANDON_CHECKPOINT));
+}
+
+/// S4.18 T6-1b (ruling D-2, SEAM-24 §6.2 INV-BAK-01) ALLOW: one transient put refusal (`ERR_DEPENDENCY_UNAVAILABLE`,
+/// class `backoff`) is retried with the same bytes and the build is accepted, nothing abandoned.
+#[test]
+fn d2_allow_one_transient_put_refusal_is_retried_and_the_build_is_accepted() {
+    let (_, pages) = five_frames();
+    let host = Host::new(pages).failing(
+        PUT_REPOSITORY_OBJECT,
+        0,
+        Fault::Status("ERR_DEPENDENCY_UNAVAILABLE"),
+    );
+    assert_eq!(
+        dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+        Ok(ACCEPTANCE.to_vec())
+    );
+    let puts = host.bodies(PUT_REPOSITORY_OBJECT);
+    assert_eq!(puts[0], puts[1], "the retry is the same put");
+    assert!(!host.methods().contains(&ABANDON_CHECKPOINT));
+    assert_eq!(host.bodies(PROPOSE_CHECKPOINT).len(), 1);
+}
+
+/// S4.18 T6-1b (ruling D-2) DENY: a destination refusing every put exhausts the bounded budget (the put and
+/// [`PUT_RETRIES`] retries, waits within [`retry_wait`]'s sum): the attempt is abandoned with the code and no manifest is
+/// signed or put and nothing is proposed. A non-transient refusal and a put with no answer are never retried.
+#[test]
+fn d2_deny_an_exhausted_put_budget_abandons_and_proposes_nothing() {
+    let tries = 1 + PUT_RETRIES as usize;
+    let (_, pages) = five_frames();
+    let host = Host::new(pages).failing_times(
+        PUT_REPOSITORY_OBJECT,
+        0,
+        tries + 1,
+        Fault::Status("ERR_DEPENDENCY_UNAVAILABLE"),
+    );
+    let started = std::time::Instant::now();
+    assert_eq!(
+        dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+        Err("ERR_DEPENDENCY_UNAVAILABLE")
+    );
+    let waited: Duration = (0..PUT_RETRIES).map(retry_wait).sum();
+    assert!(started.elapsed() >= waited, "backoff between the retries");
+    assert!(waited < Duration::from_secs(1), "{waited:?}");
+    let puts = host.bodies(PUT_REPOSITORY_OBJECT);
+    assert_eq!(puts.len(), tries, "bounded");
+    assert!(puts.iter().all(|b| *b == puts[0]));
+    assert_eq!(host.methods().last(), Some(&ABANDON_CHECKPOINT));
+    assert!(host.bodies(SIGN_MANIFEST).is_empty());
+    assert!(host.bodies(PROPOSE_CHECKPOINT).is_empty());
+    assert!(host.stored.borrow().is_empty());
+    // a non-transient refusal (class after_change) and a put with no answer: one put, abandoned
+    for (fault, code) in [
+        (Fault::Status("ERR_NOT_AVAILABLE"), "ERR_NOT_AVAILABLE"),
+        (
+            Fault::NoAnswer(RequestError::Timeout),
+            "ERR_DEADLINE_EXCEEDED",
+        ),
+    ] {
+        let (_, pages) = five_frames();
+        let host = Host::new(pages).failing(PUT_REPOSITORY_OBJECT, 0, fault);
+        assert_eq!(
+            dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+            Err(code)
+        );
+        assert_eq!(host.bodies(PUT_REPOSITORY_OBJECT).len(), 1, "{code}");
+        assert_eq!(host.methods().last(), Some(&ABANDON_CHECKPOINT), "{code}");
+        assert!(host.bodies(PROPOSE_CHECKPOINT).is_empty(), "{code}");
+    }
 }
 
 #[test]
@@ -1133,13 +1286,19 @@ mod failpoints {
         assert!(!host.methods().contains(&ABANDON_CHECKPOINT));
     }
 
-    /// INV-BAK-04 (CT-BAK-06 after the proposal): `DropReply` drops the host's answer: the outcome is unknown, nothing
-    /// is abandoned, and the proposal kept is the one sent, for an idempotent resend.
+    /// INV-BAK-04 (CT-BAK-06 after the proposal): `DropReply` drops the host's answer. (S4.18 T6-1b) With every answer
+    /// dropped (the proposal and its [`PROPOSE_RESENDS`] identical resends) the outcome is unknown, nothing is
+    /// abandoned, and the proposal kept is the one sent; with one answer dropped the resend's answer is the build's.
     #[test]
     fn ct_bak_06_a_dropped_proposal_answer_is_outcome_unknown_and_keeps_the_sent_proposal() {
         let attempt = [0xDB; 16];
         let _g = Disarm(attempt);
-        fp::arm(attempt, Failpoint::AfterPropose, Action::DropReply, 1);
+        fp::arm(
+            attempt,
+            Failpoint::AfterPropose,
+            Action::DropReply,
+            1 + PROPOSE_RESENDS,
+        );
         let (_, pages) = five_frames();
         let host = Host::new(pages).of_attempt(attempt);
         assert_eq!(
@@ -1149,10 +1308,24 @@ mod failpoints {
         let methods = host.methods();
         assert_eq!(methods.last(), Some(&PROPOSE_CHECKPOINT));
         assert!(!methods.contains(&ABANDON_CHECKPOINT));
+        let sent = host.bodies(PROPOSE_CHECKPOINT);
+        assert_eq!(sent.len(), 1 + PROPOSE_RESENDS as usize);
+        assert!(sent.iter().all(|b| *b == sent[0]));
+        assert_eq!(fp::take_dropped(attempt), sent.last().cloned());
+        // one answer dropped: the identical resend's answer is the build's
+        let attempt = [0xDD; 16];
+        let _g3 = Disarm(attempt);
+        fp::arm(attempt, Failpoint::AfterPropose, Action::DropReply, 1);
+        let (_, pages) = five_frames();
+        let host = Host::new(pages).of_attempt(attempt);
         assert_eq!(
-            fp::take_dropped(attempt),
-            host.bodies(PROPOSE_CHECKPOINT).pop()
+            dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+            Ok(ACCEPTANCE.to_vec())
         );
+        let sent = host.bodies(PROPOSE_CHECKPOINT);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0], sent[1]);
+        assert_eq!(fp::take_dropped(attempt), Some(sent[0].clone()));
         // DropReply before the proposal is a miss: the build completes
         let attempt = [0xDC; 16];
         let _g2 = Disarm(attempt);

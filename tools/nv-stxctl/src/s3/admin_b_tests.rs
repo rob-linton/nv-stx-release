@@ -104,7 +104,7 @@ fn call(op: AdminOp, key: Option<&str>, port: u16, ca: PathBuf, creds: PathBuf) 
         port,
         sni: NAME.to_owned(),
         ca,
-        credentials: creds,
+        credentials: creds.into(),
         target: key.map(|k| ("photos".to_owned(), k.to_owned())),
         op,
         json: false,
@@ -659,7 +659,7 @@ fn created_doc(principal: &str, akid: &str, secret: &str) -> String {
     )
 }
 
-fn lock_doc(state: &str, token: Option<&str>) -> String {
+pub(crate) fn lock_doc(state: &str, token: Option<&str>) -> String {
     let t = token.map_or_else(String::new, |t| format!("<LockToken>{t}</LockToken>"));
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><WriterLockResult><State>{state}</State>\
@@ -959,7 +959,7 @@ fn s219_plan5_a_lock_token_file_is_private_and_well_formed() {
 
 /// Serves one connection on `l`: the client's head and the `Content-Length` bytes after it (empty when the handshake
 /// failed), answering `resp` to a complete request; `None` closes without an answer.
-fn serve(
+pub(crate) fn serve(
     l: &TcpListener,
     cfg: &Arc<ServerConfig>,
     resp: Option<Vec<u8>>,
@@ -995,7 +995,7 @@ fn serve(
     rx
 }
 
-fn reply(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn reply(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Option<Vec<u8>> {
     let mut r = format!("HTTP/1.1 {status}\r\n");
     for (n, v) in headers {
         r.push_str(&format!("{n}: {v}\r\n"));
@@ -1030,6 +1030,11 @@ fn decode_once(s: &str) -> String {
 /// from the bytes on the wire (method, the path decoded once, query, the headers `SignedHeaders` names, as received)
 /// equals the one sent, so what was signed is what was sent. Returns the request line and the signed header names.
 fn verify_sigv4(head: &str, body: &[u8]) -> (String, String) {
+    verify_sigv4_with(head, body, &creds())
+}
+
+/// [`verify_sigv4`] with the caller's credential `creds` (S2.19 slice 2: the one an SSM helper served).
+pub(crate) fn verify_sigv4_with(head: &str, body: &[u8], creds: &Credentials) -> (String, String) {
     let line = head.split("\r\n").next().unwrap().to_owned();
     let mut parts = line.split(' ');
     let method = parts.next().unwrap();
@@ -1075,7 +1080,7 @@ fn verify_sigv4(head: &str, body: &[u8]) -> (String, String) {
             headers: &headers,
             payload_sha256: payload,
         },
-        &creds(),
+        creds,
         "us-east-1",
         "s3",
         date,
@@ -1312,14 +1317,14 @@ fn s219_plan5_lock_round_trip_over_verified_tls() {
     for (op, state, verb) in [
         (
             AdminOp::LockHeartbeat {
-                token_file: token_out.clone(),
+                token_file: token_out.clone().into(),
             },
             "active",
             "heartbeat",
         ),
         (
             AdminOp::LockRelease {
-                token_file: token_out.clone(),
+                token_file: token_out.clone().into(),
             },
             "released",
             "release",
@@ -1345,7 +1350,7 @@ fn s219_plan5_lock_round_trip_over_verified_tls() {
     let new_tok = "b2_-".repeat(70);
     let mut reconcile = t.call(
         AdminOp::LockReconcile {
-            token_file: t.token_file(&tok),
+            token_file: t.token_file(&tok).into(),
             token_out: None,
         },
         Some(KEY),
@@ -1400,7 +1405,7 @@ fn s219_plan5_lock_round_trip_over_verified_tls() {
     assert_eq!((code, out.as_str()), (6, ""));
     let heartbeat = t.call(
         AdminOp::LockHeartbeat {
-            token_file: t.token_file(&tok),
+            token_file: t.token_file(&tok).into(),
         },
         Some(KEY),
     );
@@ -1423,7 +1428,7 @@ fn s219_plan5_lock_round_trip_over_verified_tls() {
     // a malformed token file is refused before anything is sent
     let bad = t.call(
         AdminOp::LockRelease {
-            token_file: t.token_file("short"),
+            token_file: t.token_file("short").into(),
         },
         Some(KEY),
     );

@@ -361,6 +361,24 @@ details_schema = "audit-event.v1.proto#AuzS3CredentialCreated"
 owner_seam     = "SEAM-14"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1091 (namespace security changes audited per namespace); SEAM-14 §3.21 (credential issue is audited, the secret never)"
 
+# S3.6 slice 4 (the SEAM-14 owner's rulings Q5 and amended Q1 of 20 November 2026; the next free code of the SEAM-18
+# ledger): `POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials/{credential_id}/revoke` (cluster authority, MGT
+# audit_code 148) revoked one S3 credential of a tenant user. Written by CP-019 as the `audit.required` outbox event of
+# the revoke's own transaction (T1, outbox partition 0, the namespace the credential is for), so the credential rows and
+# their record commit together or not at all; never sampled. A new idempotency key on a credential already `Revoked`
+# writes no credential row and emits exactly this one event with `already_revoked` true (decided at commit from the
+# locked read); the same key replays the original answer and event, emitting nothing. Actor the dispatch's principal,
+# target the namespace, `action` 148, origin http-cluster. Details: the user's and the credential's 16-byte IDs, the
+# access key ID (`NX` and 18 base32 characters) and `already_revoked`, never the secret, its hash or the sealed blob.
+[[kind]]
+code           = 0x00010009
+name           = "auz.s3_credential.revoked"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#AuzS3CredentialRevoked"
+owner_seam     = "SEAM-14"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1091 (namespace security changes audited per namespace); SEAM-14 §3.21 (credential revocation is audited, the secret never)"
+
 # Core enable (WP-D0-11 (S1.11) (d), XO rulings Q1-Q3 of 7 November 2026): the J1 record of the first enable, which
 # activates the node (SEAM-13 §3.5), written in the same journal batch as the first identity floors, before READY=1.
 # `action` 1 = `core.enable` (SEAM-19); the actor is System `nv-stxctl core enable`, claim class RuntimeObserved.
@@ -603,6 +621,37 @@ requirement    = "A1"
 details_schema = "audit-event.v1.proto#ExtBindingConfigUpdated"
 owner_seam     = "SEAM-16"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1083 (audit before acknowledgment); PCFG §4 L91 (configuration persists with its audit); SEAM-17 §3.16.6 step 10"
+
+# `tenant_installation.enabled` (S2.7 task 3 lend; nv-stx3 as SEAM-18 owner, 19 Nov 2026, code first under pilot): POST
+# /v1/tenants/{tenant_id}/plugin-installations/{installation_id}/enable set a tenant installation (0x07) desired Enabled,
+# in the same CP-019 transaction as the row and its AdminIdempotency record (A1, administrative T2, written only by
+# append_admin_audit; no answer before the commit, INV-TEL-02). `action` 137 = `tenants.plugin_installations.enable`;
+# the actor is the tenant root; the target is the installation (resource_kind "tenant_installation"), as for
+# `ext.tenant_installation.created`. Details: the installation, its tenant, the desired state before and after, the
+# record's generation after the write and the pinned release; no secret and no config body. A request that found the
+# installation already in that state writes the row unchanged (no new generation) and this event with old = new, so its
+# 200 carries its audit reference (SEAM-17 INV-MGT-12). A refused enable writes no event.
+[[kind]]
+code           = 0x00080017
+name           = "ext.tenant_installation.enabled"
+stream         = "administrative"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ExtTenantInstallationEnabled"
+owner_seam     = "SEAM-16"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1083 (audit before acknowledgment); SEAM-16 §3.7.2 (installation lifecycle)"
+
+# `tenant_installation.disabled` (S2.7 task 3 lend; nv-stx3 as SEAM-18 owner, 19 Nov 2026, code first under pilot): POST
+# .../plugin-installations/{installation_id}/disable set a tenant installation desired Disabled, as
+# `ext.tenant_installation.enabled`. `action` 138 = `tenants.plugin_installations.disable`. The installation's bindings
+# are never written by it. Disabling keeps every earlier audit event (INV-TEL-42).
+[[kind]]
+code           = 0x00080018
+name           = "ext.tenant_installation.disabled"
+stream         = "administrative"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ExtTenantInstallationDisabled"
+owner_seam     = "SEAM-16"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §20 L1511 (disabling commits a new generation); SEAM-16 §3.7.2 (installation lifecycle)"
 
 # `installed` (S2.7 3e B1; nv-stx3's SEAM-18 allocation of 16 November 2026; 0x0008000C-0x00080010 are held by other
 # slices): the plugin form of POST /v1/system/plugin-installations journalled a plugin installation's 0x8032 version-5
@@ -1048,6 +1097,23 @@ requirement    = "A1"
 details_schema = "audit-event.v1.proto#MgtSystemRoleBindingCreated"
 owner_seam     = "SEAM-17"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1087 (security audit); SEAM-14 §3.9 (role bindings; INV-AUZ-17 delegation); SEAM-18 §3.7 T2; SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit)"
+# `ownership_transferred` (WP-D3-19 task 3):
+# `POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/ownership` (cluster authority, MGT audit_code 120) moved a
+# bucket's owner_principal within one namespace. Written by CP-019 as the `audit.required` outbox event of the
+# transfer's own transaction (T1, outbox partition 0), with the BucketRecord and BucketNameEntry owner compare-and-set,
+# the BucketPolicy generation bump and the idempotency record, so all commit together or not at all. Never sampled.
+# Actor the dispatch's principal, target the bucket (`resource_kind` "bucket", its 16-byte ID), `action` 120, origin
+# http-cluster (a route). Details: IDs only, the bucket_id, from_principal_id and to_principal_id (the actor is the
+# event's actor); never a bucket name, a key or a policy.
+# (S4.19 T3; nv-stx3 as SEAM-18 owner, 18 Nov 2026, code first under pilot)
+[[kind]]
+code           = 0x0007001A
+name           = "mgt.bucket.ownership_transferred"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtBucketOwnershipTransferred"
+owner_seam     = "SEAM-14"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit); SEAM-21 §3.10 (bucket ownership transfer)"
 
 # S5.8 slice 2 (WP-D4-08; nv-stx3's SEAM-17/18 ruling): an infrastructure administrator created or replaced one ingress
 # group (`PUT /v1/system/ingress-groups/{ingress_group_id}`, MGT audit_code 136). Written by CP-019 into the system's T2
@@ -1110,6 +1176,22 @@ name           = "mgt.tenant.created"
 stream         = "administrative"
 requirement    = "A1"
 details_schema = "audit-event.v1.proto#MgtTenantCreated"
+owner_seam     = "SEAM-17"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); ADMIN §2 L87 (the super administrator's tenant lifecycle); SEAM-14 §3.9 row 1; SEAM-18 §3.7 T2; SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit)"
+
+# S3.6 slice 1b (EN-D2-07; nv-stx3's SEAM-18 ledger row 142, 20 November 2026): a super administrator created a
+# namespace in a tenant (`POST /v1/tenants/{tenant_id}/namespaces`, MGT audit_code 142). Written by CP-019 into the
+# SYSTEM's T2 administrative stream (partition 0) by `append_admin_audit`, in the create's own transaction with the
+# namespace's rows; never sampled. Actor the dispatch's principal, target the new namespace (`resource_kind`
+# "namespace", its namespace scope: tenant + namespace), the request key's binding the field 15 `idempotency_digest`
+# (never the key). Details: the tenant's ID and the new namespace's ID; no name. Code 0x00070021, the ledger's next
+# free after 0x00070020 (row 141).
+[[kind]]
+code           = 0x00070021
+name           = "mgt.tenant.namespace_created"
+stream         = "administrative"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtTenantNamespaceCreated"
 owner_seam     = "SEAM-17"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); ADMIN §2 L87 (the super administrator's tenant lifecycle); SEAM-14 §3.9 row 1; SEAM-18 §3.7 T2; SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit)"
 
@@ -1762,6 +1844,64 @@ requirement    = "A1"
 details_schema = "audit-event.v1.proto#BakCheckpointOpened"
 owner_seam     = "SEAM-24"
 arch_source    = "MVP §16 L1091 (backup checkpoints recorded in the namespace's security audit); SEAM-24 §3.7.2 (ticket)"
+
+# S4.18 T4-1c (SEAM-24 §3.14.2, §3.19): a restore planned by the namespace owner's
+# `POST /v1/namespaces/{namespace_id}/restores` (SEAM-17 audit code 149 `namespaces.restores.create`), written by
+# CP-019 in the restore's own create transaction (T1, partition 0) with the record written Planned and the 0x0B record.
+# It is also the audit of the planner's backup-read mint, audited for the restore (nv-stx ruling R5b): exactly the
+# three repository objects read (seal, manifest, repository descriptor). Details the restore, the policy, the resolved
+# seq and checkpoint, the target mode, the plan digest, the trust anchor's SHA-256 fingerprint (never its bytes), the
+# objects read and the Idempotency-Key's fingerprint; identifiers and numbers only.
+[[kind]]
+code           = 0x00090007
+name           = "bak.restore.created"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#BakRestoreCreated"
+owner_seam     = "SEAM-24"
+arch_source    = "MVP §16 L1091 (restores recorded in the namespace's security audit); SEAM-24 §3.14.2 (restore); SEAM-24 §3.19 (audit)"
+
+# S4.18 T4-1c (SEAM-24 §3.14.2, §3.19): a non-terminal restore moved to Aborted by the namespace owner's
+# `POST /v1/namespaces/{namespace_id}/restores/{restore_id}/abort` (SEAM-17 audit code 150 `namespaces.restores.abort`),
+# written by CP-019 in the abort's own transaction (T1, partition 0), which clears the namespace's restore head, with the
+# 0x0B record. Details the restore, the policy, the restore state it left (1..=7, never terminal) and the
+# Idempotency-Key's fingerprint; identifiers and numbers only.
+[[kind]]
+code           = 0x00090008
+name           = "bak.restore.aborted"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#BakRestoreAborted"
+owner_seam     = "SEAM-24"
+arch_source    = "MVP §16 L1091 (restores recorded in the namespace's security audit); SEAM-24 §3.14.2 (restore); SEAM-24 §3.19 (audit)"
+
+# S4.18 T4-1c (SEAM-24 §3.14.2, §3.19): the namespace owner's `POST /v1/namespaces/{namespace_id}/restores` (SEAM-17
+# audit code 149 `namespaces.restores.create`) whose plan the kernel refused, the record written Failed{code} by CP-019
+# in the restore's own create transaction (T1, partition 0) with the 0x0B record. Details the restore, the policy, the
+# seq, the registered generic SEAM-20 code (BAK_SCOPE_MISMATCH never says which scope differed), the repository objects
+# read before the refusal (1..=3), the trust anchor's SHA-256 fingerprint and the Idempotency-Key's fingerprint.
+[[kind]]
+code           = 0x00090009
+name           = "bak.restore.failed"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#BakRestoreFailed"
+owner_seam     = "SEAM-24"
+arch_source    = "MVP §16 L1091 (restores recorded in the namespace's security audit); SEAM-24 §3.14.2 (restore); SEAM-24 §3.19 (audit)"
+# S4.18 T5-1 (SEAM-24 §3.16; nv-stx3's SEAM-18 allocation, 21 November 2026): a namespace export started by the
+# namespace owner's `POST /v1/namespaces/{namespace_id}/backups/{checkpoint_id}/export` (SEAM-17 audit code 151
+# `namespaces.backups.export`), written by CP-019 in the export open's own transaction (T1, partition 0) with the
+# ExportRecord `Open` row; the 202's AuditRef names this row. Details per SEAM-24 §3.19 (`bak.export.*`): the export,
+# its source checkpoint, the scope's digest, the named-bucket count, the trust class, the snapshot's TSO and the
+# Idempotency-Key's fingerprint; identifiers and numbers only. 0x00090007-0x00090009 are taken on open PR branches.
+[[kind]]
+code           = 0x0009000A
+name           = "bak.export.started"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#BakExportStarted"
+owner_seam     = "SEAM-24"
+arch_source    = "SEAM-24 §3.16 (namespace export); SEAM-24 §3.19 L1130 (bak.export.*: export IDs, scope digest, counts, trust classes); MVP §16 L1091"
 
 # S5.5 slice 2 (the XO's number, 15 November 2026): node-root asked the card to re-authorize an established binding at
 # its console (`POST /v1/system/console-bindings/{binding_id}/credentials/renew`, SEAM-17 audit code 104

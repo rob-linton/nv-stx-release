@@ -1,0 +1,155 @@
+// x-nv-stx-seam: SEAM-08
+// x-nv-stx-seam-version: 1.0
+//
+// nvrpc/1 storage-to-storage peer service (C4, service 4 PEER) bodies, SEAM-08 §3.23 (S4.32 slice S2, the TARGET side):
+// StageProtected (method 1), AbandonStage (3) and StageStatus (4), with their responses StageReceipt, StageAbandoned and
+// StageStatusAnswer. FetchSource (method 2) is not served: its number stays reserved here and the method is answered
+// METHOD_UNSUPPORTED. They ride as `Envelope.body` / `ResponseEnvelope.body` members (envelope.proto) on a C4 session
+// only (HELLO role pairing Storage<->Storage, feature bit 6 `peer.protect-v1` negotiated and required).
+// Member numbers, granted by the SEAM-08 owner nv-stx8 (21 November 2026): Envelope.body 31 stage_protected,
+// 32 abandon_stage, 33 stage_status; ResponseEnvelope.body 29 stage_receipt, 30 stage_abandoned,
+// 31 stage_status_answer.
+//
+// Where §3.23 is silent this file is minimal, and these sections are new or stale until the daily docs PR (contracts
+// follow code):
+// - payload, inline: the records ride INLINE in the StageProtected frame under the declared TCP compat profile (XO
+//   ruling Q1; SEAM-08 §3.15 `transport.fallback_profile`) only while the whole REQUEST body fits FRAME_BODY_MAX
+//   (64 KiB, INV-RPC-28 unchanged; nv-stx8's M1 ruling);
+// - payload, windowed (S4.32 S2b, nv-stx8's grant): above that bound every record of the stage declares
+//   `payload_len` and `payload_sha256` only (`payload` empty; a stage is wholly inline or wholly windowed, so a record
+//   is never split across the two forms). The target answers ResponseEnvelope.body 32 `StageAccepted` (not terminal),
+//   and the payload then rides C1's own StreamEvent members on the same C4 stream: WindowPosted (its bytes inline in
+//   `window`, one WINDOW_BODY_MAX EVENT each) from the coordinator, WindowReleased and WindowGrant from the target,
+//   and StreamEnd (END_STREAM) when every declared byte was posted. The terminal answer is StageReceipt after
+//   fdatasync, or a refusal with no receipt. No PEER window body exists (Envelope.body 34 and ResponseEnvelope.body 33
+//   stay free); no TransportPlan and no RDMA path yet (the §3.23 `transport` member is a later slice);
+// - StageProtected carries the SEAM-14 `ReplicaWrite` (kind 6) token and the target's allocation;
+// - StageReceipt.receipts (field 5): §3.23 sketches `repeated bytes` holding SEAM-04 §3.16 DurabilityReceipt encodings,
+//   whose encoding SEAM-04 §3.21a defers. Here each entry is the DurabilityReceipt message below (an embedded message is
+//   length-delimited, so the field's wire type is the sketch's), plus `payload_sha256`, the SHA-256 of the bytes the
+//   target actually wrote and synced (SEAM-04 owner nv-stx5's LOW-c, 21 November 2026), so the coordinator can refuse a
+//   torn or wrong write before it counts the slot.
+// Field numbers are append-only and never reused (§5). `nv-stx-rpc::proto::peer` mirrors this file by hand.
+
+syntax = "proto3";
+
+package nvstx.rpc.v1;
+
+import "rpc/v1/common.proto";
+import "rpc/v1/exec.proto";
+
+// SEAM-04 §3.21a Representation: the codes applied to a record's payload, echoed from its written header.
+message Representation {
+  uint32 representation_version = 1;    // u16 range
+  uint32 chunking_code = 2;             // u16 range
+  uint32 chunking_version = 3;          // u16 range
+  uint32 checksum_code = 4;             // u16 range
+  uint32 compression_code = 5;          // u16 range
+  uint32 compression_version = 6;       // u16 range
+  uint32 encryption_code = 7;           // u16 range
+  uint32 encryption_version = 8;        // u16 range
+}
+
+// SEAM-04 §3.8 record TLV, carried unchanged.
+message RecordTlv {
+  uint32 typ = 1;                       // u16 range
+  uint32 flags = 2;                     // u16 range
+  bytes value = 3;
+}
+
+// One SEAM-04 §3.21 RecordWrite, its payload inline (the compat profile) or declared for the windowed form (S2b).
+message StagedRecord {
+  bytes record_id = 1;                  // 16-byte SEAM-02 RecordId (the coordinator's: the same ID on every copy)
+  uint32 kind = 2;                      // SEAM-04 RecordKind code: 1 DataChunk, 2 ManifestPage, 3 EcFragment
+  bytes security_domain = 3;            // 16-byte SecurityDomainId
+  Representation representation = 4;   // required
+  uint64 logical_length = 5;            // never 0
+  bytes staging_lease = 6;              // 16-byte StagingLeaseId of the coordinator's commit
+  bytes payload = 7;                    // inline: the encoded record payload, 1 byte .. MAX_STAGED_PAYLOAD; windowed: empty
+  bytes payload_sha256 = 8;             // 32 bytes: the coordinator's SHA-256 of the payload; the target refuses a mismatch
+  repeated RecordTlv tlvs = 9;          // at most 16
+  uint64 payload_len = 10;              // S2b windowed: the payload's length, 1 .. 16 MiB (SEAM-04 MAX_RECORD_PAYLOAD), its
+                                        // bytes posted in windows; 0 (absent) for an inline record
+}
+
+// PEER method 1 (§3.23). Envelope: ids.commit_id set; scope = the commit's namespace. Response: StageReceipt (OK), after
+// the target's fdatasync of every record, or a refusal with no receipt.
+message StageProtected {
+  bytes stage_id = 1;                   // 16 random bytes, StageNonce (§3.5): one per (commit, target)
+  bytes allocation = 2;                 // 16-byte AllocationId: the TARGET's allocation of the namespace
+  uint32 role = 3;                      // 1 Replica, 2 Fragment
+  uint32 index = 4;                     // the replica or fragment index
+  uint64 placement_generation = 5;      // SEAM-02 PlacementGeneration; 0 is malformed
+  uint64 topology_generation = 6;       // SEAM-02 TopologyGeneration; 0 is malformed
+  bytes capability = 7;                 // SEAM-14 ReplicaWrite (kind 6) token, 1..4096 bytes
+  repeated StagedRecord records = 8;    // 1..128
+  reserved 9;                           // §3.23 `transport: TransportPlan` (the RDMA / relay slice)
+}
+
+// SEAM-04 §3.16 DurabilityReceipt, issued by the target only after the fdatasync covering every byte of its record
+// (INV-PF-11), plus the digest of the bytes written (LOW-c).
+message DurabilityReceipt {
+  uint32 receipt_version = 1;           // u16 range; 1
+  bytes record_id = 2;                  // 16 bytes
+  bytes tenant = 3;                     // 16 bytes
+  bytes namespace = 4;                  // 16 bytes
+  bytes security_domain = 5;            // 16 bytes
+  bytes node = 6;                       // 16-byte NodeId: always the target's own node
+  bytes locator = 7;                    // the SEAM-04 §3.14 kind-1 RecordLocatorV1 encoding, 80 bytes
+  uint64 allocation_generation = 8;
+  uint64 logical_length = 9;
+  uint64 stored_length = 10;
+  fixed32 prefix_crc32c = 11;
+  fixed32 payload_crc32c = 12;
+  Representation representation = 13;
+  uint32 flush_profile = 14;            // SEAM-04 §3.15 code
+  uint32 qualification = 15;            // SEAM-04 §3.10 code
+  uint64 sync_seq = 16;
+  uint64 writer_epoch = 17;
+  bytes staging_lease_id = 18;          // 16 bytes
+  bytes provider_digest = 19;           // 32-byte ArtifactDigest
+  bytes scope_capability = 20;          // 16-byte ScopedCapabilityId of the target's own store scope
+  bytes payload_sha256 = 21;            // 32 bytes: SHA-256 of the payload bytes the target wrote and synced
+}
+
+// The terminal answer to StageProtected (§3.23 sketch, fields 1-5).
+message StageReceipt {
+  bytes stage_id = 1;                   // the request's StageNonce
+  InstanceRef target = 2;               // the target's SEAM-11 instance and generation
+  uint64 placement_generation = 3;      // echoed; 0 is malformed
+  uint64 topology_generation = 4;       // echoed; 0 is malformed
+  repeated DurabilityReceipt receipts = 5;  // one per staged record, in request order
+  bytes target_node = 6;                // 16-byte NodeId the receipts name (== every receipts[i].node)
+}
+
+// S2b: the target's NON-terminal answer to a windowed StageProtected (ResponseEnvelope.body 32, §3.23 `Accepted`). Sent
+// only after the capability, the allocation and the per-node staged-byte bound passed (over that bound the answer is
+// DECLINED_OVERLOAD and no Accepted is sent). The C4 session's window credits: 1 MiB windows, at most 8 outstanding
+// (SEAM-09 OD-TR-02), apart from every C1 session's.
+message StageAccepted {
+  repeated WindowGrantEntry windows = 1;   // the first grants, window_seq 0.. in order; remote_window empty (inline)
+  PayloadChannelToken payload_bind = 2;    // absent: the windows ride inline on this C4 stream (no payload channel yet)
+}
+
+// PEER method 3 (§3.23). Envelope: ids.commit_id set. Abandons one stage of the commit (stage_id) or, with no stage_id,
+// every stage of the commit this coordinator opened on the target. Response: StageAbandoned.
+message AbandonStage {
+  bytes stage_id = 1;                   // 16 bytes, or empty for the whole commit
+}
+
+message StageAbandoned {
+  uint32 abandoned = 1;                 // how many stages this call moved to Abandoned
+}
+
+// PEER method 4 (§3.23). Envelope: ids.commit_id set. Response: StageStatusAnswer.
+message StageStatus {
+}
+
+message StageState {
+  bytes stage_id = 1;                   // 16 bytes
+  uint32 state = 2;                     // 1 Reserved, 2 Durable, 3 Abandoned
+}
+
+message StageStatusAnswer {
+  repeated StageState stages = 1;       // the commit's stages this coordinator opened on the target; may be empty
+}

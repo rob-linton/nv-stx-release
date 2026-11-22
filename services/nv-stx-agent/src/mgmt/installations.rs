@@ -13,8 +13,11 @@
 //! The provider's start: after `active` is journalled, the agent queues the helper's `UnitControl Start` of `nv-stx-provider@<instance>.socket` with `journal_seq` = that `active` record, and
 //! the run set (`super::providers`) adds the instance's supervisor, whose verified `nvpv/1` HELLO is the effective
 //! state (`running` or `unavailable`). The run set is recomputed after every `0x8032` append (the `activating` record,
-//! then the outcome). A Start the helper refused, or that never ran, is re-issued by the provider set while the
-//! instance's socket is missing ([`starter`]; `super::providers::ProviderSet::restart_missing`), bound to the deciding
+//! then the outcome). A Start (or its preset drop-in) the helper settled as `DEP_HELPER_REFUSED`, without its result's
+//! `transient` mark, journals `failed{n + 1}` with that code and `ext.installation.failed` while the `active` record
+//! still decides ([`fail_start`]; fsp01 21 November 2026: `service_user_missing` left an `active` installation whose
+//! provider could never run); the operation stays `succeeded`. A Start the helper refused transiently, or that never
+//! ran, is re-issued by the provider set while the instance's socket is missing ([`starter`]; `super::providers::ProviderSet::restart_missing`), bound to the deciding
 //! active record and rate-limited. An instance whose current installation's latest record is desired disabled, failed,
 //! removed or revoked and whose socket unit still listens gets the helper's `UnitControl Stop` the same way, bound to that record
 //! ([`stopper`]; S2.2 task 5d-b, `super::providers::ProviderSet::stop_unwanted`). The deciding record is the current
@@ -52,9 +55,10 @@
 //! - **Then** (a worker thread): `InstallRelease` is queued and its result awaited; on `executed`,
 //!   `ActivateGeneration{n}` is queued and awaited. One batch then journals `active{n + 1}` (or `failed{n + 1}` with
 //!   the helper's code), the operation's terminal rev and its audit record. A result that never arrives leaves the
-//!   `activating` record standing and the operation `awaiting_reconciliation`: the outcome is unknown until the next
-//!   agent start, whose restart reconciliation ([`reconcile`]; SEAM-19 §3.17 "Crash recovery") decides it from the
-//!   journal and the disk: `active` when `ActivateGeneration`'s effect is on disk, else `failed`, never an activation.
+//!   `activating` record standing and the operation `awaiting_reconciliation`: the outcome is unknown until the
+//!   restart reconciliation ([`reconcile`]; SEAM-19 §3.17 "Crash recovery") decides it from the journal and the disk:
+//!   `active` when `ActivateGeneration`'s effect is on disk, else `failed`, never an activation. It runs at the next
+//!   agent start, or without a restart (S4.22) for the one installation a `DELETE` names (see "The removal").
 //! - **The staged tree** stays: the agent removes a served staged tree only when its record is not durable, so the
 //!   tree the helper copies is in place until, and after, `active` is journalled.
 //! - **The update** (S2.2 task 5b): `PATCH …/{installation_id}` with `{desired_state: enabled|disabled}`, its
@@ -104,7 +108,11 @@
 //!   installation with no provider session up from its release on its instance (nv-stx6's SEAM-16 rulings), or an
 //!   `active` one, desired enabled or disabled (S2.2 task 5d-b-3, plan A4), with nothing pending. Anything else
 //!   (`activating` or an install pending, a failed or revoked installation's live provider) is `409`
-//!   `EXT_INSTALLATION_ACTIVE`, with nothing journalled. One batch: the `0x8032` version-3 `removed` record (the
+//!   `EXT_INSTALLATION_ACTIVE`, with nothing journalled. **Unknown outcome** (S4.22; card row 43r8): before that
+//!   check, an installation pending only because its create's operation is `awaiting_reconciliation` (its helper never
+//!   answered; never one still `running`) is settled by the restart reconciliation scoped to it, without a restart
+//!   ([`reconcile::reconcile_installation`], the same decision and batch), and the removal is then decided on the
+//!   settled record: a `failed` one is removed, one still unanswered stays `409`. One batch: the `0x8032` version-3 `removed` record (the
 //!   removal: principal, key, teardown, release files kept; no key 8, since `removed` implies the desired state: the
 //!   view derives `desired_state: removed` from the removal and never reads a stored one), for `drain` of the current
 //!   installation with a provider session up its `plugin_installation` operation (`running`), and
@@ -131,7 +139,8 @@
 //!   also journals the removal's `plugin_installation` operation (`running`, between the record and the audit record,
 //!   as a drain's), the answer carries it, and a worker then asks the helper's `WithdrawRelease` bound to the
 //!   `removed` record's seq ([`run_withdrawal`]); its answer settles the operation (`succeeded`, `failed` with the
-//!   helper's code, or `awaiting_reconciliation`, re-asked at the next start by [`reconcile`]). The helper writes the
+//!   helper's code, or `awaiting_reconciliation`, re-asked at the next start by [`reconcile`]: its record is
+//!   `removed`, so no later `DELETE` names it and none reconciles it). The helper writes the
 //!   marker `releases-withdrawn/<hex>`, and storage then refuses the release at tenant-installation create, binding
 //!   create and every dispatch, retiring its workers (`nv-stx-storage` `releases`, `exec::resolver`). A removal that
 //!   leaves another live installation of the release, or removes a failed one, stays journal-only (no operation, no
@@ -850,7 +859,8 @@ fn in_flight(records: &[InstallationRecord], frames: &[Frame]) -> bool {
 }
 
 /// Whether `latest`, an installation's latest `0x8032` record, is a plugin's `installed` record whose create operation
-/// has not settled (`running`, or `awaiting_reconciliation` until the restart reconciliation answers it): its
+/// has not settled (`running`, or `awaiting_reconciliation` until the restart reconciliation answers it, at the next
+/// start or at a `DELETE` of that installation: S4.22): its
 /// `InstallRelease` is still pending (S2.7 3e B1). A plugin installation takes no other operation while it is
 /// `installed` (its PATCH and revoke are refused before anything is journalled; only a withdrawing removal journals
 /// one, beside its `removed` record, after which the record is no longer `installed`), so the newest operation on its
@@ -2056,6 +2066,31 @@ struct Removed {
     withdrawal: Option<Withdrawal>,
 }
 
+/// S4.22: whether installation `id`, which the caller may read (the node administrator, or the delegate whose binding
+/// created it: SEAM-17 INV-MGT-09, before the installation is read), is pending only because its create's outcome is
+/// unknown: its latest `0x8032` record is `activating` (a provider's) or a plugin's `installed`, and the latest
+/// operation on its path is `awaiting_reconciliation`. A `running` operation (the helper may still be working) is
+/// never this.
+fn awaiting_reconciliation(
+    frames: &[Frame],
+    owner: PrincipalId,
+    admin: bool,
+    id: &InstallationId,
+) -> Result<bool, ErrorCode> {
+    if !admin && !created_by(frames, owner, id) {
+        return Ok(false);
+    }
+    let records = indexed_records(frames)?;
+    let Some((_, latest)) = records.iter().rev().find(|(_, r)| r.installation_id == *id) else {
+        return Ok(false);
+    };
+    let create_pending = latest.state == InstallationState::Activating
+        || (latest.instance.is_plugin() && latest.state == InstallationState::Installed);
+    Ok(create_pending
+        && latest_op(frames, &installation_path(id))
+            .is_some_and(|o| o.state == OperationState::AwaitingReconciliation))
+}
+
 /// What a committed removal of the last live plugin installation of a release hands its worker (SEAM-19 ruling of
 /// 20 November 2026, nv-stx3, (i)): the helper's `WithdrawRelease` of `artifact`, bound to the `removed` record's
 /// seq, and the removal's operation, which its answer settles ([`run_withdrawal`]).
@@ -2099,6 +2134,24 @@ async fn remove_route<S: AsyncRead + Unpin>(
     let Some(id) = item_id(path).and_then(|t| InstallationId::parse_text(t).ok()) else {
         return Answer::Refused(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND));
     };
+    // S4.22 (card row 43r8): an installation pending only because its create's outcome is unknown is first settled by
+    // the start-time reconciliation scoped to it ([`reconcile::reconcile_installation`]), on a blocking thread (it
+    // waits for the helper and may join a supervisor); [`remove`] then applies its rules to the settled record. A
+    // `running` create is never reconciled here: [`remove`] refuses it
+    if p.install_txn(|t| awaiting_reconciliation(t.journal.frames(), owner, admin, &id))
+        .unwrap_or(false)
+    {
+        let host = Arc::clone(p);
+        let settled =
+            tokio::task::spawn_blocking(move || reconcile::reconcile_installation(&host, id))
+                .await
+                .unwrap_or(false);
+        tracing::warn!(
+            f.installation_id = %id.to_text(),
+            settled,
+            "installations: the removal found the installation awaiting reconciliation; it was reconciled first"
+        );
+    }
     let ask = RemoveAsk {
         owner,
         origin,
@@ -2411,9 +2464,12 @@ fn removal_op<'o>(
 ///    5d-a-2 and the SEAM-16 owner's revoked ruling), or `active`, desired enabled or disabled (S2.2 task 5d-b-3, plan
 ///    A4: a provider session up from its release is drained or cancelled after the commit), or (S2.7 3e removal) a
 ///    plugin installation's `installed`, with nothing pending (for a plugin, its create's operation settled: never
-///    [`install_pending`]); else `EXT_INSTALLATION_ACTIVE`. A plugin has no provider session: no drain operation and
-///    no handoff, its teardown recorded as given. A plugin installation while another installation of its release is
-///    [`install_pending`] (running, or `awaiting_reconciliation` until the start-time reconcile) is
+///    [`install_pending`]); else `EXT_INSTALLATION_ACTIVE`. An installation pending only because its create is
+///    `awaiting_reconciliation` reaches this step already reconciled by the route (S4.22, [`remove_route`]), so only
+///    a `running` create, or one the helper still did not answer, is refused here as pending. A plugin has no provider
+///    session: no drain operation and no handoff, its teardown recorded as given. A plugin installation while another
+///    installation of its release is [`install_pending`] (running, or `awaiting_reconciliation` until a reconciliation
+///    settles it: the next start's, or a `DELETE` of that other installation) is
 ///    `ERR_FAILED_PREREQUISITE`, retry once it settles, nothing journalled (the SEAM-19 ruling of 21 November 2026,
 ///    (β));
 /// 4. one batch: the `0x8032` version-3 record (no key 8: removed implies the desired state; key 24 the prior state,
@@ -3417,38 +3473,124 @@ fn run(p: &PackageHost, s: &Started) {
         other => other,
     };
     if let Some(active_seq) = finish(p, s, step) {
-        start_unit(p, &s.bound(active_seq), instance, s.artifact);
+        start_or_fail(p, s, instance, active_seq);
     }
     p.reconcile_providers();
 }
 
+/// The provider's start after `active{g}` at `active_seq` was journalled for `s` ([`start_unit`]), then, when the
+/// helper settled it with `DEP_HELPER_REFUSED` (not transient: fsp01 21 November 2026, `service_user_missing`, so no
+/// drop-in and no `ExecStart=`), [`fail_start`]: the installation must not read `active` while its provider can never
+/// run. A transient refusal, or no answer, leaves the record `active` for the provider set's re-issue ([`starter`]).
+fn start_or_fail(p: &PackageHost, s: &Started, instance: HostedInstance, active_seq: u64) {
+    if let (Step::Refused(code), true) = start_unit(p, &s.bound(active_seq), instance, s.artifact)
+        && code == name(dep::DEP_HELPER_REFUSED)
+    {
+        fail_start(p, s, instance, active_seq, &code);
+    }
+}
+
+/// Journals `failed{g}` for `s` with the helper's `code` and `ext.installation.failed`, in one batch, only while the
+/// `active{g}` record at `active_seq` is still the instance's deciding record and runs (active, desired enabled): a
+/// desired-state change, removal or newer installation since then decides instead, and nothing is written. The
+/// record keeps `active{g}`'s generation, artifact and desired state (the link `ActivateGeneration` switched stays on
+/// disk, so the next create still expects `g`); the operation keeps its terminal rev (the activation itself
+/// succeeded). The run set then drops the instance. Returns whether the record was journalled.
+fn fail_start(
+    p: &PackageHost,
+    s: &Started,
+    instance: HostedInstance,
+    active_seq: u64,
+    code: &str,
+) -> bool {
+    let done = p.install_txn(|t| {
+        let fold = provider_run::fold(t.journal.frames().iter().map(|f| {
+            (
+                f.seq,
+                f.record_type,
+                f.payload_version,
+                f.payload.as_slice(),
+            )
+        }))
+        .map_err(|_| err::ERR_DEPENDENCY_UNAVAILABLE)?;
+        let active = fold
+            .deciding(instance.as_str())
+            .filter(|(seq, r)| {
+                *seq == active_seq
+                    && r.installation_id == s.installation_id
+                    && provider_run::runs(r)
+            })
+            .map(|(_, r)| r.clone())
+            .ok_or(err::ERR_FAILED_PREREQUISITE)?;
+        // SEAM-19 INV-DEP-62: failed carries the registered code; nothing else of the record changes
+        let failed = InstallationRecord {
+            state: InstallationState::Failed,
+            dep_code: Some(code.to_owned()),
+            ..active
+        };
+        let batch = vec![
+            record_entry(&failed)?,
+            audit_entry(s, t.now_unix_ms, Change::Failed(code))?,
+        ];
+        // SEAM-19 INV-DEP-09: the record and its audit land together or not at all
+        t.journal
+            .append_batch(&batch)
+            .map_err(|e| e.code(PersistPhase::Append))?;
+        Ok(())
+    });
+    match done {
+        Ok(()) => {
+            tracing::warn!(
+                f.installation_id = %s.installation_id.to_text(),
+                f.instance = instance.as_str(),
+                f.journal_seq = active_seq,
+                f.dep_code = code,
+                "installations: the helper settled the provider start as refused; the installation is failed"
+            );
+            true
+        }
+        Err(e) => {
+            tracing::warn!(
+                f.installation_id = %s.installation_id.to_text(),
+                f.instance = instance.as_str(),
+                f.journal_seq = active_seq,
+                f.dep_code = code,
+                f.code = e.name().unwrap_or("?"),
+                "installations: the refused provider start was not journalled as failed"
+            );
+            false
+        }
+    }
+}
+
 /// The helper `UnitControl Start` of `instance`'s provider socket, authorized by the `active` record at `b.seq` (S2.2
-/// task 5d-b-1). The helper reads that record itself; its answer is logged and returned, and the effective state comes
-/// from the supervisor's HELLO, never from this answer.
+/// task 5d-b-1). The helper reads that record itself; its answer is logged and returned, with whether a refusal is the
+/// helper's settled one ([`ask_marked`]), and the effective state comes from the supervisor's HELLO, never from this
+/// answer.
 fn start_unit(
     p: &PackageHost,
     b: &Bound,
     instance: HostedInstance,
     artifact: ArtifactDigest,
-) -> Step {
+) -> (Step, bool) {
     // S1.4 (a), SEAM-19 §3.5: the service's preset drop-in, when the admitted preset budgets it, is in place before
     // the socket can activate the service; a drop-in not installed starts nothing
     let service = format!("nv-stx-provider@{}.service", instance.as_str());
     if let Some(action) = super::unit_requests::install_unit_action(&p.preset_dropins(), &service) {
-        let step = ask(p, b, action);
+        let (step, settled) = ask_marked(p, b, action);
         if step != Step::Executed {
             tracing::warn!(f.installation_id = %b.installation_id.to_text(), f.instance = instance.as_str(),
                 f.journal_seq = b.seq, outcome = ?step,
                 "plugin installation: the preset drop-in was not installed; the provider socket is not started");
-            return step;
+            return (step, settled);
         }
     }
     let unit = provider_run::provider_socket(instance);
     let Ok(unit) = unit.parse() else {
         tracing::error!(f.unit = %unit, "installations: the provider socket is not a unit name");
-        return Step::Refused(name(err::ERR_INTERNAL));
+        return (Step::Refused(name(err::ERR_INTERNAL)), false);
     };
-    let step = ask(
+    let (step, settled) = ask_marked(
         p,
         b,
         HelperAction::UnitControl {
@@ -3474,7 +3616,7 @@ fn start_unit(
             "plugin installation: the provider socket did not start; the provider stays unavailable"
         ),
     }
-    step
+    (step, settled)
 }
 
 /// The [`Starter`](super::providers::Starter) the provider set re-issues a missing socket's Start through (S2.2 task
@@ -3525,7 +3667,8 @@ fn restart_unit(p: &PackageHost, instance: HostedInstance, seq: u64) -> Step {
         ))
     });
     match read {
-        Ok((b, artifact)) => start_unit(p, &b, instance, artifact),
+        // the re-issue keeps asking (rate-limited): it holds no create's actor for the failed record's audit
+        Ok((b, artifact)) => start_unit(p, &b, instance, artifact).0,
         Err(code) => {
             tracing::warn!(f.instance = instance.as_str(), f.journal_seq = seq, f.dep_code = %name(code),
                 "installations: the provider start is no longer owed; nothing queued");
@@ -3631,9 +3774,17 @@ fn stop_unit(p: &PackageHost, instance: HostedInstance, seq: u64) -> Step {
 /// helper queue at a time, for every producer that names the same queue directory. A failed submit is a refusal only
 /// when the request provably never reached the helper; otherwise the outcome is unknown.
 fn ask(p: &PackageHost, s: &Bound, action: HelperAction) -> Step {
+    ask_marked(p, s, action).0
+}
+
+/// [`ask`], and whether a refusal is the helper's settled answer: a result it wrote without the `transient` mark
+/// (`HelperResult::transient`), which asking again would only repeat. A refusal the agent decided (no request ID, a
+/// request that never reached the helper, among them one whose helper start systemd refused: S4.22) or the helper
+/// marked transient is not settled.
+fn ask_marked(p: &PackageHost, s: &Bound, action: HelperAction) -> (Step, bool) {
     let (queue, results, wait) = p.helper();
     let Ok(request_id) = OperationId::generate(&mut OsEntropy(SystemRandom::new())) else {
-        return Step::Refused(name(err::ERR_INTERNAL));
+        return (Step::Refused(name(err::ERR_INTERNAL)), false);
     };
     let req = HelperRequest {
         request_id,
@@ -3643,17 +3794,35 @@ fn ask(p: &PackageHost, s: &Bound, action: HelperAction) -> Step {
         action,
     };
     let verb = req.action.verb();
-    match helper::submit(queue, results, &req, wait) {
-        Ok(Some((Outcome::Executed, _, _))) => Step::Executed,
-        Ok(Some((Outcome::Refused, code, _))) => {
+    let watched =
+        helper::submit_watched(queue, results, &req, wait, &mut || p.helper_start_refused());
+    let step = match watched {
+        Ok(helper::Waited::Answered(helper::Answer {
+            outcome: Outcome::Executed,
+            ..
+        })) => Step::Executed,
+        Ok(helper::Waited::Answered(helper::Answer {
+            outcome: Outcome::Refused,
+            code,
+            transient,
+            ..
+        })) => {
             // the record carries a registered code only: the helper's, else its generic refusal
             let code = code
                 .filter(|c| registry::lookup_name(c).is_some())
                 .unwrap_or_else(|| name(dep::DEP_HELPER_REFUSED));
-            tracing::warn!(f.installation_id = %s.installation_id.to_text(), f.verb = verb, f.dep_code = %code, "installations: the helper refused");
-            Step::Refused(code)
+            tracing::warn!(f.installation_id = %s.installation_id.to_text(), f.verb = verb, f.dep_code = %code,
+                f.transient = transient, "installations: the helper refused");
+            return (Step::Refused(code), !transient);
         }
-        Ok(None) => {
+        // S4.22 (row 43r8c R3): systemd refused the helper's start and the request, never taken, was withdrawn: a
+        // refusal at once (the agent's, so not settled), never an unknown outcome after the whole wait
+        Ok(helper::Waited::StartRefused(reason)) => {
+            tracing::error!(f.installation_id = %s.installation_id.to_text(), f.verb = verb, f.request_id = %request_id,
+                reason = %reason, "installations: the helper's unit could not start; the request was withdrawn and is refused");
+            Step::Refused(name(dep::DEP_HELPER_REFUSED))
+        }
+        Ok(helper::Waited::NoResult) => {
             tracing::warn!(f.installation_id = %s.installation_id.to_text(), f.verb = verb, f.request_id = %request_id, "installations: no helper result in time; the outcome is unknown");
             Step::Unknown
         }
@@ -3675,7 +3844,30 @@ fn ask(p: &PackageHost, s: &Bound, action: HelperAction) -> Step {
                 Step::Unknown
             }
         }
-    }
+    };
+    (step, false)
+}
+
+/// The helper's systemd unit (`packaging/core/systemd/nv-stx-helper.service`), started per request by its `.path` unit.
+const HELPER_UNIT: &str = "nv-stx-helper.service";
+
+/// S4.22 (row 43r8c R3: systemd logged `start-limit-hit` and never drained the queue): why the helper's unit could not
+/// start, from `systemctl show`: `Some` when the unit is `failed` with a `Result` that says systemd never ran the
+/// helper (`start-limit-hit`, or `resources`: its process could not be set up), naming it; `None` for anything else,
+/// among them `failed` `exit-code` (the helper ran and exited 78 on a settled refusal, which the `.path` unit starts
+/// again for the next request), or when systemd cannot be asked (the wait then runs to its end, as before).
+/// [`helper::submit_watched`] asks it only while a request sits untaken past `START_GRACE`.
+pub(crate) fn helper_start_refused(src: &dyn crate::footprint::FootprintSources) -> Option<String> {
+    let out = src
+        .systemctl_show(HELPER_UNIT, &["ActiveState", "Result"])
+        .ok()?;
+    let prop = |k: &str| {
+        out.lines()
+            .find_map(|l| l.strip_prefix(k)?.strip_prefix('='))
+    };
+    let result = prop("Result")?;
+    (prop("ActiveState") == Some("failed") && matches!(result, "start-limit-hit" | "resources"))
+        .then(|| format!("{HELPER_UNIT} could not start: ActiveState=failed Result={result}"))
 }
 
 /// Whether a failed [`helper::submit`] may have placed its request: only an error after the rename (the queue

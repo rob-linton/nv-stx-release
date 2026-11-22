@@ -41,6 +41,10 @@ pub(crate) struct FitConfig {
     /// safe point moves: the same end state, reached deterministically, for CT-MD-66's real-TiKV half (S24). Not
     /// rendered while `true`, so a fit run's configuration is byte for byte as before.
     pub(crate) gc_compaction_filter: bool,
+    /// PD `tso-save-interval` (PD's default `3s`: PD persists a TSO upper bound that far ahead of its clock).
+    /// `Some` only for the `clockstep` run (WP-M0-11 task 4a), which restarts PD inside a long save window so that the
+    /// wall clock is behind PD's saved TSO. Not rendered while `None`, so every other run is byte for byte as before.
+    pub(crate) pd_tso_save_interval: Option<String>,
 }
 
 /// `cert-allowed-cn = ["a", "b"]` (TOML strings; the CNs are run-generated and contain no quote or backslash).
@@ -170,6 +174,7 @@ impl FitConfig {
             cert_allowed_cn: Vec::new(),
             tikv_status: true,
             gc_compaction_filter: true,
+            pd_tso_save_interval: None,
         }
     }
 
@@ -212,6 +217,9 @@ impl FitConfig {
             self.pd_peer_port
         );
         let _ = writeln!(s, "quota-backend-bytes = \"{}\"", self.pd_quota_backend);
+        if let Some(i) = &self.pd_tso_save_interval {
+            let _ = writeln!(s, "tso-save-interval = \"{i}\"");
+        }
         let _ = writeln!(s, "\n[replication]\nmax-replicas = 1");
         if let Some(t) = &self.tls {
             // key names: hypothesis until `--config-check` and the run qualify them (SEAM-13 OD-ID-16, "qualify in M0")

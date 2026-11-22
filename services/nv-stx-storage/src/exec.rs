@@ -53,7 +53,7 @@ use nv_stx_rpc::proto;
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_rpc::status::RpcStatus;
 use nv_stx_types::context::{BoundGeneration, ContextClaim, ObjectTarget, RequestContext};
-use nv_stx_types::generation::{ExecutionGeneration, FencingCounter};
+use nv_stx_types::generation::{ExecutionGeneration, FencingCounter, TopologyGeneration};
 use nv_stx_types::handle::ByteRange;
 use nv_stx_types::id::{
     BucketId, CommitId, InternalGenerationId, NamespaceId, ScopedCapabilityId, TenantId, UploadId,
@@ -176,6 +176,9 @@ pub(crate) mod binding_gate;
 // OutboxScan probe and the FeedDelivery scope of one page); data-path with the committed feed it serves (P3b-2 S4)
 #[cfg(feature = "data-path")]
 pub(crate) mod outbox_scan;
+// S4.32 S6r: the lost-rows census (one owner node, per namespace, read only; a monitoring signal only)
+#[cfg(feature = "data-path")]
+pub(crate) mod lost_rows;
 // bucket ops PR2b: admission of a CreateBucket Dispatch (SEAM-08 TargetIdentity::Bucket, SEAM-14 kind 13)
 pub(crate) mod bucket;
 // S4.6 writer locks: admission of a WriterLock Dispatch (SEAM-08 tag 11, SEAM-14 kind 15) and the lock-token key
@@ -254,6 +257,13 @@ pub(crate) mod repository_write;
 // S4.12 slice 1: a PUT's EC plan (`ec_layout`) over the node's pools, and its stripe sizing
 #[cfg(feature = "data-path")]
 pub(crate) mod ec;
+// S4.32 slice S2: the SEAM-08 C4 PEER target (StageProtected / AbandonStage / StageStatus into this node's allocation)
+#[cfg(feature = "data-path")]
+pub(crate) mod peer_stage;
+// S4.32 slice S4: the SEAM-08 C4 PEER coordinator (StageProtected client, receipt check, AbandonStage, one re-place,
+// slot deadline and per-peer breaker); a callable API, no product write path uses it yet (S5 does)
+#[cfg(feature = "data-path")]
+pub(crate) mod peer_client;
 // P3b-2 S4: where the exec server's metadata, stand-ins and rings come from (the bed file, or the product start)
 #[cfg(feature = "data-path")]
 pub(crate) mod source;
@@ -525,6 +535,8 @@ pub(crate) enum AdmitCheck {
     Route,
     /// c.
     Epoch,
+    /// t: the pinned topology generation is not this worker's current one (SEAM-08 INV-RPC-24, CT-RPC-40).
+    Topology,
     /// c2: with gates bound, the pinned binding generation is not the one they run under (WP-D2-03 task 6).
     Binding,
     /// b0.
@@ -620,6 +632,25 @@ fn stale(check: AdmitCheck) -> Refused {
         dm::DM_STALE_GENERATION,
         false,
     )
+}
+
+/// This worker's current SEAM-11 topology generation: the one source its HELLO's `topology.topology_generation`
+/// (`acceptor`), its placement snapshot (`serve::placement`) and the Dispatch topology pin check ([`topology_pin`])
+/// all read, so they cannot drift apart.
+// SEAM-08 INV-RPC-24: no topology record source exists yet (SEAM-11 OD-TOP-04), so the generation is the first one and
+// nothing refreshes it; a TOP record source replaces this body, and every reader follows it
+pub(crate) fn topology_generation() -> TopologyGeneration {
+    TopologyGeneration::FIRST
+}
+
+/// Check t: the Dispatch's pinned topology generation is this worker's current one ([`topology_generation`]); any
+/// other value, above or below, is refused `STALE_GENERATION` (`DM_STALE_GENERATION`) before anything runs.
+fn topology_pin(pins: &px::PinnedGenerations) -> Result<(), Refused> {
+    // SEAM-08 INV-RPC-24: a stale topology generation is rejected for new work and for writes (CT-RPC-40)
+    if pins.topology != topology_generation().get() {
+        return Err(stale(AdmitCheck::Topology));
+    }
+    Ok(())
 }
 
 fn capability_invalid(check: AdmitCheck) -> Refused {
@@ -1369,6 +1400,8 @@ pub(crate) fn admit(
     {
         return Err(stale(AdmitCheck::Epoch));
     }
+    // t: SEAM-08 INV-RPC-24, the pinned topology generation is current
+    topology_pin(pins)?;
     // c2, WP-D2-03 task 6 (SEAM-16 INV-EXT-22, SEAM-08 INV-RPC-03): with gates bound, a pin below the generation
     // storage's gates run under is stale and refused here, before any gate runs or any byte is staged, so nothing is
     // committed. (S3.3 task 6, XO MAJOR on #2912 review M1) The lb now pins the bucket's own head-row generation, which

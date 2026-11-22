@@ -62,6 +62,7 @@ pub use nv_stx_types::context::NamespaceAuthzReadGrant;
 pub use nv_stx_types::context::NamespaceProfileGrant;
 pub use nv_stx_types::context::OutboxScanGrant;
 pub use nv_stx_types::context::OutboxScanPass;
+pub use nv_stx_types::context::ProtectionCensusGrant;
 pub use nv_stx_types::context::RetireCensusGrant;
 pub use nv_stx_types::context::RoleBindingReadGrant;
 pub use nv_stx_types::context::SystemInventoryReadGrant;
@@ -83,6 +84,11 @@ pub(crate) const SEAL: nv_stx_types::MintToken = nv_stx_mint_seal::token();
 /// `capabilities` (SEAM-01 `[kernel-features]`: nv-stx-lb).
 #[cfg(feature = "capabilities")]
 pub mod capability;
+
+/// S4.32 slice S2: the coordinator storage kernel's `ReplicaWrite` (kind 6) issuer, behind the kernel feature
+/// `replica-write-mint` (SEAM-01 `[kernel-features]`: nv-stx-storage alone).
+#[cfg(feature = "replica-write-mint")]
+pub mod replica_write;
 
 /// The SEAM-07 §3.9 operation codes the issuer admits (K2) and the storage worker binds a claim's operation to. The
 /// registry is SEAM-07's (`nv_stx_s3::op`); the kernel has no `nv-stx-s3` edge, so CT-AUZ-68 compares these with
@@ -2383,6 +2389,50 @@ pub fn mint_retire_census_grant(
     ))
 }
 
+/// The longest a [`ProtectionCensusGrant`] lives, whatever deadline its caller passes: the read-snapshot hold bound
+/// (SEAM-03 §3.7b `MAX_SNAPSHOT_HOLD`, 300 s; nv-stx-6e's P3), so a longer census mints again at a new read timestamp.
+#[cfg(feature = "protection-census-mint")]
+pub const PROTECTION_CENSUS_GRANT_MAX: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// S4.32 S6r (the lost-rows census; SEAM-03 owner nv-stx-6e's yes of 22 November 2026, purpose 57, P3; kernel feature
+/// `protection-census-mint`, granted to nv-stx-storage alone): the read-only [`ProtectionCensusGrant`] one protection
+/// census reads one namespace's RecordDirectory `0x22` rows under (`MetadataScope::for_protection_census`). Shaped like
+/// [`mint_retire_census_grant`], and never interchangeable with it (P4): every value comes from the live view, never
+/// from the caller; the caller only names the namespace. The grant names no principal; its actor is this storage
+/// instance.
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): this instance is not a storage instance whose admission names it, it holds no live
+///   admission, or the namespace is unknown to the live view or not `Active`.
+/// - `StaleGeneration`: this instance's admission is not the live one, or `deadline` has already passed.
+// SEAM-02 INV-DM-09: the grant takes its authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-34: an admitted storage instance, now, for an Active namespace; nothing else (P3)
+#[cfg(feature = "protection-census-mint")]
+pub fn mint_protection_census_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    scope: NamespaceScope,
+    deadline: Deadline,
+) -> Result<ProtectionCensusGrant, DomainError> {
+    storage_admitted_now(live, local)?;
+    let ns = live.namespace(&scope).ok_or(DomainError::ScopeMismatch)?;
+    let now = std::time::Instant::now();
+    if deadline.expired(now) {
+        return Err(DomainError::StaleGeneration);
+    }
+    // SEAM-14 INV-AUZ-34: the grant lives no longer than the caller's deadline, and never more than
+    // PROTECTION_CENSUS_GRANT_MAX, whatever deadline the caller passes
+    let deadline = deadline.earliest(Deadline::after(now, PROTECTION_CENSUS_GRANT_MAX));
+    Ok(ProtectionCensusGrant::mint(
+        &SEAL,
+        scope,
+        ns.namespace_epoch,
+        ns.policy_generation,
+        local.issuer,
+        deadline,
+    ))
+}
+
 /// (S5.8 slice 1) Who caused the dispatch a grant is asked for, as storage's supervisor endpoint checked it
 /// (`nv_stx_mgmt_api::scc::check_origin`, which the kernel does not link): the agent's own dispatch, or a forwarded
 /// provider `REQUEST` with its host method's code and its admitted provider instance. It attests who caused the
@@ -2864,6 +2914,78 @@ pub fn mint_tenant_user_s3_credential_grant(
         allow,
         target,
         user,
+        local.issuer,
+        deadline,
+    ))
+}
+
+/// (S3.6 slice 4) The one action a revoke-credential [`TenantUserCreateGrant`] is minted for: `mgmt:` + SEAM-17's
+/// `tenants.users.s3_credentials.revoke` (`nv_stx_auth::catalogue::ACTION_TENANTS_USERS_S3_CREDENTIALS_REVOKE`; the
+/// kernel has no `nv-stx-auth` edge, a test compares them).
+#[cfg(feature = "namespace-profile-mint")]
+pub const TENANT_USERS_S3_CREDENTIALS_REVOKE_ACTION: &str =
+    "mgmt:tenants.users.s3_credentials.revoke";
+
+/// (S3.6 slice 4, `POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials/{credential_id}/revoke`; SEAM-03 owner
+/// nv-stx's ruling 14a Q1 of 20 November 2026, SEAM-14 owner nv-stx7's ruling 14b Q2) The one-use revoke-credential
+/// [`TenantUserCreateGrant`] (its op [`TenantUserGrantOp::RevokeS3Credential`] naming `user` and `credential`) one
+/// forwarded `metadata.tenant_user.s3_credential.revoke` dispatch revokes one S3 credential under
+/// (`MetadataScope::for_tenant_user_s3_credential_revoke`, purpose `PrincipalAdmin`). Exactly as
+/// [`mint_tenant_user_create_grant`], but the allow's action must be [`TENANT_USERS_S3_CREDENTIALS_REVOKE_ACTION`]: so
+/// neither a create-user nor an add-credential allow mints a revoke grant, nor the reverse. `user` and `credential` are
+/// the route's path parameters, not read here: CP-019 point-reads, locked, the credential's `0x45`, the `0x08` it names
+/// and the user's mirror in the grant's namespace, and refuses, concealed, any that is absent or names another.
+///
+/// # Errors
+/// As [`mint_tenant_user_create_grant`].
+// SEAM-14 INV-AUZ-22: only an explicit, typed allow of this exact write grants; SEAM-14 INV-AUZ-34: CP-023, now
+#[cfg(feature = "namespace-profile-mint")]
+#[allow(clippy::too_many_arguments)]
+pub fn mint_tenant_user_s3_credential_revoke_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    origin: DispatchOriginRef<'_>,
+    allow: SystemWriteAllow,
+    cluster: ClusterId,
+    target: TenantUserTarget,
+    user: nv_stx_types::id::PrincipalId,
+    credential: nv_stx_types::id::CredentialId,
+    deadline: Deadline,
+) -> Result<TenantUserCreateGrant, DomainError> {
+    // SEAM-03 INV-MD-02: kernel-minted for CP-023's forwarded dispatch only
+    let cp_023 = DispatchOriginRef::Provider {
+        code: METADATA_DISPATCH_HOST_METHOD,
+        provider: INGRESS_GROUPS_READ_PROVIDER,
+    };
+    if origin != cp_023 {
+        tracing::warn!(
+            ?origin,
+            "tenant user credential revoke grant refused: the dispatch is not CP-023's"
+        );
+        return Err(DomainError::ScopeMismatch);
+    }
+    // SEAM-14 INV-AUZ-15: the revoke action on this cluster's System target, nothing else (never the create's or add's)
+    if allow.action().as_str() != TENANT_USERS_S3_CREDENTIALS_REVOKE_ACTION
+        || allow.cluster() != cluster
+    {
+        tracing::warn!(
+            "tenant user credential revoke grant refused: the allow is for another action or cluster"
+        );
+        return Err(DomainError::ScopeMismatch);
+    }
+    storage_admitted_now(live, local)?;
+    let now = std::time::Instant::now();
+    if deadline.expired(now) {
+        return Err(DomainError::StaleGeneration);
+    }
+    // SEAM-14 INV-AUZ-34: the grant lives no longer than the dispatch, and never more than NAMESPACE_PROFILE_GRANT_MAX
+    let deadline = deadline.earliest(Deadline::after(now, NAMESPACE_PROFILE_GRANT_MAX));
+    Ok(TenantUserCreateGrant::mint_s3_credential_revoke(
+        &SEAL,
+        allow,
+        target,
+        user,
+        credential,
         local.issuer,
         deadline,
     ))
@@ -5814,6 +5936,57 @@ mod tests {
             assert_eq!(g.policy_generation(), live_ns.policy_generation);
         }
 
+        /// S4.32 S6r (nv-stx-6e's P3). DENY: an lb instance (admitted), a storage instance with no live admission, one
+        /// at a stale admission, a namespace the live view does not answer (unknown or not Active) and a spent deadline
+        /// are each refused; a deadline an hour away is cut to PROTECTION_CENSUS_GRANT_MAX. ALLOW: an admitted storage
+        /// instance mints a grant for the Active namespace at its live epoch and policy generation, actor itself.
+        #[cfg(feature = "protection-census-mint")]
+        #[test]
+        fn s432_s6r_protection_census_grant_is_minted_only_by_an_admitted_storage_instance() {
+            let l = storage_live();
+            let mut lb_admitted = l.clone();
+            lb_admitted.admissions.insert(lb().issuer, lb().admission);
+            let mut stale = l.clone();
+            let mut a = local().admission;
+            a.generation = AdmissionGeneration::new(9).unwrap();
+            stale.admissions.insert(local().issuer, a);
+            let spent = Deadline::after(Instant::now(), Duration::ZERO);
+            std::thread::sleep(Duration::from_millis(2));
+            for (live, who, n, d, want) in [
+                (
+                    &lb_admitted,
+                    lb(),
+                    2,
+                    deadline(),
+                    DomainError::ScopeMismatch,
+                ),
+                (&live(), local(), 2, deadline(), DomainError::ScopeMismatch),
+                (&stale, local(), 2, deadline(), DomainError::StaleGeneration),
+                (&l, local(), 3, deadline(), DomainError::ScopeMismatch),
+                (&l, local(), 2, spent, DomainError::StaleGeneration),
+            ] {
+                assert_eq!(
+                    mint_protection_census_grant(live, &who, ns(n), d).unwrap_err(),
+                    want
+                );
+            }
+            let far = Deadline::after(Instant::now(), Duration::from_secs(3600));
+            let g = mint_protection_census_grant(&l, &local(), ns(2), far).unwrap();
+            assert!(
+                g.deadline()
+                    .expired(Instant::now() + PROTECTION_CENSUS_GRANT_MAX)
+            );
+            // PRESERVE on the same fixtures
+            let near = Deadline::after(Instant::now(), Duration::from_secs(2));
+            let g = mint_protection_census_grant(&l, &local(), ns(2), near).unwrap();
+            let live_ns = l.namespaces[&ns(2)];
+            assert_eq!(g.deadline(), near);
+            assert_eq!(g.minted_by(), local().issuer);
+            assert_eq!(g.scope(), ns(2));
+            assert_eq!(g.namespace_epoch(), live_ns.namespace_epoch);
+            assert_eq!(g.policy_generation(), live_ns.policy_generation);
+        }
+
         /// S5.8 slice 1 (nv-stx5's SEAM-03 ruling of 15 November 2026, item 3 (a)). ALLOW: CP-023's forwarded dispatch
         /// (host method 0x0101) through an admitted storage instance mints a grant whose actor is this instance and
         /// whose deadline is capped, and `MetadataScope::for_ingress_groups` takes it: an infrastructure IngressGroups
@@ -6692,6 +6865,267 @@ mod tests {
                         here,
                         target,
                         user,
+                        d
+                    )
+                    .unwrap_err(),
+                    want
+                );
+            }
+        }
+
+        /// (S3.6 slice 4; SEAM-03 owner nv-stx's ruling 14a Q1 of 20 November 2026) The third op variant is in the
+        /// kernel-minted grant and checked at consumption by every constructor. ALLOW: the allow of
+        /// `mgmt:tenants.users.s3_credentials.revoke` mints a revoke grant naming the path's user and credential, and
+        /// `MetadataScope::for_tenant_user_s3_credential_revoke` takes it (a `PrincipalAdmin` scope, self-marked, the
+        /// actor its one `0x0B` actor, the user and credential its one revoke target, no add-credential principal).
+        /// DENY: each op variant is refused by the other two constructors (`MD_SCOPE_VIOLATION`, no scope); at mint,
+        /// the create's and the add's allows never mint a revoke grant, nor the revoke's theirs; the origin, another
+        /// cluster, an lb instance, a stale admission and a spent deadline.
+        #[cfg(all(feature = "namespace-profile-mint", feature = "cluster-session-mint"))]
+        #[test]
+        fn s36r_each_op_variant_is_refused_by_the_other_two_ctors() {
+            use nv_stx_metadata::authority::{MetadataScope, OP_CREATE_PRINCIPAL, ScopePurpose};
+            use nv_stx_types::id::{ClusterId, CommitId, CredentialId, RoleBindingId};
+            let l = storage_live();
+            let here = ClusterId::from_bytes([0xC1; 16]).unwrap();
+            let elsewhere = ClusterId::from_bytes([0xC2; 16]).unwrap();
+            let cp_023 = DispatchOriginRef::Provider {
+                code: 0x0101,
+                provider: "cp-023",
+            };
+            let actor = PrincipalId::from_bytes([0xA1; 16]).unwrap();
+            let user = PrincipalId::from_bytes([0x62; 16]).unwrap();
+            let credential = CredentialId::from_bytes([0x73; 16]).unwrap();
+            let allow = |action: &str, cluster: ClusterId| {
+                seal_system_write_allow(SystemWriteAllowFacts {
+                    action: action.parse().unwrap(),
+                    cluster,
+                    principal: actor,
+                    principal_state_generation: 3,
+                    binding: RoleBindingId::from_bytes([0xB6; 16]).unwrap(),
+                    binding_revision: 2,
+                })
+                .unwrap()
+            };
+            let target = TenantUserTarget {
+                tenant: TenantId::from_bytes([0x0A; 16]).unwrap(),
+                namespace: NamespaceId::from_bytes([0x0B; 16]).unwrap(),
+                commit: CommitId::from_bytes([0xC9; 16]).unwrap(),
+            };
+            // independent oracle: the action text as SEAM-14's catalogue spells it
+            assert_eq!(
+                TENANT_USERS_S3_CREDENTIALS_REVOKE_ACTION,
+                "mgmt:tenants.users.s3_credentials.revoke"
+            );
+            let far = Deadline::after(Instant::now(), Duration::from_secs(60));
+            let revoke = || {
+                mint_tenant_user_s3_credential_revoke_grant(
+                    &l,
+                    &local(),
+                    cp_023,
+                    allow(TENANT_USERS_S3_CREDENTIALS_REVOKE_ACTION, here),
+                    here,
+                    target,
+                    user,
+                    credential,
+                    far,
+                )
+                .unwrap()
+            };
+            let add = || {
+                mint_tenant_user_s3_credential_grant(
+                    &l,
+                    &local(),
+                    cp_023,
+                    allow(TENANT_USERS_S3_CREDENTIALS_CREATE_ACTION, here),
+                    here,
+                    target,
+                    user,
+                    far,
+                )
+                .unwrap()
+            };
+            let create = || {
+                mint_tenant_user_create_grant(
+                    &l,
+                    &local(),
+                    cp_023,
+                    allow(TENANT_USERS_CREATE_ACTION, here),
+                    here,
+                    target,
+                    far,
+                )
+                .unwrap()
+            };
+            // ALLOW: the revoke grant, consumed by its own constructor
+            let g = revoke();
+            assert_eq!(
+                g.op(),
+                TenantUserGrantOp::RevokeS3Credential { user, credential }
+            );
+            assert_eq!(
+                (g.actor(), g.tenant(), g.namespace(), g.commit()),
+                (actor, target.tenant, target.namespace, target.commit)
+            );
+            assert!(
+                g.deadline()
+                    .expired(Instant::now() + NAMESPACE_PROFILE_GRANT_MAX)
+            );
+            let s = MetadataScope::for_tenant_user_s3_credential_revoke(g).unwrap();
+            assert_eq!(s.purpose(), ScopePurpose::PrincipalAdmin);
+            assert_eq!(s.operation(), Some(OP_CREATE_PRINCIPAL));
+            assert_eq!(s.tenant_user_credential_revoke(), Some((user, credential)));
+            assert_eq!(s.tenant_user_credential_principal(), None);
+            assert_eq!(s.profile_actor(), Some(&actor));
+            assert_eq!(s.self_marked_commit(), Some(&target.commit));
+            assert_eq!(
+                (s.tenant_id(), s.namespace_id()),
+                (Some(target.tenant), Some(target.namespace))
+            );
+            assert_eq!(s.tenant_user_allow().map(|f| f.principal), Some(actor));
+            // the other two scopes carry no revoke target
+            let a = MetadataScope::for_tenant_user_s3_credential_create(add()).unwrap();
+            assert_eq!(a.tenant_user_credential_revoke(), None);
+            let c = MetadataScope::for_tenant_user_create(create()).unwrap();
+            assert_eq!(c.tenant_user_credential_revoke(), None);
+            // DENY: each op variant refused by the other two constructors
+            let violation = nv_stx_errors::md::MD_SCOPE_VIOLATION;
+            assert_eq!(
+                MetadataScope::for_tenant_user_create(revoke())
+                    .unwrap_err()
+                    .code(),
+                violation
+            );
+            assert_eq!(
+                MetadataScope::for_tenant_user_s3_credential_create(revoke())
+                    .unwrap_err()
+                    .code(),
+                violation
+            );
+            assert_eq!(
+                MetadataScope::for_tenant_user_s3_credential_revoke(create())
+                    .unwrap_err()
+                    .code(),
+                violation
+            );
+            assert_eq!(
+                MetadataScope::for_tenant_user_s3_credential_revoke(add())
+                    .unwrap_err()
+                    .code(),
+                violation
+            );
+            assert_eq!(
+                MetadataScope::for_tenant_user_create(add())
+                    .unwrap_err()
+                    .code(),
+                violation
+            );
+            assert_eq!(
+                MetadataScope::for_tenant_user_s3_credential_create(create())
+                    .unwrap_err()
+                    .code(),
+                violation
+            );
+            // DENY at mint: the other routes' allows, another action's, another cluster's
+            for (action, cluster) in [
+                (TENANT_USERS_CREATE_ACTION, here),
+                (TENANT_USERS_S3_CREDENTIALS_CREATE_ACTION, here),
+                (INGRESS_GROUPS_WRITE_ACTION, here),
+                (TENANT_USERS_S3_CREDENTIALS_REVOKE_ACTION, elsewhere),
+            ] {
+                assert_eq!(
+                    mint_tenant_user_s3_credential_revoke_grant(
+                        &l,
+                        &local(),
+                        cp_023,
+                        allow(action, cluster),
+                        here,
+                        target,
+                        user,
+                        credential,
+                        deadline()
+                    )
+                    .unwrap_err(),
+                    DomainError::ScopeMismatch,
+                    "{action} {cluster:?}"
+                );
+            }
+            assert_eq!(
+                mint_tenant_user_s3_credential_grant(
+                    &l,
+                    &local(),
+                    cp_023,
+                    allow(TENANT_USERS_S3_CREDENTIALS_REVOKE_ACTION, here),
+                    here,
+                    target,
+                    user,
+                    deadline()
+                )
+                .unwrap_err(),
+                DomainError::ScopeMismatch
+            );
+            assert_eq!(
+                mint_tenant_user_create_grant(
+                    &l,
+                    &local(),
+                    cp_023,
+                    allow(TENANT_USERS_S3_CREDENTIALS_REVOKE_ACTION, here),
+                    here,
+                    target,
+                    deadline()
+                )
+                .unwrap_err(),
+                DomainError::ScopeMismatch
+            );
+            // DENY: the origin
+            for origin in [
+                DispatchOriginRef::Host,
+                DispatchOriginRef::Provider {
+                    code: 0x0101,
+                    provider: "cp-018",
+                },
+            ] {
+                assert_eq!(
+                    mint_tenant_user_s3_credential_revoke_grant(
+                        &l,
+                        &local(),
+                        origin,
+                        allow(TENANT_USERS_S3_CREDENTIALS_REVOKE_ACTION, here),
+                        here,
+                        target,
+                        user,
+                        credential,
+                        deadline()
+                    )
+                    .unwrap_err(),
+                    DomainError::ScopeMismatch,
+                    "{origin:?}"
+                );
+            }
+            // DENY: the instance, its admission, the deadline
+            let mut lb_admitted = l.clone();
+            lb_admitted.admissions.insert(lb().issuer, lb().admission);
+            let mut stale = l.clone();
+            let mut a = local().admission;
+            a.generation = AdmissionGeneration::new(9).unwrap();
+            stale.admissions.insert(local().issuer, a);
+            let spent = Deadline::after(Instant::now(), Duration::ZERO);
+            std::thread::sleep(Duration::from_millis(2));
+            for (live, who, d, want) in [
+                (&lb_admitted, lb(), deadline(), DomainError::ScopeMismatch),
+                (&stale, local(), deadline(), DomainError::StaleGeneration),
+                (&l, local(), spent, DomainError::StaleGeneration),
+            ] {
+                assert_eq!(
+                    mint_tenant_user_s3_credential_revoke_grant(
+                        live,
+                        &who,
+                        cp_023,
+                        allow(TENANT_USERS_S3_CREDENTIALS_REVOKE_ACTION, here),
+                        here,
+                        target,
+                        user,
+                        credential,
                         d
                     )
                     .unwrap_err(),

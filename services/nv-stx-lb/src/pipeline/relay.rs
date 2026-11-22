@@ -335,8 +335,9 @@ pub(super) fn evidence(
 }
 
 /// The generations the dispatch pins (SEAM-08 §3.8): the decision's view and the bucket's pipeline; the bed has no
-/// placement or topology counters (generation 1, as the session's HELLO). The binding pin is the bucket's binding-set
-/// generation from the decision's own read (S3.3 task 6), or 1, the HELLO's, for a bucket with no head row.
+/// placement counter (generation 1, as the session's HELLO), and the topology pin is the session's (its HELLO_ACK's, set
+/// at dispatch). The binding pin is the bucket's binding-set generation from the decision's own read (S3.3 task 6), or
+/// 1, the HELLO's, for a bucket with no head row.
 pub(super) fn pins(d: &Decided, config: u64) -> px::PinnedGenerations {
     px::PinnedGenerations {
         bucket_pipeline: d.bucket.pipeline_generation.get(),
@@ -345,7 +346,9 @@ pub(super) fn pins(d: &Decided, config: u64) -> px::PinnedGenerations {
         // SEAM-08 INV-RPC-03: storage compares it with its own read and refuses a stale pin (SEAM-16's INV-EXT-22)
         binding: d.binding_set_generation.max(1),
         placement: 1,
-        topology: 1,
+        // SEAM-08 INV-RPC-24: a placeholder; `ExecClient::dispatch_routed` pins the topology generation of the session
+        // the Dispatch goes on (storage's verified HELLO_ACK)
+        topology: nv_stx_types::generation::TopologyGeneration::FIRST.get(),
         configuration: config,
         namespace_epoch: d.view.namespace_epoch.get(),
         lock_policy: None,
@@ -581,11 +584,52 @@ pub(crate) fn plan_holder(plan: &LbReadPlan) -> Option<nv_stx_types::topology::I
         .map(|c| c.worker)
 }
 
+/// S4.32 S3: how many GETs [`pick_read_holder`] routed past page 0's first candidate (the WARN fires at each power of
+/// two, so a down holder's keys log a bounded number of lines).
+static READ_FAILOVERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// S4.32 S3: the session a GET with a resolved plan runs on. Page 0's candidates are walked in order, and the first
+/// with a live place the membership routes is taken. A candidate is skipped only on what is known before anything is
+/// sent: every place of it lost, or its node routed nothing (Fenced, Removed, not a member). Each candidate is looked
+/// at once, and nothing here runs again after a send. With no such candidate, page 0's first candidate exactly as
+/// before ([`ExecPool::pick_holder`]: its lost place, whose relay then fails, or `None`, the caller's 503); a plan with
+/// no candidate goes to any session. When the first candidate has a live routed place, the pick is the one
+/// [`ExecPool::pick_holder`] makes.
+pub(crate) fn pick_read_holder<'a>(
+    pool: &'a ExecPool,
+    plan: &LbReadPlan,
+) -> Option<Picked<'a, ExecClient>> {
+    let candidates = plan
+        .pages
+        .first()
+        .map_or(&[][..], |p| p.candidates.as_slice());
+    for (i, c) in candidates.iter().enumerate() {
+        if let Some(picked) = pool.pick_live(|s| s.peer().storage.instance == c.worker) {
+            if i > 0 {
+                let n = READ_FAILOVERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::warn!(
+                        read_failovers = n,
+                        candidate = i,
+                        candidates = candidates.len(),
+                        storage.instance = %c.worker.id,
+                        "S4.32: a GET's first read candidates have no live routed session; served by a later \
+                         candidate"
+                    );
+                }
+            }
+            return Some(picked);
+        }
+    }
+    pool.pick_holder(plan_holder(plan))
+}
+
 impl<C: MonotonicClock> Pipeline<C> {
     /// E4b (multi-node bed): the session a relayed `op` on `key_bytes` runs on, and the plan it was routed by.
     /// - One storage target: the pool's least-loaded session and no plan (unchanged; B3's GET resolves nothing).
     /// - A GET or key DELETE on several targets: C2 `ResolveRead` first, then the least-loaded session of the plan's
-    ///   holder ([`plan_holder`]), with the plan, so the relay resolves nothing again. A holder no session of the pool is
+    ///   holder ([`plan_holder`]; S4.32 S3: a GET takes the first candidate with a live routed session,
+    ///   [`pick_read_holder`]), with the plan, so the relay resolves nothing again. A holder no session of the pool is
     ///   is 503 (retryable), never another node's miss. A plan with no candidate (an inline or empty version, which any
     ///   storage serves from its own snapshot; a multi-page manifest, page-0 hints only, OD-MD-29) goes to any session,
     ///   as SEAM-03 §3.16 says (E4b-1 review H1). A GET's refused resolution is its answer (as the relay's own resolved
@@ -667,7 +711,14 @@ impl<C: MonotonicClock> Pipeline<C> {
                 other => return Ok((pool.pick(), Some(other))),
             }
         };
-        let Some(picked) = pool.pick_holder(plan_holder(&plan)) else {
+        // S4.32 S3: a GET walks page 0's candidates before its 503 ([`pick_read_holder`]); a key DELETE keeps page 0's
+        // first candidate
+        let picked = if get {
+            pick_read_holder(pool, &plan)
+        } else {
+            pool.pick_holder(plan_holder(&plan))
+        };
+        let Some(picked) = picked else {
             tracing::warn!("E4b: the key's holder is no session of this lb; answered 503");
             return Err(code(nv_stx_errors::dep::DEP_NOT_READY));
         };
@@ -983,10 +1034,11 @@ impl<C: MonotonicClock> Pipeline<C> {
             }
         }
         let (exec, plan) = self.route(pool, &r, r.p.op(), key_bytes).await?;
+        // S4.32 S3: the hint names the holder the GET was routed to (page 0's first candidate unless it was skipped)
         if let (Some(slot), Some(Ok(p))) = (hint, &plan)
-            && let Some(holder) = plan_holder(p)
+            && plan_holder(p).is_some()
         {
-            self.holder_hints.put(slot, holder);
+            self.holder_hints.put(slot, exec.peer().storage.instance);
         }
         // E4 (a): a PutObject answered 2xx hints its key to the node that stored it (`HolderHints::seed_put`)
         let seed = (pool.targets() > 1 && r.p.op() == S3OperationId::PutObject).then(|| {
@@ -1008,10 +1060,12 @@ impl<C: MonotonicClock> Pipeline<C> {
                     && !lost_retry_spent
                     && lost_before_answer(&e) =>
             {
+                // S4.32 S3: the holder the GET was routed to; the one retry stays on that holder's other places
                 let holder = plan
                     .as_ref()
                     .and_then(|p| p.as_ref().ok())
-                    .and_then(plan_holder);
+                    .and_then(plan_holder)
+                    .map(|_| exec.peer().storage.instance);
                 match pool.repick_get(holder, &exec) {
                     Some(again) => {
                         tracing::warn!(

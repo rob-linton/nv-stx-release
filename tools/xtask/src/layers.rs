@@ -379,18 +379,40 @@ const TENANT_CREATE_FUNNEL_FNS: [&str; 1] = ["mint_tenant_create_grant"];
 /// `(package, file)` of its one product caller: storage's `metadata.tenant.create` handler.
 const TENANT_CREATE_CALLERS: &[(&str, &str)] =
     &[("nv-stx-storage", "src/scc_metadata/tenant_create.rs")];
+/// (S3.6 slice 1b, nv-stx's SEAM-02 Q1 YES) The tenant-create funnel's one NamespaceId draw function: the only place in
+/// [`TENANT_CREATE_FUNNEL`] that may draw a NamespaceKind, and it never draws a TenantKind (one draw fn per kind, never
+/// shared with the tenant draw or the bootstrap funnel).
+const NAMESPACE_CREATE_DRAW_FN: &str = "draw_namespace";
+/// The funnel's namespace-create public function: the grant mint that draws the namespace.
+const NAMESPACE_CREATE_FUNNEL_FNS: [&str; 1] = ["mint_namespace_create_grant"];
+/// `(package, file)` of its one product caller: storage's `metadata.tenant.namespace.create` handler.
+const NAMESPACE_CREATE_CALLERS: &[(&str, &str)] =
+    &[("nv-stx-storage", "src/scc_metadata/namespace_create.rs")];
 /// S4.18 B3a (nv-stx's condition 2, 15 November 2026): the kernel feature of the backup read mint, granted to
-/// nv-stx-storage alone and enabled there only by its development feature [`BACKUP_READ_MINT_FEATURE`].
+/// nv-stx-storage alone and enabled there only by its development feature [`BACKUP_READ_MINT_FEATURE`] (S4.18 F1,
+/// nv-stx's ruling of 21 November 2026: `backup-loopback`, which `dev-gate` implies; a check-layers row under the grant
+/// storage already holds, no new SEAM-01 grant).
 const BACKUP_READ_MINT: &str = "backup-read-mint";
 /// The one package that may enable [`BACKUP_READ_MINT`].
 const BACKUP_READ_MINT_GRANTEE: &str = "nv-stx-storage";
-/// The grantee's one feature that may name it (development builds only; never in a production feature set).
-const BACKUP_READ_MINT_FEATURE: &str = "dev-gate";
+/// The grantee's one feature that may name it (never in `default` or `generic`; `xtask dist` refuses it in every
+/// release-signed role artifact; its mint answers only while storage's current decision is development).
+const BACKUP_READ_MINT_FEATURE: &str = "backup-loopback";
 /// The kernel functions only the backup read handler calls: the mint and its decision acceptance.
 const BACKUP_READ_FNS: [&str; 2] = ["mint_backup_read_context", "accept_owner_read_decision"];
 /// `(package, file)` of their one product caller: storage's `repository.get` (0x0102) handler.
 const BACKUP_READ_CALLERS: &[(&str, &str)] =
     &[("nv-stx-storage", "src/scc_metadata/repository_get.rs")];
+/// S4.32 slice S2 (the SEAM-14 owner's condition, 21 November 2026): the kernel feature of the coordinator's
+/// `ReplicaWrite` (kind 6) issuer, granted to nv-stx-storage alone.
+const REPLICA_WRITE_MINT: &str = "replica-write-mint";
+/// The one package that may enable [`REPLICA_WRITE_MINT`].
+const REPLICA_WRITE_MINT_GRANTEE: &str = "nv-stx-storage";
+/// The SEAM-14 crate whose `mint` feature is the generic capability minter (any kind).
+const AUTH: &str = "nv-stx-auth";
+/// S4.32 S2 (#3643 review): the one package that may enable a kernel feature reaching [`AUTH`]'s generic `mint`
+/// (`capabilities`, SEAM-14 §3.15 "Issuer").
+const GENERIC_MINT_GRANTEE: &str = "nv-stx-lb";
 /// S4.20 slice 1 (XO, 16 November 2026, #2725's review M1): the package that defines the LbAdapter meter scope's
 /// constructor. Feature unification compiles it, behind `mint-lb-meter`, into every graph that holds CP-019 (storage
 /// included), so the `[mint]` grant alone does not keep it in CP-019: this call-site scan does.
@@ -2479,10 +2501,26 @@ fn check_fabric_feature_sets(ws: &Workspace, layers: &Layers) -> Findings {
     f
 }
 
+/// The kernel features whose closure turns on [`AUTH`]'s generic `mint` (`nv-stx-auth/mint` or `nv-stx-auth?/mint`).
+fn kernel_features_reaching_generic_mint(ws: &Workspace) -> BTreeSet<String> {
+    let generic = [format!("{AUTH}/mint"), format!("{AUTH}?/mint")];
+    ws.pkgs
+        .get(KERNEL)
+        .map(|k| {
+            k.features
+                .keys()
+                .filter(|n| feature_closure(k, n).iter().any(|x| generic.contains(x)))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn check_feature_grants(ws: &Workspace, layers: &Layers) -> Findings {
     let mut f = Findings::default();
     let grants = layers.mint_grants();
     let sealed = layers.dev_only_grants();
+    let kernel_generic_mint = kernel_features_reaching_generic_mint(ws);
     for p in ws.pkgs.values() {
         for (dep, feat) in feature_edges(p) {
             if feat.starts_with("mint") {
@@ -2550,6 +2588,30 @@ fn check_feature_grants(ws: &Workspace, layers: &Layers) -> Findings {
                     p.name
                 ));
             }
+            // S4.32 S2 (the SEAM-14 owner's condition): `replica-write-mint` is storage's alone, whatever the
+            // enabler's row
+            if dep == KERNEL && feat == REPLICA_WRITE_MINT && p.name != REPLICA_WRITE_MINT_GRANTEE {
+                f.err(format!(
+                    "INV-WS-40: {} enables {KERNEL}/{REPLICA_WRITE_MINT}, granted to \
+                     {REPLICA_WRITE_MINT_GRANTEE} alone (S4.32 S2)",
+                    p.name
+                ));
+            }
+            // S4.32 S2 (#3643 review, MAJOR keys): the generic minter `nv-stx-auth/mint` (any kind) reaches a product
+            // build only through a kernel feature, and only nv-stx-lb's. The `[mint]` grant above stops at the kernel
+            // edge; Cargo unifies whatever a kernel feature turns on into every package of the enabler's graph, so
+            // this refuses any other package (storage included, whatever its row) naming such a feature
+            if dep == KERNEL
+                && p.name != KERNEL
+                && p.name != GENERIC_MINT_GRANTEE
+                && kernel_generic_mint.contains(&feat)
+            {
+                f.err(format!(
+                    "INV-WS-40: {} enables {KERNEL}/{feat}, which reaches {AUTH}/mint (any kind), granted to \
+                     {GENERIC_MINT_GRANTEE} alone (S4.32 S2)",
+                    p.name
+                ));
+            }
         }
         // ... and in storage only through its development feature: never a normal edge, never another feature
         if p.name == BACKUP_READ_MINT_GRANTEE {
@@ -2590,6 +2652,12 @@ fn check_feature_grants(ws: &Workspace, layers: &Layers) -> Findings {
                     f.err(format!(
                         "INV-WS-40: {KERNEL} feature {name} implies {BACKUP_READ_MINT}, granted to \
                          {BACKUP_READ_MINT_GRANTEE} alone (S4.18 B3a)"
+                    ));
+                }
+                if name != REPLICA_WRITE_MINT && list.iter().any(|x| x == REPLICA_WRITE_MINT) {
+                    f.err(format!(
+                        "INV-WS-40: {KERNEL} feature {name} implies {REPLICA_WRITE_MINT}, granted to \
+                         {REPLICA_WRITE_MINT_GRANTEE} alone (S4.32 S2)"
                     ));
                 }
                 // S3.6 slice 1a: nor `tenant-create-mint`; the two tenant funnels' features never imply each other
@@ -4988,6 +5056,10 @@ fn lb_meter_call_violations(pkg: &str, rel: &str, text: &str, test: bool) -> Vec
 /// (S3.6 slice 1a, nv-stx's Q1 ruling) The kernel's [`TENANT_CREATE_FUNNEL`] may draw the TenantKind, never the
 /// NamespaceKind (every other rule above holds there too), and its [`TENANT_CREATE_FUNNEL_FNS`] are named in product code
 /// only by [`TENANT_CREATE_CALLERS`].
+///
+/// (S3.6 slice 1b, nv-stx's Q1 YES) The funnel may also draw the NamespaceKind, but only inside its one
+/// [`NAMESPACE_CREATE_DRAW_FN`], which never draws a TenantKind; its [`NAMESPACE_CREATE_FUNNEL_FNS`] are named in product
+/// code only by [`NAMESPACE_CREATE_CALLERS`].
 fn bootstrap_pair_violations(
     pkg: &str,
     rel: &str,
@@ -4999,14 +5071,14 @@ fn bootstrap_pair_violations(
     if pkg == KERNEL && rel == BOOTSTRAP_FUNNEL {
         return v;
     }
-    // SEAM-02 INV-DM-32: (S3.6 slice 1a) the tenant-create funnel draws a tenant, never a namespace
+    // SEAM-02 INV-DM-32: (S3.6 slice 1a) the tenant-create funnel draws a tenant, and (S3.6 slice 1b) a namespace in
+    // its one namespace draw fn only (checked below)
     let tenant_funnel = pkg == KERNEL && rel == TENANT_CREATE_FUNNEL;
-    let refused: &[&str] = if tenant_funnel {
-        &["NamespaceKind"]
-    } else {
-        &BOOTSTRAP_KINDS
-    };
+    let refused: &[&str] = if tenant_funnel { &[] } else { &BOOTSTRAP_KINDS };
     let code = scan_code(text);
+    if tenant_funnel {
+        v.extend(funnel_draw_fn_violations(rel, &code));
+    }
     if let Ok(re) = Regex::new(r"\bids\s*::\s*mint\b") {
         for m in re.find_iter(&code) {
             let named = turbofish_at(&code, m.end()).is_some_and(|args| {
@@ -5047,7 +5119,80 @@ fn bootstrap_pair_violations(
     if !tenant_funnel && !TENANT_CREATE_CALLERS.contains(&(pkg, rel)) {
         names(&TENANT_CREATE_FUNNEL_FNS, "S3.6 slice 1a");
     }
+    if !tenant_funnel && !NAMESPACE_CREATE_CALLERS.contains(&(pkg, rel)) {
+        names(&NAMESPACE_CREATE_FUNNEL_FNS, "S3.6 slice 1b");
+    }
     v
+}
+
+/// (S3.6 slice 1b) In the tenant-create funnel's scanned `code`: an `ids::mint` naming the NamespaceKind outside the
+/// body of [`NAMESPACE_CREATE_DRAW_FN`], and one naming the TenantKind inside it (one draw fn per kind; a missing or
+/// second namespace draw fn leaves every namespace draw outside a span, so it fails closed).
+fn funnel_draw_fn_violations(rel: &str, code: &str) -> Vec<String> {
+    let mut v = Vec::new();
+    let span = fn_body_spans(code, NAMESPACE_CREATE_DRAW_FN);
+    let one = match span.as_slice() {
+        [s] => Some(*s),
+        _ => None,
+    };
+    let inside = |at: usize| one.is_some_and(|(s, e)| s <= at && at <= e);
+    let Ok(re) = Regex::new(r"\bids\s*::\s*mint\b") else {
+        return v;
+    };
+    for m in re.find_iter(code) {
+        let Some(args) = turbofish_at(code, m.end()) else {
+            continue;
+        };
+        let names = |k: &str| args.iter().any(|a| last_segment(a) == Some(k));
+        if names("NamespaceKind") && !inside(m.start()) {
+            v.push(format!(
+                "{KERNEL} {rel} draws a NamespaceKind outside its one {NAMESPACE_CREATE_DRAW_FN} (S3.6 slice 1b, \
+                 INV-DM-32)"
+            ));
+        }
+        if names("TenantKind") && inside(m.start()) {
+            v.push(format!(
+                "{KERNEL} {rel} draws a TenantKind inside {NAMESPACE_CREATE_DRAW_FN} (S3.6 slice 1b, INV-DM-32)"
+            ));
+        }
+    }
+    v
+}
+
+/// The `(open, close)` brace offsets of every `fn name` body in scanned `code` (a declaration without a body has none).
+fn fn_body_spans(code: &str, name: &str) -> Vec<(usize, usize)> {
+    let Ok(re) = Regex::new(&format!(r"\bfn\s+{name}\b")) else {
+        return Vec::new();
+    };
+    let b = code.as_bytes();
+    let mut out = Vec::new();
+    for m in re.find_iter(code) {
+        let Some(open) = b[m.end()..]
+            .iter()
+            .position(|&c| c == b'{' || c == b';')
+            .map(|p| m.end() + p)
+        else {
+            continue;
+        };
+        if b[open] != b'{' {
+            continue;
+        }
+        let mut depth = 0usize;
+        for (k, &c) in b.iter().enumerate().skip(open) {
+            match c {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        out.push((open, k));
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
 }
 
 /// (9b-2, #1769 review M1) In the kernel outside the funnel and in nv-stx-storage, whose marker admits the pair under
@@ -8683,11 +8828,13 @@ mod tests {
     }
 
     /// S4.18 B3a (nv-stx's condition 2, CT fixture "second enabler"): `nv-stx-kernel/backup-read-mint` is storage's
-    /// alone and only through its `dev-gate` feature. PRESERVE: storage's `dev-gate` naming it, and the real tree
-    /// (where `dev-gate` reaches it and the default set does not). DENY: an lb `[features]` entry and a library's,
-    /// storage through another feature or a dependency edge, and a kernel feature implying it.
+    /// alone and only through its `backup-loopback` feature (S4.18 F1; `dev-gate` reaches it only by implying that
+    /// feature). PRESERVE: storage's `backup-loopback` naming it, and the real tree (where `backup-loopback` and
+    /// `dev-gate` reach it and neither the default nor the generic set does). DENY: an lb `[features]` entry and a
+    /// library's, storage through another feature (`data-path`, and `dev-gate` naming it directly) or a dependency edge,
+    /// and a kernel feature implying it.
     #[test]
-    fn s418_b3a_backup_read_mint_is_storage_dev_gate_only() {
+    fn s418_b3a_backup_read_mint_is_storage_backup_loopback_only() {
         let l = layers();
         let kernel = || {
             let mut p = test_pkg("nv-stx-kernel", json!({}), &["nv-stx-types"]);
@@ -8702,16 +8849,24 @@ mod tests {
             p
         };
         let ok = check_feature_grants(
-            &ws(vec![kernel(), with(BACKUP_READ_MINT_GRANTEE, "dev-gate")]),
+            &ws(vec![
+                kernel(),
+                with(BACKUP_READ_MINT_GRANTEE, "backup-loopback"),
+            ]),
             &l,
         );
-        assert!(ok.ok(), "storage dev-gate: {ok:?}");
+        assert!(ok.ok(), "storage backup-loopback: {ok:?}");
         for pkg in ["nv-stx-lb", "nv-stx-object-io"] {
             let bad = ws(vec![kernel(), with(pkg, "x")]);
             assert!(check_feature_grants(&bad, &l).has("INV-WS-40"), "{pkg}");
         }
-        let other_feature = ws(vec![kernel(), with(BACKUP_READ_MINT_GRANTEE, "data-path")]);
-        assert!(check_feature_grants(&other_feature, &l).has("INV-WS-40"));
+        for other in ["data-path", "dev-gate", "generic"] {
+            let other_feature = ws(vec![kernel(), with(BACKUP_READ_MINT_GRANTEE, other)]);
+            assert!(
+                check_feature_grants(&other_feature, &l).has("INV-WS-40"),
+                "{other}"
+            );
+        }
         let edge = ws(vec![
             kernel(),
             test_pkg(BACKUP_READ_MINT_GRANTEE, json!({}), &[named.as_str()]),
@@ -8721,13 +8876,172 @@ mod tests {
         implied
             .features
             .insert("object".into(), vec![BACKUP_READ_MINT.into()]);
-        let bad = ws(vec![implied, with(BACKUP_READ_MINT_GRANTEE, "dev-gate")]);
+        let bad = ws(vec![
+            implied,
+            with(BACKUP_READ_MINT_GRANTEE, "backup-loopback"),
+        ]);
         assert!(check_feature_grants(&bad, &l).has("INV-WS-40"));
         let real = Workspace::load(&crate::root()).expect("workspace loads (harness)");
         let storage = real.pkgs.get("nv-stx-storage").expect("storage");
+        assert!(feature_closure(storage, "backup-loopback").contains(&named));
         assert!(feature_closure(storage, "dev-gate").contains(&named));
         assert!(!feature_closure(storage, "default").contains(&named));
+        assert!(!feature_closure(storage, "generic").contains(&named));
         assert!(!feature_closure(storage, "bed-config-source").contains(&named));
+        let f = check_feature_grants(&real, &l);
+        assert!(f.ok(), "the real tree: {f:?}");
+    }
+
+    /// S4.32 slice S2 (the SEAM-14 owner's condition): `nv-stx-kernel/replica-write-mint` is storage's alone.
+    /// PRESERVE: storage's `data-path` naming it, and the real tree (where `data-path` reaches it). DENY: an lb and a
+    /// library `[features]` entry, even with the feature added to lb's `[kernel-features]` row, and a kernel feature
+    /// implying it.
+    #[test]
+    fn s432_s2_replica_write_mint_is_storage_only() {
+        let l = layers();
+        let kernel = || {
+            let mut p = test_pkg(KERNEL, json!({}), &["nv-stx-types"]);
+            p.features.insert(REPLICA_WRITE_MINT.into(), vec![]);
+            p.features.insert("object".into(), vec![]);
+            p
+        };
+        let named = format!("{KERNEL}/{REPLICA_WRITE_MINT}");
+        let with = |pkg: &str, feat: &str| {
+            let mut p = test_pkg(pkg, json!({}), &[KERNEL]);
+            p.features.insert(feat.into(), vec![named.clone()]);
+            p
+        };
+        let ok = check_feature_grants(
+            &ws(vec![
+                kernel(),
+                with(REPLICA_WRITE_MINT_GRANTEE, "data-path"),
+            ]),
+            &l,
+        );
+        assert!(ok.ok(), "storage data-path: {ok:?}");
+        for pkg in ["nv-stx-lb", "nv-stx-object-io", "nv-stx-agent"] {
+            let bad = ws(vec![kernel(), with(pkg, "x")]);
+            assert!(check_feature_grants(&bad, &l).has("INV-WS-40"), "{pkg}");
+        }
+        // the grantee rule holds even where a [kernel-features] row would admit it
+        let mut granted = l.clone();
+        granted
+            .kernel_features
+            .entry("nv-stx-lb".into())
+            .or_default()
+            .push(REPLICA_WRITE_MINT.into());
+        let bad = ws(vec![kernel(), with("nv-stx-lb", "x")]);
+        assert!(check_feature_grants(&bad, &granted).has("INV-WS-40"));
+        let mut implied = kernel();
+        implied
+            .features
+            .insert("object".into(), vec![REPLICA_WRITE_MINT.into()]);
+        let bad = ws(vec![implied, with(REPLICA_WRITE_MINT_GRANTEE, "data-path")]);
+        assert!(check_feature_grants(&bad, &l).has("INV-WS-40"));
+        let real = Workspace::load(&crate::root()).expect("workspace loads (harness)");
+        let storage = real.pkgs.get(REPLICA_WRITE_MINT_GRANTEE).expect("storage");
+        assert!(feature_closure(storage, "data-path").contains(&named));
+        let f = check_feature_grants(&real, &l);
+        assert!(f.ok(), "the real tree: {f:?}");
+    }
+
+    /// S4.32 S2 (#3643 review, MAJOR keys): `nv-stx-auth/mint`, the generic minter (any kind), reaches a product
+    /// build only through a kernel feature nv-stx-lb enables. PRESERVE: lb enabling `capabilities`, storage enabling
+    /// `replica-write-mint` when it reaches `nv-stx-auth/mint-replica-write` only, and the real tree. DENY: storage
+    /// enabling `capabilities` (by feature or edge, even with its `[kernel-features]` row admitting it), storage enabling
+    /// `replica-write-mint` when that reaches `nv-stx-auth/mint` (the shape of #3643 at f328538dab), and a kernel feature
+    /// implying `capabilities`.
+    #[test]
+    fn s432_s2_generic_auth_mint_is_lb_only() {
+        let l = layers();
+        let reach = format!("reaches {AUTH}/mint");
+        let kernel = |replica: &str| {
+            let mut p = test_pkg(KERNEL, json!({}), &["nv-stx-types", AUTH]);
+            p.features.insert(
+                "capabilities".into(),
+                vec![format!("dep:{AUTH}"), format!("{AUTH}/mint")],
+            );
+            p.features.insert(
+                REPLICA_WRITE_MINT.into(),
+                vec![format!("dep:{AUTH}"), format!("{AUTH}/{replica}")],
+            );
+            p.features.insert("object".into(), vec![]);
+            p
+        };
+        let with = |pkg: &str, feat: &str| {
+            let mut p = test_pkg(pkg, json!({}), &[KERNEL, AUTH]);
+            p.features
+                .insert("x".into(), vec![format!("{KERNEL}/{feat}")]);
+            p
+        };
+        let lb = test_pkg(
+            GENERIC_MINT_GRANTEE,
+            json!({}),
+            &["nv-stx-kernel/keys,buffers,capabilities"],
+        );
+        let ok = check_feature_grants(
+            &ws(vec![
+                kernel("mint-replica-write"),
+                lb.clone(),
+                with(REPLICA_WRITE_MINT_GRANTEE, REPLICA_WRITE_MINT),
+            ]),
+            &l,
+        );
+        assert!(
+            ok.ok(),
+            "lb capabilities, storage replica-write-mint: {ok:?}"
+        );
+        // DENY: the PR's first shape, replica-write-mint reaching the generic minter, refused for storage
+        let bad = check_feature_grants(
+            &ws(vec![
+                kernel("mint"),
+                lb.clone(),
+                with(REPLICA_WRITE_MINT_GRANTEE, REPLICA_WRITE_MINT),
+            ]),
+            &l,
+        );
+        assert!(bad.has(&reach), "{bad:?}");
+        // DENY: storage (and a library in its graph) enabling capabilities, even where its row would admit it
+        let mut granted = l.clone();
+        granted
+            .kernel_features
+            .entry(REPLICA_WRITE_MINT_GRANTEE.into())
+            .or_default()
+            .push("capabilities".into());
+        for pkg in [REPLICA_WRITE_MINT_GRANTEE, "nv-stx-object-io"] {
+            let bad = ws(vec![
+                kernel("mint-replica-write"),
+                with(pkg, "capabilities"),
+            ]);
+            assert!(check_feature_grants(&bad, &granted).has(&reach), "{pkg}");
+        }
+        let edge = ws(vec![
+            kernel("mint-replica-write"),
+            test_pkg(
+                REPLICA_WRITE_MINT_GRANTEE,
+                json!({}),
+                &["nv-stx-kernel/object,capabilities"],
+            ),
+        ]);
+        assert!(check_feature_grants(&edge, &granted).has(&reach));
+        // DENY: a kernel feature implying capabilities carries the generic minter with it
+        let mut implied = kernel("mint-replica-write");
+        implied
+            .features
+            .insert("object".into(), vec!["capabilities".into()]);
+        let bad = ws(vec![implied, with(REPLICA_WRITE_MINT_GRANTEE, "object")]);
+        assert!(check_feature_grants(&bad, &l).has(&reach));
+        // the real tree: the kernel's replica-write-mint reaches mint-replica-write and never the generic mint, and
+        // only capabilities reaches it
+        let real = Workspace::load(&crate::root()).expect("workspace loads (harness)");
+        let k = real.pkgs.get(KERNEL).expect("kernel");
+        let closure = feature_closure(k, REPLICA_WRITE_MINT);
+        assert!(closure.contains(&format!("{AUTH}/mint-replica-write")));
+        assert!(!closure.contains(&format!("{AUTH}/mint")));
+        assert_eq!(
+            kernel_features_reaching_generic_mint(&real),
+            BTreeSet::from(["capabilities".to_owned()])
+        );
         let f = check_feature_grants(&real, &l);
         assert!(f.ok(), "the real tree: {f:?}");
     }
@@ -8858,11 +9172,11 @@ mod tests {
         assert!(
             bootstrap_pair_violations(KERNEL, TENANT_CREATE_FUNNEL, draw, false, &l).is_empty()
         );
-        // DENY: the funnel never draws a namespace (the draw and its turbofish both refused)
+        // DENY: the funnel never draws a namespace in its tenant draw (S3.6 slice 1b: only in its namespace draw fn)
         let ns = "fn draw(e: &mut E) { let _ = ids::mint::<Storage, NamespaceKind>(e); }";
         assert_eq!(
             bootstrap_pair_violations(KERNEL, TENANT_CREATE_FUNNEL, ns, false, &l).len(),
-            2
+            1
         );
         // DENY (the XO's test): a TenantKind or NamespaceKind mint outside the two funnels still fails, in the kernel
         // and in storage, product and test code alike
@@ -8926,6 +9240,99 @@ mod tests {
                 TENANT_CREATE_MINT_GRANTEE,
                 "src/scc_metadata/tenant_create.rs",
                 boot,
+                false,
+                &l
+            )
+            .len(),
+            1
+        );
+    }
+
+    /// S3.6 slice 1b (nv-stx's SEAM-02 Q1 YES): the tenant-create funnel draws a NamespaceKind only in its one
+    /// `draw_namespace`, which never draws a TenantKind; a NamespaceKind draw anywhere else (the kernel outside the
+    /// funnels, storage's handlers, tests) still fails; only storage's namespace-create handler names the namespace mint,
+    /// and the tenant-create handler does not.
+    #[test]
+    fn s36b_the_namespace_draw_has_one_fn_and_one_caller() {
+        let l = layers();
+        // ALLOW: the funnel's tenant draw and its one namespace draw fn
+        let ok = "fn draw(e: &mut E) { let _ = ids::mint::<Storage, TenantKind>(e); } \
+                  fn draw_namespace(e: &mut E) -> R { ids::mint::<Storage, NamespaceKind>(e) }";
+        let v = bootstrap_pair_violations(KERNEL, TENANT_CREATE_FUNNEL, ok, false, &l);
+        assert!(v.is_empty(), "{v:?}");
+        // DENY: a tenant draw inside the namespace draw fn; a namespace draw in a second fn of that name (two spans,
+        // so none is the one fn); a namespace draw in another fn
+        for (src, n) in [
+            (
+                "fn draw_namespace(e: &mut E) { let _ = ids::mint::<Storage, TenantKind>(e); let _ = ids::mint::<Storage, NamespaceKind>(e); }",
+                1,
+            ),
+            (
+                "fn draw_namespace(e: &mut E) { let _ = ids::mint::<Storage, NamespaceKind>(e); } \
+                 mod m { fn draw_namespace(e: &mut E) { let _ = ids::mint::<Storage, NamespaceKind>(e); } }",
+                2,
+            ),
+            (
+                "fn other(e: &mut E) { let _ = ids::mint::<Storage, NamespaceKind>(e); }",
+                1,
+            ),
+        ] {
+            assert_eq!(
+                bootstrap_pair_violations(KERNEL, TENANT_CREATE_FUNNEL, src, false, &l).len(),
+                n,
+                "{src}"
+            );
+        }
+        // DENY: the funnel stays closed: a NamespaceKind draw in the kernel elsewhere and in storage's new handler
+        let namespace =
+            "fn f(e: &mut E) { let _ = nv_stx_kernel::ids::mint::<Storage, NamespaceKind>(e); }";
+        for (pkg, rel) in [
+            (KERNEL, "src/authority.rs"),
+            (
+                TENANT_CREATE_MINT_GRANTEE,
+                "src/scc_metadata/namespace_create.rs",
+            ),
+        ] {
+            assert_eq!(
+                bootstrap_pair_violations(pkg, rel, namespace, false, &l).len(),
+                2,
+                "{pkg} {rel}"
+            );
+        }
+        // the namespace mint: named by storage's namespace handler only; the tenant handler is refused, a test is not
+        let call = "fn g() { let _ = nv_stx_kernel::tenant_create::mint_namespace_create_grant(a, b, t, &mut e, d); }";
+        assert!(
+            bootstrap_pair_violations(
+                TENANT_CREATE_MINT_GRANTEE,
+                "src/scc_metadata/namespace_create.rs",
+                call,
+                false,
+                &l
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            bootstrap_pair_violations(
+                TENANT_CREATE_MINT_GRANTEE,
+                "src/scc_metadata/tenant_create.rs",
+                call,
+                false,
+                &l
+            )
+            .len(),
+            1
+        );
+        assert!(
+            bootstrap_pair_violations(TENANT_CREATE_MINT_GRANTEE, "tests/t.rs", call, true, &l)
+                .is_empty()
+        );
+        // and the tenant mint stays refused in the namespace handler
+        let tenant = "fn g() { let _ = mint_tenant_create_grant(a, b, &mut e, d); }";
+        assert_eq!(
+            bootstrap_pair_violations(
+                TENANT_CREATE_MINT_GRANTEE,
+                "src/scc_metadata/namespace_create.rs",
+                tenant,
                 false,
                 &l
             )

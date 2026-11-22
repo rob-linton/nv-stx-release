@@ -1,0 +1,145 @@
+# A tenant root disables and re-enables its bucket binding and its plugin installation, each change committing one new
+# generation, a repeat of the same state answering the current one, and another tenant's admin seeing neither (S2.9
+# part A, WP-D1-09 §9.5.17 configuration scenarios; S2.7 task 3: #2685 bucket binding enable/disable, #3104 tenant
+# installation enable/disable). Format: tests/scenarios/src/scenario/mod.rs (`mgmt` steps). Routes (SEAM-17 API-B29,
+# cluster authority; Idempotency-Key required, no If-Match):
+#   POST /v1/tenants/{tenant_id}/plugin-installations                                     201 {"installation_id","generation":"1"}
+#   POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings                201 {"binding_id","generation":"1"}
+#   POST .../plugin-bindings/{plugin_binding_id}/disable   body {"teardown":"drain"}      200 {"binding_id","generation"}
+#   POST .../plugin-bindings/{plugin_binding_id}/enable    no body                        200 {"binding_id","generation"}
+#   POST /v1/tenants/{tenant_id}/plugin-installations/{installation_id}/disable|enable    200 {"installation_id","generation"}
+# A change writes generation + 1; a request for the state it already has changes nothing and answers the current
+# generation (storage scc_metadata/plugin_binding.rs and tenant_installation.rs, `ok_answer`). A refusal's problem
+# `code` is the error kind; another tenant's principal gets the concealed `not_found` with no detail code.
+# Bed preconditions (pilot review of #3094):
+#   - actor `a`'s management session is tenant A's ACTIVE ROOT principal, and `{bucket_id}` is a bucket that principal
+#     OWNS (installations are the tenant root's, bindings the bucket owner's);
+#   - `{bucket_id}` is a THROWAWAY bucket made for this run: no route deletes a binding or an installation, and the
+#     binding this run leaves (enabled, a required sync `put.admit` gate) gates every later PUT to it;
+#   - the release `{release_digest}` is staged on the node and stays so for the run (a binding enable re-checks the
+#     staging, else EXT_PROVIDER_MISSING), and needs no required binding settings;
+#   - `{run}` is unique per run, so an earlier run's idempotency keys never replay into this one.
+# Actor `b` is tenant B's admin.
+# Run: nv-stx-scenarios scenario run <this file> --ca <ca.pem> --out <dir>
+#      --actor a=<ip:port>,<sni-a>,<creds-a 0600 file>,<bucket-a> --actor b=<ip:port>,<sni-b>,<creds-b 0600 file>,<bucket-b>
+#      --mgmt-actor a=<https://host[:port]>,<root token-a 0600 file> --mgmt-actor b=<https://host[:port]>,<token-b 0600 file>
+#      --var tenant=<tenant A id> --var namespace=<namespace A id> --var bucket_id=<throwaway bucket A id>
+#      --var release_digest=<sha256:...> --var run=<unique slug>
+schema  = "nv-stx.scenario.v1"
+code    = "ext"
+name    = "plugin-enable-disable"
+seed    = 20261120
+purpose = "A tenant root disables and re-enables its own bucket binding and plugin installation; each change commits the next generation, a repeated state answers the current one, an enable needs its Idempotency-Key, and another tenant's admin can change neither."
+
+[health]
+probes = ["s3-endpoint-reachable"]
+
+[[actor]]
+name = "a"
+
+[[actor]]
+name = "b"
+
+# --- the installation and its binding (generation 1 each) ---
+
+[[step]]
+actor           = "a"
+op              = "mgmt"
+method          = "POST"
+path            = "/v1/tenants/{tenant}/plugin-installations"
+body            = { release_digest = "{release_digest}", allowed_hooks = ["put.admit"] }
+idempotency_key = "ext-ed-install-{run}"
+expect          = { status = 201, json = { "/generation" = "1" } }
+save            = { installation = "/installation_id" }
+
+[[step]]
+actor           = "a"
+op              = "mgmt"
+method          = "POST"
+path            = "/v1/namespaces/{namespace}/buckets/{bucket_id}/plugin-bindings"
+body            = { installation_id = "{installation}", release_digest = "{release_digest}", subscriptions = [{ hook = "put.admit", mode = "sync", required = true, deadline_ms = 5000 }] }
+idempotency_key = "ext-ed-bind-{run}"
+expect          = { status = 201, json = { "/generation" = "1" } }
+save            = { binding = "/binding_id" }
+
+# --- the binding: disable, a repeated disable, enable ---
+
+[[step]]
+actor           = "a"
+id              = "bind-disable"
+op              = "mgmt"
+method          = "POST"
+path            = "/v1/namespaces/{namespace}/buckets/{bucket_id}/plugin-bindings/{binding}/disable"
+body            = { teardown = "drain" }
+idempotency_key = "ext-ed-bind-disable-{run}"
+expect          = { status = 200, json = { "/binding_id" = "{binding}", "/generation" = "2" } }
+
+[[step]]
+actor           = "a"
+op              = "mgmt"
+method          = "POST"
+path            = "/v1/namespaces/{namespace}/buckets/{bucket_id}/plugin-bindings/{binding}/disable"
+body            = { teardown = "drain" }
+idempotency_key = "ext-ed-bind-disable-again-{run}"
+expect          = { status = 200, json = { "/binding_id" = "{binding}", "/generation" = "2" } }
+
+[[step]]
+actor           = "b"
+op              = "mgmt"
+method          = "POST"
+path            = "/v1/namespaces/{namespace}/buckets/{bucket_id}/plugin-bindings/{binding}/disable"
+body            = { teardown = "drain" }
+idempotency_key = "ext-ed-bind-disable-foreign-{run}"
+expect          = { status = 404 }
+negative        = { paired_positive = "bind-disable", pairing = "denied-vs-permitted-same-fixture", guard = "not_found", falsified_by = "known-invalid" }
+
+[[step]]
+actor           = "a"
+op              = "mgmt"
+method          = "POST"
+path            = "/v1/namespaces/{namespace}/buckets/{bucket_id}/plugin-bindings/{binding}/enable"
+idempotency_key = "ext-ed-bind-enable-{run}"
+expect          = { status = 200, json = { "/binding_id" = "{binding}", "/generation" = "3" } }
+
+# --- the installation: disable, a repeated disable, enable (its bindings are not written by either) ---
+
+[[step]]
+actor           = "a"
+id              = "install-disable"
+op              = "mgmt"
+method          = "POST"
+path            = "/v1/tenants/{tenant}/plugin-installations/{installation}/disable"
+idempotency_key = "ext-ed-install-disable-{run}"
+expect          = { status = 200, json = { "/installation_id" = "{installation}", "/generation" = "2" } }
+
+[[step]]
+actor           = "a"
+op              = "mgmt"
+method          = "POST"
+path            = "/v1/tenants/{tenant}/plugin-installations/{installation}/disable"
+idempotency_key = "ext-ed-install-disable-again-{run}"
+expect          = { status = 200, json = { "/installation_id" = "{installation}", "/generation" = "2" } }
+
+[[step]]
+actor           = "b"
+op              = "mgmt"
+method          = "POST"
+path            = "/v1/tenants/{tenant}/plugin-installations/{installation}/enable"
+idempotency_key = "ext-ed-install-enable-foreign-{run}"
+expect          = { status = 404 }
+negative        = { paired_positive = "install-disable", pairing = "denied-vs-permitted-same-fixture", guard = "not_found", falsified_by = "known-invalid" }
+
+[[step]]
+actor  = "a"
+op     = "mgmt"
+method = "POST"
+path   = "/v1/tenants/{tenant}/plugin-installations/{installation}/enable"
+expect = { status = 400, code = "invalid_argument", json = { "/detail_code" = "ERR_IDEMPOTENCY_KEY_REQUIRED" } }
+
+[[step]]
+actor           = "a"
+op              = "mgmt"
+method          = "POST"
+path            = "/v1/tenants/{tenant}/plugin-installations/{installation}/enable"
+idempotency_key = "ext-ed-install-enable-{run}"
+expect          = { status = 200, json = { "/installation_id" = "{installation}", "/generation" = "3" } }

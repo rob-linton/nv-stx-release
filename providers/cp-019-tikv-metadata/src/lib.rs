@@ -40,6 +40,8 @@ pub mod bed_system_seed;
 pub mod bucket_admin;
 /// A bucket's limits document, GetBucketLimits and PutBucketLimits (SEAM-21 slice 1; SEAM-03 `0x0A` / `0x0100`).
 pub mod bucket_limits;
+/// (S4.19 T3) A bucket's ownership transfer within its namespace, owner-only (purpose 40).
+pub mod bucket_ownership;
 /// S4.19 T3: a namespace limits PUT's enforced-first BudgetGrant issue, install and accept (SEAM-21 §3.8.2-§3.8.3).
 pub mod budget_grant;
 /// S4.19 T3: a namespace BudgetGrant's `adm.budget_grant.issued` record on the infrastructure T2 stream.
@@ -84,6 +86,9 @@ pub mod tenant_create;
 pub mod assign_cache;
 /// S4.18 T2-1b-3: a checkpoint's ACCEPT transaction (the kernel decides; CP-019 reads and writes in one commit).
 pub mod backup_accept;
+/// S4.18 T5-1: a namespace export opened (Export lease, ExportRecord `0xB0` kind `0x07`), read as logical objects at
+/// its snapshot, and closed.
+pub mod backup_export;
 /// S4.18 B4: a namespace's BackupPolicy `0xB0` kind `0x01` and its Destination `0x0E`, under the kernel-minted grant
 /// scope.
 pub mod backup_policy;
@@ -109,6 +114,9 @@ pub mod meta_health;
 pub mod meta_roll_lease;
 /// S4.20 slice 1: the LB adapter's one write, `AppendMeterCheckpoint`, under its sealed `LbAdapter` scope.
 pub mod meter_append;
+/// S3.6 slice 1b: a new namespace in a tenant, created by a super administrator under the kernel-minted NamespaceCreate
+/// grant scope, with its T2 audit event; and the namespace-authority lookup's NamespaceOwnership read.
+pub mod namespace_admin;
 /// S4.21 `internal.auz.evaluate`: one subject's bindings, NsPolicy stripe 0 and `0x04` row in one namespace, read-only.
 pub mod namespace_authz;
 /// S4.19 task 1 slice 2: a namespace's own BucketRecord `0x03` rows, get and list, read for its tenant's Active root
@@ -119,6 +127,8 @@ pub mod namespace_profile;
 /// S4.21 5b-2: the record half of C2 `OwnMeterProducer`, an lb's own `LbRelay` producer found in or added to the
 /// TelemetryAssignment `0x11` family (IDs minted by the caller's issuer port).
 pub mod own_producer;
+/// S4.19 PR-B: a bucket ownership transfer's usage checks and its `AttributionTransfer` evidence, in its transaction.
+pub mod owner_transfer;
 /// S2.7 task 3 slice 1: a bucket's new PluginBinding `0x80`, under the kernel-minted BindingAdmin grant scope.
 pub mod plugin_binding;
 /// CreatePrincipal metadata: a principal mirror row and its first S3 credential in one transaction (S1.14 task 3).
@@ -129,6 +139,9 @@ pub mod read_lease;
 pub mod read_snapshot;
 /// A record's owner-stamped stored value, for writes outside `TikvTxn` (SEAM-03 0.21).
 pub mod record_value;
+/// S4.18 T4-1b: a namespace's restore created (RestoreRecord `0xB0` kind `0x06` Planned or Failed, RestoreHead kind
+/// `0x0D`) and aborted, each in one transaction under the kernel-minted RestoreAdmin grant scope.
+pub mod restore;
 /// S4.7 slice 5: a namespace's NamespaceRoleBinding `0x43` rows created and revoked by its tenant's root.
 pub mod role_binding_admin;
 /// WP-D3-19 task 2: a tenant's or namespace's configured limits document, LimitsConfig `0x09`, under the grant scope.

@@ -5,10 +5,19 @@ x-nv-stx-seam-version = "1.0"
 # for BAK and names this file). PARTIAL DOMAIN. Meanings, kinds and retry classes: the SEAM-24 §6.1 table. Each code is
 # registered at its §6.1 code position (codes counted, not rows, the retired BAK_RPO_LAG_EXCEEDED included), so
 # completion is additive: no ordinal here moves.
+# - Ordinal 5, BAK_SNAPSHOT_FENCED, the fifth §6.1 code: nv-stx-storage's recovery host methods raise it when an open
+#   attempt's snapshot lease is found fenced or expired (ReadSnapshot, FetchRecords, ProposeCheckpoint's A4); the
+#   kernel abandons the attempt itself before forgetting it, and the attempt restarts only with a new ticket and barrier
+#   (S4.18 T6-1b; the SEAM-24 owner's rulings D-3a and the BAK_SNAPSHOT_FENCED row of 21 November 2026).
 # - Ordinal 17, BAK_REPOSITORY_INTEGRITY, the seventeenth §6.1 code: `nv-stxctl backup verify-object` raises it when a
 #   repository object's digest, header CRC, field rules or signed trailer do not verify (S4.18 task 3; the
 #   `nv_stx_backup::container` codec); CP-005's verify job, restore and import raise it from the same function later.
 #   Effect `none`: verification reads and writes nothing.
+# - Ordinals 6 BAK_SCOPE_MISMATCH, 18 BAK_SCHEMA_UNSUPPORTED and 24 BAK_RESTORE_STATE_CONFLICT (S4.18 T4-1; nv-stx's
+#   SEAM-20 ruling R6 of 21 November 2026): the restore plan's V2 and V4 refusals (`nv_stx_backup::restore::PlanCode`)
+#   and the one-open-restore and abort transitions of CP-019's restore transactions. Retry `no`, no per-code HTTP
+#   override (409 is `state_conflict`'s own). BAK_SCOPE_MISMATCH is uniform: its message never says whether the
+#   tenant, namespace or repository differed.
 # Every other ordinal stays open until its first raiser registers it at its own §6.1 position; ordinal 14 is the
 # retired BAK_RPO_LAG_EXCEEDED and is never registered. Messages name no tenant, namespace, repository or object key.
 # Names, ordinals and kinds are append-only (INV-ERR-03). `cargo xtask codegen` (generator `errors-registry`) validates
@@ -16,6 +25,37 @@ x-nv-stx-seam-version = "1.0"
 
 domain = 0x18
 prefix = "BAK"
+
+# - Ordinal 5, BAK_SNAPSHOT_FENCED, the fifth §6.1 code (kind `fenced`, retry `refresh`): the attempt's snapshot lease is
+#   over, so the attempt is abandoned and never continued from a newer snapshot; a retry is a new ticket at a new
+#   barrier. Effect `none`: the refused request wrote nothing (the kernel's abandon is its own audited transaction).
+[[code]]
+name           = "BAK_SNAPSHOT_FENCED"
+ordinal        = 5
+kind           = "fenced"
+retry          = "refresh"
+retry_allowed  = ["refresh"]
+effect         = "none"
+message_id     = "bak.snapshot_fenced"
+message        = "The checkpoint's snapshot lease expired; the attempt must restart with a new barrier."
+status         = "active"
+since          = "1.0"
+source         = "[ARCH] snapshot lease fenced: attempt abandoned, never continued from a newer snapshot (MVP §6 L405); SEAM-24 §6.1 row 5 (fenced, refresh) and §6.2; SEAM-20 §3.5 domain 0x18"
+
+# - Ordinal 6, BAK_SCOPE_MISMATCH, the sixth §6.1 code: a restore plan's V2 refusal (S4.18 T4-1, SEAM-24 §3.14.3): a
+#   repository object of another tenant, namespace or repository. Uniform, no disclosure.
+[[code]]
+name           = "BAK_SCOPE_MISMATCH"
+ordinal        = 6
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "bak.scope_mismatch"
+message        = "The backup does not belong to this namespace."
+status         = "active"
+since          = "1.0"
+source         = "[ARCH] exact namespace restore (MVP §6 L466, §14 L997); SEAM-24 §6.1 row 6 (permission_denied, no) and §3.14.3 V2; SEAM-20 §3.5 domain 0x18"
 
 # - Ordinal 16, BAK_DESTINATION_NOT_QUALIFIED, the sixteenth §6.1 code: nv-stx-storage raises it when the backup-policy
 #   create names a destination its profile does not admit here, a `DevelopmentLoopback` while storage's own local
@@ -45,3 +85,38 @@ message        = "A repository object failed verification: its signature, digest
 status         = "active"
 since          = "1.0"
 source         = "[ARCH] checksum verification before publish (MVP §14 L1011); SEAM-24 §6.1 row 17 (integrity_failure, no) and §6.2 corrupt repository object; SEAM-20 §3.5 domain 0x18"
+
+# - Ordinal 18, BAK_SCHEMA_UNSUPPORTED, the eighteenth §6.1 code: the export package codec (`nv_stx_backup::export`,
+#   S4.18 T5-1) raises it when an export object names an object kind, format, capability, TLV or body field this build
+#   does not know (never read as a default); import (T5-2) raises it from the same functions. Effect `none`: decoding
+#   reads and writes nothing.
+#   S4.18 T4-1 (SEAM-24 §3.14.3) raises it too: a restore plan's V4 refusal for an unknown required format, schema,
+#   capability or family, or a feature this release does not restore (an incremental chain, an encrypted backup, a key
+#   dependency); each item is listed in the restore's dependencies.
+[[code]]
+name           = "BAK_SCHEMA_UNSUPPORTED"
+ordinal        = 18
+kind           = "unsupported_feature"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "bak.schema_unsupported"
+message        = "A repository, export or backup object uses a format, schema or capability this build does not support."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED] SEAM-24 §6.1 row 18 (unsupported_feature, no), §3.14.3 V4 and INV-BAK-09 (nothing unknown is read as a default); SEAM-20 §3.5 domain 0x18"
+
+# - Ordinal 24, BAK_RESTORE_STATE_CONFLICT, the twenty-fourth §6.1 code: a restore create while another restore of the
+#   namespace is not terminal, or an abort of a restore that is over (S4.18 T4-1, SEAM-24 §3.14.2, INV-BAK-12).
+[[code]]
+name           = "BAK_RESTORE_STATE_CONFLICT"
+ordinal        = 24
+kind           = "state_conflict"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "bak.restore_state_conflict"
+message        = "The restore cannot make this transition, or another restore of the namespace is open."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED] SEAM-24 §6.1 row 24 (state_conflict, no), §3.14.2 (at most one non-terminal restore per namespace; promotion forward-only); SEAM-20 §3.5 domain 0x18"

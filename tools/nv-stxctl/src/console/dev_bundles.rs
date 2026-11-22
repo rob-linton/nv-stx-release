@@ -18,6 +18,10 @@
 //!   its canary scan: a secret-shaped string is `MGT_FIELD_INVALID` (2) and nothing is printed but the problem; a
 //!   bundle that is not `captured` is `ERR_FAILED_PREREQUISITE`. The export writes nothing anywhere, here or on the
 //!   console, and a lost answer is a read (13).
+//! - `console dev bundles restore <ds> <seq>` (S2.19 plan slice 7): `POST /dev/v1/sessions/{ds}/bundles/{seq}/restore`
+//!   with no body. The row is planned (`x-nv-stx-stage: DEV-1`; the bundle documents say `restore:
+//!   "unsupported_feature"`), so the console answers its owner `unsupported_feature` (501, exit 9). A lost answer is
+//!   `outcome_unknown` (12): the row's effect is not frozen.
 //!
 //! Every argument is checked to the console's own rules (`nv-stx-console` `api/dev.rs` `create_bundle`) before any
 //! connection (exit 2, nothing sent): `ds` is a `ds_…` ID, so it cannot reshape the path; the label is the console's
@@ -57,6 +61,8 @@ const DEV_SESSIONS_PATH: &str = "/dev/v1/sessions";
 const BUNDLES_SUFFIX: &str = "/bundles";
 /// The `D/bundles/{seq}/export` suffix.
 const EXPORT_SUFFIX: &str = "/export";
+/// The `D/bundles/{seq}/restore` suffix (planned).
+const RESTORE_SUFFIX: &str = "/restore";
 /// The console's bounds (`nv-stx-console` `api/dev.rs` `create_bundle`): the label, cards and artifacts per bundle.
 const MAX_LABEL_LEN: usize = 64;
 const MAX_CARDS: usize = 16;
@@ -69,7 +75,7 @@ const MAX_BODY_BYTES: usize = 16 * 1024;
 pub(crate) const FLAGS: [&str; 3] = ["--bundle-label", "--bundle-card", "--bundle-artifact"];
 
 pub(super) const USAGE: &str = "console dev bundles serves `create <ds> --bundle-label <l> [--bundle-card nd_…]… \
-                     [--bundle-artifact sha256:…]…`, `list <ds>`, `show <ds> <seq>` and `export <ds> <seq>`";
+                     [--bundle-artifact sha256:…]…`, `list <ds>`, `show <ds> <seq>`, `export <ds> <seq>` and `restore <ds> <seq>`";
 
 /// A `console dev bundles` command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +88,8 @@ pub(crate) enum DevBundlesCommand {
     Show(String, u32),
     /// `export <ds> <seq>`.
     Export(String, u32),
+    /// `restore <ds> <seq>` (planned).
+    Restore(String, u32),
 }
 
 /// A checked `create` request.
@@ -209,6 +217,12 @@ pub(crate) fn parse(words: &[&str], flags: &[(&str, &str)]) -> Result<DevBundles
                 format!("{n} is not a bundle's sequence number (1 to {})", u32::MAX)
             })?,
         ),
+        ["restore", ds, n] => DevBundlesCommand::Restore(
+            session_id(ds)?,
+            bundle_seq(n).ok_or_else(|| {
+                format!("{n} is not a bundle's sequence number (1 to {})", u32::MAX)
+            })?,
+        ),
         _ => return Err(USAGE.to_owned()),
     })
 }
@@ -250,11 +264,17 @@ pub(crate) fn run(
             format!("{DEV_SESSIONS_PATH}/{ds}{BUNDLES_SUFFIX}/{n}{EXPORT_SUFFIX}"),
             None,
         ),
+        DevBundlesCommand::Restore(ds, n) => (
+            format!("{DEV_SESSIONS_PATH}/{ds}{BUNDLES_SUFFIX}/{n}{RESTORE_SUFFIX}"),
+            None,
+        ),
     };
     let head = match (&payload, d) {
         (Some(b), _) => head_for("POST", &path, host, token, Some(b.len())),
         // the export is a POST with no body; it writes nothing, so it is retried and reported as a read
-        (None, DevBundlesCommand::Export(..)) => head_for("POST", &path, host, token, Some(0)),
+        (None, DevBundlesCommand::Export(..) | DevBundlesCommand::Restore(..)) => {
+            head_for("POST", &path, host, token, Some(0))
+        }
         (None, _) => get_request(&path, host, token, USER_AGENT).ok(),
     };
     let Some(head) = head else {
@@ -265,7 +285,8 @@ pub(crate) fn run(
         .into_iter()
         .flatten()
         .collect();
-    let write = payload.is_some();
+    // a restore's effect is not frozen (planned), so a lost answer to it is never "nothing done"
+    let write = payload.is_some() || matches!(d, DevBundlesCommand::Restore(..));
     match send(c, &parts) {
         Ok((status, b)) => answer(c, host, status, &b, out, err),
         Err(f) => {

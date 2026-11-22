@@ -9,6 +9,11 @@ publish.workspace = true
 [features]
 # SEAM-14 §3.15 (0.12): `capability::mint`, the token issuer; only nv-stx-kernel enables it (SEAM-01 [mint] "*/mint")
 mint = []
+# S4.32 S2: `capability::mint_replica_write` (kind 6 `ReplicaWrite`) and the header and MAC it shares, and nothing
+# else: never `mint`, `mint_bucket_admin` or `mint_writer_lock` (it does not enable `mint`). Only nv-stx-kernel's
+# `replica-write-mint` enables it (SEAM-01 [mint] "nv-stx-auth/mint-replica-write"), so the storage build, which
+# Cargo unifies it into, can mint no kind but its own
+mint-replica-write = []
 
 [dependencies]
 # SEAM-03 OD-MD-25 (a): PolicyGuardKey and PolicyGuardSet are declared in nv-stx-types and re-exported by `guard`

@@ -13,6 +13,8 @@
         "mgmt:namespaces.security_profile.update",
         "mgmt:namespaces.keys.list",
         "mgmt:namespaces.keys.get",
+        "mgmt:namespaces.keys.rotate",
+        "mgmt:namespaces.keys.revoke",
         "mgmt:namespaces.keys.rewrap"
       ],
       "never_combined_with": [
@@ -28,7 +30,8 @@
         "nvstx:GetBucketLimits",
         "nvstx:PutBucketLimits",
         "mgmt:namespaces.observability.racks.read",
-        "mgmt:namespaces.observability.metrics.get"
+        "mgmt:namespaces.observability.metrics.get",
+        "mgmt:namespaces.buckets.ownership.transfer"
       ],
       "never_combined_with": [
         "namespace.key-admin"
@@ -60,11 +63,13 @@
         "mgmt:namespaces.get",
         "mgmt:tenants.users.create",
         "mgmt:tenants.users.s3_credentials.create",
+        "mgmt:tenants.users.s3_credentials.revoke",
         "mgmt:system.ingress_groups.read",
         "mgmt:system.ingress_groups.write",
         "mgmt:system.time_policy.read",
         "mgmt:system.time_policy.update",
-        "mgmt:tenants.create"
+        "mgmt:tenants.create",
+        "mgmt:tenants.namespaces.create"
       ],
       "never_combined_with": []
     },

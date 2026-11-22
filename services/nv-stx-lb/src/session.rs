@@ -57,6 +57,7 @@ use nv_stx_rpc::status::RpcStatus;
 use nv_stx_transport::local_ipc::peer::PeerCred;
 use nv_stx_transport::local_ipc::seqpacket::{self, SeqpacketError, SeqpacketSocket};
 use nv_stx_types::context::AdmissionRef;
+use nv_stx_types::generation::TopologyGeneration;
 use nv_stx_types::id::{AdmissionId, NodeId};
 use nv_stx_types::topology::{InstanceRef, ServiceRole};
 use prost::Message as _;
@@ -1666,6 +1667,9 @@ pub(crate) struct StorageFacts {
     /// (D36 (c)) Storage's HELLO `max_early_windows` (validated: at most `MAX_EARLY_WINDOWS`); used only with bit 20
     /// negotiated.
     pub(crate) early_cap: u32,
+    /// Storage's HELLO_ACK `topology.topology_generation` (validated nonzero): the SEAM-11 topology generation the
+    /// session's Dispatches pin (`pins.topology`) and the pool's locality is judged by (SEAM-08 INV-RPC-24, CT-RPC-40).
+    pub(crate) topology: TopologyGeneration,
 }
 
 /// A refusal of storage's identity: the rule and the SEAM-13 code.
@@ -1872,6 +1876,7 @@ fn verify_storage_with(
         device_admission,
         service_key_spki_sha256: svc.service_key_spki_sha256,
         early_cap: h.max_early_windows,
+        topology: h.topology.generation,
     };
     Ok(VerifiedStorage {
         facts,

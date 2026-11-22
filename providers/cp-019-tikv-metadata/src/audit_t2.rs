@@ -197,6 +197,8 @@ pub async fn append_admin_audits<T: GuardedTxn>(
         && !is_tenant_user_limits_admin(scope)
         && !is_system_role_binding_admin(scope)
         && nv_stx_metadata::admin_audit::created_tenant(scope).is_none()
+        // (S3.6 slice 1b) and the namespace create's, the System stream's event of its one new namespace
+        && nv_stx_metadata::admin_audit::created_namespace(scope).is_none()
     {
         return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
     }

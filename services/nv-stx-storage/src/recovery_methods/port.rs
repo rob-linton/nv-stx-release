@@ -84,82 +84,18 @@ where
         checkpoint: &[u8; 16],
         details: Details,
     ) -> Result<OutboxEventDraft, MdError> {
-        use proto::{actor::Actor as ActorForm, audit_outcome::Outcome, audit_source::Source};
-        let internal = || NvStxError::builder(err::ERR_INTERNAL).build();
-        let mut e = OsEntropy::new();
-        let event_id = ids::mint::<Storage, AuditEventKind>(&mut e).map_err(|_| internal())?;
-        let outbox = ids::mint::<Storage, OutboxEventKind>(&mut e).map_err(|_| internal())?;
-        let request = ids::mint::<Storage, RequestKind>(&mut e).map_err(|_| internal())?;
-        let now = self.stamp.unix_ns().ok_or_else(internal)?;
-        let tscope = proto::TelemetryScope {
-            kind: proto::ScopeKind::Namespace as i32,
-            tenant_id: ns.tenant.as_bytes().to_vec(),
-            namespace_id: ns.namespace.as_bytes().to_vec(),
-            ..Default::default()
-        };
-        let event = proto::AuditEvent {
-            schema_version: nv_stx_telemetry::audit::SCHEMA_VERSION,
-            event_id: event_id.as_bytes().to_vec(),
-            kind_code,
-            stream: Some(proto::AuditStreamRef {
-                scope: Some(tscope.clone()),
-                stream_kind: proto::StreamKind::T1 as i32,
-                partition: 0u16.to_be_bytes().to_vec(),
-            }),
-            occurred_unix_ns: now,
-            clock: Some(proto::ClockQualityStamp {
-                state: proto::ClockState::Unqualified as i32,
-                uncertainty_ns: None,
-                policy_generation: 0,
-            }),
-            source: Some(proto::AuditSource {
-                source: Some(Source::Live(proto::LiveSource {
-                    node_id: self.node.to_vec(),
-                    service: "storage".into(),
-                    boot_epoch: u64::from(self.boot_epoch),
-                    console_id: Vec::new(),
-                })),
-            }),
-            // SEAM-24 INV-BAK-01: the kernel decides a checkpoint's verdict, never CP-005
-            actor: Some(proto::Actor {
-                actor: Some(ActorForm::System(proto::SystemActor {
-                    service: "nv-stx-storage".into(),
-                })),
-            }),
-            target: Some(proto::AuditTarget {
-                scope: Some(tscope),
-                resource_kind: "checkpoint".into(),
-                resource_id: checkpoint.to_vec(),
-            }),
-            outcome: Some(proto::AuditOutcome {
-                outcome: Some(Outcome::Succeeded(proto::Succeeded {})),
-            }),
-            request_id: request.as_bytes().to_vec(),
-            mode: Some(proto::ModeStamp {
-                mode: Some(proto::mode_stamp::Mode::Production(proto::Production {})),
-            }),
-            details: Some(proto::AuditDetails {
-                details: Some(details),
-            }),
-            ..Default::default()
-        };
-        let data = nv_stx_telemetry::audit::encode(&event).map_err(|e| {
-            tracing::error!(
-                err.reason = e.reason(),
-                "recovery: a bak.checkpoint audit event was refused by its codec; nothing commits"
-            );
-            internal()
-        })?;
-        Ok(OutboxEventDraft {
-            event_id: outbox,
-            class: nv_stx_metadata::outbox::EventClass::AuditRequired,
-            partition: 0,
-            time_ns: now,
-            commit_id: Some(s.commit),
+        let now = self
+            .stamp
+            .unix_ns()
+            .ok_or_else(|| NvStxError::builder(err::ERR_INTERNAL).build())?;
+        let at = AuditAt {
+            node: self.node,
+            boot_epoch: self.boot_epoch,
+            now_ns: now,
+            commit: s.commit,
             policy_generation: s.policy_generation,
-            trace_id: None,
-            data,
-        })
+        };
+        checkpoint_audit(&at, ns, kind_code, checkpoint, details)
     }
 
     async fn open_ticket(
@@ -301,25 +237,123 @@ where
                 b.checkpoint,
                 AbandonCause::Requested { code: why.into() },
                 |f: &ClosedFacts| {
-                    let d = closed(f);
-                    self.audit(
-                        ns,
-                        &s,
-                        BAK_CHECKPOINT_ABANDONED,
-                        &ck,
-                        Details::BakCheckpointAbandoned(proto::BakCheckpointAbandoned {
-                            checkpoint_id: d.checkpoint_id,
-                            policy_id: d.policy_id,
-                            seq: d.seq,
-                            attempt: d.attempt,
-                            code: d.code,
-                        }),
-                    )
+                    self.audit(ns, &s, BAK_CHECKPOINT_ABANDONED, &ck, abandoned_details(f))
                 },
             )
             .await
             .map_err(|e| code(&e))
     }
+}
+
+/// Where and when a `bak.checkpoint.*` audit row is written: this node, its boot, the time and the commit it rides.
+pub(crate) struct AuditAt {
+    pub(crate) node: [u8; 16],
+    pub(crate) boot_epoch: u32,
+    pub(crate) now_ns: i64,
+    pub(crate) commit: nv_stx_types::id::CommitId,
+    pub(crate) policy_generation: u64,
+}
+
+/// The T1 `audit.required` draft (partition 0) of `details` (kind `kind_code`) about `checkpoint` in `ns`, actor
+/// `nv-stx-storage`: the kernel's own checkpoint rows (the recovery port's and the open's stranded-ticket abandon).
+///
+/// # Errors
+/// `ERR_INTERNAL` when an ID cannot be drawn or the codec refuses the event: nothing commits.
+pub(crate) fn checkpoint_audit(
+    at: &AuditAt,
+    ns: NamespaceScope,
+    kind_code: u32,
+    checkpoint: &[u8; 16],
+    details: Details,
+) -> Result<OutboxEventDraft, MdError> {
+    use proto::{actor::Actor as ActorForm, audit_outcome::Outcome, audit_source::Source};
+    let internal = || NvStxError::builder(err::ERR_INTERNAL).build();
+    let mut e = OsEntropy::new();
+    let event_id = ids::mint::<Storage, AuditEventKind>(&mut e).map_err(|_| internal())?;
+    let outbox = ids::mint::<Storage, OutboxEventKind>(&mut e).map_err(|_| internal())?;
+    let request = ids::mint::<Storage, RequestKind>(&mut e).map_err(|_| internal())?;
+    let now = at.now_ns;
+    let tscope = proto::TelemetryScope {
+        kind: proto::ScopeKind::Namespace as i32,
+        tenant_id: ns.tenant.as_bytes().to_vec(),
+        namespace_id: ns.namespace.as_bytes().to_vec(),
+        ..Default::default()
+    };
+    let event = proto::AuditEvent {
+        schema_version: nv_stx_telemetry::audit::SCHEMA_VERSION,
+        event_id: event_id.as_bytes().to_vec(),
+        kind_code,
+        stream: Some(proto::AuditStreamRef {
+            scope: Some(tscope.clone()),
+            stream_kind: proto::StreamKind::T1 as i32,
+            partition: 0u16.to_be_bytes().to_vec(),
+        }),
+        occurred_unix_ns: now,
+        clock: Some(proto::ClockQualityStamp {
+            state: proto::ClockState::Unqualified as i32,
+            uncertainty_ns: None,
+            policy_generation: 0,
+        }),
+        source: Some(proto::AuditSource {
+            source: Some(Source::Live(proto::LiveSource {
+                node_id: at.node.to_vec(),
+                service: "storage".into(),
+                boot_epoch: u64::from(at.boot_epoch),
+                console_id: Vec::new(),
+            })),
+        }),
+        // SEAM-24 INV-BAK-01: the kernel decides a checkpoint's verdict, never CP-005
+        actor: Some(proto::Actor {
+            actor: Some(ActorForm::System(proto::SystemActor {
+                service: "nv-stx-storage".into(),
+            })),
+        }),
+        target: Some(proto::AuditTarget {
+            scope: Some(tscope),
+            resource_kind: "checkpoint".into(),
+            resource_id: checkpoint.to_vec(),
+        }),
+        outcome: Some(proto::AuditOutcome {
+            outcome: Some(Outcome::Succeeded(proto::Succeeded {})),
+        }),
+        request_id: request.as_bytes().to_vec(),
+        mode: Some(proto::ModeStamp {
+            mode: Some(proto::mode_stamp::Mode::Production(proto::Production {})),
+        }),
+        details: Some(proto::AuditDetails {
+            details: Some(details),
+        }),
+        ..Default::default()
+    };
+    let data = nv_stx_telemetry::audit::encode(&event).map_err(|e| {
+        tracing::error!(
+            err.reason = e.reason(),
+            "recovery: a bak.checkpoint audit event was refused by its codec; nothing commits"
+        );
+        internal()
+    })?;
+    Ok(OutboxEventDraft {
+        event_id: outbox,
+        class: nv_stx_metadata::outbox::EventClass::AuditRequired,
+        partition: 0,
+        time_ns: now,
+        commit_id: Some(at.commit),
+        policy_generation: at.policy_generation,
+        trace_id: None,
+        data,
+    })
+}
+
+/// The `bak.checkpoint.abandoned` details of a closed checkpoint (the same R35 fields as a rejected one).
+pub(crate) fn abandoned_details(f: &ClosedFacts) -> Details {
+    let d = closed(f);
+    Details::BakCheckpointAbandoned(proto::BakCheckpointAbandoned {
+        checkpoint_id: d.checkpoint_id,
+        policy_id: d.policy_id,
+        seq: d.seq,
+        attempt: d.attempt,
+        code: d.code,
+    })
 }
 
 /// The R35 fields of a closed checkpoint.
@@ -396,7 +430,8 @@ where
         self.rt.block_on(self.writer.abandon(b, code))
     }
     fn development(&self) -> bool {
-        self.writer.development
+        // S4.18 F1: the switch is read afresh at each call (the FetchRecords and rec/ paths too), never cached
+        self.writer.development.on()
     }
     fn record_at(
         &self,
