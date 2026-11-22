@@ -78,6 +78,7 @@ const BODIES: &[(&str, u16)] = bodies![
     namespace_create::NamespaceOwnership,
     namespace_fence::NamespaceFence,
     namespace_security_profile::NamespaceSecurityProfile,
+    security_domain_registration::SecurityDomainRegistration,
     node_md_capabilities::NodeMdCapabilities,
     node_window::NodeWindow,
     object_tags::ObjectTags,

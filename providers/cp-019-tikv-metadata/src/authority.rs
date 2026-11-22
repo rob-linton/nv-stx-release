@@ -2215,6 +2215,7 @@ pub(crate) fn release_apply(
         audit.head.0,
         audit.head.1,
         audit.row_at_next,
+        audit.sealed_through,
         event,
     )?;
     writes.extend(audit_writes);
@@ -2260,7 +2261,7 @@ pub(crate) fn rejoin_final_apply(
     record: (&[u8], Option<&[u8]>),
     lease: (&[u8], Option<&[u8]>),
     rows: &[(u64, Vec<u8>)],
-    audit: (&[u8], Option<&[u8]>, bool),
+    audit: (&[u8], Option<&[u8]>, bool, u64),
     r: &Rejoin<'_>,
 ) -> Result<(MemberLeaseCas, Option<u64>, Vec<(Vec<u8>, Vec<u8>)>), MdError> {
     let fenced = record
@@ -2302,18 +2303,20 @@ pub(crate) fn rejoin_final_apply(
     }
     let event = crate::membership_audit::final_event(r.node, &release, &r.counts, r.ids)?;
     let (appended, audit_writes) =
-        crate::membership_audit::infra_append(audit.0, audit.1, audit.2, event)?;
+        crate::membership_audit::infra_append(audit.0, audit.1, audit.2, audit.3, event)?;
     let mut writes = vec![(lease.0.to_vec(), value)];
     writes.extend(audit_writes);
     Ok((cas, Some(appended.seq), writes))
 }
 
 /// (S6.23 M6b-1): what [`release_apply`] appends its record over: the infrastructure AuditHead `0x13`
-/// (`(key, value)`, read locked), whether the AuditEvent row at that head's `next_seq` exists (read locked too), and
-/// the caller's IDs.
+/// (`(key, value)`, read locked), whether the AuditEvent row at that head's `next_seq` exists (read locked too), the
+/// newest batch's `sealed_through` (OD-TEL-24, snapshot-read: [`infra_seal::read_sealed_through`]), and the caller's
+/// IDs.
 pub(crate) struct ReleaseAudit<'a> {
     pub(crate) head: (&'a [u8], Option<&'a [u8]>),
     pub(crate) row_at_next: bool,
+    pub(crate) sealed_through: u64,
     pub(crate) ids: &'a crate::membership_audit::ReleaseAuditIds,
 }
 
@@ -2446,6 +2449,8 @@ pub(crate) struct HeadRead<'a> {
     pub(crate) value: Option<&'a [u8]>,
     /// Whether the AuditEvent row at the head's `next_seq` exists.
     pub(crate) row_at_next: bool,
+    /// OD-TEL-24: the newest batch's `last_audit_seq` ([`infra_seal::read_sealed_through`]).
+    pub(crate) sealed_through: u64,
 }
 
 /// SKEW-STALE-READ (nv-stx3's R38; the pure half of [`TikvAuthority::put_cluster_membership_product`]):
@@ -2490,8 +2495,13 @@ pub(crate) fn product_membership_apply(
     if let Some(c) = change {
         // SEAM-18 INV-TEL-02: no seed or self-add without its record, in the same transaction
         let event = crate::membership_audit::self_event(c, writer, new.cluster_epoch, ids)?;
-        let (_, audit) =
-            crate::membership_audit::infra_append(head.key, head.value, head.row_at_next, event)?;
+        let (_, audit) = crate::membership_audit::infra_append(
+            head.key,
+            head.value,
+            head.row_at_next,
+            head.sealed_through,
+            event,
+        )?;
         writes.extend(audit);
     }
     Ok((revision, change, writes))
@@ -3439,6 +3449,15 @@ impl TikvAuthority {
                 return Err(e.into());
             }
         };
+        // OD-TEL-24: the newest infrastructure batch, a snapshot read (never locked)
+        let sealed_through =
+            match infra_seal::read_sealed_through(&mut txn, INFRA_AUDIT_PARTITION).await {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = txn.rollback().await;
+                    return Err(e);
+                }
+            };
         // S6.23 (b2), as `put_cluster_membership`: a seed or self-add is an add under the S6.23 floor (the joiner's
         // capabilities row checked and its added_tso written in this transaction, or nothing is written)
         let added = match membership_added(&key, stored.as_deref(), &new) {
@@ -3466,6 +3485,7 @@ impl TikvAuthority {
                     key: &hkey,
                     value: head.as_deref(),
                     row_at_next,
+                    sealed_through,
                 },
                 ids,
             ),
@@ -3621,6 +3641,15 @@ impl TikvAuthority {
                 return Err(e.into());
             }
         };
+        // OD-TEL-24: the newest infrastructure batch, a snapshot read (never locked)
+        let sealed_through =
+            match infra_seal::read_sealed_through(&mut txn, INFRA_AUDIT_PARTITION).await {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = txn.rollback().await;
+                    return Err(e);
+                }
+            };
         let mut read = read.into_iter();
         let (r, l) = (read.next().flatten(), read.next().flatten());
         let windows: Vec<_> = namespaces
@@ -3641,6 +3670,7 @@ impl TikvAuthority {
             &ReleaseAudit {
                 head: (&hkey, head.as_deref()),
                 row_at_next,
+                sealed_through,
                 ids,
             },
         );
@@ -3830,6 +3860,9 @@ impl TikvAuthority {
                 .await
                 .map_err(|e| map_client_error(&e, None))?
                 .is_some();
+            // OD-TEL-24: the newest infrastructure batch, a snapshot read (never locked)
+            let sealed_through =
+                infra_seal::read_sealed_through(&mut txn, INFRA_AUDIT_PARTITION).await?;
             // the rows at the latest for_update_ts: at or above every lock taken, so above the head's last append
             let x = txn
                 .for_update_timestamp()
@@ -3845,7 +3878,7 @@ impl TikvAuthority {
                 (&rkey, r.as_deref()),
                 (&lkey, l.as_deref()),
                 &rows,
-                (&hkey, head.as_deref(), row_at_next),
+                (&hkey, head.as_deref(), row_at_next, sealed_through),
                 &Rejoin {
                     node: &n,
                     instance: &instance,
@@ -4728,6 +4761,8 @@ impl MetadataAuthority for TikvAuthority {
         }
         // S6.25 (F) D3: the gate exists before the transaction does (no write is declared up front, so begin admits)
         let gate = ScopeGate::new(scope)?;
+        // SEAM-03 INV-MD-02: (S4.18 T5-1b, nv-stx's C2) an export-read scope opens only a read-only transaction
+        gate.admit_txn(&opts)?;
         let t = Instant::now();
         // SEAM-03 INV-MD-21: in the broker lease's active set before the start timestamp is requested
         let active = self.gc_enter()?;
@@ -6630,6 +6665,10 @@ pub mod membership_declare;
 // S6.23 (b2): the join declaration (advertise), the S6.23 floor, the add's floor rule and the absent-head bound
 #[path = "delete_mark_floor.rs"]
 pub mod delete_mark_floor;
+/// OD-TEL-24 (borrowed): the infrastructure T2 audit sealer's CP-019 half (AuditBatch `0x14`) and the appenders'
+/// `sealed_through`, a child module so its pessimistic transaction runs on this authority's own client.
+#[path = "infra_seal.rs"]
+pub mod infra_seal;
 /// q163 = B: the automatic, audited expiry of a Fenced member's pending bucket list, a child module so its pessimistic
 /// transaction runs on this authority's own client.
 #[path = "membership_unblock.rs"]

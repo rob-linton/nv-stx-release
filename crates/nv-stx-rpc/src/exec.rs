@@ -2827,7 +2827,19 @@ pub fn validate_reconcile_result(
 ) -> Result<()> {
     use px::reconcile_result::Outcome;
     match need(&r.outcome, "outcome")? {
-        Outcome::Committed(o) => validate_committed(o),
+        // SEAM-08 INV-RPC-07: (S1.16) a reconciled commit whose version was superseded or deleted before the reconcile
+        // carries an empty etag (no commit record holds one); storage never invents one, so 0 bytes is allowed here only
+        Outcome::Committed(o) => {
+            id(&o.internal_generation, "internal_generation")?;
+            id(&o.commit_id, "commit_id")?;
+            bounded(&o.etag, 0, MAX_ETAG, "etag")?;
+            bounded(
+                &o.public_version_id,
+                0,
+                MAX_PUBLIC_VERSION_ID,
+                "public_version_id",
+            )
+        }
         Outcome::Fenced(_) => Ok(()),
         // §3.9: Pending only when the caller did not ask for a fence
         Outcome::Pending(_) if fence_if_unpublished => Err(ExecError::Inconsistent {

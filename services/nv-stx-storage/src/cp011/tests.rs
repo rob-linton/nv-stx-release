@@ -394,3 +394,159 @@ fn s412b_d_a_parity_scrub_context_never_reaches_bucket_keys_or_unwrap_deks() {
         "the scrub-open context reached the KMS"
     );
 }
+
+/// S4.18 T5-1b, SEAM-14 owner nv-stx7's C1, against a configured data-KMS nothing serves (so any session attempt shows
+/// in its status, the fake's call count).
+/// - DENY: the kernel's export-read context (`mint_export_read_context`) on an encrypted bucket's sealed record is
+///   refused on the GET's door and on the scrub's door with `ERR_CONCEALED_DENIED`, before `bucket_keys` and
+///   `UnwrapDeks`: the buffer is zeroed, no key use is current and the KMS status is still `Acquiring` (zero calls).
+/// - PRESERVE: the same bucket's request context on the GET's door reaches the key path, which fails closed here
+///   (unreachable), and only then does the KMS status move.
+#[test]
+fn s418_t51b_c1_an_export_read_context_never_reaches_bucket_keys_or_unwrap_deks() {
+    use crate::exec::audit_sealer::run_tests::export_read_ctx_of;
+    let keys = configured_keys("export-c1");
+    let opener = Cp011Opener::new(keys.clone());
+    let gcm = encrypted(SUITE);
+    let export = export_read_ctx_of(&gcm, *gcm.scope(), gcm.bucket().unwrap());
+    assert_eq!(
+        export.operation(),
+        nv_stx_kernel::authority::op::EXPORT_READ
+    );
+    assert_eq!(
+        export.bucket(),
+        gcm.bucket(),
+        "harness: the encrypted bucket"
+    );
+    let sealed = sealed_header(8);
+    let denied = |r: Result<(), OpenError>, what: &str| match r {
+        Err(OpenError::Key(e)) => assert_eq!(e.code(), err::ERR_CONCEALED_DENIED, "{what}"),
+        other => panic!("{what}: {other:?}"),
+    };
+    let mut buf = *b"cipher!!";
+    denied(
+        opener.open(&export, &sealed, None, &mut buf),
+        "EXPORT_READ on the GET's door",
+    );
+    assert_eq!(buf, [0; 8]);
+    let mut buf = *b"cipher!!";
+    denied(
+        opener
+            .open_for_scrub(&export, &sealed, None, &mut buf)
+            .map(|_| ()),
+        "EXPORT_READ on the scrub's door",
+    );
+    assert_eq!(buf, [0; 8]);
+    assert!(!opener.key_use_current(&export, KeyUse::at(0)));
+    assert_eq!(
+        keys.status(),
+        DataKmsStatus::Acquiring,
+        "the export-read context made zero KMS calls (no session was attempted)"
+    );
+    // PRESERVE: the bucket's own request context reaches the key path, which fails closed here
+    let mut buf = *b"cipher!!";
+    match opener.open(&gcm, &sealed, None, &mut buf) {
+        Err(OpenError::Key(e)) => assert_eq!(e.code(), err::ERR_DEPENDENCY_UNAVAILABLE),
+        other => panic!("expected the key path to fail closed, got {other:?}"),
+    }
+    assert_eq!(
+        keys.status(),
+        DataKmsStatus::Unavailable(Unavailable::Unreachable),
+        "the request context reached the KMS"
+    );
+}
+
+/// S4.18 T5-1b, SEAM-14 owner nv-stx7's C3 (object-io's PUT and DELETE doors; the context can only be minted where
+/// `export-read-mint` is enabled, so the test lives here, not in nv-stx-object-io):
+/// - DENY: under the kernel's export-read context, the PUT admission (`admit_put`), a WRITE store-scope binding and a
+///   DELETE (`delete_current`) are refused with `ERR_CONCEALED_DENIED`, the DELETE before any metadata row is read or
+///   written (the double holds no row and no marker after it).
+/// - PRESERVE: the same PUT and binding under the bucket's request context are admitted, the export-read context still
+///   binds READ, and the same DELETE under the request context is not refused for its context.
+#[test]
+fn s418_t51b_c3_an_export_read_context_is_refused_on_the_put_and_delete_paths() {
+    use crate::exec::audit_sealer::run_tests::{Mem, block_on, export_read_ctx_of};
+    use nv_stx_encoded_store::store::{StoreOps, StoreScope};
+    use nv_stx_object_io::pipeline::delete::{DeleteRequest, delete_current};
+    use nv_stx_object_io::pipeline::engine::{
+        EngineLimits, PutCondition, PutMetadata, PutRequest, admit_put, bind_store_scope,
+    };
+    use nv_stx_types::name::ObjectKey;
+    let own = ctx();
+    let bucket = own.bucket().unwrap().clone();
+    let export = export_read_ctx_of(&own, *own.scope(), &bucket);
+    let denied = |r: Result<(), NvStxError>, what: &str| {
+        assert_eq!(r.unwrap_err().code(), err::ERR_CONCEALED_DENIED, "{what}");
+    };
+    let key = ObjectKey::from_wire_bytes(b"k").unwrap();
+    let put = PutRequest {
+        bucket: bucket.bucket,
+        key: key.clone(),
+        len: 3,
+        conditional: PutCondition::None,
+        generation: tid(0x61),
+        metadata: PutMetadata::default(),
+        expected_head: None,
+    };
+    let limits = EngineLimits::DEFAULT;
+    denied(
+        admit_put(&export, &put, &limits).map(|_| ()),
+        "the PUT admission",
+    );
+    let scope = |ops| StoreScope {
+        capability: tid(0x62),
+        tenant: own.scope().tenant,
+        namespace: own.scope().namespace,
+        allocation: tid(0x63),
+        allocation_generation: 1,
+        ops,
+        writer_epoch: Some(1),
+    };
+    denied(
+        bind_store_scope(&export, &scope(StoreOps::WRITE), StoreOps::WRITE),
+        "a WRITE store scope",
+    );
+    fn delete<'a>(
+        ctx: &'a RequestContext,
+        bucket: nv_stx_types::id::BucketId,
+        key: &'a ObjectKey,
+    ) -> DeleteRequest<'a> {
+        DeleteRequest {
+            ctx,
+            bucket,
+            key,
+            generation: tid(0x64),
+            commit_id: tid(0x65),
+            handoff_event_id: tid(0x66),
+            removed_event_id: None,
+            now_ns: 1,
+            withdraw: &[],
+            withdraw_ids: &[],
+            withdraw_chunks: &[],
+            versioning: None,
+            marker_generation: None,
+            bypass_governance: false,
+            metered: false,
+        }
+    }
+    let md = Mem::default();
+    denied(
+        block_on(delete_current(&md, &delete(&export, bucket.bucket, &key))).map(|_| ()),
+        "the DELETE",
+    );
+    assert!(
+        md.rows.lock().unwrap().is_empty(),
+        "the DELETE wrote nothing"
+    );
+    assert!(md.markers.lock().unwrap().is_empty(), "nor any marker");
+    // PRESERVE
+    assert!(admit_put(&own, &put, &limits).is_ok());
+    assert!(bind_store_scope(&own, &scope(StoreOps::WRITE), StoreOps::WRITE).is_ok());
+    assert!(bind_store_scope(&export, &scope(StoreOps::READ), StoreOps::READ).is_ok());
+    let r = block_on(delete_current(&md, &delete(&own, bucket.bucket, &key)));
+    assert_ne!(
+        r.err().map(|e| e.code()),
+        Some(err::ERR_CONCEALED_DENIED),
+        "the request context's DELETE is not refused for its context"
+    );
+}

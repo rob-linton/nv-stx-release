@@ -71,7 +71,7 @@ mod committed_once;
 #[cfg(feature = "bed-config-source")]
 pub(super) mod restart_cluster;
 
-fn tid<K: IdKind>(n: u8) -> TypedId<K> {
+pub(crate) fn tid<K: IdKind>(n: u8) -> TypedId<K> {
     let mut b = [0u8; 16];
     b[15] = n;
     TypedId::from_bytes(b).unwrap()
@@ -116,7 +116,7 @@ fn bucket_ctx(b: u8) -> BucketContext {
     }
 }
 
-fn local() -> LocalService {
+pub(crate) fn local() -> LocalService {
     let issuer = ServiceInstanceRef {
         node: tid(0x05),
         role: ServiceRole::Storage,
@@ -132,7 +132,7 @@ fn local() -> LocalService {
 }
 
 /// Namespace NS's live view, owning BUCKET only.
-fn live() -> RecoveryLive {
+pub(crate) fn live() -> RecoveryLive {
     RecoveryLive {
         local: local(),
         // admitted now (the probe's ALLOW), given explicitly
@@ -540,7 +540,7 @@ fn run_on(
 }
 
 /// S6.24 slice 1 (d): [`live`] with BUCKET's versioning Enabled (any state but Unversioned takes the versioned rule).
-fn versioned_live() -> RecoveryLive {
+pub(crate) fn versioned_live() -> RecoveryLive {
     RecoveryLive {
         versioned: std::collections::HashSet::from([tid(BUCKET)]),
         ..live()

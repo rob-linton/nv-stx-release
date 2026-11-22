@@ -473,10 +473,15 @@ mod tests {
 
     #[test]
     fn registry_size_and_lookup() {
-        assert_eq!(all().len(), 157);
+        assert_eq!(all().len(), 158);
         assert_eq!(
             lookup(Domain::Namespace, 0x1D).unwrap().name,
             "HeldKeyMarker"
+        );
+        // S4.10b2-1: the pending SecurityDomainRegistration row
+        assert_eq!(
+            lookup(Domain::Namespace, 0xC3).unwrap().name,
+            "SecurityDomainRegistration"
         );
         assert_eq!(
             lookup(Domain::Infrastructure, 0x25).unwrap().name,

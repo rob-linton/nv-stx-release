@@ -161,4 +161,5 @@ pub(crate) static FAMILIES: &[Family] = &[
     f!(Domain::Administrative, 0x1B, "UsageCorrection", Plain, false, [("namespace_id", Id), ("interval_start_ms", U64), ("correction_id", Id)]),
     f!(Domain::Administrative, 0x2D, "SystemRoot", Plain, false, []),
     f!(Domain::Administrative, 0x2E, "NamespaceNameIndex", Plain, false, [("name", Esc)]),
+    f!(Domain::Namespace, 0xC3, "SecurityDomainRegistration", Plain, false, [("security_domain", Id)]),
 ];

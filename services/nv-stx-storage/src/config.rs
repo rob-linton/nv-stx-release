@@ -155,6 +155,12 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default = "drive_writers_default")]
     drive_writers: bool,
+    /// S6.27 ([`DRIVE_THREADS_KEY`]; XO, 22 November 2026): the writer threads each drive starts, 1 to
+    /// [`MAX_DRIVE_THREADS`]. Absent: [`DEFAULT_DRIVE_THREADS`], the generic profile's 4. Only a `data-path` build accepts
+    /// it (every other build: unknown key, exit 78); 0 or above the maximum is refused at load, never clamped.
+    #[cfg(feature = "data-path")]
+    #[serde(default = "drive_threads_default")]
+    drive_threads: u32,
 
     /// S6.27 ([`PUT_ZERO_COPY_KEY`], the PUT copy-cut): a PUT's windows are received as `Bytes` slices of their frames
     /// and handed to the record write as they are, never copied between the RPC session and the drive writer's
@@ -781,6 +787,24 @@ pub(crate) const OBJECT_META_HEAD_IN_GROUP_KEY: &str = "object_meta_head_in_grou
 /// S6.27: the key of the per-drive writer path and striping (on by default).
 #[cfg(feature = "data-path")]
 pub(crate) const DRIVE_WRITERS_KEY: &str = "drive_writers";
+
+/// S6.27: the key of the writer threads per drive (absent: [`DEFAULT_DRIVE_THREADS`]).
+#[cfg(feature = "data-path")]
+pub(crate) const DRIVE_THREADS_KEY: &str = "drive_threads";
+
+/// The writer threads per drive when `drive_threads` is absent: the generic profile's (`drives::DriveConfig::GENERIC`).
+#[cfg(feature = "data-path")]
+pub(crate) const DEFAULT_DRIVE_THREADS: u32 = 4;
+
+/// The most writer threads per drive the key accepts: the per-drive submission depth (`drives::DRIVE_DEPTH`, 64), since
+/// a thread beyond the admitted jobs could never take one.
+#[cfg(feature = "data-path")]
+pub(crate) const MAX_DRIVE_THREADS: u32 = 64;
+
+#[cfg(feature = "data-path")]
+fn drive_threads_default() -> u32 {
+    DEFAULT_DRIVE_THREADS
+}
 
 /// S6.27: the key of the PUT copy-cut (on by default in x86_64 builds, off on aarch64 until measured there).
 #[cfg(feature = "data-path")]
@@ -2373,6 +2397,9 @@ pub(crate) struct StorageConfig {
     /// S6.27: the per-drive writer path and striping ([`DRIVE_WRITERS_KEY`]); on by default.
     #[cfg(feature = "data-path")]
     pub(crate) drive_writers: bool,
+    /// S6.27: the writer threads per drive ([`DRIVE_THREADS_KEY`]), 1 to 64; 4 by default.
+    #[cfg(feature = "data-path")]
+    pub(crate) drive_threads: usize,
 
     /// S6.27: the PUT copy-cut ([`PUT_ZERO_COPY_KEY`]); on by default in x86_64 builds, off on aarch64.
     #[cfg(feature = "data-path")]
@@ -3065,6 +3092,11 @@ fn parse_inner(
     if v.idle_trim_after_s > MAX_IDLE_TRIM_AFTER_S {
         return Err(field(IDLE_TRIM_AFTER_S_KEY, "0 (off) to 3600 seconds"));
     }
+    // S6.27: refused outside 1..=64 at start, never clamped (an A/B arm must run the count it names)
+    #[cfg(feature = "data-path")]
+    if !(1..=MAX_DRIVE_THREADS).contains(&v.drive_threads) {
+        return Err(field(DRIVE_THREADS_KEY, "1 to 64 threads per drive"));
+    }
     let placement = v.placement.validate().map_err(placement_refused)?;
     let (rpc_tcp, compat_profile) = rpc_tcp(v.net.as_ref(), v.transport.as_ref())?;
     Ok(StorageConfig {
@@ -3129,6 +3161,8 @@ fn parse_inner(
         object_meta_head_in_group: v.object_meta_head_in_group,
         #[cfg(feature = "data-path")]
         drive_writers: v.drive_writers,
+        #[cfg(feature = "data-path")]
+        drive_threads: v.drive_threads as usize,
 
         #[cfg(feature = "data-path")]
         put_zero_copy: v.put_zero_copy,

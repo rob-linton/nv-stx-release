@@ -89,8 +89,11 @@ pub(crate) mod bench_ack;
 mod bench_ack_tests;
 #[cfg(feature = "data-path")]
 pub(crate) mod bench_replay;
+// S1.16 (G4 PR-1): EXEC method 4 `Reconcile`, the fence of an uncertain commit (feature bit 11)
 #[cfg(all(test, feature = "data-path"))]
 pub(crate) mod bench_replay_tests;
+#[cfg(feature = "data-path")]
+pub(crate) mod reconcile_serve;
 // q87 MP2b: option (A)'s one-sync CompleteMultipartUpload (one carrier record under one fdatasync, answered before
 // its publication); data-path with the rest of option (A) (P3b-2 S4)
 #[cfg(feature = "data-path")]

@@ -217,6 +217,22 @@ impl ProductMinter {
     }
 }
 
+impl crate::scc_metadata::security_domain_registration::RegistrationSource for ProductMinter {
+    fn own_leaf(&self) -> &[u8] {
+        &self.leaf
+    }
+    fn key_authority_ref(
+        &self,
+        scope: &NamespaceScope,
+    ) -> Option<(nv_stx_types::profile::KeyAuthorityRef, KmsMemberId)> {
+        match &self.keys {
+            // (nv-stx7's SEAM-15 condition Q4 (b)) the current session's HELLO_ACK values only
+            nv_stx_kms_client::KeyProviderHandle::Present(p) => p.key_authority_ref(scope).ok(),
+            _ => None,
+        }
+    }
+}
+
 impl KmsMinter for ProductMinter {
     fn sign(&self, a: &KmsAdminAssertion) -> Result<Vec<u8>, NoMint> {
         let payload = assertion::payload_value(a).map_err(|_| NoMint::Payload)?;
