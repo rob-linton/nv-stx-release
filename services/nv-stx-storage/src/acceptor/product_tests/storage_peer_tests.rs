@@ -253,11 +253,7 @@ fn acceptor(
     admitted: Option<Vec<[u8; 16]>>,
     rt: &tokio::runtime::Runtime,
 ) -> (TcpAcceptor, std::net::SocketAddr) {
-    let ident = Identity::load_product(&w.storage_tls(&w.content()), at_now, "test").unwrap();
-    let cfg = ident.rpc_tls_config().unwrap();
-    let path = w.dir.join("rpc.sock");
-    let mut ctx = product_ctx_from(ident, &path);
-    if let Some(a) = admitted {
+    let target = admitted.map(|a| {
         let target = PeerTarget::new(
             node(STORAGE_NODE),
             target_instance(),
@@ -265,12 +261,32 @@ fn acceptor(
             target_admission(),
             NoPools(NoDrives),
         );
+        let t: Arc<dyn crate::acceptor::storage_peer::PeerServe> = Arc::new(BlockingTarget {
+            target,
+            rt: rt.handle().clone(),
+        });
+        (a, t)
+    });
+    acceptor_with(w, target)
+}
+
+/// The storage peers an acceptor admits, and its C4 target.
+type AdmittedPeers = (
+    Vec<[u8; 16]>,
+    Arc<dyn crate::acceptor::storage_peer::PeerServe>,
+);
+
+/// Storage's `storage.rpc` acceptor (node `STORAGE_NODE`) admitting the given storage peers with `target` behind it
+/// (`None`: no storage peers given).
+fn acceptor_with(w: &World, peers: Option<AdmittedPeers>) -> (TcpAcceptor, std::net::SocketAddr) {
+    let ident = Identity::load_product(&w.storage_tls(&w.content()), at_now, "test").unwrap();
+    let cfg = ident.rpc_tls_config().unwrap();
+    let path = w.dir.join("rpc.sock");
+    let mut ctx = product_ctx_from(ident, &path);
+    if let Some((a, target)) = peers {
         ctx = ctx.with_storage_peers(Arc::new(StoragePeers::new(
             a.into_iter().map(node).collect(),
-            Arc::new(BlockingTarget {
-                target,
-                rt: rt.handle().clone(),
-            }),
+            target,
         )));
     }
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -592,3 +608,6 @@ fn s56_3ar1_peer_serve_end_releases_the_c4_charge_once() {
     drop(second);
     assert_eq!(budget.held(), (0, 0));
 }
+
+// S4.32 S2f round 2 (5): the PEER EVENT routing end to end through this acceptor
+mod event_routing_tests;

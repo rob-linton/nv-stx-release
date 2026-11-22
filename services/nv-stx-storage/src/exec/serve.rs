@@ -132,7 +132,7 @@ mod key_rewrap;
 // S6.27: the default PUT write path on the drives' threads, and an object striped over two real CP-014 pools (its S4.12
 // six-pool bed is also the route test's in `exec::tests::put_tests`)
 #[cfg(test)]
-pub(in crate::exec) mod drive_tests;
+pub(crate) mod drive_tests;
 
 // S3.5 pre-key item 6: the derived-output sink with `[dev_gate] lineage` on, end to end over CP-019's pinned real
 // TiKV/PD (`#[ignore]`, run with `--ignored`), both halves read back from the store

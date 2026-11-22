@@ -954,3 +954,7 @@ mod window_tests;
 // S4.32 S2f: the holder's FetchSource through the real session machines (test-only: its fixture writes records)
 #[cfg(test)]
 mod fetch_tests;
+
+// S4.32 S2f round 2 (5): this bed behind the real acceptor (`acceptor::product_tests::storage_peer_tests`)
+#[cfg(test)]
+pub(crate) mod acceptor_kit;

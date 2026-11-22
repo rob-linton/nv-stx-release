@@ -199,6 +199,11 @@ enum Progress {
 }
 
 impl FetchInFlight {
+    /// Whether this fetch rides `stream` (the acceptor's EVENT routing).
+    pub(super) fn is_on(&self, stream: u64) -> bool {
+        self.stream == stream
+    }
+
     fn malformed() -> Refused {
         (RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE)
     }

@@ -199,6 +199,35 @@ pub(crate) enum StageStep {
     Done(Box<proto::ResponseEnvelope>),
 }
 
+/// S2f r2 (5): what the target answers one coordinator `StreamEvent` on a C4 stream, whichever windowed operation (a
+/// stage or a fetch) that stream of the session is bound to; the acceptor sends it on that stream.
+#[derive(Debug)]
+pub(crate) enum PeerStep {
+    /// Send these EVENTs on the stream, in order; with `end` the last one carries END_STREAM and the operation is over.
+    Events {
+        /// The EVENTs (a stage's release and next grant; a fetch's posts, or its final `StreamEnd`); may be empty.
+        events: Vec<px::StreamEvent>,
+        /// The operation is over (a fetch's `StreamEnd`).
+        end: bool,
+    },
+    /// Send this terminal RESPONSE (END_STREAM): a stage's receipt, or a refusal with no body.
+    Done(Box<proto::ResponseEnvelope>),
+}
+
+/// S2f r2 (5): whether `r` is one of the two NON-terminal PEER answers, after which the stream stays open for its
+/// windows: a windowed stage's `StageAccepted` (S2b) and a fetch's `FetchAccepted` (S2f), each only with status OK.
+/// Every other answer of every PEER method is terminal (END_STREAM), as before.
+pub(crate) fn opens_windows(r: &proto::ResponseEnvelope) -> bool {
+    r.status == RpcStatus::Ok.to_wire()
+        && matches!(
+            r.body,
+            Some(
+                proto::response_envelope::Body::StageAccepted(_)
+                    | proto::response_envelope::Body::FetchAccepted(_)
+            )
+        )
+}
+
 /// What a peer stage needs of this node's data path.
 pub(crate) trait StageHost: Send + Sync {
     /// This node's pool holding `allocation`, which must be an allocation of `scope`'s namespace that takes writes
@@ -925,6 +954,29 @@ impl<H: StageHost> PeerTarget<H> {
                 );
                 StageStep::Done(Box::new(answer(status, code)))
             }
+        }
+    }
+
+    /// S2f r2 (5): one `StreamEvent` the coordinator sent on `stream` of `session`, routed to the windowed operation
+    /// that stream of THIS session opened: the session's fetch when it is on `stream` ([`PeerTarget::on_fetch_event`]),
+    /// else its windowed stage ([`PeerTarget::on_event`]). An event on a stream with neither, or of another session, is
+    /// refused by `on_event` and touches nothing (SEAM-09 INV-TR-28); each operation frees its own buffers and
+    /// reservation on its own paths (one release place each; `end_session` at the session's end).
+    pub(crate) async fn on_stream_event(
+        &self,
+        session: &mut PeerSession,
+        stream: u64,
+        ev: &px::StreamEvent,
+    ) -> PeerStep {
+        if session.fetching.as_ref().is_some_and(|f| f.is_on(stream)) {
+            return match self.on_fetch_event(session, stream, ev) {
+                fetch::FetchStep::Events { events, end } => PeerStep::Events { events, end },
+                fetch::FetchStep::Done(r) => PeerStep::Done(r),
+            };
+        }
+        match self.on_event(session, stream, ev).await {
+            StageStep::Events(events) => PeerStep::Events { events, end: false },
+            StageStep::Done(r) => PeerStep::Done(r),
         }
     }
 

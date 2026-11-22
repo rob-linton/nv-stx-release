@@ -193,6 +193,11 @@ pub(super) fn payload_of(len: usize, seed: u8) -> Vec<u8> {
 
 /// A token from the coordinator kernel's issuer for these records of [`COMMIT`] to [`ALLOC`] on [`NODE`].
 fn token_for(ids: &[u8]) -> Vec<u8> {
+    token_for_under(ids, &key())
+}
+
+/// [`token_for`] under the C4 session key `key`.
+pub(super) fn token_for_under(ids: &[u8], key: &SessionCapKey) -> Vec<u8> {
     let service = me();
     let ids: Vec<RecordId> = ids
         .iter()
@@ -223,7 +228,7 @@ fn token_for(ids: &[u8]) -> Vec<u8> {
             ttl_ms: None,
         },
         tid(0x99),
-        &key(),
+        key,
     )
     .unwrap()
     .token()
@@ -243,11 +248,20 @@ fn declared(n: u8, p: &[u8]) -> pp::StagedRecord {
 
 /// A windowed stage `stage` of records `n` with payloads `ps`.
 fn windowed_body(stage: u8, recs: &[(u8, &[u8])]) -> pp::StageProtected {
+    windowed_body_under(stage, recs, &key())
+}
+
+/// [`windowed_body`] with its token under the C4 session key `key`.
+pub(super) fn windowed_body_under(
+    stage: u8,
+    recs: &[(u8, &[u8])],
+    key: &SessionCapKey,
+) -> pp::StageProtected {
     let ids: Vec<u8> = recs.iter().map(|(n, _)| *n).collect();
     pp::StageProtected {
         stage_id: [stage; 16].to_vec(),
         records: recs.iter().map(|(n, p)| declared(*n, p)).collect(),
-        ..stage_body(token_for(&ids), ALLOC, 1)
+        ..stage_body(token_for_under(&ids, key), ALLOC, 1)
     }
 }
 
@@ -383,7 +397,7 @@ async fn stage_windowed(
     finish(b, w, s, &o, total).await
 }
 
-fn check_receipt(r: &proto::ResponseEnvelope, stage: u8, recs: &[(u8, &[u8])]) {
+pub(super) fn check_receipt(r: &proto::ResponseEnvelope, stage: u8, recs: &[(u8, &[u8])]) {
     let Some(Resp::StageReceipt(rc)) = &r.body else {
         panic!("a receipt: {r:?}");
     };
