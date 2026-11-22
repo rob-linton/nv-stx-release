@@ -24,6 +24,15 @@
 //! compression default for buckets created afterwards: [`NamespaceSecurityProfile::compression_default`]. A body
 //! without it is a profile written before the field and reads as `none`; a present one says exactly what its kind
 //! says. Absent, it is not written, so the bytes of every earlier profile are unchanged.
+//!
+//! (S4.9 slice 1; owner ruling of nv-stx, SEAM-02/SEAM-03, 22 November 2026) `defaults.dedup` (NamespaceDefaults field
+//! 3, the number the full v1 reserved for it) is the namespace's deduplication default for buckets created afterwards:
+//! [`NamespaceSecurityProfile::dedup_default`]. It mirrors field 2 exactly: absent reads as `none`, a present one says
+//! exactly what its kind says, an unknown kind or chunking is refused (never defaulted), and absent is not written, so
+//! the bytes of every earlier profile are unchanged. Old-writer rule (as S4.8 R1-R3): a binary that does not know
+//! field 3 refuses a body carrying it (the canonical re-encode check, R4) instead of dropping it, and a drop could only
+//! ever turn dedup off for buckets created afterwards, never on; a bucket created with dedup keeps the selection its
+//! BucketContext captured at creation.
 
 use std::str::FromStr;
 
@@ -31,10 +40,10 @@ use super::publication::{Body, at_most, bad, id};
 use crate::error::MdCodecError;
 use nv_stx_types::id::{KeyAuthorityId, PackageId, ReleaseId, SecurityDomainId};
 use nv_stx_types::profile::{
-    CanonicalSettings, CodecSelection, EncryptedProfile, EncryptionDefault, KeyAuthorityRef,
-    MetadataValueProtection, Selection,
+    CanonicalSettings, CodecSelection, DedupSelection, EncryptedProfile, EncryptionDefault,
+    KeyAuthorityRef, MetadataValueProtection, Selection,
 };
-use nv_stx_types::repr::ENCRYPTION_AES_256_GCM;
+use nv_stx_types::repr::{ENCRYPTION_AES_256_GCM, FIXED_SIZE_V1};
 use nv_stx_types::{ArtifactDigest, PayloadSuite, ProfileId, ProfileRef, ProviderRef, ReprTag};
 
 /// `schema_id` of the NamespaceSecurityProfile body (pilot allocation).
@@ -53,6 +62,10 @@ pub const MAX_SETTINGS_LEN: usize = 65_535;
 pub const COMPRESSION_KIND_NONE: u32 = 1;
 /// (S4.8 task 3) `CompressionDefault.kind`: a selected codec.
 pub const COMPRESSION_KIND_SELECTED: u32 = 2;
+/// (S4.9 slice 1) `DedupDefault.kind`: explicit `none`.
+pub const DEDUP_KIND_NONE: u32 = 1;
+/// (S4.9 slice 1) `DedupDefault.kind`: a selected deduplication pipeline.
+pub const DEDUP_KIND_SELECTED: u32 = 2;
 
 /// NamespaceSecurityProfile body, family `0xC0`, keyed `(profile_version)`.
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
@@ -71,7 +84,7 @@ pub struct NamespaceSecurityProfile {
     pub metadata_value_protection: Option<u32>,
 }
 
-/// The defaults for buckets created afterwards (SEAM-02 §3.9 `defaults`); dedup is reserved.
+/// The defaults for buckets created afterwards (SEAM-02 §3.9 `defaults`).
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 pub struct NamespaceDefaults {
     /// Absent: explicit `none`.
@@ -80,6 +93,26 @@ pub struct NamespaceDefaults {
     /// (S4.8 task 3) Absent: a profile written before the field, read as `none`; present: exactly as its kind says.
     #[prost(message, optional, tag = "2")]
     pub compression: Option<CompressionDefaultBody>,
+    /// (S4.9 slice 1) Absent: a profile written before the field, read as `none`; present: exactly as its kind says.
+    #[prost(message, optional, tag = "3")]
+    pub dedup: Option<DedupDefaultBody>,
+}
+
+/// (S4.9 slice 1) SEAM-02 `defaults.dedup`, a `Selection<DedupSelection>`: kind 1 `none` with nothing else, or kind 2
+/// with the provider release and the chunking it applies.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct DedupDefaultBody {
+    /// [`DEDUP_KIND_NONE`] or [`DEDUP_KIND_SELECTED`]; nothing else.
+    #[prost(uint32, tag = "1")]
+    pub kind: u32,
+    #[prost(message, optional, tag = "2")]
+    pub provider: Option<ProviderRefBody>,
+    /// A selectable chunking `ReprTag` code (SEAM-02 §3.11): `fixed-size` 0x0302 only.
+    #[prost(uint32, tag = "3")]
+    pub chunking_code: u32,
+    /// Its version: `fixed-size` defines version 1 only.
+    #[prost(uint32, tag = "4")]
+    pub chunking_version: u32,
 }
 
 /// (S4.8 task 3) SEAM-02 `defaults.compression`, a `Selection<CodecSelection>`: kind 1 `none` with nothing else, or
@@ -316,6 +349,69 @@ impl CompressionDefaultBody {
     }
 }
 
+impl DedupDefaultBody {
+    /// (S4.9 slice 1) The SEAM-02 selection; every rule of the body, no defaults.
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` for kind 0 or an unknown kind, a `none` carrying selection fields, a selected default
+    /// without its provider, a chunking SEAM-02 does not admit as selectable, or a chunking version it does not define.
+    pub fn selection(&self) -> Result<Selection<DedupSelection>, MdCodecError> {
+        match self.kind {
+            DEDUP_KIND_NONE => {
+                // SEAM-03 INV-MD-38: an explicit none carries no selection, never a half-written one
+                if self.provider.is_some() || self.chunking_code != 0 || self.chunking_version != 0
+                {
+                    return Err(bad("a dedup default of kind none carries selection fields"));
+                }
+                Ok(Selection::None)
+            }
+            DEDUP_KIND_SELECTED => {
+                let provider = self
+                    .provider
+                    .as_ref()
+                    .ok_or_else(|| bad("a selected dedup default has no provider"))?
+                    .provider_ref()?;
+                let chunking = ReprTag {
+                    code: u16_of(self.chunking_code, "chunking_code is above 0xFFFF")?,
+                    version: u16_of(self.chunking_version, "chunking_version is above 0xFFFF")?,
+                };
+                // SEAM-02 INV-DM-43: fixed-size defines version 1 only; an absent version (proto3 reads 0) or any
+                // other one is refused, never defaulted
+                if chunking.version != FIXED_SIZE_V1 {
+                    return Err(bad(
+                        "the dedup default's chunking_version is not 1 (fixed-size v1)",
+                    ));
+                }
+                // SEAM-02 INV-DM-43: only a selectable chunking; never a guessed form
+                let sel = DedupSelection::new(provider, chunking)
+                    .map_err(|_| bad("the dedup default's chunking is not selectable"))?;
+                Ok(Selection::Selected(sel))
+            }
+            // SEAM-03 INV-MD-38: kind 0 (unset) and unknown kinds are refused, never read as none
+            _ => Err(bad(
+                "the dedup default's kind is not 1 (none) or 2 (selected)",
+            )),
+        }
+    }
+
+    /// The body of `sel`, written explicitly (kind 1 for `none`).
+    #[must_use]
+    pub fn of(sel: &Selection<DedupSelection>) -> Self {
+        match sel {
+            Selection::None => Self {
+                kind: DEDUP_KIND_NONE,
+                ..Self::default()
+            },
+            Selection::Selected(d) => Self {
+                kind: DEDUP_KIND_SELECTED,
+                provider: Some(ProviderRefBody::of(d.provider())),
+                chunking_code: u32::from(d.chunking().code),
+                chunking_version: u32::from(d.chunking().version),
+            },
+        }
+    }
+}
+
 impl EncryptionDefaultBody {
     /// The SEAM-02 default and, when selected, its security domain; every rule of the body, no defaults.
     fn decode(&self) -> Result<(EncryptionDefault, Option<SecurityDomainId>), MdCodecError> {
@@ -424,13 +520,15 @@ pub fn decode_encryption_default(bytes: &[u8]) -> Result<EncryptionDefaultBody, 
 
 /// (S4.8 task 3) What one forwarded `metadata.namespace_security_profile.update` asks of the namespace's next profile
 /// version: its encryption default, and its compression default or `None` to keep the stored one (SEAM-17 INV-MGT-20:
-/// a PATCH keeps what it omits).
+/// a PATCH keeps what it omits). (S4.9 slice 1) Likewise its dedup default, or `None` to keep the stored one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DefaultsUpdate {
     /// The encryption default, always named.
     pub encryption: EncryptionDefaultBody,
     /// The compression default; `None` keeps the stored profile's.
     pub compression: Option<CompressionDefaultBody>,
+    /// (S4.9 slice 1) The dedup default; `None` keeps the stored profile's.
+    pub dedup: Option<DedupDefaultBody>,
 }
 
 impl From<EncryptionDefaultBody> for DefaultsUpdate {
@@ -439,22 +537,25 @@ impl From<EncryptionDefaultBody> for DefaultsUpdate {
         Self {
             encryption,
             compression: None,
+            dedup: None,
         }
     }
 }
 
 impl DefaultsUpdate {
-    /// The forwarded body: an update naming no compression is exactly the encryption default's encoding (the form
-    /// before S4.8 task 3, byte for byte), one naming it is a [`NamespaceDefaults`] with both fields present.
+    /// The forwarded body: an update naming neither compression nor dedup is exactly the encryption default's encoding
+    /// (the form before S4.8 task 3, byte for byte); one naming either is a [`NamespaceDefaults`] with its encryption
+    /// and each default it names present (an update naming compression only keeps the bytes it had before S4.9).
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        match &self.compression {
-            None => prost::Message::encode_to_vec(&self.encryption),
-            Some(c) => prost::Message::encode_to_vec(&NamespaceDefaults {
-                encryption: Some(self.encryption.clone()),
-                compression: Some(c.clone()),
-            }),
+        if self.compression.is_none() && self.dedup.is_none() {
+            return prost::Message::encode_to_vec(&self.encryption);
         }
+        prost::Message::encode_to_vec(&NamespaceDefaults {
+            encryption: Some(self.encryption.clone()),
+            compression: self.compression.clone(),
+            dedup: self.dedup.clone(),
+        })
     }
 }
 
@@ -465,7 +566,7 @@ impl DefaultsUpdate {
 ///
 /// # Errors
 /// `MD_VALUE_MALFORMED` for bytes that decode as neither form, are not canonical, carry a [`NamespaceDefaults`] without
-/// both fields, or break a rule of either default.
+/// its encryption or naming neither a compression nor a dedup default, or break a rule of any default.
 pub fn decode_defaults_update(bytes: &[u8]) -> Result<DefaultsUpdate, MdCodecError> {
     if <EncryptionDefaultBody as prost::Message>::decode(bytes).is_ok() {
         return decode_encryption_default(bytes).map(DefaultsUpdate::from);
@@ -476,17 +577,26 @@ pub fn decode_defaults_update(bytes: &[u8]) -> Result<DefaultsUpdate, MdCodecErr
     if prost::Message::encode_to_vec(&d) != bytes {
         return Err(bad("defaults update is not in canonical form"));
     }
-    // an update without compression has one form only, the encryption default's own
-    let (Some(encryption), Some(compression)) = (d.encryption, d.compression) else {
-        return Err(bad(
-            "a defaults update does not name both its encryption and its compression",
-        ));
+    // an update naming neither compression nor dedup has one form only, the encryption default's own
+    let Some(encryption) = d.encryption else {
+        return Err(bad("a defaults update does not name its encryption"));
     };
+    if d.compression.is_none() && d.dedup.is_none() {
+        return Err(bad(
+            "a defaults update in the NamespaceDefaults form names neither compression nor dedup",
+        ));
+    }
     encryption.decode()?;
-    compression.selection()?;
+    if let Some(c) = &d.compression {
+        c.selection()?;
+    }
+    if let Some(x) = &d.dedup {
+        x.selection()?;
+    }
     Ok(DefaultsUpdate {
         encryption,
-        compression: Some(compression),
+        compression: d.compression,
+        dedup: d.dedup,
     })
 }
 
@@ -512,6 +622,31 @@ impl NamespaceSecurityProfile {
     pub fn with_compression(mut self, compression: Option<CompressionDefaultBody>) -> Self {
         if let Some(d) = self.defaults.as_mut() {
             d.compression = compression;
+        }
+        self
+    }
+
+    /// (S4.9 slice 1) The namespace's default bucket deduplication: a body written before field 3 reads as `none`.
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` for a profile without defaults or a present dedup default its rules refuse.
+    pub fn dedup_default(&self) -> Result<Selection<DedupSelection>, MdCodecError> {
+        let d = self
+            .defaults
+            .as_ref()
+            .ok_or_else(|| bad("namespace security profile has no defaults"))?;
+        match &d.dedup {
+            // per SEAM-02 explicit-none rule (owner ruling of nv-stx, 22 Nov): absent only on profiles written before the field, none
+            None => Ok(Selection::None),
+            Some(x) => x.selection(),
+        }
+    }
+
+    /// (S4.9 slice 1) This profile with `dedup` as its dedup default (`None`: not written, read as none).
+    #[must_use]
+    pub fn with_dedup(mut self, dedup: Option<DedupDefaultBody>) -> Self {
+        if let Some(d) = self.defaults.as_mut() {
+            d.dedup = dedup;
         }
         self
     }
@@ -564,6 +699,7 @@ impl NamespaceSecurityProfile {
             defaults: Some(NamespaceDefaults {
                 encryption,
                 compression: None,
+                dedup: None,
             }),
             metadata_value_protection: Some(u32::from(protection.code())),
         }
@@ -599,6 +735,7 @@ impl Body for NamespaceSecurityProfile {
         }
         self.value_protection_selection()?;
         self.compression_default()?;
+        self.dedup_default()?;
         self.encryption_default().map(|_| ())
     }
 }

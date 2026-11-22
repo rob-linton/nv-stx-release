@@ -41,6 +41,11 @@
 //!   host links statically ([`admit_compression`]: `EXT_PROVIDER_MISSING` for any other provider, `ERR_UNSUPPORTED`
 //!   for another codec of it), and a version selecting both compression and encryption is refused `ERR_UNSUPPORTED`;
 //!   both before anything is written.
+//! - **Dedup default** (S4.9 slice 1; owner ruling of nv-stx, SEAM-02/SEAM-03, 22 November 2026). The same rules for
+//!   NamespaceDefaults field 3: named, written explicitly; not named, the stored one kept (SEAM-17 INV-MGT-20); a
+//!   named selection admitted only as the built-in CP-009 with fixed-size v1 ([`admit_dedup`]); a version selecting
+//!   dedup together with compression or encryption refused `ERR_UNSUPPORTED` (slice 1). S4.8 R1-R3 old-writer rule: a
+//!   binary that does not know field 3 cannot turn dedup on, and a bucket keeps the selection it was created with.
 
 use nv_stx_errors::{ErrorCode, NvStxError, auz, err, ext, md};
 use nv_stx_metadata::authority::{
@@ -57,8 +62,9 @@ use nv_stx_metadata::records::tenant_record::{TENANT_ACTIVE, TenantRecord};
 use nv_stx_types::error::DomainError;
 use nv_stx_types::id::PrincipalId;
 use nv_stx_types::profile::{
-    BUILTIN_CP010_CODEC, BUILTIN_CP010_PROVIDER, CodecSelection, EncryptionDefault,
-    MetadataValueProtection, Selection, TrustClass,
+    BUILTIN_CP009_CHUNKING, BUILTIN_CP009_PROVIDER, BUILTIN_CP010_CODEC, BUILTIN_CP010_PROVIDER,
+    CodecSelection, DedupSelection, EncryptionDefault, MetadataValueProtection, Selection,
+    TrustClass,
 };
 
 /// (S4.8 task 3) Whether a namespace may name `selection` as its compression default: `none` always; a selected codec
@@ -89,6 +95,36 @@ pub fn admit_compression(selection: &Selection<CodecSelection>) -> Result<(), Md
             codec = c.codec().code,
             version = c.codec().version,
             "namespace profile write refused: the built-in compression provider does not write this codec"
+        );
+        return Err(NvStxError::builder(err::ERR_UNSUPPORTED).build());
+    }
+    Ok(())
+}
+
+/// (S4.9 slice 1) Whether a namespace may name `selection` as its dedup default: `none` always; a selected pipeline
+/// only if it is the release of CP-009 the host links statically, applying the chunking it applies (fixed-size v1).
+///
+/// [DESIGN] interim, as [`admit_compression`]: until the admission set (0xC0 field 11) is written the allowlist is
+/// this one built-in reference. Storage also refuses it in a build that does not link CP-009 (`scc_metadata`), and its
+/// write path checks the bucket's selection against the same constants again before fingerprinting a record.
+///
+/// # Errors
+/// `EXT_PROVIDER_MISSING` for any other provider release; `ERR_UNSUPPORTED` for the built-in release with another
+/// chunking.
+pub fn admit_dedup(selection: &Selection<DedupSelection>) -> Result<(), MdError> {
+    let Selection::Selected(d) = selection else {
+        return Ok(());
+    };
+    // SEAM-02 INV-DM-16: a selected provider that is not installed is refused, never written as if it were
+    if d.provider() != &BUILTIN_CP009_PROVIDER {
+        tracing::info!("namespace profile write refused: the dedup provider is not installed");
+        return Err(NvStxError::builder(ext::EXT_PROVIDER_MISSING).build());
+    }
+    if d.chunking() != BUILTIN_CP009_CHUNKING {
+        tracing::info!(
+            chunking = d.chunking().code,
+            version = d.chunking().version,
+            "namespace profile write refused: the built-in dedup provider does not apply this chunking"
         );
         return Err(NvStxError::builder(err::ERR_UNSUPPORTED).build());
     }
@@ -231,6 +267,8 @@ impl<F: FnOnce(u64, u64) -> Result<(OutboxEventDraft, [u8; 16]), MdError> + Send
 /// - `MD_VALUE_MALFORMED`: `defaults` fails the record's checks, or a stored row fails its read; nothing is written.
 /// - (S4.8 task 3, [`admit_compression`]) `EXT_PROVIDER_MISSING` / `ERR_UNSUPPORTED` for a compression selection the
 ///   host does not link; `ERR_UNSUPPORTED` for a version selecting compression and encryption; nothing is written.
+/// - (S4.9 slice 1, [`admit_dedup`]) the same for a dedup selection; `ERR_UNSUPPORTED` for a version selecting dedup
+///   with compression or encryption; nothing is written.
 /// - (S4.15 MV-b, [`next_protection`]) `DM_IMMUTABLE` for a `protection` selection that changes the stored one;
 ///   `DM_PROFILE_UNSUPPORTED` for sealing under the confidential class; nothing is written.
 /// - the audit closure's refusal; `emit`'s (`MD_KEY_MALFORMED` for a partition outside the scope's); nothing written.
@@ -589,11 +627,13 @@ struct NextProfile {
 
 /// (S4.8 task 3) The next version's body: `defaults`' encryption, its compression or (`None`) the stored profile's, and
 /// `protection`. A named compression selection must pass [`admit_compression`]; a body selecting both compression and
-/// encryption is refused; the body passes the record's own rules. All before anything is written.
+/// encryption is refused; the body passes the record's own rules. All before anything is written. (S4.9 slice 1)
+/// Likewise its dedup default or (`None`) the stored profile's: a named selection must pass [`admit_dedup`], and a
+/// body selecting dedup together with compression or with encryption is refused.
 ///
 /// # Errors
-/// [`admit_compression`]'s; `ERR_UNSUPPORTED` for compression with encryption; `MD_VALUE_MALFORMED` for a body the
-/// record's rules refuse.
+/// [`admit_compression`]'s and [`admit_dedup`]'s; `ERR_UNSUPPORTED` for compression with encryption, or dedup with
+/// either; `MD_VALUE_MALFORMED` for a body the record's rules refuse.
 pub fn next_profile(
     stored: Option<&NamespaceSecurityProfile>,
     version: u64,
@@ -603,9 +643,13 @@ pub fn next_profile(
     let DefaultsUpdate {
         encryption,
         compression,
+        dedup,
     } = defaults;
     if let Some(c) = &compression {
         admit_compression(&c.selection().map_err(MdError::from)?)?;
+    }
+    if let Some(d) = &dedup {
+        admit_dedup(&d.selection().map_err(MdError::from)?)?;
     }
     // SEAM-17 INV-MGT-20: a PATCH keeps what it omits; a profile written before the field keeps it absent (none)
     let compression = compression.or_else(|| {
@@ -613,17 +657,36 @@ pub fn next_profile(
             .and_then(|p| p.defaults.as_ref())
             .and_then(|d| d.compression.clone())
     });
+    // SEAM-17 INV-MGT-20: (S4.9 slice 1) the same for the dedup default
+    let dedup = dedup.or_else(|| {
+        stored
+            .and_then(|p| p.defaults.as_ref())
+            .and_then(|d| d.dedup.clone())
+    });
     let row = NamespaceSecurityProfile::new(version, Some(encryption), protection)
-        .with_compression(compression);
+        .with_compression(compression)
+        .with_dedup(dedup);
     // fail closed before any write: the defaults must decode as the record's reader will (nv-stx5 condition 7)
     let (encryption, _) = row.encryption_default().map_err(MdError::from)?;
     let compression = row.compression_default().map_err(MdError::from)?;
+    let dedup = row.dedup_default().map_err(MdError::from)?;
     // SEAM-05 INV-IO-09: no write path compresses an encrypted bucket's records yet, so no default selects both
     if matches!(compression, Selection::Selected(_))
         && !matches!(encryption, EncryptionDefault::None)
     {
         tracing::info!(
             "namespace profile write refused: compression and encryption are selected together"
+        );
+        return Err(NvStxError::builder(err::ERR_UNSUPPORTED).build());
+    }
+    // SEAM-05 INV-IO-09: (S4.9 slice 1) no write path deduplicates a compressed or an encrypted bucket's records yet
+    // (slices 3), so no default selects dedup with either; kept defaults count as much as named ones
+    if matches!(dedup, Selection::Selected(_))
+        && (matches!(compression, Selection::Selected(_))
+            || !matches!(encryption, EncryptionDefault::None))
+    {
+        tracing::info!(
+            "namespace profile write refused: dedup is selected together with compression or encryption"
         );
         return Err(NvStxError::builder(err::ERR_UNSUPPORTED).build());
     }

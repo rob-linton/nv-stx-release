@@ -22,12 +22,18 @@
 //!    codec in text form). Absent, the stored one is kept. A selected provider is compared with the one release the
 //!    host links statically: any other is `EXT_PROVIDER_MISSING`, another codec of it `ERR_UNSUPPORTED`, nothing
 //!    forwarded; CP-019's writer and storage (against its build) check it again.
+//!    (S4.9 slice 1; owner ruling of nv-stx3, SEAM-17, 22 November 2026) An optional `dedup_default` names the
+//!    namespace's dedup default the same way: `{"kind": "none"}`, or `{"kind": "selected", "provider": {...},
+//!    "chunking": "fixed-size", "chunking_version": 1}`. Absent, the stored one is kept (INV-MGT-20). Any provider
+//!    release but the built-in CP-009 is `EXT_PROVIDER_MISSING`, another chunking version of it `ERR_UNSUPPORTED`, a
+//!    malformed one `MGT_FIELD_INVALID`; nothing forwarded. Dedup together with compression or encryption is CP-019's
+//!    refusal (`ERR_UNSUPPORTED`), which also sees the stored defaults.
 //! 5. The inner request carries the same `request_id`, chain, `If-Match`, deadline and fields 4, 9 and 14 (which the
 //!    agent checks byte for byte against the open dispatch), and the default as SEAM-03's own `EncryptionDefaultBody`
 //!    encoding (checked by the codec CP-019 decodes with).
 //!
 //! CP-019's 200 becomes the public view `{"namespace_id", "encryption_default", "revision"}` (plus
-//! `compression_default: {"kind"}` when the request named one) with the ETag (the
+//! `compression_default: {"kind"}` and `dedup_default: {"kind"}` when the request named them) with the ETag (the
 //! agent renders it quoted) and CP-019's `audit_ref` unchanged; a 200 without this namespace's T1 audit reference
 //! (the audit row CP-019 writes in the same transaction; INV-MGT-12) is `ERR_OUTCOME_UNKNOWN`, never a success; so is
 //! CP-019's ambiguous commit (`MD_AMBIGUOUS_COMMIT`, whose `commit` reconcile is operator-only), reconciled by the key
@@ -38,14 +44,15 @@
 
 use nv_stx_errors::ErrorCode;
 use nv_stx_metadata::records::namespace_security_profile::{
-    COMPRESSION_KIND_NONE, CompressionDefaultBody, DefaultsUpdate, ENCRYPTION_KIND_NONE,
-    EncryptionDefaultBody,
+    COMPRESSION_KIND_NONE, CompressionDefaultBody, DEDUP_KIND_NONE, DedupDefaultBody,
+    DefaultsUpdate, ENCRYPTION_KIND_NONE, EncryptionDefaultBody,
 };
 use nv_stx_mgmt_api::dispatch::{self, DispatchRequest, DispatchResponse, ScopeKind, ScopeRef};
 use nv_stx_types::id::{PackageId, ReleaseId};
 use nv_stx_types::principal::{AuthorityScope, PrincipalContext};
 use nv_stx_types::profile::{
-    BUILTIN_CP010_CODEC, BUILTIN_CP010_PROVIDER, CodecSelection, Selection,
+    BUILTIN_CP009_CHUNKING, BUILTIN_CP009_PROVIDER, BUILTIN_CP010_CODEC, BUILTIN_CP010_PROVIDER,
+    CodecSelection, DedupSelection, Selection,
 };
 use nv_stx_types::{ArtifactDigest, ProviderRef, ReprTag};
 use serde::Deserialize;
@@ -105,7 +112,27 @@ struct UpdateBody {
     /// (S4.8 task 3) Absent: the namespace keeps its compression default (SEAM-17 INV-MGT-20).
     #[serde(default)]
     compression_default: Option<CompressionBody>,
+    /// (S4.9 slice 1) Absent: the namespace keeps its dedup default (SEAM-17 INV-MGT-20).
+    #[serde(default)]
+    dedup_default: Option<DedupBody>,
 }
+
+/// (S4.9 slice 1) `{"kind": "none"}`, or `{"kind": "selected", "provider": {...}, "chunking": "fixed-size",
+/// "chunking_version": 1}`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DedupBody {
+    kind: String,
+    #[serde(default)]
+    provider: Option<ProviderBody>,
+    #[serde(default)]
+    chunking: Option<String>,
+    #[serde(default)]
+    chunking_version: Option<u16>,
+}
+
+/// The JSON name of each selectable chunking (SEAM-02 §3.11).
+const CHUNKING_FIXED_SIZE: &str = "fixed-size";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -143,6 +170,60 @@ const CODEC_LZ4: &str = "lz4";
 struct Asked {
     encryption: EncryptionDefaultBody,
     compression: Option<CompressionDefaultBody>,
+    /// (S4.9 slice 1) `None`: the body named none, so the stored one is kept.
+    dedup: Option<DedupDefaultBody>,
+}
+
+/// The SEAM-02 `ProviderRef` of `p`'s text forms; `MGT_FIELD_INVALID` for an ID or digest not in its text form.
+fn provider_of(p: &ProviderBody) -> Result<ProviderRef, ErrorCode> {
+    use std::str::FromStr;
+    let invalid = nv_stx_errors::mgt::MGT_FIELD_INVALID;
+    Ok(ProviderRef {
+        package: PackageId::from_str(&p.package).map_err(|_| invalid)?,
+        release: ReleaseId::from_str(&p.release).map_err(|_| invalid)?,
+        release_digest: ArtifactDigest::from_str(&p.release_digest).map_err(|_| invalid)?,
+    })
+}
+
+/// (S4.9 slice 1; owner ruling of nv-stx3, SEAM-17, 22 November 2026) The dedup default the body names, as SEAM-03's
+/// `DedupDefaultBody`.
+///
+/// # Errors
+/// - `MGT_FIELD_INVALID` for anything but the two shapes: an unknown kind, a `none` with selection members, a
+///   `selected` missing one, an ID or digest not in its text form, a chunking name not in SEAM-02 §3.11.
+/// - `EXT_PROVIDER_MISSING` for any provider release but the one the host links statically: nothing is forwarded.
+/// - `ERR_UNSUPPORTED` for another chunking version of that release.
+fn dedup_of(d: &DedupBody) -> Result<DedupDefaultBody, ErrorCode> {
+    let invalid = nv_stx_errors::mgt::MGT_FIELD_INVALID;
+    match (
+        d.kind.as_str(),
+        &d.provider,
+        &d.chunking,
+        d.chunking_version,
+    ) {
+        ("none", None, None, None) => Ok(DedupDefaultBody::of(&Selection::None)),
+        ("selected", Some(p), Some(chunking), Some(version)) => {
+            let provider = provider_of(p)?;
+            let code = match chunking.as_str() {
+                CHUNKING_FIXED_SIZE => nv_stx_types::repr::CHUNKING_FIXED_SIZE,
+                _ => return Err(invalid),
+            };
+            // SEAM-02 INV-DM-43: only a selectable chunking, never a guessed form
+            let sel =
+                DedupSelection::new(provider, ReprTag { code, version }).map_err(|_| invalid)?;
+            // [DESIGN] interim, as for compression: the allowlist is the one release of CP-009 the host links
+            // statically; CP-019's writer and storage check it again, storage also against its build
+            if sel.provider() != &BUILTIN_CP009_PROVIDER {
+                tracing::info!("cp-023: dedup default refused: the provider is not installed");
+                return Err(nv_stx_errors::ext::EXT_PROVIDER_MISSING);
+            }
+            if sel.chunking() != BUILTIN_CP009_CHUNKING {
+                return Err(nv_stx_errors::err::ERR_UNSUPPORTED);
+            }
+            Ok(DedupDefaultBody::of(&Selection::Selected(sel)))
+        }
+        _ => Err(invalid),
+    }
 }
 
 /// (S4.8 task 3; owner rulings R1 of nv-stx, SEAM-02, and nv-stx6, SEAM-16, 19 November 2026) The compression default
@@ -155,16 +236,11 @@ struct Asked {
 /// - `EXT_PROVIDER_MISSING` for any provider release but the one the host links statically: nothing is forwarded.
 /// - `ERR_UNSUPPORTED` for another codec of that release.
 fn compression_of(c: &CompressionBody) -> Result<CompressionDefaultBody, ErrorCode> {
-    use std::str::FromStr;
     let invalid = nv_stx_errors::mgt::MGT_FIELD_INVALID;
     match (c.kind.as_str(), &c.provider, &c.codec, c.codec_version) {
         ("none", None, None, None) => Ok(CompressionDefaultBody::of(&Selection::None)),
         ("selected", Some(p), Some(codec), Some(version)) => {
-            let provider = ProviderRef {
-                package: PackageId::from_str(&p.package).map_err(|_| invalid)?,
-                release: ReleaseId::from_str(&p.release).map_err(|_| invalid)?,
-                release_digest: ArtifactDigest::from_str(&p.release_digest).map_err(|_| invalid)?,
-            };
+            let provider = provider_of(p)?;
             let code = match codec.as_str() {
                 CODEC_LZ4 => nv_stx_types::repr::COMPRESSION_LZ4,
                 _ => return Err(invalid),
@@ -223,9 +299,11 @@ fn default_of(body: &[u8]) -> Result<Asked, ErrorCode> {
         .as_ref()
         .map(compression_of)
         .transpose()?;
+    let dedup = b.dedup_default.as_ref().map(dedup_of).transpose()?;
     Ok(Asked {
         encryption,
         compression,
+        dedup,
     })
 }
 
@@ -265,6 +343,13 @@ pub(crate) fn outcome_unknown(r: &DispatchResponse) -> bool {
         .is_ok_and(|p| p.get("effect").and_then(serde_json::Value::as_str) == Some("unknown"))
 }
 
+/// The kinds the answer echoes: each default's, when the request named it.
+#[derive(Clone, Copy, Default)]
+struct Echo {
+    compression: Option<&'static str>,
+    dedup: Option<&'static str>,
+}
+
 /// The public answer to CP-019's (SEAM-17 §3.4, nv-stx's ruling of 13 November 2026): a 200 becomes
 /// `{"namespace_id", "encryption_default", "revision"}` with the revision as a JSON decimal string and the ETag. A
 /// refusal whose outcome is unknown (`MD_AMBIGUOUS_COMMIT`) becomes `ERR_OUTCOME_UNKNOWN` reconciled by the key
@@ -276,7 +361,7 @@ fn answer(
     target: &ProfileTarget,
     id: &[u8; 16],
     key_fingerprint: &[u8; 8],
-    compression_kind: Option<&str>,
+    echo: Echo,
 ) -> DispatchResponse {
     if r.status != 200 {
         // SEAM-20 INV-ERR-13: an unknown effect names what the caller reconciles by: its own idempotency record (the
@@ -309,12 +394,16 @@ fn answer(
         "encryption_default": {"kind": "none"},
         "revision": revision.to_string(),
     });
-    // (S4.8 task 3) the compression default this version was written with, when the request named it
-    if let (Some(kind), Some(o)) = (compression_kind, body.as_object_mut()) {
-        o.insert(
-            "compression_default".into(),
-            serde_json::json!({ "kind": kind }),
-        );
+    // (S4.8 task 3, S4.9 slice 1) the compression and dedup defaults this version was written with, when named
+    if let Some(o) = body.as_object_mut() {
+        for (name, kind) in [
+            ("compression_default", echo.compression),
+            ("dedup_default", echo.dedup),
+        ] {
+            if let Some(kind) = kind {
+                o.insert(name.into(), serde_json::json!({ "kind": kind }));
+            }
+        }
     }
     DispatchResponse {
         status: 200,
@@ -397,21 +486,23 @@ pub fn update(
     let Asked {
         encryption,
         compression,
+        dedup,
     } = match default_of(&request.body) {
         Ok(d) => d,
         Err(code) => return refuse(code, &id),
     };
-    // the kind the answer echoes, when the body named one
-    let compression_kind = compression.as_ref().map(|c| {
-        if c.kind == COMPRESSION_KIND_NONE {
-            "none"
-        } else {
-            "selected"
-        }
-    });
+    // the kinds the answer echoes, when the body named them
+    let kind_of = |none: bool| if none { "none" } else { "selected" };
+    let echo = Echo {
+        compression: compression
+            .as_ref()
+            .map(|c| kind_of(c.kind == COMPRESSION_KIND_NONE)),
+        dedup: dedup.as_ref().map(|d| kind_of(d.kind == DEDUP_KIND_NONE)),
+    };
     let default = DefaultsUpdate {
         encryption,
         compression,
+        dedup,
     };
     // The SEAM-16 §3.19.5 inner hop (KMS 2e (ii-a2)): fields 4, 9 and 14 are copied from the open dispatch as-is; the
     // agent compares them byte for byte with its own record of that dispatch and closes the session on any
@@ -431,7 +522,7 @@ pub fn update(
         ..DispatchRequest::default()
     };
     match forward.forward(&inner) {
-        Forwarded::Answered(r) => answer(r, &target, &id, key_fingerprint, compression_kind),
+        Forwarded::Answered(r) => answer(r, &target, &id, key_fingerprint, echo),
         Forwarded::NotSent => {
             tracing::warn!("cp-023: security-profile update not forwarded; nothing committed");
             refuse(nv_stx_errors::err::ERR_DEPENDENCY_UNAVAILABLE, &id)

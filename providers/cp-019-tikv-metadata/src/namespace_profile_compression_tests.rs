@@ -48,6 +48,7 @@ fn with_compression(c: CompressionDefaultBody) -> DefaultsUpdate {
     DefaultsUpdate {
         encryption: none_encryption(),
         compression: Some(c),
+        dedup: None,
     }
 }
 
