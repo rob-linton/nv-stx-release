@@ -923,6 +923,13 @@ fn schema_ids_match_the_generated_registry() {
             "JobIdempotencyEntry",
         ),
         ns(0x90, 0x1201, "AuditBatch"),
+        // S4.10a (nv-stx's SEAM-02/SEAM-03 ruling of 22 November 2026, Q1): the BucketEncryptionProfile body, SEAM-02's
+        // DM-CBE bytes verbatim under SEAM-02's high byte, from its code constant
+        ns(
+            0xC1,
+            nv_stx_metadata::records::bucket_encryption_profile::BUCKET_ENCRYPTION_PROFILE_SCHEMA_ID,
+            "BucketEncryptionProfile",
+        ),
         // S5.8 slice 1 (SEAM-03 owner's ruling of 15 November 2026, item 1): the infrastructure IngressGroup body
         // (schemas/records/ingress-group.v1.proto), from its code constant
         (
@@ -983,7 +990,8 @@ fn schema_ids_match_the_generated_registry() {
         let ok = r.2 >> 8 == 0x03
             || (r.2 >> 8 == 0x04 && matches!(r.1, 0x20 | 0x25))
             || (r.2 >> 8 == 0x12 && r.1 == 0x90)
-            || (r.2 >> 8 == 0x0E && matches!(r.1, 0x06 | 0x43));
+            || (r.2 >> 8 == 0x0E && matches!(r.1, 0x06 | 0x43))
+            || (r.2 >> 8 == 0x02 && r.0 == "namespace" && r.1 == 0xC1);
         assert!(ok, "schema_id 0x{:04X} for family 0x{:02X}", r.2, r.1);
     }
 }
