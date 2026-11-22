@@ -543,8 +543,8 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
     // show and set), the S2.19 slice 16 verbs (system time-policy show|set, bucket integrity show|set, namespace
     // backup-policies create|show|verify), the S2.19 slice C18 verbs (user create, namespace keys list|show, racks
     // sessions create), the S2.19 slice C19 verbs (tenant create, namespace restores create|show|abort, bucket
-    // plugin-bindings config options), `api call` of a cluster row, and the login that gives their session and the
-    // logout that ends it; anything else at cluster
+    // plugin-bindings config options), `bucket ownership transfer` (the S4.19 gap), `api call` of a cluster row, and
+    // the login that gives their session and the logout that ends it; anything else at cluster
     // authority is refused here, before any connection
     if authority == Authority::Console {
         return console_invocation(&rest, &opts, profile, env);
@@ -578,6 +578,7 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
                 ]
                 | ["system", "time-policy", ..]
                 | ["bucket", "integrity", ..]
+                | ["bucket", "ownership", "transfer"]
                 | ["tenant", "plugin-installations", ..]
                 | ["tenant" | "namespace" | "bucket" | "user", "show" | "list"]
                 | ["tenant" | "namespace" | "user", "limits", "show" | "set"]
@@ -634,6 +635,7 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
             | remote::Command::TimePolicySet { .. }
             | remote::Command::BucketIntegrityShow { .. }
             | remote::Command::BucketIntegritySet { .. }
+            | remote::Command::BucketOwnershipTransfer { .. }
             | remote::Command::BackupPolicyCreate { .. }
             | remote::Command::BackupPolicyShow { .. }
             | remote::Command::BackupPolicyVerify { .. }
@@ -689,6 +691,7 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
             | remote::Command::TimePolicySet { .. }
             | remote::Command::BucketIntegrityShow { .. }
             | remote::Command::BucketIntegritySet { .. }
+            | remote::Command::BucketOwnershipTransfer { .. }
             | remote::Command::BackupPolicyCreate { .. }
             | remote::Command::BackupPolicyShow { .. }
             | remote::Command::BackupPolicyVerify { .. }

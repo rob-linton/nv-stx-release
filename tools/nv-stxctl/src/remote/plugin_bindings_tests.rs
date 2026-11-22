@@ -414,8 +414,8 @@ fn s219_slice15_bad_ids_missing_options_and_foreign_options_are_refused() {
     // and these verbs' options stay off the verbs that had them before
     refused(
         &["metrics", "--namespace", NS, "--bucket-id", BK],
-        "--bucket-id belongs to `index list`, `bucket versions`, `bucket show`, `bucket integrity show|set` and the \
-         `bucket plugin-bindings` verbs only",
+        "--bucket-id belongs to `index list`, `bucket versions`, `bucket show`, `bucket integrity show|set`, `bucket \
+         ownership transfer` and the `bucket plugin-bindings` verbs only",
     );
     refused(
         &["bucket", "list", "--namespace", NS, "--file", "/b"],

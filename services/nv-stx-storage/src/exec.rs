@@ -180,6 +180,9 @@ pub(crate) mod requested_event;
 // OutboxScan probe and the FeedDelivery scope of one page); data-path with the committed feed it serves (P3b-2 S4)
 #[cfg(feature = "data-path")]
 pub(crate) mod outbox_scan;
+// S4.32 S6r: the lost-rows census (one owner node, per namespace, read only; a monitoring signal only)
+#[cfg(feature = "data-path")]
+pub(crate) mod lost_rows;
 // bucket ops PR2b: admission of a CreateBucket Dispatch (SEAM-08 TargetIdentity::Bucket, SEAM-14 kind 13)
 pub(crate) mod bucket;
 // S4.6 writer locks: admission of a WriterLock Dispatch (SEAM-08 tag 11, SEAM-14 kind 15) and the lock-token key
