@@ -1027,3 +1027,215 @@ fn s219_plan13_config_apply_dry_run_is_refused_before_any_connection() {
     assert_eq!(reqs.len(), 1);
     assert!(reqs[0].starts_with(b"POST /v1/system/config/apply HTTP/1.1\r\n"));
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// config apply --merge (CP-001 / S4.23 T2 (b) P1)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The `[webhook_egress]` table a merge file carries.
+fn webhook_egress() -> Value {
+    json!({
+        "webhook_trust_anchors": "/var/lib/nv-stx/services/storage/webhook/hooks-ca.pem",
+        "webhook_destination": [{
+            "name": "hooks",
+            "url": "https://hooks.example.com/in",
+            "key_file": "/var/lib/nv-stx/services/storage/webhook/hooks.key",
+            "namespace": "ns_00000000000000000000000001",
+        }],
+    })
+}
+
+/// A `GET /v1/system/config` answer at `generation` with `desired` (the members the merge reads, plus one it ignores).
+fn config_view(generation: u64, desired: &Value) -> String {
+    json!({"node_id": "nd_x", "generation": generation.to_string(), "desired": desired}).to_string()
+}
+
+/// `config apply --merge <file>` words, plus `more`.
+fn merge_words<'a>(bed: &'a Bed, more: &[&'a str]) -> Vec<&'a str> {
+    let mut w = vec!["config", "apply", "--merge", bed.file.as_str()];
+    w.extend_from_slice(more);
+    w
+}
+
+/// The apply request's `If-Match` and its body as JSON.
+fn merged_write(req: &[u8]) -> (String, Value) {
+    let (head, body) = split(req);
+    assert!(
+        head.starts_with("POST /v1/system/config/apply HTTP/1.1\r\n"),
+        "{head}"
+    );
+    (
+        header(&head, "if-match").unwrap().to_owned(),
+        serde_json::from_slice(&body).unwrap(),
+    )
+}
+
+/// ALLOW, survival (the operator's ruling: the install flow reads, merges and applies): the node's document holds
+/// storage values unrelated to the webhook (`listener`, `plugins`) and a kms entry; the merge file holds only storage's
+/// `[webhook_egress]`. The one write is under the generation read and holds every unrelated value and the kms entry
+/// unchanged, in their order, plus the webhook table; the read is a GET of /v1/system/config.
+#[test]
+fn p1_config_apply_merge_keeps_unrelated_values_and_roles() {
+    let file = json!({"services": [{"service": "storage", "values": {"webhook_egress": webhook_egress()}}]});
+    let bed = Bed::new("merge-survive", &file.to_string());
+    let current = json!({"services": [
+        {"service": "storage", "values": {"listener": {"port": 9000, "tls": true}, "plugins": {"dir": "/p"}}},
+        {"service": "kms", "values": {"state_dir": "/s"}},
+    ]});
+    let (code, out, err, reqs) = bed.run(
+        vec![
+            Some((200, config_view(3, &current))),
+            Some((
+                200,
+                "{\"generation\":\"4\",\"services\":[\"storage\",\"kms\"]}".to_owned(),
+            )),
+            Some((200, "{}".to_owned())),
+        ],
+        &merge_words(&bed, &[]),
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(reqs.len(), 2, "the read and one write");
+    assert!(
+        reqs[0].starts_with(b"GET /v1/system/config HTTP/1.1\r\n"),
+        "{}",
+        String::from_utf8_lossy(&reqs[0])
+    );
+    let (tag, doc) = merged_write(&reqs[1]);
+    assert_eq!(tag, "\"3\"");
+    let want = json!({"services": [
+        {"service": "storage", "values": {
+            "listener": {"port": 9000, "tls": true},
+            "plugins": {"dir": "/p"},
+            "webhook_egress": webhook_egress(),
+        }},
+        {"service": "kms", "values": {"state_dir": "/s"}},
+    ]});
+    assert_eq!(doc, want);
+    let v = envelope(&out);
+    assert_eq!(v["result"]["changed"], true, "{out}");
+    assert_eq!(v["result"]["if_match"], "3");
+}
+
+/// ALLOW, append: onto the card's T00 document `{"services":[]}` (and onto nothing applied, `desired` null, under
+/// `If-Match: "0"`) the merge appends a storage entry carrying the file's values, so the result always has one.
+#[test]
+fn p1_config_apply_merge_appends_a_missing_storage_entry() {
+    let file = json!({"services": [{"service": "storage", "values": {"webhook_egress": webhook_egress()}}]});
+    let bed = Bed::new("merge-append", &file.to_string());
+    for (generation, desired) in [(2, json!({"services": []})), (0, Value::Null)] {
+        let (code, _, err, reqs) = bed.run(
+            vec![
+                Some((200, config_view(generation, &desired))),
+                Some((
+                    200,
+                    "{\"generation\":\"3\",\"services\":[\"storage\"]}".to_owned(),
+                )),
+            ],
+            &merge_words(&bed, &[]),
+        );
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(reqs.len(), 2);
+        let (tag, doc) = merged_write(&reqs[1]);
+        assert_eq!(tag, format!("\"{generation}\""));
+        assert_eq!(doc, file, "from {desired}");
+    }
+}
+
+/// Within one entry's values objects recurse and scalars and arrays replace: a file changing `listener.tls` and the
+/// destination list keeps `listener.port` and replaces the list whole; a role other than the file's is untouched.
+#[test]
+fn p1_config_apply_merge_deep_merges_inside_an_entry() {
+    let file = json!({"services": [{"service": "storage", "values": {
+        "listener": {"tls": false},
+        "webhook_egress": {"webhook_destination": []},
+    }}]});
+    let bed = Bed::new("merge-deep", &file.to_string());
+    let current = json!({"services": [
+        {"service": "lb", "values": {"x": 1}},
+        {"service": "storage", "values": {"listener": {"port": 9000, "tls": true}, "webhook_egress": webhook_egress()}},
+    ]});
+    let (code, _, err, reqs) = bed.run(
+        vec![
+            Some((200, config_view(7, &current))),
+            Some((200, "{\"generation\":\"8\",\"services\":[]}".to_owned())),
+        ],
+        &merge_words(&bed, &[]),
+    );
+    assert_eq!(code, 0, "{err}");
+    let (_, doc) = merged_write(&reqs[1]);
+    let mut egress = webhook_egress();
+    egress["webhook_destination"] = json!([]);
+    assert_eq!(
+        doc,
+        json!({"services": [
+            {"service": "lb", "values": {"x": 1}},
+            {"service": "storage", "values": {"listener": {"port": 9000, "tls": false}, "webhook_egress": egress}},
+        ]})
+    );
+}
+
+/// Nothing to do: the file's values are already applied, so the run reads once, sends no write and reports
+/// `changed:false` with the generation read.
+#[test]
+fn p1_config_apply_merge_unchanged_sends_no_write() {
+    let file = json!({"services": [{"service": "storage", "values": {"webhook_egress": webhook_egress()}}]});
+    let bed = Bed::new("merge-same", &file.to_string());
+    let current = json!({"services": [
+        {"service": "storage", "values": {"listener": {"port": 9000}, "webhook_egress": webhook_egress()}},
+    ]});
+    let (code, out, err, reqs) = bed.run(
+        vec![
+            Some((200, config_view(5, &current))),
+            Some((200, "{}".to_owned())),
+        ],
+        &merge_words(&bed, &[]),
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(reqs.len(), 1, "the read only");
+    assert_eq!(
+        envelope(&out)["result"],
+        json!({"changed": false, "generation": "5"})
+    );
+}
+
+/// DENY, another writer between the read and the apply: the node's 412 exits 6 (SEAM-20 §3.26) after exactly one
+/// write; the CLI never retries it blindly, and the error names the key the replay uses.
+#[test]
+fn p1_config_apply_merge_stale_generation_exits_6_without_a_retry() {
+    let file = json!({"services": [{"service": "storage", "values": {"webhook_egress": webhook_egress()}}]});
+    let bed = Bed::new("merge-stale", &file.to_string());
+    let caller = "caller-merge-key-00000001";
+    let (code, out, err, reqs) = bed.run(
+        vec![
+            Some((200, config_view(3, &json!({"services": []})))),
+            Some((412, TRUST_STALE.to_owned())),
+            Some((200, "{}".to_owned())),
+            Some((200, "{}".to_owned())),
+        ],
+        &merge_words(&bed, &["--idempotency-key", caller]),
+    );
+    assert_eq!(code, 6, "{err}");
+    assert_eq!(reqs.len(), 2, "never retried");
+    assert_eq!(header(&split(&reqs[1]).0, "idempotency-key"), Some(caller));
+    let e = &envelope(&out)["error"];
+    assert_eq!(e["kind"], "revision_conflict");
+    assert_eq!(e["http_status"], 412);
+}
+
+/// DENY, usage: `--merge` with `--file` or `--if-match`, a merge file that is not a desired document, and `--merge`
+/// on another verb are refused (exit 2) before any connection.
+#[test]
+fn p1_config_apply_merge_usage_is_checked_before_any_connection() {
+    let bed = Bed::new("merge-usage", "{\"services\":[{\"values\":{}}]}");
+    let f = bed.file.as_str();
+    for bad in [
+        vec!["config", "apply", "--merge", f, "--if-match", "3"],
+        vec!["config", "apply", "--merge", f, "--file", f],
+        vec!["config", "apply", "--merge", f],
+        vec!["config", "validate", "--merge", f],
+    ] {
+        let (code, _, err, reqs) = bed.run(vec![Some((200, "{}".to_owned()))], &bad);
+        assert_eq!(code, 2, "{bad:?}: {err}");
+        assert!(reqs.is_empty(), "{bad:?}");
+    }
+}

@@ -629,12 +629,26 @@ pub(crate) const COMMANDS: &[Command] = &[
         &["config", "apply"],
         &[R("system.config.apply")],
         &[
-            Arg::req("--file", "path"),
-            Arg::req("--if-match", "generation"),
+            Arg::opt("--file", "path").cond(),
+            Arg::opt("--if-match", "generation").cond(),
+            Arg::opt("--merge", "path").cond(),
             KEY,
         ],
-        "Applies the node's desired configuration document (--if-match 0 before the first apply).",
-    ),
+        "Applies the node's desired configuration document: --file with --if-match (0 before the first apply), or \
+         --merge, which reads the applied document, merges the file into it (services by name) and applies it under \
+         the generation read.",
+    )
+    .ex(&[
+        &[
+            "config",
+            "apply",
+            "--file",
+            "/var/tmp/nv-stxctl-example",
+            "--if-match",
+            "1",
+        ],
+        &["config", "apply", "--merge", "/var/tmp/nv-stxctl-example"],
+    ]),
     node(
         "config.validate",
         &["config", "validate"],

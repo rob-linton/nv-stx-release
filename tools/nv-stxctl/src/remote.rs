@@ -81,6 +81,10 @@
 //!   /v1/system/config/apply` of the file's exact bytes (at most 61440), under `If-Match: "<generation>"` (always: the
 //!   generation `config show` reports, `0` before the first apply) and the key given (checked by the §3.14 validator)
 //!   or one the OS CSPRNG makes; the answer prints as any JSON body, and a failed apply names its key on stderr;
+//! - `config apply --merge <partial.json> [--idempotency-key <key>]` (CP-001 / S4.23 T2 (b) P1,
+//!   [`declarative::config_merge`]): `GET /v1/system/config`, the file merged into the applied document (`services`
+//!   entries matched by name, values deep-merged), then one `POST /v1/system/config/apply` under `If-Match` = the
+//!   generation read; a 412 exits 6 and is never retried;
 //! - `config validate --file <desired.json>` (S1.6 task 5): `POST /v1/system/config/validate` of the file's exact bytes
 //!   (at most 61440; node administrators only; no side effects, so no `If-Match` and no `Idempotency-Key`); the answer
 //!   (the current generation and the redacted diff against the applied document) prints as any JSON body, and a
@@ -312,6 +316,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      config show\n          \
      config export\n          \
      config apply --file <desired.json> --if-match <generation> [--idempotency-key <key>]   (--if-match 0 before the first apply)\n          \
+     config apply --merge <partial.json> [--idempotency-key <key>]   (reads, merges services by name, applies under the generation read)\n          \
      config validate --file <desired.json>   (no side effects)\n          \
      accounts list\n          \
      accounts create --login <login> --roles <role>[,<role>] --password-file <file> [--idempotency-key <key>]   (key generated when absent; or --password-ssm <parameter> for the file, through the profile's ssm_helper)\n          \
@@ -1701,6 +1706,15 @@ pub(crate) enum Command {
         file: PathBuf,
         /// `If-Match: "<generation>"`, always sent: the current desired generation, 0 before the first apply.
         if_match: u64,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `config apply --merge <file> [--idempotency-key <key>]` (CP-001 / S4.23 T2 (b) P1): `GET /v1/system/config`,
+    /// the file merged into the applied document (`declarative::config_merge`), then one `POST
+    /// /v1/system/config/apply` under the generation read.
+    ConfigApplyMerge {
+        /// The partial desired-config document to merge.
+        file: PathBuf,
         /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
         key: Option<String>,
     },
@@ -3331,6 +3345,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::JobReprocess { .. }
         | Command::ConfigExport
         | Command::ConfigApply { .. }
+        | Command::ConfigApplyMerge { .. }
         | Command::ConfigValidate { .. }
         | Command::ObservabilityValidate { .. }
         | Command::ObservabilityApply { .. }
@@ -4476,6 +4491,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let token_ssm = lx.one("--token-ssm");
     let output_flag = lx.one("--output");
     let file = lx.one("--file");
+    // CP-001 / S4.23 T2 (b) P1: `config apply --merge <file>` (the table row declares it for that verb only)
+    let merge = lx.one("--merge");
     let if_match = lx.one("--if-match");
     let key = lx.one("--idempotency-key");
     let timestamp = lx.one("--timestamp");
@@ -4914,6 +4931,21 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         (["system", "observability", "alerts"], None) => Command::ObservabilityAlerts,
         // S1.6 part 3: the document is sent as the file's exact bytes; --if-match is always required (the generation
         // `config show` reports, 0 before the first apply), a decimal u64
+        // CP-001 / S4.23 T2 (b) P1: --merge reads the applied document and its generation itself, so it takes neither
+        // --file nor --if-match
+        (["config", "apply"], None) if merge.is_some() => {
+            let (None, None, key) = update else {
+                return Err(
+                    "config apply --merge <file> takes neither --file nor --if-match (it applies under the \
+                     generation it reads)"
+                        .to_owned(),
+                );
+            };
+            Command::ConfigApplyMerge {
+                file: PathBuf::from(merge.unwrap_or_default()),
+                key: valid_key(key)?,
+            }
+        }
         (["config", "apply"], None) => {
             let (Some(file), Some(g), key) = update else {
                 return Err(
@@ -7507,6 +7539,17 @@ pub(crate) fn run_paced(
     let mut reserved: Option<crate::secrets::SecretOut> = None;
     let (built, mutation) = match &command {
         // S2.19 slice 13 (plan §2 rule 9): declarative in every output mode (a new verb: no earlier bytes to keep)
+        // CP-001 / S4.23 T2 (b) P1: read, merge, apply, in every output mode (a new form: no earlier bytes to keep)
+        Command::ConfigApplyMerge { file, key } => {
+            return declarative::config_merge::apply(
+                (r, pin, &client),
+                &host,
+                token.as_deref(),
+                (file, key.as_deref()),
+                out,
+                err,
+            );
+        }
         Command::TrustApply {
             file,
             key,

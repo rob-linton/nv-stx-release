@@ -25,7 +25,7 @@ output in place. `cargo test -p nv-stxctl` (`commands::skill_tests::the_skill_in
 - `backup status`: The backup family's feature state (exit 9 until installed).
 - `billing status`: The billing family's feature state (exit 9 until installed).
 - `capabilities show`: The node's capabilities and feature states.
-- `config apply --file <path> --if-match <generation> [--idempotency-key <idempotency_key>]`: Applies the node's desired configuration document (--if-match 0 before the first apply).
+- `config apply [--file <path>] [--if-match <generation>] [--merge <path>] [--idempotency-key <idempotency_key>]`: Applies the node's desired configuration document: --file with --if-match (0 before the first apply), or --merge, which reads the applied document, merges the file into it (services by name) and applies it under the generation read.
 - `config export`: The node's redacted desired configuration document.
 - `config show`: The node's configuration state.
 - `config validate --file <path>`: Validates a candidate desired configuration document (no side effects).
