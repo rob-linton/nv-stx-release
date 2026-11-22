@@ -4,6 +4,11 @@
 //! The coordinator dials the address its bed source or catalog gives for a peer NODE ([`PeerDirectory`]); the peer is
 //! then held to that node, never to its own claim:
 //!
+//! 0. egress (S4.32 S5 prerequisite, the XO's ruling (b) on #3672): the node is never this coordinator's own (M1), and
+//!    the TCP connection is made only through nv-stx-net's egress funnel ([`egress::connect_until`]) under the E-08
+//!    grant of that node's directory row (owner nv-stx-storage, Control plane, exactly that row's address), judged by
+//!    the connector's [`EgressPolicy`] (a product caller passes [`egress::ProductionPolicy`]); a node with no row, or
+//!    an address outside the grant, is refused before any connect;
 //! 1. TLS: the peer's chain is judged by nv-stx-identity's `ServicePeerServerVerifier` (storage's svc anchors, trust
 //!    domain and cluster, role `Storage`);
 //! 2. HELLO (role `Storage`, bit 6 required, no chain, no key share), HELLO_ACK checked with
@@ -16,6 +21,17 @@
 //!
 //! A [`PeerConn`] is a [`crate::exec::peer_client::PeerCall`]: one REQUEST at a time, each answered within its
 //! deadline (the socket's read timeout).
+//!
+//! S4.32 S5 prerequisites:
+//!
+//! - (S5.6 3a-R2) the node is dialled only while the coordinator's admitted set ([`super::peer_admitted`], fed from the
+//!   `0x22` record) admits it: a Fenced or Removed member is refused before any connect ([`DialError::NotAdmitted`]).
+//!   The session's link is marked when the node leaves the set, and its TCP stream is shut down then, so a request in
+//!   flight ends at once with [`CallError::NotAdmitted`], never a silent success;
+//! - (MED-4) before each REQUEST the session is held to the acceptor's own checks ([`DialTrust::session_admission`]:
+//!   the coordinator's own decision and the peer's verified one, each unexpired and unrevoked by the feed); a failure
+//!   refuses the request and ends the session. A SESSION_ERROR of the peer's carrying a SEAM-13 admission code (its
+//!   close on a revocation, an expiry or a departure) is the same typed error.
 #![cfg_attr(
     not(test),
     allow(
@@ -25,19 +41,26 @@
 )]
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use nv_stx_auth::capability::{SessionCapKey, TLS_EXPORTER_LABEL, tls_exporter_context};
-use nv_stx_identity::decision::VerifiedDecision;
+use nv_stx_errors::{err, id, registry};
+use nv_stx_identity::decision::{AdmissionDecision, VerifiedDecision};
 use nv_stx_identity::evidence::IdCode;
 use nv_stx_identity::keystore::ServiceKeyStore;
 use nv_stx_identity::names;
 use nv_stx_identity::peer_binding::{
     self, Endpoint, SignerSide, TranscriptFields, Transport as BindingTransport,
 };
+use nv_stx_net::egress::{
+    self, Destination, EgressGrant, EgressOwner, EgressPolicy, EgressPurpose, ServerIdentity,
+    SystemResolver, Target,
+};
+use nv_stx_net::error::NetError;
+use nv_stx_net::plane::NetworkPlane;
 use nv_stx_rpc::exec::service;
 use nv_stx_rpc::features::{Feature, FeatureSet};
 use nv_stx_rpc::frame::{DecodeLimits, END_STREAM, FrameHeader, FrameType, HEADER_LEN};
@@ -45,36 +68,83 @@ use nv_stx_rpc::hello::{self, Transport};
 use nv_stx_rpc::machine::{Action, Session, SessionConfig};
 use nv_stx_rpc::proto;
 use nv_stx_rpc::session::Side;
+use nv_stx_types::generation::ConfigGeneration;
 use nv_stx_types::id::NodeId;
 use nv_stx_types::topology::ServiceRole;
 use prost::Message;
 
+use super::peer_admitted::{PeerAdmittedSet, PeerLink};
 use super::storage_peer::peer_hello;
-use super::{ProcessCtx, STORAGE_ROLE};
+use super::{ExecAdmission, ProcessCtx, STORAGE_ROLE};
 use crate::exec::peer_client::{CallError, PeerCall, PeerConnector};
+
+/// The registered wire code of SEAM-13 `code` (never a literal).
+fn id_wire(code: IdCode) -> u32 {
+    registry::lookup_name(code.as_str())
+        .map(registry::CodeEntry::code)
+        .unwrap_or(err::ERR_INTERNAL)
+        .get()
+}
+
+/// Whether a peer's SESSION_ERROR code is a SEAM-13 admission refusal: its close on a revoked or expired decision, a
+/// departure from the admitted set, or no trusted time.
+fn admission_wire(code: u32) -> bool {
+    [
+        id::ID_ADMISSION_MISSING,
+        id::ID_ADMISSION_EXPIRED,
+        id::ID_ADMISSION_REVOKED,
+        id::ID_TIME_UNTRUSTED,
+    ]
+    .iter()
+    .any(|c| c.get() == code)
+}
 
 type Tls = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
 
-/// The `storage.rpc` addresses of the cluster's storage nodes, from the bed source or catalog (never a peer's claim).
-#[derive(Clone, Debug, Default)]
+/// The `storage.rpc` addresses of the cluster's storage nodes, from the bed source or catalog (never a peer's claim),
+/// and the configuration generation that gave them (each row's E-08 grant is enabled by it).
+#[derive(Clone, Debug)]
 pub(crate) struct PeerDirectory {
     rows: Vec<(NodeId, SocketAddr)>,
+    enabled_by: ConfigGeneration,
 }
 
 impl PeerDirectory {
-    #[cfg_attr(
-        test,
-        allow(
-            dead_code,
-            reason = "S4.32: S5 constructs it when it wires storage peers; no test does yet"
-        )
-    )]
-    pub(crate) fn new(rows: Vec<(NodeId, SocketAddr)>) -> Self {
-        Self { rows }
+    pub(crate) fn new(rows: Vec<(NodeId, SocketAddr)>, enabled_by: ConfigGeneration) -> Self {
+        Self { rows, enabled_by }
     }
 
-    pub(crate) fn addr(&self, node: &NodeId) -> Option<SocketAddr> {
-        self.rows.iter().find(|(n, _)| n == node).map(|(_, a)| *a)
+    /// The E-08 grant of `node`'s row and the address it covers, or `None` when the directory has no row for it.
+    ///
+    /// SEAM-12 §3.5 row E-08: owner nv-stx-storage, to a peer's `storage.rpc` on the Control plane, enabled by
+    /// protection placement; the destination is exactly the row's address (a literal `Addr`, never a name or a
+    /// range), redirects `Deny`, one connection, never expiring. The server identity is the svc check's
+    /// (`ServicePeerServerVerifier` and the HELLO_ACK's admission), never the address dialled.
+    pub(crate) fn grant(&self, node: &NodeId) -> Option<(EgressGrant, SocketAddr)> {
+        let addr = self.rows.iter().find(|(n, _)| n == node).map(|(_, a)| *a)?;
+        let grant = EgressGrant::new(
+            None,
+            EgressOwner::Storage,
+            EgressPurpose::E08,
+            NetworkPlane::Control,
+            Destination::Addr(addr),
+            ServerIdentity {
+                dns_name: addr.ip().to_string(),
+                trust_anchor: "svc-plane".to_owned(),
+            },
+            self.enabled_by,
+        );
+        Some((grant, addr))
+    }
+}
+
+/// The one log name of an egress refusal: the denial reason, never the address.
+fn egress_reason(e: NetError) -> &'static str {
+    match e {
+        NetError::EgressDenied { reason } => reason.as_str(),
+        NetError::EgressUnreachable => "unreachable",
+        NetError::EgressRedirectDenied => "redirect_denied",
+        _ => "other",
     }
 }
 
@@ -88,6 +158,11 @@ pub(crate) trait DialTrust: Send + Sync {
         admission_result: &[u8],
         leaf_spki_sha256: Option<[u8; 32]>,
     ) -> Result<VerifiedDecision, IdCode>;
+
+    /// (S4.32 S5, MED-4) The per-request check of a Ready session to the peer whose decision `peer` was verified at
+    /// HELLO: the acceptor's own source ([`ExecAdmission`]), over the coordinator's own current decision and its clock,
+    /// and the peer's decision with the coordinator's revocation feed.
+    fn session_admission(&self, peer: &AdmissionDecision) -> ExecAdmission;
 }
 
 impl DialTrust for ProcessCtx {
@@ -99,6 +174,15 @@ impl DialTrust for ProcessCtx {
         let (now_ms, _) = (self.ident.clock)();
         self.ident
             .verify_service_decision(admission_result, leaf_spki_sha256, now_ms)
+    }
+
+    fn session_admission(&self, peer: &AdmissionDecision) -> ExecAdmission {
+        ExecAdmission::of_peer(
+            Arc::clone(&self.ident.held),
+            self.ident.clock,
+            peer,
+            self.ident.feed.clone(),
+        )
     }
 }
 
@@ -118,13 +202,21 @@ pub(crate) struct DialIdentity {
     /// `tls.service` client configuration: the coordinator's leaf, peers judged as role `Storage`.
     pub(crate) client: Arc<rustls::ClientConfig>,
     pub(crate) trust: Arc<dyn DialTrust>,
+    /// (S4.32 S5, S5.6 3a-R2) The admitted C4 peers, fed from the `0x22` record (shared with this node's acceptor).
+    pub(crate) admitted: Arc<PeerAdmittedSet>,
 }
 
 /// Why a dial did not reach Ready.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum DialError {
+    /// The egress funnel refused the dial (no E-08 grant covering the target, or the policy refused its address), or
     /// TCP or TLS failed (a refused chain included).
     Connect,
+    /// The node dialled is this coordinator's own: never a peer, never dialled (S4.32 M1).
+    OwnNode,
+    /// (S5.6 3a-R2) The node is not in the admitted set (its `0x22` entry Fenced, Removed or absent), or left it during
+    /// the dial: never connected, or the connection dropped before Ready.
+    NotAdmitted,
     /// The peer sent a SESSION_ERROR with this code, or closed.
     Refused(u32),
     /// The peer's HELLO_ACK, decision, leaf or proof failed a check (the SEAM-13 code).
@@ -157,6 +249,26 @@ pub(crate) struct PeerConn {
     cap_key: SessionCapKey,
     negotiated: FeatureSet,
     started: Instant,
+    /// (S5.6 3a-R2) Marked when the peer leaves the admitted set (which then shuts the TCP stream down).
+    link: Arc<PeerLink>,
+    /// (MED-4) Both decisions' expiry and revocation, read before each REQUEST and after its RESPONSE.
+    admission: ExecAdmission,
+    /// (MED-2) When this side last sent a frame: the acceptor's liveness counts from the last frame it received.
+    last_sent: Instant,
+}
+
+/// (S4.32 S5 prerequisite MED-2) How long a C4 session may sit idle before the coordinator redials it instead of using
+/// it: `ping_interval_ms × ping_miss_limit` of the acceptor's [`SessionConfig`] (15 s under the §3.25 defaults).
+///
+/// The acceptor PINGs after one `ping_interval_ms` with no frame from this side and closes `ping_miss_limit` intervals
+/// after that PING (`machine.rs` liveness), so no earlier than `(ping_miss_limit + 1) × ping_interval_ms` (20 s) after
+/// this side's last frame. An idle coordinator reads nothing, so it never answers that PING; a session older than this
+/// bound may already be closed, and staging on it would fail as a Transport error the breaker charges to a healthy
+/// peer. Redialling it first costs one handshake and keeps one interval of margin; no thread is held per idle session.
+pub(crate) fn c4_idle_redial_ms(acceptor: &SessionConfig) -> u64 {
+    acceptor
+        .ping_interval_ms
+        .saturating_mul(u64::from(acceptor.ping_miss_limit))
 }
 
 impl core::fmt::Debug for PeerConn {
@@ -171,22 +283,81 @@ fn now_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Dials `node` at `addr` and runs the C4 handshake of the module doc. `connect_ms` bounds every wait.
+/// Dials `node` at `addr` under `grant` (its directory row's E-08 grant, [`PeerDirectory::grant`]), each resolved
+/// address judged by `policy`, and runs the C4 handshake of the module doc. `connect_ms` bounds every wait, the TCP
+/// connect included (its deadline is now + `connect_ms`).
 ///
 /// # Errors
-/// [`DialError`] for each refusal; the connection is dropped.
+/// [`DialError::OwnNode`] when `node` is this coordinator's own, [`DialError::NotAdmitted`] when the admitted set does
+/// not admit it, [`DialError::Connect`] when the grant is not an E-08 grant, does not cover `addr` or the policy
+/// refuses it (all before any connect), and [`DialError`] for each later refusal; the connection is dropped.
 pub(crate) fn dial(
     me: &DialIdentity,
     node: NodeId,
+    grant: &EgressGrant,
     addr: SocketAddr,
+    policy: &dyn EgressPolicy,
     connect_ms: u64,
 ) -> Result<PeerConn, DialError> {
+    // S4.32 M1: this node is never its own peer, so two copies on one server never count as cross-server through a
+    // loopback C4
+    if node.as_bytes() == &me.node_id {
+        tracing::warn!(peer = ?node, "C4 dial to this node's own id refused");
+        return Err(DialError::OwnNode);
+    }
+    // SEAM-13 INV-ID-57: (S5.6 3a-R2) a Fenced or Removed member is never dialled; the link is taken in the same lock
+    let Some(link) = me.admitted.link(node) else {
+        tracing::warn!(
+            role = "storage",
+            peer_node = %node.to_text(),
+            "C4 dial refused before any connect: the peer is not in the admitted set (its 0x22 member entry is \
+             Fenced, Removed or absent)"
+        );
+        return Err(DialError::NotAdmitted);
+    };
+    // SEAM-12 INV-NET-28: a C4 dial is made only under a storage-owned E-08 grant on the Control plane
+    if grant.owner != EgressOwner::Storage
+        || grant.purpose != EgressPurpose::E08
+        || grant.plane != NetworkPlane::Control
+    {
+        tracing::warn!(
+            peer = ?node,
+            purpose = grant.purpose.as_str(),
+            "C4 dial refused: not a storage E-08 grant"
+        );
+        return Err(DialError::Connect);
+    }
     let timeout = Duration::from_millis(connect_ms.max(1));
-    let tcp = TcpStream::connect_timeout(&addr, timeout).map_err(|_| DialError::Connect)?;
+    // SEAM-12 INV-NET-28: through the egress funnel only; a target outside the grant, or an address the policy
+    // refuses, is refused before any connect; the grant never expires, so its clock is not read
+    let (tcp, _permit) = egress::connect_until(
+        grant,
+        &Target::Addr(addr),
+        policy,
+        &SystemResolver,
+        0,
+        Instant::now() + timeout,
+    )
+    .map_err(|e| {
+        tracing::warn!(
+            peer = ?node,
+            grant = %grant.log_id(),
+            code = e.code().name().unwrap_or("NET_EGRESS_DENIED"),
+            reason = egress_reason(e),
+            "C4 dial refused by the egress funnel"
+        );
+        DialError::Connect
+    })?;
     tcp.set_read_timeout(Some(timeout))
         .and_then(|()| tcp.set_write_timeout(Some(timeout)))
         .map_err(|_| DialError::Connect)?;
-    let name = rustls::pki_types::ServerName::IpAddress(addr.ip().into());
+    // (S5.6 3a-R2) the close-on-leave hook shuts this stream down, so a read in flight ends at once
+    link.attach(tcp.try_clone().map_err(|_| DialError::Connect)?);
+    // the grant's own literal address (an IP identity), never a name the peer chose
+    let name = grant
+        .server_identity
+        .server_name_for(&grant.destination)
+        .map_err(|_| DialError::Connect)?;
     let conn = rustls::ClientConnection::new(Arc::clone(&me.client), name)
         .map_err(|_| DialError::Connect)?;
     let mut s = rustls::StreamOwned::new(conn, tcp);
@@ -341,6 +512,10 @@ pub(crate) fn dial(
     session
         .hello_verified(negotiated, now_ms(started))
         .map_err(|_| DialError::Hello)?;
+    // (S5.6 3a-R2) a node that left the set during the handshake gets no Ready session
+    if link.left() {
+        return Err(DialError::NotAdmitted);
+    }
     tracing::info!(peer = ?node, "C4 session to a storage peer ready");
     Ok(PeerConn {
         s,
@@ -349,15 +524,70 @@ pub(crate) fn dial(
         cap_key,
         negotiated: negotiated.features,
         started,
+        link,
+        admission: me.trust.session_admission(&v.decision),
+        // the HELLO_FINISH was this side's last frame
+        last_sent: Instant::now(),
     })
 }
 
 impl PeerConn {
+    /// (S4.32 S5) Before each REQUEST, and again after its RESPONSE arrived (`when` says which): the peer still in the
+    /// admitted set, and both decisions unexpired and unrevoked (MED-4). A failure ends the session (its TCP stream shut
+    /// down) and is the typed [`CallError::NotAdmitted`], so an answer that arrived after the peer was revoked, expired
+    /// or left is never returned as a success.
+    fn check(&mut self, when: &'static str) -> Result<(), CallError> {
+        let code = if self.link.left() {
+            IdCode::AdmissionMissing
+        } else {
+            // SEAM-13 INV-ID-31: loads and a clock read, no signature check per request
+            match self.admission.check() {
+                Ok(()) => return Ok(()),
+                Err(e) => e.code(),
+            }
+        };
+        // SEAM-08 INV-RPC-24: no stage sent, or counted, on a session whose peer left or whose admission ended
+        tracing::warn!(
+            role = "storage",
+            peer_node = %self.peer.to_text(),
+            code = code.as_str(),
+            when,
+            "C4 request refused and the session ended: the peer left the admitted set, or this node's or the peer's \
+             admission decision expired or was revoked"
+        );
+        let _ = self.s.sock.shutdown(Shutdown::Both);
+        Err(CallError::NotAdmitted(id_wire(code)))
+    }
+
+    /// Sends one frame. (S5.6 3a-R2) A send that fails because the close-on-leave hook shut the stream down is the typed
+    /// refusal, never a Transport fault the breaker would charge to the departed peer.
+    fn send(&mut self, h: &FrameHeader, body: &[u8]) -> Result<(), CallError> {
+        match send(&mut self.s, h, body) {
+            Ok(()) => {
+                self.last_sent = Instant::now();
+                Ok(())
+            }
+            Err(_) if self.link.left() => {
+                Err(CallError::NotAdmitted(id_wire(IdCode::AdmissionMissing)))
+            }
+            Err(_) => Err(CallError::Transport),
+        }
+    }
+
     fn run(&mut self, actions: Vec<Action>) -> Result<(), CallError> {
+        // a SESSION_ERROR carrying an admission code (the acceptor's close on a revocation, an expiry or a departure) is
+        // the typed refusal, whatever stream it abandoned first
+        for a in &actions {
+            if let Action::PeerError { error, .. } = a
+                && admission_wire(error.wire_code)
+            {
+                return Err(CallError::NotAdmitted(error.wire_code));
+            }
+        }
         for a in actions {
             match a {
                 Action::Send { header, body } => {
-                    send(&mut self.s, &header, &body).map_err(|_| CallError::Transport)?;
+                    self.send(&header, &body)?;
                 }
                 Action::Close { .. } | Action::PeerError { .. } | Action::Abandoned(_) => {
                     return Err(CallError::Transport);
@@ -387,6 +617,7 @@ impl PeerCall for PeerConn {
         env: &proto::Envelope,
         deadline_ms: u64,
     ) -> Result<proto::ResponseEnvelope, CallError> {
+        self.check("before the request was sent")?;
         let deadline = Duration::from_millis(deadline_ms.max(1));
         let until = Instant::now() + deadline;
         let id = self
@@ -403,7 +634,7 @@ impl PeerCall for PeerConn {
             self.session.decode_limits(),
         )
         .map_err(|_| CallError::Transport)?;
-        send(&mut self.s, &h, &body).map_err(|_| CallError::Transport)?;
+        self.send(&h, &body)?;
         self.session
             .local_end(id)
             .map_err(|_| CallError::Transport)?;
@@ -417,6 +648,11 @@ impl PeerCall for PeerConn {
                 .set_read_timeout(Some(left))
                 .map_err(|_| CallError::Transport)?;
             let Some((h, body)) = recv(&mut self.s, self.session.decode_limits()) else {
+                // (S5.6 3a-R2) the close-on-leave hook shut the stream down under this read: the typed refusal, never
+                // a transport fault or a silent success
+                if self.link.left() {
+                    return Err(CallError::NotAdmitted(id_wire(IdCode::AdmissionMissing)));
+                }
                 return Err(if Instant::now() >= until {
                     CallError::Deadline
                 } else {
@@ -426,41 +662,80 @@ impl PeerCall for PeerConn {
             let actions = self.session.on_frame(h, &body, now_ms(self.started));
             self.run(actions)?;
             if h.frame_type() == FrameType::Response && h.stream_id() == id {
-                return proto::ResponseEnvelope::decode(body.as_slice())
-                    .map_err(|_| CallError::Transport);
+                let r = proto::ResponseEnvelope::decode(body.as_slice())
+                    .map_err(|_| CallError::Transport)?;
+                // SEAM-13 INV-ID-11: (MED-4) a peer revoked, expired or departed while the request was in flight: its
+                // answer is never a success, whatever the target said
+                self.check("after its response arrived")?;
+                return Ok(r);
             }
         }
     }
 }
 
-/// The coordinator's C4 sessions, dialled from the directory on first use.
+/// The coordinator's C4 sessions, dialled from the directory on first use, each under its row's E-08 grant.
 pub(crate) struct DialConnector {
     me: DialIdentity,
     directory: PeerDirectory,
+    /// Judges every address dialled: a product caller passes [`egress::ProductionPolicy`] (no loopback, ever).
+    policy: Arc<dyn EgressPolicy + Send + Sync>,
     connect_ms: u64,
+    /// (MED-2) A cached session idle this long is redialled before use ([`c4_idle_redial_ms`]).
+    idle_redial_ms: u64,
     open: Vec<PeerConn>,
 }
 
 impl DialConnector {
-    #[cfg_attr(
-        test,
-        allow(
-            dead_code,
-            reason = "S4.32: S5 constructs it when it wires storage peers; no test does yet"
-        )
-    )]
-    pub(crate) fn new(me: DialIdentity, directory: PeerDirectory, connect_ms: u64) -> Self {
+    pub(crate) fn new(
+        me: DialIdentity,
+        directory: PeerDirectory,
+        policy: Arc<dyn EgressPolicy + Send + Sync>,
+        connect_ms: u64,
+    ) -> Self {
         Self {
             me,
             directory,
+            policy,
             connect_ms,
+            // every storage acceptor runs the §3.25 defaults (`tcp.rs`)
+            idle_redial_ms: c4_idle_redial_ms(&SessionConfig::default()),
             open: Vec::new(),
         }
+    }
+
+    /// The idle bound for peers whose acceptors run `acceptor` (a test's short liveness).
+    #[cfg(test)]
+    pub(crate) fn with_acceptor_config(mut self, acceptor: &SessionConfig) -> Self {
+        self.idle_redial_ms = c4_idle_redial_ms(acceptor);
+        self
     }
 }
 
 impl PeerConnector for DialConnector {
     fn session(&mut self, node: NodeId) -> Result<&mut dyn PeerCall, CallError> {
+        // S4.32 M1: refused before any lookup or connect
+        if node.as_bytes() == &self.me.node_id {
+            tracing::warn!(peer = ?node, "C4 session to this node's own id refused");
+            return Err(CallError::OwnNode);
+        }
+        // (S5.6 3a-R2) a cached session whose peer left the admitted set is never reused
+        self.open.retain(|c| !c.link.left());
+        // (MED-2) nor one idle past the acceptor's keepalive bound: it may be closed already (its
+        // PINGs went unanswered), and a stage on it would fail as a Transport fault charged to a healthy peer's
+        // breaker. It is dropped (its TCP stream closed) and the node redialled below; a failed redial is the dial's
+        // own Unreachable
+        let idle = Duration::from_millis(self.idle_redial_ms);
+        self.open.retain(|c| {
+            let stale = c.peer == node && c.last_sent.elapsed() >= idle;
+            if stale {
+                tracing::info!(
+                    peer = ?node,
+                    idle_ms = u64::try_from(c.last_sent.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    "C4 session idle past the acceptor's keepalive bound: redialled before use"
+                );
+            }
+            !stale
+        });
         if let Some(i) = self.open.iter().position(|c| c.peer == node) {
             return self
                 .open
@@ -468,11 +743,32 @@ impl PeerConnector for DialConnector {
                 .map(|c| c as &mut dyn PeerCall)
                 .ok_or(CallError::Unreachable);
         }
-        let addr = self.directory.addr(&node).ok_or(CallError::Unreachable)?;
-        let c = dial(&self.me, node, addr, self.connect_ms).map_err(|e| {
-            tracing::warn!(peer = ?node, error = ?e, "C4 dial to a storage peer failed");
-            CallError::Unreachable
-        })?;
+        // SEAM-13 INV-ID-57: (S5.6 3a-R2) the admitted set is checked before the directory and any connect
+        if !self.me.admitted.admits(&node) {
+            tracing::warn!(
+                role = "storage",
+                peer_node = %node.to_text(),
+                "C4 session refused before any connect: the peer is not in the admitted set (its 0x22 member entry \
+                 is Fenced, Removed or absent)"
+            );
+            return Err(CallError::NotAdmitted(id_wire(IdCode::AdmissionMissing)));
+        }
+        // SEAM-12 INV-NET-28: a node with no directory row has no E-08 grant, and is never dialled
+        let Some((grant, addr)) = self.directory.grant(&node) else {
+            tracing::warn!(peer = ?node, "C4 dial refused: no directory row, so no E-08 grant");
+            return Err(CallError::Unreachable);
+        };
+        let c =
+            dial(&self.me, node, &grant, addr, &*self.policy, self.connect_ms).map_err(|e| {
+                tracing::warn!(peer = ?node, error = ?e, "C4 dial to a storage peer failed");
+                match e {
+                    DialError::OwnNode => CallError::OwnNode,
+                    DialError::NotAdmitted => {
+                        CallError::NotAdmitted(id_wire(IdCode::AdmissionMissing))
+                    }
+                    _ => CallError::Unreachable,
+                }
+            })?;
         self.open.push(c);
         self.open
             .last_mut()

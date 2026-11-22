@@ -29,12 +29,26 @@ struct Slot {
     replaced: bool,
 }
 
-/// A PUT's copy slots, all distinct.
+/// A PUT's copy slots, all distinct, none a peer slot on the coordinator's own node.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CopyPlan {
+    /// The coordinator's own node: never a `Peer` target (S4.32 M1).
+    me: NodeId,
     slots: Vec<Slot>,
     /// Peers that failed a slot of this PUT: never a target of it again.
     excluded: Vec<NodeId>,
+}
+
+/// Why [`CopyPlan::new`] refused a plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlanError {
+    /// No target at all.
+    Empty,
+    /// One target named twice (INV-IO-16's distinctness, here across servers too).
+    Duplicate,
+    /// A `Peer` slot names the coordinator's own node: two copies on one server would count as cross-server through a
+    /// loopback C4 (S4.32 M1).
+    OwnNode,
 }
 
 /// What [`CopyPlan::replace`] did.
@@ -51,18 +65,26 @@ pub(crate) enum Replace {
 }
 
 impl CopyPlan {
-    /// A plan of `targets`, or `None` when it is empty or names one target twice (INV-IO-16's distinctness, here
-    /// across servers too).
-    pub(crate) fn new(targets: &[CopyTarget]) -> Option<Self> {
+    /// A plan of `targets` for the coordinator on node `me`.
+    ///
+    /// # Errors
+    /// [`PlanError::Empty`] with no target, [`PlanError::OwnNode`] when a `Peer` slot is `me`, and
+    /// [`PlanError::Duplicate`] when one target is named twice.
+    pub(crate) fn new(me: NodeId, targets: &[CopyTarget]) -> Result<Self, PlanError> {
         if targets.is_empty() {
-            return None;
+            return Err(PlanError::Empty);
+        }
+        // S4.32 M1: this node is never its own peer, so a local copy and a "peer" copy never share one server
+        if targets.contains(&CopyTarget::Peer(me)) {
+            return Err(PlanError::OwnNode);
         }
         for (i, t) in targets.iter().enumerate() {
             if targets.get(..i).is_some_and(|before| before.contains(t)) {
-                return None;
+                return Err(PlanError::Duplicate);
             }
         }
-        Some(Self {
+        Ok(Self {
+            me,
             slots: targets
                 .iter()
                 .map(|t| Slot {
@@ -109,7 +131,8 @@ impl CopyPlan {
     }
 
     /// Slot `slot`'s peer failed: excludes it from this PUT and re-places the slot once on the first peer of
-    /// `eligible` (the W4 snapshot, in its deterministic order) that is neither excluded nor already a slot's target.
+    /// `eligible` (the W4 snapshot, in its deterministic order) that is neither excluded, nor already a slot's target,
+    /// nor the coordinator's own node (S4.32 M1: an `eligible` naming this node never makes it a peer).
     pub(crate) fn replace(&mut self, slot: usize, eligible: &[NodeId]) -> Replace {
         let Some(s) = self.slots.get(slot).copied() else {
             return Replace::NotPeer;
@@ -124,10 +147,10 @@ impl CopyPlan {
             return Replace::AlreadyReplaced;
         }
         let taken: Vec<CopyTarget> = self.targets();
-        let next = eligible
-            .iter()
-            .copied()
-            .find(|n| !self.excluded.contains(n) && !taken.contains(&CopyTarget::Peer(*n)));
+        let me = self.me;
+        let next = eligible.iter().copied().find(|n| {
+            *n != me && !self.excluded.contains(n) && !taken.contains(&CopyTarget::Peer(*n))
+        });
         let Some(slot_ref) = self.slots.get_mut(slot) else {
             return Replace::NotPeer;
         };
