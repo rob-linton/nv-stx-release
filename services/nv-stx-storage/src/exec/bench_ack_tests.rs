@@ -2035,8 +2035,9 @@ fn s432_s9_the_ack_mode_rule() {
                         AckMode::OneSyncHolders => AckModeEffect::Unchanged,
                     };
                     for mode in [AckMode::TwoSync, AckMode::OneSyncHolders] {
+                        // S6.23 slice G: three holders, unversioned (C3 into an unversioned bucket) keeps S5's rows
                         assert_eq!(
-                            ack_mode_effect(mode, ec, bound, below, open),
+                            ack_mode_effect(mode, ec, bound, below, 3, false, open),
                             want(mode),
                             "{mode:?} ec {ec} bound {bound} below {below} open {open}"
                         );
@@ -2047,53 +2048,64 @@ fn s432_s9_the_ack_mode_rule() {
     }
     // the rows the rulings name, spelled out
     assert_eq!(
-        ack_mode_effect(AckMode::OneSyncHolders, false, false, false, false),
+        ack_mode_effect(
+            AckMode::OneSyncHolders,
+            false,
+            false,
+            false,
+            1,
+            false,
+            false
+        ),
         AckModeEffect::Unchanged,
         "case U under one-sync-holders keeps q90 one-sync"
     );
     assert_eq!(
-        ack_mode_effect(AckMode::TwoSync, false, false, true, false),
+        ack_mode_effect(AckMode::TwoSync, false, false, true, 1, false, false),
         AckModeEffect::Unchanged,
         "case U under two-sync keeps q90 one-sync"
     );
     assert_eq!(
-        ack_mode_effect(AckMode::OneSyncHolders, false, true, false, false),
+        ack_mode_effect(AckMode::OneSyncHolders, false, true, false, 3, false, false),
         AckModeEffect::GateClosed
     );
     assert_eq!(
-        ack_mode_effect(AckMode::TwoSync, false, true, false, false),
+        ack_mode_effect(AckMode::TwoSync, false, true, false, 3, false, false),
         AckModeEffect::BoundTwoSync,
         "S5: bound copies under the default take two-sync, not q90's one-sync"
     );
     assert_eq!(
-        ack_mode_effect(AckMode::OneSyncHolders, false, true, true, true),
+        ack_mode_effect(AckMode::OneSyncHolders, false, true, true, 2, false, true),
         AckModeEffect::BelowPolicy,
         "S5: D2 under one-sync-holders is two-sync even with the gate open"
     );
     assert_eq!(
-        ack_mode_effect(AckMode::OneSyncHolders, true, true, true, true),
+        ack_mode_effect(AckMode::OneSyncHolders, true, true, true, 3, false, true),
         AckModeEffect::EcTwoSync
     );
     let ack = BenchAck::default();
     let (_, log) = logged_all(|| {
-        assert!(!ack.ack_mode_two_sync(false) && !ack.ack_mode_two_sync(true));
+        assert!(!ack.ack_mode_two_sync(false, false) && !ack.ack_mode_two_sync(true, false));
         ack.set_ack_mode(AckMode::OneSyncHolders);
         ack.set_ack_mode(AckMode::OneSyncHolders);
         assert!(
-            !ack.ack_mode_two_sync(false),
+            !ack.ack_mode_two_sync(false, false),
             "not bound: q90 one-sync unchanged"
         );
-        assert!(ack.ack_mode_two_sync(true), "EC: two-sync");
+        assert!(ack.ack_mode_two_sync(true, false), "EC: two-sync");
         assert_eq!(
             ack.ack_mode_two_sync_count(),
             0,
             "neither is the gate-closed fallback"
         );
         ack.set_bound_copies(true);
-        assert!(ack.ack_mode_two_sync(false) && ack.ack_mode_two_sync(false));
+        assert!(ack.ack_mode_two_sync(false, false) && ack.ack_mode_two_sync(false, false));
         assert_eq!(ack.ack_mode_two_sync_count(), 2, "one per write");
         // S4.32 S5 (ruling (1)): a bound write below policy (D2) is two-sync, counted apart from the gate fallback
-        assert!(ack.ack_mode_two_sync_at(false, true, true), "D2: two-sync");
+        assert!(
+            ack.ack_mode_two_sync_at(false, true, true, 2, false),
+            "D2: two-sync"
+        );
         assert_eq!(
             (
                 ack.ack_mode_two_sync_count(),
@@ -2104,11 +2116,11 @@ fn s432_s9_the_ack_mode_rule() {
         );
         ack.set_ack_mode(AckMode::TwoSync);
         assert!(
-            ack.ack_mode_two_sync(false),
+            ack.ack_mode_two_sync(false, false),
             "S5: bound copies under the default two-sync take two-sync (q90 one-sync ends for bound clusters)"
         );
         assert!(
-            !ack.ack_mode_two_sync_at(false, false, false),
+            !ack.ack_mode_two_sync_at(false, false, false, 1, false),
             "a live change applies to the next write: an unbound write keeps q90 one-sync"
         );
         assert_eq!(
@@ -2132,6 +2144,248 @@ fn s432_s9_the_ack_mode_rule() {
         1,
         "a new change logs again: {log}"
     );
+}
+
+/// S6.23 slice G (G1, H5; nv-stx7's order of 22 Nov): the decision over a bound write under `one-sync-holders`, in
+/// order EC, not bound, below policy, gate closed, fewer than two holders, versioned; only a write past all of them
+/// keeps its own one-sync decision. DENY: holders 1 (synthetic), D2 (below policy), holders 3 + versioned, EC, gate
+/// closed with holders 3. ALLOW: gate open + holders 3 + unversioned + at policy; gate open + synthetic holders 2 +
+/// below_policy false. Each two-sync case asserts its own reason counter and no other.
+#[test]
+fn s623_g_the_cross_server_one_sync_decision() {
+    use super::bench_ack::{AckModeEffect, ack_mode_effect};
+    use nv_stx_metadata::catalog::AckMode::OneSyncHolders as Osh;
+    // the pure rule (ec, bound, below, holders, versioned, gate open)
+    for (ec, below, holders, versioned, open, want, what) in [
+        (
+            false,
+            false,
+            1,
+            false,
+            true,
+            AckModeEffect::TooFewHolders,
+            "holders 1",
+        ),
+        (
+            false,
+            false,
+            0,
+            false,
+            true,
+            AckModeEffect::TooFewHolders,
+            "holders unresolved",
+        ),
+        (
+            false,
+            true,
+            2,
+            false,
+            true,
+            AckModeEffect::BelowPolicy,
+            "D2: below policy",
+        ),
+        (
+            false,
+            false,
+            3,
+            true,
+            true,
+            AckModeEffect::Versioned,
+            "holders 3 + versioned",
+        ),
+        (true, false, 3, false, true, AckModeEffect::EcTwoSync, "EC"),
+        (
+            false,
+            false,
+            3,
+            false,
+            false,
+            AckModeEffect::GateClosed,
+            "gate closed, holders 3",
+        ),
+        (
+            false,
+            true,
+            3,
+            true,
+            false,
+            AckModeEffect::BelowPolicy,
+            "below policy before the gate",
+        ),
+        (
+            false,
+            false,
+            1,
+            true,
+            false,
+            AckModeEffect::GateClosed,
+            "the gate before holders",
+        ),
+        (
+            false,
+            false,
+            1,
+            true,
+            true,
+            AckModeEffect::TooFewHolders,
+            "holders before versioned",
+        ),
+        (
+            false,
+            false,
+            3,
+            false,
+            true,
+            AckModeEffect::Unchanged,
+            "ALLOW: C3, unversioned",
+        ),
+        (
+            false,
+            false,
+            2,
+            false,
+            true,
+            AckModeEffect::Unchanged,
+            "ALLOW: holders 2 at policy",
+        ),
+    ] {
+        assert_eq!(
+            ack_mode_effect(Osh, ec, true, below, holders, versioned, open),
+            want,
+            "{what}"
+        );
+    }
+    // not bound (single node, case U) keeps q90 one-sync whatever the holders and versioning say
+    assert_eq!(
+        ack_mode_effect(Osh, false, false, false, 1, true, true),
+        AckModeEffect::Unchanged
+    );
+    // the counted read: each two-sync reason counts on its own counter, one per write
+    let counts = |a: &BenchAck| {
+        (
+            a.ack_mode_two_sync_count(),
+            a.below_policy_two_sync_count(),
+            a.too_few_holders_two_sync_count(),
+            a.versioned_holders_two_sync_count(),
+        )
+    };
+    let ack = BenchAck::default();
+    ack.set_ack_mode(Osh);
+    assert!(
+        !ack.cross_server_gate_open(),
+        "a fresh process: closed (production closed, nothing bed-opened)"
+    );
+    assert_eq!(ack.cross_server_gate_source(), "production-closed");
+    assert!(
+        ack.ack_mode_two_sync_at(false, true, false, 3, false),
+        "gate closed, C3: two-sync"
+    );
+    assert_eq!(counts(&ack), (1, 0, 0, 0), "gate closed: ack_mode_two_sync");
+    assert!(
+        ack.ack_mode_two_sync_at(false, true, true, 2, false),
+        "D2: two-sync"
+    );
+    assert_eq!(counts(&ack), (1, 1, 0, 0), "D2: below_policy");
+    assert!(
+        ack.ack_mode_two_sync_at(true, false, false, 3, false),
+        "EC: two-sync"
+    );
+    assert_eq!(counts(&ack), (1, 1, 0, 0), "EC: not a counted fallback");
+    // with the gate open (the bed opener, below), the holders and versioning reasons
+    #[cfg(feature = "bed-config-source")]
+    {
+        let ack = BenchAck::default();
+        ack.set_ack_mode(Osh);
+        ack.open_cross_server_gate_on_bed();
+        assert!(ack.cross_server_gate_open());
+        assert_eq!(ack.cross_server_gate_source(), "bed-opened");
+        assert!(
+            ack.ack_mode_two_sync_at(false, true, false, 1, false),
+            "holders 1: two-sync"
+        );
+        assert_eq!(counts(&ack), (0, 0, 1, 0), "holders 1: too_few_holders");
+        ack.set_bound_copies(true);
+        assert!(
+            ack.ack_mode_two_sync(false, false),
+            "no W1 placement resolved: holders unknown, two-sync"
+        );
+        assert_eq!(counts(&ack), (0, 0, 2, 0), "unresolved: too_few_holders");
+        assert!(
+            ack.ack_mode_two_sync_at(false, true, false, 3, true),
+            "holders 3 + versioned: two-sync"
+        );
+        assert_eq!(counts(&ack), (0, 0, 2, 1), "versioned: versioned_holders");
+        assert!(
+            ack.ack_mode_two_sync_at(false, true, true, 2, false),
+            "D2 with the gate open: two-sync"
+        );
+        assert_eq!(counts(&ack), (0, 1, 2, 1), "D2: below_policy");
+        assert!(
+            !ack.ack_mode_two_sync_at(false, true, false, 3, false),
+            "ALLOW: C3, unversioned, at policy: one-sync"
+        );
+        assert!(
+            !ack.ack_mode_two_sync_at(false, true, false, 2, false),
+            "ALLOW: holders 2, at policy: one-sync"
+        );
+        assert_eq!(counts(&ack), (0, 1, 2, 1), "the ALLOW cases count nothing");
+    }
+}
+
+/// S6.23 slice G: the bucket versioning W1 passes is the state this process already holds (no metadata read): a
+/// bucket the start or a run-time change listed two-sync, or an Enabled bucket kept one-sync, is versioned; any other
+/// is not.
+#[test]
+fn s623_g_bucket_versioned_is_the_held_state() {
+    let ack = BenchAck::default();
+    assert!(!ack.bucket_versioned(bucket(1)));
+    ack.two_sync_bucket(bucket(1));
+    ack.puts_only_bucket(bucket(2));
+    assert!(ack.bucket_versioned(bucket(1)), "listed two-sync");
+    assert!(ack.bucket_versioned(bucket(2)), "Enabled, PUTs one-sync");
+    assert!(!ack.bucket_versioned(bucket(3)), "unversioned");
+}
+
+/// S6.23 slice G (H5): the bed opener's ERROR names its source. A bed-opened process logs `bed-opened` at the change to
+/// `one-sync-holders`; the opener is set once and never closes.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s623_g_the_bed_opener_names_its_source() {
+    use nv_stx_metadata::catalog::AckMode;
+    let ack = BenchAck::default();
+    let (_, log) = logged_all(|| {
+        ack.open_cross_server_gate_on_bed();
+        ack.open_cross_server_gate_on_bed();
+        ack.set_ack_mode(AckMode::OneSyncHolders);
+    });
+    assert_eq!(log.matches("ERROR").count(), 1, "{log}");
+    assert_eq!(
+        log.matches("WARN").count(),
+        1,
+        "the opener logs once: {log}"
+    );
+    assert!(log.contains("bed-opened"), "{log}");
+    assert!(ack.cross_server_gate_open(), "never closed again");
+}
+
+/// S6.23 slice G (H5) DENY: a build without `bed-config-source` has no opener (`open_cross_server_gate_on_bed` is not
+/// compiled), so the gate is the production constant, closed, for every process; the ERROR names production-closed.
+#[cfg(not(feature = "bed-config-source"))]
+#[test]
+fn s623_g_a_product_build_cannot_open_the_gate() {
+    use super::bench_ack::{PRODUCTION_OPEN, cross_server_one_sync_open};
+    use nv_stx_metadata::catalog::AckMode;
+    assert!(!PRODUCTION_OPEN && !cross_server_one_sync_open());
+    let ack = BenchAck::default();
+    assert!(!ack.cross_server_gate_open());
+    assert_eq!(ack.cross_server_gate_source(), "production-closed");
+    let (_, log) = logged_all(|| ack.set_ack_mode(AckMode::OneSyncHolders));
+    assert!(log.contains("production-closed"), "{log}");
+    assert!(
+        ack.ack_mode_two_sync_at(false, true, false, 3, false),
+        "C3, unversioned: still two-sync"
+    );
+    assert_eq!(ack.ack_mode_two_sync_count(), 1);
 }
 
 /// `f`'s result and what it logged on this thread at WARN or above, as plain text (a scoped subscriber, so the

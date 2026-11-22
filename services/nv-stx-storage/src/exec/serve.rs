@@ -8837,7 +8837,7 @@ impl<S: ExecSource> SessionExec<S> {
         };
         // S4.32 S9: the Complete's W1 read of protection.ack_mode, as a PUT's (`route_put`): over bound copies,
         // one-sync-holders with the S6.26 cross-server gate closed takes two-sync, decided before anything is written
-        if ack.ack_mode_two_sync(false) {
+        if ack.ack_mode_two_sync(false, ack.bucket_versioned(bucket)) {
             return two_sync();
         }
         // q79 C10 (lifts q120's interim; nv-stx's SEAM-05 GATE), S6.23 M3: a Complete answers one-sync only on a start

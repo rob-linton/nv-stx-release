@@ -313,6 +313,12 @@ pub(crate) struct Values {
     #[cfg(feature = "bed-config-source")]
     #[serde(default)]
     metering: Option<MeteringValues>,
+    /// S6.23 slice G (H5; [`ONE_SYNC_CROSS_SERVER_GATE_KEY`]): `[one_sync]`, the bed's opener of the S6.26
+    /// cross-server one-sync gate. Only a bed build (`bed-config-source`) accepts it (every other build: unknown key,
+    /// exit 78), so a product build has no way to open the gate.
+    #[cfg(feature = "bed-config-source")]
+    #[serde(default)]
+    one_sync: OneSyncValues,
     /// S6.23 C1 ([`MEMBERSHIP_LEASE_TTL_KEY`], [`MEMBERSHIP_LEASE_RENEW_KEY`]; lane nv-stx3's ruled exception to "no
     /// new config keys", 15 November 2026): `[membership]`, the writer lease's timing, which only a bed build
     /// (`bed-config-source`) accepts; absent keys take the defaults (20 000 and 5 000 ms). S6.23 L1 (the XO's ruling Q2,
@@ -764,6 +770,22 @@ fn one_sync_audit_reserve_default() -> u64 {
 /// is refused (a reserve with no budget is always at recovery-floor).
 #[cfg(feature = "bed-config-source")]
 pub(crate) const ONE_SYNC_AUDIT_RESERVE_KEY: &str = "one_sync_audit_reserve_events";
+
+/// `[one_sync]` (bed only, `bed-config-source` builds; S6.23 slice G): `cross_server_gate`, `"open"` or `"closed"`;
+/// absent is closed.
+#[cfg(feature = "bed-config-source")]
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OneSyncValues {
+    #[serde(default)]
+    cross_server_gate: Option<String>,
+}
+
+/// The key of the bed's S6.26 cross-server one-sync gate opener (S6.23 slice G, H5): `"open"` opens it for the
+/// process (`exec::bench_ack::BenchAck::open_cross_server_gate_on_bed`), `"closed"` or absent leaves it closed, and
+/// any other value refuses the start (exit 78).
+#[cfg(feature = "bed-config-source")]
+pub(crate) const ONE_SYNC_CROSS_SERVER_GATE_KEY: &str = "one_sync.cross_server_gate";
 
 /// The largest budget the key accepts: 2^24 events (16 × the default).
 #[cfg(feature = "bed-config-source")]
@@ -2502,6 +2524,9 @@ pub(crate) struct StorageConfig {
     /// S6.20 E3b-3: the namespace T1 audit reserve's budget in events ([`ONE_SYNC_AUDIT_RESERVE_KEY`]).
     #[cfg(feature = "bed-config-source")]
     pub(crate) one_sync_audit_reserve_events: u64,
+    /// S6.23 slice G: the bed opened the S6.26 cross-server one-sync gate ([`ONE_SYNC_CROSS_SERVER_GATE_KEY`]).
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) one_sync_cross_server_gate_open: bool,
     /// S6.23 M6a: T in ms ([`MEMBERSHIP_RELEASE_AFTER_KEY`]; S6.23 L1: every `data-path` build).
     #[cfg(feature = "data-path")]
     pub(crate) membership_release_after_ms: u64,
@@ -3018,6 +3043,18 @@ fn parse_inner(
     if !(1..=MAX_AUDIT_RESERVE_EVENTS).contains(&v.one_sync_audit_reserve_events) {
         return Err(field(ONE_SYNC_AUDIT_RESERVE_KEY, "1 to 16777216 events"));
     }
+    // S6.23 slice G: the bed's gate opener is "open" or "closed" (absent: closed); anything else refuses the start
+    #[cfg(feature = "bed-config-source")]
+    let one_sync_cross_server_gate_open = match v.one_sync.cross_server_gate.as_deref() {
+        None | Some("closed") => false,
+        Some("open") => true,
+        Some(_) => {
+            return Err(field(
+                ONE_SYNC_CROSS_SERVER_GATE_KEY,
+                "\"open\" or \"closed\"",
+            ));
+        }
+    };
     // S6.23 C1: SEAM-11 OD-TOP-07, the lease plus its ack margin ends before the 60 s failure-declaration minimum, and
     // it renews at least twice per TTL; refused at start, never clamped
     #[cfg(feature = "bed-config-source")]
@@ -3238,6 +3275,8 @@ fn parse_inner(
         recovery_provider: recovery_provider(v.recovery_provider.as_ref())?,
         #[cfg(feature = "bed-config-source")]
         one_sync_audit_reserve_events: v.one_sync_audit_reserve_events,
+        #[cfg(feature = "bed-config-source")]
+        one_sync_cross_server_gate_open,
         #[cfg(feature = "data-path")]
         membership_release_after_ms: v.membership.release_after_ms,
         #[cfg(feature = "data-path")]

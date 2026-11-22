@@ -1763,6 +1763,10 @@ async fn start_and_serve(
         b.host.set_bench(Arc::clone(ack));
         // S6.19: where one-sync cannot serve safely yet its PUTs take two-sync (automatic, never a refused start)
         b.one_sync_fallback.apply(ack);
+        // S6.23 slice G (H5): the bed config may open the S6.26 cross-server gate for this process, before the ack mode
+        if cfg.one_sync_cross_server_gate_open {
+            ack.open_cross_server_gate_on_bed();
+        }
         // S4.32 S9: the cluster's protection.ack_mode, from the bed source next to its holders[]
         ack.set_ack_mode(b.source.source().catalog().ack_mode());
     }
