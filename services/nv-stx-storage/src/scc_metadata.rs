@@ -2103,17 +2103,13 @@ impl MetadataHandler for ProductHandler {
             // (S4.3 slices (a)+(b)) admitted for CP-023 only (`allowed`); the decision is CP-019's
             key_rewrap::OP_KEY_REWRAP => self.key_rewrap(&id, request),
             // (S4.10b2-1) admitted for CP-023 only (`allowed`); storage checks the relayed evidence before any write
-            security_domain_registration::OP_SDR_RECORD => self.security_domain(
-                &id,
-                request,
-                security_domain_registration::Mode::Record,
-            ),
+            security_domain_registration::OP_SDR_RECORD => {
+                self.security_domain(&id, request, security_domain_registration::Mode::Record)
+            }
             // (S4.10b2-1b) admitted for CP-023 only (`allowed`); the same evidence checks, then reads only
-            security_domain_registration::OP_SDR_CHECK => self.security_domain(
-                &id,
-                request,
-                security_domain_registration::Mode::Check,
-            ),
+            security_domain_registration::OP_SDR_CHECK => {
+                self.security_domain(&id, request, security_domain_registration::Mode::Check)
+            }
             backup_policy::OP_BACKUP_POLICY_CREATE => self.create_backup_policy(&id, request),
             dispatch::OPERATION_BACKUP_POLICY_GET => self.backup_policy_get(&id, request),
             dispatch::OPERATION_BACKUP_OPEN => self.backup_open(&id, request),
