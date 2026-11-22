@@ -834,7 +834,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // runs, else Stop). No instance gets two Starts, or a Start and a Stop, from the two producers
     let unit_control = mgmt::unit_requests::start(
         mgmt::unit_requests::Producer::below(&runtime_dir, node.node_id)
-            .with_dropins(preset_dropins),
+            .with_dropins(std::sync::Arc::clone(&preset_dropins)),
         unit_plan,
         &*node.journal,
         devmode.as_deref(),
@@ -1104,6 +1104,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             node: node.node_id,
             epoch: std::sync::Arc::new(move || mode.as_ref().map(|d| d.state().epoch)),
             config: Some(role_config.clone()),
+            // S4.27 PR-2: kms's preset row's drop-in before each launch
+            dropins: Some(std::sync::Arc::clone(&preset_dropins)),
         }
     });
     // Storage launch token (SEAM-19 §3.6, §3.7; storage an activated role since PR1 of the XO's q134): on a storage
@@ -1207,6 +1209,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             node: node.node_id,
             epoch: std::sync::Arc::new(move || mode.as_ref().map(|d| d.state().epoch)),
             config: Some(role_config.clone()),
+            // S4.27 PR-2: the lb's preset row's drop-in before each launch
+            dropins: Some(std::sync::Arc::clone(&preset_dropins)),
             relaunch: mgmt::storage_launch::Relaunch::default(),
         })
     });

@@ -728,3 +728,83 @@ fn no_answer_within_the_wait_ends_the_pass_with_one_request_queued() {
         ("nv-stx-provider@cp-023.socket", "start")
     );
 }
+
+/// The shipped `dev-combined-bf3-b3220@3` preset's drop-ins, read from `packaging/` (the file the agent loads on fsp01).
+fn s427_p2_shipped_at_3() -> PresetDropins {
+    let p = format!(
+        "{}/../../packaging/core/share/presets/dev-combined-bf3-b3220@3.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let text = std::fs::read_to_string(&p)
+        .unwrap_or_else(|e| panic!("harness: {p} is not readable (NO DATA): {e}"));
+    Arc::new(
+        nv_stx_config::preset::ResourcePreset::from_json(&text)
+            .unwrap()
+            .dropins(),
+    )
+}
+
+/// S4.27 PR-2 ALLOW: `role_preset_request` asks for the role unit's own row of the admitted preset: the storage and lb
+/// rows of the shipped `@3` (the lb's `MemoryMax` and `LimitMEMLOCK` spelled out from the preset JSON), and a kms row
+/// when the preset carries one.
+#[test]
+fn s427_p2_allow_role_preset_request_carries_the_role_units_row() {
+    let shipped = s427_p2_shipped_at_3();
+    for (role, name) in [
+        (ServiceRole::Storage, "nv-stx-storage.service"),
+        (ServiceRole::Lb, "nv-stx-lb.service"),
+    ] {
+        let HelperAction::InstallUnit { unit, dropin } =
+            role_preset_request(role, &shipped).unwrap()
+        else {
+            panic!("not an install_unit");
+        };
+        assert_eq!(unit.as_str(), name);
+        assert_eq!(Some(&dropin), shipped.get(name));
+        assert_eq!(dropin.preset, "dev-combined-bf3-b3220@3");
+    }
+    let Ok(HelperAction::InstallUnit { dropin, .. }) =
+        role_preset_request(ServiceRole::Lb, &shipped)
+    else {
+        panic!("no lb request");
+    };
+    assert_eq!(
+        (dropin.memory_max_bytes, dropin.memlock_bytes),
+        (2_147_483_648, 205_520_896)
+    );
+    let kms = dropins_for(&["nv-stx-kms.service"]);
+    let Ok(HelperAction::InstallUnit { unit, dropin }) =
+        role_preset_request(ServiceRole::Kms, &kms)
+    else {
+        panic!("no kms request");
+    };
+    assert_eq!(unit.as_str(), "nv-stx-kms.service");
+    assert_eq!(Some(&dropin), kms.get("nv-stx-kms.service"));
+}
+
+/// S4.27 PR-2 DENY: a role whose unit the admitted preset has no row for gets no request but `DEP_PRESET_UNFIT` (the
+/// shipped `@3` has no kms row; an unbudgeted preset none at all), and a role that is not kms, storage or lb gets none,
+/// even when the preset budgets its unit.
+#[test]
+fn s427_p2_deny_role_preset_request_without_the_row_or_for_another_role() {
+    let shipped = s427_p2_shipped_at_3();
+    let e = role_preset_request(ServiceRole::Kms, &shipped).unwrap_err();
+    assert!(
+        e.contains("DEP_PRESET_UNFIT") && e.contains("nv-stx-kms.service"),
+        "{e}"
+    );
+    let empty = PresetDropins::default();
+    for role in [ServiceRole::Kms, ServiceRole::Storage, ServiceRole::Lb] {
+        let e = role_preset_request(role, &empty).unwrap_err();
+        assert!(e.contains("DEP_PRESET_UNFIT"), "{e}");
+    }
+    assert!(shipped.contains_key("nv-stx-tikv.service"));
+    for role in [
+        ServiceRole::MetadataTikv,
+        ServiceRole::MetadataPd,
+        ServiceRole::Agent,
+        ServiceRole::Frontend,
+    ] {
+        assert!(role_preset_request(role, &shipped).is_err(), "{role:?}");
+    }
+}
