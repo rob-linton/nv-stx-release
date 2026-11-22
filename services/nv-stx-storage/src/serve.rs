@@ -2340,6 +2340,18 @@ async fn start_and_serve(
             })
         }),
     );
+    // S4.32 S5: `[[storage_peers]]` (bed builds only) opens this node's inbound C4 target to the configured peers,
+    // each admitted only while the 0x22 record the writer lease reads shows it Active (instance generation >= 1);
+    // empty or absent, nothing opens and the start is main's
+    // S4.32 INTERIM: removed by S5b (peer addresses derived from 0x22 Active members)
+    #[cfg(feature = "bed-config-source")]
+    let c4_peers = c4_storage_peers(
+        cfg,
+        bed.as_ref().map(|b| b.own_node),
+        bed_instance,
+        &ident,
+        exec_host.as_ref(),
+    );
     // the accept threads run before READY, so a peer that connects at READY is served
     #[cfg(feature = "bed-file-identity")]
     #[cfg_attr(not(feature = "bed-config-source"), allow(clippy::map_identity))]
@@ -2360,6 +2372,11 @@ async fn start_and_serve(
         #[cfg(feature = "bed-config-source")]
         let ctx = match &exec_host {
             Some(h) => ctx.with_exec(Arc::clone(h) as Arc<dyn crate::acceptor::ExecServe>),
+            None => ctx,
+        };
+        #[cfg(feature = "bed-config-source")]
+        let ctx = match &c4_peers {
+            Some(p) => ctx.with_storage_peers(Arc::clone(p)),
             None => ctx,
         };
         // WP-D3-17 L2: the decision refresh polls the agent
@@ -2741,6 +2758,71 @@ pub(crate) async fn serve_until_stop<S: StopSource, O: OpenDriver>(
     open.abort();
     drop(bridge);
     hosted
+}
+
+/// (S4.32 S5) The C4 storage peers of `cfg`'s `[[storage_peers]]`: `None` (nothing opens) when the list is empty or
+/// the start has no exec host, node, instance or exec identity; otherwise this node's inbound C4 target over its exec
+/// host's data path, admitting a configured peer only while the admitted set fed from the writer lease's `0x22` reads
+/// shows it Active (empty until the first read: fail closed).
+// S4.32 INTERIM: removed by S5b (peer addresses derived from 0x22 Active members)
+#[cfg(feature = "bed-config-source")]
+fn c4_storage_peers(
+    cfg: &StorageConfig,
+    own_node: Option<[u8; 16]>,
+    instance: Option<nv_stx_types::topology::InstanceRef>,
+    ident: &crate::acceptor::Identity,
+    exec_host: Option<
+        &Arc<
+            crate::exec::serve::ExecHost<nv_stx_cp_019_tikv_metadata::bed_source::SharedBedSource>,
+        >,
+    >,
+) -> Option<Arc<crate::acceptor::storage_peer::StoragePeers>> {
+    if cfg.storage_peers.is_empty() {
+        return None;
+    }
+    let opened = (|| {
+        let host = exec_host?;
+        let own = nv_stx_types::id::NodeId::from_bytes(own_node?).ok()?;
+        let (service, digest) = ident.exec_service()?;
+        Some((host, own, instance?, service, digest))
+    })();
+    let Some((host, own, instance, service, digest)) = opened else {
+        tracing::error!(
+            key = crate::config::STORAGE_PEERS_KEY,
+            "S4.32 S5: storage_peers is set but this start has no exec host, node, instance or exec identity; no C4 \
+             peer is served"
+        );
+        return None;
+    };
+    let configured: Vec<nv_stx_types::id::NodeId> =
+        cfg.storage_peers.iter().map(|p| p.node).collect();
+    let set = Arc::new(crate::acceptor::peer_admitted::PeerAdmittedSet::default());
+    {
+        let (set, configured) = (Arc::clone(&set), configured.clone());
+        host.set_peer_feed(Box::new(move |rec| {
+            set.refresh_configured(rec, &own, &configured);
+        }));
+    }
+    let target = crate::exec::peer_stage::PeerTarget::new(
+        own,
+        instance,
+        digest,
+        service.admission,
+        host.c4_stage_host(),
+    );
+    tracing::warn!(
+        peers = configured.len(),
+        "S4.32 S5 (INTERIM, bed): storage_peers opens this node's C4 target to its configured peers, each admitted only \
+         while 0x22 shows it Active"
+    );
+    Some(Arc::new(crate::acceptor::storage_peer::StoragePeers::new(
+        configured,
+        set,
+        Arc::new(crate::acceptor::storage_peer::BlockingTarget {
+            target,
+            rt: tokio::runtime::Handle::current(),
+        }),
+    )))
 }
 
 #[cfg(test)]

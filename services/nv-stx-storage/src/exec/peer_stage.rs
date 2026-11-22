@@ -375,8 +375,8 @@ pub(crate) trait StageHost: Send + Sync {
     ) -> Option<(DriveId, StoreScope)>;
     /// This node's current placement generation (SEAM-11 §3.20); `None` when it cannot be read (fail closed).
     fn placement_generation(&self) -> Option<PlacementGeneration>;
-    /// This node's drives.
-    fn drives(&self) -> &dyn DynDriveIo;
+    /// This node's drives; (S4.32 S5) `None` before its data path opened (a stage then fails, nothing written).
+    fn drives(&self) -> Option<&dyn DynDriveIo>;
     /// S2f: this node's kernel READ store scope of `allocation` on pool `pool`, which must be an allocation of
     /// `scope`'s namespace on that pool, under `capability`; `None` otherwise (the record is not held here). The
     /// default holds nothing.
@@ -919,7 +919,14 @@ impl<H: StageHost> PeerTarget<H> {
             stream: None,
             io: WriteIo::Pool,
         };
-        let done = self.host.drives().write_job(pool, job).await;
+        let Some(drives) = self.host.drives() else {
+            self.set_state(commit, stage_id, state::ABANDONED);
+            tracing::warn!(
+                "C4 stage refused: this node's data path is not open; no receipt is sent"
+            );
+            return Err((RpcStatus::Failed, io::IO_ADMISSION_REJECTED));
+        };
+        let done = drives.write_job(pool, job).await;
         let receipts = match done.receipts {
             Ok(r) => r,
             Err(e) => {
