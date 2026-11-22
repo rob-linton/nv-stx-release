@@ -476,6 +476,7 @@ fn refusal(
         err.code = %error.code(),
         err.kind = error.kind().public_code(),
         err.effect = error.effect().name(),
+        err.origin = error.origin().unwrap_or("-"),
         "exec put refused"
     );
     PutRefused {
