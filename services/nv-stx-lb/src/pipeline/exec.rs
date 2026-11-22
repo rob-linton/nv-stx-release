@@ -3957,6 +3957,8 @@ mod place_tests {
     /// another node has none idle; DENY of the preference: one target, the preference off, or no live own-node session
     /// keep today's pick, each with its reason (off: a pair in neither cache is probed first, `OffProbed`).
     /// CT-RPC-40 (unit part): a session with no own node (unknown topology) is never scored as local (`RemoteNoLocal`).
+    /// CT-TOP-28 and CT-RPC-20 (unit part, at node grain): with comparable cost a PutObject picks the own node
+    /// (`Local`); with no live own-node session (the compute-only case) it routes remotely (`RemoteNoLocal`).
     #[test]
     fn a_put_prefers_the_own_node_and_says_why_when_it_does_not() {
         let p = pool();
@@ -3998,6 +4000,7 @@ mod place_tests {
 
     /// Saturation: every own-node session busy while another node has an idle one sends the PUT to that node; with no
     /// idle session anywhere the own node keeps it.
+    /// CT-TOP-28 and CT-RPC-20 (unit part, at node grain): the faster remote wins over a saturated own node.
     #[test]
     fn a_saturated_own_node_sends_the_put_to_an_idle_other_node() {
         let p = pool();
@@ -4138,6 +4141,7 @@ mod place_tests {
 
     /// The other placements are never probed: the preference off with the pick's pair cached eligible (`off`, routed as
     /// before), and one target. (Off with a pair in neither cache is probed: the `off_` tests below.)
+    /// CT-TOP-28 (unit part): the preference is soft; with it off, a PUT routes as before and nothing extra is asked.
     #[test]
     fn no_other_placement_is_probed() {
         let off = off_pool();

@@ -672,7 +672,9 @@ fn ex_d0_08_the_storage_and_lb_releases_carry_their_shipped_account_fragment() {
         assert_eq!(packed[0].2, shipped, "{name}");
         let k = keys();
         let (_, policy) = fixture_policy(&k);
-        let (unsigned, req, _) = produce_role(r, &d, name, |_| {});
+        // a scratch tag of its own: the tests run in parallel in one process, and two other tests pack `storage`
+        // and `lb` under the bare name (one removed the other's scratch directory mid-read on 22 Nov 2026)
+        let (unsigned, req, _) = produce_role(r, &d, &format!("sysusers-{name}"), |_| {});
         let v = verdict(&sign(&req, &unsigned, &k), &policy)
             .unwrap_or_else(|e| panic!("{name} refused: {e:?}"));
         assert!(
@@ -685,5 +687,65 @@ fn ex_d0_08_the_storage_and_lb_releases_carry_their_shipped_account_fragment() {
     }
     for name in ["kms", "verifier", "console"] {
         assert_eq!(role(name).unwrap().sysusers, None, "{name}");
+    }
+}
+
+/// EX-D0-08 PR 2 (nv-stx3's SEAM-19 ruling Q5): the storage and lb releases carry their role's shipped `tmpfiles.d`
+/// fragment, byte for byte, 0444, at the one path `nv-stx-helper` reads (`share/tmpfiles.d/nv-stx-role.conf`, spelled
+/// out here), beside the sysusers fragment, and the signed release is still admitted; kms, verifier and console carry
+/// none.
+#[test]
+fn ex_d0_08_the_storage_and_lb_releases_carry_their_shipped_tmpfiles_fragment() {
+    assert_eq!(ROLE_TMPFILES_PATH, "share/tmpfiles.d/nv-stx-role.conf");
+    for (name, shipped) in [
+        (
+            "storage",
+            &include_bytes!("../../../../packaging/storage/tmpfiles.d/nv-stx-storage.conf")[..],
+        ),
+        (
+            "lb",
+            &include_bytes!("../../../../packaging/lb/tmpfiles.d/nv-stx-lb.conf")[..],
+        ),
+    ] {
+        let r = role(name).unwrap();
+        assert_eq!(r.tmpfiles, Some(shipped), "{name}");
+        let d = dist_with(
+            (r.package, r.package),
+            inventory(r.package, json!([]), json!([])),
+            |_| {},
+        )
+        .dist;
+        let launcher = r.launcher.map(|bin| launcher_dist(r.package, bin, |_| {}));
+        let (_, files) = assemble(r, &d, launcher.as_ref(), &ids(), &opts()).unwrap();
+        let packed: Vec<_> = files
+            .iter()
+            .filter(|(p, _, _)| p == "share/tmpfiles.d/nv-stx-role.conf")
+            .collect();
+        assert_eq!(packed.len(), 1, "{name}");
+        assert_eq!(packed[0].1, FileMode::ReadOnly, "{name}");
+        assert_eq!(packed[0].2, shipped, "{name}");
+        assert!(
+            files
+                .iter()
+                .any(|(p, _, _)| p == "share/sysusers.d/nv-stx-role.conf"),
+            "{name}"
+        );
+        let k = keys();
+        let (_, policy) = fixture_policy(&k);
+        // a scratch tag of its own: the tests run in parallel in one process, and another test packs `<name>`
+        let (unsigned, req, _) = produce_role(r, &d, &format!("tmpfiles-{name}"), |_| {});
+        let v = verdict(&sign(&req, &unsigned, &k), &policy)
+            .unwrap_or_else(|e| panic!("{name} refused: {e:?}"));
+        assert!(
+            v.manifest
+                .files
+                .iter()
+                .any(|f| f.path == "share/tmpfiles.d/nv-stx-role.conf"
+                    && f.mode == FileMode::ReadOnly),
+            "{name}"
+        );
+    }
+    for name in ["kms", "verifier", "console"] {
+        assert_eq!(role(name).unwrap().tmpfiles, None, "{name}");
     }
 }

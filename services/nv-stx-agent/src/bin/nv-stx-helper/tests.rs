@@ -78,6 +78,46 @@ pub(crate) const AGENT_GR: [&str; 5] = [
     "nvstx-svcadmit:x:994:nvstx-agent",
 ];
 const AGENT_UID: u32 = 990;
+
+/// The `systemd-tmpfiles` stand-in of the role-directory tests (EX-D0-08 PR 2): `argv` must be exactly
+/// `[/usr/bin/systemd-tmpfiles, --create, <one absolute file below /var/lib/nv-stx/releases/>]` (never `--remove`,
+/// `--clean`, `--boot`, a directory or a glob). It reads that file beneath the test root `root` and, as systemd-tmpfiles
+/// would, creates each `d`/`D` path (with its parents) and each `f` path that is absent; `z` creates nothing. Returns
+/// the paths of the lines it applied, in file order. It never validates: that is the helper's job under test.
+pub(crate) fn tmpfiles_stand_in(root: &Path, argv: &[String]) -> Vec<String> {
+    let [prog, op, file] = argv else {
+        panic!("systemd-tmpfiles argv is not [program, --create, file]: {argv:?}");
+    };
+    assert_eq!(prog, "/usr/bin/systemd-tmpfiles");
+    assert_eq!(op, "--create");
+    assert!(
+        file.starts_with("/var/lib/nv-stx/releases/")
+            && file.ends_with("/share/tmpfiles.d/nv-stx-role.conf")
+            && !file.contains(['*', '?', '[']),
+        "{file}"
+    );
+    let text = std::fs::read_to_string(root.join(file.trim_start_matches('/'))).unwrap();
+    let mut applied = Vec::new();
+    for line in text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+    {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        let p = root.join(f[1].trim_start_matches('/'));
+        match f[0] {
+            "d" | "D" => std::fs::create_dir_all(&p).unwrap(),
+            "f" if !p.exists() => {
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(&p, b"").unwrap();
+            }
+            "f" | "z" => {}
+            other => panic!("the stand-in applies d, D, f and z lines only, not {other}"),
+        }
+        applied.push(f[1].to_owned());
+    }
+    applied
+}
 const AGENT_GID: u32 = 990;
 
 fn repo() -> PathBuf {
