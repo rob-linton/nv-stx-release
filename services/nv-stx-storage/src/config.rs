@@ -320,6 +320,13 @@ pub(crate) struct Values {
     #[cfg(feature = "bed-config-source")]
     #[serde(default)]
     storage_peers: Vec<StoragePeerValues>,
+    /// S4.32 S5 part 3 ([`SERVER_KEY`]): this node's own server label, the bed's `servers[]` binding with each
+    /// `[[storage_peers]]` entry's `server`. Only a bed build (`bed-config-source`) accepts it (every other build:
+    /// unknown key, exit 78); absent everywhere, no server binding exists and every PUT takes case U.
+    // S4.32 INTERIM: removed by S5b (the server binding comes from the 0x22 member field `server`)
+    #[cfg(feature = "bed-config-source")]
+    #[serde(default)]
+    server: Option<String>,
     /// S6.23 slice G (H5; [`ONE_SYNC_CROSS_SERVER_GATE_KEY`]): `[one_sync]`, the bed's opener of the S6.26
     /// cross-server one-sync gate. Only a bed build (`bed-config-source`) accepts it (every other build: unknown key,
     /// exit 78), so a product build has no way to open the gate.
@@ -611,6 +618,10 @@ struct StoragePeerValues {
     node: String,
     /// Its `storage.rpc` (SEAM-12 0x0020) address, `tcp://ip:port`.
     addr: String,
+    /// (S4.32 S5 part 3) Its server label ([`SERVER_KEY`]); all entries and the node's own `server` carry one, or
+    /// none does.
+    #[serde(default)]
+    server: Option<String>,
 }
 
 /// One C4 storage peer (S4.32 S5): the node the dialler holds the session to (its verified admission decision must
@@ -621,6 +632,62 @@ struct StoragePeerValues {
 pub(crate) struct StoragePeer {
     pub(crate) node: nv_stx_types::id::NodeId,
     pub(crate) addr: std::net::SocketAddr,
+    /// (S4.32 S5 part 3) Its server, from its `server` label ([`server_of_label`]); `None` when the bed binds none.
+    pub(crate) server: Option<nv_stx_types::id::ServerId>,
+}
+
+/// S4.32 S5 part 3: the bed's server binding key, the node's own `server` and each `[[storage_peers]]` entry's.
+// S4.32 INTERIM: removed by S5b (the server binding comes from the 0x22 member field `server`)
+#[cfg(feature = "bed-config-source")]
+pub(crate) const SERVER_KEY: &str = "server";
+
+/// The longest server label.
+#[cfg(feature = "bed-config-source")]
+const MAX_SERVER_LABEL: usize = 64;
+
+/// S4.32 S5 part 3: the `ServerId` a bed server label names: the first 16 bytes of SHA-256 over a fixed domain and the
+/// label, so every node of the bed derives the same id from the same label. `None` for a label that is empty, longer
+/// than 64 bytes or holds a byte outside `[A-Za-z0-9._-]`.
+// S4.32 INTERIM: removed by S5b (the server binding comes from the 0x22 member field `server`)
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn server_of_label(label: &str) -> Option<nv_stx_types::id::ServerId> {
+    let ok = (1..=MAX_SERVER_LABEL).contains(&label.len())
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if !ok {
+        return None;
+    }
+    let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+    ctx.update(b"nv-stx/s432-bed-server-label/v1\0");
+    ctx.update(label.as_bytes());
+    let d = ctx.finish();
+    let b = <[u8; 16]>::try_from(d.as_ref().get(..16)?).ok()?;
+    nv_stx_types::id::ServerId::from_bytes(b).ok()
+}
+
+/// S4.32 S5 part 3: the node's own server (its `server` label) and each peer's: every one labelled, or none (no
+/// binding, case U). A label on some but not all is refused (exit 78), so a bed never runs half bound.
+// S4.32 INTERIM: removed by S5b (the server binding comes from the 0x22 member field `server`)
+#[cfg(feature = "bed-config-source")]
+fn bed_server(
+    own: Option<&str>,
+    peers: &[StoragePeerValues],
+) -> Result<Option<nv_stx_types::id::ServerId>, StorageConfigError> {
+    let labelled = peers.iter().filter(|p| p.server.is_some()).count();
+    match own {
+        None if labelled == 0 => Ok(None),
+        Some(l) if labelled == peers.len() => server_of_label(l).map(Some).ok_or_else(|| {
+            field(
+                SERVER_KEY,
+                "a server label is 1-64 bytes of A-Z, a-z, 0-9, '.', '_' or '-'",
+            )
+        }),
+        _ => Err(field(
+            SERVER_KEY,
+            "the node's own server and every storage_peers entry's server are all set, or none is",
+        )),
+    }
 }
 
 /// The `[[storage_peers]]` entries: each `node` 32 hex digits (a valid NodeId, listed once) and `addr` `tcp://ip:port`
@@ -656,7 +723,16 @@ fn storage_peers(v: &[StoragePeerValues]) -> Result<Vec<StoragePeer>, StorageCon
         if out.iter().any(|o| o.node == node) {
             return Err(field(STORAGE_PEERS_KEY, "each node may be listed once"));
         }
-        out.push(StoragePeer { node, addr });
+        let server = match p.server.as_deref() {
+            None => None,
+            Some(l) => Some(server_of_label(l).ok_or_else(|| {
+                field(
+                    STORAGE_PEERS_KEY,
+                    "each server label is 1-64 bytes of A-Z, a-z, 0-9, '.', '_' or '-'",
+                )
+            })?),
+        };
+        out.push(StoragePeer { node, addr, server });
     }
     Ok(out)
 }
@@ -2551,6 +2627,11 @@ pub(crate) struct StorageConfig {
     // S4.32 INTERIM: removed by S5b (peer addresses derived from 0x22 Active members)
     #[cfg(feature = "bed-config-source")]
     pub(crate) storage_peers: Vec<StoragePeer>,
+    /// S4.32 S5 part 3: this node's own server ([`SERVER_KEY`]); `None` (the default) binds no server, so the W1 pin
+    /// has no bound view (case U).
+    // S4.32 INTERIM: removed by S5b (the server binding comes from the 0x22 member field `server`)
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) server: Option<nv_stx_types::id::ServerId>,
     /// S4.2: the provider release the broker's linked CP-018 answers to ([`CP018_PROVIDER_KEY`]); `None` admits no
     /// provider.
     #[cfg(feature = "provider-cp-018")]
@@ -3318,6 +3399,8 @@ fn parse_inner(
         metering: metering(v.metering.as_ref())?,
         #[cfg(feature = "bed-config-source")]
         storage_peers: storage_peers(&v.storage_peers)?,
+        #[cfg(feature = "bed-config-source")]
+        server: bed_server(v.server.as_deref(), &v.storage_peers)?,
         #[cfg(feature = "provider-cp-018")]
         cp018_provider,
         #[cfg(feature = "dev-gate")]

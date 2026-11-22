@@ -1168,6 +1168,67 @@ fn s432_s5_the_bed_config_source_build_parses_storage_peers() {
     );
 }
 
+/// S4.32 S5 part 3 (item 2), DENY half: a build without `bed-config-source` refuses the node's own `server` key as an
+/// unknown key (exit 78), so a product config can never bind a server from config (production keeps no W1 source).
+#[cfg(not(feature = "bed-config-source"))]
+#[test]
+fn s432_s5_a_product_build_refuses_the_server_key() {
+    let mut v = values("no-server");
+    v["server"] = json!("srv-a");
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+}
+
+/// S4.32 S5 part 3 (item 2), ALLOW half: a bed build takes the node's own `server` label and each `[[storage_peers]]`
+/// entry's; the same label names the same `ServerId` on every node, distinct labels distinct ids. PRESERVE: no label
+/// anywhere is no binding (`server` None, every peer's None: case U). DENY: a label on some but not all, an empty or
+/// over-long label, or one with a byte outside `[A-Za-z0-9._-]`, is refused at load.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s432_s5_the_bed_build_binds_servers_from_labels() {
+    use crate::config::server_of_label;
+    let peers = |b: &str, c: &str| {
+        json!([
+            { "node": "3d".repeat(16), "addr": "tcp://10.0.0.2:7443", "server": b },
+            { "node": "3e".repeat(16), "addr": "tcp://10.0.0.3:7443", "server": c }
+        ])
+    };
+    let mut v = values("servers");
+    v["server"] = json!("srv-a");
+    v["storage_peers"] = peers("srv-b", "srv-a");
+    let c = parse_t(&file(v, ROLE)).expect("valid");
+    assert_eq!(c.server, server_of_label("srv-a"));
+    assert_eq!(c.storage_peers[0].server, server_of_label("srv-b"));
+    assert_eq!(
+        c.storage_peers[1].server, c.server,
+        "one label, one server id"
+    );
+    assert_ne!(c.storage_peers[0].server, c.server);
+    // PRESERVE: no label anywhere
+    let mut none = values("servers-none");
+    none["storage_peers"] = json!([{ "node": "3d".repeat(16), "addr": "tcp://10.0.0.2:7443" }]);
+    let c = parse_t(&file(none, ROLE)).expect("valid");
+    assert_eq!(c.server, None);
+    assert_eq!(c.storage_peers[0].server, None);
+    // DENY: half labelled, either way round
+    let mut own_only = values("servers-own-only");
+    own_only["server"] = json!("srv-a");
+    own_only["storage_peers"] = json!([{ "node": "3d".repeat(16), "addr": "tcp://10.0.0.2:7443" }]);
+    assert!(parse_t(&file(own_only, ROLE)).is_err(), "own label only");
+    let mut peer_only = values("servers-peer-only");
+    peer_only["storage_peers"] = peers("srv-b", "srv-c");
+    assert!(parse_t(&file(peer_only, ROLE)).is_err(), "peer labels only");
+    for bad in ["", "srv a", "srv/a", &"x".repeat(65)] {
+        let mut v = values("servers-bad");
+        v["server"] = json!(bad);
+        v["storage_peers"] = peers("srv-b", "srv-c");
+        assert!(parse_t(&file(v, ROLE)).is_err(), "own label {bad:?}");
+        let mut v = values("servers-bad-peer");
+        v["server"] = json!("srv-a");
+        v["storage_peers"] = peers(bad, "srv-c");
+        assert!(parse_t(&file(v, ROLE)).is_err(), "peer label {bad:?}");
+    }
+}
+
 /// S6.27 drive write variant, DENY half: a build without `bed-config-source` refuses `[metadata] bed_stripe` as an
 /// unknown key (exit 78), so the product's write variant never depends on a bed key.
 #[cfg(not(feature = "bed-config-source"))]

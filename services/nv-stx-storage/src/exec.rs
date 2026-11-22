@@ -283,6 +283,9 @@ pub(crate) mod cross_server;
 // `DynDriveIo` beside the node's own drives, and its W6 re-check)
 #[cfg(feature = "data-path")]
 pub(crate) mod copier;
+// S4.32 slice S5 part 3: the bed's `servers[]` W1 source (the `server` labels of a bed config); INTERIM until S5b
+#[cfg(feature = "data-path")]
+pub(crate) mod bed_servers;
 // P3b-2 S4: where the exec server's metadata, stand-ins and rings come from (the bed file, or the product start)
 #[cfg(feature = "data-path")]
 pub(crate) mod source;
