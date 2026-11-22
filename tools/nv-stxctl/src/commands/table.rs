@@ -311,8 +311,10 @@ pub(crate) const COMMANDS: &[Command] = &[
     offline(
         "schema",
         &["schema"],
-        &[],
-        "Print this document: every command, its arguments, transport and operations (no endpoint, no network).",
+        // S2.19 slice 3: the skill's command index instead of the document
+        &[Arg::opt("--format", "schema_format")],
+        "Print this document: every command, its arguments, transport and operations (no endpoint, no network); \
+         --format skill-index prints the nv-stxctl skill's markdown command index instead.",
     ),
     // --- the node's agent.mgmt (SEAM-17 §3.24.1) ---
     node(
@@ -4511,6 +4513,12 @@ pub(crate) const VALUES: &[Value] = &[
     v("run_seconds", "whole seconds, 1..=1800", "15"),
     v("s3_endpoint", "<host>:<port>", "s3.example:9443"),
     v("scenario", "a scenario code/name", "mgt/login"),
+    v(
+        "schema_format",
+        "schema's output: skill-index, the nv-stxctl skill's markdown command index (without --format, the JSON \
+         document)",
+        "skill-index",
+    ),
     v("seconds", "whole seconds, at least 1", "600"),
     s(
         "secret_fd",
