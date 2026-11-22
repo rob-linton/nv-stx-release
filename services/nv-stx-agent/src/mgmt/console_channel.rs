@@ -18,9 +18,15 @@
 //!   console silent for 3 × `heartbeat_ms` is dead. GOAWAY, SESSION_ERROR, an ended body or a lost connection close
 //!   the session, and the card reconnects after a jittered backoff from [`ChannelTiming::backoff_base`] doubling up to
 //!   [`ChannelTiming::backoff_cap`] (1 s → 60 s in production); a session that reached HELLO_ACK resets it.
-//! - **Bounded output.** Outgoing frames are small (HELLO, PING, PONG, SESSION_ERROR); a console that stops reading
-//!   cannot make the card buffer more than [`OUTGOING_LIMIT`] past the stream's send capacity: past it the session
-//!   closes and reconnects.
+//! - **Bounded output.** The card never buffers more than [`OUTGOING_LIMIT`] past the stream's send capacity. A
+//!   session frame (HELLO, PING, PONG, GOAWAY, SESSION_ERROR) and a card REQUEST are small and queued at once, counted
+//!   against that limit; past it the session closes `backpressure` and reconnects. A RESPONSE can be as large as the
+//!   max frame body (a `dev.dumps.fetch` chunk is about 61.5 KB, close to h2's default 65,535-byte window, and the
+//!   largest frame is larger than that window), so it waits for the console's window (h2 `poll_capacity`) and goes
+//!   out in pieces as window is granted, never past the capacity; the console reassembles frames from the byte
+//!   stream. A console that grants no window for 3 × the heartbeat (the dead-console bound) while a RESPONSE waits
+//!   closes the session `backpressure` too. The close's warn carries the frame's type and size, the capacity, the
+//!   bytes still queued and how long the frame waited.
 //! - **View** (R-C8): [`ChannelState`] says whether a session is up, in memory only.
 //! - **Renewal** (S1.9 C2c; SEAM-23 §3.6.1; owner rulings RN-2, RN-3, RN-7). Inside a live session after HELLO_ACK the
 //!   card renews its credential when the card's clock reaches notBefore + lifetime × f of the current leaf, f drawn once
@@ -604,8 +610,9 @@ pub(crate) enum Close {
     SessionError(u32),
     /// The card closed with `SESSION_ERROR(code)`.
     Sent(ErrorCode),
-    /// The console stopped reading past [`OUTGOING_LIMIT`].
-    Backpressure,
+    /// The console stopped reading: a frame queued past [`OUTGOING_LIMIT`], or a RESPONSE got no window for its
+    /// bound; what was queued then.
+    Backpressure(Backlog),
     /// A renewed credential is durable: the card closed with `GOAWAY` to reconnect with it at once (RN-7 step 4).
     Renewed,
     /// The renewal in flight had no RESPONSE within `RENEW_TTL_MS`: the card closed with `GOAWAY`; the task reconnects
@@ -628,6 +635,21 @@ pub(crate) enum Close {
     CoreChanged,
 }
 
+/// What the card had queued when it closed `backpressure` (the close's warn logs it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Backlog {
+    /// The frame that did not fit.
+    pub(crate) frame_type: FrameType,
+    /// Its size, header included.
+    pub(crate) frame_len: usize,
+    /// The stream's send capacity at the close.
+    pub(crate) capacity: usize,
+    /// Bytes queued past the capacity (a session frame), or the RESPONSE's bytes not yet handed to h2.
+    pub(crate) queued: usize,
+    /// How long the RESPONSE waited for window (0 for a session frame, which never waits).
+    pub(crate) waited_ms: u64,
+}
+
 /// Row 26r3 attempt 6: whether the node's core facts `now` (as [`PackageHost::core_facts`] reads them) differ from the
 /// `sent` HELLO's keys 15-16. An unreadable generation (`None`) is no change: the HELLO keeps reporting the last one.
 fn core_differs(sent: ([u8; 32], u64), now: ([u8; 32], Option<u64>)) -> bool {
@@ -647,7 +669,7 @@ impl Close {
             Close::GoAway(_) => "goaway",
             Close::SessionError(_) => "session_error",
             Close::Sent(_) => "card_session_error",
-            Close::Backpressure => "backpressure",
+            Close::Backpressure(_) => "backpressure",
             Close::Renewed => "renewed",
             Close::RenewTimeout => "renew_timeout",
             Close::Released => "released",
@@ -851,12 +873,25 @@ pub(crate) async fn run(
             );
             return;
         }
-        tracing::warn!(
-            binding_generation = t.g.get(),
-            cause = close.cause(),
-            code = close.code(),
-            "nvcc/1 channel closed"
-        );
+        match close {
+            Close::Backpressure(b) => tracing::warn!(
+                binding_generation = t.g.get(),
+                cause = close.cause(),
+                code = close.code(),
+                f.frame_type = ?b.frame_type,
+                f.frame_len = b.frame_len,
+                f.capacity = b.capacity,
+                f.queued = b.queued,
+                f.waited_ms = b.waited_ms,
+                "nvcc/1 channel closed"
+            ),
+            _ => tracing::warn!(
+                binding_generation = t.g.get(),
+                cause = close.cause(),
+                code = close.code(),
+                "nvcc/1 channel closed"
+            ),
+        }
         if was_up {
             failures = 0;
         }
@@ -1116,8 +1151,15 @@ impl Session {
         } else {
             self.unsent = self.unsent.saturating_add(len);
             if self.unsent > OUTGOING_LIMIT {
+                let backlog = Backlog {
+                    frame_type,
+                    frame_len: len,
+                    capacity: self.send.capacity(),
+                    queued: self.unsent,
+                    waited_ms: 0,
+                };
                 self.send.send_reset(h2::Reason::CANCEL);
-                return Err(Close::Backpressure);
+                return Err(Close::Backpressure(backlog));
             }
         }
         // the session is one h2 stream: only GOAWAY and SESSION_ERROR end it; a per-stream RESPONSE's
@@ -1125,6 +1167,60 @@ impl Session {
         let end = flags & FLAG_END_STREAM != 0
             && matches!(frame_type, FrameType::GoAway | FrameType::SessionError);
         self.send.send_data(f, end).map_err(|_| Close::Ended)
+    }
+
+    /// The RESPONSE to the console's REQUEST on `stream_id`, never queued past the stream's send capacity: it waits for
+    /// the console's window (h2 `poll_capacity`) and goes to h2 in pieces as window is granted, because one frame (up
+    /// to the max frame body) can be larger than the whole window, which h2 never grants past. The console's reader
+    /// reassembles frames from the byte stream. No window for `bound` closes `backpressure`. `Ok(true)` when it waited.
+    async fn respond(
+        &mut self,
+        stream_id: u64,
+        out: &[u8],
+        bound: Duration,
+    ) -> Result<bool, Close> {
+        let Some(mut rest) = frame(FrameType::Response, FLAG_END_STREAM, stream_id, out) else {
+            return Err(Close::Config);
+        };
+        let frame_len = rest.len();
+        let start = Instant::now();
+        let mut waited = false;
+        while !rest.is_empty() {
+            self.send.reserve_capacity(rest.len());
+            let granted = self.send.capacity();
+            if granted == 0 {
+                waited = true;
+                let more = tokio::time::timeout_at(
+                    start + bound,
+                    std::future::poll_fn(|cx| self.send.poll_capacity(cx)),
+                )
+                .await;
+                match more {
+                    Ok(Some(Ok(_))) => continue,
+                    Ok(None | Some(Err(_))) => return Err(Close::Ended),
+                    Err(_) => {
+                        let backlog = Backlog {
+                            frame_type: FrameType::Response,
+                            frame_len,
+                            capacity: self.send.capacity(),
+                            queued: rest.len(),
+                            waited_ms: u64::try_from(start.elapsed().as_millis())
+                                .unwrap_or(u64::MAX),
+                        };
+                        self.send.send_reset(h2::Reason::CANCEL);
+                        return Err(Close::Backpressure(backlog));
+                    }
+                }
+            }
+            let piece = rest.split_to(granted.min(rest.len()));
+            // a RESPONSE's FLAG_END_STREAM ends its nvcc stream only, never the session's h2 stream
+            self.send
+                .send_data(piece, false)
+                .map_err(|_| Close::Ended)?;
+        }
+        // capacity was granted after everything queued before: nothing is past the window now
+        self.unsent = 0;
+        Ok(waited)
     }
 
     /// Sends `GOAWAY(reason)` and ends the request body (or resets the stream when the body cannot be encoded).
@@ -1616,10 +1712,14 @@ impl Session {
                                 let Ok(out) = resp.encode() else {
                                     return self.error(err::ERR_INTERNAL);
                                 };
-                                if let Err(c) =
-                                    self.send_frame_on(header.stream_id, FrameType::Response, FLAG_END_STREAM, &out)
-                                {
-                                    return c;
+                                // bounded as a silent console is: a console that grants no window for 3 x heartbeat
+                                // is as dead
+                                match self.respond(header.stream_id, &out, silence).await {
+                                    // the console returned window, so it is reading: not silent, though the frames it
+                                    // sent meanwhile are still unread
+                                    Ok(true) => last_seen = Instant::now(),
+                                    Ok(false) => {}
+                                    Err(c) => return c,
                                 }
                             }
                             // R-C3: the card serves no console DATA, EVENT, CANCEL or WINDOW_UPDATE yet, and a RESPONSE on
@@ -2445,5 +2545,292 @@ mod tests {
         ));
         assert!(!mode_reconnect_now(sent, Some(sent)));
         assert!(!mode_reconnect_now(sent, None));
+    }
+
+    /// The console's side of [`h2_session`]: the card's request body it reads, and its response body it writes.
+    type ConsoleEnd = (h2::RecvStream, h2::SendStream<Bytes>);
+
+    /// A card [`Session`] over a real h2 stream with h2's DEFAULT windows on both ends (65,535 bytes for the stream and
+    /// the connection: the agent's client builder sets none, nor does the console's server builder), and the console's
+    /// end of it. The console's connection is driven; nothing reads the card's body until the test does.
+    async fn h2_session() -> (Session, ConsoleEnd) {
+        let (card_io, console_io) = tokio::io::duplex(1 << 20);
+        let console = tokio::spawn(async move {
+            let mut conn = h2::server::handshake(console_io).await.unwrap();
+            let (req, mut respond) = conn.accept().await.unwrap().unwrap();
+            tokio::spawn(async move { while conn.accept().await.is_some() {} });
+            let ok = http::Response::builder()
+                .status(200)
+                .header(http::header::CONTENT_TYPE, CHANNEL_CONTENT_TYPE)
+                .body(())
+                .unwrap();
+            let send = respond.send_response(ok, false).unwrap();
+            (req.into_body(), send)
+        });
+        let (client, conn) = h2::client::handshake(card_io).await.unwrap();
+        tokio::spawn(conn);
+        let mut client = client.ready().await.unwrap();
+        let req = http::Request::builder()
+            .method(http::Method::POST)
+            .uri("https://console.test/v1/channel")
+            .body(())
+            .unwrap();
+        let (resp, send) = client.send_request(req, false).unwrap();
+        let resp = resp.await.unwrap();
+        let s = Session {
+            send,
+            recv: resp.into_body(),
+            buf: Vec::new(),
+            unsent: 0,
+            devmode: None,
+            packages: None,
+            data_stack: None,
+            mode_watch: None,
+            core_watch: None,
+        };
+        (s, console.await.unwrap())
+    }
+
+    /// The bytes of chunk `i` of the test's core: a pattern no two neighbouring chunks share.
+    fn core_chunk(i: u64) -> Vec<u8> {
+        (0..61_440u64).map(|j| ((i * 7 + j) % 251) as u8).collect()
+    }
+
+    /// The RESPONSE `dev.dumps.fetch` answers for chunk `i` (`dev::dumps`' shape: 200, the `DevDumpChunk` inline).
+    fn fetch_response(i: u64, chunks: u64) -> Vec<u8> {
+        use nv_stx_console_proto::envelope::DevDumpChunk;
+        let chunk = DevDumpChunk {
+            offset: i * 61_440,
+            data: core_chunk(i),
+            total: chunks * 61_440,
+            sha256: (i == 0).then_some([0x5A; 32]),
+            critical_keys: Vec::new(),
+        };
+        ChannelResponse {
+            request_id: RequestId::from_bytes([0x33; 16]).unwrap(),
+            http_status: 200,
+            error: None,
+            headers: Vec::new(),
+            operation_id: None,
+            body: BodyDescriptor::Inline(chunk.encode().unwrap()),
+            critical_keys: Vec::new(),
+        }
+        .encode()
+        .unwrap()
+    }
+
+    /// The next whole frame of the card's body other than a PING, the console's frame reader's way, except that it
+    /// returns no window: `owed` counts the bytes the caller must still release.
+    async fn read_holding_window(
+        recv: &mut h2::RecvStream,
+        buf: &mut Vec<u8>,
+        owed: &mut usize,
+    ) -> Result<(FrameHeader, Vec<u8>), String> {
+        loop {
+            if buf.len() >= HEADER_LEN {
+                let mut h = [0u8; HEADER_LEN];
+                h.copy_from_slice(buf.get(..HEADER_LEN).unwrap());
+                let header = FrameHeader::decode(&h, DEFAULT_MAX_FRAME_BODY).unwrap();
+                let end = HEADER_LEN + usize::try_from(header.body_len).unwrap();
+                if buf.len() >= end {
+                    let body = buf.get(HEADER_LEN..end).unwrap().to_vec();
+                    buf.drain(..end);
+                    if header.frame_type == FrameType::Ping {
+                        continue;
+                    }
+                    return Ok((header, body));
+                }
+            }
+            let chunk = match recv.data().await {
+                None => return Err(format!("ended, {} bytes buffered", buf.len())),
+                Some(Err(e)) => return Err(format!("{e:?}, {} bytes buffered", buf.len())),
+                Some(Ok(c)) => c,
+            };
+            *owed += chunk.len();
+            buf.extend_from_slice(&chunk);
+        }
+    }
+
+    /// One `dev.dumps.fetch` of `chunks` chunks and then one frame of 250,000 bytes (larger than the whole window), each
+    /// answered through [`Session::respond`] over [`h2_session`] (default windows). The console asks one REQUEST at a
+    /// time, as `nv-stxctl dev sessions dumps fetch` does, and reads every RESPONSE whole. With `late_window` it returns
+    /// the window of a RESPONSE only just after it sent the next REQUEST, so that REQUEST reaches the card while its
+    /// send capacity is still below one RESPONSE (a WINDOW_UPDATE that lags on the link); without it, it returns window
+    /// as it reads, as the console's frame reader does. The card's close (the chunk, the frame's size, the cause) is
+    /// the `Err`.
+    fn fetch_over_default_windows(chunks: u64, late_window: bool) -> Result<(), String> {
+        use nv_stx_console_proto::envelope::DevDumpChunk;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (mut s, (mut card_body, mut console_send)) = h2_session().await;
+            let big: Vec<u8> = (0..250_000u32).map(|i| (i % 253) as u8).collect();
+            let want_big = big.clone();
+            let console = tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut owed = 0usize;
+                let mut core = Vec::new();
+                for i in 0..=chunks {
+                    // the console's REQUEST for chunk i on its next odd stream
+                    let stream = 2 * i + 1;
+                    console_send
+                        .send_data(
+                            frame(FrameType::Request, 0, stream, &[0xA0]).unwrap(),
+                            false,
+                        )
+                        .unwrap();
+                    if late_window || owed > 0 {
+                        // the REQUEST leaves first; the window of the previous RESPONSE follows it
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                    if owed > 0 {
+                        let _ = card_body.flow_control().release_capacity(owed);
+                        owed = 0;
+                    }
+                    let mut held = 0usize;
+                    // the frame larger than the window can only arrive with window returned as it is read
+                    let got = if late_window && i < chunks {
+                        read_holding_window(&mut card_body, &mut buf, &mut held).await
+                    } else {
+                        try_card_frame(&mut card_body, &mut buf).await
+                    };
+                    owed += held;
+                    let (h, body) = got.map_err(|e| format!("chunk {i}: the card's body {e}"))?;
+                    if (h.frame_type, h.stream_id) != (FrameType::Response, stream) {
+                        return Err(format!(
+                            "chunk {i}: {:?} on stream {}",
+                            h.frame_type, h.stream_id
+                        ));
+                    }
+                    if i == chunks {
+                        assert_eq!(
+                            body, want_big,
+                            "the frame larger than the window arrived whole"
+                        );
+                        break;
+                    }
+                    let r = ChannelResponse::decode(&body).unwrap();
+                    assert_eq!(r.http_status, 200);
+                    let BodyDescriptor::Inline(b) = r.body else {
+                        panic!("an inline body: {:?}", r.body);
+                    };
+                    let c = DevDumpChunk::decode(&b).unwrap();
+                    assert_eq!((c.offset, c.total), (i * 61_440, chunks * 61_440));
+                    core.extend(c.data);
+                }
+                Ok::<_, String>(core)
+            });
+            for i in 0..=chunks {
+                let Ok(Some((h, _))) = s.next(DEFAULT_MAX_FRAME_BODY).await else {
+                    return Err(format!("chunk {i}: no console REQUEST"));
+                };
+                assert_eq!(h.frame_type, FrameType::Request);
+                let out = if i < chunks {
+                    fetch_response(i, chunks)
+                } else {
+                    big.clone()
+                };
+                if let Err(c) = s.respond(h.stream_id, &out, Duration::from_secs(10)).await {
+                    console.abort();
+                    return Err(format!(
+                        "chunk {i} of {chunks} ({} bytes): the session closed {} ({c:?})",
+                        out.len(),
+                        c.cause()
+                    ));
+                }
+            }
+            let core = console.await.unwrap()?;
+            let want: Vec<u8> = (0..chunks).flat_map(core_chunk).collect();
+            assert_eq!(core.len(), usize::try_from(chunks * 61_440).unwrap());
+            assert!(core == want, "the fetched core differs from the card's");
+            Ok(())
+        })
+    }
+
+    /// ALLOW, the 22 November 2026 card failure (`nvcc/1 channel closed`, cause `backpressure`, during `nv-stxctl dev
+    /// sessions dumps fetch`): each 61,440-byte chunk is one RESPONSE frame of about 61.5 KB, close to h2's default
+    /// 65,535-byte window. A 6.4 MB fetch (104 chunks) and one 250,000-byte frame arrive whole and in order over default
+    /// windows, both with a console that returns window as it reads and with one whose window lags its next REQUEST;
+    /// the session never closes `backpressure`.
+    #[test]
+    fn a_multi_megabyte_dumps_fetch_is_answered_whole_over_default_h2_windows() {
+        let failed: Vec<String> = [false, true]
+            .into_iter()
+            .filter_map(|late_window| {
+                fetch_over_default_windows(104, late_window)
+                    .err()
+                    .map(|e| format!("late_window {late_window}: {e}"))
+            })
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// DENY: a console that never returns window (it reads nothing, so its h2 sends no WINDOW_UPDATE) still closes the
+    /// session `backpressure`: the first RESPONSE fits the default window, the second waits for the bound and no
+    /// longer, then the session closes with the frame's sizes. PRESERVE: small session frames (PONG) are queued past the
+    /// window exactly as before, up to [`OUTGOING_LIMIT`], and the next one closes `backpressure` at once.
+    #[test]
+    fn a_console_that_returns_no_window_still_closes_backpressure() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (mut s, _console) = h2_session().await;
+            let out = fetch_response(0, 2);
+            s.respond(1, &out, Duration::from_millis(200))
+                .await
+                .unwrap();
+            let start = Instant::now();
+            let c = s
+                .respond(3, &out, Duration::from_millis(200))
+                .await
+                .unwrap_err();
+            let waited = start.elapsed();
+            assert_eq!(c.cause(), "backpressure", "{c:?}");
+            assert!(
+                waited >= Duration::from_millis(200) && waited < Duration::from_secs(5),
+                "the RESPONSE waited {waited:?} for window, bounded by 200 ms"
+            );
+            let Close::Backpressure(b) = c else {
+                panic!("{c:?}");
+            };
+            let len = HEADER_LEN + out.len();
+            assert_eq!(
+                (b.frame_type, b.frame_len, b.capacity),
+                (FrameType::Response, len, 0)
+            );
+            // the default window's last 65,535 - len bytes went out; the rest of the frame waited, and nothing more
+            assert_eq!(b.queued, 2 * len - 65_535, "{b:?}");
+            assert!(b.waited_ms >= 200, "{b:?}");
+
+            let (mut s, _console) = h2_session().await;
+            let pong = [0u8; PING_BODY_LEN];
+            let len = HEADER_LEN + PING_BODY_LEN;
+            let mut queued = 0usize;
+            let c = loop {
+                match s.send_frame(FrameType::Pong, 0, &pong) {
+                    Ok(()) => queued += len,
+                    Err(c) => break c,
+                }
+                assert!(queued <= 1 << 20, "no close after {queued} bytes");
+            };
+            assert_eq!(c.cause(), "backpressure", "{c:?}");
+            let Close::Backpressure(b) = c else {
+                panic!("{c:?}");
+            };
+            assert_eq!(
+                (b.frame_type, b.frame_len, b.waited_ms),
+                (FrameType::Pong, len, 0)
+            );
+            assert!(b.queued > OUTGOING_LIMIT && b.capacity < len, "{b:?}");
+            // the whole default window, then at most OUTGOING_LIMIT past it
+            assert!(
+                queued > 65_535 - len && queued <= 65_535 + OUTGOING_LIMIT,
+                "{queued} bytes queued before the close"
+            );
+        });
     }
 }
