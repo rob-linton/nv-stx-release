@@ -620,14 +620,17 @@ impl PeerPut {
 /// (S4.32 S5 part 3) Whether the receipts of one peer job name ONE location: every record at the same pool, allocation
 /// and allocation generation, and, for a named allocation, that allocation. A receipt set that disagrees is refused
 /// before the slot counts (the receipt's locator is the location of record, never the marker).
-fn one_location(receipts: &[DurabilityReceipt], allocation: ReplicaAllocation) -> bool {
+pub(crate) fn one_location(receipts: &[DurabilityReceipt], allocation: ReplicaAllocation) -> bool {
     let Some(first) = receipts.first() else {
         return false;
     };
     // SEAM-08 INV-RPC-22: a copy counts only as the durable receipts of one location the target wrote
     let named = match allocation {
         ReplicaAllocation::Named(a) => first.locator.allocation_id == *a.as_bytes(),
-        ReplicaAllocation::TargetChosen => true,
+        // S4.32 S5 part 3 (XO MAJOR, nv-stx8 LOW): a target answering the marker as its location names no allocation
+        ReplicaAllocation::TargetChosen => {
+            first.locator.allocation_id != nv_stx_auth::capability::TARGET_CHOSEN_WIRE
+        }
     };
     named
         && receipts.iter().all(|r| {

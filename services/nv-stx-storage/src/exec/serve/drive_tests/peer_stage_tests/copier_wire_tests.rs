@@ -70,6 +70,48 @@ async fn s432_s5_receipt_from_wire_refuses_a_malformed_field() {
     }
 }
 
+/// The decoded receipts of one real stage of records 1 and 2 (they agree on pool, allocation and generation).
+async fn decoded_receipts(
+    tag: &str,
+    pool: DriveId,
+) -> Vec<nv_stx_encoded_store::receipt::DurabilityReceipt> {
+    let (_b, wire) = real_receipts(tag, pool).await;
+    wire.iter()
+        .map(|w| receipt_from_wire(w).expect("a real receipt decodes").0)
+        .collect()
+}
+
+// S4.32 S5 part 3 (XO MAJOR, nv-stx8 LOW): DENY: a target-chosen job whose receipts all name the marker as their
+// allocation is refused by the copier's one-location check (the `_` arm of `stage_job`: nothing counted, no ack)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s432_s5_one_location_refuses_a_target_chosen_receipt_naming_the_marker() {
+    use nv_stx_auth::capability::{ReplicaAllocation, TARGET_CHOSEN_WIRE};
+    let mut rs = decoded_receipts("cw-marker", [0xE9; 16]).await;
+    for r in &mut rs {
+        r.locator.allocation_id = TARGET_CHOSEN_WIRE;
+    }
+    assert!(
+        !crate::exec::copier::one_location(&rs, ReplicaAllocation::TargetChosen),
+        "the marker is never a location of record"
+    );
+}
+
+// S4.32 S5 part 3 (XO MAJOR, nv-stx8 LOW): ALLOW: the same job with the target's real allocation is one location
+// (end to end: put_tests' s432_s5_target_chosen_c3_records_each_peers_own_location records it)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s432_s5_one_location_takes_a_target_chosen_receipt_naming_its_allocation() {
+    use nv_stx_auth::capability::ReplicaAllocation;
+    let rs = decoded_receipts("cw-real", [0xEA; 16]).await;
+    assert_eq!(
+        rs[0].locator.allocation_id, ALLOC,
+        "harness: the real allocation"
+    );
+    assert!(crate::exec::copier::one_location(
+        &rs,
+        ReplicaAllocation::TargetChosen
+    ));
+}
+
 #[test]
 fn s432_s5_staged_from_owned_round_trips_a_gathered_record() {
     let mut staged = staged(3);
