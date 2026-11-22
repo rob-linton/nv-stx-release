@@ -108,41 +108,65 @@ def sha256(path):
         return hashlib.sha256(f.read()).hexdigest()
 
 
+def update_counters(path, change):
+    """Rewrites a stub counter file as one step: under an exclusive lock (concurrent stub clients add in turn, never
+    losing a count) and through a temporary file renamed over it, so a reader (the driver's grep) sees the old or the
+    new text, never a truncated file, and a client SIGTERMed mid-update (an injected pull-back or abort) leaves the old
+    text in place. The d37 train flake of 22 Nov (u2296): an in-place rewrite killed between its truncate and its write
+    left /proc/net/dev empty, and the driver stopped on `tier.netdev` (rc 1, no line) instead of the injected check."""
+    import fcntl
+    with open(os.path.join(shared(), "counters.lock"), "a") as lk:  # the stub's own dir, outside the fake roots
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        old = open(path).read() if os.path.exists(path) else None
+        tmp = f"{path}.tmp-{os.getpid()}"
+        with open(tmp, "w") as f:
+            f.write(change(old))
+        os.replace(tmp, path)
+
+
 def netdev_add(rx=0, tx=0):
     """The card's /proc/net/dev SF line: the stub clients add what they moved (the driver's oracle reads it)."""
     p = os.path.join(shared(), "..", "card", "root", "proc", "net", "dev")
-    with open(p) as f:
-        lines = f.read().splitlines()
-    out = []
-    for ln in lines:
-        if ln.strip().startswith(IFACE + ":"):
-            cols = ln.split(":", 1)[1].split()
-            cols[0] = str(int(cols[0]) + int(rx))
-            cols[8] = str(int(cols[8]) + int(tx))
-            ln = f"  {IFACE}: " + " ".join(cols)
-        out.append(ln)
-    with open(p, "w") as f:
-        f.write("\n".join(out) + "\n")
+
+    def change(text):
+        out = []
+        for ln in text.splitlines():
+            if ln.strip().startswith(IFACE + ":"):
+                cols = ln.split(":", 1)[1].split()
+                cols[0] = str(int(cols[0]) + int(rx))
+                cols[8] = str(int(cols[8]) + int(tx))
+                ln = f"  {IFACE}: " + " ".join(cols)
+            out.append(ln)
+        return "\n".join(out) + "\n"
+
+    update_counters(p, change)
 
 
 def rdma_add(rx=0, tx=0):
     """The card SF's vport_rdma (rx, tx) byte counters `ethtool -S` prints: the stub fio adds the NVMe-oF bytes."""
     p = os.path.join(shared(), "rdma.txt")
-    r, t = (int(x) for x in open(p).read().split()) if os.path.exists(p) else (1000, 2000)
-    with open(p, "w") as f:
-        f.write(f"{r + int(rx)} {t + int(tx)}\n")
-    return r + int(rx), t + int(tx)
+    got = []
+
+    def change(text):
+        r, t = (int(x) for x in text.split()) if text is not None else (1000, 2000)
+        got.append((r + int(rx), t + int(tx)))
+        return f"{r + int(rx)} {t + int(tx)}\n"
+
+    update_counters(p, change)
+    return got[0]
 
 
 def disk_add(read_b=0, write_b=0):
     """The card data device's sysfs `stat` head (fields 3 and 7, sectors): the stub clients add what the disk moved."""
     p = os.path.join(shared(), "..", "card", "root", "sys", "block", "nvme1n1", "stat")
-    with open(p) as f:
-        cols = f.read().split()
-    cols[2] = str(int(cols[2]) + int(read_b) // 512)
-    cols[6] = str(int(cols[6]) + int(write_b) // 512)
-    with open(p, "w") as f:
-        f.write("  " + " ".join(cols) + "\n")
+
+    def change(text):
+        cols = text.split()
+        cols[2] = str(int(cols[2]) + int(read_b) // 512)
+        cols[6] = str(int(cols[6]) + int(write_b) // 512)
+        return "  " + " ".join(cols) + "\n"
+
+    update_counters(p, change)
 
 
 def proc_io_path(role):

@@ -378,6 +378,7 @@ const DETAILS: Shape = Shape {
         (kinds::MGT_TENANT_CREATED, &MGT_MEMBER),
         (kinds::MGT_TENANT_NAMESPACE_CREATED, &MGT_MEMBER),
         (kinds::MGT_DEVMODE_TEST_CLOCK_SCRIPT_SET, &LEAF),
+        (kinds::MGT_NAMESPACE_SECURITY_DOMAIN_REGISTERED, &LEAF),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
         (kinds::CON_BINDING_REMOVED, &LEAF),
@@ -534,6 +535,9 @@ fn member_number(d: &Details) -> u32 {
         Details::MgtTenantCreated(_) => kinds::MGT_TENANT_CREATED,
         Details::MgtTenantNamespaceCreated(_) => kinds::MGT_TENANT_NAMESPACE_CREATED,
         Details::MgtDevmodeTestClockScriptSet(_) => kinds::MGT_DEVMODE_TEST_CLOCK_SCRIPT_SET,
+        Details::MgtNamespaceSecurityDomainRegistered(_) => {
+            kinds::MGT_NAMESPACE_SECURITY_DOMAIN_REGISTERED
+        }
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
         Details::ConBindingRemoved(_) => kinds::CON_BINDING_REMOVED,
@@ -1875,6 +1879,13 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(id16(&m.key_id), "details.key_id")?;
             ensure(m.to_version >= 1, "details.to_version")
         }
+        Details::MgtNamespaceSecurityDomainRegistered(m) => {
+            // SEAM-18 INV-TEL-07: (S4.10b2-1) the namespace and the security domain by their 16-byte IDs, the KMS
+            // audit index and the record's revision only, never key material
+            ensure(id16(&m.namespace_id), "details.namespace_id")?;
+            ensure(id16(&m.security_domain_id), "details.security_domain_id")?;
+            ensure(m.revision >= 1, "details.revision")
+        }
         Details::MgtAccountCreated(m) | Details::MgtAccountDisabled(m) => {
             common_ok(m.common.as_ref())?;
             ensure(id16(&m.principal_id), "details.principal_id")?;
@@ -2960,6 +2971,92 @@ mod tests {
         let mismatch = AuditCodecError::DetailsMismatch {
             kind_code: kinds::MGT_NAMESPACE_LIMITS_UPDATED,
             member: Some(kinds::MGT_NAMESPACE_KEY_REWRAP_STEP),
+        };
+        assert_eq!(encode(&other), Err(mismatch.clone()));
+        assert_eq!(decode(&other.encode_to_vec()).map(|_| ()), Err(mismatch));
+    }
+
+    /// CT-TEL-60 ALLOW/DENY (S4.10b2-1): a `mgt.namespace.security_domain_registered` record (T1, namespace stream,
+    /// target the security domain) round-trips keeping its bytes; a zero `security_domain_id`, a zero `revision` and
+    /// the details under another kind's code are refused by the encoder and the decoder.
+    #[test]
+    fn ct_tel_60_security_domain_registered_allow_and_deny() {
+        let (tenant, namespace, domain) = (vec![0x74; 16], vec![0x6e; 16], vec![0x73; 16]);
+        let register = |security_domain_id: Vec<u8>, revision: u64| {
+            let scope = TelemetryScope {
+                kind: proto::ScopeKind::Namespace as i32,
+                tenant_id: tenant.clone(),
+                namespace_id: namespace.clone(),
+                ..Default::default()
+            };
+            let mut ev = base();
+            ev.kind_code = kinds::MGT_NAMESPACE_SECURITY_DOMAIN_REGISTERED;
+            ev.stream = Some(proto::AuditStreamRef {
+                scope: Some(scope.clone()),
+                stream_kind: proto::StreamKind::T1 as i32,
+                partition: vec![0, 0],
+            });
+            ev.source = Some(proto::AuditSource {
+                source: Some(Source::Live(proto::LiveSource {
+                    node_id: vec![7; 16],
+                    service: "storage".into(),
+                    boot_epoch: 2,
+                    console_id: Vec::new(),
+                })),
+            });
+            ev.actor = Some(proto::Actor {
+                actor: Some(ActorForm::Principal(proto::PrincipalActor {
+                    principal_id: vec![0x70; 16],
+                    ..Default::default()
+                })),
+            });
+            ev.target = Some(proto::AuditTarget {
+                scope: Some(scope),
+                resource_kind: "security_domain".into(),
+                resource_id: domain.clone(),
+            });
+            ev.action = 157;
+            ev.request_id = vec![0x72; 16];
+            ev.idempotency_digest = vec![0x1d; 32];
+            ev.details = Some(AuditDetails {
+                details: Some(Details::MgtNamespaceSecurityDomainRegistered(
+                    proto::MgtNamespaceSecurityDomainRegistered {
+                        namespace_id: namespace.clone(),
+                        security_domain_id,
+                        kms_audit_index: 41,
+                        revision,
+                    },
+                )),
+            });
+            ev
+        };
+        // ALLOW: the record encodes, decodes to the same event, keeps its bytes and renders its kind
+        let ev = register(domain.clone(), 1);
+        let bytes = encode(&ev).unwrap();
+        let d = decode(&bytes).unwrap();
+        assert_eq!(d.bytes(), bytes.as_slice());
+        assert_eq!(d.event(), &ev);
+        assert_eq!(
+            d.kind().to_string(),
+            "mgt.namespace.security_domain_registered"
+        );
+        // DENY: a zero security_domain_id and a zero revision, at the encoder and on bytes written past it
+        for (bad, field) in [
+            (register(vec![0; 16], 1), "details.security_domain_id"),
+            (register(domain.clone(), 0), "details.revision"),
+        ] {
+            assert_eq!(encode(&bad), Err(AuditCodecError::Invalid(field)));
+            assert_eq!(
+                decode(&bad.encode_to_vec()).map(|_| ()),
+                Err(AuditCodecError::Invalid(field))
+            );
+        }
+        // DENY: the same details under another kind's code never pair with that kind
+        let mut other = register(domain.clone(), 1);
+        other.kind_code = kinds::MGT_NAMESPACE_LIMITS_UPDATED;
+        let mismatch = AuditCodecError::DetailsMismatch {
+            kind_code: kinds::MGT_NAMESPACE_LIMITS_UPDATED,
+            member: Some(kinds::MGT_NAMESPACE_SECURITY_DOMAIN_REGISTERED),
         };
         assert_eq!(encode(&other), Err(mismatch.clone()));
         assert_eq!(decode(&other.encode_to_vec()).map(|_| ()), Err(mismatch));

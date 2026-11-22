@@ -171,4 +171,5 @@ family = [
   { domain = "administrative", tag = 0x1B, name = "UsageCorrection", tuple = ["namespace_id:id128", "interval_start_ms:u64", "correction_id:id128"], shape = "plain", optional = false, schemas = [{ id = 0x1907, version = 1, file = "schemas/records/bil/usage-correction.v1.proto", message = "UsageCorrection" }] },
   { domain = "administrative", tag = 0x2D, name = "SystemRoot", tuple = [], shape = "plain", optional = false, schemas = [] },
   { domain = "administrative", tag = 0x2E, name = "NamespaceNameIndex", tuple = ["name:esc"], shape = "plain", optional = false, schemas = [] },
+  { domain = "namespace", tag = 0xC3, name = "SecurityDomainRegistration", tuple = ["security_domain:id128"], shape = "plain", optional = false, schemas = [{ id = 0x0353, version = 1, file = "security-domain-registration.v1.proto", message = "SecurityDomainRegistration" }] },
 ]

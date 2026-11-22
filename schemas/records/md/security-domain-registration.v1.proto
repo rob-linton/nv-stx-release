@@ -1,0 +1,30 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-03 §3.6 record body (S4.10b2-1; nv-stx's SEAM-03 ruling of 22 November 2026, Q1): the namespace
+// SecurityDomainRegistration `0xC3` record (`schema_id` 0x0353, a pilot allocation in MD's 0x03xx range;
+// `schema_version` 1), tuple `security_domain:id128`: key `<namespace header> C3 <security_domain>`. One record per
+// (namespace, security domain): MD's projection of a key-domain registration the KMS accepted (KmsAdmin op 0x0201),
+// written insert-if-absent by CP-019 under ScopePurpose::SecurityDomainRegistrationAdmin (59) with its T1 audit row in
+// the same transaction. Every field is required: an absent or zero field is MD_VALUE_MALFORMED, never defaulted.
+// Decode rules R1, R2 and R4 (§3.6.11) plus: field 1 equals the key's security domain (refused on read and on write);
+// suite_code is an encryption-family code, never 0x0000, 0x0200 or none (0x0201); suite_version is 1..=0xFFFF;
+// registered_at_ms is informational only (nothing orders, expires or compares on it); revision >= 1 (1 at insert).
+// The tenant and namespace are the value header's (INV-MD-05). Field numbers are never reused.
+syntax = "proto3";
+
+package nvstx.md.v1;
+
+import "namespace-security-profile.v1.proto";
+
+// 0x0353, namespace family 0xC3.
+message SecurityDomainRegistration {
+  bytes security_domain_id = 1;          // SEAM-02 SecurityDomainId, 16 B, never all-zero; equal to the key's
+  uint32 suite_code = 2;                 // record-encryption suite (ReprTag.code), never 0x0000, 0x0200 or 0x0201
+  uint32 suite_version = 3;              // 1..=0xFFFF
+  KeyAuthorityRef key_authority = 4;     // from storage's own KMS client: authority, custody, transport; required
+  bytes kms_member_id = 5;               // SEAM-02 KmsMemberId that admitted storage's KMS session, 16 B, non-zero
+  bytes registered_by = 6;               // SEAM-02 PrincipalId of the verified assertion, 16 B, non-zero
+  uint64 registered_at_ms = 7;           // storage's trusted-time lower bound at the write; informational only
+  uint64 revision = 8;                   // >= 1: 1 at insert; any later change is a compare-and-set on it
+}

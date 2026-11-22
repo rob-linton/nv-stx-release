@@ -777,6 +777,9 @@ pub mod audit_details {
         /// 0x00070022 `mgt.devmode.test_clock_script_set` (SEAM-17; test-clock slice (c)).
         #[prost(message, tag = "458786")]
         MgtDevmodeTestClockScriptSet(super::MgtDevmodeTestClockScriptSet),
+        /// 0x00070024 `mgt.namespace.security_domain_registered` (SEAM-17; S4.10b2-1).
+        #[prost(message, tag = "458788")]
+        MgtNamespaceSecurityDomainRegistered(super::MgtNamespaceSecurityDomainRegistered),
         /// 0x000B0001 `con.binding.requested` (SEAM-23).
         #[prost(message, tag = "720897")]
         ConBindingRequested(super::ConBindingRequested),
@@ -1674,6 +1677,27 @@ pub struct MgtDevmodeTestClockScriptSet {
     /// The held script's offset from the real clock, ms (0 is a real value).
     #[prost(int64, tag = "4")]
     pub offset_ms: i64,
+}
+
+/// `MgtNamespaceSecurityDomainRegistered` (S4.10b2-1; nv-stx3's SEAM-18 ruling of 22 November 2026): the first
+/// registration of one (namespace, security domain) key-domain registration record 0xC3, committed by CP-019 in the
+/// 0xC3 insert's own transaction (T1); an idempotent replay of an identical record writes none. The security domain is
+/// the envelope's target (`resource_kind` "security_domain", its SecurityDomainId). Identifiers and counters only:
+/// never key material.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtNamespaceSecurityDomainRegistered {
+    /// 16 B: the namespace, never all zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub namespace_id: Vec<u8>,
+    /// 16 B: the SecurityDomainId, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub security_domain_id: Vec<u8>,
+    /// The KMS K1 `audit_index` of the 0x0201 registration (any value).
+    #[prost(uint64, tag = "3")]
+    pub kms_audit_index: u64,
+    /// >= 1: the 0xC3 record's revision.
+    #[prost(uint64, tag = "4")]
+    pub revision: u64,
 }
 
 /// `MgtDevFault` (S2.13 PR-3): the card's relay of a storage failpoint; never the key prefix's bytes, a principal or a
