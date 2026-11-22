@@ -21,7 +21,7 @@
 //!   the authority on the wire, so a flag that differs from the profile's is a usage error. This build serves node
 //!   and console authority ([`crate::console`], WP-D1-14; S7-R8): each takes only its own verbs, decided before any
 //!   connection. At `cluster` authority (S4.21) it serves only `racks snapshot`, `racks watch`, `metrics` (S4.22),
-//!   the broker verbs, `api call` of a
+//!   `usage metered` (S4.20 P1b-3c1), the broker verbs, `api call` of a
 //!   cluster-authority registry row and the password `login` that opens their session, over the node transport's
 //!   endpoint, CA file and token rules (a cluster profile's `ca_file` is the serving node's MK until SEAM-13
 //!   OD-ID-23's cluster leaf exists); every other verb and an `api call` of a node-only row are refused there, and
@@ -534,7 +534,8 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
         (None, None) => Authority::Node,
     };
     // S7-R4, S7-R8: this build serves node and console authority, and at cluster authority only the S4.21 racks verbs,
-    // the S4.2 broker verbs (XO ruling A, 17 November 2026: search, index list, bucket versions), the S4.19 inventory
+    // the S4.2 broker verbs (XO ruling A, 17 November 2026: search, index list, bucket versions), (S3.9 slice 5) `job
+    // reprocess`, the S4.19 inventory
     // verbs (tenant, namespace, bucket and user show and list), the S2.19 slice 11 namespace writes (security-profile
     // set, role-bindings grant|revoke), the S2.19 slice 15 bucket plugin-binding verbs (create, show, enable, disable,
     // config show|set), the S2.19 slice 13 system verbs (membership show|declare|drain|remove, role-bindings grant,
@@ -543,8 +544,9 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
     // backup-policies create|show|verify), the S2.19 slice C18 verbs (user create, namespace keys list|show, racks
     // sessions create), the S2.19 slice C19 verbs (tenant create, namespace restores create|show|abort, bucket
     // plugin-bindings config options), `bucket ownership transfer` (the S4.19 gap), the S2.19 namespace key and export
-    // verbs (namespace keys rotate|revoke, namespace backups export|exports show), `api call` of a cluster row, and
-    // the login that gives their session and the logout that ends it; anything else at cluster
+    // verbs (namespace keys rotate|revoke, namespace backups export|exports show), the S2.19 tenant verbs (tenant
+    // plugin-installations enable|disable, namespace create, user s3-credentials create|revoke), `api call` of a
+    // cluster row, and the login that gives their session and the logout that ends it; anything else at cluster
     // authority is refused here, before any connection
     if authority == Authority::Console {
         return console_invocation(&rest, &opts, profile, env);
@@ -560,9 +562,11 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
                 | ["tenant", "create", ..]
                 | ["namespace", "restores", ..]
                 | ["metrics"]
+                | ["usage", "metered"]
                 | ["search"]
                 | ["index", "list"]
                 | ["bucket", "versions"]
+                | ["job", "reprocess"]
                 | [
                     "namespace",
                     "security-profile" | "role-bindings" | "backup-policies" | "backups",
@@ -578,6 +582,9 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
                 | ["bucket", "integrity", ..]
                 | ["bucket", "ownership", "transfer"]
                 | ["tenant", "plugin-installations", ..]
+                // S2.19 tenant verbs: the namespace create and a tenant user's S3 key add and revoke
+                | ["namespace", "create", ..]
+                | ["user", "s3-credentials", ..]
                 | ["tenant" | "namespace" | "bucket" | "user", "show" | "list"]
                 | ["tenant" | "namespace" | "user", "limits", "show" | "set"]
                 | ["login" | "logout"]
@@ -606,9 +613,11 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
             | remote::Command::RestoreAbort { .. }
             | remote::Command::PluginBindingConfigOptions { .. }
             | remote::Command::NsMetrics { .. }
+            | remote::Command::UsageMetered(_)
             | remote::Command::Search(_)
             | remote::Command::IndexList { .. }
             | remote::Command::BucketVersions { .. }
+            | remote::Command::JobReprocess { .. }
             | remote::Command::NsSecurityProfileSet { .. }
             | remote::Command::NsRoleBindingGrant { .. }
             | remote::Command::NsRoleBindingRevoke { .. }
@@ -644,6 +653,11 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
             | remote::Command::TenantInstallationCreate { .. }
             | remote::Command::TenantInstallationList { .. }
             | remote::Command::TenantInstallationShow { .. }
+            | remote::Command::TenantInstallationEnable { .. }
+            | remote::Command::TenantInstallationDisable { .. }
+            | remote::Command::NamespaceCreate { .. }
+            | remote::Command::UserCredentialCreate { .. }
+            | remote::Command::UserCredentialRevoke { .. }
             | remote::Command::Inventory(_),
             false,
         ) => Err(format!(
@@ -664,9 +678,11 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
             | remote::Command::RestoreAbort { .. }
             | remote::Command::PluginBindingConfigOptions { .. }
             | remote::Command::NsMetrics { .. }
+            | remote::Command::UsageMetered(_)
             | remote::Command::Search(_)
             | remote::Command::IndexList { .. }
             | remote::Command::BucketVersions { .. }
+            | remote::Command::JobReprocess { .. }
             | remote::Command::NsSecurityProfileSet { .. }
             | remote::Command::NsRoleBindingGrant { .. }
             | remote::Command::NsRoleBindingRevoke { .. }
@@ -702,6 +718,11 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
             | remote::Command::TenantInstallationCreate { .. }
             | remote::Command::TenantInstallationList { .. }
             | remote::Command::TenantInstallationShow { .. }
+            | remote::Command::TenantInstallationEnable { .. }
+            | remote::Command::TenantInstallationDisable { .. }
+            | remote::Command::NamespaceCreate { .. }
+            | remote::Command::UserCredentialCreate { .. }
+            | remote::Command::UserCredentialRevoke { .. }
             | remote::Command::Inventory(_)
             | remote::Command::Login { .. }
             | remote::Command::Logout,
@@ -719,16 +740,16 @@ const CLUSTER_UNSUPPORTED: &str = "authority cluster is not supported by this nv
                                    list|show|rotate|revoke`, \
                                    `tenant create`, `namespace restores create|show|abort`, `bucket plugin-bindings \
                                    config options`, \
-                                   `metrics`, `search`, `index list`, `bucket versions`, the `tenant`, \
-                                   `namespace`, `bucket` and `user` show and list verbs, `namespace security-profile \
-                                   set`, `namespace role-bindings grant|revoke`, `bucket plugin-bindings \
+                                   `metrics`, `usage metered`, `search`, `index list`, `bucket versions`, \
+                                   `job reprocess`, the `tenant`, `namespace`, `bucket` and `user` show and list verbs, \
+                                   `namespace security-profile set`, `namespace role-bindings grant|revoke`, `bucket plugin-bindings \
                                    create|show|enable|disable|config show|config set`, `system membership \
                                    show|declare|drain|remove`, `system role-bindings grant`, `system \
                                    ingress-groups show|frontend-config|apply`, `system time-policy show|set`, \
                                    `bucket integrity show|set`, `namespace backup-policies create|show|verify`, \
                                    `namespace backups create|show|export|exports show`, `tenant \
-                                   plugin-installations \
-                                   create|list|show`, \
+                                   plugin-installations create|list|show|enable|disable`, `namespace create`, \
+                                   `user s3-credentials create|revoke`, \
                                    the `tenant`, `namespace` and `user` limits show and set verbs and `api call` of a \
                                    cluster-authority route only";
 

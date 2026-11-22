@@ -832,6 +832,8 @@ pub(crate) struct GetHost<M> {
     /// S6.27 (`drive_writers`, on by default): more than one open pool is hosted only with it on; off keeps lane
     /// nv-stx's Q3 one-pool rule (no engine, `engine_stage_no_worker`), as before.
     drive_writers: bool,
+    /// S6.27 (`drive_threads`; absent: [`crate::drives::DriveConfig::GENERIC`]'s 4): the writer threads per drive.
+    drive_threads: usize,
 }
 
 #[cfg(any(test, feature = "data-path"))]
@@ -846,12 +848,19 @@ impl<M> GetHost<M> {
             #[cfg(feature = "bed-config-source")]
             spool_mount: None,
             drive_writers: false,
+            drive_threads: crate::drives::DriveConfig::GENERIC.threads,
         }
     }
 
     /// S6.27 (`drive_writers`): hosts the engine over every open pool, one drive each; off, over exactly one.
     pub(crate) fn with_drive_writers(mut self, on: bool) -> Self {
         self.drive_writers = on;
+        self
+    }
+
+    /// S6.27 (`drive_threads`): starts `threads` writer threads per drive instead of the generic profile's 4.
+    pub(crate) fn with_drive_threads(mut self, threads: usize) -> Self {
+        self.drive_threads = threads;
         self
     }
 
@@ -881,6 +890,7 @@ impl<M> GetHost<M> {
             #[cfg(feature = "bed-config-source")]
             spool_mount: None,
             drive_writers: false,
+            drive_threads: crate::drives::DriveConfig::GENERIC.threads,
         }
     }
 }
@@ -927,7 +937,10 @@ impl<
         let n = pools.len();
         // the set refuses two pools with one ID or a worker thread that cannot start: fail closed, nothing hosted (the
         // pools it was given are closed with it)
-        let store = match crate::drives::DriveSet::new(pools, crate::drives::DriveConfig::GENERIC) {
+        let store = match crate::drives::DriveSet::new(
+            pools,
+            crate::drives::DriveConfig::GENERIC.with_threads(self.drive_threads),
+        ) {
             Ok(set) => set,
             Err(e) => {
                 tracing::error!(err.code = %e.code(), pools = n, "storage: the open pools cannot be driven; the role reads engine_stage_no_worker");
@@ -949,6 +962,7 @@ impl<
                 pools = n,
                 drives = n,
                 drive_writers = self.drive_writers,
+                drive_threads = self.drive_threads,
                 get_streams = read.max_streams,
                 get_lease_slots = self.slots.slots,
                 get_lease_slot_bytes = self.slots.slot_bytes,
@@ -1230,6 +1244,7 @@ pub(crate) fn bed_opening(
     large_record_lanes: u8,
     data_io: nv_stx_cp_014_xfs_store::data_io::DataIo,
     drive_writers: bool,
+    drive_threads: usize,
     bed: &crate::meta_host::BedMeta,
     read: Handle,
     sink: Option<Arc<dyn crate::exec::serve::DataSink>>,
@@ -1279,6 +1294,7 @@ pub(crate) fn bed_opening(
         ),
         host: GetHost::new(bed.meta.clone(), read)
             .with_drive_writers(drive_writers)
+            .with_drive_threads(drive_threads)
             .with_sink(sink)
             // the first pool's mount takes the spool (S6.27: with several pools, still one spool, the first mount's)
             .with_spool(mounts.first().cloned()),

@@ -318,6 +318,7 @@ message AuditDetails {
     MgtDevFault mgt_dev_fault = 458774;                               // 0x00070016, SEAM-17 (S2.13 PR-3)
     MgtBucketIntegrityUpdated mgt_bucket_integrity_updated = 458775;  // 0x00070017, SEAM-17 (q143 PR 3)
     MgtSystemRoleBindingCreated mgt_system_role_binding_created = 458777;  // 0x00070019, SEAM-17 (S4.2-C)
+    MgtNamespaceJobRequested mgt_namespace_job_requested = 458780;    // 0x0007001C, SEAM-16 (S3.9 slice 5)
     MgtBucketOwnershipTransferred mgt_bucket_ownership_transferred = 458778;  // 0x0007001A, SEAM-14 (S4.19 T3)
     AdmBudgetGrantIssued adm_budget_grant_issued = 458779;            // 0x0007001B, SEAM-21 (S4.19 T3)
     AuzSystemReadAllowed auz_system_read_allowed = 65541;             // 0x00010005, SEAM-14 (S4.19 T1 slice 5)
@@ -349,6 +350,7 @@ message AuditDetails {
     ExtBindingDisabled ext_binding_disabled = 524303;                 // 0x0008000F, SEAM-16 (S2.7 task 3 slice 3)
     ExtBindingConfigUpdated ext_binding_config_updated = 524306;      // 0x00080012, SEAM-16 (S2.7 task 3 slice 4)
     ExtInstallationChange ext_installation_installed = 524305;        // 0x00080011, SEAM-16 (S2.7 3e B1)
+    ExtJobRequestedMinted ext_job_requested_minted = 524307;          // 0x00080013, SEAM-16 (S3.9 slice 5b)
     ExtJobFinished ext_job_finished = 524308;                         // 0x00080014, SEAM-16 (S3.7 task 4a)
     ExtHookDenied ext_hook_denied = 524309;                           // 0x00080015, SEAM-16 (S3.7 task 4b)
     ExtJobReplayed ext_job_replayed = 524310;                         // 0x00080016, SEAM-16 (S3.7, ruling R45)
@@ -634,6 +636,17 @@ message MgtNamespaceLimitsUpdated {
   uint64 from_generation = 2;                   // the replaced generation (0: the namespace had none)
   uint64 to_generation = 3;                     // from_generation + 1
   bytes key_fingerprint = 4;                    // 8 B: the SEAM-20 key fingerprint
+}
+
+// mgt.namespace.job_requested (S3.9 slice 5; nv-stx3 as SEAM-18 owner, 18 Nov 2026, code first under pilot): a
+// job.requested job requested over POST /v1/namespaces/{namespace_id}/jobs, written by storage in the request's own
+// transaction (T1) with its job.requested outbox event. Never the object key or the Idempotency-Key.
+message MgtNamespaceJobRequested {
+  MgtCommon common = 1;                         // required
+  bytes job_id = 2;                             // 16 B JobId, never all zero
+  bytes bucket_id = 3;                          // 16 B BucketId, never all zero
+  string source_version_id = 4;                 // the source's public versionId: "null" or 27 characters
+  bytes key_fingerprint = 5;                    // 8 B: the SEAM-20 key fingerprint, never the Idempotency-Key
 }
 
 // adm.budget_grant.issued (S4.19 T3; SEAM-21 §3.8.2 content; nv-stx3 as SEAM-18 owner, 18 November 2026, code first
@@ -1342,6 +1355,36 @@ message TopMembershipChanged {
 }
 
 // --- SEAM-16 members ---
+
+// ext.job.requested_minted (S3.9 slice 5b; nv-stx3 as SEAM-18 owner, 18 Nov 2026, code first under pilot): one
+// record per mint of a job.requested job's source context and per refusal at that mint, written by storage in the
+// mint's own transaction (T1; no record, no mint). Ids and closed sets only: never the context, a token or free text.
+message ExtJobRequestedMinted {
+  bytes job_id = 1;                             // 16 B JobId, never all zero
+  bytes request_audit_event_id = 2;             // 16 B: the POST's mgt.namespace.job_requested event ID, never all zero
+  ExtJobMintOutcome outcome = 3;                // required
+  ExtJobMintRefusal refusal = 4;                // refused only (0 when minted)
+}
+
+// The mint's outcome (S3.9 slice 5b): closed and append-only, 0 refused.
+enum ExtJobMintOutcome {
+  EXT_JOB_MINT_OUTCOME_UNSPECIFIED = 0;
+  EXT_JOB_MINT_OUTCOME_MINTED = 1;
+  EXT_JOB_MINT_OUTCOME_REFUSED = 2;
+}
+
+// Why a mint was refused (S3.9 slice 5b; SEAM-14 B2/B3 re-checks): closed and append-only, 0 refused.
+enum ExtJobMintRefusal {
+  EXT_JOB_MINT_REFUSAL_UNSPECIFIED = 0;
+  EXT_JOB_MINT_REFUSAL_PRINCIPAL_INACTIVE = 1;  // the requester's principal is no longer Active
+  EXT_JOB_MINT_REFUSAL_SCOPE_SUSPENDED = 2;     // the tenant or namespace is suspended or gone
+  EXT_JOB_MINT_REFUSAL_POLICY_CHANGED = 3;      // the recorded policy generation is no longer live
+  EXT_JOB_MINT_REFUSAL_EVENT_TRIMMED = 4;       // the request's event is gone (trimmed): never minted unbound
+  EXT_JOB_MINT_REFUSAL_BINDING_MISMATCH = 5;    // the event, its binding and the job row do not name one request
+  EXT_JOB_MINT_REFUSAL_CAPABILITY_GONE = 6;     // no job.requested binding with a covering grant any more
+  EXT_JOB_MINT_REFUSAL_CREDENTIAL_GONE = 7;     // the POST's credential is revoked or deleted (B2, nv-stx7's ruling (a))
+  EXT_JOB_MINT_REFUSAL_CREDENTIAL_CHANGED = 8;  // the POST's credential generation moved (equal, never newer)
+}
 
 // ext.installation.activating, ext.installation.activated and ext.installation.failed (SEAM-16; SEAM-19 §3.17
 // installation activation): one shape for the three states of POST /v1/system/plugin-installations, written by

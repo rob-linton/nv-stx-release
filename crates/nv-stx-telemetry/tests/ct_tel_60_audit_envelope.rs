@@ -1050,6 +1050,16 @@ impl Flat {
                     f.u(&format!("{p}seal_state"), u64::from(x.seal_state));
                     f.b(&format!("{p}member_id"), &x.member_id);
                 }
+                Some(Details::MgtNamespaceJobRequested(x)) => {
+                    let p = f.m("details.mgt_namespace_job_requested");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}job_id"), &x.job_id);
+                    f.b(&format!("{p}bucket_id"), &x.bucket_id);
+                    f.s(&format!("{p}source_version_id"), &x.source_version_id);
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                }
                 Some(Details::MgtBucketOwnershipTransferred(x)) => {
                     let p = f.m("details.mgt_bucket_ownership_transferred");
                     if let Some(c) = &x.common {
@@ -1264,6 +1274,16 @@ impl Flat {
                     f.b(&format!("{p}artifact"), &x.artifact);
                     f.u(&format!("{p}generation"), x.generation);
                     f.s(&format!("{p}code"), &x.code);
+                }
+                Some(Details::ExtJobRequestedMinted(x)) => {
+                    let p = f.m("details.ext_job_requested_minted");
+                    f.b(&format!("{p}job_id"), &x.job_id);
+                    f.b(
+                        &format!("{p}request_audit_event_id"),
+                        &x.request_audit_event_id,
+                    );
+                    f.e(&format!("{p}outcome"), x.outcome);
+                    f.e(&format!("{p}refusal"), x.refusal);
                 }
                 Some(Details::ExtJobFinished(x)) => {
                     let p = f.m("details.ext_job_finished");

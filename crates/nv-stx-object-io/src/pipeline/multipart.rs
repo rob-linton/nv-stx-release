@@ -1621,6 +1621,8 @@ fn integrity(ctx: &RequestContext, what: &'static str) -> NvStxError {
 
 /// The checks that need no metadata read, run before the first `begin`.
 fn complete_precheck(req: &CompleteRequest<'_>) -> Result<(), NvStxError> {
+    // SEAM-14 INV-AUZ-13: (S4.18 T5-1b, nv-stx7's C3) an export-read context completes no upload
+    super::engine::refuse_export_read(req.ctx)?;
     same_bucket(req.ctx, req.bucket)?;
     if req.parts.is_empty() || req.committed_at_ns <= 0 || req.placement_generation == 0 {
         return Err(refuse(err::ERR_INTERNAL));

@@ -338,6 +338,169 @@
         "required": ["policy_id", "dest_id", "repository_id", "destination"],
         "type": "object"
       },
+      "BillingUsageView": {
+        "additionalProperties": false,
+        "description": "One namespace's metered usage (S4.20 P1b-3c1; SEAM-25 §3.25, the owner's rulings of 19 November 2026): CP-023's IntervalUsage rows of the window [from_ms, to_ms), from_ms floored to the ledger interval interval_ms, in (interval_start_ms, meter ordinal, key) order, and the namespace's GapRecords that overlap the window (first page only, at most 256; gaps_truncated when more exist). (S4.20 P2-6, additive) Each row carries its interval's interval_state (open, closing, closed, closed_with_gaps; an interval with no IntervalStatus row is open; clients treat an unknown value as provisional), its labels and its provisional flag, false only for closed and closed_with_gaps intervals not labelled development_clock or time-unqualified. labels name the interval's close reasons (gap and producer-silent with count, the GapRecords of that kind overlapping the interval, and count_complete, false when the namespace holds more GapRecords than a page reads so count is a lower bound; reconciliation-not-run; time-unqualified) and development_clock. provisional is false only when every interval of the window qualifies. watermark_ms is the end of the window's leading run of production-closed intervals (closed or closed_with_gaps, not development_clock: the interval closer's cursor as the window sees it, from trusted time, never the wall clock), absent when the window's first interval is not production-closed. A meter is its base-catalogue ID; bucket_id and principal_id are null when the row has none (principal_kind anonymous). Quantities are exact decimal strings in the meter's base unit, never numbers. A gap's to_ms is null when open-ended; producer_id and boot_epoch are null on a gap of no producer. next is the opaque cursor of the next page, absent at the end. (S4.20 P2-5, additive and optional) corrections lists the UsageCorrections (SEAM-25 §3.12.3) linked to the production-closed intervals this page enters: late evidence for a closed interval is a correction, never an edit, so the corrected interval's rows keep their state, quantity and provisional flag. They ride the page that enters their interval (never a page of their own; a page with no room for an interval holding corrections ends before it), are the namespace's own only, follow the meter filter, at most 256 a page; corrections_truncated is true when one interval holds more. Both are absent when the page holds none",
+        "properties": {
+          "corrections": {
+            "description": "(S4.20 P2-5) The UsageCorrections of the production-closed intervals this page enters, in (interval_start_ms, correction_id) key order; absent when none",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "bucket_id": { "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$", "type": ["string", "null"] },
+                "correction_id": { "pattern": "^uc_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+                "interval_start_ms": {
+                  "description": "The production-closed interval the correction links to",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "meter": { "maxLength": 64, "type": "string" },
+                "principal_id": { "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$", "type": ["string", "null"] },
+                "principal_kind": { "enum": ["principal", "anonymous"], "type": "string" },
+                "quantity": {
+                  "description": "The late delta in the meter's base unit, an exact decimal string",
+                  "pattern": "^-?(0|[1-9][0-9]{0,38})$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "correction_id",
+                "interval_start_ms",
+                "meter",
+                "bucket_id",
+                "principal_kind",
+                "principal_id",
+                "quantity"
+              ],
+              "type": "object"
+            },
+            "maxItems": 256,
+            "type": "array"
+          },
+          "corrections_truncated": {
+            "description": "(S4.20 P2-5) Present (true) only when an interval this page enters holds more corrections than a page answers",
+            "type": "boolean"
+          },
+          "from_ms": { "minimum": 0, "type": "integer" },
+          "gaps": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "boot_epoch": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": ["string", "null"] },
+                "from_ms": { "type": "integer" },
+                "gap_id": { "pattern": "^bg_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+                "producer_id": { "pattern": "^tp_[0-9a-hjkmnp-tv-z]{26}$", "type": ["string", "null"] },
+                "reason": {
+                  "enum": [
+                    "producer-restart",
+                    "producer-silent",
+                    "cumulative-mismatch",
+                    "feed-reset",
+                    "metering-disabled",
+                    "restore-rebaseline",
+                    "attribution-overflow"
+                  ],
+                  "type": "string"
+                },
+                "reset_seen": { "type": "boolean" },
+                "to_ms": { "type": ["integer", "null"] }
+              },
+              "required": [
+                "gap_id",
+                "reason",
+                "from_ms",
+                "to_ms",
+                "reset_seen",
+                "producer_id",
+                "boot_epoch"
+              ],
+              "type": "object"
+            },
+            "maxItems": 256,
+            "type": "array"
+          },
+          "gaps_truncated": { "type": "boolean" },
+          "interval_ms": { "minimum": 1, "type": "integer" },
+          "namespace_id": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "next": { "pattern": "^[0-9a-f]{2,1024}$", "type": "string" },
+          "provisional": { "type": "boolean" },
+          "tenant_id": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "to_ms": { "minimum": 1, "type": "integer" },
+          "usage": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "bucket_id": { "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$", "type": ["string", "null"] },
+                "interval_start_ms": { "minimum": 0, "type": "integer" },
+                "interval_state": {
+                  "description": "A closed enum; clients treat an unknown value as provisional",
+                  "enum": ["open", "closing", "closed", "closed_with_gaps"],
+                  "type": "string"
+                },
+                "labels": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "count": { "minimum": 0, "type": "integer" },
+                      "count_complete": { "type": "boolean" },
+                      "label": {
+                        "enum": [
+                          "gap",
+                          "producer-silent",
+                          "reconciliation-not-run",
+                          "time-unqualified",
+                          "development_clock"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": ["label"],
+                    "type": "object"
+                  },
+                  "maxItems": 5,
+                  "type": "array"
+                },
+                "meter": { "maxLength": 64, "type": "string" },
+                "principal_id": { "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$", "type": ["string", "null"] },
+                "principal_kind": { "enum": ["principal", "anonymous"], "type": "string" },
+                "provisional": { "type": "boolean" },
+                "quantity": { "pattern": "^-?(0|[1-9][0-9]{0,38})$", "type": "string" }
+              },
+              "required": [
+                "interval_start_ms",
+                "meter",
+                "bucket_id",
+                "principal_kind",
+                "principal_id",
+                "quantity",
+                "interval_state",
+                "provisional",
+                "labels"
+              ],
+              "type": "object"
+            },
+            "maxItems": 256,
+            "type": "array"
+          },
+          "watermark_ms": {
+            "description": "The end of the window's leading run of production-closed intervals (closed or closed_with_gaps, not development_clock): the interval closer's cursor (closed_through_ms) as the window sees it, capped at to_ms, derived from the window's IntervalStatus rows and never the wall clock. Absent means unknown: never 0 and never from_ms. It is absent when the window's first interval is not production-closed, including when that interval's IntervalStatus row is missing or trimmed (fails closed, never above the closer's cursor). The IntervalStatus read is bounded by the window's interval count (at most 24 keys, read by key), never an unbounded scan",
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "tenant_id",
+          "namespace_id",
+          "interval_ms",
+          "from_ms",
+          "to_ms",
+          "provisional",
+          "usage",
+          "gaps",
+          "gaps_truncated"
+        ],
+        "type": "object"
+      },
       "BucketIntegrityUpdate": {
         "additionalProperties": false,
         "description": "PUT /v1/namespaces/{namespace_id}/buckets/{bucket_id}/integrity (q143 PR 3, API-B10; SEAM-03 BucketRecord field 12): true makes every later PUT into the bucket compute and store the whole-body SHA-256, also for an UNSIGNED-PAYLOAD client; false clears it and rewrites no object. An older release cannot read a bucket with this flag set; clear it before a rollback. Any other member is refused",
@@ -1189,6 +1352,30 @@
           }
         },
         "required": ["class", "source", "observed_at"],
+        "type": "object"
+      },
+      "JobCreate": {
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/jobs (S3.9 slice 5, API-P04; SEAM-16 hook job.requested): the exact object version a job.requested job reads. key is the object key, 1 to 1024 bytes of UTF-8 (a longer or invalid key is 422, never truncated). version_id is required: \"null\" is the null version, never the latest",
+        "properties": {
+          "bucket_id": { "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "key": { "maxLength": 1024, "minLength": 1, "type": "string" },
+          "version_id": { "pattern": "^(null|1[0-7][0-9a-hjkmnp-tv-z]{25})$", "type": "string" }
+        },
+        "required": ["bucket_id", "key", "version_id"],
+        "type": "object"
+      },
+      "JobView": {
+        "additionalProperties": false,
+        "description": "A job.requested job as queued (S3.9 slice 5, API-P04): its ID, its state, its hook and the exact source version it reads. The job runs later, under the bucket's job.requested binding",
+        "properties": {
+          "bucket_id": { "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "hook": { "enum": ["job.requested"], "type": "string" },
+          "job_id": { "pattern": "^jb_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "state": { "enum": ["queued"], "type": "string" },
+          "version_id": { "pattern": "^(null|1[0-7][0-9a-hjkmnp-tv-z]{25})$", "type": "string" }
+        },
+        "required": ["job_id", "state", "hook", "bucket_id", "version_id"],
         "type": "object"
       },
       "KeyChanged": {
@@ -6712,6 +6899,63 @@
         }
       ]
     },
+    "/v1/namespaces/{namespace_id}/jobs": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "namespaces.jobs.create",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/JobCreate" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/JobView" } } },
+            "description": "The job as queued: its ID, state queued, hook job.requested and the exact source version"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" },
+          "504": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Request a job.requested job over one exact object version of a bucket of this namespace (S3.9 slice 5; SEAM-16 hook job.requested; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023). Cluster authority only; the tenant comes from the session. version_id is required and names the exact version: \"null\" is the null version, never the latest. A namespace, bucket, key or version the caller cannot read (s3:GetObjectVersion on that version), a delete marker and a missing version all answer the same 404. Only then is a caller whose bucket has no job.requested binding with a covering destination grant refused 403. Off unless storage's [jobs] requested_events is on (501 ERR_FEATURE_DISABLED, nothing written). The request is recorded, audited and queued in one transaction; the job runs later. Idempotency-Key is required: the same key and body answer the same job",
+        "x-nv-stx-action": "mgmt:namespaces.jobs.create",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-P04",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 8192,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
+    },
     "/v1/namespaces/{namespace_id}/keys": {
       "get": {
         "operationId": "namespaces.keys.list",
@@ -10757,6 +11001,85 @@
         "x-nv-stx-channel-delegable": false,
         "x-nv-stx-dev-only": false,
         "x-nv-stx-feature": "API-B05",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "tenant_id",
+          "required": true,
+          "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/tenants/{tenant_id}/billing/usage": {
+      "get": {
+        "operationId": "tenants.billing.usage.get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "namespace_id",
+            "required": true,
+            "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+          },
+          {
+            "in": "query",
+            "name": "from",
+            "required": true,
+            "schema": { "pattern": "^(0|[1-9][0-9]{0,15})$", "type": "string" }
+          },
+          {
+            "in": "query",
+            "name": "to",
+            "required": true,
+            "schema": { "pattern": "^(0|[1-9][0-9]{0,15})$", "type": "string" }
+          },
+          {
+            "in": "query",
+            "name": "meter",
+            "required": false,
+            "schema": { "maxLength": 64, "type": "string" }
+          },
+          {
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": { "pattern": "^[0-9a-f]{2,1024}$", "type": "string" }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": { "default": 100, "maximum": 256, "minimum": 1, "type": "integer" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/BillingUsageView" } }
+            },
+            "description": "The namespace's metered usage rows and gaps"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "One namespace's metered usage, with each interval's closure state (S4.20 P1b-3c1, P2-6; SEAM-25 §3.25 and its owner's rulings of 19 November 2026; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 reading its own IntervalUsage 0x16 and GapRecord 0x1A rows through storage's records.read, ROUTE origin). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). The agent's target is [path tenant, namespace_id]: another tenant's ID is 403 AUZ_DENIED before anything is sent, and a malformed namespace_id is the concealed 404. Only the tenant's Active root reads it, as tenants.limits.get (any other principal of the tenant is refused by CP-019's owner check); a namespace of another tenant is the concealed 404, never another scope's rows. from and to are epoch milliseconds, from floored to the ledger interval, at most 24 intervals; meter is one meter ID of the base catalogue; limit 1..=256 (default 100) usage rows a page, resumed with the opaque after cursor (bound to the namespace, window and meter; another is 400 MGT_INVALID_CURSOR). The cells (interval, meter) are walked in order, at most 64 store reads a page, one of them the window's IntervalStatus 0x17 rows by key. GapRecords overlapping the window come on the first page only, at most 256 (gaps_truncated when cut). bucket_id, principal_id, granularity and state are 501 ERR_FEATURE_PLANNED; any other query word, a missing or malformed from, to or namespace_id, or a window over 24 intervals is 422 MGT_FIELD_INVALID (SEAM-17 §3.5: an unknown filter is validation_failed). (P2-6, additive) Each row carries its interval's interval_state (absent IntervalStatus = open; an unknown value is provisional to clients), labels and provisional (false only for closed or closed_with_gaps not labelled development_clock or time-unqualified); the view is provisional unless every interval of the window is final, and watermark_ms is the end of the leading run of production-closed intervals, from the stored rows, never the wall clock. (P2-5, additive and optional) corrections lists the UsageCorrections linked to the production-closed intervals the page enters (late evidence after a close is a correction, never an edit of the closed row), read by the exact UsageCorrection 0x1B namespace ‖ interval prefix within the same 64-read budget, the namespace's own only, correction_id in its uc_ text form; at most 256 corrections a page, corrections_truncated when one interval holds more",
+        "x-nv-stx-action": "mgmt:tenants.billing.usage.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B25",
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt.cluster",
         "x-nv-stx-roles": [],

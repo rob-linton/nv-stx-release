@@ -1,0 +1,5 @@
+# IntervalStatus (administrative 0x17), tuple namespace_id:id128, interval_start_ms:u64
+# expect: ok
+01 20 01 11 11 11 11 11 11 11 11 11 11 11 11 11
+11 11 11 17 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A 5A 00 00 00 00 00 00 00 05

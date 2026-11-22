@@ -97,6 +97,11 @@ event_classes! {
     // SEAM-03 INV-MD-30: appended (WP-D0-13 task 6, XO ruling of 7 November 2026, registry owner informed); the
     // durable CP-017 handoff, emitted only inside the overwrite, DELETE, Abort and first chunk-staging transactions
     GcHandoff = "gc.handoff",
+    // SEAM-03 INV-MD-30: appended (S3.9 slice 5a, SEAM-03 owner asked 18 November 2026): an authorised explicit
+    // reprocessing request for one pinned object version (SEAM-16 hook `job.requested`, 0x0016). Its data is the
+    // `object.committed` event data of that version; written only by the request's own transaction, read by the
+    // storage feed's `job.requested` consumer, never streamed to the LB
+    JobRequested = "job.requested",
 }
 
 impl EventClass {
@@ -260,10 +265,53 @@ mod tests {
 
     #[test]
     fn registry_round_trips_and_has_the_section_3_6_6_names() {
-        assert_eq!(EventClass::ALL.len(), 22);
+        assert_eq!(EventClass::ALL.len(), 23);
         // append-only: the newest class is last, every earlier one keeps its place
-        assert_eq!(EventClass::ALL.last(), Some(&EventClass::GcHandoff));
+        assert_eq!(EventClass::ALL.last(), Some(&EventClass::JobRequested));
+        assert_eq!(EventClass::ALL.get(21), Some(&EventClass::GcHandoff));
         assert_eq!(EventClass::GcHandoff.as_str(), "gc.handoff");
+        assert_eq!(EventClass::JobRequested.as_str(), "job.requested");
+        // (S3.9 slice 5a, the SEAM-03 owner's conditions) every class's wire value pinned by literal, in registry order:
+        // the append changed none of the earlier ones
+        let names: Vec<&str> = EventClass::ALL.iter().map(|c| c.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "object.committed",
+                "object.delete-marker",
+                "object.version-deleted",
+                "object.metadata-changed",
+                "object.acl-changed",
+                "object.tags-changed",
+                "object.retention-changed",
+                "object.legal-hold-changed",
+                "object.release-changed",
+                "upload.initiated",
+                "upload.completed",
+                "upload.aborted",
+                "bucket.config-changed",
+                "binding.changed",
+                "lock.changed",
+                "routing.invalidate",
+                "limits.changed",
+                "metering.evidence",
+                "audit.required",
+                "index.changed",
+                "namespace.fence-changed",
+                "gc.handoff",
+                "job.requested",
+            ]
+        );
+        assert_eq!(
+            crate::records::outbox::event_type(EventClass::JobRequested),
+            "nvstx.job.requested.v1"
+        );
+        assert_eq!(
+            crate::records::outbox::class_of("nvstx.job.requested.v1"),
+            Some(EventClass::JobRequested)
+        );
+        // a key-carrying object event: never on the LB's invalidation stream
+        assert!(!EventClass::JobRequested.streams_to_lb());
         for c in EventClass::ALL {
             assert_eq!(EventClass::parse(c.as_str()), Some(*c));
         }

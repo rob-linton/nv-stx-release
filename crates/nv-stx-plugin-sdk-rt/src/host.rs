@@ -584,6 +584,92 @@ pub fn finish_output(output_handle: &[u8], sha256: &[u8; 32]) -> Result<u64, Hos
     Ok(v.length)
 }
 
+/// Host method 0x0010 `catalog_snapshot` (SEAM-16 §3.12.4, `catalog.snapshot`, job context; S4.24 slice 1).
+pub const METHOD_CATALOG: u16 = 0x0010;
+/// The most rows one catalog page may ask for.
+pub const CATALOG_ROWS_MAX: u32 = 256;
+
+/// One current object of a catalog snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogEntry {
+    /// The object key.
+    pub key: Vec<u8>,
+    /// Its current version's length.
+    pub logical_length: u64,
+    /// Its ETag.
+    pub etag: Vec<u8>,
+    /// Its last-modified time, Unix nanoseconds.
+    pub last_modified_ns: i64,
+    /// Its storage class.
+    pub storage_class: u32,
+}
+
+fn catalog_call(
+    job_handle: &[u8],
+    op: u32,
+    snapshot_handle: &[u8],
+    limit: u32,
+) -> Result<proto::CatalogSnapshotValue, HostError> {
+    if job_handle.is_empty() {
+        return Err(HostError::Refused(
+            "this invocation was given no job handle",
+        ));
+    }
+    let args = proto::CatalogSnapshotArgs {
+        job_handle: job_handle.to_vec(),
+        op,
+        snapshot_handle: snapshot_handle.to_vec(),
+        limit,
+        extensions: Default::default(),
+    }
+    .encode_to_vec();
+    if op == 3 {
+        call(METHOD_CATALOG, &args)?;
+        return Ok(proto::CatalogSnapshotValue::default());
+    }
+    call_decoded(METHOD_CATALOG, &args)
+}
+
+/// Host method 0x0010 `catalog_snapshot`, OPEN (S4.24 slice 1): pins one snapshot of this job's own bucket (the host's
+/// choice, never the worker's) and returns its opaque handle and its lease in milliseconds. At most one is open per
+/// invocation (`EXT_WORKER_RESOURCE_EXCEEDED`); a host with no catalog answers `EXT_UNSUPPORTED`.
+pub fn catalog_open(job_handle: &[u8]) -> Result<(Vec<u8>, u64), HostError> {
+    let v = catalog_call(job_handle, 1, &[], 0)?;
+    Ok((v.snapshot_handle, v.expires_in_ms))
+}
+
+/// Host method 0x0010 `catalog_snapshot`, SCAN: the next page (at most `limit`, 1..=[`CATALOG_ROWS_MAX`], rows) of the
+/// open snapshot, after the last key the previous page answered, and whether the snapshot is exhausted. Past the
+/// snapshot's lease the host answers `ERR_SNAPSHOT_EXPIRED` (open a new snapshot) and closes it. A limit outside the
+/// range is refused before sending.
+pub fn catalog_scan(
+    job_handle: &[u8],
+    snapshot_handle: &[u8],
+    limit: u32,
+) -> Result<(Vec<CatalogEntry>, bool), HostError> {
+    if !(1..=CATALOG_ROWS_MAX).contains(&limit) {
+        return Err(HostError::Refused("a catalog page is 1..=256 rows"));
+    }
+    let v = catalog_call(job_handle, 2, snapshot_handle, limit)?;
+    let rows = v
+        .entries
+        .into_iter()
+        .map(|e| CatalogEntry {
+            key: e.key,
+            logical_length: e.logical_length,
+            etag: e.etag,
+            last_modified_ns: e.last_modified_ns,
+            storage_class: e.storage_class,
+        })
+        .collect();
+    Ok((rows, v.done))
+}
+
+/// Host method 0x0010 `catalog_snapshot`, CLOSE: ends the open snapshot (the host drops its pin).
+pub fn catalog_close(job_handle: &[u8], snapshot_handle: &[u8]) -> Result<(), HostError> {
+    catalog_call(job_handle, 3, snapshot_handle, 0).map(|_| ())
+}
+
 /// Host method 0x0006 `state_get`: this binding's version and value of `key`, or `None` when the key is absent. A key
 /// outside 1..=256 bytes is refused before sending.
 pub fn state_get(key: &[u8]) -> Result<Option<(u64, Vec<u8>)>, HostError> {

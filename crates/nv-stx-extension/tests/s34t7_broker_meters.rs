@@ -94,6 +94,9 @@ fn committed(key: &str) -> bp::CommittedInput {
         user_metadata: BTreeMap::new(),
         source_handle: Vec::new(),
         job_handle: Vec::new(),
+        output_grant: Vec::new(),
+        version_seq: 1,
+        version_kind: 1,
     }
 }
 

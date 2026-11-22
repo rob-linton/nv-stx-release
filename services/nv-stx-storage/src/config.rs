@@ -111,6 +111,12 @@ pub(crate) struct Values {
     #[cfg(feature = "dev-gate")]
     #[serde(default)]
     dev_gate: Option<DevGateValues>,
+    /// (S3.9 slice 5) `[jobs]` ([`JobsValues`]): the user-callable `job.requested` entry. Only a `dev-gate` build
+    /// accepts it (the route's source-read acceptance is behind that feature); every other build refuses it as an
+    /// unknown key (exit 78).
+    #[cfg(feature = "dev-gate")]
+    #[serde(default)]
+    jobs: Option<JobsValues>,
     /// WP-D1-07 task 2 (t2b): the supervised local-development worker ([`DevWorkerValues`]). Only a `dev-worker` build
     /// accepts it; every other build refuses it as an unknown key (exit 78).
     #[cfg(feature = "dev-worker")]
@@ -149,6 +155,12 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default = "drive_writers_default")]
     drive_writers: bool,
+    /// S6.27 ([`DRIVE_THREADS_KEY`]; XO, 22 November 2026): the writer threads each drive starts, 1 to
+    /// [`MAX_DRIVE_THREADS`]. Absent: [`DEFAULT_DRIVE_THREADS`], the generic profile's 4. Only a `data-path` build accepts
+    /// it (every other build: unknown key, exit 78); 0 or above the maximum is refused at load, never clamped.
+    #[cfg(feature = "data-path")]
+    #[serde(default = "drive_threads_default")]
+    drive_threads: u32,
 
     /// S6.27 ([`PUT_ZERO_COPY_KEY`], the PUT copy-cut): a PUT's windows are received as `Bytes` slices of their frames
     /// and handed to the record write as they are, never copied between the RPC session and the drive writer's
@@ -524,8 +536,8 @@ fn provider_ref(s: &str) -> Option<nv_stx_types::profile::ProviderRef> {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BillingValues {
-    /// SEAM-25 §3.22.4 `metering_enabled`: absent takes [`metering_enabled_default`] (off in every build until CP-023's
-    /// intake lands). `true` writes lifecycle evidence, retained for the registered `cp023.metering` consumer until CP-023's
+    /// SEAM-25 §3.22.4 `metering_enabled`: absent takes [`metering_enabled_default`] (on in a product build since
+    /// S4.20's intake, off in a bed build). `true` writes lifecycle evidence, retained for the registered `cp023.metering` consumer until CP-023's
     /// intake reads it (one WARN at start).
     #[serde(default = "metering_enabled_default")]
     metering_enabled: bool,
@@ -540,13 +552,14 @@ impl Default for BillingValues {
     }
 }
 
-/// (S4.19) The metering switch when `[billing] metering_enabled` is absent: off in every build. The XO's ruling of
-/// 19 November 2026: until CP-023's intake reads the evidence, the registered `cp023.metering` consumer holds each
-/// outbox partition's trim at its first unread event, so a default-on node's outbox would grow without bound. Plan
-/// #2861's default on lands with that intake (S4.20).
+/// (S4.19, S4.20) The metering switch when `[billing] metering_enabled` is absent: ON in a product build, off in a bed
+/// build (`bed-config-source`, whose default S6.25 set). S4.20 (the XO's ruling of 19 November 2026, plan #2861
+/// "metering default on"): CP-023's intake now reads and acks `metering.evidence`, so the registered `cp023.metering`
+/// consumer's cursor advances and the outbox trim releases the evidence behind it; until S4.20 the default was off in
+/// every build, because an unread registration held each partition's trim at its first unread event.
 #[cfg(feature = "data-path")]
 const fn metering_enabled_default() -> bool {
-    false
+    !cfg!(feature = "bed-config-source")
 }
 
 /// The key path of the metering switch (S6.25 item 1(b); SEAM-25 §3.22.4, SEAM-19 `billing.metering_enabled`).
@@ -774,6 +787,24 @@ pub(crate) const OBJECT_META_HEAD_IN_GROUP_KEY: &str = "object_meta_head_in_grou
 /// S6.27: the key of the per-drive writer path and striping (on by default).
 #[cfg(feature = "data-path")]
 pub(crate) const DRIVE_WRITERS_KEY: &str = "drive_writers";
+
+/// S6.27: the key of the writer threads per drive (absent: [`DEFAULT_DRIVE_THREADS`]).
+#[cfg(feature = "data-path")]
+pub(crate) const DRIVE_THREADS_KEY: &str = "drive_threads";
+
+/// The writer threads per drive when `drive_threads` is absent: the generic profile's (`drives::DriveConfig::GENERIC`).
+#[cfg(feature = "data-path")]
+pub(crate) const DEFAULT_DRIVE_THREADS: u32 = 4;
+
+/// The most writer threads per drive the key accepts: the per-drive submission depth (`drives::DRIVE_DEPTH`, 64), since
+/// a thread beyond the admitted jobs could never take one.
+#[cfg(feature = "data-path")]
+pub(crate) const MAX_DRIVE_THREADS: u32 = 64;
+
+#[cfg(feature = "data-path")]
+fn drive_threads_default() -> u32 {
+    DEFAULT_DRIVE_THREADS
+}
 
 /// S6.27: the key of the PUT copy-cut (on by default in x86_64 builds, off on aarch64 until measured there).
 #[cfg(feature = "data-path")]
@@ -1082,6 +1113,19 @@ fn kms_config(v: Option<&KmsValues>) -> Result<Option<KmsConfig>, StorageConfigE
     }))
 }
 
+/// (S3.9 slice 5) `[jobs]` (`dev-gate` builds only).
+#[cfg(feature = "dev-gate")]
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct JobsValues {
+    /// `requested_events`: `POST /v1/namespaces/{namespace_id}/jobs` writes its `job.requested` event and the requested
+    /// feed runs, its consumer mandatory in the outbox trim. OFF when absent: the route answers `ERR_FEATURE_DISABLED`
+    /// with nothing written, and the feed neither starts nor holds the trim floor. Turn it on only after every
+    /// outbox-reading node runs a release that decodes the class (an older node refuses it at decode and stalls).
+    #[serde(default)]
+    pub(crate) requested_events: bool,
+}
+
 /// `[dev_gate]` (bed only, `dev-gate` builds): where `nv-stx-plugin dev --serve` listens and what its `HELLO` must pin.
 /// Absent: the zero-plugin host answers put.admit. Present: every PutObject runs put.admit through it, and a missing or
 /// failing peer refuses the PUT (SEAM-16 INV-EXT-18).
@@ -1350,10 +1394,11 @@ struct DevWorkerValues {
     /// and the worker's output calls answer `EXT_UNSUPPORTED`.
     #[serde(default)]
     output_grant: Option<String>,
-    /// S4.23 piece B: the capabilities the operator grants the worker's binding, each one the worker unit's session
-    /// implements (`UNIT_PLATFORM_CAPABILITIES`: `log.emit`, `metric.emit`, `egress:https-webhook-v1`,
-    /// `state.private`). `egress:https-webhook-v1` needs `slot_uid`; (S3.8) without one the local route grants the
-    /// rest as far as local development implements them. Absent or empty: no grant, so every host call is denied.
+    /// S4.23 piece B: the capabilities the operator grants the worker's binding, each one a supervised worker's
+    /// session implements (`UNIT_PLATFORM_CAPABILITIES`: `log.emit`, `metric.emit`, `egress:https-webhook-v1`,
+    /// `derived.create`, since S3.9 slice 3 `source.read`, since S4.24 slice 1 `catalog.snapshot` and since S3.8
+    /// `state.private`). `egress:https-webhook-v1` needs `slot_uid`; both launch routes apply the rest (the local
+    /// launch since S3.9). Absent or empty: no grant, so every host call is denied, as before.
     #[serde(default)]
     capabilities: Vec<String>,
     /// S4.23 piece B: the PEM certificates the webhook destinations' servers must chain to (never the OS store);
@@ -1531,9 +1576,10 @@ fn dev_worker(
     }))
 }
 
-/// S4.23 piece B: `[dev_worker]`'s grant and webhook destinations. DENY (exit 78): a capability the worker unit does
-/// not implement, a grant without a slot (only the unit route applies one), a destination without trust anchors, a
-/// relative path, a namespace that is not an `ns_` ID, or two destinations of one name.
+/// S4.23 piece B: `[dev_worker]`'s grant and webhook destinations. Both launch routes apply the grant (the local
+/// launch since S3.9). DENY (exit 78): a capability a supervised worker's session does not implement, a destination
+/// without trust anchors, a relative path, a namespace that is not an `ns_` ID, or two destinations of one name; (S3.8)
+/// the webhook egress without a slot (only the unit route has it).
 #[cfg(feature = "dev-worker")]
 fn dev_worker_grant(
     v: &DevWorkerValues,
@@ -1546,8 +1592,8 @@ fn dev_worker_grant(
     {
         return Err(field(
             DEV_WORKER_KEY,
-            "capabilities: each must be one the worker unit implements (log.emit, metric.emit, \
-             egress:https-webhook-v1, state.private)",
+            "capabilities: each must be one a supervised worker implements (log.emit, metric.emit, \
+             egress:https-webhook-v1, derived.create, source.read, catalog.snapshot, state.private)",
         ));
     }
     // S3.8: the local route applies a grant too (as far as local development implements it); the webhook egress is the
@@ -2351,6 +2397,9 @@ pub(crate) struct StorageConfig {
     /// S6.27: the per-drive writer path and striping ([`DRIVE_WRITERS_KEY`]); on by default.
     #[cfg(feature = "data-path")]
     pub(crate) drive_writers: bool,
+    /// S6.27: the writer threads per drive ([`DRIVE_THREADS_KEY`]), 1 to 64; 4 by default.
+    #[cfg(feature = "data-path")]
+    pub(crate) drive_threads: usize,
 
     /// S6.27: the PUT copy-cut ([`PUT_ZERO_COPY_KEY`]); on by default in x86_64 builds, off on aarch64.
     #[cfg(feature = "data-path")]
@@ -2397,7 +2446,7 @@ pub(crate) struct StorageConfig {
     #[cfg(feature = "data-path")]
     pub(crate) kms: Option<KmsConfig>,
     /// S6.25 item 1(b), S4.19: `[billing] metering_enabled` ([`METERING_ENABLED_KEY`]); `false` writes no metering
-    /// evidence. Absent: off in every build ([`metering_enabled_default`]).
+    /// evidence. Absent: on in a product build, off in a bed build ([`metering_enabled_default`]).
     #[cfg(feature = "data-path")]
     pub(crate) metering_enabled: bool,
     /// S3.4 T7 follow-up M1: `[metering]` ([`METERING_KEY`]), the plugin-work producer assignment; `None` (the
@@ -2426,6 +2475,9 @@ pub(crate) struct StorageConfig {
     /// WP-D2-03 task 8: `[dev_gate] get_admit = true`, the gate also answers `get.admit` on every GET.
     #[cfg(feature = "dev-gate")]
     pub(crate) dev_gate_get_admit: bool,
+    /// (S3.9 slice 5) `[jobs] requested_events` ([`JobsValues`]); off when absent.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) requested_events: bool,
     /// WP-D2-03 task 3: `[dev_gate] put_inspect = true`, the gate also answers `put.inspect` on a PUT's first window.
     #[cfg(feature = "dev-gate")]
     pub(crate) dev_gate_put_inspect: bool,
@@ -3040,6 +3092,11 @@ fn parse_inner(
     if v.idle_trim_after_s > MAX_IDLE_TRIM_AFTER_S {
         return Err(field(IDLE_TRIM_AFTER_S_KEY, "0 (off) to 3600 seconds"));
     }
+    // S6.27: refused outside 1..=64 at start, never clamped (an A/B arm must run the count it names)
+    #[cfg(feature = "data-path")]
+    if !(1..=MAX_DRIVE_THREADS).contains(&v.drive_threads) {
+        return Err(field(DRIVE_THREADS_KEY, "1 to 64 threads per drive"));
+    }
     let placement = v.placement.validate().map_err(placement_refused)?;
     let (rpc_tcp, compat_profile) = rpc_tcp(v.net.as_ref(), v.transport.as_ref())?;
     Ok(StorageConfig {
@@ -3104,6 +3161,8 @@ fn parse_inner(
         object_meta_head_in_group: v.object_meta_head_in_group,
         #[cfg(feature = "data-path")]
         drive_writers: v.drive_writers,
+        #[cfg(feature = "data-path")]
+        drive_threads: v.drive_threads as usize,
 
         #[cfg(feature = "data-path")]
         put_zero_copy: v.put_zero_copy,
@@ -3156,6 +3215,8 @@ fn parse_inner(
         dev_gate_descriptor: dev_gate_descriptor(v.dev_gate.as_ref())?,
         #[cfg(feature = "dev-gate")]
         dev_gate_get_admit: v.dev_gate.as_ref().is_some_and(|g| g.get_admit),
+        #[cfg(feature = "dev-gate")]
+        requested_events: v.jobs.as_ref().is_some_and(|j| j.requested_events),
         #[cfg(feature = "dev-gate")]
         dev_gate_put_inspect: v.dev_gate.as_ref().is_some_and(|g| g.put_inspect),
         #[cfg(feature = "dev-gate")]

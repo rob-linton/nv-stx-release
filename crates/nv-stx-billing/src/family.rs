@@ -147,11 +147,17 @@ pub const FAMILIES_V1: &[Family] = &[
         Tenant,
         &[("namespace_id", Id128), ("gap_id", Id128)],
     ),
+    // (S4.20 P2-5; SEAM-25 owner ruling, XO-approved, 19 November 2026) the ADMINISTRATIVE 0x1B is keyed by namespace
+    // first, so one interval's corrections are one namespace-scoped prefix; namespace in key and value
     f(
         0x1B,
         "UsageCorrection",
         Tenant,
-        &[("interval_start_ms", U64), ("correction_id", Id128)],
+        &[
+            ("namespace_id", Id128),
+            ("interval_start_ms", U64),
+            ("correction_id", Id128),
+        ],
     ),
     f(0x1C, "Invoice", Tenant, &[("invoice_id", Id128)]),
     f(

@@ -157,6 +157,9 @@ pub const MGT_BUCKET_OWNERSHIP_TRANSFERRED: u32 = 0x0007_001A;
 /// `adm.budget_grant.issued` (owner SEAM-21).
 pub const ADM_BUDGET_GRANT_ISSUED: u32 = 0x0007_001B;
 
+/// `mgt.namespace.job_requested` (owner SEAM-16).
+pub const MGT_NAMESPACE_JOB_REQUESTED: u32 = 0x0007_001C;
+
 /// `mgt.system.ingress_group_updated` (owner SEAM-17).
 pub const MGT_SYSTEM_INGRESS_GROUP_UPDATED: u32 = 0x0007_001D;
 
@@ -228,6 +231,9 @@ pub const EXT_INSTALLATION_INSTALLED: u32 = 0x0008_0011;
 
 /// `ext.binding.config_updated` (owner SEAM-16).
 pub const EXT_BINDING_CONFIG_UPDATED: u32 = 0x0008_0012;
+
+/// `ext.job.requested_minted` (owner SEAM-16).
+pub const EXT_JOB_REQUESTED_MINTED: u32 = 0x0008_0013;
 
 /// `ext.job.finished` (owner SEAM-16).
 pub const EXT_JOB_FINISHED: u32 = 0x0008_0014;
@@ -896,6 +902,15 @@ pub const KINDS: &[KindRow] = &[
         owner_seam: "SEAM-21",
     },
     KindRow {
+        code: MGT_NAMESPACE_JOB_REQUESTED,
+        name: "mgt.namespace.job_requested",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#MgtNamespaceJobRequested",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-16",
+    },
+    KindRow {
         code: MGT_SYSTEM_INGRESS_GROUP_UPDATED,
         name: "mgt.system.ingress_group_updated",
         streams: &[Stream::Administrative],
@@ -1108,6 +1123,15 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Namespace],
         requirement: Requirement::A1,
         details_schema: "audit-event.v1.proto#ExtBindingConfigUpdated",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-16",
+    },
+    KindRow {
+        code: EXT_JOB_REQUESTED_MINTED,
+        name: "ext.job.requested_minted",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#ExtJobRequestedMinted",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-16",
     },

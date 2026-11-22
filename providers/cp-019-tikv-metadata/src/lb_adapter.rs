@@ -93,6 +93,10 @@ pub mod backup_read;
 /// value path; not an adapter operation.
 #[path = "exec_reads.rs"]
 pub mod exec_reads;
+/// (S3.9 slice 5) Storage's job request reads: the exact source version and the caller's `s3:GetObjectVersion`
+/// decision on it in one snapshot; a read beside the adapter, not an adapter operation.
+#[path = "lb_adapter_job_source.rs"]
+pub mod job_source;
 /// (S4.20 slice 1) C2 `AppendMeterCheckpoint`, the adapter's one write, and its meter ports.
 #[path = "lb_adapter_meter.rs"]
 pub mod meter;

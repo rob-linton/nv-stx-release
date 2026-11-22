@@ -84,14 +84,15 @@ impl core::fmt::Display for StartError {
 }
 
 /// S4.2 (h) review M1 option (b): the start-time pass over the switched-off built-in index definitions is refused
-/// (the node does not start) past this long; so is the metering consumer's registration (every `data-path` build).
-#[cfg(feature = "data-path")]
+/// (the node does not start) past this long; so is the bed's metering consumer registration.
+#[cfg(feature = "bed-config-source")]
 const INDEX_START_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// WP-D3-02 task 2 (the bed's start; S4.19: a product start with metering on too): CP-023's mandatory `cp023.metering`
-/// consumer (metering.evidence only) in every partition of `namespaces`, before anything is served, so their evidence
-/// is retained for CP-023; a stored registration is kept. A failure or a timeout refuses the start (fail closed).
-#[cfg(feature = "data-path")]
+/// WP-D3-02 task 2 (the BED start only): CP-023's mandatory `cp023.metering` consumer (metering.evidence only) in every
+/// partition of `namespaces`, before anything is served, so their evidence is retained for CP-023; a stored
+/// registration is kept. A failure or a timeout refuses the start (fail closed). A product start registers through
+/// [`register_assigned_at_start`] instead (the scoped purpose-49 grant; SEAM-03 owner nv-stx5's ruling on #3148).
+#[cfg(feature = "bed-config-source")]
 pub(crate) async fn register_metering_consumer_at_start<
     S: crate::exec::metering_consumer::StartRegister,
 >(
@@ -1041,23 +1042,24 @@ pub(crate) async fn product_prestart(
             // exec server starts neither
             #[cfg(feature = "data-path")]
             let authority = adapter.ports().store.clone();
+            // S4.20 P1b-2a (the XO's ruling; SEAM-03 owner nv-stx5's R1-R2; SEAM-19 owner nv-stx's conditions (1)-(5)):
+            // CP-023's pinned outbox consumer in every namespace the signed catalog assigns this node, under one
+            // deadline, before the META host or the supervisor endpoint serves anything and before READY; a refusal
+            // refuses the start, no assignment registers nothing. The namespaces registered are the 0x0101 operations'
+            // served set. S4.19: only with `[billing] metering_enabled` on (absent: on since S4.20's intake); off, no
+            // consumer is registered and none is served. This is the product start's only registration: the raw
+            // CP-019 pass over every catalog namespace is bed-only again (SEAM-03 owner nv-stx5's ruling on #3148)
+            #[cfg(feature = "data-path")]
+            let served = if cfg.metering_enabled {
+                product_register_consumer(&authority, &start, &own, service).await?
+            } else {
+                crate::scc_metadata::consumer_register::ServedSet::none(
+                    crate::exec::metering_consumer::CONSUMER,
+                )
+            };
             let host = crate::product_meta::serve(adapter, cfg, tokio::runtime::Handle::current());
             #[cfg(feature = "data-path")]
             {
-                // S4.19: with `[billing] metering_enabled` on (absent: off until CP-023's intake), CP-023's mandatory
-                // consumer in every namespace of the signed catalog, before anything is served, so the evidence this
-                // node's PUTs write is retained for CP-023's intake; a failure or a timeout refuses the start
-                if cfg.metering_enabled {
-                    let namespaces = match &start.catalog {
-                        nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns::Catalog(c) => {
-                            c.namespaces()
-                        }
-                        nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns::None => Vec::new(),
-                    };
-                    // SEAM-03 INV-MD-05: (owner ruling, S4.19) a start-time registration for the signed catalog's
-                    // namespaces only, each row owner-stamped to its scope by the broker
-                    register_metering_consumer_at_start(authority.authority(), &namespaces).await?;
-                }
                 // KMS 2e (ii-a1): the SCC metadata endpoint starts once the exec server has opened the S1 spool,
                 // whose boot its T1 events name (ii-a2)
                 let scc_own = Arc::clone(&own);
@@ -1234,7 +1236,14 @@ pub(crate) async fn product_prestart(
                     // S3.8: under the operator's grant (`[plugins] capabilities`)
                     cfg.plugin_capabilities.clone(),
                 )
-                .with_meters(plugin_meters.clone());
+                .with_meters(plugin_meters.clone())
+                // S85: a state.private worker's binding state, on the one authority, from a helper thread
+                .with_state_source(Some(Arc::new(
+                    crate::exec::binding_state_store::BindingStates::new(
+                        Arc::clone(&authority.0),
+                        tokio::runtime::Handle::current(),
+                    ),
+                )));
                 // S3.3 (WP-D2-03 task 1): bound pre-publish gates mint their receipts on this node
                 let resolver =
                     match nv_stx_types::id::NodeId::from_bytes(*service.issuer.node.as_bytes()) {
@@ -1291,9 +1300,11 @@ pub(crate) async fn product_prestart(
                     );
                 // (S3.4) the exec server and step 9 share the one resolver: step 9 stops its supervisors before the
                 // final seal
-                let e = e
-                    .with_resolver(Arc::clone(&resolver))
-                    .with_committed(Box::new(committed), Some(sink));
+                let e = e.with_resolver(Arc::clone(&resolver)).with_committed(
+                    Box::new(committed),
+                    Some(sink),
+                    None,
+                );
                 // S2.7 task 3 slice 1 (DEV-1 reconciler, S3.6 replaces it): the one release staged on this node
                 #[cfg(feature = "dev-gate")]
                 let staged = cfg.dev_gate.as_ref().map(|g| g.release_digest);
@@ -1355,6 +1366,8 @@ pub(crate) async fn product_prestart(
                     // server, deciding with the configured CP-018 release only (none admitted: a namespace selecting
                     // it is refused); each read is refused before the mint unless the current decision is development
                     |h| {
+                        // S4.20 P1b-2a: the one served set the 0x0101 operations answer from (SEAM-19 condition (5))
+                        let h = h.with_served(served);
                         // S4.19 T3 (nv-stx8): the ownership transfer reads this exec host's EFFECTIVE metering switch,
                         // the value its PUT publishers pass to `capture_put`
                         let h = h.with_metering(e.metering());
@@ -1368,6 +1381,24 @@ pub(crate) async fn product_prestart(
                         );
                         #[cfg(all(feature = "backup-loopback", not(feature = "provider-cp-018")))]
                         let h = h.with_repository_reader(e.repository_reader(), None);
+                        // (S3.9 slice 5) the job request: the switch, and the release and output grant of the worker
+                        // whose requested feed runs the job (none: every request is 403)
+                        #[cfg(all(feature = "dev-gate", feature = "data-path"))]
+                        let h = h.with_jobs(crate::scc_metadata::job_request::JobsPort {
+                            requested_events: cfg.requested_events,
+                            #[cfg(feature = "dev-worker")]
+                            package: cfg
+                                .dev_worker
+                                .as_ref()
+                                .filter(|w| w.committed)
+                                .map(|w| w.release_digest),
+                            #[cfg(not(feature = "dev-worker"))]
+                            package: None,
+                            #[cfg(feature = "dev-worker")]
+                            grant: cfg.dev_worker.as_ref().and_then(|w| w.output_grant),
+                            #[cfg(not(feature = "dev-worker"))]
+                            grant: None,
+                        });
                         // (S4.3 slices (a)+(b)) the key-rewrap step, through this exec server's data path and keys
                         #[cfg(feature = "provider-cp-011")]
                         let h = h.with_key_rewrap(e.key_rewrap());
@@ -1408,6 +1439,79 @@ pub(crate) async fn product_prestart(
         #[cfg(feature = "data-path")]
         exec,
     })
+}
+
+/// S4.20 P1b-2a: the product start's registration of CP-023's pinned outbox consumer over the namespaces the verified
+/// catalog assigns this node (`scc_metadata::consumer_register`), under ONE deadline,
+/// [`REGISTER_START_TIMEOUT`](crate::scc_metadata::consumer_register::REGISTER_START_TIMEOUT), well inside the unit's
+/// start timeout (SEAM-19 owner nv-stx's condition (1)). Answers the served set the supervisor endpoint's `0x0101`
+/// operations answer from.
+///
+/// # Errors
+/// [`StartError::Internal`] (the same path and exit as the bed's registration refusal) after one ERROR naming the
+/// namespace and the code: a permanent refusal, a transient error past its retries, or the deadline spent.
+#[cfg(feature = "data-path")]
+async fn product_register_consumer(
+    authority: &crate::meta_serve::SharedAuthority,
+    start: &crate::product_start::ProductStart,
+    own: &crate::acceptor::OwnAdmission,
+    service: nv_stx_kernel::authority::LocalService,
+) -> Result<crate::scc_metadata::consumer_register::ServedSet, StartError> {
+    let deps = crate::scc_metadata::consumer_register::ProductRegister {
+        authority,
+        stand_ins: &start.catalog,
+        own,
+        local: service,
+    };
+    let assigned = start.catalog.assigned_namespaces(&service.issuer.node);
+    register_assigned_at_start(&deps, &assigned).await
+}
+
+/// S4.20 P1b-2a: [`product_register_consumer`]'s registration over any [`RegisterDeps`] (the product's
+/// `ProductRegister`; the tests' in-memory store): `cp023.metering` through the scoped purpose-49 grant in each of
+/// `assigned`, under the one [`REGISTER_START_TIMEOUT`] (fail closed).
+///
+/// [`RegisterDeps`]: crate::scc_metadata::consumer_register::RegisterDeps
+/// [`REGISTER_START_TIMEOUT`]: crate::scc_metadata::consumer_register::REGISTER_START_TIMEOUT
+///
+/// # Errors
+/// [`StartError::Internal`] (exit 70) after one ERROR naming the namespace and the code: a permanent refusal, a
+/// transient error past its retries, or the deadline spent.
+#[cfg(feature = "data-path")]
+pub(crate) async fn register_assigned_at_start<
+    D: crate::scc_metadata::consumer_register::RegisterDeps,
+>(
+    deps: &D,
+    assigned: &[nv_stx_types::NamespaceScope],
+) -> Result<crate::scc_metadata::consumer_register::ServedSet, StartError> {
+    use crate::scc_metadata::consumer_register::{
+        REGISTER_START_TIMEOUT, register_at_product_start,
+    };
+    let updated_ns = nv_stx_kernel_clock::read()
+        .ok()
+        .and_then(|r| i64::try_from(r.realtime_ns).ok())
+        .unwrap_or(0);
+    let end = std::time::Instant::now() + REGISTER_START_TIMEOUT;
+    let pass = register_at_product_start(deps, assigned, end, updated_ns);
+    match tokio::time::timeout(REGISTER_START_TIMEOUT, pass).await {
+        Ok(Ok(served)) => Ok(served),
+        // register_at_product_start logged the one ERROR naming the namespace and the code
+        Ok(Err(r)) => Err(StartError::Internal(format!(
+            "metering consumer: not registered ({r:?})"
+        ))),
+        Err(_) => {
+            tracing::error!(
+                code = %nv_stx_errors::md::MD_DEADLINE,
+                timeout_s = REGISTER_START_TIMEOUT.as_secs(),
+                consumer = crate::exec::metering_consumer::CONSUMER,
+                "storage: the metering outbox consumer was not registered in time; not starting"
+            );
+            Err(StartError::Internal(format!(
+                "metering consumer: not registered within {} s",
+                REGISTER_START_TIMEOUT.as_secs()
+            )))
+        }
+    }
 }
 
 /// P3b-2 S5: what the product exec server needs from the verified start, before the META host is dialled: this
@@ -1944,8 +2048,9 @@ async fn start_and_serve(
                         // decision both resolve through the admitted providers of the broker's search
                         authz,
                     );
+                    // (S3.9 slice 3) the gate's deliveries are not jobs, so its observer reads no source bytes
                     match crate::exec::committed_feed::GateDeliver::new(g.clone()) {
-                        Some(d) => host.with_committed(Box::new(d), Some(sink)),
+                        Some(d) => host.with_committed(Box::new(d), Some(sink), None),
                         None => host,
                     }
                 }
@@ -2000,6 +2105,17 @@ async fn start_and_serve(
                         // output_grant`, the job's one staged derived output is published through a sink built exactly
                         // as the dev-gate host's (the grant rechecked in each publication); without it, no sink and no
                         // output, as before
+                        let ext = crate::exec::derived::ExtensionRef {
+                            release_digest: w.release_digest,
+                            // the account the worker runs as: its slot's uid under the systemd unit route (`User=<slot
+                            // uid>`), else the local-development launch's, which is this process's real uid (the broker
+                            // requires that peer uid of the worker)
+                            provider_uid: w.slot.map_or_else(
+                                || rustix::process::getuid().as_raw(),
+                                nv_stx_config::worker_slots::SlotUid::get,
+                            ),
+                            binding: [0u8; 16],
+                        };
                         let sink = w.output_grant.map(|grant| {
                             // SEAM-14 INV-AUZ-62: as the dev-gate host's sink (above), the evaluator only from the
                             // admitted cp-018 release, and the folder window from the bed's qualified time
@@ -2011,17 +2127,7 @@ async fn start_and_serve(
                             let sink: Arc<dyn nv_stx_extension_api::publication::PublicationSink> =
                                 host.derived_sink(
                                     Some(grant),
-                                    crate::exec::derived::ExtensionRef {
-                                        release_digest: w.release_digest,
-                                        // the account the worker runs as: its slot's uid under the systemd unit
-                                        // route (`User=<slot uid>`), else the local-development launch's, which is
-                                        // this process's real uid (the broker requires that peer uid of the worker)
-                                        provider_uid: w.slot.map_or_else(
-                                            || rustix::process::getuid().as_raw(),
-                                            nv_stx_config::worker_slots::SlotUid::get,
-                                        ),
-                                        binding: [0u8; 16],
-                                    },
+                                    ext,
                                     // no lineage: `[dev_gate] lineage` has no `[dev_worker]` counterpart yet
                                     None,
                                     Arc::new(move || {
@@ -2042,12 +2148,51 @@ async fn start_and_serve(
                                 crate::exec::derived::bed_now_ms,
                             )
                         });
+                        // (S3.9 slice 5a) the same worker also takes job.requested jobs, through a second feed
+                        // with its own cursor and the same grant, sink and source reader; (S3.9 slice 5b, review M2
+                        // of #3006) only with `[jobs] requested_events` on: off, no feed, no idle re-read loop and no
+                        // trim holder
+                        let requested = cfg
+                            .requested_events
+                            .then(|| {
+                                crate::exec::committed_feed::WorkerDeliver::new(
+                                    s.observe.clone(),
+                                    w.release_digest,
+                                )
+                            })
+                            .flatten()
+                            .and_then(|d| {
+                                d.for_kind(crate::exec::committed_feed::FeedKind::REQUESTED)
+                            });
                         match crate::exec::committed_feed::WorkerDeliver::new(
                             s.observe,
                             w.release_digest,
                         ) {
                             Some(d) if w.committed => {
-                                host.with_committed(Box::new(d.with_output(output)), sink)
+                                // (S3.9 slice 3) a job's read_range reads the committed generation its event names,
+                                // as the job's own kernel-minted context; the broker serves it only to a worker whose
+                                // grant holds `source.read`
+                                let source = host.source_reader(ext);
+                                let host = host.with_committed(
+                                    Box::new(d.with_output(output)),
+                                    sink.clone(),
+                                    Some(source.clone()),
+                                );
+                                match requested {
+                                    Some(r) => {
+                                        // (S4.24 slice 1) a job's catalog_snapshot reads its own bucket, as the
+                                        // job's own kernel-minted context; the broker serves it only to a worker
+                                        // whose grant holds `catalog.snapshot`
+                                        let catalog = host.catalog_reader(ext);
+                                        host.with_requested(
+                                            Box::new(r.with_output(output)),
+                                            sink,
+                                            Some(source),
+                                            Some(catalog),
+                                        )
+                                    }
+                                    None => host,
+                                }
                             }
                             _ => host,
                         }
@@ -2329,6 +2474,7 @@ async fn start_and_serve(
             cfg.large_record_lanes,
             cfg.data_io,
             cfg.drive_writers,
+            cfg.drive_threads,
             b,
             h,
             exec_host
@@ -2353,6 +2499,8 @@ async fn start_and_serve(
             (Some((meta, sink)), Some(read)) => Box::new(
                 crate::pools::GetHost::new(meta, read)
                     .with_drive_writers(cfg.drive_writers)
+                    // S6.27: the writer threads per drive (`drive_threads`, absent: 4)
+                    .with_drive_threads(cfg.drive_threads)
                     .with_sink(Some(sink)),
             ),
             (sink, read) => {

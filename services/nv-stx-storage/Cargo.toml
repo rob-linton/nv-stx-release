@@ -64,7 +64,10 @@ first-tenant = ["provider-cp-019", "nv-stx-kernel/bootstrap-mint"]
 # `webhook-egress`, the E-12 webhook egress broker (rustls and zeroize join the shipped closure), so a shipped storage's
 # supervised CP-001 worker can reach its own namespace's operator-configured webhook destinations. check-layers names
 # storage and nv-stx-plugin as its only holders (`check_ext_feature_holders`); nothing in this slice grants egress yet.
-data-path = ["provider-cp-014", "provider-cp-016", "provider-cp-017", "provider-cp-019", "nv-stx-kernel/recovery-mint", "nv-stx-kernel/audit-seal-mint", "nv-stx-kernel/scrub-open-mint", "nv-stx-kernel/replica-write-mint", "nv-stx-kernel/protection-census-mint", "nv-stx-kernel/protection-audit-mint", "nv-stx-object-io/object-meta", "nv-stx-format/object-meta", "nv-stx-cp-014-xfs-store?/object-meta", "nv-stx-object-io/ec-provisional", "nv-stx-cp-014-xfs-store?/ec-provisional", "nv-stx-extension/cabi-prototype", "nv-stx-net/nts", "nv-stx-extension/webhook-egress"]
+# S4.18 T5-1b (SEAM-14 owner nv-stx7's OK of 21 November 2026, C1-C7): it also enables the kernel's `export-read-mint`,
+# the per-object context a held namespace export reads one current object version under through the GET engine, called
+# only from `recovery_methods/export/product.rs` (check-layers pins the call site and this one enabler).
+data-path = ["provider-cp-014", "provider-cp-016", "provider-cp-017", "provider-cp-019", "nv-stx-kernel/recovery-mint", "nv-stx-kernel/audit-seal-mint", "nv-stx-kernel/scrub-open-mint", "nv-stx-kernel/consumer-register-mint", "nv-stx-kernel/replica-write-mint", "nv-stx-kernel/protection-census-mint", "nv-stx-kernel/protection-audit-mint", "nv-stx-kernel/export-read-mint", "nv-stx-object-io/object-meta", "nv-stx-format/object-meta", "nv-stx-cp-014-xfs-store?/object-meta", "nv-stx-object-io/ec-provisional", "nv-stx-cp-014-xfs-store?/ec-provisional", "nv-stx-extension/cabi-prototype", "nv-stx-net/nts", "nv-stx-extension/webhook-egress"]
 # WP-M0-20 task 4c slice 2b (zero-plugin core): CP-011 crypto at rest. The PUT seals and the GET opens an encrypted
 # bucket's records with CP-011's software AES-256-GCM engine under DEKs from the configured data-KMS (SEAM-15 §3.8,
 # SEAM-04 §3.10-§3.11; `src/cp011.rs`). S4.12b C3 (XO, 15 November 2026): in `default` and `generic`, so every shipped
@@ -107,8 +110,9 @@ bed-config-source = ["bed-file-identity", "provider-cp-013", "provider-cp-014", 
 # WP-D1-07 slice 2 (bed only): put.admit through the development gate, answered by `nv-stx-plugin dev --serve` over
 # nvpv/1 `nv-stx.dev-gate.v1` (SEAM-16 §3.19.5). Implies bed-config-source; in neither default nor generic, and
 # check-layers refuses it in every release graph. Without it storage's PUT path runs the zero-plugin host.
-# (S4.18 B3a) It implies backup-loopback below, the backup read mint's one enabler.
-dev-gate = ["bed-config-source", "dep:nv-stx-dev-gate", "backup-loopback"]
+# (S4.18 B3a) It implies backup-loopback below, the backup read mint's one enabler. (S3.9 slice 5b B2) It also enables
+# the kernel's job-source-mint: the requested feed's source-context mint
+dev-gate = ["bed-config-source", "dep:nv-stx-dev-gate", "backup-loopback", "nv-stx-kernel/job-source-mint"]
 # S4.18 F1 (nv-stx3's SEAM-19 ruling and nv-stx's feature ruling, 21 November 2026): storage may qualify a
 # `development_loopback` backup destination, and serve CP-005's `repository.get` under the kernel's backup read mint,
 # while and only while its CURRENT agent-served admission decision says development (mode key 20) with a
@@ -279,6 +283,10 @@ object = { workspace = true }
 # family, which storage's loading of `nv-stx.ec.v1` must refuse); dev edge only, std only, already in the graph through
 # nv-stx-extension's loader
 nv-stx-provider-abi = { workspace = true }
+# S4.20 P1b-3c2 (XO): the intake end-to-end test (`exec::bench_replay_tests::intake_e2e`) runs CP-023's own intake tick
+# and usage route over storage's provider operations; dev edge only, as on nv-stx-agent's: check-layers counts no dev
+# edge, and no storage artifact links a provider it does not select
+nv-stx-cp-023-admin = { workspace = true }
 # S4.18 T2-0: the recovery host session's tests (src/recovery_host/tests.rs) run CP-005's own nvpv/1 serve function as the
 # provider and the SDK's provider loop with its `Requester` for provider-initiated REQUESTs. Dev edges only, as the
 # agent's to CP-023/CP-020/CP-006: no storage artifact links a provider, and no crate enters Cargo.lock. S4.18 T6-1

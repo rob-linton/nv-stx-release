@@ -143,6 +143,14 @@ fn rows_lost() -> OutboxEvent {
     outbox(EventClass::AuditRequired, 0, audit(Shape::RowsLost))
 }
 
+/// [`rows_lost`] whose body names commit order `order`.
+fn rows_lost_at(order: u64) -> OutboxEvent {
+    OutboxEvent {
+        commit_order: order,
+        ..rows_lost()
+    }
+}
+
 fn event_key(partition: u16, order: u64, s: &MetadataScope) -> Vec<u8> {
     OutboxEventKey {
         partition,
@@ -240,7 +248,7 @@ fn s432_s6r_c_one_rows_lost_event_in_partition_0_is_admitted() {
     g.get::<OutboxPartitionHead>(&head_key(0, &s)).unwrap();
     g.read::<OutboxPartitionHead>(&head_key(0, &s), None);
     g.put(&head_key(0, &s), &head(2), Some(None)).unwrap();
-    g.put(&event_key(0, 1, &s), &rows_lost(), Some(None))
+    g.put(&event_key(0, 1, &s), &rows_lost_at(1), Some(None))
         .unwrap();
     g.at_commit().unwrap();
 }
@@ -249,13 +257,13 @@ fn s432_s6r_c_one_rows_lost_event_in_partition_0_is_admitted() {
 #[test]
 fn s432_s6r_c_a_second_write_in_the_same_transaction_is_refused() {
     let (mut g, s) = gate();
+    read_head(&mut g, &s, 5, 4);
     g.put(&event_key(0, 5, &s), &rows_lost(), Some(None))
         .unwrap();
     scope_violation(
-        g.put(&event_key(0, 6, &s), &rows_lost(), Some(None)),
+        g.put(&event_key(0, 5, &s), &rows_lost(), Some(None)),
         "a second event",
     );
-    read_head(&mut g, &s, 5, 4);
     g.put(&head_key(0, &s), &head(6), Some(Some(4))).unwrap();
     scope_violation(
         g.put(&head_key(0, &s), &head(6), Some(Some(4))),
@@ -380,7 +388,8 @@ fn s432_s6r_c_no_read_of_object_rows_no_other_namespace_and_no_marker() {
     scope_violation(g.marker(&standalone()), "commit marker");
     scope_violation(g.marker(&object_marker()), "object marker");
     scope_violation(refuse_grant_scope(&s), "resolve");
-    // PRESERVE on the same gate: its one event is still admitted
+    // PRESERVE on the same gate: its one event, at the order the head read gives, is still admitted
+    read_head(&mut g, &s, 5, 4);
     g.put(&event_key(0, 5, &s), &rows_lost(), Some(None))
         .unwrap();
 }
@@ -498,6 +507,49 @@ fn s432_s6r_c_l1_the_head_advances_by_exactly_one_from_the_head_read() {
     );
 }
 
+/// S4.32 S5 (nv-stx-6e's #3770 MED-1). DENY: an event at an order other than the one the head this transaction read
+/// gives next (in the key, in the body, or in both, ahead and behind), and an event with no head read at all. ALLOW on
+/// the same gate: the event at the head's order, and with an absent head (read as order 1) at order 1.
+#[test]
+fn s432_s5_the_event_takes_the_order_the_head_read_gives() {
+    let (mut g, s) = gate();
+    scope_violation(
+        g.put(&event_key(0, 5, &s), &rows_lost(), Some(None)),
+        "an event with no head read",
+    );
+    read_head(&mut g, &s, 5, 4);
+    for (what, key_order, body_order) in [
+        ("key and body far ahead (order 99 under head 5)", 99, 99),
+        ("key and body one ahead", 6, 6),
+        ("key and body behind", 4, 4),
+        ("the key ahead, the body at the head", 6, 5),
+        ("the body ahead, the key at the head", 5, 6),
+    ] {
+        scope_violation(
+            g.put(
+                &event_key(0, key_order, &s),
+                &rows_lost_at(body_order),
+                Some(None),
+            ),
+            what,
+        );
+    }
+    g.put(&event_key(0, 5, &s), &rows_lost_at(5), Some(None))
+        .unwrap();
+    g.put(&head_key(0, &s), &head(6), Some(Some(4))).unwrap();
+    g.at_commit().unwrap();
+    // an absent head reads as order 1: the event takes order 1, and order 2 is refused
+    let (mut g, s) = gate();
+    g.get::<OutboxPartitionHead>(&head_key(0, &s)).unwrap();
+    g.read::<OutboxPartitionHead>(&head_key(0, &s), None);
+    scope_violation(
+        g.put(&event_key(0, 2, &s), &rows_lost_at(2), Some(None)),
+        "order 2 under an absent head",
+    );
+    g.put(&event_key(0, 1, &s), &rows_lost_at(1), Some(None))
+        .unwrap();
+}
+
 /// DENY: a `top.protection.rows_lost` event whose action is neither 155 (raised) nor 156 (cleared). ALLOW: each of
 /// the two.
 #[test]
@@ -510,6 +562,7 @@ fn s432_s6r_c_l1_only_the_raised_and_cleared_actions_are_admitted() {
         );
         assert!(rows_lost_event(&ev), "{action}");
         let (mut g, s) = gate();
+        read_head(&mut g, &s, 5, 4);
         g.put(&event_key(0, 5, &s), &ev, Some(None)).unwrap();
     }
     // (action 0 is refused by the SEAM-18 codec itself, before any gate)
@@ -521,6 +574,7 @@ fn s432_s6r_c_l1_only_the_raised_and_cleared_actions_are_admitted() {
         );
         assert!(!rows_lost_event(&ev), "{action}");
         let (mut g, s) = gate();
+        read_head(&mut g, &s, 5, 4);
         scope_violation(
             g.put(&event_key(0, 5, &s), &ev, Some(None)),
             &format!("action {action}"),
