@@ -80,6 +80,8 @@ fn only_the_carried_catalogue_texts_parse() {
     for (text, id) in [
         ("replica3-server1", ProtectionPolicyId::Replica3Server1),
         ("ec4p2-server2", ProtectionPolicyId::Ec4p2Server2),
+        // S4.32 S1e: the catalogue v1 row ec4p2-server1
+        ("ec4p2-server1", ProtectionPolicyId::Ec4p2Server1),
     ] {
         assert_eq!(ProtectionPolicyId::parse(text), Some(id));
         assert_eq!(id.as_str(), text);
@@ -96,6 +98,9 @@ fn only_the_carried_catalogue_texts_parse() {
         "ec4p2-rack1",
         "ec4p2-rack2",
         "EC4P2-SERVER2",
+        "EC4P2-SERVER1",
+        "ec4p2-server1 ",
+        "ec4p2_server1",
         "",
     ] {
         assert_eq!(ProtectionPolicyId::parse(other), None, "{other:?}");

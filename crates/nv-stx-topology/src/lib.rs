@@ -6,7 +6,7 @@
 //! `local-dev` subset of the placement contract with `HaClaim` (`placement`, §3.20, §3.14; WP-D0-15 task 5) and a node's
 //! rack-pool key and eligibility (`rack_pool`, §3.16; WP-D3-05), and the failure-domain feasibility evaluator with the
 //! `replica3-server1` copies layout (`protection`, §3.11-§3.12; S4.32 slice S1), and the per-PUT layout evaluators
-//! with their coverage (`layout`; S4.32 slice S1b).
+//! with their coverage and the target policy (`layout`; S4.32 slices S1b, S1e).
 #![forbid(unsafe_code)]
 
 pub mod layout;
@@ -20,8 +20,9 @@ pub mod report;
 pub mod roles;
 
 pub use layout::{
-    Case, Coverage, Layout, PieceTarget, PooledCopiesLayout, Refusal, Selected, degraded_layout,
-    metadata_tolerated_servers,
+    BodyClass, Case, Coverage, DEFAULT_FORGET_AFTER_MS, DefaultLayout, EcLayout, Layout,
+    MemberFacts, PieceTarget, PooledCopiesLayout, PutView, Refusal, Selected, TargetPolicy,
+    degraded_layout, metadata_tolerated_servers, select_layout, target_policy,
 };
 pub use placement::{
     AllocationProposal, AllocationRequest, CLUSTER_REPAIR_RESERVE_PCT, CheckOutcome, HaClaim,

@@ -1,6 +1,12 @@
-//! The S4.32 layout evaluators (DESIGN §3.1-§3.6): the copies side of a per-PUT layout, with its coverage.
+//! The S4.32 layout evaluators (DESIGN §3.1-§3.6): the target policy T and the per-PUT layout, with its coverage.
 //!
-//! [`degraded_layout`] is slice S1b: it maps the eligible bound servers `S` of one PUT to a case of DESIGN §3.6:
+//! - [`target_policy`] (slice S1e) is T, chosen from membership (never from the live count), with
+//!   `protection.forget_after_ms` for fenced members (§3.2 T table).
+//! - [`select_layout`] (slice S1e) is the per-PUT rule of §3.2: the single switch point of `protection.default_layout`
+//!   and the EC gate, then E6, E3 (with the exact fill order of §3.3) or the copies side below.
+//! - [`degraded_layout`] (slice S1b) is the copies side.
+//!
+//! [`degraded_layout`] maps the eligible bound servers `S` of one PUT to a case of DESIGN §3.6:
 //! - `S ≥ 3`: **C3**, three whole copies on three distinct servers, by [`select_copies`] (unchanged);
 //! - `S = 2`: **D2**, three copies on three distinct pools with at most two on one server, or two copies (one per
 //!   server) when the two servers hold only two eligible pools; always `below_policy`;
@@ -14,7 +20,8 @@
 //! excludes is simply absent from `eligible`; this module never reads a breaker or a session.
 //!
 //! A one-member cluster is `local-dev`: its target policy has no catalogue row, so it never reaches
-//! [`degraded_layout`] (whose `target` is a catalogue row); the caller keeps main's `local-dev` path.
+//! [`degraded_layout`] (whose `target` is a catalogue row); [`select_layout`] answers it with [`Layout::LocalDev`]
+//! ([`Case::LocalDev`]), and the caller keeps main's `local-dev` path unchanged.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,12 +29,111 @@ use nv_stx_types::generation::TopologyGeneration;
 use nv_stx_types::id::{NodeId, ServerId};
 
 use crate::placement::{
-    NodeLifecycle, OpaquePoolRef, PolicyLabel, PoolState, ProtectionPolicyId, ProtectionPolicyRef,
-    TopologySnapshot,
+    NodeLifecycle, OpaquePoolRef, PolicyLabel, PoolCapacityView, PoolState, ProtectionPolicyId,
+    ProtectionPolicyRef, TopologySnapshot,
 };
 use crate::protection::{
-    CopiesLayout, DomainLevel, LayoutRefusal, ProtectionPolicy, select_copies,
+    CopiesLayout, DomainLevel, LayoutRefusal, ProtectionPolicy, ProtectionScheme, select_copies,
 };
+
+/// The default of `protection.forget_after_ms`: a fenced member counts in T for 24 hours (the q163 B horizon).
+pub const DEFAULT_FORGET_AFTER_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// The cluster key `protection.default_layout` (DESIGN §3.2, the single switch point).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DefaultLayout {
+    /// `ec4p2`, the default (q169, kept by q175): EC from 3 servers when the pools allow.
+    #[default]
+    Ec4p2,
+    /// `ec4p2-from6`: EC only from 6 servers; 3-5 servers take copies.
+    Ec4p2From6,
+    /// `replica3`: copies at every size.
+    Replica3,
+}
+
+impl DefaultLayout {
+    /// The key's text form.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ec4p2 => "ec4p2",
+            Self::Ec4p2From6 => "ec4p2-from6",
+            Self::Replica3 => "replica3",
+        }
+    }
+
+    /// The value with this exact text form; `None` for any other spelling.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "ec4p2" => Some(Self::Ec4p2),
+            "ec4p2-from6" => Some(Self::Ec4p2From6),
+            "replica3" => Some(Self::Replica3),
+            _ => None,
+        }
+    }
+}
+
+/// Whether EC codes a body (the q125 list). An uncoded body always takes copies.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BodyClass {
+    /// EC may code it.
+    Coded,
+    /// EC does not code it.
+    Uncoded,
+}
+
+/// One membership entry, as the coordinator read it from the infrastructure catalog (never from the node's claim).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemberFacts {
+    /// Its lifecycle.
+    pub lifecycle: NodeLifecycle,
+    /// Its server binding; `None` is `Unknown`.
+    pub server: Option<ServerId>,
+    /// When a `Fenced` member was fenced (released), in the caller's milliseconds; `None` keeps it counted.
+    pub fenced_at_ms: Option<u64>,
+}
+
+/// The target policy T of a cluster (DESIGN §3.2), with the membership counts it was chosen from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TargetPolicy {
+    /// T.
+    pub policy: ProtectionPolicyId,
+    /// Members that are not `Removed`, fenced ones included.
+    pub members: usize,
+    /// S_m: distinct bound servers of the counted members.
+    pub servers: usize,
+    /// Σ min(2, p_s) over the counted members' `Active` pools.
+    pub n2: usize,
+}
+
+/// One PUT's view: the W4 snapshot and what the caller derived from it.
+#[derive(Clone, Copy, Debug)]
+pub struct PutView<'a> {
+    /// The topology snapshot: bindings, lifecycles and pools.
+    pub snapshot: &'a TopologySnapshot,
+    /// The caller's filtered eligible set (sessions, leases and the breaker already applied).
+    pub eligible: &'a [NodeId],
+    /// The coordinator.
+    pub coordinator: NodeId,
+    /// The rotation, derived by the caller from the commit ID.
+    pub rotation: u64,
+    /// The metadata voters.
+    pub voters: &'a [NodeId],
+}
+
+/// An EC stripe's layout (cases E6, E3): `k + m` pieces, at most `max_slots_per_domain` per server, on distinct pools.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EcLayout {
+    /// The catalogue policy the stripe satisfies (`ec4p2-server2` or `ec4p2-server1`).
+    pub policy: ProtectionPolicyRef,
+    /// Its label.
+    pub label: PolicyLabel,
+    /// The pieces in index order (§3.3 fill): piece 0 on the coordinator's own pool.
+    pub pieces: Vec<PieceTarget>,
+    /// The snapshot's topology generation.
+    pub topology_generation: TopologyGeneration,
+}
 
 /// The coverage one layout gives (DESIGN §3.2 "Tolerated servers" and "Below policy", §3.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,33 +181,46 @@ pub struct PooledCopiesLayout {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Layout {
+    /// E6 or E3: an EC stripe across servers.
+    Ec(EcLayout),
     /// C3: [`select_copies`]'s strict copies, one per server.
     Copies(CopiesLayout),
     /// D2: copies on two servers, on distinct pools.
     PooledCopies(PooledCopiesLayout),
     /// U: no member has a server binding; the caller takes main's path.
     Unbound,
+    /// A one-member cluster (T is `local-dev`): the caller takes main's `local-dev` path, unchanged.
+    LocalDev,
 }
 
 /// The DESIGN §3.6 case a layout is.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Case {
+    /// `ec4p2-server2`, one piece on each of 6 servers.
+    E6,
+    /// `ec4p2-server1` on 3-5 servers, at most 2 pieces per server.
+    E3,
     /// Three copies on three servers.
     C3,
     /// Copies on two servers.
     D2,
     /// Unbound cluster.
     U,
+    /// One-member cluster.
+    LocalDev,
 }
 
 impl Case {
     /// The case as log text.
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::E6 => "E6",
+            Self::E3 => "E3",
             Self::C3 => "C3",
             Self::D2 => "D2",
             Self::U => "U",
+            Self::LocalDev => "local-dev",
         }
     }
 }
@@ -118,8 +237,8 @@ pub struct Selected {
     /// Whole-server losses that leave a majority of the metadata voters, reported beside (never folded into) the data
     /// coverage.
     pub metadata_tolerated_servers: u8,
-    /// The EC gate forced copies for an EC value of `protection.default_layout`: the caller logs one ERROR and counts
-    /// it. Always false from [`degraded_layout`].
+    /// The EC gate was closed under an EC value of `protection.default_layout`, so the PUT ran as `replica3`: the
+    /// caller logs one ERROR and counts it. Always false from [`degraded_layout`] and for `local-dev`.
     pub gate_forced_copies: bool,
 }
 
@@ -185,6 +304,222 @@ pub fn degraded_layout(
     }
     let c = Candidates::new(snapshot, eligible, coordinator)?;
     copies(target, snapshot, &c, rotation, metadata)
+}
+
+/// The key value the PUT runs under, and whether the closed EC gate forced it to `replica3` (DESIGN §3.2).
+fn effective(default_layout: DefaultLayout, ec_gate_open: bool) -> (DefaultLayout, bool) {
+    match default_layout {
+        // SEAM-11 INV-TOP-11: a closed gate runs an EC value as replica3 and says so; it never selects EC
+        DefaultLayout::Ec4p2 | DefaultLayout::Ec4p2From6 if !ec_gate_open => {
+            (DefaultLayout::Replica3, true)
+        }
+        other => (other, false),
+    }
+}
+
+/// The cluster's target policy T (DESIGN §3.2 T table), from membership, never from the live count.
+///
+/// - Members are the entries that are not `Removed`; a `NodeId` listed twice counts once (its first entry). One member
+///   (or none) is `local-dev`.
+/// - S_m is the distinct bound servers of the members still counted: a `Fenced` member counts until `fenced_at_ms +
+///   forget_after_ms` (default [`DEFAULT_FORGET_AFTER_MS`]) and then drops out; with no `fenced_at_ms` it counts.
+/// - n2 is Σ_s min(2, p_s) over those members' `Active` pools in `pools` (pools of other nodes are ignored).
+///
+/// | S_m | T |
+/// |---|---|
+/// | ≥ 6 | `ec4p2-server2` under `ec4p2` or `ec4p2-from6` with the gate open |
+/// | 3-5, n2 ≥ 6 | `ec4p2-server1` under `ec4p2` with the gate open |
+/// | otherwise | `replica3-server1` (at S_m = 2 it cannot be met: every write is D2; below 2, every write is R) |
+///
+/// Pure (INV-TOP-46): the caller passes `now_ms`.
+pub fn target_policy(
+    default_layout: DefaultLayout,
+    ec_gate_open: bool,
+    members: &[(NodeId, MemberFacts)],
+    pools: &[PoolCapacityView],
+    now_ms: u64,
+    forget_after_ms: u64,
+) -> TargetPolicy {
+    let (layout, _) = effective(default_layout, ec_gate_open);
+    let mut seen: BTreeSet<NodeId> = BTreeSet::new();
+    let mut count = 0usize;
+    let mut counted: BTreeMap<NodeId, ServerId> = BTreeMap::new();
+    for (id, f) in members {
+        if !seen.insert(*id) || f.lifecycle == NodeLifecycle::Removed {
+            continue;
+        }
+        count += 1;
+        // SEAM-11 INV-TOP-11: T comes from membership, so a lost server makes new writes report below policy for
+        // forget_after_ms instead of lowering the target
+        let forgotten = f.lifecycle == NodeLifecycle::Fenced
+            && f.fenced_at_ms
+                .is_some_and(|t| now_ms >= t.saturating_add(forget_after_ms));
+        // SEAM-11 INV-TOP-04: an unbound member adds no server
+        if let (false, Some(server)) = (forgotten, f.server) {
+            counted.insert(*id, server);
+        }
+    }
+    let mut per_server: BTreeMap<ServerId, BTreeSet<[u8; 16]>> = BTreeMap::new();
+    for server in counted.values() {
+        per_server.entry(*server).or_default();
+    }
+    for p in pools {
+        if p.state != PoolState::Active {
+            continue;
+        }
+        if let Some(server) = counted.get(&p.node) {
+            per_server
+                .entry(*server)
+                .or_default()
+                .insert(*p.pool.as_bytes());
+        }
+    }
+    let servers = per_server.len();
+    // SEAM-11 INV-TOP-05: pools beyond two on one server add nothing; each server holds at most two pieces
+    let n2: usize = per_server.values().map(|p| p.len().min(2)).sum();
+    let policy = if count <= 1 {
+        ProtectionPolicyId::LocalDev
+    } else if servers >= 6 && layout != DefaultLayout::Replica3 {
+        ProtectionPolicyId::Ec4p2Server2
+    } else if (3..=5).contains(&servers) && n2 >= 6 && layout == DefaultLayout::Ec4p2 {
+        ProtectionPolicyId::Ec4p2Server1
+    } else {
+        ProtectionPolicyId::Replica3Server1
+    };
+    TargetPolicy {
+        policy,
+        members: count,
+        servers,
+        n2,
+    }
+}
+
+/// One PUT's layout under target `target` (DESIGN §3.2 per-PUT table, §3.3 fill, §3.6 cases).
+///
+/// `default_layout` and `ec_gate_open` are read here only, before the width test (the single switch point). A closed
+/// gate runs an EC value as `replica3` and sets [`Selected::gate_forced_copies`]. Then, over the eligible bound servers
+/// `S` (as [`degraded_layout`] counts them) and n2 = Σ_s min(2, p_s) over their eligible `Active` pools:
+/// - `target` `local-dev` (a one-member cluster): [`Layout::LocalDev`], [`Case::LocalDev`], unchanged;
+/// - an unbound cluster: case U;
+/// - a coded body under `ec4p2` (or `ec4p2-from6` at S ≥ 6): S ≥ 6 is E6 (one piece on each of 6 servers), S 3-5
+///   with n2 ≥ 6 is E3 (at most 2 pieces per server, distinct pools);
+/// - everything else (an uncoded body, `replica3`, S 3-5 with n2 < 6, S ≤ 2) is [`degraded_layout`]'s: C3, D2 or R.
+///
+/// E3 fill (§3.3): over the rotation r0 (the coordinator's server), r1, …, the first 6 − S servers with at least two
+/// eligible pools take two pieces each and the others one, in index order server by server; E6: r_i takes piece i. A
+/// server's pieces go to its lowest pool IDs, the coordinator's own pools first on its server.
+///
+/// Pure and deterministic over these inputs (INV-TOP-46).
+///
+/// # Errors
+/// As [`degraded_layout`]: [`Refusal::R`] when S < 2, [`Refusal::Layout`] when the coordinator cannot hold slot 0.
+pub fn select_layout(
+    default_layout: DefaultLayout,
+    ec_gate_open: bool,
+    target: ProtectionPolicyId,
+    body: BodyClass,
+    put: &PutView<'_>,
+) -> Result<Selected, Refusal> {
+    // the single switch point (§3.2): the key and the gate are read here, before the width test, and nowhere else
+    let (layout, gate_forced_copies) = effective(default_layout, ec_gate_open);
+    let metadata = metadata_tolerated_servers(put.snapshot, put.voters);
+    let Some(t) = ProtectionPolicy::catalogue(target) else {
+        // SEAM-11 INV-TOP-33: a one-member cluster stays local-dev, never a server layout
+        return Ok(Selected {
+            layout: Layout::LocalDev,
+            case: Case::LocalDev,
+            coverage: Coverage {
+                below_policy: false,
+                distinct_servers: 0,
+                max_per_server: 0,
+                tolerated_servers: 0,
+                level: DomainLevel::Node,
+            },
+            metadata_tolerated_servers: metadata,
+            gate_forced_copies: false,
+        });
+    };
+    let mut selected = if unbound_cluster(put.snapshot) {
+        unbound(metadata)
+    } else {
+        let c = Candidates::new(put.snapshot, put.eligible, put.coordinator)?;
+        let s = c.servers.len();
+        let ec_from = match layout {
+            DefaultLayout::Ec4p2 => 3,
+            DefaultLayout::Ec4p2From6 => 6,
+            DefaultLayout::Replica3 => usize::MAX,
+        };
+        let ec = body == BodyClass::Coded && s >= ec_from;
+        let stripe = if ec && s >= 6 {
+            ec_stripe(
+                &t,
+                put,
+                &c,
+                ProtectionPolicyId::Ec4p2Server2,
+                Case::E6,
+                metadata,
+            )
+        } else if ec && s <= 5 && c.n2() >= 6 {
+            ec_stripe(
+                &t,
+                put,
+                &c,
+                ProtectionPolicyId::Ec4p2Server1,
+                Case::E3,
+                metadata,
+            )
+        } else {
+            None
+        };
+        match stripe {
+            Some(sel) => sel,
+            None => copies(&t, put.snapshot, &c, put.rotation, metadata)?,
+        }
+    };
+    selected.gate_forced_copies = gate_forced_copies;
+    Ok(selected)
+}
+
+/// An EC stripe under catalogue policy `id`, filled over the rotation; `None` if the candidates cannot hold one (the
+/// caller's width test already makes that unreachable).
+fn ec_stripe(
+    target: &ProtectionPolicy,
+    put: &PutView<'_>,
+    c: &Candidates,
+    id: ProtectionPolicyId,
+    case: Case,
+    metadata: u8,
+) -> Option<Selected> {
+    let policy = ProtectionPolicy::catalogue(id)?;
+    let ProtectionScheme::Ec { k, .. } = policy.scheme else {
+        return None;
+    };
+    let slots = policy.scheme.slots();
+    let mut order = c.rotation_order(put.rotation);
+    // E6: one piece on each of the first `slots` servers of the rotation; E3: every server, 2 on the first 6 − S
+    order.truncate(slots);
+    let pieces = c.fill(&order, slots);
+    let servers: Vec<ServerId> = pieces.iter().map(|p| p.server).collect();
+    let per_server_ok = order.iter().all(|s| {
+        servers.iter().filter(|x| *x == s).count() <= usize::from(policy.max_slots_per_domain)
+    });
+    // SEAM-11 INV-TOP-08: a stripe is placed only whole, within its per-server cap, so one advertised loss removes at
+    // most m pieces
+    if pieces.len() != slots || !per_server_ok {
+        return None;
+    }
+    Some(Selected {
+        coverage: coverage(target, &servers, usize::from(k)),
+        layout: Layout::Ec(EcLayout {
+            policy: policy.reference(),
+            label: policy.label,
+            pieces,
+            topology_generation: put.snapshot.generation,
+        }),
+        case,
+        metadata_tolerated_servers: metadata,
+        gate_forced_copies: false,
+    })
 }
 
 /// Whole-server losses that leave a majority of `voters` (DESIGN §3.2): the largest `f` such that removing the `f`
@@ -383,6 +718,12 @@ impl Candidates {
             out.sort_by_key(|&(_, n)| n != self.coordinator);
         }
         out
+    }
+
+    /// n2 = Σ_s min(2, p_s) over the eligible servers: the most EC pieces they hold at two per server.
+    fn n2(&self) -> usize {
+        // SEAM-11 INV-TOP-05: pools beyond two on one server add nothing; each server holds at most two pieces
+        self.servers.values().map(|p| p.len().min(2)).sum()
     }
 
     /// Every candidate node.
