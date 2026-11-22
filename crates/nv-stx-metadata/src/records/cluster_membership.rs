@@ -70,6 +70,12 @@ pub const WINDOWLESS_PROTOCOL: u32 = 2;
 /// ([`Member::pending_buckets`], [`Member::pending_all`]). A binary below it does not know tags 7 and 8, so its decoder
 /// refuses a record carrying them (R4) and it never re-encodes one without them.
 pub const PENDING_LIST_PROTOCOL: u32 = 3;
+/// S4.32 S5a (the SEAM-03 grant and the SEAM-11 conditions of 21 November 2026): the least `protocol_floor` under which
+/// a RecordDirectory `0x22` row may carry `coverage` (field 16,
+/// [`super::record_directory::coverage_writable`]). A binary below it does not know the field, so its decoder refuses
+/// such a row (R4), failing closed; its M7 check refuses to join a record above its protocol, so once the floor is
+/// raised (never lowered) no such binary joins or acks in the cluster. A one-way upgrade.
+pub const COVERAGE_PROTOCOL: u32 = 4;
 /// q162 C: the most buckets one entry lists; past it the entry sets [`Member::pending_all`] instead.
 pub const PENDING_BUCKETS_MAX: usize = 256;
 /// q162 C2 (C1 review M2): whether an administrator's remove of a Fenced entry that still lists pending buckets (or
