@@ -67,6 +67,30 @@ message RecordDirectoryEntry {
   StripeRef stripe = 13;                       // absent in v1
   uint64 protection_receipt_generation = 14;
   uint32 payload_crc32c = 15;
+  // S4.32 S5a: the record's real cross-server coverage. Absent: written before S4.32, or on a 1-member `local-dev`
+  // cluster. Never changes `protection_state` (UNDER_PROTECTED keeps its "a member is lost" meaning). Written only when
+  // the cluster's ClusterMembership `protocol_floor` is >= 4 (COVERAGE_PROTOCOL), read in the writing transaction: a
+  // decoder before it refuses the field (R4), so no binary below protocol 4 ever reads such a row.
+  ProtectionCoverage coverage = 16;
+}
+
+// SEAM-11 §3.12 DomainLevel, in its order; the level the record's coverage was counted at.
+enum CoverageLevel {
+  COVERAGE_LEVEL_UNSPECIFIED = 0;
+  COVERAGE_POOL = 1;
+  COVERAGE_NODE = 2;
+  COVERAGE_SERVER = 3;
+  COVERAGE_RACK = 4;
+  COVERAGE_SITE = 5;
+}
+
+// S4.32 §3.6 coverage rule (MD_VALUE_MALFORMED when broken): `level` required and known; `distinct_servers` at most
+// the record's placements; `tolerated_servers` below `distinct_servers` (0 when `distinct_servers` is 0).
+message ProtectionCoverage {
+  bool below_policy = 1;            // the record is below its policy's target layout (cases D2, D1 and U)
+  uint32 distinct_servers = 2;      // distinct servers holding a placement; 0 when unbound
+  uint32 tolerated_servers = 3;     // whole-server losses the data survives
+  CoverageLevel level = 4;          // required
 }
 
 // D37 key layout K-2: the RecordOwner `0x2B` intent body v1 (`schema_id` 0x031B, `schema_version` 1), key `0x2B ‖
