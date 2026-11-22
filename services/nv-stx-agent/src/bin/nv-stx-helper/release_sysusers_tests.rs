@@ -933,3 +933,8 @@ fn ex_d0_08_the_role_account_table_is_the_role_units_and_names_no_privileged_gro
         .collect();
     assert_eq!(compiled, written);
 }
+
+/// EX-D0-08 PR 2: a data-service role release's `tmpfiles.d` fragment at InstallRelease, on this module's bed and role
+/// cases.
+#[path = "release_tmpfiles_tests.rs"]
+mod release_tmpfiles;
