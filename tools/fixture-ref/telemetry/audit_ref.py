@@ -1524,8 +1524,8 @@ K_BAK_EXPORT_STARTED, BACKUPS_EXPORT = 0x0009000A, 151
 K_BAK_RESTORE_VALIDATED, K_BAK_RESTORE_STARTED = 0x0009000D, 0x0009000E
 RESTORES_VALIDATE, RESTORES_START = 158, 159
 # S4.18 T4-3a: CP-019's completion of a restore's staging (Staging to Staged) under its RestoreStage scope, a T1 record
-# in the completion's own transaction; a system action of the staging writer, action 160
-K_BAK_RESTORE_STAGED, RESTORES_STAGE = 0x0009000F, 160
+# in the completion's own transaction; a system action of the staging writer, action 161
+K_BAK_RESTORE_STAGED, RESTORES_STAGE = 0x0009000F, 161
 # WP-D3-19 task 2: PATCH /v1/namespaces/{namespace_id}/limits's T1 record, action 101 (SEAM-17 MGT audit_code)
 K_NS_LIMITS_UPDATED, NAMESPACE_LIMITS_UPDATE = 0x00070015, 101
 K_MGT_DEV_FAULT, LOCAL_DEVELOPMENT_DISABLE = 0x00070016, 6  # S2.13 PR-3: the card's storage-fault relay
@@ -2673,7 +2673,7 @@ def goldens():
         g["kind-" + member.replace("_", "-")] = ev
     # S4.18 T4-3a: CP-019 completes the staging of that restore at generation 2 (three batches, 600 rows): one T1 record
     # in the completion's own transaction, outbox partition 0; actor the storage kernel (the staging writer, a system
-    # action), target the restore, action 160
+    # action), target the restore, action 161
     ev = base(197, K_BAK_RESTORE_STAGED)
     ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
               source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},

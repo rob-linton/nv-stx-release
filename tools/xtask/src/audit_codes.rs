@@ -248,9 +248,9 @@ pub const CODES: &[(u32, &str)] = &[
     (158, "namespaces.restores.validate"),
     (159, "namespaces.restores.start"),
     // S4.18 T4-3a: the action of CP-019's bak.restore.staged record (providers/cp-019-tikv-metadata/src/restore_stage.rs
-    // `ACTION_RESTORES_STAGE`), the staging writer's completion; its route is T4-3d's, no route yet. 160 is free on
-    // main and every open PR branch (scan of 23 November 2026)
-    (160, "namespaces.restores.stage"),
+    // `ACTION_RESTORES_STAGE`), the staging writer's completion; its route is T4-3d's, no route yet. 161 (the XO's
+    // register: 160 is #3905's `agent.upgrade.settle`)
+    (161, "namespaces.restores.stage"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

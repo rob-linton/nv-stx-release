@@ -55,9 +55,9 @@ use crate::restore::{check_stage, conflict, emit_one, fenced, free_head, malform
 /// The most `0x31` rows one discard step deletes: with the record and the head, one transaction's 256 mutations.
 pub const DISCARD_PAGE: u32 = 254;
 
-/// The SEAM-17 audit code (`tools/xtask` `audit_codes::CODES` 160, `namespaces.restores.stage`) a `bak.restore.staged`
+/// The SEAM-17 audit code (`tools/xtask` `audit_codes::CODES` 161, `namespaces.restores.stage`) a `bak.restore.staged`
 /// row names as its action: the staging operation's, whose route is T4-3d's.
-pub const ACTION_RESTORES_STAGE: u32 = 160;
+pub const ACTION_RESTORES_STAGE: u32 = 161;
 
 pub(crate) mod sealed {
     /// Seals [`super::StagingTxn`]: only CP-019 decides which transactions can write the `0x31` domain.

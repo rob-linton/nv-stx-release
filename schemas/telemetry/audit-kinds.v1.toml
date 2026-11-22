@@ -2004,7 +2004,7 @@ arch_source    = "MVP §16 L1091 (restores recorded in the namespace's security 
 # S4.18 T4-3a (SEAM-24 §3.14.2, §3.14.3, §3.19): a restore's staging into the NamespaceStaging 0x31 domain completed,
 # Staging to Staged, written by CP-019 under the restore's RestoreStage scope in the completion's own transaction (T1,
 # partition 0) once the writer's report equals the record's stage cursor. A system action of the staging writer (no
-# management actor; SEAM-17 audit code 160 `namespaces.restores.stage`). Details the restore, the policy, the stage
+# management actor; SEAM-17 audit code 161 `namespaces.restores.stage`). Details the restore, the policy, the stage
 # generation, the batches and rows staged, the cursor's chain digest and the plan digest; identifiers and numbers only.
 # No per-batch row and no discard row (ruling Q5).
 [[kind]]
