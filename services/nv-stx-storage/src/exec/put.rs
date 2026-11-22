@@ -545,6 +545,27 @@ pub(crate) fn part_leaves_admitted(declared_len: u64, limits: &EngineLimits) -> 
     chunk_count(records) <= MAX_PART_LEAVES
 }
 
+/// S6.21 T1 (SEAM-05 ruling of the seam owner, 22 November 2026): whether a PUT into `bucket` may be answered one-sync
+/// by its transforms: none selected, or compression only and not a `part`. A compressed bucket's whole PutObject holds
+/// its single or last record, written through the session's codec (LZ4, or `none` when it does not shrink) with its
+/// OBJECT_META TLV in the header as a raw carrier's, never keyed, under one fdatasync. Encryption and dedup stay
+/// two-sync, and so does a compressed bucket's UploadPart (`accept_with` refuses one before any byte; this never holds
+/// it either). Erasure coding is excluded where the PUT is planned (`route_put`'s `ec_layout`, `early_eligible`).
+pub(crate) fn one_sync_transforms(
+    bucket: Option<&nv_stx_types::context::BucketContext>,
+    part: bool,
+) -> bool {
+    use nv_stx_types::context::EncryptionSummary;
+    use nv_stx_types::profile::Selection;
+    bucket.is_some_and(|b| {
+        matches!(b.deduplication, Selection::None)
+            && matches!(b.encryption.mode, EncryptionSummary::None)
+            // SEAM-05 INV-IO-09: a compressed carrier is the session's own codec output, so only a whole PutObject
+            // (never a part, whose carrier is raw)
+            && (matches!(b.compression, Selection::None) || !part)
+    })
+}
+
 /// The answer to a `WorkerPut` abandonment.
 fn abandoned(reason: AbandonReason) -> PutRefused {
     match reason {
@@ -2880,21 +2901,16 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     }
 
     /// S6.28 A′: whether this stream may still be [`Self::early_eligible`] once its body is in: a PutObject (not a part),
-    /// unconditional, with no writer-lock token, into a raw bucket, whose outcome is open. The body-dependent half (one
+    /// unconditional, with no writer-lock token, into a raw bucket (S6.21 T1: or a compressed-only one), whose outcome
+    /// is open. The body-dependent half (one
     /// held record, no chunks, quota and gates) is checked by `early_eligible` after the body, which discards the early
     /// view and place of a stream that turned out ineligible. Only a PUT whose declared length is held as one record
     /// ([`Self::defer_for_bench`], decided at admit) is a candidate: a larger body never holds an early place while it
     /// streams, so a GET, listing or key writer of its key is not held behind it (review MED-1, XO 12 Nov 2026).
     #[cfg(feature = "data-path")]
     pub(crate) fn early_candidate(&self) -> bool {
-        let raw = self.ctx.bucket().is_some_and(|b| {
-            matches!(b.deduplication, nv_stx_types::profile::Selection::None)
-                && matches!(b.compression, nv_stx_types::profile::Selection::None)
-                && matches!(
-                    b.encryption.mode,
-                    nv_stx_types::context::EncryptionSummary::None
-                )
-        });
+        // S6.21 T1: a raw bucket's PutObject, or a compressed-only bucket's
+        let raw = one_sync_transforms(self.ctx.bucket(), self.part.is_some());
         self.outcome == Outcome::Pending
             && self.deferring
             // q79 slice 3: a multi-record body takes its place at the permit, never while it streams (review MED-1)
@@ -2914,19 +2930,14 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
 
     /// Whether this stream may be answered before its publication: a whole, unconditional PutObject (no `If-Match` /
     /// `If-None-Match`, guard G3), written as records (not B4 inline), in one publication (no chunks), with no selected
-    /// transform, whose body is complete and whose outcome is still open. Everything else takes the normal path.
+    /// transform but compression (S6.21 T1, [`one_sync_transforms`]), whose body is complete and whose outcome is still
+    /// open. Everything else takes the normal path.
     pub(crate) fn early_eligible(&self) -> bool {
         let Some(ready) = self.ready.as_ref() else {
             return false;
         };
-        let raw = self.ctx.bucket().is_some_and(|b| {
-            matches!(b.deduplication, nv_stx_types::profile::Selection::None)
-                && matches!(b.compression, nv_stx_types::profile::Selection::None)
-                && matches!(
-                    b.encryption.mode,
-                    nv_stx_types::context::EncryptionSummary::None
-                )
-        });
+        // S6.21 T1: no selected transform but compression, and a compressed bucket's whole PutObject only
+        let raw = one_sync_transforms(self.ctx.bucket(), self.part.is_some());
         // option (A): with the OBJECT_META asked for, only a PUT whose one record is held (it carries its OBJECT_META
         // under one fdatasync, and was checked to fit when it was held, `defer_for_bench`); any other keeps the
         // synchronous publication (the bench 2-sync form, a separate OBJECT_META record, is removed: never replayed)
@@ -3081,7 +3092,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
 
     /// Option (A) 1-sync: holds this PUT's one record until after its verdict, when it is written with its
     /// OBJECT_META under one `fdatasync` ([`Self::flush_deferred`]). Only a PUT that will be [`Self::early_eligible`]
-    /// whatever its body (a whole, unconditional, raw PutObject of one record whose metadata fits); called right after
+    /// whatever its body (a whole, unconditional PutObject of one record whose metadata fits, into a raw or, S6.21 T1, a
+    /// compressed-only bucket: [`one_sync_transforms`]); called right after
     /// [`Self::accept`], before any window. Returns whether the record is held.
     ///
     /// q79 slice 3: with `multi_record` (`object_meta_one_sync_multi_record`), a PutObject of 2..=16 records whose v5
@@ -3089,19 +3101,21 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     /// (SEAM-05 ruling (a) of lane nv-stx on #2169). An UploadPart keeps the single-record rule.
     #[cfg(feature = "data-path")]
     pub(crate) fn defer_for_bench(&mut self, multi_record: bool, chained: bool) -> bool {
-        let raw = self.ctx.bucket().is_some_and(|b| {
-            matches!(b.deduplication, nv_stx_types::profile::Selection::None)
-                && matches!(b.compression, nv_stx_types::profile::Selection::None)
-                && matches!(
-                    b.encryption.mode,
-                    nv_stx_types::context::EncryptionSummary::None
-                )
-        });
+        // S6.21 T1 (SEAM-05 owner ruling, 22 Nov 2026): a single or last record is held for a raw bucket, or for a
+        // compressed-only bucket's whole PutObject (its held record compressed through the session's codec); never for
+        // a compressed bucket's UploadPart, nor with encryption or dedup (two-sync)
+        let carrier = one_sync_transforms(self.ctx.bucket(), self.part.is_some());
+        // q79 C4: a chain's carriers stay raw only (the S6.21 T1 ruling covers single and last records)
+        let raw = carrier
+            && self
+                .ctx
+                .bucket()
+                .is_some_and(|b| matches!(b.compression, nv_stx_types::profile::Selection::None));
         // q87 MP1: an UploadPart is held as a PUT is (its OBJECT_META is v3, with the part section)
         // (S4.7 folder ACL slice B) a pinned PUT is never answered early (`early_eligible`), so it holds nothing either
         if matches!(self.req.conditional, PutCondition::None)
             && self.req.expected_head.is_none()
-            && raw
+            && carrier
             && self.object_meta_fits(0, false)
             && let Some(ingest) = self.ingest.as_mut()
         {
@@ -3116,7 +3130,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             && self.part.is_none()
             && earlier >= 1
             && matches!(self.req.conditional, PutCondition::None)
-            && raw
+            && carrier
             && self.object_meta_fits(earlier, false)
             && let Some(ingest) = self.ingest.as_mut()
         {
