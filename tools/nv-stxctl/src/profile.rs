@@ -542,8 +542,9 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
     // show and set), the S2.19 slice 16 verbs (system time-policy show|set, bucket integrity show|set, namespace
     // backup-policies create|show|verify), the S2.19 slice C18 verbs (user create, namespace keys list|show, racks
     // sessions create), the S2.19 slice C19 verbs (tenant create, namespace restores create|show|abort, bucket
-    // plugin-bindings config options), `bucket ownership transfer` (the S4.19 gap), `api call` of a cluster row, and
-    // the login that gives their session and the logout that ends it; anything else at cluster
+    // plugin-bindings config options), `bucket ownership transfer` (the S4.19 gap), the S2.19 tenant verbs (tenant
+    // plugin-installations enable|disable, namespace create, user s3-credentials create|revoke), `api call` of a
+    // cluster row, and the login that gives their session and the logout that ends it; anything else at cluster
     // authority is refused here, before any connection
     if authority == Authority::Console {
         return console_invocation(&rest, &opts, profile, env);
@@ -577,6 +578,9 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
                 | ["bucket", "integrity", ..]
                 | ["bucket", "ownership", "transfer"]
                 | ["tenant", "plugin-installations", ..]
+                // S2.19 tenant verbs: the namespace create and a tenant user's S3 key add and revoke
+                | ["namespace", "create", ..]
+                | ["user", "s3-credentials", ..]
                 | ["tenant" | "namespace" | "bucket" | "user", "show" | "list"]
                 | ["tenant" | "namespace" | "user", "limits", "show" | "set"]
                 | ["login" | "logout"]
@@ -639,6 +643,11 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
             | remote::Command::TenantInstallationCreate { .. }
             | remote::Command::TenantInstallationList { .. }
             | remote::Command::TenantInstallationShow { .. }
+            | remote::Command::TenantInstallationEnable { .. }
+            | remote::Command::TenantInstallationDisable { .. }
+            | remote::Command::NamespaceCreate { .. }
+            | remote::Command::UserCredentialCreate { .. }
+            | remote::Command::UserCredentialRevoke { .. }
             | remote::Command::Inventory(_),
             false,
         ) => Err(format!(
@@ -693,6 +702,11 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
             | remote::Command::TenantInstallationCreate { .. }
             | remote::Command::TenantInstallationList { .. }
             | remote::Command::TenantInstallationShow { .. }
+            | remote::Command::TenantInstallationEnable { .. }
+            | remote::Command::TenantInstallationDisable { .. }
+            | remote::Command::NamespaceCreate { .. }
+            | remote::Command::UserCredentialCreate { .. }
+            | remote::Command::UserCredentialRevoke { .. }
             | remote::Command::Inventory(_)
             | remote::Command::Login { .. }
             | remote::Command::Logout,
@@ -717,7 +731,8 @@ const CLUSTER_UNSUPPORTED: &str = "authority cluster is not supported by this nv
                                    ingress-groups show|frontend-config|apply`, `system time-policy show|set`, \
                                    `bucket integrity show|set`, `namespace backup-policies create|show|verify`, \
                                    `namespace backups create|show`, `tenant plugin-installations \
-                                   create|list|show`, \
+                                   create|list|show|enable|disable`, `namespace create`, `user s3-credentials \
+                                   create|revoke`, \
                                    the `tenant`, `namespace` and `user` limits show and set verbs and `api call` of a \
                                    cluster-authority route only";
 

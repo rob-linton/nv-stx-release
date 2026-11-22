@@ -1791,6 +1791,64 @@ fn cli_calls_resolve_to_their_operations() {
                 installation: IN.to_owned(),
             }),
         ),
+        // S2.19 tenant verbs: the installation enable and disable, the namespace create and a tenant user's S3 key
+        // add and revoke
+        (
+            "tenant plugin-installations enable",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "tenant plugin-installations enable --tenant {} {IN}",
+                    tenant_text()
+                ),
+            ),
+        ),
+        (
+            "tenant plugin-installations disable",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "tenant plugin-installations disable --tenant {} {IN}",
+                    tenant_text()
+                ),
+            ),
+        ),
+        (
+            "namespace create",
+            slice9(
+                &client,
+                key,
+                &format!("namespace create --tenant {} photos-prod", tenant_text()),
+            ),
+        ),
+        (
+            "user s3-credentials create",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "user s3-credentials create --tenant {} --user pr_00000000000000000000000002 --namespace {} \
+                     --secret-out /s.out",
+                    tenant_text(),
+                    namespace_text()
+                ),
+            ),
+        ),
+        (
+            "user s3-credentials revoke",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "user s3-credentials revoke --tenant {} --user pr_00000000000000000000000002 --namespace {} \
+                     cr_00000000000000000000000001",
+                    tenant_text(),
+                    namespace_text()
+                ),
+            ),
+        ),
         (
             "plugins installations list",
             get(Command::InstallationList {
@@ -9832,3 +9890,8 @@ mod c19_tests;
 /// S2.19, the S4.19 gap: `bucket ownership transfer` (its own file, with this module's TLS card and helpers).
 #[path = "ownership_tests.rs"]
 mod ownership_tests;
+
+/// S2.19 tenant verbs: `tenant plugin-installations enable|disable`, `namespace create` and `user s3-credentials
+/// create|revoke` (their own file, with this module's TLS card and helpers).
+#[path = "tenant_verbs_tests.rs"]
+mod tenant_verbs_tests;
