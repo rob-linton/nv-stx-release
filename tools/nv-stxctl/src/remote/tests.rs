@@ -1854,6 +1854,64 @@ fn cli_calls_resolve_to_their_operations() {
                 installation: IN.to_owned(),
             }),
         ),
+        // S2.19 tenant verbs: the installation enable and disable, the namespace create and a tenant user's S3 key
+        // add and revoke
+        (
+            "tenant plugin-installations enable",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "tenant plugin-installations enable --tenant {} {IN}",
+                    tenant_text()
+                ),
+            ),
+        ),
+        (
+            "tenant plugin-installations disable",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "tenant plugin-installations disable --tenant {} {IN}",
+                    tenant_text()
+                ),
+            ),
+        ),
+        (
+            "namespace create",
+            slice9(
+                &client,
+                key,
+                &format!("namespace create --tenant {} photos-prod", tenant_text()),
+            ),
+        ),
+        (
+            "user s3-credentials create",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "user s3-credentials create --tenant {} --user pr_00000000000000000000000002 --namespace {} \
+                     --secret-out /s.out",
+                    tenant_text(),
+                    namespace_text()
+                ),
+            ),
+        ),
+        (
+            "user s3-credentials revoke",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "user s3-credentials revoke --tenant {} --user pr_00000000000000000000000002 --namespace {} \
+                     cr_00000000000000000000000001",
+                    tenant_text(),
+                    namespace_text()
+                ),
+            ),
+        ),
         (
             "plugins installations list",
             get(Command::InstallationList {
@@ -5748,6 +5806,28 @@ fn the_output_flag_is_table_or_json() {
         let (code, out, _) = run_seq(command.clone(), Output::Table, answers, "outtable");
         assert_eq!(code, 0, "{command:?}");
         assert_eq!(out, format!("{body}\n").into_bytes(), "{command:?}");
+    }
+}
+
+/// CT-MGT-41 (CLI part): `readiness show` prints the single-card profile's limitation codes and `ha` `none` as the
+/// agent sent them, in table and JSON output.
+#[test]
+fn readiness_show_prints_the_single_card_profile_and_no_ha() {
+    let body = r#"{"installed_count":0,"profile":{"name":"single_node_development","single_node_development":["no_node_failure_tolerance","no_independent_successor","single_publisher","no_production_durability","direct_ingress_without_haproxy"]},"ha":"none"}"#;
+    for output in [Output::Table, Output::Json] {
+        let (code, out, _) = run_seq(
+            Command::ReadinessShow,
+            output,
+            vec![(200, body.to_owned())],
+            "ready41",
+        );
+        assert_eq!(code, 0, "{output:?}");
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.contains(r#""single_node_development":["no_node_failure_tolerance","#),
+            "{out}"
+        );
+        assert!(out.contains(r#""ha":"none""#), "{out}");
     }
 }
 
@@ -9988,3 +10068,8 @@ mod ownership_tests;
 /// module's TLS card and helpers).
 #[path = "namespace_key_backup_tests.rs"]
 mod namespace_key_backup_tests;
+
+/// S2.19 tenant verbs: `tenant plugin-installations enable|disable`, `namespace create` and `user s3-credentials
+/// create|revoke` (their own file, with this module's TLS card and helpers).
+#[path = "tenant_verbs_tests.rs"]
+mod tenant_verbs_tests;
