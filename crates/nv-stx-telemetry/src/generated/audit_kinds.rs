@@ -178,6 +178,9 @@ pub const MGT_DEVMODE_TEST_CLOCK_SCRIPT_SET: u32 = 0x0007_0022;
 /// `mgt.frontend_config.internal_read` (owner SEAM-12).
 pub const MGT_FRONTEND_CONFIG_INTERNAL_READ: u32 = 0x0007_0023;
 
+/// `mgt.namespace.security_domain_registered` (owner SEAM-17).
+pub const MGT_NAMESPACE_SECURITY_DOMAIN_REGISTERED: u32 = 0x0007_0024;
+
 /// `ext.package.verified` (owner SEAM-16).
 pub const EXT_PACKAGE_VERIFIED: u32 = 0x0008_0001;
 
@@ -948,6 +951,15 @@ pub const KINDS: &[KindRow] = &[
         details_schema: "none",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-12",
+    },
+    KindRow {
+        code: MGT_NAMESPACE_SECURITY_DOMAIN_REGISTERED,
+        name: "mgt.namespace.security_domain_registered",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#MgtNamespaceSecurityDomainRegistered",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-17",
     },
     KindRow {
         code: EXT_PACKAGE_VERIFIED,

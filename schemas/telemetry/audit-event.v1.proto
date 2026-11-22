@@ -326,6 +326,7 @@ message AuditDetails {
     MgtTenantCreated mgt_tenant_created = 458784;  // 0x00070020, SEAM-17 (S3.6 slice 1a)
     MgtTenantNamespaceCreated mgt_tenant_namespace_created = 458785;  // 0x00070021, SEAM-17 (S3.6 slice 1b)
     MgtDevmodeTestClockScriptSet mgt_devmode_test_clock_script_set = 458786;  // 0x00070022, SEAM-17 (test clock (c))
+    MgtNamespaceSecurityDomainRegistered mgt_namespace_security_domain_registered = 458788;  // 0x00070024, SEAM-17 (S4.10b2-1)
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
     IoReplayRecordQuarantined io_replay_record_quarantined = 131074;  // 0x00020002, SEAM-05
     IoPublicationSuperseded io_publication_superseded = 131075;       // 0x00020003, SEAM-05
@@ -809,6 +810,18 @@ message MgtDevmodeTestClockScriptSet {
   uint64 epoch = 2;                             // the development epoch storage holds it for, at least 1
   uint32 step_count = 3;                        // the held script's steps, at most 16
   int64 offset_ms = 4;                          // the held script's offset from the real clock, ms (0 is a real value)
+}
+
+// mgt.namespace.security_domain_registered (S4.10b2-1; nv-stx3's SEAM-18 ruling of 22 November 2026): the first
+// registration of one (namespace, security domain) key-domain registration record 0xC3, committed by CP-019 in the
+// 0xC3 insert's own transaction (T1); an idempotent replay of an identical record writes none. The security domain is
+// the envelope's target (resource_kind "security_domain", its SecurityDomainId). Identifiers and counters only: never
+// key material.
+message MgtNamespaceSecurityDomainRegistered {
+  bytes namespace_id = 1;                       // 16 B: the namespace, never all zero
+  bytes security_domain_id = 2;                 // 16 B: the SecurityDomainId, never all zero
+  uint64 kms_audit_index = 3;                   // the KMS K1 audit_index of the 0x0201 registration (any value)
+  uint64 revision = 4;                          // >= 1, the 0xC3 record's revision
 }
 
 // mgt.account.created and mgt.account.disabled (S0.7 WP-M0-07 task 7): never the login, the password or its verifier.

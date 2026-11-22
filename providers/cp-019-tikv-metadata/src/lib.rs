@@ -105,6 +105,9 @@ pub mod infra_assign;
 /// S4.3 slices (a)+(b): one key-rewrap step's decision, admit (idempotency record and T1 audit row) and finish, under
 /// the kernel-minted `KeyRewrapAdmin` grant scope (purpose 48).
 pub mod key_rewrap;
+/// S4.10b2-1: one verified key-domain registration's SecurityDomainRegistration `0xC3` row and its T1 audit row, under
+/// the kernel-minted `SecurityDomainRegistrationAdmin` grant scope (purpose 59).
+pub mod security_domain_registration;
 /// D37 key layout K-1: the deployment's metadata layout, checked before a broker serves and inside the bed seeds.
 pub mod layout;
 pub mod lb_adapter;

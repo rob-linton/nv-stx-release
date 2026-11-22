@@ -179,6 +179,54 @@ impl ProfileRefBody {
     }
 }
 
+impl ProfileRefBody {
+    /// (S4.10b2-1) The body of `p`.
+    #[must_use]
+    pub fn of(p: &ProfileRef) -> Self {
+        Self {
+            id: p.id.as_str().to_owned(),
+            version: u32::from(p.version),
+        }
+    }
+}
+
+impl KeyAuthorityRefBody {
+    /// (S4.10b2-1) The SEAM-02 `KeyAuthorityRef`: a 16-byte non-zero authority and both profiles present; every rule,
+    /// no defaults.
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` for a zero or wrong-length authority, or an absent or malformed custody or transport profile.
+    pub fn key_authority_ref(&self) -> Result<KeyAuthorityRef, MdCodecError> {
+        Ok(KeyAuthorityRef {
+            authority: KeyAuthorityId::from_bytes(id16(
+                &self.authority,
+                "key_authority is not a 16-byte non-zero id",
+            )?)
+            .map_err(|_| bad("key_authority is not a KeyAuthorityId"))?,
+            custody: self
+                .custody
+                .as_ref()
+                .ok_or_else(|| bad("key_authority has no custody profile"))?
+                .decode("custody profile is not a ProfileRef")?,
+            transport: self
+                .transport
+                .as_ref()
+                .ok_or_else(|| bad("key_authority has no transport profile"))?
+                .decode("transport profile is not a ProfileRef")?,
+        })
+    }
+
+    /// (S4.10b2-1) The body of `k`, every field written.
+    #[must_use]
+    pub fn of(k: &KeyAuthorityRef) -> Self {
+        Self {
+            authority: k.authority.as_bytes().to_vec(),
+            custody: Some(ProfileRefBody::of(&k.custody)),
+            transport: Some(ProfileRefBody::of(&k.transport)),
+        }
+    }
+}
+
 impl ProviderRefBody {
     /// The SEAM-02 `ProviderRef`: two 16-byte non-zero IDs and a 32-byte non-zero digest.
     fn provider_ref(&self) -> Result<ProviderRef, MdCodecError> {
@@ -325,27 +373,11 @@ impl EncryptionDefaultBody {
                     .as_slice()
                     .try_into()
                     .map_err(|_| bad("settings_digest is not 32 bytes"))?;
-                let k = self
+                let key_authority = self
                     .key_authority
                     .as_ref()
-                    .ok_or_else(|| bad("a selected encryption default has no key_authority"))?;
-                let key_authority = KeyAuthorityRef {
-                    authority: KeyAuthorityId::from_bytes(id16(
-                        &k.authority,
-                        "key_authority is not a 16-byte non-zero id",
-                    )?)
-                    .map_err(|_| bad("key_authority is not a KeyAuthorityId"))?,
-                    custody: k
-                        .custody
-                        .as_ref()
-                        .ok_or_else(|| bad("key_authority has no custody profile"))?
-                        .decode("custody profile is not a ProfileRef")?,
-                    transport: k
-                        .transport
-                        .as_ref()
-                        .ok_or_else(|| bad("key_authority has no transport profile"))?
-                        .decode("transport profile is not a ProfileRef")?,
-                };
+                    .ok_or_else(|| bad("a selected encryption default has no key_authority"))?
+                    .key_authority_ref()?;
                 let sd = SecurityDomainId::from_bytes(id16(
                     &self.security_domain_id,
                     "security_domain_id is not a 16-byte non-zero id",

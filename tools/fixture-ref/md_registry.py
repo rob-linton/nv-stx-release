@@ -102,7 +102,12 @@ PENDING = [dict(domain="namespace", tag=0xE7, name="ObjectGroup",
            # cleared against main and every open PR branch (0x2D is SystemRoot's on #2957/#3116, 20 November 2026);
            # the §3.4.6 row follows in the daily docs PR
            dict(domain="administrative", tag=0x2E, name="NamespaceNameIndex",
-                tuple=["name:esc"], alt=[], shape="plain", optional=False)]
+                tuple=["name:esc"], alt=[], shape="plain", optional=False),
+           # S4.10b2-1 (nv-stx's SEAM-03 ruling of 22 November 2026, Q1): one (namespace, security domain) key-domain
+           # registration, SecurityDomainRegistration; tag 0xC3 cleared against main and every origin branch (22
+           # November 2026); the §3.4.4 row follows in the daily docs PR
+           dict(domain="namespace", tag=0xC3, name="SecurityDomainRegistration",
+                tuple=["security_domain:id128"], alt=[], shape="plain", optional=False)]
 # Body schemas the code carries ahead of the §3.6.11 table (order-free, as PENDING): each is used only while the
 # document lists no body for its (domain, tag); the daily docs PR adds the §3.6.11 row and the entry then stops applying.
 # (domain, tag) -> [(schema_id, schema_version, message, file)].
@@ -118,6 +123,9 @@ PENDING_BODIES = {
     # 0x0344, checked free against main and every open PR branch, 17 November 2026)
     ("infrastructure", 0x0E): [(0x0343, 1, "ServiceAssignment", "service-assignment.v1.proto")],
     ("infrastructure", 0x11): [(0x0344, 1, "TelemetryAssignment", "telemetry-assignment.v1.proto")],
+    # S4.10b2-1 (nv-stx's SEAM-03 ruling of 22 November 2026, Q1): the SecurityDomainRegistration 0xC3 body, 0x0353
+    # (0x0351 is held by an open branch; 0x0353-0x0358 checked free against main and every origin branch)
+    ("namespace", 0xC3): [(0x0353, 1, "SecurityDomainRegistration", "security-domain-registration.v1.proto")],
 }
 # Rows whose §3.4.4 cell describes the tuple in prose (no backticked components): the tuple, reviewed by hand. The
 # ReadLease row (#1140) is the leased record's family byte followed by that record's own key remainder, which the
@@ -203,10 +211,11 @@ def rows(exact=True):
     # pending administrative SystemFirstGrant 0x2C (S4.2-C); 146 with the pending namespace UsageDelta 0x64 (S4.19
     # metering-on follow-up); 147 with the pending administrative SystemRoot 0x2D (S4.2-D); 148 with the pending
     # namespace HeldKeyMarker 0x1D (S6.23 MAJOR-B); 149 with the pending infrastructure MetaRollLease 0x25 (OQ-D0-17
-    # (B) slice 3); 150 with the pending administrative NamespaceNameIndex 0x2E (S3.6 slice 1b). --check-lead lets the
-    # document lead: more rows there than in the code is not an error.
+    # (B) slice 3); 150 with the pending administrative NamespaceNameIndex 0x2E (S3.6 slice 1b); 151 with the pending
+    # namespace SecurityDomainRegistration 0xC3 (S4.10b2-1). --check-lead lets the document lead: more rows there than
+    # in the code is not an error.
     if exact:
-        assert len(out) == 150, f"expected 150 families, found {len(out)}"
+        assert len(out) == 151, f"expected 151 families, found {len(out)}"
     return out
 
 

@@ -1601,6 +1601,11 @@ pub enum NamespaceAdminOp {
     /// (q143 PR 3) `metadata.bucket_integrity.get` or `.update`: one bucket's BucketRecord `0x03` field 12
     /// `require_whole_sha256` and, for an update, its `bucket_policy_generation` and bucket PolicyStripes.
     BucketIntegrity,
+    /// (S4.10b2-1; nv-stx's SEAM-02/SEAM-03 rulings of 22 November 2026) `metadata.security_domain_registration.record`:
+    /// one SecurityDomainRegistration `0xC3` insert-if-absent and its T1 audit row, after storage verified the relayed
+    /// KMS registration (op `0x0201`). Its `SecurityDomainRegistrationAdmin` metadata scope is built only from a grant of
+    /// this operation, and no other operation's grant builds it.
+    SecurityDomainRegister,
 }
 
 impl NamespaceProfileGrant {

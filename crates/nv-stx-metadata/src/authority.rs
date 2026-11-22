@@ -598,6 +598,15 @@ pub enum ScopePurpose {
     /// `0x26` or RecordOwner `0x2B`, never the census pin check, and every write, delete, marker, other family or domain
     /// is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). An in-process tag, not a wire value.
     ProtectionCensus = 57,
+    /// (S4.10b2-1; SEAM-03 owner nv-stx's ruling of 22 November 2026, Q1: 59, since 58 is held by an open branch and 59
+    /// was free on main and every origin branch) One verified key-domain registration's record write under a
+    /// kernel-minted [`NamespaceProfileGrant`] of operation `SecurityDomainRegister` only
+    /// ([`MetadataScope::for_security_domain_registration`]): its own namespace's SecurityDomainRegistration `0xC3` rows
+    /// by exact key (point get, insert-if-absent), and outbox partition 0 (OutboxEvent `0x70` insert-if-absent, its
+    /// OutboxPartitionHead `0x71` get and compare-and-set) only after this transaction inserted a `0xC3` row: the
+    /// record's T1 audit row. Every scan, delete, overwrite, marker, other family, partition or namespace is
+    /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Self-marked. An in-process tag, not a wire value.
+    SecurityDomainRegistrationAdmin = 59,
 }
 
 /// (S1.14 task 3, pilot allocation) The nv-stx operation CreatePrincipal: a principal of the context's tenant, its
@@ -2239,6 +2248,46 @@ impl MetadataScope {
         let mut scope = Self::namespace_admin(grant, commit, actor);
         scope.purpose = ScopePurpose::BucketIntegrityAdmin;
         Ok(scope)
+    }
+
+    /// (S4.10b2-1; nv-stx's SEAM-03 ruling of 22 November 2026) The `SecurityDomainRegistrationAdmin` scope (purpose 59)
+    /// of a kernel-minted [`NamespaceProfileGrant`] (consumed: one grant, one scope), built as
+    /// [`MetadataScope::for_namespace_profile`] builds its own: the grant's tenant, namespace, epoch and deadline,
+    /// `commit` as its reconcile identity (self-marked), `actor` the verified assertion's principal. What the store
+    /// admits under it is [`crate::scope_gate`]'s (purpose 59).
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a grant minted for any other operation.
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_security_domain_registration(
+        grant: NamespaceProfileGrant,
+        commit: CommitId,
+        actor: PrincipalId,
+    ) -> Result<Self, MdError> {
+        // SEAM-03 INV-MD-02: (nv-stx's condition 7) only a SecurityDomainRegister grant builds purpose 59, and that
+        // grant builds no other scope
+        if grant.op() != NamespaceAdminOp::SecurityDomainRegister {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        let mut scope = Self::namespace_admin(grant, commit, actor);
+        scope.purpose = ScopePurpose::SecurityDomainRegistrationAdmin;
+        Ok(scope)
+    }
+
+    /// (S4.10b2-1) A test `SecurityDomainRegistrationAdmin` scope that no kernel minted, as
+    /// [`MetadataScope::for_security_domain_registration`] builds one. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_security_domain_registration(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        commit: CommitId,
+        deadline: Deadline,
+        actor: PrincipalId,
+    ) -> Self {
+        let mut s = Self::for_test_namespace_profile_as(tenant, namespace, commit, deadline, actor);
+        s.purpose = ScopePurpose::SecurityDomainRegistrationAdmin;
+        s
     }
 
     /// (q143 PR 3) A test `BucketIntegrityAdmin` scope that no kernel minted, as [`MetadataScope::for_bucket_integrity`]
@@ -6432,6 +6481,62 @@ impl Record for crate::records::namespace_security_profile::NamespaceSecurityPro
         Ok(Some(
             NamespaceSecurityProfileKey {
                 profile_version: self.profile_version,
+            }
+            .encode_in(ns)?,
+        ))
+    }
+}
+
+/// (S4.10b2-1) The SecurityDomainRegistration family tag (§3.4.4 `0xC3`, pending the docs PR's row).
+pub const FAMILY_SECURITY_DOMAIN_REGISTRATION: u8 =
+    crate::records::security_domain_registration::SECURITY_DOMAIN_REGISTRATION_FAMILY;
+
+/// (S4.10b2-1) SecurityDomainRegistration `0xC3` key: `(security_domain)`, one record per (namespace, security domain).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SecurityDomainRegistrationKey {
+    pub security_domain: nv_stx_types::id::SecurityDomainId,
+}
+
+impl ReadSetKey for SecurityDomainRegistrationKey {
+    const FAMILY: u8 = FAMILY_SECURITY_DOMAIN_REGISTRATION;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.id(self.security_domain.as_bytes())?;
+        Ok(())
+    }
+}
+
+read_set_key!(SecurityDomainRegistrationKey);
+
+impl Record for crate::records::security_domain_registration::SecurityDomainRegistration {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_SECURITY_DOMAIN_REGISTRATION;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 =
+        crate::records::security_domain_registration::SECURITY_DOMAIN_REGISTRATION_SCHEMA_VERSION;
+    type Key = SecurityDomainRegistrationKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::security_domain_registration::SECURITY_DOMAIN_REGISTRATION_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<SecurityDomainRegistrationKey>, MdError> {
+        // SEAM-03 INV-MD-38: (nv-stx's condition 3) field 1 is the key's security domain: the store refuses a row
+        // written to or read from another key
+        Ok(Some(SecurityDomainRegistrationKey {
+            security_domain: self.security_domain()?,
+        }))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        // SEAM-03 INV-MD-38: the same check for a scope-free reader (OD-MD-30)
+        Ok(Some(
+            SecurityDomainRegistrationKey {
+                security_domain: self.security_domain()?,
             }
             .encode_in(ns)?,
         ))

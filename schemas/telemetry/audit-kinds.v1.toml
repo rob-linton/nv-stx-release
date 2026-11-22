@@ -1040,7 +1040,8 @@ arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP
 # 0x0007001D = `mgt.system.ingress_group_updated` (S5.8 slice 2, below), 0x0007001E = `mgt.namespace.key_rewrap_step`
 # (S4.3, below); 0x0007001F-22 are taken or reserved (SEAM-18 ledger, nv-stx3, 20 November 2026), among them
 # 0x0007001F = `mgt.devmode.test_clock_frontier_discarded` (test-clock slice (a), below; nv-stx3, 19 November 2026);
-# 0x00070023 = `mgt.frontend_config.internal_read` (S5.8 slice 9, below); 0x00070024 is the next free code.
+# 0x00070023 = `mgt.frontend_config.internal_read` (S5.8 slice 9, below); 0x00070024 =
+# `mgt.namespace.security_domain_registered` (S4.10b2-1, below); 0x00070025 is the next free code.
 [[kind]]
 code           = 0x00070016
 name           = "mgt.dev.fault"
@@ -1230,6 +1231,23 @@ requirement    = "A1"
 details_schema = "none"
 owner_seam     = "SEAM-12"
 arch_source    = "MVP §16 L1087 (security audit); SEAM-18 §3.7 J1; SEAM-12 §3.10.4 Managed (OD-NET-01 interim delivery (a)); SEAM-14 owner ruling, nv-stx7, 20 Nov 2026 (S5.8 slice 9, option b), condition 5"
+
+# S4.10b2-1 (nv-stx3's SEAM-18 ruling of 22 November 2026): the first registration of one (namespace, security domain)
+# key-domain registration record 0xC3, written by CP-019 as the `audit.required` outbox event (T1, outbox partition 0)
+# in the same transaction as the 0xC3 insert; an idempotent replay of an identical record writes none. Never sampled.
+# Actor the dispatch's principal (registered_by), target the security domain (`resource_kind` "security_domain",
+# resource_id the 16-byte SecurityDomainId), `action` 157 (`namespaces.keys.security_domains.register`, allocated by
+# nv-stx3; the route row lands with b2-1b). Details: namespace_id, security_domain_id, the KMS K1 audit_index of the
+# 0x0201 registration and the record's revision; ids and counters only, never key material. Code 0x00070024, the
+# ledger's next free code (above).
+[[kind]]
+code           = 0x00070024
+name           = "mgt.namespace.security_domain_registered"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtNamespaceSecurityDomainRegistered"
+owner_seam     = "SEAM-17"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1091 (namespace security changes audited per namespace); SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit)"
 
 # `ineligible` (S1.8 task 7, ruling R6): the disable sequence ended, a persisted transition to production_ineligible at
 # the disabling record's epoch, in the batch of its 0x8050 record and 0x8013 floor advance; `action` 6 (it completes
