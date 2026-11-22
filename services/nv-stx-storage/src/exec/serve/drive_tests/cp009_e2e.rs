@@ -806,9 +806,9 @@ async fn deny_s49_a_refused_key_fails_the_put_before_any_byte() {
     let md = Mem::default();
     let fp = fingerprinter(0x16, 1);
     fp.refuse.store(true, Ordering::SeqCst);
-    let e = begin(&b, &ctx, &md, b"a", len3(), 0, fp.clone())
-        .err()
-        .expect("refused");
+    let Err(e) = begin(&b, &ctx, &md, b"a", len3(), 0, fp.clone()) else {
+        panic!("a refused key must refuse the session");
+    };
     assert_eq!(e.code(), err::ERR_DEPENDENCY_UNAVAILABLE);
     assert_eq!(
         fp.calls.load(Ordering::SeqCst),

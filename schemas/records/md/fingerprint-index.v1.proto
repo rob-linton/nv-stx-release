@@ -1,3 +1,6 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 1.0
+//
 // SEAM-03 §3.4.4 / §3.15 (S4.9 slice 1): FingerprintIndex 0x21 value v1, schema_id 0x0354 (pilot allocation).
 // Key: 0x21 ‖ security_domain:id128 ‖ digest (alg 0x01 layout, the 32-byte keyed CP-009 fingerprint, never a plain
 // content hash) ‖ encoding_version:u16 (0x0601 nvstx-cp009-fp-v1). A hint for writers and readers: every candidate is

@@ -2731,8 +2731,7 @@ mod dedup_tests {
     use nv_stx_errors::err;
     use nv_stx_types::context::{BucketEncryptionSummary, EncryptionSummary};
     use nv_stx_types::profile::{
-        BUILTIN_CP009_CHUNKING, BUILTIN_CP009_PROVIDER, BUILTIN_CP010_CODEC,
-        BUILTIN_CP010_PROVIDER, CodecSelection, DedupSelection, Selection,
+        BUILTIN_CP009_CHUNKING, BUILTIN_CP009_PROVIDER, CodecSelection, DedupSelection, Selection,
     };
     use nv_stx_types::scope::NamespaceScope;
 
@@ -2790,6 +2789,7 @@ mod dedup_tests {
                 Some(err::ERR_UNSUPPORTED)
             );
         }
+        use nv_stx_types::profile::{BUILTIN_CP010_CODEC, BUILTIN_CP010_PROVIDER};
         let lz4 = Selection::Selected(
             CodecSelection::new(BUILTIN_CP010_PROVIDER, BUILTIN_CP010_CODEC).unwrap(),
         );
