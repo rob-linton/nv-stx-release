@@ -298,6 +298,39 @@ fn s418_t41_plan_codes_are_the_registered_bak_codes() {
     );
 }
 
+/// S4.18 T4-2: each validation refusal maps to the registered code of the same name with the §6.1 kind and retry (the
+/// registry is the independent source); V6 is retry `after_change`, nothing else is retryable.
+#[test]
+fn s418_t42_validation_codes_are_the_registered_bak_codes() {
+    use nv_stx_errors::{ErrorKind, RetryClass, registry};
+    for (code, ordinal, kind, retry) in [
+        (
+            ValidationCode::TrustClassMismatch,
+            19,
+            ErrorKind::UnsupportedFeature,
+            RetryClass::No,
+        ),
+        (
+            ValidationCode::TargetNotAdmitted,
+            21,
+            ErrorKind::PermissionDenied,
+            RetryClass::AfterChange,
+        ),
+        (
+            ValidationCode::SchemaUnsupported,
+            18,
+            ErrorKind::UnsupportedFeature,
+            RetryClass::No,
+        ),
+    ] {
+        let c = validation_error_code(code);
+        let e = registry::lookup(c).expect("registered");
+        assert_eq!(e.name(), code.as_str());
+        assert_eq!((c.domain(), c.ordinal()), (0x18, ordinal));
+        assert_eq!((e.kind(), e.retry()), (kind, retry), "{}", e.name());
+    }
+}
+
 #[test]
 fn t21b_allow_the_all_good_full_is_accepted_and_answers_the_commitment() {
     let (p, md, read) = fx(0x5EED);

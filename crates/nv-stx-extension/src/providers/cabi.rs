@@ -411,6 +411,25 @@ impl CAbiModule {
         self.fail_stopped.load(Ordering::Acquire)
     }
 
+    /// The provider's `describe` text (at most [`MAX_DESCRIBE_BYTES`], printable UTF-8), or `None` when the module is fail-stopped or the text
+    /// cannot be read. Information only: no caller decides anything from it. A panic in `describe` fail-stops the
+    /// module (the provider's own latch already refuses every later call), so later batches are refused before
+    /// anything is lent.
+    pub fn describe(&self) -> Option<String> {
+        if self.is_fail_stopped() {
+            return None;
+        }
+        let f = self.table.describe?;
+        match read_describe(f) {
+            Ok(text) => Some(text),
+            Err(NVSTX_E_PANIC) => {
+                self.fail_stopped.store(true, Ordering::Release);
+                None
+            }
+            Err(_) => None,
+        }
+    }
+
     /// Runs one batch to its completion over borrowed slices, by copying: `inputs` are copied into owned buffers, the
     /// batch runs through [`CAbiModule::run_batch_lent`], and the outputs are copied back only after a successful
     /// completion. **Never the data path** (§3.19.4; the XO's ruling of 4 November 2026): the module-owned staging
@@ -662,6 +681,31 @@ impl Drop for CAbiModule {
     }
 }
 
+/// The most bytes of a provider's `describe` text the host reads; a longer text is the provider's
+/// `NVSTX_E_LIMIT_EXCEEDED`.
+pub const MAX_DESCRIBE_BYTES: usize = 512;
+
+/// Calls a provider's `describe` into a zeroed [`MAX_DESCRIBE_BYTES`] buffer and returns its text: the bytes before the
+/// first NUL (the ABI returns no length; the shim writes the text and nothing else). The status is the provider's
+/// refusal (`NVSTX_E_PANIC` when it fail-stopped), or `NVSTX_E_INTERNAL` for text that is empty, not UTF-8 or holds a
+/// control character.
+fn read_describe(f: abi::DescribeFn) -> Result<String, Status> {
+    let mut out = [0u8; MAX_DESCRIBE_BYTES];
+    // SAFETY: ownership: `out` is a local the provider writes. bounds: `out_size` is the array's exact length, and the
+    // shim writes only when its text fits. aliasing: no other reference to `out` exists during the call. lifetime:
+    // `out` outlives the call, and the provider keeps no pointer to it (describe is synchronous).
+    let status = unsafe { f(out.as_mut_ptr().cast::<c_void>(), out.len() as u64) };
+    if status != NVSTX_OK {
+        return Err(status);
+    }
+    let len = out.iter().position(|b| *b == 0).unwrap_or(out.len());
+    // the provider's text becomes a log field: printable UTF-8 only, so it can never break or forge a log line
+    match std::str::from_utf8(out.get(..len).unwrap_or_default()) {
+        Ok(text) if !text.is_empty() && !text.chars().any(char::is_control) => Ok(text.to_owned()),
+        _ => Err(abi::NVSTX_E_INTERNAL),
+    }
+}
+
 /// Whether the mapping that contains `addr` in `/proc/self/maps` is backed by `file` (same device and inode).
 fn mapped_from(addr: usize, file: &File) -> Result<bool, String> {
     use std::os::unix::fs::MetadataExt;
@@ -787,6 +831,71 @@ mod tests {
         );
         // an address no mapping holds is refused too
         assert_eq!(mapped_from(0, &own), Ok(false), "DENY: an unmapped address");
+    }
+
+    /// `describe` through the test double's table: ALLOW the text the double writes comes back; DENY a refusal (the
+    /// provider's status, `NVSTX_E_PANIC` included), text that is not UTF-8, holds a control character or is empty.
+    #[test]
+    fn read_describe_returns_the_providers_text_and_refuses_what_is_not_text() {
+        extern "C" fn text(out: *mut c_void, size: u64) -> Status {
+            let d = b"double; kernel=scalar";
+            assert!(size as usize >= d.len());
+            // SAFETY: ownership: `out` is the host's buffer, lent for this call; `d` is a static. bounds: `size` >=
+            // d.len() bytes (asserted above). aliasing: a static and the host's local array never overlap. lifetime:
+            // both outlive the copy.
+            unsafe { std::ptr::copy_nonoverlapping(d.as_ptr(), out.cast::<u8>(), d.len()) };
+            NVSTX_OK
+        }
+        fn write(out: *mut c_void, d: &[u8]) -> Status {
+            // SAFETY: ownership: `out` is the host's buffer, lent for this call; `d` is a static. bounds: every
+            // caller's `d` is shorter than MAX_DESCRIBE_BYTES, the host's buffer. aliasing: a static and the host's
+            // local array never overlap. lifetime: both outlive the copy.
+            unsafe { std::ptr::copy_nonoverlapping(d.as_ptr(), out.cast::<u8>(), d.len()) };
+            NVSTX_OK
+        }
+        extern "C" fn not_utf8(out: *mut c_void, _: u64) -> Status {
+            write(out, &[0xff, 0xfe])
+        }
+        extern "C" fn control(out: *mut c_void, _: u64) -> Status {
+            write(out, b"forged\nline")
+        }
+        extern "C" fn empty(_: *mut c_void, _: u64) -> Status {
+            NVSTX_OK
+        }
+        extern "C" fn refused(_: *mut c_void, _: u64) -> Status {
+            abi::NVSTX_E_LIMIT_EXCEEDED
+        }
+        extern "C" fn panicked(_: *mut c_void, _: u64) -> Status {
+            NVSTX_E_PANIC
+        }
+        let mut t = good();
+        t.describe = Some(text as abi::DescribeFn);
+        assert_eq!(
+            read_describe(t.describe.unwrap()),
+            Ok("double; kernel=scalar".to_owned())
+        );
+        let denied: [(&str, abi::DescribeFn, Status); 5] = [
+            (
+                "not UTF-8",
+                not_utf8 as abi::DescribeFn,
+                abi::NVSTX_E_INTERNAL,
+            ),
+            (
+                "control character",
+                control as abi::DescribeFn,
+                abi::NVSTX_E_INTERNAL,
+            ),
+            ("empty", empty as abi::DescribeFn, abi::NVSTX_E_INTERNAL),
+            (
+                "refused",
+                refused as abi::DescribeFn,
+                abi::NVSTX_E_LIMIT_EXCEEDED,
+            ),
+            ("panicked", panicked as abi::DescribeFn, NVSTX_E_PANIC),
+        ];
+        for (why, f, want) in denied {
+            assert_eq!(read_describe(f), Err(want), "{why}");
+        }
     }
 
     /// CT-EXT-93 (table rules): every §3.19.4 refusal, each beside the valid table it differs from.

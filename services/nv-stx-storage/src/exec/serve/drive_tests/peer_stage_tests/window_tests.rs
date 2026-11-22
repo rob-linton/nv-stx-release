@@ -958,3 +958,244 @@ async fn s432_s2b_peer_session_end_releases_a_windowed_stage_in_flight() {
     check_receipt(&r, 0x92, &[(2, &p2)]);
     assert_eq!(b.target.staged_bytes(), 0);
 }
+
+// ---- S4.32 S5 prerequisite (the S2b review MED): the stall bound; CANCEL, half-close and session end release ----
+
+/// A bed whose node budget holds one 3 MiB stage but not two (4 MiB), and a stage of `stage` (3 MiB, seed `seed`) open
+/// on a new session with its first window posted: the stage holds 3 MiB of the node budget.
+async fn holding(tag: &str, stage: u8, seed: u8) -> (Bed, Wire, PeerSession, Open, Vec<u8>) {
+    let mut b = bed(tag, [stage; 16]);
+    b.target = b.target.with_node_staged_bytes(4 << 20);
+    let mut w = Wire::ready();
+    let mut s = session(ServiceRole::Storage, COORD);
+    let p = payload_of(3 << 20, seed);
+    let mut o = open(&b, &mut w, &mut s, windowed_body(stage, &[(1, &p)]))
+        .await
+        .unwrap();
+    send_window(&b, &mut w, &mut s, &mut o, &p[..MAX_WINDOW_POST as usize])
+        .await
+        .unwrap();
+    assert_eq!(
+        b.target.staged_bytes(),
+        3 << 20,
+        "harness: the stage holds its reservation"
+    );
+    (b, w, s, o, p)
+}
+
+/// ALLOW after a release: the node budget takes a new 3 MiB stage at once and it completes (beside the old stage it
+/// would be declined: 3 + 3 MiB over the 4 MiB bound).
+async fn budget_is_free(b: &Bed, stage: u8) {
+    let mut w = Wire::ready();
+    let mut s = session(ServiceRole::Storage, COORD);
+    let p = payload_of(3 << 20, stage);
+    let r = stage_windowed(b, &mut w, &mut s, stage, &[(2, &p)]).await;
+    check_receipt(&r, stage, &[(2, &p)]);
+    assert_eq!(b.target.staged_bytes(), 0);
+}
+
+/// DENY (SEAM-09 INV-TR-15): a windowed stage that makes no window progress for `PEER_STAGE_STALL_MS` is aborted by
+/// the stall bound on the session's own clock: abandoned, its buffers and node-budget reservation freed, its stream
+/// answered `DEADLINE_EXCEEDED` (`ERR_DEADLINE_EXCEEDED`), a late window refused with no receipt, and the budget taken
+/// by a new stage at once. A stage whose next window arrives after the bound is aborted by that window the same way.
+/// PRESERVE: progress inside the bound (each window re-arms it) keeps the stage and its reservation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s432_s2b_stalled_stage_releases_budget() {
+    use crate::exec::peer_stage::PEER_STAGE_STALL_MS;
+    let bound = u64::from(PEER_STAGE_STALL_MS);
+    let (b, mut w, mut s, mut o, p) = holding("s2b-stall", 0x93, 3).await;
+    let stall = s.stall();
+    let post_len = MAX_WINDOW_POST as usize;
+
+    // PRESERVE: a window inside the bound is progress, and the bound counts again from it (a whole bound has passed
+    // since the stage's first window by the second check, half of one since its last)
+    stall.advance(bound / 2);
+    assert!(
+        b.target.expire_stalled(&mut s).is_none(),
+        "PRESERVE inside the bound"
+    );
+    send_window(&b, &mut w, &mut s, &mut o, &p[post_len..2 * post_len])
+        .await
+        .unwrap();
+    stall.advance(bound / 2 + 1);
+    assert!(
+        b.target.expire_stalled(&mut s).is_none(),
+        "PRESERVE: the bound counts from the last window"
+    );
+    assert_eq!(b.target.staged_bytes(), 3 << 20);
+
+    // DENY: the bound passes with no window
+    stall.advance(bound / 2);
+    let (sid, r) = b
+        .target
+        .expire_stalled(&mut s)
+        .expect("DENY: the stalled stage is aborted");
+    assert_eq!(sid, o.sid, "the answer is for the stage's own stream");
+    assert_eq!(
+        refusal(&r),
+        (
+            RpcStatus::DeadlineExceeded,
+            code(err::ERR_DEADLINE_EXCEEDED)
+        ),
+        "the typed answer, never a receipt"
+    );
+    assert_eq!(
+        b.target.staged_bytes(),
+        0,
+        "its buffers and node-budget reservation are freed"
+    );
+    assert_eq!(
+        state_of(&stage_state(&b, &mut s).await, 0x93),
+        Some(state::ABANDONED)
+    );
+    assert!(
+        b.target.expire_stalled(&mut s).is_none(),
+        "aborted once, the clock disarmed"
+    );
+    let late = post(
+        o.grants.front().copied().unwrap_or(0),
+        o.offset,
+        &p[2 * post_len..3 * post_len],
+    );
+    let StageStep::Done(r) = b.target.on_event(&mut s, o.sid, &late).await else {
+        panic!("a late window is refused");
+    };
+    assert_eq!(
+        refusal(&r).0,
+        RpcStatus::ProtocolViolation,
+        "no stage, no receipt"
+    );
+    budget_is_free(&b, 0x94).await;
+
+    // DENY, the late-window path: the next window arrives after the bound and aborts the stage itself
+    let mut w3 = Wire::ready();
+    let mut s3 = session(ServiceRole::Storage, COORD);
+    let p3 = payload_of(3 << 20, 5);
+    let mut o3 = open(&b, &mut w3, &mut s3, windowed_body(0x95, &[(1, &p3)]))
+        .await
+        .unwrap();
+    s3.stall().advance(bound);
+    let seq = o3.grants.pop_front().unwrap();
+    let ev = post(seq, 0, &p3[..post_len]);
+    let StageStep::Done(r) = b.target.on_event(&mut s3, o3.sid, &ev).await else {
+        panic!("the window after the bound is refused");
+    };
+    assert_eq!(
+        refusal(&r),
+        (
+            RpcStatus::DeadlineExceeded,
+            code(err::ERR_DEADLINE_EXCEEDED)
+        )
+    );
+    assert_eq!(b.target.staged_bytes(), 0);
+    assert_eq!(
+        state_of(&stage_state(&b, &mut s3).await, 0x95),
+        Some(state::ABANDONED)
+    );
+}
+
+/// DENY: the coordinator's CANCEL on the stage's stream abandons it and frees its buffers and node-budget reservation
+/// at once, and the budget takes a new stage. PRESERVE: a CANCEL on another stream of the session releases nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s432_s2b_cancel_releases_budget() {
+    let (b, _w, mut s, o, _p) = holding("s2b-cancel", 0x96, 6).await;
+    assert!(
+        !b.target.on_cancel(&mut s, o.sid + 2),
+        "PRESERVE: another stream's CANCEL"
+    );
+    assert_eq!(b.target.staged_bytes(), 3 << 20);
+    assert!(b.target.on_cancel(&mut s, o.sid), "the stage's own CANCEL");
+    assert_eq!(b.target.staged_bytes(), 0, "freed at once");
+    assert_eq!(
+        state_of(&stage_state(&b, &mut s).await, 0x96),
+        Some(state::ABANDONED)
+    );
+    assert!(!b.target.on_cancel(&mut s, o.sid), "once");
+    budget_is_free(&b, 0x97).await;
+}
+
+/// DENY: the coordinator half-closes the stage's stream (END_STREAM) before every declared byte arrived: no window can
+/// follow, so the stage is abandoned and freed and answered as a short stream at FIN (`PAYLOAD_INVALID`,
+/// `IO_INTEGRITY_FAILURE`, no receipt); the same for a windowed REQUEST that itself carried END_STREAM, which is never
+/// left holding the budget behind its `StageAccepted`. PRESERVE: a complete stage whose `StreamEnd` carries END_STREAM
+/// gets its receipt, and the half-close after it finds nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s432_s2b_half_close_releases_budget() {
+    let (b, _w, mut s, o, _p) = holding("s2b-half", 0x98, 8).await;
+    let r = b
+        .target
+        .on_half_close(&mut s, o.sid)
+        .expect("DENY: the half-closed stage is answered");
+    assert_eq!(
+        refusal(&r),
+        (RpcStatus::PayloadInvalid, code(io::IO_INTEGRITY_FAILURE))
+    );
+    assert_eq!(b.target.staged_bytes(), 0, "freed at once");
+    assert_eq!(
+        state_of(&stage_state(&b, &mut s).await, 0x98),
+        Some(state::ABANDONED)
+    );
+
+    // a windowed REQUEST that half-closed its own stream
+    let mut s2 = session(ServiceRole::Storage, COORD);
+    let p2 = payload_of(3 << 20, 9);
+    let r = b
+        .target
+        .serve_on(&mut s2, 1, &stage_env(windowed_body(0x99, &[(1, &p2)])))
+        .await;
+    assert!(
+        matches!(r.body, Some(Resp::StageAccepted(_))),
+        "harness: accepted"
+    );
+    assert_eq!(b.target.staged_bytes(), 3 << 20);
+    assert!(
+        b.target.on_half_close(&mut s2, 1).is_some(),
+        "DENY: refused"
+    );
+    assert_eq!(b.target.staged_bytes(), 0);
+
+    // PRESERVE: a complete stage ends at its StreamEnd (END_STREAM): the receipt, then nothing left to release
+    let mut w3 = Wire::ready();
+    let mut s3 = session(ServiceRole::Storage, COORD);
+    let p3 = payload_of(1 << 20, 10);
+    let mut o3 = open(&b, &mut w3, &mut s3, windowed_body(0x9A, &[(3, &p3)]))
+        .await
+        .unwrap();
+    for chunk in p3.chunks(MAX_WINDOW_POST as usize) {
+        send_window(&b, &mut w3, &mut s3, &mut o3, chunk)
+            .await
+            .unwrap();
+    }
+    let r = finish(&b, &mut w3, &mut s3, &o3, p3.len() as u64).await;
+    check_receipt(&r, 0x9A, &[(3, &p3)]);
+    assert!(
+        b.target.on_half_close(&mut s3, o3.sid).is_none(),
+        "PRESERVE: a finished stage is not touched"
+    );
+    assert_eq!(b.target.staged_bytes(), 0);
+}
+
+/// DENY: the session ends (the acceptor arm's `PeerServe::end`, whatever ended it) with a stage in flight: abandoned,
+/// buffers and node-budget reservation freed, and its stall clock disarmed (nothing is left for the bound to abort);
+/// the budget takes a new stage at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s432_s2b_session_end_releases_budget() {
+    use crate::acceptor::storage_peer::{BlockingTarget, PeerServe};
+    use crate::exec::peer_stage::PEER_STAGE_STALL_MS;
+    let (mut b, _w, mut s, _o, _p) = holding("s2b-end2", 0x9B, 11).await;
+    let blocking = BlockingTarget {
+        target: b.target,
+        rt: tokio::runtime::Handle::current(),
+    };
+    PeerServe::end(&blocking, &mut s);
+    b.target = blocking.target;
+    assert_eq!(b.target.staged_bytes(), 0, "freed at session end");
+    assert_eq!(
+        state_of(&stage_state(&b, &mut s).await, 0x9B),
+        Some(state::ABANDONED)
+    );
+    s.stall().advance(u64::from(PEER_STAGE_STALL_MS));
+    assert!(!s.stall().due(), "the stall clock is disarmed");
+    assert!(b.target.expire_stalled(&mut s).is_none());
+    budget_is_free(&b, 0x9C).await;
+}

@@ -291,6 +291,9 @@ pub(crate) struct Script {
     /// With [`Script::responder`]: the EVENT bodies sent on a request's stream, each with a credit of the acceptor's
     /// machine, before the responder's RESPONSE (an EXEC GET's `Accepted`, windows and `StreamEnd`).
     pub(crate) events: Option<EventsFor>,
+    /// (S4.32 S3b) With [`Script::events`]: once this many EVENTs have been sent in all, the acceptor closes the
+    /// connection at once, with no further frame (storage lost mid-stream: the lb's session ends under the stream).
+    pub(crate) cut_after_events: Option<u32>,
     /// (S4.6 slice 3b) With [`Script::policy_state`], storage also offers bit 21 `meta.list-versions`, as a META host
     /// does; off, it is an older storage that would answer a versions request with a head page.
     pub(crate) list_versions: bool,
@@ -311,6 +314,8 @@ pub(crate) struct Script {
     pub(crate) put_if_none_match: bool,
     /// (S1.16) Storage offers bit 11 `reconcile.fence` (a storage whose exec host serves EXEC 4 `Reconcile`).
     pub(crate) reconcile_fence: bool,
+    /// (S1.16 G4 PR-2) Storage offers bit 27 `exec.complete-permit` (a storage that gates a Complete on its permit).
+    pub(crate) complete_permit: bool,
     /// (S5.6-3a slice 1c) The `instance.id` HELLO_ACK asserts (normally [`STORAGE_INSTANCE`]).
     pub(crate) instance_id: [u8; 16],
     /// (S4.20) Storage offers feature bit 14 `meta.meter-checkpoint`, as a META host with meter ports does; off, it is
@@ -360,6 +365,7 @@ impl Script {
             exec_offer: false,
             reserve_inline: false,
             events: None,
+            cut_after_events: None,
             list_versions: true,
             resolve_pin: true,
             delete_version: true,
@@ -367,6 +373,7 @@ impl Script {
             put_pin: true,
             put_if_none_match: true,
             reconcile_fence: false,
+            complete_permit: false,
             instance_id: STORAGE_INSTANCE,
             meter_checkpoint: false,
         }
@@ -469,6 +476,9 @@ fn storage_hello(s: &Script) -> LocalHello {
     }
     if s.reconcile_fence {
         supported = supported.with(Feature::RECONCILE_FENCE);
+    }
+    if s.complete_permit {
+        supported = supported.with(Feature::EXEC_COMPLETE_PERMIT);
     }
     if s.exec_offer {
         supported = supported.with(Feature::EXEC_COMPLETE_CONTINUATION);
@@ -1292,6 +1302,10 @@ fn meta(
                     }
                     send_live(sock, machine, FrameType::Event, 0, id, &ev);
                     r.events_sent += 1;
+                    // S4.32 S3b: storage lost mid-stream (the connection closes when the acceptor returns)
+                    if s.cut_after_events == Some(r.events_sent) {
+                        return;
+                    }
                 }
                 let body = respond(&r.meta[n], n);
                 send_live(sock, machine, FrameType::Response, END_STREAM, id, &body);

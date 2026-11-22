@@ -80,7 +80,7 @@ fn stream_end(total_len: u64) -> px::StreamEvent {
 /// A test world: the acceptor with `t` behind it, admitting [`PEER_NODE`], and a dialler for that peer.
 fn world(tag: &str, t: &PooledTarget) -> (World, TcpAcceptor, std::net::SocketAddr, DialIdentity) {
     let w = World::new_tls(tag);
-    let (acc, addr) = acceptor_with(&w, Some((vec![PEER_NODE], Arc::clone(&t.target))));
+    let (acc, addr) = acceptor_target(&w, Some((vec![PEER_NODE], Arc::clone(&t.target))));
     let p = peer(&w, tag, PEER_NODE, "storage", STORAGE_ROLE);
     let me = dial_identity(&w, &p);
     (w, acc, addr, me)
@@ -200,7 +200,7 @@ fn s432_s2f_r2_allow_a_windowed_stage_through_the_real_acceptor() {
     let rt = rt();
     let t = pooled_target("r2-acc-stage", [0xE1; 16], &rt, &[]);
     let (w, acc, addr, me) = world("r2-acc-stage", &t);
-    let mut conn = dial(&me, node(STORAGE_NODE), addr, 10_000).expect("a Ready C4 session");
+    let mut conn = dial_at(&me, node(STORAGE_NODE), addr).expect("a Ready C4 session");
     let p = payload((2 << 20) + 17, 5);
     let recs: [(u8, &[u8]); 1] = [(1, &p)];
     let env = windowed_stage_envelope(conn.cap_key(), 0x61, &recs);
@@ -318,7 +318,7 @@ fn s432_s2f_r2_allow_a_4_mib_fetch_through_the_real_acceptor() {
     let p = payload(4 << 20, 7);
     let t = pooled_target("r2-acc-fetch", [0xE2; 16], &rt, &[(1, &p)]);
     let (w, acc, addr, me) = world("r2-acc-fetch", &t);
-    let mut conn = dial(&me, node(STORAGE_NODE), addr, 10_000).expect("a Ready C4 session");
+    let mut conn = dial_at(&me, node(STORAGE_NODE), addr).expect("a Ready C4 session");
     let t0 = Instant::now();
     let (sid, total) = open_fetch(&mut conn, &t);
     assert_eq!(total, p.len() as u64);
@@ -351,8 +351,8 @@ fn s432_s2f_r2_deny_an_event_for_another_stream_session_or_an_unknown_stream() {
     let p = payload(4 << 20, 9);
     let t = pooled_target("r2-acc-deny", [0xE3; 16], &rt, &[(1, &p)]);
     let (w, acc, addr, me) = world("r2-acc-deny", &t);
-    let mut a = dial(&me, node(STORAGE_NODE), addr, 10_000).expect("session A");
-    let mut c = dial(&me, node(STORAGE_NODE), addr, 10_000).expect("session C");
+    let mut a = dial_at(&me, node(STORAGE_NODE), addr).expect("session A");
+    let mut c = dial_at(&me, node(STORAGE_NODE), addr).expect("session C");
     let (sid, total) = open_fetch(&mut a, &t);
     let st = envelope(
         &scope(),
@@ -411,7 +411,7 @@ fn s432_s2f_r2_allow_a_bare_stream_credit_flushes_a_queued_event() {
         .collect();
     let t = pooled_target("r2-acc-credit", [0xE4; 16], &rt, &recs);
     let (w, acc, addr, me) = world("r2-acc-credit", &t);
-    let mut conn = dial(&me, node(STORAGE_NODE), addr, 10_000).expect("a Ready C4 session");
+    let mut conn = dial_at(&me, node(STORAGE_NODE), addr).expect("a Ready C4 session");
     let (sid, total) = open_fetch(&mut conn, &t);
     assert!(
         total > (credits * WINDOW_POST) as u64,

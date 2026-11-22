@@ -1105,16 +1105,19 @@ impl GivenUp {
 }
 
 /// q79 slice 3 option (a): whether `payload`, read back whole with its rebuilt receipt `r`, is the very record entry `e`
-/// names, with the bytes the entry pins (nv-stx's SEAM-05 condition 3): the record ID and locator, the payload as long
-/// as the receipt's logical length, and then by the entry's form
+/// names, with the bytes the entry pins (nv-stx's SEAM-05 condition 3): the record ID and locator, the payload (its
+/// stored bytes) as long as the receipt's stored length, and then by the entry's form
 /// - CRC (OBJECT_META v7/v8, CHUNK_LINK v2): the entry's logical length is the receipt's, and its whole-payload CRC-32C
 ///   is both the rebuilt receipt's and that of the bytes handed back (so the check never rests on how a store built
-///   its receipt);
-/// - SHA-256 (v5/v6, CHUNK_LINK v1, still on pools): the payload's SHA-256 is the entry's, exactly as before.
+///   its receipt). S6.21 T1: a compressed record (a compressed bucket's one-sync body) has fewer stored than logical
+///   bytes; its CRC is over the stored bytes, as CP-014's lane issues it, and its logical length is the entry's;
+/// - SHA-256 (v5/v6, CHUNK_LINK v1, still on pools; raw records only): the record's stored length is its logical one
+///   and the payload's SHA-256 is the entry's, exactly as before.
 fn entry_matches(e: &MetaEarlierRecord, r: &DurabilityReceipt, payload: &[u8]) -> bool {
+    // SEAM-04 INV-PF-13: the whole stored record the entry names (a raw record's stored length is its logical one)
     let whole = *r.record_id.as_bytes() == e.record_id
         && r.locator == e.locator
-        && u64::try_from(payload.len()).ok() == Some(r.logical_length);
+        && u64::try_from(payload.len()).ok() == Some(r.stored_length);
     whole
         && match e.check {
             EntryCheck::Crc {
@@ -1126,8 +1129,9 @@ fn entry_matches(e: &MetaEarlierRecord, r: &DurabilityReceipt, payload: &[u8]) -
                     && nv_stx_format::crc32c::crc32c(payload) == payload_crc32c
             }
             EntryCheck::Sha256(d) => {
-                aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, payload).as_ref()
-                    == d.as_slice()
+                r.stored_length == r.logical_length
+                    && aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, payload).as_ref()
+                        == d.as_slice()
             }
         }
 }

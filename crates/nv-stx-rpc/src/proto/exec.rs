@@ -1811,7 +1811,7 @@ pub struct FinalValidationPermit {
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 pub struct PermitTarget {
     /// The variant; `None` when absent or unknown to this release.
-    #[prost(oneof = "permit_target::Kind", tags = "1, 2")]
+    #[prost(oneof = "permit_target::Kind", tags = "1, 2, 3")]
     pub kind: Option<permit_target::Kind>,
 }
 
@@ -1826,6 +1826,9 @@ pub mod permit_target {
         /// A multipart part (pilot).
         #[prost(message, tag = "2")]
         Part(super::PermitPart),
+        /// S1.16 (G4 PR-2): a bit-27 session's CompleteMultipartUpload.
+        #[prost(message, tag = "3")]
+        Complete(super::PermitComplete),
     }
 }
 
@@ -1851,6 +1854,21 @@ pub struct PermitPart {
     pub part_number: u32,
     /// 16-byte `InternalGenerationId`, the target's.
     #[prost(bytes = "vec", tag = "4")]
+    pub generation: Vec<u8>,
+}
+
+/// S1.16 (G4 PR-2): a bit-27 Complete's permit target; every field equals the worker's own `CompleteTarget` and
+/// `Accepted`.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct PermitComplete {
+    /// 16-byte `CommitId`, equal to `Accepted.commit_id`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub commit_id: Vec<u8>,
+    /// 16-byte `UploadId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub upload_id: Vec<u8>,
+    /// 16-byte `InternalGenerationId`, the target's.
+    #[prost(bytes = "vec", tag = "3")]
     pub generation: Vec<u8>,
 }
 

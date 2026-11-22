@@ -1150,6 +1150,13 @@ pub(crate) async fn product_prestart(
                     )
                     .await
                     .apply(ack);
+                    // S4.32 S9: the cluster's protection.ack_mode, from the signed catalog (no catalog: two-sync, and
+                    // every PUT is two-sync anyway, `catalog_fallback`)
+                    if let nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns::Catalog(c) =
+                        &start.catalog
+                    {
+                        ack.set_ack_mode(c.ack_mode());
+                    }
                     // SKEW-STALE-READ: a product start keeps no NodeWindow rows: its META reads wait on its membership
                     // gate (Unread until the first record read), set before the META host serves anything
                     let weak = Arc::downgrade(ack);
@@ -1756,6 +1763,8 @@ async fn start_and_serve(
         b.host.set_bench(Arc::clone(ack));
         // S6.19: where one-sync cannot serve safely yet its PUTs take two-sync (automatic, never a refused start)
         b.one_sync_fallback.apply(ack);
+        // S4.32 S9: the cluster's protection.ack_mode, from the bed source next to its holders[]
+        ack.set_ack_mode(b.source.source().catalog().ack_mode());
     }
     #[cfg(feature = "bed-config-source")]
     let meta: Option<Arc<dyn crate::acceptor::MetaServe>> = bed

@@ -9,6 +9,7 @@
 #![cfg(feature = "cabi-export")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use nv_stx_cp_012_ec::Kernel;
 use nv_stx_cp_012_ec::cabi_export::CabiEc;
 use nv_stx_provider_abi::abi::{
     self, EC_OP_ENCODE, EC_OP_QUERY, EC_OP_RECONSTRUCT, EcReqV1, NVSTX_OK, Status,
@@ -200,4 +201,25 @@ fn the_export_codes_the_golden_cauchy_cases_and_refuses_what_it_does_not_take() 
         CabiEc::init(b"cfg").is_err(),
         "the family takes no configuration"
     );
+}
+
+/// The cp-012 SIMD A/B's attribution (22 November 2026): `describe` is the S4.12 text byte for byte, then
+/// `; kernel=<name>` of [`Kernel::active`], the kernel the engine runs; a default build names `scalar`, a `simd-active`
+/// build the CPU's best kernel. The names are written out in `describe`'s arms, apart from `Kernel::name`, so an arm
+/// that names another kernel fails here.
+#[test]
+fn describe_names_the_active_kernel_after_the_unchanged_s412_text() {
+    let text = std::str::from_utf8(<CabiEc as CAbiProvider>::describe()).unwrap();
+    assert_eq!(
+        text,
+        format!(
+            "CP-012 software erasure coding: coding_scheme 0x8001 matrix 1 (OD-PF-14 provisional); kernel={}",
+            Kernel::active().name()
+        )
+    );
+    if cfg!(feature = "simd-active") {
+        assert_eq!(Kernel::active(), Kernel::best());
+    } else {
+        assert!(text.ends_with("; kernel=scalar"), "{text}");
+    }
 }
