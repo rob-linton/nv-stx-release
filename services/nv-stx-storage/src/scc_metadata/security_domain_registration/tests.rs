@@ -625,3 +625,35 @@ fn s410b2_1b_the_answer_carries_the_audit_ref_only_for_this_keys_registration() 
     };
     assert!(answer_core(&other, None).is_none());
 }
+
+/// (S4.10b2-1b) The purpose-59 scope step 5 builds for `mode` over `scope`, acting as `actor`, from a REAL kernel grant
+/// of `SecurityDomainRegister` (`grant_for_op` over an admitted live view): the read-only check scope (no CommitId) or
+/// the record scope self-marked with `commit`. For the route-level tests outside this module.
+pub(crate) fn registration_scope(
+    mode: Mode,
+    scope: NamespaceScope,
+    commit: nv_stx_types::id::CommitId,
+    actor: PrincipalId,
+) -> nv_stx_metadata::authority::MetadataScope {
+    use super::super::tests::{admitted_live, clock, grant_local, grant_scope};
+    use nv_stx_metadata::authority::MetadataScope;
+    let grant = grant_for_op(
+        nv_stx_types::context::NamespaceAdminOp::SecurityDomainRegister,
+        scope,
+        1_800_000_002_000,
+        clock(1_800_000_000_000i128, 0),
+        // the admitted live view of `scope` (as `admitted_live` builds `grant_scope()`'s)
+        |s| {
+            let mut live = admitted_live(grant_scope());
+            live.scope = s;
+            Ok(live)
+        },
+        &grant_local(),
+    )
+    .unwrap();
+    match mode {
+        Mode::Check => MetadataScope::for_security_domain_registration_check(grant, actor),
+        Mode::Record => MetadataScope::for_security_domain_registration(grant, commit, actor),
+    }
+    .unwrap()
+}

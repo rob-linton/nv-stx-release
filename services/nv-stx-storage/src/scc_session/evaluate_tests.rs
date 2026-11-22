@@ -962,7 +962,7 @@ mod s414 {
 
 mod s410b2_1b {
     use super::*;
-    use crate::scc_metadata::security_domain_registration::tests::source;
+    use crate::scc_metadata::security_domain_registration::tests::{registration_scope, source};
     use crate::scc_metadata::security_domain_registration::{Mode, Sources, prepare, store};
     use crate::scc_session::kms_assertion::tests::{TestMinter, kms_verifies};
     use nv_stx_auth::authz_evaluate::{KmsOp, Minted};
@@ -1159,23 +1159,13 @@ mod s410b2_1b {
             Err(r) => return r,
         };
         let commit = CommitId::from_bytes([0x77; 16]).unwrap();
-        let deadline = nv_stx_errors::Deadline::after(
-            std::time::Instant::now(),
-            std::time::Duration::from_secs(5),
+        // the scope the kernel's SecurityDomainRegister grant builds for `mode` (the check's has no CommitId)
+        let scope = registration_scope(
+            mode,
+            scope_of(TENANT, NS_A),
+            commit,
+            PrincipalId::from_bytes(PID).unwrap(),
         );
-        let ns = (
-            TenantId::from_bytes(TENANT).unwrap(),
-            NamespaceId::from_bytes(NS_A).unwrap(),
-        );
-        let principal = PrincipalId::from_bytes(PID).unwrap();
-        let scope = match mode {
-            Mode::Check => MetadataScope::for_test_security_domain_registration_check(
-                ns.0, ns.1, commit, deadline, principal,
-            ),
-            Mode::Record => MetadataScope::for_test_security_domain_registration(
-                ns.0, ns.1, commit, deadline, principal,
-            ),
-        };
         let ids = (
             commit,
             AuditEventId::from_bytes([0xAE; 16]).unwrap(),
