@@ -294,7 +294,7 @@ fn ct_auz_62_replica_write_the_target_chosen_marker_is_never_a_wildcard() {
     );
     assert_eq!(
         ReplicaAllocation::from_wire([0; 16]),
-        ReplicaAllocation::TargetChosen
+        Ok(ReplicaAllocation::TargetChosen)
     );
     // DENY: a named allocation's stage under the marker token
     assert_eq!(

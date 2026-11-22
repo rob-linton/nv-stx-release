@@ -884,9 +884,9 @@ impl<H: StageHost> PeerTarget<H> {
         let malformed = (RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
         let stage_id = id16(&body.stage_id).ok_or(malformed)?;
         let commit_id = CommitId::from_bytes(commit).map_err(|_| malformed)?;
-        // S4.32 S5 part 3: 16 bytes, all zero the target-chosen marker, anything else a named allocation of this node's
+        // S4.32 S5 part 3: 16 bytes, exactly all zero the target-chosen marker, anything else a named allocation of this node's
         let allocation = id16(&body.allocation)
-            .map(nv_stx_auth::capability::ReplicaAllocation::from_wire)
+            .and_then(|b| nv_stx_auth::capability::ReplicaAllocation::from_wire(b).ok())
             .ok_or(malformed)?;
         let placement = PlacementGeneration::new(body.placement_generation).ok_or(malformed)?;
         let record_ids = body

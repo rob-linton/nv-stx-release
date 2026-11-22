@@ -70,13 +70,17 @@ impl ReplicaAllocation {
         }
     }
 
-    /// The field read from its 16 wire bytes: all zero is the marker, anything else a named allocation.
-    pub fn from_wire(b: [u8; 16]) -> Self {
-        match AllocationId::from_bytes(b) {
-            Ok(a) => Self::Named(a),
-            // AllocationId refuses all zero only, so this is the marker
-            Err(_) => Self::TargetChosen,
+    /// The field read from its 16 wire bytes: exactly [`TARGET_CHOSEN_WIRE`] is the marker; anything else must be a
+    /// named allocation, and bytes `AllocationId` refuses are refused here too (never read as the marker).
+    ///
+    /// # Errors
+    /// `AllocationId::from_bytes`'s refusal of bytes that are not the marker.
+    pub fn from_wire(b: [u8; 16]) -> Result<Self, nv_stx_types::DomainError> {
+        // SEAM-14 INV-AUZ-32: the marker is the one explicit byte pattern, never the fallback of a failed decode
+        if b == TARGET_CHOSEN_WIRE {
+            return Ok(Self::TargetChosen);
         }
+        AllocationId::from_bytes(b).map(Self::Named)
     }
 }
 
@@ -143,7 +147,7 @@ impl ReplicaWriteBinding {
         }
         let scope = NamespaceScope::decode(r).map_err(dm)?;
         let commit_id = CommitId::decode(r).map_err(dm)?;
-        let allocation = ReplicaAllocation::from_wire(r.array().map_err(dm)?);
+        let allocation = ReplicaAllocation::from_wire(r.array().map_err(dm)?).map_err(dm)?;
         let target = ServiceInstanceRef::decode(r).map_err(dm)?;
         let placement = PlacementGeneration::decode(r).map_err(dm)?;
         let n = usize::from(r.u16().map_err(dm)?);
@@ -392,4 +396,41 @@ pub fn verify_replica_write(
         return Err(invalid().into());
     }
     Ok(VerifiedReplicaWrite { header, body })
+}
+
+#[cfg(test)]
+mod allocation_wire_tests {
+    use super::{AllocationId, ReplicaAllocation, TARGET_CHOSEN_WIRE};
+
+    /// S4.32 S5 part 3 (LOW-1): `from_wire` reads the marker only from exactly [`TARGET_CHOSEN_WIRE`]. ALLOW: the 16
+    /// zero bytes are the marker and round-trip. DENY of a fallback: every pattern one byte away from the marker (each
+    /// position set to 1 and to 0xFF) is a NAMED allocation of those very bytes, never the marker; `AllocationId` has no
+    /// refusal other than all zero, so no non-marker bytes decode as anything but `Named`, and its own refusal of all zero
+    /// is never what makes the marker.
+    #[test]
+    fn s432_s5_the_marker_is_read_only_from_its_exact_bytes() {
+        assert_eq!(
+            ReplicaAllocation::from_wire(TARGET_CHOSEN_WIRE),
+            Ok(ReplicaAllocation::TargetChosen)
+        );
+        assert_eq!(
+            ReplicaAllocation::TargetChosen.to_wire(),
+            TARGET_CHOSEN_WIRE
+        );
+        assert!(AllocationId::from_bytes(TARGET_CHOSEN_WIRE).is_err());
+        for i in 0..16 {
+            for v in [1u8, 0xFF] {
+                let mut b = TARGET_CHOSEN_WIRE;
+                if let Some(x) = b.get_mut(i) {
+                    *x = v;
+                }
+                let got = ReplicaAllocation::from_wire(b);
+                assert!(
+                    matches!(got, Ok(ReplicaAllocation::Named(a)) if *a.as_bytes() == b),
+                    "byte {i} = {v:#x}: {got:?}"
+                );
+                assert_eq!(got.map(|a| a.to_wire()), Ok(b), "round trip");
+            }
+        }
+    }
 }

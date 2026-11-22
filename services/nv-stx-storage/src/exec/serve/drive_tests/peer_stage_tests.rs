@@ -188,7 +188,8 @@ fn token(g: &Grant) -> Vec<u8> {
             ctx: &c,
             commit_id: CommitId::from_bytes(COMMIT).unwrap(),
             // S4.32 S5 part 3: an all-zero grant allocation is the target-chosen marker
-            allocation: nv_stx_auth::capability::ReplicaAllocation::from_wire(g.allocation),
+            allocation: nv_stx_auth::capability::ReplicaAllocation::from_wire(g.allocation)
+                .unwrap(),
             placement: pg(g.placement),
             record_ids: &ids,
             target: ReplicaTarget {
