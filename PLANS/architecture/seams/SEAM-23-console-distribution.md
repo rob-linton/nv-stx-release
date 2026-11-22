@@ -1596,6 +1596,36 @@ Byte windows apply to `DATA` only: per stream initial 1 MiB, per session 8 MiB, 
 Control frames are not window-limited but bounded by stream concurrency. The sender schedules control frames ahead
 of `DATA` so a large transfer never delays a cancel, ping or small request.
 
+[PROPOSED] (#3816, merge daecee81f4; `services/nv-stx-agent/src/mgmt/console_channel.rs` on main) **Card output and
+the h2 window, as built.** The card does not serve the `nvcc/1` byte windows above yet: it refuses a console
+`WINDOW_UPDATE` with `ERR_UNSUPPORTED` (R-C3, L1725-1727). Its output is bounded by h2's own stream flow control,
+whose window sizes #3816 leaves unchanged.
+
+- **RESPONSE.** A RESPONSE to a console REQUEST is never queued past the stream's send capacity. It reserves capacity
+  and waits on h2 `poll_capacity` while the capacity is 0. Each time, it hands h2 at most the granted capacity, so a
+  frame larger than the whole window goes out in pieces (`Session::respond`, L1172-1224). A `dev.dumps.fetch` chunk's
+  RESPONSE is about 61.5 KB against h2's default 65,535-byte window. The console's `FrameReader` reassembles frames
+  across DATA frames from the byte stream (`services/nv-stx-console/src/api/channel.rs` L806-846).
+- **Wait bound.** The session's dead-console limit, 3 × the HELLO_ACK heartbeat (`SILENCE_HEARTBEATS`, L103;
+  `silence`, L1375), bounds the wait. It counts the total time for the whole frame, not time without progress. When
+  it passes, the card resets the stream, closes the session with `Close::Backpressure` and reconnects. A RESPONSE that
+  had to wait refreshes the session's last-seen time, since a console that returns window is reading (L1715-1722).
+- **Nothing else meanwhile.** While a RESPONSE waits, the session loop handles nothing else: no PING, no release
+  notice, no renewal. The wait is inline in the loop, like the handler's other awaits (#3816 review L2).
+- **Session frames and card REQUESTs** keep the 16 KiB `OUTGOING_LIMIT` count (L107). They are queued at once, and
+  once more than 16 KiB sits past the send capacity the session closes `backpressure` (`send_frame_on`, L1136-1170).
+  The card limit "close after 16 KiB of data buffered past the send capacity" (#1171, §3.8) no longer applies to a
+  RESPONSE.
+- **Log.** The close's WARN `nvcc/1 channel closed` (cause `backpressure`, L877-886) carries five members of SEAM-18
+  §3.4's `f` object:
+  - `f.frame_type`;
+  - `f.frame_len`, header included;
+  - `f.capacity`;
+  - `f.queued`: the bytes past the capacity for a session frame, or the RESPONSE's bytes not yet handed to h2;
+  - `f.waited_ms`: 0 for a session frame (`Backlog`, L638-651).
+
+The on-card trigger of the 26a run 3 close (a console window update arriving late) is a hypothesis until 26a run 4.
+
 #### 3.14.2 Queues
 
 | Queue | Bound [PROPOSED] | On full |
@@ -3181,4 +3211,5 @@ Files that must change together with this document (router skill `nv-stx-seams`;
 | 1.0 | 13 November 2026 | Daily docs rows for merged code. §3.16.4: `S/trust` takes a first policy or a changed `freshness` only with the trust-root-signed timestamp in `X-Nv-Stx-Trust-Timestamp` (#2158, F3 of #2150; INV-CON-53): verified against the stored roots (the new policy's own for the first), equal block, strictly greater sequence (`DEP_ROLLBACK_REFUSED`), `issued_at_s` at most 300 s ahead, else the field problem `freshness` with nothing written; `trust_synced_at` is the verified `issued_at_s`; `console trust set --timestamp`; the operator's M1 trust model applies to `S/trust`. C1 development sessions: run submits and cancels (ops 8 and 9, codes 71 and 72) and workspace resets and reseeds (ops 10 and 11, codes 89 and 90) write `con.dev_session.operation`. No ID or code changed; clarified in place at 1.0. [PROPOSED] |
 | 1.0 | 20 November 2026 | Docs for OQ-D0-17 (B) slice 1 (#3336), with the L1 review on #3315. §3.18.1 `ServiceUpgrade`, recorded as built: (1) the console still refuses `third-party-runtime` at create, but the card's answer is no longer `unsupported_feature`: the card refuses every such plan at its SEAM-19 §3.19 step (2) quorum gate and does not roll one. (2) Active roles: the `data-service` text (affects active roles, `group_size` 1) stands. Added: a `native-dependency` job affects none, and as built only a core upgrade and a `data-service` service upgrade affect active roles (`services/nv-stx-console/src/api/jobs.rs:220`). No ID changed. [PROPOSED] |
 | 1.0 | 20 November 2026 | Docs for OQ-D0-17 (B) slice 4, recorded as built. §3.18.1 `ServiceUpgrade`: `KINDS` gains `third-party-runtime` (`native-dependency`, `data-service`, `third-party-runtime`; `rollout/service_upgrade.rs:66`), so the console no longer refuses it at create. The job plans and starts it like a `data-service` and is done only on the card's `activated` record (the member rolled, ready and resumed). A card refusal such as `DEP_ROLL_QUORUM_UNSAFE`, which every plan on a 1 PD + 1 TiKV card gets, leaves the target `Failed` with that code. `affects_active_roles` includes a `third-party-runtime` service upgrade (`jobs.rs:222`), so its `group_size` is 1: a larger value, 2 for example, is `MGT_FIELD_INVALID` on `rollout.group_size`, not reduced, with nothing recorded. The job records `offline_safety: not_applicable`. This replaces slice 1's "refused at create" sentence and the "waits for the card" line. |
+| 1.0 | 23 November 2026 | Daily docs 20261123, recorded as built (#3816, merge daecee81f4; `services/nv-stx-agent/src/mgmt/console_channel.rs`). §3.14.1: an agent RESPONSE waits on h2 `poll_capacity` and goes out in pieces of at most the granted capacity, never queued past the window. The console's `FrameReader` reassembles frames across DATA frames. The wait is bounded by the dead-console limit (3 × heartbeat, total time for the frame), after which the session closes `Close::Backpressure`, and while it waits the session loop handles no PING, release notice or renewal. Session frames and card REQUESTs keep the 16 KiB `OUTGOING_LIMIT` count. The h2 window sizes are unchanged. The backpressure WARN carries `f.frame_type`, `f.frame_len`, `f.capacity`, `f.queued` and `f.waited_ms`. The on-card trigger is a hypothesis until 26a run 4. [PROPOSED] |
 <!-- nv-stx:seam-changelog end -->
