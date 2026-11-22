@@ -200,7 +200,9 @@ impl EncodedStore for MemStore {
                 },
                 allocation_generation: scope.allocation_generation,
                 logical_length: r.logical_length,
-                stored_length: r.logical_length,
+                // the stored payload's own length, as CP-014's lane issues it (the logical length for a raw record;
+                // S6.21 T1: shorter for a compressed one)
+                stored_length: r.payload.len() as u64,
                 prefix_crc32c: 1,
                 // the whole stored payload's CRC-32C, as CP-014's lane issues it (q79 slice 3: the OBJECT_META v7/v8
                 // entries carry it)
@@ -1450,9 +1452,23 @@ fn open_crc32c_with<'s>(
 }
 
 /// The admitted alg-2 PUT of [`open_crc32c_with`]: `len` bytes presenting `token` under a claim of `range`.
-fn admit_crc32c(fx: &mut Fx, (token, range): (Vec<u8>, u64), len: u64) -> Admitted {
+fn admit_crc32c(fx: &mut Fx, token: (Vec<u8>, u64), len: u64) -> Admitted {
+    admit_crc32c_in(fx, token, len, None)
+}
+
+/// [`admit_crc32c`] with the lb claim's bucket context `bucket` (S6.21 T1: a compressed bucket's); the live authority
+/// `fx` was built from must hold the same context ([`fx_with_bucket`]).
+fn admit_crc32c_in(
+    fx: &mut Fx,
+    (token, range): (Vec<u8>, u64),
+    len: u64,
+    bucket: Option<&BucketContext>,
+) -> Admitted {
     let g = reserve_write(fx, A, 1);
     let mut claim = lb_claim_ranged(A, BUCKET, KEY, REQUEST, ByteRange::new(0, range));
+    if let Some(b) = bucket {
+        claim.bucket = Some(b.clone());
+    }
     claim.operation = OperationCode(20);
     claim.access = AccessClass::Write;
     let mut env = put_with(A, &claim, token, GEN, Some(len), g);
@@ -4183,10 +4199,40 @@ mod bed_rerun {
                 store: &MemStore,
                 len: u64,
             ) -> Result<px::Completed, PutFailure> {
+                serve_bench_crc32c_in(script, publisher, bench, rt, store, len, RECORD_PATH, None)
+            }
+
+            /// [`serve_bench_crc32c`] at `limits`, into `bucket` when `Some` (S6.21 T1: a compressed bucket), whose
+            /// context the live authority and the lb claim both hold (the admission compares them).
+            #[cfg(feature = "data-path")]
+            #[allow(clippy::too_many_arguments, reason = "the harness's inputs, one each")]
+            fn serve_bench_crc32c_in(
+                script: &mut Script,
+                publisher: &Pub,
+                bench: Option<BenchPut>,
+                rt: &tokio::runtime::Runtime,
+                store: &MemStore,
+                len: u64,
+                limits: EngineLimits,
+                bucket: Option<BucketContext>,
+            ) -> Result<px::Completed, PutFailure> {
                 let stand_ins = bed_view::fixture();
                 let reads = ExecReads::new(bed_view::store(BucketState::Active), &stand_ins);
-                let mut fx = Fx::from(spec());
-                let a = admit_crc32c(&mut fx, (pv("token-put-a-range-1m"), 1 << 20), len);
+                let mut sp = spec();
+                if let Some(b) = &bucket {
+                    sp.live
+                        .as_mut()
+                        .expect("harness: spec() has a live authority")
+                        .buckets
+                        .insert((ns(A), tid(BUCKET)), b.clone());
+                }
+                let mut fx = Fx::from(sp);
+                let a = admit_crc32c_in(
+                    &mut fx,
+                    (pv("token-put-a-range-1m"), 1 << 20),
+                    len,
+                    bucket.as_ref(),
+                );
                 let meters = PutMeters::default();
                 route_put_with(
                     PutArgs {
@@ -4205,7 +4251,7 @@ mod bed_rerun {
                         keys: &KeyProviderHandle::Absent,
                         meters: &meters,
                         live: None,
-                        limits: RECORD_PATH,
+                        limits,
                         quota_ceilings: &QuotaCeilingCache::default(),
                         bench,
                         stamp: crate::stamp::tests::ANY,
@@ -4296,6 +4342,290 @@ mod bed_rerun {
                 let m = ObjectMetaV1::decode(&value).unwrap();
                 assert_eq!(m.sha256.map(|d| d.to_vec()), Some(unhex(SHA256_ABC)));
                 assert_eq!(digest.map(|d| d.to_vec()), Some(unhex(SHA256_ABC)));
+            }
+
+            /// S6.21 T1: the fixtures' bucket with the built-in CP-010 codec selected (compression its only transform).
+            fn s621_compressed_bucket() -> BucketContext {
+                let mut b = bucket_ctx(BUCKET);
+                b.compression = nv_stx_types::profile::Selection::Selected(
+                    nv_stx_types::profile::CodecSelection::new(
+                        nv_stx_types::profile::BUILTIN_CP010_PROVIDER,
+                        nv_stx_types::profile::BUILTIN_CP010_CODEC,
+                    )
+                    .unwrap(),
+                );
+                b
+            }
+
+            /// S6.21 T1: 64 KiB of repetitive text (LZ4 shrinks it), as `cp010_e2e`'s bodies.
+            #[cfg(feature = "provider-cp-010")]
+            fn s621_text() -> Vec<u8> {
+                b"nv-stx stores objects on BlueField DPUs; lz4 shrinks repetitive records. "
+                    .iter()
+                    .copied()
+                    .cycle()
+                    .take(64 << 10)
+                    .collect()
+            }
+
+            /// ALLOW (S6.21 T1, the SEAM-05 owner's ruling of 22 November 2026), `provider-cp-010` builds: a whole,
+            /// unconditional PutObject into a compressed bucket is answered one-sync, as a raw bucket's is. As one
+            /// record (64 KiB of text) it writes exactly one record in one `write_records` call (one fdatasync)
+            /// before its answer, with nothing published yet. With `object_meta_one_sync_multi_record` on, as four
+            /// 16 KiB records, its last record is the carrier, written after the three earlier ones. Either way every
+            /// record is stored LZ4 (the receipt's code 0x0102 v3, fewer stored than logical bytes) and CP-010's
+            /// decoder turns each record's stored bytes back into its slice of the body (the test's own bytes). Only
+            /// the last record carries the OBJECT_META, a v9 value of the body's length and the answered ETag, naming
+            /// the carrier as the whole object (one record) or listing the three earlier records with their logical
+            /// length and the CRC-32C of their stored bytes (the byte-table reference CRC). The PUT is then published
+            /// in the background.
+            #[cfg(feature = "provider-cp-010")]
+            #[test]
+            fn s621_a_compressed_put_is_answered_one_sync_with_its_carrier_compressed() {
+                use nv_stx_format::object_meta::{EntryCheck, ObjectMetaV1};
+                let lz4 = nv_stx_types::profile::BUILTIN_CP010_CODEC;
+                let decode = |stored: &[u8], n: usize| {
+                    let mut out = vec![0u8; n];
+                    crate::cp010::decoder()
+                        .decode(lz4, stored, &mut out)
+                        .unwrap();
+                    out
+                };
+                let body = s621_text();
+                for (multi, record) in [(false, 64usize << 10), (true, 16 << 10)] {
+                    let rt = runtime();
+                    let held = Arc::new(Held::default());
+                    let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                    ack.set_multi_record(multi);
+                    let sync = Pub::new(Then::Commit);
+                    let store = MemStore::default();
+                    let mut s = Script::default();
+                    let mut at = 0u64;
+                    // route_put's MAX_WINDOW is 60 KiB
+                    for (seq, w) in body.chunks(60 << 10).enumerate() {
+                        s.inbox.push_back(ev(Event::WindowPosted(px::WindowPosted {
+                            seq: seq as u32,
+                            logical_offset: at,
+                            len: w.len() as u32,
+                            window: w.to_vec(),
+                            crc32c: crc32c(w),
+                        })));
+                        at += w.len() as u64;
+                    }
+                    s.inbox.extend([
+                        ev(Event::StreamEnd(px::StreamEnd { total_len: at })),
+                        ev(Event::FinalValidationPermit(permit_crc32c_len(
+                            crc32c(&body),
+                            at,
+                        ))),
+                    ]);
+                    let limits = EngineLimits {
+                        record_size: record as u64,
+                        ..RECORD_PATH
+                    };
+                    let c = serve_bench_crc32c_in(
+                        &mut s,
+                        &sync,
+                        Some(bench(&ack, &held, None, &rt)),
+                        &rt,
+                        &store,
+                        at,
+                        limits,
+                        Some(s621_compressed_bucket()),
+                    )
+                    .unwrap_or_else(|f| panic!("{multi}: refused {:?}", f.error.code()));
+                    let answered = committed_put(&c).clone();
+                    assert!(
+                        held.seen().is_empty(),
+                        "{multi}: answered before the publication"
+                    );
+                    let written = store.written.lock().unwrap().clone();
+                    let metas = store.metas.lock().unwrap().clone();
+                    let carriers = store.meta_receipts.lock().unwrap().clone();
+                    let n = body.len() / record;
+                    assert_eq!(written.len(), n, "{multi}: {n} records");
+                    if !multi {
+                        assert_eq!(
+                            store.flat_calls(),
+                            1,
+                            "one record, one write, one fdatasync"
+                        );
+                    }
+                    for (k, w) in written.iter().enumerate() {
+                        assert!(
+                            w.1.len() < record / 4,
+                            "{multi}: record {k} stored compressed"
+                        );
+                        assert!(
+                            decode(&w.1, record) == body[k * record..(k + 1) * record],
+                            "{multi}: record {k} decodes to its slice of the body"
+                        );
+                    }
+                    assert_eq!(metas.len(), 1, "{multi}: one carrier");
+                    assert_eq!(
+                        metas[0].0,
+                        written[n - 1].0,
+                        "{multi}: the last record carries the mark"
+                    );
+                    let r = &carriers[0];
+                    assert_eq!(
+                        r.representation.compression, lz4,
+                        "{multi}: the carrier is LZ4"
+                    );
+                    assert_eq!(
+                        (r.logical_length, r.stored_length),
+                        (record as u64, written[n - 1].1.len() as u64),
+                        "{multi}"
+                    );
+                    assert_eq!(
+                        metas[0].1.get(8..10),
+                        Some(&[9u8, 0][..]),
+                        "{multi}: a v9 value"
+                    );
+                    let m = ObjectMetaV1::decode(&metas[0].1).unwrap();
+                    assert_eq!(
+                        (m.logical_length, &m.etag),
+                        (body.len() as u64, &answered.etag)
+                    );
+                    if multi {
+                        assert!(!m.carrier_is_object && m.records.is_empty());
+                        let want: Vec<EntryCheck> = written[..n - 1]
+                            .iter()
+                            .map(|w| EntryCheck::Crc {
+                                logical_length: record as u64,
+                                payload_crc32c: nv_stx_format::crc32c::crc32c_table(0, &w.1),
+                            })
+                            .collect();
+                        let got: Vec<EntryCheck> = m.earlier.iter().map(|e| e.check).collect();
+                        assert_eq!(got, want, "the earlier records' entries");
+                    } else {
+                        assert!(m.carrier_is_object && m.earlier.is_empty());
+                    }
+                    held.release();
+                    assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                    assert_eq!(held.seen().len(), 1, "{multi}: published in the background");
+                    assert_eq!(sync.count(), 0, "{multi}");
+                }
+            }
+
+            /// DENY (S6.21 T1; SEAM-05 INV-IO-09): a compressed bucket's whole PUT with no codec (as a build without
+            /// CP-010 has none) is refused `ERR_UNSUPPORTED` at accept, before any byte and before the one-sync hold is
+            /// considered: nothing is written, so no partial record. PRESERVE: the same PUT into the fixtures' raw
+            /// bucket is accepted and holds its one record (nothing written either).
+            #[test]
+            fn s621_a_compressed_put_without_a_codec_is_refused_before_any_write() {
+                for (bucket, accepted) in [(Some(s621_compressed_bucket()), false), (None, true)] {
+                    let mut sp = spec();
+                    if let Some(b) = &bucket {
+                        sp.live
+                            .as_mut()
+                            .expect("harness: spec() has a live authority")
+                            .buckets
+                            .insert((ns(A), tid(BUCKET)), b.clone());
+                    }
+                    let mut fx = Fx::from(sp);
+                    let a = admit_crc32c_in(
+                        &mut fx,
+                        (pv("token-put-a-range-1m"), 1 << 20),
+                        1000,
+                        bucket.as_ref(),
+                    );
+                    let store = MemStore::default();
+                    let put = PutExec::accept(
+                        &fx.s,
+                        a,
+                        &store,
+                        store_scope(),
+                        lb_peer(),
+                        Timeouts::default(),
+                        &RECORD_PATH,
+                        Seq(0xC1),
+                        fx.at(1),
+                    );
+                    match (put, accepted) {
+                        (Err(r), false) => assert_eq!(r.error.code(), err::ERR_UNSUPPORTED),
+                        #[cfg(feature = "data-path")]
+                        (Ok(mut p), true) => {
+                            assert!(p.defer_for_bench(false, false), "a raw PUT holds")
+                        }
+                        #[cfg(not(feature = "data-path"))]
+                        (Ok(_), true) => {}
+                        (Err(r), true) => panic!("the raw PUT was refused: {:?}", r.error.code()),
+                        (Ok(_), false) => panic!("a compressed PUT with no codec was accepted"),
+                    }
+                    assert!(store.written.lock().unwrap().is_empty(), "nothing written");
+                    assert_eq!(store.flat_calls(), 0);
+                }
+            }
+
+            /// PRESERVE (S6.21 T1 scope: compression only): `one_sync_transforms`, which `early_candidate`,
+            /// `early_eligible` and `defer_for_bench` all ask, admits a raw bucket's PutObject and UploadPart (as
+            /// before) and a compressed-only bucket's PutObject. It refuses a compressed bucket's UploadPart, and every
+            /// bucket that selects encryption or dedup, with or without compression, whole PUT or part, so these stay
+            /// two-sync; and a request with no bucket. (Erasure coding: a compressed PUT under an EC layout is refused
+            /// before any byte by `route_put`'s `compression_codec`, `s48_a_cp010_build_compresses_a_whole_put_only`,
+            /// and `defer_for_bench` is never asked under an EC layout.)
+            #[test]
+            fn s621_only_compression_joins_raw_buckets_on_the_one_sync_path() {
+                use crate::exec::put::one_sync_transforms;
+                use nv_stx_types::profile::{DedupSelection, Selection};
+                let encrypted = |mut b: BucketContext| {
+                    b.encryption.mode = nv_stx_types::context::EncryptionSummary::encrypted(
+                        nv_stx_types::ReprTag {
+                            code: 0x0202,
+                            version: 1,
+                        },
+                    )
+                    .unwrap();
+                    b
+                };
+                let deduplicated = |mut b: BucketContext| {
+                    b.deduplication = Selection::Selected(
+                        DedupSelection::new(
+                            nv_stx_types::profile::BUILTIN_CP010_PROVIDER,
+                            nv_stx_types::ReprTag {
+                                code: 0x0302,
+                                version: 1,
+                            },
+                        )
+                        .unwrap(),
+                    );
+                    b
+                };
+                let raw = bucket_ctx(BUCKET);
+                let compressed = s621_compressed_bucket();
+                // (bucket, whole PutObject one-sync, UploadPart one-sync)
+                let cases = [
+                    ("raw", raw.clone(), true, true),
+                    ("compressed", compressed.clone(), true, false),
+                    ("encrypted", encrypted(raw.clone()), false, false),
+                    (
+                        "compressed and encrypted",
+                        encrypted(compressed.clone()),
+                        false,
+                        false,
+                    ),
+                    ("dedup", deduplicated(raw.clone()), false, false),
+                    (
+                        "compressed and dedup",
+                        deduplicated(compressed),
+                        false,
+                        false,
+                    ),
+                ];
+                for (name, b, whole, part) in cases {
+                    assert_eq!(
+                        one_sync_transforms(Some(&b), false),
+                        whole,
+                        "{name}: PutObject"
+                    );
+                    assert_eq!(
+                        one_sync_transforms(Some(&b), true),
+                        part,
+                        "{name}: UploadPart"
+                    );
+                }
+                assert!(!one_sync_transforms(None, false), "no bucket");
             }
 
             /// q79, DENY: with `object_meta_one_sync_multi_record = false` (the start never turns it on), the same
