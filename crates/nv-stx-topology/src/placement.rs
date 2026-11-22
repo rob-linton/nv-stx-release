@@ -4,7 +4,8 @@
 //! implements [`PlacementPolicy`] and only proposes; `nv-stx-kernel` implements [`PlacementGuard`] and alone decides
 //! (INV-TOP-12). This subset carries only what the one-node development profile needs:
 //! - one placed protection policy, `local-dev` (§3.12 catalogue v1 row 1); the planner and guard refuse every other
-//!   policy as unsupported (`replica3-server1` and `ec4p2-server2` parse, and [`crate::protection`] evaluates them);
+//!   policy as unsupported (`replica3-server1`, `ec4p2-server2` and `ec4p2-server1` parse, and [`crate::protection`]
+//!   evaluates them);
 //! - the pool views travel in [`TopologySnapshot`] and the namespace's pool grants in [`NamespacePlacement`], because
 //!   the §3.20 `validate` signature has no other input that carries them;
 //! - [`ha_claim`] never claims more than `HaClaim::None` (§3.14): this subset evaluates no feasibility, quorum or
@@ -85,9 +86,10 @@ impl OpaqueNamespaceRef {
     }
 }
 
-/// A protection-policy ID of the §3.12 catalogue. This subset knows `local-dev`, `replica3-server1` and `ec4p2-server2`.
-/// Only `local-dev` is placed by CP-013 and accepted by the kernel guard so far; the two server policies are evaluated
-/// by [`crate::protection`] (S4.32), and the planner and guard refuse them until their wiring lands.
+/// A protection-policy ID of the §3.12 catalogue. This subset knows `local-dev`, `replica3-server1`, `ec4p2-server2` and
+/// `ec4p2-server1`. Only `local-dev` is placed by CP-013 and accepted by the kernel guard so far; the server policies
+/// are evaluated by [`crate::protection`] and selected by [`crate::layout`] (S4.32), and the planner and guard refuse
+/// them until their wiring lands.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ProtectionPolicyId {
@@ -97,8 +99,11 @@ pub enum ProtectionPolicyId {
     /// `NodeOnly` (catalogue v1 row 2; the OD-TOP-21 (a) default of a multi-member cluster).
     Replica3Server1,
     /// `ec4p2-server2`: `Ec{4,2}`, domain `Server`, f 2, 6 distinct servers, at most 1 slot per server, `NodeOnly`
-    /// (catalogue v1 row 4). Parsed and evaluated; no layout selection picks it yet (S4.32 DESIGN §8 MED-1).
+    /// (catalogue v1 row 4). Case E6 of [`crate::layout::select_layout`] (S4.32 DESIGN §3.2).
     Ec4p2Server2,
+    /// `ec4p2-server1`: `Ec{4,2}`, domain `Server`, f 1, 3 distinct servers, at most 2 slots per server on distinct
+    /// pools, `NodeOnly` (S4.32 S1e; q169). Case E3 of [`crate::layout::select_layout`] on 3-5 servers.
+    Ec4p2Server1,
 }
 
 impl ProtectionPolicyId {
@@ -108,6 +113,7 @@ impl ProtectionPolicyId {
             Self::LocalDev => "local-dev",
             Self::Replica3Server1 => "replica3-server1",
             Self::Ec4p2Server2 => "ec4p2-server2",
+            Self::Ec4p2Server1 => "ec4p2-server1",
         }
     }
 
@@ -117,6 +123,7 @@ impl ProtectionPolicyId {
             "local-dev" => Some(Self::LocalDev),
             "replica3-server1" => Some(Self::Replica3Server1),
             "ec4p2-server2" => Some(Self::Ec4p2Server2),
+            "ec4p2-server1" => Some(Self::Ec4p2Server1),
             _ => None,
         }
     }
@@ -126,7 +133,9 @@ impl ProtectionPolicyId {
         match self {
             Self::LocalDev => PolicyLabel::SingleDomainDevelopment,
             // SEAM-11 INV-TOP-11: a node-only policy is labelled NodeOnly in every API and report
-            Self::Replica3Server1 | Self::Ec4p2Server2 => PolicyLabel::NodeOnly,
+            Self::Replica3Server1 | Self::Ec4p2Server2 | Self::Ec4p2Server1 => {
+                PolicyLabel::NodeOnly
+            }
         }
     }
 }
