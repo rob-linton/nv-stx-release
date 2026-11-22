@@ -70,17 +70,34 @@ pub const KEYS_ROTATE_OPERATION: &str = "namespaces.keys.rotate";
 /// The key revocation route's operation (the registry row's; S4.14 PR B).
 pub const KEYS_REVOKE_OPERATION: &str = "namespaces.keys.revoke";
 
+/// The security-domain registration route's operation (the registry row's; S4.10b2-1b).
+pub const KEYS_SECURITY_DOMAINS_REGISTER_OPERATION: &str =
+    "namespaces.keys.security_domains.register";
+
+/// The inner operation CP-023 forwards before it posts a registration (storage's allowlist row for CP-023).
+pub const SDR_CHECK_OPERATION: &str = "metadata.security_domain_registration.check";
+/// The inner operation CP-023 forwards after the KMS's `STATUS_OK` to a registration.
+pub const SDR_RECORD_OPERATION: &str = "metadata.security_domain_registration.record";
+
 /// R1b (3): one row per cluster key route, each naming exactly one SEAM-22 §3.19 op.
 pub const KEY_ROUTES: &[(&str, u32)] = &[
     (KEYS_LIST_OPERATION, kms::OP_GET_KEY),
     (KEYS_GET_OPERATION, kms::OP_GET_KEY),
     (KEYS_ROTATE_OPERATION, kms::OP_ROTATE_KEY),
     (KEYS_REVOKE_OPERATION, kms::OP_REVOKE_KEY),
+    (
+        KEYS_SECURITY_DOMAINS_REGISTER_OPERATION,
+        kms::OP_REGISTER_SECURITY_DOMAIN,
+    ),
 ];
 
 /// The key routes that change key state: their registry rows require an `Idempotency-Key`, and their
 /// `KmsAdminRequest.request_id` is [`kms_request_id`]'s, never the dispatch's own request ID.
-pub const KEYED_KEY_ROUTES: &[&str] = &[KEYS_ROTATE_OPERATION, KEYS_REVOKE_OPERATION];
+pub const KEYED_KEY_ROUTES: &[&str] = &[
+    KEYS_ROTATE_OPERATION,
+    KEYS_REVOKE_OPERATION,
+    KEYS_SECURITY_DOMAINS_REGISTER_OPERATION,
+];
 
 /// The domain label of [`kms_request_id`].
 const KMS_REQUEST_ID_DOMAIN: &[u8] = b"nv-stx.cp-023.kms-admin.request-id.v1";
@@ -644,6 +661,154 @@ pub fn route(mut request: DispatchRequest, relay: &dyn KmsRelay) -> DispatchResp
                 "KMS hop failed; 503"
             );
             problem(err::ERR_DEPENDENCY_UNAVAILABLE, &request)
+        }
+    }
+}
+
+/// One forwarded inner registration request: the open dispatch's caller (fields 4, 9 and 14, the request ID and chain)
+/// byte for byte, and the forward body `{op_body, assertion, kms_audit_index}`.
+fn sdr_inner(
+    request: &DispatchRequest,
+    operation: &str,
+    op_body: &[u8],
+    assertion: &[u8],
+    kms_audit_index: u64,
+) -> DispatchRequest {
+    let body = prost::Message::encode_to_vec(
+        &nv_stx_metadata::records::security_domain_registration::RegistrationForward {
+            op_body: op_body.to_vec(),
+            assertion: assertion.to_vec(),
+            kms_audit_index,
+        },
+    );
+    DispatchRequest {
+        request_id: request.request_id.clone(),
+        operation: operation.to_owned(),
+        target_chain: request.target_chain.clone(),
+        principal: request.principal.clone(),
+        idempotency: request.idempotency.clone(),
+        body,
+        deadline_unix_ms: request.deadline_unix_ms,
+        principal_state_generation: request.principal_state_generation,
+        ..DispatchRequest::default()
+    }
+}
+
+/// Forwards `inner` once, then wipes its body (it holds the assertion).
+fn forward_wiped(
+    forward: &dyn crate::security_profile::MetadataForward,
+    mut inner: DispatchRequest,
+) -> crate::security_profile::Forwarded {
+    let answer = forward.forward(&inner);
+    zeroize::Zeroize::zeroize(&mut inner.body);
+    answer
+}
+
+/// [`route`], with (S4.10b2-1b) the security-domain registration's two metadata forwards around its KMS post (every
+/// other key route is [`route`] as it is):
+///
+/// 1. **Check** ([`SDR_CHECK_OPERATION`]) before the KMS is asked (nv-stx3's SEAM-17 ruling Q5 (b)): storage verifies
+///    the assertion and reads the record. Its 204 (nothing recorded) goes on; any other answer is final and the KMS is
+///    never asked: the same key's first answer replayed, an identical registration (`changed: false`), a different one
+///    (409 `KMS_STATE_CONFLICT`), a refusal. A check that was not answered is 503 (a read: nothing to reconcile).
+/// 2. **KMS** ([`route`]): the KMS `request_id` is the key fingerprint's, so a retry is the KMS's committed answer. A
+///    KMS refusal is answered unchanged and nothing is forwarded.
+/// 3. **Record** ([`SDR_RECORD_OPERATION`]) only after `STATUS_OK`, with the KMS audit index. CP-023 keeps its own copy
+///    of the assertion for this forward (wiped when the route returns); storage's answer is the route's, its error
+///    included (the retry with the same key replays op `0x0201` and writes the record); a 200 with an audit reference
+///    must name this namespace's T1 row, and an unanswered forward is `ERR_OUTCOME_UNKNOWN` by the key fingerprint.
+#[must_use]
+pub fn route_forwarded(
+    mut request: DispatchRequest,
+    relay: &dyn KmsRelay,
+    forward: &dyn crate::security_profile::MetadataForward,
+) -> DispatchResponse {
+    use crate::security_profile::{Forwarded, outcome_unknown, unknown};
+    if request.operation != KEYS_SECURITY_DOMAINS_REGISTER_OPERATION {
+        return route(request, relay);
+    }
+    let id = <[u8; 16]>::try_from(request.request_id.as_slice()).unwrap_or([0; 16]);
+    let (Some(hop), Some(fp), Some(scope)) = (
+        request.kms_admin.as_ref(),
+        request
+            .idempotency
+            .as_ref()
+            .and_then(dispatch::IdempotencyBinding::fingerprint),
+        namespace_of(&request),
+    ) else {
+        return problem(err::ERR_MALFORMED_MESSAGE, &request);
+    };
+    // Rule (SEAM-16 provider egress, CP-023 KMS hop): CP-023's own copy, kept only until the record forward
+    let assertion = Zeroizing::new(hop.authorization_assertion.clone());
+    let op_body = hop.op_body.clone();
+    match forward_wiped(
+        forward,
+        sdr_inner(&request, SDR_CHECK_OPERATION, &op_body, &assertion, 0),
+    ) {
+        Forwarded::Answered(r) if r.status == 204 => {}
+        Forwarded::Answered(r) => {
+            tracing::info!(
+                provider = "cp-023",
+                status = r.status,
+                "security domain registration answered by the check; the KMS is not asked"
+            );
+            return r;
+        }
+        Forwarded::NotSent | Forwarded::Unknown => {
+            return problem(err::ERR_DEPENDENCY_UNAVAILABLE, &request);
+        }
+    }
+    let kms = route(request.clone(), relay);
+    // the hop's own copy goes with the POST; CP-023's copy above is the forward's
+    if let Some(h) = request.kms_admin.as_mut() {
+        zeroize::Zeroize::zeroize(&mut h.authorization_assertion);
+    }
+    let ok = kms.status == 200
+        && KmsAdminResult::decode_body(&kms.body).is_ok_and(|r| r.status == kms::STATUS_OK);
+    if !ok {
+        return kms;
+    }
+    let Ok(result) = KmsAdminResult::decode_body(&kms.body) else {
+        return problem(err::ERR_DEPENDENCY_UNAVAILABLE, &request);
+    };
+    match forward_wiped(
+        forward,
+        sdr_inner(
+            &request,
+            SDR_RECORD_OPERATION,
+            &op_body,
+            &assertion,
+            result.audit_index,
+        ),
+    ) {
+        Forwarded::Answered(r) if r.status == 200 => {
+            // SEAM-17 INV-MGT-12: this key's registration carries this namespace's T1 audit row
+            if !r.audit_ref.is_empty()
+                && dispatch::check_route_audit(
+                    &r,
+                    scope.tenant.as_bytes(),
+                    scope.namespace.as_bytes(),
+                )
+                .is_err()
+            {
+                tracing::error!(
+                    provider = "cp-023",
+                    "security domain registration: the record's 200 names another audit row"
+                );
+                return unknown(&id, &fp);
+            }
+            r
+        }
+        // SEAM-20 INV-ERR-13: an unknown effect names the caller's own idempotency record
+        Forwarded::Answered(r) if outcome_unknown(&r) => unknown(&id, &fp),
+        Forwarded::Answered(r) => r,
+        Forwarded::NotSent => problem(err::ERR_DEPENDENCY_UNAVAILABLE, &request),
+        Forwarded::Unknown => {
+            tracing::warn!(
+                provider = "cp-023",
+                "security domain registration record forwarded with no answer"
+            );
+            unknown(&id, &fp)
         }
     }
 }

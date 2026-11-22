@@ -708,3 +708,196 @@ fn s414_the_endpoint_record_is_trusted_only_as_a_private_regular_file() {
         Err("not a regular file")
     );
 }
+
+/// (S4.10b2-1b) A relay double: counts posts and keeps their bodies; answers `answer`.
+struct CountingRelay {
+    posts: Mutex<Vec<Vec<u8>>>,
+    answer: Vec<u8>,
+}
+
+impl KmsRelay for CountingRelay {
+    fn post(&self, body: &[u8], _: Duration) -> Result<Vec<u8>, PostFailure> {
+        self.posts.lock().unwrap().push(body.to_vec());
+        Ok(self.answer.clone())
+    }
+}
+
+fn kms_result(status: u32, audit_index: u64) -> Vec<u8> {
+    KmsAdminResult {
+        status,
+        body: Vec::new(),
+        approval_id: Vec::new(),
+        audit_index,
+        detail: if status == STATUS_OK {
+            String::new()
+        } else {
+            "KMS_SEALED".into()
+        },
+    }
+    .encode_body()
+    .unwrap()
+    .to_vec()
+}
+
+/// (S4.10b2-1b) A metadata-forward double: records each inner request; answers the check with `check` and the record
+/// with `record`.
+struct Scripted {
+    seen: Mutex<Vec<DispatchRequest>>,
+    check: (u32, Vec<u8>),
+    record: (u32, Vec<u8>),
+}
+
+impl crate::security_profile::MetadataForward for Scripted {
+    fn forward(&self, inner: &DispatchRequest) -> crate::security_profile::Forwarded {
+        self.seen.lock().unwrap().push(inner.clone());
+        let (status, body) = if inner.operation == SDR_CHECK_OPERATION {
+            self.check.clone()
+        } else {
+            self.record.clone()
+        };
+        crate::security_profile::Forwarded::Answered(DispatchResponse {
+            status,
+            body,
+            etag_revision: None,
+            audit_ref: Vec::new(),
+        })
+    }
+}
+
+fn register() -> DispatchRequest {
+    keyed(
+        KEYS_SECURITY_DOMAINS_REGISTER_OPERATION,
+        kms::OP_REGISTER_SECURITY_DOMAIN,
+        &[0x4b; 8],
+    )
+}
+
+fn scripted(check: u32, record: u32) -> Scripted {
+    Scripted {
+        seen: Mutex::new(Vec::new()),
+        check: (check, b"{\"changed\":false}".to_vec()),
+        record: (record, b"{\"changed\":false}".to_vec()),
+    }
+}
+
+/// (nv-stx3's SEAM-17 ruling Q5 (b), condition 1; condition 2) DENY-before-KMS: a check answering 409 (a different
+/// record), or 200 (an identical record, or the same key's first answer), is final: the KMS is never asked and nothing
+/// is recorded. The check carries the open dispatch's fields 4, 9 and 14 and request ID byte for byte, and the forward
+/// body names the op body and assertion with no KMS audit index.
+#[test]
+fn s410b2_1b_a_conflict_or_identical_check_answers_before_the_kms_is_asked() {
+    for status in [409, 200] {
+        let relay = CountingRelay {
+            posts: Mutex::new(Vec::new()),
+            answer: kms_result(STATUS_OK, 9),
+        };
+        let fwd = scripted(status, 200);
+        let rq = register();
+        let r = route_forwarded(rq.clone(), &relay, &fwd);
+        assert_eq!(r.status, status);
+        assert!(
+            relay.posts.lock().unwrap().is_empty(),
+            "the KMS is never asked"
+        );
+        let seen = fwd.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "the check only");
+        let c = &seen[0];
+        assert_eq!(c.operation, SDR_CHECK_OPERATION);
+        assert_eq!(
+            (
+                &c.principal,
+                &c.idempotency,
+                c.principal_state_generation,
+                &c.request_id
+            ),
+            (
+                &rq.principal,
+                &rq.idempotency,
+                rq.principal_state_generation,
+                &rq.request_id
+            )
+        );
+        assert!(
+            c.kms_admin.is_none(),
+            "a nested request never carries field 15"
+        );
+        let f = nv_stx_metadata::records::security_domain_registration::decode_forward(&c.body)
+            .unwrap();
+        assert_eq!(
+            (f.op_body, f.assertion, f.kms_audit_index),
+            (op_body(), ASSERTION.to_vec(), 0)
+        );
+    }
+}
+
+/// ALLOW: an absent record (204) posts once under the key's request ID, then forwards the record once with the KMS
+/// audit index and answers storage's 200. DENY: a KMS refusal is answered unchanged and nothing is recorded.
+#[test]
+fn s410b2_1b_status_ok_records_once_and_a_kms_refusal_records_nothing() {
+    let relay = CountingRelay {
+        posts: Mutex::new(Vec::new()),
+        answer: kms_result(STATUS_OK, 41),
+    };
+    let fwd = scripted(204, 200);
+    let r = route_forwarded(register(), &relay, &fwd);
+    assert_eq!(r.status, 200);
+    let posts = relay.posts.lock().unwrap();
+    assert_eq!(posts.len(), 1);
+    let sent = KmsAdminRequest::decode_body(&posts[0]).unwrap();
+    assert_eq!(sent.op, kms::OP_REGISTER_SECURITY_DOMAIN);
+    assert_eq!(Some(sent.request_id), kms_request_id(&register()));
+    let seen = fwd.seen.lock().unwrap();
+    assert_eq!(
+        seen.iter()
+            .map(|s| s.operation.as_str())
+            .collect::<Vec<_>>(),
+        [SDR_CHECK_OPERATION, SDR_RECORD_OPERATION]
+    );
+    let f = nv_stx_metadata::records::security_domain_registration::decode_forward(&seen[1].body)
+        .unwrap();
+    assert_eq!((f.assertion, f.kms_audit_index), (ASSERTION.to_vec(), 41));
+    let refusing = CountingRelay {
+        posts: Mutex::new(Vec::new()),
+        answer: kms_result(kms::STATUS_REFUSED, 0),
+    };
+    let fwd = scripted(204, 200);
+    let r = route_forwarded(register(), &refusing, &fwd);
+    assert_eq!(r.status, 200, "the KMS's refusal, unchanged");
+    assert_eq!(
+        KmsAdminResult::decode_body(&r.body).unwrap().status,
+        kms::STATUS_REFUSED
+    );
+    assert_eq!(
+        fwd.seen.lock().unwrap().len(),
+        1,
+        "the check only: nothing recorded"
+    );
+}
+
+/// (nv-stx3's failure order) KMS ok then the record write fails: the route answers the MD error; the retry with the
+/// same key posts the SAME KMS request ID (the KMS replays 0x0201 from RequestDedup) and records.
+#[test]
+fn s410b2_1b_an_md_failure_after_the_kms_is_answered_and_the_retry_replays_0x0201() {
+    let relay = CountingRelay {
+        posts: Mutex::new(Vec::new()),
+        answer: kms_result(STATUS_OK, 41),
+    };
+    let failing = Scripted {
+        seen: Mutex::new(Vec::new()),
+        check: (204, Vec::new()),
+        record: (503, b"{\"code\":\"dependency_unavailable\"}".to_vec()),
+    };
+    assert_eq!(route_forwarded(register(), &relay, &failing).status, 503);
+    let fwd = scripted(204, 200);
+    assert_eq!(route_forwarded(register(), &relay, &fwd).status, 200);
+    let posts = relay.posts.lock().unwrap();
+    assert_eq!(posts.len(), 2);
+    let ids: Vec<_> = posts
+        .iter()
+        .map(|p| KmsAdminRequest::decode_body(p).unwrap().request_id)
+        .collect();
+    assert_eq!(
+        ids[0], ids[1],
+        "the same KMS request: RequestDedup replays it"
+    );
+}
