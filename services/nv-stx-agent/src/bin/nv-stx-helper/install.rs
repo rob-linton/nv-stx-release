@@ -82,6 +82,18 @@
 //!    of step 7b so the accounts it names exist. `unit_control.rs` re-checks and re-applies the active release's file
 //!    before each start of the role unit, against the same entry of that release's pinned manifest
 //!    ([`active_role_tmpfiles`]), since `/run` is empty after a reboot;
+//!
+//!    7d. (S4.23 T2 P3; SEAM-19 §3.5 OD-DEP-06; the XO's q134) a storage release (data-service, `units[]` exactly
+//!    `nv-stx-storage.service`) that lists anything under `role-files/` must list exactly the compiled
+//!    `role_files::STORAGE_ROLE_FILES` rows, each at its row's mode, size and SHA-256, and its staged tree may hold
+//!    nothing else there; checked from the manifest and the staged tree before step 3, so a refusal writes nothing.
+//!    After step 6 (and 7b, 7c) the installed copies are held to the compiled bytes, and only then the helper writes its
+//!    own compiled bytes (never the release's) to each row's fixed destination: the role unit and worker units below
+//!    `/usr/local/lib/systemd/system/` and the polkit rule below `/usr/share/polkit-1/rules.d/`, root 0444, the slots'
+//!    userdb generator below `/usr/lib/nv-stx/storage/libexec/`, root 0755 (temporary file, `fsync`, `fchmod`,
+//!    rename, directory `fsync`; missing parents root 0755). The caller then runs one `systemctl daemon-reload`;
+//!    nothing is enabled or started. A storage release listing nothing there, and every other release, writes none of
+//!    these destinations;
 //! 8. (S4.28 R2b, XO q134) then, for an instance whose compiled row has a `credential_dir`, the caller resolves the
 //!    account it just applied from `/etc/passwd` and `/etc/group` and [`credential_dir`] makes the directory 0700
 //!    owned by that account. This is the first point where the account certainly exists (it comes only with the
@@ -195,6 +207,7 @@ use rustix::io::Errno;
 use crate::fsview;
 use crate::queue::{self, Refusal, errno};
 use crate::release::CARD_STATE;
+use crate::role_files::{self, RELEASE_ROLE_FILES};
 use crate::unit_control::RoleUnit;
 
 /// The agent's staged trees, relative to `/` (SEAM-19 §3.9).
@@ -875,7 +888,11 @@ fn remove_named(parent: &OwnedFd, name: &str) -> Result<(), Errno> {
     remove_tree(parent, &c, 0)
 }
 
-fn chown_root(fd: &impl std::os::fd::AsFd, o: &Owners, what: &str) -> Result<(), Refusal> {
+pub(crate) fn chown_root(
+    fd: &impl std::os::fd::AsFd,
+    o: &Owners,
+    what: &str,
+) -> Result<(), Refusal> {
     fchown(
         fd,
         Some(Uid::from_raw(o.root_uid)),
@@ -1020,6 +1037,9 @@ pub(crate) struct Installed {
     /// Step 7c: whether the installed data-service release carries a checked [`RELEASE_ROLE_TMPFILES`] fragment, which
     /// the caller applies after the role account.
     pub(crate) role_tmpfiles: bool,
+    /// Step 7d: whether storage's role files ([`role_files::STORAGE_ROLE_FILES`]) were checked and written to their
+    /// destinations, after which the caller runs one `systemctl daemon-reload`.
+    pub(crate) role_files: bool,
 }
 
 /// The one account a release's fragment may declare, derived from the verified manifest and the compiled tables.
@@ -1255,6 +1275,39 @@ fn no_unlisted_staged_tmpfiles(root: &OwnedFd, m: &PinnedManifest) -> Result<(),
     }
 }
 
+/// Step 7d's staged half (module doc; [`role_files`]), for a storage release only, before anything is written: nothing
+/// sits under the staged tree's [`RELEASE_ROLE_FILES`] but the rows its manifest lists (`listed`: every row, from
+/// [`role_files::listed`]), and nothing at all when it lists none. No staged tree is no refusal here, as in
+/// [`no_unlisted_staged_tmpfiles`].
+fn no_unlisted_staged_role_files(
+    root: &OwnedFd,
+    m: &PinnedManifest,
+    listed: bool,
+) -> Result<(), Refusal> {
+    if !role_files::storage_release(m) {
+        return Ok(());
+    }
+    let staged = staged_dir(root)?;
+    let tree = match fsview::open_dir(&staged, &m.digest().to_string()) {
+        Ok(t) => t,
+        Err(Errno::NOENT) => return Ok(()),
+        Err(e) => return Err(staged_err("the staged tree", e)),
+    };
+    let what = format!("the staged {RELEASE_ROLE_FILES}");
+    // SEAM-19 OD-DEP-06: an unlisted file under the prefix refuses the release, never ignored
+    match fsview::open_dir(&tree, RELEASE_ROLE_FILES) {
+        Err(Errno::NOENT) => Ok(()),
+        Ok(dir) if listed => role_files::only_rows(&dir, &what),
+        Ok(_) => Err(Refusal::refused(format!(
+            "{what} is present but the release's manifest lists no role file"
+        ))),
+        Err(Errno::NOTDIR) => Err(Refusal::refused(format!(
+            "{what} is not a directory of the listed role files"
+        ))),
+        Err(e) => Err(staged_err(&what, e)),
+    }
+}
+
 /// The role start's half of step 7c (nv-stx3's ruling Q4 and the exact-match ruling): the active release `release` of
 /// `row`'s role unit (the release `roles/<role>/active` names, which the caller resolved) re-checked against the same
 /// manifest entry InstallRelease used, every time: its installed [`RELEASE_MANIFEST`] (root-owned, no symlink) must
@@ -1323,6 +1376,9 @@ pub(crate) fn install_release(
     if tmpfiles.is_none() {
         no_unlisted_staged_tmpfiles(root, &m)?;
     }
+    // step 7d: storage's role files, checked from the manifest and the staged tree before anything is written
+    let role_files = role_files::listed(&m)?;
+    no_unlisted_staged_role_files(root, &m, role_files)?;
     if m.kind() == ArtifactKind::ThirdPartyRuntime {
         third_party_rules(root, &m, o)?;
     }
@@ -1346,6 +1402,7 @@ pub(crate) fn install_release(
             sysusers: None,
             role_sysusers: None,
             role_tmpfiles: false,
+            role_files: false,
         });
     }
     let name = hex(&artifact.0);
@@ -1366,6 +1423,16 @@ pub(crate) fn install_release(
     let tree = openat(&releases, name.as_str(), dir_flags(), Mode::empty())
         .map_err(|e| errno(&dest.shown, e))?;
     let role_tmpfiles = check_role_tmpfiles(&tree, &dest.shown, tmpfiles, o.root_uid)?;
+    if role_files {
+        // step 7d: the installed copies are the compiled bytes; then, every check above passed, the helper's own
+        // compiled bytes go to their fixed destinations (the caller reloads systemd once)
+        role_files::check_installed(&tree, &dest.shown, o.root_uid)?;
+        role_files::write_destinations(root, o)?;
+        detail.push_str(&format!(
+            "; storage's {} role files written",
+            role_files::STORAGE_ROLE_FILES.len()
+        ));
+    }
     // Rule (SEAM-19 ruling of 20 Nov 2026, nv-stx3, amendment C): a reinstalled plugin release is withdrawn no more,
     // and only once its tree verified (install_tree's Ok); a crash before this unlink leaves it withdrawn
     if m.kind() == ArtifactKind::Plugin && crate::withdraw::clear_marker(&state, o, &name)? {
@@ -1376,6 +1443,7 @@ pub(crate) fn install_release(
         sysusers: account.map(|a| a.instance),
         role_sysusers: role_row.map(|r| r.account),
         role_tmpfiles,
+        role_files,
     })
 }
 

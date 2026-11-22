@@ -2172,7 +2172,13 @@ fn act(
         }
         HelperAction::InstallRelease { artifact } => {
             epoch_current(req, journal)?;
-            let done = install::install_release(&h.root, &owners, artifact, ports)?;
+            let mut done = install::install_release(&h.root, &owners, artifact, ports)?;
+            if done.role_files {
+                // SEAM-19 OD-DEP-06: (§3.5, step 7d) install.rs wrote storage's checked role files; systemd loads them
+                // with exactly one daemon-reload, and nothing is enabled or started
+                ran(sys.run(Call::DaemonReload), Call::DaemonReload)?;
+                done.detail.push_str("; systemd reloaded");
+            }
             if done.role_sysusers.is_some() || done.role_tmpfiles {
                 // install.rs checked both role fragments (steps 7b, 7c) before either is applied here
                 let mut detail = done.detail;
