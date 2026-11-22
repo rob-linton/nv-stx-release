@@ -291,6 +291,9 @@ pub(crate) struct Script {
     /// With [`Script::responder`]: the EVENT bodies sent on a request's stream, each with a credit of the acceptor's
     /// machine, before the responder's RESPONSE (an EXEC GET's `Accepted`, windows and `StreamEnd`).
     pub(crate) events: Option<EventsFor>,
+    /// (S4.32 S3b) With [`Script::events`]: once this many EVENTs have been sent in all, the acceptor closes the
+    /// connection at once, with no further frame (storage lost mid-stream: the lb's session ends under the stream).
+    pub(crate) cut_after_events: Option<u32>,
     /// (S4.6 slice 3b) With [`Script::policy_state`], storage also offers bit 21 `meta.list-versions`, as a META host
     /// does; off, it is an older storage that would answer a versions request with a head page.
     pub(crate) list_versions: bool,
@@ -360,6 +363,7 @@ impl Script {
             exec_offer: false,
             reserve_inline: false,
             events: None,
+            cut_after_events: None,
             list_versions: true,
             resolve_pin: true,
             delete_version: true,
@@ -1292,6 +1296,10 @@ fn meta(
                     }
                     send_live(sock, machine, FrameType::Event, 0, id, &ev);
                     r.events_sent += 1;
+                    // S4.32 S3b: storage lost mid-stream (the connection closes when the acceptor returns)
+                    if s.cut_after_events == Some(r.events_sent) {
+                        return;
+                    }
                 }
                 let body = respond(&r.meta[n], n);
                 send_live(sock, machine, FrameType::Response, END_STREAM, id, &body);
