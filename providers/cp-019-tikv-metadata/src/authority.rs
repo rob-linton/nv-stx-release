@@ -6345,6 +6345,11 @@ impl GuardedTxn for TikvTxn<'_> {
                 return Err(self.abort(e).await);
             }
         }
+        // SEAM-03 INV-MD-02: (S4.32 S6r PR C, nv-stx-6e's L1) the purpose's commit-time check, marker or not: a
+        // self-marked commit never reaches `marker` above
+        if let Err(e) = self.gate.at_commit() {
+            return Err(self.abort(e).await);
+        }
         // (P9 9b-1) a self-marked scope (the ClusterBootstrap latch) is its own reconcile identity: the row it writes
         // records this CommitId, so an undetermined commit is ambiguous under it and settled by reading that row. A
         // group's undetermined commit is reported under its first member's CommitId; every member is settled by its own

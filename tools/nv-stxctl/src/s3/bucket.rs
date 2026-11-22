@@ -68,8 +68,8 @@ use rustls::pki_types::ServerName;
 
 use super::{
     Answer, Credentials, REGION, SERVICE, ToSign, USER_AGENT, amz_date, canonical_query,
-    client_config, endpoint, exchange_capped, load_credentials_from, refused_exit, s3_code,
-    sha256_hex, sign_v4, uri_encode,
+    client_config, endpoint, exchange_capped, lex_verb, load_credentials_from, refused_exit,
+    s3_code, sha256_hex, sign_v4, uri_encode,
 };
 use crate::remote::{EXIT_INTERNAL, EXIT_USAGE, OwnerCheck, transport_exit};
 use crate::secrets::SecretSource;
@@ -295,37 +295,7 @@ impl Verb {
             Self::LimitsApply => "bucket limits apply",
         }
     }
-
-    /// The options this verb owns, each taking a value.
-    fn own(self) -> &'static [&'static str] {
-        match self {
-            Self::PolicyPut => &["--file"],
-            Self::VersioningPut => &["--status"],
-            Self::ObjectLockPut => &["--mode", "--days", "--years"],
-            Self::LimitsPut => &["--file", "--if-match"],
-            Self::LimitsApply => &["--file"],
-            _ => &[],
-        }
-    }
-
-    /// The switches this verb owns (no value).
-    fn switches(self) -> &'static [&'static str] {
-        match self {
-            Self::Create => &["--object-lock"],
-            Self::LimitsApply => &["--dry-run"],
-            _ => &[],
-        }
-    }
 }
-
-const COMMON: [&str; 6] = [
-    "--endpoint",
-    "--sni",
-    "--ca",
-    "--credentials",
-    "--credentials-ssm",
-    "--output",
-];
 
 /// A canonical decimal (no sign, no leading zero but `0` itself) that fits a `u64`.
 fn canonical_u64(s: &str) -> Option<u64> {
@@ -382,37 +352,17 @@ pub(crate) fn parse_argv_with(argv: &[&str], helper: Option<&Path>) -> Result<Bu
         }
     };
     let label = verb.label();
-    let mut flags: Vec<(&str, Option<&str>)> = Vec::new();
-    let mut bucket: Option<&str> = None;
-    let mut it = rest.iter();
-    while let Some(&tok) = it.next() {
-        if tok.starts_with("--") {
-            let switch = verb.switches().contains(&tok);
-            if !switch && !verb.own().contains(&tok) && !COMMON.contains(&tok) {
-                return Err(format!("{label}: unknown argument {tok}"));
-            }
-            if flags.iter().any(|(f, _)| *f == tok) {
-                return Err(format!("{label}: {tok} given twice"));
-            }
-            let value = if switch {
-                None
-            } else {
-                Some(
-                    *it.next()
-                        .ok_or_else(|| format!("{label}: {tok} needs a value"))?,
-                )
-            };
-            flags.push((tok, value));
-        } else if verb == Verb::List {
-            return Err(format!("{label}: takes no bucket name"));
-        } else if bucket.is_some() {
-            return Err(format!("{label}: takes one bucket name"));
-        } else {
-            bucket = Some(tok);
-        }
-    }
-    let find = |f: &str| flags.iter().find(|(n, _)| *n == f).and_then(|(_, v)| *v);
-    let has = |f: &str| flags.iter().any(|(n, _)| *n == f);
+    // S2.19 slice 1c: exactly the flags the verb's row declares, in its shapes
+    let lx = lex_verb(&argv[..argv.len() - rest.len()], rest, label)?;
+    let bucket = match (verb, lx.words.as_slice()) {
+        (Verb::List, []) => None,
+        (Verb::List, _) => return Err(format!("{label}: takes no bucket name")),
+        (_, []) => None,
+        (_, [b]) => Some(*b),
+        (_, _) => return Err(format!("{label}: takes one bucket name")),
+    };
+    let find = |f: &str| lx.declares(f).then(|| lx.one(f)).flatten();
+    let has = |f: &str| lx.declares(f) && lx.on(f);
     let get = |f: &str| find(f).ok_or_else(|| format!("{label}: {f} is required"));
     let (host, port) = endpoint(get("--endpoint")?)
         .ok_or_else(|| format!("{label}: --endpoint must be <host>:<port>"))?;
