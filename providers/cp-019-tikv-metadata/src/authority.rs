@@ -4719,6 +4719,8 @@ impl MetadataAuthority for TikvAuthority {
         }
         // S6.25 (F) D3: the gate exists before the transaction does (no write is declared up front, so begin admits)
         let gate = ScopeGate::new(scope)?;
+        // SEAM-03 INV-MD-02: (S4.18 T5-1b, nv-stx's C2) an export-read scope opens only a read-only transaction
+        gate.admit_txn(&opts)?;
         let t = Instant::now();
         // SEAM-03 INV-MD-21: in the broker lease's active set before the start timestamp is requested
         let active = self.gc_enter()?;

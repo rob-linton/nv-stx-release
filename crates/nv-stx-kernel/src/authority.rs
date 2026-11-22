@@ -214,6 +214,13 @@ pub mod op {
     /// `0x26` rows). A request (`mint_request_context`) or a claim (`revalidate`) naming it is refused. Equal to
     /// `nv-stx-metadata`'s `OP_KEY_REWRAP`.
     pub const KEY_REWRAP: OperationCode = OperationCode(0x7F04);
+    /// (S4.18 T5-1b; SEAM-14 owner nv-stx7's OK of 21 November 2026, C1-C7, pilot allocation; 0x7F01-0x7F04 are taken)
+    /// internal, no `S3OperationId`; SEAM-07 §3.9 row owed in the docs PR. The operation of
+    /// `mint_export_read_context` only, its one minter: a namespace export's read of one current object version of the
+    /// context's bucket through the GET engine. A request (`mint_request_context`) or a claim (`revalidate`) naming it is
+    /// refused; `nv-stx-metadata` opens only its read-only `ObjectIo` request scope for it, and every object-io write,
+    /// delete and publication path refuses it. Equal to `nv-stx-metadata`'s `OP_EXPORT_READ`.
+    pub const EXPORT_READ: OperationCode = OperationCode(0x7F05);
 }
 
 /// What authentication and the credential binding established for one request: the namespace the credential and the
@@ -464,10 +471,13 @@ pub fn mint_request_context(
     // `mint_scrub_open_context`
     // SEAM-14 INV-AUZ-13: (S4.3, nv-stx7's condition 3) nor the key-rewrap operation, whose one minter is
     // `mint_rewrap_context`
+    // SEAM-14 INV-AUZ-13: (S4.18 T5-1b, nv-stx7's C6) nor the export-read operation, whose one minter is
+    // `mint_export_read_context`
     if req.operation == op::PARITY_SCRUB
         || req.operation == op::AUDIT_SEAL
         || req.operation == op::SCRUB_OPEN
         || req.operation == op::KEY_REWRAP
+        || req.operation == op::EXPORT_READ
     {
         return Err(DomainError::ScopeMismatch);
     }
@@ -1188,10 +1198,13 @@ pub fn revalidate(
     // `mint_scrub_open_context` on the node that scrubs, so a claim naming it is refused
     // SEAM-14 INV-AUZ-13: (S4.3, nv-stx7's condition 3) likewise the key-rewrap operation, minted only by
     // `mint_rewrap_context` on the node that runs the step
+    // SEAM-14 INV-AUZ-13: (S4.18 T5-1b, nv-stx7's C6) likewise the export-read operation, minted only by
+    // `mint_export_read_context` on the node that runs the export
     if claim.operation == op::PARITY_SCRUB
         || claim.operation == op::AUDIT_SEAL
         || claim.operation == op::SCRUB_OPEN
         || claim.operation == op::KEY_REWRAP
+        || claim.operation == op::EXPORT_READ
     {
         return Err(DomainError::ScopeMismatch);
     }
@@ -1421,7 +1434,11 @@ pub fn mint_scrub_context(
 /// storage instance whose admission names it, admitted now at that admission; the namespace is `Active` in the live
 /// view; and the principal is this instance's own admitted identity, kind `ServiceIdentity`, under `cluster`'s
 /// authority (never a node's), homed in the scope's tenant.
-#[cfg(any(feature = "recovery-mint", feature = "scrub-open-mint"))]
+#[cfg(any(
+    feature = "recovery-mint",
+    feature = "scrub-open-mint",
+    feature = "export-read-mint"
+))]
 fn scrub_authority(
     live: &dyn LiveAuthority,
     local: &LocalService,
@@ -1509,6 +1526,103 @@ pub fn mint_scrub_open_context(
             storage_format: ns.storage_format,
             principal,
             operation: op::SCRUB_OPEN,
+            access: AccessClass::Read,
+            bucket: Some(bucket),
+            object: None,
+            authorized_range: None,
+            fencing: FencingRef {
+                namespace_epoch: ns.namespace_epoch,
+                writer: None,
+                placement: None,
+            },
+            admission: local.admission,
+            deadline,
+        },
+    )?;
+    Ok(Arc::new(ctx))
+}
+
+/// (S4.18 T5-1b) The longest deadline an export-read context may carry: one object's read, never an export's.
+#[cfg(feature = "export-read-mint")]
+pub const EXPORT_READ_MAX_DEADLINE: core::time::Duration = core::time::Duration::from_secs(30);
+
+/// S4.18 T5-1b (SEAM-14 owner nv-stx7's OK of 21 November 2026, C1-C7; SEAM-03 owner nv-stx's OK, C1-C6; kernel feature
+/// `export-read-mint`, enabled only by nv-stx-storage's data path and called only from its export product,
+/// `src/recovery_methods/export/product.rs`): the context a held namespace export reads ONE current object version of
+/// `bucket` under, through the object-io GET engine. Its only minter (C6): `mint_request_context` and `revalidate`
+/// refuse [`op::EXPORT_READ`]. Every value comes from the live view or this instance's own admission, exactly as for
+/// [`mint_scrub_open_context`] (admitted storage at its live admission, `StaleGeneration`, an `Active` namespace, this
+/// instance's own identity, kind `ServiceIdentity`, under the cluster's authority, INV-AUZ-13), plus the bucket context
+/// the live view answers for a bucket this namespace owns (never another's, INV-DM-18, C5). The operation is
+/// [`op::EXPORT_READ`], access `Read` (C3), with no endpoint, object, range, writer fence or placement pin. The caller
+/// draws a fresh `request_id` per object, and `deadline` is bounded by [`EXPORT_READ_MAX_DEADLINE`] (C5). It is a
+/// kernel-internal context: no authorization, bucket policy, grant or capability decision is taken on it (C3); it opens
+/// only the read-only `ObjectIo` metadata scope, every object-io write, delete and publication path refuses it, and
+/// CP-011's opener refuses it before any key call (C1: an encrypted record is never opened under it).
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): as [`mint_scrub_open_context`]; a bucket the namespace does not own or the live view
+///   does not know; a deadline already passed or further than [`EXPORT_READ_MAX_DEADLINE`].
+/// - `StaleGeneration`: this instance's admission is not the live one.
+///
+/// Each refusal is logged (C7: `tracing::warn!` with the namespace and `request_id`, never a key).
+// SEAM-02 INV-DM-09: an export-read context takes its authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-13: the cluster's authority, never a node's, at namespace scope
+#[cfg(feature = "export-read-mint")]
+pub fn mint_export_read_context(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    scope: NamespaceScope,
+    cluster: ClusterId,
+    bucket: BucketId,
+    request_id: RequestId,
+    deadline: Deadline,
+) -> Result<Arc<RequestContext>, DomainError> {
+    let minted = export_read_context(live, local, scope, cluster, bucket, request_id, deadline);
+    if let Err(e) = &minted {
+        // SEAM-14 INV-AUZ-13: (nv-stx7's C7) every refused mint is audited by namespace and request, never by key
+        tracing::warn!(
+            namespace = ?scope.namespace,
+            request_id = ?request_id,
+            error = ?e,
+            "kernel: export-read context refused"
+        );
+    }
+    minted
+}
+
+#[cfg(feature = "export-read-mint")]
+fn export_read_context(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    scope: NamespaceScope,
+    cluster: ClusterId,
+    bucket: BucketId,
+    request_id: RequestId,
+    deadline: Deadline,
+) -> Result<Arc<RequestContext>, DomainError> {
+    // SEAM-14 INV-AUZ-13: (nv-stx7's C5) a bounded deadline per object, never a standing context, and never one passed
+    match deadline.remaining(std::time::Instant::now()) {
+        Some(left) if left <= EXPORT_READ_MAX_DEADLINE => {}
+        _ => return Err(DomainError::ScopeMismatch),
+    }
+    let (ns, principal) = scrub_authority(live, local, scope, cluster)?;
+    // SEAM-02 INV-DM-18: (nv-stx7's C5) the live view answers only a bucket this namespace owns
+    let bucket = live
+        .bucket(&scope, bucket)
+        .ok_or(DomainError::ScopeMismatch)?;
+    let ctx = RequestContext::mint(
+        &SEAL,
+        RequestContextParts {
+            request_id,
+            issuer: local.issuer,
+            scope,
+            endpoint: None,
+            profile: ns.profile,
+            policy_generation: ns.policy_generation,
+            storage_format: ns.storage_format,
+            principal,
+            operation: op::EXPORT_READ,
             access: AccessClass::Read,
             bucket: Some(bucket),
             object: None,
@@ -4207,7 +4321,8 @@ mod tests {
             feature = "installation-admin-mint",
             feature = "audit-seal-mint",
             feature = "scrub-open-mint",
-            feature = "retire-census-mint"
+            feature = "retire-census-mint",
+            feature = "export-read-mint"
         ))]
         fn storage_live() -> Live {
             let mut l = live();
@@ -4898,6 +5013,204 @@ mod tests {
             // PRESERVE
             assert!(scrub_open(&l, &local(), ns(2), 20, deadline()).is_ok());
             assert!(scrub_open(&other_ns, &local(), ns(3), 21, deadline()).is_ok());
+            assert!(mint_request_context(&authority(2, 1), &local(), parts(2)).is_ok());
+            assert!(check(&claim(), &peer(), &live()).is_ok());
+        }
+
+        /// S4.18 T5-1b: the export-read mint on the same live view, for this instance's cluster and bucket `bucket`.
+        #[cfg(feature = "export-read-mint")]
+        fn export_read(
+            l: &Live,
+            local: &LocalService,
+            scope: NamespaceScope,
+            bucket: u8,
+            deadline: Deadline,
+        ) -> Result<Arc<RequestContext>, DomainError> {
+            mint_export_read_context(
+                l,
+                local,
+                scope,
+                ClusterId::from_bytes([18; 16]).unwrap(),
+                BucketId::from_bytes([bucket; 16]).unwrap(),
+                RequestId::from_bytes([64; 16]).unwrap(),
+                deadline,
+            )
+        }
+
+        /// S4.18 T5-1b ALLOW (SEAM-14 owner nv-stx7's C3, C5; SEAM-03 owner nv-stx's C1, C4): an admitted storage
+        /// instance mints an export-read context for its Active namespace's own bucket: the operation is EXPORT_READ
+        /// (0x7F05, no SEAM-07 code, equal to metadata's OP_EXPORT_READ), access Read, the bucket context the live view's,
+        /// the principal this instance's admitted identity (ServiceIdentity) under the cluster's authority, no endpoint,
+        /// object, range or fence. It opens the ObjectIo request scope (the GET engine's) and the store's gate admits it;
+        /// its maintenance scope (GcPlanning) opens no gate.
+        #[cfg(feature = "export-read-mint")]
+        #[test]
+        fn s418_t51b_export_read_context_is_this_instances_identity_bound_to_the_namespaces_own_bucket()
+         {
+            use nv_stx_metadata::authority::{MetadataScope, OP_EXPORT_READ, ScopePurpose};
+            use nv_stx_metadata::scope_gate::ScopeGate;
+            // independent oracle: the pilot allocation written as a literal; no S3 operation has it, nor 0x7F01-0x7F04
+            assert_eq!(op::EXPORT_READ, OperationCode(0x7F05));
+            assert_eq!(op::EXPORT_READ, OP_EXPORT_READ);
+            for other in [
+                op::PARITY_SCRUB,
+                op::AUDIT_SEAL,
+                op::SCRUB_OPEN,
+                op::KEY_REWRAP,
+            ] {
+                assert_ne!(op::EXPORT_READ, other);
+            }
+            assert!(nv_stx_s3::op::S3OperationId::from_code(0x7F05).is_none());
+            let ctx = export_read(&storage_live(), &local(), ns(2), 20, deadline()).unwrap();
+            assert_eq!(*ctx.scope(), ns(2));
+            assert_eq!(ctx.operation(), op::EXPORT_READ);
+            assert_eq!(ctx.access(), AccessClass::Read);
+            assert_eq!(ctx.bucket(), Some(&owned_bucket(2, 20).context));
+            let p = ctx.principal();
+            assert_eq!(p.kind, PrincipalKind::ServiceIdentity);
+            assert_eq!(
+                *p.principal.as_bytes(),
+                *local().admission.admission.as_bytes()
+            );
+            assert_eq!(p.home, PrincipalHome::Tenant(ns(2).tenant));
+            assert_eq!(
+                p.authority,
+                AuthorityScope::Cluster(ClusterId::from_bytes([18; 16]).unwrap())
+            );
+            assert!(ctx.object().is_none() && ctx.endpoint().is_none());
+            assert!(ctx.authorized_range().is_none());
+            assert!(ctx.fencing().writer.is_none() && ctx.fencing().placement.is_none());
+            let s = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
+            assert_eq!(s.operation(), Some(op::EXPORT_READ));
+            assert!(ScopeGate::new(&s).is_ok(), "the GET engine's scope opens");
+            let m = MetadataScope::for_maintenance(&ctx, deadline());
+            assert_eq!(
+                ScopeGate::new(&m).unwrap_err().code(),
+                nv_stx_errors::md::MD_SCOPE_VIOLATION,
+                "an export-read context opens no maintenance gate"
+            );
+        }
+
+        /// S4.18 T5-1b DENY (nv-stx7's C5, C6): a bucket the namespace does not own (namespace 2 naming namespace 3's
+        /// bucket), a bucket unknown to the live view, a deadline past EXPORT_READ_MAX_DEADLINE or already passed,
+        /// another tenant's namespace, an inactive namespace, a stale or absent admission and an lb mint nothing; and a
+        /// request or a claim naming EXPORT_READ is refused. PRESERVE on the same fixtures: the namespace's own bucket at
+        /// exactly the bound, and the request parts and claim with their own operations.
+        #[cfg(feature = "export-read-mint")]
+        #[test]
+        fn s418_t51b_export_read_context_is_refused_outside_its_namespace_bucket_and_deadline() {
+            let l = storage_live();
+            let mut other_ns = l.clone();
+            other_ns
+                .namespaces
+                .insert(ns(3), *l.namespaces.get(&ns(2)).unwrap());
+            other_ns.buckets.insert(
+                (ns(3), owned_bucket(3, 21).scope.bucket),
+                owned_bucket(3, 21).context,
+            );
+            let deny = |r: Result<Arc<RequestContext>, DomainError>, want, what: &str| {
+                assert_eq!(r.unwrap_err(), want, "{what}");
+            };
+            let mismatch = DomainError::ScopeMismatch;
+            deny(
+                export_read(&other_ns, &local(), ns(2), 21, deadline()),
+                mismatch,
+                "another namespace's bucket",
+            );
+            deny(
+                export_read(&l, &local(), ns(2), 22, deadline()),
+                mismatch,
+                "a bucket the live view does not know",
+            );
+            let now = Instant::now();
+            deny(
+                export_read(
+                    &l,
+                    &local(),
+                    ns(2),
+                    20,
+                    Deadline::after(now, EXPORT_READ_MAX_DEADLINE + Duration::from_secs(1)),
+                ),
+                mismatch,
+                "a deadline past the 30 s bound",
+            );
+            deny(
+                export_read(
+                    &l,
+                    &local(),
+                    ns(2),
+                    20,
+                    Deadline::after(now, Duration::ZERO),
+                ),
+                mismatch,
+                "a deadline already passed",
+            );
+            let other_tenant = NamespaceScope {
+                tenant: TenantId::from_bytes([2; 16]).unwrap(),
+                namespace: ns(2).namespace,
+            };
+            deny(
+                export_read(&l, &local(), other_tenant, 20, deadline()),
+                mismatch,
+                "another tenant's namespace of the same ID",
+            );
+            let mut inactive = l.clone();
+            inactive.namespaces.remove(&ns(2));
+            deny(
+                export_read(&inactive, &local(), ns(2), 20, deadline()),
+                mismatch,
+                "an inactive namespace",
+            );
+            let mut stale = l.clone();
+            let mut a = local().admission;
+            a.generation = AdmissionGeneration::new(9).unwrap();
+            stale.admissions.insert(local().issuer, a);
+            deny(
+                export_read(&stale, &local(), ns(2), 20, deadline()),
+                DomainError::StaleGeneration,
+                "a stale admission",
+            );
+            deny(
+                export_read(&live(), &local(), ns(2), 20, deadline()),
+                mismatch,
+                "storage not admitted",
+            );
+            let mut lb_admitted = l.clone();
+            lb_admitted.admissions.insert(lb().issuer, lb().admission);
+            deny(
+                export_read(&lb_admitted, &lb(), ns(2), 20, deadline()),
+                mismatch,
+                "an lb never mints an export-read context",
+            );
+            // (nv-stx7's C6) the mint is EXPORT_READ's only minter
+            let mut p = parts(2);
+            p.operation = op::EXPORT_READ;
+            assert_eq!(
+                mint_request_context(&authority(2, 1), &local(), p).unwrap_err(),
+                mismatch,
+                "mint_request_context never mints EXPORT_READ"
+            );
+            let mut c = claim();
+            c.operation = op::EXPORT_READ;
+            assert_eq!(
+                check(&c, &peer(), &live()).unwrap_err(),
+                mismatch,
+                "a claim never carries EXPORT_READ"
+            );
+            // PRESERVE
+            assert!(export_read(&l, &local(), ns(2), 20, deadline()).is_ok());
+            assert!(
+                export_read(
+                    &l,
+                    &local(),
+                    ns(2),
+                    20,
+                    Deadline::after(Instant::now(), EXPORT_READ_MAX_DEADLINE),
+                )
+                .is_ok(),
+                "a deadline at the bound"
+            );
+            assert!(export_read(&other_ns, &local(), ns(3), 21, deadline()).is_ok());
             assert!(mint_request_context(&authority(2, 1), &local(), parts(2)).is_ok());
             assert!(check(&claim(), &peer(), &live()).is_ok());
         }

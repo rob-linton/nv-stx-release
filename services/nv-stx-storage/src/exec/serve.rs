@@ -114,6 +114,8 @@ mod scrub;
 mod repository_read;
 // (S4.18 T2-1c-2) CP-005's recovery host methods over this server's publication and metadata authority
 mod recovery;
+// (S4.18 T5-1b) a namespace export's pool payload read through this server's GET engine, at the export's snapshot
+mod export_read;
 
 // (S4.3 slices (a)+(b)) the SCC key-rewrap step through this server's GET engine, store and keys
 #[cfg(feature = "provider-cp-011")]
