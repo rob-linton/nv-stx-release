@@ -53,6 +53,19 @@
 //!    `parse_release_sysusers` for that account and ceiling. A fragment refused there leaves the inert tree in place
 //!    (a re-run refuses it the same way, and no account means no start). The caller (`unit_control.rs`) then runs
 //!    `systemd-sysusers` on the installed file;
+//!
+//!    7b. (the XO's q134, EX-D0-08: a fresh node gets its role accounts with no operator step; nv-stx3's SEAM-19 ruling
+//!    option (2)) a release whose manifest lists `core_layout::RELEASE_ROLE_SYSUSERS` must be a data-service release
+//!    listing it 0444 whose `units[]` names exactly one unit of the compiled `ROLE_ACCOUNTS`, and that unit's
+//!    `ROLE_UNITS` row must be a data-service role running as the row's account; checked from the manifest before
+//!    step 3, so a refusal writes nothing. After step 6 (or a verified existing tree) the installed fragment is held to
+//!    `parse_role_sysusers` for that row: the account, its memberships and the groups it may create, every line, so
+//!    one bad line refuses the whole release and nothing is applied. The caller then runs `systemd-sysusers` on the
+//!    installed file only, by its fixed path below `releases/` (never copied into a `sysusers.d` directory, so the boot
+//!    `systemd-sysusers.service` never reads it). An account that exists is left as it is, so a re-run of the same
+//!    InstallRelease changes nothing; nothing ever removes an account. Role eligibility stays at activation (ruling
+//!    3): the account now exists, so the role's activation passes `role_eligible`. The role's `tmpfiles.d` and base
+//!    units are later slices;
 //! 8. (S4.28 R2b, XO q134) then, for an instance whose compiled row has a `credential_dir`, the caller resolves the
 //!    account it just applied from `/etc/passwd` and `/etc/group` and [`credential_dir`] makes the directory 0700
 //!    owned by that account. This is the first point where the account certainly exists (it comes only with the
@@ -142,7 +155,10 @@ use nv_stx_config::bootstrap::{
     PROVIDER_CREDENTIAL_PARENT, interim_provider_account_groups, interim_provider_entrypoint,
     interim_provider_service_account,
 };
-use nv_stx_config::core_layout::{MAX_FRAGMENT_BYTES, RELEASE_SYSUSERS, parse_release_sysusers};
+use nv_stx_config::core_layout::{
+    MAX_FRAGMENT_BYTES, RELEASE_ROLE_SYSUSERS, RELEASE_SYSUSERS, RoleAccountRow,
+    parse_release_sysusers, parse_role_sysusers, role_account,
+};
 use nv_stx_config::helper::{HostedInstance, MAX_GENERATION};
 use nv_stx_package::digest::{Hasher, Sha256Bytes, hex};
 use nv_stx_package::manifest::{ArtifactKind, ExecutionClass, FileEntry, FileMode};
@@ -976,6 +992,9 @@ struct Dest<'a> {
 pub(crate) struct Installed {
     pub(crate) detail: String,
     pub(crate) sysusers: Option<&'static str>,
+    /// Step 7b: the role account whose checked [`RELEASE_ROLE_SYSUSERS`] fragment the installed data-service release
+    /// carries, which the caller applies next; `None` when it carries none.
+    pub(crate) role_sysusers: Option<&'static str>,
 }
 
 /// The one account a release's fragment may declare, derived from the verified manifest and the compiled tables.
@@ -1050,6 +1069,62 @@ fn check_fragment(releases: &OwnedFd, leaf: &str, a: &Account) -> Result<(), Ref
     Ok(())
 }
 
+/// Step 7b's manifest half (module doc): the [`ROLE_ACCOUNTS`](nv_stx_config::core_layout::ROLE_ACCOUNTS) row whose
+/// account a data-service release's [`RELEASE_ROLE_SYSUSERS`] declares, derived from the verified manifest's
+/// `units[]` and the compiled tables only; `None` when the manifest lists no such fragment.
+fn role_fragment_row(m: &PinnedManifest) -> Result<Option<&'static RoleAccountRow>, Refusal> {
+    let Some(f) = m.files().iter().find(|f| f.path == RELEASE_ROLE_SYSUSERS) else {
+        return Ok(None);
+    };
+    // SEAM-19 INV-DEP-12: only a data-service release brings a role account, as a 0444 file of its verified tree
+    if m.kind() != ArtifactKind::DataService || f.mode != FileMode::ReadOnly {
+        return Err(Refusal::refused(format!(
+            "{RELEASE_ROLE_SYSUSERS} is admitted only as a 0444 file of a data-service release"
+        )));
+    }
+    let rows: Vec<&'static RoleAccountRow> = m
+        .manifest()
+        .units
+        .iter()
+        .filter_map(|u| role_account(&u.unit))
+        .collect();
+    let [row] = rows[..] else {
+        return Err(Refusal::refused(format!(
+            "a release with {RELEASE_ROLE_SYSUSERS} lists {} role units with a compiled account, not exactly one",
+            rows.len()
+        )));
+    };
+    // SEAM-19 INV-DEP-12: the account is the one the compiled role unit runs as (its User=), never another role's
+    match crate::unit_control::role_unit(row.unit) {
+        Some(r) if r.kind == ArtifactKind::DataService && r.account == row.account => Ok(Some(row)),
+        _ => Err(Refusal::refused(format!(
+            "{} is not a data-service role unit running as {}",
+            row.unit, row.account
+        ))),
+    }
+}
+
+/// Step 7b's fragment half: the installed `releases/<leaf>/`[`RELEASE_ROLE_SYSUSERS`] declares exactly `row`'s
+/// account, memberships and created groups ([`parse_role_sysusers`]); one line outside them refuses it all.
+fn check_role_fragment(
+    releases: &OwnedFd,
+    leaf: &str,
+    row: &RoleAccountRow,
+) -> Result<(), Refusal> {
+    let what = format!("releases/{leaf}/{RELEASE_ROLE_SYSUSERS}");
+    let tree = openat(releases, leaf, dir_flags(), Mode::empty()).map_err(|e| errno(&what, e))?;
+    let fd = fsview::open_file(&tree, RELEASE_ROLE_SYSUSERS).map_err(|e| errno(&what, e))?;
+    let bytes = fsview::read_bounded(fd, MAX_FRAGMENT_BYTES).map_err(|e| errno(&what, e))?;
+    // SEAM-19 INV-DEP-12: every line is checked before anything is applied; a refusal runs no systemd-sysusers
+    parse_role_sysusers(&bytes, row).map_err(|e| {
+        Refusal::refused(format!(
+            "{what} is not {}'s role account {} ({e})",
+            row.unit, row.account
+        ))
+    })?;
+    Ok(())
+}
+
 /// InstallRelease (module doc).
 pub(crate) fn install_release(
     root: &OwnedFd,
@@ -1060,6 +1135,7 @@ pub(crate) fn install_release(
     let m = installable(root, artifact, o)?;
     let exp = expect(&m)?;
     let account = fragment_account(&m)?;
+    let role_row = role_fragment_row(&m)?;
     if m.kind() == ArtifactKind::ThirdPartyRuntime {
         third_party_rules(root, &m, o)?;
     }
@@ -1075,11 +1151,13 @@ pub(crate) fn install_release(
             leaf: rid,
             shown: format!("releases/{NATIVE_DEPS}/{name}/{rid}"),
         };
-        // a native-dependency is never a provider, so `fragment_account` has refused a fragment already
+        // a native-dependency is never a provider or a data-service release, so `fragment_account` and
+        // `role_fragment_row` have refused a fragment already
         let detail = install_tree(root, &m, &exp, &dest, o, ports)?;
         return Ok(Installed {
             detail,
             sysusers: None,
+            role_sysusers: None,
         });
     }
     let name = hex(&artifact.0);
@@ -1092,6 +1170,9 @@ pub(crate) fn install_release(
     if let Some(a) = &account {
         check_fragment(&releases, &name, a)?;
     }
+    if let Some(row) = role_row {
+        check_role_fragment(&releases, &name, row)?;
+    }
     // Rule (SEAM-19 ruling of 20 Nov 2026, nv-stx3, amendment C): a reinstalled plugin release is withdrawn no more,
     // and only once its tree verified (install_tree's Ok); a crash before this unlink leaves it withdrawn
     if m.kind() == ArtifactKind::Plugin && crate::withdraw::clear_marker(&state, o, &name)? {
@@ -1100,6 +1181,7 @@ pub(crate) fn install_release(
     Ok(Installed {
         detail,
         sysusers: account.map(|a| a.instance),
+        role_sysusers: role_row.map(|r| r.account),
     })
 }
 
