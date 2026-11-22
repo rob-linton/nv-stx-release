@@ -6995,6 +6995,9 @@ mod bed_rerun {
                 outcomes: Mutex<Vec<PublishOutcome>>,
                 /// E3b-2: each publication's (context, request), in publication order.
                 requests: Mutex<Vec<(RequestContext, PutRequest)>>,
+                /// S6.29: each publication's shape as the port received it (whether it carried the D36 fold's gate,
+                /// and its chunk count), in publication order, before the publication ran.
+                shapes: Mutex<Vec<(bool, usize)>>,
             }
 
             impl Outbox {
@@ -7052,6 +7055,10 @@ mod bed_rerun {
                         .lock()
                         .unwrap()
                         .push((req.ctx.clone(), req.put.clone()));
+                    self.shapes
+                        .lock()
+                        .unwrap()
+                        .push((req.gate.is_some(), req.chunks.len()));
                     let out = crate::exec::route_put::MdPublisher(
                         &self.mem,
                         None,
@@ -9653,6 +9660,260 @@ mod bed_rerun {
                         1,
                         "on {on}: published once"
                     );
+                }
+            }
+
+            /// S6.29: what one [`s629_fallback_put`] did: the route's answer, each publication's (fold gate, chunk count)
+            /// as the REAL port received it, the records written, the OBJECT_META marks, the committed versions, the
+            /// fallbacks counted and the WARN log.
+            struct S629Run {
+                result: Result<px::Completed, PutFailure>,
+                shapes: Vec<(bool, usize)>,
+                written: usize,
+                metas: usize,
+                versions: usize,
+                fell_back: u64,
+                log: String,
+            }
+
+            /// S6.29 (s629put3, 22 November 2026): a PutObject of `len` bytes under `limits` through the REAL
+            /// `route_put_with` and the REAL publication port (`MdPublisher` over the in-memory store, so object-io's
+            /// `publish_metered_paced` and its no-gate-with-chunks wiring guard run), under an option (A) one-sync start
+            /// with `object_meta_one_sync_multi_record` = `multi_record` and `object_meta_one_sync_chained` = `chained`,
+            /// and every early place taken: the multi-holder fallback, where a held record is written plain by
+            /// `flush_deferred` inside the synchronous publication (`permit_over_reads` → `publish_folded`).
+            fn s629_fallback_put(
+                len: usize,
+                limits: EngineLimits,
+                multi_record: bool,
+                chained: bool,
+            ) -> S629Run {
+                use nv_stx_cp_019_tikv_metadata::record_value::encode_owned;
+                use nv_stx_metadata::authority::{
+                    BucketRecordKey, GuardedTxn, MarkerPut, MetadataAuthority, MetadataScope,
+                    NamespaceKey, PolicyStripeKey, ScopePurpose, StripeScope, TxnOptions,
+                    commit_placed,
+                };
+                use nv_stx_metadata::records::policy_state::Versioning;
+                use nv_stx_metadata::records::publication::{
+                    MarkerOutcome, ObjectVersion, PublicationMarker,
+                };
+
+                use crate::exec::audit_sealer::run_tests::ctx;
+                use crate::exec::tests::bed_view;
+
+                let body: Vec<u8> = (0..len).map(|i| (i * 131 % 251) as u8).collect();
+                let sha = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &body)
+                    .as_ref()
+                    .to_vec();
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(4)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let bucket: BucketId = tid(BUCKET);
+                let mut record = bed_view::bucket_record(BucketState::Active);
+                record.versioning = Versioning::Unversioned as i32;
+                let bucket_key = BucketRecordKey { bucket };
+                let mut policy = bed_view::store(BucketState::Active);
+                let key = bucket_key.encode_in(&ns(A)).unwrap();
+                let value = encode_owned(&ns(A), &key, &record).unwrap();
+                policy.insert(key, value);
+                let md = Arc::new(Outbox::default());
+                {
+                    let sc = MetadataScope::from_verified(&ctx(), ScopePurpose::ObjectIo).unwrap();
+                    let mut t = rt
+                        .block_on(md.mem.begin(&sc, TxnOptions::publication(sc.deadline())))
+                        .unwrap();
+                    let stripe0 = PolicyStripeKey {
+                        scope: StripeScope::Namespace,
+                        stripe: 0,
+                    };
+                    t.put(&stripe0, &bed_view::stripe0(4)).unwrap();
+                    t.put(&bucket_key, &record).unwrap();
+                    rt.block_on(commit_placed(
+                        t,
+                        MarkerPut::standalone,
+                        PublicationMarker {
+                            commit_id: raw(0x67).to_vec(),
+                            outcome: MarkerOutcome::Committed as i32,
+                            bucket_id: bucket.as_bytes().to_vec(),
+                            key: Vec::new(),
+                            generation: raw(0x67).to_vec(),
+                            expires_after_ns: 0,
+                        },
+                    ))
+                    .unwrap();
+                }
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                ack.set_multi_record(multi_record);
+                ack.set_chained(chained);
+                // the multi-holder fallback: no early place for this PUT (as a node whose bucket has other holders)
+                let full: Vec<_> = (0..crate::exec::bench_ack::MAX_PENDING)
+                    .map(|_| ack.admit(bucket, b"another-key").expect("harness: a place"))
+                    .collect();
+                assert!(ack.admit(bucket, b"another-key").is_none(), "harness: full");
+                let before = ack.fallbacks();
+                let b = BenchPut {
+                    ack: Arc::clone(&ack),
+                    publisher: Arc::clone(&md) as Arc<dyn BgPublish>,
+                    live: None,
+                    rt: rt.handle().clone(),
+                    #[cfg(feature = "dev-failpoints")]
+                    failpoints: Arc::default(),
+                };
+                let mut p = permit(len as u64, sha, vec![0x3D; 16], Vec::new());
+                sign_permit(&mut p, &permit_key()).unwrap();
+                let mut s = Script::default();
+                s.inbox.extend([
+                    window(&body, crc32c(&body)),
+                    ev(Event::StreamEnd(px::StreamEnd {
+                        total_len: len as u64,
+                    })),
+                    ev(Event::FinalValidationPermit(p)),
+                ]);
+                let store = MemStore::default();
+                let (result, log) = captured_log(|| {
+                    serve_bench_wired(
+                        &mut s,
+                        &*md,
+                        Some(b),
+                        &rt,
+                        limits,
+                        policy,
+                        |t| t.declared_len = Some(len as u64),
+                        |_| Wiring {
+                            store: &store,
+                            scope: store_scope(),
+                            stripe: None,
+                            ec: None,
+                        },
+                    )
+                });
+                let fell_back = ack.fallbacks() - before;
+                for t in &full {
+                    ack.finish(t);
+                }
+                let shapes = md.shapes.lock().unwrap().clone();
+                let written = store.written.lock().unwrap().len();
+                let metas = store.metas.lock().unwrap().len();
+                let versions = md.mem.rows_of::<ObjectVersion>().len();
+                S629Run {
+                    result,
+                    shapes,
+                    written,
+                    metas,
+                    versions,
+                    fell_back,
+                    log,
+                }
+            }
+
+            /// S6.29 the 16-byte record path: `records` records of 16 bytes, no inline body.
+            const S629_RECORD: usize = 16;
+
+            /// S6.29: [`s629_fallback_put`] of `records` 16-byte records with multi-record and chained one-sync on (a
+            /// held last record for 2..=16 records, a held chain tail above), asserting it is Completed and published
+            /// once; returns the run.
+            fn s629_held_run(records: usize) -> S629Run {
+                let limits = EngineLimits {
+                    record_size: S629_RECORD as u64,
+                    ..RECORD_PATH
+                };
+                let run = s629_fallback_put(records * S629_RECORD, limits, true, true);
+                let c = run.result.as_ref().unwrap_or_else(|f| {
+                    panic!(
+                        "{records} records: refused {:?} {} (shapes {:?}); log: {}",
+                        f.status,
+                        f.error.code(),
+                        run.shapes,
+                        run.log
+                    )
+                });
+                assert_eq!(
+                    committed_put(c).commit_id,
+                    vec![0xC1; 16],
+                    "{records} records"
+                );
+                assert_eq!(run.fell_back, 1, "{records} records: the fallback");
+                assert_eq!(run.metas, 0, "{records} records: no mark on the fallback");
+                assert_eq!(
+                    run.written, records,
+                    "{records} records: every record written"
+                );
+                assert_eq!(run.versions, 1, "{records} records: one version");
+                assert_eq!(run.shapes.len(), 1, "{records} records: published once");
+                run
+            }
+
+            /// S6.29 (s629put3, 22 November 2026; SEAM-05 INV-IO-04, the D36 fold), ALLOW, the bug: a PutObject of 17
+            /// records whose last record is held (the q79 C4 chain tail) and falls back to the synchronous publication
+            /// has 16 receipts at its permit and 17 once `flush_deferred` writes the held record, so it publishes in
+            /// 2 chunks; the fold choice counts the held record, so it is published UNfolded with its chunks and
+            /// Completed, never refused ERR_INTERNAL by object-io's no-gate-with-chunks guard.
+            #[test]
+            fn s629_held_record_17th_publishes_chunked() {
+                let run = s629_held_run(17);
+                assert_eq!(run.shapes, vec![(false, 2)], "unfolded, 2 chunks");
+            }
+
+            /// S6.29, PRESERVE: a PutObject of 16 records with no held record (multi-record and chained one-sync off)
+            /// on the same fallback still takes the D36 fold: one gated publication with no chunks.
+            #[test]
+            fn s629_sixteen_records_with_no_held_record_still_folds() {
+                let limits = EngineLimits {
+                    record_size: S629_RECORD as u64,
+                    ..RECORD_PATH
+                };
+                let run = s629_fallback_put(16 * S629_RECORD, limits, false, false);
+                let c = run.result.as_ref().unwrap_or_else(|f| {
+                    panic!("{:?} {}; log: {}", f.status, f.error.code(), run.log)
+                });
+                assert_eq!(committed_put(c).commit_id, vec![0xC1; 16]);
+                assert_eq!((run.written, run.metas, run.versions), (16, 0, 1));
+                assert_eq!(run.shapes, vec![(true, 0)], "folded, no chunks");
+            }
+
+            /// S6.29, PRESERVE: an inline body held for its commit mark (S6.21) that falls back writes no record (its
+            /// mark is never a receipt of the body, so it adds nothing to the chunk count) and still folds.
+            #[test]
+            fn s629_an_inline_body_with_a_held_mark_still_folds() {
+                let run = s629_fallback_put(3, EngineLimits::DEFAULT, true, true);
+                let c = run.result.as_ref().unwrap_or_else(|f| {
+                    panic!("{:?} {}; log: {}", f.status, f.error.code(), run.log)
+                });
+                assert_eq!(committed_put(c).commit_id, vec![0xC1; 16]);
+                assert_eq!(run.fell_back, 1, "the fallback");
+                assert_eq!(
+                    (run.written, run.metas, run.versions),
+                    (0, 0, 1),
+                    "inline: no record"
+                );
+                assert_eq!(run.shapes, vec![(true, 0)], "folded, no chunks");
+            }
+
+            /// S6.29 (XO required sweep): 15, 16, 17 and 18 records with a held (non-inline) last record on the
+            /// multi-holder fallback each either fold with no chunks (15, 16: one page with the held record) or
+            /// publish unfolded with chunks (17, 18), and are Completed: no size reaches publication with both a fold
+            /// gate and chunks.
+            #[test]
+            fn s629_fold_choice_boundary_sweep_15_to_18() {
+                for records in 15..=18 {
+                    let run = s629_held_run(records);
+                    for &(gated, chunks) in &run.shapes {
+                        assert!(
+                            !(gated && chunks > 0),
+                            "{records} records: a fold gate with {chunks} chunks"
+                        );
+                    }
+                    // one page holds MAX_INLINE_RECORDS records (object-io's `chunk_count`)
+                    let page = nv_stx_object_io::pipeline::engine::MAX_INLINE_RECORDS as usize;
+                    let want = if records <= page {
+                        (true, 0)
+                    } else {
+                        (false, records.div_ceil(page))
+                    };
+                    assert_eq!(run.shapes, vec![want], "{records} records");
                 }
             }
 
