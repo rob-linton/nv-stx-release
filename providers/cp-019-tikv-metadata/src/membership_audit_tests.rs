@@ -60,18 +60,41 @@ fn the_record_saturates_its_count_and_refuses_a_wiring_fault() {
 fn the_append_follows_the_reserve_tiers() {
     let hkey = infra_audit_head_key(0).unwrap();
     let event = release_event(&facts(&X, &Y, 4, 1), &ids()).unwrap();
-    let (a, w) = infra_append(&hkey, None, false, event.clone()).unwrap();
+    let (a, w) = infra_append(&hkey, None, false, 0, event.clone()).unwrap();
     assert_eq!(
         (a.seq, a.lag, a.tier, w.len()),
         (1, 0, ReserveTier::Normal, 2)
     );
     let head = |n: u64| encode_infra_audit_head(&hkey, &AdminAuditHead { next_seq: n }, 1).unwrap();
-    let (a, _) = infra_append(&hkey, Some(&head(922)), false, event.clone()).unwrap();
+    let (a, _) = infra_append(&hkey, Some(&head(922)), false, 0, event.clone()).unwrap();
     assert_eq!((a.seq, a.tier), (922, ReserveTier::Warn));
     for n in [923, 1005] {
         assert_eq!(
-            infra_append(&hkey, Some(&head(n)), false, event.clone()).map_err(|e| e.code()),
+            infra_append(&hkey, Some(&head(n)), false, 0, event.clone()).map_err(|e| e.code()),
             Err(tel::TEL_AUDIT_RESERVE_FULL)
         );
     }
+}
+
+/// OD-TEL-24: the lag counts only the events after the newest batch. ALLOW: head 1005 (lag 1004 unsealed: the
+/// recovery floor) with 1000 sealed is lag 4, `Normal`; with 82 sealed, lag 922, still refused. DENY: a batch that
+/// seals past the head is corruption (`MD_VALUE_MALFORMED`), never a negative lag; nothing to write either way.
+#[test]
+fn the_lag_starts_after_the_newest_batch_and_a_batch_past_the_head_is_corruption() {
+    let hkey = infra_audit_head_key(0).unwrap();
+    let event = release_event(&facts(&X, &Y, 4, 1), &ids()).unwrap();
+    let head = encode_infra_audit_head(&hkey, &AdminAuditHead { next_seq: 1005 }, 1).unwrap();
+    let (a, w) = infra_append(&hkey, Some(&head), false, 1000, event.clone()).unwrap();
+    assert_eq!(
+        (a.seq, a.lag, a.tier, w.len()),
+        (1005, 4, ReserveTier::Normal, 2)
+    );
+    assert_eq!(
+        infra_append(&hkey, Some(&head), false, 82, event.clone()).map_err(|e| e.code()),
+        Err(tel::TEL_AUDIT_RESERVE_FULL)
+    );
+    assert_eq!(
+        infra_append(&hkey, Some(&head), false, 1005, event).map_err(|e| e.code()),
+        Err(nv_stx_errors::md::MD_VALUE_MALFORMED)
+    );
 }

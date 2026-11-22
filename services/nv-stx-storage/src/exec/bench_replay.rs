@@ -2040,6 +2040,10 @@ fn replay_one(
                                 withdraw_superseded(port, live, &job, &kept, &reconcile, out);
                             } else {
                                 out.superseded = out.superseded.saturating_add(1);
+                                // SEAM-05 INV-IO-45: S6.23 MAJOR-B (#2997 review M1), a superseded carrier is
+                                // resolved here as on the withdrawal's success path, so a carrier held by an earlier
+                                // pass opens its key's held gate (never left 503 until a restart)
+                                port.resolved(&kept.0.commit_id);
                             }
                             return Ok(());
                         }

@@ -192,6 +192,8 @@ fn a_completing_dependency_refuses_the_profiles_complete() {
     let (s, b) = complete(&h, &admin, &pid);
     assert!(!(200..300).contains(&s), "{s} {b}");
     assert_eq!(detail(&b), "ERR_RESERVE_EXHAUSTED", "{s} {b}");
+    // DoD-2 EX-D0-04: the refusal names the exhausted budget, the one-at-a-time verification slot
+    assert_eq!(json(&b)["params"]["budget"], "busy", "{b}");
     assert_eq!(json(&get(&h, &admin, &pid).1)["state"], "open");
     assert!(!staged(&d.0).contains(&PROFILE_DIGEST.to_owned()));
 }

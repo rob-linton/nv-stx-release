@@ -157,6 +157,8 @@ pub(crate) struct DeclareRead<'a> {
     pub(crate) head: (&'a [u8], Option<&'a [u8]>),
     /// Whether the AuditEvent row at the head's `next_seq` exists.
     pub(crate) row_at_next: bool,
+    /// OD-TEL-24: the newest infrastructure batch's `last_audit_seq` (snapshot-read, never locked).
+    pub(crate) sealed_through: u64,
 }
 
 fn code(c: nv_stx_errors::ErrorCode) -> MdError {
@@ -355,7 +357,13 @@ pub(crate) fn admin_apply(
         record.cluster_epoch,
         d.audit,
     )?;
-    let (appended, audit_writes) = infra_append(read.head.0, read.head.1, read.row_at_next, event)?;
+    let (appended, audit_writes) = infra_append(
+        read.head.0,
+        read.head.1,
+        read.row_at_next,
+        read.sealed_through,
+        event,
+    )?;
     writes.extend(audit_writes);
     let idem = IdempotencyRecord {
         actor_id: d.actor.as_bytes().to_vec(),
@@ -492,6 +500,15 @@ impl TikvAuthority {
                 return Err(e.into());
             }
         };
+        // OD-TEL-24: the newest infrastructure batch, a snapshot read (never locked)
+        let sealed_through =
+            match super::infra_seal::read_sealed_through(&mut txn, INFRA_AUDIT_PARTITION).await {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = txn.rollback().await;
+                    return Err(e);
+                }
+            };
         let applied = admin_apply(
             op,
             &DeclareRead {
@@ -500,6 +517,7 @@ impl TikvAuthority {
                 record: (&rkey, r.as_deref()),
                 head: (&hkey, h.as_deref()),
                 row_at_next,
+                sealed_through,
             },
             d,
         );
