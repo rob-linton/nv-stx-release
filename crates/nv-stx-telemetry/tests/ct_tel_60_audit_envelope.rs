@@ -983,6 +983,22 @@ impl Flat {
                     f.u(&format!("{p}kms_audit_index"), x.kms_audit_index);
                     f.u(&format!("{p}revision"), x.revision);
                 }
+                Some(Details::MgtRecoveryReconciled(x)) => {
+                    let p = f.m("details.mgt_recovery_reconciled");
+                    f.u(&format!("{p}previous_exit"), u64::from(x.previous_exit));
+                    f.t(&format!("{p}same_boot"), x.same_boot);
+                    f.b(&format!("{p}previous_boot_id"), &x.previous_boot_id);
+                    f.u(&format!("{p}previous_run_count"), x.previous_run_count);
+                    f.u(
+                        &format!("{p}previous_started_at_ms"),
+                        x.previous_started_at_ms,
+                    );
+                    f.u(
+                        &format!("{p}previous_stopped_at_ms"),
+                        x.previous_stopped_at_ms,
+                    );
+                    f.s(&format!("{p}session_context"), &x.session_context);
+                }
                 Some(Details::MgtDevFault(x)) => {
                     let p = f.m("details.mgt_dev_fault");
                     if let Some(c) = &x.common {

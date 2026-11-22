@@ -667,7 +667,8 @@
         "S3.6 slice 1b adds POST /v1/tenants/{tenant_id}/namespaces (tenants.namespaces.create), ProductDispatch(ProductAdmin) at cluster authority: a super administrator only (mgmt:tenants.namespaces.create, System scope, decided in the create's one CP-019 transaction on the System rows it locks, exactly like tenants.create) creates a namespace named by its SEAM-02 NamespaceName in the path's tenant; the tenant comes from the path only (the agent's chain [Tenant(path)], a non-canonical tenant ID the concealed 404 with nothing sent) and a body naming a tenant is refused 422 MGT_FIELD_INVALID; the storage kernel draws the NamespaceId; the name is unique within the tenant (409 MD_NAMESPACE_NAME_TAKEN) and may exist in another tenant; NamespaceOwnership, the per-tenant name index, the namespace's fence, its explicit-none security profile v1 and policy stripes and its T2 audit event (mgt.tenant.namespace_created, audit_code 142) commit together or nothing does.",
         "S4.3 slices (a)+(b) add POST /v1/namespaces/{namespace_id}/keys/{key_id}/rewrap (namespaces.keys.rewrap, audit_code 139), ProductDispatch(ProductAdmin) at cluster authority: one synchronous, bounded rewrap step of the namespace's key to to_version ({\"to_version\": u64 >= 1}, at most 256 bytes, 413 ERR_LIMIT_EXCEEDED above it before dispatch).",
         "CP-023 checks the caller is a principal of the tenant, the key_id and the body, then forwards metadata.namespace_key.rewrap with a 24-byte body (the key's 16 bytes, to_version big-endian) and passes through CP-019's answer (rewrapped, refused by error code, outstanding, complete) only with this namespace's T1 audit reference; the namespace.key-admin decision is CP-019's.",
-        "S4.14 PR B adds POST /v1/namespaces/{namespace_id}/keys/{key_id}/rotate and /revoke (namespaces.keys.rotate and .revoke, held by namespace.key-admin) on the same path with RotateKeyBody and RevokeKeyBody: Idempotency-Key is required and the KMS request_id is derived from it, so a retry answers the change nv-stx-kms committed (SEAM-22 RequestDedup); the agent maps the KmsAdminResult to KeyChanged."
+        "S4.14 PR B adds POST /v1/namespaces/{namespace_id}/keys/{key_id}/rotate and /revoke (namespaces.keys.rotate and .revoke, held by namespace.key-admin) on the same path with RotateKeyBody and RevokeKeyBody: Idempotency-Key is required and the KMS request_id is derived from it, so a retry answers the change nv-stx-kms committed (SEAM-22 RequestDedup); the agent maps the KmsAdminResult to KeyChanged.",
+        "S4.10b2-1b adds POST /v1/namespaces/{namespace_id}/keys/security-domains (namespaces.keys.security_domains.register, audit_code 157, held by namespace.key-admin): RegisterSecurityDomainBody (op 0x0201) from the strict body {security_domain_id, suite, suite_version}; CP-023 asks storage for the 0xC3 record first (a replay, an identical record or a 409 conflict never reaches the KMS), posts to the KMS, and on STATUS_OK forwards the record write, whose answer is SecurityDomainRegistered."
       ],
       "operations": [
         "namespaces.keys.get",
@@ -675,6 +676,7 @@
         "namespaces.keys.revoke",
         "namespaces.keys.rewrap",
         "namespaces.keys.rotate",
+        "namespaces.keys.security_domains.register",
         "namespaces.role_bindings.create",
         "namespaces.role_bindings.revoke",
         "namespaces.security_profile.update",

@@ -209,20 +209,16 @@ fn s410b2_absent_zero_and_trailing_fields_are_refused() {
     malformed(decode_registration(sd(0x0C), &bytes));
 }
 
-/// (nv-stx's condition 2) `same_registration` compares fields 1-5 only: a retry by another principal at another time is
-/// the same registration; another suite, authority or member is not.
+/// (nv-stx3's SEAM-17 ruling Q5 (b); b2-1 review M1) `same_registration` compares the security domain and the suite
+/// only: a retry by another principal, at another time, after a KMS leader change (another member) or naming the
+/// authority again is the same registration; another suite code or version, or another security domain, is not.
 #[test]
-fn s410b2_same_registration_ignores_who_and_when_but_not_what() {
+fn s410b2_same_registration_is_the_domain_and_suite_only() {
     let a = SecurityDomainRegistration::new(&parts());
-    let retry = SecurityDomainRegistration {
-        registered_by: vec![0x71; 16],
-        registered_at_ms: a.registered_at_ms + 5_000,
-        ..a.clone()
-    };
-    assert!(a.same_registration(&retry));
-    for other in [
+    for retry in [
         SecurityDomainRegistration {
-            suite_code: 0x0203,
+            registered_by: vec![0x71; 16],
+            registered_at_ms: a.registered_at_ms + 5_000,
             ..a.clone()
         },
         SecurityDomainRegistration {
@@ -234,6 +230,22 @@ fn s410b2_same_registration_ignores_who_and_when_but_not_what() {
                 authority: vec![0x63; 16],
                 ..a.key_authority.clone().unwrap()
             }),
+            ..a.clone()
+        },
+    ] {
+        assert!(a.same_registration(&retry));
+    }
+    for other in [
+        SecurityDomainRegistration {
+            suite_code: 0x0203,
+            ..a.clone()
+        },
+        SecurityDomainRegistration {
+            suite_version: a.suite_version + 1,
+            ..a.clone()
+        },
+        SecurityDomainRegistration {
+            security_domain_id: vec![0x0D; 16],
             ..a.clone()
         },
     ] {

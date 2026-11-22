@@ -909,6 +909,15 @@ def validate_member(name, m):
         need(id16(m.get("namespace_id", b"")), "details.namespace_id")
         need(id16(m.get("security_domain_id", b"")), "details.security_domain_id")
         need(m.get("revision", 0) >= 1, "details.revision")
+    elif name == "mgt_recovery_reconciled":
+        # S2.12 N1: the previous run by its boot ID, start count and timestamps only; an unclean exit has no stop time
+        need(m.get("previous_exit", 0) in (1, 2), "details.previous_exit")
+        need(id16(m.get("previous_boot_id", b"")), "details.previous_boot_id")
+        need(m.get("previous_run_count", 0) >= 1, "details.previous_run_count")
+        need(m.get("previous_started_at_ms", 0) >= 1, "details.previous_started_at_ms")
+        need(m.get("previous_exit", 0) == 1 or m.get("previous_stopped_at_ms", 0) == 0,
+             "details.previous_stopped_at_ms")
+        need(len(m.get("session_context", "").encode()) <= 256, "details.session_context")
     elif name == "mgt_dev_fault":
         # S2.13 PR-3, from the proto's field comments: an arm or disarm names one storage fault (an arm also its
         # lifetime and hit bound, a disarm neither), a disarm-all only the count storage removed
@@ -1550,6 +1559,8 @@ REWRAP_KEY = bytes.fromhex("6b790000000000000000000000000021")
 # action 157 namespaces.keys.security_domains.register (allocated by nv-stx3; the route row lands with b2-1b)
 K_NS_SECURITY_DOMAIN_REGISTERED, NAMESPACE_KEYS_SECURITY_DOMAINS_REGISTER = 0x00070024, 157
 SECURITY_DOMAIN = bytes.fromhex("7364000000000000000000000000002a")
+# S2.12 N1 (SEAM-19 §3.22): the restarted agent's J1 record of a recovery; no route, so action 1 = unrouted
+K_RECOVERY_RECONCILED = 0x00070025
 # S5.8 slice 9 (XO ruling R2; nv-stx3's SEAM-18 ledger, 20 November 2026): the frontend host agent's J1 record of a
 # reconcile change after a CP-023 internal read; no route, so action 1 = unrouted; no details
 K_FRONTEND_CONFIG_INTERNAL_READ, UNROUTED = 0x00070023, 1
@@ -2848,6 +2859,16 @@ def goldens():
     ev["details"] = {"mgt_namespace_security_domain_registered": {
         "namespace_id": NAMESPACE, "security_domain_id": SECURITY_DOMAIN, "kms_audit_index": 41, "revision": 1}}
     g["kind-mgt-namespace-security-domain-registered"] = ev
+    # S2.12 N1: the agent restarted in the same boot after its previous run (the boot's second start) stopped cleanly on
+    # SIGTERM; actor the system `agent`, target the node, J1, RuntimeObserved, no request ID, no session context
+    ev = base(180, K_RECOVERY_RECONCILED)
+    ev.update(source={"live": {"node_id": NODE, "service": "agent"}},
+              actor={"system": {"service": "agent"}}, action=UNROUTED, request_id=b"", claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "node"})
+    ev["details"] = {"mgt_recovery_reconciled": {
+        "previous_exit": 1, "same_boot": True, "previous_boot_id": BOOT_CURRENT, "previous_run_count": 2,
+        "previous_started_at_ms": 1_763_800_000_000, "previous_stopped_at_ms": 1_763_800_360_000}}
+    g["kind-mgt-recovery-reconciled"] = ev
     # S3.6 slice 1b: CP-019 creates a namespace in a tenant for a super administrator's POST
     # /v1/tenants/{tenant_id}/namespaces, its T2 record appended in the create's transaction (the system's stream,
     # partition 0); actor the creator, target the new namespace (its namespace scope), action 142, the actor key digest
@@ -3582,6 +3603,12 @@ def refusals(g):
            "Invalid(details.security_domain_id)", lambda e: e["details"][nsd].update(security_domain_id=bytes(16)))
     mutate("refuse-security-domain-registered-revision-0", "kind-mgt-namespace-security-domain-registered",
            "Invalid(details.revision)", lambda e: e["details"][nsd].update(revision=0))
+    # S2.12 N1: a recovery record naming no previous boot, or an unclean exit with a stop time
+    rrc = "mgt_recovery_reconciled"
+    mutate("refuse-recovery-reconciled-zero-boot", "kind-mgt-recovery-reconciled",
+           "Invalid(details.previous_boot_id)", lambda e: e["details"][rrc].update(previous_boot_id=bytes(16)))
+    mutate("refuse-recovery-reconciled-unclean-with-stop", "kind-mgt-recovery-reconciled",
+           "Invalid(details.previous_stopped_at_ms)", lambda e: e["details"][rrc].update(previous_exit=2))
     # S3.6 slice 1b: a namespace-created record naming no tenant or no namespace
     tnc = "mgt_tenant_namespace_created"
     mutate("refuse-tenant-namespace-created-zero-tenant", "kind-mgt-tenant-namespace-created",

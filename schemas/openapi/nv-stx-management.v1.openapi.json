@@ -4030,6 +4030,50 @@
         "required": ["tenant_id", "namespace_id", "bucket"],
         "type": "object"
       },
+      "SecurityDomainRegister": {
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/keys/security-domains (S4.10; SEAM-22 §3.19 op 0x0201 RegisterSecurityDomain): the security domain to register into the namespace's existing KMS key domain, its suite and the suite version",
+        "properties": {
+          "security_domain_id": { "pattern": "^sd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "suite": { "enum": ["aes-256-gcm"], "type": "string" },
+          "suite_version": { "maximum": 65535, "minimum": 1, "type": "integer" }
+        },
+        "required": ["security_domain_id", "suite", "suite_version"],
+        "type": "object"
+      },
+      "SecurityDomainRegistered": {
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/keys/security-domains (S4.10; SEAM-22 §3.19 op 0x0201 RegisterSecurityDomain): the namespace's registration of the security domain and the key authority it answers to. changed is false when an identical registration already stood; kms_audit_index (a decimal string) and audit_ref are present only when changed is true",
+        "properties": {
+          "audit_ref": {
+            "additionalProperties": false,
+            "properties": {
+              "commit_order": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+              "event_id": { "type": "string" },
+              "partition": { "maximum": 65535, "minimum": 0, "type": "integer" }
+            },
+            "required": ["event_id", "partition", "commit_order"],
+            "type": "object"
+          },
+          "changed": { "type": "boolean" },
+          "key_authority": {
+            "additionalProperties": false,
+            "properties": {
+              "authority_id": { "type": "string" },
+              "custody_profile": { "type": "string" },
+              "transport_profile": { "type": "string" }
+            },
+            "required": ["authority_id", "custody_profile", "transport_profile"],
+            "type": "object"
+          },
+          "kms_audit_index": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "security_domain_id": { "type": "string" },
+          "suite": { "type": "string" },
+          "suite_version": { "type": "integer" }
+        },
+        "required": ["security_domain_id", "suite", "suite_version", "key_authority", "changed"],
+        "type": "object"
+      },
       "ServiceUpgradePlanRequest": {
         "additionalProperties": false,
         "description": "POST /v1/system/service-upgrades (SEAM-17 §3.12; S2.2 task 7b): nv-stx-mgmt-api `service_upgrade::ServiceUpgradePlanRequest`. Both members are required. artifact_kind is a SEAM-02 ArtifactKind, and native-dependency (SEAM-19 joint ruling of 12 November 2026) and data-service (the storage role's first admission, the XO's q134) are served",
@@ -6834,6 +6878,63 @@
           "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
         }
       ]
+    },
+    "/v1/namespaces/{namespace_id}/keys/security-domains": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "namespaces.keys.security_domains.register",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/SecurityDomainRegister" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/SecurityDomainRegistered" } }
+            },
+            "description": "The registration: the security domain, its suite and the key authority"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Registers a security domain into the namespace's existing KMS key domain (SEAM-22 op 0x0201); an existing different registration is 409 KMS_STATE_CONFLICT before the KMS is asked; an identical one answers changed=false",
+        "x-nv-stx-action": "mgmt:namespaces.keys.security_domains.register",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B14",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 256,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
     },
     "/v1/namespaces/{namespace_id}/keys/{key_id}": {
       "get": {
