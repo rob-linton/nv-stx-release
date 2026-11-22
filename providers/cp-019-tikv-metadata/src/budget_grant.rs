@@ -442,7 +442,8 @@ pub(crate) async fn append_infra_audits<T: GuardedTxn>(
         None => (1, None),
         Some(v) => (v.record.0.next_seq, Some(v.revision)),
     };
-    // no sealer yet (OD-TEL-24): every event since seq 1 is unsealed
+    // OD-TEL-24: this typed path has no read of the AuditBatch 0x14 yet (the GuardedTxn has none), so every event since
+    // seq 1 counts as unsealed: it over-reports the lag, so the bound fails closed (`infra_append` subtracts the batch)
     let lag = next_seq.checked_sub(1).ok_or(MdCodecError::ValueMalformed(
         "infrastructure audit head next_seq is 0",
     ))?;
