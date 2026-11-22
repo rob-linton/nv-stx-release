@@ -31,6 +31,7 @@ const MGMT: Role = Role {
     )),
     launcher: None,
     sysusers: None,
+    tmpfiles: None,
 };
 
 /// One pin the test wrote: its file, unsigned bytes and signing request.
