@@ -234,6 +234,9 @@ pub const CODES: &[(u32, &str)] = &[
     // `ACTION_ROWS_LOST_CLEARED`); no route
     (155, "protection.rows_lost.raised"),
     (156, "protection.rows_lost.cleared"),
+    // S4.10 (nv-stx3's SEAM-18 allocation of 22 November 2026): POST
+    // /v1/namespaces/{namespace_id}/keys/security-domains, the route-audit kind of the key rotate and revoke rows
+    (157, "namespaces.keys.security_domains.register"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

@@ -3838,6 +3838,50 @@
         "required": ["tenant_id", "namespace_id", "bucket"],
         "type": "object"
       },
+      "SecurityDomainRegister": {
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/keys/security-domains (S4.10; SEAM-22 §3.19 op 0x0201 RegisterSecurityDomain): the security domain to register into the namespace's existing KMS key domain, its suite and the suite version",
+        "properties": {
+          "security_domain_id": { "pattern": "^sd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "suite": { "enum": ["aes-256-gcm"], "type": "string" },
+          "suite_version": { "maximum": 65535, "minimum": 1, "type": "integer" }
+        },
+        "required": ["security_domain_id", "suite", "suite_version"],
+        "type": "object"
+      },
+      "SecurityDomainRegistered": {
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/keys/security-domains (S4.10; SEAM-22 §3.19 op 0x0201 RegisterSecurityDomain): the namespace's registration of the security domain and the key authority it answers to. changed is false when an identical registration already stood; kms_audit_index (a decimal string) and audit_ref are present only when changed is true",
+        "properties": {
+          "audit_ref": {
+            "additionalProperties": false,
+            "properties": {
+              "commit_order": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+              "event_id": { "type": "string" },
+              "partition": { "maximum": 65535, "minimum": 0, "type": "integer" }
+            },
+            "required": ["event_id", "partition", "commit_order"],
+            "type": "object"
+          },
+          "changed": { "type": "boolean" },
+          "key_authority": {
+            "additionalProperties": false,
+            "properties": {
+              "authority_id": { "type": "string" },
+              "custody_profile": { "type": "string" },
+              "transport_profile": { "type": "string" }
+            },
+            "required": ["authority_id", "custody_profile", "transport_profile"],
+            "type": "object"
+          },
+          "kms_audit_index": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "security_domain_id": { "type": "string" },
+          "suite": { "type": "string" },
+          "suite_version": { "type": "integer" }
+        },
+        "required": ["security_domain_id", "suite", "suite_version", "key_authority", "changed"],
+        "type": "object"
+      },
       "ServiceUpgradePlanRequest": {
         "additionalProperties": false,
         "description": "POST /v1/system/service-upgrades (SEAM-17 §3.12; S2.2 task 7b): nv-stx-mgmt-api `service_upgrade::ServiceUpgradePlanRequest`. Both members are required. artifact_kind is a SEAM-02 ArtifactKind, and native-dependency (SEAM-19 joint ruling of 12 November 2026) and data-service (the storage role's first admission, the XO's q134) are served",

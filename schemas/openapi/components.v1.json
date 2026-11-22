@@ -3407,6 +3407,50 @@
           "reason": { "type": "string", "enum": ["security_incident", "key_compromised", "admission_revoked", "namespace_suspended", "member_removed", "policy_change", "operator_request"] }
         }
       },
+      "SecurityDomainRegister": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/keys/security-domains (S4.10; SEAM-22 §3.19 op 0x0201 RegisterSecurityDomain): the security domain to register into the namespace's existing KMS key domain, its suite and the suite version",
+        "required": ["security_domain_id", "suite", "suite_version"],
+        "properties": {
+          "security_domain_id": { "type": "string", "pattern": "^sd_[0-9a-hjkmnp-tv-z]{26}$" },
+          "suite": { "type": "string", "enum": ["aes-256-gcm"] },
+          "suite_version": { "type": "integer", "minimum": 1, "maximum": 65535 }
+        }
+      },
+      "SecurityDomainRegistered": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/keys/security-domains (S4.10; SEAM-22 §3.19 op 0x0201 RegisterSecurityDomain): the namespace's registration of the security domain and the key authority it answers to. changed is false when an identical registration already stood; kms_audit_index (a decimal string) and audit_ref are present only when changed is true",
+        "required": ["security_domain_id", "suite", "suite_version", "key_authority", "changed"],
+        "properties": {
+          "security_domain_id": { "type": "string" },
+          "suite": { "type": "string" },
+          "suite_version": { "type": "integer" },
+          "key_authority": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["authority_id", "custody_profile", "transport_profile"],
+            "properties": {
+              "authority_id": { "type": "string" },
+              "custody_profile": { "type": "string" },
+              "transport_profile": { "type": "string" }
+            }
+          },
+          "kms_audit_index": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "changed": { "type": "boolean" },
+          "audit_ref": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["event_id", "partition", "commit_order"],
+            "properties": {
+              "event_id": { "type": "string" },
+              "partition": { "type": "integer", "minimum": 0, "maximum": 65535 },
+              "commit_order": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }
+            }
+          }
+        }
+      },
       "IngressGroupView": {
         "type": "object",
         "additionalProperties": false,

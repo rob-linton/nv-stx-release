@@ -4156,6 +4156,32 @@
         "success": { "status": 200, "description": "The revocation committed: the key and the KMS audit index" },
         "problems": [400, 401, 403, 404, 409, 413, 421, 422, 500, 503]
       }
+    },
+    {
+      "operation": "namespaces.keys.security_domains.register",
+      "method": "POST",
+      "path_template": "/v1/namespaces/{namespace_id}/keys/security-domains",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:namespaces.keys.security_domains.register" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 256 },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B14",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 157,
+      "request_schema": "SecurityDomainRegister",
+      "response_schema": "SecurityDomainRegistered",
+      "openapi": {
+        "summary": "Registers a security domain into the namespace's existing KMS key domain (SEAM-22 op 0x0201); an existing different registration is 409 KMS_STATE_CONFLICT before the KMS is asked; an identical one answers changed=false",
+        "success": { "status": 200, "description": "The registration: the security domain, its suite and the key authority" },
+        "problems": [400, 401, 403, 404, 409, 413, 421, 422, 500, 503]
+      }
     }
   ]
 }

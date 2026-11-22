@@ -16,8 +16,11 @@ use crate::records::security_domain_registration::SecurityDomainRegistration;
 use nv_stx_types::id::{CommitId, OutboxEventId, PrincipalId, SecurityDomainId};
 
 /// The purpose's whole table: in the namespace domain 0xC3 get and write (narrowed by the gate), the outbox event
-/// insert and the partition head get and compare-and-set. Nothing administrative, no scan, no delete.
+/// insert and the partition head get and compare-and-set; (S4.10b2-1b) its actor's 0x0B get and insert. Nothing
+/// administrative, no scan, no delete.
 const ALLOWS: &[(DomainClass, u8, FamilyOp)] = &[
+    (DomainClass::Namespace, 0x0B, Get),
+    (DomainClass::Namespace, 0x0B, Put),
     (DomainClass::Namespace, 0x70, Put),
     (DomainClass::Namespace, 0x71, Get),
     (DomainClass::Namespace, 0x71, Put),
@@ -170,6 +173,55 @@ fn s410b2_the_audit_append_is_admitted_only_beside_the_0xc3_insert() {
     scope_violation(g.put(&head, &h, None), "a head plain put");
     scope_violation(g.marker(&standalone()), "commit marker");
     scope_violation(g.marker(&object_marker()), "object marker");
+}
+
+/// (S4.10b2-1b, the route's SEAM-20 replay) ALLOW: a point get of the scope's own actor's 0x0B row at any time, and its
+/// insert after this transaction's 0xC3 insert. DENY: another actor's 0x0B row (read or written), the insert before the
+/// 0xC3 insert, a plain put or compare-and-set of it, a range read and a delete.
+#[test]
+fn s410b2_1b_the_idempotency_record_is_the_actors_own_and_beside_the_insert() {
+    use crate::authority::IdempotencyRecordKey;
+    use crate::records::idempotency::IdempotencyRecord;
+    let s = sdr_scope(2);
+    let mut g = ScopeGate::new(&s).unwrap();
+    let idem = |actor: [u8; 16]| {
+        IdempotencyRecordKey {
+            actor_id: actor,
+            idem_key: "register-key-0001".into(),
+        }
+        .encode(&s)
+        .unwrap()
+    };
+    let own = idem(*actor().as_bytes());
+    let other = idem([0x5B; 16]);
+    g.get::<IdempotencyRecord>(&own).unwrap();
+    scope_violation(
+        g.get::<IdempotencyRecord>(&other),
+        "another actor's 0x0B get",
+    );
+    // DENY: before the 0xC3 insert
+    scope_violation(
+        g.put(&own, &IdempotencyRecord::default(), Some(None)),
+        "a 0x0B insert without the 0xC3 insert",
+    );
+    g.put(&sdr_key(&s, 0x0C), &row(), Some(None)).unwrap();
+    // ALLOW: the actor's own insert beside the 0xC3 insert
+    g.put(&own, &IdempotencyRecord::default(), Some(None))
+        .unwrap();
+    scope_violation(
+        g.put(&other, &IdempotencyRecord::default(), Some(None)),
+        "another actor's 0x0B insert",
+    );
+    scope_violation(
+        g.put(&own, &IdempotencyRecord::default(), None),
+        "a 0x0B plain put",
+    );
+    scope_violation(
+        g.put(&own, &IdempotencyRecord::default(), Some(Some(1))),
+        "a 0x0B compare-and-set",
+    );
+    scope_violation(g.scan_of::<IdempotencyRecord>(), "a 0x0B range read");
+    scope_violation(g.delete::<IdempotencyRecord>(&own), "a 0x0B delete");
 }
 
 /// (nv-stx's condition 6) DENY: no other purpose writes, deletes or range-reads a 0xC3 row: the namespace profile and

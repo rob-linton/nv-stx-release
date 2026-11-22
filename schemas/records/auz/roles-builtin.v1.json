@@ -15,6 +15,7 @@
         "mgmt:namespaces.keys.get",
         "mgmt:namespaces.keys.rotate",
         "mgmt:namespaces.keys.revoke",
+        "mgmt:namespaces.keys.security_domains.register",
         "mgmt:namespaces.keys.rewrap"
       ],
       "never_combined_with": [
