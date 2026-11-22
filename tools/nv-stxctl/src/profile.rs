@@ -587,6 +587,8 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
                 | ["user", "s3-credentials", ..]
                 | ["tenant" | "namespace" | "bucket" | "user", "show" | "list"]
                 | ["tenant" | "namespace" | "user", "limits", "show" | "set"]
+                // S2.19: a tenant's and a namespace's usage
+                | ["tenant" | "namespace", "usage", "show"]
                 | ["login" | "logout"]
                 | ["api", "call", ..]
         )
@@ -750,7 +752,8 @@ const CLUSTER_UNSUPPORTED: &str = "authority cluster is not supported by this nv
                                    `namespace backups create|show|export|exports show`, `tenant \
                                    plugin-installations create|list|show|enable|disable`, `namespace create`, \
                                    `user s3-credentials create|revoke`, \
-                                   the `tenant`, `namespace` and `user` limits show and set verbs and `api call` of a \
+                                   the `tenant`, `namespace` and `user` limits show and set verbs, `tenant usage \
+                                   show`, `namespace usage show` and `api call` of a \
                                    cluster-authority route only";
 
 /// The node and cluster transports' fallback from the selected profile (S7-R2, S7-R3).

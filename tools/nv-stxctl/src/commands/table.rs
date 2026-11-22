@@ -1760,6 +1760,22 @@ pub(crate) const COMMANDS: &[Command] = &[
         ],
         "Changes a tenant user's grants in 1 to 64 namespaces with the file's UserLimitsPatch (the tenant root only).",
     ),
+    // S2.19: a tenant's and a namespace's usage, cluster authority only (CP-023 judges the caller, CP-019 counts)
+    cluster(
+        "tenant.usage.show",
+        &["tenant", "usage", "show"],
+        &[R("tenants.usage.get")],
+        &[CLUSTER, Arg::req("--tenant", "tenant_id")],
+        "A tenant's usage, the sum of its namespaces' (coverage partial: the sums are a lower bound); no ETag.",
+    ),
+    cluster(
+        "namespace.usage.show",
+        &["namespace", "usage", "show"],
+        &[R("namespaces.usage.get")],
+        &[CLUSTER, Arg::req("--namespace", "namespace_id")],
+        "A namespace's usage per dimension and per bucket owner (coverage partial: the sums are a lower bound); no \
+         ETag.",
+    ),
     // S2.19 slice 16: the cluster's trusted-time policy, a bucket's integrity setting and a namespace's backup
     // policies, cluster authority only (CP-023, CP-005 and storage judge each)
     cluster(

@@ -93,7 +93,7 @@ output in place. `cargo test -p nv-stxctl` (`commands::skill_tests::the_skill_in
 - `upgrades show <upgrade_id> [--wait] [--wait-timeout-s <wait_timeout_seconds>]`: One core upgrade; --wait reads it every 2 s until completed, cancelled, reverted or failed (a limit reached first exits 17).
 - `upgrades start <upgrade_id> [--idempotency-key <idempotency_key>]`: Starts a planned core upgrade.
 
-### Cluster authority (`--authority cluster`, `agent.mgmt.cluster`) (72)
+### Cluster authority (`--authority cluster`, `agent.mgmt.cluster`) (74)
 
 - `bucket integrity set --authority <authority_cluster> --namespace <namespace_id> --bucket-id <bucket_id> --file <path> --if-match <integrity_revision> [--idempotency-key <idempotency_key>]`: Sets or clears one bucket's "requires whole SHA-256" setting from the file's document, at its revision.
 - `bucket integrity show --authority <authority_cluster> --namespace <namespace_id> --bucket-id <bucket_id>`: One bucket's "requires whole SHA-256" setting and its revision (the tenant root only).
@@ -135,6 +135,7 @@ output in place. `cargo test -p nv-stxctl` (`commands::skill_tests::the_skill_in
 - `namespace role-bindings revoke --authority <authority_cluster> --namespace <namespace_id> <role_binding_id> [--idempotency-key <idempotency_key>]`: Revokes one of a namespace's role bindings (the tenant root only).
 - `namespace security-profile set --authority <authority_cluster> --namespace <namespace_id> --file <path> --if-match <profile_revision> [--idempotency-key <idempotency_key>]`: Replaces a namespace's encryption and compression defaults with the file's document, at the profile's revision.
 - `namespace show --authority <authority_cluster> --namespace <namespace_id>`: One namespace of the caller's tenant.
+- `namespace usage show --authority <authority_cluster> --namespace <namespace_id>`: A namespace's usage per dimension and per bucket owner (coverage partial: the sums are a lower bound); no ETag.
 - `racks sessions create --authority <authority_cluster> --namespace <namespace_id> --ticket-out <new_file> [--publisher <publisher_id>]`: A signed 30 Hz fast-session ticket for a native client; the ticket goes only to --ticket-out, a new 0600 file, and its expiry, WebTransport URL and endpoint digest are printed.
 - `racks snapshot --authority <authority_cluster> --namespace <namespace_id>`: A namespace's reliable rack view: baseline age and the fast channel apart, each edge's own rate.
 - `racks watch --authority <authority_cluster> --namespace <namespace_id> [--count <event_count>] [--duration <stream_seconds>]`: A namespace's 1 Hz rack stream, one line per event, until --count baseline events or --duration.
@@ -159,6 +160,7 @@ output in place. `cargo test -p nv-stxctl` (`commands::skill_tests::the_skill_in
 - `tenant plugin-installations list --authority <authority_cluster> --tenant <tenant_id>`: Every plugin installation of the tenant (the tenant root only).
 - `tenant plugin-installations show --authority <authority_cluster> --tenant <tenant_id> <installation_id>`: One plugin installation of the tenant, with its generation as the ETag (the tenant root only).
 - `tenant show --authority <authority_cluster> --tenant <tenant_id>`: One tenant.
+- `tenant usage show --authority <authority_cluster> --tenant <tenant_id>`: A tenant's usage, the sum of its namespaces' (coverage partial: the sums are a lower bound); no ETag.
 - `usage metered --authority <authority_cluster> --tenant <tenant_id> --namespace <namespace_id> --from <epoch_ms> --to <epoch_ms> [--meter <meter_id>] [--after <usage_cursor>] [--limit <usage_limit>]`: A namespace's metered usage: one line per row with its interval state, then its gaps and the watermark; the next cursor on stderr.
 - `user create --authority <authority_cluster> --tenant <tenant_id> --namespace <namespace_id> --secret-out <new_file> [--idempotency-key <idempotency_key>]`: Creates a tenant user with its first S3 credential in a namespace of the tenant (a system super administrator only); the secret goes only to --secret-out, a new 0600 file in the s3 --credentials form, and is never printed.
 - `user limits set --authority <authority_cluster> --tenant <tenant_id> --user <principal_id> --file <path> --if-match <grant_revision> [--idempotency-key <idempotency_key>]`: Changes a tenant user's grants in 1 to 64 namespaces with the file's UserLimitsPatch (the tenant root only).

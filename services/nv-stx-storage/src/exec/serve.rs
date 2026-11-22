@@ -114,6 +114,8 @@ mod scrub;
 mod repository_read;
 // (S4.18 T2-1c-2) CP-005's recovery host methods over this server's publication and metadata authority
 mod recovery;
+// (S4.18 T5-1b) a namespace export's pool payload read through this server's GET engine, at the export's snapshot
+mod export_read;
 
 // (S3.9 slice 3) a job's `read_range`: the committed generation its event names, through this server's GET engine
 #[cfg(feature = "dev-gate")]
@@ -3680,10 +3682,14 @@ fn spawn_sealer(sealer: Arc<AuditSealer>, meta: SharedAuthority, rt: Handle) {
                 std::thread::sleep(SEAL_TICK);
                 super::reserve_prof::slept(slept);
                 rt.block_on(sealer.run_once(meta.authority()));
+                // OD-TEL-24 (borrowed): the infrastructure T2 stream's sealer, the same thread, tick and signer
+                rt.block_on(sealer.seal_infra(meta.authority()));
             }
         });
     if spawned.is_err() {
-        tracing::error!("exec: the audit sealer thread did not start; no T1 batch is sealed");
+        tracing::error!(
+            "exec: the audit sealer thread did not start; no T1 or infrastructure batch is sealed"
+        );
     }
 }
 

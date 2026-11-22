@@ -140,7 +140,7 @@ use Source::Registry;
 /// The operations with no command, each with its reason. A later slice that adds a command removes its entry: the
 /// contract fails while both exist.
 pub(super) const ALLOWLIST: &[Allow] = &[
-    // the route registry: 4
+    // the route registry: 2
     allow(
         Registry,
         "system.kms.admin_requests.create",
@@ -156,22 +156,6 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         Some("a later slice"),
         "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
          a later slice",
-    ),
-    allow(
-        Registry,
-        "namespaces.usage.get",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
-         slice 1)",
-    ),
-    allow(
-        Registry,
-        "tenants.usage.get",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
-         slice 1)",
     ),
     // /dev/v1: none (S2.19's test-clock row typed the two test-clock operations as `console dev sessions test-clock
     // get|set`)

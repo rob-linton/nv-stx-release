@@ -369,6 +369,8 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      namespace limits set --namespace <namespace_id> --file <limits.json> --if-match <revision> [--idempotency-key <key>]   (--authority cluster; --if-match n of show's etag \"r<n>\", configured_generation + 1, 1 before any document; the file's exact bytes, at most 16384; key generated when absent)\n          \
      user limits show --tenant <tenant_id> --user <principal_id>   (--authority cluster; no ETag: each namespace's grant_generation)\n          \
      user limits set --tenant <tenant_id> --user <principal_id> --file <limits.json> --if-match <revision> [--idempotency-key <key>]   (--authority cluster, the tenant root; --if-match is every changing entry's grant_generation + 1, 1 for no grant yet; the file's exact bytes, at most 16384; key generated when absent)\n          \
+     tenant usage show --tenant <tenant_id>   (--authority cluster; the sum of the tenant's namespaces', a lower bound when coverage is partial; no ETag)\n          \
+     namespace usage show --namespace <namespace_id>   (--authority cluster; per dimension and bucket owner, a lower bound when coverage is partial; no ETag)\n          \
      system time-policy show   (--authority cluster; the cluster's trusted-time policy, its ETag \"r<generation>\")\n          \
      system time-policy set --file <policy.json> --if-match <generation> [--idempotency-key <key>]   (--authority cluster; the file's exact bytes, at most 16384; --if-match 0 expects no policy, n the generation `time-policy show` answered; key generated when absent)\n          \
      bucket integrity show --namespace <namespace_id> --bucket-id <bucket_id>   (--authority cluster; its ETag \"r<bucket_policy_generation>\")\n          \
@@ -652,6 +654,8 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("namespace limits set", "namespaces.limits.update"),
     ("user limits show", "tenants.users.limits.get"),
     ("user limits set", "tenants.users.limits.update"),
+    ("tenant usage show", "tenants.usage.get"),
+    ("namespace usage show", "namespaces.usage.get"),
     ("system time-policy show", "system.time_policy.get"),
     ("system time-policy set", "system.time_policy.update"),
     ("bucket integrity show", "namespaces.buckets.integrity.get"),
@@ -2687,6 +2691,97 @@ pub(crate) fn backup_export_table(body: &[u8]) -> Option<String> {
     Some(kv_rows(&rows))
 }
 
+/// The `tenant usage show` and `namespace usage show` table (S2.19), from a `UsageView`: SCOPE, then one row per
+/// dimension (DIMENSION UNIT COMMITTED RESERVED COVERAGE UNCOUNTED-BUCKETS UNREADABLE-NAMESPACES, `-` where the scope
+/// has no such count), then, when any dimension lists bucket owners (a namespace's view), one row per owner (OWNER
+/// DIMENSION BUCKETS COMMITTED RESERVED COUNTED). The numbers are the server's decimal strings, as received. `None` when
+/// the body is not a `UsageView`, and the raw body is printed instead; members the schema adds later are ignored.
+pub(crate) fn scope_usage_table(body: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct View {
+        scope: String,
+        dimensions: Vec<Dimension>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Dimension {
+        dimension: String,
+        unit: String,
+        usage: Usage,
+        #[serde(default)]
+        owners: Vec<Owner>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Usage {
+        committed: String,
+        reserved: String,
+        coverage: String,
+        uncounted_buckets: String,
+        unreadable_namespaces: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Owner {
+        principal_id: String,
+        buckets: String,
+        committed: String,
+        reserved: String,
+        counted: bool,
+    }
+    let v: View = serde_json::from_slice(body).ok()?;
+    let mut s = kv_rows(&[("SCOPE", v.scope)]);
+    s.push_str(&columns(
+        [
+            "DIMENSION",
+            "UNIT",
+            "COMMITTED",
+            "RESERVED",
+            "COVERAGE",
+            "UNCOUNTED-BUCKETS",
+            "UNREADABLE-NAMESPACES",
+        ]
+        .map(str::to_owned),
+        v.dimensions.iter().map(|d| {
+            [
+                d.dimension.clone(),
+                d.unit.clone(),
+                d.usage.committed.clone(),
+                d.usage.reserved.clone(),
+                d.usage.coverage.clone(),
+                d.usage.uncounted_buckets.clone(),
+                d.usage
+                    .unreadable_namespaces
+                    .clone()
+                    .unwrap_or_else(|| "-".to_owned()),
+            ]
+        }),
+    ));
+    if v.dimensions.iter().any(|d| !d.owners.is_empty()) {
+        s.push_str(&columns(
+            [
+                "OWNER",
+                "DIMENSION",
+                "BUCKETS",
+                "COMMITTED",
+                "RESERVED",
+                "COUNTED",
+            ]
+            .map(str::to_owned),
+            v.dimensions.iter().flat_map(|d| {
+                d.owners.iter().map(|o| {
+                    [
+                        o.principal_id.clone(),
+                        d.dimension.clone(),
+                        o.buckets.clone(),
+                        o.committed.clone(),
+                        o.reserved.clone(),
+                        if o.counted { "yes" } else { "no" }.to_owned(),
+                    ]
+                })
+            }),
+        ));
+    }
+    Some(s)
+}
+
 /// The `config show` table (S5c-R5, view v1): key/value rows NODE, GENERATION, DESIRED (`none` while no document is
 /// applied, else `services: <roles>`), DEVELOPMENT (`<mode> (epoch <n>)`) and VERIFICATION (the policy's mode), then the footprint as
 /// `node footprint` prints it (the JSON object and a newline). The view is decoded strictly: `None` when the body is
@@ -2850,6 +2945,11 @@ pub(crate) enum Inventory {
     /// `tenant|namespace|user limits show` (S2.19 slice 14): `GET` of the scope's `/limits` path (`tenants.limits.get`,
     /// `namespaces.limits.get`, `tenants.users.limits.get`).
     Limits(LimitsScope),
+    /// `tenant usage show --tenant <id>` (S2.19): `GET /v1/tenants/{tenant_id}/usage` (`tenants.usage.get`).
+    TenantUsage { tenant: String },
+    /// `namespace usage show --namespace <id>` (S2.19): `GET /v1/namespaces/{namespace_id}/usage`
+    /// (`namespaces.usage.get`).
+    NamespaceUsage { namespace: String },
 }
 
 /// Whose limits a `limits show|set` verb names (S2.19 slice 14), each ID a checked SEAM-02 text.
@@ -2899,14 +2999,14 @@ impl Inventory {
         user: Option<&str>,
     ) -> Result<Self, String> {
         // S2.19 slice 14: the `limits show|set` verbs name their scope with the same options
+        // S2.19: so do the `usage show` verbs
         let takes: &[&str] = match (noun, verb) {
-            ("tenant", "show" | "limits show" | "limits set")
+            ("tenant", "show" | "limits show" | "limits set" | "usage show")
             | ("namespace", "list")
             | ("user", "list") => &["--tenant"],
             ("tenant", "list") => &[],
-            ("namespace", "show" | "limits show" | "limits set") | ("bucket", "list") => {
-                &["--namespace"]
-            }
+            ("namespace", "show" | "limits show" | "limits set" | "usage show")
+            | ("bucket", "list") => &["--namespace"],
             ("bucket", "show") => &["--namespace", "--bucket-id"],
             ("user", "show" | "limits show" | "limits set") => &["--tenant", "--user"],
             _ => return Err(format!("`{noun} {verb}` is not an inventory verb")),
@@ -2946,6 +3046,12 @@ impl Inventory {
                 tenant: id("--tenant", tenant)?,
                 user: id("--user", user)?,
             }),
+            ("tenant", "usage show") => Self::TenantUsage {
+                tenant: id("--tenant", tenant)?,
+            },
+            ("namespace", "usage show") => Self::NamespaceUsage {
+                namespace: id("--namespace", namespace)?,
+            },
             ("tenant", "show") => Self::TenantShow {
                 tenant: id("--tenant", tenant)?,
             },
@@ -2988,6 +3094,8 @@ impl Inventory {
             Self::UserShow { tenant, user } => format!("/v1/tenants/{tenant}/users/{user}"),
             Self::UserList { tenant } => format!("/v1/tenants/{tenant}/users"),
             Self::Limits(scope) => scope.path(),
+            Self::TenantUsage { tenant } => format!("/v1/tenants/{tenant}/usage"),
+            Self::NamespaceUsage { namespace } => format!("/v1/namespaces/{namespace}/usage"),
         }
     }
 }
@@ -5201,6 +5309,10 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         ([noun @ ("tenant" | "namespace" | "user"), "limits", "show"], None) => Command::Inventory(
             Inventory::parse(noun, "limits show", tenant, namespace, bucket_id, user)?,
         ),
+        // S2.19: a tenant's or a namespace's usage (cluster authority only, profile.rs), its ID checked the same way
+        ([noun @ ("tenant" | "namespace"), "usage", "show"], None) => Command::Inventory(
+            Inventory::parse(noun, "usage show", tenant, namespace, bucket_id, user)?,
+        ),
         ([noun @ ("tenant" | "namespace" | "user"), "limits", "set"], None) => {
             let Inventory::Limits(scope) =
                 Inventory::parse(noun, "limits set", tenant, namespace, bucket_id, user)?
@@ -6078,7 +6190,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     {
         return Err(
             "--tenant and --namespace belong to `search`, `index list`, `bucket versions`, `usage metered`, the `tenant`, \
-             `namespace`, `bucket` and `user` show and list verbs, `user s3-credentials create|revoke` and the `tenant`, `namespace` and `user` limits verbs only (--tenant also to the `tenant plugin-installations` verbs and `namespace create`; --namespace also to `racks snapshot`, `racks watch`, `metrics`, `job reprocess`, \
+             `namespace`, `bucket` and `user` show and list verbs, `user s3-credentials create|revoke`, the `tenant`, `namespace` and `user` limits verbs and the `tenant` and `namespace` usage show verbs only (--tenant also to the `tenant plugin-installations` verbs and `namespace create`; --namespace also to `racks snapshot`, `racks watch`, `metrics`, `job reprocess`, \
              `bucket integrity show|set`, the `namespace` verbs and the `bucket plugin-bindings` verbs, whose tenant is the caller's own)"
                 .to_owned(),
         );
@@ -8244,6 +8356,9 @@ pub(crate) fn run_paced(
                     Command::BackupExport { .. } | Command::BackupExportShow { .. } => {
                         backup_export_table(&body)
                     }
+                    Command::Inventory(
+                        Inventory::TenantUsage { .. } | Inventory::NamespaceUsage { .. },
+                    ) => scope_usage_table(&body),
                     // S2.19 tenant verbs (the key add's table is deliver_secret's, without the secret)
                     Command::NamespaceCreate { .. }
                     | Command::UserCredentialRevoke { .. }
