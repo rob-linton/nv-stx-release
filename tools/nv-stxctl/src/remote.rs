@@ -271,6 +271,8 @@ mod family;
 mod unseal;
 // S4.21: `racks snapshot` and `racks watch`, the commands this build serves at cluster authority
 pub(crate) mod racks;
+// S4.20 P1b-3c1: `usage metered`, one namespace's metered usage at cluster authority
+pub(crate) mod usage;
 
 /// The usage line.
 pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority node|console|cluster] --endpoint https://<host>[:<port>] --ca-file <path> [--token-file <path> | --token-ssm <parameter>] [--output agent|table|json|raw] <command>\n       \
@@ -320,6 +322,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--content-type <t> | [--size-min <bytes>] [--size-max <bytes>]] [--page-size <n>] [--cursor <cursor>] [--count] [--facet <field>]...   (--authority cluster: the agent.mgmt.cluster endpoint)\n          \
      index list --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>   (--authority cluster)\n          \
      bucket versions --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>   (--authority cluster)\n          \
+     job reprocess --namespace <namespace_id> --bucket-id <bucket_id> --object-key <key> --version-id <version_id|null> [--idempotency-key <key>]   (--authority cluster; queues one job.requested job of that exact version; null is the null version, never the latest)\n          \
      tenant show --tenant <tenant_id>   (--authority cluster)\n          \
      tenant list   (--authority cluster)\n          \
      namespace show --namespace <namespace_id>   (--authority cluster; the tenant is the caller's own)\n          \
@@ -340,6 +343,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      racks watch --namespace <namespace_id> [--count <n>] [--duration <s>]   (--authority cluster; stops after n baseline events, 1..=1000, default 10, or s seconds, 1..=300, default 300)\n          \
      racks sessions create --namespace <namespace_id> --ticket-out <new file> [--publisher <publisher_id>]   (--authority cluster; a 30 Hz fast-session ticket for a native client, no key: it changes no state; the ticket is a credential and goes only to --ticket-out, a new 0600 file; its expiry, URL and endpoint digest are printed)\n          \
      metrics --namespace <namespace_id>   (--authority cluster; the namespace's Prometheus text, or `not recorded (recorder cap)`)\n          \
+     usage metered --tenant <tenant_id> --namespace <namespace_id> --from <epoch_ms> --to <epoch_ms> [--meter <meter_id>] [--after <cursor>] [--limit <n>]   (--authority cluster; provisional, at most 24 ledger intervals; the next cursor on stderr)\n          \
      namespace security-profile set --namespace <namespace_id> --file <profile.json> --if-match <revision> [--idempotency-key <key>]   (--authority cluster; the file's exact bytes, at most 4096; key generated when absent)\n          \
      namespace role-bindings grant --namespace <namespace_id> --principal <principal_id> --role namespace.admin|namespace.key-admin [--idempotency-key <key>]   (--authority cluster; key generated when absent)\n          \
      namespace role-bindings revoke --namespace <namespace_id> <role_binding_id> [--idempotency-key <key>]   (--authority cluster; key generated when absent)\n          \
@@ -542,6 +546,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("search", "search.query"),
     ("index list", "namespaces.buckets.metadata_indexes.list"),
     ("bucket versions", "namespaces.buckets.version_counts.get"),
+    ("job reprocess", "namespaces.jobs.create"),
     ("tenant show", "tenants.get"),
     ("tenant list", "tenants.list"),
     ("namespace show", "namespaces.get"),
@@ -571,6 +576,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
         "namespaces.observability.racks.sessions.create",
     ),
     ("metrics", "namespaces.observability.metrics.get"),
+    ("usage metered", "tenants.billing.usage.get"),
     (
         "namespace security-profile set",
         "namespaces.security_profile.update",
@@ -1138,6 +1144,11 @@ pub(crate) enum Command {
         /// The canonical `ns_…` text.
         namespace: String,
     },
+    /// `usage metered --tenant <tn_…> --namespace <ns_…> --from <ms> --to <ms> [--meter <id>] [--after <cursor>]
+    /// [--limit <n>]` (S4.20 P1b-3c1; SEAM-25 §3.25): `GET /v1/tenants/{tenant_id}/billing/usage?namespace_id=…`, at
+    /// cluster authority ([`usage`]). The table is one line per usage row, then the gaps; the next cursor goes to
+    /// stderr.
+    UsageMetered(usage::Metered),
     /// `namespace security-profile set --namespace <ns_…> --file <profile.json> --if-match <revision>
     /// [--idempotency-key <key>]` (S2.19 slice 11): `PATCH /v1/namespaces/{namespace_id}/security-profile` of the file's
     /// exact bytes under `If-Match: "r<revision>"`, at cluster authority only (CP-023 judges the body).
@@ -1592,6 +1603,19 @@ pub(crate) enum Command {
         tenant: String,
         namespace: String,
         bucket_id: String,
+    },
+    /// `job reprocess --namespace <id> --bucket-id <id> --object-key <key> --version-id <id|null> [--idempotency-key
+    /// <key>]` (S3.9 slice 5, API-P04): `POST /v1/namespaces/{namespace_id}/jobs` with a [`JobCreate`] body, at cluster
+    /// authority (the tenant is the session's). The namespace and bucket are checked SEAM-02 ID texts, the object key
+    /// 1-1,024 bytes (refused, never truncated), the version a public version ID or `null` (the null version, never the
+    /// latest).
+    ///
+    /// [`JobCreate`]: nv_stx_mgmt_api::jobs::JobCreate
+    JobReprocess {
+        namespace: String,
+        body: nv_stx_mgmt_api::jobs::JobCreate,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
     },
     /// S4.19 task 1 (WP-D3-19): the read-only inventories, `tenant|namespace|bucket|user show|list` (and S2.19 slice
     /// 14's `tenant|namespace|user limits show`), cluster authority only, as `bucket versions`. One `GET` of the
@@ -2726,6 +2750,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::NsMetrics { namespace } => {
             Some(nv_stx_mgmt_api::metrics::ns_metrics_path(namespace))
         }
+        Command::UsageMetered(m) => Some(usage::target(m)),
         // S2.19 slice 13: the IDs and the token were checked at parse, so none can reshape the target
         Command::MembershipShow => Some(MEMBERSHIP_PATH.to_owned()),
         Command::IngressGroupShow { group } => Some(format!("{INGRESS_GROUPS_PATH}/{group}")),
@@ -2907,6 +2932,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::CoreUpgradePlan { .. }
         | Command::CoreUpgradeStart { .. }
         | Command::Search(_)
+        | Command::JobReprocess { .. }
         | Command::ConfigExport
         | Command::ConfigApply { .. }
         | Command::ConfigValidate { .. }
@@ -3934,6 +3960,9 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let namespace = lx.one("--namespace");
     let bucket = lx.one("--bucket");
     let bucket_id = lx.one("--bucket-id");
+    // S3.9 slice 5: `job reprocess`'s object key and version (with --namespace, --bucket-id and --idempotency-key)
+    let object_key = lx.one("--object-key");
+    let version_id = lx.one("--version-id");
     let user = lx.one("--user");
     let prefix = lx.one("--prefix");
     let login = lx.one("--login");
@@ -3958,6 +3987,12 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let share_fd_flag = lx.one("--share-fd");
     let mut su_kind = lx.one("--kind");
     let wait_timeout_s = lx.one("--wait-timeout-s");
+    // S4.20 P1b-3c1: `usage metered`'s own options (with --tenant and --namespace)
+    let usage_from = lx.one("--from");
+    let usage_to = lx.one("--to");
+    let usage_meter = lx.one("--meter");
+    let usage_after = lx.one("--after");
+    let usage_limit = lx.one("--limit");
     let desired = lx.one("--desired");
     let teardown = lx.one("--teardown");
     let reason = lx.one("--reason");
@@ -4192,6 +4227,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 | ["accounts", "disable", _]
                 | ["service-upgrades", "plan" | "start" | "cancel", _]
                 | ["upgrades", "plan" | "start", _]
+                | ["job", "reprocess"]
                 | ["plugins", "staged", "delete", _]
                 | [
                     "plugins",
@@ -4242,7 +4278,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
              observability apply`, `config apply`, `plugins install`, `service-upgrades plan|start|cancel`, \
              `console register`, `upgrades plan|start`, `accounts create`, `accounts disable`, `user create`, \
              `tenant create`, `namespace restores create|abort`, \
-             `plugins staged delete`, `plugins installations set-state|remove|revoke`, `namespace security-profile set|role-bindings grant|role-bindings revoke`, \
+             `plugins staged delete`, `plugins installations set-state|remove|revoke`, `job reprocess`, `namespace security-profile set|role-bindings grant|role-bindings revoke`, \
              `bucket plugin-bindings create|enable|disable|config set`, `system time-policy set`, \
              `bucket integrity set`, `bucket ownership transfer`, `namespace backup-policies create`, `namespace backups create`, \
              `tenant plugin-installations create`, \
@@ -4653,6 +4689,37 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 bucket_id: b.to_owned(),
             }
         }
+        // S3.9 slice 5: the tenant is the session's, so there is no --tenant
+        (["job", "reprocess"], None) => {
+            let (Some(n), Some(b), Some(k), Some(v)) =
+                (namespace, bucket_id, object_key, version_id)
+            else {
+                return Err(
+                    "job reprocess needs --namespace, --bucket-id, --object-key and --version-id"
+                        .to_owned(),
+                );
+            };
+            // the namespace goes into the request target: only checked text, never percent-encoded
+            NamespaceId::parse_text(n)
+                .map_err(|_| format!("--namespace {n} is not a namespace ID (ns_…)"))?;
+            BucketId::parse_text(b)
+                .map_err(|_| format!("--bucket-id {b} is not a bucket ID (bk_…)"))?;
+            // SEAM-02 INV-DM-05: 1-1,024 bytes, refused rather than truncated (the key's value is not echoed)
+            nv_stx_types::name::ObjectKey::from_wire_bytes(k.as_bytes())
+                .map_err(|_| "--object-key is not an object key (1 to 1024 bytes)".to_owned())?;
+            // `null` is the null version, never the latest
+            v.parse::<nv_stx_types::version::PublicVersionId>()
+                .map_err(|_| format!("--version-id {v} is not a version ID (or null)"))?;
+            Command::JobReprocess {
+                namespace: n.to_owned(),
+                body: nv_stx_mgmt_api::jobs::JobCreate {
+                    bucket_id: b.to_owned(),
+                    key: k.to_owned(),
+                    version_id: v.to_owned(),
+                },
+                key: valid_key(key)?,
+            }
+        }
         (
             [
                 noun @ ("tenant" | "namespace" | "bucket" | "user"),
@@ -4686,6 +4753,16 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             }
         }
         (["system", "metrics"], None) => Command::SystemMetrics,
+        // S4.20 P1b-3c1: every value checked text (`usage::parse`); the server owns the ranges
+        (["usage", "metered"], None) => Command::UsageMetered(usage::parse(
+            tenant,
+            namespace,
+            usage_from,
+            usage_to,
+            usage_meter,
+            usage_after,
+            usage_limit,
+        )?),
         // S4.22 task 2 slices 2-3: as `racks snapshot`, the namespace is the only path parameter, checked text
         (["metrics"], None) => {
             let n = namespace.ok_or("metrics needs --namespace <namespace_id>")?;
@@ -5362,6 +5439,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                  `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>] [--size-min <bytes>] [--size-max <bytes>] [--count] [--facet <field>]`, \
                  `index list --tenant <id> --namespace <id> --bucket-id <id>`, \
                  `bucket versions --tenant <id> --namespace <id> --bucket-id <id>`, \
+                 `job reprocess --namespace <id> --bucket-id <id> --object-key <key> --version-id <id|null>`, \
                  `tenant show --tenant <id>`, `tenant list`, `namespace show --namespace <id>`, \
                  `namespace list --tenant <id>`, `bucket show --namespace <id> --bucket-id <id>`, \
                  `bucket list --namespace <id>`, `user show --tenant <id> --user <id>`, `user list --tenant <id>`, \
@@ -5405,6 +5483,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         Command::RacksSnapshot { .. }
             | Command::RacksWatch { .. }
             | Command::NsMetrics { .. }
+            | Command::JobReprocess { .. }
             | Command::RacksSessionCreate { .. }
             | Command::KeyList { .. }
             | Command::KeyShow { .. }
@@ -5441,6 +5520,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 | Command::UserCreate { .. }
                 | Command::IndexList { .. }
                 | Command::BucketVersions { .. }
+                | Command::UsageMetered(_)
                 | Command::Inventory(_)
                 | Command::LimitsSet { .. }
         )
@@ -5454,10 +5534,18 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             ))
     {
         return Err(
-            "--tenant and --namespace belong to `search`, `index list`, `bucket versions`, the `tenant`, \
-             `namespace`, `bucket` and `user` show and list verbs and the `tenant`, `namespace` and `user` limits verbs only (--tenant also to the `tenant plugin-installations` verbs; --namespace also to `racks snapshot`, `racks watch`, `metrics`, \
+            "--tenant and --namespace belong to `search`, `index list`, `bucket versions`, `usage metered`, the `tenant`, \
+             `namespace`, `bucket` and `user` show and list verbs and the `tenant`, `namespace` and `user` limits verbs only (--tenant also to the `tenant plugin-installations` verbs; --namespace also to `racks snapshot`, `racks watch`, `metrics`, `job reprocess`, \
              `bucket integrity show|set`, the `namespace` verbs and the `bucket plugin-bindings` verbs, whose tenant is the caller's own)"
                 .to_owned(),
+        );
+    }
+    if (usage_from, usage_to, usage_meter, usage_after, usage_limit)
+        != (None, None, None, None, None)
+        && !matches!(command, Command::UsageMetered(_))
+    {
+        return Err(
+            "--from, --to, --meter, --after and --limit belong to `usage metered` only".to_owned(),
         );
     }
     // S2.19 slice 14: the limits verbs took their own ID options (Inventory::parse refused any other)
@@ -5495,6 +5583,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             command,
             Command::IndexList { .. }
                 | Command::BucketVersions { .. }
+                | Command::JobReprocess { .. }
                 | Command::Inventory(Inventory::BucketShow { .. })
                 | Command::BucketIntegrityShow { .. }
                 | Command::BucketIntegritySet { .. }
@@ -5503,9 +5592,14 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     {
         return Err(
             "--bucket-id belongs to `index list`, `bucket versions`, `bucket show`, `bucket integrity show|set`, `bucket \
-             ownership transfer` and the `bucket plugin-bindings` verbs only"
+             ownership transfer` and the `bucket plugin-bindings` verbs only (and `job reprocess`)"
                 .to_owned(),
         );
+    }
+    if (object_key.is_some() || version_id.is_some())
+        && !matches!(command, Command::JobReprocess { .. })
+    {
+        return Err("--object-key and --version-id belong to `job reprocess` only".to_owned());
     }
     // S2.19 slice 2: the `login --username` and `accounts create` arms took --password-ssm; one left was given elsewhere
     if password_ssm.is_some() {
@@ -7009,6 +7103,29 @@ pub(crate) fn run_paced(
             replay = Some(account_create_replay_line(&key, login, roles));
             (client.account_create_head(&key, payload.len()), true)
         }
+        // S3.9 slice 5: the job request's JSON body under the caller's key, or one from the OS CSPRNG
+        Command::JobReprocess {
+            namespace,
+            body,
+            key,
+        } => {
+            payload = match serde_json::to_vec(body) {
+                Ok(b) => b,
+                Err(_) => return EXIT_INTERNAL,
+            };
+            let key = match key.clone().map_or_else(idem::generate, Ok) {
+                Ok(k) => k,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: {e}");
+                    return EXIT_INTERNAL;
+                }
+            };
+            // the object key is the caller's own text, so the replay line names the flags, never the key's value
+            replay = Some(format!(
+                "idempotency key: {key} (replay: nv-stxctl ... job reprocess with the same flags --idempotency-key {key})"
+            ));
+            (client.job_create_head(namespace, &key, payload.len()), true)
+        }
         Command::AccountDisable { principal, key } => {
             let key = match key.clone().map_or_else(idem::generate, Ok) {
                 Ok(k) => k,
@@ -7557,12 +7674,20 @@ pub(crate) fn run_paced(
                     Command::Search(_) => search_table(&body),
                     Command::IndexList { .. } => index_table(&body),
                     Command::BucketVersions { .. } => versions_table(&body),
+                    Command::UsageMetered(_) => usage::table(&body),
                     Command::RacksSnapshot { .. } => {
                         racks::snapshot_table(&body, racks::wall_now_ms())
                     }
                     _ => None,
                 })
                 .flatten();
+            // S4.20 P1b-3c1: as the search, the next page's cursor goes to stderr
+            if matches!(command, Command::UsageMetered(_))
+                && (200..300).contains(&status)
+                && let Some(c) = usage::next_cursor(&body)
+            {
+                let _ = writeln!(err, "next cursor: {c}");
+            }
             // S4.2 c: as the audit list, the next page's cursor goes to stderr
             if matches!(command, Command::Search(_))
                 && (200..300).contains(&status)

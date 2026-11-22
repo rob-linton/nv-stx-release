@@ -1,0 +1,23 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 1.0
+//
+// A record body of SEAM-03 §3.6 (S85; the SEAM-03 owner nv-stx5's ruling of 19 November 2026): the namespace
+// BindingState `0x85` value (`schema_id` 0x034B, a pilot allocation in MD's 0x03xx range; `schema_version` 1), key
+// `(binding_id, binding_key)` under the binding's namespace. One key of one plugin binding's private state, SEAM-16
+// §3.12.4 (`state_get` / `state_compare_exchange`, capability `state.private`). The state's version is the value
+// header's `record_revision` (1 on create, +1 on each exchange), never a body field. Written only by CP-019 under the
+// BindingState scope, insert-if-absent or compare-and-set at the revision read, in a transaction that checks the
+// binding is Active. Decode rules R1, R2 and R4 (§3.6.11); every refusal is MD_VALUE_MALFORMED. Field numbers are never
+// reused.
+syntax = "proto3";
+
+package nvstx.md.v1;
+
+// 0x034B, namespace family 0x85.
+message BindingStateValue {
+  bytes binding_id = 1;  // the owning PluginBinding's ID (SEAM-02 `pb`), 16 B, never all-zero; equal to the key's
+                         // binding_id (INV-MD-02: ownership in both key and value)
+  bytes value = 2;       // the state value, at most 61,440 B (SEAM-16 §3.12.4); may be empty
+  bytes commit_id = 3;   // the CommitId of the writing transaction, 16 B, never all-zero; an undetermined commit is
+                         // settled by reading this field back
+}

@@ -3515,7 +3515,8 @@ pub(crate) async fn run(
     // future with it, past clippy's large_futures bound
     out.push((
         "s26_first_lock_meets_a_newer_write",
-        // boxed: S3.6 slice 3's credential principal grew the scope past clippy's large_futures bound
+        // boxed (clippy large_futures): the scope gate's provider-owned and binding arms, and S3.6 slice 3's credential
+        // principal, grew this future
         Box::pin(s26_first_lock_meets_a_newer_write(auth, &a, bucket)).await,
     ));
     out.push((
@@ -4866,9 +4867,9 @@ async fn s45_member_methods_product(
         );
     }
     let before = infra_next_seq(raw).await?;
-    // boxed: S3.6 slice 4's revoke target grew the scope past clippy's large_futures bound
-    // boxed (clippy large_futures): with #3237 the scope measured 16472 bytes (over 16384) in the queue's u951 probe;
-    // 16408 bytes on main after the scope gained the TimePolicyWrite slot (SEAM-06 §3.15.5)
+    // boxed (clippy large_futures): S3.9 5b's job-mint pins, S4.20's provider-owned rows in the scope gate and S3.6
+    // slice 4's revoke target grew it; with #3237 the scope measured 16472 bytes (over 16384) in the queue's u951
+    // probe; 16408 bytes on main after the scope gained the TimePolicyWrite slot (SEAM-06 §3.15.5)
     let result = Box::pin(async {
         let fa = TikvAuthority::new(raw.clone());
         fa.install_member_fence(fnode, 0);

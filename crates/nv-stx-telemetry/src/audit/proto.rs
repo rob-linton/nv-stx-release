@@ -633,6 +633,9 @@ pub mod audit_details {
         /// 0x00080011 `ext.installation.installed` (SEAM-16; S2.7 3e B1, a plugin create).
         #[prost(message, tag = "524305")]
         ExtInstallationInstalled(super::ExtInstallationChange),
+        /// 0x00080013 `ext.job.requested_minted` (SEAM-16; S3.9 slice 5b).
+        #[prost(message, tag = "524307")]
+        ExtJobRequestedMinted(super::ExtJobRequestedMinted),
         /// 0x00080014 `ext.job.finished` (SEAM-16; S3.7 task 4a).
         #[prost(message, tag = "524308")]
         ExtJobFinished(super::ExtJobFinished),
@@ -735,6 +738,9 @@ pub mod audit_details {
         /// 0x00070019 `mgt.system.role_binding_created` (SEAM-17; S4.2-C).
         #[prost(message, tag = "458777")]
         MgtSystemRoleBindingCreated(super::MgtSystemRoleBindingCreated),
+        /// 0x0007001C `mgt.namespace.job_requested` (SEAM-16; S3.9 slice 5).
+        #[prost(message, tag = "458780")]
+        MgtNamespaceJobRequested(super::MgtNamespaceJobRequested),
         /// 0x0007001A `mgt.bucket.ownership_transferred` (SEAM-14; S4.19 T3).
         #[prost(message, tag = "458778")]
         MgtBucketOwnershipTransferred(super::MgtBucketOwnershipTransferred),
@@ -1550,6 +1556,28 @@ pub struct MgtSystemRoleBindingCreated {
     /// The binding's expiry, Unix ns on trusted time; 0: none.
     #[prost(uint64, tag = "5")]
     pub not_after_ns: u64,
+}
+
+/// `MgtNamespaceJobRequested` (S3.9 slice 5; nv-stx3 as SEAM-18 owner, 18 Nov 2026, code first under pilot): a
+/// job.requested job requested over `POST /v1/namespaces/{namespace_id}/jobs`, written by storage in the request's own
+/// transaction (T1). Never the object key, and the key's fingerprint, never the `Idempotency-Key`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtNamespaceJobRequested {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// The 16-byte `JobId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub job_id: Vec<u8>,
+    /// The 16-byte `BucketId` of the source, never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub bucket_id: Vec<u8>,
+    /// The source's public `versionId`: `null` or 27 characters.
+    #[prost(string, tag = "4")]
+    pub source_version_id: String,
+    /// The SEAM-20 8-byte key fingerprint of the request's `Idempotency-Key`.
+    #[prost(bytes = "vec", tag = "5")]
+    pub key_fingerprint: Vec<u8>,
 }
 
 /// `MgtNamespaceKeyRewrapStep` (S4.3 slices (a)+(b)): the admit of one key-rewrap step, committed by CP-019 in the
@@ -2612,6 +2640,61 @@ pub struct ExtInstallationChange {
     /// `failed` only: the registered SEAM-20 code name that failed it; empty otherwise.
     #[prost(string, tag = "4")]
     pub code: String,
+}
+
+/// `ExtJobRequestedMinted` (S3.9 slice 5b; nv-stx3 as SEAM-18 owner, 18 Nov 2026, code first under pilot): one mint of
+/// a job.requested job's source context, or one refusal at that mint, written by storage in the mint's own transaction
+/// (T1). Ids and closed sets only: never the context, a token or free text. The job is also the envelope's target.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExtJobRequestedMinted {
+    /// The 16-byte `JobId`, never all zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub job_id: Vec<u8>,
+    /// The 16-byte event ID of the POST's `mgt.namespace.job_requested` record, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub request_audit_event_id: Vec<u8>,
+    /// [`ExtJobMintOutcome`], required.
+    #[prost(enumeration = "ExtJobMintOutcome", tag = "3")]
+    pub outcome: i32,
+    /// [`ExtJobMintRefusal`]: non-zero exactly when `outcome` is `Refused`.
+    #[prost(enumeration = "ExtJobMintRefusal", tag = "4")]
+    pub refusal: i32,
+}
+
+/// `ExtJobMintOutcome` (S3.9 slice 5b): closed and append-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ExtJobMintOutcome {
+    /// Invalid on the wire.
+    Unspecified = 0,
+    /// The context was minted.
+    Minted = 1,
+    /// The mint was refused; nothing was minted.
+    Refused = 2,
+}
+
+/// `ExtJobMintRefusal` (S3.9 slice 5b; SEAM-14 B2/B3 re-checks): closed and append-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ExtJobMintRefusal {
+    /// Invalid on the wire (and the value of a mint).
+    Unspecified = 0,
+    /// The requester's principal is no longer Active.
+    PrincipalInactive = 1,
+    /// The tenant or namespace is suspended or gone.
+    ScopeSuspended = 2,
+    /// The recorded policy generation is no longer live.
+    PolicyChanged = 3,
+    /// The request's event is gone (trimmed): never minted unbound.
+    EventTrimmed = 4,
+    /// The event, its binding and the job row do not name one request.
+    BindingMismatch = 5,
+    /// No job.requested binding with a covering grant any more.
+    CapabilityGone = 6,
+    /// (B2, nv-stx7's SEAM-14 ruling (a)) The POST's credential is revoked or deleted: the requester re-POSTs.
+    CredentialGone = 7,
+    /// (B2) The POST's credential generation moved since the POST (equal, never newer): the requester re-POSTs.
+    CredentialChanged = 8,
 }
 
 /// `ExtDesiredState` (S2.2 task 5b): the desired state an installation PATCH recorded; closed and append-only.

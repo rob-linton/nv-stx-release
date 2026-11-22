@@ -248,12 +248,11 @@ pub(crate) struct MdPublisher<'a, Md>(
 );
 
 /// The node's metering switch at start (S6.25 item 1(b); SEAM-25 owner ruling STOP-4, nv-stx3, 9 November 2026): the
-/// key `[billing] metering_enabled`, read by every `data-path` build since S4.19 (absent: off in every build until
-/// CP-023's intake lands). On, one WARN: the evidence is development-only. The mandatory `cp023.metering` consumer is
-/// registered at start ([`super::metering_consumer`]; both starts) and holds the retention trim at its first unread
-/// evidence, so the evidence is retained until its reader, CP-023's intake, reads it; that intake does not run yet, so
-/// the evidence accumulates in the outbox (and the trim of each partition stops there). Only a PUT writes evidence, so
-/// levels drift.
+/// key `[billing] metering_enabled`, read by every `data-path` build since S4.19 (absent: on in a product build
+/// since S4.20, off in a bed build). On, one WARN: the evidence is development-only. The mandatory `cp023.metering`
+/// consumer is registered at start ([`super::metering_consumer`]; both starts) and holds the retention trim at its first
+/// unread evidence, so the evidence is retained until its reader, CP-023's intake, reads and acks it; the trim then
+/// releases what the consumer acked. Only a PUT writes evidence, so levels drift.
 pub(crate) fn metering_at_start(enabled: bool) -> Metering {
     if !enabled {
         return Metering::Disabled;
