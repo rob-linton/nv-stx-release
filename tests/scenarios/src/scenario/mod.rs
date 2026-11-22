@@ -229,6 +229,36 @@
 //! name `id` and `expect.exit`, nothing else (no `actor`: it runs under the run's nv-stxctl binding, and no
 //! `negative`). It is a positive assertion. Its run rules are [`ctl`]'s module docs.
 //!
+//! ctl S3 commands, optional and additive (S2.19 slice 15 (iii), XO ruling (D) of 22 November 2026): a ctl step whose
+//! command is S3-served (`grant …` and `s3 …`, [`ctl::is_s3_command`]) may also name
+//!
+//! ```toml
+//! [[step]]
+//! id       = "n-show"
+//! op       = "ctl"
+//! actor    = "n"                         # signs with n's credentials (the --actor binding's 0600 file)
+//! via      = "a"                         # over a's endpoint (address, SNI); default the actor's own
+//! ctl      = ["s3", "identity-mappings", "show", "--subject", "{subject}"]
+//! expect   = { exit = 4 }
+//! negative = { paired_positive = "a-show", pairing = "denied-vs-permitted-same-fixture",
+//!              guard = "AccessDenied", falsified_by = "known-invalid" }
+//!
+//! [[step]]
+//! op     = "ctl"
+//! actor  = "a"
+//! ctl    = ["grant", "create", "--bucket", "{bucket_a}", "--release", "{release}"]
+//! save   = { a_grant = "stdout" }        # the whole stdout, one token (the grant ID)
+//! expect = { stdout = ["gt_"] }          # line prefixes stdout holds, in order
+//! ```
+//!
+//! With `actor`, the driver passes nv-stxctl the S3 connection the actor's `--actor` binding names: `--endpoint
+//! <address of the via actor> --sni <its SNI> --ca <the run's --ca file> --credentials <the actor's 0600 creds
+//! file>`, after the run's `--nvstxctl-arg`s and before the step's own arguments (none of which may name them). A
+//! negative step's guard is the S3 `<Code>` nv-stxctl's one refusal line on stderr names (else its
+//! `x-nv-stx-error-code`); it needs an explicit refusal `expect.exit` (not 0, 2, 9 or 13). `save` and `expect.stdout`
+//! are for positive steps expecting exit 0. Neither stdout, stderr nor a filled value is ever recorded: the record
+//! holds the guard it observed and the names a `save` set. Run rules: [`ctl`]'s module docs.
+//!
 //! A `fault` step names `controller`, `target`, `action` and `positive_precheck`, and may name its `id`; nothing else
 //! (no `actor`: a fault acts on the lab, not as a party). `target` is 1-128 of `[A-Za-z0-9._@/+-]`, an alphanumeric
 //! first, no `..` segment and no segment that is an IPv4 address ([`valid_target`]): it can never be read as an
@@ -763,7 +793,7 @@ pub struct Step {
     #[serde(default)]
     pub if_match: Option<String>,
     /// `mgmt` and `lock` only: placeholder name -> the JSON Pointer (`mgmt`) or the `<WriterLockResult>` element name
-    /// (`lock`) of the answer's value it takes, for later steps.
+    /// (`lock`) of the answer's value it takes, for later steps; on a `ctl` S3 command, `stdout` (its one token).
     #[serde(default)]
     pub save: BTreeMap<String, String>,
     /// `lock` only, and required there: the writer-lock operation.
@@ -890,6 +920,10 @@ pub struct Expect {
     /// `ctl` only: nv-stxctl's exit code (a SEAM-20 §3.26 code, never 2); absent means 0.
     #[serde(default)]
     pub exit: Option<i32>,
+    /// Positive `ctl` S3 commands only (S2.19 slice 15 (iii)): line prefixes (with placeholders) that nv-stxctl's
+    /// stdout must hold in this order, each on a later line than the one before ([`ctl::stdout_mismatch`]).
+    #[serde(default)]
+    pub stdout: Vec<String>,
 }
 
 /// What a GET's body must be.
@@ -1256,8 +1290,14 @@ impl Scenario {
                 None => {}
             }
             if s.op == Op::Ctl {
-                ctl_errors(n, s, self.class, &mut e);
+                ctl_errors(n, s, self.class, &self.steps[..i], &mut e);
                 continue;
+            }
+            if s.expect.as_ref().is_some_and(|x| !x.stdout.is_empty()) {
+                e.push(format!(
+                    "step {n}: `expect.stdout` is for ctl steps only, not {}",
+                    s.op.as_str()
+                ));
             }
             if s.ctl.is_some() {
                 e.push(format!(
@@ -1980,27 +2020,40 @@ fn fault_errors(n: usize, s: &Step, earlier: &[Step], class: Option<Class>, e: &
     }
 }
 
-/// The rules of a `ctl` step (step `n`, 1-based): tier-b only, `ctl` ([`ctl::errors`]), an `id` and `expect.exit` at
-/// most.
-fn ctl_errors(n: usize, s: &Step, class: Option<Class>, e: &mut Vec<String>) {
+/// The rules of a `ctl` step (step `n`, 1-based; `earlier` the steps before it): tier-b only, `ctl` ([`ctl::errors`]),
+/// an `id` and `expect.exit` at most; an S3 command ([`ctl::is_s3_command`], S2.19 slice 15 (iii)) may also name
+/// `actor`, `via`, `negative`, `save` and `expect.stdout` ([`ctl_s3_errors`]).
+fn ctl_errors(n: usize, s: &Step, class: Option<Class>, earlier: &[Step], e: &mut Vec<String>) {
     if class != Some(Class::TierB) {
         e.push(format!(
             "step {n}: a ctl step needs class = \"tier-b\" (its allowlist is the tier-B class's)"
         ));
     }
     let expect = s.expect.as_ref();
+    let s3 = s
+        .ctl
+        .as_deref()
+        .and_then(ctl::command)
+        .is_some_and(|(w, _)| ctl::is_s3_command(w));
+    if s3 {
+        ctl_s3_errors(n, s, earlier, e);
+    }
     for (field, set) in [
-        ("actor", s.actor.is_some()),
+        ("actor", !s3 && s.actor.is_some()),
         ("key", s.key.is_some()),
         ("size", s.size.is_some()),
-        ("via", s.via.is_some()),
-        ("negative", s.negative.is_some()),
+        ("via", !s3 && s.via.is_some()),
+        ("negative", !s3 && s.negative.is_some()),
         ("method", s.method.is_some()),
         ("path", s.path.is_some()),
         ("body", s.body.is_some()),
         ("idempotency_key", s.idempotency_key.is_some()),
         ("if_match", s.if_match.is_some()),
-        ("save", !s.save.is_empty()),
+        ("save", !s3 && !s.save.is_empty()),
+        (
+            "expect.stdout",
+            !s3 && expect.is_some_and(|x| !x.stdout.is_empty()),
+        ),
         ("lock", s.lock.is_some()),
         ("lock_token", s.lock_token.is_some()),
         ("expected_counter", s.expected_counter.is_some()),
@@ -2050,6 +2103,100 @@ fn ctl_errors(n: usize, s: &Step, class: Option<Class>, e: &mut Vec<String>) {
                 .into_iter()
                 .map(|why| format!("step {n}: {why}")),
         ),
+    }
+}
+
+/// The rules of a `ctl` S3 command's optional fields (S2.19 slice 15 (iii); module docs, "ctl S3 commands"): `via`
+/// only with `actor`; a negative step expects a refusal exit (not 0, 2, 9 or 13), names an error code as its guard and
+/// pairs with an earlier positive step; `save` (positive, exit 0) takes `stdout` only; `expect.stdout` (positive, exit
+/// 0) holds 1-[`ctl::MAX_STDOUT_EXPECT`] line prefixes of printable ASCII or tab.
+fn ctl_s3_errors(n: usize, s: &Step, earlier: &[Step], e: &mut Vec<String>) {
+    let exit = ctl::expected_exit(s);
+    let stdout = s.expect.as_ref().map_or(&[][..], |x| &x.stdout[..]);
+    if s.via.is_some() && s.actor.is_none() {
+        e.push(format!(
+            "step {n}: `via` needs `actor` (whose credentials the request is signed with)"
+        ));
+    }
+    if let Some(neg) = &s.negative {
+        if s.expect.as_ref().and_then(|x| x.exit).is_none()
+            || [
+                0,
+                ctl::EXIT_USAGE,
+                ctl::EXIT_UNSUPPORTED,
+                ctl::EXIT_TRANSPORT,
+            ]
+            .contains(&exit)
+        {
+            e.push(format!(
+                "step {n}: a negative ctl step needs an explicit expect.exit that is a refusal (not 0, {}, {} or {})",
+                ctl::EXIT_USAGE,
+                ctl::EXIT_UNSUPPORTED,
+                ctl::EXIT_TRANSPORT
+            ));
+        }
+        if !valid_code(&neg.guard) {
+            e.push(format!(
+                "step {n}: guard `{}` is not an error code (1-64 of [A-Za-z0-9_], not {})",
+                neg.guard,
+                nv_stx_testkit::evidence::OBSERVED_ACCEPTED
+            ));
+        }
+        match earlier
+            .iter()
+            .find(|p| p.id.as_deref() == Some(neg.paired_positive.as_str()))
+        {
+            None => e.push(format!(
+                "step {n}: paired_positive `{}` is no earlier step's id",
+                neg.paired_positive
+            )),
+            Some(p) if p.negative.is_some() => e.push(format!(
+                "step {n}: paired_positive `{}` is a negative step, not a positive one",
+                neg.paired_positive
+            )),
+            Some(_) => {}
+        }
+        if !s.save.is_empty() || !stdout.is_empty() {
+            e.push(format!(
+                "step {n}: a negative ctl step names no `save` and no `expect.stdout`"
+            ));
+        }
+    }
+    if (!s.save.is_empty() || !stdout.is_empty()) && exit != 0 {
+        e.push(format!(
+            "step {n}: `save` and `expect.stdout` need the expected exit 0 (a refusal prints nothing on stdout)"
+        ));
+    }
+    for (var, from) in &s.save {
+        if !valid_var_name(var) {
+            e.push(format!(
+                "step {n}: save `{var}` is not a placeholder name (1-64 of [a-z0-9_])"
+            ));
+        }
+        if from != ctl::SAVE_STDOUT {
+            e.push(format!(
+                "step {n}: save {var}: a ctl step saves `{}` only (its one-token stdout), not `{from}`",
+                ctl::SAVE_STDOUT
+            ));
+        }
+    }
+    if stdout.len() > ctl::MAX_STDOUT_EXPECT {
+        e.push(format!(
+            "step {n}: expect.stdout has more than {} entries",
+            ctl::MAX_STDOUT_EXPECT
+        ));
+    }
+    for (k, p) in stdout.iter().enumerate() {
+        if !ctl::valid_stdout_prefix(p) {
+            e.push(format!(
+                "step {n}: expect.stdout entry {} is not 1-{} bytes of printable ASCII or tab",
+                k + 1,
+                ctl::MAX_ARG_BYTES
+            ));
+        }
+        if let Err(why) = fill(p, |_| Some(String::new())) {
+            e.push(format!("step {n}: expect.stdout entry {}: {why}", k + 1));
+        }
     }
 }
 
@@ -3415,6 +3562,190 @@ positive_precheck = { step = "get", state = "running" }
         tier_b_refused(
             "[[step]]\nop = \"get\"\nkey = \"k\"\nexpect = { exit = 0 }\n",
             "step 1: `expect.exit` is for ctl steps only, not get",
+        );
+    }
+
+    /// Two actors for the ctl S3 command tests.
+    const ACTORS: &str = "[[actor]]\nname = \"a\"\n\n[[actor]]\nname = \"b\"\n";
+
+    /// A ctl S3 command step: `argv` then the extra lines.
+    fn s3_ctl(argv: &str, more: &str) -> String {
+        ctl_step(argv, more)
+    }
+
+    const SHOW: &str = "[\"s3\", \"identity-mappings\", \"show\", \"--subject\", \"{subject}\"]";
+
+    /// S2.19 slice 15 (iii) ALLOW: a ctl S3 command (`s3 …`, `grant …`) may name `actor`, `via`, a `negative` with a
+    /// refusal exit and an earlier positive pair, `save = { x = "stdout" }` and `expect.stdout` (tab and placeholders
+    /// allowed); a node command without them parses as before.
+    #[test]
+    fn a_ctl_s3_command_takes_actor_via_negative_save_and_stdout() {
+        let sc = tier_b(&format!(
+            "{ACTORS}{}{}{}{}",
+            s3_ctl(
+                SHOW,
+                "id = \"a-show\"\nactor = \"a\"\nexpect = { stdout = [\"{subject}\\tS-1-5-32-544\\t\"] }\n"
+            ),
+            s3_ctl(
+                SHOW,
+                "actor = \"b\"\nvia = \"a\"\nexpect = { exit = 4 }\nnegative = { paired_positive = \"a-show\", \
+                 pairing = \"denied-vs-permitted-same-fixture\", guard = \"InvalidAccessKeyId\", falsified_by = \
+                 \"known-invalid\" }\n"
+            ),
+            s3_ctl(
+                "[\"grant\", \"create\", \"--bucket\", \"{b}\", \"--release\", \"{r}\"]",
+                "actor = \"a\"\nsave = { g = \"stdout\" }\nexpect = { exit = 0, stdout = [\"gt_\"] }\n"
+            ),
+            s3_ctl(
+                "[\"grant\", \"revoke\", \"--bucket\", \"{b}\", \"--grant\", \"{g}\"]",
+                "actor = \"a\"\n"
+            ),
+        ))
+        .unwrap();
+        let s = &sc.steps;
+        assert_eq!(
+            s[0].expect.as_ref().unwrap().stdout,
+            ["{subject}\tS-1-5-32-544\t"]
+        );
+        assert_eq!(
+            (s[1].actor.as_deref(), s[1].endpoint_actor()),
+            (Some("b"), Some("a"))
+        );
+        assert_eq!(ctl::expected_exit(&s[1]), 4);
+        assert_eq!(s[1].negative.as_ref().unwrap().guard, "InvalidAccessKeyId");
+        assert_eq!(s[2].save["g"], ctl::SAVE_STDOUT);
+        // a node command still parses without any of them, and an S3 command without an actor
+        tier_b(&ctl_step("[\"health\", \"show\"]", "")).unwrap();
+        tier_b(&ctl_step(SHOW, "")).unwrap();
+    }
+
+    /// S2.19 slice 15 (iii) DENY: the new fields stay refused on a node command (in the existing words), `via` needs
+    /// `actor`, an actor must be declared, a negative needs a refusal exit (never 0, 2, 9 or 13), an error-code guard
+    /// and an earlier positive pair, a `save` takes `stdout` only and with `expect.stdout` needs exit 0 and a positive
+    /// step, an entry is printable ASCII or tab with valid placeholders, and `expect.stdout` is for ctl steps only.
+    /// PRESERVE: `a_ctl_s3_command_takes_actor_via_negative_save_and_stdout`.
+    #[test]
+    fn ctl_s3_command_field_rules() {
+        let neg = |exit: &str, pair: &str, guard: &str| {
+            format!(
+                "{exit}negative = {{ paired_positive = \"{pair}\", pairing = \"denied-vs-permitted-same-fixture\", \
+                 guard = \"{guard}\", falsified_by = \"known-invalid\" }}\n"
+            )
+        };
+        let pos = s3_ctl(SHOW, "id = \"p\"\nactor = \"a\"\n");
+        for (field, more) in [
+            ("actor", "actor = \"a\"\n"),
+            ("via", "via = \"a\"\n"),
+            ("save", "save = { g = \"stdout\" }\n"),
+            ("expect.stdout", "expect = { stdout = [\"x\"] }\n"),
+        ] {
+            tier_b_refused(
+                &format!("{ACTORS}{}", ctl_step("[\"health\", \"show\"]", more)),
+                &format!("step 1: `{field}` is not for a ctl step"),
+            );
+        }
+        tier_b_refused(
+            &format!("{ACTORS}{}", s3_ctl(SHOW, "via = \"a\"\n")),
+            "step 1: `via` needs `actor`",
+        );
+        tier_b_refused(
+            &s3_ctl(SHOW, "actor = \"a\"\n"),
+            "step 1: `actor` names `a` but no [[actor]] is declared",
+        );
+        tier_b_refused(
+            &format!("{ACTORS}{}", s3_ctl(SHOW, "actor = \"c\"\n")),
+            "step 1: actor `c` is not a declared [[actor]]",
+        );
+        for exit in [
+            "",
+            "expect = { exit = 0 }\n",
+            "expect = { exit = 9 }\n",
+            "expect = { exit = 13 }\n",
+        ] {
+            tier_b_refused(
+                &format!(
+                    "{ACTORS}{pos}{}",
+                    s3_ctl(SHOW, &neg(exit, "p", "AccessDenied"))
+                ),
+                "step 2: a negative ctl step needs an explicit expect.exit that is a refusal",
+            );
+        }
+        tier_b_refused(
+            &format!(
+                "{ACTORS}{pos}{}",
+                s3_ctl(
+                    SHOW,
+                    &neg("expect = { exit = 4 }\n", "nope", "AccessDenied")
+                )
+            ),
+            "step 2: paired_positive `nope` is no earlier step's id",
+        );
+        tier_b_refused(
+            &format!(
+                "{ACTORS}{pos}{}{}",
+                s3_ctl(
+                    SHOW,
+                    &format!(
+                        "id = \"q\"\n{}",
+                        neg("expect = { exit = 4 }\n", "p", "AccessDenied")
+                    )
+                ),
+                s3_ctl(SHOW, &neg("expect = { exit = 4 }\n", "q", "AccessDenied"))
+            ),
+            "step 3: paired_positive `q` is a negative step, not a positive one",
+        );
+        tier_b_refused(
+            &format!(
+                "{ACTORS}{pos}{}",
+                s3_ctl(SHOW, &neg("expect = { exit = 4 }\n", "p", "not a code"))
+            ),
+            "step 2: guard `not a code` is not an error code",
+        );
+        tier_b_refused(
+            &format!(
+                "{ACTORS}{pos}{}",
+                s3_ctl(
+                    SHOW,
+                    &format!(
+                        "save = {{ g = \"stdout\" }}\n{}",
+                        neg("expect = { exit = 4 }\n", "p", "AccessDenied")
+                    )
+                )
+            ),
+            "step 2: a negative ctl step names no `save` and no `expect.stdout`",
+        );
+        tier_b_refused(
+            &s3_ctl(SHOW, "save = { g = \"Body\" }\n"),
+            "step 1: save g: a ctl step saves `stdout` only",
+        );
+        tier_b_refused(
+            &s3_ctl(SHOW, "save = { G = \"stdout\" }\n"),
+            "step 1: save `G` is not a placeholder name",
+        );
+        tier_b_refused(
+            &s3_ctl(SHOW, "expect = { exit = 5, stdout = [\"x\"] }\n"),
+            "step 1: `save` and `expect.stdout` need the expected exit 0",
+        );
+        tier_b_refused(
+            &s3_ctl(SHOW, "expect = { stdout = [\"\"] }\n"),
+            "step 1: expect.stdout entry 1 is not 1-4096 bytes of printable ASCII or tab",
+        );
+        tier_b_refused(
+            &s3_ctl(SHOW, "expect = { stdout = [\"a\\nb\"] }\n"),
+            "step 1: expect.stdout entry 1 is not 1-4096 bytes of printable ASCII or tab",
+        );
+        tier_b_refused(
+            &s3_ctl(SHOW, "expect = { stdout = [\"{Bad}\"] }\n"),
+            "step 1: expect.stdout entry 1: placeholder `{Bad}` is not 1-64 of [a-z0-9_]",
+        );
+        let many = vec!["\"x\""; ctl::MAX_STDOUT_EXPECT + 1].join(", ");
+        tier_b_refused(
+            &s3_ctl(SHOW, &format!("expect = {{ stdout = [{many}] }}\n")),
+            "step 1: expect.stdout has more than 16 entries",
+        );
+        tier_b_refused(
+            "[[step]]\nop = \"get\"\nkey = \"k\"\nexpect = { stdout = [\"x\"] }\n",
+            "step 1: `expect.stdout` is for ctl steps only, not get",
         );
     }
 

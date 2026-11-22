@@ -903,10 +903,8 @@ fn scenario_cmd(args: &[String]) -> ExitCode {
                 .parse()
                 .map_err(|_| "--endpoint is not ip:port")?;
             let host = arg(args, "--host").unwrap_or_else(|| addr.ip().to_string());
-            let creds = Credentials::from_file(&PathBuf::from(
-                arg(args, "--creds").ok_or("--creds is required")?,
-            ))
-            .map_err(|e| e.to_string())?;
+            let creds_file = PathBuf::from(arg(args, "--creds").ok_or("--creds is required")?);
+            let creds = Credentials::from_file(&creds_file).map_err(|e| e.to_string())?;
             let bucket = arg(args, "--bucket").ok_or("--bucket is required")?;
             check_bucket(&bucket).map_err(|e| format!("--{e}"))?;
             Bound::Single(run::Endpoint {
@@ -916,6 +914,7 @@ fn scenario_cmd(args: &[String]) -> ExitCode {
                 bucket,
                 region,
                 creds,
+                creds_file: Some(creds_file),
             })
         } else {
             if let Some(f) = ["--endpoint", "--host", "--creds", "--bucket"]
@@ -937,7 +936,8 @@ fn scenario_cmd(args: &[String]) -> ExitCode {
                 let addr: std::net::SocketAddr = addr
                     .parse()
                     .map_err(|_| format!("--actor {name}: `{addr}` is not ip:port"))?;
-                let creds = Credentials::from_file(&PathBuf::from(creds))
+                let creds_file = PathBuf::from(creds);
+                let creds = Credentials::from_file(&creds_file)
                     .map_err(|e| format!("--actor {name}: {e}"))?;
                 check_bucket(bucket).map_err(|e| format!("--actor {name}: {e}"))?;
                 actors.push(run::ActorEndpoint {
@@ -949,6 +949,7 @@ fn scenario_cmd(args: &[String]) -> ExitCode {
                         bucket: bucket.to_owned(),
                         region: region.clone(),
                         creds,
+                        creds_file: Some(creds_file),
                     },
                 });
             }
@@ -1143,6 +1144,7 @@ fn scenario_cmd(args: &[String]) -> ExitCode {
             dry_run_faults,
             nvstxctl,
             nvstxctl_args: nvstxctl_args.clone(),
+            ca_file: arg(args, "--ca").map(PathBuf::from),
         };
         let out = PathBuf::from(arg(args, "--out").ok_or("--out is required")?);
         Ok((sc, bound, opts, out))
