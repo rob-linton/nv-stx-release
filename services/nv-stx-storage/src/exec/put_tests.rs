@@ -16893,6 +16893,78 @@ mod bed_rerun {
                 assert_eq!(put.state(), PutState::Committed);
             }
 
+            /// S4.32 S5 part 3 (item 1, nv-stx5's slice G MED): a BOUND write (C3/D2) re-reads its bucket's versioning
+            /// at COMMIT time, from the permit view its guards are decided in, never from the W1 view's held state.
+            /// - DENY: the W1 view held the bucket unversioned (G's W1 decision lets it keep one-sync: gate open, 3
+            ///   holders, at policy, `versioned` false) but the permit view at commit reads Enabled (and Suspended):
+            ///   `Early::BoundVersioned`, nothing answered and nothing prepared, so the PUT takes two-sync; the reason
+            ///   is counted apart.
+            /// - ALLOW: unversioned at both reads: the bound write keeps G's one-sync path (answered early).
+            /// - PRESERVE: an UNBOUND write into the Enabled bucket keeps S6.24's one-sync answer.
+            #[test]
+            fn s432_s5_a_bound_write_rereads_versioning_at_commit() {
+                use crate::exec::bench_ack::{AckModeEffect, ack_mode_effect};
+                use nv_stx_metadata::catalog::AckMode;
+                use nv_stx_metadata::records::policy_state::Versioning;
+                // the stale W1 view: G's decision at W1 (unversioned as held) keeps the write's own one-sync decision
+                assert_eq!(
+                    ack_mode_effect(AckMode::OneSyncHolders, false, true, false, 3, false, true),
+                    AckModeEffect::Unchanged,
+                    "harness: W1 alone would allow one-sync"
+                );
+                let stand_ins = bed_view::fixture();
+                let run = |state: Versioning, bound: bool| {
+                    let reads = ExecReads::new(
+                        bed_view::store_versioned(BucketState::Active, state as i32),
+                        &stand_ins,
+                    );
+                    let mut fx = Fx::std();
+                    let store = MemStore::default();
+                    let mut put = open(&mut fx, &store, 3);
+                    send(&fx, &mut put, b"abc");
+                    put.set_bound_copies(bound);
+                    assert!(put.early_eligible(), "harness: {state:?} eligible");
+                    let early = bed_view::block(put.permit_early(
+                        &fx.s,
+                        &reads,
+                        lb_service().admission,
+                        &permit_abc(),
+                        audit_ok(),
+                        fx.at(3),
+                    ));
+                    (early, put.state())
+                };
+                for state in [Versioning::Enabled, Versioning::Suspended] {
+                    let (early, st) = run(state, true);
+                    assert!(
+                        matches!(early, Early::BoundVersioned),
+                        "{state:?} at commit: two-sync, {early:?}"
+                    );
+                    assert_ne!(st, PutState::Committed, "{state:?}: nothing answered");
+                }
+                let (early, st) = run(Versioning::Unversioned, true);
+                assert!(
+                    matches!(early, Early::Acked(..)),
+                    "unversioned at both: G's one-sync path, {early:?}"
+                );
+                assert_eq!(st, PutState::Committed);
+                let (early, _) = run(Versioning::Enabled, false);
+                assert!(
+                    matches!(early, Early::Acked(..)),
+                    "an unbound write keeps S6.24's one-sync: {early:?}"
+                );
+                // counted as its own reason, apart from G's W1 Versioned count
+                let ack = crate::exec::bench_ack::BenchAck::default();
+                ack.bound_versioned_at_commit();
+                assert_eq!(
+                    (
+                        ack.bound_versioned_at_commit_count(),
+                        ack.versioned_holders_two_sync_count()
+                    ),
+                    (1, 0)
+                );
+            }
+
             /// S6.22 slice A, DENY (XO): a PUT whose permit view took no TSO of its own is refused retryable
             /// (`AuthorityUnavailable`, `MD_AUTHORITY_UNAVAILABLE`), never answered and never stamped from a clock; and
             /// with option (A) configured a two-sync PUT or Complete with no TSO gets no commit time (`commit_time`

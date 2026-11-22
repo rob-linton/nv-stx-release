@@ -420,6 +420,10 @@ pub(crate) struct BenchAck {
     /// S6.23 slice G: bound writes under `one-sync-holders` with the gate open into a versioned bucket that took
     /// two-sync ([`AckModeEffect::Versioned`]), one per write.
     versioned_holders_two_sync: AtomicU64,
+    /// S4.32 S5 part 3 (item 1, nv-stx5's slice G MED): bound writes (C3/D2) whose permit view at COMMIT time read a
+    /// versioned bucket (Enabled or Suspended), whatever the W1 view held; each took two-sync
+    /// ([`Self::bound_versioned_at_commit`]), counted apart from G's W1 `Versioned` reason.
+    bound_versioned_at_commit_two_sync: AtomicU64,
     /// S6.23 slice G (H5): the bed's opener of the S6.26 cross-server gate, set once at start from the bed config
     /// (`one_sync.cross_server_gate = "open"`, [`Self::open_cross_server_gate_on_bed`]); never closed again. Exists only in
     /// a bed build: a product build has no way to open the gate.
@@ -1901,6 +1905,25 @@ impl BenchAck {
         self.versioned_holders_two_sync.load(Ordering::Relaxed)
     }
 
+    /// S4.32 S5 part 3 (item 1): a bound write's permit view at commit time read a versioned bucket, so it took
+    /// two-sync (never acked one-sync), whatever its W1 view held. One DEBUG line per write and a count.
+    pub(crate) fn bound_versioned_at_commit(&self) {
+        let n = self
+            .bound_versioned_at_commit_two_sync
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        tracing::debug!(
+            n,
+            "S4.32 S5: a bound write read a versioned bucket at commit time; it takes two-sync"
+        );
+    }
+
+    /// S4.32 S5 part 3 (item 1): the count of [`Self::bound_versioned_at_commit`].
+    pub(crate) fn bound_versioned_at_commit_count(&self) -> u64 {
+        self.bound_versioned_at_commit_two_sync
+            .load(Ordering::Relaxed)
+    }
+
     /// S6.23 slice G: whether `bucket` is versioned as this process already holds it, with no metadata read: listed
     /// two-sync by the start's versioning read or a run-time versioning change ([`Self::two_sync_bucket`],
     /// `VersioningChange`), or an Enabled bucket whose PUTs keep one-sync ([`Self::puts_only_bucket`]).
@@ -2217,6 +2240,7 @@ impl BenchAck {
             ack_mode_two_sync = self.ack_mode_two_sync_count(),
             too_few_holders_two_sync = self.too_few_holders_two_sync_count(),
             versioned_holders_two_sync = self.versioned_holders_two_sync_count(),
+            bound_versioned_at_commit_two_sync = self.bound_versioned_at_commit_count(),
             grouped = self.groups.grouped.load(Ordering::Relaxed),
             groups = self.groups.groups.load(Ordering::Relaxed),
             "BENCH CEILING counts"

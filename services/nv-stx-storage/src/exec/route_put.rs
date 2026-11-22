@@ -1130,6 +1130,9 @@ where
             }
         }
     };
+    // S4.32 S5 part 3 (item 1): a bound write re-reads its bucket's versioning at commit time
+    #[cfg(feature = "data-path")]
+    put.set_bound_copies(placement.as_ref().is_some_and(|p| p.bound_copies()));
     // S4.32 S5 part 2 (DESIGN §3.5): the copier's slots, each peer slot's node reachable now or re-placed once, before
     // any byte; a slot with no node, a node-local EC layout (never combined with cross-server copies in this slice) or a
     // node without its drives is refused retryable, as a missing copier is
@@ -1937,6 +1940,13 @@ where
             Early::Versioned => {
                 drop(slot);
                 bench.ack.versioned_two_sync();
+            }
+            // S4.32 S5 part 3 (item 1): a bound write read a versioned bucket at commit time; the slot is dropped
+            // (nothing published, its place released), and the PUT is a key writer on the normal path below, answered
+            // only after its publication, never one-sync
+            Early::BoundVersioned => {
+                drop(slot);
+                bench.ack.bound_versioned_at_commit();
             }
             // dropping the slot ends its thread with nothing published
             Early::Answer(PutAnswer::Completed(c)) => return BenchStep::Done(Ok(*c)),
