@@ -75,9 +75,9 @@ pub(crate) const ACTION_SERVICE_UPGRADES_CREATE: u32 = 85;
 /// `action` of a native-dependency service upgrade's `dep.upgrade.started`: MGT audit_code 86,
 /// `system.service_upgrades.start`.
 pub(crate) const ACTION_SERVICE_UPGRADES_START: u32 = 86;
-/// `action` of `dep.upgrade.settled` (`DEP_UPGRADE_SETTLED`, 0x000A000D): MGT audit_code 158, `agent.upgrade.settle`,
+/// `action` of `dep.upgrade.settled` (`DEP_UPGRADE_SETTLED`, 0x000A000D): MGT audit_code 160, `agent.upgrade.settle`,
 /// from the XO register, 23 November 2026 (not a route-registry row: no request asks for it).
-pub(crate) const ACTION_UPGRADES_SETTLE: u32 = 158;
+pub(crate) const ACTION_UPGRADES_SETTLE: u32 = 160;
 /// The self-settle's operation name (`details.common.operation_name`).
 const SETTLE_OPERATION: &str = "agent.upgrade.settle";
 /// The system actor of the agent's own self-settle.

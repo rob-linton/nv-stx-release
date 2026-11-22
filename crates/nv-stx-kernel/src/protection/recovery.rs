@@ -8,6 +8,9 @@
 //!   (nv-stx's SEAM-02 ruling R5a of 21 November 2026): only the storage kernel issues it, before the restore's one
 //!   planning transaction; the request never names it. [`plan_error_code`] is the registered SEAM-20 code of a plan
 //!   refusal.
+//! - **Restore validation and start.** (S4.18 T4-2) [`validation_error_code`] is the registered code of a V3, V5 or V6
+//!   refusal (the stage generation a `start` writes is `nv_stx_backup::restore::next_stage_generation`, which CP-019's
+//!   start transaction calls: CP-019 does not link the kernel).
 //! - **Acceptance.** [`accept_checkpoint`] is the only function that decides a checkpoint is `Accepted`. CP-019's
 //!   acceptance transaction calls it inside its closure with the [`MdReads`] it read in that transaction; it runs the
 //!   pure [`validate`] (A1..A13) over those and the session's [`SessionFacts`], and answers the manifest commitment the
@@ -20,7 +23,7 @@ use nv_stx_backup::proposal::{
     MdReads, key_union, validate,
 };
 use nv_stx_backup::receipt::ReceiptMac;
-use nv_stx_backup::restore::PlanCode;
+use nv_stx_backup::restore::{PlanCode, ValidationCode};
 use nv_stx_errors::{ErrorCode, bak};
 use nv_stx_types::DomainError;
 use nv_stx_types::artifact::ArtifactDigest;
@@ -62,6 +65,17 @@ pub const fn plan_error_code(code: PlanCode) -> ErrorCode {
         PlanCode::RepositoryIntegrity => bak::BAK_REPOSITORY_INTEGRITY,
         PlanCode::ScopeMismatch => bak::BAK_SCOPE_MISMATCH,
         PlanCode::SchemaUnsupported => bak::BAK_SCHEMA_UNSUPPORTED,
+    }
+}
+
+/// The registered SEAM-24 §6.1 code of a validation refusal (S4.18 T4-2): what a `Failed` restore record stores for
+/// V3 and V5, and what a V6 refusal answers (403, nothing written).
+#[must_use]
+pub const fn validation_error_code(code: ValidationCode) -> ErrorCode {
+    match code {
+        ValidationCode::TrustClassMismatch => bak::BAK_TRUST_CLASS_MISMATCH,
+        ValidationCode::TargetNotAdmitted => bak::BAK_TARGET_NOT_ADMITTED,
+        ValidationCode::SchemaUnsupported => bak::BAK_SCHEMA_UNSUPPORTED,
     }
 }
 

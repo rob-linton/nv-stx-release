@@ -5,9 +5,11 @@
 //! (`report`, §3.5; WP-M0-14 task 5), the `DeploymentRole` codes and text forms (`roles`, §3.8; 0.5) and the
 //! `local-dev` subset of the placement contract with `HaClaim` (`placement`, §3.20, §3.14; WP-D0-15 task 5) and a node's
 //! rack-pool key and eligibility (`rack_pool`, §3.16; WP-D3-05), and the failure-domain feasibility evaluator with the
-//! `replica3-server1` copies layout (`protection`, §3.11-§3.12; S4.32 slice S1).
+//! `replica3-server1` copies layout (`protection`, §3.11-§3.12; S4.32 slice S1), and the per-PUT layout evaluators
+//! with their coverage and the target policy (`layout`; S4.32 slices S1b, S1e).
 #![forbid(unsafe_code)]
 
+pub mod layout;
 /// OQ-D0-17 (B) slice 1: the quorum verdict on restarting one PD member or TiKV store (§3.15, one-member case).
 pub mod meta_quorum;
 pub mod meta_roll;
@@ -17,6 +19,11 @@ pub mod rack_pool;
 pub mod report;
 pub mod roles;
 
+pub use layout::{
+    BodyClass, Case, Coverage, DEFAULT_FORGET_AFTER_MS, DefaultLayout, EcLayout, Layout,
+    MemberFacts, PieceTarget, PooledCopiesLayout, PutView, Refusal, Selected, TargetPolicy,
+    degraded_layout, metadata_tolerated_servers, select_layout, target_policy,
+};
 pub use placement::{
     AllocationProposal, AllocationRequest, CLUSTER_REPAIR_RESERVE_PCT, CheckOutcome, HaClaim,
     NamespaceGrantView, NamespacePlacement, NodeLifecycle, NodeView, OpaqueNamespaceRef,

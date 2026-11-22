@@ -504,3 +504,48 @@ fn s420_deny_the_product_door_refuses_producer_rows() {
         Some(5)
     );
 }
+
+/// (S4.32 S9, DESIGN §3.8) ALLOW: `protection.ack_mode` absent (no `protection`, or an empty one) is two-sync; both
+/// values parse, through the bed door and the product door alike.
+#[test]
+fn s432_s9_ack_mode_absent_is_two_sync_and_both_values_parse() {
+    assert_eq!(parse(&doc()).unwrap().ack_mode(), AckMode::TwoSync);
+    let mut empty = doc();
+    empty["protection"] = serde_json::json!({});
+    assert_eq!(parse(&empty).unwrap().ack_mode(), AckMode::TwoSync);
+    for (name, mode) in [
+        ("two-sync", AckMode::TwoSync),
+        ("one-sync-holders", AckMode::OneSyncHolders),
+    ] {
+        let mut v = doc();
+        v["protection"] = serde_json::json!({ "ack_mode": name });
+        assert_eq!(parse(&v).unwrap().ack_mode(), mode, "{name}");
+        assert_eq!(
+            verified(5, &v, 5, "prod", &CLUSTER).unwrap().ack_mode(),
+            mode,
+            "{name}: the product door"
+        );
+        assert_eq!(mode.as_str(), name);
+    }
+}
+
+/// (S4.32 S9) DENY: an unknown `protection.ack_mode` value refuses the document with its key and rule (never read as
+/// the default), and an unknown key inside `protection` is a shape refusal, as every other object's.
+#[test]
+fn s432_s9_deny_an_unknown_ack_mode_or_protection_key() {
+    for bad in ["one-sync", "Two-Sync", "", "one_sync_holders"] {
+        let mut v = doc();
+        v["protection"] = serde_json::json!({ "ack_mode": bad });
+        assert_eq!(
+            refused(&v),
+            DocumentError::Field {
+                key: "protection.ack_mode",
+                rule: "is not one of two-sync, one-sync-holders",
+            },
+            "{bad:?}"
+        );
+    }
+    let mut v = doc();
+    v["protection"] = serde_json::json!({ "ack_mode": "two-sync", "gate": "open" });
+    assert!(matches!(refused(&v), DocumentError::Shape { .. }));
+}

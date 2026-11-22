@@ -23,7 +23,9 @@
 //! **The document.** One JSON object, at most [`MAX_FILE_LEN`] bytes, unknown keys refused at every level:
 //! `schema` (exactly [`SCHEMA`]), `trust_domain`, `cluster`, and the optional row lists `endpoints[]`, `assignments[]`,
 //! `namespaces[]`, `holders[]`, `pools[]`, the bed-only ring rows and (S4.20) the bed-only `producers[]` rows
-//! `{node, kind: "lb-relay", index, producer_id}`, which the product door refuses too. Each `endpoints[]` row is `endpoint`,
+//! `{node, kind: "lb-relay", index, producer_id}`, which the product door refuses too, and (S4.32 S9) the optional
+//! cluster-wide `protection` object `{ack_mode}` ([`AckMode`]: `two-sync`, the default when absent, or
+//! `one-sync-holders`; any other value refuses the document), which both doors read. Each `endpoints[]` row is `endpoint`,
 //! `generation`, `tenant`, `namespace` and, optionally, `front`.
 //!
 //! **`endpoints[].front`** (S1.23 P11, the lb's half of the endpoint row): the S3 front end's binding of an SNI alias
@@ -157,6 +159,51 @@ struct File {
     /// refuses a document that has any.
     #[serde(default)]
     producers: Vec<ProducerRow>,
+    /// (S4.32 S9) The cluster's protection settings, one value for the whole cluster, read by both doors; absent is
+    /// every default ([`AckMode::TwoSync`]).
+    #[serde(default)]
+    protection: Option<ProtectionRow>,
+}
+
+/// The `protection` object (S4.32 S9, DESIGN §3.8): `ack_mode` only, absent meaning `two-sync`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProtectionRow {
+    #[serde(default)]
+    ack_mode: Option<String>,
+}
+
+/// The cluster's `protection.ack_mode` (S4.32 S9, DESIGN §3.8): when a copies-layout PUT may be acked. An EC layout
+/// is always two-sync whatever this says (§7 Q11).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AckMode {
+    /// `two-sync` (the default, and the value of an absent key).
+    #[default]
+    TwoSync,
+    /// `one-sync-holders`: S6.22's multi-holder one-sync over copies, behind the S6.26 cross-server gate.
+    OneSyncHolders,
+}
+
+impl AckMode {
+    /// The document's spelling of the value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TwoSync => "two-sync",
+            Self::OneSyncHolders => "one-sync-holders",
+        }
+    }
+}
+
+/// `protection.ack_mode` from the document: absent is two-sync, any other spelling refuses the document.
+fn ack_mode_of(p: Option<&ProtectionRow>) -> Result<AckMode, DocumentError> {
+    match p.and_then(|p| p.ack_mode.as_deref()) {
+        None | Some("two-sync") => Ok(AckMode::TwoSync),
+        Some("one-sync-holders") => Ok(AckMode::OneSyncHolders),
+        Some(_) => Err(field(
+            "protection.ack_mode",
+            "is not one of two-sync, one-sync-holders",
+        )),
+    }
 }
 
 /// One `producers[]` row (S4.20 slice 1; SEAM-03 owner's ruling Q3): the SEAM-18 `ProducerId` the assignment records
@@ -488,6 +535,8 @@ pub struct Catalog {
     pools: Vec<CatalogPoolRow>,
     /// (S4.20 slice 1, bed only) `(node, producer kind code, index, producer)`; always empty from the product door.
     producers: Vec<(NodeId, u8, u16, ProducerId)>,
+    /// (S4.32 S9) `protection.ack_mode`.
+    ack_mode: AckMode,
 }
 
 /// The `producers[].kind` value of a SEAM-18 `LbRelay` producer, the one kind `AppendMeterCheckpoint` accepts.
@@ -1067,6 +1116,7 @@ impl Catalog {
         // (0.28) the pool rows, after the holders they must name
         let pools = pools_of(&file.pools, &holders)?;
         let producers = producers_of(&file.producers)?;
+        let ack_mode = ack_mode_of(file.protection.as_ref())?;
         let rings = RingRows {
             token_root: file.token_root,
             token_root_active: file.token_root_active,
@@ -1085,6 +1135,7 @@ impl Catalog {
                 holders,
                 pools,
                 producers,
+                ack_mode,
             },
             rings,
         ))
@@ -1166,6 +1217,11 @@ impl Catalog {
     /// read may be sent to. With more than one, storage's one-sync runs under the q90 cross-node window.
     pub fn holder_count(&self) -> usize {
         self.holders.len()
+    }
+
+    /// (S4.32 S9) The cluster's `protection.ack_mode` ([`AckMode::TwoSync`] when the document states none).
+    pub fn ack_mode(&self) -> AckMode {
+        self.ack_mode
     }
 
     /// The storage nodes the document names as record holders (`holders[]`), in file order: q90's DeleteBucket fences

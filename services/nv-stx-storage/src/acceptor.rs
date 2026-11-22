@@ -1755,6 +1755,9 @@ pub(crate) struct ProcessCtx {
     /// in this slice): a Storage-role HELLO is refused as before.
     #[cfg(feature = "data-path")]
     storage_peers: Option<Arc<storage_peer::StoragePeers>>,
+    /// The `storage.rpc` sessions' SEAM-08 §3.25 tunables: the defaults in every product start (a C4 coordinator's
+    /// idle bound, `peer_dial::c4_idle_redial_ms`, is derived from them); a test may shorten the liveness.
+    session_config: SessionConfig,
 }
 
 /// One of the accept-level session slots ([`session_budget::SessionBudget::accept_cap`]: the lb pool plus the C4 peer
@@ -1819,6 +1822,7 @@ impl ProcessCtx {
             agent: None,
             #[cfg(feature = "data-path")]
             storage_peers: None,
+            session_config: SessionConfig::default(),
         })
     }
 
@@ -1838,6 +1842,14 @@ impl ProcessCtx {
             peers.admitted_count(),
         ));
         self.storage_peers = Some(peers);
+        self
+    }
+
+    /// The `storage.rpc` sessions run `config` (a test's short PING interval, so an idle session's liveness close is
+    /// seen in well under a second).
+    #[cfg(test)]
+    pub(crate) fn with_session_config(mut self, config: SessionConfig) -> Self {
+        self.session_config = config;
         self
     }
 
@@ -2455,6 +2467,17 @@ enum Recv {
     Wake,
 }
 
+/// What a Ready session's receive loop watches, so the session closes on its own, with no request of the peer's.
+#[derive(Clone, Copy)]
+enum Watch<'a> {
+    /// An lb session: the feed's revocation of the lb's or storage's own decision ([`Conn::close_if_revoked`]).
+    Lb(&'a ReadyKeys),
+    /// (S4.32 S5) A C4 session: the peer's or storage's own revocation or expiry, and the peer leaving the admitted set
+    /// ([`storage_peer::PeerWatch`]).
+    #[cfg(feature = "data-path")]
+    Peer(&'a storage_peer::PeerWatch),
+}
+
 /// The two sends [`send_packet`] makes, so a test can stand in a socket the kernel refuses for want of memory.
 trait PacketSend {
     fn try_send_vectored(&self, parts: &[IoSlice<'_>]) -> Result<bool, SeqpacketError>;
@@ -2956,6 +2979,17 @@ impl<S: Wire> Conn<S> {
         true
     }
 
+    /// What the receive loop looks at on a Ready session: an lb session's revocation ([`Conn::close_if_revoked`]), or
+    /// (S4.32 S5) a C4 session's revocation, expiry and admitted-set membership (`storage_peer`'s
+    /// `Conn::close_if_peer_ended`). `true` once the session is closed.
+    fn close_if_watched(&mut self, w: Watch<'_>) -> bool {
+        match w {
+            Watch::Lb(k) => self.close_if_revoked(k),
+            #[cfg(feature = "data-path")]
+            Watch::Peer(p) => self.close_if_peer_ended(p),
+        }
+    }
+
     /// Executes the machine's actions; `true` when the session ended.
     fn exec(&mut self, actions: Vec<Action>) -> bool {
         let mut closed = false;
@@ -3007,7 +3041,7 @@ impl<S: Wire> Conn<S> {
         wake: Option<BorrowedFd<'_>>,
         peer: Option<&ReadyKeys>,
     ) -> Recv {
-        self.recv_into(stop, wake, true, None, peer)
+        self.recv_into(stop, wake, true, None, peer.map(Watch::Lb))
     }
 
     /// S6.27 (`put_zero_copy`): [`Conn::recv`] that receives a packet of at most `frame_pool::FRAME_LEN` bytes into a
@@ -3023,7 +3057,7 @@ impl<S: Wire> Conn<S> {
         frame: &mut Option<prost::bytes::Bytes>,
         peer: Option<&ReadyKeys>,
     ) -> Recv {
-        self.recv_into(stop, None, false, Some(frame), peer)
+        self.recv_into(stop, None, false, Some(frame), peer.map(Watch::Lb))
     }
 
     /// One packet into a pooled buffer ([`Conn::recv_owned`]): `None` when the packet is not for one (too large, or its
@@ -3061,16 +3095,17 @@ impl<S: Wire> Conn<S> {
         self.recv_into(stop, wake, idle_wait, None, None)
     }
 
-    /// The one receive loop. With `peer` (a Ready session's keys, `None` before Ready), the feed's revocation of the
+    /// The one receive loop. With `peer` (a Ready session's [`Watch`], `None` before Ready), the feed's revocation of the
     /// lb's decision is looked at on every turn: before each wait of at most [`POLL_SLICE_MS`], and before each packet is
     /// read, so a REQUEST that arrives after the entry's apply is never served (CT-ID-12, [`Conn::close_if_revoked`]).
+    /// (S4.32 S5) A C4 session's watch is looked at the same way ([`Conn::close_if_watched`]).
     fn recv_into(
         &mut self,
         stop: &AtomicBool,
         wake: Option<BorrowedFd<'_>>,
         idle_wait: bool,
         mut frame: Option<&mut Option<prost::bytes::Bytes>>,
-        peer: Option<&ReadyKeys>,
+        peer: Option<Watch<'_>>,
     ) -> Recv {
         loop {
             if stop.load(Ordering::Relaxed) {
@@ -3081,8 +3116,16 @@ impl<S: Wire> Conn<S> {
                 };
             }
             // SEAM-13 INV-ID-11: (CT-ID-12) a revoked lb's session is closed within one slice, not only refused per request
-            if peer.is_some_and(|k| self.close_if_revoked(k)) {
+            if peer.is_some_and(|k| self.close_if_watched(k)) {
                 return Recv::Closed;
+            }
+            // SEAM-09 INV-TR-15: (S4.32 S5) a C4 session's windowed stage past its stall bound wakes the session thread,
+            // which aborts it and frees its node budget, with no frame of the peer's to trigger it
+            #[cfg(feature = "data-path")]
+            if let Some(Watch::Peer(p)) = peer
+                && p.stall_due()
+            {
+                return Recv::Wake;
             }
             if wake.is_some_and(|w| matches!(poll_in(w, 0), Ok(true))) {
                 return Recv::Wake;
@@ -3111,7 +3154,7 @@ impl<S: Wire> Conn<S> {
                 }
             }
             // SEAM-13 INV-ID-11: (CT-ID-12) a packet that arrived during the wait is read only while the lb is not revoked
-            if peer.is_some_and(|k| self.close_if_revoked(k)) {
+            if peer.is_some_and(|k| self.close_if_watched(k)) {
                 return Recv::Closed;
             }
             // S6.27: a fresh receive; the previous call's pooled frame (if any) was the caller's
@@ -3348,6 +3391,24 @@ pub(crate) fn exec_peer_admitted_at(
 }
 
 impl ExecAdmission {
+    /// (S4.32 S5, MED-4) A Ready C4 session's check, the lb session's own source: storage's current decision `own` on
+    /// `clock`, and the peer's decision `peer` as verified at HELLO (its `not_after_ms` and, with `feed`, its revocation
+    /// check). Either side's expiry or revocation then ends the session (`storage_peer::PeerWatch`, `peer_dial`).
+    #[cfg(feature = "data-path")]
+    pub(crate) fn of_peer(
+        own: Arc<HeldDecision>,
+        clock: Clock,
+        peer: &nv_stx_identity::decision::AdmissionDecision,
+        feed: Option<Arc<RunningFeed>>,
+    ) -> Self {
+        Self {
+            own,
+            clock,
+            peer_not_after_ms: peer.common.not_after_ms,
+            peer_revocation: feed.map(|f| (f, Arc::new(RevocationCheck::new(peer.clone())))),
+        }
+    }
+
     /// [`exec_admitted_at`], then [`exec_peer_admitted_at`], on the identity's clock now.
     #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     fn check(&self) -> Result<(), ExecExpired> {
@@ -4724,7 +4785,7 @@ impl<S: Wire> ConnStream<'_, S> {
                 self.conn.recv_owned(self.stop, &mut frame, Some(self.keys))
             } else {
                 self.conn
-                    .recv_into(self.stop, None, false, None, Some(self.keys))
+                    .recv_into(self.stop, None, false, None, Some(Watch::Lb(self.keys)))
             };
             match got {
                 Recv::Frame(h, n) => break (h, n),
@@ -5326,6 +5387,9 @@ pub(crate) mod session_budget;
 pub(crate) mod peer_dial;
 #[cfg(feature = "data-path")]
 pub(crate) mod storage_peer;
+// S4.32 S5 prerequisite (S5.6 3a-R2): the admitted C4 peer set, fed from the 0x22 record, and close on leave
+#[cfg(feature = "data-path")]
+pub(crate) mod peer_admitted;
 
 #[cfg(test)]
 mod tests {

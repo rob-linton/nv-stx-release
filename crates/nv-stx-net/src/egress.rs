@@ -45,6 +45,9 @@ pub enum EgressOwner {
     Provider(&'static str),
     /// nv-stx-lb (E-07: `storage.rpc` on the Control plane; S5.6-3a).
     Lb,
+    /// nv-stx-storage (E-08: a peer storage node's `storage.rpc` on the Control plane, the C4 protection dial;
+    /// S4.32 S5 prerequisite, the XO's ruling (b) on #3672).
+    Storage,
     /// A plugin binding, whose connection the SEAM-16 broker opens for it (E-12: CP-001's notification destination;
     /// S4.23 slice 2). The worker itself never dials (SEAM-16 INV-EXT-60).
     Binding(BindingId),
@@ -56,6 +59,10 @@ pub enum EgressOwner {
 pub enum EgressPurpose {
     /// E-07: nv-stx-lb to `storage.rpc` (SEAM-08 `nvrpc/1` over `svc-mtls-v1`), Control plane, under the lb role.
     E07,
+    /// E-08: nv-stx-storage to a peer storage node's `storage.rpc` (SEAM-08 C4 `PEER` over `svc-mtls-v1`), Control
+    /// plane, enabled by protection placement (S4.32: the coordinator's dial to the one configured address of the
+    /// peer node; fabric endpoints and `storage.xfer.compat` are not dialled through this row yet).
+    E08,
     /// E-10: CP-006's export to an OTLP destination the node's `S/observability/config` names (S4.22 S2b-2).
     E10,
     /// E-12: CP-001's notifications to one authenticated HTTPS destination, dialled by the SEAM-16 broker for the
@@ -76,6 +83,7 @@ impl EgressPurpose {
     pub const fn as_str(self) -> &'static str {
         match self {
             EgressPurpose::E07 => "E-07",
+            EgressPurpose::E08 => "E-08",
             EgressPurpose::E10 => "E-10",
             EgressPurpose::E12 => "E-12",
             EgressPurpose::E16 => "E-16",
@@ -1154,6 +1162,7 @@ mod tests {
         assert!(!g.log_id().contains("10.1.2.3"));
         assert_eq!(EgressPurpose::E10.as_str(), "E-10");
         assert_eq!(EgressPurpose::E07.as_str(), "E-07");
+        assert_eq!(EgressPurpose::E08.as_str(), "E-08");
         assert!(matches!(
             g.server_identity.server_name_for(&g.destination),
             Ok(ServerName::IpAddress(_))
