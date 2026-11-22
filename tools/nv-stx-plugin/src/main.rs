@@ -49,7 +49,8 @@ nv-stx-plugin pack --dist <dir> --kind <artifact_kind> --class <execution_class>
 [--development-only] [--security-version <n>] [--license <spdx>] [--out <file.nvx>] [--force]\n       \
 nv-stx-plugin pack --dir <project> --check\n       \
 nv-stx-plugin pack --dir <project> --target aarch64-unknown-linux-gnu --build-only [--builder-kind <k>] \
-[--builder-image <id>] [--allow-cargo-offline] [-j <n>] [--deployment-profile bluefield|generic-host]\n       \
+[--builder-image <id>] [--allow-cargo-offline] [-j <n>] [--deployment-profile bluefield|generic-host] \
+[--source-revision <40-hex commit>, a `git archive` tree only]\n       \
 nv-stx-plugin pack --dir <project> --target aarch64-unknown-linux-gnu --kernel-min <maj.min> --memory-bytes <n> \
 --cpu-milli <n> [--security-version <n>] [--license <spdx>] [--out <file.nvx>] [--force] [build flags]\n       \
 nv-stx-plugin pack --dir <project> --target aarch64-unknown-linux-gnu --release --dist <dist dir> \
