@@ -17,6 +17,18 @@
 //!   ignores the name): a one-sync PUT is answered and its background publication is held, never sent, as if the
 //!   process died right after the answer. A crash (a kill) then leaves the answered PUT to the start's replay.
 //!
+//! **Write phases W1..W5 (S5.9 task 7, CT-IO-52 tier A).** The same variable arms `io.w1.after_reserve`,
+//! `io.w2.mid_stream`, `io.w4.after_local_receipt`, `io.w4.after_all_receipts`, `io.w4.after_manifest_staged` and
+//! `io.w5.after_validate` by key prefix ([`super::phase_point::Wp`]; `io.w3.*` is not compiled). The publication port
+//! hands a PUT or UploadPart the set its key matches ([`Failpoints::phases`], `MdPublisher`), and the stream fails at
+//! that phase through its normal refusal (candidate abandoned, reservation released, unreferenced staging reclaimed)
+//! with `IO_CANDIDATE_ABANDONED`, effect `none`: nothing is published and no commit is attempted. W1 fires after the
+//! reserve step, taken or skipped; W2 at a window after the first, before it is written; W4 local when the stream's
+//! first record is durable; W4 all and manifest-staged around `StreamEnd`'s manifest staging (a one-sync PUT that holds
+//! its record past `StreamEnd` passes neither); W5 just before the publication or part commit (the one-sync early
+//! answer's background publication passes none). Each hit is one `tracing::warn!` naming the point; an arm logs its
+//! prefix by length only. Not SCC-armable.
+//!
 //! **SCC-armed (S2.13 PR-3, `dev-failpoints` builds only; the SEAM-17/19 owner's ruling and nv-stx's SEAM-05 §3.29
 //! conditions of 13 November 2026).** The same three points can also be armed at run time by the agent's `FaultArm`
 //! over the supervisor channel ([`DevFaults`], which `scc_metadata` feeds): process memory only, so a restart starts
@@ -44,6 +56,7 @@ use nv_stx_types::name::ObjectKey;
 
 #[cfg(feature = "dev-failpoints")]
 use super::bench_ack::{Job, Slot};
+use super::phase_point::{PhaseSet, Wp};
 
 /// The environment variable that arms the failpoints (bed only).
 pub(crate) const ENV: &str = "NVSTX_BED_FAILPOINTS";
@@ -99,6 +112,8 @@ impl W7 {
 #[derive(Debug, Default)]
 pub(crate) struct Failpoints {
     arms: Vec<(W6, Vec<u8>)>,
+    /// S5.9 task 7: the write-phase (W1..W5) arms, each with its key prefix.
+    phases: Vec<(Wp, Vec<u8>)>,
     /// `io.w7.after_ack`'s key prefixes.
     #[cfg(feature = "dev-failpoints")]
     after_ack: Vec<Vec<u8>>,
@@ -144,7 +159,7 @@ impl Failpoints {
         if !self.after_ack.is_empty() {
             return true;
         }
-        !self.arms.is_empty()
+        !self.arms.is_empty() || !self.phases.is_empty()
     }
 
     /// From [`ENV`]; unset arms nothing. An unknown name or an empty prefix is logged and ignored, never armed. A bed
@@ -158,6 +173,13 @@ impl Failpoints {
         for (p, prefix) in &fp.arms {
             tracing::warn!(failpoint = p.name(), prefix = %String::from_utf8_lossy(prefix), "bed failpoint armed");
         }
+        for (p, prefix) in &fp.phases {
+            tracing::warn!(
+                failpoint = p.name(),
+                prefix_len = prefix.len(),
+                "bed failpoint armed"
+            );
+        }
         #[cfg(feature = "dev-failpoints")]
         for prefix in &fp.after_ack {
             tracing::warn!(failpoint = W7::AfterAck.name(), prefix = %String::from_utf8_lossy(prefix), "bed failpoint armed");
@@ -167,6 +189,7 @@ impl Failpoints {
 
     pub(crate) fn parse(spec: &str) -> Self {
         let mut arms = Vec::new();
+        let mut phases = Vec::new();
         #[cfg(feature = "dev-failpoints")]
         let mut after_ack = Vec::new();
         // the `audit.t1.*` seal failpoints are the audit sealer's (`audit_sealer::SealFailpoint`), in a
@@ -184,6 +207,15 @@ impl Failpoints {
                 after_ack.push(prefix.as_bytes().to_vec());
                 continue;
             }
+            // S5.9 task 7: a write-phase point; an empty prefix falls through to the warning below
+            if let Some((p, prefix)) = item
+                .split_once('=')
+                .and_then(|(n, prefix)| Some((Wp::parse(n)?, prefix)))
+                && !prefix.is_empty()
+            {
+                phases.push((p, prefix.as_bytes().to_vec()));
+                continue;
+            }
             match item
                 .split_once('=')
                 .and_then(|(n, prefix)| Some((W6::parse(n)?, prefix)))
@@ -199,6 +231,7 @@ impl Failpoints {
         }
         Self {
             arms,
+            phases,
             #[cfg(feature = "dev-failpoints")]
             after_ack,
             #[cfg(feature = "dev-failpoints")]
@@ -229,6 +262,15 @@ impl Failpoints {
         #[cfg(not(feature = "dev-failpoints"))]
         let _ = (ctx, bucket);
         bed
+    }
+
+    /// S5.9 task 7: the write-phase points armed for a write of `key`: every point one of whose bed prefixes the key
+    /// starts with (empty for any other key, and on a product host).
+    pub(crate) fn phases(&self, key: &ObjectKey) -> PhaseSet {
+        self.phases
+            .iter()
+            .filter(|(_, prefix)| key.as_bytes().starts_with(prefix))
+            .fold(PhaseSet::EMPTY, |s, (p, _)| s.with(*p))
     }
 
     /// `io.w7.after_ack`: for an armed key (a bed prefix, or a live SCC-armed entry naming the job's namespace,
@@ -736,6 +778,39 @@ mod tests {
         assert_eq!(at(&fp, "fpb-1"), Some(W6::BeforeCommit));
         assert_eq!(at(&fp, "fpa-1"), Some(W6::AfterCommitBeforeReply));
         assert_eq!(at(&fp, "other"), None);
+    }
+
+    /// S5.9 task 7: each write-phase name arms its own point by key prefix, beside the W6 arms and without changing
+    /// them; a key matching no prefix has none. DENY: an empty prefix, a bare name, `io.w3.*` and an unknown `io.w*`
+    /// name arm nothing.
+    #[test]
+    fn s59_each_write_phase_name_arms_by_key_prefix_only() {
+        let spec = "io.w1.after_reserve=p1-, io.w2.mid_stream=p2-, io.w4.after_local_receipt=p3-, \
+                    io.w4.after_all_receipts=p4-, io.w4.after_manifest_staged=p5-, io.w5.after_validate=p6-, \
+                    io.w5.after_validate=both-, io.w1.after_reserve=both-, io.w6.before_commit=p6-";
+        let fp = Failpoints::parse(spec);
+        for (i, p) in Wp::ALL.into_iter().enumerate() {
+            let s = fp.phases(&key(&format!("p{}-x", i + 1)));
+            assert_eq!(s, PhaseSet::EMPTY.with(p), "{}", p.name());
+        }
+        assert_eq!(
+            fp.phases(&key("both-1")),
+            PhaseSet::EMPTY
+                .with(Wp::AfterValidate)
+                .with(Wp::AfterReserve)
+        );
+        assert_eq!(fp.phases(&key("other")), PhaseSet::EMPTY);
+        // PRESERVE: the W6 arm on the same prefix is unchanged
+        assert_eq!(at(&fp, "p6-x"), Some(W6::BeforeCommit));
+        assert_eq!(fp.arms.len(), 1);
+
+        let none = Failpoints::parse(
+            "io.w1.after_reserve=,io.w2.mid_stream,io.w3.after_transform_window=a,io.w5.nope=a",
+        );
+        assert!(none.phases.is_empty() && none.arms.is_empty());
+        assert!(!none.armed());
+        assert_eq!(none.phases(&key("a")), PhaseSet::EMPTY);
+        assert_eq!(Failpoints::none().phases(&key("p1-x")), PhaseSet::EMPTY);
     }
 
     #[test]
