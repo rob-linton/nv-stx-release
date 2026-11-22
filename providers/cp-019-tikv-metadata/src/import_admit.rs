@@ -260,7 +260,7 @@ async fn stage<T: GuardedTxn, F: AdmitAudit>(
             tenant: *t,
             namespace: *n,
             state: NamespaceState::Active,
-            // SEAM-24 INV-BAK-10 I3: the live namespace's class (nv-stx7 ruling on #3639, 22 Nov), never a default: a
+            // SEAM-24 INV-BAK-10: (I3) the live namespace's class (nv-stx7 ruling on #3639, 22 Nov), never a default: a
             // ConfidentialNamespace refuses a baseline package with BAK_TRUST_CLASS_MISMATCH
             trust_class: req.destination_trust_class,
         },

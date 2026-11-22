@@ -571,7 +571,7 @@ pub(crate) fn admit<O: ImportOps>(
         Ok(d) => d,
         Err(code) => return refusal(code, id),
     };
-    // SEAM-24 INV-BAK-10 I3: the destination's trust class is the live namespace's, read with the package, never a
+    // SEAM-24 INV-BAK-10: (I3) the destination's trust class is the live namespace's, read with the package, never a
     // default (nv-stx7 SEAM-14/24 ruling on #3639, 22 Nov: fail closed)
     let (v, destination) = match ops.read_package(&input, deadline) {
         PackageRead::Read {
