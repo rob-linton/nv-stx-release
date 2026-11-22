@@ -327,6 +327,28 @@ pub trait Session {
     /// frame is sent; the provider reports what it applied in its family's own bodies, and refuses a body or an older
     /// generation by keeping what it had.
     fn config_apply(&mut self, family: u16, generation: u64, body: &[u8]);
+    /// (S4.20 P1b-2b) Answers one host-driven tick ([`METHOD_TICK`]): `ctx` names the family and carries its tick body,
+    /// and `requester` makes the nested host requests the tick may make (each nested in the open tick `DISPATCH`). The
+    /// default answers `ERR_UNSUPPORTED`, so a provider that declares no `tick_s` changes nothing.
+    fn tick(&mut self, ctx: &TickContext<'_>, requester: &Requester) -> HandlerResult {
+        let _ = (ctx, requester);
+        Err(STATUS_TICK_UNSUPPORTED)
+    }
+}
+
+/// The method number of a host-driven tick (S4.20 P1b-2b), on every family.
+pub use nv_stx_extension_api::provider_channel::METHOD_TICK;
+
+/// What [`Session::tick`]'s default answers: the registered `ERR_UNSUPPORTED`.
+pub const STATUS_TICK_UNSUPPORTED: &str = "ERR_UNSUPPORTED";
+
+/// One host-driven tick's input (S4.20 P1b-2b).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TickContext<'a> {
+    /// The negotiated family index the tick was sent on.
+    pub family: u16,
+    /// The family's tick body, as the host sent it.
+    pub body: &'a [u8],
 }
 
 /// A host method's answer (`RESPONSE`): `status` `""` is success, otherwise a registered SEAM-20 code name.
@@ -752,7 +774,14 @@ fn session_loop(
                         trace: d.trace,
                     });
                 requester.set_open(open);
-                let mut dispatch = |f: u16, m: u16, b: &[u8]| session.dispatch(f, m, b);
+                // S4.20 P1b-2b: a host-driven tick goes to Session::tick, with the requester for its nested requests
+                let mut dispatch = |f: u16, m: u16, b: &[u8]| {
+                    if m == METHOD_TICK {
+                        session.tick(&TickContext { family: f, body: b }, requester)
+                    } else {
+                        session.dispatch(f, m, b)
+                    }
+                };
                 let result = answer_dispatch(&body, &n.accepted, n.max_body, &mut dispatch);
                 requester.set_open(None);
                 // a nested request that met the session's end ends it here, with no DISPATCH_RESULT
@@ -820,7 +849,7 @@ mod tests {
     use std::time::Duration;
 
     use nv_stx_extension_api::provider_channel::host::{
-        DispatchIds, FamilyRef, HostMethods, HostSession, Incoming, NestedAnswer,
+        DispatchIds, DispatchReply, FamilyRef, HostMethods, HostSession, Incoming, NestedAnswer,
         ProviderExpectation, ReconcileRef, Timeouts,
     };
 
@@ -1171,6 +1200,123 @@ mod tests {
         assert_eq!(
             session.replies.first(),
             Some(&Err(RequestError::SessionEnded))
+        );
+    }
+
+    /// A session that implements the tick: it records the context and makes one nested `0x0101` request.
+    struct Ticking {
+        seen: Vec<(u16, Vec<u8>)>,
+        nested: Vec<Result<Reply, RequestError>>,
+    }
+
+    impl Session for Ticking {
+        fn dispatch(&mut self, _f: u16, _m: u16, _b: &[u8]) -> HandlerResult {
+            Ok(b"routed".to_vec())
+        }
+        fn config_apply(&mut self, _family: u16, _generation: u64, _body: &[u8]) {}
+        fn tick(&mut self, ctx: &TickContext<'_>, requester: &Requester) -> HandlerResult {
+            self.seen.push((ctx.family, ctx.body.to_vec()));
+            self.nested.push(requester.request(
+                ctx.family,
+                0x0101,
+                b"read",
+                Duration::from_secs(5),
+            ));
+            Ok(b"ticked".to_vec())
+        }
+    }
+
+    /// The host's side of [`tick_sessions`]: one `METHOD_TICK` and one ordinary `DISPATCH`, each serving `0x0101`.
+    fn tick_host(b: UnixStream) -> thread::JoinHandle<(DispatchReply, DispatchReply, usize)> {
+        thread::spawn(move || {
+            let expect = ProviderExpectation {
+                admitted_digest: DIGEST,
+                families: vec![FamilyRef {
+                    id: FAMILY.into(),
+                    major: 1,
+                }],
+                peer_uid: None,
+            };
+            let mut s = HostSession::handshake(b, &expect, Timeouts::default()).unwrap();
+            let ids =
+                DispatchIds::new(ReconcileRef::Operation { operation_id: 9 }, [1; 32]).unwrap();
+            let mut served = 0usize;
+            let mut serve =
+                |_rq: nv_stx_extension_api::provider_channel::host::NestedRequest<'_>| {
+                    served += 1;
+                    NestedAnswer::Respond(Ok(b"rows".to_vec()))
+                };
+            let tick = s
+                .dispatch_serving(
+                    0,
+                    METHOD_TICK,
+                    b"tick-body",
+                    Duration::from_secs(5),
+                    &ids,
+                    HostMethods {
+                        methods: &[(0, 0x0101)],
+                        serve: &mut serve,
+                    },
+                )
+                .unwrap();
+            let routed = s
+                .dispatch_serving(
+                    0,
+                    1,
+                    b"route-body",
+                    Duration::from_secs(5),
+                    &ids,
+                    HostMethods {
+                        methods: &[(0, 0x0101)],
+                        serve: &mut serve,
+                    },
+                )
+                .unwrap();
+            let _ = s.shutdown(Duration::from_secs(5));
+            (tick, routed, served)
+        })
+    }
+
+    /// S4.20 P1b-2b (SDK): a provider that does not implement [`Session::tick`] answers a host tick `ERR_UNSUPPORTED`
+    /// (the default; nothing else changes: its ordinary dispatch is still answered by `dispatch`). One that implements
+    /// it gets the tick's family and body, and its nested `0x0101` request inside the tick is served by the host.
+    #[test]
+    fn s420_p1b2b_the_default_tick_answers_unsupported_and_an_implemented_one_is_routed() {
+        let (mut a, b) = UnixStream::pair().unwrap();
+        let requester = Requester::new();
+        let host = tick_host(b);
+        let mut rec = Recorder::default();
+        let end = serve_session(&mut a, &hello(), None, &mut rec, &requester);
+        assert!(matches!(end, Ok(ServeEnd::Shutdown)), "{end:?}");
+        let (tick, routed, served) = host.join().unwrap();
+        assert_eq!(tick.status, STATUS_TICK_UNSUPPORTED);
+        assert!(tick.body.is_empty());
+        assert_eq!(routed.status, "ERR_FEATURE_PLANNED");
+        assert_eq!(served, 0);
+
+        let (mut a, b) = UnixStream::pair().unwrap();
+        let requester = Requester::new();
+        let host = tick_host(b);
+        let mut t = Ticking {
+            seen: Vec::new(),
+            nested: Vec::new(),
+        };
+        let end = serve_session(&mut a, &hello(), None, &mut t, &requester);
+        assert!(matches!(end, Ok(ServeEnd::Shutdown)), "{end:?}");
+        let (tick, routed, served) = host.join().unwrap();
+        assert_eq!(
+            (tick.status.as_str(), tick.body.as_slice()),
+            ("", b"ticked".as_slice())
+        );
+        assert_eq!(routed.body, b"routed");
+        assert_eq!(served, 1);
+        assert_eq!(t.seen, vec![(0, b"tick-body".to_vec())]);
+        assert_eq!(
+            t.nested,
+            vec![Ok(Reply {
+                status: String::new(),
+                body: b"rows".to_vec()
+            })]
         );
     }
 

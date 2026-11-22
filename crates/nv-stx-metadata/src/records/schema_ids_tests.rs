@@ -32,6 +32,7 @@ const BODIES: &[(&str, u16)] = bodies![
     backup_state::BackupState,
     backup_state::Checkpoint,
     backup_state::ExportRecord,
+    binding_state::BindingStateValue,
     bucket_limits::BucketLimitsDocument,
     budget_grant::BudgetGrant,
     budget_grant::GrantInstance,
@@ -219,6 +220,9 @@ fn every_schema_id_is_unique() {
     assert_eq!(by_id.get(&0x0349), Some(&vec!["DeleteMarkFloor"]));
     // S6.23 MAJOR-B (nv-stx5's yes of 18 November 2026, H2 ruled (A)): 0x034A is the namespace HeldKeyMarker 0x1D body
     assert_eq!(by_id.get(&0x034A), Some(&vec!["HeldKeyMarker"]));
+    // S85 (nv-stx5's SEAM-03 ruling of 19 November 2026; 0x034A is HeldKeyMarker's): 0x034B is the namespace
+    // BindingState 0x85 value body
+    assert_eq!(by_id.get(&0x034B), Some(&vec!["BindingStateValue"]));
     // OQ-D0-17 (B) slice 3, pilot HIGH-2 (0x034A-0x034D claimed by open branches): 0x034E is the infrastructure
     // MetaRollLease 0x25 body
     assert_eq!(by_id.get(&0x034E), Some(&vec!["MetaRollLease"]));

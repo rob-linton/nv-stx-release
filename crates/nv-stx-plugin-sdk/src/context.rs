@@ -514,6 +514,27 @@ pub struct CommittedEvent {
     correlation: Option<[u8; CORRELATION_LEN]>,
     source: Option<SourceHandle>,
     job: Option<JobHandle>,
+    output_grant: Option<[u8; 16]>,
+    version: Option<(u64, VersionKind)>,
+}
+
+/// (S3.9 slice 2) A committed version's public kind (SEAM-03 `PublicVersionKind`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VersionKind {
+    /// The key's null version (an unversioned or suspended bucket's PUT).
+    Null,
+    /// A versioned PUT's own version.
+    Versioned,
+}
+
+impl VersionKind {
+    /// The kind as the summary text a reader sees: `null` or `versioned`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VersionKind::Null => "null",
+            VersionKind::Versioned => "versioned",
+        }
+    }
 }
 
 impl CommittedEvent {
@@ -535,15 +556,36 @@ impl CommittedEvent {
             correlation: None,
             source: None,
             job: None,
+            output_grant: None,
+            version: None,
         }
     }
 
+    /// (S3.9 slice 2) This event as the committed version `seq` (its place in its key's version order, from 1) of
+    /// `kind`, as the host names it in a delivery; for unit tests, which otherwise build an event of no known version.
+    #[must_use]
+    pub fn with_version(mut self, seq: u64, kind: VersionKind) -> CommittedEvent {
+        self.version = (seq > 0).then_some((seq, kind));
+        self
+    }
+
     pub(crate) fn from_input(input: &proto::CommittedInput) -> CommittedEvent {
+        let kind = match input.version_kind {
+            1 => Some(VersionKind::Null),
+            2 => Some(VersionKind::Versioned),
+            _ => None,
+        };
         CommittedEvent {
             config: rt_config::current(),
             correlation: rt_host::correlation(),
             source: SourceHandle::from_wire(&input.source_handle),
             job: JobHandle::from_wire(&input.job_handle),
+            // a value that is not 16 bytes names no grant
+            output_grant: input.output_grant.as_slice().try_into().ok(),
+            // both or neither: a sequence without its kind (or 0) is no known version
+            version: kind
+                .filter(|_| input.version_seq > 0)
+                .map(|k| (input.version_seq, k)),
             ..CommittedEvent::new(
                 &input.bucket,
                 &input.key,
@@ -584,8 +626,9 @@ impl CommittedEvent {
         &self.content_type
     }
 
-    /// The handle of this object for [`Self::describe`] (S3.2), given by the host when the binding holds
-    /// `metadata.read`; `None` otherwise, and on a context built with `::new`.
+    /// The handle of this object for [`Self::describe`] and `read_range` (S3.2), given by the host when the binding
+    /// holds `metadata.read` or `source.read`; `None` otherwise, and on a context built with `::new`. (S3.9 slice 3) In
+    /// a job, `read_range` through it reads exactly the committed version this event names.
     pub fn source(&self) -> Option<&SourceHandle> {
         self.source.as_ref()
     }
@@ -595,6 +638,20 @@ impl CommittedEvent {
     /// [`crate::host::HEARTBEAT_INTERVAL`] and stops when a heartbeat answers `EXT_LEASE_FENCED`.
     pub fn job(&self) -> Option<&JobHandle> {
         self.job.as_ref()
+    }
+
+    /// (S3.9) The destination grant this job's [`JobHandle::begin_output`] must name: the host names it from the job's
+    /// lease, and the worker never picks one. `None` when the delivery is not a job, its lease publishes no derived
+    /// output, and on a context built with `::new`.
+    pub fn output_grant(&self) -> Option<&[u8; 16]> {
+        self.output_grant.as_ref()
+    }
+
+    /// (S3.9 slice 2) The committed version: its place in its key's version order (from 1, the order the key's
+    /// versions were published in, never event arrival) and its public kind, as the host names it. `None` when the
+    /// host names no version, and on a context built with `::new` (see [`Self::with_version`]).
+    pub fn version(&self) -> Option<(u64, VersionKind)> {
+        self.version
     }
 
     host_methods!();

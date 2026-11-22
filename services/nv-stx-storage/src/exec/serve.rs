@@ -86,7 +86,7 @@ use tokio::runtime::Handle;
 
 use super::audit_sealer::{AuditSealer, SEAL_TICK, SealFailpoint, SealSigner};
 use super::bed_authority::{ExecReads, ExecView, PilotView, carried_guard_digest};
-use super::committed_feed::{CommittedFeed, FEED_TICK};
+use super::committed_feed::{CommittedFeed, FEED_TICK, REQUESTED_RESCAN};
 use super::entropy::OsEntropy;
 use super::failpoint::{self, Failpoints, W6};
 use super::index_feed::{INDEX_TICK, IndexFeed, IndexFields};
@@ -114,6 +114,14 @@ mod scrub;
 mod repository_read;
 // (S4.18 T2-1c-2) CP-005's recovery host methods over this server's publication and metadata authority
 mod recovery;
+
+// (S3.9 slice 3) a job's `read_range`: the committed generation its event names, through this server's GET engine
+#[cfg(feature = "dev-gate")]
+pub(in crate::exec) mod source_read;
+
+// (S4.24 slice 1) a job's `catalog_snapshot`: its own bucket's current objects, from one pinned metadata snapshot
+#[cfg(feature = "dev-gate")]
+pub(crate) mod catalog_read;
 
 // (S4.3 slices (a)+(b)) the SCC key-rewrap step through this server's GET engine, store and keys
 #[cfg(feature = "provider-cp-011")]
@@ -936,6 +944,10 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// WP-D1-07 task 5 slice 2: the `object.committed` outbox consumer ([`ExecHost::with_committed`]). `None` (every
     /// build without a configured observer): no PUT writes the event, and nothing is delivered.
     committed: Option<Arc<CommittedFeed>>,
+    /// (S3.9 slice 5a) The `job.requested` outbox consumer ([`ExecHost::with_requested`]): explicit reprocessing
+    /// requests of one pinned version, delivered to hook 0x0016 under their own cursor. `None`: none is delivered.
+    #[cfg_attr(not(feature = "dev-gate"), allow(dead_code))]
+    requested: Option<Arc<CommittedFeed>>,
     /// WP-D1-07 task 3, interim: the buckets bound to the gate ([`super::gate_buckets`]); `None` binds every bucket.
     gate_buckets: Option<Arc<super::gate_buckets::GateBuckets>>,
     /// S4.2 slice (d), (h): the built-in indexes' outbox consumer ([`ExecHost::with_builtin_indexes`]). `None` (the
@@ -1320,6 +1332,7 @@ impl<S: ExecSource> ExecHost<S> {
             gate_optional: false,
             binding_generation: 1,
             committed: None,
+            requested: None,
             gate_buckets: None,
             index: None,
             bench: None,
@@ -1474,11 +1487,105 @@ impl<S: ExecSource> ExecHost<S> {
     /// WP-D1-07 task 5 slice 2: every PutObject from here writes its `object.committed` event with its version, and a
     /// background thread delivers the events through `deliver` (its own provider session, never the gate's) at least
     /// once, after their PUTs were answered (SEAM-16 INV-EXT-24, INV-EXT-34).
+    ///
+    /// (S3.9 slice 3) `source` answers the job workers' source reads (`read_range`: the committed generation each
+    /// event names, `source_reader`); `None` answers them `EXT_UNSUPPORTED`.
+    #[cfg_attr(not(feature = "dev-gate"), allow(dead_code))]
     pub(crate) fn with_committed(
         mut self,
         deliver: Box<dyn super::committed_feed::Deliver>,
         sink: Option<Arc<dyn nv_stx_extension_api::publication::PublicationSink>>,
+        source: Option<Arc<dyn super::committed_feed::SourceRead>>,
     ) -> Self {
+        let feed = self.feed(
+            deliver,
+            sink,
+            source,
+            super::committed_feed::FeedKind::COMMITTED,
+        );
+        self.committed = Some(feed);
+        self
+    }
+
+    /// (S3.9 slice 5a) The `job.requested` consumer: a second feed over the same machinery, reading only class
+    /// `job.requested` under its own cursor and delivering its events through `deliver` (a port for hook 0x0016) as
+    /// jobs, published through `sink` and reading their pinned version through `source`, as
+    /// [`Self::with_committed`]'s are. A PUT never wakes it: its namespaces are found by its own idle scan, each adopted
+    /// under an outbox grant even with no new event, so its owed jobs resume. (S3.9 slice 5b) It acknowledges a request
+    /// once its job is enqueued and delivers the job from its row. The caller builds it only with `[jobs]
+    /// requested_events` on.
+    #[cfg_attr(not(feature = "dev-gate"), allow(dead_code))]
+    pub(crate) fn with_requested(
+        mut self,
+        deliver: Box<dyn super::committed_feed::Deliver>,
+        sink: Option<Arc<dyn nv_stx_extension_api::publication::PublicationSink>>,
+        source: Option<Arc<dyn super::committed_feed::SourceRead>>,
+        catalog: Option<Arc<dyn super::committed_feed::CatalogRead>>,
+    ) -> Self {
+        // (S3.9 slice 5b B2) each owed job's source context is minted by the kernel, under this process's admitted
+        // cluster and audit boot; without either (or without dev-gate) it mints none, and no requested job is delivered
+        #[cfg(not(feature = "dev-gate"))]
+        let mint = super::committed_feed::RequestedMint::Off;
+        #[cfg(feature = "dev-gate")]
+        let mint = match (self.cluster, self.s1_boot.filter(|b| *b >= 1)) {
+            (Some(cluster), Some(boot_epoch)) => {
+                super::committed_feed::RequestedMint::Host(super::committed_feed::MintIdentity {
+                    cluster,
+                    boot_epoch,
+                })
+            }
+            _ => {
+                tracing::warn!(
+                    "exec: no admitted cluster or audit boot; the job.requested feed mints no source context"
+                );
+                super::committed_feed::RequestedMint::Off
+            }
+        };
+        let feed = self.feed_with(
+            deliver,
+            sink,
+            source,
+            super::committed_feed::FeedKind::REQUESTED,
+            mint,
+            catalog,
+        );
+        self.requested = Some(feed);
+        // (S3.9 slice 5b, SEAM-03 nv-stx5's condition 1) built only with `[jobs] requested_events` on: its consumer now
+        // holds the retention trim of its class until each request's job is enqueued
+        self.reclaim.hold_requested();
+        self
+    }
+
+    /// One outbox feed of `kind` over `deliver`, `sink` and `source`, its thread started.
+    #[cfg_attr(not(feature = "dev-gate"), allow(dead_code))]
+    fn feed(
+        &self,
+        deliver: Box<dyn super::committed_feed::Deliver>,
+        sink: Option<Arc<dyn nv_stx_extension_api::publication::PublicationSink>>,
+        source: Option<Arc<dyn super::committed_feed::SourceRead>>,
+        kind: super::committed_feed::FeedKind,
+    ) -> Arc<CommittedFeed> {
+        self.feed_with(
+            deliver,
+            sink,
+            source,
+            kind,
+            super::committed_feed::RequestedMint::Off,
+            None,
+        )
+    }
+
+    /// [`Self::feed`], with the `job.requested` feed's source mint `mint`.
+    #[cfg_attr(not(feature = "dev-gate"), allow(dead_code))]
+    fn feed_with(
+        &self,
+        deliver: Box<dyn super::committed_feed::Deliver>,
+        sink: Option<Arc<dyn nv_stx_extension_api::publication::PublicationSink>>,
+        source: Option<Arc<dyn super::committed_feed::SourceRead>>,
+        kind: super::committed_feed::FeedKind,
+        mint: super::committed_feed::RequestedMint,
+        catalog: Option<Arc<dyn super::committed_feed::CatalogRead>>,
+    ) -> Arc<CommittedFeed> {
         // S6.25 (F): idle namespaces' grants are minted and revalidated against this instance's own live view
         let grants = HostGrantLive {
             reads: ExecReads::new(self.meta.clone(), self.source.stand_ins()),
@@ -1486,10 +1593,19 @@ impl<S: ExecSource> ExecHost<S> {
             admitted: self.admitted.clone(),
         };
         let mut feed = CommittedFeed::new(deliver, self.spans.clone(), self.stamp)
+            .with_kind(kind)
             .with_grant_live(Box::new(grants))
-            .with_buckets(self.gate_buckets.clone());
+            .with_buckets(self.gate_buckets.clone())
+            .with_requested_mint(mint);
         if let Some(sink) = sink {
             feed = feed.with_sink(sink);
+        }
+        if let Some(source) = source {
+            feed = feed.with_source(source);
+        }
+        // S4.24 slice 1: the job.requested feed's catalog snapshots
+        if let Some(catalog) = catalog {
+            feed = feed.with_catalog(catalog);
         }
         // S3.7 (WP-D2-07 task 3): a bed `dev-failpoints` build arms `ext.outbox.duplicate` from NVSTX_BED_FAILPOINTS
         #[cfg(all(feature = "dev-failpoints", feature = "bed-config-source"))]
@@ -1498,8 +1614,7 @@ impl<S: ExecSource> ExecHost<S> {
         }
         let feed = Arc::new(feed);
         spawn_feed(feed.clone(), self.meta.clone(), self.rt.clone());
-        self.committed = Some(feed);
-        self
+        feed
     }
 
     /// (S3.2 output methods) The inline bound every PUT and derived output runs under (`EngineLimits::inline_max`):
@@ -3217,6 +3332,22 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             if let Some(feed) = self.committed.as_ref() {
                 feed.scan_idle(&scopes);
             }
+            // (S3.9 slice 5a) and to the job.requested feed, whose requests no PUT ever notes; (slice 5b) which then
+            // re-reads the same list, its opened pools' active allocations, every `REQUESTED_RESCAN`: a namespace
+            // created since, or one that drained, is adopted again with no restart
+            if let Some(feed) = self.requested.as_ref() {
+                feed.scan_idle(&scopes);
+                let roots: Vec<PathBuf> = pools
+                    .iter()
+                    .filter_map(|p| {
+                        self.pools
+                            .iter()
+                            .find(|(_, id)| *id == p.id)
+                            .map(|(root, _)| root.clone())
+                    })
+                    .collect();
+                feed.set_namespace_list(Box::new(move || allocated_namespaces(&roots)));
+            }
             // B5-18 M1 (design S1): every namespace this node serves (an allocation on one of its open pools) is handed
             // to the T1 sealer with no context; the sealer mints one per pass through this port (the kernel's
             // `mint_audit_seal_context`, from the live view read then), so committed audit events of a namespace no
@@ -3582,6 +3713,20 @@ impl<T: GuardStandIns + Clone + Send + Sync + 'static> super::outbox_scan::Grant
                 .map_err(|_| NvStxError::builder(err::ERR_DEPENDENCY_UNAVAILABLE).build())
         })
     }
+
+    fn live_bucket(
+        &self,
+        scope: NamespaceScope,
+        bucket: nv_stx_types::id::BucketId,
+    ) -> super::outbox_scan::LiveFuture<'_> {
+        Box::pin(async move {
+            self.reads
+                .recovery_live(self.local, &*self.admitted, scope, &[bucket])
+                .await
+                .map(|l| Box::new(l) as Box<dyn nv_stx_kernel::authority::LiveAuthority + Send>)
+                .map_err(|_| NvStxError::builder(err::ERR_DEPENDENCY_UNAVAILABLE).build())
+        })
+    }
 }
 
 /// S4.32 S6r M3: the lost-rows census's namespace list, the exec source's own (`ExecSource::listed_namespaces`), read
@@ -3855,14 +4000,21 @@ impl<T: GuardStandIns + Clone + Send + Sync + 'static> super::audit_sealer::Seal
 }
 
 /// WP-D1-07 task 5 slice 2: the `object.committed` feed's thread, one pass every [`FEED_TICK`] for the life of the
-/// process. A delivery blocks this thread only, never a request.
+/// process. A delivery blocks this thread only, never a request. (S3.9 slice 5b) Every [`REQUESTED_RESCAN`] it first
+/// re-reads the namespace list, which only the `job.requested` feed has once the start replay handed it over
+/// (`CommittedFeed::rescan`; nothing for any other feed).
 #[cfg_attr(not(feature = "dev-gate"), allow(dead_code))]
 fn spawn_feed(feed: Arc<CommittedFeed>, meta: SharedAuthority, rt: Handle) {
     let spawned = std::thread::Builder::new()
         .name("ext-committed".into())
         .spawn(move || {
+            let mut rescanned = Instant::now();
             loop {
                 std::thread::sleep(FEED_TICK);
+                if rescanned.elapsed() >= REQUESTED_RESCAN {
+                    rescanned = Instant::now();
+                    feed.rescan();
+                }
                 rt.block_on(feed.run_once(meta.authority()));
             }
         });
@@ -4562,13 +4714,41 @@ fn spawn_reclaimer(
 /// Every readable, active `ALLOC.desc` under `<root>/a/*/*/` (PILOT: read once; CP-014 checks the descriptor again on
 /// every write). A file that does not decode is skipped and logged.
 fn scan_allocations(root: &Path) -> Vec<Allocation> {
+    read_allocations(root, true).unwrap_or_else(|_| {
+        tracing::warn!("exec: the pool has no allocation directory; no namespace can be served");
+        Vec::new()
+    })
+}
+
+/// (S3.9 slice 5b) The namespaces of the active allocations of the pools at `roots`, read as the start reads them
+/// ([`scan_allocations`]): the `job.requested` feed's re-scan list. An unreadable allocation directory fails the whole
+/// read (the feed then keeps what it holds); an undecodable `ALLOC.desc` is skipped quietly (the start logged it).
+fn allocated_namespaces(roots: &[PathBuf]) -> std::io::Result<Vec<NamespaceScope>> {
+    use nv_stx_types::id::{NamespaceId, TenantId};
+    let mut out: Vec<NamespaceScope> = Vec::new();
+    for root in roots {
+        for a in read_allocations(root, false)? {
+            let (Ok(tenant), Ok(namespace)) = (
+                TenantId::from_bytes(a.tenant),
+                NamespaceId::from_bytes(a.namespace),
+            ) else {
+                continue;
+            };
+            let scope = NamespaceScope { tenant, namespace };
+            if !out.contains(&scope) {
+                out.push(scope);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The active allocations of the pool at `root` (`warn`: log each `ALLOC.desc` that does not decode).
+fn read_allocations(root: &Path, warn: bool) -> std::io::Result<Vec<Allocation>> {
     use nv_stx_format::desc::{AllocationState, decode_allocation_descriptor};
     use nv_stx_format::record::DecodeOptions;
     let mut out = Vec::new();
-    let Ok(fan) = std::fs::read_dir(root.join("a")) else {
-        tracing::warn!("exec: the pool has no allocation directory; no namespace can be served");
-        return out;
-    };
+    let fan = std::fs::read_dir(root.join("a"))?;
     for d in fan.flatten() {
         let Ok(allocs) = std::fs::read_dir(d.path()) else {
             continue;
@@ -4588,12 +4768,14 @@ fn scan_allocations(root: &Path) -> Vec<Allocation> {
                 }),
                 Ok(_) => {}
                 Err(e) => {
-                    tracing::warn!(error = ?e, "exec: an ALLOC.desc does not decode; skipped")
+                    if warn {
+                        tracing::warn!(error = ?e, "exec: an ALLOC.desc does not decode; skipped")
+                    }
                 }
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// A served GET's terminal `Completed`. `audit` is required on the wire (exec.proto `Completed.audit`, the lb's

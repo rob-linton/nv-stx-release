@@ -92,6 +92,20 @@
     "integration": {"$ref": "#/$defs/schema_ref"},
     "upgrade_guidance": {"type": "string", "maxLength": 4096,
                          "description": "at most 4096 UTF-8 bytes of plain text, LF allowed (V12)"},
+    "tick_s": {"type": "integer", "minimum": 5, "maximum": 3600,
+               "description": "(S4.20 P1b-2b) a provider-process provider's host-driven tick period in seconds, refused outside the bounds, never clamped; V10 refuses it on a bucket plugin, on a class not hosted as provider-process, and without tick_capabilities"},
+    "tick_capabilities": {
+      "type": "array", "minItems": 1, "maxItems": 5, "uniqueItems": true,
+      "description": "(S4.20 P1b-2b) the nested 0x0101 operations the provider calls inside a host tick, present exactly with tick_s (V10); not §3.14.1 registry capabilities",
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["name", "version", "reason"],
+        "properties": {
+          "name": {"enum": ["outbox.consumer_read", "outbox.consumer_ack", "records.commit", "outbox.consumer_namespaces", "records.read"]},
+          "version": {"const": "1"},
+          "reason": {"type": "string", "maxLength": 256, "description": "at most 256 UTF-8 bytes of plain text (V12)"}
+        }
+      }
+    },
     "extensions": {
       "type": "object",
       "maxProperties": 64,

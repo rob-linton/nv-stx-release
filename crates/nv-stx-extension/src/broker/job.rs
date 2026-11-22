@@ -1,6 +1,7 @@
 //! The job context behind host methods 0x0009 `heartbeat` and 0x0008 `checkpoint` (SEAM-16 §3.12.4 "job context",
 //! §3.18; S3.4 / WP-D2-04 slice 1), and the derived output a job stages through 0x0003 `begin_output`, 0x0004
-//! `write_output` and 0x0005 `finish_output` (S3.2 output methods).
+//! `write_output` and 0x0005 `finish_output` (S3.2 output methods), and (S4.24 slice 1) the catalog snapshot of the
+//! job's own bucket behind 0x0010 `catalog_snapshot`.
 //!
 //! A [`JobLease`] is the coordinator's lease of the one job an invocation delivers. The host passes it to
 //! `BrokerSession::notify_job` for that one invocation; the broker then issues the invocation one Job handle and
@@ -66,4 +67,93 @@ pub trait JobLease: Send + Sync {
         let _ = out;
         Err(ExtError::Unsupported)
     }
+
+    /// (S3.9 slice 3) `len` bytes at `offset` of the committed source version this job was enqueued for: the exact
+    /// generation its event names, in the event's own bucket, read under a context the host mints for this job, never
+    /// the key's current version (SEAM-16 INV-EXT-32/33). The broker asks only after its own `read_range` checks passed
+    /// (`source.read` in the invocation's allowlist, the invocation's own Source handle, the sequential offset and
+    /// `offset + len` within the object's length), and refuses any answer other than exactly `len` bytes
+    /// (`EXT_DEPENDENCY_UNAVAILABLE`). A host that cannot read a source answers `EXT_UNSUPPORTED` (the default), and
+    /// the broker then reads the session's own source bytes, if any (local development).
+    fn read_source(&self, offset: u64, len: u32) -> Result<Vec<u8>, ExtError> {
+        let _ = (offset, len);
+        Err(ExtError::Unsupported)
+    }
+
+    /// (S4.24 slice 1) Opens the job's catalog snapshot: the host pins one metadata timestamp of the job's own bucket
+    /// (its context minted for the job, never named by the worker) and answers how long the snapshot may be read: at
+    /// most the metadata hold and never past the job's lease as the coordinator's record names it now. The broker
+    /// refuses every scan once that time has passed (`ERR_SNAPSHOT_EXPIRED`). A host with no catalog answers
+    /// `EXT_UNSUPPORTED` (the default).
+    fn catalog_open(&self) -> Result<std::time::Duration, ExtError> {
+        Err(ExtError::Unsupported)
+    }
+
+    /// (S4.24 slice 1) The next page of the snapshot [`Self::catalog_open`] pinned: the job's bucket's current objects
+    /// in key order strictly after `after` (`None`: from the first; always the last key an earlier page of this
+    /// snapshot answered, or its [`CatalogPage::resume`], which the broker keeps), at most `limit` (1..=[`MAX_CATALOG_ROWS`]) rows and `max_bytes` of rows
+    /// ([`CatalogRow::size`]); `done` when no row follows. The host checks the job's lease and the snapshot's hold
+    /// before it reads, and answers `ERR_SNAPSHOT_EXPIRED` past either, never a short or empty page. The default
+    /// answers `EXT_UNSUPPORTED`.
+    fn catalog_scan(
+        &self,
+        after: Option<&[u8]>,
+        limit: u32,
+        max_bytes: usize,
+    ) -> Result<CatalogPage, ExtError> {
+        let _ = (after, limit, max_bytes);
+        Err(ExtError::Unsupported)
+    }
+
+    /// (S4.24 slice 1) The snapshot is closed (by the worker, or when its invocation ends): the host drops what it
+    /// pinned. The default holds nothing.
+    fn catalog_close(&self) {}
 }
+
+/// (S4.24 slice 1) The most rows one catalog page may hold (SEAM-03 `MAX_SCAN_READ`).
+pub const MAX_CATALOG_ROWS: u32 = 256;
+
+/// (S4.24 slice 1) One current object of the job's bucket: exactly the fields SEAM-03 owner's condition C6 allows (no
+/// version-internal ID, owner, principal, locator or key reference).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogRow {
+    /// The object key.
+    pub key: Vec<u8>,
+    /// Its current version's length.
+    pub logical_length: u64,
+    /// Its ETag, at most 64 bytes.
+    pub etag: Vec<u8>,
+    /// Its last-modified time, Unix nanoseconds.
+    pub last_modified_ns: i64,
+    /// Its storage class.
+    pub storage_class: u32,
+}
+
+impl CatalogRow {
+    /// The bytes the row counts against a page's budget: its key and etag, and 48 for the other fields and the encoding.
+    #[must_use]
+    pub fn size(&self) -> usize {
+        self.key
+            .len()
+            .saturating_add(self.etag.len())
+            .saturating_add(48)
+    }
+}
+
+/// (S4.24 slice 1) One page of a catalog snapshot.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CatalogPage {
+    /// The rows, in key order.
+    pub rows: Vec<CatalogRow>,
+    /// No row follows this page.
+    pub done: bool,
+    /// (S4.24 slice 2) The key the next page resumes strictly after, when this page ended past its last row: the host
+    /// scans at most [`MAX_CATALOG_ROWS`] heads per page, delete markers and cleared heads included, so a page over a
+    /// marker-dense range may end on a head it did not answer (SEAM-03 owner's ruling of 19 November 2026). The broker
+    /// keeps it as the snapshot's cursor (never the worker's bytes) and refuses one that is not strictly after the
+    /// page's last row, or its cursor when it has none. `None`: the next page resumes after the last row.
+    pub resume: Option<Vec<u8>>,
+}
+
+/// (S4.24 slice 2) The longest resume key a host page may carry: an S3 object key's bound.
+pub const MAX_CATALOG_KEY: usize = 1024;

@@ -32,6 +32,7 @@
         "nvstx:PutBucketLimits",
         "mgmt:namespaces.observability.racks.read",
         "mgmt:namespaces.observability.metrics.get",
+        "mgmt:namespaces.jobs.create",
         "mgmt:namespaces.buckets.ownership.transfer"
       ],
       "never_combined_with": [

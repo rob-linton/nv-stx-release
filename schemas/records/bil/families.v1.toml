@@ -21,7 +21,7 @@ families = [
   { tag = 0x18, name = "LevelCarry", scope = "tenant", tuple = ["namespace_id:id128", "bucket_id:id128", "principal_id:id128", "meter_ordinal:u16"] },
   { tag = 0x19, name = "AttributionBoundary", scope = "tenant", tuple = ["namespace_id:id128", "bucket_id:id128", "effective_ms:u64"] },
   { tag = 0x1A, name = "GapRecord", scope = "tenant", tuple = ["namespace_id:id128", "gap_id:id128"] },
-  { tag = 0x1B, name = "UsageCorrection", scope = "tenant", tuple = ["interval_start_ms:u64", "correction_id:id128"] },
+  { tag = 0x1B, name = "UsageCorrection", scope = "tenant", tuple = ["namespace_id:id128", "interval_start_ms:u64", "correction_id:id128"] },
   { tag = 0x1C, name = "Invoice", scope = "tenant", tuple = ["invoice_id:id128"] },
   { tag = 0x1D, name = "InvoiceInputPage", scope = "tenant", tuple = ["invoice_id:id128", "page:u32"] },
   { tag = 0x1E, name = "BillingDocument", scope = "tenant", tuple = ["doc_kind:u8", "doc_id:id128"] },

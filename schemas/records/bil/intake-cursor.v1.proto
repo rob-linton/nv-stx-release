@@ -1,0 +1,29 @@
+// x-nv-stx-seam: SEAM-25
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-25 §3.11 and §3.24 `IntakeCursor` (administrative family 0x14, tenant scope) value body v1, schema_id 0x1901
+// (OD-BIL-12: the 0x19xx range, first allocation). Key tuple after the family byte: `namespace_id`, `cursor_kind:u8`,
+// `cursor_key:esc` (schemas/records/bil/families.v1.toml). Written compare-and-swap by CP-023 intake in the admin
+// transaction of each batch (§3.11); exactly-once application rests on it, not on the outbox ack (INV-BIL-03).
+// Rust: `nv_stx_billing::records` (hand-written from this file, prost).
+//
+// `cursor_kind` 1 is one outbox partition of the namespace (`cursor_key` = partition, u16 big-endian) and uses only
+// `last_applied_order`; 2 is one producer epoch (`cursor_key` = producer_id 16 bytes ‖ boot_epoch u64 big-endian, the
+// packed SEAM-18 ProducerEpoch) and uses `last_applied_seq` (>= 1), `last_interval_end_ms` and `final`. The fields of
+// the other kind are 0 or false, otherwise the body is refused (MD_VALUE_MALFORMED). `cursor_kind` 3 is the
+// namespace's closer cursor (§3.12.2; empty `cursor_key`, one per namespace): `last_interval_end_ms` (>= 0) is the
+// closed-through time, every interval ending at or before it is closed; its other fields are 0 or false.
+// §3.11's `cumulative[]` (per-series cumulative counts of the producer epoch) is not carried in v1 of this body: its
+// element shape is open and 8,192 series per namespace do not fit the 64 KiB value bound (SEAM-03); field number 6 is
+// left free for it.
+syntax = "proto3";
+
+package nvstx.bil.v1;
+
+message IntakeCursor {
+  uint32 cursor_kind = 1;                    // 1 partition, 2 producer epoch, 3 closer; equals the key's cursor_kind
+  uint64 last_applied_order = 2;             // kind 1: commit_order applied through (0 = none yet)
+  uint64 last_applied_seq = 3;               // kind 2: last checkpoint seq applied in this epoch
+  int64 last_interval_end_ms = 4;            // kind 2: interval_end_ms of that checkpoint; kind 3: closed-through
+  bool final = 5;                            // kind 2: that checkpoint carried `final`
+}
