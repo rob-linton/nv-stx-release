@@ -406,6 +406,11 @@ fn internal(rule: &'static str) -> ExecFail {
 /// with `Retry-After` (`relay::exec_err`), never `SlowDown`. Its retry is a new PUT with a new CommitId.
 pub(crate) const RECONCILE_FENCED: &str =
     "the reconcile fenced the PUT's commit after its permit: nothing was published";
+/// S1.16 (G4 PR-2): the rule of a permit-gated Complete (bit 27 negotiated) that storage answered with success before
+/// its `Accepted` and permit: a protocol violation, refused, never the Complete's answer.
+pub(crate) const COMPLETE_UNPERMITTED: &str =
+    "storage answered a permit-gated Complete with success before its Accepted";
+
 /// S1.16: at most this many `Reconcile` attempts settle one PutObject, each through a live session whose storage
 /// advertises bit 11 (note r3 §3.4).
 pub(crate) const RECONCILE_ATTEMPTS: u32 = 3;
@@ -679,11 +684,11 @@ fn is_continued_complete(body: &proto::envelope::Body) -> bool {
 /// the body cannot be served without.
 fn required_features(body: &proto::envelope::Body, negotiated: FeatureSet) -> FeatureSet {
     let mut required = FeatureSet::EMPTY.with(Feature::CORE_V1);
-    // SEAM-08 INV-RPC-05: (S1.16 G4 PR-2, note r3 §3.3 A1) a Complete on a session that negotiated bit 11 requires it:
-    // storage then answers one Accepted and publishes only after the permit (`ExecClient::unary`); a session without
-    // bit 11 keeps the unary Complete
-    if is_complete(body) && negotiated.contains(Feature::RECONCILE_FENCE) {
-        required = required.with(Feature::RECONCILE_FENCE);
+    // SEAM-08 INV-RPC-05: (S1.16 G4 PR-2, note r3 §3.3 A1) a Complete on a session that negotiated bit 27
+    // `exec.complete-permit` requires it: storage then answers one Accepted and publishes only after the permit
+    // (`ExecClient::unary`); a session without bit 27 keeps the unary Complete. Bit 11 never gates a Complete.
+    if is_complete(body) && negotiated.contains(Feature::EXEC_COMPLETE_PERMIT) {
+        required = required.with(Feature::EXEC_COMPLETE_PERMIT);
     }
     // SEAM-08 INV-RPC-05: a continued Complete requires bit 17, so a worker without it refuses the Dispatch
     // instead of publishing the first chunk alone
@@ -2385,9 +2390,9 @@ impl ExecClient {
                 px::target_identity::Kind::Put(_) | px::target_identity::Kind::Part(_)
             )
             && !matches!(&target, px::target_identity::Kind::Complete(c) if c.continued)
-            // S1.16 (G4 PR-2): a bit-11 Complete's half ends with its permit
+            // S1.16 (G4 PR-2): a bit-27 Complete's half ends with its permit
             && !(matches!(&target, px::target_identity::Kind::Complete(_))
-                && self.negotiated(Feature::RECONCILE_FENCE));
+                && self.negotiated(Feature::EXEC_COMPLETE_PERMIT));
         // a PUT, a part or a GET carries a body; a DELETE and the other upload operations are unary
         let stream = matches!(
             target,
@@ -3327,9 +3332,10 @@ impl ExecClient {
     /// with END_STREAM (SEAM-08 §3.3), before it waits for the answer.
     ///
     /// S1.16 (G4 PR-1): an `IO_COMMIT_AMBIGUOUS` carrying the CommitId is reconciled through `pool` (fence = true), as a
-    /// PutObject's ([`reconcile_put`]). (G4 PR-2, note r3 §3.3 A1) On a bit-11 session the Complete is permit-gated: after
+    /// PutObject's ([`reconcile_put`]). (G4 PR-2, note r3 §3.3 A1) On a bit-27 session the Complete is permit-gated: after
     /// its permit, a `Cancel`, lost session or timeout is reconciled by its `Accepted` CommitId too
-    /// ([`settle_complete`]); a session without bit 11 keeps the unary Complete, whose lost session stays final.
+    /// ([`settle_complete`]), and a unary success is refused ([`COMPLETE_UNPERMITTED`]); a session without bit 27 keeps
+    /// the unary Complete, whose lost session stays final.
     pub(crate) async fn complete(
         &self,
         h: &MetaHeader,
@@ -3430,10 +3436,12 @@ impl ExecClient {
         let h = &held.header;
         let until = until(h.deadline);
         let complete = matches!(target, px::target_identity::Kind::Complete(_));
-        // S1.16 (G4 PR-2, note r3 §3.3 A1): a Complete on a bit-11 session is permit-gated (its Dispatch requires bit
-        // 11): storage's one Accepted names its CommitId, then the lb's permit ends the lb's half
+        // S1.16 (G4 PR-2, note r3 §3.3 A1): a Complete on a bit-27 session is permit-gated (its Dispatch requires bit
+        // 27): storage's one Accepted names its CommitId, then the lb's permit ends the lb's half
         let gated = match &target {
-            px::target_identity::Kind::Complete(c) if self.negotiated(Feature::RECONCILE_FENCE) => {
+            px::target_identity::Kind::Complete(c)
+                if self.negotiated(Feature::EXEC_COMPLETE_PERMIT) =>
+            {
                 Some((c.upload_id.clone(), c.generation.clone()))
             }
             _ => None,
@@ -3462,9 +3470,11 @@ impl ExecClient {
         let mut frame =
             recv_until(&mut stream, if gated.is_some() { until } else { answer_by }).await?;
         // S1.16 (G4 PR-2): a gated Complete's Accepted (storage's refusal before it stays the terminal answer below)
+        let mut unpermitted = gated.is_some();
         if let (Some(target), Inbound::Event { body, .. }) = (gated, &frame) {
             // boxed: the gate's state stays out of every unary operation's future
             Box::pin(self.complete_gate(h, &mut op, &stream.0, body, target, ambiguous)).await?;
+            unpermitted = false;
             frame = recv_until(&mut stream, answer_by).await?;
         }
         match frame {
@@ -3474,6 +3484,15 @@ impl ExecClient {
                     *ambiguous = Some(commit);
                 }
                 let c = completed(&body, "a unary operation")?;
+                // SEAM-08 INV-RPC-05: (S1.16 G4 PR-2) a Complete that required bit 27 succeeds only after its Accepted
+                // and permit: a unary success is a protocol violation, refused (fail closed), never taken as the
+                // Complete's answer and never a fallback to the unary flow
+                if unpermitted {
+                    tracing::error!(
+                        "storage answered a permit-gated Complete (bit 27) with success before its Accepted and permit: a protocol violation"
+                    );
+                    return Err(internal(COMPLETE_UNPERMITTED));
+                }
                 match op.on_completed(&c) {
                     Ok(Step::Done(kind)) => Ok(kind),
                     other => {

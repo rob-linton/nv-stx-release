@@ -741,7 +741,7 @@ impl Operation {
         Ok(self.finish(State::PermitSent, Step::Send(events)))
     }
 
-    /// S1.16 (G4 PR-2): a gated Complete's one `Accepted` (bit 11, [`exec::complete_gated`]): its `ExecutionRef` and
+    /// S1.16 (G4 PR-2): a gated Complete's one `Accepted` (bit 27, [`exec::complete_gated`]): its `ExecutionRef` and
     /// storage's CommitId, which its permit and any later `Reconcile` name. Only for a Complete, only once, before any
     /// permit; every other event on a Complete stays a protocol violation (the caller's).
     pub fn on_complete_accepted(&mut self, a: &px::Accepted) -> Result<Step, OrderError> {

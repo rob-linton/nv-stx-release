@@ -2456,16 +2456,18 @@ pub const COMPLETE_PERMIT_MD5: [u8; 16] = [
     0xd4, 0x1d, 0x8c, 0xd9, 0x8f, 0x00, 0xb2, 0x04, 0xe9, 0x80, 0x09, 0x98, 0xec, 0xf8, 0x42, 0x7e,
 ];
 
-/// S1.16 (G4 PR-2): whether `e` is a Complete `Dispatch` gated by a permit: one that requires bit 11
-/// `reconcile.fence`, which the lb sets on every Complete of a session that negotiated it (validate_envelope held
+/// S1.16 (G4 PR-2): whether `e` is a Complete `Dispatch` gated by a permit: one that requires bit 27
+/// `exec.complete-permit`, which the lb sets on every Complete of a session that negotiated it (validate_envelope held
 /// `required` to the negotiated set). Storage then answers one `Accepted{exec, commit_id}` and runs W6 only after a
-/// [`validate_permit_complete`] permit; without bit 11 the Complete stays unary.
+/// [`validate_permit_complete`] permit; without bit 27 the Complete stays unary. Bit 11 `reconcile.fence` never gates
+/// a Complete (nv-stx's SEAM-08 ruling of 23 November 2026).
 pub fn complete_gated(e: &proto::Envelope) -> bool {
+    // SEAM-08 INV-RPC-05: the gate is bit 27's alone, read from the Complete's own `required`
     matches!(&e.body, Some(proto::envelope::Body::Dispatch(d))
         if matches!(d.target.as_ref().and_then(|t| t.kind.as_ref()),
             Some(px::target_identity::Kind::Complete(_))))
         && e.required
-            .is_some_and(|r| FeatureSet::from(r).contains(Feature::RECONCILE_FENCE))
+            .is_some_and(|r| FeatureSet::from(r).contains(Feature::EXEC_COMPLETE_PERMIT))
 }
 
 /// S1.16 (G4 PR-2): the one `Accepted` of a gated Complete: its `ExecutionRef` and storage's CommitId, and nothing of
@@ -2576,7 +2578,7 @@ pub fn validate_permit_binding(
             part_number(t.part_number, "target.part_number")?;
             id(&t.generation, "target.generation")?;
         }
-        // S1.16 (G4 PR-2): a bit-11 Complete's commit binds here; its upload and generation bind to the worker's own
+        // S1.16 (G4 PR-2): a bit-27 Complete's commit binds here; its upload and generation bind to the worker's own
         // CompleteTarget in validate_permit_complete, before W6
         Some(px::permit_target::Kind::Complete(t)) => {
             if id(&t.commit_id, "target.commit_id")?.as_slice() != cx.commit_id {

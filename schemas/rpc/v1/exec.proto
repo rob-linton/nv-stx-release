@@ -708,7 +708,7 @@ message PermitTarget {
   oneof kind {
     PermitPut put = 1;
     PermitPart part = 2;                      // pilot multipart: an UploadPart's permit (§3.28; INV-RPC-06)
-    PermitComplete complete = 3;              // S1.16: a bit-11 session's CompleteMultipartUpload (INV-RPC-06, -07)
+    PermitComplete complete = 3;              // S1.16: a bit-27 session's CompleteMultipartUpload (INV-RPC-06, -07)
   }
 }
 
@@ -725,8 +725,9 @@ message PermitPart {
   bytes generation = 4;                       // 16-byte InternalGenerationId; equals PartTarget.generation
 }
 
-// S1.16 (G4 PR-2). On a session where both sides negotiated bit 11 (reconcile.fence), a Complete's Dispatch requires
-// bit 11; storage answers it with one Accepted{exec, commit_id} and publishes (W6) only after this permit. The worker
+// S1.16 (G4 PR-2). On a session where both sides negotiated bit 27 (exec.complete-permit), a Complete's Dispatch
+// requires bit 27; storage answers it with one Accepted{exec, commit_id} and publishes (W6) only after this permit, and
+// a unary success to it is a protocol violation the lb refuses. Bit 11 (reconcile.fence) never gates a Complete. The worker
 // matches every field to its own Accepted and CompleteTarget. The lb's half of such a stream ends with this permit
 // (END_STREAM), never with the Dispatch or the last CompleteParts. A Complete carries no body: actual_len 0, digest the
 // SHA-256 of no bytes, content_md5 the MD5 of no bytes, validated 0, no checksums.

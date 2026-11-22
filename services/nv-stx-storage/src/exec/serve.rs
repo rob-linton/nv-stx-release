@@ -8193,7 +8193,7 @@ pub(crate) fn complete_permit_gate(
         issuer: g.issuer,
         digest_alg: nv_stx_rpc::exec::DIGEST_SHA256,
     };
-    // SEAM-08 INV-RPC-06: (S1.16) no Complete publication on a bit-11 session without a permit verified under the
+    // SEAM-08 INV-RPC-06: (S1.16) no Complete publication on a bit-27 session without a permit verified under the
     // session key and matched to this Complete's commit, upload and generation
     let verified = nv_stx_rpc::permit::verify_permit(&p, &cx, g.key)
         .and_then(|()| nv_stx_rpc::exec::validate_permit_complete(&p, t));
@@ -8301,7 +8301,7 @@ impl<S: ExecSource> SessionExec<S> {
             }
             _ => (None, None),
         };
-        // S1.16 (G4 PR-2, note r3 §3.3 A1): a gated Complete (bit 11) names its CommitId in one Accepted and runs W6,
+        // S1.16 (G4 PR-2, note r3 §3.3 A1): a gated Complete (bit 27) names its CommitId in one Accepted and runs W6,
         // on either path below, only after a permit naming it; a missing or mismatched permit publishes nothing
         if let Some(scope) = gated
             && let Err(answer) = self.complete_permit(a, t, scope, commit_id.as_bytes(), io)
@@ -9857,7 +9857,8 @@ impl<S: ExecSource> SessionExec<S> {
                 if let Err(answer) = self.open_writer(&mut admitted) {
                     return *answer;
                 }
-                // S1.16 (G4 PR-2): a Complete that requires bit 11 is permit-gated; without it, unary as before
+                // S1.16 (G4 PR-2): a Complete that requires bit 27 `exec.complete-permit` is permit-gated; without it,
+                // unary as before (bit 11 never gates it, nv-stx's SEAM-08 ruling of 23 November 2026)
                 let gated = nv_stx_rpc::exec::complete_gated(env)
                     .then_some(env.scope.as_ref())
                     .flatten();
@@ -10407,12 +10408,13 @@ mod tests {
         }
     }
 
-    /// CT-RPC-14 (unit part), S1.16 G4 PR-2 (note r3 §3.3 A1): the gate a bit-11 Complete passes before W6, which
+    /// CT-RPC-14 (unit part), S1.16 G4 PR-2 (note r3 §3.3 A1): the gate a bit-27 Complete passes before W6, which
     /// both W6 paths (`complete_upload` two-sync and `complete_upload_ordered` one-sync) follow in `complete`.
     /// ALLOW: storage sends one `Accepted{exec, commit_id}` first, and a permit signed under the session key by the
     /// session's lb for this commit, upload and generation passes. DENY (the gate answers, so nothing is published):
     /// another upload or generation, a PUT's permit, another commit, a foreign issuer, another key, a body term, no
-    /// permit (the stream lost) and another event first. PRESERVE: only a Complete requiring bit 11 is gated.
+    /// permit (the stream lost) and another event first. PRESERVE: only a Complete requiring bit 27 is gated; bit 11
+    /// alone gates nothing.
     #[test]
     fn ct_rpc_14_a_gated_complete_publishes_only_after_its_permit() {
         use core::num::NonZeroU64;
@@ -10547,7 +10549,8 @@ mod tests {
             assert_ne!(got, Err(RpcStatus::Ok.to_wire()), "{why}");
         }
         assert_eq!(run(vec![None]), Err(RpcStatus::Failed.to_wire()));
-        // PRESERVE: the gate is chosen by bit 11 in the Complete's `required`, and only for a Complete
+        // PRESERVE: the gate is chosen by bit 27 in the Complete's `required`, and only for a Complete; DENY: bit 11
+        // alone never gates it (nv-stx's SEAM-08 ruling of 23 November 2026)
         let dispatch = |kind: px::target_identity::Kind, bits: &[Feature]| proto::Envelope {
             required: Some(
                 bits.iter()
@@ -10563,15 +10566,19 @@ mod tests {
         let c = || px::target_identity::Kind::Complete(t.clone());
         assert!(nv_stx_rpc::exec::complete_gated(&dispatch(
             c(),
-            &[Feature::CORE_V1, Feature::RECONCILE_FENCE]
+            &[Feature::CORE_V1, Feature::EXEC_COMPLETE_PERMIT]
         )));
         assert!(!nv_stx_rpc::exec::complete_gated(&dispatch(
             c(),
             &[Feature::CORE_V1]
         )));
         assert!(!nv_stx_rpc::exec::complete_gated(&dispatch(
-            px::target_identity::Kind::Put(px::PutTarget::default()),
+            c(),
             &[Feature::CORE_V1, Feature::RECONCILE_FENCE]
+        )));
+        assert!(!nv_stx_rpc::exec::complete_gated(&dispatch(
+            px::target_identity::Kind::Put(px::PutTarget::default()),
+            &[Feature::CORE_V1, Feature::EXEC_COMPLETE_PERMIT]
         )));
     }
 

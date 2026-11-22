@@ -358,6 +358,197 @@ fn ct_rpc_14_a_reconcile_on_the_wire_names_its_commit_and_target() {
     assert_eq!(e.body, Some(proto::envelope::Body::Reconcile(ask())));
 }
 
+/// CT-RPC-14 (unit part), S1.16 G4 PR-2 (nv-stx's SEAM-08 ruling of 23 November 2026): bit 27 `exec.complete-permit`
+/// alone gates a Complete, on a real lb session to a scripted storage that offers bit 11 in every case. ALLOW (27 on
+/// both sides): the Complete's Dispatch requires bit 27, storage's `Accepted` is answered with the lb's
+/// `PermitComplete` (END_STREAM), and storage's `Completed` is the Complete's answer. ALLOW (27 not offered): the old
+/// unary flow, no bit 27 in `required`, no permit, and the `Completed` is the answer. DENY (27 negotiated, storage
+/// answers the Complete unary with success, no `Accepted` first): refused as [`super::COMPLETE_UNPERMITTED`], rendered
+/// as a 500, never success and never a fallback to the unary flow.
+#[cfg(feature = "bed-file-identity")]
+#[test]
+fn ct_rpc_14_bit_27_alone_gates_a_complete_and_a_unary_success_under_it_is_refused() {
+    use crate::session::tests::acceptor::{STORAGE_INSTANCE, Script};
+    use nv_stx_rpc::exec::method;
+    use nv_stx_rpc::features::{Feature, FeatureSet};
+    use prost::Message as _;
+    use std::sync::Arc;
+    const UPLOAD: [u8; 16] = [0x0B; 16];
+    for (tag, offered, accepted_first) in [
+        ("s116-c27-gated", true, true),
+        ("s116-c27-unary", true, false),
+        ("s116-c27-off", false, false),
+    ] {
+        let (c, storage) = crate::session::tests::case(tag);
+        let mut sc = Script::meta(&storage, Vec::new());
+        sc.reconcile_fence = true;
+        sc.complete_permit = offered;
+        sc.events = Some(Arc::new(
+            move |m: &crate::session::tests::acceptor::MetaSeen| {
+                if !(accepted_first && m.method == method::DISPATCH) {
+                    return Vec::new();
+                }
+                let accepted = px::Accepted {
+                    exec: Some(px::ExecutionRef {
+                        worker: STORAGE_INSTANCE.to_vec(),
+                        instance_generation: 1,
+                        execution_generation: 9,
+                    }),
+                    commit_id: COMMIT.to_vec(),
+                    ..px::Accepted::default()
+                };
+                vec![
+                    px::StreamEvent {
+                        event: Some(px::stream_event::Event::Accepted(accepted)),
+                    }
+                    .encode_to_vec(),
+                ]
+            },
+        ));
+        let dispatched: Arc<Mutex<Vec<proto::Envelope>>> = Arc::default();
+        let log = Arc::clone(&dispatched);
+        sc.responder = Some(Arc::new(
+            move |m: &crate::session::tests::acceptor::MetaSeen, _| {
+                let e = proto::Envelope::decode(m.envelope.as_slice()).unwrap();
+                if matches!(e.body, Some(proto::envelope::Body::ReserveCredits(_))) {
+                    return crate::session::tests::acceptor::golden_exec("response-credit-grant");
+                }
+                log.lock().unwrap().push(e);
+                proto::ResponseEnvelope {
+                    status: nv_stx_rpc::status::RpcStatus::Ok.to_wire(),
+                    error: None,
+                    required: None,
+                    body: Some(proto::response_envelope::Body::Completed(px::Completed {
+                        outcome: Some(px::Outcome {
+                            kind: Some(px::outcome::Kind::Committed(px::CommittedOutcome {
+                                internal_generation: GENERATION.to_vec(),
+                                public_version_id: Vec::new(),
+                                etag: b"\"m-2\"".to_vec(),
+                                commit_id: COMMIT.to_vec(),
+                                delete_marker: false,
+                            })),
+                        }),
+                        audit: Some(px::AuditEvidence {
+                            required: false,
+                            persisted: Vec::new(),
+                        }),
+                    })),
+                }
+                .encode_to_vec()
+            },
+        ));
+        let ((negotiated, got), _, report) =
+            crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, peer| {
+                let exec = super::ExecClient::new(client, peer);
+                let negotiated = exec.negotiated(Feature::EXEC_COMPLETE_PERMIT);
+                // a Complete Dispatch in SEAM-08's shape: the golden fixture's terms, scope and target (its generation
+                // and upload replaced by this test's)
+                let golden = proto::Envelope::decode(
+                    crate::session::tests::acceptor::golden_exec("dispatch-complete-no-pin")
+                        .as_slice(),
+                )
+                .unwrap();
+                let Some(proto::envelope::Body::Dispatch(d)) = golden.body else {
+                    panic!("harness: the golden Complete Dispatch");
+                };
+                let parts = super::DispatchParts {
+                    op: d.op,
+                    context: d.context,
+                    capability: zeroize::Zeroizing::new(d.capability),
+                    capability_id: d.capability_id.as_slice().try_into().unwrap(),
+                    evidence: d.evidence.unwrap(),
+                    pins: d.pins.unwrap(),
+                    policy_guards: d.policy_guards,
+                    digest_alg: nv_stx_rpc::exec::DIGEST_SHA256,
+                };
+                let Some(px::target_identity::Kind::Complete(mut target)) =
+                    d.target.and_then(|t| t.kind)
+                else {
+                    panic!("harness: the golden CompleteTarget");
+                };
+                target.generation = GENERATION.to_vec();
+                target.upload_id = UPLOAD.to_vec();
+                let h = crate::meta::MetaHeader {
+                    scope: golden.scope.unwrap(),
+                    ..header()
+                };
+                let got = exec
+                    .complete(
+                        &h,
+                        parts,
+                        super::super::multipart::CompletePlan::One(target),
+                        None,
+                    )
+                    .await;
+                (negotiated, got)
+            });
+        assert_eq!(negotiated, offered, "{tag}");
+        let dispatched = dispatched.lock().unwrap();
+        assert_eq!(
+            dispatched.len(),
+            1,
+            "{tag}: one Complete Dispatch; got {got:?}; storage saw {:?}",
+            report
+                .meta
+                .iter()
+                .map(|m| (m.method, m.refused))
+                .collect::<Vec<_>>()
+        );
+        let required = FeatureSet::from(dispatched[0].required.unwrap());
+        assert_eq!(
+            required.contains(Feature::EXEC_COMPLETE_PERMIT),
+            offered,
+            "{tag}: bit 27 required exactly when negotiated"
+        );
+        assert!(
+            !required.contains(Feature::RECONCILE_FENCE),
+            "{tag}: bit 11 never gates a Complete"
+        );
+        let permits: Vec<_> = report
+            .lb_events
+            .iter()
+            .filter_map(
+                |(b, end)| match px::StreamEvent::decode(b.as_slice()).ok()?.event? {
+                    px::stream_event::Event::FinalValidationPermit(p) => Some((p, *end)),
+                    _ => None,
+                },
+            )
+            .collect();
+        match (offered, accepted_first) {
+            (true, true) => {
+                let committed = got.expect("ALLOW: the gated Complete's answer");
+                assert_eq!(committed.etag, b"\"m-2\"".to_vec());
+                assert_eq!(permits.len(), 1, "{tag}: one permit");
+                let (p, end) = &permits[0];
+                assert!(*end, "{tag}: the permit ends the lb's half");
+                assert_eq!(
+                    p.target.as_ref().and_then(|t| t.kind.clone()),
+                    Some(px::permit_target::Kind::Complete(px::PermitComplete {
+                        commit_id: COMMIT.to_vec(),
+                        upload_id: UPLOAD.to_vec(),
+                        generation: GENERATION.to_vec(),
+                    }))
+                );
+            }
+            (true, false) => {
+                let f = got.expect_err("DENY: a unary success under bit 27");
+                assert_eq!(
+                    (f.code, f.rule),
+                    (err::ERR_INTERNAL, super::COMPLETE_UNPERMITTED)
+                );
+                assert!(permits.is_empty(), "{tag}: no permit");
+                let m = to_s3(super::super::relay::exec_err(f).error(), S3Resource::Object);
+                assert_eq!((m.http, m.code), (500, "InternalError"));
+            }
+            _ => {
+                let committed = got.expect("ALLOW: the unary Complete's answer");
+                assert_eq!(committed.etag, b"\"m-2\"".to_vec());
+                assert!(permits.is_empty(), "{tag}: no permit");
+            }
+        }
+    }
+}
+
 /// S1.16 (G4 PR-2): a Complete's settle over scripted peers, for the target [`ask`] names.
 fn settle(
     peers: Option<&Peers>,
@@ -467,9 +658,10 @@ xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Bucket>own</Bucket><Key>big.b
 
 /// CT-RPC-14 (unit part), S1.16 G4 PR-2. ALLOW: a gated Complete's first event is its `Accepted` (exec and CommitId
 /// only). DENY: any other event (a `StreamEnd`), and an `Accepted` with a body term, stay protocol violations.
-/// PRESERVE: only a session that negotiated bit 11 makes a Complete require it (and so be gated); a PUT never does.
+/// PRESERVE: only a session that negotiated bit 27 makes a Complete require it (and so be gated); a PUT never does,
+/// and bit 11 alone never does (nv-stx's SEAM-08 ruling of 23 November 2026).
 #[test]
-fn ct_rpc_14_a_complete_takes_only_its_accepted_and_bit_11_gates_it() {
+fn ct_rpc_14_a_complete_takes_only_its_accepted_and_bit_27_gates_it() {
     use nv_stx_rpc::exec::client::Operation;
     use nv_stx_rpc::features::{Feature, FeatureSet};
     use prost::Message as _;
@@ -542,11 +734,20 @@ fn ct_rpc_14_a_complete_takes_only_its_accepted_and_bit_11_gates_it() {
     });
     let on = FeatureSet::EMPTY
         .with(Feature::CORE_V1)
+        .with(Feature::RECONCILE_FENCE)
+        .with(Feature::EXEC_COMPLETE_PERMIT);
+    let bit_11_only = FeatureSet::EMPTY
+        .with(Feature::CORE_V1)
         .with(Feature::RECONCILE_FENCE);
     let off = FeatureSet::EMPTY.with(Feature::CORE_V1);
-    assert!(super::required_features(&complete, on).contains(Feature::RECONCILE_FENCE));
-    assert!(!super::required_features(&complete, off).contains(Feature::RECONCILE_FENCE));
-    assert!(!super::required_features(&put, on).contains(Feature::RECONCILE_FENCE));
+    assert!(super::required_features(&complete, on).contains(Feature::EXEC_COMPLETE_PERMIT));
+    assert!(!super::required_features(&complete, off).contains(Feature::EXEC_COMPLETE_PERMIT));
+    assert!(
+        !super::required_features(&complete, bit_11_only).contains(Feature::EXEC_COMPLETE_PERMIT),
+        "DENY: bit 11 alone never gates a Complete"
+    );
+    assert!(!super::required_features(&complete, on).contains(Feature::RECONCILE_FENCE));
+    assert!(!super::required_features(&put, on).contains(Feature::EXEC_COMPLETE_PERMIT));
 }
 
 /// Never a guess: an `NvStxError` of the fenced answer carries no effect or reconcile reference of its own.

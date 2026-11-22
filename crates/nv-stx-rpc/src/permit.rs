@@ -29,7 +29,7 @@ pub const PERMIT_TAG_LEN: usize = 32;
 const TARGET_PUT: u8 = 1;
 /// `PermitTarget` kind code of a multipart part in the MAC input (pilot).
 const TARGET_PART: u8 = 2;
-/// `PermitTarget` kind code of a bit-11 Complete in the MAC input (S1.16, G4 PR-2).
+/// `PermitTarget` kind code of a bit-27 Complete in the MAC input (S1.16, G4 PR-2).
 const TARGET_COMPLETE: u8 = 3;
 
 /// The system RNG failed while generating a permit key ([`PermitKey::generate`]).

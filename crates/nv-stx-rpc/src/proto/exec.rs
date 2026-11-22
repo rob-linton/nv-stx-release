@@ -1826,7 +1826,7 @@ pub mod permit_target {
         /// A multipart part (pilot).
         #[prost(message, tag = "2")]
         Part(super::PermitPart),
-        /// S1.16 (G4 PR-2): a bit-11 session's CompleteMultipartUpload.
+        /// S1.16 (G4 PR-2): a bit-27 session's CompleteMultipartUpload.
         #[prost(message, tag = "3")]
         Complete(super::PermitComplete),
     }
@@ -1857,7 +1857,7 @@ pub struct PermitPart {
     pub generation: Vec<u8>,
 }
 
-/// S1.16 (G4 PR-2): a bit-11 Complete's permit target; every field equals the worker's own `CompleteTarget` and
+/// S1.16 (G4 PR-2): a bit-27 Complete's permit target; every field equals the worker's own `CompleteTarget` and
 /// `Accepted`.
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 pub struct PermitComplete {
