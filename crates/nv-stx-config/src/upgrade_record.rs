@@ -69,6 +69,9 @@ pub enum StateCode {
     FailedAfterBoundary,
     /// 12
     RevertedUncommitted,
+    /// 13: settled on the loaded core `L` (key 11, required) because `from_digest`'s artifact is gone and `L` verifies
+    /// as an accepted signed core (q134, XO 22 November 2026: settled by the product, no operator step).
+    SupersededByLoaded,
 }
 
 /// Whether `loaded_digest_after_restart` may appear in a state (SEAM-19 §3.18.1 key 11).
@@ -84,7 +87,7 @@ pub enum Presence {
 
 impl StateCode {
     /// Every state, in code order.
-    pub const ALL: [StateCode; 12] = [
+    pub const ALL: [StateCode; 13] = [
         StateCode::Planned,
         StateCode::Started,
         StateCode::Draining,
@@ -97,6 +100,7 @@ impl StateCode {
         StateCode::ActivationUncertain,
         StateCode::FailedAfterBoundary,
         StateCode::RevertedUncommitted,
+        StateCode::SupersededByLoaded,
     ];
 
     /// The state's code in the payload.
@@ -114,6 +118,7 @@ impl StateCode {
             StateCode::ActivationUncertain => 10,
             StateCode::FailedAfterBoundary => 11,
             StateCode::RevertedUncommitted => 12,
+            StateCode::SupersededByLoaded => 13,
         }
     }
 
@@ -140,7 +145,23 @@ impl StateCode {
             StateCode::ActivationUncertain => "activation_uncertain",
             StateCode::FailedAfterBoundary => "failed_after_boundary",
             StateCode::RevertedUncommitted => "reverted_uncommitted",
+            StateCode::SupersededByLoaded => "superseded_by_loaded",
         }
+    }
+
+    /// The one meaning of "settled" (q134, XO 22 November 2026: settled by the product, no operator step): the
+    /// upgrade is over and blocks no other plan, start or staged removal. `activation_uncertain` and
+    /// `failed_after_boundary` are NOT settled: they await the agent's self-settle (`nv_stx_mgmt_api::upgrade::
+    /// reconcile`); `planned` and the in-flight states are not settled either.
+    pub const fn is_settled(self) -> bool {
+        matches!(
+            self,
+            StateCode::Completed
+                | StateCode::Cancelled
+                | StateCode::FailedBeforeBoundary
+                | StateCode::RevertedUncommitted
+                | StateCode::SupersededByLoaded
+        )
     }
 
     /// Whether the unsafe boundary has passed in this state. This replaces a stored `unsafe_boundary_passed`.
@@ -154,6 +175,7 @@ impl StateCode {
                 | StateCode::ActivationUncertain
                 | StateCode::FailedAfterBoundary
                 | StateCode::RevertedUncommitted
+                | StateCode::SupersededByLoaded
         )
     }
 
@@ -169,7 +191,9 @@ impl StateCode {
     /// `activation_uncertain` a present digest is evidence, never a resolved outcome (SEAM-19 §3.18.1).
     pub const fn loaded_digest(self) -> Presence {
         match self {
-            StateCode::Committing | StateCode::Completed => Presence::Required,
+            StateCode::Committing | StateCode::Completed | StateCode::SupersededByLoaded => {
+                Presence::Required
+            }
             StateCode::FailedAfterBoundary
             | StateCode::ActivationUncertain
             | StateCode::RevertedUncommitted => Presence::Optional,

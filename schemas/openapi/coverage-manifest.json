@@ -1505,7 +1505,7 @@
         "GET /v1/system/observability/alerts (system.observability.alerts.list, S4.22 S6;",
         "SEAM-17 §3.12 Observability row, the system /alerts;",
         "SEAM-18 §3.29 Alerts row, ruling Q7: readable here only in DEV-3), node authority, builtin, node.admin, not channel-delegable, no side effects (nothing journalled, audited or delivered;",
-        "audit_code null): {alerts: [{name, state, since, detail}]}, always AuditReserveLow, AuditExportLag and TelemetryCoverageIncomplete in that order.",
+        "audit_code null): {alerts: [{name, state, since, detail}]}, always AuditReserveLow, AuditExportLag, TelemetryCoverageIncomplete and CoreUpgradeArtifactMissing (q134) in that order.",
         "AuditReserveLow is evaluated at request time from the host journal's audit-share tier (SEAM-18 §3.9, tier_of): firing at warn (free at most 25 %), mutation-floor and recovery-floor, ok at normal, not_evaluated when the journal reports no tier.",
         "AuditExportLag and TelemetryCoverageIncomplete are not_evaluated with since null, never ok.",
         "since is the first evaluation this agent process made in the current state (in memory, so at the latest the agent's start).",

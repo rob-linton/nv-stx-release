@@ -657,6 +657,9 @@ pub mod audit_details {
         /// 0x000A000A `dep.upgrade.started` (SEAM-19).
         #[prost(message, tag = "655370")]
         DepUpgradeStarted(super::DepUpgradeStarted),
+        /// 0x000A000D `dep.upgrade.settled` (SEAM-19).
+        #[prost(message, tag = "655373")]
+        DepUpgradeSettled(super::DepUpgradeSettled),
         /// 0x000A000C `dev.os_action.reconciled` (SEAM-17 §3.18.7; S2.12).
         #[prost(message, tag = "655372")]
         DevOsActionReconciled(super::DevOsActionReconciled),
@@ -987,6 +990,30 @@ pub struct DepUpgradeStarted {
     /// The plan's drain is `required`.
     #[prost(bool, tag = "5")]
     pub drain_required: bool,
+}
+
+/// `DepUpgradeSettled` (SEAM-19 §3.18.1, operator rule q134): the agent settled the upgrade's `0x8041` record by itself
+/// after the unsafe boundary, in the batch of the settling record. Identifiers, digests and the settled state only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DepUpgradeSettled {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 bytes: the upgrade's `OperationId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub upgrade_id: Vec<u8>,
+    /// 32 bytes: as [`DepUpgradePlanned::from_digest`] (all zero = the bootstrap's unknown core).
+    #[prost(bytes = "vec", tag = "3")]
+    pub from_digest: Vec<u8>,
+    /// 32 bytes: the staged core's `ArtifactDigest`.
+    #[prost(bytes = "vec", tag = "4")]
+    pub to_digest: Vec<u8>,
+    /// The `0x8041` state code it settled into: 7 completed, 12 reverted_uncommitted, 13 superseded_by_loaded.
+    #[prost(uint32, tag = "5")]
+    pub state: u32,
+    /// 32 bytes: the loaded core's `ArtifactDigest` (`0x8041` key 11).
+    #[prost(bytes = "vec", tag = "6")]
+    pub loaded_digest: Vec<u8>,
 }
 
 /// `DevOsActionReconciled` (SEAM-17 §3.18.7; S2.12): one SSH/OS evidence item imported after a core outage. The body is

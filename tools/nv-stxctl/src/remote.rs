@@ -7226,7 +7226,8 @@ fn wait_service_upgrade(
 /// A `GET` that got no answer, or a 5xx or 429 answer, is retried within the limit (the agent restarts during a core
 /// upgrade; one stderr line per distinct failure); any other refusal ends the wait by its problem.
 ///
-/// Exits: `completed` 0; `cancelled` or `reverted_uncommitted` 13 (nothing of the upgrade is in effect); a failed or
+/// Exits: `completed` 0; `cancelled`, `reverted_uncommitted` or `superseded_by_loaded` 13 (the upgrade did not complete;
+/// q134's `superseded_by_loaded` settles on the loaded core because `from`'s artifact is gone); a failed or
 /// uncertain state (`failed_before_boundary`, `failed_after_boundary`, `activation_uncertain`, which need an operator)
 /// by its `failure` problem's kind and effect, never 0; still in progress at the limit 17 (SEAM-20 INV-ERR-26: the
 /// upgrade continues on the node); no view read at all by the limit 13; an answer that is not this upgrade's valid view
@@ -7282,7 +7283,7 @@ fn wait_core_upgrade(
                         print_body(r, &body, out);
                         return 0;
                     }
-                    S::Cancelled | S::RevertedUncommitted => {
+                    S::Cancelled | S::RevertedUncommitted | S::SupersededByLoaded => {
                         print_body(r, &body, out);
                         return exit_code(ErrorKind::Cancelled, Effect::None)
                             .unwrap_or(EXIT_INTERNAL);

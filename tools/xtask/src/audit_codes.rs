@@ -247,6 +247,9 @@ pub const CODES: &[(u32, &str)] = &[
     // of 23 November 2026)
     (158, "namespaces.restores.validate"),
     (159, "namespaces.restores.start"),
+    // q134 (XO register, 23 November 2026): the action of the agent's dep.upgrade.settled record (0x000A000D), the
+    // agent settling a core upgrade's 0x8041 record by itself after the unsafe boundary; no route
+    (160, "agent.upgrade.settle"),
     // S4.18 T4-3a: the action of CP-019's bak.restore.staged record (providers/cp-019-tikv-metadata/src/restore_stage.rs
     // `ACTION_RESTORES_STAGE`), the staging writer's completion; its route is T4-3d's, no route yet. 161 (the XO's
     // register: 160 is #3905's `agent.upgrade.settle`)
