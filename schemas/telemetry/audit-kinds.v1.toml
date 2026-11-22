@@ -1972,7 +1972,7 @@ details_schema = "audit-event.v1.proto#AdmBudgetGrantIssued"
 owner_seam     = "SEAM-21"
 arch_source    = "MVP §6 L458 (infrastructure allocates fenced namespace budgets); ADMIN §3 L106 (every administrative mutation is audited); SEAM-21 §3.8.2"
 
-# (S4.32 S6r PR C, the lost-rows census; nv-stx3 as SEAM-18 owner, 22 Nov 2026, code 0x000D0001; XO ruling option 1):
+# (S4.32 S6r PR C, the lost-rows census; nv-stx3 as SEAM-18 owner, 21 Nov 2026, code 0x000D0001; XO ruling option 1):
 # one namespace's protection-rows-lost transition as the census owner (the lowest live NodeId of a live majority) counts
 # it: `action` 155 `protection.rows_lost.raised` (the namespace's lost count went from none to some) or 156
 # `protection.rows_lost.cleared` (back to none), exactly where the census logs its per-namespace ERROR line; one record
@@ -1988,4 +1988,4 @@ stream         = "namespace"
 requirement    = "A2"
 details_schema = "none"
 owner_seam     = "SEAM-11"
-arch_source    = "MVP §16 L1095 (security-relevant events audited); SEAM-18 §3.6 (namespace T1 stream, A2); S4.32 S6r (the lost-rows census, one ERROR per namespace transition)"
+arch_source    = "MVP §16 L1095 (security-relevant events audited); SEAM-18 §3.6 (namespace T1 stream, A2; code 0x000D0001 and actions 155/156 allocated by nv-stx3 as SEAM-18 owner, 21 Nov 2026, code first under pilot); SEAM-11 §3.12 (protection policies and feasibility: a cluster protection fact, so the top. prefix); S4.32 S6r (the lost-rows census, one ERROR per namespace transition)"
