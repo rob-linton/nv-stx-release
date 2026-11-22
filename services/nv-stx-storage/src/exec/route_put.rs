@@ -1196,13 +1196,20 @@ where
     // bound copies with the S6.26 cross-server gate closed holds nothing, so it takes two-sync (an EC one is two-sync
     // under every mode; a single-node or case U PUT keeps q90 one-sync)
     // S4.32 S5: a PUT whose W1 placement is resolved reads its own facts (bound copies, below policy), the facts S6.23
-    // slice G reads; the S9 hook for writes over bound copies
-    let ack_two_sync = |b: &super::bench_ack::BenchPut| match &placement {
-        Some(p) => {
-            b.ack
-                .ack_mode_two_sync_at(ec_layout || p.is_ec(), p.bound_copies(), p.below_policy())
+    // slice G reads; the S9 hook for writes over bound copies. S6.23 slice G: past an open gate the placement's holder
+    // count and the bucket's versioning (as this process already holds it, no metadata read) decide
+    let ack_two_sync = |b: &super::bench_ack::BenchPut| {
+        let versioned = b.ack.bucket_versioned(put.read_scope().1);
+        match &placement {
+            Some(p) => b.ack.ack_mode_two_sync_at(
+                ec_layout || p.is_ec(),
+                p.bound_copies(),
+                p.below_policy(),
+                p.one_sync_holders(),
+                versioned,
+            ),
+            None => b.ack.ack_mode_two_sync(ec_layout, versioned),
         }
-        None => b.ack.ack_mode_two_sync(ec_layout),
     };
     // S4.32 S5: a cross-server copied PUT is two-sync: it waits for every slot and never holds a record
     if w1.is_ok()

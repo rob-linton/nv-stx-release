@@ -2671,6 +2671,68 @@ fn s34t7_m1_a_product_build_refuses_the_metering_table() {
     assert!(parse_t(&file(values("pmeter-product-ok"), ROLE)).is_ok());
 }
 
+/// S6.23 slice G (H5): the bed's opener of the S6.26 cross-server one-sync gate. ALLOW: `"open"` opens it. PRESERVE:
+/// absent, an empty `[one_sync]` and `"closed"` leave it closed. DENY (exit 78): any other value, a non-string, and an
+/// unknown key inside `[one_sync]`.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s623_g_the_bed_takes_the_cross_server_gate_opener_closed_by_default() {
+    let absent = parse_t(&file(values("gate-absent"), ROLE)).expect("valid");
+    assert!(!absent.one_sync_cross_server_gate_open, "absent: closed");
+    let mut v = values("gate-empty");
+    v["one_sync"] = json!({});
+    assert!(
+        !parse_t(&file(v, ROLE))
+            .expect("valid")
+            .one_sync_cross_server_gate_open,
+        "empty: closed"
+    );
+    let mut v = values("gate-closed");
+    v["one_sync"] = json!({ "cross_server_gate": "closed" });
+    assert!(
+        !parse_t(&file(v, ROLE))
+            .expect("valid")
+            .one_sync_cross_server_gate_open
+    );
+    let mut v = values("gate-open");
+    v["one_sync"] = json!({ "cross_server_gate": "open" });
+    assert!(
+        parse_t(&file(v, ROLE))
+            .expect("valid")
+            .one_sync_cross_server_gate_open
+    );
+    for bad in ["OPEN", "on", "true", ""] {
+        let mut v = values("gate-bad");
+        v["one_sync"] = json!({ "cross_server_gate": bad });
+        assert!(
+            matches!(
+                refused(v),
+                StorageConfigError::Field { key, .. } if key == ONE_SYNC_CROSS_SERVER_GATE_KEY
+            ),
+            "{bad:?}"
+        );
+    }
+    let mut v = values("gate-bool");
+    v["one_sync"] = json!({ "cross_server_gate": true });
+    assert!(matches!(refused(v), StorageConfigError::Effective(_)));
+    let mut v = values("gate-unknown");
+    v["one_sync"] = json!({ "cross_server_gate": "open", "holders": 2 });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+}
+
+/// S6.23 slice G (H5): a build without `bed-config-source` (`default`, `generic`) has no gate opener: `[one_sync]` is
+/// an unknown key (exit 78), open or closed. PRESERVE: the same values without it load.
+#[cfg(not(feature = "bed-config-source"))]
+#[test]
+fn s623_g_a_product_build_refuses_the_cross_server_gate_opener() {
+    for state in ["open", "closed"] {
+        let mut v = values("gate-product");
+        v["one_sync"] = json!({ "cross_server_gate": state });
+        assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY", "{state}");
+    }
+    assert!(parse_t(&file(values("gate-product-ok"), ROLE)).is_ok());
+}
+
 /// Option (A): a data-path build takes `object_meta_one_sync` with no bench feature and no marker. Operator ruling q76
 /// (9 November 2026): absent is ON; only an explicit `false` turns it off.
 #[cfg(feature = "data-path")]
