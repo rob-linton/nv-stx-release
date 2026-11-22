@@ -473,9 +473,15 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
                     );
                     allowed += usize::from(want);
                 }
+                // (S4.10b2-1, nv-stx's condition 6) the one exception: a SecurityDomainRegistration 0xC3 write,
+                // delete or range read is purpose 59's alone; an unrestricted purpose keeps its point get
+                let sdr_only = domain == DomainClass::Namespace
+                    && family == FAMILY_SECURITY_DOMAIN_REGISTRATION
+                    && op != Get;
                 for purpose in UNRESTRICTED {
-                    assert!(
+                    assert_eq!(
                         family_admitted(purpose, domain, family, op),
+                        !sdr_only,
                         "PRESERVE {purpose:?} {domain:?} {family:#04x} {op:?}"
                     );
                 }
@@ -1801,6 +1807,7 @@ every_purpose! {
     NamespaceCreate,
     ProtectionCensus,
     ProtectionAudit,
+    SecurityDomainRegistrationAdmin,
 }
 
 /// KMS 2e (ii-a1), nv-stx5's ask (a): CP-019's `TikvTxn::current_namespace_profile` (the one 0xC0 read, CreateBucket's
@@ -2353,6 +2360,9 @@ mod s58_reads;
 // (q143 PR 3) the BucketIntegrityAdmin scope (purpose 36)
 #[path = "tests_bucket_integrity.rs"]
 mod bucket_integrity;
+// (S4.10b2-1) the SecurityDomainRegistrationAdmin scope (purpose 59)
+#[path = "tests_security_domain_registration.rs"]
+mod security_domain_registration;
 // (S5.8 slice 2) the IngressGroupsWrite (46) scope and the product AdminAudit scope of the system's stream
 #[path = "tests_s58_writes.rs"]
 pub(super) mod s58_writes;
