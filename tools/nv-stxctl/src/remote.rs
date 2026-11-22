@@ -367,6 +367,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      system time-policy set --file <policy.json> --if-match <generation> [--idempotency-key <key>]   (--authority cluster; the file's exact bytes, at most 16384; --if-match 0 expects no policy, n the generation `time-policy show` answered; key generated when absent)\n          \
      bucket integrity show --namespace <namespace_id> --bucket-id <bucket_id>   (--authority cluster; its ETag \"r<bucket_policy_generation>\")\n          \
      bucket integrity set --namespace <namespace_id> --bucket-id <bucket_id> --file <integrity.json> --if-match <revision> [--idempotency-key <key>]   (--authority cluster; the file's exact bytes, at most 4096; --if-match the revision `bucket integrity show` answered; key generated when absent)\n          \
+     bucket ownership transfer --namespace <namespace_id> --bucket-id <bucket_id> --new-owner <principal_id> --if-match <generation> [--idempotency-key <key>]   (--authority cluster; body {\"new_owner_principal_id\":…}; --if-match the bucket's policy generation, the revision `bucket integrity show` answered; key generated when absent)\n          \
      namespace backup-policies create --namespace <namespace_id> --file <policy.json> [--idempotency-key <key>]   (--authority cluster; the file's exact bytes, at most 4096; key generated when absent)\n          \
      namespace backup-policies show --namespace <namespace_id> <policy_id>   (--authority cluster)\n          \
      namespace backup-policies verify --namespace <namespace_id> <policy_id> --seq <n> --trust-anchor <spki_base64>   (--authority cluster; non-mutating, no key; the anchor is the 124-character base64 DER SubjectPublicKeyInfo of a P-256 public key; exits 0 only when the answer says \"verified\": true, 14 (integrity failure) when it does not, and the usual HTTP and transport codes otherwise)\n          \
@@ -639,6 +640,10 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     (
         "bucket integrity set",
         "namespaces.buckets.integrity.update",
+    ),
+    (
+        "bucket ownership transfer",
+        "namespaces.buckets.ownership.transfer",
     ),
     (
         "namespace backup-policies create",
@@ -1377,6 +1382,23 @@ pub(crate) enum Command {
         /// The `{"require_whole_sha256": <bool>}` document, sent as it is.
         file: PathBuf,
         /// The bucket's revision the caller read, sent as its ETag `"r<revision>"`.
+        if_match: u64,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `bucket ownership transfer --namespace <ns_…> --bucket-id <bk_…> --new-owner <pr_…> --if-match <generation>
+    /// [--idempotency-key <key>]` (S2.19, the S4.19 gap): `POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/ownership`
+    /// with the `BucketOwnershipTransfer` body `{"new_owner_principal_id"}` ([`ownership_transfer_body`]) under
+    /// `If-Match: "r<generation>"` (the bucket's policy generation, `bucket integrity show`'s revision), keyed, at cluster
+    /// authority only. The agent judges who may transfer (the owner or a namespace.admin) and whom to.
+    BucketOwnershipTransfer {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `bk_…` text.
+        bucket_id: String,
+        /// The canonical `pr_…` text of the principal that becomes the owner.
+        new_owner: String,
+        /// The bucket's policy generation the caller read, sent as its ETag `"r<generation>"`.
         if_match: u64,
         /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
         key: Option<String>,
@@ -2345,6 +2367,31 @@ pub(crate) fn me_table(body: &[u8]) -> Option<String> {
     Some(s)
 }
 
+/// The `bucket ownership transfer` table (S2.19, the S4.19 gap): key/value rows BUCKET, OWNER and ETAG from a
+/// `BucketOwnershipTransferred`; `None` when the body lacks one of the three, and the raw body is printed instead.
+/// Members the schema adds later are ignored, as the other tables do.
+pub(crate) fn bucket_ownership_table(body: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Transferred {
+        bucket_id: String,
+        owner_principal_id: String,
+        etag: String,
+    }
+    let v: Transferred = serde_json::from_slice(body).ok()?;
+    let rows = [
+        ("BUCKET", v.bucket_id),
+        ("OWNER", v.owner_principal_id),
+        ("ETAG", v.etag),
+    ];
+    let w = rows.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    let mut s = String::new();
+    for (k, val) in rows {
+        s.push_str(format!("{k:<w$}  {val}").trim_end());
+        s.push('\n');
+    }
+    Some(s)
+}
+
 /// The `config show` table (S5c-R5, view v1): key/value rows NODE, GENERATION, DESIRED (`none` while no document is
 /// applied, else `services: <roles>`), DEVELOPMENT (`<mode> (epoch <n>)`) and VERIFICATION (the policy's mode), then the footprint as
 /// `node footprint` prints it (the JSON object and a newline). The view is decoded strictly: `None` when the body is
@@ -2847,6 +2894,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::LimitsSet { .. }
         | Command::TimePolicySet { .. }
         | Command::BucketIntegritySet { .. }
+        | Command::BucketOwnershipTransfer { .. }
         | Command::BackupPolicyCreate { .. }
         | Command::BackupPolicyVerify { .. }
         | Command::BackupCreate { .. }
@@ -3393,6 +3441,11 @@ fn bucket_integrity_path(namespace: &str, bucket_id: &str) -> String {
     format!("/v1/namespaces/{namespace}/buckets/{bucket_id}/integrity")
 }
 
+/// `namespaces.buckets.ownership.transfer`'s path (S2.19, the S4.19 gap), for checked `ns_…` and `bk_…` texts.
+fn bucket_ownership_path(namespace: &str, bucket_id: &str) -> String {
+    format!("/v1/namespaces/{namespace}/buckets/{bucket_id}/ownership")
+}
+
 /// `namespaces.backup_policies.create`'s path (S2.19 slice 16), the prefix of the get and verify paths, for a checked
 /// `ns_…` text.
 fn backup_policies_path(namespace: &str) -> String {
@@ -3474,8 +3527,8 @@ fn time_policy_generation(g: &str) -> Result<u64, String> {
     })
 }
 
-/// `bucket integrity show|set`'s `--namespace` and `--bucket-id` (S2.19 slice 16): both required, each the canonical
-/// SEAM-02 text only.
+/// `bucket integrity show|set`'s and `bucket ownership transfer`'s `--namespace` and `--bucket-id` (S2.19 slice 16):
+/// both required, each the canonical SEAM-02 text only.
 fn integrity_ids(
     verb: &str,
     namespace: Option<&str>,
@@ -3483,7 +3536,7 @@ fn integrity_ids(
 ) -> Result<(String, String), String> {
     let (Some(n), Some(b)) = (namespace, bucket_id) else {
         return Err(format!(
-            "bucket integrity {verb} needs --namespace <namespace_id> and --bucket-id <bucket_id>"
+            "bucket {verb} needs --namespace <namespace_id> and --bucket-id <bucket_id>"
         ));
     };
     NamespaceId::parse_text(n)
@@ -3917,6 +3970,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let trust_anchor = lx.one("--trust-anchor");
     let hooks_flag = lx.one("--hooks");
     let backup_policy = lx.one("--policy");
+    // S2.19 (the S4.19 gap): `bucket ownership transfer`'s new owner
+    let new_owner = lx.one("--new-owner");
     // S2.19 slice C19: `namespace restores create`'s target mode, `bucket plugin-bindings config options`' field and
     // search text
     let target_mode = lx.one("--target-mode");
@@ -4050,6 +4105,11 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     if backup_policy.is_some() && !backup_create {
         return Err("--policy belongs to `namespace backups create` only".to_owned());
     }
+    // S2.19 (the S4.19 gap): the owner transfer takes --new-owner, --if-match and the key
+    let ownership_transfer = matches!(words.as_slice(), ["bucket", "ownership", "transfer"]);
+    if new_owner.is_some() && !ownership_transfer {
+        return Err("--new-owner belongs to `bucket ownership transfer` only".to_owned());
+    }
     let registering = matches!(words.as_slice(), ["console", "register"]);
     if !registering && (url, ca_sha256, spki_sha256, groups) != (None, None, None, None) {
         return Err(
@@ -4147,7 +4207,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         || sys_keyed
         || limits_set
         || tenant_install
-        || backup_create;
+        || backup_create
+        || ownership_transfer;
     // S2.14: `api call` takes the three options its registry row reads (call::parse checks each against the row)
     let calling = matches!(words.as_slice(), ["api", "call", ..]);
     if !matches!(words.as_slice(), ["trust", "update"])
@@ -4169,20 +4230,21 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 && !revisioned_set
                 && !ig_apply
                 && !membership_write
-                && !limits_set)
+                && !limits_set
+                && !ownership_transfer)
             || (key.is_some() && !keyed_verb))
     {
         return Err(
             "--if-match belongs to `trust update`, `system observability apply`, `config apply`, `plugins \
              installations set-state`, `namespace security-profile set`, `bucket plugin-bindings config set`, `system time-policy set`, `bucket \
-             integrity set`, `system membership declare|drain|remove`, `system ingress-groups apply` and `tenant|namespace|user limits set` only, --file to `trust update|apply`, `system observability apply`, `config apply`, `system observability validate`, `config validate`, `namespace security-profile set`, `bucket plugin-bindings create|config set`, `system time-policy set`, `bucket integrity set`, \
+             integrity set`, `bucket ownership transfer`, `system membership declare|drain|remove`, `system ingress-groups apply` and `tenant|namespace|user limits set` only, --file to `trust update|apply`, `system observability apply`, `config apply`, `system observability validate`, `config validate`, `namespace security-profile set`, `bucket plugin-bindings create|config set`, `system time-policy set`, `bucket integrity set`, \
              `namespace backup-policies create`, `system ingress-groups apply` and `tenant|namespace|user limits set`, and --idempotency-key to `trust update|apply`, `system \
              observability apply`, `config apply`, `plugins install`, `service-upgrades plan|start|cancel`, \
              `console register`, `upgrades plan|start`, `accounts create`, `accounts disable`, `user create`, \
              `tenant create`, `namespace restores create|abort`, \
              `plugins staged delete`, `plugins installations set-state|remove|revoke`, `namespace security-profile set|role-bindings grant|role-bindings revoke`, \
              `bucket plugin-bindings create|enable|disable|config set`, `system time-policy set`, \
-             `bucket integrity set`, `namespace backup-policies create`, `namespace backups create`, \
+             `bucket integrity set`, `bucket ownership transfer`, `namespace backup-policies create`, `namespace backups create`, \
              `tenant plugin-installations create`, \
              `system membership declare|drain|remove`, `system role-bindings grant`, `system ingress-groups apply` and `tenant|namespace|user limits set`"
                 .to_owned(),
@@ -4964,14 +5026,14 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             }
         }
         (["bucket", "integrity", "show"], None) => {
-            let (namespace, bucket_id) = integrity_ids("show", namespace, bucket_id)?;
+            let (namespace, bucket_id) = integrity_ids("integrity show", namespace, bucket_id)?;
             Command::BucketIntegrityShow {
                 namespace,
                 bucket_id,
             }
         }
         (["bucket", "integrity", "set"], None) => {
-            let (namespace, bucket_id) = integrity_ids("set", namespace, bucket_id)?;
+            let (namespace, bucket_id) = integrity_ids("integrity set", namespace, bucket_id)?;
             let (Some(file), Some(g)) = (file, if_match) else {
                 return Err(
                     "bucket integrity set needs --file <integrity.json> and --if-match <revision>"
@@ -4982,6 +5044,23 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 namespace,
                 bucket_id,
                 file: PathBuf::from(file),
+                if_match: revision_arg(g)?,
+                key: valid_key(key)?,
+            }
+        }
+        // S2.19 (the S4.19 gap): the IDs and the new owner checked before any path or body is built
+        (["bucket", "ownership", "transfer"], None) => {
+            let (namespace, bucket_id) = integrity_ids("ownership transfer", namespace, bucket_id)?;
+            let (Some(o), Some(g)) = (new_owner, if_match) else {
+                return Err(
+                    "bucket ownership transfer needs --new-owner <principal_id> and --if-match <generation>"
+                        .to_owned(),
+                );
+            };
+            Command::BucketOwnershipTransfer {
+                namespace,
+                bucket_id,
+                new_owner: principal_id(o).map_err(|e| format!("--new-owner {e}"))?,
                 if_match: revision_arg(g)?,
                 key: valid_key(key)?,
             }
@@ -5342,6 +5421,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             | Command::BackupPolicyVerify { .. }
             | Command::BackupCreate { .. }
             | Command::BackupShow { .. }
+            | Command::BucketOwnershipTransfer { .. }
     );
     // S2.19 slice 15: the plugin binding verbs take --namespace and --bucket-id (the tenant is the caller's own)
     let pb_verb = matches!(
@@ -5418,11 +5498,12 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 | Command::Inventory(Inventory::BucketShow { .. })
                 | Command::BucketIntegrityShow { .. }
                 | Command::BucketIntegritySet { .. }
+                | Command::BucketOwnershipTransfer { .. }
         )
     {
         return Err(
-            "--bucket-id belongs to `index list`, `bucket versions`, `bucket show`, `bucket integrity show|set` and the \
-             `bucket plugin-bindings` verbs only"
+            "--bucket-id belongs to `index list`, `bucket versions`, `bucket show`, `bucket integrity show|set`, `bucket \
+             ownership transfer` and the `bucket plugin-bindings` verbs only"
                 .to_owned(),
         );
     }
@@ -7041,6 +7122,7 @@ pub(crate) fn run_paced(
         | Command::LimitsSet { key, .. }
         | Command::TimePolicySet { key, .. }
         | Command::BucketIntegritySet { key, .. }
+        | Command::BucketOwnershipTransfer { key, .. }
         | Command::BackupPolicyCreate { key, .. }
         | Command::BackupCreate { key, .. }
         | Command::TenantInstallationCreate { key, .. } => {
@@ -7470,6 +7552,7 @@ pub(crate) fn run_paced(
                     Command::ConfigShow => config_table(&body),
                     Command::AccountsList => accounts_table(&body),
                     Command::MeShow => me_table(&body),
+                    Command::BucketOwnershipTransfer { .. } => bucket_ownership_table(&body),
                     Command::UnsealStatus => unseal::status_table(&body),
                     Command::Search(_) => search_table(&body),
                     Command::IndexList { .. } => index_table(&body),
@@ -8232,6 +8315,26 @@ pub(crate) fn installation_request(command: &Command) -> Option<InstallationRequ
                 file.display()
             ),
         ),
+        // S2.19 (the S4.19 gap): the typed body, held to its row's bound, under the bucket's policy generation
+        Command::BucketOwnershipTransfer {
+            namespace,
+            bucket_id,
+            new_owner,
+            if_match,
+            ..
+        } => (
+            Method::Post,
+            bucket_ownership_path(namespace, bucket_id),
+            // SEAM-17 INV-MGT-11: the agent compares If-Match with the policy generation's ETag exactly
+            Some(
+                nv_stx_mgmt_api::meta::Revision::new(std::num::NonZeroU64::new(*if_match)?).etag(),
+            ),
+            Some(ownership_transfer_body(new_owner)?),
+            format!(
+                "bucket ownership transfer --namespace {namespace} --bucket-id {bucket_id} --new-owner {new_owner} \
+                 --if-match {if_match}"
+            ),
+        ),
         Command::BackupPolicyCreate {
             namespace, file, ..
         } => (
@@ -8333,6 +8436,18 @@ pub(crate) fn backup_create_body(policy: &str) -> Option<Vec<u8>> {
     serde_json::to_vec(&serde_json::json!({ "policy_id": policy }))
         .ok()
         .filter(|b| b.len() <= BACKUP_CREATE_MAX_BYTES)
+}
+
+/// The largest `BucketOwnershipTransfer` the owner transfer takes (S2.19, the S4.19 gap; held equal to its row).
+pub(crate) const BUCKET_OWNERSHIP_MAX_BYTES: usize = 1024;
+
+/// The `bucket ownership transfer` body (S2.19, the S4.19 gap): `BucketOwnershipTransfer`,
+/// `{"new_owner_principal_id": "<pr_…>"}`. `None` when it does not encode or is over [`BUCKET_OWNERSHIP_MAX_BYTES`]
+/// (a canonical `pr_…` text always fits).
+pub(crate) fn ownership_transfer_body(new_owner: &str) -> Option<Vec<u8>> {
+    serde_json::to_vec(&serde_json::json!({ "new_owner_principal_id": new_owner }))
+        .ok()
+        .filter(|b| b.len() <= BUCKET_OWNERSHIP_MAX_BYTES)
 }
 
 /// The `service-upgrades plan` body (S2.2 task 7b): a `ServiceUpgradePlanRequest` for a staged native dependency or

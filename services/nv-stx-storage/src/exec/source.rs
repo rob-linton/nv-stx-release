@@ -42,6 +42,12 @@ pub(crate) trait ExecSource: Clone + Send + Sync + 'static {
     /// The token-root ring (SEAM-03 §3.10), for the namespace's writer-lock token key.
     fn token_root(&self) -> &dyn TokenRootRing;
 
+    /// S4.32 S6r M3: every namespace the source lists (`namespaces[]`, the OD-MD-29 stand-in of the cluster's Active
+    /// namespaces), whatever `assignments[]` or this node's pools say, as the source holds it now; `None` when the
+    /// source lists none (a product start with no catalog). Each namespace's own live view still decides whether it is
+    /// counted.
+    fn listed_namespaces(&self) -> Option<Vec<NamespaceScope>>;
+
     /// The storage nodes the source's `holders[]` rows name (q90 Q3: the nodes whose NodeWindow rows a DeleteBucket
     /// fences, a bed's only). Empty by default: a product source keeps no window, so it fences nothing.
     #[cfg(feature = "bed-config-source")]
@@ -111,6 +117,10 @@ mod bed {
             self
         }
 
+        fn listed_namespaces(&self) -> Option<Vec<NamespaceScope>> {
+            Some(self.source().namespaces())
+        }
+
         fn holder_nodes(&self) -> Vec<NodeId> {
             self.source().holder_nodes()
         }
@@ -163,6 +173,13 @@ impl ExecSource for ProductSource {
 
     fn token_root(&self) -> &dyn TokenRootRing {
         &self.rings.token_root
+    }
+
+    fn listed_namespaces(&self) -> Option<Vec<NamespaceScope>> {
+        match &self.stand_ins {
+            ProductStandIns::Catalog(c) => Some(c.namespaces()),
+            ProductStandIns::None => None,
+        }
     }
 
     fn product_window(&self) -> Option<(Vec<NodeId>, Vec<NamespaceScope>)> {

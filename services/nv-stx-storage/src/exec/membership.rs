@@ -1076,9 +1076,23 @@ struct Seen {
     /// still saw the older value, so the write committed after it); `None` when `value` is the first one seen (its
     /// age is unknown).
     changed: Option<Duration>,
+    /// This node's clock before the first read that saw `value`.
+    since: Duration,
     /// This node's clock before the last read of the row.
     read_at: Duration,
     ttl: Duration,
+}
+
+/// S4.32 S6r M2 (SEAM-03 owner nv-stx-6e's P6: unknown liveness never counts as non-live): one member's lease as this
+/// node judges it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Liveness {
+    /// Seen to change within its TTL ([`LeaseWatch`]).
+    Live,
+    /// A fenced row, or a row seen unchanged across reads at least two TTLs apart: not renewed.
+    Dead,
+    /// No row, or a row not yet watched long enough to tell.
+    Unknown,
 }
 
 /// S6.23 M4: the liveness of other members' MemberLease rows, judged only on this node's own monotonic clock (as the
@@ -1097,20 +1111,43 @@ impl LeaseWatch {
         rows: &[Option<MemberLease>],
         t: Duration,
     ) -> BTreeSet<[u8; 16]> {
+        self.judge(nodes, rows, t)
+            .into_iter()
+            .filter(|(_, l)| *l == Liveness::Live)
+            .map(|(n, _)| n)
+            .collect()
+    }
+
+    /// As [`Self::observe`], with each of `nodes` judged three ways ([`Liveness`]). DEAD needs the unchanged value seen
+    /// by reads at least two TTLs apart: the first read began before the holder's write may have committed, so one TTL
+    /// alone does not prove the write older than a TTL; a missing row is UNKNOWN, never dead.
+    pub(crate) fn judge(
+        &self,
+        nodes: &[NodeId],
+        rows: &[Option<MemberLease>],
+        t: Duration,
+    ) -> BTreeMap<[u8; 16], Liveness> {
         let mut seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         seen.retain(|n, _| nodes.iter().any(|m| m.as_bytes() == n));
-        let mut live = BTreeSet::new();
+        let mut out = BTreeMap::new();
         for (node, row) in nodes.iter().zip(rows) {
             let key = *node.as_bytes();
-            let Some(r) = row.as_ref().filter(|r| r.fenced_at_generation == 0) else {
+            let Some(r) = row.as_ref() else {
                 seen.remove(&key);
+                out.insert(key, Liveness::Unknown);
                 continue;
             };
+            if r.fenced_at_generation != 0 {
+                seen.remove(&key);
+                out.insert(key, Liveness::Dead);
+                continue;
+            }
             let value = (r.instance.clone(), r.generation, r.renew_seq);
             let ttl = Duration::from_millis(u64::from(r.ttl_ms));
             let s = seen.entry(key).or_insert_with(|| Seen {
                 value: value.clone(),
                 changed: None,
+                since: t,
                 read_at: t,
                 ttl,
             });
@@ -1118,16 +1155,22 @@ impl LeaseWatch {
                 *s = Seen {
                     value,
                     changed: Some(s.read_at),
+                    since: t,
                     read_at: t,
                     ttl,
                 };
             }
             s.read_at = t;
-            if s.changed.is_some_and(|c| t.saturating_sub(c) < s.ttl) {
-                live.insert(key);
-            }
+            let l = if s.changed.is_some_and(|c| t.saturating_sub(c) < s.ttl) {
+                Liveness::Live
+            } else if t.saturating_sub(s.since) >= s.ttl.saturating_mul(2) {
+                Liveness::Dead
+            } else {
+                Liveness::Unknown
+            };
+            out.insert(key, l);
         }
-        live
+        out
     }
 }
 

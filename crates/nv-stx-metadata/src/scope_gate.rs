@@ -256,6 +256,11 @@
 //! get and insert-if-absent or compare-and-set; a bucket shard (`0x04`) stays read-only and another namespace's shard
 //! is refused.
 //!
+//! (S4.32 S6r; SEAM-03 owner nv-stx-6e's yes of 22 November 2026, purpose 57, P1-P2) [`ScopePurpose::ProtectionCensus`]
+//! is narrower still: point gets and range reads of its own namespace's RecordDirectory `0x22` rows (plain and in their
+//! ObjectGroup `0xE7` form) through a read snapshot, and nothing else: no StagingLease range, no pin check, no `0x26` or
+//! `0x2B`, no write, delete or marker.
+//!
 //! (S4.3 PR-C slice C1; SEAM-03 owner nv-stx5's ruling R-S43C1 of 16 November 2026) [`ScopePurpose::RetireCensus`] is
 //! read-only: point gets and range reads of its own namespace's RecordDirectory `0x22` (plain and in its ObjectGroup
 //! `0xE7` form), StagingLease `0x24` and SupersedingEnvelope `0x26` rows. Every write, delete, marker and unchecked
@@ -438,6 +443,11 @@ pub const AUDIT_SEALER_CONSUMER: &str = "audit-sealer";
 /// [`ScopePurpose::NamespaceAuditSeal`] scope reads or writes batches of.
 const STREAM_T1: u8 = 1;
 
+/// (S4.32 S6r, P8) SEAM-03 §3.4.4 StripeDescriptor `0x25` (`authority::FAMILY_STRIPE_DESCRIPTOR`, which exists only
+/// under `ec-provisional`): the one family a `ProtectionCensus` scope point-gets besides `0x22`. The gate names the
+/// family in every build; only an `ec-provisional` build has a record type to read it with.
+const STRIPE_DESCRIPTOR_FAMILY: u8 = 0x25;
+
 /// Whether `purpose` is one of the namespace-admin purposes built from a grant (`NamespaceProfileAdmin`,
 /// `RoleBindingAdmin`, (S4.18 B4) `BackupPolicyAdmin`, (S4.3) `KeyRewrapAdmin` and (q143 PR 3) `BucketIntegrityAdmin`):
 /// they share the owner check's exact administrative reads, the actor's own `0x0B` rows and outbox partition 0.
@@ -518,6 +528,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::ParityScrub
             | ScopePurpose::RestoreAdmin
             | ScopePurpose::RetireCensus
+            | ScopePurpose::ProtectionCensus
             | ScopePurpose::RoleBindingAdmin
             | ScopePurpose::RoleBindingRead
             | ScopePurpose::SystemInventoryRead
@@ -786,6 +797,18 @@ pub fn family_admitted(
                     FAMILY_RECORD_DIRECTORY | FAMILY_STAGING_LEASE | FAMILY_SUPERSEDING_ENVELOPE,
                     Get | Scan
                 ) | (FAMILY_RECORD_OWNER, Get)
+            );
+    }
+    if purpose == ScopePurpose::ProtectionCensus {
+        // SEAM-03 INV-MD-02: (S4.32 S6r, nv-stx-6e's P1, purpose 57) read only: its own namespace's RecordDirectory 0x22
+        // rows (plain, and grouped under 0xE7, whose logical family this is), point get and range read; never 0x24,
+        // 0x26 or 0x2B, no write, no delete, no marker, no other family or domain
+        // SEAM-03 INV-MD-02: (P8) and point gets of its own namespace's StripeDescriptor 0x25 rows (an EC stripe's m),
+        // keyed by the stripe a 0x22 row of the same snapshot names; never a 0x25 range read or write
+        return domain == DomainClass::Namespace
+            && matches!(
+                (family, op),
+                (FAMILY_RECORD_DIRECTORY, Get | Scan) | (STRIPE_DESCRIPTOR_FAMILY, Get)
             );
     }
     if purpose == ScopePurpose::IngressGroups {
@@ -4002,6 +4025,8 @@ impl ScopeGate {
             | ScopePurpose::NamespaceAuthzRead
             // (S4.3 PR-C C1) the retirement census is read-only
             | ScopePurpose::RetireCensus
+            // (S4.32 S6r) and so is the protection census
+            | ScopePurpose::ProtectionCensus
             // (S1.18 (C)) both audit scopes are self-marked: an Administrative scope has no marker row
             | ScopePurpose::AdminAudit
             | ScopePurpose::AdminAuditSeal

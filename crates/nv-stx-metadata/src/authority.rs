@@ -35,7 +35,6 @@ use nv_stx_types::context::OperationCode;
 use nv_stx_types::context::OutboxScanGrant;
 use nv_stx_types::context::OutboxScanPass;
 use nv_stx_types::context::RequestContext;
-use nv_stx_types::context::RetireCensusGrant;
 use nv_stx_types::context::RoleBindingReadGrant;
 use nv_stx_types::context::SystemInventoryReadGrant;
 use nv_stx_types::context::SystemRoleBindingGrant;
@@ -45,6 +44,7 @@ use nv_stx_types::context::TenantInventoryReadGrant;
 use nv_stx_types::context::TenantUserCreateGrant;
 use nv_stx_types::context::TenantUserGrantOp;
 use nv_stx_types::context::TimePolicyWriteGrant;
+use nv_stx_types::context::{ProtectionCensusGrant, RetireCensusGrant};
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::BindingId;
 use nv_stx_types::id::BucketId;
@@ -598,6 +598,14 @@ pub enum ScopePurpose {
     /// family, op or key is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Who may read was decided before the
     /// transaction (the agent's System evaluate); it names no principal and writes nothing, so it is not self-marked.
     SystemInventoryRead = 44,
+    /// (S4.32 S6r, the lost-rows census; SEAM-03 owner nv-stx-6e's yes of 22 November 2026, purpose 57, P1-P5) One
+    /// protection census of one namespace under a kernel-minted [`ProtectionCensusGrant`]
+    /// ([`MetadataScope::for_protection_census`]; never from a [`RetireCensusGrant`], P4): read only, through a read
+    /// snapshot ([`ReadSnapshot::scan_directory_census`]), of its own namespace's RecordDirectory `0x22` rows (plain
+    /// and in the ObjectGroup `0xE7` form), point get and range read; never StagingLease `0x24`, SupersedingEnvelope
+    /// `0x26` or RecordOwner `0x2B`, never the census pin check, and every write, delete, marker, other family or domain
+    /// is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). An in-process tag, not a wire value.
+    ProtectionCensus = 57,
 }
 
 /// (S1.14 task 3, pilot allocation) The nv-stx operation CreatePrincipal: a principal of the context's tenant, its
@@ -2478,6 +2486,45 @@ impl MetadataScope {
             tenant,
             namespace,
             ScopePurpose::RetireCensus,
+            None,
+            deadline,
+        )
+    }
+
+    /// (S4.32 S6r; nv-stx-6e's P3) The read-only `ProtectionCensus` scope of a kernel-minted [`ProtectionCensusGrant`]
+    /// (consumed): the grant's tenant, namespace, epoch and policy generation, no principal, the grant's deadline. It
+    /// opens read snapshots only ([`snapshot_scope`]), whose reads [`crate::scope_gate`] narrows to RecordDirectory
+    /// `0x22`. Only this grant builds it (P4: never a [`RetireCensusGrant`]).
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_protection_census(grant: ProtectionCensusGrant) -> Self {
+        let s = grant.scope();
+        Self::build(
+            ScopeParts {
+                tenant: s.tenant,
+                namespace: s.namespace,
+                principal: None,
+                policy_generation: grant.policy_generation(),
+                namespace_epoch: grant.namespace_epoch(),
+                deadline: grant.deadline(),
+            },
+            ScopePurpose::ProtectionCensus,
+            None,
+        )
+    }
+
+    /// (S4.32 S6r) A test `ProtectionCensus` scope that no kernel minted, as [`MetadataScope::for_protection_census`]
+    /// builds one, at the first epoch and policy generation. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_protection_census(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        deadline: Deadline,
+    ) -> Self {
+        Self::for_grant_test(
+            tenant,
+            namespace,
+            ScopePurpose::ProtectionCensus,
             None,
             deadline,
         )
@@ -10212,8 +10259,17 @@ fn census_range(
     if scope.deadline.expired(now) {
         return Err(NvStxError::builder(md::MD_DEADLINE).build());
     }
-    // SEAM-03 INV-MD-02: (R-S43C1) the census reads exist under the RetireCensus purpose only
-    if scope.purpose != ScopePurpose::RetireCensus {
+    // SEAM-03 INV-MD-02: (R-S43C1) the census reads exist under the RetireCensus purpose only; (S4.32 S6r, nv-stx-6e's
+    // P2) the directory census also under ProtectionCensus, decided per range, never a shared widening: the StagingLease
+    // range stays RetireCensus-only
+    let admitted = match range {
+        CensusRange::Directory(_) => matches!(
+            scope.purpose,
+            ScopePurpose::RetireCensus | ScopePurpose::ProtectionCensus
+        ),
+        CensusRange::StagingLease => scope.purpose == ScopePurpose::RetireCensus,
+    };
+    if !admitted {
         return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
     }
     check_scan_limit(limit)?;
@@ -10545,8 +10601,8 @@ impl ReadTs {
 /// every read, and [`ReadSnapshot::read_ts`] passes it on to a pinned snapshot.
 ///
 /// # Errors
-/// `MD_SCOPE_VIOLATION` for a scope whose purpose is neither `ObjectIo` nor (S4.3 PR-C C1) `RetireCensus`,
-/// `MD_DEADLINE` past the scope's deadline, `MD_SNAPSHOT_TOO_OLD` for an `at` past its hold bound.
+/// `MD_SCOPE_VIOLATION` for a scope whose purpose is neither `ObjectIo` nor (S4.3 PR-C C1) `RetireCensus` nor (S4.32
+/// S6r) `ProtectionCensus`, `MD_DEADLINE` past the scope's deadline, `MD_SNAPSHOT_TOO_OLD` for an `at` past its hold bound.
 pub fn snapshot_scope(
     scope: &MetadataScope,
     at: Option<ReadTs>,
@@ -10554,10 +10610,10 @@ pub fn snapshot_scope(
 ) -> Result<MetadataScope, MdError> {
     // SEAM-03 INV-MD-62: a read snapshot serves object reads and (R-S43C1) the read-only retirement census only, whose
     // reads `snapshot_key`, `snapshot_range` and `census_range` narrow to its families; the deferred purposes get their
-    // own read paths
+    // own read paths; (S4.32 S6r, nv-stx-6e's P2) the read-only protection census as the retirement census
     if !matches!(
         scope.purpose,
-        ScopePurpose::ObjectIo | ScopePurpose::RetireCensus
+        ScopePurpose::ObjectIo | ScopePurpose::RetireCensus | ScopePurpose::ProtectionCensus
     ) {
         return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
     }
