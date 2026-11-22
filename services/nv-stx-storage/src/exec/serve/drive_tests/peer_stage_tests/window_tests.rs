@@ -44,20 +44,20 @@ fn agreed() -> Negotiated {
 }
 
 /// The two ends of one C4 session.
-struct Wire {
-    c: Session,
-    t: Session,
+pub(super) struct Wire {
+    pub(super) c: Session,
+    pub(super) t: Session,
 }
 
 /// Feeds one frame to `to`: its header encoded, then decoded under `to`'s own limits, then its machine.
-fn feed(to: &mut Session, h: FrameHeader, body: &[u8]) -> Vec<Action> {
+pub(super) fn feed(to: &mut Session, h: FrameHeader, body: &[u8]) -> Vec<Action> {
     match FrameHeader::decode(&h.encode(), to.decode_limits()) {
         Ok(h) => to.on_frame(h, body, 10),
         Err(e) => panic!("the receiver's decoder refused the header: {e:?}"),
     }
 }
 
-fn sends(actions: Vec<Action>) -> Vec<(FrameHeader, Vec<u8>)> {
+pub(super) fn sends(actions: Vec<Action>) -> Vec<(FrameHeader, Vec<u8>)> {
     actions
         .into_iter()
         .map(|a| match a {
@@ -69,7 +69,7 @@ fn sends(actions: Vec<Action>) -> Vec<(FrameHeader, Vec<u8>)> {
 
 impl Wire {
     /// Both machines through HELLO, HELLO_ACK and HELLO_FINISH to Ready.
-    fn ready() -> Self {
+    pub(super) fn ready() -> Self {
         let mut c = Session::new(Side::Initiator, SessionConfig::default(), 0);
         let mut t = Session::new(Side::Acceptor, SessionConfig::default(), 0);
         let pre = |ty| FrameHeader::new(ty, 0, 0, 0, DecodeLimits::PRE_HELLO).unwrap();
@@ -87,7 +87,7 @@ impl Wire {
     }
 
     /// The coordinator opens a stream with `env`; the target's machine takes it (its actions are returned).
-    fn request(&mut self, env: &proto::Envelope, end: bool) -> (u64, Vec<Action>) {
+    pub(super) fn request(&mut self, env: &proto::Envelope, end: bool) -> (u64, Vec<Action>) {
         let sid = self.c.open_stream_for(service::PEER, env.method).unwrap();
         let body = env.encode_to_vec();
         let flags = if end { END_STREAM } else { 0 };
@@ -107,7 +107,7 @@ impl Wire {
     }
 
     /// The coordinator sends one EVENT; the target's machine takes it and returns the credit.
-    fn coord_event(&mut self, sid: u64, ev: &px::StreamEvent, end: bool) {
+    pub(super) fn coord_event(&mut self, sid: u64, ev: &px::StreamEvent, end: bool) {
         self.c.send_event(sid).unwrap();
         let body = ev.encode_to_vec();
         let flags = if end { END_STREAM } else { 0 };
@@ -135,7 +135,7 @@ impl Wire {
     }
 
     /// The target sends one EVENT; the coordinator's machine takes it and returns the credit. Returns it decoded.
-    fn target_event(&mut self, sid: u64, ev: &px::StreamEvent) -> px::StreamEvent {
+    pub(super) fn target_event(&mut self, sid: u64, ev: &px::StreamEvent) -> px::StreamEvent {
         self.t.send_event(sid).unwrap();
         let body = ev.encode_to_vec();
         let h = FrameHeader::new(
@@ -154,7 +154,7 @@ impl Wire {
     }
 
     /// The target sends a RESPONSE (terminal when `end`); the coordinator's machine takes it. Returns it decoded.
-    fn respond(
+    pub(super) fn respond(
         &mut self,
         sid: u64,
         r: &proto::ResponseEnvelope,
@@ -181,7 +181,7 @@ impl Wire {
     }
 }
 
-fn payload_of(len: usize, seed: u8) -> Vec<u8> {
+pub(super) fn payload_of(len: usize, seed: u8) -> Vec<u8> {
     (0..len)
         .map(|i| {
             (i as u8)

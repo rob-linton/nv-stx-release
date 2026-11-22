@@ -94,6 +94,11 @@ pub mod capability;
 #[cfg(feature = "replica-write-mint")]
 pub mod replica_write;
 
+/// S4.32 slice S2f: the coordinator storage kernel's `PeerFetch` (kind 7) issuer, behind the kernel feature
+/// `peer-fetch-mint` (SEAM-01 `[kernel-features]`: nv-stx-storage alone).
+#[cfg(feature = "peer-fetch-mint")]
+pub mod peer_fetch;
+
 /// The SEAM-07 §3.9 operation codes the issuer admits (K2) and the storage worker binds a claim's operation to. The
 /// registry is SEAM-07's (`nv_stx_s3::op`); the kernel has no `nv-stx-s3` edge, so CT-AUZ-68 compares these with
 /// `S3OperationId::code()` through a dev-dependency. Ungated, so the storage worker (which never mints a capability)

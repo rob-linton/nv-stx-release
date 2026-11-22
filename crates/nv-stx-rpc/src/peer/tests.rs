@@ -146,6 +146,25 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("peer", "StageAccepted", "windows", 1),
     ("peer", "StageAccepted", "payload_bind", 2),
     ("envelope", "ResponseEnvelope", "stage_accepted", 32),
+    // S2f
+    ("peer", "FetchRecordRef", "record_id", 1),
+    ("peer", "FetchRecordRef", "security_domain", 2),
+    ("peer", "FetchRecordRef", "locator", 3),
+    ("peer", "FetchSource", "purpose", 1),
+    ("peer", "FetchSource", "read_generation", 2),
+    ("peer", "FetchSource", "capability", 3),
+    ("peer", "FetchSource", "records", 4),
+    ("peer", "FetchedRecord", "record_id", 1),
+    ("peer", "FetchedRecord", "kind", 2),
+    ("peer", "FetchedRecord", "representation", 3),
+    ("peer", "FetchedRecord", "logical_length", 4),
+    ("peer", "FetchedRecord", "stored_length", 5),
+    ("peer", "FetchedRecord", "payload_sha256", 6),
+    ("peer", "FetchedRecord", "tlvs", 7),
+    ("peer", "FetchAccepted", "records", 1),
+    ("peer", "FetchAccepted", "payload_bind", 2),
+    ("envelope", "Envelope", "fetch_source", 34),
+    ("envelope", "ResponseEnvelope", "fetch_accepted", 33),
 ];
 
 fn proto_file(file: &str) -> String {
@@ -270,7 +289,8 @@ fn s432_s2_peer_envelope_checks_both_halves() {
     #[rustfmt::skip]
     let deny: &[(&str, Edit, &str)] = &[
         ("EXEC service", |e| e.service = service::EXEC, "MethodUnsupported"),
-        ("FetchSource", |e| e.method = method::FETCH_SOURCE, "MethodUnsupported"),
+        // S2f: method 2 is served; a stage body under it is another method's body
+        ("FetchSource method, stage body", |e| e.method = method::FETCH_SOURCE, "Unexpected"),
         ("method 5", |e| e.method = 5, "MethodUnsupported"),
         ("bit 6 not required", |e| e.required = Some(FeatureSet::default().with(Feature::CORE_V1).into()), "Missing"),
         ("no commit", |e| e.ids.as_mut().unwrap().commit_id.clear(), "BadId"),
@@ -560,5 +580,203 @@ fn ct_rpc_40_deny_a_receipt_from_a_moved_topology_generation() {
             ),
             "topology generation {g}"
         );
+    }
+}
+
+fn fetch_ref(n: u8) -> pp::FetchRecordRef {
+    pp::FetchRecordRef {
+        record_id: vec![n; 16],
+        security_domain: vec![0x0F; 16],
+        locator: vec![0x4C; LOCATOR_LEN],
+    }
+}
+
+fn fetch() -> pp::FetchSource {
+    pp::FetchSource {
+        purpose: purpose::READ,
+        read_generation: 3,
+        capability: vec![0xCA; 200],
+        records: vec![fetch_ref(1), fetch_ref(2)],
+    }
+}
+
+fn fetch_envelope(b: pp::FetchSource) -> proto::Envelope {
+    let mut e = envelope(method::FETCH_SOURCE, Req::FetchSource(b));
+    e.ids.as_mut().unwrap().commit_id.clear();
+    e
+}
+
+/// S2f: `FetchSource` round-trips byte-exact in `Envelope` member 34, `FetchAccepted` in `ResponseEnvelope` member 33,
+/// and the Debug of a fetch shows counts and lengths only (never the token's bytes).
+#[test]
+fn s432_s2f_fetch_bodies_round_trip_byte_exact() {
+    let e = fetch_envelope(fetch());
+    let bytes = e.encode_to_vec();
+    let back = proto::Envelope::decode(bytes.as_slice()).unwrap();
+    assert_eq!(back, e);
+    assert_eq!(back.encode_to_vec(), bytes);
+    assert_eq!(
+        format!("{:?}", back.body.unwrap()),
+        "FetchSource(purpose 4, 2 records, capability 200 bytes)"
+    );
+    let r = proto::ResponseEnvelope {
+        status: 0,
+        error: None,
+        required: None,
+        body: Some(proto::response_envelope::Body::FetchAccepted(accepted())),
+    };
+    let rb = r.encode_to_vec();
+    let rback = proto::ResponseEnvelope::decode(rb.as_slice()).unwrap();
+    assert_eq!(rback, r);
+    assert_eq!(rback.encode_to_vec(), rb);
+    assert_eq!(
+        format!("{:?}", rback.body.unwrap()),
+        "FetchAccepted(2 records)"
+    );
+}
+
+/// S2f, both halves of the holder's request check. ALLOW: each served purpose, 128 records, and the request after a
+/// wire round trip. DENY: ComputeOffload (not served), purpose 0 and 5, a commit named on a fetch, read generation 0,
+/// no or an over-long token, no or 129 records, a repeated record, a zero ID or security domain, a short locator, a
+/// stage body under method 2 and a fetch body under method 1.
+#[test]
+fn s432_s2f_fetch_source_checks_both_halves() {
+    for p in purpose::SERVED {
+        let e = fetch_envelope(pp::FetchSource {
+            purpose: p,
+            ..fetch()
+        });
+        match validate_peer_envelope(&e, negotiated()).unwrap() {
+            PeerRequest::FetchSource { body } => assert_eq!(body.purpose, p),
+            other => panic!("{other:?}"),
+        }
+    }
+    let mut many = fetch();
+    many.records = (1..=128u8).map(fetch_ref).collect();
+    assert_eq!(name(&fetch_envelope(many), negotiated()), "ok");
+    // DENY: the session gate holds for method 2 as for the others
+    let lb = FeatureSet::default().with(Feature::CORE_V1);
+    assert_eq!(name(&fetch_envelope(fetch()), lb), "MethodUnsupported");
+
+    type Edit = fn(&mut pp::FetchSource);
+    #[rustfmt::skip]
+    let deny: &[(&str, Edit, &str)] = &[
+        ("ComputeOffload", |b| b.purpose = purpose::COMPUTE_OFFLOAD, "MethodUnsupported"),
+        ("purpose 0", |b| b.purpose = purpose::UNSPECIFIED, "BadCode"),
+        ("purpose 5", |b| b.purpose = 5, "BadCode"),
+        ("read generation 0", |b| b.read_generation = 0, "Zero"),
+        ("no capability", |b| b.capability.clear(), "Length"),
+        ("capability 4097", |b| b.capability = vec![1; 4097], "Length"),
+        ("no records", |b| b.records.clear(), "Length"),
+        ("129 records", |b| b.records = (0..129u32).map(|i| fetch_ref((i % 250) as u8 + 1)).collect(), "Length"),
+        ("repeated record", |b| b.records[1].record_id = vec![1; 16], "Inconsistent"),
+        ("zero record id", |b| b.records[0].record_id = vec![0; 16], "BadId"),
+        ("zero security domain", |b| b.records[0].security_domain = vec![0; 16], "BadId"),
+        ("short locator", |b| b.records[0].locator = vec![1; LOCATOR_LEN - 1], "Length"),
+    ];
+    for (what, edit, want) in deny {
+        let mut b = fetch();
+        edit(&mut b);
+        assert_eq!(name(&fetch_envelope(b), negotiated()), *want, "{what}");
+    }
+    let mut with_commit = fetch_envelope(fetch());
+    with_commit.ids.as_mut().unwrap().commit_id = vec![0xC0; 16];
+    assert_eq!(name(&with_commit, negotiated()), "Unexpected");
+    let mut stage_under_2 = fetch_envelope(fetch());
+    stage_under_2.body = Some(Req::StageProtected(stage()));
+    assert_eq!(name(&stage_under_2, negotiated()), "BodyMismatch");
+    let fetch_under_1 = envelope(method::STAGE_PROTECTED, Req::FetchSource(fetch()));
+    assert_eq!(name(&fetch_under_1, negotiated()), "BodyMismatch");
+}
+
+fn fetched(n: u8, len: u64) -> pp::FetchedRecord {
+    pp::FetchedRecord {
+        record_id: vec![n; 16],
+        kind: 1,
+        representation: Some(pp::Representation {
+            representation_version: 1,
+            checksum_code: 1,
+            ..pp::Representation::default()
+        }),
+        logical_length: len,
+        stored_length: len,
+        payload_sha256: vec![0xD1; 32],
+        tlvs: vec![],
+    }
+}
+
+fn accepted() -> pp::FetchAccepted {
+    pp::FetchAccepted {
+        records: vec![fetched(1, 4 << 20), fetched(2, 5)],
+        payload_bind: None,
+    }
+}
+
+/// S2f, both halves of the coordinator's `FetchAccepted` check. ALLOW: the answer to the records asked, in order,
+/// totalling their stored lengths. DENY: another order, a missing or extra record, a payload channel, kind 0, no
+/// representation, stored length 0 or over 16 MiB, logical length 0, a short digest and 17 TLVs.
+#[test]
+fn s432_s2f_fetch_accepted_checks_both_halves() {
+    let asked = [[1u8; 16], [2u8; 16]];
+    assert_eq!(
+        validate_fetch_accepted(&accepted(), &asked),
+        Ok((4 << 20) + 5)
+    );
+    type Edit = fn(&mut pp::FetchAccepted);
+    #[rustfmt::skip]
+    let deny: &[(&str, Edit, &str)] = &[
+        ("another order", |a| a.records.swap(0, 1), "Inconsistent"),
+        ("a missing record", |a| { a.records.pop(); }, "Inconsistent"),
+        ("an extra record", |a| a.records.push(fetched(3, 1)), "Inconsistent"),
+        ("a payload channel", |a| a.payload_bind = Some(px::PayloadChannelToken::default()), "Unexpected"),
+        ("kind 0", |a| a.records[0].kind = 0, "BadCode"),
+        ("no representation", |a| a.records[0].representation = None, "Missing"),
+        ("stored 0", |a| a.records[0].stored_length = 0, "Length"),
+        ("stored over 16 MiB", |a| a.records[0].stored_length = MAX_WINDOWED_PAYLOAD + 1, "Length"),
+        ("logical 0", |a| a.records[0].logical_length = 0, "Zero"),
+        ("short digest", |a| a.records[0].payload_sha256 = vec![1; 31], "Length"),
+        ("17 tlvs", |a| a.records[0].tlvs = vec![pp::RecordTlv::default(); 17], "Length"),
+    ];
+    for (what, edit, want) in deny {
+        let mut a = accepted();
+        edit(&mut a);
+        let got = validate_fetch_accepted(&a, &asked).map_err(|e| e.name());
+        assert_eq!(got, Err(*want), "{what}");
+    }
+}
+
+/// S2f, both halves of the holder's check of a coordinator event. ALLOW: a grant of 1 and of 8 inline windows, a
+/// release. DENY: an empty grant, 9 windows, a remote window, a post and an end (the holder's own members) and no event.
+#[test]
+fn s432_s2f_fetch_window_checks_both_halves() {
+    use px::stream_event::Event;
+    let grant = |n: u32, remote: bool| px::StreamEvent {
+        event: Some(Event::WindowGrant(px::WindowGrant {
+            grants: (0..n)
+                .map(|s| px::WindowGrantEntry {
+                    window_seq: s,
+                    remote_window: if remote { vec![1] } else { vec![] },
+                })
+                .collect(),
+        })),
+    };
+    assert!(matches!(fetch_window(&grant(1, false)), Ok(FetchWindow::Grant(g)) if g.len() == 1));
+    assert!(matches!(fetch_window(&grant(8, false)), Ok(FetchWindow::Grant(g)) if g.len() == 8));
+    let rel = px::StreamEvent {
+        event: Some(Event::WindowReleased(px::WindowReleased { seq: 3 })),
+    };
+    assert_eq!(fetch_window(&rel), Ok(FetchWindow::Released { seq: 3 }));
+    let end = px::StreamEvent {
+        event: Some(Event::StreamEnd(px::StreamEnd { total_len: 1 })),
+    };
+    for (what, ev, want) in [
+        ("empty grant", grant(0, false), "Length"),
+        ("9 windows", grant(9, false), "Length"),
+        ("a remote window", grant(1, true), "Unexpected"),
+        ("a post", posted(0, 0, vec![1]), "Unexpected"),
+        ("an end", end, "Unexpected"),
+        ("no event", px::StreamEvent { event: None }, "Missing"),
+    ] {
+        assert_eq!(fetch_window(&ev).map_err(|e| e.name()), Err(want), "{what}");
     }
 }

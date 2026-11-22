@@ -644,6 +644,8 @@ pub(in crate::exec) struct PoolsStageHost {
     pools: Vec<PoolData>,
     drives: Arc<dyn DynDriveIo>,
     placement: nv_stx_types::generation::PlacementGeneration,
+    /// S4.32 S2f: the record reader a fetch reads stored bytes through (the node's `DriveSet`); `None` serves no fetch.
+    reader: Option<Arc<dyn super::peer_stage::fetch::StoredReader>>,
 }
 
 impl super::peer_stage::StageHost for PoolsStageHost {
@@ -663,6 +665,49 @@ impl super::peer_stage::StageHost for PoolsStageHost {
     fn drives(&self) -> &dyn DynDriveIo {
         &*self.drives
     }
+
+    fn read_scope(
+        &self,
+        scope: &NamespaceScope,
+        pool: DriveId,
+        allocation: nv_stx_types::id::AllocationId,
+        capability: nv_stx_types::id::ScopedCapabilityId,
+    ) -> Option<StoreScope> {
+        peer_read_scope(&self.pools, scope, pool, allocation, capability)
+    }
+
+    fn reader(&self) -> Option<&dyn super::peer_stage::fetch::StoredReader> {
+        self.reader.as_deref()
+    }
+}
+
+/// S4.32 slice S2f: the kernel READ store scope a C4 fetch reads one record under: `allocation` must be an allocation of
+/// `scope`'s (tenant, namespace) on pool `pool` of this node. No placement verdict is consulted: what an allocation
+/// already holds stays readable (SEAM-11 §3.20).
+fn peer_read_scope(
+    pools: &[PoolData],
+    scope: &NamespaceScope,
+    pool: DriveId,
+    allocation: nv_stx_types::id::AllocationId,
+    capability: nv_stx_types::id::ScopedCapabilityId,
+) -> Option<StoreScope> {
+    let (tenant, namespace) = (*scope.tenant.as_bytes(), *scope.namespace.as_bytes());
+    // SEAM-11 INV-TOP-12: the holder's own allocation of the namespace on the named pool, never one of another
+    // namespace or pool
+    let a = pools.iter().filter(|p| p.id == pool).find_map(|p| {
+        p.allocations.iter().find(|a| {
+            a.id == *allocation.as_bytes() && a.tenant == tenant && a.namespace == namespace
+        })
+    })?;
+    Some(StoreScope {
+        capability,
+        tenant: scope.tenant,
+        namespace: scope.namespace,
+        allocation,
+        allocation_generation: a.generation,
+        ops: StoreOps::READ,
+        writer_epoch: None,
+    })
 }
 
 /// S6.29-AIS-L1 option C (the SEAM-08 owner's ruling of 13 November 2026): whether any pool of `pools` holds an

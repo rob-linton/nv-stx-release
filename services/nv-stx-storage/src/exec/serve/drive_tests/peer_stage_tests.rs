@@ -44,6 +44,7 @@ use super::super::{PoolData, PoolsStageHost};
 use super::{Root, SegIds, allocation, real_pool, walk};
 use crate::drives::{DriveConfig, DriveSet};
 use crate::exec::audit_sealer::run_tests::{ctx, tid, write_ctx};
+use crate::exec::peer_stage::fetch::StoredReader;
 use crate::exec::peer_stage::{PeerSession, PeerTarget};
 
 /// The target node: the node every real test pool's store names (`open_store`).
@@ -296,6 +297,7 @@ fn bed_with(tag: &str, pool: DriveId, placement: u64, drives: Option<Arc<dyn Dyn
         }],
         drives,
         placement: pg(placement),
+        reader: Some(Arc::clone(&set) as Arc<dyn StoredReader>),
     };
     Bed {
         root,
@@ -688,6 +690,7 @@ fn faulty_bed(tag: &str, pool: DriveId, foreign_node: bool) -> Bed {
         }],
         drives,
         placement: pg(1),
+        reader: None,
     };
     Bed {
         root,
@@ -898,3 +901,7 @@ fn s432_s2_deny_the_issuers_refusal_rules() {
 
 // S4.32 S2b: the windowed stage through the real session machines
 mod window_tests;
+
+// S4.32 S2f: the holder's FetchSource through the real session machines (test-only: its fixture writes records)
+#[cfg(test)]
+mod fetch_tests;

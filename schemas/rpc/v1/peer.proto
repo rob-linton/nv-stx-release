@@ -3,12 +3,13 @@
 //
 // nvrpc/1 storage-to-storage peer service (C4, service 4 PEER) bodies, SEAM-08 §3.23 (S4.32 slice S2, the TARGET side):
 // StageProtected (method 1), AbandonStage (3) and StageStatus (4), with their responses StageReceipt, StageAbandoned and
-// StageStatusAnswer. FetchSource (method 2) is not served: its number stays reserved here and the method is answered
-// METHOD_UNSUPPORTED. They ride as `Envelope.body` / `ResponseEnvelope.body` members (envelope.proto) on a C4 session
-// only (HELLO role pairing Storage<->Storage, feature bit 6 `peer.protect-v1` negotiated and required).
+// StageStatusAnswer; and (S4.32 S2f, the HOLDER side) FetchSource (method 2) with its non-terminal FetchAccepted. They
+// ride as `Envelope.body` / `ResponseEnvelope.body` members (envelope.proto) on a C4 session only (HELLO role pairing
+// Storage<->Storage, feature bit 6 `peer.protect-v1` negotiated and required).
 // Member numbers, granted by the SEAM-08 owner nv-stx8 (21 November 2026): Envelope.body 31 stage_protected,
 // 32 abandon_stage, 33 stage_status; ResponseEnvelope.body 29 stage_receipt, 30 stage_abandoned,
-// 31 stage_status_answer.
+// 31 stage_status_answer; (S2b) ResponseEnvelope.body 32 stage_accepted; (S2f, 23 November 2026) Envelope.body
+// 34 fetch_source, ResponseEnvelope.body 33 fetch_accepted.
 //
 // Where §3.23 is silent this file is minimal, and these sections are new or stale until the daily docs PR (contracts
 // follow code):
@@ -28,7 +29,16 @@
 //   whose encoding SEAM-04 §3.21a defers. Here each entry is the DurabilityReceipt message below (an embedded message is
 //   length-delimited, so the field's wire type is the sketch's), plus `payload_sha256`, the SHA-256 of the bytes the
 //   target actually wrote and synced (SEAM-04 owner nv-stx5's LOW-c, 21 November 2026), so the coordinator can refuse a
-//   torn or wrong write before it counts the slot.
+//   torn or wrong write before it counts the slot;
+// - FetchSource (S4.32 S2f, the fetch direction of S2b's framing): the request names each record by its ID, security
+//   domain and the holder's own kind-1 locator, and carries the SEAM-14 `PeerFetch` (kind 7) token, the purpose and the
+//   read generation; `ids.commit_id` is empty (a fetch reads records, it opens no commit). The holder reads each record
+//   as stored (no decode: the bytes the store verified, its representation and TLVs unchanged) and answers the
+//   NON-terminal FetchAccepted (within the PEER stream's 64 KiB response bound) with one descriptor per record. The
+//   bytes then ride C1's StreamEvent members on the same C4 stream in the reverse direction: WindowGrant and
+//   WindowReleased from the coordinator, WindowPosted (bytes inline, one WINDOW_BODY_MAX EVENT each, never spanning
+//   two records) from the holder, and the holder's StreamEnd (END_STREAM) once every byte was posted and released.
+//   Only whole records are fetched (no ranges yet); `transport` is reserved for the RDMA slice.
 // Field numbers are append-only and never reused (§5). `nv-stx-rpc::proto::peer` mirrors this file by hand.
 
 syntax = "proto3";
@@ -152,4 +162,42 @@ message StageState {
 
 message StageStatusAnswer {
   repeated StageState stages = 1;       // the commit's stages this coordinator opened on the target; may be empty
+}
+
+// S2f: one record a FetchSource asks the holder for.
+message FetchRecordRef {
+  bytes record_id = 1;                  // 16-byte SEAM-02 RecordId
+  bytes security_domain = 2;            // 16-byte SecurityDomainId
+  bytes locator = 3;                    // the holder's SEAM-04 §3.14 kind-1 RecordLocatorV1 encoding, 80 bytes
+}
+
+// PEER method 2 (§3.23; S4.32 S2f). Envelope: ids.commit_id empty; scope = the records' namespace. Response:
+// FetchAccepted (not terminal), then the windows, or a refusal with no body.
+message FetchSource {
+  uint32 purpose = 1;                   // 2 Reconstruct, 3 Repair, 4 Read; 1 ComputeOffload is not served; 0 refused
+  uint64 read_generation = 2;           // SEAM-02 PlacementGeneration the coordinator resolved the holder under; 0 is
+                                        // malformed
+  bytes capability = 3;                 // SEAM-14 PeerFetch (kind 7) token, 1..4096 bytes
+  repeated FetchRecordRef records = 4;  // 1..128, no record twice
+  reserved 5;                           // §3.23 `transport: TransportPlan` (the RDMA / relay slice)
+}
+
+// S2f: one fetched record as the holder stored it (SEAM-04 §3.21a EncodedRecord's header facts); its stored bytes
+// follow in windows, in request order.
+message FetchedRecord {
+  bytes record_id = 1;                  // 16 bytes, the request's
+  uint32 kind = 2;                      // SEAM-04 RecordKind code: 1 DataChunk, 2 ManifestPage, 3 EcFragment
+  Representation representation = 3;   // required: what was applied to the stored bytes, as written
+  uint64 logical_length = 4;            // never 0
+  uint64 stored_length = 5;             // the stored payload's length, 1 .. 16 MiB: the bytes that ride windows
+  bytes payload_sha256 = 6;             // 32 bytes: SHA-256 of the stored bytes the holder read and verified
+  repeated RecordTlv tlvs = 7;          // the record's TLVs as stored, at most 16
+}
+
+// S2f: the holder's NON-terminal answer to FetchSource (ResponseEnvelope.body 33). Sent only after the capability,
+// every record's read and the holder's per-purpose fetch budget passed (over that budget the answer is
+// DECLINED_OVERLOAD and no FetchAccepted is sent).
+message FetchAccepted {
+  repeated FetchedRecord records = 1;   // one per requested record, in request order
+  PayloadChannelToken payload_bind = 2; // absent: the windows ride inline on this C4 stream (no payload channel yet)
 }

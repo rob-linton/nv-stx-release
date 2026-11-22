@@ -4,9 +4,10 @@
 //! - **Who.** PEER bodies are served only on a session whose two verified roles are `Storage` ([`session_allowed`]);
 //!   an `Lb` session's PEER request is `METHOD_UNSUPPORTED`, as is a PEER request on a session that did not negotiate
 //!   feature bit 6 `peer.protect-v1` (no storage offers it to an lb).
-//! - **What.** Methods 1 `StageProtected`, 3 `AbandonStage` and 4 `StageStatus`; 2 `FetchSource` is not served
-//!   (`METHOD_UNSUPPORTED`). Every PEER envelope passes the §3.4 header checks, names its namespace in `scope`, carries
-//!   the commit in `ids.commit_id` and lists bit 6 in `required`.
+//! - **What.** Methods 1 `StageProtected`, 2 `FetchSource` (S2f), 3 `AbandonStage` and 4 `StageStatus`. Every PEER
+//!   envelope passes the §3.4 header checks, names its namespace in `scope` and lists bit 6 in `required`; every one
+//!   but `FetchSource` carries the commit in `ids.commit_id`, and a `FetchSource` carries none (a fetch opens no
+//!   commit).
 //! - **Payload, inline.** The records ride inline in the `StageProtected` frame under the declared TCP compat profile
 //!   (XO ruling Q1): at most [`MAX_STAGE_RECORDS`] records of at most [`MAX_STAGED_PAYLOAD`] bytes each, and the whole
 //!   body, and the whole `Envelope`, within [`FRAME_BODY_MAX`] (64 KiB). Only a CompleteMultipartUpload `Dispatch` and
@@ -20,6 +21,15 @@
 //!   [`MAX_WINDOW_POST`] so the EVENT fits `WINDOW_BODY_MAX`), `WindowReleased`/`WindowGrant` back, and `StreamEnd`.
 //!   The C4 session's credits are [`PEER_WINDOW_CREDITS`] windows of [`PEER_WINDOW`] (SEAM-09 OD-TR-02), apart from
 //!   every C1 session's. A window never spans two records.
+//! - **Fetch (S2f; the fetch direction of S2b's framing, no INV-RPC-28 change).** A `FetchSource` names 1 to
+//!   [`MAX_FETCH_RECORDS`] records by ID, security domain and the holder's own locator, with its purpose
+//!   ([`purpose`]), read generation and SEAM-14 `PeerFetch` token ([`validate_fetch_source`]). The holder answers the
+//!   non-terminal `FetchAccepted` (response member 33, within the PEER stream's 64 KiB `response_max`), whose record
+//!   descriptors the coordinator checks against its request ([`validate_fetch_accepted`]). The stored bytes then ride
+//!   C1's `StreamEvent` members on the same C4 stream, the reverse of a windowed stage: the coordinator grants and
+//!   releases ([`fetch_window`]), the holder posts `WindowPosted` (bytes inline, at most [`MAX_WINDOW_POST`], never
+//!   spanning two records; checked by [`stage_window`]) and ends with `StreamEnd`. The holder returns stored encoded
+//!   bytes only, never decoded.
 //! - **Receipts.** [`validate_stage_receipt`] is the coordinator's check of a `StageReceipt` (the S4 client): it names
 //!   the stage, the target node the coordinator dialled, one receipt per record in order, each naming that node, and
 //!   each record's synced digest equal to the digest the coordinator sent.
@@ -40,7 +50,7 @@ use crate::proto::peer as pp;
 pub mod method {
     /// `StageProtected`.
     pub const STAGE_PROTECTED: u32 = 1;
-    /// `FetchSource` (not served by this release).
+    /// `FetchSource` (S4.32 S2f).
     pub const FETCH_SOURCE: u32 = 2;
     /// `AbandonStage`.
     pub const ABANDON_STAGE: u32 = 3;
@@ -65,6 +75,26 @@ pub mod state {
     /// Abandoned by its coordinator (or after a failed write); its records are orphans for the reclaimer.
     pub const ABANDONED: u32 = 3;
 }
+
+/// `FetchSource.purpose` codes (the SEAM-08 owner nv-stx8's v8 ruling, 21 November 2026; append-only). The SEAM-14
+/// `PeerFetch` token binds the same code.
+pub mod purpose {
+    /// 0: refused.
+    pub const UNSPECIFIED: u32 = 0;
+    /// 1: not served by this release (`METHOD_UNSUPPORTED`).
+    pub const COMPUTE_OFFLOAD: u32 = 1;
+    /// 2: rebuild a missing EC member (S6e).
+    pub const RECONSTRUCT: u32 = 2;
+    /// 3: re-protection input (S6e, S6r).
+    pub const REPAIR: u32 = 3;
+    /// 4: a client GET's remote member (S4f; design §7 Q14).
+    pub const READ: u32 = 4;
+    /// The purposes this release serves.
+    pub const SERVED: [u32; 3] = [RECONSTRUCT, REPAIR, READ];
+}
+
+/// The most records one `FetchSource` names (the SEAM-14 `PeerFetch` token's bound).
+pub const MAX_FETCH_RECORDS: usize = 128;
 
 /// The most records one `StageProtected` carries (the SEAM-14 `ReplicaWrite` token's bound).
 pub const MAX_STAGE_RECORDS: usize = 128;
@@ -133,6 +163,11 @@ pub enum PeerRequest<'a> {
         commit_id: [u8; ID_LEN],
         /// The body.
         body: &'a pp::StageProtected,
+    },
+    /// PEER 2 (S2f): no commit.
+    FetchSource {
+        /// The body.
+        body: &'a pp::FetchSource,
     },
     /// PEER 3.
     AbandonStage {
@@ -358,21 +393,22 @@ pub fn stage_window(e: &px::StreamEvent) -> Result<StageWindow<'_>> {
 
 /// Checks a `REQUEST` body for the PEER service on a session whose negotiated feature set is `negotiated`. The order:
 /// service and method, the session's bit 6, the §3.4 header (required features, ids, scope, budget, trace, config
-/// generation, ext), bit 6 in `required`, the commit, then the body.
+/// generation, ext), bit 6 in `required`, the commit (none on a `FetchSource`), then the body.
 ///
 /// # Errors
-/// `MethodUnsupported` for another service, an unknown method, `FetchSource`, or a session without bit 6; the
-/// header's and body's own refusals otherwise.
+/// `MethodUnsupported` for another service, an unknown method, or a session without bit 6; the header's and body's own
+/// refusals otherwise.
 pub fn validate_peer_envelope(
     e: &proto::Envelope,
     negotiated: FeatureSet,
 ) -> Result<PeerRequest<'_>> {
     let served = [
         method::STAGE_PROTECTED,
+        method::FETCH_SOURCE,
         method::ABANDON_STAGE,
         method::STAGE_STATUS,
     ];
-    // SEAM-08 INV-RPC-05: an unserved method (FetchSource included) or a session that did not agree C4 is refused
+    // SEAM-08 INV-RPC-05: an unserved method or a session that did not agree C4 is refused
     if e.service != service::PEER
         || !served.contains(&e.method)
         || !negotiated.contains(Feature::PEER_PROTECT_V1)
@@ -391,8 +427,30 @@ pub fn validate_peer_envelope(
             field: "required.peer.protect-v1",
         });
     }
-    let commit_id = id(&ids.commit_id, "ids.commit_id")?;
     use proto::envelope::Body;
+    // S2f: a fetch reads records and opens no commit; a commit named on one is refused, never ignored
+    if e.method == method::FETCH_SOURCE {
+        if !ids.commit_id.is_empty() {
+            return Err(ExecError::Unexpected {
+                field: "ids.commit_id",
+            });
+        }
+        return match e.body.as_ref() {
+            Some(Body::FetchSource(b)) => {
+                validate_fetch_source(b)?;
+                // SEAM-08 INV-RPC-28: the whole envelope (the frame body) within FRAME_BODY_MAX
+                if e.encoded_len() > FRAME_MAX {
+                    return Err(ExecError::Length {
+                        field: "frame body",
+                    });
+                }
+                Ok(PeerRequest::FetchSource { body: b })
+            }
+            None => Err(ExecError::Missing { field: "body" }),
+            Some(_) => Err(ExecError::BodyMismatch),
+        };
+    }
+    let commit_id = id(&ids.commit_id, "ids.commit_id")?;
     match (e.method, e.body.as_ref()) {
         (method::STAGE_PROTECTED, Some(Body::StageProtected(b))) => {
             validate_stage_protected(b)?;
@@ -420,6 +478,153 @@ pub fn validate_peer_envelope(
         }
         (_, None) => Err(ExecError::Missing { field: "body" }),
         (_, Some(_)) => Err(ExecError::BodyMismatch),
+    }
+}
+
+/// Checks a `FetchSource` body (PEER 2, S2f): a served purpose, a non-zero read generation, a token of 1 to
+/// [`MAX_CAPABILITY`] bytes, and 1 to [`MAX_FETCH_RECORDS`] records, each with a non-zero ID and security domain and an
+/// 80-byte locator, no record twice.
+///
+/// # Errors
+/// `MethodUnsupported` for ComputeOffload (a form this release does not serve); `BadCode`, `Zero`, `Length`, `BadId`
+/// or `Inconsistent` otherwise.
+pub fn validate_fetch_source(b: &pp::FetchSource) -> Result<()> {
+    if b.purpose == purpose::COMPUTE_OFFLOAD {
+        return Err(ExecError::MethodUnsupported {
+            service: service::PEER,
+            method: method::FETCH_SOURCE,
+        });
+    }
+    if !purpose::SERVED.contains(&b.purpose) {
+        return Err(ExecError::BadCode {
+            field: "purpose",
+            code: b.purpose,
+        });
+    }
+    nonzero(b.read_generation, "read_generation")?;
+    bounded(&b.capability, 1, MAX_CAPABILITY, "capability")?;
+    if b.records.is_empty() || b.records.len() > MAX_FETCH_RECORDS {
+        return Err(ExecError::Length { field: "records" });
+    }
+    let mut seen = Vec::with_capacity(b.records.len());
+    for r in &b.records {
+        let rid = id(&r.record_id, "records.record_id")?;
+        id(&r.security_domain, "records.security_domain")?;
+        bounded(&r.locator, LOCATOR_LEN, LOCATOR_LEN, "records.locator")?;
+        // one record once per fetch: its bytes would ride the windows twice
+        if seen.contains(&rid) {
+            return Err(ExecError::Inconsistent {
+                rule: "a record ID repeats within one fetch",
+            });
+        }
+        seen.push(rid);
+    }
+    Ok(())
+}
+
+/// Checks a holder's `FetchAccepted` against the records the coordinator asked for (S2f; the S4f client's check): one
+/// descriptor per record in request order with the request's ID, a stageable kind, a representation in u16 range, a
+/// non-zero logical length, a stored length of 1 to [`MAX_WINDOWED_PAYLOAD`] bytes, a 32-byte digest, at most
+/// [`MAX_STAGED_TLVS`] bounded TLVs, and no payload channel (the windows ride inline). Returns the total stored bytes
+/// the windows carry.
+///
+/// # Errors
+/// `Inconsistent` for an answer to other records; `BadCode`, `Missing`, `Zero`, `Length` or `Unexpected` for a
+/// malformed descriptor.
+pub fn validate_fetch_accepted(a: &pp::FetchAccepted, asked: &[[u8; ID_LEN]]) -> Result<u64> {
+    if a.payload_bind.is_some() {
+        return Err(ExecError::Unexpected {
+            field: "payload_bind",
+        });
+    }
+    if a.records.len() != asked.len() {
+        return Err(ExecError::Inconsistent {
+            rule: "one descriptor per fetched record",
+        });
+    }
+    let mut total = 0u64;
+    for (r, want) in a.records.iter().zip(asked) {
+        if id(&r.record_id, "records.record_id")? != *want {
+            return Err(ExecError::Inconsistent {
+                rule: "the descriptors are not in request order",
+            });
+        }
+        if !STAGEABLE_KINDS.contains(&r.kind) {
+            return Err(ExecError::BadCode {
+                field: "records.kind",
+                code: r.kind,
+            });
+        }
+        representation(r.representation.as_ref().ok_or(ExecError::Missing {
+            field: "records.representation",
+        })?)?;
+        nonzero(r.logical_length, "records.logical_length")?;
+        if r.stored_length == 0 || r.stored_length > MAX_WINDOWED_PAYLOAD {
+            return Err(ExecError::Length {
+                field: "records.stored_length",
+            });
+        }
+        bounded(
+            &r.payload_sha256,
+            SHA256_LEN,
+            SHA256_LEN,
+            "records.payload_sha256",
+        )?;
+        if r.tlvs.len() > MAX_STAGED_TLVS {
+            return Err(ExecError::Length {
+                field: "records.tlvs",
+            });
+        }
+        for t in &r.tlvs {
+            u16_range(t.typ, "records.tlvs.typ")?;
+            u16_range(t.flags, "records.tlvs.flags")?;
+            bounded(&t.value, 0, MAX_TLV_VALUE, "records.tlvs.value")?;
+        }
+        total = total
+            .checked_add(r.stored_length)
+            .ok_or(ExecError::Inconsistent {
+                rule: "the stored lengths fit u64",
+            })?;
+    }
+    Ok(total)
+}
+
+/// One `StreamEvent` a fetch's holder takes from its coordinator (S2f), structurally valid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FetchWindow<'a> {
+    /// `WindowGrant`: 1 to [`PEER_WINDOW_CREDITS`] windows, each inline (no `remote_window`).
+    Grant(&'a [px::WindowGrantEntry]),
+    /// `WindowReleased`: the coordinator read window `seq`.
+    Released {
+        /// `seq`.
+        seq: u32,
+    },
+}
+
+/// Checks a `StreamEvent` from the coordinator of a fetch: a `WindowGrant` of 1 to [`PEER_WINDOW_CREDITS`] inline
+/// windows or a `WindowReleased`. Every other member (a post, an end, an `Accepted`, a permit) is the holder's own or
+/// EXEC's, never the coordinator's. Grant order and credits are the holder's (`nv-stx-storage`).
+///
+/// # Errors
+/// `Missing`, `Length` or `Unexpected`.
+pub fn fetch_window(e: &px::StreamEvent) -> Result<FetchWindow<'_>> {
+    use px::stream_event::Event;
+    match e.event.as_ref() {
+        Some(Event::WindowGrant(g)) => {
+            if g.grants.is_empty() || g.grants.len() > usize::from(PEER_WINDOW_CREDITS) {
+                return Err(ExecError::Length { field: "grants" });
+            }
+            // SEAM-09 INV-TR-15: on C4 a window's bytes ride inline; a remote window is never written by the holder
+            if g.grants.iter().any(|w| !w.remote_window.is_empty()) {
+                return Err(ExecError::Unexpected {
+                    field: "remote_window",
+                });
+            }
+            Ok(FetchWindow::Grant(&g.grants))
+        }
+        Some(Event::WindowReleased(r)) => Ok(FetchWindow::Released { seq: r.seq }),
+        Some(_) => Err(ExecError::Unexpected { field: "event" }),
+        None => Err(ExecError::Missing { field: "event" }),
     }
 }
 
