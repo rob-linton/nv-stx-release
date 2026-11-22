@@ -9,11 +9,15 @@
 //!   no credentials and no network, and reads no file. The order is fixed: commands by `id`, values by name.
 //!   `nv-stxctl schema --format skill-index` (S2.19 slice 3, [`skill_index`]) prints the same table as the markdown
 //!   command index of the nv-stxctl skill (`.claude/skills/nv-stxctl/`); no other argument is accepted.
-//! - The node remote grammar is lexed from this table (slice 1b, [`lex`]): `remote::parse_argv_with` accepts exactly
-//!   the flags the `agent.mgmt` rows declare, in the shape they declare, plus the connection options. The console,
-//!   local, S3 and offline parsers still lex argv by hand; the tests in `commands/tests.rs` hold them to the table:
-//!   every command's example argv parses through the real parser of its family, every declared option is accepted,
-//!   and every command and option a usage text names is in the table.
+//! - The node, console and S3 grammars are lexed from this table ([`lex`]). `remote::parse_argv_with` (slice 1b) and
+//!   `console::parse_argv_with` (slice 1c) accept exactly the flags their family's rows declare (`agent.mgmt`, and
+//!   console), in the shape they declare, plus the connection options, and bind each flag from the lexed argv; which
+//!   verb a flag belongs to stays each parser's check. Each S3 parser (`grant`, `s3 identity-mappings`,
+//!   `s3 folder-security`, `s3 bucket`, `s3 principal|lock|object`; slice 1c) lexes on its verb's own row, so a verb
+//!   accepts exactly that row's flags. The local and offline parsers still lex argv by hand; the tests in
+//!   `commands/tests.rs` hold every family to the table: every command's example argv parses through the real parser
+//!   of its family, every declared option is accepted, an undeclared one is refused, and every command and option a
+//!   usage text names is in the table.
 //! - `commands/contract.rs` is the coverage contract: every operation the route registry, the dev OpenAPI, the agent's
 //!   local path constants and nv-stx-lb's `SERVED` array define has a command here or a reasoned allowlist entry.
 

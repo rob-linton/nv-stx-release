@@ -44,6 +44,7 @@ use nv_stx_types::name::BucketName;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 
+use crate::commands::lex;
 use crate::remote::{
     EXIT_INTERNAL, EXIT_USAGE, Failure, OwnerCheck, read_secret_file, transport_exit,
 };
@@ -142,6 +143,21 @@ pub(crate) fn credentials_source(
         })
 }
 
+/// Lexes the options of the S3 verb `words` (`rest`, the arguments after them) on that verb's command row (S2.19 slice
+/// 1c, [`lex::Grammar::s3`]): exactly the flags the row declares, the connection options included, each in its
+/// declared shape. A flag the row does not declare, a missing or empty value, or a flag given twice is refused, the
+/// message prefixed by `label`.
+///
+/// # Errors
+/// A usage message; nothing is read or sent.
+pub(crate) fn lex_verb<'a>(
+    words: &[&str],
+    rest: &[&'a str],
+    label: &str,
+) -> Result<lex::Lexed<'a>, String> {
+    lex::lex(rest, lex::Grammar::s3(words), |_| None).map_err(|e| format!("{label}: {e}"))
+}
+
 /// Parses `grant create|revoke …`; `helper` is the default profile's `ssm_helper`, which `--credentials-ssm` needs.
 ///
 /// # Errors
@@ -152,43 +168,12 @@ pub(crate) fn parse_argv_with(argv: &[&str], helper: Option<&Path>) -> Result<Gr
         ["grant", "revoke", rest @ ..] => (false, rest),
         _ => return Err("grant takes create or revoke".to_owned()),
     };
-    let mut flags: Vec<(&str, &str)> = Vec::new();
-    let mut it = rest.iter();
-    while let Some(&flag) = it.next() {
-        let allowed: &[&str] = if create {
-            &[
-                "--endpoint",
-                "--sni",
-                "--ca",
-                "--credentials",
-                "--credentials-ssm",
-                "--bucket",
-                "--release",
-                "--output",
-            ]
-        } else {
-            &[
-                "--endpoint",
-                "--sni",
-                "--ca",
-                "--credentials",
-                "--credentials-ssm",
-                "--bucket",
-                "--grant",
-            ]
-        };
-        if !allowed.contains(&flag) {
-            return Err(format!("grant: unknown argument {flag}"));
-        }
-        if flags.iter().any(|(f, _)| *f == flag) {
-            return Err(format!("grant: {flag} given twice"));
-        }
-        let value = *it
-            .next()
-            .ok_or_else(|| format!("grant: {flag} needs a value"))?;
-        flags.push((flag, value));
+    // S2.19 slice 1c: exactly the flags the verb's row declares
+    let lx = lex_verb(&argv[..argv.len() - rest.len()], rest, "grant")?;
+    if let Some(w) = lx.words.first() {
+        return Err(format!("grant: unknown argument {w}"));
     }
-    let find = |f: &str| flags.iter().find(|(n, _)| *n == f).map(|(_, v)| *v);
+    let find = |f: &str| lx.declares(f).then(|| lx.one(f)).flatten();
     let get = |f: &str| find(f).ok_or_else(|| format!("grant: {f} is required"));
     let (host, port) =
         endpoint(get("--endpoint")?).ok_or("grant: --endpoint must be <host>:<port>")?;
@@ -211,9 +196,9 @@ pub(crate) fn parse_argv_with(argv: &[&str], helper: Option<&Path>) -> Result<Gr
             .map_err(|_| "grant: --grant is not a grant ID (gt_…)".to_owned())?;
         GrantOp::Revoke { grant }
     };
-    let json = match flags.iter().find(|(f, _)| *f == "--output") {
-        None | Some((_, "table")) => false,
-        Some((_, "json")) => true,
+    let json = match find("--output") {
+        None | Some("table") => false,
+        Some("json") => true,
         Some(_) => return Err("grant: --output must be table or json".to_owned()),
     };
     Ok(Grant {

@@ -1,8 +1,9 @@
 //! The command table's tests (S2.19 slice 1a).
 //!
-//! - **Table and parsers agree** (the parsers are not switched over to the table until slice 1b): every printed example
-//!   parses through the real parser `main` would hand it to; every optional argument is accepted on top of it; every
-//!   conditional argument is in an explicit example; every command and option a usage text names is in the table.
+//! - **Table and parsers agree** (the node, console and S3 parsers lex on the table since slices 1b and 1c, the local
+//!   and offline ones by hand): every printed example parses through the real parser `main` would hand it to; every
+//!   optional argument is accepted on top of it; every conditional argument is in an explicit example; every command
+//!   and option a usage text names is in the table.
 //! - **Operations have independent oracles:** a node command's registry operations equal `remote::CLI_CALLS`, which
 //!   `cli_calls_resolve_to_their_operations` proves against the requests the commands build; `RESULT_SCHEMAS` equals
 //!   the route registry row for row; the coverage contract holds over the real sources, and it bites.
@@ -277,6 +278,64 @@ fn an_undeclared_option_is_refused() {
         }
     }
     assert!(accepted.is_empty(), "{accepted:?}");
+}
+
+/// `base` then `tail`.
+fn with<'a>(base: &[&'a str], tail: &[&'a str]) -> Vec<&'a str> {
+    base.iter().chain(tail).copied().collect()
+}
+
+/// DENY (S2.19 slice 1c): the console and S3 parsers lex on the table, so each refuses a flag its row declares when it
+/// is misshapen, on top of the command's first example: an option with no value, an option that does not repeat given
+/// twice, a switch given twice, a value attached to a switch, and a switch's value as an argument of its own. Each is
+/// refused with the lexer's message (a once-only flag the console family repeats, by its verb's parser), and never
+/// accepted.
+#[test]
+fn a_misshapen_declared_flag_is_refused() {
+    let profiles = ProfileDir::new("misshapen");
+    let mut accepted = Vec::new();
+    let lexed = COMMANDS
+        .iter()
+        .filter(|c| matches!(c.transport, Transport::Console | Transport::S3));
+    for c in lexed {
+        let base = c.printed_examples().remove(0);
+        for a in c.args {
+            let Some(flag) = a.flag else {
+                continue;
+            };
+            let attached = format!("{flag}=x");
+            let mut cases: Vec<(Vec<&str>, &str)> = Vec::new();
+            match a.kind {
+                ArgKind::Option => {
+                    cases.push((with(&base, &[flag]), "needs a value"));
+                    if !a.repeat {
+                        let tail: &[&str] = if base.contains(&flag) {
+                            &[flag, "x"]
+                        } else {
+                            &[flag, "x", flag, "x"]
+                        };
+                        cases.push((with(&base, tail), "given twice"));
+                    }
+                }
+                ArgKind::Switch => {
+                    cases.push((with(&base, &[flag, flag]), "given twice"));
+                    cases.push((with(&base, &[&attached]), "(the value is not shown)"));
+                    // the value is a word the verb does not take: any refusal
+                    if !base.contains(&flag) {
+                        cases.push((with(&base, &[flag, "x"]), ""));
+                    }
+                }
+                ArgKind::Positional | ArgKind::Attached => {}
+            }
+            for (argv, want) in cases {
+                match parse(c, &argv, &profiles) {
+                    Err(e) if e.contains(want) => {}
+                    r => accepted.push(format!("{}: {argv:?}: {r:?}", c.id)),
+                }
+            }
+        }
+    }
+    assert!(accepted.is_empty(), "{accepted:#?}");
 }
 
 /// Every conditional argument appears in one of its command's explicit examples, so each is parsed once.
