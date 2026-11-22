@@ -7623,8 +7623,12 @@ async fn s58_protection_audit_pairing(
             other.map_err(|e| e.code())
         )),
     };
-    // DENY: the event alone, inserted at order 1 of the absent head
+    // DENY: the event alone, inserted at order 1 of the absent head (read first, as emit does: S4.32 S5, #3770 MED-1)
     let mut t = begin().await?;
+    let _: Option<Versioned<OutboxPartitionHead>> = t
+        .get_for_update(&head_key)
+        .await
+        .map_err(|e| format!("head read: {:?}", e.code()))?;
     let d = s58_draft(&s, 0x5A, 155)?;
     let body = OutboxEvent {
         id: d.event_id.as_bytes().to_vec(),

@@ -3805,8 +3805,12 @@ fn s432_s6r_c_l1_a_protection_audit_commit_lands_its_event_and_head_move_togethe
         assert_eq!(stored_head().unwrap().0, want + 1);
     }
     let before = rows();
-    // DENY: the event alone (inserted at the head's next order, the head never moved)
+    // DENY: the event alone (inserted at the head's next order, read first as emit does; the head never moved)
     let mut t = begin();
+    let read = block_on(t.get_for_update::<outbox::OutboxPartitionHead>(&head_key))
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.record.next_order, 3);
     let ev = rows_lost_draft(&s, 0x63, 156);
     let body = outbox::OutboxEvent {
         id: ev.event_id.as_bytes().to_vec(),
