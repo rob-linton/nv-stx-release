@@ -159,12 +159,14 @@ def rdma_add(rx=0, tx=0):
 def disk_add(read_b=0, write_b=0):
     """The card data device's sysfs `stat` head (fields 3 and 7, sectors): the stub clients add what the disk moved."""
     p = os.path.join(shared(), "..", "card", "root", "sys", "block", "nvme1n1", "stat")
-    with open(p) as f:
-        cols = f.read().split()
-    cols[2] = str(int(cols[2]) + int(read_b) // 512)
-    cols[6] = str(int(cols[6]) + int(write_b) // 512)
-    with open(p, "w") as f:
-        f.write("  " + " ".join(cols) + "\n")
+
+    def change(text):
+        cols = text.split()
+        cols[2] = str(int(cols[2]) + int(read_b) // 512)
+        cols[6] = str(int(cols[6]) + int(write_b) // 512)
+        return "  " + " ".join(cols) + "\n"
+
+    update_counters(p, change)
 
 
 def proc_io_path(role):

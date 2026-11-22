@@ -678,6 +678,35 @@ fn sha256sum(p: &Path) -> String {
         .to_owned()
 }
 
+/// The u2296 flake (22 Nov): a stub client SIGTERMed while it updates a counter file (the driver's `kill_clients` after a
+/// pull-back) must leave the file's old text, never a truncated file the driver's next read finds empty. The kill is
+/// injected deterministically inside the update (after the new text's file is opened, where the old in-place rewrite
+/// had already truncated the counter); `netdev_add`, `rdma_add` and `disk_add` all write through this one helper.
+#[test]
+fn stub_counters_survive_a_kill_mid_update() {
+    let dir = std::env::temp_dir().join(format!("d37s-{}-counters", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("shared")).unwrap();
+    let code = format!(
+        "import os, sys\nsys.path.insert(0, {sw:?})\nimport stubworld as s\n\
+         p = os.path.join(s.shared(), 'c')\nopen(p, 'w').write('1 2\\n')\n\
+         def killed(text):\n    raise SystemExit(143)\n\
+         try:\n    s.update_counters(p, killed)\nexcept SystemExit:\n    pass\n\
+         assert open(p).read() == '1 2\\n', repr(open(p).read())\n\
+         s.update_counters(p, lambda text: '3 4\\n')\nassert open(p).read() == '3 4\\n'\nprint('ok')\n",
+        sw = stubworld().parent().unwrap().to_str().unwrap()
+    );
+    let o = Command::new("python3")
+        .arg("-I")
+        .arg("-c")
+        .arg(code)
+        .env("MINIO_G1_STUB", dir.join("card"))
+        .output()
+        .expect("HARNESS: python3 runs");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(o.status.success() && o.stdout == b"ok\n", "{}", text(&o));
+}
+
 /// The driver's own iperf3 launcher: (sha256 of its text, `IPERF3_TARGET`, whether the text execs that target).
 fn driver_launcher() -> (String, String, bool) {
     let dir = driver().parent().unwrap().to_owned();
