@@ -172,6 +172,14 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     ),
     allow(
         Registry,
+        "namespaces.keys.security_domains.register",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only (with --idempotency-key); its nv-stxctl command comes in a later slice \
+         (S4.10b2-1b added the route after slice 1)",
+    ),
+    allow(
+        Registry,
         "namespaces.usage.get",
         ApiCallOnly,
         Some("a later slice"),

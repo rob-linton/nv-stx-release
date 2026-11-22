@@ -305,9 +305,9 @@ pub fn route_full(
                 .ok_or("ERR_INTERNAL");
         }
         Ok(Some(_)) => {
-            return Ok(prost::Message::encode_to_vec(&crate::kms_admin::route(
-                request, relay,
-            )));
+            return Ok(prost::Message::encode_to_vec(
+                &crate::kms_admin::route_forwarded(request, relay, forward),
+            ));
         }
         Ok(None) => {}
     }

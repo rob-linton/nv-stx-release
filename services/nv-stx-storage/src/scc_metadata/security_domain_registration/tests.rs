@@ -202,6 +202,11 @@ fn s410b2_cp023s_inner_record_is_allowlisted_and_nothing_else() {
     assert!(allowed(&origin("cp-023"), OP_SDR_RECORD));
     assert!(!allowed(&origin("cp-005"), OP_SDR_RECORD));
     assert!(!allowed(&Origin::Host, OP_SDR_RECORD));
+    // (S4.10b2-1b) the pre-KMS check: CP-023 only
+    assert_eq!(OP_SDR_CHECK, "metadata.security_domain_registration.check");
+    assert!(allowed(&origin("cp-023"), OP_SDR_CHECK));
+    assert!(!allowed(&origin("cp-005"), OP_SDR_CHECK));
+    assert!(!allowed(&Origin::Host, OP_SDR_CHECK));
     assert!(!allowed(
         &origin("cp-023"),
         "metadata.security_domain_registration.record.x"
@@ -570,4 +575,54 @@ fn s410b2_only_a_security_domain_register_grant_builds_purpose_59() {
     .unwrap();
     assert_eq!(s.purpose(), ScopePurpose::SecurityDomainRegistrationAdmin);
     assert_eq!(s.purpose() as u8, 59);
+}
+
+/// (S4.10b2-1b; nv-stx3's SEAM-17 condition 2) the route's answer: this key's registration carries `changed: true`, the
+/// KMS audit index and the audit row's reference; an identical stored registration answers `changed: false` with
+/// neither. The key authority is rendered from the record (storage's own client's at the write).
+#[test]
+fn s410b2_1b_the_answer_carries_the_audit_ref_only_for_this_keys_registration() {
+    let (key_authority, kms_member) = client_authority();
+    let r = SecurityDomainRegistration::new(&RegistrationParts {
+        security_domain: SecurityDomainId::from_bytes([0x0C; 16]).unwrap(),
+        suite: nv_stx_types::ReprTag {
+            code: nv_stx_types::repr::ENCRYPTION_AES_256_GCM,
+            version: 1,
+        },
+        key_authority: key_authority.clone(),
+        kms_member,
+        registered_by: principal(),
+        registered_at_ms: 1_795_000_000_000,
+    });
+    let unchanged: serde_json::Value =
+        serde_json::Value::Object(answer_core(&r, None).unwrap());
+    assert_eq!(unchanged["changed"], false);
+    assert_eq!(unchanged["suite"], "aes-256-gcm");
+    assert_eq!(unchanged["suite_version"], 1);
+    assert_eq!(
+        unchanged["key_authority"]["authority_id"],
+        key_authority.authority.to_text()
+    );
+    assert!(unchanged.get("kms_audit_index").is_none());
+    assert!(unchanged.get("audit_ref").is_none());
+    let core = serde_json::to_vec(&answer_core(&r, Some(41)).unwrap()).unwrap();
+    let audit = nv_stx_cp_019_tikv_metadata::security_domain_registration::RegistrationAudit {
+        at: nv_stx_metadata::authority::OutboxPosition {
+            partition: 0,
+            commit_order: 7,
+        },
+        event_id: [0xAF; 16],
+    };
+    let changed: serde_json::Value =
+        serde_json::from_slice(&with_audit_ref(&core, &audit).unwrap()).unwrap();
+    assert_eq!(changed["changed"], true);
+    assert_eq!(changed["kms_audit_index"], "41");
+    assert_eq!(changed["audit_ref"]["commit_order"], "7");
+    assert_eq!(changed["audit_ref"]["partition"], 0);
+    // DENY: a suite the route does not take renders nothing (never a guessed name)
+    let other = SecurityDomainRegistration {
+        suite_code: 0x0280,
+        ..r
+    };
+    assert!(answer_core(&other, None).is_none());
 }

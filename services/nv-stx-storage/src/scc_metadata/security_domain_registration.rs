@@ -25,8 +25,13 @@
 //!    transaction. An identical stored registration is the idempotent 200 (nothing written); a different one is
 //!    `KMS_STATE_CONFLICT` (409).
 //!
-//! The 200 answer is the JSON `{"security_domain_id","revision","inserted"}`, with the insert's T1 `AuditRef` (none for
-//! the idempotent answer: nothing was written).
+//! The 200 answer is the route's `SecurityDomainRegistered` JSON (S4.10b2-1b): with the insert's T1 `AuditRef` (in the
+//! body's `audit_ref` and the dispatch's field 6) and `changed: true` for this key's registration, replayed with the
+//! same audit reference for the same `Idempotency-Key` (its `0x0B` record); `changed: false` with no audit reference for
+//! an identical stored registration (nothing was written).
+//!
+//! (S4.10b2-1b) [`OP_SDR_CHECK`] runs steps 1-3 and 5 and then only reads (CP-019's `check_registration`), before CP-023
+//! posts op `0x0201`: a replay, an identical record or a conflict is answered without the KMS ever being asked.
 
 use nv_stx_auth::assertion::{self, AssertionScope, KmsAdminAssertion};
 use nv_stx_auth::cluster_session::wire;
@@ -47,6 +52,11 @@ use super::{
 
 /// The inner operation CP-023 may name (CP-019's allowlist).
 pub(crate) const OP_SDR_RECORD: &str = "metadata.security_domain_registration.record";
+
+/// (S4.10b2-1b) The inner operation CP-023 sends BEFORE it asks the KMS: the same forward (the KMS audit index 0) and
+/// the same evidence checks, then reads only: the key's first answer (replayed), an identical record (200,
+/// `changed: false`), a different one (409 `KMS_STATE_CONFLICT`), or none (204: CP-023 may ask the KMS).
+pub(crate) const OP_SDR_CHECK: &str = "metadata.security_domain_registration.check";
 
 /// The SEAM-22 §3.19 op the relayed assertion must authorize: `RegisterSecurityDomain`.
 const OP_REGISTER: u16 = 0x0201;
@@ -334,15 +344,60 @@ impl RegisteredEvent {
     }
 }
 
-/// The answer JSON (module docs).
-pub(super) fn answer_json(sd: &SecurityDomainId, revision: u64, inserted: bool) -> Vec<u8> {
-    serde_json::json!({
-        "security_domain_id": sd.to_text(),
-        "revision": revision,
-        "inserted": inserted,
-    })
-    .to_string()
-    .into_bytes()
+/// The route's registry operation (SEAM-17), recorded in the idempotency record.
+const ROUTE_OPERATION: &str = "namespaces.keys.security_domains.register";
+
+/// The suite's text form in the route's JSON (SEAM-02 §3.11 names); `None` for a code the route does not take.
+fn suite_name(code: u32) -> Option<&'static str> {
+    (code == u32::from(nv_stx_types::repr::ENCRYPTION_AES_256_GCM)).then_some("aes-256-gcm")
+}
+
+/// The route's `SecurityDomainRegistered` JSON object for `r`, without its audit reference: `changed` is true only with
+/// the KMS audit index of a registration this request made. `None` for a record that does not render.
+pub(super) fn answer_core(
+    r: &SecurityDomainRegistration,
+    kms_audit_index: Option<u64>,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let ka = r.key_authority_ref().ok()?;
+    let mut m = serde_json::Map::new();
+    m.insert(
+        "security_domain_id".into(),
+        r.security_domain().ok()?.to_text().into(),
+    );
+    m.insert("suite".into(), suite_name(r.suite_code)?.into());
+    m.insert("suite_version".into(), r.suite_version.into());
+    m.insert(
+        "key_authority".into(),
+        serde_json::json!({
+            "authority_id": ka.authority.to_text(),
+            "custody_profile": ka.custody.id.as_str(),
+            "transport_profile": ka.transport.id.as_str(),
+        }),
+    );
+    if let Some(i) = kms_audit_index {
+        m.insert("kms_audit_index".into(), i.to_string().into());
+    }
+    m.insert("changed".into(), kms_audit_index.is_some().into());
+    Some(m)
+}
+
+/// `core` (a stored or fresh [`answer_core`] encoding) with the T1 audit row's `audit_ref`; `None` if `core` is not a
+/// JSON object or the event ID is not an `AuditEventId`.
+pub(super) fn with_audit_ref(
+    core: &[u8],
+    audit: &nv_stx_cp_019_tikv_metadata::security_domain_registration::RegistrationAudit,
+) -> Option<Vec<u8>> {
+    let mut m: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(core).ok()?;
+    let event = nv_stx_types::id::AuditEventId::from_bytes(audit.event_id).ok()?;
+    m.insert(
+        "audit_ref".into(),
+        serde_json::json!({
+            "event_id": event.to_text(),
+            "partition": audit.at.partition,
+            "commit_order": audit.at.commit_order.to_string(),
+        }),
+    );
+    serde_json::to_vec(&m).ok()
 }
 
 /// The encoded T1 `AuditRef` of the insert's audit row.
@@ -386,15 +441,36 @@ fn mint_ids() -> Option<(
     }
 }
 
+/// Which of CP-023's two inner operations a request is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Mode {
+    /// (S4.10b2-1b) [`OP_SDR_CHECK`]: before the KMS is asked; reads only.
+    Check,
+    /// [`OP_SDR_RECORD`]: after the KMS's `STATUS_OK`; the write.
+    Record,
+}
+
+/// A 200 answer with `body` and, when the answer is a registration this key made, its encoded `AuditRef`.
+fn ok_answer(body: Vec<u8>, audit_ref: Vec<u8>) -> DispatchResponse {
+    DispatchResponse {
+        status: 200,
+        body,
+        etag_revision: None,
+        audit_ref,
+    }
+}
+
 impl ProductHandler {
-    /// One forwarded registration record (module docs).
-    pub(super) fn record_security_domain(
+    /// One forwarded registration check or record (module docs).
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn security_domain(
         &self,
         id: &[u8; 16],
         request: &DispatchRequest,
+        mode: Mode,
     ) -> DispatchResponse {
         use nv_stx_cp_019_tikv_metadata::security_domain_registration::{
-            RegistrationOutcome, record_registration,
+            RegistrationCheck, RegistrationOutcome, check_registration, record_registration,
         };
         let refuse = |code: ErrorCode| {
             dispatch::problem_response(code, id).unwrap_or_else(|| {
@@ -408,7 +484,7 @@ impl ProductHandler {
             })
         };
         let refused = |r: Refusal| {
-            tracing::warn!(code = %r.code, reason = r.reason, "SCC security domain registration refused; nothing written");
+            tracing::warn!(code = %r.code, reason = r.reason, ?mode, "SCC security domain registration refused; nothing written");
             refuse(r.code)
         };
         // step 1
@@ -436,16 +512,27 @@ impl ProductHandler {
         let Some(now) = usable_time(reading, development) else {
             return refused(refusal(err::ERR_DEPENDENCY_UNAVAILABLE, "time_unqualified"));
         };
-        // steps 3 and 4
+        // step 3 (both modes: the check discloses the record only to the holder of storage's own fresh assertion)
         let source: &dyn RegistrationSource = source;
-        let record = match verify_forward(&input, source.own_leaf(), &now)
-            .and_then(|ev| registration_of(&ev, &input.scope, input.caller.principal, source, &now))
-        {
-            Ok(r) => r,
+        let evidence = match verify_forward(&input, source.own_leaf(), &now) {
+            Ok(ev) => ev,
             Err(r) => return refused(r),
         };
-        let Ok(security_domain) = record.security_domain() else {
-            return refuse(err::ERR_INTERNAL);
+        let security_domain = evidence.security_domain;
+        let suite = evidence.suite;
+        // step 4 (the record only: the check asks no KMS authority)
+        let record = match mode {
+            Mode::Check => None,
+            Mode::Record => match registration_of(
+                &evidence,
+                &input.scope,
+                input.caller.principal,
+                source,
+                &now,
+            ) {
+                Ok(r) => Some(r),
+                Err(r) => return refused(r),
+            },
         };
         // step 5
         let Some((commit, audit_event, outbox_event)) = mint_ids() else {
@@ -483,7 +570,72 @@ impl ProductHandler {
         let Some(policy_generation) = policy.get() else {
             return refuse(err::ERR_INTERNAL);
         };
+        // SEAM-20 INV-ERR-24: (S4.10b2-1b) the route's key and binding, never the key itself
+        let idem = nv_stx_cp_019_tikv_metadata::namespace_profile::ProfileIdempotency {
+            actor: input.caller.principal,
+            key_fingerprint: input.caller.fingerprint,
+            binding_digest: input.caller.digest,
+            operation: ROUTE_OPERATION.into(),
+            committed_unix_ms: i64::try_from(crate::exec::audit_s1::wall_ns() / 1_000_000)
+                .unwrap_or(i64::MAX)
+                .max(1),
+            principal_state_generation: input.caller.principal_state_generation,
+        };
+        let authority = self.authority.authority();
+        let replayed = |answer: &[u8], audit| match with_audit_ref(answer, &audit) {
+            Some(body) => {
+                tracing::info!(?mode, "SCC security domain registration: the key's first answer replayed");
+                ok_answer(body, audit_ref(input.scope, &audit))
+            }
+            None => refuse(err::ERR_INTERNAL),
+        };
+        let unchanged = |r: &SecurityDomainRegistration| {
+            match answer_core(r, None).and_then(|m| serde_json::to_vec(&m).ok()) {
+                Some(body) => ok_answer(body, Vec::new()),
+                None => refuse(err::ERR_INTERNAL),
+            }
+        };
+        let Some(record) = record else {
+            // the check (S4.10b2-1b; nv-stx3's SEAM-17 ruling Q5 (b)): only an absent record goes on to the KMS
+            return match self.rt.block_on(check_registration(
+                authority,
+                &md_scope,
+                security_domain,
+                suite,
+                &idem,
+            )) {
+                Ok(RegistrationCheck::Absent) => DispatchResponse {
+                    status: 204,
+                    body: Vec::new(),
+                    etag_revision: None,
+                    audit_ref: Vec::new(),
+                },
+                Ok(RegistrationCheck::Replayed { answer, audit }) => replayed(&answer, audit),
+                Ok(RegistrationCheck::Identical(r)) => {
+                    tracing::info!(
+                        "SCC security domain registration check: already recorded (idempotent, no KMS call)"
+                    );
+                    unchanged(&r)
+                }
+                Ok(RegistrationCheck::Conflict { revision }) => {
+                    tracing::warn!(
+                        revision,
+                        "SCC security domain registration check: a different registration is recorded; refused before the KMS"
+                    );
+                    refuse(kms::KMS_STATE_CONFLICT)
+                }
+                Err(e) => {
+                    tracing::warn!(code = %e.code(), "SCC security domain registration check refused by CP-019");
+                    refuse(e.code())
+                }
+            };
+        };
         // step 6
+        let Some(answer) = answer_core(&record, Some(input.forward.kms_audit_index))
+            .and_then(|m| serde_json::to_vec(&m).ok())
+        else {
+            return refuse(err::ERR_INTERNAL);
+        };
         let event = RegisteredEvent {
             event_id: *audit_event.as_bytes(),
             outbox_event_id: outbox_event,
@@ -499,33 +651,25 @@ impl ProductHandler {
             occurred_unix_ns: crate::exec::audit_s1::wall_ns(),
             idempotency_digest: input.caller.actor_key_digest,
         };
-        let authority = self.authority.authority();
         match self.rt.block_on(record_registration(
             authority,
             &md_scope,
             &record,
+            &idem,
+            &answer,
             move || event.draft(),
         )) {
             Ok(RegistrationOutcome::Inserted(audit)) => {
                 tracing::info!("SCC security domain registration recorded");
-                DispatchResponse {
-                    status: 200,
-                    body: answer_json(&security_domain, 1, true),
-                    etag_revision: None,
-                    audit_ref: audit_ref(input.scope, &audit),
-                }
+                replayed(&answer, audit)
             }
+            Ok(RegistrationOutcome::Replayed { answer, audit }) => replayed(&answer, audit),
             Ok(RegistrationOutcome::Identical { revision }) => {
                 tracing::info!(
                     revision,
                     "SCC security domain registration: already recorded (idempotent)"
                 );
-                DispatchResponse {
-                    status: 200,
-                    body: answer_json(&security_domain, revision, false),
-                    etag_revision: None,
-                    audit_ref: Vec::new(),
-                }
+                unchanged(&record)
             }
             Ok(RegistrationOutcome::Conflict { .. }) => refuse(kms::KMS_STATE_CONFLICT),
             Err(e) => {
