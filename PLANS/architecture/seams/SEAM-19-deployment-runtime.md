@@ -2240,6 +2240,7 @@ to it by name, and no code is derived from another seam's ordering:
 | 10 | `activation_uncertain` | yes |
 | 11 | `failed_after_boundary` | yes |
 | 12 | `reverted_uncommitted` | yes |
+| 13 | `superseded_by_loaded` | yes |
 <!-- core-upgrade-state-codes:end -->
 
 **Check name codes.** A check's code is its position in SEAM-17's plan-check partition. Read it from there: 1
@@ -2315,7 +2316,11 @@ the record, and bumps `core_generation` on `completed`.
 <!-- reconcile-table:begin -->
 | Row | States | Updater active | Reached installed | L | Gate | Events | State | DEP code | Record |
 |---|---|---|---|---|---|---|---|---|---|
-| R7 | completed, cancelled, failed_before_boundary, reverted_uncommitted, activation_uncertain, failed_after_boundary | * | * | * | * | noop | - | - | - |
+| R7 | completed, cancelled, failed_before_boundary, reverted_uncommitted, superseded_by_loaded | * | * | * | * | noop | - | - | - |
+| R8 | activation_uncertain, failed_after_boundary | * | * | to | ready | Committed | completed | - | to |
+| R8 | activation_uncertain, failed_after_boundary | * | * | to | pending | defer | - | - | - |
+| R8 | activation_uncertain, failed_after_boundary | * | * | from | * | OperatorRevert | reverted_uncommitted | - | from |
+| R8 | activation_uncertain, failed_after_boundary | * | * | to, other, unknown | * | revert | - | - | - |
 | R1 | planned, started, draining | * | * | * | * | RecheckOrDrainFailed | failed_before_boundary | DEP_UPGRADE_INTERRUPTED | - |
 | R2 | installing, restarting | yes | * | * | * | defer | - | - | - |
 | R3 | installing | no | * | to | * | UpdaterRestart, NewCoreStarted | committing | - | to |
@@ -2340,8 +2345,15 @@ the record, and bumps `core_generation` on `completed`.
   makes the running core uncertain.
 - **`activation_uncertain`** is kept for what cannot be determined: L `unknown`, or a `committing` gate that expired.
   In R6 with an expired gate, L == `to` is recorded as evidence, never as a completion.
-- **No automatic revert.** No row reverts (OD-DEP-03). `activation_uncertain` and `failed_after_boundary` leave only
-  through an explicit operator request (`OperatorRevert`).
+- **R8, self-settle (q134, XO 22 November 2026: settled by the product, no operator step; supersedes OD-DEP-03 for
+  these two states).** `activation_uncertain` and `failed_after_boundary` are not settled. The gate is this agent
+  process's own, opened when its start pass moves the record out of `committing`; a record found already in one of
+  these states had its gate in an earlier process and is expired (INV-DEP-64), so a crash loop before readiness
+  reverts. L == `to` with a ready gate completes; with a pending gate it waits; L == `from`
+  is `reverted_uncommitted` with nothing reinstalled. Anything else (`revert`) reinstalls `from_digest`'s kept artifact
+  as a new `started` record (`to_digest` = the old `from_digest`) through the updater; the restart after it settles the
+  old record under the L == `from` row. When that artifact is gone, a loaded core that verifies as an accepted signed
+  core settles the record `superseded_by_loaded` (key 11 = L); otherwise it stays unsettled with its DEP code.
 
 #### 3.18.3 The updater step journal
 

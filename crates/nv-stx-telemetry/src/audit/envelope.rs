@@ -340,6 +340,7 @@ const DETAILS: Shape = Shape {
         (kinds::EXT_TENANT_INSTALLATION_DISABLED, &LEAF),
         (kinds::DEP_UPGRADE_PLANNED, &MGT_MEMBER),
         (kinds::DEP_UPGRADE_STARTED, &MGT_MEMBER),
+        (kinds::DEP_UPGRADE_SETTLED, &MGT_MEMBER),
         (kinds::DEV_OS_ACTION_RECONCILED, &MGT_MEMBER),
         (kinds::MGT_CLAIM_RENEWED, &MGT_MEMBER),
         (kinds::MGT_LOCAL_ONLY_REFUSED, &MGT_MEMBER),
@@ -492,6 +493,7 @@ fn member_number(d: &Details) -> u32 {
         Details::ExtTenantInstallationDisabled(_) => kinds::EXT_TENANT_INSTALLATION_DISABLED,
         Details::DepUpgradePlanned(_) => kinds::DEP_UPGRADE_PLANNED,
         Details::DepUpgradeStarted(_) => kinds::DEP_UPGRADE_STARTED,
+        Details::DepUpgradeSettled(_) => kinds::DEP_UPGRADE_SETTLED,
         Details::DevOsActionReconciled(_) => kinds::DEV_OS_ACTION_RECONCILED,
         Details::MgtClaimRenewed(_) => kinds::MGT_CLAIM_RENEWED,
         Details::MgtLocalOnlyRefused(_) => kinds::MGT_LOCAL_ONLY_REFUSED,
@@ -1414,7 +1416,7 @@ fn mgt_dev_fault_ok(m: &proto::MgtDevFault) -> Result<(), AuditCodecError> {
     }
 }
 
-/// The fields `dep.upgrade.planned` and `dep.upgrade.started` share: the common block, the 16-byte `OperationId` and
+/// The fields `dep.upgrade.planned`, `dep.upgrade.started` and `dep.upgrade.settled` share: the common block, the 16-byte `OperationId` and
 /// the two 32-byte digests (`from_digest` all zero is the bootstrap's unknown loaded core).
 fn upgrade_ok(
     common: Option<&proto::MgtCommon>,
@@ -1459,6 +1461,17 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             &m.from_digest,
             &m.to_digest,
         ),
+        // q134: settled into 7 completed, 12 reverted_uncommitted or 13 superseded_by_loaded, with the loaded core
+        Details::DepUpgradeSettled(m) => {
+            upgrade_ok(
+                m.common.as_ref(),
+                &m.upgrade_id,
+                &m.from_digest,
+                &m.to_digest,
+            )?;
+            ensure(matches!(m.state, 7 | 12 | 13), "details.state")?;
+            ensure(m.loaded_digest.len() == 32, "details.loaded_digest")
+        }
         // S2.12, per SEAM-17 §3.18.7: the session, the action, the command and the body's digest, never the body
         Details::DevOsActionReconciled(m) => {
             common_ok(m.common.as_ref())?;

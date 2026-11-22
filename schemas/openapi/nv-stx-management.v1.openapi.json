@@ -2498,14 +2498,19 @@
         "type": "object"
       },
       "ObservabilityAlertsView": {
-        "description": "This node's built-in alerts (nv-stx-mgmt-api observability::AlertsView; S4.22 S6): AuditReserveLow, AuditExportLag and TelemetryCoverageIncomplete, in that order. not_evaluated is a rule this node does not evaluate yet and is never reported as ok; its since is null. since is RFC 3339 UTC with milliseconds, the first evaluation this agent process made in the current state (display time only)",
+        "description": "This node's built-in alerts (nv-stx-mgmt-api observability::AlertsView; S4.22 S6): AuditReserveLow, AuditExportLag, TelemetryCoverageIncomplete and CoreUpgradeArtifactMissing (q134: a core upgrade's from_digest artifact is missing, the detail names its digest only), in that order. not_evaluated is a rule this node does not evaluate yet and is never reported as ok; its since is null. since is RFC 3339 UTC with milliseconds, the first evaluation this agent process made in the current state (display time only)",
         "properties": {
           "alerts": {
             "items": {
               "properties": {
                 "detail": { "type": "string" },
                 "name": {
-                  "enum": ["AuditReserveLow", "AuditExportLag", "TelemetryCoverageIncomplete"],
+                  "enum": [
+                    "AuditReserveLow",
+                    "AuditExportLag",
+                    "TelemetryCoverageIncomplete",
+                    "CoreUpgradeArtifactMissing"
+                  ],
                   "type": "string"
                 },
                 "since": { "type": ["string", "null"] },
@@ -2514,7 +2519,7 @@
               "required": ["name", "state", "since", "detail"],
               "type": "object"
             },
-            "maxItems": 3,
+            "maxItems": 4,
             "type": "array"
           }
         },
@@ -4929,7 +4934,8 @@
               "failed_before_boundary",
               "activation_uncertain",
               "failed_after_boundary",
-              "reverted_uncommitted"
+              "reverted_uncommitted",
+              "superseded_by_loaded"
             ],
             "type": "string"
           },
@@ -9551,7 +9557,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "This node's built-in alerts (S4.22 S6; SEAM-17 §3.12 Observability row, the system /alerts; SEAM-18 §3.29 Alerts row, ruling Q7: readable here only in DEV-3, with no delivery and no rule configuration). Always the three rules AuditReserveLow, AuditExportLag and TelemetryCoverageIncomplete, in that order, each with state firing, ok or not_evaluated, since and detail. AuditReserveLow is evaluated at request time from the host journal's audit-share tier (SEAM-18 §3.9, nv_stx_telemetry::audit::reserve::tier_of): firing at warn (free at most 25 %), mutation-floor or recovery-floor, ok at normal, and not_evaluated when the journal reports no tier. AuditExportLag and TelemetryCoverageIncomplete are not_evaluated (R2 delivery and coverage reporting are later stages), never ok. since is the first evaluation this agent process made in the current state (so at the latest the agent's start), null while not_evaluated. No query parameters (any query is 422 MGT_FIELD_INVALID). Needs an unrestricted node.admin session (401, 403)",
+        "summary": "This node's built-in alerts (S4.22 S6; SEAM-17 §3.12 Observability row, the system /alerts; SEAM-18 §3.29 Alerts row, ruling Q7: readable here only in DEV-3, with no delivery and no rule configuration). Always the four rules AuditReserveLow, AuditExportLag, TelemetryCoverageIncomplete and CoreUpgradeArtifactMissing, in that order, each with state firing, ok or not_evaluated, since and detail. AuditReserveLow is evaluated at request time from the host journal's audit-share tier (SEAM-18 §3.9, nv_stx_telemetry::audit::reserve::tier_of): firing at warn (free at most 25 %), mutation-floor or recovery-floor, ok at normal, and not_evaluated when the journal reports no tier. AuditExportLag and TelemetryCoverageIncomplete are not_evaluated (R2 delivery and coverage reporting are later stages), never ok. CoreUpgradeArtifactMissing (q134) is evaluated at request time from the host journal's core-upgrade records: firing, naming the missing core artifact's digest only, while the newest core upgrade settled superseded_by_loaded or an activation_uncertain or failed_after_boundary upgrade cannot be reverted, ok otherwise. since is the first evaluation this agent process made in the current state (so at the latest the agent's start), null while not_evaluated. No query parameters (any query is 422 MGT_FIELD_INVALID). Needs an unrestricted node.admin session (401, 403)",
         "x-nv-stx-action": "mgmt:system.observability.alerts.list",
         "x-nv-stx-authority": ["node"],
         "x-nv-stx-channel-delegable": false,
