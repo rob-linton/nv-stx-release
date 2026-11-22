@@ -2,6 +2,9 @@
 //! `GET /v1/system/upgrades/{id}` (`crate::mgmt::upgrades`) over a real packages store and host journal, with the plan
 //! and restart facts from a test double (`crate::upgrade::reconcile::tests::Facts`; the product has no source yet).
 //! A restart is a new host over the same directory, reconciled at start as `lifecycle::serve` does.
+//! `settle`: q134's self-settle of an upgrade left after the boundary.
+
+mod settle;
 
 use nv_stx_config::upgrade_record as urec;
 use nv_stx_console_proto::action_groups::ActionGroup;

@@ -34,10 +34,21 @@
 //!   reprovision record. The 202 names the upgrade, so `accepted_async` is set.
 //! - A refusal, a failing check journalled `failed_before_boundary` included, writes no event; a refused (non-root)
 //!   peer keeps its `dev.mode.refused` record (`unrouted`), as the reprovision route's.
+//!
+//! The agent's self-settle (q134, XO 22 Nov: settled by the product, no operator step; [`Asker::Agent`]): actor the
+//! system `agent`, origin `local_socket` (the card's own start-up reconcile, no request), no request ID.
+//! - The revert it starts is a new `0x8041` `started` record (`to_digest` = the settling upgrade's `from_digest`) with
+//!   one `dep.upgrade.started` event in its batch, action 78 and operation `system.upgrades.start`, as a route's start.
+//! - Each record that settles an `activation_uncertain` or `failed_after_boundary` upgrade (`completed`,
+//!   `reverted_uncommitted`, `superseded_by_loaded`) is journalled with one `dep.upgrade.settled` event (0x000A000D)
+//!   in its batch: action [`ACTION_UPGRADES_SETTLE`] (`agent.upgrade.settle`), details the upgrade, its digests, the
+//!   state code it settled into and the loaded digest. Both numbers are the XO register's (23 November 2026).
 
 use nv_stx_config::devmode::NodeMode;
 use nv_stx_config::upgrade_record::{CoreUpgradeRecord, Drain, StateCode};
-use nv_stx_telemetry::audit::kinds::{DEP_UPGRADE_PLANNED, DEP_UPGRADE_STARTED};
+use nv_stx_telemetry::audit::kinds::{
+    DEP_UPGRADE_PLANNED, DEP_UPGRADE_SETTLED, DEP_UPGRADE_STARTED,
+};
 use nv_stx_telemetry::audit::proto::{
     self, AuditEvent, TelemetryScope, actor::Actor as ActorForm, audit_details::Details,
     audit_outcome::Outcome, audit_source::Source, mode_stamp::Mode,
@@ -64,6 +75,13 @@ pub(crate) const ACTION_SERVICE_UPGRADES_CREATE: u32 = 85;
 /// `action` of a native-dependency service upgrade's `dep.upgrade.started`: MGT audit_code 86,
 /// `system.service_upgrades.start`.
 pub(crate) const ACTION_SERVICE_UPGRADES_START: u32 = 86;
+/// `action` of `dep.upgrade.settled` (`DEP_UPGRADE_SETTLED`, 0x000A000D): MGT audit_code 160, `agent.upgrade.settle`,
+/// from the XO register, 23 November 2026 (not a route-registry row: no request asks for it).
+pub(crate) const ACTION_UPGRADES_SETTLE: u32 = 160;
+/// The self-settle's operation name (`details.common.operation_name`).
+const SETTLE_OPERATION: &str = "agent.upgrade.settle";
+/// The system actor of the agent's own self-settle.
+const AGENT_ACTOR: &str = "agent";
 /// The target's `resource_kind` of a service upgrade (SEAM-17 §3.12, `service_upgrade`).
 pub(crate) const SERVICE_RESOURCE_KIND: &str = "service_upgrade";
 /// The local verb's operation name (`details.common.operation_name`).
@@ -99,6 +117,8 @@ pub(crate) enum Asker<'a> {
     Route(&'a UpgradeActor),
     /// `POST /local/v1/core/update` on `agent.admin.local`: node-root (uid 0) with the peer's `gid` and `pid`.
     LocalRoot { gid: u32, pid: u32 },
+    /// The agent itself: its self-settle's revert start (q134, XO 22 Nov: settled by the product, no operator step).
+    Agent,
 }
 
 /// The kind, action and operation name of `record`'s state as `by` asked for it: a route's `planned` or `started`, or
@@ -121,6 +141,12 @@ fn step(record: &CoreUpgradeRecord, by: Asker<'_>) -> Option<(u32, u32, &'static
             ACTION_LOCAL_CORE_UPDATE,
             LOCAL_OPERATION,
         )),
+        // the self-revert's start: a start like the route's (coordinator ruling, 23 November 2026)
+        (Asker::Agent, StateCode::Started) => Some((
+            DEP_UPGRADE_STARTED,
+            ACTION_UPGRADES_START,
+            "system.upgrades.start",
+        )),
         _ => None,
     }
 }
@@ -139,6 +165,8 @@ struct Facts {
     /// A `started` event (`dep.upgrade.started`), else `planned`.
     started: bool,
     drain_required: bool,
+    /// A `dep.upgrade.settled` event: the `0x8041` state code settled into and the loaded digest.
+    settled: Option<(u32, [u8; 32])>,
 }
 
 /// The event of `by` journalling `record` (its state `planned` or `started`) on `node` at `occurred_unix_ns` in `mode`,
@@ -162,6 +190,7 @@ pub(crate) fn event(
         to_digest: record.to_digest,
         started: record.state == StateCode::Started,
         drain_required: matches!(record.drain, Drain::Required { .. }),
+        settled: None,
     };
     Some(build(event_id, node, occurred_unix_ns, by, &f, mode))
 }
@@ -218,6 +247,7 @@ pub(crate) fn service_event(
         to_digest,
         started,
         drain_required: false,
+        settled: None,
     };
     build(event_id, node, occurred_unix_ns, Asker::Route(by), &f, mode)
 }
@@ -274,7 +304,8 @@ fn build(
                 origin: Origin::Channel,
                 ..
             }) => proto::MgtOrigin::ConsoleChannel,
-            Asker::LocalRoot { .. } => proto::MgtOrigin::LocalSocket,
+            // the agent's own self-settle runs on the card, for no request: the local origin
+            Asker::LocalRoot { .. } | Asker::Agent => proto::MgtOrigin::LocalSocket,
         } as i32,
         operation_name: operation.into(),
         route_registry_version: 1,
@@ -283,7 +314,16 @@ fn build(
         accepted_async: started,
     };
     let upgrade_id = f.upgrade_id.to_vec();
-    let details = if started {
+    let details = if let Some((state, loaded)) = f.settled {
+        Details::DepUpgradeSettled(proto::DepUpgradeSettled {
+            common: Some(common),
+            upgrade_id: upgrade_id.clone(),
+            from_digest: f.from_digest.to_vec(),
+            to_digest: f.to_digest.to_vec(),
+            state,
+            loaded_digest: loaded.to_vec(),
+        })
+    } else if started {
         Details::DepUpgradeStarted(proto::DepUpgradeStarted {
             common: Some(common),
             upgrade_id: upgrade_id.clone(),
@@ -345,6 +385,9 @@ fn build(
                     pid,
                     ..Default::default()
                 }),
+                Asker::Agent => ActorForm::System(proto::SystemActor {
+                    service: AGENT_ACTOR.into(),
+                }),
             }),
         }),
         target: Some(proto::AuditTarget {
@@ -359,7 +402,7 @@ fn build(
         // the local socket mints no request ID for a success (as the reprovision record)
         request_id: match by {
             Asker::Route(r) => r.request.as_bytes().to_vec(),
-            Asker::LocalRoot { .. } => Vec::new(),
+            Asker::LocalRoot { .. } | Asker::Agent => Vec::new(),
         },
         operation_id: upgrade_id,
         claim_class: proto::ClaimClass::RuntimeObserved as i32,
@@ -369,6 +412,68 @@ fn build(
         }),
         ..Default::default()
     }
+}
+
+/// The `dep.upgrade.settled` event of the agent's self-settle that journalled `record` (its state `completed`,
+/// `reverted_uncommitted` or `superseded_by_loaded`, with its loaded digest), unencoded; `None` for any other record.
+/// q134 (XO 22 Nov): settled by the product, no operator step.
+pub(crate) fn settled_event(
+    event_id: [u8; 16],
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    record: &CoreUpgradeRecord,
+    mode: ModeState,
+) -> Option<AuditEvent> {
+    if !matches!(
+        record.state,
+        StateCode::Completed | StateCode::RevertedUncommitted | StateCode::SupersededByLoaded
+    ) {
+        return None;
+    }
+    let f = Facts {
+        kind_code: DEP_UPGRADE_SETTLED,
+        action: ACTION_UPGRADES_SETTLE,
+        operation: SETTLE_OPERATION,
+        resource_kind: RESOURCE_KIND,
+        upgrade_id: *record.upgrade_id.as_bytes(),
+        from_digest: record.from_digest,
+        to_digest: record.to_digest,
+        started: false,
+        drain_required: false,
+        settled: Some((
+            u32::from(record.state.code()),
+            record.loaded_digest_after_restart?,
+        )),
+    };
+    Some(build(
+        event_id,
+        node,
+        occurred_unix_ns,
+        Asker::Agent,
+        &f,
+        mode,
+    ))
+}
+
+/// The journal record of [`settled_event`], under a fresh event ID.
+///
+/// # Errors
+/// [`CoreAuditError`]: no ID from the CSPRNG, a record that settles nothing, or an event the codec refuses.
+pub(crate) fn settled_audit_record(
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    record: &CoreUpgradeRecord,
+    mode: ModeState,
+) -> Result<(u16, u16, Vec<u8>), CoreAuditError> {
+    let id = AuditEventId::generate(&mut OsEntropy(aws_lc_rs::rand::SystemRandom::new()))
+        .map_err(|_| CoreAuditError::Entropy)?;
+    let ev = settled_event(*id.as_bytes(), node, occurred_unix_ns, record, mode).ok_or(
+        CoreAuditError::Codec(AuditCodecError::Invalid("settled state")),
+    )?;
+    let bytes = encode(&ev).map_err(CoreAuditError::Codec)?;
+    let version = u16::try_from(SCHEMA_VERSION)
+        .map_err(|_| CoreAuditError::Codec(AuditCodecError::Invalid("schema_version")))?;
+    Ok((AUDIT_RECORD, version, bytes))
 }
 
 /// The journal record (`0x0100`, schema version, the event's exact SEAM-18 bytes) of [`event`], under a fresh event
