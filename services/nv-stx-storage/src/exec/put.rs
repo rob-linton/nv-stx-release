@@ -2180,6 +2180,26 @@ impl PublishGate for RerunGate<'_> {
 }
 
 impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
+    /// S6.29: the records this PUT's synchronous publication has: its receipts, plus the held record when one is still
+    /// to be written and `flush_deferred` will add its receipt, i.e. unless the body is inline (its record is only the
+    /// commit mark, never a receipt of the body; `flush_deferred`'s own `inline` condition). Before and after that
+    /// flush the answer is the same, so the D36 fold choice and the chunk plan both read it. Built in every feature
+    /// set: its callers are (the zero-provider `--no-default-features` build, CT-WS-60).
+    fn publish_records(&self) -> usize {
+        let receipts = self.ready.as_ref().map_or(0, |r| r.receipts().len());
+        let inline = self.ready.as_ref().is_some_and(|r| r.inline().is_some());
+        receipts.saturating_add(usize::from(self.holds_deferred() && !inline))
+    }
+
+    /// Whether a held record is still to be written (BENCH ARM (A) 1-sync only; always `false` otherwise, and always
+    /// `false` without `data-path`, which has no held record).
+    fn holds_deferred(&self) -> bool {
+        #[cfg(feature = "data-path")]
+        return self.deferred.is_some();
+        #[cfg(not(feature = "data-path"))]
+        false
+    }
+
     /// S6.23 A2: whether this PUT's commit time is a raw TSO stamp: exactly when option (A) is configured, whose route
     /// takes every commit time from `route_put::ordered_at_ns` (a one-sync PUT's view TSO, a two-sync PUT's fresh one).
     fn tso_ordered(&self) -> bool {
@@ -3205,24 +3225,6 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     #[cfg(feature = "data-path")]
     fn chained(&self) -> bool {
         !self.chain_ids.is_empty() && self.deferred.as_ref().is_some_and(|d| d.chain().is_some())
-    }
-
-    /// S6.29: the records this PUT's synchronous publication has: its receipts, plus the held record when one is still
-    /// to be written and [`Self::flush_deferred`] will add its receipt, i.e. unless the body is inline (its record is
-    /// only the commit mark, never a receipt of the body; `flush_deferred`'s own `inline` condition). Before and after
-    /// that flush the answer is the same, so the D36 fold choice and the chunk plan both read it.
-    fn publish_records(&self) -> usize {
-        let receipts = self.ready.as_ref().map_or(0, |r| r.receipts().len());
-        let inline = self.ready.as_ref().is_some_and(|r| r.inline().is_some());
-        receipts.saturating_add(usize::from(self.holds_deferred() && !inline))
-    }
-
-    /// Whether a held record is still to be written (BENCH ARM (A) 1-sync only; always `false` otherwise).
-    fn holds_deferred(&self) -> bool {
-        #[cfg(feature = "data-path")]
-        return self.deferred.is_some();
-        #[cfg(not(feature = "data-path"))]
-        false
     }
 
     /// Option (A) 1-sync: writes the held record, with `meta` as its OBJECT_META (the early path) or plain
