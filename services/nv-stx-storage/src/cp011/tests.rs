@@ -550,3 +550,150 @@ fn s418_t51b_c3_an_export_read_context_is_refused_on_the_put_and_delete_paths() 
         "the request context's DELETE is not refused for its context"
     );
 }
+
+/// S4.10b2-2 (nv-stx7's SEAM-15 ruling Q2 (c)): a PUT whose `IssueDekBatch` the KMS refused reads the refused domain's
+/// SecurityDomainRegistration `0xC3` under its own object-io scope ([`registration_revision`]) and reports it
+/// ([`report_issue_refusal`]). ALLOW (the error): a refused domain this namespace registered gives ONE ERROR line with
+/// the namespace, the security domain, the record's revision, the KMS status and code and the PUT's answer status, and no
+/// key material. DENY (no error): an unregistered domain, and another namespace's registration of the same domain, give
+/// no line at all.
+#[test]
+fn s410b22_a_refused_issue_for_a_registered_domain_logs_an_error_and_an_unregistered_one_does_not()
+{
+    use crate::exec::audit_sealer::run_tests::{Mem, block_on};
+    use nv_stx_metadata::authority::{
+        NamespaceKey as _, Record as _, SecurityDomainRegistrationKey,
+    };
+    use nv_stx_metadata::records::security_domain_registration::SecurityDomainRegistration;
+    #[derive(Clone, Default)]
+    struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl crate::log::LineSink for Buf {
+        fn write_line(&self, line: &[u8]) {
+            if let Ok(mut b) = self.0.lock() {
+                b.extend_from_slice(line);
+            }
+        }
+    }
+    let registered: nv_stx_types::id::SecurityDomainId = tid(0x0F);
+    let unregistered: nv_stx_types::id::SecurityDomainId = tid(0x1F);
+    let md = Mem::default();
+    // the 0xC3 row as CP-019's writer stores it (revision 3 in the body), under this namespace's key
+    let row = SecurityDomainRegistration {
+        security_domain_id: registered.as_bytes().to_vec(),
+        suite_code: 0x0202,
+        suite_version: 1,
+        key_authority: Some(
+            nv_stx_metadata::records::namespace_security_profile::KeyAuthorityRefBody {
+                authority: vec![0x62; 16],
+                custody: Some(
+                    nv_stx_metadata::records::namespace_security_profile::ProfileRefBody {
+                        id: "kms-custody-dedicated-dpu".into(),
+                        version: 1,
+                    },
+                ),
+                transport: Some(
+                    nv_stx_metadata::records::namespace_security_profile::ProfileRefBody {
+                        id: "hybrid-kms".into(),
+                        version: 1,
+                    },
+                ),
+            },
+        ),
+        kms_member_id: vec![0x6D; 16],
+        registered_by: vec![0x5A; 16],
+        registered_at_ms: 1_800_000_000_000,
+        revision: 3,
+    };
+    let mut body = Vec::new();
+    row.encode_body(&mut body).unwrap();
+    let key = SecurityDomainRegistrationKey {
+        security_domain: registered,
+    }
+    .encode_in(&scope())
+    .unwrap();
+    md.rows.lock().unwrap().insert(key, (1, body));
+    let gcm = encrypted(SUITE);
+    assert_eq!(
+        block_on(registration_revision(&md, &gcm, registered)).unwrap(),
+        Some(3)
+    );
+    assert_eq!(
+        block_on(registration_revision(&md, &gcm, unregistered)).unwrap(),
+        None
+    );
+    // another namespace's context finds no registration of the same domain
+    let other_ns = NamespaceScope {
+        tenant: scope().tenant,
+        namespace: tid(0x7E),
+    };
+    let foreign = ctx_for(
+        other_ns,
+        BucketEncryptionSummary {
+            id: tid(0x0E),
+            mode: EncryptionSummary::encrypted(SUITE).unwrap(),
+            security_domain: registered,
+        },
+    );
+    assert_eq!(
+        block_on(registration_revision(&md, &foreign, registered)).unwrap(),
+        None
+    );
+    let refusal = |sd| IssueRefusal {
+        security_domain: sd,
+        status: KeyStatus::KeyUnavailable,
+        error_code: 0x0F_0007,
+    };
+    let lines = |sd, c: &RequestContext| {
+        let buf = Buf::default();
+        let sub = crate::log::subscriber(buf.clone(), tracing_subscriber::EnvFilter::new("info"));
+        let revision = block_on(registration_revision(&md, c, sd)).map_err(|e| e.code());
+        tracing::subscriber::with_default(sub, || {
+            tracing::callsite::rebuild_interest_cache();
+            report_issue_refusal(
+                &refusal(sd),
+                c.scope(),
+                revision,
+                nv_stx_rpc::status::RpcStatus::Failed,
+            );
+        });
+        String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
+    };
+    // ALLOW: the registered domain's refusal is one ERROR naming what the ruling asks
+    let text = lines(registered, &gcm);
+    let got: Vec<&str> = text.lines().collect();
+    assert_eq!(got.len(), 1, "{text}");
+    let r: serde_json::Value = serde_json::from_str(got[0]).unwrap();
+    assert_eq!(r["sev"], "ERROR", "{text}");
+    let f = &r["f"];
+    assert_eq!(f["site"], "cp011.issue_dek_batch", "{text}");
+    assert_eq!(f["security_domain"], registered.to_text(), "{text}");
+    assert_eq!(f["namespace"], scope().namespace.to_text(), "{text}");
+    assert_eq!(f["record_revision"], 3, "{text}");
+    assert_eq!(f["kms_status"], KeyStatus::KeyUnavailable.name(), "{text}");
+    assert_eq!(
+        f["status"],
+        nv_stx_rpc::status::RpcStatus::Failed.name(),
+        "{text}"
+    );
+    // DENY: no line for an unregistered domain, nor for another namespace's view of the registered one
+    assert_eq!(lines(unregistered, &gcm), "", "an unregistered domain");
+    assert_eq!(lines(registered, &foreign), "", "another namespace");
+}
+
+/// S4.10b2-2: only a KMS refusal is left for the registration check. DENY (no note): a PUT whose KMS cannot be reached
+/// fails closed with its note empty. The ALLOW half (a refused batch leaves its note) needs a KMS that answers; the
+/// note's reader is the test above.
+#[test]
+fn s410b22_an_unreachable_kms_leaves_no_refusal_note() {
+    let keys = unreachable_keys("issue-note");
+    let gcm = encrypted(SUITE);
+    let mut sealer = Cp011Sealer::new(keys, &gcm, 1).unwrap();
+    let note = sealer.refusal_note();
+    let mut h = header(8);
+    let mut buf = [0u8; 8];
+    assert_eq!(
+        sealer.seal(&mut h, &mut buf).unwrap_err().code(),
+        err::ERR_DEPENDENCY_UNAVAILABLE
+    );
+    assert_eq!(*note.lock().unwrap(), None);
+}

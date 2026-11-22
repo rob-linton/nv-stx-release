@@ -301,6 +301,9 @@ pub const BUILTIN_CP010_CODEC: ReprTag = ReprTag {
 /// namespace-default route admits it and storage re-checks it against its build. Its package and release IDs are fixed
 /// CSPRNG draws (never derived from a name); its digest is the SHA-256 of the text "nv-stx built-in CP-011 software
 /// AES-256-GCM, linked as an rlib until OD-EXT-03", a sentinel until the provider ships as a package with a manifest.
+/// (S4.10b2-2, nv-stx's Q4 (a), (b)) The package and release IDs are fresh draws, not [`BUILTIN_CP010_PROVIDER`]'s, and
+/// the sentinel's text differs from CP-010's, so its digest does too: no field of one built-in reference can stand for
+/// the other's (CP-019's encryption tests check all three, and recompute the digest from the text).
 #[allow(
     clippy::panic,
     reason = "const evaluation: a zero ID is a compile error, never a runtime panic"

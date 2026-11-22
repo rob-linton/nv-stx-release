@@ -58,7 +58,9 @@
 //! gets, each pinned to one exact key built from the verified scope: its own tenant's TenantRecord `0x01` and its own
 //! actor's Principal `0x04` under that tenant. No other administrative family or key, no range read, no write.
 //! (S4.7) It also gets and range-reads its own namespace's NamespaceRoleBinding `0x43` rows, read only, for a member's
-//! `namespace.key-admin` grant; no write or delete of them.
+//! `namespace.key-admin` grant; no write or delete of them. (S4.10b2-2) It also point-gets its own namespace's
+//! SecurityDomainRegistration `0xC3` row by exact key (the selected default's security domain): no write, delete or
+//! range read of `0xC3`, and no other namespace's.
 //!
 //! (S4.20 slice 1; SEAM-03 owner nv-stx5's ruling Q2) [`ScopePurpose::LbAdapter`], the scope of the LB adapter's one
 //! write (`AppendMeterCheckpoint`, built only by `MetadataScope::for_lb_meter_append`), reaches outbox partition 0
@@ -1230,6 +1232,9 @@ pub fn family_admitted(
             (FAMILY_NAMESPACE_SECURITY_PROFILE, Get | Scan | Put)
                 // (S4.7) the namespace's own role bindings, read only: a member's namespace.key-admin grant
                 | (FAMILY_NAMESPACE_ROLE_BINDING, Get | Scan)
+                // (S4.10b2-2) the selected default's own SecurityDomainRegistration, by exact key (`profile_key`):
+                // read only, no range read; the write stays purpose 59's alone
+                | (FAMILY_SECURITY_DOMAIN_REGISTRATION, Get)
                 | (FAMILY_IDEMPOTENCY, Get | Put)
                 | (FAMILY_OUTBOX_EVENT, Put)
                 | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
@@ -2512,6 +2517,11 @@ impl ScopeGate {
         let ok = match family {
             FAMILY_NAMESPACE_SECURITY_PROFILE => {
                 self.purpose == ScopePurpose::NamespaceProfileAdmin
+            }
+            // SEAM-03 INV-MD-02: (S4.10b2-2) the profile update's one 0xC3 read: an exact key, a 16-byte security
+            // domain under the scope's own namespace header (pinned by `own_key`), never a prefix
+            FAMILY_SECURITY_DOMAIN_REGISTRATION => {
+                self.purpose == ScopePurpose::NamespaceProfileAdmin && tail.len() == 16
             }
             // SEAM-03 INV-MD-02: (S4.18 B4) BackupRecord kind 0x01 (BackupPolicy) only: never coverage 0x0C or a
             // key-dependency 0x0B row, which the kernel's acceptance alone writes (SEAM-24 INV-BAK-28)

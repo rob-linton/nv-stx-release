@@ -1005,3 +1005,81 @@ fn s410b_the_openapi_publishes_the_built_in_cp011_ref_the_patch_accepts() {
         assert_eq!(f.seen.borrow().len(), 1, "forwarded once");
     }
 }
+
+/// S4.10b2-2: the selected body without its optional `key_authority` (CP-019 fills it from the registration).
+fn encryption_body_unbound(sd: &str) -> String {
+    let p = nv_stx_types::profile::BUILTIN_CP011_PROVIDER;
+    format!(
+        r#"{{"encryption_default":{{"kind":"selected","provider":{{"package":"{}","release":"{}","release_digest":"{}"}},"suite":"aes-256-gcm","suite_version":1,"security_domain_id":"{sd}"}}}}"#,
+        p.package, p.release, p.release_digest
+    )
+}
+
+/// S4.10b2-2 ALLOW: a selected body without `key_authority` is forwarded once, as the fixture's default with no key
+/// authority (field 7 absent, every other field byte for byte), which CP-019's codec accepts; the settings and their
+/// digest are CP-023's own (the empty settings and `BUILTIN_CP011_SETTINGS_DIGEST`), never the body's. DENY, nothing
+/// forwarded: a present key authority that is malformed (each part), and (nv-stx's Q4 (d)) a body naming settings or a
+/// settings digest, with or without a key authority.
+#[test]
+fn s410b22_an_absent_key_authority_is_forwarded_and_a_malformed_one_refused() {
+    let f = Fwd::new(1);
+    let r = update_k(
+        &request(&encryption_body_unbound(SD), Some(1)),
+        &Authz(Ok(())),
+        &f,
+    );
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let seen = f.seen.borrow();
+    assert_eq!(seen.len(), 1, "forwarded once");
+    let d = decode_encryption_default(&seen[0].body).unwrap();
+    assert_eq!(d.key_authority, None);
+    let mut want = decode_encryption_default(&update_encryption_fixture()).unwrap();
+    want.key_authority = None;
+    assert_eq!(d, want);
+    assert!(d.settings.is_empty());
+    assert_eq!(
+        d.settings_digest,
+        nv_stx_types::profile::BUILTIN_CP011_SETTINGS_DIGEST.to_vec()
+    );
+    drop(seen);
+    let builtin = nv_stx_types::profile::BUILTIN_CP011_PROVIDER;
+    let bound = encryption_body(&builtin, "aes-256-gcm", 1, SD);
+    let unbound = encryption_body_unbound(SD);
+    let with_settings_digest = |b: &str| {
+        b.replace(
+            r#""security_domain_id""#,
+            &format!(
+                r#""settings_digest":"{}","security_domain_id""#,
+                "5e".repeat(32)
+            ),
+        )
+    };
+    let with_settings = |b: &str| {
+        b.replace(
+            r#""security_domain_id""#,
+            r#""settings":"","security_domain_id""#,
+        )
+    };
+    let cases = [
+        bound.replace(KA, "ka_0"),
+        bound.replace(KA, &format!("ka_{}", "0".repeat(26))),
+        bound.replace("hybrid-kms-tls", "Hybrid"),
+        bound.replace(r#","transport":{"id":"hybrid-kms-tls","version":1}"#, ""),
+        bound.replace(r#""key_authority":{"#, r#""key_authority":{"x":1,"#),
+        with_settings_digest(&bound),
+        with_settings_digest(&unbound),
+        with_settings(&bound),
+        with_settings(&unbound),
+    ];
+    for body in cases {
+        let f = Fwd::new(1);
+        let r = update_k(&request(&body, Some(1)), &Authz(Ok(())), &f);
+        assert_eq!(
+            detail_code(&r),
+            nv_stx_errors::mgt::MGT_FIELD_INVALID.to_string(),
+            "{body}"
+        );
+        assert!(f.seen.borrow().is_empty(), "{body}: forwarded");
+        assert_eq!(*f.highest.borrow(), 1, "{body}: committed");
+    }
+}

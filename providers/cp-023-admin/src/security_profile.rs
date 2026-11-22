@@ -20,7 +20,11 @@
 //!    provider is compared with the release of CP-011 the host links statically: any other is `EXT_PROVIDER_MISSING`,
 //!    another suite `ERR_UNSUPPORTED`, a missing or zero security domain `MGT_FIELD_INVALID`, nothing forwarded;
 //!    CP-019's writer and storage (against its build) check it again. CP-011 takes no settings: the default carries
-//!    none, with their digest. Registering the security domain with the KMS is not done here.
+//!    none, with their digest (CP-023 sets both itself; a body naming either is `MGT_FIELD_INVALID`). (S4.10b2-2)
+//!    `key_authority` is optional and, when present, checked in its text forms: CP-019 binds the default to the
+//!    security domain's SecurityDomainRegistration `0xC3` in the write's transaction (no registration
+//!    `ERR_FAILED_PREREQUISITE`; a key authority or suite other than the registration's `MGT_FIELD_INVALID` naming the
+//!    field; an absent key authority filled from it). CP-023 never reads TiKV, so the binding is CP-019's.
 //!    (S4.8 task 3; owner rulings R1-R2, 19 November 2026) An optional `compression_default` names the namespace's
 //!    compression default for buckets created afterwards: `{"kind": "none"}`, or `{"kind": "selected", "provider":
 //!    {"package", "release", "release_digest"}, "codec": "lz4", "codec_version": 3}` (the SEAM-02 `ProviderRef` and
@@ -116,7 +120,7 @@ struct UpdateBody {
 }
 
 /// (S4.10b) `{"kind": "none"}`, or `{"kind": "selected", "provider": {...}, "suite": "aes-256-gcm", "suite_version": 1,
-/// "key_authority": {...}, "security_domain_id": "sd_..."}`.
+/// "key_authority": {...}, "security_domain_id": "sd_..."}`; (S4.10b2-2) `key_authority` optional.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DefaultBody {
@@ -240,9 +244,9 @@ fn provider_of(p: &ProviderBody) -> Result<ProviderRef, ErrorCode> {
 const SUITE_AES_256_GCM: &str = "aes-256-gcm";
 
 /// (S4.10b; the owners' M2 met by S4.10a's `0xC1` row) The encryption default the body names, as SEAM-03's
-/// `EncryptionDefaultBody`. A selected default names the provider release, the suite and its version, the key authority
-/// and the security domain new buckets join; CP-011 takes no settings, so the default carries none, with the digest of
-/// the empty settings.
+/// `EncryptionDefaultBody`. A selected default names the provider release, the suite and its version, (S4.10b2-2)
+/// optionally the key authority (CP-019 binds it to the registration), and the security domain new buckets join;
+/// CP-011 takes no settings, so the default carries none, with the digest of the empty settings.
 ///
 /// # Errors
 /// - `MGT_FIELD_INVALID` for anything but the two shapes: an unknown kind, a `none` with selection members, a
@@ -264,18 +268,11 @@ fn encryption_of(e: &DefaultBody) -> Result<EncryptionDefaultBody, ErrorCode> {
             kind: ENCRYPTION_KIND_NONE,
             ..EncryptionDefaultBody::default()
         }),
-        ("selected", Some(p), Some(suite), Some(version), Some(ka), Some(sd)) => {
+        ("selected", Some(p), Some(suite), Some(version), ka, Some(sd)) => {
             let provider = provider_of(p)?;
-            let authority = KeyAuthorityId::from_str(&ka.authority).map_err(|_| invalid)?;
-            let profile = |r: &ProfileRefJson| {
-                ProfileId::from_str(&r.id)
-                    .map(|id| ProfileRefBody {
-                        id: id.to_string(),
-                        version: u32::from(r.version),
-                    })
-                    .map_err(|_| invalid)
-            };
-            let (custody, transport) = (profile(&ka.custody)?, profile(&ka.transport)?);
+            // (S4.10b2-2) optional: CP-019 fills an absent one from the security domain's registration and refuses a
+            // present one that differs; a present one is checked in its text forms here
+            let key_authority = ka.as_ref().map(key_authority_of).transpose()?;
             // SEAM-02 INV-DM-24: the canonical text form only, never all-zero
             let sd = SecurityDomainId::from_str(sd).map_err(|_| invalid)?;
             // [DESIGN] interim (as compression_of, owner ruling R2): the allowlist is the one release of CP-011 the
@@ -294,16 +291,35 @@ fn encryption_of(e: &DefaultBody) -> Result<EncryptionDefaultBody, ErrorCode> {
                 suite_version: AES_256_GCM_SUITE_VERSION,
                 settings: Vec::new(),
                 settings_digest: BUILTIN_CP011_SETTINGS_DIGEST.to_vec(),
-                key_authority: Some(KeyAuthorityRefBody {
-                    authority: authority.as_bytes().to_vec(),
-                    custody: Some(custody),
-                    transport: Some(transport),
-                }),
+                key_authority,
                 security_domain_id: sd.as_bytes().to_vec(),
             })
         }
         _ => Err(invalid),
     }
+}
+
+/// (S4.10b2-2) A key authority the body names, in SEAM-02 text forms, as SEAM-03's `KeyAuthorityRefBody`.
+///
+/// # Errors
+/// `MGT_FIELD_INVALID` for an ID or profile not in its text form, or a zero ID.
+fn key_authority_of(ka: &KeyAuthorityBody) -> Result<KeyAuthorityRefBody, ErrorCode> {
+    use std::str::FromStr;
+    let invalid = nv_stx_errors::mgt::MGT_FIELD_INVALID;
+    let authority = KeyAuthorityId::from_str(&ka.authority).map_err(|_| invalid)?;
+    let profile = |r: &ProfileRefJson| {
+        ProfileId::from_str(&r.id)
+            .map(|id| ProfileRefBody {
+                id: id.to_string(),
+                version: u32::from(r.version),
+            })
+            .map_err(|_| invalid)
+    };
+    Ok(KeyAuthorityRefBody {
+        authority: authority.as_bytes().to_vec(),
+        custody: Some(profile(&ka.custody)?),
+        transport: Some(profile(&ka.transport)?),
+    })
 }
 
 /// The `[tenant, namespace]` a chain names, or `None` for any other chain.

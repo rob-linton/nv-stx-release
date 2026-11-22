@@ -199,6 +199,14 @@ pub(super) fn owned() -> Mem {
     mem
 }
 
+/// (S4.10b2-2) [`owned`] with namespace [`A`]'s registration of [`selected`]'s security domain (its `0xC3` row, audit
+/// row and idempotency record, through the real b2-1 writer), so a selected default binds to it.
+fn owned_registered() -> Mem {
+    let mem = owned();
+    registered(&mem, A);
+    mem
+}
+
 /// The caller's audit event: an `audit.required` draft in partition 0 whose data names the version change.
 fn audit_of(from: u64, to: u64) -> Result<(OutboxEventDraft, [u8; 16]), MdError> {
     Ok((
@@ -239,7 +247,86 @@ fn upd(
     .map(|u| u.version)
 }
 
+/// (S4.10b2-2) The key authority [`selected`] names (`0x62..`).
+pub(super) fn selected_authority() -> nv_stx_types::profile::KeyAuthorityRef {
+    selected()
+        .key_authority
+        .unwrap()
+        .key_authority_ref()
+        .unwrap()
+}
+
+/// (S4.10b2-2) Records namespace `ns`'s registration of security domain `sd` with `suite` and `authority` through the
+/// real b2-1 writer (`record_registration` under the purpose-59 scope, with its audit row and idempotency record), as
+/// the key-domain route records it after the KMS's `STATUS_OK`; never a hand-built row.
+pub(super) fn register(
+    mem: &Mem,
+    ns: u8,
+    sd: [u8; 16],
+    suite: nv_stx_types::ReprTag,
+    authority: &nv_stx_types::profile::KeyAuthorityRef,
+) {
+    use crate::security_domain_registration::{RegistrationOutcome, record_registration};
+    use nv_stx_metadata::records::security_domain_registration::{
+        RegistrationParts, SecurityDomainRegistration,
+    };
+    let s = MetadataScope::for_test_security_domain_registration(
+        TenantId::from_bytes(TENANT).unwrap(),
+        NamespaceId::from_bytes([ns; 16]).unwrap(),
+        commit(0x78),
+        Deadline::after(Instant::now(), Duration::from_secs(5)),
+        actor(),
+    );
+    let r = SecurityDomainRegistration::new(&RegistrationParts {
+        security_domain: nv_stx_types::id::SecurityDomainId::from_bytes(sd).unwrap(),
+        suite,
+        key_authority: authority.clone(),
+        kms_member: nv_stx_types::id::KmsMemberId::from_bytes([0x6D; 16]).unwrap(),
+        registered_by: actor(),
+        registered_at_ms: 1_800_000_000_000,
+    });
+    // a key of its own (top byte 0xC3), never one a profile update of these tests uses
+    let fp = 0xC300_0000_0000_0000 | NEXT_FP.fetch_add(1, Ordering::SeqCst);
+    let i = ProfileIdempotency {
+        operation: "namespaces.keys.security_domains.register".into(),
+        ..idem(fp, 0xC3)
+    };
+    let draft = || {
+        Ok((
+            OutboxEventDraft {
+                event_id: OutboxEventId::from_bytes([0xE3; 16]).unwrap(),
+                class: EventClass::AuditRequired,
+                partition: 0,
+                time_ns: 1,
+                commit_id: Some(commit(0x78)),
+                policy_generation: 1,
+                trace_id: None,
+                data: b"security domain registered".to_vec(),
+            },
+            [0xAF; 16],
+        ))
+    };
+    let out = block_on(record_registration(mem, &s, &r, &i, b"{}", draft)).unwrap();
+    assert!(matches!(out, RegistrationOutcome::Inserted(_)), "{out:?}");
+}
+
+/// (S4.10b2-2) Namespace `ns`'s registration of [`selected`]'s security domain, suite and key authority.
+pub(super) fn registered(mem: &Mem, ns: u8) {
+    register(
+        mem,
+        ns,
+        [0x0C; 16],
+        nv_stx_types::ReprTag {
+            code: 0x0202,
+            version: 1,
+        },
+        &selected_authority(),
+    );
+}
+
+/// The namespace's first version, a selected default (its registration recorded first, S4.10b2-2).
 fn seed_v1(mem: &Mem, ns: u8) {
+    registered(mem, ns);
     let s = grant_scope(ns);
     assert_eq!(upd(mem, &s, 0, selected()).unwrap(), 1);
 }
@@ -343,7 +430,7 @@ fn mvb_every_written_version_carries_the_protection_explicitly() {
         Some(0x01)
     );
     // a sealed namespace keeps 0x02 through a forwarded update
-    let mem = owned();
+    let mem = owned_registered();
     let s = grant_scope(A);
     assert_eq!(upd_with(&mem, &s, 0, select(SEALED, TRUSTED)).unwrap(), 1);
     assert_eq!(upd(&mem, &s, 1, selected()).unwrap(), 2);
@@ -360,7 +447,7 @@ fn mvb_every_written_version_carries_the_protection_explicitly() {
 fn mvb_deny_a_protection_change_allow_the_same_value_again() {
     let none = MetadataValueProtection::None;
     for (first, other) in [(none, SEALED), (SEALED, none)] {
-        let mem = owned();
+        let mem = owned_registered();
         let s = grant_scope(A);
         assert_eq!(upd_with(&mem, &s, 0, select(first, TRUSTED)).unwrap(), 1);
         let before = mem.snapshot();
@@ -375,7 +462,7 @@ fn mvb_deny_a_protection_change_allow_the_same_value_again() {
         assert_eq!(v2.value_protection_selection().unwrap(), first);
     }
     // a profile written before the field (absent: none) refuses sealing too
-    let mem = owned();
+    let mem = owned_registered();
     let s = grant_scope(A);
     let mut pre = NamespaceSecurityProfile::initial_none();
     pre.metadata_value_protection = None;
@@ -407,7 +494,7 @@ fn mvb_deny_a_protection_change_allow_the_same_value_again() {
 /// `DM_PROFILE_UNSUPPORTED` and writes nothing. ALLOW: sealing for trusted-infrastructure is written as 0x02.
 #[test]
 fn mvb_deny_confidential_with_sealed_allow_trusted_with_sealed() {
-    let mem = owned();
+    let mem = owned_registered();
     let s = grant_scope(A);
     let before = mem.snapshot();
     assert_eq!(
@@ -446,7 +533,7 @@ fn mvb_next_protection_and_the_namespace_accessor() {
             "{bad}"
         );
     }
-    let mem = owned();
+    let mem = owned_registered();
     let s = grant_scope(A);
     let read = |mem: &Mem| {
         block_on(async {
@@ -549,8 +636,10 @@ fn another_namespace_is_neither_read_nor_written() {
         code(upd(&mem, &b, 1, selected())),
         err::ERR_REVISION_CONFLICT
     );
-    // B's own first version is written under B's keys only; A's rows are unchanged
+    // B's own first version is written under B's keys only (S4.10b2-2: after B's own registration); A's rows are
+    // unchanged
     let a_rows = stored(&mem, A, 1);
+    registered(&mem, B);
     assert_eq!(upd(&mem, &b, 0, selected()).unwrap(), 1);
     assert_eq!(stored(&mem, A, 1), a_rows);
     assert!(stored(&mem, A, 2).is_none());
@@ -560,10 +649,22 @@ fn another_namespace_is_neither_read_nor_written() {
 /// The XO's required test (ii-a2): one update commits exactly one 0xC0 version, one T1 `audit.required` outbox row
 /// (partition 0, order 1, the caller's event bytes, the scope's CommitId) and one Idempotency 0x0B record naming that
 /// row's position, the outcome and the binding; the answer names the same position. A replay under the same key and
-/// digest answers the stored outcome and writes nothing, so there is still exactly one of each.
+/// digest answers the stored outcome and writes nothing, so there is still exactly one of each. (S4.10b2-2) The
+/// namespace's registration is recorded first (its own 0xC3 row, audit row at order 1 and idempotency record), so the
+/// update's rows are counted on top of it and its audit row is order 2.
 #[test]
 fn kms2e_ii_a2_one_update_commits_one_version_one_audit_row_and_one_record() {
-    let mem = owned();
+    let mem = owned_registered();
+    // the registration's rows: its 0xC3, one audit event and the partition head, one idempotency record
+    assert_eq!(
+        (
+            rows_of(&mem, 0xC3),
+            rows_of(&mem, 0x70),
+            rows_of(&mem, 0x71),
+            rows_of(&mem, 0x0B)
+        ),
+        (1, 1, 1, 1)
+    );
     let s = grant_scope(A);
     let id = idem(0xA1B2_C3D4_0102_0304, 0xD1);
     let u = block_on(update_namespace_profile(
@@ -582,25 +683,27 @@ fn kms2e_ii_a2_one_update_commits_one_version_one_audit_row_and_one_record() {
             version: 1,
             audit: nv_stx_metadata::authority::OutboxPosition {
                 partition: 0,
-                commit_order: 1
+                commit_order: 2
             },
             audit_event_id: [0xAE; 16],
             replayed: false,
         }
     );
-    // exactly one of each: the version, the audit event (and its partition head), the idempotency record
+    // exactly one of each: the version, the audit event (and its partition head, the one the registration moved), the
+    // idempotency record; the registration's 0xC3 is read, never written
     assert_eq!(rows_of(&mem, 0xC0), 1);
-    assert_eq!(rows_of(&mem, 0x70), 1);
+    assert_eq!(rows_of(&mem, 0x70), 1 + 1);
     assert_eq!(rows_of(&mem, 0x71), 1);
-    assert_eq!(rows_of(&mem, 0x0B), 1);
-    // ...and the two owner rows `owned()` seeded (0x01, 0x04), read but never written
-    assert_eq!(mem.snapshot().len(), 6);
+    assert_eq!(rows_of(&mem, 0x0B), 1 + 1);
+    assert_eq!(rows_of(&mem, 0xC3), 1);
+    // ...and the two owner rows `owned()` seeded (0x01, 0x04), read but never written, and the registration's four
+    assert_eq!(mem.snapshot().len(), 6 + 3);
     let ev = mem
         .get::<OutboxEvent>(
             &s,
             &OutboxEventKey {
                 partition: 0,
-                commit_order: 1,
+                commit_order: 2,
                 event: OutboxEventId::from_bytes([0xE1; 16]).unwrap(),
             },
         )
@@ -628,7 +731,7 @@ fn kms2e_ii_a2_one_update_commits_one_version_one_audit_row_and_one_record() {
     assert_eq!(rec.etag_revision, Some(1));
     assert_eq!(rec.commit_id, vec![0x77; 16]);
     assert_eq!(rec.audit_event_id, vec![0xAE; 16]);
-    assert_eq!((rec.audit_partition, rec.audit_commit_order), (0, 1));
+    assert_eq!((rec.audit_partition, rec.audit_commit_order), (0, 2));
 
     // REPLAY: the same key and digest (even with a now-stale If-Match) answers the stored outcome, writes nothing
     let before = mem.snapshot();
@@ -652,16 +755,17 @@ fn kms2e_ii_a2_one_update_commits_one_version_one_audit_row_and_one_record() {
         }
     );
     assert_eq!(mem.snapshot(), before);
-    assert_eq!(rows_of(&mem, 0x70), 1);
+    assert_eq!(rows_of(&mem, 0x70), 1 + 1);
 }
 
 /// DENY (SEAM-20 INV-ERR-24): the same key with another binding digest is ERR_IDEMPOTENCY_KEY_REUSED and nothing is
 /// executed; a stale If-Match commits no audit row and no record; a refused audit event commits nothing at all.
 #[test]
 fn kms2e_ii_a2_a_reused_key_a_stale_if_match_or_a_refused_audit_commits_nothing() {
-    let mem = owned();
+    // (S4.10b2-2) the registration's own audit row (order 1) and idempotency record come first
+    let mem = owned_registered();
     let s = grant_scope(A);
-    block_on(update_namespace_profile(
+    let first = block_on(update_namespace_profile(
         &mem,
         &s,
         0,
@@ -714,8 +818,9 @@ fn kms2e_ii_a2_a_reused_key_a_stale_if_match_or_a_refused_audit_commits_nothing(
         err::ERR_INTERNAL
     );
     assert_eq!(mem.snapshot(), before);
-    assert_eq!(rows_of(&mem, 0x0B), 1);
-    assert_eq!(rows_of(&mem, 0x70), 1);
+    // the first update's one record and audit row, on top of the registration's
+    assert_eq!(rows_of(&mem, 0x0B), 1 + 1);
+    assert_eq!(rows_of(&mem, 0x70), 1 + 1);
     // PRESERVE: the next request under its own key still commits v2 with the next audit order
     let u = block_on(update_namespace_profile(
         &mem,
@@ -727,7 +832,8 @@ fn kms2e_ii_a2_a_reused_key_a_stale_if_match_or_a_refused_audit_commits_nothing(
         audit_of,
     ))
     .unwrap();
-    assert_eq!((u.version, u.audit.commit_order), (2, 2));
+    assert_eq!(first.audit.commit_order, 2, "after the registration's");
+    assert_eq!((u.version, u.audit.commit_order), (2, 3));
 }
 
 /// nv-stx5's rider (e): the record's key is SEAM-20's fingerprint of the Idempotency-Key
@@ -743,7 +849,7 @@ fn kms2e_ii_a2_the_record_key_is_seam20s_fingerprint_and_the_digest_decides_reus
         .try_into()
         .unwrap();
     let fp = key_fingerprint(&sha);
-    let mem = owned();
+    let mem = owned_registered();
     let s = grant_scope(A);
     let first = ProfileIdempotency {
         key_fingerprint: fp,
@@ -903,7 +1009,7 @@ fn kms2e_ii_a2_deny_every_caller_but_the_active_tenant_root_at_its_generation() 
 /// verified before the move is refused; a session at the new generation is allowed.
 #[test]
 fn kms2e_ii_a2_deny_a_moved_generation_allow_the_root_at_an_equal_one() {
-    let mem = owned();
+    let mem = owned_registered();
     // non-vacuity: the session verified at GEN updates before the move
     let before = mem.snapshot();
     assert_eq!(upd_at(&mem, GEN).unwrap().version, 1);
@@ -939,7 +1045,7 @@ fn kms2e_ii_a2_deny_a_moved_generation_allow_the_root_at_an_equal_one() {
 /// refused by that same binding.
 #[test]
 fn kms2e_ii_a2_a_cluster_dispatch_binds_principal_at_field_14_and_no_credential() {
-    let mem = owned();
+    let mem = owned_registered();
     upd_at(&mem, GEN).unwrap();
     let principal_key = PrincipalKey {
         home: Some(TenantId::from_bytes(TENANT).unwrap()),
@@ -1079,15 +1185,17 @@ fn s47_namespace_key_admin_updates_the_profile_and_nothing_else_does() {
     let me = || Subject::PrincipalId(actor().as_bytes().to_vec());
     let key_admin = || binding(0xB1, me(), ROLE_NAMESPACE_KEY_ADMIN, A);
 
-    // ALLOW: the member holding namespace.key-admin on this namespace
+    // ALLOW: the member holding namespace.key-admin on this namespace (S4.10b2-2: the selected default's security domain
+    // registered, so the update binds to it)
     let mem = member();
+    registered(&mem, A);
     assert_denied(&mem, GEN, "non-vacuity: the member with no binding");
     plant_binding(&mem, A, &key_admin());
     assert_eq!(upd_at(&mem, GEN).unwrap().version, 1);
     assert!(stored(&mem, A, 1).is_some());
 
     // ALLOW (PRESERVE): the root, with an undecodable 0x43 row present: the owner path never reads 0x43
-    let mem = owned();
+    let mem = owned_registered();
     mem.insert_value(binding_key(A, &key_admin()), vec![0xFF; 8]);
     assert_eq!(upd_at(&mem, GEN).unwrap().version, 1);
 

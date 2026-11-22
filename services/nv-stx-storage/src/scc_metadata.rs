@@ -1387,19 +1387,21 @@ pub(crate) fn admit_encryption(
     body: &nv_stx_metadata::records::namespace_security_profile::DefaultsUpdate,
     linked: bool,
 ) -> Result<(), ErrorCode> {
-    let (default, _) = body
+    // (S4.10b2-2) the forwarded form: a selected default may name no key authority (CP-019 fills it from the
+    // namespace's registration in the write's transaction)
+    let Some(asked) = body
         .encryption
-        .selection()
-        .map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
-    if matches!(default, nv_stx_types::profile::EncryptionDefault::None) {
+        .requested()
+        .map_err(|_| err::ERR_MALFORMED_MESSAGE)?
+    else {
         return Ok(());
-    }
+    };
     // SEAM-02 INV-DM-16: a selected provider this build does not link is refused, never written as if it were
     if !linked {
         tracing::info!("profile update refused: this build does not link the encryption provider");
         return Err(nv_stx_errors::ext::EXT_PROVIDER_MISSING);
     }
-    nv_stx_cp_019_tikv_metadata::namespace_profile::admit_encryption(&default).map_err(|e| e.code())
+    nv_stx_cp_019_tikv_metadata::namespace_profile::admit_requested(&asked).map_err(|e| e.code())
 }
 
 /// `request`'s [`UpdateInput`].
@@ -2020,7 +2022,19 @@ fn profile_answer(
         }
         Err(e) => {
             tracing::warn!(code = %e.code(), "SCC profile update refused by CP-019");
-            dispatch::problem_response(e.code(), id)
+            // (S4.10b2-2; nv-stx3's SEAM-17 ruling Q5 (a)) a binding refusal names the field that differs from the
+            // registration, never its value
+            let named = nv_stx_cp_019_tikv_metadata::namespace_profile::field_of(&e)
+                .filter(|_| e.code() == nv_stx_errors::mgt::MGT_FIELD_INVALID)
+                .and_then(|field| {
+                    let params = std::collections::BTreeMap::from([(
+                        "field".to_owned(),
+                        nv_stx_errors::map::problem::ParamValue::Text(field.to_owned()),
+                    )]);
+                    dispatch::problem_response_with_params(e.code(), id, params)
+                });
+            named
+                .or_else(|| dispatch::problem_response(e.code(), id))
                 .or_else(|| dispatch::problem_response(err::ERR_INTERNAL, id))
                 .unwrap_or_else(internal)
         }

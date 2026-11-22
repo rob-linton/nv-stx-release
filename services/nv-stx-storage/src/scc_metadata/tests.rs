@@ -1604,6 +1604,83 @@ fn kms2e_ii_a2_the_owner_checks_refusal_is_a_concealed_403_without_audit_ref() {
     assert!(!ok.audit_ref.is_empty());
 }
 
+/// S4.10b2-2 (nv-stx3's SEAM-17 ruling Q5 (a), (c)): CP-019's binding refusals reach the caller as registered problems.
+/// A key authority or suite other than the registration's is 422 `MGT_FIELD_INVALID` whose `params.field` names the
+/// body field (never its value), with no AuditRef; no registration is `ERR_FAILED_PREREQUISITE` with no params; and a
+/// `MGT_FIELD_INVALID` that names no field (any other source) carries no params.
+#[test]
+fn s410b22_a_binding_refusal_names_the_field_and_no_registration_is_a_failed_prerequisite() {
+    use nv_stx_cp_019_tikv_metadata::namespace_profile::{
+        FIELD_KEY_AUTHORITY, FIELD_SUITE, FieldInvalid,
+    };
+    let commit = nv_stx_types::id::CommitId::from_bytes([0x77; 16]).unwrap();
+    let answer = |e: nv_stx_errors::NvStxError| {
+        let r = profile_answer(Err(e), grant_scope(), &RID, commit);
+        let p: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        (r, p)
+    };
+    for field in [FIELD_KEY_AUTHORITY, FIELD_SUITE] {
+        let (r, p) = answer(
+            nv_stx_errors::NvStxError::builder(nv_stx_errors::mgt::MGT_FIELD_INVALID)
+                .source(FieldInvalid(field))
+                .build(),
+        );
+        assert_eq!(
+            (r.status, detail_code(&r).as_str()),
+            (422, "MGT_FIELD_INVALID")
+        );
+        assert_eq!(p["params"]["field"], field, "{p}");
+        assert!(r.audit_ref.is_empty());
+        assert_eq!(r.etag_revision, None);
+    }
+    let (r, p) = answer(
+        nv_stx_errors::NvStxError::builder(nv_stx_errors::err::ERR_FAILED_PREREQUISITE).build(),
+    );
+    assert_eq!(detail_code(&r), "ERR_FAILED_PREREQUISITE");
+    assert!(p.get("params").is_none(), "{p}");
+    assert!(r.audit_ref.is_empty());
+    let (r, p) =
+        answer(nv_stx_errors::NvStxError::builder(nv_stx_errors::mgt::MGT_FIELD_INVALID).build());
+    assert_eq!(detail_code(&r), "MGT_FIELD_INVALID");
+    assert!(p.get("params").is_none(), "{p}");
+}
+
+/// S4.10b2-2: storage's re-check admits the forward without a key authority (CP-019 binds it to the registration in
+/// the write's transaction) in a CP-011 build, and still refuses it without CP-011 and with a present malformed one.
+#[test]
+fn s410b22_update_input_admits_a_forward_without_a_key_authority() {
+    use nv_stx_metadata::records::namespace_security_profile::{
+        DefaultsUpdate, decode_defaults_update,
+    };
+    let mut d = decode_defaults_update(&update_encryption_fixture()).unwrap();
+    d.encryption.key_authority = None;
+    let mut r = profile_request();
+    r.body = d.encode();
+    let got = update_input(&r);
+    if cfg!(feature = "provider-cp-011") {
+        let body = got.unwrap().body;
+        assert_eq!(body.encryption.key_authority, None);
+        assert_eq!(
+            body.encryption
+                .requested()
+                .unwrap()
+                .unwrap()
+                .security_domain
+                .as_bytes(),
+            &[0x0C; 16]
+        );
+    } else {
+        assert_eq!(got.err(), Some(nv_stx_errors::ext::EXT_PROVIDER_MISSING));
+    }
+    // DENY: a present key authority with no custody is malformed on the forward too
+    let mut bad: DefaultsUpdate = decode_defaults_update(&update_encryption_fixture()).unwrap();
+    bad.encryption.key_authority.as_mut().unwrap().custody = None;
+    assert_eq!(
+        admit_encryption(&bad, true),
+        Err(err::ERR_MALFORMED_MESSAGE)
+    );
+}
+
 /// A binding create as CP-023 forwards it: `[tenant, namespace, bucket]`, no If-Match, fields 4, 9 and 14 filled,
 /// `body` verbatim.
 pub(super) fn binding_request(body: &str) -> DispatchRequest {

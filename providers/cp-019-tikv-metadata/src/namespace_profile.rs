@@ -45,18 +45,24 @@
 //!   admitted only if it is the release of CP-011 the host links statically, with AES-256-GCM v1 and no settings
 //!   ([`admit_encryption`]: `EXT_PROVIDER_MISSING` for any other provider, `ERR_UNSUPPORTED` for another suite or
 //!   settings), before anything is written. Registering its security domain with the KMS is not done here.
+//! - **Registration binding** (S4.10b2-2; design §3). A selected default is bound to its security domain's
+//!   SecurityDomainRegistration `0xC3` ([`bind_registration`]), read by exact key in the update's own transaction: no
+//!   row is `ERR_FAILED_PREREQUISITE`; a body key authority or suite other than the row's is `MGT_FIELD_INVALID`
+//!   naming the field; an absent key authority is filled from the row. The stored `0xC0` body always carries the
+//!   registration's key authority, so its decoder stays strict.
 
-use nv_stx_errors::{ErrorCode, NvStxError, auz, err, ext, md};
+use nv_stx_errors::{ErrorCode, NvStxError, auz, err, ext, md, mgt};
 use nv_stx_metadata::authority::{
     GuardedTxn, IdempotencyRecordKey, MdError, MetadataAuthority, MetadataScope,
     NamespaceSecurityProfileKey, OutboxEventDraft, OutboxPosition, PrincipalKey, ScopePurpose,
-    TenantRecordKey, TxnOptions,
+    SecurityDomainRegistrationKey, TenantRecordKey, TxnOptions,
 };
 use nv_stx_metadata::records::cluster_session::{PRINCIPAL_ACTIVE, PrincipalRecord};
 use nv_stx_metadata::records::idempotency::{IdempotencyRecord, idem_key_of};
 use nv_stx_metadata::records::namespace_security_profile::{
-    DefaultsUpdate, NamespaceSecurityProfile,
+    DefaultsUpdate, NamespaceSecurityProfile, RequestedEncryption,
 };
+use nv_stx_metadata::records::security_domain_registration::SecurityDomainRegistration;
 use nv_stx_metadata::records::tenant_record::{TENANT_ACTIVE, TenantRecord};
 use nv_stx_types::error::DomainError;
 use nv_stx_types::id::PrincipalId;
@@ -113,16 +119,34 @@ pub fn admit_encryption(default: &EncryptionDefault) -> Result<(), MdError> {
     let EncryptionDefault::Selected(p) = default else {
         return Ok(());
     };
+    admit_selected(&p.provider, p.suite, &p.settings, &p.settings_digest)
+}
+
+/// (S4.10b2-2) [`admit_encryption`] for a forwarded selected default, whose key authority may still be unbound: the
+/// same rules over the same fields.
+///
+/// # Errors
+/// As [`admit_encryption`].
+pub fn admit_requested(r: &RequestedEncryption) -> Result<(), MdError> {
+    admit_selected(&r.provider, r.suite, &r.settings, &r.settings_digest)
+}
+
+fn admit_selected(
+    provider: &nv_stx_types::ProviderRef,
+    suite: nv_stx_types::PayloadSuite,
+    settings: &nv_stx_types::profile::CanonicalSettings,
+    settings_digest: &[u8; 32],
+) -> Result<(), MdError> {
     // SEAM-02 INV-DM-16: a selected provider that is not installed is refused, never written as if it were
-    if p.provider != BUILTIN_CP011_PROVIDER {
+    if *provider != BUILTIN_CP011_PROVIDER {
         tracing::info!("namespace profile write refused: the encryption provider is not installed");
         return Err(NvStxError::builder(ext::EXT_PROVIDER_MISSING).build());
     }
-    let suite = p.suite.tag();
+    let suite = suite.tag();
     if suite.code != ENCRYPTION_AES_256_GCM
         || suite.version != 1
-        || !p.settings.as_bytes().is_empty()
-        || p.settings_digest != BUILTIN_CP011_SETTINGS_DIGEST
+        || !settings.as_bytes().is_empty()
+        || *settings_digest != BUILTIN_CP011_SETTINGS_DIGEST
     {
         tracing::info!(
             code = suite.code,
@@ -132,6 +156,96 @@ pub fn admit_encryption(default: &EncryptionDefault) -> Result<(), MdError> {
         return Err(NvStxError::builder(err::ERR_UNSUPPORTED).build());
     }
     Ok(())
+}
+
+/// (S4.10b2-2) The `params.field` of a binding refusal: the body field that differs from the namespace's
+/// SecurityDomainRegistration `0xC3`.
+pub const FIELD_KEY_AUTHORITY: &str = "encryption_default.key_authority";
+/// (S4.10b2-2) The `params.field` of a suite that differs from the registration's.
+pub const FIELD_SUITE: &str = "encryption_default.suite";
+
+/// (S4.10b2-2; nv-stx3's SEAM-17 ruling Q5 (a)) The field a `MGT_FIELD_INVALID` binding refusal names, carried as the
+/// error's in-process source ([`field_of`]) so the dispatch answer can name it in `params.field`; never a value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FieldInvalid(pub &'static str);
+
+impl core::fmt::Display for FieldInvalid {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "the field {} differs from the registration", self.0)
+    }
+}
+
+impl std::error::Error for FieldInvalid {}
+
+/// (S4.10b2-2) The field `e` names, when it is a binding refusal ([`FieldInvalid`]).
+#[must_use]
+pub fn field_of(e: &MdError) -> Option<&'static str> {
+    std::error::Error::source(e)
+        .and_then(|s| s.downcast_ref::<FieldInvalid>())
+        .map(|f| f.0)
+}
+
+fn field_invalid(field: &'static str) -> MdError {
+    NvStxError::builder(mgt::MGT_FIELD_INVALID)
+        .source(FieldInvalid(field))
+        .build()
+}
+
+/// (S4.10b2-2; design §3, nv-stx3's SEAM-17 rulings Q5 (a) and (c)) Binds a selected encryption default to the
+/// namespace's SecurityDomainRegistration `0xC3` of its security domain, read in the update's own transaction by exact
+/// key: the stored default always carries the registration's key authority, never a caller-chosen one. A `none` default
+/// reads nothing and is returned as it is. The admission ([`admit_requested`]) runs first, so an uninstalled provider
+/// is `EXT_PROVIDER_MISSING` whatever is registered.
+///
+/// # Errors
+/// [`admit_requested`]'s; `ERR_FAILED_PREREQUISITE` when the security domain has no registration; `MGT_FIELD_INVALID`
+/// ([`FIELD_SUITE`]) for a suite other than the registration's and ([`FIELD_KEY_AUTHORITY`]) for a body key authority
+/// other than the registration's; `MD_VALUE_MALFORMED` for a body or a stored row its codec refuses; the store's. The
+/// caller writes nothing on any of them.
+pub async fn bind_registration<T: GuardedTxn>(
+    txn: &mut T,
+    defaults: DefaultsUpdate,
+) -> Result<DefaultsUpdate, MdError> {
+    let Some(asked) = defaults.encryption.requested().map_err(MdError::from)? else {
+        return Ok(defaults);
+    };
+    admit_requested(&asked)?;
+    // SEAM-03 INV-MD-02: the scope's own namespace's row by exact key (the gate pins both); a get, never a range read
+    let Some(row) = txn
+        .get::<SecurityDomainRegistration>(&SecurityDomainRegistrationKey {
+            security_domain: asked.security_domain,
+        })
+        .await?
+    else {
+        tracing::info!(
+            "namespace profile write refused: the selected security domain has no registration"
+        );
+        return Err(NvStxError::builder(err::ERR_FAILED_PREREQUISITE).build());
+    };
+    let registered = row.record;
+    let authority = registered.key_authority_ref().map_err(MdError::from)?;
+    // SEAM-15 INV-KEY-03: the domain's keys are the registered suite's; a default naming another is refused, never
+    // stored beside a registration it does not match
+    if registered.suite().map_err(MdError::from)? != asked.suite.tag() {
+        tracing::info!("namespace profile write refused: the suite is not the registration's");
+        return Err(field_invalid(FIELD_SUITE));
+    }
+    // SEAM-15 INV-KEY-10: a caller-named key authority is checked against the registration (storage's own KMS
+    // client's) before use; the stored one is always the registration's
+    if asked
+        .key_authority
+        .as_ref()
+        .is_some_and(|k| *k != authority)
+    {
+        tracing::info!(
+            "namespace profile write refused: the key authority is not the registration's"
+        );
+        return Err(field_invalid(FIELD_KEY_AUTHORITY));
+    }
+    Ok(DefaultsUpdate {
+        encryption: defaults.encryption.with_key_authority(&authority),
+        compression: defaults.compression,
+    })
 }
 
 use crate::bucket_admin::BucketAdminTxn;
@@ -272,6 +386,9 @@ impl<F: FnOnce(u64, u64) -> Result<(OutboxEventDraft, [u8; 16]), MdError> + Send
 ///   host does not link; `ERR_UNSUPPORTED` for a version selecting compression and encryption; nothing is written.
 /// - (S4.10b, [`admit_encryption`]) `EXT_PROVIDER_MISSING` / `ERR_UNSUPPORTED` for an encryption selection the host does
 ///   not link; nothing is written.
+/// - (S4.10b2-2, [`bind_registration`]) `ERR_FAILED_PREREQUISITE` for a selected default whose security domain has no
+///   SecurityDomainRegistration `0xC3`; `MGT_FIELD_INVALID` (its [`field_of`]) for a key authority or suite other than
+///   the registration's; nothing is written. An absent key authority is filled from the registration.
 /// - (S4.15 MV-b, [`next_protection`]) `DM_IMMUTABLE` for a `protection` selection that changes the stored one;
 ///   `DM_PROFILE_UNSUPPORTED` for sealing under the confidential class; nothing is written.
 /// - the audit closure's refusal; `emit`'s (`MD_KEY_MALFORMED` for a partition outside the scope's); nothing written.
@@ -726,6 +843,8 @@ async fn stage<T: BucketAdminTxn, F: ProfileAudit>(
         .ok_or_else(|| malformed("the namespace profile version is exhausted"))?;
     // SEAM-02 INV-DM-12: (S4.15 MV-b) the protection is written explicitly and never changes (next_protection)
     let protection = next_protection(stored.as_ref(), protection)?;
+    // (S4.10b2-2) a selected default is bound to its security domain's registration, read in this transaction
+    let defaults = bind_registration(txn, defaults).await?;
     // fail closed before any write: the admission, the combination and the record's own rules (next_profile)
     let row = next_profile(stored.as_ref(), next, defaults, protection)?;
     // SEAM-03 INV-MD-12: insert-if-absent; a profile version is appended, never overwritten (§3.6 L688)
