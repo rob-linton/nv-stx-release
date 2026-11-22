@@ -114,6 +114,8 @@ mod scrub;
 mod repository_read;
 // (S4.18 T2-1c-2) CP-005's recovery host methods over this server's publication and metadata authority
 mod recovery;
+// (S4.18 T5-1b) a namespace export's pool payload read through this server's GET engine, at the export's snapshot
+mod export_read;
 
 // (S3.9 slice 3) a job's `read_range`: the committed generation its event names, through this server's GET engine
 #[cfg(feature = "dev-gate")]

@@ -65,7 +65,7 @@ pub const SIGNATURE_MAX: usize = 256;
 /// The domain separation prefix of a trailer's signing input.
 pub const SIGNING_CONTEXT: &[u8] = b"nv-stx/bak/nxbk-trailer/v1\0";
 /// A trailer's bytes other than the signature: `sig_alg`, the signer digest, `sig_len` and `trailer_len`.
-const TRAILER_FIXED: usize = 2 + 32 + 2 + 4;
+pub(crate) const TRAILER_FIXED: usize = 2 + 32 + 2 + 4;
 /// SEAM-02 §3.11 encryption family: explicit `none`.
 pub const ENCRYPTION_NONE: u16 = 0x0201;
 /// SEAM-02 §3.11 encryption family: `aes-256-gcm-seg-v1`.
