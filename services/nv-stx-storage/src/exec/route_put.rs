@@ -1103,7 +1103,11 @@ where
                 // SEAM-05 INV-IO-17: a bound copies layout is never written as main's one local copy: (S4.32 S5 part 2)
                 // it is written through the cross-server copier when the source supplies one; without one it is
                 // refused retryable, as R is, never acked on one server
-                Ok(p) if p.bound_copies() => match a.cross_server.and_then(|s| s.copier()) {
+                Ok(p) if p.bound_copies() => match a
+                    .cross_server
+                    .and_then(|s| s.copier())
+                    .filter(|_| super::cross_server::COPIER_ACKS)
+                {
                     Some(c) => {
                         copier = Some((c, v));
                         Some(p)
