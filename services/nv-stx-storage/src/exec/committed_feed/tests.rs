@@ -4315,6 +4315,10 @@ mod s32_output_port {
             .with_output(output)
     }
 
+    // S3.10 (WP-D2-10 slice 1): the storage-side isolation scenarios, the hostile fixture beside CP-008 on this port
+    #[cfg(feature = "data-path")]
+    mod s310_isolation;
+
     /// ALLOW: with `[dev_worker] output_grant`, the job's worker sees exactly that grant, the grant's record is read at
     /// begin and again at finish, the output's bound is answered, its heartbeat and checkpoint reach the feed's lease,
     /// its one staged output is answered after an acknowledged observe (so the feed publishes it through its sink), and
