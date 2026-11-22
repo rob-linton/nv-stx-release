@@ -93,7 +93,7 @@ output in place. `cargo test -p nv-stxctl` (`commands::skill_tests::the_skill_in
 - `upgrades show <upgrade_id> [--wait] [--wait-timeout-s <wait_timeout_seconds>]`: One core upgrade; --wait reads it every 2 s until completed, cancelled, reverted or failed (a limit reached first exits 17).
 - `upgrades start <upgrade_id> [--idempotency-key <idempotency_key>]`: Starts a planned core upgrade.
 
-### Cluster authority (`--authority cluster`, `agent.mgmt.cluster`) (61)
+### Cluster authority (`--authority cluster`, `agent.mgmt.cluster`) (66)
 
 - `bucket integrity set --authority <authority_cluster> --namespace <namespace_id> --bucket-id <bucket_id> --file <path> --if-match <integrity_revision> [--idempotency-key <idempotency_key>]`: Sets or clears one bucket's "requires whole SHA-256" setting from the file's document, at its revision.
 - `bucket integrity show --authority <authority_cluster> --namespace <namespace_id> --bucket-id <bucket_id>`: One bucket's "requires whole SHA-256" setting and its revision (the tenant root only).
@@ -117,6 +117,7 @@ output in place. `cargo test -p nv-stxctl` (`commands::skill_tests::the_skill_in
 - `namespace backup-policies verify --authority <authority_cluster> --namespace <namespace_id> <backup_policy_id> --seq <checkpoint_seq> --trust-anchor <spki_base64>`: Verifies one checkpoint of a backup policy's repository against the trust anchor (non-mutating); exits 0 only when it verified, 14 (integrity failure) when it did not.
 - `namespace backups create --authority <authority_cluster> --namespace <namespace_id> --policy <backup_policy_id> [--idempotency-key <idempotency_key>]`: Opens the next Full checkpoint of one of the namespace's backup policies and starts its build.
 - `namespace backups show --authority <authority_cluster> --namespace <namespace_id> <checkpoint_id>`: One backup checkpoint's state, sequence, kind and barrier.
+- `namespace create --authority <authority_cluster> --tenant <tenant_id> <namespace_name> [--idempotency-key <idempotency_key>]`: Creates a namespace in the tenant (a system super administrator only); the namespace ID is the storage kernel's.
 - `namespace keys list --authority <authority_cluster> --namespace <namespace_id>`: The namespace's key lineages with their Active and next versions (metadata only; namespace.key-admin).
 - `namespace keys show --authority <authority_cluster> --namespace <namespace_id> <key_id>`: One key lineage of the namespace and its versions' states (metadata only; namespace.key-admin).
 - `namespace limits set --authority <authority_cluster> --namespace <namespace_id> --file <path> --if-match <limits_revision> [--idempotency-key <idempotency_key>]`: Changes a namespace's configured limits with the file's LimitsPatch.
@@ -148,6 +149,8 @@ output in place. `cargo test -p nv-stxctl` (`commands::skill_tests::the_skill_in
 - `tenant limits show --authority <authority_cluster> --tenant <tenant_id>`: A tenant's configured limits; its etag "r<n>" gives `tenant limits set` its --if-match n.
 - `tenant list --authority <authority_cluster>`: The tenants the caller may read.
 - `tenant plugin-installations create --authority <authority_cluster> --tenant <tenant_id> <digest> --hooks <hook_names> [--idempotency-key <idempotency_key>]`: Installs an admitted release for the tenant, with the hooks its bindings may subscribe (the tenant root only).
+- `tenant plugin-installations disable --authority <authority_cluster> --tenant <tenant_id> <installation_id> [--idempotency-key <idempotency_key>]`: Disables one plugin installation of the tenant; its generation after the change (the tenant root only).
+- `tenant plugin-installations enable --authority <authority_cluster> --tenant <tenant_id> <installation_id> [--idempotency-key <idempotency_key>]`: Enables one plugin installation of the tenant; its generation after the change (the tenant root only).
 - `tenant plugin-installations list --authority <authority_cluster> --tenant <tenant_id>`: Every plugin installation of the tenant (the tenant root only).
 - `tenant plugin-installations show --authority <authority_cluster> --tenant <tenant_id> <installation_id>`: One plugin installation of the tenant, with its generation as the ETag (the tenant root only).
 - `tenant show --authority <authority_cluster> --tenant <tenant_id>`: One tenant.
@@ -155,6 +158,8 @@ output in place. `cargo test -p nv-stxctl` (`commands::skill_tests::the_skill_in
 - `user limits set --authority <authority_cluster> --tenant <tenant_id> --user <principal_id> --file <path> --if-match <grant_revision> [--idempotency-key <idempotency_key>]`: Changes a tenant user's grants in 1 to 64 namespaces with the file's UserLimitsPatch (the tenant root only).
 - `user limits show --authority <authority_cluster> --tenant <tenant_id> --user <principal_id>`: A tenant user's per-namespace grants, each with its grant_generation.
 - `user list --authority <authority_cluster> --tenant <tenant_id>`: A tenant's users.
+- `user s3-credentials create --authority <authority_cluster> --tenant <tenant_id> --user <principal_id> --namespace <namespace_id> --secret-out <new_file> [--idempotency-key <idempotency_key>]`: Adds an S3 credential for a tenant user in a namespace of the tenant (a system super administrator only); the secret goes only to --secret-out, a new 0600 file in the s3 --credentials form, and is never printed.
+- `user s3-credentials revoke --authority <authority_cluster> --tenant <tenant_id> --user <principal_id> --namespace <namespace_id> <credential_id> [--idempotency-key <idempotency_key>]`: Revokes one S3 credential of a tenant user (a system super administrator only); the same answer for a credential already revoked.
 - `user show --authority <authority_cluster> --tenant <tenant_id> --user <principal_id>`: One user of a tenant.
 
 ### Console authority (`--authority console`) (103)
