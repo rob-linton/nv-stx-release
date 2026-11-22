@@ -114,6 +114,8 @@ mod scrub;
 mod repository_read;
 // (S4.18 T2-1c-2) CP-005's recovery host methods over this server's publication and metadata authority
 mod recovery;
+// (S4.18 T5-1b) a namespace export's pool payload read through this server's GET engine, at the export's snapshot
+mod export_read;
 
 // (S3.9 slice 3) a job's `read_range`: the committed generation its event names, through this server's GET engine
 #[cfg(feature = "dev-gate")]
@@ -3680,10 +3682,14 @@ fn spawn_sealer(sealer: Arc<AuditSealer>, meta: SharedAuthority, rt: Handle) {
                 std::thread::sleep(SEAL_TICK);
                 super::reserve_prof::slept(slept);
                 rt.block_on(sealer.run_once(meta.authority()));
+                // OD-TEL-24 (borrowed): the infrastructure T2 stream's sealer, the same thread, tick and signer
+                rt.block_on(sealer.seal_infra(meta.authority()));
             }
         });
     if spawned.is_err() {
-        tracing::error!("exec: the audit sealer thread did not start; no T1 batch is sealed");
+        tracing::error!(
+            "exec: the audit sealer thread did not start; no T1 or infrastructure batch is sealed"
+        );
     }
 }
 
@@ -9302,6 +9308,46 @@ impl<S: ExecSource> ExecConn for SessionExec<S> {
             env, op, start_ns, took, span, &answer, &children,
         ));
         answer
+    }
+
+    /// S1.16 (G4 PR-1): EXEC 4, the fence of an uncertain commit (`reconcile_serve` module docs for the order).
+    fn reconcile(&mut self, env: &proto::Envelope, r: &px::Reconcile) -> proto::ResponseEnvelope {
+        let asked = match super::reconcile_serve::asked(env, r) {
+            Ok(a) => a,
+            Err(refused) => return *refused,
+        };
+        // SEAM-14 INV-AUZ-13: the reconcile context acts under the cluster's authority; a host with no admitted
+        // cluster mints none (retryable; the lb then answers its unknown outcome)
+        let Some(cluster) = self.host.cluster else {
+            tracing::warn!("exec: Reconcile refused, this host has no admitted cluster");
+            return code(
+                RpcStatus::AuthorityUnavailable,
+                md::MD_AUTHORITY_UNAVAILABLE,
+            );
+        };
+        let local = self.host.service;
+        // SEAM-02 INV-DM-18: storage's own live view of the scope and the bucket, before any marker read
+        let live = self.host.rt.block_on(self.host.reads.recovery_live(
+            local,
+            &*self.host.admitted,
+            asked.scope,
+            &[asked.bucket],
+        ));
+        let live = match live {
+            Ok(l) => l,
+            Err(f) => return failure(engine_status(&f.error), &f.error),
+        };
+        let ctx = match super::reconcile_serve::context(&live, &local, cluster, &asked) {
+            Ok(c) => c,
+            Err(refused) => return *refused,
+        };
+        let unversioned = !live.versioned.contains(&asked.bucket);
+        self.host.rt.block_on(super::reconcile_serve::settle(
+            self.host.meta.authority(),
+            &ctx,
+            &asked,
+            unversioned,
+        ))
     }
 
     fn answered(&mut self, env: &proto::Envelope, resp: &proto::ResponseEnvelope) {

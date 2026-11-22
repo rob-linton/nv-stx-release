@@ -177,11 +177,26 @@ pub const BOUND_INNER_OPERATIONS: &[(&str, &str)] = &[
 /// `max_bytes`, which CP-005 also checks before it parses the body.
 pub const RESTORE_CREATE_MAX_BODY_BYTES: usize = 1024;
 
+/// (S4.10b2-1b) The key-domain registration's pre-KMS check: the first of the two [`METHOD_METADATA_DISPATCH`]
+/// operations CP-023 sends inside an open `namespaces.keys.security_domains.register` dispatch.
+pub const OPERATION_SDR_CHECK: &str = "metadata.security_domain_registration.check";
+/// (S4.10b2-1b) The key-domain registration's record, sent only after the check answered 204 and the KMS `STATUS_OK`.
+pub const OPERATION_SDR_RECORD: &str = "metadata.security_domain_registration.record";
+/// (S4.10b2-1b) The inner operations only the agent's key-route relay (`keys_dispatch`) admits, in its own order
+/// (check, then record); [`inner_operation_allowed`] refuses them inside every dispatch.
+pub const KEY_ROUTE_INNER_OPERATIONS: &[&str] = &[OPERATION_SDR_CHECK, OPERATION_SDR_RECORD];
+
 /// Whether a nested [`METHOD_METADATA_DISPATCH`] naming `inner` may be relayed inside an open dispatch of `outer`
 /// ([`BOUND_INNER_OPERATIONS`]): inside a bound route only its own inner operation; a bound inner operation inside no
-/// other route; every other pair is the allowlists' to judge.
+/// other route; (S4.10b2-1b) a [`KEY_ROUTE_INNER_OPERATIONS`] operation never (the key route relays it itself); every
+/// other pair is the allowlists' to judge.
 #[must_use]
 pub fn inner_operation_allowed(outer: &str, inner: &str) -> bool {
+    // SEAM-16 INV-EXT-80: (S4.10b2-1b) the registration's check and record reach storage only through the key route's
+    // own relay, never inside another product dispatch
+    if KEY_ROUTE_INNER_OPERATIONS.contains(&inner) {
+        return false;
+    }
     match BOUND_INNER_OPERATIONS.iter().find(|(o, _)| *o == outer) {
         Some((_, own)) => *own == inner,
         None => !BOUND_INNER_OPERATIONS.iter().any(|(_, i)| *i == inner),

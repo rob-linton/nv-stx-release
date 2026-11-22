@@ -1760,6 +1760,22 @@ pub(crate) const COMMANDS: &[Command] = &[
         ],
         "Changes a tenant user's grants in 1 to 64 namespaces with the file's UserLimitsPatch (the tenant root only).",
     ),
+    // S2.19: a tenant's and a namespace's usage, cluster authority only (CP-023 judges the caller, CP-019 counts)
+    cluster(
+        "tenant.usage.show",
+        &["tenant", "usage", "show"],
+        &[R("tenants.usage.get")],
+        &[CLUSTER, Arg::req("--tenant", "tenant_id")],
+        "A tenant's usage, the sum of its namespaces' (coverage partial: the sums are a lower bound); no ETag.",
+    ),
+    cluster(
+        "namespace.usage.show",
+        &["namespace", "usage", "show"],
+        &[R("namespaces.usage.get")],
+        &[CLUSTER, Arg::req("--namespace", "namespace_id")],
+        "A namespace's usage per dimension and per bucket owner (coverage partial: the sums are a lower bound); no \
+         ETag.",
+    ),
     // S2.19 slice 16: the cluster's trusted-time policy, a bucket's integrity setting and a namespace's backup
     // policies, cluster authority only (CP-023, CP-005 and storage judge each)
     cluster(
@@ -1940,6 +1956,74 @@ pub(crate) const COMMANDS: &[Command] = &[
             Arg::pos("installation_id"),
         ],
         "One plugin installation of the tenant, with its generation as the ETag (the tenant root only).",
+    ),
+    // S2.19 tenant verbs: five operations that were reachable through `api call` only, cluster authority only
+    cluster(
+        "tenant.plugin-installations.enable",
+        &["tenant", "plugin-installations", "enable"],
+        &[R("tenants.plugin_installations.enable")],
+        &[
+            CLUSTER,
+            Arg::req("--tenant", "tenant_id"),
+            Arg::pos("installation_id"),
+            KEY,
+        ],
+        "Enables one plugin installation of the tenant; its generation after the change (the tenant root only).",
+    ),
+    cluster(
+        "tenant.plugin-installations.disable",
+        &["tenant", "plugin-installations", "disable"],
+        &[R("tenants.plugin_installations.disable")],
+        &[
+            CLUSTER,
+            Arg::req("--tenant", "tenant_id"),
+            Arg::pos("installation_id"),
+            KEY,
+        ],
+        "Disables one plugin installation of the tenant; its generation after the change (the tenant root only).",
+    ),
+    cluster(
+        "namespace.create",
+        &["namespace", "create"],
+        &[R("tenants.namespaces.create")],
+        &[
+            CLUSTER,
+            Arg::req("--tenant", "tenant_id"),
+            Arg::pos("namespace_name"),
+            KEY,
+        ],
+        "Creates a namespace in the tenant (a system super administrator only); the namespace ID is the storage \
+         kernel's.",
+    ),
+    cluster(
+        "user.s3-credentials.create",
+        &["user", "s3-credentials", "create"],
+        &[R("tenants.users.s3_credentials.create")],
+        &[
+            CLUSTER,
+            Arg::req("--tenant", "tenant_id"),
+            Arg::req("--user", "principal_id"),
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--secret-out", "new_file"),
+            KEY,
+        ],
+        "Adds an S3 credential for a tenant user in a namespace of the tenant (a system super administrator only); \
+         the secret goes only to --secret-out, a new 0600 file in the s3 --credentials form, and is never printed.",
+    ),
+    cluster(
+        "user.s3-credentials.revoke",
+        &["user", "s3-credentials", "revoke"],
+        &[R("tenants.users.s3_credentials.revoke")],
+        &[
+            CLUSTER,
+            Arg::req("--tenant", "tenant_id"),
+            Arg::req("--user", "principal_id"),
+            Arg::req("--namespace", "namespace_id"),
+            Arg::pos("credential_id"),
+            KEY,
+        ],
+        "Revokes one S3 credential of a tenant user (a system super administrator only); the same answer for a \
+         credential already revoked.",
     ),
     node(
         "logout",
@@ -4144,6 +4228,11 @@ pub(crate) const VALUES: &[Value] = &[
     v("content_type", "a media type", "text/plain"),
     v("count", "a non-negative decimal", "1"),
     v(
+        "credential_id",
+        "an S3 credential ID (cr_…)",
+        "cr_00000000000000000000000001",
+    ),
+    v(
         "cursor",
         "a cursor the previous page printed, at most 256 of [A-Za-z0-9_-]",
         "abc",
@@ -4396,6 +4485,11 @@ pub(crate) const VALUES: &[Value] = &[
         "namespace_id",
         "a namespace ID (ns_…)",
         "ns_00000000000000000000000001",
+    ),
+    v(
+        "namespace_name",
+        "a namespace name, 1-63 of [a-z0-9-] starting and ending with a letter or digit",
+        "photos-prod",
     ),
     v(
         "namespace_role",
@@ -4855,6 +4949,10 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("namespaces.keys.get", "KeyDetail"),
     ("namespaces.keys.rotate", "KeyChanged"),
     ("namespaces.keys.revoke", "KeyChanged"),
+    (
+        "namespaces.keys.security_domains.register",
+        "SecurityDomainRegistered",
+    ),
     (
         "namespaces.observability.racks.sessions.create",
         "RacksSessionTicket",

@@ -128,6 +128,7 @@ impl World {
                 record: (&self.rkey, self.record.as_deref()),
                 head: (&self.hkey, self.head.as_deref()),
                 row_at_next: self.row_at_next,
+                sealed_through: 0,
             },
             d,
         )
@@ -945,6 +946,7 @@ fn skew_a_product_seed_or_self_add_writes_exactly_one_audit_row_in_its_transacti
                     key: &w.hkey,
                     value: Some(&head),
                     row_at_next: false,
+                    sealed_through: 0,
                 },
                 &ids,
             )

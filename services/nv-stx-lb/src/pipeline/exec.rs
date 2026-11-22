@@ -387,6 +387,159 @@ fn internal(rule: &'static str) -> ExecFail {
     fail(err::ERR_INTERNAL, rule)
 }
 
+/// S1.16 (G4 PR-1): the rule of a PutObject whose `Reconcile(fence = true)` answered `fenced`: it definitely did not
+/// commit and never will (its CommitId's `Abandoned` marker), so the client gets the retryable `ServiceUnavailable`
+/// with `Retry-After` (`relay::exec_err`), never `SlowDown`. Its retry is a new PUT with a new CommitId.
+pub(crate) const RECONCILE_FENCED: &str =
+    "the reconcile fenced the PUT's commit after its permit: nothing was published";
+/// S1.16: at most this many `Reconcile` attempts settle one PutObject, each through a live session whose storage
+/// advertises bit 11 (note r3 §3.4).
+pub(crate) const RECONCILE_ATTEMPTS: u32 = 3;
+/// S1.16: the reconcile's own deadline. After the permit the request has no total limit while it progresses (SEAM-20
+/// §3.13), so the reconcile gets a fresh bounded budget, never the head deadline its body may have outlived.
+pub(crate) const RECONCILE_BUDGET: Duration = Duration::from_secs(10);
+
+/// S1.16: what a PutObject's `Reconcile` names besides its CommitId (`PutTarget` fields 1, 2 and 4).
+#[derive(Clone, Debug)]
+pub(crate) struct ReconcileTarget {
+    bucket: Vec<u8>,
+    key: Vec<u8>,
+    generation: Vec<u8>,
+}
+
+/// S1.16: an ending after the permit whose outcome storage alone knows: storage's `Cancel` (answered
+/// `ERR_OUTCOME_UNKNOWN`), a lost session, the answer deadline, or an ambiguous commit storage reported itself.
+pub(crate) fn uncertain_after_permit(f: &ExecFail) -> bool {
+    f.code == err::ERR_OUTCOME_UNKNOWN
+        || f.code == err::ERR_TRANSPORT_LOST
+        || f.code == err::ERR_DEADLINE_EXCEEDED
+        || f.code == nv_stx_errors::io::IO_COMMIT_AMBIGUOUS
+}
+
+/// S1.16: the honest answer when no reconcile settled the outcome (no bit-11 session, every attempt failed, or a
+/// protocol violation): `ERR_OUTCOME_UNKNOWN`, as before the reconcile existed; never a guess.
+fn unknown_after(f: ExecFail, why: &'static str) -> ExecFail {
+    tracing::warn!(
+        err.code = f.code.name(),
+        rule = f.rule,
+        why,
+        "a PUT's outcome stays unknown"
+    );
+    fail(err::ERR_OUTCOME_UNKNOWN, why)
+}
+
+/// S1.16: one `Reconcile` attempt in flight: its `ReconcileResult`, or why there is none.
+pub(crate) type ReconcileCall<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<px::ReconcileResult, ExecFail>> + Send + 'a>,
+>;
+
+/// S1.16: one `Reconcile` through some live session whose storage advertises bit 11.
+pub(crate) trait ReconcilePeers {
+    /// `None`: no live session negotiated bit 11 `reconcile.fence`.
+    fn attempt<'a>(&'a self, h: &'a MetaHeader, r: &'a px::Reconcile) -> Option<ReconcileCall<'a>>;
+}
+
+impl ReconcilePeers for ExecPool {
+    fn attempt<'a>(&'a self, h: &'a MetaHeader, r: &'a px::Reconcile) -> Option<ReconcileCall<'a>> {
+        // note r3 §3.4: any live storage session, not only the one that was lost
+        let picked = self.pick_live(|c| c.negotiated(Feature::RECONCILE_FENCE))?;
+        Some(Box::pin(async move { picked.reconcile(h, r).await }))
+    }
+}
+
+fn hex16(b: &[u8]) -> String {
+    use std::fmt::Write as _;
+    b.iter().fold(String::with_capacity(32), |mut s, x| {
+        let _ = write!(s, "{x:02x}");
+        s
+    })
+}
+
+/// S1.16 (G4 PR-1): settles a PutObject whose outcome became uncertain after its permit (`after`) with
+/// `Reconcile(fence = true)` (`ask`), at most [`RECONCILE_ATTEMPTS`] attempts within [`RECONCILE_BUDGET`], each through
+/// a live bit-11 session of `peers`; never a replay (SEAM-08 INV-RPC-07). `committed` is the PUT's success, rendered from
+/// the reconciled outcome; `fenced` is [`RECONCILE_FENCED`]; anything else is `ERR_OUTCOME_UNKNOWN`. One warn line per
+/// reconcile with the CommitId and the result, never key bytes (SEAM-18).
+///
+/// # Errors
+/// [`RECONCILE_FENCED`]'s `ERR_DEPENDENCY_UNAVAILABLE`, or `ERR_OUTCOME_UNKNOWN`.
+pub(crate) async fn reconcile_put(
+    peers: &(dyn ReconcilePeers + Sync),
+    h: &MetaHeader,
+    ask: &px::Reconcile,
+    after: ExecFail,
+) -> Result<Committed, ExecFail> {
+    let commit = hex16(&ask.commit_id);
+    let now = Instant::now();
+    let header = MetaHeader {
+        deadline: Deadline::after(now, RECONCILE_BUDGET),
+        ..h.clone()
+    };
+    let until = tokio::time::Instant::from_std(now) + RECONCILE_BUDGET;
+    let mut tried = 0u32;
+    let settled = loop {
+        if tried == RECONCILE_ATTEMPTS {
+            break Err(unknown_after(after, "every reconcile attempt failed"));
+        }
+        let Some(call) = peers.attempt(&header, ask) else {
+            break Err(unknown_after(
+                after,
+                "no live storage session advertises reconcile.fence",
+            ));
+        };
+        tried += 1;
+        match tokio::time::timeout_at(until, call).await {
+            Ok(Ok(r)) => break judge(ask, &r, after),
+            Ok(Err(f)) => {
+                tracing::warn!(commit = %commit, attempt = tried, err.code = f.code.name(), rule = f.rule,
+                    "a PUT's reconcile attempt failed");
+            }
+            Err(_) => break Err(unknown_after(after, "the reconcile ran out of its budget")),
+        }
+    };
+    let result = match &settled {
+        Ok(_) => "committed",
+        Err(f) if f.rule == RECONCILE_FENCED => "fenced",
+        Err(_) => "unknown",
+    };
+    tracing::warn!(commit = %commit, attempts = tried, cause = after.code.name(), result,
+        "a PUT's uncertain outcome was reconciled");
+    settled
+}
+
+/// S1.16: the client's answer from one `ReconcileResult` `r` of `ask`.
+fn judge(
+    ask: &px::Reconcile,
+    r: &px::ReconcileResult,
+    after: ExecFail,
+) -> Result<Committed, ExecFail> {
+    use px::reconcile_result::Outcome;
+    // SEAM-08 INV-RPC-07: Pending is refused after fence_if_unpublished (a protocol violation, never success or a retry)
+    if matches!(r.outcome, Some(Outcome::Pending(_))) {
+        tracing::error!(commit = %hex16(&ask.commit_id),
+            "storage answered Pending to a Reconcile with fence_if_unpublished: a protocol violation");
+        return Err(unknown_after(
+            after,
+            "storage answered Pending after a fence",
+        ));
+    }
+    if exec::validate_reconcile_result(r, true).is_err() {
+        return Err(unknown_after(after, "a ReconcileResult outside its shape"));
+    }
+    match &r.outcome {
+        Some(Outcome::Committed(o))
+            if o.commit_id == ask.commit_id && o.internal_generation == ask.generation =>
+        {
+            Ok(Committed {
+                etag: o.etag.clone(),
+                public_version_id: o.public_version_id.clone(),
+            })
+        }
+        Some(Outcome::Fenced(_)) => Err(fail(err::ERR_DEPENDENCY_UNAVAILABLE, RECONCILE_FENCED)),
+        _ => Err(unknown_after(after, "a ReconcileResult for another commit")),
+    }
+}
+
 /// (S4.7 folder ACL slice B) The rule a pinned PUT is refused by on a session without bit 25 `exec.put-pin` (a session
 /// to an older storage): never sent unpinned instead.
 pub(crate) const PUT_PIN_UNNEGOTIATED: &str =
@@ -509,6 +662,11 @@ fn required_features(body: &proto::envelope::Body) -> FeatureSet {
     // D36 (c), SEAM-08 INV-RPC-05: early windows require bit 20, so a worker that cannot hold them refuses the Dispatch
     if matches!(body, proto::envelope::Body::Dispatch(d) if d.early_windows > 0) {
         required = required.with(Feature::EXEC_EARLY_WINDOWS);
+    }
+    // SEAM-08 INV-RPC-05: (S1.16) a Reconcile's bucket, key and generation are bit 11's, so a worker without it refuses
+    // the request instead of reading it without them
+    if matches!(body, proto::envelope::Body::Reconcile(_)) {
+        required = required.with(Feature::RECONCILE_FENCE);
     }
     required
 }
@@ -1898,6 +2056,20 @@ impl ExecClient {
         stream: bool,
         attempt: u32,
     ) -> Result<(Zeroizing<Vec<u8>>, Duration), ExecFail> {
+        self.envelope_ids(h, m, body, stream, attempt, Vec::new())
+    }
+
+    /// [`Self::envelope_at`] with `ids.commit_id` = `commit_id` (S1.16: a `Reconcile`'s, equal to its body's; empty on
+    /// every other request).
+    fn envelope_ids(
+        &self,
+        h: &MetaHeader,
+        m: u32,
+        body: proto::envelope::Body,
+        stream: bool,
+        attempt: u32,
+        commit_id: Vec<u8>,
+    ) -> Result<(Zeroizing<Vec<u8>>, Duration), ExecFail> {
         // S6.23 M5a (C3): no new operation (a reservation or a dispatch) goes to a node the membership routes nothing
         // to, however this session was picked (the pool's last resort when it routes no place); a Reconcile of an
         // operation already sent still goes
@@ -1935,7 +2107,7 @@ impl ExecClient {
                 route_attempt: attempt,
                 // SEAM-08 INV-RPC-08: lb to storage is depth 1
                 delegation_depth: 1,
-                commit_id: Vec::new(),
+                commit_id,
             }),
             scope: Some(h.scope.clone()),
             budget_ms: budget.millis(),
@@ -1957,6 +2129,67 @@ impl ExecClient {
             Zeroizing::new(e.encode_to_vec()),
             Duration::from_millis(u64::from(budget.millis())),
         ))
+    }
+
+    /// S1.16 (G4 PR-1): one `Reconcile` `r` (EXEC 4) on this session, under `h`: its `ReconcileResult`, or why there
+    /// is none (a refusal, a lost session, the budget). Unary, on the session's one exec slot; never a body replay.
+    pub(crate) async fn reconcile(
+        &self,
+        h: &MetaHeader,
+        r: &px::Reconcile,
+    ) -> Result<px::ReconcileResult, ExecFail> {
+        let held = self.slot(h, SlotWait::Head).await?;
+        let h = &held.header;
+        let body = proto::envelope::Body::Reconcile(r.clone());
+        let (envelope, wait) =
+            self.envelope_ids(h, method::RECONCILE, body, false, 1, r.commit_id.clone())?;
+        let first = tokio::time::timeout(wait, async {
+            let mut s = self.session.open_unary(envelope, wait).await.map_err(|_| {
+                fail(
+                    err::ERR_TRANSPORT_LOST,
+                    "the Reconcile stream could not open",
+                )
+            })?;
+            s.recv().await.map_err(|_| {
+                fail(
+                    err::ERR_TRANSPORT_LOST,
+                    "the session ended during the Reconcile",
+                )
+            })
+        })
+        .await
+        .map_err(|_| {
+            fail(
+                err::ERR_DEADLINE_EXCEEDED,
+                "no ReconcileResult within the budget",
+            )
+        })??;
+        let Inbound::Response { body, .. } = first else {
+            return Err(internal(
+                "a Reconcile answered with other than its terminal RESPONSE",
+            ));
+        };
+        let resp = proto::ResponseEnvelope::decode(body.as_slice()).map_err(|_| {
+            fail(
+                err::ERR_MALFORMED_MESSAGE,
+                "a ReconcileResult RESPONSE that does not decode",
+            )
+        })?;
+        // `Body` wipes itself on drop, so the result is cloned out, never moved
+        match (wire_status(resp.status), &resp.body) {
+            (RpcStatus::Ok, Some(proto::response_envelope::Body::ReconcileResult(rr))) => {
+                Ok(rr.clone())
+            }
+            (RpcStatus::Ok, _) => Err(fail(
+                err::ERR_MALFORMED_MESSAGE,
+                "an OK Reconcile answer without a ReconcileResult",
+            )),
+            (status, _) => Err(peer_fail(
+                status,
+                resp.error,
+                "storage refused the Reconcile",
+            )),
+        }
     }
 
     /// The credit of one operation of `class` (SEAM-08 INV-RPC-09): with bit 12 negotiated (OD-RPC-15 (b)) the
@@ -2284,6 +2517,15 @@ impl ExecClient {
         declared_len: u64,
         (part, route): (Option<PartPermit>, RouteTry),
     ) -> Result<PutStream, ExecFail> {
+        // S1.16: what a PutObject's Reconcile names, taken before the target is sent
+        let reconcile = match &target {
+            px::target_identity::Kind::Put(t) if part.is_none() => Some(ReconcileTarget {
+                bucket: t.bucket.clone(),
+                key: t.key.clone(),
+                generation: t.generation.clone(),
+            }),
+            _ => None,
+        };
         // D37 item C: each step of SEAM-08 §3.14's stream start is a child span (bed_spans)
         let timer = crate::spans::Timer::start();
         let held = self.slot(h, SlotWait::Stream).await;
@@ -2334,6 +2576,7 @@ impl ExecClient {
             held,
             checksum: None,
             accepted: false,
+            reconcile,
         };
         if early == 0 {
             put.take_accepted().await?;
@@ -2766,6 +3009,7 @@ impl ExecClient {
                 op,
                 px::target_identity::Kind::Principal(target),
                 Vec::new(),
+                &mut None,
             )
             .await?
         {
@@ -2791,6 +3035,7 @@ impl ExecClient {
                 op,
                 px::target_identity::Kind::IdentityMapping(target),
                 Vec::new(),
+                &mut None,
             )
             .await?
         {
@@ -2815,6 +3060,7 @@ impl ExecClient {
                 op,
                 px::target_identity::Kind::FolderSecurity(target),
                 Vec::new(),
+                &mut None,
             )
             .await?
         {
@@ -2888,6 +3134,7 @@ impl ExecClient {
                 op,
                 px::target_identity::Kind::Delete(target),
                 Vec::new(),
+                &mut None,
             )
             .await?
         {
@@ -2913,6 +3160,7 @@ impl ExecClient {
                 op,
                 px::target_identity::Kind::Metadata(target),
                 Vec::new(),
+                &mut None,
             )
             .await?
         {
@@ -2938,6 +3186,7 @@ impl ExecClient {
                 op,
                 px::target_identity::Kind::Metadata(target),
                 Vec::new(),
+                &mut None,
             )
             .await?
         {
@@ -2962,6 +3211,7 @@ impl ExecClient {
                 op,
                 px::target_identity::Kind::Metadata(target),
                 Vec::new(),
+                &mut None,
             )
             .await?
         {
@@ -2986,6 +3236,7 @@ impl ExecClient {
                 op,
                 px::target_identity::Kind::WriterLock(target),
                 Vec::new(),
+                &mut None,
             )
             .await?
         {
@@ -3010,6 +3261,7 @@ impl ExecClient {
                 op,
                 px::target_identity::Kind::Upload(target),
                 Vec::new(),
+                &mut None,
             )
             .await?
         {
@@ -3022,11 +3274,16 @@ impl ExecClient {
     /// `Completed` with `Committed` (the multipart ETag). Never replayed: a lost session or `IO_COMMIT_AMBIGUOUS` is an
     /// unknown outcome, never success. A continued plan sends its `CompleteParts` EVENTs after the Dispatch, the last
     /// with END_STREAM (SEAM-08 §3.3), before it waits for the answer.
+    ///
+    /// S1.16 (G4 PR-1): an `IO_COMMIT_AMBIGUOUS` carrying the CommitId is reconciled through `pool` (fence = true), as a
+    /// PutObject's ([`reconcile_put`]). A lost session or timeout is still final here: the lb holds no CommitId for a
+    /// Complete until PR-2's `Accepted` (note r3 §3.3).
     pub(crate) async fn complete(
         &self,
         h: &MetaHeader,
         parts: DispatchParts,
         plan: CompletePlan,
+        pool: Option<&ExecPool>,
     ) -> Result<Committed, ExecFail> {
         let (target, more) = match plan {
             CompletePlan::One(t) => (t, Vec::new()),
@@ -3039,16 +3296,48 @@ impl ExecClient {
                 event: Some(px::stream_event::Event::CompleteParts(c)),
             })
             .collect();
-        match self
+        // S1.16: what a Reconcile of this Complete names (CompleteTarget fields 1, 2 and 4)
+        let (bucket, key, generation) = (
+            target.bucket.clone(),
+            target.key.clone(),
+            target.generation.clone(),
+        );
+        let mut ambiguous = None;
+        let done = self
             .unary(
                 h,
                 parts,
                 op,
                 px::target_identity::Kind::Complete(target),
                 trailer,
+                &mut ambiguous,
             )
-            .await?
-        {
+            .await;
+        let done = match (done, ambiguous, pool) {
+            // SEAM-08 INV-RPC-07: (S1.16) storage's own ambiguous commit names its CommitId: reconciled, never replayed
+            (Err(f), Some(commit_id), Some(pool))
+                if f.code == nv_stx_errors::io::IO_COMMIT_AMBIGUOUS =>
+            {
+                let ask = px::Reconcile {
+                    commit_id,
+                    fence_if_unpublished: true,
+                    bucket,
+                    key,
+                    generation,
+                };
+                return match Box::pin(reconcile_put(pool, h, &ask, f)).await {
+                    // (note r3 §3.2) the Complete XML's empty-ETag form (no <ETag> element) is PR-2's rendering: until
+                    // then a reconciled Complete whose version is gone keeps its unknown outcome, never `<ETag></ETag>`
+                    Ok(c) if c.etag.is_empty() => Err(unknown_after(
+                        f,
+                        "a reconciled Complete whose version is gone (no ETag to render)",
+                    )),
+                    other => other,
+                };
+            }
+            (done, _, _) => done?,
+        };
+        match done {
             px::outcome::Kind::Committed(o) => Ok(Committed {
                 etag: o.etag,
                 public_version_id: o.public_version_id,
@@ -3060,6 +3349,8 @@ impl ExecClient {
     /// Reserve (write), then a unary `Dispatch` whose only answer is `Completed`, checked by `op`. `trailer` (a
     /// continued Complete's `CompleteParts`; empty otherwise, and the Dispatch half-closes) follows the Dispatch, the
     /// last event with END_STREAM.
+    /// S1.16: `ambiguous` takes the CommitId of a Complete storage refused `IO_COMMIT_AMBIGUOUS` with a
+    /// `ReconcileRef::Commit` (its outcome is then reconciled by it, never replayed); every other caller passes `None`.
     async fn unary(
         &self,
         h: &MetaHeader,
@@ -3067,6 +3358,7 @@ impl ExecClient {
         mut op: Operation,
         target: px::target_identity::Kind,
         trailer: Vec<px::StreamEvent>,
+        ambiguous: &mut Option<Vec<u8>>,
     ) -> Result<px::outcome::Kind, ExecFail> {
         let held = self.slot(h, SlotWait::Head).await?;
         let h = &held.header;
@@ -3095,6 +3387,9 @@ impl ExecClient {
         let answer_by = if complete { until.max(idle()) } else { until };
         match recv_until(&mut stream, answer_by).await? {
             Inbound::Response { body, .. } => {
+                if complete {
+                    *ambiguous = ambiguous_commit(&body);
+                }
                 let c = completed(&body, "a unary operation")?;
                 match op.on_completed(&c) {
                     Ok(Step::Done(kind)) => Ok(kind),
@@ -3205,6 +3500,9 @@ pub(crate) struct PutStream {
     /// `Accepted` arrived. With early windows (D36 (c)) the stream starts without it, holding grants 0..k, and takes it
     /// when those run out or at the body's end.
     accepted: bool,
+    /// S1.16 (G4 PR-1): a PutObject's `PutTarget` fields 1, 2 and 4 (bucket, key, generation), which a `Reconcile` after
+    /// its permit names; `None` for an UploadPart (never reconciled, note r3 §1).
+    reconcile: Option<ReconcileTarget>,
 }
 
 /// (D36 (c)) The windows a single-shot PutObject of `declared_len` bytes posts before `Accepted`: none without the
@@ -3380,26 +3678,57 @@ impl PutStream {
 
     /// Ends the body: `StreamEnd` and the signed permit over what was posted (`md5` and `sha256` of the decoded body,
     /// `validated` = what CP-021's validator proved), then waits for `Completed`.
+    ///
+    /// S1.16 (G4 PR-1): after the permit was sent, an uncertain ending (storage's `Cancel`, a lost session, the answer
+    /// deadline, `IO_COMMIT_AMBIGUOUS`) is settled by `Reconcile(fence = true)` through `pool` ([`reconcile_put`]),
+    /// never by a replay of the body (SEAM-08 INV-RPC-07). Before the permit nothing changes.
     pub(crate) async fn finish(
-        self,
+        mut self,
         peer: &ExecPeer,
         md5: [u8; 16],
         digest: ReceivedDigest,
         validated: u32,
+        pool: Option<&ExecPool>,
     ) -> Result<Committed, ExecFail> {
-        match self.finish_outcome(peer, md5, digest, validated).await? {
-            px::outcome::Kind::Committed(o) => Ok(Committed {
+        match self.finish_outcome(peer, md5, digest, validated).await {
+            Ok(px::outcome::Kind::Committed(o)) => Ok(Committed {
                 etag: o.etag,
                 public_version_id: o.public_version_id,
             }),
-            _ => Err(internal("a PUT Completed that is not its commit")),
+            Ok(_) => Err(internal("a PUT Completed that is not its commit")),
+            Err(f) => {
+                let Some(ask) = self.uncertain(&f) else {
+                    return Err(f);
+                };
+                let header = self.held.header.clone();
+                // the stream (CANCEL if still open) and the session's slot go first: the reconcile may take this session
+                drop(self);
+                match pool {
+                    Some(pool) => Box::pin(reconcile_put(pool, &header, &ask, f)).await,
+                    None => Err(unknown_after(f, "no storage pool to reconcile through")),
+                }
+            }
         }
+    }
+
+    /// S1.16: the `Reconcile(fence = true)` this PutObject's failure `f` calls for: only after its permit was sent, and
+    /// only for an uncertain ending ([`uncertain_after_permit`]). `None` for an UploadPart or any other failure.
+    fn uncertain(&self, f: &ExecFail) -> Option<px::Reconcile> {
+        let t = self.reconcile.as_ref()?;
+        let commit_id = self.op.commit_id()?.to_vec();
+        (self.ended && uncertain_after_permit(f)).then(|| px::Reconcile {
+            commit_id,
+            fence_if_unpublished: true,
+            bucket: t.bucket.clone(),
+            key: t.key.clone(),
+            generation: t.generation.clone(),
+        })
     }
 
     /// Pilot multipart: ends a part's body as [`PutStream::finish`] does, with a `PermitPart`; the staged part's ETag
     /// (quoted, as storage stored it).
     pub(crate) async fn finish_part(
-        self,
+        mut self,
         peer: &ExecPeer,
         md5: [u8; 16],
         digest: ReceivedDigest,
@@ -3412,7 +3741,7 @@ impl PutStream {
     }
 
     async fn finish_outcome(
-        mut self,
+        &mut self,
         peer: &ExecPeer,
         md5: [u8; 16],
         digest: ReceivedDigest,
@@ -3746,6 +4075,19 @@ fn wire_status(v: u32) -> RpcStatus {
     RpcStatus::from_wire(v).unwrap_or(RpcStatus::ProtocolViolation)
 }
 
+/// S1.16: the 16-byte CommitId of a terminal refusal `IO_COMMIT_AMBIGUOUS` carrying `ReconcileRef::Commit` (wire kind 1);
+/// `None` for any other answer.
+fn ambiguous_commit(body: &[u8]) -> Option<Vec<u8>> {
+    let r = proto::ResponseEnvelope::decode(body).ok()?;
+    let e = r.error.as_ref()?;
+    let rr = e.reconcile.as_ref()?;
+    (wire_status(r.status) != RpcStatus::Ok
+        && ErrorCode::from_wire(e.code) == Some(nv_stx_errors::io::IO_COMMIT_AMBIGUOUS)
+        && rr.kind == 1
+        && rr.id.len() == 16)
+        .then(|| rr.id.clone())
+}
+
 /// The terminal RESPONSE: `Completed`, or the peer's refusal.
 fn completed(body: &[u8], what: &'static str) -> Result<px::Completed, ExecFail> {
     let r = proto::ResponseEnvelope::decode(body).map_err(|_| {
@@ -3957,6 +4299,8 @@ mod place_tests {
     /// another node has none idle; DENY of the preference: one target, the preference off, or no live own-node session
     /// keep today's pick, each with its reason (off: a pair in neither cache is probed first, `OffProbed`).
     /// CT-RPC-40 (unit part): a session with no own node (unknown topology) is never scored as local (`RemoteNoLocal`).
+    /// CT-TOP-28 and CT-RPC-20 (unit part, at node grain): with comparable cost a PutObject picks the own node
+    /// (`Local`); with no live own-node session (the compute-only case) it routes remotely (`RemoteNoLocal`).
     #[test]
     fn a_put_prefers_the_own_node_and_says_why_when_it_does_not() {
         let p = pool();
@@ -3998,6 +4342,7 @@ mod place_tests {
 
     /// Saturation: every own-node session busy while another node has an idle one sends the PUT to that node; with no
     /// idle session anywhere the own node keeps it.
+    /// CT-TOP-28 and CT-RPC-20 (unit part, at node grain): the faster remote wins over a saturated own node.
     #[test]
     fn a_saturated_own_node_sends_the_put_to_an_idle_other_node() {
         let p = pool();
@@ -4138,6 +4483,7 @@ mod place_tests {
 
     /// The other placements are never probed: the preference off with the pick's pair cached eligible (`off`, routed as
     /// before), and one target. (Off with a pair in neither cache is probed: the `off_` tests below.)
+    /// CT-TOP-28 (unit part): the preference is soft; with it off, a PUT routes as before and nothing extra is asked.
     #[test]
     fn no_other_placement_is_probed() {
         let off = off_pool();
@@ -6034,3 +6380,8 @@ mod put_pin_tests {
         );
     }
 }
+
+// CT-RPC-14 and CT-S3-33 (unit part): S1.16 G4 PR-1, the reconcile of a PutObject's uncertain ending
+#[cfg(test)]
+#[path = "reconcile_tests.rs"]
+mod reconcile_tests;

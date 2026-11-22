@@ -467,7 +467,7 @@ fn s219_c18_refusals_bad_ids_missing_options_and_option_ownership() {
         (sc(&["--idempotency-key", KEY]), "--idempotency-key to"),
         (
             sc(&["--secret-out", "/s"]),
-            "--secret-out belongs to `user create` only",
+            "--secret-out belongs to `user create` and `user s3-credentials create` only",
         ),
         (sc(&["--tenant", TN]), "--tenant and --namespace belong to"),
         (
@@ -493,7 +493,7 @@ fn s219_c18_refusals_bad_ids_missing_options_and_option_ownership() {
                 "--secret-out",
                 "/s",
             ],
-            "--secret-out belongs to `user create` only",
+            "--secret-out belongs to `user create` and `user s3-credentials create` only",
         ),
         (
             vec![
@@ -521,7 +521,7 @@ fn s219_c18_refusals_bad_ids_missing_options_and_option_ownership() {
         ),
         (
             vec!["user", "list", "--tenant", TN, "--secret-out", "/s"],
-            "--secret-out belongs to `user create` only",
+            "--secret-out belongs to `user create` and `user s3-credentials create` only",
         ),
         (
             vec!["racks", "snapshot", "--namespace", NS, "--ticket-out", "/t"],

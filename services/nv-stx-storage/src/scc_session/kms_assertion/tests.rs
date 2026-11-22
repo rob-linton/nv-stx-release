@@ -91,6 +91,11 @@ impl TestMinter {
         Self::new(NOW_S + DAY)
     }
 
+    /// The signing leaf's DER (S4.10b2-1: the own leaf the relayed assertion is checked against).
+    pub(crate) fn leaf_der(&self) -> &[u8] {
+        &self.leaf.cert_der
+    }
+
     fn without_kms(mut self) -> Self {
         self.authority = None;
         self
@@ -256,6 +261,50 @@ fn s414_an_assertion_is_minted_only_for_the_op_of_its_action() {
         let bytes = with(action, op).unwrap();
         kms_verifies(&m.ca, &bytes, op, OP_BODY, scope()).unwrap();
     }
+}
+
+/// (S4.10b2-1b; nv-stx7's SEAM-14 ruling Q3 (a), (b)) only the registration action mints for RegisterSecurityDomain
+/// 0x0201. DENY: rotate's, revoke's, the key reads' and the profile update's ALLOW never mint for 0x0201, and the
+/// registration's ALLOW never mints for RotateKey 0x0220 (or any other op). ALLOW: the registration's own 0x0201 mints
+/// what the KMS verifies, with roles exactly {"namespace.key-admin"}.
+#[test]
+fn s410b2_1b_only_the_registration_action_mints_for_0x0201() {
+    let m = TestMinter::valid();
+    let with = |action: &str, op: u16| {
+        let (mut rq, mut kms) = request(OP_BODY);
+        rq.action = action.parse().unwrap();
+        kms.op = op;
+        rq.kms_op = Some(kms);
+        mint(
+            Some(&m),
+            &rq,
+            &kms,
+            key_admin(),
+            cluster(),
+            Some(&QUALIFIED),
+            false,
+        )
+    };
+    let register = "mgmt:namespaces.keys.security_domains.register";
+    for (action, op) in [
+        ("mgmt:namespaces.keys.rotate", 0x0201u16),
+        ("mgmt:namespaces.keys.revoke", 0x0201),
+        ("mgmt:namespaces.keys.list", 0x0201),
+        ("mgmt:namespaces.keys.get", 0x0201),
+        ("mgmt:namespaces.security_profile.update", 0x0201),
+        (register, 0x0220),
+        (register, 0x0222),
+        (register, 0x0228),
+    ] {
+        assert_eq!(
+            with(action, op).unwrap_err(),
+            NoMint::OpNotForAction,
+            "{action} {op:#06x}"
+        );
+    }
+    let bytes = with(register, 0x0201).unwrap();
+    let a = kms_verifies(&m.ca, &bytes, 0x0201, OP_BODY, scope()).unwrap();
+    assert_eq!(a.roles, key_admin());
 }
 
 #[test]

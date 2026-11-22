@@ -256,10 +256,25 @@ fn name_row(mem: &Mem, t: u8, name: &str) -> Option<NamespaceNameIndex> {
     )
     .map(|v| v.record)
 }
-/// Whether `(t, n)` has any of its namespace-domain rows: fence, profile v1 or a stripe.
+/// Tenant `t`'s root (`[t + 1; 16]`, as [`tenant_scope`] creates it).
+fn root_of(t: u8) -> [u8; 16] {
+    [t + 1; 16]
+}
+/// `who`'s principal mirror in `(t, n)`, if stored.
+fn mirror_of(mem: &Mem, t: u8, n: u8, who: [u8; 16]) -> Option<PrincipalMirror> {
+    mem.get::<PrincipalMirror>(
+        &create_scope(t, n, P),
+        &PrincipalMirrorKey {
+            principal: pid(who),
+        },
+    )
+    .map(|v| v.record)
+}
+/// Whether `(t, n)` has any of its namespace-domain rows: fence, profile v1, a stripe or (S2.x-M) the root's mirror.
 fn has_namespace_rows(mem: &Mem, t: u8, n: u8) -> bool {
     let s = create_scope(t, n, P);
-    mem.get::<NamespaceFence>(&s, &NamespaceFenceKey).is_some()
+    mirror_of(mem, t, n, root_of(t)).is_some()
+        || mem.get::<NamespaceFence>(&s, &NamespaceFenceKey).is_some()
         || mem
             .get::<NamespaceSecurityProfile>(
                 &s,
@@ -348,6 +363,20 @@ fn s36b_a_super_admin_creates_a_namespace_with_its_rows_t2_event_and_record() {
             .unwrap();
         assert_eq!(row.record.policy_generation, 1);
     }
+    // (S2.x-M) tenant A's root is an Active LocalUser member homed in A at generation 1; nobody else's mirror is written
+    let m = mirror_of(&mem, A, 0x71, root_of(A)).expect("the root's mirror");
+    assert_eq!(
+        m,
+        PrincipalMirror::new(
+            &pid(root_of(A)),
+            1,
+            PrincipalKind::LocalUser,
+            PrincipalHome::Tenant(tid(A)),
+            true
+        )
+    );
+    assert!(mirror_of(&mem, A, 0x71, root_of(B)).is_none());
+    assert!(mirror_of(&mem, A, 0x71, P).is_none());
     assert_eq!(t2_events(&mem), events + 1);
     let rec = mem
         .get::<AdminIdempotencyRecord>(
@@ -579,6 +608,11 @@ fn s36b_a_failed_create_leaves_no_namespace_rows_behind() {
         !has_namespace_rows(&mem, A, 0x71),
         "no fence, profile or stripe"
     );
+    // (S2.x-M) the root's mirror is staged in the same transaction: the refused commit leaves none
+    assert!(
+        mirror_of(&mem, A, 0x71, root_of(A)).is_none(),
+        "no root mirror"
+    );
     assert_eq!(t2_events(&mem), events, "no T2 event");
     // PRESERVE
     create(&mem, P, A, 0x71, "analytics", 3).unwrap();
@@ -630,4 +664,125 @@ fn s36b_only_the_exact_scopes_are_served() {
     // PRESERVE
     create(&mem, P, A, 0x71, "analytics", 1).unwrap();
     assert_eq!(owner(&mem, A, 0x71).unwrap(), Some(tid(A)));
+}
+
+/// (S2.x-M) The ring key the test sealer seals the added credential's secret with.
+const RING_KEY: [u8; 32] = [0x6c; 32];
+/// The added credential's secret.
+const SECRET: [u8; nv_stx_auth::s3cred::SECRET_LEN] = [0x5d; nv_stx_auth::s3cred::SECRET_LEN];
+
+/// `who` (a tenant root) adds its own S3 credential `akid` in `(t, n)` through `add_tenant_user_credential`, the product
+/// path of `POST /v1/tenants/{t}/users/{who}/s3-credentials`, granted on super administrator `P`'s System allow (its
+/// binding `[0xB1; 16]`, planted at record revision 1), self-marked with `commit(c)`.
+fn root_adds_own_key(
+    mem: &Mem,
+    t: u8,
+    n: u8,
+    who: [u8; 16],
+    c: u8,
+    akid: &str,
+) -> Result<crate::principal_admin::TenantUserCreated, MdError> {
+    use crate::principal_admin::{CreatePrincipalRequest, CreatedIds, add_tenant_user_credential};
+    use nv_stx_metadata::authority::{IngressWriteFacts, OutboxEventDraft};
+    use nv_stx_metadata::outbox::EventClass;
+    use nv_stx_types::id::{CredentialId, OutboxEventId};
+    let allow = IngressWriteFacts {
+        principal: pid(P),
+        principal_state_generation: GEN,
+        binding: RoleBindingId::from_bytes([0xB1; 16]).unwrap(),
+        binding_revision: 1,
+    };
+    let s = MetadataScope::for_test_tenant_user_s3_credential_create(
+        pair(t, n),
+        allow,
+        pid(who),
+        commit(c),
+        deadline(),
+    );
+    let req = CreatePrincipalRequest {
+        scope: &s,
+        principal: pid(who),
+        credential: CredentialId::from_bytes([c; 16]).unwrap(),
+        access_key_id: akid,
+        secret: &SECRET,
+        created_at_ms: 1_800_000_000_000,
+        commit_id: commit(c),
+    };
+    let key = ProfileIdempotency {
+        operation: "tenants.users.s3_credentials.create".into(),
+        ..idem(P, 0x2000 + u64::from(c), c)
+    };
+    let sealer = nv_stx_auth::s3cred::seal::RingSecretSealer::new(Some((
+        1,
+        zeroize::Zeroizing::new(RING_KEY),
+    )))
+    .unwrap();
+    block_on(add_tenant_user_credential(
+        mem,
+        &sealer,
+        &req,
+        &key,
+        |ids: &CreatedIds<'_>| {
+            Ok((
+                OutboxEventDraft {
+                    event_id: OutboxEventId::from_bytes([0xE7; 16]).unwrap(),
+                    class: EventClass::AuditRequired,
+                    partition: 0,
+                    time_ns: 1,
+                    commit_id: Some(commit(c)),
+                    policy_generation: 1,
+                    trace_id: None,
+                    data: [
+                        ids.principal.as_bytes().as_slice(),
+                        ids.credential.as_bytes(),
+                    ]
+                    .concat(),
+                },
+                [0xAF; 16],
+            ))
+        },
+    ))
+}
+
+/// (S2.x-M, XO GO of 22 November 2026; SEAM-14 INV-AUZ-62 and §3.8 check 4) ALLOW: after a namespace create, tenant A's
+/// root mints its own S3 key there through the product add-credential path (before the create its request is the
+/// concealed not-found, nothing written). DENY on the same fixture: tenant B's root (homed in B, a member of B's new
+/// namespace only) gets the concealed `ERR_CONCEALED_NOT_FOUND` for A's namespace, and A's root for B's, each with the
+/// store byte-identical; neither root gains a mirror in the other tenant's namespace. PRESERVE: B's root mints its own
+/// key in B's namespace.
+#[test]
+fn s2xm_a_new_namespace_lets_its_tenant_root_mint_its_own_s3_key_and_no_other_root() {
+    const AKID_A: &str = "NXWWWWWWWWWWWWWWWWWW";
+    const AKID_B: &str = "NXYYYYYYYYYYYYYYYYYY";
+    let mem = store();
+    let before = mem.snapshot();
+    assert_eq!(
+        code(root_adds_own_key(&mem, A, 0x71, root_of(A), 0xC1, AKID_A)),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    assert_eq!(mem.snapshot(), before);
+    create(&mem, P, A, 0x71, "analytics", 1).unwrap();
+    create(&mem, P, B, 0x72, "analytics", 2).unwrap();
+    // DENY: another tenant's root, in either direction: concealed, nothing written
+    let before = mem.snapshot();
+    for (t, n, who, c, akid) in [
+        (A, 0x71, root_of(B), 0xC2, AKID_B),
+        (B, 0x72, root_of(A), 0xC3, AKID_A),
+    ] {
+        assert_eq!(
+            code(root_adds_own_key(&mem, t, n, who, c, akid)),
+            err::ERR_CONCEALED_NOT_FOUND
+        );
+        assert_eq!(mem.snapshot(), before, "nothing written");
+        assert!(mirror_of(&mem, t, n, who).is_none());
+    }
+    // ALLOW: A's root mints its own key in A's new namespace
+    let out = root_adds_own_key(&mem, A, 0x71, root_of(A), 0xC4, AKID_A).unwrap();
+    assert_eq!(
+        (out.principal, out.access_key_id.as_str(), out.replayed),
+        (pid(root_of(A)), AKID_A, false)
+    );
+    assert_ne!(mem.snapshot(), before);
+    // PRESERVE: B's root in B's namespace
+    root_adds_own_key(&mem, B, 0x72, root_of(B), 0xC5, AKID_B).unwrap();
 }
