@@ -62,10 +62,7 @@ fn no_env(_: &str) -> Option<OsString> {
 /// The family `main` hands `argv` to before the profile grammar, in `main`'s order, and that family's parse.
 fn local_family(argv: &[&str]) -> Option<(&'static str, Result<(), String>)> {
     if super::is_schema(argv) {
-        let r = (argv == ["schema"])
-            .then_some(())
-            .ok_or_else(|| "schema takes no arguments".to_owned());
-        return Some(("schema", r));
+        return Some(("schema", super::parse_schema(argv).map(drop)));
     }
     if crate::core::parse_argv(argv).is_some() {
         return Some(("core", Ok(())));
@@ -1090,23 +1087,47 @@ fn schema_entry_is_pinned() {
     );
 }
 
-/// DENY: `schema` with any argument is a usage error with nothing on stdout; it never reads a profile or connects.
+/// DENY: `schema` with any argument but exactly `--format skill-index` is a usage error with nothing on stdout; it
+/// never reads a profile or connects. ALLOW: `schema --format skill-index` prints the skill index, exit 0 (S2.19 slice
+/// 3; until then `schema` took no argument at all, and this test was `schema_takes_no_arguments`).
 #[test]
-fn schema_takes_no_arguments() {
+fn schema_takes_only_the_skill_index_format() {
     for argv in [
         &["schema", "--endpoint", "https://node.example"][..],
         &["schema", "--profile", "lab"],
         &["schema", "extra"],
+        &["schema", "--format"],
+        &["schema", "--format", "json"],
+        &["schema", "--format", "skill-index", "extra"],
+        &[
+            "schema",
+            "--format",
+            "skill-index",
+            "--format",
+            "skill-index",
+        ],
+        &["schema", "--format=skill-index"],
+        &["schema", "extra", "--format", "skill-index"],
+        &["schema", "skill-index"],
     ] {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         assert_eq!(cli(argv, &mut out, &mut err), 2, "{argv:?}");
-        assert!(out.is_empty());
+        assert!(out.is_empty(), "{argv:?}");
         assert!(
             String::from_utf8(err)
                 .unwrap()
-                .contains("schema takes no arguments")
+                .contains("schema takes no arguments but --format skill-index"),
+            "{argv:?}"
         );
+        assert!(super::parse_schema(argv).is_err(), "{argv:?}");
     }
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    assert_eq!(
+        cli(&["schema", "--format", "skill-index"], &mut out, &mut err),
+        0
+    );
+    assert!(err.is_empty());
+    assert_eq!(String::from_utf8(out).unwrap(), super::skill_index());
     assert!(super::is_schema(&["schema", "x"]) && !super::is_schema(&["health", "show"]));
 }
 

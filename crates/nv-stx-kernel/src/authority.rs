@@ -62,6 +62,7 @@ pub use nv_stx_types::context::NamespaceAuthzReadGrant;
 pub use nv_stx_types::context::NamespaceProfileGrant;
 pub use nv_stx_types::context::OutboxScanGrant;
 pub use nv_stx_types::context::OutboxScanPass;
+pub use nv_stx_types::context::ProtectionAuditGrant;
 pub use nv_stx_types::context::ProtectionCensusGrant;
 pub use nv_stx_types::context::RetireCensusGrant;
 pub use nv_stx_types::context::RoleBindingReadGrant;
@@ -1703,7 +1704,9 @@ pub fn mint_audit_seal_context(
     feature = "backup-read-mint",
     feature = "bucket-binding-mint",
     feature = "installation-admin-mint",
-    feature = "retire-census-mint"
+    feature = "retire-census-mint",
+    feature = "protection-census-mint",
+    feature = "protection-audit-mint"
 ))]
 pub(crate) fn storage_admitted_now(
     live: &dyn LiveAuthority,
@@ -2424,6 +2427,53 @@ pub fn mint_protection_census_grant(
     // PROTECTION_CENSUS_GRANT_MAX, whatever deadline the caller passes
     let deadline = deadline.earliest(Deadline::after(now, PROTECTION_CENSUS_GRANT_MAX));
     Ok(ProtectionCensusGrant::mint(
+        &SEAL,
+        scope,
+        ns.namespace_epoch,
+        ns.policy_generation,
+        local.issuer,
+        deadline,
+    ))
+}
+
+/// The longest a [`ProtectionAuditGrant`] lives, whatever deadline its caller passes: one short transaction that writes
+/// one outbox event.
+#[cfg(feature = "protection-audit-mint")]
+pub const PROTECTION_AUDIT_GRANT_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// S4.32 S6r PR C (the lost-rows census's per-transition audit record; XO ruling option 1, 22 November 2026; kernel
+/// feature `protection-audit-mint`, granted to nv-stx-storage alone): the [`ProtectionAuditGrant`] under which the census
+/// owner writes ONE `top.protection.rows_lost` event into one namespace's outbox partition 0, in a transaction of its
+/// own (`MetadataScope::for_protection_audit`, purpose `ProtectionAudit`). Shaped like [`mint_protection_census_grant`]
+/// and [`mint_audit_seal_context`]: every value comes from the live view or this instance's own admission, never from
+/// the caller, who names only the namespace; no bucket, no principal (the writer is this storage instance, the event's
+/// actor the system service `storage`), and a deadline capped at [`PROTECTION_AUDIT_GRANT_MAX`]. It does not require
+/// that this node serve the namespace: the census owner counts every listed namespace (M3), and records each
+/// transition it counts.
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): this instance is not a storage instance whose admission names it, it holds no live
+///   admission, or the namespace is unknown to the live view or not `Active`.
+/// - `StaleGeneration`: this instance's admission is not the live one, or `deadline` has already passed.
+// SEAM-02 INV-DM-09: the grant takes its authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-34: an admitted storage instance, now, for an Active namespace; nothing else
+#[cfg(feature = "protection-audit-mint")]
+pub fn mint_protection_audit_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    scope: NamespaceScope,
+    deadline: Deadline,
+) -> Result<ProtectionAuditGrant, DomainError> {
+    storage_admitted_now(live, local)?;
+    let ns = live.namespace(&scope).ok_or(DomainError::ScopeMismatch)?;
+    let now = std::time::Instant::now();
+    if deadline.expired(now) {
+        return Err(DomainError::StaleGeneration);
+    }
+    // SEAM-14 INV-AUZ-34: the grant lives no longer than the caller's deadline, and never more than
+    // PROTECTION_AUDIT_GRANT_MAX, whatever deadline the caller passes
+    let deadline = deadline.earliest(Deadline::after(now, PROTECTION_AUDIT_GRANT_MAX));
+    Ok(ProtectionAuditGrant::mint(
         &SEAL,
         scope,
         ns.namespace_epoch,
@@ -5985,6 +6035,66 @@ mod tests {
             assert_eq!(g.scope(), ns(2));
             assert_eq!(g.namespace_epoch(), live_ns.namespace_epoch);
             assert_eq!(g.policy_generation(), live_ns.policy_generation);
+        }
+
+        /// S4.32 S6r PR C (XO ruling option 1). DENY: an lb instance (admitted), a storage instance with no live
+        /// admission, one at a stale admission, a namespace the live view does not answer (unknown or not Active) and a
+        /// spent deadline are each refused; a deadline an hour away is cut to PROTECTION_AUDIT_GRANT_MAX. ALLOW: an
+        /// admitted storage instance mints a grant for the Active namespace at its live epoch and policy generation,
+        /// writer itself, and its scope is the self-marked ProtectionAudit scope of that namespace with no principal.
+        #[cfg(feature = "protection-audit-mint")]
+        #[test]
+        fn s432_s6r_protection_audit_grant_is_minted_only_by_an_admitted_storage_instance() {
+            use nv_stx_metadata::authority::{MetadataScope, ScopePurpose};
+            use nv_stx_types::id::CommitId;
+            let l = storage_live();
+            let mut lb_admitted = l.clone();
+            lb_admitted.admissions.insert(lb().issuer, lb().admission);
+            let mut stale = l.clone();
+            let mut a = local().admission;
+            a.generation = AdmissionGeneration::new(9).unwrap();
+            stale.admissions.insert(local().issuer, a);
+            let spent = Deadline::after(Instant::now(), Duration::ZERO);
+            std::thread::sleep(Duration::from_millis(2));
+            for (live, who, n, d, want) in [
+                (
+                    &lb_admitted,
+                    lb(),
+                    2,
+                    deadline(),
+                    DomainError::ScopeMismatch,
+                ),
+                (&live(), local(), 2, deadline(), DomainError::ScopeMismatch),
+                (&stale, local(), 2, deadline(), DomainError::StaleGeneration),
+                (&l, local(), 3, deadline(), DomainError::ScopeMismatch),
+                (&l, local(), 2, spent, DomainError::StaleGeneration),
+            ] {
+                assert_eq!(
+                    mint_protection_audit_grant(live, &who, ns(n), d).unwrap_err(),
+                    want
+                );
+            }
+            let far = Deadline::after(Instant::now(), Duration::from_secs(3600));
+            let g = mint_protection_audit_grant(&l, &local(), ns(2), far).unwrap();
+            assert!(
+                g.deadline()
+                    .expired(Instant::now() + PROTECTION_AUDIT_GRANT_MAX)
+            );
+            // PRESERVE on the same fixtures
+            let near = Deadline::after(Instant::now(), Duration::from_secs(2));
+            let g = mint_protection_audit_grant(&l, &local(), ns(2), near).unwrap();
+            let live_ns = l.namespaces[&ns(2)];
+            assert_eq!(g.deadline(), near);
+            assert_eq!(g.minted_by(), local().issuer);
+            assert_eq!(g.scope(), ns(2));
+            assert_eq!(g.namespace_epoch(), live_ns.namespace_epoch);
+            assert_eq!(g.policy_generation(), live_ns.policy_generation);
+            let commit = CommitId::from_bytes([0x58; 16]).unwrap();
+            let s = MetadataScope::for_protection_audit(g, commit);
+            assert_eq!(s.purpose(), ScopePurpose::ProtectionAudit);
+            assert_eq!(s.self_marked_commit(), Some(&commit));
+            assert!(s.principal().is_none());
+            assert_eq!(s.namespace_id(), Some(ns(2).namespace));
         }
 
         /// S5.8 slice 1 (nv-stx5's SEAM-03 ruling of 15 November 2026, item 3 (a)). ALLOW: CP-023's forwarded dispatch
