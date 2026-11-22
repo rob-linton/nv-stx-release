@@ -334,6 +334,7 @@ use crate::authority::BucketRecordKey;
 use crate::authority::FAMILY_ADMIN_IDEMPOTENCY;
 use crate::authority::FAMILY_AUDIT_BATCH;
 use crate::authority::FAMILY_BACKUP_RECORD;
+use crate::authority::FAMILY_BUCKET_ENCRYPTION_PROFILE;
 use crate::authority::FAMILY_BUCKET_NAME_CATALOG;
 use crate::authority::FAMILY_BUCKET_RECORD;
 use crate::authority::FAMILY_BUDGET_GRANT;
@@ -387,6 +388,7 @@ use crate::authority::NamespaceKey;
 use crate::authority::NamespaceOwnershipKey;
 use crate::authority::NamespaceSecurityProfileKey;
 use crate::authority::OP_AUDIT_SEAL;
+use crate::authority::OP_CREATE_BUCKET;
 use crate::authority::OP_PARITY_SCRUB;
 use crate::authority::OP_SCRUB_OPEN;
 use crate::authority::OUTBOX_PARTITIONS;
@@ -1235,6 +1237,9 @@ pub struct ScopeGate {
     /// ([`MetadataScope::tenant_user_credential_revoke`]): its three exact keys and its two writes. `Some` marks the gate
     /// as that scope's ([`ScopeGate::principal_admin_revoke`]); `None` for every other (boxed, as `feed_audit`).
     credential_revoke: Option<Box<RevokeArm>>,
+    /// (S4.10a) A `BucketAdmin` scope of CreateBucket ([`OP_CREATE_BUCKET`]): the one scope that may write a
+    /// BucketEncryptionProfile `0xC1` row, and only insert-if-absent ([`ScopeGate::put`]).
+    bucket_create: bool,
 }
 
 /// (S3.6 slice 4; SEAM-03 owner nv-stx's ruling 14a Q2) The revoke-credential arm's keys, each built by the codec under
@@ -1959,6 +1964,8 @@ impl ScopeGate {
             feed_audit: None,
             credential_mirror,
             credential_revoke,
+            bucket_create: scope.purpose() == ScopePurpose::BucketAdmin
+                && scope.operation() == Some(OP_CREATE_BUCKET),
         })
     }
 
@@ -3348,6 +3355,14 @@ impl ScopeGate {
         expected: Option<Option<u64>>,
     ) -> Result<(), MdError> {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Put)?;
+        // SEAM-02 INV-DM-13: (S4.10a) a bucket's encryption profile is written once, by its CreateBucket, and never
+        // updated: only that scope writes a 0xC1 row, and only insert-if-absent
+        if R::DOMAIN == DomainClass::Namespace
+            && R::FAMILY == FAMILY_BUCKET_ENCRYPTION_PROFILE
+            && (!self.bucket_create || expected != Some(None))
+        {
+            return Err(violation());
+        }
         self.principal_admin_fence(R::DOMAIN, R::FAMILY, None)?;
         self.principal_admin_allow(R::DOMAIN, R::FAMILY, None)?;
         self.principal_admin_idem(

@@ -49,7 +49,8 @@ use crate::head_place::Placement;
 use crate::lb_adapter::PolicySnapshot;
 use crate::read_snapshot::SnapshotSource;
 
-/// The family of BucketEncryptionProfile rows (SEAM-03 key layout `0xC1`; no codec yet).
+/// The family of BucketEncryptionProfile rows (SEAM-03 key layout `0xC1`; carried verbatim here, codec in
+/// `nv_stx_metadata::authority` since S4.10a).
 pub const FAMILY_BUCKET_ENCRYPTION_PROFILE: u8 = 0xC1;
 
 /// The family of SupersedingEnvelope rows (SEAM-03 key layout `0x26`; no value codec yet).
