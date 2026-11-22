@@ -140,11 +140,17 @@ impl Systemctl for Sysusers {
                     let gid = 2000 + u32::try_from(self.group.lines().count()).unwrap();
                     self.group.push_str(&format!("{}:x:{gid}:\n", f[1]));
                 }
+                // like systemd-sysusers, a membership that exists already is left as it is (a re-install re-applies the
+                // same fragment and must change nothing, EX-D0-08)
                 "m" => {
                     let mut out = String::new();
                     for l in self.group.lines() {
                         out.push_str(l);
-                        if l.starts_with(&format!("{}:", f[2])) {
+                        let already = l
+                            .rsplit(':')
+                            .next()
+                            .is_some_and(|m| m.split(',').any(|x| x == f[1]));
+                        if l.starts_with(&format!("{}:", f[2])) && !already {
                             out.push_str(if l.ends_with(':') { "" } else { "," });
                             out.push_str(f[1]);
                         }
