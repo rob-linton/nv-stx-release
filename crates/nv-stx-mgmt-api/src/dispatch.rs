@@ -142,6 +142,20 @@ pub const OPERATION_RESTORE_GET: &str = "metadata.restore.get";
 /// (S4.18 T4-1c) The one [`METHOD_METADATA_DISPATCH`] operation the agent relays inside an open
 /// [`OPERATION_RESTORES_ABORT`] dispatch, and only there: CP-019 moves the restore to `Aborted`.
 pub const OPERATION_RESTORE_ABORT: &str = "metadata.restore.abort";
+/// (S4.18 T4-2) `POST /v1/namespaces/{namespace_id}/restores/{restore_id}/validate`: re-check a planned restore (V1-V6)
+/// and move it to `Validated` or `Failed`.
+pub const OPERATION_RESTORES_VALIDATE: &str = "namespaces.restores.validate";
+/// (S4.18 T4-2) `POST /v1/namespaces/{namespace_id}/restores/{restore_id}/start`: move a validated restore to `Staging`
+/// at stage generation 1, or resume a staging one at the next generation.
+pub const OPERATION_RESTORES_START: &str = "namespaces.restores.start";
+/// (S4.18 T4-2) The one [`METHOD_METADATA_DISPATCH`] operation the agent relays inside an open
+/// [`OPERATION_RESTORES_VALIDATE`] dispatch, and only there: storage re-reads the three repository objects, the kernel
+/// validates and CP-019 writes the record `Validated` or `Failed` in one transaction.
+pub const OPERATION_RESTORE_VALIDATE: &str = "metadata.restore.validate";
+/// (S4.18 T4-2) The one [`METHOD_METADATA_DISPATCH`] operation the agent relays inside an open
+/// [`OPERATION_RESTORES_START`] dispatch, and only there: CP-019 moves the restore to `Staging` at the next stage
+/// generation.
+pub const OPERATION_RESTORE_START: &str = "metadata.restore.start";
 
 /// (S4.18 T5-1) `POST /v1/namespaces/{namespace_id}/backups/{checkpoint_id}/export`: a logical export of the
 /// namespace's current objects, naming an accepted checkpoint as its provenance.
@@ -158,7 +172,7 @@ pub const OPERATION_BACKUP_EXPORT_GET: &str = "metadata.backup.export_get";
 /// The route operations whose open dispatch admits exactly one inner [`METHOD_METADATA_DISPATCH`] operation, and that
 /// inner operation, which is relayed inside no other dispatch (nv-stx's CP-005 verify-ids ruling, condition 3, for the
 /// verify, and S4.18 B5 for the policy get; S4.18 T2-1d-3b for the two backup routes; S4.18 T4-1c for the three
-/// restore routes; S4.18 T5-1 for the two export routes).
+/// restore routes; S4.18 T5-1 for the two export routes; S4.18 T4-2 for the restore validate and start).
 pub const BOUND_INNER_OPERATIONS: &[(&str, &str)] = &[
     (OPERATION_BACKUP_POLICY_VERIFY, OPERATION_BACKUP_POLICY_GET),
     (
@@ -170,6 +184,8 @@ pub const BOUND_INNER_OPERATIONS: &[(&str, &str)] = &[
     (OPERATION_RESTORES_CREATE, OPERATION_RESTORE_CREATE),
     (OPERATION_RESTORES_GET, OPERATION_RESTORE_GET),
     (OPERATION_RESTORES_ABORT, OPERATION_RESTORE_ABORT),
+    (OPERATION_RESTORES_VALIDATE, OPERATION_RESTORE_VALIDATE),
+    (OPERATION_RESTORES_START, OPERATION_RESTORE_START),
     (OPERATION_BACKUPS_EXPORT, OPERATION_BACKUP_EXPORT),
     (OPERATION_BACKUPS_EXPORTS_GET, OPERATION_BACKUP_EXPORT_GET),
 ];

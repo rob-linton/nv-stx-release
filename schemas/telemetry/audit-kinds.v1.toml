@@ -1951,6 +1951,38 @@ details_schema = "audit-event.v1.proto#BakExportStarted"
 owner_seam     = "SEAM-24"
 arch_source    = "SEAM-24 §3.16 (namespace export); SEAM-24 §3.19 L1130 (bak.export.*: export IDs, scope digest, counts, trust classes); MVP §16 L1091"
 
+# S4.18 T4-2 (SEAM-24 §3.14.2, §3.14.3, §3.19; the SEAM-24 owner's ruling R-g of 22 November 2026): a planned restore
+# validated by the namespace owner's `POST /v1/namespaces/{namespace_id}/restores/{restore_id}/validate` (SEAM-17 audit
+# code 158 `namespaces.restores.validate`), written by CP-019 in the validate's own transaction (T1, partition 0) with
+# the record written Validated and the 0x0B record. It is also the audit of the validation's backup-read mint, audited
+# for the restore: exactly the three repository objects re-read. A validate that fails writes `bak.restore.failed`
+# (0x00090009) instead. Details the restore, the policy, the seq and checkpoint, the plan digest, the profile version V3
+# matched, the objects read and the Idempotency-Key's fingerprint; identifiers and numbers only. 0x0009000B and
+# 0x0009000C are taken on an open PR branch.
+[[kind]]
+code           = 0x0009000D
+name           = "bak.restore.validated"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#BakRestoreValidated"
+owner_seam     = "SEAM-24"
+arch_source    = "MVP §16 L1091 (restores recorded in the namespace's security audit); SEAM-24 §3.14.3 (validation); SEAM-24 §3.19 (audit)"
+
+# S4.18 T4-2 (SEAM-24 §3.14.2, §3.19; ruling R-g): a restore moved to Staging by the namespace owner's
+# `POST /v1/namespaces/{namespace_id}/restores/{restore_id}/start` (SEAM-17 audit code 159 `namespaces.restores.start`),
+# written by CP-019 in the start's own transaction (T1, partition 0) with the 0x0B record: Validated to stage generation
+# 1, or a Staging restore to its next generation (a resume, which fences every staging writer of the old one; ruling
+# R-a). Details the restore, the policy, the state it left (3 or 4), the generation written, the plan digest and the
+# Idempotency-Key's fingerprint; identifiers and numbers only.
+[[kind]]
+code           = 0x0009000E
+name           = "bak.restore.started"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#BakRestoreStarted"
+owner_seam     = "SEAM-24"
+arch_source    = "MVP §16 L1091 (restores recorded in the namespace's security audit); SEAM-24 §3.14.2 (restore, stage generation); SEAM-24 §3.19 (audit)"
+
 # S5.5 slice 2 (the XO's number, 15 November 2026): node-root asked the card to re-authorize an established binding at
 # its console (`POST /v1/system/console-bindings/{binding_id}/credentials/renew`, SEAM-17 audit code 104
 # `system.console_bindings.credentials_renew`; `sudo nv-stxctl console renew [--recovery]`, SEAM-23 §3.6.3, §3.6.4),

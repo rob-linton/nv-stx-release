@@ -7,11 +7,18 @@
 //!   It runs §3.14.3 V1 (`BAK_REPOSITORY_INTEGRITY`), V2 (`BAK_SCOPE_MISMATCH`) and V4 (`BAK_SCHEMA_UNSUPPORTED`)
 //!   over the checks of [`crate::verify`], so an object the repository verify job refuses is never planned.
 //! - [`plan_digest`] binds one restore to the plan it validated (§3.14.2 `plan_digest`).
+//! - (S4.18 T4-2) [`check_validation`] runs §3.14.3 V3 (`BAK_TRUST_CLASS_MISMATCH`), V5 (vacuous: V4 refuses every key
+//!   dependency, so no KMS call) and V6 (`BAK_TARGET_NOT_ADMITTED`, storage's own admission) over a plan [`check_plan`]
+//!   accepted again. [`StageFence`] is the §3.3 `restore_handle` payload codec and the stale-generation rule every
+//!   staging writer is held to (the handle's sealing is T4-3's).
 //!
 //! T4-1 restores sealed `Full` checkpoints of unencrypted namespaces with no key dependencies only: an incremental
-//! chain, an encrypted backup and a key dependency are each reported as unsupported (V4), never read past. V3 and
-//! V5-V8 are later slices'.
+//! chain, an encrypted backup and a key dependency are each reported as unsupported (V4), never read past. V7, V8
+//! and V5's KMS path are later slices'.
 
+use core::num::NonZeroU64;
+
+use nv_stx_types::DomainError;
 use nv_stx_types::id::{CheckpointId, Id128, NamespaceId, RepositoryId, RestoreId, TenantId};
 
 use crate::container::{ContainerError, ENCRYPTION_NONE};
@@ -87,7 +94,8 @@ impl RestoreState {
             (S::Planning, S::Planned | S::Failed)
             | (S::Planned, S::Validated | S::Failed)
             | (S::Validated, S::Staging)
-            | (S::Staging, S::Staged | S::Failed)
+            // (T4-2, the SEAM-24 owner's ruling R-a) a resume: Staging(g) -> Staging(g + 1)
+            | (S::Staging, S::Staging | S::Staged | S::Failed)
             | (S::Staged, S::Verified | S::Failed)
             | (S::Verified, S::Promoting)
             | (S::Promoting, S::Promoting | S::Completed)
@@ -248,6 +256,10 @@ pub struct Plan {
     pub manifest_digest: [u8; 32],
     /// The manifest's `base_seq` (equal to `seq`: a `Full`).
     pub base_seq: u64,
+    /// (T4-2) The manifest's `profile_version`, the source namespace profile V3 compares with the target's.
+    pub profile_version: u64,
+    /// (T4-2) How many key dependencies the manifest lists (0: V4 refuses any; V5 checks it again).
+    pub key_dependencies: u32,
 }
 
 /// The V4 item an unknown container field is, or `None` when the error is corruption or a broken rule (V1).
@@ -421,7 +433,151 @@ pub fn check_plan(input: PlanInput<'_>) -> Result<Plan, PlanRefusal> {
         checkpoint_id: sealed.checkpoint,
         manifest_digest: sealed.manifest_digest,
         base_seq: m.base_seq,
+        profile_version: m.profile_version,
+        key_dependencies: u32::try_from(m.key_dependencies.len()).unwrap_or(u32::MAX),
     })
+}
+
+/// The §6.1 code a validation refusal raises (S4.18 T4-2; §3.14.3 V3, V5 and V6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValidationCode {
+    /// V3: the backup's profile version is not the target's, or the target is not a baseline (TrustedInfrastructure)
+    /// namespace.
+    TrustClassMismatch,
+    /// V6: nv-stx-storage itself lacks current admission.
+    TargetNotAdmitted,
+    /// V5, defense in depth: the plan lists a key dependency (V4 already refuses one; T4-2 makes no KMS call).
+    SchemaUnsupported,
+}
+
+impl ValidationCode {
+    /// The registered code name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TrustClassMismatch => "BAK_TRUST_CLASS_MISMATCH",
+            Self::TargetNotAdmitted => "BAK_TARGET_NOT_ADMITTED",
+            Self::SchemaUnsupported => "BAK_SCHEMA_UNSUPPORTED",
+        }
+    }
+}
+
+/// What [`check_validation`] judges: a plan [`check_plan`] accepted again under current floors, and the target's
+/// current facts.
+#[derive(Clone, Copy, Debug)]
+pub struct ValidationInput {
+    /// The re-checked plan.
+    pub plan: Plan,
+    /// The target namespace's current `profile_version`.
+    pub target_profile_version: u64,
+    /// Whether the target namespace's trust class is TrustedInfrastructure (the baseline).
+    pub target_baseline: bool,
+    /// Whether nv-stx-storage is currently admitted (its own `admitted_now()`).
+    pub storage_admitted: bool,
+}
+
+/// The pure §3.14.3 V3, V5 and V6 checks of a restore's validation, in that order (S4.18 T4-2; the SEAM-24 owner's
+/// rulings R-b and R-d of 22 November 2026). V1, V2 and V4 are [`check_plan`]'s; V7 and V8 are later slices'.
+///
+/// # Errors
+/// The first [`ValidationCode`] that fails.
+pub const fn check_validation(input: ValidationInput) -> Result<(), ValidationCode> {
+    // SEAM-24 INV-BAK-19: (R-b) the baseline restores only a backup of its own profile version into a
+    // TrustedInfrastructure namespace; any trust-class or profile transition is refused
+    if input.plan.profile_version != input.target_profile_version || !input.target_baseline {
+        return Err(ValidationCode::TrustClassMismatch);
+    }
+    // SEAM-24 INV-BAK-10: V5 has no key to recover in T4-2 (V4 refused every key dependency), so no KMS call is made
+    if input.plan.key_dependencies != 0 {
+        return Err(ValidationCode::SchemaUnsupported);
+    }
+    // SEAM-24 INV-BAK-24: (R-d) V6 is storage's own current admission; CP-005's comes through its session in T4-3
+    if !input.storage_admitted {
+        return Err(ValidationCode::TargetNotAdmitted);
+    }
+    Ok(())
+}
+
+/// The stage generation a restore `start` writes after `current` (0 for a `Validated` restore, `g` for `Staging(g)`).
+///
+/// # Errors
+/// [`DomainError::GenerationOverflow`] at `u64::MAX`: the generation never wraps.
+// SEAM-24 INV-BAK-12: (ruling R-a) every resume moves to a fresh generation, so a writer holding the old one is fenced
+pub fn next_stage_generation(current: u64) -> Result<NonZeroU64, DomainError> {
+    current
+        .checked_add(1)
+        .and_then(NonZeroU64::new)
+        .ok_or(DomainError::GenerationOverflow)
+}
+
+/// The length of [`StageFence::handle_payload`]: `restore_id` 16 ‖ `plan_digest` 32 ‖ `stage_generation` 8.
+pub const STAGE_FENCE_PAYLOAD_LEN: usize = 16 + 32 + 8;
+
+/// The fence every staging write carries (§3.3 `restore_handle` payload; §3.14.2 `stage_generation`): a writer holding
+/// generation `g` stops once the restore record moves to `g + 1`. A codec only: sealing the kind-4 handle is T4-3's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StageFence {
+    /// The restore.
+    pub restore: RestoreId,
+    /// The plan the restore validated.
+    pub plan_digest: [u8; 32],
+    /// The stage generation the writer holds (never 0).
+    pub generation: NonZeroU64,
+}
+
+/// A [`StageFence::from_payload`] input that is not one fence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StageFenceError {
+    /// The payload is not [`STAGE_FENCE_PAYLOAD_LEN`] bytes.
+    Length,
+    /// The restore ID is all zeros.
+    ZeroId,
+    /// The stage generation is 0.
+    ZeroGeneration,
+}
+
+impl StageFence {
+    /// The §3.3 payload: `restore_id` ‖ `plan_digest[32]` ‖ `stage_generation:u64` big-endian.
+    #[must_use]
+    pub fn handle_payload(&self) -> [u8; STAGE_FENCE_PAYLOAD_LEN] {
+        let mut out = [0u8; STAGE_FENCE_PAYLOAD_LEN];
+        out[..16].copy_from_slice(self.restore.as_bytes());
+        out[16..48].copy_from_slice(&self.plan_digest);
+        out[48..].copy_from_slice(&self.generation.get().to_be_bytes());
+        out
+    }
+
+    /// Decodes [`Self::handle_payload`].
+    ///
+    /// # Errors
+    /// [`StageFenceError`] for a wrong length, a zero restore ID or generation 0.
+    pub fn from_payload(b: &[u8]) -> Result<Self, StageFenceError> {
+        let b: &[u8; STAGE_FENCE_PAYLOAD_LEN] =
+            b.try_into().map_err(|_| StageFenceError::Length)?;
+        let mut id = [0u8; 16];
+        id.copy_from_slice(&b[..16]);
+        let restore = RestoreId::from_bytes(id).map_err(|_| StageFenceError::ZeroId)?;
+        let mut plan_digest = [0u8; 32];
+        plan_digest.copy_from_slice(&b[16..48]);
+        let mut g = [0u8; 8];
+        g.copy_from_slice(&b[48..]);
+        let generation =
+            NonZeroU64::new(u64::from_be_bytes(g)).ok_or(StageFenceError::ZeroGeneration)?;
+        Ok(Self {
+            restore,
+            plan_digest,
+            generation,
+        })
+    }
+
+    /// Whether this fence is current for a restore record in `Staging` at `generation` bound to `plan_digest`.
+    #[must_use]
+    pub fn is_current(&self, state: RestoreState, generation: u64, plan_digest: &[u8; 32]) -> bool {
+        // SEAM-24 INV-BAK-12: (R-c) a stale writer stops, never refreshes: only the record's own generation is current
+        matches!(state, RestoreState::Staging)
+            && self.generation.get() == generation
+            && self.plan_digest == *plan_digest
+    }
 }
 
 /// The domain tag of [`plan_digest_input`].

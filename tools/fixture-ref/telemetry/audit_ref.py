@@ -799,6 +799,26 @@ def validate_member(name, m):
         need(re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", m.get("code", "")) is not None, "details.code")
         need(1 <= m.get("objects_read", 0) <= 3, "details.objects_read")
         need(len(m.get("anchor_fingerprint", b"")) == 32, "details.anchor_fingerprint")
+    elif name == "bak_restore_validated":
+        # S4.18 T4-2: identifiers and numbers only; the validation re-reads exactly seal, manifest and descriptor
+        common_ok(m.get("common"))
+        need(id16(m.get("restore_id", b"")), "details.restore_id")
+        need(id16(m.get("policy_id", b"")), "details.policy_id")
+        need(m.get("seq", 0) >= 1, "details.seq")
+        need(id16(m.get("checkpoint_id", b"")), "details.checkpoint_id")
+        need(len(m.get("plan_digest", b"")) == 32, "details.plan_digest")
+        need(m.get("profile_version", 0) >= 1, "details.profile_version")
+        need(m.get("objects_read", 0) == 3, "details.objects_read")
+        need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
+    elif name == "bak_restore_started":
+        # S4.18 T4-2: a start leaves Validated (3) or Staging (4) only, at a stage generation >= 1
+        common_ok(m.get("common"))
+        need(id16(m.get("restore_id", b"")), "details.restore_id")
+        need(id16(m.get("policy_id", b"")), "details.policy_id")
+        need(m.get("from_state", 0) in (3, 4), "details.from_state")
+        need(m.get("stage_generation", 0) >= 1, "details.stage_generation")
+        need(len(m.get("plan_digest", b"")) == 32, "details.plan_digest")
+        need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
     elif name == "bak_export_started":
         # S4.18 T5-1: identifiers and numbers only (SEAM-24 §3.19 bak.export.*: IDs, scope digest, counts, trust
         # class); the request key's 8-byte fingerprint, never the key
@@ -1482,6 +1502,10 @@ RESTORES_CREATE, RESTORES_ABORT = 149, 150
 # S4.18 T5-1: POST /v1/namespaces/{namespace_id}/backups/{checkpoint_id}/export's T1 record in the export open's
 # transaction, action 151
 K_BAK_EXPORT_STARTED, BACKUPS_EXPORT = 0x0009000A, 151
+# S4.18 T4-2: POST .../restores/{restore_id}/validate (action 158) and .../start (action 159), each a T1 record in the
+# restore's own validate or start transaction
+K_BAK_RESTORE_VALIDATED, K_BAK_RESTORE_STARTED = 0x0009000D, 0x0009000E
+RESTORES_VALIDATE, RESTORES_START = 158, 159
 # WP-D3-19 task 2: PATCH /v1/namespaces/{namespace_id}/limits's T1 record, action 101 (SEAM-17 MGT audit_code)
 K_NS_LIMITS_UPDATED, NAMESPACE_LIMITS_UPDATE = 0x00070015, 101
 K_MGT_DEV_FAULT, LOCAL_DEVELOPMENT_DISABLE = 0x00070016, 6  # S2.13 PR-3: the card's storage-fault relay
@@ -2601,6 +2625,28 @@ def goldens():
                   actor={"principal": {"principal_id": PRINCIPAL}},
                   target={"scope": dict(profile_ns), "resource_kind": "restore", "resource_id": rid},
                   action=action, outcome=outcome, request_id=REQ, trace_id=REQ)
+        ev["details"] = {member: details}
+        g["kind-" + member.replace("_", "-")] = ev
+    # S4.18 T4-2: the namespace owner's POST .../restores/{restore_id}/validate passes V1-V6 over the same three objects
+    # (validated, profile version 4) and POST .../restores/{restore_id}/start resumes a staging restore at generation 2
+    # (started, from Staging): each one T1 record in the restore's own transaction, outbox partition 0; actor the
+    # dispatch's principal, target the restore, actions 158/159, origin http-cluster
+    for n, kind, action, member, details in (
+            (195, K_BAK_RESTORE_VALIDATED, RESTORES_VALIDATE, "bak_restore_validated", {
+                "common": common("namespaces.restores.validate", origin=2), "restore_id": restore_id,
+                "policy_id": policy_id, "seq": 1, "checkpoint_id": checkpoint_id,
+                "plan_digest": bytes(range(0xA0, 0xC0)), "profile_version": 4, "objects_read": 3,
+                "key_fingerprint": bytes.fromhex("a1b2c3d40102030a")}),
+            (196, K_BAK_RESTORE_STARTED, RESTORES_START, "bak_restore_started", {
+                "common": common("namespaces.restores.start", origin=2), "restore_id": restore_id,
+                "policy_id": policy_id, "from_state": 4, "stage_generation": 2,
+                "plan_digest": bytes(range(0xA0, 0xC0)), "key_fingerprint": bytes.fromhex("a1b2c3d40102030b")})):
+        ev = base(n, kind)
+        ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+                  source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+                  actor={"principal": {"principal_id": PRINCIPAL}},
+                  target={"scope": dict(profile_ns), "resource_kind": "restore", "resource_id": restore_id},
+                  action=action, outcome={"succeeded": {}}, request_id=REQ, trace_id=REQ)
         ev["details"] = {member: details}
         g["kind-" + member.replace("_", "-")] = ev
     # S4.18 T5-1: the namespace owner's POST /v1/namespaces/{namespace_id}/backups/{checkpoint_id}/export opens an export
