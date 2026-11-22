@@ -241,6 +241,67 @@ fn absent_persisted_encryption_is_an_error() {
     assert_eq!(EncryptionMode::None.to_cbe_vec(), [0x00, 0x01]);
 }
 
+/// (S4.10a) The persisted record's DM-CBE (struct code `0x0204` v1, then the §3.10 fields in declared order), the
+/// SEAM-03 `0xC1` value. PRESERVE: a `none` record encodes to bytes written here by hand from that order and both modes
+/// round-trip. DENY: every truncation, a trailing byte, another struct code, struct version 2, schema 2.0 and 1.1, an
+/// all-zero ID, a zeroed mode (never read as `none`) and a zero generation are each refused.
+#[test]
+fn the_record_encodes_in_field_order_and_refuses_corrupt_bytes() {
+    let none = record(2, 1, EncryptionMode::None, 9);
+    let mut want = vec![0x02, 0x04, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00];
+    want.extend([1; 16]); // id
+    want.extend([1; 16]); // owner tenant
+    want.extend([2; 16]); // owner namespace
+    want.extend([1; 16]); // bucket
+    want.extend([0x00, 0x01]); // mode none
+    want.extend([9; 16]); // security_domain
+    want.extend(1u64.to_be_bytes()); // created_with.0, ProfileVersion
+    want.extend(1u64.to_be_bytes()); // created_with.1, PolicyGeneration
+    let bytes = none.to_cbe_vec();
+    assert_eq!(bytes, want);
+    assert_eq!(
+        BucketEncryptionProfile::from_cbe_slice(&bytes),
+        Ok(none.clone())
+    );
+    let enc = record(2, 1, EncryptionMode::Encrypted(encrypted(1)), 9);
+    let enc_bytes = enc.to_cbe_vec();
+    assert_eq!(BucketEncryptionProfile::from_cbe_slice(&enc_bytes), Ok(enc));
+    for b in [&bytes, &enc_bytes] {
+        for n in 0..b.len() {
+            assert!(
+                BucketEncryptionProfile::from_cbe_slice(&b[..n]).is_err(),
+                "truncated at {n}"
+            );
+        }
+        let mut trailing = b.clone();
+        trailing.push(0);
+        assert_eq!(
+            BucketEncryptionProfile::from_cbe_slice(&trailing),
+            Err(DomainError::MalformedEncoding)
+        );
+    }
+    let with = |at: usize, patch: &[u8]| {
+        let mut b = bytes.clone();
+        b[at..at + patch.len()].copy_from_slice(patch);
+        BucketEncryptionProfile::from_cbe_slice(&b)
+    };
+    for (at, patch, want) in [
+        (0, &[0x02, 0x03][..], DomainError::UnsupportedSchema), // ProviderAttachment's code
+        (0, &[0x00, 0x00][..], DomainError::UnsupportedSchema),
+        (2, &[0x00, 0x02][..], DomainError::UnsupportedSchema), // struct version 2
+        (4, &[0x00, 0x02][..], DomainError::UnsupportedSchema), // schema 2.0
+        (6, &[0x00, 0x01][..], DomainError::UnsupportedSchema), // schema 1.1
+        (8, &[0; 16][..], DomainError::InvalidId),              // id
+        (56, &[0; 16][..], DomainError::InvalidId),             // bucket
+        (72, &[0x00, 0x00][..], DomainError::MissingRepresentation), // zeroed mode
+        (74, &[0; 16][..], DomainError::InvalidId),             // security_domain
+        (90, &[0; 8][..], DomainError::MalformedEncoding),      // ProfileVersion 0
+        (98, &[0; 8][..], DomainError::MalformedEncoding),      // PolicyGeneration 0
+    ] {
+        assert_eq!(with(at, patch), Err(want), "patch at {at}");
+    }
+}
+
 /// Absent request fields resolve the namespace defaults; an explicit `none` in the request stays `none` even when the
 /// namespace defaults to a selection.
 #[test]

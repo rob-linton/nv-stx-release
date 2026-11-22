@@ -6,7 +6,9 @@
 // namespace's own NamespaceId)`, one row per namespace naming its one open restore (SEAM-24 INV-BAK-12); pilot
 // allocations in MD's 0x03xx range, `schema_version` 1. The T4-1 subset: a record is stored Planned, Failed or Aborted
 // only (Planning is never durable: planning writes the record already Planned or Failed in one transaction), of a
-// sealed Full checkpoint (`allow_unsealed` false), namespace scope. Decode rules R1, R2 and R4 (§3.6.11); every refusal
+// sealed Full checkpoint (`allow_unsealed` false), namespace scope. S4.18 T4-2 adds Validated and Staging with the
+// stage generation, still `schema_version` 1 (the SEAM-24 owner's ruling R-f: no T4-1 binary is deployed elsewhere).
+// Decode rules R1, R2 and R4 (§3.6.11); every refusal
 // is MD_VALUE_MALFORMED. Ownership (tenant, namespace) is in the §3.5 value header, never in the body (INV-MD-05).
 // Field numbers are never reused.
 syntax = "proto3";
@@ -40,12 +42,16 @@ message RestoreRecord {
   uint32 scope = 10;               // 1 Namespace (bucket scope reserved, OD-BAK-08)
   bytes trust_anchor_spki = 11;    // the operator's anchor, DER SubjectPublicKeyInfo, 1..=2048 B
   bytes trust_anchor_sha256 = 12;  // SHA-256 of trust_anchor_spki, 32 B
-  bytes checkpoint_id = 13;        // CheckpointId, 16 B: required when Planned, empty or 16 B otherwise
-  bytes manifest_digest = 14;      // the acceptance's manifest commitment, 32 B: required when Planned
-  uint64 base_seq = 15;            // == resolved_seq when Planned (a Full)
-  bytes plan_digest = 16;          // 32 B: required when Planned, empty or 32 B otherwise
-  uint64 stage_generation = 17;    // 0 in v1 (no staging yet)
-  uint32 state = 18;               // 2 Planned, 9 Failed, 10 Aborted (the §3.14.2 order, 1 Planning .. 10 Aborted)
+  bytes checkpoint_id = 13;        // CheckpointId, 16 B: required when Planned, Validated or Staging; empty or 16 B
+                                   // otherwise
+  bytes manifest_digest = 14;      // the acceptance's manifest commitment, 32 B: required when Planned, Validated or
+                                   // Staging
+  uint64 base_seq = 15;            // == resolved_seq when Planned, Validated or Staging (a Full)
+  bytes plan_digest = 16;          // 32 B: required when Planned, Validated or Staging; empty or 32 B otherwise
+  uint64 stage_generation = 17;    // 0 when Planned or Validated, >= 1 when Staging (each start moves it to g + 1),
+                                   // any value when Failed or Aborted
+  uint32 state = 18;               // 2 Planned, 3 Validated, 4 Staging, 9 Failed, 10 Aborted (the §3.14.2 order,
+                                   // 1 Planning .. 10 Aborted)
   string failure_code = 19;        // a SEAM-20 code name exactly when Failed
   RestoreDependenciesBody dependencies = 20;  // required (may be empty)
   bytes requested_by = 21;         // PrincipalId of the caller, 16 B

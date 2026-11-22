@@ -49,6 +49,8 @@ pub(crate) const PSG: u64 = 7;
 pub(crate) const SEQ: u64 = 3;
 pub(crate) const CK: [u8; 16] = [0xC9; 16];
 pub(crate) const FP: [u8; 8] = [0xA1, 0xB2, 0xC3, 0xD4, 0x01, 0x02, 0x03, 0x04];
+/// (S4.18 T4-2) The namespace profile version the manifest names and the live view answers (V3).
+pub(crate) const PROFILE_VERSION: u64 = 4;
 
 pub(crate) fn clock() -> std::io::Result<nv_stx_kernel_clock::KernelClockReading> {
     Ok(nv_stx_kernel_clock::KernelClockReading {
@@ -115,6 +117,7 @@ pub(crate) fn repository(op: &EcdsaKeyPair, desc: [u8; 16]) -> HashMap<String, V
         base_seq: SEQ,
         tenant: TENANT.to_vec(),
         namespace: NS.to_vec(),
+        profile_version: PROFILE_VERSION,
         encryption: Some(wire::Encryption {
             code: u32::from(ENCRYPTION_NONE),
             key_version: 0,
@@ -209,6 +212,12 @@ pub(crate) struct Fake {
     idem: RefCell<IdemTable>,
     pub(crate) writes: Cell<usize>,
     pub(crate) audits: RefCell<Vec<nv_stx_telemetry::audit::proto::AuditEvent>>,
+    /// (S4.18 T4-2) Whether this instance's admission verifies now (V6).
+    pub(crate) admitted: Cell<bool>,
+    /// (S4.18 T4-2) The live view's profile version and trust class of the home namespace (V3).
+    pub(crate) profile: Cell<(u64, TrustClass)>,
+    /// (S4.18 T4-2) How many replay probes ran.
+    pub(crate) replays: Cell<usize>,
 }
 
 impl Fake {
@@ -224,6 +233,9 @@ impl Fake {
             idem: RefCell::new(HashMap::new()),
             writes: Cell::new(0),
             audits: RefCell::new(Vec::new()),
+            admitted: Cell::new(true),
+            profile: Cell::new((PROFILE_VERSION, TrustClass::TrustedInfrastructure)),
+            replays: Cell::new(0),
         }
     }
 
@@ -267,7 +279,7 @@ fn conflict() -> MdError {
 
 impl RestoreOps for Fake {
     fn admitted(&self) -> bool {
-        true
+        self.admitted.get()
     }
     fn boot_epoch(&self) -> Option<u32> {
         Some(2)
@@ -324,6 +336,7 @@ impl RestoreOps for Fake {
             return Ok(RestoreWritten {
                 restore: RestoreId::from_bytes(restore).unwrap(),
                 state: self.state_of(restore),
+                stage_generation: self.records.borrow()[&restore].stage_generation,
                 audit: pos,
                 audit_event_id: [0xAE; 16],
                 replayed: true,
@@ -356,6 +369,7 @@ impl RestoreOps for Fake {
         let w = RestoreWritten {
             restore: facts.restore,
             state,
+            stage_generation: 0,
             audit: pos,
             audit_event_id,
             replayed: false,
@@ -382,6 +396,7 @@ impl RestoreOps for Fake {
             return Ok(RestoreWritten {
                 restore: RestoreId::from_bytes(restore).unwrap(),
                 state: self.state_of(restore),
+                stage_generation: self.records.borrow()[&restore].stage_generation,
                 audit: pos,
                 audit_event_id: [0xAF; 16],
                 replayed: true,
@@ -411,6 +426,7 @@ impl RestoreOps for Fake {
         let w = RestoreWritten {
             restore,
             state: RestoreRecordState::Aborted,
+            stage_generation: self.records.borrow()[&id].stage_generation,
             audit: pos,
             audit_event_id,
             replayed: false,
@@ -424,16 +440,197 @@ impl RestoreOps for Fake {
         }
         Ok(self.records.borrow().get(ask.restore.as_bytes()).cloned())
     }
+    fn target(&self, scope: NamespaceScope) -> Result<(NamespaceProfileRef, bool), ErrorCode> {
+        assert_eq!(scope, home());
+        let (version, trust_class) = self.profile.get();
+        Ok((
+            NamespaceProfileRef {
+                profile_id: nv_stx_types::id::NamespaceProfileId::from_bytes([0x9F; 16]).unwrap(),
+                profile_version: nv_stx_types::generation::ProfileVersion::new(version).unwrap(),
+                trust_class,
+            },
+            self.admitted.get(),
+        ))
+    }
+    fn replay(
+        &self,
+        scope: NamespaceScope,
+        _: CommitId,
+        _: Deadline,
+        idem: &ProfileIdempotency,
+    ) -> Result<Option<RestoreWritten>, MdError> {
+        assert_eq!(scope, home());
+        self.replays.set(self.replays.get() + 1);
+        let Some(r) = self.replay(idem) else {
+            return Ok(None);
+        };
+        let restore = r?;
+        Ok(Some(RestoreWritten {
+            restore: RestoreId::from_bytes(restore).unwrap(),
+            state: self.state_of(restore),
+            stage_generation: self.records.borrow()[&restore].stage_generation,
+            audit: OutboxPosition {
+                partition: 0,
+                commit_order: 3,
+            },
+            audit_event_id: [0xB0; 16],
+            replayed: true,
+        }))
+    }
+    fn validate(
+        &self,
+        scope: NamespaceScope,
+        _: CommitId,
+        _: Deadline,
+        ask: ValidateAsk,
+        idem: &ProfileIdempotency,
+        audit: &ValidateEvent,
+    ) -> Result<RestoreWritten, MdError> {
+        assert_eq!(scope, home());
+        let pos = OutboxPosition {
+            partition: 0,
+            commit_order: 3,
+        };
+        if let Some(r) = self.replay(idem) {
+            let restore = r?;
+            return Ok(RestoreWritten {
+                restore: RestoreId::from_bytes(restore).unwrap(),
+                state: self.state_of(restore),
+                stage_generation: 0,
+                audit: pos,
+                audit_event_id: [0xB0; 16],
+                replayed: true,
+            });
+        }
+        let id = *ask.restore.as_bytes();
+        let held = self.records.borrow()[&id].clone();
+        if held.state != RestoreRecordState::Planned as i32 || held.plan_digest != ask.plan_digest {
+            return Err(conflict());
+        }
+        let (state, code, unsupported) = match ask.outcome {
+            ValidateOutcome::Validated => {
+                (RestoreRecordState::Validated, String::new(), Vec::new())
+            }
+            ValidateOutcome::Failed { code, unsupported } => {
+                (RestoreRecordState::Failed, code, unsupported)
+            }
+        };
+        let facts = ValidatedFacts {
+            restore: ask.restore,
+            state,
+            policy: BackupPolicyId::from_bytes(POLICY).unwrap(),
+            resolved_seq: held.resolved_seq,
+            failure_code: code.clone(),
+        };
+        let audit_event_id = self.audit(audit.draft(&facts, 4)?);
+        {
+            let mut records = self.records.borrow_mut();
+            let r = records.get_mut(&id).unwrap();
+            r.state = state as i32;
+            r.failure_code = code;
+            if !unsupported.is_empty() {
+                r.dependencies.as_mut().unwrap().unsupported_schemas = unsupported;
+            }
+        }
+        if state == RestoreRecordState::Failed && *self.head.borrow() == Some(id) {
+            *self.head.borrow_mut() = None;
+        }
+        self.idem.borrow_mut().insert(
+            (idem.key_fingerprint, idem.operation.clone()),
+            (idem.binding_digest, id),
+        );
+        let w = RestoreWritten {
+            restore: ask.restore,
+            state,
+            stage_generation: 0,
+            audit: pos,
+            audit_event_id,
+            replayed: false,
+        };
+        self.written(&w);
+        Ok(w)
+    }
+    fn start(
+        &self,
+        scope: NamespaceScope,
+        _: CommitId,
+        _: Deadline,
+        restore: RestoreId,
+        idem: &ProfileIdempotency,
+        audit: &RestoreEvent,
+    ) -> Result<RestoreWritten, MdError> {
+        assert_eq!(scope, home());
+        let pos = OutboxPosition {
+            partition: 0,
+            commit_order: 4,
+        };
+        if let Some(r) = self.replay(idem) {
+            let restore = r?;
+            return Ok(RestoreWritten {
+                restore: RestoreId::from_bytes(restore).unwrap(),
+                state: self.state_of(restore),
+                stage_generation: self.records.borrow()[&restore].stage_generation,
+                audit: pos,
+                audit_event_id: [0xB1; 16],
+                replayed: true,
+            });
+        }
+        let id = *restore.as_bytes();
+        let from = self.state_of(id);
+        if !matches!(
+            from,
+            RestoreRecordState::Validated | RestoreRecordState::Staging
+        ) {
+            return Err(conflict());
+        }
+        let held = self.records.borrow()[&id].clone();
+        let generation = plan::next_stage_generation(held.stage_generation).unwrap();
+        let audit_event_id = self.audit(audit.start_draft(
+            &StartedFacts {
+                restore,
+                policy: BackupPolicyId::from_bytes(POLICY).unwrap(),
+                from,
+                stage_generation: generation,
+                plan_digest: held.plan_digest.as_slice().try_into().unwrap(),
+            },
+            4,
+        )?);
+        {
+            let mut records = self.records.borrow_mut();
+            let r = records.get_mut(&id).unwrap();
+            r.state = RestoreRecordState::Staging as i32;
+            r.stage_generation = generation.get();
+        }
+        self.idem.borrow_mut().insert(
+            (idem.key_fingerprint, idem.operation.clone()),
+            (idem.binding_digest, id),
+        );
+        let w = RestoreWritten {
+            restore,
+            state: RestoreRecordState::Staging,
+            stage_generation: generation.get(),
+            audit: pos,
+            audit_event_id,
+            replayed: false,
+        };
+        self.written(&w);
+        Ok(w)
+    }
 }
 
-/// The v1 abort edge: only `Planned` is stored non-terminal.
+/// The v1 abort edges: `Planned`, `Validated` and `Staging` are stored non-terminal (S4.18 T4-2).
 trait CanAbort {
     fn can_abort_stand_in(self) -> bool;
 }
 
 impl CanAbort for RestoreRecordState {
     fn can_abort_stand_in(self) -> bool {
-        self == RestoreRecordState::Planned
+        matches!(
+            self,
+            RestoreRecordState::Planned
+                | RestoreRecordState::Validated
+                | RestoreRecordState::Staging
+        )
     }
 }
 
@@ -576,6 +773,8 @@ fn s418_t41_allow_the_owners_create_plans_reading_exactly_the_three_objects() {
         checkpoint_id: CheckpointId::from_bytes(CK).unwrap(),
         manifest_digest: rec.manifest_digest.as_slice().try_into().unwrap(),
         base_seq: SEQ,
+        profile_version: PROFILE_VERSION,
+        key_dependencies: 0,
     };
     let want = plan::plan_digest(&rd, &p, TargetMode::Replace, &anchor_sha, &sha);
     assert_eq!(rec.plan_digest, want.to_vec());
@@ -956,4 +1155,352 @@ fn s418_t41_a_malformed_create_reads_nothing() {
     short.target_chain.pop();
     assert_eq!(code_of(&run_create(&f, &short)), "ERR_MALFORMED_MESSAGE");
     assert_eq!(f.sources.get(), 0);
+}
+
+// ------------------------------------------------------------------------------------------------ S4.18 T4-2
+
+/// A keyed dispatch of `op` on restore `rd` under key fingerprint `fp`.
+fn keyed_request(op: &str, rd: &str, fp: u8) -> DispatchRequest {
+    let mut r = request(op, format!(r#"{{"restore_id":"{rd}"}}"#), 0xE5);
+    r.idempotency.as_mut().unwrap().key_fingerprint = vec![fp; 8];
+    r
+}
+
+pub(crate) fn run_validate(f: &Fake, rd: &str, fp: u8) -> DispatchResponse {
+    validate(
+        f,
+        &RID,
+        &keyed_request(dispatch::OPERATION_RESTORE_VALIDATE, rd, fp),
+        clock(),
+        &mut crate::exec::entropy::OsEntropy::new(),
+        1_800_000_000_000_000_000,
+    )
+}
+
+pub(crate) fn run_start(f: &Fake, rd: &str, fp: u8) -> DispatchResponse {
+    start(
+        f,
+        &RID,
+        &keyed_request(dispatch::OPERATION_RESTORE_START, rd, fp),
+        clock(),
+        &mut crate::exec::entropy::OsEntropy::new(),
+        1_800_000_000_000_000_000,
+    )
+}
+
+/// The owner's planned restore over `f`'s repository; the create's reads are forgotten.
+fn planned_restore(f: &Fake, anchor: &[u8]) -> String {
+    let c = run_create(
+        f,
+        &request(
+            dispatch::OPERATION_RESTORE_CREATE,
+            create_body(anchor, r#"{"latest":{}}"#),
+            0xD1,
+        ),
+    );
+    assert_eq!(
+        json(&c)["state"],
+        "planned",
+        "{}",
+        String::from_utf8_lossy(&c.body)
+    );
+    f.reads.borrow_mut().clear();
+    json(&c)["restore_id"].as_str().unwrap().to_owned()
+}
+
+fn last_audit(f: &Fake) -> nv_stx_telemetry::audit::proto::AuditEvent {
+    f.audits.borrow().last().unwrap().clone()
+}
+
+/// ALLOW (the SEAM-14 condition (3)): the owner's validate reads exactly the same three objects of the record's own
+/// repository, passes V1-V6, writes `Validated` with one `bak.restore.validated` row (action 158, 3 objects read, the
+/// profile version V3 matched) and answers 200 with the view, `stage_generation` "0"; the head stays taken.
+#[test]
+fn s418_t42_allow_the_owners_validate_reads_exactly_the_three_objects() {
+    let op = key();
+    let f = Fake::new(repository(&op, TENANT));
+    let rd = planned_restore(&f, &spki(&op));
+    let writes = f.writes.get();
+    let r = run_validate(&f, &rd, 0x21);
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let v = json(&r);
+    assert_eq!(
+        (v["state"].as_str(), v["stage_generation"].as_str()),
+        (Some("validated"), Some("0"))
+    );
+    assert!(!r.audit_ref.is_empty());
+    assert_eq!(*f.reads.borrow(), plan_keys());
+    assert_eq!(f.writes.get(), writes + 1);
+    let id = *RestoreId::parse_text(&rd).unwrap().as_bytes();
+    assert_eq!(f.state_of(id), RestoreRecordState::Validated);
+    assert_eq!(*f.head.borrow(), Some(id));
+    let ev = last_audit(&f);
+    assert_eq!(
+        (ev.kind_code, ev.action),
+        (nv_stx_telemetry::audit::kinds::BAK_RESTORE_VALIDATED, 158)
+    );
+    let Some(Details::BakRestoreValidated(d)) = ev.details.as_ref().and_then(|d| d.details.clone())
+    else {
+        panic!("not a bak.restore.validated");
+    };
+    assert_eq!(
+        (d.objects_read, d.seq, d.profile_version),
+        (3, SEQ, PROFILE_VERSION)
+    );
+    assert_eq!(d.restore_id, id.to_vec());
+    assert_eq!(d.key_fingerprint, vec![0x21; 8]);
+    // the get shows it validated at generation 0
+    let g = json(&run_get(&f, &rd));
+    assert_eq!(
+        (g["state"].as_str(), g["stage_generation"].as_str()),
+        (Some("validated"), Some("0"))
+    );
+    // a retried validate under the same key answers the first before any repository object is read (T4-1 review M1)
+    f.reads.borrow_mut().clear();
+    let again = run_validate(&f, &rd, 0x21);
+    assert_eq!(again.status, 200);
+    assert_eq!(json(&again)["state"], "validated");
+    assert!(f.reads.borrow().is_empty(), "a replay reads nothing");
+    assert_eq!(f.writes.get(), writes + 1);
+}
+
+/// DENY (the SEAM-14 condition (3)): a non-owner, a foreign tenant's principal, a stale session, another namespace's
+/// path and a node-authority principal are the one concealed 404 on validate and on start; the repository reader is
+/// never called and nothing is written or audited. ALLOW: the owner's start of the validated restore is 202.
+#[test]
+fn s418_t42_deny_non_owner_foreign_tenant_validate_and_start_concealed_reads_nothing() {
+    let op = key();
+    let f = Fake::new(repository(&op, TENANT));
+    let rd = planned_restore(&f, &spki(&op));
+    let (writes, audits) = (f.writes.get(), f.audits.borrow().len());
+    for op_name in [
+        dispatch::OPERATION_RESTORE_VALIDATE,
+        dispatch::OPERATION_RESTORE_START,
+    ] {
+        let run = |req: &DispatchRequest| {
+            let mut entropy = crate::exec::entropy::OsEntropy::new();
+            if op_name == dispatch::OPERATION_RESTORE_VALIDATE {
+                validate(&f, &RID, req, clock(), &mut entropy, 1)
+            } else {
+                start(&f, &RID, req, clock(), &mut entropy, 1)
+            }
+        };
+        let base = || keyed_request(op_name, &rd, 0x31);
+        let mut non_owner = base();
+        non_owner.principal.as_mut().unwrap().principal_id = vec![0x5B; 16];
+        let mut foreign = base();
+        let p = foreign.principal.as_mut().unwrap();
+        p.principal_id = vec![0x5C; 16];
+        p.home_tenant_id = vec![0x12; 16];
+        let mut stale = base();
+        stale.principal_state_generation = PSG + 1;
+        let mut other_ns = base();
+        other_ns.target_chain[1].id = vec![0x23; 16];
+        let mut node = base();
+        node.principal.as_mut().unwrap().authority = Some(dispatch::AuthorityScope {
+            kind: dispatch::AuthorityKind::Node as i32,
+            id: vec![0x0D; 16],
+        });
+        for (why, req) in [
+            ("non-owner", non_owner),
+            ("foreign tenant", foreign),
+            ("stale session", stale),
+            ("other namespace", other_ns),
+            ("node authority", node),
+        ] {
+            let r = run(&req);
+            assert_eq!(r.status, 404, "{op_name} {why}");
+            assert_eq!(code_of(&r), "not_found", "{op_name} {why}");
+            assert!(
+                f.reads.borrow().is_empty(),
+                "{op_name} {why}: the reader was called"
+            );
+            assert_eq!(f.replays.get(), 0, "{op_name} {why}");
+            assert_eq!(f.writes.get(), writes, "{op_name} {why}");
+            assert_eq!(f.audits.borrow().len(), audits, "{op_name} {why}");
+        }
+    }
+    let id = *RestoreId::parse_text(&rd).unwrap().as_bytes();
+    assert_eq!(f.state_of(id), RestoreRecordState::Planned);
+    // ALLOW: the owner validates (3 reads) and starts
+    assert_eq!(run_validate(&f, &rd, 0x32).status, 200);
+    assert_eq!(f.reads.borrow().len(), 3);
+    assert_eq!(run_start(&f, &rd, 0x33).status, 202);
+}
+
+/// V3 (ruling R-b): a backup of another profile version, or a target whose trust class is not TrustedInfrastructure,
+/// is recorded `Failed{BAK_TRUST_CLASS_MISMATCH}` with its `bak.restore.failed` row (action 158, the validate's
+/// operation) and frees the namespace's slot.
+#[test]
+fn s418_t42_v3_mismatch_is_recorded_failed_trust_class_mismatch() {
+    let op = key();
+    for profile in [
+        (PROFILE_VERSION + 1, TrustClass::TrustedInfrastructure),
+        (PROFILE_VERSION, TrustClass::ConfidentialNamespace),
+    ] {
+        let f = Fake::new(repository(&op, TENANT));
+        let rd = planned_restore(&f, &spki(&op));
+        f.profile.set(profile);
+        let r = run_validate(&f, &rd, 0x21);
+        assert_eq!(r.status, 200, "{profile:?}");
+        let v = json(&r);
+        assert_eq!(v["state"], "failed");
+        assert_eq!(
+            v["failure"],
+            serde_json::json!({ "code": "BAK_TRUST_CLASS_MISMATCH" })
+        );
+        assert_eq!(f.reads.borrow().len(), 3);
+        assert_eq!(*f.head.borrow(), None, "a failed restore frees the slot");
+        let ev = last_audit(&f);
+        assert_eq!(
+            (ev.kind_code, ev.action),
+            (nv_stx_telemetry::audit::kinds::BAK_RESTORE_FAILED, 158)
+        );
+        let Some(Details::BakRestoreFailed(d)) =
+            ev.details.as_ref().and_then(|d| d.details.clone())
+        else {
+            panic!("not a bak.restore.failed");
+        };
+        assert_eq!(
+            (d.code.as_str(), d.objects_read),
+            ("BAK_TRUST_CLASS_MISMATCH", 3)
+        );
+        assert_eq!(
+            d.common.unwrap().operation_name,
+            dispatch::OPERATION_RESTORES_VALIDATE
+        );
+        assert_eq!(json(&run_get(&f, &rd))["state"], "failed");
+    }
+}
+
+/// V1 again: a repository whose seal no longer verifies under the recorded anchor (re-signed by another key) is
+/// recorded `Failed{BAK_REPOSITORY_INTEGRITY}` after one read.
+#[test]
+fn s418_t42_a_tampered_object_is_recorded_failed_repository_integrity() {
+    let op = key();
+    let mut f = Fake::new(repository(&op, TENANT));
+    let rd = planned_restore(&f, &spki(&op));
+    f.objects = repository(&key(), TENANT);
+    let r = run_validate(&f, &rd, 0x21);
+    assert_eq!(r.status, 200);
+    let v = json(&r);
+    assert_eq!(v["state"], "failed");
+    assert_eq!(v["failure"]["code"], "BAK_REPOSITORY_INTEGRITY");
+    assert_eq!(f.reads.borrow().len(), 1);
+    assert_eq!(*f.head.borrow(), None);
+}
+
+/// V6 (ruling R-d): storage without current admission is 403 `BAK_TARGET_NOT_ADMITTED`, nothing read or written, the
+/// restore stays `Planned`; once admitted again the same restore validates.
+#[test]
+fn s418_t42_not_admitted_is_403_and_writes_nothing() {
+    let op = key();
+    let f = Fake::new(repository(&op, TENANT));
+    let rd = planned_restore(&f, &spki(&op));
+    let writes = f.writes.get();
+    f.admitted.set(false);
+    let r = run_validate(&f, &rd, 0x21);
+    assert_eq!(
+        (r.status, code_of(&r).as_str()),
+        (403, "BAK_TARGET_NOT_ADMITTED")
+    );
+    assert!(f.reads.borrow().is_empty());
+    assert_eq!(f.writes.get(), writes);
+    let id = *RestoreId::parse_text(&rd).unwrap().as_bytes();
+    assert_eq!(f.state_of(id), RestoreRecordState::Planned);
+    f.admitted.set(true);
+    assert_eq!(json(&run_validate(&f, &rd, 0x22))["state"], "validated");
+}
+
+/// Wrong state: a second validate (another key) of a validated restore and a start of a planned one are 409
+/// `BAK_RESTORE_STATE_CONFLICT`, nothing read or written.
+#[test]
+fn s418_t42_wrong_state_is_409_and_writes_nothing() {
+    let op = key();
+    let f = Fake::new(repository(&op, TENANT));
+    let rd = planned_restore(&f, &spki(&op));
+    let writes = f.writes.get();
+    let r = run_start(&f, &rd, 0x41);
+    assert_eq!(
+        (r.status, code_of(&r).as_str()),
+        (409, "BAK_RESTORE_STATE_CONFLICT")
+    );
+    assert_eq!(f.writes.get(), writes);
+    assert_eq!(run_validate(&f, &rd, 0x42).status, 200);
+    f.reads.borrow_mut().clear();
+    let writes = f.writes.get();
+    let r = run_validate(&f, &rd, 0x43);
+    assert_eq!(
+        (r.status, code_of(&r).as_str()),
+        (409, "BAK_RESTORE_STATE_CONFLICT")
+    );
+    assert!(f.reads.borrow().is_empty());
+    assert_eq!(f.writes.get(), writes);
+}
+
+/// Start (ruling R-a, R-h): validated → 202 staging at generation "1" with a `bak.restore.started` row (action 159,
+/// from state 3); the same key replays generation 1 and writes nothing; a new key resumes at "2" (from state 4); an
+/// abort of the staging restore frees the slot.
+#[test]
+fn s418_t42_start_stages_at_one_and_a_resume_moves_to_two() {
+    let op = key();
+    let f = Fake::new(repository(&op, TENANT));
+    let rd = planned_restore(&f, &spki(&op));
+    assert_eq!(run_validate(&f, &rd, 0x21).status, 200);
+    let s1 = run_start(&f, &rd, 0x51);
+    assert_eq!(s1.status, 202, "{}", String::from_utf8_lossy(&s1.body));
+    let v = json(&s1);
+    assert_eq!(
+        (v["state"].as_str(), v["stage_generation"].as_str()),
+        (Some("staging"), Some("1"))
+    );
+    assert!(v.get("operation_id").is_none());
+    assert!(!s1.audit_ref.is_empty());
+    let ev = last_audit(&f);
+    assert_eq!(
+        (ev.kind_code, ev.action),
+        (nv_stx_telemetry::audit::kinds::BAK_RESTORE_STARTED, 159)
+    );
+    let Some(Details::BakRestoreStarted(d)) = ev.details.as_ref().and_then(|d| d.details.clone())
+    else {
+        panic!("not a bak.restore.started");
+    };
+    assert_eq!((d.from_state, d.stage_generation), (3, 1));
+    let writes = f.writes.get();
+    let again = run_start(&f, &rd, 0x51);
+    assert_eq!(again.status, 202);
+    assert_eq!(json(&again)["stage_generation"], "1");
+    assert_eq!(
+        f.writes.get(),
+        writes,
+        "a replay never bumps the generation"
+    );
+    let s2 = run_start(&f, &rd, 0x52);
+    assert_eq!(json(&s2)["stage_generation"], "2");
+    let Some(Details::BakRestoreStarted(d)) = last_audit(&f)
+        .details
+        .as_ref()
+        .and_then(|d| d.details.clone())
+    else {
+        panic!("not a bak.restore.started");
+    };
+    assert_eq!((d.from_state, d.stage_generation), (4, 2));
+    let g = json(&run_get(&f, &rd));
+    assert_eq!(
+        (g["state"].as_str(), g["stage_generation"].as_str()),
+        (Some("staging"), Some("2"))
+    );
+    // abort from Staging frees the slot
+    let a = run_abort(&f, &rd, 0xE1);
+    assert_eq!(a.status, 200);
+    assert_eq!(json(&a)["state"], "aborted");
+    assert_eq!(*f.head.borrow(), None);
+    let Some(Details::BakRestoreAborted(d)) = last_audit(&f)
+        .details
+        .as_ref()
+        .and_then(|d| d.details.clone())
+    else {
+        panic!("not a bak.restore.aborted");
+    };
+    assert_eq!(d.from_state, 4);
 }

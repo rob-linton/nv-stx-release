@@ -10,6 +10,7 @@
 //!   (`MD_SCOPE_VIOLATION`). A `Planned` record whose checkpoint is not this cluster's accepted one is written `Failed`.
 //! - abort: `Planned` → `Aborted` clears the head and audits; a terminal restore is `BAK_RESTORE_STATE_CONFLICT`, an
 //!   unknown one `ERR_CONCEALED_NOT_FOUND`, nothing written.
+//! - (S4.18 T4-2) validate, start, the stage fence and abort from `Validated` and `Staging`.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use super::namespace_profile::{actor, idem};
@@ -534,4 +535,445 @@ fn t41_deny_abort_of_terminal() {
     assert_eq!(e.code(), err::ERR_CONCEALED_NOT_FOUND);
     assert_eq!(mem.snapshot(), before);
     assert!(seen.lock().unwrap().is_empty());
+}
+
+// ------------------------------------------------------------------------------------------------ S4.18 T4-2
+
+use crate::restore::{
+    StartedFacts, ValidateAsk, ValidateOutcome, ValidatedFacts, check_stage, replay_only, start,
+    validate,
+};
+use core::num::NonZeroU64;
+use nv_stx_backup::restore::StageFence;
+use nv_stx_metadata::authority::TxnOptions;
+
+fn validate_idem(fp: u64) -> ProfileIdempotency {
+    ProfileIdempotency {
+        operation: "metadata.restore.validate".into(),
+        ..idem(fp, 0x44)
+    }
+}
+
+fn start_idem(fp: u64) -> ProfileIdempotency {
+    ProfileIdempotency {
+        operation: "metadata.restore.start".into(),
+        ..idem(fp, 0x55)
+    }
+}
+
+/// Validates restore `r` bound to `digest` with `outcome` under key `fp`.
+fn validated_with(
+    mem: &Mem,
+    s: &MetadataScope,
+    r: u8,
+    digest: [u8; 32],
+    outcome: ValidateOutcome,
+    fp: u64,
+    seen: &Mutex<Vec<ValidatedFacts>>,
+) -> Result<RestoreWritten, MdError> {
+    let ask = ValidateAsk {
+        restore: rd(r),
+        plan_digest: digest,
+        outcome,
+    };
+    block_on(validate(
+        mem,
+        s,
+        ask,
+        &validate_idem(fp),
+        |f: &ValidatedFacts| {
+            seen.lock().unwrap().push(f.clone());
+            Ok((draft(r.wrapping_add(0x50)), [r.wrapping_add(0x50); 16]))
+        },
+    ))
+}
+
+fn validated(
+    mem: &Mem,
+    s: &MetadataScope,
+    r: u8,
+    fp: u64,
+    seen: &Mutex<Vec<ValidatedFacts>>,
+) -> Result<RestoreWritten, MdError> {
+    validated_with(mem, s, r, [0x9D; 32], ValidateOutcome::Validated, fp, seen)
+}
+
+fn started(
+    mem: &Mem,
+    s: &MetadataScope,
+    r: u8,
+    fp: u64,
+    seen: &Mutex<Vec<StartedFacts>>,
+) -> Result<RestoreWritten, MdError> {
+    // each start key emits its own audit event ID
+    let e = r
+        .wrapping_add(0x60)
+        .wrapping_add(u8::try_from(fp & 0x0F).unwrap());
+    block_on(start(mem, s, rd(r), &start_idem(fp), |f: &StartedFacts| {
+        seen.lock().unwrap().push(*f);
+        Ok((draft(e), [e; 16]))
+    }))
+}
+
+/// The stage fence of `r` at generation `g` with the planned digest, checked in its own transaction.
+fn fence_check(mem: &Mem, s: &MetadataScope, r: u8, g: u64) -> Result<(), MdError> {
+    let fence = StageFence {
+        restore: rd(r),
+        plan_digest: [0x9D; 32],
+        generation: NonZeroU64::new(g).unwrap(),
+    };
+    block_on(async {
+        let mut txn = mem.begin(s, TxnOptions::publication(s.deadline())).await?;
+        let r = check_stage(&mut txn, &fence).await;
+        let _ = txn.rollback().await;
+        r
+    })
+}
+
+/// A created and validated restore `r` in namespace [`A`].
+fn validated_restore(r: u8) -> (Mem, MetadataScope) {
+    let mem = seeded(A);
+    let s = rscope(A);
+    created(&mem, &s, planned(r), 1, 0x11, &Mutex::new(Vec::new())).unwrap();
+    validated(&mem, &s, r, 2, &Mutex::new(Vec::new())).unwrap();
+    (mem, s)
+}
+
+#[test]
+fn t42_validate_allow_writes_validated_audit_and_idem_in_one_commit() {
+    let mem = seeded(A);
+    let s = rscope(A);
+    created(&mem, &s, planned(0xD1), 1, 0x11, &Mutex::new(Vec::new())).unwrap();
+    let seen = Mutex::new(Vec::new());
+    let begins = mem.begins();
+    let w = validated(&mem, &s, 0xD1, 2, &seen).unwrap();
+    assert_eq!(mem.begins(), begins + 1);
+    assert_eq!(
+        (w.state, w.stage_generation, w.replayed),
+        (RestoreRecordState::Validated, 0, false)
+    );
+    let r = record_of(&mem, &s, 0xD1).unwrap();
+    assert_eq!(
+        r,
+        RestoreRecord {
+            state: RestoreRecordState::Validated as i32,
+            ..planned(0xD1)
+        }
+    );
+    assert_eq!(
+        head_of(&mem, &s).unwrap().open,
+        Some(vec![0xD1; 16]),
+        "a validated restore keeps the head"
+    );
+    assert_eq!(idem_row(&mem, &s, &validate_idem(2)).unwrap().status, 200);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![ValidatedFacts {
+            restore: rd(0xD1),
+            state: RestoreRecordState::Validated,
+            policy: BackupPolicyId::from_bytes([POLICY; 16]).unwrap(),
+            resolved_seq: 1,
+            failure_code: String::new(),
+        }]
+    );
+    // the replay answers the first and writes nothing; the replay probe answers it before any other read
+    let before = mem.snapshot();
+    let again = validated(&mem, &s, 0xD1, 2, &seen).unwrap();
+    assert!(again.replayed && again.state == RestoreRecordState::Validated);
+    let probed = block_on(replay_only(&mem, &s, &validate_idem(2))).unwrap();
+    assert_eq!(
+        probed.map(|p| (p.restore, p.replayed)),
+        Some((rd(0xD1), true))
+    );
+    assert_eq!(
+        block_on(replay_only(&mem, &s, &validate_idem(3))).unwrap(),
+        None
+    );
+    assert_eq!(mem.snapshot(), before);
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn t42_deny_validate_twice_or_a_changed_digest_writes_nothing() {
+    let (mem, s) = validated_restore(0xD1);
+    let before = mem.snapshot();
+    let seen = Mutex::new(Vec::new());
+    // SEAM-24 INV-BAK-12: DENY: a second validate (another key) of a Validated restore is a state conflict
+    let e = validated(&mem, &s, 0xD1, 3, &seen).unwrap_err();
+    assert_eq!(e.code(), bak::BAK_RESTORE_STATE_CONFLICT);
+    // SEAM-24 INV-BAK-07: DENY: a plan digest other than the record's is a state conflict
+    let mem2 = seeded(A);
+    created(&mem2, &s, planned(0xD2), 1, 0x11, &Mutex::new(Vec::new())).unwrap();
+    let before2 = mem2.snapshot();
+    let e = validated_with(
+        &mem2,
+        &s,
+        0xD2,
+        [0x9E; 32],
+        ValidateOutcome::Validated,
+        4,
+        &seen,
+    )
+    .unwrap_err();
+    assert_eq!(e.code(), bak::BAK_RESTORE_STATE_CONFLICT);
+    assert_eq!(mem.snapshot(), before);
+    assert_eq!(mem2.snapshot(), before2);
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn t42_failed_validate_clears_the_head_and_frees_the_slot() {
+    let mem = seeded(A);
+    let s = rscope(A);
+    created(&mem, &s, planned(0xD1), 1, 0x11, &Mutex::new(Vec::new())).unwrap();
+    let seen = Mutex::new(Vec::new());
+    let w = validated_with(
+        &mem,
+        &s,
+        0xD1,
+        [0x9D; 32],
+        ValidateOutcome::Failed {
+            code: "BAK_TRUST_CLASS_MISMATCH".into(),
+            unsupported: Vec::new(),
+        },
+        2,
+        &seen,
+    )
+    .unwrap();
+    assert_eq!(w.state, RestoreRecordState::Failed);
+    let r = record_of(&mem, &s, 0xD1).unwrap();
+    assert_eq!(
+        (r.state(), r.failure_code.as_str()),
+        (RestoreRecordState::Failed, "BAK_TRUST_CLASS_MISMATCH")
+    );
+    assert_eq!(head_of(&mem, &s).unwrap().open, None, "the head is cleared");
+    assert_eq!(seen.lock().unwrap()[0].state, RestoreRecordState::Failed);
+    // the slot is free: the next create takes the head
+    created(&mem, &s, planned(0xD2), 3, 0x13, &Mutex::new(Vec::new())).unwrap();
+    assert_eq!(head_of(&mem, &s).unwrap().open, Some(vec![0xD2; 16]));
+}
+
+#[test]
+fn t42_validate_of_a_checkpoint_no_longer_accepted_is_written_failed() {
+    let mem = seeded(A);
+    let s = rscope(A);
+    created(&mem, &s, planned(0xD1), 1, 0x11, &Mutex::new(Vec::new())).unwrap();
+    // the checkpoint row is no longer Accepted
+    let checkpoint = CheckpointId::from_bytes([CK; 16]).unwrap();
+    let mut ck = mem
+        .get::<Checkpoint>(&s, &CheckpointKey { checkpoint })
+        .unwrap()
+        .record;
+    ck.state = CheckpointState::Rejected as i32;
+    ck.code = "BAK_PROPOSAL_GAP".into();
+    ck.manifest_digest = None;
+    ck.bytes = None;
+    ck.accepted_commit_ts = None;
+    plant(
+        &mem,
+        &s,
+        CheckpointKey { checkpoint }.encode(&s).unwrap(),
+        &ck,
+    );
+    let seen = Mutex::new(Vec::new());
+    let w = validated(&mem, &s, 0xD1, 2, &seen).unwrap();
+    assert_eq!(w.state, RestoreRecordState::Failed);
+    assert_eq!(
+        record_of(&mem, &s, 0xD1).unwrap().failure_code,
+        "BAK_REPOSITORY_INTEGRITY"
+    );
+    assert_eq!(head_of(&mem, &s).unwrap().open, None);
+    assert_eq!(
+        seen.lock().unwrap()[0].failure_code,
+        "BAK_REPOSITORY_INTEGRITY"
+    );
+}
+
+#[test]
+fn t42_start_moves_validated_to_staging_one_and_a_resume_to_two() {
+    let mem = seeded(A);
+    let s = rscope(A);
+    created(&mem, &s, planned(0xD1), 1, 0x11, &Mutex::new(Vec::new())).unwrap();
+    let seen = Mutex::new(Vec::new());
+    // SEAM-24 INV-BAK-12: DENY: a Planned restore is not started, nothing written
+    let before = mem.snapshot();
+    let e = started(&mem, &s, 0xD1, 2, &seen).unwrap_err();
+    assert_eq!(e.code(), bak::BAK_RESTORE_STATE_CONFLICT);
+    assert_eq!(mem.snapshot(), before);
+    validated(&mem, &s, 0xD1, 3, &Mutex::new(Vec::new())).unwrap();
+    // ALLOW: Validated -> Staging(1), the head untouched
+    let begins = mem.begins();
+    let w = started(&mem, &s, 0xD1, 4, &seen).unwrap();
+    assert_eq!(mem.begins(), begins + 1);
+    assert_eq!(
+        (w.state, w.stage_generation, w.replayed),
+        (RestoreRecordState::Staging, 1, false)
+    );
+    let r = record_of(&mem, &s, 0xD1).unwrap();
+    assert_eq!(
+        (r.state(), r.stage_generation),
+        (RestoreRecordState::Staging, 1)
+    );
+    assert_eq!(head_of(&mem, &s).unwrap().open, Some(vec![0xD1; 16]));
+    assert_eq!(idem_row(&mem, &s, &start_idem(4)).unwrap().status, 202);
+    // the replay under the same key answers generation 1 and does not bump (ruling R-a)
+    let before = mem.snapshot();
+    let again = started(&mem, &s, 0xD1, 4, &seen).unwrap();
+    assert!(again.replayed);
+    assert_eq!(
+        (again.state, again.stage_generation),
+        (RestoreRecordState::Staging, 1)
+    );
+    assert_eq!(mem.snapshot(), before);
+    // a resume under a new key moves 1 -> 2
+    let w = started(&mem, &s, 0xD1, 5, &seen).unwrap();
+    assert_eq!(
+        (w.state, w.stage_generation),
+        (RestoreRecordState::Staging, 2)
+    );
+    assert_eq!(record_of(&mem, &s, 0xD1).unwrap().stage_generation, 2);
+    let facts = seen.lock().unwrap();
+    assert_eq!(facts.len(), 2);
+    assert_eq!(
+        (
+            facts[0].from,
+            facts[0].stage_generation.get(),
+            facts[0].plan_digest
+        ),
+        (RestoreRecordState::Validated, 1, [0x9D; 32])
+    );
+    assert_eq!(
+        (facts[1].from, facts[1].stage_generation.get()),
+        (RestoreRecordState::Staging, 2)
+    );
+}
+
+#[test]
+fn t42_check_stage_refuses_a_stale_generation_and_an_aborted_restore() {
+    let (mem, s) = validated_restore(0xD1);
+    let none = Mutex::new(Vec::new());
+    // Validated is not Staging: refused
+    assert_eq!(
+        fence_check(&mem, &s, 0xD1, 1).unwrap_err().code(),
+        bak::BAK_RESTORE_STATE_CONFLICT
+    );
+    started(&mem, &s, 0xD1, 3, &none).unwrap();
+    // ALLOW: the current generation and plan
+    fence_check(&mem, &s, 0xD1, 1).unwrap();
+    started(&mem, &s, 0xD1, 4, &none).unwrap();
+    // SEAM-24 INV-BAK-12: DENY (ruling R-c): generation 1 after the bump to 2 is stale
+    assert_eq!(
+        fence_check(&mem, &s, 0xD1, 1).unwrap_err().code(),
+        bak::BAK_RESTORE_STATE_CONFLICT
+    );
+    fence_check(&mem, &s, 0xD1, 2).unwrap();
+    // DENY: another plan digest at the current generation
+    let other = StageFence {
+        restore: rd(0xD1),
+        plan_digest: [0x9E; 32],
+        generation: NonZeroU64::new(2).unwrap(),
+    };
+    let e = block_on(async {
+        let mut txn = mem.begin(&s, TxnOptions::publication(s.deadline())).await?;
+        let r = check_stage(&mut txn, &other).await;
+        let _ = txn.rollback().await;
+        r
+    })
+    .unwrap_err();
+    assert_eq!(e.code(), bak::BAK_RESTORE_STATE_CONFLICT);
+    // DENY: an unknown restore, and once aborted, the current generation too
+    assert_eq!(
+        fence_check(&mem, &s, 0xD7, 2).unwrap_err().code(),
+        bak::BAK_RESTORE_STATE_CONFLICT
+    );
+    aborted(&mem, &s, 0xD1, 6, &Mutex::new(Vec::new())).unwrap();
+    assert_eq!(
+        fence_check(&mem, &s, 0xD1, 2).unwrap_err().code(),
+        bak::BAK_RESTORE_STATE_CONFLICT
+    );
+}
+
+#[test]
+fn t42_abort_from_validated_and_from_staging_frees_the_head() {
+    for staging in [false, true] {
+        let (mem, s) = validated_restore(0xD1);
+        if staging {
+            started(&mem, &s, 0xD1, 3, &Mutex::new(Vec::new())).unwrap();
+        }
+        let seen = Mutex::new(Vec::new());
+        let w = aborted(&mem, &s, 0xD1, 4, &seen).unwrap();
+        assert_eq!(w.state, RestoreRecordState::Aborted);
+        let r = record_of(&mem, &s, 0xD1).unwrap();
+        assert_eq!(r.state(), RestoreRecordState::Aborted);
+        assert_eq!(
+            r.stage_generation,
+            u64::from(staging),
+            "the generation reached is kept"
+        );
+        assert_eq!(head_of(&mem, &s).unwrap().open, None);
+        let from = if staging {
+            RestoreRecordState::Staging
+        } else {
+            RestoreRecordState::Validated
+        };
+        assert_eq!(seen.lock().unwrap()[0].from, from);
+        // the slot is free: a new create plans
+        let w = created(&mem, &s, planned(0xD2), 5, 0x15, &Mutex::new(Vec::new())).unwrap();
+        assert_eq!(w.state, RestoreRecordState::Planned);
+        assert_eq!(head_of(&mem, &s).unwrap().open, Some(vec![0xD2; 16]));
+    }
+}
+
+#[test]
+fn t42_deny_foreign_namespace_and_wrong_purpose_write_nothing() {
+    let (mem, s) = validated_restore(0xD1);
+    let before = mem.snapshot();
+    let vseen = Mutex::new(Vec::new());
+    let sseen = Mutex::new(Vec::new());
+    // SEAM-03 INV-MD-05: another namespace's restore is concealed for validate and start
+    let e = validated(&mem, &rscope(B), 0xD1, 7, &vseen).unwrap_err();
+    assert_eq!(e.code(), err::ERR_CONCEALED_NOT_FOUND);
+    let e = started(&mem, &rscope(B), 0xD1, 8, &sseen).unwrap_err();
+    assert_eq!(e.code(), err::ERR_CONCEALED_NOT_FOUND);
+    // SEAM-03 INV-MD-02: a scope of another purpose or another actor is MD_SCOPE_VIOLATION
+    let ticket = MetadataScope::for_test_backup_ticket(
+        TenantId::from_bytes([1; 16]).unwrap(),
+        NamespaceId::from_bytes([A; 16]).unwrap(),
+        commit(0x7D),
+        Deadline::after(Instant::now(), Duration::from_secs(5)),
+        Some(actor()),
+    );
+    let e = validated(&mem, &ticket, 0xD1, 9, &vseen).unwrap_err();
+    assert_eq!(e.code(), md::MD_SCOPE_VIOLATION);
+    let e = started(&mem, &ticket, 0xD1, 10, &sseen).unwrap_err();
+    assert_eq!(e.code(), md::MD_SCOPE_VIOLATION);
+    let other = PrincipalId::from_bytes([0x5B; 16]).unwrap();
+    let e = started(&mem, &rscope_as(A, Some(other)), 0xD1, 11, &sseen).unwrap_err();
+    assert_eq!(e.code(), md::MD_SCOPE_VIOLATION);
+    let e = block_on(replay_only(&mem, &ticket, &validate_idem(2))).unwrap_err();
+    assert_eq!(e.code(), md::MD_SCOPE_VIOLATION);
+    // a start key reused for a validate is refused (another operation under the key)
+    started(&mem, &s, 0xD1, 12, &sseen).unwrap();
+    let before_reuse = mem.snapshot();
+    let reuse = ProfileIdempotency {
+        operation: "metadata.restore.validate".into(),
+        ..start_idem(12)
+    };
+    let e = block_on(validate(
+        &mem,
+        &s,
+        ValidateAsk {
+            restore: rd(0xD1),
+            plan_digest: [0x9D; 32],
+            outcome: ValidateOutcome::Validated,
+        },
+        &reuse,
+        |_: &ValidatedFacts| Ok((draft(9), [9; 16])),
+    ))
+    .unwrap_err();
+    assert_eq!(e.code(), err::ERR_IDEMPOTENCY_KEY_REUSED);
+    assert_eq!(mem.snapshot(), before_reuse);
+    assert_ne!(mem.snapshot(), before, "only the owner's start wrote");
+    assert!(vseen.lock().unwrap().is_empty());
+    assert_eq!(sseen.lock().unwrap().len(), 1);
 }

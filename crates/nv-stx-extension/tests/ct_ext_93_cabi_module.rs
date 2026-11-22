@@ -151,14 +151,16 @@ fn ct_ext_93_the_admitted_family_is_bound_before_init() {
     let _ = std::fs::remove_file(&other);
 }
 
-/// CT-EXT-93 PRESERVE: the admitted library loads, declares its family, round-trips batches, and stays mapped after
-/// the module is dropped (never `dlclose`).
+/// CT-EXT-93 PRESERVE: the admitted library loads, declares its family and `describe` text, round-trips batches, and
+/// stays mapped after the module is dropped (never `dlclose`).
 #[test]
 fn ct_ext_93_an_admitted_library_loads_and_round_trips() {
     let (path, digest) = copy_of("cabi_fixture");
     let mut m = CAbiModule::load(&File::open(&path).unwrap(), &digest, XOR, b"").expect("load");
     assert_eq!(m.family(), "nv-stx.test.xor.v1");
     assert_eq!(m.family_version(), (1, 0));
+    // the fixture's `describe` text, read through the table the loader validated
+    assert_eq!(m.describe().as_deref(), Some("xor fixture"));
     for msg in [&b"hello"[..], b"a longer batch of bytes", b""] {
         let mut out = vec![0u8; msg.len()];
         let n = m

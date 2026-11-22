@@ -10,6 +10,8 @@ pub mod record_directory;
 pub mod policy_state;
 // The S3Credential 0x08 body (SEAM-03 0.21 §3.6.11, R17).
 pub mod credential;
+// The BucketEncryptionProfile 0xC1 body, SEAM-02's DM-CBE bytes (S4.10a).
+pub mod bucket_encryption_profile;
 // The multipart pilot bodies: MultipartUpload 0x30 and MultipartPart 0x31 (SEAM-03 §3.6.4).
 pub mod multipart;
 // The ObjectTags 0x15 body: one version's S3 tag set (S4.6, WP-D3-06; pilot schema 0x0320).
