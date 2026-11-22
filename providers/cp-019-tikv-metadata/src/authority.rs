@@ -6345,6 +6345,27 @@ impl GuardedTxn for TikvTxn<'_> {
         Ok(Some((key, body)))
     }
 
+    async fn last_infra_audit_batch(
+        &mut self,
+        partition: u16,
+    ) -> Result<nv_stx_metadata::authority::InfraBatchRaw, MdError> {
+        // SEAM-03 INV-MD-02: (OD-TEL-24 follow-up, nv-stx5's condition 3) built under a BudgetGrantAdmin scope and
+        // pinned by its gate to partition 0's 0x14 range, before the store is asked
+        let r = infra_seal::gated_batch_range(&self.scope, &self.gate, partition)?;
+        // SEAM-03 INV-MD-07: one partition, newest first, one row, read at the start timestamp (condition 4: never
+        // locked; a stale read over-reports the lag, so the bound fails closed). Answered raw: the caller parses it with
+        // `infra_seal::sealed_through` (condition 1: the one parser), which holds the row to the partition
+        let mut pairs = self
+            .txn
+            .scan_reverse(r.start..r.end, 1)
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        Ok(pairs.next().map(|p| {
+            let (k, v): (tikv_client::Key, tikv_client::Value) = p.into();
+            (Vec::<u8>::from(k), v)
+        }))
+    }
+
     async fn admin_audit_events_after(
         &mut self,
         partition: u16,

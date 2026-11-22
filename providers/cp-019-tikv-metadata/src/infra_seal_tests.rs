@@ -442,3 +442,51 @@ fn a_gap_or_a_foreign_batch_is_corruption() {
         Err(md::MD_VALUE_MALFORMED)
     );
 }
+
+/// (OD-TEL-24 follow-up) `TikvTxn::last_infra_audit_batch`'s range-and-gate step (`gated_batch_range`, shared with the
+/// in-memory double): ALLOW partition 0's whole `0x14` range under a `BudgetGrantAdmin` scope and its own gate. DENY
+/// partition 1 under that gate, and the range under another purpose's scope (its gate or the budget gate).
+#[test]
+fn the_typed_batch_read_is_partition_0_under_a_budget_scope_only() {
+    use nv_stx_errors::Deadline;
+    use nv_stx_metadata::authority::MetadataScope;
+    use nv_stx_metadata::records::budget_grant::GRANT_KIND_NAMESPACE;
+    use nv_stx_types::id::{CommitId, NamespaceId, PrincipalId, TenantId};
+    let deadline = Deadline::after(
+        std::time::Instant::now(),
+        std::time::Duration::from_secs(30),
+    );
+    let budget = MetadataScope::for_test_budget_grant_admin(
+        TenantId::from_bytes([1; 16]).unwrap(),
+        NamespaceId::from_bytes([2; 16]).unwrap(),
+        GRANT_KIND_NAMESPACE,
+        PrincipalId::from_bytes([0x5A; 16]).unwrap(),
+        CommitId::from_bytes([0xB1; 16]).unwrap(),
+        deadline,
+    );
+    let gate = ScopeGate::new(&budget).unwrap();
+    assert_eq!(
+        gated_batch_range(&budget, &gate, P).unwrap(),
+        infra_audit_batch_range(P).unwrap()
+    );
+    assert_eq!(
+        gated_batch_range(&budget, &gate, 1).map_err(|e| e.code()),
+        Err(md::MD_SCOPE_VIOLATION)
+    );
+    let limits = MetadataScope::for_test_limits_admin(
+        TenantId::from_bytes([1; 16]).unwrap(),
+        Some(NamespaceId::from_bytes([2; 16]).unwrap()),
+        CommitId::from_bytes([0xB2; 16]).unwrap(),
+        deadline,
+        Some(PrincipalId::from_bytes([0x5A; 16]).unwrap()),
+    );
+    let lgate = ScopeGate::new(&limits).unwrap();
+    assert_eq!(
+        gated_batch_range(&limits, &lgate, P).map_err(|e| e.code()),
+        Err(md::MD_SCOPE_VIOLATION)
+    );
+    assert_eq!(
+        gated_batch_range(&limits, &gate, P).map_err(|e| e.code()),
+        Err(md::MD_SCOPE_VIOLATION)
+    );
+}
