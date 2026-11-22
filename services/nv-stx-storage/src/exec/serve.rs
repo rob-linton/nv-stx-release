@@ -6072,6 +6072,7 @@ impl<S: ExecSource> SessionExec<S> {
                 .clone()
                 .map(|s| s as Arc<dyn super::hook_denied::DenialSink>),
             put_zero_copy: self.host.put_zero_copy,
+            cross_server: None,
         };
         match route_put(args, io) {
             Ok(c) => {

@@ -151,6 +151,105 @@ pub(crate) fn resolve(
     Ok(ResolvedPlacement { selected, slots })
 }
 
+/// The cluster facts one PUT's W1 pin reads (DESIGN §3.1, §3.3): the W4 snapshot with its server bindings, the
+/// coordinator's filtered eligible set (Active, a live C4 session and member lease, a closed or half-open breaker), the
+/// metadata voters, the target policy T and the key `protection.default_layout`. Read from the catalog or the bed
+/// source, never from a peer's claim.
+#[derive(Clone, Debug)]
+pub(crate) struct W1View {
+    pub(crate) snapshot: TopologySnapshot,
+    pub(crate) eligible: Vec<NodeId>,
+    pub(crate) coordinator: NodeId,
+    pub(crate) voters: Vec<NodeId>,
+    pub(crate) target: ProtectionPolicyId,
+    pub(crate) default_layout: DefaultLayout,
+}
+
+impl W1View {
+    /// [`resolve`] of the PUT of `commit` over this view.
+    ///
+    /// # Errors
+    /// As [`resolve`].
+    pub(crate) fn resolve(&self, commit: CommitId) -> Result<ResolvedPlacement, RefusedPlacement> {
+        let put = PutView {
+            snapshot: &self.snapshot,
+            eligible: &self.eligible,
+            coordinator: self.coordinator,
+            rotation: rotation(commit),
+            voters: &self.voters,
+        };
+        resolve(self.default_layout, self.target, &put)
+    }
+}
+
+/// Where a PUT's W1 pin reads its [`W1View`]. `None` from [`W1Source::view`] means this node has no bound view (every
+/// product build until S5b binds servers, and a bed with no `servers[]`): the PUT takes main's path, as case U does.
+pub(crate) trait W1Source: Send + Sync {
+    /// The view now (the W4 snapshot), or `None`.
+    fn view(&self) -> Option<W1View>;
+}
+
+/// The last level the W1 pin logged: 0 none yet, 1 writes served, 2 writes refused (R).
+static LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// How many PUTs R1 refused since the start.
+static REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// How many PUTs R1 refused since the start.
+pub(crate) fn refused_count() -> u64 {
+    REFUSED.load(Ordering::Relaxed)
+}
+
+/// The copies write path's peer copier is not wired, so a bound copies placement (C3, D2) is refused retryable instead
+/// of being written as one local copy: one ERROR per process, then a count.
+static COPIER_MISSING_LOGGED: AtomicBool = AtomicBool::new(false);
+static COPIER_MISSING: AtomicU64 = AtomicU64::new(0);
+
+/// Records a PUT refused because its placement `p` needs cross-server copies and no peer copier is wired.
+pub(crate) fn copier_missing(p: &ResolvedPlacement) {
+    COPIER_MISSING.fetch_add(1, Ordering::Relaxed);
+    if !COPIER_MISSING_LOGGED.swap(true, Ordering::AcqRel) {
+        tracing::error!(
+            case = p.case().as_str(),
+            holders = p.one_sync_holders(),
+            "S4.32 S5: a bound copies placement needs the cross-server copier, which this build does not wire; the PUT \
+             is refused retryable (503, Retry-After), never acked as one local copy"
+        );
+    }
+}
+
+/// How many PUTs [`copier_missing`] refused since the start.
+pub(crate) fn copier_missing_count() -> u64 {
+    COPIER_MISSING.load(Ordering::Relaxed)
+}
+
+/// DESIGN §3.6 reporting: one ERROR on entering R, one WARN on leaving it, never one line per PUT. `outcome` is the
+/// W1 pin's result.
+pub(crate) fn report_level(outcome: &Result<ResolvedPlacement, RefusedPlacement>) {
+    let now = if outcome.is_err() { 2 } else { 1 };
+    let was = LEVEL.swap(now, Ordering::AcqRel);
+    match outcome {
+        Err(r) => {
+            REFUSED.fetch_add(1, Ordering::Relaxed);
+            if was != 2 {
+                // SEAM-05 INV-IO-17: a refused write is never silent
+                tracing::error!(
+                    reason = r.refusal.as_str(),
+                    retry_after_s = REFUSE_RETRY_AFTER_S,
+                    "S4.32 R1: writes refused: fewer than 2 eligible servers; PUTs answer 503 with Retry-After until a \
+                     second server is eligible again; reads keep serving"
+                );
+            }
+        }
+        Ok(p) if was == 2 => tracing::warn!(
+            case = p.case().as_str(),
+            below_policy = p.below_policy(),
+            "S4.32 R1 cleared: writes resume (a second eligible server is back), no operator step"
+        ),
+        Ok(_) => {}
+    }
+}
+
 fn slots_of(layout: &Layout) -> Vec<Slot> {
     match layout {
         Layout::Copies(c) => c
