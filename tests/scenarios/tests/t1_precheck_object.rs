@@ -1307,13 +1307,21 @@ print(json.dumps(res))
 ///   `cl_`, the storage service leaf for the decision and a numeric `--now-ms`; arm.env carries the admission files and
 ///   the topology `bed,bed,storage-0`. Without the key, arm.env carries none of them and no tool runs.
 /// - **DENY:** a tool that fails is a red reason naming its exit code and stderr, and the scratch is removed.
+///
+/// The arms' scratch goes to this test's own short TMPDIR: the fail arm's "nothing left" check lists TMPDIR, and
+/// remote-cargo runs concurrent train units as one user on one /tmp, so in the shared /tmp two copies of this test saw
+/// each other's in-flight `t1-adm-fail-` scratch (train units u2192 and u2193, 22 Nov 05:15Z, both red).
 #[test]
 fn scratch_arm_passes_the_d9_1b_inputs_from_the_admission_tool() {
     need("openssl");
     let d = scratch("adm");
+    let tmp = short_tmp(&d);
     let out = py(&format!(
         r##"
-import json, os, re, subprocess, t1_bed, local_meta
+import os, tempfile
+os.environ["TMPDIR"] = {tmp:?}
+tempfile.tempdir = None
+import json, re, subprocess, t1_bed, local_meta
 D = {d:?}
 tool = os.path.join(D, "fake-tool")
 open(tool, "w").write('''#!/usr/bin/env python3
@@ -1450,6 +1458,7 @@ print(json.dumps(res))
         json!([]),
         "a failed build left its scratch: {r}"
     );
+    std::fs::remove_dir_all(&tmp).unwrap();
     std::fs::remove_dir_all(&d).unwrap();
 }
 
