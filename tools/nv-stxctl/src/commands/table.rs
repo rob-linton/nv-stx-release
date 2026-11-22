@@ -1299,7 +1299,8 @@ pub(crate) const COMMANDS: &[Command] = &[
         (2, "--wait-timeout-s above 3600 s or below 1 s, or without --wait"),
         (
             13,
-            "--wait: cancelled or reverted_uncommitted (nothing of the upgrade is in effect), or no view read by the \
+            "--wait: cancelled, reverted_uncommitted or superseded_by_loaded (the upgrade did not complete), or no view \
+             read by the \
              limit",
         ),
         (

@@ -7912,6 +7912,8 @@ fn system_observability_alerts_needs_node_admin_and_lists_the_three_builtins() {
             ("AuditReserveLow", "ok"),
             ("AuditExportLag", "not_evaluated"),
             ("TelemetryCoverageIncomplete", "not_evaluated"),
+            // q134: no packages store on this host, so nothing to evaluate
+            ("CoreUpgradeArtifactMissing", "not_evaluated"),
         ]
     );
     assert!(v.alerts[0].since.is_some(), "{body}");

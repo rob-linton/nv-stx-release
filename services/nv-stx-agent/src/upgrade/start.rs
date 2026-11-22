@@ -8,12 +8,13 @@
 //! - **A failing plan is journalled and queues nothing.** Its record is `failed_before_boundary` (SEAM-17 §3.15,
 //!   `Planned` + `RecheckOrDrainFailed`) with the first failing check's code. A check with no source yet fails closed
 //!   with `DEP_NOT_READY` (XO ruling (a), 8 November 2026), so the verb refuses honestly until each source exists.
-//! - **`from_digest`.** The last `completed` record's `to_digest`, or all-zero when no upgrade has completed: SEAM-19
-//!   owner ruling (a) of 8 November 2026, "bootstrap core, digest unknown". The all-zero digest never matches or
-//!   satisfies a digest comparison ([`known`]).
-//! - **One upgrade at a time.** A record whose latest state is not settled (anything but `completed`, `cancelled`,
-//!   `failed_before_boundary` and `reverted_uncommitted`) refuses a new start; `activation_uncertain` and
-//!   `failed_after_boundary` wait for an operator (SEAM-19 OD-DEP-03).
+//! - **`from_digest`.** The core the last `completed` record installed (its `to_digest`) or the last
+//!   `superseded_by_loaded` record settled on (its loaded digest, q134), whichever is later in the journal; all-zero
+//!   when there is neither: SEAM-19 owner ruling (a) of 8 November 2026, "bootstrap core, digest unknown". The all-zero
+//!   digest never matches or satisfies a digest comparison ([`known`]).
+//! - **One upgrade at a time.** A record whose latest state is not settled (`StateCode::is_settled`, SEAM-19's one
+//!   list) refuses a new start. `activation_uncertain` and `failed_after_boundary` are not settled: the agent settles
+//!   them by itself (`upgrade::reconcile`, R8). q134 (XO 22 Nov): settled by the product, no operator step.
 
 use std::collections::HashMap;
 use std::num::NonZeroU64;
@@ -126,18 +127,19 @@ pub(crate) enum HistoryError {
     InFlight,
 }
 
-fn settled(s: StateCode) -> bool {
-    matches!(
-        s,
-        StateCode::Completed
-            | StateCode::Cancelled
-            | StateCode::FailedBeforeBoundary
-            | StateCode::RevertedUncommitted
-    )
+/// The core a settled record leaves running: a `completed` record's `to_digest`, a `superseded_by_loaded` record's
+/// loaded digest (q134); `None` for every other record.
+pub(crate) fn installed_by(r: &CoreUpgradeRecord) -> Option<[u8; 32]> {
+    match r.state {
+        StateCode::Completed => Some(r.to_digest),
+        StateCode::SupersededByLoaded => r.loaded_digest_after_restart,
+        _ => None,
+    }
 }
 
-/// The `from_digest` for a new plan, from the journal's `0x8041` records: the last `completed` record's `to_digest`,
-/// else [`BOOTSTRAP_FROM_DIGEST`]; refused while any upgrade's latest record is not settled. A `planned` upgrade (the
+/// The `from_digest` for a new plan, from the journal's `0x8041` records: the core the last `completed` or
+/// `superseded_by_loaded` record left running ([`installed_by`]), else [`BOOTSTRAP_FROM_DIGEST`]; refused while any
+/// upgrade's latest record is not settled (`StateCode::is_settled`). A `planned` upgrade (the
 /// `POST S/upgrades` route's, WP-D1-03 T6a) has no effect yet and blocks nothing, and `starting`, the planned upgrade
 /// being started, is not counted against itself.
 pub(crate) fn from_digest(
@@ -149,26 +151,29 @@ pub(crate) fn from_digest(
     for f in frames.iter().filter(|f| f.record_type == rec::RECORD_TYPE) {
         let r = rec::decode(&f.payload, f.payload_version).map_err(|_| HistoryError::Damaged)?;
         latest.insert(*r.upgrade_id.as_bytes(), r.state);
-        if r.state == StateCode::Completed {
-            from = r.to_digest;
+        if let Some(d) = installed_by(&r) {
+            from = d;
         }
     }
     if latest.iter().any(|(id, s)| {
-        !settled(*s) && *s != StateCode::Planned && Some(id) != starting.map(|o| o.as_bytes())
+        !s.is_settled() && *s != StateCode::Planned && Some(id) != starting.map(|o| o.as_bytes())
     }) {
         return Err(HistoryError::InFlight);
     }
     Ok(from)
 }
 
-/// The journal `core_generation` (SEAM-19 §3.18: +1 per committed core upgrade): the last `completed` record's
-/// `expected_core_generation` + 1, else 0 (the bootstrap core). `None` when a record does not decode.
+/// The journal `core_generation` (SEAM-19 §3.18: +1 per committed core upgrade): the last `completed` or
+/// `superseded_by_loaded` record's `expected_core_generation` + 1, else 0 (the bootstrap core). A supersede counts as a
+/// core change like a completion (q134), and the value never falls: a record settled after a later-planned one (the
+/// self-revert's own record completes before the upgrade it reverts settles) keeps the larger. `None` when a record
+/// does not decode.
 pub(crate) fn core_generation(frames: &[Frame]) -> Option<u64> {
     let mut g = 0u64;
     for f in frames.iter().filter(|f| f.record_type == rec::RECORD_TYPE) {
         let r = rec::decode(&f.payload, f.payload_version).ok()?;
-        if r.state == StateCode::Completed {
-            g = r.expected_core_generation.saturating_add(1);
+        if installed_by(&r).is_some() {
+            g = g.max(r.expected_core_generation.saturating_add(1));
         }
     }
     Some(g)
