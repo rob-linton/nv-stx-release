@@ -1203,3 +1203,65 @@ fn landlock_probe_survives_concurrent_runs() {
         failed.len()
     );
 }
+
+/// The trusted launcher moves its fds above the placement targets inside its `nvstx-worker@` unit, under the unit's
+/// `LimitNOFILE` (64 in the template; a host without the preset drop-in keeps it). `F_DUPFD_CLOEXEC` refuses a floor
+/// at or above the soft limit with EINVAL, so a floor of 100 failed every launch there with
+/// `Spawn(Setup(InvalidInput))` and no worker started (S2.6 run 17 on the arm64 bench, 22 Nov 2026). Here a forked
+/// child holds one source on fd 3, closes every other fd above 2 (so the test process's own fds cannot fill 4..63),
+/// sets the template's soft limit and moves the source: the copy must land above fd 5 and below the limit.
+#[test]
+fn sources_move_above_the_targets_under_the_worker_unit_nofile_limit() {
+    let src = rustix::fs::open(
+        c"/dev/null",
+        OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .unwrap();
+    let hard = rustix::process::getrlimit(Resource::Nofile).maximum;
+    // SAFETY: ownership: the child gets copies of this process's fds and memory and ends in `_exit`, so no
+    // destructor runs twice. bounds: no memory is passed. aliasing: the child makes only syscalls on stack values and
+    // never allocates (a malloc lock another test thread held at the fork stays held in it). lifetime: the child
+    // never returns from the branch below.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork failed: errno {}", errno());
+    if pid == 0 {
+        // SAFETY: ownership: dup2 changes only this child's fd table; whatever fd 3 held is a copy no live owner here
+        // uses before `_exit`. bounds: integer arguments. aliasing: none. lifetime: fd 3 stays open until `_exit`.
+        let moved = unsafe { libc::dup2(src.as_raw_fd(), 3) } == 3;
+        let code = if !moved || sys_close_range(4, u32::MAX) != 0 {
+            10
+        } else if setrlimit(
+            Resource::Nofile,
+            Rlimit {
+                current: Some(64),
+                maximum: hard,
+            },
+        )
+        .is_err()
+        {
+            11
+        } else {
+            // SAFETY: ownership: fd 3 is open (the dup2 above) and is not closed while borrowed. bounds: n/a.
+            // aliasing: only this borrow uses fd 3. lifetime: the borrow ends before `_exit`.
+            match dup_high(unsafe { BorrowedFd::borrow_raw(3) }) {
+                Ok(fd) if (6..64).contains(&fd.as_raw_fd()) => 0,
+                Ok(_) => 12,
+                Err(_) => 13,
+            }
+        };
+        sys_exit(code);
+    }
+    let mut status: c_int = 0;
+    // SAFETY: ownership: waits for this test's own child. bounds: `status` is a stack int the call writes.
+    // aliasing: nothing else reads `status` during the call. lifetime: `status` outlives the call.
+    let reaped = unsafe { libc::waitpid(pid, &mut status, 0) };
+    assert_eq!(reaped, pid, "waitpid: errno {}", errno());
+    assert!(libc::WIFEXITED(status), "child status {status:#x}");
+    assert_eq!(
+        libc::WEXITSTATUS(status),
+        0,
+        "10 fd setup, 11 setrlimit, 12 the copy landed outside 6..64, 13 dup_high refused (EINVAL: a floor at or \
+         above the soft limit)"
+    );
+}
