@@ -226,7 +226,8 @@ bytes               = { version = "=1.12.1", default-features = false, features 
 # full-duplex POST. The version already in Cargo.lock (CP-019's tonic/hyper chain), default features off (no `stream`,
 # no `unstable`), no hyper. Confined to nv-stx-agent and nv-stx-console ([first-party.confined])
 h2                  = { version = "=0.4.20", default-features = false }
-url                 = { version = "=2.5.8", default-features = false, features = ["std"] }
+# 2.5.9: RUSTSEC-2026-0592 (unbounded recursion in `Url::origin()` on nested `blob:` URLs) is fixed from 2.5.9
+url                 = { version = "=2.5.9", default-features = false, features = ["std"] }
 # Safe Linux syscall wrappers (fallocate, pwritev2 with RWF_DSYNC, O_DIRECT, statvfs) for the WP-M0-12 durability
 # probe and the WP-M0-11 fit harness, both test tooling (dev-dependencies); CP-014 itself will need the same calls.
 # 1.1.6: RUSTSEC-2026-0486 (unsound xattr functions with a zero-length buffer) is fixed from 1.1.6; 1.1.5 (2026-09-16)
