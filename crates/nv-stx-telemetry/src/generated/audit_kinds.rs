@@ -271,6 +271,9 @@ pub const BAK_RESTORE_ABORTED: u32 = 0x0009_0008;
 /// `bak.restore.failed` (owner SEAM-24).
 pub const BAK_RESTORE_FAILED: u32 = 0x0009_0009;
 
+/// `bak.export.started` (owner SEAM-24).
+pub const BAK_EXPORT_STARTED: u32 = 0x0009_000A;
+
 /// `dep.core.enabled` (owner SEAM-19).
 pub const DEP_CORE_ENABLED: u32 = 0x000A_0001;
 
@@ -399,6 +402,9 @@ pub const TEL_CAPTURE_CREATED: u32 = 0x000C_0004;
 
 /// `tel.profile.created` (owner SEAM-18).
 pub const TEL_PROFILE_CREATED: u32 = 0x000C_0005;
+
+/// `top.protection.rows_lost` (owner SEAM-11).
+pub const TOP_PROTECTION_ROWS_LOST: u32 = 0x000D_0001;
 
 /// `rpc.request.rejected` (owner SEAM-08).
 pub const RPC_REQUEST_REJECTED: u32 = 0x000F_0001;
@@ -1226,6 +1232,15 @@ pub const KINDS: &[KindRow] = &[
         owner_seam: "SEAM-24",
     },
     KindRow {
+        code: BAK_EXPORT_STARTED,
+        name: "bak.export.started",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#BakExportStarted",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-24",
+    },
+    KindRow {
         code: DEP_CORE_ENABLED,
         name: "dep.core.enabled",
         streams: &[Stream::Node],
@@ -1611,6 +1626,15 @@ pub const KINDS: &[KindRow] = &[
         details_schema: "audit-event.v1.proto#TelProfileCreated",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-18",
+    },
+    KindRow {
+        code: TOP_PROTECTION_ROWS_LOST,
+        name: "top.protection.rows_lost",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A2,
+        details_schema: "none",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-11",
     },
     KindRow {
         code: RPC_REQUEST_REJECTED,

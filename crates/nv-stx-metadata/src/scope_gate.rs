@@ -88,7 +88,8 @@
 //! (S4.18 T2-1b; SEAM-03 owner nv-stx5) [`ScopePurpose::BackupTicket`], CP-019's backup ticket and acceptance: its
 //! namespace's `0xB0` rows of kinds `0x01` (point get only), `0x03` BackupState, `0x04` Checkpoint, `0x0B`
 //! BackupKeyDependency (which the acceptance alone writes, SEAM-24 INV-BAK-28; SEAM-03/SEAM-24 owner ruling of 17
-//! November 2026) and `0x0C` BackupCoverage (point get; insert-if-absent or compare-and-set, never a plain put), its
+//! November 2026), `0x0C` BackupCoverage and (S4.18 T5-1) `0x07` ExportRecord (point get; insert-if-absent or
+//! compare-and-set, never a plain put), its
 //! Destination `0x0E` rows (point get only), its actor's Idempotency `0x0B` rows and outbox partition 0 as the profile
 //! update reaches them. No range read, no delete, no marker (self-marked), never any other `0xB0` kind.
 //!
@@ -255,6 +256,17 @@
 //! get and insert-if-absent or compare-and-set; a bucket shard (`0x04`) stays read-only and another namespace's shard
 //! is refused.
 //!
+//! (S4.32 S6r; SEAM-03 owner nv-stx-6e's yes of 22 November 2026, purpose 57, P1-P2) [`ScopePurpose::ProtectionCensus`]
+//! is narrower still: point gets and range reads of its own namespace's RecordDirectory `0x22` rows (plain and in their
+//! ObjectGroup `0xE7` form) through a read snapshot, and nothing else: no StagingLease range, no pin check, no `0x26` or
+//! `0x2B`, no write, delete or marker.
+//!
+//! (S4.32 S6r PR C; XO ruling option 1 of 22 November 2026, purpose 58) [`ScopePurpose::ProtectionAudit`] writes one
+//! thing: ONE OutboxEvent `0x70` insert into its own namespace's partition 0, which must be an `audit.required` event
+//! of kind `top.protection.rows_lost` by the system actor `storage`, beside partition 0's head as `emit` reads it and
+//! moves it by compare-and-set (once). No other read, range read, write, delete, family, partition or marker (its
+//! commit is self-marked), and no second event.
+//!
 //! (S4.3 PR-C slice C1; SEAM-03 owner nv-stx5's ruling R-S43C1 of 16 November 2026) [`ScopePurpose::RetireCensus`] is
 //! read-only: point gets and range reads of its own namespace's RecordDirectory `0x22` (plain and in its ObjectGroup
 //! `0xE7` form), StagingLease `0x24` and SupersedingEnvelope `0x26` rows. Every write, delete, marker and unchecked
@@ -325,6 +337,7 @@ use crate::admin_audit::created_namespace;
 use crate::admin_audit::created_tenant;
 use crate::authority::BACKUP_KIND_CHECKPOINT;
 use crate::authority::BACKUP_KIND_COVERAGE;
+use crate::authority::BACKUP_KIND_EXPORT;
 use crate::authority::BACKUP_KIND_KEY_DEPENDENCY;
 use crate::authority::BACKUP_KIND_POLICY;
 use crate::authority::BACKUP_KIND_RESTORE;
@@ -406,6 +419,7 @@ use crate::authority::ScopePurpose;
 use crate::authority::StripeScope;
 use crate::authority::SystemFirstGrantKey;
 use crate::authority::TenantRecordKey;
+use crate::authority::UsageCounterShardKey;
 use crate::authority::Versioned;
 use crate::key::{AdminScope, DomainClass, KeyRange, ScopeHeader, read_header};
 use crate::outbox::EventClass;
@@ -433,6 +447,11 @@ pub const AUDIT_SEALER_CONSUMER: &str = "audit-sealer";
 /// (B5-18 M1) SEAM-18 `stream_kind` T1 as the AuditBatch `0x90` key's `u8`: the only stream a
 /// [`ScopePurpose::NamespaceAuditSeal`] scope reads or writes batches of.
 const STREAM_T1: u8 = 1;
+
+/// (S4.32 S6r, P8) SEAM-03 §3.4.4 StripeDescriptor `0x25` (`authority::FAMILY_STRIPE_DESCRIPTOR`, which exists only
+/// under `ec-provisional`): the one family a `ProtectionCensus` scope point-gets besides `0x22`. The gate names the
+/// family in every build; only an `ec-provisional` build has a record type to read it with.
+const STRIPE_DESCRIPTOR_FAMILY: u8 = 0x25;
 
 /// Whether `purpose` is one of the namespace-admin purposes built from a grant (`NamespaceProfileAdmin`,
 /// `RoleBindingAdmin`, (S4.18 B4) `BackupPolicyAdmin`, (S4.3) `KeyRewrapAdmin` and (q143 PR 3) `BucketIntegrityAdmin`):
@@ -513,6 +532,8 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::ParityScrub
             | ScopePurpose::RestoreAdmin
             | ScopePurpose::RetireCensus
+            | ScopePurpose::ProtectionCensus
+            | ScopePurpose::ProtectionAudit
             | ScopePurpose::RoleBindingAdmin
             | ScopePurpose::RoleBindingRead
             | ScopePurpose::SystemInventoryRead
@@ -783,6 +804,28 @@ pub fn family_admitted(
                 ) | (FAMILY_RECORD_OWNER, Get)
             );
     }
+    if purpose == ScopePurpose::ProtectionCensus {
+        // SEAM-03 INV-MD-02: (S4.32 S6r, nv-stx-6e's P1, purpose 57) read only: its own namespace's RecordDirectory 0x22
+        // rows (plain, and grouped under 0xE7, whose logical family this is), point get and range read; never 0x24,
+        // 0x26 or 0x2B, no write, no delete, no marker, no other family or domain
+        // SEAM-03 INV-MD-02: (P8) and point gets of its own namespace's StripeDescriptor 0x25 rows (an EC stripe's m),
+        // keyed by the stripe a 0x22 row of the same snapshot names; never a 0x25 range read or write
+        return domain == DomainClass::Namespace
+            && matches!(
+                (family, op),
+                (FAMILY_RECORD_DIRECTORY, Get | Scan) | (STRIPE_DESCRIPTOR_FAMILY, Get)
+            );
+    }
+    if purpose == ScopePurpose::ProtectionAudit {
+        // SEAM-03 INV-MD-02: (S4.32 S6r PR C, XO ruling option 1, purpose 58) the outbox emit of one audit event and
+        // nothing else: the event put and partition 0's head get and put, in its own namespace. `ScopeGate` pins the
+        // partition, the event's kind and actor, insert-if-absent, the head's compare-and-set and one of each
+        return domain == DomainClass::Namespace
+            && matches!(
+                (family, op),
+                (FAMILY_OUTBOX_EVENT, Put) | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
+            );
+    }
     if purpose == ScopePurpose::IngressGroups {
         // SEAM-03 INV-MD-02: (S5.8 slice 1, nv-stx5's ruling of 15 November 2026, item 3 (b), (c)) infrastructure
         // IngressGroup 0x0B point gets only (`ScopeGate` pins each to one exact key); no range read, no write, no delete,
@@ -1043,9 +1086,14 @@ pub fn family_admitted(
         // policy stripes and its target's principal mirror (both PolicyStripe 0x05; `ScopeGate` pins which), the
         // namespace's 0x43 rows read only (the namespace.admin grant), the actor's own idempotency record and outbox
         // partition 0; no range read but the 0x43 one, no delete, no new family
+        // (S4.19 PR-B, nv-stx8's SEAM-21 condition (5)) plus, read only: its bucket's UsageCounterShard 0x61 rows (point
+        // get, pinned by `ScopeGate` to that bucket, and range read) for the level it moves, and the namespace's 0x03
+        // and 0x61 range reads for the new owner's level when it has a finite allowance; no 0x61 write
         ScopePurpose::BucketOwnershipAdmin => matches!(
             (family, op),
             (FAMILY_BUCKET_RECORD | FAMILY_BUCKET_NAME_CATALOG, Get | Put)
+                | (FAMILY_BUCKET_RECORD | FAMILY_USAGE_COUNTER_SHARD, Scan)
+                | (FAMILY_USAGE_COUNTER_SHARD, Get)
                 | (FAMILY_POLICY_STRIPE, Get | Put)
                 | (FAMILY_NAMESPACE_ROLE_BINDING, Get | Scan)
                 | (FAMILY_IDEMPOTENCY, Get | Put)
@@ -1220,6 +1268,9 @@ pub struct ScopeGate {
     /// allocated on first use (boxed so every other purpose's gate, and each transaction future holding one, stays
     /// its old size; `None` reads as nothing read or written).
     feed_audit: Option<Box<FeedAudit>>,
+    /// `ProtectionAudit` (S4.32 S6r PR C): whether this transaction already inserted its one event and moved partition
+    /// 0's head (each at most once).
+    rows_lost: RowsLostWrites,
     /// (S3.6 slice 3) A grant-built add-credential `PrincipalAdmin` scope
     /// ([`MetadataScope::tenant_user_credential_principal`]): the exact key of its one principal's mirror (PolicyStripe
     /// `0x05`, `scope_kind` `0x03`, stripe 0) under its own namespace, the one PolicyStripe key it may point-get.
@@ -1271,12 +1322,23 @@ struct FeedAudit {
     head_moved: bool,
 }
 
+/// `ProtectionAudit` (S4.32 S6r PR C): the transaction's two writes, each admitted once.
+#[derive(Clone, Copy, Debug, Default)]
+struct RowsLostWrites {
+    /// The one `top.protection.rows_lost` event was inserted.
+    event: bool,
+    /// Partition 0's head was moved.
+    head: bool,
+}
+
 /// The keys a `BucketOwnershipAdmin` scope may name (S4.19 T3): its bucket's `0x03`, its bucket's policy stripes (the
 /// stripe key less its two stripe bytes) and its target's principal mirror; and the bucket and target it moves to.
 #[derive(Debug)]
 struct OwnershipKeys {
     record: Vec<u8>,
     stripe_prefix: Vec<u8>,
+    /// (S4.19 PR-B) Its bucket's UsageCounterShard `0x61` key less its dimension and shard (`... 61 04 bucket`).
+    shard_prefix: Vec<u8>,
     mirror: Vec<u8>,
     bucket: [u8; 16],
     target: [u8; 16],
@@ -1796,9 +1858,13 @@ impl ScopeGate {
                 .encode(scope)?;
                 // the stripe number is the key's last two bytes (SEAM-03 §3.4.4)
                 stripe_prefix.truncate(stripe_prefix.len().saturating_sub(2));
+                let mut shard_prefix = UsageCounterShardKey::bucket(*bucket, 0, 0).encode(scope)?;
+                // the dimension and the shard are the key's last four bytes (SEAM-03 §3.4.4)
+                shard_prefix.truncate(shard_prefix.len().saturating_sub(4));
                 Some(Box::new(OwnershipKeys {
                     record: BucketRecordKey { bucket: *bucket }.encode(scope)?,
                     stripe_prefix,
+                    shard_prefix,
                     mirror: PrincipalMirrorKey { principal: *target }.encode(scope)?,
                     bucket: *bucket.as_bytes(),
                     target: *target.as_bytes(),
@@ -1945,6 +2011,7 @@ impl ScopeGate {
             limits_installed: false,
             limits_emitted: false,
             feed_audit: None,
+            rows_lost: RowsLostWrites::default(),
             credential_mirror,
             credential_revoke,
         })
@@ -2048,11 +2115,11 @@ impl ScopeGate {
             }
             // SEAM-03 INV-MD-02: (S4.19 T3) a counter of one of its buckets (0x04; `put` keeps those read-only) or of
             // its OWN namespace (0x03 and the scope's namespace ID); another namespace's 0x03 shard is refused
-            FAMILY_USAGE_COUNTER_SHARD => {
-                self.purpose == ScopePurpose::LimitsAdmin
-                    && (tail.first() == Some(&QUOTA_SCOPE_BUCKET)
-                        || self.own_namespace_shard(tail)
-                        || self.own_user_shard(tail))
+            // (merge of #3040 and the fold) guarded, so a BucketOwnershipAdmin transfer reaches its own arm below
+            FAMILY_USAGE_COUNTER_SHARD if self.purpose == ScopePurpose::LimitsAdmin => {
+                tail.first() == Some(&QUOTA_SCOPE_BUCKET)
+                    || self.own_namespace_shard(tail)
+                    || self.own_user_shard(tail)
             }
             // SEAM-03 INV-MD-02: (S4.19 T3) the accepted grant's instance, a namespace target's own namespace only
             // (`own_key` pinned the header); (user grant) a point key names the install's own kind: 0x01 for the
@@ -2072,6 +2139,12 @@ impl ScopeGate {
                 .ownership
                 .as_ref()
                 .is_some_and(|o| key == o.record.as_slice()),
+            // SEAM-03 INV-MD-02: (S4.19 PR-B) a transfer's point gets of counter shards name its own bucket's only:
+            // that bucket's shard prefix and one (dimension, shard) pair
+            FAMILY_USAGE_COUNTER_SHARD => self.ownership.as_ref().is_some_and(|o| {
+                key.len() == o.shard_prefix.len().saturating_add(4)
+                    && key.starts_with(&o.shard_prefix)
+            }),
             // SEAM-03 INV-MD-02: (S4.19 T3) the name entry is keyed by name, so it is pinned at the put: only the entry
             // this transaction read, naming the scope's bucket, moves ([`Self::moves_owner`])
             FAMILY_BUCKET_NAME_CATALOG => self.ownership.is_some(),
@@ -2101,12 +2174,15 @@ impl ScopeGate {
             // SEAM-03 INV-MD-02: (S4.18 T2-1b) the ticket's own kinds, with the key-dependency 0x0B kind the acceptance
             // alone writes (SEAM-24 INV-BAK-28; owner ruling of 17 November 2026) under the coverage 0x0C rules; the
             // policy and destination read only
+            // SEAM-24 INV-BAK-20: (S4.18 T5-1) and the ExportRecord 0x07 the export open and close write, under the same
+            // point-get-then-compare-and-set rules (the SEAM-03 owner's ruling Q2, 21 November 2026)
             FAMILY_BACKUP_RECORD => match tail.first().copied() {
                 Some(
                     BACKUP_KIND_STATE
                     | BACKUP_KIND_CHECKPOINT
                     | BACKUP_KIND_KEY_DEPENDENCY
-                    | BACKUP_KIND_COVERAGE,
+                    | BACKUP_KIND_COVERAGE
+                    | BACKUP_KIND_EXPORT,
                 ) => true,
                 Some(BACKUP_KIND_POLICY) => !write,
                 _ => false,
@@ -2816,14 +2892,53 @@ impl ScopeGate {
         if self.cursor_ruled() && R::FAMILY == FAMILY_OUTBOX_CONSUMER && !self.own_cursor(key) {
             return Err(violation());
         }
-        // SEAM-03 INV-MD-30: (S3.7 task 4a) a delivery reads partition 0's head only, the one its audit emit moves
-        if self.purpose == ScopePurpose::FeedDelivery
-            && R::FAMILY == FAMILY_OUTBOX_PARTITION_HEAD
+        // SEAM-03 INV-MD-30: (S3.7 task 4a) a delivery reads partition 0's head only, the one its audit emit moves;
+        // (S4.32 S6r PR C) and so does the protection audit, whose one read this is
+        if matches!(
+            self.purpose,
+            ScopePurpose::FeedDelivery | ScopePurpose::ProtectionAudit
+        ) && R::FAMILY == FAMILY_OUTBOX_PARTITION_HEAD
             && !self.partition_zero(R::FAMILY, key)
         {
             return Err(violation());
         }
         Ok(())
+    }
+
+    /// Under `ProtectionAudit` (S4.32 S6r PR C): a write of `v` (`R`) at `key` (already checked to be this scope's
+    /// namespace and an admitted family) that is the transaction's one outbox emit: the insert into partition 0 of one
+    /// `audit.required` event of kind `top.protection.rows_lost` by the system actor `storage`, and partition 0's head
+    /// moved by compare-and-set; each once.
+    fn rows_lost_write<R: Record>(
+        &mut self,
+        key: &[u8],
+        v: &R,
+        expected: Option<Option<u64>>,
+    ) -> Result<(), MdError> {
+        match R::FAMILY {
+            // SEAM-03 INV-MD-31: the head moves only by compare-and-set at the revision read, never a blind put; once
+            FAMILY_OUTBOX_PARTITION_HEAD => {
+                if expected.is_none() || !self.partition_zero(R::FAMILY, key) || self.rows_lost.head
+                {
+                    return Err(violation());
+                }
+                self.rows_lost.head = true;
+                Ok(())
+            }
+            FAMILY_OUTBOX_EVENT => {
+                // SEAM-03 INV-MD-02: inserted, never overwritten; partition 0; one event per transaction, of the one kind
+                if expected != Some(None)
+                    || !self.partition_zero(R::FAMILY, key)
+                    || self.rows_lost.event
+                    || !outbox_of(v).is_some_and(|e| rows_lost_event(&e))
+                {
+                    return Err(violation());
+                }
+                self.rows_lost.event = true;
+                Ok(())
+            }
+            _ => Err(violation()),
+        }
     }
 
     /// Whether this purpose reaches only its own consumer's cursor rows, written forward by compare-and-set at the
@@ -3391,6 +3506,10 @@ impl ScopeGate {
             }
         }
         self.meter_key(R::FAMILY, key)?;
+        // SEAM-03 INV-MD-02: (S4.32 S6r PR C, XO ruling option 1) the protection audit's one event and its head move
+        if self.purpose == ScopePurpose::ProtectionAudit {
+            self.rows_lost_write(key, v, expected)?;
+        }
         // SEAM-03 INV-MD-02: (S4.19 T3) a BudgetGrantAdmin write is insert-if-absent or a compare-and-set at the revision
         // this transaction read, per key (`budget`); never an unconditional put
         if let Some(b) = &self.budget {
@@ -3917,6 +4036,10 @@ impl ScopeGate {
             | ScopePurpose::NamespaceAuthzRead
             // (S4.3 PR-C C1) the retirement census is read-only
             | ScopePurpose::RetireCensus
+            // (S4.32 S6r) and so is the protection census
+            | ScopePurpose::ProtectionCensus
+            // (S4.32 S6r PR C) the protection audit's commit is self-marked (its scope's CommitId): no 0x16 row
+            | ScopePurpose::ProtectionAudit
             // (S1.18 (C)) both audit scopes are self-marked: an Administrative scope has no marker row
             | ScopePurpose::AdminAudit
             | ScopePurpose::AdminAuditSeal
@@ -4296,6 +4419,25 @@ fn job_finished_of(e: &OutboxEvent) -> Option<Vec<u8>> {
         Some(Details::ExtJobFinished(j)) => Some(j.job_id.clone()),
         _ => None,
     }
+}
+
+/// (S4.32 S6r PR C) Whether `e` is the one outbox event a `ProtectionAudit` transaction may insert: partition 0, class
+/// `audit.required`, carrying a SEAM-18 event that its codec accepts, of kind `top.protection.rows_lost`, by the system
+/// actor `storage` (never a principal under a grant).
+fn rows_lost_event(e: &OutboxEvent) -> bool {
+    use nv_stx_telemetry::audit::proto::actor::Actor as ActorForm;
+    if e.partition != 0 || class_of(&e.r#type) != Some(EventClass::AuditRequired) {
+        return false;
+    }
+    let Ok(d) = nv_stx_telemetry::audit::decode(&e.data) else {
+        return false;
+    };
+    let ev = d.event();
+    ev.kind_code == nv_stx_telemetry::audit::kinds::TOP_PROTECTION_ROWS_LOST
+        && matches!(
+            ev.actor.as_ref().and_then(|a| a.actor.as_ref()),
+            Some(ActorForm::System(s)) if s.service == "storage"
+        )
 }
 
 // the hand-written allow-list over every family code (ruling D3), and the cursor rules

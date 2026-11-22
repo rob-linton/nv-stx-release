@@ -221,10 +221,19 @@ pub const CODES: &[(u32, &str)] = &[
     // /v1/namespaces/{namespace_id}/restores and POST .../restores/{restore_id}/abort (the routes land in T4-1c)
     (149, "namespaces.restores.create"),
     (150, "namespaces.restores.abort"),
+    // S4.18 T5-1 (nv-stx3's SEAM-18 allocation, 21 November 2026): POST
+    // /v1/namespaces/{namespace_id}/backups/{checkpoint_id}/export, the action of CP-019's bak.export.started record.
+    // 148-150 are taken on open PR branches
+    (151, "namespaces.backups.export"),
     // S4.14 (#3081): POST /v1/namespaces/{namespace_id}/keys/{key_id}/rotate and /revoke; 148 (s36 revoke), 149/150
     // (restores, landed) and 151/152 (S4.18 T5 export/import branches) are taken, so 153/154 (scan of 22 November 2026)
     (153, "namespaces.keys.rotate"),
     (154, "namespaces.keys.revoke"),
+    // S4.32 S6r PR C (nv-stx3's SEAM-18 allocation of 22 November 2026): the actions of storage's
+    // top.protection.rows_lost record (services/nv-stx-storage/src/exec/lost_rows/audit.rs `ACTION_ROWS_LOST_RAISED`,
+    // `ACTION_ROWS_LOST_CLEARED`); no route
+    (155, "protection.rows_lost.raised"),
+    (156, "protection.rows_lost.cleared"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

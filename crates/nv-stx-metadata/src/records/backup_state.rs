@@ -15,8 +15,13 @@ use crate::error::MdCodecError;
 pub const BACKUP_STATE_SCHEMA_ID: u16 = 0x0341;
 /// `schema_id` of [`Checkpoint`] (pilot allocation).
 pub const CHECKPOINT_SCHEMA_ID: u16 = 0x0342;
-/// `schema_version` of both bodies.
+/// `schema_id` of [`ExportRecord`] (S4.18 T5-1; PROVISIONAL pending the restore/import/export schema-id table:
+/// 0x034F and 0x0350 are the restore branch's). Every other mention names this constant, never the number.
+pub const EXPORT_RECORD_SCHEMA_ID: u16 = 0x0352;
+/// `schema_version` of the bodies of this module.
 pub const BACKUP_STATE_SCHEMA_VERSION: u16 = 1;
+/// The longest export root a record names (a bucket key prefix, SEAM-07's 1,024-byte key bound).
+pub const MAX_EXPORT_ROOT_LEN: usize = 1024;
 /// The `kind` code `Full` (the only one v1 stores).
 pub const KIND_FULL: u32 = 1;
 /// SEAM-02 family `0x02` code `0x0201`, the explicit `none` encryption (the only one v1 stores).
@@ -337,6 +342,125 @@ impl Body for Checkpoint {
             return Err(bad(
                 "checkpoint code is not a code name exactly when Rejected or Abandoned",
             ));
+        }
+        Ok(())
+    }
+}
+
+/// An export's state (SEAM-24 §3.3 kind `0x07`, S4.18 T5-1). 0 is invalid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ExportState {
+    Unspecified = 0,
+    /// The kernel opened it under its `Export` snapshot lease; CP-005 is writing the package.
+    Open = 1,
+    /// The kernel read the signed manifest back and recorded its digest and counts.
+    Completed = 2,
+    /// The export ended without a package; `code` names why.
+    Failed = 3,
+}
+
+/// ExportRecord v1 ([`EXPORT_RECORD_SCHEMA_ID`]), family `0xB0` kind `0x07`, keyed `(kind 0x07, export_id)` (SEAM-24 §3.3, §3.16; the
+/// SEAM-24 owner's ruling Q2, 21 November 2026). Only CP-019's export transactions write it
+/// (`ScopePurpose::BackupTicket`).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct ExportRecord {
+    /// `ExportId`, 16 B; equal to the key's.
+    #[prost(bytes = "vec", tag = "1")]
+    pub export_id: Vec<u8>,
+    /// The source checkpoint (provenance), 16 B; Accepted when the export opened.
+    #[prost(bytes = "vec", tag = "2")]
+    pub checkpoint_id: Vec<u8>,
+    /// The checkpoint's policy, 16 B: the export is written to its Destination.
+    #[prost(bytes = "vec", tag = "3")]
+    pub policy_id: Vec<u8>,
+    /// The checkpoint's sequence, ≥ 1.
+    #[prost(uint64, tag = "4")]
+    pub seq: u64,
+    /// The checkpoint's barrier timestamp, ≥ 1.
+    #[prost(uint64, tag = "5")]
+    pub barrier_ts: u64,
+    /// The live snapshot the objects are read at (the `Export` lease's protected timestamp), ≥ 1.
+    #[prost(uint64, tag = "6")]
+    pub snapshot_ts: u64,
+    /// The `Export` snapshot lease (`MvccLeaseId`), 16 B.
+    #[prost(bytes = "vec", tag = "7")]
+    pub snapshot_lease: Vec<u8>,
+    /// When the lease stops protecting `snapshot_ts` (PD TSO physical ms), ≥ 1.
+    #[prost(uint64, tag = "8")]
+    pub expires_at_tso_ms: u64,
+    #[prost(enumeration = "ExportState", tag = "9")]
+    pub state: i32,
+    /// The failure's code name (SEAM-20 shape): present exactly when `Failed`.
+    #[prost(string, tag = "10")]
+    pub code: String,
+    /// The export root under the Destination's bucket, `<prefix>/nvstx-exp/v1/<export_id>/`.
+    #[prost(string, tag = "11")]
+    pub export_root: String,
+    /// SHA-256 of the signed manifest body, 32 B: present exactly when `Completed`.
+    #[prost(bytes = "vec", optional, tag = "12")]
+    pub manifest_digest: Option<Vec<u8>>,
+    /// The exported objects: present exactly when `Completed`.
+    #[prost(uint64, optional, tag = "13")]
+    pub objects: Option<u64>,
+    /// Their payload bytes: present exactly when `Completed`.
+    #[prost(uint64, optional, tag = "14")]
+    pub bytes: Option<u64>,
+    /// The principal that requested it, 16 B.
+    #[prost(bytes = "vec", tag = "15")]
+    pub requested_by: Vec<u8>,
+}
+
+impl Body for ExportRecord {
+    const SCHEMA_ID: u16 = EXPORT_RECORD_SCHEMA_ID;
+    fn check(&self) -> Result<(), MdCodecError> {
+        id(&self.export_id, "export_id is not a 16-byte non-zero id")?;
+        id(
+            &self.checkpoint_id,
+            "export checkpoint_id is not a 16-byte non-zero id",
+        )?;
+        id(
+            &self.policy_id,
+            "export policy_id is not a 16-byte non-zero id",
+        )?;
+        id(
+            &self.snapshot_lease,
+            "export snapshot_lease is not a 16-byte non-zero id",
+        )?;
+        id(
+            &self.requested_by,
+            "export requested_by is not a 16-byte non-zero id",
+        )?;
+        if self.seq == 0
+            || self.barrier_ts == 0
+            || self.snapshot_ts == 0
+            || self.expires_at_tso_ms == 0
+        {
+            return Err(bad("export seq, barrier_ts, snapshot_ts or expiry is 0"));
+        }
+        if self.export_root.is_empty() || self.export_root.len() > MAX_EXPORT_ROOT_LEN {
+            return Err(bad("export root is empty or too long"));
+        }
+        let state = ExportState::try_from(self.state)
+            .ok()
+            .filter(|s| *s != ExportState::Unspecified)
+            .ok_or_else(|| bad("export state unspecified or unknown"))?;
+        let completed = state == ExportState::Completed;
+        let failed = state == ExportState::Failed;
+        // SEAM-24 INV-BAK-20: a digest and counts exist only for a completed export, a code only for a failed one
+        if self.manifest_digest.is_some() != completed
+            || self.objects.is_some() != completed
+            || self.bytes.is_some() != completed
+        {
+            return Err(bad(
+                "export digest, objects and bytes present exactly when Completed",
+            ));
+        }
+        if let Some(d) = &self.manifest_digest {
+            digest(d, "export manifest_digest is not 32 bytes")?;
+        }
+        if failed != !self.code.is_empty() || (failed && !code_shape(&self.code)) {
+            return Err(bad("export code is not a code name exactly when Failed"));
         }
         Ok(())
     }

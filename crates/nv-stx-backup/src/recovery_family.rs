@@ -20,6 +20,9 @@ pub const SESSION_SECRET_DECLARED: bool = true;
 
 /// Kernel → CP-005 `DISPATCH`: `BuildCheckpoint` (an on-demand `POST N/backups` or the post-promotion `Full`).
 pub const BUILD_CHECKPOINT: u16 = 0x0201;
+/// Kernel → CP-005 `DISPATCH`: `Export` (S4.18 T5-1; SEAM-24 §3.6 wire mapping, §3.16; nv-stx6's SEAM-16 YES of 21
+/// November 2026): build the export package of an export the kernel opened (`POST N/backups/{id}/export`).
+pub const EXPORT: u16 = 0x0202;
 
 /// Host method `OpenCheckpoint` → `CheckpointTicket`.
 pub const OPEN_CHECKPOINT: u16 = 0x0211;
@@ -44,10 +47,22 @@ pub const PUT_REPOSITORY_OBJECT: u16 = 0x0219;
 /// SEAM-16 YES of 17 November 2026): storage's service leaf signs `"nv-stx backup-manifest v1"` ‖ the commitment of a
 /// manifest naming the held attempt's own ticket, once per attempt. The next free number after `0x0219`.
 pub const SIGN_MANIFEST: u16 = 0x021A;
+/// Host method `BeginExport` → `ExportTicket` (S4.18 T5-1, SEAM-24 §3.6 `begin_export`; nv-stx6's SEAM-16 YES of 21
+/// November 2026): CP-005 adopts an export the kernel opened, under its `Export` snapshot lease.
+pub const BEGIN_EXPORT: u16 = 0x021B;
+/// Host method `ExportRead` → `ExportPage` (SEAM-24 §3.6 `export_read`): one page of the export's decoded logical
+/// objects at its snapshot.
+pub const EXPORT_READ: u16 = 0x021C;
+/// Host method `SignExportManifest` → the export manifest's signed trailer: storage's service leaf signs
+/// `"nv-stx export-manifest v1"` ‖ the manifest digest (a tag distinct from `SignManifest`'s), once per export.
+pub const SIGN_EXPORT_MANIFEST: u16 = 0x021D;
+/// Host method `PutExportObject` → `ExportPut`: one package object under the export's own root
+/// `<prefix>/nvstx-exp/v1/<export_id>/`, published by the storage kernel's export writer.
+pub const PUT_EXPORT_OBJECT: u16 = 0x021E;
 
-/// The family's `host_methods[]` (the SEAM-24 §3.6 `RecoveryHost` methods of S4.18 T2), in that order. A provider
-/// `REQUEST` for any other method is refused by the host.
-pub const HOST_METHODS: [u16; 10] = [
+/// The family's `host_methods[]` (the SEAM-24 §3.6 `RecoveryHost` methods of S4.18 T2 and T5-1), in that order. A
+/// provider `REQUEST` for any other method is refused by the host.
+pub const HOST_METHODS: [u16; 14] = [
     OPEN_CHECKPOINT,
     RENEW,
     READ_EVENTS,
@@ -58,6 +73,10 @@ pub const HOST_METHODS: [u16; 10] = [
     ABANDON_CHECKPOINT,
     PUT_REPOSITORY_OBJECT,
     SIGN_MANIFEST,
+    BEGIN_EXPORT,
+    EXPORT_READ,
+    SIGN_EXPORT_MANIFEST,
+    PUT_EXPORT_OBJECT,
 ];
 
 #[cfg(test)]
@@ -67,13 +86,18 @@ mod tests {
     #[test]
     fn host_methods_are_distinct_and_clear_of_the_dispatch_and_0x01xx_ranges() {
         for (i, m) in HOST_METHODS.iter().enumerate() {
-            assert!((0x0211..=0x021A).contains(m), "{m:#06x}");
+            assert!((0x0211..=0x021E).contains(m), "{m:#06x}");
             assert!(
                 !HOST_METHODS.iter().take(i).any(|x| x == m),
                 "{m:#06x} twice"
             );
         }
         assert!(!HOST_METHODS.contains(&BUILD_CHECKPOINT));
+        assert!(!HOST_METHODS.contains(&EXPORT));
         assert_eq!(BUILD_CHECKPOINT >> 8, 0x02);
+        assert_eq!(EXPORT >> 8, 0x02);
+        assert_ne!(EXPORT, BUILD_CHECKPOINT);
+        // nv-stx6's condition: the family minor stays 0
+        assert_eq!(FAMILY_MINOR, 0);
     }
 }

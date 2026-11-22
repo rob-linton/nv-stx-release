@@ -42,7 +42,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use nv_stx_backup::recovery_family::{BUILD_CHECKPOINT, FAMILY_ID, FAMILY_MAJOR, HOST_METHODS};
+use nv_stx_backup::recovery_family::{
+    BUILD_CHECKPOINT, EXPORT, FAMILY_ID, FAMILY_MAJOR, HOST_METHODS,
+};
 use nv_stx_errors::backoff::{BackoffPolicy, Jitter};
 use nv_stx_errors::{ErrorCode, err};
 use nv_stx_extension_api::provider_channel::host::{
@@ -117,8 +119,9 @@ impl RecoveryMethods for PlannedMethods {
 
 /// One kernel dispatch for the session thread, with where its answer goes.
 enum Command {
-    /// `BuildCheckpoint` ([`BUILD_CHECKPOINT`]) with its family body.
+    /// `BuildCheckpoint` ([`BUILD_CHECKPOINT`]) or (S4.18 T5-1) `Export` ([`EXPORT`]), `method`, with its family body.
     BuildCheckpoint {
+        method: u16,
         body: Vec<u8>,
         ids: DispatchIds,
         deadline: Duration,
@@ -288,12 +291,38 @@ impl RecoveryHost {
         ids: DispatchIds,
         deadline: Duration,
     ) -> Result<DispatchReply, ChannelError> {
+        self.send(BUILD_CHECKPOINT, body, ids, deadline)
+    }
+
+    /// (S4.18 T5-1) Sends `Export` ([`EXPORT`]) with `body` (a `wire::ExportRequest`) and waits for CP-005's answer
+    /// within `deadline`, as [`Self::build_checkpoint`] does.
+    ///
+    /// # Errors
+    /// As [`Self::build_checkpoint`].
+    pub(crate) fn export(
+        &self,
+        body: &[u8],
+        ids: DispatchIds,
+        deadline: Duration,
+    ) -> Result<DispatchReply, ChannelError> {
+        self.send(EXPORT, body, ids, deadline)
+    }
+
+    /// Queues the kernel dispatch `method` and waits for its answer (the two dispatches above).
+    fn send(
+        &self,
+        method: u16,
+        body: &[u8],
+        ids: DispatchIds,
+        deadline: Duration,
+    ) -> Result<DispatchReply, ChannelError> {
         // SEAM-16 INV-EXT-39: no session is an explicit refusal, never a silent drop, a wait for a redial or a fallback
         if self.state() != SessionState::Open {
             return Err(ChannelError::Unavailable("no CP-005 session".into()));
         }
         let (reply, answer) = mpsc::sync_channel(1);
         let cmd = Command::BuildCheckpoint {
+            method,
             body: body.to_vec(),
             ids,
             deadline,
@@ -516,6 +545,7 @@ fn dispatch(
     methods: &dyn RecoveryMethods,
 ) {
     let Command::BuildCheckpoint {
+        method,
         body,
         ids,
         deadline,
@@ -526,7 +556,7 @@ fn dispatch(
     };
     let r = session.dispatch_serving(
         family,
-        BUILD_CHECKPOINT,
+        method,
         &body,
         deadline,
         &ids,
@@ -540,7 +570,8 @@ fn dispatch(
             provider = "cp-005",
             err.code = e.code_name(),
             error = ?e,
-            "recovery: BuildCheckpoint dispatch failed"
+            method,
+            "recovery: kernel dispatch failed"
         );
     }
     // the caller may have gone; the answer is then dropped
@@ -592,3 +623,6 @@ mod tests;
 // over a socket
 #[cfg(all(test, feature = "provider-cp-019", feature = "data-path"))]
 mod e2e_tests;
+// S4.18 T5-1: the export open, storage's real export methods and CP-005's real export builder over a socket
+#[cfg(all(test, feature = "provider-cp-019", feature = "data-path"))]
+mod export_e2e_tests;

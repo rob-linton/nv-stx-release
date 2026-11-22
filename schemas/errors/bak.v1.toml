@@ -86,9 +86,13 @@ status         = "active"
 since          = "1.0"
 source         = "[ARCH] checksum verification before publish (MVP §14 L1011); SEAM-24 §6.1 row 17 (integrity_failure, no) and §6.2 corrupt repository object; SEAM-20 §3.5 domain 0x18"
 
-# - Ordinal 18, BAK_SCHEMA_UNSUPPORTED, the eighteenth §6.1 code: a restore plan's V4 refusal (S4.18 T4-1, SEAM-24
-#   §3.14.3): an unknown required format, schema, capability or family, or a feature this release does not restore
-#   (an incremental chain, an encrypted backup, a key dependency); each item is listed in the restore's dependencies.
+# - Ordinal 18, BAK_SCHEMA_UNSUPPORTED, the eighteenth §6.1 code: the export package codec (`nv_stx_backup::export`,
+#   S4.18 T5-1) raises it when an export object names an object kind, format, capability, TLV or body field this build
+#   does not know (never read as a default); import (T5-2) raises it from the same functions. Effect `none`: decoding
+#   reads and writes nothing.
+#   S4.18 T4-1 (SEAM-24 §3.14.3) raises it too: a restore plan's V4 refusal for an unknown required format, schema,
+#   capability or family, or a feature this release does not restore (an incremental chain, an encrypted backup, a key
+#   dependency); each item is listed in the restore's dependencies.
 [[code]]
 name           = "BAK_SCHEMA_UNSUPPORTED"
 ordinal        = 18
@@ -97,10 +101,10 @@ retry          = "no"
 retry_allowed  = ["no"]
 effect         = "none"
 message_id     = "bak.schema_unsupported"
-message        = "The backup uses a format, schema or capability this release does not restore."
+message        = "A repository, export or backup object uses a format, schema or capability this build does not support."
 status         = "active"
 since          = "1.0"
-source         = "[ARCH] unknown required capability is rejected (MVP §4 L339); SEAM-24 §6.1 row 18 (unsupported_feature, no) and §3.14.3 V4; SEAM-20 §3.5 domain 0x18"
+source         = "[PROPOSED] SEAM-24 §6.1 row 18 (unsupported_feature, no), §3.14.3 V4 and INV-BAK-09 (nothing unknown is read as a default); SEAM-20 §3.5 domain 0x18"
 
 # - Ordinal 24, BAK_RESTORE_STATE_CONFLICT, the twenty-fourth §6.1 code: a restore create while another restore of the
 #   namespace is not terminal, or an abort of a restore that is over (S4.18 T4-1, SEAM-24 §3.14.2, INV-BAK-12).

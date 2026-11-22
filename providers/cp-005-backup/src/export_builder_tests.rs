@@ -1,0 +1,446 @@
+//! The export builder against a scripted `nv-stx.recovery.v1` host (the [`RecoveryCalls`] seam; the real socket path is
+//! storage's `recovery_host` export end-to-end test over CP-005's `serve_one`).
+//! - ALLOW: a two-object, two-bucket export over two pages: the exact request sequence (Begin, Read, Put obj/0, Read,
+//!   Put obj/1, Put export, Sign, Put manifest), a package whose stored manifest and header verify with
+//!   `export::verify_package` under the scripted signer's key, objects that decode byte-equal to what the host gave, and
+//!   a report naming the manifest digest, the count and the payload bytes.
+//! - DENY: a refused BeginExport, ExportRead or SignExportManifest, or a put with no answer, answers the DISPATCH with
+//!   that code and puts no manifest; a ticket naming another export or a page that does not move its cursor is
+//!   malformed; a non-`Export` method goes to the checkpoint builder.
+//! - CT-BAK-29 (codec half): no stored body holds the host's record or envelope marker bytes.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use std::cell::RefCell;
+
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+use nv_stx_backup::export::{ExportMetaPair, ExportObjectMeta, TRUST_CLASS_TRUSTED_INFRASTRUCTURE};
+use nv_stx_backup::verify::P256_SPKI_PREFIX;
+
+use super::*;
+
+const XP: [u8; 16] = [0x84; 16];
+const TENANT: [u8; 16] = [0x7E; 16];
+const NS: [u8; 16] = [0x5E; 16];
+const CK: [u8; 16] = [0xC4; 16];
+const NODE: [u8; 16] = [0x4E; 16];
+const RELEASE: [u8; 32] = [0x5A; 32];
+/// A record or envelope marker a confused host might leak: never in a stored body (CT-BAK-29).
+const MARKER: &[u8] = b"NVSTXREC-envelope-marker";
+
+fn ticket() -> ExportTicket {
+    ExportTicket {
+        export_id: XP.to_vec(),
+        tenant: TENANT.to_vec(),
+        namespace: NS.to_vec(),
+        checkpoint_id: CK.to_vec(),
+        seq: 3,
+        barrier_ts: 100,
+        snapshot_ts: 200,
+        profile_id: vec![0x0D; 16],
+        profile_version: 1,
+        trust_class: TRUST_CLASS_TRUSTED_INFRASTRUCTURE,
+        expires_at_tso_ms: 9_000_000,
+        node: NODE.to_vec(),
+    }
+}
+
+fn object(bucket: &str, key: &str, payload: &[u8]) -> ExportObject {
+    ExportObject {
+        meta: Some(ExportObjectMeta {
+            bucket_name: bucket.into(),
+            key: key.as_bytes().to_vec(),
+            version_id: "null".into(),
+            size: u64::try_from(payload.len()).unwrap(),
+            sha256: export::sha256(payload).to_vec(),
+            content_type: "text/plain".into(),
+            user_metadata: vec![ExportMetaPair {
+                name: "colour".into(),
+                value: "blue".into(),
+            }],
+            ..ExportObjectMeta::default()
+        }),
+        frames: export::frames_of(payload),
+    }
+}
+
+/// Two pages: `photos/a` then `logs/b`.
+fn pages() -> Vec<ExportPage> {
+    vec![
+        ExportPage {
+            objects: vec![object("photos", "a.txt", b"hello")],
+            next_cursor: b"c1".to_vec(),
+            done: false,
+        },
+        ExportPage {
+            objects: vec![object("logs", "b.txt", b"world!")],
+            next_cursor: Vec::new(),
+            done: true,
+        },
+    ]
+}
+
+#[derive(Clone)]
+enum Fault {
+    /// A `RESPONSE` with this status.
+    Status(&'static str),
+    /// No `RESPONSE`.
+    NoAnswer(RequestError),
+}
+
+/// A scripted host: answers as storage's export methods do, records every call, stores every put, and signs the manifest
+/// with its own ES256 key (standing in for storage's service leaf) over the export domain-tagged input.
+struct Host {
+    ticket: ExportTicket,
+    pages: Vec<ExportPage>,
+    fault: Option<(u16, usize, Fault)>,
+    calls: RefCell<Vec<(u16, Vec<u8>)>>,
+    stored: RefCell<Vec<(String, Vec<u8>)>>,
+    leaf: EcdsaKeyPair,
+}
+
+impl Host {
+    fn new() -> Self {
+        Self {
+            ticket: ticket(),
+            pages: pages(),
+            fault: None,
+            calls: RefCell::default(),
+            stored: RefCell::default(),
+            leaf: EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).unwrap(),
+        }
+    }
+    fn leaf_spki(&self) -> Vec<u8> {
+        [P256_SPKI_PREFIX.as_slice(), self.leaf.public_key().as_ref()].concat()
+    }
+    fn failing(mut self, method: u16, nth: usize, f: Fault) -> Self {
+        self.fault = Some((method, nth, f));
+        self
+    }
+    fn methods(&self) -> Vec<u16> {
+        self.calls.borrow().iter().map(|(m, _)| *m).collect()
+    }
+    fn stored(&self, path: &str) -> Option<Vec<u8>> {
+        self.stored
+            .borrow()
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, b)| b.clone())
+    }
+    fn paths(&self) -> Vec<String> {
+        self.stored
+            .borrow()
+            .iter()
+            .map(|(p, _)| p.clone())
+            .collect()
+    }
+}
+
+impl RecoveryCalls for Host {
+    fn call(&self, method: u16, body: &[u8]) -> Result<Reply, RequestError> {
+        let nth = self.methods().iter().filter(|m| **m == method).count();
+        self.calls.borrow_mut().push((method, body.to_vec()));
+        if let Some((m, n, f)) = &self.fault
+            && *m == method
+            && *n == nth
+        {
+            return match f {
+                Fault::Status(code) => Ok(Reply {
+                    status: (*code).to_owned(),
+                    body: Vec::new(),
+                }),
+                Fault::NoAnswer(e) => Err(e.clone()),
+            };
+        }
+        let ok = |body: Vec<u8>| {
+            Ok(Reply {
+                status: String::new(),
+                body,
+            })
+        };
+        match method {
+            BEGIN_EXPORT => {
+                let r = BeginExportRequest::decode(body).unwrap();
+                assert_eq!(r.export_id, XP.to_vec());
+                ok(self.ticket.encode_to_vec())
+            }
+            EXPORT_READ => {
+                let r = ExportReadRequest::decode(body).unwrap();
+                assert_eq!(r.export_id, XP.to_vec());
+                // the cursor is the previous page's
+                let want: &[u8] = if nth == 0 { b"" } else { b"c1" };
+                assert_eq!(r.cursor, want);
+                ok(self.pages[nth].encode_to_vec())
+            }
+            PUT_EXPORT_OBJECT => {
+                let r = PutExportObjectRequest::decode(body).unwrap();
+                assert_eq!(r.export_id, XP.to_vec());
+                assert_eq!(r.sha256, export::sha256(&r.bytes).to_vec());
+                let size = r.bytes.len() as u64;
+                self.stored.borrow_mut().push((r.path.clone(), r.bytes));
+                ok(ExportPut {
+                    path: r.path,
+                    size,
+                    sha256: r.sha256,
+                    etag: "\"e\"".into(),
+                }
+                .encode_to_vec())
+            }
+            SIGN_EXPORT_MANIFEST => {
+                let r = SignExportManifestRequest::decode(body).unwrap();
+                assert_eq!(r.export_id, XP.to_vec());
+                let input = export::manifest_signing_input(&export::sha256(&r.manifest_body));
+                let sig = self.leaf.sign(&SystemRandom::new(), &input).unwrap();
+                ok(SignManifestAnswer {
+                    alg: u32::from(SIG_ALG_ECDSA_P256_SHA256),
+                    signer_spki_sha256: export::sha256(&self.leaf_spki()).to_vec(),
+                    signature: sig.as_ref().to_vec(),
+                    chain: vec![b"leaf DER".to_vec(), b"CA DER".to_vec()],
+                }
+                .encode_to_vec())
+            }
+            m => panic!("unexpected host method {m:#06x}"),
+        }
+    }
+}
+
+fn request() -> Vec<u8> {
+    ExportRequest {
+        export_id: XP.to_vec(),
+        operation_id: vec![0x52; 16],
+    }
+    .encode_to_vec()
+}
+
+fn run(host: &Host) -> HandlerResult {
+    build(&request(), RELEASE, host, INLINE_MAX_DEFAULT)
+}
+
+/// ALLOW: the exact request sequence, a package that verifies under the signer's key, objects byte-equal, the report.
+#[test]
+fn allow_a_two_bucket_export_verifies_and_its_objects_round_trip() {
+    let host = Host::new();
+    let answer = run(&host).unwrap();
+    assert_eq!(
+        host.methods(),
+        vec![
+            BEGIN_EXPORT,
+            EXPORT_READ,
+            PUT_EXPORT_OBJECT,
+            EXPORT_READ,
+            PUT_EXPORT_OBJECT,
+            PUT_EXPORT_OBJECT,
+            SIGN_EXPORT_MANIFEST,
+            PUT_EXPORT_OBJECT,
+        ]
+    );
+    assert_eq!(
+        host.paths(),
+        vec![
+            export::object_path(0),
+            export::object_path(1),
+            export::HEADER_PATH.to_owned(),
+            export::MANIFEST_PATH.to_owned(),
+        ]
+    );
+    let manifest = host.stored(export::MANIFEST_PATH).unwrap();
+    let header = host.stored(export::HEADER_PATH).unwrap();
+    let v = export::verify_package(&manifest, &header, &host.leaf_spki()).unwrap();
+    assert_eq!(v.manifest.count, 2);
+    assert_eq!(v.manifest.payload_bytes, 11);
+    assert_eq!(
+        v.manifest.buckets,
+        vec!["logs".to_owned(), "photos".to_owned()]
+    );
+    assert_eq!(*v.header.export_id.as_bytes(), XP);
+    assert_eq!(v.header.checkpoint_id, CK);
+    assert_eq!(
+        (v.header.seq, v.header.barrier_ts, v.header.snapshot_ts),
+        (3, 100, 200)
+    );
+    assert_eq!(v.header.trust_class, TRUST_CLASS_TRUSTED_INFRASTRUCTURE);
+    let h = &v.header.header;
+    assert_eq!(
+        h.writer.as_ref().unwrap().provider_release,
+        RELEASE.to_vec()
+    );
+    assert_eq!(h.writer.as_ref().unwrap().node, NODE.to_vec());
+    assert_eq!(
+        h.scope.as_ref().unwrap().buckets,
+        vec!["logs".to_owned(), "photos".to_owned()]
+    );
+    assert_eq!(h.export_encryption, EXPORT_ENCRYPTION_NONE);
+    // every object is the listed one and decodes byte-equal to what the host gave
+    let given = [
+        object("photos", "a.txt", b"hello"),
+        object("logs", "b.txt", b"world!"),
+    ];
+    for (n, want) in given.iter().enumerate() {
+        let path = export::object_path(n as u64);
+        let stored = host.stored(&path).unwrap();
+        export::check_listed(&v.manifest, &path, &stored).unwrap();
+        assert_eq!(
+            v.manifest.entries[n].bucket_name,
+            want.meta.as_ref().unwrap().bucket_name
+        );
+        assert_eq!(&export::decode_object(&stored).unwrap(), want);
+    }
+    let r = ExportReport::decode(answer.as_slice()).unwrap();
+    assert_eq!(r.export_id, XP.to_vec());
+    assert_eq!(r.manifest_digest, v.manifest.digest.to_vec());
+    assert_eq!((r.objects, r.bytes), (2, 11));
+}
+
+/// DENY: a refusal or a lost answer at each step answers the DISPATCH with that code and stores no manifest.
+#[test]
+fn deny_a_refused_step_answers_its_code_and_puts_no_manifest() {
+    let cases = [
+        (
+            BEGIN_EXPORT,
+            0,
+            Fault::Status("ERR_CONCEALED_NOT_FOUND"),
+            "ERR_CONCEALED_NOT_FOUND",
+        ),
+        (
+            EXPORT_READ,
+            0,
+            Fault::Status("MD_LEASE_FENCED"),
+            "MD_LEASE_FENCED",
+        ),
+        (
+            EXPORT_READ,
+            1,
+            Fault::Status("ERR_FEATURE_PLANNED"),
+            "ERR_FEATURE_PLANNED",
+        ),
+        (
+            PUT_EXPORT_OBJECT,
+            1,
+            Fault::Status("BAK_REPOSITORY_INTEGRITY"),
+            "BAK_REPOSITORY_INTEGRITY",
+        ),
+        (
+            SIGN_EXPORT_MANIFEST,
+            0,
+            Fault::Status("ERR_REVISION_CONFLICT"),
+            "ERR_REVISION_CONFLICT",
+        ),
+        (
+            SIGN_EXPORT_MANIFEST,
+            0,
+            Fault::NoAnswer(RequestError::Timeout),
+            "ERR_DEADLINE_EXCEEDED",
+        ),
+        (
+            PUT_EXPORT_OBJECT,
+            2,
+            Fault::NoAnswer(RequestError::SessionEnded),
+            "ERR_DEPENDENCY_UNAVAILABLE",
+        ),
+        (
+            BEGIN_EXPORT,
+            0,
+            Fault::Status("NOT_A_REGISTERED_CODE"),
+            "ERR_INTERNAL",
+        ),
+    ];
+    for (method, nth, fault, want) in cases {
+        let host = Host::new().failing(method, nth, fault);
+        assert_eq!(run(&host), Err(want), "{method:#06x}/{nth}");
+        assert!(
+            host.stored(export::MANIFEST_PATH).is_none(),
+            "{method:#06x}: a manifest was put"
+        );
+        // a step before the signature never reaches it
+        if method != SIGN_EXPORT_MANIFEST {
+            assert!(
+                !host.methods().contains(&SIGN_EXPORT_MANIFEST),
+                "{method:#06x}/{nth}"
+            );
+        }
+    }
+}
+
+/// DENY: a ticket naming another export, a ticket with no node, a page that does not move its cursor, a malformed
+/// request: malformed, nothing put.
+#[test]
+fn deny_a_ticket_of_another_export_or_a_stuck_cursor_is_malformed() {
+    let mut other = Host::new();
+    other.ticket.export_id = vec![0x85; 16];
+    assert_eq!(run(&other), Err("ERR_MALFORMED_MESSAGE"));
+    assert!(other.paths().is_empty());
+    let mut nodeless = Host::new();
+    nodeless.ticket.node.clear();
+    assert_eq!(run(&nodeless), Err("ERR_MALFORMED_MESSAGE"));
+    let mut stuck = Host::new();
+    stuck.pages[0].next_cursor.clear();
+    assert_eq!(run(&stuck), Err("ERR_MALFORMED_MESSAGE"));
+    assert!(stuck.stored(export::MANIFEST_PATH).is_none());
+    let host = Host::new();
+    assert_eq!(
+        build(b"\xff\xff", RELEASE, &host, INLINE_MAX_DEFAULT),
+        Err("ERR_MALFORMED_MESSAGE")
+    );
+    let zero = ExportRequest {
+        export_id: vec![0; 16],
+        operation_id: Vec::new(),
+    };
+    assert_eq!(
+        build(&zero.encode_to_vec(), RELEASE, &host, INLINE_MAX_DEFAULT),
+        Err("ERR_MALFORMED_MESSAGE")
+    );
+    assert!(host.methods().is_empty());
+}
+
+/// DENY: an object over the bound is refused before its put, never truncated, and no manifest follows.
+#[test]
+fn deny_an_object_over_the_bound_is_refused_before_its_put() {
+    let mut host = Host::new();
+    host.pages[1].objects = vec![object("logs", "big", &vec![0xA5; 8 * 1024])];
+    assert_eq!(
+        build(&request(), RELEASE, &host, 4096),
+        Err("ERR_LIMIT_EXCEEDED")
+    );
+    assert_eq!(host.paths(), vec![export::object_path(0)]);
+}
+
+/// CT-BAK-29 (codec half): with a host whose object metadata carries no record bytes, no stored body holds a record or
+/// envelope marker; the stored objects are logical containers of kinds 10-12 only.
+#[test]
+fn ct_bak_29_stored_bodies_hold_no_record_or_envelope_bytes() {
+    let host = Host::new();
+    run(&host).unwrap();
+    for (path, bytes) in host.stored.borrow().iter() {
+        assert!(
+            !bytes.windows(MARKER.len()).any(|w| w == MARKER),
+            "{path} holds the marker"
+        );
+        let c = nv_stx_backup::container::decode(bytes, &export::sha256).unwrap();
+        assert!(matches!(
+            c.header.kind,
+            nv_stx_backup::container::ObjectKind::ExportHeader
+                | nv_stx_backup::container::ObjectKind::ExportObject
+                | nv_stx_backup::container::ObjectKind::ExportManifest
+        ));
+        assert_eq!(
+            c.header.encryption_code,
+            nv_stx_backup::container::ENCRYPTION_NONE
+        );
+        assert!(c.header.ext.is_empty());
+    }
+}
+
+/// Another method goes to the checkpoint builder (which answers a non-`BuildCheckpoint` method with
+/// `NO_METHOD_STATUS`), never the export builder.
+#[test]
+fn another_method_is_not_the_export_builders() {
+    let host = Host::new();
+    assert!(dispatch_export(EXPORT + 0x40, &request(), RELEASE, &host).is_none());
+    assert!(host.methods().is_empty());
+    assert!(dispatch_export(EXPORT, &request(), RELEASE, &host).is_some());
+}

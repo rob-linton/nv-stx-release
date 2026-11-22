@@ -311,8 +311,10 @@ pub(crate) const COMMANDS: &[Command] = &[
     offline(
         "schema",
         &["schema"],
-        &[],
-        "Print this document: every command, its arguments, transport and operations (no endpoint, no network).",
+        // S2.19 slice 3: the skill's command index instead of the document
+        &[Arg::opt("--format", "schema_format")],
+        "Print this document: every command, its arguments, transport and operations (no endpoint, no network); \
+         --format skill-index prints the nv-stxctl skill's markdown command index instead.",
     ),
     // --- the node's agent.mgmt (SEAM-17 §3.24.1) ---
     node(
@@ -1741,6 +1743,22 @@ pub(crate) const COMMANDS: &[Command] = &[
             KEY,
         ],
         "Sets or clears one bucket's \"requires whole SHA-256\" setting from the file's document, at its revision.",
+    ),
+    // S2.19 (S4.19 gap, XO 21 November): a bucket's owner transfer within its namespace, cluster authority only
+    cluster(
+        "bucket.ownership.transfer",
+        &["bucket", "ownership", "transfer"],
+        &[R("namespaces.buckets.ownership.transfer")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--bucket-id", "bucket_id"),
+            Arg::req("--new-owner", "principal_id"),
+            Arg::req("--if-match", "bucket_policy_generation"),
+            KEY,
+        ],
+        "Transfers one bucket to another principal of its namespace at the bucket's policy generation (the bucket's \
+         owner or a namespace.admin; the owner level and usage move with it).",
     ),
     cluster(
         "namespace.backup-policies.create",
@@ -3994,6 +4012,12 @@ pub(crate) const VALUES: &[Value] = &[
         "bk_00000000000000000000000001",
     ),
     v("bucket_name", "a bucket name", "photos"),
+    v(
+        "bucket_policy_generation",
+        "a bucket's policy generation (bucket integrity show's revision, its ETag r<n> without the r), a decimal, at \
+         least 1",
+        "1",
+    ),
     v("build_profile", "dev or release", "dev"),
     v("bundle_label", "a bundle label", "repro-1"),
     v("bytes", "a size in bytes, a decimal", "1024"),
@@ -4410,6 +4434,12 @@ pub(crate) const VALUES: &[Value] = &[
     v("run_seconds", "whole seconds, 1..=1800", "15"),
     v("s3_endpoint", "<host>:<port>", "s3.example:9443"),
     v("scenario", "a scenario code/name", "mgt/login"),
+    v(
+        "schema_format",
+        "schema's output: skill-index, the nv-stxctl skill's markdown command index (without --format, the JSON \
+         document)",
+        "skill-index",
+    ),
     v("seconds", "whole seconds, at least 1", "600"),
     s(
         "secret_fd",
@@ -4685,6 +4715,8 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("namespaces.restores.create", "RestoreCreated"),
     ("namespaces.restores.get", "RestoreView"),
     ("namespaces.restores.abort", "RestoreView"),
+    ("namespaces.backups.export", "BackupExportOpened"),
+    ("namespaces.backups.exports.get", "BackupExportView"),
     ("namespaces.limits.get", "LimitsView"),
     ("namespaces.limits.update", "LimitsWritten"),
     ("namespaces.buckets.integrity.get", "BucketIntegrityView"),

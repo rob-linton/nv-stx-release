@@ -140,17 +140,22 @@ const ROLE_BINDING_ALLOWS: &[(u8, FamilyOp)] = &[
 /// compare-and-set), PolicyStripe 0x05 get and put (its bucket's stripes; its target's mirror read only),
 /// Idempotency 0x0B get and put, NamespaceRoleBinding 0x43 get and range read, OutboxEvent 0x70 put and
 /// OutboxPartitionHead 0x71 get and put. No delete, no other family. Its administrative reads are the profile scope's.
+/// (S4.19 PR-B) Plus, read only: BucketRecord 0x03 range read and UsageCounterShard 0x61 get (pinned to its bucket by
+/// `ScopeGate`) and range read; no 0x61 write.
 const BUCKET_OWNERSHIP_ALLOWS: &[(u8, FamilyOp)] = &[
     (0x02, Get),
     (0x02, Put),
     (0x03, Get),
     (0x03, Put),
+    (0x03, Scan),
     (0x05, Get),
     (0x05, Put),
     (0x0B, Get),
     (0x0B, Put),
     (0x43, Get),
     (0x43, Scan),
+    (0x61, Get),
+    (0x61, Scan),
     (0x70, Put),
     (0x71, Get),
     (0x71, Put),
@@ -1682,6 +1687,8 @@ every_purpose! {
     TenantInventoryRead,
     TimePolicyWrite,
     NamespaceCreate,
+    ProtectionCensus,
+    ProtectionAudit,
 }
 
 /// KMS 2e (ii-a1), nv-stx5's ask (a): CP-019's `TikvTxn::current_namespace_profile` (the one 0xC0 read, CreateBucket's
@@ -2166,6 +2173,14 @@ mod installation_admin;
 // (S4.3 PR-C C1) the RetireCensus scope (purpose 37) and its read snapshots
 #[path = "tests_retire_census.rs"]
 mod retire_census;
+
+// (S4.32 S6r, purpose 57, nv-stx-6e's P1-P5) the ProtectionCensus scope and its read snapshots
+#[path = "tests_protection_census.rs"]
+mod protection_census;
+
+// (S4.32 S6r PR C, purpose 58, XO ruling option 1) the ProtectionAudit scope's one audit event
+#[path = "tests_protection_audit.rs"]
+mod protection_audit;
 
 // (S4.19 T1 slice 3, purpose 42, C1-C3) the TenantInventoryRead scope
 #[path = "tests_inventory.rs"]

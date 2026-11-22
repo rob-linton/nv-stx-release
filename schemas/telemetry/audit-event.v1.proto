@@ -311,6 +311,7 @@ message AuditDetails {
     BakRestoreCreated bak_restore_created = 589831;                   // 0x00090007, SEAM-24 (S4.18 T4-1c)
     BakRestoreAborted bak_restore_aborted = 589832;                   // 0x00090008, SEAM-24 (S4.18 T4-1c)
     BakRestoreFailed bak_restore_failed = 589833;                     // 0x00090009, SEAM-24 (S4.18 T4-1c)
+    BakExportStarted bak_export_started = 589834;                     // 0x0009000A, SEAM-24 (S4.18 T5-1)
     MgtNamespaceLimitsUpdated mgt_namespace_limits_updated = 458773;  // 0x00070015, SEAM-17 (WP-D3-19 task 2)
     MgtDevFault mgt_dev_fault = 458774;                               // 0x00070016, SEAM-17 (S2.13 PR-3)
     MgtBucketIntegrityUpdated mgt_bucket_integrity_updated = 458775;  // 0x00070017, SEAM-17 (q143 PR 3)
@@ -586,6 +587,19 @@ message BakRestoreFailed {
   string code = 5;                              // a SEAM-20 code name [A-Z][A-Z0-9_]{0,63}
   uint32 objects_read = 6;                      // repository objects read before the refusal: 1..=3
   bytes anchor_fingerprint = 7;                 // 32 B: SHA-256 of the trust anchor's DER SPKI, never the key
+  bytes key_fingerprint = 8;                    // 8 B: the SEAM-20 key fingerprint, never the Idempotency-Key
+}
+
+// bak.export.started (S4.18 T5-1; SEAM-24 §3.16, §3.19): the namespace owner's POST N/backups/{checkpoint_id}/export
+// opened an export, in the open's own transaction (T1). Identifiers and numbers only.
+message BakExportStarted {
+  MgtCommon common = 1;                         // required
+  bytes export_id = 2;                          // 16 B ExportId, never all zero
+  bytes checkpoint_id = 3;                      // 16 B source CheckpointId (provenance), never all zero
+  bytes scope_digest = 4;                       // 32 B SHA-256 of the canonical ExportScope body
+  uint64 buckets = 5;                           // named buckets in the scope; 0 = every bucket of the namespace
+  uint32 trust_class = 6;                       // 1 trusted_infrastructure, 2 confidential_namespace
+  uint64 snapshot_ts = 7;                       // the export snapshot's PD TSO, >= 1
   bytes key_fingerprint = 8;                    // 8 B: the SEAM-20 key fingerprint, never the Idempotency-Key
 }
 
