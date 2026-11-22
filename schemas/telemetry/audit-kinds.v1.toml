@@ -1368,6 +1368,24 @@ details_schema = "audit-event.v1.proto#DevOsActionReconciled"
 owner_seam     = "SEAM-17"
 arch_source    = "ADMIN §3 L106 (SSH/OS actions reconciled into host audit with original source and timestamps); ADMIN §9.5 L340-L342; SEAM-17 §3.18.7; SEAM-18 §3.7 (import order, never backdated), INV-TEL-39"
 
+# `settled` (code 0x000A000D and MGT audit_code 158 from the XO register, 23 Nov 2026): the agent settled a core
+# upgrade's 0x8041 record by itself after the unsafe boundary (operator rule q134, "settled by the product, no operator
+# step"): a record in activation_uncertain or failed_after_boundary moved to completed (the loaded core is to_digest and
+# management readiness came within the agent's gate), reverted_uncommitted (the loaded core is from_digest) or
+# superseded_by_loaded (from's artifact is gone and the loaded core verifies as an accepted signed core). Written by the
+# agent in the same host-journal batch as the settling 0x8041 record. `action` 158 (`agent.upgrade.settle`, not a
+# route-registry row); actor the system `agent` (as dev.mode.ineligible's agent-resumed case); target and operation the
+# upgrade's OperationId (resource_kind core_upgrade); mode stamp the node's mode. Details the upgrade, the from, to and
+# loaded digests and the settled state only, never a key.
+[[kind]]
+code           = 0x000A000D
+name           = "dep.upgrade.settled"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#DepUpgradeSettled"
+owner_seam     = "SEAM-19"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-19 §3.18.1 (0x8041 completed, reverted_uncommitted, superseded_by_loaded); SEAM-17 §3.15, §3.23; q134 (XO 22 Nov 2026: settled by the product, no operator step)"
+
 # MASTER_PLAN §9.4.19 task 1, slice 1 (nv-stx3's ruling R3, 7 November 2026): the card-side record of `POST
 # /v1/system/console-bindings`, written by the agent in the register batch beside the pending 0x8021 binding and its
 # 0x8023 console_pairing claim. The first CON row; `action` 10 = system.console_bindings.create (SEAM-17 MGT

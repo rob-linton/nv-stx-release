@@ -18,6 +18,11 @@
 //! - **The `committing` gate** (INV-DEP-64): its start is this process's monotonic time when it appended `committing`
 //!   (R3), kept in [`UpgradeMem`] only; a record found in `committing` has none, so its gate is expired.
 //!   [`CORE_HEALTH_GATE_S`] is the interim gate.
+//! - **Self-settle (R8; q134, XO 22 November 2026: settled by the product, no operator step).** `activation_uncertain`
+//!   and `failed_after_boundary` are not settled, and every pass moves them. Their gate is this process's own, opened by
+//!   the pass at start ([`UpgradeMem::settling`]) for every record that is in one of the two states after it: L == `to`
+//!   with management readiness inside it completes, L == `from` is `reverted_uncommitted`, and anything else is a
+//!   revert ([`Due::revert`]), which `PackageHost` runs or, when `from`'s artifact is gone, falls back from.
 
 use std::collections::HashMap;
 
@@ -78,6 +83,78 @@ pub(crate) struct UpgradeMem {
     pub(crate) ready: bool,
     /// Upgrade ID → (created, updated) wall ms as this process saw them.
     pub(crate) times: HashMap<[u8; 16], (u64, u64)>,
+    /// Upgrade ID → the monotonic ms at which this process's start pass found (or left) it `activation_uncertain` or
+    /// `failed_after_boundary`: the self-settle gate's start (R8). A record that enters those states later has none,
+    /// so its gate is expired (this process already gave it one).
+    pub(crate) settling: HashMap<[u8; 16], u64>,
+}
+
+/// The two states the agent settles by itself (R8; q134, XO 22 Nov: settled by the product, no operator step).
+pub(crate) fn self_settles(s: StateCode) -> bool {
+    matches!(
+        s,
+        StateCode::ActivationUncertain | StateCode::FailedAfterBoundary
+    )
+}
+
+/// The start pass opens this process's self-settle gate for every upgrade whose latest record is in an R8 state
+/// (q134, XO 22 Nov: settled by the product, no operator step). A record that does not decode opens nothing (the pass
+/// refuses it too).
+pub(crate) fn open_settle_gates(frames: &[Frame], mem: &mut UpgradeMem, now_ms: u64) {
+    let mut latest: HashMap<[u8; 16], StateCode> = HashMap::new();
+    for f in frames.iter().filter(|f| f.record_type == rec::RECORD_TYPE) {
+        let Ok(r) = rec::decode(&f.payload, f.payload_version) else {
+            return;
+        };
+        latest.insert(*r.upgrade_id.as_bytes(), r.state);
+    }
+    for (id, s) in latest {
+        if self_settles(s) {
+            mem.settling.entry(id).or_insert(now_ms);
+        }
+    }
+}
+
+/// The latest state of the self-revert of `of` (R8 (d)), if one was journalled: another upgrade whose first record
+/// follows `of`'s latest record in the journal and whose `to_digest` is `of`'s `from_digest`. While `of` is unsettled no
+/// other upgrade can start (`start::from_digest`), so only its revert fits. `Err(())` when a record does not decode.
+pub(crate) fn revert_of(frames: &[Frame], of: &CoreUpgradeRecord) -> Result<Option<StateCode>, ()> {
+    let mut after = false;
+    let mut seen: Vec<[u8; 16]> = Vec::new();
+    let mut found: Option<([u8; 16], StateCode)> = None;
+    for f in frames.iter().filter(|f| f.record_type == rec::RECORD_TYPE) {
+        let r = rec::decode(&f.payload, f.payload_version).map_err(|_| ())?;
+        let id = *r.upgrade_id.as_bytes();
+        if r.upgrade_id == of.upgrade_id {
+            // a later record of `of` itself restarts the search (its latest record is the one decided on)
+            after = r == *of;
+            found = None;
+            seen.push(id);
+            continue;
+        }
+        match found {
+            Some((fid, _)) if fid == id => found = Some((id, r.state)),
+            _ if after && !seen.contains(&id) && r.to_digest == of.from_digest => {
+                found = Some((id, r.state));
+            }
+            _ => {}
+        }
+        seen.push(id);
+    }
+    Ok(found.map(|(_, s)| s))
+}
+
+/// What a pass decides: the records to append, and the R8 records whose `from_digest` is to be reinstalled.
+#[derive(Default)]
+pub(crate) struct Due {
+    /// The records to append now, in order, each with whether it enters `committing` (the gate's start).
+    pub(crate) append: Vec<(CoreUpgradeRecord, bool)>,
+    /// R8 (d): the latest record of an upgrade whose `from_digest` the agent reinstalls, with the inputs it was
+    /// reconciled from (for `nv_stx_mgmt_api::upgrade::supersede` when the artifact is gone).
+    pub(crate) revert: Vec<(CoreUpgradeRecord, ReconcileInputs)>,
+    /// The upgrades whose appended record settles an R8 state (completed or reverted_uncommitted): each is journalled
+    /// with its `dep.upgrade.settled` audit record in one batch.
+    pub(crate) settled: Vec<[u8; 16]>,
 }
 
 /// Records that this process saw upgrade `id` written at wall time `now` (`created`: its first record).
@@ -99,8 +176,8 @@ fn code_of(s: CoreUpgradeState) -> Option<StateCode> {
 }
 
 /// Whether an upgrade's latest record is one an after-start pass still moves (`installing`, `restarting`,
-/// `committing`): what the readiness driver keeps passing for (S2.3 G1). A record that does not decode is `false`: the
-/// pass refuses it too, and the next view's pass logs it.
+/// `committing`, and R8's `activation_uncertain` and `failed_after_boundary`): what the readiness driver keeps passing
+/// for (S2.3 G1). A record that does not decode is `false`: the pass refuses it too, and the next view's pass logs it.
 pub(crate) fn pending(frames: &[Frame]) -> bool {
     let mut latest: HashMap<[u8; 16], StateCode> = HashMap::new();
     for f in frames.iter().filter(|f| f.record_type == rec::RECORD_TYPE) {
@@ -113,12 +190,13 @@ pub(crate) fn pending(frames: &[Frame]) -> bool {
         matches!(
             s,
             StateCode::Committing | StateCode::Installing | StateCode::Restarting
-        )
+        ) || self_settles(*s)
     })
 }
 
 /// The records to append now, in order, each with whether it enters `committing` (the gate's start). `Err(())` when a
-/// `0x8041` record does not decode (the journal store is read-only by then).
+/// `0x8041` record does not decode (the journal store is read-only by then). [`due_all`] without the reverts.
+#[cfg(test)]
 pub(crate) fn due(
     frames: &[Frame],
     s: &dyn UpgradeSources,
@@ -126,6 +204,18 @@ pub(crate) fn due(
     now_ms: u64,
     at_start: bool,
 ) -> Result<Vec<(CoreUpgradeRecord, bool)>, ()> {
+    due_all(frames, s, mem, now_ms, at_start).map(|d| d.append)
+}
+
+/// What a pass decides ([`Due`]). `Err(())` when a `0x8041` record does not decode (the journal store is read-only by
+/// then).
+pub(crate) fn due_all(
+    frames: &[Frame],
+    s: &dyn UpgradeSources,
+    mem: &UpgradeMem,
+    now_ms: u64,
+    at_start: bool,
+) -> Result<Due, ()> {
     let mut latest: Vec<CoreUpgradeRecord> = Vec::new();
     for f in frames.iter().filter(|f| f.record_type == rec::RECORD_TYPE) {
         let r = rec::decode(&f.payload, f.payload_version).map_err(|_| ())?;
@@ -135,13 +225,16 @@ pub(crate) fn due(
         }
     }
     let mut out = Vec::new();
+    let mut revert = Vec::new();
+    let mut settled = Vec::new();
     for mut r in latest {
-        // after start, only the committing gate and the records start deferred move (module doc)
+        // after start, only the committing gate, the records start deferred and R8's two states move (module doc)
         if !at_start
             && !matches!(
                 r.state,
                 StateCode::Committing | StateCode::Installing | StateCode::Restarting
             )
+            && !self_settles(r.state)
         {
             continue;
         }
@@ -181,36 +274,52 @@ pub(crate) fn due(
             // SEAM-19 INV-DEP-63: an updater whose state cannot be read is never taken as finished
             updater_active: s.updater_active(id).unwrap_or(true),
             reached_installed,
+            // R8's gate is this process's self-settle gate (UpgradeMem::settling), the others' the committing gate
             gate: committing_gate(
-                mem.committing.get(id.as_bytes()).copied(),
+                if self_settles(r.state) {
+                    mem.settling.get(id.as_bytes()).copied()
+                } else {
+                    mem.committing.get(id.as_bytes()).copied()
+                },
                 now_ms,
                 CORE_HEALTH_GATE_S,
                 mem.ready,
             ),
         };
-        if let Reconciliation::Resolve {
-            state,
-            dep_code,
-            loaded,
-            ..
-        } = reconcile(&inputs)
-        {
-            let Some(code) = code_of(state) else {
-                continue;
-            };
-            r.state = code;
-            r.dep_code = dep_code.map(str::to_owned);
-            r.loaded_digest_after_restart = loaded;
-            tracing::info!(
-                f.upgrade_id = %id.to_text(),
-                f.state = state.as_str(),
-                f.dep_code = dep_code.unwrap_or(""),
-                "core upgrade reconciled after a restart"
-            );
-            out.push((r, state == CoreUpgradeState::Committing));
+        match reconcile(&inputs) {
+            Reconciliation::Resolve {
+                state,
+                dep_code,
+                loaded,
+                ..
+            } => {
+                let Some(code) = code_of(state) else {
+                    continue;
+                };
+                if self_settles(r.state) && code.is_settled() {
+                    settled.push(*id.as_bytes());
+                }
+                r.state = code;
+                r.dep_code = dep_code.map(str::to_owned);
+                r.loaded_digest_after_restart = loaded;
+                tracing::info!(
+                    f.upgrade_id = %id.to_text(),
+                    f.state = state.as_str(),
+                    f.dep_code = dep_code.unwrap_or(""),
+                    "core upgrade reconciled after a restart"
+                );
+                out.push((r, state == CoreUpgradeState::Committing));
+            }
+            // q134 (XO 22 Nov): settled by the product, no operator step
+            Reconciliation::Revert => revert.push((r, inputs)),
+            Reconciliation::Defer | Reconciliation::NoOp => {}
         }
     }
-    Ok(out)
+    Ok(Due {
+        append: out,
+        revert,
+        settled,
+    })
 }
 
 #[cfg(test)]
@@ -433,6 +542,69 @@ pub(crate) mod tests {
                 .state,
             StateCode::Committing
         );
+    }
+
+    /// q134 (XO 22 Nov: settled by the product, no operator step), R8 in `due_all`. ALLOW: the start pass opens the
+    /// self-settle gate of an R8 record; with it, L == to and readiness complete it (listed as settled), and L == from
+    /// reverts it. DENY: without a gate (a record this process already gave one) L == to is a revert, never a
+    /// completion; an unknown L is a revert. `revert_of` finds only a later upgrade to `from`, and follows its state.
+    #[test]
+    fn r8_records_self_settle_and_a_revert_is_found_once() {
+        let mut au = record(StateCode::ActivationUncertain);
+        au.from_digest = [5; 32];
+        let fr = frames(&au);
+        let id = *au.upgrade_id.as_bytes();
+        let mut mem = UpgradeMem::default();
+        open_settle_gates(&fr, &mut mem, 5);
+        assert_eq!(mem.settling.get(&id), Some(&5));
+        let known = |l: [u8; 32]| facts(Loaded::Known(l), Some(false), Some(installed()));
+        // (b) pending, then (a) ready
+        let d = due_all(&fr, &known(TO), &mem, 6, true).unwrap();
+        assert!(d.append.is_empty() && d.revert.is_empty());
+        mem.ready = true;
+        let d = due_all(&fr, &known(TO), &mem, 7, false).unwrap();
+        assert_eq!(d.append[0].0.state, StateCode::Completed);
+        assert_eq!(d.settled, [id]);
+        // (c)
+        let d = due_all(&fr, &known([5; 32]), &mem, 7, false).unwrap();
+        assert_eq!(
+            (
+                d.append[0].0.state,
+                d.append[0].0.loaded_digest_after_restart
+            ),
+            (StateCode::RevertedUncommitted, Some([5; 32]))
+        );
+        // (d): no gate of this process, or an unknown L
+        let d = due_all(&fr, &known(TO), &UpgradeMem::default(), 7, false).unwrap();
+        assert!(d.append.is_empty());
+        assert_eq!(d.revert.len(), 1);
+        let unknown = facts(Loaded::Unknown, Some(false), Some(installed()));
+        assert_eq!(
+            due_all(&fr, &unknown, &mem, 7, false).unwrap().revert.len(),
+            1
+        );
+        // revert_of: none yet; a later upgrade to from is the revert; one to another digest is not
+        assert_eq!(revert_of(&fr, &au), Ok(None));
+        let mut r = record(StateCode::Started);
+        r.upgrade_id = "op_01h00000000000000000000009".parse().unwrap();
+        r.to_digest = [5; 32];
+        let mut other = r.clone();
+        other.upgrade_id = "op_01h00000000000000000000008".parse().unwrap();
+        other.to_digest = [6; 32];
+        let enc = |r: &CoreUpgradeRecord| frames(r).remove(0);
+        let all = [enc(&au), enc(&other), enc(&r)];
+        assert_eq!(revert_of(&all, &au), Ok(Some(StateCode::Started)));
+        let mut done = r.clone();
+        done.state = StateCode::FailedBeforeBoundary;
+        done.dep_code = Some("DEP_NOT_READY".to_owned());
+        let all = [enc(&au), enc(&r), enc(&done)];
+        assert_eq!(
+            revert_of(&all, &au),
+            Ok(Some(StateCode::FailedBeforeBoundary))
+        );
+        // a record of the revert's ID from before the upgrade's latest record does not count
+        let all = [enc(&r), enc(&au)];
+        assert_eq!(revert_of(&all, &au), Ok(None));
     }
 
     /// The product's sources with a given updater journal (the real one is a fixed path).

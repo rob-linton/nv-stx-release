@@ -629,6 +629,17 @@ impl Flat {
                     f.b(&format!("{p}to_digest"), &x.to_digest);
                     f.t(&format!("{p}drain_required"), x.drain_required);
                 }
+                Some(Details::DepUpgradeSettled(x)) => {
+                    let p = f.m("details.dep_upgrade_settled");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}upgrade_id"), &x.upgrade_id);
+                    f.b(&format!("{p}from_digest"), &x.from_digest);
+                    f.b(&format!("{p}to_digest"), &x.to_digest);
+                    f.u(&format!("{p}state"), u64::from(x.state));
+                    f.b(&format!("{p}loaded_digest"), &x.loaded_digest);
+                }
                 Some(Details::DevOsActionReconciled(x)) => {
                     let p = f.m("details.dev_os_action_reconciled");
                     if let Some(c) = &x.common {

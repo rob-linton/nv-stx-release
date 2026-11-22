@@ -2314,17 +2314,17 @@
       },
       "ObservabilityAlertsView": {
         "type": "object",
-        "description": "This node's built-in alerts (nv-stx-mgmt-api observability::AlertsView; S4.22 S6): AuditReserveLow, AuditExportLag and TelemetryCoverageIncomplete, in that order. not_evaluated is a rule this node does not evaluate yet and is never reported as ok; its since is null. since is RFC 3339 UTC with milliseconds, the first evaluation this agent process made in the current state (display time only)",
+        "description": "This node's built-in alerts (nv-stx-mgmt-api observability::AlertsView; S4.22 S6): AuditReserveLow, AuditExportLag, TelemetryCoverageIncomplete and CoreUpgradeArtifactMissing (q134: a core upgrade's from_digest artifact is missing, the detail names its digest only), in that order. not_evaluated is a rule this node does not evaluate yet and is never reported as ok; its since is null. since is RFC 3339 UTC with milliseconds, the first evaluation this agent process made in the current state (display time only)",
         "required": ["alerts"],
         "properties": {
           "alerts": {
             "type": "array",
-            "maxItems": 3,
+            "maxItems": 4,
             "items": {
               "type": "object",
               "required": ["name", "state", "since", "detail"],
               "properties": {
-                "name": { "type": "string", "enum": ["AuditReserveLow", "AuditExportLag", "TelemetryCoverageIncomplete"] },
+                "name": { "type": "string", "enum": ["AuditReserveLow", "AuditExportLag", "TelemetryCoverageIncomplete", "CoreUpgradeArtifactMissing"] },
                 "state": { "type": "string", "enum": ["firing", "ok", "not_evaluated"] },
                 "since": { "type": ["string", "null"] },
                 "detail": { "type": "string" }
@@ -2372,7 +2372,7 @@
         "properties": {
           "upgrade_id": { "type": "string", "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$" },
           "request": { "$ref": "#/components/schemas/UpgradePlanRequest" },
-          "state": { "type": "string", "enum": ["planned", "started", "draining", "installing", "restarting", "committing", "completed", "cancelled", "failed_before_boundary", "activation_uncertain", "failed_after_boundary", "reverted_uncommitted"] },
+          "state": { "type": "string", "enum": ["planned", "started", "draining", "installing", "restarting", "committing", "completed", "cancelled", "failed_before_boundary", "activation_uncertain", "failed_after_boundary", "reverted_uncommitted", "superseded_by_loaded"] },
           "unsafe_boundary_passed": { "type": "boolean" },
           "checks": {
             "type": "array",

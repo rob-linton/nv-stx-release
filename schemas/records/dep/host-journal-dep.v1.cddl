@@ -41,15 +41,15 @@ core-upgrade-v1 = {
   ? 8 => dep-code,                ; dep_code: present iff state is 9 or 11
   9 => drain,
   10 => [6*6 plan-check],         ; in SEAM-17 plan-check partition order
-  ? 11 => digest,                 ; loaded_digest_after_restart: required in 6, 7; optional in 10, 11, 12; else absent
+  ? 11 => digest,                 ; loaded_digest_after_restart: required in 6, 7, 13; optional in 10, 11, 12; else absent
 }
 
 digest = bstr .size 32
 
 ; SEAM-19 §3.18.1 state table (append-only, never 0): 1 planned, 2 started, 3 draining, 4 installing, 5 restarting,
 ; 6 committing, 7 completed, 8 cancelled, 9 failed_before_boundary, 10 activation_uncertain,
-; 11 failed_after_boundary, 12 reverted_uncommitted
-state-code = 1..12
+; 11 failed_after_boundary, 12 reverted_uncommitted, 13 superseded_by_loaded (q134, XO 22 November 2026)
+state-code = 1..13
 
 dep-code = tstr .regexp "DEP_[A-Z0-9_]+"
 

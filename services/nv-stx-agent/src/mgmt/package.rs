@@ -536,6 +536,13 @@ enum CoreAsk<'a> {
         queue: &'a Path,
         by: &'a super::upgrade_audit::UpgradeActor,
     },
+    /// The agent's self-revert of the unsettled upgrade `of` (R8 (d); q134, XO 22 Nov: settled by the product, no
+    /// operator step): a fresh upgrade to `of`'s `from_digest`, planned and started at once like the local verb,
+    /// journalled `started` with the system agent's `dep.upgrade.started` record, and queued for the same updater.
+    Revert {
+        of: &'a nv_stx_config::upgrade_record::CoreUpgradeRecord,
+        queue: &'a Path,
+    },
 }
 
 /// Why no core update was queued.
@@ -1927,9 +1934,18 @@ impl PackageHost {
             CoreAsk::Plan { by, .. } | CoreAsk::Start { by, .. } => {
                 super::upgrade_audit::Asker::Route(by)
             }
+            CoreAsk::Revert { .. } => super::upgrade_audit::Asker::Agent,
+        };
+        // the self-revert's upgrade: not counted in flight against its own revert, re-checked under the lock below
+        let reverting = match &ask {
+            CoreAsk::Revert { of, .. } => Some(*of),
+            _ => None,
         };
         let (digest, planned, queue, starting) = match ask {
             CoreAsk::Local { digest, queue, .. } => (*digest, None, Some(queue), false),
+            CoreAsk::Revert { of, queue } => {
+                (ArtifactDigest(of.from_digest), None, Some(queue), false)
+            }
             CoreAsk::Plan { digest, expect, .. } => (*digest, Some(expect), None, false),
             CoreAsk::Start { id, queue, .. } => {
                 let found = {
@@ -2046,12 +2062,28 @@ impl PackageHost {
                 return Err(CoreUpdateRefusal::Code(code));
             }
         }
-        let from_digest = start::from_digest(j.frames(), starting.then_some(&upgrade_id)).map_err(
-            |e| match e {
+        // a self-revert re-reads its upgrade under the lock: still the unsettled latest record it was decided for, with
+        // no revert of it journalled since (two passes start one revert)
+        if let Some(of) = reverting {
+            let now = start::latest(j.frames(), &of.upgrade_id)
+                .map_err(|()| CoreUpdateRefusal::Code(err::ERR_DEPENDENCY_UNAVAILABLE))?;
+            if now.is_none_or(|(_, r, _)| r != *of)
+                || crate::upgrade::reconcile::revert_of(j.frames(), of)
+                    .map_err(|()| CoreUpdateRefusal::Code(err::ERR_DEPENDENCY_UNAVAILABLE))?
+                    .is_some()
+            {
+                return Err(CoreUpdateRefusal::Code(err::ERR_FAILED_PREREQUISITE));
+            }
+        }
+        let exclude = match reverting {
+            Some(of) => Some(of.upgrade_id),
+            None => starting.then_some(upgrade_id),
+        };
+        let from_digest =
+            start::from_digest(j.frames(), exclude.as_ref()).map_err(|e| match e {
                 HistoryError::InFlight => CoreUpdateRefusal::Code(err::ERR_FAILED_PREREQUISITE),
                 HistoryError::Damaged => CoreUpdateRefusal::Code(err::ERR_DEPENDENCY_UNAVAILABLE),
-            },
-        )?;
+            })?;
         let pass_state = if queue.is_some() {
             urec::StateCode::Started
         } else {
@@ -2703,45 +2735,289 @@ impl PackageHost {
     }
 
     fn reconcile_upgrades_pass(&self, at_start: bool) {
+        use crate::upgrade::reconcile::{self as rc, self_settles};
         use nv_stx_config::upgrade_record as urec;
-        let Ok(mut j) = self.journal.lock() else {
-            tracing::warn!("core upgrade: the host journal is unavailable; not reconciled");
+        // the mode only stamps a self-settle's audit record; read before the journal's lock (crate::devmode "Lock order")
+        let mode = self.devmode.as_ref().map(|d| *d.read());
+        let (reverts, mode) = {
+            let Ok(mut j) = self.journal.lock() else {
+                tracing::warn!("core upgrade: the host journal is unavailable; not reconciled");
+                return;
+            };
+            let mode = match mode {
+                Some(m) => Some(m),
+                None => crate::identity_floors::persisted_mode(j.frames())
+                    .ok()
+                    .map(|(mode, epoch)| ModeState { mode, epoch }),
+            };
+            let now = self.now_ms();
+            let wall = self.wall_now_ms();
+            let mut m = self.upgrade_mem();
+            // R8: this process's self-settle gate opens at its start (q134, XO 22 Nov: settled by the product, no
+            // operator step)
+            if at_start {
+                rc::open_settle_gates(j.frames(), &mut m, now);
+            }
+            let due = match rc::due_all(j.frames(), &*self.upgrade_sources, &m, now, at_start) {
+                Ok(d) => d,
+                Err(()) => {
+                    tracing::warn!("core upgrade: a 0x8041 record does not decode; not reconciled");
+                    return;
+                }
+            };
+            for (r, committing) in due.append {
+                let id = r.upgrade_id;
+                let Ok(payload) = urec::encode(&r) else {
+                    tracing::error!(f.upgrade_id = %id.to_text(), "core upgrade: the reconciled record does not encode");
+                    return;
+                };
+                let mut batch = vec![(urec::RECORD_TYPE, urec::PAYLOAD_VERSION, payload)];
+                // SEAM-18 INV-TEL-02: a self-settle is journalled with its dep.upgrade.settled record, or not at all
+                if due.settled.contains(id.as_bytes()) {
+                    match self.settled_audit(j.node_id(), &r, mode) {
+                        Some(a) => batch.push(a),
+                        None => return,
+                    }
+                }
+                if let Err(e) = j.append_batch(&batch) {
+                    tracing::error!(
+                        f.upgrade_id = %id.to_text(),
+                        f.state = r.state.name(),
+                        error = ?e,
+                        "core upgrade: the reconciled record could not be journalled"
+                    );
+                    return;
+                }
+                if committing {
+                    m.committing.insert(*id.as_bytes(), now);
+                }
+                // a record this start pass left in an R8 state gets this process's gate too
+                if at_start && self_settles(r.state) {
+                    m.settling.entry(*id.as_bytes()).or_insert(now);
+                }
+                rc::touch(&mut m, &id, wall, false);
+            }
+            (due.revert, mode)
+        };
+        // R8 (d), with no lock held: the revert takes the mode's and the journal's locks itself (core_upgrade)
+        for (of, inputs) in reverts {
+            self.self_revert(&of, &inputs, mode);
+        }
+    }
+
+    /// The `dep.upgrade.settled` record of the self-settle `r` (`None`, logged, when it cannot be built: then nothing
+    /// is journalled).
+    fn settled_audit(
+        &self,
+        node: Option<[u8; 16]>,
+        r: &nv_stx_config::upgrade_record::CoreUpgradeRecord,
+        mode: Option<ModeState>,
+    ) -> Option<(u16, u16, Vec<u8>)> {
+        let built = (|| {
+            let at = super::claim_audit::unix_ns(self.wall_now_ms())?;
+            super::upgrade_audit::settled_audit_record(node?, at, r, mode?).ok()
+        })();
+        if built.is_none() {
+            tracing::error!(
+                f.upgrade_id = %r.upgrade_id.to_text(),
+                f.state = r.state.name(),
+                "core upgrade: no dep.upgrade.settled audit record; the self-settle is not journalled"
+            );
+        }
+        built
+    }
+
+    /// R8 (d) for the unsettled upgrade `of` (q134, XO 22 Nov: settled by the product, no operator step): reinstall its
+    /// `from_digest` through the one start path and the updater ([`CoreAsk::Revert`]); the restart after it settles
+    /// `of` under R8 (c). Nothing is started while a revert of it is in flight. When the artifact is not available, or
+    /// a revert of it already ran without reinstalling it, [`Self::supersede_or_stay`] decides.
+    fn self_revert(
+        &self,
+        of: &nv_stx_config::upgrade_record::CoreUpgradeRecord,
+        inputs: &nv_stx_mgmt_api::upgrade::ReconcileInputs,
+        mode: Option<ModeState>,
+    ) {
+        let prior = match self.journal.lock() {
+            Ok(j) => crate::upgrade::reconcile::revert_of(j.frames(), of),
+            Err(_) => Err(()),
+        };
+        let why = match prior {
+            Err(()) => {
+                tracing::warn!(f.upgrade_id = %of.upgrade_id.to_text(), "core upgrade: the journal cannot be read; no self-revert");
+                return;
+            }
+            // the revert is in flight: its restart settles `of` (R8 (c)) or fails it
+            Ok(Some(s)) if !s.is_settled() => return,
+            Ok(Some(_)) => "a revert to from_digest already ran and the card does not run it",
+            Ok(None) => match self.revert_unavailable(of) {
+                Some(why) => why,
+                None => {
+                    let queue = self.updater_queue.clone();
+                    match self.core_upgrade(
+                        CoreAsk::Revert { of, queue: &queue },
+                        &*self.upgrade_sources,
+                    ) {
+                        Ok(s) => tracing::warn!(
+                            f.upgrade_id = %of.upgrade_id.to_text(),
+                            f.revert_id = %s.upgrade_id.to_text(),
+                            f.artifact = %ArtifactDigest(of.from_digest),
+                            f.journal_seq = s.journal_seq,
+                            "core upgrade: self-revert started, reinstalling from_digest through the updater (q134)"
+                        ),
+                        Err(e) => tracing::warn!(
+                            f.upgrade_id = %of.upgrade_id.to_text(),
+                            error = ?e,
+                            "core upgrade: the self-revert was not started; the next pass decides again"
+                        ),
+                    }
+                    return;
+                }
+            },
+        };
+        self.supersede_or_stay(of, inputs, mode, why);
+    }
+
+    /// Why `of`'s `from_digest` cannot be reinstalled, or `None` when it can: its staged record is served and eligible
+    /// at the node's mode and epoch now, is a core, and its kept manifest reads (what a start checks).
+    fn revert_unavailable(
+        &self,
+        of: &nv_stx_config::upgrade_record::CoreUpgradeRecord,
+    ) -> Option<&'static str> {
+        let from = ArtifactDigest(of.from_digest);
+        if crate::upgrade::start::known(&of.from_digest).is_none() {
+            return Some("from_digest is the bootstrap core, which was never staged");
+        }
+        if of.from_digest == of.to_digest {
+            return Some("from_digest is the core that did not settle");
+        }
+        match self.staged_record(&from) {
+            Err(_) => Some("from_digest's staged artifact is not served"),
+            Ok(r) if r.kind != ArtifactKind::Core => {
+                Some("from_digest's staged artifact is not a core")
+            }
+            Ok(_) if staged_manifest::read(&self.staged, &from).is_err() => {
+                Some("from_digest's kept manifest cannot be read")
+            }
+            Ok(_) => None,
+        }
+    }
+
+    /// R8's fallback when `of`'s `from_digest` cannot be reinstalled (`why`): a loaded core that verifies as an accepted
+    /// signed core (served, eligible at the node's mode and epoch now and a core: what a plan or start checks) settles
+    /// `of` `superseded_by_loaded`, journalled with its `dep.upgrade.settled` record; the alert
+    /// `CoreUpgradeArtifactMissing` names the missing digest ([`Self::core_artifact_missing`]). Otherwise `of` stays
+    /// unsettled with its DEP code: the card is not running a trusted core.
+    fn supersede_or_stay(
+        &self,
+        of: &nv_stx_config::upgrade_record::CoreUpgradeRecord,
+        inputs: &nv_stx_mgmt_api::upgrade::ReconcileInputs,
+        mode: Option<ModeState>,
+        why: &'static str,
+    ) {
+        use nv_stx_config::upgrade_record as urec;
+        use nv_stx_mgmt_api::upgrade::{Loaded, Reconciliation, supersede};
+        let accepted = match inputs.loaded {
+            Loaded::Known(l) => self
+                .staged_record(&ArtifactDigest(l))
+                .is_ok_and(|r| r.kind == ArtifactKind::Core),
+            Loaded::Unknown => false,
+        };
+        let Reconciliation::Resolve { loaded, .. } = supersede(inputs, accepted) else {
+            tracing::warn!(
+                f.upgrade_id = %of.upgrade_id.to_text(),
+                f.state = of.state.name(),
+                f.dep_code = of.dep_code.as_deref().unwrap_or(dep::DEP_DEPENDENCY_MISSING.name().unwrap_or("")),
+                f.missing_artifact = %ArtifactDigest(of.from_digest),
+                f.reason = why,
+                "core upgrade: from_digest cannot be reinstalled and the loaded core is not an accepted signed core; \
+                 the upgrade stays unsettled"
+            );
             return;
         };
-        let now = self.now_ms();
-        let wall = self.wall_now_ms();
-        let mut m = self.upgrade_mem();
-        let due = match crate::upgrade::reconcile::due(
-            j.frames(),
-            &*self.upgrade_sources,
-            &m,
-            now,
-            at_start,
-        ) {
-            Ok(d) => d,
-            Err(()) => {
-                tracing::warn!("core upgrade: a 0x8041 record does not decode; not reconciled");
-                return;
-            }
+        let Ok(mut j) = self.journal.lock() else {
+            return;
         };
-        for (r, committing) in due {
-            let id = r.upgrade_id;
-            let wrote = urec::encode(&r)
-                .ok()
-                .map(|p| j.append_batch(&[(urec::RECORD_TYPE, urec::PAYLOAD_VERSION, p)]));
-            if !matches!(wrote, Some(Ok(_))) {
-                tracing::error!(
-                    f.upgrade_id = %id.to_text(),
-                    f.state = r.state.name(),
-                    "core upgrade: the reconciled record could not be journalled"
-                );
-                return;
-            }
-            if committing {
-                m.committing.insert(*id.as_bytes(), now);
-            }
-            crate::upgrade::reconcile::touch(&mut m, &id, wall, false);
+        // still the record it was decided for
+        if !matches!(crate::upgrade::start::latest(j.frames(), &of.upgrade_id), Ok(Some((_, r, _))) if r == *of)
+        {
+            return;
         }
+        let mut r = of.clone();
+        r.state = urec::StateCode::SupersededByLoaded;
+        r.dep_code = None;
+        r.loaded_digest_after_restart = loaded;
+        let Ok(payload) = urec::encode(&r) else {
+            return;
+        };
+        let Some(audit) = self.settled_audit(j.node_id(), &r, mode) else {
+            return;
+        };
+        match j.append_batch(&[(urec::RECORD_TYPE, urec::PAYLOAD_VERSION, payload), audit]) {
+            Ok(_) => {
+                tracing::warn!(
+                    f.upgrade_id = %of.upgrade_id.to_text(),
+                    f.missing_artifact = %ArtifactDigest(of.from_digest),
+                    f.loaded = %loaded.map(ArtifactDigest).map(|d| d.to_string()).unwrap_or_default(),
+                    f.reason = why,
+                    "core upgrade: from_digest's artifact is missing; settled superseded_by_loaded on the loaded core (q134)"
+                );
+                drop(j);
+                self.upgrade_touched(&of.upgrade_id, false);
+            }
+            Err(e) => tracing::error!(
+                f.upgrade_id = %of.upgrade_id.to_text(),
+                error = ?e,
+                "core upgrade: the superseded_by_loaded record could not be journalled"
+            ),
+        }
+    }
+
+    /// `CoreUpgradeArtifactMissing` (q134): the detail when a core upgrade's `from_digest` artifact is missing, naming
+    /// its digest only: the newest core upgrade settled `superseded_by_loaded`, or an `activation_uncertain` or
+    /// `failed_after_boundary` upgrade cannot be reverted. `Ok(None)` when neither holds; `Err(())` when the journal
+    /// cannot say.
+    pub(crate) fn core_artifact_missing(&self) -> Result<Option<String>, ()> {
+        use nv_stx_config::upgrade_record::{self as urec, StateCode};
+        let latest: Vec<urec::CoreUpgradeRecord> = {
+            let j = self.journal.lock().map_err(|_| ())?;
+            let mut out: Vec<urec::CoreUpgradeRecord> = Vec::new();
+            for f in j
+                .frames()
+                .iter()
+                .filter(|f| f.record_type == urec::RECORD_TYPE)
+            {
+                let r = urec::decode(&f.payload, f.payload_version).map_err(|_| ())?;
+                out.retain(|o| o.upgrade_id != r.upgrade_id);
+                out.push(r);
+            }
+            out
+        };
+        let missing = |r: &urec::CoreUpgradeRecord, how: &str| {
+            Some(format!(
+                "core upgrade {}: the core artifact {} it would revert to is missing; {how}",
+                r.upgrade_id.to_text(),
+                ArtifactDigest(r.from_digest)
+            ))
+        };
+        // the newest upgrade's latest record is the last in the list
+        if let Some(r) = latest.last()
+            && r.state == StateCode::SupersededByLoaded
+        {
+            return Ok(missing(
+                r,
+                "settled superseded_by_loaded on the loaded core",
+            ));
+        }
+        Ok(latest
+            .iter()
+            .filter(|r| crate::upgrade::reconcile::self_settles(r.state))
+            .find(|r| self.revert_unavailable(r).is_some())
+            .and_then(|r| {
+                missing(
+                    r,
+                    "the upgrade stays unsettled until the loaded core verifies",
+                )
+            }))
     }
 
     /// Management readiness was reached (the listeners serve): a `committing` upgrade this process entered completes

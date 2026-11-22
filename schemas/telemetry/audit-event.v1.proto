@@ -357,6 +357,7 @@ message AuditDetails {
     ExtTenantInstallationDisabled ext_tenant_installation_disabled = 524312; // 0x00080018, SEAM-16 (S2.7 task 3)
     DepUpgradePlanned dep_upgrade_planned = 655369;                   // 0x000A0009, SEAM-19
     DepUpgradeStarted dep_upgrade_started = 655370;                   // 0x000A000A, SEAM-19
+    DepUpgradeSettled dep_upgrade_settled = 655373;                   // 0x000A000D, SEAM-19
     DevOsActionReconciled dev_os_action_reconciled = 655372;          // 0x000A000C, SEAM-17 (S2.12)
     ConBindingRequested con_binding_requested = 720897;               // 0x000B0001, SEAM-23
     ConBindingActivated con_binding_activated = 720898;               // 0x000B0002, SEAM-23
@@ -882,6 +883,20 @@ message DepUpgradeStarted {
   bytes from_digest = 3;                        // 32 B, as DepUpgradePlanned.from_digest
   bytes to_digest = 4;                          // 32 B, the staged core's ArtifactDigest (0x8041 key 2)
   bool drain_required = 5;                      // the plan's drain is `required` (0x8041 key 9)
+}
+
+// dep.upgrade.settled: the agent settled the upgrade's 0x8041 record by itself after the unsafe boundary (operator
+// rule q134): activation_uncertain or failed_after_boundary moved to completed, reverted_uncommitted or
+// superseded_by_loaded, in the same batch as the settling 0x8041 record. Identifiers, digests and the state only.
+message DepUpgradeSettled {
+  MgtCommon common = 1;                         // required
+  bytes upgrade_id = 2;                         // 16 B, the upgrade's OperationId (op), 0x8041 key 1
+  bytes from_digest = 3;                        // 32 B, as DepUpgradePlanned.from_digest (0x8041 key 3; all zero =
+                                                // the bootstrap's unknown core)
+  bytes to_digest = 4;                          // 32 B, the staged core's ArtifactDigest (0x8041 key 2)
+  uint32 state = 5;                             // the 0x8041 state code it settled into: 7 completed,
+                                                // 12 reverted_uncommitted, 13 superseded_by_loaded
+  bytes loaded_digest = 6;                      // 32 B, the loaded core's ArtifactDigest (0x8041 key 11)
 }
 
 // dev.os_action.reconciled (S2.12): one SSH/OS evidence item imported through POST /local/v1/audit/external-evidence
