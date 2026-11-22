@@ -3294,10 +3294,19 @@ impl ScopeGate {
             }
             FAMILY_OUTBOX_EVENT => {
                 // SEAM-03 INV-MD-02: inserted, never overwritten; partition 0; one event per transaction, of the one kind
+                // SEAM-03 INV-MD-31: (S4.32 S5, nv-stx-6e's #3770 MED-1) at the order the head this transaction read
+                // gives next, in the key and the body alike, so the T1 sealer's gap-free run never stalls on it
+                let next = match done.head_read {
+                    Some(Some((next, _))) => Some(next),
+                    _ => None,
+                };
+                let at_head = next.is_some_and(|n| self.event_order(key) == Some(n));
                 if expected != Some(None)
                     || !self.partition_zero(R::FAMILY, key)
                     || done.event
-                    || !outbox_of(v).is_some_and(|e| rows_lost_event(&e))
+                    || !at_head
+                    || !outbox_of(v)
+                        .is_some_and(|e| Some(e.commit_order) == next && rows_lost_event(&e))
                 {
                     return Err(violation());
                 }
@@ -3377,6 +3386,14 @@ impl ScopeGate {
             FAMILY_OUTBOX_EVENT => tail.len() > 2 && tail.starts_with(&PROFILE_PARTITION),
             _ => false,
         }
+    }
+
+    /// The commit order an outbox event `key` (already checked to be this scope's) names: the big-endian `u64` after
+    /// its partition (`OutboxEventKey`); `None` for a key too short to hold one.
+    fn event_order(&self, key: &[u8]) -> Option<u64> {
+        let at = self.header.len().saturating_add(3);
+        let bytes = key.get(at..at.checked_add(8)?)?;
+        Some(u64::from_be_bytes(bytes.try_into().ok()?))
     }
 
     /// Under `FeedDelivery` (S3.7 task 4a): a write of `v` (`R`) at `key` that belongs to the one outbox write a job
