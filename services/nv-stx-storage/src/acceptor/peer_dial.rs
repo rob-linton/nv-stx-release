@@ -4,6 +4,11 @@
 //! The coordinator dials the address its bed source or catalog gives for a peer NODE ([`PeerDirectory`]); the peer is
 //! then held to that node, never to its own claim:
 //!
+//! 0. egress (S4.32 S5 prerequisite, the XO's ruling (b) on #3672): the node is never this coordinator's own (M1), and
+//!    the TCP connection is made only through nv-stx-net's egress funnel ([`egress::connect_until`]) under the E-08
+//!    grant of that node's directory row (owner nv-stx-storage, Control plane, exactly that row's address), judged by
+//!    the connector's [`EgressPolicy`] (a product caller passes [`egress::ProductionPolicy`]); a node with no row, or
+//!    an address outside the grant, is refused before any connect;
 //! 1. TLS: the peer's chain is judged by nv-stx-identity's `ServicePeerServerVerifier` (storage's svc anchors, trust
 //!    domain and cluster, role `Storage`);
 //! 2. HELLO (role `Storage`, bit 6 required, no chain, no key share), HELLO_ACK checked with
@@ -38,6 +43,12 @@ use nv_stx_identity::names;
 use nv_stx_identity::peer_binding::{
     self, Endpoint, SignerSide, TranscriptFields, Transport as BindingTransport,
 };
+use nv_stx_net::egress::{
+    self, Destination, EgressGrant, EgressOwner, EgressPolicy, EgressPurpose, ServerIdentity,
+    SystemResolver, Target,
+};
+use nv_stx_net::error::NetError;
+use nv_stx_net::plane::NetworkPlane;
 use nv_stx_rpc::exec::service;
 use nv_stx_rpc::features::{Feature, FeatureSet};
 use nv_stx_rpc::frame::{DecodeLimits, END_STREAM, FrameHeader, FrameType, HEADER_LEN};
@@ -45,6 +56,7 @@ use nv_stx_rpc::hello::{self, Transport};
 use nv_stx_rpc::machine::{Action, Session, SessionConfig};
 use nv_stx_rpc::proto;
 use nv_stx_rpc::session::Side;
+use nv_stx_types::generation::ConfigGeneration;
 use nv_stx_types::id::NodeId;
 use nv_stx_types::topology::ServiceRole;
 use prost::Message;
@@ -55,26 +67,50 @@ use crate::exec::peer_client::{CallError, PeerCall, PeerConnector};
 
 type Tls = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
 
-/// The `storage.rpc` addresses of the cluster's storage nodes, from the bed source or catalog (never a peer's claim).
-#[derive(Clone, Debug, Default)]
+/// The `storage.rpc` addresses of the cluster's storage nodes, from the bed source or catalog (never a peer's claim),
+/// and the configuration generation that gave them (each row's E-08 grant is enabled by it).
+#[derive(Clone, Debug)]
 pub(crate) struct PeerDirectory {
     rows: Vec<(NodeId, SocketAddr)>,
+    enabled_by: ConfigGeneration,
 }
 
 impl PeerDirectory {
-    #[cfg_attr(
-        test,
-        allow(
-            dead_code,
-            reason = "S4.32: S5 constructs it when it wires storage peers; no test does yet"
-        )
-    )]
-    pub(crate) fn new(rows: Vec<(NodeId, SocketAddr)>) -> Self {
-        Self { rows }
+    pub(crate) fn new(rows: Vec<(NodeId, SocketAddr)>, enabled_by: ConfigGeneration) -> Self {
+        Self { rows, enabled_by }
     }
 
-    pub(crate) fn addr(&self, node: &NodeId) -> Option<SocketAddr> {
-        self.rows.iter().find(|(n, _)| n == node).map(|(_, a)| *a)
+    /// The E-08 grant of `node`'s row and the address it covers, or `None` when the directory has no row for it.
+    ///
+    /// SEAM-12 §3.5 row E-08: owner nv-stx-storage, to a peer's `storage.rpc` on the Control plane, enabled by
+    /// protection placement; the destination is exactly the row's address (a literal `Addr`, never a name or a
+    /// range), redirects `Deny`, one connection, never expiring. The server identity is the svc check's
+    /// (`ServicePeerServerVerifier` and the HELLO_ACK's admission), never the address dialled.
+    pub(crate) fn grant(&self, node: &NodeId) -> Option<(EgressGrant, SocketAddr)> {
+        let addr = self.rows.iter().find(|(n, _)| n == node).map(|(_, a)| *a)?;
+        let grant = EgressGrant::new(
+            None,
+            EgressOwner::Storage,
+            EgressPurpose::E08,
+            NetworkPlane::Control,
+            Destination::Addr(addr),
+            ServerIdentity {
+                dns_name: addr.ip().to_string(),
+                trust_anchor: "svc-plane".to_owned(),
+            },
+            self.enabled_by,
+        );
+        Some((grant, addr))
+    }
+}
+
+/// The one log name of an egress refusal: the denial reason, never the address.
+fn egress_reason(e: NetError) -> &'static str {
+    match e {
+        NetError::EgressDenied { reason } => reason.as_str(),
+        NetError::EgressUnreachable => "unreachable",
+        NetError::EgressRedirectDenied => "redirect_denied",
+        _ => "other",
     }
 }
 
@@ -123,8 +159,11 @@ pub(crate) struct DialIdentity {
 /// Why a dial did not reach Ready.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum DialError {
+    /// The egress funnel refused the dial (no E-08 grant covering the target, or the policy refused its address), or
     /// TCP or TLS failed (a refused chain included).
     Connect,
+    /// The node dialled is this coordinator's own: never a peer, never dialled (S4.32 M1).
+    OwnNode,
     /// The peer sent a SESSION_ERROR with this code, or closed.
     Refused(u32),
     /// The peer's HELLO_ACK, decision, leaf or proof failed a check (the SEAM-13 code).
@@ -171,22 +210,69 @@ fn now_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Dials `node` at `addr` and runs the C4 handshake of the module doc. `connect_ms` bounds every wait.
+/// Dials `node` at `addr` under `grant` (its directory row's E-08 grant, [`PeerDirectory::grant`]), each resolved
+/// address judged by `policy`, and runs the C4 handshake of the module doc. `connect_ms` bounds every wait, the TCP
+/// connect included (its deadline is now + `connect_ms`).
 ///
 /// # Errors
-/// [`DialError`] for each refusal; the connection is dropped.
+/// [`DialError::OwnNode`] when `node` is this coordinator's own, [`DialError::Connect`] when the grant is not an
+/// E-08 grant, does not cover `addr` or the policy refuses it (all before any connect), and [`DialError`] for each
+/// later refusal; the connection is dropped.
 pub(crate) fn dial(
     me: &DialIdentity,
     node: NodeId,
+    grant: &EgressGrant,
     addr: SocketAddr,
+    policy: &dyn EgressPolicy,
     connect_ms: u64,
 ) -> Result<PeerConn, DialError> {
+    // S4.32 M1: this node is never its own peer, so two copies on one server never count as cross-server through a
+    // loopback C4
+    if node.as_bytes() == &me.node_id {
+        tracing::warn!(peer = ?node, "C4 dial to this node's own id refused");
+        return Err(DialError::OwnNode);
+    }
+    // SEAM-12 INV-NET-28: a C4 dial is made only under a storage-owned E-08 grant on the Control plane
+    if grant.owner != EgressOwner::Storage
+        || grant.purpose != EgressPurpose::E08
+        || grant.plane != NetworkPlane::Control
+    {
+        tracing::warn!(
+            peer = ?node,
+            purpose = grant.purpose.as_str(),
+            "C4 dial refused: not a storage E-08 grant"
+        );
+        return Err(DialError::Connect);
+    }
     let timeout = Duration::from_millis(connect_ms.max(1));
-    let tcp = TcpStream::connect_timeout(&addr, timeout).map_err(|_| DialError::Connect)?;
+    // SEAM-12 INV-NET-28: through the egress funnel only; a target outside the grant, or an address the policy
+    // refuses, is refused before any connect; the grant never expires, so its clock is not read
+    let (tcp, _permit) = egress::connect_until(
+        grant,
+        &Target::Addr(addr),
+        policy,
+        &SystemResolver,
+        0,
+        Instant::now() + timeout,
+    )
+    .map_err(|e| {
+        tracing::warn!(
+            peer = ?node,
+            grant = %grant.log_id(),
+            code = e.code().name().unwrap_or("NET_EGRESS_DENIED"),
+            reason = egress_reason(e),
+            "C4 dial refused by the egress funnel"
+        );
+        DialError::Connect
+    })?;
     tcp.set_read_timeout(Some(timeout))
         .and_then(|()| tcp.set_write_timeout(Some(timeout)))
         .map_err(|_| DialError::Connect)?;
-    let name = rustls::pki_types::ServerName::IpAddress(addr.ip().into());
+    // the grant's own literal address (an IP identity), never a name the peer chose
+    let name = grant
+        .server_identity
+        .server_name_for(&grant.destination)
+        .map_err(|_| DialError::Connect)?;
     let conn = rustls::ClientConnection::new(Arc::clone(&me.client), name)
         .map_err(|_| DialError::Connect)?;
     let mut s = rustls::StreamOwned::new(conn, tcp);
@@ -433,26 +519,27 @@ impl PeerCall for PeerConn {
     }
 }
 
-/// The coordinator's C4 sessions, dialled from the directory on first use.
+/// The coordinator's C4 sessions, dialled from the directory on first use, each under its row's E-08 grant.
 pub(crate) struct DialConnector {
     me: DialIdentity,
     directory: PeerDirectory,
+    /// Judges every address dialled: a product caller passes [`egress::ProductionPolicy`] (no loopback, ever).
+    policy: Arc<dyn EgressPolicy + Send + Sync>,
     connect_ms: u64,
     open: Vec<PeerConn>,
 }
 
 impl DialConnector {
-    #[cfg_attr(
-        test,
-        allow(
-            dead_code,
-            reason = "S4.32: S5 constructs it when it wires storage peers; no test does yet"
-        )
-    )]
-    pub(crate) fn new(me: DialIdentity, directory: PeerDirectory, connect_ms: u64) -> Self {
+    pub(crate) fn new(
+        me: DialIdentity,
+        directory: PeerDirectory,
+        policy: Arc<dyn EgressPolicy + Send + Sync>,
+        connect_ms: u64,
+    ) -> Self {
         Self {
             me,
             directory,
+            policy,
             connect_ms,
             open: Vec::new(),
         }
@@ -461,6 +548,11 @@ impl DialConnector {
 
 impl PeerConnector for DialConnector {
     fn session(&mut self, node: NodeId) -> Result<&mut dyn PeerCall, CallError> {
+        // S4.32 M1: refused before any lookup or connect
+        if node.as_bytes() == &self.me.node_id {
+            tracing::warn!(peer = ?node, "C4 session to this node's own id refused");
+            return Err(CallError::OwnNode);
+        }
         if let Some(i) = self.open.iter().position(|c| c.peer == node) {
             return self
                 .open
@@ -468,11 +560,19 @@ impl PeerConnector for DialConnector {
                 .map(|c| c as &mut dyn PeerCall)
                 .ok_or(CallError::Unreachable);
         }
-        let addr = self.directory.addr(&node).ok_or(CallError::Unreachable)?;
-        let c = dial(&self.me, node, addr, self.connect_ms).map_err(|e| {
-            tracing::warn!(peer = ?node, error = ?e, "C4 dial to a storage peer failed");
-            CallError::Unreachable
-        })?;
+        // SEAM-12 INV-NET-28: a node with no directory row has no E-08 grant, and is never dialled
+        let Some((grant, addr)) = self.directory.grant(&node) else {
+            tracing::warn!(peer = ?node, "C4 dial refused: no directory row, so no E-08 grant");
+            return Err(CallError::Unreachable);
+        };
+        let c =
+            dial(&self.me, node, &grant, addr, &*self.policy, self.connect_ms).map_err(|e| {
+                tracing::warn!(peer = ?node, error = ?e, "C4 dial to a storage peer failed");
+                match e {
+                    DialError::OwnNode => CallError::OwnNode,
+                    _ => CallError::Unreachable,
+                }
+            })?;
         self.open.push(c);
         self.open
             .last_mut()
