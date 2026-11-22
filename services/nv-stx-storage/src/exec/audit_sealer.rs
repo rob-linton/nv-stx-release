@@ -12,6 +12,9 @@
 //! 4. the batch is written insert-if-absent and `acked_order` advances to the batch's last outbox position, in the
 //!    same commit, so a batch and its cursor exist together or not at all.
 //!
+//! The same thread and tick also seal the infrastructure T2 stream (OD-TEL-24, borrowed: [`AuditSealer::seal_infra`],
+//! CP-019's `seal_infra_audit`), with the same signer and clock.
+//!
 //! A batch closes at 256 events or before its encoding passes [`BATCH_BUDGET`] (SEAM-03 MD values are at most 64 KiB
 //! until §3.5 paging exists; SEAM-18's 256 KiB close is the later bound). Non-audit events in the range are consumed
 //! with it; a range holding no `audit.required` event is left for a later batch.
@@ -117,6 +120,9 @@ const PARTITIONS: u16 = nv_stx_metadata::authority::OUTBOX_PARTITIONS;
 /// sealer holds open on the metadata store to a small fixed number, whatever the number of queued partitions.
 pub(crate) const SEAL_INFLIGHT: usize = 32;
 const _: () = assert!(SEAL_INFLIGHT >= 1 && SEAL_INFLIGHT <= PARTITIONS as usize);
+/// OD-TEL-24 (borrowed): the infrastructure batches one tick seals at most ([`AuditSealer::seal_infra`]); 8 × 256
+/// events a second is far above the stream's membership, time-policy and grant rate, and bounds a catch-up tick.
+pub(crate) const INFRA_SEALS_PER_TICK: usize = 8;
 /// The marker key of a seal's commit.
 const MARKER_KEY: &[u8] = b"audit-seal";
 /// WP-D0-13 task 6 PR-2 (review MED of #1026): full pages without an audit event read past in one seal transaction.
@@ -868,6 +874,78 @@ impl AuditSealer {
         if e.reconcile().is_some() {
             self.committed_somewhere(ctx, bucket);
         }
+    }
+
+    /// OD-TEL-24 (borrowed; SEAM-18 §3.8 for the infrastructure stream): the second job of this sealer's thread and
+    /// tick. Seals the infrastructure T2 stream's partition 0 through CP-019 (`seal_infra_audit`, one pessimistic
+    /// transaction per batch, insert-if-absent, so a sealer on another node that wins a batch leaves this one `Lost`)
+    /// while it has a backlog, at most [`INFRA_SEALS_PER_TICK`] batches a tick. Signed with this sealer's signer
+    /// (storage's `svc` leaf, `audit_seal_key`, SEAM-13 §3.19.2 `audit-seal`); without one it seals unsigned, as T1
+    /// does (OD-TEL-22). A tick with no clock reading seals nothing. Answers the batches sealed.
+    pub(crate) async fn seal_infra(
+        &self,
+        md: &nv_stx_cp_019_tikv_metadata::authority::TikvAuthority,
+    ) -> usize {
+        use nv_stx_cp_019_tikv_metadata::authority::infra_seal::{
+            InfraSealOutcome, InfraSealer, SealSign,
+        };
+        if !self.stamp.ready() {
+            return 0;
+        }
+        let signer = self
+            .signer
+            .as_ref()
+            .map(|s| move |b: &mut AuditBatch| s.sign(b));
+        let sign: Option<SealSign<'_>> = match &signer {
+            Some(f) => Some(f),
+            None => None,
+        };
+        let mut sealed = 0;
+        for _ in 0..INFRA_SEALS_PER_TICK {
+            let Ok(now) = self.stamp.unix_ns() else {
+                break;
+            };
+            let sealer = InfraSealer {
+                node: self.node,
+                sealed_unix_ns: now,
+                sign,
+            };
+            match md
+                .seal_infra_audit(
+                    nv_stx_metadata::records::infra_audit::INFRA_AUDIT_PARTITION,
+                    &sealer,
+                )
+                .await
+            {
+                Ok(InfraSealOutcome::Sealed {
+                    batch_seq,
+                    first_seq,
+                    last_seq,
+                }) => {
+                    tracing::info!(
+                        batch_seq,
+                        first_seq,
+                        last_seq,
+                        signed = self.signer.is_some(),
+                        "audit sealer: infrastructure batch sealed"
+                    );
+                    sealed += 1;
+                }
+                Ok(InfraSealOutcome::Nothing) => break,
+                Ok(InfraSealOutcome::Lost) => {
+                    tracing::debug!("audit sealer: another sealer wrote this infrastructure batch");
+                    break;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        code = %e.code(),
+                        "audit sealer: the infrastructure seal failed; retried on the next tick"
+                    );
+                    break;
+                }
+            }
+        }
+        sealed
     }
 
     /// Seals every queued partition once (batch after batch while a partition has more), and re-queues one that failed.

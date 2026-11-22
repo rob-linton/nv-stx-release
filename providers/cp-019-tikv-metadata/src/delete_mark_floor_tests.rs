@@ -374,6 +374,7 @@ fn skew_a_product_self_add_under_the_s623_floor_is_checked_as_put_cluster_member
                     key: &hkey,
                     value: None,
                     row_at_next: false,
+                    sealed_through: 0,
                 },
                 &ids,
             ),
