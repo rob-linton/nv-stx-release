@@ -4,7 +4,8 @@
 //!
 //! 1. admitted by the `service-mtls` pre-auth row of SEAM-12 §3.7 as written (4,096 connections, 256 per source,
 //!    128 handshakes in flight, 16 per source, 5 s to the first byte, 10 s to the end of the handshake; a source is
-//!    an IPv4 address or an IPv6 /64), and by [`super::max_sessions`] like `rpc.sock`;
+//!    an IPv4 address or an IPv6 /64), and by the accept-level session cap like `rpc.sock` (S5.6-3a-R1: the lb pool
+//!    plus the C4 peer budget, [`super::session_budget`]; the per-source gate applies to both roles unchanged);
 //! 2. a TLS 1.3 server handshake under nv-stx-identity's `service_peer_server_config`: the client's svc leaf chains to
 //!    storage's service anchors with clientAuth, names storage's trust domain and cluster, carries one admission URI,
 //!    and is role `lb` or `storage` (SEAM-12 §3.3 row 0x0020); no 0-RTT, no resumption. A refused peer is closed with
@@ -746,10 +747,10 @@ fn accept_loop(
             tracing::warn!("storage.rpc connection closed: connection budget (service-mtls)");
             continue;
         };
-        let Some(slot) = SessionSlot::claim(&ctx.active) else {
+        let Some(slot) = SessionSlot::claim(&ctx.active, ctx.budget.accept_cap()) else {
             drop(tcp);
             tracing::warn!(
-                limit = super::max_sessions(),
+                limit = ctx.budget.accept_cap(),
                 "storage.rpc connection closed: session limit"
             );
             continue;
