@@ -92,7 +92,7 @@ pub fn decode(
     bytes: &[u8],
     payload_version: u16,
 ) -> Result<CoreUpgradeFromFingerprint, RecordError> {
-    // SEAM-19 INV-DEP-62's rules: an unknown payload_version is a typed refusal, before any byte is parsed
+    // an unknown payload_version is a typed refusal, before any byte is parsed (the 0x8041 codec's rule)
     if payload_version != PAYLOAD_VERSION {
         return Err(RecordError::UnknownPayloadVersion(payload_version));
     }
