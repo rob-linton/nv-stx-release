@@ -106,9 +106,13 @@ status         = "active"
 since          = "1.0"
 source         = "[PROPOSED] SEAM-24 §6.1 row 18 (unsupported_feature, no), §3.14.3 V4 and INV-BAK-09 (nothing unknown is read as a default); SEAM-20 §3.5 domain 0x18"
 
-# - Ordinal 19, BAK_TRUST_CLASS_MISMATCH, the nineteenth §6.1 code: the destination kernel's import admission raises it
-#   at I3 when the trust-class transition is not baseline -> baseline (S4.18 T5-2; `nv_stx_backup::import::admit`):
-#   baseline -> confidential needs the confidential layer's admission, confidential -> baseline is refused (OD-BAK-24).
+# - Ordinal 19, BAK_TRUST_CLASS_MISMATCH, the nineteenth §6.1 code, raised by two kernel checks:
+#   - restore validation V3 (S4.18 T4-2; `nv_stx_backup::restore::check_validation`): the backup's profile version is
+#     not the target namespace's, or the target is not a TrustedInfrastructure (baseline) namespace (the SEAM-24
+#     owner's ruling R-b of 22 November 2026); the restore is written Failed with this code;
+#   - the destination kernel's import admission at I3 when the trust-class transition is not baseline -> baseline
+#     (S4.18 T5-2; `nv_stx_backup::import::admit`): baseline -> confidential needs the confidential layer's admission,
+#     confidential -> baseline is refused (OD-BAK-24).
 [[code]]
 name           = "BAK_TRUST_CLASS_MISMATCH"
 ordinal        = 19
@@ -117,10 +121,10 @@ retry          = "no"
 retry_allowed  = ["no"]
 effect         = "none"
 message_id     = "bak.trust_class_mismatch"
-message        = "The trust class or profile transition is not admitted for this import."
+message        = "The trust class or profile transition is not admitted for this restore or import."
 status         = "active"
 since          = "1.0"
-source         = "[ARCH] no automatic downgrade into an ordinary namespace (CONF §14 C6 L589; CONF §15.3 L635); SEAM-24 §3.16 I3 and §6.1 row 19 (unsupported_feature, no); OD-BAK-24; SEAM-20 §3.5 domain 0x18"
+source         = "[ARCH] no automatic downgrade into an ordinary namespace (CONF §14 C6 L589; CONF §15.3 L635); SEAM-24 §3.14.3 V3, §3.16 I3 and §6.1 row 19 (unsupported_feature, no); OD-BAK-24; SEAM-20 §3.5 domain 0x18"
 
 
 # - Ordinal 24, BAK_RESTORE_STATE_CONFLICT, the twenty-fourth §6.1 code: a restore create while another restore of the

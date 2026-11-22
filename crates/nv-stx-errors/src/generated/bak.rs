@@ -38,9 +38,9 @@ pub const BAK_REPOSITORY_INTEGRITY: ErrorCode = ErrorCode::registered(DOMAIN, 17
 /// Source: \[PROPOSED\] SEAM-24 §6.1 row 18 (unsupported_feature, no), §3.14.3 V4 and INV-BAK-09 (nothing unknown is read as a default); SEAM-20 §3.5 domain 0x18
 pub const BAK_SCHEMA_UNSUPPORTED: ErrorCode = ErrorCode::registered(DOMAIN, 18);
 
-/// The trust class or profile transition is not admitted for this import. Kind `unsupported_feature`.
+/// The trust class or profile transition is not admitted for this restore or import. Kind `unsupported_feature`.
 ///
-/// Source: \[ARCH\] no automatic downgrade into an ordinary namespace (CONF §14 C6 L589; CONF §15.3 L635); SEAM-24 §3.16 I3 and §6.1 row 19 (unsupported_feature, no); OD-BAK-24; SEAM-20 §3.5 domain 0x18
+/// Source: \[ARCH\] no automatic downgrade into an ordinary namespace (CONF §14 C6 L589; CONF §15.3 L635); SEAM-24 §3.14.3 V3, §3.16 I3 and §6.1 row 19 (unsupported_feature, no); OD-BAK-24; SEAM-20 §3.5 domain 0x18
 pub const BAK_TRUST_CLASS_MISMATCH: ErrorCode = ErrorCode::registered(DOMAIN, 19);
 
 /// The restore cannot make this transition, or another restore of the namespace is open. Kind `state_conflict`.
@@ -124,7 +124,7 @@ pub(crate) static ENTRIES: [CodeEntry; 8] = [
         Effect::None,
         &[],
         "bak.trust_class_mismatch",
-        "The trust class or profile transition is not admitted for this import.",
+        "The trust class or profile transition is not admitted for this restore or import.",
         CodeStatus::Active,
     ),
     CodeEntry::new(
