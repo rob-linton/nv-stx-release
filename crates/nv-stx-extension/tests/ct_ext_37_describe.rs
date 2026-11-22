@@ -458,6 +458,9 @@ fn s32_describe_needs_metadata_read_and_serves_the_committed_object() {
         user_metadata: BTreeMap::new(),
         source_handle: Vec::new(),
         job_handle: Vec::new(),
+        output_grant: Vec::new(),
+        version_seq: 0,
+        version_kind: 0,
     };
     assert_eq!(
         s.notify(

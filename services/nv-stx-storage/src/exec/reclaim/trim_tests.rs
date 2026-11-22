@@ -281,6 +281,42 @@ fn one_trim_transaction_stays_within_the_mutation_bound_and_the_pass_takes_the_r
     assert_eq!(mem.counts().1, 2, "two more transactions (255 + 90)");
 }
 
+/// (S3.9 slice 5a, SEAM-03 owner ruling (ii) point 3) An `Unknown` row (a later release's class this binary does not
+/// register) is trimmed by the very floor every row is, never earlier: it survives while a mandatory consumer's cursor
+/// is below it, and while it is inside the retention window even once every cursor passed it; only then is it trimmed.
+#[test]
+fn an_unknown_row_is_trimmed_only_at_the_floor_every_row_is() {
+    let (mem, r) = (
+        Mem::default(),
+        Reclaimer::new(Duration::from_secs(1), crate::stamp::tests::ANY),
+    );
+    for o in 1..=3 {
+        event(&mem, o, OLD);
+    }
+    event(&mem, 4, FRESH);
+    for o in [2, 4] {
+        mem.outbox
+            .lock()
+            .unwrap()
+            .get_mut(&(P, o))
+            .unwrap()
+            .1
+            .r#type = "nvstx.some-later-class.v1".into();
+    }
+    // the sealer acked only order 1: the unknown row 2 is kept, with everything after it
+    cursor(&mem, SEALER, 1);
+    cursor(&mem, RECLAIM_CONSUMER, 4);
+    assert_eq!(trim(&mem, &r, NOW), 1);
+    assert_eq!(retained(&mem), vec![2, 3, 4]);
+    // every cursor past all four: 2 and 3 are trimmed; the unknown row 4 is inside the window and stays
+    cursor(&mem, SEALER, 4);
+    assert_eq!(trim(&mem, &r, NOW), 2);
+    assert_eq!(retained(&mem), vec![4]);
+    // once it is past the window too, it goes like any other row
+    assert_eq!(trim(&mem, &r, NOW + 24 * HOUR), 1);
+    assert!(retained(&mem).is_empty());
+}
+
 /// WP-D3-02 task 2, SEAM-25 INV-BIL-03: `cp023.metering` holds the trim at the first `metering.evidence` event it
 /// has not acknowledged, with no row (cursor 0) and with a row behind it, and is named as the holder (DENY: no evidence
 /// is trimmed before CP-023 reads it). The events of other classes before it go as before.
@@ -328,6 +364,62 @@ fn the_metering_consumer_holds_the_trim_at_its_first_unread_evidence() {
     assert!(retained(&mem).is_empty());
 }
 
+/// S4.20 P1b-3c2 (XO, 19 November 2026; SEAM-25 INV-BIL-03, SEAM-03 §3.12): the trim holds `metering.evidence` until
+/// CP-023 acks it and trims it after. The consumer is registered by the product start's path (purpose 49, cursor 0 in
+/// every partition); five evidence events past the window are written; the trim takes none of them (DENY: held by
+/// `cp023.metering` at cursor 0). CP-023 then acks order 3 through the provider operation `outbox.consumer_ack`
+/// (purpose 47, the kernel's mint); the next trim takes orders 1..=3 and keeps 4 and 5, still held by the consumer
+/// (ALLOW, and PRESERVE past the ack).
+#[cfg(all(feature = "provider-cp-019", feature = "data-path"))]
+#[test]
+fn s420_the_trim_holds_metering_evidence_until_cp023_acks_and_trims_it_after() {
+    use crate::scc_metadata::provider_records::mem_ops::{MemOps, OneNamespace, tick_request};
+    let (mem, r) = (
+        Mem::default(),
+        Reclaimer::new(Duration::from_secs(1), crate::stamp::tests::ANY),
+    );
+    let c = ctx();
+    let mut ops = MemOps::new(&mem, OneNamespace::active(*c.scope()));
+    ops.register();
+    for o in 1..=5 {
+        event_of(&mem, o, OLD, EventClass::MeteringEvidence);
+    }
+    ops.set_head(P, 6);
+    // the other mandatory consumers are through all five, so only cp023.metering can hold them
+    cursor(&mem, SEALER, 5);
+    cursor(&mem, RECLAIM_CONSUMER, 5);
+    let held = || {
+        block_on(trim_outbox(
+            &mem,
+            &scope(&c),
+            P,
+            &MANDATORY_CONSUMERS,
+            &HELD,
+            crate::exec::audit_sealer::run_tests::bucket(),
+            NOW,
+            mint,
+        ))
+        .unwrap()
+    };
+    // DENY: nothing is trimmed past the registered cursor 0
+    assert_eq!(trim(&mem, &r, NOW), 0);
+    assert_eq!(retained(&mem), vec![1, 2, 3, 4, 5]);
+    let t = held();
+    assert_eq!((t.trimmed, t.held_by.as_deref()), (0, Some(METERING)));
+    // CP-023 acks order 3 through the provider operation
+    let a = ops.dispatch(&tick_request(
+        crate::scc_metadata::provider_records::OP_CONSUMER_ACK,
+        *c.scope(),
+        &serde_json::json!({"consumer": METERING, "partition": P, "order": 3}),
+    ));
+    assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
+    // ALLOW: the acked events go, the rest stay held by the consumer
+    assert_eq!(trim(&mem, &r, NOW), 3);
+    assert_eq!(retained(&mem), vec![4, 5]);
+    let t = held();
+    assert_eq!((t.trimmed, t.held_by.as_deref()), (0, Some(METERING)));
+}
+
 /// WP-D3-02 task 2 PRESERVE: a partition with no metering evidence trims as before, though `cp023.metering` has no
 /// row (it never holds another class), and the other consumers still hold their events.
 #[test]
@@ -346,6 +438,167 @@ fn the_metering_consumer_never_holds_another_class() {
     cursor(&mem, RECLAIM_CONSUMER, 3);
     assert_eq!(trim(&mem, &r, NOW), 1);
     assert!(retained(&mem).is_empty());
+}
+
+/// S4.20 review H1 ALLOW: `cp023.metering` registered at 0 by the product start, other-class events 1..=3 trimmed
+/// ahead of its evidence at 4 and 5. Its read resumes at the first retained event with no `feed_gap` and one WARN
+/// naming the skipped orders, loses no evidence, and its ack at 5 releases the trim, which then removes 4 and 5.
+#[test]
+fn s420_h1_the_metering_consumer_resumes_past_a_trimmed_prefix_of_other_classes_and_loses_no_evidence()
+ {
+    use crate::scc_metadata::provider_records::mem_ops::{MemOps, OneNamespace, tick_request};
+    use crate::scc_metadata::provider_records::{OP_CONSUMER_ACK, OP_CONSUMER_READ};
+    let (mem, r) = (
+        Mem::default(),
+        Reclaimer::new(Duration::from_secs(1), crate::stamp::tests::ANY),
+    );
+    let c = ctx();
+    let mut ops = MemOps::new(&mem, OneNamespace::active(*c.scope()));
+    ops.register();
+    for o in 1..=3 {
+        event_of(&mem, o, OLD, EventClass::ObjectCommitted);
+    }
+    for o in 4..=5 {
+        event_of(&mem, o, OLD, EventClass::MeteringEvidence);
+    }
+    ops.set_head(P, 6);
+    cursor(&mem, SEALER, 5);
+    cursor(&mem, RECLAIM_CONSUMER, 5);
+    // the trim passes the other classes and holds at the first unread evidence
+    assert_eq!(trim(&mem, &r, NOW), 3);
+    assert_eq!(retained(&mem), vec![4, 5]);
+    let (a, log) = crate::exec::tests::captured(|| {
+        ops.dispatch(&tick_request(
+            OP_CONSUMER_READ,
+            *c.scope(),
+            &serde_json::json!({"consumer": METERING, "classes": ["metering.evidence"], "limit": 100,
+                "max_bytes": 1_048_576}),
+        ))
+    });
+    assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
+    let answer: nv_stx_mgmt_api::provider_records::ConsumerReadAnswer =
+        serde_json::from_slice(&a.body).unwrap();
+    assert!(answer.partitions.iter().all(|p| !p.feed_gap));
+    let page = answer.partitions.iter().find(|p| p.partition == P).unwrap();
+    assert_eq!((page.acked_order, page.through, page.more), (0, 5, false));
+    assert_eq!(
+        page.events
+            .iter()
+            .map(|e| (e.commit_order, e.class.as_str()))
+            .collect::<Vec<_>>(),
+        vec![(4, "metering.evidence"), (5, "metering.evidence")]
+    );
+    let warns: Vec<_> = log
+        .lines()
+        .filter(|l| l.contains("class-held consumer resumes"))
+        .collect();
+    assert_eq!(warns.len(), 1, "{log}");
+    assert!(
+        warns[0].starts_with("WARN")
+            && warns[0].contains("cp023.metering")
+            && warns[0].contains(&format!("partition={P} "))
+            && warns[0].contains("skipped_from=1 skipped_through=3 first_retained=4"),
+        "{log}"
+    );
+    // CP-023 acks the page's end; the trim then removes the evidence it read
+    let a = ops.dispatch(&tick_request(
+        OP_CONSUMER_ACK,
+        *c.scope(),
+        &serde_json::json!({"consumer": METERING, "partition": P, "order": 5}),
+    ));
+    assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
+    assert_eq!(trim(&mem, &r, NOW), 2);
+    assert!(retained(&mem).is_empty());
+}
+
+/// S4.20 review H1 DENY (the gap semantics stay for everyone else): in the same layout (evidence at 4 and 5 retained,
+/// 1..=3 trimmed), a consumer outside the trim's class-held set, and the held consumer itself when its read is not
+/// narrowed to its one class, are still answered `feed_gap` with no events and the cursor where it was.
+#[test]
+fn s420_h1_deny_a_consumer_the_trim_does_not_class_hold_still_meets_the_feed_gap() {
+    use crate::scc_metadata::provider_records::{CheckedRead, read_pages};
+    let mem = Mem::default();
+    let c = ctx();
+    for o in 4..=5 {
+        event_of(&mem, o, OLD, EventClass::MeteringEvidence);
+    }
+    let read = |consumer: &'static str, classes: Vec<EventClass>| {
+        let r = CheckedRead {
+            consumer,
+            classes,
+            limit: 100,
+            max_bytes: 1 << 20,
+            start: P,
+        };
+        block_on(read_pages(&mem, &scope(&c), &r, None)).unwrap()
+    };
+    // a mandatory consumer that is not class-held (no class filter: every class)
+    cursor(&mem, SEALER, 0);
+    // the held consumer with a row of every class (the helper writes no class filter) and a read of every class
+    cursor(&mem, METERING, 0);
+    for (consumer, classes) in [
+        (SEALER, vec![EventClass::MeteringEvidence]),
+        (SEALER, Vec::new()),
+        (METERING, Vec::new()),
+    ] {
+        let answer = read(consumer, classes);
+        let page = answer.partitions.iter().find(|p| p.partition == P).unwrap();
+        assert!(page.feed_gap, "{consumer}");
+        assert!(page.events.is_empty(), "{consumer}");
+        assert_eq!((page.acked_order, page.through), (0, 0), "{consumer}");
+    }
+    assert_eq!(retained(&mem), vec![4, 5]);
+}
+
+/// (S3.9 slice 5b; SEAM-03 owner nv-stx5's condition 1) The `job.requested` feed's consumer holds the trim only while the
+/// feed runs. Switch off (no feed, [`Reclaimer::hold_requested`] never called): the consumer is neither registered nor
+/// counted, so an old request event every mandatory consumer passed is trimmed. Switch on: the same event waits for the
+/// consumer (no row: cursor 0), the trim is held and counted, and once the consumer acks it the trim passes it. A
+/// partition with no request event trims as before with the switch on (the consumer holds only its class).
+#[test]
+fn s39_5b_the_requested_consumer_holds_the_trim_only_while_its_feed_runs() {
+    let requested = crate::exec::committed_feed::FeedKind::REQUESTED.consumer;
+    // off
+    let (mem, r) = (
+        Mem::default(),
+        Reclaimer::new(Duration::from_secs(1), crate::stamp::tests::ANY),
+    );
+    assert!(!r.held_consumers().contains(&REQUESTED_HELD));
+    event_of(&mem, 1, OLD, EventClass::JobRequested);
+    cursor(&mem, SEALER, 1);
+    cursor(&mem, RECLAIM_CONSUMER, 1);
+    assert_eq!(trim(&mem, &r, NOW), 1);
+    assert_eq!(r.trim_held(), 0);
+    // on
+    let (mem, r) = (
+        Mem::default(),
+        Reclaimer::new(Duration::from_secs(1), crate::stamp::tests::ANY),
+    );
+    r.hold_requested();
+    assert!(r.held_consumers().contains(&REQUESTED_HELD));
+    assert!(r.held_consumers().contains(&HELD[0]), "metering still held");
+    event_of(&mem, 1, OLD, EventClass::AuditRequired);
+    event_of(&mem, 2, OLD, EventClass::JobRequested);
+    event_of(&mem, 3, OLD, EventClass::AuditRequired);
+    cursor(&mem, SEALER, 3);
+    cursor(&mem, RECLAIM_CONSUMER, 3);
+    assert_eq!(trim(&mem, &r, NOW), 1, "up to the unacked request only");
+    assert_eq!(retained(&mem), vec![2, 3]);
+    assert_eq!(r.trim_held(), 1);
+    cursor(&mem, requested, 2);
+    assert_eq!(trim(&mem, &r, NOW), 2);
+    assert!(retained(&mem).is_empty());
+    // on, no request event: trims as before
+    let (mem, r) = (
+        Mem::default(),
+        Reclaimer::new(Duration::from_secs(1), crate::stamp::tests::ANY),
+    );
+    r.hold_requested();
+    event_of(&mem, 1, OLD, EventClass::ObjectCommitted);
+    cursor(&mem, SEALER, 1);
+    cursor(&mem, RECLAIM_CONSUMER, 1);
+    assert_eq!(trim(&mem, &r, NOW), 1);
+    assert_eq!(r.trim_held(), 0);
 }
 
 /// (S4.19 T3 follow-up, nv-stx8's condition 3) A namespace's `limits.changed` events are trimmed like any class no

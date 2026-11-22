@@ -161,6 +161,8 @@ fn s423_a_worker_is_launched_with_its_bindings_settings_and_only_serves_them() {
         size: 1,
         content_type: b"",
         user_metadata: &[],
+        version_seq: 1,
+        version_kind: 1,
     };
     let a = BindingConfigOffer {
         settings_json: br#"{"key_prefix":"in/"}"#.to_vec(),
@@ -470,6 +472,8 @@ fn s34t7_each_call_that_reached_the_worker_is_counted_from_the_brokers_key_and_c
         size: 1,
         content_type: b"",
         user_metadata: &[],
+        version_seq: 1,
+        version_kind: 1,
     };
     let observed = s.observe_on(
         &k,

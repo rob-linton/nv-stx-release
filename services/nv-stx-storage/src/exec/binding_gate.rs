@@ -48,6 +48,8 @@ pub(crate) const PART_READY: u32 = 4;
 pub(crate) const PRE_PUBLISH: u32 = 6;
 /// The `object.committed` hook code (SEAM-16 hook catalogue).
 pub(crate) const OBJECT_COMMITTED: u32 = 8;
+/// (S3.9 slice 5a) The `job.requested` hook code (SEAM-16 hook catalogue, 0x0016).
+pub(crate) const JOB_REQUESTED: u32 = 22;
 /// The `get.admit` hook code (SEAM-16 hook catalogue).
 pub(crate) const GET_ADMIT: u32 = 9;
 
@@ -123,9 +125,20 @@ pub(crate) async fn resolved_plans<M: MetadataAuthority, const N: usize>(
     let read = read?;
     // SEAM-16 INV-EXT-15: the worker's egress namespace is the verified scope's, the one the bindings were read under
     let namespace = scope.namespace_id().map(|n| *n.as_bytes());
+    // (S85) and its state store's tenant and bucket: the same scope's, and the bucket the bindings were read from
+    let tenant = scope.tenant_id().map(|t| *t.as_bytes());
+    let bucket_id = Some(*bucket.as_bytes());
     Ok(hooks.map(|hook| {
         let (plan, b) = plans_of(&read, Serves::Resolved, hook);
-        (plan, b.map(|b| Bound { namespace, ..b }))
+        (
+            plan,
+            b.map(|b| Bound {
+                namespace,
+                tenant,
+                bucket: bucket_id,
+                ..b
+            }),
+        )
     }))
 }
 
@@ -149,6 +162,11 @@ pub(crate) struct Bound {
     /// ([`resolved_plans`]): the worker key's namespace, which scopes the worker's egress grant (SEAM-16 INV-EXT-15).
     /// `None` until a scope names it; the resolver refuses a `None`, never defaults it.
     pub(crate) namespace: Option<[u8; 16]>,
+    /// (S85) The tenant of that same scope, and the bucket the bindings were read from ([`resolved_plans`]): with the
+    /// namespace and the binding, what the binding's state store is scoped to. `None` until a scope names them; the
+    /// resolver then opens no state store, never a defaulted one.
+    pub(crate) tenant: Option<[u8; 16]>,
+    pub(crate) bucket: Option<[u8; 16]>,
 }
 
 impl Bound {
@@ -171,6 +189,8 @@ impl Bound {
             set_generation: 0,
             // the read's scope names it (`resolved_plans`); a binding row never does
             namespace: None,
+            tenant: None,
+            bucket: None,
         })
     }
 }
@@ -183,15 +203,18 @@ impl core::fmt::Debug for Bound {
             .field("set_generation", &self.set_generation)
             .field("release", &self.release)
             .field("namespace", &self.namespace)
+            .field("tenant", &self.tenant)
+            .field("bucket", &self.bucket)
             .field("settings_len", &self.settings.as_ref().map(Vec::len))
             .field("output", &self.output)
             .finish()
     }
 }
 
-/// Part 2: what `bucket`'s records say about delivering one `object.committed` event (module doc), read in the
-/// caller's transaction `t`: `Run` delivers it through this process's provider (`package`), `Empty` consumes it
-/// undelivered, `Refuse` holds it. With the binding it runs under ([`bound_from`]).
+/// Part 2: what `bucket`'s records say about delivering one `object.committed` (`hook` [`OBJECT_COMMITTED`]) or, (S3.9
+/// slice 5a) `job.requested` ([`JOB_REQUESTED`]) event (module doc), read in the caller's transaction `t`: `Run`
+/// delivers it through this process's provider (`package`), `Empty` consumes it undelivered, `Refuse` holds it. With
+/// the binding it runs under ([`bound_from`]): a binding runs a hook only when it subscribes to that very hook.
 ///
 /// # Errors
 /// The read's own failure; the caller holds the event.
@@ -199,8 +222,9 @@ pub(crate) async fn committed_plan_in<T: GuardedTxn>(
     t: &mut T,
     bucket: BucketId,
     package: Option<[u8; 32]>,
+    hook: u32,
 ) -> Result<(Plan, Option<Bound>), MdError> {
-    plan_in(t, bucket, Serves::One(package), OBJECT_COMMITTED).await
+    plan_in(t, bucket, Serves::One(package), hook).await
 }
 
 /// (S4.23 task 5) Part 2 on a resolving host (a product start): the `object.committed` plan of `bucket` over every
@@ -333,6 +357,23 @@ async fn read_bindings<T: GuardedTxn>(
     let full = rows.len() >= usize::try_from(MAX_SCAN_READ).unwrap_or(usize::MAX);
     let bindings = rows.into_iter().map(|(_, v)| v.record).collect();
     Ok(Some((bindings, full, set.record.binding_set_generation)))
+}
+
+/// (S3.9 slice 5) Whether a `job.requested` job of the bucket whose bindings are `page` (`None`: no head row; `(rows,
+/// full)` otherwise) would run under one of this process's bindings (`package`): the feed's own plan for hook
+/// [`JOB_REQUESTED`] is `Run` with its binding named. Any other plan (no records, none subscribed, a full page, a
+/// disabled or foreign-release binding) is no.
+pub(crate) fn requested_runs(
+    page: Option<&(Vec<PluginBinding>, bool)>,
+    package: Option<[u8; 32]>,
+) -> bool {
+    match page {
+        Some((bindings, false)) => matches!(
+            bound_from(JOB_REQUESTED, bindings, Serves::One(package)),
+            (Plan::Run, Some(_))
+        ),
+        _ => false,
+    }
 }
 
 /// The plan of one page of a bucket's bindings (module doc).
@@ -585,6 +626,8 @@ mod tests {
                 output: None,
                 set_generation: 0,
                 namespace: None,
+                tenant: None,
+                bucket: None,
             })
         );
         // a configless binding: no settings (the worker gets `{}`)
@@ -690,6 +733,65 @@ mod tests {
                 None,
                 "{e:?}"
             );
+        }
+    }
+
+    /// (S3.9 slice 5) The job request's 403 rule. ALLOW: one active binding of this release subscribed to
+    /// `job.requested`. DENY: no head row, no binding, a full page, only `put.admit` or `object.committed`
+    /// subscribers, another release, a disabled binding, no release served here.
+    #[test]
+    fn s39_5_a_job_runs_only_under_an_active_job_requested_binding_of_this_release() {
+        let requested = |n: u8, release: [u8; 32]| PluginBinding {
+            subscriptions: vec![Subscription {
+                hook: JOB_REQUESTED,
+                mode: HookMode::Async as i32,
+                required: false,
+                deadline_ms: 0,
+            }],
+            ..gate(n, release, false)
+        };
+        let page = |b: Vec<PluginBinding>, full: bool| Some((b, full));
+        assert!(requested_runs(
+            page(vec![requested(1, DEV)], false).as_ref(),
+            Some(DEV)
+        ));
+        for (p, package, why) in [
+            (None, Some(DEV), "no head row"),
+            (page(vec![], false), Some(DEV), "no binding"),
+            (
+                page(vec![requested(1, DEV)], true),
+                Some(DEV),
+                "a full page",
+            ),
+            (
+                page(vec![gate(1, DEV, false), observer(2)], false),
+                Some(DEV),
+                "no job.requested subscriber",
+            ),
+            (
+                page(vec![requested(1, OTHER)], false),
+                Some(DEV),
+                "another release",
+            ),
+            (
+                page(vec![requested(1, DEV)], false),
+                None,
+                "no release here",
+            ),
+            (
+                page(
+                    vec![state(
+                        requested(1, DEV),
+                        (DesiredState::Disabled, DisableMode::Cancel as i32),
+                        (EffectiveState::Disabled, 0),
+                    )],
+                    false,
+                ),
+                Some(DEV),
+                "a disabled binding",
+            ),
+        ] {
+            assert!(!requested_runs(p.as_ref(), package), "{why}");
         }
     }
 }

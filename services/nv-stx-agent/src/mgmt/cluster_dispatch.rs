@@ -23,6 +23,9 @@
 //!   (S4.2-B) `PATCH /v1/tenants/{tenant_id}/limits` is the one tenant row a system principal acts on: the chain is
 //!   `[the path's tenant]`, after storage's System `ALLOW` for `mgmt:tenants.limits.update`, field 9's actor scope the
 //!   system's; a tenant-home principal on it is `AUZ_DENIED` before anything is sent.
+//!   (S4.20 P1b-3c1) `GET /v1/tenants/{tenant_id}/billing/usage?namespace_id=…` is the one tenant row whose chain is
+//!   `[the path's tenant, the query's namespace]` (records.read's ROUTE origin needs exactly that chain); its other
+//!   query words ride as field 7 ([`billing_usage_target`]).
 //!   (S4.2-C) `POST /v1/system/role-bindings` takes a system principal only: the chain `[System(the session's
 //!   cluster)]`, field 9's actor scope the system's, no storage pre-check (CP-019 decides the grant in its own
 //!   transaction, [`system`]); a tenant-home principal on it is `AUZ_DENIED` with nothing sent.
@@ -196,12 +199,16 @@ pub(crate) fn repository_key_ok(key: &str) -> bool {
 /// dispatch's byte for byte (else a protocol violation, the session closed); the request is `backup.repository.get`
 /// (else a violation); its body names a 32-hex `dest_id`, a `RepositoryId` and a key of §3.10.1's shape (else
 /// `ERR_MALFORMED_MESSAGE`, nothing sent). `None` when it may be relayed.
+/// Whether the nested request `body` carries `own_chain`, the open dispatch's verified target chain, byte for byte.
+fn same_chain(body: &[u8], own_chain: &[Vec<u8>]) -> bool {
+    dispatch::target_chain_fields(body).is_ok_and(|c| {
+        c.len() == own_chain.len() && c.iter().zip(own_chain).all(|(a, b)| *a == b.as_slice())
+    })
+}
+
 fn repository_get_refusal(body: &[u8], own_chain: &[Vec<u8>]) -> Option<NestedAnswer> {
     // the B3a inner-hop ruling: target_chain must equal the outer's byte for byte
-    let same_chain = dispatch::target_chain_fields(body).is_ok_and(|c| {
-        c.len() == own_chain.len() && c.iter().zip(own_chain).all(|(a, b)| *a == b.as_slice())
-    });
-    if !same_chain {
+    if !same_chain(body, own_chain) {
         tracing::warn!("cluster dispatch: a repository read for another target; session closed");
         return Some(NestedAnswer::Violation(
             "a nested repository read for another target",
@@ -337,7 +344,8 @@ pub(crate) struct RouteInput<'a> {
     /// The body.
     pub(crate) body: &'a [u8],
     /// (S5.8 slice 1 part H) The request target's query string, without its `?`; read only by a System row
-    /// ([`system`]), whose query schema checks it.
+    /// ([`system`]), whose query schema checks it, and (S4.20 P1b-3c1) the billing usage read
+    /// ([`OP_TENANT_BILLING_USAGE_GET`]).
     pub(crate) query: Option<&'a str>,
 }
 
@@ -555,9 +563,20 @@ impl ClusterDispatch {
             if repository_get && let Some(answer) = repository_get_refusal(n.body, &own_chain) {
                 return answer;
             }
-            // nv-stx's CP-005 verify-ids ruling, condition 3: inside a verify the scope is the one policy read (and
-            // 0x0102); that read exists nowhere else. (S4.18 T2-1d-3b) The backup routes bind their own inner
-            // operation the same way. Anything else broke the method's contract: nothing is relayed
+            // SEAM-17 INV-MGT-08: (S4.20 P1b-3b; SEAM-03 owner nv-stx5's C5) a routed metadata.dispatch carries the open
+            // dispatch's verified target chain byte for byte, as repository.get does: a handler never names another
+            // tenant or namespace than the route's. A host tick is exempt (its own relay, provider_tick.rs: the tick
+            // has no chain and storage checks its served set)
+            if !repository_get && !same_chain(n.body, &own_chain) {
+                tracing::warn!(
+                    "cluster dispatch: a metadata.dispatch for another target; session closed"
+                );
+                return NestedAnswer::Violation("a nested metadata.dispatch for another target");
+            }
+            // nv-stx's CP-005 verify-ids ruling, condition 3 (S4.18 B5): inside a verify or a policy get the scope is
+            // the one policy read (and, in a verify only, 0x0102); that read exists nowhere else. (S4.18 T2-1d-3b) The
+            // backup routes bind their own inner operation the same way. Anything else broke the method's contract:
+            // nothing is relayed
             if !repository_get {
                 let op_ok = dispatch::decode_request(n.body)
                     .is_ok_and(|r| nested_metadata_op_ok(role, &outer_operation, &r.operation));
@@ -829,6 +848,7 @@ pub(crate) fn outer_request_acting(
     let Audience::ClusterMgmt(cluster) = session.audience else {
         return Err(Refused::Code(auz::AUZ_DENIED));
     };
+    let mut query = Vec::new();
     let (target_chain, path_params, actor_scope, body) = if membership {
         let (chain, body) = membership_target(session, &cluster, input)?;
         (chain, Vec::new(), ActorScope::System, body)
@@ -859,7 +879,13 @@ pub(crate) fn outer_request_acting(
             );
             return Err(Refused::Code(auz::AUZ_DENIED));
         }
-        let (chain, path_params) = tenant_target(session, input)?;
+        let (chain, path_params) = if input.row.operation.0 == OP_TENANT_BILLING_USAGE_GET {
+            let (chain, rest) = billing_usage_target(session, input)?;
+            query = rest;
+            (chain, Vec::new())
+        } else {
+            tenant_target(session, input)?
+        };
         (
             chain,
             path_params,
@@ -925,9 +951,83 @@ pub(crate) fn outer_request_acting(
         // S4.14: the KMS hop rides only on the key routes' own handler (keys_dispatch), never on a generic dispatch
         kms_admin: None,
         // S5.8 slice 1: no tenant, namespace or membership row takes a query (only a System row fills one, in
-        // [`system`])
-        query: Vec::new(),
+        // [`system`]); (S4.20 P1b-3c1) except the billing usage read, whose words past `namespace_id` CP-023 checks
+        query,
     })
+}
+
+/// (S4.20 P1b-3c1) `GET /v1/tenants/{tenant_id}/billing/usage?namespace_id=…` (CP-023's `usage_route::OPERATION`).
+pub(crate) const OP_TENANT_BILLING_USAGE_GET: &str = "tenants.billing.usage.get";
+/// The billing usage read's query word that names the chain's namespace.
+const QUERY_NAMESPACE_ID: &str = "namespace_id";
+
+/// (S4.20 P1b-3c1; SEAM-03 owner nv-stx5's C5, the SEAM-17 co-owner's condition 7) The billing usage read's target
+/// chain, exactly `[tenant, namespace]`: the tenant is the path's, only when it is the session's home tenant (a
+/// foreign, unparseable or system one is `AUZ_DENIED`, as the limits read), the namespace the `namespace_id` query
+/// word's. The other query words ride as field 7, in request order, for CP-023 to check against the row's schema.
+///
+/// # Errors
+/// `AUZ_DENIED` (above); `MGT_FIELD_INVALID` naming the query for a missing or repeated `namespace_id`, a word that is
+/// not `name=value` or more words than field 7 holds; the concealed not-found for a `namespace_id` that does not parse
+/// (a namespace of another tenant is storage's concealed not-found).
+fn billing_usage_target(
+    session: &VerifiedClusterSession,
+    input: &RouteInput<'_>,
+) -> Result<(Vec<ScopeRef>, Vec<dispatch::PathParam>), Refused> {
+    let PrincipalHome::Tenant(tenant) = session.principal_home else {
+        tracing::info!("cluster dispatch: a system principal on the billing usage read; refused");
+        return Err(Refused::Code(auz::AUZ_DENIED));
+    };
+    // SEAM-03 INV-MD-02: only the caller's own home tenant; any other tenant ID is never a hint that it exists
+    let [("tenant_id", t)] = input.params else {
+        return Err(Refused::Code(err::ERR_FEATURE_PLANNED));
+    };
+    if TenantId::parse_text(t).ok() != Some(tenant) {
+        tracing::info!("cluster dispatch: the billing usage read for another tenant; refused");
+        return Err(Refused::Code(auz::AUZ_DENIED));
+    }
+    let invalid = || Refused::Field(dispatch::ParamsField::Query.path());
+    let mut namespace = None;
+    let mut rest = Vec::new();
+    for seg in input
+        .query
+        .filter(|q| !q.is_empty())
+        .into_iter()
+        .flat_map(|q| q.split('&'))
+    {
+        let (name, value) = seg.split_once('=').ok_or_else(invalid)?;
+        if name == QUERY_NAMESPACE_ID {
+            if namespace.replace(value).is_some() {
+                return Err(invalid());
+            }
+            continue;
+        }
+        // never more than field 7's bound is collected, whatever the query holds
+        if rest.len() >= dispatch::MAX_PARAMS {
+            return Err(invalid());
+        }
+        rest.push(dispatch::PathParam {
+            name: name.to_owned(),
+            value: value.to_owned(),
+        });
+    }
+    let ns = namespace.ok_or_else(invalid)?;
+    let ns =
+        NamespaceId::parse_text(ns).map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+    dispatch::check_params(&[], &rest).map_err(|f| Refused::Field(f.path()))?;
+    Ok((
+        vec![
+            ScopeRef {
+                kind: ScopeKind::Tenant as i32,
+                id: tenant.as_bytes().to_vec(),
+            },
+            ScopeRef {
+                kind: ScopeKind::Namespace as i32,
+                id: ns.as_bytes().to_vec(),
+            },
+        ],
+        rest,
+    ))
 }
 
 /// The declare row's registry operation.

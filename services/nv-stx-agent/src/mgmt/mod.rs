@@ -102,6 +102,8 @@ pub(crate) mod operations;
 pub(crate) mod package;
 pub(crate) mod package_audit;
 // S1.18 slice 1: the CP-023 provider supervisor behind the services list
+// S4.20 P1b-2b: the host-driven provider tick (scheduler, grant, relay)
+pub(crate) mod provider_tick;
 pub(crate) mod providers;
 // S1.18 wiring: the start-time product realm confirm that attaches cluster_login's ProductLogin
 pub(crate) mod realm_confirm;

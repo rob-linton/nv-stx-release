@@ -319,6 +319,26 @@ fn s36u_the_allow_arms_admit_only_the_grants_actor_and_binding() {
         .unwrap();
 }
 
+/// (S8.5 merge, XO 21 Nov 2026) Both purposes keep their System allow in the one `PurposeFacts::IngressWrite` slot,
+/// so each accessor answers for its own purpose only. DENY: a `PrincipalAdmin` (tenant-user) scope's facts never
+/// satisfy `ingress_write()`, and an `IngressGroupsWrite` scope's never satisfy `tenant_user_allow()`. ALLOW: each
+/// scope's own accessor returns its facts.
+#[test]
+fn s85_purpose_facts_never_answer_across_purposes() {
+    let user = user_scope(4);
+    assert_eq!(user.tenant_user_allow(), Some(&allow()), "ALLOW: its own");
+    assert!(
+        user.ingress_write().is_none(),
+        "DENY: tenant-user facts are not an ingress-group write's"
+    );
+    let write = scope(ScopePurpose::IngressGroupsWrite, 2);
+    assert!(write.ingress_write().is_some(), "ALLOW: its own");
+    assert!(
+        write.tenant_user_allow().is_none(),
+        "DENY: ingress-group write facts are not a tenant-user allow"
+    );
+}
+
 /// An AdminIdempotency `0x0B` key written out from its layout: `scope`'s administrative header, the family byte, the
 /// actor, then `tail` (the escaped `idem_key`).
 fn idem_at(scope: AdminScope, actor: [u8; 16], tail: &[u8]) -> Vec<u8> {

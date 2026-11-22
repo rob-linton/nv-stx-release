@@ -40,7 +40,7 @@ impl BaseUnit {
 
 /// An exact signed quantity in a meter's base unit. 1 EiB held for a year is about 2^95 byte-ms, so i128 does not
 /// overflow for a bounded period; every operation is still checked (`BIL_ARITHMETIC_OVERFLOW`).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 pub struct Quantity(pub i128);
 
 impl Quantity {
@@ -60,5 +60,30 @@ impl Quantity {
             .checked_sub(o.0)
             .map(Quantity)
             .ok_or(BilError::ArithmeticOverflow)
+    }
+
+    /// The canonical exact integer form: `0`, or an optional `-` and digits without a leading zero (SEAM-25 INV-BIL-36's
+    /// exact-string rule, which the ledger records also use for their i128 quantities).
+    #[must_use]
+    pub fn canonical(self) -> String {
+        self.0.to_string()
+    }
+
+    /// Parses [`Self::canonical`]'s form and nothing else.
+    ///
+    /// # Errors
+    /// `BIL_NUMBER_FORM` for any other spelling (`+`, `-0`, a leading zero, a space, an exponent, a decimal point, the
+    /// empty string); `BIL_ARITHMETIC_OVERFLOW` for a canonical integer outside i128.
+    pub fn parse_canonical(s: &str) -> Result<Quantity, BilError> {
+        let digits = s.strip_prefix('-').unwrap_or(s);
+        let canonical = !digits.is_empty()
+            && digits.bytes().all(|c| c.is_ascii_digit())
+            && (digits == "0" && digits.len() == s.len() || !digits.starts_with('0'));
+        if !canonical {
+            return Err(BilError::NumberForm);
+        }
+        s.parse::<i128>()
+            .map(Quantity)
+            .map_err(|_| BilError::ArithmeticOverflow)
     }
 }

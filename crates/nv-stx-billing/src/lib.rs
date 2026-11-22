@@ -6,7 +6,8 @@
 //! ([`meter`], [`quantity`], `meters.v1.toml`), request classes ([`request_class`]) and the ledger identity
 //! ([`family`], `families.v1.toml`) and the evidence identity ([`evidence`], `metering-evidence.v1.proto`). WP-D3-20
 //! task 1 adds the producer counter table ([`producer`], §3.9) and the checkpoint position classifier ([`ledger`],
-//! §3.11).
+//! §3.11); task 2 adds the intake ledger record bodies ([`records`], §3.24) and the pure intake planner
+//! ([`ledger::plan_batch`], §3.11).
 #![forbid(unsafe_code)]
 // Parsers of untrusted bytes must not panic (SEAM-01 §3.11).
 #![deny(
@@ -29,6 +30,7 @@ pub mod money;
 pub mod producer;
 pub mod quantity;
 pub mod rating_id;
+pub mod records;
 pub mod request_class;
 
 pub use meter::{MeterId, MeterOrdinal};

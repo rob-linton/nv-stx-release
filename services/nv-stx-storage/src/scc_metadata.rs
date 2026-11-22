@@ -453,6 +453,45 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             membership::OP_MEMBERSHIP_REMOVE,
         ),
+        // S4.20 P1b-1 (nv-stx6's (2)-(3), nv-stx5's A1-A3, B1-B6): the generic provider operations; which consumer and
+        // which families are the provider's is `provider_records`' static tables, then the kernel's mint
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            provider_records::OP_CONSUMER_READ,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            provider_records::OP_CONSUMER_ACK,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            provider_records::OP_RECORDS_COMMIT,
+        ),
+        // S4.20 P1b-2a (nv-stx5's C1-C3, nv-stx6's (A)): the served namespaces of cp-023's pinned consumer, from the
+        // start's registration only (no store read)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            provider_records::OP_CONSUMER_NAMESPACES,
+        ),
+        // S4.20 P1b-3a (nv-stx5's C1-C6): cp-023's reads of its own rows; which families is `provider_records::READS`,
+        // by (provider, caller), then the kernel's purpose-50 mint
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            provider_records::OP_RECORDS_READ,
+        ),
+        // S3.9 slice 5 (SEAM-17 yes of nv-stx and nv-stx3, 18 November 2026): a namespace's job request; a dev-gate
+        // build only (the kernel's read acceptance)
+        #[cfg(all(feature = "dev-gate", feature = "data-path"))]
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            job_request::OP_JOB_CREATE,
+        ),
         // (S4.18 T5-1) the owner's export open and its state read, relayed by CP-005 only, each inside its own route
         // (`dispatch::BOUND_INNER_OPERATIONS`)
         (
@@ -1127,10 +1166,17 @@ pub(crate) struct ProductHandler {
     /// (S4.18 B3a) The host's admitted authorization providers for the repository read's decision.
     #[cfg(feature = "backup-loopback")]
     authz: Option<nv_stx_cp_019_tikv_metadata::lb_adapter::AuthzProviders>,
+    /// (S3.9 slice 5) The job request's switch, release and output grant; the default serves none
+    /// (`ERR_FEATURE_DISABLED`).
+    #[cfg(all(feature = "dev-gate", feature = "data-path"))]
+    jobs: job_request::JobsPort,
     /// (S1.18 wiring) The payload digest of the bootstrap statement the product start verified
     /// (`product_start::Checked::digest`), the only source of `internal.auz.realm_confirm`'s realm ID; `None`: no
     /// statement, and every realm confirm is refused.
     statement_digest: Option<[u8; 32]>,
+    /// (S4.20 P1b-2a) The namespaces this node serves now with `cp023.metering` registered by its start
+    /// ([`consumer_register`]); none until the start hands them over.
+    served: Arc<provider_records::ServedNamespaces>,
     /// (S4.19 T3) The exec host's effective metering switch ([`crate::exec::serve::ExecHost::metering`]); `None` (never
     /// handed over) or `Enabled` refuses every bucket ownership transfer (fail closed).
     metering: Option<nv_stx_kernel::resources::metering::Metering>,
@@ -1152,7 +1198,7 @@ pub(crate) struct ProductHandler {
 
 /// The live view one grant is minted under: this instance's admission as verified for this request (`None`: refused),
 /// and the one namespace's values as CP-019 read them (`None`: unknown, another tenant's or not `Active`).
-struct ProfileLive {
+pub(crate) struct ProfileLive {
     local: nv_stx_kernel::authority::LocalService,
     admission: Option<nv_stx_types::context::AdmissionRef>,
     scope: nv_stx_types::NamespaceScope,
@@ -1608,7 +1654,12 @@ impl ProductHandler {
             repository: None,
             #[cfg(feature = "backup-loopback")]
             authz: None,
+            #[cfg(all(feature = "dev-gate", feature = "data-path"))]
+            jobs: job_request::JobsPort::default(),
             statement_digest: None,
+            served: Arc::new(provider_records::ServedNamespaces::none(
+                crate::exec::metering_consumer::CONSUMER,
+            )),
             metering: None,
             rewrap: None,
             backups: None,
@@ -1616,6 +1667,22 @@ impl ProductHandler {
             system_root: crate::first_tenant::SystemRootCache::default(),
             sealer: None,
         }
+    }
+
+    /// (S4.20 P1b-2a) This handler serving `served`, the start's registered namespaces (SEAM-19 owner nv-stx's
+    /// condition (5): the one set the 0x0101 operations answer from).
+    #[must_use]
+    pub(crate) fn with_served(mut self, served: provider_records::ServedNamespaces) -> Self {
+        self.served = Arc::new(served);
+        self
+    }
+
+    /// (S3.9 slice 5) This handler serving `metadata.namespace_job.create` with `port`.
+    #[cfg(all(feature = "dev-gate", feature = "data-path"))]
+    #[must_use]
+    pub(crate) fn with_jobs(mut self, port: job_request::JobsPort) -> Self {
+        self.jobs = port;
+        self
     }
 
     /// (S4.19 T3) The exec host's effective metering switch, read by the bucket ownership transfer.
@@ -1747,40 +1814,13 @@ impl ProductHandler {
     /// The registered code to answer: the namespace read failed (`ERR_DEPENDENCY_UNAVAILABLE`, retryable). WP-D3-17 L2b
     /// (q122): a stale or unread revocation feed is an alert, never a refusal, so it no longer answers here.
     fn live(&self, scope: nv_stx_types::NamespaceScope) -> Result<ProfileLive, ErrorCode> {
-        // SEAM-13 INV-ID-09: expired, revoked or invalid: the kernel refuses the grant (concealed)
-        let admission = self.own.admitted_now().ok();
-        let facts = self
-            .rt
-            .block_on(nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::read_exec_facts(
-                &self.authority,
-                &self.stand_ins,
-                &scope,
-                None,
-            ))
-            .map_err(|e| {
-                tracing::warn!(code = %e.code(), "SCC profile update: the namespace view was not read");
-                err::ERR_DEPENDENCY_UNAVAILABLE
-            })?;
-        let namespace = facts
-            .namespace
-            .map(|v| nv_stx_kernel::authority::LiveNamespace {
-                profile: nv_stx_types::profile::NamespaceProfileRef {
-                    profile_id: v.profile_id,
-                    profile_version: v.profile_version,
-                    trust_class: v.trust_class,
-                },
-                policy_generation: v.policy_generation,
-                storage_format: nv_stx_types::context::StorageFormatVersion(
-                    v.storage_format_version.get(),
-                ),
-                namespace_epoch: v.namespace_epoch,
-            });
-        Ok(ProfileLive {
-            local: self.local,
-            admission,
+        self.rt.block_on(live_view(
+            &self.authority,
+            &self.stand_ins,
+            &self.own,
+            self.local,
             scope,
-            namespace,
-        })
+        ))
     }
 
     fn update(&self, id: &[u8; 16], request: &DispatchRequest) -> DispatchResponse {
@@ -2029,6 +2069,95 @@ impl crate::scc_issue::IssueDeps for ProductHandler {
     }
 }
 
+/// The live view for `scope`, read now: this instance's admission as verified now (`None`: refused) and the namespace's
+/// values as CP-019 reads them (`None`: unknown, another tenant's or not `Active`). [`ProductHandler::live`]'s, and (S4.20
+/// P1b-2a) the product start's registration's.
+///
+/// # Errors
+/// The registered code to answer: the namespace read failed (`ERR_DEPENDENCY_UNAVAILABLE`, retryable). WP-D3-17 L2b
+/// (q122): a stale or unread revocation feed is an alert, never a refusal, so it no longer answers here.
+pub(crate) async fn live_view(
+    authority: &crate::meta_serve::SharedAuthority,
+    stand_ins: &nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns,
+    own: &crate::acceptor::OwnAdmission,
+    local: nv_stx_kernel::authority::LocalService,
+    scope: nv_stx_types::NamespaceScope,
+) -> Result<ProfileLive, ErrorCode> {
+    // SEAM-13 INV-ID-09: expired, revoked or invalid: the kernel refuses the grant (concealed)
+    let admission = own.admitted_now().ok();
+    let facts = nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::read_exec_facts(
+        authority, stand_ins, &scope, None,
+    )
+    .await
+    .map_err(|e| {
+        tracing::warn!(code = %e.code(), "SCC profile update: the namespace view was not read");
+        err::ERR_DEPENDENCY_UNAVAILABLE
+    })?;
+    let namespace = facts
+        .namespace
+        .map(|v| nv_stx_kernel::authority::LiveNamespace {
+            profile: nv_stx_types::profile::NamespaceProfileRef {
+                profile_id: v.profile_id,
+                profile_version: v.profile_version,
+                trust_class: v.trust_class,
+            },
+            policy_generation: v.policy_generation,
+            storage_format: nv_stx_types::context::StorageFormatVersion(
+                v.storage_format_version.get(),
+            ),
+            namespace_epoch: v.namespace_epoch,
+        });
+    Ok(ProfileLive {
+        local,
+        admission,
+        scope,
+        namespace,
+    })
+}
+
+// (S4.20 P1b-1) the generic provider operations' store, live view and commit identity
+impl provider_records::ProviderOpsDeps for ProductHandler {
+    type Authority = nv_stx_cp_019_tikv_metadata::authority::TikvAuthority;
+    type Live = ProfileLive;
+    fn authority(&self) -> &Self::Authority {
+        self.authority.authority()
+    }
+    fn local(&self) -> &nv_stx_kernel::authority::LocalService {
+        &self.local
+    }
+    fn live(&self, scope: nv_stx_types::NamespaceScope) -> Result<ProfileLive, ErrorCode> {
+        ProductHandler::live(self, scope)
+    }
+    fn commit_id(&self) -> Result<nv_stx_types::id::CommitId, ErrorCode> {
+        use crate::exec::entropy::OsEntropy;
+        use nv_stx_kernel::ids::{self, Storage};
+        // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
+        ids::mint::<Storage, nv_stx_types::id::CommitKind>(&mut OsEntropy::new())
+            .map_err(|_| err::ERR_INTERNAL)
+    }
+    fn block_on<F: std::future::Future>(&self, f: F) -> F::Output {
+        self.rt.block_on(f)
+    }
+    fn served(&self) -> &provider_records::ServedNamespaces {
+        &self.served
+    }
+    fn trusted_now(
+        &self,
+    ) -> Result<
+        (
+            nv_stx_locks::time::QualifiedNow,
+            nv_stx_locks::time::TimeQuality,
+        ),
+        nv_stx_locks::time::TimeUnavailable,
+    > {
+        // SEAM-06 INV-LK-51: (nv-stx8's Q5 (e)) the T2 Evaluator's qualified time, never the kernel or system clock
+        self.time.now()
+    }
+    fn development(&self) -> bool {
+        crate::node_mode::at_start().development_epoch_active()
+    }
+}
+
 // (S4.21) the one ID a session revoke mints: its commit's self-mark, from the OS entropy source
 impl crate::scc_issue::RevokeDeps for ProductHandler {
     fn mint_revoke_commit(&self) -> Option<nv_stx_types::id::CommitId> {
@@ -2109,6 +2238,8 @@ impl MetadataHandler for ProductHandler {
             dispatch::OPERATION_RESTORE_ABORT => self.restore_abort(&id, request),
             #[cfg(feature = "backup-loopback")]
             dispatch::OPERATION_REPOSITORY_GET => self.repository_get(&id, request),
+            #[cfg(all(feature = "dev-gate", feature = "data-path"))]
+            job_request::OP_JOB_CREATE => self.job_request(&id, request),
             limits::OP_TENANT_LIMITS_GET | limits::OP_NAMESPACE_LIMITS_GET => {
                 self.limits_get(&id, request)
             }
@@ -2230,6 +2361,35 @@ impl MetadataHandler for ProductHandler {
             membership::OP_MEMBERSHIP_REMOVE => {
                 self.membership_declare(AdminOp::Remove, &id, request)
             }
+            // S4.20 P1b-1: admitted for CP-023 only (`allowed`), then its tables and the kernel's mint
+            provider_records::OP_CONSUMER_READ => provider_records::answer_read(
+                self,
+                origin,
+                &id,
+                request,
+                nv_stx_kernel_clock::read(),
+            ),
+            provider_records::OP_CONSUMER_ACK | provider_records::OP_RECORDS_COMMIT => {
+                provider_records::answer_commit(
+                    self,
+                    origin,
+                    &id,
+                    request,
+                    nv_stx_kernel_clock::read(),
+                )
+            }
+            // S4.20 P1b-2a: admitted for CP-023 only (`allowed`); the start's served set, no store read
+            provider_records::OP_CONSUMER_NAMESPACES => {
+                provider_records::answer_namespaces(&self.served, origin, &id, request)
+            }
+            // S4.20 P1b-3a: admitted for CP-023 only (`allowed`), then its (provider, caller) table and the kernel's mint
+            provider_records::OP_RECORDS_READ => provider_records::answer_records_read(
+                self,
+                origin,
+                &id,
+                request,
+                nv_stx_kernel_clock::read(),
+            ),
             // (S1.18 step 4) admitted only under the Authorization role for the host origin (`scc_session::allowed`)
             crate::scc_session::OP_SESSION_RESOLVE => {
                 crate::scc_session::answer(self, origin, &id, request)
@@ -2418,6 +2578,9 @@ mod plugin_binding;
 pub(crate) mod policy_get;
 #[cfg(feature = "backup-loopback")]
 pub(crate) mod repository_get;
+// S3.9 slice 5: a namespace's job request (the user-callable job.requested entry)
+#[cfg(all(feature = "dev-gate", feature = "data-path"))]
+pub(crate) mod job_request;
 // S4.18 T4-1c: `metadata.restore.create`, `.get` and `.abort`, behind `N/restores`
 pub(crate) mod restores;
 mod tenant_installation;
@@ -2464,6 +2627,11 @@ pub(crate) mod tenant_user_credential;
 pub(crate) mod tenant_user_credential_revoke;
 // S6.23 M9-2: the cluster membership read and declare
 mod membership;
+// S4.20 P1b-1: the generic provider operations (consumer read and ack, provider-owned records commit); crate-visible
+// since P1b-3c2 for the trim-after-ack and intake end-to-end tests (`provider_records::mem_ops`)
+pub(crate) mod provider_records;
+// S4.20 P1b-2a: the product start's registration of the pinned outbox consumer (purpose 49)
+pub(crate) mod consumer_register;
 // test-clock slice (a): the production re-entry's test-clock frontier inspect and discard
 mod test_clock_frontier;
 // (SEAM-06 §3.15.5) the trusted-time policy's read and change
