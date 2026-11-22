@@ -4758,6 +4758,137 @@ mod bed_rerun {
                     assert!(pr.below_policy, "the receipt says below policy");
                 }
 
+                /// S4.32 S5 part 3 (XO, item 1 (a)) START LEVEL: the start's own wiring (`serve::copier_binding`, the
+                /// function `wire_copier` calls before READY) over a bed config parsed by this build's parser that labels
+                /// three servers (this node `srv-a`, `[[storage_peers]]` B on `srv-b` and C on `srv-c`, at their real
+                /// `storage.rpc` addresses), this node's `ProcessCtx` from its loaded product identity (its
+                /// `dial_identity`), and the C4 admitted set; the egress policy is the test's loopback allowance (the
+                /// start's `ProductionPolicy` refuses loopback; MINOR-LOG 22 Nov). A C3 PUT through the real
+                /// `route_put_with`, its W1 pin reading the wired `BedServers`, is ACKNOWLEDGED through the wired copier
+                /// over the real dial and acceptors: its ProtectionReceipt has 3 slots on 3 nodes, each peer's at its own
+                /// location (the target-chosen marker), and the published entry names the same 3 nodes.
+                #[cfg(feature = "bed-config-source")]
+                #[test]
+                fn s432_s5_the_start_wiring_acks_c3_through_the_wired_copier() {
+                    use crate::acceptor::peer_admitted::PeerAdmittedSet;
+                    use crate::acceptor::product_tests::storage_peer_tests::copier_dial_tests::{
+                        bed_config, loopback_policy, start_peers,
+                    };
+                    let rt = mt();
+                    // the coordinator's six real pools (node COORD), no in-process peer
+                    let w = world_with("start", &[], &rt, true);
+                    let sp = start_peers("s5-start", COORD, &[B, C], &rt);
+                    let labels: Vec<(NodeId, std::net::SocketAddr, &str)> = sp
+                        .peers
+                        .iter()
+                        .zip(["srv-b", "srv-c"])
+                        .map(|((n, a, _), l)| (*n, *a, l))
+                        .collect();
+                    let cfg = bed_config("s5-start", Some("srv-a"), &labels);
+                    let admitted = Arc::new(PeerAdmittedSet::new([id(B), id(C)]));
+                    let bed = crate::serve::copier_binding(
+                        &cfg,
+                        Some(COORD),
+                        Some(sp.instance),
+                        &sp.ctx,
+                        Some(&admitted),
+                        loopback_policy(),
+                    )
+                    .expect("the start wires")
+                    .expect("three labelled servers bind");
+                    // as the PUT arm does before its W1 pin
+                    let own: Vec<[u8; 16]> = (0..6u8).map(|i| [0x90 + i; 16]).collect();
+                    bed.note_own_pools(&own);
+                    let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                    let body = ec_plain_body(1000, 0x57A);
+                    let (r, md) = put_via(&rt, &w, &body, &*bed, ack);
+                    r.expect("C3 acknowledged through the wired copier");
+                    let pr = bed
+                        .copier()
+                        .expect("the start set the copier")
+                        .last_receipt()
+                        .expect("its ProtectionReceipt");
+                    assert_eq!(pr.case, nv_stx_topology::layout::Case::C3, "{pr:?}");
+                    assert!(!pr.below_policy);
+                    assert_eq!(pr.slots.len(), 3, "3 slots");
+                    let nodes: std::collections::BTreeSet<_> =
+                        pr.slots.iter().map(|s| *s.node.as_bytes()).collect();
+                    assert_eq!(nodes, [COORD, B, C].into_iter().collect(), "on 3 nodes");
+                    assert!(
+                        pr.slots.windows(2).all(|p| p[0].digest == p[1].digest),
+                        "every slot holds the same records"
+                    );
+                    for (n, _, h) in &sp.peers {
+                        let slot = pr.slots.iter().find(|s| s.node == *n).unwrap();
+                        assert_eq!(
+                            (slot.pool, slot.allocation),
+                            (h.pool, h.alloc),
+                            "its own location"
+                        );
+                    }
+                    let e = &md.mem.rows_of::<RecordDirectoryEntry>()[0];
+                    let want: std::collections::BTreeSet<Vec<u8>> =
+                        [COORD, B, C].iter().map(|n| n.to_vec()).collect();
+                    assert_eq!(
+                        nodes_of(e),
+                        want,
+                        "the published entry names the same 3 nodes"
+                    );
+                }
+
+                /// S4.32 S5 part 3 (XO, item 1 (b)) in a production build (no `bed-config-source`): the exec host's
+                /// W1 source cell is set only by the bed-only `set_cross_server` (`serve::wire_copier`, bed-only), so
+                /// the PUT arm passes `cross_server: None`, and the PUT takes main's path: acknowledged with one
+                /// placement, on this node; no peer is staged and the copier writes nothing, though the cluster would
+                /// resolve C3 for a bound view. Its binary half is `storage_start`'s
+                /// `s432_s5_a_production_build_boots_with_copies_off`.
+                #[cfg(not(feature = "bed-config-source"))]
+                #[test]
+                fn s432_s5_a_production_put_takes_mains_path_with_no_w1_source() {
+                    let rt = mt();
+                    let w = world("prod", &[B, C], &rt);
+                    let bound = w
+                        .cluster
+                        .view()
+                        .unwrap()
+                        .resolve(nv_stx_types::id::CommitId::from_bytes([0xC3; 16]).unwrap())
+                        .unwrap();
+                    assert!(
+                        bound.bound_copies(),
+                        "harness: a bound view would copy (C3)"
+                    );
+                    let body = ec_plain_body(1000, 0x9D0);
+                    let (r, md) = ec_plain_route_put_crossed(
+                        &rt,
+                        &body,
+                        RECORD_PATH,
+                        None,
+                        |a| {
+                            let (store, scope, _ec, stripe, _n) =
+                                route_wiring_any(&w.bed, &a.ctx, a.placement, None);
+                            Wiring {
+                                store,
+                                scope,
+                                stripe: Some(stripe),
+                                ec: None,
+                            }
+                        },
+                        None,
+                    );
+                    r.expect("acknowledged on main's path");
+                    let e = &md.mem.rows_of::<RecordDirectoryEntry>()[0];
+                    let want: std::collections::BTreeSet<Vec<u8>> =
+                        [COORD.to_vec()].into_iter().collect();
+                    assert_eq!(nodes_of(e), want, "one placement, on this node");
+                    for h in &w.holders {
+                        assert_eq!(h.staged_bytes(), 0, "no peer staged");
+                    }
+                    assert!(
+                        w.cluster.copier.as_ref().unwrap().last_receipt().is_none(),
+                        "the copier wrote nothing"
+                    );
+                }
+
                 /// S4.32 S5 part 3 (items 2, 3 and 5) END TO END on a bed build: the W1 view comes from the bed's
                 /// `server` labels (`BedServers`: this node and two peers on three labelled servers, both admitted by
                 /// the 0x22-fed set), the copier stages with the live target-chosen allocations, and the refusal is
