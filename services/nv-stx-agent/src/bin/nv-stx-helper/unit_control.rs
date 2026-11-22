@@ -71,9 +71,10 @@
 //!    `nvpv/1` socket; on `Stop`, `systemctl stop` of it between the `nvpv/1` socket and the service (skipped when its
 //!    unit file was never written). A request naming the management socket itself is refused by the unit rule. A
 //!    role unit's `Start` or `Restart` of a row of the compiled `ROLE_TMPFILES` (storage, lb; nv-stx3's SEAM-19 ruling
-//!    Q4, EX-D0-08 PR 2) first re-checks the admitted release's installed `share/tmpfiles.d/nv-stx-role.conf` with the
-//!    InstallRelease validator and runs `/usr/bin/systemd-tmpfiles --create <that file>` (a release without one
-//!    applies nothing); a refused fragment or a failed run refuses the launch before anything else is written. It then
+//!    Q4, EX-D0-08 PR 2) first re-checks the admitted release's installed `share/tmpfiles.d/nv-stx-role.conf` against
+//!    the entry of that release's pinned manifest and with the InstallRelease validator and runs
+//!    `/usr/bin/systemd-tmpfiles --create <that file>` (a release whose manifest lists none applies nothing); a refused
+//!    fragment or a failed run refuses the launch before anything else is written. It then
 //!    writes the token to [`LAUNCH_DIR`]`/<unit>.env` (root 0600 in a root 0700
 //!    directory, exactly `NVSTX_INSTANCE_TOKEN=<64 hex>`) and the runtime drop-in
 //!    `/run/systemd/system/<unit>.d/`[`TOKEN_DROPIN`] holding only `EnvironmentFile=` of that file (never
@@ -1962,9 +1963,11 @@ pub(crate) fn ran(s: Result<ChildStatus, Refusal>, call: Call) -> Result<(), Ref
 
 /// Before a role unit's start or restart (nv-stx3's SEAM-19 ruling Q4, EX-D0-08 PR 2): for a row of the compiled
 /// `ROLE_TMPFILES`, the active release `release` (the one `roles/<role>/active` names, resolved at authorization) has
-/// its installed [`RELEASE_ROLE_TMPFILES`] re-checked by `install::active_role_tmpfiles` with the InstallRelease
-/// validator, then `systemd-tmpfiles --create` runs on that one file ([`Call::RoleTmpfiles`]). A release without the
-/// fragment (built before it) applies nothing. A refused fragment or a failed run refuses the start.
+/// its installed [`RELEASE_ROLE_TMPFILES`] re-checked by `install::active_role_tmpfiles` against the same entry of that
+/// release's pinned manifest and with the InstallRelease validator, then `systemd-tmpfiles --create` runs on that one
+/// file ([`Call::RoleTmpfiles`]). A release whose manifest lists no fragment (built before it) applies nothing. A
+/// refused fragment (listed but missing, present but unlisted, a digest or rule mismatch) or a failed run refuses the
+/// start.
 fn role_directories(
     h: &Host,
     unit: &RoleUnit,
@@ -1974,14 +1977,26 @@ fn role_directories(
     let Some(row) = role_tmpfiles(unit.unit) else {
         return Ok(());
     };
-    if !install::active_role_tmpfiles(&h.root, h.root_uid, release, row)? {
+    let listed = install::active_role_tmpfiles(&h.root, h.root_uid, release, row).inspect_err(|r| {
+        tracing::error!(
+            svc = "agent",
+            instance = "nv-stx-helper",
+            origin = "core",
+            role = unit.role,
+            f.unit = unit.unit,
+            f.code = r.code,
+            f.detail = %r.detail,
+            "drain-queue: the active role release's tmpfiles fragment is refused; the start is refused"
+        );
+    })?;
+    if !listed {
         tracing::info!(
             svc = "agent",
             instance = "nv-stx-helper",
             origin = "core",
             role = unit.role,
             f.unit = unit.unit,
-            "drain-queue: the active role release carries no tmpfiles fragment; none applied"
+            "drain-queue: the active role release's manifest lists no tmpfiles fragment; none applied"
         );
         return Ok(());
     }

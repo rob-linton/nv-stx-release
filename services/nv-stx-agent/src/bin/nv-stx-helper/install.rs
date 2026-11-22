@@ -70,14 +70,18 @@
 //!    7c. (EX-D0-08 PR 2; nv-stx3's SEAM-19 rulings (b) and Q1-Q5 of 22 November 2026) likewise a release whose
 //!    manifest lists `core_layout::RELEASE_ROLE_TMPFILES` must be a data-service release listing it 0444 whose
 //!    `units[]` names exactly one unit of the compiled `ROLE_TMPFILES`, a data-service role running as the row's
-//!    account; checked from the manifest before step 3. After step 6 the installed fragment (a root-owned regular file
-//!    no one else can write, read with no symlink) is held to `parse_role_tmpfiles` for that row, every line, before
-//!    anything is applied: steps 7b and 7c both check before the caller runs either program, so one bad line in either
-//!    fragment applies nothing. The caller then runs `systemd-tmpfiles --create` on the installed file only, by its
+//!    account; checked from the manifest before step 3. The fragment is keyed by the manifest (nv-stx3's exact-match
+//!    ruling, 22 November 2026): a staged tree carrying it unlisted is refused before step 3, never ignored, and a
+//!    listed one that is missing or whose bytes differ from the listed SHA-256 refuses (at step 5, and again below).
+//!    After step 6 the installed fragment (a root-owned regular file no one else can write, read with no symlink) is
+//!    held to its manifest entry's size and SHA-256 and to `parse_role_tmpfiles` for that row (every line exactly a
+//!    line of the compiled row, every row line present) before anything is applied: steps 7b and 7c both check before
+//!    the caller runs either program, so one bad line in either fragment applies nothing. The caller then runs `systemd-tmpfiles --create` on the installed file only, by its
 //!    fixed path below `releases/` (never `--remove`, `--clean` or `--boot`, never a directory or a glob, never a
 //!    `tmpfiles.d` directory, so the boot `systemd-tmpfiles-setup.service` never reads it), after `systemd-sysusers`
 //!    of step 7b so the accounts it names exist. `unit_control.rs` re-checks and re-applies the active release's file
-//!    before each start of the role unit ([`active_role_tmpfiles`]), since `/run` is empty after a reboot;
+//!    before each start of the role unit, against the same entry of that release's pinned manifest
+//!    ([`active_role_tmpfiles`]), since `/run` is empty after a reboot;
 //! 8. (S4.28 R2b, XO q134) then, for an instance whose compiled row has a `credential_dir`, the caller resolves the
 //!    account it just applied from `/etc/passwd` and `/etc/group` and [`credential_dir`] makes the directory 0700
 //!    owned by that account. This is the first point where the account certainly exists (it comes only with the
@@ -1099,13 +1103,23 @@ fn role_fragment_row(m: &PinnedManifest) -> Result<Option<&'static RoleAccountRo
     })
 }
 
-/// Step 7c's manifest half (module doc): the [`ROLE_TMPFILES`](nv_stx_config::core_layout::ROLE_TMPFILES) row a
-/// data-service release's [`RELEASE_ROLE_TMPFILES`] is held to, derived like step 7b's; `None` when the manifest lists
-/// no such fragment.
-fn role_tmpfiles_row(m: &PinnedManifest) -> Result<Option<&'static RoleTmpfilesRow>, Refusal> {
-    role_release_row(m, RELEASE_ROLE_TMPFILES, role_tmpfiles, |r| {
+/// A role release's [`RELEASE_ROLE_TMPFILES`] as its pinned manifest lists it: the entry (size and SHA-256) and the
+/// compiled row it is held to.
+type ListedTmpfiles<'m> = (&'m FileEntry, &'static RoleTmpfilesRow);
+
+/// Step 7c's manifest half (module doc), shared with the role start: the manifest's entry for a data-service release's
+/// [`RELEASE_ROLE_TMPFILES`] and the [`ROLE_TMPFILES`](nv_stx_config::core_layout::ROLE_TMPFILES) row it is held to,
+/// derived like step 7b's; `None` when the manifest lists no such fragment.
+fn listed_tmpfiles(m: &PinnedManifest) -> Result<Option<ListedTmpfiles<'_>>, Refusal> {
+    let row = role_release_row(m, RELEASE_ROLE_TMPFILES, role_tmpfiles, |r| {
         (r.unit, r.account)
-    })
+    })?;
+    Ok(row.and_then(|row| {
+        m.files()
+            .iter()
+            .find(|f| f.path == RELEASE_ROLE_TMPFILES)
+            .map(|f| (f, row))
+    }))
 }
 
 /// Steps 7b and 7c's shared manifest rule: when the verified manifest lists `path`, it is a 0444 file of a data-service
@@ -1169,51 +1183,129 @@ fn check_role_fragment(
     Ok(())
 }
 
-/// Steps 7c's fragment half and the start's re-check: the `releases/<leaf>/`[`RELEASE_ROLE_TMPFILES`] beneath
-/// `releases`, read with no symlink in any component, must be a regular file owned by `root_uid` that no one else can
-/// write, and every line must pass [`parse_role_tmpfiles`] for `row`; one line outside the rules refuses it all, so
-/// nothing is applied. `Ok(false)` when the release has no such file (`absent_ok`; a release built before the
-/// fragment), else a refusal.
+/// Step 7c's fragment half and the start's re-check, keyed by the release's pinned manifest (`listed`, from
+/// [`listed_tmpfiles`]; nv-stx3's exact-match ruling, 22 November 2026): the release tree `tree` (shown as `shown`) must
+/// carry [`RELEASE_ROLE_TMPFILES`] exactly when its manifest lists it. Listed, the file, read with no symlink in any
+/// component, must be a regular file owned by `root_uid` that no one else can write, of the listed size and SHA-256,
+/// and must pass [`parse_role_tmpfiles`] for the listed row; one line off the row, or one row line missing, refuses it
+/// all, so nothing is applied. `Ok(true)` when it is listed and passes; `Ok(false)` when it is neither listed nor
+/// present; a refusal when it is listed but missing, present but unlisted, or anything above fails.
 fn check_role_tmpfiles(
-    releases: &OwnedFd,
-    leaf: &str,
-    row: &RoleTmpfilesRow,
+    tree: &OwnedFd,
+    shown: &str,
+    listed: Option<ListedTmpfiles<'_>>,
     root_uid: u32,
-    absent_ok: bool,
 ) -> Result<bool, Refusal> {
-    let what = format!("releases/{leaf}/{RELEASE_ROLE_TMPFILES}");
-    let tree = openat(releases, leaf, dir_flags(), Mode::empty()).map_err(|e| errno(&what, e))?;
-    let fd = match fsview::open_file(&tree, RELEASE_ROLE_TMPFILES) {
-        Ok(fd) => fd,
-        Err(Errno::NOENT) if absent_ok => return Ok(false),
+    let what = format!("{shown}/{RELEASE_ROLE_TMPFILES}");
+    let fd = match fsview::open_file(tree, RELEASE_ROLE_TMPFILES) {
+        Ok(fd) => Some(fd),
+        // absent, or a plain file where a directory of its path would be: no fragment (a symlink is ELOOP, refused)
+        Err(Errno::NOENT | Errno::NOTDIR) => None,
         Err(e) => return Err(errno(&what, e)),
+    };
+    // SEAM-19 INV-DEP-13: the manifest decides; a fragment it does not list is refused, never ignored
+    let (fd, (entry, row)) = match (fd, listed) {
+        (None, None) => return Ok(false),
+        (None, Some(_)) => {
+            return Err(Refusal::refused(format!(
+                "{what} is listed in the release's manifest but missing"
+            )));
+        }
+        (Some(_), None) => {
+            return Err(Refusal::refused(format!(
+                "{what} is present but the release's manifest does not list it"
+            )));
+        }
+        (Some(fd), Some(l)) => (fd, l),
     };
     trust(&fd, &what, root_uid, FileType::RegularFile)?;
     let bytes = fsview::read_bounded(fd, MAX_FRAGMENT_BYTES).map_err(|e| errno(&what, e))?;
+    if u64::try_from(bytes.len()).ok() != Some(entry.size)
+        || hex(&nv_stx_package::sha256(&bytes)) != entry.sha256
+    {
+        return Err(Refusal::refused(format!(
+            "{what} does not match the size and SHA-256 its manifest lists"
+        )));
+    }
     // SEAM-19 INV-DEP-12: every line is checked before anything is applied; a refusal runs no systemd-tmpfiles
     parse_role_tmpfiles(&bytes, row).map_err(|e| {
         Refusal::refused(format!(
-            "{what} is not within {}'s role directories ({e})",
+            "{what} is not exactly {}'s compiled role directories ({e})",
             row.unit
         ))
     })?;
     Ok(true)
 }
 
-/// The role start's half of step 7c (nv-stx3's ruling Q4): the active release `release` of `row`'s role unit (the
-/// release `roles/<role>/active` names, which the caller resolved) re-checked exactly as InstallRelease checked it,
-/// every time, so the caller can run `systemd-tmpfiles --create` on that one installed file before `systemctl start`.
-/// `Ok(true)` when it carries a fragment that passes; `Ok(false)` when it carries none (a release built before the
-/// fragment: nothing to apply); a refusal when the fragment is unreadable, untrusted or breaks a rule.
+/// Step 7c, present-but-unlisted (module doc): a staged tree carrying [`RELEASE_ROLE_TMPFILES`] that its manifest does
+/// not list is refused before anything is written. No staged tree is no refusal here: step 3 then verifies an
+/// existing release (which refuses any unlisted file) or step 5 refuses the missing tree.
+fn no_unlisted_staged_tmpfiles(root: &OwnedFd, m: &PinnedManifest) -> Result<(), Refusal> {
+    let staged = staged_dir(root)?;
+    let tree = match fsview::open_dir(&staged, &m.digest().to_string()) {
+        Ok(t) => t,
+        Err(Errno::NOENT) => return Ok(()),
+        Err(e) => return Err(staged_err("the staged tree", e)),
+    };
+    match stat_beneath(&tree, RELEASE_ROLE_TMPFILES) {
+        Err(Errno::NOENT | Errno::NOTDIR) => Ok(()),
+        _ => Err(Refusal::refused(format!(
+            "the staged {RELEASE_ROLE_TMPFILES} is present but the release's manifest does not list it"
+        ))),
+    }
+}
+
+/// The role start's half of step 7c (nv-stx3's ruling Q4 and the exact-match ruling): the active release `release` of
+/// `row`'s role unit (the release `roles/<role>/active` names, which the caller resolved) re-checked against the same
+/// manifest entry InstallRelease used, every time: its installed [`RELEASE_MANIFEST`] (root-owned, no symlink) must
+/// hash to `release` ([`PinnedManifest::open`]), and its [`listed_tmpfiles`] entry, if any, must name `row`; then
+/// [`check_role_tmpfiles`]. A tree with no [`RELEASE_MANIFEST`] (laid before ruling B2, or by hand) lists nothing, so
+/// it passes only without the fragment. `Ok(true)` when the fragment is listed and passes, so the caller runs
+/// `systemd-tmpfiles --create` on that one installed file before `systemctl start`; `Ok(false)` when the manifest lists
+/// none and the tree has none (nothing to apply); otherwise a refusal.
 pub(crate) fn active_role_tmpfiles(
     root: &OwnedFd,
     root_uid: u32,
     release: &ArtifactDigest,
-    row: &RoleTmpfilesRow,
+    row: &'static RoleTmpfilesRow,
 ) -> Result<bool, Refusal> {
     let state = state_dir_of(root, root_uid)?;
     let releases = dir_at(&state, "releases", root_uid)?;
-    check_role_tmpfiles(&releases, &hex(&release.0), row, root_uid, true)
+    let leaf = hex(&release.0);
+    let shown = format!("releases/{leaf}");
+    let tree = openat(&releases, leaf.as_str(), dir_flags(), Mode::empty())
+        .map_err(|e| errno(&shown, e))?;
+    let manifest = format!("{shown}/{RELEASE_MANIFEST}");
+    let m = match fsview::open_file(&tree, RELEASE_MANIFEST) {
+        Ok(fd) => {
+            trust(&fd, &manifest, root_uid, FileType::RegularFile)?;
+            let bytes =
+                fsview::read_bounded(fd, MAX_MANIFEST_BYTES).map_err(|e| errno(&manifest, e))?;
+            // SEAM-19 INV-DEP-13: the entry is read only from the bytes that hash to the active release
+            Some(PinnedManifest::open(&bytes, release).map_err(|r| {
+                Refusal::refused(format!(
+                    "{manifest} is not the active release's pinned manifest ({}: {})",
+                    r.code.as_str(),
+                    r.detail
+                ))
+            })?)
+        }
+        Err(Errno::NOENT) => None,
+        Err(e) => return Err(errno(&manifest, e)),
+    };
+    let listed = match &m {
+        Some(m) => listed_tmpfiles(m)?,
+        None => None,
+    };
+    if let Some((_, r)) = listed
+        && r.unit != row.unit
+    {
+        return Err(Refusal::refused(format!(
+            "{manifest} lists {RELEASE_ROLE_TMPFILES} for {}, not {}",
+            r.unit, row.unit
+        )));
+    }
+    check_role_tmpfiles(&tree, &shown, listed, root_uid)
 }
 
 /// InstallRelease (module doc).
@@ -1227,7 +1319,10 @@ pub(crate) fn install_release(
     let exp = expect(&m)?;
     let account = fragment_account(&m)?;
     let role_row = role_fragment_row(&m)?;
-    let tmpfiles_row = role_tmpfiles_row(&m)?;
+    let tmpfiles = listed_tmpfiles(&m)?;
+    if tmpfiles.is_none() {
+        no_unlisted_staged_tmpfiles(root, &m)?;
+    }
     if m.kind() == ArtifactKind::ThirdPartyRuntime {
         third_party_rules(root, &m, o)?;
     }
@@ -1244,7 +1339,7 @@ pub(crate) fn install_release(
             shown: format!("releases/{NATIVE_DEPS}/{name}/{rid}"),
         };
         // a native-dependency is never a provider or a data-service release, so `fragment_account`,
-        // `role_fragment_row` and `role_tmpfiles_row` have refused a fragment already
+        // `role_fragment_row` and `listed_tmpfiles` have refused a fragment already
         let detail = install_tree(root, &m, &exp, &dest, o, ports)?;
         return Ok(Installed {
             detail,
@@ -1266,11 +1361,11 @@ pub(crate) fn install_release(
     if let Some(row) = role_row {
         check_role_fragment(&releases, &name, row)?;
     }
-    // step 7c: checked here, with 7b, before the caller applies either fragment
-    let role_tmpfiles = match tmpfiles_row {
-        Some(row) => check_role_tmpfiles(&releases, &name, row, o.root_uid, false)?,
-        None => false,
-    };
+    // step 7c: checked here, with 7b, before the caller applies either fragment; keyed by the manifest, so an
+    // installed tree carrying the fragment unlisted is refused as well
+    let tree = openat(&releases, name.as_str(), dir_flags(), Mode::empty())
+        .map_err(|e| errno(&dest.shown, e))?;
+    let role_tmpfiles = check_role_tmpfiles(&tree, &dest.shown, tmpfiles, o.root_uid)?;
     // Rule (SEAM-19 ruling of 20 Nov 2026, nv-stx3, amendment C): a reinstalled plugin release is withdrawn no more,
     // and only once its tree verified (install_tree's Ok); a crash before this unlink leaves it withdrawn
     if m.kind() == ArtifactKind::Plugin && crate::withdraw::clear_marker(&state, o, &name)? {

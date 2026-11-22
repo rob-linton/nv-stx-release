@@ -672,7 +672,9 @@ fn ex_d0_08_the_storage_and_lb_releases_carry_their_shipped_account_fragment() {
         assert_eq!(packed[0].2, shipped, "{name}");
         let k = keys();
         let (_, policy) = fixture_policy(&k);
-        let (unsigned, req, _) = produce_role(r, &d, name, |_| {});
+        // a scratch tag of its own: the tests run in parallel in one process, and two other tests pack `storage`
+        // and `lb` under the bare name (one removed the other's scratch directory mid-read on 22 Nov 2026)
+        let (unsigned, req, _) = produce_role(r, &d, &format!("sysusers-{name}"), |_| {});
         let v = verdict(&sign(&req, &unsigned, &k), &policy)
             .unwrap_or_else(|e| panic!("{name} refused: {e:?}"));
         assert!(

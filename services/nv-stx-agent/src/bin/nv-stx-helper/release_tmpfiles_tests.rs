@@ -1,10 +1,12 @@
-//! EX-D0-08 PR 2 (the XO's q134; nv-stx3's SEAM-19 rulings (b) and Q1-Q5 of 22 November 2026): a data-service role
-//! release brings its directories as `share/tmpfiles.d/nv-stx-role.conf`, which InstallRelease checks line by line
-//! against the compiled `ROLE_TMPFILES` row (step 7c) and applies with `systemd-tmpfiles --create <installed file>`
-//! after the role account (step 7b).
+//! EX-D0-08 PR 2 (the XO's q134; nv-stx3's SEAM-19 rulings (b), Q1-Q5 and the exact-match ruling of 22 November
+//! 2026): a data-service role release brings its directories as `share/tmpfiles.d/nv-stx-role.conf`, which
+//! InstallRelease takes only as its manifest lists it (listed but missing, present but unlisted and a digest mismatch
+//! are refused before anything is applied), checks line by line against the compiled `ROLE_TMPFILES` row, exactly
+//! (step 7c), and applies with `systemd-tmpfiles --create <installed file>` after the role account (step 7b).
 //!
 //! The oracles are spelled out here: the fragment's path, the `systemd-tmpfiles` argv, and the directories each shipped
-//! fragment declares (transcribed from `packaging/<role>/tmpfiles.d/`). The `systemd-tmpfiles` stand-in
+//! fragment declares (transcribed from `packaging/<role>/tmpfiles.d/`, which are compiled in byte for byte). The
+//! `systemd-tmpfiles` stand-in
 //! (`crate::tests::tmpfiles_stand_in`) asserts the argv shape and creates the listed paths beneath the bed's root; the
 //! `systemd-sysusers` stand-in is the parent module's. Every DENY is paired with a PRESERVE on the same bed.
 
@@ -36,18 +38,24 @@ const LB_DIRS: [&str; 6] = [
     "/run/nv-stx/lbworkers",
 ];
 
+/// The shipped storage fragment, byte for byte.
+const STORAGE_TMPFILES: &[u8] =
+    include_bytes!("../../../../../packaging/storage/tmpfiles.d/nv-stx-storage.conf");
+/// The shipped lb fragment, byte for byte.
+const LB_TMPFILES: &[u8] = include_bytes!("../../../../../packaging/lb/tmpfiles.d/nv-stx-lb.conf");
+
 /// The shipped `packaging/<role>/tmpfiles.d/` fragment of `c` and the directories it declares.
 fn shipped_tmpfiles(c: &RoleCase) -> (Vec<u8>, &'static [&'static str]) {
-    let (rel, dirs): (&str, &'static [&'static str]) = if c.account == "nvstx-storage" {
-        ("storage/tmpfiles.d/nv-stx-storage.conf", &STORAGE_DIRS)
+    if c.account == "nvstx-storage" {
+        (STORAGE_TMPFILES.to_vec(), &STORAGE_DIRS)
     } else {
-        ("lb/tmpfiles.d/nv-stx-lb.conf", &LB_DIRS)
-    };
-    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../packaging/{rel}"));
-    (
-        std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display())),
-        dirs,
-    )
+        (LB_TMPFILES.to_vec(), &LB_DIRS)
+    }
+}
+
+/// The staged copy of `rel` in `d`'s staged tree.
+fn staged(b: &Bed, d: &ArtifactDigest, rel: &str) -> PathBuf {
+    b.state.join(format!("packages/staged/{d}/{rel}"))
 }
 
 /// Stages a release of `(kind, class)` with `c`'s entrypoint and unit file, listing `units` in `units[]`, carrying the
@@ -193,23 +201,43 @@ fn ex_d0_08_pr2_a_fresh_nodes_role_install_creates_exactly_the_fragments_directo
     }
 }
 
-/// DENY (nv-stx3's rulings (b), Q1-Q3 and their test list): a storage release whose tmpfiles fragment has an `/etc`
-/// path, `..`, a world-writable mode, a foreign user, a group off the row, an `L`/`C`/`r`/`R`/`x` line, the `/srv` line
-/// not byte-equal, `D` under `/var/lib`, a setuid mode, an age set, a `!` or `+` modifier or an `f` with content, or
-/// one bad line appended to the shipped good lines, is refused `DEP_HELPER_REFUSED` naming the rule, and nothing is
-/// applied: neither `systemd-sysusers` nor `systemd-tmpfiles` runs, no directory is created and the account files are
-/// unchanged. PRESERVE: the shipped fragment on the same bed applies both.
+/// `shipped` with the line whose path field is `path` replaced by `line` (or dropped when `line` is empty).
+fn rewrite(shipped: &str, path: &str, line: &str) -> String {
+    let mut hit = false;
+    let mut out = String::new();
+    for l in shipped.lines() {
+        if !l.starts_with('#') && l.split_whitespace().nth(1) == Some(path) {
+            hit = true;
+            if line.is_empty() {
+                continue;
+            }
+            out.push_str(line);
+        } else {
+            out.push_str(l);
+        }
+        out.push('\n');
+    }
+    assert!(hit, "no line names {path}");
+    out
+}
+
+/// DENY (nv-stx3's rulings (b), Q1-Q3, the exact-match ruling and their test lists): a storage release whose tmpfiles
+/// fragment has an `/etc` path, `..`, a world-writable mode, a foreign user, a group off the row, an
+/// `L`/`C`/`r`/`R`/`x` line, the `/srv` line not equal, `D` under `/var/lib`, a setuid mode, an age set, a `!` or `+`
+/// modifier or an `f` with content; the lb role's path; a sibling-prefix path; a row path with its mode, user or group
+/// changed; an extra line; a path no role owns or a bare root; or one row line missing, is refused
+/// `DEP_HELPER_REFUSED` naming the rule, and nothing is applied: neither `systemd-sysusers` nor `systemd-tmpfiles`
+/// runs, no directory is created and the account files are unchanged. PRESERVE: the shipped fragment on the same bed
+/// applies both.
 #[test]
 fn ex_d0_08_pr2_deny_a_bad_tmpfiles_line_applies_nothing() {
     let (shipped, dirs) = shipped_tmpfiles(&STORAGE_ROLE);
     let shipped = String::from_utf8(shipped).unwrap();
     let a = "nvstx-storage nvstx-storage -";
+    let run_storage = "/run/nv-stx/storage";
     let cases: Vec<(String, &str)> = vec![
-        (
-            format!("d /etc/nv-stx/storage 0700 {a}\n"),
-            "path_outside_roots",
-        ),
-        (format!("d /etc/sudoers.d 0700 {a}\n"), "path_outside_roots"),
+        (format!("d /etc/nv-stx/storage 0700 {a}\n"), "not_on_row"),
+        (format!("d /etc/sudoers.d 0700 {a}\n"), "not_on_row"),
         (
             format!("d /var/lib/nv-stx/../../etc 0700 {a}\n"),
             "path_not_normalised",
@@ -224,19 +252,81 @@ fn ex_d0_08_pr2_deny_a_bad_tmpfiles_line_applies_nothing() {
         ),
         (
             "d /var/lib/nv-stx/storage 0700 nvstx-lb nvstx-storage -\n".into(),
-            "unknown_principal",
+            "not_on_row",
         ),
         (
             "d /var/lib/nv-stx/storage 0700 root root -\n".into(),
-            "unknown_principal",
+            "not_on_row",
         ),
         (
             "d /var/lib/nv-stx/storage 0750 nvstx-storage nvstx-admin -\n".into(),
-            "unknown_principal",
+            "not_on_row",
         ),
         (
             "d /var/lib/nv-stx/storage 0750 nvstx-storage wheel -\n".into(),
-            "unknown_principal",
+            "not_on_row",
+        ),
+        // the exact-match ruling's list, each on the otherwise shipped fragment
+        (
+            format!("{shipped}d /var/lib/nv-stx/lb 0700 nvstx-lb nvstx-lb -\n"),
+            "not_on_row",
+        ),
+        (
+            rewrite(
+                &shipped,
+                run_storage,
+                "d /run/nv-stx/storage-x 2750 nvstx-storage nvstx-lb -",
+            ),
+            "not_on_row",
+        ),
+        (
+            rewrite(
+                &shipped,
+                run_storage,
+                "d /run/nv-stx/storage 0750 nvstx-storage nvstx-lb -",
+            ),
+            "not_on_row",
+        ),
+        (
+            rewrite(
+                &shipped,
+                run_storage,
+                "d /run/nv-stx/storage 2750 nvstx-lb nvstx-lb -",
+            ),
+            "not_on_row",
+        ),
+        (
+            rewrite(&shipped, run_storage, &format!("d {run_storage} 2750 {a}")),
+            "not_on_row",
+        ),
+        (
+            format!("{shipped}d /run/nv-stx/storage/sub 0700 {a}\n"),
+            "not_on_row",
+        ),
+        (
+            format!("{shipped}d /var/lib/nv-stx/kms 0700 {a}\n"),
+            "not_on_row",
+        ),
+        (
+            format!("{shipped}d /var/lib/nv-stx/agent 0700 {a}\n"),
+            "not_on_row",
+        ),
+        (
+            format!("{shipped}d /run/nv-stx/helper 0700 {a}\n"),
+            "not_on_row",
+        ),
+        (
+            format!("{shipped}d /run/nv-stx 0755 root root -\n"),
+            "not_on_row",
+        ),
+        (
+            format!("{shipped}d /var/lib/nv-stx 0755 root root -\n"),
+            "not_on_row",
+        ),
+        (rewrite(&shipped, run_storage, ""), "row_line_missing"),
+        (
+            rewrite(&shipped, "/srv/nv-stx/pools", ""),
+            "row_line_missing",
         ),
         (
             "L /var/lib/nv-stx/storage/l - - - - /etc/shadow\n".into(),
@@ -251,11 +341,11 @@ fn ex_d0_08_pr2_deny_a_bad_tmpfiles_line_applies_nothing() {
         ("x /var/lib/nv-stx/storage - - - -\n".into(), "line_type"),
         (
             "d /srv/nv-stx/pools 0775 root root -\n".into(),
-            "path_outside_roots",
+            "not_on_row",
         ),
         (
             "d /srv/nv-stx/poolz 0755 root root -\n".into(),
-            "path_outside_roots",
+            "not_on_row",
         ),
         (
             format!("D /var/lib/nv-stx/storage 0700 {a}\n"),
@@ -283,7 +373,7 @@ fn ex_d0_08_pr2_deny_a_bad_tmpfiles_line_applies_nothing() {
         ),
         (
             format!("{shipped}d /etc/nv-stx/evil 0700 {a}\n"),
-            "path_outside_roots",
+            "not_on_row",
         ),
         (
             format!("{shipped}L /run/nv-stx/storage/l - - - - /\n"),
@@ -337,6 +427,105 @@ fn ex_d0_08_pr2_deny_a_failed_tmpfiles_run_refuses_the_install() {
     s.fail_tmpfiles = false;
     executed(&b, &op(2), run_sys(&b, &op(2), &install(&d), &mut s));
     assert_eq!(s.applied, LB_DIRS);
+}
+
+/// DENY (the exact-match ruling's point 3, InstallRelease): the fragment is taken only as the release's manifest lists
+/// it. Listed but missing from the staged tree, present in the staged tree but unlisted (a data-service and a provider
+/// release), and staged bytes that differ from the listed SHA-256 (same size, and another size) are each refused before
+/// anything is written or run: no release tree, no `systemd-sysusers`, no `systemd-tmpfiles`, no directory. PRESERVE:
+/// each staged tree restored to what its manifest lists, on the same bed, installs (and a listed fragment applies).
+#[test]
+fn ex_d0_08_pr2_deny_a_fragment_its_manifest_does_not_list_exactly_at_install() {
+    let (frag, dirs) = shipped_tmpfiles(&STORAGE_ROLE);
+    let mut changed = frag.clone();
+    let at = changed.iter().position(|&c| c == b'0').unwrap();
+    changed[at] = b'1';
+    let longer = [&frag[..], b"d /run/nv-stx/x 0700 root root -\n"].concat();
+    for case in [
+        "missing",
+        "unlisted",
+        "unlisted-provider",
+        "changed",
+        "longer",
+    ] {
+        let b = bed();
+        let mut s = Both::new(&b);
+        let d = match case {
+            "unlisted" => stage_release(
+                &b,
+                DATA,
+                &STORAGE_ROLE,
+                &[STORAGE_ROLE.unit],
+                Some(&shipped_role(&STORAGE_ROLE)),
+                None,
+            ),
+            "unlisted-provider" => stage_release(
+                &b,
+                ("provider", "product-service-provider"),
+                &STORAGE_ROLE,
+                &[],
+                None,
+                None,
+            ),
+            _ => stage_full(&b, &STORAGE_ROLE, &frag),
+        };
+        let (code, cause) = match case {
+            "missing" => {
+                std::fs::remove_file(staged(&b, &d, TMPFILES)).unwrap();
+                ("DEP_HELPER_REFUSED", "missing")
+            }
+            "unlisted" | "unlisted-provider" => {
+                write_staged(&b, &d, &frag);
+                ("DEP_HELPER_REFUSED", "does not list it")
+            }
+            "changed" => {
+                write_staged(&b, &d, &changed);
+                ("DEP_ARTIFACT_DIGEST_MISMATCH", "verified manifest")
+            }
+            _ => {
+                write_staged(&b, &d, &longer);
+                ("DEP_ARTIFACT_DIGEST_MISMATCH", "size the manifest lists")
+            }
+        };
+        let r = run_sys(&b, &op(1), &install(&d), &mut s);
+        if let Err(e) = &r {
+            assert!(e.detail.contains(TMPFILES), "{case}: {}", e.detail);
+        }
+        refused(&b, &op(1), r, code, cause);
+        no_release(&b, &d);
+        assert!(s.calls.is_empty(), "{case}: {:?} ran", s.calls);
+        for dir in dirs {
+            assert!(!exists(&b, dir), "{case}: {dir} was created");
+        }
+        // PRESERVE: the staged tree restored to what the manifest lists
+        if case.starts_with("unlisted") {
+            std::fs::remove_file(staged(&b, &d, TMPFILES)).unwrap();
+        } else {
+            write_staged(&b, &d, &frag);
+        }
+        executed(&b, &op(2), run_sys(&b, &op(2), &install(&d), &mut s));
+        match case {
+            "unlisted" => assert_eq!(s.calls, [Call::RoleSysusers(d)]),
+            "unlisted-provider" => assert!(s.calls.is_empty(), "{:?}", s.calls),
+            _ => {
+                assert_eq!(s.calls, [Call::RoleSysusers(d), Call::RoleTmpfiles(d)]);
+                assert_eq!(s.applied, dirs);
+            }
+        }
+    }
+}
+
+/// Writes `bytes` as the staged [`TMPFILES`] of `d`, as the agent lays staged files out (0640, directories 0750).
+fn write_staged(b: &Bed, d: &ArtifactDigest, bytes: &[u8]) {
+    let p = staged(b, d, TMPFILES);
+    let parent = p.parent().unwrap();
+    std::fs::create_dir_all(parent).unwrap();
+    mode(parent, 0o750);
+    if p.exists() {
+        mode(&p, 0o640);
+    }
+    std::fs::write(&p, bytes).unwrap();
+    mode(&p, 0o640);
 }
 
 /// DENY, manifest half (checked before anything is written): the tmpfiles fragment in a kms-service or provider
