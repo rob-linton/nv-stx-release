@@ -2347,7 +2347,9 @@ the record, and bumps `core_generation` on `completed`.
   In R6 with an expired gate, L == `to` is recorded as evidence, never as a completion.
 - **R8, self-settle (q134, XO 22 November 2026: settled by the product, no operator step; supersedes OD-DEP-03 for
   these two states).** `activation_uncertain` and `failed_after_boundary` are not settled. The gate is this agent
-  process's own, opened at its start. L == `to` with a ready gate completes; with a pending gate it waits; L == `from`
+  process's own, opened when its start pass moves the record out of `committing`; a record found already in one of
+  these states had its gate in an earlier process and is expired (INV-DEP-64), so a crash loop before readiness
+  reverts. L == `to` with a ready gate completes; with a pending gate it waits; L == `from`
   is `reverted_uncommitted` with nothing reinstalled. Anything else (`revert`) reinstalls `from_digest`'s kept artifact
   as a new `started` record (`to_digest` = the old `from_digest`) through the updater; the restart after it settles the
   old record under the L == `from` row. When that artifact is gone, a loaded core that verifies as an accepted signed

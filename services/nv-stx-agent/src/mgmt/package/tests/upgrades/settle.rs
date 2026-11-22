@@ -253,6 +253,39 @@ fn a_record_left_after_the_boundary_completes_by_itself_when_the_target_runs_rea
     assert_eq!(p.core_facts(), (core2().0, Some(2)));
 }
 
+/// DENY (pilot HIGH, SEAM-19 INV-DEP-64): a record an earlier process already left in `activation_uncertain` (the new
+/// core's agent exited before readiness: a crash loop) gets no new gate at this start. L == to is then a revert through
+/// the updater at the start pass itself, before and without readiness, never a deferral that holds the card; readiness
+/// afterwards never completes it, and the revert is queued once.
+#[test]
+fn a_crash_loop_before_readiness_reverts_and_never_waits_on_a_new_gate() {
+    let d = after_boundary("settle-crash-loop", S::ActivationUncertain);
+    let h = upgrade_host(&d.0, restarted(Loaded::Known(core2().0)));
+    let p = Arc::clone(h.packages.as_ref().unwrap());
+    p.reconcile_upgrades(true);
+    let reqs = requests(&d.0);
+    assert_eq!(
+        reqs.len(),
+        1,
+        "the start pass queues the revert, not a wait"
+    );
+    assert_eq!(reqs[0].artifact, core());
+    let revert = upgrade_records(&h).pop().unwrap();
+    assert_eq!(
+        (revert.state, revert.to_digest, revert.from_digest),
+        (S::Started, core().0, core().0)
+    );
+    assert_eq!(latest_of(&h, X).state, S::ActivationUncertain);
+    p.set_management_ready();
+    p.reconcile_upgrades(false);
+    assert_ne!(
+        latest_of(&h, X).state,
+        S::Completed,
+        "no gate of this process"
+    );
+    assert_eq!(requests(&d.0).len(), 1, "one revert only");
+}
+
 /// ALLOW (L == from): the card runs the core it upgraded from, so the record settles `reverted_uncommitted` with
 /// nothing reinstalled and a `dep.upgrade.settled` record, and a new plan is accepted from that core.
 #[test]

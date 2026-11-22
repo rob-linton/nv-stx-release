@@ -2753,11 +2753,10 @@ impl PackageHost {
             let now = self.now_ms();
             let wall = self.wall_now_ms();
             let mut m = self.upgrade_mem();
-            // R8: this process's self-settle gate opens at its start (q134, XO 22 Nov: settled by the product, no
-            // operator step)
-            if at_start {
-                rc::open_settle_gates(j.frames(), &mut m, now);
-            }
+            // R8 (q134, XO 22 Nov: settled by the product, no operator step): only a record this start pass itself
+            // moves out of `committing` gets this process's self-settle gate (below). One already found in an R8 state
+            // had its gate in an earlier process, so it is expired (SEAM-19 INV-DEP-64: never restarted, so a crash loop
+            // before readiness reverts instead of holding the record pending)
             let due = match rc::due_all(j.frames(), &*self.upgrade_sources, &m, now, at_start) {
                 Ok(d) => d,
                 Err(()) => {

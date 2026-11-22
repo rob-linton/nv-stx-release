@@ -83,9 +83,10 @@ pub(crate) struct UpgradeMem {
     pub(crate) ready: bool,
     /// Upgrade ID → (created, updated) wall ms as this process saw them.
     pub(crate) times: HashMap<[u8; 16], (u64, u64)>,
-    /// Upgrade ID → the monotonic ms at which this process's start pass found (or left) it `activation_uncertain` or
-    /// `failed_after_boundary`: the self-settle gate's start (R8). A record that enters those states later has none,
-    /// so its gate is expired (this process already gave it one).
+    /// Upgrade ID → the monotonic ms at which this process's start pass moved it out of `committing` into
+    /// `activation_uncertain` or `failed_after_boundary`: the self-settle gate's start (R8). A record found already in
+    /// those states at the start had its gate in an earlier process, and one that enters them later has none: both are
+    /// expired (SEAM-19 INV-DEP-64: the gate is never restarted, so a crash loop before readiness reverts).
     pub(crate) settling: HashMap<[u8; 16], u64>,
 }
 
@@ -95,24 +96,6 @@ pub(crate) fn self_settles(s: StateCode) -> bool {
         s,
         StateCode::ActivationUncertain | StateCode::FailedAfterBoundary
     )
-}
-
-/// The start pass opens this process's self-settle gate for every upgrade whose latest record is in an R8 state
-/// (q134, XO 22 Nov: settled by the product, no operator step). A record that does not decode opens nothing (the pass
-/// refuses it too).
-pub(crate) fn open_settle_gates(frames: &[Frame], mem: &mut UpgradeMem, now_ms: u64) {
-    let mut latest: HashMap<[u8; 16], StateCode> = HashMap::new();
-    for f in frames.iter().filter(|f| f.record_type == rec::RECORD_TYPE) {
-        let Ok(r) = rec::decode(&f.payload, f.payload_version) else {
-            return;
-        };
-        latest.insert(*r.upgrade_id.as_bytes(), r.state);
-    }
-    for (id, s) in latest {
-        if self_settles(s) {
-            mem.settling.entry(id).or_insert(now_ms);
-        }
-    }
 }
 
 /// The latest state of the self-revert of `of` (R8 (d)), if one was journalled: another upgrade whose first record
@@ -544,8 +527,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// q134 (XO 22 Nov: settled by the product, no operator step), R8 in `due_all`. ALLOW: the start pass opens the
-    /// self-settle gate of an R8 record; with it, L == to and readiness complete it (listed as settled), and L == from
+    /// q134 (XO 22 Nov: settled by the product, no operator step), R8 in `due_all`. ALLOW: with this process's
+    /// self-settle gate (its start pass moved the record out of `committing`), L == to and readiness complete it (listed as settled), and L == from
     /// reverts it. DENY: without a gate (a record this process already gave one) L == to is a revert, never a
     /// completion; an unknown L is a revert. `revert_of` finds only a later upgrade to `from`, and follows its state.
     #[test]
@@ -555,8 +538,8 @@ pub(crate) mod tests {
         let fr = frames(&au);
         let id = *au.upgrade_id.as_bytes();
         let mut mem = UpgradeMem::default();
-        open_settle_gates(&fr, &mut mem, 5);
-        assert_eq!(mem.settling.get(&id), Some(&5));
+        // the gate this process's start pass gave the record it moved out of `committing`
+        mem.settling.insert(id, 5);
         let known = |l: [u8; 32]| facts(Loaded::Known(l), Some(false), Some(installed()));
         // (b) pending, then (a) ready
         let d = due_all(&fr, &known(TO), &mem, 6, true).unwrap();
