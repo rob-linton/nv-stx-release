@@ -242,6 +242,56 @@ fn a_generic_pass_closes_the_row_and_the_card_half_stays_a_deferred_rerun() {
     assert_eq!(r["result"], "Absent");
 }
 
+/// XO DoD-2 ruling (22 November 2026): a card half that waits on a deferred card re-run reads DEFERRED_DCR, counted
+/// apart from the evidence results and never as a Pass; the row result and the verdict do not move.
+#[test]
+fn a_card_half_owed_by_a_dcr_reads_deferred_and_never_counts_as_a_pass() {
+    let d = scratch("deferred-dcr");
+    let g = record(&d, "b1-generic", generic("Pass"));
+    let nd = record(&d, "fsp01-nodata", card("NoData"));
+    // every synthetic card half names DCR-01: 14 empty card halves and EX-D0-03's NoData-only one are all deferred
+    let m = map(&d, &[&g], &[&nd], json!([]));
+    let (rc, rep, err) = check(&[&d, &m]);
+    assert_eq!(rc, 0, "stderr: {err}");
+    let r = row(&rep, "EX-D0-03");
+    assert_eq!(r["halves"][1]["result"], "Absent"); // the evidence result is kept
+    assert_eq!(r["halves"][1]["status"], "DEFERRED_DCR");
+    assert_eq!(r["result"], "Pass"); // ruling A: the generic Pass still closes the row
+    assert_eq!(
+        rep["half_counts"]["card"],
+        json!({"Pass": 0, "Partial": 0, "Fail": 0, "Absent": 0, "DEFERRED_DCR": 15})
+    );
+    assert_eq!(
+        rep["half_counts"]["generic"],
+        json!({"Pass": 1, "Partial": 0, "Fail": 0, "Absent": 14})
+    );
+    assert_eq!(rep["counts"]["Pass"], 1);
+    assert_eq!(rep["verdict"], "OPEN");
+
+    // a card Pass stays a Pass, a card failure stays a Fail: neither is deferred
+    let cp = record(&d, "fsp01-pass", card("Pass"));
+    let m = map(&d, &[], &[&cp], json!([]));
+    let rep = check(&[&d, &m]).1;
+    assert_eq!(row(&rep, "EX-D0-03")["halves"][1]["status"], "Pass");
+    assert_eq!(rep["half_counts"]["card"]["Pass"], 1);
+    assert_eq!(rep["half_counts"]["card"]["DEFERRED_DCR"], 14);
+    let cf = record(&d, "fsp01-fail", card("ProductFailure"));
+    let m = map(&d, &[], &[&cf], json!([]));
+    let rep = check(&[&d, &m]).1;
+    assert_eq!(row(&rep, "EX-D0-03")["halves"][1]["status"], "Fail");
+    assert_eq!(rep["half_counts"]["card"]["Fail"], 1);
+
+    // a card half that names no deferred re-run keeps its plain result
+    let m = map(&d, &[], &[], json!([]));
+    let mut v: Value = serde_json::from_slice(&std::fs::read(&m).unwrap()).unwrap();
+    v["rows"][2]["halves"][1]["dcr"] = json!([]);
+    std::fs::write(&m, serde_json::to_vec(&v).unwrap()).unwrap();
+    let rep = check(&[&d, &m]).1;
+    assert_eq!(row(&rep, "EX-D0-03")["halves"][1]["status"], "Absent");
+    assert_eq!(rep["half_counts"]["card"]["Absent"], 1);
+    assert_eq!(rep["half_counts"]["card"]["DEFERRED_DCR"], 14);
+}
+
 #[test]
 fn a_failure_is_superseded_only_by_a_named_linked_pass() {
     let d = scratch("supersede");
