@@ -1,0 +1,629 @@
+//! S4.18 T4-3a: restore staging into MD domain `0x31` (SEAM-24 §3.14.2-§3.14.3; SEAM-03 §3.4.1). Every transaction
+//! here runs under a self-marked [`ScopePurpose::RestoreStage`] scope of ONE restore (purpose 60, the SEAM-24/SEAM-03
+//! owner's ruling Q2 with nv-stx2's SEAM-03 conditions), whose gate pins that restore's record, its namespace's head,
+//! outbox partition 0 and the `0x31 ‖ tenant ‖ namespace ‖ restore_id` header. Staged rows are never served as live
+//! objects (condition (5)): only T4-4's promotion reads them back.
+//!
+//! **Stage a batch** ([`stage_batch`]), one pessimistic transaction, in this order (nothing is written on any refusal):
+//! 1. The batch is checked with no I/O ([`nv_stx_backup::restore_stage::check_batch`]: families §3.7.4 carries, the
+//!    restore's own tenant and namespace in every value's ownership stamp, explicit-none values, no `0x40`/`0x41` row
+//!    (ruling Q10), at most 255 rows, keys strictly ascending), and its content digest computed.
+//! 2. [`check_stage`] locks the record: `Staging` at the fence's generation and plan digest, else
+//!    `BAK_RESTORE_STATE_CONFLICT`.
+//! 3. The record's cursor admits the batch index ([`StageCursor::admit`]): the next index applies; the last index again
+//!    with the same digest is a replay that answers and writes nothing; anything else is `BAK_RESTORE_STATE_CONFLICT`.
+//!    The cursor survives a start's `g → g + 1` (ruling Q4), so `g + 1` continues where `g` stopped.
+//! 4. Each row is inserted verbatim at `0x31 ‖ t ‖ n ‖ rd ‖ family ‖ tuple` ([`StagingTxn::stage_insert`]): its §3.5
+//!    value keeps the source's `0x30` header (ruling Q1 (a)) and is decoded under the `0x31` key first; a key already
+//!    there is `BAK_REPOSITORY_INTEGRITY` and the whole transaction rolls back.
+//! 5. The record's cursor is advanced by compare-and-set at the revision step 2 read; the commit is self-marked.
+//!
+//! A start's generation bump writes the same record key, so a batch of the old generation in flight conflicts with it.
+//!
+//! **Complete** ([`complete_stage`]): the fence as above; the writer's [`CompleteReport`] must equal the record's
+//! cursor; `Staging → Staged` by compare-and-set at the same generation, with the caller's `bak.restore.staged` T1 row
+//! in partition 0. A replay on `Staged` with an equal report answers and writes nothing.
+//!
+//! **Fail** ([`fail_staging`]): the fence; `Staging → Failed{code}` by compare-and-set with the caller's audit row; a
+//! restore that staged rows is left `discard_pending` and keeps the head, one that staged none frees it.
+//!
+//! **Discard** ([`discard_step`]), idempotent and resumable: on a `Failed` or `Aborted` restore with `discard_pending`,
+//! one transaction deletes up to [`DISCARD_PAGE`] of its `0x31` rows (the gate's one range, never `0x30` or another
+//! restore's); when the page comes back short, the same transaction clears `discard_pending` and frees the head. On any
+//! other restore it is a no-op. No audit row (ruling Q5).
+
+use core::future::Future;
+use core::num::NonZeroU64;
+
+use nv_stx_backup::restore::StageFence;
+use nv_stx_backup::restore_stage::{
+    Admit, CompleteReport, StageCode, StageCursor, batch_digest, check_batch,
+};
+use nv_stx_backup::snapshot;
+use nv_stx_errors::{NvStxError, bak, md};
+use nv_stx_metadata::authority::{
+    GuardedTxn, MdError, MetadataAuthority, MetadataScope, OutboxEventDraft, OutboxPosition,
+    RestoreHeadKey, RestoreRecordKey, ScopePurpose, TxnOptions,
+};
+use nv_stx_metadata::key::KeyBuf;
+use nv_stx_metadata::records::restore::{RestoreHead, RestoreRecord, RestoreRecordState};
+use nv_stx_types::id::{BackupPolicyId, NamespaceId, RestoreId, TenantId};
+
+use crate::count_versions::within;
+use crate::restore::{check_stage, conflict, emit_one, fenced, free_head, malformed, policy_of};
+
+/// The most `0x31` rows one discard step deletes: with the record and the head, one transaction's 256 mutations.
+pub const DISCARD_PAGE: u32 = 254;
+
+/// The SEAM-17 audit code (`tools/xtask` `audit_codes::CODES` 160, `namespaces.restores.stage`) a `bak.restore.staged`
+/// row names as its action: the staging operation's, whose route is T4-3d's.
+pub const ACTION_RESTORES_STAGE: u32 = 160;
+
+pub(crate) mod sealed {
+    /// Seals [`super::StagingTxn`]: only CP-019 decides which transactions can write the `0x31` domain.
+    pub trait Sealed {}
+}
+
+/// A `GuardedTxn` that can write a restore's `0x31` rows: CP-019's `TikvTxn` (and, in this crate's tests, the
+/// in-memory double). Sealed; every key passes the scope's gate ([`nv_stx_metadata::scope_gate::ScopeGate::staged_write`]),
+/// which admits only a `RestoreStage` scope's own restore header.
+pub trait StagingTxn: GuardedTxn + Send + sealed::Sealed {
+    /// Inserts each `(key, value)` verbatim (insert-if-absent), each value first decoded under its `0x31` key.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` outside the scope's restore header; `MD_VALUE_MALFORMED` / `MD_OWNERSHIP_MISMATCH` for a
+    /// value its key refuses; `BAK_REPOSITORY_INTEGRITY` when a key is already staged; `MD_BOUND_EXCEEDED`; the
+    /// store's class.
+    fn stage_insert(
+        &mut self,
+        rows: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> impl Future<Output = Result<(), MdError>> + Send;
+
+    /// Up to `limit` staged keys of the scope's restore, in key order, read at the transaction's start timestamp.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for any other scope; the store's class.
+    fn staged_keys(
+        &mut self,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<Vec<u8>>, MdError>> + Send;
+
+    /// Deletes each staged key.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` outside the scope's restore header; `MD_BOUND_EXCEEDED`; the store's class.
+    fn stage_delete(
+        &mut self,
+        keys: Vec<Vec<u8>>,
+    ) -> impl Future<Output = Result<(), MdError>> + Send;
+}
+
+/// The SEAM-03 checks a staged value passes under its `0x31` key before it is written (nv-stx2's conditions (1), (2)):
+/// the whole §3.5 decode, so only the header's domain test is relaxed (to Namespace exactly), and explicit none.
+///
+/// # Errors
+/// `MD_KEY_MALFORMED`, `MD_VALUE_MALFORMED`, `MD_OWNERSHIP_MISMATCH`, `MD_UNKNOWN_REQUIRED_CAPABILITY`.
+pub(crate) fn check_staged_value(key: &[u8], value: &[u8]) -> Result<(), MdError> {
+    let (kh, _) = nv_stx_metadata::families::validate_key(key)?;
+    let v = nv_stx_metadata::value::decode_value(&kh, value, crate::authority::KNOWN_CAPS)?;
+    // SEAM-24 INV-BAK-08: T4-3a stages explicit-none values only
+    if v.header.protection != nv_stx_metadata::value::ValueProtection::None {
+        return Err(malformed("a staged value is not explicit none"));
+    }
+    Ok(())
+}
+
+/// What one staging transaction left: the record's state and cursor (for a replay or a no-op, as stored now).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StageWritten {
+    pub restore: RestoreId,
+    pub state: RestoreRecordState,
+    pub stage_generation: u64,
+    pub cursor: StageCursor,
+    pub discard_pending: bool,
+    /// The audit row's outbox position, when one was written.
+    pub audit: Option<OutboxPosition>,
+    /// Nothing was written now: a replay of a committed batch or completion.
+    pub replayed: bool,
+}
+
+/// What the caller's `bak.restore.staged` row names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StagedFacts {
+    pub restore: RestoreId,
+    pub policy: BackupPolicyId,
+    pub stage_generation: NonZeroU64,
+    pub plan_digest: [u8; 32],
+    pub batches: u32,
+    pub rows: u64,
+    pub chain: [u8; 32],
+}
+
+/// What the caller's audit row of a staging failure names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagingFailedFacts {
+    pub restore: RestoreId,
+    pub policy: BackupPolicyId,
+    pub stage_generation: NonZeroU64,
+    /// The registered code name the record is written `Failed` with.
+    pub code: String,
+    /// Whether `0x31` rows are left to discard (the head is then kept).
+    pub discard_pending: bool,
+}
+
+/// The caller's `bak.restore.staged` row (partition 0).
+pub trait StagedAudit: FnOnce(&StagedFacts) -> Result<OutboxEventDraft, MdError> + Send {}
+impl<F: FnOnce(&StagedFacts) -> Result<OutboxEventDraft, MdError> + Send> StagedAudit for F {}
+
+/// The caller's audit row of a staging failure (partition 0).
+pub trait StagingFailedAudit:
+    FnOnce(&StagingFailedFacts) -> Result<OutboxEventDraft, MdError> + Send
+{
+}
+impl<F: FnOnce(&StagingFailedFacts) -> Result<OutboxEventDraft, MdError> + Send> StagingFailedAudit
+    for F
+{
+}
+
+/// What one discard step did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiscardStep {
+    /// The `0x31` rows deleted now.
+    pub deleted: u32,
+    /// No discard is owed any more (cleared now, or none was pending).
+    pub done: bool,
+}
+
+fn violation() -> MdError {
+    NvStxError::builder(md::MD_SCOPE_VIOLATION).build()
+}
+
+fn stage_error(code: StageCode) -> MdError {
+    NvStxError::builder(match code {
+        StageCode::SchemaUnsupported => bak::BAK_SCHEMA_UNSUPPORTED,
+        StageCode::ScopeMismatch => bak::BAK_SCOPE_MISMATCH,
+        StageCode::Integrity => bak::BAK_REPOSITORY_INTEGRITY,
+    })
+    .build()
+}
+
+/// The scope's tenant, namespace and restore: a self-marked `RestoreStage` scope of one restore (and, with `fence`,
+/// the fence's restore).
+fn stage_scope(
+    scope: &MetadataScope,
+    fence: Option<&StageFence>,
+) -> Result<(TenantId, NamespaceId, RestoreId), MdError> {
+    // SEAM-03 INV-MD-02: only the staging scope of this very restore, with its own reconcile identity
+    if scope.purpose() != ScopePurpose::RestoreStage || scope.self_marked_commit().is_none() {
+        return Err(violation());
+    }
+    match (
+        scope.tenant_id(),
+        scope.namespace_id(),
+        scope.stage_restore(),
+    ) {
+        (Some(t), Some(n), Some(rd)) if fence.is_none_or(|f| f.restore == *rd) => Ok((t, n, *rd)),
+        _ => Err(violation()),
+    }
+}
+
+/// The record's cursor (its v1 rules hold the shape).
+fn cursor_of(r: &RestoreRecord) -> Result<StageCursor, MdError> {
+    let d32 = |b: &[u8]| {
+        if b.is_empty() {
+            Ok([0; 32])
+        } else {
+            <[u8; 32]>::try_from(b).map_err(|_| malformed("restore stage digest is not 32 bytes"))
+        }
+    };
+    Ok(StageCursor {
+        batches: r.staged_batches,
+        rows: r.staged_rows,
+        chain: d32(&r.stage_chain)?,
+        last_digest: d32(&r.last_batch_digest)?,
+    })
+}
+
+fn set_cursor(r: &mut RestoreRecord, c: &StageCursor) {
+    r.staged_batches = c.batches;
+    r.staged_rows = c.rows;
+    r.stage_chain = c.chain.to_vec();
+    r.last_batch_digest = c.last_digest.to_vec();
+}
+
+fn written(
+    restore: RestoreId,
+    r: &RestoreRecord,
+    audit: Option<OutboxPosition>,
+    replayed: bool,
+) -> Result<StageWritten, MdError> {
+    Ok(StageWritten {
+        restore,
+        state: r.state(),
+        stage_generation: r.stage_generation,
+        cursor: cursor_of(r)?,
+        discard_pending: r.discard_pending,
+        audit,
+        replayed,
+    })
+}
+
+/// Commits a write, rolls back a replay or a refusal.
+async fn finish<T: GuardedTxn>(
+    txn: T,
+    staged: Result<StageWritten, MdError>,
+    what: &'static str,
+) -> Result<StageWritten, MdError> {
+    match staged {
+        // the commit is self-marked (the scope's CommitId): no marker row
+        Ok(w) if !w.replayed => txn.commit(None).await.map(|_| w).inspect_err(|e| {
+            tracing::warn!(step = "commit", op = what, code = %e.code(), err = ?e, "cp-019: a restore staging write failed");
+        }),
+        Ok(w) => {
+            let _ = txn.rollback().await;
+            Ok(w)
+        }
+        Err(e) => {
+            tracing::warn!(step = "stage", op = what, code = %e.code(), err = ?e, "cp-019: a restore staging write failed");
+            let _ = txn.rollback().await;
+            Err(e)
+        }
+    }
+}
+
+/// Stages batch `index` (`frames`, §3.10.3 kind 4 frames) of `fence`'s restore (module docs "Stage a batch").
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION`; `BAK_SCHEMA_UNSUPPORTED`, `BAK_SCOPE_MISMATCH` or `BAK_REPOSITORY_INTEGRITY` for the batch;
+/// `BAK_RESTORE_STATE_CONFLICT` for a stale fence or an index out of turn; `MD_VALUE_MALFORMED`; `MD_DEADLINE`; the
+/// store's class. Nothing is written on any of them.
+pub async fn stage_batch<A>(
+    store: &A,
+    scope: &MetadataScope,
+    fence: &StageFence,
+    index: u32,
+    frames: &[u8],
+) -> Result<StageWritten, MdError>
+where
+    A: MetadataAuthority,
+    for<'t> A::Txn<'t>: StagingTxn,
+{
+    let (t, n, rd) = stage_scope(scope, Some(fence))?;
+    let rows = snapshot::rows(frames).ok_or_else(|| stage_error(StageCode::Integrity))?;
+    // SEAM-24 INV-BAK-07: the batch is judged before anything is read or written
+    check_batch(&rows, &t, &n).map_err(stage_error)?;
+    let digest = batch_digest(frames);
+    let mut staged = Vec::with_capacity(rows.len());
+    for (family, tuple, value) in &rows {
+        // SEAM-24 INV-BAK-29: the source key's tuple under this restore's own 0x31 header, the value verbatim
+        let mut key =
+            KeyBuf::staging(t.as_bytes(), n.as_bytes(), rd.as_bytes(), *family)?.finish()?;
+        key.extend_from_slice(tuple);
+        staged.push((key, value.to_vec()));
+    }
+    let count = u32::try_from(staged.len()).map_err(|_| stage_error(StageCode::Integrity))?;
+    within(scope.deadline())?;
+    let mut txn = store
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let out = stage_rows(&mut txn, fence, index, digest, count, staged).await;
+    finish(txn, out, "stage_batch").await
+}
+
+async fn stage_rows<T: StagingTxn>(
+    txn: &mut T,
+    fence: &StageFence,
+    index: u32,
+    digest: [u8; 32],
+    count: u32,
+    rows: Vec<(Vec<u8>, Vec<u8>)>,
+) -> Result<StageWritten, MdError> {
+    // SEAM-24 INV-BAK-12: (ruling R-c) a stale writer stops before it writes anything
+    let row = check_stage(txn, fence).await?;
+    let mut record = row.record;
+    let cursor = cursor_of(&record)?;
+    match cursor.admit(index, &digest) {
+        Admit::Apply => {}
+        Admit::Replay => return written(fence.restore, &record, None, true),
+        Admit::Conflict => {
+            tracing::warn!(
+                restore = %fence.restore.to_text(),
+                index,
+                staged = cursor.batches,
+                "cp-019: a staging batch out of turn was refused"
+            );
+            return Err(conflict());
+        }
+    }
+    let next = cursor
+        .advance(count, digest)
+        .ok_or_else(|| NvStxError::builder(md::MD_BOUND_EXCEEDED).build())?;
+    txn.stage_insert(rows).await?;
+    set_cursor(&mut record, &next);
+    // SEAM-03 INV-MD-12: the cursor by compare-and-set at the revision the fence read
+    txn.put_if_revision(
+        &RestoreRecordKey {
+            restore: fence.restore,
+        },
+        &record,
+        Some(row.revision),
+    )?;
+    written(fence.restore, &record, None, false)
+}
+
+/// Moves `fence`'s restore `Staging → Staged` once `report` equals its cursor (module docs "Complete").
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION`; `BAK_RESTORE_STATE_CONFLICT` for a stale fence or a report that is not the cursor; the audit
+/// closure's refusal; `MD_DEADLINE`; the store's class. Nothing is written on any of them.
+pub async fn complete_stage<A, F>(
+    store: &A,
+    scope: &MetadataScope,
+    fence: &StageFence,
+    report: &CompleteReport,
+    audit: F,
+) -> Result<StageWritten, MdError>
+where
+    A: MetadataAuthority,
+    F: StagedAudit,
+{
+    stage_scope(scope, Some(fence))?;
+    within(scope.deadline())?;
+    let mut txn = store
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let out = stage_complete(&mut txn, fence, report, audit).await;
+    finish(txn, out, "complete_stage").await
+}
+
+async fn stage_complete<T: GuardedTxn, F: StagedAudit>(
+    txn: &mut T,
+    fence: &StageFence,
+    report: &CompleteReport,
+    audit: F,
+) -> Result<StageWritten, MdError> {
+    let key = RestoreRecordKey {
+        restore: fence.restore,
+    };
+    // SEAM-24 INV-BAK-12: a completion already committed at this fence, for this report, answers and writes nothing
+    if let Some(r) = txn.get_for_update::<RestoreRecord>(&key).await?
+        && fenced(&r.record, fence, RestoreRecordState::Staged)
+        && report.matches(&cursor_of(&r.record)?)
+    {
+        return written(fence.restore, &r.record, None, true);
+    }
+    let row = check_stage(txn, fence).await?;
+    let mut record = row.record;
+    // SEAM-24 INV-BAK-12: Staged only with exactly what the record counted, never the writer's claim alone
+    if !report.matches(&cursor_of(&record)?) {
+        tracing::warn!(
+            restore = %fence.restore.to_text(),
+            "cp-019: a staging completion whose report is not the record's cursor was refused"
+        );
+        return Err(conflict());
+    }
+    let policy = policy_of(&record)?;
+    let plan_digest = <[u8; 32]>::try_from(record.plan_digest.as_slice())
+        .map_err(|_| malformed("restore plan_digest is not 32 bytes"))?;
+    record.state = RestoreRecordState::Staged as i32;
+    // SEAM-03 INV-MD-12: by compare-and-set at the revision read, the generation unchanged
+    txn.put_if_revision(&key, &record, Some(row.revision))?;
+    // SEAM-18 INV-TEL-02: bak.restore.staged commits with the Staged record or not at all
+    let draft = audit(&StagedFacts {
+        restore: fence.restore,
+        policy,
+        stage_generation: fence.generation,
+        plan_digest,
+        batches: report.batches,
+        rows: report.rows,
+        chain: report.chain,
+    })?;
+    let at = emit_one(txn, draft).await?;
+    written(fence.restore, &record, Some(at), false)
+}
+
+/// Fails `fence`'s staging restore with the registered code `code` (module docs "Fail").
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION`; `MD_VALUE_MALFORMED` for a code that is not a code name; `BAK_RESTORE_STATE_CONFLICT` for a
+/// stale fence; the audit closure's refusal; `MD_DEADLINE`; the store's class. Nothing is written on any of them.
+pub async fn fail_staging<A, F>(
+    store: &A,
+    scope: &MetadataScope,
+    fence: &StageFence,
+    code: &str,
+    audit: F,
+) -> Result<StageWritten, MdError>
+where
+    A: MetadataAuthority,
+    F: StagingFailedAudit,
+{
+    let (_, n, _) = stage_scope(scope, Some(fence))?;
+    let b = code.as_bytes();
+    if !(b.first().is_some_and(u8::is_ascii_uppercase)
+        && b.len() <= 64
+        && b.iter()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_'))
+    {
+        return Err(malformed("a staging failure names no code"));
+    }
+    within(scope.deadline())?;
+    let mut txn = store
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let out = stage_fail(&mut txn, n, fence, code, audit).await;
+    finish(txn, out, "fail_staging").await
+}
+
+async fn stage_fail<T: GuardedTxn, F: StagingFailedAudit>(
+    txn: &mut T,
+    n: NamespaceId,
+    fence: &StageFence,
+    code: &str,
+    audit: F,
+) -> Result<StageWritten, MdError> {
+    let row = check_stage(txn, fence).await?;
+    let mut record = row.record;
+    let policy = policy_of(&record)?;
+    record.state = RestoreRecordState::Failed as i32;
+    code.clone_into(&mut record.failure_code);
+    // SEAM-24 INV-BAK-12: (ruling Q5) staged rows are owed a discard; the head stays held until it completes
+    record.discard_pending = record.staged_batches > 0;
+    // SEAM-03 INV-MD-12: by compare-and-set at the revision the fence read
+    txn.put_if_revision(
+        &RestoreRecordKey {
+            restore: fence.restore,
+        },
+        &record,
+        Some(row.revision),
+    )?;
+    if !record.discard_pending {
+        free_head(txn, n, fence.restore).await?;
+    }
+    // SEAM-18 INV-TEL-02: the failure's row commits with the Failed record or not at all
+    let draft = audit(&StagingFailedFacts {
+        restore: fence.restore,
+        policy,
+        stage_generation: fence.generation,
+        code: code.to_owned(),
+        discard_pending: record.discard_pending,
+    })?;
+    let at = emit_one(txn, draft).await?;
+    written(fence.restore, &record, Some(at), false)
+}
+
+/// One bounded discard step of the scope's restore (module docs "Discard").
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION`; `BAK_RESTORE_STATE_CONFLICT` for a restore that is not there; `MD_DEADLINE`; the store's
+/// class. A step that fails wrote nothing; the next one resumes.
+pub async fn discard_step<A>(store: &A, scope: &MetadataScope) -> Result<DiscardStep, MdError>
+where
+    A: MetadataAuthority,
+    for<'t> A::Txn<'t>: StagingTxn,
+{
+    let (_, n, rd) = stage_scope(scope, None)?;
+    within(scope.deadline())?;
+    let mut txn = store
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    match discard_rows(&mut txn, n, rd).await {
+        Ok((step, true)) => txn.commit(None).await.map(|_| step).inspect_err(|e| {
+            tracing::warn!(step = "commit", op = "discard_step", code = %e.code(), err = ?e, "cp-019: a restore discard step failed");
+        }),
+        Ok((step, false)) => {
+            let _ = txn.rollback().await;
+            Ok(step)
+        }
+        Err(e) => {
+            tracing::warn!(step = "stage", op = "discard_step", code = %e.code(), err = ?e, "cp-019: a restore discard step failed");
+            let _ = txn.rollback().await;
+            Err(e)
+        }
+    }
+}
+
+/// The step and whether it wrote.
+async fn discard_rows<T: StagingTxn>(
+    txn: &mut T,
+    n: NamespaceId,
+    rd: RestoreId,
+) -> Result<(DiscardStep, bool), MdError> {
+    let key = RestoreRecordKey { restore: rd };
+    let row = txn
+        .get_for_update::<RestoreRecord>(&key)
+        .await?
+        .ok_or_else(conflict)?;
+    let mut record = row.record;
+    let over = matches!(
+        record.state(),
+        RestoreRecordState::Failed | RestoreRecordState::Aborted
+    );
+    // SEAM-24 INV-BAK-12: only a restore that is over and owes a discard loses its staged rows
+    if !(over && record.discard_pending) {
+        let done = !record.discard_pending;
+        return Ok((DiscardStep { deleted: 0, done }, false));
+    }
+    // SEAM-03 INV-MD-07: the gate's one range of this restore's own 0x31 header, never 0x30 or another restore
+    let keys = txn.staged_keys(DISCARD_PAGE).await?;
+    let deleted = u32::try_from(keys.len()).map_err(|_| malformed("discard page above u32"))?;
+    txn.stage_delete(keys).await?;
+    let done = deleted < DISCARD_PAGE;
+    if done {
+        record.discard_pending = false;
+        // SEAM-03 INV-MD-12: the record and the head by compare-and-set at the revisions read
+        txn.put_if_revision(&key, &record, Some(row.revision))?;
+        free_head(txn, n, rd).await?;
+        tracing::info!(restore = %rd.to_text(), "cp-019: a restore's staged rows are discarded; its head is freed");
+    }
+    Ok((DiscardStep { deleted, done }, true))
+}
+
+/// The namespace's open restore when it owes a discard (S4.18 T4-3a): what a create drains before it plans. Read under
+/// the namespace's `RestoreAdmin` scope, in one read-only transaction.
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION`; `MD_VALUE_MALFORMED` for a head naming a restore that is not there; `MD_DEADLINE`; the
+/// store's class.
+pub async fn pending_discard<A: MetadataAuthority>(
+    store: &A,
+    scope: &MetadataScope,
+) -> Result<Option<RestoreId>, MdError> {
+    if scope.purpose() != ScopePurpose::RestoreAdmin || scope.self_marked_commit().is_none() {
+        return Err(violation());
+    }
+    let n = scope.namespace_id().ok_or_else(violation)?;
+    within(scope.deadline())?;
+    let mut txn = store
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let answer = pending_of(&mut txn, n).await;
+    let _ = txn.rollback().await;
+    answer
+}
+
+async fn pending_of<T: GuardedTxn>(
+    txn: &mut T,
+    n: NamespaceId,
+) -> Result<Option<RestoreId>, MdError> {
+    let Some(head) = txn
+        .get::<RestoreHead>(&RestoreHeadKey { namespace: n })
+        .await?
+        .and_then(|h| h.record.open)
+    else {
+        return Ok(None);
+    };
+    let open = <[u8; 16]>::try_from(head.as_slice())
+        .ok()
+        .and_then(|b| RestoreId::from_bytes(b).ok())
+        .ok_or_else(|| malformed("restore head open is not a RestoreId"))?;
+    let held = txn
+        .get::<RestoreRecord>(&RestoreRecordKey { restore: open })
+        .await?
+        .ok_or_else(|| malformed("the restore head names a restore that is not there"))?;
+    Ok(held.record.discard_pending.then_some(open))
+}
+
+impl crate::authority::TikvAuthority {
+    /// One bounded discard step of the scope's restore ([`discard_step`]).
+    ///
+    /// # Errors
+    /// As [`discard_step`].
+    pub async fn restore_discard_step(
+        &self,
+        scope: &MetadataScope,
+    ) -> Result<DiscardStep, MdError> {
+        discard_step(self, scope).await
+    }
+
+    /// The namespace's open restore when it owes a discard ([`pending_discard`]).
+    ///
+    /// # Errors
+    /// As [`pending_discard`].
+    pub async fn restore_pending_discard(
+        &self,
+        scope: &MetadataScope,
+    ) -> Result<Option<RestoreId>, MdError> {
+        pending_discard(self, scope).await
+    }
+}
