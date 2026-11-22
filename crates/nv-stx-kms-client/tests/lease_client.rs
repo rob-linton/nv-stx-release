@@ -40,12 +40,16 @@ use nv_stx_kms_proto::frame::{
     DEFAULT_MAX_BODY, FrameHeader, HEADER_LEN, decode_body, decode_frame, encode_frame,
 };
 use nv_stx_kms_proto::keyref::{KeyDomain, KeyRef};
-use nv_stx_kms_proto::lease_types::KeySelector;
+use nv_stx_kms_proto::lease_types::{
+    KeySelector, KeyTransportReport, KeyTransportReportParts, Separation,
+};
 use nv_stx_kms_proto::messages::{self as wire, Message, NODE_MODE_DEVELOPMENT};
 use nv_stx_kms_proto::registry::{KeyOps, KeyPurpose, KeyStatus, KmsClientRole, ReleaseMode};
 use nv_stx_locks::MonotonicClock;
 use nv_stx_types::ServiceRole;
-use nv_stx_types::id::{InstanceId, LeaseId, NodeId};
+use nv_stx_types::canon::Cbe;
+use nv_stx_types::id::{InstanceId, KeyAuthorityId, LeaseId, NodeId};
+use nv_stx_types::profile::{KeyAuthorityRef, ProfileRef as DmProfileRef};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{CertificateError, RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 
@@ -102,6 +106,50 @@ fn golden_ack() -> wire::HelloAck {
     match golden("hello-ack") {
         Message::HelloAck(a) => a,
         other => panic!("{other:?}"),
+    }
+}
+
+/// The authority [`other_authority_ack`] names: not the golden ack's (`0x0A01`).
+fn other_authority() -> KeyAuthorityId {
+    KeyAuthorityId::from_bytes(0x0B02u128.to_be_bytes()).unwrap()
+}
+
+/// What a reconnect to another key authority answers: the golden ack from [`other_authority`] with dedicated host
+/// custody (and its `Host` separation, SEAM-15 §3.19 rule 8) in both the report and `custody_profile`; the rest is the
+/// golden ack's.
+fn other_authority_ack() -> wire::HelloAck {
+    let golden = golden_ack();
+    let r = golden.transport_report().unwrap();
+    let custody = DmProfileRef {
+        id: "kms-custody-dedicated-host".parse().unwrap(),
+        version: 1,
+    };
+    let report = KeyTransportReport::new(KeyTransportReportParts {
+        authority: other_authority(),
+        profile: r.profile().clone(),
+        transport: r.transport(),
+        tls_version: r.tls_version(),
+        cipher_suite: r.cipher_suite(),
+        kx_group: r.kx_group(),
+        kx_class: r.kx_class(),
+        server_auth_alg: r.server_auth_alg(),
+        client_auth_alg: r.client_auth_alg(),
+        auth_class: r.auth_class(),
+        resumed: r.resumed(),
+        fresh_kx_on_resumption: r.fresh_kx_on_resumption(),
+        custody: custody.clone(),
+        downstream_hops: r.downstream_hops().to_vec(),
+        development_boundary: false,
+        separation: Some(Separation::Host),
+    })
+    .unwrap();
+    wire::HelloAck {
+        authority_id: other_authority().as_bytes().to_vec(),
+        transport: Some(wire::TransportReport {
+            report: report.to_cbe_vec(),
+        }),
+        custody_profile: Some(wire::ProfileRef::from_typed(&custody)),
+        ..golden
     }
 }
 
@@ -368,12 +416,13 @@ fn write_frame(tls: &mut ServerTls, stream: u64, msg: &Message) {
     tls.flush().unwrap();
 }
 
-/// Serves one connection: the handshake, `HELLO`, then one `AcquireLease` per `answers` entry.
+/// Serves one connection: the handshake, `HELLO` answered with `ack`, then one `AcquireLease` per `answers` entry.
 fn serve_one(
     listener: &UnixListener,
     cfg: Arc<ServerConfig>,
     answers: &[Answer],
     clock: &ManualClock,
+    ack: wire::HelloAck,
 ) -> Seen {
     let mut seen = Seen::default();
     let (sock, _) = listener.accept().unwrap();
@@ -396,7 +445,6 @@ fn serve_one(
         return seen;
     };
     seen.frames_read += 1;
-    let ack = golden_ack();
     let ack_stamp = ack.stamp.clone();
     let ack_seq = ack.revocation_seq;
     write_frame(&mut tls, 0, &Message::HelloAck(ack));
@@ -477,7 +525,7 @@ fn serve_one(
     seen
 }
 
-/// Runs `client` against a stub serving one connection with `answers`.
+/// Runs `client` against a stub serving one connection with `answers`, its `HELLO` answered with the golden ack.
 fn with_stub<T: Send>(
     bed: &Bed,
     server: Arc<ServerConfig>,
@@ -485,12 +533,24 @@ fn with_stub<T: Send>(
     clock: &ManualClock,
     client: impl FnOnce(LocalKmsConfig) -> T + Send,
 ) -> (Seen, T) {
+    with_stub_acked(bed, server, answers, clock, golden_ack(), client)
+}
+
+/// [`with_stub`] with the stub answering `HELLO` with `ack`.
+fn with_stub_acked<T: Send>(
+    bed: &Bed,
+    server: Arc<ServerConfig>,
+    answers: &[Answer],
+    clock: &ManualClock,
+    ack: wire::HelloAck,
+    client: impl FnOnce(LocalKmsConfig) -> T + Send,
+) -> (Seen, T) {
     static N: AtomicU32 = AtomicU32::new(0);
     let path = bed.socket(&format!("kms-{}.sock", N.fetch_add(1, Ordering::Relaxed)));
     let listener = UnixListener::bind(&path).unwrap();
     let cfg = bed.client(path.clone());
     let r = std::thread::scope(|s| {
-        let stub = s.spawn(|| serve_one(&listener, server, answers, clock));
+        let stub = s.spawn(|| serve_one(&listener, server, answers, clock, ack));
         let got = client(cfg);
         (stub.join().unwrap(), got)
     });
@@ -1201,4 +1261,175 @@ fn provider_fails_closed_when_unreachable_and_is_ready_against_a_kms() {
     );
     // a caller without a record sealer is still refused; storage's CP-011 sealer (slice 2b) is admitted
     assert_eq!(admitted, (Err(KeyError::PurposeNotImplemented), Ok(())));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// KeyAuthorityRef (nv-stx7's SEAM-15 ruling Q4, 22 November 2026)
+
+/// The transport profile written out (the independent oracle: not derived from the client's `REQUIRED_PROFILE`).
+fn hybrid_kms_1() -> DmProfileRef {
+    DmProfileRef {
+        id: "hybrid-kms".parse().unwrap(),
+        version: 1,
+    }
+}
+
+/// ALLOW: after `HELLO_ACK` the session exposes the SEAM-02 `KeyAuthorityRef` of that ack: its authority, its
+/// `custody_profile` (the golden `kms-custody-dedicated-dpu@1`) and the `hybrid-kms@1` transport the server's report
+/// met, with the stamp's deciding member, consistent with `key_authority()`. Reconnect: a new session to another
+/// authority (`0x0B02`, `kms-custody-dedicated-host@1`) yields that session's authority and custody, never the first.
+#[test]
+fn allow_key_authority_ref_carries_the_hello_ack_custody_and_a_reconnect_yields_the_new_one() {
+    let bed = Bed::new("authref");
+    let c = clock();
+    let golden = golden_ack();
+    let golden_authority =
+        KeyAuthorityId::from_bytes(<[u8; 16]>::try_from(golden.authority_id.as_slice()).unwrap())
+            .unwrap();
+    let member = golden
+        .stamp
+        .clone()
+        .unwrap()
+        .to_typed()
+        .unwrap()
+        .member_id();
+    let dpu = DmProfileRef {
+        id: "kms-custody-dedicated-dpu".parse().unwrap(),
+        version: 1,
+    };
+    assert_eq!(
+        golden
+            .custody_profile
+            .as_ref()
+            .unwrap()
+            .to_typed("custody_profile")
+            .unwrap(),
+        dpu,
+        "the golden ack's custody"
+    );
+    let (seen, (first, plain)) = with_stub(
+        &bed,
+        bed.server(&node_a(), ServiceRole::Kms),
+        &[],
+        &c,
+        |cfg| {
+            let s = KmsSession::connect(&cfg, hello()).unwrap();
+            (s.key_authority_ref(), s.key_authority())
+        },
+    );
+    assert!(seen.handshake_ok);
+    assert_eq!(seen.frames_read, 1, "HELLO only: the getters send nothing");
+    assert_eq!(
+        first,
+        Some((
+            KeyAuthorityRef {
+                authority: golden_authority,
+                custody: dpu.clone(),
+                transport: hybrid_kms_1(),
+            },
+            member
+        ))
+    );
+    assert_eq!(plain, Some((golden_authority, member)));
+
+    // a reconnect: a new session, a new HELLO, another authority
+    let (seen, second) = with_stub_acked(
+        &bed,
+        bed.server(&node_a(), ServiceRole::Kms),
+        &[],
+        &c,
+        other_authority_ack(),
+        |cfg| {
+            KmsSession::connect(&cfg, hello())
+                .unwrap()
+                .key_authority_ref()
+        },
+    );
+    assert!(seen.handshake_ok);
+    let (second, second_member) = second.unwrap();
+    assert_ne!(other_authority(), golden_authority);
+    assert_eq!(
+        second,
+        KeyAuthorityRef {
+            authority: other_authority(),
+            custody: DmProfileRef {
+                id: "kms-custody-dedicated-host".parse().unwrap(),
+                version: 1,
+            },
+            transport: hybrid_kms_1(),
+        }
+    );
+    assert_ne!(
+        second.custody, dpu,
+        "the first session's custody is not carried over"
+    );
+    assert_eq!(second_member, member);
+}
+
+/// DENY: a session the last call left unusable (the KMS dropped the connection before answering `AcquireLease`) names
+/// no `KeyAuthorityRef`; the same session answered one before the failed call (PRESERVE).
+#[test]
+fn deny_key_authority_ref_is_none_once_the_session_is_unusable() {
+    let bed = Bed::new("authref-unusable");
+    let c = clock();
+    let (_, (before, failed, after)) = with_stub(
+        &bed,
+        bed.server(&node_a(), ServiceRole::Kms),
+        &[Answer::Drop { delay_ms: 0 }],
+        &c,
+        |cfg| {
+            let mut s = KmsSession::connect(&cfg, hello()).unwrap();
+            let before = s.key_authority_ref();
+            let failed = s.acquire(&mut request(600_000), [1u8; 32], &c).is_err();
+            (before, failed, s.key_authority_ref())
+        },
+    );
+    assert!(
+        before.is_some(),
+        "PRESERVE: the usable session names its authority"
+    );
+    assert!(failed, "the dropped answer fails the call");
+    assert_eq!(after, None, "an unusable session names no authority");
+}
+
+/// DENY: a provider with no session for the scope (nothing listens) answers `AuthorityUnavailable`, never a default
+/// authority or custody (storage maps it to 503 `ERR_DEPENDENCY_UNAVAILABLE`). ALLOW: the same call against the stub
+/// KMS opens the scope's session and answers the `HELLO_ACK`'s `KeyAuthorityRef`.
+#[test]
+fn provider_key_authority_ref_fails_closed_without_a_session_and_reads_the_hello_ack() {
+    let bed = Bed::new("provider-authref");
+    let c = clock();
+    let scope = *domain().scope();
+    // DENY
+    let p = KmsProvider::new(
+        bed.client(bed.socket("nobody-listens.sock")),
+        provider_hello(),
+    );
+    assert_eq!(
+        p.key_authority_ref(&scope),
+        Err(KeyError::AuthorityUnavailable)
+    );
+    // ALLOW
+    let (seen, got) = with_stub(
+        &bed,
+        bed.server(&node_a(), ServiceRole::Kms),
+        &[],
+        &c,
+        |cfg| KmsProvider::new(cfg, provider_hello()).key_authority_ref(&scope),
+    );
+    assert!(seen.handshake_ok);
+    assert_eq!(seen.frames_read, 1, "one HELLO and nothing else");
+    let (r, _) = got.unwrap();
+    assert_eq!(
+        r.authority,
+        golden_ack().transport_report().unwrap().authority()
+    );
+    assert_eq!(
+        r.custody,
+        DmProfileRef {
+            id: "kms-custody-dedicated-dpu".parse().unwrap(),
+            version: 1,
+        }
+    );
+    assert_eq!(r.transport, hybrid_kms_1());
 }

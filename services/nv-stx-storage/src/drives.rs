@@ -57,11 +57,20 @@ pub(crate) struct DriveConfig {
 impl DriveConfig {
     /// The `generic-host` profile: 4 threads per drive. Buffered `pwritev` plus `fdatasync` is synchronous, so one
     /// thread is queue depth 1 on its drive; writeback stays asynchronous until the sync, so a few threads suffice.
-    /// A starting value: S6.27 step 0 measures 2, 4 and 8.
+    /// A starting value: S6.27 step 0 measures 2, 4 and 8. The storage key `drive_threads` (absent: this value) sets
+    /// the thread count the GET host starts with ([`DriveConfig::with_threads`]).
     pub(crate) const GENERIC: Self = Self {
         threads: 4,
         depth: DRIVE_DEPTH,
     };
+
+    /// This profile with `threads` threads per drive (S6.27, the `drive_threads` key; the depth is unchanged).
+    pub(crate) const fn with_threads(self, threads: usize) -> Self {
+        Self {
+            threads,
+            depth: self.depth,
+        }
+    }
     /// The `bluefield` profile: 2 threads per drive (8 cores, one data disk on fsp01 today).
     #[allow(
         dead_code,
@@ -289,6 +298,15 @@ impl<P: EncodedStore + PoolIdOf> DriveSet<P> {
     /// run over each.
     pub(crate) fn each(&self) -> impl Iterator<Item = (DriveId, &P)> {
         self.drives.iter().map(|d| (d.id, &*d.store))
+    }
+
+    /// The writer threads each drive started, in [`DriveSet::each`] order (tests: the `drive_threads` key's effect).
+    #[cfg(test)]
+    pub(crate) fn threads_per_drive(&self) -> Vec<usize> {
+        self.drives
+            .iter()
+            .map(|d| d.threads.lock().map_or(0, |t| t.len()))
+            .collect()
     }
 
     /// Whether the node has stopped taking writes after a drive failed (S6.27 R2).

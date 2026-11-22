@@ -309,6 +309,8 @@ pub(crate) struct Script {
     /// (S3 If-None-Match) Storage offers bit 26 `exec.put-if-none-match`; off, it is an older storage that would drop
     /// `PutTarget.if_none_match_any` as an unknown field and overwrite.
     pub(crate) put_if_none_match: bool,
+    /// (S1.16) Storage offers bit 11 `reconcile.fence` (a storage whose exec host serves EXEC 4 `Reconcile`).
+    pub(crate) reconcile_fence: bool,
     /// (S5.6-3a slice 1c) The `instance.id` HELLO_ACK asserts (normally [`STORAGE_INSTANCE`]).
     pub(crate) instance_id: [u8; 16],
     /// (S4.20) Storage offers feature bit 14 `meta.meter-checkpoint`, as a META host with meter ports does; off, it is
@@ -364,6 +366,7 @@ impl Script {
             object_lock: true,
             put_pin: true,
             put_if_none_match: true,
+            reconcile_fence: false,
             instance_id: STORAGE_INSTANCE,
             meter_checkpoint: false,
         }
@@ -463,6 +466,9 @@ fn storage_hello(s: &Script) -> LocalHello {
     }
     if s.put_if_none_match {
         supported = supported.with(Feature::EXEC_PUT_IF_NONE_MATCH);
+    }
+    if s.reconcile_fence {
+        supported = supported.with(Feature::RECONCILE_FENCE);
     }
     if s.exec_offer {
         supported = supported.with(Feature::EXEC_COMPLETE_CONTINUATION);

@@ -3621,3 +3621,103 @@ fn s47_folder_put_complete_is_held_to_its_pin() {
     assert_eq!(md.0.lock().unwrap().commits, commits + 1, "one commit");
     assert_eq!(state(&md, &ctx), UploadState::Completed);
 }
+
+/// S1.16 (G4 PR-1): the reconcile of a Complete's `CommitId` with `CommitTarget{bucket, key, generation}`.
+fn reconcile_complete(
+    md: &Mem,
+    ctx: &RequestContext,
+    commit: u8,
+    generation: InternalGenerationId,
+) -> Result<crate::pipeline::reconcile::Resolution, NvStxError> {
+    let k = key(KEY);
+    block_on(crate::pipeline::reconcile::reconcile_paced(
+        md,
+        ctx,
+        CommitId::from_bytes([commit; 16]).unwrap(),
+        &crate::pipeline::reconcile::CommitTarget {
+            bucket: bucket_ctx().bucket,
+            key: &k,
+            generation,
+            chunks: None,
+        },
+        &crate::pipeline::publication::tests::TestPacer::new(),
+    ))
+}
+
+/// CT-RPC-14 (unit part), S1.16 G4 PR-1, Complete marker site 1 (`complete_upload`): a published Complete reconciles
+/// `Committed` with its multipart ETag and version; an unpublished one is fenced (`Abandoned` written) and its later
+/// publication of that CommitId fails, publishing nothing.
+#[test]
+fn ct_rpc_14_complete_upload_reconciles_committed_or_is_fenced() {
+    use crate::pipeline::reconcile::Resolution;
+    let ctx = context();
+    // ALLOW: published, then reconciled
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC5).unwrap();
+    let commits = md.0.lock().unwrap().commits;
+    assert_eq!(
+        reconcile_complete(&md, &ctx, 0xC5, complete_gen()).unwrap(),
+        Resolution::Committed {
+            version: Some((CommitId::from_bytes([0xC5; 16]).unwrap(), 1)),
+            versioned: false,
+            etag: ETAG_E1_E2.to_vec(),
+        }
+    );
+    assert_eq!(
+        md.0.lock().unwrap().commits,
+        commits,
+        "the reconcile wrote nothing"
+    );
+    // fenced first: the Complete under that CommitId can never publish
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    assert_eq!(
+        reconcile_complete(&md, &ctx, 0xC6, complete_gen()).unwrap(),
+        Resolution::Withdrawn
+    );
+    assert!(complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC6).is_err());
+    assert_eq!(
+        state(&md, &ctx),
+        UploadState::Initiated,
+        "nothing published"
+    );
+    assert_eq!(
+        reconcile_complete(&md, &ctx, 0xC6, complete_gen()).unwrap(),
+        Resolution::Abandoned,
+        "a repeat answers fenced again"
+    );
+}
+
+/// CT-RPC-14 (unit part), S1.16 G4 PR-1, Complete marker site 2 (`complete_upload_ordered`): as site 1.
+#[test]
+fn ct_rpc_14_ordered_complete_reconciles_committed_or_is_fenced() {
+    use crate::pipeline::reconcile::Resolution;
+    let ctx = context();
+    let generation = |c: u8| InternalGenerationId::from_bytes([c ^ 0x0F; 16]).unwrap();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let p = plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap();
+    ordered(&md, &ctx, &p, 0xD1, 100).unwrap();
+    assert_eq!(
+        reconcile_complete(&md, &ctx, 0xD1, generation(0xD1)).unwrap(),
+        Resolution::Committed {
+            version: Some((CommitId::from_bytes([0xD1; 16]).unwrap(), 1)),
+            versioned: false,
+            etag: ETAG_E1_E2.to_vec(),
+        }
+    );
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let p = plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap();
+    assert_eq!(
+        reconcile_complete(&md, &ctx, 0xD2, generation(0xD2)).unwrap(),
+        Resolution::Withdrawn
+    );
+    assert!(ordered(&md, &ctx, &p, 0xD2, 100).is_err());
+    assert_eq!(
+        state(&md, &ctx),
+        UploadState::Initiated,
+        "nothing published"
+    );
+}

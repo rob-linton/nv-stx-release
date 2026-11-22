@@ -41,14 +41,16 @@
 //!   the release as `TEL_AUDIT_RESERVE_FULL` at the stream's mutation-floor), and a WARN naming its seq
 //!   ([`LossReport`]). From its release a
 //!   process commits no write: CP-019's membership fence refuses it (`MD_INSTANCE_FENCED`), its records kept for M6b.
-//! - **Return** (S6.23 M6a): a released process whose start replay left nothing unpublished acquires a new lease
-//!   generation over the fenced row (`WriterLease::allow_rejoin`) and rejoins Joining at it (M8 allows Fenced ->
-//!   Joining at a new generation). S6.23 M6b-2 (option R-a, never a late publish): its replay first withdraws every ack
-//!   the fence refused (object-io `withdraw_reconciled`: each `Abandoned` marker with its `io.object.withdrawn` record,
-//!   the node's system actor and action 112 `membership.reconcile`; CP-019 admits exactly that write set through the
-//!   fence), and the lease's rejoin commits the release's FINAL `top.membership.changed` record with it (CP-019
-//!   `rejoin_member_with_final`: once per member and epoch, `dropped` = the acks withdrawn, `late_published` 0).
-//!   A failed withdrawal, or no PROVISIONAL record to finish, keeps C1's stop-for-good.
+//! - **Return** (S6.23 M6a; XO design B, reconcile on return, which replaced M6b-2's option R-a): a released process
+//!   acquires a new lease generation over the fenced row (`WriterLease::allow_rejoin`) and rejoins Joining at it (M8
+//!   allows Fenced -> Joining at a new generation). Its fenced first replay pass HOLDS every answered PUT the membership
+//!   fence refused (`bench_replay`'s `member_fenced` arm: never withdrawn, its record kept, only its own segments off the
+//!   floor), withdraws only the ones a newer version or a later DELETE's order stamp superseded (`io.object.withdrawn`,
+//!   action 112 `membership.reconcile`), and holds as `held_unresolved` the ones it cannot order. The lease's rejoin
+//!   commits the release's FINAL `top.membership.changed` record with it (CP-019 `rejoin_member_with_final`: once per
+//!   member and epoch, with the four counts `late_published`, `superseded`, `dropped` (true loss only) and
+//!   `held_unresolved`), and the second pass after the rejoin publishes the held acks late (`late_published`). A failed
+//!   superseded withdrawal, or no PROVISIONAL record to finish, keeps C1's stop-for-good.
 //! - **Pending buckets** (q162 C2, [`PendingList`]): a windowless process lists each bucket on its own entry (CP-019
 //!   `add_pending_bucket`, the ack waiting on the commit) before its first one-sync ack in it, and rechecks the flag
 //!   period right before the ack (else the write takes two-sync); the start empties the list only once its replay

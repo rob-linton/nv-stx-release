@@ -339,32 +339,37 @@ impl NodeStack {
         r.json()["access_token"].as_str().unwrap().to_owned()
     }
 
+    /// Reserves a one-byte plugin upload session as the administrator under `key`, through this test's own client: the
+    /// open session's upload ID.
+    pub(crate) fn reserve_upload(&self, key: &str) -> String {
+        let reserve = json!({
+            "artifact_kind": "plugin",
+            "release": {"package_id": "p", "release_id": "r", "version": "1.0.0"},
+            "expected_digest": format!("sha256:{}", one_byte_digest()),
+            "total_size": 1
+        })
+        .to_string();
+        let r = self.ask(
+            "POST",
+            nv_stx_mgmt_api::package::UPLOADS_PATH,
+            Some(Who::Admin),
+            &[
+                ("content-type", "application/json"),
+                ("idempotency-key", key),
+            ],
+            reserve.as_bytes(),
+        );
+        assert_eq!(r.status, 201, "harness: reserve {key}: {}", r.body);
+        r.json()["upload_id"].as_str().unwrap().to_owned()
+    }
+
     /// Reserves, sends and completes a one-byte upload as the administrator, then waits (bounded) for its operation to
     /// be terminal, so `operations list|show` answer the same body to the CLI and to the oracle: the upload ID and the
     /// operation ID.
     fn one_operation(&self) -> (String, String) {
         use nv_stx_mgmt_api::package::{CHUNK_SHA256_HEADER, UPLOADS_PATH};
-        let digest: String = nv_stx_package::sha256(b"x")
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let reserve = json!({
-            "artifact_kind": "plugin",
-            "release": {"package_id": "p", "release_id": "r", "version": "1.0.0"},
-            "expected_digest": format!("sha256:{digest}"),
-            "total_size": 1
-        })
-        .to_string();
-        let json = [("content-type", "application/json")];
-        let r = self.ask(
-            "POST",
-            UPLOADS_PATH,
-            Some(Who::Admin),
-            &[json[0], ("idempotency-key", "ik_nodee2ereserve0000000001")],
-            reserve.as_bytes(),
-        );
-        assert_eq!(r.status, 201, "harness: reserve: {}", r.body);
-        let id = r.json()["upload_id"].as_str().unwrap().to_owned();
+        let digest = one_byte_digest();
+        let id = self.reserve_upload("ik_nodee2ereserve0000000001");
         let r = self.ask(
             "PUT",
             &format!("{UPLOADS_PATH}/{id}/chunks/0"),
@@ -406,6 +411,14 @@ impl NodeStack {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
+}
+
+/// The SHA-256 of the one byte every harness upload carries (`x`), lowercase hex.
+fn one_byte_digest() -> String {
+    nv_stx_package::sha256(b"x")
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// The agent half, on its own thread for the life of the test binary: identity, claim host, claim, listener.

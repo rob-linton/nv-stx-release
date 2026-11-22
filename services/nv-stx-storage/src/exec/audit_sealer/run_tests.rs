@@ -266,6 +266,26 @@ pub(crate) fn scrub_open_ctx_of(
     .expect("the kernel mints the scrub-open context")
 }
 
+/// (S4.18 T5-1b) The kernel's export-read context (`mint_export_read_context`, operation EXPORT_READ) for `bucket` in
+/// namespace `scope`, from [`scrub_live`] over `base`'s storage instance.
+pub(crate) fn export_read_ctx_of(
+    base: &RequestContext,
+    scope: NamespaceScope,
+    bucket: &BucketContext,
+) -> Arc<RequestContext> {
+    let (local, live) = scrub_live(base, scope, core::slice::from_ref(bucket));
+    nv_stx_kernel::authority::mint_export_read_context(
+        &live,
+        &local,
+        scope,
+        tid(0x12),
+        bucket.bucket,
+        tid(0x5E),
+        Deadline::after(Instant::now(), Duration::from_secs(30)),
+    )
+    .expect("the kernel mints the export-read context")
+}
+
 /// (S4.12b part (b)) The kernel's plain scrub context (`mint_scrub_context`, operation PARITY_SCRUB, no bucket) for
 /// `base`'s namespace.
 pub(crate) fn parity_scrub_ctx_of(base: &RequestContext) -> Arc<RequestContext> {
@@ -362,6 +382,10 @@ pub(crate) struct Mem {
     /// S6.23 (the md.cleared_at gate, C1): the ClusterMembership record revision a transaction reads
     /// (`GuardedTxn::cluster_membership_revision`); 0 answers no record.
     pub(crate) membership_revision: std::sync::atomic::AtomicU64,
+    /// S1.16 (G4 PR-1): `true`: a commit's marker is also a row, written expected absent as CP-019 writes it (a marker
+    /// already there is the commit's `MD_CONFLICT`), so a later transaction reads it back (`reconcile_commit`,
+    /// `marker_resolution`). `false` (the default): markers are kept in [`Mem::markers`] only, as before.
+    pub(crate) markers_as_rows: std::sync::atomic::AtomicBool,
 }
 
 /// One buffered write of [`Mem::last_writes`]: (key, put body or `None` for a delete, expected absent).
@@ -1185,6 +1209,19 @@ impl MemTxn<'_> {
                     return Err(conflict());
                 }
             }
+            // S1.16: the marker as a row, expected absent (INV-MD-60), when the test asks for it
+            let marker_row = match &marker {
+                Some(m) if self.mem.markers_as_rows.load(Ordering::SeqCst) => {
+                    let k = m.key().encode(&self.scope)?;
+                    if rows.contains_key(&k) {
+                        return Err(conflict());
+                    }
+                    let mut b = Vec::new();
+                    m.body().encode_body(&mut b)?;
+                    Some((k, b))
+                }
+                _ => None,
+            };
             // as CP-019's commit: a marker is required unless the scope is self-marked (the first-tenant latch, P6)
             assert!(
                 marker.is_some() || self.scope.self_marked_commit().is_some(),
@@ -1296,6 +1333,9 @@ impl MemTxn<'_> {
                         rows.remove(&k);
                     }
                 }
+            }
+            if let Some((k, b)) = marker_row {
+                rows.insert(k, (1, b));
             }
             self.mem.commits.fetch_add(1, Ordering::SeqCst);
             Ok(CommitOutcome::Committed { commit_ts: 1 })

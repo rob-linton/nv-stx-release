@@ -329,6 +329,17 @@ impl Cp011Opener {
         if scrub != scrub_open || (!scrub && scrub_context(ctx)) {
             return Err(OpenError::Key(refuse(err::ERR_CONCEALED_DENIED)));
         }
+        // SEAM-14 INV-AUZ-13: (S4.18 T5-1b, SEAM-14 owner nv-stx7's C1) a namespace export reads only unencrypted
+        // records until T5-1c: an export-read context never reaches bucket_keys or UnwrapDeks, on either door, so no
+        // encrypted record is ever opened under it (T5-1c replaces this with its own EXPORT_OPEN context)
+        if ctx.operation() == nv_stx_kernel::authority::op::EXPORT_READ {
+            tracing::warn!(
+                namespace = ?ctx.scope().namespace,
+                request_id = ?ctx.request_id(),
+                "storage: CP-011: an export-read context asked to open an encrypted record; refused"
+            );
+            return Err(OpenError::Key(refuse(err::ERR_CONCEALED_DENIED)));
+        }
         // SEAM-15 INV-KEY-10: §3.10 checks 2 and 4 (nv-stx7's R4): a scrub-open reads the record's own escrowed header, already
         // checked against its directory facts and CRC by object-io, before bucket_keys: the record says it is encrypted
         // with this build's suite and names the context's tenant and namespace, never the bucket's default

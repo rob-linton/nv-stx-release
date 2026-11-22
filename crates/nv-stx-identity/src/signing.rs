@@ -314,6 +314,53 @@ pub fn verify_authz_assertion(
     })
 }
 
+/// (S4.10b2-1, nv-stx7's SEAM-14 ruling Q2 (a)) The minter's own check of an assertion it signed and got back relayed:
+/// ES256 under [`CONTENT_TYPE`], `x5chain` exactly `[own_leaf, issuing CA]` with the leaf byte for byte this process's
+/// own, and the signature under that leaf's key. No chain, role, feed or time check runs here: the leaf is the
+/// caller's own current one, so only proof that its key signed these bytes matters, and the caller judges the
+/// payload (op, digest, scope, principal, expiry on its trusted time). The payload is decoded only after the
+/// signature verifies.
+///
+/// # Errors
+/// `ID_KEY_POSSESSION_FAILED` for an unreadable object, another algorithm or content type, or a signature that is not
+/// the own leaf's; `ID_CERT_CHAIN_INVALID` for an `x5chain` that is not `[own_leaf, one CA]` or an unreadable own
+/// leaf; [`SignerRefusal::PayloadNotDcbor`].
+pub fn verify_own_authz_assertion(bytes: &[u8], own_leaf: &[u8]) -> Result<DValue, SignerRefusal> {
+    let mut header: Option<Sign1Header> = None;
+    match verify1(bytes, ASSERTION_CAP, EXTERNAL_AAD, |h, _, _| {
+        header = Some(h.clone());
+        false
+    }) {
+        Err(Sign1Error::BadSignature) => {}
+        _ => return Err(id(IdCode::KeyPossessionFailed)),
+    }
+    let header = header.ok_or(id(IdCode::KeyPossessionFailed))?;
+    // SEAM-13 INV-ID-49: ES256 under the authz-assertion content type only
+    if header.alg != CoseAlg::Es256 || header.content_type.as_deref() != Some(CONTENT_TYPE) {
+        return Err(id(IdCode::KeyPossessionFailed));
+    }
+    // SEAM-13 INV-ID-49: the chain names this process's own leaf, never another storage leaf
+    match header.x5chain.as_slice() {
+        [leaf, _ca] if leaf.as_slice() == own_leaf => {}
+        _ => return Err(id(IdCode::CertChainInvalid)),
+    }
+    let leaf_der = CertificateDer::from(own_leaf);
+    let ee =
+        webpki::EndEntityCert::try_from(&leaf_der).map_err(|_| id(IdCode::CertChainInvalid))?;
+    let spki = ee.subject_public_key_info();
+    let point = p256_point(spki.as_ref()).map_err(|_| id(IdCode::CertChainInvalid))?;
+    let key = UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, point);
+    // SEAM-13 INV-ID-49: proof that the own leaf's key signed these bytes; the payload is decoded only after it
+    let v = verify1(bytes, ASSERTION_CAP, EXTERNAL_AAD, |_, tbs, sig| {
+        key.verify(tbs, sig).is_ok()
+    })
+    .map_err(|e| match e {
+        Sign1Error::Payload(_) => SignerRefusal::PayloadNotDcbor,
+        _ => id(IdCode::KeyPossessionFailed),
+    })?;
+    Ok(v.payload)
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // The minting half (S4.14 keys-list e2e): storage's CP-018 role signs a cluster-authority assertion with its own `svc`
 // leaf key, in its role key store (§3.19.1 "Signers"; INV-ID-14: the key never leaves the store).
