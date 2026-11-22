@@ -317,6 +317,15 @@ impl CompressionDefaultBody {
 }
 
 impl EncryptionDefaultBody {
+    /// (S4.10b) The SEAM-02 default and, when selected, its security domain, under every rule of the body (what the
+    /// record's reader applies); for a writer's admission check of a forwarded default.
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` for any rule of the body broken.
+    pub fn selection(&self) -> Result<(EncryptionDefault, Option<SecurityDomainId>), MdCodecError> {
+        self.decode()
+    }
+
     /// The SEAM-02 default and, when selected, its security domain; every rule of the body, no defaults.
     fn decode(&self) -> Result<(EncryptionDefault, Option<SecurityDomainId>), MdCodecError> {
         match self.kind {

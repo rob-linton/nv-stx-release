@@ -1064,6 +1064,71 @@ fn s48_update_input_admits_the_builtin_default_only_in_a_cp010_build() {
     }
 }
 
+/// The forwarded update body CP-023 sends for the built-in CP-011 encryption default (laid by the independent encoder,
+/// `tools/fixture-ref/md_nsp_body.py`).
+fn update_encryption_fixture() -> Vec<u8> {
+    let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+        "../../schemas/records/md/fixtures/namespace-security-profile-bodies/v1/update-encryption-builtin-cp011.hex",
+    );
+    let hex = std::fs::read_to_string(p).unwrap();
+    let hex = hex.trim();
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// S4.10b. ALLOW: a linked build admits the built-in CP-011 default; an explicit none is admitted whether CP-011 is
+/// linked or not. DENY, before the grant (nothing read or written): a selected default in a build without CP-011 and
+/// another provider release (`EXT_PROVIDER_MISSING`), settings on the built-in release (`ERR_UNSUPPORTED`).
+#[test]
+fn s410b_an_encryption_default_is_admitted_only_when_linked_and_built_in() {
+    use nv_stx_metadata::records::namespace_security_profile::{
+        DefaultsUpdate, ENCRYPTION_KIND_NONE, EncryptionDefaultBody, decode_defaults_update,
+    };
+    let builtin = decode_defaults_update(&update_encryption_fixture()).unwrap();
+    assert_eq!(admit_encryption(&builtin, true), Ok(()));
+    assert_eq!(
+        admit_encryption(&builtin, false),
+        Err(nv_stx_errors::ext::EXT_PROVIDER_MISSING)
+    );
+    let mut other_release = builtin.clone();
+    other_release.encryption.provider.as_mut().unwrap().release = vec![0x41; 16];
+    assert_eq!(
+        admit_encryption(&other_release, true),
+        Err(nv_stx_errors::ext::EXT_PROVIDER_MISSING)
+    );
+    let mut settings = builtin.clone();
+    settings.encryption.settings = vec![0xA0];
+    assert_eq!(admit_encryption(&settings, true), Err(err::ERR_UNSUPPORTED));
+    let off = DefaultsUpdate::from(EncryptionDefaultBody {
+        kind: ENCRYPTION_KIND_NONE,
+        ..EncryptionDefaultBody::default()
+    });
+    for linked in [true, false] {
+        assert_eq!(admit_encryption(&off, linked), Ok(()));
+    }
+}
+
+/// S4.10b: the forwarded built-in body through `update_input` in this build: admitted where CP-011 is linked
+/// (`default`, `generic`), `EXT_PROVIDER_MISSING` before the grant in a build without it.
+#[test]
+fn s410b_update_input_admits_the_builtin_encryption_default_only_in_a_cp011_build() {
+    let mut r = profile_request();
+    r.body = update_encryption_fixture();
+    let got = update_input(&r);
+    if cfg!(feature = "provider-cp-011") {
+        let (d, sd) = got.unwrap().body.encryption.selection().unwrap();
+        let nv_stx_types::profile::EncryptionDefault::Selected(p) = d else {
+            panic!("the forwarded default is selected")
+        };
+        assert_eq!(p.provider, nv_stx_types::profile::BUILTIN_CP011_PROVIDER);
+        assert_eq!(sd.unwrap().as_bytes(), &[0x0C; 16]);
+    } else {
+        assert_eq!(got.err(), Some(nv_stx_errors::ext::EXT_PROVIDER_MISSING));
+    }
+}
+
 fn profile_event() -> ProfileEvent {
     ProfileEvent {
         event_id: [0xae; 16],
