@@ -2012,4 +2012,4 @@ mod event_routing_tests;
 
 // S4.32 S5 part 2: the copier's holder facts and its stages over this acceptor and the real dial
 #[cfg(test)]
-mod copier_dial_tests;
+pub(crate) mod copier_dial_tests;

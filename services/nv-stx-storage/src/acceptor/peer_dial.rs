@@ -223,22 +223,19 @@ impl ProcessCtx {
     /// node, instance and `[topology]` labels, its svc leaf and key-store key ([`super::Identity::rpc_client_config`]),
     /// its trust-bundle generation, its CURRENT own decision and the `admission_ref` naming it, this context as the
     /// [`DialTrust`] (the acceptor's own decision checks), and `admitted`, the 0x22-fed set its acceptor admits by.
-    /// `None` when the client configuration cannot be built (logged): the start then wires no copier.
+    /// The cause when the client configuration cannot be built: a start whose config binds servers then refuses
+    /// (MED-C), never running case U under labels.
     pub(crate) fn dial_identity(
         self: &Arc<Self>,
         admitted: Arc<PeerAdmittedSet>,
-    ) -> Option<DialIdentity> {
+    ) -> Result<DialIdentity, String> {
         let ident = &self.ident;
-        let client = match ident.rpc_client_config() {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::error!(error = ?e, "S4.32 S5: no C4 client configuration; no copier is wired");
-                return None;
-            }
-        };
+        let client = ident
+            .rpc_client_config()
+            .map_err(|e| format!("no C4 client configuration: {e:?}"))?;
         let own = ident.held.current();
         let t = &self.topology;
-        Some(DialIdentity {
+        Ok(DialIdentity {
             node_id: ident.node_id,
             instance_id: self.instance_id,
             instance_generation: self.instance_generation,

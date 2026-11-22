@@ -2398,7 +2398,7 @@ async fn start_and_serve(
             &ctx,
             exec_host.as_ref(),
             c4_peers.as_ref().map(|(_, set)| set),
-        );
+        )?;
         spawn_acceptors(
             rpc_listener,
             ctx,
@@ -2856,13 +2856,17 @@ const COPIER_CONNECT_MS: u64 = 5_000;
 /// set) AND `server` labels on this node and every peer, the exec host's W1 pin reads [`BedServers`] (the labelled
 /// binding), and bound copies placements (C3, D2) are written through a [`Copier`] whose lanes dial each peer under its
 /// E-08 grant (the egress funnel, `ProductionPolicy`) as this acceptor's identity (`ctx`), with the target-chosen
-/// allocation marker. Without labels nothing is wired (every PUT keeps case U); without C4 or an exec host, nothing.
+/// allocation marker. Without labels nothing is wired (every PUT keeps case U).
+///
+/// MED-C (XO, S5 part 3 review): with labels, a start that cannot wire the copier (no exec host, node, instance or C4
+/// target, no dial identity, no peer) REFUSES with a config error naming the cause, never running case U under a
+/// config that binds servers (an S6.26 OUTCOME must never count single-copy writes as copies).
 ///
 /// [`BedServers`]: crate::exec::bed_servers::BedServers
 /// [`Copier`]: crate::exec::copier::Copier
 // S4.32 INTERIM: removed by S5b (peer addresses derived from 0x22 Active members)
 #[cfg(feature = "bed-config-source")]
-fn wire_copier(
+pub(crate) fn wire_copier(
     cfg: &StorageConfig,
     own_node: Option<[u8; 16]>,
     instance: Option<nv_stx_types::topology::InstanceRef>,
@@ -2873,34 +2877,79 @@ fn wire_copier(
         >,
     >,
     admitted: Option<&Arc<crate::acceptor::peer_admitted::PeerAdmittedSet>>,
-) {
+) -> Result<(), StartError> {
+    let Some(bed) = copier_binding(
+        cfg,
+        own_node,
+        instance,
+        ctx,
+        admitted,
+        Arc::new(nv_stx_net::egress::ProductionPolicy),
+    )?
+    else {
+        return Ok(());
+    };
+    let host = exec_host.ok_or_else(|| copier_refused("this start serves no exec data path"))?;
+    host.set_cross_server(bed);
+    tracing::warn!(
+        peers = cfg.storage_peers.len(),
+        "S4.32 S5 (INTERIM, bed): server labels bind this node and its storage_peers; bound copies (C3, D2) are written \
+         through the cross-server copier and acknowledged two-sync"
+    );
+    Ok(())
+}
+
+/// MED-C: the start refusal of a config that binds servers when the copier cannot be wired, naming `cause`.
+#[cfg(feature = "bed-config-source")]
+fn copier_refused(cause: &str) -> StartError {
+    StartError::Config(format!(
+        "S4.32 S5: server labels bind this node's copies, but {cause}; refusing to start (a labelled bed never runs \
+         single-copy case U)"
+    ))
+}
+
+/// [`wire_copier`]'s binding, under the egress `policy` its lanes dial through (the start's is `ProductionPolicy`):
+/// `Ok(None)` without labels (case U); with them the [`BedServers`] whose copier is set, or the refusal naming why it
+/// cannot be built.
+///
+/// [`BedServers`]: crate::exec::bed_servers::BedServers
+// S4.32 INTERIM: removed by S5b (peer addresses derived from 0x22 Active members)
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn copier_binding(
+    cfg: &StorageConfig,
+    own_node: Option<[u8; 16]>,
+    instance: Option<nv_stx_types::topology::InstanceRef>,
+    ctx: &Arc<crate::acceptor::ProcessCtx>,
+    admitted: Option<&Arc<crate::acceptor::peer_admitted::PeerAdmittedSet>>,
+    policy: Arc<dyn nv_stx_net::egress::EgressPolicy + Send + Sync>,
+) -> Result<Option<Arc<crate::exec::bed_servers::BedServers>>, StartError> {
     use crate::acceptor::peer_dial::{DialConnector, PeerDirectory};
     use crate::exec::copier::{Copier, TargetChosenAllocations, default_tuning};
-    let (Some(host), Some(own), Some(instance), Some(admitted)) = (
-        exec_host,
-        own_node.and_then(|n| nv_stx_types::id::NodeId::from_bytes(n).ok()),
-        instance,
-        admitted,
-    ) else {
-        return;
-    };
-    let Some(bed) =
-        crate::exec::bed_servers::BedServers::from_config(own, cfg, Arc::clone(admitted))
-    else {
-        tracing::info!(
-            "S4.32 S5: storage_peers carry no server labels; no server binding, every PUT takes case U"
-        );
-        return;
-    };
-    let Some(me) = ctx.dial_identity(Arc::clone(admitted)) else {
-        return;
-    };
+    // the config refuses a half-labelled peer list at load, so the node's own label decides
+    if cfg.server.is_none() {
+        tracing::info!("S4.32 S5: no server labels; no server binding, every PUT takes case U");
+        return Ok(None);
+    }
+    if cfg.storage_peers.is_empty() {
+        return Err(copier_refused(
+            "no storage_peers entry names a peer to copy to",
+        ));
+    }
+    let own = own_node
+        .and_then(|n| nv_stx_types::id::NodeId::from_bytes(n).ok())
+        .ok_or_else(|| copier_refused("this start has no own node"))?;
+    let instance = instance.ok_or_else(|| copier_refused("this start has no bed instance"))?;
+    let admitted = admitted
+        .ok_or_else(|| copier_refused("this node's C4 target (storage_peers) did not open"))?;
+    let bed = crate::exec::bed_servers::BedServers::from_config(own, cfg, Arc::clone(admitted))
+        .ok_or_else(|| copier_refused("the server binding did not build"))?;
+    let me = ctx
+        .dial_identity(Arc::clone(admitted))
+        .map_err(|e| copier_refused(&e))?;
     let directory = PeerDirectory::new(
         cfg.storage_peers.iter().map(|p| (p.node, p.addr)).collect(),
         nv_stx_types::generation::ConfigGeneration::FIRST,
     );
-    let policy: Arc<dyn nv_stx_net::egress::EgressPolicy + Send + Sync> =
-        Arc::new(nv_stx_net::egress::ProductionPolicy);
     let copier = Copier::new(
         own,
         instance,
@@ -2917,12 +2966,7 @@ fn wire_copier(
         COPIER_PUT_BUDGET_MS,
     );
     bed.set_copier(Arc::new(copier));
-    host.set_cross_server(Arc::new(bed));
-    tracing::warn!(
-        peers = cfg.storage_peers.len(),
-        "S4.32 S5 (INTERIM, bed): server labels bind this node and its storage_peers; bound copies (C3, D2) are written \
-         through the cross-server copier and acknowledged two-sync"
-    );
+    Ok(Some(Arc::new(bed)))
 }
 
 #[cfg(test)]

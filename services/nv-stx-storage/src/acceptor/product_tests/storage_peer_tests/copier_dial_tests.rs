@@ -73,6 +73,19 @@ fn storage_node(
     tag: &str,
     n: [u8; 16],
     inst: u8,
+    pa: ([u8; 16], [u8; 16]),
+    rt: &tokio::runtime::Runtime,
+) -> Node {
+    storage_node_for(w, tag, n, COORD, inst, pa, rt)
+}
+
+/// [`storage_node`] admitting the coordinator `coord`.
+fn storage_node_for(
+    w: &World,
+    tag: &str,
+    n: [u8; 16],
+    coord: [u8; 16],
+    inst: u8,
     (pool, alloc): ([u8; 16], [u8; 16]),
     rt: &tokio::runtime::Runtime,
 ) -> Node {
@@ -84,8 +97,8 @@ fn storage_node(
     let cfg = ident.rpc_tls_config().unwrap();
     let path = w.dir.join(format!("rpc-{tag}.sock"));
     let peers = StoragePeers::new(
-        vec![node(COORD)],
-        Arc::new(PeerAdmittedSet::new([node(COORD)])),
+        vec![node(coord)],
+        Arc::new(PeerAdmittedSet::new([node(coord)])),
         Arc::clone(&h.serve),
     );
     let ctx = Arc::new(
@@ -102,6 +115,109 @@ fn storage_node(
         addr,
         _acc: acc,
     }
+}
+
+/// (S4.32 S5 part 3, XO) The start-level fixture of [`crate::serve::copier_binding`]: real storage nodes (each its own
+/// leaf, decision and instance, its `storage.rpc` acceptor on loopback TCP admitting the coordinator, a real C4 target
+/// on its own real CP-014 pool behind it), and the coordinator's own `ProcessCtx` built from its loaded product identity
+/// as the start builds it, whose `dial_identity` the start's copier dials with.
+#[cfg(feature = "bed-config-source")]
+pub(crate) struct StartPeers {
+    pub(crate) ctx: Arc<ProcessCtx>,
+    /// The instance the coordinator was started as.
+    pub(crate) instance: InstanceRef,
+    /// Each peer's node, address and target (its own pool and allocation).
+    pub(crate) peers: Vec<(NodeId, std::net::SocketAddr, Holder)>,
+    /// The coordinator's key-store directory (removing it fails its C4 client configuration).
+    pub(crate) coordinator_keys: std::path::PathBuf,
+    _acceptors: Vec<TcpAcceptor>,
+    w: World,
+}
+
+#[cfg(feature = "bed-config-source")]
+impl Drop for StartPeers {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.w.dir);
+    }
+}
+
+/// [`StartPeers`] of coordinator `coord` and storage nodes `peers` (pool `0xD0 + i`, allocation `0x60 + i`).
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn start_peers(
+    tag: &str,
+    coord: [u8; 16],
+    peers: &[[u8; 16]],
+    rt: &tokio::runtime::Runtime,
+) -> StartPeers {
+    let w = World::new_tls(tag);
+    let mut out = Vec::new();
+    let mut acceptors = Vec::new();
+    for (i, n) in peers.iter().enumerate() {
+        let i = u8::try_from(i).unwrap();
+        let s = storage_node_for(
+            &w,
+            &format!("{tag}-{i}"),
+            *n,
+            coord,
+            0x50 + i,
+            ([0xD0 + i; 16], [0x60 + i; 16]),
+            rt,
+        );
+        out.push((node(*n), s.addr, s.holder));
+        acceptors.push(s._acc);
+    }
+    let ctag = format!("{tag}-coord");
+    let pc = peer(&w, &ctag, coord, "storage", STORAGE_ROLE);
+    let f = facts(&pc, 0x4D);
+    let store = peer_store(&w, &pc, &ctag);
+    let ident = Identity::load_product(&store, at_now, "test").unwrap();
+    let ctx = Arc::new(
+        product_ctx_from(ident, &w.dir.join(format!("rpc-{ctag}.sock"))).with_instance(f.instance),
+    );
+    StartPeers {
+        ctx,
+        instance: f.instance,
+        peers: out,
+        coordinator_keys: w.dir.join(format!("peer-keys-{ctag}")),
+        _acceptors: acceptors,
+        w,
+    }
+}
+
+/// A bed configuration of this build, parsed by its own parser: this node's `server` label `own` (`None`: no label
+/// anywhere) and one `[[storage_peers]]` entry per `(node, addr, label)` of `peers` (the label dropped with `own`).
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn bed_config(
+    tag: &str,
+    own: Option<&str>,
+    peers: &[(NodeId, std::net::SocketAddr, &str)],
+) -> crate::config::StorageConfig {
+    let entries: Vec<serde_json::Value> = peers
+        .iter()
+        .map(|(n, a, l)| {
+            let mut e = serde_json::json!({
+                "node": n.as_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                "addr": format!("tcp://{a}"),
+            });
+            if own.is_some() {
+                e["server"] = serde_json::json!(l);
+            }
+            e
+        })
+        .collect();
+    crate::config::tests::config_with(tag, |v| {
+        if let Some(l) = own {
+            v["server"] = serde_json::json!(l);
+        }
+        v["storage_peers"] = serde_json::Value::Array(entries);
+    })
+    .expect("a valid bed configuration")
+}
+
+/// The egress policy a start-level test dials its loopback peers through ([`LoopbackForTest`]).
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn loopback_policy() -> Arc<dyn EgressPolicy + Send + Sync> {
+    Arc::new(LoopbackForTest)
 }
 
 /// The coordinator's dial identity (its own storage leaf and decision for [`COORD`]), admitting `peers`.
@@ -439,4 +555,88 @@ fn copier_over_the_real_dial(tag: &str, target_chosen: bool) {
         assert_eq!(n.holder.staged_bytes(), 0);
     }
     let _ = std::fs::remove_dir_all(&w.dir);
+}
+
+/// S4.32 S5 part 3, MED-C (XO, part 3 review): a start whose config binds servers but cannot wire the copier REFUSES
+/// (exit 78, the cause named), never running case U under labels (an S6.26 OUTCOME never counts single-copy writes as
+/// copies). ALLOW: with every input the start has, the binding builds. DENY, one cause each: no own node, no bed
+/// instance, no C4 target (storage_peers' acceptor did not open), no exec host, a label with no storage_peers entry, and
+/// no C4 client configuration (the coordinator's key gone). PRESERVE: no labels is case U, `Ok` with nothing present.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s432_s5_a_labelled_start_that_cannot_wire_the_copier_refuses() {
+    use crate::serve::{StartError, copier_binding, wire_copier};
+    let rt = rt();
+    let sp = start_peers("s5-medc", COORD, &[B, C], &rt);
+    let labels: Vec<(NodeId, std::net::SocketAddr, &str)> = sp
+        .peers
+        .iter()
+        .zip(["srv-b", "srv-c"])
+        .map(|((n, a, _), l)| (*n, *a, l))
+        .collect();
+    let cfg = bed_config("s5-medc", Some("srv-a"), &labels);
+    let admitted = Arc::new(PeerAdmittedSet::new([node(B), node(C)]));
+    let refused = |r: Result<(), StartError>, want: &str| match r {
+        Err(e @ StartError::Config(_)) => {
+            let m = e.to_string();
+            assert!(m.contains(want), "{want}: {m}");
+            assert!(m.contains("refusing to start"), "{m}");
+            assert_eq!(e.exit_code(), 78);
+        }
+        Err(e) => panic!("{want}: not a config refusal: {e}"),
+        Ok(()) => panic!("{want}: the start was not refused"),
+    };
+    let bind = |own: Option<[u8; 16]>,
+                inst: Option<InstanceRef>,
+                adm: Option<&Arc<PeerAdmittedSet>>,
+                cfg: &crate::config::StorageConfig| {
+        copier_binding(cfg, own, inst, &sp.ctx, adm, loopback_policy()).map(|b| {
+            assert!(b.is_some(), "a labelled binding");
+        })
+    };
+    // ALLOW
+    bind(Some(COORD), Some(sp.instance), Some(&admitted), &cfg)
+        .expect("every input present: wired");
+    // DENY
+    refused(
+        bind(None, Some(sp.instance), Some(&admitted), &cfg),
+        "no own node",
+    );
+    refused(
+        bind(Some(COORD), None, Some(&admitted), &cfg),
+        "no bed instance",
+    );
+    refused(
+        bind(Some(COORD), Some(sp.instance), None, &cfg),
+        "C4 target",
+    );
+    refused(
+        wire_copier(
+            &cfg,
+            Some(COORD),
+            Some(sp.instance),
+            &sp.ctx,
+            None,
+            Some(&admitted),
+        ),
+        "no exec data path",
+    );
+    let lone = bed_config("s5-medc-lone", Some("srv-a"), &[]);
+    refused(
+        bind(Some(COORD), Some(sp.instance), Some(&admitted), &lone),
+        "no storage_peers entry",
+    );
+    // PRESERVE: no labels anywhere is case U, whatever else the start lacks
+    let plain = bed_config("s5-medc-u", None, &labels);
+    assert!(matches!(
+        copier_binding(&plain, None, None, &sp.ctx, None, loopback_policy()),
+        Ok(None)
+    ));
+    assert!(wire_copier(&plain, None, None, &sp.ctx, None, None).is_ok());
+    // DENY: the coordinator's C4 client configuration cannot be built (its key-store key gone)
+    std::fs::remove_dir_all(&sp.coordinator_keys).unwrap();
+    refused(
+        bind(Some(COORD), Some(sp.instance), Some(&admitted), &cfg),
+        "no C4 client configuration",
+    );
 }
