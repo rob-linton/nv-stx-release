@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 
 use nv_stx_errors::map::s3::{S3Resource, to_s3};
 use nv_stx_errors::{Deadline, NvStxError, err, io};
-use nv_stx_rpc::features::Feature;
 use nv_stx_rpc::proto::{self, exec as px};
 
 use super::{
@@ -272,6 +271,7 @@ fn ct_s3_33_a_reconciled_commit_with_no_etag_renders_200_without_an_etag_header(
 #[test]
 fn ct_rpc_14_a_reconcile_on_the_wire_names_its_commit_and_target() {
     use crate::session::tests::acceptor::Script;
+    use nv_stx_rpc::features::Feature;
     use prost::Message as _;
     use std::sync::Arc;
     let seen: Arc<Mutex<Vec<proto::Envelope>>> = Arc::default();
