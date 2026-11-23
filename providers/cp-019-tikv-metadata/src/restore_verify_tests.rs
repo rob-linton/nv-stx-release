@@ -19,6 +19,7 @@ use nv_stx_backup::restore_stage::StageCode;
 use nv_stx_backup::restore_verify::RestoredLevel;
 use nv_stx_errors::NvStxError;
 use nv_stx_metadata::authority::{GuardedTxn, ObjectHeadKey};
+use nv_stx_metadata::records::folder_security::{FolderSecurity, SecurityDescriptorBody};
 use nv_stx_metadata::records::policy_state::{
     BucketNameEntry, BucketRecord, BucketState, Versioning,
 };
