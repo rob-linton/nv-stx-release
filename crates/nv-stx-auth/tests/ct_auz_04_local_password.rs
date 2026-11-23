@@ -1147,6 +1147,107 @@ fn ct_auz_04_no_permit_wait_outlasts_the_login_deadline_at_the_agents_concurrenc
     );
 }
 
+/// The most verify callers the production configuration lets into one `nv-stx-console` process's hash-permit pool at
+/// once. The console's one authenticator takes the process pool (`LocalAccountAuthenticator::new`,
+/// `services/nv-stx-console/src/api.rs:240`), and both its verify callers run on the blocking pool: sign-in in
+/// `tokio::task::spawn_blocking` (`api.rs:1419`, `login` at `:1420`) and the own password change in
+/// `audit::blocking`, itself `spawn_blocking` (`api.rs:1529`, `login` at `:1535`; `api/audit.rs:174-178`). The console
+/// builds its runtime with `RuntimeSpec::new("nv-stx-console")` and no blocking cap of its own
+/// (`services/nv-stx-console/src/main.rs:829`), so it gets `DEFAULT_MAX_BLOCKING_THREADS` = 64
+/// (`crates/nv-stx-runtime/src/service.rs:34`, applied at `:72`). No console gate caps it lower: it serves
+/// `MAX_CONNECTIONS` = 128 connections at once (`api.rs:93`), and the throttle keys on the submitted name, so a flood
+/// over distinct names never reaches it.
+const CONSOLE_VERIFY_CALLERS: usize = 64;
+
+/// The console's request deadline: one connection's handshake, request and answer (`REQUEST_DEADLINE` = 10 s,
+/// `services/nv-stx-console/src/api.rs:91`). A login not answered within it is never answered.
+const CONSOLE_REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+
+/// How long the console-scale callers loop.
+const CONSOLE_STARVATION_RUN: Duration = Duration::from_secs(20);
+
+/// SEAM-14 §3.4 step 4 and §3.5.1 "Hash permits" at the console's concurrency: [`CONSOLE_VERIFY_CALLERS`] threads loop
+/// `verify` (a wrong password for a known account, at `PasswordPolicy::DEFAULT`, the console's policy,
+/// `services/nv-stx-console/src/main.rs:822`) for [`CONSOLE_STARVATION_RUN`] on a fresh `HashPermitPool::new()`
+/// (production size and rule, no other test's permits), timing every answer. An answer's time is its permit wait plus
+/// its one Argon2id computation; the bound is [`CONSOLE_REQUEST_DEADLINE`], a contract number, never the measurement.
+/// With first-come-first-served permits a caller waits behind at most the other callers' one computation each on 2
+/// permits, about (N/2) × one computation.
+#[test]
+#[allow(clippy::print_stderr)] // reports the run's longest answer and per-caller counts in the run log
+fn ct_auz_04_no_permit_wait_outlasts_the_request_deadline_at_the_consoles_concurrency() {
+    let realm = RealmId::from_bytes(id16(1)).unwrap();
+    let pw = SecretBytes::new_password(b"correct horse battery staple").unwrap();
+    let policy = PasswordPolicy::DEFAULT;
+    let store = mem_store(vec![(
+        LoginName::new("alice").unwrap(),
+        record(1, realm, policy.hash(&pw).unwrap(), CredentialState::Active),
+    )]);
+    let auth = Arc::new(
+        LocalAccountAuthenticator::with_hash_pool(store, policy, Arc::new(HashPermitPool::new()))
+            .unwrap(),
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    let go = Arc::new(std::sync::Barrier::new(CONSOLE_VERIFY_CALLERS + 1));
+    let callers: Vec<_> = (0..CONSOLE_VERIFY_CALLERS)
+        .map(|_| {
+            let (auth, stop, go) = (Arc::clone(&auth), Arc::clone(&stop), Arc::clone(&go));
+            std::thread::spawn(move || {
+                let alice = LoginName::new("alice").unwrap();
+                let wrong = SecretBytes::submitted(b"not the password at all");
+                let mut answers = Vec::new();
+                go.wait();
+                while !stop.load(Ordering::Relaxed) {
+                    let asked = Instant::now();
+                    let r = auth.verify(realm, &alice, &wrong);
+                    answers.push(asked.elapsed());
+                    assert_eq!(r, Err(AuthError::LoginFailed));
+                }
+                answers
+            })
+        })
+        .collect();
+    go.wait();
+    std::thread::sleep(CONSOLE_STARVATION_RUN);
+    stop.store(true, Ordering::Relaxed);
+    let per_caller: Vec<Vec<Duration>> = callers.into_iter().map(|c| c.join().unwrap()).collect();
+    let asked = Instant::now();
+    let _ = auth.verify(
+        realm,
+        &LoginName::new("alice").unwrap(),
+        &SecretBytes::submitted(b"x"),
+    );
+    let one = asked.elapsed();
+    let longest = per_caller
+        .iter()
+        .flatten()
+        .max()
+        .copied()
+        .unwrap_or_default();
+    let counts: Vec<usize> = per_caller.iter().map(Vec::len).collect();
+    let longest_ms: Vec<u128> = per_caller
+        .iter()
+        .map(|a| a.iter().max().copied().unwrap_or_default().as_millis())
+        .collect();
+    eprintln!(
+        "CT-AUZ-04 console-scale permits: {CONSOLE_VERIFY_CALLERS} callers for {} s; longest answer {:.3} s, one \
+         uncontended answer {:.3} s; answers per caller {counts:?}; longest answer per caller (ms) {longest_ms:?}",
+        CONSOLE_STARVATION_RUN.as_secs(),
+        longest.as_secs_f64(),
+        one.as_secs_f64()
+    );
+    // PRESERVE: every caller was answered, every answer the one failure
+    assert!(per_caller.iter().all(|a| !a.is_empty()), "{counts:?}");
+    // DENY: no caller waits past the console's request deadline
+    assert!(
+        longest <= CONSOLE_REQUEST_DEADLINE,
+        "a verify caller waited {:.3} s for its answer, past the {} s console request deadline, with \
+         {CONSOLE_VERIFY_CALLERS} callers on 2 permits; answers per caller {counts:?}",
+        longest.as_secs_f64(),
+        CONSOLE_REQUEST_DEADLINE.as_secs()
+    );
+}
+
 fn pw_bytes(_: &SecretBytes) -> &'static [u8] {
     b"correct horse battery staple"
 }
