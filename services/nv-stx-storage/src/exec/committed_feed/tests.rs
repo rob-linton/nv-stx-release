@@ -2113,6 +2113,75 @@ mod jobs {
         );
     }
 
+    /// A binding-state fault (the session answers `EXT_DEPENDENCY_UNAVAILABLE` for a delivery during which the
+    /// binding's state failed a state call on the host side; `nv-stx-extension`'s `s85_state_fault_undelivered.rs`), as
+    /// the port's real mapping makes it. DENY: the delivery is a retry recorded as [`EGRESS_UNDELIVERED`], never
+    /// consumed: the cursor stays before k1 and its job waits its `ext.job` backoff. On the redelivery (a healthy store,
+    /// the observer's ack) k1 is delivered and the partition catches up with k2 in the same pass. ALLOW: the
+    /// observer's own error with a healthy store is consumed at its first delivery, never retried.
+    #[test]
+    fn a_state_fault_is_retried_on_backoff_and_redelivered_while_an_observer_error_is_consumed() {
+        static NOW: AtomicU64 = AtomicU64::new(177_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let answer = |r: Result<Option<DerivedOutput>, ExtError>| {
+            let (d, o, _) = super::super::delivered(r);
+            (d, o)
+        };
+        let (mem, c) = (Mem::default(), ctx());
+        two_events(&mem);
+        let (f, s) = feed();
+        let f = f.with_jobs(Jobs::with_holder(A, now));
+        s.answers.lock().unwrap().extend([
+            answer(Err(ExtError::DependencyUnavailable)),
+            answer(Ok(None)),
+        ]);
+        f.committed(&c, bucket(), P);
+        let t = now();
+        let run = block_on(f.run_once(&mem));
+        assert_eq!((run.delivered, run.retried, run.recorded), (0, 1, 0));
+        assert_eq!(acked(&mem, &c), 0, "the faulted event is not consumed");
+        let k1 = enqueued(&f)[0];
+        let j = job(&mem, &c, k1);
+        assert_eq!(
+            (j.job_state(), j.attempts, j.outcome.as_str()),
+            (Some(JobState::Retryable), 1, EGRESS_UNDELIVERED)
+        );
+        assert!(j.next_due_ms > t, "the redelivery waits its backoff");
+        NOW.store(j.next_due_ms, Ordering::SeqCst);
+        let run = block_on(f.run_once(&mem));
+        assert_eq!((run.delivered, run.retried), (2, 0));
+        assert_eq!(job(&mem, &c, k1).job_state(), Some(JobState::Succeeded));
+        assert_eq!(acked(&mem, &c), 2);
+        assert_eq!(
+            keys(&s),
+            [b"k1".to_vec(), b"k1".to_vec(), b"k2".to_vec()],
+            "k1 redelivered once, then k2"
+        );
+        only_feed_records(&mem);
+
+        // ALLOW: an observer error with a healthy store is consumed at once
+        let (mem, c) = (Mem::default(), ctx());
+        two_events(&mem);
+        let (f, s) = feed();
+        let f = f.with_jobs(Jobs::with_holder(A, now));
+        s.answers
+            .lock()
+            .unwrap()
+            .push_back(answer(Err(ExtError::HookError)));
+        f.committed(&c, bucket(), P);
+        let run = block_on(f.run_once(&mem));
+        assert_eq!((run.delivered, run.retried), (2, 0));
+        assert_eq!(
+            job(&mem, &c, enqueued(&f)[0]).job_state(),
+            Some(JobState::Succeeded)
+        );
+        assert_eq!(acked(&mem, &c), 2);
+        assert_eq!(keys(&s), [b"k1".to_vec(), b"k2".to_vec()], "never again");
+        only_feed_records(&mem);
+    }
+
     /// S4.23 piece C (T1). DENY: an event whose webhook fails on every attempt is retried on the `ext.job` backoff and,
     /// at its fifth attempt, dead-lettered with [`EGRESS_UNDELIVERED`] as its outcome; it is never sent a sixth time.
     /// ALLOW: the partition moves past it, and the next event is delivered in the same pass.
@@ -4314,6 +4383,10 @@ mod s32_output_port {
             .unwrap()
             .with_output(output)
     }
+
+    // S3.10 (WP-D2-10 slice 1): the storage-side isolation scenarios, the hostile fixture beside CP-008 on this port
+    #[cfg(feature = "data-path")]
+    mod s310_isolation;
 
     /// ALLOW: with `[dev_worker] output_grant`, the job's worker sees exactly that grant, the grant's record is read at
     /// begin and again at finish, the output's bound is answered, its heartbeat and checkpoint reach the feed's lease,

@@ -179,3 +179,21 @@ message        = "The import was not admitted into the destination namespace."
 status         = "active"
 since          = "1.0"
 source         = "[ARCH] administrative rights over two namespaces alone create no sharing (MVP §6 L450); SEAM-24 §3.16 I1/I4 and §6.1 row 25 (permission_denied, no); SEAM-20 §3.5 domain 0x18"
+
+# - Ordinal 27, BAK_RESTORE_HANDLE_INVALID, the twenty-seventh §6.1 code (the SEAM-13 owner's ruling Q11 for S4.18
+#   T4-3c; the §6.1 row arrives with the daily docs PR): the one refusal of `nv_stx_backup::restore_handle::open`
+#   for every failure of a presented kind-4 restore handle (tag, kind, structure, expiry, cluster, namespace scope,
+#   key_id, no trusted time), so nothing about another scope is disclosed (SEAM-02 INV-DM-19). The cause is logged at
+#   debug only. Effect `none`: opening reads and writes nothing. Ordinal 26 stays open for §6.1's twenty-sixth code.
+[[code]]
+name           = "BAK_RESTORE_HANDLE_INVALID"
+ordinal        = 27
+kind           = "invalid_argument"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "bak.restore_handle_invalid"
+message        = "The restore handle is invalid."
+status         = "active"
+since          = "1.0"
+source         = "[ARCH] restore handles are SEAM-02 scoped tokens (kind 4), never replayable in another namespace, and failures disclose nothing (MVP §6 L450; MVP §18 L1298); SEAM-24 §3.3 restore_handle; SEAM-02 INV-DM-19; SEAM-20 §3.5 domain 0x18"

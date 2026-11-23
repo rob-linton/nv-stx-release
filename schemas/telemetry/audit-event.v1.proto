@@ -316,6 +316,7 @@ message AuditDetails {
     BakImportRefused bak_import_refused = 589836;                     // 0x0009000C, SEAM-24 (S4.18 T5-2)
     BakRestoreValidated bak_restore_validated = 589837;               // 0x0009000D, SEAM-24 (S4.18 T4-2)
     BakRestoreStarted bak_restore_started = 589838;                   // 0x0009000E, SEAM-24 (S4.18 T4-2)
+    BakRestoreStaged bak_restore_staged = 589839;                     // 0x0009000F, SEAM-24 (S4.18 T4-3a)
     MgtNamespaceLimitsUpdated mgt_namespace_limits_updated = 458773;  // 0x00070015, SEAM-17 (WP-D3-19 task 2)
     MgtDevFault mgt_dev_fault = 458774;                               // 0x00070016, SEAM-17 (S2.13 PR-3)
     MgtBucketIntegrityUpdated mgt_bucket_integrity_updated = 458775;  // 0x00070017, SEAM-17 (q143 PR 3)
@@ -363,6 +364,7 @@ message AuditDetails {
     DepUpgradePlanned dep_upgrade_planned = 655369;                   // 0x000A0009, SEAM-19
     DepUpgradeStarted dep_upgrade_started = 655370;                   // 0x000A000A, SEAM-19
     DepUpgradeSettled dep_upgrade_settled = 655373;                   // 0x000A000D, SEAM-19
+    DepStorageWebhookFileInstalled dep_storage_webhook_file_installed = 655374; // 0x000A000E, SEAM-19 (CP-001 P1)
     DevOsActionReconciled dev_os_action_reconciled = 655372;          // 0x000A000C, SEAM-17 (S2.12)
     ConBindingRequested con_binding_requested = 720897;               // 0x000B0001, SEAM-23
     ConBindingActivated con_binding_activated = 720898;               // 0x000B0002, SEAM-23
@@ -674,6 +676,19 @@ message BakRestoreStarted {
   bytes key_fingerprint = 7;                    // 8 B: the SEAM-20 key fingerprint, never the Idempotency-Key
 }
 
+// bak.restore.staged (S4.18 T4-3a; SEAM-24 §3.14.2, §3.19): CP-019 moved a restore Staging to Staged under its
+// RestoreStage scope, in the completion's own transaction (T1), once the staging writer's report equalled the record's
+// stage cursor. A system action: no management actor. Identifiers and numbers only.
+message BakRestoreStaged {
+  bytes restore_id = 1;                         // 16 B RestoreId, never all zero
+  bytes policy_id = 2;                          // 16 B BackupPolicyId, never all zero
+  uint64 stage_generation = 3;                  // the generation staging completed at, >= 1
+  uint32 staged_batches = 4;                    // batches staged, >= 1
+  uint64 staged_rows = 5;                       // rows staged into 0x31
+  bytes stage_chain = 6;                        // 32 B: the cursor's chain digest over every batch digest
+  bytes plan_digest = 7;                        // 32 B: the plan staging is bound to
+}
+
 // mgt.namespace.limits_updated (WP-D3-19 task 2; SEAM-18 owner ruling of 14 November 2026): a namespace's configured
 // limits moved to their next generation, committed by CP-019 in the generation's own transaction (T1). No limit
 // values; the Idempotency-Key's fingerprint, never the key.
@@ -966,6 +981,17 @@ message DepUpgradeSettled {
   bytes loaded_digest = 6;                      // 32 B, the loaded core's ArtifactDigest (0x8041 key 11); empty
                                                 // only in state 12 with an all-zero from_digest (settled by the
                                                 // 0x0044 from fingerprint, key 11 absent)
+}
+
+// dep.storage.webhook_file_installed (CP-001 / S4.23 T2 (b) P1): one of the storage service's webhook files delivered
+// through PUT /v1/system/config/webhook-files/{webhook_file_name}, in the batch of its host-journal type 0x0045 record.
+// The name, the kind, the SHA-256 and the length only: never the content, its base64 or a path.
+message DepStorageWebhookFileInstalled {
+  MgtCommon common = 1;                         // required
+  string name = 2;                              // 1-64 B, [a-z0-9][a-z0-9._-]{0,63}
+  uint32 kind = 3;                              // 1 key, 2 trust_anchor
+  bytes sha256 = 4;                             // 32 B, SHA-256 of the content
+  uint64 content_len = 5;                       // 1-65,536, the content's length in bytes
 }
 
 // dev.os_action.reconciled (S2.12): one SSH/OS evidence item imported through POST /local/v1/audit/external-evidence
