@@ -27,6 +27,7 @@ pub mod batch;
 pub(crate) mod capture;
 pub mod codec;
 pub mod committed_event;
+pub mod dedup;
 pub mod delete;
 pub mod digest;
 // S6.27: the write path's per-drive submission (storage's `drives::DriveSet` implements it)

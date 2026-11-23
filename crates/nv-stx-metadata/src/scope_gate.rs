@@ -109,6 +109,10 @@
 //! RestoreHead (point get; insert-if-absent or compare-and-set at the revision read, never a plain put) and of kinds
 //! `0x01`, `0x03` and `0x04` (point get only), its Destination `0x0E` rows (point get only), its actor's Idempotency
 //! `0x0B` rows and outbox partition 0. No range read, no delete, no marker (self-marked), never any other `0xB0` kind.
+//! (S4.18 T4-3e, V7) It and `RestoreStage` also reach their own namespace's namespace-scope quota rows, `0x03 ‖
+//! namespace_id` only: the kind-12 QuotaReservation `0x60` (point get, insert-if-absent or compare-and-set, delete, and
+//! one range read bounded to that prefix) and the dimension `0x0004` shard 0 UsageCounterShard `0x61` (point get,
+//! compare-and-set: never created or deleted here).
 //!
 //! (S4.18 T4-3a; ruling Q2 with nv-stx2's SEAM-03 conditions) [`ScopePurpose::RestoreStage`], CP-019's staging
 //! transactions for ONE restore, has the ticket's shape narrowed to that restore: the `0xB0` kind `0x06` RestoreRecord
@@ -475,6 +479,7 @@ use crate::authority::FAMILY_PRINCIPAL;
 use crate::authority::FAMILY_PRINCIPAL_BY_LOGIN_NAME;
 use crate::authority::FAMILY_PRODUCT_REALM;
 use crate::authority::FAMILY_PUBLICATION_MARKER;
+use crate::authority::FAMILY_QUOTA_RESERVATION;
 use crate::authority::FAMILY_RECORD_DIRECTORY;
 use crate::authority::FAMILY_RECORD_OWNER;
 use crate::authority::FAMILY_S3_CREDENTIAL;
@@ -1339,7 +1344,7 @@ pub fn family_admitted(
         // delete
         // SEAM-03 INV-MD-02: (S4.18 T4-1b) the restore create and abort have the ticket's family set; `ScopeGate`
         // narrows the 0xB0 kinds to 0x06/0x0D (written) and 0x01/0x03/0x04 (read only)
-        ScopePurpose::BackupTicket | ScopePurpose::RestoreAdmin => matches!(
+        ScopePurpose::BackupTicket => matches!(
             (family, op),
             (FAMILY_BACKUP_RECORD, Get | Put)
                 | (FAMILY_DESTINATION, Get)
@@ -1347,13 +1352,31 @@ pub fn family_admitted(
                 | (FAMILY_OUTBOX_EVENT, Put)
                 | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
         ),
+        // SEAM-03 INV-MD-02: (S4.18 T4-3e, V7) plus the restore's own quota rows, which `ScopeGate` pins to its own
+        // namespace's namespace scope (0x03 ‖ namespace_id): the kind-12 QuotaReservation 0x60 (point get, insert or
+        // compare-and-set, delete, and the one bounded range read by anchor) and the dimension 0x0004 shard 0
+        // UsageCounterShard 0x61 (point get, compare-and-set only); never a bucket-scope or another namespace's row
+        ScopePurpose::RestoreAdmin => matches!(
+            (family, op),
+            (FAMILY_BACKUP_RECORD, Get | Put)
+                | (FAMILY_DESTINATION, Get)
+                | (FAMILY_IDEMPOTENCY, Get | Put)
+                | (FAMILY_OUTBOX_EVENT, Put)
+                | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
+                | (FAMILY_QUOTA_RESERVATION, Get | Put | Delete | Scan)
+                | (FAMILY_USAGE_COUNTER_SHARD, Get | Put)
+        ),
         // SEAM-03 INV-MD-02: (S4.18 T4-3a) the staging scope's 0x30 rows: its restore's record and the namespace's head
         // (`ScopeGate` pins both keys, compare-and-set only) and outbox partition 0; no idempotency, no destination
+        // (S4.18 T4-3e, V7) plus RestoreAdmin's own-namespace quota rows, for the verify true-up and a staging failure's
+        // release
         ScopePurpose::RestoreStage => matches!(
             (family, op),
             (FAMILY_BACKUP_RECORD, Get | Put)
                 | (FAMILY_OUTBOX_EVENT, Put)
                 | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
+                | (FAMILY_QUOTA_RESERVATION, Get | Put | Delete | Scan)
+                | (FAMILY_USAGE_COUNTER_SHARD, Get | Put)
         ),
         // SEAM-03 INV-MD-02: (S4.18 T5-2, nv-stx5's purpose 56) the destination namespace's own ImportRecord 0xB0 rows
         // (kind narrowed by `ScopeGate`), its fence, Destination, bucket-name and bucket rows read only, the actor's
@@ -1761,6 +1784,9 @@ const QUOTA_SCOPE_BUCKET: u8 = crate::records::scope_kind::SCOPE_KIND_BUCKET;
 const QUOTA_SCOPE_NAMESPACE: u8 = crate::records::scope_kind::SCOPE_KIND_NAMESPACE;
 const QUOTA_SCOPE_PRINCIPAL_IN_NAMESPACE: u8 =
     crate::records::scope_kind::SCOPE_KIND_PRINCIPAL_IN_NAMESPACE;
+/// (S4.18 T4-3e) The `(dimension, shard)` tail of the one UsageCounterShard a restore scope reaches: `logical_total_bytes`
+/// (`0x0004`), shard 0 (SEAM-21 V7 shape).
+const RESTORE_QUOTA_SHARD: [u8; 4] = [0x00, 0x04, 0x00, 0x00];
 /// The GrantInstance `0x62` key's first tuple byte per install target: a namespace's NamespaceGrant (0x01), a user's
 /// PrincipalNamespaceGrant (0x02).
 const INSTANCE_KIND_NAMESPACE: u8 = 0x01;
@@ -2734,6 +2760,28 @@ impl ScopeGate {
             .get(self.header.len().saturating_add(1)..)
             .unwrap_or_default();
         let restore = self.purpose == ScopePurpose::RestoreAdmin;
+        // SEAM-03 INV-MD-02: (S4.18 T4-3e, V7) a restore scope's quota rows are its own namespace's namespace scope
+        // only: a 0x60 key `0x03 ‖ own namespace ‖ reservation_id` and the one 0x61 key `0x03 ‖ own namespace ‖ 0x0004 ‖
+        // shard 0`; a bucket-scope row or another namespace's is refused
+        if matches!(
+            family,
+            FAMILY_QUOTA_RESERVATION | FAMILY_USAGE_COUNTER_SHARD
+        ) && (restore || self.purpose == ScopePurpose::RestoreStage)
+        {
+            let own = self
+                .header
+                .get(self.header.len().saturating_sub(16)..)
+                .filter(|n| n.len() == 16);
+            let scoped = own.is_some()
+                && tail.first() == Some(&QUOTA_SCOPE_NAMESPACE)
+                && tail.get(1..17) == own;
+            let ok = scoped
+                && match family {
+                    FAMILY_QUOTA_RESERVATION => tail.len() == 33,
+                    _ => tail.get(17..) == Some(&RESTORE_QUOTA_SHARD[..]),
+                };
+            return if ok { Ok(()) } else { Err(violation()) };
+        }
         // SEAM-03 INV-MD-02: (S4.18 T4-3a) a staging scope names exactly its restore's record and its namespace's head
         // (compare-and-set, by `put`'s ticket rule), and outbox partition 0; nothing else, its idempotency rows included
         if self.purpose == ScopePurpose::RestoreStage {
@@ -4020,9 +4068,13 @@ impl ScopeGate {
     pub fn scan(&self, family: u8) -> Result<(), MdError> {
         // SEAM-03 INV-MD-02: (S2.7 task 3) a BindingAdmin range read is bounded to its bucket: only `scan_range` sees
         // the bounds, so every named range read is refused; (S85) a BindingState range read likewise
+        // (S4.18 T4-3e) and a restore scope's reservation range read, bounded to its own namespace's namespace scope
         if matches!(
             self.purpose,
-            ScopePurpose::BindingAdmin | ScopePurpose::BindingState
+            ScopePurpose::BindingAdmin
+                | ScopePurpose::BindingState
+                | ScopePurpose::RestoreAdmin
+                | ScopePurpose::RestoreStage
         ) {
             return Err(violation());
         }
@@ -4077,6 +4129,14 @@ impl ScopeGate {
         // SEAM-03 INV-MD-02: (S4.19 T1 slice 5, purpose 44) the system inventory's range read needs its bounds checked
         // (`scan_range`); one asked without them is refused, never widened
         if self.purpose == ScopePurpose::SystemInventoryRead {
+            return Err(violation());
+        }
+        // SEAM-03 INV-MD-02: (S4.18 T4-3e) a restore scope's reservation range read needs its bounds checked
+        // (`scan_range`: its own namespace's namespace scope only); one asked without them is refused, never widened
+        if matches!(
+            self.purpose,
+            ScopePurpose::RestoreAdmin | ScopePurpose::RestoreStage
+        ) {
             return Err(violation());
         }
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Scan)?;
@@ -4185,6 +4245,33 @@ impl ScopeGate {
             };
             let end = crate::key::strinc(prefix)?;
             if !range.start.starts_with(prefix.as_slice())
+                || range.end.as_slice() > end.as_slice()
+                || range.start >= range.end
+            {
+                return Err(violation());
+            }
+            return Ok(());
+        }
+        if matches!(
+            self.purpose,
+            ScopePurpose::RestoreAdmin | ScopePurpose::RestoreStage
+        ) {
+            // SEAM-03 INV-MD-02: (S4.18 T4-3e, V7) a restore scope's one range read: its own namespace's namespace-scope
+            // QuotaReservation 0x60 rows, `header ‖ 0x60 ‖ 0x03 ‖ own namespace`, the prefix built by the gate from the
+            // verified scope, and a non-empty range; never a bucket-scope reservation or any other family
+            let own = self
+                .header
+                .get(self.header.len().saturating_sub(16)..)
+                .filter(|n| n.len() == 16)
+                .ok_or_else(violation)?;
+            let mut prefix = self.header.clone();
+            prefix.push(FAMILY_QUOTA_RESERVATION);
+            prefix.push(QUOTA_SCOPE_NAMESPACE);
+            prefix.extend_from_slice(own);
+            let end = crate::key::strinc(&prefix)?;
+            if R::DOMAIN != DomainClass::Namespace
+                || R::FAMILY != FAMILY_QUOTA_RESERVATION
+                || !range.start.starts_with(prefix.as_slice())
                 || range.end.as_slice() > end.as_slice()
                 || range.start >= range.end
             {
@@ -4491,6 +4578,10 @@ impl ScopeGate {
             self.ticket_key(R::FAMILY, key, true)?;
             let ok = match R::FAMILY {
                 FAMILY_BACKUP_RECORD | FAMILY_OUTBOX_PARTITION_HEAD => expected.is_some(),
+                // SEAM-03 INV-MD-02: (S4.18 T4-3e) a restore's reservation is inserted or moved by compare-and-set; the
+                // namespace shard (the grant install's) is only ever moved by compare-and-set, never created here
+                FAMILY_QUOTA_RESERVATION => expected.is_some(),
+                FAMILY_USAGE_COUNTER_SHARD => matches!(expected, Some(Some(_))),
                 _ => expected == Some(None),
             };
             if !ok {

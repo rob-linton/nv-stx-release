@@ -1543,7 +1543,7 @@ pub const KINDS: &[KindRow] = &[
     KindRow {
         code: CON_BINDING_REVOKED,
         name: "con.binding.revoked",
-        streams: &[Stream::Console],
+        streams: &[Stream::Node, Stream::Console],
         requirement: Requirement::A1,
         details_schema: "none",
         action_zero_pre_parse_denial: false,

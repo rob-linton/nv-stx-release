@@ -1,0 +1,13 @@
+# WP-D2-10 task 2 (S3.10 slice 2), CT-FFI-24: the author manifest of the C/C++ worker fixture, as an author of a
+# C/C++ worker package would write it. It exists only so that `nv-stx-plugin pack` is refused for the language of the
+# worker and for nothing else (README.md). Never deployable.
+[package]
+name      = "c-worker"
+version   = "0.1.0"
+publisher = "dev-local"
+class     = "bucket-plugin"
+sdk-abi   = "1"
+entry     = "bin/c-worker"
+
+[hooks]
+"put.admit" = { bundle = "core", required = true }

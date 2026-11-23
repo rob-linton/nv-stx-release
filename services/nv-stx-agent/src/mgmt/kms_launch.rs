@@ -179,12 +179,26 @@ pub(crate) trait UnitState: Send + Sync {
     /// `Some(true)` when systemd reports the unit at work (any `ActiveState` but `inactive` or `failed`),
     /// `Some(false)` when not, `None` when systemd cannot say.
     fn active(&self, unit: &str) -> Option<bool>;
+
+    /// Whether `role`'s unit account is in the passwd file now: the helper's `role_eligible` account, which the
+    /// install of the role's release creates (`systemd-sysusers` on its fragment). Read at each use, never latched at
+    /// the agent's start, so a card whose first role release is installed after the agent started is eligible
+    /// without an agent restart (q192 G3).
+    fn account_installed(&self, role: ServiceRole) -> bool;
 }
 
 /// systemd, through the footprint's `systemctl show` source (fixed argv, cleared environment, no shell).
 pub(crate) struct Systemd;
 
 impl UnitState for Systemd {
+    fn account_installed(&self, role: ServiceRole) -> bool {
+        let src = crate::service_admission::UnitSource::Passwd(PathBuf::from(
+            crate::service_admission::PASSWD,
+        ));
+        src.installed_in(&crate::service_admission::ADMISSION_UNITS, role)
+            || src.role_installed(role)
+    }
+
     fn active(&self, unit: &str) -> Option<bool> {
         use crate::footprint::FootprintSources as _;
         let out = crate::footprint::HostSources

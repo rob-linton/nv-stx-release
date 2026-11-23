@@ -121,10 +121,18 @@ impl HelperPort for StubHelper {
     }
 }
 
+thread_local! {
+    /// Whether the stub passwd file holds the role's unit account (q192 G3): true unless a test clears it.
+    static ACCOUNT: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
 struct StubUnits(Mutex<Option<bool>>);
 impl UnitState for StubUnits {
     fn active(&self, _: &str) -> Option<bool> {
         *self.0.lock().unwrap()
+    }
+    fn account_installed(&self, _: nv_stx_types::topology::ServiceRole) -> bool {
+        ACCOUNT.with(std::cell::Cell::get)
     }
 }
 
@@ -956,4 +964,29 @@ fn lb_token_handoff_the_token_never_appears_in_debug_or_errors() {
     }
     // the launcher's Debug says whether a launch is held, never which
     assert!(texts[1].contains("holds_launch: true"), "{}", texts[1]);
+}
+
+/// q192 G3: as storage's. DENY: with no lb account at the agent's start, the start launches nothing and an admission
+/// is refused with nothing journalled or queued. ALLOW: once the account exists, the same launcher admits the lb.
+#[test]
+fn g3_an_lb_account_created_after_the_start_is_admitted_without_an_agent_restart() {
+    use ActivationState::{Activating, Active};
+    let c = card(Err("no link".into()), Ok(()));
+    let launcher = Arc::new(c.launcher);
+    ACCOUNT.with(|a| a.set(false));
+    assert!(matches!(
+        launcher.run_at_start(None, Duration::from_secs(3600)),
+        AtStart::NotAdmitted(_)
+    ));
+    assert!(matches!(launcher.admit(A), Activated::Refused(_)));
+    assert!(c.helper.seen.lock().unwrap().is_empty());
+    assert!(records(&c.journal).is_empty());
+    assert!(!c.scc.holds_launch());
+    ACCOUNT.with(|a| a.set(true));
+    assert_eq!(launcher.admit(A), Activated::Active(Launched::Held));
+    assert_eq!(
+        records(&c.journal),
+        [(2, lrec(Activating, A, 1)), (3, lrec(Active, A, 1))]
+    );
+    assert!(c.scc.holds_launch());
 }

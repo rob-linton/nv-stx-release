@@ -304,6 +304,8 @@ pub struct PutReady {
     /// ([`RecordSealer::last_lease_deadline_boottime_ns`]); `None` for a raw body or a sealer without leases. In
     /// process only.
     oldest_lease_deadline_ns: Option<u64>,
+    /// S4.9 slice 1: a dedup PUT's reused and fresh records ([`super::dedup::DedupRows`]); `None` for every other body.
+    dedup: Option<super::dedup::DedupRows>,
 }
 
 /// B4: a small object's whole body, carried inline in its ObjectVersion instead of written as a record. Built only by
@@ -439,6 +441,13 @@ impl PutReady {
     /// (S4.3 PR-B) Each sealed record's `KeyRef v1` (its directory entry's `key_ref`); empty for a raw body.
     pub fn key_refs(&self) -> &[(RecordId, [u8; KEY_REF_LEN])] {
         &self.key_refs
+    }
+    /// S4.9 slice 1: a dedup PUT's reused and fresh records, for its publication ([`PublishRequest::dedup`]) and its
+    /// post-commit index append; `None` for every other body.
+    ///
+    /// [`PublishRequest::dedup`]: super::publication::PublishRequest::dedup
+    pub fn dedup(&self) -> Option<&super::dedup::DedupRows> {
+        self.dedup.as_ref()
     }
     /// (S4.3 C2, R-S43C1-c) The oldest `CLOCK_BOOTTIME` local deadline (ns) of the DEK leases its sealed records came
     /// from, for the publication guard ([`super::publication::LeaseGuard::for_ready`]); `None` for a raw body, a sealer
@@ -817,6 +826,24 @@ pub struct PutSession<'s, St: EncodedStore> {
     /// raw otherwise: never inline, chained, striped, erasure-coded, copied or gathered from shared windows. S6.21 T1:
     /// its single or last record may be held one-sync, and is compressed through this codec when it is handed over.
     codec: Option<std::sync::Arc<dyn RecordCodec>>,
+    /// S4.9 slice 1: the deduplication state of a dedup bucket's PUT ([`Self::begin_deduped`]); `None` for every other
+    /// PUT. A dedup session writes each record from its own buffer (never inline, held, chained, striped, erasure-coded,
+    /// copied or gathered), fingerprints it under storage's key and reuses a byte-identical record of its bucket when
+    /// one is pinned for it.
+    dedup: Option<DedupState<'s>>,
+}
+
+/// S4.9 slice 1: a dedup session's fingerprinter, reuse lookup and what it decided per record.
+struct DedupState<'s> {
+    fingerprinter: std::sync::Arc<dyn super::dedup::RecordFingerprinter>,
+    lookup: Box<dyn super::dedup::ReuseLookup + 's>,
+    /// The bucket whose records may be reused (slice 1: the PUT's own).
+    bucket: nv_stx_types::id::BucketId,
+    /// The namespace whose fingerprint key MACs the records.
+    ns: nv_stx_types::scope::NamespaceScope,
+    /// The records decided so far, in object order (the next record's position).
+    position: usize,
+    rows: super::dedup::DedupRows,
 }
 
 /// Which transform a session applies to every record it writes ([`PutSession::begin_inner`]).
@@ -828,6 +855,8 @@ enum SessionKind {
     Sealed,
     /// Compressed records: the bucket selects compression only.
     Compressed,
+    /// S4.9 slice 1: deduplicated records: the bucket selects deduplication only.
+    Deduped,
 }
 
 /// S4.12 slice 1: the session half of one-stripe erasure coding (`set_ec`, the stripe's write, its rows).
@@ -1062,6 +1091,79 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         Ok(s)
     }
 
+    /// S4.9 slice 1: [`Self::begin`] for a whole PUT into a dedup bucket (deduplication the only selected transform,
+    /// the built-in CP-009 at fixed-size v1), of at most one inline page of records (chunk = record). Each record is
+    /// fingerprinted by `fingerprinter` under the namespace's current fingerprint key and, when `lookup` pins a
+    /// byte-identical record of the same bucket for it, reused instead of written; every other record is written fresh
+    /// with its `DEDUP_FINGERPRINT` TLV. Nothing is inline and nothing takes the one-sync path: a PUT whose every
+    /// record was reused writes no record at all. The fingerprint key is asked for here, so a refused or unreachable
+    /// key fails the PUT before any byte is written.
+    ///
+    /// # Errors
+    /// As [`Self::begin`]; `ERR_UNSUPPORTED` for a bucket that does not select dedup, selects another provider or
+    /// chunking, or also selects compression or encryption, and for a PUT of more records than one inline page (slice
+    /// 2's); the fingerprinter's refusal (`ERR_DEPENDENCY_UNAVAILABLE`, `ERR_FEATURE_NOT_INSTALLED`).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "begin's inputs and the two dedup collaborators"
+    )]
+    pub fn begin_deduped(
+        ctx: &RequestContext,
+        store: &'s St,
+        scope: StoreScope,
+        req: &PutRequest,
+        limits: &EngineLimits,
+        staging_lease: StagingLeaseId,
+        fingerprinter: std::sync::Arc<dyn super::dedup::RecordFingerprinter>,
+        lookup: Box<dyn super::dedup::ReuseLookup + 's>,
+    ) -> Result<Self, NvStxError> {
+        // SEAM-05 INV-IO-09: the bucket's selected dedup is the one this session applies, never another provider
+        let selected = ctx.bucket().and_then(|b| match &b.deduplication {
+            Selection::Selected(d) => Some((*d.provider(), d.chunking())),
+            Selection::None => None,
+        });
+        if selected
+            != Some((
+                nv_stx_types::profile::BUILTIN_CP009_PROVIDER,
+                nv_stx_types::profile::BUILTIN_CP009_CHUNKING,
+            ))
+        {
+            return Err(refuse(err::ERR_UNSUPPORTED));
+        }
+        let mut s = Self::begin_inner(
+            ctx,
+            store,
+            scope,
+            req,
+            limits,
+            staging_lease,
+            &GATHER,
+            SessionKind::Deduped,
+        )?;
+        // fixed-size v1, chunk = record: one inline page of records at most (a chunked PUT is slice 2's)
+        if s.stream.is_some() {
+            return Err(refuse(err::ERR_UNSUPPORTED));
+        }
+        let ns = *ctx.scope();
+        // SEAM-15 INV-KEY-03: the key is asked for before any byte is written; no key, no PUT (never written raw as
+        // if the bucket did not dedup)
+        fingerprinter.current_key_version(&ns)?;
+        s.dedup = Some(DedupState {
+            fingerprinter,
+            lookup,
+            bucket: req.bucket,
+            ns,
+            position: 0,
+            rows: super::dedup::DedupRows::default(),
+        });
+        Ok(s)
+    }
+
+    /// S4.9 slice 1: whether this session deduplicates its records ([`Self::begin_deduped`]).
+    pub fn deduped(&self) -> bool {
+        self.dedup.is_some()
+    }
+
     /// [`Self::begin`] against `budget`, which then serves both the base batch and a stripe's extra buffers (tests,
     /// here and in nv-stx-storage, give a budget of their own).
     ///
@@ -1114,7 +1216,10 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         // SEAM-05 INV-IO-09: a selected transform is never silently written raw; only a sealed session writes an
         // encrypted bucket and only a compressed one a compressed bucket, each writing nothing else (S4.8 task 3:
         // compression together with encryption is not served)
-        if !matches!(bucket.deduplication, Selection::None)
+        // S4.9 slice 1: only a deduped session writes a dedup bucket, and dedup with compression or encryption is
+        // refused (slice 3's)
+        let deduped = !matches!(bucket.deduplication, Selection::None);
+        if deduped != (kind == SessionKind::Deduped)
             || encrypted != (kind == SessionKind::Sealed)
             || compressed != (kind == SessionKind::Compressed)
         {
@@ -1177,6 +1282,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             key_refs: Vec::new(),
             oldest_lease_deadline_ns: None,
             codec: None,
+            dedup: None,
         })
     }
 
@@ -1193,7 +1299,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
     /// Whether this session transforms its records (sealed or compressed): each is then written from its own buffer,
     /// never inline, held, chained, striped or gathered from shared windows.
     fn transformed(&self) -> bool {
-        self.sealer.is_some() || self.codec.is_some()
+        self.sealer.is_some() || self.codec.is_some() || self.dedup.is_some()
     }
 
     /// S6.21 T1 (SEAM-05 ruling of the seam owner, 22 November 2026): whether this session's single or last record may
@@ -1204,7 +1310,9 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
     /// streams and chains keep their own exclusions at each hold.
     #[cfg(feature = "object-meta")]
     fn holds_as_carrier(&self) -> bool {
-        self.sealer.is_none()
+        // S4.9 slice 1: nor a dedup session's: dedup is never inline and never one-sync (a PUT whose every record was
+        // reused writes no record to carry its OBJECT_META)
+        self.sealer.is_none() && self.dedup.is_none()
     }
 
     /// The stream this session writes on (SEAM-04 0.14): `Some` exactly for a PUT of more records than one page, unless
@@ -1707,6 +1815,9 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         if self.codec.is_some() {
             return self.write_compressed(ids).await;
         }
+        if self.dedup.is_some() {
+            return self.write_deduped(ids).await;
+        }
         if self.stripe.is_some() {
             return self.write_striped(ids).await;
         }
@@ -2004,6 +2115,129 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         Ok(())
     }
 
+    /// S4.9 slice 1: [`Self::write_pending`] for a dedup session. Each gathered record (one owned buffer, chunk =
+    /// record) is fingerprinted under the namespace's current fingerprint key; a byte-identical record of the bucket
+    /// that the lookup pins `Staging` for this PUT takes its place in object order and is not written; every other
+    /// record is written fresh, raw, with its `DEDUP_FINGERPRINT` TLV, in one `write_records` call (one `fdatasync`).
+    /// A fingerprint failure fails the session before anything of the batch is written; a lookup failure writes the
+    /// record fresh (a missed dedup, never a failed PUT).
+    async fn write_deduped(&mut self, ids: &mut impl RecordIds) -> Result<(), NvStxError> {
+        let payloads = core::mem::take(&mut self.pending);
+        let mut fresh: Vec<(RecordId, Vec<u8>, super::dedup::Fingerprint, Tlv)> =
+            Vec::with_capacity(payloads.len());
+        for payload in payloads {
+            // a dedup session is fed by `write` only (`write_shared` delegates), so each record is one owned buffer
+            let Payload::Flat(buf) = payload else {
+                return Err(refuse(err::ERR_INTERNAL));
+            };
+            let state = self
+                .dedup
+                .as_mut()
+                .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+            let position = state.position;
+            state.position = position
+                .checked_add(1)
+                .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+            // SEAM-15 INV-KEY-41: the fingerprint is storage's keyed MAC under the CURRENT key; a key failure fails the
+            // PUT (never a plain hash, never written as if the bucket did not dedup)
+            let fp = state
+                .fingerprinter
+                .fingerprint(&state.ns, self.security_domain, &buf)?;
+            let skip: Vec<RecordId> = state.rows.reused.iter().map(|(_, r)| r.record_id).collect();
+            let q = super::dedup::ReuseQuery {
+                bucket: state.bucket,
+                security_domain: self.security_domain,
+                fingerprint: &fp,
+                chunk: &buf,
+                staging: self.staging_lease,
+                skip: &skip,
+            };
+            let reused = match state.lookup.reuse(q).await {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::info!(
+                        code = %e.code(),
+                        "io.put: the dedup lookup failed; the record is written fresh"
+                    );
+                    None
+                }
+            };
+            if let Some(r) = reused {
+                // SEAM-05 INV-IO-13: the reused record is exactly this record's bytes (checked by the lookup)
+                if u64::try_from(buf.len()).ok() != Some(r.logical_length) {
+                    return Err(refuse(err::ERR_INTERNAL));
+                }
+                state.rows.reused.push((position, r));
+                continue;
+            }
+            let tlv = Tlv {
+                typ: nv_stx_format::record::TLV_DEDUP_FINGERPRINT,
+                flags: 0,
+                value: state.fingerprinter.tlv_value(&fp),
+            };
+            fresh.push((ids.record_id()?, buf, fp, tlv));
+        }
+        if fresh.is_empty() {
+            return Ok(());
+        }
+        let tlvs: Vec<[Tlv; 2]> = fresh
+            .iter()
+            .map(|(_, _, _, t)| [self.profile_context.clone(), t.clone()])
+            .collect();
+        let records: Vec<RecordWrite<'_>> = fresh
+            .iter()
+            .zip(&tlvs)
+            .map(|((record_id, buf, _, _), tlvs)| {
+                Ok(RecordWrite {
+                    record_id: *record_id,
+                    kind: RecordKind::DataChunk,
+                    security_domain: self.security_domain,
+                    representation: RAW,
+                    logical_length: u64::try_from(buf.len())
+                        .map_err(|_| refuse(err::ERR_INTERNAL))?,
+                    payload: buf,
+                    tlvs,
+                    staging_lease: self.staging_lease,
+                })
+            })
+            .collect::<Result<_, NvStxError>>()?;
+        let receipts = self
+            .store
+            .write_records(
+                &self.scope,
+                WriteBatch {
+                    lane: LaneClass::LargeSequential,
+                    media: MediaClass::Nvme,
+                    records: &records,
+                    stream: self.stream,
+                    io: self.write_io,
+                },
+            )
+            .await?;
+        // SEAM-04 INV-PF-11: exactly one receipt per written record, in order, each raw as written, or the batch is not
+        // durable
+        if receipts.len() != records.len()
+            || receipts.iter().zip(&records).any(|(r, w)| {
+                r.record_id != w.record_id
+                    || r.representation != RAW
+                    || r.logical_length != w.logical_length
+            })
+        {
+            return Err(refuse(err::ERR_INTERNAL));
+        }
+        drop(records);
+        let state = self
+            .dedup
+            .as_mut()
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        state
+            .rows
+            .fresh
+            .extend(fresh.into_iter().map(|(id, _, fp, _)| (id, fp)));
+        self.receipts.extend(receipts);
+        Ok(())
+    }
+
     /// S6.27: [`Self::write_pending`] for records held as parts: one `write_records_gathered` call (one `fdatasync`),
     /// the parts handed to the store as they are.
     async fn write_pending_gathered(
@@ -2096,11 +2330,14 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                 copies: None,
                 key_refs: Vec::new(),
                 oldest_lease_deadline_ns: None,
+                dedup: None,
             });
         }
+        // S4.9 slice 1: a dedup session's planned records are its receipts plus the records it reuses
+        let reused = self.dedup.as_ref().map_or(0, |d| d.rows.reused.len());
         // SEAM-05 INV-IO-01: no verdict while any planned record lacks its receipt (a stripe's job in flight included)
         if !self.pending.is_empty()
-            || self.receipts.len() != self.planned
+            || self.receipts.len().checked_add(reused) != Some(self.planned)
             || self.stripe.as_ref().is_some_and(|s| !s.inflight.is_empty())
         {
             return Err(refuse(err::ERR_INTERNAL));
@@ -2132,6 +2369,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             copies,
             key_refs: self.key_refs,
             oldest_lease_deadline_ns: self.oldest_lease_deadline_ns,
+            dedup: self.dedup.map(|d| d.rows),
         })
     }
 }
@@ -2330,6 +2568,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                     copies: None,
                     key_refs: Vec::new(),
                     oldest_lease_deadline_ns: None,
+                    dedup: None,
                 },
                 Some(DeferredRecord {
                     lane,
@@ -2366,6 +2605,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                 copies: None,
                 key_refs: Vec::new(),
                 oldest_lease_deadline_ns: None,
+                dedup: None,
             },
             Some(DeferredRecord {
                 lane: CommitLane {
@@ -2620,6 +2860,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                 copies: None,
                 key_refs: self.key_refs,
                 oldest_lease_deadline_ns: self.oldest_lease_deadline_ns,
+                dedup: None,
             },
             Some(DeferredRecord {
                 lane: CommitLane {
@@ -2871,6 +3112,7 @@ impl PutReady {
                 key_refs: Vec::new(),
                 // R-S43C1-c: nor their lease; a recovered PUT was acknowledged, so its publication is never guarded
                 oldest_lease_deadline_ns: None,
+                dedup: None,
             },
             PermitVerdict {
                 commit_id,
