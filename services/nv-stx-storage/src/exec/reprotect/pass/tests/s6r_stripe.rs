@@ -31,8 +31,8 @@ use nv_stx_types::name::ObjectKey;
 use nv_stx_types::scope::NamespaceScope;
 
 use super::super::{
-    Acted, Facts, FactsSource, MintFuture, PASS_MAX_ROWS, Pass, PassAuthority, StepFactory,
-    Throttle, UnitAuthority,
+    Acted, Facts, FactsFuture, FactsSource, MintFuture, PASS_MAX_ROWS, Pass, PassAuthority,
+    StepFactory, Throttle, UnitAuthority,
 };
 use super::{facts, node};
 use crate::exec::audit_sealer::run_tests::{Mem, Pace, ctx};
@@ -246,8 +246,8 @@ fn losing(lost: u8) -> Facts {
 struct Fixed(Facts);
 
 impl FactsSource for Fixed {
-    fn facts(&self, _: &BTreeSet<nv_stx_types::id::NodeId>) -> Option<Facts> {
-        Some(self.0.clone())
+    fn facts<'a>(&'a self, _: &'a BTreeSet<nv_stx_types::id::NodeId>) -> FactsFuture<'a> {
+        Box::pin(std::future::ready(Some(self.0.clone())))
     }
 }
 

@@ -5508,7 +5508,10 @@ mod bed_rerun {
                             absent_after: Duration::from_secs(600),
                         };
                         // the first lease read is a first sighting: nobody is live until the second
-                        assert!(f.facts(&BTreeSet::new()).is_some());
+                        let prime = tokio::runtime::Builder::new_current_thread()
+                            .build()
+                            .expect("a runtime for the first lease read");
+                        assert!(prime.block_on(f.facts(&BTreeSet::new())).is_some());
                         f
                     }
 

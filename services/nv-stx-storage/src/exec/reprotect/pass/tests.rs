@@ -23,6 +23,8 @@ use super::{
 
 // M1 of the #4088 review: a stripe is one unit, read whole and guarded whole at commit
 mod s6r_stripe;
+// #4097 review M3: the facts read never blocks a runtime worker (MdMembership answers through Handle::block_on)
+mod s6r_m3;
 
 fn node(b: u8) -> NodeId {
     NodeId::from_bytes([b; 16]).unwrap()

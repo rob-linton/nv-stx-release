@@ -77,6 +77,7 @@ use nv_stx_metadata::authority::{
     commit_placed,
 };
 use nv_stx_metadata::records::cluster_membership::ClusterMembership;
+use nv_stx_metadata::records::member_lease::MemberLease;
 use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
 use nv_stx_metadata::records::record_directory::{
     Placement, ProtectionState, RecordDirectoryEntry, RecordOwner, StripeDescriptorBody, StripeRef,
@@ -189,8 +190,29 @@ impl Facts {
 /// Where the pass reads the cluster facts. `holders` are the nodes the rows at hand name: one the membership record
 /// does not list at all (forgotten) is absent (M2).
 pub(crate) trait FactsSource: Send + Sync {
-    /// The facts now; `None` (no pass, no act: fail closed) when they cannot be read.
-    fn facts(&self, holders: &BTreeSet<NodeId>) -> Option<Facts>;
+    /// The facts now; `None` (no pass, no act: fail closed) when they cannot be read. A future: the pass runs on the
+    /// runtime, and a source over a blocking store port must never block a runtime worker (#4097 review M3).
+    fn facts<'a>(&'a self, holders: &'a BTreeSet<NodeId>) -> FactsFuture<'a>;
+}
+
+/// What [`FactsSource::facts`] answers.
+pub(crate) type FactsFuture<'a> = Pin<Box<dyn Future<Output = Option<Facts>> + 'a>>;
+
+/// The membership record, its counted members other than `own`, and their MemberLease rows in that order: the
+/// [`MembershipPort`] reads [`MemberFacts`] makes, run on the blocking pool.
+type MemberRead = (ClusterMembership, Vec<NodeId>, Vec<Option<MemberLease>>);
+
+fn read_members(port: &dyn MembershipPort, own: NodeId) -> Result<Option<MemberRead>, NvStxError> {
+    let Some((rec, _)) = port.read()? else {
+        return Ok(None);
+    };
+    let subjects: Vec<NodeId> = super::super::lost_rows::counted_members(&rec)
+        .into_iter()
+        .filter(|n| n != own.as_bytes())
+        .filter_map(|n| NodeId::from_bytes(n).ok())
+        .collect();
+    let rows = port.leases(&subjects)?;
+    Ok(Some((rec, subjects, rows)))
 }
 
 /// M2 (part 1 review): which members are protection-absent, on this node's monotonic clock.
@@ -268,22 +290,34 @@ pub(crate) struct MemberFacts {
 }
 
 impl FactsSource for MemberFacts {
-    fn facts(&self, holders: &BTreeSet<NodeId>) -> Option<Facts> {
+    fn facts<'a>(&'a self, holders: &'a BTreeSet<NodeId>) -> FactsFuture<'a> {
+        Box::pin(self.facts_now(holders))
+    }
+}
+
+impl MemberFacts {
+    async fn facts_now(&self, holders: &BTreeSet<NodeId>) -> Option<Facts> {
         let w1 = self.w1.view()?;
-        let rec = match self.port.read() {
-            Ok(Some((rec, _))) => rec,
-            Ok(None) => return None,
+        // #4097 review M3: the product port (`MdMembership`) answers through `Handle::block_on`, which panics on a
+        // runtime worker; its reads run on the blocking pool, never inline in the pass
+        let port = Arc::clone(&self.port);
+        let own = self.own;
+        let (rec, subjects, rows) = match tokio::task::spawn_blocking(move || {
+            read_members(port.as_ref(), own)
+        })
+        .await
+        {
+            Ok(Ok(Some(read))) => read,
+            Ok(Ok(None)) => return None,
+            Ok(Err(e)) => {
+                tracing::debug!(code = %e.code(), "storage: re-protect: the membership or its leases were not read; no facts");
+                return None;
+            }
             Err(e) => {
-                tracing::debug!(code = %e.code(), "storage: re-protect: the membership was not read; no facts");
+                tracing::warn!(error = %e, "storage: re-protect: the membership read did not finish; no facts");
                 return None;
             }
         };
-        let subjects: Vec<NodeId> = super::super::lost_rows::counted_members(&rec)
-            .into_iter()
-            .filter(|n| n != self.own.as_bytes())
-            .filter_map(|n| NodeId::from_bytes(n).ok())
-            .collect();
-        let rows = self.port.leases(&subjects).ok()?;
         if rows.len() != subjects.len() {
             return None;
         }
@@ -707,7 +741,7 @@ where
             return Vec::new();
         }
         let named: BTreeSet<NodeId> = seen.iter().flat_map(|(_, r)| holders(r)).collect();
-        let Some(facts) = self.facts.facts(&named) else {
+        let Some(facts) = self.facts.facts(&named).await else {
             report.refused = Some("no cluster facts");
             return Vec::new();
         };
@@ -767,7 +801,7 @@ where
             .max()
             .unwrap_or(0);
         let named: BTreeSet<NodeId> = unit.rows.iter().flat_map(|u| holders(&u.row)).collect();
-        let Some(facts) = self.facts.facts(&named) else {
+        let Some(facts) = self.facts.facts(&named).await else {
             return Err("no cluster facts");
         };
         let view = facts.view(deadline);
@@ -889,7 +923,7 @@ where
             fresh_rows.push((key, now.record));
         }
         let named: BTreeSet<NodeId> = fresh_rows.iter().flat_map(|(_, r)| holders(r)).collect();
-        let Some(facts) = self.facts.facts(&named) else {
+        let Some(facts) = self.facts.facts(&named).await else {
             return Ok(Err(("no cluster facts at commit", false)));
         };
         let fresh = facts.view(deadline);
