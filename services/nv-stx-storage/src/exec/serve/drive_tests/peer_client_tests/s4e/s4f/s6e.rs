@@ -22,6 +22,9 @@ use crate::exec::reprotect::{CasWrite, ReprotectStep, ReprotectView, Unit, UnitR
 // S4.32 S6e (b): the EC move step over this module's bed (E3 to E6 on growth, a rebalance onto a joined server)
 mod moves;
 
+// S4.32 S6e (c) part 1: the convert-to-copies step over this module's bed, with its crash and restart runs
+mod convert;
+
 /// The node the extra (fifth) server's node is: added after the PUT, so it holds no member.
 const SPARE5: [u8; 16] = [0x61; 16];
 

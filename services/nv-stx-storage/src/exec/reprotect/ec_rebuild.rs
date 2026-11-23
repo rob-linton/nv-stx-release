@@ -341,7 +341,9 @@ pub(super) fn header_tlvs(tlvs: &[Tlv]) -> Vec<Tlv> {
 
 /// Runs `f` on the runtime's blocking threads (C4 I/O blocks; a stage never blocks a runtime worker), or on this
 /// thread outside a runtime.
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+pub(super) async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
     match tokio::runtime::Handle::try_current() {
         Ok(h) => h.spawn_blocking(f).await.ok(),
         Err(_) => Some(f()),
@@ -357,19 +359,33 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 /// `IO_ADMISSION_REJECTED` when the stage is not answered `Durable` (its pin lapsed, it was reclaimed or abandoned), the
 /// probe went unanswered, or no time is left: nothing may be committed.
 pub(crate) fn confirm_staged(staged: &RebuildStaged, until: Deadline) -> Result<(), NvStxError> {
+    confirm_stage(staged.member, staged.target.node, &staged.stager, until)
+}
+
+/// [`confirm_staged`]'s probe of member `member`'s stage held by `stager` on `node`. (S4.32 S6e (c)) Shared with the
+/// convert step's copy ([`super::convert`]).
+///
+/// # Errors
+/// As [`confirm_staged`].
+pub(super) fn confirm_stage(
+    member: usize,
+    node: NodeId,
+    stager: &PeerEcStager<'static>,
+    until: Deadline,
+) -> Result<(), NvStxError> {
     let within = left_ms(until).min(PROBE_CALL_MS);
     // SEAM-05 INV-IO-01: the probe never runs past the step's deadline; with no time left nothing is committed
     if within == 0 {
         tracing::warn!(
-            ec.member = staged.member,
+            ec.member = member,
             "S4.32 S6e: no time left for the staged member's stage-pin probe; refused"
         );
         return Err(refuse(err::ERR_DEADLINE_EXCEEDED));
     }
-    staged.stager.confirm(within).map_err(|why| {
+    stager.confirm(within).map_err(|why| {
         tracing::warn!(
-            ec.member = staged.member,
-            ec.node = ?staged.target.node,
+            ec.member = member,
+            ec.node = ?node,
             reason = why,
             "S4.32 S6e: the staged member's stage-pin confirm refused; nothing is committed"
         );
@@ -500,20 +516,6 @@ pub(super) async fn stage_member(
         tlvs,
         staging_lease,
     } = s;
-    let row = &unit
-        .rows
-        .get(member)
-        .ok_or_else(|| refuse(err::ERR_INTERNAL))?
-        .row;
-    let record_id = RecordId::from_bytes(
-        <[u8; 16]>::try_from(row.record_id.as_slice()).map_err(|_| refuse(err::ERR_INTERNAL))?,
-    )
-    .map_err(|_| refuse(err::ERR_INTERNAL))?;
-    let security_domain = SecurityDomainId::from_bytes(
-        <[u8; 16]>::try_from(row.security_domain.as_slice())
-            .map_err(|_| refuse(err::ERR_INTERNAL))?,
-    )
-    .map_err(|_| refuse(err::ERR_INTERNAL))?;
     let allocation = io
         .allocation(unit, &target.node, &target.pool)
         .ok_or_else(|| refuse(io::IO_ADMISSION_REJECTED))?;
@@ -551,6 +553,84 @@ pub(super) async fn stage_member(
         );
         refuse(io::IO_ADMISSION_REJECTED)
     })?;
+    let (receipt, stager) = stage_one(
+        io,
+        unit,
+        OneStage {
+            kind,
+            member,
+            target,
+            allocation,
+            plan,
+            payload,
+            tlvs,
+            staging_lease,
+        },
+        view,
+    )
+    .await?;
+    Ok(RebuildStaged {
+        member,
+        target,
+        receipt,
+        members: written,
+        holds,
+        selected_at: view.snapshot.clone(),
+        stager,
+    })
+}
+
+/// What [`stage_one`] stages: member `member`'s stored `payload` with header `tlvs` under `staging_lease`, as ONE
+/// record on `target`'s `allocation`, through a stager of `plan` (a stripe's members, or a replica plan).
+pub(super) struct OneStage {
+    pub(super) kind: StepKind,
+    pub(super) member: usize,
+    pub(super) target: RebuildTarget,
+    pub(super) allocation: AllocationId,
+    pub(super) plan: PiecePlan,
+    pub(super) payload: Vec<u8>,
+    pub(super) tlvs: Vec<Tlv>,
+    pub(super) staging_lease: StagingLeaseId,
+}
+
+/// Stages one member record (the record id, security domain and logical length of its row in `unit`) on its target
+/// through the #4068 pin form (`PeerEcStager`, the target pinning the record from the stage's open), and checks the
+/// receipt names that record on the target's pool. Returns the receipt and the stager that holds the stage (for the
+/// probe and the abandon). (S4.32 S6e (c)) Shared by [`stage_member`] (an EC fragment) and the convert step's copy (a
+/// whole copy, role Replica: [`super::convert`]).
+///
+/// # Errors
+/// The stage's own refusal, or a receipt for another record, node or pool (the stage then abandoned).
+pub(super) async fn stage_one(
+    io: &dyn RebuildIo,
+    unit: &Unit,
+    s: OneStage,
+    view: &ReprotectView<'_>,
+) -> Result<(DurabilityReceipt, PeerEcStager<'static>), NvStxError> {
+    let OneStage {
+        kind,
+        member,
+        target,
+        allocation,
+        plan,
+        payload,
+        tlvs,
+        staging_lease,
+    } = s;
+    let row = &unit
+        .rows
+        .get(member)
+        .ok_or_else(|| refuse(err::ERR_INTERNAL))?
+        .row;
+    let record_id = RecordId::from_bytes(
+        <[u8; 16]>::try_from(row.record_id.as_slice()).map_err(|_| refuse(err::ERR_INTERNAL))?,
+    )
+    .map_err(|_| refuse(err::ERR_INTERNAL))?;
+    let security_domain = SecurityDomainId::from_bytes(
+        <[u8; 16]>::try_from(row.security_domain.as_slice())
+            .map_err(|_| refuse(err::ERR_INTERNAL))?,
+    )
+    .map_err(|_| refuse(err::ERR_INTERNAL))?;
     let stager = io
         .stager(unit, plan)
         .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
@@ -613,15 +693,7 @@ pub(super) async fn stage_member(
         ec.durable_us = durable.durable_us,
         "S4.32 S6e: an EC member staged on its target"
     );
-    Ok(RebuildStaged {
-        member,
-        target,
-        receipt: durable.receipt,
-        members: written,
-        holds,
-        selected_at: view.snapshot.clone(),
-        stager,
-    })
+    Ok((durable.receipt, stager))
 }
 
 impl EcRebuild {

@@ -309,5 +309,8 @@ pub(crate) mod ec_rebuild;
 // S4.32 S6e (b): the EC move step (a member's own bytes staged on a server holding none, no decode)
 pub(crate) mod ec_move;
 
+// S4.32 S6e (c) part 1: convert an exposed stripe to data copies on two live servers, its parity retired last
+pub(crate) mod convert;
+
 #[cfg(test)]
 mod tests;
