@@ -13,6 +13,7 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use super::*;
+use crate::restore_stage::StagingTxn as _;
 use crate::restore_verify::{NoTrueUp, VerifiedFacts, VerifyTrueUp, VerifyWritten, verify_stage};
 use nv_stx_backup::restore_stage::StageCode;
 use nv_stx_backup::restore_verify::RestoredLevel;
@@ -22,8 +23,8 @@ use nv_stx_metadata::records::policy_state::{
     BucketNameEntry, BucketRecord, BucketState, Versioning,
 };
 use nv_stx_metadata::records::publication::{
-    Body as _, EntryKind as Kind, HeadSummary, ObjectHead, ObjectVersion, ObjectVersionOrder,
-    Representation,
+    Body, EntryKind as Kind, HeadSummary, ObjectHead, ObjectVersion, ObjectVersionOrder,
+    Representation, encode_body,
 };
 use nv_stx_metadata::records::restore::RestoredLevelBody;
 use nv_stx_types::generation::{BucketGeneration, PipelineGeneration};
@@ -31,7 +32,6 @@ use nv_stx_types::id::{BucketEncryptionProfileId, BucketId, SecurityDomainId};
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::profile::Selection;
 use nv_stx_types::{BucketContext, BucketEncryptionSummary, EncryptionSummary};
-use prost::Message as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const BKT: [u8; 16] = [0x42; 16];
@@ -43,14 +43,11 @@ const G3: [u8; 16] = [0x63; 16];
 type SourceRow = (u8, Vec<u8>, Vec<u8>);
 
 /// A source row of `family` in namespace [`A`] (tenant 1): the key tuple after the family byte and its §3.5 value,
-/// stamped for namespace `owner` (encoded as the owner's own key stores it), body `body` of `schema_id`.
-fn row_of(
-    owner: u8,
-    family: u8,
-    tuple: impl Fn(&mut KeyBuf),
-    schema_id: u16,
-    body: &[u8],
-) -> SourceRow {
+/// stamped for namespace `owner` (encoded as the owner's own key stores it), body `body` (its v1 rules checked).
+fn row_of<B: Body>(owner: u8, family: u8, tuple: impl Fn(&mut KeyBuf), body: &B) -> SourceRow {
+    let schema_id = B::SCHEMA_ID;
+    let body = encode_body(body).unwrap();
+    let body = body.as_slice();
     let build = |ns: u8| {
         let mut k = KeyBuf::namespace(&[1; 16], &[ns; 16], family).unwrap();
         tuple(&mut k);
@@ -103,8 +100,7 @@ fn name_row() -> SourceRow {
         |k| {
             k.esc(b"photos");
         },
-        BucketNameEntry::SCHEMA_ID,
-        &body.encode_to_vec(),
+        &body,
     )
 }
 
@@ -128,8 +124,7 @@ fn bucket_row() -> SourceRow {
         |k| {
             k.id(&BKT).unwrap();
         },
-        BucketRecord::SCHEMA_ID,
-        &body.encode_to_vec(),
+        &body,
     )
 }
 
@@ -181,8 +176,7 @@ fn version_row(
         |k| {
             k.id(&b).unwrap().esc(key).id(&g).unwrap();
         },
-        ObjectVersion::SCHEMA_ID,
-        &version_body(g, seq, kind, len).encode_to_vec(),
+        &version_body(g, seq, kind, len),
     )
 }
 
@@ -209,8 +203,7 @@ fn head_row(key: &'static [u8], g: [u8; 16], kind: Kind, last: u64) -> SourceRow
         |k| {
             k.id(&BKT).unwrap().esc(key);
         },
-        ObjectHead::SCHEMA_ID,
-        &body.encode_to_vec(),
+        &body,
     )
 }
 
@@ -225,8 +218,7 @@ fn order_row(key: &'static [u8], seq: u64, g: [u8; 16], kind: Kind) -> SourceRow
         |k| {
             k.id(&BKT).unwrap().esc(key).inv_u64(seq);
         },
-        ObjectVersionOrder::SCHEMA_ID,
-        &body.encode_to_vec(),
+        &body,
     )
 }
 
