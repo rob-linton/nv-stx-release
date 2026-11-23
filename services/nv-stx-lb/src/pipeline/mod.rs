@@ -38,7 +38,9 @@ use core::num::NonZeroU64;
 use std::time::Instant;
 
 use nv_stx_cp_021_s3::adapter::Cp021Adapter;
-use nv_stx_errors::{Deadline, ErrorCode, auz, dep, dm, err, net as net_codes, s3 as s3_codes};
+use nv_stx_errors::{
+    Deadline, ErrorCode, adm, auz, dep, dm, err, net as net_codes, s3 as s3_codes,
+};
 use nv_stx_kernel::authority::AuthenticatedNamespaceAuthority;
 use nv_stx_locks::time::MonotonicClock;
 use nv_stx_metadata::records::policy_state::Versioning;
@@ -87,6 +89,7 @@ mod relay;
 pub(crate) mod render;
 mod retention;
 pub(crate) mod s3_metrics;
+pub(crate) mod sig_budget;
 pub(crate) mod stage;
 mod tag_write;
 pub(crate) mod warn_gate;
@@ -311,6 +314,8 @@ pub(crate) struct Pipeline<C = BoottimeClock> {
     /// The budget for the WARN lines anyone can raise (SEAM-18; [`warn_gate::PRE_AUTH`] in the service, a test's own
     /// gate in the tests that count lines).
     pub(crate) warns: &'static warn_gate::WarnGate,
+    /// S1.16: the per-source signature-failure budget (SEAM-07 §3.3; [`sig_budget::SigFailBudget::s3`] in the service).
+    pub(crate) sig_fails: std::sync::Arc<sig_budget::SigFailBudget>,
     /// S2.7 (SEAM-16 OD-EXT-04 (a)): the `put.admit` metadata gate a PutObject passes before its Dispatch, its
     /// `100 Continue` and its first body byte. `None` is the zero-plugin host (no binding can exist, so no hook runs,
     /// INV-EXT-79); a `dev-worker` bed with a `[dev_worker]` table runs the worker supervisor's gate.
@@ -977,6 +982,12 @@ impl<C: MonotonicClock> Pipeline<C> {
             return fail(e, Stage::Time);
         }
         // 5. Authentication
+        // SEAM-07 INV-S3-07: (§3.3 "Signature failures per source") a source in its penalty is refused before any
+        // credential lookup or SigV4 work, as 503 SlowDown (ADM_PREAUTH_BUDGET), never 403
+        let source = sig_budget::source_key(&conn.source);
+        if self.sig_fails.refused(source, self.sig_fails.now_ms()) {
+            return fail(S3Error::code(adm::ADM_PREAUTH_BUDGET), Stage::Authn);
+        }
         let header = MetaHeader {
             request_id,
             // SEAM-08 INV-RPC-01: the envelope scope is the SNI binding's, never the Host label's
@@ -996,7 +1007,13 @@ impl<C: MonotonicClock> Pipeline<C> {
         timer.end("lb.authn", authenticated.is_ok());
         let verified = match authenticated {
             Ok(v) => v,
-            Err(e) => return fail(e, Stage::Authn),
+            Err(e) => {
+                // only a failed signature or an unknown/revoked key counts, never a transient refusal (INV-S3-09)
+                if sig_budget::counts(e.error().code()) {
+                    self.sig_fails.failed(source, self.sig_fails.now_ms());
+                }
+                return fail(e, Stage::Authn);
+            }
         };
         let ev = &verified.evidence;
         // SEAM-25 INV-BIL-24: (section 3.7) the count's namespace and actor are the verified request's, never a new lookup

@@ -292,6 +292,7 @@ fn pipeline_clocked(
         metering: super::metering::MeterSlot::default(),
         s3_metrics: Arc::new(super::s3_metrics::S3RequestMetrics::new()),
         warns: &super::warn_gate::PRE_AUTH,
+        sig_fails: Arc::new(super::sig_budget::SigFailBudget::s3()),
         probe: Probe::default(),
     }
 }
@@ -14976,4 +14977,86 @@ fn s35_a_derived_version_whose_source_row_is_gone_is_unreadable_and_deletable() 
         assert_eq!(*deleted.lock().unwrap(), vec![b"k".to_vec()]);
         assert_eq!(*d.lineage_aware.lock().unwrap(), vec![true]);
     }
+}
+
+/// S1.16 (SEAM-07 §3.3 "Signature failures per source": 20 per 60 s, then a 30 s penalty; INV-S3-07). One pipeline,
+/// two TCP peers. DENY: peer A's 20 wrongly signed requests are each refused 403 after their SigV4 check; then A is in
+/// its penalty, and its next requests, a correctly signed one included, are refused 503 SlowDown before any credential
+/// lookup (the double's LookupCredential count stops). ALLOW: peer B's correctly signed GetObjectTagging is served 200
+/// throughout, during A's penalty.
+#[test]
+fn a_signature_failure_flood_is_refused_slowdown_and_an_authenticated_peer_is_served() {
+    let peer = |last: u8| ConnFacts {
+        sni: NAME.to_owned(),
+        source: SourceAddr::V4([192, 0, 2, last], 40_000),
+        resumed: false,
+    };
+    let bad = signed_at("GET", NAME, "/own/k", &[], OWNER_KEY, "not-the-secret", 0);
+    let good = || signed_query_at("GET", NAME, "/own/k", "tagging", &[], OWNER_KEY, SECRET, 0);
+    let d = Arc::new(world().serving_plan());
+    let (c, storage) = case("p-sig-fail-budget");
+    let sc = script(&storage, &d);
+    let dd = Arc::clone(&d);
+    let (out, _, _) = with_streams(&c, storage, sc, async move |client| {
+        let p = pipeline(directory(NAME), true, client);
+        let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
+        let mut out: Vec<(&'static str, Answer, usize)> = Vec::new();
+        let mut ask = async |who: &'static str, facts: &ConnFacts, head: &[u8]| {
+            let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+            let a = Box::pin(p.answer(
+                facts,
+                head,
+                Root::unsampled(mint()),
+                deadline,
+                false,
+                &mut conn,
+            ))
+            .await;
+            (who, a, dd.calls(double::LOOKUP_CREDENTIAL))
+        };
+        out.push(ask("B before", &peer(2), &good()).await);
+        for _ in 0..sig_budget_failures() {
+            out.push(ask("A bad", &peer(1), &bad).await);
+        }
+        out.push(ask("A bad in penalty", &peer(1), &bad).await);
+        out.push(ask("A good in penalty", &peer(1), &good()).await);
+        out.push(ask("B during", &peer(2), &good()).await);
+        out
+    });
+    let n = sig_budget_failures();
+    let (who, a, _) = &out[0];
+    assert_eq!(a.response.status, 200, "ALLOW {who}: {}", s3_code(a));
+    for (who, a, _) in &out[1..=n] {
+        assert_eq!(
+            (a.response.status, a.stage),
+            (403, Stage::Authn),
+            "{who}: under the budget, the signature is checked: {}",
+            s3_code(a)
+        );
+    }
+    let lookups_at_penalty = out[n].2;
+    for (who, a, lookups) in &out[n + 1..n + 3] {
+        assert_eq!(
+            (a.response.status, s3_code(a).as_str(), a.stage),
+            (503, "SlowDown", Stage::Authn),
+            "DENY {who}"
+        );
+        assert!(
+            a.response
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("retry-after")),
+            "DENY {who}: SlowDown carries Retry-After"
+        );
+        assert_eq!(
+            *lookups, lookups_at_penalty,
+            "DENY {who}: no credential lookup in the penalty"
+        );
+    }
+    let (who, a, _) = &out[n + 3];
+    assert_eq!(a.response.status, 200, "ALLOW {who}: {}", s3_code(a));
+}
+
+fn sig_budget_failures() -> usize {
+    usize::try_from(super::sig_budget::FAILURES).unwrap()
 }

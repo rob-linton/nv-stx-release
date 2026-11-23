@@ -1600,6 +1600,8 @@ impl FrontInputs {
             // S4.22 slice 1a: always on, in every build (SEAM-18 owner ruling, 16 November 2026)
             s3_metrics: std::sync::Arc::new(pipeline::s3_metrics::S3RequestMetrics::new()),
             warns: &pipeline::warn_gate::PRE_AUTH,
+            // S1.16: SEAM-07 §3.3 "Signature failures per source"
+            sig_fails: std::sync::Arc::new(pipeline::sig_budget::SigFailBudget::s3()),
             #[cfg(test)]
             probe: pipeline::Probe::default(),
         }
