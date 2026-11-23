@@ -11,7 +11,7 @@
 //!
 //! The parity arithmetic is CP-012's, which this crate never links (SEAM-01 INV-WS-60: the core names no EC library):
 //! it reaches the engine as a [`ParityCoder`] the host injects. The one coding scheme is 0x8001, software Cauchy over
-//! GF(2^8)/0x11D, `OD-PF-14 provisional`: generic-host only, written and read only with the key on, replaceable at M2.
+//! GF(2^8)/0x11D, v1: registered, SEAM-04 owner ruling 21 Nov (readable forever; pinned by CP-012's 4+2 KAT).
 //!
 //! S4.12b A1: a body of several stripes within one page (at most `max_inline_records` records, so 64 MiB at k = 4 and
 //! 4 MiB records) is coded as several stripes, each its own descriptor, `0x25` row, parity and `group_sha256` (zero

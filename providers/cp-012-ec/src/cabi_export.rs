@@ -4,9 +4,9 @@
 //! The library is built on its own (`cargo rustc -p nv-stx-cp-012-ec --lib --features cabi-export --crate-type
 //! cdylib`) and loaded in-process by nv-stx-storage through the C ABI loader, which pins this family and the library's
 //! sha256 (`nv_stx_extension::providers::ec`); no core crate links this crate. The request layout and ops are the
-//! header's (`schemas/ffi/ext-provider-abi.v1.h`, "nv-stx.ec.v1"). The one scheme exported is the provisional software
-//! Cauchy code [`CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL`] v1 (SEAM-04 OD-PF-14 provisional, generic-host only,
-//! replaceable at M2).
+//! header's (`schemas/ffi/ext-provider-abi.v1.h`, "nv-stx.ec.v1"). The one scheme exported is the software Cauchy
+//! code [`CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL`] v1 (0x8001; registered, SEAM-04 owner ruling 21 Nov; pinned by
+//! `tests/ct_pf_ec_8001_kat.rs`). It is always the software engine: no DOCA engine is reachable through this export.
 //!
 //! SEAM-01 INV-WS-05: this is the crate's one allowlisted unsafe module (`schemas/workspace/unsafe-allowlist.toml`),
 //! for the `export_provider!` expansion only (`#[unsafe(no_mangle)]` and the one forwarding `unsafe` block, whose
@@ -25,18 +25,20 @@ use crate::{
     Field, Kernel, ParityMatrix, Reconstruction, SoftwareEngine,
 };
 
-/// The `describe` text naming `$kernel`: the S4.12 text byte for byte, then `; kernel=` and the kernel's name.
+/// The `describe` text naming `$kernel`: the S4.12 text (its scheme note reworded to "registered" by S4e-1, the
+/// SEAM-04 owner's ruling of 21 November 2026), then `; kernel=` and the kernel's name.
 macro_rules! describe_text {
     ($kernel:literal) => {
         concat!(
-            "CP-012 software erasure coding: coding_scheme 0x8001 matrix 1 (OD-PF-14 provisional)",
+            "CP-012 software erasure coding: coding_scheme 0x8001 matrix 1 ",
+            "(registered, SEAM-04 owner ruling 21 Nov)",
             "; kernel=",
             $kernel
         )
     };
 }
 
-/// The exported provider: the software engine with the provisional Cauchy matrix of each batch's `k + m`, the last
+/// The exported provider: the software engine with the 0x8001 v1 Cauchy matrix of each batch's `k + m`, the last
 /// one kept so a steady shape builds no matrix per batch.
 pub struct CabiEc {
     matrix: Mutex<Option<ParityMatrix>>,

@@ -204,8 +204,8 @@ fn the_export_codes_the_golden_cauchy_cases_and_refuses_what_it_does_not_take() 
 }
 
 /// The cp-012 SIMD A/B's attribution (22 November 2026): `describe` is the S4.12 text byte for byte, then
-/// `; kernel=<name>` of [`Kernel::active`], the kernel the engine runs; a default build names `scalar`, a `simd-active`
-/// build the CPU's best kernel. The names are written out in `describe`'s arms, apart from `Kernel::name`, so an arm
+/// `; kernel=<name>` of [`Kernel::active`], the kernel the engine runs; a default (`simd-active`, since 23 November
+/// 2026) build names the CPU's best kernel, a `--no-default-features` build `scalar`. The names are written out in `describe`'s arms, apart from `Kernel::name`, so an arm
 /// that names another kernel fails here.
 #[test]
 fn describe_names_the_active_kernel_after_the_unchanged_s412_text() {
@@ -213,7 +213,8 @@ fn describe_names_the_active_kernel_after_the_unchanged_s412_text() {
     assert_eq!(
         text,
         format!(
-            "CP-012 software erasure coding: coding_scheme 0x8001 matrix 1 (OD-PF-14 provisional); kernel={}",
+            "CP-012 software erasure coding: coding_scheme 0x8001 matrix 1 \
+             (registered, SEAM-04 owner ruling 21 Nov); kernel={}",
             Kernel::active().name()
         )
     );

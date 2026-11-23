@@ -281,7 +281,9 @@ fn s410b2_1b_the_check_scope_reads_and_never_writes() {
 
 /// (nv-stx's condition 6) DENY: no other purpose writes, deletes or range-reads a 0xC3 row: the namespace profile and
 /// bucket integrity admins (restricted), and the unrestricted object-io and bucket-admin scopes. PRESERVE: an
-/// unrestricted purpose keeps its point get, and its own families stay open.
+/// unrestricted purpose keeps its point get, and its own families stay open. (S4.10b2-2) The namespace profile admin's
+/// one exception is its exact-key point get (`s410b22_the_profile_update_reads_its_own_0xc3_by_exact_key_only`); every
+/// other restricted purpose here still has none.
 #[test]
 fn s410b2_no_other_purpose_puts_a_0xc3_row() {
     for purpose in [
@@ -308,7 +310,7 @@ fn s410b2_no_other_purpose_puts_a_0xc3_row() {
             "another purpose's 0xC3 range read",
         );
         let get = g.get::<SecurityDomainRegistration>(&k);
-        if restricts(purpose) {
+        if restricts(purpose) && purpose != ScopePurpose::NamespaceProfileAdmin {
             scope_violation(get, "a restricted purpose's 0xC3 get");
         } else {
             get.unwrap();
@@ -320,4 +322,61 @@ fn s410b2_no_other_purpose_puts_a_0xc3_row() {
     let mut g = ScopeGate::new(&s).unwrap();
     g.put(&event_key(&s, 0), &OutboxEvent::default(), None)
         .unwrap();
+}
+
+/// (S4.10b2-2) The namespace profile update binds a selected default to its registration. ALLOW: the
+/// `NamespaceProfileAdmin` scope's exact-key point get of its own namespace's 0xC3 row (locked or not). DENY: its
+/// insert, plain put and compare-and-set of 0xC3, a 0xC3 delete and range read, another namespace's 0xC3 key, a prefix
+/// and a widened key. PRESERVE: its own 0xC0 point get.
+#[test]
+fn s410b22_the_profile_update_reads_its_own_0xc3_by_exact_key_only() {
+    let s = MetadataScope::for_test_namespace_profile_as(
+        tenant(),
+        ns(2),
+        CommitId::from_bytes([0x77; 16]).unwrap(),
+        deadline(),
+        actor(),
+    );
+    assert_eq!(s.purpose(), ScopePurpose::NamespaceProfileAdmin);
+    let mut g = ScopeGate::new(&s).unwrap();
+    let own = sdr_key(&s, 0x0C);
+    // ALLOW
+    g.get::<SecurityDomainRegistration>(&own).unwrap();
+    // DENY: every write, a delete and a range read of 0xC3
+    scope_violation(g.put(&own, &row(), Some(None)), "a profile 0xC3 insert");
+    scope_violation(g.put(&own, &row(), None), "a profile 0xC3 plain put");
+    scope_violation(
+        g.put(&own, &row(), Some(Some(1))),
+        "a profile 0xC3 compare-and-set",
+    );
+    scope_violation(
+        g.delete::<SecurityDomainRegistration>(&own),
+        "a profile 0xC3 delete",
+    );
+    scope_violation(
+        g.scan_of::<SecurityDomainRegistration>(),
+        "a profile 0xC3 range read",
+    );
+    // DENY: another namespace's key, a prefix and a widened key
+    let foreign = sdr_key(&sdr_scope(3), 0x0C);
+    scope_violation(
+        g.get::<SecurityDomainRegistration>(&foreign),
+        "another namespace's 0xC3 get",
+    );
+    let prefix = &own[..own.len() - 16];
+    scope_violation(
+        g.get::<SecurityDomainRegistration>(prefix),
+        "a 0xC3 prefix get",
+    );
+    let mut widened = own.clone();
+    widened.push(0);
+    scope_violation(
+        g.get::<SecurityDomainRegistration>(&widened),
+        "a widened 0xC3 get",
+    );
+    // PRESERVE: the profile's own row
+    let c0 = NamespaceSecurityProfileKey { profile_version: 1 }
+        .encode(&s)
+        .unwrap();
+    g.get::<NamespaceSecurityProfile>(&c0).unwrap();
 }

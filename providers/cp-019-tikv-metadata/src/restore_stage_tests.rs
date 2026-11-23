@@ -523,3 +523,7 @@ fn ct_bak_20_fail_staging_keeps_the_head_only_when_rows_are_owed() {
         }
     }
 }
+
+// S4.18 T4-3b: Staged → Verified, reusing this module's staging fixtures
+#[path = "restore_verify_tests.rs"]
+mod verify;
