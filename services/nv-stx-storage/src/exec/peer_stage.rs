@@ -133,6 +133,11 @@ const _: () = assert!(MAX_WINDOWED_PAYLOAD == nv_stx_format::record::MAX_RECORD_
 /// session's own monotonic clock. The target arms it at `StageAccepted` and at each accepted window and disarms it when
 /// the stage ends; the acceptor's receive loop reads it on every turn ([`Self::due`]), so a stalled stage is aborted
 /// within one receive slice even when the coordinator sends nothing more.
+///
+/// (S4.32 S5, #3900 L3) Each operation's whole lifetime is also capped by its REQUEST's relative `budget_ms` (SEAM-08
+/// INV-RPC-27), so tiny windows that keep re-arming the stall clock never hold the budget past the coordinator's own
+/// deadline. (S4.32 S5, #3910 M2) The session's fetch in flight has its own stall clock and lifetime, read through the
+/// same [`Self::due`]: a fetch whose coordinator stops granting or releasing is released by the same bound.
 #[derive(Debug)]
 pub(crate) struct StageStall {
     started: Instant,
@@ -140,6 +145,12 @@ pub(crate) struct StageStall {
     bound_ms: u64,
     /// Milliseconds since `started` at which the stage in flight is stalled; 0 while none is in flight.
     due_ms: AtomicU64,
+    /// Milliseconds since `started` at which the stage's lifetime (its REQUEST's `budget_ms`) ends; 0 for none.
+    end_ms: AtomicU64,
+    /// The fetch's stall point, as `due_ms` for the stage.
+    fetch_due_ms: AtomicU64,
+    /// The fetch's lifetime end, as `end_ms` for the stage.
+    fetch_end_ms: AtomicU64,
     /// A test clock's advance over `started` (always 0 outside tests).
     skew_ms: AtomicU64,
 }
@@ -150,8 +161,63 @@ impl StageStall {
             started: Instant::now(),
             bound_ms,
             due_ms: AtomicU64::new(0),
+            end_ms: AtomicU64::new(0),
+            fetch_due_ms: AtomicU64::new(0),
+            fetch_end_ms: AtomicU64::new(0),
             skew_ms: AtomicU64::new(0),
         }
+    }
+
+    /// A new stage in flight: armed, its lifetime `lifetime_ms` from now (its REQUEST's `budget_ms`; 0 none).
+    fn start(&self, lifetime_ms: u64) {
+        self.end_ms
+            .store(self.end_after(lifetime_ms), Ordering::Release);
+        self.arm();
+    }
+
+    /// A new fetch in flight: armed, its lifetime `lifetime_ms` from now.
+    fn start_fetch(&self, lifetime_ms: u64) {
+        self.fetch_end_ms
+            .store(self.end_after(lifetime_ms), Ordering::Release);
+        self.arm_fetch();
+    }
+
+    fn end_after(&self, lifetime_ms: u64) -> u64 {
+        if lifetime_ms == 0 {
+            0
+        } else {
+            self.now_ms().saturating_add(lifetime_ms).max(1)
+        }
+    }
+
+    /// Fetch progress (a grant or a release): stalled `bound_ms` from now.
+    fn arm_fetch(&self) {
+        let due = self.now_ms().saturating_add(self.bound_ms).max(1);
+        self.fetch_due_ms.store(due, Ordering::Release);
+    }
+
+    /// No fetch in flight.
+    fn disarm_fetch(&self) {
+        self.fetch_due_ms.store(0, Ordering::Release);
+    }
+
+    /// Whether an armed point `due` (or its lifetime `end`) has passed.
+    fn passed(&self, due: &AtomicU64, end: &AtomicU64) -> bool {
+        let due = due.load(Ordering::Acquire);
+        let end = end.load(Ordering::Acquire);
+        let now = self.now_ms();
+        // a lifetime counts only while its operation is armed, so a finished one never wakes the loop
+        due != 0 && (now >= due || (end != 0 && now >= end))
+    }
+
+    /// Whether the session's stage in flight is stalled or past its lifetime.
+    fn stage_due(&self) -> bool {
+        self.passed(&self.due_ms, &self.end_ms)
+    }
+
+    /// Whether the session's fetch in flight is stalled or past its lifetime.
+    fn fetch_due(&self) -> bool {
+        self.passed(&self.fetch_due_ms, &self.fetch_end_ms)
     }
 
     fn now_ms(&self) -> u64 {
@@ -171,10 +237,10 @@ impl StageStall {
         self.due_ms.store(0, Ordering::Release);
     }
 
-    /// Whether the session's stage in flight has made no progress for the bound.
+    /// Whether the session's stage or fetch in flight has made no progress for the bound, or outlived its REQUEST's
+    /// budget.
     pub(crate) fn due(&self) -> bool {
-        let due = self.due_ms.load(Ordering::Acquire);
-        due != 0 && self.now_ms() >= due
+        self.stage_due() || self.fetch_due()
     }
 
     /// Test clock: moves this session's clock on by `ms`.
@@ -352,6 +418,8 @@ pub(crate) struct PeerSession {
     fetching: Option<fetch::FetchInFlight>,
     /// (S4.32 S5) The stall bound of `windowed`, shared with the acceptor's receive loop.
     stall: Arc<StageStall>,
+    /// (S4.32 S5, #3900 L3) The `budget_ms` of the REQUEST being served: a windowed operation it opens lives no longer.
+    request_budget_ms: u64,
     /// S5.6-3a-R1: the session's charge to the acceptor's C4 peer budget. [`PeerTarget::end_session`] takes and
     /// releases it at once, so the drop of an ended session releases nothing a second time.
     charge: Option<RoleCharge>,
@@ -375,6 +443,7 @@ impl PeerSession {
             windowed: None,
             fetching: None,
             stall: Arc::new(StageStall::new(u64::from(PEER_STAGE_STALL_MS))),
+            request_budget_ms: 0,
             charge: None,
         }
     }
@@ -697,6 +766,8 @@ impl<H: StageHost> PeerTarget<H> {
         }
         let req =
             peer::validate_peer_envelope(env, session.negotiated).map_err(envelope_refusal)?;
+        // SEAM-08 INV-RPC-27: (#3900 L3) a relative budget, never a wall-clock time
+        session.request_budget_ms = u64::from(env.budget_ms);
         let scope =
             scope_of(env).ok_or((RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE))?;
         match req {
@@ -978,8 +1049,9 @@ impl<H: StageHost> PeerTarget<H> {
             topology_generation: w.topology_generation,
             reserved,
         });
-        // SEAM-09 INV-TR-15: (S4.32 S5) the stage holds the node budget only while windows keep arriving
-        session.stall.arm();
+        // SEAM-09 INV-TR-15: (S4.32 S5) the stage holds the node budget only while windows keep arriving, and (#3900 L3)
+        // never past its REQUEST's budget
+        session.stall.start(session.request_budget_ms);
         Ok(ok(proto::response_envelope::Body::StageAccepted(
             pp::StageAccepted {
                 windows,
@@ -1007,8 +1079,9 @@ impl<H: StageHost> PeerTarget<H> {
             );
             return StageStep::Done(Box::new(answer(malformed.0, malformed.1)));
         };
-        // SEAM-09 INV-TR-15: (S4.32 S5) an event after the stall bound finds the stage aborted, whatever it carries
-        let stalled = session.stall.due();
+        // SEAM-09 INV-TR-15: (S4.32 S5) an event after the stall bound (or the stage's lifetime) finds the stage
+        // aborted, whatever it carries
+        let stalled = session.stall.stage_due();
         // the stage is out of the session from here on, and back in only after progress
         session.stall.disarm();
         if stalled {
@@ -1195,10 +1268,36 @@ impl<H: StageHost> PeerTarget<H> {
     /// session releases nothing); a second call is a no-op.
     pub(crate) fn end_session(&self, session: &mut PeerSession) {
         self.release_windowed(session, None, "session end");
-        // S2f: a fetch in flight frees its read bytes and its budget reservation (session end only; its stall and
-        // CANCEL release is S5's)
-        drop(session.fetching.take());
+        // S2f, (S4.32 S5, #3910 M2) the same one release for a fetch in flight: its read bytes and its budget
+        // reservation
+        self.release_fetch(session, None, "session end");
         drop(session.charge.take());
+    }
+
+    /// (S4.32 S5, #3910 M2) The one release of a fetch that ends before its last release: the session's fetch (on
+    /// `stream` when given) drops, which frees its read bytes and its node-budget reservation, and its stall clock is
+    /// disarmed. `true` when there was one. Session end, CANCEL, half-close and the stall bound all come here.
+    fn release_fetch(
+        &self,
+        session: &mut PeerSession,
+        stream: Option<u64>,
+        why: &'static str,
+    ) -> bool {
+        let Some(f) = session
+            .fetching
+            .take_if(|f| stream.is_none_or(|x| f.is_on(x)))
+        else {
+            return false;
+        };
+        session.stall.disarm_fetch();
+        tracing::warn!(
+            why,
+            holder = ?self.node,
+            "C4 fetch ended before its last release; its read bytes and node-budget reservation are freed"
+        );
+        // SEAM-08 INV-RPC-16: the reservation goes with the fetch, so a coordinator that stops never holds the budget
+        drop(f);
+        true
     }
 
     /// (S4.32 S5) The one release of a windowed stage that ends without a receipt: the session's stage (on `stream`
@@ -1251,24 +1350,44 @@ impl<H: StageHost> PeerTarget<H> {
     /// (S4.32 S5, the S2b stall bound) When `session`'s windowed stage has made no window progress for
     /// [`PEER_STAGE_STALL_MS`]: aborts it (abandoned, buffers and reservation freed) and gives its stream and the typed
     /// answer, `DEADLINE_EXCEEDED`, to send. The acceptor's receive loop calls it when [`StageStall::due`] says so.
+    ///
+    /// (S4.32 S5) The same holds past the stage's lifetime (its REQUEST's `budget_ms`, #3900 L3), and (#3910 M2) for
+    /// the session's fetch: a fetch with no grant or release for the bound, or past its lifetime, is released and its
+    /// stream answered `DEADLINE_EXCEEDED`. A stage is expired before a fetch; the next wake takes the other.
     pub(crate) fn expire_stalled(
         &self,
         session: &mut PeerSession,
     ) -> Option<(u64, proto::ResponseEnvelope)> {
-        if !session.stall.due() {
-            return None;
+        if session.stall.stage_due() {
+            session.stall.disarm();
+            if let Some(st) = session.windowed.take() {
+                let stream = st.stream;
+                // SEAM-09 INV-TR-15: (S4.32 S5) a stalled stage never holds the node budget past the bound
+                return Some((stream, self.abort_stalled(st)));
+            }
         }
-        session.stall.disarm();
-        let st = session.windowed.take()?;
-        let stream = st.stream;
-        // SEAM-09 INV-TR-15: (S4.32 S5) a stalled stage never holds the node budget past the bound
-        Some((stream, self.abort_stalled(st)))
+        if session.stall.fetch_due() {
+            let stream = session.fetching.as_ref().map(fetch::FetchInFlight::stream);
+            // SEAM-09 INV-TR-15: (S4.32 S5, #3910 M2) a stalled fetch never holds the node budget past the bound
+            if let Some(stream) = stream
+                && self.release_fetch(session, Some(stream), "stall bound")
+            {
+                return Some((
+                    stream,
+                    answer(RpcStatus::DeadlineExceeded, err::ERR_DEADLINE_EXCEEDED),
+                ));
+            }
+            session.stall.disarm_fetch();
+        }
+        None
     }
 
     /// (S4.32 S5) The coordinator's CANCEL on `stream`: the windowed stage that stream opened, if any, is abandoned and
     /// freed at once (no answer is owed). `true` when there was one.
     pub(crate) fn on_cancel(&self, session: &mut PeerSession, stream: u64) -> bool {
-        self.release_windowed(session, Some(stream), "cancel")
+        // (S4.32 S5, #3910 M2) a fetch that stream opened is released the same way
+        let stage = self.release_windowed(session, Some(stream), "cancel");
+        self.release_fetch(session, Some(stream), "cancel") || stage
     }
 
     /// (S4.32 S5) The coordinator half-closed `stream` (END_STREAM), and the stage it opened is still in flight: no
@@ -1281,8 +1400,11 @@ impl<H: StageHost> PeerTarget<H> {
         session: &mut PeerSession,
         stream: u64,
     ) -> Option<proto::ResponseEnvelope> {
-        self.release_windowed(session, Some(stream), "half-close")
-            .then(|| answer(RpcStatus::PayloadInvalid, io::IO_INTEGRITY_FAILURE))
+        // (S4.32 S5, #3910 M2) a fetch whose coordinator half-closed before its last release can take no more releases:
+        // it is released and answered as a short stream too
+        let stage = self.release_windowed(session, Some(stream), "half-close");
+        let fetch = self.release_fetch(session, Some(stream), "half-close");
+        (stage || fetch).then(|| answer(RpcStatus::PayloadInvalid, io::IO_INTEGRITY_FAILURE))
     }
 
     fn stage_state(&self, commit: [u8; 16], stage: [u8; 16]) -> Option<u32> {

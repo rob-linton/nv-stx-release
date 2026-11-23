@@ -276,6 +276,9 @@ pub(crate) mod peer_stage;
 // slot deadline and per-peer breaker); a callable API, no product write path uses it yet (S5 does)
 #[cfg(feature = "data-path")]
 pub(crate) mod peer_client;
+// S4.32 slice S5: one PUT's cross-server placement at its W1 pin (C3, D2, R, U, local-dev) and its W6 re-check
+#[cfg(feature = "data-path")]
+pub(crate) mod cross_server;
 // P3b-2 S4: where the exec server's metadata, stand-ins and rings come from (the bed file, or the product start)
 #[cfg(feature = "data-path")]
 pub(crate) mod source;

@@ -1002,6 +1002,9 @@ pub(crate) struct PutArgs<'a, St, S, G, Pb> {
     /// S6.27 (`put_zero_copy`, off by default): the body's windows are received as `Bytes` slices of their frames and
     /// handed to the record write as they are ([`ingest_body`]); off, each window is copied into its records as before.
     pub(crate) put_zero_copy: bool,
+    /// S4.32 S5: where the W1 pin reads the cluster's bound view (`super::cross_server::W1Source`); `None`, or a source
+    /// with no view, takes main's path (as case U and `local-dev` do).
+    pub(crate) cross_server: Option<&'a dyn super::cross_server::W1Source>,
     /// S4.9 slice 1: what a dedup bucket's PUT fingerprints and reads candidates with ([`DedupArgs`]); the default holds
     /// nothing, and a dedup PUT is then refused before any byte.
     pub(crate) dedup: DedupArgs,
@@ -1278,6 +1281,41 @@ where
     // S5.9 task 7: the SEAM-05 §3.29 write-phase failpoints the bed armed for this key (none on a product host)
     let points = a.publisher.phase_points(put.object_key());
     put.set_phase_points(points);
+    // S4.32 S5 (DESIGN §3.6 R1): the W1 pin's cross-server placement, before the W1 reservation, `Accepted` and any byte.
+    // A lone server (fewer than 2 eligible bound servers) refuses the PUT: FAILED `IO_ADMISSION_REJECTED` (503 SlowDown)
+    // with `retry_after_ms`; writes resume by themselves once a second server is eligible again. No bound view, U and
+    // local-dev take main's path unchanged
+    let placement = match a.cross_server.and_then(|s| s.view()) {
+        None => None,
+        Some(v) => {
+            let r = v.resolve(put.commit_id());
+            super::cross_server::report_level(&r);
+            match r {
+                // SEAM-05 INV-IO-17: a bound copies layout is never written as main's one local copy. Until the peer
+                // copier is wired (the copies write path), such a PUT is refused retryable, as R is, never acked on
+                // one server
+                Ok(p) if p.bound_copies() => {
+                    super::cross_server::copier_missing(&p);
+                    return Err(PutFailure {
+                        status: RpcStatus::Failed,
+                        error: NvStxError::builder(io::IO_ADMISSION_REJECTED)
+                            .retry_after(super::cross_server::REFUSE_RETRY_AFTER_S * 1000)
+                            .build(),
+                    });
+                }
+                Ok(p) => Some(p),
+                Err(refused) => {
+                    // SEAM-05 INV-IO-17: never acked on fewer than two servers, never a silent reduction
+                    return Err(PutFailure {
+                        status: RpcStatus::Failed,
+                        error: NvStxError::builder(io::IO_ADMISSION_REJECTED)
+                            .retry_after(refused.retry_after_ms())
+                            .build(),
+                    });
+                }
+            }
+        }
+    };
     // SEAM-21 INV-ADM-01: (W1, R3) the bucket's logical_total_bytes reservation, before Accepted; a refusal is answered
     // FAILED with nothing written. S2.10 c: the whole W1 step is the `kernel.quota.reserve` span, with its outcome
     let w1_timer = super::spans::Timer::start();
@@ -1302,11 +1340,17 @@ where
     // the cluster's protection.ack_mode is read here, at the W1 pin of every PUT; under one-sync-holders a PUT over
     // bound copies with the S6.26 cross-server gate closed holds nothing, so it takes two-sync (an EC one is two-sync
     // under every mode; a single-node or case U PUT keeps q90 one-sync)
+    // S4.32 S5: a PUT whose W1 placement is resolved reads its own facts (bound copies, below policy), the facts S6.23
+    // slice G reads; the S9 hook for writes over bound copies
+    let ack_two_sync = |b: &super::bench_ack::BenchPut| match &placement {
+        Some(p) => {
+            b.ack
+                .ack_mode_two_sync_at(ec_layout || p.is_ec(), p.bound_copies(), p.below_policy())
+        }
+        None => b.ack.ack_mode_two_sync(ec_layout),
+    };
     if w1.is_ok()
-        && !a
-            .bench
-            .as_ref()
-            .is_some_and(|b| b.ack.ack_mode_two_sync(ec_layout))
+        && !a.bench.as_ref().is_some_and(ack_two_sync)
         && !ec_layout
         && a.bench.as_ref().is_some_and(|b| b.ack.one_sync())
         && !matches!(
