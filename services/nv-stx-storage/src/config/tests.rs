@@ -3495,6 +3495,27 @@ fn dev_gate_optional_names_only_known_gates_once() {
     }
 }
 
+/// q193 (b) (operator ruling, option (b)): `object_meta_group_delete` is a product key (every data-path build), OFF when
+/// absent and on only for an explicit `true`; it leaves the group publication key alone.
+#[cfg(feature = "data-path")]
+#[test]
+fn group_delete_key_is_off_when_absent_and_on_only_when_true() {
+    let absent = parse_t(&file(values("delgroup-absent"), ROLE)).expect("valid");
+    assert!(!absent.object_meta_group_delete, "off by default");
+    let mut on = values("delgroup-on");
+    on[OBJECT_META_GROUP_DELETE_KEY] = json!(true);
+    let on = parse_t(&file(on, ROLE)).expect("valid");
+    assert!(on.object_meta_group_delete);
+    assert!(!on.object_meta_group_publication, "the PUT key unchanged");
+    let mut off = values("delgroup-off");
+    off[OBJECT_META_GROUP_DELETE_KEY] = json!(false);
+    assert!(
+        !parse_t(&file(off, ROLE))
+            .expect("valid")
+            .object_meta_group_delete
+    );
+}
+
 /// S6.28 L1 (XO, 12 November 2026): `object_meta_group_publication` is a product key (every data-path build, the
 /// shipped build included), OFF when absent and on only for an explicit `true`.
 #[cfg(feature = "data-path")]

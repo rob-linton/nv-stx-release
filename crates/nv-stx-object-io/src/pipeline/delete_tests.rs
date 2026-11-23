@@ -3073,3 +3073,7 @@ fn s425_sweep_the_cursor_rule_is_strictly_ascending_under_the_fence() {
         b"a".to_vec()
     );
 }
+
+/// q193 (b): group DELETE transactions.
+#[path = "delete_group_tests.rs"]
+mod group;

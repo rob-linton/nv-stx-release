@@ -1362,6 +1362,43 @@ pub async fn free_in<T: GuardedTxn + Send>(
     zero.write(txn, bucket, next)
 }
 
+/// q193 (b): the usage step of a group DELETE transaction, once for all its members. Each entry of `frees` is one
+/// member's removed version: (the member's own CommitId, the removed version's own CommitId as stored, its length). The
+/// members' bytes leave `bucket` as each member's own DELETE frees them ([`free_in`] with metering off,
+/// [`free_metered_in`] with it on), with shard 0 read for update once: a limited bucket (or, with metering off, any
+/// bucket with a shard) frees the members' summed length in ONE [`free_in`] (`escrow::free` floors at zero, so one free
+/// of the sum ends where the members' frees in turn end). With metering on an unlimited bucket decrements each
+/// member's length as its own DELETE would ([`decrement_metered`]: each its own UsageDelta row); a member whose
+/// decrement meets a sealed shard frees on shard 0, and two such members write shard 0 twice, which the store refuses at
+/// commit (a group's members never share a key), so the caller then deletes each member on its own.
+///
+/// # Errors
+/// As [`free_in`]'s and [`free_metered_in`]'s.
+pub(crate) async fn free_group_in<T: GuardedTxn + Send>(
+    txn: &mut T,
+    bucket: BucketId,
+    metered: bool,
+    frees: &[(CommitId, Option<CommitId>, u64)],
+) -> Result<(), NvStxError> {
+    if frees.is_empty() {
+        return Ok(());
+    }
+    // SEAM-21 INV-ADM-03: the shard this step depends on is read for update once and written once (`free_in`)
+    let sum = frees.iter().fold(0u64, |s, f| s.saturating_add(f.2));
+    if !metered || limit_in(txn, bucket).await? != Limit::Unlimited {
+        return free_in(txn, bucket, sum).await;
+    }
+    for &(commit, published, len) in frees {
+        if len == 0 {
+            continue;
+        }
+        if let Decrement::Sealed = decrement_metered(txn, bucket, commit, published, len).await? {
+            free_in(txn, bucket, len).await?;
+        }
+    }
+    Ok(())
+}
+
 /// R7 multipart Complete: W1 and E8 in the Complete's one transaction (no UploadPart reservation, F8). On a limited
 /// bucket the net change `delta` must fit beside committed and reserved usage, else `ADM_QUOTA_EXCEEDED` and nothing
 /// commits; it never bypasses the limit.
