@@ -1367,11 +1367,15 @@ pub fn family_admitted(
         // scope's own namespace, the output grant a create names; never range-read. (CT-AUZ-34, SEAM-16 owner's
         // claim-at-bind ruling) written only as the claim `ScopeGate::put` narrows it to: the unclaimed row this
         // transaction read, its binding field set, by compare-and-set
+        // (CT-AUZ-34 1a, nv-stx7's live-grantee rule) And a point get of exactly its own actor's principal mirror (the
+        // stripe-0 principal row of `0x05`), the claim's liveness read, pinned by `ScopeGate::binding_key`; never
+        // another stripe.
         ScopePurpose::BindingAdmin => matches!(
             (family, op),
             (FAMILY_PLUGIN_BINDING, Get | Scan | Put | Delete)
                 | (FAMILY_BUCKET_RECORD, Get)
                 | (FAMILY_DESTINATION_GRANT, Get | Put)
+                | (FAMILY_POLICY_STRIPE, Get)
                 | (FAMILY_IDEMPOTENCY, Get | Put)
                 | (FAMILY_OUTBOX_EVENT, Put)
                 | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
@@ -2101,6 +2105,16 @@ impl ScopeGate {
                 };
                 profile_admin.push((FAMILY_PRINCIPAL, k.encode(scope)?));
             }
+        }
+        // SEAM-03 INV-MD-02: (CT-AUZ-34 1a, nv-stx7's live-grantee rule) a BindingAdmin claim reads exactly its own
+        // actor's principal mirror, built from the verified scope alone (`binding_key` admits that key only)
+        if let (ScopePurpose::BindingAdmin, Some(actor)) = (scope.purpose(), scope.profile_actor())
+            && !header.is_empty()
+        {
+            profile_admin.push((
+                FAMILY_POLICY_STRIPE,
+                PrincipalMirrorKey { principal: *actor }.encode(scope)?,
+            ));
         }
         let binding = match (scope.purpose(), scope.binding_bucket()) {
             (ScopePurpose::BindingAdmin, Some(bucket)) if !header.is_empty() => {
@@ -2910,6 +2924,12 @@ impl ScopeGate {
             // SEAM-03 INV-MD-02: (S3.5 (b)) exactly one grant key of this namespace: the family byte and one 16-byte
             // grant_id (another namespace's grant has another header and never gets here)
             FAMILY_DESTINATION_GRANT => tail.len() == 16,
+            // SEAM-03 INV-MD-02: (CT-AUZ-34 1a) exactly the scope's own actor's principal mirror, pinned at `new`: the
+            // claim's live-grantee read, never another principal's row or another stripe
+            FAMILY_POLICY_STRIPE => self
+                .profile_admin
+                .iter()
+                .any(|(f, k)| *f == FAMILY_POLICY_STRIPE && k.as_slice() == key),
             _ => false,
         };
         if ok { Ok(()) } else { Err(violation()) }

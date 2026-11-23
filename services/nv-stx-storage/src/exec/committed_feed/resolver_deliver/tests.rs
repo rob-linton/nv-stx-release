@@ -221,10 +221,13 @@ fn ct_auz_34_a_second_buckets_grant_stages_only_for_the_binding_it_names() {
         output: Some(nv_stx_types::id::DestinationGrantId::from_bytes(GRANT).unwrap()),
         ..bound(1, 4, release, None)
     };
+    // claimed by `binding` at bind, (S3.9 1b) issued for outputs read from the event's bucket 0x33, to a grantee
     let named = |binding: [u8; 16]| {
         let mut lease = grant_row(second, release);
         lease.row.binding_id = binding.to_vec();
         lease.row.binding_generation = 1;
+        lease.row.source_bucket = vec![0x33; 16];
+        lease.row.grantee = vec![0x50; 16];
         lease
     };
 
@@ -243,6 +246,17 @@ fn ct_auz_34_a_second_buckets_grant_stages_only_for_the_binding_it_names() {
     let lease = named([2; 16]);
     let (_, _, out) = port.deliver_job(&event(Some(with_output.clone()), &[]), &lease);
     assert!(out.is_none(), "another binding's grant stages nothing");
+
+    // DENY (S3.9 1a on 1b): the grant names another source bucket, or none
+    for source in [vec![0x34; 16], Vec::new()] {
+        let mut lease = named([1; 16]);
+        lease.row.source_bucket = source;
+        let (_, _, out) = port.deliver_job(&event(Some(with_output.clone()), &[]), &lease);
+        assert!(
+            out.is_none(),
+            "a grant not naming the event's bucket as its source stages nothing"
+        );
+    }
 
     // DENY: revoked
     let mut lease = named([1; 16]);

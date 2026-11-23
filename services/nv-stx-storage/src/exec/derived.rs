@@ -100,12 +100,13 @@ use nv_stx_kernel::authority::{
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_kernel::resources::admission::QuotaCommit;
 use nv_stx_kms_client::KeyProviderHandle;
-use nv_stx_metadata::authority::{DestinationGrantKey, JobKey};
+use nv_stx_metadata::authority::{DestinationGrantKey, JobKey, PrincipalMirrorKey};
 use nv_stx_metadata::records::derived_artifact::{
     DependencyPolicy, DerivedArtifact, MAX_LINEAGE_SOURCE_BUCKETS, MAX_SOURCES, SourceDependency,
 };
 use nv_stx_metadata::records::destination_grant::DestinationGrant;
 use nv_stx_metadata::records::job::Job;
+use nv_stx_metadata::records::principal_mirror::PrincipalMirror;
 use nv_stx_object_io::pipeline::engine::{EngineLimits, PutCondition, PutMetadata, PutRequest};
 use nv_stx_object_io::pipeline::publication::{
     GateFacts, GrantRefusal, JobRowRefusal, PublishGate, PublishJob, PublishRequest,
@@ -181,6 +182,22 @@ enum JobSeen {
     /// (CT-AUZ-34) A second bucket's grant recheck that cannot be evaluated now (the grant has an expiry and the grant
     /// clock is not synchronised): deferred, never published.
     Unevaluable,
+    /// (S3.9 1a on 1b, nv-stx7's NOD 1) A second bucket's grantee is no longer an active member of the namespace.
+    GranteeInactive,
+}
+
+/// (S3.9 1a) The binding generation a claim at bind records in the grant (field 5): the claim is made by the binding's
+/// create, at its generation 1, and never rewritten.
+pub(crate) const CLAIM_BINDING_GENERATION: u64 = 1;
+
+/// (CT-AUZ-34; S3.9 1a on 1b) A derived output into a second bucket of the namespace: the binding the grant's claim
+/// records, the source bucket the output is read from (which the grant must name, field 14) and the grantee the grant
+/// names (field 15, the claimant), whose namespace membership the publication re-reads locked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SecondBucket {
+    pub(crate) binding: [u8; 16],
+    pub(crate) source: BucketId,
+    pub(crate) grantee: PrincipalId,
 }
 
 /// (S3.5 part (c)) What a grant clock answers while it is not synchronised ([`synced_now_ms`]): no grant with an expiry
@@ -190,9 +207,10 @@ pub(crate) const CLOCK_UNKNOWN_MS: u64 = u64::MAX;
 /// (CT-AUZ-34, operator Q11; SEAM-16 owner nv-stx6's ruling) The bucket a derived output under `grant` goes to, for an
 /// output of a source in `source` by a job under `binding` (`None`: no binding record): `source` when the grant is that
 /// bucket's (S3.5 (b)'s rule, unchanged); the grant's own bucket when it is another bucket's and names exactly that
-/// non-zero binding. The grant was read under the job's own namespace scope, so its bucket is of that namespace (a
-/// cross-namespace grant is never read). `None` for anything else (another bucket's grant naming no binding or another
-/// binding, or a job under no binding record): nothing may be written there.
+/// non-zero binding (S3.9 1a on 1b: and names `source` as its source bucket, field 14, and a grantee, field 15). The
+/// grant was read under the job's own namespace scope, so its bucket is of that namespace (a cross-namespace grant is
+/// never read). `None` for anything else (another bucket's grant naming no binding or another binding, no source or
+/// another source, or no grantee, or a job under no binding record): nothing may be written there.
 pub(crate) fn output_bucket(
     grant: &DestinationGrant,
     source: BucketId,
@@ -204,6 +222,10 @@ pub(crate) fn output_bucket(
     // SEAM-14 INV-AUZ-36: writing another bucket needs that bucket's grant, bound to this one binding
     let binding = binding.filter(|b| *b != [0u8; 16])?;
     if grant.binding_id.as_slice() != binding {
+        return None;
+    }
+    // SEAM-14 INV-AUZ-36: (S3.9 1a on 1b) issued for outputs read from this source bucket, by ID, to a grantee
+    if grant.source_bucket_id() != Some(source) || grant.grantee_id().is_none() {
         return None;
     }
     let bytes: [u8; 16] = grant.bucket.as_slice().try_into().ok()?;
@@ -231,10 +253,11 @@ pub(crate) struct StorageJob {
     /// (S3.5 key-on item 7) The owner-read guards the lineage decision was made on ([`owner_guards`]), re-checked in
     /// the publication transaction; `None` with the key off.
     guards: Option<(PolicyGuardSet, [u8; 16])>,
-    /// (CT-AUZ-34) `Some(binding)` when `bucket` is a second bucket of the namespace (not the source's): the locked grant
-    /// row must also name this binding, and a recheck that cannot be evaluated defers. `None`: the source's own bucket,
-    /// checked exactly as before.
-    second_bucket: Option<[u8; 16]>,
+    /// (CT-AUZ-34) `Some` when `bucket` is a second bucket of the namespace (not the source's): the locked grant row
+    /// must also record this binding's claim, (S3.9 1a on 1b) name this source bucket and grantee, and the grantee must
+    /// still be an active member; a recheck that cannot be evaluated defers. `None`: the source's own bucket, checked as
+    /// before (a named source must be that bucket).
+    second_bucket: Option<SecondBucket>,
 }
 
 impl StorageJob {
@@ -244,9 +267,9 @@ impl StorageJob {
         self
     }
 
-    /// (CT-AUZ-34) Publishing into a second bucket of the namespace under `binding`'s grant (`None`: the source's own).
-    pub(super) fn with_second_bucket(mut self, binding: Option<[u8; 16]>) -> Self {
-        self.second_bucket = binding;
+    /// (CT-AUZ-34) Publishing into a second bucket of the namespace under its grant's claim (`None`: the source's own).
+    pub(super) fn with_second_bucket(mut self, second: Option<SecondBucket>) -> Self {
+        self.second_bucket = second;
         self
     }
 
@@ -278,7 +301,9 @@ impl StorageJob {
             *s = Some(why);
         }
         let code = match why {
-            JobSeen::Denied(_) | JobSeen::NotThisBinding => ext::EXT_CAPABILITY_DENIED,
+            JobSeen::Denied(_) | JobSeen::NotThisBinding | JobSeen::GranteeInactive => {
+                ext::EXT_CAPABILITY_DENIED
+            }
             // CT-AUZ-34: deferred, nothing published; the delivery stays undelivered
             JobSeen::Unevaluable => err::ERR_DEPENDENCY_UNAVAILABLE,
             // S3.4 slice 2 (EXT_* interim cleanup): a publication under a lease the job no longer holds is SEAM-16 §6.1's
@@ -322,7 +347,7 @@ impl PublishJob for StorageJob {
         // SEAM-14 INV-AUZ-36: (CT-AUZ-34) a second bucket's grant, on the row this attempt read locked: it must still
         // name this binding, and a liveness that cannot be judged (an expiry, no synchronised clock) defers, never
         // publishes. A revoked grant is revoked whatever the clock says, so `covers` below refuses it
-        if let (Some(binding), Some(g)) = (self.second_bucket, grant) {
+        if let (Some(second), Some(g)) = (self.second_bucket, grant) {
             let active = g.grant_state()
                 == Some(nv_stx_metadata::records::destination_grant::GrantState::Active);
             if active && g.expires_at_ms != 0 && now_ms == CLOCK_UNKNOWN_MS {
@@ -332,13 +357,38 @@ impl PublishJob for StorageJob {
                 );
                 return Err(self.refuse(JobSeen::Unevaluable));
             }
-            if g.binding_id.as_slice() != binding {
+            // (S3.9 1a, nv-stx7's NOD 2) the claimant the claim recorded (fields 4/5, as written at claim), never one
+            // re-derived from the binding read later; and (nv-stx7 (b)) the grantee the claim was made for
+            if g.binding_id.as_slice() != second.binding
+                || g.binding_generation != CLAIM_BINDING_GENERATION
+                || g.grantee_id() != Some(second.grantee)
+            {
                 tracing::warn!(
-                    "exec: a derived output into a second bucket is refused: its grant does not name the job's binding \
-                     (EXT_CAPABILITY_DENIED)"
+                    "exec: a derived output into a second bucket is refused: its grant does not record the job's \
+                     binding's claim (EXT_CAPABILITY_DENIED)"
                 );
                 return Err(self.refuse(JobSeen::NotThisBinding));
             }
+            // SEAM-14 INV-AUZ-36: (S3.9 1a on 1b) a second bucket's grant names the job's source bucket, by ID: one
+            // naming none never publishes across buckets
+            if g.source_bucket_id() != Some(second.source) {
+                tracing::warn!(
+                    "exec: a derived output into a second bucket is refused: its grant does not name the job's source \
+                     bucket (EXT_CAPABILITY_DENIED)"
+                );
+                return Err(self.refuse(JobSeen::Denied(GrantRefusal::Denied(
+                    nv_stx_metadata::records::destination_grant::GrantDenied::SourceBucket,
+                ))));
+            }
+        }
+        // SEAM-14 INV-AUZ-36: (S3.9 1a on 1b) a grant naming a source bucket covers only outputs read from it (by ID):
+        // the second bucket's job's source, or the output's own bucket
+        let source = self.second_bucket.map_or(self.bucket, |s| s.source);
+        if let Some(Err(why)) = grant.map(|g| g.covers_source(source.as_bytes())) {
+            tracing::warn!(
+                "exec: a derived output is refused: its grant names another source bucket (EXT_CAPABILITY_DENIED)"
+            );
+            return Err(self.refuse(JobSeen::Denied(GrantRefusal::Denied(why))));
         }
         // SEAM-14 INV-AUZ-36: the revocation point. The grant row this attempt read locked, under the output's own
         // namespace scope, must cover the output now (object-io's shared rule over `DestinationGrant::covers`)
@@ -350,6 +400,32 @@ impl PublishJob for StorageJob {
             return Err(self.refuse(JobSeen::Denied(r)));
         }
         Ok(next)
+    }
+
+    // SEAM-14 INV-AUZ-30: (S3.9 1a on 1b, nv-stx7's NOD 1) a second bucket's grantee is re-read in the publication
+    // transaction: its principal mirror, locked
+    fn grantee(&self) -> Option<PrincipalMirrorKey> {
+        self.second_bucket.map(|s| PrincipalMirrorKey {
+            principal: s.grantee,
+        })
+    }
+
+    fn admit_grantee(&self, mirror: Option<&PrincipalMirror>) -> Result<(), NvStxError> {
+        let Some(second) = self.second_bucket else {
+            return Ok(());
+        };
+        let member = mirror.is_some_and(|m| {
+            m.principal_id.as_slice() == second.grantee.as_bytes().as_slice()
+                && matches!(m.membership_active(), Ok(true))
+        });
+        if member {
+            return Ok(());
+        }
+        tracing::warn!(
+            "exec: a derived output into a second bucket is refused: its grantee is no longer an active member of the \
+             namespace (EXT_CAPABILITY_DENIED)"
+        );
+        Err(self.refuse(JobSeen::GranteeInactive))
     }
 
     // SEAM-16 INV-EXT-27: (S3.5 slice 3b-ii) the one product lineage writer: `Some` only when the sink's
@@ -1397,7 +1473,7 @@ fn failure_of(e: &NvStxError, seen: Option<JobSeen>) -> Result<Option<[u8; 16]>,
     match seen {
         Some(JobSeen::Fenced) => Err(PublishFailure::Fenced),
         Some(JobSeen::Published(g)) => Ok(Some(g)),
-        Some(JobSeen::Denied(_) | JobSeen::NotThisBinding) => {
+        Some(JobSeen::Denied(_) | JobSeen::NotThisBinding | JobSeen::GranteeInactive) => {
             Err(refused(ext::EXT_CAPABILITY_DENIED))
         }
         // CT-AUZ-34: an unevaluable recheck defers, the delivery stays undelivered
@@ -1459,7 +1535,7 @@ impl<G: GuardStandIns + Send + Sync + 'static> DerivedSink<G> {
         source: &RequestContext,
         p: &DerivedOutputProposal,
         grant: DestinationGrantId,
-    ) -> Result<(BucketId, Option<[u8; 16]>), PublishFailure> {
+    ) -> Result<(BucketId, Option<SecondBucket>), PublishFailure> {
         let row = read_grant(self.meta.authority(), source, grant)
             .await
             .map_err(|e| {
@@ -1480,8 +1556,19 @@ impl<G: GuardStandIns + Send + Sync + 'static> DerivedSink<G> {
             OutputGrant::Host => None,
         };
         // SEAM-14 INV-AUZ-36: another bucket of the namespace only under that bucket's grant bound to this binding
-        match (output_bucket(&row, p.bucket, binding), binding) {
-            (Some(dest), Some(binding)) => Ok((dest, Some(binding))),
+        match (
+            output_bucket(&row, p.bucket, binding),
+            binding,
+            row.grantee_id(),
+        ) {
+            (Some(dest), Some(binding), Some(grantee)) => Ok((
+                dest,
+                Some(SecondBucket {
+                    binding,
+                    source: p.bucket,
+                    grantee,
+                }),
+            )),
             _ => {
                 tracing::warn!(
                     bound = binding.is_some(),

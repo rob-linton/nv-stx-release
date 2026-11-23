@@ -330,6 +330,28 @@ pub trait PublishJob: Send + Sync + core::fmt::Debug {
         generation: InternalGenerationId,
     ) -> Result<nv_stx_metadata::records::job::Job, NvStxError>;
 
+    /// (S3.9 1a on 1b; SEAM-14 INV-AUZ-30, nv-stx7's live-grantee rule) The grantee whose namespace membership this
+    /// output still needs: when `Some`, every attempt reads that principal's mirror (the PolicyStripe `0x05` principal
+    /// row) with `get_for_update` under the publication's namespace scope, after the grant row, and
+    /// [`PublishJob::admit_grantee`] decides on it before the first write, so a grantee disabled before the read refuses
+    /// and one racing it conflicts. `None` (the default) reads none. Built once by the caller; no I/O (SEAM-05
+    /// INV-IO-05).
+    fn grantee(&self) -> Option<nv_stx_metadata::authority::PrincipalMirrorKey> {
+        None
+    }
+
+    /// Admits this attempt on the grantee's mirror as it read it (locked; `None` when absent), only when
+    /// [`PublishJob::grantee`] named one. The default admits.
+    ///
+    /// # Errors
+    /// The refusal; nothing is written and the publication ends with it (never `MD_CONFLICT`).
+    fn admit_grantee(
+        &self,
+        _mirror: Option<&nv_stx_metadata::records::principal_mirror::PrincipalMirror>,
+    ) -> Result<(), NvStxError> {
+        Ok(())
+    }
+
     /// (S3.5 slice 2; SEAM-16 §3.17) The lineage of this output: when `Some`, the version carries the row's artifact as
     /// ObjectVersion field 24 `lineage_ref` and the DerivedArtifact `0x17` row is written expected-absent in the same
     /// transaction, so the version and its row commit together or not at all. `None` (the default) publishes an
@@ -2434,6 +2456,15 @@ async fn attempt<T: GuardedTxn + Send>(
                 req.put.generation,
             )
             .map_err(gate_refused)?;
+        // SEAM-14 INV-AUZ-30: (S3.9 1a on 1b) a cross-bucket output's grantee is still an active member, read locked in
+        // this attempt beside the grant, before the first write
+        if let Some(m) = job.grantee() {
+            let mirror = txn
+                .get_for_update::<nv_stx_metadata::records::principal_mirror::PrincipalMirror>(&m)
+                .await?;
+            job.admit_grantee(mirror.as_ref().map(|r| &r.record))
+                .map_err(gate_refused)?;
+        }
         txn.put_if_revision(k, &next, row.as_ref().map(|r| r.revision))?;
     }
     // SEAM-05 INV-IO-31: (S4.18 T2-1c-1) a repository object publishes only under the live ticket, re-read locked in this

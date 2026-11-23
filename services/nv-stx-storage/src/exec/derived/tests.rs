@@ -1341,13 +1341,28 @@ fn second() -> BucketId {
     tid::<nv_stx_types::id::BucketKind>(0x15)
 }
 
-/// An active grant that the second bucket's owner issued for that bucket and the release, naming [`BINDING`].
+/// (S3.9 1a on 1b) The grantee the second bucket's grant names, who claimed it at bind.
+const GRANTEE: [u8; 16] = [0x50; 16];
+
+/// An active grant that the second bucket's owner issued for that bucket and the release, (S3.9 1b) naming the job's
+/// source bucket [`bucket`] and [`GRANTEE`], and claimed by [`BINDING`] at bind (binding generation 1).
 fn second_grant() -> DestinationGrant {
     DestinationGrant {
         bucket: second().as_bytes().to_vec(),
         binding_id: BINDING.to_vec(),
         binding_generation: 1,
+        source_bucket: bucket().as_bytes().to_vec(),
+        grantee: GRANTEE.to_vec(),
         ..active_grant()
+    }
+}
+
+/// The second-bucket facts of a job under [`BINDING`] reading from [`bucket`], for [`GRANTEE`].
+fn second_facts() -> SecondBucket {
+    SecondBucket {
+        binding: BINDING,
+        source: bucket(),
+        grantee: PrincipalId::from_bytes(GRANTEE).unwrap(),
     }
 }
 
@@ -1362,7 +1377,21 @@ fn second_job_at(now_ms: fn() -> u64) -> StorageJob {
         now_ms,
         None,
     )
-    .with_second_bucket(Some(BINDING))
+    .with_second_bucket(Some(second_facts()))
+}
+
+/// (S3.9 1a on 1b) `principal`'s mirror in the namespace, membership `active`.
+fn mirror(
+    principal: [u8; 16],
+    active: bool,
+) -> nv_stx_metadata::records::principal_mirror::PrincipalMirror {
+    nv_stx_metadata::records::principal_mirror::PrincipalMirror::new(
+        &PrincipalId::from_bytes(principal).unwrap(),
+        1,
+        PrincipalKind::LocalUser,
+        nv_stx_types::principal::PrincipalHome::Tenant(tid(0x1E)),
+        active,
+    )
 }
 
 fn unknown_clock() -> u64 {
@@ -1396,11 +1425,32 @@ fn ct_auz_34_the_output_goes_to_the_source_or_a_second_bucket_bound_to_the_bindi
         binding_generation: 0,
         ..second_grant()
     };
+    // (S3.9 1a on 1b) a second bucket's grant naming no source, another source (a re-created bucket of the same name
+    // has another ID), or no grantee
+    let no_source = DestinationGrant {
+        source_bucket: Vec::new(),
+        ..second_grant()
+    };
+    let other_source = DestinationGrant {
+        source_bucket: vec![0x16; 16],
+        ..second_grant()
+    };
+    let no_grantee = DestinationGrant {
+        grantee: Vec::new(),
+        ..second_grant()
+    };
     for (g, binding, why) in [
         (&other_binding, Some(BINDING), "another binding's grant"),
         (&unbound, Some(BINDING), "a grant naming no binding"),
         (&second_grant(), None, "a job under no binding record"),
         (&second_grant(), Some([0u8; 16]), "an all-zero binding"),
+        (&no_source, Some(BINDING), "a grant naming no source bucket"),
+        (
+            &other_source,
+            Some(BINDING),
+            "a grant naming another source bucket",
+        ),
+        (&no_grantee, Some(BINDING), "a grant naming no grantee"),
     ] {
         assert_eq!(output_bucket(g, bucket(), binding), None, "DENY {why}");
     }
@@ -1454,6 +1504,37 @@ fn ct_auz_34_the_locked_grant_recheck_refuses_or_defers_and_never_publishes() {
         (
             Some(source_bucket),
             JobSeen::Denied(GrantRefusal::Denied(GrantDenied::OtherBucket)),
+        ),
+        // (S3.9 1a on 1b) the source no longer matches the job's (another bucket, or a re-created one with a new ID),
+        // or the grant names none
+        (
+            Some(DestinationGrant {
+                source_bucket: vec![0x16; 16],
+                ..second_grant()
+            }),
+            JobSeen::Denied(GrantRefusal::Denied(GrantDenied::SourceBucket)),
+        ),
+        (
+            Some(DestinationGrant {
+                source_bucket: Vec::new(),
+                ..second_grant()
+            }),
+            JobSeen::Denied(GrantRefusal::Denied(GrantDenied::SourceBucket)),
+        ),
+        // (nv-stx7's NOD 2) not the claim as recorded: another grantee, or another binding generation
+        (
+            Some(DestinationGrant {
+                grantee: vec![0x51; 16],
+                ..second_grant()
+            }),
+            JobSeen::NotThisBinding,
+        ),
+        (
+            Some(DestinationGrant {
+                binding_generation: 2,
+                ..second_grant()
+            }),
+            JobSeen::NotThisBinding,
         ),
     ];
     for (grant, why) in cases {
@@ -1511,6 +1592,44 @@ fn ct_auz_34_the_locked_grant_recheck_refuses_or_defers_and_never_publishes() {
         )
         .unwrap_err();
     assert_eq!(failure_of(&e, job.seen()), Err(PublishFailure::Fenced));
+}
+
+/// S3.9 1a on 1b (nv-stx7's NOD 1, SEAM-14 INV-AUZ-30): the grantee's liveness, on the principal mirror the publication
+/// attempt read LOCKED. ALLOW: the grantee an active member. DENY, each `EXT_CAPABILITY_DENIED` and nothing published
+/// (refused for good): the grantee disabled between claim and publish (membership inactive), its mirror gone, and a
+/// mirror of another principal. A job into the source's own bucket names no grantee and reads none.
+#[test]
+fn s39_a_second_buckets_grantee_must_still_be_an_active_member_at_publish() {
+    let job = second_job_at(now);
+    assert_eq!(
+        job.grantee(),
+        Some(nv_stx_metadata::authority::PrincipalMirrorKey {
+            principal: PrincipalId::from_bytes(GRANTEE).unwrap()
+        })
+    );
+    job.admit_grantee(Some(&mirror(GRANTEE, true))).unwrap();
+    assert_eq!(job.seen(), None, "ALLOW");
+    for (m, why) in [
+        (
+            Some(mirror(GRANTEE, false)),
+            "disabled between claim and publish",
+        ),
+        (None, "the mirror gone"),
+        (Some(mirror([0x51; 16], true)), "another principal's mirror"),
+    ] {
+        let job = second_job_at(now);
+        let e = job.admit_grantee(m.as_ref()).unwrap_err();
+        assert_eq!(e.code(), ext::EXT_CAPABILITY_DENIED, "{why}");
+        assert_eq!(job.seen(), Some(JobSeen::GranteeInactive), "{why}");
+        assert_eq!(
+            failure_of(&e, job.seen()),
+            Err(PublishFailure::Refused(ext::EXT_CAPABILITY_DENIED)),
+            "{why}"
+        );
+    }
+    let own = storage_job();
+    assert_eq!(own.grantee(), None);
+    assert!(own.admit_grantee(None).is_ok());
 }
 
 /// CT-AUZ-34 tripwire (the source's own bucket is unchanged): a job publishing into the source's bucket checks no

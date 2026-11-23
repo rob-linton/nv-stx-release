@@ -324,6 +324,9 @@ fn ct_auz_34_binding_admin_writes_a_grant_only_as_its_first_claim() {
         generation: 1,
         state: u32::from(GrantState::Active.code()),
         revoked_ms: 0,
+        // (S3.9 1b) issued for the scope's bucket as its source, to the scope's actor
+        source_bucket: vec![3; 16],
+        grantee: ACTOR.to_vec(),
     };
     let claim = |g: &DestinationGrant, binding: [u8; 16]| DestinationGrant {
         binding_id: binding.to_vec(),
@@ -399,6 +402,43 @@ fn ct_auz_34_binding_admin_writes_a_grant_only_as_its_first_claim() {
         let mut g = read(&unclaimed);
         scope_violation(g.put(&own, &bad, Some(Some(4))), why);
     }
+}
+
+/// CT-AUZ-34 1a (nv-stx7's live-grantee rule): a BindingAdmin scope point-reads exactly its own actor's principal
+/// mirror (the claim's liveness read). DENY: another principal's mirror, another stripe of the namespace, and a range
+/// read of the stripes.
+#[test]
+fn ct_auz_34_binding_admin_reads_only_its_own_actors_principal_mirror() {
+    use crate::authority::{PolicyStripeKey, PrincipalMirrorKey, StripeScope};
+    use crate::records::principal_mirror::PrincipalMirror;
+    let s = binding_scope();
+    let g = ScopeGate::new(&s).unwrap();
+    let own = PrincipalMirrorKey {
+        principal: PrincipalId::from_bytes(ACTOR).unwrap(),
+    }
+    .encode(&s)
+    .unwrap();
+    g.get::<PrincipalMirror>(&own).unwrap();
+    let other = PrincipalMirrorKey {
+        principal: PrincipalId::from_bytes([0xA2; 16]).unwrap(),
+    }
+    .encode(&s)
+    .unwrap();
+    scope_violation(
+        g.get::<PrincipalMirror>(&other),
+        "another principal's mirror",
+    );
+    let stripe = PolicyStripeKey {
+        scope: StripeScope::Namespace,
+        stripe: 0,
+    }
+    .encode(&s)
+    .unwrap();
+    scope_violation(
+        g.get::<crate::records::publication::PolicyStripe>(&stripe),
+        "the namespace policy stripe",
+    );
+    scope_violation(g.scan(FAMILY_POLICY_STRIPE), "a stripe range read");
 }
 
 /// DENY other families: an object version, a job, a namespace profile, and a BindingAdmin scope with no bucket (the

@@ -463,8 +463,17 @@ fn s27_the_installation_pin_refuses_every_mismatch() {
 
 /// S3.5 (b): a store whose transactions run the real `ScopeGate` (as `TikvTxn` does), with bucket [`BK`] of namespace
 /// [`A`] owned by [`OWNER`], the installation, and the DestinationGrant `g` that the namespace owner created through
-/// CP-019's own create for `grant_bucket` of [`A`] (a second bucket, when it is not [`BK`]).
+/// CP-019's own create for `grant_bucket` of [`A`] (a second bucket, when it is not [`BK`]). (S3.9 1b) A second bucket's
+/// grant names [`BK`] as its source and [`OWNER`] (an active member of [`A`]) as its grantee: the grant a claim at bind
+/// in [`BK`] by [`OWNER`] may take.
 fn gated_store(g: u8, grant_bucket: u8) -> Mem {
+    let cross = grant_bucket != BK;
+    gated_store_with(g, grant_bucket, cross.then_some(BK), cross.then_some(OWNER))
+}
+
+/// [`gated_store`] with the grant naming source bucket `source` and grantee `grantee` (each `None` for none); every
+/// grantee named is planted an active member of [`A`] first (the issue's own check).
+fn gated_store_with(g: u8, grant_bucket: u8, source: Option<u8>, grantee: Option<u8>) -> Mem {
     let mem = Mem::gated();
     let s = scope(A, OWNER, Some(OP_CREATE_BUCKET));
     block_on(create_bucket(&mem, &create(&s, BK, b"photos", 0x50))).unwrap();
@@ -475,13 +484,18 @@ fn gated_store(g: u8, grant_bucket: u8) -> Mem {
         ))
         .unwrap();
     }
+    if let Some(other) = source.filter(|b| *b != BK && *b != grant_bucket) {
+        block_on(create_bucket(&mem, &create(&s, other, b"other", 0x52))).unwrap();
+    }
     install(&mem, [1; 16], &installation());
+    if let Some(p) = grantee {
+        plant_mirror(&mem, A, p, true);
+    }
     let cg = scope(A, OWNER, Some(OP_CREATE_DESTINATION_GRANT));
-    block_on(create_destination_grant(
-        &mem,
-        &new_grant(&cg, grant_bucket, g, 0x60),
-    ))
-    .unwrap();
+    let mut r = new_grant(&cg, grant_bucket, g, 0x60);
+    r.source_bucket = source.map(bucket);
+    r.grantee = grantee.map(actor);
+    block_on(create_destination_grant(&mem, &r)).unwrap();
     mem
 }
 
@@ -617,8 +631,9 @@ fn grant_now(mem: &Mem, g: u8) -> DestinationGrant {
     grant_of(mem, &scope(A, OWNER, Some(OP_CREATE_DESTINATION_GRANT)), g).expect("the grant row")
 }
 
-/// CT-AUZ-34 ALLOW, the product path: the second bucket's owner creates an unclaimed grant (SEAM-07 56); the first
-/// authorised binding create in [`BK`] (after its owner check, in the same transaction) claims it on the row it read
+/// CT-AUZ-34 ALLOW, the product path: the second bucket's owner creates an unclaimed grant (SEAM-07 56) naming (S3.9 1b)
+/// source bucket [`BK`] and grantee [`OWNER`], an active member; the grantee's first binding create in [`BK`] (after
+/// its owner check and its locked mirror read, in the same transaction) claims it on the row it read
 /// LOCKED: the grant now names that binding at binding generation 1, generation 2, and the binding stores it as field
 /// 17. The claim is that binding's for good: disabling the binding writes nothing to the grant.
 #[test]
@@ -728,7 +743,7 @@ fn ct_auz_34_a_claim_commits_only_with_its_record() {
 /// - a claim from another namespace: that namespace's unclaimed grant of the same ID (the scope cannot name its key);
 /// - a claim by a binding of another release.
 ///
-/// The record carries no grantee principal or role (destination-grant.v1), so no non-grantee case exists yet.
+/// The S3.9 1b source and grantee refusals are `s39_a_cross_bucket_claim_*` below.
 #[test]
 fn ct_auz_34_a_taken_foreign_or_other_release_grant_is_refused_concealed() {
     let s = bscope([1; 16], OWNER);
@@ -747,7 +762,8 @@ fn ct_auz_34_a_taken_foreign_or_other_release_grant_is_refused_concealed() {
     let claimed = grant_now(&mem, 0xE6);
     // a second claim, same bucket
     concealed(&mem, &s, &claim(0xE6, 0xB2), 2, "a second claim");
-    // another binding in another bucket of the namespace
+    // another binding in another bucket of the namespace (S3.9 1b: refused also because the grant names `BK` as its
+    // source, `s39_*` below)
     let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
     block_on(create_bucket(&mem, &create(&c, 0x32, b"third", 0x53))).unwrap();
     concealed(
@@ -797,6 +813,69 @@ fn ct_auz_34_a_taken_foreign_or_other_release_grant_is_refused_concealed() {
     };
     concealed(&mem, &s, &other, 5, "a binding of another release");
     assert!(grant_now(&mem, 0xE8).binding_id.is_empty());
+}
+
+/// S3.9 1a on 1b (the XO's MAJOR ruling; nv-stx7 (a)-(b) and NOD 1), the claim at bind on the locked grant row. DENY,
+/// each the concealed `ERR_CONCEALED_NOT_FOUND` (an absent grant's answer) with nothing written, no claim record and the
+/// grant unclaimed:
+/// - a claim from a bucket other than the named source (the grant names bucket `0x32`);
+/// - a cross-bucket claim of a grant naming no source bucket (main's grant: same-bucket only);
+/// - a claim by a non-grantee (the grant names another active member);
+/// - a claim by the grantee no longer an active member (its mirror inactive when the claim reads it);
+/// - a claim from the source bucket deleted and re-created under the same name (a new BucketId).
+///
+/// The ALLOW is `ct_auz_34_the_first_authorised_binding_claims_*` (the grant names [`BK`] and [`OWNER`]).
+#[test]
+fn s39_a_cross_bucket_claim_needs_the_named_source_and_an_active_grantee() {
+    let s = bscope([1; 16], OWNER);
+    let concealed = |mem: &Mem, s: &MetadataScope, g: u8, why: &str| {
+        let before = mem.snapshot();
+        assert_eq!(
+            code(run(mem, s, &claim(g, 0xB1), &idem(OWNER, 1, 0xD9), true)),
+            err::ERR_CONCEALED_NOT_FOUND,
+            "{why}"
+        );
+        assert_eq!(mem.snapshot(), before, "{why}: nothing written");
+        assert_eq!(claim_records(mem), 0, "{why}: no claim record");
+        assert!(grant_now(mem, g).binding_id.is_empty(), "{why}: unclaimed");
+    };
+    let mem = gated_store_with(0xF1, SECOND, Some(0x32), Some(OWNER));
+    concealed(
+        &mem,
+        &s,
+        0xF1,
+        "a claim from a bucket other than the named source",
+    );
+    let mem = gated_store_with(0xF2, SECOND, None, None);
+    concealed(
+        &mem,
+        &s,
+        0xF2,
+        "a cross-bucket claim of a grant naming no source bucket",
+    );
+    let mem = gated_store_with(0xF3, SECOND, Some(BK), Some(0x5A));
+    plant_mirror(&mem, A, OWNER, true);
+    concealed(&mem, &s, 0xF3, "a claim by a non-grantee");
+    let mem = gated_store(0xF4, SECOND);
+    plant_mirror(&mem, A, OWNER, false);
+    concealed(
+        &mem,
+        &s,
+        0xF4,
+        "a claim by a grantee no longer an active member",
+    );
+    // the source `photos` (BK) deleted and re-created under the same name: a new BucketId, never the one named
+    let mem = gated_store(0xF5, SECOND);
+    let d = scope(A, OWNER, Some(OP_DELETE_BUCKET));
+    block_on(delete_bucket(&mem, &delete(&d, BK, 0x63))).unwrap();
+    let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    block_on(create_bucket(&mem, &create(&c, 0x35, b"photos", 0x64))).unwrap();
+    concealed(
+        &mem,
+        &bscope_in(0x35),
+        0xF5,
+        "a claim from the source re-created under the same name",
+    );
 }
 
 // S2.7 task 3 slice 3: the owner's enable and disable (`change_binding`).

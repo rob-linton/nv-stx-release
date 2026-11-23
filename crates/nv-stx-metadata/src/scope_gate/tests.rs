@@ -104,9 +104,11 @@ const NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS: &[(u8, FamilyOp)] = &[(0x01, Get), 
 /// read, put and delete (narrowed to the grant bucket by `ScopeGate`), BucketRecord 0x03 get, Idempotency 0x0B get and
 /// put (own actor, insert-if-absent), OutboxEvent 0x70 put and OutboxPartitionHead 0x71 get and put (partition 0), and
 /// (S3.5 (b)) DestinationGrant 0x44 get (one grant of the namespace) and (CT-AUZ-34) put, narrowed by `ScopeGate::put`
-/// to a claim of the unclaimed row this transaction read. No administrative family, nothing else.
+/// to a claim of the unclaimed row this transaction read, and (CT-AUZ-34 1a) PolicyStripe 0x05 get, pinned by `ScopeGate`
+/// to the scope actor's own principal mirror (the claim's live-grantee read). No administrative family, nothing else.
 const BINDING_ADMIN_ALLOWS: &[(u8, FamilyOp)] = &[
     (0x03, Get),
+    (0x05, Get),
     (0x0B, Get),
     (0x0B, Put),
     (0x44, Get),

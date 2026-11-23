@@ -451,6 +451,9 @@ fn second_grant_row(
         } else {
             0
         },
+        // (S3.9 1b) issued for outputs read from `photos`, to the binding owner `READER`, who claimed it at bind
+        source_bucket: photos().as_bytes().to_vec(),
+        grantee: reader().as_bytes().to_vec(),
     };
     let v = encode_owned(&s, &k, &g).unwrap();
     (k, v)
@@ -1338,8 +1341,12 @@ fn unknown_clock() -> u64 {
 ///   `EXT_CAPABILITY_DENIED`; the raw scan is the store before plus the revoke only, with nothing in `derived`.
 /// - DEFER (unevaluable): a grant with an expiry at a grant clock that is not synchronised: `Retry(ERR_DEPENDENCY_
 ///   UNAVAILABLE)`, the store unchanged, nothing in `derived`.
-/// - ALLOW: a live grant: the output's head, its version with field 24 and its `0x17` row are in `derived`, read back
-///   from the raw scan, the row naming the source bucket `photos`, key and version.
+/// - DENY (S3.9 1a on 1b, grantee disabled between claim and publish): the grant names source `photos` and grantee
+///   `READER`; the hook commits `READER`'s mirror inactive before the publication transaction, whose locked grantee
+///   read refuses `EXT_CAPABILITY_DENIED`, nothing in `derived` (lineage off, so no owner-read guard refuses first).
+/// - ALLOW: a live grant naming `photos` and `READER`, the grantee an active member again: the output's head, its
+///   version with field 24 and its `0x17` row are in `derived`, read back from the raw scan, the row naming the source
+///   bucket `photos`, key and version.
 async fn second_bucket_halves(
     bed: &Bed,
     source: &nv_stx_types::context::RequestContext,
@@ -1465,7 +1472,80 @@ async fn second_bucket_halves(
         || "CT-AUZ-34 defer: the deferred publish wrote something".into(),
     )?;
 
-    // ALLOW: the live grant
+    // DENY (S3.9 1a on 1b, nv-stx7's NOD 1): the grantee `READER` disabled between the claim and the publish (its
+    // mirror at generation 7, inactive, committed by the hook before the publication transaction). Lineage off, so no
+    // owner-read guard stands in for the check: the transaction's locked grantee read refuses, nothing in `derived`
+    let disabled = vec![{
+        let (k, v) = owner_mirror(7, false);
+        (meta.authority().placement().store_key(k), v)
+    }];
+    let failed = Arc::new(Mutex::new(None));
+    let ran = Arc::new(AtomicUsize::new(0));
+    let sink = bed.sink(
+        None,
+        Some(commit_between(
+            meta,
+            disabled.clone(),
+            failed.clone(),
+            ran.clone(),
+        )),
+    );
+    let (before, files_before) = (scan_ns(meta).await?, files(&bed.pool_root));
+    let got = sink
+        .publish_derived(source, &second_proposal(2, GRANT_LIVE))
+        .await;
+    if let Some(e) = failed.lock().unwrap().take() {
+        return Err(Failure::NoData(format!(
+            "S39 grantee disabled: the hook's write: {e}"
+        )));
+    }
+    let (after, files_after) = (scan_ns(meta).await?, files(&bed.pool_root));
+    let mut expect = before.clone();
+    for (k, v) in &disabled {
+        match expect.iter_mut().find(|(ek, _)| ek == k) {
+            Some(row) => row.1 = v.clone(),
+            None => expect.push((k.clone(), v.clone())),
+        }
+    }
+    expect.sort_by(|a, b| a.0.cmp(&b.0));
+    let line = format!(
+        "S39 E2E DENY (grantee disabled between claim and publish): hook ran {}; publish -> {got:?}; store read (raw \
+         scan): after == before + the disable only: {}; in derived (head, versions): {:?}; pool files unchanged {}",
+        ran.load(std::sync::atomic::Ordering::SeqCst),
+        after == expect,
+        in_second(&after),
+        files_before == files_after,
+    );
+    println!("{line}");
+    report.push(line);
+    check(ran.load(std::sync::atomic::Ordering::SeqCst) == 1, || {
+        "S39 grantee disabled: the hook did not run once".into()
+    })?;
+    check(
+        got == Err(PublishFailure::Refused(ext::EXT_CAPABILITY_DENIED)),
+        || {
+            format!(
+                "S39 grantee disabled: publish answered {got:?}, not Refused(EXT_CAPABILITY_DENIED)"
+            )
+        },
+    )?;
+    check(
+        after == expect && in_second(&after) == (0, 0) && files_before == files_after,
+        || {
+            "S39 grantee disabled: the refused publish wrote into the second bucket or the pool"
+                .into()
+        },
+    )?;
+    // the membership restored (generation 8, active) before the ALLOW
+    let (k, v) = owner_mirror(8, true);
+    put_raw_rows(
+        meta.authority(),
+        vec![(meta.authority().placement().store_key(k), v)],
+    )
+    .await
+    .map_err(|e| Failure::NoData(format!("restore the grantee's mirror: {:?}", e.code())))?;
+
+    // ALLOW: the live grant, its grantee an active member
     let sink = bed.sink(Some(bed.lineage), None);
     let count = lineage_rows(&scan_ns(meta).await?);
     let got = sink
