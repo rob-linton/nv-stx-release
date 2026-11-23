@@ -49,6 +49,13 @@
 //!
 //! A call whose hook and key match no arm, and every call in a build without the feature, runs unchanged.
 //!
+//! (S3.9 P3) An arm may carry a hit count ([`HitCount`], the bed form's `:<count>` suffix): it then acts on the next
+//! `count` matching calls only and is disarmed (logged) by the call that spends it; an arm without one acts on every
+//! matching call, as before. Clones of an arm share its count, so the count is the arm's, not one supervisor's. A
+//! supervisor may also consult a run-time source ([`CallFaults`], [`WorkerSupervisor::with_fault_source`]): the host's
+//! own registry of arms made while the process runs (storage's, armed over its supervisor channel), asked only when no
+//! start-time arm matched.
+//!
 //! **Plugin-work counters** (WP-D2-04 task 7; SEAM-16 §3.25): with [`WorkerSupervisor::with_meters`], every call that
 //! reached a running worker (whatever it answered, but not an input the worker's wire could not carry) is counted in
 //! the broker's [`PluginMeters`] at the same one call site, keyed from the worker key (namespace, binding, generation)
@@ -107,8 +114,72 @@ impl CallFault {
     }
 }
 
-/// One armed supervisor failpoint: the point, the hook it is confined to (`None`: every hook) and the object-key
-/// prefix of the calls it acts on (module docs, "Failpoints").
+/// The largest hit count an arm takes (the supervisor channel's `max_hits` bound, SEAM-17 §3.18.6).
+#[cfg(feature = "dev-failpoints")]
+pub const MAX_HIT_COUNT: u64 = 1_000_000;
+
+/// (S3.9 P3) An arm's hit count: how many more matching calls it acts on. Clones share the count (module docs,
+/// "Failpoints"); two counts are equal when they were armed with the same number.
+#[cfg(feature = "dev-failpoints")]
+#[derive(Clone, Debug)]
+pub struct HitCount {
+    armed: u64,
+    left: Arc<std::sync::atomic::AtomicU64>,
+}
+
+#[cfg(feature = "dev-failpoints")]
+impl HitCount {
+    /// A count of `n` calls; `None` unless `n` is 1..=[`MAX_HIT_COUNT`].
+    #[must_use]
+    pub fn new(n: u64) -> Option<Self> {
+        (1..=MAX_HIT_COUNT).contains(&n).then(|| Self {
+            armed: n,
+            left: Arc::new(std::sync::atomic::AtomicU64::new(n)),
+        })
+    }
+
+    /// The count it was armed with.
+    #[must_use]
+    pub fn armed(&self) -> u64 {
+        self.armed
+    }
+
+    /// The calls it still acts on.
+    #[must_use]
+    pub fn left(&self) -> u64 {
+        self.left.load(Ordering::Acquire)
+    }
+
+    /// Takes one call: the calls left after it, or `None` when the count is spent (nothing taken).
+    fn take(&self) -> Option<u64> {
+        self.left
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |l| l.checked_sub(1))
+            .ok()
+            .map(|before| before - 1)
+    }
+}
+
+#[cfg(feature = "dev-failpoints")]
+impl PartialEq for HitCount {
+    fn eq(&self, other: &Self) -> bool {
+        self.armed == other.armed
+    }
+}
+
+#[cfg(feature = "dev-failpoints")]
+impl Eq for HitCount {}
+
+/// (S3.9 P3) A run-time source of supervisor failpoints (module docs, "Failpoints"): the host's registry of arms made
+/// while the process runs, which the supervisor asks at its one call site when no start-time arm matched.
+#[cfg(feature = "dev-failpoints")]
+pub trait CallFaults: Send + Sync {
+    /// The point armed for a call of `hook` on the object key `object`, if any. A point answered counts one hit of
+    /// the arm that answered it (the source disarms an arm its count spends).
+    fn fire(&self, hook: HookId, object: &[u8]) -> Option<CallFault>;
+}
+
+/// One armed supervisor failpoint: the point, the hook it is confined to (`None`: every hook), the object-key prefix
+/// of the calls it acts on and (S3.9 P3) its hit count, if any (module docs, "Failpoints").
 #[cfg(feature = "dev-failpoints")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FaultArm {
@@ -118,17 +189,35 @@ pub struct FaultArm {
     pub hook: Option<HookId>,
     /// The object-key prefix; never empty once armed.
     pub prefix: Vec<u8>,
+    /// The next matching calls it acts on, then none; `None`: every matching call.
+    pub count: Option<HitCount>,
 }
 
 #[cfg(feature = "dev-failpoints")]
 impl FaultArm {
-    /// Parses one `<name>[@<hook>]=<prefix>` item (a bed fault path's form): `name` a [`CallFault`] name, `hook` a
-    /// §3.9 catalogue hook name.
+    /// Parses one `<name>[@<hook>][:<count>]=<prefix>` item (a bed fault path's form): `name` a [`CallFault`] name,
+    /// `hook` a §3.9 catalogue hook name, `count` (S3.9 P3) a decimal 1..=[`MAX_HIT_COUNT`]: the arm acts on the next
+    /// `count` matching calls only. Without `:<count>` it acts on every matching call.
     ///
     /// # Errors
-    /// Why the item arms nothing: not `<name>=<prefix>`, an unknown point, an unknown hook or an empty prefix.
+    /// Why the item arms nothing: not `<name>=<prefix>`, an unknown point, an unknown hook, a count that is not a
+    /// decimal 1..=[`MAX_HIT_COUNT`], or an empty prefix.
     pub fn parse(item: &str) -> Result<Self, &'static str> {
-        let (point, prefix) = item.split_once('=').ok_or("not <name>[@<hook>]=<prefix>")?;
+        let (point, prefix) = item
+            .split_once('=')
+            .ok_or("not <name>[@<hook>][:<count>]=<prefix>")?;
+        // the count is the point's last part: neither a point name nor a catalogue hook name holds a ':'
+        let (point, count) = match point.split_once(':') {
+            Some((point, n)) => {
+                let n = (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                    .then(|| n.parse::<u64>().ok())
+                    .flatten()
+                    .and_then(HitCount::new)
+                    .ok_or("a count that is not a decimal 1..=1000000")?;
+                (point, Some(n))
+            }
+            None => (point, None),
+        };
         let (name, hook) = match point.split_once('@') {
             Some((name, hook)) => (
                 name,
@@ -144,12 +233,37 @@ impl FaultArm {
             fault,
             hook,
             prefix: prefix.as_bytes().to_vec(),
+            count,
         })
     }
 
     /// Whether this arm acts on a call of `hook` on `object`.
     fn matches(&self, hook: HookId, object: &[u8]) -> bool {
         self.hook.is_none_or(|h| h == hook) && object.starts_with(&self.prefix)
+    }
+
+    /// Whether this arm acts on a call of `hook` on `object` now: it matches and, with a count, a call of the count is
+    /// left, which this takes (the call that spends the count disarms it, logged).
+    fn fires(&self, hook: HookId, object: &[u8]) -> bool {
+        if !self.matches(hook, object) {
+            return false;
+        }
+        let Some(count) = &self.count else {
+            return true;
+        };
+        match count.take() {
+            Some(0) => {
+                tracing::warn!(
+                    failpoint = self.fault.name(),
+                    hook = hook.name(),
+                    count = count.armed(),
+                    "bed failpoint disarmed: this call spends its count"
+                );
+                true
+            }
+            Some(_) => true,
+            None => false,
+        }
     }
 }
 
@@ -328,6 +442,9 @@ pub struct WorkerSupervisor<L> {
     /// The armed failpoints, each with its hook and object-key prefix (module docs, "Failpoints").
     #[cfg(feature = "dev-failpoints")]
     faults: Vec<FaultArm>,
+    /// (S3.9 P3) The host's run-time failpoint source, asked when no arm of [`Self::faults`] matches; `None`: none.
+    #[cfg(feature = "dev-failpoints")]
+    fault_source: Option<Arc<dyn CallFaults>>,
     /// (WP-D2-04 task 7) The broker's plugin-work counters; `None`: nothing is counted (module docs).
     meters: Option<Arc<PluginMeters>>,
     /// The release digests retired here ([`Self::retire_release`]): no call on a key of one starts, and a worker
@@ -366,6 +483,8 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
             requests: crate::broker::state::RequestContexts::new(),
             #[cfg(feature = "dev-failpoints")]
             faults: Vec::new(),
+            #[cfg(feature = "dev-failpoints")]
+            fault_source: None,
             meters: None,
             retired: Mutex::new(Vec::new()),
             any_retired: AtomicBool::new(false),
@@ -518,14 +637,28 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         self
     }
 
-    /// The failpoint armed for a call of `hook` on `object`, if any (the first matching arm).
+    /// (S3.9 P3) Asks `source` for the failpoint of every call no start-time arm matches (module docs, "Failpoints").
+    #[cfg(feature = "dev-failpoints")]
+    #[must_use]
+    pub fn with_fault_source(mut self, source: Arc<dyn CallFaults>) -> Self {
+        self.fault_source = Some(source);
+        self
+    }
+
+    /// The failpoint armed for a call of `hook` on `object`, if any: the first matching arm with a call left (taking
+    /// one call of its count, if it has one), else the run-time source's answer.
     #[cfg(feature = "dev-failpoints")]
     fn fault_at(&self, hook: HookId, object: Option<&[u8]>) -> Option<CallFault> {
         let object = object?;
         self.faults
             .iter()
-            .find(|a| a.matches(hook, object))
+            .find(|a| a.fires(hook, object))
             .map(|a| a.fault)
+            .or_else(|| {
+                self.fault_source
+                    .as_ref()
+                    .and_then(|s| s.fire(hook, object))
+            })
     }
 
     /// The running worker's pid, if one runs (diagnostics and tests).

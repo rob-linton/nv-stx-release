@@ -220,6 +220,12 @@ pub struct PublishRequest<'a> {
     /// key's HeldKeyMarker `0x1D` row (absent: a no-op delete), so the key a returning node held stops answering 503 in
     /// the same commit that resolves it. Set by a restart replay's publication only; `false` for every client PUT.
     pub held_marker: bool,
+    /// S4.9 slice 1: a dedup PUT's records ([`super::put::PutReady::dedup`]): its reused records take their positions
+    /// in the manifest with no directory row of their own and are held by this version's `Version` pin, converted from
+    /// the PUT's `Staging` pin in the version transaction (G9); its fresh records are published with their fingerprint
+    /// and this version's self-pin. `None` for every other publication; `Some` with chunks, inline, EC or copies is
+    /// `ERR_INTERNAL` before any transaction.
+    pub dedup: Option<&'a super::dedup::DedupRows>,
 }
 
 #[cfg(test)]
@@ -265,6 +271,7 @@ impl<'a> PublishRequest<'a> {
             copies: None,
             release: None,
             held_marker: false,
+            dedup: None,
         }
     }
 }
@@ -958,7 +965,15 @@ fn precheck_with<'c>(
     // SEAM-05 OD-IO-03: one inline manifest page of at most 16 extents, or, for a PUT the caller gave chunk identities
     // (PILOT, the XO's GO of 6 November 2026), one chunk sub-manifest per 16 records under one ASSEMBLY root of at most
     // 509 entries. A caller with no chunk identities (the multipart part commit) keeps the one-page bound
-    let want = chunk_count(req.receipts.len());
+    // S4.9 slice 1: a dedup PUT's records are its receipts and the records it reuses
+    super::dedup::check_rows(req)?;
+    let reused = req.dedup.map_or(0, |d| d.reused.len());
+    let want = chunk_count(
+        req.receipts
+            .len()
+            .checked_add(reused)
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+    );
     if let Some(leaves) = part_leaves {
         // q79 C7: a part over one page is leaf pages of its own manifest, never chunk sub-manifests; more leaves than
         // one Interior root holds is a configuration fault (the const assert above), never a client's refusal
@@ -1053,6 +1068,11 @@ fn precheck_with<'c>(
     // fault
     let mut total = 0u64;
     for r in req.receipts {
+        total = total
+            .checked_add(r.logical_length)
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+    }
+    for (_, r) in req.dedup.map_or(&[][..], |d| &d.reused) {
         total = total
             .checked_add(r.logical_length)
             .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
@@ -1371,20 +1391,39 @@ fn leaf_page(
 ) -> Result<StagedManifest, NvStxError> {
     let scope = req.ctx.scope();
     let root = page_number == 0;
-    let mut entries = Vec::with_capacity(receipts.len());
+    // S4.9 slice 1: a dedup PUT's reused records take their positions in the one root page (`precheck` held a dedup
+    // publication to one page of a whole PUT)
+    let reused = match req.dedup {
+        Some(d) if root && start == 0 => &d.reused[..],
+        _ => &[][..],
+    };
+    let mut entries = Vec::with_capacity(receipts.len().saturating_add(reused.len()));
     let mut offset = start;
-    for r in receipts {
+    let mut fresh = receipts.iter();
+    let mut taken = reused.iter().peekable();
+    let total = receipts.len().saturating_add(reused.len());
+    for position in 0..total {
+        let (record_id, logical_length) = match taken.peek() {
+            Some((p, r)) if *p == position => {
+                let _ = taken.next();
+                (r.record_id, r.logical_length)
+            }
+            _ => {
+                let r = fresh.next().ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+                (r.record_id, r.logical_length)
+            }
+        };
         entries.push(LeafEntry {
             logical_offset: offset,
-            logical_length: r.logical_length,
-            record_id: *r.record_id.as_bytes(),
+            logical_length,
+            record_id: *record_id.as_bytes(),
             record_logical_offset: 0,
-            record_logical_length: r.logical_length,
+            record_logical_length: logical_length,
             record_kind: LEAF_RECORD_KIND_DATA,
         });
         // `precheck` refused an overflowing sum already; kept checked (INV-IO-40)
         offset = offset
-            .checked_add(r.logical_length)
+            .checked_add(logical_length)
             .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
     }
     // the receipts' total: for a whole PUT `precheck` made it the PUT's length; a part's leaf covers its own range of
@@ -1435,6 +1474,12 @@ fn leaf_page(
                     // S4.3 PR-B (SEAM-03 §3.6.3 L809): the creation envelope's key, for a sealed record only
                     if let Some((_, k)) = req.key_refs.iter().find(|(id, _)| *id == r.record_id) {
                         entry.key_ref = k.to_vec();
+                    }
+                    // S4.9 slice 1: a fresh record of a dedup PUT carries its fingerprint and its version's self-pin
+                    // (written by `dedup::publish_pins` in the same transaction), so it may later be a candidate
+                    if let Some(fp) = req.dedup.and_then(|d| d.fresh_fingerprint(&r.record_id)) {
+                        entry.fingerprint = fp.entry_bytes();
+                        entry.pin_count_hint = 1;
                     }
                     entry
                 },
@@ -2570,6 +2615,11 @@ async fn attempt<T: GuardedTxn + Send>(
     // record ID: the publication conflicts and nothing commits)
     for (k, v) in &set.owners {
         txn.put_if_revision(k, v, None)?;
+    }
+    // S4.9 slice 1: the dedup pins: each fresh record's self-pin, and each reused record's Staging pin converted to
+    // this version's Version pin under Guard::RecordLive (G9)
+    if let Some(rows) = req.dedup {
+        super::dedup::publish_pins(txn, rows, &version_key.generation, req.committed_at_ns).await?;
     }
     // S4.12 slice 1: each stripe's descriptor, expected absent (a fresh EcGroupId), next to its members' rows
     #[cfg(feature = "ec-provisional")]

@@ -324,6 +324,10 @@ pub(crate) struct Resolver {
     jobs: super::put_admit::ProcessingSlots,
     /// (S85) Opens a binding's product state store; `None` opens none (module doc).
     states: Option<Arc<dyn StateSource>>,
+    /// (S3.9 P3, `dev-failpoints` only) The SCC-armed failpoint registry every binding supervisor consults for
+    /// `ext.worker.kill` (module doc, "Failpoints"): the process's, or a test's own.
+    #[cfg(feature = "dev-failpoints")]
+    dev_faults: Arc<super::failpoint::DevFaults>,
 }
 
 impl Resolver {
@@ -350,7 +354,17 @@ impl Resolver {
             meters: None,
             jobs: super::put_admit::ProcessingSlots::default(),
             states: None,
+            #[cfg(feature = "dev-failpoints")]
+            dev_faults: super::failpoint::DevFaults::process(),
         }
+    }
+
+    /// (S3.9 P3) Binding supervisors consult `dev` instead of the process's registry (tests).
+    #[cfg(all(test, feature = "dev-failpoints"))]
+    #[must_use]
+    pub(crate) fn with_dev_faults(mut self, dev: Arc<super::failpoint::DevFaults>) -> Self {
+        self.dev_faults = dev;
+        self
     }
 
     /// (S85) Opens each `state.private` worker's binding state through `states` (module doc).
@@ -537,6 +551,19 @@ impl Resolver {
             }
         };
         let supervisor = WorkerSupervisor::new(DynLauncher(launcher));
+        // S3.9 P3 (dev-failpoints only): the SCC-armed `ext.worker.kill` entries for this binding's namespace and bucket
+        // act at its supervisor's call site; a binding read under no bucket (a preview worker) gets none
+        #[cfg(feature = "dev-failpoints")]
+        let supervisor = match b.bucket {
+            Some(bucket) => {
+                supervisor.with_fault_source(Arc::new(super::failpoint::BindingFaults::new(
+                    Arc::clone(&self.dev_faults),
+                    namespace,
+                    bucket,
+                )))
+            }
+            None => supervisor,
+        };
         // S3.4: the one producer storage built, on every binding supervisor (counted only with a charge)
         let supervisor = Arc::new(match &self.meters {
             Some(m) => supervisor.with_meters(Arc::clone(m)),

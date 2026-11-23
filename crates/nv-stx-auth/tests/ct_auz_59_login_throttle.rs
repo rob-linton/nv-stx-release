@@ -717,6 +717,92 @@ fn ct_auz_59_a_throttled_attempt_never_waits_for_a_hash_permit() {
     assert_eq!(bob_got.unwrap().unwrap().principal_id, principal(2));
 }
 
+/// CT-AUZ-04 deadline follow-up, on the queue (nv-stx7 items 2 and 3; XO). DENY: while both permits are held, logins
+/// whose permit deadline passes as they wait (the right password, a wrong one, an unknown name) each get the one
+/// deadline refusal at (not before) their deadline, from inside the queue, with no lookup, no Argon2id computation on
+/// their thread and nothing counted: the same source's later failures still have the whole pair window. PRESERVE: the
+/// queue is not wedged by the abandoned places: bob, queued behind them with the console's permit deadline, is served
+/// as soon as a holder finishes.
+#[test]
+fn ct_auz_59_a_login_whose_permit_deadline_passes_in_the_queue_is_refused_and_the_queue_moves() {
+    let a = Arc::new(auth());
+    let (tx, rx) = mpsc::channel();
+    *a.store().gate.lock().unwrap() = Some(rx);
+    let lim = Arc::new(AttemptLimiter::new().unwrap());
+    let t = Instant::now();
+    let spawn = |login: &'static str, secret: SecretBytes, by: Option<Instant>| {
+        let (a, lim) = (Arc::clone(&a), Arc::clone(&lim));
+        std::thread::spawn(move || {
+            let att = Attempt::account(key(login), b"src-S", LoginChannel::Remote).unwrap();
+            let computed = nv_stx_auth::local::argon2_computations_on_this_thread();
+            let o = match by {
+                None => a.login(&lim, &att, realm(), &name(login), &secret, &|| t),
+                Some(by) => a.login_by(&lim, &att, realm(), &name(login), &secret, &|| t, by),
+            };
+            let computed = nv_stx_auth::local::argon2_computations_on_this_thread() - computed;
+            (o.result, o.audit.len(), computed, Instant::now())
+        })
+    };
+    // two holders take both permits and block in lookup
+    let holders = [spawn("hold1", wrong(), None), spawn("hold2", wrong(), None)];
+    let start = Instant::now();
+    while a.store().lookups.load(Ordering::SeqCst) < 2 {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "harness: holders never started (NO DATA)"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let by = Instant::now() + Duration::from_millis(500);
+    let late: Vec<_> = [("alice", right()), ("alice", wrong()), ("nobody", right())]
+        .into_iter()
+        .map(|(login, secret)| spawn(login, secret, Some(by)))
+        .collect();
+    while a.hash_pool().stats().waiting < 3 {
+        assert!(
+            Instant::now() < by,
+            "harness: the late logins did not queue before their deadline (NO DATA)"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let bob = spawn(
+        "bob",
+        right(),
+        Some(nv_stx_auth::local::permit_deadline(
+            Instant::now() + Duration::from_secs(10),
+        )),
+    );
+    let refusal = LocalAccountAuthenticator::<Store>::deadline_refusal();
+    for l in late {
+        let (result, audit, computed, at) = l.join().unwrap();
+        assert_eq!(result.err(), Some(refusal));
+        assert_eq!((audit, computed), (0, 0));
+        assert!(at >= by, "refused before its deadline");
+    }
+    // nothing was looked up for them (the two holders only), and they left the queue: only bob waits
+    assert_eq!(a.store().lookups.load(Ordering::SeqCst), 2);
+    let s = a.hash_pool().stats();
+    assert_eq!((s.waiting, s.timed_out, s.taken), (1, 3, 2), "{s:?}");
+    tx.send(()).unwrap();
+    let (bob_got, _, bob_computed, _) = bob.join().unwrap();
+    assert_eq!(bob_got.unwrap().principal_id, principal(2));
+    assert_eq!(bob_computed, 1);
+    tx.send(()).unwrap();
+    for h in holders {
+        let _ = h.join().unwrap();
+    }
+    // the refusals counted nothing: src-S's pair window for alice still lets 5 failures through, the 6th backs off
+    let att = remote("alice", b"src-S");
+    for i in 1..=5 {
+        let o = a.login(&lim, &att, realm(), &name("alice"), &wrong(), &|| t);
+        assert_eq!(o.result, Err(AuthError::LoginFailed), "failure {i}");
+    }
+    let o = a.login(&lim, &att, realm(), &name("alice"), &right(), &|| t);
+    assert_eq!(o.result, Err(AuthError::RateLimited { retry_after_s: 1 }));
+    let end = a.hash_pool().stats();
+    assert_eq!((end.in_flight, end.waiting), (0, 0), "{end:?}");
+}
+
 #[test]
 fn ct_auz_59_a_local_socket_attempt_is_served_before_queued_remote_ones() {
     let a = Arc::new(auth());

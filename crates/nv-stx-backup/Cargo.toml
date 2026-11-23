@@ -29,6 +29,9 @@ aws-lc-rs = { workspace = true }
 nv-stx-locks = { workspace = true }
 # S4.18 T4-3c: a refused restore handle logs its cause at debug (SEAM-18; never a subscriber in a library).
 tracing = { workspace = true }
+# S4.18 T4-3f: a staged ObjectGroup `0xE7` row's grouped family is read by SEAM-03's own key validation
+# (`families::validate_key`, INV-MD-06: keys are parsed only by nv-stx-metadata); listed L2 edge (SEAM-01 §3.3).
+nv-stx-metadata = { workspace = true }
 
 [package.metadata.nv-stx]
 seams-owned    = ["SEAM-24"]

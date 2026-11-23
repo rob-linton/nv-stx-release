@@ -346,6 +346,9 @@ pub(crate) struct Reclaimer {
     /// (S3.9 slice 5b) Whether this process runs the `job.requested` feed ([`Reclaimer::hold_requested`]): only then is
     /// its consumer one of the trim's holders ([`Reclaimer::held_consumers`]).
     requested_held: core::sync::atomic::AtomicBool,
+    /// S4.32 S4e-3 (SEAM-04 OD-PF-14 (b)): a pass's scrub sample named an erasure-coded stripe and this reclaimer has no
+    /// parity coder, so its members are neither scrubbed nor repaired ([`Reclaimer::uncoded_stripes_seen`]); ERROR once.
+    uncoded_stripes: core::sync::atomic::AtomicBool,
     /// S4.4 task 5b: where a rebalance may move data, and the bytes one pass may move ([`Reclaimer::set_rebalance`]);
     /// none, no rebalance.
     rebalance: std::sync::OnceLock<(Arc<dyn Rebalance>, u64)>,
@@ -534,6 +537,30 @@ impl Reclaimer {
             open_holds: Mutex::new(HashMap::new()),
             open_hold: Mutex::new(SCRUB_OPEN_HOLD),
             requested_held: core::sync::atomic::AtomicBool::new(false),
+            uncoded_stripes: core::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// S4.32 S4e-3 (SEAM-04 OD-PF-14 (b)): whether a pass found an erasure-coded stripe on this node with no parity coder
+    /// to scrub or repair it (set by [`Self::run_once`]; never cleared).
+    pub(crate) fn uncoded_stripes_seen(&self) -> bool {
+        self.uncoded_stripes
+            .load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Records [`Self::uncoded_stripes_seen`], at ERROR the first time: the node holds stripes it cannot repair.
+    fn uncoded_stripes(&self, stripes: usize) {
+        if !self
+            .uncoded_stripes
+            .swap(true, core::sync::atomic::Ordering::AcqRel)
+        {
+            tracing::error!(
+                stripes,
+                key = crate::ec::EC_PROVIDER_KEY,
+                "exec: this node holds erasure-coded stripes and loaded no parity coder: their members are not \
+                 scrubbed or repaired and a lost member fails its read; set [ec_provider] (the CP-012 library) to \
+                 decode them (SEAM-04 OD-PF-14 (b))"
+            );
         }
     }
 
@@ -1617,6 +1644,10 @@ impl Reclaimer {
                             }
                         }
                     }
+                } else if !plan.scrub.is_empty() && self.coder.get().is_none() {
+                    // SEAM-04 OD-PF-14: ruling (b), stripes on this node and no decoder is never silent (ERROR once);
+                    // nothing is rebuilt without one
+                    self.uncoded_stripes(plan.scrub.len());
                 }
                 // S4.12b M3: a seeded namespace is scrubbed only
                 if scrub_only {

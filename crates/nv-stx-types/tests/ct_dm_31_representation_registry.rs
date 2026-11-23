@@ -16,8 +16,14 @@ fn hex(s: &str) -> u16 {
     u16::from_str_radix(s.trim_start_matches("0x"), 16).unwrap()
 }
 
+/// The rows the XO number register's grant of 22 November 2026 (S4.9 slice 1) made of the reserved `0x05xx, 0x06xx`
+/// row: protection schemes 0x0500-0x05FF, `nvstx-cp009-fp-v1` 0x0601, fingerprint algorithms 0x0602-0x06FF (0x0600
+/// unused). The daily docs PR writes them into §3.11; until it does, a combined `xx` row in the document stands for
+/// exactly these (an order-free carve-out: either document state must equal the registry).
+const GRANTED_05_06: [(u16, u16); 3] = [(0x0500, 0x05FF), (0x0601, 0x0601), (0x0602, 0x06FF)];
+
 /// `(from, to)` of every §3.11 table row, the `0x0204-0x027F / 0x0280-0x02FF` row split in two and `0x05xx, 0x06xx`
-/// read as 0x0500-0x06FF.
+/// read as [`GRANTED_05_06`].
 fn table_ranges() -> Vec<(u16, u16)> {
     let start = SEAM02.find("### 3.11 ").unwrap();
     let end = start + SEAM02[start..].find("### 3.12 ").unwrap();
@@ -28,7 +34,7 @@ fn table_ranges() -> Vec<(u16, u16)> {
             continue;
         }
         if c[1].contains("xx") {
-            out.push((0x0500, 0x06FF));
+            out.extend(GRANTED_05_06);
             continue;
         }
         for part in c[1].split(" / ") {

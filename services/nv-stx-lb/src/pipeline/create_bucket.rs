@@ -241,6 +241,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             grant_id: Vec::new(),
             object_lock_enabled,
             expected_generation: 0,
+            grant_delete: false,
         };
         exec.bucket(&eh, parts, target).await.map_err(exec_err)?;
         Ok(self.adapter.render_success(
@@ -278,6 +279,8 @@ impl<C: MonotonicClock> Pipeline<C> {
     ) -> Result<S3Response, S3Error> {
         // a create's grant argument and a revoke's (WP-D2-05 task 2 PR-2); empty for every other write
         let (mut release_digest, mut grant_id) = (Vec::new(), Vec::new());
+        // S4.25: whether a create's grant also names nvstx:mutation.delete; false for every other write
+        let mut grant_delete = false;
         // the limits generation a PutBucketLimits' If-Match named (SEAM-21 slice 1); 0 for every other write
         let mut expected_generation = 0;
         // `Err`: rendered from what storage answered (a minted grant, a limits view or a limits generation)
@@ -328,8 +331,12 @@ impl<C: MonotonicClock> Pipeline<C> {
                 Err(FromDone::LockConfig),
             ),
             // WP-D2-05 task 2 PR-2: the release digest CP-021 read; storage mints the grant ID
-            BucketWrite::CreateGrant(digest) => {
+            BucketWrite::CreateGrant {
+                digest,
+                allow_delete,
+            } => {
                 release_digest = digest.to_vec();
+                grant_delete = allow_delete;
                 (
                     cap_op::CREATE_DESTINATION_GRANT,
                     BUCKET_OPERATION_CREATE_GRANT,
@@ -440,6 +447,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             grant_id,
             object_lock_enabled: false,
             expected_generation,
+            grant_delete,
         };
         let done = exec.bucket(&eh, parts, target).await.map_err(exec_err)?;
         // WP-D2-05 task 2 PR-2: storage's minted grant is present exactly for a create (SEAM-08 BucketDone.grant_id);
@@ -711,7 +719,12 @@ pub(super) enum BucketWrite {
     /// GetObjectLockConfiguration (S4.6 Object Lock slice 2).
     GetLockConfig,
     /// CreateDestinationGrant (WP-D2-05 task 2 PR-2) of the release digest CP-021's head check read.
-    CreateGrant([u8; 32]),
+    CreateGrant {
+        /// The extension release digest.
+        digest: [u8; 32],
+        /// (S4.25) `x-nv-stx-grant-actions: mutation.delete`: the grant also names `nvstx:mutation.delete`.
+        allow_delete: bool,
+    },
     /// RevokeDestinationGrant (WP-D2-05 task 2 PR-2) of the grant CP-021's head check parsed.
     RevokeGrant(nv_stx_types::id::DestinationGrantId),
     /// GetBucketLimits (SEAM-21 slice 1): storage reads the document and renders the view.

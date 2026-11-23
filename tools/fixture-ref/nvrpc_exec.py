@@ -45,6 +45,8 @@ Output: one case per line, tab-separated: name, message, body hex, verdict.
   generation; Inconsistent for expected_none = false).
   S3 If-None-Match (feature bit 26 exec.put-if-none-match) adds PutTarget field 11 and CompleteTarget field 9
   if_none_match_any: three ok cases (a PUT, a pinned PUT, a Complete), each byte-identical to before when false.
+  S4.25 adds BucketTarget field 9 grant_delete (CREATE_GRANT only): one ok grant create and one refusal (Unexpected on a
+  DeleteBucket).
 Regenerate: python3 -I tools/fixture-ref/nvrpc_exec.py schemas/rpc/v1/fixtures/exec.v1/cases.tsv
 Check:      python3 -I tools/fixture-ref/nvrpc_exec.py --check schemas/rpc/v1/fixtures/exec.v1/cases.tsv
 """
@@ -402,10 +404,11 @@ def principal_target(op=1):
 BUCKET_OP_CREATE, BUCKET_OP_DELETE = struct.pack(">H", 2), struct.pack(">H", 3)  # CreateBucket / DeleteBucket
 
 
-def bucket_target(op, name=b"", bucket=b"", document=b"", lock=False):
-    # BucketTarget: op 1 (1 CREATE, 2 DELETE, 11 GET_LOCK_CONFIG), name 2, bucket 3, document 4, object_lock_enabled 8
-    # (field 7 is SEAM-21's expected_generation)
-    return target(9, u(1, op) + b(2, name) + b(3, bucket) + b(4, document) + u(8, lock))
+def bucket_target(op, name=b"", bucket=b"", document=b"", lock=False, release=b"", grant_delete=False):
+    # BucketTarget: op 1 (1 CREATE, 2 DELETE, 6 CREATE_GRANT, 11 GET_LOCK_CONFIG), name 2, bucket 3, document 4,
+    # release_digest 5, object_lock_enabled 8, grant_delete 9 (S4.25) (field 7 is SEAM-21's expected_generation)
+    return target(9, u(1, op) + b(2, name) + b(3, bucket) + b(4, document) + b(5, release) + u(8, lock)
+                  + u(9, grant_delete))
 
 
 def principal_done(principal=bytes([0x61] * 16), akid=AKID, secret=bytes([0x5E] * 30), commit=bytes([0x7C] * 16)):
@@ -710,6 +713,14 @@ def cases():
          envelope(18, dispatch(tgt=bucket_target(2, bucket=BUCKET, lock=True), op=BUCKET_OP_DELETE)), "Unexpected"),
         ("dispatch-bucket-get-lock-config-lock-enabled", "envelope",
          envelope(18, dispatch(tgt=bucket_target(11, bucket=BUCKET, lock=True), op=struct.pack(">H", 41))),
+         "Unexpected"),
+        # S4.25: BucketTarget field 9 `grant_delete`, a CREATE_GRANT-only flag (the grant also names
+        # nvstx:mutation.delete); the Dispatch's op is S3OperationId 56 (CreateDestinationGrant), 3 (DeleteBucket)
+        ("dispatch-bucket-create-grant-delete", "envelope",
+         envelope(18, dispatch(tgt=bucket_target(6, bucket=BUCKET, release=bytes([0xD1] * 32), grant_delete=True),
+                               op=struct.pack(">H", 56))), "ok"),
+        ("dispatch-bucket-delete-grant-delete", "envelope",
+         envelope(18, dispatch(tgt=bucket_target(2, bucket=BUCKET, grant_delete=True), op=BUCKET_OP_DELETE)),
          "Unexpected"),
     ]
     c += meta_cases()

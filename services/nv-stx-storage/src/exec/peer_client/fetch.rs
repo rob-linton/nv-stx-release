@@ -18,7 +18,7 @@
 //!   INV-AUZ-31). The holder verifies the token and its own RecordOwner row before it reads a byte (S2f), so a member of
 //!   another namespace or another object generation is never returned.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use nv_stx_auth::capability::SessionCapKey;
 use nv_stx_errors::{ErrorCode, err};
@@ -43,7 +43,7 @@ use nv_stx_types::id::{InternalGenerationId, NodeId, RecordId};
 use super::{CallError, PeerScope, envelope, sha256};
 
 /// S4f PILOT [PROPOSED]: the budget of one fetch exchange (the REQUEST, and each grant or release), as the slot deadline's
-/// fixed part (design §3.7 step 1: 2 s). A constant until the GET's own deadline is carried here (S5e).
+/// fixed part (design §3.7 step 1: 2 s). (S5e) Each exchange is also cut to what is left of the GET's own deadline.
 pub(crate) const FETCH_EXCHANGE_MS: u64 = 2_000;
 
 /// What the holder answered one coordinator `StreamEvent` of a fetch (the holder's `FetchStep`, as the wire carries it).
@@ -86,15 +86,30 @@ pub(crate) trait FetchCall {
     ) -> Result<FetchReply, CallError>;
 }
 
-/// The coordinator's fetch sessions, one per holder node.
+/// The coordinator's fetch sessions to its holder nodes. (S4.32 S5e, S4f review M1) A fetch TAKES its session out of
+/// the connector and holds it alone for the whole exchange, with no lock held, then gives it back: the connector's lock
+/// is held only to take or return a session, never across I/O, so a slow holder delays no fetch from another holder.
 pub(crate) trait FetchConnector {
-    /// The Ready session to `node`, opened if needed.
+    /// A Ready session to `node`, opened if needed, taken out of the connector for one fetch. A second fetch to the
+    /// same holder while one is out gets its own session (or the dial's error).
     ///
     /// # Errors
     /// [`CallError::OwnNode`] for the coordinator's own node; [`CallError::Unreachable`] when it cannot be opened.
-    fn fetch_session(&mut self, node: NodeId) -> Result<&mut dyn FetchCall, CallError>;
-    /// Forgets the session to `node` (after a failed fetch), so the next use dials again.
+    fn take_session(&mut self, node: NodeId) -> Result<Box<dyn FetchCall + Send>, CallError>;
+    /// Returns a session [`Self::take_session`] gave out, after a fetch that left it usable.
+    fn give_back(&mut self, node: NodeId, call: Box<dyn FetchCall + Send>);
+    /// Forgets the session to `node` (after a failed fetch; its taken session is dropped, not given back), so the
+    /// next use dials again.
     fn drop_session(&mut self, node: &NodeId);
+}
+
+/// (S4.32 S5e, S4f review M2) One exchange's budget: `exchange_ms`, cut to what is left of `until` (the GET's own
+/// deadline); 0 when it has passed, and then nothing is sent.
+fn step_ms(exchange_ms: u64, until: nv_stx_errors::Deadline) -> u64 {
+    let left = until
+        .remaining(std::time::Instant::now())
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    exchange_ms.min(left)
 }
 
 /// One record fetched: its descriptor and its stored bytes, whole.
@@ -136,7 +151,9 @@ fn refusal(r: &proto::ResponseEnvelope) -> FetchError {
 }
 
 /// One fetch on `call`: `env` (a PEER `FetchSource` naming `asked`, in order) and its windows, every check of the module
-/// doc made; each record's descriptor and stored bytes, in request order.
+/// doc made; each record's descriptor and stored bytes, in request order. Each exchange (the REQUEST, each grant and
+/// each release) has `exchange_ms`, cut to what is left of `until` (S4.32 S5e: the GET's own deadline); once that has
+/// passed nothing more is sent and the fetch fails as a deadline.
 ///
 /// # Errors
 /// [`FetchError`] for every outcome that is not every asked record, whole and checked; no bytes are returned then.
@@ -144,8 +161,13 @@ pub(crate) fn fetch_records(
     call: &mut dyn FetchCall,
     env: &proto::Envelope,
     asked: &[[u8; 16]],
-    deadline_ms: u64,
+    exchange_ms: u64,
+    until: nv_stx_errors::Deadline,
 ) -> Result<Vec<Fetched>, FetchError> {
+    let budget = || match step_ms(exchange_ms, until) {
+        0 => Err(FetchError::Call(CallError::Deadline)),
+        ms => Ok(ms),
+    };
     let bad = |why: &'static str| {
         tracing::warn!(
             why,
@@ -153,9 +175,7 @@ pub(crate) fn fetch_records(
         );
         FetchError::BadAnswer(why)
     };
-    let r = call
-        .open_fetch(env, deadline_ms)
-        .map_err(FetchError::Call)?;
+    let r = call.open_fetch(env, budget()?).map_err(FetchError::Call)?;
     let acc = match r.body {
         Some(Resp::FetchAccepted(ref a)) if r.status == RpcStatus::Ok.to_wire() => a.clone(),
         _ if r.status != RpcStatus::Ok.to_wire() => return Err(refusal(&r)),
@@ -199,7 +219,7 @@ pub(crate) fn fetch_records(
             })),
         };
         let events = match call
-            .exchange(&grant, false, deadline_ms)
+            .exchange(&grant, false, budget()?)
             .map_err(FetchError::Call)?
         {
             FetchReply::Events { events, end: false } if !events.is_empty() => events,
@@ -254,7 +274,7 @@ pub(crate) fn fetch_records(
                 )),
             };
             match call
-                .exchange(&rel, last, deadline_ms)
+                .exchange(&rel, last, budget()?)
                 .map_err(FetchError::Call)?
             {
                 FetchReply::Events { events, end: false } if events.is_empty() && !last => {}
@@ -311,17 +331,28 @@ pub(crate) type FetchMinter = dyn Fn(&FetchMint<'_>) -> Option<Vec<u8>> + Send +
 /// context's type is never aliased: SEAM-01 INV-WS-40 checks its kernel-only constructors by name).
 pub(crate) struct FetchScopeOf(pub(crate) Box<dyn Fn(&RequestContext) -> PeerScope + Send + Sync>);
 
-/// The GET engine's [`MemberFetcher`] over a [`FetchConnector`]: one member per fetch, one fetch at a time.
+/// The GET engine's [`MemberFetcher`] over a [`FetchConnector`]: one member per fetch.
+///
+/// (S4.32 S5e, S4f review M1) A fetch's blocking C4 exchange runs on the runtime's blocking threads
+/// (`tokio::task::spawn_blocking`), never on the worker thread that polls the GET, and its session is taken out of the
+/// connector for the exchange ([`FetchConnector::take_session`]), so no `std::sync` lock is held across I/O and a slow
+/// holder holds up neither another GET nor a fetch from another holder.
 pub(crate) struct PeerMemberFetcher<C> {
+    shared: Arc<Shared<C>>,
+}
+
+struct Shared<C> {
     me: NodeId,
     conn: Mutex<C>,
     /// The placement generation every holder is resolved under (S4e's `PieceScope` reading; per holder in S5e).
     read_generation: u64,
     scope_of: FetchScopeOf,
     mint: Box<FetchMinter>,
+    /// One exchange's budget before the GET's own deadline cuts it ([`FETCH_EXCHANGE_MS`]).
+    exchange_ms: u64,
 }
 
-impl<C: FetchConnector + Send> PeerMemberFetcher<C> {
+impl<C: FetchConnector + Send + 'static> PeerMemberFetcher<C> {
     /// A fetcher of node `me` over `conn`.
     pub(crate) fn new(
         me: NodeId,
@@ -330,12 +361,51 @@ impl<C: FetchConnector + Send> PeerMemberFetcher<C> {
         scope_of: FetchScopeOf,
         mint: Box<FetchMinter>,
     ) -> Self {
+        Self::with_exchange_ms(me, conn, read_generation, scope_of, mint, FETCH_EXCHANGE_MS)
+    }
+
+    /// [`Self::new`] with one exchange's budget `exchange_ms` in place of [`FETCH_EXCHANGE_MS`].
+    pub(crate) fn with_exchange_ms(
+        me: NodeId,
+        conn: C,
+        read_generation: u64,
+        scope_of: FetchScopeOf,
+        mint: Box<FetchMinter>,
+        exchange_ms: u64,
+    ) -> Self {
         Self {
-            me,
-            conn: Mutex::new(conn),
-            read_generation,
-            scope_of,
-            mint,
+            shared: Arc::new(Shared {
+                me,
+                conn: Mutex::new(conn),
+                read_generation,
+                scope_of,
+                mint,
+                exchange_ms,
+            }),
+        }
+    }
+}
+
+impl<C: FetchConnector> Shared<C> {
+    /// Takes the session to `node` out of the connector (the lock is held for that only).
+    fn take(&self, node: NodeId) -> Result<Box<dyn FetchCall + Send>, FetchError> {
+        self.conn
+            .lock()
+            .map_err(|_| FetchError::BadAnswer("fetcher lock"))?
+            .take_session(node)
+            .map_err(FetchError::Call)
+    }
+
+    /// Ends a fetch on `call`: a session still usable (the fetch succeeded, or the holder refused it cleanly) goes
+    /// back to the connector; any other is dropped and forgotten.
+    fn end(&self, node: NodeId, call: Box<dyn FetchCall + Send>, usable: bool) {
+        if let Ok(mut conn) = self.conn.lock() {
+            if usable {
+                conn.give_back(node, call);
+            } else {
+                drop(call);
+                conn.drop_session(&node);
+            }
         }
     }
 
@@ -345,11 +415,26 @@ impl<C: FetchConnector + Send> PeerMemberFetcher<C> {
         generation: &InternalGenerationId,
         m: &MemberFetch,
     ) -> Result<FetchedMember, FetchError> {
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|_| FetchError::BadAnswer("fetcher lock"))?;
-        let call = conn.fetch_session(m.node).map_err(FetchError::Call)?;
+        // S4.32 S5e (S4f review M2): the fetch's budget respects the GET's own deadline; past it nothing is sent
+        let until = ctx.deadline();
+        if step_ms(self.exchange_ms, until) == 0 {
+            return Err(FetchError::Call(CallError::Deadline));
+        }
+        let mut call = self.take(m.node)?;
+        let out = self.fetch_on(&mut *call, ctx, generation, m, until);
+        let usable = matches!(out, Ok(_) | Err(FetchError::Refused(..)));
+        self.end(m.node, call, usable);
+        out
+    }
+
+    fn fetch_on(
+        &self,
+        call: &mut dyn FetchCall,
+        ctx: &RequestContext,
+        generation: &InternalGenerationId,
+        m: &MemberFetch,
+        until: nv_stx_errors::Deadline,
+    ) -> Result<FetchedMember, FetchError> {
         // the fetch is answered only by the node dialled (its verified admission, SEAM-08 §3.4), never another
         if call.peer_node() != m.node {
             return Err(FetchError::Call(CallError::Unreachable));
@@ -370,10 +455,12 @@ impl<C: FetchConnector + Send> PeerMemberFetcher<C> {
         let own = ctx.scope();
         scope.tenant = *own.tenant.as_bytes();
         scope.namespace = *own.namespace.as_bytes();
+        // SEAM-08 INV-RPC-27: the envelope's relative budget is what the fetch may still spend, never a wall-clock time
+        let budget_ms = step_ms(self.exchange_ms, until).max(1);
         let mut env = envelope(
             &scope,
             method::FETCH_SOURCE,
-            FETCH_EXCHANGE_MS,
+            budget_ms,
             Req::FetchSource(pp::FetchSource {
                 purpose: purpose::READ,
                 read_generation: self.read_generation,
@@ -390,16 +477,13 @@ impl<C: FetchConnector + Send> PeerMemberFetcher<C> {
         if let Some(ids) = env.ids.as_mut() {
             ids.commit_id.clear();
         }
-        let got = fetch_records(call, &env, &[*m.record_id.as_bytes()], FETCH_EXCHANGE_MS);
-        let got = match got {
-            Ok(g) => g,
-            Err(e) => {
-                if matches!(e, FetchError::Call(_)) {
-                    conn.drop_session(&m.node);
-                }
-                return Err(e);
-            }
-        };
+        let got = fetch_records(
+            call,
+            &env,
+            &[*m.record_id.as_bytes()],
+            self.exchange_ms,
+            until,
+        )?;
         let [one] =
             <[Fetched; 1]>::try_from(got).map_err(|_| FetchError::BadAnswer("not one record"))?;
         if u64::try_from(one.payload.len()).ok() != Some(m.span) {
@@ -427,9 +511,9 @@ impl<C: FetchConnector + Send> PeerMemberFetcher<C> {
     }
 }
 
-impl<C: FetchConnector + Send> MemberFetcher for PeerMemberFetcher<C> {
+impl<C: FetchConnector + Send + 'static> MemberFetcher for PeerMemberFetcher<C> {
     fn is_self(&self, node: &NodeId) -> bool {
-        *node == self.me
+        *node == self.shared.me
     }
 
     fn fetch<'a>(
@@ -438,14 +522,90 @@ impl<C: FetchConnector + Send> MemberFetcher for PeerMemberFetcher<C> {
         generation: &'a InternalGenerationId,
         member: &'a MemberFetch,
     ) -> FetchFuture<'a> {
-        let out = self.fetch_now(ctx, generation, member).map_err(|e| {
+        let (shared, ctx, generation, member) =
+            (Arc::clone(&self.shared), ctx.clone(), *generation, *member);
+        let refused = move |e: FetchError| {
             tracing::warn!(
                 holder = ?member.node,
                 error = ?e,
                 "C4 fetch of a stripe member failed; the GET decodes it from the stripe or ends"
             );
             FetchRefused(e.code())
-        });
-        Box::pin(std::future::ready(out))
+        };
+        // S4.32 S5e (S4f review M1): the blocking exchange runs on a blocking thread, never on the worker polling the
+        // GET; nothing is run at all until the future is polled
+        Box::pin(async move {
+            let run = move || shared.fetch_now(&ctx, &generation, &member);
+            let out = match tokio::runtime::Handle::try_current() {
+                Ok(h) => h
+                    .spawn_blocking(run)
+                    .await
+                    .unwrap_or(Err(FetchError::BadAnswer(
+                        "the fetch's blocking task ended",
+                    ))),
+                // no runtime (a caller outside tokio): its own thread is the only one to block
+                Err(_) => run(),
+            };
+            out.map_err(refused)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+
+    use std::time::{Duration, Instant};
+
+    use nv_stx_errors::Deadline;
+
+    use super::*;
+
+    /// A session that must not be used: every call panics.
+    struct NeverCalled;
+
+    impl FetchCall for NeverCalled {
+        fn peer_node(&self) -> NodeId {
+            panic!("not asked")
+        }
+        fn cap_key(&self) -> &SessionCapKey {
+            panic!("not asked")
+        }
+        fn open_fetch(
+            &mut self,
+            _: &proto::Envelope,
+            _: u64,
+        ) -> Result<proto::ResponseEnvelope, CallError> {
+            panic!("a REQUEST sent past the GET's deadline")
+        }
+        fn exchange(
+            &mut self,
+            _: &px::StreamEvent,
+            _: bool,
+            _: u64,
+        ) -> Result<FetchReply, CallError> {
+            panic!("an exchange past the GET's deadline")
+        }
+    }
+
+    /// S4.32 S5e, must-fix 4 (S4f review M2), the deadline half: each exchange's budget is [`FETCH_EXCHANGE_MS`] cut to
+    /// what is left of the GET's own deadline; past that deadline a fetch sends nothing and fails as a deadline.
+    #[test]
+    fn s432_s5e_m4_the_fetch_budget_respects_the_gets_deadline() {
+        let now = Instant::now();
+        let gone = Deadline::after(now, Duration::ZERO);
+        assert_eq!(step_ms(FETCH_EXCHANGE_MS, gone), 0);
+        let short = step_ms(
+            FETCH_EXCHANGE_MS,
+            Deadline::after(now, Duration::from_millis(300)),
+        );
+        assert!(short > 0 && short <= 300, "{short}");
+        let long = Deadline::after(now, Duration::from_secs(60));
+        assert_eq!(step_ms(FETCH_EXCHANGE_MS, long), FETCH_EXCHANGE_MS);
+        let env = proto::Envelope::default();
+        assert_eq!(
+            fetch_records(&mut NeverCalled, &env, &[[1; 16]], FETCH_EXCHANGE_MS, gone).unwrap_err(),
+            FetchError::Call(CallError::Deadline)
+        );
     }
 }

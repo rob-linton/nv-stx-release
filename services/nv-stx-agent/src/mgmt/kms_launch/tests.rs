@@ -150,6 +150,9 @@ impl UnitState for StubUnits {
     fn active(&self, _: &str) -> Option<bool> {
         *self.0.lock().unwrap()
     }
+    fn account_installed(&self, _: nv_stx_types::topology::ServiceRole) -> bool {
+        true
+    }
 }
 
 /// The stub helper queue: answers from `answers` in order (`Executed` once they run out), records each request with
@@ -900,14 +903,17 @@ fn s16_a_new_release_without_a_new_apply_installs_the_next_effective_generation(
     ));
     let cfg = applied_config(&d.0, Some(body));
     let dir = cfg.services_root.join("kms");
-    assert_eq!(cfg.install("kms", &A), Ok(Installed::Generation(1)));
     assert_eq!(
-        cfg.install("kms", &A),
+        cfg.install("kms", &A, &serde_json::Map::new()),
+        Ok(Installed::Generation(1))
+    );
+    assert_eq!(
+        cfg.install("kms", &A, &serde_json::Map::new()),
         Ok(Installed::Generation(1)),
         "unchanged"
     );
     assert_eq!(
-        cfg.install("kms", &B),
+        cfg.install("kms", &B, &serde_json::Map::new()),
         Ok(Installed::Generation(2)),
         "new release"
     );
@@ -921,9 +927,15 @@ fn s16_a_new_release_without_a_new_apply_installs_the_next_effective_generation(
             .unwrap()
             .release;
     assert_eq!(release, "b2".repeat(32));
-    assert_eq!(cfg.install("kms", &B), Ok(Installed::Generation(2)));
+    assert_eq!(
+        cfg.install("kms", &B, &serde_json::Map::new()),
+        Ok(Installed::Generation(2))
+    );
     // back to release A is a new rendered change too: generation 3, never a return to 1
-    assert_eq!(cfg.install("kms", &A), Ok(Installed::Generation(3)));
+    assert_eq!(
+        cfg.install("kms", &A, &serde_json::Map::new()),
+        Ok(Installed::Generation(3))
+    );
 }
 
 /// S1.6 part 3. DENY: the role directory is missing (packaging did not create it), so the configuration cannot be

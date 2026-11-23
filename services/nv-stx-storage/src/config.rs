@@ -285,8 +285,8 @@ pub(crate) struct Values {
     #[serde(default)]
     rebalance: RebalanceValues,
     /// S4.12 slice 2 ([`crate::ec::EC_PROVIDER_KEY`]): the CP-012 provider library `ec_layout` codes with, loaded through
-    /// the provider C ABI and pinned by its sha256. Only a `data-path` build accepts it; it is refused without
-    /// `ec_layout` (the library is loaded only when the EC profile is selected).
+    /// the provider C ABI and pinned by its sha256. Only a `data-path` build accepts it. Without `ec_layout` it is the
+    /// read/repair-only decoder of the stripes the node holds (S4.32 S4e-3, SEAM-04 OD-PF-14 (b)).
     #[cfg(feature = "data-path")]
     #[serde(default)]
     ec_provider: Option<EcProviderValues>,
@@ -313,6 +313,26 @@ pub(crate) struct Values {
     #[cfg(feature = "bed-config-source")]
     #[serde(default)]
     metering: Option<MeteringValues>,
+    /// S4.32 S5 ([`STORAGE_PEERS_KEY`]): this node's C4 storage peers, each a node id and its `storage.rpc` address. Only
+    /// a bed build (`bed-config-source`) accepts it (every other build: unknown key, exit 78); absent or empty opens
+    /// nothing (no inbound C4 target, no dialler).
+    // S4.32 INTERIM: removed by S5b (peer addresses derived from 0x22 Active members)
+    #[cfg(feature = "bed-config-source")]
+    #[serde(default)]
+    storage_peers: Vec<StoragePeerValues>,
+    /// S4.32 S5 part 3 ([`SERVER_KEY`]): this node's own server label, the bed's `servers[]` binding with each
+    /// `[[storage_peers]]` entry's `server`. Only a bed build (`bed-config-source`) accepts it (every other build:
+    /// unknown key, exit 78); absent everywhere, no server binding exists and every PUT takes case U.
+    // S4.32 INTERIM: removed by S5b (the server binding comes from the 0x22 member field `server`)
+    #[cfg(feature = "bed-config-source")]
+    #[serde(default)]
+    server: Option<String>,
+    /// S6.23 slice G (H5; [`ONE_SYNC_CROSS_SERVER_GATE_KEY`]): `[one_sync]`, the bed's opener of the S6.26
+    /// cross-server one-sync gate. Only a bed build (`bed-config-source`) accepts it (every other build: unknown key,
+    /// exit 78), so a product build has no way to open the gate.
+    #[cfg(feature = "bed-config-source")]
+    #[serde(default)]
+    one_sync: OneSyncValues,
     /// S6.23 C1 ([`MEMBERSHIP_LEASE_TTL_KEY`], [`MEMBERSHIP_LEASE_RENEW_KEY`]; lane nv-stx3's ruled exception to "no
     /// new config keys", 15 November 2026): `[membership]`, the writer lease's timing, which only a bed build
     /// (`bed-config-source`) accepts; absent keys take the defaults (20 000 and 5 000 ms). S6.23 L1 (the XO's ruling Q2,
@@ -583,6 +603,140 @@ struct MeteringValues {
 /// The key of the plugin-work producer assignment (S3.4 T7 follow-up M1).
 #[cfg(feature = "bed-config-source")]
 pub(crate) const METERING_KEY: &str = "metering";
+/// S4.32 S5: the bed's C4 storage peers (`[[storage_peers]]`, each `node` and `addr`).
+// S4.32 INTERIM: removed by S5b (peer addresses derived from 0x22 Active members)
+#[cfg(feature = "bed-config-source")]
+pub(crate) const STORAGE_PEERS_KEY: &str = "storage_peers";
+
+/// One `[[storage_peers]]` entry as written.
+// S4.32 INTERIM: removed by S5b (peer addresses derived from 0x22 Active members)
+#[cfg(feature = "bed-config-source")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoragePeerValues {
+    /// The peer's 16-byte NodeId, 32 hex digits.
+    node: String,
+    /// Its `storage.rpc` (SEAM-12 0x0020) address, `tcp://ip:port`.
+    addr: String,
+    /// (S4.32 S5 part 3) Its server label ([`SERVER_KEY`]); all entries and the node's own `server` carry one, or
+    /// none does.
+    #[serde(default)]
+    server: Option<String>,
+}
+
+/// One C4 storage peer (S4.32 S5): the node the dialler holds the session to (its verified admission decision must
+/// name it) and the `storage.rpc` address its directory row grants egress to.
+// S4.32 INTERIM: removed by S5b (peer addresses derived from 0x22 Active members)
+#[cfg(feature = "bed-config-source")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StoragePeer {
+    pub(crate) node: nv_stx_types::id::NodeId,
+    pub(crate) addr: std::net::SocketAddr,
+    /// (S4.32 S5 part 3) Its server, from its `server` label ([`server_of_label`]); `None` when the bed binds none.
+    pub(crate) server: Option<nv_stx_types::id::ServerId>,
+}
+
+/// S4.32 S5 part 3: the bed's server binding key, the node's own `server` and each `[[storage_peers]]` entry's.
+// S4.32 INTERIM: removed by S5b (the server binding comes from the 0x22 member field `server`)
+#[cfg(feature = "bed-config-source")]
+pub(crate) const SERVER_KEY: &str = "server";
+
+/// The longest server label.
+#[cfg(feature = "bed-config-source")]
+const MAX_SERVER_LABEL: usize = 64;
+
+/// S4.32 S5 part 3: the `ServerId` a bed server label names: the first 16 bytes of SHA-256 over a fixed domain and the
+/// label, so every node of the bed derives the same id from the same label. `None` for a label that is empty, longer
+/// than 64 bytes or holds a byte outside `[A-Za-z0-9._-]`.
+// S4.32 INTERIM: removed by S5b (the server binding comes from the 0x22 member field `server`)
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn server_of_label(label: &str) -> Option<nv_stx_types::id::ServerId> {
+    let ok = (1..=MAX_SERVER_LABEL).contains(&label.len())
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if !ok {
+        return None;
+    }
+    let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+    ctx.update(b"nv-stx/s432-bed-server-label/v1\0");
+    ctx.update(label.as_bytes());
+    let d = ctx.finish();
+    let b = <[u8; 16]>::try_from(d.as_ref().get(..16)?).ok()?;
+    nv_stx_types::id::ServerId::from_bytes(b).ok()
+}
+
+/// S4.32 S5 part 3: the node's own server (its `server` label) and each peer's: every one labelled, or none (no
+/// binding, case U). A label on some but not all is refused (exit 78), so a bed never runs half bound.
+// S4.32 INTERIM: removed by S5b (the server binding comes from the 0x22 member field `server`)
+#[cfg(feature = "bed-config-source")]
+fn bed_server(
+    own: Option<&str>,
+    peers: &[StoragePeerValues],
+) -> Result<Option<nv_stx_types::id::ServerId>, StorageConfigError> {
+    let labelled = peers.iter().filter(|p| p.server.is_some()).count();
+    match own {
+        None if labelled == 0 => Ok(None),
+        Some(l) if labelled == peers.len() => server_of_label(l).map(Some).ok_or_else(|| {
+            field(
+                SERVER_KEY,
+                "a server label is 1-64 bytes of A-Z, a-z, 0-9, '.', '_' or '-'",
+            )
+        }),
+        _ => Err(field(
+            SERVER_KEY,
+            "the node's own server and every storage_peers entry's server are all set, or none is",
+        )),
+    }
+}
+
+/// The `[[storage_peers]]` entries: each `node` 32 hex digits (a valid NodeId, listed once) and `addr` `tcp://ip:port`
+/// (an IP literal, IPv6 bracketed, port 1-65535). The address is a literal so the directory's egress grant names it
+/// exactly; a DNS name is refused.
+// S4.32 INTERIM: removed by S5b (peer addresses derived from 0x22 Active members)
+#[cfg(feature = "bed-config-source")]
+fn storage_peers(v: &[StoragePeerValues]) -> Result<Vec<StoragePeer>, StorageConfigError> {
+    let mut out: Vec<StoragePeer> = Vec::with_capacity(v.len());
+    for p in v {
+        let bytes = (p.node.len() == 32)
+            .then(|| {
+                (0..16)
+                    .map(|i| u8::from_str_radix(p.node.get(i * 2..i * 2 + 2)?, 16).ok())
+                    .collect::<Option<Vec<u8>>>()
+            })
+            .flatten()
+            .and_then(|b| <[u8; 16]>::try_from(b).ok())
+            .ok_or_else(|| field(STORAGE_PEERS_KEY, "each node must be 32 hex digits"))?;
+        let node = nv_stx_types::id::NodeId::from_bytes(bytes)
+            .map_err(|_| field(STORAGE_PEERS_KEY, "each node must be a valid NodeId"))?;
+        let addr = p
+            .addr
+            .strip_prefix("tcp://")
+            .and_then(|a| a.parse::<std::net::SocketAddr>().ok())
+            .filter(|a| a.port() != 0)
+            .ok_or_else(|| {
+                field(
+                    STORAGE_PEERS_KEY,
+                    "each addr must be tcp://ip:port (an IP literal, port 1-65535)",
+                )
+            })?;
+        if out.iter().any(|o| o.node == node) {
+            return Err(field(STORAGE_PEERS_KEY, "each node may be listed once"));
+        }
+        let server = match p.server.as_deref() {
+            None => None,
+            Some(l) => Some(server_of_label(l).ok_or_else(|| {
+                field(
+                    STORAGE_PEERS_KEY,
+                    "each server label is 1-64 bytes of A-Z, a-z, 0-9, '.', '_' or '-'",
+                )
+            })?),
+        };
+        out.push(StoragePeer { node, addr, server });
+    }
+    Ok(out)
+}
+
 /// Its `ProducerId`.
 #[cfg(feature = "bed-config-source")]
 const METERING_PRODUCER_ID_KEY: &str = "metering.producer_id";
@@ -764,6 +918,22 @@ fn one_sync_audit_reserve_default() -> u64 {
 /// is refused (a reserve with no budget is always at recovery-floor).
 #[cfg(feature = "bed-config-source")]
 pub(crate) const ONE_SYNC_AUDIT_RESERVE_KEY: &str = "one_sync_audit_reserve_events";
+
+/// `[one_sync]` (bed only, `bed-config-source` builds; S6.23 slice G): `cross_server_gate`, `"open"` or `"closed"`;
+/// absent is closed.
+#[cfg(feature = "bed-config-source")]
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OneSyncValues {
+    #[serde(default)]
+    cross_server_gate: Option<String>,
+}
+
+/// The key of the bed's S6.26 cross-server one-sync gate opener (S6.23 slice G, H5): `"open"` opens it for the
+/// process (`exec::bench_ack::BenchAck::open_cross_server_gate_on_bed`), `"closed"` or absent leaves it closed, and
+/// any other value refuses the start (exit 78).
+#[cfg(feature = "bed-config-source")]
+pub(crate) const ONE_SYNC_CROSS_SERVER_GATE_KEY: &str = "one_sync.cross_server_gate";
 
 /// The largest budget the key accepts: 2^24 events (16 × the default).
 #[cfg(feature = "bed-config-source")]
@@ -982,21 +1152,16 @@ struct EcProviderValues {
     sha256: String,
 }
 
-/// The validated `[ec_provider]` table: absent unless `layout_set`, where it is refused (exit 78), so the library is
-/// named, and loaded, only when the EC profile is selected (S4.12 slice 2, XO condition 3).
+/// The validated `[ec_provider]` table, with or without `ec_layout`. S4.32 S4e-3 (SEAM-04 owner ruling OD-PF-14 (b), 21
+/// November 2026) lifts S4.12 slice 2's refusal without `ec_layout` (XO condition 3): a node keeps the decoder of the
+/// stripes it holds after a switch back to copies, so the table alone names the read/repair-only decoder
+/// ([`crate::ec::read_coder_at_start`]) and writes stay copies. Absent, nothing is loaded.
 #[cfg(feature = "data-path")]
 fn ec_provider(
     v: Option<&EcProviderValues>,
-    layout_set: bool,
 ) -> Result<Option<crate::ec::EcProviderConfig>, StorageConfigError> {
     const KEY: &str = crate::ec::EC_PROVIDER_KEY;
     let Some(v) = v else { return Ok(None) };
-    if !layout_set {
-        return Err(field(
-            KEY,
-            "is only read with ec_layout set: the provider is loaded only for the EC profile",
-        ));
-    }
     let library = PathBuf::from(&v.library);
     if !library.is_absolute() {
         return Err(field(KEY, "library must be an absolute path"));
@@ -2439,7 +2604,8 @@ pub(crate) struct StorageConfig {
     /// S4.4 task 5b: the rebalance's bytes per reclaimer pass (`[rebalance] bytes_per_pass`); 1 GiB by default, 0 off.
     #[cfg(feature = "data-path")]
     pub(crate) rebalance_bytes_per_pass: u64,
-    /// S4.12 slice 2: the pinned CP-012 library ([`crate::ec::EC_PROVIDER_KEY`]); present only with `ec_layout`.
+    /// S4.12 slice 2: the pinned CP-012 library ([`crate::ec::EC_PROVIDER_KEY`]); with `ec_layout` the write coder, without
+    /// it the read/repair-only decoder (S4.32 S4e-3).
     #[cfg(feature = "data-path")]
     pub(crate) ec_provider: Option<crate::ec::EcProviderConfig>,
     /// WP-M0-20 task 4c: the data-KMS storage's key provider dials ([`KMS_KEY`]); `None` keeps the provider `Absent`.
@@ -2453,6 +2619,15 @@ pub(crate) struct StorageConfig {
     /// default) builds no producer and counts nothing.
     #[cfg(feature = "bed-config-source")]
     pub(crate) metering: Option<MeteringConfig>,
+    /// S4.32 S5: `[[storage_peers]]` ([`STORAGE_PEERS_KEY`]); empty (the default) opens no C4 surface.
+    // S4.32 INTERIM: removed by S5b (peer addresses derived from 0x22 Active members)
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) storage_peers: Vec<StoragePeer>,
+    /// S4.32 S5 part 3: this node's own server ([`SERVER_KEY`]); `None` (the default) binds no server, so the W1 pin
+    /// has no bound view (case U).
+    // S4.32 INTERIM: removed by S5b (the server binding comes from the 0x22 member field `server`)
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) server: Option<nv_stx_types::id::ServerId>,
     /// S4.2: the provider release the broker's linked CP-018 answers to ([`CP018_PROVIDER_KEY`]); `None` admits no
     /// provider.
     #[cfg(feature = "provider-cp-018")]
@@ -2502,6 +2677,9 @@ pub(crate) struct StorageConfig {
     /// S6.20 E3b-3: the namespace T1 audit reserve's budget in events ([`ONE_SYNC_AUDIT_RESERVE_KEY`]).
     #[cfg(feature = "bed-config-source")]
     pub(crate) one_sync_audit_reserve_events: u64,
+    /// S6.23 slice G: the bed opened the S6.26 cross-server one-sync gate ([`ONE_SYNC_CROSS_SERVER_GATE_KEY`]).
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) one_sync_cross_server_gate_open: bool,
     /// S6.23 M6a: T in ms ([`MEMBERSHIP_RELEASE_AFTER_KEY`]; S6.23 L1: every `data-path` build).
     #[cfg(feature = "data-path")]
     pub(crate) membership_release_after_ms: u64,
@@ -3018,6 +3196,18 @@ fn parse_inner(
     if !(1..=MAX_AUDIT_RESERVE_EVENTS).contains(&v.one_sync_audit_reserve_events) {
         return Err(field(ONE_SYNC_AUDIT_RESERVE_KEY, "1 to 16777216 events"));
     }
+    // S6.23 slice G: the bed's gate opener is "open" or "closed" (absent: closed); anything else refuses the start
+    #[cfg(feature = "bed-config-source")]
+    let one_sync_cross_server_gate_open = match v.one_sync.cross_server_gate.as_deref() {
+        None | Some("closed") => false,
+        Some("open") => true,
+        Some(_) => {
+            return Err(field(
+                ONE_SYNC_CROSS_SERVER_GATE_KEY,
+                "\"open\" or \"closed\"",
+            ));
+        }
+    };
     // S6.23 C1: SEAM-11 OD-TOP-07, the lease plus its ack margin ends before the 60 s failure-declaration minimum, and
     // it renews at least twice per TTL; refused at start, never clamped
     #[cfg(feature = "bed-config-source")]
@@ -3084,9 +3274,9 @@ fn parse_inner(
                 .map_err(|rule| field(crate::ec::EC_LAYOUT_KEY, rule))?,
         ),
     };
-    // S4.12 slice 2: the provider library, only beside `ec_layout` (with the key off it is never named, so never loaded)
+    // S4.12 slice 2: the provider library; S4.32 S4e-3: without `ec_layout` too, as the read/repair-only decoder
     #[cfg(feature = "data-path")]
-    let ec_provider = ec_provider(v.ec_provider.as_ref(), ec_layout.is_some())?;
+    let ec_provider = ec_provider(v.ec_provider.as_ref())?;
     // S6.27 (q116): refused above one hour at start, never clamped silently
     #[cfg(feature = "data-path")]
     if v.idle_trim_after_s > MAX_IDLE_TRIM_AFTER_S {
@@ -3203,6 +3393,10 @@ fn parse_inner(
         metering_enabled: v.billing.metering_enabled,
         #[cfg(feature = "bed-config-source")]
         metering: metering(v.metering.as_ref())?,
+        #[cfg(feature = "bed-config-source")]
+        storage_peers: storage_peers(&v.storage_peers)?,
+        #[cfg(feature = "bed-config-source")]
+        server: bed_server(v.server.as_deref(), &v.storage_peers)?,
         #[cfg(feature = "provider-cp-018")]
         cp018_provider,
         #[cfg(feature = "dev-gate")]
@@ -3238,6 +3432,8 @@ fn parse_inner(
         recovery_provider: recovery_provider(v.recovery_provider.as_ref())?,
         #[cfg(feature = "bed-config-source")]
         one_sync_audit_reserve_events: v.one_sync_audit_reserve_events,
+        #[cfg(feature = "bed-config-source")]
+        one_sync_cross_server_gate_open,
         #[cfg(feature = "data-path")]
         membership_release_after_ms: v.membership.release_after_ms,
         #[cfg(feature = "data-path")]
