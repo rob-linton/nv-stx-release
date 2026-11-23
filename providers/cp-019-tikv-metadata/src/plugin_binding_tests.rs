@@ -864,6 +864,21 @@ fn s39_a_cross_bucket_claim_needs_the_named_source_and_an_active_grantee() {
         0xF4,
         "a claim by a grantee no longer an active member",
     );
+    // SEAM-14 INV-AUZ-30: (nv-stx7's condition 2) the grantee's mirror absent at claim (no longer a member of the
+    // namespace since the grant was issued): not a member, refused exactly as an inactive one
+    let mem = gated_store(0xF6, SECOND);
+    let grantee = PrincipalId::from_bytes([OWNER; 16]).unwrap();
+    mem.remove_value(
+        &nv_stx_metadata::authority::PrincipalMirrorKey { principal: grantee }
+            .encode(&scope(A, OWNER, None))
+            .unwrap(),
+    );
+    concealed(
+        &mem,
+        &s,
+        0xF6,
+        "a claim by a grantee whose mirror is absent",
+    );
     // the source `photos` (BK) deleted and re-created under the same name: a new BucketId, never the one named
     let mem = gated_store(0xF5, SECOND);
     let d = scope(A, OWNER, Some(OP_DELETE_BUCKET));
