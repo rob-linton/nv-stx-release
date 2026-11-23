@@ -4751,6 +4751,256 @@ mod bed_rerun {
                     );
                 }
 
+                /// S6.21 gap 3d': a 1000-byte UploadPart (part 2 of `UPLOAD`, three records of `record_size` 400) through
+                /// the REAL `route_put_with` on `bed`, its W1 pin reading `cross`, under a one-sync start with
+                /// multi-record one-sync AND `object_meta_one_sync_multipart_parts` on. Its commit goes to the REAL
+                /// part commit over a metadata store whose upload is `Initiated`; the start's background publisher is
+                /// another, empty store, so a part answered one-sync would never reach the first before its answer.
+                /// Returns the answer and the first store.
+                fn s621_route_part(
+                    rt: &tokio::runtime::Runtime,
+                    bed: &Bed,
+                    cross: Option<&dyn crate::exec::cross_server::W1Source>,
+                    ec_on: bool,
+                    tag: u64,
+                ) -> (
+                    Result<px::Completed, PutFailure>,
+                    crate::exec::audit_sealer::run_tests::Mem,
+                ) {
+                    use nv_stx_cp_019_tikv_metadata::record_value::encode_owned;
+                    use nv_stx_metadata::authority::{
+                        BucketRecordKey, GuardedTxn, MarkerPut, MetadataAuthority, MetadataScope,
+                        NamespaceKey, PolicyStripeKey, ScopePurpose, StripeScope, TxnOptions,
+                        commit_placed,
+                    };
+                    use nv_stx_metadata::records::multipart::UploadState;
+                    use nv_stx_metadata::records::policy_state::Versioning;
+                    use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
+                    use nv_stx_object_io::pipeline::multipart::{UploadRequest, create_upload};
+
+                    use crate::exec::audit_sealer::run_tests::{Mem, ctx};
+                    use crate::exec::tests::bed_view;
+
+                    const LEN: usize = 1000;
+                    let body = ec_plain_body(LEN, tag);
+                    let bucket: BucketId = tid(BUCKET);
+                    let key = nv_stx_types::name::ObjectKey::from_wire_bytes(KEY).unwrap();
+                    let mut record = bed_view::bucket_record(BucketState::Active);
+                    record.versioning = Versioning::Unversioned as i32;
+                    let bucket_key = BucketRecordKey { bucket };
+                    let mut policy = bed_view::store(BucketState::Active);
+                    {
+                        let k = bucket_key.encode_in(&ns(A)).unwrap();
+                        let v = encode_owned(&ns(A), &k, &record).unwrap();
+                        policy.insert(k, v);
+                    }
+                    bed_view::with_upload(&mut policy, UploadState::Initiated, 0);
+                    let mem = Mem::default();
+                    let c = ctx();
+                    {
+                        let sc = MetadataScope::from_verified(&c, ScopePurpose::ObjectIo).unwrap();
+                        let mut t = rt
+                            .block_on(mem.begin(&sc, TxnOptions::publication(sc.deadline())))
+                            .unwrap();
+                        let stripe0 = PolicyStripeKey {
+                            scope: StripeScope::Namespace,
+                            stripe: 0,
+                        };
+                        t.put(&stripe0, &bed_view::stripe0(4)).unwrap();
+                        t.put(&bucket_key, &record).unwrap();
+                        rt.block_on(commit_placed(
+                            t,
+                            MarkerPut::standalone,
+                            PublicationMarker {
+                                commit_id: raw(0x67).to_vec(),
+                                outcome: MarkerOutcome::Committed as i32,
+                                bucket_id: bucket.as_bytes().to_vec(),
+                                key: Vec::new(),
+                                generation: raw(0x67).to_vec(),
+                                expires_after_ns: 0,
+                            },
+                        ))
+                        .unwrap();
+                    }
+                    rt.block_on(create_upload(
+                        &mem,
+                        &UploadRequest {
+                            ctx: &c,
+                            bucket,
+                            key: &key,
+                            upload_id: nv_stx_types::id::UploadId::from_bytes(raw(UPLOAD)).unwrap(),
+                            generation: InternalGenerationId::from_bytes(raw(0x71)).unwrap(),
+                            commit_id: tid(0x72),
+                            now_ns: 1,
+                            placement_generation: 1,
+                            checksum_alg: 0,
+                            handoff_event_id: tid(0x74),
+                            versioning: None,
+                            retention_time: None,
+                        },
+                    ))
+                    .expect("harness: the upload is Initiated");
+                    let stand_ins = bed_view::fixture();
+                    let reads = ExecReads::new(policy, &stand_ins);
+                    let mut fx = Fx::from(spec());
+                    let g = reserve_write(&mut fx, A, 1);
+                    let env = part_with(A, "token-part-stage-a", Some(LEN as u64), g);
+                    let a = admitted(fx.admit(&env, fx.at(1)));
+                    let (set, home, ec, stripe, _n) =
+                        route_wiring_any(bed, &a.ctx, a.placement, None);
+                    assert!(
+                        !ec_on || ec.as_ref().is_some_and(|w| w.coded.is_some()),
+                        "harness: the arm built the EC stripe"
+                    );
+                    let sha = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &body)
+                        .as_ref()
+                        .to_vec();
+                    let mut p = permit(LEN as u64, sha, vec![0x3D; 16], Vec::new());
+                    p.target = Some(px::PermitTarget {
+                        kind: Some(px::permit_target::Kind::Part(px::PermitPart {
+                            commit_id: vec![0xC1; 16],
+                            upload_id: raw(UPLOAD).to_vec(),
+                            part_number: 2,
+                            generation: raw(GEN).to_vec(),
+                        })),
+                    });
+                    sign_permit(&mut p, &permit_key()).unwrap();
+                    let mut s = Script::default();
+                    s.inbox.extend([
+                        window(&body, crc32c(&body)),
+                        ev(Event::StreamEnd(px::StreamEnd {
+                            total_len: LEN as u64,
+                        })),
+                        ev(Event::FinalValidationPermit(p)),
+                    ]);
+                    let publisher = crate::exec::route_put::MdPublisher(
+                        &mem,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        nv_stx_kernel::resources::metering::Metering::Disabled,
+                    );
+                    // the start: one-sync, multi-record one-sync and the parts key all on
+                    let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                    ack.set_multi_record(true);
+                    ack.set_multipart_parts(true);
+                    assert!(ack.multipart_parts(), "harness: the parts key is on");
+                    let background: Arc<Outbox> = Arc::new(Outbox::default());
+                    let bench = BenchPut {
+                        ack: Arc::clone(&ack),
+                        publisher: background as Arc<dyn BgPublish>,
+                        live: None,
+                        rt: rt.handle().clone(),
+                        #[cfg(feature = "dev-failpoints")]
+                        failpoints: Arc::default(),
+                    };
+                    let meters = PutMeters::default();
+                    let r = route_put_with(
+                        PutArgs {
+                            session: &fx.s,
+                            admitted: a,
+                            lb: lb_peer(),
+                            lb_admission: lb_service().admission,
+                            reads: &reads,
+                            store: set,
+                            scope: home,
+                            reclaim: None,
+                            stripe: Some(stripe),
+                            ec: ec.filter(|_| ec_on),
+                            publisher: &publisher,
+                            rt: rt.handle(),
+                            keys: &KeyProviderHandle::Absent,
+                            meters: &meters,
+                            live: None,
+                            limits: EngineLimits {
+                                record_size: 400,
+                                ..RECORD_PATH
+                            },
+                            quota_ceilings: &QuotaCeilingCache::default(),
+                            bench: Some(bench),
+                            stamp: crate::stamp::tests::ANY,
+                            early_windows: 0,
+                            pre_publish: None,
+                            put_inspect: None,
+                            part_ready: None,
+                            prior: Vec::new(),
+                            hook_audit: None,
+                            put_zero_copy: false,
+                            cross_server: cross,
+                            dedup: Default::default(),
+                        },
+                        &mut s,
+                        Seq(0xC1),
+                    );
+                    (r, mem)
+                }
+
+                /// The `PartStaged` of an acknowledged part, and whether `mem` holds its part row (committed by the part
+                /// commit through the route's own publisher, before the answer).
+                fn s621_staged(
+                    r: Result<px::Completed, PutFailure>,
+                    mem: &crate::exec::audit_sealer::run_tests::Mem,
+                ) -> (px::PartStaged, bool) {
+                    let done = r.expect("the part is acknowledged");
+                    let Some(px::outcome::Kind::PartStaged(s)) =
+                        done.outcome.as_ref().and_then(|o| o.kind.as_ref())
+                    else {
+                        panic!("not PartStaged: {done:?}");
+                    };
+                    let row = !mem
+                        .rows_of::<nv_stx_metadata::records::multipart::MultipartPart>()
+                        .is_empty();
+                    (s.clone(), row)
+                }
+
+                /// S6.21 gap 3d' CLUSTER DENY (XO q172: on a cluster, two-sync is the default), with
+                /// `object_meta_one_sync_multipart_parts` ON: on a node bound into cross-server protection (C3 copies:
+                /// the coordinator and two peers, each a real target on its own real pool), a three-record UploadPart
+                /// is never held one-sync. It is written through the copier and acknowledged two-sync: the copier's
+                /// `ProtectionReceipt.ack_mode` is `TwoSync` with three slots, and the part was committed by the
+                /// two-sync part commit before its answer (its row is in the route's metadata store, and its part
+                /// generation is the arrival generation 1, never a one-sync order stamp).
+                #[test]
+                fn s621_3d_a_cross_server_multi_record_part_acks_two_sync_with_the_parts_key_on() {
+                    let rt = mt();
+                    let w = world("s621p", &[B, C], &rt);
+                    let (r, mem) = s621_route_part(&rt, &w.bed, Some(&w.cluster), false, 0x6213);
+                    let (staged, row) = s621_staged(r, &mem);
+                    let pr = w
+                        .cluster
+                        .copier
+                        .as_ref()
+                        .unwrap()
+                        .last_receipt()
+                        .expect("the copier's protection receipt");
+                    assert_eq!(pr.ack_mode, nv_stx_metadata::catalog::AckMode::TwoSync);
+                    assert_eq!(pr.slots.len(), 3, "three copies");
+                    assert!(row, "committed before its answer");
+                    assert_eq!(
+                        staged.part_generation, 1,
+                        "the two-sync commit's generation"
+                    );
+                }
+
+                /// S6.21 gap 3d' CLUSTER DENY, the EC half (the same gate in `route_put`: no hold under an EC layout),
+                /// with `object_meta_one_sync_multipart_parts` ON: under the node's EC layout (six real pools, the
+                /// arm's own EC wiring) the same three-record UploadPart is acknowledged two-sync: committed before its
+                /// answer, part generation 1. An EC write has no copier receipt; its ack is two-sync under every mode.
+                #[test]
+                fn s621_3d_an_ec_layout_part_is_two_sync_with_the_parts_key_on() {
+                    let rt = mt();
+                    let bed = six_pools("s621p-ec");
+                    let (r, mem) = s621_route_part(&rt, &bed, None, true, 0x6214);
+                    let (staged, row) = s621_staged(r, &mem);
+                    assert!(row, "committed before its answer");
+                    assert_eq!(
+                        staged.part_generation, 1,
+                        "the two-sync commit's generation"
+                    );
+                }
+
                 /// S4.32 S5 part 3 (MED-1 (i)) DENY: a holder fenced between W1 and W6 (the W6 re-check reads the
                 /// snapshot again) refuses the PUT with PutCheck::Protection: retryable 503 (Retry-After 5), nothing
                 /// published, and every peer stage the PUT held abandoned.
@@ -5852,7 +6102,7 @@ mod bed_rerun {
                         (Err(r), false) => assert_eq!(r.error.code(), err::ERR_UNSUPPORTED),
                         #[cfg(feature = "data-path")]
                         (Ok(mut p), true) => {
-                            assert!(p.defer_for_bench(false, false), "a raw PUT holds")
+                            assert!(p.defer_for_bench(false, false, false), "a raw PUT holds")
                         }
                         #[cfg(not(feature = "data-path"))]
                         (Ok(_), true) => {}
@@ -17939,7 +18189,7 @@ mod bed_rerun {
                 let data = MemStore::default();
                 let mut put = open_part(&mut fx, &data);
                 assert!(
-                    put.defer_for_bench(false, false),
+                    put.defer_for_bench(false, false, false),
                     "the part's one record is held"
                 );
                 send(&fx, &mut put, b"abc");
@@ -17988,7 +18238,7 @@ mod bed_rerun {
                     let mut fx = Fx::std();
                     let data = MemStore::default();
                     let mut put = open_part(&mut fx, &data);
-                    assert!(put.defer_for_bench(false, false));
+                    assert!(put.defer_for_bench(false, false, false));
                     send(&fx, &mut put, b"abc");
                     let p = part_permit(2);
                     let early = bed_view::block(put.permit_early(
@@ -18056,7 +18306,7 @@ mod bed_rerun {
                 )
                 .unwrap();
                 assert!(
-                    !put.defer_for_bench(false, false),
+                    !put.defer_for_bench(false, false, false),
                     "not held with the key off"
                 );
                 assert!(data.written.lock().unwrap().is_empty(), "nothing written");
@@ -18076,7 +18326,7 @@ mod bed_rerun {
                     fx.at(1),
                 )
                 .unwrap();
-                assert!(put.defer_for_bench(false, true), "held as a chain");
+                assert!(put.defer_for_bench(false, true, false), "held as a chain");
                 send_windows(&fx, &mut put, &[&body]);
                 assert!(put.early_eligible());
                 let mut p = permit(LEN as u64, sha, vec![0x3D; 16], Vec::new());
@@ -18170,8 +18420,8 @@ mod bed_rerun {
                 (put, body, p)
             }
 
-            /// S6.21 gap 3d' ALLOW (SEAM-05 owner conditions 2 and 4): with `object_meta_one_sync_multi_record` on, an
-            /// UploadPart of three records holds its LAST record and is answered `PartStaged` one-sync. The two earlier
+            /// S6.21 gap 3d' ALLOW (SEAM-05 owner conditions 2 and 4): with `object_meta_one_sync_multi_record` and
+            /// `object_meta_one_sync_multipart_parts` on, an UploadPart of three records holds its LAST record and is answered `PartStaged` one-sync. The two earlier
             /// records are written first; the last record alone carries the OBJECT_META, a v9 value of carrier code 2
             /// (v5's shape) listing the earlier records (record ID, each one's logical length and the byte-table
             /// reference CRC-32C of its payload) and the part section (the upload, part 2), with the part's answered
@@ -18189,7 +18439,11 @@ mod bed_rerun {
                 let mut fx = Fx::std();
                 let data = MemStore::default();
                 let (mut put, body, p) = s621_part(&mut fx, &data);
-                assert!(put.defer_for_bench(true, false), "the last record is held");
+                // multi-record one-sync and `object_meta_one_sync_multipart_parts` on
+                assert!(
+                    put.defer_for_bench(true, false, true),
+                    "the last record is held"
+                );
                 assert!(data.written.lock().unwrap().is_empty(), "nothing written");
                 send_windows(&fx, &mut put, &[&body]);
                 assert!(put.early_eligible());
@@ -18276,11 +18530,12 @@ mod bed_rerun {
                 });
             }
 
-            /// S6.21 gap 3d' PRESERVE (SEAM-05 owner condition 1: the setting only, its default unchanged): with
-            /// `object_meta_one_sync_multi_record` off, the same three-record part holds nothing, is not eligible for an
-            /// early answer, writes its three records plainly (no OBJECT_META) and commits two-sync through
-            /// `commit_part`, as on main. DENY (condition 5): a conditional part (`If-None-Match`, set through the
-            /// test-only precondition: admission builds none for a part) holds nothing with the setting on.
+            /// S6.21 gap 3d' PRESERVE (the default config): with `object_meta_one_sync_multipart_parts` OFF (its
+            /// default) and multi-record and chained one-sync ON (theirs), the same three-record part holds nothing, is
+            /// not eligible for an early answer, writes its three records plainly (no OBJECT_META) and commits two-sync
+            /// through `commit_part`, as on main. Likewise with the parts key on but multi-record one-sync off (the
+            /// keys are AND-ed). DENY (condition 5): a conditional part (`If-None-Match`, set through the test-only
+            /// precondition: admission builds none for a part) holds nothing with every key on.
             #[test]
             fn s621_3d_with_the_setting_off_or_a_condition_a_multi_record_part_is_two_sync() {
                 use nv_stx_object_io::pipeline::engine::PutCondition;
@@ -18289,15 +18544,23 @@ mod bed_rerun {
                 let (mut put, _, _) = s621_part(&mut fx, &data);
                 put.with_condition(PutCondition::IfNoneMatchAny);
                 assert!(
-                    !put.defer_for_bench(true, false),
+                    !put.defer_for_bench(true, true, true),
                     "a conditional part holds nothing"
                 );
                 let mut fx = Fx::std();
                 let data = MemStore::default();
+                let (mut put, _, _) = s621_part(&mut fx, &data);
+                assert!(
+                    !put.defer_for_bench(false, false, true),
+                    "multi-record one-sync off: nothing held"
+                );
+                assert!(data.written.lock().unwrap().is_empty(), "nothing written");
+                let mut fx = Fx::std();
+                let data = MemStore::default();
                 let (mut put, body, p) = s621_part(&mut fx, &data);
                 assert!(
-                    !put.defer_for_bench(false, false),
-                    "the setting off: nothing held"
+                    !put.defer_for_bench(true, true, false),
+                    "the parts key off (the default): nothing held"
                 );
                 send_windows(&fx, &mut put, &[&body]);
                 assert!(!put.early_eligible(), "never answered early");
@@ -20629,7 +20892,7 @@ mod part_ready_gate {
         let store = MemStore::default();
         let mut put = open_part(&mut fx, &store);
         assert!(
-            put.defer_for_bench(false, false),
+            put.defer_for_bench(false, false, false),
             "harness: the part's one record is held"
         );
         put.set_part_ready(gate.map(|gate| PrePublishGate {

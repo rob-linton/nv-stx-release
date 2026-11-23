@@ -2287,6 +2287,10 @@ fn the_old_bench_object_meta_keys_are_unknown_keys_in_every_build() {
         keys.push("object_meta_one_sync");
         // S6.20 E3b-3: the reserve budget is a data-path key too
         keys.push("one_sync_audit_reserve_events");
+        // q79 and S6.21 gap 3d': the multi-record, chained and multipart-parts one-sync keys are data-path keys too
+        keys.push("object_meta_one_sync_multi_record");
+        keys.push("object_meta_one_sync_chained");
+        keys.push("object_meta_one_sync_multipart_parts");
     }
     for on in [true, false] {
         for key in &keys {
@@ -3559,6 +3563,39 @@ fn c10_chained_one_sync_key_is_on_when_absent() {
             v
         );
     }
+}
+
+/// S6.21 gap 3d' (SEAM-05 owner ruling of lane nv-stx): `object_meta_one_sync_multipart_parts` is a product key, OFF
+/// when absent and on only for an explicit `true`; one-sync, multi-record and chained one-sync keep their defaults.
+/// DENY: a value that is not a boolean refuses the start. (A build without the data path refuses it as an unknown key:
+/// `the_old_bench_object_meta_keys_are_unknown_keys_in_every_build`.)
+#[cfg(feature = "data-path")]
+#[test]
+fn s621_3d_multipart_parts_key_is_off_when_absent_and_on_only_when_true() {
+    let absent = parse_t(&file(values("parts-absent"), ROLE)).expect("valid");
+    assert!(
+        !absent.object_meta_one_sync_multipart_parts,
+        "off by default"
+    );
+    assert!(absent.object_meta_one_sync, "one-sync unchanged");
+    assert!(
+        absent.object_meta_one_sync_multi_record,
+        "multi-record unchanged"
+    );
+    assert!(absent.object_meta_one_sync_chained, "chained unchanged");
+    for (tag, v) in [("parts-on", true), ("parts-off", false)] {
+        let mut x = values(tag);
+        x[OBJECT_META_ONE_SYNC_MULTIPART_PARTS_KEY] = json!(v);
+        assert_eq!(
+            parse_t(&file(x, ROLE))
+                .expect("valid")
+                .object_meta_one_sync_multipart_parts,
+            v
+        );
+    }
+    let mut x = values("parts-bad");
+    x[OBJECT_META_ONE_SYNC_MULTIPART_PARTS_KEY] = json!("yes");
+    assert!(parse_t(&file(x, ROLE)).is_err(), "not a boolean");
 }
 
 /// S4.12 slice 1: `ec_layout` is OFF when absent. ALLOW: "4+2" with six pool roots and `drive_writers = true` loads as

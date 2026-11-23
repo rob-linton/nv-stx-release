@@ -3337,9 +3337,15 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     /// value fits holds its LAST record instead, written with its OBJECT_META v5 once every earlier record is durable
     /// (SEAM-05 ruling (a) of lane nv-stx on #2169). S6.21 gap 3d': an UploadPart of 2..=16 records (4-64 MiB at the
     /// product's 4 MiB records) is held the same way, its v5 value carrying the part section (as MP1's v3 and C8b's v6
-    /// do), under the same `multi_record` setting; a compressed bucket's part, a conditional or a pinned one never is.
+    /// do), only with `multipart_parts` (`object_meta_one_sync_multipart_parts`, off by default) as well as
+    /// `multi_record`; a compressed bucket's part or a conditional one never is.
     #[cfg(feature = "data-path")]
-    pub(crate) fn defer_for_bench(&mut self, multi_record: bool, chained: bool) -> bool {
+    pub(crate) fn defer_for_bench(
+        &mut self,
+        multi_record: bool,
+        chained: bool,
+        multipart_parts: bool,
+    ) -> bool {
         // S6.21 T1 (SEAM-05 owner ruling, 22 Nov 2026): a single or last record is held for a raw bucket, or for a
         // compressed-only bucket's whole PutObject (its held record compressed through the session's codec); never for
         // a compressed bucket's UploadPart, nor with encryption or dedup (two-sync)
@@ -3364,14 +3370,15 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             .ingest
             .as_ref()
             .map_or(0, |i| i.planned().saturating_sub(1));
-        // S6.21 gap 3d': an UploadPart too (its v5 value with the part section, which `object_meta_fits` counts); its
-        // part commit is MP1's (one page, no leaves), so the replay re-stages the part, never a version
-        // SEAM-05 INV-IO-01: a pinned PUT is never answered early (`early_eligible`), so it holds no last record either
+        // S6.21 gap 3d': an UploadPart too, only with `multipart_parts` (`object_meta_one_sync_multipart_parts`, off by
+        // default): its v5 value carries the part section, which `object_meta_fits` counts; its part commit is MP1's
+        // (one page, no leaves), so the replay re-stages the part, never a version. A part is never pinned (accept
+        // sets no `expected_head` for one); PutObject's rule is unchanged
         if !self.deferring
             && multi_record
+            && (self.part.is_none() || multipart_parts)
             && earlier >= 1
             && matches!(self.req.conditional, PutCondition::None)
-            && self.req.expected_head.is_none()
             && carrier
             && self.object_meta_fits(earlier, false)
             && let Some(ingest) = self.ingest.as_mut()
