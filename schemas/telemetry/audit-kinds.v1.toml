@@ -2075,6 +2075,21 @@ details_schema = "audit-event.v1.proto#BakRestoreStaged"
 owner_seam     = "SEAM-24"
 arch_source    = "MVP §16 L1091 (restores recorded in the namespace's security audit); SEAM-24 §3.14.2 (staging); SEAM-24 §3.19 (audit)"
 
+# S4.18 T4-3b (SEAM-24 §3.14.2, §3.14.3, §3.19): a staged restore passed verification, Staged to Verified, written by
+# CP-019 under the restore's RestoreStage scope in the verification's own transaction (T1, partition 0) after a bounded
+# snapshot scan of its 0x31 rows (owner fields, family coverage, the bucket/key/version invariants). A system action of
+# the staging operation (no management actor; SEAM-17 audit code 161 `namespaces.restores.stage`, reused). Details the
+# restore, the policy, the stage generation, the plan digest, the rows verified and the restored totals (buckets,
+# versions, logical bytes); identifiers and numbers only.
+[[kind]]
+code           = 0x00090010
+name           = "bak.restore.verified"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#BakRestoreVerified"
+owner_seam     = "SEAM-24"
+arch_source    = "MVP §16 L1091 (restores recorded in the namespace's security audit); MVP §14 L1011 (checksum/ACL verification before promotion); SEAM-24 §3.14.3 (verification); SEAM-24 §3.19 (audit)"
+
 # S5.5 slice 2 (the XO's number, 15 November 2026): node-root asked the card to re-authorize an established binding at
 # its console (`POST /v1/system/console-bindings/{binding_id}/credentials/renew`, SEAM-17 audit code 104
 # `system.console_bindings.credentials_renew`; `sudo nv-stxctl console renew [--recovery]`, SEAM-23 §3.6.3, §3.6.4),

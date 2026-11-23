@@ -370,6 +370,7 @@ const DETAILS: Shape = Shape {
         (kinds::BAK_RESTORE_VALIDATED, &MGT_MEMBER),
         (kinds::BAK_RESTORE_STARTED, &MGT_MEMBER),
         (kinds::BAK_RESTORE_STAGED, &LEAF),
+        (kinds::BAK_RESTORE_VERIFIED, &LEAF),
         (kinds::MGT_NAMESPACE_LIMITS_UPDATED, &MGT_MEMBER),
         (kinds::MGT_DEV_FAULT, &MGT_MEMBER),
         (kinds::MGT_BUCKET_INTEGRITY_UPDATED, &MGT_MEMBER),
@@ -529,6 +530,7 @@ fn member_number(d: &Details) -> u32 {
         Details::BakRestoreValidated(_) => kinds::BAK_RESTORE_VALIDATED,
         Details::BakRestoreStarted(_) => kinds::BAK_RESTORE_STARTED,
         Details::BakRestoreStaged(_) => kinds::BAK_RESTORE_STAGED,
+        Details::BakRestoreVerified(_) => kinds::BAK_RESTORE_VERIFIED,
         Details::MgtNamespaceLimitsUpdated(_) => kinds::MGT_NAMESPACE_LIMITS_UPDATED,
         Details::MgtDevFault(_) => kinds::MGT_DEV_FAULT,
         Details::MgtBucketIntegrityUpdated(_) => kinds::MGT_BUCKET_INTEGRITY_UPDATED,
@@ -1832,6 +1834,16 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(m.staged_batches >= 1, "details.staged_batches")?;
             ensure(m.stage_chain.len() == 32, "details.stage_chain")?;
             ensure(m.plan_digest.len() == 32, "details.plan_digest")
+        }
+        Details::BakRestoreVerified(m) => {
+            // SEAM-24 INV-BAK-12: Verified at a generation >= 1 over at least one staged row, the levels bounded;
+            // identifiers and numbers only
+            ensure(id16(&m.restore_id), "details.restore_id")?;
+            ensure(id16(&m.policy_id), "details.policy_id")?;
+            ensure(m.stage_generation >= 1, "details.stage_generation")?;
+            ensure(m.plan_digest.len() == 32, "details.plan_digest")?;
+            ensure(m.rows >= 1, "details.rows")?;
+            ensure(m.buckets <= 1_024, "details.buckets")
         }
         Details::MgtNamespaceLimitsUpdated(m) => {
             common_ok(m.common.as_ref())?;

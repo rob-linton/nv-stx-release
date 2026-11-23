@@ -747,6 +747,9 @@ pub mod audit_details {
         /// 0x0009000F `bak.restore.staged` (SEAM-24; S4.18 T4-3a).
         #[prost(message, tag = "589839")]
         BakRestoreStaged(super::BakRestoreStaged),
+        /// 0x00090010 `bak.restore.verified` (SEAM-24; S4.18 T4-3b).
+        #[prost(message, tag = "589840")]
+        BakRestoreVerified(super::BakRestoreVerified),
         /// 0x00070015 `mgt.namespace.limits_updated` (SEAM-17; WP-D3-19 task 2).
         #[prost(message, tag = "458773")]
         MgtNamespaceLimitsUpdated(super::MgtNamespaceLimitsUpdated),
@@ -1562,6 +1565,37 @@ pub struct BakRestoreStaged {
     /// 32 B: the plan staging is bound to.
     #[prost(bytes = "vec", tag = "7")]
     pub plan_digest: Vec<u8>,
+}
+
+/// `BakRestoreVerified` (SEAM-24 §3.14.2, §3.14.3, §3.19; S4.18 T4-3b): CP-019 moved a restore Staged to Verified under
+/// its RestoreStage scope, in the verification's own transaction (T1), after a bounded snapshot scan of its `0x31` rows.
+/// A system action, no management actor. Identifiers and numbers only (the per-bucket levels stay in the record).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BakRestoreVerified {
+    /// 16 B `RestoreId`, never all zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub restore_id: Vec<u8>,
+    /// 16 B `BackupPolicyId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub policy_id: Vec<u8>,
+    /// The stage generation the restore was staged at, ≥ 1.
+    #[prost(uint64, tag = "3")]
+    pub stage_generation: u64,
+    /// 32 B: the plan staging is bound to.
+    #[prost(bytes = "vec", tag = "4")]
+    pub plan_digest: Vec<u8>,
+    /// Staged rows verified, ≥ 1.
+    #[prost(uint64, tag = "5")]
+    pub rows: u64,
+    /// Restored buckets, ≤ 1,024.
+    #[prost(uint32, tag = "6")]
+    pub buckets: u32,
+    /// Restored ObjectVersion rows, delete markers included.
+    #[prost(uint64, tag = "7")]
+    pub versions: u64,
+    /// Σ `logical_length` of the restored Object versions.
+    #[prost(uint64, tag = "8")]
+    pub logical_total_bytes: u64,
 }
 
 /// `MgtNamespaceSecurityProfileUpdated` (KMS 2e (ii-a2)): a namespace's security profile moved to its next version,

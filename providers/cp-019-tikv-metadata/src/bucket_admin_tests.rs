@@ -735,6 +735,27 @@ impl crate::restore_stage::StagingTxn for MemTxn<'_> {
             .collect())
     }
 
+    async fn staged_scan(
+        &mut self,
+        after: Option<Vec<u8>>,
+        limit: u32,
+    ) -> Result<crate::restore_stage::StagedRows, MdError> {
+        nv_stx_metadata::authority::check_scan_limit(limit)?;
+        let gate = self.stage_gate()?;
+        let r = match after {
+            Some(a) => gate.staged_range_from(&a)?,
+            None => gate.staged_range()?,
+        };
+        self.mem.pages.fetch_add(1, Ordering::SeqCst);
+        Ok(self
+            .mem
+            .visible()
+            .range(r.start..r.end)
+            .take(limit as usize)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect())
+    }
+
     async fn stage_delete(&mut self, keys: Vec<Vec<u8>>) -> Result<(), MdError> {
         for key in keys {
             self.stage_gate()?.staged_write(&key, false)?;
