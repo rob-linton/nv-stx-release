@@ -37,8 +37,11 @@ crc-fast      = { workspace = true }
 # an unknown critical TLV (PF_FORMAT_UNSUPPORTED).
 object-meta = []
 # S4.12 slice 1 (XO approval, 12 November 2026, option (a)): the SEAM-04 §3.12 stripe descriptor codec, whose one coding
-# scheme is the provisional 0x8001 (OD-PF-14 provisional, generic-host only, replaceable at M2). In no default set of
-# this crate; enabled by nv-stx-object-io's `ec-provisional`, which nv-stx-storage's `data-path` enables.
+# scheme is 0x8001 v1 (registered, SEAM-04 owner ruling 21 Nov: readable forever, its decoder never retired). In no
+# default set of this crate; enabled by nv-stx-object-io's `ec-provisional`, which nv-stx-storage's `data-path` enables,
+# so every product storage build (`default` and `generic`, x86_64 and aarch64) carries it whatever the write layout
+# (xtask `dist::tests::s4e_every_product_storage_build_carries_the_0x8001_codec` pins it on the resolved graphs). The
+# feature keeps its historical name.
 ec-provisional = []
 
 [dev-dependencies]

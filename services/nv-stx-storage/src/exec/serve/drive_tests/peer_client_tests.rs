@@ -45,6 +45,10 @@ use crate::exec::peer_client::{
 };
 use crate::exec::peer_stage::{PeerSession, PeerTarget};
 
+// S4.32 S4e: an erasure-coded stripe across three or four in-process storage servers, on this module's targets
+#[cfg(test)]
+mod s4e;
+
 const COORD: [u8; 16] = [0xC1; 16];
 const COMMIT: [u8; 16] = [0xC0; 16];
 const DEVICE: [u8; 16] = [0xDD; 16];

@@ -34,6 +34,9 @@ pub mod drive_io;
 pub mod durable;
 // S4.12 slice 1: one-stripe erasure coding (the injected ParityCoder, the EC plan, the stripe rows)
 pub mod ec;
+// S4.32 S4f: a cross-server stripe's peer members, fetched by the GET (SEAM-08 C4 FetchSource)
+#[cfg(feature = "ec-provisional")]
+pub mod ec_fetch;
 pub mod engine;
 pub mod export;
 pub mod failstop;

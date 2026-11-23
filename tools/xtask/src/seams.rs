@@ -315,6 +315,7 @@ const KEYS: &[&str] = &[
     "owner",
     "cp",
     "link-mode",
+    "cdylib-features",
 ];
 
 fn layer_name(l: &str) -> &'static str {
@@ -401,6 +402,18 @@ pub fn check_metadata(p: &Pkg, cat: &Catalogue, layers: &Layers, f: &mut Finding
     if (role == "provider" || role == "plugin") && p.meta_str("link-mode").is_none() {
         f.err(format!(
             "INV-WS-30: {n}: providers and plugins declare link-mode"
+        ));
+    }
+    // `cdylib-features` (what `dist --cdylib` adds) belongs only beside `link-mode = "cdylib"`, never `doca`
+    let cdf = p.meta_list("cdylib-features");
+    if !cdf.is_empty() && p.meta_str("link-mode") != Some("cdylib") {
+        f.err(format!(
+            "INV-WS-30: {n}: cdylib-features needs link-mode = \"cdylib\""
+        ));
+    }
+    if cdf.iter().any(|x| x == "doca") {
+        f.err(format!(
+            "INV-WS-30: {n}: cdylib-features never lists `doca` (OD-PF-14 (c))"
         ));
     }
     if let Some(cp) = p.meta_str("cp")
@@ -1055,6 +1068,27 @@ mod tests {
         );
         check_metadata(&p, &cat, &layers, &mut f);
         assert!(f.has("seams-owned must be empty"), "{f:?}");
+    }
+
+    /// `cdylib-features` (dist --cdylib, CP-012 EC packaging): ALLOW beside `link-mode = "cdylib"`; DENY on a
+    /// non-cdylib crate and DENY listing `doca`.
+    #[test]
+    fn cdylib_features_only_beside_cdylib_link_mode_and_never_doca() {
+        let (cat, _) = fixture();
+        let layers = Layers::parse(include_str!("../../../schemas/workspace/layers.toml")).unwrap();
+        let meta = |link: &str, cdf: &[&str]| json!({"seams-owned":[],"seams-consumed":["SEAM-16"],"layer":"provider","role":"provider","unsafe-policy":"restricted","unsafe-modules":["cabi_export"],"targets":["card"],"owner":"codecs","cp":"CP-012","link-mode":link,"cdylib-features":cdf});
+        let run = |m| {
+            let mut f = Findings::default();
+            check_metadata(&test_pkg("nv-stx-cp-012-ec", m, &[]), &cat, &layers, &mut f);
+            f
+        };
+        let ok = run(meta("cdylib", &["cabi-export"]));
+        assert!(
+            !ok.has("cdylib-features") && !ok.has("unknown metadata key"),
+            "{ok:?}"
+        );
+        assert!(run(meta("process", &["cabi-export"])).has("cdylib-features needs link-mode"));
+        assert!(run(meta("cdylib", &["doca"])).has("never lists `doca`"));
     }
 
     /// CT-WS-66 (SEAM-01 0.69, nv-stx's change 3): like the kernel, its buffer broker crate owns no seam. DENY: either
