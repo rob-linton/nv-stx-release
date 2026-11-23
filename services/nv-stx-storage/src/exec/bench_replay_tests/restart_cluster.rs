@@ -1996,6 +1996,7 @@ fn x_deletes_k1_and_k2(
             metered: false,
         },
         stamp,
+        None,
     )
     .expect("the key DELETE commits");
     let k2 = ObjectKey::from_wire_bytes(b"k2").unwrap();

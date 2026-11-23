@@ -1398,12 +1398,19 @@
         "metering capture stays off in product builds until the metering default flip (P1b-3c2), so a product answer is empty until then.",
         "Invoices (S4.20 P3, SEAM-25 §3.17 and §3.25): POST /v1/tenants/{tenant_id}/billing/invoices drafts one namespace's invoice for a closed period, rated by the built-in rating-v1 rate plan version from the closed IntervalUsage rows; GET .../billing/invoices/{invoice_id}?namespace_id= reads it; POST .../billing/invoices/{invoice_id}/finalize?namespace_id= finalizes it synchronously under If-Match with its gap-free number from the tenant's BillingSystem counter. ProductDispatch(ProductAdmin) (CP-023, Invoice 0x1C and BillingSystem 0x1F through storage's records.read and records.commit) at cluster authority only, for a system-home super administrator only (system.billing-admin is later);",
         "deny tests: another tenant's or namespace's invoice concealed, a tenantless non-super-admin refused, a finalized invoice refusing a finalize under another key, an interval of the period not closed, an unresolved gap, a stale If-Match, a nested insert with an ID the agent did not lend;",
-        "allow: the super administrator's draft, its get, one finalize, the same-key replay of each, and a second invoice of the tenant numbered -000002."
+        "allow: the super administrator's draft, its get, one finalize, the same-key replay of each, and a second invoice of the tenant numbered -000002.",
+        "Credit notes and payment records (S4.20 P4a, SEAM-25 §3.17 and §3.25): POST /v1/tenants/{tenant_id}/billing/credit-notes issues a credit note against a finalized invoice with its gap-free number INV-CN-<yyyy>-<seq:06> from the tenant's own BillingSystem credit-note counter; GET .../billing/credit-notes/{credit_note_id}?namespace_id= reads it; POST .../billing/payment-records records an external payment reference, a manual entry, a refund or a reversal against a finalized invoice; GET .../billing/payment-records/{payment_record_id}?namespace_id= reads it; the get of a finalized invoice adds the derived amount_due and payment_status. ProductDispatch(ProductAdmin) (CP-023, BillingDocument 0x1E insert-only through storage's records.read and records.commit) at cluster authority only, for a system-home super administrator only;",
+        "deny tests: another tenant's or namespace's credit note or payment record concealed, a tenantless non-super-admin refused, a credit note on a draft invoice, a credit beyond the invoice total less earlier credit notes, another currency, card data in external_reference (nothing written, never logged or audited), a reversal of an unknown record and a double reversal;",
+        "allow: the super administrator's credit note, payment record, refund and reversal, their gets, the same-key replay of each, and the finalized invoice's derived amount_due and payment_status."
       ],
       "operations": [
+        "tenants.billing.credit_notes.create",
+        "tenants.billing.credit_notes.get",
         "tenants.billing.invoices.create",
         "tenants.billing.invoices.finalize",
         "tenants.billing.invoices.get",
+        "tenants.billing.payment_records.create",
+        "tenants.billing.payment_records.get",
         "tenants.billing.usage.get"
       ],
       "requirement_refs": [
@@ -2017,11 +2024,12 @@
         "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings (namespaces.buckets.plugin_bindings.create, audit 107) binds such an installation to the caller's own bucket (owner only, else concealed 404), pinning its release and allowed hooks (else 422), Active when the release is staged on the node, with its T1 ext.binding.created row;",
         "no [dev_gate] release is 503 EXT_PROVIDER_MISSING.",
         "POST .../plugin-bindings/{plugin_binding_id}/enable (namespaces.buckets.plugin_bindings.enable, audit 108) and /disable (namespaces.buckets.plugin_bindings.disable, audit 109;",
-        "body teardown drain, cancel 501) change the owner's binding (else concealed 404): the binding is a sub-resource of the bucket, dispatched as DispatchRequest field 6 path_params (plugin_binding_id, its canonical bd_ text) beside the [tenant, namespace, bucket] chain, never a scope kind;",
+        "body teardown drain or cancel) change the owner's binding (else concealed 404): the binding is a sub-resource of the bucket, dispatched as DispatchRequest field 6 path_params (plugin_binding_id, its canonical bd_ text) beside the [tenant, namespace, bucket] chain, never a scope kind;",
         "the agent, CP-023 and storage each re-parse it and a malformed one is the concealed 404 (the agent's before anything is dispatched), and field 6 never reaches an authorization evaluate (storage refuses an evaluate carrying it);",
         "an enable of a Suspended binding is 409 EXT_BINDING_SUSPENDED (its reason is the host's to clear, S3.6), nothing written;",
         "an enable re-pins its installation as on create (else 422 or 404) and is Active when the release is staged on the node, else Pending;",
         "a disable needs no installation and leaves it Disabled;",
+        "a disable with teardown cancel (S3.9, CT-EXT-38) is 200 once its one transaction committed the Disabled state with mode cancel and the binding's next generation (a drained binding is moved on to cancel), after which the old generation's checkpoints, begin_output, finish_output, derived publications and proposed deletes are refused EXT_LEASE_FENCED, each publication rechecking the generation in its own transaction;",
         "each change writes a new generation, advances the bucket's binding set generation and emits binding.changed with its T1 ext.binding.enabled or ext.binding.disabled row in one transaction, and a request that changes nothing writes only its audit row and record.",
         "GET .../plugin-bindings/{plugin_binding_id}/config (namespaces.buckets.plugin_bindings.config.get, a T0 read, no audit) answers the owner's binding's {values, revision, schema_digest} with ETag \"r<generation>\" (else concealed 404, nothing written);",
         "PATCH .../config (namespaces.buckets.plugin_bindings.config.update, audit 117, ruling R27) takes {schema_digest, changes: set/unset} with If-Match (428 ERR_PRECONDITION_REQUIRED missing, 412 ERR_REVISION_CONFLICT stale) and Idempotency-Key (a replay answers the first revision, another body ERR_IDEMPOTENCY_KEY_REUSED), merges the changes into the stored values (apply_changes) and validates the whole candidate under the bucket_binding scope of the descriptor the binding pins (validate_settings;",

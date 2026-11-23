@@ -390,6 +390,7 @@ fn provider_origin() -> DispatchOrigin {
             provider_code: HOST_METHOD_METADATA_DISPATCH,
             provider: "cp-023".into(),
             release_digest: vec![0xc2; 32],
+            route_operation: String::new(),
         })),
     }
 }
@@ -890,6 +891,7 @@ fn ct_mgt_64_origin_deny_malformed_allow_well_formed() {
             provider_code: code,
             provider: name.into(),
             release_digest: digest,
+            route_operation: String::new(),
         })),
     };
     let long = "p".repeat(65);

@@ -141,6 +141,10 @@ pub struct PoolRegistration {
     pub pool_id: [u8; 16],
     pub fs_uuid: [u8; 16],
     pub attachment: Attachment,
+    /// (q192 G5) The `POOL.desc` `pool_generation` the registration names, when its source records one (SEAM-03's
+    /// infrastructure Pool `0x08` record does; the signed catalog's `pools[]` row does not): `open` refuses a
+    /// descriptor at any other generation. `None` checks no generation.
+    pub pool_generation: Option<u64>,
 }
 
 /// The `open` subset of §3.21 `PoolLifecycle` (§3.21a, 0.13): bind one registered pool on this node and return the

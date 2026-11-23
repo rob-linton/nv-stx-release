@@ -160,6 +160,7 @@ pub(crate) static FAMILIES: &[Family] = &[
     f!(Domain::Administrative, 0x1A, "GapRecord", Plain, false, [("namespace_id", Id), ("gap_id", Id)]),
     f!(Domain::Administrative, 0x1B, "UsageCorrection", Plain, false, [("namespace_id", Id), ("interval_start_ms", U64), ("correction_id", Id)]),
     f!(Domain::Administrative, 0x1C, "Invoice", Plain, false, [("invoice_id", Id)]),
+    f!(Domain::Administrative, 0x1E, "BillingDocument", Plain, false, [("doc_kind", U8), ("doc_id", Id)]),
     f!(Domain::Administrative, 0x1F, "BillingSystem", Plain, false, [("kind", U8), ("key", Esc)]),
     f!(Domain::Administrative, 0x2D, "SystemRoot", Plain, false, []),
     f!(Domain::Administrative, 0x2E, "NamespaceNameIndex", Plain, false, [("name", Esc)]),

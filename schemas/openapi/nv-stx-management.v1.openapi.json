@@ -338,6 +338,82 @@
         "required": ["policy_id", "dest_id", "repository_id", "destination"],
         "type": "object"
       },
+      "BillingCreditNoteIssue": {
+        "additionalProperties": false,
+        "description": "POST /v1/tenants/{tenant_id}/billing/credit-notes (S4.20 P4a; SEAM-25 §3.17 and §3.25): a credit note against one finalized invoice of the namespace of the path's tenant. currency is the invoice's; reason_code is closed; each line names an invoice line by its index (invoice_line, a decimal string) and a negative canonical exact decimal amount. No other field (400 otherwise)",
+        "properties": {
+          "currency": { "pattern": "^[A-Z]{3}$", "type": "string" },
+          "invoice_id": { "pattern": "^ix_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "lines": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "amount": { "maxLength": 64, "type": "string" },
+                "invoice_line": { "pattern": "^(0|[1-9][0-9]{0,2})$", "type": "string" }
+              },
+              "required": ["invoice_line", "amount"],
+              "type": "object"
+            },
+            "maxItems": 256,
+            "minItems": 1,
+            "type": "array"
+          },
+          "namespace_id": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "reason_code": {
+            "enum": ["billing_error", "service_credit", "goodwill", "duplicate_charge", "other"],
+            "type": "string"
+          }
+        },
+        "required": ["namespace_id", "invoice_id", "currency", "reason_code", "lines"],
+        "type": "object"
+      },
+      "BillingCreditNoteView": {
+        "additionalProperties": false,
+        "description": "One credit note of a namespace (S4.20 P4a; SEAM-25 §3.17 and §3.25), the same bytes from the create and the get; insert-only. number is its gap-free INV-CN-<yyyy>-<seq:06> from the tenant's credit-note counter and seq that counter's value. Money (each line amount, total) is a canonical exact decimal string in currency, never a number, and negative. issued_at_ms is the issue time in epoch milliseconds as a decimal string",
+        "properties": {
+          "credit_note_id": { "pattern": "^cd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "currency": { "pattern": "^[A-Z]{3}$", "type": "string" },
+          "invoice_id": { "pattern": "^ix_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "issued_at_ms": { "pattern": "^(0|[1-9][0-9]{0,15})$", "type": "string" },
+          "lines": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "amount": { "maxLength": 64, "type": "string" },
+                "invoice_line": { "pattern": "^(0|[1-9][0-9]{0,2})$", "type": "string" }
+              },
+              "required": ["invoice_line", "amount"],
+              "type": "object"
+            },
+            "maxItems": 256,
+            "minItems": 1,
+            "type": "array"
+          },
+          "namespace_id": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "number": { "maxLength": 64, "type": "string" },
+          "reason_code": {
+            "enum": ["billing_error", "service_credit", "goodwill", "duplicate_charge", "other"],
+            "type": "string"
+          },
+          "seq": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "tenant_id": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "total": { "maxLength": 64, "type": "string" }
+        },
+        "required": [
+          "credit_note_id",
+          "tenant_id",
+          "namespace_id",
+          "invoice_id",
+          "number",
+          "seq",
+          "currency",
+          "reason_code",
+          "lines",
+          "total",
+          "issued_at_ms"
+        ],
+        "type": "object"
+      },
       "BillingInvoiceDraft": {
         "additionalProperties": false,
         "description": "POST /v1/tenants/{tenant_id}/billing/invoices (S4.20 P3; SEAM-25 §3.17 and §3.25): the namespace of the path's tenant to invoice and the billing period [period_start_ms, period_end_ms), canonical decimal strings of epoch milliseconds aligned to the one-hour ledger interval, at most 24 intervals. No other field (400 otherwise)",
@@ -357,9 +433,14 @@
       },
       "BillingInvoiceView": {
         "additionalProperties": false,
-        "description": "One invoice of a namespace (S4.20 P3; SEAM-25 §3.17 and §3.25), the same bytes from the create, the finalize and the get for the same revision. revision is the invoice's decimal revision (ETag and If-Match \"r<revision>\"). The period is [period_start_ms, period_end_ms) in epoch milliseconds as decimal strings. engine is the rating engine (rating-v1), rate_versions the rate plan versions the lines were rated by, each with its digest. Money (unit_price, amount, subtotal, adjustments_total, total) is a canonical exact decimal string in currency, never a number; quantities are exact decimal strings in the meter's base unit. draft_inputs_digest is the SHA-256 of the draft's rating inputs. labels mark a draft rated on a development clock or a development ledger interval. finalization is present only once the invoice is finalized: its gap-free number <prefix>-<yyyy>-<seq:06>, seq, the finalization time, its time quality and the digest of the inputs it pinned",
+        "description": "One invoice of a namespace (S4.20 P3; SEAM-25 §3.17 and §3.25), the same bytes from the create, the finalize and the get for the same revision, except amount_due and payment_status (S4.20 P4a), present only on the get of a finalized invoice. revision is the invoice's decimal revision (ETag and If-Match \"r<revision>\"). The period is [period_start_ms, period_end_ms) in epoch milliseconds as decimal strings. engine is the rating engine (rating-v1), rate_versions the rate plan versions the lines were rated by, each with its digest. Money (unit_price, amount, subtotal, adjustments_total, total) is a canonical exact decimal string in currency, never a number; quantities are exact decimal strings in the meter's base unit. draft_inputs_digest is the SHA-256 of the draft's rating inputs. labels mark a draft rated on a development clock or a development ledger interval. finalization is present only once the invoice is finalized: its gap-free number <prefix>-<yyyy>-<seq:06>, seq, the finalization time, its time quality and the digest of the inputs it pinned. amount_due and payment_status (S4.20 P4a) are present only on the get of a finalized invoice, derived on read from its credit notes and payment records and never stored: amount_due = total − Σ credit notes − Σ payments + Σ refunds and reversals, a canonical exact decimal string that may be negative",
         "properties": {
           "adjustments_total": { "maxLength": 64, "type": "string" },
+          "amount_due": {
+            "description": "(S4.20 P4a) Present only on the get of a finalized invoice, derived on read and never stored: total − Σ credit notes − Σ payments + Σ refunds and reversals; may be negative",
+            "maxLength": 64,
+            "type": "string"
+          },
           "currency": { "pattern": "^[A-Z]{3}$", "type": "string" },
           "draft_inputs_digest": { "pattern": "^[0-9a-f]{64}$", "type": "string" },
           "engine": { "maxLength": 64, "type": "string" },
@@ -409,6 +490,11 @@
             "type": "array"
           },
           "namespace_id": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "payment_status": {
+            "description": "(S4.20 P4a) Present only on the get of a finalized invoice, derived on read from amount_due and never stored",
+            "enum": ["unpaid", "partially_paid", "paid", "overpaid"],
+            "type": "string"
+          },
           "period_end_ms": { "pattern": "^(0|[1-9][0-9]{0,15})$", "type": "string" },
           "period_start_ms": { "pattern": "^(0|[1-9][0-9]{0,15})$", "type": "string" },
           "rate_versions": {
@@ -447,6 +533,57 @@
           "total",
           "draft_inputs_digest",
           "labels"
+        ],
+        "type": "object"
+      },
+      "BillingPaymentRecordCreate": {
+        "additionalProperties": false,
+        "description": "POST /v1/tenants/{tenant_id}/billing/payment-records (S4.20 P4a; SEAM-25 §3.17 and §3.25): a payment against one finalized invoice of the namespace of the path's tenant. kind is an external payment reference, a manual entry, a refund or a reversal; amount is a positive canonical exact decimal in currency; received_at_ms is epoch milliseconds as a decimal string. external_reference (at most 256 bytes) is refused 422 BIL_PAYMENT_SECRET_REJECTED when it looks like card data; reverses names the reversed payment record of a reversal. No other field (400 otherwise)",
+        "properties": {
+          "amount": { "maxLength": 64, "type": "string" },
+          "currency": { "pattern": "^[A-Z]{3}$", "type": "string" },
+          "external_reference": { "maxLength": 256, "type": "string" },
+          "invoice_id": { "pattern": "^ix_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "kind": {
+            "enum": ["external_reference", "manual_entry", "refund", "reversal"],
+            "type": "string"
+          },
+          "namespace_id": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "received_at_ms": { "pattern": "^(0|[1-9][0-9]{0,15})$", "type": "string" },
+          "reverses": { "pattern": "^py_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        "required": ["namespace_id", "invoice_id", "kind", "currency", "amount", "received_at_ms"],
+        "type": "object"
+      },
+      "BillingPaymentRecordView": {
+        "additionalProperties": false,
+        "description": "One payment record of a namespace (S4.20 P4a; SEAM-25 §3.17 and §3.25), the same bytes from the create and the get; insert-only. amount is a positive canonical exact decimal string in currency, never a number; received_at_ms and recorded_at_ms are epoch milliseconds as decimal strings. external_reference and reverses are present only when the create carried them",
+        "properties": {
+          "amount": { "maxLength": 64, "type": "string" },
+          "currency": { "pattern": "^[A-Z]{3}$", "type": "string" },
+          "external_reference": { "maxLength": 256, "type": "string" },
+          "invoice_id": { "pattern": "^ix_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "kind": {
+            "enum": ["external_reference", "manual_entry", "refund", "reversal"],
+            "type": "string"
+          },
+          "namespace_id": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "payment_record_id": { "pattern": "^py_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "received_at_ms": { "pattern": "^(0|[1-9][0-9]{0,15})$", "type": "string" },
+          "recorded_at_ms": { "pattern": "^(0|[1-9][0-9]{0,15})$", "type": "string" },
+          "reverses": { "pattern": "^py_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "tenant_id": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        "required": [
+          "payment_record_id",
+          "tenant_id",
+          "namespace_id",
+          "invoice_id",
+          "kind",
+          "currency",
+          "amount",
+          "received_at_ms",
+          "recorded_at_ms"
         ],
         "type": "object"
       },
@@ -3046,12 +3183,14 @@
       },
       "PluginBindingCreate": {
         "additionalProperties": false,
-        "description": "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings (S2.7 task 3 slice 1, API-B29; SEAM-16 §3.8): the tenant installation to bind, the release digest it pins (the binding pins it as it is, with the installation's schema digest), and the hook subscriptions, each hook at most once and one the installation allows. sync and streaming take deadline_ms (1-30000), other modes none. settings (slice 2) are the binding's bucket_binding-scope values, validated against the staged release's descriptor (SEAM-17 §3.16.6 step 7) and stored canonical; absent settings are validated as the empty object. A configless release, or one whose descriptor has no bucket_binding scope, takes none: sent settings are refused. A refused value is 422 MGT_FIELD_INVALID (MGT_FIELD_NOT_INTEGER for a non-integer), never echoed. output (S3.5 (b)) names the binding's derived-output grant: destination_grant is a DestinationGrant ID, 32 lower-case hex digits, not all zero, that must be a live grant of the bucket's namespace covering this bucket and release; an absent grant or another namespace's is 404 ERR_CONCEALED_NOT_FOUND, a revoked or expired grant, one for another bucket or release, or one tied to a binding is 422 MGT_FIELD_INVALID; absent output means no derived output, and output.prefix is not built. No selectors, limits or replay policy: an unknown member is refused 422 MGT_FIELD_INVALID",
+        "description": "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings (S2.7 task 3 slice 1, API-B29; SEAM-16 §3.8): the tenant installation to bind, the release digest it pins (the binding pins it as it is, with the installation's schema digest), and the hook subscriptions, each hook at most once and one the installation allows. sync and streaming take deadline_ms (1-30000), other modes none. settings (slice 2) are the binding's bucket_binding-scope values, validated against the staged release's descriptor (SEAM-17 §3.16.6 step 7) and stored canonical; absent settings are validated as the empty object. A configless release, or one whose descriptor has no bucket_binding scope, takes none: sent settings are refused. A refused value is 422 MGT_FIELD_INVALID (MGT_FIELD_NOT_INTEGER for a non-integer), never echoed. output (S3.5 (b)) names the binding's derived-output grant: destination_grant is a DestinationGrant ID, either its canonical gt_ text form (as nv-stxctl grant create prints it) or its 16 bytes as 32 lower-case hex digits, not all zero, that must be a live grant of the bucket's namespace covering this bucket and release; an absent grant or another namespace's is 404 ERR_CONCEALED_NOT_FOUND, a revoked or expired grant, one for another bucket or release, or one tied to a binding is 422 MGT_FIELD_INVALID; absent output means no derived output, and output.prefix is not built. No selectors, limits or replay policy: an unknown member is refused 422 MGT_FIELD_INVALID",
         "properties": {
           "installation_id": { "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
           "output": {
             "additionalProperties": false,
-            "properties": { "destination_grant": { "pattern": "^[0-9a-f]{32}$", "type": "string" } },
+            "properties": {
+              "destination_grant": { "pattern": "^(gt_[0-9a-hjkmnp-tv-z]{26}|[0-9a-f]{32})$", "type": "string" }
+            },
             "required": ["destination_grant"],
             "type": "object"
           },
@@ -11525,6 +11664,117 @@
         }
       ]
     },
+    "/v1/tenants/{tenant_id}/billing/credit-notes": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "tenant_id",
+          "required": true,
+          "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "tenants.billing.credit_notes.create",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/BillingCreditNoteIssue" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/BillingCreditNoteView" } }
+            },
+            "description": "The new credit note"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Issue a credit note against one finalized invoice of a namespace (S4.20 P4a; SEAM-25 §3.17 and §3.25; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 reading and writing its own Invoice 0x1C, BillingDocument 0x1E and BillingSystem 0x1F rows through storage's records.read and records.commit, ROUTE origin). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). A system-home super administrator only (mgmt:tenants.billing.credit_notes.create through an Active System system.super-admin binding; system.billing-admin is later): a system principal without it is 403 AUZ_DENIED; a tenant-home principal on its own tenant is 403 AUZ_DENIED and on another tenant's path the concealed 404, nothing sent. The agent's target is [path tenant, the body's namespace_id]; a namespace of another tenant, and an invoice of another tenant or namespace, are the concealed 404. The body is {namespace_id, invoice_id, currency, reason_code, lines}: each line names an invoice line by its index and a negative canonical exact decimal amount; any other field is 400. The agent lends exactly one kernel-minted CreditNoteId for the dispatch. The credit note takes its gap-free number INV-CN-<yyyy>-<seq:06> from the tenant's own credit-note BillingSystem 0x1F counter; its |total| is at most the invoice total less its earlier credit notes (otherwise 422 BIL_CREDIT_EXCEEDS_INVOICE, held under concurrency by the counter's compare-and-set). A draft invoice is 409 ERR_FAILED_PREREQUISITE and another currency than the invoice's 422 BIL_CURRENCY_MISMATCH. It is written insert-only as a BillingDocument 0x1E of doc_kind 2 in one transaction with its T1 audit event (bil.credit_note.issued) and the actor's idempotency record; a same-key replay answers the original credit note. Idempotency-Key is required",
+        "x-nv-stx-action": "mgmt:tenants.billing.credit_notes.create",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B25",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 16384,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
+    },
+    "/v1/tenants/{tenant_id}/billing/credit-notes/{credit_note_id}": {
+      "get": {
+        "operationId": "tenants.billing.credit_notes.get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "namespace_id",
+            "required": true,
+            "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/BillingCreditNoteView" } }
+            },
+            "description": "The credit note"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "One credit note of a namespace (S4.20 P4a; SEAM-25 §3.17 and §3.25; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 reading its own BillingDocument 0x1E rows through storage's records.read, ROUTE origin). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). A system-home super administrator only (mgmt:tenants.billing.credit_notes.get through an Active System system.super-admin binding; system.billing-admin is later): a system principal without it is 403 AUZ_DENIED; a tenant-home principal on its own tenant is 403 AUZ_DENIED and on another tenant's path the concealed 404, nothing sent. The agent's target is [path tenant, the namespace_id query word]; a namespace of another tenant, and a credit note of another tenant or namespace, are the concealed 404. The answer is the credit note, byte-identical to the create's answer; a credit note is insert-only, so the answer carries no ETag",
+        "x-nv-stx-action": "mgmt:tenants.billing.credit_notes.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B25",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "tenant_id",
+          "required": true,
+          "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "credit_note_id",
+          "required": true,
+          "schema": { "pattern": "^cd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
     "/v1/tenants/{tenant_id}/billing/invoices": {
       "parameters": [
         {
@@ -11616,7 +11866,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "One invoice of a namespace, draft or finalized (S4.20 P3; SEAM-25 §3.17 and §3.25; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 reading its own Invoice 0x1C rows through storage's records.read, ROUTE origin). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). A system-home super administrator only (mgmt:tenants.billing.invoices.get through an Active System system.super-admin binding; system.billing-admin is later): a system principal without it is 403 AUZ_DENIED; a tenant-home principal on its own tenant is 403 AUZ_DENIED and on another tenant's path the concealed 404, nothing sent. The agent's target is [path tenant, the namespace_id query word]; a namespace of another tenant, and an invoice of another tenant or namespace, are the concealed 404. The answer is the invoice, byte-identical to the create's or the finalize's answer for the same revision; ETag is the invoice revision, \"r<revision>\"",
+        "summary": "One invoice of a namespace, draft or finalized (S4.20 P3; SEAM-25 §3.17 and §3.25; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 reading its own Invoice 0x1C rows through storage's records.read, ROUTE origin). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). A system-home super administrator only (mgmt:tenants.billing.invoices.get through an Active System system.super-admin binding; system.billing-admin is later): a system principal without it is 403 AUZ_DENIED; a tenant-home principal on its own tenant is 403 AUZ_DENIED and on another tenant's path the concealed 404, nothing sent. The agent's target is [path tenant, the namespace_id query word]; a namespace of another tenant, and an invoice of another tenant or namespace, are the concealed 404. The answer is the invoice, byte-identical to the create's or the finalize's answer for the same revision, except that the get of a finalized invoice adds amount_due and payment_status (S4.20 P4a), derived on read from its credit notes and payment records and never stored: amount_due = total − Σ credit notes − Σ payments + Σ refunds and reversals; ETag is the invoice revision, \"r<revision>\"",
         "x-nv-stx-action": "mgmt:tenants.billing.invoices.get",
         "x-nv-stx-authority": ["cluster"],
         "x-nv-stx-channel-delegable": false,
@@ -11718,6 +11968,117 @@
         "x-nv-stx-roles": [],
         "x-nv-stx-route-class": "ProductDispatch"
       }
+    },
+    "/v1/tenants/{tenant_id}/billing/payment-records": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "tenant_id",
+          "required": true,
+          "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "tenants.billing.payment_records.create",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/BillingPaymentRecordCreate" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/BillingPaymentRecordView" } }
+            },
+            "description": "The new payment record"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Record a payment against one finalized invoice of a namespace: an external payment reference, a manual entry, a refund or a reversal (S4.20 P4a; SEAM-25 §3.17 and §3.25; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 reading and writing its own Invoice 0x1C and BillingDocument 0x1E rows through storage's records.read and records.commit, ROUTE origin). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). A system-home super administrator only (mgmt:tenants.billing.payment_records.create through an Active System system.super-admin binding; system.billing-admin is later): a system principal without it is 403 AUZ_DENIED; a tenant-home principal on its own tenant is 403 AUZ_DENIED and on another tenant's path the concealed 404, nothing sent. The agent's target is [path tenant, the body's namespace_id]; a namespace of another tenant, and an invoice of another tenant or namespace, are the concealed 404. The body is {namespace_id, invoice_id, kind, currency, amount, received_at_ms} with an optional external_reference and, for a reversal, reverses: amount is a positive canonical exact decimal in the invoice's currency; any other field is 400. The agent lends exactly one kernel-minted PaymentRecordId for the dispatch. external_reference is at most 256 bytes and screened for card data (a 13-19 digit Luhn-valid run, a card-verification-like field name, track-data markers): a match is refused 422 BIL_PAYMENT_SECRET_REJECTED with nothing written, and the value is never logged or audited. A reversal names an existing, not yet reversed external_reference or manual_entry record of the same invoice and tenant (otherwise 422 MGT_FIELD_INVALID; a second reversal of the same record is 409 ERR_FAILED_PREREQUISITE). A draft invoice is 409 ERR_FAILED_PREREQUISITE. It is written insert-only as a BillingDocument 0x1E of doc_kind 3 in one transaction with its T1 audit event (bil.payment.recorded) and the actor's idempotency record; a same-key replay answers the original record. Idempotency-Key is required",
+        "x-nv-stx-action": "mgmt:tenants.billing.payment_records.create",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B25",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 2048,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
+    },
+    "/v1/tenants/{tenant_id}/billing/payment-records/{payment_record_id}": {
+      "get": {
+        "operationId": "tenants.billing.payment_records.get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "namespace_id",
+            "required": true,
+            "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/BillingPaymentRecordView" } }
+            },
+            "description": "The payment record"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "One payment record of a namespace (S4.20 P4a; SEAM-25 §3.17 and §3.25; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 reading its own BillingDocument 0x1E rows through storage's records.read, ROUTE origin). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). A system-home super administrator only (mgmt:tenants.billing.payment_records.get through an Active System system.super-admin binding; system.billing-admin is later): a system principal without it is 403 AUZ_DENIED; a tenant-home principal on its own tenant is 403 AUZ_DENIED and on another tenant's path the concealed 404, nothing sent. The agent's target is [path tenant, the namespace_id query word]; a namespace of another tenant, and a payment record of another tenant or namespace, are the concealed 404. The answer is the payment record, byte-identical to the create's answer; a payment record is insert-only, so the answer carries no ETag",
+        "x-nv-stx-action": "mgmt:tenants.billing.payment_records.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B25",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "tenant_id",
+          "required": true,
+          "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "payment_record_id",
+          "required": true,
+          "schema": { "pattern": "^py_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
     },
     "/v1/tenants/{tenant_id}/billing/usage": {
       "get": {

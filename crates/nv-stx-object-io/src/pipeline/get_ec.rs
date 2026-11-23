@@ -122,9 +122,24 @@ pub(super) struct EcStripe {
     fetched: Mutex<Vec<Option<Arc<FetchedMember>>>>,
 }
 
+/// S4.32 S5e part 2 (#4028 review M1): whether a member fetch's refusal says its HOLDER is unreachable, so the GET asks
+/// it nothing more: the session lost (`ERR_TRANSPORT_LOST`), the exchange's budget spent (`ERR_DEADLINE_EXCEEDED`), or no
+/// session to it at all (`ERR_DEPENDENCY_UNAVAILABLE`), the codes the host's fetcher gives a dead or hung peer. Any other
+/// code (the holder answered: `IO_NOT_FOUND` for a record not there, an integrity failure of that one record, a
+/// malformed answer) is that member's refusal only.
+fn holder_unreachable(code: nv_stx_errors::ErrorCode) -> bool {
+    use nv_stx_errors::err::{
+        ERR_DEADLINE_EXCEEDED, ERR_DEPENDENCY_UNAVAILABLE, ERR_TRANSPORT_LOST,
+    };
+    code == ERR_TRANSPORT_LOST
+        || code == ERR_DEADLINE_EXCEEDED
+        || code == ERR_DEPENDENCY_UNAVAILABLE
+}
+
 /// S4.32 S5e (S4f review M2): one GET's memory of its peer holders, shared by every stripe it bound. A holder whose
-/// fetch failed is not asked again for the rest of the GET (each later member it holds is decoded from its stripe, or
-/// read from another placement), and fetches from one holder take turns, so a dead or hung holder costs the GET one
+/// fetch found it unreachable ([`holder_unreachable`]) is not asked again for the rest of the GET (each later member it
+/// holds is decoded from its stripe, or read from another placement; a refusal of one member only skips that member),
+/// and fetches from one holder take turns, so a dead or hung holder costs the GET one
 /// attempt and one exchange budget, never one per window. The turn is an async lock: no thread blocks on it, and no
 /// `std::sync` lock is held across a fetch.
 #[derive(Default)]
@@ -1955,24 +1970,34 @@ impl EcStripe {
                     }
                     return Some(got);
                 }
+                // S4.32 S5e part 2 (#4028 review M1): one record that does not check out is that member's failure, not
+                // its holder's: the member is skipped here, and the holder is still asked for its other members
                 Ok(got) => {
-                    holders.fail(p.node);
                     tracing::warn!(
                         stripe = ?self.stripe_id,
                         member = index,
                         holder = ?p.node,
                         kind = got.kind,
-                        "io.get: a fetched stripe member failed its descriptor check (identity, kind, span or CRC); it is not used, and the holder is not asked again by this GET"
+                        "io.get: a fetched stripe member failed its descriptor check (identity, kind, span or CRC); it is not used"
                     );
                 }
-                Err(e) => {
+                Err(e) if holder_unreachable(e.0) => {
                     holders.fail(p.node);
                     tracing::warn!(
                         stripe = ?self.stripe_id,
                         member = index,
                         holder = ?p.node,
                         code = %e.0,
-                        "io.get: a stripe member's fetch from its peer holder failed; the holder is not asked again by this GET"
+                        "io.get: a stripe member's peer holder is unreachable; the holder is not asked again by this GET"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        stripe = ?self.stripe_id,
+                        member = index,
+                        holder = ?p.node,
+                        code = %e.0,
+                        "io.get: a stripe member's peer holder refused that member; it is skipped, and the holder is still asked for its others"
                     );
                 }
             }
@@ -2850,5 +2875,31 @@ mod tests {
         ));
         s.offer_repair(6, &PAYLOAD, None);
         assert_eq!(queue.len(), 1, "CONTROL: offered");
+    }
+
+    /// S4.32 S5e part 2 (#4028 review M1): only an unreachable holder is dropped for the rest of a GET.
+    /// - DENY (the holder is asked nothing more): a lost session, a spent exchange budget, no session at all.
+    /// - ALLOW (the member is skipped, the holder kept): a record not there, an integrity failure of that record, a
+    ///   malformed answer, an access refusal.
+    #[test]
+    fn s432_s5e2_only_an_unreachable_holder_is_dropped() {
+        use nv_stx_errors::{err, io};
+
+        use super::holder_unreachable;
+        for c in [
+            err::ERR_TRANSPORT_LOST,
+            err::ERR_DEADLINE_EXCEEDED,
+            err::ERR_DEPENDENCY_UNAVAILABLE,
+        ] {
+            assert!(holder_unreachable(c), "{c}: the holder is dropped");
+        }
+        for c in [
+            io::IO_NOT_FOUND,
+            io::IO_INTEGRITY_FAILURE,
+            err::ERR_MALFORMED_MESSAGE,
+            err::ERR_CONCEALED_DENIED,
+        ] {
+            assert!(!holder_unreachable(c), "{c}: only that member is skipped");
+        }
     }
 }

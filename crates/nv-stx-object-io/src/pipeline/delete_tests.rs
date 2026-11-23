@@ -2607,7 +2607,7 @@ fn job_delete(
     selector: PublicVersionSelector,
     g: u8,
     versioning: Option<&dyn VersionPolicy>,
-    job: &TestJob,
+    job: &dyn DeleteJob,
     now: Option<QualifiedTime>,
 ) -> Result<DeleteOutcome, NvStxError> {
     let ctx = crate::pipeline::publication::tests::context_naming(selector);
@@ -2699,6 +2699,108 @@ fn s425_a_job_deletes_an_unversioned_current_object() {
     seed_bucket(&md, &ctx, Versioning::Unversioned);
     put(&md, &ctx, GEN_A, 0x41);
     job_delete(&md, PublicVersionSelector::Null, GEN_A, None, &HELD, None).unwrap();
+    let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap();
+    assert!(head.record.current.is_empty());
+}
+
+/// [`TestJob`] (admitted) whose binding lives in the delete's bucket, so the delete rechecks its generation.
+#[derive(Debug)]
+struct BoundDeleteJob;
+
+impl DeleteJob for BoundDeleteJob {
+    fn key(&self) -> nv_stx_metadata::authority::JobKey {
+        HELD.key()
+    }
+    fn grant(&self) -> nv_stx_metadata::authority::DestinationGrantKey {
+        HELD.grant()
+    }
+    fn admit(
+        &self,
+        row: Option<&nv_stx_metadata::records::job::Job>,
+        grant: Option<&nv_stx_metadata::records::destination_grant::DestinationGrant>,
+    ) -> Result<Option<nv_stx_metadata::records::job::Job>, NvStxError> {
+        HELD.admit(row, grant)
+    }
+    fn admit_bucket(&self, bucket: &BucketRecord) -> Result<(), NvStxError> {
+        HELD.admit_bucket(bucket)
+    }
+    fn binding_bucket(&self) -> Option<nv_stx_types::id::BucketId> {
+        Some(bucket_ctx().bucket)
+    }
+}
+
+/// S3.9 (CT-EXT-38), propose_delete: a job started under binding generation 1. DENY: once the binding is disabled with
+/// cancel (generation 2, mode cancel), the stale job's proposed delete is refused `EXT_LEASE_FENCED` and every row is
+/// byte-exact. ALLOW: under its live generation the same proposal deletes the object.
+#[test]
+fn s39_a_stale_jobs_delete_is_fenced_once_its_binding_is_cancelled() {
+    use crate::pipeline::publication::tests::{
+        binding_at, bound_job_row, seed_binding, seed_record,
+    };
+    use nv_stx_metadata::records::plugin_binding::{DesiredState, DisableMode, EffectiveState};
+    let job = |md: &Mem, ctx: &RequestContext| {
+        let mut j = bound_job_row(1);
+        j.job_id = vec![0x5A; 16];
+        seed_record(md, ctx, &HELD.key(), &j);
+    };
+    let ctx = context();
+    let b = bucket_ctx().bucket;
+    // DENY
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    job(&md, &ctx);
+    seed_binding(
+        &md,
+        &ctx,
+        &binding_at(
+            b,
+            2,
+            DesiredState::Disabled,
+            DisableMode::Cancel,
+            EffectiveState::Disabled,
+        ),
+    );
+    let before = md.0.lock().unwrap().rows.clone();
+    let e = job_delete(
+        &md,
+        PublicVersionSelector::Null,
+        GEN_A,
+        None,
+        &BoundDeleteJob,
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::ext::EXT_LEASE_FENCED, "{e:?}");
+    assert!(
+        md.0.lock().unwrap().rows == before,
+        "the fenced delete changed no row"
+    );
+    // ALLOW
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    job(&md, &ctx);
+    seed_binding(
+        &md,
+        &ctx,
+        &binding_at(
+            b,
+            1,
+            DesiredState::Enabled,
+            DisableMode::Unspecified,
+            EffectiveState::Active,
+        ),
+    );
+    job_delete(
+        &md,
+        PublicVersionSelector::Null,
+        GEN_A,
+        None,
+        &BoundDeleteJob,
+        None,
+    )
+    .unwrap();
     let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap();
     assert!(head.record.current.is_empty());
 }
@@ -3073,3 +3175,7 @@ fn s425_sweep_the_cursor_rule_is_strictly_ascending_under_the_fence() {
         b"a".to_vec()
     );
 }
+
+/// q193 (b): group DELETE transactions.
+#[path = "delete_group_tests.rs"]
+mod group;

@@ -37,6 +37,12 @@
 //! write whose request context names the selector's namespace, whose bucket is the selector's and whose key starts
 //! with its prefix, never another bucket's. Every arm, disarm and hit is a `tracing::warn!` naming the point; the
 //! prefix is logged by its length only, never its bytes, and no principal is logged.
+//!
+//! **`ext.worker.kill` at run time (S3.9 P3, CT-ERR-29).** The same registry also takes `ext.worker.kill` (action
+//! `kill_process` at the agent), which acts at the worker supervisor's call site of every binding worker the binding
+//! resolver starts ([`BindingFaults`]): a call of a binding of the selector's namespace and bucket on an object key
+//! under its prefix kills the worker mid-call (`EXT_WORKER_CRASHED`), once per `max_hits`, so `max_hits` 1 kills a
+//! job's first attempt and its retry runs on a fresh worker.
 
 #[cfg(feature = "dev-failpoints")]
 use std::sync::Mutex;
@@ -367,8 +373,12 @@ pub(crate) fn outbox_duplicates_from_env() -> Vec<Vec<u8>> {
 /// - `ext.worker.kill`: the worker is killed while the call waits for its answer; the gate refuses with
 ///   `EXT_WORKER_CRASHED` and the next call is served by a fresh worker, as after a real crash.
 ///
+/// (S3.9 P3) Either takes a hit count, `<name>[@<hook>]:<count>=<prefix>` (`count` 1..=1 000 000): the arm acts on the
+/// next `count` matching calls only, then is disarmed, so `ext.worker.kill@object.committed:1=<prefix>` kills a job's
+/// first attempt and lets its retry run; without it the arm acts on every matching call.
+///
 /// Compiled only in a `dev-worker` (so `bed-config-source`) build with `dev-failpoints`; any other build ignores the
-/// names like every unknown one. An unknown `ext.*` name or an empty prefix is logged and arms nothing.
+/// names like every unknown one. An unknown `ext.*` name, a bad count or an empty prefix is logged and arms nothing.
 #[cfg(feature = "dev-worker")]
 #[derive(Debug, Default)]
 pub(crate) struct ExtArms {
@@ -404,23 +414,69 @@ pub(crate) enum DevPoint {
     W6(W6),
     /// `io.w7.after_ack`.
     W7,
+    /// (S3.9 P3) `ext.worker.kill` (SEAM-20 §3.28): the worker supervisor's kill, on the binding resolver's
+    /// supervisors ([`BindingFaults`]).
+    WorkerKill,
 }
 
 #[cfg(feature = "dev-failpoints")]
 impl DevPoint {
     /// The point named `name`, if this build compiles it.
     pub(crate) fn parse(name: &str) -> Option<Self> {
+        use nv_stx_extension::supervisor::CallFault;
         W6::parse(name)
             .map(Self::W6)
             .or_else(|| W7::parse(name).map(|_| Self::W7))
+            .or_else(|| {
+                (CallFault::parse(name)? == CallFault::WorkerKill).then_some(Self::WorkerKill)
+            })
     }
 
-    /// The SEAM-05 §3.29 name.
+    /// The SEAM-05 §3.29 (an `io.*` point) or SEAM-20 §3.28 (`ext.worker.kill`) name.
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::W6(p) => p.name(),
             Self::W7 => W7::AfterAck.name(),
+            Self::WorkerKill => nv_stx_extension::supervisor::CallFault::WorkerKill.name(),
         }
+    }
+}
+
+/// (S3.9 P3) The SCC-armed `ext.worker.kill` entries as one binding's supervisor sees them (the binding resolver's,
+/// `resolver::Resolver::bound`): an entry acts on a call of that binding's worker, on any hook, when its selector names
+/// the binding's namespace and bucket and a prefix of the call's object key; each call it acts on counts one of its
+/// `max_hits`, so `max_hits` 1 kills one call (a job's first attempt) and its retry runs. Never another bucket's.
+#[cfg(feature = "dev-failpoints")]
+pub(crate) struct BindingFaults {
+    dev: Arc<DevFaults>,
+    namespace: [u8; 16],
+    bucket: [u8; 16],
+}
+
+#[cfg(feature = "dev-failpoints")]
+impl BindingFaults {
+    /// The entries of `dev` for the binding of `bucket` in `namespace`.
+    pub(crate) fn new(dev: Arc<DevFaults>, namespace: [u8; 16], bucket: [u8; 16]) -> Self {
+        Self {
+            dev,
+            namespace,
+            bucket,
+        }
+    }
+}
+
+#[cfg(feature = "dev-failpoints")]
+impl nv_stx_extension::supervisor::CallFaults for BindingFaults {
+    fn fire(
+        &self,
+        _hook: nv_stx_extension_api::hooks::HookId,
+        object: &[u8],
+    ) -> Option<nv_stx_extension::supervisor::CallFault> {
+        self.dev
+            .fire_at(&self.namespace, &self.bucket, object, Instant::now(), |p| {
+                p == DevPoint::WorkerKill
+            })
+            .map(|_| nv_stx_extension::supervisor::CallFault::WorkerKill)
     }
 }
 
@@ -439,6 +495,8 @@ impl ExtArms {
                         failpoint = a.fault.name(),
                         hook = a.hook.map_or("any", |h| h.name()),
                         prefix = %String::from_utf8_lossy(&a.prefix),
+                        // S3.9 P3: 0 is the always-on form
+                        count = a.count.as_ref().map_or(0, |c| c.armed()),
                         "bed failpoint armed"
                     );
                     arms.push(a);
@@ -446,7 +504,7 @@ impl ExtArms {
                 Err(reason) => tracing::error!(
                     item,
                     reason,
-                    "bed failpoint refused: not <name>[@<catalogue hook>]=<non-empty key prefix>; nothing armed"
+                    "bed failpoint refused: not <name>[@<catalogue hook>][:<count>]=<non-empty key prefix>; nothing armed"
                 ),
             }
         }
@@ -699,18 +757,29 @@ impl DevFaults {
         now: Instant,
         want: impl Fn(DevPoint) -> bool,
     ) -> Option<DevPoint> {
+        let ns = ctx.scope().namespace;
+        self.fire_at(ns.as_bytes(), bucket.as_bytes(), key.as_bytes(), now, want)
+    }
+
+    /// As [`Self::fire`], for a write or call named by its namespace, bucket and object key bytes (S3.9 P3: a binding
+    /// worker's call, [`BindingFaults`]).
+    pub(crate) fn fire_at(
+        &self,
+        ns: &[u8],
+        bucket: &[u8],
+        key: &[u8],
+        now: Instant,
+        want: impl Fn(DevPoint) -> bool,
+    ) -> Option<DevPoint> {
         let mut g = self.lock();
         if g.live.is_empty() {
             return None;
         }
         g.purge(now);
-        let ns = ctx.scope().namespace;
         let id = g
             .live
             .iter()
-            .find(|(_, e)| {
-                want(e.point) && e.selects(ns.as_bytes(), bucket.as_bytes(), key.as_bytes())
-            })
+            .find(|(_, e)| want(e.point) && e.selects(ns, bucket, key))
             .map(|(k, _)| k.clone())?;
         let e = g.live.get_mut(&id)?;
         e.hits = e.hits.saturating_add(1);
@@ -853,11 +922,13 @@ mod tests {
     #[cfg(all(feature = "dev-worker", feature = "dev-failpoints"))]
     #[test]
     fn the_ext_failpoints_arm_the_supervisor_by_hook_and_key_prefix() {
-        use nv_stx_extension::supervisor::{CallFault, FaultArm};
+        use nv_stx_extension::supervisor::{CallFault, FaultArm, HitCount};
         use nv_stx_extension_api::hooks::HookId;
+        // S3.9 P3: `:<count>` arms the next `count` matching calls only; a bad count arms nothing
         let spec = "ext.hook.timeout=c4fault-admit/, io.w6.before_commit=fpb-, \
                     ext.worker.kill@object.pre-publish=c4fault-pp/, ext.worker.kill=, ext.outbox.duplicate=x/, \
-                    ext.hook.timeout@get.admit=c4fault-get/, ext.worker.kill@object.prepublish=c4fault-typo/";
+                    ext.hook.timeout@get.admit=c4fault-get/, ext.worker.kill@object.prepublish=c4fault-typo/, \
+                    ext.worker.kill@object.committed:1=cp8k/, ext.worker.kill@object.committed:0=cp8z/";
         assert_eq!(
             ExtArms::parse(spec).arms,
             vec![
@@ -865,16 +936,25 @@ mod tests {
                     fault: CallFault::HookTimeout,
                     hook: None,
                     prefix: b"c4fault-admit/".to_vec(),
+                    count: None,
                 },
                 FaultArm {
                     fault: CallFault::WorkerKill,
                     hook: HookId::from_name("object.pre-publish"),
                     prefix: b"c4fault-pp/".to_vec(),
+                    count: None,
                 },
                 FaultArm {
                     fault: CallFault::HookTimeout,
                     hook: HookId::from_name("get.admit"),
                     prefix: b"c4fault-get/".to_vec(),
+                    count: None,
+                },
+                FaultArm {
+                    fault: CallFault::WorkerKill,
+                    hook: HookId::from_name("object.committed"),
+                    prefix: b"cp8k/".to_vec(),
+                    count: HitCount::new(1),
                 },
             ]
         );
@@ -1042,6 +1122,59 @@ mod tests {
                 .arm(&arm_of(65, "io.w7.after_ack", ns(), 0x14, "p"), t0);
             assert_eq!(r.error_code, "ERR_LIMIT_EXCEEDED");
             assert_eq!(f2.dev.live(t0), 64);
+        }
+
+        /// S3.9 P3 (CT-ERR-29): an SCC-armed `ext.worker.kill` with `max_hits` 1, as a binding's supervisor sees it
+        /// ([`BindingFaults`]). ALLOW: the first call of the binding of the selector's namespace and bucket on a key
+        /// under its prefix is killed. DENY: the second and third such calls are not (the entry ended at its count, and a
+        /// disarm reports it ended with 1 hit); a call of a binding of another bucket or namespace, or on another key,
+        /// never fires and never takes the count; the W6/W7 sites never see the kill entry.
+        #[test]
+        fn s39_an_scc_armed_worker_kill_fires_once_for_its_binding_only() {
+            use nv_stx_extension::supervisor::{CallFault, CallFaults};
+            let fp = fresh();
+            let ns16: [u8; 16] = ns().try_into().unwrap();
+            let committed =
+                nv_stx_extension_api::hooks::HookId::from_name("object.committed").expect("hook");
+            let mut once = arm_of(9, "ext.worker.kill", ns(), 0x14, "cp8k/");
+            once.max_hits = 1;
+            assert_eq!(state(&fp.dev.arm(&once, Instant::now())), FaultState::Armed);
+            let mine = BindingFaults::new(Arc::clone(&fp.dev), ns16, [0x14; 16]);
+            let other_bucket = BindingFaults::new(Arc::clone(&fp.dev), ns16, [0x15; 16]);
+            let other_ns = BindingFaults::new(Arc::clone(&fp.dev), [0x77; 16], [0x14; 16]);
+            assert_eq!(other_bucket.fire(committed, b"cp8k/a"), None);
+            assert_eq!(other_ns.fire(committed, b"cp8k/a"), None);
+            assert_eq!(mine.fire(committed, b"x/cp8k/a"), None);
+            // the IO sites never take a kill entry
+            assert_eq!(at(&fp, "cp8k/a"), None);
+            assert_eq!(
+                fp.dev
+                    .fire_at(&ns16, &[0x14; 16], b"cp8k/a", Instant::now(), |p| p
+                        == DevPoint::W7),
+                None
+            );
+            assert_eq!(
+                mine.fire(committed, b"cp8k/a"),
+                Some(CallFault::WorkerKill),
+                "ALLOW: the first call"
+            );
+            assert_eq!(mine.fire(committed, b"cp8k/a"), None, "the 2nd call");
+            assert_eq!(mine.fire(committed, b"cp8k/b"), None, "the 3rd call");
+            let d = fp.dev.disarm(
+                &FaultDisarm {
+                    id: once.id.clone(),
+                    all: false,
+                    request_id: Vec::new(),
+                },
+                Instant::now(),
+            );
+            assert_eq!((state(&d), d.hits), (FaultState::Ended, 1));
+            // PRESERVE: a name storage does not compile on this path stays refused
+            let r = fp.dev.arm(
+                &arm_of(10, "ext.hook.timeout", ns(), 0x14, "cp8k/"),
+                Instant::now(),
+            );
+            assert_eq!(r.error_code, "ERR_UNSUPPORTED");
         }
 
         /// The ruling's extra test: a disarm after a storage restart is a no-op answering "not armed" (a restart is a

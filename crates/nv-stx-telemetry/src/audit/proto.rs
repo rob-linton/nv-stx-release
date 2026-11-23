@@ -753,6 +753,9 @@ pub mod audit_details {
         /// 0x00090010 `bak.restore.verified` (SEAM-24; S4.18 T4-3b).
         #[prost(message, tag = "589840")]
         BakRestoreVerified(super::BakRestoreVerified),
+        /// 0x00090011 `bak.restore.stage_failed` (SEAM-24; S4.18 T4-3d).
+        #[prost(message, tag = "589841")]
+        BakRestoreStageFailed(super::BakRestoreStageFailed),
         /// 0x00070015 `mgt.namespace.limits_updated` (SEAM-17; WP-D3-19 task 2).
         #[prost(message, tag = "458773")]
         MgtNamespaceLimitsUpdated(super::MgtNamespaceLimitsUpdated),
@@ -810,6 +813,12 @@ pub mod audit_details {
         /// 0x00070027 `bil.invoice.finalized` (SEAM-25; S4.20 P3).
         #[prost(message, tag = "458791")]
         BilInvoiceFinalized(super::BilInvoiceFinalized),
+        /// 0x00070028 `bil.credit_note.issued` (SEAM-25; S4.20 P4a).
+        #[prost(message, tag = "458792")]
+        BilCreditNoteIssued(super::BilCreditNoteIssued),
+        /// 0x00070029 `bil.payment.recorded` (SEAM-25; S4.20 P4a).
+        #[prost(message, tag = "458793")]
+        BilPaymentRecorded(super::BilPaymentRecorded),
         /// 0x000B0001 `con.binding.requested` (SEAM-23).
         #[prost(message, tag = "720897")]
         ConBindingRequested(super::ConBindingRequested),
@@ -1633,6 +1642,31 @@ pub struct BakRestoreVerified {
     pub logical_total_bytes: u64,
 }
 
+/// `BakRestoreStageFailed` (SEAM-24 §3.14.2, §3.19; S4.18 T4-3d; the SEAM-18 owner's ruling of 23 November 2026): a
+/// restore's staging failed at a step the storage kernel ran, Staging to Failed{code}, in the same transaction as the
+/// Failed record (T1). A system action. Identifiers and numbers only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BakRestoreStageFailed {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B `RestoreId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub restore_id: Vec<u8>,
+    /// The stage generation that failed, ≥ 1.
+    #[prost(uint64, tag = "3")]
+    pub stage_generation: u64,
+    /// Batches the record had staged (0 allowed).
+    #[prost(uint64, tag = "4")]
+    pub batches_staged: u64,
+    /// A registered SEAM-20 code name.
+    #[prost(string, tag = "5")]
+    pub code: String,
+    /// 1 stage, 2 complete, 3 verify.
+    #[prost(uint32, tag = "6")]
+    pub step: u32,
+}
+
 /// `MgtNamespaceSecurityProfileUpdated` (KMS 2e (ii-a2)): a namespace's security profile moved to its next version,
 /// committed by CP-019 in the version's own transaction (T1). Only the new default's mode, never its settings,
 /// provider, key authority or security domain, and the key's fingerprint, never the `Idempotency-Key`.
@@ -2015,6 +2049,66 @@ pub struct BilInvoiceFinalized {
     /// The invoice is development-labelled.
     #[prost(bool, tag = "9")]
     pub development: bool,
+}
+
+/// `BilCreditNoteIssued` (S4.20 P4a; SEAM-25 §3.17, INV-BIL-35): one credit note issued against a finalized invoice,
+/// written by nv-stx-storage as the namespace's T1 `audit.required` event in the transaction of the BillingDocument
+/// 0x1E insert (doc_kind 2) and the BillingSystem 0x1F credit-note number counter write; a same-key replay writes none.
+/// The credit note is the envelope's target (`resource_kind` "credit_note", its CreditNoteId). Ids, counters and the
+/// number only: never an amount, a line, a reason text or a key.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BilCreditNoteIssued {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B: the namespace, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub namespace_id: Vec<u8>,
+    /// 16 B: the CreditNoteId (0x0097), never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub credit_note_id: Vec<u8>,
+    /// 16 B: the credited InvoiceId (0x0095), never all zero.
+    #[prost(bytes = "vec", tag = "4")]
+    pub invoice_id: Vec<u8>,
+    /// 1..=64 bytes: the gap-free number, `INV-CN-<yyyy>-<seq:06>`.
+    #[prost(string, tag = "5")]
+    pub number: String,
+    /// >= 1: the number's sequence.
+    #[prost(uint64, tag = "6")]
+    pub seq: u64,
+    /// 8 B: the request key's SEAM-20 fingerprint, never the key.
+    #[prost(bytes = "vec", tag = "7")]
+    pub key_fingerprint: Vec<u8>,
+}
+
+/// `BilPaymentRecorded` (S4.20 P4a; SEAM-25 §3.17, INV-BIL-35): one payment record against an invoice, written by
+/// nv-stx-storage as the namespace's T1 `audit.required` event in the BillingDocument 0x1E insert's (doc_kind 3)
+/// own transaction; a same-key replay writes none. The payment record is the envelope's target (`resource_kind`
+/// "payment_record", its PaymentRecordId). Ids and codes only: never an amount, the external reference (never logged
+/// or audited) or a key.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BilPaymentRecorded {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B: the namespace, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub namespace_id: Vec<u8>,
+    /// 16 B: the PaymentRecordId (0x0098), never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub payment_record_id: Vec<u8>,
+    /// 16 B: the InvoiceId (0x0095), never all zero.
+    #[prost(bytes = "vec", tag = "4")]
+    pub invoice_id: Vec<u8>,
+    /// 1..=4: 1 external_reference, 2 manual_entry, 3 refund, 4 reversal.
+    #[prost(uint32, tag = "5")]
+    pub payment_kind: u32,
+    /// Empty, or 16 B: the reversed record's PaymentRecordId, never all zero; non-empty iff `payment_kind` is 4.
+    #[prost(bytes = "vec", tag = "6")]
+    pub reverses: Vec<u8>,
+    /// 8 B: the request key's SEAM-20 fingerprint, never the key.
+    #[prost(bytes = "vec", tag = "7")]
+    pub key_fingerprint: Vec<u8>,
 }
 
 /// `MgtDevFault` (S2.13 PR-3): the card's relay of a storage failpoint; never the key prefix's bytes, a principal or a

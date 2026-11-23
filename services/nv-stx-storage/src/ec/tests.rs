@@ -570,3 +570,54 @@ fn s432_s4e_cp012_is_loaded_only_when_the_cluster_layout_is_ec() {
         .unwrap();
     assert!(Arc::ptr_eq(&reused, &node_local.coder));
 }
+
+/// S4.32 S5e part 2 item 1: ONE EC gate. A source scan of this crate's `src/`: exactly one file defines
+/// `const EC_GATE_OPEN` (code, not comments), and it is `src/ec.rs`; S5's W1 placement (`exec/cross_server.rs`) imports
+/// that constant, so flipping it opens the write layout and the placement together.
+/// - DENY: a second `const EC_GATE_OPEN` anywhere in `src/` (a test module too) fails the scan.
+/// - ALLOW: `src/ec.rs` defines it and `exec/cross_server.rs` names `crate::ec::EC_GATE_OPEN`.
+#[test]
+fn s432_s5e_one_ec_gate() {
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+    }
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    walk(&src, &mut files);
+    // non-vacuity: the walk saw this crate's tree
+    assert!(
+        files.len() > 50,
+        "{} files under {}",
+        files.len(),
+        src.display()
+    );
+    let code = |text: &str, needle: &str| {
+        text.lines()
+            .any(|l| l.split("//").next().unwrap_or("").contains(needle))
+    };
+    // built, so this scan's own source is not a match
+    let definition = ["const ", "EC_GATE_OPEN"].concat();
+    let mut defining: Vec<String> = files
+        .iter()
+        .filter(|f| code(&std::fs::read_to_string(f).unwrap(), &definition))
+        .map(|f| f.strip_prefix(&src).unwrap().display().to_string())
+        .collect();
+    defining.sort();
+    assert_eq!(
+        defining,
+        vec!["ec.rs".to_string()],
+        "exactly one EC gate, in src/ec.rs"
+    );
+    let cross = std::fs::read_to_string(src.join("exec/cross_server.rs")).unwrap();
+    assert!(
+        code(&cross, "use crate::ec::EC_GATE_OPEN;"),
+        "S5's W1 placement reads THE gate"
+    );
+}

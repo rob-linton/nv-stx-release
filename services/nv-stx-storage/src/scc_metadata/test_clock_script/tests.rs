@@ -379,6 +379,7 @@ fn tclk_c_the_session_admits_the_operation_for_the_agent_alone() {
             provider_code: nv_stx_mgmt_api::scc::HOST_METHOD_METADATA_DISPATCH,
             provider: "cp-023".into(),
             release_digest: vec![0xc2; 32],
+            route_operation: String::new(),
         })),
     };
     let set6 = set("6", SCRIPT);

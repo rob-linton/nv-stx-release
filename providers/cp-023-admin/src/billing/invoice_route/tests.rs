@@ -61,6 +61,8 @@ const IC: [u8; 16] = [0xC3; 16];
 /// Request IDs.
 const RID: [u8; 16] = [0x41; 16];
 const RID_B: [u8; 16] = [0x42; 16];
+/// (S4.20 P4a) The BillingDocument family a finalized invoice's get scans.
+const FAMILY_DOCUMENT: u8 = 0x1E;
 
 // ---- the stand-in storage -----------------------------------------------------------------------------------------
 
@@ -217,8 +219,11 @@ impl Stand {
                 read_time,
             };
         }
+        // (S4.20 P4a) the get of a finalized invoice scans the tenant's BillingDocuments (an empty prefix, storage's
+        // rule for a tenant-scope family)
         assert!(
-            matches!(b.family, FAMILY_USAGE | FAMILY_GAP),
+            matches!(b.family, FAMILY_USAGE | FAMILY_GAP)
+                || (b.family == FAMILY_DOCUMENT && b.prefix.as_deref() == Some("")),
             "a prefix read of family {:#x}",
             b.family
         );
@@ -908,7 +913,20 @@ fn s420p3_allow_get_reads_back_and_finalize_numbers_the_first_invoice() {
 
     let g = run(&s, &get_req(TA, NS, IA));
     assert_eq!(g.status, 200);
-    assert_eq!(g.body, f.body, "the GET answers the finalize's bytes");
+    // (S4.20 P4a) the get of a finalized invoice is the finalize's bytes plus the derived amount_due and
+    // payment_status (registry: "byte-identical ... except that the get of a finalized invoice adds" them)
+    let mut gv = json(&g);
+    let gm = gv.as_object_mut().unwrap();
+    assert_eq!(gm.remove("amount_due"), Some(serde_json::json!("0.6")));
+    assert_eq!(
+        gm.remove("payment_status"),
+        Some(serde_json::json!("unpaid"))
+    );
+    assert_eq!(gv, json(&f), "the GET answers the finalize's fields");
+    assert!(
+        json(&f).get("amount_due").is_none(),
+        "the finalize answers no settlement"
+    );
     assert_eq!(g.etag_revision, Some(2));
 }
 
