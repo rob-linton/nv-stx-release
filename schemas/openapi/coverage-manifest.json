@@ -655,8 +655,9 @@
         "on agent.mgmt.cluster the cluster session check (S1.18: storage's internal.auz.session_resolve over the SCC, R-A clock) runs before routing (OD-MGT-27), and a verified session gets 501 ERR_FEATURE_PLANNED until the agent's dispatch to CP-023 ships (a later piece).",
         "In production the agent has no kernel clock source and no storage launch token yet, so the check answers 503.",
         "A ProductDispatch row never makes its feature implemented and the served document omits it.",
-        "encryption_default selected is refused 501 at the handler until a later slice.",
+        "S4.10b: encryption_default selected (the release of CP-011 the host links statically, aes-256-gcm version 1, a security_domain_id and, optionally, a key_authority) is accepted: CP-019 writes it as the 0xC0 default and buckets created afterwards get an encrypted 0xC1 row in that security domain; any other provider is EXT_PROVIDER_MISSING, also in a build without CP-011, another suite ERR_UNSUPPORTED, and nothing is stored. The route does not register the security domain with the KMS. S4.10b2-2: the default is bound to the security domain's registration (0xC3, read in the write's transaction): no registration ERR_FAILED_PREREQUISITE, a key_authority or suite other than the registration's MGT_FIELD_INVALID naming the field, an absent key_authority filled from the registration.",
         "S4.8 task 3 adds an optional compression_default (none, or the release of CP-010 the host links statically with lz4 version 3): CP-019 writes it as 0xC0 NamespaceDefaults field 2 and CreateBucket carries it in the new bucket's 0x03 BucketContext; any other provider is EXT_PROVIDER_MISSING, also in a build without CP-010, and nothing is stored.",
+        "S4.9 slice 1 adds an optional dedup_default (none, or the release of CP-009 the host links statically with fixed-size version 1): CP-019 writes it as 0xC0 NamespaceDefaults field 3 and CreateBucket carries it in the new bucket's 0x03 BucketContext; any other provider is EXT_PROVIDER_MISSING, also in a build without CP-009, another chunking version ERR_UNSUPPORTED, dedup with compression or encryption ERR_UNSUPPORTED, and nothing is stored.",
         "Planned: the dispatch, the CP-023 handler, custody and key lifecycle routes.",
         "S4.7 slice 5 adds POST /v1/namespaces/{namespace_id}/role-bindings and .../role-binding-revocations (namespaces.role_bindings.create and .revoke), ProductDispatch(ProductAdmin) at cluster authority on the same path: the tenant root grants or revokes a built-in namespace role (namespace.admin, namespace.key-admin), and CP-019 writes the 0x43 row with its NsPolicy bump, T1 audit row and idempotency record in one transaction.",
         "S4.14 adds GET /v1/namespaces/{namespace_id}/keys (namespaces.keys.list, mgmt:namespaces.keys.list held by namespace.key-admin): the agent asks internal.auz.evaluate with kms_op, storage mints the SEAM-14 KmsAdminAssertion on ALLOW, the agent sends DispatchRequest.kms_admin to CP-023, which posts the KmsAdminRequest over mTLS to the KMS card's /v1/system/kms/admin-requests and answers the KmsAdminResult unchanged;",
@@ -1064,6 +1065,7 @@
         "nv-stxctl capabilities show",
         "nv-stxctl config export",
         "nv-stxctl config show",
+        "nv-stxctl config webhook-file put",
         "nv-stxctl core disable",
         "nv-stxctl core enable",
         "nv-stxctl health show",
@@ -1242,6 +1244,7 @@
         "system.config.export",
         "system.config.get",
         "system.config.validate",
+        "system.config.webhook_files.put",
         "system.diagnostics.get",
         "system.footprint.get"
       ],
@@ -1370,7 +1373,13 @@
         "the_validate_route_and_answer_are_pinned",
         "the_verification_policy_forms",
         "the_view_is_cut_at_128_sorted_and_details_are_bounded",
-        "upload_complete_creates_one_operation_served_across_a_restart"
+        "upload_complete_creates_one_operation_served_across_a_restart",
+        "webhook_file_put_journals_one_batch_and_the_helper_writes_the_file",
+        "webhook_file_put_needs_node_admin",
+        "webhook_file_put_never_logs_or_journals_the_content",
+        "webhook_file_put_refuses_a_name_outside_the_grammar",
+        "webhook_file_put_refuses_bad_bodies",
+        "webhook_file_put_replays_and_refuses_a_reused_key"
       ],
       "title": "remote administration, zero-plugin boot and local recovery"
     },
@@ -1929,7 +1938,7 @@
         "the helper's InstallRelease then ActivateGeneration, then 0x8032 active or failed with the helper's code, the operation's terminal rev and the matching audit record in one batch;",
         "no result in time leaves activating and the operation awaiting_reconciliation.",
         "Each accepted create mints a fresh InstallationId (0x0042).",
-        "`nv-stxctl plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>] [--idempotency-key <key>]` calls it.",
+        "`nv-stxctl plugins install <sha256:…> [--instance <cp-NNN>] [--expected-generation <n>] [--idempotency-key <key>]` calls it (the provider form with --instance, the plugin form without).",
         "Tested against a fake helper;",
         "not run on a card.",
         "PATCH /v1/system/plugin-installations/{installation_id} (system.plugin_installations.update, S2.2 task 5b) records desired_state enabled or disabled (removed, release and config ERR_UNSUPPORTED) and never the effective state, which follows the provider unit (ADMIN §3 L103;",
@@ -2660,6 +2669,7 @@
       "cli_commands": [
         "nv-stxctl console bindings show",
         "nv-stxctl console renew",
+        "nv-stxctl console revoke",
         "nv-stxctl console unregister"
       ],
       "feature_id": "API-P14",
@@ -2686,13 +2696,19 @@
         "agent.mgmt conceals it and the console channel refuses it (check 6).",
         "A removed binding is 204 with no state batch and one J1 audit-only con.binding.removed with unchanged = true (a failed write never changes the answer);",
         "a pending or transferring one is 409 ERR_OPERATION_NOT_CANCELLABLE (transferring: no cancelled claim state exists yet, SEAM-13 0.31 / SEAM-23 0.5).",
-        "Not yet: the console-side handler of con.binding.released."
+        "Not yet: the console-side handler of con.binding.released.",
+        "S5.16 task 5: POST /v1/system/console-bindings/{binding_id}/credentials/revoke (LocalOnly, node-root on agent.mgmt.local, no body;",
+        "`sudo nv-stxctl console revoke <binding_id>`) works with the console offline: an active binding moves to revoked with revoked_credential_floor (key 21) at its current credential_generation in one teardown-class batch with a J1 con.binding.revoked record (action 13, actor node-root);",
+        "then con.binding.released (reason revoked) if connected, and the channel task ends. A revoked binding whose floor is below its credential_generation has it raised (the defence edge); one at it is a no-op, 200 with nothing journalled. Pending, transferring or removed: 409 ERR_OPERATION_NOT_CANCELLABLE.",
+        "Console-initiated: SESSION_ERROR(CON_CREDENTIAL_REVOKED) or a channel open refused 409 CON_CREDENTIAL_REVOKED runs the card's one handler con.binding.console_revoked: an active binding at the session's own credential_generation moves to revoked with key 21 at it (J1 con.binding.revoked, system actor), and the channel task stops dialling until a local re-authorization or unregister;",
+        "another generation writes nothing and backs off; any other refusal or a transport loss keeps the binding and the backoff. The transferring exits wait for a card transfer writer."
       ],
       "operations": [
         "system.console_bindings.create",
         "system.console_bindings.credentials_renew",
         "system.console_bindings.delete",
-        "system.console_bindings.get"
+        "system.console_bindings.get",
+        "system.console_bindings.revoke"
       ],
       "owner": {
         "provider": null,
@@ -2705,6 +2721,7 @@
         "SEAM-23 §3.4.1",
         "SEAM-23 §3.4.2",
         "SEAM-23 §3.5.1",
+        "SEAM-23 §3.6.2",
         "SEAM-23 §3.7.3"
       ],
       "stage": "M0",
@@ -2712,6 +2729,7 @@
       "tests": [
         "a_201_that_fails_its_checks_journals_nothing_more",
         "a_checked_200_activates_the_pending_binding_in_one_batch",
+        "a_console_revoke_ends_the_redials_and_records_revoked",
         "a_console_that_does_not_match_the_pin_is_refused_before_any_request",
         "a_denied_reauthorization_fails_the_claim_and_keeps_the_binding",
         "a_failed_unchanged_record_never_changes_the_no_op_answer",
@@ -2730,6 +2748,7 @@
         "a_released_channel_task_ends_and_never_redials",
         "a_removed_binding_stays_removed_across_a_restart",
         "a_replay_answers_the_same_202_and_a_different_body_conflicts",
+        "a_revoke_of_a_pending_transferring_or_removed_binding_is_refused_and_journals_nothing",
         "a_second_register_reserves_the_next_generation",
         "a_transferring_binding_is_refused_and_journals_nothing",
         "allow_create_sends_the_section_3_4_2_body",
@@ -2743,7 +2762,9 @@
         "console_bindings_show_gets_the_binding_view",
         "console_problems_pass_through_or_become_dependency_unavailable",
         "console_renew_parses_to_the_local_post",
+        "console_revoke_parses_to_the_local_post",
         "console_unregister_parses_to_the_local_delete",
+        "ct_con_16_a_card_local_revoke_raises_the_floor_and_refuses_the_revoked_generation_offline",
         "ct_con_44_binding_vectors_decode_and_reencode_byte_identically",
         "ct_con_44_claim_vectors_decode_and_reencode_byte_identically",
         "ct_con_44_consumed_vectors_decode_and_reencode_byte_identically",
@@ -2754,6 +2775,7 @@
         "deny_a_wrong_anchor_spki_name_or_expired_leaf",
         "each_terminal_answer_fails_the_claim_with_its_cause",
         "every_profile_breach_is_key_possession_failed",
+        "only_a_console_credential_revocation_ends_the_redials",
         "register_journals_two_batches_and_answers_202",
         "register_needs_an_unrestricted_node_admin",
         "register_then_admin_approves_then_the_card_activates",
@@ -2766,6 +2788,7 @@
         "the_builder_matches_the_oracle_tbs_and_its_signature_verifies",
         "the_card_gives_up_at_expiry_plus_grace",
         "the_cluster_listener_refuses_register",
+        "the_console_revocation_handler_acts_only_on_the_current_generation_of_an_active_binding",
         "the_console_unregister_is_never_carried_over_the_channel",
         "the_device_code_never_leaves_the_seal",
         "the_idempotency_key_is_checked_before_the_body",

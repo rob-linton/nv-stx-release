@@ -210,6 +210,9 @@ pub(crate) struct PoolFixture {
     pub(crate) other_key_id: KeyId,
     /// Namespace B's BEP (suite [`POOL_SUITE`]).
     pub(crate) other_bep: BucketEncryptionProfileId,
+    /// (S4.10d, [`Genesis::second_bep`]) A second BEP of [`Fixture::domain`] (suite [`POOL_SUITE`]), so a test holds
+    /// two encrypted buckets of one namespace under different BEPs; `None` otherwise.
+    pub(crate) second_bep: Option<BucketEncryptionProfileId>,
     /// (S4.3, [`Genesis::rotated`]) The KEK bytes of [`Fixture::key_id`] version 1, so a test can wrap a DEK under
     /// the now `DecryptOnly` version itself; `None` otherwise.
     pub(crate) v1_kek: Option<[u8; KEY_LEN]>,
@@ -256,6 +259,9 @@ pub(crate) struct Genesis {
     /// (S4.15 MV-a; needs `software`) After the manifest-auth entries, the genesis namespace's `metadata-value` domain
     /// ([`MetadataValueFixture`]) in [`METADATA_VALUE_ENTRIES`] more entries (its working key is never revoked).
     pub(crate) metadata_value: bool,
+    /// (S4.10d; needs `pool`) After every entry above, a second BEP of the domain ([`PoolFixture::second_bep`]) in
+    /// [`SECOND_BEP_ENTRIES`] more entry.
+    pub(crate) second_bep: bool,
     /// The domain's namespace scope, (tenant, namespace), when a caller pins it (S4.12b C2b-2: storage's route test
     /// admits one fixed namespace); `None`, every other caller: a fresh random scope.
     pub(crate) scope: Option<([u8; 16], [u8; 16])>,
@@ -267,6 +273,9 @@ pub(crate) const METADATA_VALUE_ENTRIES: u64 = 5;
 
 /// The entries a [`Genesis::rotated`] genesis adds after the pool's: the rotation to version 2.
 pub(crate) const ROTATED_ENTRIES: u64 = 1;
+
+/// The entries a [`Genesis::second_bep`] genesis adds after all the others: the second BEP.
+pub(crate) const SECOND_BEP_ENTRIES: u64 = 1;
 
 /// The development genesis: 1-of-1, a store, version 1 active. It writes entries 1..=8 (10 with `revoke_v1`, and
 /// [`POOL_ENTRIES`] more with `pool`).
@@ -280,6 +289,7 @@ pub(crate) const DEV: Genesis = Genesis {
     manifest_auth: false,
     rotated: false,
     metadata_value: false,
+    second_bep: false,
     scope: None,
 };
 
@@ -473,9 +483,16 @@ pub(crate) fn genesis(state_dir: &Path, g: Genesis) -> Fixture {
             .unwrap(),
             other_key_id: KeyId::from_bytes(random16()).unwrap(),
             other_bep: BucketEncryptionProfileId::from_bytes(random16()).unwrap(),
+            second_bep: g
+                .second_bep
+                .then(|| BucketEncryptionProfileId::from_bytes(random16()).unwrap()),
             v1_kek: None,
         });
     }
+    assert!(
+        !g.second_bep || g.pool,
+        "harness: a second-BEP genesis is a pool genesis"
+    );
     assert!(
         !g.rotated || (g.pool && !g.revoke_v1),
         "harness: a rotated genesis is a pool genesis without revoke_v1"
@@ -790,6 +807,26 @@ fn populate_store(
             &mut next,
         );
     }
+    // S4.10d: a second BEP of the domain (the same security domain and suite as the pool's), after every other entry
+    let second_bep = f.pool.and_then(|p| p.second_bep);
+    if let Some(second) = second_bep {
+        let security_domain = f
+            .domain
+            .security_domain()
+            .expect("harness: a pool genesis's domain names its security domain");
+        store
+            .put_bep(
+                &next(),
+                &f.scope,
+                &second,
+                &BepRecord {
+                    security_domain,
+                    suite_code: POOL_SUITE.0,
+                    suite_version: POOL_SUITE.1,
+                },
+            )
+            .unwrap();
+    }
     let base = if revoke_v1 { 10 } else { 8 };
     let want = base
         + if f.pool.is_some() { POOL_ENTRIES } else { 0 }
@@ -797,6 +834,11 @@ fn populate_store(
         + manifest_auth_entries(f.manifest_auth.is_some(), revoke_v1)
         + if f.metadata_value.is_some() {
             METADATA_VALUE_ENTRIES
+        } else {
+            0
+        }
+        + if second_bep.is_some() {
+            SECOND_BEP_ENTRIES
         } else {
             0
         };

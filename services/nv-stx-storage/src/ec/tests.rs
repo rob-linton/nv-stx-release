@@ -15,7 +15,10 @@ use std::sync::Arc;
 use nv_stx_errors::{NvStxError, err};
 use nv_stx_object_io::pipeline::ec::{CoderBufs, ParityCoder};
 
-use super::{EcLayout, EcProviderConfig, at_start, parse_layout, setup};
+use super::{
+    EcLayout, EcProviderConfig, at_start, decoder, holds_ec_members, parse_layout,
+    read_coder_at_start, setup,
+};
 
 /// GF(2^8)/0x11D multiplication, carry-less with reduction (test code only; shares nothing with CP-012's tables).
 fn gmul(mut a: u8, mut b: u8) -> u8 {
@@ -368,9 +371,11 @@ fn a_layout_without_a_coder_refuses_the_start() {
     assert!(setup(Some(l), Some(Arc::new(Other))).is_err());
 }
 
-/// S4.12 slice 2, XO condition 3: with the key off the loader is never called. `[ec_provider]` naming a library that
-/// does not exist starts fine without `ec_layout` (an open would fail: nothing was opened); the same provider with the
-/// layout set is opened, and its absence refuses the start, naming the key. A layout without a provider is refused.
+/// S4.12 slice 2, XO condition 3: with the key off the write setup never calls the loader. [`at_start`] with
+/// `[ec_provider]` naming a library that does not exist and no `ec_layout` builds no write setup (an open would fail:
+/// nothing was opened; since S4.32 S4e-3 that provider is the read/repair-only decoder's, [`read_coder_at_start`], tested
+/// in `s432_s4e3_the_decoder_is_loaded_whatever_the_write_layout`); the same provider with the layout set is opened,
+/// and its absence refuses the start, naming the key. A layout without a provider is refused.
 #[test]
 fn the_key_off_never_calls_the_loader() {
     let l = EcLayout { k: 4, m: 2 };
@@ -387,6 +392,49 @@ fn the_key_off_never_calls_the_loader() {
     );
     let e = at_start(Some(l), None).unwrap_err();
     assert!(e.contains("no parity coder"), "{e}");
+}
+
+/// S4.32 S4e-3 (SEAM-04 owner ruling OD-PF-14 (b), 21 November 2026): the decoder the GET engine and the reclaimer take
+/// ([`decoder`], as `ExecHost`'s spawn computes it from both starts' [`at_start`] and [`read_coder_at_start`]).
+/// - DENY: without `[ec_provider]` nothing is loaded and there is no decoder, with or without `ec_layout` (the layout
+///   alone is refused by `at_start`, as before).
+/// - ALLOW (fail closed): `[ec_provider]` without `ec_layout` opens the library, so one that cannot be loaded refuses
+///   the start naming the key; it is never skipped. The real library decodes in
+///   `ec_tests::s4e3::s432_s4e3_allow_a_node_switched_back_to_copies_still_decodes_and_repairs_its_stripes`.
+/// - PRESERVE: with `ec_layout` set the read path takes the write setup's coder and nothing is loaded a second time
+///   (the absent library is not opened by `read_coder_at_start`).
+#[test]
+fn s432_s4e3_the_decoder_is_loaded_whatever_the_write_layout() {
+    let l = EcLayout { k: 4, m: 2 };
+    let absent = EcProviderConfig {
+        library: std::path::PathBuf::from("/nonexistent/nvstx-s4e3/libnv_stx_cp_012_ec.so"),
+        sha256: [0x5A; 32],
+    };
+    // DENY
+    assert!(!holds_ec_members(None) && holds_ec_members(Some(&absent)));
+    assert!(read_coder_at_start(None, None).unwrap().is_none());
+    assert!(read_coder_at_start(Some(l), None).unwrap().is_none());
+    assert!(decoder(None, None).is_none());
+    // ALLOW, fail closed: the named decoder is opened without a layout
+    let e = read_coder_at_start(None, Some(&absent))
+        .err()
+        .expect("a named decoder is loaded");
+    assert!(
+        e.contains("ec_provider") && e.contains("cannot open"),
+        "{e}"
+    );
+    let read = test_coder();
+    let d = decoder(None, Some(&read)).expect("the read/repair-only decoder");
+    assert!(Arc::ptr_eq(&d, &read));
+    // PRESERVE: the write layout's coder serves reads; nothing else is loaded
+    assert!(
+        read_coder_at_start(Some(l), Some(&absent))
+            .unwrap()
+            .is_none()
+    );
+    let write = setup(Some(l), Some(test_coder())).unwrap().unwrap();
+    let d = decoder(Some(&write), None).expect("the write coder");
+    assert!(Arc::ptr_eq(&d, &write.coder));
 }
 
 /// S4.32 S5 (XO, 22 Nov 2026): the start-up protection line. Without `ec_layout`, one copy on this node and no pool or
@@ -428,4 +476,97 @@ fn s432_s5_the_startup_line_names_the_protection_in_effect() {
         ("ec", 2, 2, 1, 1)
     );
     assert_eq!((p.servers_tolerated, p.domain), (0, "node"));
+}
+
+/// S4.32 S4e, CP-012 for the cluster layout when its effective layout is EC (the gate open AND an EC key value), and,
+/// S4e-3 (SEAM-04 owner ruling OD-PF-14 (b), nv-stx5's MED-1 on #3996), whenever the node holds EC members
+/// (`[ec_provider]`), whatever the cluster layout. `[ec_provider]` names a library that does not exist, so an open
+/// fails: the oracle of whether the loader is reached.
+/// - PRESERVE / DENY (no EC members): without `[ec_provider]`, the gate closed (main's constant) under every key value
+///   and the gate open with `replica3` load nothing and refuse nothing; a 1-member `local-dev` start without
+///   `ec_layout` and without `[ec_provider]` (main's `at_start`, then this) is not refused and installs no coder.
+/// - ALLOW (S4e-3): with `[ec_provider]`, the gate closed or `replica3` still gives the cluster coder: the node's
+///   decoder when one is loaded (reused, no second load), else the loader is reached (the absent library refuses the
+///   start, naming the key: never skipped).
+/// - DENY: the gate open under `ec4p2` or `ec4p2-from6` reaches the loader (the absent library refuses the start, naming
+///   the key), and without `[ec_provider]` refuses the start. ALLOW: with `ec_layout` loaded, its coder is reused (one
+///   load per process).
+#[test]
+fn s432_s4e_cp012_is_loaded_only_when_the_cluster_layout_is_ec() {
+    use nv_stx_topology::layout::DefaultLayout::{Ec4p2, Ec4p2From6, Replica3};
+
+    use super::{EC_GATE_OPEN, cluster_coder_at_start, cluster_layout_is_ec};
+    let absent = EcProviderConfig {
+        library: std::path::PathBuf::from("/nonexistent/nvstx-s4e/libnv_stx_cp_012_ec.so"),
+        sha256: [0x5A; 32],
+    };
+    assert!(
+        !std::hint::black_box(EC_GATE_OPEN),
+        "the EC gate is closed on main"
+    );
+    let refused = |ec: bool| match cluster_coder_at_start(ec, None, Some(&absent)) {
+        Err(e) => e,
+        Ok(_) => panic!("the absent library loaded"),
+    };
+    let decoder = test_coder();
+    let not_ec = [Ec4p2, Ec4p2From6, Replica3]
+        .map(|key| (key, cluster_layout_is_ec(key, EC_GATE_OPEN)))
+        .into_iter()
+        .chain([(Replica3, cluster_layout_is_ec(Replica3, true))]);
+    for (key, ec) in not_ec {
+        assert!(!ec, "{key:?}: gate closed, or open with no EC key value");
+        // no EC members: nothing loaded, nothing refused
+        assert!(cluster_coder_at_start(ec, None, None).unwrap().is_none());
+        assert!(
+            cluster_coder_at_start(ec, Some(&decoder), None)
+                .unwrap()
+                .is_none()
+        );
+        // S4e-3: EC members ([ec_provider]): the node's decoder, else the loader is reached
+        let kept = cluster_coder_at_start(ec, Some(&decoder), Some(&absent))
+            .unwrap()
+            .expect("the decoder of the members the node holds");
+        assert!(Arc::ptr_eq(&kept, &decoder), "{key:?}: reused");
+        let e = refused(ec);
+        assert!(
+            e.contains("ec_provider") && e.contains("cannot open"),
+            "{key:?}: {e}"
+        );
+    }
+    // the 1-member local-dev start of main: no ec_layout, no [ec_provider]
+    let local = at_start(None, None).unwrap();
+    assert!(local.is_none());
+    assert!(
+        cluster_coder_at_start(
+            cluster_layout_is_ec(Ec4p2, EC_GATE_OPEN),
+            super::decoder(local.as_ref(), None).as_ref(),
+            None
+        )
+        .unwrap()
+        .is_none()
+    );
+    for key in [Ec4p2, Ec4p2From6] {
+        let ec = cluster_layout_is_ec(key, true);
+        assert!(ec, "{key:?}: gate open");
+        let e = match cluster_coder_at_start(ec, None, Some(&absent)) {
+            Err(e) => e,
+            Ok(_) => panic!("{key:?}: the absent library loaded"),
+        };
+        assert!(
+            e.contains("ec_provider") && e.contains("cannot open"),
+            "{e}"
+        );
+        let e = match cluster_coder_at_start(ec, None, None) {
+            Err(e) => e,
+            Ok(_) => panic!("{key:?}: no provider, yet a coder"),
+        };
+        assert!(e.contains("no parity coder"), "{e}");
+    }
+    let node_local = setup(Some(EcLayout { k: 4, m: 2 }), Some(test_coder()))
+        .unwrap()
+        .unwrap();
+    let reused = cluster_coder_at_start(true, Some(&node_local.coder), Some(&absent))
+        .unwrap()
+        .unwrap();
+    assert!(Arc::ptr_eq(&reused, &node_local.coder));
 }

@@ -1,0 +1,170 @@
+# S5.10 (WP-D4-10 task 3, CT-TR-12's lb half): nv-stx-lb stopped by the lab fault controller while an S3 request is in
+# flight. The lb twin of io/storage-restart-mid-io: the same steps, sizes and marks, the fault target the lb unit.
+# Format: tests/scenarios/src/scenario/mod.rs (`inflight` on a fault step); run rules: tests/scenarios/src/scenario/run.rs
+# and fault.rs.
+# Layout (per SEAM-01 §3.19): tests/scenarios/<seam-code>/<scenario>/scenario.toml; `io` is SEAM-05's code (only an
+# acknowledged write is ever published; a read in flight across an lb stop never returns a wrong object).
+# Public interfaces only: S3, the /v1 management API, one allowlisted read-only nv-stxctl command (readiness show) and
+# the external lab fault controller for the os-service stop and start; no /dev/v1 and no failpoints (class = "tier-b").
+# Each in-flight request is its own assertion `<step id>-inflight`: it passes only when the request did NOT succeed
+# across the stop (the put: no 2xx; the get: not a 200 with the whole, byte-identical object). The driver holds the
+# request paused at its mark until the stop has fired (run.rs), so an lb that drains open connections on its stop still
+# exits with the paused request unfinished; storage keeps running throughout, and the request is lost with the lb.
+# Run: nv-stx-scenarios scenario run <this file> --endpoint <ip:port> --host <sni> --ca <ca.pem> --creds <0600 file>
+#      --bucket <b> --mgmt <https://host[:port]>,<0600 token file> --fault-controller <path>
+#      --nvstxctl <path> --nvstxctl-arg --profile --nvstxctl-arg <node profile> --out <dir>
+# A development dry-run (DEV-4, D24): add --dry-run-faults and --dev-limitation development-mode (with the card's
+# other limitations); every precheck runs, nothing is stopped, no in-flight request is started, and the run is
+# HarnessFailure ("dry run"), never Pass.
+schema  = "nv-stx.scenario.v1"
+class   = "tier-b"
+code    = "io"
+name    = "lb-restart-mid-io"
+seed    = 20261123
+purpose = "nv-stx-lb stopped mid-PUT publishes nothing of the in-flight object and stopped mid-GET never completes the read; after the restart every acknowledged object reads back byte-identical."
+
+[health]
+probes = ["s3-endpoint-reachable"]
+
+[[step]]
+id   = "put-control"
+op   = "put"
+key  = "scenarios/io/lb-restart-mid-io/control"
+size = 1048576
+
+[[step]]
+id     = "get-control"
+op     = "get"
+key    = "scenarios/io/lb-restart-mid-io/control"
+expect = { status = 200, body = "same-as-put" }
+
+[[step]]
+id   = "put-large"
+op   = "put"
+key  = "scenarios/io/lb-restart-mid-io/large"
+size = 67108864
+
+[[step]]
+id     = "health-before"
+op     = "mgmt"
+method = "GET"
+path   = "/v1/health"
+expect = { status = 200, json = { "/status" = "pass" } }
+
+# the stop fires once 32 MiB of the 256 MiB PUT body is on the wire; the PUT must not be acknowledged
+[[step]]
+id                = "stop-mid-put"
+op                = "fault"
+controller        = "os-service"
+target            = "nv-stx-lb.service"
+action            = "stop"
+positive_precheck = { step = "get-control", state = "running" }
+inflight          = { op = "put", key = "scenarios/io/lb-restart-mid-io/inflight", size = 268435456, fire_after_bytes = 33554432 }
+
+[[step]]
+op = "wait"
+ms = 5000
+
+[[step]]
+id                = "start-after-put"
+op                = "fault"
+controller        = "os-service"
+target            = "nv-stx-lb.service"
+action            = "start"
+positive_precheck = { step = "get-control", state = "stopped" }
+
+[[step]]
+op = "wait"
+ms = 30000
+
+[[step]]
+id     = "health-after-put"
+op     = "mgmt"
+method = "GET"
+path   = "/v1/health"
+expect = { status = 200, json = { "/status" = "pass" } }
+
+# nothing of the unacknowledged PUT was published
+[[step]]
+id     = "get-inflight-absent"
+op     = "get"
+key    = "scenarios/io/lb-restart-mid-io/inflight"
+expect = { status = 404 }
+
+[[step]]
+id   = "put-inflight-again"
+op   = "put"
+key  = "scenarios/io/lb-restart-mid-io/inflight"
+size = 1048576
+
+[[step]]
+id     = "get-inflight-again"
+op     = "get"
+key    = "scenarios/io/lb-restart-mid-io/inflight"
+expect = { status = 200, body = "same-as-put" }
+
+# the stop fires once 16 MiB of the 64 MiB GET body has been read; the GET must not complete intact
+[[step]]
+id                = "stop-mid-get"
+op                = "fault"
+controller        = "os-service"
+target            = "nv-stx-lb.service"
+action            = "stop"
+positive_precheck = { step = "get-inflight-again", state = "running" }
+inflight          = { op = "get", key = "scenarios/io/lb-restart-mid-io/large", fire_after_bytes = 16777216 }
+
+[[step]]
+op = "wait"
+ms = 5000
+
+[[step]]
+id                = "start-after-get"
+op                = "fault"
+controller        = "os-service"
+target            = "nv-stx-lb.service"
+action            = "start"
+positive_precheck = { step = "get-inflight-again", state = "stopped" }
+
+[[step]]
+op = "wait"
+ms = 30000
+
+[[step]]
+id     = "health-after-get"
+op     = "mgmt"
+method = "GET"
+path   = "/v1/health"
+expect = { status = 200, json = { "/status" = "pass" } }
+
+[[step]]
+id     = "get-large-after"
+op     = "get"
+key    = "scenarios/io/lb-restart-mid-io/large"
+expect = { status = 200, body = "same-as-put" }
+
+[[step]]
+id     = "get-control-after"
+op     = "get"
+key    = "scenarios/io/lb-restart-mid-io/control"
+expect = { status = 200, body = "same-as-put" }
+
+[[step]]
+id     = "readiness-after"
+op     = "ctl"
+ctl    = ["readiness", "show"]
+expect = { exit = 0 }
+
+[[step]]
+op     = "delete"
+key    = "scenarios/io/lb-restart-mid-io/inflight"
+expect = { status = 204 }
+
+[[step]]
+op     = "delete"
+key    = "scenarios/io/lb-restart-mid-io/large"
+expect = { status = 204 }
+
+[[step]]
+op     = "delete"
+key    = "scenarios/io/lb-restart-mid-io/control"
+expect = { status = 204 }

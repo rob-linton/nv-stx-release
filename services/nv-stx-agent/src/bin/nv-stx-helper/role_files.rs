@@ -1,16 +1,18 @@
 //! (S4.23 T2 P3; the XO's q134: no operator step; MINOR-LOG 2026-11-21 "the product install path ships no worker-unit
 //! plumbing") storage's base-system files: the role unit and the worker-unit plumbing that beds installed by hand,
-//! which InstallRelease of a storage data-service release now installs (SEAM-19 §3.5, OD-DEP-06).
+//! which InstallRelease of a storage data-service release now installs (SEAM-19 §3.5, OD-DEP-06). (S5.8) The lb's
+//! twins likewise: its role unit and worker-unit plumbing ([`LB_ROLE_FILES`], `packaging/lb/` plus the one generator
+//! source in `packaging/storage/libexec/`), which InstallRelease of an lb data-service release installs.
 //!
-//! The release carries each file under [`RELEASE_ROLE_FILES`] (`cargo xtask package-service --role storage` packs them
-//! from `packaging/storage/`). The authority is [`STORAGE_ROLE_FILES`], compiled into the helper from the same
-//! `packaging/` files: a release file is only evidence that the release was built for these exact bytes. The helper
-//! writes its own compiled bytes, never the release's, and only to the row's fixed destination beneath its root:
+//! The release carries each file under [`RELEASE_ROLE_FILES`] (`cargo xtask package-service --role storage|lb` packs
+//! them from `packaging/`). The authority is the role's [`RoleSet`] in [`ROLE_SETS`], compiled into the helper from the
+//! same `packaging/` files: a release file is only evidence that the release was built for these exact bytes. The
+//! helper writes its own compiled bytes, never the release's, and only to the row's fixed destination beneath its root:
 //!
-//! 1. manifest half ([`listed`], before anything is written): a storage release (kind `data-service`, `units[]`
-//!    exactly `nv-stx-storage.service`) that lists anything under the prefix must list every row, each at the row's
-//!    mode, size and SHA-256, and nothing else there. A storage release listing nothing there installs as before (an
-//!    older release still installs and writes no destination); every other release is not read here at all;
+//! 1. manifest half ([`listed`], before anything is written): a role release (kind `data-service`, `units[]` exactly
+//!    one [`RoleSet::unit`]) that lists anything under the prefix must list every row of its role's set, each at the
+//!    row's mode, size and SHA-256, and nothing else there. A role release listing nothing there installs as before
+//!    (an older release still installs and writes no destination); every other release is not read here at all;
 //! 2. staged half (`install.rs`): nothing under the prefix in the staged tree that the manifest does not list;
 //! 3. installed half ([`check_installed`], after the release tree is verified): each installed copy is a root-owned
 //!    regular file no one else can write whose bytes are the row's, and the installed prefix holds nothing else;
@@ -37,11 +39,41 @@ use crate::fsview;
 use crate::install::{self, Owners};
 use crate::queue::{Refusal, errno};
 
-/// Where a storage release carries its [`STORAGE_ROLE_FILES`]: `role-files/<name>` (xtask's `ROLE_FILES_DIR`).
+/// Where a role release carries its role's files: `role-files/<name>` (xtask's `ROLE_FILES_DIR`).
 pub(crate) const RELEASE_ROLE_FILES: &str = "role-files";
 
 /// The role unit whose releases carry [`STORAGE_ROLE_FILES`].
 pub(crate) const STORAGE_UNIT: &str = "nv-stx-storage.service";
+
+/// (S5.8) The role unit whose releases carry [`LB_ROLE_FILES`].
+pub(crate) const LB_UNIT: &str = "nv-stx-lb.service";
+
+/// One role's closed list of base-system files: the release whose `units[]` is exactly `unit` carries `files`, and no
+/// other release carries any of them.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RoleSet {
+    /// The role's name in refusals and the install detail.
+    pub(crate) role: &'static str,
+    /// The role unit the release's `units[]` names, alone.
+    pub(crate) unit: &'static str,
+    /// The role's rows, in write order.
+    pub(crate) files: &'static [RoleFile],
+}
+
+/// Every role whose release installs base-system files (SEAM-19 §3.5 OD-DEP-06): storage and the lb. The units differ,
+/// so a release resolves to one set at most; any other role has none.
+pub(crate) const ROLE_SETS: [RoleSet; 2] = [
+    RoleSet {
+        role: "storage",
+        unit: STORAGE_UNIT,
+        files: &STORAGE_ROLE_FILES,
+    },
+    RoleSet {
+        role: "lb",
+        unit: LB_UNIT,
+        files: &LB_ROLE_FILES,
+    },
+];
 
 /// One compiled base-system file of a role release: where the release carries it, the authority bytes, where the helper
 /// writes them and with which mode.
@@ -125,6 +157,74 @@ pub(crate) const STORAGE_ROLE_FILES: [RoleFile; 7] = [
     },
 ];
 
+/// (S5.8; the XO's G1: no product path installed `nv-stx-lb.service`) the lb's role unit and worker-unit plumbing
+/// (SEAM-19 §3.5 OD-DEP-06; `packaging/README.md` `lb/`): units, the nested slice and the polkit rule root 0444, the lb
+/// slots' copy of the one userdb generator source root 0755 below the lb's own libexec. Storage's seven rows' lb twins,
+/// plus the slice, which for storage the core package ships (`packaging/core/systemd/nvstx-data-workers.slice`) and for
+/// the lb only its release. A closed list, as [`STORAGE_ROLE_FILES`].
+pub(crate) const LB_ROLE_FILES: [RoleFile; 8] = [
+    RoleFile {
+        release: "role-files/nv-stx-lb.service",
+        bytes: include_bytes!("../../../../../packaging/lb/systemd/nv-stx-lb.service"),
+        dest: "/usr/local/lib/systemd/system/nv-stx-lb.service",
+        release_mode: FileMode::ReadOnly,
+        mode: 0o444,
+    },
+    RoleFile {
+        release: "role-files/nv-stx-lbworker-slots.service",
+        bytes: include_bytes!("../../../../../packaging/lb/systemd/nv-stx-lbworker-slots.service"),
+        dest: "/usr/local/lib/systemd/system/nv-stx-lbworker-slots.service",
+        release_mode: FileMode::ReadOnly,
+        mode: 0o444,
+    },
+    RoleFile {
+        release: "role-files/nv-stx-worker-ctl-lb.socket",
+        bytes: include_bytes!("../../../../../packaging/lb/systemd/nv-stx-worker-ctl-lb.socket"),
+        dest: "/usr/local/lib/systemd/system/nv-stx-worker-ctl-lb.socket",
+        release_mode: FileMode::ReadOnly,
+        mode: 0o444,
+    },
+    RoleFile {
+        release: "role-files/nv-stx-worker-ctl-lb+.service",
+        bytes: include_bytes!("../../../../../packaging/lb/systemd/nv-stx-worker-ctl-lb@.service"),
+        dest: "/usr/local/lib/systemd/system/nv-stx-worker-ctl-lb@.service",
+        release_mode: FileMode::ReadOnly,
+        mode: 0o444,
+    },
+    RoleFile {
+        release: "role-files/nvstx-lbworker+.service",
+        bytes: include_bytes!("../../../../../packaging/lb/systemd/nvstx-lbworker@.service"),
+        dest: "/usr/local/lib/systemd/system/nvstx-lbworker@.service",
+        release_mode: FileMode::ReadOnly,
+        mode: 0o444,
+    },
+    RoleFile {
+        release: "role-files/nvstx-data-workers-lb.slice",
+        bytes: include_bytes!("../../../../../packaging/lb/systemd/nvstx-data-workers-lb.slice"),
+        dest: "/usr/local/lib/systemd/system/nvstx-data-workers-lb.slice",
+        release_mode: FileMode::ReadOnly,
+        mode: 0o444,
+    },
+    RoleFile {
+        release: "role-files/51-nv-stx-lbworker.rules",
+        bytes: include_bytes!(
+            "../../../../../packaging/lb/polkit-1/rules.d/51-nv-stx-lbworker.rules"
+        ),
+        dest: "/usr/share/polkit-1/rules.d/51-nv-stx-lbworker.rules",
+        release_mode: FileMode::ReadOnly,
+        mode: 0o444,
+    },
+    RoleFile {
+        release: "role-files/nv-stx-worker-slots-userdb",
+        bytes: include_bytes!(
+            "../../../../../packaging/storage/libexec/nv-stx-worker-slots-userdb"
+        ),
+        dest: "/usr/lib/nv-stx/lb/libexec/nv-stx-worker-slots-userdb",
+        release_mode: FileMode::Executable,
+        mode: 0o755,
+    },
+];
+
 /// The largest row file the installed half reads (each is a few KiB).
 const MAX_ROLE_FILE_BYTES: u64 = 64 << 10;
 
@@ -136,41 +236,48 @@ pub(crate) fn under_prefix(path: &str) -> bool {
             .is_some_and(|r| r.starts_with('/'))
 }
 
-/// The row whose release path is `path`.
-fn row(path: &str) -> Option<&'static RoleFile> {
-    STORAGE_ROLE_FILES.iter().find(|r| r.release == path)
+/// The row of `set` whose release path is `path`.
+fn row(set: &RoleSet, path: &str) -> Option<&'static RoleFile> {
+    set.files.iter().find(|r| r.release == path)
 }
 
-/// The row named `name` directly below the prefix.
-fn row_named(name: &str) -> Option<&'static RoleFile> {
-    STORAGE_ROLE_FILES
+/// The row of `set` named `name` directly below the prefix.
+fn row_named(set: &RoleSet, name: &str) -> Option<&'static RoleFile> {
+    set.files
         .iter()
         .find(|r| r.release.strip_prefix("role-files/") == Some(name))
 }
 
-/// Whether `m` is a storage release: kind `data-service` naming exactly [`STORAGE_UNIT`] in `units[]`. Every other
-/// release is never read for role files and never writes a destination.
-pub(crate) fn storage_release(m: &PinnedManifest) -> bool {
-    m.kind() == ArtifactKind::DataService
-        && matches!(m.manifest().units.as_slice(), [u] if u.unit == STORAGE_UNIT)
+/// The role set of `m`: kind `data-service` naming exactly one set's [`RoleSet::unit`] in `units[]`. Every other release
+/// is never read for role files and never writes a destination.
+pub(crate) fn role_set(m: &PinnedManifest) -> Option<&'static RoleSet> {
+    if m.kind() != ArtifactKind::DataService {
+        return None;
+    }
+    let [u] = m.manifest().units.as_slice() else {
+        return None;
+    };
+    ROLE_SETS.iter().find(|s| u.unit == s.unit)
 }
 
-/// The manifest half (module doc, step 1), checked before anything is written: `Ok(true)` when `m` is a storage release
-/// listing exactly [`STORAGE_ROLE_FILES`] under the prefix, each at its row's mode, size and SHA-256; `Ok(false)` when
-/// it is not a storage release, or lists nothing under the prefix; otherwise a refusal.
-pub(crate) fn listed(m: &PinnedManifest) -> Result<bool, Refusal> {
-    if !storage_release(m) {
-        return Ok(false);
-    }
+/// The manifest half (module doc, step 1), checked before anything is written: `Ok(Some(set))` when `m` is a role
+/// release listing exactly its set's rows under the prefix, each at its row's mode, size and SHA-256; `Ok(None)` when it
+/// is no role release, or lists nothing under the prefix; otherwise a refusal.
+pub(crate) fn listed(m: &PinnedManifest) -> Result<Option<&'static RoleSet>, Refusal> {
+    let Some(set) = role_set(m) else {
+        return Ok(None);
+    };
     let entries: Vec<&FileEntry> = m.files().iter().filter(|f| under_prefix(&f.path)).collect();
     if entries.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
+    let role = set.role;
     for f in &entries {
-        // SEAM-19 OD-DEP-06: a release file under the prefix is a compiled row, or the whole release is refused
-        let Some(r) = row(&f.path) else {
+        // SEAM-19 OD-DEP-06: a release file under the prefix is a compiled row of its own role, or the whole release is
+        // refused (another role's row included)
+        let Some(r) = row(set, &f.path) else {
             return Err(Refusal::refused(format!(
-                "{} is under {RELEASE_ROLE_FILES}/ but is not one of storage's compiled role files",
+                "{} is under {RELEASE_ROLE_FILES}/ but is not one of {role}'s compiled role files",
                 f.path
             )));
         };
@@ -180,13 +287,14 @@ pub(crate) fn listed(m: &PinnedManifest) -> Result<bool, Refusal> {
             || f.sha256 != hex(&nv_stx_package::sha256(r.bytes))
         {
             return Err(Refusal::refused(format!(
-                "{} is not storage's compiled role file (its mode, size or SHA-256 differs)",
+                "{} is not {role}'s compiled role file (its mode, size or SHA-256 differs)",
                 f.path
             )));
         }
     }
     // SEAM-19 OD-DEP-06: a release that brings any role file brings every one, so no destination is left stale
-    if let Some(missing) = STORAGE_ROLE_FILES
+    if let Some(missing) = set
+        .files
         .iter()
         .find(|r| !entries.iter().any(|f| f.path == r.release))
     {
@@ -195,7 +303,7 @@ pub(crate) fn listed(m: &PinnedManifest) -> Result<bool, Refusal> {
             missing.release
         )));
     }
-    Ok(true)
+    Ok(Some(set))
 }
 
 /// The names directly below the directory `dir`, without `.` and `..`.
@@ -215,26 +323,34 @@ fn names(dir: &OwnedFd, what: &str) -> Result<Vec<String>, Refusal> {
     Ok(out)
 }
 
-/// Every name directly below the prefix directory `dir` (shown as `what`) is a row: nothing unlisted sits there.
-pub(crate) fn only_rows(dir: &OwnedFd, what: &str) -> Result<(), Refusal> {
+/// Every name directly below the prefix directory `dir` (shown as `what`) is a row of `set`: nothing unlisted sits
+/// there.
+pub(crate) fn only_rows(set: &RoleSet, dir: &OwnedFd, what: &str) -> Result<(), Refusal> {
     for n in names(dir, what)? {
-        // SEAM-19 OD-DEP-06: no file but a compiled row sits under the prefix
-        if row_named(&n).is_none() {
+        // SEAM-19 OD-DEP-06: no file but a compiled row of the release's role sits under the prefix
+        if row_named(set, &n).is_none() {
             return Err(Refusal::refused(format!(
-                "{what}/{n} is not one of storage's compiled role files"
+                "{what}/{n} is not one of {}'s compiled role files",
+                set.role
             )));
         }
     }
     Ok(())
 }
 
-/// The installed half (module doc, step 3): the release tree `tree` (shown as `shown`) holds each row's file, a regular
-/// file owned by `root_uid` that no one else can write, whose bytes are the row's, and nothing else under the prefix.
-pub(crate) fn check_installed(tree: &OwnedFd, shown: &str, root_uid: u32) -> Result<(), Refusal> {
+/// The installed half (module doc, step 3): the release tree `tree` (shown as `shown`) holds each row of `set`, a
+/// regular file owned by `root_uid` that no one else can write, whose bytes are the row's, and nothing else under the
+/// prefix.
+pub(crate) fn check_installed(
+    set: &RoleSet,
+    tree: &OwnedFd,
+    shown: &str,
+    root_uid: u32,
+) -> Result<(), Refusal> {
     let what = format!("{shown}/{RELEASE_ROLE_FILES}");
     let dir = fsview::open_dir(tree, RELEASE_ROLE_FILES).map_err(|e| errno(&what, e))?;
-    only_rows(&dir, &what)?;
-    for r in &STORAGE_ROLE_FILES {
+    only_rows(set, &dir, &what)?;
+    for r in set.files {
         let at = format!("{shown}/{}", r.release);
         let fd = fsview::open_file(tree, r.release).map_err(|e| errno(&at, e))?;
         let st = fstat(&fd).map_err(|e| errno(&at, e))?;
@@ -250,7 +366,8 @@ pub(crate) fn check_installed(tree: &OwnedFd, shown: &str, root_uid: u32) -> Res
         // SEAM-19 OD-DEP-06: the installed copy is the compiled bytes, or nothing is written
         if bytes != r.bytes {
             return Err(Refusal::refused(format!(
-                "{at} is not storage's compiled role file"
+                "{at} is not {}'s compiled role file",
+                set.role
             )));
         }
     }
@@ -297,10 +414,10 @@ fn write_one(root: &OwnedFd, o: &Owners, r: &RoleFile) -> Result<(), Refusal> {
     fsync(&dir).map_err(|e| errno(parent, e))
 }
 
-/// Writes every [`STORAGE_ROLE_FILES`] row's compiled bytes to its destination beneath `root`, in row order (module doc,
-/// step 4). Called only after every check passed; the caller then runs one `systemctl daemon-reload`.
-pub(crate) fn write_destinations(root: &OwnedFd, o: &Owners) -> Result<(), Refusal> {
-    for r in &STORAGE_ROLE_FILES {
+/// Writes every row of `set` (its compiled bytes) to its destination beneath `root`, in row order (module doc, step 4).
+/// Called only after every check passed; the caller then runs one `systemctl daemon-reload`.
+pub(crate) fn write_destinations(set: &RoleSet, root: &OwnedFd, o: &Owners) -> Result<(), Refusal> {
+    for r in set.files {
         // SEAM-19 OD-DEP-06: the helper's compiled bytes, never the release's, at the row's fixed destination and mode
         write_one(root, o, r)?;
     }

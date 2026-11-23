@@ -106,6 +106,58 @@ def update_compression_builtin():
     return field_msg(1, enc_none()) + field_msg(2, compression_builtin())
 
 
+# S4.9 slice 1: NamespaceDefaults field 3 dedup (DedupDefault: 1 kind, 2 provider, 3 chunking_code, 4
+# chunking_version). The selected value is the one a shipped build admits: nv-stx-types BUILTIN_CP009_PROVIDER (copied
+# here by hand from its bytes) with fixed-size (0x0302) version 1. The digest is the SHA-256 of the sentinel text the
+# Rust constant's doc names, recomputed here as an independent check of the copied bytes.
+BUILTIN_CP009_PACKAGE = bytes.fromhex("17b4e4d04695f6efb17bf650ecc9db6b")
+BUILTIN_CP009_RELEASE = bytes.fromhex("b874597b9c39f9f3c2df5dcc06072798")
+BUILTIN_CP009_DIGEST = bytes.fromhex("a29ab28c0eb0aea8e49735a8e07f263ab9a68f1d3278a107094bd305c16d8352")
+FIXED_SIZE = 0x0302
+FIXED_SIZE_V1 = 1
+
+
+def dedup_builtin():
+    import hashlib
+    sentinel = b"nv-stx built-in CP-009 fixed-size dedup, linked as an rlib until OD-EXT-03"
+    assert hashlib.sha256(sentinel).digest() == BUILTIN_CP009_DIGEST
+    provider = (field_bytes(1, BUILTIN_CP009_PACKAGE) + field_bytes(2, BUILTIN_CP009_RELEASE)
+                + field_bytes(3, BUILTIN_CP009_DIGEST))
+    return field_varint(1, 2) + field_msg(2, provider) + field_varint(3, FIXED_SIZE) + field_varint(4, FIXED_SIZE_V1)
+
+
+def dedup_v2():
+    # profile version 2: encryption none, no compression field, dedup the built-in, protection none (field 16 = 1)
+    return (field_varint(3, 2) + field_msg(12, field_msg(1, enc_none()) + field_msg(3, dedup_builtin()))
+            + field_present_varint(MVP_FIELD, 0x01))
+
+
+def update_dedup_builtin():
+    # the forwarded update body naming a dedup default only: NamespaceDefaults with encryption and dedup present
+    return field_msg(1, enc_none()) + field_msg(3, dedup_builtin())
+
+
+# S4.10b: the forwarded `metadata.namespace_security_profile.update` body CP-023 lays for a selected encryption default
+# (no compression named: the encryption default's own encoding). The provider is nv-stx-types BUILTIN_CP011_PROVIDER
+# (copied here by hand from its bytes), suite aes-256-gcm v1, no settings (field 5 empty, so not written) and their
+# digest, the SHA-256 of the empty settings' DM-CBE bytes (`00 00`), computed here with hashlib.
+BUILTIN_CP011_PACKAGE = bytes.fromhex("cd1267df142b575be1e1586ec4498a40")
+BUILTIN_CP011_RELEASE = bytes.fromhex("3ca89fa0c178db159160548c682b78ff")
+BUILTIN_CP011_DIGEST = bytes.fromhex("2a97eac09f654740c9e1e4e1f688a95eb0a8ae37a641d7f5023ae947fdc837ef")
+
+
+def update_encryption_builtin_cp011():
+    import hashlib
+    provider = (field_bytes(1, BUILTIN_CP011_PACKAGE) + field_bytes(2, BUILTIN_CP011_RELEASE)
+                + field_bytes(3, BUILTIN_CP011_DIGEST))
+    ka = (field_bytes(1, bytes([0x62] * 16)) + field_msg(2, profile_ref("kms-custody-dedicated-dpu", 1))
+          + field_msg(3, profile_ref("hybrid-kms-tls", 1)))
+    return (field_varint(1, 2) + field_msg(2, provider) + field_varint(3, AES_256_GCM)
+            + field_varint(4, AES_256_GCM_SUITE_VERSION) + field_bytes(5, b"")
+            + field_bytes(6, hashlib.sha256(b"\x00\x00").digest()) + field_msg(7, ka)
+            + field_bytes(8, bytes([0x0C] * 16)))
+
+
 FIXTURES = {
     "selected-v2.hex": selected(),
     "none-v1.hex": none_v1(),
@@ -115,6 +167,9 @@ FIXTURES = {
     "mvp-unknown-v1.hex": none_v1_mvp(0x03),
     "compression-builtin-v2.hex": compression_v2(),
     "update-compression-builtin.hex": update_compression_builtin(),
+    "dedup-builtin-v2.hex": dedup_v2(),
+    "update-dedup-builtin.hex": update_dedup_builtin(),
+    "update-encryption-builtin-cp011.hex": update_encryption_builtin_cp011(),
 }
 
 

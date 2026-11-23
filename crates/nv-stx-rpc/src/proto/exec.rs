@@ -608,6 +608,10 @@ pub struct BucketTarget {
     /// that negotiated `Feature::EXEC_OBJECT_LOCK_CONFIG`.
     #[prost(bool, tag = "8")]
     pub object_lock_enabled: bool,
+    /// CREATE_GRANT only (S4.25): the grant also names `nvstx:mutation.delete` (S3 `x-nv-stx-grant-actions:
+    /// mutation.delete`). Set on any other op it is refused; false otherwise.
+    #[prost(bool, tag = "9")]
+    pub grant_delete: bool,
 }
 
 /// `BucketTarget.op`: CreateBucket.

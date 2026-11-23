@@ -253,3 +253,74 @@ pub struct StageStatusAnswer {
     #[prost(message, repeated, tag = "1")]
     pub stages: Vec<StageState>,
 }
+
+/// S2f: one record a `FetchSource` asks the holder for.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct FetchRecordRef {
+    /// 16-byte `RecordId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub record_id: Vec<u8>,
+    /// 16-byte `SecurityDomainId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub security_domain: Vec<u8>,
+    /// The holder's SEAM-04 kind-1 locator, 80 bytes.
+    #[prost(bytes = "vec", tag = "3")]
+    pub locator: Vec<u8>,
+}
+
+/// PEER method 2 (S2f).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct FetchSource {
+    /// 2 Reconstruct, 3 Repair, 4 Read ([`crate::peer::purpose`]).
+    #[prost(uint32, tag = "1")]
+    pub purpose: u32,
+    /// The `PlacementGeneration` the coordinator resolved the holder under; 0 is malformed.
+    #[prost(uint64, tag = "2")]
+    pub read_generation: u64,
+    /// SEAM-14 `PeerFetch` (kind 7) token.
+    #[prost(bytes = "vec", tag = "3")]
+    pub capability: Vec<u8>,
+    /// 1..=128.
+    #[prost(message, repeated, tag = "4")]
+    pub records: Vec<FetchRecordRef>,
+    /// The `InternalGenerationId` (16 bytes) every record was written under.
+    #[prost(bytes = "vec", tag = "6")]
+    pub generation: Vec<u8>,
+}
+
+/// S2f: one fetched record as the holder stored it.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct FetchedRecord {
+    /// 16 bytes, the request's.
+    #[prost(bytes = "vec", tag = "1")]
+    pub record_id: Vec<u8>,
+    /// SEAM-04 `RecordKind` code.
+    #[prost(uint32, tag = "2")]
+    pub kind: u32,
+    /// Required.
+    #[prost(message, optional, tag = "3")]
+    pub representation: Option<Representation>,
+    /// Never 0.
+    #[prost(uint64, tag = "4")]
+    pub logical_length: u64,
+    /// The stored payload's length: the bytes that ride windows.
+    #[prost(uint64, tag = "5")]
+    pub stored_length: u64,
+    /// 32 bytes: SHA-256 of the stored bytes.
+    #[prost(bytes = "vec", tag = "6")]
+    pub payload_sha256: Vec<u8>,
+    /// The record's TLVs as stored.
+    #[prost(message, repeated, tag = "7")]
+    pub tlvs: Vec<RecordTlv>,
+}
+
+/// S2f: the holder's non-terminal answer to `FetchSource` (`ResponseEnvelope.body` 33).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct FetchAccepted {
+    /// One per requested record, in request order.
+    #[prost(message, repeated, tag = "1")]
+    pub records: Vec<FetchedRecord>,
+    /// Absent: the windows ride inline on the C4 stream (no payload channel yet).
+    #[prost(message, optional, tag = "2")]
+    pub payload_bind: Option<super::exec::PayloadChannelToken>,
+}

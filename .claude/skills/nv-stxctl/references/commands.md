@@ -14,7 +14,7 @@ Do not edit between the markers: regenerate with `nv-stxctl --output raw schema 
 output in place. `cargo test -p nv-stxctl` (`commands::skill_tests::the_skill_index_is_generated`) fails on any drift.
 
 <!-- generated:commands -->
-### Node authority (`agent.mgmt`) (76)
+### Node authority (`agent.mgmt`) (77)
 
 - `accounts create --login <login> --roles <node_roles> [--password-file <secret_file>] [--password-ssm <ssm_parameter>] [--idempotency-key <idempotency_key>]`: Creates a local account; the password only from a 0600 file or the operator host's SSM helper (one of the two is required).
 - `accounts disable <principal_id> [--idempotency-key <idempotency_key>]`: Disables a local account.
@@ -25,10 +25,11 @@ output in place. `cargo test -p nv-stxctl` (`commands::skill_tests::the_skill_in
 - `backup status`: The backup family's feature state (exit 9 until installed).
 - `billing status`: The billing family's feature state (exit 9 until installed).
 - `capabilities show`: The node's capabilities and feature states.
-- `config apply --file <path> --if-match <generation> [--idempotency-key <idempotency_key>]`: Applies the node's desired configuration document (--if-match 0 before the first apply).
+- `config apply [--file <path>] [--if-match <generation>] [--merge <path>] [--idempotency-key <idempotency_key>]`: Applies the node's desired configuration document: --file with --if-match (0 before the first apply), or --merge, which reads the applied document, merges the file into it (services by name) and applies it under the generation read.
 - `config export`: The node's redacted desired configuration document.
 - `config show`: The node's configuration state.
 - `config validate --file <path>`: Validates a candidate desired configuration document (no side effects).
+- `config webhook-file put <webhook_file_name> --kind <webhook_file_kind> --file <path> [--idempotency-key <idempotency_key>]`: Delivers one storage webhook file, a destination's signing key (from a 0600 file the caller owns) or its trust anchors, written 0600 for the storage service; prints the path, the SHA-256 and the length, never the content.
 - `console bindings show <binding_id>`: The card's console binding.
 - `console register --url <https_url> --ca-sha256 <hex64> [--spki-sha256 <hex64>] [--groups <channel_groups>] [--idempotency-key <idempotency_key>]`: Registers the card with a console; the 202 names the user code, the card's fingerprint and its request nonce digest (request_nonce_sha256), the approval's inputs.
 - `events watch [--last-event-id <count>] [--max-seconds <stream_seconds>]`: The node's event stream, one line per event, for at most --max-seconds.
@@ -56,7 +57,7 @@ output in place. `cargo test -p nv-stxctl` (`commands::skill_tests::the_skill_in
 - `platform baseline show [--node <node_id>]`: The admitted preset's platform baseline on a node.
 - `platform status`: The NVIDIA platform family's feature state (exit 9 until installed).
 - `plugins import-dir <path>`: Stages a profile bundle directory: its pinned .nvx files (core, role or plugin releases), then the profile; installs nothing.
-- `plugins install <digest> --instance <instance> [--expected-generation <generation>] [--idempotency-key <idempotency_key>] [--wait[=<wait_seconds>]]`: Installs a staged release as a provider instance (an operation to follow with operations show --wait, or --wait here, which polls it until terminal; a limit reached first exits 17).
+- `plugins install <digest> [--instance <instance>] [--expected-generation <generation>] [--idempotency-key <idempotency_key>] [--wait[=<wait_seconds>]]`: Installs a staged release: a provider as the --instance named, a plugin with no --instance (an operation to follow with operations show --wait, or --wait here, which polls it until terminal; a limit reached first exits 17).
 - `plugins installations list [--page-size <page_size>] [--cursor <cursor>]`: The node's plugin and provider installations, one page.
 - `plugins installations remove <installation_id> [--teardown <teardown>] [--idempotency-key <idempotency_key>]`: Removes an installation; its running provider drains (the default) or is cancelled.
 - `plugins installations revoke <installation_id> --reason <text> [--mode <teardown>] [--idempotency-key <idempotency_key>] [--wait[=<wait_seconds>]]`: Revokes an installation with a reason; its running provider drains (the default) or is cancelled; --wait polls its operation until terminal (a limit reached first exits 17).
@@ -278,9 +279,10 @@ output in place. `cargo test -p nv-stxctl` (`commands::skill_tests::the_skill_in
 - `login --username <login> [--password-file <secret_file>] [--password-ssm <ssm_parameter>] [--password-prompt]`: A console administrator's session; the access token goes to the token file (0600). The password comes from exactly one of a 0600 file, the operator host's SSM helper or, only when asked for, a terminal prompt.
 - `logout`: Ends the console session; the token file is removed whatever the answer.
 
-### Local sockets (on the card) (21)
+### Local sockets (on the card) (22)
 
 - `console renew <binding_id> [--recovery] [--socket <socket_path>]`: Renews the card's console credential with a fresh device authorization; --recovery after an MK recovery rotation (root on the card).
+- `console revoke <binding_id> [--socket <socket_path>]`: Revokes the card's console credential, with the console offline too; the card stops dialling it until console renew re-authorizes the binding (root on the card).
 - `console unregister <binding_id> [--socket <socket_path>]`: Removes the card's console binding (root on the card).
 - `core update --artifact <digest> [--socket <socket_path>]`: Plans and queues a core upgrade to a staged core (root on the card).
 - `development disable --reason <text> [--socket <socket_path>]`: Leaves development mode (uid 0 on agent.admin.local only).
@@ -304,7 +306,7 @@ output in place. `cargo test -p nv-stxctl` (`commands::skill_tests::the_skill_in
 
 ### S3 (SigV4 to the node's lb) (32)
 
-- `grant create --endpoint <s3_endpoint> --sni <sni> --ca <path> [--credentials <secret_file>] [--credentials-ssm <ssm_parameter>] --bucket <bucket_name> --release <hex64> [--output <output_json>]`: Creates a destination grant on a bucket (its owner only).
+- `grant create --endpoint <s3_endpoint> --sni <sni> --ca <path> [--credentials <secret_file>] [--credentials-ssm <ssm_parameter>] --bucket <bucket_name> --release <hex64> [--allow-delete] [--output <output_json>]`: Creates a destination grant on a bucket (its owner only); --allow-delete also lets the release's jobs delete.
 - `grant revoke --endpoint <s3_endpoint> --sni <sni> --ca <path> [--credentials <secret_file>] [--credentials-ssm <ssm_parameter>] --bucket <bucket_name> --grant <destination_grant_id>`: Revokes a destination grant.
 - `s3 bucket create <bucket_name> [--object-lock] --endpoint <s3_endpoint> --sni <sni> --ca <path> [--credentials <secret_file>] [--credentials-ssm <ssm_parameter>] [--output <output_json>]`: Creates a bucket, lock-enabled and versioned with --object-lock (the namespace owner only).
 - `s3 bucket delete <bucket_name> --endpoint <s3_endpoint> --sni <sni> --ca <path> [--credentials <secret_file>] [--credentials-ssm <ssm_parameter>] [--output <output_json>]`: Deletes a bucket.

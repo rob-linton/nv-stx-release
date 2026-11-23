@@ -903,8 +903,10 @@ fn a_failed_batch_leaves_neither_the_state_nor_its_record() {
     }
 }
 
-/// Site 1 (INV-CON-35): a create the pre-authentication budget refuses (a fourth pending key for one node) writes no
-/// C1 record, and nothing at all; the three it admitted have one `con.enrollment.requested` record each.
+/// Site 1 (INV-CON-35): a create the pre-authentication budget refuses (a fourth pending key for one node from one
+/// source) writes no `con.enrollment.requested` record; the three it admitted have one each. S5.16 (nv-stx3's lock-out
+/// ruling, 23 November 2026): the window's first such refusal writes exactly one `con.enrollment.key_conflict` record
+/// (with its window counter), and a second refusal in the window writes nothing at all.
 #[test]
 fn a_create_the_pre_auth_budget_refuses_writes_no_c1_record() {
     let d = scratch("c1-budget");
@@ -927,13 +929,17 @@ fn a_create_the_pre_auth_budget_refuses_writes_no_c1_record() {
                 })
                 .unwrap()
         };
+        // the budget windows on a fixed test clock, so the key_conflict window never turns over mid-test
+        b.held
+            .budget_clock_ms
+            .store(1_797_123_600_000, std::sync::atomic::Ordering::Relaxed);
         // ALLOW: three keys of one node are admitted, one record each
         for _ in 0..3 {
             create(&b, &Card::with_node(0x61)).await;
         }
         assert_eq!(requested(), 3);
-        // DENY: the fourth key is over the per-node budget
-        let journal = std::fs::read(d.join(JOURNAL_FILE)).unwrap();
+        // DENY: the fourth key from the same source is over the per (node, source) budget: no requested record, the
+        // window's one key_conflict record
         let chain = b.held.store().read(|e| e.c1.len()).unwrap();
         let (st, body) = b
             .ask(post(
@@ -948,11 +954,28 @@ fn a_create_the_pre_auth_budget_refuses_writes_no_c1_record() {
             "{body}"
         );
         assert_eq!(requested(), 3);
-        assert_eq!(b.held.store().read(|e| e.c1.len()).unwrap(), chain);
+        assert_eq!(records_of(&b, "con.enrollment.key_conflict").len(), 1);
+        assert_eq!(b.held.store().read(|e| e.c1.len()).unwrap(), chain + 1);
+        // DENY: a fifth key in the same window writes nothing at all
+        let journal = std::fs::read(d.join(JOURNAL_FILE)).unwrap();
+        let (st, body) = b
+            .ask(post(
+                AUTHS,
+                None,
+                &Card::with_node(0x61).create_at(IDENTITY, None, 0),
+            ))
+            .await;
+        assert_eq!(
+            (st, code(&body).as_str()),
+            (429, "CON_ENROLLMENT_BUDGET_EXHAUSTED"),
+            "{body}"
+        );
+        assert_eq!(requested(), 3);
+        assert_eq!(b.held.store().read(|e| e.c1.len()).unwrap(), chain + 1);
         assert_eq!(
             std::fs::read(d.join(JOURNAL_FILE)).unwrap(),
             journal,
-            "a budget refusal writes nothing"
+            "a budget refusal past the window's key_conflict record writes nothing"
         );
         b.server.abort();
     });
@@ -1847,10 +1870,11 @@ fn a_code_shared_with_the_card_registry_names_the_same_operation() {
         }
     }
     shared.dedup();
-    // the shared codes are the operations both serve; a new one is a deliberate change to this list
+    // the shared codes are the operations both serve; a new one is a deliberate change to this list (13: the card's
+    // local `system.console_bindings.revoke`, S5.16 slice 3, beside the console's own revoke)
     assert_eq!(
         shared,
-        [8, 9, 14],
+        [8, 9, 13, 14],
         "the codes the console shares with the card"
     );
 }

@@ -35,7 +35,7 @@ use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use nv_stx_auth::AuthError;
 use nv_stx_auth::local::{
     AccountKey, Attempt, AttemptLimiter, LocalAccountAuthenticator, LocalCredentialStore,
-    LoginChannel, LoginName, MECHANISM_LOCAL, PasswordPolicy, SecretBytes,
+    LoginChannel, LoginName, MECHANISM_LOCAL, PasswordPolicy, SecretBytes, permit_deadline,
 };
 use nv_stx_auth::realm::Audience;
 use nv_stx_auth::session::{
@@ -147,6 +147,25 @@ pub(crate) struct Console {
     change_throttled: std::sync::Mutex<audit::RefusalFold>,
     /// `nvstx_console_enrollment_polls_total{answer}` ([`crate::metrics`]), counted by the redeem route.
     pub(crate) enrollment_polls: crate::metrics::EnrollmentPolls,
+    /// `nvstx_console_enrollment_budget_events_total{budget}` ([`crate::metrics`]), counted by the create route.
+    pub(crate) enrollment_budget: crate::metrics::EnrollmentBudget,
+    /// A test's clock for the create's §3.4.6 budget windows only (Unix ms; 0 reads the system clock).
+    #[cfg(test)]
+    pub(crate) budget_clock_ms: std::sync::atomic::AtomicU64,
+    /// A test's console-wide pending bound for the create (0 reads the 1024 constant), so the fair eviction is testable
+    /// without 1024 creates.
+    #[cfg(test)]
+    pub(crate) pending_per_console_cap: std::sync::atomic::AtomicUsize,
+    /// A test's console-wide ceiling of terminal authorizations and per-create prune bound for the create's retention
+    /// (0 reads the 4096 and 64 constants), so the pruning is testable without thousands of creates.
+    #[cfg(test)]
+    pub(crate) terminal_ceiling_cap: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pub(crate) prune_per_create_cap: std::sync::atomic::AtomicUsize,
+    /// A test's clock for the retention TTL's age only (Unix ms; 0 reads the system clock): what a terminal record's
+    /// expiry is compared with, never whether a record is terminal.
+    #[cfg(test)]
+    pub(crate) retention_clock_ms: std::sync::atomic::AtomicU64,
     /// A test's crash between an expiry's C1 record and its in-memory mark (the record is durable, the mark is not).
     #[cfg(test)]
     pub(crate) crash_after_expiry_record: std::sync::atomic::AtomicBool,
@@ -195,6 +214,12 @@ impl Console {
     #[cfg(test)]
     pub(crate) fn store(&self) -> &ConsoleStore {
         &self.store
+    }
+
+    /// Argon2id computations the console's authenticator started (tests: none for a refused-in-time sign-in).
+    #[cfg(test)]
+    pub(crate) fn hash_computed(&self) -> u64 {
+        self.auth.hash_stats().computed
     }
 
     /// The session of access token `token`, verified as the router verifies a bearer (for tests that drive a handler
@@ -253,6 +278,17 @@ impl Console {
             change_failed: std::sync::Mutex::default(),
             change_throttled: std::sync::Mutex::default(),
             enrollment_polls: crate::metrics::EnrollmentPolls::default(),
+            enrollment_budget: crate::metrics::EnrollmentBudget::default(),
+            #[cfg(test)]
+            budget_clock_ms: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            pending_per_console_cap: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            terminal_ceiling_cap: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            prune_per_create_cap: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            retention_clock_ms: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             crash_after_expiry_record: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -326,11 +362,17 @@ impl Console {
     }
 
     /// Verifies `secret` for `login` from `source` (SEAM-14 §3.5.1 order). Blocking: one Argon2id computation.
+    ///
+    /// The wait for a hash permit ends at `permit_by`, [`permit_deadline`] of the connection's own deadline (its accept
+    /// instant plus [`REQUEST_DEADLINE`], set in [`serve`] or the local socket's loop before any byte is read); no
+    /// header, body field or other client input reaches it. Not served by then, the attempt is the authenticator's
+    /// deadline refusal (`AUZ_DEPENDENCY_UNAVAILABLE`, 503), answered before the connection's deadline.
     fn login(
         &self,
         login: &LoginName,
         secret: &SecretBytes,
         source: &[u8],
+        permit_by: Instant,
     ) -> Result<nv_stx_auth::local::LocalVerified, AuthError> {
         let realm = self.store.identity().realm;
         // SEAM-14 INV-AUZ-41: the throttle key is exactly the account verified
@@ -341,9 +383,15 @@ impl Console {
             login: login.as_str(),
         };
         let attempt = Attempt::account(key, source, LoginChannel::Remote)?;
-        let outcome = self
-            .auth
-            .login(&self.limiter, &attempt, realm, login, secret, &Instant::now);
+        let outcome = self.auth.login_by(
+            &self.limiter,
+            &attempt,
+            realm,
+            login,
+            secret,
+            &Instant::now,
+            permit_by,
+        );
         for e in &outcome.audit {
             // the refused attempt itself is recorded by `login_refused` (mgt.session.login_throttled on C1)
             tracing::warn!(event = ?e, "console login throttle entered backoff");
@@ -561,9 +609,10 @@ impl Console {
 }
 
 /// The throttle's source key of a peer address: interim `[4, a, b, c, d]` or `[6, the /64 prefix]`, as the agent's
-/// (SEAM-21 `SourceKey` is owed).
+/// (SEAM-21 `SourceKey` is owed). An IPv4-mapped IPv6 address is its IPv4 address (SEAM-23 §3.4.6; S5.16), so every
+/// IPv4 client of a dual-stack listener does not share the one `::ffff:0:0/64` key.
 pub(crate) fn source_key(peer: SocketAddr) -> Vec<u8> {
-    match peer.ip() {
+    match peer.ip().to_canonical() {
         IpAddr::V4(a) => [&[4u8][..], &a.octets()].concat(),
         IpAddr::V6(a) => [&[6u8][..], a.octets().get(..8).unwrap_or_default()].concat(),
     }
@@ -648,7 +697,11 @@ pub(crate) async fn serve(listener: TcpListener, acceptor: TlsAcceptor, console:
                 return;
             }
             let _permit = permit;
-            let _ = tokio::time::timeout_at(deadline, respond(&mut tls, peer, &console)).await;
+            let _ = tokio::time::timeout_at(
+                deadline,
+                respond(&mut tls, peer, &console, deadline.into_std()),
+            )
+            .await;
         });
     }
 }
@@ -658,15 +711,22 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
     s: &mut S,
     peer: SocketAddr,
     console: &Arc<Console>,
+    deadline: Instant,
 ) {
-    respond_from(s, source_key(peer), console).await;
+    respond_from(s, source_key(peer), console, deadline).await;
 }
 
 /// Answers one HTTP/1.1 request on `s` whose throttle source key is `source` (an address's, or `console.pdk.local`'s).
+///
+/// `deadline` is the connection's own deadline, the instant the caller drops it (accept plus [`REQUEST_DEADLINE`]),
+/// fixed before any byte of the request is read: a password check's hash-permit wait ends [`permit_deadline`] of it,
+/// so the answer (a verify result or the 503 deadline refusal) is written before the connection is dropped. Nothing
+/// the client sends moves it.
 pub(crate) async fn respond_from<S: AsyncRead + AsyncWrite + Unpin>(
     s: &mut S,
     source: Vec<u8>,
     console: &Arc<Console>,
+    deadline: Instant,
 ) {
     // one RequestId per request: every problem document's `request_id` and every C1 record its handler builds
     let Ok(rq) = RequestId::generate(&mut entropy()) else {
@@ -675,7 +735,14 @@ pub(crate) async fn respond_from<S: AsyncRead + AsyncWrite + Unpin>(
     };
     let scope = audit::RequestScope::new(rq);
     let answer = match read_head(s).await {
-        Ok(head) => audit::scoped(Arc::clone(&scope), route(s, head, source, console)).await,
+        Ok(head) => {
+            let permit_by = permit_deadline(deadline);
+            audit::scoped(
+                Arc::clone(&scope),
+                route(s, head, source, console, permit_by),
+            )
+            .await
+        }
         Err(a) => a,
     };
     if let Some(bytes) = render(answer, &scope) {
@@ -772,11 +839,12 @@ async fn route<S: AsyncRead + Unpin>(
     head: Head,
     source: Vec<u8>,
     console: &Arc<Console>,
+    permit_by: Instant,
 ) -> Answer {
     // SEAM-17 OD-MGT-27: the authentication entry point is the only route served without a session
     if head.method == "POST" && head.target == SESSIONS_PATH {
         return match read_body(s, &head).await {
-            Ok(body) => login(&body, source, console).await,
+            Ok(body) => login(&body, source, console, permit_by).await,
             Err(a) => a,
         };
     }
@@ -799,7 +867,7 @@ async fn route<S: AsyncRead + Unpin>(
         if let Some(dz) = pre_auth {
             return match read_body(s, &head).await {
                 Ok(body) => match dz {
-                    None => enroll::create(&body, console).await,
+                    None => enroll::create(&body, &source, console).await,
                     Some(dz) => enroll::redeem(&dz, &body, console).await,
                 },
                 Err(a) => a,
@@ -1031,7 +1099,7 @@ async fn route<S: AsyncRead + Unpin>(
         }
         ("DELETE", CURRENT_SESSION_PATH) => logout(&session, console).await,
         ("POST", LOGIN_CREDENTIALS_PATH) => {
-            change_password(&body, &session, source.clone(), console).await
+            change_password(&body, &session, source.clone(), console, permit_by).await
         }
         // A console session (the SEAM-23 §3.4.3 and §3.15.1 routes), past the action gate above
         // the collection: `?user_code=…` or `?state=pending`; no query is a malformed list request
@@ -1385,7 +1453,10 @@ fn bearer(head: &Head, console: &Console) -> Result<VerifiedSession, ErrorCode> 
         })
 }
 
-async fn login(body: &[u8], source: Vec<u8>, console: &Arc<Console>) -> Answer {
+/// `POST /v1/auth/sessions`. `permit_by` is the connection's permit deadline (see [`Console::login`]): a sign-in still
+/// waiting for a hash permit then is answered 503 `AUZ_DEPENDENCY_UNAVAILABLE` (SEAM-20 retry `backoff`), the same
+/// answer for every account and password and for a name that cannot exist, with nothing computed, counted or audited.
+async fn login(body: &[u8], source: Vec<u8>, console: &Arc<Console>, permit_by: Instant) -> Answer {
     let malformed = || Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
     // one JSON object (serde would also take the array form of a struct)
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
@@ -1400,6 +1471,10 @@ async fn login(body: &[u8], source: Vec<u8>, console: &Arc<Console>) -> Answer {
     if req.mechanism != MECHANISM_LOCAL {
         return malformed();
     }
+    // SEAM-14 INV-AUZ-41: out of time, a name that cannot exist answers as every other name does
+    if Instant::now() >= permit_by {
+        return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None);
+    }
     // SEAM-14 INV-AUZ-41: a name that cannot exist is the same failure as an unknown one
     let Ok(name) = LoginName::new(&req.username) else {
         return Answer::Problem(auz::AUZ_LOGIN_FAILED, None);
@@ -1408,7 +1483,7 @@ async fn login(body: &[u8], source: Vec<u8>, console: &Arc<Console>) -> Answer {
     let c = Arc::clone(console);
     let from = source.clone();
     let verified = tokio::task::spawn_blocking(move || {
-        c.login(&name, &secret, &source).map(|v| {
+        c.login(&name, &secret, &source, permit_by).map(|v| {
             let r = c.issue(&v, &name);
             (v, r)
         })
@@ -1496,11 +1571,15 @@ async fn logout(v: &VerifiedSession, console: &Arc<Console>) -> Answer {
 /// - The new verifier, the generation advance (every session of the principal ends, this one included), `must_change`
 ///   cleared and the C1 `mgt.credential.rotated` record are one durable batch before the 204; a failed batch answers no
 ///   2xx and changes nothing. The caller signs in again with the new password.
+///
+/// The current password's hash-permit wait ends at `permit_by`, the connection's permit deadline (see
+/// [`Console::login`]); not served by then, the answer is 503 `AUZ_DEPENDENCY_UNAVAILABLE`, nothing changed or counted.
 async fn change_password(
     body: &[u8],
     v: &VerifiedSession,
     source: Vec<u8>,
     console: &Arc<Console>,
+    permit_by: Instant,
 ) -> Answer {
     let malformed = || Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
@@ -1523,7 +1602,7 @@ async fn change_password(
             principal: *principal.as_bytes(),
             session: *session.as_bytes(),
         };
-        match c.login(&login, &current, &source) {
+        match c.login(&login, &current, &source, permit_by) {
             Ok(x) if x.principal_id == principal && x.generation == generation => {}
             Ok(_) => return Answer::Problem(auz::AUZ_DENIED, None),
             // a refused current password is a credential-guessing signal from a live session: recorded through the
@@ -1620,7 +1699,8 @@ fn me(v: &VerifiedSession, console: &Console) -> Answer {
 /// through `export::prometheus::render` in the system scope, as `text/plain; version=0.0.4`. A render refusal is the
 /// internal 500.
 fn system_metrics(console: &Console) -> Answer {
-    match console.enrollment_polls.render_sys() {
+    match crate::metrics::render_console_sys(&console.enrollment_polls, &console.enrollment_budget)
+    {
         Ok(text) => Answer::Text(crate::metrics::CONTENT_TYPE, text.into_bytes()),
         Err(e) => {
             tracing::error!(error = ?e, "console metrics: the sys-scope exposition was refused by the renderer");

@@ -45,6 +45,13 @@ pub const METERED_SHARDS: u16 = 8;
 pub const SCOPE_KIND_BUCKET: u32 = super::scope_kind::SCOPE_KIND_BUCKET as u32;
 /// SEAM-21 §3.7.3 `ReservationKind::PutObject`.
 pub const RESERVATION_KIND_PUT_OBJECT: u32 = 1;
+/// SEAM-21 §3.7.3 `ReservationKind::Restore` (S4.18 T4-3e, V7): a restore's staging reservation, namespace scope
+/// (`0x03`), dimension `logical_total_bytes` (`0x0004`), shard 0, anchored on its `RestoreId`. It carries no expiry
+/// (`expires_tso_ms` 0): storage's expiry sweep reads bucket-scope keys only, and a restore's reservation is released by
+/// the restore's own terminal transaction (or its resume backstop).
+pub const RESERVATION_KIND_RESTORE: u32 = 12;
+/// SEAM-21 §3.3 `scope_kind` Namespace: `scope_id` is the namespace ID (the one code table, [`super::scope_kind`]).
+pub const SCOPE_KIND_NAMESPACE: u32 = super::scope_kind::SCOPE_KIND_NAMESPACE as u32;
 /// SEAM-21 §3.7.3 `state` `Reserved`: committed and released reservations are deleted, so it is the only state.
 pub const RESERVATION_STATE_RESERVED: u32 = 1;
 /// SEAM-21 §3.7.3: at most 16 entries.

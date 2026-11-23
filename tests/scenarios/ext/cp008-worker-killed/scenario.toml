@@ -1,0 +1,113 @@
+# S3.9 (WP-D2-09 task 6), CP-008 real-card scenario 4 of 11: worker killed mid-job. CT-ERR-29. The set, its bed and
+# its gaps: ../cp008-single-put/README.md. Format: tests/scenarios/src/scenario/mod.rs.
+#
+# What it shows (the part the product can inject today): with the bed failpoint `ext.worker.kill` armed for
+# object.committed calls under this scenario's `killed/` prefix, the CP-008 worker is stopped, the job's INVOKE sent,
+# and the worker killed while the call waits (EXT_WORKER_CRASHED; crates/nv-stx-extension/src/supervisor.rs module
+# docs "Failpoints"). The killed job publishes nothing (no partial, no duplicate output), the acknowledged PUT is
+# unchanged, and the next call (a source outside the prefix) is served by a fresh worker that publishes its summary.
+#
+# NOT_AVAILABLE (product, README "Gaps" P3, SEAM-16 with SEAM-17's failpoint registry):
+# - "one kill, then lease expiry, retry and exactly one output": `ext.worker.kill` fires on EVERY call whose key
+#   matches (supervisor.rs "Failpoints"; no hit count), so every retry of the killed job is killed too and the job ends
+#   dead-lettered; it is armed only from NVSTX_BED_FAILPOINTS at start (`armed_by = "bed-env"`, no dev.faults.arm row
+#   with max_hits), so no step can arm it once or disarm it between attempts;
+# - the kill is a crash answered at once, not a worker that holds its lease past expiry; no failpoint holds a job's
+#   worker past its lease;
+# - the failpoint acts only on the bed `[dev_worker]` supervisor (services/nv-stx-storage/src/exec/put_admit.rs, the
+#   `ExtArms::from_env().apply(...)` calls), not on the product binding resolver's per-binding supervisors
+#   (services/nv-stx-storage/src/exec/resolver.rs, `WorkerSupervisor::new` without failpoints), so it cannot reach a
+#   job of a binding created through /v1 as in the rest of this set.
+# NOT_AVAILABLE (scenario format, H5): "no duplicate output" for a job that does publish would need the output key's
+# version count.
+#
+# Bed condition (README "Bed", B3): this scenario runs on the bed `[dev_worker]` route, not on a /v1 binding:
+# nv-stx-storage built with `dev-worker` and `dev-failpoints`, `[dev_worker]` naming the CP-008 worker (`exe`,
+# `release_digest`, `slot_uid` for the systemd unit route), `committed = true`, `output_grant` = the destination grant
+# of the run's bucket (32 hex), `capabilities = ["derived.create", "source.read"]`, and started with
+#   NVSTX_BED_FAILPOINTS=ext.worker.kill@object.committed=scenarios/ext/cp008-worker-killed/killed/
+# Storage's log carries the independent evidence of each kill (the supervisor's EXT_WORKER_CRASHED delivery result and
+# the job's dead-letter); the run captures it.
+#
+# Vars: none. Run: nv-stx-scenarios scenario run <this file> --endpoint <ip:port> --host <sni> --ca <ca.pem>
+#      --creds <0600 file> --bucket <the [dev_worker] output_grant's bucket> --probes <probes.toml> --out <dir> ...
+schema  = "nv-stx.scenario.v1"
+code    = "ext"
+name    = "cp008-worker-killed"
+seed    = 20261126
+purpose = "A CP-008 job whose worker the ext.worker.kill bed failpoint kills mid-call publishes no output and leaves the acknowledged PUT unchanged, and a fresh worker serves the next job and publishes its summary (CT-ERR-29, the injectable part)."
+
+[health]
+probes = ["s3-endpoint-reachable"]
+
+# 1. A source outside the armed prefix first: the worker is up and publishes.
+[[step]]
+id     = "put-control"
+op     = "put"
+key    = "scenarios/ext/cp008-worker-killed/control-1"
+size   = 65536
+expect = { status = 200 }
+
+# 2. The source whose job is killed (under the armed prefix).
+[[step]]
+id     = "put-killed"
+op     = "put"
+key    = "scenarios/ext/cp008-worker-killed/killed/src-1"
+size   = 65536
+expect = { status = 200 }
+
+# 3. A second control after the kill: served by the replacement worker.
+[[step]]
+id     = "put-control-after"
+op     = "put"
+key    = "scenarios/ext/cp008-worker-killed/control-2"
+size   = 65536
+expect = { status = 200 }
+
+# 4. The killed job's attempts (each killed) and the controls' jobs settle.
+[[step]]
+op = "wait"
+ms = 30000
+
+# 5. ALLOW: the control before and the control after the kill both have their summary.
+[[step]]
+id     = "get-summary-control"
+op     = "get"
+key    = ".nvstx-derived/cp-008/scenarios/ext/cp008-worker-killed/control-1/v1.summary.json"
+expect = { status = 200 }
+
+[[step]]
+id     = "get-summary-control-after"
+op     = "get"
+key    = ".nvstx-derived/cp-008/scenarios/ext/cp008-worker-killed/control-2/v1.summary.json"
+expect = { status = 200 }
+
+# 6. DENY: the killed job published nothing.
+[[step]]
+id       = "get-summary-killed"
+op       = "get"
+key      = ".nvstx-derived/cp-008/scenarios/ext/cp008-worker-killed/killed/src-1/v1.summary.json"
+expect   = { status = 404 }
+negative = { paired_positive = "get-summary-control-after", pairing = "denied-vs-permitted-same-fixture", guard = "NoSuchKey", falsified_by = "known-invalid" }
+
+# 7. The acknowledged PUT whose job was killed reads back unchanged (CT-EXT-29's rule on the same fixture).
+[[step]]
+id     = "get-killed-source"
+op     = "get"
+key    = "scenarios/ext/cp008-worker-killed/killed/src-1"
+expect = { status = 200, body = "same-as-put" }
+
+[[step]]
+id  = "delete-killed"
+op  = "delete"
+key = "scenarios/ext/cp008-worker-killed/killed/src-1"
+
+[[step]]
+id  = "delete-control"
+op  = "delete"
+key = "scenarios/ext/cp008-worker-killed/control-1"
+
+[[step]]
+id  = "delete-control-after"
+op  = "delete"
+key = "scenarios/ext/cp008-worker-killed/control-2"

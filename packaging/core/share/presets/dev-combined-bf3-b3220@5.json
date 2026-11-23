@@ -1,0 +1,91 @@
+{
+  "schema": "nv-stx.resource-preset.v1",
+  "id": "dev-combined-bf3-b3220@5",
+  "bom": "c2bd9cecdb0b1619f4f294a9ed9af161e515ad2056083b087ee421cf4ceb626a",
+  "status": "proposed",
+  "profile": "dev-combined-kms",
+  "cpu_separation": true,
+  "card": {
+    "cpus": "0-15",
+    "ram_bytes": 33542897664,
+    "registered_memory_ceiling_bytes": 4192862208,
+    "os_memlock_limit_bytes": 4192862208,
+    "hugepages_2m": 0
+  },
+  "platform_baseline": {
+    "memory_bytes": 4294967296,
+    "reserved_cpus": "0-1",
+    "services": ["ovs-vswitchd", "kubelet", "doca-telemetry-service", "dmsd"]
+  },
+  "reserves": {
+    "kernel_and_page_cache_bytes": 6442450944,
+    "management_recovery_bytes": 268435456,
+    "audit_reserve_bytes": 268435456
+  },
+  "slices": [
+    {
+      "slice": "nvstx-core.slice",
+      "units": [
+        { "unit": "nv-stx-agent.service", "cpu_weight": 20, "memory_high_bytes": 201326592, "memory_max_bytes": 268435456,
+          "memlock_bytes": 0, "tasks_max": 64, "nofile_max": 1024, "io_weight": 100 }
+      ]
+    },
+    {
+      "slice": "nvstx-meta.slice",
+      "units": [
+        { "unit": "nv-stx-tikv.service", "allowed_cpus": "2-3", "cpu_weight": 100, "cpu_quota_milli": 2000,
+          "memory_high_bytes": 5368709120, "memory_max_bytes": 6442450944, "memlock_bytes": 0, "tasks_max": 512,
+          "nofile_max": 65536, "io_weight": 100 },
+        { "unit": "nv-stx-pd.service", "allowed_cpus": "4", "cpu_weight": 100, "cpu_quota_milli": 1000,
+          "memory_high_bytes": 805306368, "memory_max_bytes": 1073741824, "memlock_bytes": 0, "tasks_max": 256,
+          "nofile_max": 65536, "io_weight": 100 }
+      ]
+    },
+    {
+      "slice": "nvstx-data.slice",
+      "units": [
+        { "unit": "nv-stx-storage.service", "allowed_cpus": "5-6", "cpu_weight": 100, "cpu_quota_milli": 1500,
+          "memory_high_bytes": 3221225472, "memory_max_bytes": 4294967296, "memlock_bytes": 335544320, "tasks_max": 512,
+          "nofile_max": 69632, "io_weight": 100,
+          "registered": { "pool_bytes": 268435456, "secret_arena_bytes": 67108864, "concurrent_windows": 16,
+                          "bytes_per_window": 4194304, "transform_scratch_bytes": 134217728,
+                          "repair_reserve_bytes": 67108864 },
+          "worker_pool": { "max_workers": 8, "warm_workers": 2, "aggregate_memory_max_bytes": 2147483648,
+                           "per_worker": { "memory_max_bytes": 268435456, "cpu_quota_milli": 500, "pids_max": 64,
+                                           "nofile_max": 256 } } },
+        { "unit": "nv-stx-lb.service", "allowed_cpus": "6-7", "cpu_weight": 100, "cpu_quota_milli": 1000,
+          "memory_high_bytes": 1610612736, "memory_max_bytes": 2147483648, "memlock_bytes": 201326592, "tasks_max": 512,
+          "nofile_max": 65536, "io_weight": 100,
+          "registered": { "pool_bytes": 197132288, "secret_arena_bytes": 4194304, "concurrent_windows": 32,
+                          "bytes_per_window": 4194304 } }
+      ]
+    },
+    {
+      "slice": "nvstx-prov.slice",
+      "units": [
+        { "unit": "nv-stx-provider@cp-020.service", "allowed_cpus": "7", "cpu_weight": 100, "cpu_quota_milli": 500,
+          "memory_high_bytes": 234881024, "memory_max_bytes": 268435456, "memlock_bytes": 0, "tasks_max": 128,
+          "nofile_max": 4096, "io_weight": 100 },
+        { "unit": "nv-stx-provider@cp-023.service", "cpu_weight": 10, "memory_high_bytes": 469762048,
+          "memory_max_bytes": 536870912, "memlock_bytes": 0, "tasks_max": 128, "nofile_max": 4096, "io_weight": 50 },
+        { "unit": "nv-stx-provider@cp-006.service", "cpu_weight": 10, "memory_high_bytes": 234881024,
+          "memory_max_bytes": 268435456, "memlock_bytes": 0, "tasks_max": 128, "nofile_max": 4096, "io_weight": 50 }
+      ]
+    },
+    {
+      "slice": "nvstx-kms.slice",
+      "units": [
+        { "unit": "nv-stx-kms.service", "allowed_cpus": "7", "cpu_weight": 100, "memory_high_bytes": 536870912,
+          "memory_max_bytes": 536870912, "memlock_bytes": 67108864, "tasks_max": 128, "nofile_max": 4096,
+          "io_weight": 100 }
+      ]
+    },
+    {
+      "slice": "nvstx-dev.slice",
+      "units": [
+        { "unit": "nvstx-dev.slice", "cpu_weight": 10, "memory_high_bytes": 1610612736, "memory_max_bytes": 2147483648,
+          "memlock_bytes": 0, "tasks_max": 256, "nofile_max": 4096, "io_weight": 10 }
+      ]
+    }
+  ]
+}

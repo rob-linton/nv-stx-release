@@ -1,0 +1,98 @@
+# A multipart upload ID replayed from another namespace finds nothing (S5.11, WP-D4-11 task 2 "replayed upload IDs
+# across namespaces"; the single-card subset of MVP §18 test 2). Format: tests/scenarios/src/scenario/mod.rs. Actors as
+# in tests/scenarios/s3/two-namespace-isolation/scenario.toml: `a` is tenant A's namespace endpoint and credential,
+# `b` tenant B's; both name the same bucket and the same key. The namespace comes only from the endpoint, confirmed by
+# the credential (INV-S3-01, INV-S3-03), so `b`, with its own credential on its own endpoint, naming `a`'s upload ID
+# reaches only its own namespace, where no such upload exists.
+#
+# What main answers (code reading, not a card run): storage reads the upload under the metadata scope minted from the
+# request's verified context (crates/nv-stx-object-io/src/pipeline/multipart.rs:370-371 `run_guarded`, SEAM-03
+# INV-MD-02), keyed by the context's bucket and the upload ID (`MultipartUploadKey`; abort_upload :609-625,
+# commit_part_with's read :809), so
+# b's namespace has no row for a's ID. Every miss (absent, another key's, not `Initiated`) is the one concealed
+# `ERR_CONCEALED_NOT_FOUND` (`initiated_upload`, multipart.rs:306-329; the absent and other-key cases are
+# multipart_tests.rs `part_deny_absent_aborted_or_other_keys_upload`), kind not_found (schemas/errors/err.v1.toml:383-
+# 385), rendered by the operation's resource: UploadPart and AbortMultipartUpload are `S3Resource::Upload`
+# (crates/nv-stx-s3/src/adapter.rs:1049-1053), `not_found(Upload)` = 404 NoSuchUpload
+# (crates/nv-stx-errors/src/generated/s3_mapping.rs:62). So 404 NoSuchUpload, the same bytes as an upload ID that was
+# never issued, and a's upload is unchanged: its next part and its own abort still succeed.
+#
+# Stays multi-card (DEV-4): the replay through another lb member and against an upload held on another storage node.
+# Run: nv-stx-scenarios scenario run <this file> --ca <ca.pem> --out <dir>
+#      --actor a=<ip:port>,<sni-a>,<creds-a 0600 file>,<bucket> --actor b=<ip:port>,<sni-b>,<creds-b 0600 file>,<bucket>
+schema  = "nv-stx.scenario.v1"
+code    = "s3"
+name    = "two-namespace-upload-id-replay"
+seed    = 20261123
+purpose = "Tenant A's multipart upload ID, replayed by tenant B with its own credential on its own namespace's endpoint against the same bucket name and key, is refused as an unknown upload, and A's upload still takes a part and aborts."
+
+[health]
+probes = ["s3-endpoint-reachable"]
+
+[[actor]]
+name = "a"
+
+[[actor]]
+name = "b"
+
+# 1. a initiates a multipart upload
+[[step]]
+actor = "a"
+id    = "a-create"
+op    = "mpu-create"
+key   = "scenarios/s3/two-namespace-upload-id-replay/object-1"
+save  = { a_upload = "UploadId" }
+
+# 2. the permitted control: a uploads part 1 of its own upload
+[[step]]
+actor       = "a"
+id          = "a-part-1"
+op          = "mpu-part"
+key         = "scenarios/s3/two-namespace-upload-id-replay/object-1"
+upload_id   = "{a_upload}"
+part_number = 1
+size        = 12288
+expect      = { status = 200 }
+
+# 3. b replays a's upload ID (its own credential, its own endpoint, the same bucket name and key): no such upload in
+# b's namespace
+[[step]]
+actor       = "b"
+id          = "b-part-replay"
+op          = "mpu-part"
+key         = "scenarios/s3/two-namespace-upload-id-replay/object-1"
+upload_id   = "{a_upload}"
+part_number = 1
+size        = 12288
+expect      = { status = 404 }
+negative    = { paired_positive = "a-part-1", pairing = "denied-vs-permitted-same-fixture", guard = "NoSuchUpload", falsified_by = "known-invalid" }
+
+# 4. b tries to abort a's upload by its ID: the same concealed miss, and nothing is aborted
+[[step]]
+actor     = "b"
+id        = "b-abort-replay"
+op        = "mpu-abort"
+key       = "scenarios/s3/two-namespace-upload-id-replay/object-1"
+upload_id = "{a_upload}"
+expect    = { status = 404 }
+negative  = { paired_positive = "a-part-1", pairing = "denied-vs-permitted-same-fixture", guard = "NoSuchUpload", falsified_by = "known-invalid" }
+
+# 5. a's upload is untouched by b's attempts: it still takes a part
+[[step]]
+actor       = "a"
+id          = "a-part-2"
+op          = "mpu-part"
+key         = "scenarios/s3/two-namespace-upload-id-replay/object-1"
+upload_id   = "{a_upload}"
+part_number = 2
+size        = 8192
+expect      = { status = 200 }
+
+# 6. cleanup: a aborts its own upload (b's abort at step 4 did not)
+[[step]]
+actor     = "a"
+id        = "a-abort"
+op        = "mpu-abort"
+key       = "scenarios/s3/two-namespace-upload-id-replay/object-1"
+upload_id = "{a_upload}"
+expect    = { status = 204 }

@@ -1116,7 +1116,7 @@ pub fn problem_response_reconciled(
     request_id: &[u8; REQUEST_ID_LEN],
     reconcile: Option<nv_stx_errors::map::problem::ProblemReconcile>,
 ) -> Option<DispatchResponse> {
-    problem_document(code, request_id, reconcile, None)
+    problem_document(code, request_id, reconcile, None, None)
 }
 
 /// S6.23 M9-2b: [`problem_response`] whose `detail` is `detail` instead of the code's registered message (a handler's
@@ -1128,7 +1128,18 @@ pub fn problem_response_detailed(
     request_id: &[u8; REQUEST_ID_LEN],
     detail: &str,
 ) -> Option<DispatchResponse> {
-    problem_document(code, request_id, None, Some(detail))
+    problem_document(code, request_id, None, Some(detail), None)
+}
+
+/// (S4.10b2-2) [`problem_response`] with the registered `params` the handler names (for example a `MGT_FIELD_INVALID`
+/// refusal's `field`: the offending body field's name, never its value). `None` as [`problem_response`].
+#[must_use]
+pub fn problem_response_with_params(
+    code: nv_stx_errors::ErrorCode,
+    request_id: &[u8; REQUEST_ID_LEN],
+    params: std::collections::BTreeMap<String, nv_stx_errors::map::problem::ParamValue>,
+) -> Option<DispatchResponse> {
+    problem_document(code, request_id, None, None, Some(params))
 }
 
 fn problem_document(
@@ -1136,6 +1147,7 @@ fn problem_document(
     request_id: &[u8; REQUEST_ID_LEN],
     reconcile: Option<nv_stx_errors::map::problem::ProblemReconcile>,
     detail: Option<&str>,
+    params: Option<std::collections::BTreeMap<String, nv_stx_errors::map::problem::ParamValue>>,
 ) -> Option<DispatchResponse> {
     use nv_stx_errors::map::problem::{CONCEALED_CODES, Problem, ProblemRetry, http_status_for};
     let entry = nv_stx_errors::registry::lookup(code)?;
@@ -1159,7 +1171,7 @@ fn problem_document(
         reconcile,
         operation_id: None,
         field_errors: Vec::new(),
-        params: None,
+        params,
         guard: None,
         origin: None,
         vendor: None,

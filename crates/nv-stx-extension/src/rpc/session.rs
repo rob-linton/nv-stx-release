@@ -248,6 +248,9 @@ pub struct BrokerSession<T: Transport> {
     /// Whether the binding's store failed a `state_get` or `state_compare_exchange` of the invocation in flight on the
     /// host side ([`state_fault`]).
     state_fault: bool,
+    /// (S4.25 task 2) Whether the host deferred a `propose_mutation` of the invocation in flight (a recheck it could not
+    /// evaluate then): the delivery is answered undelivered, so it is retried.
+    mutation_deferred: bool,
     /// (WP-D2-04 task 7) What the broker observed of the last invocation: the output it staged and the egress bodies it
     /// sent (SEAM-16 §3.25, INV-EXT-61); reset when an exchange starts.
     usage: InvocationUsage,
@@ -434,6 +437,13 @@ const METHOD_HEARTBEAT: u16 = 0x0009;
 const METHOD_EGRESS: u16 = 0x0011;
 /// Host method 0x0010 `catalog_snapshot` (SEAM-16 §3.12.4, `catalog.snapshot`, job context; S4.24 slice 1).
 const METHOD_CATALOG: u16 = 0x0010;
+/// Host method 0x000E `propose_mutation` (SEAM-16 §3.12.4, `mutation.propose:<kind>`, job context; S4.25 task 2).
+const METHOD_PROPOSE: u16 = 0x000E;
+/// `propose_mutation`'s one implemented kind, delete (capability `mutation.propose:delete`).
+const PROPOSE_DELETE: u32 = 2;
+/// The most bytes `propose_mutation`'s args may have, checked before they are read: `catalog_snapshot`'s bound plus a
+/// key of [`job::MAX_PROPOSAL_KEY`] bytes and its tag and length.
+const PROPOSE_MAX_ARGS: usize = CATALOG_MAX_ARGS + job::MAX_PROPOSAL_KEY;
 /// The most bytes `catalog_snapshot`'s args may have, checked before they are read: a `HandleRef`, a 16-byte snapshot
 /// handle, the op, the limit and their tags and lengths, with room to spare.
 const CATALOG_MAX_ARGS: usize = 128;
@@ -545,6 +555,7 @@ impl<T: Transport> BrokerSession<T> {
             egress_calls: 0,
             egress_undelivered: false,
             state_fault: false,
+            mutation_deferred: false,
             usage: InvocationUsage::default(),
         };
         let launch = proto::Launch {
@@ -883,6 +894,13 @@ impl<T: Transport> BrokerSession<T> {
                 );
                 Err(ExtError::DependencyUnavailable)
             }
+            // S4.25 task 2: a deferred proposal is retried with its delivery; nothing was deleted
+            Ok(()) | Err(ExtError::HookError) if self.mutation_deferred => {
+                tracing::warn!(
+                    "nvwk/1: the host deferred a delete proposal of this delivery; the delivery is answered undelivered"
+                );
+                Err(ExtError::DependencyUnavailable)
+            }
             r => r,
         }
     }
@@ -934,8 +952,9 @@ impl<T: Transport> BrokerSession<T> {
         let invocation = self.exchanges;
         // S4.23 piece C: before any early return, so an earlier invocation's egress never marks this one
         self.egress_undelivered = false;
-        // likewise for an earlier invocation's state fault
+        // likewise for an earlier invocation's state fault and deferred proposal
         self.state_fault = false;
+        self.mutation_deferred = false;
         // WP-D2-04 task 7: likewise, an earlier invocation's usage is never this one's
         self.usage = InvocationUsage::default();
         let r = self.exchange_in(
@@ -1272,6 +1291,26 @@ impl<T: Transport> BrokerSession<T> {
                             self.max_body as usize,
                             Instant::now(),
                         )),
+                        // S4.25 task 2: a job's delete proposal, through its lease, against its open snapshot; a
+                        // deferral leaves the delivery undelivered, whatever the worker answers
+                        CallDecision::Allow if m == METHOD_PROPOSE => {
+                            let r = host_propose(
+                                c.args,
+                                inv,
+                                &self.handles,
+                                self.session_tag,
+                                lease,
+                                &self.snapshot,
+                                Instant::now(),
+                            );
+                            if r == Err(ExtError::DependencyUnavailable) {
+                                tracing::warn!(
+                                    "nvwk/1: a delete proposal of this delivery was deferred by the host"
+                                );
+                                self.mutation_deferred = true;
+                            }
+                            Answer::Reply(r)
+                        }
                         CallDecision::Allow if m == METHOD_EMIT_METRIC => host_emit_metric(
                             c.args,
                             self.metrics.as_ref(),
@@ -2425,9 +2464,85 @@ fn host_log(args: &[u8], inv: &InFlight, logs: &mut u32) -> Result<(), ExtError>
     Ok(())
 }
 
+/// 0x000E `propose_mutation` (S4.25 task 2; SEAM-16 §3.12.4, `mutation.propose:delete`, job context), after the
+/// allowlist granted the kind the args name: a delete of a key of the job's own bucket as this invocation's open catalog
+/// snapshot sees it, which the host applies only after its apply-time rechecks (INV-EXT-26). Args over
+/// [`PROPOSE_MAX_ARGS`], that do not read, carry an unknown critical extension, or name an empty key or one over
+/// [`job::MAX_PROPOSAL_KEY`]: `EXT_WORKER_RESOURCE_EXCEEDED`. Any handle but the invocation's own Job handle (or an
+/// invocation that is not a job), or a snapshot handle that is not the open snapshot's: `EXT_HANDLE_INVALID`. A
+/// snapshot past its lease or with no page answered yet: `ERR_SNAPSHOT_EXPIRED`. The port's answer is OK with a
+/// `ProposeMutationValue` (applied, absent, or refused with the refusal's code); its errors pass through.
+fn host_propose(
+    args: &[u8],
+    inv: &InFlight,
+    table: &HandleTable,
+    session_tag: u64,
+    lease: Option<&dyn JobLease>,
+    slot: &SnapshotSlot,
+    now: Instant,
+) -> Result<Vec<u8>, ExtError> {
+    if args.len() > PROPOSE_MAX_ARGS {
+        return Err(ExtError::WorkerResourceExceeded);
+    }
+    let a = match recv::read_propose_args(args) {
+        Ok(a) if !a.unknown_critical && a.kind == PROPOSE_DELETE => a,
+        _ => return Err(ExtError::WorkerResourceExceeded),
+    };
+    if a.key.is_empty() || a.key.len() > job::MAX_PROPOSAL_KEY {
+        return Err(ExtError::WorkerResourceExceeded);
+    }
+    // SEAM-16 INV-EXT-32: only the invocation's own Job handle proposes for its job
+    let h = handles::parse_handle_ref(a.job_handle, HandleKind::Job, session_tag)
+        .ok_or(ExtError::HandleInvalid)?;
+    table.resolve(h, HandleKind::Job, inv.invocation, now)?;
+    let lease = match (inv.job, lease) {
+        (Some(issued), Some(lease)) if issued == h => lease,
+        _ => return Err(ExtError::HandleInvalid),
+    };
+    // the proposal names the object as the open snapshot answered it: that snapshot's own handle, within its lease,
+    // after it answered a page (the host resolves the version at the snapshot's timestamp)
+    let SnapshotSlot::Open {
+        token,
+        expires,
+        after,
+        done,
+    } = slot
+    else {
+        return Err(ExtError::HandleInvalid);
+    };
+    if a.snapshot_handle != token.as_slice() {
+        return Err(ExtError::HandleInvalid);
+    }
+    if now >= *expires || (after.is_none() && !*done) {
+        return Err(ExtError::SnapshotExpired);
+    }
+    let (outcome, refusal) = match lease.propose_delete(a.key)? {
+        job::ProposalAnswer::Applied => (1, String::new()),
+        job::ProposalAnswer::Absent => (2, String::new()),
+        job::ProposalAnswer::Refused(code) => (3, code.to_owned()),
+    };
+    Ok(proto::ProposeMutationValue {
+        outcome,
+        refusal,
+        extensions: Default::default(),
+    }
+    .encode_to_vec())
+}
+
 /// The allowlist target of method `m`'s call: an `egress_request`'s profile, read in place, or `None` for every
 /// other method and for args that are over [`egress::MAX_ARGS`], do not read or carry an unknown critical extension.
 fn target_of(m: u16, args: &[u8]) -> Option<&str> {
+    // S4.25 task 2: a proposal's kind names its capability (`mutation.propose:delete`); only delete is implemented, so
+    // every other kind gives no target and is denied
+    if m == METHOD_PROPOSE {
+        if args.len() > PROPOSE_MAX_ARGS {
+            return None;
+        }
+        return match recv::read_propose_args(args) {
+            Ok(a) if !a.unknown_critical && a.kind == PROPOSE_DELETE => Some("delete"),
+            _ => None,
+        };
+    }
     if m != METHOD_EGRESS || args.len() > egress::MAX_ARGS {
         return None;
     }

@@ -21,6 +21,8 @@ pub const DESTINATION_GRANT_SCHEMA_VERSION: u16 = 1;
 pub const MAX_GRANT_ACTIONS: usize = 8;
 /// The action a derived-output grant must name (SEAM-14 §3.16).
 pub const ACTION_DERIVED_CREATE: &str = "nvstx:derived.create";
+/// The action a job's proposed delete needs its grant to name (S4.25 task 2; SEAM-16 §3.15 `MutationProposal::Delete`).
+pub const ACTION_MUTATION_DELETE: &str = "nvstx:mutation.delete";
 
 /// The grant's state, as `destination-grant.v1.proto` codes it (append-only; an unknown code never decodes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -59,7 +61,7 @@ pub enum GrantDenied {
     OtherBucket,
     /// The output comes from another extension release.
     OtherRelease,
-    /// The grant does not name `nvstx:derived.create`.
+    /// The grant does not name the action (`nvstx:derived.create` for an output).
     NoAction,
 }
 
@@ -119,6 +121,21 @@ impl DestinationGrant {
         release_digest: &[u8; 32],
         now_ms: u64,
     ) -> Result<(), GrantDenied> {
+        self.covers_action(bucket, release_digest, now_ms, ACTION_DERIVED_CREATE)
+    }
+
+    /// As [`Self::covers`], for the grant naming `action` instead of `nvstx:derived.create`: a job's proposed delete
+    /// needs [`ACTION_MUTATION_DELETE`] (S4.25 task 2), so a grant to write outputs never lets the release delete.
+    ///
+    /// # Errors
+    /// The first [`GrantDenied`] that applies, in [`Self::covers`]' order.
+    pub fn covers_action(
+        &self,
+        bucket: &[u8; 16],
+        release_digest: &[u8; 32],
+        now_ms: u64,
+        action: &str,
+    ) -> Result<(), GrantDenied> {
         if self.grant_state() != Some(GrantState::Active) {
             return Err(GrantDenied::Revoked);
         }
@@ -131,7 +148,7 @@ impl DestinationGrant {
         if self.release_digest.as_slice() != release_digest {
             return Err(GrantDenied::OtherRelease);
         }
-        if !self.actions.iter().any(|a| a == ACTION_DERIVED_CREATE) {
+        if !self.actions.iter().any(|a| a == action) {
             return Err(GrantDenied::NoAction);
         }
         Ok(())

@@ -3984,7 +3984,7 @@ mod job_lease {
             Box<
                 dyn core::future::Future<
                         Output = Result<
-                            (nv_stx_metadata::authority::ReadTs, CatalogPage),
+                            (nv_stx_metadata::authority::ReadTs, HostPage),
                             CatalogReadError,
                         >,
                     > + Send
@@ -4030,7 +4030,14 @@ mod job_lease {
                         resume: None,
                     },
                 };
-                Ok((at, page))
+                let versions = vec![
+                    RowVersion {
+                        generation: [0x31; 16],
+                        null_version: true,
+                    };
+                    page.rows.len()
+                ];
+                Ok((at, HostPage { page, versions }))
             })
         }
     }
@@ -4105,6 +4112,251 @@ mod job_lease {
                 .all(|(_, live)| *live > std::time::Duration::from_secs(50)),
             "each page's context lives for the snapshot's lease (55 s), not 10 s: {asked:?}"
         );
+    }
+
+    /// (S4.25 sweep) A catalog host whose one page serves rows `a` (generation 0x3A, the null version) and `b`
+    /// (generation 0x3B, a versioned one), each with the version it read kept host-side.
+    struct Served {
+        mem: Mem,
+    }
+
+    const SERVED_A: [u8; 16] = [0x3A; 16];
+    const SERVED_B: [u8; 16] = [0x3B; 16];
+
+    impl CatalogRead for Served {
+        fn page<'a>(
+            &'a self,
+            _source: Option<&'a RequestContext>,
+            _bucket: BucketId,
+            _at: Option<nv_stx_metadata::authority::ReadTs>,
+            _after: Option<&'a [u8]>,
+            _bound: PageBound,
+        ) -> core::pin::Pin<
+            Box<
+                dyn core::future::Future<
+                        Output = Result<
+                            (nv_stx_metadata::authority::ReadTs, HostPage),
+                            CatalogReadError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            use nv_stx_metadata::authority::ReadSnapshot as _;
+            Box::pin(async move {
+                let scope = MetadataScope::from_verified(
+                    &ctx(),
+                    nv_stx_metadata::authority::ScopePurpose::ObjectIo,
+                )
+                .map_err(|_| CatalogReadError::Refused)?;
+                let at = self
+                    .mem
+                    .read_snapshot(&scope, None)
+                    .await
+                    .map_err(|_| CatalogReadError::Retry)?
+                    .read_ts();
+                let row = |k: &str| nv_stx_extension::broker::job::CatalogRow {
+                    key: k.as_bytes().to_vec(),
+                    logical_length: 1,
+                    etag: b"\"e\"".to_vec(),
+                    last_modified_ns: 1,
+                    storage_class: 0,
+                };
+                let page = CatalogPage {
+                    rows: vec![row("a"), row("b")],
+                    done: true,
+                    resume: None,
+                };
+                let versions = vec![
+                    RowVersion {
+                        generation: SERVED_A,
+                        null_version: true,
+                    },
+                    RowVersion {
+                        generation: SERVED_B,
+                        null_version: false,
+                    },
+                ];
+                Ok((at, HostPage { page, versions }))
+            })
+        }
+    }
+
+    /// (S4.25 sweep) The sink's double: keeps each delete proposal as (key, generation, null version) and answers from
+    /// a script by key (default `Applied`).
+    #[derive(Default)]
+    struct DeleteSink {
+        seen: Mutex<Vec<Proposed>>,
+        answers: Mutex<Vec<(Vec<u8>, Answer)>>,
+    }
+
+    /// A delete proposal as the sink saw it: key, generation, null version.
+    type Proposed = (Vec<u8>, [u8; 16], bool);
+    /// The sink's scripted answer.
+    type Answer = Result<MutationOutcome, PublishFailure>;
+
+    use nv_stx_extension_api::publication::{MutationOutcome, MutationProposal};
+
+    impl PublicationSink for DeleteSink {
+        fn publish_derived<'a>(
+            &'a self,
+            _ctx: &'a RequestContext,
+            _p: &'a DerivedOutputProposal,
+        ) -> nv_stx_extension_api::publication::PublishFuture<'a> {
+            Box::pin(async { Err(PublishFailure::Refused(nv_stx_errors::ext::EXT_UNSUPPORTED)) })
+        }
+
+        fn apply_mutation<'a>(
+            &'a self,
+            _ctx: &'a RequestContext,
+            m: &'a nv_stx_extension_api::publication::MutationRequest,
+        ) -> nv_stx_extension_api::publication::MutationFuture<'a> {
+            let MutationProposal::Delete {
+                key,
+                generation,
+                null_version,
+                ..
+            } = &m.proposal;
+            self.seen
+                .lock()
+                .unwrap()
+                .push((key.clone(), *generation, *null_version));
+            let answer = self
+                .answers
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(k, _)| k == key)
+                .map_or(Ok(MutationOutcome::Applied), |(_, a)| *a);
+            Box::pin(async move { answer })
+        }
+    }
+
+    /// (S4.25 sweep, SEAM-03 owner's conditions) A job's delete proposal for a key other than its event's, through the
+    /// real feed and its job lease port.
+    /// - DENY: a key the snapshot never served is `Absent` and never reaches the sink (no live-head fallback); a
+    ///   proposal before the first page is `ERR_SNAPSHOT_EXPIRED`, and one after the snapshot closed (its served
+    ///   versions dropped with it) `EXT_HANDLE_INVALID`.
+    /// - DENY: a served key whose head moved after the page (a client's write: the sink's in-transaction recheck finds
+    ///   the served version no longer current, `IO_PRECONDITION_FAILED`) is `Absent`, never a delete of the newer
+    ///   version; object-io's `s425_sweep_a_stale_fence_or_a_failed_delete_never_writes_the_cursor` shows that delete
+    ///   leaves every row untouched.
+    /// - ALLOW: a served unchanged key is proposed at exactly the version its page read (and its null flag) and applied.
+    #[test]
+    fn s425_sweep_a_served_key_deletes_at_its_served_version_and_nothing_else() {
+        static NOW: AtomicU64 = AtomicU64::new(240_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        use nv_stx_extension::broker::job::ProposalAnswer;
+        let (mem, c) = (Arc::new(Mem::default()), ctx());
+        one_event(&mem);
+        let s = Arc::new(JobScript::default());
+        let sink = Arc::new(DeleteSink::default());
+        sink.answers.lock().unwrap().push((
+            b"b".to_vec(),
+            Err(PublishFailure::Refused(
+                nv_stx_errors::io::IO_PRECONDITION_FAILED,
+            )),
+        ));
+        let f = Arc::new(
+            CommittedFeed::new(
+                Box::new(JobPort(s.clone())),
+                Arc::default(),
+                crate::stamp::tests::ANY,
+            )
+            .with_jobs(Jobs::with_holder(A, now))
+            .with_catalog(Arc::new(Served {
+                mem: Mem::default(),
+            }))
+            .with_sink(sink.clone()),
+        );
+        let answers = Arc::new(Mutex::new(Vec::new()));
+        {
+            let answers = answers.clone();
+            *s.act.lock().unwrap() = Some(Box::new(move |lease| {
+                let mut a = answers.lock().unwrap();
+                lease.catalog_open().unwrap();
+                a.push(lease.propose_delete(b"a"));
+                lease.catalog_scan(None, 256, 64 * 1024).unwrap();
+                for k in [&b"zz"[..], &b"a"[..], &b"b"[..]] {
+                    a.push(lease.propose_delete(k));
+                }
+                lease.catalog_close();
+                // the served versions went with the snapshot
+                a.push(lease.propose_delete(b"a"));
+                Vec::new()
+            }));
+        }
+        f.committed(&c, bucket(), P);
+        let run = block_on(f.run_once(&*mem));
+        assert_eq!((run.delivered, run.retried), (1, 0));
+        assert_eq!(
+            *answers.lock().unwrap(),
+            vec![
+                Err(ExtError::SnapshotExpired),
+                Ok(ProposalAnswer::Absent),
+                Ok(ProposalAnswer::Applied),
+                Ok(ProposalAnswer::Absent),
+                Err(ExtError::HandleInvalid),
+            ],
+            "before a page; DENY never served; ALLOW served unchanged; DENY served but moved since; DENY closed"
+        );
+        assert_eq!(
+            *sink.seen.lock().unwrap(),
+            vec![
+                (b"a".to_vec(), SERVED_A, true),
+                (b"b".to_vec(), SERVED_B, false),
+            ],
+            "only served keys reach the sink, each at the version its page read"
+        );
+    }
+
+    /// (S4.25 sweep) A snapshot's served versions are bounded. ALLOW: it keeps the version of every row it served, up to
+    /// `MAX_SERVED_ROWS`. DENY: past the bound the lowest keys (the earliest pages) go first, so a proposal for one of
+    /// them is absent (nothing deleted).
+    #[test]
+    fn s425_sweep_a_snapshots_served_versions_are_bounded() {
+        let mut snap = Snapshot {
+            expires: std::time::Instant::now() + std::time::Duration::from_secs(60),
+            at: None,
+            last: None,
+            served: BTreeMap::new(),
+        };
+        let v = |n: u8| RowVersion {
+            generation: [n; 16],
+            null_version: false,
+        };
+        let page = |keys: core::ops::Range<usize>| HostPage {
+            page: CatalogPage {
+                rows: keys
+                    .clone()
+                    .map(|i| nv_stx_extension::broker::job::CatalogRow {
+                        key: format!("k/{i:05}").into_bytes(),
+                        logical_length: 1,
+                        etag: Vec::new(),
+                        last_modified_ns: 1,
+                        storage_class: 0,
+                    })
+                    .collect(),
+                done: false,
+                resume: None,
+            },
+            versions: keys.map(|_| v(7)).collect(),
+        };
+        snap.serve(&page(0..256));
+        assert_eq!(snap.served.len(), 256);
+        assert_eq!(snap.served.get(&b"k/00000"[..]), Some(&v(7)));
+        for p in 1..17 {
+            snap.serve(&page(p * 256..(p + 1) * 256));
+        }
+        assert_eq!(snap.served.len(), MAX_SERVED_ROWS);
+        assert!(
+            !snap.served.contains_key(&b"k/00255"[..]),
+            "the lowest page went first"
+        );
+        assert!(snap.served.contains_key(&b"k/00256"[..]));
+        assert!(snap.served.contains_key(&b"k/04351"[..]));
     }
 }
 
@@ -4184,6 +4436,8 @@ mod s32_output_port {
         /// (S4.24 slice 1) The job's bucket's current objects a catalog snapshot answers (`None`: `EXT_UNSUPPORTED`).
         catalog: Option<Vec<nv_stx_extension::broker::job::CatalogRow>>,
         catalog_reads: AtomicU64,
+        /// (S4.25 slice 3) The scans answered before every later one is `ERR_SNAPSHOT_EXPIRED` (`None`: never).
+        catalog_expires_after: Option<u64>,
     }
 
     impl Feed {
@@ -4236,7 +4490,10 @@ mod s32_output_port {
             max_bytes: usize,
         ) -> Result<nv_stx_extension::broker::job::CatalogPage, ExtError> {
             let rows = self.catalog.as_ref().ok_or(ExtError::Unsupported)?;
-            self.catalog_reads.fetch_add(1, Ordering::SeqCst);
+            let before = self.catalog_reads.fetch_add(1, Ordering::SeqCst);
+            if self.catalog_expires_after.is_some_and(|n| before >= n) {
+                return Err(ExtError::SnapshotExpired);
+            }
             let mut page = Vec::new();
             let mut bytes = 0;
             let mut rest = rows
@@ -4383,6 +4640,10 @@ mod s32_output_port {
             .unwrap()
             .with_output(output)
     }
+
+    // S3.10 (WP-D2-10 slice 1): the storage-side isolation scenarios, the hostile fixture beside CP-008 on this port
+    #[cfg(feature = "data-path")]
+    mod s310_isolation;
 
     /// ALLOW: with `[dev_worker] output_grant`, the job's worker sees exactly that grant, the grant's record is read at
     /// begin and again at finish, the output's bound is answered, its heartbeat and checkpoint reach the feed's lease,
@@ -5143,6 +5404,134 @@ mod s32_output_port {
         let ((d, o, out), _, _) = run("noout", vec!["catalog.snapshot".to_owned()]);
         assert_eq!((d, o), (Delivery::Delivered, OBSERVER_ERROR));
         assert!(out.is_none(), "no output capability: nothing staged");
+    }
+
+    /// (S4.25 slice 3 part 1) The real CP-004 worker answers a `job.requested` job under its binding (settings: one
+    /// expiry rule; output: the binding's grant) with the bucket's candidate report: one snapshot paged to its end
+    /// through 0x0010 (300 objects: two pages of at most 256), written as the job's one JSON output.
+    /// - ALLOW: the staged report is exactly the oracle built here (200 matches under `logs/`, the earliest due, the
+    ///   newest Last-Modified, the generation from the SHA-256 of the binding's settings), the snapshot closed.
+    /// - DENY: a snapshot that expires after its first page, and settings the worker cannot use, stage nothing (the
+    ///   second reads no catalog); without `catalog.snapshot` nothing is read or staged.
+    ///
+    /// Local development launch, never isolation evidence (SEAM-16 §3.21).
+    #[cfg(feature = "data-path")]
+    #[test]
+    fn s425_cp004_writes_the_candidate_report_from_one_snapshot() {
+        use nv_stx_extension::broker::job::CatalogRow;
+        const T0: i64 = 1_767_225_600_000_000_000;
+        const DAY: i64 = 86_400 * 1_000_000_000;
+        const RULE: &[u8] = br#"{"expire_after_days":30,"prefix":"logs/","rule_id":"logs-30d"}"#;
+        let (exe, digest) =
+            crate::exec::tests::put_admit_gate::build_plugin("cp-004-lifecycle", "s425-cp004");
+        // data/000..099, then logs/100..299 (key order); Last-Modified T0 - (i % 50) days
+        let rows: Vec<CatalogRow> = (0..300u64)
+            .map(|i| CatalogRow {
+                key: format!("{}/{i:03}", if i < 100 { "data" } else { "logs" }).into_bytes(),
+                logical_length: 1,
+                etag: format!("\"{i:032x}\"").into_bytes(),
+                last_modified_ns: T0 - i64::try_from(i % 50).unwrap() * DAY,
+                storage_class: 0,
+            })
+            .collect();
+        let generation: String = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, RULE)
+            .as_ref()[..8]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let oracle = format!(
+            "{{\"earliest_due_key\":\"logs/149\",\"earliest_due_ns\":{},\"expire_after_days\":30,\
+             \"format\":\"cp-004.report.v1\",\"generation\":\"{generation}\",\"latest_modified_ns\":{T0},\
+             \"matched\":200,\"prefix\":\"logs/\",\"rule_id\":\"logs-30d\",\"scanned\":300}}",
+            T0 - 49 * DAY + 30 * DAY
+        );
+        let mut grant = live(1);
+        grant.release_digest = digest.to_vec();
+        let run = |tag: &str, settings: &[u8], capabilities: Vec<String>, expires: Option<u64>| {
+            let scratch = std::env::temp_dir()
+                .join(format!("nvstx-storage-s425-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&scratch);
+            std::fs::create_dir(&scratch).unwrap();
+            let s = crate::exec::put_admit::supervised(
+                &crate::config::DevWorkerConfig {
+                    exe: exe.clone(),
+                    scratch: scratch.clone(),
+                    release_digest: digest,
+                    slot: None,
+                    committed: true,
+                    output_grant: Some(DestinationGrantId::from_bytes(GRANT).unwrap()),
+                    capabilities,
+                    webhooks: None,
+                    pre_publish: false,
+                    get_admit: false,
+                    put_inspect: false,
+                },
+                None,
+            )
+            .unwrap();
+            let feed = Feed {
+                catalog: Some(rows.clone()),
+                catalog_expires_after: expires,
+                ..Feed::with([Some(grant.clone())])
+            };
+            // the bucket's own binding: its settings reach the worker, and its output grant is the job's
+            let mut ev = event(64 * 1024);
+            ev.binding = Some(Arc::new(crate::exec::binding_gate::Bound {
+                binding: [1; 16],
+                generation: 1,
+                release: digest,
+                settings: Some(settings.to_vec()),
+                output: Some(DestinationGrantId::from_bytes(GRANT).unwrap()),
+                set_generation: 0,
+                namespace: Some([0x41; 16]),
+                tenant: None,
+                bucket: None,
+            }));
+            let got = WorkerDeliver::new(s.observe, digest)
+                .unwrap()
+                .for_kind(FeedKind::REQUESTED)
+                .expect("job.requested is catalogued")
+                .with_output(Some(terms(1024 * 1024)))
+                .deliver_job(&ev, &feed);
+            let _ = std::fs::remove_dir_all(&scratch);
+            let steps = feed.steps.lock().unwrap().clone();
+            (got, feed.catalog_reads.load(Ordering::SeqCst), steps)
+        };
+        let both = || vec!["catalog.snapshot".to_owned(), "derived.create".to_owned()];
+        // ALLOW
+        let ((d, o, out), reads, steps) = run("allow", RULE, both(), None);
+        assert_eq!((d, o), (Delivery::Delivered, ACK));
+        let report = out.expect("the report is staged");
+        assert_eq!(
+            report.key,
+            b".nvstx-derived/cp-004/k1/v2.lifecycle-report.json"
+        );
+        assert_eq!(report.content_type, b"application/json");
+        assert_eq!(String::from_utf8(report.body).unwrap(), oracle);
+        assert!(reads >= 2, "paged: {reads} reads");
+        assert_eq!(
+            steps
+                .iter()
+                .filter(|s| s.starts_with("catalog"))
+                .cloned()
+                .collect::<Vec<_>>(),
+            ["catalog open", "catalog close"]
+        );
+        // DENY: the snapshot expires after its first page: no report, never a partial one
+        let ((d, o, out), reads, _) = run("expired", RULE, both(), Some(1));
+        assert_eq!((d, o), (Delivery::Delivered, OBSERVER_ERROR));
+        assert!(out.is_none(), "an expired snapshot: no report");
+        assert_eq!(reads, 2, "the second page is the one refused");
+        // DENY: settings the worker cannot use: no snapshot is read, nothing staged
+        let ((d, o, out), reads, _) = run("unusable", br#"{"expire_after_days":0}"#, both(), None);
+        assert_eq!((d, o), (Delivery::Delivered, OBSERVER_ERROR));
+        assert!(out.is_none(), "unusable settings: no report");
+        assert_eq!(reads, 0);
+        // DENY: no catalog.snapshot
+        let ((d, o, out), reads, _) = run("nocat", RULE, vec!["derived.create".to_owned()], None);
+        assert_eq!((d, o), (Delivery::Delivered, OBSERVER_ERROR));
+        assert!(out.is_none(), "no catalog: no report");
+        assert_eq!(reads, 0, "no catalog read without the capability");
     }
 
     /// (S3.9 slice 5a) The real CP-008 worker answers a `job.requested` job (hook 0x0016) with the same summary of the

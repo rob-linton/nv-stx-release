@@ -1824,6 +1824,12 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
                     field: "target.grant_id",
                 });
             }
+            // S4.25: the delete action only on a grant create, so no other request is ever read as one
+            if b.op != px::BUCKET_OP_CREATE_GRANT && b.grant_delete {
+                return Err(ExecError::Unexpected {
+                    field: "target.grant_delete",
+                });
+            }
             // Slice 1 of SEAM-21: the expected generation only on the limits write
             if b.op != px::BUCKET_OP_PUT_LIMITS && b.expected_generation != 0 {
                 return Err(ExecError::Unexpected {
