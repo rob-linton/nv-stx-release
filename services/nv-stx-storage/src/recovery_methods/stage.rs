@@ -151,8 +151,11 @@ struct Held {
 /// `requested_by`; never as storage's service identity.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "d2's restore start records the lease")
+    any(not(test), not(feature = "backup-loopback")),
+    allow(
+        dead_code,
+        reason = "d2's restore start records the lease; only a backup-loopback build reads it"
+    )
 )]
 pub(crate) struct StageRequester {
     pub(crate) principal: nv_stx_types::principal::PrincipalContext,
