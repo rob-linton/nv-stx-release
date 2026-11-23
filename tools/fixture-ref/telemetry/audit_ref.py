@@ -967,6 +967,14 @@ def validate_member(name, m):
         akid = m.get("access_key_id", "")
         need(len(akid) == 20 and akid.startswith("NX")
              and all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567" for c in akid[2:]), "details.access_key_id")
+    elif name == "auz_destination_grant_claimed":
+        # S3.9 CT-AUZ-34 1a: the claimed grant, the claiming binding, its bucket and the actor by their 16-byte IDs, and
+        # the binding's generation (>= 1); IDs only
+        need(id16(m.get("grant_id", b"")), "details.grant_id")
+        need(id16(m.get("binding_id", b"")), "details.binding_id")
+        need(id16(m.get("bucket_id", b"")), "details.bucket_id")
+        need(m.get("binding_generation", 0) >= 1, "details.binding_generation")
+        need(id16(m.get("actor_principal_id", b"")), "details.actor_principal_id")
     elif name == "mgt_system_ingress_group_updated":
         # S5.8 slice 2: the group's 16-byte ID and its record revisions (appended, never skipped; `created` exactly a
         # write from no record); never an address, hostname, alias or SNI
@@ -1669,6 +1677,10 @@ ADDED_CREDENTIAL = bytes.fromhex("736b0000000000000000000000000028")
 # S3.6 slice 4: POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials/{credential_id}/revoke's T1 record, action
 # 148 (SEAM-17 MGT audit_code)
 K_AUZ_S3_CREDENTIAL_REVOKED, TENANTS_USERS_S3_CREDENTIALS_REVOKE = 0x00010009, 148
+# S3.9 CT-AUZ-34 1a (nv-stx7 SEAM-14, XO grant 23 Nov 2026): a binding create's claim of a second bucket's
+# DestinationGrant; its action is the create route's (BUCKET_PLUGIN_BINDINGS_CREATE, 107), no action of its own
+K_AUZ_DESTINATION_GRANT_CLAIMED = 0x0001000A
+DEST_GRANT = bytes.fromhex("64670000000000000000000000000029")  # a SEAM-02 DestinationGrantId
 ORIGIN_RECOVERY_ROLE = 1 << 1  # SEAM-18 §3.5 origin_flags bit 1
 # S0.7 WP-M0-07 task 7: node-local accounts a node.admin creates and disables; actions 39 = system.accounts.create,
 # 40 = system.accounts.disable (SEAM-17 MGT audit_code); only these two roles are grantable (SEAM-14 §3.19)
@@ -3119,6 +3131,19 @@ def goldens():
             member["already_revoked"] = True
         ev["details"] = {"auz_s3_credential_revoked": member}
         g[name] = ev
+    # S3.9 CT-AUZ-34 1a: CP-019's bind transaction for POST .../buckets/{bucket_id}/plugin-bindings claimed a second
+    # bucket's DestinationGrant (first claim wins), its T1 record an audit.required event of that same transaction in
+    # the namespace (outbox partition 0); actor the bucket owner, target the grant, action 107 (the create route's)
+    ev = base(93, K_AUZ_DESTINATION_GRANT_CLAIMED)
+    ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": dict(profile_ns), "resource_kind": "destination_grant", "resource_id": DEST_GRANT},
+              action=BUCKET_PLUGIN_BINDINGS_CREATE, request_id=REQ)
+    ev["details"] = {"auz_destination_grant_claimed": {
+        "grant_id": DEST_GRANT, "binding_id": PLUGIN_BINDING, "bucket_id": BUCKET, "binding_generation": 1,
+        "actor_principal_id": PRINCIPAL}}
+    g["kind-auz-destination-grant-claimed"] = ev
     # S2.13 PR-3: the card relays a storage failpoint arm and its disarm (each recorded before the SCC send: the
     # session and seq, the point, the selector with its key prefix by LENGTH only, an arm's lifetime and bound, the
     # nvcc/1 request), then a disable's disarm-all that removed 2 arms (only the count; the node as the target)
@@ -3805,6 +3830,18 @@ def refusals(g):
     mutate("refuse-auz-s3-credential-revoked-akid-secret-sized", "kind-auz-s3-credential-revoked-already",
            "Invalid(details.access_key_id)",
            lambda e: e["details"][arv].update(access_key_id="NX" + "A" * 38))
+    # S3.9 CT-AUZ-34 1a: a claim record naming no grant, a short binding, no bucket, generation 0, or no actor
+    agc, agv = "auz_destination_grant_claimed", "kind-auz-destination-grant-claimed"
+    mutate("refuse-auz-destination-grant-claimed-zero-grant", agv, "Invalid(details.grant_id)",
+           lambda e: e["details"][agc].update(grant_id=bytes(16)))
+    mutate("refuse-auz-destination-grant-claimed-short-binding", agv, "Invalid(details.binding_id)",
+           lambda e: e["details"][agc].update(binding_id=PLUGIN_BINDING[:15]))
+    mutate("refuse-auz-destination-grant-claimed-zero-bucket", agv, "Invalid(details.bucket_id)",
+           lambda e: e["details"][agc].update(bucket_id=bytes(16)))
+    mutate("refuse-auz-destination-grant-claimed-generation-0", agv, "Invalid(details.binding_generation)",
+           lambda e: e["details"][agc].pop("binding_generation"))
+    mutate("refuse-auz-destination-grant-claimed-no-actor", agv, "Invalid(details.actor_principal_id)",
+           lambda e: e["details"][agc].pop("actor_principal_id"))
     # S5.8 slice 2: an ingress-group record with no group, a skipped revision, or `created` on a replace
     igu = "mgt_system_ingress_group_updated"
     mutate("refuse-ingress-group-updated-zero-id", "kind-mgt-system-ingress-group-updated",

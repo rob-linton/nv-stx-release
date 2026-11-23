@@ -167,6 +167,11 @@ pub struct CreateEvents<F> {
     /// The namespace's `policy_generation` the events carry (≥ 1).
     pub policy_generation: u64,
     pub audit: F,
+    /// (CT-AUZ-34 1a, create only) The caller's T1 `auz.destination_grant.claimed` event (`audit.required` draft,
+    /// partition 0) for the create's output grant, appended in the bind transaction only when that transaction claims a
+    /// second bucket's grant; never otherwise, and a refused claim appends nothing. A claim with no draft here is
+    /// refused (`ERR_INTERNAL`): nothing commits without its audit row. A change and a configuration write ignore it.
+    pub claim_audit: Option<OutboxEventDraft>,
 }
 
 fn concealed() -> MdError {
@@ -210,7 +215,8 @@ pub(crate) fn record_fault(e: &MdError) -> bool {
 ///   `ERR_CONCEALED_NOT_FOUND`: no oracle for "exists" or "taken".
 ///
 /// The caller runs this after the owner check (the binding-create authorization on `bucket`), in the same transaction.
-/// Any other refusal of the binding's own bucket's grant is `MGT_FIELD_INVALID`.
+/// Any other refusal of the binding's own bucket's grant is `MGT_FIELD_INVALID`. `Ok(true)`: this transaction wrote the
+/// claim (the caller appends its `auz.destination_grant.claimed` record in the same transaction).
 async fn output_grant<T: GuardedTxn + Send>(
     txn: &mut T,
     bucket: nv_stx_types::id::BucketId,
@@ -218,7 +224,7 @@ async fn output_grant<T: GuardedTxn + Send>(
     grant: DestinationGrantId,
     release: &[u8; 32],
     now_unix_ms: i64,
-) -> Result<(), MdError> {
+) -> Result<bool, MdError> {
     let fault = |e: MdError| if record_fault(&e) { concealed() } else { e };
     let key = DestinationGrantKey { grant };
     let Some(row) = txn
@@ -240,7 +246,7 @@ async fn output_grant<T: GuardedTxn + Send>(
             tracing::info!("binding create refused: the output grant is tied to another binding");
             return Err(prerequisite());
         }
-        return Ok(());
+        return Ok(false);
     }
     // SEAM-14 INV-AUZ-36: (CT-AUZ-34) a second bucket's grant: claimable by this binding, else the concealed refusal
     if let Err(why) = claimable(&row.record, bucket, binding, release, now_ms) {
@@ -260,8 +266,9 @@ async fn output_grant<T: GuardedTxn + Send>(
         nv_stx_metadata::records::publication::Body::check(&claimed)?;
         txn.put_if_revision(&key, &claimed, Some(row.revision))?;
         tracing::info!("binding create: a second bucket's output grant is claimed by this binding");
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 /// (CT-AUZ-34) Why a binding may not claim a second bucket's grant: logged only, never answered (every one is the
@@ -436,9 +443,10 @@ where
     .await?;
     // SEAM-14 INV-AUZ-36: (S3.5 (b)) the output grant, read with a lock under the scope's own namespace (so a
     // concurrent revoke conflicts with this commit)
+    let mut claimed = false;
     let output = match req.output {
         Some(grant) => {
-            output_grant(
+            claimed = output_grant(
                 txn,
                 bucket,
                 req.binding,
@@ -450,6 +458,18 @@ where
             Some(BindingOutput::of(grant))
         }
         None => None,
+    };
+    // SEAM-18 INV-TEL-02: (CT-AUZ-34 1a) a claim commits with its A1 record or not at all
+    let claim_audit = if claimed {
+        let Some(draft) = events.claim_audit else {
+            tracing::error!(
+                "binding create refused: a grant claim carries no auz.destination_grant.claimed draft; nothing commits"
+            );
+            return Err(NvStxError::builder(err::ERR_INTERNAL).build());
+        };
+        Some(draft)
+    } else {
+        None
     };
     let hk = PluginBindingKey::head(bucket);
     let head = txn.get_for_update::<BindingSetHead>(&hk).await?;
@@ -516,9 +536,13 @@ where
     };
     // SEAM-18 INV-TEL-02: the create's T1 audit row commits with it or not at all (SEAM-17 §3.6 "Storage")
     let (audit, audit_event_id) = (events.audit)(&binding)?;
-    let at = txn.emit_all(vec![changed, audit]).await?;
+    let mut drafts = vec![changed, audit];
+    // (CT-AUZ-34 1a) the claim's record, in the same transaction, after the create's own (whose position the outcome
+    // keeps)
+    drafts.extend(claim_audit);
+    let at = txn.emit_all(drafts).await?;
     let audit_at = *at
-        .last()
+        .get(1)
         .ok_or_else(|| malformed("outbox emit gave no position"))?;
     let commit = scope
         .self_marked_commit()

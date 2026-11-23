@@ -155,7 +155,36 @@ fn events() -> CreateEvents<impl FnOnce(&PluginBinding) -> Draft + Send> {
                 [0xAE; 16],
             ))
         },
+        claim_audit: Some(claim_draft()),
     }
+}
+
+/// (CT-AUZ-34 1a) The caller's `auz.destination_grant.claimed` draft (its bytes are the caller's encoded event; here a
+/// marker the store keeps verbatim).
+fn claim_draft() -> OutboxEventDraft {
+    OutboxEventDraft {
+        event_id: OutboxEventId::from_bytes([0xE4; 16]).unwrap(),
+        class: EventClass::AuditRequired,
+        partition: 0,
+        time_ns: 1,
+        commit_id: Some(commit(0x77)),
+        policy_generation: 4,
+        trace_id: None,
+        data: CLAIM_MARK.to_vec(),
+    }
+}
+
+const CLAIM_MARK: &[u8] = b"auz.destination_grant.claimed draft";
+
+/// (CT-AUZ-34 1a) The stored outbox rows that carry [`claim_draft`]'s event.
+fn claim_records(mem: &Mem) -> usize {
+    mem.snapshot()
+        .iter()
+        .filter(|(k, v)| {
+            nv_stx_metadata::key::read_header(k).is_ok_and(|(h, _)| h.family == 0x70)
+                && v.windows(CLAIM_MARK.len()).any(|w| w == CLAIM_MARK)
+        })
+        .count()
 }
 
 fn run(
@@ -598,8 +627,18 @@ fn ct_auz_34_the_first_authorised_binding_claims_a_second_buckets_grant_for_good
     let unclaimed = grant_now(&mem, 0xE5);
     assert!(unclaimed.binding_id.is_empty(), "harness: issued unclaimed");
     let s = bscope([1; 16], OWNER);
+    let events_before = rows_of(&mem, 0x70);
+    assert_eq!(claim_records(&mem), 0, "harness: no claim record yet");
     let c = run(&mem, &s, &claim(0xE5, 0xB1), &idem(OWNER, 1, 0xD1), true).unwrap();
     assert!(!c.replayed);
+    // (1a) the claim writes exactly one auz.destination_grant.claimed record, in the bind transaction, beside the
+    // create's binding.changed and ext.binding.created (whose position the outcome keeps)
+    assert_eq!(claim_records(&mem), 1, "one claim record");
+    assert_eq!(rows_of(&mem, 0x70), events_before + 3);
+    assert_eq!(
+        c.audit_event_id, [0xAE; 16],
+        "the create's own audit reference"
+    );
     let claimed = grant_now(&mem, 0xE5);
     assert_eq!(claimed.binding_id, vec![0xB1; 16], "claimed by the binding");
     assert_eq!(
@@ -643,6 +682,43 @@ fn ct_auz_34_the_first_authorised_binding_claims_a_second_buckets_grant_for_good
         "a disabled binding's claim still holds"
     );
     assert_eq!(mem.snapshot(), before);
+    assert_eq!(claim_records(&mem), 1, "a refused claim writes no record");
+}
+
+/// CT-AUZ-34 1a: the claim's record rides only on a claim. A create naming its own bucket's grant claims nothing and
+/// writes no claim record; a claim the caller sent no record for is refused (`ERR_INTERNAL`) with nothing written, so a
+/// claim never commits unaudited (SEAM-18 INV-TEL-02).
+#[test]
+fn ct_auz_34_a_claim_commits_only_with_its_record() {
+    // the binding's own bucket: no claim, no claim record
+    let mem = gated_store(0xE9, BK);
+    let s = bscope([1; 16], OWNER);
+    let events_before = rows_of(&mem, 0x70);
+    run(&mem, &s, &claim(0xE9, 0xB1), &idem(OWNER, 1, 0xD1), true).unwrap();
+    assert_eq!(claim_records(&mem), 0, "own bucket: no claim record");
+    assert_eq!(rows_of(&mem, 0x70), events_before + 2);
+    assert!(
+        grant_now(&mem, 0xE9).binding_id.is_empty(),
+        "own bucket: unclaimed"
+    );
+    // a second bucket's grant with no claim record from the caller: refused, nothing written, the grant unclaimed
+    let mem = gated_store(0xEA, SECOND);
+    let before = mem.snapshot();
+    let no_record = CreateEvents {
+        claim_audit: None,
+        ..events()
+    };
+    let r = block_on(create_binding(
+        &mem,
+        &s,
+        &claim(0xEA, 0xB1),
+        &idem(OWNER, 1, 0xD1),
+        &StagedRelease(RELEASE),
+        no_record,
+    ));
+    assert_eq!(code(r), err::ERR_INTERNAL);
+    assert_eq!(mem.snapshot(), before, "nothing written");
+    assert!(grant_now(&mem, 0xEA).binding_id.is_empty());
 }
 
 /// CT-AUZ-34 DENY, each the concealed `ERR_CONCEALED_NOT_FOUND` (exactly an absent grant's answer: no oracle for
@@ -761,6 +837,7 @@ fn change_events(seen: &Seen) -> CreateEvents<impl FnOnce(&ChangeAudit<'_>) -> D
                 [0xAF; 16],
             ))
         },
+        claim_audit: None,
     }
 }
 
@@ -1832,6 +1909,7 @@ fn cfg_events(seen: &CfgSeen) -> CreateEvents<impl FnOnce(&ConfigAudit<'_>) -> D
                 [0xB0; 16],
             ))
         },
+        claim_audit: None,
     }
 }
 

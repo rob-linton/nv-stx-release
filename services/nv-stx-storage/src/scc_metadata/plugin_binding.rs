@@ -320,6 +320,57 @@ impl BindingEvent {
         ev
     }
 
+    /// (CT-AUZ-34 1a; nv-stx7 SEAM-14, XO grant 23 Nov 2026) The unencoded `auz.destination_grant.claimed` event, its own
+    /// `event_id`, of `binding` (generation 1) claiming the second bucket's `grant` at create: the create's envelope and
+    /// action (107, the claim is a step of the bind transaction), the grant as the target, IDs only in the details.
+    pub(super) fn claim_event(
+        &self,
+        grant: DestinationGrantId,
+        binding: BindingId,
+        event_id: [u8; 16],
+    ) -> nv_stx_telemetry::audit::proto::AuditEvent {
+        use nv_stx_telemetry::audit::proto::{self, audit_details::Details};
+        let mut ev = self.envelope(
+            nv_stx_telemetry::audit::kinds::AUZ_DESTINATION_GRANT_CLAIMED,
+            BINDING_ACTION,
+        );
+        ev.event_id = event_id.to_vec();
+        ev.target = Some(proto::AuditTarget {
+            scope: Some(super::namespace_scope(self.scope)),
+            resource_kind: "destination_grant".into(),
+            resource_id: grant.as_bytes().to_vec(),
+        });
+        ev.details = Some(proto::AuditDetails {
+            details: Some(Details::AuzDestinationGrantClaimed(
+                proto::AuzDestinationGrantClaimed {
+                    grant_id: grant.as_bytes().to_vec(),
+                    binding_id: binding.as_bytes().to_vec(),
+                    bucket_id: self.bucket.as_bytes().to_vec(),
+                    binding_generation: 1,
+                    actor_principal_id: self.actor.to_vec(),
+                },
+            )),
+        });
+        ev
+    }
+
+    /// (CT-AUZ-34 1a) The `audit.required` outbox draft (partition 0, its own outbox event ID) of
+    /// [`Self::claim_event`], which CP-019 appends only when the bind transaction claims `grant`.
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL` when the SEAM-18 codec refuses the event: nothing commits without its audit row.
+    pub(super) fn claim_draft(
+        &self,
+        grant: DestinationGrantId,
+        binding: BindingId,
+        event_id: [u8; 16],
+        outbox_event_id: nv_stx_types::id::OutboxEventId,
+    ) -> Result<nv_stx_metadata::authority::OutboxEventDraft, nv_stx_errors::NvStxError> {
+        let (mut draft, _) = self.draft_of(&self.claim_event(grant, binding, event_id))?;
+        draft.event_id = outbox_event_id;
+        Ok(draft)
+    }
+
     /// The event's envelope of kind `kind_code` and action `action`, without details: the namespace's T1 stream, this
     /// node's storage as the live source, the bucket owner as the actor, the bucket as the target.
     pub(super) fn envelope(
@@ -689,6 +740,26 @@ impl super::ProductHandler {
             occurred_unix_ns: now,
             idempotency_digest: input.caller.actor_key_digest,
         };
+        // (CT-AUZ-34 1a) the output grant's claim record, its own AuditEventId and OutboxEventId: CP-019 appends it in
+        // the bind transaction only if that transaction claims a second bucket's grant
+        let claim_audit = match input.output {
+            Some(grant) => {
+                let (Ok(claim_event), Ok(claim_outbox)) = (
+                    nv_stx_kernel::ids::mint::<Storage, AuditEventKind>(&mut entropy),
+                    nv_stx_kernel::ids::mint::<Storage, OutboxEventKind>(&mut entropy),
+                ) else {
+                    tracing::error!(
+                        "SCC binding create: no AuditEventId or OutboxEventId drawn for the grant claim record"
+                    );
+                    return refuse(err::ERR_INTERNAL, id);
+                };
+                match event.claim_draft(grant, binding, *claim_event.as_bytes(), claim_outbox) {
+                    Ok(d) => Some(d),
+                    Err(e) => return refuse(e.code(), id),
+                }
+            }
+            None => None,
+        };
         let md_scope = nv_stx_metadata::authority::MetadataScope::for_binding_admin(
             grant,
             input.caller.principal,
@@ -717,6 +788,7 @@ impl super::ProductHandler {
             time_ns: now,
             policy_generation,
             audit: move |b: &PluginBinding| event.draft(b),
+            claim_audit,
         };
         let result = self
             .rt
@@ -899,6 +971,7 @@ impl super::ProductHandler {
             time_ns: now,
             policy_generation,
             audit: move |a: &ChangeAudit<'_>| event.draft(a),
+            claim_audit: None,
         };
         let req = nv_stx_cp_019_tikv_metadata::plugin_binding::BindingChange {
             binding: input.binding,
@@ -1971,6 +2044,7 @@ impl super::ProductHandler {
             audit: move |a: &nv_stx_cp_019_tikv_metadata::plugin_binding::ConfigAudit<'_>| {
                 event.draft(a)
             },
+            claim_audit: None,
         };
         // S2.9 G1/G2: the pinned release's descriptor (staged, else installed on this node) and its declared validate
         // callback on the binding resolver, under the broker's scope and the live policy generation (§3.16.7)
