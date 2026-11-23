@@ -145,8 +145,8 @@ fn s412_the_load_line_names_the_kernel_the_library_runs() {
         assert_eq!(kernel, "neon", "NEON is mandatory on aarch64");
     }
     let want = format!(
-        "CP-012 software erasure coding: coding_scheme 0x8001 matrix 1 (OD-PF-14 provisional); \
-         kernel={kernel}"
+        "CP-012 software erasure coding: coding_scheme 0x8001 matrix 1 \
+         (registered, SEAM-04 owner ruling 21 Nov); kernel={kernel}"
     );
     assert_eq!(open(&provider).unwrap().describe(), want);
     let (loaded, logs) = crate::exec::tests::captured(|| super::load(&provider));

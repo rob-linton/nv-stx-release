@@ -643,6 +643,16 @@ def validate_member(name, m):
         need(m.get("kind", 0) in (1, 2), "details.kind")
         need(len(m.get("sha256", b"")) == 32, "details.sha256")
         need(1 <= m.get("content_len", 0) <= 65536, "details.content_len")
+    elif name == "dep_storage_relaunched":
+        # CP-001 / S4.23 T2 (b) P2: the reason (1 config_applied, 2 launch_failing), the effective generations (to never
+        # below from; equal for 2) and the new storage values' 32-byte digest, empty when not read back and always for
+        # 2; never a value
+        common_ok(m.get("common"))
+        failing = m.get("reason", 0) == 2
+        need(m.get("reason", 0) in (1, 2), "details.reason")
+        fg, tg = m.get("from_generation", 0), m.get("to_generation", 0)
+        need(tg == fg if failing else tg >= fg, "details.to_generation")
+        need(len(m.get("values_sha256", b"")) in ((0,) if failing else (0, 32)), "details.values_sha256")
     elif name == "dev_os_action_reconciled":
         # S2.12 (SEAM-17 §3.18.7): the session, the action, the command, its exit and the 0x0043 body's digest and length
         common_ok(m.get("common"))
@@ -984,6 +994,29 @@ def validate_member(name, m):
         need(m.get("previous_exit", 0) == 1 or m.get("previous_stopped_at_ms", 0) == 0,
              "details.previous_stopped_at_ms")
         need(len(m.get("session_context", "").encode()) <= 256, "details.session_context")
+    elif name == "bil_invoice_drafted":
+        # S4.20 P3 (SEAM-25 INV-BIL-35): the namespace and the invoice by their 16-byte IDs, the revision from 1, the
+        # period (start from 0, end after start) and the request key's 8-byte fingerprint; never an amount, a line or
+        # the key; `development` a plain flag
+        common_ok(m.get("common"))
+        need(id16(m.get("namespace_id", b"")), "details.namespace_id")
+        need(id16(m.get("invoice_id", b"")), "details.invoice_id")
+        need(m.get("revision", 0) >= 1, "details.revision")
+        need(m.get("period_start_ms", 0) >= 0, "details.period_start_ms")
+        need(m.get("period_end_ms", 0) > m.get("period_start_ms", 0), "details.period_end_ms")
+        need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
+    elif name == "bil_invoice_finalized":
+        # S4.20 P3 (SEAM-25 INV-BIL-35): the namespace and the invoice by their 16-byte IDs, the finalized revision
+        # from 2, the gap-free number (1-64 bytes) and its sequence from 1, the inputs' 32-byte digest and the request
+        # key's 8-byte fingerprint; never an amount, a line or the key; `development` a plain flag
+        common_ok(m.get("common"))
+        need(id16(m.get("namespace_id", b"")), "details.namespace_id")
+        need(id16(m.get("invoice_id", b"")), "details.invoice_id")
+        need(m.get("revision", 0) >= 2, "details.revision")
+        need(1 <= utf8len(m.get("number", "")) <= 64, "details.number")
+        need(m.get("seq", 0) >= 1, "details.seq")
+        need(len(m.get("inputs_digest", b"")) == 32, "details.inputs_digest")
+        need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
     elif name == "mgt_dev_fault":
         # S2.13 PR-3, from the proto's field comments: an arm or disarm names one storage fault (an arm also its
         # lifetime and hit bound, a disarm neither), a disarm-all only the count storage removed
@@ -1646,6 +1679,12 @@ K_NS_SECURITY_DOMAIN_REGISTERED, NAMESPACE_KEYS_SECURITY_DOMAINS_REGISTER = 0x00
 SECURITY_DOMAIN = bytes.fromhex("7364000000000000000000000000002a")
 # S2.12 N1 (SEAM-19 §3.22): the restarted agent's J1 record of a recovery; no route, so action 1 = unrouted
 K_RECOVERY_RECONCILED = 0x00070025
+# S4.20 P3 (SEAM-25; nv-stx3's SEAM-18 allocation, 23 November 2026): nv-stx-storage's T1 records of an invoice draft
+# (POST /v1/tenants/{tenant_id}/billing/invoices, action 164 tenants.billing.invoices.create) and its finalization
+# (POST .../billing/invoices/{invoice_id}/finalize, action 165 tenants.billing.invoices.finalize)
+K_BIL_INVOICE_DRAFTED, TENANTS_BILLING_INVOICES_CREATE = 0x00070026, 164
+K_BIL_INVOICE_FINALIZED, TENANTS_BILLING_INVOICES_FINALIZE = 0x00070027, 165
+INVOICE = bytes.fromhex("69780000000000000000000000000031")
 # S5.8 slice 9 (XO ruling R2; nv-stx3's SEAM-18 ledger, 20 November 2026): the frontend host agent's J1 record of a
 # reconcile change after a CP-023 internal read; no route, so action 1 = unrouted; no details
 K_FRONTEND_CONFIG_INTERNAL_READ, UNROUTED = 0x00070023, 1
@@ -1743,6 +1782,10 @@ AGENT_UPGRADE_SETTLE = 160
 # system.config.webhook_files.put from the XO number register, 23 Nov 2026
 K_WEBHOOK_FILE_INSTALLED = 0x000A000E
 SYSTEM_CONFIG_WEBHOOK_FILES_PUT = 162
+# CP-001 / S4.23 T2 (b) P2: the agent relaunches storage after an applied configuration changed its values; kind
+# 0x000A000F and action 163 = agent.storage.relaunch (not a route-registry row) from the XO number register, 23 Nov 2026
+K_STORAGE_RELAUNCHED = 0x000A000F
+AGENT_STORAGE_RELAUNCH = 163
 TO_CORE = bytes(range(0x60, 0x80))  # the staged core's 32-byte ArtifactDigest
 LOCAL_DEVELOPMENT_ENABLE, LOCAL_DEVELOPMENT_DISABLE = 5, 6
 # SEAM-23 console registration (ruling R3): con.binding.requested; action 10 = system.console_bindings.create
@@ -3029,6 +3072,31 @@ def goldens():
         "previous_exit": 1, "same_boot": True, "previous_boot_id": BOOT_CURRENT, "previous_run_count": 2,
         "previous_started_at_ms": 1_763_800_000_000, "previous_stopped_at_ms": 1_763_800_360_000}}
     g["kind-mgt-recovery-reconciled"] = ev
+    # S4.20 P3: nv-stx-storage commits a super administrator's invoice draft (POST /v1/tenants/{tenant_id}/billing/
+    # invoices) and then its finalization (POST .../invoices/{invoice_id}/finalize), each T1 record the namespace's
+    # audit.required event (outbox partition 0) in the route-origin records.commit of the Invoice 0x1C insert, then of
+    # its compare-and-set to Finalized with the BillingSystem 0x1F number counter; actor the dispatch's principal,
+    # target the invoice, actions 164 and 165, the request key's binding in field 15. Ids and counters only
+    for n, kind, name, action, member, details in (
+            (201, K_BIL_INVOICE_DRAFTED, "kind-bil-invoice-drafted", TENANTS_BILLING_INVOICES_CREATE,
+             "bil_invoice_drafted", {
+                 "common": common("tenants.billing.invoices.create", origin=2), "namespace_id": NAMESPACE,
+                 "invoice_id": INVOICE, "revision": 1, "period_start_ms": 1_793_000_000_000 - 3_600_000,
+                 "period_end_ms": 1_793_000_000_000, "key_fingerprint": bytes.fromhex("a1b2c3d401020311")}),
+            (202, K_BIL_INVOICE_FINALIZED, "kind-bil-invoice-finalized", TENANTS_BILLING_INVOICES_FINALIZE,
+             "bil_invoice_finalized", {
+                 "common": common("tenants.billing.invoices.finalize", origin=2), "namespace_id": NAMESPACE,
+                 "invoice_id": INVOICE, "revision": 2, "number": "NVX-2026-000001", "seq": 1,
+                 "inputs_digest": bytes(range(0x40, 0x60)), "key_fingerprint": bytes.fromhex("a1b2c3d401020312"),
+                 "development": True})):
+        ev = base(n, kind)
+        ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+                  source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+                  actor={"principal": {"principal_id": PRINCIPAL}},
+                  target={"scope": dict(profile_ns), "resource_kind": "invoice", "resource_id": INVOICE},
+                  action=action, request_id=REQ, trace_id=REQ, idempotency_digest=IDEM)
+        ev["details"] = {member: details}
+        g[name] = ev
     # S3.6 slice 1b: CP-019 creates a namespace in a tenant for a super administrator's POST
     # /v1/tenants/{tenant_id}/namespaces, its T2 record appended in the create's transaction (the system's stream,
     # partition 0); actor the creator, target the new namespace (its namespace scope), action 142, the actor key digest
@@ -3226,6 +3294,24 @@ def goldens():
     ev.update(event_id=eid(191), occurred_unix_ns=T0 + 191)
     ev["details"]["dep_storage_webhook_file_installed"].update(kind=2, content_len=1234)
     g["dep-storage-webhook-file-installed-anchor"] = ev
+    # CP-001 / S4.23 T2 (b) P2: the agent itself (the system agent, no request) relaunched storage after an applied
+    # document changed its values: effective generation 3 to 4 and the new values' digest; then (reason 2, q134
+    # self-recovery) the one record of a launch that keeps failing: outcome failed with the DEP code, generation 4 as
+    # both, no digest
+    ev = base(200, K_STORAGE_RELAUNCHED)
+    ev.update(source=agent, actor={"system": {"service": "agent"}}, action=AGENT_STORAGE_RELAUNCH,
+              request_id=b"", claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "storage_launch"})
+    ev["details"] = {"dep_storage_relaunched": {
+        "common": common("agent.storage.relaunch"), "reason": 1, "from_generation": 3, "to_generation": 4,
+        "values_sha256": bytes(range(0x40, 0x60))}}
+    g["kind-dep-storage-relaunched"] = ev
+    ev = _copy(g["kind-dep-storage-relaunched"])
+    ev.update(event_id=eid(201), occurred_unix_ns=T0 + 201,
+              outcome={"failed": {"error_code": "DEP_HELPER_REFUSED"}})
+    ev["details"]["dep_storage_relaunched"].update(reason=2, from_generation=4)
+    ev["details"]["dep_storage_relaunched"].pop("values_sha256")
+    g["dep-storage-relaunched-failing"] = ev
     # WP-D1-01 C3 (R-C3-8): the card applied a console's con.delegation.update (the system agent, action 10, the binding
     # as the target); the approval {observe, dev} meets a ceiling without dev, so the effective set is {observe}
     ev = base(46, K_CON_DELEGATION_UPDATED)
@@ -3805,6 +3891,38 @@ def refusals(g):
            "Invalid(details.previous_boot_id)", lambda e: e["details"][rrc].update(previous_boot_id=bytes(16)))
     mutate("refuse-recovery-reconciled-unclean-with-stop", "kind-mgt-recovery-reconciled",
            "Invalid(details.previous_stopped_at_ms)", lambda e: e["details"][rrc].update(previous_exit=2))
+    # S4.20 P3: an invoice draft or finalization record off one field rule (no common block, a zero namespace, a short
+    # invoice, a revision below its floor, a negative or empty period, a key fingerprint that is not 8 bytes, an empty
+    # or over-long number, sequence 0, a short inputs digest)
+    bid, bif = "bil_invoice_drafted", "bil_invoice_finalized"
+    for n, pair, member, reason, change in (
+            ("drafted-no-common", "kind-bil-invoice-drafted", bid, "Missing(details.common)", {"common": None}),
+            ("drafted-zero-namespace", "kind-bil-invoice-drafted", bid, "Invalid(details.namespace_id)",
+             {"namespace_id": bytes(16)}),
+            ("drafted-short-invoice", "kind-bil-invoice-drafted", bid, "Invalid(details.invoice_id)",
+             {"invoice_id": INVOICE[:15]}),
+            ("drafted-revision-0", "kind-bil-invoice-drafted", bid, "Invalid(details.revision)", {"revision": 0}),
+            ("drafted-negative-start", "kind-bil-invoice-drafted", bid, "Invalid(details.period_start_ms)",
+             {"period_start_ms": -1}),
+            ("drafted-empty-period", "kind-bil-invoice-drafted", bid, "Invalid(details.period_end_ms)",
+             {"period_end_ms": 1_793_000_000_000 - 3_600_000}),
+            ("drafted-fingerprint-32", "kind-bil-invoice-drafted", bid, "Invalid(details.key_fingerprint)",
+             {"key_fingerprint": IDEM}),
+            ("finalized-no-common", "kind-bil-invoice-finalized", bif, "Missing(details.common)", {"common": None}),
+            ("finalized-zero-namespace", "kind-bil-invoice-finalized", bif, "Invalid(details.namespace_id)",
+             {"namespace_id": bytes(16)}),
+            ("finalized-zero-invoice", "kind-bil-invoice-finalized", bif, "Invalid(details.invoice_id)",
+             {"invoice_id": bytes(16)}),
+            ("finalized-revision-1", "kind-bil-invoice-finalized", bif, "Invalid(details.revision)", {"revision": 1}),
+            ("finalized-empty-number", "kind-bil-invoice-finalized", bif, "Invalid(details.number)", {"number": ""}),
+            ("finalized-long-number", "kind-bil-invoice-finalized", bif, "Invalid(details.number)",
+             {"number": "N" * 65}),
+            ("finalized-seq-0", "kind-bil-invoice-finalized", bif, "Invalid(details.seq)", {"seq": 0}),
+            ("finalized-short-digest", "kind-bil-invoice-finalized", bif, "Invalid(details.inputs_digest)",
+             {"inputs_digest": bytes(range(0x40, 0x5F))}),
+            ("finalized-no-fingerprint", "kind-bil-invoice-finalized", bif, "Invalid(details.key_fingerprint)",
+             {"key_fingerprint": b""})):
+        mutate("refuse-bil-invoice-" + n, pair, reason, lambda e, m=member, c=change: e["details"][m].update(c))
     # S3.6 slice 1b: a namespace-created record naming no tenant or no namespace
     tnc = "mgt_tenant_namespace_created"
     mutate("refuse-tenant-namespace-created-zero-tenant", "kind-mgt-tenant-namespace-created",
@@ -3849,7 +3967,8 @@ def refusals(g):
     # stream's a node (exactly one of node_id and console_id)
     mutate("refuse-kind-on-stream-outside-its-set", "kind-mgt-session-created", "Invalid(stream.stream_kind)",
            lambda e: e["stream"].update(stream_kind=5))
-    mutate("refuse-console-kind-on-j1", "kind-con-binding-revoked", "Invalid(stream.stream_kind)",
+    # (S5.16 task 5: con.binding.revoked is also a node kind, so the console-only con.binding.admin_removed is used)
+    mutate("refuse-console-kind-on-j1", "kind-con-binding-admin-removed", "Invalid(stream.stream_kind)",
            lambda e: e.update(stream={"scope": dict(SYSTEM_SCOPE), "stream_kind": 4},
                               source={"live": {"node_id": NODE, "service": "agent"}}))
     mutate("refuse-dev-session-invalidated-mode-5", "kind-con-dev-session-invalidated",
@@ -3986,6 +4105,23 @@ def refusals(g):
            lambda e: e["details"][wm].pop("content_len"))
     mutate("refuse-webhook-file-len-65537", wh, "Invalid(details.content_len)",
            lambda e: e["details"][wm].update(content_len=65537))
+    # CP-001 / S4.23 T2 (b) P2: the relaunch's reason, generations and digest length
+    rl, rm = "kind-dep-storage-relaunched", "dep_storage_relaunched"
+    mutate("refuse-storage-relaunched-no-common", rl, "Missing(details.common)",
+           lambda e: e["details"][rm].pop("common"))
+    mutate("refuse-storage-relaunched-reason-0", rl, "Invalid(details.reason)",
+           lambda e: e["details"][rm].pop("reason"))
+    mutate("refuse-storage-relaunched-reason-3", rl, "Invalid(details.reason)",
+           lambda e: e["details"][rm].update(reason=3))
+    mutate("refuse-storage-relaunched-generation-back", rl, "Invalid(details.to_generation)",
+           lambda e: e["details"][rm].update(from_generation=5))
+    mutate("refuse-storage-relaunched-sha-31", rl, "Invalid(details.values_sha256)",
+           lambda e: e["details"][rm].update(values_sha256=bytes(31)))
+    # a failing launch (reason 2) installed nothing: one generation, no digest
+    mutate("refuse-storage-relaunched-failing-moved", "dep-storage-relaunched-failing", "Invalid(details.to_generation)",
+           lambda e: e["details"][rm].update(to_generation=5))
+    mutate("refuse-storage-relaunched-failing-sha", "dep-storage-relaunched-failing", "Invalid(details.values_sha256)",
+           lambda e: e["details"][rm].update(values_sha256=bytes(32)))
     # the revoke writer: ExtInstallationRevoked's installation, digest, prior state (active only) and floor (>= 1)
     irv, irw = "kind-ext-installation-revoked", "ext_installation_revoked"
     mutate("refuse-installation-revoked-id-zero", irv, "Invalid(details.installation_id)",

@@ -1945,3 +1945,53 @@ fn a_removal_whose_fdatasync_fails_is_outcome_unknown_and_its_key_reconciles_it(
     assert_eq!(removed(&h), 1);
     assert_eq!(removed_audits(&h).len(), 1);
 }
+
+/// CP-012 PR 3c (review HIGH): the storage release the role's activation names keeps its staged artifact, whose kept
+/// manifest a storage launch reads its pinned native dependencies from. DENY: `DELETE …/staged/{digest}` of the
+/// active storage release is 409 `EXT_PACKAGE_REFERENCED`, nothing journalled, the tree kept. ALLOW: once storage is
+/// active on another release, the old one is removed (204).
+#[test]
+fn the_active_storage_release_keeps_its_staged_artifact() {
+    use nv_stx_config::role_activation::{self as ra, ActivationState, RoleActivation};
+    let d = tmp("staged-remove-storage");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let activation = |artifact: ArtifactDigest, g: u64| {
+        let r = RoleActivation {
+            role: nv_stx_types::topology::ServiceRole::Storage,
+            artifact,
+            generation: std::num::NonZeroU64::new(g).unwrap(),
+            state: ActivationState::Active,
+        };
+        h.packages
+            .as_ref()
+            .unwrap()
+            .journal
+            .lock()
+            .unwrap()
+            .append_batch(&[(
+                ra::RECORD_TYPE,
+                ra::PAYLOAD_VERSION,
+                ra::encode(&r).unwrap(),
+            )])
+            .unwrap();
+    };
+    activation(plugin(), 1);
+    let journalled = journal_frames(&h).len();
+    let (s, r) = delete_staged(&h, &admin, "ik_staged_storage_01", &plugin());
+    assert_eq!(
+        (s, detail(&r)),
+        (409, "EXT_PACKAGE_REFERENCED".to_owned()),
+        "{r}"
+    );
+    assert_eq!(journal_frames(&h).len(), journalled);
+    assert!(
+        d.0.join("packages/staged")
+            .join(plugin().to_string())
+            .is_dir()
+    );
+    activation(ArtifactDigest([0x5e; 32]), 2);
+    let (s, r) = delete_staged(&h, &admin, "ik_staged_storage_02", &plugin());
+    assert_eq!(s, 204, "{r}");
+}

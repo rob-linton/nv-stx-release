@@ -30,6 +30,12 @@ capabilities = ["dep:nv-stx-auth", "nv-stx-auth/mint"]
 # `nv-stx-auth/mint-replica-write`, never `nv-stx-auth/mint`: Cargo unifies it into storage's own direct nv-stx-auth
 # edge, so storage code can reach `mint_replica_write` (kind 6 only) without this issuer's rules, and no other kind
 replica-write-mint = ["dep:nv-stx-auth", "nv-stx-auth/mint-replica-write"]
+# S4.32 slice S2f (the SEAM-08 owner nv-stx8's decision of 23 November 2026): `authority::peer_fetch`, the coordinator
+# storage kernel's `PeerFetch` (kind 7) issuer. Granted to nv-stx-storage alone in SEAM-01 `[kernel-features]` (and by
+# xtask's grantee check), enabled only by its `data-path` feature. It enables `nv-stx-auth/mint-peer-fetch`, never
+# `nv-stx-auth/mint`: Cargo unifies it into storage's own direct nv-stx-auth edge, so storage code can reach
+# `mint_peer_fetch` (kind 7 only, FETCH only) without this issuer's rules, and no other kind
+peer-fetch-mint = ["dep:nv-stx-auth", "nv-stx-auth/mint-peer-fetch"]
 # `AuthenticatedNamespaceAuthority::for_test` for the walking skeleton's tests (D36 S2b-2 B1). Sealed by SEAM-01
 # `layers.toml` `[mint.dev-only]` to the `[dev-dependencies]` of nv-stx-storage and nv-stx-object-io; no other feature
 # may enable it, and `xtask dist` refuses `test-doubles` in any artifact (INV-WS-15, INV-WS-40)
@@ -180,8 +186,9 @@ nv-stx-transport = { workspace = true }
 nv-stx-metadata = { workspace = true }
 # SEAM-14 §3.15 (0.12, D36 D4b): mint and verify a scoped-capability token end to end. Only the kernel can build the
 # `CapabilityBinding` a token binds and enable `nv-stx-auth/mint`, so nv-stx-auth cannot test this itself (CT-AUZ-62);
-# `mint-replica-write` for kind 6's CT-AUZ-62 (`tests/ct_auz_62_replica_write.rs`, S4.32 S2)
-nv-stx-auth = { workspace = true, features = ["mint", "mint-replica-write"] }
+# `mint-replica-write` for kind 6's CT-AUZ-62 (`tests/ct_auz_62_replica_write.rs`, S4.32 S2); `mint-peer-fetch` for kind
+# 7's (`tests/ct_auz_62_peer_fetch.rs`, S4.32 S2f)
+nv-stx-auth = { workspace = true, features = ["mint", "mint-replica-write", "mint-peer-fetch"] }
 # P5-3d-3a (SEAM-14 §3.12): the acceptance tests' oracle digest, SHA-256 over hand-encoded DM-CBE guard pairs, so the
 # expected value never comes from `PolicyGuardSet`'s encoder or `guard_digest`; a dev edge only (no kernel crypto)
 aws-lc-rs = { workspace = true }

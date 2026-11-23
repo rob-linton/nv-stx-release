@@ -1,0 +1,113 @@
+// x-nv-stx-seam: SEAM-25
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-25 §3.17 and §3.24 `Invoice` (ADMINISTRATIVE family 0x1C, tenant scope) value body v1, schema_id 0x1908
+// (OD-BIL-12; S4.20 P3 prerequisite, XO ruling of 23 November 2026). Key tuple after the family byte: `invoice_id`
+// (schemas/records/bil/families.v1.toml); the key's administrative header `01 20 01 ‖ tenant_id` is the tenant scope.
+// Written only by CP-023's management ROUTE (records.commit, route origin): insert-if-absent (a draft) and
+// compare-and-set replace at the revision read (a finalization); never a plain put, never a delete. Rust:
+// `nv_stx_billing::records` (hand-written from this file, prost). This v1 carries only what the storage host checks;
+// the invoice's own fields (period, lines, totals, number, the FinalizationRecord link) are added as new field numbers
+// (additive within v1: unknown fields are ignored).
+//
+// Rules (`nv_stx_billing::records::decode_invoice`, refusals are MD_VALUE_MALFORMED):
+// - `tenant_id` and `invoice_id` are 16 bytes, never zero, and equal the key's tenant and `invoice_id` (ownership in
+//   key and value; the storage host refuses a write and releases no read where they differ); `invoice_id` is a
+//   SEAM-02 InvoiceId (0x0095);
+// - `state` is an `InvoiceState` code: 1 Draft, 2 Finalizing, 3 Finalized, 4 Discarded (§3.17);
+// - (S4.20 P3) at most 256 `lines`, 16 `rate_versions` and 16 `watermark` namespaces; `namespace_id` empty (a body from
+//   before the field) or 16 non-zero bytes; `finalization` only when `state` is 3 Finalized (INV-BIL-08).
+//
+// (S4.20 P3) Fields 4-21 carry CP-023's invoice model (`nv_stx_cp_023_admin::billing::invoice_record` maps the model to
+// this body and back; a decoded body re-encodes to the same bytes). Amounts are minor units and quantities base units,
+// canonical i128 decimal strings (INV-BIL-06), never floats. `finalization.idempotency_key` is the SEAM-20 key
+// fingerprint's lowercase hex, never the Idempotency-Key itself.
+syntax = "proto3";
+
+package nvstx.bil.v1;
+
+message Invoice {
+  bytes tenant_id = 1;                       // the key's tenant (its administrative header), 16 bytes
+  bytes invoice_id = 2;                      // the key's invoice_id (0x0095), 16 bytes
+  uint32 state = 3;                          // 1 Draft, 2 Finalizing, 3 Finalized, 4 Discarded
+  uint64 revision = 4;                       // 1 at draft, +1 per change (the If-Match value)
+  bytes account_id = 5;                      // BillingAccountId, 16 bytes
+  int64 period_start_ms = 6;                 // the billing period [start, end), Unix ms
+  int64 period_end_ms = 7;
+  string currency = 8;                       // ISO 4217 code of every amount
+  string engine = 9;                         // the rating engine version (rating-v1)
+  repeated InvoiceRateVersion rate_versions = 10;   // sorted by id, <= 16
+  repeated InvoiceLineRecord lines = 11;     // §3.16.3 order, <= 256
+  string subtotal_minor = 12;                // minor units, canonical i128 decimal
+  string adjustments_total_minor = 13;
+  string total_minor = 14;
+  bytes draft_inputs_digest = 15;            // SHA-256 of the draft inputs' canonical bytes, 32 bytes
+  int64 watermark_period_end_ms = 16;
+  repeated InvoiceNamespaceWatermark watermark = 17;  // sorted by namespace_id, <= 16
+  bool development_clock = 18;               // a rated interval closed on the development test clock
+  bool development_interval = 19;            // a development-run interval was rated
+  InvoiceFinalization finalization = 20;     // written once, state Finalized only
+  bytes namespace_id = 21;                   // the namespace rated (the route's chain namespace), 16 bytes
+}
+
+message InvoiceRateVersion {
+  bytes id = 1;                              // RatePlanVersionId, 16 bytes
+  uint32 state = 2;                          // 1 Draft, 2 Active, 3 Retired (at draft)
+  bytes digest = 3;                          // the version's recorded digest, 32 bytes
+}
+
+message InvoiceLineRecord {
+  uint32 kind = 1;                           // 1 usage, 2 recurring, 3 correction, 4 adjustment, 5 estimate, 6 true-up
+  string meter_id = 2;                       // empty: no meter
+  uint32 meter_version = 3;
+  optional int64 segment_start_ms = 4;
+  optional int64 segment_end_ms = 5;
+  optional uint32 tier_index = 6;
+  optional string quantity_base_units = 7;   // canonical i128 decimal
+  optional string unit_price_value = 8;      // value x 10^-scale, canonical i128 decimal
+  optional uint32 unit_price_scale = 9;      // 0..=12
+  string amount_minor = 10;                  // minor units, canonical i128 decimal
+  repeated InvoiceSourceRef refs = 11;
+}
+
+message InvoiceSourceRef {
+  uint32 kind = 1;                           // 1 rate version, 2 correction, 3 adjustment, 4 fee
+  bytes id = 2;                              // 16 bytes; empty for a fee
+  string fee = 3;                            // a fee's name; empty otherwise
+}
+
+message InvoiceNamespaceWatermark {
+  bytes namespace_id = 1;                    // 16 bytes
+  repeated InvoiceIntervalRef intervals = 2; // ascending, contiguous
+  bytes intervals_digest = 3;                // 32 bytes
+  repeated InvoiceGapRef gaps = 4;           // sorted by gap_id
+}
+
+message InvoiceIntervalRef {
+  bytes namespace_id = 1;
+  int64 start_ms = 2;
+  int64 end_ms = 3;
+  uint32 state = 4;                          // IntervalStatus state code
+  uint32 time_quality = 5;                   // SEAM-06 TimeQuality code; 0 = none
+  bool development_clock = 6;
+  bool development_interval = 7;
+  bytes status_digest = 8;                   // SHA-256 of the stored IntervalStatus row, 32 bytes
+}
+
+message InvoiceGapRef {
+  bytes gap_id = 1;                          // GapRecordId, 16 bytes
+  bytes namespace_id = 2;
+  bytes covered_by = 3;                      // AdjustmentId, 16 bytes; empty = uncovered
+}
+
+message InvoiceFinalization {
+  string prefix = 1;                         // 1-16 of A-Z0-9
+  uint64 seq = 2;                            // >= 1, gap-free per prefix
+  string number = 3;                         // <prefix>-<yyyy>-<seq:06>
+  int64 finalized_at_ms = 4;                 // storage's trusted time, Unix ms
+  uint32 time_quality = 5;                   // SEAM-06 TimeQuality code
+  bytes inputs_digest = 6;                   // 32 bytes
+  string idempotency_key = 7;                // the SEAM-20 key fingerprint, lowercase hex
+  bytes actor = 8;                           // PrincipalId, 16 bytes
+  bytes operation = 9;                       // OperationId, 16 bytes
+}

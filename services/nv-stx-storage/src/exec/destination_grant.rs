@@ -61,6 +61,7 @@ mod tests {
             grant_id: grant,
             expected_generation: 0,
             object_lock_enabled: false,
+            grant_delete: false,
         }
     }
 

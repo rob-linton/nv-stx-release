@@ -829,6 +829,8 @@ pub fn bucket_rows(seed: &BucketSeed) -> Result<Vec<Row>, MdError> {
         // SEAM-03 INV-MD-38: the seed's own compression, explicit (`none` unless the seed asks for the codec); never
         // with encryption, which the seed never selects (SEAM-05 INV-IO-09)
         compression: seed.compression.clone(),
+        // and undeduplicated ones (S4.9 slice 1: dedup is chosen by a namespace default the seed never writes)
+        deduplication: nv_stx_types::Selection::None,
         created_at_ns: seed.created_at_ns,
     })?;
     let k02 = BucketNameKey {

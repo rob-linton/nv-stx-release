@@ -16,6 +16,10 @@ use nv_stx_types::id::EcGroupId;
 use super::*;
 use crate::drives::DriveSet;
 
+// S4.32 S4e PRESERVE: the node-local PUT paths digested against main's (golden)
+#[cfg(test)]
+mod s4e_preserve;
+
 /// 10 MiB and 12345 bytes: one 4+2 stripe of four records of `ceil(LEN / 4)` bytes.
 const LEN: usize = (10 << 20) + 12345;
 /// The record size of the stripe's data records.
@@ -55,6 +59,47 @@ pub(in crate::exec) struct Bed {
     roots: Vec<Root>,
     set: Arc<DriveSet<XfsStore>>,
     pools: Vec<PoolData>,
+}
+
+/// (S4.32 S5 copier) The stored bytes (`len` of them) of record `record` (`domain`) at `locator`, read back from the
+/// bed's own pool the locator names, under that pool's allocation.
+pub(in crate::exec) async fn stored_bytes(
+    bed: &Bed,
+    record: RecordId,
+    domain: nv_stx_types::id::SecurityDomainId,
+    locator: nv_stx_format::locator::RecordLocatorV1,
+    len: usize,
+) -> Vec<u8> {
+    let alloc = bed
+        .pools
+        .iter()
+        .find(|p| p.id == locator.pool_id)
+        .and_then(|p| p.allocations.first())
+        .expect("a placement names one of the bed's pools");
+    let scope = StoreScope {
+        capability: nv_stx_types::id::ScopedCapabilityId::from_bytes(CAP).unwrap(),
+        tenant: nv_stx_types::id::TenantId::from_bytes(alloc.tenant).unwrap(),
+        namespace: nv_stx_types::id::NamespaceId::from_bytes(alloc.namespace).unwrap(),
+        allocation: nv_stx_types::id::AllocationId::from_bytes(alloc.id).unwrap(),
+        allocation_generation: alloc.generation,
+        ops: nv_stx_encoded_store::store::StoreOps::READ,
+        writer_epoch: None,
+    };
+    let mut buf = vec![0u8; len + 4096];
+    let got = nv_stx_encoded_store::store::EncodedStore::read_record(
+        &*bed.set,
+        &scope,
+        nv_stx_encoded_store::store::ReadRequest {
+            record_id: record,
+            security_domain: domain,
+            locator,
+            range: None,
+        },
+        &mut buf,
+    )
+    .await
+    .unwrap();
+    got.payload[..len].to_vec()
 }
 
 pub(in crate::exec) fn bed(tag: &str) -> Bed {
@@ -582,6 +627,14 @@ fn engine_on(
     snaps: Snaps,
     coder: Arc<dyn nv_stx_object_io::pipeline::ec::ParityCoder>,
 ) -> GetEngine<Snaps> {
+    let engine = engine_uncoded(bed, snaps);
+    assert!(engine.set_parity_coder(coder));
+    engine
+}
+
+/// A GET engine over `snaps` and `bed`'s drives with no parity coder injected (S4.32 S4e-3: a host that loaded no
+/// decoder).
+fn engine_uncoded(bed: &Bed, snaps: Snaps) -> GetEngine<Snaps> {
     let slots = nv_stx_kernel::resources::buffers::HostPool::new(
         nv_stx_kernel::resources::buffers::PoolConfig {
             slots: 8,
@@ -590,7 +643,7 @@ fn engine_on(
         },
     )
     .unwrap();
-    let engine = GetEngine::start(
+    GetEngine::start(
         snaps,
         Arc::clone(&bed.set),
         slots,
@@ -603,9 +656,7 @@ fn engine_on(
             readahead: 2,
             respawn: nv_stx_object_io::pipeline::stage::DEFAULT_RESPAWN,
         },
-    );
-    assert!(engine.set_parity_coder(coder));
-    engine
+    )
 }
 
 /// S4.12b C2: a test-only manifest-auth authenticator (this module is `cfg(test)`, never a product build):
@@ -9705,7 +9756,7 @@ async fn d1_put(bed: &Bed, key: &[u8], body: &[u8], tag: u8) -> (Mem, PutRequest
     let plan = w.coded.expect("the EC wiring codes this PUT");
     let k = plan.k;
     assert_eq!(plan.m, 2, "parity is never reduced below m");
-    assert_eq!(plan.pools.len(), usize::from(k) + 2);
+    assert_eq!(plan.members.len(), usize::from(k) + 2);
     let req = put_req(body.len() as u64, key);
     let limits = ec_limits(body.len() as u64, k, &EngineLimits::DEFAULT).unwrap();
     let mut s = PutSession::begin(
@@ -10118,6 +10169,10 @@ async fn s412_d1_a1_five_write_pools_cut_16_mib_plus_1_into_two_3_plus_2_stripes
 async fn s412_d1_a1_four_write_pools_cut_16_mib_plus_1_into_three_2_plus_2_stripes() {
     d1_multi_stripe("d1-a1-four", &[4, 5], 2, 3).await;
 }
+
+// S4.32 S4e-3 (SEAM-04 OD-PF-14 (b)): degraded reads and repair of existing stripes with no `ec_layout`
+#[cfg(test)]
+mod s4e3;
 
 // S3.9 slice 3: a job's source read (`serve::source_read::read_pinned`) over real CP-014 pools and real PUTs
 #[cfg(feature = "dev-gate")]

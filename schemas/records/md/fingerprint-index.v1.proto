@@ -1,0 +1,20 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-03 §3.4.4 / §3.15 (S4.9 slice 1): FingerprintIndex 0x21 value v1, schema_id 0x0354 (pilot allocation).
+// Key: 0x21 ‖ security_domain:id128 ‖ digest (alg 0x01 layout, the 32-byte keyed CP-009 fingerprint, never a plain
+// content hash) ‖ encoding_version:u16 (0x0601 nvstx-cp009-fp-v1). A hint for writers and readers: every candidate is
+// re-verified under its RecordDirectory 0x22 entry lock and by its stored bytes before a reuse pin. Written after the
+// publishing commit, append-if-absent, in its own transaction. Golden: fixtures/fingerprint-index/v1/two-candidates.hex
+// (laid by hand, without a protobuf library).
+syntax = "proto3";
+package nvstx.md.v1;
+
+message FingerprintCandidate {
+  bytes record_id = 1;    // 16 bytes, never all zero
+  uint64 key_version = 2; // the SEAM-15 fingerprint key version, never 0
+}
+
+message FingerprintIndexEntry {
+  repeated FingerprintCandidate candidates = 1; // 1..=8, distinct record ids, oldest first
+}

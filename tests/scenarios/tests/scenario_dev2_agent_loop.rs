@@ -152,7 +152,7 @@ fn the_variant_list_is_ordered_and_complete() {
             "specification",
             "wrong-card",
             "missing-fixture",
-            "expired-debug-grant",
+            "expired-session",
             "partial-upload",
             "capture-scope",
             "stale-mode-epoch",
@@ -203,6 +203,14 @@ fn the_variant_list_is_ordered_and_complete() {
         bind.precondition.is_some(),
         "{step} carries no precondition"
     );
+    // the release missing on the node is a refusal, never the 201 `expect` names: the precondition must judge it before
+    // `expect` with a registered code (tests/scenarios/tests/scenario_run.rs runs the classification end to end)
+    let missing = bind.precondition.as_ref().unwrap().missing.as_ref();
+    assert!(
+        missing.is_some_and(|m| m.status == 503 && m.detail_code == "EXT_PROVIDER_MISSING"),
+        "{step}: no precondition.missing for the 503 EXT_PROVIDER_MISSING bind refusal: {missing:?}"
+    );
+    assert!(error_codes().contains("EXT_PROVIDER_MISSING"));
     // no S3 request precedes the precondition, so a missing fixture is never a product claim
     let at = sc
         .steps

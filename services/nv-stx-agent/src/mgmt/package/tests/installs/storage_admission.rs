@@ -98,6 +98,9 @@ impl UnitState for Units {
     fn active(&self, _: &str) -> Option<bool> {
         *self.0.lock().unwrap()
     }
+    fn account_installed(&self, _: ServiceRole) -> bool {
+        true
+    }
 }
 
 /// The stub `roles/storage/{active,generation}` reader.
@@ -170,6 +173,8 @@ fn storage_with(
         epoch: Arc::new(|| DevelopmentEpoch::new(1)),
         config: None,
         native: None,
+        dropins: None,
+        worker_units: &[],
         relaunch: Relaunch::with_pause(Duration::from_millis(1)),
     });
     if attach {

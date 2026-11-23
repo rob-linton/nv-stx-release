@@ -45,6 +45,10 @@ use crate::exec::peer_client::{
 };
 use crate::exec::peer_stage::{PeerSession, PeerTarget};
 
+// S4.32 S4e: an erasure-coded stripe across three or four in-process storage servers, on this module's targets
+#[cfg(test)]
+mod s4e;
+
 const COORD: [u8; 16] = [0xC1; 16];
 const COMMIT: [u8; 16] = [0xC0; 16];
 const DEVICE: [u8; 16] = [0xDD; 16];
@@ -176,7 +180,9 @@ fn mint_for(target: [u8; 16], alloc: [u8; 16], k: &SessionCapKey) -> Vec<u8> {
         &ReplicaWriteIssue {
             ctx: &c,
             commit_id: CommitId::from_bytes(COMMIT).unwrap(),
-            allocation: AllocationId::from_bytes(alloc).unwrap(),
+            allocation: nv_stx_auth::capability::ReplicaAllocation::Named(
+                AllocationId::from_bytes(alloc).unwrap(),
+            ),
             placement: PlacementGeneration::new(1).unwrap(),
             record_ids: &ids,
             target: ReplicaTarget {
@@ -248,6 +254,8 @@ fn storage(tag: &str, n: [u8; 16], failing: bool) -> Storage {
         }],
         drives,
         placement: PlacementGeneration::new(1).unwrap(),
+        reader: None,
+        owners: None,
     };
     Storage {
         node: n,
@@ -317,7 +325,7 @@ struct Connector<'a> {
 }
 
 impl PeerConnector for Connector<'_> {
-    fn session(&mut self, n: NodeId) -> Result<&mut dyn PeerCall, CallError> {
+    fn session(&mut self, n: NodeId, _within_ms: u64) -> Result<&mut dyn PeerCall, CallError> {
         self.dials.push(*n.as_bytes());
         self.sessions
             .get_mut(n.as_bytes())
@@ -916,7 +924,7 @@ struct SlowConnector {
 }
 
 impl PeerConnector for SlowConnector {
-    fn session(&mut self, n: NodeId) -> Result<&mut dyn PeerCall, CallError> {
+    fn session(&mut self, n: NodeId, _within_ms: u64) -> Result<&mut dyn PeerCall, CallError> {
         self.sessions
             .get_mut(n.as_bytes())
             .map(|s| s as &mut dyn PeerCall)
@@ -1040,6 +1048,66 @@ fn s432_put_deadline_spans_slots() {
         health.failures(&node(b)),
         0,
         "a deadline the PUT's own budget cut short is not the peer's failure"
+    );
+}
+
+/// DENY (S4.32 S5, #3900 M1): an `AbandonStage` gets at most its slot's own deadline, never the rest of a long PUT
+/// budget: a peer that refuses after 100 ms of a 60 s PUT gets its abandon with the 2 s slot deadline, so a hung peer
+/// that ignores the abandon cannot use up the PUT.
+#[test]
+fn s432_s5_abandon_gets_min_of_slot_and_left() {
+    let p = [0x74; 16];
+    let (out, _, log, _) = slow_put(&[(p, Some(100))], 60_000);
+    assert!(
+        matches!(
+            &out[..],
+            [SlotOutcome::Failed {
+                slot: 1,
+                error: StageError::Refused(RpcStatus::Failed, _)
+            }]
+        ),
+        "{out:?}"
+    );
+    let stage = log[0].2;
+    assert!(stage < 60_000, "the stage has its slot deadline: {log:?}");
+    assert_eq!(
+        log,
+        vec![
+            (method::STAGE_PROTECTED, 1_000, stage),
+            (method::ABANDON_STAGE, 1_100, stage)
+        ],
+        "the abandon gets min(slot, left) = the slot deadline, not the 59.9 s left"
+    );
+}
+
+/// S4.32 S5 (#3900 L1): a Deadline the PUT's budget cut short is charged to the peer when the cut deadline still gave
+/// it at least the base slot deadline of an empty stage (a blackholed peer under tight budgets still trips its
+/// breaker: DENY), and is not charged when the cut left it less than that (PRESERVE MED-3's "no health signal").
+#[test]
+fn s432_s5_a_budget_cut_deadline_is_charged_only_past_the_base_slot_deadline() {
+    let p = [0x75; 16];
+    let base = PeerHealth::new(Tuning::default()).slot_deadline_ms(0, u64::MAX);
+    let (out, _, _, health) = slow_put(&[(p, None)], base);
+    assert!(
+        matches!(
+            &out[..],
+            [SlotOutcome::Failed {
+                error: StageError::Call(CallError::Deadline),
+                ..
+            }]
+        ),
+        "{out:?}"
+    );
+    assert_eq!(
+        health.failures(&node(p)),
+        1,
+        "DENY: a full base slot deadline missed is the peer's failure"
+    );
+    let (_, _, _, health) = slow_put(&[(p, None)], base - 500);
+    assert_eq!(
+        health.failures(&node(p)),
+        0,
+        "PRESERVE: a deadline cut below the base is not the peer's failure"
     );
 }
 

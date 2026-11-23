@@ -43,6 +43,7 @@ use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{EcGroupId, InternalGenerationId, RecordId, SecurityDomainId};
 
 use super::super::ec::{CoderBufs, ParityCoder};
+use super::super::ec_fetch::{FetchedMember, MemberFetch, MemberFetcher};
 use super::super::engine::GetRequest;
 use super::super::scrub_open::ScrubOpen;
 use super::super::seal::OpenError;
@@ -52,6 +53,8 @@ use super::{
     Unsupported, VerifyError, Window, expected_from_directory, fetch, md, record_check, reported,
     verify_now,
 };
+use nv_stx_format::locator::RecordLocatorV1;
+use nv_stx_types::id::NodeId;
 
 /// One member of a stripe: how to read it and what it must be.
 struct Member {
@@ -61,10 +64,21 @@ struct Member {
     /// The descriptor's CRC32C of the fragment as written.
     crc: u32,
     allocation: [u8; 16],
-    pool: [u8; 16],
     /// (S4.12b part (b)) What the member's record must be, from its directory entry (the scrub's open of a rebuilt
     /// sealed member checks its escrow-framed header and bytes against it, as a GET's window does).
     expected: super::ExpectedRecord,
+    /// S4.32 S4f: every placement of the member's directory entry, in the entry's order (the first is `req.locator`'s):
+    /// its node (`None` when the row's node is not a node ID) and locator. A stripe member has two after an S6e convert
+    /// to copies (design §3.7 step 4(c)); before that, one.
+    placements: Vec<(Option<NodeId>, RecordLocatorV1)>,
+}
+
+/// S4.32 S4f: how one GET reaches one member: the locator of the placement it reads through its own READ scope (the
+/// first placement with one; else the first placement), and the member's placements on peer nodes it may fetch, in the
+/// entry's order (none without the host's [`MemberFetcher`]).
+struct Route {
+    local: RecordLocatorV1,
+    peers: Vec<MemberFetch>,
 }
 
 /// A stripe a GET reads, as its snapshot names it: its descriptor's shape and members, the coder, the members' READ
@@ -98,6 +112,49 @@ pub(super) struct EcStripe {
     /// a repair intent lends it the namespace only, as the start's replay does, so a namespace that only serves GETs is
     /// repaired too.
     origin: OnceLock<Arc<RequestContext>>,
+    /// S4.32 S4f: each member's [`Route`] under the GET that bound the stripe (set at open with `scopes`; the scrub
+    /// sets none, and then each member is read at `req.locator` and nothing is fetched).
+    routes: OnceLock<Vec<Route>>,
+    /// S4.32 S4f: the host's fetcher and the GET's pinned generation, set at open when a member has a peer route;
+    /// (S5e, S4f review M2) with the GET's one [`Holders`] memory, shared by every stripe the GET bound.
+    remote: OnceLock<(Arc<dyn MemberFetcher>, InternalGenerationId, Arc<Holders>)>,
+    /// S4.32 S4f: each member's record as fetched and checked, once per stripe (shared by its windows and pieces).
+    fetched: Mutex<Vec<Option<Arc<FetchedMember>>>>,
+}
+
+/// S4.32 S5e (S4f review M2): one GET's memory of its peer holders, shared by every stripe it bound. A holder whose
+/// fetch failed is not asked again for the rest of the GET (each later member it holds is decoded from its stripe, or
+/// read from another placement), and fetches from one holder take turns, so a dead or hung holder costs the GET one
+/// attempt and one exchange budget, never one per window. The turn is an async lock: no thread blocks on it, and no
+/// `std::sync` lock is held across a fetch.
+#[derive(Default)]
+pub(super) struct Holders {
+    failed: Mutex<Vec<NodeId>>,
+    turns: Mutex<Vec<(NodeId, Arc<tokio::sync::Mutex<()>>)>>,
+}
+
+impl Holders {
+    fn failed(&self, node: &NodeId) -> bool {
+        self.failed.lock().map_or(true, |f| f.contains(node))
+    }
+
+    fn fail(&self, node: NodeId) {
+        if let Ok(mut f) = self.failed.lock()
+            && !f.contains(&node)
+        {
+            f.push(node);
+        }
+    }
+
+    fn turn(&self, node: NodeId) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        let mut t = self.turns.lock().ok()?;
+        if let Some((_, m)) = t.iter().find(|(n, _)| *n == node) {
+            return Some(Arc::clone(m));
+        }
+        let m = Arc::new(tokio::sync::Mutex::new(()));
+        t.push((node, Arc::clone(&m)));
+        Some(m)
+    }
 }
 
 /// A verified data member's kind, representation, staging lease and TLVs (one PUT wrote every data member with them).
@@ -477,7 +534,21 @@ async fn read_stripe<Sn: StripeRows>(
             );
             return Ok(None);
         };
-        let (allocation, pool) = (locator.allocation_id, locator.pool_id);
+        let allocation = locator.allocation_id;
+        // S4.32 S4f: every placement of the entry (design §3.7 step 4(c): a converted member has two), the first being
+        // the one just checked; a later placement whose locator does not decode is not a source
+        let node_of = |p: &nv_stx_metadata::records::record_directory::Placement| {
+            <[u8; 16]>::try_from(p.node_id.as_slice())
+                .ok()
+                .and_then(|b| NodeId::from_bytes(b).ok())
+        };
+        let mut placements = vec![(placement.and_then(node_of), locator)];
+        placements.extend(
+            e.placements
+                .iter()
+                .skip(1)
+                .filter_map(|p| Some((node_of(p), decode_locator(&p.locator).ok()?))),
+        );
         members.push(Member {
             req: ReadRequest {
                 record_id: key.record,
@@ -488,10 +559,11 @@ async fn read_stripe<Sn: StripeRows>(
             span: usize::try_from(span).map_err(|_| GetError::Internal)?,
             crc: f.fragment_crc32c,
             allocation,
-            pool,
             expected,
+            placements,
         });
     }
+    let n = members.len();
     Ok(Some(Arc::new(EcStripe {
         stripe_id,
         tenant: d.tenant_id,
@@ -511,7 +583,63 @@ async fn read_stripe<Sn: StripeRows>(
         sibling: Mutex::new(None),
         parity_template: Mutex::new(ParityTemplate::Unseen),
         origin: OnceLock::new(),
+        routes: OnceLock::new(),
+        remote: OnceLock::new(),
+        fetched: Mutex::new(vec![None; n]),
     })))
+}
+
+/// S4.32 S4f: each member's READ scope under this GET and its [`Route`]. A member is read here through the first of
+/// its placements whose allocation the GET has a scope for, on a pool open here (S4.12's rule, unchanged for a member
+/// with one placement); with `fetcher`, every other placement on a peer node (never this node's) is a fetch source,
+/// in the entry's order.
+fn bind_members(
+    stripe: &EcStripe,
+    scopes: &[Arc<StoreScope>],
+    local_pools: &[[u8; 16]],
+    fetcher: Option<&Arc<dyn MemberFetcher>>,
+) -> (Vec<Option<Arc<StoreScope>>>, Vec<Route>) {
+    let local = |l: &RecordLocatorV1| {
+        scopes
+            .iter()
+            .find(|s| *s.allocation.as_bytes() == l.allocation_id)
+            .filter(|_| local_pools.is_empty() || local_pools.contains(&l.pool_id))
+            .map(Arc::clone)
+    };
+    stripe
+        .members
+        .iter()
+        .map(|m| {
+            let (scope, at) = m
+                .placements
+                .iter()
+                .find_map(|(_, l)| local(l).map(|s| (Some(s), *l)))
+                .unwrap_or((None, m.req.locator));
+            let peers = match fetcher {
+                Some(f) => m
+                    .placements
+                    .iter()
+                    .filter_map(|(node, l)| {
+                        let node = (*node)?;
+                        // SEAM-11 INV-TOP-12: a placement on this node (or on one of its pools) is read through the
+                        // GET's own scopes or not at all, never fetched from itself
+                        (scope.is_none() || *l != at)
+                            .then_some(())
+                            .filter(|()| !f.is_self(&node) && !local_pools.contains(&l.pool_id))
+                            .map(|()| MemberFetch {
+                                node,
+                                record_id: m.req.record_id,
+                                security_domain: m.req.security_domain,
+                                locator: *l,
+                                span: u64::try_from(m.span).unwrap_or(u64::MAX),
+                            })
+                    })
+                    .collect(),
+                None => Vec::new(),
+            };
+            (scope, Route { local: at, peers })
+        })
+        .unzip()
 }
 
 /// At open: each stripe's members under this GET's own kernel READ scopes (a member with none, or on a pool not open
@@ -522,6 +650,12 @@ async fn read_stripe<Sn: StripeRows>(
 /// `IO_INTEGRITY_FAILURE` ([`Integrity::Stripe`]) for a stripe of another tenant or namespace, or one that cannot
 /// rebuild a record this GET must rebuild; [`GetError::NotLocal`] when a record this GET must rebuild belongs to a stripe
 /// none of whose members is on this node (another node's stripe).
+///
+/// S4.32 S4f: with the host's `fetcher`, a member placement on a peer node is bound as a `FetchSource` source
+/// ([`bind_members`]): such a member counts as available (its holder's liveness is learnt only by the fetch, so a dead
+/// holder fails at its window, where the member is decoded from the rest of the stripe or the GET ends), and a record
+/// with a peer placement of its own is not refused here for want of `k` others. A stripe none of whose members is on
+/// this node stays another node's ([`GetError::NotLocal`]): only a holder serves a stripe's GET.
 pub(super) fn bind_stripes(
     ctx: &Arc<RequestContext>,
     scopes: &[Arc<StoreScope>],
@@ -529,8 +663,11 @@ pub(super) fn bind_stripes(
     reads: &[PlannedRead],
     degraded: &[bool],
     generation: &InternalGenerationId,
+    fetcher: Option<&Arc<dyn MemberFetcher>>,
 ) -> Result<(), GetError> {
     let own = ctx.scope();
+    // S4.32 S5e (S4f review M2): one holder memory for the whole GET, across its stripes
+    let holders = Arc::new(Holders::default());
     for (r, lost) in reads.iter().zip(degraded) {
         let Some((stripe, index)) = &r.ec else {
             continue;
@@ -550,19 +687,26 @@ pub(super) fn bind_stripes(
             ));
         }
         let _ = stripe.origin.set(Arc::clone(ctx));
-        let bound = stripe.scopes.get_or_init(|| {
+        if stripe.scopes.get().is_none() {
+            let (bound, routes) = bind_members(stripe, scopes, local_pools, fetcher);
+            if let Some(f) = fetcher
+                && routes.iter().any(|r| !r.peers.is_empty())
+            {
+                let _ = stripe
+                    .remote
+                    .set((Arc::clone(f), *generation, Arc::clone(&holders)));
+            }
+            let _ = stripe.routes.set(routes);
+            let _ = stripe.scopes.set(bound);
+        }
+        let bound = stripe.scopes.get().ok_or(GetError::Internal)?;
+        let fetchable = |i: usize| {
             stripe
-                .members
-                .iter()
-                .map(|m| {
-                    scopes
-                        .iter()
-                        .find(|s| *s.allocation.as_bytes() == m.allocation)
-                        .filter(|_| local_pools.is_empty() || local_pools.contains(&m.pool))
-                        .map(Arc::clone)
-                })
-                .collect()
-        });
+                .routes
+                .get()
+                .and_then(|r| r.get(i))
+                .is_some_and(|r| !r.peers.is_empty())
+        };
         if *lost {
             // S4.12 review M2: no member of the stripe is on this node, so nothing is lost here: the stripe is another
             // node's, and the GET goes to the records' holder as a plain record's does (E4, SEAM-08 SOURCE_MOVED),
@@ -573,13 +717,13 @@ pub(super) fn bind_stripes(
             let usable = bound
                 .iter()
                 .enumerate()
-                .filter(|(i, s)| *i != *index && s.is_some())
+                .filter(|(i, s)| *i != *index && (s.is_some() || fetchable(*i)))
                 .count();
-            if usable < usize::from(stripe.k) {
+            if usable < usize::from(stripe.k) && !fetchable(*index) {
                 let missing: Vec<usize> = bound
                     .iter()
                     .enumerate()
-                    .filter(|(i, s)| *i == *index || s.is_none())
+                    .filter(|(i, s)| *i == *index || (s.is_none() && !fetchable(*i)))
                     .map(|(i, _)| i)
                     .collect();
                 tracing::warn!(
@@ -637,6 +781,21 @@ pub(super) async fn fetch_or_rebuild<S: EncodedStore>(
             }
             Err(e) => return Err(e),
         }
+    }
+    // S4.32 S4f: a member this node does not hold, or whose own read failed, is first fetched whole from its peer
+    // placements (the other copy of a converted member, design §3.7 step 4(c)); only when no fetch gives it is it
+    // decoded from the stripe. Nothing is fetched without a peer route (a node-local stripe reads as before).
+    // (S4.32 S5e, S4f review M2) A stripe this GET already rebuilt serves the member from its rebuild, before any fetch
+    if let Some(d) = stripe.rebuilt_now()
+        && let Some(bytes) = d.frags.get(index)
+    {
+        if own_read_failed {
+            stripe.offer_repair(index, bytes, None);
+        }
+        return serve_rebuilt(pool, win, bytes);
+    }
+    if let Some(got) = stripe.fetch_member(index, &win.live).await {
+        return serve_rebuilt(pool, win, &got.payload);
     }
     let data = stripe
         .data(store, index, Some(&win.generation), &win.live)
@@ -723,7 +882,7 @@ pub(super) async fn scrub_read<S: EncodedStore>(
         let Some(scope) = scope else {
             continue;
         };
-        match read_member(store, scope, member, stripe, i).await {
+        match read_member(store, scope, member, member.req, stripe, i).await {
             // S4.12b R1h: a sealed parity record that checked out frames a lost sibling parity member's repair
             Ok((_, h, Some(_))) => stripe.keep_parity(i, &h),
             Ok(_) => {}
@@ -1524,15 +1683,23 @@ impl EcStripe {
             if i == lost {
                 continue;
             }
+            // S4.32 S4f: a member with no READ scope here is fetched from a peer placement when it has one
             let Some(scope) = scope else {
-                missing.push(i);
+                match self.fetch_member(i, live).await {
+                    Some(got) => {
+                        if !self.take_fetched(i, &got, &mut frags, &mut have, &mut escrow) {
+                            missing.push(i);
+                        }
+                    }
+                    None => missing.push(i),
+                }
                 continue;
             };
             // as `fetch` does for a window of a gone GET: no read, and the result is discarded at the emitter (R7)
             if !live.load(std::sync::atomic::Ordering::Acquire) {
                 return Err(GetError::Backpressure);
             }
-            match read_member(store, scope, member, self, i).await {
+            match read_member(store, scope, member, self.routed(i, member), self, i).await {
                 Ok((mut b, h, e)) => {
                     self.keep_sibling(i, &h);
                     if e.is_some() {
@@ -1555,13 +1722,22 @@ impl EcStripe {
                     }
                     have = have.saturating_add(1);
                 }
-                Err(Unused::Record) => {
-                    missing.push(i);
-                    unreadable.push(i);
+                Err(why) => {
+                    // S4.32 S4f: a converted member's other copy on a peer stands in for its unreadable local one
+                    // (nothing is fetched without a peer route, so a node-local stripe goes on exactly as before)
+                    let stood_in = match self.fetch_member(i, live).await {
+                        Some(got) => self.take_fetched(i, &got, &mut frags, &mut have, &mut escrow),
+                        None => false,
+                    };
+                    if !stood_in {
+                        missing.push(i);
+                        // arm main red (XO MAJOR, 19 November 2026): a drive-class failure is not used, and never
+                        // offered for repair (it says nothing about the record)
+                        if why == Unused::Record {
+                            unreadable.push(i);
+                        }
+                    }
                 }
-                // arm main red (XO MAJOR, 19 November 2026): not used, and never offered for repair (a drive-class
-                // failure says nothing about the record)
-                Err(Unused::Device) => missing.push(i),
             }
         }
         // a sealed stripe's member opens only with its escrow, which a rebuild of a data member always reads (k members
@@ -1690,6 +1866,160 @@ impl EcStripe {
     }
 }
 
+impl EcStripe {
+    /// S4.32 S5e (S4f review M2): the stripe's data fragments when this GET already rebuilt it, else `None`.
+    fn rebuilt_now(&self) -> Option<Arc<Rebuilt>> {
+        self.rebuilt.lock().ok().and_then(|r| r.clone())
+    }
+
+    /// S4.32 S4f: member `i`'s read at the placement its route names (its first placement without a route: the
+    /// scrub's binding, and S4.12's).
+    fn routed(&self, i: usize, member: &Member) -> ReadRequest {
+        let locator = self
+            .routes
+            .get()
+            .and_then(|r| r.get(i))
+            .map_or(member.req.locator, |r| r.local);
+        ReadRequest {
+            locator,
+            ..member.req
+        }
+    }
+
+    /// S4.32 S4f: member `index` fetched whole, as stored, from its peer placements in the entry's order (SEAM-08 C4
+    /// `FetchSource`, purpose `Read`, through the host's fetcher under the GET's own context), checked exactly as a
+    /// member read here is: its record ID, kind (kind 3 only as a sealed stripe's parity, S4.12b C0), span and
+    /// descriptor CRC32C (SEAM-05 INV-IO-12). Fetched once per stripe. `None` without a peer route (nothing is
+    /// fetched), once the GET is gone, or when no placement gave a record that checks out (each failure warned).
+    async fn fetch_member(
+        &self,
+        index: usize,
+        live: &std::sync::atomic::AtomicBool,
+    ) -> Option<Arc<FetchedMember>> {
+        if let Some(got) = self
+            .fetched
+            .lock()
+            .ok()
+            .and_then(|f| f.get(index).cloned().flatten())
+        {
+            return Some(got);
+        }
+        let (fetcher, generation, holders) = self.remote.get()?;
+        let route = self.routes.get()?.get(index)?;
+        let (ctx, member) = (self.origin.get()?, self.members.get(index)?);
+        let kind = if self.sealed && index >= usize::from(self.k) {
+            RecordKind::EcFragment
+        } else {
+            RecordKind::DataChunk
+        };
+        for p in &route.peers {
+            if !live.load(std::sync::atomic::Ordering::Acquire) {
+                return None;
+            }
+            // S4.32 S5e (S4f review M2): a holder that failed this GET is not asked again; fetches from one holder take
+            // turns, and a turn taken after a failure finds it failed
+            if holders.failed(&p.node) {
+                continue;
+            }
+            let turn = holders.turn(p.node)?;
+            let _turn = turn.lock().await;
+            if holders.failed(&p.node) {
+                continue;
+            }
+            if let Some(got) = self
+                .fetched
+                .lock()
+                .ok()
+                .and_then(|f| f.get(index).cloned().flatten())
+            {
+                return Some(got);
+            }
+            match fetcher.fetch(ctx, generation, p).await {
+                Ok(got)
+                    if got.record_id == *member.req.record_id.as_bytes()
+                        && got.kind == kind.code()
+                        && got.payload.len() == member.span
+                        && crc32c(&got.payload) == member.crc =>
+                {
+                    tracing::debug!(
+                        stripe = ?self.stripe_id,
+                        member = index,
+                        holder = ?p.node,
+                        "io.get: an erasure-coded stripe member was fetched from its peer holder"
+                    );
+                    let got = Arc::new(got);
+                    if let Ok(mut f) = self.fetched.lock()
+                        && let Some(slot) = f.get_mut(index)
+                    {
+                        *slot = Some(Arc::clone(&got));
+                    }
+                    return Some(got);
+                }
+                Ok(got) => {
+                    holders.fail(p.node);
+                    tracing::warn!(
+                        stripe = ?self.stripe_id,
+                        member = index,
+                        holder = ?p.node,
+                        kind = got.kind,
+                        "io.get: a fetched stripe member failed its descriptor check (identity, kind, span or CRC); it is not used, and the holder is not asked again by this GET"
+                    );
+                }
+                Err(e) => {
+                    holders.fail(p.node);
+                    tracing::warn!(
+                        stripe = ?self.stripe_id,
+                        member = index,
+                        holder = ?p.node,
+                        code = %e.0,
+                        "io.get: a stripe member's fetch from its peer holder failed; the holder is not asked again by this GET"
+                    );
+                }
+            }
+        }
+        None
+    }
+
+    /// S4.32 S4f: a fetched member `i` (checked by [`Self::fetch_member`]) taken into a rebuild as [`Self::data`] takes
+    /// a member read here: a sealed stripe's parity only with the escrow it carries ([`parity_escrow_of`]); read for its
+    /// escrow only once `k` members are in. Its header is not kept as a sibling or parity frame (a repair frames from
+    /// a member read here). Whether it was used.
+    fn take_fetched(
+        &self,
+        i: usize,
+        got: &FetchedMember,
+        frags: &mut [Option<Vec<u8>>],
+        have: &mut usize,
+        escrow: &mut Option<Vec<EscrowEntry>>,
+    ) -> bool {
+        let k = usize::from(self.k);
+        if self.sealed && i >= k {
+            let Some(e) = parity_escrow_of(&got.tlvs, self, i) else {
+                tracing::warn!(
+                    stripe = ?self.stripe_id,
+                    member = i,
+                    "io.get: a fetched sealed parity record does not name its stripe or its data members; it is not used"
+                );
+                return false;
+            };
+            if escrow.is_none() {
+                *escrow = Some(e);
+            }
+        }
+        if *have == k {
+            return true;
+        }
+        let mut b = got.payload.clone();
+        // a data fragment is zero-padded to the fragment length for the computation (SEAM-04 §3.12)
+        b.resize(self.fragment_length, 0);
+        if let Some(slot) = frags.get_mut(i) {
+            *slot = Some(b);
+        }
+        *have = have.saturating_add(1);
+        true
+    }
+}
+
 /// Whether a member read is the member its descriptor names: a record of the member's `kind` (kind 1, or a sealed
 /// stripe's kind-3 parity; a raw stripe never holds kind 3, S4.12b C0) with the member's record ID, span and descriptor
 /// CRC32C.
@@ -1708,9 +2038,17 @@ fn member_matches(
 /// shape and index, and its EC_ESCROW holds exactly the stripe's data members, in member order. Returns the escrow;
 /// `None` when the record does not check out (it is then not used).
 fn parity_escrow(h: &RecordHeaderV1, stripe: &EcStripe, index: usize) -> Option<Vec<EscrowEntry>> {
+    if h.tenant != stripe.tenant || h.namespace != stripe.namespace {
+        return None;
+    }
+    parity_escrow_of(&h.tlvs, stripe, index)
+}
+
+/// [`parity_escrow`] over a record's TLVs alone (S4.32 S4f: a fetched parity record, whose tenant and namespace its
+/// holder checked against the fetch's namespace, the GET's own).
+fn parity_escrow_of(tlvs: &[Tlv], stripe: &EcStripe, index: usize) -> Option<Vec<EscrowEntry>> {
     let value = |typ| {
-        h.tlvs
-            .iter()
+        tlvs.iter()
             .find(|t| t.typ == typ)
             .map(|t| t.value.as_slice())
     };
@@ -1721,8 +2059,6 @@ fn parity_escrow(h: &RecordHeaderV1, stripe: &EcStripe, index: usize) -> Option<
         || f.m != stripe.m
         || usize::from(f.fragment_index) != index
         || f.fragment_length != fragment_length
-        || h.tenant != stripe.tenant
-        || h.namespace != stripe.namespace
     {
         return None;
     }
@@ -1756,6 +2092,8 @@ async fn read_member<S: EncodedStore>(
     store: &S,
     scope: &StoreScope,
     member: &Member,
+    // S4.32 S4f: the member's read at the placement its route names (`member.req` but for the locator)
+    req: ReadRequest,
     stripe: &EcStripe,
     index: usize,
 ) -> Result<(Vec<u8>, RecordHeaderV1, Option<Vec<EscrowEntry>>), Unused> {
@@ -1767,7 +2105,7 @@ async fn read_member<S: EncodedStore>(
     } else {
         RecordKind::DataChunk
     };
-    match store.read_record(scope, member.req, &mut buf).await {
+    match store.read_record(scope, req, &mut buf).await {
         Ok(rec) => {
             // S4.12b C0: a kind-3 record is a member only as a sealed stripe's parity; anywhere else it is not used, so
             // the stripe is rebuilt from the others or fails
@@ -2090,7 +2428,6 @@ mod tests {
             span: PAYLOAD.len(),
             crc: crc32c(&PAYLOAD),
             allocation: [0x30 + i; 16],
-            pool: [0x20 + i; 16],
             // (S4.12b part (b)) the offer path never reads these: what the scrub's open checks a sealed member against
             expected: super::super::ExpectedRecord {
                 facts: super::super::RecordFacts {
@@ -2101,6 +2438,7 @@ mod tests {
                 },
                 payload_crc32c: crc32c(&PAYLOAD),
             },
+            placements: Vec::new(),
         }
     }
 
@@ -2142,6 +2480,9 @@ mod tests {
             sibling: Mutex::new(None),
             parity_template: Mutex::new(ParityTemplate::Unseen),
             origin: OnceLock::new(),
+            routes: OnceLock::new(),
+            remote: OnceLock::new(),
+            fetched: Mutex::new(vec![None; usize::from(K + M)]),
         };
         assert!(s.scopes.set(scopes).is_ok());
         assert!(

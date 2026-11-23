@@ -23,7 +23,9 @@
 //!   foreign keys from another source never refuse the real card (the fourth key from one source is refused with one
 //!   `con.enrollment.key_conflict` record per window); the 21st create per (node, source) in a UTC day is refused
 //!   while another source or node is not, and every counter survives a restart; the 11th create per source in a minute
-//!   is refused; a full per-node bound evicts the heaviest source's oldest request and the real card still enrolls.
+//!   is refused; a full per-node bound evicts the heaviest source's oldest request and the real card still enrolls;
+//!   terminal authorizations are pruned to the retention ceiling and past its TTL (replayed alike after a restart)
+//!   while approved, redeemed and live pending ones survive and still enroll.
 
 use std::net::SocketAddr;
 
@@ -1682,6 +1684,252 @@ fn a_single_source_is_held_at_eight_pending_and_its_own_re_create_is_not_refused
         assert_eq!(lab.events(BudgetEvent::SourcePending), 2);
         // ALLOW: another source
         lab.created(lo(8), &ninth).await;
+        lab.server.abort();
+    });
+}
+
+/// The bounded retention of terminal authorizations (S5.16, nv-stx3's retention ruling M1, 23 November 2026), on the
+/// console's test ceiling, per-create bound and retention clock. DENY: a flood of terminal records (twelve cancelled by
+/// re-creates, two denied, one expired by three mismatched approvals, one pending past its expiry) is pruned by the
+/// next admitted creates oldest first (by expiry), at most the per-create bound each, down to the ceiling; once past
+/// the TTL every terminal record goes; a restart replays the same set, and a pruned `dz` answers get and redeem as an
+/// unknown one does. ALLOW: in the same run an approved and a redeemed record and two live pending requests survive
+/// every prune, and after the restart the approved card redeems and the pending card approves and redeems.
+#[test]
+fn terminal_authorizations_are_pruned_to_the_ceiling_and_past_the_ttl_and_live_ones_survive() {
+    use crate::store::{AuthState, Rec};
+    use nv_stx_types::id::DeviceAuthorizationId;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    async fn approve(lab: &Lab, dz: &str, body: &serde_json::Value) -> (u16, String) {
+        ask(
+            &lab.c,
+            lab.addr,
+            post(
+                &format!("{DEVICE_AUTHORIZATIONS}/{dz}/approve"),
+                Some(&lab.admin),
+                body,
+            ),
+        )
+        .await
+        .unwrap()
+    }
+    /// An administrator's get of `dz`: (status, `detail_code`).
+    async fn look(lab: &Lab, dz: &str) -> (u16, String) {
+        let (st, body) = ask(
+            &lab.c,
+            lab.addr,
+            get(&format!("{DEVICE_AUTHORIZATIONS}/{dz}"), Some(&lab.admin)),
+        )
+        .await
+        .unwrap();
+        (st, code(&body))
+    }
+    /// The terminal authorizations the store holds (the test's own reading of the ruling), by `dz`, sorted.
+    fn terminal(lab: &Lab) -> Vec<String> {
+        let now = crate::now_unix().1;
+        let mut v: Vec<String> = lab
+            .held
+            .store()
+            .read(|e| {
+                e.authorizations
+                    .iter()
+                    .filter(|a| match a.state {
+                        AuthState::Denied | AuthState::Expired | AuthState::Cancelled => true,
+                        AuthState::Pending => a.expires_unix_ms <= now,
+                        AuthState::Approved | AuthState::Redeemed => false,
+                    })
+                    .map(|a| a.id.clone())
+                    .collect()
+            })
+            .unwrap();
+        v.sort();
+        v
+    }
+    /// Every authorization the store holds: (`dz`, state), sorted.
+    fn every(lab: &Lab) -> Vec<(String, AuthState)> {
+        let mut v: Vec<(String, AuthState)> = lab
+            .held
+            .store()
+            .read(|e| {
+                e.authorizations
+                    .iter()
+                    .map(|a| (a.id.clone(), a.state))
+                    .collect()
+            })
+            .unwrap();
+        v.sort_by(|x, y| x.0.cmp(&y.0));
+        v
+    }
+    fn sorted(v: &[&String]) -> Vec<String> {
+        let mut v: Vec<String> = v.iter().map(|s| (*s).clone()).collect();
+        v.sort();
+        v
+    }
+
+    on_lab("s516-retention", |d| async move {
+        let lab = Lab::up(&d).await;
+        lab.clock(T0);
+        let gap = || tokio::time::sleep(std::time::Duration::from_millis(3));
+
+        // ALLOW's records: an approved (not redeemed) request, a redeemed one and a live pending one
+        let approved = Card::with_node(0xA1);
+        let (approved_dz, approved_code) = lab.created(lo(90), &approved).await;
+        let (st, body) = approve(&lab, &approved_dz, &approval_for(&approved)).await;
+        assert_eq!(st, 200, "{body}");
+        let redeemed = Card::with_node(0xA2);
+        let (redeemed_dz, redeemed_code) = lab.created(lo(91), &redeemed).await;
+        lab.enroll(lo(91), &redeemed, &redeemed_dz, &redeemed_code)
+            .await;
+        let live = Card::with_node(0xA3);
+        let (live_dz, live_code) = lab.created(lo(92), &live).await;
+        let survivors_hold = |lab: &Lab| {
+            assert_eq!(lab.state(&approved_dz), Some(AuthState::Approved));
+            assert_eq!(lab.state(&redeemed_dz), Some(AuthState::Redeemed));
+            assert_eq!(lab.state(&live_dz), Some(AuthState::Pending));
+        };
+        gap().await;
+
+        // the flood, nothing pruned under the default ceiling: thirteen creates of one card from two sources (each
+        // re-create cancels the one before; the last stays pending), two denied requests, one expired by three
+        // mismatched approvals, and one pending request past its expiry (planted: the store's clock is the system's)
+        let flood = Card::with_node(0xB0);
+        let mut flood_dzs = Vec::new();
+        let mut flood_code = String::new();
+        for i in 0..13u8 {
+            let (dz, code) = lab.created(lo(10 + i / 7), &flood).await;
+            if i == 0 {
+                flood_code = code;
+            }
+            flood_dzs.push(dz);
+            gap().await;
+        }
+        let flood_live = flood_dzs[12].clone();
+        let mut denied = Vec::new();
+        for n in 0..2u8 {
+            let (dz, _) = lab.created(lo(12), &Card::with_node(0xC0 + n)).await;
+            let (st, body) = ask(
+                &lab.c,
+                lab.addr,
+                post(
+                    &format!("{DEVICE_AUTHORIZATIONS}/{dz}/deny"),
+                    Some(&lab.admin),
+                    &serde_json::json!({"reason": "flood"}),
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(st, 200, "{body}");
+            denied.push(dz);
+            gap().await;
+        }
+        let mismatched = Card::with_node(0xD0);
+        let (expired_dz, _) = lab.created(lo(13), &mismatched).await;
+        let mut wrong = approval_for(&mismatched);
+        wrong["expected_fingerprint"] = serde_json::json!("nvfp1:not-this-card");
+        for _ in 0..3 {
+            let (_, body) = approve(&lab, &expired_dz, &wrong).await;
+            assert_eq!(code(&body), "CON_FINGERPRINT_MISMATCH", "{body}");
+        }
+        assert_eq!(lab.state(&expired_dz), Some(AuthState::Expired));
+        let planted = DeviceAuthorizationId::from_bytes([0xEE; 16])
+            .unwrap()
+            .to_text();
+        lab.held
+            .store()
+            .transact(|e| {
+                let mut a = e.authorization(&denied[0]).unwrap().clone();
+                a.id = planted.clone();
+                a.state = AuthState::Pending;
+                a.created_unix_ms = 0;
+                a.expires_unix_ms = 1;
+                Ok::<_, ()>((vec![Rec::Authorization(a)], ()))
+            })
+            .unwrap();
+        assert_eq!(terminal(&lab).len(), 16);
+        survivors_hold(&lab);
+
+        // DENY: at a ceiling of 6 with 4 per create, admitted creates (fresh nodes and sources, so no batch cancels
+        // anything) prune the oldest 4, 4, then 2, and then nothing
+        lab.held.terminal_ceiling_cap.store(6, Relaxed);
+        lab.held.prune_per_create_cap.store(4, Relaxed);
+        let mut fresh = 0u8;
+        for want in [12usize, 8, 6, 6] {
+            lab.created(lo(30 + fresh), &Card::with_node(0x30 + fresh))
+                .await;
+            fresh += 1;
+            assert_eq!(terminal(&lab).len(), want);
+            survivors_hold(&lab);
+            assert_eq!(lab.state(&flood_live), Some(AuthState::Pending));
+        }
+        // oldest first: the planted one and the first nine cancelled went, the last three cancelled, the denied and
+        // the expired ones stay
+        assert_eq!(lab.state(&planted), None);
+        assert!(flood_dzs[..9].iter().all(|dz| lab.state(dz).is_none()));
+        assert_eq!(
+            terminal(&lab),
+            sorted(&[
+                &flood_dzs[9],
+                &flood_dzs[10],
+                &flood_dzs[11],
+                &denied[0],
+                &denied[1],
+                &expired_dz
+            ])
+        );
+
+        // DENY: past the TTL (24 h after every expiry) under the default ceiling, the next creates prune every
+        // terminal record, still 4 per create
+        lab.held.terminal_ceiling_cap.store(0, Relaxed);
+        lab.held
+            .retention_clock_ms
+            .store(crate::now_unix().1 + 900_000 + DAY + MINUTE, Relaxed);
+        for want in [2usize, 0] {
+            lab.created(lo(30 + fresh), &Card::with_node(0x30 + fresh))
+                .await;
+            fresh += 1;
+            assert_eq!(terminal(&lab).len(), want);
+            survivors_hold(&lab);
+            assert_eq!(lab.state(&flood_live), Some(AuthState::Pending));
+        }
+
+        // DENY: a restart replays the same set (the pruning records included)
+        let before = every(&lab);
+        assert_eq!(before.len(), 3 + 1 + usize::from(fresh));
+        let lab = lab.restart(&d, T0).await;
+        assert_eq!(every(&lab), before);
+        survivors_hold(&lab);
+
+        // DENY: a pruned dz answers get and redeem as one the console never issued
+        let unknown = DeviceAuthorizationId::from_bytes([0xEF; 16])
+            .unwrap()
+            .to_text();
+        let (st, _) = look(&lab, &unknown).await;
+        assert_eq!(st, 404);
+        assert_eq!(look(&lab, &flood_dzs[0]).await, look(&lab, &unknown).await);
+        assert_eq!(look(&lab, &denied[0]).await, look(&lab, &unknown).await);
+        let unknown_redeem = lab.redeem_once(lo(10), &flood, &unknown, &flood_code).await;
+        assert_eq!(unknown_redeem.0, 404);
+        assert_eq!(
+            lab.redeem_once(lo(10), &flood, &flood_dzs[0], &flood_code)
+                .await,
+            unknown_redeem
+        );
+
+        // ALLOW: the approved card redeems, and the live pending card approves and redeems
+        let (st, body) = lab
+            .ask_from(
+                lo(90),
+                post(
+                    &format!("{DEVICE_AUTHORIZATIONS}/{approved_dz}/redeem"),
+                    None,
+                    &approved.redeem(&approved_dz, &approved_code, 1),
+                ),
+            )
+            .await;
+        assert_eq!(st, 200, "{body}");
+        lab.enroll(lo(92), &live, &live_dz, &live_code).await;
+        assert_eq!(lab.state(&redeemed_dz), Some(AuthState::Redeemed));
         lab.server.abort();
     });
 }

@@ -600,6 +600,7 @@ where
             copies: None,
             release: None,
             held_marker: false,
+            dedup: None,
         };
         let answered = match Box::pin(publisher.publish(&req)).await {
             Ok(out) if out.generation == generation => etag,

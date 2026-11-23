@@ -57,7 +57,7 @@ output in place. `cargo test -p nv-stxctl` (`commands::skill_tests::the_skill_in
 - `platform baseline show [--node <node_id>]`: The admitted preset's platform baseline on a node.
 - `platform status`: The NVIDIA platform family's feature state (exit 9 until installed).
 - `plugins import-dir <path>`: Stages a profile bundle directory: its pinned .nvx files (core, role or plugin releases), then the profile; installs nothing.
-- `plugins install <digest> --instance <instance> [--expected-generation <generation>] [--idempotency-key <idempotency_key>] [--wait[=<wait_seconds>]]`: Installs a staged release as a provider instance (an operation to follow with operations show --wait, or --wait here, which polls it until terminal; a limit reached first exits 17).
+- `plugins install <digest> [--instance <instance>] [--expected-generation <generation>] [--idempotency-key <idempotency_key>] [--wait[=<wait_seconds>]]`: Installs a staged release: a provider as the --instance named, a plugin with no --instance (an operation to follow with operations show --wait, or --wait here, which polls it until terminal; a limit reached first exits 17).
 - `plugins installations list [--page-size <page_size>] [--cursor <cursor>]`: The node's plugin and provider installations, one page.
 - `plugins installations remove <installation_id> [--teardown <teardown>] [--idempotency-key <idempotency_key>]`: Removes an installation; its running provider drains (the default) or is cancelled.
 - `plugins installations revoke <installation_id> --reason <text> [--mode <teardown>] [--idempotency-key <idempotency_key>] [--wait[=<wait_seconds>]]`: Revokes an installation with a reason; its running provider drains (the default) or is cancelled; --wait polls its operation until terminal (a limit reached first exits 17).
@@ -279,9 +279,10 @@ output in place. `cargo test -p nv-stxctl` (`commands::skill_tests::the_skill_in
 - `login --username <login> [--password-file <secret_file>] [--password-ssm <ssm_parameter>] [--password-prompt]`: A console administrator's session; the access token goes to the token file (0600). The password comes from exactly one of a 0600 file, the operator host's SSM helper or, only when asked for, a terminal prompt.
 - `logout`: Ends the console session; the token file is removed whatever the answer.
 
-### Local sockets (on the card) (21)
+### Local sockets (on the card) (22)
 
 - `console renew <binding_id> [--recovery] [--socket <socket_path>]`: Renews the card's console credential with a fresh device authorization; --recovery after an MK recovery rotation (root on the card).
+- `console revoke <binding_id> [--socket <socket_path>]`: Revokes the card's console credential, with the console offline too; the card stops dialling it until console renew re-authorizes the binding (root on the card).
 - `console unregister <binding_id> [--socket <socket_path>]`: Removes the card's console binding (root on the card).
 - `core update --artifact <digest> [--socket <socket_path>]`: Plans and queues a core upgrade to a staged core (root on the card).
 - `development disable --reason <text> [--socket <socket_path>]`: Leaves development mode (uid 0 on agent.admin.local only).
@@ -305,7 +306,7 @@ output in place. `cargo test -p nv-stxctl` (`commands::skill_tests::the_skill_in
 
 ### S3 (SigV4 to the node's lb) (32)
 
-- `grant create --endpoint <s3_endpoint> --sni <sni> --ca <path> [--credentials <secret_file>] [--credentials-ssm <ssm_parameter>] --bucket <bucket_name> --release <hex64> [--output <output_json>]`: Creates a destination grant on a bucket (its owner only).
+- `grant create --endpoint <s3_endpoint> --sni <sni> --ca <path> [--credentials <secret_file>] [--credentials-ssm <ssm_parameter>] --bucket <bucket_name> --release <hex64> [--allow-delete] [--output <output_json>]`: Creates a destination grant on a bucket (its owner only); --allow-delete also lets the release's jobs delete.
 - `grant revoke --endpoint <s3_endpoint> --sni <sni> --ca <path> [--credentials <secret_file>] [--credentials-ssm <ssm_parameter>] --bucket <bucket_name> --grant <destination_grant_id>`: Revokes a destination grant.
 - `s3 bucket create <bucket_name> [--object-lock] --endpoint <s3_endpoint> --sni <sni> --ca <path> [--credentials <secret_file>] [--credentials-ssm <ssm_parameter>] [--output <output_json>]`: Creates a bucket, lock-enabled and versioned with --object-lock (the namespace owner only).
 - `s3 bucket delete <bucket_name> --endpoint <s3_endpoint> --sni <sni> --ca <path> [--credentials <secret_file>] [--credentials-ssm <ssm_parameter>] [--output <output_json>]`: Deletes a bucket.

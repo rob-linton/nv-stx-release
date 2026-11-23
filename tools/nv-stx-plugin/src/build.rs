@@ -9,12 +9,21 @@
 //! (SEAM-01, D35) `--target` is required: `aarch64-unknown-linux-gnu` for either profile, and `x86_64-unknown-linux-gnu`
 //! for `--deployment-profile generic-host` only (D35 item 2: both step-9 verifiers key the loader by triple, SEAM-19
 //! 0.16 §3.28.2).
+//!
+//! The archive form (S4.23 T2 P4, the off-card runner's `offcard_build.py plugin-dist`): a project in a `git archive`
+//! tree, which has no `.git`, takes its revision from `--source-revision <40 lowercase hex>`, exactly as
+//! `cargo xtask dist --source-revision`, and the archive root's tracked-files manifest (`.nv-stx-tracked-files`,
+//! SEAM-01 §3.21) stands in for `git ls-files` and `git status`. In a git work tree the flag is refused: HEAD stays
+//! the one source of the revision, and Q3 is unchanged there.
 
 use crate::failure::Failure;
 use nv_stx_build::graph::{Node, forbidden_feature, rustc_matches_pin};
-use nv_stx_build::pipeline::{BuildSpec, Check, Gates, build};
+use nv_stx_build::pipeline::{
+    BuildSpec, Check, Gates, TRACKED_FILES_HEADER, TRACKED_FILES_MANIFEST, build,
+};
 use nv_stx_errors::ErrorKind;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -60,12 +69,20 @@ pub(crate) struct BuildArgs {
     pub(crate) deployment_profile: Option<String>,
     /// `--build-only`: stop after the build (slice 2b); without it `pack` goes on to the package (slice 3, pack.rs).
     pub(crate) build_only: bool,
+    /// `--source-revision`: the archive form's revision (40 lowercase hex), admitted only for a project in no git
+    /// work tree ([`provenance`]); `None` takes git HEAD (Q3).
+    pub(crate) source_revision: Option<String>,
+}
+
+/// A full commit id as `cargo xtask dist --source-revision` and the build record carry it: 40 lowercase hex.
+pub(crate) fn is_revision(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Parses the build half of the `pack --dir` form (pack.rs takes the package flags off first).
 pub(crate) fn parse_build(args: &[String]) -> Result<BuildArgs, String> {
     let (mut dir, mut target, mut kind, mut image, mut jobs) = (None, None, None, None, None);
-    let mut profile = None;
+    let (mut profile, mut revision) = (None, None);
     let (mut build_only, mut offline) = (false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -83,6 +100,7 @@ pub(crate) fn parse_build(args: &[String]) -> Result<BuildArgs, String> {
             "--builder-image" => value(&mut image)?,
             "-j" => value(&mut jobs)?,
             "--deployment-profile" => value(&mut profile)?,
+            "--source-revision" => value(&mut revision)?,
             "--build-only" => build_only = true,
             "--allow-cargo-offline" => offline = true,
             other => return Err(format!("unknown pack --dir argument {other:?}")),
@@ -90,8 +108,22 @@ pub(crate) fn parse_build(args: &[String]) -> Result<BuildArgs, String> {
     }
     // Q6 (SEAM-01, D35): no default target
     let target = target.ok_or("pack --dir needs --target (no default; SEAM-01 §3.22)")?;
+    if let Some(r) = &revision {
+        if !is_revision(r) {
+            return Err(format!(
+                "--source-revision must be a full commit id, 40 lowercase hex characters, not {r:?}"
+            ));
+        }
+        if !build_only {
+            return Err(
+                "--source-revision belongs to the archive build, pack --dir … --build-only"
+                    .to_owned(),
+            );
+        }
+    }
     Ok(BuildArgs {
         build_only,
+        source_revision: revision,
         dir: PathBuf::from(dir.ok_or("pack --dir needs a project directory")?),
         // one of the record's builder kinds (SEAM-01 §3.16): an aarch64 host builds aarch64 natively; an x86_64 host
         // builds x86_64 natively and cross-builds aarch64
@@ -178,6 +210,247 @@ pub(crate) fn check_git(dir: &Path) -> Result<String, Failure> {
     Ok(head)
 }
 
+/// Where the build record's source revision comes from (Q3, SEAM-01 §3.16), and what describes the project's sources
+/// for the post-build dep-info check.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Provenance {
+    /// A git work tree: its clean HEAD ([`check_git`]); `git ls-files` lists the project's sources.
+    Git(String),
+    /// A `git archive` tree without `.git` (the off-card runner's form, as `cargo xtask dist --source-revision`):
+    /// the revision `--source-revision` names, and the project's files the archive root's tracked-files manifest
+    /// lists, relative to the project (the form `git ls-files` gives there).
+    Archive {
+        revision: String,
+        tracked: BTreeSet<String>,
+    },
+}
+
+impl Provenance {
+    /// The build record's `source.revision`.
+    pub(crate) fn revision(&self) -> &str {
+        match self {
+            Provenance::Git(head) => head,
+            Provenance::Archive { revision, .. } => revision,
+        }
+    }
+
+    /// The project's tracked files, relative to the project `root`.
+    fn project_files(&self, root: &Path) -> Result<BTreeSet<String>, Failure> {
+        match self {
+            Provenance::Git(_) => Ok(git(root, &["ls-files", "-z"])
+                .ok_or_else(|| Failure::internal("git ls-files failed"))?
+                .split('\0')
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()),
+            Provenance::Archive { tracked, .. } => Ok(tracked.clone()),
+        }
+    }
+}
+
+/// Q3 with the archive form: decides the source revision of the project at `root` (canonical) that builds in the
+/// cargo `workspace` (canonical; [`lock_root`]).
+/// - In a git work tree: `--source-revision` is refused (HEAD is the one source); the workspace must be in the same
+///   repository and the tree clean ([`check_git`]).
+/// - In no git work tree, without the flag: today's refusal, unchanged (the member rule, then [`check_git`]).
+/// - In no git work tree, with the flag: [`archive_provenance`].
+pub(crate) fn provenance(
+    root: &Path,
+    workspace: &Path,
+    source_revision: Option<&str>,
+) -> Result<Provenance, Failure> {
+    let in_work_tree =
+        git(root, &["rev-parse", "--is-inside-work-tree"]).is_some_and(|s| s.trim() == "true");
+    match source_revision {
+        Some(_) if in_work_tree => Err(Failure::invalid(format!(
+            "--source-revision is refused in a git work tree ({}): its clean HEAD is the build record's source \
+             revision (Q3, SEAM-01 §3.16); the flag describes a `git archive` tree without .git only",
+            root.display()
+        ))),
+        Some(revision) => archive_provenance(root, workspace, revision),
+        None => {
+            // Q3 for a member: the workspace's manifest, lock and pin shape the build, so they must be in the git
+            // repository whose HEAD the record names and whose `git status` check_git reads (a member that is a
+            // repository of its own would leave them undescribed)
+            if workspace != root {
+                let top = git(root, &["rev-parse", "--show-toplevel"])
+                    .and_then(|s| std::fs::canonicalize(s.trim()).ok());
+                if !top.as_ref().is_some_and(|t| workspace.starts_with(t)) {
+                    return Err(Failure::invalid(format!(
+                        "{} builds in the workspace at {}, which is outside its git repository; the build record's \
+                         source revision must describe the workspace's Cargo.toml, Cargo.lock and \
+                         rust-toolchain.toml too: commit the workspace and the member in one repository",
+                        root.display(),
+                        workspace.display()
+                    )));
+                }
+            }
+            check_git(root).map(Provenance::Git)
+        }
+    }
+}
+
+/// The archive form of Q3: the nearest directory at or above `root` holding the runner's tracked-files manifest is
+/// the archive root, and the manifest (the revision's `git ls-tree`) stands in for git:
+/// - the member rule: the workspace is inside the archive, and its `Cargo.toml`, `Cargo.lock` and
+///   `rust-toolchain.toml` and the project's `Cargo.toml` and `nv-stx-plugin.toml` are listed;
+/// - the untracked-file rule of `git status`: every file of the project and the workspace outside `target/` is
+///   listed (an added `src/x.rs` reached by a tracked `mod x;` would be built without being described).
+///
+/// What the archive's listed files hold is the runner's to guarantee (it extracts `git archive <revision>`), exactly
+/// as for `cargo xtask dist --source-revision`.
+fn archive_provenance(
+    root: &Path,
+    workspace: &Path,
+    revision: &str,
+) -> Result<Provenance, Failure> {
+    if !is_revision(revision) {
+        return Err(Failure::invalid(format!(
+            "--source-revision must be 40 lowercase hex characters, not {revision:?}"
+        )));
+    }
+    let Some(archive) = root
+        .ancestors()
+        .find(|d| d.join(TRACKED_FILES_MANIFEST).is_file())
+    else {
+        return Err(Failure::invalid(format!(
+            "{} is in no git work tree and in no `git archive` tree (no {TRACKED_FILES_MANIFEST} at or above it); \
+             --source-revision describes the off-card runner's archive only (SEAM-01 §3.21)",
+            root.display()
+        )));
+    };
+    let path = archive.join(TRACKED_FILES_MANIFEST);
+    let bytes = std::fs::read(&path).map_err(|e| Failure::io(&path, &e))?;
+    let body = bytes
+        .strip_prefix(TRACKED_FILES_HEADER.as_bytes())
+        .and_then(|b| b.strip_prefix(b"\0"))
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .ok_or_else(|| {
+            Failure::invalid(format!(
+                "{}: not a {TRACKED_FILES_HEADER} listing",
+                path.display()
+            ))
+        })?;
+    let listed: BTreeSet<&str> = body.split('\0').filter(|p| !p.is_empty()).collect();
+    if !workspace.starts_with(archive) {
+        return Err(Failure::invalid(format!(
+            "{} builds in the workspace at {}, which is outside its archive {}; the build record's source revision \
+             must describe the workspace's Cargo.toml, Cargo.lock and rust-toolchain.toml too",
+            root.display(),
+            workspace.display(),
+            archive.display()
+        )));
+    }
+    let rel = |p: &Path| -> String {
+        p.strip_prefix(archive)
+            .map(|r| r.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let join = |dir: &Path, f: &str| -> String {
+        let d = rel(dir);
+        if d.is_empty() {
+            f.to_owned()
+        } else {
+            format!("{d}/{f}")
+        }
+    };
+    let required = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml"]
+        .map(|f| join(workspace, f))
+        .into_iter()
+        .chain(["Cargo.toml", "nv-stx-plugin.toml"].map(|f| join(root, f)));
+    for f in required {
+        if !listed.contains(f.as_str()) {
+            return Err(Failure::invalid(format!(
+                "{f} is not in the archive's {TRACKED_FILES_MANIFEST}: the build record's source revision {revision} \
+                 does not describe it"
+            )));
+        }
+    }
+    let mut files = Vec::new();
+    walk_untargeted(workspace, &mut files);
+    if !root.starts_with(workspace) {
+        walk_untargeted(root, &mut files);
+    }
+    // the manifest itself is the runner's listing, never a tracked file (SEAM-01 INV-WS-58)
+    if let Some(first) = files
+        .iter()
+        .map(|p| rel(p))
+        .find(|r| r != TRACKED_FILES_MANIFEST && !listed.contains(r.as_str()))
+    {
+        return Err(Failure::invalid(format!(
+            "{first} is in the archive but not in its {TRACKED_FILES_MANIFEST}: the build record's source revision \
+             {revision} must describe exactly the bytes built"
+        )));
+    }
+    let prefix = rel(root);
+    let tracked = listed
+        .iter()
+        .filter_map(|p| {
+            if prefix.is_empty() {
+                Some(*p)
+            } else {
+                p.strip_prefix(prefix.as_str())?.strip_prefix('/')
+            }
+        })
+        .map(str::to_owned)
+        .collect();
+    Ok(Provenance::Archive {
+        revision: revision.to_owned(),
+        tracked,
+    })
+}
+
+/// Every file (a symlink counts as one, never followed) under `dir`, outside any `target/` directory (the build
+/// output, which `.gitignore`'s `target/` keeps out of a checkout's `git status` too).
+fn walk_untargeted(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let p = e.path();
+        match e.file_type() {
+            Ok(t) if t.is_dir() => {
+                if e.file_name() != "target" {
+                    walk_untargeted(&p, out);
+                }
+            }
+            Ok(_) => out.push(p),
+            Err(_) => {}
+        }
+    }
+}
+
+/// The pipeline's request for the plugin `name` `version` built in `workspace` at `revision`.
+fn build_spec(
+    a: &BuildArgs,
+    name: &str,
+    version: String,
+    workspace: &Path,
+    revision: &str,
+) -> BuildSpec {
+    BuildSpec {
+        root: workspace.to_path_buf(),
+        package: name.to_owned(),
+        version,
+        artifact: name.to_owned(),
+        bin: None,
+        example: None,
+        cdylib: false,
+        target: a.target.clone(),
+        profile: "release".to_owned(),
+        features: vec![],
+        no_default_features: false,
+        jobs: a.jobs.clone(),
+        source_revision: Some(revision.to_owned()),
+        builder_kind: a.builder_kind.clone(),
+        builder_image: a.builder_image.clone(),
+        allow_cargo_offline: a.allow_cargo_offline,
+        // Q2 (SEAM-01): a plugin runs on the node, so its record is `card`; `bluefield` is the absent profile
+        artifact_class: "card".to_owned(),
+        deployment_profile: a.deployment_profile.clone(),
+    }
+}
+
 fn read_toml(path: &Path) -> Result<toml::Value, Failure> {
     let text = std::fs::read_to_string(path).map_err(|e| Failure::io(path, &e))?;
     toml::from_str(&text).map_err(|e| Failure::invalid(format!("{}: {e}", path.display())))
@@ -242,9 +515,47 @@ fn locate_project(dir: &Path, pin: &str) -> Command {
     c
 }
 
+/// The C/C++ source and header extensions a foreign-language worker package carries (CT-WS-26's list).
+const C_CPP_EXTENSIONS: [&str; 8] = ["c", "cc", "cpp", "cxx", "h", "hh", "hpp", "hxx"];
+
+/// The C/C++ sources directly in `dir` and in `dir/src`, as paths relative to `dir`, sorted.
+fn c_cpp_sources(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for sub in ["", "src"] {
+        let Ok(entries) = std::fs::read_dir(dir.join(sub)) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_file()
+                && p.extension()
+                    .is_some_and(|x| C_CPP_EXTENSIONS.contains(&x.to_string_lossy().as_ref()))
+            {
+                out.push(Path::new(sub).join(e.file_name()).display().to_string());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 /// Q4 (SEAM-16): name and version come from `nv-stx-plugin.toml`; `Cargo.toml` must agree.
 pub(crate) fn identity(dir: &Path) -> Result<(String, String), Failure> {
     let (plugin_path, cargo_path) = (dir.join("nv-stx-plugin.toml"), dir.join("Cargo.toml"));
+    // SEAM-16 INV-EXT-10: a plugin worker is a Rust crate built with the public SDK; a C/C++ worker package is refused
+    // by name, before any other input is read (also SEAM-10 INV-FFI-30, CT-FFI-24)
+    if !cargo_path.is_file() {
+        let foreign = c_cpp_sources(dir);
+        if !foreign.is_empty() {
+            return Err(Failure::invalid(format!(
+                "foreign_language_worker: {} is not a Rust crate (no Cargo.toml) and holds C/C++ sources ({}); a \
+                 plugin worker is a Rust crate built with the public SDK, and a C/C++ worker package is refused \
+                 (SEAM-16 INV-EXT-10, SEAM-10 INV-FFI-30)",
+                dir.display(),
+                foreign.join(", ")
+            )));
+        }
+    }
     let (plugin, cargo) = (read_toml(&plugin_path)?, read_toml(&cargo_path)?);
     let name = package_str(&plugin, "name", &plugin_path)?;
     let version = package_str(&plugin, "version", &plugin_path)?;
@@ -697,43 +1008,9 @@ pub(crate) fn run_build(a: &BuildArgs) -> Result<Value, Failure> {
     // WP-D2-01 slice 3: the pipeline builds in the cargo workspace (its lock, pin and `target/`), which is the project
     // itself or, for a nested workspace's member, the workspace root; the plugin's own gates stay on the project
     let workspace = lock_root(&root);
-    // Q3 for a member: the workspace's manifest, lock and pin shape the build, so they must be in the git repository
-    // whose HEAD the record names and whose `git status` check_git reads (a member that is a repository of its own
-    // would leave them undescribed)
-    if workspace != root {
-        let top = git(&root, &["rev-parse", "--show-toplevel"])
-            .and_then(|s| std::fs::canonicalize(s.trim()).ok());
-        if !top.as_ref().is_some_and(|t| workspace.starts_with(t)) {
-            return Err(Failure::invalid(format!(
-                "{} builds in the workspace at {}, which is outside its git repository; the build record's source \
-                 revision must describe the workspace's Cargo.toml, Cargo.lock and rust-toolchain.toml too: commit \
-                 the workspace and the member in one repository",
-                root.display(),
-                workspace.display()
-            )));
-        }
-    }
-    let head = check_git(&root)?;
-    let spec = BuildSpec {
-        root: workspace.clone(),
-        package: name.clone(),
-        version,
-        artifact: name.clone(),
-        bin: None,
-        example: None,
-        target: a.target.clone(),
-        profile: "release".to_owned(),
-        features: vec![],
-        no_default_features: false,
-        jobs: a.jobs.clone(),
-        source_revision: Some(head),
-        builder_kind: a.builder_kind.clone(),
-        builder_image: a.builder_image.clone(),
-        allow_cargo_offline: a.allow_cargo_offline,
-        // Q2 (SEAM-01): a plugin runs on the node, so its record is `card`; `bluefield` is the absent profile
-        artifact_class: "card".to_owned(),
-        deployment_profile: a.deployment_profile.clone(),
-    };
+    // Q3: git HEAD of a clean work tree, or the archive form's --source-revision (provenance)
+    let source = provenance(&root, &workspace, a.source_revision.as_deref())?;
+    let spec = build_spec(a, &name, version, &workspace, source.revision());
     let out = root.join("target/dist").join(&a.target).join(&name);
     if out.exists() {
         std::fs::remove_dir_all(&out).map_err(|e| Failure::io(&out, &e))?;
@@ -748,7 +1025,8 @@ pub(crate) fn run_build(a: &BuildArgs) -> Result<Value, Failure> {
     };
     let built = build(&spec, &mut gates, &out);
     match built {
-        // #294 review R1: every project source the build read is tracked by git (an ignored file passes `git status`)
+        // #294 review R1: every project source the build read is tracked by git (an ignored file passes `git status`),
+        // or, in the archive form, listed in the archive's tracked-files manifest
         Ok(true) => {
             let dep_info = workspace
                 .join("target")
@@ -762,12 +1040,9 @@ pub(crate) fn run_build(a: &BuildArgs) -> Result<Value, Failure> {
                     dep_info.display()
                 ))
             })?;
-            let tracked = git(&root, &["ls-files", "-z"])
-                .ok_or_else(|| Failure::internal("git ls-files failed"))?
-                .split('\0')
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect();
+            let tracked = source.project_files(&root).inspect_err(|_| {
+                std::fs::remove_dir_all(&out).ok();
+            })?;
             let untracked =
                 untracked_inputs(&root, &text, &tracked, &allowed_input_dirs(&root, &gates));
             if let Some(first) = untracked.first() {
@@ -915,6 +1190,182 @@ mod tests {
         std::fs::write(d.join("a.txt"), "2").unwrap();
         assert_eq!(check_git(&d).unwrap_err().kind, ErrorKind::ValidationFailed);
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    const REV: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    /// The archive form's flag (S4.23 T2 P4): only a full lowercase commit id, and only with `--build-only`.
+    #[test]
+    fn a_malformed_source_revision_is_refused() {
+        let base = ["--dir", "/p", "--target", PLUGIN_TARGET, "--build-only"];
+        let with = |r: &str| parse_build(&v(&[&base[..], &["--source-revision", r]].concat()));
+        // ALLOW: 40 lowercase hex; absent stays absent (git HEAD)
+        assert_eq!(with(REV).unwrap().source_revision.as_deref(), Some(REV));
+        assert_eq!(parse_build(&v(&base)).unwrap().source_revision, None);
+        // DENY: short, long, uppercase, non-hex, an abbreviation, a ref name, a trailing newline
+        let bad = [
+            REV[..39].to_owned(),
+            format!("{REV}0"),
+            REV.to_uppercase(),
+            "g123456789abcdef0123456789abcdef01234567".to_owned(),
+            "0123456".to_owned(),
+            "HEAD".to_owned(),
+            format!("{}\n", &REV[..39]),
+        ];
+        for b in &bad {
+            assert!(
+                with(b.as_str()).unwrap_err().contains("40 lowercase hex"),
+                "{b:?}"
+            );
+        }
+        // DENY: the flag belongs to the build-only (archive) form
+        let full = parse_build(&v(&[
+            "--dir",
+            "/p",
+            "--target",
+            PLUGIN_TARGET,
+            "--source-revision",
+            REV,
+        ]))
+        .unwrap_err();
+        assert!(full.contains("--build-only"), "{full}");
+    }
+
+    /// DENY: in a git work tree `--source-revision` is refused, naming Q3, even where an archive manifest is present;
+    /// PRESERVE: the same tree without the flag takes its clean HEAD.
+    #[test]
+    fn source_revision_is_refused_in_a_git_work_tree() {
+        let d = std::fs::canonicalize(tmp("srcrev-git")).unwrap();
+        std::fs::write(d.join("a.txt"), "1").unwrap();
+        std::fs::write(d.join(".gitignore"), ".nv-stx-tracked-files\n").unwrap();
+        std::fs::write(
+            d.join(TRACKED_FILES_MANIFEST),
+            format!("{TRACKED_FILES_HEADER}\0a.txt\0.gitignore\0"),
+        )
+        .unwrap();
+        sh(&d, &["init", "-q"]);
+        sh(&d, &["add", "-A"]);
+        sh(&d, &["commit", "-q", "-m", "x"]);
+        let e = provenance(&d, &d, Some(REV)).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ValidationFailed);
+        assert!(
+            e.detail.contains("Q3") && e.detail.contains("git work tree"),
+            "{e}"
+        );
+        assert_eq!(
+            provenance(&d, &d, None).unwrap(),
+            Provenance::Git(check_git(&d).unwrap())
+        );
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// The archive form (`git archive` of nv-stx, as offcard_build.py plugin-dist extracts it): a member of the
+    /// nested `plugins/` workspace with no `.git` anywhere.
+    fn archive_tree(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let t = std::fs::canonicalize(tmp(tag)).unwrap();
+        let ws = t.join("plugins");
+        let m = ws.join("demo");
+        std::fs::create_dir_all(m.join("src")).unwrap();
+        let files = [
+            "Cargo.toml",
+            "plugins/Cargo.toml",
+            "plugins/Cargo.lock",
+            "plugins/rust-toolchain.toml",
+            "plugins/demo/Cargo.toml",
+            "plugins/demo/nv-stx-plugin.toml",
+            "plugins/demo/src/main.rs",
+        ];
+        for f in files {
+            std::fs::write(t.join(f), "").unwrap();
+        }
+        // build output is no source: target/ is skipped, as `.gitignore`'s target/ keeps it out of `git status`
+        std::fs::create_dir_all(m.join("target/dist")).unwrap();
+        std::fs::write(m.join("target/dist/old"), "x").unwrap();
+        let listing: String = files.iter().map(|f| format!("{f}\0")).collect();
+        std::fs::write(
+            t.join(TRACKED_FILES_MANIFEST),
+            format!("{TRACKED_FILES_HEADER}\0{listing}"),
+        )
+        .unwrap();
+        (t, ws, m)
+    }
+
+    /// ALLOW: an archive member with the flag gets past Q3, its tracked files come from the manifest (relative to the
+    /// project, as `git ls-files` gives them), and the pipeline's BuildSpec carries that revision.
+    #[test]
+    fn the_archive_form_takes_the_source_revision() {
+        let (t, ws, m) = archive_tree("srcrev-archive");
+        let p = provenance(&m, &ws, Some(REV)).unwrap();
+        assert_eq!(p.revision(), REV);
+        let tracked = p.project_files(&m).unwrap();
+        assert_eq!(
+            tracked.into_iter().collect::<Vec<_>>(),
+            v(&["Cargo.toml", "nv-stx-plugin.toml", "src/main.rs"])
+        );
+        let dir = m.to_string_lossy().into_owned();
+        let a = parse_build(&v(&[
+            "--dir",
+            dir.as_str(),
+            "--target",
+            PLUGIN_TARGET,
+            "--build-only",
+            "--source-revision",
+            REV,
+        ]))
+        .unwrap();
+        let spec = build_spec(&a, "demo", "0.1.0".into(), &ws, p.revision());
+        assert_eq!(spec.source_revision.as_deref(), Some(REV));
+        assert_eq!(spec.root, ws);
+        assert_eq!(spec.artifact_class, "card");
+        std::fs::remove_dir_all(&t).ok();
+    }
+
+    /// DENY, each with the ALLOW tree of the test above changed in one place: no flag (today's refusal), a file the
+    /// manifest does not list (untracked), a workspace lockfile the manifest does not list, no manifest at all, a
+    /// manifest of another format, and a workspace outside the archive.
+    #[test]
+    fn the_archive_form_refuses_what_its_manifest_does_not_describe() {
+        let (t, ws, m) = archive_tree("srcrev-deny");
+        // DENY: no git and no flag: the refusal of today, unchanged
+        let e = provenance(&m, &ws, None).unwrap_err();
+        assert!(e.detail.contains("outside its git repository"), "{e}");
+        assert!(
+            check_git(&m).unwrap_err().detail.contains("git init"),
+            "standalone: today's refusal"
+        );
+        // DENY: an untracked source (an added file a tracked `mod x;` could reach), in the project and the workspace
+        for extra in [m.join("src/extra.rs"), ws.join("stray.toml")] {
+            std::fs::write(&extra, "").unwrap();
+            let e = provenance(&m, &ws, Some(REV)).unwrap_err();
+            assert!(e.detail.contains("not in its .nv-stx-tracked-files"), "{e}");
+            std::fs::remove_file(&extra).unwrap();
+        }
+        provenance(&m, &ws, Some(REV)).expect("PRESERVE: the extra files removed");
+        let manifest = t.join(TRACKED_FILES_MANIFEST);
+        let good = std::fs::read_to_string(&manifest).unwrap();
+        // DENY: the workspace lockfile is not listed
+        std::fs::write(&manifest, good.replace("plugins/Cargo.lock\0", "")).unwrap();
+        std::fs::remove_file(ws.join("Cargo.lock")).unwrap();
+        let e = provenance(&m, &ws, Some(REV)).unwrap_err();
+        assert!(e.detail.contains("plugins/Cargo.lock is not in"), "{e}");
+        std::fs::write(ws.join("Cargo.lock"), "").unwrap();
+        // DENY: another format's header
+        std::fs::write(&manifest, good.replace(TRACKED_FILES_HEADER, "other/1")).unwrap();
+        let e = provenance(&m, &ws, Some(REV)).unwrap_err();
+        assert!(e.detail.contains("not a nv-stx-tracked-files/1"), "{e}");
+        // DENY: no manifest: the flag is for the runner's archive only
+        std::fs::remove_file(&manifest).unwrap();
+        let e = provenance(&m, &ws, Some(REV)).unwrap_err();
+        assert!(e.detail.contains("no git work tree"), "{e}");
+        // DENY: the nearest manifest is the member's, so the workspace (its lock and pin) is outside the archive
+        std::fs::write(
+            m.join(TRACKED_FILES_MANIFEST),
+            format!("{TRACKED_FILES_HEADER}\0Cargo.toml\0nv-stx-plugin.toml\0src/main.rs\0"),
+        )
+        .unwrap();
+        let e = provenance(&m, &ws, Some(REV)).unwrap_err();
+        assert!(e.detail.contains("outside its archive"), "{e}");
+        std::fs::remove_dir_all(&t).ok();
     }
 
     #[test]

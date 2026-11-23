@@ -19,9 +19,10 @@ pub mod limiter;
 pub mod password;
 
 use core::fmt;
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use nv_stx_types::generation::CredentialGeneration;
@@ -43,6 +44,24 @@ pub use password::{
 /// `HASH_PERMITS` × the policy's `m` however many authenticators the process holds. Hashes outside a login (an
 /// authenticator's dummy verifier at construction, account create, bootstrap consume) take no permit.
 pub const HASH_PERMITS: usize = 2;
+
+/// How long before a request's deadline its wait for a hash permit ends (CT-AUZ-04 follow-up): the time left for the
+/// one Argon2id computation (~0.35 s on a contended x86 builder at `PasswordPolicy::DEFAULT`) and the answer after it,
+/// so that a login the queue cannot serve in time is answered by the request deadline instead of dropped at it.
+pub const PERMIT_DEADLINE_MARGIN: Duration = Duration::from_secs(2);
+
+/// The permit deadline of a request whose own deadline is `request_deadline`: [`PERMIT_DEADLINE_MARGIN`] before it.
+///
+/// `request_deadline` must be the server's own deadline for the request (its accept instant plus its fixed request
+/// deadline), never a value derived from anything the client sends (a header, a body field, a timeout hint): a client
+/// that could move it could hold a queue place longer or skip the queue's refusal.
+#[must_use]
+pub fn permit_deadline(request_deadline: Instant) -> Instant {
+    // `checked_sub` fails only within the margin of the clock's origin, where the deadline itself is the bound left
+    request_deadline
+        .checked_sub(PERMIT_DEADLINE_MARGIN)
+        .unwrap_or(request_deadline)
+}
 /// New-password length bounds in bytes, UTF-8 (SEAM-14 §3.4).
 pub const PASSWORD_LEN: core::ops::RangeInclusive<usize> = 15..=256;
 
@@ -260,6 +279,10 @@ pub struct HashPoolStats {
     pub waiting: u64,
     /// The most permits ever held at once (never above [`HASH_PERMITS`]).
     pub peak_in_flight: u64,
+    /// Permits ever taken: one per attempt served, never one for an attempt whose deadline passed.
+    pub taken: u64,
+    /// Waits that ended at their deadline with no permit (each left the queue).
+    pub timed_out: u64,
 }
 
 struct PermitState {
@@ -269,12 +292,45 @@ struct PermitState {
     /// Every attempt waiting for a permit (counters only).
     waiting: usize,
     peak: usize,
+    /// The next local-socket ticket to hand out, and the oldest local-socket ticket not yet served nor abandoned: the
+    /// local queue is `local_served..local_next` less `local_abandoned`, its length `local_waiting`.
+    local_next: u64,
+    local_served: u64,
+    /// Local-socket tickets above `local_served` whose wait ended at its deadline. The head never rests on one: it
+    /// skips them as it advances, so an abandoned place never wedges the queue behind it.
+    local_abandoned: BTreeSet<u64>,
+    /// The same three for remote attempts.
+    remote_next: u64,
+    remote_served: u64,
+    remote_abandoned: BTreeSet<u64>,
+    /// Counters only: permits taken, and waits that ended at their deadline.
+    taken: u64,
+    timed_out: u64,
+}
+
+/// Moves a queue's head past the abandoned tickets it now rests on, dropping them from the set.
+fn skip_abandoned(served: &mut u64, abandoned: &mut BTreeSet<u64>) {
+    while abandoned.remove(served) {
+        *served += 1;
+    }
 }
 
 /// The [`HASH_PERMITS`] hash permits (SEAM-14 §3.5.1 "Hash permits"). [`HashPermitPool::process`] is the one pool
 /// every [`LocalAccountAuthenticator::new`] in the process shares (the node realm's and the product realm's logins
 /// alike), so their Argon2id computations together never exceed [`HASH_PERMITS`]; local-socket attempts are served
 /// first across the whole pool.
+///
+/// Within each channel the pool is first come, first served: every attempt draws a ticket on arrival and takes a
+/// permit only when its ticket is the oldest unserved one of its channel (and, for a remote attempt, no local-socket
+/// attempt waits). A freed permit therefore goes to the longest waiter, never to a caller that arrives after it,
+/// such as the releasing thread coming straight back for its next attempt (CT-AUZ-04: without the order two looping
+/// callers kept both permits and two others waited the whole run). An attempt waits behind at most the attempts
+/// queued before it, so its wait is bounded by the queue ahead of it times one computation per permit.
+///
+/// A wait may carry a deadline (CT-AUZ-04 follow-up: the request's deadline less [`PERMIT_DEADLINE_MARGIN`]). A
+/// waiter still unserved at its deadline leaves the queue: it takes no permit, its ticket is marked abandoned and the
+/// head skips it, so the attempts behind it move up a place and the next live ticket is served by the next freed
+/// permit, with no extra wait.
 pub struct HashPermitPool {
     state: Mutex<PermitState>,
     freed: Condvar,
@@ -308,6 +364,14 @@ impl HashPermitPool {
                 local_waiting: 0,
                 waiting: 0,
                 peak: 0,
+                local_next: 0,
+                local_served: 0,
+                local_abandoned: BTreeSet::new(),
+                remote_next: 0,
+                remote_served: 0,
+                remote_abandoned: BTreeSet::new(),
+                taken: 0,
+                timed_out: 0,
             }),
             freed: Condvar::new(),
         }
@@ -329,16 +393,24 @@ impl HashPermitPool {
             in_flight: s.in_flight as u64,
             waiting: s.waiting as u64,
             peak_in_flight: s.peak as u64,
+            taken: s.taken,
+            timed_out: s.timed_out,
         }
     }
 }
 
-/// Whether an attempt may take a hash permit now. A local-socket attempt (already counted in `local_waiting` while it
-/// waits) takes any free permit; a remote one also waits while any local-socket attempt waits.
-const fn may_take(s: &PermitState, local: bool) -> bool {
+/// Whether the attempt holding `ticket` may take a hash permit now: a permit is free and the ticket is the oldest
+/// unserved one of its channel. A local-socket attempt (already counted in `local_waiting` while it waits) needs
+/// nothing more; a remote one also waits while any local-socket attempt waits.
+const fn may_take(s: &PermitState, local: bool, ticket: u64) -> bool {
     // SEAM-14 INV-AUZ-02: local-socket attempts are served before any queued remote attempt, so a remote flood delays
     // a break-glass login by at most one hash computation (§3.5.1 "Hash permits")
-    s.in_flight < HASH_PERMITS && (local || s.local_waiting == 0)
+    s.in_flight < HASH_PERMITS
+        && if local {
+            ticket == s.local_served
+        } else {
+            s.local_waiting == 0 && ticket == s.remote_served
+        }
 }
 
 struct PermitGuard<'a>(&'a HashPermitPool);
@@ -350,41 +422,127 @@ impl Drop for PermitGuard<'_> {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // runs on unwind too, so a holder that panics frees its permit and the next ticket in line is served
         s.in_flight -= 1;
-        // local and remote waiters wait on different conditions, so wake them all to re-check
+        // waiters wait on different conditions (channel, ticket), so wake them all; only the oldest ticket of the
+        // served channel can take the permit
         self.0.freed.notify_all();
     }
 }
 
 impl HashPermitPool {
+    /// Waits, first come first served within `channel`, for a permit, with no deadline.
     fn acquire(&self, peak: &AtomicU64, channel: LoginChannel) -> PermitGuard<'_> {
-        let mut s = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let local = channel == LoginChannel::LocalSocket;
-        if local {
-            s.local_waiting += 1;
-        }
-        s.waiting += 1;
-        while !may_take(&s, local) {
+        let (mut s, ticket) = self.enqueue(local);
+        // Nothing in this loop unwinds (the wait's poison is taken over, `may_take` cannot panic), so a queued ticket
+        // is always served: a waiter never leaves its place empty and wedges the queue behind it
+        while !may_take(&s, local, ticket) {
             s = self
                 .freed
                 .wait(s)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
-        if local {
-            s.local_waiting -= 1;
+        self.take(s, local, peak)
+    }
+
+    /// [`acquire`](Self::acquire), but the wait ends at `deadline`: `None` if no permit was taken by then.
+    ///
+    /// A deadline already passed takes no ticket and answers at once. A waiter whose deadline passes leaves the queue
+    /// (its ticket abandoned, the counters adjusted, the others woken) under the same lock a release takes, so a permit
+    /// freed at the instant the deadline fires is either taken by this waiter (re-checked first) or left for the next
+    /// ticket, never lost: only a take moves `in_flight` up.
+    fn acquire_until(
+        &self,
+        peak: &AtomicU64,
+        channel: LoginChannel,
+        deadline: Instant,
+    ) -> Option<PermitGuard<'_>> {
+        if Instant::now() >= deadline {
+            return None;
         }
-        s.waiting -= 1;
-        s.in_flight += 1;
-        s.peak = s.peak.max(s.in_flight);
-        if local && s.local_waiting == 0 && s.in_flight < HASH_PERMITS {
-            // remote waiters held back by this attempt may have gone back to sleep while a permit is still free
+        let local = channel == LoginChannel::LocalSocket;
+        let (mut s, ticket) = self.enqueue(local);
+        // As in `acquire`, nothing here unwinds: the ticket is either served or abandoned, never left in the queue
+        loop {
+            if may_take(&s, local, ticket) {
+                return Some(self.take(s, local, peak));
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                self.abandon(&mut s, local, ticket);
+                return None;
+            }
+            s = match self.freed.wait_timeout(s, left) {
+                Ok((s, _)) => s,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
+    }
+
+    /// Draws this attempt's ticket in its channel's queue and counts it waiting.
+    fn enqueue(&self, local: bool) -> (std::sync::MutexGuard<'_, PermitState>, u64) {
+        let mut s = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // first come, first served within the channel: the ticket is this attempt's place in its queue, and a caller
+        // arriving later (the releasing thread back for its next attempt included) queues behind it
+        let ticket = if local {
+            s.local_waiting += 1;
+            s.local_next += 1;
+            s.local_next - 1
+        } else {
+            s.remote_next += 1;
+            s.remote_next - 1
+        };
+        s.waiting += 1;
+        (s, ticket)
+    }
+
+    /// Takes a permit for the head ticket of its channel (the caller checked `may_take`), and moves the head on.
+    fn take(
+        &self,
+        mut s: std::sync::MutexGuard<'_, PermitState>,
+        local: bool,
+        peak: &AtomicU64,
+    ) -> PermitGuard<'_> {
+        let st = &mut *s;
+        if local {
+            st.local_waiting -= 1;
+            st.local_served += 1;
+            skip_abandoned(&mut st.local_served, &mut st.local_abandoned);
+        } else {
+            st.remote_served += 1;
+            skip_abandoned(&mut st.remote_served, &mut st.remote_abandoned);
+        }
+        st.waiting -= 1;
+        st.in_flight += 1;
+        st.taken += 1;
+        st.peak = st.peak.max(st.in_flight);
+        if st.waiting > 0 && st.in_flight < HASH_PERMITS {
+            // the next ticket in line (or the remote queue this local attempt held back) may have re-checked before
+            // this take and gone back to sleep while a permit is still free
             self.freed.notify_all();
         }
-        peak.fetch_max(s.in_flight as u64, Ordering::Relaxed);
+        peak.fetch_max(st.in_flight as u64, Ordering::Relaxed);
         PermitGuard(self)
+    }
+
+    /// Takes `ticket` out of its queue at its deadline: it is marked abandoned (or, at the head, skipped at once), the
+    /// waiting counts drop, and every waiter re-checks, since the head or the local-before-remote rule may have moved.
+    fn abandon(&self, s: &mut PermitState, local: bool, ticket: u64) {
+        if local {
+            s.local_waiting -= 1;
+            s.local_abandoned.insert(ticket);
+            skip_abandoned(&mut s.local_served, &mut s.local_abandoned);
+        } else {
+            s.remote_abandoned.insert(ticket);
+            skip_abandoned(&mut s.remote_served, &mut s.remote_abandoned);
+        }
+        s.waiting -= 1;
+        s.timed_out += 1;
+        self.freed.notify_all();
     }
 }
 
@@ -495,6 +653,7 @@ impl<S: LocalCredentialStore> LocalAccountAuthenticator<S> {
     ///
     /// The wait for a permit has no deadline of its own: the broker calls this only within the SEAM-12 `PreAuthGate`
     /// budget (`ADM_PREAUTH_BUDGET`, SEAM-21), which bounds both the queue and its wait (§3.4, §3.5.1 "Hash permits").
+    /// A host serving a request under a deadline calls [`verify_by`](Self::verify_by) instead.
     ///
     /// # Errors
     /// [`AuthError::LoginFailed`]; [`AuthError::DependencyUnavailable`] when the credential lookup itself fails (before
@@ -507,6 +666,40 @@ impl<S: LocalCredentialStore> LocalAccountAuthenticator<S> {
     ) -> Result<LocalVerified, AuthError> {
         let _permit = self.permits.acquire(&self.peak, LoginChannel::Remote);
         self.verify_held(realm, login, secret)
+    }
+
+    /// [`verify`](Self::verify) whose wait for a hash permit ends at `permit_by` (CT-AUZ-04 follow-up).
+    ///
+    /// `permit_by` is [`permit_deadline`] of the server's own request deadline, never anything the client sends. An
+    /// attempt not served by then is [`deadline_refusal`](Self::deadline_refusal): it leaves the queue, and looks up,
+    /// computes and records nothing, so the answer is the same whatever the login and password.
+    ///
+    /// # Errors
+    /// As [`verify`](Self::verify), plus the deadline refusal.
+    pub fn verify_by(
+        &self,
+        realm: RealmId,
+        login: &LoginName,
+        secret: &SecretBytes,
+        permit_by: Instant,
+    ) -> Result<LocalVerified, AuthError> {
+        let Some(_permit) = self
+            .permits
+            .acquire_until(&self.peak, LoginChannel::Remote, permit_by)
+        else {
+            return Err(Self::deadline_refusal());
+        };
+        self.verify_held(realm, login, secret)
+    }
+
+    /// The answer to an attempt whose hash-permit wait reached its deadline: `AUZ_DEPENDENCY_UNAVAILABLE` (SEAM-14 §6;
+    /// SEAM-20 kind `dependency_unavailable`, retry `backoff`, effect `none`, HTTP 503). The authenticator's hash
+    /// capacity is the dependency that was not available in time; nothing was looked up, computed or counted, so a
+    /// retry is safe and the answer names no account (INV-AUZ-41). It is not `AUZ_RATE_LIMITED`, the per-account
+    /// throttle's answer, which a host audits as `mgt.session.login_throttled`.
+    #[must_use]
+    pub const fn deadline_refusal() -> AuthError {
+        AuthError::DependencyUnavailable
     }
 
     /// One login in the SEAM-14 §3.5.1 order: the throttle, then one hash permit (a local-socket attempt first), then
@@ -533,6 +726,49 @@ impl<S: LocalCredentialStore> LocalAccountAuthenticator<S> {
         secret: &SecretBytes,
         now: &dyn Fn() -> Instant,
     ) -> LoginOutcome {
+        self.login_until(limiter, attempt, realm, login, secret, now, None)
+    }
+
+    /// [`login`](Self::login) whose wait for a hash permit ends at `permit_by` (CT-AUZ-04 follow-up), so a request the
+    /// queue cannot serve in time is answered by its deadline instead of being dropped at it.
+    ///
+    /// - `permit_by` is [`permit_deadline`] of the server's own request deadline (its accept instant plus its fixed
+    ///   request deadline), never a value taken from a header, a body field or anything else the client sends.
+    /// - An attempt whose `permit_by` has passed on arrival, or passes while it waits, is
+    ///   [`deadline_refusal`](Self::deadline_refusal): no lookup, no computation, nothing counted or reset in the
+    ///   throttle, and no queue place kept. The answer is the same for every login and password (INV-AUZ-41), checked
+    ///   before the throttle so a throttled name answers alike.
+    /// - `permit_by` is read on the real monotonic clock, which the permit wait uses; `now` stays the throttle's.
+    /// - Otherwise exactly [`login`](Self::login).
+    #[allow(clippy::too_many_arguments)] // `login`'s arguments plus the deadline
+    pub fn login_by(
+        &self,
+        limiter: &AttemptLimiter,
+        attempt: &Attempt<'_>,
+        realm: RealmId,
+        login: &LoginName,
+        secret: &SecretBytes,
+        now: &dyn Fn() -> Instant,
+        permit_by: Instant,
+    ) -> LoginOutcome {
+        self.login_until(limiter, attempt, realm, login, secret, now, Some(permit_by))
+    }
+
+    #[allow(clippy::too_many_arguments)] // `login_by`'s, the deadline optional
+    fn login_until(
+        &self,
+        limiter: &AttemptLimiter,
+        attempt: &Attempt<'_>,
+        realm: RealmId,
+        login: &LoginName,
+        secret: &SecretBytes,
+        now: &dyn Fn() -> Instant,
+        permit_by: Option<Instant>,
+    ) -> LoginOutcome {
+        let refused = || LoginOutcome {
+            result: Err(Self::deadline_refusal()),
+            audit: Vec::new(),
+        };
         // SEAM-14 INV-AUZ-41: the throttle key is the account being verified, never a caller's choice (§3.5.1)
         let bound = matches!(attempt.subject(), Subject::Account(k)
             if k.authority == self.store.store_scope()
@@ -545,6 +781,10 @@ impl<S: LocalCredentialStore> LocalAccountAuthenticator<S> {
                 audit: Vec::new(),
             };
         }
+        // SEAM-14 INV-AUZ-41: a request out of time is one answer for every name, throttled or not, with nothing done
+        if permit_by.is_some_and(|by| Instant::now() >= by) {
+            return refused();
+        }
         // SEAM-14 INV-AUZ-41: the throttle is checked before a hash permit is taken (§3.5.1 "Hash permits")
         if let Err(t) = limiter.check(attempt, now()) {
             return LoginOutcome {
@@ -552,7 +792,17 @@ impl<S: LocalCredentialStore> LocalAccountAuthenticator<S> {
                 audit: Vec::new(),
             };
         }
-        let permit = self.permits.acquire(&self.peak, attempt.channel());
+        let permit = match permit_by {
+            None => self.permits.acquire(&self.peak, attempt.channel()),
+            Some(by) => match self
+                .permits
+                .acquire_until(&self.peak, attempt.channel(), by)
+            {
+                Some(p) => p,
+                // left the queue at its deadline: nothing looked up, computed or recorded in the throttle
+                None => return refused(),
+            },
+        };
         // SEAM-14 INV-AUZ-41: checked again under the permit, so attempts that queued together cannot all pass the
         // first check before any failure is recorded (nv-stx7's review B1 of #558)
         if let Err(t) = limiter.check(attempt, now()) {
@@ -656,21 +906,456 @@ mod tests {
     /// behaviour; this pins the rule itself).
     #[test]
     fn a_waiting_local_attempt_holds_back_remote_ones_never_the_reverse() {
-        let st = |in_flight, local_waiting| PermitState {
+        // every queue's head is ticket 0 (the oldest unserved), and the local queue holds `local_waiting` tickets
+        let st = |in_flight, local_waiting: usize| PermitState {
             in_flight,
             local_waiting,
             waiting: local_waiting,
             peak: in_flight,
+            local_next: local_waiting as u64,
+            local_served: 0,
+            local_abandoned: BTreeSet::new(),
+            remote_next: 1,
+            remote_served: 0,
+            remote_abandoned: BTreeSet::new(),
+            taken: 0,
+            timed_out: 0,
         };
         // DENY: a free permit while a local-socket attempt waits is not for a remote attempt
-        assert!(!may_take(&st(1, 1), false));
+        assert!(!may_take(&st(1, 1), false, 0));
         // PRESERVE: it is for the local one; and with no local waiter, remote takes a free permit
-        assert!(may_take(&st(1, 1), true));
-        assert!(may_take(&st(1, 0), false));
-        assert!(may_take(&st(0, 0), false));
+        assert!(may_take(&st(1, 1), true, 0));
+        assert!(may_take(&st(1, 0), false, 0));
+        assert!(may_take(&st(0, 0), false, 0));
         // nobody exceeds the two permits
-        assert!(!may_take(&st(HASH_PERMITS, 0), false));
-        assert!(!may_take(&st(HASH_PERMITS, 1), true));
+        assert!(!may_take(&st(HASH_PERMITS, 0), false, 0));
+        assert!(!may_take(&st(HASH_PERMITS, 1), true, 0));
+        // first come, first served: a free permit is the oldest ticket's, never a later one's, in either channel
+        assert!(!may_take(&st(1, 2), true, 1));
+        assert!(!may_take(&st(1, 0), false, 1));
+    }
+
+    /// Polls `cond` every millisecond for up to 10 s.
+    fn wait_until(what: &str, cond: impl Fn() -> bool) {
+        let until = Instant::now() + std::time::Duration::from_secs(10);
+        while !cond() {
+            assert!(Instant::now() < until, "timed out waiting until {what}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// CT-AUZ-04 (the starvation fix, SEAM-14 §3.5.1 "Hash permits"). DENY: a caller that asks again right after
+    /// releasing its permit (the step that starved two of four callers for 30 s, ~6.5 µs on x86 against ~118 µs for
+    /// a woken waiter) does not take the permit it freed ahead of an older waiter: the waiter is served first.
+    #[test]
+    fn a_caller_back_right_after_its_release_queues_behind_an_older_waiter() {
+        use std::sync::mpsc;
+        let pool = Arc::new(HashPermitPool::new());
+        let peak = Arc::new(AtomicU64::new(0));
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let _held = pool.acquire(&peak, LoginChannel::Remote);
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let releaser = {
+            let (pool, peak, order) = (Arc::clone(&pool), Arc::clone(&peak), Arc::clone(&order));
+            std::thread::spawn(move || {
+                let first = pool.acquire(&peak, LoginChannel::Remote);
+                ready_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                drop(first);
+                let _again = pool.acquire(&peak, LoginChannel::Remote);
+                order.lock().unwrap().push("releaser");
+            })
+        };
+        ready_rx.recv().unwrap();
+        let waiter = {
+            let (pool, peak, order) = (Arc::clone(&pool), Arc::clone(&peak), Arc::clone(&order));
+            std::thread::spawn(move || {
+                let _p = pool.acquire(&peak, LoginChannel::Remote);
+                order.lock().unwrap().push("waiter");
+            })
+        };
+        wait_until("the waiter queues", || pool.stats().waiting == 1);
+        go_tx.send(()).unwrap();
+        waiter.join().unwrap();
+        releaser.join().unwrap();
+        assert_eq!(*order.lock().unwrap(), ["waiter", "releaser"]);
+    }
+
+    /// CT-AUZ-04 (the starvation fix). ALLOW: an uncontended attempt takes a permit at once, and under contention
+    /// from 8 callers the pool still never holds more than [`HASH_PERMITS`], uses both, and serves every attempt.
+    /// (Deadline follow-up) Beside them 4 more callers wait with a 300 µs deadline each time, so abandoned tickets sit
+    /// in both queues throughout: the cap still holds, every attempt of the 8 is still served, and every permit taken
+    /// is an attempt served (`taken` = served; a timed-out wait takes none).
+    #[test]
+    fn fifo_keeps_the_cap_and_an_uncontended_attempt_takes_a_permit_at_once() {
+        let pool = Arc::new(HashPermitPool::new());
+        let peak = Arc::new(AtomicU64::new(0));
+        {
+            let _p = pool.acquire(&peak, LoginChannel::Remote);
+            assert_eq!(
+                pool.stats(),
+                HashPoolStats {
+                    in_flight: 1,
+                    waiting: 0,
+                    peak_in_flight: 1,
+                    taken: 1,
+                    timed_out: 0,
+                }
+            );
+        }
+        let now = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let most = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let served = Arc::new(AtomicU64::new(0));
+        let hurried_served = Arc::new(AtomicU64::new(0));
+        let hurried_out = Arc::new(AtomicU64::new(0));
+        let callers: Vec<_> = (0..12)
+            .map(|i| {
+                let (pool, peak, now, most, served, hurried_served, hurried_out) = (
+                    Arc::clone(&pool),
+                    Arc::clone(&peak),
+                    Arc::clone(&now),
+                    Arc::clone(&most),
+                    Arc::clone(&served),
+                    Arc::clone(&hurried_served),
+                    Arc::clone(&hurried_out),
+                );
+                std::thread::spawn(move || {
+                    // one caller in four asks over the local socket, so both queues and their order are exercised
+                    let channel = if i % 4 == 0 {
+                        LoginChannel::LocalSocket
+                    } else {
+                        LoginChannel::Remote
+                    };
+                    for _ in 0..100 {
+                        let _p = if i < 8 {
+                            pool.acquire(&peak, channel)
+                        } else {
+                            let by = Instant::now() + std::time::Duration::from_micros(300);
+                            let Some(p) = pool.acquire_until(&peak, channel, by) else {
+                                hurried_out.fetch_add(1, Ordering::SeqCst);
+                                continue;
+                            };
+                            hurried_served.fetch_add(1, Ordering::SeqCst);
+                            p
+                        };
+                        let n = now.fetch_add(1, Ordering::SeqCst) + 1;
+                        most.fetch_max(n, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_micros(200));
+                        now.fetch_sub(1, Ordering::SeqCst);
+                        if i < 8 {
+                            served.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for c in callers {
+            c.join().unwrap();
+        }
+        let (hs, ho) = (
+            hurried_served.load(Ordering::SeqCst),
+            hurried_out.load(Ordering::SeqCst),
+        );
+        assert_eq!(served.load(Ordering::SeqCst), 800);
+        assert_eq!(hs + ho, 400);
+        assert_eq!(most.load(Ordering::SeqCst), HASH_PERMITS);
+        let end = pool.stats();
+        assert_eq!(
+            (end.in_flight, end.waiting, end.peak_in_flight, end.taken),
+            (0, 0, HASH_PERMITS as u64, 1 + 800 + hs),
+            "{end:?}"
+        );
+        // a deadline already passed on arrival is refused without queueing, so not every refusal left the queue
+        assert!(end.timed_out <= ho, "{end:?}");
+        // the queues are empty and hold no abandoned ticket: every one was skipped as its head passed
+        let s = pool.state.lock().unwrap();
+        assert!(s.local_abandoned.is_empty() && s.remote_abandoned.is_empty());
+        assert_eq!(
+            (s.local_served, s.remote_served),
+            (s.local_next, s.remote_next)
+        );
+    }
+
+    /// Holds both permits on two threads until `release` sends one `()` per holder; returns their handles.
+    fn hold_both(
+        pool: &Arc<HashPermitPool>,
+        peak: &Arc<AtomicU64>,
+    ) -> (
+        Vec<std::thread::JoinHandle<()>>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let rx = Arc::new(Mutex::new(rx));
+        let holders = (0..HASH_PERMITS)
+            .map(|_| {
+                let (pool, peak, rx) = (Arc::clone(pool), Arc::clone(peak), Arc::clone(&rx));
+                std::thread::spawn(move || {
+                    let _p = pool.acquire(&peak, LoginChannel::Remote);
+                    rx.lock().unwrap().recv().unwrap();
+                })
+            })
+            .collect();
+        wait_until("both permits are held", || {
+            pool.stats().in_flight == HASH_PERMITS as u64
+        });
+        (holders, tx)
+    }
+
+    /// CT-AUZ-04 deadline follow-up. DENY: a waiter whose deadline passes gets no permit, at (not before) its deadline,
+    /// and leaves the queue (waiting 0, `timed_out` 1, no permit taken). PRESERVE: the queue behind it is not wedged:
+    /// the waiter queued after it takes the next freed permit, and the pool ends with both permits free.
+    #[test]
+    fn a_waiter_past_its_deadline_leaves_the_queue_and_the_next_is_served() {
+        let pool = Arc::new(HashPermitPool::new());
+        let peak = Arc::new(AtomicU64::new(0));
+        let (holders, release) = hold_both(&pool, &peak);
+        let late = {
+            let (pool, peak) = (Arc::clone(&pool), Arc::clone(&peak));
+            std::thread::spawn(move || {
+                let asked = Instant::now();
+                let by = asked + std::time::Duration::from_secs(1);
+                let got = pool
+                    .acquire_until(&peak, LoginChannel::Remote, by)
+                    .is_some();
+                (got, Instant::now() >= by)
+            })
+        };
+        wait_until("the late waiter queues", || pool.stats().waiting == 1);
+        let next = {
+            let (pool, peak) = (Arc::clone(&pool), Arc::clone(&peak));
+            std::thread::spawn(move || drop(pool.acquire(&peak, LoginChannel::Remote)))
+        };
+        wait_until("the next waiter queues", || pool.stats().waiting == 2);
+        assert_eq!(late.join().unwrap(), (false, true));
+        let after = pool.stats();
+        assert_eq!((after.waiting, after.timed_out, after.taken), (1, 1, 2));
+        release.send(()).unwrap();
+        next.join().unwrap();
+        release.send(()).unwrap();
+        for h in holders {
+            h.join().unwrap();
+        }
+        let end = pool.stats();
+        assert_eq!(
+            (end.in_flight, end.waiting, end.taken, end.timed_out),
+            (0, 0, 3, 1)
+        );
+    }
+
+    /// CT-AUZ-04 deadline follow-up (XO). After N waiters time out in a queue, the next live waiter is the queue's
+    /// head before any permit is freed (no extra wait: the first freed permit is its), and abandoned tickets never take
+    /// a permit: `taken` counts only served attempts. FIFO holds with abandoned tickets between live ones, in both
+    /// channels, and a timed-out local-socket waiter stops holding remote attempts back.
+    #[test]
+    fn abandoned_tickets_never_take_a_permit_and_fifo_holds_around_them() {
+        const N: u64 = 5;
+        let pool = Arc::new(HashPermitPool::new());
+        let peak = Arc::new(AtomicU64::new(0));
+        let (holders, release) = hold_both(&pool, &peak);
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut live = Vec::new();
+        // queue, in order: W1, N timing-out remote waiters, a timing-out local one, W2, more timing-out, W3
+        let short = || Instant::now() + std::time::Duration::from_secs(1);
+        let mut queued = 0;
+        let enqueue_live = |name: &'static str, live: &mut Vec<_>, queued: &mut u64| {
+            let (p, pk, o) = (Arc::clone(&pool), Arc::clone(&peak), Arc::clone(&order));
+            live.push(std::thread::spawn(move || {
+                let _p = p.acquire(&pk, LoginChannel::Remote);
+                o.lock().unwrap().push(name);
+            }));
+            *queued += 1;
+            let q = *queued;
+            wait_until("a live waiter queues", || pool.stats().waiting == q);
+        };
+        let mut timing_out = Vec::new();
+        let enqueue_hurried = |channel, timing_out: &mut Vec<_>, queued: &mut u64| {
+            let (p, pk) = (Arc::clone(&pool), Arc::clone(&peak));
+            let by = short();
+            timing_out.push(std::thread::spawn(move || {
+                p.acquire_until(&pk, channel, by).is_none()
+            }));
+            *queued += 1;
+            let q = *queued;
+            wait_until("a hurried waiter queues", || pool.stats().waiting == q);
+        };
+        enqueue_live("w1", &mut live, &mut queued);
+        for _ in 0..N {
+            enqueue_hurried(LoginChannel::Remote, &mut timing_out, &mut queued);
+        }
+        enqueue_hurried(LoginChannel::LocalSocket, &mut timing_out, &mut queued);
+        enqueue_live("w2", &mut live, &mut queued);
+        for _ in 0..N {
+            enqueue_hurried(LoginChannel::Remote, &mut timing_out, &mut queued);
+        }
+        enqueue_live("w3", &mut live, &mut queued);
+        for t in timing_out {
+            assert!(t.join().unwrap(), "a hurried waiter took a permit");
+        }
+        let s = pool.stats();
+        assert_eq!((s.waiting, s.timed_out, s.taken), (3, 2 * N + 1, 2));
+        {
+            // W1 (remote ticket 2, after the two holders' 0 and 1) is the head; the local queue is empty again
+            let st = pool.state.lock().unwrap();
+            assert_eq!((st.remote_served, st.local_waiting), (2, 0));
+            assert!(st.local_abandoned.is_empty());
+            assert!(may_take(
+                &PermitState {
+                    in_flight: 1,
+                    ..clone_state(&st)
+                },
+                false,
+                2
+            ));
+        }
+        for _ in 0..HASH_PERMITS {
+            release.send(()).unwrap();
+        }
+        for h in holders.into_iter().chain(live) {
+            h.join().unwrap();
+        }
+        assert_eq!(*order.lock().unwrap(), ["w1", "w2", "w3"]);
+        let end = pool.stats();
+        assert_eq!(
+            (end.in_flight, end.waiting, end.taken, end.timed_out),
+            (0, 0, 2 + 3, 2 * N + 1)
+        );
+        let st = pool.state.lock().unwrap();
+        assert!(st.remote_abandoned.is_empty() && st.local_abandoned.is_empty());
+    }
+
+    /// A copy of the counters `may_take` reads (the sets are not needed by it).
+    fn clone_state(s: &PermitState) -> PermitState {
+        PermitState {
+            in_flight: s.in_flight,
+            local_waiting: s.local_waiting,
+            waiting: s.waiting,
+            peak: s.peak,
+            local_next: s.local_next,
+            local_served: s.local_served,
+            local_abandoned: BTreeSet::new(),
+            remote_next: s.remote_next,
+            remote_served: s.remote_served,
+            remote_abandoned: BTreeSet::new(),
+            taken: s.taken,
+            timed_out: s.timed_out,
+        }
+    }
+
+    /// CT-AUZ-04 deadline follow-up (nv-stx7). No permit leaks at the edge: over many rounds, waiters' deadlines fire
+    /// at the instant the holders release (both scheduled for the same moment). Each permit freed then is taken by a
+    /// waiter (which is served) or left for the next ticket, never lost: every live waiter is served, a timed-out one
+    /// takes nothing, at most [`HASH_PERMITS`] are ever held, permits taken equal attempts served, and the pool ends
+    /// each round with both permits free and nobody waiting.
+    #[test]
+    #[allow(clippy::print_stderr)] // reports how the edge fell in the run log
+    fn a_deadline_firing_at_a_release_never_loses_a_permit() {
+        const ROUNDS: u64 = 300;
+        let pool = Arc::new(HashPermitPool::new());
+        let peak = Arc::new(AtomicU64::new(0));
+        let now = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let most = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (mut edge_served, mut out) = (0u64, 0u64);
+        for round in 0..ROUNDS {
+            let (holders, release) = hold_both(&pool, &peak);
+            let edge = Instant::now() + std::time::Duration::from_millis(3);
+            // 4 hurried waiters whose deadline is the release instant, 2 live ones, interleaved
+            let waiters: Vec<_> = (0..6u64)
+                .map(|i| {
+                    let (pool, peak, now, most) = (
+                        Arc::clone(&pool),
+                        Arc::clone(&peak),
+                        Arc::clone(&now),
+                        Arc::clone(&most),
+                    );
+                    std::thread::spawn(move || {
+                        let channel = if (i + round) % 5 == 0 {
+                            LoginChannel::LocalSocket
+                        } else {
+                            LoginChannel::Remote
+                        };
+                        // a live waiter's deadline is far off: a lost permit shows as its None, not as a hang
+                        let live = i % 3 == 2;
+                        let by = if live {
+                            Instant::now() + std::time::Duration::from_secs(10)
+                        } else {
+                            edge
+                        };
+                        let Some(_p) = pool.acquire_until(&peak, channel, by) else {
+                            return (live, false);
+                        };
+                        let n = now.fetch_add(1, Ordering::SeqCst) + 1;
+                        most.fetch_max(n, Ordering::SeqCst);
+                        now.fetch_sub(1, Ordering::SeqCst);
+                        (live, true)
+                    })
+                })
+                .collect();
+            let wait = edge.saturating_duration_since(Instant::now());
+            std::thread::sleep(wait);
+            for _ in 0..HASH_PERMITS {
+                release.send(()).unwrap();
+            }
+            for h in holders {
+                h.join().unwrap();
+            }
+            for w in waiters {
+                match w.join().unwrap() {
+                    (true, got) => assert!(got, "round {round}: a live waiter was never served"),
+                    (false, true) => edge_served += 1,
+                    (false, false) => out += 1,
+                }
+            }
+            let s = pool.stats();
+            assert_eq!((s.in_flight, s.waiting), (0, 0), "round {round}: {s:?}");
+            // permits taken = the holders' 2 a round + every attempt served; a timed-out wait took none
+            assert_eq!(
+                s.taken,
+                (round + 1) * 2 + (round + 1) * 2 + edge_served,
+                "round {round}: {s:?}"
+            );
+            // a hurried waiter that arrives after the edge is refused without queueing, so `timed_out` may be lower
+            assert!(s.timed_out <= out, "round {round}: {s:?}");
+        }
+        assert_eq!(edge_served + out, ROUNDS * 4);
+        assert!(most.load(Ordering::SeqCst) <= HASH_PERMITS);
+        eprintln!(
+            "CT-AUZ-04 deadline edge: {ROUNDS} rounds; hurried waiters served at the edge {edge_served}, timed out {out}"
+        );
+        let st = pool.state.lock().unwrap();
+        assert!(st.remote_abandoned.is_empty() && st.local_abandoned.is_empty());
+    }
+
+    /// A holder that panics frees its permit on unwind, and the next ticket in line is served (the queue does not
+    /// wedge behind it).
+    #[test]
+    fn a_holder_that_panics_frees_its_permit_to_the_next_in_line() {
+        use std::sync::mpsc;
+        let pool = Arc::new(HashPermitPool::new());
+        let peak = Arc::new(AtomicU64::new(0));
+        let _held = pool.acquire(&peak, LoginChannel::Remote);
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let holder = {
+            let (pool, peak) = (Arc::clone(&pool), Arc::clone(&peak));
+            std::thread::spawn(move || {
+                let _p = pool.acquire(&peak, LoginChannel::Remote);
+                ready_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                panic!("holder panics while holding a hash permit");
+            })
+        };
+        ready_rx.recv().unwrap();
+        let waiter = {
+            let (pool, peak) = (Arc::clone(&pool), Arc::clone(&peak));
+            std::thread::spawn(move || drop(pool.acquire(&peak, LoginChannel::Remote)))
+        };
+        wait_until("the waiter queues", || pool.stats().waiting == 1);
+        go_tx.send(()).unwrap();
+        assert!(holder.join().is_err());
+        waiter.join().unwrap();
+        assert_eq!(pool.stats().in_flight, 1);
+        assert_eq!(pool.stats().waiting, 0);
     }
 
     /// S1.18 (nv-stx7's ruling: the product realm's normaliser is the node realm's): `canonical_login` and

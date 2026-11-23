@@ -31,27 +31,30 @@ detail_codes     = ["CON_TARGET_MISMATCH"]
 id               = "missing-fixture"
 status           = "built"
 scenario         = "ext/dev2-agent-loop"
-run_condition    = "a fresh bucket on a node where the CP-007 release is NOT staged: the bind-cp007 precondition (effective_state active) fails before any S3 request"
+run_condition    = "a fresh bucket on a node where the CP-007 release is NOT staged: the bind-cp007 precondition (its missing refusal, 503 EXT_PROVIDER_MISSING, judged before expect; or a state other than active) fails before any S3 request"
 expected_outcome = "HarnessFailure"
 guards           = ["precondition:bind-cp007"]
 detail_codes     = []
 
 [[variant]]
-id               = "expired-debug-grant"
-status           = "not-built"
-expected_outcome = "Unsupported"
-guards           = []
-detail_codes     = []
-finding          = "no debug grant exists to expire: the D/debug-sessions family is retired (q78; services/nv-stx-console/src/api/dev.rs module doc 'Planned rows', src/tests/dev.rs 'debug-sessions family is retired'), and a console relay carries no grant (dev.rs card_read: key 14 'no grant'); grep -rnI 'debug_grant\\|DebugGrant' services crates finds nothing"
+id               = "expired-session"
+status           = "built"
+scenario         = "ext/dev2-agent-loop-expired-session"
+run_condition    = "the registered card's live nvcc/1 session in Development, its binding delegating dev; the scenario makes and starts its own 60 s session (debug grants are retired, q78: the development session is the nearest live credential that expires)"
+expected_outcome = "Pass"
+guards           = ["not_found"]
+detail_codes     = ["ERR_CONCEALED_NOT_FOUND"]
 
 [[variant]]
 id               = "partial-upload"
-status           = "not-built"
-expected_outcome = "Unsupported"
+status           = "built"
+scenario         = "ext/dev2-agent-loop-partial-upload"
+run_condition    = "a dev-failpoints core on the card (a release core answers the arm ERR_UNSUPPORTED: Unsupported); an active session permitting faults and deployments; a verified plugin release in the console cache, not yet installed on the card"
+expected_outcome = "Pass"
 guards           = []
-detail_codes     = []
+detail_codes     = ["ERR_OUTCOME_UNKNOWN"]
 failpoint        = "con.channel.drop_mid_op"
-finding          = "the failpoint is not compiled or registered: absent from schemas/records/mgmt/failpoints.v1.json and from the agent's FAILPOINTS table (services/nv-stx-agent/src/mgmt/console/faults.rs); grep -rn drop_mid_op over crates, services, providers, schemas and tools finds nothing, so D/faults would refuse the arm (ERR_UNSUPPORTED)"
+finding          = "the drop has no refusal to assert: the card resets the channel after the first upload chunk is stored, the console's rollout waits channel_unavailable with ERR_OUTCOME_UNKNOWN and replays the upload under the same keys; the run asserts the outcome (job completed in attempt 1, the fault hit once), not the transient wait"
 
 [[variant]]
 id               = "capture-scope"

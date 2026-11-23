@@ -335,6 +335,8 @@ message AuditDetails {
     MgtDevmodeTestClockScriptSet mgt_devmode_test_clock_script_set = 458786;  // 0x00070022, SEAM-17 (test clock (c))
     MgtNamespaceSecurityDomainRegistered mgt_namespace_security_domain_registered = 458788;  // 0x00070024, SEAM-17 (S4.10b2-1)
     MgtRecoveryReconciled mgt_recovery_reconciled = 458789;  // 0x00070025, SEAM-19 (S2.12 N1)
+    BilInvoiceDrafted bil_invoice_drafted = 458790;  // 0x00070026, SEAM-25 (S4.20 P3)
+    BilInvoiceFinalized bil_invoice_finalized = 458791;  // 0x00070027, SEAM-25 (S4.20 P3)
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
     IoReplayRecordQuarantined io_replay_record_quarantined = 131074;  // 0x00020002, SEAM-05
     IoPublicationSuperseded io_publication_superseded = 131075;       // 0x00020003, SEAM-05
@@ -366,6 +368,7 @@ message AuditDetails {
     DepUpgradeStarted dep_upgrade_started = 655370;                   // 0x000A000A, SEAM-19
     DepUpgradeSettled dep_upgrade_settled = 655373;                   // 0x000A000D, SEAM-19
     DepStorageWebhookFileInstalled dep_storage_webhook_file_installed = 655374; // 0x000A000E, SEAM-19 (CP-001 P1)
+    DepStorageRelaunched dep_storage_relaunched = 655375;             // 0x000A000F, SEAM-19 (CP-001 P2)
     DevOsActionReconciled dev_os_action_reconciled = 655372;          // 0x000A000C, SEAM-17 (S2.12)
     ConBindingRequested con_binding_requested = 720897;               // 0x000B0001, SEAM-23
     ConBindingActivated con_binding_activated = 720898;               // 0x000B0002, SEAM-23
@@ -1008,6 +1011,23 @@ message DepStorageWebhookFileInstalled {
   uint32 kind = 3;                              // 1 key, 2 trust_anchor
   bytes sha256 = 4;                             // 32 B, SHA-256 of the content
   uint64 content_len = 5;                       // 1-65,536, the content's length in bytes
+}
+
+// dep.storage.relaunched (CP-001 / S4.23 T2 (b) P2): the agent relaunched nv-stx-storage by itself because an applied
+// desired configuration changed storage's values (relaunch on apply, q134), outcome succeeded; or (reason 2, outcome
+// failed with the DEP code) storage's launch failed the agent's bound of consecutive times and the agent keeps
+// retrying at its backoff cap (q134 self-recovery). The reason, the effective generations and the new values' digest
+// only: never a value, a path or the instance token.
+message DepStorageRelaunched {
+  MgtCommon common = 1;                         // required
+  uint32 reason = 2;                            // 1 config_applied, 2 launch_failing
+  uint64 from_generation = 3;                   // the effective generation (services/storage/effective-<g>.json)
+                                                // storage ran before; 0 when none was installed (reason 2: the
+                                                // one current.json names)
+  uint64 to_generation = 4;                     // the effective generation the relaunch installed (>= from, 0 when
+                                                // none ever was; reason 2: == from)
+  bytes values_sha256 = 5;                      // 32 B, SHA-256 of the new storage values' canonical bytes; empty
+                                                // when they could not be read back, and always for reason 2
 }
 
 // dev.os_action.reconciled (S2.12): one SSH/OS evidence item imported through POST /local/v1/audit/external-evidence
@@ -1758,6 +1778,39 @@ message RpcRequestRejected {
   bytes first_request_id = 4;                   // 16 B; required
   bytes last_request_id = 5;                    // 16 B; required (= first for a first-in-window record)
   uint64 folded = 6;                            // >= 1: the rejections this record stands for (SEAM-18 §3.7)
+}
+
+// --- SEAM-25 members (held here like the SEAM-17 members; the bytes do not change) ---
+
+// bil.invoice.drafted (S4.20 P3; SEAM-25 §3.17, INV-BIL-35): one invoice drafted for a closed billing period, written
+// by nv-stx-storage as the T1 audit.required event of the namespace in the Invoice 0x1C insert's own transaction; a
+// same-key replay writes none. The invoice is the envelope's target (resource_kind "invoice", its InvoiceId). Ids and
+// counters only: never an amount, a line or a key.
+message BilInvoiceDrafted {
+  MgtCommon common = 1;                         // required
+  bytes namespace_id = 2;                       // 16 B, never all zero
+  bytes invoice_id = 3;                         // 16 B InvoiceId (0x0095), never all zero
+  uint64 revision = 4;                          // >= 1, the invoice's revision
+  int64 period_start_ms = 5;                    // >= 0
+  int64 period_end_ms = 6;                      // > period_start_ms
+  bytes key_fingerprint = 7;                    // 8 B SEAM-20 key fingerprint
+  bool development = 8;                         // the invoice is development-labelled
+}
+
+// bil.invoice.finalized (S4.20 P3; SEAM-25 §3.17, INV-BIL-35): one draft invoice finalized, written by nv-stx-storage
+// as the T1 audit.required event of the namespace in the transaction of the Invoice 0x1C compare-and-set to Finalized
+// and the BillingSystem 0x1F number counter write; a same-key replay writes none. The invoice is the envelope's target.
+// Ids, counters, the gap-free number and the inputs digest only: never an amount, a line or a key.
+message BilInvoiceFinalized {
+  MgtCommon common = 1;                         // required
+  bytes namespace_id = 2;                       // 16 B, never all zero
+  bytes invoice_id = 3;                         // 16 B InvoiceId (0x0095), never all zero
+  uint64 revision = 4;                          // >= 2, the finalized revision
+  string number = 5;                            // 1..=64 bytes, `<prefix>-<yyyy>-<seq:06>`
+  uint64 seq = 6;                               // >= 1
+  bytes inputs_digest = 7;                      // 32 B
+  bytes key_fingerprint = 8;                    // 8 B SEAM-20 key fingerprint
+  bool development = 9;                         // the invoice is development-labelled
 }
 
 // --- AuditRef (0.15): the bytes of SEAM-08 AuditEvidence.persisted, at most 128 B. Not part of AuditEvent. ---

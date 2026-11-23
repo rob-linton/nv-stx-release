@@ -1739,3 +1739,416 @@ fn ct_pf_12_b5_11_a_tail_cut_inside_its_header_is_truncated_and_sealed_at_the_cu
         "the sealed segment is settled"
     );
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// S6.26 (XO, 23 Nov 2026): the crash-replay scan reads the unsettled segments in parallel. The s626m B1 crash start
+// scanned its 8 open lanes' segments (4 small-record, 4 large-record) one after another: 63,230 records, scan_ms 33,295.
+// A REAL kill -9: the test binary runs itself again as a writer child over 4 + 4 lanes, and the parent SIGKILLs it
+// while it writes. That is a process crash, not a power cut: the page cache survives it (see the module header).
+// ---------------------------------------------------------------------------------------------------------------------
+
+const KILL9_POOL: &str = "NVSTX_KILL9_POOL";
+const KILL9_SMALL_LEN: &str = "NVSTX_KILL9_SMALL_LEN";
+const KILL9_BATCH: &str = "NVSTX_KILL9_BATCH";
+const KILL9_LARGE_EVERY: &str = "NVSTX_KILL9_LARGE_EVERY";
+/// The child's segment target: no lane rolls over, so every segment is an open lane's when the kill lands (B1's case).
+const KILL9_TARGET: u64 = 1 << 30;
+
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+/// One batch of PUTs `first..first + lens.len()` on `lane`, each a carrier record, durable when this returns
+/// (acknowledged).
+fn put_batch(st: &XfsStore, lane: LaneClass, first: u64, lens: &[usize]) {
+    let payloads: Vec<Vec<u8>> = lens
+        .iter()
+        .enumerate()
+        .map(|(i, len)| pattern(first + i as u64, *len))
+        .collect();
+    let tlvs: Vec<Vec<Tlv>> = lens
+        .iter()
+        .enumerate()
+        .map(|(i, len)| {
+            vec![
+                profile_context(),
+                Tlv {
+                    typ: nv_stx_format::object_meta::TLV_OBJECT_META,
+                    flags: TLV_CRITICAL | TLV_IN_AAD,
+                    value: meta(first + i as u64, *len).encode().unwrap(),
+                },
+            ]
+        })
+        .collect();
+    let recs: Vec<RecordWrite<'_>> = lens
+        .iter()
+        .enumerate()
+        .map(|(i, len)| RecordWrite {
+            record_id: RecordId::from_bytes(test_id(0xA7, first + i as u64)).unwrap(),
+            kind: RecordKind::DataChunk,
+            security_domain: SecurityDomainId::from_bytes(OWNER.security_domain_id).unwrap(),
+            representation: raw_rep(),
+            logical_length: *len as u64,
+            payload: &payloads[i],
+            tlvs: &tlvs[i],
+            staging_lease: StagingLeaseId::from_bytes(STAGING).unwrap(),
+        })
+        .collect();
+    let batch = WriteBatch {
+        lane,
+        media: MediaClass::Nvme,
+        records: &recs,
+        stream: None,
+        io: nv_stx_encoded_store::store::WriteIo::Pool,
+    };
+    block_on(st.write_records(&scope(&OWNER), batch)).unwrap();
+}
+
+/// The kill -9 child (run only by [`kill9_round`], which names it with `--exact --ignored` and sets
+/// [`KILL9_POOL`]; without it this returns at once). It writes batches over 4 small-record and 4 large-record lanes
+/// until it is killed, printing `ACK <first> <count> <len>` after each batch's `fdatasync` returned.
+#[test]
+#[ignore = "the kill -9 child of kill9_round; does nothing when run on its own"]
+fn kill9_child_writer() {
+    use nv_stx_cp_014_xfs_store::store::FANOUT_MAX_PAYLOAD;
+    use std::io::Write as _;
+    let Ok(path) = std::env::var(KILL9_POOL) else {
+        return;
+    };
+    let path = PathBuf::from(path);
+    let pool = std::mem::ManuallyDrop::new(Pool {
+        root: std::os::fd::OwnedFd::from(std::fs::File::open(&path).unwrap()),
+        path,
+    });
+    let small = env_usize(KILL9_SMALL_LEN, 4096);
+    let batch = env_usize(KILL9_BATCH, 16);
+    let large_every = env_usize(KILL9_LARGE_EVERY, 8).max(1);
+    let large = FANOUT_MAX_PAYLOAD + 4096;
+    let st = store(&pool, 0xD1, KILL9_TARGET)
+        .with_small_record_lanes(4)
+        .with_large_record_lanes(4);
+    let mut out = std::io::stdout().lock();
+    let mut n = 0u64;
+    let mut round = 0u64;
+    // until the parent's SIGKILL; a large record takes its own lane class, so the 4 large-record lanes are distinct
+    // from the 4 small-record ones (the same class would share their lane keys slot by slot)
+    loop {
+        let (lane, lens) = if round % large_every as u64 == large_every as u64 - 1 {
+            (LaneClass::LargeSequential, vec![large])
+        } else {
+            (LaneClass::SmallActiveIngest, vec![small; batch])
+        };
+        put_batch(&st, lane, n, &lens);
+        writeln!(out, "ACK {n} {} {}", lens.len(), lens[0]).unwrap();
+        out.flush().unwrap();
+        n += lens.len() as u64;
+        round += 1;
+    }
+}
+
+/// The child, SIGKILLed if the parent panics before it kills it.
+struct Child(std::process::Child);
+impl Drop for Child {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Evicts the pool's file pages (clean after a sync), so the next scan reads from the device, as after a node crash.
+fn drop_pool_cache(dir: &std::path::Path) {
+    for e in std::fs::read_dir(dir).unwrap() {
+        let e = e.unwrap();
+        let p = e.path();
+        if e.file_type().unwrap().is_dir() {
+            drop_pool_cache(&p);
+        } else if e.file_type().unwrap().is_file() {
+            let f = std::fs::File::open(&p).unwrap();
+            f.sync_data().unwrap();
+            let _ = rustix::fs::fadvise(&f, 0, None, rustix::fs::Advice::DontNeed);
+        }
+    }
+}
+
+/// A finished scan by a fresh store on `workers` threads, from a cold page cache; with its wall time.
+fn timed_scan(pool: &Pool, tag: u8, workers: usize) -> (ObjectMetaScan, std::time::Duration) {
+    drop_pool_cache(&pool.path);
+    let st = store(pool, tag, KILL9_TARGET).with_replay_scan_workers(workers);
+    let t = std::time::Instant::now();
+    let scan = st
+        .scan_object_meta_bounded(&scope(&OWNER))
+        .unwrap_or_else(|e| panic!("the start failed: {e:?}"));
+    (scan, t.elapsed())
+}
+
+/// One kill -9 round: the child writes until at least `target` records are acknowledged, the parent SIGKILLs it, and
+/// a fresh store scans the crashed pool on one thread and on eight.
+///
+/// - The two scans are equal (the parallel fold is the serial scan).
+/// - ALLOW: every acknowledged record is listed exactly once and reads back byte for byte.
+/// - DENY: nothing is listed that the child did not write whole: no record twice, none past the batch in flight at
+///   the kill, and every listed one reads back as the bytes its OBJECT_META names (nothing torn or partial
+///   resurrects). A kill leaves no damage below the synced prefix.
+///
+/// It prints one `S6.26 REPLAY SCAN` line to the test output: the timing evidence the XO asked for (test harness
+/// output, not product logging).
+#[allow(clippy::print_stdout)]
+fn kill9_round(target: usize, small_len: usize, batch: usize, large_every: usize) {
+    use std::io::BufRead as _;
+    use std::os::unix::process::ExitStatusExt as _;
+    let pool = pool();
+    let sc = scope(&OWNER);
+    let mut child = Child(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "kill9_child_writer",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(KILL9_POOL, &pool.path)
+            .env(KILL9_SMALL_LEN, small_len.to_string())
+            .env(KILL9_BATCH, batch.to_string())
+            .env(KILL9_LARGE_EVERY, large_every.to_string())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    // n -> length, for every record the child reported acknowledged
+    let mut acked: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut large_acked = 0usize;
+    let take = |line: &str, acked: &mut BTreeMap<u64, usize>, large_acked: &mut usize| {
+        // one `writeln!` + flush per line, under PIPE_BUF: a line is whole or absent
+        let Some(rest) = line.trim_end().strip_prefix("ACK ") else {
+            return;
+        };
+        let f: Vec<u64> = rest.split(' ').map(|x| x.parse().unwrap()).collect();
+        let (first, count, len) = (f[0], f[1], f[2] as usize);
+        for n in first..first + count {
+            acked.insert(n, len);
+        }
+        if count == 1 {
+            *large_acked += 1;
+        }
+    };
+    let mut out = std::io::BufReader::new(child.0.stdout.take().unwrap());
+    let mut line = String::new();
+    while out.read_line(&mut line).unwrap() > 0 {
+        take(&line, &mut acked, &mut large_acked);
+        line.clear();
+        if acked.len() >= target && large_acked >= 4 {
+            break;
+        }
+    }
+    // the kill lands while the child writes its next batches
+    child.0.kill().unwrap();
+    let status = child.0.wait().unwrap();
+    assert_eq!(
+        status.signal(),
+        Some(9),
+        "the child died of SIGKILL: {status:?}"
+    );
+    // every batch acknowledged before the kill, including those whose line the loop above had not read yet
+    while out.read_line(&mut line).unwrap() > 0 {
+        take(&line, &mut acked, &mut large_acked);
+        line.clear();
+    }
+    // at most one batch was in flight past the last acknowledged one
+    let in_flight_end = acked.keys().next_back().unwrap() + 1 + batch.max(1) as u64;
+
+    let (serial, serial_t) = timed_scan(&pool, 0xD2, 1);
+    let (parallel, parallel_t) = timed_scan(&pool, 0xD3, 8);
+    assert_same_scan(&serial, &parallel, "the parallel scan is the serial scan");
+    let scan = parallel;
+    assert!(
+        scan.damaged.is_empty() && scan.quarantined.is_empty(),
+        "a kill leaves no damage: {:?} {:?}",
+        scan.damaged,
+        scan.quarantined
+    );
+    let mut segments: Vec<[u8; 16]> = scan
+        .scanned
+        .iter()
+        .copied()
+        .chain(scan.torn.iter().map(|s| s.segment_id))
+        .chain(scan.tail_unverified.iter().map(|s| s.segment_id))
+        .collect();
+    segments.sort_unstable();
+    segments.dedup();
+    assert_eq!(
+        segments.len(),
+        8,
+        "4 small + 4 large open lanes, each one segment"
+    );
+
+    let reader = store(&pool, 0xD4, KILL9_TARGET);
+    let mut seen: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut bytes = 0u64;
+    for (m, r) in &scan.metas {
+        let n: u64 = std::str::from_utf8(&m.key)
+            .unwrap()
+            .strip_prefix("key-")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(n < in_flight_end, "record {n} was never written");
+        *seen.entry(n).or_default() += 1;
+        let len = m.logical_length as usize;
+        let mut buf = vec![0u8; len];
+        let back = reader
+            .read_blocking(
+                &sc,
+                nv_stx_encoded_store::store::ReadRequest {
+                    record_id: r.record_id,
+                    security_domain: r.security_domain,
+                    locator: r.locator,
+                    range: None,
+                },
+                &mut buf,
+            )
+            .unwrap_or_else(|e| panic!("record {n} is listed and does not read back: {e:?}"));
+        assert_eq!(
+            &back.payload[..],
+            &pattern(n, len)[..],
+            "record {n} reads back whole"
+        );
+        bytes += len as u64;
+    }
+    assert!(seen.values().all(|c| *c == 1), "no record is listed twice");
+    for (n, len) in &acked {
+        assert!(seen.contains_key(n), "acknowledged record {n} is listed");
+        let listed = scan
+            .metas
+            .iter()
+            .find(|(m, _)| m.key == format!("key-{n}").into_bytes())
+            .unwrap();
+        assert_eq!(
+            listed.0.logical_length as usize, *len,
+            "record {n}'s length"
+        );
+    }
+    println!(
+        "S6.26 REPLAY SCAN (kill -9, cold page cache): segments={} records={} acked={} payload_bytes={} \
+         bytes_read={} max_segment_bytes={} serial_ms={} parallel_ms={} workers={} torn={} tail_unverified={}",
+        segments.len(),
+        scan.metas.len(),
+        acked.len(),
+        bytes,
+        scan.bytes_read,
+        scan.max_segment_bytes,
+        serial_t.as_millis(),
+        parallel_t.as_millis(),
+        scan.scan_workers,
+        scan.torn.len(),
+        scan.tail_unverified.len()
+    );
+}
+
+/// `a` and `b` as the same scan (the thread count aside, which is what differs on purpose).
+fn assert_same_scan(a: &ObjectMetaScan, b: &ObjectMetaScan, what: &str) {
+    let (mut a, mut b) = (a.clone(), b.clone());
+    a.scan_workers = 0;
+    b.scan_workers = 0;
+    assert_eq!(format!("{a:?}"), format!("{b:?}"), "{what}");
+}
+
+/// S6.26 (nv-stx's condition (d)): over one allocation of four open segments holding damage (a flipped payload
+/// byte), a torn tail (the file ends inside the last record), and two CRC-valid unsupported records (in the third and
+/// fourth segments), the scan on eight threads answers exactly as the scan on one: the same first stop when neither is
+/// quarantined, and the same scan once both are.
+#[test]
+fn the_parallel_scan_answers_as_the_serial_one_over_damage_tears_quarantine_and_a_stop() {
+    let pool = pool();
+    let sc = scope(&OWNER);
+    let w: Vec<(DurabilityReceipt, ObjectMetaV1)> = {
+        let st = store(&pool, 0xE1, 64 << 20).with_small_record_lanes(4);
+        let v = (0..12u64)
+            .map(|n| {
+                let (r, m) = put(&st, n, 6000 + 100 * n as usize, true);
+                (r, m.unwrap())
+            })
+            .collect();
+        st.quiesce_zero_ahead();
+        v
+    };
+    let seg = |n: usize| w[n].0.locator.segment_id;
+    let mut four: Vec<[u8; 16]> = (0..4).map(seg).collect();
+    four.sort_unstable();
+    four.dedup();
+    assert_eq!(four.len(), 4, "four lanes, four segments");
+    for n in 0..8 {
+        assert_eq!(seg(n), seg(n + 4), "round robin over the four lanes");
+    }
+    // damage in the first lane's middle record: a payload byte
+    flip(
+        &pool,
+        &seg(4),
+        w[4].0.locator.offset + prefix_len(&pool, &w[4].0) as u64 + 10,
+    );
+    // a tear in the second lane: the file ends inside its last record
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(seg_file(&pool, &seg(9)))
+        .unwrap()
+        .set_len(w[9].0.locator.offset + 100)
+        .unwrap();
+    // two stops: CRC-valid records that break a field rule, in the third and fourth lanes
+    break_reserved(&pool, &w[6].0, true);
+    break_reserved(&pool, &w[7].0, true);
+    let none = std::collections::BTreeSet::new();
+    let scan_on = |tag: u8, workers: usize, q: &std::collections::BTreeSet<([u8; 16], u64)>| {
+        store(&pool, tag, 64 << 20)
+            .with_replay_scan_workers(workers)
+            .scan_object_meta_bounded_quarantining(&sc, q)
+    };
+    // the same first stop (in segment order), whichever thread read it
+    let e1 = scan_on(0xE2, 1, &none).unwrap_err();
+    let e8 = scan_on(0xE3, 8, &none).unwrap_err();
+    assert_eq!(format!("{e1:?}"), format!("{e8:?}"), "the same first stop");
+    let stop = e1.stop.map(|s| (s.segment_id, s.offset)).unwrap();
+    assert!(
+        stop == (seg(6), w[6].0.locator.offset) || stop == (seg(7), w[7].0.locator.offset),
+        "the stop is one of the two"
+    );
+    // both quarantined: the same scan, with every kind of report in it
+    let q = std::collections::BTreeSet::from([
+        (seg(6), w[6].0.locator.offset),
+        (seg(7), w[7].0.locator.offset),
+    ]);
+    let s1 = scan_on(0xE4, 1, &q).unwrap();
+    let s8 = scan_on(0xE5, 8, &q).unwrap();
+    assert_same_scan(&s1, &s8, "the parallel scan is the serial scan");
+    assert_eq!(
+        (s1.scan_workers, s8.scan_workers),
+        (1, 4),
+        "one thread, then one per segment"
+    );
+    assert!(
+        !s8.damaged.is_empty(),
+        "the flip is reported: {:?}",
+        s8.damaged
+    );
+    assert_eq!(
+        s8.torn.iter().map(|t| t.segment_id).collect::<Vec<_>>(),
+        vec![seg(9)],
+        "the tear is reported"
+    );
+    assert_eq!(s8.quarantined.len(), 2, "both stops quarantined");
+    assert!(s8.bytes_read > 0 && s8.max_segment_bytes <= s8.bytes_read);
+}
+
+#[test]
+fn a_kill9_mid_write_keeps_every_acked_record_and_resurrects_nothing() {
+    kill9_round(2_000, 4096, 16, 8);
+}
+
+/// The B1-sized round (8 open segments, about 63k records), timed: run once with `--ignored` for the evidence line.
+#[test]
+#[ignore = "B1-sized (about 63k records over 8 open segments); run with --ignored for the timing evidence"]
+fn b1_sized_kill9_round_timed() {
+    kill9_round(63_000, 16_384, 64, 64);
+}

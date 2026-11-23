@@ -180,8 +180,8 @@ impl StageHost for NoPools {
     fn placement_generation(&self) -> Option<PlacementGeneration> {
         PlacementGeneration::new(1)
     }
-    fn drives(&self) -> &dyn DynDriveIo {
-        &self.0
+    fn drives(&self) -> Option<&dyn DynDriveIo> {
+        Some(&self.0)
     }
 }
 
@@ -472,6 +472,15 @@ impl PeerServe for Probe {
         self.inner.serve(session, stream, env)
     }
 
+    fn event(
+        &self,
+        session: &mut PeerSession,
+        stream: u64,
+        ev: &nv_stx_rpc::proto::exec::StreamEvent,
+    ) -> crate::exec::peer_stage::PeerStep {
+        self.inner.event(session, stream, ev)
+    }
+
     fn end(&self, session: &mut PeerSession) {
         self.inner.end(session);
     }
@@ -542,6 +551,23 @@ fn acceptor(
             set,
             Arc::new(s2_target(STORAGE_NODE, rt)),
         )
+    });
+    let (a, addr, _) = acceptor_on(w, &w.storage_tls(&w.content()), at_now, None, peers);
+    (a, addr)
+}
+
+/// The storage peers an acceptor admits, and its C4 target.
+type AdmittedPeers = (
+    Vec<[u8; 16]>,
+    Arc<dyn crate::acceptor::storage_peer::PeerServe>,
+);
+
+/// Storage's `storage.rpc` acceptor (node `STORAGE_NODE`) admitting the given storage peers (its admitted set the same
+/// nodes) with `target` behind it (`None`: no storage peers given).
+fn acceptor_target(w: &World, peers: Option<AdmittedPeers>) -> (TcpAcceptor, std::net::SocketAddr) {
+    let peers = peers.map(|(a, target)| {
+        let set = Arc::new(PeerAdmittedSet::new(a.iter().copied().map(node)));
+        StoragePeers::new(a.into_iter().map(node).collect(), set, target)
     });
     let (a, addr, _) = acceptor_on(w, &w.storage_tls(&w.content()), at_now, None, peers);
     (a, addr)
@@ -731,7 +757,9 @@ fn token(key: &SessionCapKey) -> Vec<u8> {
         &ReplicaWriteIssue {
             ctx: &c,
             commit_id: CommitId::from_bytes(COMMIT).unwrap(),
-            allocation: AllocationId::from_bytes(ALLOC).unwrap(),
+            allocation: nv_stx_auth::capability::ReplicaAllocation::Named(
+                AllocationId::from_bytes(ALLOC).unwrap(),
+            ),
             placement: PlacementGeneration::new(1).unwrap(),
             record_ids: &ids,
             target: ReplicaTarget {
@@ -858,6 +886,34 @@ fn s432_s4_deny_an_lb_or_unadmitted_peer_cannot_open_a_storage_session() {
     let _ = std::fs::remove_dir_all(&w.dir);
 }
 
+/// S4.32 S5 (#3900 M2): the dial is bounded by min(connect_ms, the slot's time left). A granted peer address that
+/// accepts TCP and never answers the handshake (a hung peer) ends the session attempt within the slot's 300 ms, never
+/// the connector's 10 s connect bound; the connection was made (the grant is honoured), only its wait is cut.
+#[test]
+fn s432_s5_the_dial_is_bounded_by_the_slots_time_left() {
+    let w = World::new_tls("s432-dial-bound");
+    let p = peer(&w, "dial-bound", PEER_NODE, "storage", STORAGE_ROLE);
+    let (l, addr) = bare_listener();
+    let mut c = DialConnector::new(
+        dial_identity(&w, &p),
+        PeerDirectory::new(vec![(node(STORAGE_NODE), addr)], ConfigGeneration::FIRST),
+        Arc::new(LoopbackForTest),
+        10_000,
+    );
+    let t = Instant::now();
+    assert_eq!(
+        c.session(node(STORAGE_NODE), 300).err(),
+        Some(CallError::Unreachable)
+    );
+    let took = t.elapsed();
+    assert!(
+        took < Duration::from_secs(3),
+        "bounded by the slot's 300 ms, not connect_ms 10 s: {took:?}"
+    );
+    assert!(l.accept().is_ok(), "the granted address was dialled");
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
 /// S4.32 S5 prerequisite (the XO's ruling (b) on #3672), SEAM-12 INV-NET-28 DENY: a C4 dial with no E-08 grant
 /// covering its target is refused before any TCP connect, and the listener at the target never sees a connection:
 /// (a) the directory has no row for the node; (b) the grant covers another address than the one dialled; (c) the
@@ -882,7 +938,7 @@ fn s432_c4_dial_without_grant_is_refused() {
         10_000,
     );
     assert_eq!(
-        c.session(node(STORAGE_NODE)).err(),
+        c.session(node(STORAGE_NODE), 10_000).err(),
         Some(CallError::Unreachable)
     );
     assert_never_connected(&other, "no row");
@@ -924,7 +980,7 @@ fn s432_c4_dial_without_grant_is_refused() {
         10_000,
     );
     assert_eq!(
-        prod.session(node(STORAGE_NODE)).err(),
+        prod.session(node(STORAGE_NODE), 10_000).err(),
         Some(CallError::Unreachable)
     );
     assert_never_connected(&l, "a policy refusal");
@@ -974,7 +1030,7 @@ fn s432_c4_granted_dial_connects() {
         10_000,
     );
     let conn = c
-        .session(node(STORAGE_NODE))
+        .session(node(STORAGE_NODE), 10_000)
         .expect("a Ready C4 session under the row's E-08 grant");
     assert_eq!(conn.peer_node(), node(STORAGE_NODE));
     let st = envelope(
@@ -1004,7 +1060,10 @@ fn s432_c4_dial_to_own_node_is_refused() {
         Arc::new(LoopbackForTest),
         10_000,
     );
-    assert_eq!(c.session(node(PEER_NODE)).err(), Some(CallError::OwnNode));
+    assert_eq!(
+        c.session(node(PEER_NODE), 10_000).err(),
+        Some(CallError::OwnNode)
+    );
     assert_eq!(
         dial_at(&dial_identity(&w, &p), node(PEER_NODE), addr).unwrap_err(),
         DialError::OwnNode
@@ -1413,12 +1472,56 @@ fn s432_c4_dial_to_fenced_or_removed_peer_is_refused() {
             10_000,
         );
         assert_eq!(
-            c.session(node(STORAGE_NODE)).err(),
+            c.session(node(STORAGE_NODE), 10_000).err(),
             Some(CallError::NotAdmitted(MISSING)),
             "DENY {state:?}: the connector"
         );
         assert_never_connected(&l, "a Fenced or Removed peer");
     }
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
+/// S4.32 S5 (`storage_peers` ruling): the dialler's admitted set fed from `0x22` for the CONFIGURED peers only. DENY: a
+/// configured peer the record shows Fenced, or Declared (seeded), is refused before any connect. ALLOW: the same peer
+/// Active (instance generation 1) connects to the real acceptor and answers a StageStatus.
+#[test]
+fn s432_s5_a_configured_peer_connects_only_while_0x22_shows_it_active() {
+    let w = World::new_tls("s5-cfg-peer");
+    let rt = rt();
+    let (acc, addr) = acceptor(&w, Some(vec![PEER_NODE]), &rt);
+    let p = peer(&w, "s5-cfg-peer", PEER_NODE, "storage", STORAGE_ROLE);
+    let configured = [node(STORAGE_NODE)];
+    for state in [MemberState::Fenced, MemberState::DeclaredSeeded] {
+        let set = Arc::new(PeerAdmittedSet::default());
+        set.refresh_configured(
+            &record(&[(PEER_NODE, MemberState::Active), (STORAGE_NODE, state)]),
+            &node(PEER_NODE),
+            &configured,
+        );
+        let mut me = dial_identity(&w, &p);
+        me.admitted = set;
+        assert_eq!(
+            dial_at(&me, node(STORAGE_NODE), addr).unwrap_err(),
+            DialError::NotAdmitted,
+            "DENY {state:?}"
+        );
+    }
+    let set = Arc::new(PeerAdmittedSet::default());
+    set.refresh_configured(
+        &record(&[
+            (PEER_NODE, MemberState::Active),
+            (STORAGE_NODE, MemberState::Active),
+        ]),
+        &node(PEER_NODE),
+        &configured,
+    );
+    let mut me = dial_identity(&w, &p);
+    me.admitted = set;
+    let mut conn =
+        dial_at(&me, node(STORAGE_NODE), addr).expect("ALLOW: an Active configured peer");
+    assert_ok(&conn.call(&stage_status(), 5_000), "ALLOW: StageStatus");
+    drop(conn);
+    drop(acc);
     let _ = std::fs::remove_dir_all(&w.dir);
 }
 
@@ -1533,7 +1636,7 @@ fn s432_c4_live_session_closes_when_peer_leaves_admitted_set() {
         10_000,
     );
     assert_eq!(
-        c.session(node(STORAGE_NODE)).err(),
+        c.session(node(STORAGE_NODE), 10_000).err(),
         Some(CallError::NotAdmitted(MISSING)),
         "(c) DENY: no new session"
     );
@@ -1591,7 +1694,7 @@ fn s432_c4_active_peer_connects_both_directions() {
         Arc::new(LoopbackForTest),
         10_000,
     );
-    let to_b = c.session(node(PEER_NODE)).expect("ALLOW: A to B");
+    let to_b = c.session(node(PEER_NODE), 10_000).expect("ALLOW: A to B");
     assert_eq!(to_b.peer_node(), node(PEER_NODE));
     assert_ok(&to_b.call(&stage_status(), 5_000), "ALLOW: A to B");
     drop((to_a, c, acc_a, acc_b));
@@ -1740,6 +1843,15 @@ impl PeerServe for Receipts {
                 target_node: STORAGE_NODE.to_vec(),
             })),
         }
+    }
+
+    fn event(
+        &self,
+        session: &mut PeerSession,
+        stream: u64,
+        ev: &nv_stx_rpc::proto::exec::StreamEvent,
+    ) -> crate::exec::peer_stage::PeerStep {
+        self.inner.event(session, stream, ev)
     }
 
     fn end(&self, session: &mut PeerSession) {
@@ -1894,3 +2006,10 @@ fn s432_c4_idle_session_redials_without_breaker_failure() {
     drop((conn, control, acc));
     let _ = std::fs::remove_dir_all(&w.dir);
 }
+
+// S4.32 S2f round 2 (5): the PEER EVENT routing end to end through this acceptor
+mod event_routing_tests;
+
+// S4.32 S5 part 2: the copier's holder facts and its stages over this acceptor and the real dial
+#[cfg(test)]
+pub(crate) mod copier_dial_tests;

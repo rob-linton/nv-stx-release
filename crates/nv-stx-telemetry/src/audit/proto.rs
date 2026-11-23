@@ -663,6 +663,9 @@ pub mod audit_details {
         /// 0x000A000E `dep.storage.webhook_file_installed` (SEAM-19; CP-001 / S4.23 T2 (b) P1).
         #[prost(message, tag = "655374")]
         DepStorageWebhookFileInstalled(super::DepStorageWebhookFileInstalled),
+        /// 0x000A000F `dep.storage.relaunched` (SEAM-19; CP-001 / S4.23 T2 (b) P2).
+        #[prost(message, tag = "655375")]
+        DepStorageRelaunched(super::DepStorageRelaunched),
         /// 0x000A000C `dev.os_action.reconciled` (SEAM-17 §3.18.7; S2.12).
         #[prost(message, tag = "655372")]
         DevOsActionReconciled(super::DevOsActionReconciled),
@@ -801,6 +804,12 @@ pub mod audit_details {
         /// 0x00070025 `mgt.recovery.reconciled` (SEAM-19; S2.12 N1).
         #[prost(message, tag = "458789")]
         MgtRecoveryReconciled(super::MgtRecoveryReconciled),
+        /// 0x00070026 `bil.invoice.drafted` (SEAM-25; S4.20 P3).
+        #[prost(message, tag = "458790")]
+        BilInvoiceDrafted(super::BilInvoiceDrafted),
+        /// 0x00070027 `bil.invoice.finalized` (SEAM-25; S4.20 P3).
+        #[prost(message, tag = "458791")]
+        BilInvoiceFinalized(super::BilInvoiceFinalized),
         /// 0x000B0001 `con.binding.requested` (SEAM-23).
         #[prost(message, tag = "720897")]
         ConBindingRequested(super::ConBindingRequested),
@@ -1051,6 +1060,29 @@ pub struct DepStorageWebhookFileInstalled {
     /// 1-65,536: the content's length in bytes.
     #[prost(uint64, tag = "5")]
     pub content_len: u64,
+}
+
+/// `DepStorageRelaunched` (CP-001 / S4.23 T2 (b) P2): the agent relaunched nv-stx-storage because an applied desired
+/// configuration changed storage's values. The reason, the effective generations and the new values' digest only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DepStorageRelaunched {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 1 config_applied, 2 launch_failing (outcome failed with the DEP code).
+    #[prost(uint32, tag = "2")]
+    pub reason: u32,
+    /// The effective generation storage ran before; 0 when none was installed (reason 2: the one `current.json`
+    /// names).
+    #[prost(uint64, tag = "3")]
+    pub from_generation: u64,
+    /// The effective generation the relaunch installed; never below `from_generation` (reason 2: equal).
+    #[prost(uint64, tag = "4")]
+    pub to_generation: u64,
+    /// 32 bytes: SHA-256 of the new storage values' canonical bytes; empty when they could not be read back, and
+    /// always for reason 2.
+    #[prost(bytes = "vec", tag = "5")]
+    pub values_sha256: Vec<u8>,
 }
 
 /// `DevOsActionReconciled` (SEAM-17 §3.18.7; S2.12): one SSH/OS evidence item imported after a core outage. The body is
@@ -1916,6 +1948,73 @@ pub struct MgtNamespaceSecurityDomainRegistered {
     /// >= 1: the 0xC3 record's revision.
     #[prost(uint64, tag = "4")]
     pub revision: u64,
+}
+
+/// `BilInvoiceDrafted` (S4.20 P3; SEAM-25 §3.17, INV-BIL-35): one invoice drafted for a closed billing period, written
+/// by nv-stx-storage as the namespace's T1 `audit.required` event in the Invoice 0x1C insert's own transaction; a
+/// same-key replay writes none. The invoice is the envelope's target (`resource_kind` "invoice", its InvoiceId). Ids
+/// and counters only: never an amount, a line or a key.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BilInvoiceDrafted {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B: the namespace, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub namespace_id: Vec<u8>,
+    /// 16 B: the InvoiceId (0x0095), never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub invoice_id: Vec<u8>,
+    /// >= 1: the invoice's revision.
+    #[prost(uint64, tag = "4")]
+    pub revision: u64,
+    /// >= 0: the period's start, Unix ms.
+    #[prost(int64, tag = "5")]
+    pub period_start_ms: i64,
+    /// > `period_start_ms`: the period's end, Unix ms.
+    #[prost(int64, tag = "6")]
+    pub period_end_ms: i64,
+    /// 8 B: the request key's SEAM-20 fingerprint, never the key.
+    #[prost(bytes = "vec", tag = "7")]
+    pub key_fingerprint: Vec<u8>,
+    /// The invoice is development-labelled.
+    #[prost(bool, tag = "8")]
+    pub development: bool,
+}
+
+/// `BilInvoiceFinalized` (S4.20 P3; SEAM-25 §3.17, INV-BIL-35): one draft invoice finalized, written by nv-stx-storage
+/// as the namespace's T1 `audit.required` event in the transaction of the Invoice 0x1C compare-and-set to Finalized and
+/// the BillingSystem 0x1F number counter write; a same-key replay writes none. The invoice is the envelope's target.
+/// Ids, counters, the gap-free number and the inputs digest only: never an amount, a line or a key.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BilInvoiceFinalized {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B: the namespace, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub namespace_id: Vec<u8>,
+    /// 16 B: the InvoiceId (0x0095), never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub invoice_id: Vec<u8>,
+    /// >= 2: the finalized revision.
+    #[prost(uint64, tag = "4")]
+    pub revision: u64,
+    /// 1..=64 bytes: the gap-free number, `<prefix>-<yyyy>-<seq:06>`.
+    #[prost(string, tag = "5")]
+    pub number: String,
+    /// >= 1: the number's sequence.
+    #[prost(uint64, tag = "6")]
+    pub seq: u64,
+    /// 32 B: the finalized inputs' digest.
+    #[prost(bytes = "vec", tag = "7")]
+    pub inputs_digest: Vec<u8>,
+    /// 8 B: the request key's SEAM-20 fingerprint, never the key.
+    #[prost(bytes = "vec", tag = "8")]
+    pub key_fingerprint: Vec<u8>,
+    /// The invoice is development-labelled.
+    #[prost(bool, tag = "9")]
+    pub development: bool,
 }
 
 /// `MgtDevFault` (S2.13 PR-3): the card's relay of a storage failpoint; never the key prefix's bytes, a principal or a

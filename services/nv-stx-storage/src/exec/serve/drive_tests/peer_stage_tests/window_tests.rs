@@ -44,20 +44,20 @@ fn agreed() -> Negotiated {
 }
 
 /// The two ends of one C4 session.
-struct Wire {
-    c: Session,
-    t: Session,
+pub(super) struct Wire {
+    pub(super) c: Session,
+    pub(super) t: Session,
 }
 
 /// Feeds one frame to `to`: its header encoded, then decoded under `to`'s own limits, then its machine.
-fn feed(to: &mut Session, h: FrameHeader, body: &[u8]) -> Vec<Action> {
+pub(super) fn feed(to: &mut Session, h: FrameHeader, body: &[u8]) -> Vec<Action> {
     match FrameHeader::decode(&h.encode(), to.decode_limits()) {
         Ok(h) => to.on_frame(h, body, 10),
         Err(e) => panic!("the receiver's decoder refused the header: {e:?}"),
     }
 }
 
-fn sends(actions: Vec<Action>) -> Vec<(FrameHeader, Vec<u8>)> {
+pub(super) fn sends(actions: Vec<Action>) -> Vec<(FrameHeader, Vec<u8>)> {
     actions
         .into_iter()
         .map(|a| match a {
@@ -69,7 +69,7 @@ fn sends(actions: Vec<Action>) -> Vec<(FrameHeader, Vec<u8>)> {
 
 impl Wire {
     /// Both machines through HELLO, HELLO_ACK and HELLO_FINISH to Ready.
-    fn ready() -> Self {
+    pub(super) fn ready() -> Self {
         let mut c = Session::new(Side::Initiator, SessionConfig::default(), 0);
         let mut t = Session::new(Side::Acceptor, SessionConfig::default(), 0);
         let pre = |ty| FrameHeader::new(ty, 0, 0, 0, DecodeLimits::PRE_HELLO).unwrap();
@@ -87,7 +87,7 @@ impl Wire {
     }
 
     /// The coordinator opens a stream with `env`; the target's machine takes it (its actions are returned).
-    fn request(&mut self, env: &proto::Envelope, end: bool) -> (u64, Vec<Action>) {
+    pub(super) fn request(&mut self, env: &proto::Envelope, end: bool) -> (u64, Vec<Action>) {
         let sid = self.c.open_stream_for(service::PEER, env.method).unwrap();
         let body = env.encode_to_vec();
         let flags = if end { END_STREAM } else { 0 };
@@ -107,7 +107,7 @@ impl Wire {
     }
 
     /// The coordinator sends one EVENT; the target's machine takes it and returns the credit.
-    fn coord_event(&mut self, sid: u64, ev: &px::StreamEvent, end: bool) {
+    pub(super) fn coord_event(&mut self, sid: u64, ev: &px::StreamEvent, end: bool) {
         self.c.send_event(sid).unwrap();
         let body = ev.encode_to_vec();
         let flags = if end { END_STREAM } else { 0 };
@@ -135,7 +135,7 @@ impl Wire {
     }
 
     /// The target sends one EVENT; the coordinator's machine takes it and returns the credit. Returns it decoded.
-    fn target_event(&mut self, sid: u64, ev: &px::StreamEvent) -> px::StreamEvent {
+    pub(super) fn target_event(&mut self, sid: u64, ev: &px::StreamEvent) -> px::StreamEvent {
         self.t.send_event(sid).unwrap();
         let body = ev.encode_to_vec();
         let h = FrameHeader::new(
@@ -154,7 +154,7 @@ impl Wire {
     }
 
     /// The target sends a RESPONSE (terminal when `end`); the coordinator's machine takes it. Returns it decoded.
-    fn respond(
+    pub(super) fn respond(
         &mut self,
         sid: u64,
         r: &proto::ResponseEnvelope,
@@ -181,7 +181,7 @@ impl Wire {
     }
 }
 
-fn payload_of(len: usize, seed: u8) -> Vec<u8> {
+pub(super) fn payload_of(len: usize, seed: u8) -> Vec<u8> {
     (0..len)
         .map(|i| {
             (i as u8)
@@ -193,6 +193,11 @@ fn payload_of(len: usize, seed: u8) -> Vec<u8> {
 
 /// A token from the coordinator kernel's issuer for these records of [`COMMIT`] to [`ALLOC`] on [`NODE`].
 fn token_for(ids: &[u8]) -> Vec<u8> {
+    token_for_under(ids, &key())
+}
+
+/// [`token_for`] under the C4 session key `key`.
+pub(super) fn token_for_under(ids: &[u8], key: &SessionCapKey) -> Vec<u8> {
     let service = me();
     let ids: Vec<RecordId> = ids
         .iter()
@@ -203,7 +208,9 @@ fn token_for(ids: &[u8]) -> Vec<u8> {
         &ReplicaWriteIssue {
             ctx: &c,
             commit_id: CommitId::from_bytes(COMMIT).unwrap(),
-            allocation: AllocationId::from_bytes(ALLOC).unwrap(),
+            allocation: nv_stx_auth::capability::ReplicaAllocation::Named(
+                AllocationId::from_bytes(ALLOC).unwrap(),
+            ),
             placement: pg(1),
             record_ids: &ids,
             target: ReplicaTarget {
@@ -223,7 +230,7 @@ fn token_for(ids: &[u8]) -> Vec<u8> {
             ttl_ms: None,
         },
         tid(0x99),
-        &key(),
+        key,
     )
     .unwrap()
     .token()
@@ -243,11 +250,20 @@ fn declared(n: u8, p: &[u8]) -> pp::StagedRecord {
 
 /// A windowed stage `stage` of records `n` with payloads `ps`.
 fn windowed_body(stage: u8, recs: &[(u8, &[u8])]) -> pp::StageProtected {
+    windowed_body_under(stage, recs, &key())
+}
+
+/// [`windowed_body`] with its token under the C4 session key `key`.
+pub(super) fn windowed_body_under(
+    stage: u8,
+    recs: &[(u8, &[u8])],
+    key: &SessionCapKey,
+) -> pp::StageProtected {
     let ids: Vec<u8> = recs.iter().map(|(n, _)| *n).collect();
     pp::StageProtected {
         stage_id: [stage; 16].to_vec(),
         records: recs.iter().map(|(n, p)| declared(*n, p)).collect(),
-        ..stage_body(token_for(&ids), ALLOC, 1)
+        ..stage_body(token_for_under(&ids, key), ALLOC, 1)
     }
 }
 
@@ -383,7 +399,7 @@ async fn stage_windowed(
     finish(b, w, s, &o, total).await
 }
 
-fn check_receipt(r: &proto::ResponseEnvelope, stage: u8, recs: &[(u8, &[u8])]) {
+pub(super) fn check_receipt(r: &proto::ResponseEnvelope, stage: u8, recs: &[(u8, &[u8])]) {
     let Some(Resp::StageReceipt(rc)) = &r.body else {
         panic!("a receipt: {r:?}");
     };
@@ -1076,6 +1092,52 @@ async fn s432_s2b_stalled_stage_releases_budget() {
     assert_eq!(b.target.staged_bytes(), 0);
     assert_eq!(
         state_of(&stage_state(&b, &mut s3).await, 0x95),
+        Some(state::ABANDONED)
+    );
+}
+
+/// DENY (S4.32 S5, #3900 L3): a windowed stage never outlives its StageProtected REQUEST's `budget_ms` (5 s here),
+/// even while each window re-arms the stall bound: tiny windows cannot hold the node budget past the coordinator's own
+/// deadline. The stage is aborted (abandoned, freed) and answered `DEADLINE_EXCEEDED`; PRESERVE: before the lifetime,
+/// with progress inside the bound, it is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s432_s5_a_windowed_stage_is_capped_by_its_request_budget() {
+    use crate::exec::peer_stage::PEER_STAGE_STALL_MS;
+    let bound = u64::from(PEER_STAGE_STALL_MS);
+    let (b, mut w, mut s, mut o, p) = holding("s5-lifetime", 0x9A, 10).await;
+    let stall = s.stall();
+    let post_len = MAX_WINDOW_POST as usize;
+    // progress at 3 s: the stall point moves to 7 s, past the 5 s lifetime
+    stall.advance(3_000);
+    send_window(&b, &mut w, &mut s, &mut o, &p[post_len..2 * post_len])
+        .await
+        .unwrap();
+    assert!(
+        bound > 2_000,
+        "harness: the stall point is past the lifetime"
+    );
+    // margins of 500 ms for the real time the harness spends (the session clock is real time plus the advances)
+    stall.advance(1_500);
+    assert!(
+        b.target.expire_stalled(&mut s).is_none(),
+        "PRESERVE: inside its lifetime and its stall bound"
+    );
+    stall.advance(600);
+    let (sid, r) = b
+        .target
+        .expire_stalled(&mut s)
+        .expect("DENY: past its REQUEST's budget");
+    assert_eq!(sid, o.sid);
+    assert_eq!(
+        refusal(&r),
+        (
+            RpcStatus::DeadlineExceeded,
+            code(err::ERR_DEADLINE_EXCEEDED)
+        )
+    );
+    assert_eq!(b.target.staged_bytes(), 0, "freed");
+    assert_eq!(
+        state_of(&stage_state(&b, &mut s).await, 0x9A),
         Some(state::ABANDONED)
     );
 }

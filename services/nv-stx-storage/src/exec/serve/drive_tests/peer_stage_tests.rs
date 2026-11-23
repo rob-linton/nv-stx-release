@@ -37,13 +37,17 @@ use nv_stx_rpc::proto::response_envelope::Body as Resp;
 use nv_stx_rpc::status::RpcStatus;
 use nv_stx_types::context::AdmissionRef;
 use nv_stx_types::generation::{AdmissionGeneration, InstanceGeneration, PlacementGeneration};
-use nv_stx_types::id::{AllocationId, CommitId, NodeId, RecordId, SecurityDomainId};
+use nv_stx_types::id::{
+    AllocationId, CommitId, InternalGenerationId, NodeId, RecordId, SecurityDomainId,
+};
+use nv_stx_types::scope::NamespaceScope;
 use nv_stx_types::topology::{InstanceRef, ServiceInstanceRef, ServiceRole};
 
 use super::super::{PoolData, PoolsStageHost};
 use super::{Root, SegIds, allocation, real_pool, walk};
 use crate::drives::{DriveConfig, DriveSet};
 use crate::exec::audit_sealer::run_tests::{ctx, tid, write_ctx};
+use crate::exec::peer_stage::fetch::{OwnerFuture, RecordOwners, StoredReader};
 use crate::exec::peer_stage::{PeerSession, PeerTarget};
 
 /// The target node: the node every real test pool's store names (`open_store`).
@@ -183,7 +187,9 @@ fn token(g: &Grant) -> Vec<u8> {
         &ReplicaWriteIssue {
             ctx: &c,
             commit_id: CommitId::from_bytes(COMMIT).unwrap(),
-            allocation: AllocationId::from_bytes(g.allocation).unwrap(),
+            // S4.32 S5 part 3: an all-zero grant allocation is the target-chosen marker
+            allocation: nv_stx_auth::capability::ReplicaAllocation::from_wire(g.allocation)
+                .unwrap(),
             placement: pg(g.placement),
             record_ids: &ids,
             target: ReplicaTarget {
@@ -281,6 +287,52 @@ struct Bed {
     pool: DriveId,
     set: Arc<DriveSet<nv_stx_cp_014_xfs_store::store::XfsStore>>,
     target: PeerTarget<PoolsStageHost>,
+    /// S2f: the bed's RecordOwner rows.
+    owners: Arc<Owners>,
+}
+
+/// S2f: the bed's RecordOwner `0x2B` rows, (namespace, record) → the `InternalGenerationId` it was written under, as
+/// CP-019's point read answers them (a record with no row answers `None`).
+#[derive(Default)]
+pub(in crate::exec::serve::drive_tests) struct Owners(std::sync::Mutex<Vec<OwnerRow>>);
+
+/// One RecordOwner row of the bed: namespace, record, the generation it was written under.
+type OwnerRow = ([u8; 16], [u8; 16], InternalGenerationId);
+
+impl Owners {
+    pub(in crate::exec::serve::drive_tests) fn insert(
+        &self,
+        scope: &NamespaceScope,
+        record: RecordId,
+        g: InternalGenerationId,
+    ) {
+        let mut m = self.0.lock().unwrap();
+        let (ns, r) = (*scope.namespace.as_bytes(), *record.as_bytes());
+        m.retain(|(n, id, _)| (*n, *id) != (ns, r));
+        m.push((ns, r, g));
+    }
+
+    fn remove(&self, scope: &NamespaceScope, record: RecordId) {
+        let (ns, r) = (*scope.namespace.as_bytes(), *record.as_bytes());
+        self.0
+            .lock()
+            .unwrap()
+            .retain(|(n, id, _)| (*n, *id) != (ns, r));
+    }
+}
+
+impl RecordOwners for Owners {
+    fn written_under<'a>(&'a self, scope: &'a NamespaceScope, record: RecordId) -> OwnerFuture<'a> {
+        let (ns, r) = (*scope.namespace.as_bytes(), *record.as_bytes());
+        let g = self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(n, id, _)| (*n, *id) == (ns, r))
+            .map(|(_, _, g)| *g);
+        Box::pin(async move { Ok(g) })
+    }
 }
 
 fn bed_with(tag: &str, pool: DriveId, placement: u64, drives: Option<Arc<dyn DynDriveIo>>) -> Bed {
@@ -288,6 +340,7 @@ fn bed_with(tag: &str, pool: DriveId, placement: u64, drives: Option<Arc<dyn Dyn
     let (root, store) = real_pool(&format!("s432s2-{tag}"), pool, ALLOC, &ids);
     let set = Arc::new(DriveSet::new(vec![store], DriveConfig::GENERIC).unwrap());
     let drives = drives.unwrap_or_else(|| Arc::clone(&set) as Arc<dyn DynDriveIo>);
+    let owners = Arc::new(Owners::default());
     let host = PoolsStageHost {
         pools: vec![PoolData {
             id: pool,
@@ -296,12 +349,15 @@ fn bed_with(tag: &str, pool: DriveId, placement: u64, drives: Option<Arc<dyn Dyn
         }],
         drives,
         placement: pg(placement),
+        reader: Some(Arc::clone(&set) as Arc<dyn StoredReader>),
+        owners: Some(Arc::clone(&owners) as Arc<dyn RecordOwners>),
     };
     Bed {
         root,
         pool,
         set,
         target: PeerTarget::new(node(NODE), instance(), DEVICE, admission(), host),
+        owners,
     }
 }
 
@@ -524,6 +580,91 @@ async fn s432_s2_deny_a_capability_for_another_namespace_node_or_allocation() {
     assert_eq!(walk(&b.root.0), before, "nothing written");
 }
 
+/// S4.32 S5 part 3 (item 3, the SEAM-08 co-owner nv-stx8's ruling (a)) at the target:
+/// - DENY: a marker stage under a token naming an allocation, and a named stage under a marker token: each
+///   AUZ_CAPABILITY_INVALID, nothing written (never a wildcard either way);
+/// - ALLOW: marker/marker stages into THIS node's own current write allocation of the namespace, and every receipt's
+///   locator names it (this node's pool and allocation), so the coordinator records the location, never the marker;
+/// - DENY: the marker on a node with no write allocation of the namespace is IO_ADMISSION_REJECTED, nothing written
+///   and no receipt.
+/// The named path is unchanged: `s432_s2_allow_a_legitimate_stage_yields_a_receipt_naming_the_target_node`, and
+/// `s432_s2_deny_a_capability_for_another_namespace_node_or_allocation` (a named allocation this node does not hold).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s432_s5_the_target_chosen_marker_at_the_target() {
+    let marker = [0u8; 16];
+    let b = bed("marker", [0xE7; 16]);
+    let before = walk(&b.root.0);
+    let invalid = (
+        RpcStatus::CapabilityInvalid,
+        code(auz::AUZ_CAPABILITY_INVALID),
+    );
+    let mut s = session(ServiceRole::Storage, COORD);
+    let named = token(&Grant::ok());
+    let r = b
+        .target
+        .serve(&mut s, &stage_env(stage_body(named, marker, 1)))
+        .await;
+    assert_eq!(refusal(&r), invalid, "a marker stage under a named token");
+    let mt = token(&Grant {
+        allocation: marker,
+        ..Grant::ok()
+    });
+    let r = b
+        .target
+        .serve(&mut s, &stage_env(stage_body(mt.clone(), ALLOC, 1)))
+        .await;
+    assert_eq!(refusal(&r), invalid, "a named stage under a marker token");
+    assert_eq!(walk(&b.root.0), before, "nothing written");
+    // ALLOW: marker/marker, a fresh session (the token is first-seen per session)
+    let mut s = session(ServiceRole::Storage, COORD);
+    let r = b
+        .target
+        .serve(&mut s, &stage_env(stage_body(mt, marker, 1)))
+        .await;
+    let Some(Resp::StageReceipt(rc)) = &r.body else {
+        panic!("a receipt: {r:?}");
+    };
+    assert_eq!(rc.receipts.len(), 2);
+    for w in &rc.receipts {
+        let loc = decode_locator(&w.locator).unwrap();
+        assert_eq!(loc.pool_id, b.pool, "this node's own pool");
+        assert_eq!(loc.allocation_id, ALLOC, "this node's own allocation");
+        assert_eq!(w.node, NODE.to_vec());
+    }
+    // DENY: no write allocation of the namespace on this node
+    let ids = Arc::new(SegIds(AtomicU64::new(0)));
+    let (root, store) = real_pool("s432s2-marker-none", [0xE8; 16], ALLOC, &ids);
+    let set = Arc::new(DriveSet::new(vec![store], DriveConfig::GENERIC).unwrap());
+    let host = PoolsStageHost {
+        pools: vec![PoolData {
+            id: [0xE8; 16],
+            allocations: Vec::new(),
+            placement: None,
+        }],
+        drives: Arc::clone(&set) as Arc<dyn DynDriveIo>,
+        placement: pg(1),
+        reader: None,
+        owners: None,
+    };
+    let none = PeerTarget::new(node(NODE), instance(), DEVICE, admission(), host);
+    let before = walk(&root.0);
+    let mut s = session(ServiceRole::Storage, COORD);
+    let mt = token(&Grant {
+        allocation: marker,
+        ..Grant::ok()
+    });
+    let r = none
+        .serve(&mut s, &stage_env(stage_body(mt, marker, 1)))
+        .await;
+    assert_eq!(
+        refusal(&r),
+        (RpcStatus::Failed, code(io::IO_ADMISSION_REJECTED)),
+        "no allocation of the namespace here"
+    );
+    assert_eq!(walk(&root.0), before, "nothing written");
+    assert!(none.stages().is_empty(), "no stage, no receipt");
+}
+
 /// DENY: an expired placement generation. The coordinator validated this target under generation 2, but the target is
 /// at 1 (or the reverse): step 6 refuses it as stale (AUZ_STALE_GENERATION); a stage naming another generation than its
 /// token is invalid. Nothing is written.
@@ -688,12 +829,15 @@ fn faulty_bed(tag: &str, pool: DriveId, foreign_node: bool) -> Bed {
         }],
         drives,
         placement: pg(1),
+        reader: None,
+        owners: None,
     };
     Bed {
         root,
         pool,
         set,
         target: PeerTarget::new(node(NODE), instance(), DEVICE, admission(), host),
+        owners: Arc::new(Owners::default()),
     }
 }
 
@@ -818,7 +962,9 @@ fn issue_req<'a>(
     ReplicaWriteIssue {
         ctx: c,
         commit_id: CommitId::from_bytes(COMMIT).unwrap(),
-        allocation: AllocationId::from_bytes(ALLOC).unwrap(),
+        allocation: nv_stx_auth::capability::ReplicaAllocation::Named(
+            AllocationId::from_bytes(ALLOC).unwrap(),
+        ),
         placement: pg(1),
         record_ids: ids,
         target: ReplicaTarget {
@@ -898,3 +1044,15 @@ fn s432_s2_deny_the_issuers_refusal_rules() {
 
 // S4.32 S2b: the windowed stage through the real session machines
 mod window_tests;
+
+// S4.32 S2f: the holder's FetchSource through the real session machines (test-only: its fixture writes records)
+#[cfg(test)]
+mod fetch_tests;
+
+// S4.32 S2f round 2 (5): this bed behind the real acceptor (`acceptor::product_tests::storage_peer_tests`)
+#[cfg(test)]
+pub(crate) mod acceptor_kit;
+
+// S4.32 S5 copier: the coordinator's inverses of the target's wire conversions, over a real stage's receipts
+#[cfg(test)]
+mod copier_wire_tests;

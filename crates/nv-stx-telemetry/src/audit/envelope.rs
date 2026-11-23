@@ -342,6 +342,7 @@ const DETAILS: Shape = Shape {
         (kinds::DEP_UPGRADE_STARTED, &MGT_MEMBER),
         (kinds::DEP_UPGRADE_SETTLED, &MGT_MEMBER),
         (kinds::DEP_STORAGE_WEBHOOK_FILE_INSTALLED, &MGT_MEMBER),
+        (kinds::DEP_STORAGE_RELAUNCHED, &MGT_MEMBER),
         (kinds::DEV_OS_ACTION_RECONCILED, &MGT_MEMBER),
         (kinds::MGT_CLAIM_RENEWED, &MGT_MEMBER),
         (kinds::MGT_LOCAL_ONLY_REFUSED, &MGT_MEMBER),
@@ -386,6 +387,8 @@ const DETAILS: Shape = Shape {
         (kinds::MGT_DEVMODE_TEST_CLOCK_SCRIPT_SET, &LEAF),
         (kinds::MGT_NAMESPACE_SECURITY_DOMAIN_REGISTERED, &LEAF),
         (kinds::MGT_RECOVERY_RECONCILED, &LEAF),
+        (kinds::BIL_INVOICE_DRAFTED, &MGT_MEMBER),
+        (kinds::BIL_INVOICE_FINALIZED, &MGT_MEMBER),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
         (kinds::CON_BINDING_REMOVED, &LEAF),
@@ -501,6 +504,7 @@ fn member_number(d: &Details) -> u32 {
         Details::DepUpgradeStarted(_) => kinds::DEP_UPGRADE_STARTED,
         Details::DepUpgradeSettled(_) => kinds::DEP_UPGRADE_SETTLED,
         Details::DepStorageWebhookFileInstalled(_) => kinds::DEP_STORAGE_WEBHOOK_FILE_INSTALLED,
+        Details::DepStorageRelaunched(_) => kinds::DEP_STORAGE_RELAUNCHED,
         Details::DevOsActionReconciled(_) => kinds::DEV_OS_ACTION_RECONCILED,
         Details::MgtClaimRenewed(_) => kinds::MGT_CLAIM_RENEWED,
         Details::MgtLocalOnlyRefused(_) => kinds::MGT_LOCAL_ONLY_REFUSED,
@@ -553,6 +557,8 @@ fn member_number(d: &Details) -> u32 {
             kinds::MGT_NAMESPACE_SECURITY_DOMAIN_REGISTERED
         }
         Details::MgtRecoveryReconciled(_) => kinds::MGT_RECOVERY_RECONCILED,
+        Details::BilInvoiceDrafted(_) => kinds::BIL_INVOICE_DRAFTED,
+        Details::BilInvoiceFinalized(_) => kinds::BIL_INVOICE_FINALIZED,
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
         Details::ConBindingRemoved(_) => kinds::CON_BINDING_REMOVED,
@@ -1515,6 +1521,25 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 "details.content_len",
             )
         }
+        // CP-001 / S4.23 T2 (b) P2: the reason, the effective generations and the new values' digest, never a value; a
+        // failing launch (reason 2) installed nothing new, so it names one generation and no digest
+        Details::DepStorageRelaunched(m) => {
+            common_ok(m.common.as_ref())?;
+            ensure(matches!(m.reason, 1 | 2), "details.reason")?;
+            let failing = m.reason == 2;
+            ensure(
+                if failing {
+                    m.to_generation == m.from_generation
+                } else {
+                    m.to_generation >= m.from_generation
+                },
+                "details.to_generation",
+            )?;
+            ensure(
+                m.values_sha256.is_empty() || (!failing && m.values_sha256.len() == 32),
+                "details.values_sha256",
+            )
+        }
         // S2.12, per SEAM-17 §3.18.7: the session, the action, the command and the body's digest, never the body
         Details::DevOsActionReconciled(m) => {
             common_ok(m.common.as_ref())?;
@@ -2001,6 +2026,33 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 "details.previous_stopped_at_ms",
             )?;
             ensure(m.session_context.len() <= 256, "details.session_context")
+        }
+        Details::BilInvoiceDrafted(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-25 INV-BIL-35: (S4.20 P3) the namespace and the invoice by their 16-byte IDs, the revision, the
+            // period and the request key's 8-byte fingerprint only; never an amount, a line or the key
+            ensure(id16(&m.namespace_id), "details.namespace_id")?;
+            ensure(id16(&m.invoice_id), "details.invoice_id")?;
+            ensure(m.revision >= 1, "details.revision")?;
+            ensure(m.period_start_ms >= 0, "details.period_start_ms")?;
+            ensure(m.period_end_ms > m.period_start_ms, "details.period_end_ms")?;
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
+        Details::BilInvoiceFinalized(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-25 INV-BIL-35: (S4.20 P3) the namespace and the invoice by their 16-byte IDs, the finalized
+            // revision, the gap-free number and its sequence, the inputs' 32-byte digest and the request key's 8-byte
+            // fingerprint only; never an amount, a line or the key
+            ensure(id16(&m.namespace_id), "details.namespace_id")?;
+            ensure(id16(&m.invoice_id), "details.invoice_id")?;
+            ensure(m.revision >= 2, "details.revision")?;
+            ensure(
+                !m.number.is_empty() && m.number.len() <= 64,
+                "details.number",
+            )?;
+            ensure(m.seq >= 1, "details.seq")?;
+            ensure(m.inputs_digest.len() == 32, "details.inputs_digest")?;
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
         }
         Details::MgtAccountCreated(m) | Details::MgtAccountDisabled(m) => {
             common_ok(m.common.as_ref())?;

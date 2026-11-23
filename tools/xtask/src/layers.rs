@@ -445,6 +445,11 @@ const JOB_SOURCE_CALLERS: &[(&str, &str)] = &[(
 const REPLICA_WRITE_MINT: &str = "replica-write-mint";
 /// The one package that may enable [`REPLICA_WRITE_MINT`].
 const REPLICA_WRITE_MINT_GRANTEE: &str = "nv-stx-storage";
+/// S4.32 slice S2f (the SEAM-08 owner nv-stx8's decision of 23 November 2026): the kernel feature of the coordinator's
+/// `PeerFetch` (kind 7) issuer, granted to nv-stx-storage alone.
+const PEER_FETCH_MINT: &str = "peer-fetch-mint";
+/// The one package that may enable [`PEER_FETCH_MINT`].
+const PEER_FETCH_MINT_GRANTEE: &str = "nv-stx-storage";
 /// S4.18 T5-1b (SEAM-14 owner nv-stx7's OK of 21 November 2026, C2; the XO's mint-seal condition): the kernel feature
 /// of the export-read mint, granted to nv-stx-storage alone and enabled there only by [`EXPORT_READ_MINT_FEATURE`].
 const EXPORT_READ_MINT: &str = "export-read-mint";
@@ -2664,6 +2669,14 @@ fn check_feature_grants(ws: &Workspace, layers: &Layers) -> Findings {
                     p.name
                 ));
             }
+            // S4.32 S2f: `peer-fetch-mint` is storage's alone, whatever the enabler's row
+            if dep == KERNEL && feat == PEER_FETCH_MINT && p.name != PEER_FETCH_MINT_GRANTEE {
+                f.err(format!(
+                    "INV-WS-40: {} enables {KERNEL}/{PEER_FETCH_MINT}, granted to \
+                     {PEER_FETCH_MINT_GRANTEE} alone (S4.32 S2f)",
+                    p.name
+                ));
+            }
             // S4.18 T5-1b (nv-stx7's C2, the XO's mint seal): `export-read-mint` is storage's alone, whatever the
             // enabler's row
             if dep == KERNEL && feat == EXPORT_READ_MINT && p.name != EXPORT_READ_MINT_GRANTEE {
@@ -2795,6 +2808,12 @@ fn check_feature_grants(ws: &Workspace, layers: &Layers) -> Findings {
                     f.err(format!(
                         "INV-WS-40: {KERNEL} feature {name} implies {REPLICA_WRITE_MINT}, granted to \
                          {REPLICA_WRITE_MINT_GRANTEE} alone (S4.32 S2)"
+                    ));
+                }
+                if name != PEER_FETCH_MINT && list.iter().any(|x| x == PEER_FETCH_MINT) {
+                    f.err(format!(
+                        "INV-WS-40: {KERNEL} feature {name} implies {PEER_FETCH_MINT}, granted to \
+                         {PEER_FETCH_MINT_GRANTEE} alone (S4.32 S2f)"
                     ));
                 }
                 // S3.6 slice 1a: nor `tenant-create-mint`; the two tenant funnels' features never imply each other
@@ -9179,6 +9198,54 @@ mod tests {
         assert!(f.ok(), "the real tree: {f:?}");
     }
 
+    /// S4.32 slice S2f: `nv-stx-kernel/peer-fetch-mint` is storage's alone. PRESERVE: storage's `data-path` naming it,
+    /// and the real tree (where `data-path` reaches it). DENY: the lb, object-io and the agent enabling it, the lb even
+    /// with the feature added to its `[kernel-features]` row, and a kernel feature implying it.
+    #[test]
+    fn s432_s2f_peer_fetch_mint_is_storage_only() {
+        let l = layers();
+        let kernel = || {
+            let mut p = test_pkg(KERNEL, json!({}), &["nv-stx-types"]);
+            p.features.insert(PEER_FETCH_MINT.into(), vec![]);
+            p.features.insert("object".into(), vec![]);
+            p
+        };
+        let named = format!("{KERNEL}/{PEER_FETCH_MINT}");
+        let with = |pkg: &str, feat: &str| {
+            let mut p = test_pkg(pkg, json!({}), &[KERNEL]);
+            p.features.insert(feat.into(), vec![named.clone()]);
+            p
+        };
+        let ok = check_feature_grants(
+            &ws(vec![kernel(), with(PEER_FETCH_MINT_GRANTEE, "data-path")]),
+            &l,
+        );
+        assert!(ok.ok(), "storage data-path: {ok:?}");
+        for pkg in ["nv-stx-lb", "nv-stx-object-io", "nv-stx-agent"] {
+            let bad = ws(vec![kernel(), with(pkg, "x")]);
+            assert!(check_feature_grants(&bad, &l).has("INV-WS-40"), "{pkg}");
+        }
+        let mut granted = l.clone();
+        granted
+            .kernel_features
+            .entry("nv-stx-lb".into())
+            .or_default()
+            .push(PEER_FETCH_MINT.into());
+        let bad = ws(vec![kernel(), with("nv-stx-lb", "x")]);
+        assert!(check_feature_grants(&bad, &granted).has("INV-WS-40"));
+        let mut implied = kernel();
+        implied
+            .features
+            .insert("object".into(), vec![PEER_FETCH_MINT.into()]);
+        let bad = ws(vec![implied, with(PEER_FETCH_MINT_GRANTEE, "data-path")]);
+        assert!(check_feature_grants(&bad, &l).has("INV-WS-40"));
+        let real = Workspace::load(&crate::root()).expect("workspace loads (harness)");
+        let storage = real.pkgs.get(PEER_FETCH_MINT_GRANTEE).expect("storage");
+        assert!(feature_closure(storage, "data-path").contains(&named));
+        let f = check_feature_grants(&real, &l);
+        assert!(f.ok(), "the real tree: {f:?}");
+    }
+
     /// S4.18 T5-1b (SEAM-14 owner nv-stx7's C2; the XO's mint-seal condition): `nv-stx-kernel/export-read-mint` is
     /// storage's alone, through its `data-path` feature alone. PRESERVE: storage's `data-path` naming it, and the real
     /// tree (where `data-path` and the default set reach it). DENY: the lb, object-io and the agent enabling it (even
@@ -11789,12 +11856,12 @@ mod tests {
             // S4.20 P1b-3b2 (pilot; nv-stx's SEAM-01/02 YES of 19 November 2026): the agent's row also holds the kinds
             // of its kernel's AGENT_PILOT_ISSUED list (read from ids.rs, resolved through the DM registry), whose
             // §3.2 row is owed in the docs PR; that list is exactly GapRecordId 0x009B and (S4.20 P2-5, nv-stx's Q8b YES)
-            // UsageCorrectionId 0x009C
+            // UsageCorrectionId 0x009C, and (S4.20 P3 prerequisite, XO ruling of 23 November 2026) InvoiceId 0x0095
             if pkg == "nv-stx-agent" {
                 let pilot = agent_pilot_issued(ids_rs, &l);
                 assert_eq!(
                     pilot,
-                    BTreeSet::from([0x009B, 0x009C]),
+                    BTreeSet::from([0x009B, 0x009C, 0x0095]),
                     "AGENT_PILOT_ISSUED"
                 );
                 want.extend(pilot);

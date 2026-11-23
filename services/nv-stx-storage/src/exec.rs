@@ -276,6 +276,16 @@ pub(crate) mod peer_stage;
 // slot deadline and per-peer breaker); a callable API, no product write path uses it yet (S5 does)
 #[cfg(feature = "data-path")]
 pub(crate) mod peer_client;
+// S4.32 slice S5: one PUT's cross-server placement at its W1 pin (C3, D2, R, U, local-dev) and its W6 re-check
+#[cfg(feature = "data-path")]
+pub(crate) mod cross_server;
+// S4.32 slice S5 part 2: the cross-server copier (each bound copies PUT's peer slots staged over C4 through a
+// `DynDriveIo` beside the node's own drives, and its W6 re-check)
+#[cfg(feature = "data-path")]
+pub(crate) mod copier;
+// S4.32 slice S5 part 3: the bed's `servers[]` W1 source (the `server` labels of a bed config); INTERIM until S5b
+#[cfg(feature = "data-path")]
+pub(crate) mod bed_servers;
 // P3b-2 S4: where the exec server's metadata, stand-ins and rings come from (the bed file, or the product start)
 #[cfg(feature = "data-path")]
 pub(crate) mod source;

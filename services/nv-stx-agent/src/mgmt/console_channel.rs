@@ -46,7 +46,7 @@
 //! renewal with its cause; never a key, a nonce, a signature or a certificate.
 
 use std::num::NonZeroU64;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -93,7 +93,7 @@ use super::console::delegation::{
 use super::console::desired::accept_receipt;
 use super::console::dev;
 use super::console::dispatch;
-use super::console::renew::RenewStore;
+use super::console::renew::{ConsoleRevoked, RenewStore};
 use super::console_contact::{self, CONNECT_TIMEOUT, Origin, REGISTERED_DEVICES_PATH};
 use super::listener::OsEntropy;
 use super::package::PackageHost;
@@ -430,6 +430,10 @@ pub(crate) struct ChannelState {
     release: Mutex<Option<ReleaseReason>>,
     /// Wakes the session to send that notice.
     release_wake: tokio::sync::Notify,
+    /// How many connections the task has started (TCP dials), for the tests' redial counts.
+    dials: AtomicU64,
+    /// How many sessions ended because the h2 connection ended first (instrumentation, S5.16 task 5).
+    conn_ended: AtomicU64,
 }
 
 impl ChannelState {
@@ -457,6 +461,18 @@ impl ChannelState {
 
     fn set(&self, up: bool) {
         self.connected.store(up, Ordering::SeqCst);
+    }
+
+    /// How many connections the task has started.
+    #[cfg(test)]
+    pub(crate) fn dials(&self) -> u64 {
+        self.dials.load(Ordering::SeqCst)
+    }
+
+    /// How many sessions ended because the h2 connection ended first.
+    #[cfg(test)]
+    pub(crate) fn conn_ended(&self) -> u64 {
+        self.conn_ended.load(Ordering::SeqCst)
     }
 
     /// Why the last session or attempt ended (`None` before the first ended).
@@ -600,6 +616,9 @@ pub(crate) enum Close {
     H2,
     /// A status other than `200` with the channel content type.
     Refused(u16),
+    /// S5.16 task 5: the console refused the channel open `409` with the problem's `detail_code`
+    /// `CON_CREDENTIAL_REVOKED` (SEAM-23 §3.6.2: it revoked this credential while the card was away).
+    RefusedRevoked,
     /// The console ended its body, reset the stream or lost the connection.
     Ended,
     /// No frame from the console for 3 × the heartbeat (or no HELLO_ACK in the handshake time).
@@ -633,6 +652,10 @@ pub(crate) enum Close {
     /// does; the card closed with `GOAWAY` and reconnects at once, so the console plans the next upgrade from the new
     /// generation (its `expected_core_generation` is the live HELLO's key 16), never the stale one.
     CoreChanged,
+    /// S3.11 (`dev-failpoints` only): `con.channel.drop_mid_op` fired on an install or update request the route had
+    /// served; the card reset the stream with no RESPONSE and reconnects with the normal backoff.
+    #[cfg(feature = "dev-failpoints")]
+    FaultDropped,
 }
 
 /// What the card had queued when it closed `backpressure` (the close's warn logs it).
@@ -664,6 +687,7 @@ impl Close {
             Close::Tls(_) => "tls",
             Close::H2 => "h2",
             Close::Refused(_) => "refused",
+            Close::RefusedRevoked => "refused_credential_revoked",
             Close::Ended => "ended",
             Close::Silent => "silent",
             Close::GoAway(_) => "goaway",
@@ -676,6 +700,8 @@ impl Close {
             Close::DataStack => "data_stack_changed",
             Close::ModeChanged => "mode_changed",
             Close::CoreChanged => "core_changed",
+            #[cfg(feature = "dev-failpoints")]
+            Close::FaultDropped => "fault_drop_mid_op",
         }
     }
 
@@ -685,8 +711,17 @@ impl Close {
             Close::Tls(c) | Close::Sent(c) => c.get(),
             Close::Refused(s) => u32::from(s),
             Close::GoAway(c) | Close::SessionError(c) => c,
+            Close::RefusedRevoked => con::CON_CREDENTIAL_REVOKED.get(),
             _ => 0,
         }
+    }
+
+    /// Whether the console revoked the session's credential (SEAM-23 §3.6.2): its `SESSION_ERROR(CON_CREDENTIAL_REVOKED)`
+    /// or a channel open refused with that code. Every other close (`CON_BINDING_STALE` included, a transport loss, a
+    /// `GOAWAY`) is not, and keeps the binding and the backoff.
+    pub(crate) fn console_revoked(self) -> bool {
+        matches!(self, Close::RefusedRevoked)
+            || self == Close::SessionError(con::CON_CREDENTIAL_REVOKED.get())
     }
 }
 
@@ -802,6 +837,7 @@ pub(crate) async fn run(
         // WP-D1-04 task 3: key 20.2 from the data stack's units now (systemctl children: off the runtime; a probe that
         // panics is not ready)
         t.data_ready = data_stack.sample_now().await;
+        state.dials.fetch_add(1, Ordering::SeqCst);
         let close = attempt(
             &t,
             &keys,
@@ -815,6 +851,27 @@ pub(crate) async fn run(
         let was_up = state.is_connected();
         state.set(false);
         state.closed(close);
+        // S5.16 task 5 (SEAM-23 §3.6.2): the console revoked the session's credential. The one handler journals the
+        // binding revoked at the session's own generation; then the card stops reconnecting (no backoff loop) until a
+        // local re-authorization (which starts a new channel task) or unregister. A notice for another generation, or a
+        // batch that could not be written, takes the normal backoff: the next refusal acts
+        if close.console_revoked() {
+            match renewal
+                .store
+                .console_revoked(t.binding_id, t.credential_generation)
+            {
+                ConsoleRevoked::Revoked | ConsoleRevoked::NotActive => {
+                    tracing::warn!(
+                        binding_generation = t.g.get(),
+                        credential_generation = t.credential_generation.get(),
+                        cause = close.cause(),
+                        "nvcc/1 channel ended: the console revoked the credential; not dialled again"
+                    );
+                    return;
+                }
+                ConsoleRevoked::OtherGeneration | ConsoleRevoked::Unavailable => {}
+            }
+        }
         if close == Close::Renewed {
             // RN-7 step 4: reconnect at once with the new credential
             tracing::info!(
@@ -953,9 +1010,28 @@ async fn attempt(
     else {
         return Close::H2;
     };
+    let session = exchange(
+        client, t, &origin, state, keys, renewal, devmode, packages, data_stack,
+    );
+    tokio::pin!(session);
     let close = tokio::select! {
-        _ = &mut conn => return Close::Ended,
-        c = exchange(client, t, &origin, state, keys, renewal, devmode, packages, data_stack) => c,
+        r = &mut conn => {
+            state.conn_ended.fetch_add(1, Ordering::SeqCst);
+            // S5.16 task 5: the frames the connection delivered before it ended (a SESSION_ERROR, a refusal and its
+            // problem body) are still read, so the session's own close is not lost to the race; bounded
+            let close = tokio::time::timeout(FLUSH, &mut session)
+                .await
+                .unwrap_or(Close::Ended);
+            tracing::warn!(
+                binding_generation = t.g.get(),
+                error = ?r.err(),
+                cause = close.cause(),
+                code = close.code(),
+                "nvcc/1 the h2 connection ended before the session returned its close"
+            );
+            return close;
+        }
+        c = &mut session => c,
     };
     // the session's handles are gone: let a last SESSION_ERROR leave, bounded
     let _ = tokio::time::timeout(FLUSH, &mut conn).await;
@@ -1013,6 +1089,14 @@ async fn exchange(
         .and_then(|v| v.to_str().ok())
         == Some(CHANNEL_CONTENT_TYPE);
     if status != 200 || !typed {
+        // S5.16 task 5: a 409 names its cause in the problem's detail_code; only CON_CREDENTIAL_REVOKED is acted on
+        if status == 409
+            && problem_detail(resp.into_body(), handshake)
+                .await
+                .is_some_and(|d| con::CON_CREDENTIAL_REVOKED.name() == Some(d.as_str()))
+        {
+            return Close::RefusedRevoked;
+        }
         return Close::Refused(status);
     }
     let mut s = Session {
@@ -1052,21 +1136,37 @@ pub(crate) async fn exchange_over_state(
     packages: Option<Arc<PackageHost>>,
     state: &ChannelState,
 ) -> Close {
+    // E1's e2e serves the upload routes only; no development-mode state (the card is in Production)
+    exchange_over_dev(client, t, keys, renew, packages, state, None).await
+}
+
+/// [`exchange_over_state`] with the node's development-mode state `devmode` (S3.11: its failpoint registry, which the
+/// channel's `con.channel.drop_mid_op` site reads); the session's target takes the mode and epoch `devmode` holds.
+#[cfg(test)]
+pub(crate) async fn exchange_over_dev(
+    client: h2::client::SendRequest<Bytes>,
+    t: &ChannelTarget,
+    keys: &Keys,
+    renew: Arc<RenewStore>,
+    packages: Option<Arc<PackageHost>>,
+    state: &ChannelState,
+    devmode: Option<Arc<crate::devmode::DevMode>>,
+) -> Close {
     let Some(origin) = Origin::of(&t.console_url) else {
         return Close::Config;
     };
+    let t = with_mode(t.clone(), devmode.as_deref());
     let mut renewal = Renewal::new(renew, ChannelTiming::PRODUCTION);
     exchange(
         client,
-        t,
+        &t,
         &origin,
         state,
         keys,
         &mut renewal,
-        // E1's e2e serves the upload routes only; no development-mode state (the card is in Production)
-        None,
+        devmode.as_ref(),
         packages.as_ref(),
-        // nor a data stack to watch
+        // no data stack to watch
         None,
     )
     .await
@@ -1692,13 +1792,27 @@ impl Session {
                                     Ok(ConsoleOp::Unimplemented) => refusal(req.request_id, err::ERR_UNSUPPORTED),
                                     // WP-D1-02 E1: §3.12 step 10, the node route as the binding's console delegate
                                     Ok(ConsoleOp::Http(call)) => {
-                                        dispatch::http(
+                                        #[cfg(feature = "dev-failpoints")]
+                                        let mid_op = super::console::faults::install_or_update(call.method, call.group);
+                                        let resp = dispatch::http(
                                             call,
                                             req.request_id,
                                             tt.binding_id,
                                             self.packages.as_ref(),
                                         )
-                                        .await
+                                        .await;
+                                        // S3.11 con.channel.drop_mid_op: the route did its work, its answer never
+                                        // leaves; the stream is reset as a lost connection is
+                                        #[cfg(feature = "dev-failpoints")]
+                                        if mid_op
+                                            && super::console::faults::channel_point(
+                                                self.devmode.as_deref().map(crate::devmode::DevMode::faults),
+                                            )
+                                        {
+                                            self.send.send_reset(h2::Reason::CANCEL);
+                                            return Close::FaultDropped;
+                                        }
+                                        resp
                                     }
                                     Err(code) => refusal(req.request_id, code),
                                 };
@@ -1741,6 +1855,37 @@ struct InFlight {
     request_id: RequestId,
     /// `RENEW_TTL_MS` after the REQUEST was queued.
     deadline: Instant,
+}
+
+/// The bound on a refused channel open's problem body the card reads.
+const MAX_PROBLEM_BODY: usize = 8 * 1024;
+
+/// The `detail_code` of a refused channel open's problem document, read within `within` and [`MAX_PROBLEM_BODY`];
+/// `None` for no body, a body past either bound, or no `detail_code`.
+async fn problem_detail(mut body: RecvStream, within: Duration) -> Option<String> {
+    let read = async {
+        let mut buf = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.ok()?;
+            let _ = body.flow_control().release_capacity(chunk.len());
+            buf.extend_from_slice(&chunk);
+            if buf.len() > MAX_PROBLEM_BODY {
+                return None;
+            }
+        }
+        Some(buf)
+    };
+    let buf = tokio::time::timeout(within, read).await.ok()??;
+    problem_detail_of(&buf)
+}
+
+/// The `detail_code` member of a problem document `body`, if it has one.
+pub(crate) fn problem_detail_of(body: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct P {
+        detail_code: Option<String>,
+    }
+    serde_json::from_slice::<P>(body).ok()?.detail_code
 }
 
 fn session_error_code(body: &[u8]) -> u32 {
@@ -1808,6 +1953,9 @@ mod tests {
         assert_eq!(retry_after_failure_s(1_000, 2_000), 2_000);
 
         let d = std::env::temp_dir().join(format!("nvstx-renew-due-{}", std::process::id()));
+        // a fresh journal: an earlier process of the same pid left this directory and its `<dir>.audit` sibling
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(crate::journal::store::audit_dir_of(&d));
         let _ = std::fs::create_dir_all(&d);
         let store = crate::journal::store::Store::open_settled(&d, [0x42; 16]).unwrap();
         let j: Arc<Mutex<dyn crate::bootstrap_store::Journal>> = Arc::new(Mutex::new(store));
@@ -2096,6 +2244,45 @@ mod tests {
         // without a development-mode state the target is unchanged
         assert_eq!(with_mode(t.clone(), None).mode, ModeCode::Development);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// S5.16 task 5 (SEAM-23 §3.6.2): which closes run `con.binding.console_revoked`. DENY (the redials end): the
+    /// console's `SESSION_ERROR(CON_CREDENTIAL_REVOKED)` and a channel open refused `409` whose problem names
+    /// `CON_CREDENTIAL_REVOKED`. ALLOW (the binding and the R-C7 backoff are kept): `SESSION_ERROR(CON_BINDING_STALE)`,
+    /// a `GOAWAY` carrying the revoked code, a plain `409` (another detail, none, or a body that is no problem), a
+    /// transport loss and a silent console.
+    #[test]
+    fn only_a_console_credential_revocation_ends_the_redials() {
+        let revoked = con::CON_CREDENTIAL_REVOKED.get();
+        assert!(Close::SessionError(revoked).console_revoked());
+        assert!(Close::RefusedRevoked.console_revoked());
+        assert_eq!(Close::RefusedRevoked.code(), revoked);
+        for keep in [
+            Close::SessionError(con::CON_BINDING_STALE.get()),
+            Close::SessionError(0),
+            Close::GoAway(revoked),
+            Close::Refused(409),
+            Close::Connect,
+            Close::Ended,
+            Close::Silent,
+            Close::Tls(err::ERR_DEPENDENCY_UNAVAILABLE),
+        ] {
+            assert!(!keep.console_revoked(), "{keep:?}");
+        }
+        // the 409's detail_code, read from the problem document
+        let problem = |d: &str| {
+            format!(r#"{{"type":"about:blank","status":409,"code":"fenced","detail_code":"{d}"}}"#)
+        };
+        assert_eq!(
+            problem_detail_of(problem("CON_CREDENTIAL_REVOKED").as_bytes()).as_deref(),
+            con::CON_CREDENTIAL_REVOKED.name()
+        );
+        assert_eq!(
+            problem_detail_of(problem("CON_BINDING_STALE").as_bytes()).as_deref(),
+            Some("CON_BINDING_STALE")
+        );
+        assert_eq!(problem_detail_of(br#"{"status":409}"#), None);
+        assert_eq!(problem_detail_of(b"not json"), None);
     }
 
     /// R-C7 backoff: 1 s doubling to 60 s in production, each wait jittered into [d/2, d].

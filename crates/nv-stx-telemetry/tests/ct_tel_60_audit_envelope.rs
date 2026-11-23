@@ -656,6 +656,16 @@ impl Flat {
                     f.b(&format!("{p}sha256"), &x.sha256);
                     f.u(&format!("{p}content_len"), x.content_len);
                 }
+                Some(Details::DepStorageRelaunched(x)) => {
+                    let p = f.m("details.dep_storage_relaunched");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.u(&format!("{p}reason"), u64::from(x.reason));
+                    f.u(&format!("{p}from_generation"), x.from_generation);
+                    f.u(&format!("{p}to_generation"), x.to_generation);
+                    f.b(&format!("{p}values_sha256"), &x.values_sha256);
+                }
                 Some(Details::DevOsActionReconciled(x)) => {
                     let p = f.m("details.dev_os_action_reconciled");
                     if let Some(c) = &x.common {
@@ -1082,6 +1092,33 @@ impl Flat {
                         x.previous_stopped_at_ms,
                     );
                     f.s(&format!("{p}session_context"), &x.session_context);
+                }
+                Some(Details::BilInvoiceDrafted(x)) => {
+                    let p = f.m("details.bil_invoice_drafted");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}namespace_id"), &x.namespace_id);
+                    f.b(&format!("{p}invoice_id"), &x.invoice_id);
+                    f.u(&format!("{p}revision"), x.revision);
+                    f.i(&format!("{p}period_start_ms"), x.period_start_ms);
+                    f.i(&format!("{p}period_end_ms"), x.period_end_ms);
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                    f.t(&format!("{p}development"), x.development);
+                }
+                Some(Details::BilInvoiceFinalized(x)) => {
+                    let p = f.m("details.bil_invoice_finalized");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}namespace_id"), &x.namespace_id);
+                    f.b(&format!("{p}invoice_id"), &x.invoice_id);
+                    f.u(&format!("{p}revision"), x.revision);
+                    f.s(&format!("{p}number"), &x.number);
+                    f.u(&format!("{p}seq"), x.seq);
+                    f.b(&format!("{p}inputs_digest"), &x.inputs_digest);
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                    f.t(&format!("{p}development"), x.development);
                 }
                 Some(Details::MgtDevFault(x)) => {
                     let p = f.m("details.mgt_dev_fault");

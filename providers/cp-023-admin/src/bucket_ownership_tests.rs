@@ -83,6 +83,7 @@ fn request(if_match: Option<u64>) -> DispatchRequest {
         }),
         principal_state_generation: PSG,
         kms_admin: None,
+        lent_ids: Vec::new(),
         query: Vec::new(),
         development_epoch: 0,
     }

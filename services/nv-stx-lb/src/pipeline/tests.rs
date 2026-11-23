@@ -6674,6 +6674,22 @@ fn put_script(
                         .get(n)
                         .copied()
                         .unwrap_or((nv_stx_rpc::status::RpcStatus::Failed, err::ERR_UNSUPPORTED));
+                    if d.put_retry_after_ms > 0 {
+                        // S4.32 S5: storage's refusal carrying a retry hint (a lone server's R1)
+                        return proto::ResponseEnvelope {
+                            status: status.to_wire(),
+                            error: Some(
+                                NvStxError::builder(code)
+                                    .retry_after(d.put_retry_after_ms)
+                                    .build()
+                                    .to_status()
+                                    .into(),
+                            ),
+                            required: None,
+                            body: None,
+                        }
+                        .encode_to_vec();
+                    }
                     refuse(status, code)
                 }
                 _ => refuse(nv_stx_rpc::status::RpcStatus::Failed, err::ERR_UNSUPPORTED),
@@ -6938,6 +6954,54 @@ fn a_changed_policy_is_refused_on_the_next_put_across_a_cached_lb_a_second_lb_an
         written.is_empty(),
         "no 100 Continue: {:?}",
         String::from_utf8_lossy(&written)
+    );
+}
+
+/// S4.32 S5 (the S5 row, DESIGN §3.6 R1), the lb half of "lone server ⇒ 503 with `Retry-After: 5` in the S3
+/// response, end to end from storage through the lb (EXEC path), before any byte": storage refuses the PutObject
+/// `Dispatch` before `Accepted` with FAILED `IO_ADMISSION_REJECTED` and `retry_after_ms` 5000 (its W1 pin's R1, as
+/// `nv-stx-storage` `s432_s5_a_lone_server_refuses_503_retry_after_5_before_any_byte` answers it); the S3 response is 503
+/// SlowDown with `Retry-After: 5`, and nothing was written on the connection (no `100 Continue`, so no body byte).
+/// PRESERVE: the same refusal without a hint renders 503 SlowDown with the lb's own `Retry-After: 1` (as before S5).
+#[test]
+fn s432_s5_a_lone_server_put_is_503_slowdown_with_retry_after_5_through_the_lb() {
+    let retry_after = |a: &Answer| {
+        a.response
+            .headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("retry-after"))
+            .map(|(_, v)| v.clone())
+    };
+    let refused = (
+        nv_stx_rpc::status::RpcStatus::Failed,
+        nv_stx_errors::io::IO_ADMISSION_REJECTED,
+    );
+    let mut d = world();
+    d.put_retry_after_ms = 5_000;
+    let (a, seen, written, _) =
+        put_through_storage("p-s432-r1", d, vec![refused], 1, vec![(0, expect_put("k"))]);
+    assert_eq!(seen.len(), 1, "the PUT was dispatched once: {seen:?}");
+    assert_refused(&a[0], 503, "SlowDown", "a lone server's R1");
+    assert_eq!(a[0].code, nv_stx_errors::io::IO_ADMISSION_REJECTED);
+    assert_eq!(retry_after(&a[0]).as_deref(), Some("5"), "Retry-After: 5");
+    assert!(
+        written.is_empty(),
+        "before any byte: no 100 Continue: {:?}",
+        String::from_utf8_lossy(&written)
+    );
+    // PRESERVE: no hint from storage keeps the lb's own hint
+    let (a, _, _, _) = put_through_storage(
+        "p-s432-r1-nohint",
+        world(),
+        vec![refused],
+        1,
+        vec![(0, expect_put("k"))],
+    );
+    assert_refused(&a[0], 503, "SlowDown", "no hint");
+    assert_eq!(
+        retry_after(&a[0]).as_deref(),
+        Some("1"),
+        "PRESERVE: no hint from storage keeps the lb's own 1 s, as before S5"
     );
 }
 
@@ -11076,30 +11140,28 @@ fn ct_s3_16_upload_part_copy_decides_source_and_part_separately_in_the_endpoints
     assert_eq!(a.code, nv_stx_errors::io::IO_PRECONDITION_FAILED);
 }
 
-/// WP-M0-20 4c slice 2b (SEAM-05 INV-IO-09): a copy that touches an encrypted bucket is refused with the one named code
-/// `ERR_UNSUPPORTED` (501 NotImplemented), after both decisions and before the source is resolved, so no storage call
-/// is made and nothing is read or written (interim until a re-seal copy exists). DENY: CopyObject out of an encrypted
-/// bucket into a raw one, into an encrypted bucket from a raw one, and between two encrypted buckets; UploadPartCopy
-/// from an encrypted source and into an encrypted destination. PRESERVE: a raw-to-raw CopyObject and UploadPartCopy are
-/// authorized and resolve their source (they reach the EXEC step: the 503 of no storage session in this harness).
+/// WP-M0-20 4c slice 2b, narrowed by S4.10d (SEAM-05 INV-IO-09; nv-stx5's SEAM-05 ruling Q1-Q3 of 22 November 2026).
+/// DENY: the pairs a copy still does not serve are refused with the one named code `ERR_UNSUPPORTED` (501
+/// NotImplemented) at `Stage::Relay`, after both decisions and before the source is resolved, so no storage call is made
+/// and nothing is read or written: CopyObject out of an encrypted bucket into a raw one; UploadPartCopy from an
+/// encrypted source, into an encrypted destination, and between two encrypted buckets; CopyObject into a bucket both
+/// encrypted and compressed, from a raw and from an encrypted source. ALLOW (the re-seal copy): CopyObject from a raw
+/// bucket into an encrypted one and between two encrypted buckets is authorized and resolves its source (it reaches the
+/// EXEC step: the 503 of no storage session in this harness; storage's sealing of that write is `put_tests`'
+/// `s410d_*` and `cp011_e2e`'s `cp011_e2e_s410d_*`). PRESERVE: a raw-to-raw CopyObject and UploadPartCopy are
+/// authorized and resolve their source.
 #[test]
-fn a_copy_touching_an_encrypted_bucket_is_refused_before_any_storage_call() {
+fn s410d_a_copy_into_encrypted_is_served_and_unserved_pairs_are_refused_before_storage() {
     let mut d = world().serving_plan();
     d.buckets.push((A, b"enc".to_vec(), OWNER));
     d.buckets.push((A, b"enc2".to_vec(), OWNER));
-    d.encrypted = vec![b"enc".to_vec(), b"enc2".to_vec()];
+    d.buckets.push((A, b"enclz".to_vec(), OWNER));
+    d.encrypted = vec![b"enc".to_vec(), b"enc2".to_vec(), b"enclz".to_vec()];
+    d.compressed = vec![b"enclz".to_vec()];
     let denied = [
         (
             copy_head(OWNER_KEY, SECRET, "/enc/src", "/own/dst"),
             "CopyObject encrypted to raw",
-        ),
-        (
-            copy_head(OWNER_KEY, SECRET, "/own/src", "/enc/dst"),
-            "CopyObject raw to encrypted",
-        ),
-        (
-            copy_head(OWNER_KEY, SECRET, "/enc/src", "/enc2/dst"),
-            "CopyObject encrypted to encrypted",
         ),
         (
             part_copy_head(OWNER_KEY, SECRET, "/enc/src", "/own/dst", None),
@@ -11109,24 +11171,55 @@ fn a_copy_touching_an_encrypted_bucket_is_refused_before_any_storage_call() {
             part_copy_head(OWNER_KEY, SECRET, "/own/src", "/enc/dst", None),
             "UploadPartCopy into an encrypted destination",
         ),
+        (
+            part_copy_head(OWNER_KEY, SECRET, "/enc/src", "/enc2/dst", None),
+            "UploadPartCopy encrypted to encrypted",
+        ),
+        (
+            copy_head(OWNER_KEY, SECRET, "/own/src", "/enclz/dst"),
+            "CopyObject raw into encrypted and compressed",
+        ),
+        (
+            copy_head(OWNER_KEY, SECRET, "/enc/src", "/enclz/dst"),
+            "CopyObject encrypted into encrypted and compressed",
+        ),
     ];
-    let mut reqs: Vec<(&str, Vec<u8>)> = denied.iter().map(|(h, _)| (NAME, h.clone())).collect();
-    reqs.push((NAME, copy_head(OWNER_KEY, SECRET, "/own/src", "/own2/dst")));
-    reqs.push((
-        NAME,
-        part_copy_head(OWNER_KEY, SECRET, "/own/src", "/own2/dst", None),
-    ));
+    let allowed = [
+        (
+            copy_head(OWNER_KEY, SECRET, "/own/src", "/enc/dst"),
+            "CopyObject raw to encrypted",
+        ),
+        (
+            copy_head(OWNER_KEY, SECRET, "/enc/src", "/enc2/dst"),
+            "CopyObject encrypted to encrypted",
+        ),
+        (
+            copy_head(OWNER_KEY, SECRET, "/own/src", "/own2/dst"),
+            "a raw-to-raw CopyObject",
+        ),
+        (
+            part_copy_head(OWNER_KEY, SECRET, "/own/src", "/own2/dst", None),
+            "a raw-to-raw UploadPartCopy",
+        ),
+    ];
+    let reqs: Vec<(&str, Vec<u8>)> = denied
+        .iter()
+        .chain(&allowed)
+        .map(|(h, _)| (NAME, h.clone()))
+        .collect();
     let (a, d) = answers("p-copy-enc", d, directory(NAME), true, reqs);
     for (answer, (_, what)) in a.iter().zip(&denied) {
         assert_refused(answer, 501, "NotImplemented", what);
         assert_eq!(answer.code, err::ERR_UNSUPPORTED, "{what}");
+        assert_eq!(answer.stage, Stage::Relay, "{what}");
     }
-    assert_authorized(&a[5], "a raw-to-raw CopyObject");
-    assert_authorized(&a[6], "a raw-to-raw UploadPartCopy");
+    for (answer, (_, what)) in a[denied.len()..].iter().zip(&allowed) {
+        assert_authorized(answer, what);
+    }
     assert_eq!(
         resolve_calls(&d),
-        2,
-        "only the two raw copies resolve their source: no refused copy reaches a read"
+        allowed.len(),
+        "only the served copies resolve their source: no refused copy reaches a read"
     );
 }
 
