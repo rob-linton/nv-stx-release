@@ -1779,6 +1779,43 @@
             "required": ["kind"],
             "type": "object"
           },
+          "dedup_default": {
+            "additionalProperties": false,
+            "description": "(S4.9 slice 1) Optional: the default deduplication of buckets created afterwards; absent keeps the stored default. kind none, or kind selected with the built-in CP-009 provider release and chunking fixed-size version 1. Another provider is refused EXT_PROVIDER_MISSING (also in a build that does not link CP-009), another chunking version ERR_UNSUPPORTED, dedup together with compression or encryption (named or kept) ERR_UNSUPPORTED; nothing is stored.",
+            "properties": {
+              "chunking": { "enum": ["fixed-size"], "type": "string" },
+              "chunking_version": {
+                "description": "1: fixed-size v1, one chunk per record, the only chunking the built-in CP-009 applies.",
+                "enum": [1],
+                "type": "integer"
+              },
+              "kind": { "enum": ["none", "selected"], "type": "string" },
+              "provider": {
+                "additionalProperties": false,
+                "properties": {
+                  "package": {
+                    "description": "The built-in CP-009 provider's package, the only value accepted until OD-EXT-03 (nv_stx_types::profile::BUILTIN_CP009_PROVIDER).",
+                    "enum": ["pk_0qpkjd0hmnyvqv2yzpa3pckpvb"],
+                    "type": "string"
+                  },
+                  "release": {
+                    "description": "The built-in CP-009 provider's release, the only value accepted until OD-EXT-03.",
+                    "enum": ["rl_5rehcqq71sz7sw5qtxsg30e9wr"],
+                    "type": "string"
+                  },
+                  "release_digest": {
+                    "description": "The built-in CP-009 provider's release digest, the only value accepted until OD-EXT-03.",
+                    "enum": ["sha256:a29ab28c0eb0aea8e49735a8e07f263ab9a68f1d3278a107094bd305c16d8352"],
+                    "type": "string"
+                  }
+                },
+                "required": ["package", "release", "release_digest"],
+                "type": "object"
+              }
+            },
+            "required": ["kind"],
+            "type": "object"
+          },
           "encryption_default": {
             "additionalProperties": false,
             "properties": {
@@ -1844,9 +1881,15 @@
       },
       "NamespaceSecurityProfileView": {
         "additionalProperties": false,
-        "description": "A namespace's security profile as recorded (KMS 2e (ii-a2), API-B14): its ID, its default encryption and its revision, the SEAM-17 §3.4 Revision as a JSON decimal string. (S4.10b) encryption_default.kind is the kind the version was written with. (S4.8 task 3) compression_default, the kind of the compression default the version was written with, is present when the request named one",
+        "description": "A namespace's security profile as recorded (KMS 2e (ii-a2), API-B14): its ID, its default encryption and its revision, the SEAM-17 §3.4 Revision as a JSON decimal string. (S4.10b) encryption_default.kind is the kind the version was written with. (S4.8 task 3) compression_default, the kind of the compression default the version was written with, is present when the request named one; (S4.9 slice 1) dedup_default likewise",
         "properties": {
           "compression_default": {
+            "additionalProperties": false,
+            "properties": { "kind": { "enum": ["none", "selected"], "type": "string" } },
+            "required": ["kind"],
+            "type": "object"
+          },
+          "dedup_default": {
             "additionalProperties": false,
             "properties": { "kind": { "enum": ["none", "selected"], "type": "string" } },
             "required": ["kind"],

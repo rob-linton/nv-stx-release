@@ -2,8 +2,11 @@
 //! (SEAM-07, CP-021's CreateDestinationGrant and RevokeDestinationGrant), not the management API.
 //!
 //! `nv-stxctl grant create --endpoint HOST:PORT --sni NAME --ca CA.pem --credentials FILE --bucket NAME --release HEX64
-//! [--output json]` sends `POST /{bucket}?x-nv-stx-destination-grants=<release digest>` and prints the grant ID
-//! (`{"grant_id":"gt_…"}` with `--output json`); `grant revoke … --grant gt_…` sends
+//! [--allow-delete] [--output json]` sends `POST /{bucket}?x-nv-stx-destination-grants=<release digest>` and prints the
+//! grant ID (`{"grant_id":"gt_…"}` with `--output json`). `--allow-delete` (S4.25) also sends the signed header
+//! `x-nv-stx-grant-actions: mutation.delete`: the grant then names `nvstx:mutation.delete` beside
+//! `nvstx:derived.create`, so the release's jobs may delete in the bucket; without it the grant only lets the release
+//! write. `grant revoke … --grant gt_…` sends
 //! `DELETE /{bucket}?x-nv-stx-destination-grant=<grant ID>` and prints nothing on `204`.
 //!
 //! - The S3 client is self-contained and blocking (std TCP, rustls): AWS SigV4 header signing (region `us-east-1`,
@@ -51,7 +54,7 @@ use crate::remote::{
 use crate::secrets::SecretSource;
 
 /// The usage lines.
-pub(crate) const USAGE: &str = "usage: nv-stxctl grant create --endpoint <host>:<port> --sni <name> --ca <ca.pem> --credentials <file> --bucket <name> --release <64 hex> [--output json]\n       \
+pub(crate) const USAGE: &str = "usage: nv-stxctl grant create --endpoint <host>:<port> --sni <name> --ca <ca.pem> --credentials <file> --bucket <name> --release <64 hex> [--allow-delete] [--output json]\n       \
      nv-stxctl grant revoke --endpoint <host>:<port> --sni <name> --ca <ca.pem> --credentials <file> --bucket <name> --grant <gt_…>\n       \
      (--credentials: a 0600 file of access_key_id= and secret_access_key= lines; or --credentials-ssm <parameter>: the same lines through the default profile's ssm_helper on the operator host)";
 /// SEAM-07 `signing_region` (OD-S3-06).
@@ -65,6 +68,9 @@ const MAX_RESPONSE: usize = 64 << 10;
 const USER_AGENT: &str = concat!("nv-stxctl/", env!("CARGO_PKG_VERSION"));
 const CREATE_QUERY: &str = "x-nv-stx-destination-grants";
 const REVOKE_QUERY: &str = "x-nv-stx-destination-grant";
+/// S4.25: the create header naming the grant's extra action, and its one value.
+const ACTIONS_HEADER: &str = "x-nv-stx-grant-actions";
+const ACTION_DELETE: &str = "mutation.delete";
 const RESULT_HEAD: &str =
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CreateDestinationGrantResult><GrantId>";
 const RESULT_TAIL: &str = "</GrantId></CreateDestinationGrantResult>";
@@ -72,8 +78,9 @@ const RESULT_TAIL: &str = "</GrantId></CreateDestinationGrantResult>";
 /// What `grant` does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum GrantOp {
-    /// `grant create --release <hex>`: the release digest, checked as 64 lowercase hex.
-    Create { release: String },
+    /// `grant create --release <hex> [--allow-delete]`: the release digest, checked as 64 lowercase hex, and whether
+    /// the grant also names `nvstx:mutation.delete` (S4.25).
+    Create { release: String, allow_delete: bool },
     /// `grant revoke --grant <gt_…>`.
     Revoke { grant: DestinationGrantId },
 }
@@ -190,6 +197,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], helper: Option<&Path>) -> Result<Gr
         }
         GrantOp::Create {
             release: release.to_owned(),
+            allow_delete: lx.on("--allow-delete"),
         }
     } else {
         let grant = DestinationGrantId::parse_text(get("--grant")?)
@@ -399,23 +407,34 @@ pub(crate) fn amz_date(unix: u64) -> String {
 
 /// The request head for `g` at `amz_date`, signed with `creds`. It holds the `Authorization` header: never print it.
 pub(crate) fn request_head(g: &Grant, creds: &Credentials, amz_date: &str) -> String {
-    let (method, name, value) = match &g.op {
-        GrantOp::Create { release } => ("POST", CREATE_QUERY, release.clone()),
-        GrantOp::Revoke { grant } => ("DELETE", REVOKE_QUERY, grant.to_text()),
+    let (method, name, value, allow_delete) = match &g.op {
+        GrantOp::Create {
+            release,
+            allow_delete,
+        } => ("POST", CREATE_QUERY, release.clone(), *allow_delete),
+        GrantOp::Revoke { grant } => ("DELETE", REVOKE_QUERY, grant.to_text(), false),
     };
     let path = format!("/{}", g.bucket);
     let host = format!("{}:{}", g.sni, g.port);
     let empty = sha256_hex(b"");
+    let mut headers = vec![
+        ("host", host.as_str()),
+        ("x-amz-content-sha256", empty.as_str()),
+        ("x-amz-date", amz_date),
+    ];
+    // Rule (SEAM-07 INV-S3-25): an x-nv-stx-* header counts only when signed, so it is in the signed set
+    let extra = if allow_delete {
+        headers.push((ACTIONS_HEADER, ACTION_DELETE));
+        format!("{ACTIONS_HEADER}: {ACTION_DELETE}\r\n")
+    } else {
+        String::new()
+    };
     let auth = sign_v4(
         &ToSign {
             method,
             path: &path,
             query: &[(name, &value)],
-            headers: &[
-                ("host", &host),
-                ("x-amz-content-sha256", &empty),
-                ("x-amz-date", amz_date),
-            ],
+            headers: &headers,
             payload_sha256: &empty,
         },
         creds,
@@ -425,7 +444,7 @@ pub(crate) fn request_head(g: &Grant, creds: &Credentials, amz_date: &str) -> St
     );
     format!(
         "{method} {}?{} HTTP/1.1\r\nHost: {host}\r\nx-amz-date: {amz_date}\r\nx-amz-content-sha256: {empty}\r\n\
-         Authorization: {auth}\r\nContent-Length: 0\r\nUser-Agent: {USER_AGENT}\r\nConnection: close\r\n\r\n",
+         {extra}Authorization: {auth}\r\nContent-Length: 0\r\nUser-Agent: {USER_AGENT}\r\nConnection: close\r\n\r\n",
         uri_encode(&path, true),
         canonical_query(&[(name, &value)])
     )

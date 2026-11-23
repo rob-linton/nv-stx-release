@@ -115,7 +115,9 @@ pub trait DeleteJob: Send + Sync + core::fmt::Debug {
     /// The DestinationGrant `0x44` row that authorises the delete (SEAM-14 §3.16).
     fn grant(&self) -> nv_stx_metadata::authority::DestinationGrantKey;
     /// Admits this attempt for the job row and the grant row as it read them (both locked; `None` when absent): the
-    /// caller's fence and grant checks. Nothing is written to either row.
+    /// caller's fence and grant checks. (S4.25 sweep) Returns the job row to write in its place, in this transaction at
+    /// the revision read (as [`super::publication::PublishJob::admit`]'s), so it commits with the delete or not at all
+    /// (see [`admit_delete_job_row`]); `None` writes no job row. The grant row is never written.
     ///
     /// # Errors
     /// The refusal; nothing is written and the delete ends with it (never `MD_CONFLICT`).
@@ -123,7 +125,7 @@ pub trait DeleteJob: Send + Sync + core::fmt::Debug {
         &self,
         row: Option<&nv_stx_metadata::records::job::Job>,
         grant: Option<&nv_stx_metadata::records::destination_grant::DestinationGrant>,
-    ) -> Result<(), NvStxError>;
+    ) -> Result<Option<nv_stx_metadata::records::job::Job>, NvStxError>;
     /// Admits this attempt for the BucketRecord it read (the fenced read): the caller's check that the bucket policy
     /// its rights decision bound is still the bucket's (SEAM-05 G2), so a policy change committed since refuses it
     /// retryably.
@@ -131,6 +133,43 @@ pub trait DeleteJob: Send + Sync + core::fmt::Debug {
     /// # Errors
     /// The refusal; nothing is written.
     fn admit_bucket(&self, bucket: &BucketRecord) -> Result<(), NvStxError>;
+}
+
+/// (S4.25 sweep) Why [`admit_delete_job_row`] refused an attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteJobRowRefusal {
+    /// The job row is gone, not leased or running, or at another fence: cancelled or taken over.
+    Fenced,
+    /// The key is at or below the job's delete cursor (Job field 22, raw byte order): a key this job already handled,
+    /// even if a client wrote it again since; nothing is deleted.
+    Behind,
+}
+
+/// (S4.25 sweep) The fence and cursor rule of a job's proposed delete, for a [`DeleteJob::admit`], as
+/// [`super::publication::admit_job_row`] is a derived publication's: only the lease at `fence` of a leased or running
+/// job deletes (SEAM-16 INV-EXT-33), and only a key strictly above the job's delete cursor, so a redelivery that scans
+/// again never deletes a key the job already handled. Otherwise the row to write, with `key` as its delete cursor. A
+/// takeover's claim keeps field 22 (it rewrites only the lease fields), so the cursor holds under a new fence too.
+///
+/// # Errors
+/// The refusal; the caller refuses the attempt with it.
+pub fn admit_delete_job_row(
+    row: Option<&nv_stx_metadata::records::job::Job>,
+    fence: u64,
+    key: &[u8],
+) -> Result<nv_stx_metadata::records::job::Job, DeleteJobRowRefusal> {
+    use nv_stx_metadata::records::job::JobState;
+    let Some(row) = row.filter(|r| {
+        r.fence == fence && matches!(r.job_state(), Some(JobState::Leased | JobState::Running))
+    }) else {
+        return Err(DeleteJobRowRefusal::Fenced);
+    };
+    if !row.delete_cursor.is_empty() && key <= row.delete_cursor.as_slice() {
+        return Err(DeleteJobRowRefusal::Behind);
+    }
+    let mut next = row.clone();
+    next.delete_cursor = key.to_vec();
+    Ok(next)
 }
 
 /// (S4.25 task 2) What a job's proposed version delete adds to a version DELETE: its job, and the qualified time a
@@ -344,11 +383,16 @@ async fn attempt<T: GuardedTxn + Send>(
                 &j.job.grant(),
             )
             .await?;
-        j.job.admit(
+        let next = j.job.admit(
             row.as_ref().map(|r| &r.record),
             grant.as_ref().map(|g| &g.record),
         )?;
         j.job.admit_bucket(&bucket.record)?;
+        // S4.25 sweep: the job row the admit returned (its delete cursor) is written at the revision read, so it
+        // commits with this delete or not at all
+        if let Some(next) = next {
+            txn.put_if_revision(&j.job.key(), &next, row.as_ref().map(|r| r.revision))?;
+        }
     }
     attempt_key(
         txn,
@@ -365,7 +409,7 @@ async fn attempt<T: GuardedTxn + Send>(
 }
 
 /// q193 (b): what a group transaction takes once for all its members instead of once per member: the bucket's usage
-/// shard (each member's freed bytes, freed together at the end, [`free_group`]), the transaction's order stamp (one
+/// shard (each member's freed bytes, freed together at the end, [`super::quota::free_group_in`]), the transaction's order stamp (one
 /// membership read) and the bucket's UnstampedDeleteMark (one write). `None` in a per-key DELETE: each step runs in
 /// place, as before.
 #[derive(Debug, Default)]
@@ -379,7 +423,7 @@ struct GroupAcc {
 }
 
 /// The removed version's bytes leave the bucket's usage: now ([`free`], a per-key DELETE) or with the group's members'
-/// at the group's end (`acc`, [`free_group`]).
+/// at the group's end (`acc`, [`super::quota::free_group_in`]).
 async fn free_or_defer<T: GuardedTxn + Send>(
     txn: &mut T,
     req: &DeleteRequest<'_>,
@@ -1085,7 +1129,8 @@ pub async fn delete_current_ordered<Md: MetadataAuthority>(
 
 /// (S4.25 task 2; SEAM-16 §3.15 `MutationProposal::Delete`) A job's proposed version delete: the version DELETE of
 /// [`delete_current`] for the version `req.generation` the context's selector names, with the job's rechecks in the
-/// same transaction: the job row at its fence and the grant ([`DeleteJob::admit`]), the version still the key's
+/// same transaction: the job row at its fence and the grant ([`DeleteJob::admit`], whose returned job row, the job's
+/// delete cursor, is written in this transaction), the version still the key's
 /// current one, and the version's legal hold and retention judged at `job.retention_now` (SEAM-06; never early, and
 /// unqualified time defers). Nothing is deleted unless all of them pass in the transaction that deletes it.
 ///
@@ -1275,7 +1320,7 @@ pub fn may_group_delete(a: &DeleteRequest<'_>, b: &DeleteRequest<'_>) -> bool {
 /// q193 (b) (operator ruling, option (b); the S6.28 L1 precedent `publication::publish_group_in`): the key DELETEs
 /// `reqs` of one bucket in ONE metadata transaction, the bucket-wide locks taken once for all of them instead of once
 /// each: the BucketRecord and namespace fence read once, each distinct PolicyStripe of the members' keys locked once in
-/// stripe order (a provider bound), the bucket's usage shard 0 locked and written once ([`quota::free_group_in`]), the
+/// stripe order (a provider bound), the bucket's usage shard 0 locked and written once ([`super::quota::free_group_in`]), the
 /// order stamp read once and the UnstampedDeleteMark written at most once. Each member runs its per-key attempt
 /// unchanged inside the transaction (its decision, guards, head and version locks, versioning result, outbox events and
 /// quota delta), and the commit writes every member's own marker (`GuardedTxn::commit_many`; SEAM-03 INV-MD-60 per

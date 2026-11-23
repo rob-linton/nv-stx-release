@@ -2586,9 +2586,9 @@ impl DeleteJob for TestJob {
         &self,
         _row: Option<&nv_stx_metadata::records::job::Job>,
         _grant: Option<&nv_stx_metadata::records::destination_grant::DestinationGrant>,
-    ) -> Result<(), NvStxError> {
+    ) -> Result<Option<nv_stx_metadata::records::job::Job>, NvStxError> {
         match self.refuse {
-            None => Ok(()),
+            None => Ok(None),
             Some(c) => Err(NvStxError::builder(c).build()),
         }
     }
@@ -2856,6 +2856,222 @@ fn s425_a_jobs_delete_is_fenced_by_the_namespace_epoch() {
     job_delete(&md, PublicVersionSelector::Null, GEN_A, None, &HELD, None).unwrap();
     let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap();
     assert!(head.record.current.is_empty());
+}
+
+// ---------------------------------------------------------------- S4.25 sweep: the job's delete cursor (Job field 22)
+
+const SWEEP_JOB: [u8; 16] = [0x5A; 16];
+
+/// A job whose admit is the real fence and cursor rule ([`admit_delete_job_row`]) at `fence` for the proposal's key.
+#[derive(Debug)]
+struct CursorJob {
+    fence: u64,
+}
+
+impl DeleteJob for CursorJob {
+    fn key(&self) -> nv_stx_metadata::authority::JobKey {
+        nv_stx_metadata::authority::JobKey {
+            job: nv_stx_types::id::JobId::from_bytes(SWEEP_JOB).unwrap(),
+        }
+    }
+    fn grant(&self) -> nv_stx_metadata::authority::DestinationGrantKey {
+        nv_stx_metadata::authority::DestinationGrantKey {
+            grant: nv_stx_types::id::DestinationGrantId::from_bytes([0x5B; 16]).unwrap(),
+        }
+    }
+    fn admit(
+        &self,
+        row: Option<&nv_stx_metadata::records::job::Job>,
+        _grant: Option<&nv_stx_metadata::records::destination_grant::DestinationGrant>,
+    ) -> Result<Option<nv_stx_metadata::records::job::Job>, NvStxError> {
+        match admit_delete_job_row(row, self.fence, KEY) {
+            Ok(next) => Ok(Some(next)),
+            Err(DeleteJobRowRefusal::Fenced) => {
+                Err(NvStxError::builder(nv_stx_errors::md::MD_LEASE_FENCED).build())
+            }
+            Err(DeleteJobRowRefusal::Behind) => Err(NvStxError::builder(io::IO_NOT_FOUND).build()),
+        }
+    }
+    fn admit_bucket(&self, _bucket: &BucketRecord) -> Result<(), NvStxError> {
+        Ok(())
+    }
+}
+
+/// Seeds the sweep job's row: running at `fence`, with delete cursor `cursor`.
+fn seed_sweep_job(md: &Mem, ctx: &RequestContext, fence: u64, cursor: &[u8]) {
+    use nv_stx_metadata::records::job::{JOB_KIND_HOOK_DELIVERY, Job, JobState};
+    let row = Job {
+        job_id: SWEEP_JOB.to_vec(),
+        kind: JOB_KIND_HOOK_DELIVERY,
+        hook: "job.requested".into(),
+        state: u32::from(JobState::Running.code()),
+        fence,
+        lease_holder: vec![0xA1; 16],
+        input_order: 1,
+        delete_cursor: cursor.to_vec(),
+        ..Job::default()
+    };
+    let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
+    let key = CursorJob { fence }.key().encode(&scope).unwrap();
+    let mut body = Vec::new();
+    row.encode_body(&mut body).unwrap();
+    md.0.lock().unwrap().rows.insert(key, (body, 1));
+}
+
+fn sweep_cursor(md: &Mem, ctx: &RequestContext) -> Vec<u8> {
+    read::<nv_stx_metadata::records::job::Job>(md, ctx, &CursorJob { fence: 0 }.key())
+        .unwrap()
+        .record
+        .delete_cursor
+}
+
+/// A sweep job's delete of KEY's generation `g` (the null version, as an unversioned bucket's) under `job`.
+fn sweep_delete(md: &Mem, g: u8, job: &CursorJob) -> Result<DeleteOutcome, NvStxError> {
+    let ctx = crate::pipeline::publication::tests::context_naming(PublicVersionSelector::Null);
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    block_on(delete_job_version(
+        md,
+        &DeleteRequest {
+            ctx: &ctx,
+            bucket: bucket_ctx().bucket,
+            key: &key,
+            generation: generation(g),
+            commit_id: CommitId::from_bytes([g ^ 0x80; 16]).unwrap(),
+            handoff_event_id: OutboxEventId::from_bytes([g ^ 0x40; 16]).unwrap(),
+            removed_event_id: None,
+            now_ns: 1_762_000_000_000_000_000,
+            versioning: None,
+            marker_generation: None,
+            bypass_governance: false,
+            withdraw: &[],
+            withdraw_ids: &[],
+            withdraw_chunks: &[],
+            metered: false,
+        },
+        JobDelete {
+            job,
+            retention_now: None,
+        },
+    ))
+}
+
+/// S4.25 sweep, Job field 22 (strictly ascending deletes). ALLOW: after a partial sweep whose cursor is a lower key,
+/// the next key above the cursor is deleted and the cursor moves to it, written in the delete's own transaction. DENY:
+/// a redelivery that scans again and proposes that key at a client's later write (the re-scan's generation) deletes
+/// nothing: every row, the client's object and the job row included, is byte-exact.
+#[test]
+fn s425_sweep_a_redelivery_never_deletes_at_or_below_the_jobs_cursor() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    seed_sweep_job(&md, &ctx, 3, b"a");
+    sweep_delete(&md, GEN_A, &CursorJob { fence: 3 }).unwrap();
+    let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap();
+    assert!(
+        head.record.current.is_empty(),
+        "the key above the cursor is deleted"
+    );
+    assert_eq!(
+        sweep_cursor(&md, &ctx),
+        KEY.to_vec(),
+        "the cursor moved with it"
+    );
+    put(&md, &ctx, GEN_B, 0x42);
+    let before = md.0.lock().unwrap().rows.clone();
+    let e = sweep_delete(&md, GEN_B, &CursorJob { fence: 3 }).unwrap_err();
+    assert_eq!(e.code(), io::IO_NOT_FOUND);
+    assert!(
+        md.0.lock().unwrap().rows == before,
+        "the redelivery changed no row"
+    );
+    let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap();
+    assert_eq!(
+        head.record.current,
+        vec![GEN_B; 16],
+        "the client's object stays"
+    );
+}
+
+/// S4.25 sweep, Job field 22 under the fence (SEAM-16 INV-EXT-33). DENY: a holder at a stale fence deletes nothing and
+/// never writes the cursor; a delete that fails (the served generation is no longer current: a client's write since
+/// the page) writes no cursor either. ALLOW: the lease's own fence deletes the current version and writes the cursor.
+#[test]
+fn s425_sweep_a_stale_fence_or_a_failed_delete_never_writes_the_cursor() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    seed_sweep_job(&md, &ctx, 3, b"");
+    let before = md.0.lock().unwrap().rows.clone();
+    let e = sweep_delete(&md, GEN_A, &CursorJob { fence: 2 }).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::md::MD_LEASE_FENCED);
+    assert!(
+        md.0.lock().unwrap().rows == before,
+        "a stale fence wrote nothing"
+    );
+    put(&md, &ctx, GEN_B, 0x42);
+    let before = md.0.lock().unwrap().rows.clone();
+    let e = sweep_delete(&md, GEN_A, &CursorJob { fence: 3 }).unwrap_err();
+    assert!(
+        [io::IO_NOT_FOUND, io::IO_PRECONDITION_FAILED].contains(&e.code()),
+        "{}",
+        e.code()
+    );
+    assert!(
+        md.0.lock().unwrap().rows == before,
+        "a failed delete wrote nothing"
+    );
+    assert!(sweep_cursor(&md, &ctx).is_empty());
+    sweep_delete(&md, GEN_B, &CursorJob { fence: 3 }).unwrap();
+    let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap();
+    assert!(head.record.current.is_empty());
+    assert_eq!(sweep_cursor(&md, &ctx), KEY.to_vec());
+}
+
+/// S4.25 sweep, the pure rule. DENY: a key equal to or below the cursor is `Behind`; no row, another fence or an ended
+/// job is `Fenced`. ALLOW: a key above the cursor (or any key with no cursor) returns the row with that key as its
+/// cursor and every other field kept.
+#[test]
+fn s425_sweep_the_cursor_rule_is_strictly_ascending_under_the_fence() {
+    use nv_stx_metadata::records::job::{Job, JobState};
+    let row = |state: JobState, fence: u64, cursor: &[u8]| Job {
+        job_id: SWEEP_JOB.to_vec(),
+        state: u32::from(state.code()),
+        fence,
+        output_generation: vec![0x6E; 16],
+        delete_cursor: cursor.to_vec(),
+        ..Job::default()
+    };
+    let r = row(JobState::Running, 3, b"m");
+    for k in [&b"m"[..], &b"a"[..], &b"l\xff"[..]] {
+        assert_eq!(
+            admit_delete_job_row(Some(&r), 3, k),
+            Err(DeleteJobRowRefusal::Behind),
+            "{k:?}"
+        );
+    }
+    for (r, why) in [
+        (None, "no row"),
+        (Some(row(JobState::Running, 4, b"")), "another fence"),
+        (Some(row(JobState::Succeeded, 3, b"")), "ended"),
+    ] {
+        assert_eq!(
+            admit_delete_job_row(r.as_ref(), 3, b"z"),
+            Err(DeleteJobRowRefusal::Fenced),
+            "{why}"
+        );
+    }
+    let next = admit_delete_job_row(Some(&r), 3, b"m\0").unwrap();
+    assert_eq!(next.delete_cursor, b"m\0".to_vec());
+    assert_eq!(next.output_generation, r.output_generation);
+    let fresh = row(JobState::Leased, 3, b"");
+    assert_eq!(
+        admit_delete_job_row(Some(&fresh), 3, b"a")
+            .unwrap()
+            .delete_cursor,
+        b"a".to_vec()
+    );
 }
 
 /// q193 (b): group DELETE transactions.

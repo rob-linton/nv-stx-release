@@ -1,0 +1,188 @@
+# S3.9 (WP-D2-09 task 6), CP-008 real-card scenario 7 of 11: source ACL revoked. CT-EXT-32, CT-AUZ-49 (and CT-IO-25's
+# "source ACL revocation blocks the output"). The set, its bed and its gaps: ../cp008-single-put/README.md. Format:
+# tests/scenarios/src/scenario/mod.rs ("ctl S3 commands": the folder-security verb needs a ctl step, which the format
+# allows in class tier-b only; this file uses only public S3, the /v1 management API and that allowlisted S3 verb).
+#
+# What it shows: a reader `n` that may read the source may read CP-008's summary of it (SEAM-16 INV-EXT-27: the
+# LineageGuard runs the direct GET of every source for the same caller; services/nv-stx-lb/src/pipeline/lineage.rs).
+# The owner then puts a folder security descriptor that grants the owner only on the source's folder: `n`'s GET of the
+# source is refused, and so, at once and before any cleanup, are `n`'s GET and HEAD of the summary (EXT_LINEAGE_DENIED,
+# rendered 403 AccessDenied with no source named). Positive halves on the same fixture: `n` still reads an object outside
+# the revoked folder (so the summary's refusal is not a bucket-wide loss of `n`'s access), and the owner, a permitted
+# reader of the source, still reads the summary.
+#
+# NOT_AVAILABLE (scenario format, README "Gaps" H3, H4): the range GET and the COPY (and UploadPartCopy) source of the
+# summary are on the guard's list (lineage.rs module docs) but the format has no range GET and no CopyObject step.
+# The HEAD refusal is asserted on its status only (a HEAD has no <Code> body, and `x-nv-stx-error-code` is sent only
+# where the compatibility manifest allows it, so a HEAD negative could not prove its guard).
+#
+# NEEDS (README "Bed", B4), beyond cp008-single-put's:
+# - lineage recorded for derived outputs: nv-stx-storage's `[dev_gate] lineage = true` with `[dev_gate]
+#   owner_principal` = the bucket owner (services/nv-stx-storage/src/exec/derived.rs module docs, "Lineage" and "Owner
+#   read"); without it the summary carries no lineage and `n-get-summary-revoked` fails as accepted (ProductFailure of
+#   the bed, not of the guard: check the config before the run);
+# - the bucket has NEVER held a folder before the summary is published (a source in a bucket with folders refuses the
+#   lineage record, fail closed: same module docs), so a fresh bucket per run;
+# - CP-018 authorization selected for the namespace (the folder ACL layer), and actor `n` a principal of the same
+#   namespace that is not the bucket owner and holds `s3:GetObject` on the bucket through a namespace role binding made
+#   before the run (`n-get-source-before` checks it);
+# - {sd_owner_only}: a binary self-relative security descriptor file granting the bucket owner only (as the
+#   tools/bench/s219s15 kit's `sd_owner`), readable by the runner;
+# - the nv-stxctl binding (`--nvstxctl <path>`; the ctl step signs with actor o's credentials over o's endpoint).
+#
+# Vars (--var): tenant_id, namespace_id, bucket_id, bucket_name (the same bucket by name, for nv-stxctl), cp008_release,
+# destination_grant, sd_owner_only.
+#
+# Run: nv-stx-scenarios scenario run <this file> --actor o=<ip:port>,<sni>,<owner 0600 creds>,<bucket>
+#      --actor n=<ip:port>,<sni>,<reader 0600 creds>,<bucket> --ca <ca.pem> --mgmt-actor o=<https://host[:port]>,<0600 token>
+#      --nvstxctl <path> --probes <probes.toml> --var ... --out <dir>
+schema  = "nv-stx.scenario.v1"
+class   = "tier-b"
+code    = "ext"
+name    = "cp008-source-acl-revoked"
+seed    = 20261129
+purpose = "Once a folder descriptor revokes reader n on a CP-008 source, n's GET and HEAD of the source's summary are refused at once, before any cleanup, while n still reads objects outside that folder and the owner, a permitted reader, still reads the summary (CT-EXT-32, CT-AUZ-49)."
+
+[health]
+probes = ["s3-endpoint-reachable"]
+
+[[actor]]
+name = "o"
+
+[[actor]]
+name = "n"
+
+[[step]]
+actor           = "o"
+id              = "install-cp008"
+op              = "mgmt"
+method          = "POST"
+path            = "/v1/tenants/{tenant_id}/plugin-installations"
+idempotency_key = "s39-cp008-acl-install-{bucket_id}"
+body            = { release_digest = "{cp008_release}", allowed_hooks = ["object.committed"], automatic_bucket_activation = false }
+expect          = { status = 201, json = { "/generation" = "1" } }
+save            = { installation_id = "/installation_id" }
+
+[[step]]
+actor           = "o"
+id              = "bind-cp008"
+op              = "mgmt"
+method          = "POST"
+path            = "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings"
+idempotency_key = "s39-cp008-acl-bind-{bucket_id}"
+body            = { installation_id = "{installation_id}", release_digest = "{cp008_release}", subscriptions = [{ hook = "object.committed", mode = "async" }], output = { destination_grant = "{destination_grant}" } }
+expect          = { status = 201, json = { "/generation" = "1" } }
+save            = { binding_id = "/binding_id" }
+precondition    = { json = { "/effective_state" = "active" }, missing = { status = 503, detail_code = "EXT_PROVIDER_MISSING" }, reason = "fixture missing: CP-008 binding not active or its release not installed on the node" }
+
+# 1. The owner's source (in the folder that will be revoked) and a plain object outside it.
+[[step]]
+actor  = "o"
+id     = "put-source"
+op     = "put"
+key    = "scenarios/ext/cp008-source-acl-revoked/src/src-1"
+size   = 65536
+expect = { status = 200 }
+
+[[step]]
+actor  = "o"
+id     = "put-plain"
+op     = "put"
+key    = "scenarios/ext/cp008-source-acl-revoked/plain-1"
+size   = 4096
+expect = { status = 200 }
+
+[[step]]
+actor = "o"
+op    = "wait"
+ms    = 15000
+
+# 2. Before the revoke: the owner and n read the summary; n reads the source.
+[[step]]
+actor  = "o"
+id     = "o-get-summary-before"
+op     = "get"
+key    = ".nvstx-derived/cp-008/scenarios/ext/cp008-source-acl-revoked/src/src-1/v1.summary.json"
+expect = { status = 200 }
+
+[[step]]
+actor  = "n"
+id     = "n-get-source-before"
+op     = "get"
+key    = "scenarios/ext/cp008-source-acl-revoked/src/src-1"
+expect = { status = 200 }
+
+[[step]]
+actor  = "n"
+id     = "n-get-summary-before"
+op     = "get"
+key    = ".nvstx-derived/cp-008/scenarios/ext/cp008-source-acl-revoked/src/src-1/v1.summary.json"
+expect = { status = 200 }
+
+# 3. The revoke: the owner puts an owner-only descriptor on the source's folder.
+[[step]]
+id    = "revoke-source-folder"
+op    = "ctl"
+actor = "o"
+ctl   = ["s3", "folder-security", "put", "--bucket", "{bucket_name}", "--prefix", "scenarios/ext/cp008-source-acl-revoked/src/", "--descriptor", "{sd_owner_only}"]
+
+# 4. DENY: n can no longer read the source ...
+[[step]]
+actor    = "n"
+id       = "n-get-source-revoked"
+op       = "get"
+key      = "scenarios/ext/cp008-source-acl-revoked/src/src-1"
+expect   = { status = 403 }
+negative = { paired_positive = "n-get-source-before", pairing = "expired-or-revoked-vs-valid", guard = "AccessDenied", falsified_by = "known-invalid" }
+
+# 5. DENY: ... so n can no longer read its summary, at once and before any cleanup (the summary still exists: step 7).
+[[step]]
+actor    = "n"
+id       = "n-get-summary-revoked"
+op       = "get"
+key      = ".nvstx-derived/cp-008/scenarios/ext/cp008-source-acl-revoked/src/src-1/v1.summary.json"
+expect   = { status = 403 }
+negative = { paired_positive = "n-get-summary-before", pairing = "expired-or-revoked-vs-valid", guard = "AccessDenied", falsified_by = "known-invalid" }
+
+# 5b. HEAD of the summary is refused too (status only: see NOT_AVAILABLE above).
+[[step]]
+actor  = "n"
+id     = "n-head-summary-revoked"
+op     = "head"
+key    = ".nvstx-derived/cp-008/scenarios/ext/cp008-source-acl-revoked/src/src-1/v1.summary.json"
+expect = { status = 403 }
+
+# 6. ALLOW: n still reads outside the revoked folder (its access is not lost bucket-wide).
+[[step]]
+actor  = "n"
+id     = "n-get-plain-after"
+op     = "get"
+key    = "scenarios/ext/cp008-source-acl-revoked/plain-1"
+expect = { status = 200 }
+
+# 7. ALLOW: the owner, a permitted reader of the source, still reads the summary (it was not cleaned up).
+[[step]]
+actor  = "o"
+id     = "o-get-summary-after"
+op     = "get"
+key    = ".nvstx-derived/cp-008/scenarios/ext/cp008-source-acl-revoked/src/src-1/v1.summary.json"
+expect = { status = 200 }
+
+# 8. Remove the descriptor, then the objects (the bucket is fresh per run).
+[[step]]
+id    = "unrevoke-source-folder"
+op    = "ctl"
+actor = "o"
+ctl   = ["s3", "folder-security", "delete", "--bucket", "{bucket_name}", "--prefix", "scenarios/ext/cp008-source-acl-revoked/src/"]
+
+[[step]]
+actor = "o"
+id    = "delete-source"
+op    = "delete"
+key   = "scenarios/ext/cp008-source-acl-revoked/src/src-1"
+
+[[step]]
+actor = "o"
+id    = "delete-plain"
+op    = "delete"
+key   = "scenarios/ext/cp008-source-acl-revoked/plain-1"

@@ -649,6 +649,18 @@ impl ConsoleHost {
             .map(|c| (c.binding_id, !c.task.is_finished(), c.state.last_close()))
     }
 
+    /// How many connections the channel task in the slot has started (`None` with no task in the slot).
+    #[cfg(test)]
+    pub(crate) fn channel_dials(&self) -> Option<u64> {
+        self.channel_slot().as_ref().map(|c| c.state.dials())
+    }
+
+    /// How many of the slot's task's sessions ended because the h2 connection ended first.
+    #[cfg(test)]
+    pub(crate) fn channel_conn_ended(&self) -> Option<u64> {
+        self.channel_slot().as_ref().map(|c| c.state.conn_ended())
+    }
+
     /// Ends the channel task as a process exit does.
     #[cfg(test)]
     pub(crate) fn stop_channel(&self) {
@@ -1849,6 +1861,138 @@ impl ConsoleHost {
         }
     }
 
+    /// `POST /v1/system/console-bindings/{binding_id}/credentials/revoke` (S5.16 task 5; SEAM-17 §3.17.2 "Revoke
+    /// credential", SEAM-23 §3.6.2), for node-root `peer` on `agent.mgmt.local`, answering request `rq` with the
+    /// binding's view (`200`). Nothing here waits on the network, so it works with the console offline. Under the
+    /// journal lock the binding's latest frame decides:
+    /// - `active`: one batch [`0x8021` `revoked` with key 21 = its current `credential_generation` (every other key
+    ///   kept), J1 `con.binding.revoked` (action 13, actor node-root, the request ID)], one `fdatasync`, in the teardown
+    ///   batch class (SEAM-13 §3.3 item 8: the revocation route maps to `Teardown`); then, if its session is up,
+    ///   `con.binding.released` (reason `revoked`) and `GOAWAY`, and its channel task ends. A re-authorization
+    ///   (`console renew`) is the way back; it keeps key 21, so the revoked generation stays refused.
+    /// - `revoked` with key 21 below its `credential_generation`: the defence edge Revoked → Revoked (SEAM-23 §3.7.1),
+    ///   the same batch with key 21 raised to exactly that generation and nothing else changed.
+    /// - `revoked` with key 21 at (or above) its `credential_generation`: a no-op (SEAM-13 §3.3 item 8 (0.32): the
+    ///   `0x8021` it would write equals the held record), so no batch and the current view. No audit-only record either:
+    ///   `con.binding.revoked` defines no details to mark it `unchanged` (residual in the PR body).
+    /// - `pending`, `transferring` or `removed`: `ERR_OPERATION_NOT_CANCELLABLE` (409), nothing journalled. A pending
+    ///   binding holds no credential; the `transferring` exit must cancel the pending transfer claim in the same batch
+    ///   (SEAM-23 §3.5.2), and the card has no transfer writer or claim to cancel yet.
+    ///
+    /// # Errors
+    /// The concealed `404` for a malformed or unknown ID; `ERR_DEPENDENCY_UNAVAILABLE` when the journal cannot be read or
+    /// folded; `ERR_INTERNAL` when no record can be built (nothing written); `MGT_LOCAL_PERSIST_FAILED` or
+    /// `TEL_AUDIT_RESERVE_FULL` (nothing written); `ERR_OUTCOME_UNKNOWN` with the request to reconcile by.
+    pub(crate) fn revoke(
+        &self,
+        binding_id: &str,
+        peer: crate::devmode::Peer,
+        rq: &RequestId,
+    ) -> Result<Vec<u8>, Refusal> {
+        let concealed = || Refusal::problem(err::ERR_CONCEALED_NOT_FOUND);
+        let unavailable = || Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE);
+        let internal = || Refusal::problem(err::ERR_INTERNAL);
+        // SEAM-20 INV-ERR-06: a malformed ID looks exactly like an unknown one
+        let id = ConsoleBindingId::parse_text(binding_id).map_err(|_| concealed())?;
+        let mut journal = self.journal.lock().map_err(|_| unavailable())?;
+        let folded = fold(journal.frames()).map_err(|_| unavailable())?;
+        let b = folded.binding(id).ok_or_else(concealed)?;
+        let credential_generation = match (b.state, b.established.as_ref()) {
+            (BindingState::Active | BindingState::Revoked, Some(e)) => e.credential_generation,
+            _ => {
+                tracing::warn!(
+                    binding_generation = b.binding_generation,
+                    state = b.state.name(),
+                    "console revoke: only an active or revoked binding is revoked here; nothing is journalled"
+                );
+                return Err(Refusal::problem(err::ERR_OPERATION_NOT_CANCELLABLE));
+            }
+        };
+        // (SEAM-23 §3.7.1) the floor is raised to the binding's own credential generation, never above it, and never
+        // lowered
+        let floor = b
+            .revoked_credential_floor
+            .map_or(credential_generation, |f| f.max(credential_generation));
+        let revoked = ConsoleBinding {
+            state: BindingState::Revoked,
+            revoked_credential_floor: Some(floor),
+            reservation: None,
+            ..b.clone()
+        };
+        let g = b.binding_generation;
+        let was_active = b.state == BindingState::Active;
+        if revoked == *b {
+            // (SEAM-13 §3.3 item 8, 0.32) the record it would write is the held one, so no state batch
+            drop(journal);
+            tracing::info!(
+                binding_generation = g,
+                credential_generation,
+                "console revoke: the binding is already revoked at its credential generation; nothing is journalled"
+            );
+            return self.view_bytes(binding_id);
+        }
+        let node = journal.node_id().ok_or_else(internal)?;
+        let at = super::claim_audit::unix_ns(self.now_unix_ms()).ok_or_else(internal)?;
+        let binding_bytes = binding::encode_binding(&revoked).map_err(|e| {
+            tracing::error!(error = %e, "console revoke: the revoked binding does not encode");
+            internal()
+        })?;
+        let audit = console_audit::revoked_record(
+            node,
+            at,
+            *id.as_bytes(),
+            console_audit::RevokedBy::Local {
+                peer,
+                request_id: *rq.as_bytes(),
+            },
+        )
+        .map_err(|e| {
+            tracing::error!(error = ?e, "console revoke: no audit record; nothing is journalled");
+            internal()
+        })?;
+        // SEAM-17 INV-MGT-07: the revocation and its audit record are one batch, acknowledged only after its fdatasync;
+        // and SEAM-13 §3.3 item 8 maps the revocation route to a teardown (both audit floors pass), so a card at the
+        // mutation floor can still fence its console
+        let appended = journal
+            .append_teardown(&[(BINDING_RECORD_TYPE, PAYLOAD_VERSION, binding_bytes), audit]);
+        if appended.is_ok() && was_active {
+            // SEAM-23 INV-CON-16: the channel learns of the revocation before the journal lock drops, so no request is
+            // authorized under the revoked credential after the revocation is durable
+            self.mark_released(id, ReleaseReason::Revoked);
+        }
+        drop(journal);
+        match appended {
+            Ok(_) => {
+                // then con.binding.released (revoked) if connected, and the channel is closed (SEAM-23 §3.6.2)
+                self.release_channel_of(id, ReleaseReason::Revoked);
+                tracing::info!(
+                    binding_generation = g,
+                    credential_generation,
+                    from_state = b.state.name(),
+                    "console revoke: the credential is revoked and the channel ended"
+                );
+                self.view_bytes(binding_id)
+            }
+            Err(e) => {
+                tracing::warn!(binding_generation = g, error = %e, "console revoke: the batch was not journalled");
+                if matches!(e, PersistError::Io(_)) {
+                    // the batch may be durable: stop dialling with the binding; a restart re-folds and redials if not
+                    self.end_channel_of(id);
+                    return Err(Refusal::outcome_unknown(super::local::request_reconcile(
+                        rq,
+                    )));
+                }
+                Err(Refusal::problem(e.code(PersistPhase::Append)))
+            }
+        }
+    }
+
+    /// The view of `binding_id` as the `200` body of a local route.
+    fn view_bytes(&self, binding_id: &str) -> Result<Vec<u8>, Refusal> {
+        let v = self.view(binding_id)?;
+        serde_json::to_vec(&v).map_err(|_| Refusal::problem(err::ERR_INTERNAL))
+    }
+
     /// The flat view of `binding_id` (OQ-7).
     ///
     /// # Errors
@@ -1926,6 +2070,8 @@ pub(crate) fn view_route(target: &str, session: &VerifiedSession, host: &ClaimHo
 
 /// The item route's prefix.
 pub(crate) const CONSOLE_BINDINGS_ITEM_PREFIX: &str = "/v1/system/console-bindings/";
+/// The local revoke route's suffix after the binding ID (S5.16 task 5).
+pub(crate) const REVOKE_SUFFIX: &str = "/credentials/revoke";
 
 /// `POST /v1/system/console-bindings`. `session` is verified for this node on `agent.mgmt`.
 pub(crate) async fn route<S: AsyncRead + Unpin>(
