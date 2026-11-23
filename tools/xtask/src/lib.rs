@@ -118,7 +118,9 @@ const USAGE: &str = "usage: cargo xtask <command>
                                     --deployment-profile must equal the build record's
   package-service --nvx --role kms|storage|lb|verifier|console --dist DIR --out DIR --trust-policy FILE --kernel-min M.N
        --memory-bytes N --cpu-milli N --security-version N --license SPDX [--deployment-profile P]
-       [--launcher-dist DIR] [--worker-ctl-dist DIR]
+       [--launcher-dist DIR] [--worker-ctl-dist DIR] [--pin-native NVX]
+                                    (--pin-native: storage only, its dependencies[] pins that cp-012-ec
+                                    native-dependency .nvx by artifact digest; CP-012 PR 3a)
                                     the unsigned role-service .nvx (kms-, data- or management-service: binary, shipped
                                     unit if any, build record, SBOM) of one dist output and its signing-request.json for
                                     tools/signing/nvx-sign.py (S5.3, WP-D4-03 task 1); storage also packs its trusted
@@ -439,6 +441,7 @@ pub fn run(args: &[String]) -> Result<bool> {
                     deployment_profile: flag(args, "--deployment-profile"),
                     launcher_dist: dir("--launcher-dist"),
                     worker_ctl_dist: dir("--worker-ctl-dist"),
+                    pin_native: dir("--pin-native"),
                     nvx: nvx_opts(args, "package-service")?,
                 },
             )
