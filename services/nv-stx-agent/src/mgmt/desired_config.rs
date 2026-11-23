@@ -24,6 +24,14 @@
 //!   directory's setgid group) as `services/<role>/effective-<gen>.json` and `current.json`. No entry: one warn and the
 //!   launch proceeds as before. Any failure: the role is not launched (it must never start on a configuration it was not
 //!   given).
+//! - **Relaunch on apply** (CP-001 / S4.23 T2 (b) P2; XO rulings, 23 Nov 2026; q134: one user step, no operator
+//!   restart). Inside the apply, under its state lock, the SHA-256 of storage's values in their canonical bytes before
+//!   and after the new document is compared ([`storage_values_digest`]; an absent storage entry is a value of its own,
+//!   so adding or removing the entry is a change). Only once the batch is durable, the state is updated and the state
+//!   lock released, a change is told to the attached storage relauncher ([`DesiredConfigHost::set_storage_relauncher`],
+//!   attached by the storage launcher once its start returned, `super::storage_launch`), which only queues the relaunch
+//!   on its own thread: the apply's answer never waits for it, and the answer document has no field for it (logged).
+//!   Unchanged storage values tell nothing.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -135,6 +143,30 @@ struct State {
     replays: Vec<Replay>,
 }
 
+/// The role whose values an apply compares to relaunch it (module doc, "Relaunch on apply").
+pub(crate) const STORAGE: &str = "storage";
+
+/// The SHA-256 of `role`'s values in `d` in their canonical bytes (`nv_stx_config::effective::canonical`, the subset
+/// the document check already admitted), `None` when `d` is `None` or has no entry for `role`: an absent entry is a
+/// value of its own (module doc, "Relaunch on apply").
+pub(crate) fn storage_values_digest(d: Option<&DesiredDocument>, role: &str) -> Option<[u8; 32]> {
+    let values = d?.values_for(role)?;
+    let v = serde_json::Value::Object(values.clone());
+    // the checked document's values are inside the canonical subset; were they not, the plain bytes still differ
+    // whenever the values do, so a change is never missed
+    let bytes = nv_stx_config::effective::canonical(&v)
+        .or_else(|_| serde_json::to_vec(&v))
+        .unwrap_or_default();
+    Some(rec::sha256(&bytes))
+}
+
+/// Told when an apply changed storage's values (module doc, "Relaunch on apply"), off the apply's state lock. It must
+/// not block on the helper: it only queues the relaunch.
+pub(crate) trait StorageValuesChanged: Send + Sync {
+    /// The applied document of `desired_generation` changed storage's values.
+    fn storage_values_changed(self: Arc<Self>, desired_generation: u64);
+}
+
 /// The node's applied desired document and the journal it is kept in.
 pub(crate) struct DesiredConfigHost {
     /// The node's host journal; locked after [`DesiredConfigHost::state`], never before.
@@ -142,6 +174,8 @@ pub(crate) struct DesiredConfigHost {
     origin: Instant,
     wall_origin_ms: u64,
     state: Mutex<State>,
+    /// The storage relauncher, attached late and held weakly (the launcher holds this store through its `RoleConfig`).
+    relauncher: Mutex<Option<std::sync::Weak<dyn StorageValuesChanged>>>,
 }
 
 impl std::fmt::Debug for DesiredConfigHost {
@@ -171,11 +205,29 @@ impl DesiredConfigHost {
                 current,
                 replays: Vec::new(),
             }),
+            relauncher: Mutex::new(None),
         })
     }
 
     fn now_ms(&self) -> u64 {
         u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// The agent's wall clock, in Unix milliseconds (the store's origin plus the monotonic time since it opened).
+    pub(crate) fn wall_now_ms(&self) -> u64 {
+        self.wall_origin_ms.saturating_add(self.now_ms())
+    }
+
+    /// Attaches the storage relauncher (module doc, "Relaunch on apply"): from then on, an apply that changes storage's
+    /// values tells it. Before, a change only takes effect at storage's next launch, as before CP-001 P2.
+    pub(crate) fn set_storage_relauncher(
+        &self,
+        relauncher: std::sync::Weak<dyn StorageValuesChanged>,
+    ) {
+        *self
+            .relauncher
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(relauncher);
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -203,7 +255,8 @@ impl DesiredConfigHost {
         }
     }
 
-    /// `POST /v1/system/config/apply` after the route's head checks (module doc, "Mutation").
+    /// `POST /v1/system/config/apply` after the route's head checks (module doc, "Mutation"); then, off the state lock,
+    /// a change of storage's values is told to the attached relauncher (module doc, "Relaunch on apply").
     pub(crate) fn apply(
         &self,
         principal: PrincipalId,
@@ -211,6 +264,54 @@ impl DesiredConfigHost {
         if_match: Option<&str>,
         body: &[u8],
         request: &RequestId,
+    ) -> Answer {
+        let mut storage_changed = None;
+        let answer = self.apply_locked(
+            principal,
+            key,
+            if_match,
+            body,
+            request,
+            &mut storage_changed,
+        );
+        // the state lock is released: the relauncher only queues, so the answer never waits for the relaunch
+        if let Some(generation) = storage_changed {
+            let attached = self
+                .relauncher
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade);
+            match attached {
+                Some(r) => {
+                    tracing::info!(
+                        f.generation = generation,
+                        operation = APPLY_OPERATION,
+                        "config apply: storage's values changed; a storage relaunch is pending (not in the answer)"
+                    );
+                    r.storage_values_changed(generation);
+                }
+                None => tracing::info!(
+                    f.generation = generation,
+                    operation = APPLY_OPERATION,
+                    "config apply: storage's values changed; no storage relauncher is attached, so storage gets them \
+                     at its next launch"
+                ),
+            }
+        }
+        answer
+    }
+
+    /// [`Self::apply`] under the state lock; sets `storage_changed` to the new generation when the committed document
+    /// changed storage's values.
+    fn apply_locked(
+        &self,
+        principal: PrincipalId,
+        key: &str,
+        if_match: Option<&str>,
+        body: &[u8],
+        request: &RequestId,
+        storage_changed: &mut Option<u64>,
     ) -> Answer {
         let refuse = |c: ErrorCode| Answer::Refused(Refusal::problem(c));
         let digest = rec::sha256(body);
@@ -293,6 +394,11 @@ impl DesiredConfigHost {
             .iter()
             .map(|s| s.service.clone())
             .collect();
+        // CP-001 P2 (module doc, "Relaunch on apply"): storage's values before and after, an absent entry a value too
+        let before = storage_values_digest(st.current.as_ref().map(|c| &c.document), STORAGE);
+        if before != storage_values_digest(Some(&document), STORAGE) {
+            *storage_changed = Some(to);
+        }
         st.current = Some(Applied {
             generation: to,
             document,
@@ -535,6 +641,40 @@ pub(crate) struct RoleConfig {
 }
 
 impl RoleConfig {
+    /// The effective generation `role`'s `current.json` names now, `None` when none is installed.
+    ///
+    /// # Errors
+    /// The role directory or its `current.json` cannot be read (the text names why).
+    pub(crate) fn effective_generation(&self, role: &str) -> Result<Option<u64>, String> {
+        let dir = self.services_root.join(role);
+        nv_stx_runtime::effective_file::current_generation(&dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))
+    }
+
+    /// The SHA-256 of the values in `role`'s installed `effective-<generation>.json`, in their canonical bytes: read
+    /// back from the file the role is launched with (and verified against its digest), never from the applied
+    /// document, so it names what the role got.
+    ///
+    /// # Errors
+    /// The file cannot be read, does not verify, or its values are outside the canonical subset (the text names why).
+    pub(crate) fn installed_values_digest(
+        &self,
+        role: &str,
+        generation: u64,
+    ) -> Result<[u8; 32], String> {
+        let path = self
+            .services_root
+            .join(role)
+            .join(nv_stx_runtime::effective_file::generation_file(generation));
+        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let effective =
+            nv_stx_config::effective::EffectiveConfig::<serde_json::Value>::parse(&bytes, role)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+        let canonical = nv_stx_config::effective::canonical(&effective.values)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(rec::sha256(&canonical))
+    }
+
     /// Renders and installs `role`'s configuration for the release `artifact`, if the applied document names the
     /// role.
     ///
@@ -807,6 +947,89 @@ mod tests {
             two.values
         );
         assert_eq!(two.values["listener"]["port"], 9000);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// CP-001 / S4.23 T2 (b) P2, the trigger (module doc, "Relaunch on apply"): the attached relauncher is told, with the
+    /// new generation, exactly when the committed document changed storage's values; an absent storage entry is a value
+    /// of its own. ALLOW: storage added, changed and removed each tell once. DENY: a document whose storage values are
+    /// unchanged (only another role's changed), a second document without storage, a replay, a refused apply (stale
+    /// If-Match) and any apply before the relauncher is attached tell nothing.
+    #[test]
+    fn p2_an_apply_tells_the_relauncher_only_when_storage_values_change() {
+        struct Told(Mutex<Vec<u64>>);
+        impl StorageValuesChanged for Told {
+            fn storage_values_changed(self: Arc<Self>, desired_generation: u64) {
+                self.0.lock().unwrap().push(desired_generation);
+            }
+        }
+        let d = std::env::temp_dir().join(format!(
+            "nvstx-desired-p2-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+            crate::journal::store::Store::open_settled(&d.join("journal"), [0x4e; 16]).unwrap(),
+        ));
+        let host = DesiredConfigHost::open(j, 1_762_400_000_000).unwrap();
+        let admin = PrincipalId::from_bytes([0x70; 16]).unwrap();
+        let rq = RequestId::from_bytes([0x44; 16]).unwrap();
+        let s1 = br#"{"services":[{"service":"storage","values":{"marker":"/srv/p2/one"}}]}"#;
+        let s1_kms = br#"{"services":[{"service":"kms","values":{"state_dir":"/s"}},{"service":"storage","values":{"marker":"/srv/p2/one"}}]}"#;
+        let s2 = br#"{"services":[{"service":"storage","values":{"marker":"/srv/p2/two"}}]}"#;
+        let no_storage = br#"{"services":[{"service":"kms","values":{"state_dir":"/s"}}]}"#;
+        let no_storage_2 = br#"{"services":[{"service":"kms","values":{"state_dir":"/t"}}]}"#;
+        let apply = |key: &str, from: u64, body: &[u8]| {
+            host.apply(admin, key, Some(&format!("\"{from}\"")), body, &rq)
+        };
+        // before the relauncher is attached: journalled, nobody told
+        assert!(matches!(apply("k-p2-0", 0, s1), Answer::Tagged(200, ..)));
+        let told = Arc::new(Told(Mutex::new(Vec::new())));
+        let as_dyn: Arc<dyn StorageValuesChanged> = told.clone();
+        host.set_storage_relauncher(Arc::downgrade(&as_dyn));
+        let seen = || told.0.lock().unwrap().clone();
+        // unchanged storage values (another role added): nothing
+        assert!(matches!(
+            apply("k-p2-1", 1, s1_kms),
+            Answer::Tagged(200, ..)
+        ));
+        assert_eq!(seen(), Vec::<u64>::new());
+        // changed: told with the new generation
+        assert!(matches!(apply("k-p2-2", 2, s2), Answer::Tagged(200, ..)));
+        assert_eq!(seen(), [3]);
+        // a replay of that apply and a refused (stale) apply: nothing more
+        assert!(matches!(
+            apply("k-p2-2", 2, s2),
+            Answer::ReplayedTagged(200, ..)
+        ));
+        assert!(matches!(apply("k-p2-x", 2, s1), Answer::Refused(_)));
+        assert_eq!(seen(), [3]);
+        // removed (present to absent is a change), then absent to absent is not
+        assert!(matches!(
+            apply("k-p2-3", 3, no_storage),
+            Answer::Tagged(200, ..)
+        ));
+        assert!(matches!(
+            apply("k-p2-4", 4, no_storage_2),
+            Answer::Tagged(200, ..)
+        ));
+        assert_eq!(seen(), [3, 4]);
+        // absent to present again
+        assert!(matches!(apply("k-p2-5", 5, s1), Answer::Tagged(200, ..)));
+        assert_eq!(seen(), [3, 4, 6]);
+        // the digest: canonical bytes, independent oracle (aws-lc over the literal canonical form)
+        let doc = rec::check_document(s2).unwrap();
+        let want =
+            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, br#"{"marker":"/srv/p2/two"}"#);
+        assert_eq!(
+            storage_values_digest(Some(&doc), STORAGE)
+                .unwrap()
+                .as_slice(),
+            want.as_ref()
+        );
+        assert_eq!(storage_values_digest(None, STORAGE), None);
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -663,6 +663,9 @@ pub mod audit_details {
         /// 0x000A000E `dep.storage.webhook_file_installed` (SEAM-19; CP-001 / S4.23 T2 (b) P1).
         #[prost(message, tag = "655374")]
         DepStorageWebhookFileInstalled(super::DepStorageWebhookFileInstalled),
+        /// 0x000A000F `dep.storage.relaunched` (SEAM-19; CP-001 / S4.23 T2 (b) P2).
+        #[prost(message, tag = "655375")]
+        DepStorageRelaunched(super::DepStorageRelaunched),
         /// 0x000A000C `dev.os_action.reconciled` (SEAM-17 §3.18.7; S2.12).
         #[prost(message, tag = "655372")]
         DevOsActionReconciled(super::DevOsActionReconciled),
@@ -1051,6 +1054,29 @@ pub struct DepStorageWebhookFileInstalled {
     /// 1-65,536: the content's length in bytes.
     #[prost(uint64, tag = "5")]
     pub content_len: u64,
+}
+
+/// `DepStorageRelaunched` (CP-001 / S4.23 T2 (b) P2): the agent relaunched nv-stx-storage because an applied desired
+/// configuration changed storage's values. The reason, the effective generations and the new values' digest only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DepStorageRelaunched {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 1 config_applied, 2 launch_failing (outcome failed with the DEP code).
+    #[prost(uint32, tag = "2")]
+    pub reason: u32,
+    /// The effective generation storage ran before; 0 when none was installed (reason 2: the one `current.json`
+    /// names).
+    #[prost(uint64, tag = "3")]
+    pub from_generation: u64,
+    /// The effective generation the relaunch installed; never below `from_generation` (reason 2: equal).
+    #[prost(uint64, tag = "4")]
+    pub to_generation: u64,
+    /// 32 bytes: SHA-256 of the new storage values' canonical bytes; empty when they could not be read back, and
+    /// always for reason 2.
+    #[prost(bytes = "vec", tag = "5")]
+    pub values_sha256: Vec<u8>,
 }
 
 /// `DevOsActionReconciled` (SEAM-17 §3.18.7; S2.12): one SSH/OS evidence item imported after a core outage. The body is

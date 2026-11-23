@@ -1170,6 +1170,10 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                     node: node.node_id,
                 }),
             }),
+            // CP-001 P2 (S4.27 PR-2's step for storage): storage's preset row's drop-in before each launch, then the
+            // release's worker plumbing units
+            dropins: Some(std::sync::Arc::clone(&preset_dropins)),
+            worker_units: &nv_stx_config::helper::STORAGE_WORKER_UNITS,
             relaunch: mgmt::storage_launch::Relaunch::default(),
         })
     });
