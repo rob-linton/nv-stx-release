@@ -924,7 +924,7 @@ OD-ERR-19 with its option (a): `code` is the closed `ErrorKind` public code and 
 | `operation_id` | When an asynchronous operation is involved; never grants access to another scope |
 | `field_errors[]` | `{code, field_id, pointer, schema_digest, constraint, correction}` for kind `validation_failed` |
 | `partial` | `PartialOutcome` summary when `effect = partial` |
-| `params` | Registered parameters for the audience; feature details go here (for example `params.missing = [{feature_id, provider_role}]`, `params.reasons[]` for development entry) |
+| `params` | Registered parameters for the audience; feature details go here (for example `params.missing = [{feature_id, provider_role}]`, `params.reasons[]` for development entry). As built, a refusal over the console channel carries its code only: `console/dispatch.rs` `response` maps `Answer::RefusedWith(code, params)` to the code and drops `params` (L390), so `params` reach only direct HTTP callers [PROPOSED] |
 
 No other top-level members are emitted: there is no `errors[]`, `hint`, `retry_after_ms`, `missing` or top-level
 `authority_scope` (the endpoint's authority is in the `nv-stx-authority` response header, §3.3). Example:
@@ -1887,7 +1887,7 @@ pub struct UploadSession {
 
 | Step | Request | Rule [PROPOSED unless tagged] |
 |---|---|---|
-| Reserve | `POST .../uploads` + `Idempotency-Key`; body `UploadReservation` | The permission action and channel group depend on `artifact_kind` (table below); `total_size` ≤ 2 GiB (§3.27); reserved bytes count against the staging budget at reservation time. Refusals as built (#1405): a single `total_size` above the whole effective staging budget can never fit and is 413 `ERR_LIMIT_EXCEEDED`. An aggregate refusal is the transient `ERR_RESERVE_EXHAUSTED` (kind `resource_exhausted`, retry `after_change`) at its registry status. It covers the sum of open and completing reservations plus this one exceeding the budget, and the host already holding 32 sessions. Either refusal journals and creates nothing. Reconciling this with SEAM-19 §6 `DEP_STAGING_BUDGET_EXHAUSTED` is owed until SEAM-19 classifies that code. As built (#915, commit 34aa2ea071), one verification stages at a time, so the staging budget is also the aggregate one: a Complete of an `Open` session (current mode and epoch, no chunk write in flight) while another session on the host is `Completing` is refused with `ERR_RESERVE_EXHAUSTED` (retry `after_change`), before the coverage check and before any operation or journal write. A repeated Complete of the session that is itself completing still answers its 202 and operation (`services/nv-stx-agent/src/mgmt/package.rs` `complete`, L3808-3812 and L3873-3875) |
+| Reserve | `POST .../uploads` + `Idempotency-Key`; body `UploadReservation` | The permission action and channel group depend on `artifact_kind` (table below); `total_size` ≤ 2 GiB (§3.27); reserved bytes count against the staging budget at reservation time. Refusals as built (#1405): a single `total_size` above the whole effective staging budget can never fit and is 413 `ERR_LIMIT_EXCEEDED`. An aggregate refusal is the transient `ERR_RESERVE_EXHAUSTED` (kind `resource_exhausted`, retry `after_change`) at its registry status. It covers the sum of open and completing reservations plus this one exceeding the budget, and the host already holding 32 sessions. Either refusal journals and creates nothing. Reconciling this with SEAM-19 §6 `DEP_STAGING_BUDGET_EXHAUSTED` is owed until SEAM-19 classifies that code. As built (#915, commit 34aa2ea071), one verification stages at a time, so the staging budget is also the aggregate one: a Complete of an `Open` session (current mode and epoch, no chunk write in flight) while another session on the host is `Completing` is refused with `ERR_RESERVE_EXHAUSTED` (retry `after_change`), before the coverage check and before any operation or journal write. A repeated Complete of the session that is itself completing still answers its 202 and operation (`services/nv-stx-agent/src/mgmt/package.rs` `complete`, L4140-4145, L4159-4162 and L4207-4213 at 3bda878b50). As built (#3805, commit 833ed6c00a; `reserve_exhausted`, `package.rs` L1014-1020), every `ERR_RESERVE_EXHAUSTED` refusal of a package upload carries `params.budget`, naming the budget that decided it: `sessions` (32 sessions held), `staging_bytes` (the reserved sum), `journal_floor` (less than 256 KiB left in the journal's state share, or the share unreported; reserve L3836-3877) or `busy` (the one-verification Complete refusal). Registry-level params are not registered yet: `err.v1.toml` refuses a `params` list until SEAM-20 §3.9's `schemas/errors/detail-keys.v1.toml` exists (`tools/xtask/src/errors_registry.rs` L960-965) [PROPOSED] |
 | Chunk | `PUT .../uploads/{upload_id}/chunks/{offset}`; headers `Content-Length`, `nv-stx-chunk-sha256: <hex>` | `offset + len ≤ total_size`; `len ≤ max_chunk_bytes`; digest checked before the range is recorded; identical overlapping bytes → 200 (idempotent); different bytes → 409 kind `state_conflict` (`MGT_UPLOAD_RANGE_CONFLICT`); at most 4 concurrent chunk writes per session |
 | Inspect | `GET .../uploads/{upload_id}` | Returns `received` ranges so a client resumes by digest and offset [ARCH] (MVP §15 L1033) |
 | Complete | `POST .../uploads/{upload_id}/complete` + `Idempotency-Key` | 202 + operation; requires full coverage; verifies whole-artifact digest, then layout/extraction safety, target/ABI, signatures/provenance under the current mode policy [ARCH] (DIST §4 L117-L121); result is a `StagedArtifact` record, nothing is installed |
@@ -2131,7 +2131,10 @@ pub struct UpgradeView {
 
 `state` wire values (SEAM-19 `CoreUpgradeState`, snake case): `planned`, `started`, `draining`, `installing`,
 `restarting`, `committing`, `completed`, `cancelled`, `failed_before_boundary`, `activation_uncertain`,
-`failed_after_boundary`, `reverted_uncommitted`. `installing` is the unsafe boundary.
+`failed_after_boundary`, `reverted_uncommitted`, `superseded_by_loaded` (q134, #3905). `installing` is the unsafe
+boundary. `activation_uncertain` and `failed_after_boundary` are not terminal: the agent settles them by itself at
+start (q134, XO 22 November 2026; `CoreUpgradeState::is_terminal` reads SEAM-19's one list,
+`nv_stx_config::upgrade_record::StateCode::is_settled`; `crates/nv-stx-mgmt-api/src/upgrade.rs` L103-111).
 
 Request and check JSON [PROPOSED] (0.9; nv-stx owner ruling D-B of 2 November 2026). Every object below refuses
 unknown fields.
@@ -2217,7 +2220,9 @@ client may report one that does:
 | `restarting` / `committing` → `failed_after_boundary` | loaded digest differs from `to_digest`, or the new core fails | Explicit failure/recovery status with the actual loaded digest [ARCH] (DIST §5 L140) |
 | `planned` / `started` / `draining` → `failed_before_boundary` | a recheck or the drain fails before `installing` | Drained roles resume |
 | `planned` / `started` / `draining` → `cancelled` | `POST .../cancel` | Drained roles resume |
-| `activation_uncertain` / `failed_after_boundary` → `reverted_uncommitted` | an explicit, audited operator request to reinstall `from_artifact` through the bootstrap/provisioning path (SEAM-19 OD-DEP-03) | Refused below the anti-rollback floor [ARCH] (MVP §18 L1321) |
+| `activation_uncertain` / `failed_after_boundary` → `reverted_uncommitted` | the agent itself at start, with no operator step (q134, which supersedes SEAM-19 OD-DEP-03's operator request for these two states; #3905, commit a06fd7ccd4): the loaded digest is `from_digest`, either already or after the agent's own reinstall of `from_artifact` through the updater path (SEAM-19 §3.18.2 R8) | Refused below the anti-rollback floor [ARCH] (MVP §18 L1321) |
+| `activation_uncertain` / `failed_after_boundary` → `completed` | the agent at start: the loaded digest is `to_digest` and this process's `committing` gate is ready (R8 (a)) | [PROPOSED] (q134; `upgrade::reconcile`) |
+| `activation_uncertain` / `failed_after_boundary` → `superseded_by_loaded` | the agent at start: `from_digest`'s artifact is gone and the loaded core verifies as an accepted signed core (SEAM-19 §3.18.2 R8) | [PROPOSED] (q134; `upgrade::supersede`) |
 
 **Reconciliation after a restart** (0.13). "Reconciled by stable ID and loaded digest" in the rows above is SEAM-19
 §3.18.2's table, implemented by `upgrade::reconcile`. It takes:
@@ -2229,9 +2234,15 @@ client may report one that does:
 It returns one of:
 - `Defer`;
 - `NoOp`;
-- `Resolve { events, state, dep_code, loaded }`. Its events are a path this table allows, and they end in `state`.
+- `Resolve { events, state, dep_code, loaded }`. Its events are a path this table allows, and they end in `state`;
+- `Revert` (q134, #3905): only for `activation_uncertain` and `failed_after_boundary`, the agent reinstalls
+  `from_digest`'s kept artifact; when that artifact is gone, `upgrade::supersede` gives `superseded_by_loaded` for a
+  loaded core that verifies, else `NoOp`.
 
-The function makes no transition outside this table, and nothing reverts by itself.
+The function makes no transition outside this table. Since q134 (#3905) it settles `activation_uncertain` and
+`failed_after_boundary` by SEAM-19 §3.18.2's R8: L == `to` with a ready gate completes, with a pending gate it
+defers, L == `from` is `reverted_uncommitted`, and anything else returns `Revert`, the agent's own reinstall of
+`from_digest` (`crates/nv-stx-mgmt-api/src/upgrade.rs` `reconcile`, the R8 arm L336-357).
 
 (0.14) The `committing` gate input comes from `upgrade::committing_gate(started_ms, now_ms, health_gate_s, ready)`,
 which follows SEAM-19 §3.18.2's gate rule (INV-DEP-64):
@@ -3647,6 +3658,17 @@ nv-stxctl [--local | --endpoint <https-url> [--pin sha256:<spki-hex>] [--ca-file
 [PROPOSED] (#1356, lane nv-stx3) **SEAM-17 §3.24.1:** the verb `config show` (`GET /v1/system/config`, §3.22).
 §3.24.2's `config get` is this verb.
 
+[PROPOSED] (S2.19 slice 3, #2535) **SEAM-17 §3.24.1, `system observability apply` as built**
+(`tools/nv-stxctl/src/remote/declarative.rs`). Under `--output agent` it reads `GET /v1/system/observability/config`
+first and skips the write only when the stored document is proven equal to the file's. A sink's `endpoint` is class
+S3 (SEAM-18 §3.2) and is never served, so each one is listed in `unverifiable` and the document is written
+(`comparable` L113-126, `compare` L168-176): a document with at least one sink always writes, and only an empty
+`sinks` list equal to the stored one answers `{"changed":false,…}`. The node compares no bodies: a `PUT` under a new
+`Idempotency-Key` writes the next generation and its audit record even for an identical document, so a re-apply is a
+node no-op only as an `Idempotency-Key` replay of the same body (INV-MGT-10; `services/nv-stx-agent/src/mgmt/
+observability_store.rs` `update` L378-383). The store holds the last 64 answers in memory (`REPLAYS`, L50), so a
+replay does not survive an agent restart.
+
 #### 3.24.2 Command groups
 
 | Group | Verbs (examples) | API family |
@@ -3692,6 +3714,17 @@ never from flags: `expected_digest` is `sha256:` + the SHA-256 of the `manifest.
 `total_size` is the file's length. `--resume <upload_id>` reads the session, requires its digest and size to be the
 file's, and plans the chunks to send from the server's `received` ranges, never from local state. `plugins uploads
 show` and `plugins uploads delete` are `GET` and `DELETE .../uploads/{upload_id}`.
+
+[PROPOSED] (#3841, commit 79441fd3df; S2.19's test-clock row) `nv-stxctl console dev sessions test-clock get <ds>
+<nd>` and `test-clock set <ds> <nd> --file <script.json>` serve the dev OpenAPI operations
+`dev.sessions.cards.test_clock.get` and `.set` (`GET`/`PUT /dev/v1/sessions/{ds}/cards/{nd}/test-clock`), so the
+coverage contract's `/dev/v1` allowlist is empty (`tools/nv-stxctl/src/commands/table.rs` L3614-3646;
+`commands/contract.rs` L201). `set` reads `--file`, given exactly once: a regular file of at most 64 KiB holding
+exactly the console's `TestClockView` form, read and checked before any connection (else exit 2, nothing sent), and
+sends the script re-serialized from the checked members; the card owns the script bounds and refuses one outside
+them with `MGT_FIELD_INVALID`. A lost `set` answer exits 12 (`outcome_unknown`): the card may have installed the
+script, so read it back with `test-clock get` (`console/dev_sessions.rs` L52-59, `test_clock_body` L537-572,
+`set_test_clock` L841-876).
 
 [PROPOSED] Local/offline commands call no management API and are exempt from the route drift check, but each is
 listed in the coverage manifest under `interface_class = development-recovery` with its owning seam: `sudo nv-stxctl
@@ -4734,4 +4767,5 @@ skill `.claude/skills/nv-stx-seam-management-api/SKILL.md` and the router skill 
 | 1.0 | 22 November 2026 | Daily docs 20261122, recorded as built: §3.24.2 (S2.19; the XO's ruling of 21 November 2026 closing S2.14's "generated verbs"). Main does not generate commands from an `x-nv-stxctl` OpenAPI extension, and no operation carries one. `nv-stxctl`'s commands are the hand-written typed table `COMMANDS` (`tools/nv-stxctl/src/commands/table.rs`). Each row gives the command's words, the registry, console, dev, local or S3 operations it reaches, its options with their value kinds, and its help. `nv-stxctl schema` prints the table as one deterministic document, and the node remote grammar is lexed from it (`commands/lex.rs`, #3685). The §3.24.2 / §3.26 coverage drift check is the coverage contract test (`commands/contract.rs`, `the_contract_holds`). It covers every operation of the route registry and the dev OpenAPI, every agent local path, and every S3 operation nv-stx-lb serves. Each has a command or an allowlist entry with a reason (`ServiceOnly`, `ApiCallOnly`, `S3DataPlane`, `PendingSlice`), never both, and an extra route, operation, path or S3 operation fails the test. Every network registry row is also reachable as `nv-stxctl api call <operation>` (S2.19 slice 1). The §3.24.2 group table stays the naming guide; a command's spelling is its `COMMANDS` row. |
 | 1.0 | 22 November 2026 | Daily docs 20261122d, carried from #3055 (nv-stx7, 18 Nov) whose slot 1.0-36 was reused on main, recorded as built (owner rulings R40 and R43, nv-stx3, 18 November 2026; code #3044, #3048): (1) §3.11 readiness (R40): `ManagementReadiness` has an optional, advisory `clock` member that never changes `ready` and is omitted when the host has no observation or a time in it has no RFC 3339 form: `ClockReadiness {source, sync_state, observed_at, wall_high_water?, last_discontinuity? {at, delta_ms}, mgmt_leaf_not_after}`. `source` is `agent_observed`; `sync_state` is an open set whose v1 words are `suspect_behind`, `no_evidence` and `unknown` (never "synced"; a reader treats any other word as unknown) (`crates/nv-stx-mgmt-api/src/discovery.rs:332-376`, `:405`). The agent observes its own clock, with no kernel-clock edge (SEAM-01 INV-WS-09): the management leaf renewer's 30 s tick feeds a wall-against-monotonic step detector, and a step of more than 1 s becomes `last_discontinuity`, `delta_ms` signed and clamped to ±(2^53 − 1) (`services/nv-stx-agent/src/mgmt/leaf_renew.rs:43-45`, `:116`, `:209`); the wall clock is compared with the high-water mark in the agent's state directory (SEAM-19 1.0-44): more than 10 minutes below it is `suspect_behind`, otherwise `no_evidence`, and with no readable mark the observation is `unknown` and its reading becomes the mark (`services/nv-stx-agent/src/mgmt/clock_watch.rs:28-31`, `:116-125`). (2) §3.4 response views (R40): `Readiness`, `ManagementReadiness`, `DataReadiness`, `RoleReadiness`, `DevelopmentSummary`, `ClockReadiness` and `ClockDiscontinuity` ignore unknown members on decode, and the members the agent emits are pinned by `READINESS_MEMBERS`, `MANAGEMENT_MEMBERS`, `CLOCK_MEMBERS`, `DISCONTINUITY_MEMBERS`, `DATA_MEMBERS`, `ROLE_MEMBERS` and `DEVELOPMENT_MEMBERS` and a test of the encoded keys (`discovery.rs:321-393`, `:1442-1450`); `Capabilities`, the feature-status wire form and the health views still refuse unknown members (`discovery.rs:211`, `:303`, `:563`, `:575`, `:585`). (3) §3.14.2 chunks (R42 as superseded by R43), beyond 1.0-36 item (14): a chunk rewrites the progress file only when it grows the covered bytes (an identical re-send writes nothing), after its own bytes' `fdatasync` and under the sessions' lock, so a chunk still in flight is never in another chunk's `received`; a failed progress write answers `ERR_INTERNAL` and the chunk is not acknowledged (`services/nv-stx-agent/src/mgmt/package.rs:3773-3797`). After a restart a session's ranges are its journalled ranges merged with the progress file's when the file proves itself (a regular file of at most 4138 B, its digest bound to the upload, well formed, every range within `total_size` and the artifact file's length), otherwise the journalled ranges alone with one warning (`package.rs:3016-3028`, `:4587`). Complete reads the same received set: anything but exactly `[0, total_size)` is `MGT_UPLOAD_RANGE_CONFLICT` (`package.rs:3881`). No new INV, CT or OD; clarified in place at 1.0. [PROPOSED] |
 | 1.0 | 23 November 2026 | Daily docs 20261123, recorded as built. (1) §3.11 readiness (SEAM-17 owner rulings, nv-stx, 22 November 2026; #3812, merge 2ded11d8b1): the profile name is `single_node_development`, and its limitation list is `discovery::SINGLE_NODE_LIMITATIONS`. The readiness example gains `"ha": "none"` (`HA_NONE`, from the rack pool's `HaClaim::None`; any other claim is logged and `ha` is omitted). The profile is reported whenever the node runs single-node, in any mode, production included, because the limitations are facts of the topology. The production example now carries it instead of `empty-host`. `profile` and `ha` are additive members. `data_disk_host_exported_nvmeof_not_qualified` is emitted only from a host fact the agent is given; main does not emit it, and the input is owed as a follow-up. (2) §3.14 upload Reserve row (#915, commit 34aa2ea071; `mgmt/package.rs` `complete` L3808-3812, L3873-3875): one verification stages at a time. A Complete while another session on the host is `Completing` is refused with `ERR_RESERVE_EXHAUSTED` (retry `after_change`) before any operation or journal write. [PROPOSED] |
+| 1.0 | 23 November 2026 | Daily docs 20261123b. (1) §3.14 upload Reserve row (#3805, commit 833ed6c00a; `mgmt/package.rs` `reserve_exhausted` L1014-1020): every `ERR_RESERVE_EXHAUSTED` refusal of a package upload carries `params.budget`: `sessions`, `staging_bytes`, `journal_floor` or `busy`. Registry-level params are not registered yet: `err.v1.toml` refuses `params` until SEAM-20 §3.9's `detail-keys.v1.toml` exists (`tools/xtask/src/errors_registry.rs` L960-965). The row's #915 citations move to main's lines. §3.8 `params`: over the console channel a refusal carries its code only (`console/dispatch.rs` L390 drops `params`). (2) §3.24.2 (#3841, commit 79441fd3df): `nv-stxctl console dev sessions test-clock get\|set <ds> <nd>` serve `dev.sessions.cards.test_clock.get\|set`; `set` reads `--file` (a regular file, at most 64 KiB, the `TestClockView` form), checked before any connection; a lost `set` answer exits 12. The `/dev/v1` coverage allowlist is empty. (3) §3.24.1: `system observability apply` writes every document with a sink, because a sink's `endpoint` is never served; a re-apply is a node no-op only as an `Idempotency-Key` replay of the same body (INV-MGT-10), and the 64-answer replay table is in memory. (4) §3.15 (q134, #3905, commit a06fd7ccd4): `activation_uncertain` and `failed_after_boundary` are not terminal, and the agent settles them by itself at start (SEAM-19 §3.18.2 R8). The `→ reverted_uncommitted` row is no longer an operator request (OD-DEP-03 superseded for these two states). New rows `→ completed` and `→ superseded_by_loaded`, the wire value `superseded_by_loaded`, and `reconcile`'s `Revert` result. No new INV, CT or OD; clarified in place at 1.0. [PROPOSED] |
 <!-- nv-stx:seam-changelog end -->

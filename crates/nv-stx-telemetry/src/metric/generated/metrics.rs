@@ -87,6 +87,7 @@ pub const HISTOGRAM_SETS: &[(&str, &[f64])] = &[
 const KEY_REASON_1: LabelDesc = LabelDesc { key: "reason", domain: LabelDomain::Enum(&["aead", "malformed", "foreign_owner"]), registry_wide: false, scopes: &[], todo_domain: false };
 const KEY_PATH_1: LabelDesc = LabelDesc { key: "path", domain: LabelDomain::Enum(&["cache", "meta"]), registry_wide: false, scopes: &[], todo_domain: false };
 const KEY_POLICY_1: LabelDesc = LabelDesc { key: "policy", domain: LabelDomain::Interned { what: "backup_policy", bound: 32 }, registry_wide: false, scopes: &[], todo_domain: false };
+const KEY_BUDGET_1: LabelDesc = LabelDesc { key: "budget", domain: LabelDomain::Enum(&["source_minute", "source_hour", "node_source_day", "node_source_keys", "node_evicted", "source_pending", "console_evicted"]), registry_wide: false, scopes: &[], todo_domain: false };
 const KEY_ANSWER_1: LabelDesc = LabelDesc { key: "answer", domain: LabelDomain::Enum(&["pending", "slow_down"]), registry_wide: false, scopes: &[], todo_domain: false };
 const KEY_KIND_1: LabelDesc = LabelDesc { key: "kind", domain: LabelDomain::Enum(&["rss", "pss", "cgroup", "anon", "file"]), registry_wide: false, scopes: &[], todo_domain: false };
 const KEY_STATE_1: LabelDesc = LabelDesc { key: "state", domain: LabelDomain::Interned { what: "admission_state", bound: 32 }, registry_wide: false, scopes: &[], todo_domain: false };
@@ -145,6 +146,10 @@ handle!(AuthPeerNamespaceMismatchTotal, AUTH_PEER_NAMESPACE_MISMATCH_TOTAL);
 /// `nvstx_backup_rpo_lag_seconds` (owner SEAM-18).
 pub const BACKUP_RPO_LAG_SECONDS: MetricDesc = MetricDesc { name: "nvstx_backup_rpo_lag_seconds", help: "Backup RPO, actual recovery lag (MVP §16 L1093; MVP §14 L1009)", ty: Gauge, unit: Seconds, histogram_set: None, buckets: &[], labels: &[KEY_POLICY_1], scopes: &[Namespace], owner_seam: "SEAM-18", source_service: "storage (CP-005)", todo_domain: true };
 handle!(BackupRpoLagSeconds, BACKUP_RPO_LAG_SECONDS);
+
+/// `nvstx_console_enrollment_budget_events_total` (owner SEAM-23).
+pub const CONSOLE_ENROLLMENT_BUDGET_EVENTS_TOTAL: MetricDesc = MetricDesc { name: "nvstx_console_enrollment_budget_events_total", help: "Device-authorization creates refused by a pre-auth budget, and pending requests evicted by the per-node or console-wide bound (SEAM-23 §3.4.6)", ty: Counter, unit: Count, histogram_set: None, buckets: &[], labels: &[KEY_BUDGET_1], scopes: &[System], owner_seam: "SEAM-23", source_service: "console", todo_domain: false };
+handle!(ConsoleEnrollmentBudgetEventsTotal, CONSOLE_ENROLLMENT_BUDGET_EVENTS_TOTAL);
 
 /// `nvstx_console_enrollment_polls_total` (owner SEAM-23).
 pub const CONSOLE_ENROLLMENT_POLLS_TOTAL: MetricDesc = MetricDesc { name: "nvstx_console_enrollment_polls_total", help: "Device-authorization redeem polls answered pending or slow_down (SEAM-23 §3.4.6)", ty: Counter, unit: Count, histogram_set: None, buckets: &[], labels: &[KEY_ANSWER_1], scopes: &[System], owner_seam: "SEAM-23", source_service: "console", todo_domain: false };
@@ -643,6 +648,7 @@ pub const ALL: &[&MetricDesc] = &[
     &AUTH_CREDENTIAL_INTEGRITY_FAULTS_TOTAL,
     &AUTH_PEER_NAMESPACE_MISMATCH_TOTAL,
     &BACKUP_RPO_LAG_SECONDS,
+    &CONSOLE_ENROLLMENT_BUDGET_EVENTS_TOTAL,
     &CONSOLE_ENROLLMENT_POLLS_TOTAL,
     &CORE_CPU_SECONDS_TOTAL,
     &CORE_MEMORY_BYTES,

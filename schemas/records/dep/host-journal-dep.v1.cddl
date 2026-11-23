@@ -6,7 +6,7 @@
 ; nv_stx_config::updater_journal (0x8042), nv_stx_journal::tombstone (0x8002, 0.44), nv_stx_config::upload_progress
 ; (0x0031), nv_stx_config::staged_artifact (0x8030), nv_stx_config::devmode_record (0x8050),
 ; nv_stx_config::trust_record with the agent's mgmt::trust_record (0x8011), nv_stx_config::installation_record
-; (0x8032).
+; (0x8032), nv_stx_config::upgrade_from_fingerprint (0x0044).
 ; Golden vectors: crates/nv-stx-config/tests/vectors/core-upgrade-v1.txt, from tools/fixture-ref/core_upgrade_ref.py;
 ; crates/nv-stx-config/tests/vectors/installation-record-v1.txt, from tools/fixture-ref/installation_record_ref.py.
 
@@ -62,6 +62,17 @@ plan-check = [
   result: 1 / 2,
   ? detail: tstr .size (1..1024),
 ]
+
+; record_type 0x0044 CoreUpgradeFromFingerprint, payload_version 1 (SEAM-19 §3.20 registry row 0x0044, NOT critical;
+; #3919, XO ruling on #3905's MAJOR, option 2): written only in the batch of a started 0x8041 record whose from_digest
+; is the all-zero bootstrap sentinel; read only by SEAM-19 §3.18.2 R8 (c). Codec:
+; nv_stx_config::upgrade_from_fingerprint. Unknown keys, missing keys and unknown payload versions are refused; a new
+; field is payload_version 2. Rules CDDL cannot state: neither value is all-zero.
+core-upgrade-from-fingerprint-v1 = {
+  1 => bstr .size 16,             ; upgrade_id: the core upgrade's SEAM-02 OperationId
+  2 => digest,                    ; from_exe_sha256: SHA-256 of the agent executable that started the upgrade; a
+                                  ; fingerprint, never an ArtifactDigest
+}
 
 ; record_type 0x8032 InstallationRecord, payload_version 1 (SEAM-19 §3.17, §3.20 registry row 0x8032, critical;
 ; SEAM-19 owner ruling Q4; SEAM-16 owner ruling on key 6): one record per installation transition of a hosted provider
