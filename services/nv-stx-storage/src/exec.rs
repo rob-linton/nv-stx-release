@@ -135,6 +135,8 @@ pub(crate) mod cleared_at_gate;
 // q193 (b): concurrent key DELETEs of one bucket in group transactions (`object_meta_group_delete`, off by default)
 #[cfg(feature = "data-path")]
 pub(crate) mod delete_group;
+#[cfg(all(test, feature = "data-path"))]
+mod delete_group_tests;
 // S6.23 MAJOR-B: a returning node's held keys (per-key write gate, own not-found reads answered retryable)
 #[cfg(feature = "data-path")]
 pub(crate) mod held_keys;

@@ -3,9 +3,16 @@
 //! member by member). The group transaction's own behaviour is object-io's (`delete_group_tests.rs`).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use super::*;
+use std::sync::atomic::Ordering;
+
+use super::delete_group::DeleteGrouper;
 use crate::exec::audit_sealer::run_tests::{Mem, block_on, ctx, tid};
-use nv_stx_object_io::pipeline::delete::WithdrawalIds;
+use nv_stx_errors::NvStxError;
+use nv_stx_object_io::pipeline::delete::{
+    DeleteRequest, OrderStamp, WithdrawalIds, delete_current_ordered,
+};
+use nv_stx_types::context::RequestContext;
+use nv_stx_types::name::ObjectKey;
 
 /// The bucket of the double's context (`run_tests::bucket()`).
 const BUCKET: u8 = 0x14;
@@ -142,14 +149,12 @@ fn q193_a_withdrawing_delete_never_groups() {
             OrderStamp::Closed { mark_window_ms: 5 },
         )
         .unwrap();
-    let mut s = g.lock();
-    let taken = DeleteGrouper::take(&mut s.queue, a);
     assert_eq!(
-        taken.len(),
-        1,
+        g.take_for_test(a),
+        vec![a],
         "another stamp decision never shares a group"
     );
-    assert_eq!(s.queue.front().map(|e| e.0), Some(b));
+    assert_eq!(g.queued(), 1, "{b} stays queued");
 }
 
 /// Concurrent DELETEs of one bucket on many threads, the key on: every one is answered (no lead is lost, no thread

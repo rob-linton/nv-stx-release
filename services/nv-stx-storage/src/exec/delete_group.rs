@@ -320,6 +320,15 @@ impl DeleteGrouper {
         Some(id)
     }
 
+    /// Tests: the group a lead whose own job is `own` would take now (their IDs, `own` first); the rest stay queued.
+    #[cfg(test)]
+    pub(crate) fn take_for_test(&self, own: u64) -> Vec<u64> {
+        Self::take(&mut self.lock().queue, own)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    }
+
     /// Tests: whether queued DELETE `id` was decided by a group (`Some(true)`) or given back per key (`Some(false)`).
     #[cfg(test)]
     pub(crate) fn decided(&self, id: u64) -> Option<bool> {
@@ -329,7 +338,3 @@ impl DeleteGrouper {
             .map(|d| matches!(d, GroupDeleted::Decided(_)))
     }
 }
-
-#[cfg(test)]
-#[path = "delete_group_tests.rs"]
-mod tests;
