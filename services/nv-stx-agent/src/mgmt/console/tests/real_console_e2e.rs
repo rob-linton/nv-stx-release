@@ -378,6 +378,19 @@ impl RealConsole {
         ))
     }
 
+    /// `POST /v1/system/registered-devices/{node}/credentials/revoke` with a reason (the console administrator's
+    /// revoke, SEAM-23 §3.6.2).
+    fn revoke_device(&self, token: &str, node: &NodeId) -> (u16, String) {
+        let body = r#"{"reason":"e2e revoke"}"#;
+        self.ask(format!(
+            "POST /v1/system/registered-devices/{}/credentials/revoke HTTP/1.1\r\nhost: {NAME}:{}\r\n\
+             authorization: Bearer {token}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            node.to_text(),
+            self.port,
+            body.len()
+        ))
+    }
+
     /// `PATCH /v1/system/registered-devices/{node}` at `If-Match: "r<revision>"` with the JSON `body`.
     fn patch_device(&self, token: &str, node: &NodeId, revision: u64, body: &str) -> (u16, String) {
         self.ask(format!(
@@ -1400,6 +1413,151 @@ fn the_channel_goes_down_with_the_console_and_reconnects_after_its_restart() {
         "the console's channel view connected after the restart",
         &console,
         || console_channel(&console, &token, &node(0x37)) == "connected",
+    );
+}
+
+/// The card's same-MK re-authorization of `binding_id` (`sudo nv-stxctl console renew`), node-root on
+/// `agent.mgmt.local`: the status and the body.
+fn local_renew(card: &RealCard, binding_id: &str) -> (u16, String) {
+    let h = Arc::clone(&card.host);
+    let req = format!(
+        "POST {CONSOLE_BINDINGS_PATH}/{binding_id}/credentials/renew HTTP/1.1\r\nhost: localhost\r\n\
+         content-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{}}"
+    );
+    let (status, _, body) = rt().block_on(exchange(req.as_bytes(), move |mut s| async move {
+        local::respond(&mut s, 0, &h).await;
+    }));
+    (status, body)
+}
+
+/// S5.16 task 5, SEAM-23 §3.6.2 end to end against the real console (the channel backoff injected: 100 ms doubling to
+/// 500 ms).
+///
+/// ALLOW (another cause keeps the binding and the backoff): with the console process stopped, the card's channel keeps
+/// redialling (at least two more dials within 2 s), the binding stays active and no `0x8021` is journalled; the
+/// console serving again is reconnected.
+///
+/// DENY: the console administrator revokes the card's credential (`POST …/registered-devices/{node}/credentials/revoke`;
+/// the console ends the live session with `SESSION_ERROR(CON_CREDENTIAL_REVOKED)`). The card's handler journals exactly
+/// one `0x8021`, `revoked` with key 21 = the session's credential generation 1, and its channel task ends on a close the
+/// classifier counts as the console's revocation; over 2 s (four backoff caps) it makes no further dial and journals
+/// nothing more.
+///
+/// ALLOW: after a local re-authorization (`console renew`, approved on the console) the binding is active at credential
+/// generation 2 with key 21 kept at 1, and the card dials again and connects.
+#[test]
+fn a_console_revoke_ends_the_redials_and_records_revoked() {
+    const LAST: u8 = 0x5c;
+    let mut console = RealConsole::start("chan-revoke");
+    let d = tmp("real-chan-revoke");
+    let card = real_card_timed(&d.0, LAST, E2E);
+    let binding_id = activate_on(&card, &console, LAST);
+    let host = Arc::clone(card.host.console.as_ref().unwrap());
+    wait_for("the card's channel view connected", &console, || {
+        card_view(&card, &binding_id)["channel"] == "connected"
+    });
+
+    // ALLOW: a transport loss keeps the binding active and the normal backoff
+    let active_frames = binding_frames(&card, &binding_id).len();
+    console.stop();
+    wait_for("the card's channel view disconnected", &console, || {
+        card_view(&card, &binding_id)["channel"] == "disconnected"
+    });
+    let d0 = host.channel_dials().unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    let d1 = host.channel_dials().unwrap();
+    assert!(d1 >= d0 + 2, "the card kept redialling: {d0} -> {d1}");
+    let (_, running, last) = host.channel_probe().unwrap();
+    assert!(running, "the channel task runs on; last close {last:?}");
+    assert!(!last.is_some_and(console_channel::Close::console_revoked));
+    assert_eq!(
+        binding_frames(&card, &binding_id).len(),
+        active_frames,
+        "nothing journalled"
+    );
+    assert_eq!(
+        latest_binding(&card, &binding_id).state,
+        BindingState::Active
+    );
+    console.serve_again();
+    let token_after = console.admin_token();
+    wait_for(
+        "the card's channel view connected after the restart",
+        &console,
+        || card_view(&card, &binding_id)["channel"] == "connected",
+    );
+
+    // DENY: the console revokes the credential
+    let (st, body) = console.revoke_device(&token_after, &node(LAST));
+    assert!(
+        st == 200 || st == 204,
+        "revoke: {st} {body}\nconsole log: {}",
+        console.log()
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while find_latest(&card, &binding_id).map(|b| b.state) != Some(BindingState::Revoked) {
+        assert!(
+            Instant::now() < deadline,
+            "not revoked after 30 s: the channel task (binding, running, last close) {:?}, dials {:?}, sessions \
+             ended by the h2 connection first {:?}",
+            host.channel_probe(),
+            host.channel_dials(),
+            host.channel_conn_ended()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    wait_for("the channel task ended", &console, || {
+        host.channel_probe().is_some_and(|(_, running, _)| !running)
+    });
+    let (_, _, last) = host.channel_probe().unwrap();
+    assert!(
+        last.is_some_and(console_channel::Close::console_revoked),
+        "the last close: {last:?}"
+    );
+    let after = binding_frames(&card, &binding_id);
+    assert_eq!(after.len(), active_frames + 1, "one 0x8021");
+    let revoked = after.last().unwrap();
+    assert_eq!(revoked.state, BindingState::Revoked);
+    assert_eq!(revoked.revoked_credential_floor, Some(1), "key 21");
+    assert_eq!(
+        revoked.established.as_ref().unwrap().credential_generation,
+        1
+    );
+    let dials = host.channel_dials().unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(
+        host.channel_dials().unwrap(),
+        dials,
+        "no dial after the revocation"
+    );
+    assert_eq!(
+        binding_frames(&card, &binding_id).len(),
+        active_frames + 1,
+        "journalled once"
+    );
+    assert_eq!(card_view(&card, &binding_id)["state"], "revoked");
+
+    // ALLOW: a local re-authorization brings the channel back at generation 2, the floor kept
+    let (st, out) = local_renew(&card, &binding_id);
+    assert_eq!(st, 202, "renew: {out}\nconsole log: {}", console.log());
+    let v = json(&out);
+    let dz = console.dz_of(&token_after, v["user_code"].as_str().unwrap());
+    let (st, body) = console.approve(
+        &token_after,
+        &dz,
+        &card.fingerprint(LAST),
+        v["request_nonce_sha256"].as_str().unwrap(),
+        &["observe"],
+    );
+    assert_eq!(st, 200, "approve: {body}\nconsole log: {}", console.log());
+    wait_state(&card, &binding_id, BindingState::Active, &console);
+    let back = latest_binding(&card, &binding_id);
+    assert_eq!(back.established.as_ref().unwrap().credential_generation, 2);
+    assert_eq!(back.revoked_credential_floor, Some(1), "key 21 kept");
+    wait_for(
+        "the card dials again and connects after the re-authorization",
+        &console,
+        || card_view(&card, &binding_id)["channel"] == "connected",
     );
 }
 

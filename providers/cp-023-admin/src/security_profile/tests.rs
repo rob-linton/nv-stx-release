@@ -818,6 +818,196 @@ fn s48_the_openapi_publishes_the_built_in_cp010_ref_the_patch_accepts() {
     assert_eq!(f.seen.borrow().len(), 1, "forwarded once");
 }
 
+/// S4.9 slice 1: a body naming `dedup_default` with provider `p` and chunking version `v`.
+fn dedup_body(p: &nv_stx_types::ProviderRef, chunking: &str, v: u16) -> String {
+    format!(
+        r#"{{"encryption_default":{{"kind":"none"}},"dedup_default":{{"kind":"selected","provider":{{"package":"{}","release":"{}","release_digest":"{}"}},"chunking":"{chunking}","chunking_version":{v}}}}}"#,
+        p.package, p.release, p.release_digest
+    )
+}
+
+/// The forwarded body the independent encoder lays for the built-in dedup default (`tools/fixture-ref/md_nsp_body.py`).
+fn update_dedup_fixture() -> Vec<u8> {
+    let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+        "../../schemas/records/md/fixtures/namespace-security-profile-bodies/v1/update-dedup-builtin.hex",
+    );
+    let hex = std::fs::read_to_string(p).unwrap();
+    let hex = hex.trim();
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// S4.9 slice 1 ALLOW (owner ruling of nv-stx3, SEAM-17): the built-in CP-009 reference named in the body is accepted
+/// and CP-019 receives exactly the bytes the independent encoder lays (encryption none plus the built-in dedup, no
+/// compression member: kept); the answer echoes the dedup kind and names no compression. An explicit none is
+/// forwarded as kind 1 and echoed; a body naming no dedup keeps the pre-field encoding and echoes no dedup member.
+#[test]
+fn s49_allow_set_dedup_default_is_forwarded_and_echoed() {
+    let builtin = nv_stx_types::profile::BUILTIN_CP009_PROVIDER;
+    let f = Fwd::new(1);
+    let r = update_k(
+        &request(&dedup_body(&builtin, "fixed-size", 1), Some(1)),
+        &Authz(Ok(())),
+        &f,
+    );
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(v["dedup_default"]["kind"], "selected");
+    assert_eq!(v["encryption_default"]["kind"], "none");
+    assert!(v.get("compression_default").is_none());
+    assert_eq!(f.seen.borrow().len(), 1, "forwarded once");
+    assert_eq!(f.seen.borrow()[0].body, update_dedup_fixture());
+    // explicit none
+    let f = Fwd::new(1);
+    let none = r#"{"encryption_default":{"kind":"none"},"dedup_default":{"kind":"none"}}"#;
+    let r = update_k(&request(none, Some(1)), &Authz(Ok(())), &f);
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(v["dedup_default"]["kind"], "none");
+    let d = nv_stx_metadata::records::namespace_security_profile::decode_defaults_update(
+        &f.seen.borrow()[0].body,
+    )
+    .unwrap();
+    assert_eq!(d.dedup.unwrap().kind, DEDUP_KIND_NONE);
+    assert!(d.compression.is_none());
+    // not named: the pre-field encoding, and no dedup member in the answer
+    let f = Fwd::new(1);
+    let r = update_k(&request(NONE, Some(1)), &Authz(Ok(())), &f);
+    assert!(r.status == 200 && f.seen.borrow()[0].body == [0x08, 0x01]);
+    let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    assert!(v.get("dedup_default").is_none());
+}
+
+/// S4.9 slice 1 DENY: nothing is forwarded, so nothing is stored, for a foreign provider release (the built-in CP-010
+/// named as a dedup provider, another release, another digest: `EXT_PROVIDER_MISSING`), the built-in release with a
+/// chunking version it does not apply (`ERR_UNSUPPORTED`), and every malformed dedup shape (`MGT_FIELD_INVALID`): an
+/// unknown kind or chunking, a none with selection members, a selected default missing one, IDs not in their text
+/// form, an unknown member.
+#[test]
+fn s49_deny_a_foreign_provider_or_malformed_dedup_default_forwards_nothing() {
+    let builtin = nv_stx_types::profile::BUILTIN_CP009_PROVIDER;
+    let mut other = builtin;
+    other.release = nv_stx_types::id::ReleaseId::from_bytes([0x41; 16]).unwrap();
+    let mut other_digest = builtin;
+    other_digest.release_digest = nv_stx_types::ArtifactDigest([0xD7; 32]);
+    let invalid = nv_stx_errors::mgt::MGT_FIELD_INVALID;
+    let missing = nv_stx_errors::ext::EXT_PROVIDER_MISSING;
+    let cases: Vec<(String, ErrorCode)> = vec![
+        (
+            dedup_body(
+                &nv_stx_types::profile::BUILTIN_CP010_PROVIDER,
+                "fixed-size",
+                1,
+            ),
+            missing,
+        ),
+        (dedup_body(&other, "fixed-size", 1), missing),
+        (dedup_body(&other_digest, "fixed-size", 1), missing),
+        (
+            dedup_body(&builtin, "fixed-size", 2),
+            nv_stx_errors::err::ERR_UNSUPPORTED,
+        ),
+        (dedup_body(&builtin, "raw-framing", 1), invalid),
+        (dedup_body(&builtin, "content-defined", 1), invalid),
+        (
+            dedup_body(&builtin, "fixed-size", 1).replace(r#""kind":"selected""#, r#""kind":"on""#),
+            invalid,
+        ),
+        (
+            dedup_body(&builtin, "fixed-size", 1)
+                .replace(r#""kind":"selected""#, r#""kind":"none""#),
+            invalid,
+        ),
+        (
+            dedup_body(&builtin, "fixed-size", 1).replace(r#","chunking_version":1"#, ""),
+            invalid,
+        ),
+        (
+            dedup_body(&builtin, "fixed-size", 1).replace("pk_", "PK_"),
+            invalid,
+        ),
+        (
+            dedup_body(&builtin, "fixed-size", 1).replace(
+                r#""chunking":"fixed-size""#,
+                r#""chunking":"fixed-size","x":1"#,
+            ),
+            invalid,
+        ),
+        (
+            r#"{"encryption_default":{"kind":"none"},"dedup_default":"on"}"#.to_owned(),
+            invalid,
+        ),
+    ];
+    for (body, code) in cases {
+        let f = Fwd::new(1);
+        let r = update_k(&request(&body, Some(1)), &Authz(Ok(())), &f);
+        assert_ne!(r.status, 200, "{body}");
+        assert_eq!(detail_code(&r), code.to_string(), "{body}");
+        assert!(f.seen.borrow().is_empty(), "{body}: forwarded");
+    }
+}
+
+/// S4.9 slice 1: the management API publishes the one accepted `dedup_default` value, the built-in CP-009 ref and
+/// fixed-size v1, in both OpenAPI files; the documented literal body is accepted and forwarded.
+#[test]
+fn s49_the_openapi_publishes_the_built_in_cp009_ref_the_patch_accepts() {
+    let builtin = nv_stx_types::profile::BUILTIN_CP009_PROVIDER;
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let pointer =
+        "/components/schemas/NamespaceSecurityProfileUpdate/properties/dedup_default/properties";
+    for file in [
+        "schemas/openapi/components.v1.json",
+        "schemas/openapi/nv-stx-management.v1.openapi.json",
+    ] {
+        let text = std::fs::read_to_string(root.join(file)).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let c = doc
+            .pointer(pointer)
+            .unwrap_or_else(|| panic!("{file}: {pointer}"));
+        let one = |p: &str| {
+            let e = c
+                .pointer(p)
+                .and_then(serde_json::Value::as_array)
+                .unwrap_or_else(|| panic!("{file}: {p} enum"));
+            assert_eq!(e.len(), 1, "{file}: {p} names one value");
+            e[0].clone()
+        };
+        assert_eq!(
+            one("/provider/properties/package/enum"),
+            builtin.package.to_string(),
+            "{file}"
+        );
+        assert_eq!(
+            one("/provider/properties/release/enum"),
+            builtin.release.to_string(),
+            "{file}"
+        );
+        assert_eq!(
+            one("/provider/properties/release_digest/enum"),
+            builtin.release_digest.to_string(),
+            "{file}"
+        );
+        assert_eq!(one("/chunking/enum"), "fixed-size", "{file}");
+        assert_eq!(
+            one("/chunking_version/enum"),
+            nv_stx_types::profile::BUILTIN_CP009_CHUNKING.version,
+            "{file}"
+        );
+        // the view echoes the kind
+        let view = doc
+            .pointer("/components/schemas/NamespaceSecurityProfileView/properties/dedup_default")
+            .unwrap_or_else(|| panic!("{file}: view dedup_default"));
+        assert!(view.is_object(), "{file}");
+    }
+    let body = r#"{"encryption_default":{"kind":"none"},"dedup_default":{"kind":"selected","provider":{"package":"pk_0qpkjd0hmnyvqv2yzpa3pckpvb","release":"rl_5rehcqq71sz7sw5qtxsg30e9wr","release_digest":"sha256:a29ab28c0eb0aea8e49735a8e07f263ab9a68f1d3278a107094bd305c16d8352"},"chunking":"fixed-size","chunking_version":1}}"#;
+    let f = Fwd::new(1);
+    let r = update_k(&request(body, Some(1)), &Authz(Ok(())), &f);
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(f.seen.borrow().len(), 1, "forwarded once");
+}
+
 /// S4.10b: the key authority and security domain the encryption tests name (the fixture's `0x62..` and `0x0C..`).
 const KA: &str = "ka_32c9h64rk2c9h64rk2c9h64rk2";
 const SD: &str = "sd_0c1g60r30c1g60r30c1g60r30c";

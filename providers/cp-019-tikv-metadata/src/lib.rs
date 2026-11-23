@@ -153,6 +153,9 @@ pub mod record_value;
 /// `0x0D`) and aborted, each in one transaction under the kernel-minted RestoreAdmin grant scope; T4-2 adds validate
 /// (Planned to Validated or Failed), start (to Staging at the next stage generation) and the stage-fence check.
 pub mod restore;
+/// S4.18 T4-3e (V7): a restore's kind-12 namespace quota reservation, taken at start, trued up at verify, released with
+/// the restore's terminal state (and by the start backstop), inside the restore's own transactions.
+pub mod restore_quota;
 /// S4.18 T4-3a: a restore's staging writes into the NamespaceStaging `0x31` domain under the RestoreStage scope (stage
 /// a batch at the fence, complete to Staged, fail) and the bounded, resumable discard of an aborted or failed restore.
 pub mod restore_stage;

@@ -51,8 +51,15 @@ const SOURCE: [u8; 5] = [4, 192, 0, 2, 7];
 struct TmpDir(PathBuf);
 impl Drop for TmpDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        clear(&self.0);
     }
+}
+/// Removes a test journal directory and its `<dir>.audit` sibling (the store's audit directory, outside it), as
+/// `bootstrap_store`'s tests do: a leaked sibling opens a later same-named journal read-only (1 552 leaked on the train
+/// builder, 23 Nov 2026).
+fn clear(p: &Path) {
+    let _ = std::fs::remove_dir_all(p);
+    let _ = std::fs::remove_dir_all(crate::journal::store::audit_dir_of(p));
 }
 fn tmp(tag: &str) -> TmpDir {
     static N: AtomicU32 = AtomicU32::new(0);
@@ -61,7 +68,7 @@ fn tmp(tag: &str) -> TmpDir {
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
     ));
-    let _ = std::fs::remove_dir_all(&p);
+    clear(&p);
     TmpDir(p)
 }
 
@@ -1051,6 +1058,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "POST /v1/system/config/validate",
         "POST /v1/system/console-bindings",
         "POST /v1/system/console-bindings/{binding_id}/credentials/renew",
+        "POST /v1/system/console-bindings/{binding_id}/credentials/revoke",
         "POST /v1/system/observability/config/validate",
         "POST /v1/system/plugin-installations",
         "POST /v1/system/plugin-installations/{installation_id}/revoke",
@@ -1075,8 +1083,9 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // 3 Reserved = GET /v1/system/upgrades and the /v1/system/service-upgrades list and cancel (S2.2 task 7 reserved
     // five; task 7b serves three)
     assert_eq!(reserved.len(), 3, "the Reserved rows: {reserved:?}");
-    // 5 = the console renew beside the unregister, the two recovery-policy rows and the node claim (S5.5 slice 2)
-    assert_eq!(local_only.len(), 5, "the LocalOnly rows: {local_only:?}");
+    // 6 = the console renew and revoke (S5.16 slice 3) beside the unregister, the two recovery-policy rows and the node
+    // claim (S5.5 slice 2)
+    assert_eq!(local_only.len(), 6, "the LocalOnly rows: {local_only:?}");
     // 9 Recovery = WP-D1-18 slice 1b's GET /v1/recovery, the two login POSTs and the six other §3.19 rows (slice 2 made
     // GET /v1/recovery/evidence live; five stay reserved: the tally counts the class, not the stage). Each is
     // agent.recovery.local's, so a node session asking for it here gets 421 MGT_AUTHORITY_MISMATCH (SEAM-17 INV-MGT-03)

@@ -106,6 +106,37 @@ def update_compression_builtin():
     return field_msg(1, enc_none()) + field_msg(2, compression_builtin())
 
 
+# S4.9 slice 1: NamespaceDefaults field 3 dedup (DedupDefault: 1 kind, 2 provider, 3 chunking_code, 4
+# chunking_version). The selected value is the one a shipped build admits: nv-stx-types BUILTIN_CP009_PROVIDER (copied
+# here by hand from its bytes) with fixed-size (0x0302) version 1. The digest is the SHA-256 of the sentinel text the
+# Rust constant's doc names, recomputed here as an independent check of the copied bytes.
+BUILTIN_CP009_PACKAGE = bytes.fromhex("17b4e4d04695f6efb17bf650ecc9db6b")
+BUILTIN_CP009_RELEASE = bytes.fromhex("b874597b9c39f9f3c2df5dcc06072798")
+BUILTIN_CP009_DIGEST = bytes.fromhex("a29ab28c0eb0aea8e49735a8e07f263ab9a68f1d3278a107094bd305c16d8352")
+FIXED_SIZE = 0x0302
+FIXED_SIZE_V1 = 1
+
+
+def dedup_builtin():
+    import hashlib
+    sentinel = b"nv-stx built-in CP-009 fixed-size dedup, linked as an rlib until OD-EXT-03"
+    assert hashlib.sha256(sentinel).digest() == BUILTIN_CP009_DIGEST
+    provider = (field_bytes(1, BUILTIN_CP009_PACKAGE) + field_bytes(2, BUILTIN_CP009_RELEASE)
+                + field_bytes(3, BUILTIN_CP009_DIGEST))
+    return field_varint(1, 2) + field_msg(2, provider) + field_varint(3, FIXED_SIZE) + field_varint(4, FIXED_SIZE_V1)
+
+
+def dedup_v2():
+    # profile version 2: encryption none, no compression field, dedup the built-in, protection none (field 16 = 1)
+    return (field_varint(3, 2) + field_msg(12, field_msg(1, enc_none()) + field_msg(3, dedup_builtin()))
+            + field_present_varint(MVP_FIELD, 0x01))
+
+
+def update_dedup_builtin():
+    # the forwarded update body naming a dedup default only: NamespaceDefaults with encryption and dedup present
+    return field_msg(1, enc_none()) + field_msg(3, dedup_builtin())
+
+
 # S4.10b: the forwarded `metadata.namespace_security_profile.update` body CP-023 lays for a selected encryption default
 # (no compression named: the encryption default's own encoding). The provider is nv-stx-types BUILTIN_CP011_PROVIDER
 # (copied here by hand from its bytes), suite aes-256-gcm v1, no settings (field 5 empty, so not written) and their
@@ -136,6 +167,8 @@ FIXTURES = {
     "mvp-unknown-v1.hex": none_v1_mvp(0x03),
     "compression-builtin-v2.hex": compression_v2(),
     "update-compression-builtin.hex": update_compression_builtin(),
+    "dedup-builtin-v2.hex": dedup_v2(),
+    "update-dedup-builtin.hex": update_dedup_builtin(),
     "update-encryption-builtin-cp011.hex": update_encryption_builtin_cp011(),
 }
 
