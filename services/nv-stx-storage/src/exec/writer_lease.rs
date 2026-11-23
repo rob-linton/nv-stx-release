@@ -226,6 +226,13 @@ pub(crate) struct WriterLease {
     /// hold an ack, or saw one join; [`Self::one_sync_off`]; set only, SeqCst, read again by `BenchAck::admit` under its
     /// state lock, as [`Self::draining`]).
     one_sync_off: AtomicBool,
+    /// S6.23 S2 (XO ruling (a), case U): this process keeps its NodeWindow rows under the cluster's explicit
+    /// `protection.ack_mode = one-sync-windowed` with one-sync on (`bench_ack::product_cluster_one_sync_ready`), set
+    /// once
+    /// by the exec start after its window is set ([`Self::note_windowed`]). Its one-sync acks are then listed in its
+    /// window rows before their stamp, so [`Self::one_sync_off`] (the windowless demotion) no longer ends them: they
+    /// count again once this process is Active ([`Self::windowed_ack`]). Set only.
+    windowed: AtomicBool,
     /// q150 P3-2: the one-sync mode a windowless process last logged (0 none, 1 two-sync, 2 one-sync;
     /// [`Self::note_one_sync_mode`]).
     one_sync_mode: AtomicU8,
@@ -314,6 +321,7 @@ impl WriterLease {
             rejoin_counts: Mutex::new(super::bench_replay::FinalCounts::default()),
             draining: AtomicBool::new(false),
             one_sync_off: AtomicBool::new(false),
+            windowed: AtomicBool::new(false),
             one_sync_mode: AtomicU8::new(0),
             membership_revision: AtomicU64::new(0),
             peer_feed: std::sync::OnceLock::new(),
@@ -591,7 +599,15 @@ impl WriterLease {
     pub(crate) fn note_one_sync_off(&self, why: &str) -> bool {
         // SEAM-05 INV-IO-01: SeqCst, read again by `BenchAck::admit` under its state lock (drain_pass's ordering)
         let earlier = self.one_sync_off.swap(true, Ordering::SeqCst);
-        if !earlier {
+        if !earlier && self.windowed() {
+            tracing::info!(
+                why,
+                generation = self.generation(),
+                "S6.23 S2: this node is not the cluster's only member: its windowless one-sync ends; it keeps its \
+                 NodeWindow rows under protection.ack_mode one-sync-windowed, so its PUTs answer one-sync through its \
+                 window once its own membership entry is Active (two-sync until then)"
+            );
+        } else if !earlier {
             tracing::warn!(
                 why,
                 generation = self.generation(),
@@ -605,6 +621,32 @@ impl WriterLease {
     /// SKEW-STALE-READ: whether this windowless process answers no further PUT one-sync.
     pub(crate) fn one_sync_off(&self) -> bool {
         self.one_sync_off.load(Ordering::SeqCst)
+    }
+
+    /// S6.23 S2: this process keeps its NodeWindow rows under the cluster's one-sync setting (the exec start, once,
+    /// after its window is set and only when `bench_ack::product_cluster_one_sync_ready` holds; one INFO line).
+    pub(crate) fn note_windowed(&self) {
+        if !self.windowed.swap(true, Ordering::SeqCst) {
+            tracing::info!(
+                generation = self.generation(),
+                key = "protection.ack_mode",
+                value = "one-sync-windowed",
+                "S6.23 S2: this node keeps its NodeWindow rows under the cluster's explicit one-sync setting: beside \
+                 other members its single-copy PUTs answer one-sync through its window once it is Active (case U)"
+            );
+        }
+    }
+
+    /// S6.23 S2: whether [`Self::note_windowed`] was called.
+    pub(crate) fn windowed(&self) -> bool {
+        self.windowed.load(Ordering::SeqCst)
+    }
+
+    /// S6.23 S2 (XO condition 3): whether this process's window-backed one-sync counts now: windowed
+    /// ([`Self::note_windowed`]), joined and Active (a newcomer's acks never count while it is Joining), and its lease
+    /// neither lost nor fenced. Draining is checked apart (`BenchAck::admit`).
+    pub(crate) fn windowed_ack(&self) -> bool {
+        self.windowed() && self.joined() && self.active() && !self.lost()
     }
 
     /// q150 P3-2: notes the one-sync mode this pass decided (`on`); answers whether it differs from the last one noted

@@ -2028,13 +2028,20 @@ fn s432_s9_the_ack_mode_rule() {
                         // S4.32 S5 (nv-stx5 MED-2): the q90 single-copy one-sync ends for bound copies
                         AckMode::TwoSync if bound && !ec => AckModeEffect::BoundTwoSync,
                         AckMode::TwoSync => AckModeEffect::Unchanged,
+                        // S6.23 S2: case U's value leaves bound copies two-sync, as the default
+                        AckMode::OneSyncWindowed if bound && !ec => AckModeEffect::BoundTwoSync,
+                        AckMode::OneSyncWindowed => AckModeEffect::Unchanged,
                         AckMode::OneSyncHolders if ec => AckModeEffect::EcTwoSync,
                         // S4.32 S5 (ruling (1)): below policy is decided before the gate
                         AckMode::OneSyncHolders if bound && below => AckModeEffect::BelowPolicy,
                         AckMode::OneSyncHolders if bound && !open => AckModeEffect::GateClosed,
                         AckMode::OneSyncHolders => AckModeEffect::Unchanged,
                     };
-                    for mode in [AckMode::TwoSync, AckMode::OneSyncHolders] {
+                    for mode in [
+                        AckMode::TwoSync,
+                        AckMode::OneSyncHolders,
+                        AckMode::OneSyncWindowed,
+                    ] {
                         // S6.23 slice G: three holders, unversioned (C3 into an unversioned bucket) keeps S5's rows
                         assert_eq!(
                             ack_mode_effect(mode, ec, bound, below, 3, false, open),
@@ -2412,4 +2419,37 @@ fn logged_all<T>(f: impl FnOnce() -> T) -> (T, String) {
     let out = tracing::subscriber::with_default(sub, f);
     let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
     (out, text)
+}
+
+/// S6.23 S2 (XO ruling (a); q172): `protection.ack_mode = one-sync-windowed` round-trips through the process's
+/// setting and logs no ERROR (that ERROR stays `one-sync-holders`'s alone: it runs two-sync for bound copies with the
+/// S6.26 gate closed); under it a write over bound copies takes two-sync as under the default (not counted as a
+/// gate-closed fallback), and an unbound (case U) write keeps its own decision. Back to `two-sync`, the predicate's
+/// cluster half is off again.
+#[test]
+fn s623_s2_one_sync_windowed_round_trips_without_the_one_sync_holders_error() {
+    use super::bench_ack::product_cluster_one_sync_on;
+    use nv_stx_metadata::catalog::AckMode;
+    let ack = BenchAck::default();
+    assert!(!ack.cluster_one_sync_on(), "the default");
+    let (_, log) = logged_all(|| {
+        ack.set_ack_mode(AckMode::OneSyncWindowed);
+        assert_eq!(ack.ack_mode(), AckMode::OneSyncWindowed);
+        assert!(ack.cluster_one_sync_on());
+        assert!(
+            !ack.ack_mode_two_sync_at(false, false, false, 1, false),
+            "case U keeps its own decision"
+        );
+        assert!(
+            ack.ack_mode_two_sync_at(false, true, false, 3, false),
+            "bound copies: two-sync"
+        );
+        assert_eq!(ack.ack_mode_two_sync_count(), 0, "not the gate fallback");
+        ack.set_ack_mode(AckMode::TwoSync);
+        assert!(!ack.cluster_one_sync_on());
+    });
+    assert_eq!(log.matches("ERROR").count(), 0, "{log}");
+    assert!(product_cluster_one_sync_on(AckMode::OneSyncWindowed));
+    assert!(!product_cluster_one_sync_on(AckMode::OneSyncHolders));
+    assert!(!product_cluster_one_sync_on(AckMode::TwoSync));
 }

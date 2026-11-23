@@ -447,3 +447,194 @@ fn q150_p3_3_a_product_release_settles_the_peers_rows_in_two_catalog_namespaces(
         "a product start's start list stays empty"
     );
 }
+
+/// S6.23 S2: the window rows of [`Store`] as a node's `NodeWindows` port (CP-019's NodeWindow rows), with a counting
+/// TSO.
+struct StoreRows(Arc<Store>, std::sync::atomic::AtomicU64);
+
+impl super::node_window::WindowPort for StoreRows {
+    fn tso(&self) -> Result<u64, NvStxError> {
+        Ok(self.1.fetch_add(10, std::sync::atomic::Ordering::SeqCst) + 1_000)
+    }
+    fn read(
+        &self,
+        ns: &NamespaceScope,
+        node: NodeId,
+    ) -> Result<Option<(NodeWindow, u64)>, NvStxError> {
+        Ok(self.0.window(ns, *node.as_bytes()))
+    }
+    fn rows(&self, ns: &NamespaceScope) -> Result<(u64, Vec<NodeWindow>), NvStxError> {
+        let t = self.tso()?;
+        let rows = self.0.windows.lock().unwrap();
+        Ok((
+            t,
+            rows.iter()
+                .filter(|(s, ..)| s == ns)
+                .map(|(_, _, w, _)| w.clone())
+                .collect(),
+        ))
+    }
+    fn write(
+        &self,
+        ns: &NamespaceScope,
+        row: &NodeWindow,
+        expected: Option<u64>,
+    ) -> Result<u64, NvStxError> {
+        let node = <[u8; 16]>::try_from(row.node.as_slice()).unwrap();
+        let mut rows = self.0.windows.lock().unwrap();
+        let at = rows.iter().position(|(s, n, ..)| s == ns && *n == node);
+        if at.map(|k| rows[k].3) != expected {
+            return Err(NvStxError::builder(md::MD_CONFLICT).build());
+        }
+        let rev = expected.unwrap_or(0) + 1;
+        match at {
+            Some(k) => rows[k] = (*ns, node, row.clone(), rev),
+            None => rows.push((*ns, node, row.clone(), rev)),
+        }
+        Ok(rev)
+    }
+}
+
+/// S6.23 S2 test e (XO condition 2, q135; amended: the reports name buckets, not keys): a kill with no return on a
+/// windowed cluster (`protection.ack_mode = one-sync-windowed`). Y, Active and keeping its window rows, answers a
+/// single-copy PUT one-sync beside X; its bucket is listed in Y's row before the ack (nothing in Y's membership entry),
+/// then Y dies with the write unpublished. DENY: nothing before T. ALLOW (reported, never silently missing): at T
+/// (`release_after_ms`) X releases Y, and the PROVISIONAL loss report names the BUCKET holding Y's windowed key (N 1,
+/// key range the whole bucket); Y's row is settled and departed. Then the unblock path, past `unblock_after_ms`: Y's
+/// entry lists no bucket (the window carried it), so there is nothing to expire and no second report; the loss stays
+/// reported once.
+#[test]
+fn s623_e_a_windowed_key_lost_with_its_node_is_reported_by_its_bucket() {
+    use nv_stx_metadata::catalog::AckMode;
+    let t = DEFAULT_RELEASE_AFTER_MS;
+    let ns = scope(1);
+    let store = Arc::new(Store {
+        namespaces: vec![ns],
+        ..Store::default()
+    });
+    *store.rec.lock().unwrap() = Some((
+        ClusterMembership {
+            cluster_epoch: 3,
+            protocol_floor: MEMBERSHIP_PROTOCOL,
+            created_on_empty: false,
+            members: vec![declared(X), declared(Y)],
+        },
+        1,
+    ));
+    let j = product_join(&store);
+    let lease =
+        WriterLease::new(true, id(X), [0xA1; 16], DEFAULT_TTL_MS, DEFAULT_RENEW_MS).require_join();
+    pass_at(&store, &lease, &j, 1_000);
+    assert!(lease.joined(), "X joined");
+    // Y: a windowed product node (one-sync on, the case-U setting, its window kept), joining beside X
+    let ya = super::bench_ack::object_meta_gate(None, true).expect("on");
+    ya.set_ack_mode(AckMode::OneSyncWindowed);
+    ya.mark_replayed();
+    let yl = Arc::new(
+        WriterLease::new(true, id(Y), [0xB7; 16], DEFAULT_TTL_MS, DEFAULT_RENEW_MS).require_join(),
+    );
+    ya.set_lease(Arc::clone(&yl));
+    let weak = Arc::downgrade(&ya);
+    let w = Arc::new(super::membership::Windowless {
+        gate: super::membership::PeerGate::unread(),
+        flaggable: true,
+        settled: Arc::new(move || weak.upgrade().is_some_and(|a| a.windowless_settled())),
+        list: super::membership::PendingList::default(),
+    });
+    w.list
+        .set_port(Arc::clone(&store) as Arc<dyn MembershipPort>);
+    ya.set_windowless(Arc::clone(&w));
+    let yj = Join {
+        windowless: Some(w),
+        ..product_join(&store)
+    };
+    assert_eq!(renew_and_join(&yl, &Grant(2), Some(&yj)), Renewal::Renewed);
+    store.renew(Y, 2);
+    assert!(
+        yl.joined() && yl.one_sync_off(),
+        "Y joined beside X, windowless one-sync off"
+    );
+    let windows = Arc::new(super::node_window::NodeWindows::new(
+        id(Y),
+        Arc::new(StoreRows(
+            Arc::clone(&store),
+            std::sync::atomic::AtomicU64::new(0),
+        )),
+    ));
+    windows.ready();
+    ya.set_window(Arc::clone(&windows));
+    assert!(ya.windowed_at_start() && yl.windowed());
+    // Y's Active CAS committed; its next pass reads it
+    {
+        let mut r = store.rec.lock().unwrap();
+        let (rec, rev) = r.as_mut().unwrap();
+        let m = rec
+            .members
+            .iter_mut()
+            .find(|m| m.node == Y.to_vec())
+            .unwrap();
+        m.state = MemberState::Active as i32;
+        *rev += 1;
+    }
+    assert_eq!(renew_and_join(&yl, &Grant(2), Some(&yj)), Renewal::Renewed);
+    store.renew(Y, 2);
+    assert!(yl.active() && ya.windowed_route(), "Y Active, windowed");
+    // Y answers one PUT one-sync: placed, then its bucket listed in its row before the ack
+    let bucket = nv_stx_types::id::BucketId::from_bytes([0x5B; 16]).unwrap();
+    let ticket = ya
+        .admit(bucket, b"the-windowed-key")
+        .expect("Y answered one-sync");
+    assert!(
+        windows.ensure_listed(&ns, bucket, &*ya),
+        "listed before the ack"
+    );
+    assert_eq!(
+        store.window(&ns, Y).unwrap().0.buckets,
+        vec![bucket.as_bytes().to_vec()]
+    );
+    assert!(
+        store.get().0.member(&Y).unwrap().pending_buckets.is_empty(),
+        "the window, not the entry, lists it"
+    );
+    // Y dies with the write unpublished; X observes its last activity, then waits T
+    let died = 2_000;
+    pass_at(&store, &lease, &j, died);
+    pass_at(&store, &lease, &j, died + t - 1);
+    assert_ne!(store.state_of(Y), MemberState::Fenced, "DENY: not before T");
+    assert_eq!(lease.releases().0, 0);
+    pass_at(&store, &lease, &j, died + t);
+    assert_eq!(store.state_of(Y), MemberState::Fenced, "released at T");
+    let (n, report) = lease.releases();
+    assert_eq!(n, 1);
+    let report = report.unwrap();
+    assert_eq!(report.victim, id(Y));
+    assert_eq!(report.pending_buckets, 1);
+    assert_eq!(
+        report.buckets,
+        vec![*bucket.as_bytes()],
+        "the bucket of the windowed key"
+    );
+    assert_eq!(report.bucket_text(), vec!["5b".repeat(16)]);
+    assert_eq!(LossReport::STATUS, "PROVISIONAL");
+    assert_eq!(
+        store.audit.lock().unwrap().as_slice(),
+        &[(id(Y), report.cluster_epoch, 1)]
+    );
+    let (row, _) = store.window(&ns, Y).unwrap();
+    assert!(
+        row.buckets.is_empty() && row.features & NODE_WINDOW_DEPARTED != 0,
+        "settled: {row:?}"
+    );
+    // the unblock path, past unblock_after_ms: Y lists nothing to expire; the loss stays reported once
+    let unblock = super::membership::DEFAULT_UNBLOCK_AFTER_MS;
+    pass_at(&store, &lease, &j, died + t + 1);
+    pass_at(&store, &lease, &j, died + t + unblock + 1);
+    assert_eq!(lease.unblocks().0, 0, "nothing listed in the entry");
+    assert_eq!(lease.releases().0, 1, "reported once");
+    assert_eq!(
+        ya.pending_all(),
+        1,
+        "the acked write stays on Y's disk, unpublished"
+    );
+    ya.finish(&ticket);
+}

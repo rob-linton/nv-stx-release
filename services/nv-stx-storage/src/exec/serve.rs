@@ -2372,9 +2372,15 @@ impl<S: ExecSource> ExecHost<S> {
     /// the lease's join committed (`node_window::spawn_ticks_after_join`), and a cross-node read is served only while the
     /// namespace's rows cover the holders (`node_window::HolderFloor`). As a bed's, its rows advertise CP-017's
     /// cross-node barrier (S6.29-P4c: every start installs it before the reclaimer spawns, so q79 C10 reads the same
-    /// bit). The window serves no one-sync (`bench_ack::product_cluster_one_sync_ready`); q150 P3-2: its writes follow
-    /// the ClusterMembership record (one-sync only as the sole ack-capable member, `membership::windowless_pass`, so
-    /// two-sync whenever the record holds another). With one holder nothing is started and no NodeWindow call is made.
+    /// bit). q150 P3-2: its writes follow the ClusterMembership record (one-sync as the sole ack-capable member,
+    /// `membership::windowless_pass`, so two-sync whenever the record holds another), unless (S6.23 S2, XO ruling (a))
+    /// `bench_ack::product_cluster_one_sync_ready` holds once the window is set (the cluster's explicit
+    /// `protection.ack_mode = one-sync-windowed`, one-sync on, this window): then the lease is noted windowed and the
+    /// node's acks go through these rows once it is Active. Under that setting
+    /// (`bench_ack::product_cluster_one_sync_on`)
+    /// the start also requires the window for its reads and the holders floor. With one holder nothing is started and
+    /// no
+    /// NodeWindow call is made.
     fn start_product_window(
         &self,
         bench: &Arc<super::bench_ack::BenchAck>,
@@ -2395,10 +2401,11 @@ impl<S: ExecSource> ExecHost<S> {
         // S6.29-P4e: this is the one place that decides it, from `count` (membership when declared, else the catalog);
         // the prestart's reader-only BenchAck is unconditional on product (SKEW-STALE-READ, XO ruling 19 Nov), so a
         // one-holder catalog in a larger membership arrives here
-        let required = super::bench_ack::product_read_gate(
-            super::bench_ack::product_cluster_one_sync_ready(),
-            starts_product_window(count),
-        );
+        // S6.23 S2: the cluster half of the predicate (`protection.ack_mode`, q172 default two-sync): while it is on,
+        // another member may hold windowed acks, whatever this node's own one-sync switch
+        let cluster_on = bench.cluster_one_sync_on();
+        let required =
+            super::bench_ack::product_read_gate(cluster_on, starts_product_window(count));
         if required {
             bench.require_window();
         }
@@ -2423,7 +2430,7 @@ impl<S: ExecSource> ExecHost<S> {
         // of window-keeping members, and there are none while the predicate is false (q150 P3-2: only a sole
         // ack-capable member answers one-sync, behind the membership read gate); a mixed (pre-P4a or one-sync-off) holder
         // must not turn every read into a 503, so the floor is required only once multi-node one-sync is on
-        if super::bench_ack::product_cluster_one_sync_ready() {
+        if cluster_on {
             windows.require_holders(HolderFloor {
                 catalog: holders,
                 lease: lease.clone(),
@@ -2433,14 +2440,19 @@ impl<S: ExecSource> ExecHost<S> {
         windows.hold_replayed(self.left_unpublished.take());
         windows.ready();
         bench.set_window(Arc::clone(&windows));
+        // S6.23 S2 (XO ruling (a), case U): the predicate (setting, one-sync on, this window kept) noted on the lease,
+        // so beside other members this node's acks go through its window rows once it is Active
+        let windowed = bench.windowed_at_start();
         let pending: Arc<dyn PendingPlaces + Send + Sync> = Arc::clone(bench) as _;
         super::node_window::leave_on_stop(&windows, &pending);
         tracing::info!(
+            windowed,
             holders = count,
             namespaces = namespaces.len(),
             membership = lease.is_some(),
             "S6.29-P4a: this multi-holder product node keeps its window rows; its reads wait on the other nodes' rows \
-             and its writes follow the cluster membership (one-sync only as the sole ack-capable member)"
+             and its writes follow the cluster membership (one-sync as the sole ack-capable member, or, windowed, \
+             through these rows once Active)"
         );
         if spawn_ticks_after_join(windows, pending, namespaces, lease).is_err() {
             tracing::error!(
@@ -9070,7 +9082,7 @@ impl<S: ExecSource> SessionExec<S> {
         let window = super::complete_sync::complete_window(
             self.host.source.window_source().is_some(),
             ack.window_kept(),
-            super::bench_ack::product_cluster_one_sync_ready(),
+            ack.cluster_one_sync_ready(),
         );
         if !super::complete_sync::one_sync_membership(
             window,

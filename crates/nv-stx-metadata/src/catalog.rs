@@ -24,9 +24,9 @@
 //! `schema` (exactly [`SCHEMA`]), `trust_domain`, `cluster`, and the optional row lists `endpoints[]`, `assignments[]`,
 //! `namespaces[]`, `holders[]`, `pools[]`, the bed-only ring rows and (S4.20) the bed-only `producers[]` rows
 //! `{node, kind: "lb-relay", index, producer_id}`, which the product door refuses too, and (S4.32 S9) the optional
-//! cluster-wide `protection` object `{ack_mode}` ([`AckMode`]: `two-sync`, the default when absent, or
-//! `one-sync-holders`; any other value refuses the document), which both doors read. Each `endpoints[]` row is `endpoint`,
-//! `generation`, `tenant`, `namespace` and, optionally, `front`.
+//! cluster-wide `protection` object `{ack_mode}` ([`AckMode`]: `two-sync`, the default when absent,
+//! `one-sync-holders` or (S6.23 S2) `one-sync-windowed`; any other value refuses the document), which both doors read.
+//! Each `endpoints[]` row is `endpoint`, `generation`, `tenant`, `namespace` and, optionally, `front`.
 //!
 //! **`endpoints[].front`** (S1.23 P11, the lb's half of the endpoint row): the S3 front end's binding of an SNI alias
 //! to the row's endpoint. It is optional, so every earlier document stays valid; when present it is all or nothing,
@@ -182,6 +182,10 @@ pub enum AckMode {
     TwoSync,
     /// `one-sync-holders`: S6.22's multi-holder one-sync over copies, behind the S6.26 cross-server gate.
     OneSyncHolders,
+    /// `one-sync-windowed` (S6.23 S2, the XO's ruling (a) of 23 November 2026): case U, single-copy one-sync on a
+    /// multi-node cluster whose copies are not bound across servers, each member listing its acknowledged, unpublished
+    /// writes in its own NodeWindow rows. Writes over bound copies stay two-sync under it, as under `two-sync`.
+    OneSyncWindowed,
 }
 
 impl AckMode {
@@ -190,6 +194,7 @@ impl AckMode {
         match self {
             Self::TwoSync => "two-sync",
             Self::OneSyncHolders => "one-sync-holders",
+            Self::OneSyncWindowed => "one-sync-windowed",
         }
     }
 }
@@ -199,9 +204,10 @@ fn ack_mode_of(p: Option<&ProtectionRow>) -> Result<AckMode, DocumentError> {
     match p.and_then(|p| p.ack_mode.as_deref()) {
         None | Some("two-sync") => Ok(AckMode::TwoSync),
         Some("one-sync-holders") => Ok(AckMode::OneSyncHolders),
+        Some("one-sync-windowed") => Ok(AckMode::OneSyncWindowed),
         Some(_) => Err(field(
             "protection.ack_mode",
-            "is not one of two-sync, one-sync-holders",
+            "is not one of two-sync, one-sync-holders, one-sync-windowed",
         )),
     }
 }

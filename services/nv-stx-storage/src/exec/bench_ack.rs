@@ -364,8 +364,8 @@ pub(crate) struct BenchAck {
     /// by a multi-holder product start behind [`product_read_gate`], before any read is served (S6.29-P4e: multi-holder
     /// as the exec start counts it, membership included: `node_window::product_holders`). Set and no window (no
     /// node identity at the window start): [`cross_node_barrier_within`] and [`BenchAck::meta_barrier`] refuse
-    /// (retryable), never pass. Unset (a bed, a lone product node, every product start while
-    /// [`product_cluster_one_sync_ready`] is false): a node with no window passes as before.
+    /// (retryable), never pass. Unset (a bed, a lone product node, every product start while the cluster setting
+    /// [`product_cluster_one_sync_on`] is off, the q172 default): a node with no window passes as before.
     window_required: std::sync::atomic::AtomicBool,
     /// S6.23 C1: this process's writer lease (`super::writer_lease`), set at the start of a bed naming more than one
     /// storage node, before any PUT is served; S6.23 M9-1: also at a product start whose ClusterMembership record
@@ -397,7 +397,8 @@ pub(crate) struct BenchAck {
     /// q79 C4: whether a PutObject of more than 16 records is held one-sync as a chain (`object_meta_one_sync_chained`,
     /// set at start; off until the start's replay reads v6 carriers, C5, review HIGH on C4).
     chained: std::sync::atomic::AtomicBool,
-    /// S4.32 S9: the cluster's `protection.ack_mode` (0 `two-sync`, the default; 1 `one-sync-holders`), set by the
+    /// S4.32 S9: the cluster's `protection.ack_mode` (0 `two-sync`, the default; 1 `one-sync-holders`; S6.23 S2: 2
+    /// `one-sync-windowed`), set by the
     /// start from the bed source or the signed catalog ([`Self::set_ack_mode`]) and read by every PUT at its W1 pin
     /// ([`Self::ack_mode_two_sync`]), so a change applies to the next PUT.
     ack_mode: std::sync::atomic::AtomicU8,
@@ -932,20 +933,36 @@ pub(crate) fn cluster_window(one_sync: bool, holders: usize) -> bool {
     one_sync && holders > 1
 }
 
-/// S6.29-P4a: the product predicate for WINDOW-backed multi-node one-sync: several ack-capable members answering
-/// one-sync at once, each listed in its NodeWindow rows. `false`: a product node's window does not serve one-sync (its
-/// reads still wait on the other nodes' rows), a product Complete's window does not count
-/// (`complete_sync::complete_window`), and the start requires neither a window for its reads ([`product_read_gate`])
-/// nor a holders floor. Since q150 P3-2 a product node's PUTs are decided by the ClusterMembership record
-/// ([`catalog_fallback`] through [`OneSyncFallback::of_membership`]): the sole ack-capable member answers one-sync
-/// under its windowless flag, and a node with another ack-capable member is demoted to two-sync
-/// (`super::membership::windowless_pass`). Window-backed multi-node one-sync needs the cross-node fences on DeleteBucket
-/// and writer-lock changes (P4b: wired, [`product_fences`]) and CP-017's cross-node reclaim barrier, C8d, in a product
-/// build (P4c: installed on every start); both are in, and this stays `false` until the flip lands on its own. Flipping
-/// it alone does not admit a second member's one-sync: the membership demotion must also learn to let a window-keeping
-/// member ack. A gate of its own: it is not "the C8d hook is installed" (q79 C10 reads that hook separately).
-pub(crate) const fn product_cluster_one_sync_ready() -> bool {
-    false
+/// S6.23 S2 (XO ruling (a) of 23 Nov: case-U single-copy WINDOWED one-sync on a multi-node product cluster; q172):
+/// the cluster half of [`product_cluster_one_sync_ready`]: the cluster's explicit `protection.ack_mode` (the signed
+/// catalog's `protection` object, `nv_stx_metadata::catalog::AckMode`) is `one-sync-windowed`, the case-U value. The
+/// default, `two-sync` (and an absent key), is `false`, so a default cluster runs two-sync; `one-sync-holders` (S9's
+/// bound multi-holder one-sync) is `false` too. While it holds, another member may
+/// hold answered, unpublished single-copy writes listed only in its NodeWindow rows, so a multi-holder product start
+/// requires a window for its reads ([`product_read_gate`]) and the holders floor (`node_window::HolderFloor`) whatever
+/// its own one-sync switch says: the read side guards the OTHER nodes' acks.
+pub(crate) const fn product_cluster_one_sync_on(mode: nv_stx_metadata::catalog::AckMode) -> bool {
+    matches!(mode, nv_stx_metadata::catalog::AckMode::OneSyncWindowed)
+}
+
+/// S6.29-P4a, S6.23 S2: the product predicate for WINDOW-backed multi-node one-sync: several ack-capable members
+/// answering single-copy one-sync at once, each listing its acks in its own NodeWindow rows. `true` only when the
+/// cluster's explicit setting selects it ([`product_cluster_one_sync_on`]: `protection.ack_mode = one-sync-windowed`,
+/// never the q172 default `two-sync`), AND this node's one-sync is on (`object_meta_one_sync`, `one_sync`; its default
+/// `true` is never the switch on its own), AND this node keeps its window rows (`window_kept`). `false` (the default):
+/// a product node's window does not serve one-sync (its reads still wait on the other nodes' rows), a product
+/// Complete's window does not count (`complete_sync::complete_window`), and a node beside another ack-capable member
+/// is demoted to two-sync (`super::membership::windowless_pass`), as before. `true`: the exec start notes it on the
+/// writer lease (`WriterLease::note_windowed`), and once the node is Active its acks count through its window again
+/// despite the windowless demotion (`WriterLease::windowed_ack`, [`BenchAck::windowed_route`]); the cross-node fences
+/// on DeleteBucket and writer-lock changes (P4b, [`product_fences`]) and CP-017's cross-node reclaim barrier (C8d,
+/// P4c) are in. A gate of its own: it is not "the C8d hook is installed" (q79 C10 reads that hook separately).
+pub(crate) const fn product_cluster_one_sync_ready(
+    mode: nv_stx_metadata::catalog::AckMode,
+    one_sync: bool,
+    window_kept: bool,
+) -> bool {
+    product_cluster_one_sync_on(mode) && one_sync && window_kept
 }
 
 /// q90 (nv-stx8's finding on #1869, 10 November 2026): whether this process starts its window at the start. S6.23 M1
@@ -982,7 +999,9 @@ pub(crate) fn reader_only(ack: Option<Arc<BenchAck>>, bed: bool) -> Option<Arc<B
 }
 
 /// SEAM-05 S6.29-P4d: THE read-barrier gate of a product node, apart from the const so it is testable (`ready`:
-/// [`product_cluster_one_sync_ready`] in production; `eligible`: the exec start's multi-holder rule). S6.29-P4e (pilot
+/// the cluster half of [`product_cluster_one_sync_ready`] in production, [`product_cluster_one_sync_on`] of the
+/// cluster's `protection.ack_mode`, since S6.23 S2: the read side guards the other nodes' windowed acks whatever this
+/// node's own one-sync switch or window; `eligible`: the exec start's multi-holder rule). S6.29-P4e (pilot
 /// review M1): its one caller is the exec start (`ExecHost::start_product_window`), which reads membership and passes
 /// `node_window::starts_product_window` over `node_window::product_holders`, so it alone decides, from the
 /// membership-aware count, whether a window is started and required ([`BenchAck::require_window`]). The product
@@ -1109,7 +1128,8 @@ pub(crate) enum AckModeEffect {
 /// `ResolvedPlacement::below_policy`), held on `holders` distinct nodes (`ResolvedPlacement::one_sync_holders`), into a
 /// versioned bucket or not (`versioned`), under the gate's state (`gate_open`: [`BenchAck::cross_server_gate_open`]).
 /// Not bound (a single node, or case U: an unbound multi-member cluster, nv-stx7's ruling (2)): unchanged under every
-/// mode. Bound under `two-sync`: two-sync (S5, nv-stx5 MED-2). Bound under `one-sync-holders`, in this order: below
+/// mode. Bound under `two-sync` or (S6.23 S2) `one-sync-windowed`: two-sync (S5, nv-stx5 MED-2). Bound under
+/// `one-sync-holders`, in this order: below
 /// policy (ruling (1)), the closed gate, fewer than two holders, a versioned bucket; only a write past all four keeps
 /// its own one-sync decision.
 pub(crate) const fn ack_mode_effect(
@@ -1125,6 +1145,9 @@ pub(crate) const fn ack_mode_effect(
     match mode {
         AckMode::TwoSync if bound && !ec_layout => AckModeEffect::BoundTwoSync,
         AckMode::TwoSync => AckModeEffect::Unchanged,
+        // S6.23 S2: case U's windowed single-copy one-sync leaves bound copies two-sync, as the default does
+        AckMode::OneSyncWindowed if bound && !ec_layout => AckModeEffect::BoundTwoSync,
+        AckMode::OneSyncWindowed => AckModeEffect::Unchanged,
         AckMode::OneSyncHolders if ec_layout => AckModeEffect::EcTwoSync,
         AckMode::OneSyncHolders if !bound => AckModeEffect::Unchanged,
         // SEAM-05 INV-IO-17: (S5, ruling (1)) a write below policy is two-sync before the gate is even asked
@@ -1448,6 +1471,11 @@ impl BenchAck {
         let (Some(w), Some(lease)) = (self.windowless.get(), self.lease.get()) else {
             return Some(None);
         };
+        // S6.23 S2: a demoted windowed process lists the ack in its window rows instead ([`BenchPut::start`]); its own
+        // entry declares no windowless acks for it
+        if lease.one_sync_off() && self.windowed_route() {
+            return Some(None);
+        }
         let node = lease.node();
         let period = w.list.list(node, bucket)?;
         Some(Some((Arc::clone(w), period)))
@@ -1473,11 +1501,13 @@ impl BenchAck {
 
     /// S6.23 M9-2b: this node's own membership entry is Draining or Drained
     /// ([`super::writer_lease::WriterLease::draining`]); SKEW-STALE-READ: or this windowless node is not (or no longer)
-    /// the cluster's only member ([`super::writer_lease::WriterLease::one_sync_off`]); never when no lease is set.
+    /// the cluster's only member ([`super::writer_lease::WriterLease::one_sync_off`]) and (S6.23 S2) its acks do not go
+    /// through its window ([`Self::windowed_route`]); never when no lease is set.
     fn draining(&self) -> bool {
+        // SEAM-05 INV-IO-01: (S6.23 S2) beside another member, one-sync only through this node's window rows, Active
         self.lease
             .get()
-            .is_some_and(|l| l.draining() || l.one_sync_off())
+            .is_some_and(|l| l.draining() || (l.one_sync_off() && !self.windowed_route()))
     }
 
     /// SKEW-STALE-READ: sets this windowless process's gate and settled check (once; a second call is ignored). Set at
@@ -1703,9 +1733,44 @@ impl BenchAck {
 
     /// S6.23 M9-1 (part 3 guard): whether this process keeps a cross-node window (NodeWindow rows). S6.29-P4a: a product
     /// start keeps one only when its membership-aware holder count is more than one (or not known yet); the window
-    /// serves no one-sync ([`product_cluster_one_sync_ready`]) and its writes follow the membership record (q150 P3-2).
+    /// serves one-sync only under [`Self::cluster_one_sync_ready`], and otherwise its writes follow the membership
+    /// record (q150 P3-2).
     pub(crate) fn window_kept(&self) -> bool {
         self.window.get().is_some()
+    }
+
+    /// S6.23 S2: the cluster's explicit one-sync setting is on ([`product_cluster_one_sync_on`] of
+    /// [`Self::ack_mode`]): the read side's half of the predicate.
+    pub(crate) fn cluster_one_sync_on(&self) -> bool {
+        product_cluster_one_sync_on(self.ack_mode())
+    }
+
+    /// S6.23 S2: [`product_cluster_one_sync_ready`] for this process: the cluster's `protection.ack_mode`
+    /// ([`Self::ack_mode`]), this start's one-sync form ([`Self::one_sync`]: `object_meta_one_sync`; a reader-only
+    /// process is `false`) and its window ([`Self::window_kept`]).
+    pub(crate) fn cluster_one_sync_ready(&self) -> bool {
+        product_cluster_one_sync_ready(self.ack_mode(), self.one_sync(), self.window_kept())
+    }
+
+    /// S6.23 S2: the exec start's step once its window is set (`ExecHost::start_product_window`): when
+    /// [`Self::cluster_one_sync_ready`] holds, its writer lease is noted windowed
+    /// (`super::writer_lease::WriterLease::note_windowed`). Answers the predicate.
+    pub(crate) fn windowed_at_start(&self) -> bool {
+        let ready = self.cluster_one_sync_ready();
+        if ready && let Some(l) = self.lease.get() {
+            l.note_windowed();
+        }
+        ready
+    }
+
+    /// S6.23 S2 (XO ruling (a), case U): whether this process's one-sync acks go through its window now, despite the
+    /// windowless demotion ([`super::writer_lease::WriterLease::one_sync_off`]): the predicate holds here
+    /// ([`Self::cluster_one_sync_ready`]) AND on its writer lease, Active (`WriterLease::windowed_ack`: never while
+    /// Joining). Each such ack is listed in this node's window rows before its stamp ([`BenchPut::start`]), so the
+    /// other members' reads wait on it (their start requires a window and the holders floor under the same setting).
+    /// `false` without a lease.
+    pub(crate) fn windowed_route(&self) -> bool {
+        self.lease.get().is_some_and(|l| l.windowed_ack()) && self.cluster_one_sync_ready()
     }
 
     /// SEAM-05 S6.29-P4d: from now on this process's cross-node read barrier refuses while it keeps no window (fail
@@ -1729,6 +1794,7 @@ impl BenchAck {
         let v = match mode {
             AckMode::TwoSync => 0,
             AckMode::OneSyncHolders => 1,
+            AckMode::OneSyncWindowed => 2,
         };
         if self.ack_mode.swap(v, Ordering::AcqRel) != v
             && mode == AckMode::OneSyncHolders
@@ -1814,6 +1880,7 @@ impl BenchAck {
         use nv_stx_metadata::catalog::AckMode;
         match self.ack_mode.load(Ordering::Acquire) {
             0 => AckMode::TwoSync,
+            2 => AckMode::OneSyncWindowed,
             _ => AckMode::OneSyncHolders,
         }
     }
@@ -3193,7 +3260,7 @@ pub(crate) fn cross_node_barrier_within(
 /// snapshot the `writer-lease` thread caches (advisory use only; [`super::writer_lease::WriterLease::ack_members`]),
 /// never `holders[]`. `false` without a window of this node's own, or without a lease or a readable record (fail
 /// closed: two-sync). S6.29-P4c: a multi-holder product start's rows advertise the barrier too (every start installs
-/// it); its Complete still takes two-sync until `product_cluster_one_sync_ready` (`complete_sync::complete_window`).
+/// it); its Complete still takes two-sync unless `product_cluster_one_sync_ready` (`complete_sync::complete_window`).
 pub(crate) fn holders_advertise_barrier(
     ack: &BenchAck,
     scope: &nv_stx_types::NamespaceScope,

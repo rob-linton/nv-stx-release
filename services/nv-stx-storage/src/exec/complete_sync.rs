@@ -69,8 +69,10 @@ pub(crate) fn one_sync_membership(window: bool, cross_node: bool) -> bool {
 
 /// S6.29-P4c: the `window` input of [`one_sync_membership`]: a bed start's window (`bed_window`, its source's
 /// `window_source`), or a product start's kept window (`product_window`, set only on a multi-holder catalog) once
-/// product multi-node one-sync is on (`ready`: `bench_ack::product_cluster_one_sync_ready`, the one product
-/// predicate). With `ready` false a product Complete never counts its window, so it takes two-sync (counted) even with
+/// product multi-node one-sync is on (`ready`: `bench_ack::product_cluster_one_sync_ready` for this process,
+/// `BenchAck::cluster_one_sync_ready`, the one product predicate; S6.23 S2: the cluster's explicit
+/// `protection.ack_mode = one-sync-windowed`, one-sync on and the window kept). With `ready` false a product Complete
+/// never counts its window, so it takes two-sync (counted) even with
 /// CP-017's cross-node barrier installed and advertised.
 #[cfg_attr(
     not(feature = "bed-config-source"),

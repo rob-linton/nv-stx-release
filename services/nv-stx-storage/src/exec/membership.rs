@@ -1467,6 +1467,12 @@ pub(crate) fn drain_pass(
 /// - **The demotion**: once joined, while another member may hold an ack, or this node's own entry is missing or
 ///   declares no windowless acks, this process answers no further PUT one-sync
 ///   ([`WriterLease::note_one_sync_off`], sticky, SeqCst before `settled` reads the BenchAck state, as the drain).
+///   S6.23 S2 (XO ruling (a), case U): the demotion ends this process's WINDOWLESS one-sync only. A process that keeps
+///   its NodeWindow rows under the cluster's explicit `protection.ack_mode = one-sync-windowed` with one-sync on
+///   ([`WriterLease::note_windowed`], `bench_ack::product_cluster_one_sync_ready`) keeps answering one-sync through its
+///   window once Active ([`WriterLease::windowed_ack`], `BenchAck::windowed_route`): each such ack is listed in its
+///   window row before its stamp, not in its own entry, so its flag still clears below. A process that keeps no window
+///   rows, or any process under the default `two-sync`, is demoted to two-sync as before.
 /// - **The clear**: its own flag is cleared (one CAS of its own entry at the revision read, the own-entry rule's
 ///   true -> false) only at a later pass than the demotion, with the lease renewed in this pass, the record within this
 ///   binary's protocol, and `settled` (every one-sync ack published, the start replay done). A lost CAS or an unknown
@@ -1631,7 +1637,8 @@ fn shrink_pass(
 }
 
 /// q150 P3-2 (pure): whether this windowless process's membership and lease admit one-sync PUTs now
-/// (`BenchAck::admit`'s lease and demotion checks), with N, the ack-capable members of `rec` ([`may_hold_ack`], this
+/// (`BenchAck::admit`'s lease and demotion checks; S6.23 S2: a demoted process answers one-sync through its window
+/// rows while [`WriterLease::windowed_ack`] holds), with N, the ack-capable members of `rec` ([`may_hold_ack`], this
 /// node's own entry included; `None`: no record read this pass), and the reason. `rec` is the record this pass's
 /// [`windowless_pass`] decided on (or `None` when it was gone or unread).
 pub(crate) fn one_sync_mode(
@@ -1654,7 +1661,7 @@ pub(crate) fn one_sync_mode(
         "the writer lease is lost or fenced (two-sync until this process restarts)"
     } else if lease.draining() {
         "this node's own membership entry is Draining or Drained"
-    } else if lease.one_sync_off() {
+    } else if lease.one_sync_off() && !lease.windowed_ack() {
         match rec {
             None => "the membership record is gone or unread",
             Some(r) => {
@@ -1681,6 +1688,12 @@ pub(crate) fn one_sync_mode(
         }
     } else if !lease.held_for_ack() {
         "a lapsed writer lease (until a renewal commits)"
+    } else if lease.one_sync_off() {
+        return (
+            true,
+            n,
+            "an Active member keeping its NodeWindow rows under protection.ack_mode one-sync-windowed (S6.23 case U)",
+        );
     } else {
         return (
             true,
@@ -1951,6 +1964,11 @@ pub(crate) struct LossReport {
     /// N: the buckets its settled window rows listed (0 for a never-booted seed); each may hold acks of the victim not
     /// published at the settle. The rows list buckets, not acks: N bounds where the acks are, not how many.
     pub(crate) pending_buckets: usize,
+    /// S6.23 S2 (q135: a windowed single-copy key lost with its node is reported, never silently missing): the buckets
+    /// those rows listed, ascending, from the observation the release committed over (CP-019 `release_member` refuses
+    /// it, `Changed`, when any of the rows moved since). A windowed ack is listed in its bucket's row before its stamp,
+    /// so every acked, unpublished key of the victim is in one of these buckets (the key range: the whole bucket).
+    pub(crate) buckets: Vec<[u8; 16]>,
     /// S6.23 M6b-1: the seq of the release's durable PROVISIONAL `top.membership.changed` record on the
     /// infrastructure T2 stream (partition 0), committed in the release's transaction.
     pub(crate) audit_seq: u64,
@@ -1959,6 +1977,27 @@ pub(crate) struct LossReport {
 impl LossReport {
     /// The report's audit status.
     pub(crate) const STATUS: &'static str = "PROVISIONAL";
+
+    /// S6.23 S2: [`Self::buckets`] as text, each BucketId in hex.
+    pub(crate) fn bucket_text(&self) -> Vec<String> {
+        self.buckets
+            .iter()
+            .map(|b| b.iter().map(|x| format!("{x:02x}")).collect())
+            .collect()
+    }
+
+    /// S6.23 S2: the buckets the victim's window rows listed in `seen` (the observation its release commits over),
+    /// ascending, each once.
+    pub(crate) fn listed_buckets(seen: &MemberActivity) -> Vec<[u8; 16]> {
+        let set: BTreeSet<[u8; 16]> = seen
+            .windows
+            .iter()
+            .flatten()
+            .flat_map(|(w, _)| w.buckets.iter())
+            .filter_map(|b| <[u8; 16]>::try_from(b.as_slice()).ok())
+            .collect();
+        set.into_iter().collect()
+    }
 
     /// Emits it. The durable report is the SEAM-18 record CP-019 committed with the release (S6.23 M6b-1, the XO's
     /// ruling q135: a WARN and a counter alone are not a report); this structured WARN names that record's seq, and
@@ -1971,9 +2010,11 @@ impl LossReport {
             victim = ?self.victim,
             cluster_epoch = self.cluster_epoch,
             pending_buckets = self.pending_buckets,
+            buckets = ?self.bucket_text(),
+            key_range = UnblockReport::KEY_RANGE,
             "S6.23 M6a: released a member that showed no activity for release_after_ms: up to its acks in \
-             pending_buckets buckets are unpublished at the settle (they stay on its disk; nothing is deleted); the \
-             PROVISIONAL record is infrastructure audit seq audit_seq"
+             pending_buckets buckets (named in buckets) are unpublished at the settle (they stay on its disk; nothing \
+             is deleted); the PROVISIONAL record is infrastructure audit seq audit_seq"
         );
     }
 }
@@ -2034,6 +2075,7 @@ pub(crate) fn release_pass(lease: &WriterLease, join: &Join, stored: &(ClusterMe
                 victim,
                 cluster_epoch,
                 pending_buckets,
+                buckets: LossReport::listed_buckets(&seen),
                 audit_seq,
             });
         }

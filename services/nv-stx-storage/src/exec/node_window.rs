@@ -75,8 +75,11 @@
 //!   too; one with a single holder keeps none, takes no barrier and makes no NodeWindow call. Its start order is the
 //!   lease and join first, then the window, then the META reads open (`ExecHost::start_product_window`), and its rows
 //!   are written only once the join committed ([`spawn_ticks_after_join`]): a row written before the node's lease row
-//!   would make it unreleasable. Its window serves no one-sync (`bench_ack::product_cluster_one_sync_ready`) and its
-//!   writes follow the membership record (q150 P3-2): with another ack-capable member they are two-sync and its rows
+//!   would make it unreleasable. Its window serves no one-sync unless `bench_ack::product_cluster_one_sync_ready`
+//!   holds (S6.23 S2: the cluster's explicit `protection.ack_mode = one-sync-windowed`, one-sync on, this window kept;
+//!   then, once Active, its single-copy acks are listed here before their stamp beside any number of members), and its
+//!   writes otherwise follow the membership record (q150 P3-2): with another ack-capable member they are two-sync and
+//!   its rows
 //!   list no bucket of its own (a held bucket of a replay excepted); a node that kept its window while its count was
 //!   not known yet and is the sole ack-capable member answers one-sync, and its rows list those buckets (extra waits
 //!   only). S6.29-P4c: like a bed's, its rows advertise

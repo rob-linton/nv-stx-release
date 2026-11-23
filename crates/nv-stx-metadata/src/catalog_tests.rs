@@ -533,14 +533,23 @@ fn s432_s9_ack_mode_absent_is_two_sync_and_both_values_parse() {
 /// the default), and an unknown key inside `protection` is a shape refusal, as every other object's.
 #[test]
 fn s432_s9_deny_an_unknown_ack_mode_or_protection_key() {
-    for bad in ["one-sync", "Two-Sync", "", "one_sync_holders"] {
+    // S6.23 S2: the rule names every accepted value, the new one included; near-misses of it are refused too
+    for bad in [
+        "one-sync",
+        "Two-Sync",
+        "",
+        "one_sync_holders",
+        "one-sync-window",
+        "One-Sync-Windowed",
+        "one_sync_windowed",
+    ] {
         let mut v = doc();
         v["protection"] = serde_json::json!({ "ack_mode": bad });
         assert_eq!(
             refused(&v),
             DocumentError::Field {
                 key: "protection.ack_mode",
-                rule: "is not one of two-sync, one-sync-holders",
+                rule: "is not one of two-sync, one-sync-holders, one-sync-windowed",
             },
             "{bad:?}"
         );
@@ -548,4 +557,32 @@ fn s432_s9_deny_an_unknown_ack_mode_or_protection_key() {
     let mut v = doc();
     v["protection"] = serde_json::json!({ "ack_mode": "two-sync", "gate": "open" });
     assert!(matches!(refused(&v), DocumentError::Shape { .. }));
+}
+
+/// (S6.23 S2, XO ruling (a); q172) ALLOW: `protection.ack_mode = "one-sync-windowed"` (case U, windowed single-copy
+/// one-sync) parses through the bed door and the product door alike and spells back the same; the old values keep
+/// their spellings; and the default (no `protection`, an empty one, or `two-sync`) stays two-sync, never the new value.
+#[test]
+fn s623_s2_one_sync_windowed_parses_and_the_default_stays_two_sync() {
+    let mut v = doc();
+    v["protection"] = serde_json::json!({ "ack_mode": "one-sync-windowed" });
+    assert_eq!(parse(&v).unwrap().ack_mode(), AckMode::OneSyncWindowed);
+    assert_eq!(
+        verified(5, &v, 5, "prod", &CLUSTER).unwrap().ack_mode(),
+        AckMode::OneSyncWindowed,
+        "the product door"
+    );
+    assert_eq!(AckMode::OneSyncWindowed.as_str(), "one-sync-windowed");
+    assert_eq!(AckMode::TwoSync.as_str(), "two-sync");
+    assert_eq!(AckMode::OneSyncHolders.as_str(), "one-sync-holders");
+    assert_eq!(AckMode::default(), AckMode::TwoSync);
+    let mut empty = doc();
+    empty["protection"] = serde_json::json!({});
+    for d in [doc(), empty] {
+        assert_eq!(parse(&d).unwrap().ack_mode(), AckMode::TwoSync);
+        assert_eq!(
+            verified(5, &d, 5, "prod", &CLUSTER).unwrap().ack_mode(),
+            AckMode::TwoSync
+        );
+    }
 }
