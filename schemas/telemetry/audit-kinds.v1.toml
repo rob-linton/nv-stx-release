@@ -2075,6 +2075,24 @@ details_schema = "none"
 owner_seam     = "SEAM-23"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.6.3, §3.6.4 (re-authorization, recovery)"
 
+# S5.16 (the enrollment lock-out; nv-stx3's grant as SEAM-18 owner, 23 November 2026): the console refused a
+# pre-authentication device-authorization create (`POST /v1/system/device-authorizations`, SEAM-17 audit code 56
+# `system.device_authorizations.create`, the action of `con.enrollment.requested`) with 429
+# `CON_ENROLLMENT_BUDGET_EXHAUSTED` because its (node_id, source key) already holds 3 pending requests under other keys
+# (SEAM-23 §3.4.6). The one budget refusal that is recorded: at most one record per (node_id, source) per 10-minute
+# window, every other refusal metric-only (INV-CON-35). Actor anonymous, target the card (its node scope, as
+# `con.enrollment.requested`), outcome denied `CON_ENROLLMENT_BUDGET_EXHAUSTED`. Details the node, the SHA-256 of the
+# refused request's SubjectPublicKeyInfo DER (never the key) and the create's source key ([4, IPv4] or [6, the IPv6
+# /64]). No secret.
+[[kind]]
+code           = 0x000B0024
+name           = "con.enrollment.key_conflict"
+stream         = "console"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ConEnrollmentKeyConflict"
+owner_seam     = "SEAM-23"
+arch_source    = "DIST §3 L86 (the administrator checks the matching device identity); SEAM-23 §3.4.6 (pending requests per node and source)"
+
 # WP-D3-14 task 5 (S4.14; the XO's audit ruling on #2723, 16 November 2026): an officer unseal share submitted at node
 # authority (`POST /v1/system/kms/unseal-shares`, SEAM-17 audit code 116 `system.kms.unseal_shares.create`), written by
 # the agent on its J1 node stream through the audit-only door after its KMS answered (or could not be reached) and

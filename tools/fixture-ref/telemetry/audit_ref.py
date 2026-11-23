@@ -1358,6 +1358,11 @@ def validate_member(name, m):
         need(m.get("seq", 0) >= 1, "details.seq")
         need(failpoint_name(m.get("failpoint", "")), "details.failpoint")
         need(id16(m.get("node_id", b"")), "details.node_id")
+    elif name == "con_enrollment_key_conflict":
+        need(id16(m.get("node_id", b"")), "details.node_id")
+        need(len(m.get("key_spki_sha256", b"")) == 32, "details.key_spki_sha256")
+        s = m.get("source_key", b"")
+        need((len(s), s[:1]) in ((5, b"\x04"), (9, b"\x06")), "details.source_key")
     elif name == "con_store_recovered":
         p, c = m.get("poisoned_boot_id", b""), m.get("current_boot_id", b"")
         need(id16(p), "details.poisoned_boot_id")
@@ -1770,6 +1775,7 @@ K_DEVICE_UPDATED, K_JOB_CREATED = 0x000B001B, 0x000B001C
 K_DEV_SESSION_CREATED, K_DEV_SESSION_OPERATION, K_STORE_RECOVERED = 0x000B001D, 0x000B001E, 0x000B001F
 K_ENROLLMENT_MISMATCH, K_ENROLLMENT_EXPIRED = 0x000B0020, 0x000B0021
 K_DEV_SESSION_FAULT = 0x000B0022  # S2.13: con.dev_session.fault (nv-stx3's condition 4)
+K_ENROLLMENT_KEY_CONFLICT = 0x000B0024  # S5.16: con.enrollment.key_conflict (nv-stx3's grant, 23 November 2026)
 # S2.12: dev.os_action.reconciled (XO register, 15 November 2026), audit_code 110 (XO 15 Nov 22:1x)
 K_OS_ACTION_RECONCILED, LOCAL_EXTERNAL_EVIDENCE = 0x000A000C, 110
 DEV_SESSIONS_FAULTS_CREATE, DEV_SESSIONS_FAULTS_REMOVE = 91, 92
@@ -3373,6 +3379,19 @@ def goldens():
                                                      "failpoint": "mgt.journal.after_persist_before_reply",
                                                      "node_id": NODE}})
         g[name] = ev
+    # S5.16: a pre-authentication create refused because its (node, source) already holds 3 pending requests under
+    # other keys (SEAM-23 §3.4.6; nv-stx3's grant, 23 November 2026): anonymous, the card as target, denied
+    # CON_ENROLLMENT_BUDGET_EXHAUSTED; the source an IPv4 address, then an IPv6 /64
+    for n, name, source_key in (
+            (198, "kind-con-enrollment-key-conflict", SOURCE_V4),
+            (199, "con-enrollment-key-conflict-v6", bytes([6, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 7]))):
+        ev = base(n, K_ENROLLMENT_KEY_CONFLICT)
+        ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor={"anonymous": {}},
+                  action=DEVICE_AUTHORIZATIONS_CREATE, request_id=REQ, claim_class=3, target=dict(device),
+                  outcome={"denied": {"reason": "CON_ENROLLMENT_BUDGET_EXHAUSTED"}},
+                  details={"con_enrollment_key_conflict": {"node_id": NODE, "key_spki_sha256": FINGERPRINT_OTHER,
+                                                           "source_key": source_key}})
+        g[name] = ev
     # S2.12 (SEAM-17 §3.18.7): one SSH/OS evidence item imported on agent.admin.local by node-root; the source is
     # Reconciled (the action's own time, the agent as the importer), occurred_unix_ns the import time; the target the
     # development session; action 110; no request ID; the 0x0043 body named by its SHA-256 and length. An ssh restart
@@ -4097,6 +4116,20 @@ def refusals(g):
             ("fault-failpoint-long", "kind-con-dev-session-fault-arm", "con_dev_session_fault", "failpoint",
              "a" * 64 + "." + "b" * 62 + ".c"),
             ("fault-node-zero", "kind-con-dev-session-fault-disarm", "con_dev_session_fault", "node_id",
+             bytes(16)),
+            ("key-conflict-spki-short", "kind-con-enrollment-key-conflict", "con_enrollment_key_conflict",
+             "key_spki_sha256", b"\x01" * 31),
+            ("key-conflict-spki-none", "kind-con-enrollment-key-conflict", "con_enrollment_key_conflict",
+             "key_spki_sha256", b""),
+            ("key-conflict-source-short", "kind-con-enrollment-key-conflict", "con_enrollment_key_conflict",
+             "source_key", bytes([4, 192, 0, 2])),
+            ("key-conflict-source-v4-tag-on-v6-length", "con-enrollment-key-conflict-v6", "con_enrollment_key_conflict",
+             "source_key", bytes([4, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 7])),
+            ("key-conflict-source-v6-tag-on-v4-length", "kind-con-enrollment-key-conflict",
+             "con_enrollment_key_conflict", "source_key", bytes([6, 192, 0, 2, 7])),
+            ("key-conflict-source-none", "kind-con-enrollment-key-conflict", "con_enrollment_key_conflict",
+             "source_key", b""),
+            ("key-conflict-node-zero", "kind-con-enrollment-key-conflict", "con_enrollment_key_conflict", "node_id",
              bytes(16))):
         mutate(f"refuse-con-{n}", pair, f"Invalid(details.{field})",
                lambda e, member=member, field=field, value=value: e["details"][member].update({field: value}))

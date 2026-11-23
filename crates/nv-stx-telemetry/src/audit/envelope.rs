@@ -405,6 +405,7 @@ const DETAILS: Shape = Shape {
         (kinds::CON_ENROLLMENT_MISMATCH, &LEAF),
         (kinds::CON_ENROLLMENT_EXPIRED, &LEAF),
         (kinds::CON_DEV_SESSION_FAULT, &LEAF),
+        (kinds::CON_ENROLLMENT_KEY_CONFLICT, &LEAF),
         (kinds::TEL_AUDIT_RESERVE_TIER_CHANGED, &LEAF),
         (kinds::TEL_AUDIT_REFUSAL_CEILING_REACHED, &LEAF),
         (kinds::TEL_OBSERVABILITY_CONFIG_CHANGED, &MGT_MEMBER),
@@ -569,6 +570,7 @@ fn member_number(d: &Details) -> u32 {
         Details::ConEnrollmentMismatch(_) => kinds::CON_ENROLLMENT_MISMATCH,
         Details::ConEnrollmentExpired(_) => kinds::CON_ENROLLMENT_EXPIRED,
         Details::ConDevSessionFault(_) => kinds::CON_DEV_SESSION_FAULT,
+        Details::ConEnrollmentKeyConflict(_) => kinds::CON_ENROLLMENT_KEY_CONFLICT,
         Details::TelAuditReserveTierChanged(_) => kinds::TEL_AUDIT_RESERVE_TIER_CHANGED,
         Details::TelAuditRefusalCeilingReached(_) => kinds::TEL_AUDIT_REFUSAL_CEILING_REACHED,
         Details::TelObservabilityConfigChanged(_) => kinds::TEL_OBSERVABILITY_CONFIG_CHANGED,
@@ -2208,6 +2210,17 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(c.seq >= 1, "details.seq")?;
             ensure(failpoint_name(&c.failpoint), "details.failpoint")?;
             ensure(id16(&c.node_id), "details.node_id")
+        }
+        Details::ConEnrollmentKeyConflict(c) => {
+            ensure(id16(&c.node_id), "details.node_id")?;
+            ensure(c.key_spki_sha256.len() == 32, "details.key_spki_sha256")?;
+            ensure(
+                matches!(
+                    (c.source_key.len(), c.source_key.first()),
+                    (5, Some(4)) | (9, Some(6))
+                ),
+                "details.source_key",
+            )
         }
         Details::ConAdminRoleChanged(c) => {
             ensure(id16(&c.actor), "details.actor")?;
