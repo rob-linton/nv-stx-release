@@ -44,8 +44,10 @@ pub const SHARE_DIR: &str = "/usr/lib/nv-stx/core/share";
 /// sessions and the rest; S5.6-3a-R1, XO ruling); `@2` keeps shipping, byte-identical. `dev-combined-bf3-b3220@4` is
 /// `@3` for the `dev-combined-kms` profile: `@3`'s rows plus `nv-stx-kms.service` (memlock 64 MiB, so the memlock total
 /// is SEAM-19 §3.8's 580 MiB) and `nv-stx-provider@cp-006.service` (S4.27 PR-1, WP-D3-27; status `proposed`, opt-in
-/// like `@2` and `@3`).
-const SHIPPED_PRESETS: [(&str, &str); 5] = [
+/// like `@2` and `@3`). `dev-combined-bf3-b3220@5` is `@4` with nv-stx-lb's registered pool trimmed from 192 to
+/// 188 MiB (its 32 × 4 MiB relay windows still fit), so lb's memlock is 192 MiB and lb + storage memlock is 512 MiB,
+/// the SEAM-09 §8 hard cap (XO ruling, 23 November 2026); `@4` keeps shipping, byte-identical.
+const SHIPPED_PRESETS: [(&str, &str); 6] = [
     (
         "empty-core@1",
         "040bc8c16077fba497b278b9c6861685365afda3f217f312e74bbd981979cfe0",
@@ -64,6 +66,10 @@ const SHIPPED_PRESETS: [(&str, &str); 5] = [
     ),
     (
         "dev-combined-bf3-b3220@4",
+        "c2bd9cecdb0b1619f4f294a9ed9af161e515ad2056083b087ee421cf4ceb626a",
+    ),
+    (
+        "dev-combined-bf3-b3220@5",
         "c2bd9cecdb0b1619f4f294a9ed9af161e515ad2056083b087ee421cf4ceb626a",
     ),
 ];
@@ -694,6 +700,32 @@ pub(crate) mod tests {
         assert_eq!(v["status"], "proposed");
     }
 
+    /// XO ruling (23 November 2026): the core ships `dev-combined-bf3-b3220@5`, bound to the r3 BOM, beside `@4` (a
+    /// revision is immutable, SEAM-19 §5). The file it packs (plain JSON) names that id, BOM and profile, and its lb +
+    /// storage memlock is at most the SEAM-09 §8 512 MiB hard cap.
+    #[test]
+    fn the_core_ships_the_dev_combined_kms_preset_at5_within_the_512_mib_cap() {
+        const R3: &str = "c2bd9cecdb0b1619f4f294a9ed9af161e515ad2056083b087ee421cf4ceb626a";
+        assert!(SHIPPED_PRESETS.contains(&("dev-combined-bf3-b3220@5", R3)));
+        assert!(SHIPPED_PRESETS.contains(&("dev-combined-bf3-b3220@4", R3)));
+        let text =
+            std::fs::read(packaging().join("share/presets/dev-combined-bf3-b3220@5.json")).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&text).unwrap();
+        assert_eq!(v["id"], "dev-combined-bf3-b3220@5");
+        assert_eq!(v["bom"], R3);
+        assert_eq!(v["profile"], "dev-combined-kms");
+        assert_eq!(v["status"], "proposed");
+        let data: u64 = v["slices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|s| s["units"].as_array().unwrap())
+            .filter(|u| u["unit"] == "nv-stx-lb.service" || u["unit"] == "nv-stx-storage.service")
+            .map(|u| u["memlock_bytes"].as_u64().unwrap())
+            .sum();
+        assert_eq!(data, 512 << 20);
+    }
+
     /// CT-WS-69 (A5, option (a)), through `package_core::run`: a tree with a pending changelog fragment is refused
     /// (`Ok(false)`) before any dist output is read, which is where a release record built from a pending tree is
     /// consumed; a stamped tree passes the gate (the run goes on and fails reading the missing dist outputs).
@@ -1080,6 +1112,7 @@ pub(crate) mod tests {
             "/usr/lib/nv-stx/core/share/presets/dev-combined-bf3-b3220@2.json",
             "/usr/lib/nv-stx/core/share/presets/dev-combined-bf3-b3220@3.json",
             "/usr/lib/nv-stx/core/share/presets/dev-combined-bf3-b3220@4.json",
+            "/usr/lib/nv-stx/core/share/presets/dev-combined-bf3-b3220@5.json",
             "/usr/lib/nv-stx/core/share/sysusers.d/nv-stx.conf",
             "/usr/lib/nv-stx/core/share/tmpfiles.d/nv-stx.conf",
             "/usr/lib/nv-stx/core/share/trust/policy.json",
