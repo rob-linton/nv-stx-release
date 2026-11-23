@@ -452,6 +452,9 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "BucketTarget", "expected_generation", 7),
     // S4.6 Object Lock slice 2 (SEAM-08 co-owner ruling, 10 November 2026): the CREATE-only lock flag (bit 23)
     ("exec", "BucketTarget", "object_lock_enabled", 8),
+    // S3.9 1b: the CREATE_GRANT-only source bucket and grantee (tag 9 is held by an open change)
+    ("exec", "BucketTarget", "grant_source_bucket", 10),
+    ("exec", "BucketTarget", "grant_grantee", 11),
     // S1.14 task 3 (pilot): CreateTenantPrincipal
     ("exec", "TargetIdentity", "principal", 10),
     ("exec", "PrincipalTarget", "op", 1),

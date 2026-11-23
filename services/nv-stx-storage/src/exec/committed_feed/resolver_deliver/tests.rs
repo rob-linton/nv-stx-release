@@ -137,6 +137,8 @@ fn grant_row(bucket: [u8; 16], release: [u8; 32]) -> GrantLease {
             generation: 1,
             state: u32::from(GrantState::Active.code()),
             revoked_ms: 0,
+            source_bucket: Vec::new(),
+            grantee: Vec::new(),
         },
         reads: std::sync::atomic::AtomicU64::new(0),
     }

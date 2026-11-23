@@ -2304,7 +2304,161 @@ fn new_grant(s: &MetadataScope, b: u8, g: u8, c: u8) -> CreateDestinationGrantRe
         release_digest: RELEASE,
         created_ms: 1_000,
         commit_id: commit(c),
+        source_bucket: None,
+        grantee: None,
     }
+}
+
+/// (S3.9 1b) Stores `p`'s principal mirror in namespace `ns` (tenant 1), membership `active`, as CP-019 stores one.
+fn plant_mirror(mem: &Mem, ns: u8, p: u8, active: bool) {
+    let principal = PrincipalId::from_bytes([p; 16]).unwrap();
+    let key = PrincipalMirrorKey { principal }
+        .encode(&scope(ns, OWNER, None))
+        .unwrap();
+    let row = PrincipalMirror::new(
+        &principal,
+        1,
+        PrincipalKind::LocalUser,
+        PrincipalHome::Tenant(TenantId::from_bytes([1; 16]).unwrap()),
+        active,
+    );
+    let mut body = Vec::new();
+    row.encode_body(&mut body).unwrap();
+    let header = ValueHeader {
+        domain: PrincipalMirror::DOMAIN,
+        family: PrincipalMirror::FAMILY,
+        protection: ValueProtection::None,
+        schema_id: <PrincipalMirror as Record>::SCHEMA_ID,
+        schema_version: PrincipalMirror::SCHEMA_VERSION,
+        flags: 0,
+        owner_tenant: [1; 16],
+        owner_namespace: [ns; 16],
+        record_revision: 1,
+        required_caps: Vec::new(),
+        ext: Vec::new(),
+    };
+    let (kh, _) = validate_key(&key).unwrap();
+    mem.insert_value(key, encode_value(&kh, &header, &body).unwrap());
+}
+
+/// S3.9 1b (nv-stx5 conditions 1-3, nv-stx7's pairing and live grantee), on a store running the real `ScopeGate`.
+/// ALLOW: the owner of bucket `photos` issues a grant naming source bucket `src` of the same namespace and grantee P,
+/// an Active member: the row stores the 16-byte IDs (never names) in fields 14 and 15, and covers an output read from
+/// `src` only; a same-bucket source needs no grantee; a grant naming neither is main's (fields empty). DENY, each with
+/// nothing written: a source bucket of another namespace (`ERR_CONCEALED_NOT_FOUND`, never stored), an unknown source
+/// bucket (the same answer), another source bucket with no grantee (`MD_VALUE_MALFORMED`), an inactive grantee, a
+/// grantee who is a member of another namespace only, and an unknown grantee (all `ERR_CONCEALED_NOT_FOUND`).
+#[test]
+fn a_destination_grant_names_its_source_bucket_and_grantee_by_id() {
+    const P: u8 = 0x50;
+    const INACTIVE: u8 = 0x51;
+    const FOREIGN: u8 = 0x52;
+    let mem = Mem::gated();
+    let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
+    block_on(create_bucket(&mem, &create(&c, 0x31, b"src", 0x51))).unwrap();
+    let cb = scope(B, OWNER, Some(OP_CREATE_BUCKET));
+    block_on(create_bucket(&mem, &create(&cb, 0x32, b"theirs", 0x52))).unwrap();
+    plant_mirror(&mem, A, P, true);
+    plant_mirror(&mem, A, INACTIVE, false);
+    plant_mirror(&mem, B, FOREIGN, true);
+    let cg = scope(A, OWNER, Some(OP_CREATE_DESTINATION_GRANT));
+    let principal = |p: u8| PrincipalId::from_bytes([p; 16]).unwrap();
+    let with = |g: u8, c: u8, source: Option<u8>, grantee: Option<u8>| {
+        let mut r = new_grant(&cg, 0x30, g, c);
+        r.source_bucket = source.map(bucket);
+        r.grantee = grantee.map(principal);
+        r
+    };
+    // DENY: each refusal writes nothing
+    let before = mem.snapshot();
+    for (what, req, want) in [
+        (
+            "a source bucket of another namespace",
+            with(0xE1, 0x71, Some(0x32), Some(P)),
+            err::ERR_CONCEALED_NOT_FOUND,
+        ),
+        (
+            "an unknown source bucket",
+            with(0xE2, 0x72, Some(0x39), Some(P)),
+            err::ERR_CONCEALED_NOT_FOUND,
+        ),
+        (
+            "another source bucket with no grantee",
+            with(0xE3, 0x73, Some(0x31), None),
+            md::MD_VALUE_MALFORMED,
+        ),
+        (
+            "an inactive grantee",
+            with(0xE4, 0x74, Some(0x31), Some(INACTIVE)),
+            err::ERR_CONCEALED_NOT_FOUND,
+        ),
+        (
+            "a grantee of another namespace only",
+            with(0xE5, 0x75, Some(0x31), Some(FOREIGN)),
+            err::ERR_CONCEALED_NOT_FOUND,
+        ),
+        (
+            "an unknown grantee",
+            with(0xE6, 0x76, Some(0x31), Some(0x5F)),
+            err::ERR_CONCEALED_NOT_FOUND,
+        ),
+    ] {
+        assert_eq!(
+            code(block_on(create_destination_grant(&mem, &req))),
+            want,
+            "{what}"
+        );
+        assert_eq!(mem.snapshot(), before, "{what}: nothing written");
+    }
+    // ALLOW: the cross-bucket grant stores both IDs
+    block_on(create_destination_grant(
+        &mem,
+        &with(0xD8, 0x60, Some(0x31), Some(P)),
+    ))
+    .unwrap();
+    let g = grant_of(&mem, &cg, 0xD8).expect("the grant row");
+    assert_eq!(
+        g.source_bucket,
+        vec![0x31; 16],
+        "the source's ID, not its name"
+    );
+    assert_eq!(g.grantee, vec![P; 16]);
+    assert_eq!(
+        g.covers_from(&[0x30; 16], &[0x31; 16], &RELEASE, 2_000),
+        Ok(())
+    );
+    assert_eq!(
+        g.covers_from(&[0x30; 16], &[0x30; 16], &RELEASE, 2_000),
+        Err(GrantDenied::SourceBucket)
+    );
+    // ALLOW: a same-bucket source needs no grantee; a grant naming neither is main's
+    block_on(create_destination_grant(
+        &mem,
+        &with(0xD9, 0x61, Some(0x30), None),
+    ))
+    .unwrap();
+    let same = grant_of(&mem, &cg, 0xD9).expect("the same-bucket row");
+    assert_eq!(
+        (same.source_bucket, same.grantee),
+        (vec![0x30; 16], Vec::new())
+    );
+    block_on(create_destination_grant(
+        &mem,
+        &with(0xDA, 0x62, None, None),
+    ))
+    .unwrap();
+    let plain = grant_of(&mem, &cg, 0xDA).expect("the plain row");
+    assert!(plain.source_bucket.is_empty() && plain.grantee.is_empty());
+    // write-once: a revoke keeps both fields as created
+    let rv = scope(A, OWNER, Some(OP_REVOKE_DESTINATION_GRANT));
+    block_on(revoke_destination_grant(
+        &mem,
+        &revoke(&rv, 0x30, 0xD8, 0x63),
+    ))
+    .unwrap();
+    let r = grant_of(&mem, &rv, 0xD8).expect("the revoked row");
+    assert_eq!((r.source_bucket, r.grantee), (vec![0x31; 16], vec![P; 16]));
 }
 
 fn revoke(s: &MetadataScope, b: u8, g: u8, c: u8) -> RevokeDestinationGrantRequest<'_> {

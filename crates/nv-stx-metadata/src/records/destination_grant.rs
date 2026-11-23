@@ -63,6 +63,8 @@ pub enum GrantDenied {
     OtherRelease,
     /// The grant does not name the action (`nvstx:derived.create` for an output).
     NoAction,
+    /// (S3.9 1b) The grant names a source bucket (field 14) and the output comes from another bucket.
+    SourceBucket,
 }
 
 /// DestinationGrant body, family `0x44`, keyed `(grant_id)`.
@@ -100,6 +102,14 @@ pub struct DestinationGrant {
     pub state: u32,
     #[prost(uint64, tag = "13")]
     pub revoked_ms: u64,
+    /// (S3.9 1b) The source BucketId, 16 B, or empty for none: a bucket of the grant's namespace, written once at
+    /// create and never updated. Its ID, never its name, so a bucket re-created under the same name never matches.
+    #[prost(bytes = "vec", tag = "14")]
+    pub source_bucket: Vec<u8>,
+    /// (S3.9 1b) The grantee PrincipalId, 16 B, or empty for none; required when `source_bucket` names another bucket
+    /// than `bucket` (nv-stx7's pairing). Written once at create.
+    #[prost(bytes = "vec", tag = "15")]
+    pub grantee: Vec<u8>,
 }
 
 impl DestinationGrant {
@@ -153,6 +163,54 @@ impl DestinationGrant {
         }
         Ok(())
     }
+
+    /// (S3.9 1b) The source bucket the grant names (field 14); `None` when it names none (`check` has refused any
+    /// other length and the all-zero ID).
+    #[must_use]
+    pub fn source_bucket_id(&self) -> Option<nv_stx_types::id::BucketId> {
+        <[u8; 16]>::try_from(self.source_bucket.as_slice())
+            .ok()
+            .and_then(|b| nv_stx_types::id::BucketId::from_bytes(b).ok())
+    }
+
+    /// (S3.9 1b) The grantee the grant names (field 15); `None` when it names none.
+    #[must_use]
+    pub fn grantee_id(&self) -> Option<nv_stx_types::id::PrincipalId> {
+        <[u8; 16]>::try_from(self.grantee.as_slice())
+            .ok()
+            .and_then(|b| nv_stx_types::id::PrincipalId::from_bytes(b).ok())
+    }
+
+    /// (S3.9 1b) Whether this grant admits an output read from bucket `source`. A grant naming no source bucket
+    /// (field 14 empty) admits every source here, exactly as before field 14 (main's behaviour; keeping such a grant
+    /// same-bucket is the claim's rule, slice 1a). A grant naming one admits only that bucket's ID: another bucket, or
+    /// a bucket re-created under the same name (a new ID), is [`GrantDenied::SourceBucket`].
+    ///
+    /// # Errors
+    /// [`GrantDenied::SourceBucket`] as above.
+    pub fn covers_source(&self, source: &[u8; 16]) -> Result<(), GrantDenied> {
+        // SEAM-14 INV-AUZ-36: a named source is compared by ID, never by name
+        if self.source_bucket.is_empty() || self.source_bucket.as_slice() == source {
+            Ok(())
+        } else {
+            Err(GrantDenied::SourceBucket)
+        }
+    }
+
+    /// (S3.9 1b) [`Self::covers`], then [`Self::covers_source`] for an output read from bucket `source`.
+    ///
+    /// # Errors
+    /// The first [`GrantDenied`] that applies, in [`Self::covers`]' order, then [`GrantDenied::SourceBucket`].
+    pub fn covers_from(
+        &self,
+        bucket: &[u8; 16],
+        source: &[u8; 16],
+        release_digest: &[u8; 32],
+        now_ms: u64,
+    ) -> Result<(), GrantDenied> {
+        self.covers(bucket, release_digest, now_ms)?;
+        self.covers_source(source)
+    }
 }
 
 impl Body for DestinationGrant {
@@ -195,6 +253,19 @@ impl Body for DestinationGrant {
         if self.generation == 0 {
             return Err(bad("grant generation is 0"));
         }
+        // S3.9 1b (nv-stx5 condition 1): fields 14 and 15 are exactly 16 bytes of a valid ID, or empty
+        opt_id(
+            &self.source_bucket,
+            "grant source_bucket is not a 16-byte non-zero id",
+        )?;
+        opt_id(&self.grantee, "grant grantee is not a 16-byte non-zero id")?;
+        // SEAM-14 INV-AUZ-36: (S3.9 1b, nv-stx7's pairing) a grant naming another source bucket names its grantee
+        if !self.source_bucket.is_empty()
+            && self.source_bucket != self.bucket
+            && self.grantee.is_empty()
+        {
+            return Err(bad("grant names another source bucket and no grantee"));
+        }
         match self.grant_state() {
             Some(GrantState::Active) if self.revoked_ms == 0 => Ok(()),
             Some(GrantState::Revoked) if self.revoked_ms != 0 => Ok(()),
@@ -227,6 +298,105 @@ mod tests {
             generation: 1,
             state: u32::from(GrantState::Active.code()),
             revoked_ms: 0,
+            source_bucket: Vec::new(),
+            grantee: Vec::new(),
+        }
+    }
+
+    const SOURCE: [u8; 16] = [0x41; 16];
+    const GRANTEE: [u8; 16] = [0x50; 16];
+
+    /// An active grant of [`BUCKET`] naming source bucket [`SOURCE`] and grantee [`GRANTEE`].
+    fn cross() -> DestinationGrant {
+        DestinationGrant {
+            source_bucket: SOURCE.to_vec(),
+            grantee: GRANTEE.to_vec(),
+            ..active()
+        }
+    }
+
+    /// S3.9 1b (nv-stx5 condition 4). ALLOW: a grant naming source bucket A covers an output read from A, and the
+    /// stored bytes are the 16-byte IDs. DENY: the same grant and an output read from another bucket is
+    /// `GrantDenied::SourceBucket`, after every check `covers` makes. REGRESSION: a grant with field 14 empty covers
+    /// an output from any source exactly as `covers` does (main's behaviour).
+    #[test]
+    fn a_named_source_bucket_covers_only_outputs_from_that_bucket() {
+        let g = cross();
+        assert_eq!(g.source_bucket_id().map(|b| *b.as_bytes()), Some(SOURCE));
+        assert_eq!(g.grantee_id().map(|p| *p.as_bytes()), Some(GRANTEE));
+        assert_eq!(g.covers_source(&SOURCE), Ok(()));
+        assert_eq!(g.covers_from(&BUCKET, &SOURCE, &RELEASE, 5_000), Ok(()));
+        assert_eq!(
+            g.covers_from(&BUCKET, &[0x42; 16], &RELEASE, 5_000),
+            Err(GrantDenied::SourceBucket)
+        );
+        assert_eq!(
+            g.covers_from(&BUCKET, &BUCKET, &RELEASE, 5_000),
+            Err(GrantDenied::SourceBucket),
+            "the destination itself is another source than the one named"
+        );
+        // `covers`' own refusals come first
+        assert_eq!(
+            g.covers_from(&[0x15; 16], &[0x42; 16], &RELEASE, 5_000),
+            Err(GrantDenied::OtherBucket)
+        );
+        // REGRESSION: field 14 empty is main's grant: every source passes, and `covers` is unchanged
+        let plain = active();
+        assert_eq!(plain.source_bucket_id(), None);
+        assert_eq!(plain.grantee_id(), None);
+        for source in [SOURCE, BUCKET, [0x42; 16]] {
+            assert_eq!(plain.covers_source(&source), Ok(()));
+            assert_eq!(
+                plain.covers_from(&BUCKET, &source, &RELEASE, 5_000),
+                plain.covers(&BUCKET, &RELEASE, 5_000)
+            );
+        }
+        assert_eq!(cross().covers(&BUCKET, &RELEASE, 5_000), Ok(()));
+    }
+
+    /// S3.9 1b: bucket A deleted and re-created under the same name gets a new BucketId; the grant stored the old ID,
+    /// so an output read from the new bucket is not covered (the claim's refusal is slice 1a's).
+    #[test]
+    fn a_recreated_source_bucket_has_a_new_id_and_does_not_match() {
+        let g = cross();
+        let recreated = [0x43; 16];
+        assert_ne!(g.source_bucket.as_slice(), recreated.as_slice());
+        assert_eq!(g.covers_source(&recreated), Err(GrantDenied::SourceBucket));
+    }
+
+    /// S3.9 1b (nv-stx5 conditions 1 and 3; nv-stx7's pairing). ALLOW: source and grantee both set, a same-bucket
+    /// source with no grantee, and a grantee alone round-trip at schema_version 1. DENY (MD_VALUE_MALFORMED): field 14
+    /// or 15 of 15 or 17 bytes or all-zero, and another source bucket with no grantee.
+    #[test]
+    fn source_bucket_and_grantee_are_valid_ids_and_a_cross_bucket_grant_names_its_grantee() {
+        assert_eq!(DESTINATION_GRANT_SCHEMA_VERSION, 1);
+        let same = DestinationGrant {
+            source_bucket: BUCKET.to_vec(),
+            ..active()
+        };
+        let grantee_only = DestinationGrant {
+            grantee: GRANTEE.to_vec(),
+            ..active()
+        };
+        for g in [cross(), same, grantee_only] {
+            let bytes = encode_body(&g).unwrap();
+            assert_eq!(decode_body::<DestinationGrant>(&bytes).unwrap(), g);
+        }
+        type Break = fn(&mut DestinationGrant);
+        let cases: Vec<(&str, Break)> = vec![
+            ("15-byte source", |g| g.source_bucket = vec![0x41; 15]),
+            ("17-byte source", |g| g.source_bucket = vec![0x41; 17]),
+            ("all-zero source", |g| g.source_bucket = vec![0; 16]),
+            ("15-byte grantee", |g| g.grantee = vec![0x50; 15]),
+            ("17-byte grantee", |g| g.grantee = vec![0x50; 17]),
+            ("all-zero grantee", |g| g.grantee = vec![0; 16]),
+            ("cross-bucket without grantee", |g| g.grantee.clear()),
+        ];
+        for (what, f) in cases {
+            let mut bad = cross();
+            f(&mut bad);
+            let e = encode_body(&bad).expect_err(what);
+            assert_eq!(e.code(), "MD_VALUE_MALFORMED", "{what}");
         }
     }
 

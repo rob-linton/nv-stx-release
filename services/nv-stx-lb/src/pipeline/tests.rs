@@ -2698,6 +2698,158 @@ fn destination_grant_writes_are_the_bucket_owners_and_render_the_minted_grant() 
     assert_eq!(seen.len(), 4, "no other EXEC request reached storage");
 }
 
+/// S3.9 1b (SEAM-07 op 56's two signed headers; SEAM-08 `BucketTarget` tags 10 and 11) through `Pipeline::answer`
+/// with a real EXEC client, as [`destination_grant_writes_are_the_bucket_owners_and_render_the_minted_grant`].
+/// ALLOW: the owner's create naming source bucket `own2` (namespace A) and grantee P reaches storage with tag 10 = the
+/// ID `ReadPolicyState` answers for `own2` (never its name) and tag 11 = P's 16 bytes; a create naming its own bucket
+/// as source with no grantee carries that bucket's decided ID and an empty tag 11.
+/// DENY: a source bucket of namespace B only (`theirs-b`) and one of no namespace (`nosuch`) are the same concealed 404,
+/// nothing dispatched; another source bucket with no grantee is 400 `InvalidArgument` at `Stage::Parse`; an unsigned
+/// source-bucket header and an unsigned grantee header are each 400 `InvalidRequest` (INV-S3-25), before any lookup.
+#[test]
+fn destination_grant_create_carries_the_source_bucket_id_and_grantee() {
+    use nv_stx_rpc::proto::{self, exec as px};
+    const DIGEST: &str = "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1";
+    let minted = nv_stx_types::id::DestinationGrantId::from_bytes([0xD8; 16]).unwrap();
+    let grantee = nv_stx_types::id::PrincipalId::from_bytes([0x50; 16]).unwrap();
+    let who = grantee.to_text();
+    let create = |extra: &[(&str, &str)]| {
+        let mut headers = vec![("content-length", "0")];
+        headers.extend_from_slice(extra);
+        signed_query_at(
+            "POST",
+            NAME,
+            "/own",
+            &format!("x-nv-stx-destination-grants={DIGEST}"),
+            &headers,
+            OWNER_KEY,
+            SECRET,
+            0,
+        )
+    };
+    // an x-nv-stx-* header outside SignedHeaders, added after signing
+    let unsigned = |line: String| {
+        let mut b = create(&[]);
+        let at = b.len() - 2;
+        b.splice(at..at, line.into_bytes());
+        b
+    };
+    let src = "x-nv-stx-grant-source-bucket";
+    let gr = "x-nv-stx-grant-grantee";
+    // a validly named bucket of namespace B (the fixture's `b` is too short a name to pass the head check)
+    let mut w = world();
+    w.buckets.push((B, b"theirs-b".to_vec(), OWNER));
+    let d = Arc::new(w);
+    let seen: ExecSeen = Arc::default();
+    let (c, storage) = case("p-dgrant-src");
+    let sc = grant_script(&storage, &d, *minted.as_bytes(), Arc::clone(&seen));
+    let rids = [mint(), mint(), mint(), mint(), mint(), mint(), mint()];
+    let reqs = vec![
+        (rids[0], create(&[(src, "own2"), (gr, who.as_str())])),
+        (rids[1], create(&[(src, "theirs-b"), (gr, who.as_str())])),
+        (rids[2], create(&[(src, "nosuch"), (gr, who.as_str())])),
+        (rids[3], create(&[(src, "own2")])),
+        (rids[4], unsigned(format!("{src}: own2\r\n"))),
+        (rids[5], unsigned(format!("{gr}: {who}\r\n"))),
+        (rids[6], create(&[(src, "own")])),
+    ];
+    let (a, held, _) =
+        crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, peer| {
+            let mut p = pipeline(directory(NAME), true, client.clone());
+            p.exec = super::exec::ExecPool::new(vec![super::exec::ExecClient::new(client, peer)]);
+            assert!(p.exec.is_some(), "harness: an EXEC pool");
+            let mut out = Vec::new();
+            let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
+            for (rid, head) in reqs {
+                let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+                out.push(
+                    Box::pin(p.answer(
+                        &facts(NAME),
+                        &head,
+                        Root::unsampled(rid),
+                        deadline,
+                        false,
+                        &mut conn,
+                    ))
+                    .await,
+                );
+            }
+            out
+        });
+    assert_eq!(held, crate::session::Held::Stopped, "the session stayed up");
+    // DENY: another namespace's bucket and a bucket of no namespace answer alike (no oracle), nothing dispatched
+    assert_eq!(
+        a[1].response.status, 404,
+        "DENY namespace B's source bucket"
+    );
+    assert_eq!(
+        (a[1].response.status, s3_code(&a[1])),
+        (a[2].response.status, s3_code(&a[2])),
+        "DENY a source bucket of no namespace answers as namespace B's"
+    );
+    assert_refused(&a[3], 400, "InvalidArgument", "another source, no grantee");
+    assert_eq!(a[3].stage, Stage::Parse);
+    assert_refused(
+        &a[4],
+        400,
+        "InvalidRequest",
+        "an unsigned source-bucket header",
+    );
+    assert_refused(&a[5], 400, "InvalidRequest", "an unsigned grantee header");
+    // ALLOW: both creates are served
+    for i in [0, 6] {
+        assert_eq!(
+            (a[i].response.status, a[i].stage),
+            (200, Stage::Served),
+            "PRESERVE create {i}: got {:?} {}",
+            a[i].code.name(),
+            s3_code(&a[i])
+        );
+    }
+    let seen = seen.lock().unwrap();
+    let target_of = |rid: &RequestId| {
+        let mine: Vec<_> = seen
+            .iter()
+            .filter(|e| {
+                e.ids
+                    .as_ref()
+                    .is_some_and(|i| i.request_id == rid.as_bytes())
+            })
+            .collect();
+        assert_eq!(mine.len(), 2, "its reservation and one Dispatch");
+        let Some(proto::envelope::Body::Dispatch(x)) = &mine[1].body else {
+            panic!("the last EXEC request is a Dispatch");
+        };
+        assert_eq!(
+            nv_stx_rpc::exec::validate_dispatch(
+                x,
+                mine[1].ids.as_ref().unwrap(),
+                mine[1].scope.as_ref().unwrap()
+            ),
+            Ok(nv_stx_rpc::exec::TargetKind::Bucket),
+            "the receiver's structural rules"
+        );
+        let Some(px::target_identity::Kind::Bucket(b)) =
+            x.target.as_ref().and_then(|t| t.kind.as_ref())
+        else {
+            panic!("a Bucket target");
+        };
+        b.clone()
+    };
+    let cross = target_of(&rids[0]);
+    assert_eq!(cross.op, px::BUCKET_OP_CREATE_GRANT);
+    assert_eq!(
+        cross.grant_source_bucket,
+        double::bucket_id(&A, b"own2").to_vec(),
+        "the source's ID in the endpoint's namespace"
+    );
+    assert_eq!(cross.grant_grantee, grantee.as_bytes().to_vec());
+    let same = target_of(&rids[6]);
+    assert_eq!(same.grant_source_bucket, same.bucket, "its own decided ID");
+    assert!(same.grant_grantee.is_empty());
+    assert_eq!(seen.len(), 4, "no other EXEC request reached storage");
+}
+
 /// The view [`limits_script`]'s storage answers a GetBucketLimits with (opaque to the lb: rendered verbatim).
 const LIMITS_VIEW: &[u8] = br#"{"generation":3,"etag":"\"lim-3\"","dimensions":[]}"#;
 /// A well-formed SEAM-21 change no registry has to enforce (an unset).
