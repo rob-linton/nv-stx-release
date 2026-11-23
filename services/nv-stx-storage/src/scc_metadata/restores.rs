@@ -69,7 +69,14 @@
 //! **`metadata.restore.start`** (S4.18 T4-2; `POST .../restores/{restore_id}/start`, audit code 159): as the abort,
 //! then CP-019's `start_restore` (`Validated` → `Staging` at stage generation 1, `Staging(g)` → `Staging(g + 1)`, the
 //! `bak.restore.started` T1 row and the 0x0B record; another state 409), answered `202` with the restore's view and no
-//! operation (ruling R-h). Nothing is staged before T4-3.
+//! operation (ruling R-h). (S4.18 T4-3d d2) A start that leaves the restore `Staging(g)` records the kernel's stage
+//! lease of `(restore, g)` for the start's verified caller (the restore read path's requester, nv-stx7's Q-6) and hands
+//! `StageRestore` to the recovery session ([`CheckpointStarter::start_restore_stage`]), never waiting for it; a
+//! replayed start dispatches again only when the restore is still `Staging(g)` and no live lease holds `(restore, g)`
+//! (ruling Q-9). No session: logged, the restore stays `Staging` (a new start resumes it at its cursor, ruling Q-4).
+
+use std::num::NonZeroU64;
+use std::sync::Arc;
 
 use nv_stx_backup::restore::{
     self as plan, Plan, PlanInput, PlanRefusal, RepositoryObject, Selector, TargetMode,
@@ -99,9 +106,12 @@ use nv_stx_types::id::{
 };
 use nv_stx_types::principal::{AuthorityScope, PrincipalContext};
 use nv_stx_types::profile::{NamespaceProfileRef, TrustClass};
+use prost::Message as _;
 
 use super::backups::store_code;
 use super::{Caller, caller_of, chain_scope, deadline_of};
+use crate::recovery_host::runs::CheckpointStarter;
+use crate::recovery_methods::stage::{OpenStages, StageRequester};
 
 /// The forwarding provider admitted to name the three operations.
 pub(crate) const CP_005: &str = super::backup_policy::CP_005;
@@ -1733,9 +1743,16 @@ pub(crate) fn validate<O: RestoreOps>(
     }
 }
 
-/// (S4.18 T4-2) The whole start for `request` (module docs), with the kernel clock `clock` and the entropy `entropy`.
+/// (S4.18 T4-2) The whole start for `request` (module docs), with the kernel clock `clock` and the entropy `entropy`;
+/// (T4-3d d2) a restore left `Staging` is leased in `stages` and its `StageRestore` handed to `starter`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the start's injected seams, as `exports::open`"
+)]
 pub(crate) fn start<O: RestoreOps>(
     ops: &O,
+    stages: &Arc<OpenStages>,
+    starter: Option<&dyn CheckpointStarter>,
     id: &[u8; 16],
     request: &DispatchRequest,
     clock: std::io::Result<nv_stx_kernel_clock::KernelClockReading>,
@@ -1760,6 +1777,8 @@ pub(crate) fn start<O: RestoreOps>(
     let idem = k.idem(dispatch::OPERATION_RESTORES_START, occurred_unix_ns);
     match ops.start(k.ask.scope, ids.0, k.deadline, k.ask.restore, &idem, &event) {
         Ok(w) => {
+            // a replay wrote nothing, so the record read before it is the record now
+            let held_at = (now_state(&held), held.stage_generation);
             let mut now = held;
             now.state = w.state as i32;
             now.stage_generation = w.stage_generation;
@@ -1769,9 +1788,89 @@ pub(crate) fn start<O: RestoreOps>(
                 replayed = w.replayed,
                 "SCC restore start: the restore is staging with its T1 row and idempotency record"
             );
+            if w.state == RestoreRecordState::Staging
+                && let Some(g) = NonZeroU64::new(w.stage_generation)
+            {
+                let current = !w.replayed || held_at == (RestoreRecordState::Staging, g.get());
+                if !current || (w.replayed && stages.live(&w.restore, g)) {
+                    tracing::info!(
+                        restore = %w.restore.to_text(),
+                        stage_generation = g.get(),
+                        "SCC restore start: a replayed start with a live stage lease (or a moved restore) is not dispatched again"
+                    );
+                } else {
+                    let requester = StageRequester {
+                        principal: k.principal,
+                        state_generation: k.ask.principal_state_generation,
+                    };
+                    stage_dispatch(stages, starter, k.ask.scope, w.restore, g, requester, id);
+                }
+            }
             answered(k.ask.scope, &now, &w, 202, id)
         }
         Err(e) => written_refusal(&e, ids.0, id, "start"),
+    }
+}
+
+/// (S4.18 T4-3d d2) The record's state (an unknown code reads as `Failed`, never as `Staging`).
+fn now_state(r: &RestoreRecord) -> RestoreRecordState {
+    RestoreRecordState::try_from(r.state).unwrap_or(RestoreRecordState::Failed)
+}
+
+/// (S4.18 T4-3d d2) Records the kernel's stage lease of `restore` at `g` for `requester` and hands its `StageRestore`
+/// to `starter` (module docs "metadata.restore.start"). The lease is live while the dispatch runs; without a session it
+/// is recorded but not live, so a replayed start dispatches again.
+fn stage_dispatch(
+    stages: &Arc<OpenStages>,
+    starter: Option<&dyn CheckpointStarter>,
+    scope: NamespaceScope,
+    restore: RestoreId,
+    g: NonZeroU64,
+    requester: StageRequester,
+    request_id: &[u8; 16],
+) {
+    // SEAM-24 INV-BAK-12: the session stages only a restore the kernel started, at the generation it started
+    if !stages.kernel_started(scope, restore, g, requester) {
+        tracing::warn!(
+            restore = %restore.to_text(),
+            stage_generation = g.get(),
+            "SCC restore start: a newer generation's stage lease is held; nothing dispatched"
+        );
+        return;
+    }
+    let Some(starter) = starter else {
+        tracing::warn!(
+            restore = %restore.to_text(),
+            "SCC restore start: no recovery session wired; the restore stays staging"
+        );
+        return;
+    };
+    let body = nv_stx_backup::wire::StageRestoreRequest {
+        restore_id: restore.as_bytes().to_vec(),
+        stage_generation: g.get(),
+    }
+    .encode_to_vec();
+    let Ok(ids) = nv_stx_extension_api::provider_channel::host::DispatchIds::new(
+        nv_stx_errors::ReconcileRef::Operation {
+            operation_id: u128::from_be_bytes(*request_id),
+        },
+        [0; 32],
+    ) else {
+        tracing::error!("SCC restore start: no dispatch IDs for the restore stage");
+        return;
+    };
+    stages.set_live(&restore, g, true);
+    let ended = {
+        let stages = Arc::clone(stages);
+        Box::new(move || stages.set_live(&restore, g, false))
+    };
+    if !starter.start_restore_stage(body, ids, ended) {
+        stages.set_live(&restore, g, false);
+        tracing::warn!(
+            restore = %restore.to_text(),
+            stage_generation = g.get(),
+            "SCC restore start: the restore stage was not sent; the restore stays staging"
+        );
     }
 }
 
@@ -1885,6 +1984,8 @@ impl super::ProductHandler {
     ) -> DispatchResponse {
         start(
             self,
+            &crate::recovery_methods::stage::open_stages(),
+            self.backups.as_deref(),
             id,
             request,
             nv_stx_kernel_clock::read(),

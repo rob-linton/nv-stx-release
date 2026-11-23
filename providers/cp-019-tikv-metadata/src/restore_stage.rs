@@ -22,7 +22,8 @@
 //!
 //! **Complete** ([`complete_stage`]): the fence as above; the writer's [`CompleteReport`] must equal the record's
 //! cursor; `Staging → Staged` by compare-and-set at the same generation, with the caller's `bak.restore.staged` T1 row
-//! in partition 0. A replay on `Staged` with an equal report answers and writes nothing.
+//! in partition 0. A replay on `Staged` with an equal report answers and writes nothing; (S4.18 T4-3d, ruling M2) so does
+//! one on `Verified` at the same generation and plan digest, since the kernel verifies right after the completion commits.
 //!
 //! **Fail** ([`fail_staging`]): the fence; `Staging → Failed{code}` by compare-and-set with the caller's audit row; a
 //! restore that staged rows is left `discard_pending` and keeps the head, one that staged none frees it.
@@ -408,9 +409,11 @@ async fn stage_complete<T: GuardedTxn, F: StagedAudit>(
     let key = RestoreRecordKey {
         restore: fence.restore,
     };
-    // SEAM-24 INV-BAK-12: a completion already committed at this fence, for this report, answers and writes nothing
+    // SEAM-24 INV-BAK-12: a completion already committed at this fence, for this report, answers and writes nothing;
+    // (S4.18 T4-3d, ruling M2) also once the kernel's verify moved it on to Verified at the same generation and plan
     if let Some(r) = txn.get_for_update::<RestoreRecord>(&key).await?
-        && fenced(&r.record, fence, RestoreRecordState::Staged)
+        && (fenced(&r.record, fence, RestoreRecordState::Staged)
+            || fenced(&r.record, fence, RestoreRecordState::Verified))
         && report.matches(&cursor_of(&r.record)?)
     {
         return written(fence.restore, &r.record, None, true);

@@ -384,6 +384,40 @@ fn ct_bak_20_t43b_allow_staged_verifies_one_cas_and_audit() {
     assert_eq!(seen.verified.lock().unwrap().len(), 1);
 }
 
+/// (S4.18 T4-3d, ruling M2) ALLOW: a completion replayed after the kernel's verify (`Verified` at the same generation
+/// and plan, the same report) answers `Verified` and writes nothing, no second `bak.restore.staged`. DENY: another
+/// report, or the fence of another generation, is still a state conflict and writes nothing.
+#[test]
+fn ct_bak_20_t43d_allow_complete_replay_after_verified_writes_nothing() {
+    let (mem, _) = staged_restore();
+    verify(&mem, &Seen::default()).unwrap();
+    let batches = [frames_of(&namespace_rows()), frames(A, 0, 3)];
+    let chain = batches
+        .iter()
+        .fold(CHAIN_ZERO, |c, b| next_chain(&c, &batch_digest(b)));
+    let report = |rows| CompleteReport {
+        batches: 2,
+        rows,
+        chain,
+    };
+    let before = mem.snapshot();
+    let seen = Mutex::new(Vec::new());
+    let w = completed(&mem, R, 1, report(13), &seen).unwrap();
+    assert_eq!(
+        (w.state, w.replayed, w.audit),
+        (RestoreRecordState::Verified, true, None)
+    );
+    assert!(seen.lock().unwrap().is_empty(), "no second staged row");
+    assert_eq!(mem.snapshot(), before);
+    // DENY: another report, another generation
+    let e = completed(&mem, R, 1, report(12), &seen).unwrap_err();
+    assert_eq!(e.code(), bak::BAK_RESTORE_STATE_CONFLICT);
+    let e = completed(&mem, R, 2, report(13), &seen).unwrap_err();
+    assert_eq!(e.code(), bak::BAK_RESTORE_STATE_CONFLICT);
+    assert_eq!(mem.snapshot(), before);
+    assert!(seen.lock().unwrap().is_empty());
+}
+
 #[test]
 fn ct_bak_20_t43b_allow_a_policy_only_namespace_verifies_with_no_levels() {
     let (mem, s) = staging_restore();

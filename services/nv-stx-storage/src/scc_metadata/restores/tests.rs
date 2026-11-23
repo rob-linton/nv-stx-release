@@ -20,6 +20,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::sync::Mutex;
 
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
 use nv_stx_backup::container::{
@@ -33,7 +34,6 @@ use nv_stx_metadata::authority::OutboxPosition;
 use nv_stx_mgmt_api::dispatch::{ScopeKind, ScopeRef};
 use nv_stx_telemetry::audit::proto::audit_details::Details;
 use nv_stx_types::id::{Id128, NamespaceId, PrincipalId, TenantId};
-use prost::Message as _;
 
 use super::*;
 
@@ -1246,7 +1246,7 @@ fn s418_t41_a_malformed_create_reads_nothing() {
 // ------------------------------------------------------------------------------------------------ S4.18 T4-2
 
 /// A keyed dispatch of `op` on restore `rd` under key fingerprint `fp`.
-fn keyed_request(op: &str, rd: &str, fp: u8) -> DispatchRequest {
+pub(crate) fn keyed_request(op: &str, rd: &str, fp: u8) -> DispatchRequest {
     let mut r = request(op, format!(r#"{{"restore_id":"{rd}"}}"#), 0xE5);
     r.idempotency.as_mut().unwrap().key_fingerprint = vec![fp; 8];
     r
@@ -1264,8 +1264,21 @@ pub(crate) fn run_validate(f: &Fake, rd: &str, fp: u8) -> DispatchResponse {
 }
 
 pub(crate) fn run_start(f: &Fake, rd: &str, fp: u8) -> DispatchResponse {
+    run_start_with(f, &Arc::default(), None, rd, fp)
+}
+
+/// [`run_start`] with the kernel's stage leases `stages` and the session's `starter` (T4-3d d2).
+pub(crate) fn run_start_with(
+    f: &Fake,
+    stages: &Arc<OpenStages>,
+    starter: Option<&dyn CheckpointStarter>,
+    rd: &str,
+    fp: u8,
+) -> DispatchResponse {
     start(
         f,
+        stages,
+        starter,
         &RID,
         &keyed_request(dispatch::OPERATION_RESTORE_START, rd, fp),
         clock(),
@@ -1368,7 +1381,16 @@ fn s418_t42_deny_non_owner_foreign_tenant_validate_and_start_concealed_reads_not
             if op_name == dispatch::OPERATION_RESTORE_VALIDATE {
                 validate(&f, &RID, req, clock(), &mut entropy, 1)
             } else {
-                start(&f, &RID, req, clock(), &mut entropy, 1)
+                start(
+                    &f,
+                    &Arc::default(),
+                    None,
+                    &RID,
+                    req,
+                    clock(),
+                    &mut entropy,
+                    1,
+                )
             }
         };
         let base = || keyed_request(op_name, &rd, 0x31);
@@ -1735,4 +1757,172 @@ fn s418_t43a_create_drains_an_owed_discard_first() {
     let c = create_keyed(&f, &der, 0x0A);
     assert_eq!(c.status, 202, "{}", String::from_utf8_lossy(&c.body));
     assert_eq!(f.staged.borrow()[&id], 0);
+}
+
+/// (S4.18 T4-3d d2) The recovery session's starter: the `StageRestore` bodies it was handed; `session: false` stands for
+/// no CP-005 session (nothing sent). A sent dispatch is still running until the test calls its `ended`.
+struct StageStarter {
+    session: bool,
+    sent: Mutex<Vec<wire::StageRestoreRequest>>,
+    ended: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+}
+
+impl StageStarter {
+    fn new(session: bool) -> Self {
+        Self {
+            session,
+            sent: Mutex::default(),
+            ended: Mutex::default(),
+        }
+    }
+    fn sent(&self) -> Vec<(Vec<u8>, u64)> {
+        self.sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| (r.restore_id.clone(), r.stage_generation))
+            .collect()
+    }
+    /// The oldest running dispatch ends.
+    fn end_one(&self) {
+        let f = self.ended.lock().unwrap().remove(0);
+        f();
+    }
+}
+
+impl CheckpointStarter for StageStarter {
+    fn opened(
+        &self,
+        _: BackupPolicyId,
+        _: NamespaceScope,
+        _: nv_stx_types::generation::NamespaceEpoch,
+    ) {
+        panic!("a restore start records no checkpoint ticket");
+    }
+    fn start(
+        &self,
+        _: Vec<u8>,
+        _: nv_stx_extension_api::provider_channel::host::DispatchIds,
+    ) -> bool {
+        panic!("a restore start starts no checkpoint build");
+    }
+    fn start_restore_stage(
+        &self,
+        body: Vec<u8>,
+        _: nv_stx_extension_api::provider_channel::host::DispatchIds,
+        ended: Box<dyn FnOnce() + Send>,
+    ) -> bool {
+        if !self.session {
+            return false;
+        }
+        self.sent
+            .lock()
+            .unwrap()
+            .push(wire::StageRestoreRequest::decode(body.as_slice()).unwrap());
+        self.ended.lock().unwrap().push(ended);
+        true
+    }
+}
+
+/// A validated restore over a fresh [`Fake`]: the fake, its restore ID text and its restore ID.
+fn validated() -> (Fake, String, RestoreId) {
+    let op = key();
+    let f = Fake::new(repository(&op, TENANT));
+    let rd = planned_restore(&f, &spki(&op));
+    assert_eq!(run_validate(&f, &rd, 0x21).status, 200);
+    let id = RestoreId::parse_text(&rd).unwrap();
+    (f, rd, id)
+}
+
+/// S4.18 T4-3d d2 ALLOW: a start that leaves the restore `Staging(1)` records the kernel's lease of `(restore, 1)` for
+/// the start's verified caller (its principal and state generation, the restore read path's requester) and hands one
+/// `StageRestore` naming the restore and generation 1 to the session; the lease is live while it runs. A new start's
+/// generation 2 dispatches again, for generation 2, whatever runs for 1.
+#[test]
+fn ct_bak_20_t43d2_start_records_the_lease_and_dispatches_once() {
+    let (f, rd, id) = validated();
+    let stages = Arc::new(OpenStages::default());
+    let starter = StageStarter::new(true);
+    let r = run_start_with(&f, &stages, Some(&starter), &rd, 0x51);
+    assert_eq!(r.status, 202, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(starter.sent(), vec![(id.as_bytes().to_vec(), 1)]);
+    let g1 = NonZeroU64::new(1).unwrap();
+    assert!(stages.live(&id, g1));
+    let lease = stages.lease(&id).unwrap();
+    assert_eq!((lease.generation, lease.scope), (g1, home()));
+    let caller = keyed_request(dispatch::OPERATION_RESTORE_START, &rd, 0x51);
+    assert_eq!(
+        lease.requester.principal.principal.as_bytes().as_slice(),
+        caller.principal.as_ref().unwrap().principal_id.as_slice()
+    );
+    assert_eq!(
+        lease.requester.state_generation,
+        caller.principal_state_generation
+    );
+    // generation 2 (a new key) dispatches for 2 while 1's dispatch still runs
+    let r = run_start_with(&f, &stages, Some(&starter), &rd, 0x52);
+    assert_eq!(json(&r)["stage_generation"], "2");
+    assert_eq!(
+        starter.sent(),
+        vec![(id.as_bytes().to_vec(), 1), (id.as_bytes().to_vec(), 2)]
+    );
+    assert!(stages.live(&id, NonZeroU64::new(2).unwrap()));
+    assert!(!stages.live(&id, g1), "generation 2's lease replaced 1's");
+}
+
+/// S4.18 T4-3d d2, ruling Q-9: DENY a replayed start (the same key) while the live lease of `(restore, 1)` holds sends
+/// nothing again; ALLOW once that dispatch ended, the same replay dispatches generation 1 again (the restore is still
+/// `Staging(1)`), and writes nothing.
+#[test]
+fn ct_bak_20_t43d2_a_replayed_start_dispatches_only_without_a_live_lease() {
+    let (f, rd, id) = validated();
+    let stages = Arc::new(OpenStages::default());
+    let starter = StageStarter::new(true);
+    assert_eq!(
+        run_start_with(&f, &stages, Some(&starter), &rd, 0x51).status,
+        202
+    );
+    let writes = f.writes.get();
+    let again = run_start_with(&f, &stages, Some(&starter), &rd, 0x51);
+    assert_eq!(again.status, 202);
+    assert_eq!(json(&again)["stage_generation"], "1");
+    assert_eq!(starter.sent().len(), 1, "a live lease: no second dispatch");
+    starter.end_one();
+    assert!(!stages.live(&id, NonZeroU64::new(1).unwrap()));
+    let again = run_start_with(&f, &stages, Some(&starter), &rd, 0x51);
+    assert_eq!(again.status, 202);
+    assert_eq!(
+        starter.sent(),
+        vec![(id.as_bytes().to_vec(), 1), (id.as_bytes().to_vec(), 1)]
+    );
+    assert_eq!(f.writes.get(), writes, "a replay writes nothing");
+}
+
+/// S4.18 T4-3d d2: no CP-005 session (the starter sends nothing) or none wired: the start still answers 202, the
+/// restore stays `Staging(1)`, the lease is recorded but not live, so the next replay dispatches.
+#[test]
+fn ct_bak_20_t43d2_no_session_logs_and_the_restore_stays_staging() {
+    let (f, rd, id) = validated();
+    let stages = Arc::new(OpenStages::default());
+    let none = StageStarter::new(false);
+    let r = run_start_with(&f, &stages, Some(&none), &rd, 0x51);
+    assert_eq!(r.status, 202);
+    assert!(none.sent().is_empty());
+    let g = json(&run_get(&f, &rd));
+    assert_eq!(
+        (g["state"].as_str(), g["stage_generation"].as_str()),
+        (Some("staging"), Some("1"))
+    );
+    assert!(stages.lease(&id).is_some());
+    assert!(!stages.live(&id, NonZeroU64::new(1).unwrap()));
+    // no starter wired at all: the same
+    assert_eq!(run_start_with(&f, &stages, None, &rd, 0x51).status, 202);
+    assert!(!stages.live(&id, NonZeroU64::new(1).unwrap()));
+    // the session is back: the replay dispatches
+    let back = StageStarter::new(true);
+    assert_eq!(
+        run_start_with(&f, &stages, Some(&back), &rd, 0x51).status,
+        202
+    );
+    assert_eq!(back.sent(), vec![(id.as_bytes().to_vec(), 1)]);
 }
