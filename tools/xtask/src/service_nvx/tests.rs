@@ -941,11 +941,13 @@ fn s423_p3_the_storage_release_carries_its_worker_plumbing_and_worker_ctl() {
         json!([{"unit": "nv-stx-storage.service", "path": "units/nv-stx-storage.service",
                 "sha256": sha256_hex(unit_text(r))}])
     );
-    for name in ["kms", "lb", "verifier", "console"] {
+    // (S5.8) the lb carries its own set (`s58_the_lb_release_carries_its_role_unit_and_worker_plumbing`)
+    for name in ["kms", "verifier", "console"] {
         let o = role(name).unwrap();
         assert!(o.role_files.is_empty(), "{name}");
         assert_eq!(o.worker_ctl, None, "{name}");
     }
+    assert_eq!(role("lb").unwrap().worker_ctl, None);
 }
 
 /// S4.23 T2 P3. ALLOW: the storage release with its worker-unit plumbing and worker control helper, signed as
@@ -1057,4 +1059,117 @@ fn s423_p3_a_storage_release_carries_its_own_builds_worker_ctl() {
     let kd = kms_dist();
     assert!(!check_worker_ctl(&kd, Some(&w), kms()).ok());
     assert!(check_worker_ctl(&kd, None, kms()).ok());
+}
+
+/// (S5.8) the lb's role unit and worker-unit plumbing, written out here (not read from [`LB_ROLE_FILES`]): each file's
+/// path in the release, its `packaging/` source and its release mode.
+const S58_LB_FILES: [(&str, &str, &str); 8] = [
+    (
+        "role-files/nv-stx-lb.service",
+        "packaging/lb/systemd/nv-stx-lb.service",
+        "0444",
+    ),
+    (
+        "role-files/nv-stx-lbworker-slots.service",
+        "packaging/lb/systemd/nv-stx-lbworker-slots.service",
+        "0444",
+    ),
+    (
+        "role-files/nv-stx-worker-ctl-lb.socket",
+        "packaging/lb/systemd/nv-stx-worker-ctl-lb.socket",
+        "0444",
+    ),
+    (
+        "role-files/nv-stx-worker-ctl-lb+.service",
+        "packaging/lb/systemd/nv-stx-worker-ctl-lb@.service",
+        "0444",
+    ),
+    (
+        "role-files/nvstx-lbworker+.service",
+        "packaging/lb/systemd/nvstx-lbworker@.service",
+        "0444",
+    ),
+    (
+        "role-files/nvstx-data-workers-lb.slice",
+        "packaging/lb/systemd/nvstx-data-workers-lb.slice",
+        "0444",
+    ),
+    (
+        "role-files/51-nv-stx-lbworker.rules",
+        "packaging/lb/polkit-1/rules.d/51-nv-stx-lbworker.rules",
+        "0444",
+    ),
+    (
+        "role-files/nv-stx-worker-slots-userdb",
+        "packaging/storage/libexec/nv-stx-worker-slots-userdb",
+        "0555",
+    ),
+];
+
+/// S5.8 (the XO's G1: no product path installed `nv-stx-lb.service`): the lb release carries each of its eight role
+/// files under `role-files/`, byte for byte the `packaging/` file (read from the tree at test time) at its mode, in
+/// order, and nothing else there (no storage row); its packed bytes are those files; its role unit stays the one
+/// `units[]` row. ALLOW: signed as `nvx-sign.py` signs, it is admitted in production mode. DENY: one byte of one role
+/// file changed in the archive is refused `DEP_ARTIFACT_DIGEST_MISMATCH`, for each of the eight.
+#[test]
+fn s58_the_lb_release_carries_its_role_unit_and_worker_plumbing() {
+    let r = role("lb").unwrap();
+    let d = lb_dist(&["default", "generic"]);
+    let (unsigned, req, _) = produce_role(r, &d, "s58-lb", |_| {});
+    let m: Value =
+        serde_json::from_slice(&b64_decode(req["manifest"].as_str().unwrap()).unwrap()).unwrap();
+    let files = m["files"].as_array().unwrap();
+    for (path, src, mode) in S58_LB_FILES {
+        let shipped = std::fs::read(tree(src)).unwrap();
+        let listed: Vec<&Value> = files.iter().filter(|f| f["path"] == path).collect();
+        assert_eq!(listed.len(), 1, "{path}: {m}");
+        assert_eq!(listed[0]["mode"], mode, "{path}");
+        assert_eq!(listed[0]["size"], shipped.len(), "{path}");
+        assert_eq!(listed[0]["sha256"], sha256_hex(&shipped), "{path}");
+    }
+    let under: Vec<&str> = files
+        .iter()
+        .filter_map(|f| f["path"].as_str())
+        .filter(|p| p.starts_with("role-files/"))
+        .collect();
+    assert_eq!(
+        under,
+        S58_LB_FILES.map(|(p, _, _)| p),
+        "exactly the eight files, nothing else, in order"
+    );
+    let (_, packed) = assemble(r, &d, None, None, &ids(), &opts()).unwrap();
+    for (path, src, mode) in S58_LB_FILES {
+        let (_, fm, bytes) = packed.iter().find(|(p, _, _)| p == path).unwrap();
+        assert_eq!(bytes, &std::fs::read(tree(src)).unwrap(), "{path}");
+        let want = if mode == "0555" {
+            FileMode::Executable
+        } else {
+            FileMode::ReadOnly
+        };
+        assert_eq!(*fm, want, "{path}");
+    }
+    assert_eq!(
+        m["units"],
+        json!([{"unit": "nv-stx-lb.service", "path": "units/nv-stx-lb.service",
+                "sha256": sha256_hex(unit_text(r))}])
+    );
+    // ALLOW: admitted, signed
+    let k = keys();
+    let (_, policy) = fixture_policy(&k);
+    let v =
+        verdict(&sign(&req, &unsigned, &k), &policy).unwrap_or_else(|e| panic!("refused: {e:?}"));
+    assert_eq!(v.signature_status, SignatureStatus::Verified);
+    assert_eq!(v.manifest.artifact_kind, ArtifactKind::DataService);
+    // DENY: a changed role file in the archive
+    for (path, _, _) in S58_LB_FILES {
+        let (start, _) = tar_entry_of(&unsigned, path);
+        let mut flipped = unsigned.clone();
+        flipped[start + 512] ^= 0x01;
+        let (code, detail) = refusal(verdict(&sign(&req, &flipped, &k), &policy));
+        assert_eq!(code, DepCode::ArtifactDigestMismatch, "{path}: {detail}");
+        assert!(
+            detail.contains(&format!("{path}: sha256")),
+            "{path}: {detail}"
+        );
+    }
 }
