@@ -2122,6 +2122,15 @@ pub(crate) const COMMANDS: &[Command] = &[
          rotation (root on the card).",
     ),
     local(
+        MgmtLocal,
+        "console.revoke",
+        &["console", "revoke"],
+        &[R("system.console_bindings.revoke")],
+        &[Arg::pos("binding_id"), SOCKET],
+        "Revokes the card's console credential, with the console offline too; the card stops dialling it until \
+         console renew re-authorizes the binding (root on the card).",
+    ),
+    local(
         AdminLocal,
         "development.enable",
         &["development", "enable"],
@@ -4946,6 +4955,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "system.console_bindings.credentials_renew",
         "RegisterConsoleAccepted",
     ),
+    ("system.console_bindings.revoke", "ConsoleBindingView"),
     ("system.plugin_packages.uploads.create", "UploadSession"),
     ("system.plugin_packages.uploads.get", "UploadSession"),
     (

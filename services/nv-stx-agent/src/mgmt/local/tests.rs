@@ -25,6 +25,7 @@ struct TmpDir(PathBuf);
 impl Drop for TmpDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+        let _ = std::fs::remove_dir_all(crate::journal::store::audit_dir_of(&self.0));
     }
 }
 fn tmp(tag: &str) -> TmpDir {
@@ -34,7 +35,10 @@ fn tmp(tag: &str) -> TmpDir {
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
     ));
+    // the store's audit directory is the sibling `<dir>.audit`, outside the directory: cleared too, or a later same-named
+    // journal opens read-only beside its orphan audit- files (train evictions, 23 Nov 2026)
     let _ = std::fs::remove_dir_all(&p);
+    let _ = std::fs::remove_dir_all(crate::journal::store::audit_dir_of(&p));
     TmpDir(p)
 }
 
