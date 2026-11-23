@@ -753,6 +753,9 @@ pub mod audit_details {
         /// 0x00090010 `bak.restore.verified` (SEAM-24; S4.18 T4-3b).
         #[prost(message, tag = "589840")]
         BakRestoreVerified(super::BakRestoreVerified),
+        /// 0x00090011 `bak.restore.stage_failed` (SEAM-24; S4.18 T4-3d).
+        #[prost(message, tag = "589841")]
+        BakRestoreStageFailed(super::BakRestoreStageFailed),
         /// 0x00070015 `mgt.namespace.limits_updated` (SEAM-17; WP-D3-19 task 2).
         #[prost(message, tag = "458773")]
         MgtNamespaceLimitsUpdated(super::MgtNamespaceLimitsUpdated),
@@ -1631,6 +1634,31 @@ pub struct BakRestoreVerified {
     /// Σ `logical_length` of the restored Object versions.
     #[prost(uint64, tag = "8")]
     pub logical_total_bytes: u64,
+}
+
+/// `BakRestoreStageFailed` (SEAM-24 §3.14.2, §3.19; S4.18 T4-3d; the SEAM-18 owner's ruling of 23 November 2026): a
+/// restore's staging failed at a step the storage kernel ran, Staging to Failed{code}, in the same transaction as the
+/// Failed record (T1). A system action. Identifiers and numbers only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BakRestoreStageFailed {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B `RestoreId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub restore_id: Vec<u8>,
+    /// The stage generation that failed, ≥ 1.
+    #[prost(uint64, tag = "3")]
+    pub stage_generation: u64,
+    /// Batches the record had staged (0 allowed).
+    #[prost(uint64, tag = "4")]
+    pub batches_staged: u64,
+    /// A registered SEAM-20 code name.
+    #[prost(string, tag = "5")]
+    pub code: String,
+    /// 1 stage, 2 complete, 3 verify.
+    #[prost(uint32, tag = "6")]
+    pub step: u32,
 }
 
 /// `MgtNamespaceSecurityProfileUpdated` (KMS 2e (ii-a2)): a namespace's security profile moved to its next version,
