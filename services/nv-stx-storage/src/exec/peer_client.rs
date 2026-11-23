@@ -25,6 +25,8 @@
 pub(crate) mod breaker;
 // S4.32 S4e: an EC stripe's peer members (role Fragment), mirroring `plan` and `stage_peer_slots` for copies
 pub(crate) mod ec;
+// S4.32 S4f: the FetchSource client (S2f's holder is `peer_stage::fetch`): a cross-server stripe's GET
+pub(crate) mod fetch;
 pub(crate) mod plan;
 
 #[cfg(test)]
