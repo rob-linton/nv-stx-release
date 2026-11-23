@@ -279,7 +279,7 @@ fn piece_token(m: &PieceMint<'_>) -> Vec<u8> {
         &ReplicaWriteIssue {
             ctx: &c,
             commit_id: CommitId::from_bytes(COMMIT).unwrap(),
-            allocation: m.allocation,
+            allocation: nv_stx_auth::capability::ReplicaAllocation::Named(m.allocation),
             placement: PlacementGeneration::new(1).unwrap(),
             record_ids: &[m.record_id],
             target: ReplicaTarget {

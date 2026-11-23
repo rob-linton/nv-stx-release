@@ -259,6 +259,44 @@ pub(crate) struct NodeFault {
     pub(crate) no_facts: std::sync::atomic::AtomicBool,
     /// `StageProtected` calls that reached the target.
     pub(crate) staged: std::sync::atomic::AtomicUsize,
+    /// (S4.32 S5 part 3, MED-2) When set, each `StageProtected` to this node first waits (at most its bound) at the
+    /// rendezvous until every party has arrived: two slots' stages meet there only if both are in flight at once.
+    pub(crate) rendezvous: std::sync::Mutex<Option<Arc<Rendezvous>>>,
+}
+
+/// (S4.32 S5 part 3, MED-2) `parties` stages meet here: each arrival waits until all have arrived or `bound` passed.
+pub(crate) struct Rendezvous {
+    parties: usize,
+    bound: std::time::Duration,
+    arrived: std::sync::Mutex<usize>,
+    cv: std::sync::Condvar,
+    /// Every arrival that saw all parties in flight with it.
+    pub(crate) met: std::sync::atomic::AtomicUsize,
+}
+
+impl Rendezvous {
+    pub(crate) fn new(parties: usize, bound: std::time::Duration) -> Arc<Self> {
+        Arc::new(Self {
+            parties,
+            bound,
+            arrived: std::sync::Mutex::new(0),
+            cv: std::sync::Condvar::new(),
+            met: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn arrive(&self) {
+        let mut n = self.arrived.lock().unwrap();
+        *n += 1;
+        self.cv.notify_all();
+        let (n, _) = self
+            .cv
+            .wait_timeout_while(n, self.bound, |n| *n < self.parties)
+            .unwrap();
+        if *n >= self.parties {
+            self.met.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
 }
 
 /// One in-process session to a [`Holder`]: its `call` is the target's own `serve` (the real C4 target machine, no
@@ -303,6 +341,10 @@ impl crate::exec::peer_client::PeerCall for InProcCall {
                 return Err(crate::exec::peer_client::CallError::Transport);
             }
             self.fault.staged.fetch_add(1, SeqCst);
+            let meet = self.fault.rendezvous.lock().unwrap().clone();
+            if let Some(r) = meet {
+                r.arrive();
+            }
         }
         Ok(self.serve.serve(&mut self.session, 1, env))
     }
@@ -325,6 +367,19 @@ impl InProcConnector {
             nodes: Vec::new(),
             open: Vec::new(),
         }
+    }
+
+    /// (S4.32 S5 part 3, MED-2) A copier's connector factory over this connector's holders: each peer's lane gets its own
+    /// connector to the same targets (its own sessions), as a live copier gets one dialler per peer.
+    pub(crate) fn factory(self) -> crate::exec::copier::ConnectorFactory {
+        let (coordinator, nodes) = (self.coordinator, self.nodes);
+        Box::new(move |_peer| {
+            Box::new(InProcConnector {
+                coordinator,
+                nodes: nodes.clone(),
+                open: Vec::new(),
+            }) as Box<dyn crate::exec::peer_client::PeerConnector + Send>
+        })
     }
 
     /// Adds `h` (its holder facts `facts`) with a fresh fault, returned.

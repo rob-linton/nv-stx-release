@@ -1327,6 +1327,9 @@ where
             }
         }
     };
+    // S4.32 S5 part 3 (item 1): a bound write re-reads its bucket's versioning at commit time
+    #[cfg(feature = "data-path")]
+    put.set_bound_copies(placement.as_ref().is_some_and(|p| p.bound_copies()));
     // S4.32 S5 part 2 (DESIGN §3.5): the copier's slots, each peer slot's node reachable now or re-placed once, before
     // any byte; a slot with no node, a node-local EC layout (never combined with cross-server copies in this slice) or a
     // node without its drives is refused retryable, as a missing copier is
@@ -1393,18 +1396,27 @@ where
     // bound copies with the S6.26 cross-server gate closed holds nothing, so it takes two-sync (an EC one is two-sync
     // under every mode; a single-node or case U PUT keeps q90 one-sync)
     // S4.32 S5: a PUT whose W1 placement is resolved reads its own facts (bound copies, below policy), the facts S6.23
-    // slice G reads; the S9 hook for writes over bound copies
-    let ack_two_sync = |b: &super::bench_ack::BenchPut| match &placement {
-        Some(p) => {
-            b.ack
-                .ack_mode_two_sync_at(ec_layout || p.is_ec(), p.bound_copies(), p.below_policy())
+    // slice G reads; the S9 hook for writes over bound copies. S6.23 slice G: past an open gate the placement's holder
+    // count and the bucket's versioning (as this process already holds it, no metadata read) decide
+    let ack_two_sync = |b: &super::bench_ack::BenchPut| {
+        let versioned = b.ack.bucket_versioned(put.read_scope().1);
+        match &placement {
+            Some(p) => b.ack.ack_mode_two_sync_at(
+                ec_layout || p.is_ec(),
+                p.bound_copies(),
+                p.below_policy(),
+                p.one_sync_holders(),
+                versioned,
+            ),
+            None => b.ack.ack_mode_two_sync(ec_layout, versioned),
         }
-        None => b.ack.ack_mode_two_sync(ec_layout),
     };
+    // S6.23 slice G decides (and counts) for every W1-admitted PUT, a copied one too
+    let g_two_sync = w1.is_ok() && a.bench.as_ref().is_some_and(ack_two_sync);
     // S4.32 S5: a cross-server copied PUT is two-sync: it waits for every slot and never holds a record
     if w1.is_ok()
         && cross.is_none()
-        && !a.bench.as_ref().is_some_and(ack_two_sync)
+        && !g_two_sync
         && !ec_layout
         && a.bench.as_ref().is_some_and(|b| b.ack.one_sync())
         && !matches!(
@@ -2139,6 +2151,13 @@ where
             Early::Versioned => {
                 drop(slot);
                 bench.ack.versioned_two_sync();
+            }
+            // S4.32 S5 part 3 (item 1): a bound write read a versioned bucket at commit time; the slot is dropped
+            // (nothing published, its place released), and the PUT is a key writer on the normal path below, answered
+            // only after its publication, never one-sync
+            Early::BoundVersioned => {
+                drop(slot);
+                bench.ack.bound_versioned_at_commit();
             }
             // dropping the slot ends its thread with nothing published
             Early::Answer(PutAnswer::Completed(c)) => return BenchStep::Done(Ok(*c)),
