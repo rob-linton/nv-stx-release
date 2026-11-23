@@ -28,6 +28,7 @@ use nv_stx_cp_019_tikv_metadata::lb_adapter::backup_read::{
 };
 use nv_stx_cp_019_tikv_metadata::namespace_profile::ProfileIdempotency;
 use nv_stx_cp_019_tikv_metadata::restore::{RestoreWritten, ValidateAsk};
+use nv_stx_cp_019_tikv_metadata::restore_quota::RestoreReserve;
 use nv_stx_cp_019_tikv_metadata::restore_stage::DiscardStep;
 use nv_stx_cp_019_tikv_metadata::test_doubles::backup_accept::RELEASE;
 use nv_stx_errors::Deadline;
@@ -123,6 +124,7 @@ impl RestoreOps for Ops {
         _: CommitId,
         _: Deadline,
         restore: RestoreId,
+        _: &RestoreReserve,
         _: &ProfileIdempotency,
         _: &RestoreEvent,
     ) -> Result<RestoreWritten, MdError> {
