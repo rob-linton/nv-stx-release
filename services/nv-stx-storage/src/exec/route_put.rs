@@ -1629,14 +1629,23 @@ where
             {
                 Some(Ok(true)) => {
                     let (w1_facts, stager, source) = (e.w1.clone(), &e.stager, a.cross_server);
+                    let deadline = put.deadline();
                     put.set_pieces_check(Box::new(move |receipts, rows| {
                         let fresh = source.and_then(|s| s.view());
+                        // (S4.32 S5e part 3 stage 2, #4068) the probe runs once, inside what is left of the PUT's
+                        // context deadline, which also bounds the commit that follows (PROBE_HOLD 120 s covers both)
+                        let confirm = || {
+                            let left = deadline
+                                .remaining(std::time::Instant::now())
+                                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+                            stager.confirm(left)
+                        };
                         match super::ec::w6_pieces(
                             &w1_facts,
                             receipts,
                             rows,
                             fresh.as_ref(),
-                            &stager.held(),
+                            &confirm,
                         ) {
                             Ok(coverage) => Ok(coverage),
                             Err(why) => {

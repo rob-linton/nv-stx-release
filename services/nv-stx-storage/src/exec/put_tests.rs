@@ -5129,6 +5129,9 @@ mod bed_rerun {
                         coder: bool,
                         move_epoch: Option<(usize, [u8; 16])>,
                         views: std::sync::atomic::AtomicUsize,
+                        /// (S5e part 3 stage 2) Run once when the W6 re-check reads its view (call 1), i.e. after every
+                        /// piece is staged and just before the stage-pin confirm probes them.
+                        at_w6: Option<Box<dyn Fn() + Send + Sync + 'w>>,
                     }
 
                     impl<'w> EcSource<'w> {
@@ -5141,6 +5144,7 @@ mod bed_rerun {
                                 coder: true,
                                 move_epoch: None,
                                 views: std::sync::atomic::AtomicUsize::new(0),
+                                at_w6: None,
                             }
                         }
                     }
@@ -5148,6 +5152,11 @@ mod bed_rerun {
                     impl W1Source for EcSource<'_> {
                         fn view(&self) -> Option<W1View> {
                             let call = self.views.fetch_add(1, SeqCst);
+                            if call == 1
+                                && let Some(f) = self.at_w6.as_ref()
+                            {
+                                f();
+                            }
                             let mut v = self.inner.view()?;
                             v.target = self.target;
                             v.default_layout = DefaultLayout::Ec4p2;
@@ -5357,6 +5366,16 @@ mod bed_rerun {
                             assert_eq!(st.len(), 1, "one member staged on {:?}", h.node);
                             assert_eq!(st[0].2, state::DURABLE, "held durable");
                         }
+                        // S5e part 3 stage 2 (#4068): every staged piece probed exactly once at commit time, each call
+                        // within the probe bound
+                        for (h, f) in w.holders.iter().zip(&w.faults) {
+                            assert_eq!(f.status_calls.load(SeqCst), 1, "one probe of {:?}", h.node);
+                            let ms = f.status_deadline_ms.load(SeqCst);
+                            assert!(
+                                ms > 0 && ms <= crate::exec::peer_client::ec::PROBE_CALL_MS,
+                                "the probe's deadline is bounded: {ms}"
+                            );
+                        }
                         assert_eq!(sha(&data_back(&rt, &w, &rows)), sha(&body), "sha256-equal");
                     }
 
@@ -5494,6 +5513,101 @@ mod bed_rerun {
                         assert!(md.mem.rows_of::<RecordDirectoryEntry>().is_empty());
                         for h in &w.holders {
                             assert!(h.stages().is_empty(), "nothing staged on {:?}", h.node);
+                        }
+                        // nothing staged, so nothing probed
+                        for f in &w.faults {
+                            assert_eq!(f.status_calls.load(SeqCst), 0);
+                        }
+                    }
+
+                    /// The refused PUT published nothing (no member row, no version) and every peer stage is abandoned.
+                    fn nothing_published_all_abandoned(w: &World, md: &Outbox, what: &str) {
+                        assert!(
+                            md.mem.rows_of::<RecordDirectoryEntry>().is_empty(),
+                            "{what}: no member row published"
+                        );
+                        assert!(
+                            md.mem
+                                .rows_of::<nv_stx_metadata::records::publication::ObjectVersion>()
+                                .is_empty(),
+                            "{what}: no version"
+                        );
+                        for h in &w.holders {
+                            let st = h.stages();
+                            assert_eq!(st.len(), 1, "{what}: {:?}", h.node);
+                            assert_eq!(
+                                st[0].2,
+                                state::ABANDONED,
+                                "{what}: the staged piece on {:?} abandoned",
+                                h.node
+                            );
+                        }
+                    }
+
+                    /// DENY (S5e part 3 stage 2, nv-stx7's #4068 contract): the pin of ONE target's staged piece lapses between
+                    /// its stage and the commit (its TTL ended, as `expire_pins` makes it; injected when the W6 re-check reads
+                    /// its view, after every piece is durable): that target's one commit-time `StageStatus` answers it
+                    /// Abandoned, so the PUT is refused retryable 503 (the W6 refusal's path), nothing is published, and every
+                    /// staged piece is abandoned. The probe is never retried: the lapsed target saw exactly one.
+                    #[test]
+                    fn s432_s5e3_deny_pin_lapsed_before_commit_refuses_and_abandons_all() {
+                        let rt = mt();
+                        let w = world3x2("e3-lapse", &rt);
+                        let fired = std::sync::atomic::AtomicBool::new(false);
+                        let lapsed = &w.holders[0];
+                        let mut src =
+                            EcSource::new(&w.cluster, ProtectionPolicyId::Ec4p2Server1, 5);
+                        src.at_w6 = Some(Box::new(|| {
+                            // every piece is already durable on its target: the lapse is between stage and commit
+                            for h in &w.holders {
+                                let st = h.stages();
+                                assert_eq!(st.len(), 1, "staged before W6 on {:?}", h.node);
+                                assert_eq!(st[0].2, state::DURABLE);
+                            }
+                            lapsed.expire_pins();
+                            fired.store(true, SeqCst);
+                        }));
+                        let body = ec_plain_body(LEN, 0x5E9);
+                        let (r, md) = put_ec(&rt, &w, &body, &src, false);
+                        assert!(fired.load(SeqCst), "the lapse was injected at W6");
+                        retryable_503(&r, "a staged piece's pin lapsed before the commit");
+                        nothing_published_all_abandoned(&w, &md, "pin lapsed");
+                        assert_eq!(
+                            w.faults[0].status_calls.load(SeqCst),
+                            1,
+                            "the lapsed target probed once, never retried"
+                        );
+                        for f in &w.faults {
+                            assert!(f.status_calls.load(SeqCst) <= 1, "no piece probed twice");
+                        }
+                    }
+
+                    /// DENY (S5e part 3 stage 2): ONE target's `StageStatus` goes unanswered (a probe that timed out): the PUT is refused retryable 503, nothing is published, every staged piece is
+                    /// abandoned, and that target saw exactly one probe (never retried). The fault on the first holder,
+                    /// then on the fourth.
+                    #[test]
+                    fn s432_s5e3_deny_probe_timeout_refuses_and_abandons_all() {
+                        for (i, which) in [(0usize, "first"), (3, "fourth")] {
+                            let rt = mt();
+                            let w = world3x2(&format!("e3-probe-to-{which}"), &rt);
+                            let src =
+                                EcSource::new(&w.cluster, ProtectionPolicyId::Ec4p2Server1, 5);
+                            w.faults[i].fail_status.store(true, SeqCst);
+                            let body = ec_plain_body(LEN, 0x5EA);
+                            let (r, md) = put_ec(&rt, &w, &body, &src, false);
+                            retryable_503(&r, "a probe timed out");
+                            nothing_published_all_abandoned(&w, &md, which);
+                            assert_eq!(
+                                w.faults[i].status_calls.load(SeqCst),
+                                1,
+                                "{which}: the timed-out target probed once, never retried"
+                            );
+                            for f in &w.faults {
+                                assert!(
+                                    f.status_calls.load(SeqCst) <= 1,
+                                    "{which}: no piece probed twice"
+                                );
+                            }
                         }
                     }
                 }

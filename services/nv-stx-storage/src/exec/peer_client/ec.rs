@@ -40,7 +40,10 @@ use nv_stx_kernel::authority::replica_write::ReplicaTarget;
 use nv_stx_object_io::pipeline::drive_io::{DriveId, OwnedRecord};
 use nv_stx_object_io::pipeline::ec::{EcMember, PeerDurable, PeerPiece, PeerPieces};
 use nv_stx_rpc::peer;
+use nv_stx_rpc::proto;
 use nv_stx_rpc::proto::peer as pp;
+use nv_stx_rpc::proto::response_envelope::Body as Resp;
+use nv_stx_rpc::status::RpcStatus;
 use nv_stx_types::artifact::ArtifactDigest;
 use nv_stx_types::id::{
     AllocationId, NamespaceId, NodeId, RecordId, ScopedCapabilityId, SecurityDomainId, ServerId,
@@ -308,7 +311,7 @@ struct Inner<'a> {
     now_ms: Box<dyn FnMut() -> u64 + Send + 'a>,
     mint: Box<PieceMinter<'a>>,
     /// (S4.32 S5e part 3) `(node, stage)` of every member a target answered with a receipt: what a PUT that does not
-    /// commit abandons, and what the stage-pin confirm (S5e part 3b) will probe.
+    /// commit abandons, and what the stage-pin confirm ([`PeerEcStager::confirm`]) probes.
     held: Vec<(NodeId, [u8; 16])>,
 }
 
@@ -371,14 +374,6 @@ impl<'a> PeerEcStager<'a> {
         self.inner.lock().ok().map(|g| g.plan.clone())
     }
 
-    /// (S4.32 S5e part 3) `(node, stage)` of every member staged so far.
-    pub(crate) fn held(&self) -> Vec<(NodeId, [u8; 16])> {
-        self.inner
-            .lock()
-            .map(|g| g.held.clone())
-            .unwrap_or_default()
-    }
-
     /// (S4.32 S5e part 3) Abandons every member stage this PUT holds (a PUT that did not commit), each within
     /// min(its peer's slot deadline, `within_ms`); a stage that cannot be reached stays an orphan under its expired
     /// staging lease for the reclaimer (SEAM-05 §3.25).
@@ -406,6 +401,137 @@ impl<'a> PeerEcStager<'a> {
             });
         }
     }
+
+    /// (S4.32 S5e part 3, stage 2: the stage-pin confirm, nv-stx7's #4068 contract) Probes `StageStatus` ONCE for every
+    /// member stage this PUT holds ([`confirm_held`]) on its own thread (C4 I/O blocks, as [`PeerPieces::stage`]'s),
+    /// all within `within_ms` (what is left of the PUT's context deadline), each call within [`PROBE_CALL_MS`].
+    ///
+    /// # Errors
+    /// Why the PUT may not publish: a stage not answered `Durable`, a refused or unanswered probe, no session, no
+    /// time left, or no thread. The caller then publishes nothing and abandons every stage held.
+    pub(crate) fn confirm(&self, within_ms: u64) -> Result<(), &'static str> {
+        std::thread::scope(|s| {
+            std::thread::Builder::new()
+                .name("nvstx-c4-probe".into())
+                .spawn_scoped(s, || {
+                    let mut g = self.inner.lock().map_err(|_| "stager-poisoned")?;
+                    let Inner { lanes, held, .. } = &mut *g;
+                    confirm_held(held, &mut **lanes, &self.fixed.scope, within_ms)
+                })
+                .ok()
+                .and_then(|h| h.join().ok())
+        })
+        .unwrap_or(Err("no-probe-thread"))
+    }
+}
+
+/// (S4.32 S5e part 3, stage 2) The most one `StageStatus` probe may take (it never runs past the PUT's time left).
+pub(crate) const PROBE_CALL_MS: u64 = 5_000;
+
+/// (S4.32 S5e part 3, stage 2) The stage-pin confirm over `held` (`(node, stage)` of every member a target answered
+/// with a receipt, the receipt's `stage_id`, which `validate_stage_receipt` checked is the stage sent): ONE
+/// `StageStatus` per target node (a target answers every stage of the commit that this coordinator opened, so one
+/// probe covers all of that node's members and none is probed twice), on that node's lane, each call within
+/// min([`PROBE_CALL_MS`], what is left of `within_ms`). `Ok` only when every held stage is answered `Durable`.
+///
+/// A `Durable` answer holds the stage's pin [`crate::exec::peer_stage::PROBE_HOLD`] (120 s) from this probe, past the
+/// commit that follows within the context deadline (at most 60 s); a REPEAT probe does not extend it (#4068 review
+/// M1), so nothing here is ever retried, and the first refusal ends the confirm (no later node is probed).
+///
+/// # Errors
+/// The first reason the PUT may not publish (see [`PeerEcStager::confirm`]).
+pub(crate) fn confirm_held(
+    held: &[(NodeId, [u8; 16])],
+    lanes: &mut dyn PieceLanes,
+    scope: &PeerScope,
+    within_ms: u64,
+) -> Result<(), &'static str> {
+    let started = std::time::Instant::now();
+    let mut nodes: Vec<NodeId> = Vec::new();
+    for (node, _) in held {
+        if !nodes.contains(node) {
+            nodes.push(*node);
+        }
+    }
+    for node in nodes {
+        let stages: Vec<[u8; 16]> = held
+            .iter()
+            .filter(|(n, _)| *n == node)
+            .map(|(_, s)| *s)
+            .collect();
+        let spent = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let call_ms = within_ms.saturating_sub(spent).min(PROBE_CALL_MS);
+        // SEAM-05 INV-IO-01: the probe never runs past the PUT's deadline; with no time left nothing is published
+        if call_ms == 0 {
+            tracing::warn!(
+                peer = ?node,
+                "S4.32 S5e: the stage-pin confirm has no time left before the PUT deadline; refused"
+            );
+            return Err("probe-deadline");
+        }
+        let mut out = Err("probe-no-session");
+        lanes.with_lane(node, &mut |connector, _health| {
+            out = match connector.session(node, call_ms) {
+                Ok(call) => match super::stage_status(call, scope, call_ms) {
+                    Ok(r) => answered_durable(&r, &stages),
+                    Err(e) => {
+                        tracing::warn!(
+                            peer = ?node,
+                            error = ?e,
+                            call_ms,
+                            "S4.32 S5e: an EC member's StageStatus probe went unanswered; never retried, refused"
+                        );
+                        Err("probe-unanswered")
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!(
+                        peer = ?node,
+                        error = ?e,
+                        "S4.32 S5e: no session for an EC member's StageStatus probe; refused"
+                    );
+                    Err("probe-no-session")
+                }
+            };
+        });
+        out?;
+    }
+    Ok(())
+}
+
+/// Whether `r` is an Ok `StageStatusAnswer` naming every stage of `stages` `Durable`.
+fn answered_durable(r: &proto::ResponseEnvelope, stages: &[[u8; 16]]) -> Result<(), &'static str> {
+    if r.status != RpcStatus::Ok.to_wire() {
+        tracing::warn!(
+            status = r.status,
+            code = r.error.as_ref().map_or(0, |e| e.code),
+            "S4.32 S5e: an EC member's StageStatus probe was refused by its target; refused"
+        );
+        return Err("probe-refused");
+    }
+    let Some(Resp::StageStatusAnswer(a)) = r.body.as_ref() else {
+        tracing::warn!(
+            "S4.32 S5e: an EC member's StageStatus answer has no StageStatusAnswer body; refused"
+        );
+        return Err("probe-malformed");
+    };
+    for want in stages {
+        let state = a
+            .stages
+            .iter()
+            .find(|s| s.stage_id.as_slice() == want.as_slice())
+            .map(|s| s.state);
+        // SEAM-05 INV-IO-01: (#4068) a staged piece counts only while its target answers it Durable (its pin held)
+        if state != Some(peer::state::DURABLE) {
+            tracing::warn!(
+                state = ?state,
+                "S4.32 S5e: an EC member's stage is not Durable at commit time (its pin lapsed, it was reclaimed or \
+                 abandoned); nothing is published"
+            );
+            return Err("stage-not-durable");
+        }
+    }
+    Ok(())
 }
 
 impl PeerPieces for PeerEcStager<'_> {

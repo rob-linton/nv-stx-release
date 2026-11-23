@@ -470,8 +470,10 @@ pub(crate) type PiecesCheck<'s> = Box<
 /// PUT and, once every stripe passes, its field 16. Each stripe's `k + m` durable members (its `k` data receipts in
 /// object order, then its parity receipts) are re-checked ([`recheck_pieces`]) under the W1 layout's policy, each
 /// member's epoch from the W1 snapshot, against `fresh`, the view read AGAIN at W6 (`W1Source::view()`); then the
-/// stage-pin confirm ([`confirm_pieces`]) runs over `staged`, and only then is the coverage built, at the FRESH view's
-/// floor ([`stripe_coverage`]). No row carries field 16 unless its stripe's pieces were durably staged and re-checked.
+/// stage-pin confirm `confirm` runs ONCE (the stager's `StageStatus` probe of every staged peer member,
+/// `exec::peer_client::ec::PeerEcStager::confirm`), and only then is the coverage built, at the FRESH view's floor
+/// ([`stripe_coverage`]). No row carries field 16 unless its stripe's pieces were durably staged, re-checked and still
+/// pinned on their targets at commit time.
 ///
 /// # Errors
 /// The re-check's reasons (empty for no stripes, a receipt count that is not whole stripes, no fresh view, or a
@@ -481,7 +483,7 @@ pub(crate) fn w6_pieces(
     receipts: &[DurabilityReceipt],
     ec: Option<&EcRows>,
     fresh: Option<&super::cross_server::W1View>,
-    staged: &[(NodeId, [u8; 16])],
+    confirm: &dyn Fn() -> Result<(), &'static str>,
 ) -> Result<Option<StripeCoverage>, Vec<Infeasibility>> {
     // SEAM-05 INV-IO-17: an EC layout publishes only its coded stripes, never a plain or copied body under it
     let Some(ec) = ec else {
@@ -509,7 +511,9 @@ pub(crate) fn w6_pieces(
             fresh.map(|v| &v.snapshot),
         )?;
     }
-    confirm_pieces(staged).map_err(|why| {
+    // SEAM-05 INV-IO-01: (S4.32 S5e part 3 stage 2, #4068) the stage-pin confirm at commit time: every staged peer
+    // member answered Durable (its pin held PROBE_HOLD from this one probe), or nothing is published
+    confirm().map_err(|why| {
         tracing::warn!(
             reason = why,
             "S4.32 S5e: the stage-pin confirm refused an EC PUT's pieces"
@@ -517,19 +521,6 @@ pub(crate) fn w6_pieces(
         Vec::new()
     })?;
     Ok(fresh.and_then(|v| stripe_coverage(&w1.coverage, width, v.protocol_floor)))
-}
-
-/// S5e part 3b: probe StageStatus of every staged piece under the row lock (nv-stx7 pin form).
-///
-/// THE hook where the stage-pin confirm goes: [`w6_pieces`] calls it after the W6 re-check and before the coverage is
-/// built and the publication opens, with `(node, stage)` of every peer member staged. A no-op returning `Ok` until part
-/// 3b (it waits on nv-stx7's pin form); a refusal will fail the PUT retryable with nothing published.
-///
-/// # Errors
-/// Never yet; part 3b's refusal reason.
-pub(crate) fn confirm_pieces(staged: &[(NodeId, [u8; 16])]) -> Result<(), &'static str> {
-    let _ = staged;
-    Ok(())
 }
 
 /// Rob q125: the `m + 1` copy pools of one PUT, the home pool `h` first and then the next pools of the same rotation

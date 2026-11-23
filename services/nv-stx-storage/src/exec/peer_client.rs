@@ -296,6 +296,27 @@ pub(crate) fn abandon(
     }
 }
 
+/// (S4.32 S5e part 3, stage 2) Sends `StageStatus` of `scope`'s commit (the envelope's `commit_id`: a target answers
+/// every stage of that commit this coordinator node opened, by `stage_id`) once, within `budget_ms`, and returns the
+/// answer as it came. Never retried here: a target holds a stage's pin [`crate::exec::peer_stage::PROBE_HOLD`] from its
+/// FIRST probe only (#4068 review M1), so the caller probes each stage exactly once, at commit time.
+///
+/// # Errors
+/// [`CallError`] when no answer arrived within `budget_ms`.
+pub(crate) fn stage_status(
+    call: &mut dyn PeerCall,
+    scope: &PeerScope,
+    budget_ms: u64,
+) -> Result<proto::ResponseEnvelope, CallError> {
+    let env = envelope(
+        scope,
+        method::STAGE_STATUS,
+        budget_ms,
+        Req::StageStatus(pp::StageStatus {}),
+    );
+    call.call(&env, budget_ms)
+}
+
 /// (MED-3) `AbandonStage` inside what is left of the PUT's budget, never a fresh one; with nothing left it is not sent
 /// and the records stay orphans under the expired staging lease (design §3.5: the abandon happens inside the PUT
 /// deadline; SEAM-05 §3.25). (S4.32 S5, #3900 M1) It gets at most `slot_ms` (the slot's own deadline), so a hung
