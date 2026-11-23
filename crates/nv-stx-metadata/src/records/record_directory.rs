@@ -282,9 +282,126 @@ impl RecordDirectoryEntry {
     }
 }
 
-impl Body for RecordDirectoryEntry {
-    const SCHEMA_ID: u16 = RECORD_DIRECTORY_SCHEMA_ID;
-    fn check(&self) -> Result<(), MdCodecError> {
+/// (S4.18 T4-3f-2a) One RecordDirectory `0x22` row of a backup snapshot batch ([`snapshot_records`]): where it sits in
+/// the batch, its record, its §3.5 value header as stored at the source (kept verbatim at the fill, ruling Q1) and its
+/// [`RecordDirectoryEntry::decode_snapshot`] body.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SnapshotRecordRow {
+    /// The row's position in the batch, `0..`.
+    pub index: usize,
+    /// The record ID the key names (and the body, R9).
+    pub record_id: [u8; 16],
+    /// The stored value header.
+    pub header: crate::value::ValueHeader,
+    /// The snapshot body.
+    pub entry: RecordDirectoryEntry,
+}
+
+/// (S4.18 T4-3f-2a) The RecordDirectory `0x22` rows among one snapshot batch's `rows` (`family`, key tuple after the
+/// family byte, §3.5 value) of `tenant`/`namespace`, top-level or under an ObjectGroup `0xE7` key, found by SEAM-03's
+/// own key validation (`record_family`), each value decoded under its namespace key and its body by
+/// [`RecordDirectoryEntry::decode_snapshot`]. Rows of other families are skipped, never decoded here.
+///
+/// # Errors
+/// `MD_KEY_MALFORMED` for a key the registry refuses; the value decode's error (`MD_OWNERSHIP_MISMATCH` for another
+/// owner's stamp); `MD_VALUE_MALFORMED` for a body that is not a snapshot body of the key's record.
+pub fn snapshot_records(
+    tenant: &[u8; 16],
+    namespace: &[u8; 16],
+    rows: &[(u8, &[u8], &[u8])],
+) -> Result<Vec<SnapshotRecordRow>, MdCodecError> {
+    use crate::key::{FAMILY_OBJECT_GROUP, KeyBuf};
+    let mut out = Vec::new();
+    for (index, &(family, tuple, value)) in rows.iter().enumerate() {
+        let mut key = KeyBuf::namespace(tenant, namespace, family)?.finish()?;
+        key.extend_from_slice(tuple);
+        // SEAM-03 INV-MD-06: the record family comes from the registry's key validation, never an ad-hoc parse
+        let (kh, _) = crate::families::validate_key(&key)?;
+        if kh.record_family != FAMILY_RECORD_DIRECTORY {
+            continue;
+        }
+        let (_, mut r) = crate::key::read_header(&key)?;
+        if kh.family == FAMILY_OBJECT_GROUP {
+            r.id()?;
+            r.esc()?;
+            r.byte()?;
+        }
+        let record_id = r.id()?;
+        r.finish()?;
+        // SEAM-03 INV-MD-05: the value decodes under the namespace key it was backed up from, its owner that key's
+        let v = crate::value::decode_value(&kh, value, &[])?;
+        if v.header.schema_id != RECORD_DIRECTORY_SCHEMA_ID {
+            return Err(bad("RecordDirectory value of another schema"));
+        }
+        let entry = RecordDirectoryEntry::decode_snapshot(&record_id, &v.body)?;
+        out.push(SnapshotRecordRow {
+            index,
+            record_id,
+            header: v.header,
+            entry,
+        });
+    }
+    Ok(out)
+}
+
+/// The RecordDirectory family byte.
+const FAMILY_RECORD_DIRECTORY: u8 = 0x22;
+
+impl RecordDirectoryEntry {
+    /// (S4.18 T4-3f-2a) Decodes a backup snapshot body ([`Self::snapshot_body`]) of record `record_id`: wire decode,
+    /// the canonical re-encode check (R4), then every [`Body::check`] rule EXCEPT R11's placement count, which a
+    /// snapshot body breaks on purpose. It must hold no placement and no stripe (a striped record is never backed
+    /// up). A coverage it carries describes the SOURCE's placements: its level must be known, and the fill drops it.
+    /// The stored-row decode ([`super::publication::decode_body`]) keeps refusing an empty placement list.
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` for bytes that do not decode, are not canonical, break a rule, name another record, or
+    /// hold a placement or a stripe.
+    pub fn decode_snapshot(record_id: &[u8; 16], body: &[u8]) -> Result<Self, MdCodecError> {
+        use prost::Message as _;
+        let e = Self::decode(body).map_err(|_| bad("body does not decode"))?;
+        // SEAM-03 INV-MD-38: R4, one encoding per body; an unknown field is refused, never stripped
+        if e.encode_to_vec() != body {
+            return Err(bad("body is not in canonical form"));
+        }
+        if e.record_id.as_slice() != record_id.as_slice() {
+            return Err(bad("record_id differs from the key's"));
+        }
+        // SEAM-03 INV-MD-38: a snapshot body carries no place on a pool: no placement, no stripe (R11, snapshot half)
+        if !e.placements.is_empty() || e.stripe.is_some() {
+            return Err(bad("a snapshot body holds a placement or a stripe"));
+        }
+        e.check_fields(true)?;
+        Ok(e)
+    }
+
+    /// (S4.18 T4-3f-2a, the SEAM-24 owner's rulings Q-S24-2 and Q-S03-1) The row a restore stages for this snapshot
+    /// body: `placements` from the restored copies' receipts (each at placement generation 1), `stripe` none and
+    /// `coverage` ALWAYS none (the carried value describes the source's placements; none means not covered, the S4.32
+    /// pre-S5 meaning, to every reader). Every other field is kept, then the full [`Body::check`] (R11 included) runs.
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` for a result that breaks a rule (no placement, more than 8, a malformed placement).
+    pub fn fill(&self, placements: Vec<Placement>) -> Result<Self, MdCodecError> {
+        // SEAM-03 INV-MD-38: coverage is never carried across clusters: unknown until the destination proves its own
+        let filled = Self {
+            placements: placements
+                .into_iter()
+                .map(|p| Placement {
+                    placement_generation: 1,
+                    ..p
+                })
+                .collect(),
+            stripe: None,
+            coverage: None,
+            ..self.clone()
+        };
+        filled.check()?;
+        Ok(filled)
+    }
+
+    /// The [`Body::check`] rules; `snapshot` skips R11's placement count and holds a coverage only to its level.
+    fn check_fields(&self, snapshot: bool) -> Result<(), MdCodecError> {
         // R9 (body half): ids; the key half is Record::self_key, checked by the store against the stored key
         id(&self.record_id, "record_id is not a 16-byte non-zero id")?;
         id(
@@ -304,7 +421,7 @@ impl Body for RecordDirectoryEntry {
             return Err(bad("stored_length is 0"));
         }
         // R11
-        if self.placements.is_empty() || self.placements.len() > MAX_PLACEMENTS {
+        if !snapshot && (self.placements.is_empty() || self.placements.len() > MAX_PLACEMENTS) {
             return Err(bad("placements outside 1..=8"));
         }
         for p in &self.placements {
@@ -327,11 +444,22 @@ impl Body for RecordDirectoryEntry {
         if let Some(s) = &self.stripe {
             check_stripe(s)?;
         }
-        // the S4.32 coverage rule (S5a): field 16, when present
+        // the S4.32 coverage rule (S5a): field 16, when present; a snapshot's names the source's placements (≤ 8)
         if let Some(c) = &self.coverage {
-            c.check(self.placements.len())?;
+            c.check(if snapshot {
+                MAX_PLACEMENTS
+            } else {
+                self.placements.len()
+            })?;
         }
         Ok(())
+    }
+}
+
+impl Body for RecordDirectoryEntry {
+    const SCHEMA_ID: u16 = RECORD_DIRECTORY_SCHEMA_ID;
+    fn check(&self) -> Result<(), MdCodecError> {
+        self.check_fields(false)
     }
 }
 
@@ -600,3 +728,7 @@ impl ManifestPageBody {
         self.0
     }
 }
+
+#[cfg(test)]
+#[path = "record_directory_tests.rs"]
+mod tests;

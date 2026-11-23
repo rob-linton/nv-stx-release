@@ -665,9 +665,11 @@ fn fence_check(mem: &Mem, s: &MetadataScope, r: u8, g: u64) -> Result<(), MdErro
     })
 }
 
-/// A created and validated restore `r` in namespace [`A`].
+/// A created and validated restore `r` in namespace [`A`]. (S4.18 T4-3f-2a) Its plan's estimate is 0, as a plan
+/// without records records it (Q-3: records 0 exactly when stored bytes 0): verification holds the staged records'
+/// Σ `stored_length` to it (I7), and these fixtures stage none.
 fn validated_restore(r: u8) -> (Mem, MetadataScope) {
-    validated_restore_with(r, Some(4096))
+    validated_restore_with(r, Some(0))
 }
 
 /// (S4.18 T4-3f) As [`validated_restore`], its plan recording `estimate` (field 31; `None`: a record written before it).

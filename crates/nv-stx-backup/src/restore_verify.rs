@@ -6,9 +6,13 @@
 //! levels or the first refusal, as a [`StageCode`] (the kernel maps it to the registered code):
 //! - `BAK_SCOPE_MISMATCH`: a value stamped for another tenant or namespace.
 //! - `BAK_SCHEMA_UNSUPPORTED`: a family §3.7.4 does not carry; (ruling Q10) a `0x40`/`0x41` ACL row the fold's
-//!   [`AclParse`] refuses (every one under [`VerifyFold::new`]; CP-019 passes CP-018's parse, S4.18 T4-3f), or a staged data
-//!   record (a `0x20`/`0x22`/`0x26` row, grouped or not, or an Object version that is not inline) until T4-3f-2's
-//!   record staging; more rows than [`MAX_VERIFY_ROWS`] or buckets than [`MAX_RESTORED_LEVELS`].
+//!   [`AclParse`] refuses (every one under [`VerifyFold::new`]; CP-019 passes CP-018's parse, S4.18 T4-3f), or a staged
+//!   SupersedingEnvelope `0x26` row (T4-3f-2c); more rows than [`MAX_VERIFY_ROWS`] or buckets than
+//!   [`MAX_RESTORED_LEVELS`].
+//! - (S4.18 T4-3f-2a) `BAK_REPOSITORY_INTEGRITY` also for the record invariants: a staged `0x22` with no placement, a
+//!   coverage or a stripe, or staged twice; I5 a non-inline version whose manifest pages are not all staged or whose
+//!   root page is not the one its root digest names; I6 a page naming a record that is not staged; I7 staged
+//!   Σ `stored_length` other than the restore record's field 31 ([`VerifyFold::with_stored_bytes`]).
 //! - `BAK_REPOSITORY_INTEGRITY`: rows out of key order, a row count that is not the record's `staged_rows`, a fact that
 //!   is not its family's, a group tuple SEAM-03's registry refuses, and the bucket/key/version invariants I1-I4 (the
 //!   plan, nv-stx5's rulings of 23 November 2026): I1 a version's key generation is its body's (CP-019 decodes the body,
@@ -48,8 +52,20 @@ pub const MAX_RESTORED_LEVELS: usize = 1_024;
 const VERSION_TAG: &[u8] = b"nv-stx restore-verify version v1";
 /// Domain tag of a key identity.
 const KEY_TAG: &[u8] = b"nv-stx restore-verify key v1";
-/// Families of staged data records (ManifestPage, RecordDirectory, SupersedingEnvelope): T4-3f-2's (ruling Q10).
-const DATA_RECORD_FAMILIES: [u8; 3] = [0x20, 0x22, 0x26];
+/// Families of staged data records verification still refuses: SupersedingEnvelope, until its codec exists (T4-3f-2c).
+/// (T4-3f-2a) ManifestPage `0x20` and RecordDirectory `0x22` rows are folded ([`Fact::Page`], [`Fact::Record`]).
+const DATA_RECORD_FAMILIES: [u8; 1] = [0x26];
+
+/// (S4.18 T4-3f-2a) The SEAM-03 `ManifestRootRef` of a non-inline Object version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ManifestRoot {
+    /// `manifest_id`.
+    pub manifest_id: [u8; 16],
+    /// `page_count` (≥ 1).
+    pub page_count: u32,
+    /// `root_digest`: SHA-256 of the root page's bytes (SEAM-04 `verify_root`).
+    pub root_digest: [u8; 32],
+}
 
 /// An object version's entry kind (SEAM-03 `EntryKind`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,7 +77,7 @@ pub enum EntryKind {
 }
 
 /// What the caller decoded from one staged row (its key tuple and body).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Fact<'a> {
     /// A row of any other family: only its ownership and coverage are checked.
     Plain,
@@ -104,6 +120,39 @@ pub enum Fact<'a> {
         logical_length: u64,
         /// Whether an Object carries its bytes inline (no manifest root).
         inline: bool,
+        /// (S4.18 T4-3f-2a) The body's manifest root, present exactly for a non-inline Object (SEAM-03 B4).
+        manifest_root: Option<ManifestRoot>,
+    },
+    /// (S4.18 T4-3f-2a) RecordDirectory `0x22`, a staged record's filled row.
+    Record {
+        /// The group's bucket, when the row is grouped (ObjectGroup `0xE7`).
+        bucket: Option<[u8; 16]>,
+        /// The key's record ID (the body's, R9).
+        record_id: [u8; 16],
+        /// The body's `stored_length`.
+        stored_length: u64,
+        /// The body's placement count.
+        placements: usize,
+        /// Whether the body carries a coverage (field 16).
+        coverage_set: bool,
+        /// Whether the body carries a stripe reference.
+        stripe_set: bool,
+    },
+    /// (S4.18 T4-3f-2a) ManifestPage `0x20`: a SEAM-04 page the caller decoded (`decode_manifest_page`, plaintext
+    /// policy) and found to be the page its key names, of the restore's tenant and namespace.
+    Page {
+        /// The group's bucket, when the row is grouped (ObjectGroup `0xE7`).
+        bucket: Option<[u8; 16]>,
+        /// The key's `manifest_id`.
+        manifest_id: [u8; 16],
+        /// The key's page number.
+        page: u32,
+        /// The page's root flag.
+        root: bool,
+        /// SHA-256 of the page bytes (the digest SEAM-04 `verify_root` compares with `root_digest`).
+        sha256: [u8; 32],
+        /// The record IDs its leaf entries name (empty for an interior page).
+        records: Vec<[u8; 16]>,
     },
     /// ObjectVersionOrder `0x19`: the version its body names.
     Order {
@@ -208,6 +257,14 @@ fn key_id(bucket: &[u8; 16], key: &[u8]) -> [u8; 32] {
 /// Whether `fact` is the shape rows of record family `family` decode to; `grouped` when the row's key is an ObjectGroup
 /// `0xE7` one (every grouped row names its group's bucket).
 fn fact_of_family(family: u8, grouped: bool, fact: &Fact<'_>) -> bool {
+    // (S4.18 T4-3f-2a) a page or record names its group's bucket exactly when its row is grouped
+    match (family, fact) {
+        (0x20, Fact::Page { bucket, .. }) | (0x22, Fact::Record { bucket, .. }) => {
+            return bucket.is_some() == grouped;
+        }
+        (0x20 | 0x22, _) => return false,
+        _ => {}
+    }
     if grouped {
         return matches!(
             (family, fact),
@@ -231,6 +288,14 @@ fn fact_of_family(family: u8, grouped: bool, fact: &Fact<'_>) -> bool {
         family,
         0x02 | 0x03 | 0x10 | 0x11 | 0x14 | 0x15 | 0x17 | 0x19 | 0x40 | 0x41
     ) && *fact == Fact::Plain)
+}
+
+/// (S4.18 T4-3f-2a) One staged manifest page as the fold keeps it: its root flag, digest and named records.
+#[derive(Debug)]
+struct StagedPage {
+    root: bool,
+    sha256: [u8; 32],
+    records: Vec<[u8; 16]>,
 }
 
 /// The fold of one restore's staged rows (module docs).
@@ -263,6 +328,14 @@ pub struct VerifyFold {
     folders: Vec<([u8; 16], u64)>,
     /// (S4.18 T4-3f) Staged descriptors and their generations.
     descriptors: BTreeMap<[u8; 16], u64>,
+    /// (S4.18 T4-3f-2a) The record's field 31 (`reserve_estimate`): Σ `stored_length` the staged records must sum to.
+    expected_stored: u64,
+    /// (S4.18 T4-3f-2a) Staged records' stored lengths.
+    records: BTreeMap<[u8; 16], u64>,
+    /// (S4.18 T4-3f-2a) Staged manifest pages by (`manifest_id`, page).
+    pages: BTreeMap<([u8; 16], u32), StagedPage>,
+    /// (S4.18 T4-3f-2a) Non-inline versions' manifest roots, checked at the end (I5).
+    roots: Vec<ManifestRoot>,
 }
 
 impl VerifyFold {
@@ -314,7 +387,20 @@ impl VerifyFold {
             acl,
             folders: Vec::new(),
             descriptors: BTreeMap::new(),
+            expected_stored: 0,
+            records: BTreeMap::new(),
+            pages: BTreeMap::new(),
+            roots: Vec::new(),
         })
+    }
+
+    /// (S4.18 T4-3f-2a, I7) The fold, holding the staged records' Σ `stored_length` to `bytes`, the restore record's
+    /// field 31 (`reserve_estimate`, the signed inventory's `stored_bytes`). Without it the fold expects 0: a restore
+    /// that staged a record is refused, never verified against no estimate.
+    #[must_use]
+    pub fn with_stored_bytes(mut self, bytes: u64) -> Self {
+        self.expected_stored = bytes;
+        self
     }
 
     /// Folds the next staged row: `family`, the key's `tuple` after the family byte, the stored `value`, and `decode`,
@@ -354,7 +440,7 @@ impl VerifyFold {
             self.acl
                 .check(record, tuple, value, &self.tenant, &self.namespace)?;
         }
-        // SEAM-24 INV-BAK-12: (ruling Q10) data records wait for T4-3f-2's record staging, grouped or not
+        // SEAM-24 INV-BAK-12: (ruling Q10; T4-3f-2a) a superseding envelope waits for T4-3f-2c, grouped or not
         if DATA_RECORD_FAMILIES.contains(&record) {
             return Err(StageCode::SchemaUnsupported);
         }
@@ -417,14 +503,18 @@ impl VerifyFold {
                 version_seq,
                 logical_length,
                 inline,
+                manifest_root,
             } => {
                 // SEAM-24 INV-BAK-26: I1, the version a key names is the body's own
                 if generation != body_generation {
                     return Err(StageCode::Integrity);
                 }
-                // SEAM-24 INV-BAK-12: (ruling Q10) an Object whose bytes are records waits for T4-3f
-                if kind == EntryKind::Object && !inline {
-                    return Err(StageCode::SchemaUnsupported);
+                // SEAM-24 INV-BAK-29: (T4-3f-2a) an Object whose bytes are records names its manifest, checked at the
+                // end against the staged pages (I5); an inline one or a delete marker names none
+                match (kind == EntryKind::Object && !inline, manifest_root) {
+                    (true, Some(root)) => self.roots.push(root),
+                    (false, None) => {}
+                    _ => return Err(StageCode::Integrity),
                 }
                 // SEAM-24 INV-BAK-26: I3, no version is above its head's last sequence (checked at the end)
                 let seq = self.seqs.entry(key_id(&bucket, key)).or_insert(0);
@@ -482,6 +572,83 @@ impl VerifyFold {
             } => {
                 self.descriptors.insert(descriptor_id, generation);
             }
+            Fact::Record {
+                bucket,
+                record_id,
+                stored_length,
+                placements,
+                coverage_set,
+                stripe_set,
+            } => {
+                if let Some(b) = bucket {
+                    self.bucket_known(&b)?;
+                }
+                // SEAM-24 INV-BAK-29: (T4-3f-2a) a staged record is a filled row: placed, coverage none (unknown until
+                // the destination proves its own), never striped, never empty, and staged once
+                if placements == 0 || coverage_set || stripe_set || stored_length == 0 {
+                    return Err(StageCode::Integrity);
+                }
+                if self.records.insert(record_id, stored_length).is_some() {
+                    return Err(StageCode::Integrity);
+                }
+            }
+            Fact::Page {
+                bucket,
+                manifest_id,
+                page,
+                root,
+                sha256,
+                records,
+            } => {
+                if let Some(b) = bucket {
+                    self.bucket_known(&b)?;
+                }
+                let staged = StagedPage {
+                    root,
+                    sha256,
+                    records,
+                };
+                if self.pages.insert((manifest_id, page), staged).is_some() {
+                    return Err(StageCode::Integrity);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// (S4.18 T4-3f-2a) I5-I7 once every row is in (grouped pages and records sort apart from their versions).
+    fn check_records(&self) -> Result<(), StageCode> {
+        // SEAM-24 INV-BAK-26: I5, every non-inline version's pages are all staged and its root page is the one its
+        // root digest names (SEAM-04 verify_root: the digest, then the root flag)
+        for r in &self.roots {
+            for page in 0..r.page_count {
+                let p = self
+                    .pages
+                    .get(&(r.manifest_id, page))
+                    .ok_or(StageCode::Integrity)?;
+                if page == 0 && (!p.root || p.sha256 != r.root_digest) {
+                    return Err(StageCode::Integrity);
+                }
+            }
+        }
+        // SEAM-24 INV-BAK-29: I6, every record a staged page names is a staged record
+        if self
+            .pages
+            .values()
+            .flat_map(|p| p.records.iter())
+            .any(|rid| !self.records.contains_key(rid))
+        {
+            return Err(StageCode::Integrity);
+        }
+        // SEAM-21 INV-ADM-01: I7, the staged records sum to the start's reservation (field 31): every record of the
+        // signed inventory was staged, each checked against its entry, so an equal sum is the same set
+        let staged = self
+            .records
+            .values()
+            .try_fold(0u64, |a, n| a.checked_add(*n))
+            .ok_or(StageCode::Integrity)?;
+        if staged != self.expected_stored {
+            return Err(StageCode::Integrity);
         }
         Ok(())
     }
@@ -528,6 +695,7 @@ impl VerifyFold {
         if self.descriptors.keys().any(|id| !named.contains(id)) {
             return Err(StageCode::Integrity);
         }
+        self.check_records()?;
         Ok(Verified {
             rows: self.rows,
             levels: self

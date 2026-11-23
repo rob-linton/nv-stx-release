@@ -70,6 +70,7 @@ fn version(b: [u8; 16], key: &'static [u8], g: [u8; 16], kind: EntryKind, seq: u
             version_seq: seq,
             logical_length: len,
             inline: kind == EntryKind::Object,
+            manifest_root: None,
         },
     )
 }
@@ -131,7 +132,7 @@ fn run_counted(rows: &[R], expected: u64) -> Result<Verified, StageCode> {
         expected,
     )?;
     for (family, t, v, fact) in rows {
-        f.push_row(*family, t, v, || Ok(*fact))?;
+        f.push_row(*family, t, v, || Ok(fact.clone()))?;
     }
     f.finish()
 }
@@ -377,9 +378,10 @@ fn ct_bak_28_t43f_deny_grouped_rows() {
             own(family),
             Fact::Grouped { bucket: B1 },
         ));
+        // (S4.18 T4-3f-2a item 7) a grouped page or record is folded only with its own fact (Page, Record)
         assert_eq!(
             run(&sorted(rows)),
-            Err(StageCode::SchemaUnsupported),
+            Err(StageCode::Integrity),
             "{family:#04x}"
         );
     }
@@ -455,7 +457,7 @@ fn run_acl(mut rows: Vec<R>) -> Result<Verified, StageCode> {
         &PassAcl,
     )?;
     for (family, t, v, fact) in &rows {
-        f.push_row(*family, t, v, || Ok(*fact))?;
+        f.push_row(*family, t, v, || Ok(fact.clone()))?;
     }
     f.finish()
 }
@@ -507,21 +509,211 @@ fn ct_bak_28_t43f_deny_acl_pairs() {
     }
 }
 
+/// (S4.18 T4-3b ruling Q10, narrowed by T4-3f-2a item 7) a SupersedingEnvelope `0x26` row stays unsupported; a `0x20`
+/// or `0x22` row is folded only with its own fact, and a non-inline version without its manifest root is refused.
 #[test]
 fn ct_bak_28_t43b_deny_data_record_rows_and_manifest_root_q10() {
-    for family in [0x20, 0x22, 0x26] {
+    let rows = vec![(0x26, [7u8; 16].to_vec(), own(0x26), Fact::Plain)];
+    assert_eq!(run(&rows), Err(StageCode::SchemaUnsupported));
+    for family in [0x20, 0x22] {
         let rows = vec![(family, [7u8; 16].to_vec(), own(family), Fact::Plain)];
-        assert_eq!(
-            run(&rows),
-            Err(StageCode::SchemaUnsupported),
-            "{family:#04x}"
-        );
+        assert_eq!(run(&rows), Err(StageCode::Integrity), "{family:#04x}");
     }
     let mut v = version(B1, b"k", G1, EntryKind::Object, 1, 1 << 20);
     if let Fact::Version { inline, .. } = &mut v.3 {
         *inline = false;
     }
-    assert_eq!(run(&[bucket(B1), v]), Err(StageCode::SchemaUnsupported));
+    assert_eq!(run(&[bucket(B1), v]), Err(StageCode::Integrity));
+}
+
+const M1: [u8; 16] = [0x3A; 16];
+const RID1: [u8; 16] = [0x41; 16];
+const RID2: [u8; 16] = [0x42; 16];
+
+fn record_row(rid: [u8; 16], stored: u64) -> R {
+    (
+        0x22,
+        rid.to_vec(),
+        own(0x22),
+        Fact::Record {
+            bucket: None,
+            record_id: rid,
+            stored_length: stored,
+            placements: 1,
+            coverage_set: false,
+            stripe_set: false,
+        },
+    )
+}
+
+fn page_row(page: u32, root: bool, records: Vec<[u8; 16]>) -> R {
+    (
+        0x20,
+        tuple(&[&M1, &page.to_be_bytes()]),
+        own(0x20),
+        Fact::Page {
+            bucket: None,
+            manifest_id: M1,
+            page,
+            root,
+            sha256: [0x70 + u8::try_from(page).unwrap(); 32],
+            records,
+        },
+    )
+}
+
+/// A non-inline Object version of key "big" in B1 whose two-page manifest M1 names RID1 and RID2.
+fn big_version() -> R {
+    let mut v = version(B1, b"big", G1, EntryKind::Object, 1, 2 << 20);
+    if let Fact::Version {
+        inline,
+        manifest_root,
+        ..
+    } = &mut v.3
+    {
+        *inline = false;
+        *manifest_root = Some(ManifestRoot {
+            manifest_id: M1,
+            page_count: 2,
+            root_digest: [0x70; 32],
+        });
+    }
+    v
+}
+
+/// The rows of a namespace holding one non-inline object: bucket, head, version, its two pages and its two records.
+fn with_records() -> Vec<R> {
+    vec![
+        bucket(B1),
+        head(B1, b"big", Some((G1, EntryKind::Object)), 1),
+        big_version(),
+        page_row(0, true, vec![RID1]),
+        page_row(1, false, vec![RID2]),
+        record_row(RID1, 1 << 20),
+        record_row(RID2, 1 << 20),
+    ]
+}
+
+fn run_stored(mut rows: Vec<R>, stored: u64) -> Result<Verified, StageCode> {
+    rows.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    let mut f = VerifyFold::new(
+        TenantId::from_bytes(T).unwrap(),
+        NamespaceId::from_bytes(N).unwrap(),
+        u64::try_from(rows.len()).unwrap(),
+    )?
+    .with_stored_bytes(stored);
+    for (family, t, v, fact) in &rows {
+        f.push_row(*family, t, v, || Ok(fact.clone()))?;
+    }
+    f.finish()
+}
+
+/// S4.18 T4-3f-2a ALLOW (item 7): a non-inline object with its pages, its placed records and Σ == field 31 verifies.
+#[test]
+fn ct_bak_28_t43f2_allow_non_inline_object_with_pages_and_records() {
+    let v = run_stored(with_records(), 2 << 20).unwrap();
+    assert_eq!(v.rows, 7);
+    assert_eq!(v.logical_total_bytes(), 2 << 20);
+}
+
+/// S4.18 T4-3f-2a DENY (item 7): each record invariant broken is BAK_REPOSITORY_INTEGRITY; a 0x26 stays unsupported.
+#[test]
+fn ct_bak_28_t43f2_deny_record_invariants() {
+    let set = |i: usize, f: &dyn Fn(&mut Fact<'static>)| {
+        let mut rows = with_records();
+        f(&mut rows[i].3);
+        rows
+    };
+    let record = |f: fn(&mut usize, &mut bool, &mut bool)| {
+        move |fact: &mut Fact<'static>| {
+            if let Fact::Record {
+                placements,
+                coverage_set,
+                stripe_set,
+                ..
+            } = fact
+            {
+                f(placements, coverage_set, stripe_set);
+            }
+        }
+    };
+    let cases: Vec<(&str, Vec<R>)> = vec![
+        ("0 placements", set(5, &record(|p, _, _| *p = 0))),
+        ("coverage set", set(5, &record(|_, c, _| *c = true))),
+        ("stripe set", set(5, &record(|_, _, s| *s = true))),
+        ("duplicate rid", {
+            let mut rows = with_records();
+            let mut dup = record_row(RID1, 1 << 20);
+            if let Fact::Record { bucket, .. } = &mut dup.3 {
+                *bucket = Some(B1);
+            }
+            dup.0 = 0xE7;
+            let mut k =
+                nv_stx_metadata::key::KeyBuf::object_group(&T, &N, &B1, b"big", 0x22).unwrap();
+            k.id(&RID1).unwrap();
+            dup.1 = k.finish().unwrap()[35..].to_vec();
+            rows.push(dup);
+            rows
+        }),
+        ("page naming an unstaged rid", {
+            let mut rows = with_records();
+            rows.remove(6);
+            rows
+        }),
+        ("missing page", {
+            let mut rows = with_records();
+            rows.remove(4);
+            rows
+        }),
+        (
+            "bad root digest",
+            set(3, &|f| {
+                if let Fact::Page { sha256, .. } = f {
+                    sha256[0] ^= 1;
+                }
+            }),
+        ),
+        (
+            "page 0 not a root",
+            set(3, &|f| {
+                if let Fact::Page { root, .. } = f {
+                    *root = false;
+                }
+            }),
+        ),
+    ];
+    for (what, rows) in cases {
+        let stored = if what == "page naming an unstaged rid" {
+            1 << 20
+        } else {
+            2 << 20
+        };
+        assert_eq!(
+            run_stored(rows, stored),
+            Err(StageCode::Integrity),
+            "{what}"
+        );
+    }
+    // a 0x26 row among them stays unsupported
+    let mut rows = with_records();
+    rows.push((0x26, RID1.to_vec(), own(0x26), Fact::Plain));
+    assert_eq!(run_stored(rows, 2 << 20), Err(StageCode::SchemaUnsupported));
+}
+
+/// S4.18 T4-3f-2a DENY (item 7, I7; nv-stx8's SEAM-21 condition): staged Σ `stored_length` other than field 31 is
+/// refused, including a fold given no estimate; ALLOW: equal.
+#[test]
+fn ct_bak_28_t43f2_deny_stored_sum_other_than_field_31() {
+    assert_eq!(
+        run_stored(with_records(), (2 << 20) + 1),
+        Err(StageCode::Integrity)
+    );
+    assert_eq!(
+        run_stored(with_records(), (2 << 20) - 1),
+        Err(StageCode::Integrity)
+    );
+    assert_eq!(run_stored(with_records(), 0), Err(StageCode::Integrity));
+    assert!(run_stored(with_records(), 2 << 20).is_ok());
 }
 
 #[test]

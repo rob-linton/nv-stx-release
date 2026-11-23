@@ -193,7 +193,7 @@ pub struct PlanRefusal {
 }
 
 impl PlanRefusal {
-    fn integrity(reason: &'static str, object: Option<RepositoryObject>) -> Self {
+    pub(crate) fn integrity(reason: &'static str, object: Option<RepositoryObject>) -> Self {
         Self {
             code: PlanCode::RepositoryIntegrity,
             reason,
@@ -211,7 +211,7 @@ impl PlanRefusal {
         }
     }
 
-    fn unsupported(object: Option<RepositoryObject>, unsupported: Vec<String>) -> Self {
+    pub(crate) fn unsupported(object: Option<RepositoryObject>, unsupported: Vec<String>) -> Self {
         Self {
             code: PlanCode::SchemaUnsupported,
             reason: "the checkpoint uses formats or features this release does not restore",
@@ -345,6 +345,25 @@ pub fn read_seal(
 /// [`PlanRefusal`] with [`PlanCode::RepositoryIntegrity`], [`PlanCode::ScopeMismatch`] or
 /// [`PlanCode::SchemaUnsupported`].
 pub fn check_plan(input: PlanInput<'_>) -> Result<Plan, PlanRefusal> {
+    checked_plan(input).map(|(plan, _)| plan)
+}
+
+/// (S4.18 T4-3f-2a) [`check_plan`], then the record plan of the verified manifest's inventory
+/// ([`crate::restore_records::record_plan`]): its commitment and the inventory parts staging reads, each at exactly
+/// [`verify::inventory_part_key`].
+///
+/// # Errors
+/// [`check_plan`]'s refusals, then [`PlanCode::RepositoryIntegrity`] for an inventory part entry that breaks a rule.
+pub fn check_record_plan(
+    input: PlanInput<'_>,
+) -> Result<(Plan, crate::restore_records::RecordPlan), PlanRefusal> {
+    let (plan, m) = checked_plan(input)?;
+    let records = crate::restore_records::record_plan(&plan, m.inventory.as_ref())?;
+    Ok((plan, records))
+}
+
+/// [`check_plan`] with the verified manifest body.
+fn checked_plan(input: PlanInput<'_>) -> Result<(Plan, crate::wire::Manifest), PlanRefusal> {
     let PlanInput {
         seq,
         seal,
@@ -436,11 +455,14 @@ pub fn check_plan(input: PlanInput<'_>) -> Result<Plan, PlanRefusal> {
     if !m.key_dependencies.is_empty() {
         unsupported.push(format!("key dependencies ({})", m.key_dependencies.len()));
     }
-    // SEAM-24 INV-BAK-29: (S4.18 T4-3b, ruling Q10) data records are restored only with T4-3f-2's record staging, so
-    // a checkpoint whose inventory lists any is refused before anything is staged, never staged without them
-    if let Some(records) = m.inventory.as_ref().map(|i| i.records).filter(|r| *r > 0) {
-        unsupported.push(format!("inventory records ({records})"));
-    }
+    // SEAM-24 INV-BAK-29: (S4.18 T4-3b, ruling Q10; T4-3f-2a) data records are restored only once record staging
+    // writes their bytes, so until then a checkpoint whose inventory lists any is refused before anything is staged
+    unsupported.extend(crate::restore_records::v4_record_items(
+        m.inventory.as_ref(),
+        m.key_dependencies.len(),
+        m.envelopes.as_ref(),
+        crate::restore_records::RECORD_STAGING,
+    ));
     // SEAM-24 INV-BAK-09: a family outside the §3.7.4 table is unsupported, never restored (CT-BAK-46)
     for f in &m.families {
         if !u8::try_from(*f).is_ok_and(families::in_snapshot) {
@@ -450,7 +472,7 @@ pub fn check_plan(input: PlanInput<'_>) -> Result<Plan, PlanRefusal> {
     if !unsupported.is_empty() {
         return Err(PlanRefusal::unsupported(None, unsupported));
     }
-    Ok(Plan {
+    let plan = Plan {
         seq,
         checkpoint_id: sealed.checkpoint,
         manifest_digest: sealed.manifest_digest,
@@ -458,7 +480,8 @@ pub fn check_plan(input: PlanInput<'_>) -> Result<Plan, PlanRefusal> {
         profile_version: m.profile_version,
         key_dependencies: u32::try_from(m.key_dependencies.len()).unwrap_or(u32::MAX),
         stored_bytes,
-    })
+    };
+    Ok((plan, m))
 }
 
 /// The §6.1 code a validation refusal raises (S4.18 T4-2; §3.14.3 V3, V5 and V6).

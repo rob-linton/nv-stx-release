@@ -37,8 +37,11 @@ use core::num::NonZeroU64;
 use nv_stx_auth::windows::SecurityDescriptor;
 use nv_stx_backup::restore::StageFence;
 use nv_stx_backup::restore_stage::{AclParse, StageCode};
-use nv_stx_backup::restore_verify::{EntryKind, Fact, RestoredLevel, Verified, VerifyFold};
+use nv_stx_backup::restore_verify::{
+    EntryKind, Fact, ManifestRoot, RestoredLevel, Verified, VerifyFold,
+};
 use nv_stx_errors::{Deadline, adm, md};
+use nv_stx_format::manifest::{AuthTagPolicy, Entries, decode_manifest_page};
 use nv_stx_metadata::authority::{
     GuardedTxn, MAX_SCAN_READ, MdError, MetadataAuthority, MetadataScope, OutboxEventDraft,
     OutboxPosition, RestoreRecordKey, TxnOptions,
@@ -52,7 +55,9 @@ use nv_stx_metadata::records::publication::{
     self as publication, Body as _, ObjectHead, ObjectVersion, ObjectVersionOrder, decode_body,
     decode_object_head,
 };
+use nv_stx_metadata::records::record_directory::{MANIFEST_PAGE_SCHEMA_ID, RecordDirectoryEntry};
 use nv_stx_metadata::records::restore::{RestoreRecord, RestoreRecordState, RestoredLevelBody};
+use nv_stx_metadata::value::FLAG_EXTERNAL_BODY;
 use nv_stx_types::id::{BackupPolicyId, NamespaceId, RestoreId, TenantId};
 
 use crate::count_versions::within;
@@ -184,7 +189,7 @@ fn fact_of<'a>(key: &'a [u8], value: &[u8]) -> Result<Fact<'a>, StageCode> {
     let (h, mut r) = read_header(key).map_err(|_| StageCode::Integrity)?;
     let id = |r: &mut KeyReader<'a>| r.id().map_err(|_| StageCode::Integrity);
     if h.family == FAMILY_OBJECT_GROUP {
-        return grouped_fact(h.record_family, &v, r);
+        return grouped_fact(h.record_family, &v, &h, r);
     }
     let fact = match h.family {
         0x02 => {
@@ -227,17 +232,11 @@ fn fact_of<'a>(key: &'a [u8], value: &[u8]) -> Result<Fact<'a>, StageCode> {
             let key = esc_span(&mut r)?;
             let generation = id(&mut r)?;
             let ver: ObjectVersion = body(&v)?;
-            Fact::Version {
-                bucket,
-                key,
-                generation,
-                body_generation: id16(&ver.generation)?,
-                kind: kind_of(ver.kind)?,
-                version_seq: ver.version_seq,
-                logical_length: ver.logical_length,
-                inline: !ver.inline_payload.is_empty(),
-            }
+            version_fact(bucket, key, generation, &ver)?
         }
+        // (S4.18 T4-3f-2a) a staged data record's filled row and a manifest page, top level
+        0x20 => page_fact(None, &mut r, &v, &h)?,
+        0x22 => record_fact(None, &mut r, &v)?,
         0x19 => {
             let bucket = id(&mut r)?;
             let key = esc_span(&mut r)?;
@@ -333,11 +332,107 @@ impl AclParse for Cp018Acl {
     }
 }
 
+/// The fact of an ObjectVersion body under a key naming `bucket`, `key` and `generation`; (S4.18 T4-3f-2a) with the
+/// manifest root a non-inline Object names.
+fn version_fact<'a>(
+    bucket: [u8; 16],
+    key: &'a [u8],
+    generation: [u8; 16],
+    ver: &ObjectVersion,
+) -> Result<Fact<'a>, StageCode> {
+    let manifest_root = match &ver.manifest_root {
+        None => None,
+        Some(m) => Some(ManifestRoot {
+            manifest_id: id16(&m.manifest_id)?,
+            page_count: m.page_count,
+            root_digest: <[u8; 32]>::try_from(m.root_digest.as_slice())
+                .map_err(|_| StageCode::Integrity)?,
+        }),
+    };
+    Ok(Fact::Version {
+        bucket,
+        key,
+        generation,
+        body_generation: id16(&ver.generation)?,
+        kind: kind_of(ver.kind)?,
+        version_seq: ver.version_seq,
+        logical_length: ver.logical_length,
+        inline: !ver.inline_payload.is_empty(),
+        manifest_root,
+    })
+}
+
+/// (S4.18 T4-3f-2a) The fact of a staged ManifestPage `0x20` row: `r` stands at its `manifest_id ‖ page`; the inline
+/// body is the SEAM-04 page, decoded under the plaintext policy (`decode_manifest_page`: structure, bounds, CRC), which
+/// must be the page its key names and belong to the key's tenant and namespace (SEAM-04 INV-PF-06).
+fn page_fact<'a>(
+    bucket: Option<[u8; 16]>,
+    r: &mut KeyReader<'_>,
+    v: &nv_stx_metadata::value::Value,
+    h: &nv_stx_metadata::key::KeyHeader,
+) -> Result<Fact<'a>, StageCode> {
+    let manifest_id = r.id().map_err(|_| StageCode::Integrity)?;
+    let page = r.u32().map_err(|_| StageCode::Integrity)?;
+    // SEAM-24 INV-BAK-08: a page whose body is not inline, or that carries an auth tag, waits for its key path
+    if v.header.schema_id != MANIFEST_PAGE_SCHEMA_ID || v.header.flags & FLAG_EXTERNAL_BODY != 0 {
+        return Err(StageCode::SchemaUnsupported);
+    }
+    let p =
+        decode_manifest_page(&v.body, AuthTagPolicy::Absent).map_err(|_| StageCode::Integrity)?;
+    if p.manifest_id != manifest_id || p.page_number != page {
+        return Err(StageCode::Integrity);
+    }
+    // SEAM-04 INV-PF-06: every page of a restored manifest is the restore's own tenant's and namespace's
+    if Some(p.tenant_id) != h.tenant || Some(p.namespace_id) != h.namespace {
+        return Err(StageCode::ScopeMismatch);
+    }
+    let records = match &p.entries {
+        Entries::Leaf(es) => es.iter().map(|e| e.record_id).collect(),
+        Entries::Interior(_) => Vec::new(),
+        // SEAM-24 INV-BAK-12: an assembly (multipart) manifest is not restored by T4-3f-2a
+        Entries::Part(_) => return Err(StageCode::SchemaUnsupported),
+    };
+    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &v.body);
+    let sha256 = <[u8; 32]>::try_from(d.as_ref()).map_err(|_| StageCode::Integrity)?;
+    Ok(Fact::Page {
+        bucket,
+        manifest_id,
+        page,
+        root: p.root,
+        sha256,
+        records,
+    })
+}
+
+/// (S4.18 T4-3f-2a) The fact of a staged RecordDirectory `0x22` row: `r` stands at its `record_id`; the body is the
+/// stored-row decode (R11 included), so a row with no placement is refused here already.
+fn record_fact<'a>(
+    bucket: Option<[u8; 16]>,
+    r: &mut KeyReader<'_>,
+    v: &nv_stx_metadata::value::Value,
+) -> Result<Fact<'a>, StageCode> {
+    let record_id = r.id().map_err(|_| StageCode::Integrity)?;
+    let e: RecordDirectoryEntry = body(v)?;
+    // SEAM-03 INV-MD-38: R9, the record a key names is its body's own
+    if e.record_id.as_slice() != record_id.as_slice() {
+        return Err(StageCode::Integrity);
+    }
+    Ok(Fact::Record {
+        bucket,
+        record_id,
+        stored_length: e.stored_length,
+        placements: e.placements.len(),
+        coverage_set: e.coverage.is_some(),
+        stripe_set: e.stripe.is_some(),
+    })
+}
+
 /// (S4.18 T4-3f) The fact of a staged row under an ObjectGroup `0xE7` key (D37 K-6): `r` stands at `bucket_id`, then
 /// `esc(key)`, the grouped `family` byte and its tail without bucket and key (SEAM-03 `families::validate_key`).
 fn grouped_fact<'a>(
     family: u8,
     v: &nv_stx_metadata::value::Value,
+    h: &nv_stx_metadata::key::KeyHeader,
     mut r: KeyReader<'a>,
 ) -> Result<Fact<'a>, StageCode> {
     let bucket = r.id().map_err(|_| StageCode::Integrity)?;
@@ -350,17 +445,11 @@ fn grouped_fact<'a>(
         0x11 => {
             let generation = r.id().map_err(|_| StageCode::Integrity)?;
             let ver: ObjectVersion = body(v)?;
-            Fact::Version {
-                bucket,
-                key,
-                generation,
-                body_generation: id16(&ver.generation)?,
-                kind: kind_of(ver.kind)?,
-                version_seq: ver.version_seq,
-                logical_length: ver.logical_length,
-                inline: !ver.inline_payload.is_empty(),
-            }
+            version_fact(bucket, key, generation, &ver)?
         }
+        // (S4.18 T4-3f-2a) a grouped manifest page or data record names its group's bucket
+        0x20 => page_fact(Some(bucket), &mut r, v, h)?,
+        0x22 => record_fact(Some(bucket), &mut r, v)?,
         0x19 => {
             let o: ObjectVersionOrder = body(v)?;
             Fact::Order {
@@ -391,11 +480,12 @@ async fn scan<T: StagingTxn>(
     txn: &mut T,
     t: TenantId,
     n: NamespaceId,
-    expected: u64,
+    (expected, stored): (u64, u64),
     deadline: Deadline,
 ) -> Result<Result<Verified, StageCode>, MdError> {
+    // SEAM-21 INV-ADM-01: (T4-3f-2a, I7) the staged records must sum to the start's reservation (field 31)
     let mut fold = match VerifyFold::with_acl(t, n, expected, &Cp018Acl) {
-        Ok(f) => f,
+        Ok(f) => f.with_stored_bytes(stored),
         Err(c) => return Ok(Err(c)),
     };
     let mut after: Option<Vec<u8>> = None;
@@ -615,7 +705,8 @@ where
     let policy = policy_of(&record)?;
     let plan_digest = <[u8; 32]>::try_from(record.plan_digest.as_slice())
         .map_err(|_| malformed("restore plan_digest is not 32 bytes"))?;
-    let verdict = scan(txn, t, n, record.staged_rows, deadline).await?;
+    let stored = record.reserve_estimate.unwrap_or(0);
+    let verdict = scan(txn, t, n, (record.staged_rows, stored), deadline).await?;
     let at: OutboxPosition;
     let refused = match verdict {
         Ok(v) => {

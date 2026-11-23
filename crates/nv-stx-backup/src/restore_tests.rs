@@ -639,6 +639,20 @@ fn ct_bak_28_t43b_deny_inventory_records_v4() {
         &refused(plan(&repo_of(&op, &m, HOME), &a)),
         &["inventory records (3)"],
     );
+    // (S4.18 T4-3f-2a) the record plan refuses it the same way while record staging is off (item 4 not landed)
+    let r = check_record_plan(input(&repo_of(&op, &m, HOME), &a, HOME)).unwrap_err();
+    assert_unsupported(&r, &["inventory records (3)"]);
+}
+
+/// CT-BAK-28 ALLOW (S4.18 T4-3f-2a): a checkpoint without records plans with an empty record plan.
+#[test]
+fn ct_bak_28_t43f2_allow_record_plan_of_a_checkpoint_without_records() {
+    let op = key();
+    let a = anchor(&op);
+    let repo = repo_of(&op, &manifest(HOME), HOME);
+    let (p, records) = check_record_plan(input(&repo, &a, HOME)).unwrap();
+    assert_eq!(p, plan(&repo, &a).unwrap());
+    assert_eq!(records, crate::restore_records::RecordPlan::default());
 }
 
 /// DENY (S4.18 T4-3f, the SEAM-24 owner's Q-3; replaces T4-3e's D2 interim refusal): an inventory whose records and

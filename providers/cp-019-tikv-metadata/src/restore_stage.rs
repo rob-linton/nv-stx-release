@@ -8,7 +8,9 @@
 //! 1. The batch is checked with no I/O ([`nv_stx_backup::restore_stage::check_batch`]: families §3.7.4 carries, the
 //!    restore's own tenant and namespace in every value's ownership stamp, explicit-none values, a `0x40`/`0x41` row
 //!    only once CP-018's parse passes it ([`crate::restore_verify::Cp018Acl`], ruling Q10, S4.18 T4-3f), at most 255
-//!    rows, keys strictly ascending), and its content digest computed.
+//!    rows, keys strictly ascending), and its content digest computed. (S4.18 T4-3f-2a) A RecordDirectory `0x22` row
+//!    is staged only through [`stage_batch_with_records`], filled with its placements (coverage none); the plain
+//!    [`stage_batch`] refuses a batch holding one (`BAK_REPOSITORY_INTEGRITY`), so no `0x22` row enters `0x31` unplaced.
 //! 2. [`check_stage`] locks the record: `Staging` at the fence's generation and plan digest, else
 //!    `BAK_RESTORE_STATE_CONFLICT`.
 //! 3. The record's cursor admits the batch index ([`StageCursor::admit`]): the next index applies; the last index again
@@ -47,9 +49,14 @@ use nv_stx_metadata::authority::{
     GuardedTxn, MdError, MetadataAuthority, MetadataScope, OutboxEventDraft, OutboxPosition,
     RestoreHeadKey, RestoreRecordKey, ScopePurpose, TxnOptions,
 };
+use nv_stx_metadata::families::validate_key;
 use nv_stx_metadata::key::KeyBuf;
+use nv_stx_metadata::records::publication::encode_body;
+use nv_stx_metadata::records::record_directory::{Placement, snapshot_records};
 use nv_stx_metadata::records::restore::{RestoreHead, RestoreRecord, RestoreRecordState};
+use nv_stx_metadata::value::encode_value;
 use nv_stx_types::id::{BackupPolicyId, NamespaceId, RestoreId, TenantId};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::count_versions::within;
 use crate::restore::{check_stage, conflict, emit_one, fenced, free_head, malformed, policy_of};
@@ -312,19 +319,122 @@ where
     A: MetadataAuthority,
     for<'t> A::Txn<'t>: StagingTxn,
 {
+    stage_batch_inner(store, scope, fence, index, frames, None).await
+}
+
+/// (S4.18 T4-3f-2a, plan item 5) One restored record's placements: the copies the restore wrote under its source
+/// RecordId, as SEAM-05 builds a PUT's from their durability receipts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecordFill {
+    /// The record (a RecordDirectory `0x22` row of the batch).
+    pub record_id: [u8; 16],
+    /// Its placements (1..=8).
+    pub placements: Vec<Placement>,
+}
+
+/// (S4.18 T4-3f-2a, plan item 5) [`stage_batch`] for a batch holding RecordDirectory `0x22` rows: each is staged as
+/// its fill (`RecordDirectoryEntry::fill`: placements from `fills`, coverage and stripe none, every other field and
+/// the value header verbatim). Every `0x22` row must have exactly one fill and every fill must name a `0x22` row of the
+/// batch, else `BAK_REPOSITORY_INTEGRITY` and nothing is written. The batch digest stays the snapshot bytes', so a
+/// re-sent batch with re-written copies is a replay that writes nothing.
+///
+/// # Errors
+/// As [`stage_batch`]; `MD_VALUE_MALFORMED` for a fill that breaks a RecordDirectory rule.
+pub async fn stage_batch_with_records<A>(
+    store: &A,
+    scope: &MetadataScope,
+    fence: &StageFence,
+    index: u32,
+    frames: &[u8],
+    fills: &[RecordFill],
+) -> Result<StageWritten, MdError>
+where
+    A: MetadataAuthority,
+    for<'t> A::Txn<'t>: StagingTxn,
+{
+    stage_batch_inner(store, scope, fence, index, frames, Some(fills)).await
+}
+
+/// The staged value of each `0x22` row of `rows` (by row index): its snapshot body filled from `fills`. With no
+/// `fills` (the plain [`stage_batch`]) a `0x22` row is refused: it never enters `0x31` without placements.
+fn filled_rows(
+    (t, n, rd): (&TenantId, &NamespaceId, &RestoreId),
+    rows: &[snapshot::Row<'_>],
+    fills: Option<&[RecordFill]>,
+) -> Result<BTreeMap<usize, Vec<u8>>, MdError> {
+    let records = snapshot_records(t.as_bytes(), n.as_bytes(), rows).map_err(|e| {
+        tracing::warn!(code = %MdError::from(e).code(), "cp-019: a staging batch's record rows do not decode");
+        stage_error(StageCode::Integrity)
+    })?;
+    let fills = fills.unwrap_or_default();
+    // SEAM-03 INV-MD-38: (T4-3f-2a) a 0x22 row is staged only filled: exactly one fill per row, none for no row
+    let mut by_rid: BTreeMap<[u8; 16], &RecordFill> = BTreeMap::new();
+    for f in fills {
+        if by_rid.insert(f.record_id, f).is_some() {
+            return Err(stage_error(StageCode::Integrity));
+        }
+    }
+    let rids: BTreeSet<[u8; 16]> = records.iter().map(|r| r.record_id).collect();
+    if rids.len() != records.len()
+        || rids.len() != by_rid.len()
+        || rids.iter().any(|r| !by_rid.contains_key(r))
+    {
+        tracing::warn!(
+            records = records.len(),
+            fills = fills.len(),
+            "cp-019: a staging batch whose record rows and fills differ was refused"
+        );
+        return Err(stage_error(StageCode::Integrity));
+    }
+    let mut out = BTreeMap::new();
+    for row in records {
+        let fill = by_rid
+            .get(&row.record_id)
+            .ok_or_else(|| stage_error(StageCode::Integrity))?;
+        let (family, tuple, _) = rows
+            .get(row.index)
+            .copied()
+            .ok_or_else(|| stage_error(StageCode::Integrity))?;
+        let mut key =
+            KeyBuf::staging(t.as_bytes(), n.as_bytes(), rd.as_bytes(), family)?.finish()?;
+        key.extend_from_slice(tuple);
+        let (kh, _) = validate_key(&key)?;
+        // SEAM-24 INV-BAK-29: the source RecordId and header verbatim (ruling Q1); only the placements are this
+        // cluster's, and coverage is none (Q-S24-2)
+        let body = encode_body(&row.entry.fill(fill.placements.clone())?)?;
+        out.insert(row.index, encode_value(&kh, &row.header, &body)?);
+    }
+    Ok(out)
+}
+
+async fn stage_batch_inner<A>(
+    store: &A,
+    scope: &MetadataScope,
+    fence: &StageFence,
+    index: u32,
+    frames: &[u8],
+    fills: Option<&[RecordFill]>,
+) -> Result<StageWritten, MdError>
+where
+    A: MetadataAuthority,
+    for<'t> A::Txn<'t>: StagingTxn,
+{
     let (t, n, rd) = stage_scope(scope, Some(fence))?;
     let rows = snapshot::rows(frames).ok_or_else(|| stage_error(StageCode::Integrity))?;
     // SEAM-24 INV-BAK-07: the batch is judged before anything is read or written; (S4.18 T4-3f) an ACL row passes
     // CP-018's parse first
     check_batch_with(&rows, &t, &n, &Cp018Acl).map_err(stage_error)?;
+    let mut filled = filled_rows((&t, &n, &rd), &rows, fills)?;
     let digest = batch_digest(frames);
     let mut staged = Vec::with_capacity(rows.len());
-    for (family, tuple, value) in &rows {
-        // SEAM-24 INV-BAK-29: the source key's tuple under this restore's own 0x31 header, the value verbatim
+    for (i, (family, tuple, value)) in rows.iter().enumerate() {
+        // SEAM-24 INV-BAK-29: the source key's tuple under this restore's own 0x31 header, the value verbatim (a
+        // 0x22 row's filled, T4-3f-2a)
         let mut key =
             KeyBuf::staging(t.as_bytes(), n.as_bytes(), rd.as_bytes(), *family)?.finish()?;
         key.extend_from_slice(tuple);
-        staged.push((key, value.to_vec()));
+        let value = filled.remove(&i).unwrap_or_else(|| value.to_vec());
+        staged.push((key, value));
     }
     let count = u32::try_from(staged.len()).map_err(|_| stage_error(StageCode::Integrity))?;
     within(scope.deadline())?;

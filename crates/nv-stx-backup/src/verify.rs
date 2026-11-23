@@ -610,6 +610,38 @@ fn sealed_checkpoint(
     })
 }
 
+/// (S4.18 T4-3f-2a) The checks of [`verify_repository_object`] for a part a restore reads under `key`: a container of
+/// `kind` (the kind the key holds), at the key's sequence when it names one, of `scope`, with explicit-none encryption.
+/// Returns its body.
+pub(crate) fn plain_part_body(
+    key: &str,
+    kind: ObjectKind,
+    bytes: &[u8],
+    scope: &RepositoryScope,
+    anchor: &TrustAnchor,
+    crypto: &dyn TrailerCrypto,
+) -> Result<Vec<u8>, ObjectRefused> {
+    let (v, c) = verify_container(bytes, anchor, crypto).map_err(ObjectRefused::Object)?;
+    let (key_kind, seq, _) = key_kind(key).ok_or(ObjectRefused::UnknownKey)?;
+    if key_kind != kind || v.kind != kind {
+        return Err(ObjectRefused::KindMismatch);
+    }
+    if seq.is_some_and(|s| s != v.checkpoint_seq) {
+        return Err(ObjectRefused::SeqMismatch);
+    }
+    // SEAM-24 INV-BAK-07: one namespace per repository; a part of another scope is never read into a restore
+    if v.tenant != scope.tenant || v.namespace != scope.namespace || v.subject != scope.repository {
+        return Err(ObjectRefused::ForeignScope);
+    }
+    // SEAM-24 INV-BAK-09: a part without explicit-none encryption is never read as plaintext
+    if v.encryption_code != container::ENCRYPTION_NONE {
+        return Err(ObjectRefused::Object(Refused::Container(
+            ContainerError::UnknownEncryption(v.encryption_code),
+        )));
+    }
+    Ok(c.body)
+}
+
 #[cfg(test)]
 #[path = "verify_tests.rs"]
 mod tests;

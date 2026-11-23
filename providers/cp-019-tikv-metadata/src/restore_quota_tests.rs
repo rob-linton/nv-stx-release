@@ -144,9 +144,27 @@ fn granted_staged_beside(
         chain = next_chain(&chain, &batch_digest(b));
         staged(&mem, A, R, 1, u32::try_from(i).unwrap(), b).unwrap();
     }
+    // (S4.18 T4-3f-2a, I7) a non-zero estimate is the Σ stored_length of the records the plan lists: one filled record
+    // of `estimate` bytes is staged as batch 2, so verification's I7 holds and the true-up is what these tests judge
+    let (mut batches, mut rows) = (2, 13);
+    if estimate > 0 {
+        let (records, fills) = records::record_batch(&[([0x5A; 16], estimate)]);
+        let b = frames_of(&records);
+        chain = next_chain(&chain, &batch_digest(&b));
+        block_on(crate::restore_stage::stage_batch_with_records(
+            &mem,
+            &sscope(A, R),
+            &fence(R, 1),
+            2,
+            &b,
+            &fills,
+        ))
+        .unwrap();
+        (batches, rows) = (3, 14);
+    }
     let report = CompleteReport {
-        batches: 2,
-        rows: 13,
+        batches,
+        rows,
         chain,
     };
     completed(&mem, R, 1, report, &Mutex::new(Vec::new())).unwrap();
@@ -613,3 +631,7 @@ fn t43e_true_up_reserves_when_the_start_reserved_nothing() {
     assert!(record_of(&mem, &s, R).unwrap().reservation_id.is_empty());
     assert_eq!(reservations(&mem), 0);
 }
+
+// S4.18 T4-3f-2a: record staging fills and the record verification, reusing the staging, verify and quota fixtures
+#[path = "restore_record_tests.rs"]
+mod records;
