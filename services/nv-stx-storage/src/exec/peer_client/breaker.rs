@@ -20,11 +20,14 @@
 //!   decayed value of the open period never re-opens it at once. A probe that fails reopens it.
 //!
 //! The defaults are the design's (H) values; SEAM-18 metrics for them are S5's (an open-breaker count is kept here as a
-//! plain number, [`PeerHealth::open_count`]).
+//! plain number, [`PeerHealth::open_count`]). S5m counts each transition into open, per peer, in the registered
+//! counter `nvstx_io_peer_breaker_opens_total` (`crate::exec::protection_metrics`).
 
 use std::collections::{BTreeMap, VecDeque};
 
 use nv_stx_types::id::NodeId;
+
+use crate::exec::protection_metrics::{self, NodeCounts};
 
 const MIB: f64 = 1024.0 * 1024.0;
 
@@ -134,6 +137,9 @@ pub(crate) struct PeerHealth {
     peers: BTreeMap<NodeId, Peer>,
     /// The coordinator's client-ingest rate per in-flight PUT (bytes per second), when the caller measures it.
     ingest_per_put: Option<f64>,
+    /// (S4.32 S5m) Where each transition into open is counted, per peer: the process's
+    /// `nvstx_io_peer_breaker_opens_total` ([`protection_metrics::PEER_BREAKER_OPEN_COUNTS`]), or a test's own.
+    opens: &'static NodeCounts,
 }
 
 fn median(mut v: Vec<f64>) -> Option<f64> {
@@ -163,7 +169,16 @@ impl PeerHealth {
             tuning,
             peers: BTreeMap::new(),
             ingest_per_put: None,
+            opens: &protection_metrics::PEER_BREAKER_OPEN_COUNTS,
         }
+    }
+
+    /// The same, counting its transitions into open in `opens` instead of the process's counter (a test's isolated
+    /// count).
+    #[cfg(test)]
+    pub(crate) fn counting_in(mut self, opens: &'static NodeCounts) -> Self {
+        self.opens = opens;
+        self
     }
 
     /// The tuning in force.
@@ -343,6 +358,7 @@ impl PeerHealth {
     /// One counted failure of `node` (an error, a timeout, a digest mismatch, or a slow completion or tick).
     pub(crate) fn on_failure(&mut self, node: &NodeId, now_ms: u64) -> Option<Transition> {
         let t = self.tuning;
+        let opens = self.opens;
         let p = self.peers.get_mut(node)?;
         match p.breaker {
             Breaker::Closed => {
@@ -360,6 +376,8 @@ impl PeerHealth {
                         until_ms: now_ms.saturating_add(t.open_ms),
                         period_ms: t.open_ms,
                     };
+                    // S4.32 S5m: one count per transition into open, labelled with the peer
+                    opens.bump(*node);
                     return Some(Transition::Opened);
                 }
                 None
@@ -371,6 +389,8 @@ impl PeerHealth {
                     until_ms: now_ms.saturating_add(period_ms),
                     period_ms,
                 };
+                // S4.32 S5m: one count per transition into open, labelled with the peer
+                opens.bump(*node);
                 Some(Transition::Opened)
             }
             Breaker::Open { .. } => None,

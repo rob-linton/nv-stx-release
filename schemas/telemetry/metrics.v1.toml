@@ -1859,3 +1859,40 @@ basis = "Device-authorization creates refused by a pre-auth budget, and pending 
 key = "budget"
 domain = "enum"
 values = ["source_minute", "source_hour", "node_source_day", "node_source_keys", "node_evicted", "source_pending", "console_evicted"]
+
+# S4.32 S5m (saturation arm 7, DESIGN §6.1: pass = 0 breaker opens and 0 D2 or R writes): the cross-server PUT path's
+# counters, read once after a run from storage's STATUS line, never from log lines. A breaker open is labelled with the
+# PEER's NodeId; a W1-resolved PUT counts once under its DESIGN §3.6 case, R a PUT the W1 pin refused.
+[[metric]]
+name = "nvstx_io_peer_breaker_opens_total"
+type = "counter"
+unit = "count"
+labels = ["node"]
+scope = "sys"
+owner_seam = "SEAM-18"
+source_service = "storage"
+basis = "C4 peer circuit breaker transitions into open (closed to open, half-open to open), per peer node (S4.32 DESIGN §3.7 step 1)"
+
+[[metric]]
+name = "nvstx_io_put_layout_total"
+type = "counter"
+unit = "count"
+labels = ["case"]
+scope = "sys"
+owner_seam = "SEAM-18"
+source_service = "storage"
+basis = "Cross-server PUT placements resolved at the W1 pin, one per PUT, by DESIGN §3.6 case; R is a PUT the pin refused (S4.32 DESIGN §3.6)"
+[[metric.key]]
+key = "case"
+domain = "enum"
+values = ["E6", "E3", "C3", "D2", "U", "local-dev", "R"]
+
+[[metric]]
+name = "nvstx_io_put_slots_replaced_total"
+type = "counter"
+unit = "count"
+labels = []
+scope = "sys"
+owner_seam = "SEAM-18"
+source_service = "storage"
+basis = "Cross-server peer copy slots re-placed once on another peer at the W1 pin, before any byte (S4.32 DESIGN §3.7)"

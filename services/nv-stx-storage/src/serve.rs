@@ -2625,7 +2625,8 @@ async fn start_and_serve(
     }
     // step 8
     // the STATUS line is sent on each readiness change, and again on the next beat after the time part, (WP-D3-17
-    // L2b) the revocation feed's advisories or (S6.24 V3 (c)) the kept-version part change
+    // L2b) the revocation feed's advisories, (S6.24 V3 (c)) the kept-version part or (S4.32 S5m) the cross-server PUT
+    // counters change
     let last_ready = std::sync::Mutex::new(None::<DataReady>);
     let feed_part = || {
         crate::acceptor::advisory_status(
@@ -2661,16 +2662,40 @@ async fn start_and_serve(
         *last = now;
         changed
     };
+    // S4.32 S5m: the cross-server PUT counters (`exec::protection_metrics`), resent on the next beat after any changes
+    #[cfg(feature = "data-path")]
+    let counters_now = crate::exec::protection_metrics::snapshot;
+    #[cfg(feature = "data-path")]
+    let last_counters = std::sync::Mutex::new(counters_now());
+    #[cfg(feature = "data-path")]
+    let counters_changed = || {
+        let now = counters_now();
+        let mut last = last_counters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = *last != now;
+        *last = now;
+        changed
+    };
+    #[cfg(not(feature = "data-path"))]
+    let counters_changed = || false;
     let send_status = |now: &DataReady| {
-        let line = engines::status_text(
-            &format!(
-                "{base}; {}{}{}",
-                time_status.text(),
-                feed_part(),
-                kept_part()
-            ),
-            now,
+        let head = format!(
+            "{base}; {}{}{}",
+            time_status.text(),
+            feed_part(),
+            kept_part()
         );
+        // the counters part takes what the notifier's limit leaves after the rest of the line (folded or left out
+        // when short, never a refused STATUS)
+        #[cfg(feature = "data-path")]
+        let head = {
+            let rest = engines::status_text(&head, now).len();
+            let budget = nv_stx_runtime::notify::MAX_STATUS_BYTES.saturating_sub(rest);
+            let part = counters_now().status_part(budget);
+            format!("{head}{part}")
+        };
+        let line = engines::status_text(&head, now);
         let _ = notifier.status(&line);
     };
     let _hosted = serve_until_stop(
@@ -2687,9 +2712,13 @@ async fn start_and_serve(
         &|| {
             heartbeat.fetch_add(1, Ordering::Relaxed);
             // both are read every beat, so neither change is lost behind the other
-            let (time_moved, feed_moved, kept_moved) =
-                (time_status.take_changed(), feed_changed(), kept_changed());
-            if time_moved || feed_moved || kept_moved {
+            let (time_moved, feed_moved, kept_moved, counters_moved) = (
+                time_status.take_changed(),
+                feed_changed(),
+                kept_changed(),
+                counters_changed(),
+            );
+            if time_moved || feed_moved || kept_moved || counters_moved {
                 let last = last_ready
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
