@@ -10,9 +10,9 @@ use std::time::Instant;
 use argon2::{Algorithm, Argon2, AssociatedData, Params, ParamsBuilder, PasswordHasher, Version};
 use nv_stx_auth::AuthError;
 use nv_stx_auth::local::{
-    CredentialState, LocalAccountAuthenticator, LocalCredentialRecord, LocalCredentialStore,
-    LoginName, PasswordPolicy, PhcString, PolicyError, Recorded, SecretBytes, StoreError, Verified,
-    argon2_computations_on_this_thread,
+    CredentialState, HashPermitPool, LocalAccountAuthenticator, LocalCredentialRecord,
+    LocalCredentialStore, LoginName, PasswordPolicy, PhcString, PolicyError, Recorded, SecretBytes,
+    StoreError, Verified, argon2_computations_on_this_thread,
 };
 use nv_stx_types::generation::CredentialGeneration;
 use nv_stx_types::id::{ClusterId, CredentialId, PrincipalId, RealmId};
@@ -570,9 +570,23 @@ fn fixture() -> (LocalAccountAuthenticator<MemStore>, RealmId, SecretBytes) {
         check_outcome_unknown: AtomicBool::new(false),
         rehash_write_unavailable: AtomicBool::new(false),
     };
-    // the authenticator's policy is one step above the floor in t, so erin's floor verifier is stale
-    let auth =
-        LocalAccountAuthenticator::new(store, PasswordPolicy::new(19_456, 3, 1).unwrap()).unwrap();
+    // the authenticator's policy is one step above the floor in t, so erin's floor verifier is stale.
+    // Its hash permits come from a pool of its own (`HashPermitPool::new()`, the same HASH_PERMITS rule as the
+    // process's pool), not from `HashPermitPool::process()`, which every `LocalAccountAuthenticator::new` in this test
+    // binary shares. The timing tests (the malformed-verifier ratio, the unknown-login ratio and its not-blind check)
+    // time whole `verify` calls, permit wait included; on the shared pool other tests verifying concurrently put their
+    // own hashes into that wait (a red 0.424 on aarch64; with three threads looping verify on the shared pool the
+    // ratio swung 0.78-1.89, and 0.993-1.003 on an own pool), while the product's work ratio measured 0.995-1.009
+    // (frank's dummy and alice's wrong password both ~37.6 ms on aarch64). With its own pool each fixture's timed span is its own verify only, and
+    // `ct_auz_04_at_most_two_hashes_in_flight` counts its own four threads' peak. The process pool's sharing is
+    // CT-AUZ-59's to prove (`ct_auz_59_login_throttle.rs`), and the malformed-stored-verifier test below still
+    // builds with `LocalAccountAuthenticator::new`.
+    let auth = LocalAccountAuthenticator::with_hash_pool(
+        store,
+        PasswordPolicy::new(19_456, 3, 1).unwrap(),
+        Arc::new(HashPermitPool::new()),
+    )
+    .unwrap();
     (auth, realm, pw)
 }
 
