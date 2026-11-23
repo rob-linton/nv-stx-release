@@ -880,7 +880,10 @@ impl<C: MonotonicClock> Pipeline<C> {
         let grant_write = match p.op() {
             S3OperationId::CreateDestinationGrant => {
                 match nv_stx_cp_021_s3::bucket::create_destination_grant_args(&p) {
-                    Ok(digest) => Some(create_bucket::BucketWrite::CreateGrant(digest)),
+                    Ok(args) => Some(create_bucket::BucketWrite::CreateGrant {
+                        digest: args.digest,
+                        allow_delete: args.allow_delete,
+                    }),
                     Err(e) => return fail(e, Stage::Parse),
                 }
             }
