@@ -65,6 +65,7 @@
 //! method          = "POST"                 # GET | POST | PUT | PATCH | DELETE
 //! path            = "/v1/tenants/{tenant}/plugin-installations"   # `/v1/...`; `{name}` is a placeholder
 //! body            = { plugin = "{plugin}" }  # optional; a table, sent as JSON; its string values may hold placeholders
+//!                                          # (a value exactly "{json:<name>}" is `<name>`'s value parsed as JSON)
 //! idempotency_key = "install-{plugin}"     # optional; sent as `Idempotency-Key`
 //! if_match        = '"{version}"'          # optional; sent as `If-Match`
 //! expect          = { status = 201, json = { "/plugin" = "{plugin}" } }
@@ -296,7 +297,7 @@
 //! inflight          = { op = "put", key = "k", size = 268435456, fire_after_bytes = 33554432 }
 //! ```
 //!
-//! `inflight` is for `fault` steps only. `op` is `put` or `get`; `key` is a valid S3 key ([`valid_key`]); a `put`
+//! `inflight` is for `fault` steps (and, a `put` only, `mgmt` steps: below). `op` is `put` or `get`; `key` is a valid S3 key ([`valid_key`]); a `put`
 //! names its `size` (2..=[`MAX_PUT_BYTES`]) and a `get` names none: its key must be one an earlier positive `put` step
 //! put, whose size and bytes it is checked against. `fire_after_bytes` is 1 to the size less one: the request is still
 //! inside its body when the fault fires. It runs as the single implicit actor, so it is refused with `[[actor]]`
@@ -304,6 +305,34 @@
 //! outcome is its own positive assertion `<step id>-inflight`, which passes only when the request did NOT succeed: a
 //! `put` with no 2xx answer, a `get` that is not a `200` with the whole, byte-identical body; a transport error or a
 //! non-2xx answer is the pass. Its run rules are [`run`]'s module docs.
+//!
+//! A `mgmt` step takes an `inflight` too (CP-001 / S4.23 T2 (b) P2: a `POST /v1/system/config/apply` that relaunches
+//! storage while a PUT is in its body), with the same fields, a `put` only. Its assertion `<step id>-inflight` follows
+//! the step's own and passes when the put either completed (2xx) and reads back byte-exact, was refused (no 2xx)
+//! and reads back absent (404), or got no 2xx but reads back byte-exact (committed, then stopped before the answer;
+//! the XO's item 4 (iii)): never half-written, never the wrong bytes. Its optional `hold` (a mgmt step's put only)
+//! keeps the put inside its body after the mgmt answer, trickling a few bytes at a time (never the last one), until
+//! an audit event is in the node's list, then releases it:
+//!
+//! ```toml
+//! inflight = { op = "put", key = "k", size = 268435456, fire_after_bytes = 33554432,
+//!              hold = { kind = "dep.storage.relaunched", result = "succeeded", after = "{mark}", within_ms = 120000 } }
+//! ```
+//!
+//! `kind` is an audit kind name, `result` one of [`AUDIT_RESULTS`] (absent: any), `after` a position template (only a
+//! later event counts; absent: any), `within_ms` 1..=[`MAX_HOLD_MS`]. A hold whose event is not seen in time is
+//! released and judged as usual, but never passes (`not-reached`).
+//!
+//! A `mgmt` step may scan the node's audit list (CP-001 P2, the XO's item 4 (i)): a positive `GET` of exactly
+//! [`AUDIT_PATH`] with `expect.status = 200` and an `audit` table, which follows the list page by page to its end:
+//!
+//! ```toml
+//! audit = { mark = "mark" }                                                        # saves the last position
+//! audit = { kind = "dep.storage.relaunched", result = "succeeded", after = "{mark}" }  # one such event, later
+//! ```
+//!
+//! `mark` saves the last position the list holds (`0` when empty) as a placeholder; `kind` (with `result` and
+//! `after` as in a hold) requires one matching event, else the step is a mismatch. Either or both.
 //!
 //! A scenario with no S3 step (no `put`, `get`, `head`, `list`, `delete`, `lock` or `mpu-*`:
 //! [`Scenario::has_s3_step`]) may run with no S3 binding at all (WP-D4-02 task 3, the fsp01 tier-B dry run over a card
@@ -592,6 +621,53 @@ pub struct Inflight {
     /// The body bytes sent (`put`) or read (`get`) before the request pauses and the fault fires: 1 to the size less
     /// one.
     pub fire_after_bytes: u64,
+    /// A `mgmt` step's put only (CP-001 P2, the XO's item 4 (ii)): after the mgmt answer, the put stays inside its
+    /// body, trickling, until this audit event is seen (module docs); absent, it is released at the answer.
+    #[serde(default)]
+    pub hold: Option<InflightHold>,
+}
+
+/// `GET /v1/system/audit`, the node's audit events oldest first (SEAM-17 §3.12): the one path an `audit` scan reads.
+pub const AUDIT_PATH: &str = "/v1/system/audit";
+
+/// The `outcome.result` words an audit match may name (`nv_stx_mgmt_api::audit`'s `RESULT_*`).
+pub const AUDIT_RESULTS: [&str; 5] = ["succeeded", "denied", "failed", "ambiguous", "interrupted"];
+
+/// The longest in-flight `hold`, in ms.
+pub const MAX_HOLD_MS: u64 = 600_000;
+
+/// A `mgmt` step's `audit` scan (CP-001 P2, the XO's item 4 (i); module docs): the step's `GET /v1/system/audit`
+/// is followed page by page to the end of the node's audit list.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditScan {
+    /// Saves the last position the list holds now (`0` when empty) into this placeholder: the mark a later `after`
+    /// names.
+    #[serde(default)]
+    pub mark: Option<String>,
+    /// The event that must be in the list (after `after`), by kind name, e.g. `dep.storage.relaunched`.
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// Its `outcome.result` ([`AUDIT_RESULTS`]); absent, any.
+    #[serde(default)]
+    pub result: Option<String>,
+    /// Only an event whose position is above this one counts (a template, e.g. `{mark}`); absent, any position.
+    #[serde(default)]
+    pub after: Option<String>,
+}
+
+/// A mgmt step's in-flight put `hold` (module docs): released once an event of `kind` (with `result`, above
+/// position `after`) is in the node's audit list, or after `within_ms` (then the put is not judged a pass).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InflightHold {
+    pub kind: String,
+    #[serde(default)]
+    pub result: Option<String>,
+    #[serde(default)]
+    pub after: Option<String>,
+    /// 1..=[`MAX_HOLD_MS`].
+    pub within_ms: u64,
 }
 
 /// An `inflight` request's operation.
@@ -855,9 +931,13 @@ pub struct Step {
     /// `fault` only, and required there.
     #[serde(default)]
     pub positive_precheck: Option<PositivePrecheck>,
-    /// `fault` only, optional: an S3 request held in flight while the fault fires ([`Inflight`]).
+    /// `fault` (and `mgmt`, a put only) only, optional: an S3 request held in flight while the fault fires or the
+    /// management request is sent ([`Inflight`]).
     #[serde(default)]
     pub inflight: Option<Inflight>,
+    /// `mgmt` steps only (CP-001 P2): the `GET /v1/system/audit` scan (module docs).
+    #[serde(default)]
+    pub audit: Option<AuditScan>,
     /// `ctl` only, and required there: an allowlisted nv-stxctl command's words, then its arguments
     /// ([`ctl::errors`]).
     #[serde(default)]
@@ -1113,16 +1193,32 @@ pub fn fill(template: &str, value: impl Fn(&str) -> Option<String>) -> Result<St
     Ok(out)
 }
 
-/// `v` with [`fill`] applied to every string value inside it (object keys are kept as written).
+/// `v` with [`fill`] applied to every string value inside it (object keys are kept as written). A string value that is
+/// exactly `{json:<name>}` (CP-001 P2: a whole desired-configuration `services` array a run binds with `--var`) is
+/// replaced by `<name>`'s value parsed as JSON; the `json:` form was refused by [`fill`] before, so no earlier scenario
+/// holds one.
 ///
 /// # Errors
-/// The first [`fill`] error.
+/// The first [`fill`] error, or a `{json:<name>}` whose name is not [`valid_var_name`], has no value or whose value is
+/// not JSON. The message names the placeholder, never a value.
 pub fn fill_json(
     v: &serde_json::Value,
     value: &impl Fn(&str) -> Option<String>,
 ) -> Result<serde_json::Value, String> {
     use serde_json::Value;
     Ok(match v {
+        Value::String(s) if s.starts_with("{json:") && s.ends_with('}') => {
+            let name = &s["{json:".len()..s.len() - 1];
+            if !valid_var_name(name) {
+                return Err(format!(
+                    "placeholder `{{json:{name}}}` is not 1-64 of [a-z0-9_]"
+                ));
+            }
+            let text =
+                value(name).ok_or_else(|| format!("placeholder `{{json:{name}}}` has no value"))?;
+            serde_json::from_str(&text)
+                .map_err(|_| format!("placeholder `{{json:{name}}}`'s value is not JSON"))?
+        }
         Value::String(s) => Value::String(fill(s, value)?),
         Value::Array(a) => Value::Array(
             a.iter()
@@ -1298,12 +1394,49 @@ impl Scenario {
                 Some(p) => precondition_errors(n, s, p, &mut e),
                 None => {}
             }
+            match &s.audit {
+                Some(_) if s.op != Op::Mgmt => e.push(format!(
+                    "step {n}: `audit` is for mgmt steps only, not {}",
+                    s.op.as_str()
+                )),
+                Some(a) => audit_scan_errors(n, s, a, &mut e),
+                None => {}
+            }
             match &s.inflight {
-                Some(_) if s.op != Op::Fault => e.push(format!(
-                    "step {n}: `inflight` is for fault steps only, not {}",
+                Some(_) if !matches!(s.op, Op::Fault | Op::Mgmt) => e.push(format!(
+                    "step {n}: `inflight` is for fault steps only, not {} (a mgmt step takes an inflight put)",
                     s.op.as_str()
                 )),
                 Some(f) => {
+                    // CP-001 P2: a mgmt step holds a put in flight across its request, never a get
+                    if s.op == Op::Mgmt && f.op != InflightOp::Put {
+                        e.push(format!(
+                            "step {n}: a mgmt step's inflight is a put, not {}",
+                            f.op.as_str()
+                        ));
+                    }
+                    match &f.hold {
+                        Some(_) if s.op != Op::Mgmt => e.push(format!(
+                            "step {n}: an inflight `hold` is for a mgmt step's put only"
+                        )),
+                        Some(h) => {
+                            if !(1..=MAX_HOLD_MS).contains(&h.within_ms) {
+                                e.push(format!(
+                                    "step {n}: inflight hold within_ms {} is not 1..={MAX_HOLD_MS}",
+                                    h.within_ms
+                                ));
+                            }
+                            audit_match_errors(
+                                n,
+                                "inflight hold",
+                                Some(&h.kind),
+                                h.result.as_deref(),
+                                h.after.as_deref(),
+                                &mut e,
+                            );
+                        }
+                        None => {}
+                    }
                     inflight_errors(n, f, &self.steps[..i], !self.actors.is_empty(), &mut e);
                     // the in-flight assertion's ID must not be another step's
                     let id = format!("{}-inflight", s.assertion_id(n));
@@ -2243,6 +2376,86 @@ fn ctl_s3_errors(n: usize, s: &Step, earlier: &[Step], e: &mut Vec<String>) {
     }
 }
 
+/// The rules of a mgmt step's `audit` scan (step `n`, 1-based; module docs): a positive `GET` of exactly
+/// [`AUDIT_PATH`] expecting 200, inflight-free, that marks, matches or both.
+fn audit_scan_errors(n: usize, s: &Step, a: &AuditScan, e: &mut Vec<String>) {
+    if s.method != Some(Method::Get) || s.path.as_deref() != Some(AUDIT_PATH) {
+        e.push(format!(
+            "step {n}: `audit` scans `GET {AUDIT_PATH}` only (no query: the scan pages itself)"
+        ));
+    }
+    if s.expect.as_ref().and_then(|x| x.status) != Some(200) {
+        e.push(format!("step {n}: an `audit` step expects status 200"));
+    }
+    if s.negative.is_some() || s.inflight.is_some() {
+        e.push(format!(
+            "step {n}: an `audit` step is a positive step with no inflight"
+        ));
+    }
+    match &a.mark {
+        Some(m) if !valid_var_name(m) => e.push(format!(
+            "step {n}: audit mark `{m}` is not a placeholder name (1-64 of [a-z0-9_])"
+        )),
+        Some(m) if s.save.contains_key(m) => e.push(format!(
+            "step {n}: audit mark `{m}` is also a `save` of the step"
+        )),
+        _ => {}
+    }
+    if a.mark.is_none() && a.kind.is_none() {
+        e.push(format!(
+            "step {n}: `audit` needs a `mark`, a `kind` or both"
+        ));
+    }
+    if a.kind.is_none() && (a.result.is_some() || a.after.is_some()) {
+        e.push(format!(
+            "step {n}: audit `result` and `after` qualify a `kind`"
+        ));
+    }
+    audit_match_errors(
+        n,
+        "audit",
+        a.kind.as_deref(),
+        a.result.as_deref(),
+        a.after.as_deref(),
+        e,
+    );
+}
+
+/// An audit match's fields (`audit` or an inflight `hold`): a kind name of `[a-z][a-z0-9._]*` (1-128), a result
+/// of [`AUDIT_RESULTS`], an `after` template.
+fn audit_match_errors(
+    n: usize,
+    field: &str,
+    kind: Option<&str>,
+    result: Option<&str>,
+    after: Option<&str>,
+    e: &mut Vec<String>,
+) {
+    if let Some(k) = kind
+        && !(k.len() <= 128
+            && k.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+            && k.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'_'))
+    {
+        e.push(format!(
+            "step {n}: {field} kind `{k}` is not an audit kind name ([a-z][a-z0-9._]*, 1-128)"
+        ));
+    }
+    if let Some(r) = result
+        && !AUDIT_RESULTS.contains(&r)
+    {
+        e.push(format!(
+            "step {n}: {field} result `{r}` is not one of {}",
+            AUDIT_RESULTS.join(", ")
+        ));
+    }
+    if let Some(t) = after
+        && let Err(why) = fill(t, |_| Some(String::new()))
+    {
+        e.push(format!("step {n}: {field} after: {why}"));
+    }
+}
+
 /// The rules of a `mgmt` step (step `n`, 1-based) serde cannot express.
 fn mgmt_errors(n: usize, s: &Step, e: &mut Vec<String>) {
     // a placeholder's syntax is checked here; its value only exists at run time
@@ -2274,7 +2487,8 @@ fn mgmt_errors(n: usize, s: &Step, e: &mut Vec<String>) {
     match &s.body {
         None => {}
         Some(b @ serde_json::Value::Object(_)) => {
-            if let Err(why) = fill_json(b, &|_| Some(String::new())) {
+            // the check value is JSON too (`null`), so a `{json:<name>}` checks its name only
+            if let Err(why) = fill_json(b, &|_| Some("null".to_owned())) {
                 e.push(format!("step {n}: body: {why}"));
             }
         }

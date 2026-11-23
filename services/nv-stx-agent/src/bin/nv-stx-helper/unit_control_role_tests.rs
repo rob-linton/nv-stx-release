@@ -2072,6 +2072,88 @@ fn lb_activate_generation_passes_the_role_check() {
     assert!(!b.dir.join("var/lib/nv-stx/roles/lb/generation").exists());
 }
 
+/// CP-001 / S4.23 T2 (b) P2: the storage release's worker plumbing units, spelled out (packaging/storage/systemd/).
+const WORKER_UNITS: [&str; 2] = [
+    "nv-stx-worker-slots.service",
+    "nv-stx-worker-ctl-storage.socket",
+];
+
+/// CP-001 / S4.23 T2 (b) P2. ALLOW: `start` of each storage worker unit, bound to storage's current `active` record,
+/// with storage's admitted release, the persisted epoch and no token, runs exactly `systemctl start <unit>` (no
+/// daemon-reload, no token file, no drop-in) and answers `executed`. The compiled list is exactly those two names.
+#[test]
+fn p2_allow_start_of_the_storage_worker_units() {
+    assert_eq!(STORAGE_WORKER_UNITS, WORKER_UNITS);
+    for unit in WORKER_UNITS {
+        let b = storage_bed();
+        put(&b, &request(OP1, unit, "start", &release(), EPOCH, None));
+        let mut r = s_rec(&b);
+        let out = drain_queue(&b.host, &mut r, &mut Journal(s_adopted()));
+        assert_eq!(out.unwrap(), Done::Executed, "{unit}");
+        assert_eq!(r.calls, [Call::StartWorkerUnit(unit)]);
+        assert_eq!(argvs(&r), [vec!["/usr/bin/systemctl", "start", unit]]);
+        assert_eq!(result(&b, OP1)["outcome"], "executed");
+        s_no_token_left(&b);
+        no_token_left(&b);
+    }
+}
+
+/// CP-001 / S4.23 T2 (b) P2. DENY, each with no systemctl call and a `refused` result: a stop, restart, reload or
+/// reload_dropins of a worker unit; a start with a token, with another release, with a stale epoch, with no storage
+/// activation, or bound to a record that is not storage's current `active` one; and a start of a worker unit name
+/// that is not in the compiled list (the lb's control socket name for storage's, a provider's rule refusal).
+#[test]
+fn p2_deny_worker_unit_ops_tokens_releases_epochs_and_bindings() {
+    for unit in WORKER_UNITS {
+        for op in ["stop", "restart", "reload", "reload_dropins"] {
+            let b = storage_bed();
+            put(&b, &request(OP1, unit, op, &release(), EPOCH, None));
+            s_denied_over(&b, OP1, s_adopted(), "accepts start only");
+        }
+        let b = storage_bed();
+        let hex = InstanceToken::generate().unwrap().env_value();
+        put(
+            &b,
+            &request(OP1, unit, "start", &release(), EPOCH, Some(&hex)),
+        );
+        s_denied_over(&b, OP1, s_adopted(), "an instance_token is not accepted");
+        let b = storage_bed();
+        put(&b, &request(OP1, unit, "start", E, EPOCH, None));
+        s_denied_over(&b, OP1, s_adopted(), "is not the admitted release");
+        let b = storage_bed();
+        put(
+            &b,
+            &request(OP1, unit, "start", &release(), EPOCH + 1, None),
+        );
+        s_denied_over(&b, OP1, s_adopted(), "expected_development_epoch");
+        let b = storage_bed();
+        put(&b, &request(OP1, unit, "start", &release(), EPOCH, None));
+        s_denied(&b, OP1, "was never activated");
+        // a later active record supersedes the one the request names
+        let b = storage_bed();
+        put(&b, &request(OP1, unit, "start", &release(), EPOCH, None));
+        let mut later = s_adopted();
+        later.push((
+            ACTIVE_SEQ + 5,
+            s_activation(&release(), 1, ActivationState::Active),
+        ));
+        s_denied_over(&b, OP1, later, "is not role storage's current active");
+    }
+    let b = storage_bed();
+    put(
+        &b,
+        &request(
+            OP1,
+            "nv-stx-worker-ctl-lb.socket",
+            "start",
+            &release(),
+            EPOCH,
+            None,
+        ),
+    );
+    s_denied_over(&b, OP1, s_adopted(), "is not nv-stx-provider@");
+}
+
 /// EX-D0-08 PR 2: the role's directories re-created before each storage or lb start, on this module's beds.
 #[path = "unit_control_role_tmpfiles_tests.rs"]
 mod role_tmpfiles;

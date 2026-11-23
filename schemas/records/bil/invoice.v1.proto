@@ -1,0 +1,26 @@
+// x-nv-stx-seam: SEAM-25
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-25 §3.17 and §3.24 `Invoice` (ADMINISTRATIVE family 0x1C, tenant scope) value body v1, schema_id 0x1908
+// (OD-BIL-12; S4.20 P3 prerequisite, XO ruling of 23 November 2026). Key tuple after the family byte: `invoice_id`
+// (schemas/records/bil/families.v1.toml); the key's administrative header `01 20 01 ‖ tenant_id` is the tenant scope.
+// Written only by CP-023's management ROUTE (records.commit, route origin): insert-if-absent (a draft) and
+// compare-and-set replace at the revision read (a finalization); never a plain put, never a delete. Rust:
+// `nv_stx_billing::records` (hand-written from this file, prost). This v1 carries only what the storage host checks;
+// the invoice's own fields (period, lines, totals, number, the FinalizationRecord link) are added as new field numbers
+// (additive within v1: unknown fields are ignored).
+//
+// Rules (`nv_stx_billing::records::decode_invoice`, refusals are MD_VALUE_MALFORMED):
+// - `tenant_id` and `invoice_id` are 16 bytes, never zero, and equal the key's tenant and `invoice_id` (ownership in
+//   key and value; the storage host refuses a write and releases no read where they differ); `invoice_id` is a
+//   SEAM-02 InvoiceId (0x0095);
+// - `state` is an `InvoiceState` code: 1 Draft, 2 Finalizing, 3 Finalized, 4 Discarded (§3.17).
+syntax = "proto3";
+
+package nvstx.bil.v1;
+
+message Invoice {
+  bytes tenant_id = 1;                       // the key's tenant (its administrative header), 16 bytes
+  bytes invoice_id = 2;                      // the key's invoice_id (0x0095), 16 bytes
+  uint32 state = 3;                          // 1 Draft, 2 Finalizing, 3 Finalized, 4 Discarded
+}

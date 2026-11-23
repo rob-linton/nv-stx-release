@@ -102,6 +102,16 @@ const MAX_UNIT_BYTES: usize = 128;
 /// (a third-party runtime, no admitted nv-stx release); every other op on it is refused.
 pub const FRONTEND_UNIT: &str = "nv-stx-frontend.service";
 
+/// (CP-001 / S4.23 T2 (b) P2) The storage release's worker plumbing units (installed, not enabled, by the storage
+/// release's `InstallRelease`, S4.23 T2 P3): the worker-slot records oneshot and the worker unit control socket. The
+/// helper's `UnitControl` accepts each for [`UnitOp::Start`] only, with no instance token, `expected_release` the
+/// storage role's admitted release and a `journal_seq` naming storage's current `active` record; the agent asks for both
+/// before every storage launch and relaunch. Every other op on them is refused.
+pub const STORAGE_WORKER_UNITS: [&str; 2] = [
+    "nv-stx-worker-slots.service",
+    "nv-stx-worker-ctl-storage.socket",
+];
+
 /// The `UnitControl` operations (SEAM-19 §3.6 `UnitOp`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]

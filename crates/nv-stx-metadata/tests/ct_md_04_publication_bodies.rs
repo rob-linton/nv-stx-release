@@ -1037,6 +1037,21 @@ fn schema_ids_match_the_generated_registry() {
             1u16,
             "UsageCorrection".to_string(),
         ),
+        // S4.20 P3 prerequisite: the Invoice and BillingSystem bodies
+        (
+            "administrative".to_string(),
+            0x1C,
+            0x1908,
+            1u16,
+            "Invoice".to_string(),
+        ),
+        (
+            "administrative".to_string(),
+            0x1F,
+            0x1909,
+            1u16,
+            "BillingSystem".to_string(),
+        ),
         // S4.10b2-1 (nv-stx's SEAM-03 ruling of 22 November 2026, Q1): the namespace SecurityDomainRegistration body
         // (security-domain-registration.v1.proto), from its code constant; last because its key-layout row is last
         ns(
@@ -1058,10 +1073,10 @@ fn schema_ids_match_the_generated_registry() {
             || (r.2 >> 8 == 0x04 && matches!(r.1, 0x20 | 0x25))
             || (r.2 >> 8 == 0x12 && r.1 == 0x90)
             || (r.2 >> 8 == 0x0E && matches!(r.1, 0x06 | 0x43))
-            // S4.20 P1b-1, P2-2, P2-5: SEAM-25's ledger families carry SEAM-25's 0x19
+            // S4.20 P1b-1, P2-2, P2-5, P3 prerequisite: SEAM-25's ledger families carry SEAM-25's 0x19
             || (r.2 >> 8 == 0x19
                 && r.0 == "administrative"
-                && matches!(r.1, 0x14 | 0x15 | 0x16 | 0x17 | 0x18 | 0x1A | 0x1B))
+                && matches!(r.1, 0x14 | 0x15 | 0x16 | 0x17 | 0x18 | 0x1A | 0x1B | 0x1C | 0x1F))
             || (r.2 >> 8 == 0x02 && r.0 == "namespace" && r.1 == 0xC1);
         assert!(ok, "schema_id 0x{:04X} for family 0x{:02X}", r.2, r.1);
     }
