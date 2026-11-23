@@ -609,8 +609,8 @@ impl EcRebuild {
             written.push((slot.node, slot.pool));
             slots.push(slot);
         }
-        // SEAM-11 INV-TOP-08, SEAM-05 INV-IO-16: the stripe as written is within the caps on distinct pools, and the
-        // stage is never re-placed elsewhere (no spares)
+        // SEAM-11 INV-TOP-08: the stripe as written is within the caps, and the stage is never re-placed (no spares)
+        // SEAM-05 INV-IO-16: and its members are on distinct pools
         let plan = PiecePlan::new(self.me, (p.k, p.m, p.cap), slots, Vec::new()).map_err(|e| {
             tracing::warn!(
                 ec.member = p.lost,
@@ -728,7 +728,8 @@ impl ReprotectStep for EcRebuild {
             );
             return Err(refuse(io::IO_ADMISSION_REJECTED));
         }
-        // SEAM-11 INV-TOP-08, INV-TOP-41: the members as written, each at the epoch the pass saw, over the FRESH view
+        // SEAM-11 INV-TOP-41: the members as written, each at the epoch the pass saw, over the FRESH view (per-server
+        // cap, distinct pools and epochs: `recheck_pieces`)
         recheck_pieces(
             self.policy,
             &staged.members,
