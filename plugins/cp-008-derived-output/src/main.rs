@@ -51,8 +51,10 @@ fn derive_on_request(ev: &CommittedEvent) -> Result<(), Reason> {
     derive_on_commit(ev)
 }
 
-/// Writes the committed object's summary as the job's derived output. An `Err` is an author error the host retries and
-/// then dead-letters; it never changes the acknowledged PUT.
+/// Writes the committed object's summary as the job's derived output. An `Err` is an author error: the host consumes
+/// the event and never delivers it again. Only a failure on the host's side (a timeout, a crash, a webhook the host
+/// could not deliver, a binding-state call the host's store failed) leaves the event undelivered, so the host delivers it again on its job's backoff and dead-letters it
+/// once the attempts are spent. Neither ever changes the acknowledged PUT.
 #[hook("object.committed")]
 fn derive_on_commit(ev: &CommittedEvent) -> Result<(), Reason> {
     let Some(job) = ev.job() else {
