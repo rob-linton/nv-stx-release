@@ -2576,6 +2576,82 @@ mod storage_faults {
         assert_eq!(card.armed(at), 0);
     }
 
+    /// S3.9 P3 (CT-ERR-29): the run-time arm of `ext.worker.kill` with a hit count.
+    /// DENY at the agent, nothing sent: an action other than `kill_process` (`crash`, `error`), a trigger other than
+    /// `always`, and no selector. ALLOW: in Development, `kill_process`, `always`, `max_hits` 1 and a selector: exactly
+    /// one `FaultArm` leaves the agent, naming `ext.worker.kill` with `max_hits` 1 and the selector (storage then kills
+    /// one call: `exec::failpoint` and `committed_feed::resolver_deliver` tests). DENY: once the card leaves
+    /// Development, the same arm is refused and nothing more is sent.
+    #[test]
+    fn s39_ext_worker_kill_is_armed_in_storage_with_a_count_in_development_only() {
+        let storage = Storage::new(true);
+        let card = card_with("s39-kill", &storage);
+        let mut a = card.deleg.dev_auth(ConsoleRole::Pdk, true);
+        let at = Instant::now();
+        let me = node(LAST);
+        let kill = |seq: u32| {
+            let mut f = storage_fault(me, seq);
+            f.failpoint = "ext.worker.kill".to_owned();
+            f.action = FaultAction::KillProcess;
+            f.lifetime.max_hits = 1;
+            f
+        };
+        let mut crash = kill(1);
+        crash.action = FaultAction::Crash;
+        let mut error = kill(2);
+        error.action = FaultAction::Error {
+            code: "IO_COMMIT_AMBIGUOUS".to_owned(),
+        };
+        let mut nth = kill(3);
+        nth.trigger = FaultTrigger::Nth { n: 1 };
+        let mut no_selector = kill(4);
+        no_selector.selector = None;
+        for (i, (f, want)) in [
+            (crash, err::ERR_UNSUPPORTED),
+            (error, err::ERR_UNSUPPORTED),
+            (nth, err::ERR_UNSUPPORTED),
+            (no_selector, err::ERR_MALFORMED_MESSAGE),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let resp = card.run(&mut a, &arm_req(10 + i as u8, &f), at);
+            assert_eq!(code_of(&resp), Some(want), "case {i}");
+        }
+        assert!(storage.sent().is_empty(), "a refused arm left the agent");
+        assert_eq!(card.armed(at), 0);
+
+        let resp = card.run(&mut a, &arm_req(20, &kill(5)), at);
+        assert_eq!((resp.http_status, resp.error.as_ref()), (200, None));
+        let arms = storage.arms();
+        assert_eq!(arms.len(), 1);
+        assert_eq!(
+            (arms[0].failpoint.as_str(), arms[0].max_hits),
+            ("ext.worker.kill", 1)
+        );
+        let s = arms[0].selector.as_ref().unwrap();
+        assert_eq!(
+            (
+                s.namespace_id.clone(),
+                s.bucket_id.clone(),
+                s.key_prefix.clone()
+            ),
+            (vec![0x4E; 16], vec![0x14; 16], b"fp-".to_vec())
+        );
+
+        card.dev
+            .dev
+            .disable(crate::devmode::tests::ROOT, "done")
+            .unwrap();
+        let resp = card.run(&mut a, &arm_req(21, &kill(6)), at);
+        assert_ne!(resp.http_status, 200);
+        assert_eq!(
+            storage.arms().len(),
+            1,
+            "an arm left a card out of development"
+        );
+    }
+
     /// Condition 1 DENY: an audit record the journal refuses means no send; nothing stays armed.
     #[test]
     fn s213_deny_no_audit_record_no_send() {

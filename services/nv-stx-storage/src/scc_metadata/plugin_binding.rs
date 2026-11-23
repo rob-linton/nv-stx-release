@@ -5,8 +5,8 @@
 //! 1. the request: `target_chain` is exactly `[tenant, namespace, bucket]`, the agent filled fields 4, 9 and 14
 //!    (`ERR_MALFORMED_MESSAGE` otherwise); an `If-Match` is `ERR_REVISION_CONFLICT` (a create has no revision); the
 //!    body is the route's JSON (`PluginBindingCreate`, unknown members refused), every subscription passes R22's rules
-//!    and names each hook once, and (S3.5 (b)) an `output.destination_grant` is 32 lower-case hex digits, not all
-//!    zero (`MGT_FIELD_INVALID`, 422);
+//!    and names each hook once, and (S3.5 (b)) an `output.destination_grant` is the grant's canonical `gt_…` text form
+//!    or 32 lower-case hex digits, not all zero (`MGT_FIELD_INVALID`, 422);
 //! 2. a staged release on this node (`[dev_gate] release_digest`, else (S2.7 3e) the installed tree of the body's
 //!    release, `releases/<hex>/`, whose subscriptions must all be hooks the binding resolver runs): none is
 //!    `EXT_PROVIDER_MISSING` (503), a refused tree `EXT_PROVIDER_UNAVAILABLE`, so no binding is ever created that this
@@ -28,7 +28,8 @@
 //! `POST …/plugin-bindings/{plugin_binding_id}/enable` and `/disable`, take the same steps ([`change_input`], then the
 //! shared admission and grant): `target_chain` is exactly `[tenant, namespace, bucket]` and field 6 `path_params` names
 //! the binding as `plugin_binding_id`, re-parsed here (a malformed one is the concealed not-found); an enable has no body,
-//! a disable the body `{"teardown": "drain"}` (`cancel` is S3.6's: `ERR_FEATURE_PLANNED`, never a silent drain); an
+//! a disable the body `{"teardown": "drain" | "cancel"}` (S3.9, CT-EXT-38: `cancel` disables and bumps the generation in
+//! the change's one transaction, answered 200 only once it committed, never a silent drain); an
 //! enable stages the bed's `[dev_gate]` release, else (S2.7 3e, as a create) the binding's own pinned release when its
 //! tree is installed on this node, and is `EXT_PROVIDER_MISSING` when neither is; a disable needs none (SEAM-16
 //! INV-EXT-12). Then `change_binding` in one transaction, with its `ext.binding.enabled` (action 108) or
@@ -142,7 +143,8 @@ struct CreateBody {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OutputBody {
-    /// 32 lower-case hex digits, not all zero (the `[dev_worker] output_grant` form).
+    /// The grant's canonical text form `gt_…` (as `nv-stxctl grant create` prints it) or 32 lower-case hex digits
+    /// (the `[dev_worker] output_grant` form), not all zero.
     destination_grant: String,
 }
 
@@ -172,6 +174,16 @@ pub(super) struct CreateInput {
     pub(super) settings: Option<serde_json::Value>,
     /// (S3.5 (b)) The output grant as sent, not yet read: CP-019 reads and checks it in the create transaction.
     pub(super) output: Option<DestinationGrantId>,
+}
+
+/// (S3.5 (b)) A DestinationGrant ID from its canonical SEAM-02 text form `gt_…` (what `nv-stxctl grant create`
+/// prints) or from 32 lower-case hex digits; `None` for anything else, or all zeros. The text form goes through the
+/// SEAM-02 decoder only, so another kind's prefix, uppercase or a non-canonical spelling is refused there.
+fn destination_grant_of(text: &str) -> Option<DestinationGrantId> {
+    if text.starts_with("gt_") {
+        return DestinationGrantId::parse_text(text).ok();
+    }
+    grant_hex(text)
 }
 
 /// (S3.5 (b)) A DestinationGrant ID from 32 lower-case hex digits; `None` for anything else, or all zeros.
@@ -267,7 +279,7 @@ pub(super) fn create_input(request: &DispatchRequest) -> Result<CreateInput, Err
     let release_digest = sha256_text(&body.release_digest).ok_or(invalid)?;
     let subscriptions = subscriptions_of(body.subscriptions).ok_or(invalid)?;
     let output = match body.output {
-        Some(o) => Some(grant_hex(&o.destination_grant).ok_or(invalid)?),
+        Some(o) => Some(destination_grant_of(&o.destination_grant).ok_or(invalid)?),
         None => None,
     };
     Ok(CreateInput {
@@ -902,7 +914,7 @@ impl super::ProductHandler {
         };
         let req = nv_stx_cp_019_tikv_metadata::plugin_binding::BindingChange {
             binding: input.binding,
-            change: change.md(),
+            change: input.md(change),
         };
         let result = match staged {
             Some(r) => {
@@ -992,6 +1004,20 @@ pub(super) struct ChangeInput {
     pub(super) bucket: BucketId,
     pub(super) binding: BindingId,
     pub(super) caller: super::Caller,
+    /// (S3.9, CT-EXT-38) A disable with teardown `cancel`; `false` for an enable and a drain.
+    pub(super) cancel: bool,
+}
+
+impl ChangeInput {
+    /// The CP-019 change this request names for the route's `change`.
+    pub(super) fn md(&self, change: Change) -> nv_stx_cp_019_tikv_metadata::plugin_binding::Change {
+        match change {
+            Change::Disable if self.cancel => {
+                nv_stx_cp_019_tikv_metadata::plugin_binding::Change::Cancel
+            }
+            _ => change.md(),
+        }
+    }
 }
 
 /// (S2.7 task 3 slice 3) The change routes' path parameter (field 6), as the agent and CP-023 name it.
@@ -1015,8 +1041,7 @@ fn binding_of(path_params: &[dispatch::PathParam]) -> Option<BindingId> {
 /// `ERR_MALFORMED_MESSAGE` (a chain other than `[tenant, namespace, bucket]`, fields 4/9/14),
 /// `ERR_CONCEALED_NOT_FOUND` (field 6 names no well-formed binding: a malformed ID names none),
 /// `ERR_REVISION_CONFLICT` (an `If-Match`: the route takes none), `MGT_FIELD_INVALID` (an enable with a body; a disable
-/// whose body is not `{"teardown": "drain" | "cancel"}`), `ERR_FEATURE_PLANNED` (a disable with `cancel`: S3.6's drain
-/// and cancel of in-flight work).
+/// whose body is not `{"teardown": "drain" | "cancel"}`).
 pub(super) fn change_input(
     request: &DispatchRequest,
     change: Change,
@@ -1030,25 +1055,27 @@ pub(super) fn change_input(
         return Err(err::ERR_REVISION_CONFLICT);
     }
     let invalid = nv_stx_errors::mgt::MGT_FIELD_INVALID;
-    match change {
+    let cancel = match change {
         Change::Enable if !request.body.is_empty() => return Err(invalid),
-        Change::Enable => {}
+        Change::Enable => false,
         Change::Disable => {
             let body: DisableBody = serde_json::from_slice(&request.body).map_err(|_| invalid)?;
             match body.teardown.as_str() {
                 // DEV-1's drain: no in-flight work exists yet, so the binding is Disabled at once
-                "drain" => {}
-                // SEAM-17 INV-MGT-34: the cancel of in-flight work is S3.6's, never a silent drain
-                "cancel" => return Err(err::ERR_FEATURE_PLANNED),
+                "drain" => false,
+                // SEAM-16 INV-EXT-33: (S3.9, CT-EXT-38) the cancel disables and bumps the generation in one CP-019
+                // transaction, never a silent drain; the old generation's output commits are fenced from that commit
+                "cancel" => true,
                 _ => return Err(invalid),
             }
         }
-    }
+    };
     Ok(ChangeInput {
         scope,
         bucket,
         binding,
         caller,
+        cancel,
     })
 }
 

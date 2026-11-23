@@ -41,7 +41,13 @@
 //!   unavailable selected handler never succeeds; INV-EXT-13: an enable never revives a revoked parent). Otherwise the
 //!   binding becomes desired `Enabled`, effective `Active` when its release is staged here, else `Pending`.
 //! - **Disable** needs no installation, release or staging (SEAM-16 INV-EXT-12): desired `Disabled` with DEV-1's
-//!   drain (no in-flight work exists yet), effective `Disabled`. Drain or cancel with in-flight work is S3.6's.
+//!   drain (no in-flight work exists yet), effective `Disabled`. Drain with in-flight work is S3.6's.
+//! - **Cancel** (S3.9, CT-EXT-38; SEAM-16 owner nv-stx6's ruling): the disable with teardown `cancel`, desired
+//!   `Disabled` with mode `Cancel`, in the same one transaction that bumps the binding's generation (CT-EXT-34's bump,
+//!   no separate epoch). A binding disabled with drain is moved on to cancel (a new generation), so its drained work is
+//!   fenced too; one already cancelled is unchanged. Open jobs are fenced on their Job field 21 and lease (storage's
+//!   job coordinator), and every publication transaction rechecks the binding's generation, so no output of the old
+//!   generation commits once this transaction has.
 //! - **A change** writes the next generation (insert-if-absent), deletes the current row, advances the head row by
 //!   compare-and-set at its locked revision, emits `binding.changed` and the T1 audit event, and records the outcome
 //!   (status 200, ETag the new generation), all or nothing.
@@ -655,6 +661,9 @@ pub enum Change {
     Enable,
     /// Desired `Disabled` with DEV-1's drain (no in-flight work): effective `Disabled`.
     Disable,
+    /// (S3.9, CT-EXT-38) Desired `Disabled` with teardown `cancel`: effective `Disabled`, a new generation whose
+    /// predecessor's output commits are fenced.
+    Cancel,
 }
 
 /// The state a change moves a binding to.
@@ -667,10 +676,13 @@ pub enum Target {
     },
     /// Desired `Disabled`, mode `Drain`, effective `Disabled`.
     Disabled,
+    /// (S3.9, CT-EXT-38) Desired `Disabled`, mode `Cancel`, effective `Disabled`.
+    Cancelled,
 }
 
 /// `current`'s next generation at `target`, or `None` when `current` already is there (an enabled binding at the same
-/// effective state and installation generation, with no reason; a disabled binding, whatever its mode).
+/// effective state and installation generation, with no reason; for a drain, a disabled binding, whatever its mode;
+/// (S3.9) for a cancel, a binding disabled with cancel).
 ///
 /// # Errors
 /// - `MD_VALUE_MALFORMED`: `current`'s desired or effective state is unlisted, or its generation is exhausted.
@@ -705,8 +717,13 @@ pub fn next_binding(
             }
             (DesiredState::Enabled, 0, to, installation_generation, 0)
         }
-        Target::Disabled => {
-            if desired == DesiredState::Disabled {
+        Target::Disabled | Target::Cancelled => {
+            let cancel = target == Target::Cancelled;
+            // a drain of any disabled binding changes nothing (as before S3.9); a cancel changes nothing only on a
+            // binding already cancelled, and moves a drained one on, so its drained work is fenced too (CT-EXT-38)
+            if desired == DesiredState::Disabled
+                && (!cancel || current.disable_mode == DisableMode::Cancel as i32)
+            {
                 return Ok(None);
             }
             // Rule (SEAM-16 §3.7.3; #2685 L1, XO MAJOR): the owner's disable never clears the host's suspension, so a
@@ -716,9 +733,14 @@ pub fn next_binding(
             } else {
                 (EffectiveState::Disabled, 0)
             };
+            let mode = if cancel {
+                DisableMode::Cancel
+            } else {
+                DisableMode::Drain
+            };
             (
                 DesiredState::Disabled,
-                DisableMode::Drain as i32,
+                mode as i32,
                 to,
                 current.installation_generation,
                 reason,
@@ -835,7 +857,7 @@ where
         .ok_or_else(|| NvStxError::builder(md::MD_SCOPE_VIOLATION).build())?;
     let op = match req.change {
         Change::Enable => "enable",
-        Change::Disable => "disable",
+        Change::Disable | Change::Cancel => "disable",
     };
     owner_check(txn, bucket, &idem.actor, op, OwnerRead::Locked).await?;
     let key = idem_key(idem);
@@ -875,6 +897,9 @@ where
         }
         // SEAM-16 INV-EXT-12: a disable needs no installation, release, staging or valid settings
         Change::Disable => Target::Disabled,
+        // SEAM-16 INV-EXT-33: (S3.9, CT-EXT-38) the cancel's new generation commits in this one transaction with the
+        // disabled state; every later publication of the old generation rechecks it and is fenced
+        Change::Cancel => Target::Cancelled,
     };
     let hk = PluginBindingKey::head(bucket);
     // SEAM-03 INV-MD-38: R23, a bucket with a binding and no head row is malformed, never unbound
@@ -926,6 +951,7 @@ where
             let (desired, disable_mode) = match req.change {
                 Change::Enable => (DesiredState::Enabled, DisableMode::Unspecified),
                 Change::Disable => (DesiredState::Disabled, DisableMode::Drain),
+                Change::Cancel => (DesiredState::Disabled, DisableMode::Cancel),
             };
             // Rule (SEAM-16 §3.18.4): every binding lifecycle transaction emits binding.changed in the same transaction
             let changed = BindingChanged {

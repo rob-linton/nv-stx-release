@@ -193,6 +193,12 @@ pub const BIL_INVOICE_DRAFTED: u32 = 0x0007_0026;
 /// `bil.invoice.finalized` (owner SEAM-25).
 pub const BIL_INVOICE_FINALIZED: u32 = 0x0007_0027;
 
+/// `bil.credit_note.issued` (owner SEAM-25).
+pub const BIL_CREDIT_NOTE_ISSUED: u32 = 0x0007_0028;
+
+/// `bil.payment.recorded` (owner SEAM-25).
+pub const BIL_PAYMENT_RECORDED: u32 = 0x0007_0029;
+
 /// `ext.package.verified` (owner SEAM-16).
 pub const EXT_PACKAGE_VERIFIED: u32 = 0x0008_0001;
 
@@ -309,6 +315,9 @@ pub const BAK_RESTORE_STAGED: u32 = 0x0009_000F;
 
 /// `bak.restore.verified` (owner SEAM-24).
 pub const BAK_RESTORE_VERIFIED: u32 = 0x0009_0010;
+
+/// `bak.restore.stage_failed` (owner SEAM-24).
+pub const BAK_RESTORE_STAGE_FAILED: u32 = 0x0009_0011;
 
 /// `dep.core.enabled` (owner SEAM-19).
 pub const DEP_CORE_ENABLED: u32 = 0x000A_0001;
@@ -1046,6 +1055,24 @@ pub const KINDS: &[KindRow] = &[
         owner_seam: "SEAM-25",
     },
     KindRow {
+        code: BIL_CREDIT_NOTE_ISSUED,
+        name: "bil.credit_note.issued",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#BilCreditNoteIssued",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-25",
+    },
+    KindRow {
+        code: BIL_PAYMENT_RECORDED,
+        name: "bil.payment.recorded",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#BilPaymentRecorded",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-25",
+    },
+    KindRow {
         code: EXT_PACKAGE_VERIFIED,
         name: "ext.package.verified",
         streams: &[Stream::Node],
@@ -1393,6 +1420,15 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Namespace],
         requirement: Requirement::A1,
         details_schema: "audit-event.v1.proto#BakRestoreVerified",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-24",
+    },
+    KindRow {
+        code: BAK_RESTORE_STAGE_FAILED,
+        name: "bak.restore.stage_failed",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#BakRestoreStageFailed",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-24",
     },

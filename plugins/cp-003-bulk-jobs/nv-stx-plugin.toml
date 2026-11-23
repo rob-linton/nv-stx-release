@@ -1,0 +1,60 @@
+# Author manifest (SEAM-16 §3.4.1); `nv-stx-plugin pack` derives the full manifest.json from it, and the
+# bucket_binding settings schema from src/main.rs's #[config] Settings.
+[package]
+name      = "nv-stx-cp-003-bulk-jobs"
+version   = "0.1.0"
+publisher = "dev-local"        # a registered publisher handle for a signed release (SEAM-19 §3.14)
+class     = "bucket-plugin"
+sdk-abi   = "1"                # nvwk/1
+entry     = "bin/nv-stx-cp-003-bulk-jobs"
+
+# S4.24 slice 1: an authorised jobs request (job.requested) deletes the objects under the binding's prefix from one
+# catalog snapshot of the job's bucket, one proposal at a time in ascending key order, and writes each key's outcome as
+# the job's one derived output. No object.pre-publish hook: a bulk job never judges a PUT.
+[hooks]
+"job.requested" = { bundle = "bulk-delete", required = false }
+
+# The job calls only the host methods below.
+[capabilities]
+request = []
+
+# The bucket's current objects, in key order, read from one snapshot of the job's own bucket through 0x0010; the host
+# chooses the bucket.
+[capabilities."catalog.snapshot"]
+version = "1"
+reason  = "list the objects under the binding's prefix, in key order, from one snapshot of the job's bucket"
+
+# Each object under the prefix is proposed for deletion through 0x000E; the host deletes only the version the snapshot
+# served, above the job's delete cursor, after its own rechecks (hold, retention, fence, grant).
+[capabilities."mutation.propose:delete"]
+version = "1"
+reason  = "propose deleting each object under the binding's prefix that the job's snapshot served"
+
+# The outcomes are the job's one derived output, written through 0x0003-0x0005 under the grant the host names.
+[capabilities."derived.create"]
+version = "1"
+reason  = "write one JSON Lines record of each proposed key's outcome, and a summary, under the binding's destination grant"
+
+# Setup, in this order:
+#
+# 1. The bucket owner creates a DestinationGrant for this bucket and this release, naming nvstx:derived.create and
+#    nvstx:mutation.delete: `nv-stxctl grant create --bucket <name> --release <release digest> ...`
+#    (S3 `POST /{bucket}?x-nv-stx-destination-grants`). Without nvstx:mutation.delete every proposal is refused.
+# 2. The binding is created with that grant as its output and the job subscription:
+#    `POST /v1/namespaces/{ns}/buckets/{bk}/plugin-bindings` with
+#    `"subscriptions": [{"hook":"job.requested","mode":"async"}]`,
+#    `"output": {"destination_grant": "<32 hex digits of the grant ID>"}` and
+#    `"settings": {"prefix": "tmp/", "max_keys": 1000}` (prefix required and non-empty, never under `.nvstx-derived/`;
+#    max_keys 1 to 10000, default 1000).
+# 3. A request object: any object in the bucket (never deleted by its own job), whose version names the output. Its
+#    owner principal must hold s3:PutObject on the output key `.nvstx-derived/cp-003/<request key>/v<seq>.bulk-delete.jsonl`
+#    (seq: the version's place in its key's version order, from 1), or the output is refused. The output is bounded by
+#    8 x the request object's length (max_output_ratio) and by the namespace's inline bound (16 KiB by default), which
+#    the worker cannot read: a request object of 2 KiB fits the default bound. The worker never proposes a key whose
+#    outcome line would not fit the 8 x budget, so a small request object makes an invocation stop early
+#    (`"complete":false`), never delete unrecorded.
+# 4. The user requests the job on that version: `nv-stxctl job reprocess --namespace <ns> --bucket-id <bk>
+#    --object-key <request key> --version-id <version>` (POST /v1/namespaces/{ns}/jobs), then reads the outcomes with an
+#    S3 GET of the output key. A job whose summary says `"complete":false` is requested again (on a new version of the
+#    request object) for the rest. A failed invocation writes no output and the host redelivers it; the job's delete
+#    cursor keeps the rerun from deleting a key twice.
