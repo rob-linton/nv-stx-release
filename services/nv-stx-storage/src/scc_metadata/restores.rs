@@ -1770,10 +1770,9 @@ pub(crate) fn start<O: RestoreOps>(
         return refusal(err::ERR_INTERNAL, id);
     };
     // The estimate is the verified manifest's `inventory.stored_bytes`, which this route cannot see. `check_plan`
-    // (nv-stx-backup, run at create and again at validate) refuses every plan whose inventory has stored bytes (the
-    // SEAM-21 INV-ADM-01 interim), so every restore that reaches a start has 0: the start reserves nothing and the
-    // verify true-up reserves the restored levels against the grant. T4-3f carries the manifest's figure here and
-    // lifts that refusal.
+    // (nv-stx-backup, run at create and again at validate) refuses every plan whose inventory has stored bytes (its
+    // V7 interim), so every restore that reaches a start has 0: the start reserves nothing and the verify true-up
+    // reserves the restored levels against the grant. T4-3f carries the manifest's figure here and lifts that refusal.
     let reserve = RestoreReserve {
         estimate: 0,
         reservation,
