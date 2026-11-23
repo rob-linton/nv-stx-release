@@ -7233,6 +7233,11 @@ impl<S: ExecSource> SessionExec<S> {
         let Some(release_digest) = super::destination_grant::release_digest(t) else {
             return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
         };
+        // S3.9 1b: tags 10 and 11 (`validate_target` admitted empty or a 16-byte ID); CP-019 checks the source is a
+        // bucket of this namespace and the grantee an Active member, in the grant's own transaction
+        let Ok((source_bucket, grantee)) = super::destination_grant::source_and_grantee(t) else {
+            return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+        };
         // SEAM-02 INV-DM-32: a call site of the `STORAGE_PILOT_ISSUED` kind DestinationGrantId (0x00D8), for
         // CreateDestinationGrant only (WP-D2-05 task 2 PR-2 pilot); the grant ID is never taken from the request
         let (Ok(grant), Ok(commit_id)) = (
@@ -7254,6 +7259,8 @@ impl<S: ExecSource> SessionExec<S> {
             allow_delete: t.grant_delete,
             created_ms,
             commit_id,
+            source_bucket,
+            grantee,
         };
         match self
             .host

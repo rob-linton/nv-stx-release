@@ -98,6 +98,8 @@ pub struct ServiceIdentity {
     admission_id: [u8; 16],
     admission_generation: u64,
     node_id: NodeId,
+    /// The role the leaf's identity URI and the decision both name ([`load`] steps 3 and 5).
+    role: ServiceRole,
     device_admission: [u8; 16],
     service_key_spki_sha256: [u8; 32],
     leaf_serial: Vec<u8>,
@@ -149,6 +151,10 @@ impl ServiceIdentity {
     /// The node the leaf and the decision name.
     pub fn node_id(&self) -> NodeId {
         self.node_id
+    }
+    /// The role the leaf and the decision name: the role [`load`] was asked to verify, never read from a caller after.
+    pub fn role(&self) -> ServiceRole {
+        self.role
     }
     /// The device decision the service decision derives from.
     pub fn device_admission(&self) -> [u8; 16] {
@@ -369,6 +375,7 @@ fn load_inner(
         admission_id,
         admission_generation,
         node_id,
+        role,
         device_admission,
         service_key_spki_sha256,
         leaf_serial,

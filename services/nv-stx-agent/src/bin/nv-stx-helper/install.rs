@@ -240,6 +240,10 @@ const NATIVE_DEPS: &str = "native-deps";
 /// A bind link's target, from `installations/<instance>/native-deps/`: three levels up is the state directory.
 const DEP_TARGET_PREFIX: &str = "../../../releases/native-deps/";
 
+/// The one role whose release may pin a native-dependency (verified, never bound; the SEAM-19 owner's ruling P2 of
+/// 23 November 2026): storage, which loads the CP-012 EC library its release pins.
+const STORAGE_ROLE: &str = "storage";
+
 /// The longest `<name>` or `<release_id>` path component.
 const MAX_COMPONENT_BYTES: usize = 128;
 
@@ -2109,12 +2113,17 @@ pub(crate) fn activate_role(
             "the release has no 0555 entrypoint {bin} for role {role}"
         )));
     }
-    // a role has no native-dependency bind location (SEAM-19 §3.9): a release pinning one is refused, never half-bound
-    if let Some(dep) = m
+    // a role has no native-dependency bind location (SEAM-19 §3.9): a release pinning one is refused, never half-bound.
+    // The storage role alone may pin one (the SEAM-19 owner's ruling P2 of 23 November 2026, CP-012 PR 3: the CP-012
+    // EC library its release carries): verified installed exactly as an installation's step 4 before anything changes,
+    // never bound; nv-stx-agent renders the library into storage's configuration from this same pin
+    let pinned = m
         .manifest()
         .dependencies
         .iter()
-        .find(|d| d.artifact_kind == ArtifactKind::NativeDependency)
+        .find(|d| d.artifact_kind == ArtifactKind::NativeDependency);
+    if let Some(dep) = pinned
+        && role != STORAGE_ROLE
     {
         return Err(Refusal::refused(format!(
             "the release pins the native dependency {}, which a role cannot bind",
@@ -2125,6 +2134,10 @@ pub(crate) fn activate_role(
     let name = hex(&artifact.0);
     let state = state_dir(root, o)?;
     let releases = dir_at(&state, "releases", o.root_uid)?;
+    if pinned.is_some() {
+        // a pinned dependency missing, unverified or mismatched refuses the activation (step 4's codes); nothing is bound
+        native_dependencies(root, o, &m, &releases)?;
+    }
     let rel =
         openat(&releases, name.as_str(), dir_flags(), Mode::empty()).map_err(|e| match e {
             Errno::NOENT => Refusal::refused(format!("releases/{name} is not installed")),

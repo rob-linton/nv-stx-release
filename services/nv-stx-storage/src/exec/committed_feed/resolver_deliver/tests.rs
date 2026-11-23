@@ -137,6 +137,8 @@ fn grant_row(bucket: [u8; 16], release: [u8; 32]) -> GrantLease {
             generation: 1,
             state: u32::from(GrantState::Active.code()),
             revoked_ms: 0,
+            source_bucket: Vec::new(),
+            grantee: Vec::new(),
         },
         reads: std::sync::atomic::AtomicU64::new(0),
     }
@@ -199,4 +201,71 @@ fn s423s2_a_bound_job_stages_its_output_under_its_own_bindings_grant_only() {
     let (_, _, out) = bare.deliver_job(&event(Some(with_output(Some(GRANT))), &[]), &lease);
     assert!(out.is_none());
     assert_eq!(lease.reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// S3.9 P3 (CT-ERR-29, the cp008-worker-killed scenario's product half), through the product port and the binding
+/// resolver's supervisor (a /v1 binding's job worker): `ext.worker.kill` armed in the process's SCC registry for the
+/// event's namespace, bucket and key prefix with `max_hits` 1.
+/// ALLOW: the job's first attempt is killed mid-call (`EXT_WORKER_CRASHED`), held for a retry with no output answered;
+/// the retry, after the supervisor's restart backoff, runs on a fresh worker and answers exactly one output.
+/// DENY: the next matching job (key `k2`) is not killed: the arm ended at its count. PRESERVE: an arm for another
+/// bucket in the same namespace never touches this binding's jobs.
+/// Port level: the feed's lease expiry and takeover around the retry are the committed feed's own tests.
+#[cfg(feature = "dev-failpoints")]
+#[test]
+fn s39_a_bound_job_killed_once_is_retried_and_answers_exactly_one_output() {
+    use crate::exec::failpoint::DevFaults;
+    use nv_stx_mgmt_api::scc::{FaultArm, FaultSelector, FaultState, fault_id};
+    use std::time::Instant;
+
+    let root = scratch("rdeliver-kill-once");
+    let release = Plugin::new(WORKER).install(&root);
+    let dev = Arc::new(DevFaults::default());
+    let (r, launches) = resolver(&root, 2, Answer::Output);
+    let port = ResolverDeliver::new(Arc::new(r.with_dev_faults(Arc::clone(&dev))))
+        .unwrap()
+        .with_output(128 * 1024, grant_now);
+    let bucket = [0x33; 16];
+    let arm = |seq: u32, bucket: [u8; 16], max_hits: u64| FaultArm {
+        id: fault_id([0x5A; 16], seq).to_vec(),
+        failpoint: "ext.worker.kill".to_owned(),
+        selector: Some(FaultSelector {
+            namespace_id: EV_NS.to_vec(),
+            bucket_id: bucket.to_vec(),
+            key_prefix: b"k".to_vec(),
+        }),
+        max_hits,
+        expires_ms: 60_000,
+        request_id: vec![0x61; 16],
+    };
+    for a in [arm(1, [0x44; 16], 1_000), arm(2, bucket, 1)] {
+        assert_eq!(dev.arm(&a, Instant::now()).state, FaultState::Armed as i32);
+    }
+    let b = Bound {
+        output: Some(nv_stx_types::id::DestinationGrantId::from_bytes(GRANT).unwrap()),
+        ..bound(1, 4, release, None)
+    };
+    let ev = event(Some(b), &[]);
+
+    // attempt 1: killed mid-call
+    let (d, code, out) = port.deliver_job(&ev, &grant_row(bucket, release));
+    assert_eq!((d, code), (Delivery::Retry, "EXT_WORKER_CRASHED"));
+    assert!(out.is_none(), "a killed attempt answers no output");
+
+    // the retry, once the restart backoff has passed: a fresh worker, exactly one output
+    std::thread::sleep(nv_stx_extension::supervisor::RESTART_BACKOFF_MIN * 3);
+    let (d, _, out) = port.deliver_job(&ev, &grant_row(bucket, release));
+    assert_eq!(d, Delivery::Delivered);
+    assert_eq!(out.map(|o| o.body), Some(b"hi".to_vec()));
+
+    // DENY: the next matching job is not killed
+    let mut ev2 = ev.clone();
+    ev2.key = b"k2".to_vec();
+    let (d, _, _) = port.deliver_job(&ev2, &grant_row(bucket, release));
+    assert_eq!(d, Delivery::Delivered, "the spent arm killed again");
+    assert_eq!(
+        launches.lock().unwrap().len(),
+        2,
+        "one launch, one replacement after the kill"
+    );
 }

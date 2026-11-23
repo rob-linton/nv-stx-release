@@ -72,8 +72,11 @@ impl ResolverDeliver {
         };
         // SEAM-16 INV-EXT-15: the worker is keyed to the namespace whose outbox the event came from (its egress scope),
         // as the bed worker port keys it
+        // (S3.9 P3) and to the event's bucket, the one whose records named the binding, when the read left it unnamed:
+        // what the binding's SCC-armed failpoints are selected by (`failpoint::BindingFaults`)
         let binding = Bound {
             namespace: Some(ev.namespace),
+            bucket: binding.bucket.or(Some(*ev.bucket_id.as_bytes())),
             ..binding.clone()
         };
         let worker = match self.resolver.bound(&binding) {

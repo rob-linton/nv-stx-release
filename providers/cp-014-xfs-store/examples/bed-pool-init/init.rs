@@ -881,6 +881,7 @@ fn run_inner(
         pool_id: *args.pool.as_bytes(),
         fs_uuid: args.fs_uuid,
         attachment: g.attachment,
+        pool_generation: None,
     };
     let obs = ObservedPool {
         statfs_type: g.statfs_type,

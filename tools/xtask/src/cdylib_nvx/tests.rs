@@ -33,14 +33,18 @@ fn ec() -> &'static CdylibDep {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Arch {
+pub(crate) enum Arch {
     Arm,
     X86,
 }
 
 /// A clean `dist --cdylib` output of cp-012-ec for `arch` from the SEAM-01 golden record, bound to its bytes, with
 /// `lib` as the library (`None`: a well-formed `ET_DYN` of the arch) and `edit` applied after the binding.
-fn dist(arch: Arch, lib: Option<Vec<u8>>, edit: impl FnOnce(&mut BuildRecord)) -> CdylibDist {
+pub(crate) fn dist(
+    arch: Arch,
+    lib: Option<Vec<u8>>,
+    edit: impl FnOnce(&mut BuildRecord),
+) -> CdylibDist {
     let mut r: BuildRecord = serde_json::from_slice(
         &std::fs::read(tree("schemas/workspace/fixtures/build-record.valid.json")).unwrap(),
     )

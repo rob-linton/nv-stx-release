@@ -1949,6 +1949,79 @@ fn s27_a_malformed_binding_create_is_refused_before_any_grant() {
     }
 }
 
+/// A binding create body naming `grant` as its `output.destination_grant`.
+fn binding_body_with_grant(grant: &str) -> String {
+    binding_body(r#"[{"hook":"put.admit","mode":"sync","deadline_ms":5}]"#).replace(
+        r#""subscriptions""#,
+        &format!(r#""output":{{"destination_grant":"{grant}"}},"subscriptions""#),
+    )
+}
+
+/// S3.9 follow-up, ALLOW: `output.destination_grant` takes the canonical `gt_…` text `nv-stxctl grant create` prints,
+/// decoded to the same 16 bytes its 32 hex digits name; the hex form still works.
+#[test]
+fn s39_a_binding_create_accepts_the_printed_gt_grant_id_and_hex() {
+    for bytes in [[0x6d; 16], [0x01; 16], {
+        let mut b = [0u8; 16];
+        b[15] = 1;
+        b
+    }] {
+        let id = nv_stx_types::id::DestinationGrantId::from_bytes(bytes).unwrap();
+        let text = id.to_text();
+        assert!(text.starts_with("gt_"), "{text}");
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let by_text =
+            plugin_binding::create_input(&binding_request(&binding_body_with_grant(&text)))
+                .unwrap()
+                .output;
+        let by_hex = plugin_binding::create_input(&binding_request(&binding_body_with_grant(&hex)))
+            .unwrap()
+            .output;
+        assert_eq!(by_text, Some(id), "{text}");
+        assert_eq!(by_hex, Some(id), "{hex}");
+        assert_eq!(by_text.map(|g| *g.as_bytes()), Some(bytes));
+    }
+}
+
+/// S3.9 follow-up, DENY: a malformed `gt_` (short, long, uppercase, a first digit above 7, a letter outside the
+/// alphabet, all zeros, hex behind the prefix), another kind's text form (`bk_…`, `in_…`), uppercase hex and all-zero
+/// hex are each `MGT_FIELD_INVALID`, as before.
+#[test]
+fn s39_a_malformed_or_foreign_grant_id_is_refused() {
+    let text = nv_stx_types::id::DestinationGrantId::from_bytes([0x6d; 16])
+        .unwrap()
+        .to_text();
+    let digits = text.strip_prefix("gt_").unwrap();
+    let bad = [
+        text[..text.len() - 1].to_owned(),
+        format!("{text}0"),
+        text.to_uppercase(),
+        format!("GT_{digits}"),
+        format!("gt_8{}", &digits[1..]),
+        format!("gt_{}u", &digits[..25]),
+        format!("gt_{}", "0".repeat(26)),
+        format!("gt_{}", "6d".repeat(16)),
+        format!("gt-{digits}"),
+        nv_stx_types::id::BucketId::from_bytes([0x6d; 16])
+            .unwrap()
+            .to_text(),
+        nv_stx_types::id::InstallationId::from_bytes([0x6d; 16])
+            .unwrap()
+            .to_text(),
+        "6D".repeat(16),
+        "00".repeat(16),
+        String::new(),
+    ];
+    for (i, grant) in bad.iter().enumerate() {
+        assert_eq!(
+            plugin_binding::create_input(&binding_request(&binding_body_with_grant(grant)))
+                .unwrap_err(),
+            nv_stx_errors::mgt::MGT_FIELD_INVALID,
+            "case {i}: {grant}"
+        );
+    }
+}
+
 /// A tenant installation create as CP-023 forwards it: `[tenant]`, no If-Match, fields 4, 9 and 14 filled.
 fn installation_request(body: &str) -> DispatchRequest {
     let mut r = profile_request();

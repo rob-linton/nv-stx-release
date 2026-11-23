@@ -1586,6 +1586,8 @@ type RecoveryInputs<S> = (
     Option<crate::recovery_methods::seal::BackupSealer>,
     Arc<crate::exec::repository_write::OpenAttempts>,
     crate::scc_metadata::backup_policy::BackupDevelopment,
+    // S4.18 T4-3d: the restore-handle clock (SEAM-06 OD-LK-25 widened to restore-handle issuance and expiry only)
+    Option<Arc<dyn crate::recovery_methods::stage::StageClock>>,
 );
 
 /// S4.18 T2-1c-2: the recovery host methods with `[recovery_provider]` and an exec server (`exec`, with storage's seal
@@ -1599,8 +1601,8 @@ fn recovery_methods<S: crate::exec::source::ExecSource>(
     exec: Option<RecoveryInputs<S>>,
 ) -> Option<Arc<dyn crate::recovery_host::RecoveryMethods>> {
     let rp = cfg.recovery_provider.as_ref()?;
-    let (host, sealer, attempts, development) = exec?;
-    Some(host.recovery_methods(development, rp.release_digest, sealer, attempts))
+    let (host, sealer, attempts, development, clock) = exec?;
+    Some(host.recovery_methods(development, rp.release_digest, sealer, attempts, clock))
 }
 
 /// See the exec-server form: a start that builds no exec server serves no recovery host method.
@@ -2364,6 +2366,8 @@ async fn start_and_serve(
                 ident.backup_seal_key(),
                 Arc::new(crate::exec::repository_write::OpenAttempts::default()),
                 crate::scc_metadata::backup_policy::backup_development(cfg, &ident),
+                // SEAM-06 OD-LK-25: a bed has no synced kernel clock wired; every restore stage method is refused
+                None,
             )
         }),
         #[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
@@ -2374,6 +2378,16 @@ async fn start_and_serve(
                     p.start.identity.backup_seal_key(),
                     e.backups.attempts(),
                     crate::scc_metadata::backup_policy::backup_development(cfg, &p.start.identity),
+                    // SEAM-06 OD-LK-25: restore-handle issuance and expiry only, on the start's own synced kernel clock
+                    nv_stx_types::id::NodeId::from_bytes(p.start.identity.node_id())
+                        .ok()
+                        .map(|node| {
+                            Arc::new(crate::product_start::RestoreHandleClock::with_source(
+                                node,
+                                nv_stx_kernel_clock::read,
+                            ))
+                                as Arc<dyn crate::recovery_methods::stage::StageClock>
+                        }),
                 )
             })
         }),
@@ -2570,6 +2584,17 @@ async fn start_and_serve(
         let rows = product_rows;
         #[cfg(not(feature = "provider-cp-019"))]
         let rows = crate::pools::CatalogPoolRows::NONE;
+        // q192 G5 PR3: with an exec server (the only opening that hosts a pool), the infrastructure Pool 0x08 records
+        // are read once, here, over the shared authority, and registered beside the catalog's rows (a disagreement
+        // refuses that pool; an unreadable record set refuses every pool). Without one the pools stay unhosted, and the
+        // catalog's rows alone are checked
+        #[cfg(feature = "data-path")]
+        let rows = match &product_sink {
+            Some((meta, _)) => {
+                rows.with_records(crate::pools::read_pool_records(meta.authority()).await)
+            }
+            None => rows,
+        };
         // P3b-2 S5: with an exec server, the GET engine on the read runtime over the shared authority, handed to the
         // exec server (`DataSink::hosted`: its crash replay, then the data path); without one the pools stay unhosted
         #[cfg(feature = "data-path")]

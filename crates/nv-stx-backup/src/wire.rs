@@ -1147,6 +1147,150 @@ pub struct ExportPut {
     pub etag: String,
 }
 
+// ---- S4.18 T4-3d: restore staging (SEAM-24 §3.6 `RestoreHost`, §3.14.2) ----
+
+/// `StageRestore` (kernel → CP-005 `DISPATCH`) request: stage the restore the kernel started at `stage_generation`.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct StageRestoreRequest {
+    #[prost(bytes = "vec", tag = "1")]
+    pub restore_id: Vec<u8>,
+    #[prost(uint64, tag = "2")]
+    pub stage_generation: u64,
+}
+
+/// `StageRestore` reply: what CP-005 tallied (the kernel trusts only its own record).
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct StageRestoreReport {
+    #[prost(bytes = "vec", tag = "1")]
+    pub restore_id: Vec<u8>,
+    #[prost(uint64, tag = "2")]
+    pub stage_generation: u64,
+    #[prost(message, optional, tag = "3")]
+    pub progress: Option<StageProgress>,
+}
+
+/// A restore's staging progress (the RestoreRecord cursor, fields 25-28); both digests are 32 bytes, all zero before
+/// the first batch.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct StageProgress {
+    #[prost(uint32, tag = "1")]
+    pub batches: u32,
+    #[prost(uint64, tag = "2")]
+    pub rows: u64,
+    #[prost(bytes = "vec", tag = "3")]
+    pub chain: Vec<u8>,
+    #[prost(bytes = "vec", tag = "4")]
+    pub last_digest: Vec<u8>,
+}
+
+/// One snapshot part the verified manifest lists.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct StagePart {
+    #[prost(uint32, tag = "1")]
+    pub index: u32,
+    /// Under the repository root ([`crate::verify::snapshot_part_key`]).
+    #[prost(string, tag = "2")]
+    pub key: String,
+    #[prost(uint64, tag = "3")]
+    pub size: u64,
+    #[prost(bytes = "vec", tag = "4")]
+    pub sha256: Vec<u8>,
+}
+
+/// `BeginStage` request.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct BeginStageRequest {
+    #[prost(bytes = "vec", tag = "1")]
+    pub restore_id: Vec<u8>,
+    #[prost(uint64, tag = "2")]
+    pub stage_generation: u64,
+}
+
+/// `BeginStage` reply: the sealed kind-4 restore handle ([`crate::restore_handle::RESTORE_HANDLE_LEN`] bytes) and what
+/// it stages.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct StageTicket {
+    #[prost(bytes = "vec", tag = "1")]
+    pub handle: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub restore_id: Vec<u8>,
+    #[prost(uint64, tag = "3")]
+    pub stage_generation: u64,
+    #[prost(bytes = "vec", tag = "4")]
+    pub tenant: Vec<u8>,
+    #[prost(bytes = "vec", tag = "5")]
+    pub namespace: Vec<u8>,
+    #[prost(uint64, tag = "6")]
+    pub seq: u64,
+    #[prost(bytes = "vec", tag = "7")]
+    pub checkpoint_id: Vec<u8>,
+    #[prost(bytes = "vec", tag = "8")]
+    pub plan_digest: Vec<u8>,
+    /// The handle's expiry; never renewed (a new `BeginStage` gives a new handle).
+    #[prost(uint64, tag = "9")]
+    pub expires_at_ms: u64,
+    #[prost(message, optional, tag = "10")]
+    pub cursor: Option<StageProgress>,
+    #[prost(message, repeated, tag = "11")]
+    pub parts: Vec<StagePart>,
+    /// The part holding batch `cursor.batches` (`parts.len()` when every batch is staged).
+    #[prost(uint32, tag = "12")]
+    pub resume_part: u32,
+}
+
+/// `StageMetadata` request: stage batch `batch_index` (the restore's cursor index), which part `part` holds.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct StageMetadataRequest {
+    #[prost(bytes = "vec", tag = "1")]
+    pub restore_id: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub handle: Vec<u8>,
+    #[prost(uint32, tag = "3")]
+    pub batch_index: u32,
+    #[prost(uint32, tag = "4")]
+    pub part: u32,
+}
+
+/// `StageMetadata` reply.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct StageAck {
+    #[prost(uint32, tag = "1")]
+    pub batch_index: u32,
+    #[prost(uint32, tag = "2")]
+    pub rows: u32,
+    /// The last batch again with the same content: nothing written.
+    #[prost(bool, tag = "3")]
+    pub replayed: bool,
+    #[prost(uint32, tag = "4")]
+    pub next_part: u32,
+    #[prost(uint32, tag = "5")]
+    pub next_batch_index: u32,
+    /// The batch was the last of the last part: `CompleteStage` next.
+    #[prost(bool, tag = "6")]
+    pub done: bool,
+}
+
+/// `CompleteStage` request: the writer's claim, which must equal the record's cursor.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct CompleteStageRequest {
+    #[prost(bytes = "vec", tag = "1")]
+    pub restore_id: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub handle: Vec<u8>,
+    #[prost(message, optional, tag = "3")]
+    pub report: Option<StageProgress>,
+}
+
+/// `CompleteStage` reply.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct StageCompleted {
+    /// The RestoreRecord state code (`Staged`).
+    #[prost(uint32, tag = "1")]
+    pub state: u32,
+    #[prost(uint64, tag = "2")]
+    pub stage_generation: u64,
+}
+
 #[cfg(test)]
 #[path = "wire_tests.rs"]
 mod tests;

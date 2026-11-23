@@ -31,6 +31,42 @@ use crate::{Actions, EX_CONFIG, EX_SOFTWARE, EX_USAGE, Verb, dispatch, parse_arg
 
 use Principal::{Agent, Root};
 
+/// Holds every `tracing` callsite's interest open for this whole test process. Call it before any capture through a
+/// thread-local `tracing::subscriber::with_default`.
+///
+/// Why: a callsite caches its interest when it first registers, computed from the dispatchers alive at that moment.
+/// With no global default, a parallel test that first reaches the callsite with no subscriber computes "never" from
+/// `NoSubscriber`. If that races with this test's own dispatcher registration (which rebuilds every callsite's
+/// interest), the "never" can be stored last, and the capture then sees no event: the 1-in-7 empty capture of
+/// `webhook_install::tests::p1_install_webhook_file_never_logs_the_content` (23 Nov 2026).
+///
+/// A process-wide default that is interested in everything and records nothing makes every registration compute
+/// "always", so no callsite can cache "never". A thread-local default still takes precedence on its own thread, so
+/// each capture sees exactly its own thread's events, as before. This is the same fix as nv-stx-storage's
+/// `provider_records` capture (#4031).
+pub(crate) fn hold_callsite_interest() {
+    struct Interested;
+    impl tracing::Subscriber for Interested {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, _: &tracing::Event<'_>) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // Another test binary's global default is never this process's; a refusal here means one is already set,
+        // and any global default already holds every callsite's interest open the same way.
+        let _ = tracing::subscriber::set_global_default(Interested);
+    });
+}
+
 /// The §2.3 table, transcribed from SEAM-19 §3.9's text: path, owner, group, mode.
 const TABLE: [(&str, Principal, Principal, u32); 30] = [
     ("/etc/nv-stx", Root, Root, 0o755),
