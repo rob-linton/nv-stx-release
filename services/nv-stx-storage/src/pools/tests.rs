@@ -1367,7 +1367,9 @@ fn no_write_path_reaches_an_opened_pool() {
         // path's per-drive submission (its workers run the PUT's `write_records` batches). S4.32 S2: `exec/peer_stage.rs`
         // is the C4 PEER target's write of a peer copy, after its `ReplicaWrite` token verified (q5's `PUT_PATH` too).
         // S4.32 S5 part 2: `exec/copier.rs` is the PUT's own copies write path to its peer slots (the q125 copy jobs a
-        // copied PUT hands its peer drives, staged over C4), named only from `exec/route_put.rs` (q5's `PUT_PATH` too)
+        // copied PUT hands its peer drives, staged over C4), named only from `exec/route_put.rs` (q5's `PUT_PATH` too);
+        // S4.32 S6e (c) part 2: and its `local_copy` (a re-protect copy on this node's own pool, the PUT's own member
+        // job), named only from `exec/reprotect/ec_rebuild.rs`
         let put_path = f.strip_prefix(crate_dir.join("src")).is_ok_and(|r| {
             [
                 "exec/put.rs",

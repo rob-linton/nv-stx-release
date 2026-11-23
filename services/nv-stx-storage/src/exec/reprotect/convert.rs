@@ -34,17 +34,30 @@
 //!    records after the delay) and set field 16 on the data rows (distinct servers of the data as written, tolerating
 //!    1, `below_policy` true) at a record floor that lets a stripe row carry it (`stripe_coverage_writable`). The parity
 //!    is retired last and only here; a short data member refuses it. No manifest or descriptor is rewritten.
-//! 4. [`ConvertToCopies::abandon`]: `AbandonStage` on the copy's target (Action A only).
+//! 4. [`ConvertToCopies::abandon`]: `AbandonStage` on the copy's target (Action A only); a local copy's pin dropped.
 //!
-//! The target of a copy ([`copy_to`]) is an Active pool of an eligible live node on a bound server holding no live
-//! placement of the member, never a node already named by the member's row, never an unknown-server or absent node,
-//! and never THIS node: a copy is staged through C4 only (SEAM-11 INV-TOP-12). Where the only server left for a
-//! member's second copy is this node's own and no other node of that server is eligible, the member has no target:
-//! the step converts what it can and never retires the parity (logged; an open design point, part 1's report).
+//! A placement counts as LIVE (in [`retire_ready`], [`copy_to`], field 16 and every re-check; S6e (c) M2) only when its
+//! node is live (and not absent) AND its pool is present and `Active` in the view the decision is made in: a copy on a
+//! Failed, Retired or absent pool of a live node is never counted, although its row still lists it.
+//!
+//! The target of a copy ([`copy_to`]) is a bound server holding no live placement of the member, chosen by the row's
+//! rotation; on it, an Active pool of an eligible live PEER node the member's row does not name (staged through C4, never
+//! an unknown-server or absent node, SEAM-11 INV-TOP-12), or, only when no peer node of that server qualifies and that
+//! server is THIS node's own (the owner's, with one node per server: the 3-server E3 case), one of this node's own
+//! Active pools holding no placement of the stripe (S6e (c) part 2, XO ruling of 24 November 2026). A local copy is the
+//! same record (id, header TLVs, bytes) written through the drive job the PUT path writes the coordinator's own EC
+//! members with ([`super::ec_rebuild::stage_local`]: the pool's writer threads, the store's receipt after its
+//! `fdatasync`), pinned against this node's reclaim sweep from before the write until its CAS or abandon (to the sweep
+//! the copy is a moved copy until a row names it; the pin keeps it). Its commit-time re-check is the same as a peer
+//! copy's (this node live and a member, its epoch, server binding and pool unchanged) with the pin's confirm INSTEAD of
+//! the `StageStatus` probe; its write is the same ADD-placement CasWrite. Where no peer node qualifies and this node has
+//! no qualifying pool (or no local write), the member has no target: the step converts what it can and never retires
+//! the parity (logged).
 //!
 //! A crash at any point leaves every data member at or above its live placement count before the step (each write only
 //! adds a placement, and the parity is retired only after every data member is on two live servers); an unconfirmed
-//! copy is named by no row and is reclaimed by its target's staging lease.
+//! copy is named by no row and is reclaimed by its target's sweep once its pin is gone (a crash drops every pin: they
+//! are in memory).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -62,13 +75,13 @@ use nv_stx_object_io::pipeline::drive_io::DriveId;
 use nv_stx_object_io::pipeline::ec::ParityCoder;
 use nv_stx_object_io::pipeline::reclaim::{retirable, retiring_row};
 use nv_stx_topology::layout::ec_coverage;
-use nv_stx_topology::placement::{PoolState, ProtectionPolicyId, TopologySnapshot};
+use nv_stx_topology::placement::{NodeLifecycle, PoolState, ProtectionPolicyId, TopologySnapshot};
 use nv_stx_topology::protection::{ProtectionPolicy, ProtectionScheme};
 use nv_stx_types::id::{NodeId, ServerId};
 
 use super::ec_rebuild::{
-    OneStage, RebuildIo, RebuildTarget, confirm_stage, header_tlvs, is_raw, read_checked,
-    rebuild_target, refuse, regenerate, stage_one, stripe_members,
+    LocalOne, LocalStage, OneStage, RebuildIo, RebuildTarget, confirm_stage, header_tlvs, is_raw,
+    read_checked, rebuild_target, refuse, regenerate, stage_local, stage_one, stripe_members,
 };
 use super::{CasWrite, ReprotectStep, ReprotectView, StageFuture, StepKind, Unit, row_rotation};
 use crate::exec::peer_client::ec::{PROBE_CALL_MS, PeerEcStager, PiecePlan, PieceSlot};
@@ -83,7 +96,7 @@ pub(crate) struct Held {
     pub(crate) pool: DriveId,
     /// The node's bound server in the view (`None`: unknown, never counted).
     pub(crate) server: Option<ServerId>,
-    /// The node is live (and not absent) in the view.
+    /// The placement is live in the view: its node live (and not absent) and its pool present and `Active` (M2).
     pub(crate) live: bool,
 }
 
@@ -158,7 +171,8 @@ fn stripe_of(policy: ProtectionPolicyId, unit: &Unit, view: &ReprotectView<'_>) 
                 node,
                 pool,
                 server: view.server(&node),
-                live: view.is_live(&node),
+                // S6e (c) M2: a placement on a pool that is not Active in this view holds nothing counted
+                live: view.placed_live(&node, &pool),
             });
         }
         members.push(held);
@@ -180,15 +194,25 @@ fn stripe_of(policy: ProtectionPolicyId, unit: &Unit, view: &ReprotectView<'_>) 
     })
 }
 
-/// Where member `placements`' next copy goes in `view`, never on `me`, by `rotation` (the member row's, DESIGN §3.3
-/// `H(..) mod S`, as `copy_target`): the candidate servers (bound, holding no LIVE placement of the member, with an
-/// Active pool of an eligible live node that the member's row does not name), sorted by server id, the one at
-/// `rotation mod S`; on it, a pool holding no placement of the stripe (`stripe_pools`) first, then the lowest
-/// `(node, pool)`. `None` when there is none (module doc).
+/// Whether `me` may take a copy on its own pools in `view`: live (and not absent), a ready `Member` of the snapshot.
+fn local_ok(me: NodeId, view: &ReprotectView<'_>) -> bool {
+    view.is_live(&me)
+        && view
+            .snapshot
+            .node(&me)
+            .is_some_and(|n| n.lifecycle == NodeLifecycle::Member && n.instance_ready)
+}
+
+/// Where member `placements`' next copy goes in `view`, by `rotation` (the member row's, DESIGN §3.3 `H(..) mod S`, as
+/// `copy_target`): the candidate servers (bound, holding no LIVE placement of the member, with an Active pool of an
+/// eligible live PEER node that the member's row does not name, or, with `local`, `me`'s own server through one of its
+/// own Active pools holding no placement of the stripe), sorted by server id, the one at `rotation mod S`; on it, a
+/// peer's pool holding no placement of the stripe (`stripe_pools`) first, then the lowest peer `(node, pool)`, and only
+/// with no peer node there, `me`'s lowest such pool. `None` when there is none (module doc).
 pub(crate) fn copy_to(
     placements: &[Held],
     stripe_pools: &BTreeSet<DriveId>,
-    me: NodeId,
+    (me, local): (NodeId, bool),
     view: &ReprotectView<'_>,
     rotation: u64,
 ) -> Option<RebuildTarget> {
@@ -213,6 +237,25 @@ pub(crate) fn copy_to(
         let cand = (stripe_pools.contains(&pool), node, pool);
         let best = free.entry(server).or_insert(cand);
         *best = (*best).min(cand);
+    }
+    // S6e (c) part 2: this node's own server, when no peer node of it qualifies: one of its own Active pools holding
+    // no placement of the stripe (a member's copy never beside another member's record on this node)
+    if local
+        && !named.contains(&me)
+        && local_ok(me, view)
+        && let Some(server) = view.server(&me)
+        && !taken.contains(&server)
+        && !free.contains_key(&server)
+        && let Some(pool) = view
+            .snapshot
+            .pools
+            .iter()
+            .filter(|p| p.node == me && p.state == PoolState::Active)
+            .map(|p| *p.pool.as_bytes())
+            .filter(|p| !stripe_pools.contains(p))
+            .min()
+    {
+        free.insert(server, (false, me, pool));
     }
     let len = u64::try_from(free.len()).ok().filter(|l| *l > 0)?;
     let start = usize::try_from(rotation % len).ok()?;
@@ -286,11 +329,34 @@ pub(crate) struct CopyStaged {
     pub(crate) receipt: DurabilityReceipt,
     /// The member had no live placement: its bytes were decoded from `k` live members.
     pub(crate) decoded: bool,
-    /// The member's placements live at the pass (each must still be live at the commit).
-    pub(crate) live_at_pass: Vec<NodeId>,
+    /// The member's placements `(node, pool)` live at the pass (each must still be live at the commit).
+    pub(crate) live_at_pass: Vec<(NodeId, DriveId)>,
     /// The snapshot the target was chosen from (its placement epoch).
     pub(crate) selected_at: TopologySnapshot,
-    stager: PeerEcStager<'static>,
+    hold: CopyHold,
+}
+
+/// What holds a staged copy until its commit or abandon.
+enum CopyHold {
+    /// A peer's C4 stage (its target pins the record): the probe and `AbandonStage` go through it.
+    Peer(Box<PeerEcStager<'static>>),
+    /// This node's own copy and its reclaim pin (S6e (c) part 2).
+    Local(LocalStage),
+}
+
+impl CopyStaged {
+    /// The copy is on this node's own pool (no C4 stage).
+    pub(crate) fn is_local(&self) -> bool {
+        matches!(self.hold, CopyHold::Local(_))
+    }
+
+    /// (tests) A local copy's pin lapses, as if its time had passed.
+    #[cfg(test)]
+    pub(crate) fn expire_local_pin(&self) {
+        if let CopyHold::Local(l) = &self.hold {
+            l.expire();
+        }
+    }
 }
 
 /// What [`ConvertToCopies::stage`] leaves: one copy staged (Action A), or nothing (Action B, the parity retire).
@@ -308,6 +374,7 @@ impl core::fmt::Debug for ConvertStaged {
                 .field("target", &c.target)
                 .field("index", &c.index)
                 .field("decoded", &c.decoded)
+                .field("local", &c.is_local())
                 .finish_non_exhaustive(),
             Self::Retire => f.write_str("Retire"),
         }
@@ -407,13 +474,14 @@ impl ConvertToCopies {
                 continue;
             }
             let rotation = unit.rows.get(i).map_or(0, |u| row_rotation(&u.row));
-            match copy_to(placements, &stripe_pools, self.me, view, rotation) {
+            let local = self.io.local_drives().is_some();
+            match copy_to(placements, &stripe_pools, (self.me, local), view, rotation) {
                 Some(target) => return Some(Next::Copy { member: i, target }),
                 None => tracing::warn!(
                     ec.member = i,
                     ec.live_servers = live_servers(placements).len(),
-                    "S4.32 S6e: no target for a data member's next copy (no other eligible node on a server without a \
-                     live copy); the parity is not retired"
+                    "S4.32 S6e: no target for a data member's next copy (no eligible peer node, nor a free pool of \
+                     this node, on a server without a live copy); the parity is not retired"
                 ),
             }
         }
@@ -568,15 +636,54 @@ impl ConvertToCopies {
             .get(member)
             .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
         let index = u32::try_from(placements.len()).map_err(|_| refuse(err::ERR_INTERNAL))?;
-        let live_at_pass: Vec<NodeId> = placements
+        let live_at_pass: Vec<(NodeId, DriveId)> = placements
             .iter()
             .filter(|h| h.live)
-            .map(|h| h.node)
+            .map(|h| (h.node, h.pool))
             .collect();
         let staging_lease = self
             .io
             .staging_lease(unit)
             .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        if target.node == self.me {
+            // S6e (c) part 2: this node's own pool, under the kernel's WRITE scope there; refused before any read
+            let scope = self
+                .io
+                .local_scope(unit, &target.pool)
+                .ok_or_else(|| refuse(io::IO_ADMISSION_REJECTED))?;
+            let (payload, tlvs, decoded) = self.bytes(unit, &st, member, view).await?;
+            tracing::debug!(
+                ec.member = member,
+                ec.decoded = decoded,
+                "S4.32 S6e: writing one more copy of a data member of an exposed stripe on this node's own pool"
+            );
+            let (receipt, local) = stage_local(
+                &*self.io,
+                unit,
+                LocalOne {
+                    kind: StepKind::ConvertToCopies,
+                    member,
+                    me: self.me,
+                    pool: target.pool,
+                    scope,
+                    payload,
+                    tlvs,
+                    staging_lease,
+                },
+                view,
+            )
+            .await?;
+            return Ok(ConvertStaged::Copy(Box::new(CopyStaged {
+                member,
+                target,
+                index,
+                receipt,
+                decoded,
+                live_at_pass,
+                selected_at: view.snapshot.clone(),
+                hold: CopyHold::Local(local),
+            })));
+        }
         let allocation = self
             .io
             .allocation(unit, &target.node, &target.pool)
@@ -626,7 +733,7 @@ impl ConvertToCopies {
             decoded,
             live_at_pass,
             selected_at: view.snapshot.clone(),
-            stager,
+            hold: CopyHold::Peer(Box::new(stager)),
         })))
     }
 
@@ -648,7 +755,13 @@ impl ConvertToCopies {
         };
         let t = c.target.node;
         // SEAM-11 INV-TOP-41: the target is still a live, eligible member, at the epoch it was chosen at, on its server
-        if !fresh.is_live(&t) || !fresh.eligible.contains(&t) {
+        // (this node, for a local copy: live and a ready member; it takes no C4 session to itself)
+        let still = if c.is_local() {
+            t == self.me && local_ok(t, fresh)
+        } else {
+            fresh.is_live(&t) && fresh.eligible.contains(&t)
+        };
+        if !still {
             return Err(refused("the target is no longer live and eligible"));
         }
         let (Some(was), Some(now)) = (c.selected_at.node(&t), fresh.snapshot.node(&t)) else {
@@ -660,10 +773,7 @@ impl ConvertToCopies {
         if now.server != Some(c.target.server) {
             return Err(refused("the target's server binding changed"));
         }
-        let pool_active = fresh.snapshot.pools.iter().any(|p| {
-            p.node == t && *p.pool.as_bytes() == c.target.pool && p.state == PoolState::Active
-        });
-        if !pool_active {
+        if !fresh.pool_active(&t, &c.target.pool) {
             return Err(refused("the target's pool is no longer Active"));
         }
         let Some(st) = stripe_of(self.policy, unit, fresh) else {
@@ -683,7 +793,7 @@ impl ConvertToCopies {
             return Err(refused("the target's server already holds a live copy"));
         }
         // the member's placements live at the pass are still live (the view the copy was chosen in still holds)
-        if c.live_at_pass.iter().any(|n| !fresh.is_live(n)) {
+        if c.live_at_pass.iter().any(|(n, p)| !fresh.placed_live(n, p)) {
             return Err(refused("a placement live at the pass is no longer live"));
         }
         Ok(())
@@ -763,24 +873,25 @@ impl ConvertToCopies {
             let next = if i >= ku {
                 // the reclaim's own Live -> Retiring transition; the sweep takes the record after the delay
                 retiring_row(u.row.clone(), now_ms)
-            } else if field16 {
-                // SEAM-03 INV-MD-38: field 16 counted from the data as written, at a floor that lets a stripe row carry it
+            } else {
                 let mut next = u.row.clone();
-                next.coverage = Some(coverage.clone());
-                if let Some(s) = next.stripe.as_mut() {
-                    s.member_count = width;
+                if field16 {
+                    // SEAM-03 INV-MD-38: field 16 counted from the data as written, at a floor that lets a stripe row
+                    // carry it
+                    next.coverage = Some(coverage.clone());
+                    if let Some(s) = next.stripe.as_mut() {
+                        s.member_count = width;
+                    }
                 }
                 next
-            } else {
-                continue;
             };
-            if next != u.row {
-                out.push(CasWrite {
-                    key: u.key.clone(),
-                    next,
-                    expected: u.revision,
-                });
-            }
+            // SEAM-05 INV-IO-35: (S6e (c) M1) EVERY row is written at its read revision, each data row the retire relies
+            // on included (unchanged below the stripe floor): a writer that changed one since the read fails the CAS
+            out.push(CasWrite {
+                key: u.key.clone(),
+                next,
+                expected: u.revision,
+            });
         }
         tracing::info!(
             ec.distinct = coverage.distinct_servers,
@@ -822,8 +933,14 @@ impl ReprotectStep for ConvertToCopies {
             ConvertStaged::Retire => retire_ready(self.policy, unit, fresh).map(|_| ()),
             ConvertStaged::Copy(c) => {
                 self.recheck_copy(unit, c, fresh)?;
-                // SEAM-05 INV-IO-01: then the one stage-pin probe; nothing is committed unless the copy is still Durable
-                confirm_stage(c.member, c.target.node, &c.stager, fresh.deadline)
+                match &c.hold {
+                    // SEAM-05 INV-IO-01: then the one stage-pin probe; nothing is committed unless the copy is Durable
+                    CopyHold::Peer(stager) => {
+                        confirm_stage(c.member, c.target.node, stager, fresh.deadline)
+                    }
+                    // SEAM-05 INV-IO-01: a local copy: its reclaim pin still holds, instead of a probe
+                    CopyHold::Local(l) => l.confirm(c.member, fresh.deadline),
+                }
             }
         }
     }
@@ -842,7 +959,18 @@ impl ReprotectStep for ConvertToCopies {
 
     fn abandon(&self, staged: ConvertStaged) {
         if let ConvertStaged::Copy(c) = staged {
-            c.stager.abandon_all(PROBE_CALL_MS);
+            let CopyStaged { member, hold, .. } = *c;
+            match hold {
+                CopyHold::Peer(stager) => stager.abandon_all(PROBE_CALL_MS),
+                // the pin goes: the copy, named by no row, is left to this node's sweep (as an abandoned peer stage's)
+                CopyHold::Local(l) => {
+                    tracing::info!(
+                        ec.member = member,
+                        "S4.32 S6e: a local copy abandoned; its reclaim pin is released"
+                    );
+                    drop(l);
+                }
+            }
         }
     }
 }

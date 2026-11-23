@@ -65,6 +65,21 @@ impl ReprotectView<'_> {
         self.live.contains(node) && !self.absent.contains(node)
     }
 
+    /// (S4.32 S6e (c) M2) Whether `node`'s pool `pool` is in the snapshot and `Active`.
+    fn pool_active(&self, node: &NodeId, pool: &[u8; 16]) -> bool {
+        self.snapshot
+            .pools
+            .iter()
+            .any(|p| p.node == *node && p.pool.as_bytes() == pool && p.state == PoolState::Active)
+    }
+
+    /// (S4.32 S6e (c) M2) Whether a placement on `node`'s pool `pool` counts as live: its node live (and not absent)
+    /// AND its pool present and `Active` in the snapshot. A placement on a Failed, Retired, otherwise not `Active` or
+    /// absent pool holds nothing a step may rely on, although its row still lists it.
+    fn placed_live(&self, node: &NodeId, pool: &[u8; 16]) -> bool {
+        self.is_live(node) && self.pool_active(node, pool)
+    }
+
     /// The pools a new placement may go to: each `Active` pool of the snapshot on an eligible, live node (a pool that
     /// is not writable is in the snapshot with another [`PoolState`], so it is never returned). A step applies its own
     /// caps on top (distinct pools, at most 2 pieces per server for EC).

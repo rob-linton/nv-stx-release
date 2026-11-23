@@ -36,10 +36,14 @@ use std::time::Instant;
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use nv_stx_auth::capability::{MAX_REPLICA_RECORDS, ReplicaAllocation};
 use nv_stx_encoded_store::receipt::DurabilityReceipt;
-use nv_stx_encoded_store::store::{StoreOps, StoreScope};
+use nv_stx_encoded_store::store::{StoreOps, StoreScope, WriteIo};
 use nv_stx_errors::{NvStxError, err, io};
+use nv_stx_format::desc::MediaClass;
+use nv_stx_format::segment::LaneClass;
 use nv_stx_kernel::authority::replica_write::{ReplicaWriteIssue, issue_replica_write};
-use nv_stx_object_io::pipeline::drive_io::{DriveFuture, DriveId, DynDriveIo, WriteDone, WriteJob};
+use nv_stx_object_io::pipeline::drive_io::{
+    DriveFuture, DriveId, DynDriveIo, OwnedRecord, WriteDone, WriteJob,
+};
 use nv_stx_object_io::pipeline::ec::CopyRows;
 use nv_stx_rpc::proto::peer as pp;
 use nv_stx_types::context::RequestContext;
@@ -1031,6 +1035,32 @@ pub(crate) fn ec_stager(
         Box::new(CopierLanes(Arc::clone(copier))),
         Box::new(move || clock.now_ms()),
         Box::new(mint),
+    )
+}
+
+/// (S4.32 S6e (c) part 2, XO ruling of 24 November 2026) A re-protect copy of ONE member record on this node's own pool
+/// `pool` of `drives`, written exactly as the PUT path writes the coordinator's own EC members (object-io `put_ec`'s
+/// member job: the record alone on the pool's own writer threads, lane `LargeSequential`, media `Nvme`, the pool's
+/// `WriteIo::Pool` path) under the kernel's WRITE `scope` of the namespace there. The future answers the store's SEAM-04
+/// receipt after the pool's `fdatasync` (INV-PF-11), or its refusal. Named only from
+/// `exec::reprotect::ec_rebuild::stage_local`, which pins the record against this node's sweep before calling it.
+pub(crate) fn local_copy<'a>(
+    drives: &'a dyn DynDriveIo,
+    pool: DriveId,
+    scope: StoreScope,
+    record: OwnedRecord,
+) -> DriveFuture<'a> {
+    drives.write_job(
+        pool,
+        WriteJob {
+            scope,
+            lane: LaneClass::LargeSequential,
+            media: MediaClass::Nvme,
+            records: vec![record],
+            stream: None,
+            // as an EC member's own write: the pool's path (SEAM-04 owner's condition 3)
+            io: WriteIo::Pool,
+        },
     )
 }
 
