@@ -162,6 +162,10 @@ PENDING_BODIES = {
     # 0x0344, checked free against main and every open PR branch, 17 November 2026)
     ("infrastructure", 0x0E): [(0x0343, 1, "ServiceAssignment", "service-assignment.v1.proto")],
     ("infrastructure", 0x11): [(0x0344, 1, "TelemetryAssignment", "telemetry-assignment.v1.proto")],
+    # q192 G5 PR3 part A (the SEAM-03 owner nv-stx5's and the XO's ruling): the infrastructure Pool 0x08 record, a pool's
+    # POOL.desc identity and registration row (0x0355; 0x0354 is held by an open branch, 0x0355 checked free against main
+    # and every origin/PR branch, 23 November 2026)
+    ("infrastructure", 0x08): [(0x0355, 1, "PoolRecord", "pool.v1.proto")],
     # S4.20 P1b-1: SEAM-25's intake ledger bodies (OD-BIL-12: 0x19xx), the owner's own proto files (§3.6.11: MD keeps
     # no copy)
     ("administrative", 0x14): [(0x1901, 1, "IntakeCursor", "schemas/records/bil/intake-cursor.v1.proto")],

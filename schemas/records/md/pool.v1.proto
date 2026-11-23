@@ -1,0 +1,29 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-03 §3.6 record body (q192 G5 PR3 part A; the SEAM-03 owner nv-stx5's and the XO's ruling): the infrastructure
+// Pool `0x08` record (`schema_id` 0x0355, a pilot allocation in MD's 0x03xx range; `schema_version` 1), tuple
+// `pool_id:id128`: key `01 10 08 <pool_id>`. One record per XFS pool: the record-backed registration of the pool beside
+// the signed catalog's `pools[]` rows (OD-MD-29 item (11)). The body is exactly the pool's POOL.desc identity (SEAM-04
+// §3.5: pool_id, node_id, fs_uuid, pool_generation) and its registration row (mount, attachment); nothing else. Written
+// only by CP-019's `insert_pool_record`, insert-if-absent (an identical re-insert is a no-op, a differing one is
+// MD_CONFLICT; no delete), for the caller's own admitted storage node; read once at storage start by CP-019's
+// infrastructure registration reader, and cross-checked against POOL.desc at open. Decode rules R1, R2 and R4
+// (§3.6.11) plus: field 1 equals the key's pool (refused on read and on write); every ID is 16 bytes and non-zero;
+// mount is absolute in its one normalized spelling (not `/`, at most 4095 bytes, no control character, no empty, `.` or
+// `..` segment); attachment is 1, 2 or 3 (4 `unknown` and every other code refused); pool_generation >= 1. Every
+// refusal is MD_VALUE_MALFORMED. The value header's owner is all-zero (infrastructure, INV-MD-05) and its
+// `record_revision` is 1. Field numbers are never reused.
+syntax = "proto3";
+
+package nvstx.md.v1;
+
+// 0x0355, infrastructure family 0x08.
+message PoolRecord {
+  bytes pool_id = 1;                 // SEAM-02 PoolId, 16 B, never all-zero; equal to the key's
+  bytes node_id = 2;                 // SEAM-02 NodeId of the storage node that opens the pool, 16 B, never all-zero
+  bytes fs_uuid = 3;                 // the filesystem UUID POOL.desc names, 16 B, never all-zero
+  string mount = 4;                  // the mount path, absolute in its one normalized spelling
+  uint32 attachment = 5;             // SEAM-04 §3.10 class: 1 dpu-pcie, 2 dpu-hba, 3 host-exported
+  uint64 pool_generation = 6;        // POOL.desc pool_generation (SEAM-04 §3.5 offset 104), >= 1
+}
