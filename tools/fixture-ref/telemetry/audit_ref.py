@@ -1031,6 +1031,33 @@ def validate_member(name, m):
         need(m.get("seq", 0) >= 1, "details.seq")
         need(len(m.get("inputs_digest", b"")) == 32, "details.inputs_digest")
         need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
+    elif name == "bil_credit_note_issued":
+        # S4.20 P4a (SEAM-25 INV-BIL-35): the namespace, the credit note and the credited invoice by their 16-byte IDs,
+        # the gap-free number (1-64 bytes) and its sequence from 1 and the request key's 8-byte fingerprint; never an
+        # amount, a line, a reason text or the key
+        common_ok(m.get("common"))
+        need(id16(m.get("namespace_id", b"")), "details.namespace_id")
+        need(id16(m.get("credit_note_id", b"")), "details.credit_note_id")
+        need(id16(m.get("invoice_id", b"")), "details.invoice_id")
+        need(1 <= utf8len(m.get("number", "")) <= 64, "details.number")
+        need(m.get("seq", 0) >= 1, "details.seq")
+        need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
+    elif name == "bil_payment_recorded":
+        # S4.20 P4a (SEAM-25 INV-BIL-35): the namespace, the payment record and the invoice by their 16-byte IDs, the
+        # payment kind 1-4 (external_reference, manual_entry, refund, reversal), the reversed record's 16-byte ID
+        # exactly when the kind is 4 (else empty) and the request key's 8-byte fingerprint; never an amount, the
+        # external reference or the key
+        common_ok(m.get("common"))
+        need(id16(m.get("namespace_id", b"")), "details.namespace_id")
+        need(id16(m.get("payment_record_id", b"")), "details.payment_record_id")
+        need(id16(m.get("invoice_id", b"")), "details.invoice_id")
+        pk = m.get("payment_kind", 0)
+        need(1 <= pk <= 4, "details.payment_kind")
+        if pk == 4:
+            need(id16(m.get("reverses", b"")), "details.reverses")
+        else:
+            need(m.get("reverses", b"") == b"", "details.reverses")
+        need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
     elif name == "mgt_dev_fault":
         # S2.13 PR-3, from the proto's field comments: an arm or disarm names one storage fault (an arm also its
         # lifetime and hit bound, a disarm neither), a disarm-all only the count storage removed
@@ -1700,6 +1727,14 @@ K_RECOVERY_RECONCILED = 0x00070025
 K_BIL_INVOICE_DRAFTED, TENANTS_BILLING_INVOICES_CREATE = 0x00070026, 164
 K_BIL_INVOICE_FINALIZED, TENANTS_BILLING_INVOICES_FINALIZE = 0x00070027, 165
 INVOICE = bytes.fromhex("69780000000000000000000000000031")
+# S4.20 P4a (SEAM-25; nv-stx3's SEAM-18 allocation, 23 November 2026): nv-stx-storage's T1 records of a credit note
+# (POST /v1/tenants/{tenant_id}/billing/credit-notes, action 166 tenants.billing.credit_notes.create) and of a payment
+# record (POST /v1/tenants/{tenant_id}/billing/payment-records, action 167 tenants.billing.payment_records.create)
+K_BIL_CREDIT_NOTE_ISSUED, TENANTS_BILLING_CREDIT_NOTES_CREATE = 0x00070028, 166
+K_BIL_PAYMENT_RECORDED, TENANTS_BILLING_PAYMENT_RECORDS_CREATE = 0x00070029, 167
+CREDIT_NOTE = bytes.fromhex("636e0000000000000000000000000032")
+PAYMENT_RECORD = bytes.fromhex("70790000000000000000000000000033")
+REVERSED_PAYMENT = bytes.fromhex("70790000000000000000000000000034")
 # S5.8 slice 9 (XO ruling R2; nv-stx3's SEAM-18 ledger, 20 November 2026): the frontend host agent's J1 record of a
 # reconcile change after a CP-023 internal read; no route, so action 1 = unrouted; no details
 K_FRONTEND_CONFIG_INTERNAL_READ, UNROUTED = 0x00070023, 1
@@ -3130,6 +3165,37 @@ def goldens():
                   action=action, request_id=REQ, trace_id=REQ, idempotency_digest=IDEM)
         ev["details"] = {member: details}
         g[name] = ev
+    # S4.20 P4a: nv-stx-storage commits a super administrator's credit note against a finalized invoice (POST
+    # /v1/tenants/{tenant_id}/billing/credit-notes) and payment records against an invoice (POST .../billing/
+    # payment-records; a manual entry, then a reversal of an earlier record), each T1 record the namespace's
+    # audit.required event (outbox partition 0) in the route-origin records.commit of the BillingDocument 0x1E insert
+    # (the credit note's with the BillingSystem 0x1F credit-note number counter); actor the dispatch's principal, target
+    # the credit note or the payment record, actions 166 and 167, the request key's binding in field 15. Ids, counters,
+    # the number and codes only: never an amount, a reason text or the external reference
+    for n, kind, name, action, member, rkind, rid, details in (
+            (203, K_BIL_CREDIT_NOTE_ISSUED, "kind-bil-credit-note-issued", TENANTS_BILLING_CREDIT_NOTES_CREATE,
+             "bil_credit_note_issued", "credit_note", CREDIT_NOTE, {
+                 "common": common("tenants.billing.credit_notes.create", origin=2), "namespace_id": NAMESPACE,
+                 "credit_note_id": CREDIT_NOTE, "invoice_id": INVOICE, "number": "INV-CN-2026-000001", "seq": 1,
+                 "key_fingerprint": bytes.fromhex("a1b2c3d401020313")}),
+            (204, K_BIL_PAYMENT_RECORDED, "kind-bil-payment-recorded", TENANTS_BILLING_PAYMENT_RECORDS_CREATE,
+             "bil_payment_recorded", "payment_record", REVERSED_PAYMENT, {
+                 "common": common("tenants.billing.payment_records.create", origin=2), "namespace_id": NAMESPACE,
+                 "payment_record_id": REVERSED_PAYMENT, "invoice_id": INVOICE, "payment_kind": 2,
+                 "key_fingerprint": bytes.fromhex("a1b2c3d401020314")}),
+            (205, K_BIL_PAYMENT_RECORDED, "kind-bil-payment-recorded-reversal", TENANTS_BILLING_PAYMENT_RECORDS_CREATE,
+             "bil_payment_recorded", "payment_record", PAYMENT_RECORD, {
+                 "common": common("tenants.billing.payment_records.create", origin=2), "namespace_id": NAMESPACE,
+                 "payment_record_id": PAYMENT_RECORD, "invoice_id": INVOICE, "payment_kind": 4,
+                 "reverses": REVERSED_PAYMENT, "key_fingerprint": bytes.fromhex("a1b2c3d401020315")})):
+        ev = base(n, kind)
+        ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+                  source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+                  actor={"principal": {"principal_id": PRINCIPAL}},
+                  target={"scope": dict(profile_ns), "resource_kind": rkind, "resource_id": rid},
+                  action=action, request_id=REQ, trace_id=REQ, idempotency_digest=IDEM)
+        ev["details"] = {member: details}
+        g[name] = ev
     # S3.6 slice 1b: CP-019 creates a namespace in a tenant for a super administrator's POST
     # /v1/tenants/{tenant_id}/namespaces, its T2 record appended in the create's transaction (the system's stream,
     # partition 0); actor the creator, target the new namespace (its namespace scope), action 142, the actor key digest
@@ -3976,6 +4042,36 @@ def refusals(g):
             ("finalized-no-fingerprint", "kind-bil-invoice-finalized", bif, "Invalid(details.key_fingerprint)",
              {"key_fingerprint": b""})):
         mutate("refuse-bil-invoice-" + n, pair, reason, lambda e, m=member, c=change: e["details"][m].update(c))
+    # S4.20 P4a: a credit-note or payment record off one field rule (no common block, a zero namespace, a short or zero
+    # document or invoice ID, an empty or over-long number, sequence 0, a key fingerprint that is not 8 bytes, a payment
+    # kind outside 1-4, a reversal without its reversed record or with a zero one, a non-reversal naming one)
+    bcn, bpr = "bil_credit_note_issued", "bil_payment_recorded"
+    cn, pr, prr = "kind-bil-credit-note-issued", "kind-bil-payment-recorded", "kind-bil-payment-recorded-reversal"
+    for n, pair, member, reason, change in (
+            ("credit-note-no-common", cn, bcn, "Missing(details.common)", {"common": None}),
+            ("credit-note-zero-namespace", cn, bcn, "Invalid(details.namespace_id)", {"namespace_id": bytes(16)}),
+            ("credit-note-zero-id", cn, bcn, "Invalid(details.credit_note_id)", {"credit_note_id": bytes(16)}),
+            ("credit-note-short-id", cn, bcn, "Invalid(details.credit_note_id)",
+             {"credit_note_id": CREDIT_NOTE[:15]}),
+            ("credit-note-zero-invoice", cn, bcn, "Invalid(details.invoice_id)", {"invoice_id": bytes(16)}),
+            ("credit-note-empty-number", cn, bcn, "Invalid(details.number)", {"number": ""}),
+            ("credit-note-long-number", cn, bcn, "Invalid(details.number)", {"number": "N" * 65}),
+            ("credit-note-seq-0", cn, bcn, "Invalid(details.seq)", {"seq": 0}),
+            ("credit-note-fingerprint-32", cn, bcn, "Invalid(details.key_fingerprint)", {"key_fingerprint": IDEM}),
+            ("payment-no-common", pr, bpr, "Missing(details.common)", {"common": None}),
+            ("payment-zero-namespace", pr, bpr, "Invalid(details.namespace_id)", {"namespace_id": bytes(16)}),
+            ("payment-zero-id", pr, bpr, "Invalid(details.payment_record_id)", {"payment_record_id": bytes(16)}),
+            ("payment-short-invoice", pr, bpr, "Invalid(details.invoice_id)", {"invoice_id": INVOICE[:15]}),
+            ("payment-kind-0", pr, bpr, "Invalid(details.payment_kind)", {"payment_kind": 0}),
+            ("payment-kind-5", pr, bpr, "Invalid(details.payment_kind)", {"payment_kind": 5}),
+            ("payment-non-reversal-reverses", pr, bpr, "Invalid(details.reverses)",
+             {"reverses": PAYMENT_RECORD}),
+            ("payment-reversal-no-reverses", prr, bpr, "Invalid(details.reverses)", {"reverses": b""}),
+            ("payment-reversal-zero-reverses", prr, bpr, "Invalid(details.reverses)", {"reverses": bytes(16)}),
+            ("payment-reversal-short-reverses", prr, bpr, "Invalid(details.reverses)",
+             {"reverses": REVERSED_PAYMENT[:15]}),
+            ("payment-no-fingerprint", pr, bpr, "Invalid(details.key_fingerprint)", {"key_fingerprint": b""})):
+        mutate("refuse-bil-" + n, pair, reason, lambda e, m=member, c=change: e["details"][m].update(c))
     # S3.6 slice 1b: a namespace-created record naming no tenant or no namespace
     tnc = "mgt_tenant_namespace_created"
     mutate("refuse-tenant-namespace-created-zero-tenant", "kind-mgt-tenant-namespace-created",

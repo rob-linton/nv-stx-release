@@ -255,6 +255,22 @@ pub(crate) fn os_lend(kind: u16) -> Option<[u8; 16]> {
         .ok()
         .map(|id| *id.as_bytes());
     }
+    // SEAM-02 INV-DM-24: (S4.20 P4a) the same terms for the CreditNoteId and PaymentRecordId a credit-note or
+    // payment-record create route is lent (`cluster_dispatch::ROUTE_LEND`)
+    if kind == <nv_stx_types::id::CreditNoteKind as IdKind>::KIND_CODE {
+        return ids::mint::<Agent, nv_stx_types::id::CreditNoteKind>(&mut OsEntropy(
+            SystemRandom::new(),
+        ))
+        .ok()
+        .map(|id| *id.as_bytes());
+    }
+    if kind == <nv_stx_types::id::PaymentRecordKind as IdKind>::KIND_CODE {
+        return ids::mint::<Agent, nv_stx_types::id::PaymentRecordKind>(&mut OsEntropy(
+            SystemRandom::new(),
+        ))
+        .ok()
+        .map(|id| *id.as_bytes());
+    }
     None
 }
 
@@ -424,6 +440,15 @@ pub(crate) fn tick_relay<'a>(
         let Ok(request) = dispatch::decode_request(n.body) else {
             return NestedAnswer::Respond(Err("ERR_MALFORMED_MESSAGE"));
         };
+        // SEAM-16 INV-EXT-14: (S4.20 P4a, nv-stx6's SEAM-16 L2 on #4059) only the agent lends: a nested request naming
+        // lent IDs (field 16) broke the method's contract, as on the route relay
+        if !request.lent_ids.is_empty() {
+            tracing::warn!(
+                provider = instance,
+                "provider tick: a nested request carrying lent IDs; session closed"
+            );
+            return NestedAnswer::Violation("a nested request carrying lent IDs");
+        }
         // SEAM-16 INV-EXT-14: (nv-stx6's (1)c and (B)) declared ∩ granted, checked here; storage's allowlist stays the
         // outer ceiling. Anything else is refused and nothing is forwarded
         if !grant.contains(&request.operation) {
@@ -466,6 +491,7 @@ pub(crate) fn tick_relay<'a>(
             provider_code: HOST_METHOD_METADATA_DISPATCH,
             provider: instance.to_owned(),
             release_digest: digest.to_vec(),
+            route_operation: String::new(),
         };
         match storage.forward(HandlerRole::Metadata, &id, n.body, origin) {
             Ok(answer) => NestedAnswer::Respond(Ok(answer.encode_to_vec())),

@@ -270,6 +270,11 @@ pub const CODES: &[(u32, &str)] = &[
     // 2026)
     (164, "tenants.billing.invoices.create"),
     (165, "tenants.billing.invoices.finalize"),
+    // S4.20 P4a (SEAM-25 §3.25): POST /v1/tenants/{tenant_id}/billing/credit-notes and POST
+    // .../billing/payment-records, the actions of CP-023's bil.credit_note.issued and bil.payment.recorded records;
+    // final codes granted by the XO (S4.20 P4a, 23 November 2026)
+    (166, "tenants.billing.credit_notes.create"),
+    (167, "tenants.billing.payment_records.create"),
     // S4.10 P2 (b): POST /v1/tenants/{tenant_id}/users/{user_id}/credential-resets, the action of CP-019's
     // auz.credential_reset.issued T2 record; code 173 granted by the XO in the number register (24 November 2026: 166 is
     // S4.20 P4a's, 167-172 are taken)

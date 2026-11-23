@@ -56,6 +56,14 @@
 //!   nothing sent. The `PrincipalContext` storage sees carries no roles, so this mapping is the one super-admin gate
 //!   (storage's `route_tenant_ok` still refuses another tenant's home). The create is lent one InvoiceId
 //!   ([`super::ROUTE_LEND`]).
+//! - **(S4.20 P4a) The tenant's credit notes and payment records.** `tenants.billing.credit_notes.create` and `.get`,
+//!   `tenants.billing.payment_records.create` and `.get` (`POST T/billing/credit-notes`, `GET
+//!   T/billing/credit-notes/{credit_note_id}`, `POST T/billing/payment-records`, `GET
+//!   T/billing/payment-records/{payment_record_id}`) take the invoices' path for their `mgmt:` actions, which only
+//!   `system.super-admin` holds: the same chain (the create body's `namespace_id`, the get's query word), the ID as path
+//!   parameter [`PARAM_CREDIT_NOTE_ID`] or [`PARAM_PAYMENT_RECORD_ID`], the same refusals of a tenant-home principal. A
+//!   credit-note create is lent one CreditNoteId, a payment-record create one PaymentRecordId ([`super::ROUTE_LEND`]);
+//!   the relay names the outer operation in each nested forward's origin, which storage ties the commit to.
 //! - **(S4.2-C) The System super-admin grant.** `system.role_bindings.create` ([`is_system_grant_row`],
 //!   `POST /v1/system/role-bindings`) is a System row a system principal writes: the outer `DISPATCH` is built by
 //!   [`super::outer_request_acting`] (`Acting::SystemGrant`): the key and body bound, the chain `[System(cluster)]` of
@@ -120,8 +128,10 @@
 use nv_stx_auth::catalogue::{
     ACTION_NAMESPACES_GET, ACTION_SYSTEM_INGRESS_GROUPS_READ, ACTION_SYSTEM_INGRESS_GROUPS_WRITE,
     ACTION_SYSTEM_TIME_POLICY_READ, ACTION_SYSTEM_TIME_POLICY_UPDATE, ACTION_TENANT_LIMITS_UPDATE,
-    ACTION_TENANT_NAMESPACES_LIST, ACTION_TENANTS_BILLING_INVOICES_CREATE,
+    ACTION_TENANT_NAMESPACES_LIST, ACTION_TENANTS_BILLING_CREDIT_NOTES_CREATE,
+    ACTION_TENANTS_BILLING_CREDIT_NOTES_GET, ACTION_TENANTS_BILLING_INVOICES_CREATE,
     ACTION_TENANTS_BILLING_INVOICES_FINALIZE, ACTION_TENANTS_BILLING_INVOICES_GET,
+    ACTION_TENANTS_BILLING_PAYMENT_RECORDS_CREATE, ACTION_TENANTS_BILLING_PAYMENT_RECORDS_GET,
     ACTION_TENANTS_GET, ACTION_TENANTS_LIST, ACTION_TENANTS_USERS_CREATE,
     ACTION_TENANTS_USERS_CREDENTIAL_RESETS_CREATE, ACTION_TENANTS_USERS_S3_CREDENTIALS_CREATE,
     ACTION_TENANTS_USERS_S3_CREDENTIALS_REVOKE,
@@ -243,6 +253,13 @@ fn system_tenant_action(row: &RouteSpec) -> Option<&'static str> {
         OP_TENANT_BILLING_INVOICES_CREATE => Some(ACTION_TENANTS_BILLING_INVOICES_CREATE),
         OP_TENANT_BILLING_INVOICES_GET => Some(ACTION_TENANTS_BILLING_INVOICES_GET),
         OP_TENANT_BILLING_INVOICES_FINALIZE => Some(ACTION_TENANTS_BILLING_INVOICES_FINALIZE),
+        // SEAM-14 INV-AUZ-17: (S4.20 P4a) credit notes and payment records the same: `system.super-admin` alone
+        OP_TENANT_BILLING_CREDIT_NOTES_CREATE => Some(ACTION_TENANTS_BILLING_CREDIT_NOTES_CREATE),
+        OP_TENANT_BILLING_CREDIT_NOTES_GET => Some(ACTION_TENANTS_BILLING_CREDIT_NOTES_GET),
+        OP_TENANT_BILLING_PAYMENT_RECORDS_CREATE => {
+            Some(ACTION_TENANTS_BILLING_PAYMENT_RECORDS_CREATE)
+        }
+        OP_TENANT_BILLING_PAYMENT_RECORDS_GET => Some(ACTION_TENANTS_BILLING_PAYMENT_RECORDS_GET),
         _ => None,
     }
 }
@@ -264,6 +281,46 @@ pub(crate) fn is_invoice_row(row: &RouteSpec) -> bool {
         OP_TENANT_BILLING_INVOICES_CREATE
             | OP_TENANT_BILLING_INVOICES_GET
             | OP_TENANT_BILLING_INVOICES_FINALIZE
+    )
+}
+
+/// (S4.20 P4a) `POST T/billing/credit-notes` (CP-023's `document_route::CREDIT_NOTE_CREATE`): a credit note against a
+/// finalized invoice; the agent lends it three CreditNoteIds, one per retry attempt ([`super::ROUTE_LEND`]).
+pub(crate) const OP_TENANT_BILLING_CREDIT_NOTES_CREATE: &str =
+    "tenants.billing.credit_notes.create";
+/// (S4.20 P4a) `GET T/billing/credit-notes/{credit_note_id}`.
+pub(crate) const OP_TENANT_BILLING_CREDIT_NOTES_GET: &str = "tenants.billing.credit_notes.get";
+/// (S4.20 P4a) `POST T/billing/payment-records` (CP-023's `document_route::PAYMENT_CREATE`); one lent PaymentRecordId.
+pub(crate) const OP_TENANT_BILLING_PAYMENT_RECORDS_CREATE: &str =
+    "tenants.billing.payment_records.create";
+/// (S4.20 P4a) `GET T/billing/payment-records/{payment_record_id}`.
+pub(crate) const OP_TENANT_BILLING_PAYMENT_RECORDS_GET: &str =
+    "tenants.billing.payment_records.get";
+/// (S4.20 P4a) The credit-note get's path parameter below the tenant.
+pub(crate) const PARAM_CREDIT_NOTE_ID: &str = "credit_note_id";
+/// (S4.20 P4a) The payment-record get's path parameter below the tenant.
+pub(crate) const PARAM_PAYMENT_RECORD_ID: &str = "payment_record_id";
+
+/// (S4.20 P4a) Whether `row` is one of the seven billing rows a super administrator alone acts on (the invoices, the
+/// credit notes and the payment records): each chains `[tenant, namespace]`.
+pub(crate) fn is_billing_row(row: &RouteSpec) -> bool {
+    is_invoice_row(row)
+        || matches!(
+            row.operation.0,
+            OP_TENANT_BILLING_CREDIT_NOTES_CREATE
+                | OP_TENANT_BILLING_CREDIT_NOTES_GET
+                | OP_TENANT_BILLING_PAYMENT_RECORDS_CREATE
+                | OP_TENANT_BILLING_PAYMENT_RECORDS_GET
+        )
+}
+
+/// (S4.20 P4a) Whether billing `row` is a create (no resource ID in its path; its namespace in the body).
+pub(crate) fn is_billing_create(row: &RouteSpec) -> bool {
+    matches!(
+        row.operation.0,
+        OP_TENANT_BILLING_INVOICES_CREATE
+            | OP_TENANT_BILLING_CREDIT_NOTES_CREATE
+            | OP_TENANT_BILLING_PAYMENT_RECORDS_CREATE
     )
 }
 
@@ -1049,3 +1106,7 @@ mod namespaces_tests;
 #[cfg(test)]
 #[path = "cluster_dispatch_system_invoices_tests.rs"]
 mod invoices_tests;
+
+#[cfg(test)]
+#[path = "cluster_dispatch_system_billing_docs_tests.rs"]
+mod billing_docs_tests;

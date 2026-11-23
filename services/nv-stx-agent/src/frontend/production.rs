@@ -134,6 +134,7 @@ impl FrontendSource for Cp023Source {
                 provider_code: HOST_METHOD_METADATA_DISPATCH,
                 provider: CP023.to_owned(),
                 release_digest: digest.to_vec(),
+                route_operation: String::new(),
             };
             match storage.forward(HandlerRole::Metadata, &id, n.body, origin) {
                 Ok(answer) => NestedAnswer::Respond(Ok(answer.encode_to_vec())),

@@ -2425,6 +2425,10 @@ mod provider_owned_read;
 #[path = "tests_provider_owned_p3.rs"]
 mod provider_owned_p3;
 
+// (S4.20 P4a) BillingDocument 0x1E, the ROUTE scope's own-row reads, and nv-stx5's L1/L2 on #4059
+#[path = "tests_provider_owned_p4a.rs"]
+mod provider_owned_p4a;
+
 // (S4.20 P1b-2a) the OutboxConsumerRegister scope (purpose 49): insert-if-absent of its own consumer's fresh rows only
 #[path = "tests_consumer_register.rs"]
 mod consumer_register;

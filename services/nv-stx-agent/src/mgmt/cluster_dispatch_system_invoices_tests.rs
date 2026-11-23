@@ -504,10 +504,18 @@ fn s420p3_the_invoice_rows_map_to_their_catalogue_actions() {
 }
 
 /// The static lend table: exactly the create row, one InvoiceId (0x0095) for family 0x1C's `invoice_id`; the
-/// production draw serves that kind with fresh non-zero IDs.
+/// production draw serves that kind with fresh non-zero IDs. (S4.20 P4a: the table's two further rows, the credit-note
+/// and payment-record creates', are pinned in `billing_docs_tests`; no other row lends family 0x1C.)
 #[test]
 fn s420p3_the_route_lend_table_lends_one_invoice_id_to_the_create_only() {
-    let [(op, lend)] = ROUTE_LEND;
+    let invoice_rows: Vec<_> = ROUTE_LEND
+        .iter()
+        .filter(|(_, l)| l.family == FAMILY || l.kind == INVOICE_KIND)
+        .collect();
+    let [(op, lend)] = invoice_rows.as_slice() else {
+        panic!("{} invoice lend rows", invoice_rows.len())
+    };
+    let (op, lend) = (*op, *lend);
     assert_eq!(op, OP_TENANT_BILLING_INVOICES_CREATE);
     assert_eq!(lend.kind, INVOICE_KIND);
     assert_eq!(lend.kind, <InvoiceKind as IdKind>::KIND_CODE);

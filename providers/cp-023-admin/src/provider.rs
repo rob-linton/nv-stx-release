@@ -347,6 +347,12 @@ pub fn route_full(
             &crate::billing::invoice_route::route(&request, forward),
         ));
     }
+    // S4.20 P4a: the credit notes and payment records (a super administrator's, the agent's System gate)
+    if crate::billing::document_route::serves(&request.operation) {
+        return Ok(prost::Message::encode_to_vec(
+            &crate::billing::document_route::route(&request, forward),
+        ));
+    }
     // S4.19 T3: the owner-only bucket ownership transfer
     if crate::bucket_ownership::serves(&request.operation) {
         return Ok(prost::Message::encode_to_vec(

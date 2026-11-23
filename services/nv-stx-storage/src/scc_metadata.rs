@@ -561,6 +561,18 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
 pub(crate) trait MetadataHandler: Send + Sync {
     /// Answers `request`, already checked and allowlisted for `origin`.
     fn handle(&self, origin: &Origin, request: &DispatchRequest) -> DispatchResponse;
+
+    /// (S4.20 P4a) [`Self::handle`] with the outer route operation the agent's relay named in the origin
+    /// (`scc::route_operation_of`; `None` outside a route dispatch). A handler that does not need it answers as
+    /// [`Self::handle`].
+    fn handle_routed(
+        &self,
+        origin: &Origin,
+        _route: Option<&str>,
+        request: &DispatchRequest,
+    ) -> DispatchResponse {
+        self.handle(origin, request)
+    }
 }
 
 /// What this launch says in `HelloAck`.
@@ -844,6 +856,8 @@ impl<'a, H: MetadataHandler + ?Sized> Session<'a, H> {
 
     /// The checks before the handler (module docs "Before any handler"), then the handler.
     fn dispatch(&self, role: &str, origin: Option<&scc::DispatchOrigin>, a: Assembled) -> Next {
+        // (S4.20 P4a) the outer route operation the agent's relay named, read before the origin is checked
+        let route = scc::route_operation_of(origin).map(str::to_owned);
         let origin = match scc::check_origin(origin) {
             Ok(o) => o,
             Err(e) => {
@@ -938,7 +952,9 @@ impl<'a, H: MetadataHandler + ?Sized> Session<'a, H> {
             release_digest = %digest,
             "SCC dispatch admitted"
         );
-        let answer = self.handler.handle(&origin, &request);
+        let answer = self
+            .handler
+            .handle_routed(&origin, route.as_deref(), &request);
         Next::Answer(split_dispatch_result(
             &a.request_id,
             &answer.encode_to_vec(),
@@ -2301,6 +2317,15 @@ pub(crate) fn session_live(
 
 impl MetadataHandler for ProductHandler {
     fn handle(&self, origin: &Origin, request: &DispatchRequest) -> DispatchResponse {
+        self.handle_routed(origin, None, request)
+    }
+
+    fn handle_routed(
+        &self,
+        origin: &Origin,
+        route: Option<&str>,
+        request: &DispatchRequest,
+    ) -> DispatchResponse {
         let Ok(id) = <[u8; 16]>::try_from(request.request_id.as_slice()) else {
             // decode_request checked it; never reached
             return DispatchResponse {
@@ -2496,6 +2521,7 @@ impl MetadataHandler for ProductHandler {
                 provider_records::answer_commit(
                     self,
                     origin,
+                    route,
                     &id,
                     request,
                     nv_stx_kernel_clock::read(),
