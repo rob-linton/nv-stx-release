@@ -4634,6 +4634,12 @@ def refusals(g):
            lambda e: mcd(e).update(pending_buckets=1))
     mutate("refuse-membership-released-short-truncated", mr, "Invalid(details.released_buckets)",
            lambda e: mcd(e).update(released_buckets_truncated=True))
+    # SEAM-18 owner (nv-stx3): a duplicated id, and 257 ids under a larger count (over the 256 cap)
+    mutate("refuse-membership-released-duplicate", mr, "Invalid(details.released_buckets)",
+           lambda e: mcd(e).update(released_buckets=bytes([0x0B] * 32)))
+    mutate("refuse-membership-released-over-cap", mr, "Invalid(details.released_buckets)",
+           lambda e: mcd(e).update(pending_buckets=1000,
+                                   released_buckets=b"".join((i + 1).to_bytes(16, "big") for i in range(257))))
     # q163 = B: a LIST_EXPIRED record names the expiring member and its TSO, no count, its buckets (16-byte, non-zero,
     # strictly ascending), or every bucket with none named, and the whole-bucket key range
     mx = "top-membership-changed-list-expired"
