@@ -1404,6 +1404,21 @@ details_schema = "audit-event.v1.proto#DepUpgradeSettled"
 owner_seam     = "SEAM-19"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-19 §3.18.1 (0x8041 completed, reverted_uncommitted, superseded_by_loaded); SEAM-17 §3.15, §3.23; q134 (XO 22 Nov 2026: settled by the product, no operator step)"
 
+# CP-001 / S4.23 T2 (b) P1 (code 0x000A000E and MGT audit_code 162 from the XO number register, 23 Nov 2026): a node
+# administrator delivered one of the storage service's webhook files through PUT
+# /v1/system/config/webhook-files/{webhook_file_name}. Written by the agent in the host-journal batch of the
+# host-journal type 0x0045 WebhookFileDelivery record that binds the helper's install_webhook_file request. `action` 162;
+# actor the session principal; target the node (resource_kind webhook_file). Details the destination name, the kind
+# (1 key, 2 trust_anchor), the content's SHA-256 and its length only: never the content, its base64 or a path.
+[[kind]]
+code           = 0x000A000E
+name           = "dep.storage.webhook_file_installed"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#DepStorageWebhookFileInstalled"
+owner_seam     = "SEAM-19"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-17 INV-MGT-13 (no secret in audit); SEAM-19 §3.6 (root effects through typed helper requests); operator ruling on CP-001 (webhook CA and key delivery is a product route)"
+
 # MASTER_PLAN §9.4.19 task 1, slice 1 (nv-stx3's ruling R3, 7 November 2026): the card-side record of `POST
 # /v1/system/console-bindings`, written by the agent in the register batch beside the pending 0x8021 binding and its
 # 0x8023 console_pairing claim. The first CON row; `action` 10 = system.console_bindings.create (SEAM-17 MGT

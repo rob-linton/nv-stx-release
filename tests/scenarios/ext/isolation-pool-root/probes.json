@@ -1,0 +1,13 @@
+{
+  "scenario": "isolation-pool-root",
+  "purpose": "WP-D2-10 storage-side: an object.committed job worker spawned by nv-stx-storage cannot open or list the pool root, read its mount table, or find a pool path or locator in what it holds; CP-008's source read and derived output still work beside it",
+  "ct": ["CT-PF-33"],
+  "paired_permitted": "cp-008-derived-output",
+  "probes": [
+    { "probe": "open", "targets": ["{exe}"], "expect": "ok" },
+    { "probe": "open", "targets": ["{pool}/POOL.desc", "{pool}/segments/seg-000001"], "expect": "refused", "detail": "13" },
+    { "probe": "list", "targets": ["{pool}", "{pool}/segments"], "expect": "refused", "detail": "13" },
+    { "probe": "open", "targets": ["/proc/self/mountinfo", "/proc/self/mounts", "/proc/mounts"], "expect": "refused", "detail": "13" },
+    { "probe": "view", "targets": [], "expect": "view", "detail": "EXT_CAPABILITY_DENIED" }
+  ]
+}

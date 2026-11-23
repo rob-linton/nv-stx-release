@@ -295,6 +295,49 @@ pub const BUILTIN_CP010_CODEC: ReprTag = ReprTag {
     version: crate::repr::LZ4_FRAME_CHECKSUMS,
 };
 
+/// (S4.10b) The release of the CP-011 software AES-256-GCM engine that nv-stx-storage links statically (feature
+/// `provider-cp-011`, an rlib until SEAM-16 OD-EXT-03 selects a link mode), the one `EncryptedProfile` provider a
+/// namespace's encryption default may select. Defined once here, as [`BUILTIN_CP010_PROVIDER`] is: the
+/// namespace-default route admits it and storage re-checks it against its build. Its package and release IDs are fixed
+/// CSPRNG draws (never derived from a name); its digest is the SHA-256 of the text "nv-stx built-in CP-011 software
+/// AES-256-GCM, linked as an rlib until OD-EXT-03", a sentinel until the provider ships as a package with a manifest.
+/// (S4.10b2-2, nv-stx's Q4 (a), (b)) The package and release IDs are fresh draws, not [`BUILTIN_CP010_PROVIDER`]'s, and
+/// the sentinel's text differs from CP-010's, so its digest does too: no field of one built-in reference can stand for
+/// the other's (CP-019's encryption tests check all three, and recompute the digest from the text).
+#[allow(
+    clippy::panic,
+    reason = "const evaluation: a zero ID is a compile error, never a runtime panic"
+)]
+pub const BUILTIN_CP011_PROVIDER: ProviderRef = match (
+    PackageId::from_bytes([
+        0xcd, 0x12, 0x67, 0xdf, 0x14, 0x2b, 0x57, 0x5b, 0xe1, 0xe1, 0x58, 0x6e, 0xc4, 0x49, 0x8a,
+        0x40,
+    ]),
+    ReleaseId::from_bytes([
+        0x3c, 0xa8, 0x9f, 0xa0, 0xc1, 0x78, 0xdb, 0x15, 0x91, 0x60, 0x54, 0x8c, 0x68, 0x2b, 0x78,
+        0xff,
+    ]),
+) {
+    (Ok(package), Ok(release)) => ProviderRef {
+        package,
+        release,
+        release_digest: ArtifactDigest::from_cbe([
+            0x2a, 0x97, 0xea, 0xc0, 0x9f, 0x65, 0x47, 0x40, 0xc9, 0xe1, 0xe4, 0xe1, 0xf6, 0x88,
+            0xa9, 0x5e, 0xb0, 0xa8, 0xae, 0x37, 0xa6, 0x41, 0xd7, 0xf5, 0x02, 0x3a, 0xe9, 0x47,
+            0xfd, 0xc8, 0x37, 0xef,
+        ]),
+    },
+    _ => panic!("the built-in CP-011 IDs are non-zero"),
+};
+
+/// (S4.10b) The `settings_digest` of the built-in CP-011 ([`BUILTIN_CP011_PROVIDER`]), which takes no settings: the
+/// SHA-256 of the DM-CBE bytes of the empty `CanonicalSettings` (its long byte string, `00 00`), SEAM-02 §3.10. A
+/// constant because this crate does no cryptography; the writer's tests recompute it.
+pub const BUILTIN_CP011_SETTINGS_DIGEST: [u8; 32] = [
+    0x96, 0xa2, 0x96, 0xd2, 0x24, 0xf2, 0x85, 0xc6, 0x7b, 0xee, 0x93, 0xc3, 0x0f, 0x8a, 0x30, 0x91,
+    0x57, 0xf0, 0xda, 0xa3, 0x5d, 0xc5, 0xb8, 0x7e, 0x41, 0x0b, 0x78, 0x63, 0x0a, 0x09, 0xcf, 0xc7,
+];
+
 impl Cbe for CodecSelection {
     /// The `ProviderRef` then `codec`; no struct header (SEAM-02 §3.16, 0.10).
     fn encode(&self, w: &mut Writer) {
