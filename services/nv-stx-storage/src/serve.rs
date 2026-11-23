@@ -1095,6 +1095,8 @@ pub(crate) async fn product_prestart(
                 .with_drive_writers(cfg.drive_writers)
                 // S6.27: the PUT copy-cut, off unless `put_zero_copy = true`
                 .with_put_zero_copy(cfg.put_zero_copy)
+                // q193 (b): group DELETE transactions, off unless `object_meta_group_delete = true`
+                .with_delete_group(cfg.object_meta_group_delete)
                 // S6.27 (q116, q118): one malloc_trim(0) per idle period, after 60 s by default; 0 is off
                 .with_idle_trim(cfg.idle_trim_after_s)
                 // S4.4 slice 2: the scrub at `[scrub] bytes_per_s` (absent or 0: off)
