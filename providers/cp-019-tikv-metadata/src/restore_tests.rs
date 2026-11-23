@@ -158,6 +158,7 @@ fn planned(r: u8) -> RestoreRecord {
         last_batch_digest: Vec::new(),
         discard_pending: false,
         restored_levels: Vec::new(),
+        reservation_id: Vec::new(),
     }
 }
 
@@ -611,14 +612,40 @@ fn started(
     fp: u64,
     seen: &Mutex<Vec<StartedFacts>>,
 ) -> Result<RestoreWritten, MdError> {
+    started_with(mem, s, r, fp, &reserve(4096), seen)
+}
+
+/// (S4.18 T4-3e) What a start reserves: `estimate` under the fresh reservation ID `0x5E…`.
+fn reserve(estimate: u64) -> crate::restore_quota::RestoreReserve {
+    crate::restore_quota::RestoreReserve {
+        estimate,
+        reservation: nv_stx_types::id::ReservationId::from_bytes([0x5E; 16]).unwrap(),
+    }
+}
+
+fn started_with(
+    mem: &Mem,
+    s: &MetadataScope,
+    r: u8,
+    fp: u64,
+    ask: &crate::restore_quota::RestoreReserve,
+    seen: &Mutex<Vec<StartedFacts>>,
+) -> Result<RestoreWritten, MdError> {
     // each start key emits its own audit event ID
     let e = r
         .wrapping_add(0x60)
         .wrapping_add(u8::try_from(fp & 0x0F).unwrap());
-    block_on(start(mem, s, rd(r), &start_idem(fp), |f: &StartedFacts| {
-        seen.lock().unwrap().push(*f);
-        Ok((draft(e), [e; 16]))
-    }))
+    block_on(start(
+        mem,
+        s,
+        rd(r),
+        ask,
+        &start_idem(fp),
+        |f: &StartedFacts| {
+            seen.lock().unwrap().push(*f);
+            Ok((draft(e), [e; 16]))
+        },
+    ))
 }
 
 /// The stage fence of `r` at generation `g` with the planned digest, checked in its own transaction.

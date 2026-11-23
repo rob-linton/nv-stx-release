@@ -321,3 +321,216 @@ fn t41_ra_deny_write_of_0x03_0x04() {
         .unwrap();
     scope_violation(g.get::<NamespaceSecurityProfile>(&profile), "0xC0 get");
 }
+
+mod t43e_quota {
+    //! S4.18 T4-3e (V7): a restore scope's quota rows, RestoreAdmin (start, abort, backstop) and RestoreStage (verify
+    //! true-up, staging failure). ALLOW: its own namespace's namespace-scope 0x60 reservation (get, insert,
+    //! compare-and-set, delete, the bounded range read) and its dimension 0x0004 shard 0 0x61 counter (get,
+    //! compare-and-set). DENY: another namespace's key, a bucket-scope key, another dimension or shard, a shard insert or
+    //! delete, a plain put, an unbounded or bucket-scope range read, and the same rows under BackupTicket.
+    use super::*;
+    use crate::authority::{QuotaReservationKey, QuotaScope, ScopedRange, UsageCounterShardKey};
+    use crate::key::KeyRange;
+    use crate::records::quota::{QuotaReservation, UsageCounterShard};
+    use nv_stx_types::id::{BucketId, ReservationId};
+
+    fn st_scope(n: u8) -> MetadataScope {
+        MetadataScope::for_test_restore_stage(
+            tenant(),
+            ns(n),
+            RestoreId::from_bytes([0xD6; 16]).unwrap(),
+            CommitId::from_bytes([0x79; 16]).unwrap(),
+            deadline(),
+        )
+    }
+    fn res_key(s: &MetadataScope, scope: QuotaScope) -> Vec<u8> {
+        QuotaReservationKey {
+            scope,
+            reservation: ReservationId::from_bytes([0x51; 16]).unwrap(),
+        }
+        .encode(s)
+        .unwrap()
+    }
+    fn shard_key(s: &MetadataScope, scope: QuotaScope, dimension: u16, shard: u16) -> Vec<u8> {
+        UsageCounterShardKey {
+            scope,
+            dimension,
+            shard,
+        }
+        .encode(s)
+        .unwrap()
+    }
+    fn bucket() -> QuotaScope {
+        QuotaScope::Bucket(BucketId::from_bytes([0x42; 16]).unwrap())
+    }
+    fn scopes() -> [MetadataScope; 2] {
+        [ra_scope(2, Some(actor())), st_scope(2)]
+    }
+
+    #[test]
+    fn t43e_allow_own_namespace_reservation_and_shard() {
+        for s in scopes() {
+            let p = s.purpose();
+            let own = QuotaScope::Namespace(ns(2));
+            let rk = res_key(&s, own);
+            let sk = shard_key(&s, own, 0x0004, 0);
+            let mut g = ScopeGate::new(&s).unwrap();
+            // SEAM-03 INV-MD-02: ALLOW: the reservation read, inserted, moved by compare-and-set and deleted
+            g.get::<QuotaReservation>(&rk).unwrap();
+            g.put(&rk, &QuotaReservation::default(), Some(None))
+                .unwrap_or_else(|e| panic!("{p:?} 0x60 insert: {e:?}"));
+            g.put(&rk, &QuotaReservation::default(), Some(Some(3)))
+                .unwrap();
+            g.delete::<QuotaReservation>(&rk).unwrap();
+            // SEAM-03 INV-MD-02: ALLOW: the namespace shard read and moved by compare-and-set
+            g.get::<UsageCounterShard>(&sk).unwrap();
+            g.put(&sk, &UsageCounterShard::default(), Some(Some(7)))
+                .unwrap();
+            // SEAM-03 INV-MD-02: ALLOW: the one range read of its own namespace-scope reservations, and a page after
+            let r = ScopedRange::<QuotaReservation>::namespace_reservations(&ns(2));
+            g.scan_range::<QuotaReservation>(&r.bounds(&s).unwrap())
+                .unwrap_or_else(|e| panic!("{p:?} 0x60 range: {e:?}"));
+            let after = QuotaReservationKey {
+                scope: own,
+                reservation: ReservationId::from_bytes([0x51; 16]).unwrap(),
+            };
+            g.scan_range::<QuotaReservation>(&r.after(after).bounds(&s).unwrap())
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn t43e_deny_foreign_bucket_or_other_dimension_quota_rows() {
+        for s in scopes() {
+            let p = s.purpose();
+            let mut g = ScopeGate::new(&s).unwrap();
+            let foreign = QuotaScope::Namespace(ns(3));
+            // SEAM-03 INV-MD-02: DENY: another namespace's 0x03 reservation and shard (keyed under its own header too)
+            for (what, k) in [
+                ("another namespace's 0x60", res_key(&s, foreign)),
+                (
+                    "another namespace's 0x60 under its header",
+                    res_key(&st_scope(3), foreign),
+                ),
+            ] {
+                scope_violation(g.get::<QuotaReservation>(&k), &format!("{p:?} {what} get"));
+                scope_violation(
+                    g.put(&k, &QuotaReservation::default(), Some(None)),
+                    &format!("{p:?} {what} insert"),
+                );
+                scope_violation(
+                    g.delete::<QuotaReservation>(&k),
+                    &format!("{p:?} {what} delete"),
+                );
+            }
+            for (what, k) in [
+                (
+                    "another namespace's 0x61",
+                    shard_key(&s, foreign, 0x0004, 0),
+                ),
+                ("a bucket's 0x61", shard_key(&s, bucket(), 0x0004, 0)),
+                (
+                    "another dimension",
+                    shard_key(&s, QuotaScope::Namespace(ns(2)), 0x0001, 0),
+                ),
+                (
+                    "another shard",
+                    shard_key(&s, QuotaScope::Namespace(ns(2)), 0x0004, 1),
+                ),
+            ] {
+                scope_violation(g.get::<UsageCounterShard>(&k), &format!("{p:?} {what} get"));
+                scope_violation(
+                    g.put(&k, &UsageCounterShard::default(), Some(Some(1))),
+                    &format!("{p:?} {what} cas"),
+                );
+            }
+            // SEAM-03 INV-MD-02: DENY: a bucket-scope reservation of its own namespace
+            let bk = res_key(&s, bucket());
+            scope_violation(
+                g.get::<QuotaReservation>(&bk),
+                &format!("{p:?} bucket 0x60"),
+            );
+            scope_violation(
+                g.put(&bk, &QuotaReservation::default(), Some(None)),
+                &format!("{p:?} bucket 0x60 insert"),
+            );
+            // SEAM-03 INV-MD-02: DENY: the shard created, deleted or plainly put; the reservation plainly put
+            let sk = shard_key(&s, QuotaScope::Namespace(ns(2)), 0x0004, 0);
+            scope_violation(
+                g.put(&sk, &UsageCounterShard::default(), Some(None)),
+                &format!("{p:?} 0x61 insert"),
+            );
+            scope_violation(
+                g.put(&sk, &UsageCounterShard::default(), None),
+                &format!("{p:?} 0x61 plain put"),
+            );
+            scope_violation(
+                g.delete::<UsageCounterShard>(&sk),
+                &format!("{p:?} 0x61 delete"),
+            );
+            scope_violation(
+                g.put(
+                    &res_key(&s, QuotaScope::Namespace(ns(2))),
+                    &QuotaReservation::default(),
+                    None,
+                ),
+                &format!("{p:?} 0x60 plain put"),
+            );
+            // SEAM-03 INV-MD-02: DENY: an unbounded typed range read, the named one, the bucket-scope or whole-family
+            // range, and a 0x61 range
+            scope_violation(g.scan_of::<QuotaReservation>(), &format!("{p:?} scan_of"));
+            scope_violation(g.scan(0x60), &format!("{p:?} named 0x60 range"));
+            let lead = ScopedRange::<QuotaReservation>::lead_byte(0x04)
+                .bounds(&s)
+                .unwrap();
+            scope_violation(
+                g.scan_range::<QuotaReservation>(&lead),
+                &format!("{p:?} bucket-scope range"),
+            );
+            let whole = ScopedRange::<QuotaReservation>::family()
+                .bounds(&s)
+                .unwrap();
+            scope_violation(
+                g.scan_range::<QuotaReservation>(&whole),
+                &format!("{p:?} whole 0x60 range"),
+            );
+            let empty = KeyRange {
+                start: whole.start.clone(),
+                end: whole.start.clone(),
+            };
+            scope_violation(
+                g.scan_range::<QuotaReservation>(&empty),
+                &format!("{p:?} empty range"),
+            );
+            let shards = ScopedRange::<UsageCounterShard>::family()
+                .bounds(&s)
+                .unwrap();
+            scope_violation(
+                g.scan_range::<UsageCounterShard>(&shards),
+                &format!("{p:?} 0x61 range"),
+            );
+        }
+        // SEAM-03 INV-MD-02: DENY: the backup ticket reaches no quota row
+        let t = MetadataScope::for_test_backup_ticket(
+            tenant(),
+            ns(2),
+            CommitId::from_bytes([0x77; 16]).unwrap(),
+            deadline(),
+            Some(actor()),
+        );
+        let mut g = ScopeGate::new(&t).unwrap();
+        let own = QuotaScope::Namespace(ns(2));
+        scope_violation(
+            g.get::<QuotaReservation>(&res_key(&t, own)),
+            "ticket 0x60 get",
+        );
+        scope_violation(
+            g.put(
+                &shard_key(&t, own, 0x0004, 0),
+                &UsageCounterShard::default(),
+                Some(Some(1)),
+            ),
+            "ticket 0x61 cas",
+        );
+    }
+}
