@@ -13,7 +13,12 @@
 #   concatenation) cannot be compared, and the completed object's GET cannot be checked against its parts (a positive
 #   `mpu-complete` publishes other bytes than any put, so `same-as-put` never names it).
 #
-# NEEDS: as cp008-single-put, and a VERSIONED bucket (the replacement must be version 2 of the key).
+# NEEDS: as cp008-single-put, on an UNVERSIONED bucket. Main refuses derived output in a versioned bucket (the sink
+# publishes with `versioning: None`, services/nv-stx-storage/src/exec/derived.rs:1539-1541, and publish_disposition
+# answers ERR_FEATURE_NOT_INSTALLED for any other bucket, crates/nv-stx-object-io/src/pipeline/versioning.rs:329-330;
+# README "Gaps" P5). The replacement is still `v2`: the version sequence counts per key whatever the versioning
+# (crates/nv-stx-object-io/src/pipeline/publication.rs `head_sequence`), and the 15 s wait lets version 1's summary
+# publish before the second upload replaces its source.
 # Vars and run: as cp008-single-put.
 schema  = "nv-stx.scenario.v1"
 code    = "ext"

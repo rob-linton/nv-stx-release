@@ -8,7 +8,7 @@ header states what it shows, what it needs and what it cannot assert.
 |---|---|---|---|
 | 1 | `cp008-single-put` | CT-IO-25, CT-S3-19 (subset) | Yes; body, HEAD headers and range not asserted (H1, H2, H3) |
 | 2 | `cp008-duplicate-event` | CT-EXT-39, CT-ERR-30 | Yes, on bed B2; output version count not asserted (H5) |
-| 3 | `cp008-two-versions` | CT-EXT-39 | Yes, on bed B2 and a versioned bucket; per-summary content not asserted (H1, H5) |
+| 3 | `cp008-two-versions` | CT-EXT-39 | Yes, on bed B2 and an unversioned bucket, version 1 settled before version 2; two live versions reordered NOT_AVAILABLE (P5); per-summary content not asserted (H1, H5) |
 | 4 | `cp008-worker-killed` | CT-ERR-29 | Partly, on bed B3: kill, no output, fresh worker; one-kill-then-retry and lease expiry NOT_AVAILABLE (P3) |
 | 5 | `cp008-cancel-disable` | CT-EXT-38 | Stops `Unsupported` at the disable with `cancel` (P1); stale in-flight worker NOT_AVAILABLE (P4) |
 | 6 | `cp008-job-failure` | CT-EXT-29 | Yes |
@@ -16,7 +16,7 @@ header states what it shows, what it needs and what it cannot assert.
 | 8 | `cp008-second-bucket` | CT-AUZ-34 | Deny half yes; allow half NOT_AVAILABLE (P2), its steps kept commented out |
 | 9 | `cp008-lock-retention-quota` | CT-EXT-31, CT-LK-32 | Lock third yes; retention (H6) and quota (H7) NOT_AVAILABLE |
 | 10 | `cp008-self-trigger` | CT-EXT-40 (subset) | Yes |
-| 11 | `cp008-multipart-copy` | CT-IO-50 (CP-008 half) | Multipart half yes; COPY half NOT_AVAILABLE (H4) |
+| 11 | `cp008-multipart-copy` | CT-IO-50 (CP-008 half) | Multipart half yes (unversioned bucket, P5); COPY half NOT_AVAILABLE (H4) |
 
 ## Package
 
@@ -31,7 +31,7 @@ deployed through the console channel only (`/nv-dev-deploy plugin ...`), never c
   CP-008 release (`nv-stxctl grant create --bucket <b> --release <64 hex>`). It prints the SEAM-02 `gt_…` text, while
   the binding body's `output.destination_grant` takes the same ID as 32 lower-case hex, so the kit converts the ID
   (`--var destination_grant`). Scenario 6 needs no grant. A management token of the tenant root (install) and the bucket
-  owner (bind). Scenarios 3 and 11 need a versioned bucket. Scenario 8 also needs a second bucket of the same namespace
+  owner (bind). Every scenario uses an unversioned bucket (P5). Scenario 8 also needs a second bucket of the same namespace
   with no CP-008 grant.
 - **B2 (scenarios 2, 3).** nv-stx-storage built with `dev-failpoints` and started with
   `NVSTX_BED_FAILPOINTS=ext.outbox.duplicate=scenarios/ext/cp008-duplicate-event/,ext.outbox.duplicate=scenarios/ext/cp008-two-versions/`.
@@ -77,3 +77,7 @@ Product:
   binding resolver's (`services/nv-stx-storage/src/exec/resolver.rs`).
 - P4 (SEAM-16). No failpoint holds a job's worker in flight across a disable or past its lease, so a scenario cannot
   test CT-EXT-38's stale worker.
+- P5 (SEAM-05/SEAM-16). Derived output is refused in a versioned bucket: the sink publishes with `versioning: None`
+  (`services/nv-stx-storage/src/exec/derived.rs:1539-1541`) and `publish_disposition` answers `ERR_FEATURE_NOT_INSTALLED`
+  for any bucket that is not unversioned (`crates/nv-stx-object-io/src/pipeline/versioning.rs:329-330`). Scenarios 3
+  and 11 therefore run on unversioned buckets, and two live versions with reordered events cannot be shown.

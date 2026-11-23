@@ -17,8 +17,15 @@
 # 4096 and v2 size 8192" (the version each summary describes) cannot be asserted; extra versions of an output key
 # cannot be counted.
 #
-# NEEDS: as cp008-single-put, plus B2 and a VERSIONED bucket (two versions of the key must both exist; on an
-# unversioned bucket the second PUT replaces the null version and version 1's event names a gone version).
+# NOT_AVAILABLE (product, README "Gaps" P5; SEAM-05/SEAM-16): two LIVE versions with version 1's event delivered after
+# version 2's. That needs a versioned bucket, and main refuses derived output in one (derived.rs:1539-1541 publishes
+# with `versioning: None`; versioning.rs:329-330 answers ERR_FEATURE_NOT_INSTALLED). So this file runs on an
+# UNVERSIONED bucket, with a 15 s wait between the PUTs so version 1's summary publishes before version 2 replaces its
+# source; the failpoint still redelivers each event after the ones behind it on its page (version 1's redelivery
+# converges on its existing summary). The version sequence counts per key whatever the versioning (publication.rs
+# `head_sequence`), so the outputs are still `v1` and `v2`.
+#
+# NEEDS: as cp008-single-put, plus B2, on an UNVERSIONED bucket.
 # Vars and run: as cp008-single-put.
 schema  = "nv-stx.scenario.v1"
 code    = "ext"
@@ -57,6 +64,11 @@ op     = "put"
 key    = "scenarios/ext/cp008-two-versions/src-1"
 size   = 4096
 expect = { status = 200 }
+
+# Version 1's summary publishes before version 2 replaces its source (unversioned bucket, P5).
+[[step]]
+op = "wait"
+ms = 15000
 
 [[step]]
 id     = "put-v2"
