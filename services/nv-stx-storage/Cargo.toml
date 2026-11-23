@@ -40,12 +40,12 @@ first-tenant = ["provider-cp-019", "nv-stx-kernel/bootstrap-mint"]
 # `cfg(feature = "data-path")` is the one condition the exec server compiles under (its pool store and its metadata
 # reads); a product build compiles the exec server, and the start wires it from S5.
 # S4.12 slice 1 (XO approval, 12 November 2026): it also enables object-io's `ec-provisional` (one-stripe erasure coding
-# behind the `ec_layout` key, off when absent; coding scheme 0x8001 is SEAM-04 OD-PF-14 provisional). No EC provider is
-# linked: the parity coder is injected (`src/ec.rs`). S4.12 slice 2 (the XO's ruling of 12 November 2026 under SEAM-16
-# OD-EXT-03 interim (b)): it also enables nv-stx-extension's C ABI loader (`cabi-prototype`), through which the start
-# loads CP-012's `nv-stx.ec.v1` library from `[ec_provider]` only when `ec_layout` is set. This feature of this crate is
-# the one artifact feature check-layers allows to enable the loader, for that one family (CT-EXT-95's allow-list); no
-# Cargo edge to CP-012 exists, of any kind.
+# behind the `ec_layout` key, off when absent; coding scheme 0x8001 v1 is registered, SEAM-04 owner ruling 21 Nov). No
+# EC provider is linked: the parity coder is injected (`src/ec.rs`). S4.12 slice 2 (the XO's ruling of 12 November 2026
+# under SEAM-16 OD-EXT-03 interim (b)): it also enables nv-stx-extension's C ABI loader (`cabi-prototype`), through
+# which the start loads CP-012's `nv-stx.ec.v1` library from `[ec_provider]` only when `ec_layout` is set. This feature
+# of this crate is the one artifact feature check-layers allows to enable the loader, for that one family (CT-EXT-95's
+# allow-list); no Cargo edge to CP-012 exists, of any kind.
 # XO ruling TT-A1 (14 November 2026): it also enables nv-stx-net's `nts`, so the product start runs the same T2 time
 # sampler as the bed (`time_sampler`), whose qualified time `internal.auz.session_resolve` carries to the agent; with
 # no TimePolicy row the sampler dials nothing and time stays unqualified (503 `AUZ_TIME_UNTRUSTED`).

@@ -6,7 +6,8 @@
 //! body of several stripes as several such stripes, each on the same `k + m` pools; S4.12b A2: over one page too,
 //! published in chunks), and a GET
 //! rebuilds a lost record from its stripe (`nv_stx_object_io::pipeline::ec`). Coding scheme 0x8001 (software Cauchy
-//! over GF(2^8)/0x11D) is SEAM-04 `OD-PF-14 provisional`: generic-host only, replaceable at M2.
+//! over GF(2^8)/0x11D), matrix v1, is registered, SEAM-04 owner ruling 21 Nov (persistent product data, readable
+//! forever).
 //!
 //! The core links no erasure-coding provider (XO standing order: zero-plugin core; SEAM-01 INV-WS-60): no Cargo edge
 //! from this crate to CP-012, of any kind. S4.12 slice 2 (the XO's ruling of 12 November 2026 under SEAM-16 OD-EXT-03
@@ -212,7 +213,7 @@ pub(crate) fn setup(
         )
     {
         return Err(format!(
-            "`{EC_LAYOUT_KEY}`: the injected parity coder computes scheme {:?}, not the provisional 0x8001 v1",
+            "`{EC_LAYOUT_KEY}`: the injected parity coder computes scheme {:?}, not 0x8001 v1",
             coder.scheme()
         ));
     }

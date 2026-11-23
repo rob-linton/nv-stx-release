@@ -3148,7 +3148,7 @@ impl<S: ExecSource> ExecHost<S> {
                 key = crate::ec::EC_LAYOUT_KEY,
                 k = e.layout.k,
                 m = e.layout.m,
-                "exec: one-stripe PUTs are erasure coded (S4.12 slice 1; coding scheme 0x8001, OD-PF-14 provisional)"
+                "exec: one-stripe PUTs are erasure coded (S4.12 slice 1; coding scheme 0x8001 v1, registered)"
             );
         }
         self.ec = ec;
