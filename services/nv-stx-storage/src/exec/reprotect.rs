@@ -19,7 +19,7 @@
     not(test),
     allow(
         dead_code,
-        reason = "S4.32 S6r part 1: the pure core; the re-protect pass that calls it is S6r part 2"
+        reason = "S4.32 S6r: the pure core; its pass (S6r part 2, `pass`) is not started by a live start until S5b"
     )
 )]
 
@@ -298,6 +298,8 @@ pub(crate) trait ReprotectStep: Send + Sync {
     /// or the commit failed).
     fn abandon(&self, staged: Self::Staged);
 }
+
+pub(crate) mod pass;
 
 #[cfg(test)]
 mod tests;

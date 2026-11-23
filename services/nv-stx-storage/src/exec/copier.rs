@@ -699,7 +699,7 @@ impl DynDriveIo for PeerDrives<'_> {
 }
 
 /// The PEER scope of `ctx`'s commit `commit` (SEAM-08 §3.4): every field from the coordinator's own verified context.
-fn peer_scope(ctx: &RequestContext, commit: CommitId) -> PeerScope {
+pub(crate) fn peer_scope(ctx: &RequestContext, commit: CommitId) -> PeerScope {
     let s = ctx.scope();
     let p = ctx.profile();
     PeerScope {
