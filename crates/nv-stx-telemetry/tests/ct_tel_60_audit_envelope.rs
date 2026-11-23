@@ -596,6 +596,12 @@ impl Flat {
                     f.s(&format!("{p}failpoint"), &x.failpoint);
                     f.b(&format!("{p}node_id"), &x.node_id);
                 }
+                Some(Details::ConEnrollmentKeyConflict(x)) => {
+                    let p = f.m("details.con_enrollment_key_conflict");
+                    f.b(&format!("{p}node_id"), &x.node_id);
+                    f.b(&format!("{p}key_spki_sha256"), &x.key_spki_sha256);
+                    f.b(&format!("{p}source_key"), &x.source_key);
+                }
                 Some(Details::ConBindingRemoved(x)) => {
                     let p = f.m("details.con_binding_removed");
                     f.b(&format!("{p}binding_id"), &x.binding_id);
@@ -639,6 +645,26 @@ impl Flat {
                     f.b(&format!("{p}to_digest"), &x.to_digest);
                     f.u(&format!("{p}state"), u64::from(x.state));
                     f.b(&format!("{p}loaded_digest"), &x.loaded_digest);
+                }
+                Some(Details::DepStorageWebhookFileInstalled(x)) => {
+                    let p = f.m("details.dep_storage_webhook_file_installed");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.s(&format!("{p}name"), &x.name);
+                    f.u(&format!("{p}kind"), u64::from(x.kind));
+                    f.b(&format!("{p}sha256"), &x.sha256);
+                    f.u(&format!("{p}content_len"), x.content_len);
+                }
+                Some(Details::DepStorageRelaunched(x)) => {
+                    let p = f.m("details.dep_storage_relaunched");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.u(&format!("{p}reason"), u64::from(x.reason));
+                    f.u(&format!("{p}from_generation"), x.from_generation);
+                    f.u(&format!("{p}to_generation"), x.to_generation);
+                    f.b(&format!("{p}values_sha256"), &x.values_sha256);
                 }
                 Some(Details::DevOsActionReconciled(x)) => {
                     let p = f.m("details.dev_os_action_reconciled");
@@ -911,6 +937,27 @@ impl Flat {
                     f.u(&format!("{p}snapshot_ts"), x.snapshot_ts);
                     f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
                 }
+                Some(Details::BakImportAdmitted(x)) => {
+                    let p = f.m("details.bak_import_admitted");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}import_id"), &x.import_id);
+                    f.b(&format!("{p}export_id"), &x.export_id);
+                    f.u(&format!("{p}objects_total"), x.objects_total);
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                }
+                Some(Details::BakImportRefused(x)) => {
+                    let p = f.m("details.bak_import_refused");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}import_id"), &x.import_id);
+                    f.b(&format!("{p}export_id"), &x.export_id);
+                    f.u(&format!("{p}check"), u64::from(x.check));
+                    f.s(&format!("{p}code"), &x.code);
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                }
                 Some(Details::BakRestoreValidated(x)) => {
                     let p = f.m("details.bak_restore_validated");
                     if let Some(c) = &x.common {
@@ -936,6 +983,27 @@ impl Flat {
                     f.u(&format!("{p}stage_generation"), x.stage_generation);
                     f.b(&format!("{p}plan_digest"), &x.plan_digest);
                     f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                }
+                Some(Details::BakRestoreStaged(x)) => {
+                    let p = f.m("details.bak_restore_staged");
+                    f.b(&format!("{p}restore_id"), &x.restore_id);
+                    f.b(&format!("{p}policy_id"), &x.policy_id);
+                    f.u(&format!("{p}stage_generation"), x.stage_generation);
+                    f.u(&format!("{p}staged_batches"), u64::from(x.staged_batches));
+                    f.u(&format!("{p}staged_rows"), x.staged_rows);
+                    f.b(&format!("{p}stage_chain"), &x.stage_chain);
+                    f.b(&format!("{p}plan_digest"), &x.plan_digest);
+                }
+                Some(Details::BakRestoreVerified(x)) => {
+                    let p = f.m("details.bak_restore_verified");
+                    f.b(&format!("{p}restore_id"), &x.restore_id);
+                    f.b(&format!("{p}policy_id"), &x.policy_id);
+                    f.u(&format!("{p}stage_generation"), x.stage_generation);
+                    f.b(&format!("{p}plan_digest"), &x.plan_digest);
+                    f.u(&format!("{p}rows"), x.rows);
+                    f.u(&format!("{p}buckets"), u64::from(x.buckets));
+                    f.u(&format!("{p}versions"), x.versions);
+                    f.u(&format!("{p}logical_total_bytes"), x.logical_total_bytes);
                 }
                 Some(Details::MgtNamespaceLimitsUpdated(x)) => {
                     let p = f.m("details.mgt_namespace_limits_updated");

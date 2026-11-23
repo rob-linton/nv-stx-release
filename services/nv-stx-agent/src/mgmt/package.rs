@@ -2136,7 +2136,24 @@ impl PackageHost {
         // a failing check journals `failed_before_boundary` and is a refusal: no audit record (the trust pattern); a
         // route's start and the local verb otherwise write their `dep.upgrade.started` record in this batch
         let audited = failure.is_none().then_some(by);
-        let batch = self.upgrade_batch(payload, audited, node, &record, mode)?;
+        let mut batch = self.upgrade_batch(payload, audited, node, &record, mode)?;
+        // XO ruling on #3905's MAJOR: a start from the bootstrap core journals this process's executable SHA-256
+        // (hashed at agent start, before the boundary) as the 0x0044 from fingerprint, in the `started` record's own
+        // batch, after it and before the audit record that closes the batch; never for a failed plan or a real from
+        if failure.is_none() {
+            let fingerprint = crate::upgrade::fingerprint::start_frame(
+                upgrade_id,
+                &record.from_digest,
+                self.upgrade_sources.exe_sha256(),
+            )
+            .map_err(|e| {
+                tracing::error!(f.upgrade_id = %upgrade_id.to_text(), error = %e, "core upgrade: the from fingerprint does not encode; nothing journalled");
+                CoreUpdateRefusal::Code(err::ERR_INTERNAL)
+            })?;
+            if let Some(frame) = fingerprint {
+                batch.insert(1, frame);
+            }
+        }
         let last = j
             .append_batch(&batch)
             .map_err(|e| upgrade_persist_refusal(&e, audited.is_some()))?;

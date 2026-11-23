@@ -117,12 +117,15 @@ const USAGE: &str = "usage: cargo xtask <command>
                                     --deployment-profile must equal the build record's
   package-service --nvx --role kms|storage|lb|verifier|console --dist DIR --out DIR --trust-policy FILE --kernel-min M.N
        --memory-bytes N --cpu-milli N --security-version N --license SPDX [--deployment-profile P]
-       [--launcher-dist DIR]
+       [--launcher-dist DIR] [--worker-ctl-dist DIR]
                                     the unsigned role-service .nvx (kms-, data- or management-service: binary, shipped
                                     unit if any, build record, SBOM) of one dist output and its signing-request.json for
                                     tools/signing/nvx-sign.py (S5.3, WP-D4-03 task 1); storage also packs its trusted
                                     worker launcher from the `xtask dist --bin nv-stx-worker-launch` output
-                                    --launcher-dist names (required for storage, S4.23 task 5)
+                                    --launcher-dist names (required for storage, S4.23 task 5), its worker control
+                                    helper from the `xtask dist --bin nv-stx-worker-ctl` output --worker-ctl-dist
+                                    names (required for storage) and its worker-unit plumbing from packaging/storage/
+                                    (S4.23 T2 P3)
   package-profile --pin NVX [--pin NVX]... --out DIR --trust-policy FILE --kernel-min M.N --security-version N
        --license SPDX [--name NAME] [--version V]
                                     the unsigned profile .nvx whose dependencies[] pin each --pin (core and role
@@ -426,6 +429,7 @@ pub fn run(args: &[String]) -> Result<bool> {
                     out,
                     deployment_profile: flag(args, "--deployment-profile"),
                     launcher_dist: dir("--launcher-dist"),
+                    worker_ctl_dist: dir("--worker-ctl-dist"),
                     nvx: nvx_opts(args, "package-service")?,
                 },
             )

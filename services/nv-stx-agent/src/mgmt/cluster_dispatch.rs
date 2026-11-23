@@ -655,6 +655,7 @@ impl ClusterDispatch {
 /// (S4.18 T5-1) The `POST N/backups/{checkpoint_id}/export` 202 the same way: the opened export's URL,
 /// `…/backups/{checkpoint_id}/exports/{export_id}`, from the request's own path and the answer's `ExportId`.
 /// (S4.18 T4-1c) The same for `POST N/restores`: its 202 names the `RestoreId`, the `Location` the restore's URL.
+/// (S4.18 T5-2) The `POST N/imports` 202 likewise: the admitted import's URL, `…/imports/{import_id}`.
 fn located(
     input: &RouteInput<'_>,
     outer: &DispatchRequest,
@@ -672,12 +673,17 @@ fn located(
     struct ExportOpened {
         export_id: String,
     }
+    #[derive(serde::Deserialize)]
+    struct Admitted {
+        import_id: String,
+    }
     let operation = input.row.operation.0;
     match routed {
         Routed::Ok(202, body, _)
             if operation == dispatch::OPERATION_BACKUPS_CREATE
                 || operation == dispatch::OPERATION_RESTORES_CREATE
-                || operation == dispatch::OPERATION_BACKUPS_EXPORT =>
+                || operation == dispatch::OPERATION_BACKUPS_EXPORT
+                || operation == dispatch::OPERATION_IMPORTS_CREATE =>
         {
             let path = input.path.trim_end_matches('/');
             let url = if operation == dispatch::OPERATION_BACKUPS_CREATE {
@@ -685,6 +691,12 @@ fn located(
                     .ok()
                     .and_then(|o| nv_stx_types::id::CheckpointId::parse_text(&o.checkpoint_id).ok())
                     .map(|ck| format!("{path}/{}", ck.to_text()))
+            } else if operation == dispatch::OPERATION_IMPORTS_CREATE {
+                // (S4.18 T5-2) the admitted import's URL under the request's own path
+                serde_json::from_slice::<Admitted>(&body)
+                    .ok()
+                    .and_then(|a| nv_stx_types::id::ImportId::parse_text(&a.import_id).ok())
+                    .map(|im| format!("{path}/{}", im.to_text()))
             } else if operation == dispatch::OPERATION_RESTORES_CREATE {
                 serde_json::from_slice::<Planned>(&body).ok().and_then(|p| {
                     nv_stx_types::id::RestoreId::parse_text(&p.restore_id)
@@ -1490,6 +1502,14 @@ fn tenant_target(
                 })
                 .collect();
             return Ok((chain, params));
+        }
+        // (S4.18 T5-2) the import GET's `{import_id}` the same way: a text that is no ImportId is the concealed
+        // not-found, an import of another namespace is the handler's
+        [("namespace_id", ns), ("import_id", i)] => {
+            let chain = namespace_chain(ns)?;
+            let i = nv_stx_types::id::ImportId::parse_text(i)
+                .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+            (chain, Some(("import_id", i.to_text())))
         }
         // (q143 PR 3) the bucket-integrity rows keep the chain [tenant, namespace] and ride `{bucket_id}` as field 6 (their
         // handler reads the bucket from field 6, not from a bucket scope): a text that is no BucketId is the concealed

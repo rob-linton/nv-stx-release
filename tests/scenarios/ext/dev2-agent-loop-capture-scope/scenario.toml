@@ -1,0 +1,57 @@
+# S3.11 (WP-D2-11 task 5), guard-detection variant `capture-scope` of the agent-loop set (order and expected outcomes:
+# ../dev2-agent-loop/variants.toml). Format: tests/scenarios/src/scenario/mod.rs.
+#
+# What it shows: a deep capture (a controlled core dump) is refused outside the session's authority. The product's
+# capture authority is the development session plus ownership of the target installation (XO rulings of 17 November
+# 2026, services/nv-stx-agent/src/mgmt/dev_dumps.rs module doc): the card captures a hosted instance the session's
+# console delegate created, and answers an installation it did not create (another binding's, unknown or removed) with
+# the concealed ERR_CONCEALED_NOT_FOUND (kind not_found, HTTP 404, no detail_code). A per-session data-sharing
+# permission does not exist in the product (`grep -rniI sharing services crates --include=*.rs` names no capture or
+# session permission), so neither its refusal nor a redaction under it can be shown; that half of the WP-D2-11 task 5
+# variant is a finding in variants.toml, not built here.
+#
+# NEEDS: an active PDK development session {ds} pinned to {card}; {own_installation} a hosted provider installation
+# this session's delegate created and whose provider process runs (plugin workers are not dumpable in this build:
+# dev.rs `card_read` doc); {foreign_installation} an installation ID (`in_...`) the delegate did not create. The
+# console's HTTP/1.1 deadline (10 s) is shorter than the card's capture wait (8.5 s plus relay): a slow capture can be
+# cut off with no answer (dev.rs `capture_dump` "Known limit"), which this run then reports as a product failure of
+# step 1 and needs reading against the card's `dev.dumps.list`.
+#
+# Run: nv-stx-scenarios scenario run <this file> --ca <console ca.pem> --mgmt <https://console[:port]>,<0600 token>
+#      --var ds=<ds_...> --var card=<node id> --var own_installation=<in_...> --var foreign_installation=<in_...>
+#      --probes <probes.toml> --out <dir>
+schema  = "nv-stx.scenario.v1"
+code    = "ext"
+name    = "dev2-agent-loop-capture-scope"
+seed    = 20261123
+purpose = "A development session captures a dump of an installation its delegate created and is refused, concealed (not_found), a capture of one it did not create."
+
+[health]
+probes = ["mgmt-endpoint-reachable"]
+
+# 1. ALLOW: a controlled dump of the session's own hosted installation.
+[[step]]
+id     = "capture-own"
+op     = "mgmt"
+method = "POST"
+path   = "/dev/v1/sessions/{ds}/cards/{card}/dumps"
+body   = { installation_id = "{own_installation}" }
+expect = { status = 200 }
+
+# 2. DENY: the same capture of an installation the session's delegate did not create.
+[[step]]
+id       = "capture-foreign"
+op       = "mgmt"
+method   = "POST"
+path     = "/dev/v1/sessions/{ds}/cards/{card}/dumps"
+body     = { installation_id = "{foreign_installation}" }
+expect   = { status = 404 }
+negative = { paired_positive = "capture-own", pairing = "denied-vs-permitted-same-fixture", guard = "not_found", falsified_by = "known-invalid" }
+
+# 3. The capture list shows the session's own captures only (foreign labels are left out and counted in `omitted`).
+[[step]]
+id     = "list-own"
+op     = "mgmt"
+method = "GET"
+path   = "/dev/v1/sessions/{ds}/cards/{card}/dumps"
+expect = { status = 200 }

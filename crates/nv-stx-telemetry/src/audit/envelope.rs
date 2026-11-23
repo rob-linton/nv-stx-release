@@ -341,6 +341,8 @@ const DETAILS: Shape = Shape {
         (kinds::DEP_UPGRADE_PLANNED, &MGT_MEMBER),
         (kinds::DEP_UPGRADE_STARTED, &MGT_MEMBER),
         (kinds::DEP_UPGRADE_SETTLED, &MGT_MEMBER),
+        (kinds::DEP_STORAGE_WEBHOOK_FILE_INSTALLED, &MGT_MEMBER),
+        (kinds::DEP_STORAGE_RELAUNCHED, &MGT_MEMBER),
         (kinds::DEV_OS_ACTION_RECONCILED, &MGT_MEMBER),
         (kinds::MGT_CLAIM_RENEWED, &MGT_MEMBER),
         (kinds::MGT_LOCAL_ONLY_REFUSED, &MGT_MEMBER),
@@ -364,8 +366,12 @@ const DETAILS: Shape = Shape {
         (kinds::BAK_RESTORE_ABORTED, &MGT_MEMBER),
         (kinds::BAK_RESTORE_FAILED, &MGT_MEMBER),
         (kinds::BAK_EXPORT_STARTED, &MGT_MEMBER),
+        (kinds::BAK_IMPORT_ADMITTED, &MGT_MEMBER),
+        (kinds::BAK_IMPORT_REFUSED, &MGT_MEMBER),
         (kinds::BAK_RESTORE_VALIDATED, &MGT_MEMBER),
         (kinds::BAK_RESTORE_STARTED, &MGT_MEMBER),
+        (kinds::BAK_RESTORE_STAGED, &LEAF),
+        (kinds::BAK_RESTORE_VERIFIED, &LEAF),
         (kinds::MGT_NAMESPACE_LIMITS_UPDATED, &MGT_MEMBER),
         (kinds::MGT_DEV_FAULT, &MGT_MEMBER),
         (kinds::MGT_BUCKET_INTEGRITY_UPDATED, &MGT_MEMBER),
@@ -402,6 +408,7 @@ const DETAILS: Shape = Shape {
         (kinds::CON_ENROLLMENT_MISMATCH, &LEAF),
         (kinds::CON_ENROLLMENT_EXPIRED, &LEAF),
         (kinds::CON_DEV_SESSION_FAULT, &LEAF),
+        (kinds::CON_ENROLLMENT_KEY_CONFLICT, &LEAF),
         (kinds::TEL_AUDIT_RESERVE_TIER_CHANGED, &LEAF),
         (kinds::TEL_AUDIT_REFUSAL_CEILING_REACHED, &LEAF),
         (kinds::TEL_OBSERVABILITY_CONFIG_CHANGED, &MGT_MEMBER),
@@ -494,6 +501,8 @@ fn member_number(d: &Details) -> u32 {
         Details::DepUpgradePlanned(_) => kinds::DEP_UPGRADE_PLANNED,
         Details::DepUpgradeStarted(_) => kinds::DEP_UPGRADE_STARTED,
         Details::DepUpgradeSettled(_) => kinds::DEP_UPGRADE_SETTLED,
+        Details::DepStorageWebhookFileInstalled(_) => kinds::DEP_STORAGE_WEBHOOK_FILE_INSTALLED,
+        Details::DepStorageRelaunched(_) => kinds::DEP_STORAGE_RELAUNCHED,
         Details::DevOsActionReconciled(_) => kinds::DEV_OS_ACTION_RECONCILED,
         Details::MgtClaimRenewed(_) => kinds::MGT_CLAIM_RENEWED,
         Details::MgtLocalOnlyRefused(_) => kinds::MGT_LOCAL_ONLY_REFUSED,
@@ -519,8 +528,12 @@ fn member_number(d: &Details) -> u32 {
         Details::BakRestoreAborted(_) => kinds::BAK_RESTORE_ABORTED,
         Details::BakRestoreFailed(_) => kinds::BAK_RESTORE_FAILED,
         Details::BakExportStarted(_) => kinds::BAK_EXPORT_STARTED,
+        Details::BakImportAdmitted(_) => kinds::BAK_IMPORT_ADMITTED,
+        Details::BakImportRefused(_) => kinds::BAK_IMPORT_REFUSED,
         Details::BakRestoreValidated(_) => kinds::BAK_RESTORE_VALIDATED,
         Details::BakRestoreStarted(_) => kinds::BAK_RESTORE_STARTED,
+        Details::BakRestoreStaged(_) => kinds::BAK_RESTORE_STAGED,
+        Details::BakRestoreVerified(_) => kinds::BAK_RESTORE_VERIFIED,
         Details::MgtNamespaceLimitsUpdated(_) => kinds::MGT_NAMESPACE_LIMITS_UPDATED,
         Details::MgtDevFault(_) => kinds::MGT_DEV_FAULT,
         Details::MgtBucketIntegrityUpdated(_) => kinds::MGT_BUCKET_INTEGRITY_UPDATED,
@@ -563,6 +576,7 @@ fn member_number(d: &Details) -> u32 {
         Details::ConEnrollmentMismatch(_) => kinds::CON_ENROLLMENT_MISMATCH,
         Details::ConEnrollmentExpired(_) => kinds::CON_ENROLLMENT_EXPIRED,
         Details::ConDevSessionFault(_) => kinds::CON_DEV_SESSION_FAULT,
+        Details::ConEnrollmentKeyConflict(_) => kinds::CON_ENROLLMENT_KEY_CONFLICT,
         Details::TelAuditReserveTierChanged(_) => kinds::TEL_AUDIT_RESERVE_TIER_CHANGED,
         Details::TelAuditRefusalCeilingReached(_) => kinds::TEL_AUDIT_REFUSAL_CEILING_REACHED,
         Details::TelObservabilityConfigChanged(_) => kinds::TEL_OBSERVABILITY_CONFIG_CHANGED,
@@ -697,6 +711,18 @@ fn failpoint_name(s: &str) -> bool {
     };
     let parts: Vec<&str> = s.split('.').collect();
     (1..=128).contains(&s.len()) && parts.len() == 3 && parts.into_iter().all(part)
+}
+
+/// The largest webhook file `dep.storage.webhook_file_installed` names (storage's trust-anchor bound, 64 KiB).
+const MAX_WEBHOOK_FILE_BYTES: u64 = 64 * 1024;
+
+/// A webhook destination name (CP-001 / S4.23 T2 (b) P1): `[a-z0-9][a-z0-9._-]{0,63}`.
+fn webhook_name_ok(s: &str) -> bool {
+    let first = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    (1..=64).contains(&s.len())
+        && s.bytes().next().is_some_and(first)
+        && s.bytes()
+            .all(|b| first(b) || matches!(b, b'.' | b'_' | b'-'))
 }
 
 fn scope_ok(s: Option<&TelemetryScope>, path: &'static str) -> Result<(), AuditCodecError> {
@@ -1470,7 +1496,45 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 &m.to_digest,
             )?;
             ensure(matches!(m.state, 7 | 12 | 13), "details.state")?;
-            ensure(m.loaded_digest.len() == 32, "details.loaded_digest")
+            // 32 bytes; empty only for reverted_uncommitted (12) from the all-zero bootstrap from_digest, settled by
+            // its 0x0044 from fingerprint with no loaded digest (SEAM-19, XO ruling on #3905's MAJOR)
+            ensure(
+                m.loaded_digest.len() == 32
+                    || (m.loaded_digest.is_empty()
+                        && m.state == 12
+                        && m.from_digest.iter().all(|b| *b == 0)),
+                "details.loaded_digest",
+            )
+        }
+        // CP-001 / S4.23 T2 (b) P1: the destination name, the kind, the content's digest and length, never the content
+        Details::DepStorageWebhookFileInstalled(m) => {
+            common_ok(m.common.as_ref())?;
+            ensure(webhook_name_ok(&m.name), "details.name")?;
+            ensure((1..=2).contains(&m.kind), "details.kind")?;
+            ensure(m.sha256.len() == 32, "details.sha256")?;
+            ensure(
+                (1..=MAX_WEBHOOK_FILE_BYTES).contains(&m.content_len),
+                "details.content_len",
+            )
+        }
+        // CP-001 / S4.23 T2 (b) P2: the reason, the effective generations and the new values' digest, never a value; a
+        // failing launch (reason 2) installed nothing new, so it names one generation and no digest
+        Details::DepStorageRelaunched(m) => {
+            common_ok(m.common.as_ref())?;
+            ensure(matches!(m.reason, 1 | 2), "details.reason")?;
+            let failing = m.reason == 2;
+            ensure(
+                if failing {
+                    m.to_generation == m.from_generation
+                } else {
+                    m.to_generation >= m.from_generation
+                },
+                "details.to_generation",
+            )?;
+            ensure(
+                m.values_sha256.is_empty() || (!failing && m.values_sha256.len() == 32),
+                "details.values_sha256",
+            )
         }
         // S2.12, per SEAM-17 §3.18.7: the session, the action, the command and the body's digest, never the body
         Details::DevOsActionReconciled(m) => {
@@ -1744,6 +1808,24 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(m.snapshot_ts >= 1, "details.snapshot_ts")?;
             ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
         }
+        Details::BakImportAdmitted(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-24 INV-BAK-10: identifiers and numbers only; objects_total may be 0 (an empty verified manifest)
+            ensure(id16(&m.import_id), "details.import_id")?;
+            ensure(id16(&m.export_id), "details.export_id")?;
+            // the key's 8-byte fingerprint (SEAM-20 §3.16), never the key
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
+        Details::BakImportRefused(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-24 INV-BAK-10: identifiers and numbers only
+            ensure(id16(&m.import_id), "details.import_id")?;
+            ensure(id16(&m.export_id), "details.export_id")?;
+            // The first failed ImportAdmission check (SEAM-24 §3.16), 1..=5 = I1..I5
+            ensure((1..=5).contains(&m.check), "details.check")?;
+            ensure(error_code_ok(&m.code), "details.code")?;
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
         Details::BakRestoreValidated(m) => {
             common_ok(m.common.as_ref())?;
             // SEAM-24 INV-BAK-10: identifiers and numbers only; the plan digest, never a trust anchor or object byte
@@ -1766,6 +1848,25 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(m.stage_generation >= 1, "details.stage_generation")?;
             ensure(m.plan_digest.len() == 32, "details.plan_digest")?;
             ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
+        Details::BakRestoreStaged(m) => {
+            // SEAM-24 INV-BAK-12: Staged at a generation >= 1 with at least one batch; identifiers and numbers only
+            ensure(id16(&m.restore_id), "details.restore_id")?;
+            ensure(id16(&m.policy_id), "details.policy_id")?;
+            ensure(m.stage_generation >= 1, "details.stage_generation")?;
+            ensure(m.staged_batches >= 1, "details.staged_batches")?;
+            ensure(m.stage_chain.len() == 32, "details.stage_chain")?;
+            ensure(m.plan_digest.len() == 32, "details.plan_digest")
+        }
+        Details::BakRestoreVerified(m) => {
+            // SEAM-24 INV-BAK-12: Verified at a generation >= 1 over at least one staged row, the levels bounded;
+            // identifiers and numbers only
+            ensure(id16(&m.restore_id), "details.restore_id")?;
+            ensure(id16(&m.policy_id), "details.policy_id")?;
+            ensure(m.stage_generation >= 1, "details.stage_generation")?;
+            ensure(m.plan_digest.len() == 32, "details.plan_digest")?;
+            ensure(m.rows >= 1, "details.rows")?;
+            ensure(m.buckets <= 1_024, "details.buckets")
         }
         Details::MgtNamespaceLimitsUpdated(m) => {
             common_ok(m.common.as_ref())?;
@@ -2167,6 +2268,17 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(c.seq >= 1, "details.seq")?;
             ensure(failpoint_name(&c.failpoint), "details.failpoint")?;
             ensure(id16(&c.node_id), "details.node_id")
+        }
+        Details::ConEnrollmentKeyConflict(c) => {
+            ensure(id16(&c.node_id), "details.node_id")?;
+            ensure(c.key_spki_sha256.len() == 32, "details.key_spki_sha256")?;
+            ensure(
+                matches!(
+                    (c.source_key.len(), c.source_key.first()),
+                    (5, Some(4)) | (9, Some(6))
+                ),
+                "details.source_key",
+            )
         }
         Details::ConAdminRoleChanged(c) => {
             ensure(id16(&c.actor), "details.actor")?;

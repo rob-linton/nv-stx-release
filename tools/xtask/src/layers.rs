@@ -398,21 +398,30 @@ const BACKUP_READ_MINT_GRANTEE: &str = "nv-stx-storage";
 /// The grantee's one feature that may name it (never in `default` or `generic`; `xtask dist` refuses it in every
 /// release-signed role artifact; its mint answers only while storage's current decision is development).
 const BACKUP_READ_MINT_FEATURE: &str = "backup-loopback";
-/// The kernel functions only the backup read handler calls: the mint and its decision acceptance.
-const BACKUP_READ_FNS: [&str; 2] = ["mint_backup_read_context", "accept_owner_read_decision"];
-/// `(package, file)` of their one product caller: storage's `repository.get` (0x0102) handler.
-const BACKUP_READ_CALLERS: &[(&str, &str)] = &[
-    ("nv-stx-storage", "src/scc_metadata/repository_get.rs"),
-    // S3.9 slice 5 (nv-stx's kernel ruling (A) and nv-stx7's A1, 18 November 2026): the job request handler, which
-    // may name only [`JOB_ACCEPT_FNS`] (never the backup read mint)
-    ("nv-stx-storage", "src/scc_metadata/job_request.rs"),
+/// `(package, file)` of storage's `repository.get` (0x0102) handler.
+const REPOSITORY_GET_HANDLER: (&str, &str) =
+    ("nv-stx-storage", "src/scc_metadata/repository_get.rs");
+/// `(package, file)` of storage's import admission handler (S4.18 T5-2; nv-stx5's ruling (f), nv-stx's condition 3).
+const IMPORT_ADMIT_HANDLER: (&str, &str) = ("nv-stx-storage", "src/scc_metadata/imports.rs");
+/// `(package, file)` of storage's job request handler (S3.9 slice 5; nv-stx's kernel ruling (A) and nv-stx7's A1): it
+/// may name the decision acceptance only, never `mint_backup_read_context`.
+const JOB_REQUEST_HANDLER: (&str, &str) = ("nv-stx-storage", "src/scc_metadata/job_request.rs");
+/// The kernel functions of the backup read feature, each with its product callers: the repository mint only in the
+/// `repository.get` handler, the import package mint only in the import handler, and the decision acceptance both run
+/// (and, as main has it, the job request handler). The import never names main's export-read mint
+/// (`mint_export_read_context`, [`EXPORT_READ_FNS`]): the SEAM-14 owner nv-stx7's ruling of 22 November 2026.
+const BACKUP_READ_FNS: [(&str, &[(&str, &str)]); 3] = [
+    ("mint_backup_read_context", &[REPOSITORY_GET_HANDLER]),
+    ("mint_import_read_context", &[IMPORT_ADMIT_HANDLER]),
+    (
+        "accept_owner_read_decision",
+        &[
+            REPOSITORY_GET_HANDLER,
+            IMPORT_ADMIT_HANDLER,
+            JOB_REQUEST_HANDLER,
+        ],
+    ),
 ];
-/// S3.9 slice 5 (ruling (A)): of [`BACKUP_READ_FNS`], the one the job request handler may name: the decision
-/// acceptance, never `mint_backup_read_context`.
-const JOB_ACCEPT_FNS: [&str; 1] = ["accept_owner_read_decision"];
-/// `(package, file)` of the job request handler, held to [`JOB_ACCEPT_FNS`].
-const JOB_ACCEPT_CALLERS: &[(&str, &str)] =
-    &[("nv-stx-storage", "src/scc_metadata/job_request.rs")];
 /// S3.9 slice 5b B2 (nv-stx7's SEAM-14 B5, nv-stx5's SEAM-03 purpose 45): the kernel feature of the requested job's
 /// source-context mint, granted to nv-stx-storage alone and enabled there only by its `dev-gate` feature
 /// ([`JOB_SOURCE_MINT_FEATURE`]).
@@ -436,6 +445,11 @@ const JOB_SOURCE_CALLERS: &[(&str, &str)] = &[(
 const REPLICA_WRITE_MINT: &str = "replica-write-mint";
 /// The one package that may enable [`REPLICA_WRITE_MINT`].
 const REPLICA_WRITE_MINT_GRANTEE: &str = "nv-stx-storage";
+/// S4.32 slice S2f (the SEAM-08 owner nv-stx8's decision of 23 November 2026): the kernel feature of the coordinator's
+/// `PeerFetch` (kind 7) issuer, granted to nv-stx-storage alone.
+const PEER_FETCH_MINT: &str = "peer-fetch-mint";
+/// The one package that may enable [`PEER_FETCH_MINT`].
+const PEER_FETCH_MINT_GRANTEE: &str = "nv-stx-storage";
 /// S4.18 T5-1b (SEAM-14 owner nv-stx7's OK of 21 November 2026, C2; the XO's mint-seal condition): the kernel feature
 /// of the export-read mint, granted to nv-stx-storage alone and enabled there only by [`EXPORT_READ_MINT_FEATURE`].
 const EXPORT_READ_MINT: &str = "export-read-mint";
@@ -2655,6 +2669,14 @@ fn check_feature_grants(ws: &Workspace, layers: &Layers) -> Findings {
                     p.name
                 ));
             }
+            // S4.32 S2f: `peer-fetch-mint` is storage's alone, whatever the enabler's row
+            if dep == KERNEL && feat == PEER_FETCH_MINT && p.name != PEER_FETCH_MINT_GRANTEE {
+                f.err(format!(
+                    "INV-WS-40: {} enables {KERNEL}/{PEER_FETCH_MINT}, granted to \
+                     {PEER_FETCH_MINT_GRANTEE} alone (S4.32 S2f)",
+                    p.name
+                ));
+            }
             // S4.18 T5-1b (nv-stx7's C2, the XO's mint seal): `export-read-mint` is storage's alone, whatever the
             // enabler's row
             if dep == KERNEL && feat == EXPORT_READ_MINT && p.name != EXPORT_READ_MINT_GRANTEE {
@@ -2786,6 +2808,12 @@ fn check_feature_grants(ws: &Workspace, layers: &Layers) -> Findings {
                     f.err(format!(
                         "INV-WS-40: {KERNEL} feature {name} implies {REPLICA_WRITE_MINT}, granted to \
                          {REPLICA_WRITE_MINT_GRANTEE} alone (S4.32 S2)"
+                    ));
+                }
+                if name != PEER_FETCH_MINT && list.iter().any(|x| x == PEER_FETCH_MINT) {
+                    f.err(format!(
+                        "INV-WS-40: {KERNEL} feature {name} implies {PEER_FETCH_MINT}, granted to \
+                         {PEER_FETCH_MINT_GRANTEE} alone (S4.32 S2f)"
                     ));
                 }
                 // S3.6 slice 1a: nor `tenant-create-mint`; the two tenant funnels' features never imply each other
@@ -5130,31 +5158,26 @@ fn mint_scan(pkg: &str, rel: &str, text: &str, test: bool, layers: &Layers) -> V
     v
 }
 
-/// S4.18 B3a (nv-stx's condition 2): the backup read mint and its decision acceptance ([`BACKUP_READ_FNS`]) are
-/// named in product code only by storage's `repository.get` handler ([`BACKUP_READ_CALLERS`]); the kernel, which
-/// defines them, a test target and a `#[cfg(test)]` item are not product callers.
+/// S4.18 B3a (nv-stx's condition 2): the backup read mint and its decision acceptance are named in product code only
+/// by storage's `repository.get` handler; (S4.18 T5-2) the import package mint only by storage's import handler, which
+/// also accepts its decision ([`BACKUP_READ_FNS`]). The kernel, which defines them, a test target and a `#[cfg(test)]`
+/// item are not product callers.
 fn backup_read_call_violations(pkg: &str, rel: &str, text: &str, test: bool) -> Vec<String> {
     let mut v = Vec::new();
-    // S3.9 slice 5 (ruling (A)): the job request handler is a caller of the acceptance only
-    let job = JOB_ACCEPT_CALLERS.contains(&(pkg, rel));
-    if pkg == KERNEL
-        || test
-        || is_dev_target(rel)
-        || (BACKUP_READ_CALLERS.contains(&(pkg, rel)) && !job)
-    {
+    if pkg == KERNEL || test || is_dev_target(rel) {
         return v;
     }
     let code = scan_code(text);
     let spans = cfg_test_spans(&code);
-    for f in BACKUP_READ_FNS {
-        if job && JOB_ACCEPT_FNS.contains(&f) {
+    for (f, callers) in BACKUP_READ_FNS {
+        if callers.contains(&(pkg, rel)) {
             continue;
         }
         if let Ok(re) = Regex::new(&format!(r"\b{f}\b")) {
             for m in re.find_iter(&code) {
                 if !spans.iter().any(|&(s, e)| s <= m.start() && m.start() <= e) {
                     v.push(format!(
-                        "{pkg} {rel} names {f} outside storage's repository.get handler (S4.18 B3a, INV-WS-40)"
+                        "{pkg} {rel} names {f} outside its pinned storage handler (S4.18 B3a, T5-2; INV-WS-40)"
                     ));
                 }
             }
@@ -9175,6 +9198,54 @@ mod tests {
         assert!(f.ok(), "the real tree: {f:?}");
     }
 
+    /// S4.32 slice S2f: `nv-stx-kernel/peer-fetch-mint` is storage's alone. PRESERVE: storage's `data-path` naming it,
+    /// and the real tree (where `data-path` reaches it). DENY: the lb, object-io and the agent enabling it, the lb even
+    /// with the feature added to its `[kernel-features]` row, and a kernel feature implying it.
+    #[test]
+    fn s432_s2f_peer_fetch_mint_is_storage_only() {
+        let l = layers();
+        let kernel = || {
+            let mut p = test_pkg(KERNEL, json!({}), &["nv-stx-types"]);
+            p.features.insert(PEER_FETCH_MINT.into(), vec![]);
+            p.features.insert("object".into(), vec![]);
+            p
+        };
+        let named = format!("{KERNEL}/{PEER_FETCH_MINT}");
+        let with = |pkg: &str, feat: &str| {
+            let mut p = test_pkg(pkg, json!({}), &[KERNEL]);
+            p.features.insert(feat.into(), vec![named.clone()]);
+            p
+        };
+        let ok = check_feature_grants(
+            &ws(vec![kernel(), with(PEER_FETCH_MINT_GRANTEE, "data-path")]),
+            &l,
+        );
+        assert!(ok.ok(), "storage data-path: {ok:?}");
+        for pkg in ["nv-stx-lb", "nv-stx-object-io", "nv-stx-agent"] {
+            let bad = ws(vec![kernel(), with(pkg, "x")]);
+            assert!(check_feature_grants(&bad, &l).has("INV-WS-40"), "{pkg}");
+        }
+        let mut granted = l.clone();
+        granted
+            .kernel_features
+            .entry("nv-stx-lb".into())
+            .or_default()
+            .push(PEER_FETCH_MINT.into());
+        let bad = ws(vec![kernel(), with("nv-stx-lb", "x")]);
+        assert!(check_feature_grants(&bad, &granted).has("INV-WS-40"));
+        let mut implied = kernel();
+        implied
+            .features
+            .insert("object".into(), vec![PEER_FETCH_MINT.into()]);
+        let bad = ws(vec![implied, with(PEER_FETCH_MINT_GRANTEE, "data-path")]);
+        assert!(check_feature_grants(&bad, &l).has("INV-WS-40"));
+        let real = Workspace::load(&crate::root()).expect("workspace loads (harness)");
+        let storage = real.pkgs.get(PEER_FETCH_MINT_GRANTEE).expect("storage");
+        assert!(feature_closure(storage, "data-path").contains(&named));
+        let f = check_feature_grants(&real, &l);
+        assert!(f.ok(), "the real tree: {f:?}");
+    }
+
     /// S4.18 T5-1b (SEAM-14 owner nv-stx7's C2; the XO's mint-seal condition): `nv-stx-kernel/export-read-mint` is
     /// storage's alone, through its `data-path` feature alone. PRESERVE: storage's `data-path` naming it, and the real
     /// tree (where `data-path` and the default set reach it). DENY: the lb, object-io and the agent enabling it (even
@@ -9393,6 +9464,66 @@ mod tests {
             backup_read_call_violations("nv-stx-lb", "src/pipeline/authz.rs", accept, false).len(),
             1
         );
+    }
+
+    /// S4.18 T5-2 (nv-stx5's ruling (f), nv-stx's condition 3): the import package mint is named in product code only by
+    /// storage's import handler, which may also accept its decision. DENY: the import mint in the repository handler or
+    /// another storage file, the repository mint in the import handler.
+    #[test]
+    fn t52_the_import_package_mint_has_one_call_site() {
+        let import = "fn f() { let _ = authority::mint_import_read_context(a, b, c, d, e, f, g); }";
+        let repo = "fn f() { let _ = authority::mint_backup_read_context(a, b, c, d, e, f, g); }";
+        let accept =
+            "fn f() { let _ = authority::accept_owner_read_decision(a, b, c, d, e, f, g); }";
+        let imports = "src/scc_metadata/imports.rs";
+        let repo_get = "src/scc_metadata/repository_get.rs";
+        assert!(backup_read_call_violations("nv-stx-storage", imports, import, false).is_empty());
+        assert!(backup_read_call_violations("nv-stx-storage", imports, accept, false).is_empty());
+        assert_eq!(
+            backup_read_call_violations("nv-stx-storage", repo_get, import, false).len(),
+            1
+        );
+        assert_eq!(
+            backup_read_call_violations("nv-stx-storage", imports, repo, false).len(),
+            1
+        );
+        assert_eq!(
+            backup_read_call_violations("nv-stx-storage", "src/scc_metadata.rs", import, false)
+                .len(),
+            1
+        );
+    }
+
+    /// S4.18 T5-2 (the SEAM-14 owner nv-stx7's ruling of 22 November 2026, points 1-4): the import handler names its own
+    /// mint, never main's ServiceIdentity export-read mint, and main's export product keeps main's. Both scans of
+    /// `mint_scan` that own these names run. DENY: `imports.rs` naming `mint_export_read_context`; the export product
+    /// naming `mint_import_read_context`. ALLOW: `imports.rs` naming `mint_import_read_context`; the export product
+    /// naming `mint_export_read_context` (main's rule, unchanged).
+    #[test]
+    fn t52_imports_names_the_import_mint_never_mains_export_read_mint() {
+        let scan = |rel: &str, text: &str| {
+            let mut v = backup_read_call_violations("nv-stx-storage", rel, text, false);
+            v.extend(export_read_call_violations(
+                "nv-stx-storage",
+                rel,
+                text,
+                false,
+            ));
+            v
+        };
+        let export = "fn f() { let _ = nv_stx_kernel::authority::mint_export_read_context(a, b, c, d, e, f, g); }";
+        let import = "fn f() { let _ = nv_stx_kernel::authority::mint_import_read_context(a, b, c, d, e, f, g); }";
+        let imports = "src/scc_metadata/imports.rs";
+        let product = "src/recovery_methods/export/product.rs";
+        // DENY: the import handler naming main's export-read mint
+        let deny = scan(imports, export);
+        assert_eq!(deny.len(), 1, "{deny:?}");
+        assert!(deny[0].contains("mint_export_read_context"), "{deny:?}");
+        // ALLOW: the import handler naming its own mint
+        assert!(scan(imports, import).is_empty());
+        // main's export product keeps main's mint and never names the import's
+        assert!(scan(product, export).is_empty());
+        assert_eq!(scan(product, import).len(), 1);
     }
 
     /// S3.9 slice 5b B2: `nv-stx-kernel/job-source-mint` is storage's alone and only through its `dev-gate`; the mint

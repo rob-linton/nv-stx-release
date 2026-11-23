@@ -48,7 +48,7 @@ use super::updates::{desired, patch};
 use super::*;
 use crate::mgmt::console::dispatch::delegate_principal;
 use crate::mgmt::console::renew::RenewStore;
-use crate::mgmt::console_channel::{ChannelTarget, Close, exchange_over};
+use crate::mgmt::console_channel::{ChannelState, ChannelTarget, Close, exchange_over_dev};
 use crate::mgmt::console_double::mk_store;
 
 const BINDING: [u8; 16] = [0x41, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x62];
@@ -269,6 +269,26 @@ where
     F: FnOnce(ConsoleEnd) -> Fut + Send + 'static,
     Fut: Future<Output = (ConsoleEnd, T)> + Send,
 {
+    let (out, close) = session_dev(h, d, b, groups, None, drive);
+    assert_eq!(close, Close::Ended);
+    out
+}
+
+/// [`session`] on a card with the development-mode state `devmode` (S3.11: the failpoint registry the channel reads),
+/// returning how the card's side closed too.
+fn session_dev<T, F, Fut>(
+    h: &Arc<ClaimHost>,
+    d: &Path,
+    b: [u8; 16],
+    groups: &[ActionGroup],
+    devmode: Option<Arc<crate::devmode::DevMode>>,
+    drive: F,
+) -> (T, Close)
+where
+    T: Send + 'static,
+    F: FnOnce(ConsoleEnd) -> Fut + Send + 'static,
+    Fut: Future<Output = (ConsoleEnd, T)> + Send,
+{
     let t = ChannelTarget {
         binding_id: ConsoleBindingId::from_bytes(b).unwrap(),
         node_id: node(),
@@ -356,16 +376,25 @@ where
                 .send_data(frame(FrameType::HelloAck, 0, &ack.encode().unwrap()), false)
                 .unwrap();
             let (mut c, out) = drive(c).await;
-            c.send.send_data(Bytes::new(), true).unwrap();
+            // a card that reset the stream (S3.11's dropped channel) has nothing left to end
+            let _ = c.send.send_data(Bytes::new(), true);
             out
         });
         let (client, conn) = h2::client::handshake(card_io).await.unwrap();
         tokio::spawn(conn);
-        let close = exchange_over(client, &t, &keys, renew, packages).await;
+        let close = exchange_over_dev(
+            client,
+            &t,
+            &keys,
+            renew,
+            packages,
+            &ChannelState::default(),
+            devmode,
+        )
+        .await;
         (console.await.unwrap(), close)
     });
-    assert_eq!(close, Close::Ended);
-    out
+    (out, close)
 }
 
 /// The operations the binding's delegate initiated, with their origins (journal order of their current revs).
@@ -1012,6 +1041,8 @@ fn a_delegate_is_named_its_own_bindings_successor() {
 
 mod dev_bundles;
 mod dev_dumps;
+#[cfg(feature = "dev-failpoints")]
+mod drop_mid_op;
 mod list;
 mod removal;
 mod revoke;

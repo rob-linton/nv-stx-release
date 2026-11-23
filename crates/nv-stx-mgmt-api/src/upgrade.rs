@@ -251,6 +251,11 @@ pub struct ReconcileInputs {
     pub reached_installed: bool,
     /// Read only in `committing`.
     pub gate: Gate,
+    /// R8 (c) for a bootstrap `from` (XO ruling on #3905's MAJOR): `from` is the all-zero bootstrap sentinel, a
+    /// `0x0044 CoreUpgradeFromFingerprint` names this upgrade, and the running agent executable's SHA-256 (hashed at
+    /// this process's start) equals its `from_exe_sha256`. Read only in the two R8 states, with `loaded` unknown and
+    /// `from` all zero; it stands for "L == from" there and never supplies a digest.
+    pub from_fingerprint_matches: bool,
 }
 
 /// The result of [`reconcile`].
@@ -301,7 +306,8 @@ pub fn supersede(i: &ReconcileInputs, loaded_accepted: bool) -> Reconciliation {
 /// Reconcile an interrupted core upgrade by the digest actually loaded: SEAM-19 §3.18.2's table, first match wins.
 /// Pure; the agent applies the result. Never completes without L == `to` and a ready gate. R8 (q134) settles
 /// `activation_uncertain` and `failed_after_boundary` by themselves: (a) L == `to` with a ready gate completes, (b)
-/// with a pending gate defers, (c) L == `from` is `reverted_uncommitted` with nothing reinstalled, and (d) anything
+/// with a pending gate defers, (c) L == `from` is `reverted_uncommitted` with nothing reinstalled (for an all-zero
+/// bootstrap `from`: L unknown and [`ReconcileInputs::from_fingerprint_matches`], with no loaded digest), and (d) anything
 /// else (another or an unknown L, or L == `to` with the gate expired) asks for [`Reconciliation::Revert`].
 pub fn reconcile(i: &ReconcileInputs) -> Reconciliation {
     use CoreUpgradeState as S;
@@ -342,6 +348,12 @@ pub fn reconcile(i: &ReconcileInputs) -> Reconciliation {
                 None,
                 Some(l),
             ),
+            // (c) for a dpkg-installed bootstrap core (XO ruling on #3905's MAJOR): L is unknown, `from` is the zero
+            // sentinel and this process's executable is the one the start fingerprinted, so the card runs `from`:
+            // reverted_uncommitted with no loaded digest (an executable hash is never an artifact digest)
+            (Loaded::Unknown, _) if i.from_fingerprint_matches && i.from == [0; 32] => {
+                resolve(vec![E::OperatorRevert], S::RevertedUncommitted, None, None)
+            }
             // (d) another or an unknown L, or L == to with the gate expired: reinstall from_digest
             _ => Reconciliation::Revert,
         },

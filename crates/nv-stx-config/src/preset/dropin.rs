@@ -276,6 +276,91 @@ mod tests {
         }
     }
 
+    /// S4.27 PR-1: `dev-combined-bf3-b3220@4` renders `@3`'s drop-ins unchanged but for its own name, plus two:
+    /// `nv-stx-kms.service` with `LimitMEMLOCK=67108864` (SEAM-19 §3.8's 64 MiB development KMS row) and
+    /// `nv-stx-provider@cp-006.service`. The oracle is the `@3` rendering above and the expected text, by hand.
+    #[test]
+    fn s427_the_dev_combined_at4_kms_dropin_renders_limitmemlock_64_mib() {
+        let (at3, at4) = (
+            shipped("dev-combined-bf3-b3220@3").dropins(),
+            shipped("dev-combined-bf3-b3220@4").dropins(),
+        );
+        let mut want: Vec<&str> = at3.keys().map(String::as_str).collect();
+        want.extend(["nv-stx-kms.service", "nv-stx-provider@cp-006.service"]);
+        want.sort_unstable();
+        assert_eq!(at4.keys().map(String::as_str).collect::<Vec<_>>(), want);
+        // SEAM-19 INV-DEP-27: the KMS's locked key memory is the preset's, rendered into its drop-in
+        assert_eq!(
+            at4["nv-stx-kms.service"].render(),
+            "# nv-stx preset=dev-combined-bf3-b3220@4\n[Service]\nAllowedCPUs=7\nCPUWeight=100\n\
+             MemoryHigh=536870912\nMemoryMax=536870912\nLimitMEMLOCK=67108864\nTasksMax=128\nLimitNOFILE=4096\n\
+             IOWeight=100\n"
+        );
+        assert!(
+            at4["nv-stx-kms.service"]
+                .render()
+                .contains("\nLimitMEMLOCK=67108864\n")
+        );
+        assert_eq!(
+            at4["nv-stx-provider@cp-006.service"].render(),
+            "# nv-stx preset=dev-combined-bf3-b3220@4\n[Service]\nCPUWeight=10\nMemoryHigh=234881024\n\
+             MemoryMax=268435456\nLimitMEMLOCK=0\nTasksMax=128\nLimitNOFILE=4096\nIOWeight=50\n"
+        );
+        for (unit, x) in &at4 {
+            assert_eq!(x.check(), Ok(()), "{unit}");
+            if let Some(old) = at3.get(unit) {
+                assert_eq!(
+                    x.render(),
+                    old.render().replace(
+                        "preset=dev-combined-bf3-b3220@3",
+                        "preset=dev-combined-bf3-b3220@4"
+                    ),
+                    "{unit}"
+                );
+            }
+        }
+    }
+
+    /// XO ruling (23 November 2026): `dev-combined-bf3-b3220@5` renders `@4`'s drop-ins unchanged but for its own name
+    /// and nv-stx-lb's `LimitMEMLOCK`, 192 MiB (`201326592`, was 196 MiB), so lb + storage lock at most the SEAM-09 §8
+    /// 512 MiB hard cap. The oracle is the `@4` rendering and the expected text, by hand.
+    #[test]
+    fn the_dev_combined_at5_lb_dropin_renders_limitmemlock_192_mib() {
+        let (at4, at5) = (
+            shipped("dev-combined-bf3-b3220@4").dropins(),
+            shipped("dev-combined-bf3-b3220@5").dropins(),
+        );
+        assert_eq!(
+            at5.keys().collect::<Vec<_>>(),
+            at4.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            at5["nv-stx-lb.service"].render(),
+            "# nv-stx preset=dev-combined-bf3-b3220@5\n[Service]\nAllowedCPUs=6-7\nCPUWeight=100\nCPUQuota=100%\n\
+             MemoryHigh=1610612736\nMemoryMax=2147483648\nLimitMEMLOCK=201326592\nTasksMax=512\nLimitNOFILE=65536\n\
+             IOWeight=100\n"
+        );
+        assert_eq!(
+            at5["nv-stx-storage.service"].render(),
+            "# nv-stx preset=dev-combined-bf3-b3220@5\n[Service]\nAllowedCPUs=5-6\nCPUWeight=100\nCPUQuota=150%\n\
+             MemoryHigh=3221225472\nMemoryMax=4294967296\nLimitMEMLOCK=335544320\nTasksMax=512\nLimitNOFILE=69632\n\
+             IOWeight=100\n"
+        );
+        for (unit, x) in &at5 {
+            assert_eq!(x.check(), Ok(()), "{unit}");
+            if unit != "nv-stx-lb.service" {
+                assert_eq!(
+                    x.render(),
+                    at4[unit].render().replace(
+                        "preset=dev-combined-bf3-b3220@4",
+                        "preset=dev-combined-bf3-b3220@5"
+                    ),
+                    "{unit}"
+                );
+            }
+        }
+    }
+
     /// The shipped `empty-core` presets carry no budget, so they render no drop-in at all.
     #[test]
     fn an_unbudgeted_preset_renders_nothing() {

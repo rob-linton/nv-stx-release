@@ -414,6 +414,42 @@ pub fn read_catalog_args(body: &[u8]) -> R<CatalogArgsView<'_>> {
     Ok(v)
 }
 
+/// The args of host method 0x000E `propose_mutation` (`ProposeMutationArgs`), read in place from a `HOST_CALL`'s
+/// `args` (S4.25 task 2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProposeArgsView<'a> {
+    /// Field 1, the Job `HandleRef`, borrowed.
+    pub job_handle: &'a [u8],
+    /// Field 2, the kind: 2 delete.
+    pub kind: u32,
+    /// Field 3, the snapshot handle, borrowed.
+    pub snapshot_handle: &'a [u8],
+    /// Field 4, the object key, borrowed.
+    pub key: &'a [u8],
+    /// As [`HelloView::unknown_critical`].
+    pub unknown_critical: bool,
+}
+
+/// Reads a `ProposeMutationArgs` body.
+pub fn read_propose_args(body: &[u8]) -> R<ProposeArgsView<'_>> {
+    let mut v = ProposeArgsView::default();
+    let mut ext = Extensions::default();
+    let mut c = Cur::new(body);
+    while !c.done() {
+        let (tag, wt) = c.key()?;
+        match tag {
+            1 => v.job_handle = c.bytes(wt)?,
+            2 => v.kind = c.uint32(wt)?,
+            3 => v.snapshot_handle = c.bytes(wt)?,
+            4 => v.key = c.bytes(wt)?,
+            EXTENSIONS => ext.entry(&mut c, RECURSION_LIMIT)?,
+            _ => c.skip(wt, tag, RECURSION_LIMIT)?,
+        }
+    }
+    v.unknown_critical = ext.any_critical();
+    Ok(v)
+}
+
 /// The args of host methods 0x0004 `write_output` (`WriteOutputArgs`) and 0x0005 `finish_output` (`FinishOutputArgs`),
 /// read in place from a `HOST_CALL`'s `args` (S3.2 output methods). Both carry the output handle as field 1; field 2 is
 /// `write_output`'s data or `finish_output`'s SHA-256.

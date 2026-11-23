@@ -162,12 +162,13 @@ fn meta_allow_install_unit_writes_each_members_budget() {
     assert!(nv_stx_config::preset::meta_role_default("nv-stx-storage.service").is_none());
 }
 
-/// DENY: a unit of the grammar that is not the service of a compiled provider row (a role, the agent, a provider
-/// instance off the table) is refused by the authority.
+/// DENY: a unit of the grammar that is not the service of a compiled provider row, role row or metadata member (a
+/// service of no table, the agent, a provider instance off the table) is refused by the authority. (S4.27 PR-2: the lb
+/// role's unit, once listed here, is a `ROLE_UNITS` row that takes its preset drop-in; `s427_p2_*` below.)
 #[test]
 fn s14a_deny_a_unit_that_is_not_a_compiled_provider_service() {
     for unit in [
-        "nv-stx-lb.service",
+        "nv-stx-console.service",
         "nv-stx-agent.service",
         "nv-stx-provider@cp-099.service",
         "nv-stx-provider@.service",
@@ -247,4 +248,143 @@ fn s14a_deny_cpus_off_the_node_an_unknown_cpu_list_and_a_stale_epoch() {
     online(&b, "0-7\n");
     put(&b, &install_unit(SERVICE, values(), EPOCH + 1));
     refused(&b, MODE_EPOCH_STALE, "is not the persisted epoch");
+}
+
+/// The shipped `dev-combined-bf3-b3220@3` preset, read from `packaging/` (the file the agent loads on fsp01).
+fn s427_p2_shipped_at_3() -> nv_stx_config::preset::ResourcePreset {
+    let p = format!(
+        "{}/../../packaging/core/share/presets/dev-combined-bf3-b3220@3.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let text = std::fs::read_to_string(&p)
+        .unwrap_or_else(|e| panic!("harness: {p} is not readable (NO DATA): {e}"));
+    nv_stx_config::preset::ResourcePreset::from_json(&text).unwrap()
+}
+
+/// The request JSON of `d`'s values, field by field (the agent's request carries exactly these).
+fn s427_p2_values(d: &nv_stx_config::preset::PresetDropIn) -> serde_json::Value {
+    let mut v = serde_json::json!({"preset": d.preset, "cpu_weight": d.cpu_weight,
+        "memory_high_bytes": d.memory_high_bytes, "memory_max_bytes": d.memory_max_bytes,
+        "memlock_bytes": d.memlock_bytes, "tasks_max": d.tasks_max, "nofile_max": d.nofile_max,
+        "io_weight": d.io_weight});
+    if let Some(c) = &d.allowed_cpus {
+        v["allowed_cpus"] = serde_json::json!(nv_stx_config::preset::cpu_list(c.cpus()));
+    }
+    if let Some(q) = d.cpu_quota_milli {
+        v["cpu_quota_milli"] = serde_json::json!(q);
+    }
+    v
+}
+
+/// S4.27 PR-2. ALLOW: each role unit of `ROLE_UNITS` takes its preset row's drop-in, exactly as a provider's: the lb
+/// and storage rows of the shipped `dev-combined-bf3-b3220@3`, and a KMS row built here (no shipped preset on main
+/// budgets `nv-stx-kms.service` yet). Each file is exactly the literal written from the preset JSON by hand (the
+/// oracle is not the renderer): `MemoryMax` and `LimitMEMLOCK` of the row, root 0644, the only file below the unit
+/// directory, and the only systemctl call `daemon-reload`.
+#[test]
+fn s427_p2_allow_install_unit_writes_each_role_units_preset_row() {
+    let shipped = s427_p2_shipped_at_3().dropins();
+    let kms = nv_stx_config::preset::PresetDropIn {
+        preset: "s427-test-kms@1".to_owned(),
+        allowed_cpus: None,
+        cpu_weight: 100,
+        cpu_quota_milli: Some(500),
+        memory_high_bytes: 469_762_048,
+        memory_max_bytes: 536_870_912,
+        memlock_bytes: 16_777_216,
+        tasks_max: 128,
+        nofile_max: 4096,
+        io_weight: 100,
+    };
+    for (unit, dropin, text) in [
+        (
+            "nv-stx-lb.service",
+            shipped.get("nv-stx-lb.service").unwrap().clone(),
+            "# nv-stx preset=dev-combined-bf3-b3220@3\n[Service]\nAllowedCPUs=6-7\nCPUWeight=100\nCPUQuota=100%\n\
+             MemoryHigh=1610612736\nMemoryMax=2147483648\nLimitMEMLOCK=205520896\nTasksMax=512\nLimitNOFILE=65536\n\
+             IOWeight=100\n",
+        ),
+        (
+            "nv-stx-storage.service",
+            shipped.get("nv-stx-storage.service").unwrap().clone(),
+            "# nv-stx preset=dev-combined-bf3-b3220@3\n[Service]\nAllowedCPUs=5-6\nCPUWeight=100\nCPUQuota=150%\n\
+             MemoryHigh=3221225472\nMemoryMax=4294967296\nLimitMEMLOCK=335544320\nTasksMax=512\nLimitNOFILE=69632\n\
+             IOWeight=100\n",
+        ),
+        (
+            "nv-stx-kms.service",
+            kms.clone(),
+            "# nv-stx preset=s427-test-kms@1\n[Service]\nCPUWeight=100\nCPUQuota=50%\nMemoryHigh=469762048\n\
+             MemoryMax=536870912\nLimitMEMLOCK=16777216\nTasksMax=128\nLimitNOFILE=4096\nIOWeight=100\n",
+        ),
+    ] {
+        let b = bed();
+        online(&b, "0-7\n");
+        put(&b, &install_unit(unit, s427_p2_values(&dropin), EPOCH));
+        let mut r = rec(&b);
+        assert_eq!(run(&b, &mut r), Ok(Done::Executed), "{unit}");
+        assert_eq!(r.calls, [Call::DaemonReload], "{unit}");
+        let p = preset_file(&b, unit);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), text, "{unit}");
+        let m = std::fs::metadata(&p).unwrap();
+        assert_eq!(m.mode() & 0o7777, 0o644, "{unit}");
+        assert_eq!(m.uid(), b.host.root_uid, "{unit}");
+        assert_eq!(
+            unit_tree(&b),
+            [format!("{unit}.d/50-nv-stx-preset.conf")],
+            "{unit}"
+        );
+        assert_eq!(result(&b)["outcome"], "executed", "{unit}");
+    }
+}
+
+/// S4.27 PR-2. DENY: a role unit the admitted preset has no row for gets no drop-in values, and an `install_unit`
+/// without them never parses: no result, no systemctl call, nothing written. The shipped `@3` budgets no
+/// `nv-stx-kms.service` (the agent's `role_preset_request` refuses to ask, `DEP_PRESET_UNFIT`); a role request whose
+/// values a preset refuses is refused the same way.
+#[test]
+fn s427_p2_deny_a_role_unit_without_its_preset_row_writes_nothing() {
+    assert!(
+        !s427_p2_shipped_at_3()
+            .dropins()
+            .contains_key("nv-stx-kms.service")
+    );
+    let mut no_row = install_unit("nv-stx-kms.service", values(), EPOCH);
+    no_row["action"].as_object_mut().unwrap().remove("dropin");
+    let mut zero_max = values();
+    zero_max["memory_max_bytes"] = serde_json::json!(0);
+    for c in [
+        no_row,
+        install_unit("nv-stx-lb.service", zero_max.clone(), EPOCH),
+        install_unit("nv-stx-storage.service", zero_max, EPOCH),
+    ] {
+        let b = bed();
+        online(&b, "0-7\n");
+        put(&b, &c);
+        denied_unparsed(&b);
+        assert!(unit_tree(&b).is_empty(), "{:?}", unit_tree(&b));
+    }
+    // a stale epoch refuses a role unit's drop-in as it does a provider's
+    let b = bed();
+    online(&b, "0-7\n");
+    put(&b, &install_unit("nv-stx-lb.service", values(), EPOCH + 1));
+    refused(&b, MODE_EPOCH_STALE, "is not the persisted epoch");
+}
+
+/// S4.27 PR-2. DENY: a unit of the grammar outside the provider, role and metadata tables is still refused by the
+/// authority, a role unit's look-alikes included.
+#[test]
+fn s427_p2_deny_a_unit_outside_every_compiled_table_is_still_refused() {
+    for unit in [
+        "nv-stx-verifier.service",
+        "nv-stx-kms@1.service",
+        "nv-stx-lb-x.service",
+        "nv-stx-storages.service",
+        "nv-stx-agent.service",
+    ] {
+        let b = bed();
+        online(&b, "0-7\n");
+        put(&b, &install_unit(unit, values(), EPOCH));
+        refused(&b, "DEP_HELPER_REFUSED", "not the service of a compiled");
+    }
 }

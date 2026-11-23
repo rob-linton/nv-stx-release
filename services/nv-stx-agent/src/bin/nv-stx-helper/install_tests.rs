@@ -1401,3 +1401,7 @@ mod native_dep;
 /// A provider release's own `sysusers.d` fragment at InstallRelease (F1; SEAM-19 §3.4), on this module's bed.
 #[path = "release_sysusers_tests.rs"]
 mod release_sysusers;
+
+/// S4.23 T2 P3: storage's role unit and worker-unit plumbing at InstallRelease (SEAM-19 §3.5), on this module's bed.
+#[path = "release_role_files_tests.rs"]
+mod release_role_files;
