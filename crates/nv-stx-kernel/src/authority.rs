@@ -232,6 +232,14 @@ pub mod op {
     /// refused; `nv-stx-metadata` opens only its read-only `ObjectIo` request scope for it, and every object-io write,
     /// delete and publication path refuses it. Equal to `nv-stx-metadata`'s `OP_EXPORT_READ`.
     pub const EXPORT_READ: OperationCode = OperationCode(0x7F05);
+    /// (S4.32 S6r part 2; SEAM-14 owner nv-stx7's ruling of 23 November 2026, pilot allocation; 0x7F01-0x7F05 are taken)
+    /// internal, no `S3OperationId`; SEAM-07 §3.9 row owed in the docs PR. The operation of
+    /// [`super::mint_repair_write_context`] only, its one minter: a protection re-protect pass's background write of one
+    /// namespace (stage one more copy of a record on a peer, then CAS its RecordDirectory row). A request
+    /// (`mint_request_context`) or a claim (`revalidate`) naming it is refused. It is none of `PARITY_SCRUB`,
+    /// `SCRUB_OPEN` and `AUDIT_SEAL`, so `nv-stx-metadata`'s maintenance scope opens `GcPlanning` for it (SEAM-03 owner
+    /// nv-stx's Q1 (a)).
+    pub const PROTECTION_REPAIR: OperationCode = OperationCode(0x7F06);
 }
 
 /// What authentication and the credential binding established for one request: the namespace the credential and the
@@ -484,11 +492,14 @@ pub fn mint_request_context(
     // `mint_rewrap_context`
     // SEAM-14 INV-AUZ-13: (S4.18 T5-1b, nv-stx7's C6) nor the export-read operation, whose one minter is
     // `mint_export_read_context`
+    // SEAM-14 INV-AUZ-13: (S4.32 S6r part 2) nor the protection-repair operation, whose one minter is
+    // `mint_repair_write_context`
     if req.operation == op::PARITY_SCRUB
         || req.operation == op::AUDIT_SEAL
         || req.operation == op::SCRUB_OPEN
         || req.operation == op::KEY_REWRAP
         || req.operation == op::EXPORT_READ
+        || req.operation == op::PROTECTION_REPAIR
     {
         return Err(DomainError::ScopeMismatch);
     }
@@ -1279,11 +1290,14 @@ pub fn revalidate(
     // `mint_rewrap_context` on the node that runs the step
     // SEAM-14 INV-AUZ-13: (S4.18 T5-1b, nv-stx7's C6) likewise the export-read operation, minted only by
     // `mint_export_read_context` on the node that runs the export
+    // SEAM-14 INV-AUZ-13: (S4.32 S6r part 2) likewise the protection-repair operation, minted only by
+    // `mint_repair_write_context` on the node that runs the pass
     if claim.operation == op::PARITY_SCRUB
         || claim.operation == op::AUDIT_SEAL
         || claim.operation == op::SCRUB_OPEN
         || claim.operation == op::KEY_REWRAP
         || claim.operation == op::EXPORT_READ
+        || claim.operation == op::PROTECTION_REPAIR
     {
         return Err(DomainError::ScopeMismatch);
     }
@@ -1516,7 +1530,8 @@ pub fn mint_scrub_context(
 #[cfg(any(
     feature = "recovery-mint",
     feature = "scrub-open-mint",
-    feature = "export-read-mint"
+    feature = "export-read-mint",
+    feature = "replica-write-mint"
 ))]
 fn scrub_authority(
     live: &dyn LiveAuthority,
@@ -1783,6 +1798,77 @@ pub fn mint_rewrap_context(
             operation: op::KEY_REWRAP,
             access: AccessClass::Write,
             bucket: Some(bucket),
+            object: None,
+            authorized_range: None,
+            fencing: FencingRef {
+                namespace_epoch: ns.namespace_epoch,
+                writer: None,
+                placement: None,
+            },
+            admission: local.admission,
+            deadline,
+        },
+    )?;
+    Ok(Arc::new(ctx))
+}
+
+/// (S4.32 S6r part 2) The longest deadline a repair write context may carry: one re-protect unit's stage and its CAS
+/// transaction, never a pass's.
+#[cfg(feature = "replica-write-mint")]
+pub const REPAIR_WRITE_MAX_DEADLINE: core::time::Duration = core::time::Duration::from_secs(60);
+
+/// S4.32 S6r part 2 (SEAM-14 owner nv-stx7's ruling of 23 November 2026, the narrow background write context; kernel
+/// feature `replica-write-mint`, the coordinator's ReplicaWrite issuer's, granted to nv-stx-storage alone): the context a
+/// protection re-protect pass stages one more copy of ONE RecordDirectory row's records on a peer under, and commits
+/// that row's add-placement CAS under (`MetadataScope::for_maintenance`, which opens `GcPlanning` for it), with no PUT
+/// session. Shaped as [`mint_scrub_context`]: every value comes from the live view or this instance's own admission,
+/// never from the caller, who names only the namespace and `cluster`, this instance's own admitted cluster. The
+/// principal is this storage instance's admitted identity, kind `ServiceIdentity`, under the cluster's authority (never
+/// a node's, INV-AUZ-13), homed in the scope's tenant; the operation is the internal [`op::PROTECTION_REPAIR`] (none of
+/// `PARITY_SCRUB`, `SCRUB_OPEN`, `AUDIT_SEAL`), access `Write` (the class `issue_replica_write`'s R1 needs), with no
+/// bucket, endpoint, object, range, writer fence or placement pin, and `deadline` bounded by
+/// [`REPAIR_WRITE_MAX_DEADLINE`]. The context binds the namespace; the record IDs and the target node are bound by the
+/// `ReplicaWrite` token `issue_replica_write` mints from it, which the target verifies against its own facts (another
+/// namespace's envelope or another node is refused there). A kernel-internal context: no authorization, bucket-policy or
+/// ACL decision is taken on it and it never stands in for a tenant principal. The caller mints one per unit and never
+/// holds it past that unit.
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): this instance is not a storage instance whose admission names it, it holds no live
+///   admission, the namespace is unknown to the live view or not `Active`, or the deadline has passed or is further
+///   than [`REPAIR_WRITE_MAX_DEADLINE`].
+/// - `StaleGeneration`: this instance's admission is not the live one.
+// SEAM-02 INV-DM-09: a repair context takes its authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-13: the cluster's authority, never a node's, at namespace scope
+#[cfg(feature = "replica-write-mint")]
+pub fn mint_repair_write_context(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    scope: NamespaceScope,
+    cluster: ClusterId,
+    request_id: RequestId,
+    deadline: Deadline,
+) -> Result<Arc<RequestContext>, DomainError> {
+    // SEAM-14 INV-AUZ-13: a bounded deadline per unit, never a standing context
+    match deadline.remaining(std::time::Instant::now()) {
+        Some(left) if !left.is_zero() && left <= REPAIR_WRITE_MAX_DEADLINE => {}
+        _ => return Err(DomainError::ScopeMismatch),
+    }
+    let (ns, principal) = scrub_authority(live, local, scope, cluster)?;
+    let ctx = RequestContext::mint(
+        &SEAL,
+        RequestContextParts {
+            request_id,
+            issuer: local.issuer,
+            scope,
+            endpoint: None,
+            profile: ns.profile,
+            policy_generation: ns.policy_generation,
+            storage_format: ns.storage_format,
+            principal,
+            operation: op::PROTECTION_REPAIR,
+            access: AccessClass::Write,
+            bucket: None,
             object: None,
             authorized_range: None,
             fencing: FencingRef {
@@ -4664,7 +4750,8 @@ mod tests {
             feature = "audit-seal-mint",
             feature = "scrub-open-mint",
             feature = "retire-census-mint",
-            feature = "export-read-mint"
+            feature = "export-read-mint",
+            feature = "replica-write-mint"
         ))]
         fn storage_live() -> Live {
             let mut l = live();
@@ -5748,6 +5835,167 @@ mod tests {
             // PRESERVE
             assert!(rewrap(&l, &local(), ns(2), 20, caller, deadline()).is_ok());
             assert!(rewrap(&other_ns, &local(), ns(3), 21, caller, deadline()).is_ok());
+        }
+
+        /// S4.32 S6r part 2: the repair write mint on the same live view, for `scope`.
+        #[cfg(feature = "replica-write-mint")]
+        fn repair(
+            l: &Live,
+            local: &LocalService,
+            scope: NamespaceScope,
+            deadline: Deadline,
+        ) -> Result<Arc<RequestContext>, DomainError> {
+            mint_repair_write_context(
+                l,
+                local,
+                scope,
+                ClusterId::from_bytes([18; 16]).unwrap(),
+                RequestId::from_bytes([64; 16]).unwrap(),
+                deadline,
+            )
+        }
+
+        /// S4.32 S6r part 2 ALLOW (SEAM-14 owner nv-stx7's ruling; SEAM-03 owner nv-stx's Q1 (a)): an admitted storage
+        /// instance mints a repair write context for its Active namespace: the operation is PROTECTION_REPAIR, a
+        /// literal 0x7F06 that is no SEAM-07 S3 operation and none of the internal codes 0x7F01..0x7F05; access Write
+        /// (`issue_replica_write`'s R1); the principal this instance's own admitted identity under the cluster's
+        /// authority, homed in the scope's tenant; every authority value the live view's; no bucket, endpoint, object or
+        /// fence. Its maintenance scope's purpose is GcPlanning (never ParityScrub nor NamespaceAuditSeal), and nothing
+        /// caches it (two mints, two contexts).
+        #[cfg(feature = "replica-write-mint")]
+        #[test]
+        fn s432_s6r_repair_write_context_is_a_namespace_bound_write_under_gc_planning() {
+            use nv_stx_metadata::authority::{
+                MetadataScope, OP_AUDIT_SEAL, OP_PARITY_SCRUB, OP_SCRUB_OPEN, ScopePurpose,
+            };
+            // independent oracle: the pilot allocation written as a literal; no S3 operation has it, nor 0x7F01-0x7F05
+            assert_eq!(op::PROTECTION_REPAIR, OperationCode(0x7F06));
+            for other in 0x7F01..=0x7F05 {
+                assert_ne!(op::PROTECTION_REPAIR, OperationCode(other));
+            }
+            assert!(nv_stx_s3::op::S3OperationId::from_code(0x7F06).is_none());
+            let l = storage_live();
+            let ctx = repair(&l, &local(), ns(2), deadline()).unwrap();
+            assert_eq!(*ctx.scope(), ns(2));
+            assert_eq!(ctx.operation(), op::PROTECTION_REPAIR);
+            assert_eq!(ctx.access(), AccessClass::Write);
+            assert_eq!(ctx.issuer(), local().issuer);
+            assert!(ctx.bucket().is_none() && ctx.object().is_none() && ctx.endpoint().is_none());
+            assert!(ctx.fencing().writer.is_none() && ctx.fencing().placement.is_none());
+            let live_ns = *l.namespaces.get(&ns(2)).unwrap();
+            assert_eq!(ctx.fencing().namespace_epoch, live_ns.namespace_epoch);
+            assert_eq!(ctx.policy_generation(), live_ns.policy_generation);
+            let p = ctx.principal();
+            assert_eq!(p.kind, PrincipalKind::ServiceIdentity);
+            assert_eq!(p.home, PrincipalHome::Tenant(ns(2).tenant));
+            assert_eq!(
+                p.authority,
+                AuthorityScope::Cluster(ClusterId::from_bytes([18; 16]).unwrap())
+            );
+            assert_eq!(
+                *p.principal.as_bytes(),
+                *local().admission.admission.as_bytes()
+            );
+            // (the SEAM-03 owner's Q1 (a)) none of the three restricted operations, so the maintenance scope is GcPlanning
+            for restricted in [OP_PARITY_SCRUB, OP_SCRUB_OPEN, OP_AUDIT_SEAL] {
+                assert_ne!(ctx.operation(), restricted);
+            }
+            let s = MetadataScope::for_maintenance(&ctx, deadline());
+            assert_eq!(s.purpose(), ScopePurpose::GcPlanning);
+            assert_eq!(s.operation(), Some(op::PROTECTION_REPAIR));
+            let again = repair(&l, &local(), ns(2), deadline()).unwrap();
+            assert!(
+                !Arc::ptr_eq(&ctx, &again),
+                "a repair context is never cached"
+            );
+        }
+
+        /// S4.32 S6r part 2 DENY (SEAM-14 owner nv-stx7's ruling): an unbounded or passed deadline, an unknown or
+        /// inactive namespace, another tenant's namespace of the same ID, a stale or absent admission and an lb mint
+        /// nothing; a request or a claim naming PROTECTION_REPAIR is refused. PRESERVE on the same fixtures: the
+        /// namespace itself.
+        #[cfg(feature = "replica-write-mint")]
+        #[test]
+        fn s432_s6r_repair_write_context_is_refused_outside_the_live_view() {
+            let l = storage_live();
+            let mismatch = DomainError::ScopeMismatch;
+            let deny = |r: Result<Arc<RequestContext>, DomainError>, want, what: &str| {
+                assert_eq!(r.unwrap_err(), want, "{what}");
+            };
+            let now = Instant::now();
+            deny(
+                repair(
+                    &l,
+                    &local(),
+                    ns(2),
+                    Deadline::after(now, REPAIR_WRITE_MAX_DEADLINE + Duration::from_secs(1)),
+                ),
+                mismatch,
+                "an unbounded deadline",
+            );
+            deny(
+                repair(&l, &local(), ns(2), Deadline::after(now, Duration::ZERO)),
+                mismatch,
+                "a deadline already passed",
+            );
+            deny(
+                repair(&l, &local(), ns(9), deadline()),
+                mismatch,
+                "a namespace the live view does not know",
+            );
+            let other_tenant = NamespaceScope {
+                tenant: TenantId::from_bytes([2; 16]).unwrap(),
+                namespace: ns(2).namespace,
+            };
+            deny(
+                repair(&l, &local(), other_tenant, deadline()),
+                mismatch,
+                "another tenant's namespace of the same ID",
+            );
+            let mut inactive = l.clone();
+            inactive.namespaces.remove(&ns(2));
+            deny(
+                repair(&inactive, &local(), ns(2), deadline()),
+                mismatch,
+                "an inactive namespace",
+            );
+            let mut stale = l.clone();
+            let mut a = local().admission;
+            a.generation = AdmissionGeneration::new(9).unwrap();
+            stale.admissions.insert(local().issuer, a);
+            deny(
+                repair(&stale, &local(), ns(2), deadline()),
+                DomainError::StaleGeneration,
+                "a stale admission",
+            );
+            deny(
+                repair(&live(), &local(), ns(2), deadline()),
+                mismatch,
+                "storage not admitted",
+            );
+            let mut lb_admitted = l.clone();
+            lb_admitted.admissions.insert(lb().issuer, lb().admission);
+            deny(
+                repair(&lb_admitted, &lb(), ns(2), deadline()),
+                mismatch,
+                "an lb never mints a repair context",
+            );
+            let mut p = parts(2);
+            p.operation = op::PROTECTION_REPAIR;
+            assert_eq!(
+                mint_request_context(&authority(2, 1), &local(), p).unwrap_err(),
+                mismatch,
+                "mint_request_context never mints PROTECTION_REPAIR"
+            );
+            let mut c = claim();
+            c.operation = op::PROTECTION_REPAIR;
+            assert_eq!(
+                check(&c, &peer(), &live()).unwrap_err(),
+                mismatch,
+                "a claim never carries PROTECTION_REPAIR"
+            );
+            // PRESERVE
+            assert!(repair(&l, &local(), ns(2), deadline()).is_ok());
         }
 
         /// S6.25 (F) ALLOW: an admitted storage instance mints a grant for an Active namespace; every value is the live

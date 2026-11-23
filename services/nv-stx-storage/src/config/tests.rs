@@ -2622,6 +2622,53 @@ fn q163_b_unblock_after_defaults_to_24_h_and_has_a_floor() {
     }
 }
 
+/// S4.32 S6r part 2 (DESIGN §3.7 step 4 "Trigger"): every `data-path` build takes `[protection] absent_after_ms`, default
+/// `membership.release_after_ms`'s value, so no node needs config. ALLOW: absent is 600 000 (the release default) and
+/// follows a configured release delay (7 200 000); 60 000 and an hour load, also below a longer release delay. DENY
+/// (refused naming the key, never clamped): 59 999 and 0; an unknown key of the table (exit 78).
+#[cfg(feature = "data-path")]
+#[test]
+fn s432_s6r_protection_absent_after_defaults_to_release_after_and_has_a_floor() {
+    let absent = parse_t(&file(values("absent-default"), ROLE)).expect("valid");
+    assert_eq!(absent.protection_absent_after_ms, 600_000);
+    let mut v = values("absent-follows");
+    v["membership"] = json!({ "release_after_ms": 7_200_000 });
+    let c = parse_t(&file(v, ROLE)).expect("valid");
+    assert_eq!(
+        (c.membership_release_after_ms, c.protection_absent_after_ms),
+        (7_200_000, 7_200_000),
+        "absent: the release delay"
+    );
+    for (release, absent_after) in [
+        (600_000u64, 60_000u64),
+        (600_000, 3_600_000),
+        (7_200_000, 120_000),
+    ] {
+        let mut v = values("absent-ok");
+        v["membership"] = json!({ "release_after_ms": release });
+        v["protection"] = json!({ "absent_after_ms": absent_after });
+        let c = parse_t(&file(v, ROLE)).expect("valid");
+        assert_eq!(
+            (c.membership_release_after_ms, c.protection_absent_after_ms),
+            (release, absent_after)
+        );
+    }
+    for absent_after in [59_999u64, 0] {
+        let mut v = values("absent-bad");
+        v["protection"] = json!({ "absent_after_ms": absent_after });
+        assert!(
+            matches!(
+                refused(v),
+                StorageConfigError::Field { key, .. } if key == PROTECTION_ABSENT_AFTER_KEY
+            ),
+            "{absent_after}"
+        );
+    }
+    let mut v = values("absent-unknown");
+    v["protection"] = json!({ "absent_ms": 60_000 });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+}
+
 /// S6.25 item 1(b) (owner ruling STOP-4; S4.19 opened it to every `data-path` build): a build without the data path
 /// refuses `[billing]` as an unknown key (exit 78), on or off. PRESERVE pair: the same values without it load.
 #[cfg(not(feature = "data-path"))]

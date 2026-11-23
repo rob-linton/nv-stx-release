@@ -1168,6 +1168,8 @@ pub(crate) struct ExecHost<S: ExecSource> {
     release_after_ms: u64,
     /// q163 = B: `membership.unblock_after_ms` (checked at load: `super::membership::check_unblock_after`).
     unblock_after_ms: u64,
+    /// S4.32 S6r part 2: `protection.absent_after_ms` (checked at load; default `membership.release_after_ms`).
+    protection_absent_after_ms: u64,
     /// S6.23 M9-1: a product start whose ClusterMembership record names this node ([`ExecHost::with_product_membership`]):
     /// the membership fence before the replay, then the writer lease and the join after it; never the cross-node window.
     /// `false` (every undeclared product start, and the bed, whose window path runs the lease): none of it.
@@ -1556,6 +1558,7 @@ impl<S: ExecSource> ExecHost<S> {
             ),
             release_after_ms: super::membership::DEFAULT_RELEASE_AFTER_MS,
             unblock_after_ms: super::membership::DEFAULT_UNBLOCK_AFTER_MS,
+            protection_absent_after_ms: super::membership::DEFAULT_RELEASE_AFTER_MS,
             product_membership: false,
             product_holders: Vec::new(),
             #[cfg(test)]
@@ -1970,6 +1973,13 @@ impl<S: ExecSource> ExecHost<S> {
     /// q163 = B: `membership.unblock_after_ms`, the unblock observer's timeout (checked at load; default 24 h).
     pub(crate) fn with_unblock_after(mut self, ms: u64) -> Self {
         self.unblock_after_ms = ms;
+        self
+    }
+
+    /// S4.32 S6r part 2: `protection.absent_after_ms`, how long a member stays without a live lease before the
+    /// re-protect pass counts it protection-absent (checked at load; default `membership.release_after_ms`).
+    pub(crate) fn with_protection_absent_after(mut self, ms: u64) -> Self {
+        self.protection_absent_after_ms = ms;
         self
     }
 
@@ -3702,6 +3712,15 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
                     stamp: self.stamp,
                 }),
             });
+        }
+        // S4.32 S6r part 2: the copies re-protect pass (exec::reprotect::pass) is not started by any start yet: it stages
+        // over the copier's C4 lanes and reads the W1 cluster facts, and no live start supplies either until S5b (no
+        // product W1Source, no peer connector factory). Its tests drive it in process
+        if self.cluster.is_some() {
+            tracing::info!(
+                absent_after_ms = self.protection_absent_after_ms,
+                "storage: protection re-protect pass not started on this start (no W1 source or peer stager until S5b)"
+            );
         }
         // S4.4 slice 2: the scrub, only when `[scrub] bytes_per_s` is above 0 (off by default: no disk reader is added)
         if self.scrub_bytes_per_s > 0 {

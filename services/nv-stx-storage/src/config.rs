@@ -342,6 +342,12 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default)]
     membership: MembershipValues,
+    /// S4.32 S6r part 2 ([`PROTECTION_ABSENT_AFTER_KEY`]): `[protection] absent_after_ms`, how long a member stays
+    /// without a live lease before the re-protect pass counts it protection-absent (DESIGN §3.7 step 4). Every
+    /// `data-path` build accepts it; absent, it is `membership.release_after_ms`'s value, so no node needs config.
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    protection: ProtectionValues,
     /// S4.2 (every build with CP-018 linked; S1.17 opened it to product builds): which namespace authorization selection
     /// the META host's linked CP-018 answers to ([`CP018_PROVIDER_KEY`]). Absent: no provider is admitted, and a search
     /// in a namespace that selects one is 503 (SEAM-14 INV-AUZ-62).
@@ -831,6 +837,16 @@ impl Default for MembershipValues {
     }
 }
 
+/// `[protection]` (`data-path` builds, S4.32 S6r part 2).
+#[cfg(feature = "data-path")]
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProtectionValues {
+    /// [`PROTECTION_ABSENT_AFTER_KEY`]: in ms; `None` takes `membership.release_after_ms`'s value.
+    #[serde(default)]
+    absent_after_ms: Option<u64>,
+}
+
 #[cfg(feature = "data-path")]
 fn release_after_ms_default() -> u64 {
     crate::exec::membership::DEFAULT_RELEASE_AFTER_MS
@@ -865,6 +881,13 @@ pub(crate) const MEMBERSHIP_LEASE_RENEW_KEY: &str = "membership.lease_renew_ms";
 /// S6.23 L1: every `data-path` build (a product build's TTL is the writer lease's default, 20 s).
 #[cfg(feature = "data-path")]
 pub(crate) const MEMBERSHIP_RELEASE_AFTER_KEY: &str = "membership.release_after_ms";
+
+/// The key path of the protection-absent delay (S4.32 S6r part 2, DESIGN §3.7 step 4 "Trigger"): a member with no live
+/// lease and no session for this long is protection-absent, independent of `release_allowed`. Default: the value of
+/// [`MEMBERSHIP_RELEASE_AFTER_KEY`]; refused at load below 60 000 ms (SEAM-11 OD-TOP-07's failure-declaration
+/// minimum), never clamped. Every `data-path` build.
+#[cfg(feature = "data-path")]
+pub(crate) const PROTECTION_ABSENT_AFTER_KEY: &str = "protection.absent_after_ms";
 
 /// The key path of the unblock timeout (q163 = B, the operator's ruling of 20 November 2026): how long a released
 /// member that still lists pending buckets must stay silent before an Active member expires its list (audited) and its
@@ -2686,6 +2709,9 @@ pub(crate) struct StorageConfig {
     /// q163 = B: the unblock timeout in ms ([`MEMBERSHIP_UNBLOCK_AFTER_KEY`]; every `data-path` build).
     #[cfg(feature = "data-path")]
     pub(crate) membership_unblock_after_ms: u64,
+    /// S4.32 S6r part 2: the protection-absent delay in ms ([`PROTECTION_ABSENT_AFTER_KEY`]; every `data-path` build).
+    #[cfg(feature = "data-path")]
+    pub(crate) protection_absent_after_ms: u64,
     /// S6.23 C1: the writer lease's TTL in ms ([`MEMBERSHIP_LEASE_TTL_KEY`]).
     #[cfg(feature = "bed-config-source")]
     pub(crate) membership_lease_ttl_ms: u32,
@@ -3241,6 +3267,16 @@ fn parse_inner(
         ) {
             return Err(field(MEMBERSHIP_UNBLOCK_AFTER_KEY, rule));
         }
+        // S4.32 S6r part 2: the protection-absent delay at least 60 s, refused at start, never clamped
+        if v.protection
+            .absent_after_ms
+            .is_some_and(|ms| ms < crate::exec::membership::RELEASE_AFTER_MIN_MS)
+        {
+            return Err(field(
+                PROTECTION_ABSENT_AFTER_KEY,
+                "below 60 000 ms (SEAM-11 OD-TOP-07's failure-declaration minimum)",
+            ));
+        }
     }
     // SEAM-14 INV-AUZ-62: (S4.2) refused at start when it does not spell one ProviderRef, never read as "no provider"
     #[cfg(feature = "provider-cp-018")]
@@ -3438,6 +3474,11 @@ fn parse_inner(
         membership_release_after_ms: v.membership.release_after_ms,
         #[cfg(feature = "data-path")]
         membership_unblock_after_ms: v.membership.unblock_after_ms,
+        #[cfg(feature = "data-path")]
+        protection_absent_after_ms: v
+            .protection
+            .absent_after_ms
+            .unwrap_or(v.membership.release_after_ms),
         #[cfg(feature = "bed-config-source")]
         membership_lease_ttl_ms: v.membership.lease_ttl_ms,
         #[cfg(feature = "bed-config-source")]
