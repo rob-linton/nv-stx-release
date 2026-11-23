@@ -895,5 +895,4 @@ impl<M: RecoveryMethods, P: StagePort> RecoveryMethods for WithStages<M, P> {
 pub(crate) mod product;
 
 #[cfg(test)]
-#[path = "stage_tests.rs"]
 mod tests;
