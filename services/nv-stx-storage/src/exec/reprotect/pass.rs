@@ -22,6 +22,15 @@
 //! 4. **Throttle.** Per source `protection.repair_max_mib_s` (100 MiB/s, DESIGN §3.7 "Throttle"): each unit's stored
 //!    bytes are paced on the runtime's clock ([`Throttle`]), and a pass stops at [`PASS_SECONDS`] of that rate.
 //!
+//! **M1 of the #4088 review (XO HARD condition, MAJOR): a stripe is one unit, guarded whole.** A row naming a stripe (an EC
+//! member) is acted on only as EVERY member row of its stripe ([`read_unit`]: the StripeDescriptor `0x25` row's member
+//! list, each member through its RecordOwner intent, in member order, each with its key and revision), and only when
+//! every member was read (a partial stripe is skipped and logged, never acted on). The act's transaction locks and
+//! re-checks every one of those rows, written or not, so two owners that each rebuild a different member of one stripe
+//! onto the same server cannot both commit: the later one reads the earlier one's write under its lock and is refused
+//! (M4), and a step's commit-time `recheck` counts its caps over rows that are, by revision, the rows as locked. The
+//! census still yields copies rows only, and no EC step is wired in a product start (S6e plugs its steps in).
+//!
 //! The copy step ([`CopyStep`]) reads the local copy whole (as `repair_copy` does: the directory's record, byte for
 //! byte, INV-PF-20) and stages it on the target with `StageProtected` role Replica over the copier's C4 lanes
 //! (`stage_peer_slots`, its slot deadline and breaker), on its own thread (C4 I/O blocks; never a runtime worker), under
@@ -64,12 +73,13 @@ use nv_stx_format::locator::{RecordLocatorV1, decode_locator, encode_locator};
 use nv_stx_kernel::authority::replica_write::{ReplicaWriteIssue, issue_replica_write};
 use nv_stx_metadata::authority::{
     CensusPart, GuardedTxn, MAX_SCAN_READ, MarkerPut, MetadataAuthority, MetadataScope,
-    ReadSnapshot, RecordDirectoryKey, RecordOwnerKey, TxnOptions, Versioned, commit_placed,
+    ReadSnapshot, RecordDirectoryKey, RecordOwnerKey, StripeDescriptorKey, TxnOptions, Versioned,
+    commit_placed,
 };
 use nv_stx_metadata::records::cluster_membership::ClusterMembership;
 use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
 use nv_stx_metadata::records::record_directory::{
-    Placement, ProtectionState, RecordDirectoryEntry, RecordOwner,
+    Placement, ProtectionState, RecordDirectoryEntry, RecordOwner, StripeDescriptorBody, StripeRef,
 };
 use nv_stx_object_io::pipeline::drive_io::OwnedRecord;
 use nv_stx_object_io::pipeline::get::SnapshotSource;
@@ -81,8 +91,8 @@ use nv_stx_rpc::status::RpcStatus;
 use nv_stx_types::context::{ProtectionCensusGrant, RequestContext};
 use nv_stx_types::generation::{NamespaceEpoch, PlacementGeneration};
 use nv_stx_types::id::{
-    ClusterId, CommitId, NodeId, RecordId, RequestId, ScopedCapabilityId, SecurityDomainId,
-    ServerId, StagingLeaseId,
+    ClusterId, CommitId, EcGroupId, NodeId, RecordId, RequestId, ScopedCapabilityId,
+    SecurityDomainId, ServerId, StagingLeaseId,
 };
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::scope::NamespaceScope;
@@ -549,6 +559,7 @@ pub(crate) struct Pass<'a, M, S, F> {
 }
 
 /// What [`Pass::act`] did with one candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Acted {
     Repaired,
     /// The row was gone at the unit's read (nothing staged).
@@ -720,41 +731,48 @@ where
         let deadline = auth.ctx.deadline();
         let commit = auth.commit;
         let step = self.steps.step(auth);
-        // the unit and its revision: a read of its own, never the census row (Q2 (c))
+        // the unit and its revisions: a read of its own, never the census row (Q2 (c)); a stripe member's unit is
+        // every member row of its stripe, read in this one transaction (M1 of #4088, below)
         let read = async {
             let mut txn = self
                 .md
                 .begin(&mscope, TxnOptions::publication(mscope.deadline()))
                 .await?;
-            let got = owned_entry_keyed(&mut txn, record, false).await;
+            let got = read_unit(&mut txn, record).await;
             let _ = txn.rollback().await;
             got
         }
         .await;
-        let (key, row) = match read {
-            Ok(Some(found)) => found,
-            Ok(None) => return Ok(Acted::Gone),
+        let unit = match read {
+            Ok(UnitRead::Whole(unit)) => unit,
+            Ok(UnitRead::Gone) => return Ok(Acted::Gone),
+            Ok(UnitRead::Partial(why)) => {
+                // never a partial stripe: the commit could not guard the rows a member's per-server count rests on
+                tracing::warn!(record = ?record, why, "storage: re-protect: the stripe unit was not read whole; it is not acted on");
+                return Ok(Acted::Skipped);
+            }
             Err(e) => {
                 tracing::debug!(code = %e.code(), record = ?record, "storage: re-protect: the row was not read");
                 return Ok(Acted::Failed);
             }
         };
-        let unit = Unit {
-            rows: vec![UnitRow {
-                key,
-                row: row.record,
-                revision: row.revision,
-            }],
-        };
-        let Some(first) = unit.rows.first() else {
+        if unit.rows.is_empty() {
             return Ok(Acted::Skipped);
-        };
-        let need = first.row.stored_length;
-        let Some(facts) = self.facts.facts(&holders(&first.row).into_iter().collect()) else {
+        }
+        // the throttle's bytes: the largest row of the unit (a copy stages one row; a rebuild one member)
+        let need = unit
+            .rows
+            .iter()
+            .map(|u| u.row.stored_length)
+            .max()
+            .unwrap_or(0);
+        let named: BTreeSet<NodeId> = unit.rows.iter().flat_map(|u| holders(&u.row)).collect();
+        let Some(facts) = self.facts.facts(&named) else {
             return Err("no cluster facts");
         };
         let view = facts.view(deadline);
-        if !copies_row(&first.row) || !scope_and_owner(&first.row, &view, self.me) {
+        let rows: Vec<&RecordDirectoryEntry> = unit.rows.iter().map(|u| &u.row).collect();
+        if !unit_scope_and_owner(&rows, &view, self.me) {
             return Ok(Acted::Skipped);
         }
         if !step.applies(&unit, &view) {
@@ -846,6 +864,12 @@ where
         deadline: Deadline,
         need: u64,
     ) -> Result<Result<[u8; 16], (&'static str, bool)>, NvStxError> {
+        // M1 of #4088 (XO MAJOR): EVERY row of the unit is locked and its revision checked here, written or not, so a
+        // stripe's commit is guarded by each member a step's per-server count rests on. On CP-019 a locking read is a
+        // pessimistic lock held to commit (`TikvAuthority::txn_options`), and a lock taken after another transaction
+        // committed the row answers its newest value (`TikvTxn::read_raw`), so of two owners that each write another
+        // member of one stripe, the later one reads the earlier one's write here and is refused (M4); rows are locked
+        // in member order, so two such units never lock in opposite orders
         let mut fresh_rows: Vec<(RecordDirectoryKey, RecordDirectoryEntry)> = Vec::new();
         for u in &unit.rows {
             let Ok(record) = <[u8; 16]>::try_from(u.row.record_id.as_slice())
@@ -869,13 +893,12 @@ where
             return Ok(Err(("no cluster facts at commit", false)));
         };
         let fresh = facts.view(deadline);
-        for (_, r) in &fresh_rows {
-            if !copies_row(r) || !scope_and_owner(r, &fresh, self.me) {
-                return Ok(Err((
-                    "scope or owner no longer hold on the fresh row",
-                    false,
-                )));
-            }
+        let rows: Vec<&RecordDirectoryEntry> = fresh_rows.iter().map(|(_, r)| r).collect();
+        if !unit_scope_and_owner(&rows, &fresh, self.me) {
+            return Ok(Err((
+                "scope or owner no longer hold on the fresh rows",
+                false,
+            )));
         }
         if let Err(e) = step.recheck(unit, staged, &fresh) {
             tracing::info!(code = %e.code(), "storage: re-protect: the step's commit-time re-check refused");
@@ -944,6 +967,156 @@ where
 /// [`scope`] is not out and this node is the row's [`owner`].
 fn scope_and_owner(row: &RecordDirectoryEntry, view: &ReprotectView<'_>, me: NodeId) -> bool {
     scope(row, view) != Scope::Out && owner(row, view) == Some(me)
+}
+
+/// M3 for a stripe member: a row naming a stripe, in state Protected or UnderProtected.
+fn stripe_member_row(row: &RecordDirectoryEntry) -> bool {
+    row.stripe.is_some()
+        && matches!(
+            row.state(),
+            Ok(ProtectionState::Protected | ProtectionState::UnderProtected)
+        )
+}
+
+/// Whether this node acts on a unit of `rows` (as read, or as locked at commit) in `view`:
+/// - a copies unit (one row, no stripe): [`copies_row`] (M3), in [`scope`], and this node its [`owner`];
+/// - a stripe unit (every member row of one stripe, [`read_unit`]): every member [`stripe_member_row`] (M3), at least
+///   one in scope, and this node the stripe's owner, the lowest-ordered live holder over every member's placements
+///   (§3.7 "Owner" over the whole unit, so one view names one owner per stripe, never one per member).
+fn unit_scope_and_owner(
+    rows: &[&RecordDirectoryEntry],
+    view: &ReprotectView<'_>,
+    me: NodeId,
+) -> bool {
+    match rows {
+        [] => false,
+        [one] if one.stripe.is_none() => copies_row(one) && scope_and_owner(one, view, me),
+        _ => {
+            if !rows.iter().all(|r| stripe_member_row(r))
+                || rows.iter().all(|r| scope(r, view) == Scope::Out)
+            {
+                return false;
+            }
+            let all = RecordDirectoryEntry {
+                placements: rows
+                    .iter()
+                    .flat_map(|r| r.placements.iter().cloned())
+                    .collect(),
+                ..RecordDirectoryEntry::default()
+            };
+            owner(&all, view) == Some(me)
+        }
+    }
+}
+
+/// What [`read_unit`] found.
+#[derive(Debug)]
+enum UnitRead {
+    /// The record has no RecordOwner intent or no directory row.
+    Gone,
+    /// A stripe whose member rows were not all read (the reason): never acted on.
+    Partial(&'static str),
+    /// The whole unit, each row with its key and revision as read.
+    Whole(Unit),
+}
+
+/// The unit of `record`, read in `txn` without locks: its one row for a copies record; for a stripe member (field 13,
+/// SEAM-03 `StripeRef`), EVERY member row of its stripe in member order (S6e's [`Unit`] shape: row `i` is member `i`).
+///
+/// The stripe's members are linked by its StripeDescriptor `0x25` row (keyed by the stripe ID), whose member list names
+/// each member's RecordId in member order; every member lives under the same object (as the GET's `read_stripe` reads
+/// them) and is read through its own RecordOwner `0x2B` intent, as the seed is. The unit is [`UnitRead::Whole`] only
+/// when the descriptor reads and names the stripe, the seed is the member at its own index, and every member row is
+/// read, names the same stripe at its own index, and lives under the seed's object; anything else is
+/// [`UnitRead::Partial`].
+async fn read_unit<T: GuardedTxn>(txn: &mut T, record: RecordId) -> Result<UnitRead, NvStxError> {
+    let Some((key, row)) = owned_entry_keyed(txn, record, false).await? else {
+        return Ok(UnitRead::Gone);
+    };
+    let Some(stripe) = row.record.stripe.clone() else {
+        return Ok(UnitRead::Whole(Unit {
+            rows: vec![UnitRow {
+                key,
+                row: row.record,
+                revision: row.revision,
+            }],
+        }));
+    };
+    stripe_unit(txn, record, (key, row), &stripe).await
+}
+
+/// [`read_unit`] of a stripe member `seed` (the row of `record`, naming `stripe`).
+async fn stripe_unit<T: GuardedTxn>(
+    txn: &mut T,
+    record: RecordId,
+    seed: (RecordDirectoryKey, Versioned<RecordDirectoryEntry>),
+    stripe: &StripeRef,
+) -> Result<UnitRead, NvStxError> {
+    let Some(id) = <[u8; 16]>::try_from(stripe.stripe_id.as_slice())
+        .ok()
+        .and_then(|b| EcGroupId::from_bytes(b).ok())
+    else {
+        return Ok(UnitRead::Partial("the stripe id is not an EcGroupId"));
+    };
+    let Some(body) = txn
+        .get::<StripeDescriptorBody>(&StripeDescriptorKey { stripe: id })
+        .await?
+    else {
+        return Ok(UnitRead::Partial("the stripe has no descriptor"));
+    };
+    // SEAM-04 INV-PF-04: SEAM-04's strict decoder (CRC, then every field rule), v1 or v2, never a local re-parse. Only
+    // the member list is used, to choose which rows to read and lock, and each row must name this stripe at its own
+    // index itself, so a descriptor can make a unit partial (skipped), never add a row of another stripe; no byte is
+    // read through it, so a v2 tag is left to the read path that hands bytes out (as the census and the reclaimer do)
+    let Ok((d, _tag)) =
+        nv_stx_format::stripe::decode_stripe_descriptor_authenticated(body.record.as_bytes())
+    else {
+        return Ok(UnitRead::Partial("the stripe descriptor does not decode"));
+    };
+    if d.stripe_id != *id.as_bytes() {
+        return Ok(UnitRead::Partial(
+            "the stripe descriptor names another stripe",
+        ));
+    }
+    let at = usize::try_from(stripe.member_index).ok();
+    if at.and_then(|i| d.members.get(i)).map(|m| m.record_id) != Some(*record.as_bytes()) {
+        return Ok(UnitRead::Partial(
+            "the descriptor does not name the row at its index",
+        ));
+    }
+    let (seed_key, seed_row) = seed;
+    let mut rows = Vec::with_capacity(d.members.len());
+    for (i, m) in d.members.iter().enumerate() {
+        let got = if Some(i) == at {
+            Some((seed_key.clone(), seed_row.clone()))
+        } else {
+            let Ok(member) = RecordId::from_bytes(m.record_id) else {
+                return Ok(UnitRead::Partial("a member is not a RecordId"));
+            };
+            owned_entry_keyed(txn, member, false).await?
+        };
+        let Some((k, v)) = got else {
+            return Ok(UnitRead::Partial("a member row was not read"));
+        };
+        let names_it = v.record.stripe.as_ref().is_some_and(|s| {
+            s.stripe_id == stripe.stripe_id && usize::try_from(s.member_index).ok() == Some(i)
+        });
+        if !names_it
+            || v.record.record_id.as_slice() != m.record_id.as_slice()
+            || k.bucket != seed_key.bucket
+            || k.key != seed_key.key
+        {
+            return Ok(UnitRead::Partial(
+                "a member row does not name its stripe at its index",
+            ));
+        }
+        rows.push(UnitRow {
+            key: k,
+            row: v.record,
+            revision: v.revision,
+        });
+    }
+    Ok(UnitRead::Whole(Unit { rows }))
 }
 
 /// A record's directory entry through its RecordOwner `0x2B` intent (as object-io's `owned_entry_keyed`): `None` when

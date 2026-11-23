@@ -21,6 +21,9 @@ use super::{
     Absence, Facts, Throttle, copies_row, nodes_with_room, still_a_target, target_with_room,
 };
 
+// M1 of the #4088 review: a stripe is one unit, read whole and guarded whole at commit
+mod s6r_stripe;
+
 fn node(b: u8) -> NodeId {
     NodeId::from_bytes([b; 16]).unwrap()
 }
