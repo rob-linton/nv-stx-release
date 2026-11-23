@@ -1366,6 +1366,13 @@ impl<S: ExecSource> ExecHost<S> {
         let _ = self.cross_server.set(source);
     }
 
+    /// (S4.32 S6r M1) The pin set of this host's reclaimer, through which its C4 target pins the records it stages
+    /// (`LiveLeases::stage_pins`): the sweep never takes a pinned record's copy.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn stage_pins(&self) -> nv_stx_object_io::pipeline::reclaim::StagePins {
+        self.reclaim.live().stage_pins()
+    }
+
     /// (S4.32 S5) This host's data path as a C4 target sees it, read at each stage (the pools open after the start).
     // S4.32 INTERIM: removed by S5b (peer addresses derived from 0x22 Active members)
     #[cfg(feature = "bed-config-source")]
