@@ -941,6 +941,10 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// `Present` provider and CP-011 linked); `None` otherwise, so a sealed stripe is refused (never written or read
     /// untagged).
     descriptor_auth: Option<Arc<dyn nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth>>,
+    /// S4.9 slice 1: the keyed CP-009 fingerprinter over the data-KMS ([`Self::with_keys`] with a `Present` provider and
+    /// CP-009 linked); `None` otherwise, so a dedup bucket's PUT is refused before any byte (never fingerprinted
+    /// unkeyed).
+    fingerprinter: Option<Arc<dyn nv_stx_object_io::pipeline::dedup::RecordFingerprinter>>,
     /// S6.27 (`put_zero_copy`): a PUT's windows reach the record write as slices of their frames, never copied; off by
     /// default.
     put_zero_copy: bool,
@@ -1276,6 +1280,11 @@ impl<S: ExecSource> ExecHost<S> {
         {
             self.descriptor_auth = crate::stripe_auth::for_keys(&keys);
         }
+        // S4.9 slice 1: one host-wide fingerprinter over the same provider, so its lease cache serves every PUT
+        #[cfg(feature = "provider-cp-009")]
+        {
+            self.fingerprinter = crate::fingerprint_key::for_keys(&keys);
+        }
         self.keys = keys;
         self
     }
@@ -1373,6 +1382,7 @@ impl<S: ExecSource> ExecHost<S> {
             ec_read: None,
             cluster_coder: None,
             descriptor_auth: None,
+            fingerprinter: None,
             put_zero_copy: false,
             idle: None,
             scrub_bytes_per_s: 0,
@@ -6062,6 +6072,20 @@ impl<S: ExecSource> SessionExec<S> {
         let stripe = data
             .drive_writers
             .then(|| drive_plan(&*data.drives, scopes, h, data.stripe));
+        // S4.9 slice 1: a dedup bucket's PUT reads reuse candidates through this node's READ scopes of the namespace
+        // (never WRITE), one per pool holding its allocation; any other PUT reads nothing
+        let dedup = if super::route_put::selects_dedup(&a.ctx) {
+            super::route_put::DedupArgs {
+                fingerprinter: self.host.fingerprinter.clone(),
+                read: data
+                    .pools
+                    .iter()
+                    .filter_map(|p| self::store_scope(&p.allocations, &a.ctx, cap, StoreOps::READ))
+                    .collect(),
+            }
+        } else {
+            super::route_put::DedupArgs::default()
+        };
         // WP-D0-13 task 6 PR-2: the namespace goes on CP-017's sweep before any record, so its orphans are found
         self.host.reclaim.note(&a.ctx, cap);
         let publisher = MdPublisher(
@@ -6085,6 +6109,7 @@ impl<S: ExecSource> SessionExec<S> {
             stripe,
             ec,
             publisher: &publisher,
+            dedup,
             rt: &self.host.rt,
             keys: &self.host.keys,
             meters: &self.host.put_meters,

@@ -66,7 +66,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             return Err(refuse(err::ERR_INTERNAL));
         }
         // S4.8 task 3: compression under an EC layout (copies) is not served; refused, never written uncopied
-        if self.codec.is_some() {
+        // S4.9 slice 1: nor is deduplication (slice 4's)
+        if self.codec.is_some() || self.dedup.is_some() {
             return Err(refuse(err::ERR_UNSUPPORTED));
         }
         if !self.writes_records() {

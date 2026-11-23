@@ -20,6 +20,8 @@
     { "from": "0x0402", "to": "0x0402", "family": "payload-class", "name": "compressed", "versions": null, "selectable": null, "status": "TR" },
     { "from": "0x0403", "to": "0x0403", "family": "payload-class", "name": "encrypted", "versions": null, "selectable": null, "status": "TR" },
     { "from": "0x0404", "to": "0x0404", "family": "payload-class", "name": "metadata", "versions": null, "selectable": null, "status": "TR" },
-    { "from": "0x0500", "to": "0x06FF", "family": "reserved", "name": "protection schemes (PF/IO), fingerprint algorithms (CP-009 private)", "versions": null, "selectable": null, "status": "reserved" }
+    { "from": "0x0500", "to": "0x05FF", "family": "reserved", "name": "protection schemes (PF/IO)", "versions": null, "selectable": null, "status": "reserved" },
+    { "from": "0x0601", "to": "0x0601", "family": "fingerprint", "name": "nvstx-cp009-fp-v1 (HMAC-SHA-256 under the namespace fingerprint key; CP-009 fixed-size v1; XO number register, 22 Nov 2026)", "versions": [1], "selectable": null, "status": "M1 when dedup is selected" },
+    { "from": "0x0602", "to": "0x06FF", "family": "reserved", "name": "fingerprint algorithms (CP-009 private)", "versions": null, "selectable": null, "status": "reserved" }
   ]
 }

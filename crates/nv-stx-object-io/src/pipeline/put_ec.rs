@@ -145,7 +145,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         // S4.32 S5k: the PUT's start for its members' durable lines (debug only)
         let started = std::time::Instant::now();
         // S4.8 task 3: compression under an EC layout is not served; refused, never written plain or as copies
-        if self.codec.is_some() {
+        // S4.9 slice 1: nor is deduplication (slice 4's)
+        if self.codec.is_some() || self.dedup.is_some() {
             return Err(refuse(err::ERR_UNSUPPORTED));
         }
         if self.ec.is_some()

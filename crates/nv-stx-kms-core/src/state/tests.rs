@@ -2374,3 +2374,641 @@ fn one_lineage_per_key_domain_and_class() {
     assert!(view.current_version(&mv).is_none());
     assert!(view.fault().is_none());
 }
+
+// ---- first use of the fingerprint key (S4.9 slice 1, SEAM-22 FirstUse-Fingerprint) -----------------------------
+
+mod first_use_fingerprint {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::state::store::{
+        FirstFingerprintKeys, FirstUseFingerprint, NO_FIRST_KEY, WithFirstUseFingerprint,
+        first_use_fingerprint_policy,
+    };
+
+    const KEK_BLOB: [u8; 40] = [0xf1; 40];
+    const WK_BLOB: [u8; 40] = [0xf2; 40];
+
+    fn fp_domain_in(s: NamespaceScope) -> KeyDomain {
+        KeyDomain::new(s, None, KeyPurpose::Fingerprint).unwrap()
+    }
+    fn fp_domain() -> KeyDomain {
+        fp_domain_in(scope())
+    }
+    /// A namespace whose key domain is `Restoring` (`Staging`).
+    fn scope_r() -> NamespaceScope {
+        NamespaceScope {
+            tenant: TenantId::from_bytes(id16(0x7e)).unwrap(),
+            namespace: NamespaceId::from_bytes(id16(0x56)).unwrap(),
+        }
+    }
+    /// A namespace with no key domain.
+    fn scope_none() -> NamespaceScope {
+        NamespaceScope {
+            tenant: TenantId::from_bytes(id16(0x7e)).unwrap(),
+            namespace: NamespaceId::from_bytes(id16(0x57)).unwrap(),
+        }
+    }
+    fn restoring_domain() -> NamespaceKeyDomainRecord {
+        let root = |b| {
+            KeyRef::new(
+                authority(),
+                KeyDomain::new(scope_r(), Some(sd()), KeyPurpose::ObjectRecord).unwrap(),
+                KeyId::from_bytes(id16(b)).unwrap(),
+                KeyVersion::new(1).unwrap(),
+            )
+        };
+        NamespaceKeyDomainRecord {
+            scope: scope_r(),
+            state: DomainState::Restoring,
+            restore: Some((
+                RestoreId::from_bytes(id16(0x83)).unwrap(),
+                RestorePhase::Staging,
+            )),
+            nrk: root(0x03),
+            nrsk: root(0x04),
+            ..domain_rec()
+        }
+    }
+    /// The `AcquireLease` storage sends for the fingerprint key (SEAM-15 mode 1, `FINGERPRINT`), from a session of
+    /// `session` for `domain` with `selector`.
+    fn fp_proposal(
+        lease: u8,
+        session: NamespaceScope,
+        domain: KeyDomain,
+        selector: KeySelector,
+    ) -> LeaseProposal {
+        let mut p = proposal(lease, T0);
+        p.session.scope = session;
+        p.domain = domain;
+        p.selector = selector;
+        p.ops = KeyOps::FINGERPRINT;
+        p.mode = ReleaseMode::LeasedWorkingKey;
+        p
+    }
+    fn current(lease: u8) -> LeaseProposal {
+        fp_proposal(lease, scope(), fp_domain(), KeySelector::CurrentForWrite)
+    }
+    /// A material rule that counts its calls and makes the two test versions.
+    fn counted(
+        calls: &Cell<u32>,
+    ) -> impl Fn(&NamespaceKeyDomainRecord, &KeyRef, &KeyRef) -> Option<FirstFingerprintKeys> + '_
+    {
+        move |_: &NamespaceKeyDomainRecord, kek: &KeyRef, _: &KeyRef| {
+            calls.set(calls.get() + 1);
+            Some(FirstFingerprintKeys {
+                kek: VersionCreate {
+                    material: KeyMaterialRef::Software {
+                        blob: KEK_BLOB.to_vec(),
+                    },
+                    wrap_alg: WRAP_ALG_KMS_KWP_CTX_V1,
+                    wrapped_under: None,
+                    export_permitted: false,
+                },
+                working: VersionCreate {
+                    material: KeyMaterialRef::Software {
+                        blob: WK_BLOB.to_vec(),
+                    },
+                    wrap_alg: WRAP_ALG_KMS_KWP_CTX_V1,
+                    wrapped_under: Some(*kek),
+                    export_permitted: true,
+                },
+            })
+        }
+    }
+    /// The rows of every family a first use can write: policy, lineage, version, lease.
+    fn rows(store: &Store, index: u64) -> [u64; 4] {
+        let view = store.view(view_ctx(entry(index, T0))).unwrap();
+        [
+            Family::Policy,
+            Family::Lineage,
+            Family::Version,
+            Family::Lease,
+        ]
+        .map(|f| view.row_count(f).unwrap())
+    }
+    fn granted(d: LeaseDecision) -> LeaseRecord {
+        match d {
+            LeaseDecision::Granted { record, .. } => *record,
+            other => panic!("expected a grant, got {other:?}"),
+        }
+    }
+    fn denied(row: DenyRow, status: KeyStatus) -> LeaseDecision {
+        LeaseDecision::Denied(status, DenyDetail { row, code: None })
+    }
+    /// The store after `populate`, with its first-use offer for the fingerprint key at entry 9.
+    fn offer(store: &Store) -> FirstUseFingerprint {
+        let view = store.view(view_ctx(entry(9, T0))).unwrap();
+        let f = view
+            .first_use_fingerprint(
+                &scope(),
+                &fp_domain(),
+                KeySelector::CurrentForWrite,
+                KeyOps::FINGERPRINT,
+            )
+            .unwrap();
+        assert!(view.fault().is_none());
+        f
+    }
+
+    /// ALLOW: the first CurrentForWrite `FINGERPRINT` lease of the session's own namespace is granted on working-key
+    /// version 1, decided as if it were stored, and commits it with its KEK, the key policy and the lease in one entry
+    /// (lineages and versions carry the lease's stamp and K1 audit index).
+    #[test]
+    fn allow_the_first_lease_creates_version_1_and_is_granted() {
+        let dir = TempDir::new("fp-first");
+        let store = open(&dir, &opts(5)).unwrap();
+        populate(&store);
+        let before = rows(&store, 9);
+        let first = offer(&store);
+        assert!(first.creates_policy());
+        assert_eq!(first.working().version().get(), 1);
+        assert_eq!(first.kek().version().get(), 1);
+        let e = entry(9, T0);
+        let view = store.view(view_ctx(e)).unwrap();
+        assert!(
+            view.current_version(&fp_domain()).is_none(),
+            "nothing stored yet"
+        );
+        let with = WithFirstUseFingerprint::new(&view, Some(&first));
+        let record = granted(decide_lease(&with, &current(0x41)));
+        drop(view);
+        assert_eq!(record.key, *first.working());
+        assert_eq!(record.ops, KeyOps::FINGERPRINT);
+        let calls = Cell::new(0);
+        store
+            .record_first_use_fingerprint_lease(&e, &record, &first, &counted(&calls))
+            .unwrap();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(
+            rows(&store, 10),
+            [before[0] + 1, before[1] + 2, before[2] + 2, before[3] + 1]
+        );
+
+        let view = store.view(view_ctx(entry(10, T0))).unwrap();
+        let v = view.current_version(&fp_domain()).unwrap();
+        assert_eq!(
+            (v.key, v.state, v.export_permitted),
+            (*first.working(), KeyVersionState::Active, true)
+        );
+        let wk = view
+            .lineage(&scope(), first.working().key_id())
+            .unwrap()
+            .unwrap();
+        let kek = view
+            .lineage(&scope(), first.kek().key_id())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (wk.class, wk.parent),
+            (KeyClass::WorkingKey, Some(*first.kek().key_id()))
+        );
+        assert_eq!((kek.class, kek.parent), (KeyClass::Kek, None));
+        assert_eq!((wk.created, kek.created), (record.audit, record.audit));
+        let wv = view
+            .version_record(
+                &scope(),
+                first.working().key_id(),
+                first.working().version(),
+            )
+            .unwrap()
+            .unwrap();
+        let kv = view
+            .version_record(&scope(), first.kek().key_id(), first.kek().version())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (wv.created_stamp, kv.created_stamp),
+            (record.issued, record.issued)
+        );
+        assert_eq!(wv.wrapped_under, Some(*first.kek()));
+        assert!(!kv.export_permitted, "the KEK never leaves custody");
+        assert_eq!(
+            view.policy_record(&fp_domain()).unwrap(),
+            Some(first_use_fingerprint_policy(
+                &domain_rec(),
+                fp_domain(),
+                &e.now
+            ))
+        );
+        assert_eq!(view.lease(&scope(), record.lease_id), Some(record));
+        assert!(view.fault().is_none());
+    }
+
+    /// ALLOW: a second lease finds version 1 stored: nothing is offered, it is granted on the same version as an
+    /// ordinary lease, and no second version, lineage or policy is written (the material rule is not asked again).
+    #[test]
+    fn allow_the_second_lease_reuses_version_1() {
+        let dir = TempDir::new("fp-second");
+        let store = open(&dir, &opts(5)).unwrap();
+        populate(&store);
+        let first = offer(&store);
+        let e = entry(9, T0);
+        let view = store.view(view_ctx(e)).unwrap();
+        let record = granted(decide_lease(
+            &WithFirstUseFingerprint::new(&view, Some(&first)),
+            &current(0x41),
+        ));
+        drop(view);
+        let calls = Cell::new(0);
+        store
+            .record_first_use_fingerprint_lease(&e, &record, &first, &counted(&calls))
+            .unwrap();
+        let after_first = rows(&store, 10);
+
+        let e = entry(10, T0);
+        let view = store.view(view_ctx(e)).unwrap();
+        assert_eq!(
+            view.first_use_fingerprint(
+                &scope(),
+                &fp_domain(),
+                KeySelector::CurrentForWrite,
+                KeyOps::FINGERPRINT
+            ),
+            None
+        );
+        let second = granted(decide_lease(
+            &WithFirstUseFingerprint::new(&view, None),
+            &current(0x42),
+        ));
+        drop(view);
+        assert_eq!(second.key, *first.working());
+        store.record_lease(&e, &second).unwrap();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(
+            rows(&store, 11),
+            [
+                after_first[0],
+                after_first[1],
+                after_first[2],
+                after_first[3] + 1
+            ]
+        );
+    }
+
+    /// DENY: a namespace with no key domain is offered nothing (none is made at run time) and its lease is refused at
+    /// row 3, with nothing written.
+    #[test]
+    fn deny_no_key_domain_writes_nothing() {
+        let dir = TempDir::new("fp-none");
+        let store = open(&dir, &opts(5)).unwrap();
+        populate(&store);
+        let before = rows(&store, 9);
+        let view = store.view(view_ctx(entry(9, T0))).unwrap();
+        let fp = fp_domain_in(scope_none());
+        assert_eq!(
+            view.first_use_fingerprint(
+                &scope_none(),
+                &fp,
+                KeySelector::CurrentForWrite,
+                KeyOps::FINGERPRINT
+            ),
+            None
+        );
+        assert_eq!(
+            decide_lease(
+                &WithFirstUseFingerprint::new(&view, None),
+                &fp_proposal(0x43, scope_none(), fp, KeySelector::CurrentForWrite)
+            ),
+            denied(DenyRow::DomainState, KeyStatus::NamespaceInactive)
+        );
+        assert!(view.fault().is_none());
+        drop(view);
+        assert_eq!(rows(&store, 10), before);
+    }
+
+    /// DENY: a `Restoring` (`Staging`) key domain is offered nothing and the lease is refused at row 3; PRESERVE: the
+    /// `Active` namespace beside it is still offered its first use.
+    #[test]
+    fn deny_a_restoring_key_domain_writes_nothing() {
+        let dir = TempDir::new("fp-restoring");
+        let store = open(&dir, &opts(5)).unwrap();
+        populate(&store);
+        assert!(
+            store
+                .ensure_domain(&entry(9, T0), &restoring_domain())
+                .unwrap()
+        );
+        let before = rows(&store, 10);
+        let view = store.view(view_ctx(entry(10, T0))).unwrap();
+        let fp = fp_domain_in(scope_r());
+        assert_eq!(
+            view.first_use_fingerprint(
+                &scope_r(),
+                &fp,
+                KeySelector::CurrentForWrite,
+                KeyOps::FINGERPRINT
+            ),
+            None
+        );
+        assert_eq!(
+            decide_lease(
+                &WithFirstUseFingerprint::new(&view, None),
+                &fp_proposal(0x44, scope_r(), fp, KeySelector::CurrentForWrite)
+            ),
+            denied(DenyRow::DomainState, KeyStatus::NamespaceInactive)
+        );
+        assert!(
+            view.first_use_fingerprint(
+                &scope(),
+                &fp_domain(),
+                KeySelector::CurrentForWrite,
+                KeyOps::FINGERPRINT
+            )
+            .is_some()
+        );
+        drop(view);
+        assert_eq!(rows(&store, 11), before);
+    }
+
+    /// DENY: a session of one namespace is never offered another namespace's fingerprint key (either way round), and
+    /// its proposal for it is refused before any row; nothing is written.
+    #[test]
+    fn deny_a_foreign_namespace_creates_nothing() {
+        let dir = TempDir::new("fp-foreign");
+        let store = open(&dir, &opts(5)).unwrap();
+        populate(&store);
+        let before = rows(&store, 9);
+        let view = store.view(view_ctx(entry(9, T0))).unwrap();
+        let theirs = fp_domain_in(scope_none());
+        assert_eq!(
+            view.first_use_fingerprint(
+                &scope_none(),
+                &fp_domain(),
+                KeySelector::CurrentForWrite,
+                KeyOps::FINGERPRINT
+            ),
+            None
+        );
+        assert_eq!(
+            view.first_use_fingerprint(
+                &scope(),
+                &theirs,
+                KeySelector::CurrentForWrite,
+                KeyOps::FINGERPRINT
+            ),
+            None
+        );
+        assert_eq!(
+            decide_lease(
+                &WithFirstUseFingerprint::new(&view, None),
+                &fp_proposal(
+                    0x45,
+                    scope_none(),
+                    fp_domain(),
+                    KeySelector::CurrentForWrite
+                )
+            ),
+            denied(DenyRow::Proposal, KeyStatus::NamespaceMismatch)
+        );
+        // a first use offered to namespace A answers nothing for another namespace's key domain
+        let first = view
+            .first_use_fingerprint(
+                &scope(),
+                &fp_domain(),
+                KeySelector::CurrentForWrite,
+                KeyOps::FINGERPRINT,
+            )
+            .unwrap();
+        let with = WithFirstUseFingerprint::new(&view, Some(&first));
+        assert!(with.current_version(&theirs).is_none());
+        assert!(with.policy(&theirs).is_none());
+        assert!(
+            with.version(
+                &scope_none(),
+                *first.working().key_id(),
+                first.working().version()
+            )
+            .is_none()
+        );
+        drop(view);
+        assert_eq!(rows(&store, 10), before);
+    }
+
+    /// DENY: an `Exact` (by-version) selector, another purpose or other ops are never offered a first use, and the
+    /// by-version lease is refused `KEY_UNAVAILABLE` at row 6 with nothing written.
+    #[test]
+    fn deny_a_by_version_selector_creates_nothing() {
+        let dir = TempDir::new("fp-exact");
+        let store = open(&dir, &opts(5)).unwrap();
+        populate(&store);
+        let before = rows(&store, 9);
+        let view = store.view(view_ctx(entry(9, T0))).unwrap();
+        let exact = KeySelector::Exact {
+            key_id: KeyId::from_bytes(id16(0x6c)).unwrap(),
+            version: KeyVersion::new(1).unwrap(),
+        };
+        assert_eq!(
+            view.first_use_fingerprint(&scope(), &fp_domain(), exact, KeyOps::FINGERPRINT),
+            None
+        );
+        let mv = KeyDomain::new(scope(), None, KeyPurpose::MetadataValue).unwrap();
+        assert_eq!(
+            view.first_use_fingerprint(&scope(), &mv, KeySelector::CurrentForWrite, KeyOps::SEAL),
+            None
+        );
+        assert_eq!(
+            view.first_use_fingerprint(
+                &scope(),
+                &fp_domain(),
+                KeySelector::CurrentForWrite,
+                KeyOps::UNWRAP
+            ),
+            None
+        );
+        assert_eq!(
+            decide_lease(
+                &WithFirstUseFingerprint::new(&view, None),
+                &fp_proposal(0x46, scope(), fp_domain(), exact)
+            ),
+            denied(DenyRow::Role, KeyStatus::DeniedRole),
+            "no fingerprint policy is stored, so the exact lease never reaches a version"
+        );
+        assert!(view.fault().is_none());
+        drop(view);
+        assert_eq!(rows(&store, 10), before);
+    }
+
+    /// DENY: a member whose custody cannot make the key refuses the granted first use `NO_FIRST_KEY` with nothing
+    /// written (no policy, lineage, version or lease); PRESERVE: the same first use commits with a rule that makes it.
+    #[test]
+    fn deny_no_first_key_custody_writes_nothing() {
+        let dir = TempDir::new("fp-nokey");
+        let store = open(&dir, &opts(5)).unwrap();
+        populate(&store);
+        let before = rows(&store, 9);
+        let first = offer(&store);
+        let e = entry(9, T0);
+        let view = store.view(view_ctx(e)).unwrap();
+        let record = granted(decide_lease(
+            &WithFirstUseFingerprint::new(&view, Some(&first)),
+            &current(0x47),
+        ));
+        drop(view);
+        assert_eq!(
+            store.record_first_use_fingerprint_lease(&e, &record, &first, &|_, _, _| None),
+            Err(StoreError::Unsupported(NO_FIRST_KEY))
+        );
+        assert_eq!(rows(&store, 10), before);
+        let view = store.view(view_ctx(entry(10, T0))).unwrap();
+        assert!(view.current_version(&fp_domain()).is_none());
+        assert_eq!(view.policy_record(&fp_domain()).unwrap(), None);
+        assert_eq!(view.lease(&scope(), record.lease_id), None);
+        drop(view);
+        // PRESERVE
+        let calls = Cell::new(0);
+        store
+            .record_first_use_fingerprint_lease(&e, &record, &first, &counted(&calls))
+            .unwrap();
+        assert!(
+            store
+                .view(view_ctx(entry(10, T0)))
+                .unwrap()
+                .current_version(&fp_domain())
+                .is_some()
+        );
+    }
+
+    /// DENY (SEAM-22 owner review of S4.9 slice 1): `first_use_fingerprint` does not look at the role, so a session of
+    /// another role is offered the pending key too; only `decide_lease`, through the synthesised policy (storage only),
+    /// refuses it. A CurrentForWrite `FINGERPRINT` lease of an nv-stx-lb session (and of the other storage-hosted
+    /// roles) on a fresh key domain is refused `DENIED_ROLE` at row 4, so no grant reaches the write, and the store holds
+    /// no policy, lineage, version or lease of the key domain afterwards. PRESERVE: the storage session's same lease on
+    /// the same offer is granted.
+    #[test]
+    fn deny_a_non_storage_role_first_use_creates_nothing() {
+        let dir = TempDir::new("fp-role");
+        let store = open(&dir, &opts(5)).unwrap();
+        populate(&store);
+        let before = rows(&store, 9);
+        let first = offer(&store);
+        let e = entry(9, T0);
+        assert_eq!(
+            first_use_fingerprint_policy(&domain_rec(), fp_domain(), &e.now).allowed_roles,
+            vec![(KmsClientRole::Storage, KeyOps::FINGERPRINT)],
+            "the synthesised policy admits storage alone"
+        );
+        let view = store.view(view_ctx(e)).unwrap();
+        let with = WithFirstUseFingerprint::new(&view, Some(&first));
+        for (admitted, role) in [
+            (ServiceRole::Lb, KmsClientRole::Lb),
+            (ServiceRole::Storage, KmsClientRole::BackupWorker),
+            (ServiceRole::Storage, KmsClientRole::AuditReader),
+        ] {
+            let mut p = current(0x48);
+            p.session.recipient.admitted_role = admitted;
+            p.session.recipient.role = role;
+            assert_eq!(
+                decide_lease(&with, &p),
+                denied(DenyRow::Role, KeyStatus::DeniedRole),
+                "{role:?}"
+            );
+        }
+        // PRESERVE: the storage role on the same offer
+        assert_eq!(
+            granted(decide_lease(&with, &current(0x49))).key,
+            *first.working()
+        );
+        assert!(view.fault().is_none());
+        drop(view);
+        assert_eq!(rows(&store, 10), before, "nothing written");
+        let view = store.view(view_ctx(entry(10, T0))).unwrap();
+        assert!(view.current_version(&fp_domain()).is_none());
+        assert_eq!(view.policy_record(&fp_domain()).unwrap(), None);
+        assert!(
+            view.lineage(&scope(), first.working().key_id())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            view.lineage(&scope(), first.kek().key_id())
+                .unwrap()
+                .is_none()
+        );
+        assert!(view.fault().is_none());
+    }
+
+    /// Race: two first uses decided on the same snapshot. The first commits version 1; the second finds its lineage
+    /// inside the transaction and is refused `Conflict` with nothing written (never a second version 1, never a version
+    /// 2); decided again as an ordinary lease it is offered nothing and granted on the winner's version 1.
+    #[test]
+    fn race_two_first_uses_make_exactly_one_version() {
+        let dir = TempDir::new("fp-race");
+        let store = open(&dir, &opts(5)).unwrap();
+        populate(&store);
+        let before = rows(&store, 9);
+        let (e1, e2) = (entry(9, T0), entry(10, T0));
+        let v1 = store.view(view_ctx(e1)).unwrap();
+        let v2 = store.view(view_ctx(e2)).unwrap();
+        let ask = |v: &crate::state::store::StoreView<'_>| {
+            v.first_use_fingerprint(
+                &scope(),
+                &fp_domain(),
+                KeySelector::CurrentForWrite,
+                KeyOps::FINGERPRINT,
+            )
+            .unwrap()
+        };
+        let (f1, f2) = (ask(&v1), ask(&v2));
+        assert_ne!(
+            f1.working().key_id(),
+            f2.working().key_id(),
+            "fresh key IDs per offer"
+        );
+        let r1 = granted(decide_lease(
+            &WithFirstUseFingerprint::new(&v1, Some(&f1)),
+            &current(0x48),
+        ));
+        let r2 = granted(decide_lease(
+            &WithFirstUseFingerprint::new(&v2, Some(&f2)),
+            &current(0x49),
+        ));
+        drop((v1, v2));
+        let calls = Cell::new(0);
+        store
+            .record_first_use_fingerprint_lease(&e1, &r1, &f1, &counted(&calls))
+            .unwrap();
+        assert_eq!(
+            store.record_first_use_fingerprint_lease(&e2, &r2, &f2, &counted(&calls)),
+            Err(StoreError::Conflict(
+                "first-use fingerprint: a version exists"
+            ))
+        );
+        assert_eq!(calls.get(), 1, "the loser's material is never made");
+        assert_eq!(
+            rows(&store, 11),
+            [before[0] + 1, before[1] + 2, before[2] + 2, before[3] + 1]
+        );
+        let view = store.view(view_ctx(e2)).unwrap();
+        assert!(
+            view.lineage(&scope(), f2.working().key_id())
+                .unwrap()
+                .is_none()
+        );
+        assert!(view.lineage(&scope(), f2.kek().key_id()).unwrap().is_none());
+        assert_eq!(view.lease(&scope(), r2.lease_id), None);
+
+        // the loser retries as an ordinary lease
+        assert_eq!(
+            view.first_use_fingerprint(
+                &scope(),
+                &fp_domain(),
+                KeySelector::CurrentForWrite,
+                KeyOps::FINGERPRINT
+            ),
+            None
+        );
+        let retry = granted(decide_lease(
+            &WithFirstUseFingerprint::new(&view, None),
+            &current(0x49),
+        ));
+        drop(view);
+        assert_eq!(retry.key, *f1.working());
+        store.record_lease(&e2, &retry).unwrap();
+        let after = rows(&store, 11);
+        assert_eq!(
+            after,
+            [before[0] + 1, before[1] + 2, before[2] + 2, before[3] + 2]
+        );
+    }
+}
