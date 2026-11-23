@@ -518,7 +518,7 @@ fn ct_bak_28_t43b_deny_each_refusal_fails_keeps_head_discard_pending() {
 fn ct_bak_20_t43b_condition5_no_live_reader_serves_staged() {
     let (mem, s) = staged_restore();
     verify(&mem, &Seen::default()).unwrap();
-    // SEAM-03 condition (5): the namespace's own live read of a staged object finds nothing
+    // SEAM-03 INV-MD-05: (nv-stx2's condition (5)) the namespace's own live read of a staged object finds nothing
     let live = crate::bucket_admin::tests::scope(A, 6, None);
     for key in [&b"k"[..], b"d"] {
         let head = mem.get::<ObjectHead>(
