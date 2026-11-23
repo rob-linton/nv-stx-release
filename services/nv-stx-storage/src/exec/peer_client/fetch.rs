@@ -20,7 +20,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use nv_stx_auth::capability::SessionCapKey;
+use nv_stx_auth::capability::{FetchPurpose, SessionCapKey};
 use nv_stx_errors::{ErrorCode, err};
 use nv_stx_format::locator::encode_locator;
 use nv_stx_format::record::Tlv;
@@ -28,7 +28,7 @@ use nv_stx_object_io::pipeline::ec_fetch::{
     FetchFuture, FetchRefused, FetchedMember, MemberFetch, MemberFetcher,
 };
 use nv_stx_rpc::peer::{
-    self, PEER_WINDOW, PEER_WINDOW_CREDITS, StageWindow, method, purpose, validate_fetch_accepted,
+    self, PEER_WINDOW, PEER_WINDOW_CREDITS, StageWindow, method, validate_fetch_accepted,
 };
 use nv_stx_rpc::proto;
 use nv_stx_rpc::proto::envelope::Body as Req;
@@ -310,8 +310,11 @@ pub(crate) fn fetch_records(
     }
 }
 
-/// What the coordinator kernel binds in one member's `PeerFetch` token (SEAM-14 kind 7, purpose `Read`).
+/// What the coordinator kernel binds in one member's `PeerFetch` token (SEAM-14 kind 7): purpose `Read` for a GET,
+/// (S4.32 S6e (a)) `Repair` for an EC rebuild's input.
 pub(crate) struct FetchMint<'a> {
+    /// The fetch's purpose, the one the envelope's `FetchSource` names (the holder verifies the two agree).
+    pub(crate) purpose: FetchPurpose,
     /// The GET's kernel-minted context (its namespace is the token's).
     pub(crate) ctx: &'a RequestContext,
     /// The holder, and its C4 session's capability key.
@@ -350,6 +353,9 @@ struct Shared<C> {
     mint: Box<FetchMinter>,
     /// One exchange's budget before the GET's own deadline cuts it ([`FETCH_EXCHANGE_MS`]).
     exchange_ms: u64,
+    /// (S4.32 S6e (a)) The purpose every fetch names: `Read` (a GET's, the default), or `Repair` (a rebuild's input,
+    /// which the holder charges to its re-protection fetch budget, never a client GET's).
+    purpose: FetchPurpose,
 }
 
 impl<C: FetchConnector + Send + 'static> PeerMemberFetcher<C> {
@@ -381,8 +387,19 @@ impl<C: FetchConnector + Send + 'static> PeerMemberFetcher<C> {
                 scope_of,
                 mint,
                 exchange_ms,
+                purpose: FetchPurpose::Read,
             }),
         }
+    }
+
+    /// (S4.32 S6e (a)) This fetcher with every fetch naming `purpose` (`Repair` for an EC rebuild's input), in its
+    /// envelope and in the token its minter is asked for. Called on a fresh fetcher, before any fetch shares it; one
+    /// already shared keeps its purpose.
+    pub(crate) fn with_purpose(mut self, purpose: FetchPurpose) -> Self {
+        if let Some(s) = Arc::get_mut(&mut self.shared) {
+            s.purpose = purpose;
+        }
+        self
     }
 }
 
@@ -440,6 +457,7 @@ impl<C: FetchConnector> Shared<C> {
             return Err(FetchError::Call(CallError::Unreachable));
         }
         let token = (self.mint)(&FetchMint {
+            purpose: self.purpose,
             ctx,
             node: m.node,
             cap_key: call.cap_key(),
@@ -462,7 +480,9 @@ impl<C: FetchConnector> Shared<C> {
             method::FETCH_SOURCE,
             budget_ms,
             Req::FetchSource(pp::FetchSource {
-                purpose: purpose::READ,
+                // SEAM-08 INV-RPC-36: the purpose the token binds; a rebuild's (`Repair`) is charged to the holder's
+                // re-protection fetch budget, never a client GET's
+                purpose: u32::from(self.purpose.code()),
                 read_generation: self.read_generation,
                 capability: token,
                 records: vec![pp::FetchRecordRef {

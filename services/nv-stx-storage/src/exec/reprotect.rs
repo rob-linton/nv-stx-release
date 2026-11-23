@@ -50,6 +50,10 @@ pub(crate) struct ReprotectView<'a> {
     pub(crate) multi_member: bool,
     /// The step's budget: a step cuts its fetches and stages to it (SEAM-20), never waits past it.
     pub(crate) deadline: Deadline,
+    /// (S4.32 S6e (a)) The ClusterMembership `protocol_floor` read with this view (in the step's transaction for a
+    /// fresh one): a step writes field 16 only where it lets a writer (SEAM-03 `coverage_writable`,
+    /// `stripe_coverage_writable`), never by this binary's own protocol.
+    pub(crate) protocol_floor: u32,
 }
 
 impl ReprotectView<'_> {
@@ -298,6 +302,9 @@ pub(crate) trait ReprotectStep: Send + Sync {
     /// or the commit failed).
     fn abandon(&self, staged: Self::Staged);
 }
+
+// S4.32 S6e (a): the EC rebuild step (a lost piece decoded from k members, staged on a target within the caps)
+pub(crate) mod ec_rebuild;
 
 #[cfg(test)]
 mod tests;
