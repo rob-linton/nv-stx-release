@@ -88,16 +88,21 @@ const LOCAL_LAUNCH_ARTIFACT: &str = "nv-stx-plugin";
 
 /// CT-WS-06, -07, -36: release feature audit and core-only closure over the resolved graph of a binary dist.
 pub fn audit_graph(pkg: &str, class: &str, nodes: &[Node], layers: &Layers, f: &mut Findings) {
-    audit_built_graph(pkg, class, false, nodes, layers, f);
+    audit_built_graph(pkg, class, false, "release", nodes, layers, f);
 }
 
 /// [`audit_graph`] for one dist build: `example` is a `--example` build, whose record says
 /// `artifact_kind = "example"` (INV-WS-50, never packed). An example may resolve `nv-stx-extension/local-launch`
 /// (`gate_overhead`'s required feature, the tier-U M4 harness); a binary of the same graph is still refused.
+/// `profile` is the dist's cargo profile: at `dev` only, a fault-point feature on the forbidden list (the
+/// `dev-failpoints` of SEAM-17 §3.18.6) is admitted, since a `dev` build is `development_only` by its profile and
+/// package-core packs it only with `--development-only` (S2.13); every other forbidden feature stays refused at
+/// `dev`, and [`audit_release_failpoints`] refuses every fault-point feature at any other profile.
 pub fn audit_built_graph(
     pkg: &str,
     class: &str,
     example: bool,
+    profile: &str,
     nodes: &[Node],
     layers: &Layers,
     f: &mut Findings,
@@ -107,10 +112,13 @@ pub fn audit_built_graph(
     for n in nodes {
         for feat in &n.features {
             if forbidden_feature(feat) {
-                f.err(format!(
-                    "INV-WS-15: {}/{feat} is resolved in the artifact graph",
-                    n.name
-                ));
+                // SEAM-01 INV-WS-15: a fault point only in a `dev` (development_only) build
+                if !(profile == "dev" && nv_stx_build::graph::failpoint_feature(feat)) {
+                    f.err(format!(
+                        "INV-WS-15: {}/{feat} is resolved in the artifact graph",
+                        n.name
+                    ));
+                }
             }
             // SEAM-01 INV-WS-15: a sealed dev-only feature never enters an artifact, whatever its name
             else if sealed.contains_key(&format!("{}/{feat}", n.name)) {
@@ -1111,6 +1119,7 @@ impl nv_stx_build::pipeline::Gates for WorkspaceGates<'_> {
             &o.package,
             self.class,
             o.example.is_some(),
+            &o.profile,
             nodes,
             &self.layers,
             &mut audit,
@@ -2158,6 +2167,73 @@ mod tests {
         assert!(f.ok(), "{:?}", f.errors);
     }
 
+    /// INV-WS-15 (S2.13 run B): the agent's `dev-failpoints` graph, run through both audits a dist's `graph` step
+    /// runs ([`audit_built_graph`] then [`audit_release_failpoints`]). ALLOW: at the `dev` profile it passes (a
+    /// `development_only` build, packed only by `package-core --development-only`). DENY: the same graph at `release`
+    /// is refused by both audits, and by [`audit_graph`] (release by definition); at `dev` a forbidden feature that is
+    /// no fault point (`test-doubles`) is still refused.
+    #[test]
+    fn dev_failpoints_admitted_in_a_dev_dist_only() {
+        let g = [
+            n("nv-stx-agent", &["default", "dev-failpoints"]),
+            n("nv-stx-mgmt-api", &["default", "dev-failpoints"]),
+        ];
+        let dist = |profile: &str, nodes: &[Node]| {
+            let mut f = Findings::default();
+            audit_built_graph(
+                "nv-stx-agent",
+                "card",
+                false,
+                profile,
+                nodes,
+                &layers(),
+                &mut f,
+            );
+            audit_release_failpoints(profile, nodes, &mut f);
+            f
+        };
+        let f = dist("dev", &g);
+        assert!(f.ok(), "ALLOW dev + dev-failpoints: {:?}", f.errors);
+        let f = dist("release", &g);
+        for pkg in ["nv-stx-agent", "nv-stx-mgmt-api"] {
+            assert!(
+                f.has(&format!(
+                    "INV-WS-15: {pkg}/dev-failpoints is resolved in the artifact graph"
+                )),
+                "DENY release (forbidden list): {:?}",
+                f.errors
+            );
+            assert!(
+                f.has(&format!(
+                    "INV-WS-15: {pkg}/dev-failpoints is resolved in a release artifact graph"
+                )),
+                "DENY release (fault-point audit): {:?}",
+                f.errors
+            );
+        }
+        assert_eq!(f.errors.len(), 4, "{:?}", f.errors);
+        let mut f = Findings::default();
+        audit_graph("nv-stx-agent", "card", &g, &layers(), &mut f);
+        assert!(
+            f.has("INV-WS-15: nv-stx-agent/dev-failpoints is resolved in the artifact graph"),
+            "DENY audit_graph: {:?}",
+            f.errors
+        );
+        let f = dist(
+            "dev",
+            &[n(
+                "nv-stx-agent",
+                &["default", "dev-failpoints", "test-doubles"],
+            )],
+        );
+        assert!(
+            f.has("INV-WS-15: nv-stx-agent/test-doubles is resolved in the artifact graph"),
+            "DENY dev + test-doubles: {:?}",
+            f.errors
+        );
+        assert_eq!(f.errors.len(), 1, "{:?}", f.errors);
+    }
+
     #[test]
     fn ct_ws_06_release_feature_audit() {
         let mut f = Findings::default();
@@ -2406,6 +2482,7 @@ mod tests {
                 "nv-stx-extension",
                 "card",
                 example,
+                "release",
                 &nodes,
                 &layers(),
                 &mut f,

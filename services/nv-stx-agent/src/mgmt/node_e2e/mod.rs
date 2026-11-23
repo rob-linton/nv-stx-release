@@ -695,6 +695,61 @@ fn spec(op: &str) -> &'static RouteSpec {
         .unwrap_or_else(|| panic!("no registry row {op}"))
 }
 
+/// The IDs of `who`'s operations once none is in flight (queued, running or cancelling), read by the oracle client.
+/// The tables share one [`NodeStack`] and run beside each other, so another table's upload can be accepted between the
+/// CLI's `operations list` and the oracle's (aarch64 top leg c71831bc312e, 22 Nov 2026: an `upload_complete` accepted
+/// 2 s after the CLI's read was in the oracle's body alone).
+fn settled_operations(s: &NodeStack, who: Who) -> Result<Vec<String>, String> {
+    let path = spec("operations.list").path_template;
+    let mut last = String::new();
+    for _ in 0..240 {
+        let r = s.ask("GET", path, Some(who), &[], b"");
+        if r.status != 200 {
+            return Err(format!(
+                "the settle read was refused: {} {}",
+                r.status, r.body
+            ));
+        }
+        let ops = r.json()["operations"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let busy: Vec<&Value> = ops
+            .iter()
+            .filter(|o| {
+                matches!(
+                    o["state"].as_str(),
+                    Some("queued" | "running" | "cancelling")
+                )
+            })
+            .collect();
+        if busy.is_empty() {
+            return Ok(ops
+                .iter()
+                .filter_map(|o| o["id"].as_str().map(str::to_owned))
+                .collect());
+        }
+        last = format!("{busy:?}");
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    Err(format!("operations still in flight after 60 s: {last}"))
+}
+
+/// `result` with its `operations` cut to `ids` (the operations that existed, all settled, before either read): their
+/// records, compared whole, cannot change between the two reads. Every one of `ids` must be in `result`.
+fn only_operations(mut result: Value, ids: &[String]) -> Result<Value, String> {
+    let ops = result["operations"]
+        .as_array_mut()
+        .ok_or("no operations array")?;
+    for id in ids {
+        if !ops.iter().any(|o| o["id"] == json!(id)) {
+            return Err(format!("settled operation {id} is missing"));
+        }
+    }
+    ops.retain(|o| o["id"].as_str().is_some_and(|i| ids.iter().any(|x| x == i)));
+    Ok(result)
+}
+
 /// `v` with every `as_of` and `observed_unix_ms` (the wall time of the answer, a millisecond apart between two requests)
 /// and the top-level `request_id` removed.
 fn masked(mut v: Value) -> Value {
@@ -756,6 +811,12 @@ fn run_case(s: &NodeStack, c: &Case) -> Result<(), String> {
         Expect::Allow(Oracle::Gone) => return run_gone(s, c),
         Expect::Allow(Oracle::Same | Oracle::Staging) | Expect::Deny(_) => {}
     }
+    // `operations list` ALLOW: both reads compared over the operations settled before either ([`settled_operations`])
+    let settled = if c.op == "operations.list" && matches!(c.expect, Expect::Allow(_)) {
+        Some(settled_operations(s, c.who)?)
+    } else {
+        None
+    };
     let (ran, env) = run_cli(s, c, None)?;
     let import_dir = c.argv.starts_with(IMPORT_DIR);
     if matches!(c.expect, Expect::Allow(Oracle::Staging)) {
@@ -794,7 +855,16 @@ fn run_case(s: &NodeStack, c: &Case) -> Result<(), String> {
             if !(200..300).contains(&oracle.status) {
                 return Err(format!("the oracle was refused: {}", ctx()));
             }
-            if masked(env["result"].clone()) != masked(oracle.json()) {
+            let (mine, theirs) = match &settled {
+                Some(ids) => (
+                    only_operations(env["result"].clone(), ids)
+                        .map_err(|e| format!("CLI result: {e}: {}", ctx()))?,
+                    only_operations(oracle.json(), ids)
+                        .map_err(|e| format!("oracle body: {e}: {}", ctx()))?,
+                ),
+                None => (env["result"].clone(), oracle.json()),
+            };
+            if masked(mine) != masked(theirs) {
                 return Err(format!("result differs from the oracle body: {}", ctx()));
             }
         }

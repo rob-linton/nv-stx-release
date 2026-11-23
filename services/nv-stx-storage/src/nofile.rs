@@ -216,6 +216,16 @@ mod tests {
             checked.iter().any(|i| i == "dev-combined-bf3-b3220@3"),
             "{checked:?}"
         );
+        // S4.27 PR-1: the dev-combined-kms preset @4 keeps @3's storage cap
+        assert!(
+            checked.iter().any(|i| i == "dev-combined-bf3-b3220@4"),
+            "{checked:?}"
+        );
+        // XO ruling 23 Nov 2026: @5 (lb memlock trimmed to 192 MiB) keeps @4's storage cap
+        assert!(
+            checked.iter().any(|i| i == "dev-combined-bf3-b3220@5"),
+            "{checked:?}"
+        );
         assert!(
             checked.iter().any(|i| i == "dev-generic-c7i-16xlarge@4"),
             "{checked:?}"

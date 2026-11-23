@@ -719,3 +719,7 @@ fn s418_b3a_deny_owner_decisions_the_kernel_does_not_accept() {
         AcceptRefusal::GuardNotRead
     );
 }
+
+// S4.18 T5-2: the import package mint, over the same live view and helpers (no test above is edited)
+#[path = "backup_read_export_tests.rs"]
+mod export;

@@ -37,10 +37,13 @@ pub enum CoreUpgradeState {
     ActivationUncertain,
     FailedAfterBoundary,
     RevertedUncommitted,
+    /// `from_digest`'s artifact is gone and the loaded core verifies: the record settles on the loaded core.
+    // q134 (XO 22 Nov): settled by the product, no operator step
+    SupersededByLoaded,
 }
 
 /// Every state, in SEAM-19 §3.18's declaration order.
-pub const ALL_STATES: [CoreUpgradeState; 12] = [
+pub const ALL_STATES: [CoreUpgradeState; 13] = [
     CoreUpgradeState::Planned,
     CoreUpgradeState::Started,
     CoreUpgradeState::Draining,
@@ -53,6 +56,7 @@ pub const ALL_STATES: [CoreUpgradeState; 12] = [
     CoreUpgradeState::ActivationUncertain,
     CoreUpgradeState::FailedAfterBoundary,
     CoreUpgradeState::RevertedUncommitted,
+    CoreUpgradeState::SupersededByLoaded,
 ];
 
 impl CoreUpgradeState {
@@ -71,6 +75,7 @@ impl CoreUpgradeState {
             Self::ActivationUncertain => "activation_uncertain",
             Self::FailedAfterBoundary => "failed_after_boundary",
             Self::RevertedUncommitted => "reverted_uncommitted",
+            Self::SupersededByLoaded => "superseded_by_loaded",
         }
     }
 
@@ -90,19 +95,19 @@ impl CoreUpgradeState {
                 | Self::ActivationUncertain
                 | Self::FailedAfterBoundary
                 | Self::RevertedUncommitted
+                | Self::SupersededByLoaded
         )
     }
 
-    /// No transition leaves a terminal state. `activation_uncertain` and `failed_after_boundary` are not terminal: an
-    /// explicit operator request can still move them to `reverted_uncommitted`.
-    pub const fn is_terminal(self) -> bool {
-        matches!(
-            self,
-            Self::Completed
-                | Self::Cancelled
-                | Self::FailedBeforeBoundary
-                | Self::RevertedUncommitted
-        )
+    /// No transition leaves a terminal (settled) state. The one list is SEAM-19's
+    /// `nv_stx_config::upgrade_record::StateCode::is_settled`, read through the shared wire name. `activation_uncertain`
+    /// and `failed_after_boundary` are not terminal: the agent settles them by itself ([`reconcile`] R8).
+    // q134 (XO 22 Nov): settled by the product, no operator step
+    pub fn is_terminal(self) -> bool {
+        nv_stx_config::upgrade_record::StateCode::ALL
+            .into_iter()
+            .find(|c| c.name() == self.as_str())
+            .is_some_and(nv_stx_config::upgrade_record::StateCode::is_settled)
     }
 }
 
@@ -129,12 +134,17 @@ pub enum UpgradeEvent {
     RecheckOrDrainFailed,
     /// `POST …/cancel`.
     Cancel,
-    /// An explicit, audited operator request to reinstall `from_artifact` (bootstrap/provisioning path).
+    /// The record moves to `reverted_uncommitted`: the core loaded after a restart is `from_digest`. Since q134 the
+    /// agent applies it by itself (reconcile R8), after its own reinstall of `from_artifact` through the updater or
+    /// when the card already runs it; the name is kept from OD-DEP-03's operator request, which q134 supersedes.
     OperatorRevert,
+    /// `from_digest`'s artifact is gone and the loaded core verifies as an accepted signed core: the record settles on
+    /// the loaded core ([`supersede`]).
+    LoadedSupersedes,
 }
 
 /// Every event, in table order.
-pub const ALL_EVENTS: [UpgradeEvent; 11] = [
+pub const ALL_EVENTS: [UpgradeEvent; 12] = [
     UpgradeEvent::Start,
     UpgradeEvent::DrainRequired,
     UpgradeEvent::InstallQueued,
@@ -146,6 +156,7 @@ pub const ALL_EVENTS: [UpgradeEvent; 11] = [
     UpgradeEvent::RecheckOrDrainFailed,
     UpgradeEvent::Cancel,
     UpgradeEvent::OperatorRevert,
+    UpgradeEvent::LoadedSupersedes,
 ];
 
 /// Why a transition is refused.
@@ -168,8 +179,11 @@ pub fn next(state: CoreUpgradeState, event: UpgradeEvent) -> Result<CoreUpgradeS
         (S::Started | S::Draining, E::InstallQueued) => Ok(S::Installing),
         (S::Installing, E::UpdaterRestart) => Ok(S::Restarting),
         (S::Restarting, E::NewCoreStarted) => Ok(S::Committing),
-        // SEAM-19 INV-DEP-21: completion only from the new core's loaded digest, never from upload or restart success
-        (S::Committing, E::Committed) => Ok(S::Completed),
+        // SEAM-19 INV-DEP-21: completion only from the new core's loaded digest, never from upload or restart success;
+        // q134 (XO 22 Nov): settled by the product, no operator step (L == to and a ready gate, reconcile R8 (a))
+        (S::Committing | S::ActivationUncertain | S::FailedAfterBoundary, E::Committed) => {
+            Ok(S::Completed)
+        }
         (S::Restarting | S::Committing, E::OutcomeUncertain) => Ok(S::ActivationUncertain),
         (S::Restarting | S::Committing, E::NewCoreFailed) => Ok(S::FailedAfterBoundary),
         (S::Planned | S::Started | S::Draining, E::RecheckOrDrainFailed) => {
@@ -178,9 +192,14 @@ pub fn next(state: CoreUpgradeState, event: UpgradeEvent) -> Result<CoreUpgradeS
         (S::Planned | S::Started | S::Draining, E::Cancel) => Ok(S::Cancelled),
         // SEAM-17 INV-MGT-17: no cancel once the unsafe boundary is passed
         (s, E::Cancel) if s.boundary_passed() && !s.is_terminal() => Err(Refused::NotCancellable),
-        // SEAM-19 INV-DEP-48 OD-DEP-03: only an explicit operator request reinstalls from_artifact; nothing reverts by itself
+        // SEAM-19 INV-DEP-48: OD-DEP-03's "only an operator reinstalls from_artifact" is superseded by q134 for these two
+        // states; q134 (XO 22 Nov): settled by the product, no operator step (L == from, reconcile R8 (c))
         (S::ActivationUncertain | S::FailedAfterBoundary, E::OperatorRevert) => {
             Ok(S::RevertedUncommitted)
+        }
+        // q134 (XO 22 Nov): settled by the product, no operator step (from's artifact gone, L verifies; [`supersede`])
+        (S::ActivationUncertain | S::FailedAfterBoundary, E::LoadedSupersedes) => {
+            Ok(S::SupersededByLoaded)
         }
         _ => Err(Refused::InvalidTransition),
     }
@@ -232,6 +251,11 @@ pub struct ReconcileInputs {
     pub reached_installed: bool,
     /// Read only in `committing`.
     pub gate: Gate,
+    /// R8 (c) for a bootstrap `from` (XO ruling on #3905's MAJOR): `from` is the all-zero bootstrap sentinel, a
+    /// `0x0044 CoreUpgradeFromFingerprint` names this upgrade, and the running agent executable's SHA-256 (hashed at
+    /// this process's start) equals its `from_exe_sha256`. Read only in the two R8 states, with `loaded` unknown and
+    /// `from` all zero; it stands for "L == from" there and never supplies a digest.
+    pub from_fingerprint_matches: bool,
 }
 
 /// The result of [`reconcile`].
@@ -252,10 +276,39 @@ pub enum Reconciliation {
         /// The loaded digest the record keeps (key 11).
         loaded: Option<[u8; 32]>,
     },
+    /// R8 (d): reinstall `from_digest`'s kept artifact through the same updater path an upgrade uses. The record stays
+    /// as it is: the restart after the reinstall finds L == `from` and settles it under R8 (c). When the artifact is
+    /// not available the agent applies [`supersede`] instead.
+    // q134 (XO 22 Nov): settled by the product, no operator step
+    Revert,
+}
+
+/// R8's fallback when [`Reconciliation::Revert`] cannot run because `from_digest`'s artifact is gone: a loaded core
+/// that verifies as an accepted signed core (`loaded_accepted`, the verification a plan or start applies to a core)
+/// settles the record `superseded_by_loaded` with key 11 = L; otherwise nothing changes (`NoOp`: the card is not
+/// running a trusted core, and the record stays unsettled with its DEP code). Pure; only for the two R8 states.
+// q134 (XO 22 Nov): settled by the product, no operator step
+pub fn supersede(i: &ReconcileInputs, loaded_accepted: bool) -> Reconciliation {
+    match (i.state, i.loaded) {
+        (
+            CoreUpgradeState::ActivationUncertain | CoreUpgradeState::FailedAfterBoundary,
+            Loaded::Known(l),
+        ) if loaded_accepted => Reconciliation::Resolve {
+            events: vec![UpgradeEvent::LoadedSupersedes],
+            state: CoreUpgradeState::SupersededByLoaded,
+            dep_code: None,
+            loaded: Some(l),
+        },
+        _ => Reconciliation::NoOp,
+    }
 }
 
 /// Reconcile an interrupted core upgrade by the digest actually loaded: SEAM-19 §3.18.2's table, first match wins.
-/// Pure; the agent applies the result. Never reverts, never completes without L == `to` and a ready gate.
+/// Pure; the agent applies the result. Never completes without L == `to` and a ready gate. R8 (q134) settles
+/// `activation_uncertain` and `failed_after_boundary` by themselves: (a) L == `to` with a ready gate completes, (b)
+/// with a pending gate defers, (c) L == `from` is `reverted_uncommitted` with nothing reinstalled (for an all-zero
+/// bootstrap `from`: L unknown and [`ReconcileInputs::from_fingerprint_matches`], with no loaded digest), and (d) anything
+/// else (another or an unknown L, or L == `to` with the gate expired) asks for [`Reconciliation::Revert`].
 pub fn reconcile(i: &ReconcileInputs) -> Reconciliation {
     use CoreUpgradeState as S;
     use UpgradeEvent as E;
@@ -274,13 +327,36 @@ pub fn reconcile(i: &ReconcileInputs) -> Reconciliation {
         }
     };
     match i.state {
-        // R7: settled; only an operator acts on these (SEAM-19 OD-DEP-03)
+        // R7: settled (`is_terminal`, SEAM-19's one list); nothing moves them
         S::Completed
         | S::Cancelled
         | S::FailedBeforeBoundary
         | S::RevertedUncommitted
-        | S::ActivationUncertain
-        | S::FailedAfterBoundary => Reconciliation::NoOp,
+        | S::SupersededByLoaded => Reconciliation::NoOp,
+        // R8: q134 (XO 22 Nov): settled by the product, no operator step (OD-DEP-03 superseded for these two states)
+        S::ActivationUncertain | S::FailedAfterBoundary => match (i.loaded, i.gate) {
+            // (a) SEAM-19 INV-DEP-21 in spirit: completion only from L == to and readiness within this process's gate
+            (Loaded::Known(l), Gate::Ready) if l == i.to => {
+                resolve(vec![E::Committed], S::Completed, None, Some(l))
+            }
+            // (b)
+            (Loaded::Known(l), Gate::Pending) if l == i.to => Reconciliation::Defer,
+            // (c) the card already runs from_digest: nothing of the upgrade is in effect, nothing is reinstalled
+            (Loaded::Known(l), _) if l == i.from => resolve(
+                vec![E::OperatorRevert],
+                S::RevertedUncommitted,
+                None,
+                Some(l),
+            ),
+            // (c) for a dpkg-installed bootstrap core (XO ruling on #3905's MAJOR): L is unknown, `from` is the zero
+            // sentinel and this process's executable is the one the start fingerprinted, so the card runs `from`:
+            // reverted_uncommitted with no loaded digest (an executable hash is never an artifact digest)
+            (Loaded::Unknown, _) if i.from_fingerprint_matches && i.from == [0; 32] => {
+                resolve(vec![E::OperatorRevert], S::RevertedUncommitted, None, None)
+            }
+            // (d) another or an unknown L, or L == to with the gate expired: reinstall from_digest
+            _ => Reconciliation::Revert,
+        },
         // SEAM-19 INV-DEP-63: R1, a restart before the boundary fails at once and is never resumed silently
         S::Planned | S::Started | S::Draining => resolve(
             vec![E::RecheckOrDrainFailed],
@@ -828,7 +904,7 @@ mod tests {
 
     /// The 19 (state, event, next) triples of SEAM-17 §3.15's table rows after the create row, transcribed from the
     /// seam text (SEAM-17-management-api.md, the table after `UpgradeView`), independent of the `match` in `next`.
-    const TABLE: [(S, E, S); 19] = [
+    const TABLE: [(S, E, S); 23] = [
         (S::Planned, E::Start, S::Started),
         (S::Started, E::DrainRequired, S::Draining),
         (S::Started, E::InstallQueued, S::Installing),
@@ -860,13 +936,27 @@ mod tests {
             E::OperatorRevert,
             S::RevertedUncommitted,
         ),
+        // q134 (XO 22 Nov): settled by the product, no operator step
+        (S::ActivationUncertain, E::Committed, S::Completed),
+        (S::FailedAfterBoundary, E::Committed, S::Completed),
+        (
+            S::ActivationUncertain,
+            E::LoadedSupersedes,
+            S::SupersededByLoaded,
+        ),
+        (
+            S::FailedAfterBoundary,
+            E::LoadedSupersedes,
+            S::SupersededByLoaded,
+        ),
     ];
 
     #[test]
     fn ct_mgt_17_wire_values_are_seam_17s() {
-        // the list as SEAM-17 §3.15 prints it
+        // the list as SEAM-17 §3.15 prints it, plus q134's superseded_by_loaded (XO 22 November 2026)
         let wire = "planned, started, draining, installing, restarting, committing, completed, cancelled, \
-                    failed_before_boundary, activation_uncertain, failed_after_boundary, reverted_uncommitted";
+                    failed_before_boundary, activation_uncertain, failed_after_boundary, reverted_uncommitted, \
+                    superseded_by_loaded";
         let got: Vec<&str> = ALL_STATES.iter().map(|s| s.as_str()).collect();
         assert_eq!(got, wire.split(", ").collect::<Vec<_>>());
         for s in ALL_STATES {
@@ -976,13 +1066,20 @@ mod tests {
         }
         assert_eq!(seen.len(), ALL_STATES.len(), "every state is reachable");
         let into = |t: S| edges.iter().filter(move |(_, _, n)| *n == t);
-        // SEAM-19 INV-DEP-21: one way into completed, and only from committing with the loaded digest
+        // SEAM-19 INV-DEP-21: one event into completed, the loaded digest's commit (q134 adds the two R8 states' self-settle)
+        let mut done: Vec<_> = into(S::Completed).collect();
+        done.sort_by_key(|(s, _, _)| s.as_str());
         assert_eq!(
-            into(S::Completed).collect::<Vec<_>>(),
-            [&(S::Committing, E::Committed, S::Completed)]
+            done,
+            [
+                &(S::ActivationUncertain, E::Committed, S::Completed),
+                &(S::Committing, E::Committed, S::Completed),
+                &(S::FailedAfterBoundary, E::Committed, S::Completed)
+            ]
         );
-        // OD-DEP-03: reverted_uncommitted only through the operator's request
+        // reverted_uncommitted only through the revert event (q134: applied by the agent, L == from)
         assert!(into(S::RevertedUncommitted).all(|(_, e, _)| *e == E::OperatorRevert));
+        assert!(into(S::SupersededByLoaded).all(|(_, e, _)| *e == E::LoadedSupersedes));
         // nothing returns from past the boundary to before it
         assert!(
             edges

@@ -218,6 +218,12 @@ pub(crate) struct Fake {
     pub(crate) profile: Cell<(u64, TrustClass)>,
     /// (S4.18 T4-2) How many replay probes ran.
     pub(crate) replays: Cell<usize>,
+    /// (S4.18 T4-3a) Each restore's `0x31` rows still stored (CP-019's staged rows, scripted).
+    pub(crate) staged: RefCell<HashMap<[u8; 16], u32>>,
+    /// (S4.18 T4-3a) The discard steps run, each its restore and CommitId.
+    pub(crate) discards: RefCell<Vec<([u8; 16], CommitId)>>,
+    /// (S4.18 T4-3a) When set, the next discard step fails with this code and deletes nothing.
+    pub(crate) discard_fail: Cell<Option<ErrorCode>>,
 }
 
 impl Fake {
@@ -236,7 +242,23 @@ impl Fake {
             admitted: Cell::new(true),
             profile: Cell::new((PROFILE_VERSION, TrustClass::TrustedInfrastructure)),
             replays: Cell::new(0),
+            staged: RefCell::new(HashMap::new()),
+            discards: RefCell::new(Vec::new()),
+            discard_fail: Cell::new(None),
         }
+    }
+
+    /// (S4.18 T4-3a) CP-019's staging of `rows` rows of `restore` in `batches` batches at its current generation, as
+    /// `stage_batch` leaves the record (the stage route is T4-3d's).
+    pub(crate) fn stage(&self, restore: [u8; 16], batches: u32, rows: u32) {
+        let mut records = self.records.borrow_mut();
+        let r = records.get_mut(&restore).unwrap();
+        assert_eq!(r.state(), RestoreRecordState::Staging);
+        r.staged_batches += batches;
+        r.staged_rows += u64::from(rows);
+        r.stage_chain = vec![0xC5; 32];
+        r.last_batch_digest = vec![0xC6; 32];
+        *self.staged.borrow_mut().entry(restore).or_default() += rows;
     }
 
     /// CP-019's owner check: the tenant's root at its session's generation, in the home namespace.
@@ -343,9 +365,9 @@ impl RestoreOps for Fake {
             });
         }
         let id: [u8; 16] = record.restore_id.as_slice().try_into().unwrap();
-        // SEAM-24 INV-BAK-12: one open restore per namespace
+        // SEAM-24 INV-BAK-12: one open restore per namespace; (T4-3a) one still owed a discard holds the slot too
         if let Some(open) = *self.head.borrow()
-            && !self.state_of(open).is_terminal()
+            && (!self.state_of(open).is_terminal() || self.records.borrow()[&open].discard_pending)
         {
             return Err(conflict());
         }
@@ -415,8 +437,15 @@ impl RestoreOps for Fake {
             },
             4,
         )?);
-        self.records.borrow_mut().get_mut(&id).unwrap().state = RestoreRecordState::Aborted as i32;
-        if *self.head.borrow() == Some(id) {
+        let pending = {
+            let mut records = self.records.borrow_mut();
+            let r = records.get_mut(&id).unwrap();
+            r.state = RestoreRecordState::Aborted as i32;
+            // (T4-3a, ruling Q5) staged rows are owed a discard; the head stays until it completes
+            r.discard_pending = r.staged_batches > 0;
+            r.discard_pending
+        };
+        if !pending && *self.head.borrow() == Some(id) {
             *self.head.borrow_mut() = None;
         }
         self.idem.borrow_mut().insert(
@@ -616,9 +645,65 @@ impl RestoreOps for Fake {
         self.written(&w);
         Ok(w)
     }
+    fn discard_step(
+        &self,
+        scope: NamespaceScope,
+        commit: CommitId,
+        _: Deadline,
+        restore: RestoreId,
+    ) -> Result<DiscardStep, MdError> {
+        assert_eq!(scope, home());
+        let id = *restore.as_bytes();
+        // each step is its own transaction with its own CommitId
+        assert!(self.discards.borrow().iter().all(|(_, c)| *c != commit));
+        self.discards.borrow_mut().push((id, commit));
+        if let Some(c) = self.discard_fail.take() {
+            return Err(nv_stx_errors::NvStxError::builder(c).build());
+        }
+        let mut records = self.records.borrow_mut();
+        let r = records.get_mut(&id).ok_or_else(conflict)?;
+        let over = matches!(
+            r.state(),
+            RestoreRecordState::Aborted | RestoreRecordState::Failed
+        );
+        if !(over && r.discard_pending) {
+            return Ok(DiscardStep {
+                deleted: 0,
+                done: !r.discard_pending,
+            });
+        }
+        let page = nv_stx_cp_019_tikv_metadata::restore_stage::DISCARD_PAGE;
+        let mut staged = self.staged.borrow_mut();
+        let left = staged.entry(id).or_default();
+        let deleted = (*left).min(page);
+        *left -= deleted;
+        let done = deleted < page;
+        if done {
+            r.discard_pending = false;
+            if *self.head.borrow() == Some(id) {
+                *self.head.borrow_mut() = None;
+            }
+        }
+        Ok(DiscardStep { deleted, done })
+    }
+    fn pending_discard(
+        &self,
+        scope: NamespaceScope,
+        _: CommitId,
+        _: Deadline,
+        _: PrincipalId,
+    ) -> Result<Option<RestoreId>, MdError> {
+        assert_eq!(scope, home());
+        let Some(open) = *self.head.borrow() else {
+            return Ok(None);
+        };
+        Ok(self.records.borrow()[&open]
+            .discard_pending
+            .then(|| RestoreId::from_bytes(open).unwrap()))
+    }
 }
 
-/// The v1 abort edges: `Planned`, `Validated` and `Staging` are stored non-terminal (S4.18 T4-2).
+/// The v1 abort edges: `Planned`, `Validated` and `Staging` are stored non-terminal (S4.18 T4-2), and (T4-3a) `Staged`.
 trait CanAbort {
     fn can_abort_stand_in(self) -> bool;
 }
@@ -630,6 +715,7 @@ impl CanAbort for RestoreRecordState {
             RestoreRecordState::Planned
                 | RestoreRecordState::Validated
                 | RestoreRecordState::Staging
+                | RestoreRecordState::Staged
         )
     }
 }
@@ -1503,4 +1589,150 @@ fn s418_t42_start_stages_at_one_and_a_resume_moves_to_two() {
         panic!("not a bak.restore.aborted");
     };
     assert_eq!(d.from_state, 4);
+}
+
+// ------------------------------------------------------------------------------------------------ S4.18 T4-3a
+
+/// A started restore of `f` with `rows` rows staged in `batches` batches; its ID text and bytes.
+fn staged_restore(f: &Fake, anchor: &[u8], batches: u32, rows: u32) -> (String, [u8; 16]) {
+    let rd = planned_restore(f, anchor);
+    assert_eq!(run_validate(f, &rd, 0x21).status, 200);
+    assert_eq!(run_start(f, &rd, 0x51).status, 202);
+    let id = f.head.borrow().unwrap();
+    f.stage(id, batches, rows);
+    (rd, id)
+}
+
+/// A create of `f` under key fingerprint `fp`.
+fn create_keyed(f: &Fake, anchor: &[u8], fp: u8) -> DispatchResponse {
+    let mut r = request(
+        dispatch::OPERATION_RESTORE_CREATE,
+        create_body(anchor, r#"{"latest":{}}"#),
+        0xD4,
+    );
+    r.idempotency.as_mut().unwrap().key_fingerprint = vec![fp; 8];
+    run_create(f, &r)
+}
+
+/// ALLOW (ruling Q5): the owner's abort of a restore that staged 600 rows commits Aborted, then discards them in three
+/// bounded steps (each its own CommitId), the last freeing the head; the answer is 200 aborted with `discard_pending`
+/// false, and the namespace's next create plans.
+#[test]
+fn s418_t43a_abort_runs_the_discard_and_frees_the_slot() {
+    let op = key();
+    let der = spki(&op);
+    let f = Fake::new(repository(&op, TENANT));
+    let (rd, id) = staged_restore(&f, &der, 3, 600);
+    let a = run_abort(&f, &rd, 0xE1);
+    assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
+    let v = json(&a);
+    assert_eq!(
+        (v["state"].as_str(), v["discard_pending"].as_bool()),
+        (Some("aborted"), Some(false))
+    );
+    assert_eq!(f.discards.borrow().len(), 3);
+    assert!(f.discards.borrow().iter().all(|(r, _)| *r == id));
+    assert_eq!(f.staged.borrow()[&id], 0);
+    assert_eq!(*f.head.borrow(), None);
+    let g = json(&run_get(&f, &rd));
+    assert_eq!(
+        (g["state"].as_str(), g["discard_pending"].as_bool()),
+        (Some("aborted"), Some(false))
+    );
+    let c = create_keyed(&f, &der, 0x0A);
+    assert_eq!(c.status, 202, "{}", String::from_utf8_lossy(&c.body));
+    assert_eq!(json(&c)["state"], "planned");
+}
+
+/// DENY (SEAM-14 INV-AUZ-62): a non-owner's and another tenant's abort of a staged restore are concealed (404) and run
+/// no discard step; the rows, the record and the head are unchanged.
+#[test]
+fn s418_t43a_deny_non_owner_and_foreign_abort_runs_no_discard_step() {
+    let op = key();
+    let der = spki(&op);
+    let f = Fake::new(repository(&op, TENANT));
+    let (rd, id) = staged_restore(&f, &der, 3, 600);
+    let before = f.records.borrow()[&id].clone();
+    for who in ["stranger", "foreign"] {
+        let mut r = request(
+            dispatch::OPERATION_RESTORE_ABORT,
+            format!(r#"{{"restore_id":"{rd}"}}"#),
+            0xE2,
+        );
+        let p = r.principal.as_mut().unwrap();
+        if who == "stranger" {
+            p.principal_id = vec![0x5B; 16];
+        } else {
+            p.principal_id = vec![0x5C; 16];
+            p.home_tenant_id = vec![0x12; 16];
+        }
+        let a = abort(
+            &f,
+            &RID,
+            &r,
+            clock(),
+            &mut crate::exec::entropy::OsEntropy::new(),
+            1,
+        );
+        assert_eq!(a.status, 404, "{who}");
+        assert!(f.discards.borrow().is_empty(), "{who}");
+        assert_eq!(f.records.borrow()[&id], before, "{who}");
+        assert_eq!(f.staged.borrow()[&id], 600, "{who}");
+        assert_eq!(*f.head.borrow(), Some(id), "{who}");
+    }
+}
+
+/// A discard larger than one request's [`DISCARD_STEPS`] stays owed: the abort answers aborted with `discard_pending`
+/// true and keeps the head; a create drains it first and, still owed, is 409 with nothing planned; the next create
+/// finishes the drain and plans. A failed step leaves the rest owed and the answer still aborted.
+#[test]
+fn s418_t43a_create_drains_an_owed_discard_first() {
+    let op = key();
+    let der = spki(&op);
+    let f = Fake::new(repository(&op, TENANT));
+    let page = nv_stx_cp_019_tikv_metadata::restore_stage::DISCARD_PAGE;
+    let steps = usize::try_from(DISCARD_STEPS).unwrap();
+    let (rd, id) = staged_restore(&f, &der, 40, 40 * page);
+    let a = run_abort(&f, &rd, 0xE1);
+    assert_eq!(a.status, 200);
+    assert_eq!(json(&a)["discard_pending"], true);
+    assert_eq!(f.discards.borrow().len(), steps);
+    assert_eq!(*f.head.borrow(), Some(id));
+    let writes = f.writes.get();
+    // the validate's three reads are not this create's
+    f.reads.borrow_mut().clear();
+    let c = create_keyed(&f, &der, 0x0A);
+    assert_eq!(
+        (c.status, code_of(&c).as_str()),
+        (409, "BAK_RESTORE_STATE_CONFLICT")
+    );
+    assert_eq!(f.discards.borrow().len(), 2 * steps);
+    assert_eq!(f.writes.get(), writes, "nothing planned");
+    assert!(f.reads.borrow().is_empty(), "no repository object read");
+    // the rest: 8 pages and one short step
+    let c = create_keyed(&f, &der, 0x0B);
+    assert_eq!(c.status, 202, "{}", String::from_utf8_lossy(&c.body));
+    assert_eq!(json(&c)["state"], "planned");
+    assert_eq!(f.discards.borrow().len(), 2 * steps + 9);
+    assert_eq!(f.staged.borrow()[&id], 0);
+    assert!(!f.records.borrow()[&id].discard_pending);
+
+    // a failed step: the abort still answers aborted, the rows stay owed
+    let f = Fake::new(repository(&op, TENANT));
+    let (rd, id) = staged_restore(&f, &der, 1, 3);
+    f.discard_fail.set(Some(md::MD_QUORUM_UNAVAILABLE));
+    let a = run_abort(&f, &rd, 0xE1);
+    assert_eq!(a.status, 200);
+    assert_eq!(
+        (
+            json(&a)["state"].as_str(),
+            json(&a)["discard_pending"].as_bool()
+        ),
+        (Some("aborted"), Some(true))
+    );
+    assert_eq!(f.staged.borrow()[&id], 3);
+    assert_eq!(*f.head.borrow(), Some(id));
+    let c = create_keyed(&f, &der, 0x0A);
+    assert_eq!(c.status, 202, "{}", String::from_utf8_lossy(&c.body));
+    assert_eq!(f.staged.borrow()[&id], 0);
 }

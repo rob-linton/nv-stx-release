@@ -44,7 +44,7 @@ use nv_stx_config::installation_record::InstallationState;
 use nv_stx_config::staged_artifact::{
     self as staged_rec, Removal, StagedArtifactRecord, StagedState,
 };
-use nv_stx_config::upgrade_record::{self as uprec, StateCode};
+use nv_stx_config::upgrade_record as uprec;
 use nv_stx_errors::map::problem::ParamValue;
 use nv_stx_errors::{ErrorCode, err, ext};
 use nv_stx_journal::frame::Frame;
@@ -286,35 +286,36 @@ impl PackageHost {
         Answer::NoContent
     }
 
-    /// Whether the `core` artifact `digest` is in use: the running core, or the `from` or `to` of a core upgrade whose
-    /// latest `0x8041` record is not settled.
+    /// Whether the `core` artifact `digest` is in use: the running core; the installed core, the one the journal says
+    /// the last `completed` or `superseded_by_loaded` record left running, which the next plan names as its
+    /// `from_digest` and a self-revert reinstalls (q134, even when the running core cannot be measured); or the `from`
+    /// or `to` of a core upgrade whose latest `0x8041` record is not settled (`StateCode::is_settled`), so `from`'s kept
+    /// artifact stays until its upgrade settles. The bootstrap core (all-zero `from_digest`) was never staged, so there
+    /// is nothing here to keep for it.
     fn core_in_use(&self, frames: &[Frame], digest: &[u8; 32]) -> bool {
         if matches!(self.upgrade_sources.loaded(), Loaded::Known(d) if d == *digest) {
             return true;
         }
         let mut latest: BTreeMap<[u8; 16], uprec::CoreUpgradeRecord> = BTreeMap::new();
+        let mut installed = None;
         for f in frames
             .iter()
             .filter(|f| f.record_type == uprec::RECORD_TYPE)
         {
             match uprec::decode(&f.payload, f.payload_version) {
                 Ok(r) => {
+                    installed = crate::upgrade::start::installed_by(&r).or(installed);
                     latest.insert(*r.upgrade_id.as_bytes(), r);
                 }
                 // fail closed: an upgrade that cannot be read may name it
                 Err(_) => return true,
             }
         }
-        latest.values().any(|r| {
-            (r.to_digest == *digest || r.from_digest == *digest)
-                && !matches!(
-                    r.state,
-                    StateCode::Completed
-                        | StateCode::Cancelled
-                        | StateCode::FailedBeforeBoundary
-                        | StateCode::RevertedUncommitted
-                )
-        })
+        // q134 (XO 22 Nov): settled by the product, no operator step; what a self-settle may reinstall is kept
+        installed == Some(*digest)
+            || latest.values().any(|r| {
+                (r.to_digest == *digest || r.from_digest == *digest) && !r.state.is_settled()
+            })
     }
 }
 

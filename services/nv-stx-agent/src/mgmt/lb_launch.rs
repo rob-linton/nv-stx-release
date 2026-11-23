@@ -33,6 +33,11 @@
 //!   ([`SupervisorLbScc::hold`]) only after the helper's result says `executed`. The helper's role row places the token
 //!   in its root 0600 launch file, only for a start bound to the lb's current `active` record (condition (c), at the
 //!   agent and helper; the unit itself, as storage's, carries no such check, so lab kits may still drive it directly).
+//! - **Preset drop-in first** (S4.27 PR-2; SEAM-19 §3.5). Before each launch's `restart`, the helper's `install_unit`
+//!   of the admitted preset's `nv-stx-lb.service` row (`50-nv-stx-preset.conf`, its `MemoryMax`, `LimitMEMLOCK` and
+//!   the rest) is queued bound to the same `active` record; only after it executed is the restart queued. A preset with
+//!   no lb row (`DEP_PRESET_UNFIT`) launches nothing; a refused drop-in is retried and one with no result is owed to the
+//!   relaunch ticker, exactly as a launch is ("Retry").
 //! - **Adopted at the agent's start, never restarted** (SEAM-19 §3.11 step 8; ruling R14): when the reconciliation
 //!   changed nothing, the copy is the agent's and names the standing release, systemd reports the unit active and the
 //!   running lb's `HelloAck` returns the copy's token ([`SupervisorLbScc::proves`]), the lb is adopted: its token is
@@ -254,6 +259,10 @@ pub(crate) struct LbLauncher {
     pub(crate) epoch: EpochSource,
     /// S1.6 part 3: where the lb's effective configuration is written before each launch; `None` writes nothing.
     pub(crate) config: Option<super::desired_config::RoleConfig>,
+    /// S4.27 PR-2: the admitted preset's drop-ins (`ResourcePreset::dropins`); before each launch the helper installs
+    /// the lb row's `50-nv-stx-preset.conf` ([`super::unit_requests::role_preset_request`]), and a preset without the
+    /// row launches nothing. `None` sends no drop-in (the launch as before S4.27 PR-2; tests only).
+    pub(crate) dropins: Option<super::unit_requests::PresetDropins>,
     /// The retry state.
     pub(crate) relaunch: Relaunch,
 }
@@ -464,6 +473,13 @@ impl LbLauncher {
         {
             return (self.not_held(why), Miss::NotSent);
         }
+        // S4.27 PR-2 (SEAM-19 §3.5): the lb's limits are its preset row's drop-in, in place before the restart is
+        // asked for; a drop-in not installed launches nothing (a refusal is retried, no result is owed, as a launch's)
+        if let Some(dropins) = &self.dropins
+            && let Err(miss) = self.install_preset(seq, dropins)
+        {
+            return miss;
+        }
         let token = match InstanceToken::generate() {
             Ok(t) => t,
             Err(e) => {
@@ -518,6 +534,45 @@ impl LbLauncher {
                 tracing::error!(unit = LB_UNIT, op = op.as_str(), f.journal_seq = seq, reason = %why,
                     "lb launch: no helper result; the launch's outcome is unknown and no instance token is held");
                 (Launched::NotHeld(why), Miss::NoResult)
+            }
+        }
+    }
+
+    /// The helper's `install_unit` of the lb row's preset drop-in, bound to the `active` record at `seq`.
+    ///
+    /// # Errors
+    /// What the launch came to when the drop-in was not installed: no row in the admitted preset (not sent), a
+    /// refusal, or no helper result.
+    fn install_preset(
+        &self,
+        seq: u64,
+        dropins: &super::unit_requests::PresetDropins,
+    ) -> Result<(), (Launched, Miss)> {
+        // SEAM-19 INV-DEP-27: the lb never starts outside its preset row's budget
+        let action = super::unit_requests::role_preset_request(ServiceRole::Lb, dropins)
+            .map_err(|why| (self.not_held(why), Miss::NotSent))?;
+        let req = self
+            .request(seq, action)
+            .map_err(|why| (self.not_held(why), Miss::NotSent))?;
+        match self.helper.submit(&req) {
+            Answered::Executed => Ok(()),
+            Answered::Refused(code, detail) => {
+                self.copies.remove(launch_copy::LB);
+                tracing::warn!(unit = LB_UNIT, f.journal_seq = seq, code = ?code, detail = %detail,
+                    "lb launch: the helper refused the preset drop-in; the lb is not launched");
+                Err((
+                    Launched::NotHeld(format!("preset drop-in refused: {detail}")),
+                    Miss::Refused,
+                ))
+            }
+            Answered::NoResult(why) => {
+                self.copies.remove(launch_copy::LB);
+                tracing::error!(unit = LB_UNIT, f.journal_seq = seq, reason = %why,
+                    "lb launch: no helper result for the preset drop-in; the lb is not launched");
+                Err((
+                    Launched::NotHeld(format!("preset drop-in: {why}")),
+                    Miss::NoResult,
+                ))
             }
         }
     }

@@ -33,6 +33,7 @@ pub use crate::buffer::raw::SlotLend;
 /// A slot read in place ([`RelayPool::read`]).
 pub use crate::buffer::raw::SlotRead;
 use crate::buffer::raw::{POOL_SEALS, PoolMap};
+use crate::registered::{self, Gauge, RegisteredPool, Registration};
 
 /// One slot by default: the lb's GET plan window (256 KiB, #1137's `PLAN_WINDOW`).
 pub const SLOT_SIZE: usize = 256 * 1024;
@@ -117,6 +118,8 @@ pub struct RelayPool {
     fd: OwnedFd,
     /// Set once a kernel buffer ledger took these slots as its memory ([`SlotMemory::claim`]); never cleared.
     ledger_bound: AtomicBool,
+    /// The mapped bytes in `nvstx_transport_registered_bytes{pool="relay"}` while this pool lives (SEAM-09 §3.17).
+    _registered: Registration,
 }
 
 impl RelayPool {
@@ -127,6 +130,14 @@ impl RelayPool {
     /// [`RelayError::Slots`] for a count outside 1..=[`MAX_SLOTS`]; [`RelayError::SlotSize`] for a size outside
     /// [`SLOT_SIZES`]; the OS error of a failed step.
     pub fn create(slots: usize, slot_size: usize) -> Result<RelayPool, RelayError> {
+        Self::create_in(slots, slot_size, &registered::PROCESS)
+    }
+
+    fn create_in(
+        slots: usize,
+        slot_size: usize,
+        gauge: &'static Gauge,
+    ) -> Result<RelayPool, RelayError> {
         if !(1..=MAX_SLOTS).contains(&slots) {
             return Err(RelayError::Slots);
         }
@@ -142,14 +153,20 @@ impl RelayPool {
         // SEAM-09 INV-TR-30: sealed before it is passed, so storage cannot shrink it under the lb's mapping
         fcntl_add_seals(&fd, POOL_SEALS)?;
         let map = PoolMap::map(fd.as_fd(), slot_size, MAX_SLOTS, true).map_err(RelayError::Io)?;
-        Ok(RelayPool::new(map, fd))
+        Ok(RelayPool::new(map, fd, gauge))
     }
 
-    fn new(map: PoolMap, fd: OwnedFd) -> RelayPool {
+    fn new(map: PoolMap, fd: OwnedFd, gauge: &'static Gauge) -> RelayPool {
+        let bytes = map.slots().saturating_mul(map.slot_size());
         RelayPool {
             map: Arc::new(map),
             fd,
             ledger_bound: AtomicBool::new(false),
+            _registered: Registration::new(
+                gauge,
+                RegisteredPool::Relay,
+                u64::try_from(bytes).unwrap_or(u64::MAX),
+            ),
         }
     }
 
@@ -162,6 +179,15 @@ impl RelayPool {
     /// [`SLOT_SIZES`]; [`RelayError::NotAPool`] for a descriptor that fails a check; the OS error of a failed check or
     /// map.
     pub fn adopt(fd: OwnedFd, slots: usize, slot_size: usize) -> Result<RelayPool, RelayError> {
+        Self::adopt_in(fd, slots, slot_size, &registered::PROCESS)
+    }
+
+    fn adopt_in(
+        fd: OwnedFd,
+        slots: usize,
+        slot_size: usize,
+        gauge: &'static Gauge,
+    ) -> Result<RelayPool, RelayError> {
         if !(1..=MAX_SLOTS).contains(&slots) {
             return Err(RelayError::Slots);
         }
@@ -186,7 +212,7 @@ impl RelayPool {
         if map.slots() != slots {
             return Err(RelayError::NotAPool);
         }
-        Ok(RelayPool::new(map, fd))
+        Ok(RelayPool::new(map, fd, gauge))
     }
 
     /// The session's slots as the memory of a kernel buffer ledger (R-E read-into-slot): the broker's
@@ -285,6 +311,43 @@ impl SlotMemory {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing, reason = "test harness")]
 mod tests {
     use super::*;
+
+    // S5.10 task 3 (SEAM-09 §3.17): each mapping of a pool counts its bytes in `pool="relay"` until its last holder
+    // drops it (a ledger's `SlotMemory` too), then the gauge is back at its idle value
+    #[test]
+    fn relay_registered_bytes_return_to_idle_when_the_last_holder_drops() {
+        static G: Gauge = Gauge::new();
+        let len = 4 * SLOT_SIZE as u64;
+        assert_eq!(G.bytes(RegisteredPool::Relay), 0, "idle");
+        let lb = RelayPool::create_in(4, SLOT_SIZE, &G).unwrap();
+        assert_eq!(G.bytes(RegisteredPool::Relay), len);
+        let fd = rustix::io::fcntl_dupfd_cloexec(lb.fd(), 0).unwrap();
+        let storage = Arc::new(RelayPool::adopt_in(fd, 4, SLOT_SIZE, &G).unwrap());
+        assert_eq!(G.bytes(RegisteredPool::Relay), 2 * len, "both mappings");
+        let ledger_mem = storage.slot_memory();
+        drop(storage);
+        assert_eq!(
+            G.bytes(RegisteredPool::Relay),
+            2 * len,
+            "a ledger still holds the adopted pool"
+        );
+        drop(ledger_mem);
+        assert_eq!(G.bytes(RegisteredPool::Relay), len);
+        drop(lb);
+        assert_eq!(G.bytes(RegisteredPool::Relay), 0, "back to idle");
+        assert_eq!(G.bytes(RegisteredPool::Host), 0);
+        // a refused adopt counts nothing
+        assert!(
+            RelayPool::adopt_in(
+                rustix::fs::memfd_create(c"x", MemfdFlags::CLOEXEC).unwrap(),
+                4,
+                SLOT_SIZE,
+                &G
+            )
+            .is_err()
+        );
+        assert_eq!(G.bytes(RegisteredPool::Relay), 0);
+    }
 
     // SEAM-09 INV-TR-30: what storage writes into a granted slot is what the lb reads from its own mapping
     #[test]

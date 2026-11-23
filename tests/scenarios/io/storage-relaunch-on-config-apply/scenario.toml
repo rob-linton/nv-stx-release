@@ -1,0 +1,186 @@
+# CP-001 / S4.23 T2 (b) P2 (XO rulings, 23 Nov 2026; q134: relaunch on apply, one user step, no operator restart):
+# a node administrator's POST /v1/system/config/apply that changes storage's values relaunches nv-stx-storage while
+# an S3 PUT is in its body. Cloned from io/storage-restart-mid-io, with the fault step replaced by that mgmt step.
+# Format: tests/scenarios/src/scenario/mod.rs (`inflight` on a mgmt step, a put only; `{json:<name>}` in a body);
+# run rules: tests/scenarios/src/scenario/run.rs.
+# Layout (per SEAM-01 §3.19): tests/scenarios/<seam-code>/<scenario>/scenario.toml; `io` is SEAM-05's code (only an
+# acknowledged write is ever published; nothing acknowledged before the relaunch is lost).
+# Public interfaces only: S3, the /v1 management API and one allowlisted read-only nv-stxctl command (readiness show);
+# no fault controller, no /dev/v1 and no failpoints (class = "tier-b").
+# Assertions: every object acknowledged before the relaunch reads back byte-identical after it; the in-flight PUT's
+# assertion `apply-mid-put-inflight` passes only when it completed (2xx) and reads back byte-exact, was refused (no
+# 2xx) and reads back absent (404), or got no 2xx but reads back byte-exact (committed, then stopped before the
+# answer): never half-written, never the wrong bytes. The relaunch itself is proven from the node's audit list (the
+# XO's item 4, 23 Nov 2026): `relaunched` needs a succeeded `dep.storage.relaunched` event after the mark taken before
+# the apply (the agent journals it only after the helper executed storage's restart), so with no relaunch the run
+# fails. The in-flight PUT spans the restart: after the apply's answer it stays inside its body, trickling (never its
+# last byte), until that event is in the list, and only then is released (`hold`; not seen within 180 s: not a pass).
+# The apply replaces the whole desired document, so the run binds the bed's documents (the `services` arrays, JSON):
+#   services_changed   the bed's current document's `services` with one storage value changed (storage must start
+#                      on it: a key storage reads, a value it accepts)
+#   services_original  the bed's current document's `services`, applied at the end to restore it
+# Run: nv-stx-scenarios scenario run <this file> --endpoint <ip:port> --host <sni> --ca <ca.pem> --creds <0600 file>
+#      --bucket <b> --mgmt <https://host[:port]>,<0600 token file> --nvstxctl <path> --nvstxctl-arg --profile
+#      --nvstxctl-arg <node profile> --var services_changed=<json> --var services_original=<json> --out <dir>
+schema  = "nv-stx.scenario.v1"
+class   = "tier-b"
+code    = "io"
+name    = "storage-relaunch-on-config-apply"
+seed    = 20261123
+purpose = "an applied configuration that changes storage's values relaunches nv-stx-storage with no operator step; a PUT in flight across the relaunch either completes byte-exact or is refused and absent, and every acknowledged object reads back byte-identical after it."
+
+[health]
+probes = ["s3-endpoint-reachable"]
+
+[[step]]
+id   = "put-control"
+op   = "put"
+key  = "scenarios/io/storage-relaunch-on-config-apply/control"
+size = 1048576
+
+[[step]]
+id     = "get-control"
+op     = "get"
+key    = "scenarios/io/storage-relaunch-on-config-apply/control"
+expect = { status = 200, body = "same-as-put" }
+
+[[step]]
+id   = "put-large"
+op   = "put"
+key  = "scenarios/io/storage-relaunch-on-config-apply/large"
+size = 67108864
+
+[[step]]
+id     = "health-before"
+op     = "mgmt"
+method = "GET"
+path   = "/v1/health"
+expect = { status = 200, json = { "/status" = "pass" } }
+
+[[step]]
+id     = "config-before"
+op     = "mgmt"
+method = "GET"
+path   = "/v1/system/config"
+expect = { status = 200 }
+save   = { generation = "/generation" }
+
+# the node's audit list before the apply: its last position is the mark the relaunch must come after
+[[step]]
+id     = "audit-before-apply"
+op     = "mgmt"
+method = "GET"
+path   = "/v1/system/audit"
+expect = { status = 200 }
+audit  = { mark = "audit_before_apply" }
+
+# the apply is sent once 32 MiB of the 256 MiB PUT body is on the wire; the relaunch it starts does not hold the answer;
+# the PUT stays inside its body until the relaunch's audit event is in the list
+[[step]]
+id              = "apply-mid-put"
+op              = "mgmt"
+method          = "POST"
+path            = "/v1/system/config/apply"
+body            = { services = "{json:services_changed}" }
+idempotency_key = "storage-relaunch-apply-{generation}"
+if_match        = '"{generation}"'
+expect          = { status = 200 }
+save            = { applied = "/generation" }
+inflight        = { op = "put", key = "scenarios/io/storage-relaunch-on-config-apply/inflight", size = 268435456, fire_after_bytes = 33554432, hold = { kind = "dep.storage.relaunched", result = "succeeded", after = "{audit_before_apply}", within_ms = 180000 } }
+
+# the relaunch happened: the agent journalled it after the helper executed storage's restart
+[[step]]
+id     = "relaunched"
+op     = "mgmt"
+method = "GET"
+path   = "/v1/system/audit"
+expect = { status = 200 }
+audit  = { kind = "dep.storage.relaunched", result = "succeeded", after = "{audit_before_apply}" }
+
+[[step]]
+op = "wait"
+ms = 30000
+
+[[step]]
+id     = "health-after-apply"
+op     = "mgmt"
+method = "GET"
+path   = "/v1/health"
+expect = { status = 200, json = { "/status" = "pass" } }
+
+[[step]]
+id     = "get-large-after"
+op     = "get"
+key    = "scenarios/io/storage-relaunch-on-config-apply/large"
+expect = { status = 200, body = "same-as-put" }
+
+[[step]]
+id     = "get-control-after"
+op     = "get"
+key    = "scenarios/io/storage-relaunch-on-config-apply/control"
+expect = { status = 200, body = "same-as-put" }
+
+[[step]]
+id     = "readiness-after"
+op     = "ctl"
+ctl    = ["readiness", "show"]
+expect = { exit = 0 }
+
+# restore the bed's document (a second relaunch, with nothing in flight)
+[[step]]
+id     = "audit-before-restore"
+op     = "mgmt"
+method = "GET"
+path   = "/v1/system/audit"
+expect = { status = 200 }
+audit  = { mark = "audit_before_restore" }
+
+[[step]]
+id              = "apply-restore"
+op              = "mgmt"
+method          = "POST"
+path            = "/v1/system/config/apply"
+body            = { services = "{json:services_original}" }
+idempotency_key = "storage-relaunch-restore-{applied}"
+if_match        = '"{applied}"'
+expect          = { status = 200 }
+
+[[step]]
+op = "wait"
+ms = 30000
+
+[[step]]
+id     = "relaunched-on-restore"
+op     = "mgmt"
+method = "GET"
+path   = "/v1/system/audit"
+expect = { status = 200 }
+audit  = { kind = "dep.storage.relaunched", result = "succeeded", after = "{audit_before_restore}" }
+
+[[step]]
+id     = "health-after-restore"
+op     = "mgmt"
+method = "GET"
+path   = "/v1/health"
+expect = { status = 200, json = { "/status" = "pass" } }
+
+[[step]]
+id     = "get-large-after-restore"
+op     = "get"
+key    = "scenarios/io/storage-relaunch-on-config-apply/large"
+expect = { status = 200, body = "same-as-put" }
+
+[[step]]
+op     = "delete"
+key    = "scenarios/io/storage-relaunch-on-config-apply/inflight"
+expect = { status = 204 }
+
+[[step]]
+op     = "delete"
+key    = "scenarios/io/storage-relaunch-on-config-apply/large"
+expect = { status = 204 }
+
+[[step]]
+op     = "delete"
+key    = "scenarios/io/storage-relaunch-on-config-apply/control"
+expect = { status = 204 }

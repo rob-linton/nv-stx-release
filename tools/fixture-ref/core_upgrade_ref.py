@@ -4,10 +4,10 @@ golden vectors for crates/nv-stx-config (`upgrade_record`). Written from the sea
 (RFC 8949 §4.2.1), never from the Rust codec (nv-stx's ruling D4, 2 November 2026).
 
 Keys: 1 upgrade_id (bstr 16, never all-zero),2 to_digest (bstr 32), 3 from_digest (bstr 32), 4 expected_core_generation (uint),
-5 expected_config_generation (uint; 0 = no config applied yet, XO ruling on SEAM-17 of 9 November 2026), 6 expected_development_epoch (uint >= 1), 7 state (uint 1..12, the §3.18 code
-table), 8 dep_code (tstr DEP_[A-Z0-9_]+, iff state 9 or 11), 9 drain ({1: 1} or {1: 2, 2: deadline_s 1..2^32-1}),
+5 expected_config_generation (uint; 0 = no config applied yet, XO ruling on SEAM-17 of 9 November 2026), 6 expected_development_epoch (uint >= 1), 7 state (uint 1..13, the §3.18 code
+table; 13 superseded_by_loaded, q134, XO 22 November 2026), 8 dep_code (tstr DEP_[A-Z0-9_]+, iff state 9 or 11), 9 drain ({1: 1} or {1: 2, 2: deadline_s 1..2^32-1}),
 10 checks (exactly six [name_code = position, result 1|2, detail?] with detail a non-empty tstr of at most 1024 bytes),
-11 loaded_digest_after_restart (bstr 32: required in states 6 and 7, optional in 10, 11 and 12, forbidden otherwise).
+11 loaded_digest_after_restart (bstr 32: required in states 6, 7 and 13, optional in 10, 11 and 12, forbidden otherwise).
 
 Lines:
   accept <label> <state-code> <bytes>
@@ -69,6 +69,8 @@ ACCEPT = [
     ("failed-after-boundary-loaded", 11, rec(11, {8: "DEP_LOADED_DIGEST_MISMATCH", 11: FROM})),
     ("reverted-uncommitted", 12, rec(12)),
     ("reverted-uncommitted-loaded", 12, rec(12, {11: TO})),
+    # q134 (XO 22 November 2026): from's artifact is gone and the loaded core verifies; key 11 is that core
+    ("superseded-by-loaded", 13, rec(13, {11: hashlib.sha256(b"loaded-core").digest()})),
     ("detail-1024", 9, rec(9, {8: "DEP_PRESET_UNFIT", 10: checks(5, "x" * 1024)})),
     ("max-deadline", 2, rec(2, {9: {1: 2, 2: 0xFFFFFFFF}})),
     ("zero-core-generation", 1, rec(1, {4: 0})),
@@ -89,9 +91,11 @@ REFUSE_VALUES = [
     ("loaded-on-restarting", "Rule", rec(5, {11: TO})),
     ("no-loaded-on-completed", "Rule", rec(7)),
     ("no-loaded-on-committing", "Rule", rec(6)),
+    ("no-loaded-on-superseded", "Rule", rec(13)),
+    ("dep-code-on-superseded", "Rule", rec(13, {8: "DEP_X", 11: TO})),
     ("loaded-31-bytes", "Rule", rec(7, {11: TO[:31]})),
     ("state-0", "Rule", rec(0)),
-    ("state-13", "Rule", rec(13)),
+    ("state-14", "Rule", rec(14, {11: TO})),
     ("state-as-text", "Rule", rec("planned")),
     ("five-checks", "Rule", rec(1, {10: checks()[:5]})),
     ("seven-checks", "Rule", rec(1, {10: checks() + [[7, 1]]})),
