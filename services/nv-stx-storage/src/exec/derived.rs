@@ -13,8 +13,7 @@
 //!   grant is never found): the source's own bucket as before, or another bucket of the namespace when that bucket's
 //!   grant names exactly the job's binding ([`output_bucket`]); another bucket's grant not bound to it refuses
 //!   `EXT_CAPABILITY_DENIED` before any work, and a failed read defers (`ERR_DEPENDENCY_UNAVAILABLE`). Every gate below
-//!   is then the output bucket's (rights, folders, quota, writer lock, retention, and its versioning: unversioned
-//!   only). Inside the publication transaction, on the LOCKED grant row, [`StorageJob`] rechecks that the grant still
+//!   is then the output bucket's (rights, folders, quota, writer lock, retention, and its versioning). Inside the publication transaction, on the LOCKED grant row, [`StorageJob`] rechecks that the grant still
 //!   covers that bucket and release and still names the binding; revoked, expired or not covering publishes nothing,
 //!   and an expiry that cannot be judged (no synchronised grant clock, [`CLOCK_UNKNOWN_MS`]) defers
 //!   (`ERR_DEPENDENCY_UNAVAILABLE`, the delivery stays undelivered), never publishing. With lineage on, the source's
@@ -59,8 +58,16 @@
 //!   refusal (`ERR_UNSUPPORTED`); nothing is written in plaintext. Capacity: the same placement `write_scope` a PUT
 //!   takes. Quota (SEAM-21 INV-ADM-02, XO ruling of 11 November 2026): a PUT's bucket-limits decision
 //!   (`quota::derived`, read before any write, failing closed), counted and checked at E8 in the publication: over the
-//!   destination bucket's limit is `ADM_QUOTA_EXCEEDED`, refused. Versioning: the publication's own BucketRecord read.
-//!   G4 writer locks, G1's epoch and G3 are the publication's.
+//!   destination bucket's limit is `ADM_QUOTA_EXCEEDED`, refused. G4 writer locks, G1's epoch and G3 are the
+//!   publication's.
+//! - **Versioning (S3.9 P5, SEAM-16 owner nv-stx6's ruling).** The output publishes per the target bucket's own
+//!   versioning, as the publication transaction reads its BucketRecord, under the node's version-lifecycle provider as
+//!   a client PUT does ([`output_versioning`]): Enabled is a new version with a new versionId, never an unversioned
+//!   overwrite. One output key per (source key, source version) (CP-008's `…/v<seq>…`), written only where the key has
+//!   no current version (`IfNoneMatchAny`), and a redelivery converges on the job row (below), so no output key ever
+//!   gets a second version. The output's metadata ([`output_metadata`]) names its source version's public `versionId`
+//!   and kind as the host read them with the delivery; a delivery whose version row was gone (the source deleted before
+//!   the job) is refused `IO_NOT_FOUND`, nothing published and no other version substituted.
 //! - **Fence and idempotence.** The job row is locked with the publication, its fence must be the lease's, and the
 //!   output's generation is recorded on it in the same transaction (Job field 19), so a cancelled or taken-over job
 //!   publishes nothing and a redelivered event publishes no second version (MKT §10 L499).
@@ -1325,6 +1332,49 @@ pub(super) fn precheck(
     Ok(grant)
 }
 
+/// (S3.9 P5) The `x-amz-meta-` name of a derived output's source `versionId` (SEAM-02 OD-DM-02 text).
+pub(crate) const SOURCE_VERSION_ID: &[u8] = b"nvstx-source-version-id";
+/// (S3.9 P5) The `x-amz-meta-` name of a derived output's source version kind (`null` or `versioned`).
+pub(crate) const SOURCE_VERSION_KIND: &[u8] = b"nvstx-source-version-kind";
+
+/// (S3.9 P5, nv-stx6's SEAM-16 ruling (c)) A derived output's metadata: its `Content-Type`, and its lineage metadata,
+/// the source version's public `versionId` and kind as the host read them with the delivery (never the worker's word).
+///
+/// # Errors
+/// `IO_NOT_FOUND` when the delivery names no source version (its row was absent when the event was read: deleted before
+/// the job): nothing is published, and no other version stands in for it.
+pub(super) fn output_metadata(p: &DerivedOutputProposal) -> Result<PutMetadata, PublishFailure> {
+    use nv_stx_types::version::PublicVersionId;
+    // SEAM-16 INV-EXT-15: the source version is the delivery's, filled by the host; none is never guessed
+    let Some(source) = p.source_version else {
+        tracing::warn!(
+            "exec: a derived output is refused: its source version was deleted before the job (IO_NOT_FOUND)"
+        );
+        return Err(refused(nv_stx_errors::io::IO_NOT_FOUND));
+    };
+    let kind: &[u8] = match source {
+        PublicVersionId::Null => b"null",
+        PublicVersionId::Versioned(_) => b"versioned",
+    };
+    Ok(PutMetadata {
+        content_type: p.output.content_type.clone(),
+        // the names in strictly ascending order (`-id` < `-kind`), as `PutMetadata` requires
+        user_metadata: vec![
+            (SOURCE_VERSION_ID.to_vec(), source.to_string().into_bytes()),
+            (SOURCE_VERSION_KIND.to_vec(), kind.to_vec()),
+        ],
+        tags: Vec::new(),
+    })
+}
+
+/// (S3.9 P5) The version-lifecycle provider a derived output publishes under: the node's installed one, as a client
+/// PUT's, so the publication follows the target bucket's own versioning as its transaction reads it (with none
+/// installed a versioned bucket still fails closed, 501).
+pub(crate) fn output_versioning()
+-> Option<&'static dyn nv_stx_object_io::pipeline::versioning::VersionPolicy> {
+    super::versioning::object_policy()
+}
+
 /// The job context's fresh read, as the kernel takes it.
 fn authority_read(
     scope: &NamespaceScope,
@@ -1624,6 +1674,9 @@ impl<G: GuardStandIns + Send + Sync + 'static> DerivedSink<G> {
     ) -> Result<PublishedVersion, PublishFailure> {
         let scope = *source.scope();
         let grant = precheck(self.grant, &self.limits, p)?;
+        // (S3.9 P5) the output's metadata names its exact source version; a source deleted before the job publishes
+        // nothing, before any read or write
+        let metadata = output_metadata(p)?;
         // S4.23 t5 slice 2: the job's own extension (its binding's, or the sink's for a job under none)
         let ext = job_extension(&self.ext, p)?;
         // (CT-AUZ-34) the bucket the output goes to: the source's own, or a second bucket of the namespace whose grant
@@ -1725,11 +1778,7 @@ impl<G: GuardStandIns + Send + Sync + 'static> DerivedSink<G> {
             // published, unless the invoker's fresh product or folder decision refuses it first (MINOR-LOG, #2640 M1)
             conditional: PutCondition::IfNoneMatchAny,
             generation,
-            metadata: PutMetadata {
-                content_type: p.output.content_type.clone(),
-                user_metadata: Vec::new(),
-                tags: Vec::new(),
-            },
+            metadata,
             expected_head: None,
         };
         let ready = ingest_derived(
@@ -1822,9 +1871,11 @@ impl<G: GuardStandIns + Send + Sync + 'static> DerivedSink<G> {
             gate: Some(&folder_gate),
             job: Some(&job),
             backup: None,
-            // S4.6 (merge of main): no version-lifecycle provider, so a derived output publishes only into an
-            // Unversioned bucket and a versioned one fails closed (501), never as an unasked-for version
-            versioning: None,
+            // SEAM-16 INV-EXT-34: (S3.9 P5, nv-stx6's ruling) the output publishes per the TARGET bucket's own
+            // versioning, read in this publication's transaction under the node's provider as a client PUT is: a
+            // new version (a new versionId when Enabled) at its own per-source-version key, never None for a versioned
+            // bucket; `IfNoneMatchAny` and the job row keep a second version of that key from ever being written
+            versioning: output_versioning(),
             // S4.6 slice 3: a derived output presents no writer-lock token, so it publishes under NoWriterLock and a
             // client's held lock on the destination key refuses it
             writer: None,

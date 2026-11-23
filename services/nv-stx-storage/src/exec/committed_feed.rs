@@ -308,6 +308,22 @@ pub(crate) struct CommittedEvent {
     pub(crate) version_kind: u32,
 }
 
+/// (S3.9 P5) `ev`'s source version as its public S3 `versionId` (SEAM-02 OD-DM-02 (a): `null`, or the token of its
+/// own generation), from the version row's kind; `None` when the row was absent when the page was read (deleted before
+/// the job) or names another kind.
+pub(crate) fn source_version(
+    ev: &CommittedEvent,
+) -> Option<nv_stx_types::version::PublicVersionId> {
+    use nv_stx_types::version::{PublicVersionId, VersionToken};
+    match ev.version_kind {
+        1 => Some(PublicVersionId::Null),
+        2 => nv_stx_types::id::InternalGenerationId::from_bytes(ev.generation)
+            .ok()
+            .map(|g| PublicVersionId::Versioned(VersionToken::of(g))),
+        _ => None,
+    }
+}
+
 /// What one delivery came to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Delivery {
@@ -1817,6 +1833,9 @@ impl CommittedFeed {
             source_key: ev.key.clone(),
             // S3.5 slice 3b-ii: the committed version's own generation, the exact source a lineage record names
             source_generation: ev.generation,
+            // SEAM-16 INV-EXT-15: (S3.9 P5, nv-stx6's ruling (c)) the source's public versionId and kind come from the
+            // version row this page read, never from the worker
+            source_version: source_version(ev),
             output,
             idempotency,
             job: JobFence {

@@ -85,6 +85,8 @@ fn proposal(bucket: BucketId, key: &[u8], body: usize) -> DerivedOutputProposal 
         bucket,
         source_key: SOURCE_KEY.to_vec(),
         source_generation: SOURCE_GENERATION,
+        // (S3.9 P5) the delivery's source version: the null version of an unversioned source
+        source_version: Some(nv_stx_types::version::PublicVersionId::Null),
         output: DerivedOutput {
             key: key.to_vec(),
             content_type: b"text/plain".to_vec(),
@@ -1700,5 +1702,81 @@ fn s35_tripwire_storage_jobs_policy_guards_are_none_unless_given() {
             .with_guards(Some(guards.clone()))
             .policy_guards(),
         Some(guards)
+    );
+}
+
+// ---- S3.9 P5 (SEAM-16 owner nv-stx6's ruling): derived output from a VERSIONED source ----------------------------
+
+/// (S3.9 P5) The provider a derived output publishes under decides by the TARGET bucket's own versioning, as a client
+/// PUT's does: ALLOW an Enabled bucket's output as a new versioned version (before P5 the sink bound none, so this was
+/// `ERR_FEATURE_NOT_INSTALLED`, 501), a Suspended one's as the null version; an Unversioned bucket's is unchanged (the
+/// unversioned null publication). The publication reads the state in its own transaction (`publish_disposition` at
+/// object-io `publication.rs`); this is the decision on each state it can read.
+#[cfg(feature = "provider-version-lifecycle")]
+#[test]
+fn s39p5_a_derived_output_follows_the_target_buckets_versioning() {
+    use nv_stx_metadata::records::policy_state::Versioning;
+    use nv_stx_object_io::pipeline::versioning::{
+        PublicVersion, UNVERSIONED_PUBLISH, publish_disposition,
+    };
+    // the disposition, or the refusal's registered code (before P5: `ERR_FEATURE_NOT_INSTALLED` for both versioned states)
+    let on =
+        |s: Versioning| publish_disposition(output_versioning(), s as i32).map_err(|e| e.code());
+    // ALLOW: a versioned bucket's output is a new version with its own versionId, never refused and never None
+    assert_eq!(
+        on(Versioning::Enabled).map(|d| d.version),
+        Ok(PublicVersion::Versioned)
+    );
+    assert_eq!(
+        on(Versioning::Suspended).map(|d| d.version),
+        Ok(PublicVersion::Null)
+    );
+    // ALLOW (unchanged): an unversioned bucket's output is the unversioned publication it always was
+    assert_eq!(on(Versioning::Unversioned), Ok(UNVERSIONED_PUBLISH));
+}
+
+/// (S3.9 P5, ruling (c)) The output's lineage metadata names the source version the delivery read, in the SEAM-02
+/// OD-DM-02 text (oracle: written here by hand from the canonical base32 of the generation, not by `PublicVersionId`).
+/// - ALLOW: a versioned source names `1` plus its generation's 26 digits and kind `versioned`; a null source `null`.
+/// - DENY: a delivery whose source version was deleted before the job (no version row: `source_version` `None`) is
+///   refused `IO_NOT_FOUND` before any read or write: nothing published, and no other version substituted.
+#[test]
+fn s39p5_the_output_names_its_source_version_and_a_deleted_source_publishes_nothing() {
+    use nv_stx_types::version::{PublicVersionId, VersionToken};
+    let versioned = DerivedOutputProposal {
+        source_version: Some(PublicVersionId::Versioned(VersionToken::of(
+            InternalGenerationId::from_bytes(SOURCE_GENERATION).unwrap(),
+        ))),
+        ..proposal(bucket(), OUT_KEY, 4)
+    };
+    let m = output_metadata(&versioned).unwrap();
+    assert_eq!(m.content_type, b"text/plain");
+    assert_eq!(
+        m.user_metadata,
+        vec![
+            (
+                b"nvstx-source-version-id".to_vec(),
+                b"12wbhe5rq2wbhe5rq2wbhe5rq2w".to_vec()
+            ),
+            (b"nvstx-source-version-kind".to_vec(), b"versioned".to_vec()),
+        ]
+    );
+    assert!(m.tags.is_empty());
+    let null = proposal(bucket(), OUT_KEY, 4);
+    assert_eq!(
+        output_metadata(&null).unwrap().user_metadata,
+        vec![
+            (b"nvstx-source-version-id".to_vec(), b"null".to_vec()),
+            (b"nvstx-source-version-kind".to_vec(), b"null".to_vec()),
+        ]
+    );
+    // DENY: the source version is gone: refused, never published under another version's name
+    let deleted = DerivedOutputProposal {
+        source_version: None,
+        ..proposal(bucket(), OUT_KEY, 4)
+    };
+    assert_eq!(
+        output_metadata(&deleted).map(|m| m.user_metadata),
+        Err(PublishFailure::Refused(nv_stx_errors::io::IO_NOT_FOUND))
     );
 }
