@@ -248,6 +248,8 @@ fn storage(tag: &str, n: [u8; 16], failing: bool) -> Storage {
         }],
         drives,
         placement: PlacementGeneration::new(1).unwrap(),
+        reader: None,
+        owners: None,
     };
     Storage {
         node: n,

@@ -8,17 +8,18 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::auth_prune::AuthorizationPruning;
 use super::budget::{self, BudgetCounter};
 use super::cache_evict::CacheEviction;
 use super::groups::{self, DeviceGroup};
 use super::import_op::{self, ImportOperation};
 use super::sources::{self, PackageSource};
 use super::{
-    REC_AUDIT, REC_BUDGET_COUNTER, REC_CACHE_EVICTED, REC_CORE_BOOTSTRAP, REC_DEPLOYMENT_JOB,
-    REC_DEV_ARTIFACT, REC_DEV_BUILD, REC_DEV_BUNDLE, REC_DEV_FAULT, REC_DEV_RUN, REC_DEV_SESSION,
-    REC_DEVICE_AUTHORIZATION, REC_DEVICE_GROUP, REC_DEVICE_ROLLOUT, REC_ENROLLMENT_GRANT,
-    REC_IMPORT_OPERATION, REC_OS_ACTION, REC_PACKAGE_CACHE, REC_PACKAGE_SOURCE,
-    REC_PROFILE_DEPLOYMENT, REC_REGISTERED_DEVICE,
+    REC_AUDIT, REC_AUTHORIZATION_PRUNED, REC_BUDGET_COUNTER, REC_CACHE_EVICTED, REC_CORE_BOOTSTRAP,
+    REC_DEPLOYMENT_JOB, REC_DEV_ARTIFACT, REC_DEV_BUILD, REC_DEV_BUNDLE, REC_DEV_FAULT,
+    REC_DEV_RUN, REC_DEV_SESSION, REC_DEVICE_AUTHORIZATION, REC_DEVICE_GROUP, REC_DEVICE_ROLLOUT,
+    REC_ENROLLMENT_GRANT, REC_IMPORT_OPERATION, REC_OS_ACTION, REC_PACKAGE_CACHE,
+    REC_PACKAGE_SOURCE, REC_PROFILE_DEPLOYMENT, REC_REGISTERED_DEVICE,
 };
 
 /// §3.4.7's states.
@@ -943,6 +944,8 @@ pub(crate) enum Rec {
     Profile(ProfileDeployment),
     /// A pre-authentication budget counter (`0xC01B`, [`budget`]).
     Budget(BudgetCounter),
+    /// A pruned terminal device authorization (`0xC01C`, [`super::auth_prune`]).
+    AuthorizationPruned(AuthorizationPruning),
 }
 
 /// One C1 audit record (`0xC00C` payload v2; SEAM-18 §3.7 C1, nv-stx3's rulings of 8 November 2026): its index in
@@ -1033,6 +1036,7 @@ impl Rec {
             Self::ImportOp(x) => Some((REC_IMPORT_OPERATION, serde_json::to_vec(x).ok()?)),
             Self::Profile(x) => Some((REC_PROFILE_DEPLOYMENT, serde_json::to_vec(x).ok()?)),
             Self::Budget(x) => Some((REC_BUDGET_COUNTER, serde_json::to_vec(x).ok()?)),
+            Self::AuthorizationPruned(x) => Some((REC_AUTHORIZATION_PRUNED, x.encode()?)),
         }
     }
 
@@ -1074,6 +1078,9 @@ impl Rec {
                 .map(Self::ImportOp),
             REC_PROFILE_DEPLOYMENT => serde_json::from_slice(payload).ok().map(Self::Profile),
             REC_BUDGET_COUNTER => serde_json::from_slice(payload).ok().map(Self::Budget),
+            REC_AUTHORIZATION_PRUNED => {
+                AuthorizationPruning::decode(payload).map(Self::AuthorizationPruned)
+            }
             _ => None,
         }
     }
@@ -1601,6 +1608,7 @@ impl Enrollment {
                 }
             }
             Rec::Budget(x) => budget::apply(&mut self.budget, x),
+            Rec::AuthorizationPruned(x) => x.apply(&mut self.authorizations),
             // insert only: a record, once written, is never replaced
             Rec::CoreBootstrap(x) => {
                 if !self

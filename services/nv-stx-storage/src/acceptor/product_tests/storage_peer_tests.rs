@@ -472,6 +472,15 @@ impl PeerServe for Probe {
         self.inner.serve(session, stream, env)
     }
 
+    fn event(
+        &self,
+        session: &mut PeerSession,
+        stream: u64,
+        ev: &nv_stx_rpc::proto::exec::StreamEvent,
+    ) -> crate::exec::peer_stage::PeerStep {
+        self.inner.event(session, stream, ev)
+    }
+
     fn end(&self, session: &mut PeerSession) {
         self.inner.end(session);
     }
@@ -542,6 +551,23 @@ fn acceptor(
             set,
             Arc::new(s2_target(STORAGE_NODE, rt)),
         )
+    });
+    let (a, addr, _) = acceptor_on(w, &w.storage_tls(&w.content()), at_now, None, peers);
+    (a, addr)
+}
+
+/// The storage peers an acceptor admits, and its C4 target.
+type AdmittedPeers = (
+    Vec<[u8; 16]>,
+    Arc<dyn crate::acceptor::storage_peer::PeerServe>,
+);
+
+/// Storage's `storage.rpc` acceptor (node `STORAGE_NODE`) admitting the given storage peers (its admitted set the same
+/// nodes) with `target` behind it (`None`: no storage peers given).
+fn acceptor_target(w: &World, peers: Option<AdmittedPeers>) -> (TcpAcceptor, std::net::SocketAddr) {
+    let peers = peers.map(|(a, target)| {
+        let set = Arc::new(PeerAdmittedSet::new(a.iter().copied().map(node)));
+        StoragePeers::new(a.into_iter().map(node).collect(), set, target)
     });
     let (a, addr, _) = acceptor_on(w, &w.storage_tls(&w.content()), at_now, None, peers);
     (a, addr)
@@ -1742,6 +1768,15 @@ impl PeerServe for Receipts {
         }
     }
 
+    fn event(
+        &self,
+        session: &mut PeerSession,
+        stream: u64,
+        ev: &nv_stx_rpc::proto::exec::StreamEvent,
+    ) -> crate::exec::peer_stage::PeerStep {
+        self.inner.event(session, stream, ev)
+    }
+
     fn end(&self, session: &mut PeerSession) {
         self.inner.end(session);
     }
@@ -1894,3 +1929,6 @@ fn s432_c4_idle_session_redials_without_breaker_failure() {
     drop((conn, control, acc));
     let _ = std::fs::remove_dir_all(&w.dir);
 }
+
+// S4.32 S2f round 2 (5): the PEER EVENT routing end to end through this acceptor
+mod event_routing_tests;
