@@ -291,9 +291,20 @@ pub(crate) struct MemTxn<'a> {
     gate: Option<nv_stx_metadata::scope_gate::ScopeGate>,
     /// (S5.8 slice 2) As `TikvTxn`'s: the joined audit scope and its own real gate, answering for the T2 audit families.
     audit: Option<(MetadataScope, nv_stx_metadata::scope_gate::ScopeGate)>,
+    /// (S4.18 T4-3a) As `TikvTxn`'s `Op::Staged`: verbatim `0x31` puts (`Some`) and deletes (`None`), applied at commit
+    /// after the typed writes, never re-encoded or re-revisioned.
+    staged: Vec<(Vec<u8>, Option<Vec<u8>>)>,
 }
 
 impl MemTxn<'_> {
+    /// (S4.18 T4-3a) The real gate for the raw staged path (every `RestoreStage` transaction has one, as `TikvTxn`'s;
+    /// any other ungated scope is refused, as the gate itself refuses it).
+    fn stage_gate(&mut self) -> Result<&mut nv_stx_metadata::scope_gate::ScopeGate, MdError> {
+        self.gate
+            .as_mut()
+            .ok_or_else(|| NvStxError::builder(md::MD_SCOPE_VIOLATION).build())
+    }
+
     /// (S5.8 slice 2) `TikvTxn::audit_lane`: a T2 audit family once a scope was joined.
     fn audit_lane<R: Record>(&self) -> bool {
         self.audit.is_some()
@@ -616,7 +627,7 @@ impl GuardedTxn for MemTxn<'_> {
                     .map(|(h, b)| (h.schema_version, b.as_slice())),
             }
         }))?;
-        let wrote = !self.writes.is_empty();
+        let wrote = !self.writes.is_empty() || !self.staged.is_empty();
         let mut rows = self.mem.rows.lock().unwrap();
         let mut staged = rows.clone();
         for w in self.writes {
@@ -638,6 +649,20 @@ impl GuardedTxn for MemTxn<'_> {
                 }
                 None => {
                     staged.remove(&w.key);
+                }
+            }
+        }
+        // (S4.18 T4-3a) the staged 0x31 writes, verbatim; an insert holds against the rows as they are at commit
+        for (key, value) in self.staged {
+            match value {
+                Some(bytes) => {
+                    if staged.contains_key(&key) {
+                        return Err(NvStxError::builder(md::MD_CONFLICT).build());
+                    }
+                    staged.insert(key, bytes);
+                }
+                None => {
+                    staged.remove(&key);
                 }
             }
         }
@@ -672,6 +697,55 @@ impl GuardedTxn for MemTxn<'_> {
 }
 
 impl sealed::Sealed for MemTxn<'_> {}
+
+impl crate::restore_stage::sealed::Sealed for MemTxn<'_> {}
+
+// (S4.18 T4-3a) TikvTxn's StagingTxn, in its order: the real gate and the value decode first, then the locked rows
+impl crate::restore_stage::StagingTxn for MemTxn<'_> {
+    async fn stage_insert(&mut self, rows: Vec<(Vec<u8>, Vec<u8>)>) -> Result<(), MdError> {
+        for (key, value) in &rows {
+            self.stage_gate()?.staged_write(key, true)?;
+            crate::restore_stage::check_staged_value(key, value)?;
+        }
+        for (key, value) in rows {
+            if self.mem.rows.lock().unwrap().contains_key(&key)
+                || self.staged.iter().any(|(k, _)| *k == key)
+            {
+                return Err(
+                    NvStxError::builder(nv_stx_errors::bak::BAK_REPOSITORY_INTEGRITY).build(),
+                );
+            }
+            if self.staged.len() + self.writes.len() >= 256 {
+                return Err(NvStxError::builder(md::MD_BOUND_EXCEEDED).build());
+            }
+            self.staged.push((key, Some(value)));
+        }
+        Ok(())
+    }
+
+    async fn staged_keys(&mut self, limit: u32) -> Result<Vec<Vec<u8>>, MdError> {
+        nv_stx_metadata::authority::check_scan_limit(limit)?;
+        let r = self.stage_gate()?.staged_range()?;
+        Ok(self
+            .mem
+            .visible()
+            .range(r.start..r.end)
+            .take(limit as usize)
+            .map(|(k, _)| k.clone())
+            .collect())
+    }
+
+    async fn stage_delete(&mut self, keys: Vec<Vec<u8>>) -> Result<(), MdError> {
+        for key in keys {
+            self.stage_gate()?.staged_write(&key, false)?;
+            if self.staged.len() + self.writes.len() >= 256 {
+                return Err(NvStxError::builder(md::MD_BOUND_EXCEEDED).build());
+            }
+            self.staged.push((key, None));
+        }
+        Ok(())
+    }
+}
 
 impl BucketAdminTxn for MemTxn<'_> {
     async fn content_page(
@@ -782,6 +856,8 @@ impl MetadataAuthority for Mem {
             || scope.purpose() == nv_stx_metadata::authority::ScopePurpose::BindingState
             // (S3.6 slice 1b) and so does a NamespaceCreate transaction
             || scope.purpose() == nv_stx_metadata::authority::ScopePurpose::NamespaceCreate
+            // (S4.18 T4-3a) and so does a RestoreStage transaction (its raw staged path is gated only there)
+            || scope.purpose() == nv_stx_metadata::authority::ScopePurpose::RestoreStage
         {
             Some(nv_stx_metadata::scope_gate::ScopeGate::new(scope)?)
         } else {
@@ -794,6 +870,7 @@ impl MetadataAuthority for Mem {
             start: crate::test_doubles::mem_tso(),
             gate,
             audit: None,
+            staged: Vec::new(),
         })
     }
 
