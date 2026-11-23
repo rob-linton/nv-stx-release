@@ -409,9 +409,9 @@ async fn attempt<T: GuardedTxn + Send>(
 }
 
 /// q193 (b): what a group transaction takes once for all its members instead of once per member: the bucket's usage
-/// shard (each member's freed bytes, freed together at the end, [`super::quota::free_group_in`]), the transaction's order stamp (one
-/// membership read) and the bucket's UnstampedDeleteMark (one write). `None` in a per-key DELETE: each step runs in
-/// place, as before.
+/// shard (each member's freed bytes, freed together at the end, [`super::quota::free_group_in`]), the transaction's
+/// order stamp (one membership read) and the bucket's UnstampedDeleteMark (one write). `None` in a per-key DELETE: each
+/// step runs in place, as before.
 #[derive(Debug, Default)]
 struct GroupAcc {
     /// Each member's freed version: (the member's own CommitId, the removed version's stored `commit_id`, its length).
@@ -1320,11 +1320,12 @@ pub fn may_group_delete(a: &DeleteRequest<'_>, b: &DeleteRequest<'_>) -> bool {
 /// q193 (b) (operator ruling, option (b); the S6.28 L1 precedent `publication::publish_group_in`): the key DELETEs
 /// `reqs` of one bucket in ONE metadata transaction, the bucket-wide locks taken once for all of them instead of once
 /// each: the BucketRecord and namespace fence read once, each distinct PolicyStripe of the members' keys locked once in
-/// stripe order (a provider bound), the bucket's usage shard 0 locked and written once ([`super::quota::free_group_in`]), the
-/// order stamp read once and the UnstampedDeleteMark written at most once. Each member runs its per-key attempt
-/// unchanged inside the transaction (its decision, guards, head and version locks, versioning result, outbox events and
-/// quota delta), and the commit writes every member's own marker (`GuardedTxn::commit_many`; SEAM-03 INV-MD-60 per
-/// member). The answer is per member, in `reqs` order ([`GroupDeleted`]):
+/// stripe order (a provider bound), the bucket's usage shard 0 locked and written once
+/// ([`super::quota::free_group_in`]), the order stamp read once and the UnstampedDeleteMark written at most once. Each
+/// member runs its per-key attempt unchanged inside the transaction (its decision, guards, head and version locks,
+/// versioning result, outbox events and quota delta), and the commit writes every member's own marker
+/// (`GuardedTxn::commit_many`; SEAM-03 INV-MD-60 per member). The answer is per member, in `reqs` order
+/// ([`GroupDeleted`]):
 /// - a member refused before any transaction, or refused on its own inside one (a guard, its decision, not found), is
 ///   decided with that refusal alone, and the rest are grouped again in a fresh transaction;
 /// - any conflict, store failure or refused write set ends the group with nothing committed, and every member left goes
@@ -1472,7 +1473,11 @@ async fn group_once<Md: MetadataAuthority>(
             Group::Ambiguous
         }
         Err(e) => {
-            tracing::debug!(code = %e.code(), members = live.len(), "DELETE group not committed; each member deletes per key");
+            tracing::debug!(
+                code = %e.code(),
+                members = live.len(),
+                "DELETE group not committed; each member deletes per key"
+            );
             Group::Failed
         }
     }
