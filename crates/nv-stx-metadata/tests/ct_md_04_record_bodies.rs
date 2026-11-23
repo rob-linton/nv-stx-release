@@ -917,3 +917,117 @@ fn s432_s5e3_stripe_coverage_is_writable_only_at_floor_5() {
         assert!(stripe_coverage_writable(floor), "ALLOW floor {floor}");
     }
 }
+
+/// S4.9 slice 1: the FingerprintIndex `0x21` body against its golden bytes (laid by hand in
+/// `schemas/records/md/fixtures/fingerprint-index/v1/two-candidates.hex`, no protobuf library), its refusals, the
+/// append-if-absent rule and its key (`0x21 ‖ security_domain ‖ 0x01 ‖ digest ‖ encoding_version`).
+#[test]
+fn fingerprint_index_golden_refusals_and_key() {
+    use nv_stx_metadata::authority::{FAMILY_FINGERPRINT_INDEX, FingerprintIndexKey};
+    use nv_stx_metadata::key::read_header;
+    use nv_stx_metadata::records::fingerprint_index::{
+        FINGERPRINT_INDEX_SCHEMA_ID, FingerprintCandidate, FingerprintIndexEntry,
+        MAX_FINGERPRINT_CANDIDATES,
+    };
+    use nv_stx_types::NamespaceScope;
+    use nv_stx_types::id::{NamespaceId, SecurityDomainId, TenantId};
+    let c = |b: u8, kv: u64| FingerprintCandidate {
+        record_id: vec![b; 16],
+        key_version: kv,
+    };
+    let two = FingerprintIndexEntry {
+        candidates: vec![c(0x52, 3), c(0x53, 4)],
+    };
+    use prost::Message as _;
+    let text = std::fs::read_to_string(
+        root().join("schemas/records/md/fixtures/fingerprint-index/v1/two-candidates.hex"),
+    )
+    .unwrap();
+    let text = text.trim();
+    let golden: Vec<u8> = (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+        .collect();
+    // ALLOW: the golden bytes decode to the entry and the entry encodes to them
+    assert_eq!(encode_body(&two).unwrap(), golden);
+    assert_eq!(decode_body::<FingerprintIndexEntry>(&golden).unwrap(), two);
+    assert_eq!(
+        <FingerprintIndexEntry as Record>::SCHEMA_ID,
+        FINGERPRINT_INDEX_SCHEMA_ID
+    );
+    assert_eq!(
+        <FingerprintIndexEntry as Body>::SCHEMA_ID,
+        FINGERPRINT_INDEX_SCHEMA_ID
+    );
+    assert_eq!(
+        <FingerprintIndexEntry as Record>::FAMILY,
+        FAMILY_FINGERPRINT_INDEX
+    );
+    // DENY: empty, nine candidates, a zero or short record ID, key version 0, a repeated record
+    let nine = FingerprintIndexEntry {
+        candidates: (1..=9).map(|b| c(b, 1)).collect(),
+    };
+    for bad in [
+        FingerprintIndexEntry { candidates: vec![] },
+        nine,
+        FingerprintIndexEntry {
+            candidates: vec![c(0, 1)],
+        },
+        FingerprintIndexEntry {
+            candidates: vec![FingerprintCandidate {
+                record_id: vec![0x52; 15],
+                key_version: 1,
+            }],
+        },
+        FingerprintIndexEntry {
+            candidates: vec![c(0x52, 0)],
+        },
+        FingerprintIndexEntry {
+            candidates: vec![c(0x52, 1), c(0x52, 2)],
+        },
+    ] {
+        assert!(encode_body(&bad).is_err(), "{bad:?}");
+        assert!(decode_body::<FingerprintIndexEntry>(&bad.encode_to_vec()).is_err());
+    }
+    // append-if-absent: a new record appends; the same record or a full entry writes nothing
+    let three = FingerprintIndexEntry::appended(Some(&two), c(0x54, 4)).unwrap();
+    assert_eq!(three.candidates.len(), 3);
+    assert!(FingerprintIndexEntry::appended(Some(&two), c(0x52, 9)).is_none());
+    let full = FingerprintIndexEntry {
+        candidates: (1..=8).map(|b| c(b, 1)).collect(),
+    };
+    assert_eq!(full.candidates.len(), MAX_FINGERPRINT_CANDIDATES);
+    assert!(FingerprintIndexEntry::appended(Some(&full), c(0x54, 1)).is_none());
+    assert_eq!(
+        FingerprintIndexEntry::appended(None, c(0x54, 1)).unwrap(),
+        FingerprintIndexEntry {
+            candidates: vec![c(0x54, 1)]
+        }
+    );
+    // the key
+    let ns = NamespaceScope {
+        tenant: TenantId::from_bytes([0x11; 16]).unwrap(),
+        namespace: NamespaceId::from_bytes([0x22; 16]).unwrap(),
+    };
+    let key = FingerprintIndexKey {
+        security_domain: SecurityDomainId::from_bytes([0x5D; 16]).unwrap(),
+        digest: [0xF0; 32],
+        encoding_version: 0x0601,
+    };
+    let k = key.encode_in(&ns).unwrap();
+    let (h, _) = read_header(&k).unwrap();
+    assert_eq!(h.record_family, FAMILY_FINGERPRINT_INDEX);
+    let mut want = vec![0x5D; 16];
+    want.push(0x01);
+    want.extend_from_slice(&[0xF0; 32]);
+    want.extend_from_slice(&[0x06, 0x01]);
+    assert!(k.ends_with(&want), "{k:02x?}");
+    assert!(
+        FingerprintIndexKey {
+            encoding_version: 0,
+            ..key
+        }
+        .encode_in(&ns)
+        .is_err()
+    );
+}

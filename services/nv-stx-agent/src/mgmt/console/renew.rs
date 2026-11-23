@@ -162,6 +162,21 @@ pub(crate) fn check_renewed(
     Ok(next)
 }
 
+/// What [`RenewStore::console_revoked`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConsoleRevoked {
+    /// The binding is now `revoked` at the session's generation (journalled).
+    Revoked,
+    /// The binding is not `active` (revoked, removed, pending, transferring or gone): nothing journalled; the channel
+    /// has nothing to dial.
+    NotActive,
+    /// The session's generation is not the binding's current one: nothing journalled; the channel backs off.
+    OtherGeneration,
+    /// The journal, the key store or the encoder failed: nothing is known to be journalled; the channel backs off and
+    /// the next refusal retries.
+    Unavailable,
+}
+
 /// What the channel task needs from the host for renewal: the journal (to re-read the binding and journal the update),
 /// the key store (`MK`'s SPKI) and the card's wall clock. It holds no reference to the [`super::ConsoleHost`].
 pub(crate) struct RenewStore {
@@ -208,6 +223,99 @@ impl RenewStore {
             .binding(binding_id)
             .filter(|b| b.state == BindingState::Active && b.channel_enabled)?;
         channel_target(b, node, next_seq(journal.frames()).saturating_sub(1))
+    }
+
+    /// `con.binding.console_revoked` (S5.16 task 5; SEAM-23 §3.6.2 (0.5)): the card's one handler of a console-initiated
+    /// revocation, called by the channel task on `SESSION_ERROR(CON_CREDENTIAL_REVOKED)` or a channel open refused with
+    /// `CON_CREDENTIAL_REVOKED`, both received from a server that passed the `console-pin` check. It acts only on
+    /// `binding_id`, the binding the session was opened for (HELLO key 6), only while that binding is `active` and
+    /// `session` (the session's `credential_generation`) is its current one. Then, in one teardown-class batch (SEAM-13
+    /// §3.3 item 8), the `0x8021` moves to `revoked` with key 21 = `session` (never a value from the message; every other
+    /// key kept) with its J1 `con.binding.revoked` (action 13, the system agent as the actor).
+    ///
+    /// A `transferring` binding is not revoked here: that exit must cancel the pending transfer claim in the same batch
+    /// (SEAM-23 §3.5.2), and the card has no transfer writer yet (no channel runs for such a binding either).
+    pub(crate) fn console_revoked(
+        &self,
+        binding_id: ConsoleBindingId,
+        session: NonZeroU64,
+    ) -> ConsoleRevoked {
+        let Ok(mut journal) = self.journal.lock() else {
+            return ConsoleRevoked::Unavailable;
+        };
+        let Ok(folded) = fold(journal.frames()) else {
+            return ConsoleRevoked::Unavailable;
+        };
+        let Some(b) = folded.binding(binding_id) else {
+            return ConsoleRevoked::NotActive;
+        };
+        let Some(e) = b
+            .established
+            .as_ref()
+            .filter(|_| b.state == BindingState::Active)
+        else {
+            tracing::warn!(
+                binding_id = %binding_id.to_text(),
+                state = b.state.name(),
+                "nvcc/1 console revocation: the binding is not active; nothing is journalled"
+            );
+            return ConsoleRevoked::NotActive;
+        };
+        if e.credential_generation != session.get() {
+            // (SEAM-23 §3.6.2) a notice for another generation of the binding (the renewal overlap) writes nothing; the
+            // reconnect at the current generation is refused and acts
+            tracing::warn!(
+                binding_id = %binding_id.to_text(),
+                session_credential_generation = session.get(),
+                current_credential_generation = e.credential_generation,
+                "nvcc/1 console revocation of another credential generation; nothing is journalled"
+            );
+            return ConsoleRevoked::OtherGeneration;
+        }
+        let Some(node) = journal.node_id() else {
+            return ConsoleRevoked::Unavailable;
+        };
+        let Some(at) = crate::mgmt::claim_audit::unix_ns(self.now_unix_ms()) else {
+            return ConsoleRevoked::Unavailable;
+        };
+        let revoked = ConsoleBinding {
+            state: BindingState::Revoked,
+            revoked_credential_floor: Some(session.get()),
+            reservation: None,
+            ..b.clone()
+        };
+        let Ok(bytes) = binding::encode_binding(&revoked) else {
+            tracing::error!("nvcc/1 console revocation: the revoked binding does not encode");
+            return ConsoleRevoked::Unavailable;
+        };
+        let Ok(audit) = crate::mgmt::console_audit::revoked_record(
+            node,
+            at,
+            *binding_id.as_bytes(),
+            crate::mgmt::console_audit::RevokedBy::Console,
+        ) else {
+            tracing::error!("nvcc/1 console revocation: no audit record; nothing is journalled");
+            return ConsoleRevoked::Unavailable;
+        };
+        // (SEAM-13 §3.3 item 8) con.binding.console_revoked maps to Teardown, so it passes both audit floors
+        if let Err(e) =
+            journal.append_teardown(&[(BINDING_RECORD_TYPE, PAYLOAD_VERSION, bytes), audit])
+        {
+            tracing::error!(
+                binding_id = %binding_id.to_text(),
+                error = %e,
+                "nvcc/1 console revocation: the batch was not journalled"
+            );
+            return ConsoleRevoked::Unavailable;
+        }
+        tracing::warn!(
+            binding_id = %binding_id.to_text(),
+            binding_generation = b.binding_generation,
+            credential_generation = session.get(),
+            "nvcc/1 the console revoked the credential: the binding is revoked; the channel stops until a local \
+             re-authorization or unregister"
+        );
+        ConsoleRevoked::Revoked
     }
 
     /// Installs the renewal `r` of `binding_id` from credential generation `old` (module doc): the new generation once

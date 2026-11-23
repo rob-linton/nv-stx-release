@@ -43,6 +43,7 @@ use nv_stx_format::crc32c::crc32c_combine;
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_kernel::resources::admission::{QuotaCommit, QuotaMode};
 use nv_stx_locks::time::MonotonicClock;
+use nv_stx_object_io::pipeline::dedup::{Fingerprint, RecordFingerprinter, ReuseLookup};
 use nv_stx_object_io::pipeline::engine::{EngineLimits, PutCondition, PutMetadata, PutRequest};
 use nv_stx_object_io::pipeline::lease_guard::{LeaseGuard, PublicationTiming};
 use nv_stx_object_io::pipeline::multipart::{
@@ -103,6 +104,29 @@ pub(crate) trait Publish {
     fn phase_points(&self, key: &nv_stx_types::name::ObjectKey) -> PhaseSet {
         let _ = key;
         PhaseSet::EMPTY
+    }
+    /// S4.9 slice 1: the reuse lookup of a dedup bucket's PUT over this port's metadata store, `store` and the node's
+    /// READ scopes `read` (`MdPublisher`: object-io's `MdReuse`). A port without a metadata store has none, and its
+    /// dedup PUT is refused `ERR_FEATURE_NOT_INSTALLED` before any byte (`route_put`'s `dedup_session`).
+    ///
+    /// # Errors
+    /// A context the metadata scope refuses.
+    fn reuse_lookup<'a, St: EncodedStore>(
+        &'a self,
+        ctx: &RequestContext,
+        store: &'a St,
+        read: Vec<StoreScope>,
+        now_ns: i64,
+    ) -> Result<Option<Box<dyn ReuseLookup + 'a>>, NvStxError> {
+        let _ = (ctx, store, read, now_ns);
+        Ok(None)
+    }
+    /// S4.9 slice 1: after a dedup PUT's publication committed, its fresh records join their fingerprints'
+    /// FingerprintIndex entries (best effort: a miss costs a future dedup only, never the PUT). Answers how many
+    /// entries it wrote; a port without a metadata store writes none.
+    async fn index_fresh(&self, ctx: &RequestContext, fresh: &[(RecordId, Fingerprint)]) -> usize {
+        let _ = (ctx, fresh);
+        0
     }
     /// PILOT multipart: an UploadPart's commit in place of the publication
     /// (`nv_stx_object_io::pipeline::multipart::commit_part`). A port without it refuses every part.
@@ -792,6 +816,19 @@ struct PartBinding {
 }
 
 /// One admitted PUT or UploadPart (D9-3 plan §7.1). Not `Clone`: one admission, one execution.
+/// S4.9 slice 1: what a dedup bucket's whole PUT begins its session with (`route_put`'s `dedup_session`): the node's
+/// keyed fingerprinter and the reuse lookup over the metadata store and the node's READ scopes.
+pub(crate) struct DedupBegin<'s> {
+    pub(crate) fingerprinter: Arc<dyn RecordFingerprinter>,
+    pub(crate) lookup: Box<dyn ReuseLookup + 's>,
+}
+
+impl core::fmt::Debug for DedupBegin<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DedupBegin").finish_non_exhaustive()
+    }
+}
+
 pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
     ctx: Arc<RequestContext>,
     req: PutRequest,
@@ -946,7 +983,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         at: Instant,
     ) -> Result<Self, PutRefused> {
         Self::accept_with(
-            session, admitted, store, scope, peer, timeouts, limits, entropy, at, None, None,
+            session, admitted, store, scope, peer, timeouts, limits, entropy, at, None, None, None,
         )
     }
 
@@ -957,9 +994,12 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
     /// S4.8 task 3: `codec` is `Some` exactly for a whole PUT into a compressed bucket of a `provider-cp-010` build,
     /// whose session then compresses every record (`PutSession::begin_compressed`, never inline).
     ///
+    /// S4.9 slice 1: `dedup` is `Some` exactly for a whole PUT into a dedup bucket of a `provider-cp-009` build, whose
+    /// session then fingerprints every record and reuses a pinned identical one (`PutSession::begin_deduped`).
+    ///
     /// # Errors
-    /// As [`Self::accept`]; a sealer or a codec for an UploadPart, or both together, is refused (`ERR_UNSUPPORTED`)
-    /// before anything is written.
+    /// As [`Self::accept`]; a sealer or a codec for an UploadPart, or both together, or dedup with either or with a
+    /// part, is refused (`ERR_UNSUPPORTED`) before anything is written.
     #[allow(clippy::too_many_arguments, reason = "the stream's inputs, one each")]
     pub(crate) fn accept_with(
         session: &ExecSession,
@@ -973,6 +1013,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         at: Instant,
         sealer: Option<Box<dyn RecordSealer + 's>>,
         codec: Option<std::sync::Arc<dyn nv_stx_object_io::pipeline::codec::RecordCodec>>,
+        dedup: Option<DedupBegin<'s>>,
     ) -> Result<Self, PutRefused> {
         let (generation, declared_len, part, metadata, expected_head, if_none_match_any) =
             match &admitted.target {
@@ -1081,6 +1122,23 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         // B4: a whole PUT of at most 128 KiB carries its body inline in its version (no record write, no fdatasync:
         // it is durable with the publication's commit); a part is always written as records
         let mut ingest = match (sealer, codec) {
+            // S4.9 slice 1: dedup with encryption, compression or a part is not served (slice 2's and later)
+            _ if dedup.is_some() && part.is_some() => Err(code(err::ERR_UNSUPPORTED)),
+            (Some(_), _) | (_, Some(_)) if dedup.is_some() => Err(code(err::ERR_UNSUPPORTED)),
+            // SEAM-05 INV-IO-09: a dedup bucket's records are fingerprinted, and an identical pinned record reused
+            (None, None) if dedup.is_some() => match dedup {
+                Some(d) => PutSession::begin_deduped(
+                    &ctx,
+                    store,
+                    scope,
+                    &req,
+                    limits,
+                    lease,
+                    d.fingerprinter,
+                    d.lookup,
+                ),
+                None => Err(code(err::ERR_INTERNAL)),
+            },
             // S4.8 task 3: compression with encryption, and a compressed part, are not served
             (Some(_), Some(_)) => Err(code(err::ERR_UNSUPPORTED)),
             (None, Some(_)) if part.is_some() => Err(code(err::ERR_UNSUPPORTED)),
@@ -2599,6 +2657,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 release: None,
                 held_marker: false,
                 coverage: None,
+                dedup: None,
             };
             let req = PartCommitRequest {
                 leaves: &leaves,
@@ -2759,6 +2818,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             held_marker: false,
             // S4.32 S5e part 3: field 16 is set only by an erasure-coded PUT's W6 step (`exec::ec::w6_pieces`), below
             coverage: None,
+            // S4.9 slice 1: a dedup PUT's reused records and fresh self-pins (`None` for every other PUT)
+            dedup: ready.dedup(),
         };
         // io.w5.after_validate (SEAM-05 §3.29): the candidate validated and its receipts collected, the publication
         // transaction (and any chunk staging) not opened
@@ -2794,6 +2855,18 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         }
         match published {
             Ok(o) if o.commit_id == self.commit_id && o.generation == self.req.generation => {
+                // S4.9 slice 1: the fresh records join the FingerprintIndex after the commit, best effort (a miss or a
+                // lost race costs a future dedup only, never this PUT)
+                if let Some(rows) = self.ready.as_ref().and_then(PutReady::dedup)
+                    && !rows.fresh.is_empty()
+                {
+                    let indexed = publisher.index_fresh(&self.ctx, &rows.fresh).await;
+                    tracing::debug!(
+                        fresh = rows.fresh.len(),
+                        indexed,
+                        "exec put: a dedup PUT's fresh records indexed"
+                    );
+                }
                 // WP-D0-11 (e): the Completed names the publication's T1 audit record (MVP §12 L854)
                 let audit = o
                     .audit

@@ -35,7 +35,7 @@ use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use nv_stx_auth::AuthError;
 use nv_stx_auth::local::{
     AccountKey, Attempt, AttemptLimiter, LocalAccountAuthenticator, LocalCredentialStore,
-    LoginChannel, LoginName, MECHANISM_LOCAL, PasswordPolicy, SecretBytes,
+    LoginChannel, LoginName, MECHANISM_LOCAL, PasswordPolicy, SecretBytes, permit_deadline,
 };
 use nv_stx_auth::realm::Audience;
 use nv_stx_auth::session::{
@@ -216,6 +216,12 @@ impl Console {
         &self.store
     }
 
+    /// Argon2id computations the console's authenticator started (tests: none for a refused-in-time sign-in).
+    #[cfg(test)]
+    pub(crate) fn hash_computed(&self) -> u64 {
+        self.auth.hash_stats().computed
+    }
+
     /// The session of access token `token`, verified as the router verifies a bearer (for tests that drive a handler
     /// past the route's action gate, to reach a check inside it).
     #[cfg(test)]
@@ -356,11 +362,17 @@ impl Console {
     }
 
     /// Verifies `secret` for `login` from `source` (SEAM-14 §3.5.1 order). Blocking: one Argon2id computation.
+    ///
+    /// The wait for a hash permit ends at `permit_by`, [`permit_deadline`] of the connection's own deadline (its accept
+    /// instant plus [`REQUEST_DEADLINE`], set in [`serve`] or the local socket's loop before any byte is read); no
+    /// header, body field or other client input reaches it. Not served by then, the attempt is the authenticator's
+    /// deadline refusal (`AUZ_DEPENDENCY_UNAVAILABLE`, 503), answered before the connection's deadline.
     fn login(
         &self,
         login: &LoginName,
         secret: &SecretBytes,
         source: &[u8],
+        permit_by: Instant,
     ) -> Result<nv_stx_auth::local::LocalVerified, AuthError> {
         let realm = self.store.identity().realm;
         // SEAM-14 INV-AUZ-41: the throttle key is exactly the account verified
@@ -371,9 +383,15 @@ impl Console {
             login: login.as_str(),
         };
         let attempt = Attempt::account(key, source, LoginChannel::Remote)?;
-        let outcome = self
-            .auth
-            .login(&self.limiter, &attempt, realm, login, secret, &Instant::now);
+        let outcome = self.auth.login_by(
+            &self.limiter,
+            &attempt,
+            realm,
+            login,
+            secret,
+            &Instant::now,
+            permit_by,
+        );
         for e in &outcome.audit {
             // the refused attempt itself is recorded by `login_refused` (mgt.session.login_throttled on C1)
             tracing::warn!(event = ?e, "console login throttle entered backoff");
@@ -679,7 +697,11 @@ pub(crate) async fn serve(listener: TcpListener, acceptor: TlsAcceptor, console:
                 return;
             }
             let _permit = permit;
-            let _ = tokio::time::timeout_at(deadline, respond(&mut tls, peer, &console)).await;
+            let _ = tokio::time::timeout_at(
+                deadline,
+                respond(&mut tls, peer, &console, deadline.into_std()),
+            )
+            .await;
         });
     }
 }
@@ -689,15 +711,22 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
     s: &mut S,
     peer: SocketAddr,
     console: &Arc<Console>,
+    deadline: Instant,
 ) {
-    respond_from(s, source_key(peer), console).await;
+    respond_from(s, source_key(peer), console, deadline).await;
 }
 
 /// Answers one HTTP/1.1 request on `s` whose throttle source key is `source` (an address's, or `console.pdk.local`'s).
+///
+/// `deadline` is the connection's own deadline, the instant the caller drops it (accept plus [`REQUEST_DEADLINE`]),
+/// fixed before any byte of the request is read: a password check's hash-permit wait ends [`permit_deadline`] of it,
+/// so the answer (a verify result or the 503 deadline refusal) is written before the connection is dropped. Nothing
+/// the client sends moves it.
 pub(crate) async fn respond_from<S: AsyncRead + AsyncWrite + Unpin>(
     s: &mut S,
     source: Vec<u8>,
     console: &Arc<Console>,
+    deadline: Instant,
 ) {
     // one RequestId per request: every problem document's `request_id` and every C1 record its handler builds
     let Ok(rq) = RequestId::generate(&mut entropy()) else {
@@ -706,7 +735,14 @@ pub(crate) async fn respond_from<S: AsyncRead + AsyncWrite + Unpin>(
     };
     let scope = audit::RequestScope::new(rq);
     let answer = match read_head(s).await {
-        Ok(head) => audit::scoped(Arc::clone(&scope), route(s, head, source, console)).await,
+        Ok(head) => {
+            let permit_by = permit_deadline(deadline);
+            audit::scoped(
+                Arc::clone(&scope),
+                route(s, head, source, console, permit_by),
+            )
+            .await
+        }
         Err(a) => a,
     };
     if let Some(bytes) = render(answer, &scope) {
@@ -803,11 +839,12 @@ async fn route<S: AsyncRead + Unpin>(
     head: Head,
     source: Vec<u8>,
     console: &Arc<Console>,
+    permit_by: Instant,
 ) -> Answer {
     // SEAM-17 OD-MGT-27: the authentication entry point is the only route served without a session
     if head.method == "POST" && head.target == SESSIONS_PATH {
         return match read_body(s, &head).await {
-            Ok(body) => login(&body, source, console).await,
+            Ok(body) => login(&body, source, console, permit_by).await,
             Err(a) => a,
         };
     }
@@ -1062,7 +1099,7 @@ async fn route<S: AsyncRead + Unpin>(
         }
         ("DELETE", CURRENT_SESSION_PATH) => logout(&session, console).await,
         ("POST", LOGIN_CREDENTIALS_PATH) => {
-            change_password(&body, &session, source.clone(), console).await
+            change_password(&body, &session, source.clone(), console, permit_by).await
         }
         // A console session (the SEAM-23 §3.4.3 and §3.15.1 routes), past the action gate above
         // the collection: `?user_code=…` or `?state=pending`; no query is a malformed list request
@@ -1416,7 +1453,10 @@ fn bearer(head: &Head, console: &Console) -> Result<VerifiedSession, ErrorCode> 
         })
 }
 
-async fn login(body: &[u8], source: Vec<u8>, console: &Arc<Console>) -> Answer {
+/// `POST /v1/auth/sessions`. `permit_by` is the connection's permit deadline (see [`Console::login`]): a sign-in still
+/// waiting for a hash permit then is answered 503 `AUZ_DEPENDENCY_UNAVAILABLE` (SEAM-20 retry `backoff`), the same
+/// answer for every account and password and for a name that cannot exist, with nothing computed, counted or audited.
+async fn login(body: &[u8], source: Vec<u8>, console: &Arc<Console>, permit_by: Instant) -> Answer {
     let malformed = || Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
     // one JSON object (serde would also take the array form of a struct)
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
@@ -1431,6 +1471,10 @@ async fn login(body: &[u8], source: Vec<u8>, console: &Arc<Console>) -> Answer {
     if req.mechanism != MECHANISM_LOCAL {
         return malformed();
     }
+    // SEAM-14 INV-AUZ-41: out of time, a name that cannot exist answers as every other name does
+    if Instant::now() >= permit_by {
+        return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None);
+    }
     // SEAM-14 INV-AUZ-41: a name that cannot exist is the same failure as an unknown one
     let Ok(name) = LoginName::new(&req.username) else {
         return Answer::Problem(auz::AUZ_LOGIN_FAILED, None);
@@ -1439,7 +1483,7 @@ async fn login(body: &[u8], source: Vec<u8>, console: &Arc<Console>) -> Answer {
     let c = Arc::clone(console);
     let from = source.clone();
     let verified = tokio::task::spawn_blocking(move || {
-        c.login(&name, &secret, &source).map(|v| {
+        c.login(&name, &secret, &source, permit_by).map(|v| {
             let r = c.issue(&v, &name);
             (v, r)
         })
@@ -1527,11 +1571,15 @@ async fn logout(v: &VerifiedSession, console: &Arc<Console>) -> Answer {
 /// - The new verifier, the generation advance (every session of the principal ends, this one included), `must_change`
 ///   cleared and the C1 `mgt.credential.rotated` record are one durable batch before the 204; a failed batch answers no
 ///   2xx and changes nothing. The caller signs in again with the new password.
+///
+/// The current password's hash-permit wait ends at `permit_by`, the connection's permit deadline (see
+/// [`Console::login`]); not served by then, the answer is 503 `AUZ_DEPENDENCY_UNAVAILABLE`, nothing changed or counted.
 async fn change_password(
     body: &[u8],
     v: &VerifiedSession,
     source: Vec<u8>,
     console: &Arc<Console>,
+    permit_by: Instant,
 ) -> Answer {
     let malformed = || Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
@@ -1554,7 +1602,7 @@ async fn change_password(
             principal: *principal.as_bytes(),
             session: *session.as_bytes(),
         };
-        match c.login(&login, &current, &source) {
+        match c.login(&login, &current, &source, permit_by) {
             Ok(x) if x.principal_id == principal && x.generation == generation => {}
             Ok(_) => return Answer::Problem(auz::AUZ_DENIED, None),
             // a refused current password is a credential-guessing signal from a live session: recorded through the

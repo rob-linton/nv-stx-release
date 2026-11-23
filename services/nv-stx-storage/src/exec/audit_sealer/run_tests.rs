@@ -146,6 +146,47 @@ fn ctx_full(
     compression: Selection<nv_stx_types::profile::CodecSelection>,
     access: AccessClass,
 ) -> Arc<RequestContext> {
+    ctx_bucket(
+        scope,
+        tid(BUCKET),
+        encryption,
+        storage_format,
+        compression,
+        Selection::None,
+        access,
+    )
+}
+
+/// (S4.9 slice 1) A write context of `bucket` in `scope` selecting `dedup` (with `compression` and `encryption`): the
+/// dedup e2e tests' PUTs and GETs, one bucket or two.
+pub(crate) fn ctx_for_dedup(
+    scope: NamespaceScope,
+    bucket: BucketId,
+    encryption: BucketEncryptionSummary,
+    compression: Selection<nv_stx_types::profile::CodecSelection>,
+    dedup: Selection<nv_stx_types::profile::DedupSelection>,
+) -> Arc<RequestContext> {
+    ctx_bucket(
+        scope,
+        bucket,
+        encryption,
+        1,
+        compression,
+        dedup,
+        AccessClass::Write,
+    )
+}
+
+#[allow(clippy::too_many_arguments, reason = "the context's inputs, one each")]
+fn ctx_bucket(
+    scope: NamespaceScope,
+    bucket: BucketId,
+    encryption: BucketEncryptionSummary,
+    storage_format: u16,
+    compression: Selection<nv_stx_types::profile::CodecSelection>,
+    deduplication: Selection<nv_stx_types::profile::DedupSelection>,
+    access: AccessClass,
+) -> Arc<RequestContext> {
     let ns = || scope;
     let issuer = ServiceInstanceRef {
         node: tid(0x1E),
@@ -190,15 +231,12 @@ fn ctx_full(
         operation: OperationCode(21),
         access,
         bucket: Some(OwnedBucket {
-            scope: BucketScope {
-                ns: ns(),
-                bucket: tid(BUCKET),
-            },
+            scope: BucketScope { ns: ns(), bucket },
             context: BucketContext {
-                bucket: tid(BUCKET),
+                bucket,
                 bucket_generation: BucketGeneration::new(1).unwrap(),
                 pipeline_generation: PipelineGeneration::new(1).unwrap(),
-                deduplication: Selection::None,
+                deduplication,
                 compression,
                 encryption,
             },
@@ -768,6 +806,36 @@ impl GuardedTxn for MemTxn<'_> {
                         R::Key::decode_under(&self.scope, k)?,
                         Versioned {
                             record: R::decode_body(body, R::SCHEMA_VERSION)?,
+                            revision: *revision,
+                        },
+                    ))
+                })
+                .collect::<Result<Vec<_>, MdError>>()
+        })();
+        async move { got }
+    }
+    /// (S4.9 slice 1) As CP-019: the record's own RecordPin `0x23` prefix, read from the committed rows (the latest
+    /// state this double has, so at or above any lock), bounded by the trait's limit rule.
+    fn record_pins_locked(
+        &mut self,
+        record: nv_stx_types::id::RecordId,
+        limit: u32,
+    ) -> impl Future<
+        Output = Result<ScanRows<nv_stx_metadata::records::record_directory::RecordPin>, MdError>,
+    > + Send {
+        use nv_stx_metadata::records::record_directory::RecordPin;
+        let got = (|| {
+            nv_stx_metadata::authority::check_record_pin_limit(limit)?;
+            let r = nv_stx_metadata::authority::record_pin_range(&self.scope, record)?;
+            self.gate.scan_range::<RecordPin>(&r)?;
+            let rows = self.mem.rows.lock().unwrap();
+            rows.range(r.start..r.end)
+                .take(usize::try_from(limit).unwrap())
+                .map(|(k, (revision, body))| {
+                    Ok((
+                        nv_stx_metadata::authority::RecordPinKey::decode_under(&self.scope, k)?,
+                        Versioned {
+                            record: RecordPin::decode_body(body, RecordPin::SCHEMA_VERSION)?,
                             revision: *revision,
                         },
                     ))

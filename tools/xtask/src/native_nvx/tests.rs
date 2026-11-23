@@ -34,7 +34,7 @@ fn pins() -> Vec<u8> {
 
 /// A minimal ELF64 LE shared object for `machine` with `soname`, a `DT_VERNEED` on libc.so.6 naming `glibc`, and
 /// `tail` appended inside the loaded bytes.
-fn stub_lib(machine: u16, soname: Option<&str>, glibc: &[&str], tail: &[u8]) -> Vec<u8> {
+pub(crate) fn stub_lib(machine: u16, soname: Option<&str>, glibc: &[&str], tail: &[u8]) -> Vec<u8> {
     let mut b = vec![0u8; 64 + 2 * 56];
     b[..4].copy_from_slice(b"\x7fELF");
     b[4] = 2;

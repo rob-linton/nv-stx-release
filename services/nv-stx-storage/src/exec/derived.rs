@@ -1550,6 +1550,7 @@ impl<G: GuardStandIns + Send + Sync + 'static> DerivedSink<G> {
             release: None,
             held_marker: false,
             coverage: None,
+            dedup: None,
         };
         let publisher = MdPublisher(
             self.meta.authority(),

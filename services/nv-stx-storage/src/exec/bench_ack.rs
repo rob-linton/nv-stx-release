@@ -4545,6 +4545,8 @@ pub(crate) fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishR
         // S6.23 MAJOR-B: set by a restart replay's publication only (`publish_replayed`)
         held_marker: false,
         coverage: None,
+        // S4.9 slice 1: a dedup bucket's PUT is never answered early (`one_sync_transforms`), so none is published here
+        dedup: None,
     }
 }
 

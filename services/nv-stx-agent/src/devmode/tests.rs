@@ -1851,7 +1851,7 @@ fn tclk_a2_an_unreadable_launch_record_is_pending_and_refused() {
 /// DENY (a2, pilot review HIGH): a bed build always counts as the storage role, so `test_clock_frontiers_discarded`
 /// never takes the agent-only shortcut there. Bed storage is started outside the helper (no RoleActivation record), and
 /// the bed is the only build whose CP-019 accepts a test-clock frontier. A product build derives the role from the
-/// storage launcher only. Pinned in `lifecycle/serve.rs` with comments and whitespace removed: the derivation runs in
+/// storage account at the agent's start only (q192 G3: the launcher itself is built on every card). Pinned in `lifecycle/serve.rs` with comments and whitespace removed: the derivation runs in
 /// the process start, which a unit test cannot drive.
 #[test]
 fn tclk_a2_a_bed_build_always_counts_as_the_storage_role() {
@@ -1864,6 +1864,6 @@ fn tclk_a2_a_bed_build_always_counts_as_the_storage_role() {
         .collect();
     let pin = "#[cfg(feature=\"bed-probe-root\")]letbed_storage=true;\
                #[cfg(not(feature=\"bed-probe-root\"))]letbed_storage=false;\
-               letstorage_role=storage_launcher.is_some()||bed_storage;";
+               letstorage_role=storage_account||bed_storage;";
     assert_eq!(src.matches(pin).count(), 1, "the storage-role derivation");
 }

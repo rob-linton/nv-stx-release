@@ -496,6 +496,7 @@ fn t21e2b_an_encrypted_profile_and_a_bucket_profile_row_open_and_the_ticket_reco
         defaults: Some(NamespaceDefaults {
             encryption,
             compression: None,
+            dedup: None,
         }),
         metadata_value_protection: None,
     };
@@ -652,6 +653,7 @@ fn t21e2b_the_snapshot_carries_0xc0_and_0xc1_rows_verbatim_and_reads_known_capab
         defaults: Some(NamespaceDefaults {
             encryption: Some(selected()),
             compression: None,
+            dedup: None,
         }),
         metadata_value_protection: None,
     };
