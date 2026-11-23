@@ -42,6 +42,7 @@ use nv_stx_config::provider_run;
 use nv_stx_types::artifact::ArtifactDigest;
 use nv_stx_types::generation::DevelopmentEpoch;
 use nv_stx_types::id::{NodeId, OperationId};
+use nv_stx_types::topology::ServiceRole;
 
 use super::listener::OsEntropy;
 use super::providers::{AUTHN_REF, CP020, CP023, ProviderSpec, SupervisorConfig};
@@ -95,6 +96,36 @@ pub(crate) fn install_unit_action(dropins: &PresetDropins, service: &str) -> Opt
     let dropin = dropins.get(service)?.clone();
     let unit = service.parse().ok()?;
     Some(HelperAction::InstallUnit { unit, dropin })
+}
+
+/// The `install_unit` request of `role`'s unit preset drop-in (S4.27 PR-2; SEAM-19 §3.5, §3.8 "Render outputs" (1)):
+/// the admitted preset's row of `nv-stx-kms.service`, `nv-stx-storage.service` or `nv-stx-lb.service`, sent before the
+/// role's start or restart, which is asked for only after the helper executed it.
+///
+/// # Errors
+/// `role` is not one of those three, or the admitted preset has no row for its unit (`DEP_PRESET_UNFIT`): the role is
+/// not started (the text names why).
+pub(crate) fn role_preset_request(
+    role: ServiceRole,
+    dropins: &PresetDropins,
+) -> Result<HelperAction, String> {
+    let unit = match role {
+        ServiceRole::Kms => super::kms_launch::KMS_UNIT,
+        ServiceRole::Storage => super::storage_launch::STORAGE_UNIT,
+        ServiceRole::Lb => super::lb_launch::LB_UNIT,
+        other => {
+            return Err(format!(
+                "role {other:?} has no role unit whose preset drop-in the agent asks for"
+            ));
+        }
+    };
+    // SEAM-19 INV-DEP-27: a role runs only inside its preset row's budget; a preset without the row starts nothing
+    install_unit_action(dropins, unit).ok_or_else(|| {
+        format!(
+            "{}: the admitted preset has no budget row for {unit}, so the role is not started without its limits",
+            nv_stx_errors::dep::DEP_PRESET_UNFIT
+        )
+    })
 }
 
 impl Producer {

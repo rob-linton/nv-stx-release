@@ -29,7 +29,8 @@
     "import_id": { "type": "string", "pattern": "^im_[0-9a-hjkmnp-tv-z]{26}$" },
     "user_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" },
     "credential_id": { "type": "string", "pattern": "^cr_[0-9a-hjkmnp-tv-z]{26}$" },
-    "key_id": { "type": "string", "pattern": "^ky_[0-9a-hjkmnp-tv-z]{26}$" }
+    "key_id": { "type": "string", "pattern": "^ky_[0-9a-hjkmnp-tv-z]{26}$" },
+    "webhook_file_name": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$" }
   },
   "routes": [
     {
@@ -415,6 +416,32 @@
         "summary": "Validate a candidate desired configuration document for this node, with no side effects (SEAM-17 §3.22; S1.6 task 5): nothing is journalled, audited or written, and If-Match and Idempotency-Key are not read. The candidate is the body POST /v1/system/config/apply takes, checked by apply's own document check. Guard order: an unrestricted node.admin session (401, 403), no query (422), the body at most 61440 bytes (413), the applied document (503 when its 0x8081 history is unreadable), then the document: an invalid one is exactly apply's answer for it (a §3.22 section other than services is 501 ERR_FEATURE_PLANNED naming it; an ill-formed or secret-looking field is 422 MGT_FIELD_INVALID naming its fixed path, never its value; canonical bytes over 61440 are ERR_LIMIT_EXCEEDED). A valid one answers the current desired generation (\"0\" before the first apply) and its redacted diff against the applied document: each changed field's dotted path (services.<role>.values[.<key>...]) and whether it is added, removed or changed, sorted by path, at most 256 entries (truncated true past that), never a value",
         "success": { "status": 200, "description": "The candidate is valid: the current generation and its redacted diff against the applied document" },
         "problems": [401, 403, 413, 422, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "system.config.webhook_files.put",
+      "method": "PUT",
+      "path_template": "/v1/system/config/webhook-files/{webhook_file_name}",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.config.webhook_files.put" },
+      "roles": ["node.admin"],
+      "body": { "kind": "json", "max_bytes": 98304 },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B24",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 162,
+      "request_schema": "WebhookFilePut",
+      "response_schema": "WebhookFileDelivered",
+      "openapi": {
+        "summary": "Deliver one of the storage service's webhook files (CP-001 / S4.23 T2 (b) P1): a destination's signing key (kind key, written as <name>.key) or its trust anchors (kind trust_anchor, <name>-ca.pem), directly in /var/lib/nv-stx/services/storage/webhook, mode 0600, owned by the storage service account; the caller never names a path. Guard order: an unrestricted node.admin session (401, 403) before the body is read, Idempotency-Key (400), no query (422), the name ([a-z0-9][a-z0-9._-]{0,63}, else 422 MGT_FIELD_INVALID on name), the body at most 98304 bytes (413), a replay of the same principal and key (the first answer; another body is 409), the body (kind and content_b64 only: padded standard base64; a key 24-64 bytes; trust anchors at most 65536 bytes of PEM certificates a TLS client accepts as anchors; else 422 MGT_FIELD_INVALID on kind or content_b64, never the value), then one fdatasynced host-journal batch of the 0x0045 WebhookFileDelivery record and its J1 dep.storage.webhook_file_installed audit record (action 162; name, kind, SHA-256 and length, never the content), then the helper's install_webhook_file bound to that record (temp file, fsync, rename, directory fsync). The content is never logged, audited or answered",
+        "success": { "status": 200, "description": "Written: the name, kind, path, SHA-256 and length (or the replay of the same key and body, with Idempotent-Replayed: true)" },
+        "problems": [400, 401, 403, 409, 413, 422, 500, 503]
       }
     },
     {
@@ -2404,7 +2431,7 @@
       "request_schema": "NamespaceSecurityProfileUpdate",
       "response_schema": "NamespaceSecurityProfileView",
       "openapi": {
-        "summary": "Set a namespace's default encryption (KMS 2e (ii-a2); SEAM-02 NamespaceSecurityProfile; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). On agent.mgmt.cluster, which has no session verifier yet, every request fails closed with 503 AUZ_DEPENDENCY_UNAVAILABLE before routing (OD-MGT-27: no route answers before authentication); once a verifier exists the row answers 501 ERR_FEATURE_PLANNED until the agent's dispatch to CP-023 ships (INV-MGT-34). encryption_default selected is refused 501 until a later slice. If-Match is required (428 missing, 412 stale) and so is Idempotency-Key",
+        "summary": "Set a namespace's default encryption (KMS 2e (ii-a2); SEAM-02 NamespaceSecurityProfile; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). On agent.mgmt.cluster, which has no session verifier yet, every request fails closed with 503 AUZ_DEPENDENCY_UNAVAILABLE before routing (OD-MGT-27: no route answers before authentication); once a verifier exists the row answers 501 ERR_FEATURE_PLANNED until the agent's dispatch to CP-023 ships (INV-MGT-34). encryption_default selected (S4.10b) takes the release of CP-011 the host links statically only; any other provider is refused EXT_PROVIDER_MISSING. If-Match is required (428 missing, 412 stale) and so is Idempotency-Key",
         "success": { "status": 200, "description": "The namespace's security profile as recorded, with its new revision" },
         "problems": [400, 401, 403, 404, 409, 412, 413, 421, 422, 428, 500, 501, 503]
       }

@@ -586,6 +586,39 @@ impl UploadClient<'_> {
         self.head("PUT", crate::observability::CONFIG_PATH, &headers)
     }
 
+    /// The head of `PUT /v1/system/config/webhook-files/{name}` (CP-001 / S4.23 T2 (b) P1) with a JSON body of `len`
+    /// bytes under `Idempotency-Key`; the `WebhookFilePut` document follows it. No `If-Match`: the route has none.
+    ///
+    /// # Errors
+    /// [`RequestError::IdempotencyKey`] for a key the SEAM-20 §3.14 validator refuses; a [`RequestError`] when the host
+    /// or the bearer cannot be put in a request head. The caller checks `name` with
+    /// [`crate::webhook_files::name_ok`] first (a name outside the grammar is the host's tokens only, and the node
+    /// refuses it, but a client never sends one).
+    pub fn webhook_file_put_head(
+        &self,
+        name: &str,
+        idempotency_key: &str,
+        len: usize,
+    ) -> Result<String, RequestError> {
+        let key = idempotency(idempotency_key)?;
+        // a name outside the grammar (a space, a CR) could end the request line: such a name gets the host error,
+        // never a head
+        if !crate::webhook_files::name_ok(name) {
+            return Err(RequestError::Host);
+        }
+        let len = len.to_string();
+        let path = format!("{}{name}", crate::webhook_files::PATH_PREFIX);
+        self.head(
+            "PUT",
+            &path,
+            &[
+                ("Idempotency-Key", key),
+                ("Content-Type", "application/json"),
+                ("Content-Length", len.as_str()),
+            ],
+        )
+    }
+
     /// The head of `POST /v1/system/config/apply` (S1.6 part 3) with a JSON body of `len` bytes, under
     /// `Idempotency-Key` and `If-Match: "<generation>"`; the desired-config document follows it. The route always needs
     /// `If-Match`: the current desired generation, `"0"` before the first apply (428 without one, 412 when stale).

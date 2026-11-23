@@ -24,6 +24,11 @@ nv-stx-errors = { workspace = true }
 # ES256 manifest signature and the digests itself, through aws-lc-rs, the workspace crypto provider ([library] class,
 # SEAM-01 INV-WS-10). The NXBK container and the backup verify path still take their crypto from the caller.
 aws-lc-rs = { workspace = true }
+# S4.18 T4-3c: the kind-4 restore handle judges expiry on SEAM-06 trusted time (`time::QualifiedNow`; listed L2 edge,
+# SEAM-01 §3.3).
+nv-stx-locks = { workspace = true }
+# S4.18 T4-3c: a refused restore handle logs its cause at debug (SEAM-18; never a subscriber in a library).
+tracing = { workspace = true }
 
 [package.metadata.nv-stx]
 seams-owned    = ["SEAM-24"]

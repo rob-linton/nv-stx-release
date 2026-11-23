@@ -29,12 +29,15 @@ use crate::tombstone::{self, RECORD_TYPE as TOMBSTONE_TYPE, Tombstone};
 /// S4.22 S4 adds `0x80B1` `AuditExportCursor`, assigned by nv-stx's register, critical, owner TEL, codec
 /// `nv_stx_config::audit_export_cursor_record`, its §3.20 row in nv-stx's docs PR;
 /// the XO's ruling on #3905's MAJOR adds `0x0044` `CoreUpgradeFromFingerprint`, NON-critical, owner DEP, codec
-/// `nv_stx_config::upgrade_from_fingerprint`, its §3.20 row owed to the docs PR).
+/// `nv_stx_config::upgrade_from_fingerprint`, its §3.20 row owed to the docs PR;
+/// CP-001 / S4.23 T2 (b) P1 adds host-journal type `0x0045` `WebhookFileDelivery` (XO grant, 23 November 2026;
+/// NON-critical, owner DEP, codec `nv_stx_config::webhook_file`; not SEAM-02 ID kind 0x0045 `JobId`), its §3.20 row owed
+/// to the docs PR.
 const KNOWN_TYPES: &[u16] = &[
     0x8001, 0x8002, 0x8010, 0x8011, 0x8012, 0x8013, 0x8020, 0x8021, 0x0022, 0x8023, 0x8030, 0x0031,
-    0x8032, 0x8033, 0x0040, 0x8041, 0x0042, 0x0043, 0x0044, 0x8050, 0x0051, 0x8060, 0x0061, 0x8070,
-    0x8080, 0x8081, 0x8082, 0x8090, 0x80A0, 0x80A1, 0x80A2, 0x80A3, 0x00A4, 0x00A5, 0x80B0, 0x80B1,
-    0x0100,
+    0x8032, 0x8033, 0x0040, 0x8041, 0x0042, 0x0043, 0x0044, 0x0045, 0x8050, 0x0051, 0x8060, 0x0061,
+    0x8070, 0x8080, 0x8081, 0x8082, 0x8090, 0x80A0, 0x80A1, 0x80A2, 0x80A3, 0x00A4, 0x00A5, 0x80B0,
+    0x80B1, 0x0100,
 ];
 
 /// Why the journal is read-only.

@@ -156,6 +156,9 @@ pub(crate) struct ClaimHost {
     /// (S1.6 part 3), opened over the journal with the host; `None` when its `0x8081` history did not fold, and the
     /// three routes then answer `ERR_DEPENDENCY_UNAVAILABLE` (never generation "0").
     pub(crate) desired: Option<Arc<super::desired_config::DesiredConfigHost>>,
+    /// The storage service's webhook-file deliveries behind `PUT /v1/system/config/webhook-files/{webhook_file_name}`
+    /// (CP-001 / S4.23 T2 (b) P1); `None` until attached, and the route then answers `ERR_DEPENDENCY_UNAVAILABLE`.
+    pub(crate) webhook_files: Option<Arc<super::webhook_files::WebhookFiles>>,
     /// The start of each built-in alert's current state behind `GET /v1/system/observability/alerts` (S4.22 S6), in
     /// memory only.
     pub(crate) alert_clock: super::alerts::AlertClock,
@@ -391,6 +394,7 @@ impl ClaimHost {
                 ns_metrics: None,
                 observability: None,
                 desired,
+                webhook_files: None,
                 alert_clock: super::alerts::AlertClock::default(),
                 ownership: None,
                 platform_baseline: None,
@@ -796,6 +800,15 @@ impl ClaimHost {
     /// The host with its provider-mechanism login broker (WP-D3-07 slice 4b).
     pub(crate) fn with_authn(mut self, authn: Option<Arc<super::authn::AuthnBroker>>) -> Self {
         self.authn = authn;
+        self
+    }
+
+    /// The host with its webhook-file deliveries (CP-001 / S4.23 T2 (b) P1).
+    pub(crate) fn with_webhook_files(
+        mut self,
+        files: Option<Arc<super::webhook_files::WebhookFiles>>,
+    ) -> Self {
+        self.webhook_files = files;
         self
     }
 
