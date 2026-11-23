@@ -28,6 +28,7 @@ const BODIES: &[(&str, u16)] = bodies![
     admin_audit::AdminAuditHead,
     backup::BackupCoverage,
     backup::BackupKeyDependency,
+    backup_import::ImportRecord,
     backup_policy::BackupPolicy,
     backup_state::BackupState,
     backup_state::Checkpoint,
@@ -231,4 +232,7 @@ fn every_schema_id_is_unique() {
     // branch): 0x034F the 0xB0 kind 0x06 RestoreRecord body, 0x0350 the 0xB0 kind 0x0D RestoreHead body
     assert_eq!(by_id.get(&0x034F), Some(&vec!["RestoreRecord"]));
     assert_eq!(by_id.get(&0x0350), Some(&vec!["RestoreHead"]));
+    // S4.18 T5-2 (nv-stx's SEAM-03 S4.18 table, 21 November 2026; 0x034F/0x0350 are nv-stx5's restore rows): 0x0351
+    // is the namespace BackupRecord 0xB0 kind 0x08 ImportRecord body
+    assert_eq!(by_id.get(&0x0351), Some(&vec!["ImportRecord"]));
 }

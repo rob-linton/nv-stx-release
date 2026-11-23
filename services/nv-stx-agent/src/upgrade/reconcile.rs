@@ -21,8 +21,10 @@
 //! - **Self-settle (R8; q134, XO 22 November 2026: settled by the product, no operator step).** `activation_uncertain`
 //!   and `failed_after_boundary` are not settled, and every pass moves them. Their gate is this process's own, opened by
 //!   the pass at start ([`UpgradeMem::settling`]) for every record that is in one of the two states after it: L == `to`
-//!   with management readiness inside it completes, L == `from` is `reverted_uncommitted`, and anything else is a
-//!   revert ([`Due::revert`]), which `PackageHost` runs or, when `from`'s artifact is gone, falls back from.
+//!   with management readiness inside it completes, L == `from` is `reverted_uncommitted` (for the all-zero bootstrap
+//!   `from`: L unknown and this process's executable the one the start fingerprinted, `upgrade::fingerprint`, with no
+//!   loaded digest), and anything else is a revert ([`Due::revert`]), which `PackageHost` runs or, when `from`'s
+//!   artifact is gone, falls back from.
 
 use std::collections::HashMap;
 
@@ -50,11 +52,17 @@ pub(crate) trait UpgradeSources: PlanSources + Send + Sync {
     fn updater_active(&self, id: OperationId) -> Option<bool>;
     /// The updater step journal's progress of `id`; `None` when the journal cannot be read or trusted.
     fn progress(&self, id: OperationId) -> Option<UpdaterProgress>;
+    /// The SHA-256 of this process's agent executable, hashed once at agent start (`/proc/self/exe`); `None` when it
+    /// could not be hashed. The `0x0044` from fingerprint (XO ruling on #3905's MAJOR), never an artifact digest.
+    fn exe_sha256(&self) -> Option<[u8; 32]>;
 }
 
 impl UpgradeSources for NoSources {
     fn loaded(&self) -> Loaded {
         Loaded::Unknown
+    }
+    fn exe_sha256(&self) -> Option<[u8; 32]> {
+        None
     }
     fn updater_active(&self, _: OperationId) -> Option<bool> {
         None
@@ -249,11 +257,15 @@ pub(crate) fn due_all(
                 .is_some_and(|p| p.reached_installed),
             _ => false,
         };
+        let loaded = s.loaded();
         let inputs = ReconcileInputs {
             state,
             to: r.to_digest,
             from: r.from_digest,
-            loaded: s.loaded(),
+            loaded,
+            // R8 (c) for a bootstrap from (XO ruling on #3905's MAJOR): read only in the two R8 states
+            from_fingerprint_matches: self_settles(r.state)
+                && super::fingerprint::matches(frames, &r, loaded, s.exe_sha256()),
             // SEAM-19 INV-DEP-63: an updater whose state cannot be read is never taken as finished
             updater_active: s.updater_active(id).unwrap_or(true),
             reached_installed,
@@ -319,6 +331,8 @@ pub(crate) mod tests {
         pub(crate) loaded: Loaded,
         pub(crate) updater_active: Option<bool>,
         pub(crate) progress: Option<UpdaterProgress>,
+        /// This process's executable SHA-256 (the card's `CardSources::exe_sha256`); `None`: not hashable.
+        pub(crate) exe_sha256: Option<[u8; 32]>,
     }
 
     impl PlanSources for Facts {
@@ -348,6 +362,9 @@ pub(crate) mod tests {
         }
         fn progress(&self, _: OperationId) -> Option<UpdaterProgress> {
             self.progress.clone()
+        }
+        fn exe_sha256(&self) -> Option<[u8; 32]> {
+            self.exe_sha256
         }
     }
 
@@ -398,6 +415,7 @@ pub(crate) mod tests {
             loaded,
             updater_active: active,
             progress: p,
+            exe_sha256: None,
         }
     }
 
@@ -618,6 +636,9 @@ pub(crate) mod tests {
         }
         fn progress(&self, _: OperationId) -> Option<UpdaterProgress> {
             Some(self.0.clone())
+        }
+        fn exe_sha256(&self) -> Option<[u8; 32]> {
+            NoSources.exe_sha256()
         }
     }
 }

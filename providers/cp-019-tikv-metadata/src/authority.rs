@@ -251,8 +251,27 @@ pub fn next_revision(current: Option<u64>, expect: Expect) -> Result<u64, MdErro
 
 #[derive(Debug)]
 enum Op {
-    Put { header: ValueHeader, body: Vec<u8> },
+    Put {
+        header: ValueHeader,
+        body: Vec<u8>,
+    },
     Delete,
+    /// (S4.18 T4-3a) A restore staging write of the `0x31` domain (`crate::restore_stage::StagingTxn`): `Some` the
+    /// verbatim value bytes inserted (never re-encoded, re-revisioned or sealed), `None` a delete. Never a live record,
+    /// so no coupling or seal rule of the `0x30` write set reads it.
+    Staged(Option<Vec<u8>>),
+}
+
+impl Op {
+    /// The `0x30` write this is for the write-set rules: `Some(Some(..))` a put, `Some(None)` a delete, `None` a staged
+    /// `0x31` write those rules never see.
+    fn live(&self) -> Option<Option<(&ValueHeader, &[u8])>> {
+        match self {
+            Self::Put { header, body } => Some(Some((header, body.as_slice()))),
+            Self::Delete => Some(None),
+            Self::Staged(_) => None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -5048,12 +5067,12 @@ impl TikvTxn<'_> {
         let (Some(t), Some(n)) = (self.scope.tenant_id(), self.scope.namespace_id()) else {
             return Err("no namespace scope");
         };
+        if self.buf.muts.iter().any(|m| m.op.live().is_none()) {
+            return Err("a restore staging write in the transaction");
+        }
         let writes = self.buf.muts.iter().map(|m| FencedWrite {
             key: &m.key,
-            put: match &m.op {
-                Op::Put { body, .. } => Some(body.as_slice()),
-                Op::Delete => None,
-            },
+            put: m.op.live().flatten().map(|(_, body)| body),
             absent: matches!(m.expect, Expect::Absent),
         });
         withdraw_only(writes, (*t.as_bytes(), *n.as_bytes()))
@@ -5095,13 +5114,13 @@ impl TikvTxn<'_> {
         let (Some(t), Some(n)) = (self.scope.tenant_id(), self.scope.namespace_id()) else {
             return Err("no namespace scope");
         };
+        if self.buf.muts.iter().any(|m| m.op.live().is_none()) {
+            return Err("a restore staging write in the transaction");
+        }
         let fence = self.owner.member_fence.get();
         let writes = self.buf.muts.iter().map(|m| MarkerWrite {
             key: &m.key,
-            put: match &m.op {
-                Op::Put { body, .. } => Some(body.as_slice()),
-                Op::Delete => None,
-            },
+            put: m.op.live().flatten().map(|(_, body)| body),
         });
         marker_only(
             writes,
@@ -5620,6 +5639,18 @@ impl TikvTxn<'_> {
         }
         let mut unlocked = Vec::with_capacity(inserts.len());
         for m in muts {
+            // SEAM-24 INV-BAK-29: (S4.18 T4-3a) a staged write keeps the backup's bytes verbatim: no revision of this
+            // commit's, no re-encoding, no seal; its insert holds only against the value its own locking read saw
+            if let Op::Staged(value) = m.op {
+                if matches!(m.expect, Expect::Absent) && stored.contains_key(m.key.as_slice()) {
+                    return Err(conflict());
+                }
+                writes.push(match value {
+                    Some(bytes) => tikv_client::transaction::Mutation::Put(m.key.into(), bytes),
+                    None => tikv_client::transaction::Mutation::Delete(m.key.into()),
+                });
+                continue;
+            }
             let current = stored
                 .get(m.key.as_slice())
                 .map(|bytes| revision_of(&m.key, bytes))
@@ -5653,6 +5684,8 @@ impl TikvTxn<'_> {
                     tikv_client::transaction::Mutation::Put(m.key.into(), bytes)
                 }
                 Op::Delete => tikv_client::transaction::Mutation::Delete(m.key.into()),
+                // answered above
+                Op::Staged(_) => continue,
             };
             writes.push(mutation);
         }
@@ -5743,12 +5776,11 @@ impl TikvTxn<'_> {
             .buf
             .muts
             .iter()
-            .map(|m| CoupledWrite {
-                key: m.key.as_slice(),
-                put: match &m.op {
-                    Op::Put { header, body } => Some((header.schema_version, body.as_slice())),
-                    Op::Delete => None,
-                },
+            .filter_map(|m| {
+                Some(CoupledWrite {
+                    key: m.key.as_slice(),
+                    put: m.op.live()?.map(|(h, body)| (h.schema_version, body)),
+                })
             })
             .collect();
         let mut stored = Vec::new();
@@ -6476,24 +6508,24 @@ impl GuardedTxn for TikvTxn<'_> {
             }
         }
         // SEAM-03 INV-MD-38: §3.6.1's coupling is checked over the whole write set before anything is applied
-        if let Err(e) = check_bucket_context_coupling(self.buf.muts.iter().map(|m| CoupledWrite {
-            key: m.key.as_slice(),
-            put: match &m.op {
-                Op::Put { header, body } => Some((header.schema_version, body.as_slice())),
-                Op::Delete => None,
-            },
+        // (S4.18 T4-3a) a staged 0x31 write is never a live record: no 0x30 rule reads it
+        if let Err(e) = check_bucket_context_coupling(self.buf.muts.iter().filter_map(|m| {
+            Some(CoupledWrite {
+                key: m.key.as_slice(),
+                put: m.op.live()?.map(|(h, body)| (h.schema_version, body)),
+            })
         })) {
             return Err(self.abort(e).await);
         }
         // SEAM-03 INV-MD-38: R22/R23, the PluginBinding rows and their bucket's head row, over the whole write set
-        if let Err(e) = check_plugin_binding_coupling(self.buf.muts.iter().map(|m| BindingWrite {
-            key: m.key.as_slice(),
-            put: match &m.op {
-                Op::Put { header, body } => {
-                    Some((header.schema_id, header.schema_version, body.as_slice()))
-                }
-                Op::Delete => None,
-            },
+        if let Err(e) = check_plugin_binding_coupling(self.buf.muts.iter().filter_map(|m| {
+            Some(BindingWrite {
+                key: m.key.as_slice(),
+                put: m
+                    .op
+                    .live()?
+                    .map(|(h, body)| (h.schema_id, h.schema_version, body)),
+            })
         })) {
             return Err(self.abort(e).await);
         }
@@ -6700,6 +6732,106 @@ impl crate::bucket_admin::BucketAdminTxn for TikvTxn<'_> {
                 None => return Ok(out),
             }
         }
+    }
+}
+
+impl crate::restore_stage::sealed::Sealed for TikvTxn<'_> {}
+
+impl crate::restore_stage::StagingTxn for TikvTxn<'_> {
+    async fn stage_insert(&mut self, rows: Vec<(Vec<u8>, Vec<u8>)>) -> Result<(), MdError> {
+        // SEAM-03 INV-MD-02: (S4.18 T4-3a) every key under the RestoreStage scope's own restore header, and each value
+        // decoded under its 0x31 key (nv-stx2's conditions (1), (2)), before anything is locked or buffered
+        for (key, value) in &rows {
+            self.gate.staged_write(key, true)?;
+            crate::restore_stage::check_staged_value(key, value)?;
+        }
+        let fresh: Vec<Vec<u8>> = rows
+            .iter()
+            .map(|(k, _)| k.clone())
+            .filter(|k| !self.locked.contains_key(k))
+            .collect();
+        self.lock_batch(fresh).await?;
+        for (key, value) in rows {
+            // SEAM-24 INV-BAK-12: a row already staged is a second copy of the batch, never overwritten
+            if self.locked.get(&key).is_some_and(Option::is_some)
+                || self.buf.muts.iter().any(|m| m.key == key)
+            {
+                tracing::warn!("cp-019: a staged row is already present; the batch is refused");
+                return Err(
+                    NvStxError::builder(nv_stx_errors::bak::BAK_REPOSITORY_INTEGRITY).build(),
+                );
+            }
+            let size = key.len().saturating_add(value.len());
+            self.buf.push(
+                Mutation {
+                    key,
+                    op: Op::Staged(Some(value)),
+                    expect: Expect::Absent,
+                },
+                size,
+            )?;
+        }
+        Ok(())
+    }
+
+    async fn staged_keys(&mut self, limit: u32) -> Result<Vec<Vec<u8>>, MdError> {
+        check_scan_limit(limit)?;
+        // SEAM-03 INV-MD-07: the one range of the scope's own restore header, built by the gate from the verified
+        // scope; bounded by `limit` (INV-MD-08); read at the start timestamp, never locked
+        let r = self.gate.staged_range()?;
+        let pairs = self
+            .txn
+            .scan(r.start..r.end, limit)
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        Ok(pairs
+            .map(|p| {
+                let (k, _): (tikv_client::Key, tikv_client::Value) = p.into();
+                Vec::<u8>::from(k)
+            })
+            .collect())
+    }
+
+    async fn staged_scan(
+        &mut self,
+        after: Option<Vec<u8>>,
+        limit: u32,
+    ) -> Result<crate::restore_stage::StagedRows, MdError> {
+        check_scan_limit(limit)?;
+        // SEAM-03 INV-MD-07: (S4.18 T4-3b) the scope's own restore header, resumed only from a key inside it; bounded
+        // by `limit` (INV-MD-08); read at the start timestamp, never locked, never served as a live object
+        let r = match after {
+            Some(a) => self.gate.staged_range_from(&a)?,
+            None => self.gate.staged_range()?,
+        };
+        let pairs = self
+            .txn
+            .scan(r.start..r.end, limit)
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        Ok(pairs
+            .map(|p| {
+                let (k, v): (tikv_client::Key, tikv_client::Value) = p.into();
+                (Vec::<u8>::from(k), v)
+            })
+            .collect())
+    }
+
+    async fn stage_delete(&mut self, keys: Vec<Vec<u8>>) -> Result<(), MdError> {
+        for key in keys {
+            // SEAM-03 INV-MD-02: only under the scope's own restore header
+            self.gate.staged_write(&key, false)?;
+            let size = key.len();
+            self.buf.push(
+                Mutation {
+                    key,
+                    op: Op::Staged(None),
+                    expect: Expect::Any,
+                },
+                size,
+            )?;
+        }
+        Ok(())
     }
 }
 

@@ -14,9 +14,9 @@
 //! - `neon` (aarch64): the nibble method with `TBL`; klauspost galois_arm64.s:15-29.
 //!
 //! Selection is by runtime CPU detection only ([`Kernel::available`]); every `#[target_feature]` function is reached
-//! only through a wrapper that checked it first. The cdylib keeps the baseline target. [`Kernel::active`] is the
-//! scalar kernel unless the provider is built with feature `simd-active` (the XO's gate: the SIMD kernel becomes the
-//! active one only after a C7 A/B win).
+//! only through a wrapper that checked it first. The cdylib keeps the baseline target. [`Kernel::active`] is
+//! [`Kernel::best`] in a default build (feature `simd-active`, on by default since the paired x86 + aarch64 A/B of
+//! 23 November 2026) and the scalar kernel in a `--no-default-features` build (the A/B's A arm).
 //!
 //! The fragment is walked in blocks of [`BLOCK`] bytes per input, every input read once per block for up to four
 //! outputs held in registers (klauspost's per-round cache blocking, reedsolomon.go:479-518), so a fragment is streamed
@@ -98,8 +98,9 @@ impl Kernel {
             .unwrap_or(Kernel::Scalar)
     }
 
-    /// The kernel the engine's `encode_into`/`reconstruct_into` use: [`Kernel::best`] with feature `simd-active`,
-    /// otherwise [`Kernel::Scalar`] (default off until the C7 A/B, the XO's gate of 17 November 2026).
+    /// The kernel the engine's `encode_into`/`reconstruct_into` use: [`Kernel::best`] with feature `simd-active` (on
+    /// by default since the paired x86 + aarch64 A/B, 23 November 2026), otherwise [`Kernel::Scalar`]
+    /// (`--no-default-features`, the A/B's A arm).
     pub fn active() -> Kernel {
         if cfg!(feature = "simd-active") {
             Kernel::best()

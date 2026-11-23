@@ -325,6 +325,14 @@ pub enum ScopePurpose {
     /// family, kind, range read, plain overwrite, delete and marker is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
     /// Self-marked.
     BackupTicket = 35,
+    /// (S4.18 T5-2; SEAM-03 owner nv-stx5's number of 21 November 2026, 55 being RestoreAdmin on an open branch) One
+    /// forwarded `metadata.import.admit` under a kernel-minted [`BackupPolicyGrant`] ([`MetadataScope::for_import_admit`]):
+    /// the destination namespace's ImportRecord `0xB0` kind `0x08` rows (point get, insert-if-absent only), its
+    /// NamespaceFence `0x0F` row (the scope's own exact point get), its Destination `0x0E` rows and BucketRecord `0x03`
+    /// and BucketName `0x02` rows (point gets), its actor's Idempotency `0x0B` rows and outbox partition 0 as `emit`
+    /// writes it; every other family, kind, range read, overwrite, compare-and-set, delete and marker is
+    /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Self-marked.
+    ImportAdmit = 56,
     /// (S2.7 task 3; nv-stx5's SEAM-03 ruling of 14 November 2026, conditions 1-5) One forwarded
     /// `metadata.plugin_bindings.*` mutation under a kernel-minted [`BucketBindingGrant`]
     /// ([`MetadataScope::for_binding_admin`]): its one bucket's PluginBinding `0x80` rows and head row (point gets,
@@ -676,6 +684,17 @@ pub enum ScopePurpose {
     /// record's T1 audit row. Every scan, delete, overwrite, marker, other family, partition or namespace is
     /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Self-marked. An in-process tag, not a wire value.
     SecurityDomainRegistrationAdmin = 59,
+    /// (S4.18 T4-3a; the SEAM-24/SEAM-03 owner nv-stx5's ruling Q2 of 22 November 2026, with nv-stx2's SEAM-03
+    /// conditions: 60, the next free number on main and every open branch on 23 November 2026, 56 being held by an open
+    /// branch) CP-019's staging transactions for ONE restore of one namespace ([`MetadataScope::for_restore_stage`] from a
+    /// kernel-minted [`BackupPolicyGrant`]; the test constructor [`MetadataScope::for_test_restore_stage`]): that
+    /// restore's own RestoreRecord `0xB0` kind `0x06` and its namespace's RestoreHead kind `0x0D` (point get and
+    /// compare-and-set at the revision read), outbox partition 0 as `emit` writes it, and the NamespaceStaging `0x31`
+    /// rows under that restore's own header `0x31 ‖ tenant ‖ namespace ‖ restore_id` only, through the gate's raw staged
+    /// path ([`crate::scope_gate::ScopeGate::staged_write`], [`crate::scope_gate::ScopeGate::staged_range`]): insert,
+    /// range read and delete. Every other family, kind, restore, domain, plain overwrite and marker is
+    /// `MD_SCOPE_VIOLATION`. Self-marked. `Restore` (7) is untouched. An in-process tag, not a wire value.
+    RestoreStage = 60,
 }
 
 /// (S1.14 task 3, pilot allocation) The nv-stx operation CreatePrincipal: a principal of the context's tenant, its
@@ -907,6 +926,9 @@ enum PurposeFacts {
     /// (S4.19 T3) A `BucketOwnershipAdmin` scope's one bucket ([`MetadataScope::ownership_bucket`]): the only
     /// BucketRecord `0x03`, BucketNameCatalog `0x02` entry and bucket policy stripes it may reach.
     BucketOwnership(BucketId),
+    /// (S4.18 T4-3a) A `RestoreStage` scope's one restore ([`MetadataScope::stage_restore`]): the only RestoreRecord
+    /// `0x06` and `0x31` header it reaches.
+    RestoreStage(nv_stx_types::id::RestoreId),
 }
 
 /// (S3.9 slice 5b B2; nv-stx5's SEAM-03 ruling, purpose 45) What one `job.requested` mint may read, every key taken
@@ -2143,6 +2165,63 @@ impl MetadataScope {
         scope
     }
 
+    /// (S4.18 T5-2; SEAM-03 owner nv-stx5, 21 November 2026) The `ImportAdmit` scope (purpose 56) of a kernel-minted
+    /// [`BackupPolicyGrant`] (consumed: one grant, one scope): the destination namespace's backup grant, whose mint
+    /// already refuses a namespace that is not Active, the grant's tenant, namespace, epoch and deadline, no principal,
+    /// `commit` its reconcile identity (self-marked), and `actor` the `POST N/imports` caller whose `0x0B` rows the admit
+    /// writes. The store admits under it only what [`ScopePurpose::ImportAdmit`] names ([`crate::scope_gate`]).
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_import_admit(
+        grant: BackupPolicyGrant,
+        commit: CommitId,
+        actor: PrincipalId,
+    ) -> Self {
+        let s = grant.scope();
+        let mut scope = Self::build(
+            ScopeParts {
+                tenant: s.tenant,
+                namespace: s.namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: grant.namespace_epoch(),
+                deadline: grant.deadline(),
+            },
+            ScopePurpose::ImportAdmit,
+            None,
+        );
+        scope.self_marked = Some(commit);
+        scope.profile_actor = Some(actor);
+        scope
+    }
+
+    /// (S4.18 T5-2) A test `ImportAdmit` scope that no kernel minted, as [`MetadataScope::for_import_admit`] builds one
+    /// from a grant. `test-doubles` only, like [`MetadataScope::for_test`].
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_import_admit(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        commit: CommitId,
+        deadline: Deadline,
+        actor: PrincipalId,
+    ) -> Self {
+        let mut s = Self::build(
+            ScopeParts {
+                tenant,
+                namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: NamespaceEpoch::FIRST,
+                deadline,
+            },
+            ScopePurpose::ImportAdmit,
+            None,
+        );
+        s.self_marked = Some(commit);
+        s.profile_actor = Some(actor);
+        s
+    }
+
     /// (S4.18 T4-1b; SEAM-03 owner nv-stx5, ruling R4 of 21 November 2026) The `RestoreAdmin` scope (purpose 55) of a
     /// kernel-minted [`BackupPolicyGrant`] (consumed: one grant, one scope), built as [`MetadataScope::for_backup_ticket`]
     /// builds its own: the namespace's backup grant (`mint_backup_policy_grant` on the live view), so no second grant
@@ -2174,6 +2253,39 @@ impl MetadataScope {
     ) -> Self {
         let mut s = Self::for_test_backup_ticket(tenant, namespace, commit, deadline, actor);
         s.purpose = ScopePurpose::RestoreAdmin;
+        s
+    }
+
+    /// (S4.18 T4-3a; ruling Q2) The `RestoreStage` scope (purpose 60) of ONE restore, from a kernel-minted
+    /// [`BackupPolicyGrant`] (consumed), built as [`MetadataScope::for_restore_admin`] builds its own: the grant's tenant,
+    /// namespace, epoch and deadline, no principal and no actor (so no `0x0B` row), `commit` its reconcile identity
+    /// (self-marked), and `restore` the only restore whose record and `0x31` rows it reaches ([`crate::scope_gate`]).
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant) and the restore the kernel stages
+    pub fn for_restore_stage(
+        grant: BackupPolicyGrant,
+        restore: nv_stx_types::id::RestoreId,
+        commit: CommitId,
+    ) -> Self {
+        let mut scope = Self::for_backup_ticket(grant, commit, None);
+        scope.purpose = ScopePurpose::RestoreStage;
+        scope.facts = PurposeFacts::RestoreStage(restore);
+        scope
+    }
+
+    /// (S4.18 T4-3a) A test `RestoreStage` scope that no kernel minted, as [`MetadataScope::for_restore_stage`] builds
+    /// one from a grant. `test-doubles` only, like [`MetadataScope::for_test`].
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_restore_stage(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        restore: nv_stx_types::id::RestoreId,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Self {
+        let mut s = Self::for_test_backup_ticket(tenant, namespace, commit, deadline, None);
+        s.purpose = ScopePurpose::RestoreStage;
+        s.facts = PurposeFacts::RestoreStage(restore);
         s
     }
 
@@ -3332,6 +3444,13 @@ impl MetadataScope {
     /// for every other scope.
     pub fn profile_actor(&self) -> Option<&PrincipalId> {
         self.profile_actor.as_ref()
+    }
+    /// (S4.18 T4-3a) A `RestoreStage` scope's one restore; `None` for every other scope.
+    pub fn stage_restore(&self) -> Option<&nv_stx_types::id::RestoreId> {
+        match &self.facts {
+            PurposeFacts::RestoreStage(r) if self.purpose == ScopePurpose::RestoreStage => Some(r),
+            _ => None,
+        }
     }
     /// (S4.19 T3) A `BucketOwnershipAdmin` scope's one bucket; `None` for every other scope.
     pub fn ownership_bucket(&self) -> Option<&BucketId> {
@@ -5509,6 +5628,23 @@ impl ReadSetKey for ExportRecordKey {
     }
 }
 
+/// BackupRecord kind `0x08` ImportRecord (SEAM-24 §3.3, §3.16; S4.18 T5-2).
+pub const BACKUP_KIND_IMPORT: u8 = 0x08;
+
+/// ImportRecord key (SEAM-24 §3.3): `(kind 0x08, id = import_id)`, in the destination namespace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImportRecordKey {
+    pub import: nv_stx_types::id::ImportId,
+}
+
+impl ReadSetKey for ImportRecordKey {
+    const FAMILY: u8 = FAMILY_BACKUP_RECORD;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.u8(BACKUP_KIND_IMPORT).id(self.import.as_bytes())?;
+        Ok(())
+    }
+}
+
 read_set_key!(
     BackupCoverageKey,
     BackupKeyDependencyKey,
@@ -5517,7 +5653,8 @@ read_set_key!(
     CheckpointKey,
     RestoreRecordKey,
     RestoreHeadKey,
-    ExportRecordKey
+    ExportRecordKey,
+    ImportRecordKey
 );
 
 /// The 16-byte id field `b` of a body as a typed id, refused `MD_VALUE_MALFORMED` (SEAM-03 INV-MD-38's self-key reads).
@@ -5697,6 +5834,47 @@ impl crate::records::backup_policy::BackupPolicy {
         Ok(BackupPolicyKey {
             policy: nv_stx_types::id::BackupPolicyId::from_bytes(id)
                 .map_err(|_| MdCodecError::ValueMalformed("policy_id is not a BackupPolicyId"))?,
+        })
+    }
+}
+
+impl Record for crate::records::backup_import::ImportRecord {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_BACKUP_RECORD;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::backup_import::IMPORT_RECORD_SCHEMA_VERSION;
+    type Key = ImportRecordKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::backup_import::IMPORT_RECORD_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<ImportRecordKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body names the import it is stored under; a row naming another is refused
+        Ok(Some(self.own_key()?))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        // SEAM-03 INV-MD-38: the same check for a scope-free reader (OD-MD-30)
+        Ok(Some(self.own_key()?.encode_in(ns)?))
+    }
+}
+
+impl crate::records::backup_import::ImportRecord {
+    fn own_key(&self) -> Result<ImportRecordKey, MdError> {
+        let id: [u8; 16] = self
+            .import_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| MdCodecError::ValueMalformed("import_id is not 16 bytes"))?;
+        Ok(ImportRecordKey {
+            import: nv_stx_types::id::ImportId::from_bytes(id)
+                .map_err(|_| MdCodecError::ValueMalformed("import_id is not an ImportId"))?,
         })
     }
 }

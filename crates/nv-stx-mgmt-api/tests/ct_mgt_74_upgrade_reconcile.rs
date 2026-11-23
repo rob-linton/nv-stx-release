@@ -192,6 +192,9 @@ fn all_inputs() -> Vec<ReconcileInputs> {
                             updater_active,
                             reached_installed,
                             gate,
+                            // the document's table has no fingerprint column: it describes the flag clear
+                            // (the flag's own test is ct_mgt_74_a_bootstrap_from_fingerprint_settles_only_r8_unknown)
+                            from_fingerprint_matches: false,
                         });
                     }
                 }
@@ -356,6 +359,7 @@ fn ct_mgt_74_preserve_the_ready_path() {
         updater_active: false,
         reached_installed: true,
         gate: Gate::Pending,
+        from_fingerprint_matches: false,
     };
     let Reconciliation::Resolve {
         events,
@@ -423,4 +427,47 @@ fn ct_mgt_74_supersede_only_on_a_verified_loaded_core() {
             }
         }
     }
+}
+
+/// R8 (c) for a bootstrap `from` (XO ruling on #3905's MAJOR, the 0x0044 from fingerprint). Over every input combination,
+/// each with `from` = FROM and with `from` all zero: setting `from_fingerprint_matches` changes the answer in exactly one
+/// case. ALLOW: an R8 state with L unknown and `from` all zero settles `reverted_uncommitted` through `next`, with no
+/// loaded digest and no DEP code. DENY: everywhere else (a real `from`, a known L, any other state) the answer equals the
+/// flag-clear answer, which for L unknown in an R8 state stays a revert (the record stays unsettled when it cannot run).
+#[test]
+fn ct_mgt_74_a_bootstrap_from_fingerprint_settles_only_r8_unknown() {
+    let mut allowed = 0;
+    for base in all_inputs() {
+        for from in [FROM, [0; 32]] {
+            let clear = ReconcileInputs { from, ..base };
+            let set = ReconcileInputs {
+                from_fingerprint_matches: true,
+                ..clear
+            };
+            let r8 = matches!(clear.state, S::ActivationUncertain | S::FailedAfterBoundary);
+            if r8 && clear.loaded == Loaded::Unknown && from == [0; 32] {
+                assert_eq!(reconcile(&clear), Reconciliation::Revert, "{clear:?}");
+                let got = reconcile(&set);
+                assert_eq!(
+                    got,
+                    Reconciliation::Resolve {
+                        events: vec![E::OperatorRevert],
+                        state: S::RevertedUncommitted,
+                        dep_code: None,
+                        loaded: None,
+                    },
+                    "{set:?}"
+                );
+                assert_eq!(
+                    next(set.state, E::OperatorRevert),
+                    Ok(S::RevertedUncommitted)
+                );
+                allowed += 1;
+            } else {
+                assert_eq!(reconcile(&set), reconcile(&clear), "{set:?}");
+            }
+        }
+    }
+    // 2 R8 states x 1 loaded class x 2 x 2 x 3 = 24: never a vacuous pass
+    assert_eq!(allowed, 24);
 }

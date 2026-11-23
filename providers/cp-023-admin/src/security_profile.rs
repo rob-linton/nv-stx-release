@@ -12,16 +12,26 @@
 //!    In production that is [`TenantHomePrecheck`], a cheap pre-check; the owner decision is CP-019's, in the write's
 //!    transaction.
 //! 3. `If-Match` is present (`ERR_PRECONDITION_REQUIRED`, 428).
-//! 4. The body is `{"encryption_default": {"kind": "none"}}`, nothing else: an unknown field, kind or shape is
-//!    `MGT_FIELD_INVALID`. `kind: "selected"` is `ERR_FEATURE_PLANNED` until (ii-b) persists the full creation-time
-//!    profile in the bucket's `0xC1` row (the owners' M2): CP-019 accepts a selected default, so this refusal is the
-//!    only stop until then (#2231 review L4).
+//! 4. The body is `{"encryption_default": {"kind": "none"}}` or a selected default, nothing else: an unknown field,
+//!    kind or shape is `MGT_FIELD_INVALID`. (S4.10b; the owners' M2 is met: S4.10a writes the bucket's `0xC1` row
+//!    with the full creation-time profile) A selected default is `{"kind": "selected", "provider": {"package",
+//!    "release", "release_digest"}, "suite": "aes-256-gcm", "suite_version": 1, "key_authority": {"authority",
+//!    "custody": {"id", "version"}, "transport": {"id", "version"}}, "security_domain_id"}` (SEAM-02 text forms). The
+//!    provider is compared with the release of CP-011 the host links statically: any other is `EXT_PROVIDER_MISSING`,
+//!    another suite `ERR_UNSUPPORTED`, a missing or zero security domain `MGT_FIELD_INVALID`, nothing forwarded;
+//!    CP-019's writer and storage (against its build) check it again. CP-011 takes no settings: the default carries
+//!    none, with their digest (CP-023 sets both itself; a body naming either is `MGT_FIELD_INVALID`). (S4.10b2-2)
+//!    `key_authority` is optional and, when present, checked in its text forms: CP-019 binds the default to the
+//!    security domain's SecurityDomainRegistration `0xC3` in the write's transaction (no registration
+//!    `ERR_FAILED_PREREQUISITE`; a key authority or suite other than the registration's `MGT_FIELD_INVALID` naming the
+//!    field; an absent key authority filled from it). CP-023 never reads TiKV, so the binding is CP-019's.
 //!    (S4.8 task 3; owner rulings R1-R2, 19 November 2026) An optional `compression_default` names the namespace's
 //!    compression default for buckets created afterwards: `{"kind": "none"}`, or `{"kind": "selected", "provider":
 //!    {"package", "release", "release_digest"}, "codec": "lz4", "codec_version": 3}` (the SEAM-02 `ProviderRef` and
 //!    codec in text form). Absent, the stored one is kept. A selected provider is compared with the one release the
 //!    host links statically: any other is `EXT_PROVIDER_MISSING`, another codec of it `ERR_UNSUPPORTED`, nothing
-//!    forwarded; CP-019's writer and storage (against its build) check it again.
+//!    forwarded; CP-019's writer and storage (against its build) check it again. A body selecting both encryption and
+//!    compression is `ERR_UNSUPPORTED`, nothing forwarded.
 //!    (S4.9 slice 1; owner ruling of nv-stx3, SEAM-17, 22 November 2026) An optional `dedup_default` names the
 //!    namespace's dedup default the same way: `{"kind": "none"}`, or `{"kind": "selected", "provider": {...},
 //!    "chunking": "fixed-size", "chunking_version": 1}`. Absent, the stored one is kept (INV-MGT-20). Any provider
@@ -32,7 +42,7 @@
 //!    agent checks byte for byte against the open dispatch), and the default as SEAM-03's own `EncryptionDefaultBody`
 //!    encoding (checked by the codec CP-019 decodes with).
 //!
-//! CP-019's 200 becomes the public view `{"namespace_id", "encryption_default", "revision"}` (plus
+//! CP-019's 200 becomes the public view `{"namespace_id", "encryption_default": {"kind"}, "revision"}` (plus
 //! `compression_default: {"kind"}` and `dedup_default: {"kind"}` when the request named them) with the ETag (the
 //! agent renders it quoted) and CP-019's `audit_ref` unchanged; a 200 without this namespace's T1 audit reference
 //! (the audit row CP-019 writes in the same transaction; INV-MGT-12) is `ERR_OUTCOME_UNKNOWN`, never a success; so is
@@ -44,17 +54,20 @@
 
 use nv_stx_errors::ErrorCode;
 use nv_stx_metadata::records::namespace_security_profile::{
-    COMPRESSION_KIND_NONE, CompressionDefaultBody, DEDUP_KIND_NONE, DedupDefaultBody,
-    DefaultsUpdate, ENCRYPTION_KIND_NONE, EncryptionDefaultBody,
+    AES_256_GCM_SUITE_VERSION, COMPRESSION_KIND_NONE, COMPRESSION_KIND_SELECTED,
+    CompressionDefaultBody, DEDUP_KIND_NONE, DedupDefaultBody, DefaultsUpdate,
+    ENCRYPTION_KIND_NONE, ENCRYPTION_KIND_SELECTED, EncryptionDefaultBody, KeyAuthorityRefBody,
+    ProfileRefBody, ProviderRefBody,
 };
 use nv_stx_mgmt_api::dispatch::{self, DispatchRequest, DispatchResponse, ScopeKind, ScopeRef};
-use nv_stx_types::id::{PackageId, ReleaseId};
+use nv_stx_types::id::{KeyAuthorityId, PackageId, ReleaseId, SecurityDomainId};
 use nv_stx_types::principal::{AuthorityScope, PrincipalContext};
 use nv_stx_types::profile::{
     BUILTIN_CP009_CHUNKING, BUILTIN_CP009_PROVIDER, BUILTIN_CP010_CODEC, BUILTIN_CP010_PROVIDER,
-    CodecSelection, DedupSelection, Selection,
+    BUILTIN_CP011_PROVIDER, BUILTIN_CP011_SETTINGS_DIGEST, CodecSelection, DedupSelection,
+    Selection,
 };
-use nv_stx_types::{ArtifactDigest, ProviderRef, ReprTag};
+use nv_stx_types::{ArtifactDigest, ProfileId, ProviderRef, ReprTag};
 use serde::Deserialize;
 
 /// The inner operation CP-019 serves for CP-023 (its only allowlist row for this origin).
@@ -134,10 +147,39 @@ struct DedupBody {
 /// The JSON name of each selectable chunking (SEAM-02 §3.11).
 const CHUNKING_FIXED_SIZE: &str = "fixed-size";
 
+/// (S4.10b) `{"kind": "none"}`, or `{"kind": "selected", "provider": {...}, "suite": "aes-256-gcm", "suite_version": 1,
+/// "key_authority": {...}, "security_domain_id": "sd_..."}`; (S4.10b2-2) `key_authority` optional.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DefaultBody {
     kind: String,
+    #[serde(default)]
+    provider: Option<ProviderBody>,
+    #[serde(default)]
+    suite: Option<String>,
+    #[serde(default)]
+    suite_version: Option<u16>,
+    #[serde(default)]
+    key_authority: Option<KeyAuthorityBody>,
+    #[serde(default)]
+    security_domain_id: Option<String>,
+}
+
+/// (S4.10b) SEAM-02 `KeyAuthorityRef` in its text forms: the `KeyAuthorityId` and the custody and transport profiles.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyAuthorityBody {
+    authority: String,
+    custody: ProfileRefJson,
+    transport: ProfileRefJson,
+}
+
+/// (S4.10b) SEAM-02 `ProfileRef`: `[a-z0-9-]{1,63}` and its version.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileRefJson {
+    id: String,
+    version: u16,
 }
 
 /// (S4.8 task 3) `{"kind": "none"}`, or `{"kind": "selected", "provider": {...}, "codec": "lz4", "codec_version": 3}`.
@@ -266,6 +308,88 @@ fn compression_of(c: &CompressionBody) -> Result<CompressionDefaultBody, ErrorCo
     }
 }
 
+/// The JSON name of the one selectable payload suite (SEAM-02 §3.11 `0x0202`).
+const SUITE_AES_256_GCM: &str = "aes-256-gcm";
+
+/// (S4.10b; the owners' M2 met by S4.10a's `0xC1` row) The encryption default the body names, as SEAM-03's
+/// `EncryptionDefaultBody`. A selected default names the provider release, the suite and its version, (S4.10b2-2)
+/// optionally the key authority (CP-019 binds it to the registration), and the security domain new buckets join;
+/// CP-011 takes no settings, so the default carries none, with the digest of the empty settings.
+///
+/// # Errors
+/// - `MGT_FIELD_INVALID` for anything but the two shapes: an unknown kind, a `none` with selection members, a
+///   `selected` missing one (the security domain included), an ID, digest or profile not in its text form, a zero ID.
+/// - `EXT_PROVIDER_MISSING` for any provider release but the one the host links statically: nothing is forwarded.
+/// - `ERR_UNSUPPORTED` for any suite but AES-256-GCM version 1.
+fn encryption_of(e: &DefaultBody) -> Result<EncryptionDefaultBody, ErrorCode> {
+    use std::str::FromStr;
+    let invalid = nv_stx_errors::mgt::MGT_FIELD_INVALID;
+    match (
+        e.kind.as_str(),
+        &e.provider,
+        &e.suite,
+        e.suite_version,
+        &e.key_authority,
+        &e.security_domain_id,
+    ) {
+        ("none", None, None, None, None, None) => Ok(EncryptionDefaultBody {
+            kind: ENCRYPTION_KIND_NONE,
+            ..EncryptionDefaultBody::default()
+        }),
+        ("selected", Some(p), Some(suite), Some(version), ka, Some(sd)) => {
+            let provider = provider_of(p)?;
+            // (S4.10b2-2) optional: CP-019 fills an absent one from the security domain's registration and refuses a
+            // present one that differs; a present one is checked in its text forms here
+            let key_authority = ka.as_ref().map(key_authority_of).transpose()?;
+            // SEAM-02 INV-DM-24: the canonical text form only, never all-zero
+            let sd = SecurityDomainId::from_str(sd).map_err(|_| invalid)?;
+            // [DESIGN] interim (as compression_of, owner ruling R2): the allowlist is the one release of CP-011 the
+            // host links statically; CP-019's writer and storage check it again, storage also against its build
+            if provider != BUILTIN_CP011_PROVIDER {
+                tracing::info!("cp-023: encryption default refused: the provider is not installed");
+                return Err(nv_stx_errors::ext::EXT_PROVIDER_MISSING);
+            }
+            if suite != SUITE_AES_256_GCM || u32::from(version) != AES_256_GCM_SUITE_VERSION {
+                return Err(nv_stx_errors::err::ERR_UNSUPPORTED);
+            }
+            Ok(EncryptionDefaultBody {
+                kind: ENCRYPTION_KIND_SELECTED,
+                provider: Some(ProviderRefBody::of(&provider)),
+                suite_code: u32::from(nv_stx_types::repr::ENCRYPTION_AES_256_GCM),
+                suite_version: AES_256_GCM_SUITE_VERSION,
+                settings: Vec::new(),
+                settings_digest: BUILTIN_CP011_SETTINGS_DIGEST.to_vec(),
+                key_authority,
+                security_domain_id: sd.as_bytes().to_vec(),
+            })
+        }
+        _ => Err(invalid),
+    }
+}
+
+/// (S4.10b2-2) A key authority the body names, in SEAM-02 text forms, as SEAM-03's `KeyAuthorityRefBody`.
+///
+/// # Errors
+/// `MGT_FIELD_INVALID` for an ID or profile not in its text form, or a zero ID.
+fn key_authority_of(ka: &KeyAuthorityBody) -> Result<KeyAuthorityRefBody, ErrorCode> {
+    use std::str::FromStr;
+    let invalid = nv_stx_errors::mgt::MGT_FIELD_INVALID;
+    let authority = KeyAuthorityId::from_str(&ka.authority).map_err(|_| invalid)?;
+    let profile = |r: &ProfileRefJson| {
+        ProfileId::from_str(&r.id)
+            .map(|id| ProfileRefBody {
+                id: id.to_string(),
+                version: u32::from(r.version),
+            })
+            .map_err(|_| invalid)
+    };
+    Ok(KeyAuthorityRefBody {
+        authority: authority.as_bytes().to_vec(),
+        custody: Some(profile(&ka.custody)?),
+        transport: Some(profile(&ka.transport)?),
+    })
+}
+
 /// The `[tenant, namespace]` a chain names, or `None` for any other chain.
 pub(crate) fn target_of(chain: &[ScopeRef]) -> Option<ProfileTarget> {
     let [t, n] = chain else { return None };
@@ -280,26 +404,26 @@ pub(crate) fn target_of(chain: &[ScopeRef]) -> Option<ProfileTarget> {
 /// The defaults the body asks for, as SEAM-03's `EncryptionDefaultBody` and (when named) `CompressionDefaultBody`.
 ///
 /// # Errors
-/// `MGT_FIELD_INVALID` for anything but the shapes; `ERR_FEATURE_PLANNED` for a selected encryption default;
-/// [`compression_of`]'s refusals.
+/// `MGT_FIELD_INVALID` for anything but the shapes; [`encryption_of`]'s and [`compression_of`]'s refusals;
+/// `ERR_UNSUPPORTED` for a body selecting both encryption and compression.
 fn default_of(body: &[u8]) -> Result<Asked, ErrorCode> {
     let b: UpdateBody =
         serde_json::from_slice(body).map_err(|_| nv_stx_errors::mgt::MGT_FIELD_INVALID)?;
-    let encryption = match b.encryption_default.kind.as_str() {
-        "none" => EncryptionDefaultBody {
-            kind: ENCRYPTION_KIND_NONE,
-            ..EncryptionDefaultBody::default()
-        },
-        // (ii-b) with the owners' M2: never before the bucket's 0xC1 row carries the full creation-time profile
-        "selected" => return Err(nv_stx_errors::err::ERR_FEATURE_PLANNED),
-        _ => return Err(nv_stx_errors::mgt::MGT_FIELD_INVALID),
-    };
+    let encryption = encryption_of(&b.encryption_default)?;
     let compression = b
         .compression_default
         .as_ref()
         .map(compression_of)
         .transpose()?;
     let dedup = b.dedup_default.as_ref().map(dedup_of).transpose()?;
+    // SEAM-05 INV-IO-09: no write path compresses an encrypted bucket's records; CP-019 refuses the stored combination
+    if encryption.kind == ENCRYPTION_KIND_SELECTED
+        && compression
+            .as_ref()
+            .is_some_and(|c| c.kind == COMPRESSION_KIND_SELECTED)
+    {
+        return Err(nv_stx_errors::err::ERR_UNSUPPORTED);
+    }
     Ok(Asked {
         encryption,
         compression,
@@ -361,6 +485,7 @@ fn answer(
     target: &ProfileTarget,
     id: &[u8; 16],
     key_fingerprint: &[u8; 8],
+    encryption_kind: &str,
     echo: Echo,
 ) -> DispatchResponse {
     if r.status != 200 {
@@ -391,7 +516,8 @@ fn answer(
     }
     let mut body = serde_json::json!({
         "namespace_id": ns.to_string(),
-        "encryption_default": {"kind": "none"},
+        // (S4.10b) the kind of the encryption default this version was written with
+        "encryption_default": {"kind": encryption_kind},
         "revision": revision.to_string(),
     });
     // (S4.8 task 3, S4.9 slice 1) the compression and dedup defaults this version was written with, when named
@@ -491,8 +617,10 @@ pub fn update(
         Ok(d) => d,
         Err(code) => return refuse(code, &id),
     };
-    // the kinds the answer echoes, when the body named them
+    // the kinds the answer echoes: the encryption default's always, the compression and dedup defaults' when the body
+    // named them
     let kind_of = |none: bool| if none { "none" } else { "selected" };
+    let encryption_kind = kind_of(encryption.kind != ENCRYPTION_KIND_SELECTED);
     let echo = Echo {
         compression: compression
             .as_ref()
@@ -522,7 +650,7 @@ pub fn update(
         ..DispatchRequest::default()
     };
     match forward.forward(&inner) {
-        Forwarded::Answered(r) => answer(r, &target, &id, key_fingerprint, echo),
+        Forwarded::Answered(r) => answer(r, &target, &id, key_fingerprint, encryption_kind, echo),
         Forwarded::NotSent => {
             tracing::warn!("cp-023: security-profile update not forwarded; nothing committed");
             refuse(nv_stx_errors::err::ERR_DEPENDENCY_UNAVAILABLE, &id)

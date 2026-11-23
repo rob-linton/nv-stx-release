@@ -350,7 +350,33 @@ fn ct_dep_storage_role_unit_paths_match_tmpfiles() {
         !paths.contains(&config[0]),
         "the role never writes its config"
     );
-    let dirs: Vec<_> = dirs.into_iter().filter(|d| *d != config).collect();
+    // CP-001 / S4.23 T2 (b) P1: the webhook files' directory is storage's own and closed to group and other, and the
+    // helper's install_webhook_file writes it; storage only reads its files, so it is never one of the write paths
+    let webhook = [
+        "/var/lib/nv-stx/services/storage/webhook",
+        "0700",
+        "nvstx-storage",
+        "nvstx-storage",
+    ]
+    .map(str::to_owned);
+    assert_eq!(
+        dirs.iter().filter(|d| **d == webhook).count(),
+        1,
+        "{dirs:?}"
+    );
+    assert_eq!(
+        dirs.iter().position(|d| *d == webhook),
+        dirs.iter().position(|d| *d == config).map(|i| i + 1),
+        "right after its parent: {dirs:?}"
+    );
+    assert!(
+        !paths.contains(&webhook[0]),
+        "the role never writes its webhook files"
+    );
+    let dirs: Vec<_> = dirs
+        .into_iter()
+        .filter(|d| *d != config && *d != webhook)
+        .collect();
     let want = [
         ["/srv/nv-stx/pools", "0755", "root", "root"],
         [

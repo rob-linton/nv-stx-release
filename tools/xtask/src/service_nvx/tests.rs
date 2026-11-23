@@ -43,7 +43,18 @@ fn produce_role(
 ) -> (Vec<u8>, Value, String) {
     let out = scratch(&format!("svc-{tag}"));
     let launcher = r.launcher.map(|bin| launcher_dist(r.package, bin, |_| {}));
-    let (template, files) = assemble(r, d, launcher.as_ref(), &ids(), &opts()).unwrap();
+    let worker_ctl = r
+        .worker_ctl
+        .map(|bin| launcher_dist(r.package, bin, |_| {}));
+    let (template, files) = assemble(
+        r,
+        d,
+        launcher.as_ref(),
+        worker_ctl.as_ref(),
+        &ids(),
+        &opts(),
+    )
+    .unwrap();
     let name = file_name(&template).unwrap();
     let mut v = serde_json::to_value(&template).unwrap();
     edit(&mut v);
@@ -662,7 +673,18 @@ fn ex_d0_08_the_storage_and_lb_releases_carry_their_shipped_account_fragment() {
         )
         .dist;
         let launcher = r.launcher.map(|bin| launcher_dist(r.package, bin, |_| {}));
-        let (_, files) = assemble(r, &d, launcher.as_ref(), &ids(), &opts()).unwrap();
+        let worker_ctl = r
+            .worker_ctl
+            .map(|bin| launcher_dist(r.package, bin, |_| {}));
+        let (_, files) = assemble(
+            r,
+            &d,
+            launcher.as_ref(),
+            worker_ctl.as_ref(),
+            &ids(),
+            &opts(),
+        )
+        .unwrap();
         let packed: Vec<_> = files
             .iter()
             .filter(|(p, _, _)| p == "share/sysusers.d/nv-stx-role.conf")
@@ -716,7 +738,18 @@ fn ex_d0_08_the_storage_and_lb_releases_carry_their_shipped_tmpfiles_fragment() 
         )
         .dist;
         let launcher = r.launcher.map(|bin| launcher_dist(r.package, bin, |_| {}));
-        let (_, files) = assemble(r, &d, launcher.as_ref(), &ids(), &opts()).unwrap();
+        let worker_ctl = r
+            .worker_ctl
+            .map(|bin| launcher_dist(r.package, bin, |_| {}));
+        let (_, files) = assemble(
+            r,
+            &d,
+            launcher.as_ref(),
+            worker_ctl.as_ref(),
+            &ids(),
+            &opts(),
+        )
+        .unwrap();
         let packed: Vec<_> = files
             .iter()
             .filter(|(p, _, _)| p == "share/tmpfiles.d/nv-stx-role.conf")
@@ -748,4 +781,280 @@ fn ex_d0_08_the_storage_and_lb_releases_carry_their_shipped_tmpfiles_fragment() 
     for name in ["kms", "verifier", "console"] {
         assert_eq!(role(name).unwrap().tmpfiles, None, "{name}");
     }
+}
+
+/// (S4.23 T2 P3) storage's worker-unit plumbing, written out here (not read from [`STORAGE_ROLE_FILES`]): each file's
+/// path in the release, its `packaging/` source and its release mode.
+const P3_ROLE_FILES: [(&str, &str, &str); 7] = [
+    (
+        "role-files/nv-stx-storage.service",
+        "packaging/storage/systemd/nv-stx-storage.service",
+        "0444",
+    ),
+    (
+        "role-files/nv-stx-worker-slots.service",
+        "packaging/storage/systemd/nv-stx-worker-slots.service",
+        "0444",
+    ),
+    (
+        "role-files/nv-stx-worker-ctl-storage.socket",
+        "packaging/storage/systemd/nv-stx-worker-ctl-storage.socket",
+        "0444",
+    ),
+    (
+        "role-files/nv-stx-worker-ctl-storage+.service",
+        "packaging/storage/systemd/nv-stx-worker-ctl-storage@.service",
+        "0444",
+    ),
+    (
+        "role-files/nvstx-worker+.service",
+        "packaging/storage/systemd/nvstx-worker@.service",
+        "0444",
+    ),
+    (
+        "role-files/50-nv-stx-worker.rules",
+        "packaging/storage/polkit-1/rules.d/50-nv-stx-worker.rules",
+        "0444",
+    ),
+    (
+        "role-files/nv-stx-worker-slots-userdb",
+        "packaging/storage/libexec/nv-stx-worker-slots-userdb",
+        "0555",
+    ),
+];
+
+const WORKER_CTL: &str = "nv-stx-worker-ctl";
+
+/// A clean storage release record (the harness's dist fixture).
+fn storage_dist() -> DistOutput {
+    dist_with(
+        (STORAGE, STORAGE),
+        inventory(STORAGE, json!([]), json!([])),
+        |_| {},
+    )
+    .dist
+}
+
+/// The `.nvx` tar entries: (header offset, end offset past the padded data, name). Stops at the first zero block.
+fn tar_entries(nvx: &[u8]) -> Vec<(usize, usize, String)> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at + 512 <= nvx.len() && nvx[at..at + 512].iter().any(|b| *b != 0) {
+        let h = &nvx[at..at + 512];
+        let name_end = h[..100].iter().position(|b| *b == 0).unwrap_or(100);
+        let name = String::from_utf8(h[..name_end].to_vec()).unwrap();
+        let size_text = std::str::from_utf8(&h[124..136]).unwrap();
+        let size =
+            usize::from_str_radix(size_text.trim_matches(|c: char| c == '\0' || c == ' '), 8)
+                .unwrap();
+        let end = at + 512 + size.div_ceil(512) * 512;
+        out.push((at, end, name));
+        at = end;
+    }
+    out
+}
+
+/// The tar entry of `path` in `nvx`: (header offset, end offset).
+fn tar_entry_of(nvx: &[u8], path: &str) -> (usize, usize) {
+    let e = tar_entries(nvx);
+    let (start, end, _) = e
+        .iter()
+        .find(|(_, _, n)| n == path)
+        .unwrap_or_else(|| panic!("{path} is not an entry of the .nvx: {:?}", e));
+    (*start, *end)
+}
+
+/// S4.23 T2 P3 (MINOR-LOG 2026-11-21, the XO's q134): the storage release carries each of its seven worker-unit files
+/// under `role-files/`, byte for byte the `packaging/` file (read from the tree at test time) at its mode, and nothing
+/// else there; it carries the worker control helper as a 0555 `tool` entrypoint `bin/nv-stx-worker-ctl` with its own
+/// build record and SBOM. Every other role carries neither.
+#[test]
+fn s423_p3_the_storage_release_carries_its_worker_plumbing_and_worker_ctl() {
+    let r = role("storage").unwrap();
+    assert_eq!(r.worker_ctl, Some(WORKER_CTL));
+    assert_eq!(ROLE_FILES_DIR, "role-files");
+    let d = storage_dist();
+    let (_, req, _) = produce_role(r, &d, "p3-files", |_| {});
+    let m: Value =
+        serde_json::from_slice(&b64_decode(req["manifest"].as_str().unwrap()).unwrap()).unwrap();
+    let files = m["files"].as_array().unwrap();
+    for (path, src, mode) in P3_ROLE_FILES {
+        let shipped = std::fs::read(tree(src)).unwrap();
+        let listed: Vec<&Value> = files.iter().filter(|f| f["path"] == path).collect();
+        assert_eq!(listed.len(), 1, "{path}: {m}");
+        assert_eq!(listed[0]["mode"], mode, "{path}");
+        assert_eq!(listed[0]["size"], shipped.len(), "{path}");
+        assert_eq!(listed[0]["sha256"], sha256_hex(&shipped), "{path}");
+    }
+    let under: Vec<&str> = files
+        .iter()
+        .filter_map(|f| f["path"].as_str())
+        .filter(|p| p.starts_with("role-files/"))
+        .collect();
+    assert_eq!(
+        under,
+        P3_ROLE_FILES.map(|(p, _, _)| p),
+        "exactly the seven files, nothing else, in order"
+    );
+    // the packed bytes themselves, not only the manifest's digests
+    let (_, packed) = assemble(
+        r,
+        &d,
+        Some(&launcher_dist(STORAGE, "nv-stx-worker-launch", |_| {})),
+        Some(&launcher_dist(STORAGE, WORKER_CTL, |_| {})),
+        &ids(),
+        &opts(),
+    )
+    .unwrap();
+    for (path, src, mode) in P3_ROLE_FILES {
+        let (_, fm, bytes) = packed.iter().find(|(p, _, _)| p == path).unwrap();
+        assert_eq!(bytes, &std::fs::read(tree(src)).unwrap(), "{path}");
+        let want = if mode == "0555" {
+            FileMode::Executable
+        } else {
+            FileMode::ReadOnly
+        };
+        assert_eq!(*fm, want, "{path}");
+    }
+    // the worker control helper, from its own dist output, beside the launcher
+    assert_eq!(
+        m["entrypoints"][2],
+        json!({"name": WORKER_CTL, "path": "bin/nv-stx-worker-ctl", "kind": "tool"})
+    );
+    assert_eq!(
+        m["build"]["records"][2],
+        json!({"entrypoint": WORKER_CTL, "path": "share/build-record.nv-stx-worker-ctl.json"})
+    );
+    for (path, mode) in [
+        ("bin/nv-stx-worker-ctl", "0555"),
+        ("share/build-record.nv-stx-worker-ctl.json", "0444"),
+        ("share/sbom.nv-stx-worker-ctl.cdx.json", "0444"),
+    ] {
+        assert!(
+            files.iter().any(|f| f["path"] == path && f["mode"] == mode),
+            "{path}: {m}"
+        );
+    }
+    // the role unit stays the one `units[]` row, at units/
+    assert_eq!(
+        m["units"],
+        json!([{"unit": "nv-stx-storage.service", "path": "units/nv-stx-storage.service",
+                "sha256": sha256_hex(unit_text(r))}])
+    );
+    for name in ["kms", "lb", "verifier", "console"] {
+        let o = role(name).unwrap();
+        assert!(o.role_files.is_empty(), "{name}");
+        assert_eq!(o.worker_ctl, None, "{name}");
+    }
+}
+
+/// S4.23 T2 P3. ALLOW: the storage release with its worker-unit plumbing and worker control helper, signed as
+/// `nvx-sign.py` signs, is admitted in production mode, its manifest listing each role file at its mode. DENY: the same
+/// signed release with one byte of one role file changed in the archive is refused `DEP_ARTIFACT_DIGEST_MISMATCH`
+/// (`<path>: sha256`), and with one role file's entry missing from the archive `DEP_ARTIFACT_LAYOUT_INVALID` (the next
+/// entry streams where `<path>` is listed), for each of the seven files.
+#[test]
+fn s423_p3_the_signed_storage_release_is_admitted_and_its_role_file_mutants_are_not() {
+    let r = role("storage").unwrap();
+    let k = keys();
+    let (_, policy) = fixture_policy(&k);
+    let (unsigned, req, _) = produce_role(r, &storage_dist(), "p3-signed", |_| {});
+    let v =
+        verdict(&sign(&req, &unsigned, &k), &policy).unwrap_or_else(|e| panic!("refused: {e:?}"));
+    assert_eq!(v.signature_status, SignatureStatus::Verified);
+    assert_eq!(v.manifest.artifact_kind, ArtifactKind::DataService);
+    for (path, _, mode) in P3_ROLE_FILES {
+        let want = if mode == "0555" {
+            FileMode::Executable
+        } else {
+            FileMode::ReadOnly
+        };
+        assert!(
+            v.manifest
+                .files
+                .iter()
+                .any(|f| f.path == path && f.mode == want),
+            "{path}"
+        );
+    }
+    assert!(
+        v.manifest
+            .files
+            .iter()
+            .any(|f| f.path == "bin/nv-stx-worker-ctl")
+    );
+    for (path, _, _) in P3_ROLE_FILES {
+        let (start, end) = tar_entry_of(&unsigned, path);
+        // one byte changed
+        let mut flipped = unsigned.clone();
+        flipped[start + 512] ^= 0x01;
+        let (code, detail) = refusal(verdict(&sign(&req, &flipped, &k), &policy));
+        assert_eq!(code, DepCode::ArtifactDigestMismatch, "{path}: {detail}");
+        assert!(
+            detail.contains(&format!("{path}: sha256")),
+            "{path}: {detail}"
+        );
+        // the file missing: the archive streams the next entry where the manifest lists this one
+        let mut missing = unsigned[..start].to_vec();
+        missing.extend_from_slice(&unsigned[end..]);
+        let (code, detail) = refusal(verdict(&sign(&req, &missing, &k), &policy));
+        assert_eq!(code, DepCode::ArtifactLayoutInvalid, "{path}: {detail}");
+        assert!(
+            detail.contains(&format!("where \"{path}\" is listed")),
+            "{path}: {detail}"
+        );
+    }
+}
+
+/// S4.23 T2 P3: a storage release carries the worker control helper from its own build, by the launcher's same-build
+/// rule. ALLOW: the helper's dist of the same revision, tree, lockfile, target, profile and features. DENY: none; one
+/// from another revision, source tree, target, deployment profile, feature set or lockfile; another bin in its place
+/// (the launcher); a dirty build; a helper for a role that carries none (kms).
+#[test]
+fn s423_p3_a_storage_release_carries_its_own_builds_worker_ctl() {
+    let r = role("storage").unwrap();
+    let d = storage_dist();
+    // ALLOW
+    let w = launcher_dist(STORAGE, WORKER_CTL, |_| {});
+    let f = check_worker_ctl(&d, Some(&w), r);
+    assert!(f.ok(), "{:?}", f.errors);
+    // DENY: none
+    let f = check_worker_ctl(&d, None, r);
+    assert!(
+        f.errors.iter().any(|e| e.contains("--worker-ctl-dist")),
+        "{:?}",
+        f.errors
+    );
+    // DENY: another build
+    type Edit = (&'static str, fn(&mut BuildRecord));
+    let edits: [Edit; 6] = [
+        ("source revision", |b| b.source.revision = "f".repeat(40)),
+        ("source tree", |b| b.source.tree_sha256 = "e".repeat(64)),
+        ("target", |b| b.target = "aarch64-unknown-linux-gnu".into()),
+        ("deployment profile", |b| {
+            b.deployment_profile = Some("bluefield".into())
+        }),
+        ("features", |b| b.features.push("provider-fabric".into())),
+        ("lockfile", |b| b.lockfile_sha256 = "d".repeat(64)),
+    ];
+    for (what, edit) in edits {
+        let w = launcher_dist(STORAGE, WORKER_CTL, edit);
+        let f = check_worker_ctl(&d, Some(&w), r);
+        assert!(
+            f.errors
+                .iter()
+                .any(|e| e.contains(&format!("its {what} is not"))),
+            "{what}: {:?}",
+            f.errors
+        );
+    }
+    // DENY: another bin in its place, and a dirty build
+    let other = launcher_dist(STORAGE, "nv-stx-worker-launch", |_| {});
+    assert!(!check_worker_ctl(&d, Some(&other), r).ok());
+    let dirty = launcher_dist(STORAGE, WORKER_CTL, |b| b.source.dirty = true);
+    assert!(!check_worker_ctl(&d, Some(&dirty), r).ok());
+    // DENY: a role with none takes none; PRESERVE: and needs none
+    let kd = kms_dist();
+    assert!(!check_worker_ctl(&kd, Some(&w), kms()).ok());
+    assert!(check_worker_ctl(&kd, None, kms()).ok());
 }

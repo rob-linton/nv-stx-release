@@ -43,7 +43,12 @@
 //! allowed call goes to the binding's [`Egress`] given by `set_egress` (without one, `EXT_UNSUPPORTED`). S4.23 piece C:
 //! an `object.committed` delivery whose worker called `egress_request` and got anything but a 2xx answer (a non-2xx
 //! status, no answer, or a refusal) is undelivered: `notify` and `notify_job` answer it `EXT_DEPENDENCY_UNAVAILABLE`
-//! whatever the worker answered, so the host's job retries it (Standard Webhooks v1: only a 2xx is a delivery).
+//! whatever the worker answered, so the host's job retries it (Standard Webhooks v1: only a 2xx is a delivery). The
+//! same holds for a binding-state fault: an `object.committed` delivery during which the binding's store failed a
+//! `state_get` or `state_compare_exchange` on the host side (unavailable, timed out or errored) is undelivered, so a
+//! failure delays the event and never consumes it. A version mismatch is an answer, and a refusal the worker caused (a
+//! key, value or store limit, `EXT_WORKER_RESOURCE_EXCEEDED`) or a suspended binding (`EXT_BINDING_SUSPENDED`) is the
+//! worker's to handle: neither marks the delivery.
 //!
 //! S4.24 slice 1 adds 0x0010 `catalog_snapshot` (`catalog.snapshot`, a job invocation only, through its Job handle):
 //! open, scan and close one snapshot of the job's own bucket at a time, through the lease's `catalog_open` /
@@ -240,6 +245,9 @@ pub struct BrokerSession<T: Transport> {
     egress_calls: u32,
     /// (S4.23 piece C) Whether an `egress_request` of the invocation in flight got anything but a 2xx answer.
     egress_undelivered: bool,
+    /// Whether the binding's store failed a `state_get` or `state_compare_exchange` of the invocation in flight on the
+    /// host side ([`state_fault`]).
+    state_fault: bool,
     /// (WP-D2-04 task 7) What the broker observed of the last invocation: the output it staged and the egress bodies it
     /// sent (SEAM-16 §3.25, INV-EXT-61); reset when an exchange starts.
     usage: InvocationUsage,
@@ -536,6 +544,7 @@ impl<T: Transport> BrokerSession<T> {
             egress: None,
             egress_calls: 0,
             egress_undelivered: false,
+            state_fault: false,
             usage: InvocationUsage::default(),
         };
         let launch = proto::Launch {
@@ -834,7 +843,8 @@ impl<T: Transport> BrokerSession<T> {
     /// author error, a decision or an empty result is `EXT_HOOK_ERROR`, and a timeout or crash fails as for a gate.
     /// SEAM-16 INV-EXT-24: the caller delivers after the PUT is acknowledged, so no outcome here can alter it.
     /// (S4.23 piece C) A worker answer (its `Ack` or its own error) after an `egress_request` that got anything but a 2xx
-    /// answer is `EXT_DEPENDENCY_UNAVAILABLE`: the event was not delivered, and the caller retries it.
+    /// answer is `EXT_DEPENDENCY_UNAVAILABLE`: the event was not delivered, and the caller retries it. So is a worker
+    /// answer after the binding's store failed one of its state calls on the host side ([`state_fault`]).
     pub fn notify(
         &mut self,
         hook: HookId,
@@ -852,17 +862,24 @@ impl<T: Transport> BrokerSession<T> {
             deadline,
             |r, _, declared| event_outcome(r, declared),
         );
-        self.egress_outcome(r)
+        self.delivery_outcome(r)
     }
 
-    /// (S4.23 piece C) `r`, an event delivery's answer, with the invocation's egress outcome: an answer the worker gave
-    /// (its `Ack` or its own error) after an `egress_request` that was not delivered is `EXT_DEPENDENCY_UNAVAILABLE`;
-    /// every other failure (a timeout, a crash, a broken session) keeps its own code.
-    fn egress_outcome(&self, r: Result<(), ExtError>) -> Result<(), ExtError> {
+    /// (S4.23 piece C) `r`, an event delivery's answer, with what the invocation's host calls came to: an answer the
+    /// worker gave (its `Ack` or its own error) after an `egress_request` that was not delivered, or after a state call
+    /// the binding's store failed on the host side, is `EXT_DEPENDENCY_UNAVAILABLE`; every other failure (a timeout, a
+    /// crash, a broken session) keeps its own code.
+    fn delivery_outcome(&self, r: Result<(), ExtError>) -> Result<(), ExtError> {
         match r {
             Ok(()) | Err(ExtError::HookError) if self.egress_undelivered => {
                 tracing::warn!(
                     "nvwk/1: a webhook of this delivery was not delivered; the delivery is answered undelivered"
+                );
+                Err(ExtError::DependencyUnavailable)
+            }
+            Ok(()) | Err(ExtError::HookError) if self.state_fault => {
+                tracing::warn!(
+                    "nvwk/1: the binding state failed a state call of this delivery; the delivery is answered undelivered"
                 );
                 Err(ExtError::DependencyUnavailable)
             }
@@ -875,7 +892,7 @@ impl<T: Transport> BrokerSession<T> {
     /// 0x0009 `heartbeat` and 0x0008 `checkpoint` (with `set_host_capabilities`), which the broker answers through
     /// `lease` for that handle only. The handle dies with the invocation. A refusal the port answers
     /// (`EXT_LEASE_FENCED`) reaches the worker as the call's status; the outcome of the delivery itself is the worker's
-    /// answer, as for [`Self::notify`] (an undelivered webhook included). The host's coordinator still checks the lease
+    /// answer, as for [`Self::notify`] (an undelivered webhook and a state fault included). The host's coordinator still checks the lease
     /// on its own when it ends the job.
     pub fn notify_job(
         &mut self,
@@ -895,7 +912,7 @@ impl<T: Transport> BrokerSession<T> {
             deadline,
             |r, _, declared| event_outcome(r, declared),
         );
-        self.egress_outcome(r)
+        self.delivery_outcome(r)
     }
 
     /// One `INVOKE` of the hook or callback `invoked` on a new odd stream (followed by `window`'s `INVOKE_EVENT` and
@@ -917,6 +934,8 @@ impl<T: Transport> BrokerSession<T> {
         let invocation = self.exchanges;
         // S4.23 piece C: before any early return, so an earlier invocation's egress never marks this one
         self.egress_undelivered = false;
+        // likewise for an earlier invocation's state fault
+        self.state_fault = false;
         // WP-D2-04 task 7: likewise, an earlier invocation's usage is never this one's
         self.usage = InvocationUsage::default();
         let r = self.exchange_in(
@@ -1267,6 +1286,7 @@ impl<T: Transport> BrokerSession<T> {
                             inv,
                             &mut self.host_logs,
                             &mut self.state_calls,
+                            &mut self.state_fault,
                             Stores {
                                 binding: self.state.as_deref(),
                                 request: self.request.as_ref(),
@@ -2182,21 +2202,48 @@ fn finish_output(
 }
 
 /// Dispatches an allowed host call: `log` (slice 3), `state_get` and `state_compare_exchange` (slice 5). `Ok` is the
-/// encoded result. Any other allowed method answers `EXT_UNSUPPORTED`, never a fake success.
+/// encoded result. Any other allowed method answers `EXT_UNSUPPORTED`, never a fake success. `fault` is set when the
+/// store failed a state call on the host side ([`state_fault`]).
 fn dispatch_host(
     method: u16,
     args: &[u8],
     inv: &InFlight,
     logs: &mut u32,
     state_calls: &mut u32,
+    fault: &mut bool,
     store: Stores<'_>,
 ) -> Result<Vec<u8>, ExtError> {
     match method {
         METHOD_LOG => host_log(args, inv, logs).map(|()| Vec::new()),
-        METHOD_STATE_GET => host_state_get(args, state_calls, store),
-        METHOD_STATE_CAS => host_state_cas(args, state_calls, store),
+        METHOD_STATE_GET => host_state_get(args, state_calls, fault, store),
+        METHOD_STATE_CAS => host_state_cas(args, state_calls, fault, store),
         _ => Err(ExtError::Unsupported),
     }
+}
+
+/// Whether a store's refusal of a state call is a host-side fault (the store is unavailable, timed out or errored),
+/// which leaves an `object.committed` delivery undelivered so it is retried: every refusal but a key, value or store
+/// limit (`EXT_WORKER_RESOURCE_EXCEEDED`, the worker's own request it cannot make) and a suspended binding
+/// (`EXT_BINDING_SUSPENDED`, an answer about the binding). A version mismatch is no refusal at all.
+fn state_fault(e: ExtError) -> bool {
+    !matches!(
+        e,
+        ExtError::WorkerResourceExceeded | ExtError::BindingSuspended
+    )
+}
+
+/// `r`, a store's answer, with `fault` set when it is a host-side fault ([`state_fault`]).
+fn store_answer<T>(r: Result<T, ExtError>, fault: &mut bool) -> Result<T, ExtError> {
+    if let Err(e) = r
+        && state_fault(e)
+    {
+        tracing::warn!(
+            err.code = e.code_name(),
+            "nvwk/1: the binding state failed a state call on the host side"
+        );
+        *fault = true;
+    }
+    r
 }
 
 /// The stores a state call may reach: the binding's own, and (S3.8) the context of the request in flight.
@@ -2233,7 +2280,12 @@ fn state_call(args: &[u8], calls: &mut u32, store: Stores<'_>) -> Result<(), Ext
 
 /// Host method 0x0006 `state_get`: the binding's version and value of a key of 1..=256 bytes. Args that do not read, an
 /// unknown critical extension or a key outside its bound are `EXT_WORKER_RESOURCE_EXCEEDED`.
-fn host_state_get(args: &[u8], calls: &mut u32, stores: Stores<'_>) -> Result<Vec<u8>, ExtError> {
+fn host_state_get(
+    args: &[u8],
+    calls: &mut u32,
+    fault: &mut bool,
+    stores: Stores<'_>,
+) -> Result<Vec<u8>, ExtError> {
     state_call(args, calls, stores)?;
     // SEAM-16 INV-EXT-76: read in place; the key stays a borrowed slice of the receive buffer
     let a = match recv::read_state_get_args(args) {
@@ -2242,7 +2294,7 @@ fn host_state_get(args: &[u8], calls: &mut u32, stores: Stores<'_>) -> Result<Ve
     };
     let store = stores.for_key(a.key).ok_or(ExtError::Unsupported)?;
     // SEAM-16 INV-EXT-29: the session serves one binding generation, so this store is that binding's state
-    let v = match store.get(a.key)? {
+    let v = match store_answer(store.get(a.key), fault)? {
         Some((version, value)) => proto::StateGetValue {
             found: true,
             version,
@@ -2258,7 +2310,12 @@ fn host_state_get(args: &[u8], calls: &mut u32, stores: Stores<'_>) -> Result<Ve
 /// one (`has_expected = false`: only if the key is absent). A mismatch is a normal answer (`swapped = false` with the
 /// current version, 0 when absent), and nothing changes. Args over a bound, that do not read or with an unknown critical
 /// extension, a store limit or a version overflow are `EXT_WORKER_RESOURCE_EXCEEDED`, and nothing is stored.
-fn host_state_cas(args: &[u8], calls: &mut u32, stores: Stores<'_>) -> Result<Vec<u8>, ExtError> {
+fn host_state_cas(
+    args: &[u8],
+    calls: &mut u32,
+    fault: &mut bool,
+    stores: Stores<'_>,
+) -> Result<Vec<u8>, ExtError> {
     state_call(args, calls, stores)?;
     // SEAM-16 INV-EXT-76: read in place; key and value stay borrowed until the store copies a value it accepts
     let a = match recv::read_state_cas_args(args) {
@@ -2274,7 +2331,7 @@ fn host_state_cas(args: &[u8], calls: &mut u32, stores: Stores<'_>) -> Result<Ve
     let store = stores.for_key(a.key).ok_or(ExtError::Unsupported)?;
     let expected = a.has_expected.then_some(a.expected_version);
     // SEAM-16 INV-EXT-62: the value is untrusted plugin data; it is stored and returned as bytes and acts on nothing
-    let v = match store.compare_exchange(a.key, expected, a.value)? {
+    let v = match store_answer(store.compare_exchange(a.key, expected, a.value), fault)? {
         CasOutcome::Swapped(version) => proto::StateCasValue {
             swapped: true,
             version,
@@ -2697,7 +2754,7 @@ mod state_tests {
             binding: Some(store),
             request: None,
         };
-        dispatch_host(method, args, &inv(), &mut 0, calls, stores)
+        dispatch_host(method, args, &inv(), &mut 0, calls, &mut false, stores)
     }
 
     /// SEAM-16 §3.12.4 (owner's ruling, 10 November 2026: value ≤ 61,440 B). The cap at its worst case, the longest
@@ -2783,7 +2840,15 @@ mod state_tests {
         let mut n = 0;
         for m in [METHOD_STATE_GET, METHOD_STATE_CAS] {
             assert_eq!(
-                dispatch_host(m, &cas(b"k", None, b"v"), &inv(), &mut 0, &mut n, none),
+                dispatch_host(
+                    m,
+                    &cas(b"k", None, b"v"),
+                    &inv(),
+                    &mut 0,
+                    &mut n,
+                    &mut false,
+                    none
+                ),
                 Err(ExtError::Unsupported)
             );
         }
@@ -2808,6 +2873,7 @@ mod state_tests {
             &inv(),
             &mut 0,
             &mut n,
+            &mut false,
             only,
         );
         assert!(cas_ok.is_ok(), "{cas_ok:?}");
@@ -2819,6 +2885,7 @@ mod state_tests {
                 &inv(),
                 &mut 0,
                 &mut n,
+                &mut false,
                 only
             ),
             Err(ExtError::Unsupported)
@@ -2834,6 +2901,7 @@ mod state_tests {
             &inv(),
             &mut 0,
             &mut n,
+            &mut false,
             both,
         );
         assert!(other.is_ok(), "{other:?}");
@@ -2842,6 +2910,91 @@ mod state_tests {
             binding.get(&corr),
             Ok(None),
             "the context's key never reaches the binding store"
+        );
+    }
+
+    /// A binding store that refuses every call with one code.
+    struct Refusing(ExtError);
+
+    impl StateStore for Refusing {
+        fn get(&self, _key: &[u8]) -> Result<Option<(u64, Vec<u8>)>, ExtError> {
+            Err(self.0)
+        }
+
+        fn compare_exchange(
+            &self,
+            _key: &[u8],
+            _expected: Option<u64>,
+            _value: &[u8],
+        ) -> Result<CasOutcome, ExtError> {
+            Err(self.0)
+        }
+    }
+
+    /// The state-fault mark (what makes an `object.committed` delivery undelivered). DENY: a store that is unavailable
+    /// (or answers any other host-side failure) marks the call, `state_get` and `state_compare_exchange` alike, and the
+    /// worker still gets the store's code. ALLOW: a version mismatch, a refusal the worker caused (a key, value or store
+    /// limit), a suspended binding and a session-side refusal (no store) mark nothing.
+    #[test]
+    fn only_a_host_side_store_failure_marks_a_state_fault() {
+        let get = proto::StateGetArgs {
+            key: b"k".to_vec(),
+            extensions: Default::default(),
+        }
+        .encode_to_vec();
+        let run = |m: u16, args: &[u8], store: Option<&dyn StateStore>| {
+            let mut fault = false;
+            let r = dispatch_host(
+                m,
+                args,
+                &inv(),
+                &mut 0,
+                &mut 0,
+                &mut fault,
+                Stores {
+                    binding: store,
+                    request: None,
+                },
+            );
+            (r.err(), fault)
+        };
+        for e in [
+            ExtError::DependencyUnavailable,
+            ExtError::ProviderUnavailable,
+            ExtError::HookTimeout,
+        ] {
+            let down = Refusing(e);
+            assert_eq!(run(METHOD_STATE_GET, &get, Some(&down)), (Some(e), true));
+            assert_eq!(
+                run(METHOD_STATE_CAS, &cas(b"k", None, b"v"), Some(&down)),
+                (Some(e), true)
+            );
+        }
+        for e in [ExtError::WorkerResourceExceeded, ExtError::BindingSuspended] {
+            let refused = Refusing(e);
+            assert_eq!(
+                run(METHOD_STATE_GET, &get, Some(&refused)),
+                (Some(e), false)
+            );
+            assert_eq!(
+                run(METHOD_STATE_CAS, &cas(b"k", None, b"v"), Some(&refused)),
+                (Some(e), false)
+            );
+        }
+        let healthy = MemoryStateStore::new();
+        assert_eq!(
+            run(METHOD_STATE_CAS, &cas(b"k", None, b"v"), Some(&healthy)),
+            (None, false)
+        );
+        assert_eq!(
+            run(METHOD_STATE_CAS, &cas(b"k", Some(9), b"w"), Some(&healthy)),
+            (None, false),
+            "a version mismatch is an answer"
+        );
+        assert_eq!(healthy.get(b"k"), Ok(Some((1, b"v".to_vec()))));
+        assert_eq!(
+            run(METHOD_STATE_GET, &get, None),
+            (Some(ExtError::Unsupported), false)
         );
     }
 

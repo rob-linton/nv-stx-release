@@ -24,7 +24,7 @@ use nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth;
 use nv_stx_types::id::{KeyId, NamespaceId, SecurityDomainId, TenantId};
 use nv_stx_types::scope::NamespaceScope;
 
-use crate::cp011::BoottimeClock;
+use crate::cp011::{BoottimeClock, key_refusal, note_refusal};
 
 /// The lease asked for (the SEAM-15 §3.11.3 `standard` default, 600 s; the KMS may grant less).
 const LEASE_TTL_MS: u32 = 600_000;
@@ -150,14 +150,16 @@ impl KmsDescriptorAuth {
     /// with no lock held, so one domain's lease never stalls another's tags or checks.
     ///
     /// # Errors
-    /// The KMS's refusal or unavailability (`Err(Some(status))` for a refusal with its `KeyStatus`, `Err(None)` for
-    /// anything else); a lease for another key than the one asked for is `Err(None)`.
+    /// The KMS's refusal or unavailability, as `Err((status, refusal))`: the refusal's `KeyStatus` (`None` for anything
+    /// but a KMS refusal) and the caller's error, cp011's [`key_refusal`] (S4.10e: a policy deny is the concealed,
+    /// non-retryable `ERR_CONCEALED_DENIED`, anything else the key authority unavailable); a lease for another key than
+    /// the one asked for is `(None, unavailable)`.
     fn with_key<R>(
         &self,
         d: &StripeDescriptorV1,
         want: Want,
         f: impl FnOnce(&Held) -> R,
-    ) -> Result<Result<R, Option<KeyStatus>>, NvStxError> {
+    ) -> Result<Result<R, (Option<KeyStatus>, NvStxError)>, NvStxError> {
         let (scope, sd) = owner(d)?;
         let matches = |h: &Held| {
             h.scope == scope
@@ -197,16 +199,15 @@ impl KmsDescriptorAuth {
                 .acquire_working_key(&scope, &mut req, NO_TRACE, &self.clock)
             {
                 Ok(r) => r,
-                Err(ClientError::Refused { status, .. }) => {
-                    tracing::warn!(
-                        ?status,
-                        "storage: the manifest-auth working-key lease was refused"
-                    );
-                    return Ok(Err(Some(status)));
-                }
                 Err(e) => {
-                    tracing::warn!(error = ?e, "storage: no manifest-auth working-key lease");
-                    return Ok(Err(None));
+                    // one classification for every key path (cp011), logged once per (namespace, status)
+                    let refusal = key_refusal(&e);
+                    note_refusal(&scope, "AcquireLease (manifest-auth)", &e, &refusal);
+                    let status = match e {
+                        ClientError::Refused { status, .. } => Some(status),
+                        _ => None,
+                    };
+                    return Ok(Err((status, refusal)));
                 }
             };
         let (key_id, version) = (*lease.key().key_id(), lease.key().version());
@@ -214,7 +215,7 @@ impl KmsDescriptorAuth {
         if let Want::Exact(id, v) = want
             && (id != key_id || v != version)
         {
-            return Ok(Err(None));
+            return Ok(Err((None, unavailable())));
         }
         let h = Arc::new(Held {
             scope,
@@ -249,7 +250,7 @@ impl DescriptorAuth for KmsDescriptorAuth {
     fn signing_key(&self, d: &StripeDescriptorV1) -> Result<StripeAuthKey, NvStxError> {
         match self.with_key(d, Want::Current, |h| stripe_key(&h.key_id, h.version))? {
             Ok(k) => k,
-            Err(_) => Err(unavailable()),
+            Err((_, refusal)) => Err(refusal),
         }
     }
 
@@ -263,7 +264,7 @@ impl DescriptorAuth for KmsDescriptorAuth {
         match self.with_key(d, Self::exact(key)?, |h| h.key.expose_to(&mut sink))? {
             Ok(Ok(())) => sink.tag.ok_or_else(internal),
             Ok(Err(_)) => Err(internal()),
-            Err(_) => Err(unavailable()),
+            Err((_, refusal)) => Err(refusal),
         }
     }
 
@@ -283,8 +284,8 @@ impl DescriptorAuth for KmsDescriptorAuth {
             Ok(Ok(())) => Ok(sink.ok),
             Ok(Err(_)) => Err(internal()),
             // a tag made under a revoked key is not a verified tag: the stripe is an integrity failure
-            Err(Some(KeyStatus::KeyRevoked)) => Ok(false),
-            Err(_) => Err(unavailable()),
+            Err((Some(KeyStatus::KeyRevoked), _)) => Ok(false),
+            Err((_, refusal)) => Err(refusal),
         }
     }
 }

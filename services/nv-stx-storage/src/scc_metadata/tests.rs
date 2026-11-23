@@ -1077,6 +1077,20 @@ fn update_dedup_fixture() -> Vec<u8> {
         .collect()
 }
 
+/// The forwarded update body CP-023 sends for the built-in CP-011 encryption default (laid by the independent encoder,
+/// `tools/fixture-ref/md_nsp_body.py`).
+fn update_encryption_fixture() -> Vec<u8> {
+    let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+        "../../schemas/records/md/fixtures/namespace-security-profile-bodies/v1/update-encryption-builtin-cp011.hex",
+    );
+    let hex = std::fs::read_to_string(p).unwrap();
+    let hex = hex.trim();
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect()
+}
+
 /// S4.9 slice 1 (mirrors the S4.8 pair). ALLOW: a linked build admits the built-in dedup default; an update naming no
 /// dedup, or `none`, is admitted whether CP-009 is linked or not. DENY, before the grant (nothing read or written): a
 /// selected default in a build without CP-009 and another provider release (`EXT_PROVIDER_MISSING`), another chunking
@@ -1158,6 +1172,57 @@ fn allow_dedup_default_with_cp009() {
             .unwrap()
         )
     );
+}
+
+/// S4.10b. ALLOW: a linked build admits the built-in CP-011 default; an explicit none is admitted whether CP-011 is
+/// linked or not. DENY, before the grant (nothing read or written): a selected default in a build without CP-011 and
+/// another provider release (`EXT_PROVIDER_MISSING`), settings on the built-in release (`ERR_UNSUPPORTED`).
+#[test]
+fn s410b_an_encryption_default_is_admitted_only_when_linked_and_built_in() {
+    use nv_stx_metadata::records::namespace_security_profile::{
+        DefaultsUpdate, ENCRYPTION_KIND_NONE, EncryptionDefaultBody, decode_defaults_update,
+    };
+    let builtin = decode_defaults_update(&update_encryption_fixture()).unwrap();
+    assert_eq!(admit_encryption(&builtin, true), Ok(()));
+    assert_eq!(
+        admit_encryption(&builtin, false),
+        Err(nv_stx_errors::ext::EXT_PROVIDER_MISSING)
+    );
+    let mut other_release = builtin.clone();
+    other_release.encryption.provider.as_mut().unwrap().release = vec![0x41; 16];
+    assert_eq!(
+        admit_encryption(&other_release, true),
+        Err(nv_stx_errors::ext::EXT_PROVIDER_MISSING)
+    );
+    let mut settings = builtin.clone();
+    settings.encryption.settings = vec![0xA0];
+    assert_eq!(admit_encryption(&settings, true), Err(err::ERR_UNSUPPORTED));
+    let off = DefaultsUpdate::from(EncryptionDefaultBody {
+        kind: ENCRYPTION_KIND_NONE,
+        ..EncryptionDefaultBody::default()
+    });
+    for linked in [true, false] {
+        assert_eq!(admit_encryption(&off, linked), Ok(()));
+    }
+}
+
+/// S4.10b: the forwarded built-in body through `update_input` in this build: admitted where CP-011 is linked
+/// (`default`, `generic`), `EXT_PROVIDER_MISSING` before the grant in a build without it.
+#[test]
+fn s410b_update_input_admits_the_builtin_encryption_default_only_in_a_cp011_build() {
+    let mut r = profile_request();
+    r.body = update_encryption_fixture();
+    let got = update_input(&r);
+    if cfg!(feature = "provider-cp-011") {
+        let (d, sd) = got.unwrap().body.encryption.selection().unwrap();
+        let nv_stx_types::profile::EncryptionDefault::Selected(p) = d else {
+            panic!("the forwarded default is selected")
+        };
+        assert_eq!(p.provider, nv_stx_types::profile::BUILTIN_CP011_PROVIDER);
+        assert_eq!(sd.unwrap().as_bytes(), &[0x0C; 16]);
+    } else {
+        assert_eq!(got.err(), Some(nv_stx_errors::ext::EXT_PROVIDER_MISSING));
+    }
 }
 
 fn profile_event() -> ProfileEvent {
@@ -1633,6 +1698,83 @@ fn kms2e_ii_a2_the_owner_checks_refusal_is_a_concealed_403_without_audit_ref() {
     let ok = profile_answer(Ok(updated(false)), grant_scope(), &RID, commit);
     assert_eq!(ok.status, 200);
     assert!(!ok.audit_ref.is_empty());
+}
+
+/// S4.10b2-2 (nv-stx3's SEAM-17 ruling Q5 (a), (c)): CP-019's binding refusals reach the caller as registered problems.
+/// A key authority or suite other than the registration's is 422 `MGT_FIELD_INVALID` whose `params.field` names the
+/// body field (never its value), with no AuditRef; no registration is `ERR_FAILED_PREREQUISITE` with no params; and a
+/// `MGT_FIELD_INVALID` that names no field (any other source) carries no params.
+#[test]
+fn s410b22_a_binding_refusal_names_the_field_and_no_registration_is_a_failed_prerequisite() {
+    use nv_stx_cp_019_tikv_metadata::namespace_profile::{
+        FIELD_KEY_AUTHORITY, FIELD_SUITE, FieldInvalid,
+    };
+    let commit = nv_stx_types::id::CommitId::from_bytes([0x77; 16]).unwrap();
+    let answer = |e: nv_stx_errors::NvStxError| {
+        let r = profile_answer(Err(e), grant_scope(), &RID, commit);
+        let p: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        (r, p)
+    };
+    for field in [FIELD_KEY_AUTHORITY, FIELD_SUITE] {
+        let (r, p) = answer(
+            nv_stx_errors::NvStxError::builder(nv_stx_errors::mgt::MGT_FIELD_INVALID)
+                .source(FieldInvalid(field))
+                .build(),
+        );
+        assert_eq!(
+            (r.status, detail_code(&r).as_str()),
+            (422, "MGT_FIELD_INVALID")
+        );
+        assert_eq!(p["params"]["field"], field, "{p}");
+        assert!(r.audit_ref.is_empty());
+        assert_eq!(r.etag_revision, None);
+    }
+    let (r, p) = answer(
+        nv_stx_errors::NvStxError::builder(nv_stx_errors::err::ERR_FAILED_PREREQUISITE).build(),
+    );
+    assert_eq!(detail_code(&r), "ERR_FAILED_PREREQUISITE");
+    assert!(p.get("params").is_none(), "{p}");
+    assert!(r.audit_ref.is_empty());
+    let (r, p) =
+        answer(nv_stx_errors::NvStxError::builder(nv_stx_errors::mgt::MGT_FIELD_INVALID).build());
+    assert_eq!(detail_code(&r), "MGT_FIELD_INVALID");
+    assert!(p.get("params").is_none(), "{p}");
+}
+
+/// S4.10b2-2: storage's re-check admits the forward without a key authority (CP-019 binds it to the registration in
+/// the write's transaction) in a CP-011 build, and still refuses it without CP-011 and with a present malformed one.
+#[test]
+fn s410b22_update_input_admits_a_forward_without_a_key_authority() {
+    use nv_stx_metadata::records::namespace_security_profile::{
+        DefaultsUpdate, decode_defaults_update,
+    };
+    let mut d = decode_defaults_update(&update_encryption_fixture()).unwrap();
+    d.encryption.key_authority = None;
+    let mut r = profile_request();
+    r.body = d.encode();
+    let got = update_input(&r);
+    if cfg!(feature = "provider-cp-011") {
+        let body = got.unwrap().body;
+        assert_eq!(body.encryption.key_authority, None);
+        assert_eq!(
+            body.encryption
+                .requested()
+                .unwrap()
+                .unwrap()
+                .security_domain
+                .as_bytes(),
+            &[0x0C; 16]
+        );
+    } else {
+        assert_eq!(got.err(), Some(nv_stx_errors::ext::EXT_PROVIDER_MISSING));
+    }
+    // DENY: a present key authority with no custody is malformed on the forward too
+    let mut bad: DefaultsUpdate = decode_defaults_update(&update_encryption_fixture()).unwrap();
+    bad.encryption.key_authority.as_mut().unwrap().custody = None;
+    assert_eq!(
+        admit_encryption(&bad, true),
+        Err(err::ERR_MALFORMED_MESSAGE)
+    );
 }
 
 /// A binding create as CP-023 forwards it: `[tenant, namespace, bucket]`, no If-Match, fields 4, 9 and 14 filled,

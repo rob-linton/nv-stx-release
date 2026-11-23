@@ -224,6 +224,18 @@ pub(crate) trait Publish {
         let _ = (ctx, bucket);
         Err(code(err::ERR_UNSUPPORTED))
     }
+    /// (S4.10b2-2; nv-stx7's SEAM-15 ruling Q2 (c)) The revision of `ctx`'s namespace's SecurityDomainRegistration
+    /// `0xC3` row for `security_domain`, `None` when there is none (`crate::cp011::registration_revision`): read only
+    /// after a PUT's `IssueDekBatch` was refused. A port without a metadata store has none.
+    #[cfg(feature = "provider-cp-011")]
+    async fn registration_revision(
+        &self,
+        ctx: &RequestContext,
+        security_domain: nv_stx_types::id::SecurityDomainId,
+    ) -> Result<Option<u64>, NvStxError> {
+        let _ = (ctx, security_domain);
+        Ok(None)
+    }
     /// Option (A): [`Publish::publish`] within `deadline` instead of `req.ctx`'s (spent once the PUT has answered); the
     /// background publication gives each attempt a fresh one. A port without it publishes within `req.ctx`'s.
     #[cfg(feature = "data-path")]

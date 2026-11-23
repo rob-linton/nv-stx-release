@@ -274,6 +274,74 @@ fn a_forwarded_default_decodes_only_through_the_record_rules() {
     assert!(malformed(&no_sd.encode_to_vec()));
 }
 
+/// S4.10b2-2: a forwarded selected default may name no key authority (CP-019 fills it from the namespace's 0xC3
+/// registration), and only the forward may. ALLOW: the forward decodes (both forms) and `requested` answers no key
+/// authority with every other field; bound with `with_key_authority`, the row decodes to exactly that authority. DENY:
+/// a stored row without it (the record's decoder stays strict), a forward with a present but malformed one, and a
+/// forward without it that breaks any other rule.
+#[test]
+fn s410b22_only_a_forward_may_omit_the_key_authority() {
+    use prost::Message;
+    let sel = selected_default([0x0C; 16]);
+    let mut open = sel.clone();
+    open.key_authority = None;
+    let fwd = decode_encryption_default(&open.encode_to_vec()).unwrap();
+    assert_eq!(fwd, open);
+    let both = DefaultsUpdate {
+        encryption: open.clone(),
+        compression: Some(CompressionDefaultBody::of(&Selection::None)),
+        dedup: None,
+    };
+    assert_eq!(decode_defaults_update(&both.encode()).unwrap(), both);
+    let r = fwd.requested().unwrap().expect("selected");
+    assert_eq!(r.key_authority, None);
+    assert_eq!(r.security_domain.as_bytes(), &[0x0C; 16]);
+    assert_eq!(r.settings_digest, [0x5E; 32]);
+    // explicit none is no request
+    assert_eq!(none_encryption().requested().unwrap(), None);
+    // the stored row: refused without it, and exactly the bound one with it
+    assert!(refused(&NamespaceSecurityProfile::new(
+        2,
+        Some(open.clone()),
+        NONE
+    )));
+    assert!(open.selection().is_err(), "the record's own decode");
+    let ka = sel
+        .key_authority
+        .as_ref()
+        .unwrap()
+        .key_authority_ref()
+        .unwrap();
+    let bound = open.clone().with_key_authority(&ka);
+    assert_eq!(bound, sel);
+    let row = NamespaceSecurityProfile::new(2, Some(bound), NONE);
+    let round: NamespaceSecurityProfile = decode_body(&encode_body(&row).unwrap()).unwrap();
+    let (EncryptionDefault::Selected(p), _) = round.encryption_default().unwrap() else {
+        panic!("selected")
+    };
+    assert_eq!(p.key_authority, ka);
+    // DENY: a present key authority is still checked in full on the forward
+    let malformed = |b: &EncryptionDefaultBody| {
+        matches!(
+            decode_encryption_default(&b.encode_to_vec()),
+            Err(MdCodecError::ValueMalformed(_))
+        )
+    };
+    let mut bad_ka = sel.clone();
+    bad_ka.key_authority.as_mut().unwrap().custody = None;
+    assert!(malformed(&bad_ka));
+    let mut zero_ka = sel;
+    zero_ka.key_authority.as_mut().unwrap().authority = vec![0; 16];
+    assert!(malformed(&zero_ka));
+    // DENY: without it, every other rule still holds
+    let mut no_sd = open.clone();
+    no_sd.security_domain_id.clear();
+    assert!(malformed(&no_sd));
+    let mut bad_suite = open;
+    bad_suite.suite_code = 0x0280;
+    assert!(malformed(&bad_suite));
+}
+
 /// S4.8 task 3: the built-in CP-010 compression default as a body (the value the `compression-builtin-v2.hex` and
 /// `update-compression-builtin.hex` fixtures lay by hand).
 fn builtin_compression() -> CompressionDefaultBody {

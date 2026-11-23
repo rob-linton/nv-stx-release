@@ -135,6 +135,8 @@ mod stripe_auth;
 #[cfg(feature = "data-path")]
 mod time_sampler;
 mod time_status;
+// S5.10 task 3 (SEAM-09 §3.17): the payload pool bytes gauge, one log line per change
+mod registered_bytes;
 // D36 D9-2a (plan §4): the lease pools and the PUT ingress, wired by D9-4 like `exec`; unit-tested here
 #[allow(dead_code, reason = "wired by D9-4")]
 mod windows;

@@ -392,6 +392,29 @@
           "services": { "type": "array", "maxItems": 3, "items": { "type": "string", "enum": ["kms", "storage", "lb"] } }
         }
       },
+      "WebhookFilePut": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "PUT /v1/system/config/webhook-files/{webhook_file_name}'s body (CP-001 / S4.23 T2 (b) P1): nv-stx-mgmt-api `webhook_files::WebhookFilePut`. kind key is a destination's raw signing key (24-64 bytes); kind trust_anchor is one or more PEM certificates (at most 65536 bytes). content_b64 is the file's bytes as padded standard base64 (RFC 4648 §4), no whitespace; it is never logged, audited or answered",
+        "required": ["kind", "content_b64"],
+        "properties": {
+          "kind": { "type": "string", "enum": ["key", "trust_anchor"] },
+          "content_b64": { "type": "string", "maxLength": 87384, "pattern": "^[A-Za-z0-9+/]*={0,2}$" }
+        }
+      },
+      "WebhookFileDelivered": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "PUT /v1/system/config/webhook-files/{webhook_file_name}'s answer (CP-001 / S4.23 T2 (b) P1): nv-stx-mgmt-api `webhook_files::WebhookFileDelivered`: the name, the kind, the absolute path the node wrote (<name>.key or <name>-ca.pem in /var/lib/nv-stx/services/storage/webhook), the content's SHA-256 (64 lowercase hex) and its length; never the content",
+        "required": ["name", "kind", "path", "sha256", "bytes"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$" },
+          "kind": { "type": "string", "enum": ["key", "trust_anchor"] },
+          "path": { "type": "string", "pattern": "^/var/lib/nv-stx/services/storage/webhook/[a-z0-9][a-z0-9._-]{0,63}(\\.key|-ca\\.pem)$" },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "bytes": { "type": "integer", "minimum": 1, "maximum": 65536 }
+        }
+      },
       "NodeConfigValidation": {
         "type": "object",
         "additionalProperties": false,
@@ -2433,7 +2456,7 @@
       "NamespaceSecurityProfileUpdate": {
         "type": "object",
         "additionalProperties": false,
-        "description": "PATCH /v1/namespaces/{namespace_id}/security-profile (KMS 2e (ii-a2), API-B14; SEAM-02 NamespaceSecurityProfile): the namespace's default encryption. kind none is explicit no encryption; selected is refused 501 at the handler until a later slice. (S4.8 task 3) compression_default, optional, is the default compression of buckets created afterwards: kind none, or kind selected with the provider release (SEAM-02 ProviderRef: package, release and release_digest in their text forms), codec and codec_version; absent keeps the stored default. A selected provider other than the release of CP-010 the host links statically is refused EXT_PROVIDER_MISSING (also in a build that does not link it), another codec of it ERR_UNSUPPORTED, compression with encryption ERR_UNSUPPORTED; nothing is stored. The row is ProductDispatch(ProductAdmin) at cluster authority: on this host it answers 501 ERR_FEATURE_PLANNED until the agent's dispatch to CP-023 ships",
+        "description": "PATCH /v1/namespaces/{namespace_id}/security-profile (KMS 2e (ii-a2), API-B14; SEAM-02 NamespaceSecurityProfile): the namespace's default encryption. kind none is explicit no encryption. (S4.10b) kind selected makes buckets created afterwards encrypted: the provider release (SEAM-02 ProviderRef in its text forms), suite and suite_version and security_domain_id (the SecurityDomainId new buckets join), all required, and key_authority (a KeyAuthorityId and its custody and transport ProfileRefs), optional. (S4.10b2-2) The default is bound to the security domain's registration (POST /v1/namespaces/{namespace_id}/keys/security-domains): no registration is ERR_FAILED_PREREQUISITE, a key_authority or suite other than the registration's MGT_FIELD_INVALID with params.field naming it, and an absent key_authority is filled from the registration, which is the one stored. A provider other than the release of CP-011 the host links statically is refused EXT_PROVIDER_MISSING (also in a build that does not link it), another suite ERR_UNSUPPORTED, a missing or zero security domain MGT_FIELD_INVALID, encryption with a selected compression_default ERR_UNSUPPORTED; nothing is stored. CP-011 takes no settings. The security domain is not registered with the KMS by this route. (S4.8 task 3) compression_default, optional, is the default compression of buckets created afterwards: kind none, or kind selected with the provider release (SEAM-02 ProviderRef: package, release and release_digest in their text forms), codec and codec_version; absent keeps the stored default. A selected provider other than the release of CP-010 the host links statically is refused EXT_PROVIDER_MISSING (also in a build that does not link it), another codec of it ERR_UNSUPPORTED, compression with encryption ERR_UNSUPPORTED; nothing is stored. The row is ProductDispatch(ProductAdmin) at cluster authority: on this host it answers 501 ERR_FEATURE_PLANNED until the agent's dispatch to CP-023 ships",
         "required": ["encryption_default"],
         "properties": {
           "encryption_default": {
@@ -2441,7 +2464,46 @@
             "additionalProperties": false,
             "required": ["kind"],
             "properties": {
-              "kind": { "type": "string", "enum": ["none", "selected"] }
+              "kind": { "type": "string", "enum": ["none", "selected"] },
+              "provider": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["package", "release", "release_digest"],
+                "properties": {
+                  "package": { "type": "string", "enum": ["pk_6d29kxy51baxdy3rardv24k2j0"], "description": "The built-in CP-011 provider's package, the only value accepted until OD-EXT-03 (nv_stx_types::profile::BUILTIN_CP011_PROVIDER)." },
+                  "release": { "type": "string", "enum": ["rl_1wn2ft1gbrvcas2r2mhhm2py7z"], "description": "The built-in CP-011 provider's release, the only value accepted until OD-EXT-03." },
+                  "release_digest": { "type": "string", "enum": ["sha256:2a97eac09f654740c9e1e4e1f688a95eb0a8ae37a641d7f5023ae947fdc837ef"], "description": "The built-in CP-011 provider's release digest, the only value accepted until OD-EXT-03." }
+                }
+              },
+              "suite": { "type": "string", "enum": ["aes-256-gcm"] },
+              "suite_version": { "type": "integer", "enum": [1] },
+              "key_authority": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["authority", "custody", "transport"],
+                "properties": {
+                  "authority": { "type": "string", "pattern": "^ka_[0-9a-hjkmnp-tv-z]{26}$" },
+                  "custody": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["id", "version"],
+                    "properties": {
+                      "id": { "type": "string", "pattern": "^[a-z0-9-]{1,63}$" },
+                      "version": { "type": "integer", "minimum": 0, "maximum": 65535 }
+                    }
+                  },
+                  "transport": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["id", "version"],
+                    "properties": {
+                      "id": { "type": "string", "pattern": "^[a-z0-9-]{1,63}$" },
+                      "version": { "type": "integer", "minimum": 0, "maximum": 65535 }
+                    }
+                  }
+                }
+              },
+              "security_domain_id": { "type": "string", "pattern": "^sd_[0-9a-hjkmnp-tv-z]{26}$" }
             }
           },
           "compression_default": {
@@ -2685,7 +2747,7 @@
       "NamespaceSecurityProfileView": {
         "type": "object",
         "additionalProperties": false,
-        "description": "A namespace's security profile as recorded (KMS 2e (ii-a2), API-B14): its ID, its default encryption and its revision, the SEAM-17 §3.4 Revision as a JSON decimal string. (S4.8 task 3) compression_default, the kind of the compression default the version was written with, is present when the request named one; (S4.9 slice 1) dedup_default likewise",
+        "description": "A namespace's security profile as recorded (KMS 2e (ii-a2), API-B14): its ID, its default encryption and its revision, the SEAM-17 §3.4 Revision as a JSON decimal string. (S4.10b) encryption_default.kind is the kind the version was written with. (S4.8 task 3) compression_default, the kind of the compression default the version was written with, is present when the request named one; (S4.9 slice 1) dedup_default likewise",
         "required": ["namespace_id", "encryption_default", "revision"],
         "properties": {
           "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" },
@@ -3886,6 +3948,52 @@
           "code": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]{0,63}$" }
         }
       },
+      "ImportCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/imports (S4.18 T5-2, API-C11; SEAM-24 §3.16 ImportAdmission): source names the export package through a Destination row of THIS namespace (dest_id, 32 lowercase hex digits; the package root is its bucket/prefix + nvstx-exp/v1/{export_id}/; a row of another namespace is the concealed 404 and nothing is read); source_anchor_spki is the operator-supplied SubjectPublicKeyInfo (DER, standard base64) of the storage leaf that signed the export manifest (I2; never trust on first use); bucket_mapping maps every bucket the package holds, once, onto an existing bucket of this namespace (I5). Unknown members are refused",
+        "required": ["source", "source_anchor_spki", "bucket_mapping"],
+        "properties": {
+          "source": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["dest_id", "export_id"],
+            "properties": {
+              "dest_id": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+              "export_id": { "type": "string", "pattern": "^xp_[0-9a-hjkmnp-tv-z]{26}$" }
+            }
+          },
+          "source_anchor_spki": { "type": "string", "minLength": 4, "maxLength": 2048, "pattern": "^[A-Za-z0-9+/]+={0,2}$" },
+          "bucket_mapping": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 64,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["source", "destination"],
+              "properties": {
+                "source": { "type": "string", "minLength": 3, "maxLength": 63 },
+                "destination": { "type": "string", "minLength": 3, "maxLength": 63 }
+              }
+            }
+          }
+        }
+      },
+      "ImportView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One import into this namespace as the kernel holds it (S4.18 T5-2, API-C11; SEAM-24 §3.16): its ID, the export it reads, and state admitted, refused, publishing, completed or failed. refused is ImportAdmission's refusal (I1-I5), terminal; code names the SEAM-20 code of a refused or failed import and nothing more; objects_published and objects_total (decimal strings) count the package's objects published through PublishImport so far and in the verified manifest",
+        "required": ["import_id", "export_id", "state", "objects_published", "objects_total"],
+        "properties": {
+          "import_id": { "type": "string", "pattern": "^im_[0-9a-hjkmnp-tv-z]{26}$" },
+          "export_id": { "type": "string", "pattern": "^xp_[0-9a-hjkmnp-tv-z]{26}$" },
+          "state": { "type": "string", "enum": ["admitted", "refused", "publishing", "completed", "failed"] },
+          "code": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]{0,63}$" },
+          "objects_published": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "objects_total": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }
+        }
+      },
       "RestoreCreate": {
         "type": "object",
         "additionalProperties": false,
@@ -3922,8 +4030,8 @@
       "RestoreView": {
         "type": "object",
         "additionalProperties": false,
-        "description": "One restore as the kernel holds it (S4.18 T4-1, API-B22; SEAM-24 §3.14.2 RestoreRecord): state; source (the policy, the resolved checkpoint sequence as a decimal string and, once planned, the sealed checkpoint and its manifest digest); target mode; the plan digest (hex) once planned; failure.code (a registered SEAM-20 code name) exactly when failed; dependencies (each list empty unless a later slice fills it; unsupported_schemas names what V4 refused); the trust anchor only as trust_anchor_fingerprint, the SHA-256 of its SubjectPublicKeyInfo DER (never the key); stage_generation (S4.18 T4-2), a decimal string: 0 until the restore is started, then the generation each start moved it to (a resume fences every staging writer of an older one)",
-        "required": ["restore_id", "state", "source", "mode", "dependencies", "trust_anchor_fingerprint", "stage_generation"],
+        "description": "One restore as the kernel holds it (S4.18 T4-1, API-B22; SEAM-24 §3.14.2 RestoreRecord): state; source (the policy, the resolved checkpoint sequence as a decimal string and, once planned, the sealed checkpoint and its manifest digest); target mode; the plan digest (hex) once planned; failure.code (a registered SEAM-20 code name) exactly when failed; dependencies (each list empty unless a later slice fills it; unsupported_schemas names what V4 refused); the trust anchor only as trust_anchor_fingerprint, the SHA-256 of its SubjectPublicKeyInfo DER (never the key); stage_generation (S4.18 T4-2), a decimal string: 0 until the restore is started, then the generation each start moved it to (a resume fences every staging writer of an older one); discard_pending (S4.18 T4-3a), whether an aborted or failed restore's staged rows are still owed their bounded discard (the namespace's next restore waits for it)",
+        "required": ["restore_id", "state", "source", "mode", "dependencies", "trust_anchor_fingerprint", "stage_generation", "discard_pending"],
         "properties": {
           "restore_id": { "type": "string", "pattern": "^rd_[0-9a-hjkmnp-tv-z]{26}$" },
           "state": { "type": "string", "enum": ["planning", "planned", "validated", "staging", "staged", "verified", "promoting", "completed", "failed", "aborted"] },
@@ -3959,7 +4067,8 @@
             }
           },
           "trust_anchor_fingerprint": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
-          "stage_generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }
+          "stage_generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "discard_pending": { "type": "boolean" }
         }
       },
       "BackupPolicyVerify": {
