@@ -352,6 +352,180 @@ fn a_binding_bump_while_the_job_runs_refuses_the_old_worker_s_late_finish() {
     fenced_code(block_on(old.rebind(&mem, &s, bucket(), u, &BD, 1)));
 }
 
+/// S3.9 (CT-EXT-38): the binding `BD` of `bucket()` at `generation`, in the given desired state and mode, written to the
+/// double in place of every row of the binding (one live row, as CP-019's change leaves it).
+fn set_binding(
+    mem: &Mem,
+    s: &MetadataScope,
+    generation: u64,
+    desired: nv_stx_metadata::records::plugin_binding::DesiredState,
+    mode: nv_stx_metadata::records::plugin_binding::DisableMode,
+) {
+    use nv_stx_metadata::authority::{PluginBindingKey, Record, RecordKey};
+    use nv_stx_metadata::records::plugin_binding::{
+        DesiredState, EffectiveState, HookMode, PluginBinding, Subscription,
+    };
+    const BD: [u8; 16] = [0xBD; 16];
+    let key = |g| {
+        PluginBindingKey::binding(
+            bucket(),
+            nv_stx_types::id::BindingId::from_bytes(BD).unwrap(),
+            g,
+        )
+        .unwrap()
+        .encode(s)
+        .unwrap()
+    };
+    let b = PluginBinding {
+        binding_id: BD.to_vec(),
+        generation,
+        bucket_id: bucket().as_bytes().to_vec(),
+        installation_id: vec![0x55; 16],
+        installation_generation: 1,
+        release_digest: vec![0x5E; 32],
+        schema_digest: vec![0xCD; 32],
+        desired_state: desired as i32,
+        disable_mode: mode as i32,
+        effective_state: if desired == DesiredState::Enabled {
+            EffectiveState::Active as i32
+        } else {
+            EffectiveState::Disabled as i32
+        },
+        reason: 0,
+        subscriptions: vec![Subscription {
+            hook: 8,
+            mode: HookMode::Async as i32,
+            required: false,
+            deadline_ms: 0,
+        }],
+        order: 1,
+        output: None,
+        created_by: None,
+        settings: None,
+    };
+    let mut body = Vec::new();
+    b.encode_body(&mut body).unwrap();
+    let mut rows = mem.rows.lock().unwrap();
+    for g in 1..generation {
+        rows.remove(&key(g));
+    }
+    rows.insert(key(generation), (1, body));
+}
+
+/// S3.9 (CT-EXT-38; the existing fence path: Job field 21 and the lease). A job enqueued under binding generation 1,
+/// its lease bound to the binding's bucket. ALLOW: while generation 1 is live, its checkpoint is written and
+/// `check_lease` (the output port's begin/finish check) passes; a drain (generation 2 disabled with drain) still
+/// serves the recorded old-generation work. DENY: once a cancel committed (generation 2 disabled with cancel) the stale
+/// worker's checkpoint is refused `MD_LEASE_FENCED` (`EXT_LEASE_FENCED` at the worker boundary) with nothing written,
+/// and so is `check_lease`.
+#[test]
+fn s39_a_cancelled_bindings_stale_lease_is_fenced_at_checkpoint_and_output() {
+    use nv_stx_metadata::records::plugin_binding::{DesiredState, DisableMode};
+    static NOW: AtomicU64 = AtomicU64::new(12_500_000);
+    fn now() -> u64 {
+        NOW.load(Ordering::SeqCst)
+    }
+    let (mem, c) = (Mem::default(), ctx());
+    let s = scope(&c);
+    let w = Jobs::with_holder(A, now);
+    let bound = JobInput {
+        binding: Some(([0xBD; 16], 1)),
+        ..input()
+    };
+    let j = block_on(w.enqueue(&mem, &s, bucket(), bound)).unwrap();
+    let lease = block_on(w.claim(&mem, &s, bucket(), j))
+        .unwrap()
+        .bound_in(bucket());
+    block_on(w.heartbeat(&mem, &s, bucket(), &lease)).unwrap();
+    // ALLOW: generation 1 live
+    set_binding(&mem, &s, 1, DesiredState::Enabled, DisableMode::Unspecified);
+    block_on(w.checkpoint(&mem, &s, bucket(), &lease, b"one")).unwrap();
+    block_on(w.check_lease(&mem, &s, &lease)).unwrap();
+    // ALLOW: a drain lets the recorded old-generation work go on
+    set_binding(&mem, &s, 2, DesiredState::Disabled, DisableMode::Drain);
+    block_on(w.checkpoint(&mem, &s, bucket(), &lease, b"two")).unwrap();
+    block_on(w.check_lease(&mem, &s, &lease)).unwrap();
+    // DENY: the cancel committed (moved on from the drain to generation 3)
+    set_binding(&mem, &s, 3, DesiredState::Disabled, DisableMode::Cancel);
+    let before = job(&mem, &s, j);
+    fenced_code(block_on(w.checkpoint(&mem, &s, bucket(), &lease, b"three")));
+    fenced_code(block_on(w.check_lease(&mem, &s, &lease)));
+    assert_eq!(
+        job(&mem, &s, j),
+        before,
+        "the fenced checkpoint wrote nothing"
+    );
+    assert_eq!(before.progress, b"two".to_vec());
+    // DENY: a cancel straight from generation 1 fences the same way
+    let (mem, c) = (Mem::default(), ctx());
+    let s = scope(&c);
+    let j = block_on(w.enqueue(&mem, &s, bucket(), bound)).unwrap();
+    let lease = block_on(w.claim(&mem, &s, bucket(), j))
+        .unwrap()
+        .bound_in(bucket());
+    block_on(w.heartbeat(&mem, &s, bucket(), &lease)).unwrap();
+    set_binding(&mem, &s, 2, DesiredState::Disabled, DisableMode::Cancel);
+    fenced_code(block_on(w.checkpoint(&mem, &s, bucket(), &lease, b"x")));
+    fenced_code(block_on(w.check_lease(&mem, &s, &lease)));
+}
+
+/// S3.9 (CT-EXT-38; the pilot review's HIGH): a job recorded with no binding (a `job.requested` job enqueued before
+/// its binding was read) is bound at its claim, in the claim's transaction, to the binding its delivery runs under: the
+/// lease and the record carry generation 1 before any worker step. DENY: once the binding is cancelled, the stale
+/// worker's checkpoint and `check_lease` (its `finish_output`'s check) are refused `MD_LEASE_FENCED` with nothing
+/// written. ALLOW: on the live binding both pass; a job that already names a binding keeps it at a later claim.
+#[test]
+fn s39_a_requested_job_with_no_binding_is_bound_at_its_claim_and_fenced_by_a_cancel() {
+    use nv_stx_metadata::records::plugin_binding::{DesiredState, DisableMode};
+    static NOW: AtomicU64 = AtomicU64::new(12_600_000);
+    fn now() -> u64 {
+        NOW.load(Ordering::SeqCst)
+    }
+    let (mem, c) = (Mem::default(), ctx());
+    let s = scope(&c);
+    let w = Jobs::with_holder(A, now);
+    let j = block_on(w.enqueue(&mem, &s, bucket(), input())).unwrap();
+    assert!(job(&mem, &s, j).binding_id.is_empty(), "enqueued with none");
+    let lease = block_on(w.claim_bound(&mem, &s, bucket(), j, Some(([0xBD; 16], 1))))
+        .unwrap()
+        .bound_in(bucket());
+    let r = job(&mem, &s, j);
+    assert_eq!(
+        (r.binding_id.as_slice(), r.binding_generation),
+        (&[0xBD; 16][..], 1)
+    );
+    assert_eq!(lease.binding_generation, 1);
+    block_on(w.heartbeat(&mem, &s, bucket(), &lease)).unwrap();
+    // ALLOW: the live binding
+    set_binding(&mem, &s, 1, DesiredState::Enabled, DisableMode::Unspecified);
+    block_on(w.checkpoint(&mem, &s, bucket(), &lease, b"live")).unwrap();
+    block_on(w.check_lease(&mem, &s, &lease)).unwrap();
+    // DENY: the cancel committed
+    set_binding(&mem, &s, 2, DesiredState::Disabled, DisableMode::Cancel);
+    let before = job(&mem, &s, j);
+    fenced_code(block_on(w.checkpoint(&mem, &s, bucket(), &lease, b"stale")));
+    fenced_code(block_on(w.check_lease(&mem, &s, &lease)));
+    assert_eq!(
+        job(&mem, &s, j),
+        before,
+        "the fenced checkpoint wrote nothing"
+    );
+    // a job that names a binding keeps it: a takeover claim offering another never rewrites fields 20/21
+    let (mem, c) = (Mem::default(), ctx());
+    let s = scope(&c);
+    let bound = JobInput {
+        binding: Some(([0xBD; 16], 3)),
+        ..input()
+    };
+    let j = block_on(w.enqueue(&mem, &s, bucket(), bound)).unwrap();
+    block_on(w.claim_bound(&mem, &s, bucket(), j, Some(([0xEE; 16], 9)))).unwrap();
+    let r = job(&mem, &s, j);
+    assert_eq!(
+        (r.binding_id.as_slice(), r.binding_generation),
+        (&[0xBD; 16][..], 3)
+    );
+}
+
 /// Slice 5 (XO Q3, owed since slice 1): DENY a hostile heartbeat flood. A worker heartbeating a running job in a tight
 /// loop gets answers from reads of the durable record: the coordinator writes the job at most once per `RENEW_MIN_MS`,
 /// and a worker whose lease moved on is still refused inside that window. ALLOW: the worker's 15 s cadence renews

@@ -514,6 +514,8 @@ fn ct_bak_20_fail_staging_keeps_the_head_only_when_rows_are_owed() {
         let r = record_of(&mem, &s, R).unwrap();
         assert_eq!(r.failure_code, "BAK_SCHEMA_UNSUPPORTED");
         assert_eq!(seen.lock().unwrap()[0].discard_pending, rows);
+        // (T4-3d) the stage_failed row names the batches the record had staged
+        assert_eq!(seen.lock().unwrap()[0].batches_staged, u64::from(rows));
         let open = head_of(&mem, &s).unwrap().open;
         assert_eq!(open, rows.then(|| vec![R; 16]));
         if rows {
@@ -522,6 +524,29 @@ fn ct_bak_20_fail_staging_keeps_the_head_only_when_rows_are_owed() {
             assert_eq!(head_of(&mem, &s).unwrap().open, None);
         }
     }
+}
+
+/// (S4.18 T4-3d) ALLOW: the RestoreStage scope of a restore reads its own record now (the storage kernel's fence check
+/// before any staging call), writing nothing. DENY: a scope of another restore of the same namespace reads none of it,
+/// and a scope of another purpose is refused.
+#[test]
+fn ct_bak_20_t43d_staging_record_reads_only_the_scopes_own_restore() {
+    let (mem, s) = staging_restore();
+    let before = mem.snapshot();
+    let r = block_on(crate::restore_stage::staging_record(&mem, &sscope(A, R)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.restore_id, vec![R; 16]);
+    assert_eq!(r.stage_generation, 1);
+    assert_eq!(mem.snapshot(), before);
+    // another restore's scope: its own record, which does not exist
+    assert_eq!(
+        block_on(crate::restore_stage::staging_record(&mem, &sscope(A, 0xD2))).unwrap(),
+        None
+    );
+    // a RestoreAdmin scope is not a staging scope
+    let e = block_on(crate::restore_stage::staging_record(&mem, &s)).unwrap_err();
+    assert_eq!(e.code(), md::MD_SCOPE_VIOLATION);
 }
 
 // S4.18 T4-3b: Staged → Verified, reusing this module's staging fixtures
