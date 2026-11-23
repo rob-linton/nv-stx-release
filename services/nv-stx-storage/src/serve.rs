@@ -1380,6 +1380,8 @@ pub(crate) async fn product_prestart(
                         .as_ref()
                         .map(crate::product_start::Checked::digest),
                     capability,
+                    // q192 G5 PR2: the configured pools are the only mounts the SCC pool adopt takes
+                    &cfg.pools,
                     // (S4.18 B3a, F1) a `backup-loopback` build serves CP-005's repository read through this exec
                     // server, deciding with the configured CP-018 release only (none admitted: a namespace selecting
                     // it is refused); each read is refused before the mint unless the current decision is development

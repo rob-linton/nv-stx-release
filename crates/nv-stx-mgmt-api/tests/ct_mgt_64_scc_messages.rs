@@ -38,9 +38,10 @@ use nv_stx_mgmt_api::scc::{
     KmsAdminResult, MAX_PACKET_BYTES, NamespaceFamily, NamespaceMetricsQuery,
     NamespaceMetricsReport, NsMetricsAssembler, NsMetricsRefusal, Origin, OriginFrom,
     ProductDispatch, ProductDispatchResult, ProviderOrigin, Role, ScBody, ScMessage, SccRefusal,
-    StorageDiscoveryEntry, StorageDiscoveryQuery, StorageDiscoveryReport, check_capability_report,
-    check_hello, check_hello_ack, check_origin, decode_packet, encode_packet, may_product_dispatch,
-    may_query_ns_metrics, may_relay_dev_faults, may_relay_kms_admin,
+    StorageDiscoveryEntry, StorageDiscoveryQuery, StorageDiscoveryReport, StoragePoolAdopt,
+    StoragePoolAdoptResult, check_capability_report, check_hello, check_hello_ack, check_origin,
+    decode_packet, encode_packet, may_product_dispatch, may_query_ns_metrics, may_relay_dev_faults,
+    may_relay_kms_admin,
 };
 use nv_stx_telemetry::export::channel::{
     BodyError, FamilyValue, HistogramValue, LabelPair, SampleValue, sample_value,
@@ -203,6 +204,31 @@ fn expected_body(name: &str) -> ScBody {
             request_id: 7,
             error: "ERR_DEPENDENCY_UNAVAILABLE".into(),
             ..StorageDiscoveryReport::default()
+        }),
+        // q192 G5 PR2: the storage pool adoption and its answers (tags 16 and 17)
+        "storage-pool-adopt" => ScBody::StoragePoolAdopt(StoragePoolAdopt {
+            request_id: 9,
+            mount: "/mnt/kingston1tb".into(),
+            fs_uuid: (0x01..=0x10).collect(),
+        }),
+        "storage-pool-adopt-result" | "storage-pool-adopt-already" => {
+            ScBody::StoragePoolAdoptResult(StoragePoolAdoptResult {
+                request_id: 9,
+                outcome: if name == "storage-pool-adopt-result" {
+                    1
+                } else {
+                    2
+                },
+                pool_id: vec![0x13; 16],
+                fs_uuid: (0x01..=0x10).collect(),
+                error: String::new(),
+            })
+        }
+        "storage-pool-adopt-refused" => ScBody::StoragePoolAdoptResult(StoragePoolAdoptResult {
+            request_id: 9,
+            outcome: 3,
+            error: "PF_ADOPT_NOT_XFS".into(),
+            ..StoragePoolAdoptResult::default()
         }),
         "fault-result-armed" => ScBody::FaultResult(fault_result(fid(), FaultState::Armed, 0)),
         "fault-result-disarmed" => {
@@ -445,8 +471,9 @@ fn ct_mgt_64_golden_fixtures() {
     let count = |op: &str, ok: bool| all.iter().filter(|c| c.op == op && c.ok == ok).count();
     // Non-vacuity: each decoder and the check see accepted and refused inputs.
     // 27 = 16 + 4 namespace metrics cases (S4.22) + 3 storage discovery cases (S1.6 task 5) + S4.13 slice 1's
-    // capability query, two capability reports and the storage HelloAck offering capability-report.v1
-    assert_eq!(count("packet", true), 27);
+    // capability query, two capability reports and the storage HelloAck offering capability-report.v1; 31 with q192 G5
+    // PR2's adopt request and its three answers (adopted, already adopted, refused)
+    assert_eq!(count("packet", true), 31);
     assert_eq!(count("capability", true), 2);
     assert_eq!(count("capability", false), 2);
     assert_eq!(count("packet", false), 4);
@@ -669,9 +696,9 @@ fn ct_mgt_64_hello_major_check() {
 #[test]
 fn ct_mgt_64_deny_empty_envelope() {
     assert_eq!(decode_packet(&[]), Err(SccRefusal::EmptyEnvelope));
-    // An envelope whose only field is a tag this version does not define (16, length-delimited; 7-9 are the S2.13
-    // fault messages, 14/15 the capability pair).
-    let unknown = [0x82, 0x01, 0x02, 0x08, 0x01];
+    // An envelope whose only field is a tag this version does not define (18, length-delimited; 7-9 are the S2.13
+    // fault messages, 14/15 the capability pair, 16/17 the pool-adopt pair).
+    let unknown = [0x92, 0x01, 0x02, 0x08, 0x01];
     assert_eq!(decode_packet(&unknown), Err(SccRefusal::EmptyEnvelope));
     // The ruling's condition 2: a build without dev-failpoints has no decoder for tags 7 and 8 (a FaultArm with only
     // a 20-byte id; a FaultDisarm with only `all`), so they are an empty envelope there.

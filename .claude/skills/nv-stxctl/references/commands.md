@@ -14,7 +14,7 @@ Do not edit between the markers: regenerate with `nv-stxctl --output raw schema 
 output in place. `cargo test -p nv-stxctl` (`commands::skill_tests::the_skill_index_is_generated`) fails on any drift.
 
 <!-- generated:commands -->
-### Node authority (`agent.mgmt`) (77)
+### Node authority (`agent.mgmt`) (78)
 
 - `accounts create --login <login> --roles <node_roles> [--password-file <secret_file>] [--password-ssm <ssm_parameter>] [--idempotency-key <idempotency_key>]`: Creates a local account; the password only from a 0600 file or the operator host's SSM helper (one of the two is required).
 - `accounts disable <principal_id> [--idempotency-key <idempotency_key>]`: Disables a local account.
@@ -51,6 +51,7 @@ output in place. `cargo test -p nv-stxctl` (`commands::skill_tests::the_skill_in
 - `node services [<node_id>]`: A node's services.
 - `node show [<node_id>]`: One node (this node when no ID is given, read from readiness).
 - `node storage-discoveries show [--node <node_id>]`: What storage's read-only discovery pass found on a node.
+- `node storage-pools adopt --mount <path> --fs-uuid <fs_uuid> [--node <node_id>] [--idempotency-key <idempotency_key>]`: Adopts a mounted XFS filesystem on a node as a storage pool (the fs UUID must match the one udev recorded); prints the pool's ID, fs UUID and mount.
 - `node topology show [--node <node_id>]`: A node's topology.
 - `operations list`: The node's operations.
 - `operations show <op_id> [--wait[=<wait_seconds>]]`: One operation; --wait polls until it is terminal (a limit reached first exits 17).

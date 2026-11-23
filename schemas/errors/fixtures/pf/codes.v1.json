@@ -16,6 +16,17 @@
     "PF_LENGTH_OVERFLOW": "0x0400000C limit_exceeded no none",
     "PF_IO": "0x0400000D device_lost reselect none",
     "PF_REPAIR_NOT_NEEDED": "0x0400000E state_conflict no none",
-    "PF_BACKPRESSURE": "0x0400000F overloaded backoff none"
+    "PF_BACKPRESSURE": "0x0400000F overloaded backoff none",
+    "PF_ADOPT_MOUNT_REFUSED": "0x04000010 validation_failed no none",
+    "PF_ADOPT_NOT_XFS": "0x04000011 validation_failed no none",
+    "PF_ADOPT_FS_UUID_MISMATCH": "0x04000012 validation_failed no none",
+    "PF_ADOPT_FS_UUID_UNOBSERVED": "0x04000013 validation_failed no none",
+    "PF_ADOPT_DEVICE_EXCLUDED": "0x04000014 validation_failed no none",
+    "PF_ADOPT_POOL_ROOT_REFUSED": "0x04000015 validation_failed no none",
+    "PF_ADOPT_MOUNT_ROOT_NOT_EMPTY": "0x04000016 validation_failed no none",
+    "PF_ADOPT_MOUNT_ROOT_NOT_WRITABLE": "0x04000017 validation_failed no none",
+    "PF_ADOPT_DESCRIPTOR_FOREIGN": "0x04000018 validation_failed no none",
+    "PF_ADOPT_ALLOCATION_INVALID": "0x04000019 validation_failed no none",
+    "PF_POOL_ALREADY_ADOPTED": "0x0400001A already_exists no none"
   }
 }

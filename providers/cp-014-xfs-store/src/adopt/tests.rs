@@ -1281,3 +1281,446 @@ fn pilot_plain_dir_writes_the_pool_without_xfs_or_a_mount() {
         Kind::PoolRootNotEmpty
     );
 }
+
+// ---- adopt_managed: the management route's entry (q192 G5 PR2; SEAM-04 owner rulings of 24 November 2026) ----
+
+/// Runs the managed entry with a draw that answers `POOL` and counts its calls: (result, trace, draws).
+fn run_counted(
+    args: &ManagedAdoptRequest,
+    host: &HostView,
+) -> (Result<Adoption, Refusal>, Vec<Op>, usize) {
+    let mut draws = 0usize;
+    let (r, t) = run_managed(
+        args,
+        host,
+        &mut || {
+            draws += 1;
+            Ok(PoolId::from_bytes(POOL).unwrap())
+        },
+        &mut |_, _| false,
+    );
+    (r, t, draws)
+}
+
+/// Runs a managed case that must refuse before any write: no draw, no operation, and the tree byte-identical.
+fn denied_managed(bed: &Bed, args: &ManagedAdoptRequest) -> Kind {
+    let before = bed.snapshot();
+    let (r, t, draws) = run_counted(args, &bed.host());
+    let k = r.expect_err("the case was accepted").kind;
+    assert!(t.is_empty(), "{k:?}: wrote {t:?}");
+    assert_eq!(draws, 0, "{k:?}: drew a pool ID for a refused adoption");
+    assert_eq!(bed.snapshot(), before, "{k:?} changed the tree");
+    k
+}
+
+/// The route's request: no pool ID, attachment class or allocation; the bed's identity.
+fn managed_args(bed: &Bed) -> ManagedAdoptRequest {
+    let a = bed.args(0);
+    ManagedAdoptRequest {
+        mount: a.mount,
+        cluster: a.cluster,
+        node: a.node,
+        fs_uuid: a.fs_uuid,
+        device_identity_kind: a.device_identity_kind,
+        device_identity: a.device_identity,
+        provisioning_policy_id: a.provisioning_policy_id,
+    }
+}
+
+fn set_mode(p: &Path, mode: u32) {
+    fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// ALLOW: a fresh empty XFS mount root gets the pool (POOL.desc last, the §3.5 order), whatever attachment class the
+/// request names; the pool reopens through the open path's identity check.
+#[test]
+fn m1_a_fresh_empty_mount_is_adopted() {
+    require_mapped();
+    let bed = Bed::new("m1");
+    let args = managed_args(&bed);
+    let (r, trace, draws) = run_counted(&args, &bed.host());
+    let Adoption::Adopted(out) = r.expect("adopted") else {
+        panic!("a fresh mount answered an existing pool");
+    };
+    assert_eq!(draws, 1, "one pool ID per adoption");
+    check_protocol(&trace, 0).unwrap();
+    assert_eq!(out.pool.pool_id, POOL);
+    assert_eq!(out.pool.fs_uuid, UUID_BYTES);
+    assert_eq!(fs::metadata(bed.pool()).unwrap().mode() & 0o7777, 0o700);
+    assert!(bed.pool().join("POOL.desc").is_file());
+    assert!(bed.pool().join("a").is_dir());
+}
+
+/// ALLOW (ruling 3): an operator-created empty `nv-stx/`, 0700 and storage's, is adopted even though the mount root
+/// is not writable; nothing above `nv-stx/` is created. DENY pair: the same unwritable root without `nv-stx/` (m5).
+#[test]
+fn m2_a_pre_created_pool_root_is_adopted_on_an_unwritable_mount_root() {
+    require_mapped();
+    let bed = Bed::new("m2");
+    fs::create_dir(bed.pool()).unwrap();
+    set_mode(&bed.pool(), 0o700);
+    set_mode(&bed.mnt, 0o555);
+    let (r, trace, _) = run_counted(&managed_args(&bed), &bed.host());
+    set_mode(&bed.mnt, 0o755);
+    assert!(matches!(r.expect("adopted"), Adoption::Adopted(_)));
+    assert_eq!(
+        trace[0],
+        Op::Create("nv-stx/LOCK".into()),
+        "nv-stx/ is not created again"
+    );
+}
+
+/// ALLOW (ruling 3): a re-adopt of this node's pool answers `AlreadyAdopted` with its pool ID and fs UUID, writes
+/// nothing, and leaves the tree byte-equal, with and without allocations.
+#[test]
+fn m3_a_matching_pool_is_already_adopted_and_nothing_is_written() {
+    require_mapped();
+    for (name, n) in [("m3-empty", 0), ("m3-allocs", 2)] {
+        let bed = Bed::new(name);
+        // the pool: a managed adoption, or the bed's with allocations (the same bytes and order)
+        if n == 0 {
+            run_counted(&managed_args(&bed), &bed.host()).0.unwrap();
+        } else {
+            good_run(&bed, &bed.args(n));
+        }
+        let before = bed.snapshot();
+        let (r, trace, draws) = run_counted(&managed_args(&bed), &bed.host());
+        match r.expect("answered") {
+            Adoption::AlreadyAdopted { pool_id, fs_uuid } => {
+                assert_eq!(*pool_id.as_bytes(), POOL, "{name}");
+                assert_eq!(fs_uuid, UUID_BYTES, "{name}");
+            }
+            Adoption::Adopted(_) => panic!("{name}: adopted over an existing pool"),
+        }
+        assert_eq!(draws, 0, "{name}: drew a pool ID for an existing pool");
+        assert!(trace.is_empty(), "{name}: wrote {trace:?}");
+        assert_eq!(bed.snapshot(), before, "{name}: the tree changed");
+        // the public entry answers the same, and never calls its draw
+        let mut never =
+            || -> Result<PoolId, Refusal> { panic!("{name}: drew for an existing pool") };
+        assert!(matches!(
+            adopt_managed(&managed_args(&bed), &bed.host(), &mut never).unwrap(),
+            Adoption::AlreadyAdopted { .. }
+        ));
+    }
+}
+
+/// ALLOW (nv-stx's SEAM-01/02 ruling of 24 November 2026, condition 2): the pool ID is drawn once per adoption, after
+/// every check, and persisted before the answer; a re-adopt answers the RECORDED ID (not a second draw's) and draws
+/// nothing. DENY pair: a refused draw writes nothing.
+#[test]
+fn m13_the_pool_id_is_drawn_once_and_the_recorded_one_answers_after() {
+    require_mapped();
+    let bed = Bed::new("m13");
+    let first = PoolId::from_bytes([0x5a; 16]).unwrap();
+    let mut n = 0usize;
+    let r = adopt_managed(&managed_args(&bed), &bed.host(), &mut || {
+        n += 1;
+        Ok(first)
+    })
+    .unwrap();
+    assert_eq!(n, 1);
+    let Adoption::Adopted(out) = r else {
+        panic!("a fresh mount answered an existing pool")
+    };
+    assert_eq!(out.pool.pool_id, *first.as_bytes());
+    // a second call whose draw would answer another ID gets the recorded one, with no draw
+    let other = PoolId::from_bytes([0x6b; 16]).unwrap();
+    let mut m = 0usize;
+    let again = adopt_managed(&managed_args(&bed), &bed.host(), &mut || {
+        m += 1;
+        Ok(other)
+    })
+    .unwrap();
+    assert_eq!(m, 0, "a re-adopt drew a pool ID");
+    assert!(matches!(again, Adoption::AlreadyAdopted { pool_id, .. } if pool_id == first));
+    // DENY: a refused draw (the mint failed) writes nothing
+    let bed = Bed::new("m13-draw-refused");
+    let before = bed.snapshot();
+    let (r, t) = run_managed(
+        &managed_args(&bed),
+        &bed.host(),
+        &mut || Err(refuse(Kind::RandomFailed, "no entropy")),
+        &mut |_, _| false,
+    );
+    assert_eq!(r.unwrap_err().kind, Kind::RandomFailed);
+    assert!(t.is_empty(), "wrote {t:?}");
+    assert_eq!(bed.snapshot(), before);
+}
+
+/// DENY (ruling 2): any entry beside `nv-stx/` in the mount root refuses, a hidden one included, with or without a
+/// pool; nothing is written.
+#[test]
+fn m4_an_entry_beside_the_pool_root_is_refused() {
+    require_mapped();
+    for (name, entry) in [("m4-stray", "stray"), ("m4-dot", ".foo")] {
+        let bed = Bed::new(name);
+        fs::write(bed.mnt.join(entry), b"x").unwrap();
+        assert_eq!(
+            denied_managed(&bed, &managed_args(&bed)),
+            Kind::MountRootNotEmpty,
+            "{name}"
+        );
+    }
+    let bed = Bed::new("m4-dir-beside-pool");
+    good_run(&bed, &bed.args(1));
+    fs::create_dir(bed.mnt.join(".snapshots")).unwrap();
+    assert_eq!(
+        denied_managed(&bed, &managed_args(&bed)),
+        Kind::MountRootNotEmpty
+    );
+}
+
+/// DENY (rulings 2, 3): a mount root storage cannot write, with no `nv-stx/`, refuses with the registered code whose
+/// detail names the operator step; nothing is written or chmod-ed.
+#[test]
+fn m5_an_unwritable_mount_root_without_a_pool_root_is_refused() {
+    require_mapped();
+    let bed = Bed::new("m5");
+    set_mode(&bed.mnt, 0o555);
+    let before = bed.snapshot();
+    let (r, t, draws) = run_counted(&managed_args(&bed), &bed.host());
+    assert_eq!(draws, 0);
+    let mode = fs::metadata(&bed.mnt).unwrap().mode() & 0o7777;
+    set_mode(&bed.mnt, 0o755);
+    let e = r.expect_err("adopted on an unwritable root");
+    assert_eq!(e.kind, Kind::MountRootNotWritable);
+    assert!(e.detail.contains("pre-create nv-stx/"), "{}", e.detail);
+    assert_eq!(
+        e.kind.route_code(),
+        nv_stx_errors::pf::PF_ADOPT_MOUNT_ROOT_NOT_WRITABLE
+    );
+    assert!(t.is_empty(), "wrote {t:?}");
+    assert_eq!(mode, 0o555, "the mount root was chmod-ed");
+    assert_eq!(bed.snapshot(), before);
+}
+
+/// DENY: `nv-stx/` that is not storage's 0700 directory, or holds anything without a `POOL.desc`, refuses (never
+/// adopted over); the owner rule is the shared `check_pool_root` (another owner needs privilege to create).
+#[test]
+fn m6_a_pool_root_that_is_not_ours_or_not_empty_is_refused() {
+    require_mapped();
+    let bed = Bed::new("m6-mode");
+    fs::create_dir(bed.pool()).unwrap();
+    set_mode(&bed.pool(), 0o755);
+    assert_eq!(
+        denied_managed(&bed, &managed_args(&bed)),
+        Kind::PoolRootMode
+    );
+    let bed = Bed::new("m6-leftover");
+    fs::create_dir(bed.pool()).unwrap();
+    set_mode(&bed.pool(), 0o700);
+    fs::create_dir(bed.pool().join("t")).unwrap();
+    assert_eq!(
+        denied_managed(&bed, &managed_args(&bed)),
+        Kind::PoolRootNotEmpty
+    );
+    assert_eq!(
+        check_pool_root(1001, 0o40700, 1000),
+        Err(Kind::PoolRootOwner)
+    );
+    for k in [
+        Kind::PoolRootMode,
+        Kind::PoolRootOwner,
+        Kind::PoolRootNotEmpty,
+    ] {
+        assert_eq!(
+            k.route_code(),
+            nv_stx_errors::pf::PF_ADOPT_POOL_ROOT_REFUSED
+        );
+    }
+}
+
+/// DENY (ruling 1): a POOL.desc whose identity does not match is refused with nothing written: its fs UUID differs
+/// from the request's and udev's, it names another node, or another cluster.
+#[test]
+fn m7_a_pool_desc_of_another_identity_is_refused() {
+    require_mapped();
+    let bed = Bed::new("m7-uuid");
+    good_run(&bed, &bed.args(1));
+    // udev and the request now agree on another UUID; the descriptor keeps the first
+    let other = "01020304-0506-0708-090a-0b0c0d0e0f11";
+    bed.udev(&format!("E:ID_FS_TYPE=xfs\nE:ID_FS_UUID={other}\n"));
+    let mut args = managed_args(&bed);
+    args.fs_uuid[15] = 0x11;
+    assert_eq!(denied_managed(&bed, &args), Kind::DescriptorForeign);
+    let bed = Bed::new("m7-node");
+    good_run(&bed, &bed.args(1));
+    let mut args = managed_args(&bed);
+    args.node = NodeId::from_bytes([0x77; 16]).unwrap();
+    assert_eq!(denied_managed(&bed, &args), Kind::DescriptorForeign);
+    let bed = Bed::new("m7-cluster");
+    good_run(&bed, &bed.args(1));
+    let mut args = managed_args(&bed);
+    args.cluster = ClusterId::from_bytes([0x78; 16]).unwrap();
+    assert_eq!(denied_managed(&bed, &args), Kind::DescriptorForeign);
+    assert_eq!(
+        Kind::DescriptorForeign.route_code(),
+        nv_stx_errors::pf::PF_ADOPT_DESCRIPTOR_FOREIGN
+    );
+}
+
+/// DENY (ruling 1): a matching POOL.desc with a missing or damaged ALLOC.desc, or no `a/`, is a refusal, never a
+/// repair: nothing is written.
+#[test]
+fn m8_a_missing_or_corrupt_alloc_desc_is_refused_never_repaired() {
+    require_mapped();
+    let ids = ids(1);
+    let alloc_rel = allocation_dir(&ids.allocations[0].0);
+    let bed = Bed::new("m8-missing");
+    good_run(&bed, &bed.args(1));
+    fs::remove_file(bed.pool().join(&alloc_rel).join("ALLOC.desc")).unwrap();
+    assert_eq!(
+        denied_managed(&bed, &managed_args(&bed)),
+        Kind::AllocationInvalid
+    );
+    let bed = Bed::new("m8-corrupt");
+    good_run(&bed, &bed.args(1));
+    let p = bed.pool().join(&alloc_rel).join("ALLOC.desc");
+    let mut b = fs::read(&p).unwrap();
+    b[100] ^= 0xFF;
+    fs::write(&p, b).unwrap();
+    assert_eq!(
+        denied_managed(&bed, &managed_args(&bed)),
+        Kind::AllocationInvalid
+    );
+    let bed = Bed::new("m8-no-a");
+    good_run(&bed, &bed.args(0));
+    fs::remove_dir(bed.pool().join("a")).unwrap();
+    assert_eq!(
+        denied_managed(&bed, &managed_args(&bed)),
+        Kind::AllocationInvalid
+    );
+    assert_eq!(
+        Kind::AllocationInvalid.route_code(),
+        nv_stx_errors::pf::PF_ADOPT_ALLOCATION_INVALID
+    );
+}
+
+/// DENY: a POOL.desc that does not decode fails discovery itself (a damaged descriptor is never reported absent):
+/// refused with nothing written, as a host failure (PF_IO), not a 422.
+#[test]
+fn m9_a_corrupt_pool_desc_is_refused() {
+    require_mapped();
+    let bed = Bed::new("m9");
+    good_run(&bed, &bed.args(1));
+    let p = bed.pool().join("POOL.desc");
+    let mut b = fs::read(&p).unwrap();
+    b[40] ^= 0xFF;
+    fs::write(&p, b).unwrap();
+    let k = denied_managed(&bed, &managed_args(&bed));
+    assert_eq!(k, Kind::DiscoveryFailed);
+    assert_eq!(k.route_code(), nv_stx_errors::pf::PF_IO);
+}
+
+/// DENY (nv-stx5's condition on the deferred GETFSUUID leg): the udev record read is the one of the device behind the
+/// root fd's `st_dev`. A mountinfo entry naming another device, whose udev record carries the request's UUID, is
+/// refused before any write: the fd's device is compared with mountinfo's (gather, `MountChanged`; discovery's
+/// probe refuses it first) before `udev_fs_uuid` is read.
+#[test]
+fn m10_a_mountinfo_device_other_than_the_fds_is_never_trusted() {
+    let bed = Bed::new("m10");
+    let fake = (7u32, 99u32);
+    assert_ne!(fake, bed.dev, "harness: the fake device is the real one");
+    bed.mountinfo(
+        &(bed.os_line((259, 2))
+            + &format!(
+                "{} 74 {}:{} / {} rw,relatime shared:613 - xfs /dev/nvme1n1 rw,attr2,inode64\n",
+                bed.mnt_id,
+                fake.0,
+                fake.1,
+                bed.mnt.display()
+            )),
+    );
+    bed.file(
+        &format!("udev/b{}:{}", fake.0, fake.1),
+        &format!("E:ID_FS_TYPE=xfs\nE:ID_FS_UUID={UUID}\n"),
+    );
+    for k in [
+        denied_managed(&bed, &managed_args(&bed)),
+        denied(&bed, &bed.args(1), &bed.host()),
+    ] {
+        assert!(
+            matches!(
+                k,
+                Kind::DiscoveryFailed | Kind::MountChanged | Kind::MountAbsent | Kind::Excluded
+            ),
+            "{k:?}"
+        );
+    }
+}
+
+/// DENY: the bed's refusals keep their kinds through the managed entry, and each maps to its registered 422 code.
+#[test]
+fn m11_the_shared_checks_refuse_with_registered_route_codes() {
+    use nv_stx_errors::pf;
+    let bed = Bed::new("m11-uuid");
+    let mut args = managed_args(&bed);
+    args.fs_uuid[15] ^= 1;
+    assert_eq!(denied_managed(&bed, &args), Kind::FsUuidDiffers);
+    let bed = Bed::new("m11-no-uuid");
+    fs::remove_file(bed.root.join(format!("udev/b{}:{}", bed.dev.0, bed.dev.1))).unwrap();
+    assert_eq!(
+        denied_managed(&bed, &managed_args(&bed)),
+        Kind::FsUuidUnobserved
+    );
+    let bed = Bed::new("m11-os-disk");
+    bed.mountinfo(&(bed.os_line(bed.dev) + &bed.mount_line(bed.mnt_id, &bed.mnt)));
+    assert_eq!(denied_managed(&bed, &managed_args(&bed)), Kind::Excluded);
+    let bed = Bed::new("m11-plain");
+    let plain = bed.root.join("plain");
+    fs::create_dir(&plain).unwrap();
+    let mut args = managed_args(&bed);
+    args.mount = plain.to_str().unwrap().into();
+    assert_eq!(denied_managed(&bed, &args), Kind::MountAbsent);
+    for (k, code) in [
+        (Kind::MountAbsent, pf::PF_ADOPT_MOUNT_REFUSED),
+        (Kind::MountAmbiguous, pf::PF_ADOPT_MOUNT_REFUSED),
+        (Kind::MountChanged, pf::PF_ADOPT_MOUNT_REFUSED),
+        (Kind::MountIdDiffers, pf::PF_ADOPT_MOUNT_REFUSED),
+        (Kind::NotXfs, pf::PF_ADOPT_NOT_XFS),
+        (Kind::FsUuidDiffers, pf::PF_ADOPT_FS_UUID_MISMATCH),
+        (Kind::FsUuidUnobserved, pf::PF_ADOPT_FS_UUID_UNOBSERVED),
+        (Kind::Excluded, pf::PF_ADOPT_DEVICE_EXCLUDED),
+        (Kind::MountRootNotEmpty, pf::PF_ADOPT_MOUNT_ROOT_NOT_EMPTY),
+        (Kind::WriteFailed, pf::PF_IO),
+        (Kind::LockBusy, pf::PF_POOL_UNAVAILABLE),
+    ] {
+        assert_eq!(k.route_code(), code, "{k:?}");
+    }
+    // every PF_ADOPT_* code is a 422 (validation_failed) with effect none
+    for code in [
+        pf::PF_ADOPT_MOUNT_REFUSED,
+        pf::PF_ADOPT_NOT_XFS,
+        pf::PF_ADOPT_FS_UUID_MISMATCH,
+        pf::PF_ADOPT_FS_UUID_UNOBSERVED,
+        pf::PF_ADOPT_DEVICE_EXCLUDED,
+        pf::PF_ADOPT_POOL_ROOT_REFUSED,
+        pf::PF_ADOPT_MOUNT_ROOT_NOT_EMPTY,
+        pf::PF_ADOPT_MOUNT_ROOT_NOT_WRITABLE,
+        pf::PF_ADOPT_DESCRIPTOR_FOREIGN,
+        pf::PF_ADOPT_ALLOCATION_INVALID,
+    ] {
+        assert_eq!(
+            nv_stx_errors::registry::lookup(code).map(|e| e.kind()),
+            Some(nv_stx_errors::ErrorKind::ValidationFailed),
+            "{code}"
+        );
+    }
+}
+
+/// DENY: the managed entry has no NotXfs bypass: a non-XFS statfs type refuses before any write.
+#[test]
+fn m12_a_non_xfs_mount_is_refused() {
+    let bed = Bed::new("m12");
+    let host = HostView {
+        statfs_type: ext4,
+        ..bed.host()
+    };
+    let before = bed.snapshot();
+    let (r, t, draws) = run_counted(&managed_args(&bed), &host);
+    assert_eq!(r.unwrap_err().kind, Kind::NotXfs);
+    assert!(t.is_empty());
+    assert_eq!(draws, 0);
+    assert_eq!(bed.snapshot(), before);
+}

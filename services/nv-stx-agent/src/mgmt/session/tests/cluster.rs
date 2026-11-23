@@ -549,6 +549,38 @@ fn a_valid_cluster_token_reaches_the_security_profile_route() {
     assert_eq!(seen.dispatches.lock().unwrap().len(), 3);
 }
 
+/// q192 G5 PR2. DENY: the node-only pool adopt asked on `agent.mgmt.cluster` with a valid cluster token is misdirected,
+/// 421 `MGT_AUTHORITY_MISMATCH`, after the token's one resolve and before any handler (no adopt is ever relayed: the
+/// stand-in panics on any message but the resolve). ALLOW on the same fixture: a cluster route still reaches its route.
+#[test]
+fn q192_the_pool_adopt_is_misdirected_on_the_cluster_listener() {
+    let d = tmp("cluster-adopt");
+    let tok = access();
+    let (h, seen) = cluster_host(&d.0, 48, 0, LAUNCH, storage_with(&tok, record(&tok, 9), 3));
+    let bearer = format!("Bearer {}", tok.text());
+    let path = nv_stx_mgmt_api::storage_pools::adopt_path(&node(48).to_text());
+    let body = br#"{"mount":"/mnt/kingston1tb","fs_uuid":"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"}"#;
+    let mut rq = format!(
+        "POST {path} HTTP/1.1\r\nhost: node\r\nauthorization: {bearer}\r\nidempotency-key: ik-adopt-cluster-0001\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    rq.extend_from_slice(body);
+    let (status, _, b) = ask_on(&h, Authority::Cluster, &rq);
+    assert_eq!(
+        (status, detail(&b).as_str()),
+        (421, "MGT_AUTHORITY_MISMATCH"),
+        "{b}"
+    );
+    assert_eq!(
+        seen.dispatches.lock().unwrap().len(),
+        1,
+        "the token's resolve only"
+    );
+    let (status, _, body) = patch_as(&h, Some(&bearer));
+    assert_reached_route(status, &body);
+}
+
 /// DENY: no token, a SigV4 `Authorization`, a refresh token and a claim secret (another token domain) are each the
 /// 401 `AUZ_TOKEN_INVALID` before any SCC session is opened. ALLOW on the same fixture: the valid token.
 #[test]

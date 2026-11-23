@@ -4326,6 +4326,33 @@
         "required": ["artifact_digest", "artifact_kind", "release", "config"],
         "type": "object"
       },
+      "StoragePoolAdopt": {
+        "additionalProperties": false,
+        "description": "POST /v1/system/nodes/{node_id}/storage-pools/adopt's body (q192 G5 PR2): nv-stx-mgmt-api `storage_pools::StoragePoolAdopt`. mount is the mount point of an XFS listed in nv-stx-storage's pools configuration, an absolute path (storage canonicalises it and refuses .., a symlink or a relative path); fs_uuid is that filesystem's UUID as the superblock gives it (blkid -p, xfs_admin -u), canonical 8-4-4-4-12 hex, which storage compares with udev's record for the device behind the mount",
+        "properties": {
+          "fs_uuid": {
+            "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+            "type": "string"
+          },
+          "mount": { "maxLength": 4095, "minLength": 1, "pattern": "^/", "type": "string" }
+        },
+        "required": ["mount", "fs_uuid"],
+        "type": "object"
+      },
+      "StoragePoolAdopted": {
+        "additionalProperties": false,
+        "description": "POST /v1/system/nodes/{node_id}/storage-pools/adopt's answer (q192 G5 PR2): nv-stx-mgmt-api `storage_pools::StoragePoolAdopted`: the pool's ID (drawn by storage at adoption), its fs UUID (lowercase) and the mount as the request named it",
+        "properties": {
+          "fs_uuid": {
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+            "type": "string"
+          },
+          "mount": { "maxLength": 4095, "minLength": 1, "type": "string" },
+          "pool_id": { "pattern": "^pl_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        "required": ["pool_id", "fs_uuid", "mount"],
+        "type": "object"
+      },
       "SupportBundle": {
         "description": "POST /v1/system/support-bundles (SEAM-17 §3.12 Evidence row; SEAM-18 §3.21 Support bundles; SupportBundle v1, owner ruling G2-R5): nv-stx-mgmt-api `support_bundle::SupportBundleView`. manifest has one entry per file, in the order node.json, readiness.json, inventory.json, logs.json; files holds the present ones. bytes and sha256 (64 lowercase hex) are over the file's compact JSON exactly as emitted under files. A file whose source is unavailable is absent from files, and its entry has unavailable true, bytes 0 and no sha256. logs.json is an array of at most 500 stored nvstx.log.v1 records, oldest first; the whole body is at most 1 MiB. No audit records, configuration, secrets or namespace data. A response view: clients ignore members they do not know",
         "properties": {
@@ -9802,6 +9829,62 @@
           "schema": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
         }
       ]
+    },
+    "/v1/system/nodes/{node_id}/storage-pools/adopt": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "node_id",
+          "required": true,
+          "schema": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "system.nodes.storage_pools.adopt",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/StoragePoolAdopt" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/StoragePoolAdopted" } }
+            },
+            "description": "Adopted (or the existing pool on a crash retry of the same key, or the replay of the same key and body, with Idempotent-Replayed: true): pool_id, fs_uuid and mount"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Adopt one mounted XFS on this node as a storage pool (SEAM-04 §3.2 adopt row; SEAM-17 §3.12 node routes, self only; §3.21.1 StoragePoolAdopt; q192 G5 PR2). The agent journals the request (host-journal PoolAdoptIntent) and relays it to its nv-stx-storage role over the supervisor channel; storage alone decides and writes. Guard order: an unrestricted node.admin session (401, 403), a node_id other than this node's (the concealed 404), Idempotency-Key (400 ERR_IDEMPOTENCY_KEY_REQUIRED), the body at most 4096 bytes (413), a replay of the same principal and key (the first answer; another body is 409 ERR_IDEMPOTENCY_KEY_REUSED), the body ({mount, fs_uuid} only: an absolute path, a canonical UUID; else 422 MGT_FIELD_INVALID naming the field, never the value). Storage canonicalises the mount and refuses a relative path, .., a symlink or a mount not in its pools configuration, then requires a mount root of exactly one XFS whose udev fs UUID (the device behind the root's st_dev) equals fs_uuid, on a device that is never excluded (root, boot, the card's own), a mount root holding nothing but nv-stx/ (hidden entries count), and nv-stx/ absent (then creatable by storage: else 422 PF_ADOPT_MOUNT_ROOT_NOT_WRITABLE, pre-create nv-stx/ owned by storage, 0700) or empty, 0700 and storage's; nothing is ever chmod-ed or chown-ed. Each refusal is a 422 PF_ADOPT_* code with nothing written. An existing POOL.desc of this cluster, node and filesystem (decoding and verifying, every ALLOC.desc present and verifying) is the existing pool: the retry of a key journalled before a crash answers 200 with it, a new key 409 PF_POOL_ALREADY_ADOPTED with params.pool_id; any other POOL.desc is 422 PF_ADOPT_DESCRIPTOR_FOREIGN. The answer, its J1 audit record pf.pool.adopted (action 171; ok or refused with the code; pool_id and fs_uuid, never the path) and the idempotency record share one fdatasynced batch. No storage role, or one that does not answer in time, is 503 ERR_DEPENDENCY_UNAVAILABLE. The pool is development-only and registered nowhere yet",
+        "x-nv-stx-action": "mgmt:system.nodes.storage_pools.adopt",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B01",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-max-body-bytes": 4096,
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      }
     },
     "/v1/system/nodes/{node_id}/topology": {
       "get": {

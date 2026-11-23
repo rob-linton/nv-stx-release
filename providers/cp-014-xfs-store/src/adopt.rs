@@ -11,7 +11,12 @@
 //! - `POOL.desc` is written last: until it exists, discovery reports no descriptor and the pre-write identity check
 //!   refuses the pool, so an interrupted run never leaves a pool that opens with allocations missing.
 //! - Nothing is ever unlinked, truncated or chmod-ed: an interrupted run is refused on the next attempt and the
-//!   operator cleans up (§3.5 "the operator decides"; INV-PF-22). Entries beside `nv-stx/` are never read or touched.
+//!   operator cleans up (§3.5 "the operator decides"; INV-PF-22). Entries beside `nv-stx/` are never touched; only
+//!   [`adopt_managed`] lists them, to refuse.
+//!
+//! [`adopt_managed`] is the management route's entry (q192 G5 PR2): the same gather and writes, stricter before the
+//! first write (the mount root holds only `nv-stx/`, an absent `nv-stx/` is creatable), and a matching `POOL.desc` of
+//! this node answered as [`Adoption::AlreadyAdopted`] with nothing written.
 //!
 //! The caller supplies every identity: the cluster, node and pool IDs (the pool ID random, §3.5), the fs UUID it read
 //! from the superblock (compared here with udev's `ID_FS_UUID`, so it must not be copied from udev), the device
@@ -37,8 +42,8 @@ use nv_stx_format::record::DecodeOptions;
 use nv_stx_net::proc_ids::{self, ProcessIds};
 use nv_stx_types::id::{AllocationId, ClusterId, NamespaceId, NodeId, PoolId, TenantId};
 use rustix::fs::{
-    AtFlags, Dir, FlockOperation, Mode, OFlags, RenameFlags, ResolveFlags, StatxFlags, flock,
-    fstat, fsync, major, minor, mkdirat, openat2, renameat_with, statx,
+    Access, AtFlags, Dir, FlockOperation, Mode, OFlags, RenameFlags, ResolveFlags, StatxFlags,
+    accessat, flock, fstat, fsync, major, minor, mkdirat, openat2, renameat_with, statx,
 };
 use rustix::io::Errno;
 
@@ -94,6 +99,15 @@ pub enum RefusalKind {
     ReadBackFailed,
     /// The test hook ended the run (never raised outside this crate's tests).
     Stopped,
+    /// [`adopt_managed`] only: a `POOL.desc` of another cluster, node or filesystem, or one that does not verify.
+    DescriptorForeign,
+    /// [`adopt_managed`] only: the mount root holds an entry other than `nv-stx/` (hidden entries count).
+    MountRootNotEmpty,
+    /// [`adopt_managed`] only: `nv-stx/` is absent and the caller cannot create it in the mount root.
+    MountRootNotWritable,
+    /// [`adopt_managed`] only: a matching `POOL.desc` whose allocation tree holds a missing or unverifiable
+    /// `ALLOC.desc` (never repaired).
+    AllocationInvalid,
 }
 
 impl RefusalKind {
@@ -128,6 +142,35 @@ impl RefusalKind {
             Self::Exists => "exists",
             Self::ReadBackFailed => "read-back-failed",
             Self::Stopped => "stopped",
+            Self::DescriptorForeign => "descriptor-foreign",
+            Self::MountRootNotEmpty => "mount-root-not-empty",
+            Self::MountRootNotWritable => "mount-root-not-writable",
+            Self::AllocationInvalid => "allocation-invalid",
+        }
+    }
+
+    /// The registered SEAM-20 code the management route answers for this refusal (q192 G5 PR2): each check of the
+    /// request against the host is a `PF_ADOPT_*` code of kind `validation_failed` (422); a failure of the host or of
+    /// this process keeps [`RefusalKind::code`]'s `PF_IO` or `PF_POOL_UNAVAILABLE`.
+    pub fn route_code(self) -> nv_stx_errors::ErrorCode {
+        match self {
+            Self::MountAbsent
+            | Self::MountAmbiguous
+            | Self::MountChanged
+            | Self::MountIdDiffers => pf::PF_ADOPT_MOUNT_REFUSED,
+            Self::NotXfs => pf::PF_ADOPT_NOT_XFS,
+            Self::FsUuidDiffers => pf::PF_ADOPT_FS_UUID_MISMATCH,
+            Self::FsUuidUnobserved => pf::PF_ADOPT_FS_UUID_UNOBSERVED,
+            Self::Excluded | Self::AttachmentDiffers => pf::PF_ADOPT_DEVICE_EXCLUDED,
+            Self::PoolRootNotADirectory
+            | Self::PoolRootOwner
+            | Self::PoolRootMode
+            | Self::PoolRootNotEmpty => pf::PF_ADOPT_POOL_ROOT_REFUSED,
+            Self::MountRootNotEmpty => pf::PF_ADOPT_MOUNT_ROOT_NOT_EMPTY,
+            Self::MountRootNotWritable => pf::PF_ADOPT_MOUNT_ROOT_NOT_WRITABLE,
+            Self::DescriptorPresent | Self::DescriptorForeign => pf::PF_ADOPT_DESCRIPTOR_FOREIGN,
+            Self::AllocationInvalid => pf::PF_ADOPT_ALLOCATION_INVALID,
+            other => other.code(),
         }
     }
 
@@ -250,6 +293,8 @@ pub struct AdoptRequest {
     /// The fs UUID from the superblock (`blkid -p`, `xfs_admin -u`, the helper's read), checked against udev's.
     pub fs_uuid: [u8; 16],
     /// The attachment class the caller expects; a known different observed class refuses, `unknown` warns.
+    /// [`adopt_managed`] does not read it: the route names no class, so the observed one is recorded (an excluded
+    /// device still refuses).
     pub attachment: AttachmentClass,
     /// §3.5 `device_identity_kind` (0 exactly when `device_identity` is empty; no kind is registered yet).
     pub device_identity_kind: u16,
@@ -282,6 +327,109 @@ pub struct AdoptOutcome {
 /// A [`Refusal`]; every kind raised before the first write leaves the tree unchanged.
 pub fn adopt(req: &AdoptRequest, host: &HostView) -> Result<AdoptOutcome, Refusal> {
     run(req, host, false, &mut |_, _| false).0
+}
+
+/// What [`adopt_managed`] decided.
+#[derive(Clone, Debug)]
+pub enum Adoption {
+    /// A new pool: every check passed, then the descriptors were written and read back.
+    Adopted(AdoptOutcome),
+    /// The mount already holds this node's pool on this filesystem; nothing was written. Its `POOL.desc` decodes and
+    /// verifies, names the request's cluster and node, and its fs UUID equals the request's and udev's for the device
+    /// behind the mount root's `st_dev`; `nv-stx/a/` exists and every allocation directory holds an `ALLOC.desc` that
+    /// verifies against it.
+    AlreadyAdopted { pool_id: PoolId, fs_uuid: [u8; 16] },
+}
+
+/// The management route's adoption (q192 G5 PR2; SEAM-04 §3.2 adopt row): [`adopt`]'s checks and writes, stricter
+/// before the first write, and an existing pool of this node answered instead of refused:
+/// - the mount root, listed from a duplicate of the gathered root descriptor (never by path), holds nothing but
+///   `nv-stx/`; a hidden entry counts;
+/// - an absent `nv-stx/` must be creatable by the caller in the mount root (never chmod-ed or chown-ed; the operator
+///   pre-creates it, owned by storage, 0700, otherwise);
+/// - a `POOL.desc` that matches (see [`Adoption::AlreadyAdopted`]) is the existing pool; any other is refused, and so
+///   is a matching one with a missing or unverifiable `ALLOC.desc` (never repaired);
+/// - the request names no attachment class (the observed one is recorded) and no allocation;
+/// - the pool ID is `draw`n once, only after every check passed and before the first write: an existing pool answers
+///   its recorded ID and a refusal draws nothing (nv-stx's SEAM-01/02 ruling of 24 November 2026, condition 2).
+///
+/// Never the bed's plain-directory path. Blocking I/O; the caller serialises adoptions of one mount.
+///
+/// # Errors
+/// A [`Refusal`]; every kind raised before the first write leaves the tree unchanged, and [`RefusalKind::route_code`]
+/// is its registered code. A refusal of `draw` is returned as it is, nothing written.
+pub fn adopt_managed(
+    req: &ManagedAdoptRequest,
+    host: &HostView,
+    draw: &mut dyn FnMut() -> Result<PoolId, Refusal>,
+) -> Result<Adoption, Refusal> {
+    run_managed(req, host, draw, &mut |_, _| false).0
+}
+
+/// What the management route adopts: one mounted XFS, with no pool ID (drawn by [`adopt_managed`]'s `draw`), no
+/// attachment class and no allocation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ManagedAdoptRequest {
+    /// The mount point, canonical (the caller resolved it), never an identity.
+    pub mount: String,
+    pub cluster: ClusterId,
+    pub node: NodeId,
+    /// The fs UUID the request names, checked against udev's for the device behind the mount root.
+    pub fs_uuid: [u8; 16],
+    /// §3.5 `device_identity_kind` (0 exactly when `device_identity` is empty).
+    pub device_identity_kind: u16,
+    pub device_identity: Vec<u8>,
+    /// The policy that adopted the pool (§3.5).
+    pub provisioning_policy_id: [u8; 16],
+}
+
+impl ManagedAdoptRequest {
+    fn target(&self) -> Target<'_> {
+        Target {
+            mount: &self.mount,
+            cluster: self.cluster,
+            node: self.node,
+            fs_uuid: self.fs_uuid,
+            attachment: AttachmentClass::Unknown,
+        }
+    }
+
+    /// The bed-shaped request for the drawn `pool`: no allocation, attachment unknown (unread by the managed gather).
+    fn adopt_request(&self, pool: PoolId) -> AdoptRequest {
+        AdoptRequest {
+            mount: self.mount.clone(),
+            cluster: self.cluster,
+            node: self.node,
+            pool,
+            fs_uuid: self.fs_uuid,
+            attachment: AttachmentClass::Unknown,
+            device_identity_kind: self.device_identity_kind,
+            device_identity: self.device_identity.clone(),
+            provisioning_policy_id: self.provisioning_policy_id,
+            allocations: Vec::new(),
+        }
+    }
+}
+
+/// What [`gather`] reads of a request: never the pool ID or the allocations.
+pub(crate) struct Target<'a> {
+    mount: &'a str,
+    cluster: ClusterId,
+    node: NodeId,
+    fs_uuid: [u8; 16],
+    attachment: AttachmentClass,
+}
+
+impl AdoptRequest {
+    fn target(&self) -> Target<'_> {
+        Target {
+            mount: &self.mount,
+            cluster: self.cluster,
+            node: self.node,
+            fs_uuid: self.fs_uuid,
+            attachment: self.attachment,
+        }
+    }
 }
 
 /// PILOT (XO, 6 Nov 2026; the Captain's q15 fallback): [`adopt`] on the bed's plain directory, which has no discovery
@@ -453,12 +601,23 @@ pub(crate) struct Gathered {
     warnings: Vec<&'static str>,
 }
 
+/// What [`gather`] decided: write a new pool, or answer the existing one ([`adopt_managed`] only).
+pub(crate) enum Gate {
+    Write(Gathered),
+    Existing { pool_id: PoolId, fs_uuid: [u8; 16] },
+}
+
+/// Which entry point gathers: the bed's ([`adopt`], [`adopt_bed_plain_dir`]) or the management route's.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Caller {
+    Bed { plain: bool },
+    Managed,
+}
+
 /// Plan task 4: I/O reads, then a decision; nothing is written.
-pub(crate) fn gather(
-    req: &AdoptRequest,
-    host: &HostView,
-    plain: bool,
-) -> Result<Gathered, Refusal> {
+pub(crate) fn gather(req: &Target<'_>, host: &HostView, caller: Caller) -> Result<Gate, Refusal> {
+    let managed = caller == Caller::Managed;
+    let plain = caller == Caller::Bed { plain: true };
     use RefusalKind as K;
     // (a) ownership can be established: not root, a mapped uid, a umask that keeps the owner bits
     let euid = check_ids(host.proc_ids)?;
@@ -466,7 +625,7 @@ pub(crate) fn gather(
     // build without the bed feature has no plain-directory path at all: every pool must be XFS.
     if plain {
         #[cfg(feature = "bed-plain-dir")]
-        return gather_plain(req, euid);
+        return gather_plain(req, euid).map(Gate::Write);
         #[cfg(not(feature = "bed-plain-dir"))]
         return Err(refuse(
             K::NotXfs,
@@ -499,15 +658,24 @@ pub(crate) fn gather(
             format!("{:?} is on an excluded device", req.mount),
         ));
     }
-    // SEAM-04 INV-PF-22: an existing descriptor is never overwritten
-    if rec.descriptor != DescriptorPresence::None {
-        return Err(refuse(K::DescriptorPresent, "a POOL.desc already exists"));
-    }
-    // (d) the attachment (§8a): a known different class refuses; unknown runs with one warning
+    // SEAM-04 INV-PF-22: an existing descriptor is never overwritten; the route answers this node's own pool instead
+    let existing = match rec.descriptor {
+        DescriptorPresence::None => None,
+        DescriptorPresence::Ours { pool_id, .. } if managed => Some(pool_id),
+        DescriptorPresence::Foreign { .. } if managed => {
+            return Err(refuse(
+                K::DescriptorForeign,
+                "a POOL.desc of another cluster",
+            ));
+        }
+        _ => return Err(refuse(K::DescriptorPresent, "a POOL.desc already exists")),
+    };
+    // (d) the attachment (§8a): a known different class refuses; unknown runs with one warning. The route names no
+    // class, so it records the observed one
     let mut warnings = Vec::new();
     match rec.attachment.class() {
         AttachmentClass::Unknown => warnings.push("attachment-unknown"),
-        c if c != req.attachment => {
+        c if !managed && c != req.attachment => {
             return Err(refuse(
                 K::AttachmentDiffers,
                 format!("observed {:?}, flag {:?}", rec.attachment, req.attachment),
@@ -583,8 +751,31 @@ pub(crate) fn gather(
             "--fs-uuid differs from udev's ID_FS_UUID",
         ));
     }
+    if managed {
+        // SEAM-04 INV-PF-22: existing content beside the pool root is never adopted over (SEAM-04 owner ruling 2(c))
+        mount_root_holds_only_pool_root(&root)?;
+    }
+    if let Some(pool_id) = existing {
+        let reg = PoolRegistration {
+            cluster_id: *req.cluster.as_bytes(),
+            node_id: *req.node.as_bytes(),
+            pool_id,
+            fs_uuid: req.fs_uuid,
+            attachment: rec.attachment,
+        };
+        let pool = existing_pool(&root, &reg, &entry, statfs_type, observed.uuid, euid)?;
+        let pool_id = PoolId::from_bytes(pool.pool_id)
+            .map_err(|_| refuse(K::DescriptorForeign, "POOL.desc names pool ID 0"))?;
+        return Ok(Gate::Existing {
+            pool_id,
+            fs_uuid: pool.fs_uuid,
+        });
+    }
     let pool_root = pool_root_of(&root, req, euid)?;
-    Ok(Gathered {
+    if managed && pool_root.is_none() {
+        mount_root_writable(&root)?;
+    }
+    Ok(Gate::Write(Gathered {
         root,
         entry,
         pool_root,
@@ -594,12 +785,170 @@ pub(crate) fn gather(
         statfs_type,
         observed_uuid: observed.uuid,
         warnings,
-    })
+    }))
+}
+
+/// The managed rule for the mount root: nothing but `nv-stx/` (`.` and `..` aside), read from a duplicate of the
+/// gathered root descriptor, so the listing is of the directory every other check was bound to.
+fn mount_root_holds_only_pool_root(root: &OwnedFd) -> Result<(), Refusal> {
+    use RefusalKind as K;
+    let unreadable = |e: Errno| refuse(K::MountUnreadable, format!("mount root listing: {e}"));
+    let dup = root
+        .try_clone()
+        .map_err(|e| refuse(K::MountUnreadable, format!("dup: {e}")))?;
+    let mut d = Dir::new(dup).map_err(unreadable)?;
+    // the loop ends at the first entry that is not `.`, `..` or `nv-stx`, so at most four entries are read
+    while let Some(e) = d.read() {
+        let e = e.map_err(unreadable)?;
+        let name = e.file_name().to_bytes();
+        if name == b"." || name == b".." || name == POOL_ROOT.as_bytes() {
+            continue;
+        }
+        return Err(refuse(
+            K::MountRootNotEmpty,
+            format!(
+                "the mount root holds {:?} beside nv-stx/: adoption never erases or adopts over existing content \
+                 (SEAM-04 INV-PF-22)",
+                String::from_utf8_lossy(name)
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The managed rule for an absent `nv-stx/`: the caller can create it in the mount root (checked for this process's
+/// effective ids on the root descriptor). Nothing is ever chmod-ed or chown-ed.
+fn mount_root_writable(root: &OwnedFd) -> Result<(), Refusal> {
+    match accessat(
+        root,
+        ".",
+        Access::WRITE_OK | Access::EXEC_OK,
+        AtFlags::EACCESS,
+    ) {
+        Ok(()) => Ok(()),
+        Err(Errno::ACCESS | Errno::PERM | Errno::ROFS) => Err(refuse(
+            RefusalKind::MountRootNotWritable,
+            "storage cannot create nv-stx/ in the mount root: pre-create nv-stx/ owned by the storage account with \
+             mode 0700, then adopt again",
+        )),
+        Err(e) => Err(refuse(
+            RefusalKind::MountUnreadable,
+            format!("access check: {e}"),
+        )),
+    }
+}
+
+/// The most allocation directories [`existing_pool`] reads.
+const MAX_SCANNED_ALLOCATIONS: usize = 16 * 1024;
+
+/// The entry names of `dir` other than `.` and `..`, at most `limit` (one more refuses).
+fn dir_names(dir: &OwnedFd, rel: &str, limit: usize) -> Result<Vec<String>, Refusal> {
+    use RefusalKind as K;
+    let unreadable = |e: Errno| refuse(K::PoolRootUnreadable, format!("{rel}: {e}"));
+    let dup = dir
+        .try_clone()
+        .map_err(|e| refuse(K::PoolRootUnreadable, format!("{rel}: dup: {e}")))?;
+    let mut d = Dir::new(dup).map_err(unreadable)?;
+    let mut out = Vec::new();
+    while let Some(e) = d.read() {
+        let e = e.map_err(unreadable)?;
+        let name = e.file_name().to_bytes();
+        if name == b"." || name == b".." {
+            continue;
+        }
+        if out.len() >= limit {
+            return Err(refuse(
+                K::AllocationInvalid,
+                format!("{rel} holds more than {limit} entries"),
+            ));
+        }
+        let name = std::str::from_utf8(name).map_err(|_| {
+            refuse(
+                K::AllocationInvalid,
+                format!("{rel} holds a non-UTF-8 name"),
+            )
+        })?;
+        out.push(name.to_owned());
+    }
+    Ok(out)
+}
+
+/// The managed re-adopt check of an existing `POOL.desc` (read-only): `nv-stx/` passes the pool-root rule, its
+/// `POOL.desc` decodes and passes the open path's identity check for `reg` (cluster, node, pool, fs UUID against
+/// udev's, statfs type and mount IDs), and every allocation directory holds an `ALLOC.desc` that verifies against it.
+fn existing_pool(
+    root: &OwnedFd,
+    reg: &PoolRegistration,
+    entry: &MountEntry,
+    statfs_type: u64,
+    observed_uuid: [u8; 16],
+    euid: u32,
+) -> Result<PoolDescriptorV1, Refusal> {
+    use RefusalKind as K;
+    let foreign = |d: String| refuse(K::DescriptorForeign, d);
+    let nvstx = existing_dir(Some(root), "", POOL_ROOT, euid)?
+        .ok_or_else(|| foreign("nv-stx/ vanished after discovery".into()))?;
+    let bytes = crate::probe::read_descriptor_at(nvstx.as_fd(), "POOL.desc")
+        .map_err(|e| foreign(format!("POOL.desc cannot be read: {e}")))?
+        .ok_or_else(|| foreign("POOL.desc vanished after discovery".into()))?;
+    // the bytes decode (CRC and every field rule) before any field is compared
+    let desc = decode_pool_descriptor(&bytes, DecodeOptions::default())
+        .map_err(|e| foreign(format!("POOL.desc does not verify: {e}")))?;
+    if desc.cluster_id != reg.cluster_id
+        || desc.node_id != reg.node_id
+        || desc.fs_uuid != reg.fs_uuid
+        || desc.pool_id != reg.pool_id
+    {
+        return Err(foreign(
+            "POOL.desc names another cluster, node, pool or filesystem".into(),
+        ));
+    }
+    let pool_root_mount_id = statx(&nvstx, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)
+        .map_err(|e| refuse(K::PoolRootUnreadable, format!("statx nv-stx: {e}")))?
+        .stx_mnt_id;
+    let obs = ObservedPool {
+        statfs_type,
+        pool_root_mount_id,
+        mount_ref_mount_id: entry.mount_id,
+        fs_uuid: observed_uuid,
+        descriptor: Some(&bytes),
+    };
+    // SEAM-04 INV-PF-10: the existing pool passes the same pre-write identity check the open path runs
+    let pool = verify_pool_identity(reg, &obs).map_err(|e| foreign(format!("POOL.desc: {e}")))?;
+    let bad = |d: String| refuse(K::AllocationInvalid, d);
+    let a_rel = join(POOL_ROOT, "a");
+    let a = existing_dir(Some(&nvstx), POOL_ROOT, "a", euid)?
+        .ok_or_else(|| bad(format!("{a_rel}/ is missing")))?;
+    let mut scanned = 0usize;
+    for aa in dir_names(&a, &a_rel, MAX_SCANNED_ALLOCATIONS)? {
+        let aa_rel = join(&a_rel, &aa);
+        let aa_fd = existing_dir(Some(&a), &a_rel, &aa, euid)?
+            .ok_or_else(|| bad(format!("{aa_rel} vanished")))?;
+        let left = MAX_SCANNED_ALLOCATIONS.saturating_sub(scanned);
+        for hex in dir_names(&aa_fd, &aa_rel, left)? {
+            scanned = scanned.saturating_add(1);
+            let rel = join(&aa_rel, &hex);
+            let dir = existing_dir(Some(&aa_fd), &aa_rel, &hex, euid)?
+                .ok_or_else(|| bad(format!("{rel} vanished")))?;
+            // SEAM-04 INV-PF-22: a missing or damaged ALLOC.desc refuses; it is never repaired
+            let image = crate::probe::read_descriptor_at(dir.as_fd(), "ALLOC.desc")
+                .map_err(|e| bad(format!("{rel}/ALLOC.desc cannot be read: {e}")))?
+                .ok_or_else(|| bad(format!("{rel}/ALLOC.desc is missing")))?;
+            let al = decode_allocation_descriptor(&image, DecodeOptions::default())
+                .map_err(|e| bad(format!("{rel}/ALLOC.desc does not verify: {e}")))?;
+            al.check_pool(&pool)
+                .map_err(|e| bad(format!("{rel}/ALLOC.desc: {e}")))?;
+            if join(POOL_ROOT, &allocation_dir(&al.allocation_id)) != rel {
+                return Err(bad(format!("{rel}/ALLOC.desc names another allocation")));
+            }
+        }
+    }
+    Ok(pool)
 }
 
 /// PILOT: the plain-directory gather of [`adopt_bed_plain_dir`]; only that feature-gated entry reaches it.
 #[cfg(feature = "bed-plain-dir")]
-fn gather_plain(req: &AdoptRequest, euid: u32) -> Result<Gathered, Refusal> {
+fn gather_plain(req: &Target<'_>, euid: u32) -> Result<Gathered, Refusal> {
     use RefusalKind as K;
     let root = rustix::fs::open(
         Path::new(&req.mount),
@@ -615,7 +964,7 @@ fn gather_plain(req: &AdoptRequest, euid: u32) -> Result<Gathered, Refusal> {
         mount_id,
         dev: (major(st.st_dev), minor(st.st_dev)),
         root: "/".to_string(),
-        mount_point: req.mount.clone(),
+        mount_point: req.mount.to_owned(),
         fstype: "plain-dir".to_string(),
         source: "plain-dir".to_string(),
     };
@@ -634,7 +983,7 @@ fn gather_plain(req: &AdoptRequest, euid: u32) -> Result<Gathered, Refusal> {
 }
 
 /// (f) the pool root: absent, or empty, 0700 and the caller's.
-fn pool_root_of(root: &OwnedFd, req: &AdoptRequest, euid: u32) -> Result<Option<OwnedFd>, Refusal> {
+fn pool_root_of(root: &OwnedFd, req: &Target<'_>, euid: u32) -> Result<Option<OwnedFd>, Refusal> {
     use RefusalKind as K;
     let pool_root = match open_dir(root.as_fd(), POOL_ROOT) {
         Ok(fd) => {
@@ -868,18 +1217,44 @@ pub(crate) fn run(
     stop: &mut dyn FnMut(usize, &Op) -> bool,
 ) -> (Result<AdoptOutcome, Refusal>, Vec<Op>) {
     let mut ex = Exec::new(stop);
-    let r = run_inner(req, host, plain, &mut ex);
+    let r = match gather(&req.target(), host, Caller::Bed { plain }) {
+        Ok(Gate::Write(g)) => write_pool(req, g, &mut ex),
+        // the bed's gather never answers an existing pool; it refuses any descriptor
+        Ok(Gate::Existing { .. }) => Err(refuse(
+            RefusalKind::DescriptorPresent,
+            "a POOL.desc already exists",
+        )),
+        Err(e) => Err(e),
+    };
     (r, ex.trace)
 }
 
-fn run_inner(
-    req: &AdoptRequest,
+/// [`adopt_managed`] with the test hook. Returns the operation trace in every case.
+pub(crate) fn run_managed(
+    req: &ManagedAdoptRequest,
     host: &HostView,
-    plain: bool,
-    ex: &mut Exec<'_>,
-) -> Result<AdoptOutcome, Refusal> {
+    draw: &mut dyn FnMut() -> Result<PoolId, Refusal>,
+    stop: &mut dyn FnMut(usize, &Op) -> bool,
+) -> (Result<Adoption, Refusal>, Vec<Op>) {
+    let mut ex = Exec::new(stop);
+    let r = match gather(&req.target(), host, Caller::Managed) {
+        // nothing is drawn or written for an existing pool: its recorded ID answers
+        Ok(Gate::Existing { pool_id, fs_uuid }) => {
+            Ok(Adoption::AlreadyAdopted { pool_id, fs_uuid })
+        }
+        // SEAM-04 INV-PF-34: the pool ID is drawn once, only after every check passed, before the first write
+        Ok(Gate::Write(g)) => match draw() {
+            Ok(pool) => write_pool(&req.adopt_request(pool), g, &mut ex).map(Adoption::Adopted),
+            Err(e) => Err(e),
+        },
+        Err(e) => Err(e),
+    };
+    (r, ex.trace)
+}
+
+/// Plans and writes the pool `g` gathered for `req`.
+fn write_pool(req: &AdoptRequest, g: Gathered, ex: &mut Exec<'_>) -> Result<AdoptOutcome, Refusal> {
     use RefusalKind as K;
-    let g = gather(req, host, plain)?;
     ex.owner_uid = g.euid;
     let (pool, allocs) = plan(req, g.media)?;
     // every image is encoded and every allocation checked against the pool before the first write

@@ -14,6 +14,7 @@
         "nv-stxctl node services",
         "nv-stxctl node show",
         "nv-stxctl node storage-discoveries show",
+        "nv-stxctl node storage-pools adopt",
         "nv-stxctl node topology show",
         "nv-stxctl platform baseline show"
       ],
@@ -66,6 +67,7 @@
         "absent (every engine and counter \"absent\", never 0) only on storage's explicit answer (no CP-015, a generic build or no discovery source);",
         "unreachable, not offered, no answer, unsolicited or malformed is 503, never a stale or partial report.",
         "`nv-stxctl node accelerators show [--node <id>]` reads readiness first without --node.",
+        "POST /v1/system/nodes/{node_id}/storage-pools/adopt (system.nodes.storage_pools.adopt, q192 G5 PR2), self only, node.admin, Idempotency-Key required, body {mount, fs_uuid} up to 4 KiB: the agent journals a 0x0046 PoolAdoptIntent, relays StoragePoolAdopt over the storage SCC and nv-stx-storage adopts the configured XFS mount with CP-014's managed adoption (PoolId minted by the storage kernel after every check). 200 {pool_id, fs_uuid, mount} recorded with the pf.pool.adopted audit (action 171); a same-key retry replays (a crash retry answers the pool its first attempt adopted); a new key on an adopted mount is 409 PF_POOL_ALREADY_ADOPTED with params.pool_id; each host check is a registered 422 PF_ADOPT_* code; no storage is 503. CLI: nv-stxctl node storage-pools adopt --mount --fs-uuid [--idempotency-key].",
         "Planned: service start/drain/restart, desired/effective configuration and the combined/separate role profiles."
       ],
       "operations": [
@@ -80,6 +82,7 @@
         "system.nodes.roles.list",
         "system.nodes.services.list",
         "system.nodes.storage_discoveries.get",
+        "system.nodes.storage_pools.adopt",
         "system.nodes.topology.get"
       ],
       "owner": {
@@ -95,11 +98,16 @@
       "stage": "M0",
       "state": "implemented-unqualified",
       "tests": [
+        "a_crash_retry_of_the_same_key_answers_the_pool_the_first_attempt_adopted",
         "a_discovery_maps_to_its_entry",
         "a_preset_without_a_budget_has_no_baseline",
         "a_report_breaking_a_field_rule_is_refused_whole",
+        "adopt_is_recorded_replayed_and_a_new_key_is_409_with_the_pool",
+        "adopt_needs_node_admin_and_this_node",
+        "adopt_requires_a_key_and_a_valid_body",
         "capabilities_reports_the_compiled_features",
         "cli_calls_resolve_to_their_operations",
+        "concurrent_adopts_of_one_mount_are_one_adoption",
         "ct_mgt_35_every_documented_operation_is_routed",
         "ct_mgt_64_capability_allow_absent_and_observed",
         "ct_mgt_64_capability_unknown_is_never_absent",
@@ -110,6 +118,7 @@
         "node_topology_show_runs_readiness_then_the_item",
         "platform_baseline_is_503_without_a_preset_baseline",
         "platform_baseline_is_self_only_and_serves_the_preset_baseline",
+        "q192_the_pool_adopt_is_misdirected_on_the_cluster_listener",
         "s413_a_malformed_report_is_503",
         "s413_accelerators_need_node_admin_and_are_self_only",
         "s413_an_observed_report_is_shown_checked",
@@ -118,6 +127,7 @@
         "s413_unknown_is_503_never_absent",
         "storage_discoveries_is_503_without_a_storage_answer",
         "storage_discoveries_needs_node_admin_and_serves_the_report",
+        "storage_refusals_are_answered_with_their_codes_and_audited",
         "the_absent_view_carries_no_number",
         "the_discovery_query_is_answered_by_one_report",
         "the_generic_host_inventory_carries_its_host_class_and_bad_facts_are_503",
@@ -163,6 +173,8 @@
         "the_storage_discoveries_verb_parses_renders_and_runs",
         "the_storage_discoveries_view_round_trips_in_its_wire_form",
         "the_storage_discoveries_words_and_members_are_pinned",
+        "the_storage_pool_adopt_verb_refuses_bad_input_and_renders_a_conflict",
+        "the_storage_pool_adopt_verb_sends_one_keyed_post_and_prints_the_pool",
         "the_tag_status_considers_site_rack_and_server_in_order",
         "the_topology_verb_parses_and_renders_its_table",
         "the_topology_view_round_trips_in_its_wire_form",

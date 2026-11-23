@@ -486,6 +486,20 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[NODE_OPT],
         "What storage's read-only discovery pass found on a node.",
     ),
+    // q192 G5 PR2: the pool adoption, the fs UUID checked here and sent lowercase, the mount as given
+    node(
+        "node.storage-pools.adopt",
+        &["node", "storage-pools", "adopt"],
+        &[READINESS, R("system.nodes.storage_pools.adopt")],
+        &[
+            Arg::req("--mount", "path"),
+            Arg::req("--fs-uuid", "fs_uuid"),
+            NODE_OPT,
+            KEY,
+        ],
+        "Adopts a mounted XFS filesystem on a node as a storage pool (the fs UUID must match the one udev recorded); \
+         prints the pool's ID, fs UUID and mount.",
+    ),
     node(
         "platform.baseline.show",
         &["platform", "baseline", "show"],
@@ -4382,6 +4396,11 @@ pub(crate) const VALUES: &[Value] = &[
         "a card fingerprint in its display form (nvfp1:…)",
         "nvfp1:0000-0000-0000-0000-0000-0000-0000-0000-0000-0000-0000-0000-0000",
     ),
+    v(
+        "fs_uuid",
+        "a filesystem UUID, 8-4-4-4-12 hex digits (either case; sent lowercase)",
+        "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0",
+    ),
     v("generation", "a generation, a decimal", "1"),
     v(
         "grant_id",
@@ -4896,6 +4915,8 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "system.nodes.storage_discoveries.get",
         "NodeStorageDiscoveries",
     ),
+    // q192 G5 PR2: must equal the registry row's response_schema (result_schemas_equal_the_registry)
+    ("system.nodes.storage_pools.adopt", "StoragePoolAdopted"),
     ("system.nodes.platform_baseline.get", "NodePlatformBaseline"),
     ("system.audit.list", "AuditEventList"),
     ("system.logs.list", "LogRecordList"),

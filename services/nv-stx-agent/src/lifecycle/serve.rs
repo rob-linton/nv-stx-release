@@ -1487,6 +1487,17 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             // (503 until the storage launch above holds a launch the helper ran)
             .with_storage_scc(Some(std::sync::Arc::clone(&storage_scc)
                 as std::sync::Arc<dyn mgmt::cluster_session::StorageScc>))
+            // q192 G5 PR2: node /storage-pools/adopt journals its intent on this node's journal, then asks storage
+            // over the same storage SCC (503 until the storage launch above holds a launch the helper ran)
+            .with_storage_pools(Some(std::sync::Arc::new(
+                mgmt::storage_pools::StoragePools::new(
+                    node.journal.clone(),
+                    std::sync::Arc::clone(&storage_scc)
+                        as std::sync::Arc<dyn mgmt::cluster_session::StorageScc>,
+                    retention.clone(),
+                    now.saturating_mul(1000),
+                ),
+            )))
             // KMS 2e (ii-a2): the verified session's ProductDispatch routes, to CP-023's supervised session, its
             // nested metadata.dispatch relayed over the same storage SCC
             // S4.18 B4 step 7: field 13 states this node's development epoch from its own mode state (0 in production)

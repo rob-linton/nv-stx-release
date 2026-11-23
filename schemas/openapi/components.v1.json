@@ -415,6 +415,27 @@
           "bytes": { "type": "integer", "minimum": 1, "maximum": 65536 }
         }
       },
+      "StoragePoolAdopt": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/system/nodes/{node_id}/storage-pools/adopt's body (q192 G5 PR2): nv-stx-mgmt-api `storage_pools::StoragePoolAdopt`. mount is the mount point of an XFS listed in nv-stx-storage's pools configuration, an absolute path (storage canonicalises it and refuses .., a symlink or a relative path); fs_uuid is that filesystem's UUID as the superblock gives it (blkid -p, xfs_admin -u), canonical 8-4-4-4-12 hex, which storage compares with udev's record for the device behind the mount",
+        "required": ["mount", "fs_uuid"],
+        "properties": {
+          "mount": { "type": "string", "minLength": 1, "maxLength": 4095, "pattern": "^/" },
+          "fs_uuid": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" }
+        }
+      },
+      "StoragePoolAdopted": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/system/nodes/{node_id}/storage-pools/adopt's answer (q192 G5 PR2): nv-stx-mgmt-api `storage_pools::StoragePoolAdopted`: the pool's ID (drawn by storage at adoption), its fs UUID (lowercase) and the mount as the request named it",
+        "required": ["pool_id", "fs_uuid", "mount"],
+        "properties": {
+          "pool_id": { "type": "string", "pattern": "^pl_[0-9a-hjkmnp-tv-z]{26}$" },
+          "fs_uuid": { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" },
+          "mount": { "type": "string", "minLength": 1, "maxLength": 4095 }
+        }
+      },
       "NodeConfigValidation": {
         "type": "object",
         "additionalProperties": false,

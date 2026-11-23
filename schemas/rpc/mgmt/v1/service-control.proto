@@ -19,7 +19,8 @@
 // `StatusQuery`/`FootprintReport`, `DiagnosticsQuery`/`DiagnosticsResult`,
 // `DevControl`/`DevControlResult` and the SEAM-26 platform additions `OwnershipView`, `OwnershipRelease`,
 // `AdviceSetUpdate`, `ClockQualityBatch`, `ProposalRevalidate`, `ProposalExecute`, `ProposalOutcome`) take later
-// `ScMessage.body` tags (16 and up) through SEAM-17's change protocol; they are not defined here yet. Tags 7-9 are the
+// `ScMessage.body` tags (18 and up) through SEAM-17's change protocol; they are not defined here yet. Tags 16 and 17
+// are the storage pool adoption pair (`StoragePoolAdopt`/`StoragePoolAdoptResult`, q192 G5 PR2). Tags 7-9 are the
 // storage failpoint messages (`FaultArm`/`FaultDisarm`/`FaultResult`, S2.13 PR-3, the SEAM-17/19 owner's ruling of 13
 // November 2026). Tags 14 and 15 are the accelerator capability pair (`CapabilityReport`/`CapabilityQuery`, S4.13
 // slice 1, WP-D3-13 task 1, the SEAM-17/19 owner's rulings R32 and R32a; moved from 12/13, which ruling R9 gave the
@@ -121,7 +122,9 @@ message ScMessage {
     NamespaceMetricsReport namespace_metrics_report = 13;  // nv-stx-lb -> agent (ruling R9)
     CapabilityReport capability_report = 14;               // nv-stx-storage -> agent (S4.13 slice 1)
     CapabilityQuery capability_query = 15;                 // agent -> nv-stx-storage (S4.13 slice 1)
-    // 16 and up: reserved for the other §3.21.1 messages (see the header).
+    StoragePoolAdopt storage_pool_adopt = 16;              // agent -> nv-stx-storage (q192 G5 PR2)
+    StoragePoolAdoptResult storage_pool_adopt_result = 17; // nv-stx-storage -> agent (q192 G5 PR2)
+    // 18 and up: reserved for the other §3.21.1 messages (see the header).
   }
 }
 
@@ -369,4 +372,27 @@ message StorageDiscoveryEntry {
   bool occupied = 13;
   string qualification = 14;
   string excluded = 15;
+}
+
+// One pool adoption, agent -> nv-stx-storage (node POST /storage-pools/adopt; q192 G5 PR2). It goes only to the storage
+// role; `request_id` is not 0; `mount` is the request's path as given, 1..=4095 bytes with no control character (storage
+// canonicalises it and refuses a relative path, `..`, a symlink and a mount not in its `pools` configuration);
+// `fs_uuid` is 16 bytes, not all zero. Storage alone decides and writes (SEAM-04 §3.2 adopt row); it serialises
+// adoptions in-process and answers with one StoragePoolAdoptResult carrying the same `request_id`.
+message StoragePoolAdopt {
+  uint64 request_id = 1;
+  string mount = 2;
+  bytes fs_uuid = 3;
+}
+
+// The adoption's answer, nv-stx-storage -> agent. `outcome` 1 adopted (a new pool was written) or 2 already adopted (the
+// mount holds this node's pool on this filesystem; nothing was written) carries `pool_id` and `fs_uuid`, 16 non-zero
+// bytes each, and an empty `error`. `outcome` 3 refused carries no ID and `error`, the SEAM-20 code name (1..=64 bytes,
+// `[A-Z0-9_]`); a refusal of a check is a PF_ADOPT_* code, raised before any write. Any other form is refused whole.
+message StoragePoolAdoptResult {
+  uint64 request_id = 1;
+  uint32 outcome = 2;
+  bytes pool_id = 3;
+  bytes fs_uuid = 4;
+  string error = 5;
 }

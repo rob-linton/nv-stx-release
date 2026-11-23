@@ -416,6 +416,7 @@ const DETAILS: Shape = Shape {
         (kinds::TEL_PROFILE_CREATED, &MGT_MEMBER),
         (kinds::RPC_REQUEST_REJECTED, &LEAF),
         (kinds::KMS_UNSEAL_SHARE_SUBMITTED, &MGT_MEMBER),
+        (kinds::PF_POOL_ADOPTED, &LEAF),
     ],
 };
 /// `AuditEvent`: 4 stream, 6 clock, 7 source, 8 actor, 9 target, 11 outcome, 16-18 and 20 stubs, 21 mode, 23 details.
@@ -584,6 +585,7 @@ fn member_number(d: &Details) -> u32 {
         Details::TelProfileCreated(_) => kinds::TEL_PROFILE_CREATED,
         Details::RpcRequestRejected(_) => kinds::RPC_REQUEST_REJECTED,
         Details::KmsUnsealShareSubmitted(_) => kinds::KMS_UNSEAL_SHARE_SUBMITTED,
+        Details::PfPoolAdopted(_) => kinds::PF_POOL_ADOPTED,
     }
 }
 
@@ -2519,6 +2521,19 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         Details::KmsUnsealShareSubmitted(m) => {
             common_ok(m.common.as_ref())?;
             unseal_share_ok(m)
+        }
+        // q192 G5: the request's fs UUID, always; a success names the adopted pool, a refusal its SEAM-20 code and at
+        // most the existing pool (a 409 on an already-adopted mount); never a mount path, serial, model or key
+        Details::PfPoolAdopted(m) => {
+            ensure(m.fs_uuid.len() == 16, "details.fs_uuid")?;
+            ensure(
+                if m.refusal_code == 0 {
+                    id16(&m.pool_id)
+                } else {
+                    m.pool_id.is_empty() || id16(&m.pool_id)
+                },
+                "details.pool_id",
+            )
         }
     }
 }

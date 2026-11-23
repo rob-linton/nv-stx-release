@@ -281,6 +281,19 @@ pub(crate) trait StorageScc: Send + Sync {
     fn storage_discovery(&self) -> Result<StorageDiscoveryReport, SccFailure> {
         Err(SccFailure::NotSent)
     }
+
+    /// (q192 G5 PR2) One pool adopt of the XFS mounted at `mount` whose fs UUID is `fs_uuid`: storage's checked
+    /// answer (`nv_stx_mgmt_api::scc::check_adopt_result`). A source that cannot ask answers [`SccFailure::NotSent`].
+    ///
+    /// # Errors
+    /// [`SccFailure`]: `Unknown` once the request left, since storage may have adopted.
+    fn storage_pool_adopt(
+        &self,
+        _mount: &str,
+        _fs_uuid: [u8; 16],
+    ) -> Result<nv_stx_mgmt_api::scc::AdoptAnswer, SccFailure> {
+        Err(SccFailure::NotSent)
+    }
 }
 
 /// Opens one SCC session to the storage role.
@@ -318,7 +331,8 @@ pub(crate) struct SupervisorStorageScc {
     /// S4.13 slice 1: one capability query at a time on its own fresh session (storage serves at most two agent
     /// connections, one of them `shared`), waited for at most `lock_wait`.
     capability_gate: Mutex<()>,
-    /// (S1.6 task 5) The next storage discovery query's `request_id`, from 1.
+    /// (S1.6 task 5) The next storage discovery query's `request_id`, from 1; q192 G5 PR2's pool adopt draws from it
+    /// too.
     discovery_ids: AtomicU64,
 }
 
@@ -488,6 +502,16 @@ impl StorageScc for SupervisorStorageScc {
         // never 0: the counter starts at 1, and a wrapped one skips 0
         let id = self.discovery_ids.fetch_add(1, Ordering::Relaxed).max(1);
         self.on_session(|s| s.storage_discovery(id))
+    }
+
+    fn storage_pool_adopt(
+        &self,
+        mount: &str,
+        fs_uuid: [u8; 16],
+    ) -> Result<nv_stx_mgmt_api::scc::AdoptAnswer, SccFailure> {
+        // the discovery counter serves every storage query of this handle: never 0, never repeated on one session
+        let id = self.discovery_ids.fetch_add(1, Ordering::Relaxed).max(1);
+        self.on_session(|s| s.storage_pool_adopt(id, mount, fs_uuid))
     }
 }
 

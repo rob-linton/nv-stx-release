@@ -83,8 +83,63 @@ pub const PF_IO: ErrorCode = ErrorCode::registered(DOMAIN, 13);
 /// Source: SEAM-04 §3.18 rewrite_record (S4.12b R1-S; SEAM-04 owner ruling, 16 November 2026: refuse when the replaced copy verifies; INV-PF-20)
 pub const PF_REPAIR_NOT_NEEDED: ErrorCode = ErrorCode::registered(DOMAIN, 14);
 
+/// The path is not an adoptable mount: it must be absolute and canonical, name no symlink, be listed in storage's pools and be the root of exactly one mounted filesystem. Nothing was written. Kind `validation_failed`.
+///
+/// Source: SEAM-04 §3.2 adopt row, INV-PF-10 (q192 G5 PR2)
+pub const PF_ADOPT_MOUNT_REFUSED: ErrorCode = ErrorCode::registered(DOMAIN, 16);
+
+/// The mounted filesystem is not XFS. Nothing was written. Kind `validation_failed`.
+///
+/// Source: SEAM-04 §3.2 adopt row, INV-PF-10 (q192 G5 PR2)
+pub const PF_ADOPT_NOT_XFS: ErrorCode = ErrorCode::registered(DOMAIN, 17);
+
+/// The fs UUID differs from the one udev recorded for the mounted device. Nothing was written. Kind `validation_failed`.
+///
+/// Source: SEAM-04 §3.2 step 2, OD-PF-22, INV-PF-22 (q192 G5 PR2)
+pub const PF_ADOPT_FS_UUID_MISMATCH: ErrorCode = ErrorCode::registered(DOMAIN, 18);
+
+/// udev has no XFS fs UUID for the mounted device. Nothing was written. Kind `validation_failed`.
+///
+/// Source: SEAM-04 §3.2 step 2, OD-PF-22 (q192 G5 PR2)
+pub const PF_ADOPT_FS_UUID_UNOBSERVED: ErrorCode = ErrorCode::registered(DOMAIN, 19);
+
+/// The device is never enrolled (it holds operating-system state, or its attachment differs from the one discovered). Nothing was written. Kind `validation_failed`.
+///
+/// Source: SEAM-04 §3.2 never-candidates, INV-PF-44 (q192 G5 PR2)
+pub const PF_ADOPT_DEVICE_EXCLUDED: ErrorCode = ErrorCode::registered(DOMAIN, 20);
+
+/// The pool root nv-stx/ must be absent, or an empty plain directory owned by the storage account with mode 0700. Nothing was written; nothing is ever chmod-ed or chown-ed. Kind `validation_failed`.
+///
+/// Source: SEAM-04 §3.4, §3.5, INV-PF-22 (q192 G5 PR2)
+pub const PF_ADOPT_POOL_ROOT_REFUSED: ErrorCode = ErrorCode::registered(DOMAIN, 21);
+
+/// The mount root holds an entry other than nv-stx/ (hidden entries count). Nothing was written; existing content is never erased. Kind `validation_failed`.
+///
+/// Source: SEAM-04 §3.2 adopt row, INV-PF-22 (q192 G5 PR2; SEAM-04 owner ruling 2(c))
+pub const PF_ADOPT_MOUNT_ROOT_NOT_EMPTY: ErrorCode = ErrorCode::registered(DOMAIN, 22);
+
+/// The storage account cannot create nv-stx/ in the mount root. Pre-create nv-stx/ in the mount root, owned by the storage account with mode 0700, then adopt again. Nothing was written. Kind `validation_failed`.
+///
+/// Source: SEAM-04 §3.4 (q192 G5 PR2; SEAM-04 owner ruling: never chmod or chown)
+pub const PF_ADOPT_MOUNT_ROOT_NOT_WRITABLE: ErrorCode = ErrorCode::registered(DOMAIN, 23);
+
+/// The mount holds a POOL.desc of another cluster, node or filesystem, or one that does not verify. Nothing was written. Kind `validation_failed`.
+///
+/// Source: SEAM-04 §3.5, INV-PF-22 (q192 G5 PR2)
+pub const PF_ADOPT_DESCRIPTOR_FOREIGN: ErrorCode = ErrorCode::registered(DOMAIN, 24);
+
+/// The pool's POOL.desc matches, but an allocation's ALLOC.desc is missing or does not verify. Nothing was written or repaired. Kind `validation_failed`.
+///
+/// Source: SEAM-04 §3.6, INV-PF-22 (q192 G5 PR2; SEAM-04 owner ruling: never a repair)
+pub const PF_ADOPT_ALLOCATION_INVALID: ErrorCode = ErrorCode::registered(DOMAIN, 25);
+
+/// The mount is already an adopted pool of this node; the problem names its pool_id. Nothing was written. Kind `already_exists`.
+///
+/// Source: SEAM-04 §3.2 adopt row (q192 G5 PR2; SEAM-17 §3.6 a new Idempotency-Key)
+pub const PF_POOL_ALREADY_ADOPTED: ErrorCode = ErrorCode::registered(DOMAIN, 26);
+
 /// Registry entries of this domain, sorted by ordinal (active and retired).
-pub(crate) static ENTRIES: [CodeEntry; 15] = [
+pub(crate) static ENTRIES: [CodeEntry; 26] = [
     CodeEntry::new(
         PF_FORMAT_UNSUPPORTED,
         "PF_FORMAT_UNSUPPORTED",
@@ -264,5 +319,137 @@ pub(crate) static ENTRIES: [CodeEntry; 15] = [
         "pf.backpressure",
         "The storage process is at a local resource limit; nothing was read or written. Retry later.",
         CodeStatus::Retired,
+    ),
+    CodeEntry::new(
+        PF_ADOPT_MOUNT_REFUSED,
+        "PF_ADOPT_MOUNT_REFUSED",
+        ErrorKind::ValidationFailed,
+        RetryClass::No,
+        &[RetryClass::No],
+        Effect::None,
+        &[],
+        "pf.adopt_mount_refused",
+        "The path is not an adoptable mount: it must be absolute and canonical, name no symlink, be listed in storage's pools and be the root of exactly one mounted filesystem. Nothing was written.",
+        CodeStatus::Active,
+    ),
+    CodeEntry::new(
+        PF_ADOPT_NOT_XFS,
+        "PF_ADOPT_NOT_XFS",
+        ErrorKind::ValidationFailed,
+        RetryClass::No,
+        &[RetryClass::No],
+        Effect::None,
+        &[],
+        "pf.adopt_not_xfs",
+        "The mounted filesystem is not XFS. Nothing was written.",
+        CodeStatus::Active,
+    ),
+    CodeEntry::new(
+        PF_ADOPT_FS_UUID_MISMATCH,
+        "PF_ADOPT_FS_UUID_MISMATCH",
+        ErrorKind::ValidationFailed,
+        RetryClass::No,
+        &[RetryClass::No],
+        Effect::None,
+        &[],
+        "pf.adopt_fs_uuid_mismatch",
+        "The fs UUID differs from the one udev recorded for the mounted device. Nothing was written.",
+        CodeStatus::Active,
+    ),
+    CodeEntry::new(
+        PF_ADOPT_FS_UUID_UNOBSERVED,
+        "PF_ADOPT_FS_UUID_UNOBSERVED",
+        ErrorKind::ValidationFailed,
+        RetryClass::No,
+        &[RetryClass::No],
+        Effect::None,
+        &[],
+        "pf.adopt_fs_uuid_unobserved",
+        "udev has no XFS fs UUID for the mounted device. Nothing was written.",
+        CodeStatus::Active,
+    ),
+    CodeEntry::new(
+        PF_ADOPT_DEVICE_EXCLUDED,
+        "PF_ADOPT_DEVICE_EXCLUDED",
+        ErrorKind::ValidationFailed,
+        RetryClass::No,
+        &[RetryClass::No],
+        Effect::None,
+        &[],
+        "pf.adopt_device_excluded",
+        "The device is never enrolled (it holds operating-system state, or its attachment differs from the one discovered). Nothing was written.",
+        CodeStatus::Active,
+    ),
+    CodeEntry::new(
+        PF_ADOPT_POOL_ROOT_REFUSED,
+        "PF_ADOPT_POOL_ROOT_REFUSED",
+        ErrorKind::ValidationFailed,
+        RetryClass::No,
+        &[RetryClass::No],
+        Effect::None,
+        &[],
+        "pf.adopt_pool_root_refused",
+        "The pool root nv-stx/ must be absent, or an empty plain directory owned by the storage account with mode 0700. Nothing was written; nothing is ever chmod-ed or chown-ed.",
+        CodeStatus::Active,
+    ),
+    CodeEntry::new(
+        PF_ADOPT_MOUNT_ROOT_NOT_EMPTY,
+        "PF_ADOPT_MOUNT_ROOT_NOT_EMPTY",
+        ErrorKind::ValidationFailed,
+        RetryClass::No,
+        &[RetryClass::No],
+        Effect::None,
+        &[],
+        "pf.adopt_mount_root_not_empty",
+        "The mount root holds an entry other than nv-stx/ (hidden entries count). Nothing was written; existing content is never erased.",
+        CodeStatus::Active,
+    ),
+    CodeEntry::new(
+        PF_ADOPT_MOUNT_ROOT_NOT_WRITABLE,
+        "PF_ADOPT_MOUNT_ROOT_NOT_WRITABLE",
+        ErrorKind::ValidationFailed,
+        RetryClass::No,
+        &[RetryClass::No],
+        Effect::None,
+        &[],
+        "pf.adopt_mount_root_not_writable",
+        "The storage account cannot create nv-stx/ in the mount root. Pre-create nv-stx/ in the mount root, owned by the storage account with mode 0700, then adopt again. Nothing was written.",
+        CodeStatus::Active,
+    ),
+    CodeEntry::new(
+        PF_ADOPT_DESCRIPTOR_FOREIGN,
+        "PF_ADOPT_DESCRIPTOR_FOREIGN",
+        ErrorKind::ValidationFailed,
+        RetryClass::No,
+        &[RetryClass::No],
+        Effect::None,
+        &[],
+        "pf.adopt_descriptor_foreign",
+        "The mount holds a POOL.desc of another cluster, node or filesystem, or one that does not verify. Nothing was written.",
+        CodeStatus::Active,
+    ),
+    CodeEntry::new(
+        PF_ADOPT_ALLOCATION_INVALID,
+        "PF_ADOPT_ALLOCATION_INVALID",
+        ErrorKind::ValidationFailed,
+        RetryClass::No,
+        &[RetryClass::No],
+        Effect::None,
+        &[],
+        "pf.adopt_allocation_invalid",
+        "The pool's POOL.desc matches, but an allocation's ALLOC.desc is missing or does not verify. Nothing was written or repaired.",
+        CodeStatus::Active,
+    ),
+    CodeEntry::new(
+        PF_POOL_ALREADY_ADOPTED,
+        "PF_POOL_ALREADY_ADOPTED",
+        ErrorKind::AlreadyExists,
+        RetryClass::No,
+        &[RetryClass::No],
+        Effect::None,
+        &[],
+        "pf.pool_already_adopted",
+        "The mount is already an adopted pool of this node; the problem names its pool_id. Nothing was written.",
+        CodeStatus::Active,
     ),
 ];

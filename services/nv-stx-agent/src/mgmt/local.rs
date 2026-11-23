@@ -242,6 +242,9 @@ pub(crate) struct ClaimHost {
     /// The storage role's SCC behind node `GET /v1/system/nodes/{node_id}/storage-discoveries` (S1.6 task 5): the
     /// agent's one storage SCC handle; `None` until attached, and the route answers 503 `ERR_DEPENDENCY_UNAVAILABLE`.
     pub(crate) storage_scc: Option<Arc<dyn super::cluster_session::StorageScc>>,
+    /// The pool adoptions behind node `POST /v1/system/nodes/{node_id}/storage-pools/adopt` (q192 G5 PR2), relayed
+    /// over the same storage SCC; `None` until attached, and the route answers 503 `ERR_DEPENDENCY_UNAVAILABLE`.
+    pub(crate) storage_pools: Option<Arc<super::storage_pools::StoragePools>>,
     /// The device attestation loop (WP-D3-17 L1), behind readiness's `device_attestation_*` reasons; `None` when
     /// `node.toml` has no `[identity]`.
     pub(crate) attester: Option<Arc<crate::attest::Attester>>,
@@ -420,6 +423,7 @@ impl ClaimHost {
                 keys_dispatch: None,
                 accelerators: None,
                 storage_scc: None,
+                storage_pools: None,
                 attester: None,
                 service_decisions: None,
                 authn: None,
@@ -777,6 +781,15 @@ impl ClaimHost {
         scc: Option<Arc<dyn super::cluster_session::StorageScc>>,
     ) -> Self {
         self.storage_scc = scc;
+        self
+    }
+
+    /// The pool adoptions behind node `/storage-pools/adopt` (q192 G5 PR2).
+    pub(crate) fn with_storage_pools(
+        mut self,
+        pools: Option<Arc<super::storage_pools::StoragePools>>,
+    ) -> Self {
+        self.storage_pools = pools;
         self
     }
 

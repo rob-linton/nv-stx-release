@@ -2212,3 +2212,20 @@ requirement    = "A2"
 details_schema = "none"
 owner_seam     = "SEAM-11"
 arch_source    = "MVP §16 L1095 (security-relevant events audited); SEAM-18 §3.6 (namespace T1 stream, A2; code 0x000D0001 and actions 155/156 allocated by nv-stx3 as SEAM-18 owner, 21 Nov 2026, code first under pilot); SEAM-11 §3.12 (protection policies and feasibility: a cluster protection fact, so the top. prefix); S4.32 S6r (the lost-rows census, one ERROR per namespace transition)"
+
+# q192 G5 PR2 (code 0x000D0002 granted by nv-stx3 as SEAM-18 owner, and MGT audit_code 171 from the XO number
+# register): a node administrator's POST /v1/system/nodes/{node_id}/storage-pools/adopt (node authority, node.admin).
+# Written by the agent on its host journal (J1) after the journal write: once on success (outcome succeeded) and once
+# on refusal (outcome denied, reason the SEAM-20 code name). `action` 171; actor the session principal; target the node
+# (resource_kind storage_pool, no resource_id: the pool is in the details). Details the pool's ID (on success; on
+# refusal empty, except a 409 on an already-adopted mount, where it names the existing pool), the request's fs UUID and
+# the refusal's SEAM-20 ErrorCode wire value (0 on success) only: never the mount path, a device serial, a model string
+# or a key.
+[[kind]]
+code           = 0x000D0002
+name           = "pf.pool.adopted"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#PfPoolAdopted"
+owner_seam     = "SEAM-04"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-04 §3.2 (pool discovery and registration), INV-PF-22 (adoption only under an explicit provisioning policy naming the fs UUID and device identity); SEAM-17 INV-MGT-13 (no secret in audit); q192 G5 (the pool-adoption management route)"

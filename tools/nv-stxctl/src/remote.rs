@@ -33,6 +33,11 @@
 //!   `GET /v1/system/nodes/{node_id}/accelerators`, the ID taken from readiness when absent;
 //! - `node storage-discoveries show [--node <node_id>]` (S1.6 task 5): what storage's read-only discovery pass found,
 //!   `GET /v1/system/nodes/{node_id}/storage-discoveries`, the ID taken from readiness when absent;
+//! - `node storage-pools adopt --mount <path> --fs-uuid <uuid> [--node <node_id>] [--idempotency-key <key>]` (q192 G5
+//!   PR2): adopts a mounted XFS filesystem as a storage pool, `POST /v1/system/nodes/{node_id}/storage-pools/adopt` of
+//!   `{"mount","fs_uuid"}` (the mount as given, the server applies the path rules; the fs UUID checked here as a
+//!   canonical 8-4-4-4-12 UUID and sent lowercase), the ID taken from readiness when absent, under the caller's key or
+//!   one [`idem::generate`] makes; a replayed answer (`Idempotent-Replayed: true`) is the same success;
 //! - `platform baseline show [--node <node_id>]` (S1.6 task 5; SEAM-26 §3.10): the admitted preset's platform
 //!   baseline, `GET /v1/system/nodes/{node_id}/platform-baseline`, the ID taken from readiness when absent;
 //! - `system support-bundle create [--output-file <path>]` (G2-R4): `POST /v1/system/support-bundles`; the bundle goes
@@ -305,6 +310,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      node inventory show [--node <node_id>]\n          \
      node accelerators show [--node <node_id>]\n          \
      node storage-discoveries show [--node <node_id>]\n          \
+     node storage-pools adopt --mount <path> --fs-uuid <fs_uuid> [--node <node_id>] [--idempotency-key <key>]   (key generated when absent; the fs UUID sent lowercase)\n          \
      platform baseline show [--node <node_id>]   (the admitted preset's platform baseline)\n          \
      system health show\n          \
      system diagnostics show   (services, roles, health, providers and the storage SCC in one list)\n          \
@@ -507,6 +513,12 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     (
         "node storage-discoveries show",
         "system.nodes.storage_discoveries.get",
+    ),
+    // q192 G5 PR2: without --node, readiness first, then the adopt POST
+    ("node storage-pools adopt", "discovery.readiness.get"),
+    (
+        "node storage-pools adopt",
+        "system.nodes.storage_pools.adopt",
     ),
     ("platform baseline show", "discovery.readiness.get"),
     (
@@ -1037,6 +1049,19 @@ pub(crate) enum Command {
     /// `GET /v1/system/nodes/{node_id}/storage-discoveries`; `None` reads the ID from readiness. The table is
     /// [`storage_discoveries_table`]'s rows.
     NodeStorageDiscoveries(Option<String>),
+    /// `node storage-pools adopt --mount <path> --fs-uuid <uuid> [--node <node_id>] [--idempotency-key <key>]` (q192
+    /// G5 PR2): `POST /v1/system/nodes/{node_id}/storage-pools/adopt` of [`storage_pool_adopt_body`]; `node: None`
+    /// reads the ID from readiness. The table is [`storage_pool_adopted_table`]'s key/value rows.
+    NodeStoragePoolAdopt {
+        /// The node, a canonical `nd_…`; `None` until readiness names it.
+        node: Option<String>,
+        /// The mount path, as given (the node applies the path rules).
+        mount: String,
+        /// The filesystem UUID, already canonical and lowercase ([`canonical_fs_uuid`]).
+        fs_uuid: String,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
     /// `platform baseline show [--node <node_id>]` (S1.6 task 5; SEAM-26 §3.10):
     /// `GET /v1/system/nodes/{node_id}/platform-baseline`; `None` reads the ID from readiness. The table is
     /// [`platform_baseline_table`]'s key/value rows.
@@ -1876,6 +1901,17 @@ impl Command {
             Command::NodeStorageDiscoveries(None) => {
                 Some(Command::NodeStorageDiscoveries(Some(id)))
             }
+            Command::NodeStoragePoolAdopt {
+                node: None,
+                mount,
+                fs_uuid,
+                key,
+            } => Some(Command::NodeStoragePoolAdopt {
+                node: Some(id),
+                mount: mount.clone(),
+                fs_uuid: fs_uuid.clone(),
+                key: key.clone(),
+            }),
             Command::PlatformBaseline(None) => Some(Command::PlatformBaseline(Some(id))),
             _ => None,
         }
@@ -2331,6 +2367,68 @@ pub(crate) fn storage_discoveries_table(body: &[u8]) -> Option<String> {
         s.push_str("(truncated)\n");
     }
     Some(s)
+}
+
+/// `--fs-uuid`'s value as the adopt body carries it (q192 G5 PR2): the node's own UUID rule
+/// ([`nv_stx_mgmt_api::storage_pools::parse_uuid`]: a canonical 8-4-4-4-12 UUID in either case), as its lowercase text
+/// ([`nv_stx_mgmt_api::storage_pools::uuid_text`]); `None` for anything else (braces, a `urn:uuid:` prefix, a missing or
+/// misplaced hyphen, a non-hex digit or another length).
+pub(crate) fn canonical_fs_uuid(s: &str) -> Option<String> {
+    nv_stx_mgmt_api::storage_pools::parse_uuid(s)
+        .map(|u| nv_stx_mgmt_api::storage_pools::uuid_text(&u))
+}
+
+/// The adopt request's body (q192 G5 PR2): the route's [`nv_stx_mgmt_api::storage_pools::StoragePoolAdopt`],
+/// `{"mount":<mount>,"fs_uuid":<fs_uuid>}`, the mount exactly as given (the node applies the path rules) and the UUID as
+/// [`canonical_fs_uuid`] made it; `None` only if serialisation fails.
+pub(crate) fn storage_pool_adopt_body(mount: &str, fs_uuid: &str) -> Option<Vec<u8>> {
+    serde_json::to_vec(&nv_stx_mgmt_api::storage_pools::StoragePoolAdopt {
+        mount: mount.to_owned(),
+        fs_uuid: fs_uuid.to_owned(),
+    })
+    .ok()
+}
+
+/// The adopt request's head (q192 G5 PR2): `POST /v1/system/nodes/{node_id}/storage-pools/adopt`
+/// ([`nv_stx_mgmt_api::storage_pools::adopt_path`]; `node_id` a canonical `nd_…`, checked at parse or named by
+/// readiness, so it can never reshape the path) under `Idempotency-Key: <key>` with a JSON body of `len` bytes; no
+/// `If-Match` (the route has none).
+///
+/// # Errors
+/// [`RequestError::IdempotencyKey`] for a key the SEAM-20 §3.14 validator refuses; a [`RequestError`] when the host or
+/// the bearer cannot be put in a request head.
+pub(crate) fn storage_pool_adopt_head(
+    client: &UploadClient<'_>,
+    node_id: &str,
+    key: &str,
+    len: usize,
+) -> Result<String, RequestError> {
+    client.route_head(
+        nv_stx_mgmt_api::route::Method::Post,
+        &nv_stx_mgmt_api::storage_pools::adopt_path(node_id),
+        None,
+        Some(key),
+        Some(len),
+    )
+}
+
+/// The `node storage-pools adopt` table (q192 G5 PR2): key/value rows POOL, FS-UUID and MOUNT from the 200 answer's
+/// `pool_id`, `fs_uuid` and `mount` (a replay's answer alike); a control character prints as `?`, so a value cannot add
+/// a row. `None` when the body is not the route's [`nv_stx_mgmt_api::storage_pools::StoragePoolAdopted`] (a member
+/// missing, or one it does not know), and the raw body is printed instead.
+pub(crate) fn storage_pool_adopted_table(body: &[u8]) -> Option<String> {
+    let v: nv_stx_mgmt_api::storage_pools::StoragePoolAdopted =
+        serde_json::from_slice(body).ok()?;
+    let clean = |s: String| -> String {
+        s.chars()
+            .map(|c| if c.is_control() { '?' } else { c })
+            .collect()
+    };
+    Some(kv_rows(&[
+        ("POOL", clean(v.pool_id)),
+        ("FS-UUID", clean(v.fs_uuid)),
+        ("MOUNT", clean(v.mount)),
+    ]))
 }
 
 /// The `system diagnostics show` table (S1.6 task 5, view v1): a header row KIND, NAME, STATE, DETAIL, then one row per
@@ -3369,6 +3467,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::ConfigApplyMerge { .. }
         | Command::ConfigValidate { .. }
         | Command::WebhookFilePut { .. }
+        | Command::NodeStoragePoolAdopt { .. }
         | Command::ObservabilityValidate { .. }
         | Command::ObservabilityApply { .. }
         | Command::Login { .. }
@@ -4519,6 +4618,9 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let key = lx.one("--idempotency-key");
     let timestamp = lx.one("--timestamp");
     let node_flag = lx.one("--node");
+    // q192 G5 PR2: `node storage-pools adopt`'s mount and filesystem UUID (its table row declares both)
+    let adopt_mount = lx.one("--mount");
+    let adopt_fs_uuid = lx.one("--fs-uuid");
     let mut page_size = lx.one("--page-size");
     let mut cursor = lx.one("--cursor");
     let min_level = lx.one("--min-level");
@@ -4607,6 +4709,13 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     );
     if !set_state && desired.is_some() {
         return Err("--desired belongs to `plugins installations set-state` only".to_owned());
+    }
+    // q192 G5 PR2: the adopt verb's own options belong to it only
+    let pool_adopt = matches!(words.as_slice(), ["node", "storage-pools", "adopt"]);
+    if !pool_adopt && (adopt_mount, adopt_fs_uuid) != (None, None) {
+        return Err("--mount and --fs-uuid belong to `node storage-pools adopt` only (among the remote verbs; \
+                    `development explain|traces` take their own --mount)"
+            .to_owned());
     }
     // S2.19 slice 15: `bucket plugin-bindings disable` takes --teardown too (the PluginBindingDisable body's word)
     let pb_disable = matches!(
@@ -4809,6 +4918,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         || registering
         || trust_apply
         || webhook_put
+        // q192 G5 PR2: the pool adoption takes the key
+        || pool_adopt
         || matches!(
             words.as_slice(),
             ["accounts", "create"]
@@ -4878,7 +4989,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
              installations set-state`, `namespace security-profile set`, `bucket plugin-bindings config set`, `system time-policy set`, `bucket \
              integrity set`, `bucket ownership transfer`, `system membership declare|drain|remove`, `system ingress-groups apply` and `tenant|namespace|user limits set` only, --file to `trust update|apply`, `system observability apply`, `config apply`, `system observability validate`, `config validate`, `namespace security-profile set`, `bucket plugin-bindings create|config set`, `system time-policy set`, `bucket integrity set`, \
              `namespace backup-policies create`, `config webhook-file put`, `system ingress-groups apply` and `tenant|namespace|user limits set`, and --idempotency-key to `trust update|apply`, `system \
-             observability apply`, `config apply`, `config webhook-file put`, `plugins install`, `service-upgrades plan|start|cancel`, \
+             observability apply`, `config apply`, `config webhook-file put`, `node storage-pools adopt`, `plugins install`, `service-upgrades plan|start|cancel`, \
              `console register`, `upgrades plan|start`, `accounts create`, `accounts disable`, `user create`, \
              `tenant create`, `namespace restores create|abort`, \
              `plugins staged delete`, `plugins installations set-state|remove|revoke`, `job reprocess`, `namespace security-profile set|role-bindings grant|role-bindings revoke`, \
@@ -5099,6 +5210,27 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         }
         (["node", "storage-discoveries", "show"], None) => {
             Command::NodeStorageDiscoveries(node_flag.map(node_id).transpose()?)
+        }
+        // q192 G5 PR2: both options are required; the UUID is checked here and sent lowercase, the mount goes as given
+        // (the node applies the path rules), and nothing is sent for a refused one
+        (["node", "storage-pools", "adopt"], None) => {
+            let (Some(mount), Some(fs_uuid)) = (adopt_mount, adopt_fs_uuid) else {
+                return Err(
+                    "node storage-pools adopt needs --mount <path> and --fs-uuid <fs_uuid>"
+                        .to_owned(),
+                );
+            };
+            let Some(canonical) = canonical_fs_uuid(fs_uuid) else {
+                return Err(format!(
+                    "--fs-uuid {fs_uuid:?} is not a filesystem UUID (8-4-4-4-12 hex digits)"
+                ));
+            };
+            Command::NodeStoragePoolAdopt {
+                node: node_flag.map(node_id).transpose()?,
+                mount: mount.to_owned(),
+                fs_uuid: canonical,
+                key: valid_key(key)?,
+            }
         }
         (["platform", "baseline", "show"], None) => {
             Command::PlatformBaseline(node_flag.map(node_id).transpose()?)
@@ -6168,7 +6300,9 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                  `node topology show [--node <node_id>]`, `node resource-policy get [--node <node_id>]`, \
                  `node reservations show [--node <node_id>]`, `node inventory show [--node <node_id>]`, \
                  `node accelerators show [--node <node_id>]`, \
-                 `node storage-discoveries show [--node <node_id>]`, `platform baseline show [--node <node_id>]`, \
+                 `node storage-discoveries show [--node <node_id>]`, \
+                 `node storage-pools adopt --mount <path> --fs-uuid <fs_uuid> [--node <node_id>] [--idempotency-key <key>]`, \
+                 `platform baseline show [--node <node_id>]`, \
                  `system health show`, `system diagnostics show`, `system support-bundle create [--output-file <path>]`, `system audit list [--page-size <n>] [--cursor <cursor>]`, \
                  `system logs list [--page-size <n>] [--cursor <cursor>] [--min-level <level>]`, \
                  `events watch [--last-event-id <n>] [--max-seconds <s>]`, `system metrics`, \
@@ -6414,13 +6548,15 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 | Command::NodeInventory(_)
                 | Command::NodeAccelerators(_)
                 | Command::NodeStorageDiscoveries(_)
+                | Command::NodeStoragePoolAdopt { .. }
                 | Command::PlatformBaseline(_)
         )
     {
         return Err(
             "--node belongs to `node ownership list`, `node topology show`, \
                     `node resource-policy get`, `node reservations show`, `node inventory show`, \
-                    `node accelerators show`, `node storage-discoveries show` and `platform baseline show` only"
+                    `node accelerators show`, `node storage-discoveries show`, `node storage-pools adopt` and \
+                    `platform baseline show` only"
                 .to_owned(),
         );
     }
@@ -7587,6 +7723,7 @@ pub(crate) fn run_paced(
         | Command::NodeInventory(None)
         | Command::NodeAccelerators(None)
         | Command::NodeStorageDiscoveries(None)
+        | Command::NodeStoragePoolAdopt { node: None, .. }
         | Command::PlatformBaseline(None) => {
             match readiness_node(r, pin, &host, token.as_deref(), out, err) {
                 Ok(id) => match r.command.on_node(id) {
@@ -7861,6 +7998,34 @@ pub(crate) fn run_paced(
                 webhook_kind_word(*kind)
             ));
             (client.webhook_file_put_head(name, &key, payload.len()), true)
+        }
+        // q192 G5 PR2: the node named (by --node or readiness above), under the caller's key or one from the OS CSPRNG
+        // (per SEAM-17 §3.24.1); a failed source sends nothing. A replay under the same key answers the same 200
+        Command::NodeStoragePoolAdopt {
+            node: Some(node),
+            mount,
+            fs_uuid,
+            key,
+        } => {
+            payload = match storage_pool_adopt_body(mount, fs_uuid) {
+                Some(b) => b,
+                None => return EXIT_INTERNAL,
+            };
+            let key = match key.clone().map_or_else(idem::generate, Ok) {
+                Ok(k) => k,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: {e}");
+                    return EXIT_INTERNAL;
+                }
+            };
+            replay = Some(format!(
+                "idempotency key: {key} (replay: nv-stxctl ... node storage-pools adopt --node {node} --mount <same \
+                 path> --fs-uuid {fs_uuid} --idempotency-key {key})"
+            ));
+            (
+                storage_pool_adopt_head(&client, node, &key, payload.len()),
+                true,
+            )
         }
         // S0.7 WP-M0-07 task 7: the password comes from its 0600 file, read here, and travels only in the body
         Command::AccountCreate {
@@ -8494,6 +8659,7 @@ pub(crate) fn run_paced(
                     Command::NodeInventory(_) => inventory_table(&body),
                     Command::NodeAccelerators(_) => accelerators_table(&body),
                     Command::NodeStorageDiscoveries(_) => storage_discoveries_table(&body),
+                    Command::NodeStoragePoolAdopt { .. } => storage_pool_adopted_table(&body),
                     Command::PlatformBaseline(_) => platform_baseline_table(&body),
                     Command::SystemDiagnosticsShow => diagnostics_table(&body),
                     Command::SystemLogsList { .. } => logs_table(&body),

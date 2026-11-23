@@ -20,10 +20,11 @@ use nv_stx_config::instance_token::InstanceToken;
 use prost::Message as _;
 
 use super::{
-    CheckedHelloAck, DispatchAssembler, DispatchOrigin, HandlerRole, Hello, HostOrigin,
-    MAX_FRAGMENT_BYTES, OriginFrom, ProviderOrigin, ReportRefusal, Role, ScBody, SccRefusal,
-    SccTransport, StorageDiscoveryQuery, StorageDiscoveryReport, check_hello_ack, check_report,
-    decode_packet, encode_packet, may_product_dispatch, split_dispatch,
+    AdoptAnswer, AdoptRefusal, CheckedHelloAck, DispatchAssembler, DispatchOrigin, HandlerRole,
+    Hello, HostOrigin, MAX_FRAGMENT_BYTES, OriginFrom, ProviderOrigin, ReportRefusal, Role, ScBody,
+    SccRefusal, SccTransport, StorageDiscoveryQuery, StorageDiscoveryReport, StoragePoolAdopt,
+    check_adopt, check_adopt_result, check_hello_ack, check_report, decode_packet, encode_packet,
+    may_product_dispatch, split_dispatch,
 };
 use crate::dispatch::{
     DispatchRefusal, DispatchRequest, DispatchResponse, MAX_REQUEST_ENCODED_BYTES,
@@ -49,6 +50,9 @@ pub enum ProductDispatchError {
     /// The role answered a storage discovery query with a report that breaks a field rule ([`check_report`]); the
     /// session itself is still in step.
     ReportRefused(ReportRefusal),
+    /// The role answered a storage pool adoption with a result that breaks a field rule ([`check_adopt_result`]),
+    /// or the request itself broke one (nothing sent).
+    AdoptRefused(AdoptRefusal),
 }
 
 impl fmt::Display for ProductDispatchError {
@@ -59,6 +63,7 @@ impl fmt::Display for ProductDispatchError {
             Self::NotOffered => f.write_str("the role did not offer the handler"),
             Self::Unavailable => f.write_str("the SCC session failed or got no dispatch result"),
             Self::ReportRefused(r) => write!(f, "the role's discovery report was refused: {r}"),
+            Self::AdoptRefused(r) => write!(f, "the pool adoption exchange was refused: {r}"),
         }
     }
 }
@@ -221,6 +226,55 @@ impl<T: SccTransport> SccSession<T> {
         self.broken = false;
         check_report(&report).map_err(ProductDispatchError::ReportRefused)?;
         Ok(report)
+    }
+
+    /// One storage pool adoption (q192 G5 PR2): `StoragePoolAdopt { request_id, mount, fs_uuid }` to the storage role,
+    /// then its one `StoragePoolAdoptResult`, which must carry the same `request_id` and pass
+    /// [`check_adopt_result`]. Storage decides; a refusal is returned as [`AdoptAnswer::Refused`] with its code.
+    ///
+    /// # Errors
+    /// [`ProductDispatchError::AdoptRefused`] for a request that breaks [`check_adopt`] and
+    /// [`ProductDispatchError::NotOffered`] when the session's role is not storage, both before anything is sent;
+    /// [`ProductDispatchError::Unavailable`] for a socket failure, a close or any other answer (the session is then
+    /// broken); [`ProductDispatchError::AdoptRefused`] for a result that breaks a field rule.
+    pub fn storage_pool_adopt(
+        &mut self,
+        request_id: u64,
+        mount: &str,
+        fs_uuid: [u8; 16],
+    ) -> Result<AdoptAnswer, ProductDispatchError> {
+        if self.broken {
+            return Err(ProductDispatchError::Unavailable);
+        }
+        let req = StoragePoolAdopt {
+            request_id,
+            mount: mount.to_owned(),
+            fs_uuid: fs_uuid.to_vec(),
+        };
+        check_adopt(&req).map_err(ProductDispatchError::AdoptRefused)?;
+        // only nv-stx-storage writes pools (SEAM-04 §2; SEAM-17 §3.21.1)
+        if self.ack.role() != Role::Storage {
+            return Err(ProductDispatchError::NotOffered);
+        }
+        let packet = encode_packet(ScBody::StoragePoolAdopt(req))
+            .map_err(|_| ProductDispatchError::Unavailable)?;
+        // from the send on, a failure leaves the session in an unknown state
+        self.broken = true;
+        self.t
+            .send(&packet)
+            .map_err(|_| ProductDispatchError::Unavailable)?;
+        let ScBody::StoragePoolAdoptResult(result) = next(&mut self.t)? else {
+            return Err(ProductDispatchError::Unavailable);
+        };
+        // only this request's result; another one ends the session
+        if result.request_id != request_id {
+            return Err(ProductDispatchError::Unavailable);
+        }
+        // a result that breaks a field rule leaves the session broken: storage may have adopted
+        let answer =
+            check_adopt_result(&result, request_id).map_err(ProductDispatchError::AdoptRefused)?;
+        self.broken = false;
+        Ok(answer)
     }
 
     fn exchange(

@@ -549,6 +549,12 @@ impl<K: KernelIssued> IssuedBy<Storage> for K {}
 /// storage's kernel is owed in the daily docs PR.
 /// (S4.18 T5-1, pilot allocation) And 0x0084 `ExportId`, which the storage kernel issues at export creation (SEAM-24
 /// §3.3: "Kernel at export creation"; `POST N/backups/{ck}/export`); CP-005 only echoes it. Same BAK range row.
+/// (q192 G5 PR2, pilot allocation, nv-stx's SEAM-01/02 ruling of 24 November 2026) And 0x0012 `PoolId`, which the
+/// storage kernel issues at adopt (`POST N/storage-pools/adopt`, relayed over the SCC): drawn once per adoption, only
+/// after every CP-014 check passed, and persisted in `POOL.desc` before the answer; a replay, a 409 or an
+/// already-adopted pool answers the recorded ID and never mints, and the request never carries one. The storage adopt
+/// path is the only product minter; bed-pool-init's raw draw is bed tooling, never a product start. The SEAM-02 §3.2
+/// row and the SEAM-01 kernel-mint table rows naming storage's kernel are owed in the daily docs PR.
 pub const STORAGE_PILOT_ISSUED: &[u16] = &[
     <nv_stx_types::id::PrincipalKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::CredentialKind as IdKind>::KIND_CODE,
@@ -573,6 +579,8 @@ pub const STORAGE_PILOT_ISSUED: &[u16] = &[
     <nv_stx_types::id::ExportKind as IdKind>::KIND_CODE,
     // S4.18 T5-2: an import's im, minted by the destination's storage kernel before its admission
     <nv_stx_types::id::ImportKind as IdKind>::KIND_CODE,
+    // q192 G5 PR2: an adopted pool's pl, drawn by storage at adoption (SEAM-04 §3.5)
+    <nv_stx_types::id::PoolKind as IdKind>::KIND_CODE,
 ];
 
 #[cfg(feature = "object")]
@@ -665,6 +673,13 @@ impl IssuedBy<Storage> for nv_stx_types::id::ExportKind {}
 impl sealed::IssuedBy<Storage> for nv_stx_types::id::ImportKind {}
 #[cfg(feature = "object")]
 impl IssuedBy<Storage> for nv_stx_types::id::ImportKind {}
+// SEAM-02 INV-DM-32: (q192 G5 PR2, pilot allocation) a pool adoption's PoolId 0x0012, the storage marker only: storage
+// draws it when the management route asks it to adopt a mount (SEAM-04 §3.5: random at adoption); its §3.2 cell says
+// "PF / TOP", and the row naming the storage kernel is owed in the docs PR
+#[cfg(feature = "object")]
+impl sealed::IssuedBy<Storage> for nv_stx_types::id::PoolKind {}
+#[cfg(feature = "object")]
+impl IssuedBy<Storage> for nv_stx_types::id::PoolKind {}
 
 /// (S4.20 P1b-3b2, pilot allocation; SEAM-02 owner nv-stx's YES and SEAM-01 owner nv-stx's YES of 19 November 2026) The
 /// kinds the agent marker draws beyond its [`ISSUED_BY`] row: 0x009B `GapRecordId` and (S4.20 P2-5; nv-stx's SEAM-01/02
@@ -1056,6 +1071,7 @@ mod tests {
             admits::<nv_stx_types::id::RestoreKind>(),
             admits::<nv_stx_types::id::ExportKind>(),
             admits::<nv_stx_types::id::ImportKind>(),
+            admits::<nv_stx_types::id::PoolKind>(),
         ]
         .into();
         assert_eq!(pilot, STORAGE_PILOT_ISSUED.iter().copied().collect());
@@ -1064,7 +1080,7 @@ mod tests {
             [
                 0x000F, 0x0018, 0x0045, 0x00B0, 0x00B1, 0x00D8, 0x0046, 0x000B, 0x00D7, 0x0047,
                 0x0080, 0x0081, 0x0049, 0x0043, 0x0042, 0x00A0, 0x00A2, 0x0082, 0x0086, 0x0083,
-                0x0084, 0x0085,
+                0x0084, 0x0085, 0x0012,
             ]
             .into()
         );
@@ -1186,12 +1202,15 @@ mod tests {
         // S4.18 T5-2: an import's im
         let im = mint::<Storage, nv_stx_types::id::ImportKind>(&mut e).unwrap();
         assert!(im.to_text().starts_with("im_"), "{}", im.to_text());
+        // q192 G5 PR2: an adopted pool's pl
+        let pl = mint::<Storage, nv_stx_types::id::PoolKind>(&mut e).unwrap();
+        assert!(pl.to_text().starts_with("pl_"), "{}", pl.to_text());
         assert_eq!(
             STORAGE_PILOT_ISSUED,
             &[
                 0x000F, 0x0018, 0x0045, 0x00D8, 0x00B0, 0x00B1, 0x0046, 0x000B, 0x00D7, 0x0047,
                 0x0080, 0x0081, 0x0049, 0x0043, 0x0042, 0x00A0, 0x00A2, 0x0082, 0x0086, 0x0083,
-                0x0084, 0x0085,
+                0x0084, 0x0085, 0x0012,
             ]
         );
     }

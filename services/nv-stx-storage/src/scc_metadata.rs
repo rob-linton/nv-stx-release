@@ -680,6 +680,8 @@ pub(crate) struct Session<'a, H: MetadataHandler + ?Sized> {
     faults: Arc<crate::exec::failpoint::DevFaults>,
     /// (S1.6 task 5) The read-only discovery behind `StorageDiscoveryQuery`; `None` answers an error report.
     discover: Option<&'a dyn crate::pools::Discover>,
+    /// (q192 G5 PR2) The adopter behind `StoragePoolAdopt`; `None` answers `ERR_UNSUPPORTED`.
+    adopter: Option<&'a dyn crate::scc_adopt::Adopt>,
 }
 
 impl<'a, H: MetadataHandler + ?Sized> Session<'a, H> {
@@ -692,6 +694,7 @@ impl<'a, H: MetadataHandler + ?Sized> Session<'a, H> {
             #[cfg(feature = "dev-failpoints")]
             faults: crate::exec::failpoint::DevFaults::process(),
             discover: None,
+            adopter: None,
         }
     }
 
@@ -709,6 +712,41 @@ impl<'a, H: MetadataHandler + ?Sized> Session<'a, H> {
     ) -> Self {
         self.discover = discover;
         self
+    }
+
+    /// The session answering `StoragePoolAdopt` from `adopter` (q192 G5 PR2).
+    pub(crate) fn with_adopter(mut self, adopter: Option<&'a dyn crate::scc_adopt::Adopt>) -> Self {
+        self.adopter = adopter;
+        self
+    }
+
+    /// One `StoragePoolAdopt` (q192 G5 PR2; SEAM-17 §3.21.1): a request that breaks a field rule closes the session;
+    /// otherwise one adoption (`crate::scc_adopt`, serialised there) answered by one result on this connection's
+    /// thread. With no adopter the answer is `ERR_UNSUPPORTED`, never a silent no-op.
+    fn adopt(&self, q: &scc::StoragePoolAdopt) -> Next {
+        let fs_uuid = match scc::check_adopt(q) {
+            Ok(u) => u,
+            Err(e) => {
+                tracing::warn!(refusal = %e, "SCC StoragePoolAdopt breaks a field rule");
+                return Next::Close("a StoragePoolAdopt that breaks a field rule");
+            }
+        };
+        let answer = match self.adopter {
+            Some(a) => a.adopt(&q.mount, fs_uuid),
+            None => {
+                tracing::warn!("storage pool adopt: no adopter in this build or start; refused");
+                scc::AdoptAnswer::Refused {
+                    code: err::ERR_UNSUPPORTED
+                        .name()
+                        .unwrap_or("ERR_INTERNAL")
+                        .to_owned(),
+                }
+            }
+        };
+        Next::Answer(vec![ScBody::StoragePoolAdoptResult(scc::adopt_result(
+            q.request_id,
+            &answer,
+        ))])
     }
 
     /// One `StorageDiscoveryQuery` (S1.6 task 5; SEAM-17 §3.21.1): a `request_id` of 0 closes the session; otherwise one
@@ -831,6 +869,7 @@ impl<'a, H: MetadataHandler + ?Sized> Session<'a, H> {
                 }
             },
             (true, ScBody::StorageDiscoveryQuery(q)) => self.discovery(q.request_id),
+            (true, ScBody::StoragePoolAdopt(q)) => self.adopt(&q),
             (true, _) => Next::Close("a message the role does not accept"),
         }
     }
@@ -1034,6 +1073,7 @@ fn serve_agent<H: MetadataHandler + ?Sized>(
     ep: &Endpoint,
     handler: &H,
     discover: Option<&dyn crate::pools::Discover>,
+    adopter: Option<&dyn crate::scc_adopt::Adopt>,
     conn: &UnixSeqpacketConn,
     peer_uid: u32,
 ) -> Result<u32, String> {
@@ -1041,7 +1081,9 @@ fn serve_agent<H: MetadataHandler + ?Sized>(
         tracing::warn!(peer_uid, refusal = %why, "supervisor socket peer refused");
         return Err(format!("peer refused: {why}"));
     }
-    let mut session = Session::new(&ep.launch, handler).with_discovery(discover);
+    let mut session = Session::new(&ep.launch, handler)
+        .with_discovery(discover)
+        .with_adopter(adopter);
     let mut buf = vec![0u8; MAX_PACKET_BYTES];
     let mut packets = 0u32;
     loop {
@@ -1069,6 +1111,7 @@ pub(crate) fn accept_loop<H: MetadataHandler + 'static>(
     ep: &Arc<Endpoint>,
     handler: &Arc<H>,
     discover: Option<&Arc<dyn crate::pools::Discover>>,
+    adopter: Option<&Arc<dyn crate::scc_adopt::Adopt>>,
 ) {
     loop {
         let (conn, cred) = match ep.listener.accept() {
@@ -1085,11 +1128,16 @@ pub(crate) fn accept_loop<H: MetadataHandler + 'static>(
             tracing::warn!(peer_uid, "supervisor socket busy: connection closed unread");
             continue;
         }
-        let (ep2, h, d) = (Arc::clone(ep), Arc::clone(handler), discover.cloned());
+        let (ep2, h, d, a) = (
+            Arc::clone(ep),
+            Arc::clone(handler),
+            discover.cloned(),
+            adopter.cloned(),
+        );
         let spawned = std::thread::Builder::new()
             .name("storage-scc".to_owned())
             .spawn(move || {
-                match serve_agent(&ep2, &*h, d.as_deref(), &conn, peer_uid) {
+                match serve_agent(&ep2, &*h, d.as_deref(), a.as_deref(), &conn, peer_uid) {
                     Ok(packets) => tracing::debug!(packets, "supervisor connection ended"),
                     Err(e) => tracing::warn!(error = %e, "supervisor connection closed"),
                 }
@@ -2522,7 +2570,7 @@ impl MetadataHandler for ProductHandler {
 /// socket the `Binder` refuses serves no SCC; the start continues and the agent's dispatch finds no role session.
 #[allow(
     clippy::too_many_arguments,
-    reason = "the staged release (S2.7), a backup destination switch (S4.18 B4), the bootstrap statement digest (S1.18) and the capability answer (S4.13) are all start-time inputs of the one handler"
+    reason = "the staged release (S2.7), a backup destination switch (S4.18 B4), the bootstrap statement digest (S1.18), the capability answer (S4.13) and the configured pools (q192 G5 PR2) are all start-time inputs of the one handler"
 )]
 pub(crate) fn start(
     authority: &crate::meta_serve::SharedAuthority,
@@ -2535,6 +2583,7 @@ pub(crate) fn start(
     backup_development: backup_policy::BackupDevelopment,
     statement_digest: Option<[u8; 32]>,
     capability: Arc<crate::capability::Held>,
+    pools: &[std::path::PathBuf],
     configure: impl FnOnce(ProductHandler) -> ProductHandler,
 ) {
     if boot_epoch.is_none() {
@@ -2545,6 +2594,12 @@ pub(crate) fn start(
     // S1.6 task 5: the storage discovery query reads the host under the signed catalog's cluster, as the pool opening
     // does (zero without a catalog: IDs are never zero, so no descriptor reads as ours)
     let cluster = catalog.cluster().map_or([0; 16], |c| *c.as_bytes());
+    // q192 G5 PR2: the pool adopt runs under the same cluster and this instance's node, over the configured pools
+    let adopter = Arc::new(crate::scc_adopt::HostAdopter::host(
+        pools,
+        cluster,
+        *local.issuer.node.as_bytes(),
+    ));
     spawn(
         configure(
             ProductHandler::new(
@@ -2565,6 +2620,7 @@ pub(crate) fn start(
         ),
         capability,
         Arc::new(crate::pools::HostDiscovery::host(cluster)),
+        adopter,
     );
 }
 
@@ -2613,6 +2669,7 @@ fn spawn(
     handler: ProductHandler,
     capability: Arc<crate::capability::Held>,
     discover: Arc<dyn crate::pools::Discover>,
+    adopter: Arc<dyn crate::scc_adopt::Adopt>,
 ) {
     let launch = match SccLaunch::from_process() {
         Ok(l) => l.with_capability(capability),
@@ -2642,7 +2699,7 @@ fn spawn(
     let handler = Arc::new(handler);
     let spawned = std::thread::Builder::new()
         .name("storage-scc-accept".to_owned())
-        .spawn(move || accept_loop(&ep, &handler, Some(&discover)));
+        .spawn(move || accept_loop(&ep, &handler, Some(&discover), Some(&adopter)));
     if let Err(e) = spawned {
         tracing::error!(error = %e, "storage supervisor channel: the accept thread did not start");
     }

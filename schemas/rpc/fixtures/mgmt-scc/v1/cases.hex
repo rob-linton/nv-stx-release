@@ -96,6 +96,30 @@ c2c2c2c2c2
 # why: StorageDiscoveryReport carrying only request_id 7 and error ERR_DEPENDENCY_UNAVAILABLE
 5a1e20072a1a4552525f444550454e44454e43595f554e415641494c41424c45
 
+# name: storage-pool-adopt
+# op: packet
+# expect: ok
+# why: StoragePoolAdopt (tag 16): request_id 9, a mount path, a 16-byte fs UUID
+820126080912102f6d6e742f6b696e6773746f6e3174621a100102030405060708090a0b0c0d0e0f10
+
+# name: storage-pool-adopt-result
+# op: packet
+# expect: ok
+# why: StoragePoolAdoptResult (tag 17): request_id 9, outcome 1 adopted, pool ID and fs UUID
+8a0128080910011a101313131313131313131313131313131322100102030405060708090a0b0c0d0e0f10
+
+# name: storage-pool-adopt-already
+# op: packet
+# expect: ok
+# why: StoragePoolAdoptResult: outcome 2 already adopted, pool ID and fs UUID
+8a0128080910021a101313131313131313131313131313131322100102030405060708090a0b0c0d0e0f10
+
+# name: storage-pool-adopt-refused
+# op: packet
+# expect: ok
+# why: StoragePoolAdoptResult: outcome 3 refused, no IDs, error PF_ADOPT_NOT_XFS
+8a0116080910032a1050465f41444f50545f4e4f545f584653
+
 # name: ns-metrics-query
 # op: packet
 # expect: ok
@@ -132,8 +156,8 @@ c2c2c2c2c2
 # name: packet-unknown-tag
 # op: packet
 # expect: reject
-# why: only tag 16, unknown to this version: no body
-8201020801
+# why: only tag 18, unknown to this version: no body
+9201020801
 
 # name: packet-truncated
 # op: packet

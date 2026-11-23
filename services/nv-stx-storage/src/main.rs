@@ -65,6 +65,9 @@ mod scc_issue;
 // S1.6 task 5: the storage discovery query on that channel (node /storage-discoveries), one read-only discovery pass
 #[cfg(all(feature = "provider-cp-019", feature = "data-path"))]
 mod scc_discovery;
+// q192 G5 PR2: the storage pool adopt on that channel (node /storage-pools/adopt), CP-014's managed adoption
+#[cfg(all(feature = "provider-cp-019", feature = "data-path"))]
+mod scc_adopt;
 // P9 9b-2: the first-tenant driver, the kernel bootstrap funnel's one listed caller
 #[cfg(feature = "first-tenant")]
 mod first_tenant;

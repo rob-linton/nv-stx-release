@@ -653,6 +653,12 @@ def validate_member(name, m):
         fg, tg = m.get("from_generation", 0), m.get("to_generation", 0)
         need(tg == fg if failing else tg >= fg, "details.to_generation")
         need(len(m.get("values_sha256", b"")) in ((0,) if failing else (0, 32)), "details.values_sha256")
+    elif name == "pf_pool_adopted":
+        # q192 G5, from the proto's field comments: the request's 16-byte fs UUID always; a success (refusal_code 0)
+        # names the adopted pool, a refusal at most the existing pool (a 409 on an already-adopted mount)
+        need(len(m.get("fs_uuid", b"")) == 16, "details.fs_uuid")
+        pool = m.get("pool_id", b"")
+        need(id16(pool) if m.get("refusal_code", 0) == 0 else (pool == b"" or id16(pool)), "details.pool_id")
     elif name == "dev_os_action_reconciled":
         # S2.12 (SEAM-17 §3.18.7): the session, the action, the command, its exit and the 0x0043 body's digest and length
         common_ok(m.get("common"))
@@ -1757,6 +1763,13 @@ SYSTEM_CONFIG_WEBHOOK_FILES_PUT = 162
 # 0x000A000F and action 163 = agent.storage.relaunch (not a route-registry row) from the XO number register, 23 Nov 2026
 K_STORAGE_RELAUNCHED = 0x000A000F
 AGENT_STORAGE_RELAUNCH = 163
+# q192 G5 PR2: a node administrator adopts a storage pool; kind 0x000D0002 (nv-stx3, SEAM-18 owner) and action 171 =
+# the adopt route's MGT audit_code from the XO number register; the SEAM-20 PF codes' wire values (domain 0x04)
+K_PF_POOL_ADOPTED = 0x000D0002
+SYSTEM_STORAGE_POOLS_ADOPT = 171
+PF_ADOPT_MOUNT_REFUSED, PF_POOL_ALREADY_ADOPTED = 0x04000010, 0x0400001A
+ADOPT_POOL = bytes.fromhex("706c0000000000000000000000000021")
+ADOPT_FS_UUID = bytes.fromhex("0f1e2d3c4b5a69788796a5b4c3d2e1f0")
 TO_CORE = bytes(range(0x60, 0x80))  # the staged core's 32-byte ArtifactDigest
 LOCAL_DEVELOPMENT_ENABLE, LOCAL_DEVELOPMENT_DISABLE = 5, 6
 # SEAM-23 console registration (ruling R3): con.binding.requested; action 10 = system.console_bindings.create
@@ -3258,6 +3271,26 @@ def goldens():
     ev["details"]["dep_storage_relaunched"].update(reason=2, from_generation=4)
     ev["details"]["dep_storage_relaunched"].pop("values_sha256")
     g["dep-storage-relaunched-failing"] = ev
+    # q192 G5 PR2: a node.admin session adopts a mounted XFS pool over agent.mgmt (action 171, the node as the target):
+    # the adopted pool and the request's fs UUID; then the same request refused, outcome denied with the code name and
+    # refusal_code its wire value: a refused mount names no pool, an already-adopted mount (409) the existing one
+    ev = base(210, K_PF_POOL_ADOPTED)
+    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+              action=SYSTEM_STORAGE_POOLS_ADOPT, request_id=REQ, claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "storage_pool"})
+    ev["details"] = {"pf_pool_adopted": {"pool_id": ADOPT_POOL, "fs_uuid": ADOPT_FS_UUID, "refusal_code": 0}}
+    g["kind-pf-pool-adopted"] = ev
+    ev = _copy(g["kind-pf-pool-adopted"])
+    ev.update(event_id=eid(211), occurred_unix_ns=T0 + 211,
+              outcome={"denied": {"reason": "PF_ADOPT_MOUNT_REFUSED"}})
+    ev["details"]["pf_pool_adopted"].update(refusal_code=PF_ADOPT_MOUNT_REFUSED)
+    ev["details"]["pf_pool_adopted"].pop("pool_id")
+    g["pf-pool-adopted-refused-mount"] = ev
+    ev = _copy(g["kind-pf-pool-adopted"])
+    ev.update(event_id=eid(212), occurred_unix_ns=T0 + 212,
+              outcome={"denied": {"reason": "PF_POOL_ALREADY_ADOPTED"}})
+    ev["details"]["pf_pool_adopted"].update(refusal_code=PF_POOL_ALREADY_ADOPTED)
+    g["pf-pool-adopted-refused-already-adopted"] = ev
     # WP-D1-01 C3 (R-C3-8): the card applied a console's con.delegation.update (the system agent, action 10, the binding
     # as the target); the approval {observe, dev} meets a ceiling without dev, so the effective set is {observe}
     ev = base(46, K_CON_DELEGATION_UPDATED)
@@ -4035,6 +4068,26 @@ def refusals(g):
            lambda e: e["details"][rm].update(to_generation=5))
     mutate("refuse-storage-relaunched-failing-sha", "dep-storage-relaunched-failing", "Invalid(details.values_sha256)",
            lambda e: e["details"][rm].update(values_sha256=bytes(32)))
+    # q192 G5 PR2: the adoption's 16-byte fs UUID, and a pool ID of 16 non-zero bytes (required on success; on refusal
+    # empty or 16)
+    pa, pm = "kind-pf-pool-adopted", "pf_pool_adopted"
+    mutate("refuse-pool-adopted-fs-uuid-missing", pa, "Invalid(details.fs_uuid)",
+           lambda e: e["details"][pm].pop("fs_uuid"))
+    mutate("refuse-pool-adopted-fs-uuid-15", pa, "Invalid(details.fs_uuid)",
+           lambda e: e["details"][pm].update(fs_uuid=ADOPT_FS_UUID[:15]))
+    mutate("refuse-pool-adopted-fs-uuid-17", pa, "Invalid(details.fs_uuid)",
+           lambda e: e["details"][pm].update(fs_uuid=ADOPT_FS_UUID + b"\x00"))
+    mutate("refuse-pool-adopted-ok-no-pool", pa, "Invalid(details.pool_id)",
+           lambda e: e["details"][pm].pop("pool_id"))
+    mutate("refuse-pool-adopted-ok-pool-zero", pa, "Invalid(details.pool_id)",
+           lambda e: e["details"][pm].update(pool_id=bytes(16)))
+    mutate("refuse-pool-adopted-ok-pool-15", pa, "Invalid(details.pool_id)",
+           lambda e: e["details"][pm].update(pool_id=ADOPT_POOL[:15]))
+    pr = "pf-pool-adopted-refused-already-adopted"
+    mutate("refuse-pool-adopted-refused-pool-8", pr, "Invalid(details.pool_id)",
+           lambda e: e["details"][pm].update(pool_id=ADOPT_POOL[:8]))
+    mutate("refuse-pool-adopted-refused-pool-zero", pr, "Invalid(details.pool_id)",
+           lambda e: e["details"][pm].update(pool_id=bytes(16)))
     # the revoke writer: ExtInstallationRevoked's installation, digest, prior state (active only) and floor (>= 1)
     irv, irw = "kind-ext-installation-revoked", "ext_installation_revoked"
     mutate("refuse-installation-revoked-id-zero", irv, "Invalid(details.installation_id)",

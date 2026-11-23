@@ -208,3 +208,150 @@ message        = "The storage process is at a local resource limit; nothing was 
 status         = "retired"
 since          = "1.0"
 source         = "SEAM-04 §3.21a open (arm main red, XO MAJOR, 19 November 2026; SEAM-04/SEAM-20 owner ruling: an open's EMFILE/ENFILE is the process's fd limit, never device-class, so no drive latches on it; S3 503 SlowDown by kind)"
+
+# q192 G5 PR2, code first (the SEAM-04 §6 and SEAM-20 §3.6 rows are owed in the daily docs PR): the refusals of the
+# management route POST /v1/system/nodes/{node_id}/storage-pools/adopt (SEAM-04 §3.2 adopt row). Each is raised
+# before the first write, so effect `none`; the 422 refusals are `validation_failed` (SEAM-20 OD-ERR-04), the existing
+# pool `already_exists` (409, the problem names its pool_id). Messages name no path, device or identifier.
+[[code]]
+name           = "PF_ADOPT_MOUNT_REFUSED"
+ordinal        = 16
+kind           = "validation_failed"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "pf.adopt_mount_refused"
+message        = "The path is not an adoptable mount: it must be absolute and canonical, name no symlink, be listed in storage's pools and be the root of exactly one mounted filesystem. Nothing was written."
+status         = "active"
+since          = "1.0"
+source         = "SEAM-04 §3.2 adopt row, INV-PF-10 (q192 G5 PR2)"
+
+[[code]]
+name           = "PF_ADOPT_NOT_XFS"
+ordinal        = 17
+kind           = "validation_failed"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "pf.adopt_not_xfs"
+message        = "The mounted filesystem is not XFS. Nothing was written."
+status         = "active"
+since          = "1.0"
+source         = "SEAM-04 §3.2 adopt row, INV-PF-10 (q192 G5 PR2)"
+
+[[code]]
+name           = "PF_ADOPT_FS_UUID_MISMATCH"
+ordinal        = 18
+kind           = "validation_failed"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "pf.adopt_fs_uuid_mismatch"
+message        = "The fs UUID differs from the one udev recorded for the mounted device. Nothing was written."
+status         = "active"
+since          = "1.0"
+source         = "SEAM-04 §3.2 step 2, OD-PF-22, INV-PF-22 (q192 G5 PR2)"
+
+[[code]]
+name           = "PF_ADOPT_FS_UUID_UNOBSERVED"
+ordinal        = 19
+kind           = "validation_failed"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "pf.adopt_fs_uuid_unobserved"
+message        = "udev has no XFS fs UUID for the mounted device. Nothing was written."
+status         = "active"
+since          = "1.0"
+source         = "SEAM-04 §3.2 step 2, OD-PF-22 (q192 G5 PR2)"
+
+[[code]]
+name           = "PF_ADOPT_DEVICE_EXCLUDED"
+ordinal        = 20
+kind           = "validation_failed"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "pf.adopt_device_excluded"
+message        = "The device is never enrolled (it holds operating-system state, or its attachment differs from the one discovered). Nothing was written."
+status         = "active"
+since          = "1.0"
+source         = "SEAM-04 §3.2 never-candidates, INV-PF-44 (q192 G5 PR2)"
+
+[[code]]
+name           = "PF_ADOPT_POOL_ROOT_REFUSED"
+ordinal        = 21
+kind           = "validation_failed"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "pf.adopt_pool_root_refused"
+message        = "The pool root nv-stx/ must be absent, or an empty plain directory owned by the storage account with mode 0700. Nothing was written; nothing is ever chmod-ed or chown-ed."
+status         = "active"
+since          = "1.0"
+source         = "SEAM-04 §3.4, §3.5, INV-PF-22 (q192 G5 PR2)"
+
+[[code]]
+name           = "PF_ADOPT_MOUNT_ROOT_NOT_EMPTY"
+ordinal        = 22
+kind           = "validation_failed"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "pf.adopt_mount_root_not_empty"
+message        = "The mount root holds an entry other than nv-stx/ (hidden entries count). Nothing was written; existing content is never erased."
+status         = "active"
+since          = "1.0"
+source         = "SEAM-04 §3.2 adopt row, INV-PF-22 (q192 G5 PR2; SEAM-04 owner ruling 2(c))"
+
+[[code]]
+name           = "PF_ADOPT_MOUNT_ROOT_NOT_WRITABLE"
+ordinal        = 23
+kind           = "validation_failed"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "pf.adopt_mount_root_not_writable"
+message        = "The storage account cannot create nv-stx/ in the mount root. Pre-create nv-stx/ in the mount root, owned by the storage account with mode 0700, then adopt again. Nothing was written."
+status         = "active"
+since          = "1.0"
+source         = "SEAM-04 §3.4 (q192 G5 PR2; SEAM-04 owner ruling: never chmod or chown)"
+
+[[code]]
+name           = "PF_ADOPT_DESCRIPTOR_FOREIGN"
+ordinal        = 24
+kind           = "validation_failed"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "pf.adopt_descriptor_foreign"
+message        = "The mount holds a POOL.desc of another cluster, node or filesystem, or one that does not verify. Nothing was written."
+status         = "active"
+since          = "1.0"
+source         = "SEAM-04 §3.5, INV-PF-22 (q192 G5 PR2)"
+
+[[code]]
+name           = "PF_ADOPT_ALLOCATION_INVALID"
+ordinal        = 25
+kind           = "validation_failed"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "pf.adopt_allocation_invalid"
+message        = "The pool's POOL.desc matches, but an allocation's ALLOC.desc is missing or does not verify. Nothing was written or repaired."
+status         = "active"
+since          = "1.0"
+source         = "SEAM-04 §3.6, INV-PF-22 (q192 G5 PR2; SEAM-04 owner ruling: never a repair)"
+
+[[code]]
+name           = "PF_POOL_ALREADY_ADOPTED"
+ordinal        = 26
+kind           = "already_exists"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "pf.pool_already_adopted"
+message        = "The mount is already an adopted pool of this node; the problem names its pool_id. Nothing was written."
+status         = "active"
+since          = "1.0"
+source         = "SEAM-04 §3.2 adopt row (q192 G5 PR2; SEAM-17 §3.6 a new Idempotency-Key)"

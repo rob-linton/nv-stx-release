@@ -44,6 +44,8 @@ mod g1;
 mod g2;
 /// S1.6 task 5: the node platform baseline from the admitted preset (SEAM-26 §3.10).
 mod platform_baseline;
+/// q192 G5 PR2: the node storage pool adopt over the storage SCC.
+mod storage_pools;
 
 const PW: &str = "correct horse battery staple";
 const SOURCE: [u8; 5] = [4, 192, 0, 2, 7];
@@ -1051,6 +1053,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "POST /v1/system/config/validate",
         "POST /v1/system/console-bindings",
         "POST /v1/system/console-bindings/{binding_id}/credentials/renew",
+        "POST /v1/system/nodes/{node_id}/storage-pools/adopt",
         "POST /v1/system/observability/config/validate",
         "POST /v1/system/plugin-installations",
         "POST /v1/system/plugin-installations/{installation_id}/revoke",
@@ -7324,9 +7327,11 @@ fn every_served_body_row_enforces_the_bound_it_publishes() {
         } else {
             String::new()
         };
+        // a self-only node route (q192 G5 PR2's pool adopt) checks the node before the body: name this node
         let target = path
             .replace("{upload_id}", &upload)
             .replace("{offset}", "0")
+            .replace("{node_id}", &h.node.to_text())
             .split('/')
             .map(|s| if s.starts_with('{') { "x" } else { s })
             .collect::<Vec<_>>()

@@ -1440,6 +1440,12 @@ impl Flat {
                     f.b(&format!("{p}last_request_id"), &x.last_request_id);
                     f.u(&format!("{p}folded"), x.folded);
                 }
+                Some(Details::PfPoolAdopted(x)) => {
+                    let p = f.m("details.pf_pool_adopted");
+                    f.b(&format!("{p}pool_id"), &x.pool_id);
+                    f.b(&format!("{p}fs_uuid"), &x.fs_uuid);
+                    f.u(&format!("{p}refusal_code"), u64::from(x.refusal_code));
+                }
                 None => {}
             }
         }

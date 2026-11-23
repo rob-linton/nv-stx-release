@@ -264,6 +264,9 @@ pub const CODES: &[(u32, &str)] = &[
     // CP-001 / S4.23 T2 (b) P2 (XO number register, 23 November 2026): the action of the agent's dep.storage.relaunched
     // record (0x000A000F), the agent relaunching storage after an applied configuration changed its values; no route
     (163, "agent.storage.relaunch"),
+    // q192 G5 PR2 (XO number register): POST /v1/system/nodes/{node_id}/storage-pools/adopt, the action of the agent's
+    // pf.pool.adopted record (0x000D0002); 164-170 are other lanes'
+    (171, "system.nodes.storage_pools.adopt"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

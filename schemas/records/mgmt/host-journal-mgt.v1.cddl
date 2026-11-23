@@ -162,3 +162,16 @@ recovery-key-v1 = {
 
 ; 1 ed25519. 0 is invalid; 2 (ML-DSA-65) is reserved and refused in v1; any other code is refused.
 recovery-key-alg = 1
+
+; record_type 0x0046 PoolAdoptIntent, payload_version 1 (q192 G5 PR2; XO NUMBER REGISTER grant of 24 November 2026;
+; non-critical; owner MGT; codec nv_stx_mgmt_api::storage_pools). Journalled by itself before the agent relays
+; POST /v1/system/nodes/{node_id}/storage-pools/adopt to nv-stx-storage, so a retry of the same (actor, key) after a
+; crash before the outcome answers the pool storage already adopted. No mount path or fs UUID: binding_digest covers
+; the body. Unknown keys are refused; a new field is payload_version 2. Fold rule: an intent is dead once the 0x0042
+; of its (actor, key) exists or under that record's retention; compaction keeps it whole, as it keeps 0x0042.
+pool-adopt-intent-v1 = {
+  1 => bstr .size 16,             ; actor: SEAM-02 PrincipalId raw bytes, never all-zero
+  2 => tstr .size (16..128),      ; key: the Idempotency-Key, bytes of [A-Za-z0-9._~-] (SEAM-20 §3.16)
+  3 => bstr .size 32,             ; binding_digest: SEAM-20 §3.16, the request's
+  4 => bstr .size 16,             ; request_id: SEAM-02 RequestId raw bytes of the HTTP request, never all-zero
+}

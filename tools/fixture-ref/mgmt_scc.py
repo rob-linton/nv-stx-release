@@ -219,6 +219,19 @@ def storage_discovery_error(rid=7):
     return f_msg(11, f_varint(4, rid) + f_bytes(5, b"ERR_DEPENDENCY_UNAVAILABLE"))
 
 
+ADOPT_UUID = bytes(range(0x01, 0x11))     # a listed synthetic fs UUID, never a real one
+ADOPT_POOL = bytes([0x13] * 16)           # a fixed fake pool ID
+
+
+def storage_pool_adopt(rid=9, mount=b"/mnt/kingston1tb", uuid=ADOPT_UUID):
+    return f_msg(16, f_varint(1, rid) + f_bytes(2, mount) + f_bytes(3, uuid))
+
+
+def storage_pool_adopt_result(rid=9, outcome=1, pool=ADOPT_POOL, uuid=ADOPT_UUID, error=b""):
+    return f_msg(17, f_varint(1, rid) + f_varint(2, outcome) + f_bytes(3, pool) + f_bytes(4, uuid)
+                 + f_bytes(5, error))
+
+
 REPORT = b'{"schema":"nv-stx.ffi.capability-report/1"}'   # opaque report bytes (the wire never parses them)
 AT_MS = 1762400000000                   # reported_at_ms (display only)
 
@@ -260,6 +273,17 @@ CASES = [
     ("storage-discovery-error", "packet", "ok",
      "StorageDiscoveryReport carrying only request_id 7 and error ERR_DEPENDENCY_UNAVAILABLE",
      storage_discovery_error()),
+    ("storage-pool-adopt", "packet", "ok", "StoragePoolAdopt (tag 16): request_id 9, a mount path, a 16-byte fs UUID",
+     storage_pool_adopt()),
+    ("storage-pool-adopt-result", "packet", "ok",
+     "StoragePoolAdoptResult (tag 17): request_id 9, outcome 1 adopted, pool ID and fs UUID",
+     storage_pool_adopt_result()),
+    ("storage-pool-adopt-already", "packet", "ok",
+     "StoragePoolAdoptResult: outcome 2 already adopted, pool ID and fs UUID",
+     storage_pool_adopt_result(outcome=2)),
+    ("storage-pool-adopt-refused", "packet", "ok",
+     "StoragePoolAdoptResult: outcome 3 refused, no IDs, error PF_ADOPT_NOT_XFS",
+     storage_pool_adopt_result(outcome=3, pool=b"", uuid=b"", error=b"PF_ADOPT_NOT_XFS")),
     ("ns-metrics-query", "packet", "ok", "NamespaceMetricsQuery part 0, snapshot 0 (both omitted)", ns_query()),
     ("ns-metrics-query-part-2", "packet", "ok", "NamespaceMetricsQuery part 2 of snapshot 7",
      ns_query(part=2, snapshot=7)),
@@ -269,7 +293,7 @@ CASES = [
     ("ns-metrics-report-last", "packet", "ok", "NamespaceMetricsReport part 1, last, no family, 5 points dropped",
      ns_report(part=1, last=True, dropped=5, families=[])),
     ("packet-empty", "packet", "reject", "zero bytes: no body", b""),
-    ("packet-unknown-tag", "packet", "reject", "only tag 16, unknown to this version: no body", f_msg(16, b"\x08\x01")),
+    ("packet-unknown-tag", "packet", "reject", "only tag 18, unknown to this version: no body", f_msg(18, b"\x08\x01")),
     ("packet-truncated", "packet", "reject", "Hello's length prefix 5 with 2 bytes left",
      key(1, 2) + varint(5) + b"\x08\x01"),
     ("packet-wrong-wire-type", "packet", "reject", "tag 1 with the varint wire type", key(1, 0) + varint(1)),

@@ -775,6 +775,18 @@ async fn route<S: AsyncRead + Unpin>(
     {
         return webhook_files_route(s, head, &session, host, request).await;
     }
+    // q192 G5 PR2: the pool adopt checks node.admin, the node and Idempotency-Key before it reads the body; a target
+    // with a query is refused there, never routed elsewhere
+    if head.method == "POST"
+        && nv_stx_mgmt_api::storage_pools::adopt_target_node(
+            head.target
+                .split_once('?')
+                .map_or(head.target.as_str(), |(p, _)| p),
+        )
+        .is_some()
+    {
+        return storage_pools_adopt_route(s, head, &session, host, request).await;
+    }
     // S0.7 WP-M0-07 task 7: the account create and disable check node.admin and Idempotency-Key before the body
     if head.method == "POST"
         && (head.target == nv_stx_mgmt_api::accounts::ACCOUNTS_PATH
@@ -876,6 +888,8 @@ async fn route<S: AsyncRead + Unpin>(
         "system.config.validate" => concealed(),
         // served above, before the body is read (CP-001 / S4.23 T2 (b) P1)
         "system.config.webhook_files.put" => concealed(),
+        // served above, before the body is read (q192 G5 PR2)
+        "system.nodes.storage_pools.adopt" => concealed(),
         // S1.6 S6-R7: this node's view, self only, for node.admin only
         "system.nodes.get" => node_view(&params, row.roles, &session, host),
         // S1.6 S6-R20: the trust policy the package verifier runs under, for node.admin only
@@ -3033,6 +3047,58 @@ async fn webhook_files_route<S: AsyncRead + Unpin>(
     let request = *request;
     // the helper's answer is waited for on a blocking thread, never on the runtime
     match tokio::task::spawn_blocking(move || files.put(principal, &key, &name, &body, &request))
+        .await
+    {
+        Ok(a) => a,
+        Err(_) => Answer::Refused(Refusal::problem(err::ERR_INTERNAL)),
+    }
+}
+
+/// `POST /v1/system/nodes/{node_id}/storage-pools/adopt` (`system.nodes.storage_pools.adopt`, q192 G5 PR2), in this
+/// order: the node (this node's ID only: any other is the concealed not_found, before the permission check),
+/// node.admin (the session is verified by the caller: 401 before this), Idempotency-Key, no query, the body within
+/// [`nv_stx_mgmt_api::storage_pools::MAX_BODY_BYTES`] (413), then [`super::storage_pools::StoragePools::adopt`] off
+/// the runtime (it waits for storage). Every refusal before the intent writes nothing.
+async fn storage_pools_adopt_route<S: AsyncRead + Unpin>(
+    s: &mut S,
+    head: Head,
+    session: &VerifiedSession,
+    host: &ClaimHost,
+    request: &nv_stx_types::id::RequestId,
+) -> Answer {
+    let path = head
+        .target
+        .split_once('?')
+        .map_or(head.target.as_str(), |(p, _)| p)
+        .to_owned();
+    // SEAM-17 INV-MGT-08: another node's (or a malformed) ID answers as an unknown route does
+    if nv_stx_mgmt_api::storage_pools::adopt_target_node(&path)
+        != Some(host.node.to_text().as_str())
+    {
+        return Answer::Refused(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND));
+    }
+    // SEAM-14 INV-AUZ-13: adopting customer storage is node.admin's; checked before a byte of the body is read
+    if let Err(r) = host.require_node_admin(session) {
+        return Answer::Refused(r);
+    }
+    let key = match package::idempotency_key(&head) {
+        Ok(k) => k,
+        Err(r) => return Answer::Refused(r),
+    };
+    if head.target.contains('?') {
+        return Answer::Refused(Refusal::field(nv_stx_mgmt_api::audit::FIELD_QUERY));
+    }
+    let body = match read_body(s, &head, nv_stx_mgmt_api::storage_pools::MAX_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(r) => return Answer::Refused(r),
+    };
+    let Some(pools) = host.storage_pools.clone() else {
+        return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    };
+    let principal = session.principal_id;
+    let request = *request;
+    // storage's answer is waited for on a blocking thread, never on the runtime
+    match tokio::task::spawn_blocking(move || pools.adopt(principal, &key, &path, &body, &request))
         .await
     {
         Ok(a) => a,

@@ -397,6 +397,7 @@ message AuditDetails {
     TelProfileCreated tel_profile_created = 786437;                   // 0x000C0005, SEAM-18 (S2.11 slice 3)
     RpcRequestRejected rpc_request_rejected = 983041;                 // 0x000F0001, SEAM-08 (0.15)
     KmsUnsealShareSubmitted kms_unseal_share_submitted = 262146;      // 0x00040002, SEAM-22 (WP-D3-14 task 5)
+    PfPoolAdopted pf_pool_adopted = 851970;                           // 0x000D0002, SEAM-04 (q192 G5)
   }
 }
 
@@ -1776,6 +1777,24 @@ message RpcRequestRejected {
   bytes first_request_id = 4;                   // 16 B; required
   bytes last_request_id = 5;                    // 16 B; required (= first for a first-in-window record)
   uint64 folded = 6;                            // >= 1: the rejections this record stands for (SEAM-18 §3.7)
+}
+
+// --- SEAM-04 member (held here like the SEAM-17 members; the bytes do not change) ---
+
+// pf.pool.adopted (q192 G5; code 0x000D0002 and MGT audit_code 171 from the XO number register): a node administrator's
+// POST /v1/system/nodes/{node_id}/storage-pools/adopt (node authority, node.admin), written by the agent on its host
+// journal (J1) after the journal write: once when the pool was adopted (outcome succeeded, refusal_code 0), or once
+// when the adoption was refused (outcome denied, reason the SEAM-20 code name whose wire value is refusal_code). The
+// pool's and the request's IDs and the refusal's code only: never the mount path, a device serial, a model string or a
+// key.
+message PfPoolAdopted {
+  bytes pool_id = 1;                            // succeeded: 16 B, the adopted pool's PoolId, never all zero; refused:
+                                                // empty, except a 409 on an already-adopted mount
+                                                // (PF_POOL_ALREADY_ADOPTED), where it is the existing pool's PoolId
+  bytes fs_uuid = 2;                            // 16 B, always: the request's XFS fs UUID
+  uint32 refusal_code = 3;                      // 0 on success; refused: the SEAM-20 ErrorCode wire value, never 0
+                                                // (0x04000010 PF_ADOPT_MOUNT_REFUSED, 0x0400001A
+                                                // PF_POOL_ALREADY_ADOPTED, ...)
 }
 
 // --- AuditRef (0.15): the bytes of SEAM-08 AuditEvidence.persisted, at most 128 B. Not part of AuditEvent. ---

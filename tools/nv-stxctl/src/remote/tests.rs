@@ -1300,6 +1300,15 @@ fn cli_calls_resolve_to_their_operations() {
             "node storage-discoveries show",
             get(Command::NodeStorageDiscoveries(Some(ND.to_owned()))),
         ),
+        // q192 G5 PR2: node storage-pools adopt without --node reads readiness first, then the keyed POST run builds
+        (
+            "node storage-pools adopt",
+            get_request(READINESS_PATH, "h:1", None, "t").unwrap(),
+        ),
+        (
+            "node storage-pools adopt",
+            storage_pool_adopt_head(&client, ND, key, 2).unwrap(),
+        ),
         // S1.6 task 5: platform baseline show without --node reads readiness first, then the item
         (
             "platform baseline show",
@@ -8093,6 +8102,363 @@ fn the_storage_discoveries_verb_parses_renders_and_runs() {
     assert_eq!(out, format!("{PROBLEM}\n").into_bytes());
 }
 
+/// The filesystem UUID the adopt tests send (q192 G5 PR2), canonical and lowercase.
+const ADOPT_UUID: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
+
+/// A `StoragePoolAdopted` answer (q192 G5 PR2).
+const ADOPTED: &str = r#"{"pool_id":"pl_00000000000000000000000001","fs_uuid":"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0","mount":"/mnt/kingston1tb"}"#;
+
+/// The 409 a node answers for a mount that is already one of its pools (q192 G5 PR2): `PF_POOL_ALREADY_ADOPTED`,
+/// naming the pool in `params.pool_id`.
+const ADOPT_CONFLICT: &str = "{\"type\":\"urn:nv-stx:problem:already_exists\",\"title\":\"Already exists\",\"status\":409,\
+\"code\":\"already_exists\",\"detail_code\":\"PF_POOL_ALREADY_ADOPTED\",\"detail\":\"The mount is already an adopted pool \
+of this node; the problem names its pool_id. Nothing was written.\",\"params\":{\"pool_id\":\
+\"pl_00000000000000000000000001\"},\"request_id\":\"rq_00000000000000000000000000\",\"retry\":{\"class\":\"no\"},\
+\"effect\":\"none\"}";
+
+/// `node storage-pools adopt` as parsed from `--mount /mnt/kingston1tb --fs-uuid <ADOPT_UUID>` (q192 G5 PR2).
+fn adopt_command(node: Option<&str>, key: Option<&str>) -> Command {
+    Command::NodeStoragePoolAdopt {
+        node: node.map(str::to_owned),
+        mount: "/mnt/kingston1tb".to_owned(),
+        fs_uuid: ADOPT_UUID.to_owned(),
+        key: key.map(str::to_owned),
+    }
+}
+
+/// One adopt run against [`serve_capture_seq`] answering `answers` in order (q192 G5 PR2): the exit, stdout, stderr
+/// and every request captured (head and body bytes).
+fn adopt_run(
+    command: Command,
+    output: Output,
+    answers: Vec<(u16, &'static str, String)>,
+    tag: &str,
+) -> (u8, Vec<u8>, String, Vec<Vec<u8>>) {
+    let d = tmp(tag);
+    std::fs::create_dir_all(&d).unwrap();
+    let (cfg, ca) = card(&d);
+    let n = answers.len();
+    let (port, rx) = serve_capture_seq(cfg, answers);
+    let mut r = remote(port, ca);
+    r.token_file = Some(token_file(&d, "tok", "nvx1a_secretvalue\n", 0o600));
+    r.command = command;
+    r.output = output;
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run(&r, &mut out, &mut err);
+    let mut reqs = Vec::new();
+    while reqs.len() < n {
+        let Ok(q) = rx.recv_timeout(Duration::from_millis(500)) else {
+            break;
+        };
+        reqs.push(q);
+    }
+    let _ = std::fs::remove_dir_all(d);
+    (code, out, String::from_utf8(err).unwrap(), reqs)
+}
+
+/// A captured request split at its blank line: the head (through `\r\n\r\n`) and the body bytes.
+fn adopt_split(req: &[u8]) -> (String, Vec<u8>) {
+    let at = req.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    (
+        String::from_utf8(req[..at + 4].to_vec()).unwrap(),
+        req[at + 4..].to_vec(),
+    )
+}
+
+/// The `Idempotency-Key` header's value in `head`, if it has one.
+fn adopt_key(head: &str) -> Option<String> {
+    head.split("\r\n")
+        .find_map(|l| l.strip_prefix("Idempotency-Key: "))
+        .map(str::to_owned)
+}
+
+/// `node storage-pools adopt --mount <path> --fs-uuid <uuid> [--node <node_id>] [--idempotency-key <key>]` (q192 G5
+/// PR2), ALLOW.
+/// - Parse: both options, the UUID in either case (held lowercase), with or without `--node` and the key.
+/// - Run: one `POST /v1/system/nodes/<id>/storage-pools/adopt` with the session token, `Content-Type:
+///   application/json`, no `If-Match`, the exact body `{"mount":…,"fs_uuid":…}` (the mount as given, the UUID
+///   lowercase) and an `Idempotency-Key`: the given key verbatim; without one a fresh `ik_…` key that SEAM-20 §3.16's
+///   `valid_key` takes, different on each invocation. A 200 prints the POOL / FS-UUID / MOUNT rows (`--output json`:
+///   the body unchanged), a replayed 200 (`Idempotent-Replayed: true`) likewise, exit 0. Without `--node` the run reads
+///   readiness first and posts to the node it names.
+#[test]
+fn the_storage_pool_adopt_verb_sends_one_keyed_post_and_prints_the_pool() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let words = ["node", "storage-pools", "adopt"];
+    assert_eq!(
+        parse(
+            &[
+                &words[..],
+                &[
+                    "--mount",
+                    "/mnt/kingston1tb",
+                    "--fs-uuid",
+                    "0F1E2D3C-4B5A-6978-8796-A5B4C3D2E1F0"
+                ]
+            ]
+            .concat()
+        ),
+        Ok(adopt_command(None, None)),
+        "an upper-case UUID is held lowercase"
+    );
+    assert_eq!(
+        parse(
+            &[
+                &words[..],
+                &[
+                    "--fs-uuid",
+                    ADOPT_UUID,
+                    "--mount",
+                    "/mnt/kingston1tb",
+                    "--node",
+                    ND,
+                    "--idempotency-key",
+                    "ik-adopt-cli-000001"
+                ]
+            ]
+            .concat()
+        ),
+        Ok(adopt_command(Some(ND), Some("ik-adopt-cli-000001")))
+    );
+    assert!(USAGE.contains(
+        "node storage-pools adopt --mount <path> --fs-uuid <fs_uuid> [--node <node_id>] [--idempotency-key <key>]"
+    ));
+    assert_eq!(
+        get_target(&adopt_command(Some(ND), None)),
+        None,
+        "never a GET"
+    );
+    assert_eq!(canonical_fs_uuid(ADOPT_UUID).as_deref(), Some(ADOPT_UUID));
+    let body = format!(r#"{{"mount":"/mnt/kingston1tb","fs_uuid":"{ADOPT_UUID}"}}"#);
+    assert_eq!(
+        storage_pool_adopt_body("/mnt/kingston1tb", ADOPT_UUID).unwrap(),
+        body.as_bytes()
+    );
+    // the mount goes as given (JSON-escaped only): the node, not the CLI, applies the path rules
+    assert_eq!(
+        storage_pool_adopt_body("/mnt/a \"b\"/../c", ADOPT_UUID).unwrap(),
+        format!(r#"{{"mount":"/mnt/a \"b\"/../c","fs_uuid":"{ADOPT_UUID}"}}"#).into_bytes()
+    );
+    let table = storage_pool_adopted_table(ADOPTED.as_bytes()).unwrap();
+    assert_eq!(
+        table,
+        format!(
+            "POOL     pl_00000000000000000000000001\nFS-UUID  {ADOPT_UUID}\nMOUNT    /mnt/kingston1tb\n"
+        )
+    );
+    assert_eq!(storage_pool_adopted_table(br#"{"pool_id":"x"}"#), None);
+    let post = format!("POST /v1/system/nodes/{ND}/storage-pools/adopt HTTP/1.1\r\n");
+
+    // the given key, verbatim; the table
+    let (code, out, err, reqs) = adopt_run(
+        adopt_command(Some(ND), Some("ik-adopt-cli-000001")),
+        Output::Table,
+        vec![(200, "", ADOPTED.to_owned())],
+        "adopt-key",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(reqs.len(), 1);
+    let (head, sent) = adopt_split(&reqs[0]);
+    assert!(head.starts_with(&post), "{head}");
+    for line in [
+        "Idempotency-Key: ik-adopt-cli-000001".to_owned(),
+        "Content-Type: application/json".to_owned(),
+        format!("Content-Length: {}", body.len()),
+        "Authorization: Bearer nvx1a_secretvalue".to_owned(),
+    ] {
+        assert!(head.contains(&format!("\r\n{line}\r\n")), "{line}: {head}");
+    }
+    assert!(!head.contains("If-Match"), "{head}");
+    assert_eq!(sent, body.as_bytes(), "the exact body");
+    assert_eq!(out, table.clone().into_bytes());
+
+    // no key given: a fresh one per invocation, valid under SEAM-20 §3.16; --output json prints the body unchanged
+    let mut minted = Vec::new();
+    for tag in ["adopt-mint-1", "adopt-mint-2"] {
+        let (code, out, err, reqs) = adopt_run(
+            adopt_command(Some(ND), None),
+            Output::Json,
+            vec![(200, "", ADOPTED.to_owned())],
+            tag,
+        );
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out, ADOPTED.as_bytes(), "json is the body unchanged");
+        assert_eq!(reqs.len(), 1);
+        let (head, sent) = adopt_split(&reqs[0]);
+        assert!(head.starts_with(&post), "{head}");
+        assert_eq!(sent, body.as_bytes());
+        let k = adopt_key(&head).expect("an Idempotency-Key is sent");
+        assert!(nv_stx_errors::idempotency::valid_key(k.as_bytes()), "{k}");
+        assert!(k.starts_with(idem::PREFIX), "{k}");
+        minted.push(k);
+    }
+    assert_ne!(minted[0], minted[1], "a fresh key per invocation");
+
+    // a replay under the same key: the node's Idempotent-Replayed 200 is the same success
+    let (code, out, err, reqs) = adopt_run(
+        adopt_command(Some(ND), Some("ik-adopt-cli-000001")),
+        Output::Table,
+        vec![(200, "Idempotent-Replayed: true\r\n", ADOPTED.to_owned())],
+        "adopt-replayed",
+    );
+    assert_eq!((code, reqs.len()), (0, 1), "{err}");
+    assert_eq!(out, table.into_bytes());
+
+    // without --node: readiness first, then the POST to the node it names
+    let ready = format!(r#"{{"authority_scope":"node","node_id":"{ND}"}}"#);
+    let (code, out, err, reqs) = adopt_run(
+        adopt_command(None, None),
+        Output::Json,
+        vec![(200, "", ready), (200, "", ADOPTED.to_owned())],
+        "adopt-ready",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(reqs.len(), 2);
+    assert!(
+        adopt_split(&reqs[0])
+            .0
+            .starts_with("GET /v1/readiness HTTP/1.1\r\n")
+    );
+    let (head, sent) = adopt_split(&reqs[1]);
+    assert!(head.starts_with(&post), "{head}");
+    assert!(adopt_key(&head).is_some(), "{head}");
+    assert_eq!(sent, body.as_bytes());
+    assert_eq!(out, ADOPTED.as_bytes());
+}
+
+/// `node storage-pools adopt` (q192 G5 PR2), DENY.
+/// - A malformed `--fs-uuid` (no hyphens, braces, a `urn:uuid:` prefix, a non-hex digit, a misplaced hyphen, too short
+///   or too long) is refused at parse; through the whole CLI it exits 2 and nothing connects.
+/// - A missing `--mount` or `--fs-uuid` is a usage error, as are an extra word, a bad `--node` or key, another verb's
+///   option (`--file`, `--if-match`) and `--mount` / `--fs-uuid` on another verb.
+/// - A 409 `PF_POOL_ALREADY_ADOPTED` prints the problem (its code and the pool it names), names the key on stderr and
+///   exits 6 (`already_exists`); a 422 `PF_ADOPT_NOT_XFS` exits 2 (`validation_failed`).
+#[test]
+fn the_storage_pool_adopt_verb_refuses_bad_input_and_renders_a_conflict() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let adopt = |tail: &[&'static str]| -> Vec<&'static str> {
+        [&["node", "storage-pools", "adopt"][..], tail].concat()
+    };
+    let malformed = [
+        "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+        "{0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0}",
+        "urn:uuid:0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0",
+        "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1fg",
+        "0f1e2d3c4-b5a-6978-8796-a5b4c3d2e1f0",
+        "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f",
+        "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f00",
+        "0f1e2d3c-4b5a-6978-8796_a5b4c3d2e1f0",
+    ];
+    for bad in malformed {
+        assert_eq!(canonical_fs_uuid(bad), None, "{bad}");
+        let e = parse(&adopt(&["--mount", "/mnt/kingston1tb", "--fs-uuid", bad])).unwrap_err();
+        assert!(e.contains("is not a filesystem UUID"), "{bad}: {e}");
+    }
+    for bad in [
+        adopt(&[]),
+        adopt(&["--mount", "/mnt/kingston1tb"]),
+        adopt(&["--fs-uuid", ADOPT_UUID]),
+    ] {
+        let e = parse(&bad).unwrap_err();
+        assert!(
+            e.contains("needs --mount <path> and --fs-uuid"),
+            "{bad:?}: {e}"
+        );
+    }
+    for bad in [
+        adopt(&["--mount", "/m", "--fs-uuid", ADOPT_UUID, "x"]),
+        adopt(&["--mount", "/m", "--fs-uuid", ADOPT_UUID, "--node", "x"]),
+        adopt(&[
+            "--mount",
+            "/m",
+            "--fs-uuid",
+            ADOPT_UUID,
+            "--idempotency-key",
+            "short",
+        ]),
+        adopt(&["--mount", "/m", "--fs-uuid", ADOPT_UUID, "--file", "/f"]),
+        adopt(&["--mount", "/m", "--fs-uuid", ADOPT_UUID, "--if-match", "1"]),
+        vec!["node", "storage-discoveries", "show", "--mount", "/m"],
+        vec![
+            "node",
+            "storage-discoveries",
+            "show",
+            "--fs-uuid",
+            ADOPT_UUID,
+        ],
+        vec!["node", "storage-pools"],
+    ] {
+        assert!(parse(&bad).is_err(), "{bad:?}");
+    }
+
+    // through the whole CLI: exit 2, and nothing connects
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    l.set_nonblocking(true).unwrap();
+    let ep = format!("https://127.0.0.1:{}", l.local_addr().unwrap().port());
+    for tail in [
+        &["--mount", "/mnt/kingston1tb", "--fs-uuid", malformed[0]][..],
+        &["--mount", "/mnt/kingston1tb"],
+        &["--fs-uuid", ADOPT_UUID],
+    ] {
+        let mut argv = vec!["--endpoint", ep.as_str(), "--ca-file", "/c"];
+        argv.extend(adopt(tail));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = crate::run_cli(Some(&argv), &|_: &str| None, &mut out, &mut err);
+        assert_eq!(
+            code,
+            EXIT_USAGE,
+            "{argv:?}: {}",
+            String::from_utf8_lossy(&err)
+        );
+        assert_eq!(
+            l.accept().err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::WouldBlock),
+            "{argv:?} connected"
+        );
+    }
+
+    // the node's 409: the problem printed with its code and pool, the key named, exit 6
+    let (code, out, err, reqs) = adopt_run(
+        adopt_command(Some(ND), Some("ik-adopt-cli-000001")),
+        Output::Table,
+        vec![(409, "", ADOPT_CONFLICT.to_owned())],
+        "adopt-409",
+    );
+    assert_eq!(code, 6, "already_exists exits 6: {err}");
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(out, format!("{ADOPT_CONFLICT}\n").into_bytes());
+    let printed = String::from_utf8(out).unwrap();
+    assert!(printed.contains("\"code\":\"already_exists\""), "{printed}");
+    assert!(printed.contains("PF_POOL_ALREADY_ADOPTED"), "{printed}");
+    assert!(
+        printed.contains("\"pool_id\":\"pl_00000000000000000000000001\""),
+        "{printed}"
+    );
+    assert!(err.contains("HTTP 409"), "{err}");
+    assert!(
+        err.contains(
+            "idempotency key: ik-adopt-cli-000001 (replay: nv-stxctl ... node storage-pools adopt"
+        ),
+        "{err}"
+    );
+    assert_eq!(problem_exit(ADOPT_CONFLICT.as_bytes()), 6);
+
+    // a 422 adopt refusal exits by its kind
+    let not_xfs = "{\"type\":\"urn:nv-stx:problem:validation_failed\",\"title\":\"Validation failed\",\"status\":422,\
+\"code\":\"validation_failed\",\"detail_code\":\"PF_ADOPT_NOT_XFS\",\"detail\":\"The mounted filesystem is not XFS. Nothing \
+was written.\",\"request_id\":\"rq_00000000000000000000000000\",\"retry\":{\"class\":\"no\"},\"effect\":\"none\"}";
+    let (code, out, _, reqs) = adopt_run(
+        adopt_command(Some(ND), None),
+        Output::Table,
+        vec![(422, "", not_xfs.to_owned())],
+        "adopt-422",
+    );
+    assert_eq!((code, reqs.len()), (2, 1), "validation_failed exits 2");
+    assert!(String::from_utf8(out).unwrap().contains("PF_ADOPT_NOT_XFS"));
+}
+
 /// A platform baseline view v1 body (S1.6 task 5): a measurement whose method holds a control character, and an
 /// unknown member at two levels.
 const PB: &str = r#"{"node_id":"nd_00000000000000000000000001","source":"preset","preset_id":"dev-combined-bf3-b3220@2","declaration":null,"preset_baseline":{"memory_bytes":"4294967296","reserved_cpus":"0-1","services":["ovs-vswitchd","kubelet","doca-telemetry-service","dmsd"],"measurement":{"cpu_millicores_idle":350,"method":"pidstat\u001b[2J","evidence":"sha256:00ff"},"later":1},"coexistence_report":null,"later":2}"#;
@@ -9216,41 +9582,66 @@ fn serve_capture(
     status: u16,
     body: String,
 ) -> (u16, std::sync::mpsc::Receiver<Vec<u8>>) {
+    serve_capture_headed(cfg, status, "", body)
+}
+
+/// [`serve_capture`], the answer carrying the extra header lines `extra` (each ending in `\r\n`) after its
+/// content-type (q192 G5 PR2: a replay's `Idempotent-Replayed: true`).
+fn serve_capture_headed(
+    cfg: Arc<ServerConfig>,
+    status: u16,
+    extra: &'static str,
+    body: String,
+) -> (u16, std::sync::mpsc::Receiver<Vec<u8>>) {
+    serve_capture_seq(cfg, vec![(status, extra, body)])
+}
+
+/// Serves one connection per answer, in order (q192 G5 PR2: readiness, then a POST with a body): each keeps its
+/// request head and exactly its `Content-Length` body bytes, answers `(status, extra, body)` as
+/// [`serve_capture_headed`] does, and closes. The body is read before the answer, so no unread request byte resets
+/// the connection.
+fn serve_capture_seq(
+    cfg: Arc<ServerConfig>,
+    answers: Vec<(u16, &'static str, String)>,
+) -> (u16, std::sync::mpsc::Receiver<Vec<u8>>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let Ok((tcp, _)) = l.accept() else { return };
-        let mut tls = StreamOwned::new(ServerConnection::new(cfg).unwrap(), tcp);
-        let mut req = Vec::new();
-        let mut b = [0u8; 1];
-        while tls.read(&mut b).unwrap_or(0) != 0 {
-            req.push(b[0]);
-            if let Some(at) = req.windows(4).position(|w| w == b"\r\n\r\n") {
-                let head = String::from_utf8_lossy(&req[..at]).to_ascii_lowercase();
-                let len: usize = head
-                    .lines()
-                    .find_map(|l| l.strip_prefix("content-length: "))
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(0);
-                if req.len() >= at + 4 + len {
-                    break;
+        for (status, extra, body) in answers {
+            let Ok((tcp, _)) = l.accept() else { return };
+            let mut tls = StreamOwned::new(ServerConnection::new(Arc::clone(&cfg)).unwrap(), tcp);
+            let mut req = Vec::new();
+            let mut b = [0u8; 1];
+            while tls.read(&mut b).unwrap_or(0) != 0 {
+                req.push(b[0]);
+                if let Some(at) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&req[..at]).to_ascii_lowercase();
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length: "))
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    if req.len() >= at + 4 + len {
+                        break;
+                    }
                 }
             }
+            let _ = tx.send(req);
+            let kind = if status < 300 {
+                "application/json"
+            } else {
+                "application/problem+json"
+            };
+            let resp = format!(
+                "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\n{extra}content-length: {}\r\nconnection: \
+                 close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = tls.write_all(resp.as_bytes());
+            tls.conn.send_close_notify();
+            let _ = tls.flush();
         }
-        let _ = tx.send(req);
-        let kind = if status < 300 {
-            "application/json"
-        } else {
-            "application/problem+json"
-        };
-        let resp = format!(
-            "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        let _ = tls.write_all(resp.as_bytes());
-        tls.conn.send_close_notify();
-        let _ = tls.flush();
     });
     (port, rx)
 }

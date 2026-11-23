@@ -891,6 +891,9 @@ pub mod audit_details {
         /// 0x00040002 `kms.unseal.share_submitted` (SEAM-22; WP-D3-14 task 5).
         #[prost(message, tag = "262146")]
         KmsUnsealShareSubmitted(super::KmsUnsealShareSubmitted),
+        /// 0x000D0002 `pf.pool.adopted` (SEAM-04; q192 G5).
+        #[prost(message, tag = "851970")]
+        PfPoolAdopted(super::PfPoolAdopted),
     }
 }
 
@@ -3470,6 +3473,25 @@ pub struct RpcRequestRejected {
     /// At least 1: the rejections this record stands for.
     #[prost(uint64, tag = "6")]
     pub folded: u64,
+}
+
+/// `PfPoolAdopted` (SEAM-04; q192 G5): the details of `pf.pool.adopted`, a node administrator's
+/// `POST /v1/system/nodes/{node_id}/storage-pools/adopt`, written by the agent on J1 once on success and once on
+/// refusal. The pool's and the request's IDs and the refusal's code only: never the mount path, a device serial, a
+/// model string or a key.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PfPoolAdopted {
+    /// Success: 16 bytes, the adopted pool's `PoolId`, never all zero. Refusal: empty, except a 409 on an
+    /// already-adopted mount (`PF_POOL_ALREADY_ADOPTED`), where it is the existing pool's `PoolId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub pool_id: Vec<u8>,
+    /// 16 bytes, always: the request's XFS fs UUID.
+    #[prost(bytes = "vec", tag = "2")]
+    pub fs_uuid: Vec<u8>,
+    /// 0 on success; on refusal the SEAM-20 `ErrorCode` wire value, never 0 (for example `0x0400_0010`
+    /// `PF_ADOPT_MOUNT_REFUSED` or `0x0400_001A` `PF_POOL_ALREADY_ADOPTED`).
+    #[prost(uint32, tag = "3")]
+    pub refusal_code: u32,
 }
 
 /// `ExternalStore` (an `AuditRef` `external` position).

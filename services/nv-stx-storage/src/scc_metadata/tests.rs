@@ -1470,8 +1470,8 @@ fn hello_ack_offers_dev_faults_only_in_a_dev_failpoints_build() {
 fn an_unknown_body_gets_a_typed_refusal_and_the_session_continues() {
     let (l, h) = (launch(), Recorder::default());
     let mut s = opened(&l, &h);
-    // tag 16, length-delimited: past every tag this version knows (15 is CapabilityQuery)
-    let mut unknown = vec![vec![0x82, 0x01, 0x02, 0x08, 0x01]];
+    // tag 18, length-delimited: past every tag this version knows (16/17 are the pool-adopt pair)
+    let mut unknown = vec![vec![0x92, 0x01, 0x02, 0x08, 0x01]];
     if cfg!(not(feature = "dev-failpoints")) {
         unknown.push(raw_fault_arm());
         // a FaultDisarm with `all` set
@@ -4199,6 +4199,80 @@ fn the_discovery_query_is_answered_by_one_report() {
         assert!(!r.error.is_empty() && r.discoveries.is_empty());
     }
     assert_eq!(failing.passes.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// An adopter that records each mount it is asked for and answers `answer`.
+struct FakeAdopter {
+    answer: nv_stx_mgmt_api::scc::AdoptAnswer,
+    asked: Mutex<Vec<(String, [u8; 16])>>,
+}
+
+impl crate::scc_adopt::Adopt for FakeAdopter {
+    fn adopt(&self, mount: &str, fs_uuid: [u8; 16]) -> nv_stx_mgmt_api::scc::AdoptAnswer {
+        self.asked.lock().unwrap().push((mount.to_owned(), fs_uuid));
+        self.answer.clone()
+    }
+}
+
+/// (q192 G5 PR2) ALLOW: after Hello, a StoragePoolAdopt reaches the adopter once with its mount and fs UUID and is
+/// answered by one result carrying its request_id; no dispatch handler runs. DENY: before Hello, with request_id 0 or
+/// an all-zero fs UUID the session closes unanswered and the adopter is never asked; with no adopter the answer is
+/// ERR_UNSUPPORTED, never a silent no-op.
+#[test]
+fn the_pool_adopt_is_answered_by_one_result() {
+    use nv_stx_mgmt_api::scc::{AdoptAnswer, StoragePoolAdopt, check_adopt_result};
+    let (l, h) = (launch(), Recorder::default());
+    let a = FakeAdopter {
+        answer: AdoptAnswer::Adopted {
+            pool_id: [0x31; 16],
+            fs_uuid: [0x32; 16],
+        },
+        asked: Mutex::new(Vec::new()),
+    };
+    let adopt = |id, uuid: [u8; 16]| {
+        packet(ScBody::StoragePoolAdopt(StoragePoolAdopt {
+            request_id: id,
+            mount: "/mnt/kingston1tb".to_owned(),
+            fs_uuid: uuid.to_vec(),
+        }))
+    };
+    let mut s = opened(&l, &h).with_adopter(Some(&a as &dyn crate::scc_adopt::Adopt));
+    let Next::Answer(out) = s.on_packet(&adopt(9, [0x32; 16])) else {
+        panic!("closed")
+    };
+    let [ScBody::StoragePoolAdoptResult(r)] = out.as_slice() else {
+        panic!("{out:?}")
+    };
+    assert_eq!(check_adopt_result(r, 9).unwrap(), a.answer);
+    assert_eq!(
+        *a.asked.lock().unwrap(),
+        [("/mnt/kingston1tb".to_owned(), [0x32; 16])]
+    );
+    assert_eq!(h.count(), 0);
+
+    // Deny: before Hello, request_id 0 or a zero fs UUID close the session; the adopter is not asked again
+    let mut s = Session::new(&l, &h).with_adopter(Some(&a as &dyn crate::scc_adopt::Adopt));
+    assert!(matches!(s.on_packet(&adopt(9, [0x32; 16])), Next::Close(_)));
+    for p in [adopt(0, [0x32; 16]), adopt(10, [0; 16])] {
+        let mut s = opened(&l, &h).with_adopter(Some(&a as &dyn crate::scc_adopt::Adopt));
+        assert!(matches!(s.on_packet(&p), Next::Close(_)));
+    }
+    assert_eq!(a.asked.lock().unwrap().len(), 1);
+
+    // no adopter: a typed refusal
+    let mut s = opened(&l, &h);
+    let Next::Answer(out) = s.on_packet(&adopt(11, [0x32; 16])) else {
+        panic!("closed")
+    };
+    let [ScBody::StoragePoolAdoptResult(r)] = out.as_slice() else {
+        panic!("{out:?}")
+    };
+    assert_eq!(
+        check_adopt_result(r, 11).unwrap(),
+        AdoptAnswer::Refused {
+            code: "ERR_UNSUPPORTED".to_owned()
+        }
+    );
 }
 
 /// DENY: tenant-installation and binding create (one staging step) refuse a withdrawn release; ALLOW: unmarked.
