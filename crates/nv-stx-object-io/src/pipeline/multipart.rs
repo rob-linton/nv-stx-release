@@ -684,7 +684,8 @@ pub enum PartFate {
 
 /// q87 MP1, one-sync UploadPart (answered before this publication): [`commit_part`] ruled by order, never by arrival.
 /// The part's `part_generation` is its order stamp `staged.committed_at_ns` (a raw TSO, `uploaded_ns`), and it
-/// replaces a stored part of its number only when that stamp is later than the stored one, so a re-uploaded part wins
+/// replaces a stored part of its number only when that stamp is later than the stored one (a two-sync row's stamp is
+/// its `uploaded_ns`, its commit time, not its arrival generation: S6.21 gap 3d'), so a re-uploaded part wins
 /// by its order whichever publication lands first. An answered part is never refused for what changed after its answer:
 /// an upload no longer `Initiated` makes it [`PartFate::Orphaned`], a later stored part [`PartFate::Superseded`]; both
 /// commit the marker alone, so the publication settles and is never retried.
@@ -876,7 +877,12 @@ async fn commit_part_with<Md: MetadataAuthority>(
                     );
                     return Err(refuse(io::IO_INTEGRITY_FAILURE));
                 }
-                if p.record.part_generation >= uploaded_ns {
+                // SEAM-05 INV-IO-45: S6.21 gap 3d' (nv-stx's ruling (b)): both paths are compared on one key, the stored
+                // row's order stamp. A by-order row's is its generation; a two-sync row's is its `uploaded_ns`, its commit
+                // time, which under option (A) is a TSO taken after its key's answered stamps (the writer's fence), while
+                // its arrival generation (1, or the stored one + 1) is no stamp. Without this a given-up answered copy,
+                // replayed at a later start, replaced a re-upload committed two-sync after it
+                if p.record.part_generation.max(p.record.uploaded_ns) >= uploaded_ns {
                     fate = PartFate::Superseded;
                     part_generation = uploaded_ns;
                     return settled_part_handoff(txn, req, bucket).await;

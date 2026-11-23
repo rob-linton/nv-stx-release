@@ -3097,6 +3097,40 @@ fn mp1_a_reuploaded_part_wins_by_its_order_stamp_whichever_lands_first() {
     );
 }
 
+/// S6.21 gap 3d' DENY (SEAM-05 owner ruling (b)): an ordered part is compared with a part stored two-sync by that
+/// row's commit time (`uploaded_ns`), never by its arrival generation (1 here). An answered part stamped before the
+/// two-sync commit (a given-up copy replayed at a later start) lands `Superseded`, the row unchanged. ALLOW: one stamped
+/// after it replaces it.
+#[test]
+fn s621_3d_an_ordered_part_is_ruled_by_a_two_sync_rows_commit_time_not_its_generation() {
+    const T: i64 = 1_762_000_000_000_000_000;
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create(&md, &ctx, KEY).unwrap();
+    let o = part(&md, &ctx, 1, 0x21, 0x31).unwrap();
+    let stored = read::<MultipartPart>(&md, &ctx, &part_key(1))
+        .unwrap()
+        .record;
+    assert_eq!(
+        (o.part_generation, stored.uploaded_ns),
+        (1, T as u64),
+        "harness: a two-sync part, its arrival generation and its commit time"
+    );
+    let (_, f) = part_at(&md, &ctx, 1, 0x22, 0x32, T - 100);
+    assert_eq!(f, PartFate::Superseded);
+    let p = read::<MultipartPart>(&md, &ctx, &part_key(1))
+        .unwrap()
+        .record;
+    assert_eq!(
+        p.staged_manifest_id,
+        Case::new(0x21, 0x31, &[5]).manifest.as_bytes().to_vec(),
+        "the two-sync part stays"
+    );
+    let (o, f) = part_at(&md, &ctx, 1, 0x23, 0x33, T + 100);
+    assert_eq!((o.part_generation, f), (T as u64 + 100, PartFate::Stored));
+}
+
 /// q87 MP1 DENY: a part answered before an Abort and published after it is an orphan: only its marker commits, no
 /// part row, page or directory entry is written, so no reader ever sees it. PRESERVE: the two-sync commit still
 /// refuses it with the concealed miss.
