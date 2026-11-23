@@ -114,9 +114,12 @@ impl ProviderHello {
             // S4.12b C2b-2: storage also leases the manifest-auth working key that tags its sealed stripe descriptors
             // (SEAM-15 §3.4: Storage may hold ManifestAuth MAC/MAC_VERIFY)
             // S4.15 MV-a: CP-019 metadata-value sealing leases its working key on the same session
+            // S4.9 slice 1: CP-009 dedup fingerprints under the namespace's fingerprint working key (SEAM-15 §3.4:
+            // Storage may hold Fingerprint FINGERPRINT); codes ascend, as HELLO requires
             purposes: vec![
                 KeyPurpose::ObjectRecord,
                 KeyPurpose::ManifestAuth,
+                KeyPurpose::Fingerprint,
                 KeyPurpose::MetadataValue,
             ],
         })
@@ -534,6 +537,7 @@ mod tests {
             vec![
                 KeyPurpose::ObjectRecord,
                 KeyPurpose::ManifestAuth,
+                KeyPurpose::Fingerprint,
                 KeyPurpose::MetadataValue
             ]
         );

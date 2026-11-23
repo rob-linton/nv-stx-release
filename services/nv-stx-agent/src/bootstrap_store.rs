@@ -1170,8 +1170,17 @@ mod tests {
     struct TmpDir(PathBuf);
     impl Drop for TmpDir {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            clear(&self.0);
         }
+    }
+    /// Removes a test journal directory and its `<dir>.audit` sibling, the store's audit directory
+    /// (`journal::store::audit_dir_of`), which lies OUTSIDE the directory. Removing only the directory leaked the sibling
+    /// into the shared temp dir (14 041 of them on the train builder, 23 Nov 2026), and a later test process given the
+    /// same pid, counter and tag opened a fresh journal beside its orphan `audit-` files: read-only, the store's right
+    /// answer to an unproven orphan, and two train evictions (`ReadOnly` at the first append).
+    fn clear(p: &Path) {
+        let _ = fs::remove_dir_all(p);
+        let _ = fs::remove_dir_all(crate::journal::store::audit_dir_of(p));
     }
     fn tmp(tag: &str) -> TmpDir {
         static N: AtomicU32 = AtomicU32::new(0);
@@ -1180,8 +1189,34 @@ mod tests {
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
         ));
-        let _ = fs::remove_dir_all(&p);
+        clear(&p);
         TmpDir(p)
+    }
+
+    /// The fixture's isolation (two train evictions, 23 Nov 2026). The stale sibling as found on the train builder (an
+    /// empty `audit-0000000000000003.nvj` in `<dir>.audit`) opens a fresh journal read-only: the store's answer, which is
+    /// right. `clear` removes it, so the same journal then opens writable and appends; and a dropped `TmpDir` leaves no
+    /// sibling behind.
+    #[test]
+    fn a_test_journal_never_meets_a_stale_audit_sibling() {
+        let d = tmp("stale-sibling");
+        let audit = crate::journal::store::audit_dir_of(&d.0);
+        fs::create_dir_all(&audit).unwrap();
+        fs::write(audit.join("audit-0000000000000003.nvj"), b"").unwrap();
+        let s = Store::open_settled(&d.0, NODE_BYTES).unwrap();
+        assert!(
+            s.read_only().is_some(),
+            "a stale audit- sibling opens read-only"
+        );
+        drop(s);
+        clear(&d.0);
+        let j = open_store(&d.0);
+        let ev = decode(&audit_event_bytes()).unwrap();
+        assert!(j.lock().unwrap().append_audit_event(&ev).is_ok());
+        drop(j);
+        let path = d.0.clone();
+        drop(d);
+        assert!(!path.exists() && !audit.exists(), "TmpDir removes both");
     }
 
     const NODE_BYTES: [u8; 16] = [7; 16];

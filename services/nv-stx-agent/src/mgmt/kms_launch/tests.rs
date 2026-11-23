@@ -150,6 +150,9 @@ impl UnitState for StubUnits {
     fn active(&self, _: &str) -> Option<bool> {
         *self.0.lock().unwrap()
     }
+    fn account_installed(&self, _: nv_stx_types::topology::ServiceRole) -> bool {
+        true
+    }
 }
 
 /// The stub helper queue: answers from `answers` in order (`Executed` once they run out), records each request with

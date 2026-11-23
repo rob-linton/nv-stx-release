@@ -4063,7 +4063,8 @@ def refusals(g):
     # stream's a node (exactly one of node_id and console_id)
     mutate("refuse-kind-on-stream-outside-its-set", "kind-mgt-session-created", "Invalid(stream.stream_kind)",
            lambda e: e["stream"].update(stream_kind=5))
-    mutate("refuse-console-kind-on-j1", "kind-con-binding-revoked", "Invalid(stream.stream_kind)",
+    # (S5.16 task 5: con.binding.revoked is also a node kind, so the console-only con.binding.admin_removed is used)
+    mutate("refuse-console-kind-on-j1", "kind-con-binding-admin-removed", "Invalid(stream.stream_kind)",
            lambda e: e.update(stream={"scope": dict(SYSTEM_SCOPE), "stream_kind": 4},
                               source={"live": {"node_id": NODE, "service": "agent"}}))
     mutate("refuse-dev-session-invalidated-mode-5", "kind-con-dev-session-invalidated",

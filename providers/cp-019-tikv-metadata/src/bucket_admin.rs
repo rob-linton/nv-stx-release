@@ -51,7 +51,7 @@ use nv_stx_metadata::authority::{
 use nv_stx_metadata::key::KeyRange;
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::destination_grant::{
-    ACTION_DERIVED_CREATE, DestinationGrant, GrantState,
+    ACTION_DERIVED_CREATE, ACTION_MUTATION_DELETE, DestinationGrant, GrantState,
 };
 use nv_stx_metadata::records::namespace_security_profile::NamespaceSecurityProfile;
 use nv_stx_metadata::records::policy_state::{
@@ -72,8 +72,8 @@ use nv_stx_types::id::{
     SecurityDomainId,
 };
 use nv_stx_types::profile::{
-    BucketEncryptionProfile, BucketTransformConfig, CodecSelection, EncryptionDefault,
-    EncryptionMode,
+    BucketEncryptionProfile, BucketTransformConfig, CodecSelection, DedupSelection,
+    EncryptionDefault, EncryptionMode,
 };
 use nv_stx_types::{Cbe, Selection};
 
@@ -121,6 +121,9 @@ pub(crate) struct NewBucket<'a> {
     /// (S4.8 task 3) The bucket's creation-time compression: explicit `none`, or the namespace default's codec
     /// ([`compression_for_new_bucket`]).
     pub(crate) compression: Selection<CodecSelection>,
+    /// (S4.9 slice 1) The bucket's creation-time deduplication: explicit `none`, or the namespace default's pipeline
+    /// ([`dedup_for_new_bucket`]).
+    pub(crate) deduplication: Selection<DedupSelection>,
     pub(crate) created_at_ns: i64,
 }
 
@@ -137,16 +140,17 @@ pub(crate) struct NewBucketRecords {
 /// `MD_VALUE_MALFORMED` if a generation 1 cannot be formed (never, for the constants used).
 pub(crate) fn new_bucket_records(b: &NewBucket<'_>) -> Result<NewBucketRecords, MdError> {
     // SEAM-02 INV-DM-13: the encryption profile is the explicit `none` with its security domain, fixed at creation
-    // SEAM-02 INV-DM-14: compression and deduplication are persisted explicitly (deduplication `none`; compression the
-    // creation-time selection, S4.8 task 3), never left out
+    // SEAM-02 INV-DM-14: compression and deduplication are persisted explicitly (each the creation-time selection,
+    // S4.8 task 3 and S4.9 slice 1), never left out
     // SEAM-03 INV-MD-38: (S4.8 task 3, owner ruling R3) the compression rides the 0x03 record's BucketContext, which
     // every row has always carried with it (explicit `none` before), so an older row reads as none and the PUT reads
-    // it in the same snapshot as the rest of the context
+    // it in the same snapshot as the rest of the context; (S4.9 slice 1) the deduplication likewise, captured once at
+    // creation, so a later profile (or an old writer dropping its field 3) never changes an existing bucket's
     // SEAM-02 INV-DM-17: the empty pipeline is a valid configuration, built as the SEAM-02 §3.10 types
     let config = BucketTransformConfig {
         pipeline_generation: PipelineGeneration::new(1)
             .ok_or(MdCodecError::ValueMalformed("pipeline generation"))?,
-        deduplication: Selection::None,
+        deduplication: b.deduplication.clone(),
         compression: b.compression.clone(),
         encryption: b.encryption_profile,
     };
@@ -602,6 +606,39 @@ pub fn compression_for_new_bucket(
     Ok(compression)
 }
 
+/// (S4.9 slice 1) The new bucket's deduplication from its namespace's current NamespaceSecurityProfile `0xC0` (the
+/// same row, read once): no profile row, or one written before its dedup field, is `none`; otherwise the namespace
+/// default as it says. The provider was admitted when the default was written
+/// ([`crate::namespace_profile::admit_dedup`]) and is checked again by storage's write path; the record is created
+/// with it explicitly.
+///
+/// # Errors
+/// A present dedup default its rules refuse (`MD_VALUE_MALFORMED`), never `none` in place of a bad row;
+/// `ERR_UNSUPPORTED` when it selects dedup and `compression` selects a codec or `encryption` is encrypted (slice 1
+/// deduplicates neither), before anything is written.
+pub fn dedup_for_new_bucket(
+    profile: Option<&NamespaceSecurityProfile>,
+    compression: &Selection<CodecSelection>,
+    encryption: &EncryptionMode,
+) -> Result<Selection<DedupSelection>, MdError> {
+    let Some(profile) = profile else {
+        return Ok(Selection::None);
+    };
+    let dedup = profile.dedup_default()?;
+    // SEAM-05 INV-IO-09: dedup with compression or encryption is refused at creation, never a bucket whose PUTs all
+    // fail
+    if matches!(dedup, Selection::Selected(_))
+        && (matches!(compression, Selection::Selected(_))
+            || !matches!(encryption, EncryptionMode::None))
+    {
+        tracing::info!(
+            "bucket create refused: the namespace selects dedup with compression or encryption"
+        );
+        return Err(NvStxError::builder(err::ERR_UNSUPPORTED).build());
+    }
+    Ok(dedup)
+}
+
 /// (S4.10a) The new bucket's BucketEncryptionProfile `0xC1` record (SEAM-02 §3.10): the request's profile ID, the
 /// scope's namespace as owner, the encryption and security domain [`resolve_encryption`] chose, created under the
 /// namespace profile's version and the context's policy generation. A namespace with no `0xC0` row is read as its
@@ -694,10 +731,11 @@ pub(crate) async fn stage_create<T: BucketAdminTxn>(
             refuse(md::MD_BUCKET_EXISTS)
         });
     }
-    // the namespace's current profile, read once for both defaults (S4.8 task 3)
+    // the namespace's current profile, read once for every default (S4.8 task 3, S4.9 slice 1)
     let profile = txn.current_namespace_profile().await?;
     let (encryption, security_domain) = resolve_encryption(profile.as_ref(), req.security_domain)?;
     let compression = compression_for_new_bucket(profile.as_ref(), &encryption)?;
+    let deduplication = dedup_for_new_bucket(profile.as_ref(), &compression, &encryption)?;
     let encryption_record =
         encryption_profile_record(req, profile.as_ref(), &encryption, security_domain)?;
     let mut new = new_bucket_records(&NewBucket {
@@ -708,6 +746,7 @@ pub(crate) async fn stage_create<T: BucketAdminTxn>(
         security_domain,
         encryption,
         compression,
+        deduplication,
         created_at_ns: req.created_at_ns,
     })?;
     // S4.6 Object Lock slice 2 (nv-stx-8c condition 6): a lock-enabled bucket is born versioning Enabled with its
@@ -1570,6 +1609,9 @@ pub struct CreateDestinationGrantRequest<'a> {
     pub grant: DestinationGrantId,
     /// The extension release the grant names.
     pub release_digest: [u8; 32],
+    /// (S4.25) The grant also names `nvstx:mutation.delete`, so the release's jobs may propose deletes in the bucket;
+    /// false for a write-only grant (`nvstx:derived.create` alone).
+    pub allow_delete: bool,
     /// The creation time in Unix milliseconds (the caller's bed clock), at least 1.
     pub created_ms: u64,
     /// The storage-minted commit identity the publication marker carries.
@@ -1612,6 +1654,11 @@ async fn stage_create_grant<T: BucketAdminTxn>(
         .principal()
         .ok_or_else(|| refuse(md::MD_SCOPE_VIOLATION))?
         .principal;
+    // S4.25: a write-only grant never names the delete action; the owner opts in per grant
+    let mut actions = vec![ACTION_DERIVED_CREATE.to_owned()];
+    if req.allow_delete {
+        actions.push(ACTION_MUTATION_DELETE.to_owned());
+    }
     let grant = DestinationGrant {
         grant_id: req.grant.as_bytes().to_vec(),
         // SEAM-14 INV-AUZ-36: the grant names the context's bucket, never a bucket the request names
@@ -1619,7 +1666,7 @@ async fn stage_create_grant<T: BucketAdminTxn>(
         release_digest: req.release_digest.to_vec(),
         binding_id: Vec::new(),
         binding_generation: 0,
-        actions: vec![ACTION_DERIVED_CREATE.to_owned()],
+        actions,
         granted_by: granted_by.as_bytes().to_vec(),
         created_ms: req.created_ms,
         expires_at_ms: 0,
@@ -1635,8 +1682,8 @@ async fn stage_create_grant<T: BucketAdminTxn>(
 }
 
 /// Writes one new DestinationGrant `0x44` in one guarded transaction (WP-D2-05 task 2 PR-2): `Active`, generation 1,
-/// action `nvstx:derived.create`, no expiry, no binding, granted by the scope's principal, for the request's bucket of
-/// the scope's namespace.
+/// action `nvstx:derived.create` (and `nvstx:mutation.delete` when `allow_delete`, S4.25), no expiry, no binding,
+/// granted by the scope's principal, for the request's bucket of the scope's namespace.
 ///
 /// # Errors
 /// - `MD_SCOPE_VIOLATION`: the scope is not `BucketAdmin` with operation `CreateDestinationGrant`, before anything is

@@ -1065,6 +1065,19 @@ fn s48_update_input_admits_the_builtin_default_only_in_a_cp010_build() {
     }
 }
 
+/// S4.9 slice 1: the forwarded body the independent encoder lays for the built-in dedup default.
+fn update_dedup_fixture() -> Vec<u8> {
+    let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+        "../../schemas/records/md/fixtures/namespace-security-profile-bodies/v1/update-dedup-builtin.hex",
+    );
+    let hex = std::fs::read_to_string(p).unwrap();
+    let hex = hex.trim();
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect()
+}
+
 /// The forwarded update body CP-023 sends for the built-in CP-011 encryption default (laid by the independent encoder,
 /// `tools/fixture-ref/md_nsp_body.py`).
 fn update_encryption_fixture() -> Vec<u8> {
@@ -1077,6 +1090,89 @@ fn update_encryption_fixture() -> Vec<u8> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
         .collect()
+}
+
+/// S4.9 slice 1 (mirrors the S4.8 pair). ALLOW: a linked build admits the built-in dedup default; an update naming no
+/// dedup, or `none`, is admitted whether CP-009 is linked or not. DENY, before the grant (nothing read or written): a
+/// selected default in a build without CP-009 and another provider release (`EXT_PROVIDER_MISSING`), another chunking
+/// version of the built-in release (`ERR_UNSUPPORTED`).
+#[test]
+fn s49_a_dedup_default_is_admitted_only_when_linked_and_built_in() {
+    use nv_stx_metadata::records::namespace_security_profile::{
+        DEDUP_KIND_NONE, DedupDefaultBody, DefaultsUpdate, decode_defaults_update,
+    };
+    let builtin = decode_defaults_update(&update_dedup_fixture()).unwrap();
+    assert!(builtin.dedup.is_some() && builtin.compression.is_none());
+    assert_eq!(admit_dedup(&builtin, true), Ok(()));
+    assert_eq!(
+        admit_dedup(&builtin, false),
+        Err(nv_stx_errors::ext::EXT_PROVIDER_MISSING)
+    );
+    let mut other_release = builtin.clone();
+    other_release
+        .dedup
+        .as_mut()
+        .unwrap()
+        .provider
+        .as_mut()
+        .unwrap()
+        .release = vec![0x41; 16];
+    assert_eq!(
+        admit_dedup(&other_release, true),
+        Err(nv_stx_errors::ext::EXT_PROVIDER_MISSING)
+    );
+    // a chunking version the record refuses is malformed before any admission
+    let mut v2 = builtin.clone();
+    v2.dedup.as_mut().unwrap().chunking_version = 2;
+    assert_eq!(admit_dedup(&v2, true), Err(err::ERR_MALFORMED_MESSAGE));
+    let unnamed = DefaultsUpdate {
+        dedup: None,
+        ..builtin.clone()
+    };
+    let off = DefaultsUpdate {
+        dedup: Some(DedupDefaultBody {
+            kind: DEDUP_KIND_NONE,
+            ..DedupDefaultBody::default()
+        }),
+        ..builtin
+    };
+    for linked in [true, false] {
+        assert_eq!(admit_dedup(&unnamed, linked), Ok(()));
+        assert_eq!(admit_dedup(&off, linked), Ok(()));
+    }
+}
+
+/// S4.9 slice 1 DENY: in a build without CP-009, the forwarded built-in dedup body is refused by `update_input` with
+/// `EXT_PROVIDER_MISSING`, before the grant (nothing read or written).
+#[cfg(not(feature = "provider-cp-009"))]
+#[test]
+fn deny_dedup_default_without_cp009() {
+    let mut r = profile_request();
+    r.body = update_dedup_fixture();
+    assert_eq!(
+        update_input(&r).err(),
+        Some(nv_stx_errors::ext::EXT_PROVIDER_MISSING)
+    );
+}
+
+/// S4.9 slice 1 ALLOW (the twin of `deny_dedup_default_without_cp009`): in a build linking CP-009 (`default`,
+/// `generic`), `update_input` admits the forwarded built-in dedup body and keeps its selection.
+#[cfg(feature = "provider-cp-009")]
+#[test]
+fn allow_dedup_default_with_cp009() {
+    let mut r = profile_request();
+    r.body = update_dedup_fixture();
+    let d = update_input(&r).unwrap().body.dedup.unwrap();
+    assert_eq!(
+        d.selection().unwrap(),
+        nv_stx_types::profile::Selection::Selected(
+            nv_stx_types::profile::DedupSelection::new(
+                nv_stx_types::profile::BUILTIN_CP009_PROVIDER,
+                nv_stx_types::profile::BUILTIN_CP009_CHUNKING,
+            )
+            .unwrap()
+        )
+    );
 }
 
 /// S4.10b. ALLOW: a linked build admits the built-in CP-011 default; an explicit none is admitted whether CP-011 is

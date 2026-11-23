@@ -4,7 +4,9 @@
 //! `GET /local/v1/development`, the read-only development-mode view, `GET /local/v1/readiness` (the supervision
 //! profile's readiness probe, uid 0; the body of `GET /v1/readiness`), and (WP-D1-01 S2.1) the console unregister
 //! `DELETE /v1/system/console-bindings/{binding_id}` ([`super::console::ConsoleHost::unregister`]; a non-root peer gets
-//! 403 `MGT_LOCAL_ONLY_OPERATION`, not audited, as on the status route). All are local-only: the TLS listeners have no
+//! 403 `MGT_LOCAL_ONLY_OPERATION`, not audited, as on the status route), and (S5.16 task 5) the console credential
+//! revoke `POST /v1/system/console-bindings/{binding_id}/credentials/revoke` ([`super::console::ConsoleHost::revoke`],
+//! the same gate). All are local-only: the TLS listeners have no
 //! such route. A non-root peer on the status route gets 403 `MGT_LOCAL_ONLY_OPERATION` and is not audited (no MGT
 //! audit_code names the route yet; residual in the PR body). The mode changes only on `agent.admin.local`
 //! ([`super::admin`]): any method on `/local/v1/development/enable` or `/disable` here, from any peer (uid 0 or not),
@@ -1550,6 +1552,13 @@ pub(crate) async fn respond_peer<S: AsyncRead + AsyncWrite + Unpin>(
                     .ok_or_else(|| Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE))
                     .and_then(|c| c.unregister(&id, peer, &rq))
                     .map(|_| Done::NoContent),
+                Input::Revoke(id) => host
+                    .console
+                    .as_ref()
+                    // SEAM-17 INV-MGT-34: no console store on this host is an error, never a silent success
+                    .ok_or_else(|| Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE))
+                    .and_then(|c| c.revoke(&id, peer, &rq))
+                    .map(Done::View),
                 // served above, never here
                 Input::RenewCredential { .. } => Err(Refusal::problem(err::ERR_INTERNAL)),
             })
@@ -1673,6 +1682,9 @@ enum Input {
     /// `POST /v1/system/console-bindings/{binding_id}/credentials/renew` (S5.5 slice 2): the binding ID as the path
     /// names it (checked by the handler) and the body, unparsed.
     RenewCredential { id: String, body: Vec<u8> },
+    /// `POST /v1/system/console-bindings/{binding_id}/credentials/revoke` (S5.16 task 5): the binding ID as the path
+    /// names it (checked by the handler).
+    Revoke(String),
 }
 
 /// A handler's answer.
@@ -1842,6 +1854,27 @@ async fn read_request<S: AsyncRead + Unpin>(
             id: id.to_owned(),
             body,
         });
+    }
+    // S5.16 task 5: the console credential revoke (SEAM-17 §3.17.2 "Revoke credential"; registry row
+    // system.console_bindings.revoke, LocalOnly): node-root on this socket only, no body; works with the console offline
+    if method == "POST"
+        && let Some(id) = path
+            .strip_prefix(super::console::CONSOLE_BINDINGS_ITEM_PREFIX)
+            .and_then(|r| r.strip_suffix(super::console::REVOKE_SUFFIX))
+    {
+        // SEAM-17 OD-MGT-13: only uid 0 (node-root) reaches a LocalOnly route
+        if uid != 0 {
+            return Err(Refusal::problem(mgt::MGT_LOCAL_ONLY_OPERATION));
+        }
+        // no body (the row's body kind is none): no framing header, and nothing after the head
+        if headers.has("transfer-encoding")
+            || headers.has("expect")
+            || !matches!(headers.all("content-length").as_slice(), [] | ["0"])
+            || buf.len() != head_end.saturating_add(4)
+        {
+            return Err(malformed());
+        }
+        return Ok(Input::Revoke(id.to_owned()));
     }
     // WP-D1-01 S2.1: the console unregister (SEAM-17 §3.17.2; registry row system.console_bindings.delete, LocalOnly):
     // node-root on this socket only; the network listener conceals it and the console channel refuses it

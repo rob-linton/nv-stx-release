@@ -98,6 +98,9 @@ impl UnitState for Units {
     fn active(&self, _: &str) -> Option<bool> {
         *self.0.lock().unwrap()
     }
+    fn account_installed(&self, _: ServiceRole) -> bool {
+        true
+    }
 }
 
 /// The stub `roles/storage/{active,generation}` reader.

@@ -1573,10 +1573,14 @@ arch_source    = "MVP §10 L714 (an admitted negotiated group and cipher before 
 # answer. Stream console (C1), producer the ConsoleId (LiveSource.console_id), stream scope system; no details (the IDs
 # are the envelope's target, a refusal's code its outcome). Folds the interim string-kind records of #1229 and T5c.
 # `binding.revoked`: an administrator revoked a registered card's credential (`POST /v1/system/registered-devices/{id}/credentials/revoke`, action 13 `system.console_bindings.revoke`).
+# S5.16 task 5 (SEAM-23 §3.6.2, which names this kind for the card's revocation): also node stream J1, the card's own
+# record of its 0x8021 → revoked, in the same teardown batch: the node administrator's local revoke route (action 13,
+# actor node-root, its request ID) or the card's handler con.binding.console_revoked (action 13, the system agent).
+# No details on either stream.
 [[kind]]
 code           = 0x000B0005
 name           = "con.binding.revoked"
-stream         = "console"
+stream         = ["node", "console"]
 requirement    = "A1"
 details_schema = "none"
 owner_seam     = "SEAM-23"

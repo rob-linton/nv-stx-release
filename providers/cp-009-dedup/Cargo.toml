@@ -1,6 +1,6 @@
 [package]
 name = "nv-stx-cp-009-dedup"
-description = "CP-009 provider (cdylib); implements SEAM-16"
+description = "CP-009 deduplication provider (fixed-size v1, chunk = record; rlib in storage until OD-EXT-03); implements SEAM-16"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,7 +11,7 @@ workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = []
-seams-consumed = ["SEAM-16"]
+seams-consumed = ["SEAM-02", "SEAM-04", "SEAM-05", "SEAM-15", "SEAM-16"]
 layer          = "provider"
 role           = "provider"
 unsafe-policy  = "forbid"
