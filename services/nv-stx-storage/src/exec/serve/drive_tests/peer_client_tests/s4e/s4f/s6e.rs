@@ -470,13 +470,19 @@ impl Bed6 {
 
     /// Node `n` is lost: no session reaches it, and the view has it absent.
     fn lose(&self, n: [u8; 16]) -> Facts {
-        self.wire.dead.lock().unwrap().push(n);
+        self.lose_all(&[n])
+    }
+
+    /// Every node of `lost` is lost: no session reaches one, and the view has each absent.
+    fn lose_all(&self, lost: &[[u8; 16]]) -> Facts {
+        self.wire.dead.lock().unwrap().extend_from_slice(lost);
+        let gone: BTreeSet<NodeId> = lost.iter().map(|n| node(*n)).collect();
         let all: Vec<NodeId> = self.c.nodes().iter().map(|x| node(x.node)).collect();
         Facts {
             snapshot: self.c.snapshot(),
-            live: all.iter().copied().filter(|x| *x != node(n)).collect(),
-            absent: std::iter::once(node(n)).collect(),
-            eligible: all.into_iter().filter(|x| *x != node(n)).collect(),
+            live: all.iter().copied().filter(|x| !gone.contains(x)).collect(),
+            absent: gone.clone(),
+            eligible: all.into_iter().filter(|x| !gone.contains(x)).collect(),
         }
     }
 
@@ -788,6 +794,314 @@ fn s432_s6e_allow_lost_data_members_rebuild_a_new_server_first() {
     assert_eq!(spread(&b, &u), vec![1, 1, 2, 2]);
     for r in &u.rows {
         assert_eq!(r.row.coverage, Some(server_coverage(false, 4)));
+    }
+}
+
+/// How a lost (protection-absent) node shows in the topology snapshot of a rebuild's views.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shown {
+    /// (a) still a ready Member, its pools Active (the bed's own snapshot).
+    AsIs,
+    /// (b) its instance not ready.
+    NotReady,
+    /// (c) released: its lifecycle `Removed`.
+    Released,
+    /// (c) fenced: its lifecycle `Fenced`.
+    Fenced,
+    /// (d) its placement epoch moved between the pass and the commit (the pass saw the old one).
+    EpochMoved,
+    /// (e) its pools not Active (Failed).
+    PoolsDown,
+}
+
+const SHOWN: [Shown; 6] = [
+    Shown::AsIs,
+    Shown::NotReady,
+    Shown::Released,
+    Shown::Fenced,
+    Shown::EpochMoved,
+    Shown::PoolsDown,
+];
+
+impl Facts {
+    /// These facts with every node of `lost` shown as `how`; `commit` is the transaction's (fresh) view, else the
+    /// pass's.
+    fn shown(&self, lost: &[[u8; 16]], how: Shown, commit: bool) -> Facts {
+        let mut snapshot = self.snapshot.clone();
+        for n in lost {
+            let n = node(*n);
+            let v = snapshot.nodes.iter_mut().find(|x| x.node == n).unwrap();
+            match how {
+                Shown::AsIs => {}
+                Shown::NotReady => v.instance_ready = false,
+                Shown::Released => v.lifecycle = NodeLifecycle::Removed,
+                Shown::Fenced => v.lifecycle = NodeLifecycle::Fenced,
+                Shown::EpochMoved if commit => {
+                    v.placement_epoch = v.placement_epoch.next().unwrap()
+                }
+                Shown::EpochMoved => {}
+                Shown::PoolsDown => snapshot
+                    .pools
+                    .iter_mut()
+                    .filter(|p| p.node == n)
+                    .for_each(|p| p.state = PoolState::Failed),
+            }
+        }
+        Facts {
+            snapshot,
+            live: self.live.clone(),
+            absent: self.absent.clone(),
+            eligible: self.eligible.clone(),
+        }
+    }
+}
+
+fn coverage_of(below_policy: bool, distinct: u32, tolerated: u32) -> ProtectionCoverage {
+    ProtectionCoverage {
+        below_policy,
+        distinct_servers: distinct,
+        tolerated_servers: tolerated,
+        level: CoverageLevel::Server as i32,
+    }
+}
+
+/// The member count per server of `unit`'s rows whose one placement is NOT on a node of `lost` (the members that hold
+/// their bytes), from the bed's own server map (independent of the step's view).
+fn holding_spread(b: &Bed6, unit: &Unit, lost: &[[u8; 16]]) -> BTreeMap<ServerId, usize> {
+    let mut per: BTreeMap<ServerId, usize> = BTreeMap::new();
+    for u in &unit.rows {
+        let n: [u8; 16] = u.row.placements[0].node_id.as_slice().try_into().unwrap();
+        if !lost.contains(&n) {
+            *per.entry(b.c.server_of(&node(n))).or_default() += 1;
+        }
+    }
+    per
+}
+
+/// M2 (#4088 review): a stripe that lost TWO members (on the nodes `lost`), the lost nodes shown as `how` in the views.
+/// Both members must be rebuilt, one step each: each step's staged bytes SHA-256-equal to the original member's, the
+/// commit-time re-check passing with exactly one probe of the target, the stripe as written within the caps, and field
+/// 16 counting only the members that hold bytes (`first`: after the first step, `end`: after the second, each
+/// `(below_policy, distinct, tolerated)`). `Err` names the first refusal (the evidence of a red variant).
+fn two_lost(
+    tag: &str,
+    extra: bool,
+    pick: impl Fn(&Bed6) -> Vec<[u8; 16]>,
+    how: Shown,
+    (first, end): ((bool, u32, u32), (bool, u32, u32)),
+) -> Result<(), String> {
+    let b = bed6(&format!("{tag}-{how:?}"), extra);
+    let lost_nodes = pick(&b);
+    let mut lost: Vec<usize> = lost_nodes.iter().flat_map(|n| b.members_on(*n)).collect();
+    lost.sort_unstable();
+    assert_eq!(lost.len(), 2, "harness: two members lost");
+    let originals: BTreeMap<usize, Vec<u8>> = lost
+        .iter()
+        .map(|i| {
+            (
+                *i,
+                read_member(&b.rt, b.node_of(b.holder_of(*i)), &b.receipts[*i]),
+            )
+        })
+        .collect();
+    let base = b.lose_all(&lost_nodes);
+    let (pass, fresh) = (
+        base.shown(&lost_nodes, how, false),
+        base.shown(&lost_nodes, how, true),
+    );
+    let mut u = b.unit();
+    let s = step(b.io(ctx()));
+    let srt = step_rt();
+    let mut done = Vec::new();
+    for round in 0..2 {
+        if !s.applies(&u, &pass.view(5)) {
+            return Err(format!("{how:?} round {round}: applies refused"));
+        }
+        let v = pass.view(5);
+        let staged = srt
+            .block_on(s.stage(&u, &v))
+            .map_err(|e| format!("{how:?} round {round}: stage refused: {:?}", e.code()))?;
+        assert!(
+            lost.contains(&staged.member) && !done.contains(&staged.member),
+            "{how:?} round {round}: member {} rebuilt",
+            staged.member
+        );
+        let t = *staged.target.node.as_bytes();
+        assert!(t != COORD && !lost_nodes.contains(&t), "a live peer target");
+        let back = read_member(&b.rt, b.node_of(t), &staged.receipt);
+        assert_eq!(
+            sha(&back),
+            sha(&originals[&staged.member]),
+            "{how:?} member {} sha256-equal to the original",
+            staged.member
+        );
+        if let Err(e) = s.recheck(&u, &staged, &fresh.view(5)) {
+            // the evidence: what the protection check says of the members as `staged.members` names them
+            let why = crate::exec::ec::recheck_pieces(
+                ProtectionPolicyId::Ec4p2Server1,
+                &staged.members,
+                &staged.selected_at,
+                Some(&fresh.snapshot),
+            );
+            s.abandon(staged);
+            return Err(format!(
+                "{how:?} round {round}: commit-time re-check refused ({:?}); recheck_pieces over the members as \
+                 staged: {why:?}",
+                e.code()
+            ));
+        }
+        assert_eq!(
+            b.probes(),
+            vec![t],
+            "{how:?}: probed exactly once, the target"
+        );
+        let writes = s.writes(&u, &staged, &fresh.view(5)).unwrap();
+        apply(&mut u, &writes);
+        done.push(staged.member);
+        // SEAM-11 INV-TOP-08: the stripe as written within the caps (every member, the lost one where it still is)
+        assert!(
+            spread(&b, &u).iter().all(|n| *n <= 2),
+            "{how:?}: {:?}",
+            spread(&b, &u)
+        );
+        // SEAM-03 INV-MD-38: field 16 counts only the members holding bytes, never overstates
+        let holding = holding_spread(&b, &u, &lost_nodes);
+        let want = if round == 0 { first } else { end };
+        for r in &u.rows {
+            let c = r.row.coverage.clone().unwrap();
+            assert_eq!(
+                c,
+                coverage_of(want.0, want.1, want.2),
+                "{how:?} round {round}: field 16"
+            );
+            assert_eq!(
+                usize::try_from(c.distinct_servers).unwrap(),
+                holding.len(),
+                "{how:?}: distinct = the holding servers"
+            );
+            assert_eq!(
+                c.below_policy,
+                holding.values().sum::<usize>() < 6 || c.tolerated_servers < 1,
+                "{how:?}: below policy while a member is missing"
+            );
+        }
+    }
+    assert!(!s.applies(&u, &pass.view(5)), "{how:?}: nothing left");
+    // every member live: each row's one placement on a live node
+    for r in &u.rows {
+        let n: [u8; 16] = r.row.placements[0].node_id.as_slice().try_into().unwrap();
+        assert!(pass.live.contains(&node(n)) && !lost_nodes.contains(&n));
+    }
+    Ok(())
+}
+
+/// Runs [`two_lost`] for every [`SHOWN`] variant and fails listing every red one.
+fn two_lost_all(
+    tag: &str,
+    extra: bool,
+    pick: impl Fn(&Bed6) -> Vec<[u8; 16]> + Copy,
+    want: ((bool, u32, u32), (bool, u32, u32)),
+) {
+    let red: Vec<String> = SHOWN
+        .iter()
+        .filter_map(|how| two_lost(tag, extra, pick, *how, want).err())
+        .collect();
+    assert!(red.is_empty(), "red variants:\n{}", red.join("\n"));
+}
+
+/// ALLOW (M2, the XO: a stripe that lost 2 members is the most exposed one): the node holding data members 2 and 3 (a
+/// two-member server, the cap-2 case) is lost, no new server: the owner rebuilds both, one step each, onto the two
+/// one-member survivors (2, 2, 2), whatever the lost node shows in the views (still a ready Member, not ready, released,
+/// fenced, at a moved placement epoch, or with failed pools). After the first step field 16 counts the 5 members that
+/// hold bytes (3 servers, tolerating 0, below policy), after the second 2, 2, 2 (3, tolerating 1).
+#[test]
+fn s432_s6e_allow_two_lost_on_one_server_rebuild_both_however_the_lost_node_shows() {
+    two_lost_all(
+        "s6e-2l1",
+        false,
+        |b| vec![b.holder_of(2)],
+        ((true, 3, 0), (false, 3, 1)),
+    );
+}
+
+/// ALLOW (M2, "a new server first"): as above with a fifth server's node: the first member goes to the NEW server
+/// (field 16 then 4 servers, tolerating 0), the second within the caps (2, 2, 1, 1: 4 servers, tolerating 1).
+#[test]
+fn s432_s6e_allow_two_lost_on_one_server_rebuild_both_with_a_new_server() {
+    two_lost_all(
+        "s6e-2l1x",
+        true,
+        |b| vec![b.holder_of(2)],
+        ((true, 4, 0), (false, 4, 1)),
+    );
+}
+
+/// ALLOW (M2, two servers): the two one-member servers' nodes are lost (4 live members, exactly k), with a fifth
+/// server's node: the first member goes to the new server (2, 2, 1: 3 servers, tolerating 0), the second onto its
+/// other pool (2, 2, 2: 3 servers, tolerating 1), whatever the lost nodes show.
+#[test]
+fn s432_s6e_allow_two_lost_on_two_servers_rebuild_both() {
+    two_lost_all(
+        "s6e-2l2x",
+        true,
+        |b| {
+            let (x, y) = singles(b);
+            vec![x, y]
+        },
+        ((true, 3, 0), (false, 3, 1)),
+    );
+}
+
+/// DENY (M2's bound, SEAM-11 INV-TOP-41): with two members lost (the lost node released), the commit-time re-check
+/// still covers every member that holds bytes: a LIVE member's placement epoch moved since the pass, or the target's
+/// pool no longer Active, refuses before any probe, and the stage is abandoned. Only the other lost member is exempt.
+#[test]
+fn s432_s6e_deny_two_lost_a_live_member_or_the_target_failing_the_recheck_refuses() {
+    for live_member in [true, false] {
+        let b = bed6(&format!("s6e-2ld-{live_member}"), false);
+        let lost_node = b.holder_of(2);
+        let f = b
+            .lose(lost_node)
+            .shown(&[lost_node], Shown::Released, false);
+        let u = b.unit();
+        let s = step(b.io(ctx()));
+        let srt = step_rt();
+        let v = f.view(5);
+        let staged = srt.block_on(s.stage(&u, &v)).expect("staged");
+        let t = staged.target.node;
+        let mut moved = f.shown(&[lost_node], Shown::Released, true);
+        if live_member {
+            let n = moved
+                .snapshot
+                .nodes
+                .iter_mut()
+                .find(|x| x.node == node(COORD))
+                .unwrap();
+            n.placement_epoch = n.placement_epoch.next().unwrap();
+        } else {
+            let pool = OpaquePoolRef::new(staged.target.pool);
+            moved
+                .snapshot
+                .pools
+                .iter_mut()
+                .filter(|p| p.pool == pool)
+                .for_each(|p| p.state = PoolState::Failed);
+        }
+        assert!(
+            s.recheck(&u, &staged, &moved.view(5)).is_err(),
+            "live member {live_member}: refused"
+        );
+        assert!(b.probes().is_empty(), "refused before any probe");
+        // PRESERVE: the same staged rebuild passes against the view without the change
+        s.recheck(
+            &u,
+            &staged,
+            &f.shown(&[lost_node], Shown::Released, true).view(5),
+        )
+        .expect("the other lost member alone never refuses");
+        assert_eq!(b.probes(), vec![*t.as_bytes()]);
+        s.abandon(staged);
+        assert_eq!(b.last_stage_state(*t.as_bytes()), Some(state::ABANDONED));
     }
 }
 

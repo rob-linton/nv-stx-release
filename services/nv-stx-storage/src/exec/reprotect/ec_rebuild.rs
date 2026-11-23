@@ -17,9 +17,11 @@
 //!   member reconstructed, a parity member re-encoded from the `k` data fragments) and checks them against the lost row's
 //!   recorded CRC32C, all BEFORE any stage opens; then stages it as one EC fragment on the target through the #4068 pin
 //!   form (`PeerEcStager`, whose target pins the record from the stage's open: `PeerTarget::with_pins`).
-//! - [`EcRebuild::recheck`] (inside the transaction, against the FRESH view): the members as they will be written pass
-//!   `exec::ec::recheck_pieces` (per-server cap, distinct pools, each member's epoch as the pass saw it), then ONE
-//!   `StageStatus` probe of the staged target ([`confirm_staged`]); anything but `Durable` refuses.
+//! - [`EcRebuild::recheck`] (inside the transaction, against the FRESH view): the members as they will be written that
+//!   hold bytes (the members live at the pass and the target; never another member the stripe still has lost, which
+//!   its own later step rebuilds) pass `exec::ec::recheck_pieces` (per-server cap, distinct pools, each member's epoch
+//!   as the pass saw it), short of `k + m` slots by exactly those lost members, then ONE `StageStatus` probe of the
+//!   staged target ([`confirm_staged`]); anything but `Durable` refuses.
 //! - [`EcRebuild::writes`]: ONE CasWrite on the lost member's row (its placement replaced by the receipt's, its
 //!   `placement_generation` kept, SEAM-05 INV-IO-35 reading of 16 November 2026) and field 16 RECOMPUTED for every row
 //!   of the stripe from the members as they will be written (the XO's M3 ruling: never carried), each other row whose
@@ -48,7 +50,7 @@ use nv_stx_object_io::pipeline::drive_io::{DriveId, OwnedRecord};
 use nv_stx_object_io::pipeline::ec::{CoderBufs, ParityCoder, PeerPiece, PeerPieces};
 use nv_stx_object_io::pipeline::put::RAW;
 use nv_stx_topology::placement::{ProtectionPolicyId, TopologySnapshot};
-use nv_stx_topology::protection::{ProtectionPolicy, ProtectionScheme};
+use nv_stx_topology::protection::{Infeasibility, ProtectionPolicy, ProtectionScheme};
 use nv_stx_types::id::{
     AllocationId, NodeId, RecordId, SecurityDomainId, ServerId, StagingLeaseId,
 };
@@ -264,6 +266,9 @@ pub(crate) struct RebuildStaged {
     pub(crate) receipt: DurabilityReceipt,
     /// `(node, pool)` of every member as it will be written, the rebuilt one at its target.
     pub(crate) members: Vec<(NodeId, DriveId)>,
+    /// Per member of [`Self::members`]: it holds its bytes as written (live at the pass, or the rebuilt one). `false`
+    /// only for another member the stripe has lost, still at its absent node.
+    holds: Vec<bool>,
     /// The snapshot the target was chosen from.
     pub(crate) selected_at: TopologySnapshot,
     stager: PeerEcStager<'static>,
@@ -590,6 +595,7 @@ impl EcRebuild {
             .ok_or_else(|| refuse(io::IO_ADMISSION_REJECTED))?;
         let mut slots = Vec::with_capacity(p.members.len());
         let mut written = Vec::with_capacity(p.members.len());
+        let mut holds = Vec::with_capacity(p.members.len());
         for (i, x) in p.members.iter().enumerate() {
             let slot = if i == p.lost {
                 PieceSlot {
@@ -607,6 +613,7 @@ impl EcRebuild {
                 }
             };
             written.push((slot.node, slot.pool));
+            holds.push(i == p.lost || x.live);
             slots.push(slot);
         }
         // SEAM-11 INV-TOP-08: the stripe as written is within the caps, and the stage is never re-placed (no spares)
@@ -687,6 +694,7 @@ impl EcRebuild {
             target: p.target,
             receipt: durable.receipt,
             members: written,
+            holds,
             selected_at: view.snapshot.clone(),
             stager,
         })
@@ -728,22 +736,43 @@ impl ReprotectStep for EcRebuild {
             );
             return Err(refuse(io::IO_ADMISSION_REJECTED));
         }
-        // SEAM-11 INV-TOP-41: the members as written, each at the epoch the pass saw, over the FRESH view (per-server
-        // cap, distinct pools and epochs: `recheck_pieces`)
-        recheck_pieces(
+        // SEAM-11 INV-TOP-41: the members as written that hold bytes (the live ones and the target), each at the epoch
+        // the pass saw, over the FRESH view (per-server cap, distinct pools and epochs: `recheck_pieces`). Another
+        // member the stripe still has lost is not checked: it is not written here, holds nothing, and its absent node
+        // may show not ready, released, fenced, at a moved epoch or with its pools down; refusing on it would refuse
+        // every rebuild of the stripe that lost the most (the XO, M2 on #4088)
+        let width = staged.members.len();
+        let holding: Vec<(NodeId, DriveId)> = staged
+            .members
+            .iter()
+            .zip(&staged.holds)
+            .filter(|(_, h)| **h)
+            .map(|(x, _)| *x)
+            .collect();
+        match recheck_pieces(
             self.policy,
-            &staged.members,
+            &holding,
             &staged.selected_at,
             Some(fresh.snapshot),
-        )
-        .map_err(|why| {
-            tracing::warn!(
-                ec.member = staged.member,
-                why = ?why,
-                "S4.32 S6e: the rebuilt stripe fails its commit-time re-check; refused"
-            );
-            refuse(io::IO_ADMISSION_REJECTED)
-        })?;
+        ) {
+            Ok(()) => {}
+            // short of k + m slots by exactly the other lost members, and nothing else
+            Err(why)
+                if holding.len() < width
+                    && why
+                        == [Infeasibility::SlotCount {
+                            want: width,
+                            got: holding.len(),
+                        }] => {}
+            Err(why) => {
+                tracing::warn!(
+                    ec.member = staged.member,
+                    why = ?why,
+                    "S4.32 S6e: the rebuilt stripe fails its commit-time re-check; refused"
+                );
+                return Err(refuse(io::IO_ADMISSION_REJECTED));
+            }
+        }
         // SEAM-05 INV-IO-01: then the one stage-pin probe; nothing is committed unless the stage is still Durable
         confirm_staged(staged, fresh.deadline)
     }
