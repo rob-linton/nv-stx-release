@@ -136,10 +136,22 @@
 //!
 //! A `mgmt` step's `inflight` put (CP-001 / S4.23 T2 (b) P2) runs the same way around the management request instead
 //! of a fault: paused at its mark, the mgmt step sent and judged as any mgmt step, then the put released. Its assertion
-//! `<step id>-inflight` comes after the step's and is "completes or is refused": a 2xx put must read back byte-exact,
-//! anything else must read back absent (404), by a read-back `GET` retried a second apart until it answers 200 or 404
-//! (within four step timeouts; none is `NotReached`, never a pass). A mgmt step that did not hold abandons the put
-//! unjudged; a dry run never starts it.
+//! `<step id>-inflight` comes after the step's and is "never half-written": a 2xx put must read back byte-exact; one
+//! with no 2xx must read back absent (404, refused) or byte-exact (committed, then stopped before the answer: the XO's
+//! item 4 (iii)); wrong bytes or a partial object fail. The read-back `GET` is retried a second apart until it
+//! answers 200 or 404 (within four step timeouts; none is `NotReached`, never a pass). A mgmt step that did not hold
+//! abandons the put unjudged; a dry run never starts it. With a `hold` (the XO's item 4 (ii)), the put is not
+//! released at the mgmt answer: it stays inside its body, writing [`TRICKLE_BYTES`] every [`TRICKLE_EVERY`] (never
+//! its last byte, so it cannot complete), while the node's audit list is read a second apart ([`AUDIT_PATH`], each
+//! look continuing from the page the last one ended on) until the hold's event is in it, or `within_ms` passes. Only
+//! then is it released and judged; a hold whose event was not seen is `NotReached` whatever the judge said, unless
+//! the judge found a mismatch. Its record names the event's position, the wait and the body bytes on the wire at the
+//! release (`held`, `bytes_at_release`).
+//!
+//! A `mgmt` step's `audit` scan: after the step's own `GET` of [`AUDIT_PATH`] held, the list is read from its start,
+//! [`AUDIT_PAGE`] events a page, following `next_cursor` to the end (at most [`AUDIT_MAX_PAGES`] pages, else
+//! `NotReached`). A `mark` saves the last position (`0` when empty); a `kind` needs one event of that kind name, with
+//! its `outcome.result` when `result` is set, at a position above the filled `after`: none is a mismatch.
 //!
 //! `ctl` steps (`op = "ctl"`, `class = "tier-b"`; WP-D4-02 task 3): one allowlisted nv-stxctl command run by the
 //! program bound with [`Options::nvstxctl`] (`--nvstxctl <path>`), with the run's [`Options::nvstxctl_args`]
@@ -170,9 +182,10 @@
 use super::ctl::CtlReport;
 use super::fault::FaultReport;
 use super::{
-    BodyExpect, Class, Inflight, InflightOp, LockAction, MAX_MPU_TEXT_BYTES, NegativeFalsification,
-    NegativePairing, Op, Probe, Scenario, Step, UNSIGNED_PREFIX, fill, fill_json, meta_header,
-    meta_limit_refusal, object_index_for, part_index_for, tier_b_path_refusal, valid_header_text,
+    AUDIT_PATH, BodyExpect, Class, Inflight, InflightOp, LockAction, MAX_MPU_TEXT_BYTES,
+    NegativeFalsification, NegativePairing, Op, Probe, Scenario, Step, UNSIGNED_PREFIX, fill,
+    fill_json, meta_header, meta_limit_refusal, object_index_for, part_index_for,
+    tier_b_path_refusal, valid_header_text,
 };
 use crate::mgmt::HttpsClient;
 use crate::s3load::{data as gen_data, driver::amz_date, http1};
@@ -187,6 +200,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufStream};
 use tokio::net::TcpStream;
@@ -201,6 +215,14 @@ const BLOCK: usize = 1 << 20;
 const ERROR_BODY_KEPT: usize = 4096;
 /// The largest body read for a step with no body expectation (a LIST page, an error document).
 const MAX_OTHER_BODY: u64 = 64 << 20;
+/// A held in-flight put's body bytes per trickle (module docs, a `mgmt` step's `hold`).
+pub const TRICKLE_BYTES: u64 = 16 << 10;
+/// How often a held in-flight put trickles.
+pub const TRICKLE_EVERY: Duration = Duration::from_millis(200);
+/// The events an `audit` scan asks for per page (the route's largest `page_size`).
+pub const AUDIT_PAGE: u32 = 500;
+/// The most pages one `audit` scan reads.
+pub const AUDIT_MAX_PAGES: usize = 400;
 /// The raw result's file name in the run directory.
 pub const STEPS_RAW: &str = "steps.json.raw";
 /// The record's file name in the run directory (`nv_stx_testkit::publish`'s name).
@@ -487,6 +509,12 @@ pub struct InflightReport {
     /// A `mgmt` step's put only (CP-001 P2): the status of the read-back `GET` that judged it (200 or 404).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub readback_status: Option<u16>,
+    /// A held put only (the XO's item 4 (ii)): the hold's event (its position) and the wait, or why it was not seen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held: Option<String>,
+    /// A held put only: the body bytes on the wire when it was released.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes_at_release: Option<u64>,
 }
 
 /// One cleanup `DELETE`, a line of `steps.json.raw`'s `cleanup`.
@@ -995,10 +1023,14 @@ async fn talk(
 }
 
 /// Where an in-flight request pauses: at `at` body bytes it reports the count on `reached`, then waits for `resume`.
+/// A `trickle` put (a held one, module docs) writes [`TRICKLE_BYTES`] every [`TRICKLE_EVERY`] while it waits, never
+/// its last byte; `sent` counts a put's body bytes on the wire.
 struct Pace {
     at: u64,
     reached: Option<oneshot::Sender<u64>>,
     resume: Option<oneshot::Receiver<()>>,
+    trickle: bool,
+    sent: Arc<AtomicU64>,
 }
 
 impl Pace {
@@ -1102,12 +1134,17 @@ async fn inflight_talk(
             if pace.at_mark(off) {
                 // every byte before the mark is on the wire before the fault fires
                 c.flush().await.map_err(e)?;
-                pace.pause(off).await?;
+                if pace.trickle {
+                    off = trickle(c, (seed, i), size, off, pace).await?;
+                } else {
+                    pace.pause(off).await?;
+                }
             }
             let k = (size - off).min(buf.len() as u64).min(pace.room(off)) as usize;
             gen_data::fill(seed, i, off, &mut buf[..k]);
             c.write_all(&buf[..k]).await.map_err(e)?;
             off += k as u64;
+            pace.sent.store(off, Ordering::SeqCst);
         }
     }
     c.flush().await.map_err(e)?;
@@ -1150,6 +1187,44 @@ async fn inflight_talk(
     })
 }
 
+/// A held put at its mark (module docs, a `mgmt` step's `hold`): reports the mark, then writes [`TRICKLE_BYTES`] of
+/// the seeded body every [`TRICKLE_EVERY`], never its last byte, until released. Returns the body bytes now behind it.
+///
+/// # Errors
+/// A write that failed (the service behind the endpoint went away mid-body), or a release with no mgmt step.
+async fn trickle(
+    c: &mut Conn,
+    (seed, i): (u64, u64),
+    size: u64,
+    mut off: u64,
+    pace: &mut Pace,
+) -> Result<u64, String> {
+    if let Some(tx) = pace.reached.take() {
+        let _ = tx.send(off);
+    }
+    let Some(mut resume) = pace.resume.take() else {
+        return Ok(off);
+    };
+    let mut buf = vec![0u8; TRICKLE_BYTES as usize];
+    loop {
+        // the release, or a trickle when none came within the interval
+        if let Ok(r) = tokio::time::timeout(TRICKLE_EVERY, &mut resume).await {
+            r.map_err(|_| "released without its mgmt step".to_owned())?;
+            return Ok(off);
+        }
+        let k = TRICKLE_BYTES.min(size.saturating_sub(off + 1)) as usize;
+        if k > 0 {
+            gen_data::fill(seed, i, off, &mut buf[..k]);
+            c.write_all(&buf[..k])
+                .await
+                .map_err(|x| format!("while held: {x}"))?;
+            c.flush().await.map_err(|x| format!("while held: {x}"))?;
+            off += k as u64;
+            pace.sent.store(off, Ordering::SeqCst);
+        }
+    }
+}
+
 /// A fault step's `inflight` record before anything ran: its size is the `put`'s, or the earlier put's for a `get`.
 fn inflight_report(sc: &Scenario, i: usize, f: &Inflight) -> InflightReport {
     let size = match f.op {
@@ -1168,6 +1243,8 @@ fn inflight_report(sc: &Scenario, i: usize, f: &Inflight) -> InflightReport {
         result: StepResult::NotRun,
         detail: None,
         readback_status: None,
+        held: None,
+        bytes_at_release: None,
     }
 }
 
@@ -1205,6 +1282,8 @@ async fn fault_inflight(
         at: f.fire_after_bytes,
         reached: Some(reached_tx),
         resume: Some(resume_rx),
+        trickle: false,
+        sent: Arc::new(AtomicU64::new(0)),
     };
     let mut task = tokio::spawn(inflight_request(
         ep,
@@ -1348,10 +1427,13 @@ async fn mgmt_inflight(
     let oi = object_index_for(None, &f.key);
     let (reached_tx, reached_rx) = oneshot::channel();
     let (resume_tx, resume_rx) = oneshot::channel();
+    let sent = Arc::new(AtomicU64::new(0));
     let pace = Pace {
         at: f.fire_after_bytes,
         reached: Some(reached_tx),
         resume: Some(resume_rx),
+        trickle: f.hold.is_some(),
+        sent: Arc::clone(&sent),
     };
     let mut task = tokio::spawn(inflight_request(
         ep.clone(),
@@ -1400,6 +1482,14 @@ async fn mgmt_inflight(
         rep.detail = Some("the mgmt step did not hold: abandoned, not judged".to_owned());
         return rep;
     }
+    // the XO's item 4 (ii): a held put stays inside its body until the hold's event is in the audit list
+    let mut hold_seen = true;
+    if let Some(h) = &f.hold {
+        let (seen, note) = hold_until(h, client, vars, opts.step_timeout).await;
+        hold_seen = seen;
+        rep.held = Some(note);
+        rep.bytes_at_release = Some(sent.load(Ordering::SeqCst));
+    }
     let _ = resume_tx.send(());
     let end = match tokio::time::timeout(opts.step_timeout, &mut task).await {
         Ok(Ok(end)) => end,
@@ -1444,6 +1534,20 @@ async fn mgmt_inflight(
             StepResult::AsExpected,
             Some(format!("refused: {d}; reads back absent")),
         ),
+        // the XO's item 4 (iii): committed, then stopped before the answer reached the client
+        (false, 200) if exact => (
+            StepResult::AsExpected,
+            Some(format!(
+                "not acknowledged ({d}) but committed: reads back byte-exact"
+            )),
+        ),
+        (false, 200) => (
+            StepResult::Mismatch,
+            Some(format!(
+                "not acknowledged ({d}) and reads back 200 with {} bytes, not byte-exact: a partial or wrong object",
+                back.body_bytes
+            )),
+        ),
         (false, st) => (
             StepResult::Mismatch,
             Some(format!(
@@ -1451,7 +1555,207 @@ async fn mgmt_inflight(
             )),
         ),
     };
+    // a hold whose event was never seen proves nothing about the put spanning it: never a pass
+    if !hold_seen && rep.result == StepResult::AsExpected {
+        rep.result = StepResult::NotReached;
+        rep.detail = Some(format!(
+            "{}; but the hold's event was not seen, so the put was not shown to span it",
+            rep.detail.take().unwrap_or_default()
+        ));
+        // the run is then not a pass (a harness failure: the bed never showed the event)
+        r.result = StepResult::NotReached;
+        r.detail = Some(format!(
+            "{what}: {}",
+            rep.held
+                .as_deref()
+                .unwrap_or("the hold's event was not seen")
+        ));
+    }
     rep
+}
+
+/// A held put's wait (module docs, a `mgmt` step's `hold`): the node's audit list read a second apart until an event
+/// matching `h` is in it, or `h.within_ms` passed. `true` with the event's position and the wait, else `false` and
+/// why.
+async fn hold_until(
+    h: &super::InflightHold,
+    client: Option<&HttpsClient>,
+    vars: &BTreeMap<String, String>,
+    timeout: Duration,
+) -> (bool, String) {
+    let Some(client) = client else {
+        return (
+            false,
+            "no management endpoint is bound to read the audit list".to_owned(),
+        );
+    };
+    let after = match audit_after(h.after.as_deref(), vars) {
+        Ok(a) => a,
+        Err(d) => return (false, d),
+    };
+    let started = tokio::time::Instant::now();
+    let within = Duration::from_millis(h.within_ms);
+    let mut from = None;
+    loop {
+        let last = match audit_pages(client, timeout, &mut from).await {
+            Ok(items) => {
+                if let Some(p) = audit_find(&items, &h.kind, h.result.as_deref(), after) {
+                    return (
+                        true,
+                        format!(
+                            "released after {} at position {p}, {} ms after the mgmt answer",
+                            h.kind,
+                            started.elapsed().as_millis()
+                        ),
+                    );
+                }
+                format!("no {} after position {after} yet", h.kind)
+            }
+            Err(d) => d,
+        };
+        if started.elapsed() + Duration::from_secs(1) > within {
+            return (
+                false,
+                format!(
+                    "released after {} ms without the event: {last}",
+                    h.within_ms
+                ),
+            );
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// A mgmt step's `audit` scan (module docs): the whole list read once; the last position (the mark) and, with a
+/// `kind`, the matching event's position in words.
+///
+/// # Errors
+/// `NotReached` when the list cannot be read whole, `NotSent` when `after` cannot be filled, `Mismatch` when no event
+/// matches (the words name the kind and the position, never an event's content).
+async fn audit_scan(
+    scan: &super::AuditScan,
+    client: &HttpsClient,
+    vars: &BTreeMap<String, String>,
+    timeout: Duration,
+) -> Result<(u64, Option<String>), (StepResult, String)> {
+    let after = audit_after(scan.after.as_deref(), vars).map_err(|d| (StepResult::NotSent, d))?;
+    let items = audit_pages(client, timeout, &mut None)
+        .await
+        .map_err(|d| (StepResult::NotReached, d))?;
+    let mark = audit_last(&items);
+    let Some(kind) = &scan.kind else {
+        return Ok((mark, Some(format!("marked position {mark}"))));
+    };
+    match audit_find(&items, kind, scan.result.as_deref(), after) {
+        Some(p) => Ok((
+            mark,
+            Some(format!("{kind} at position {p} (after {after})")),
+        )),
+        None => Err((
+            StepResult::Mismatch,
+            format!(
+                "no {kind}{} event after position {after} in the node's {} audit events",
+                scan.result
+                    .as_deref()
+                    .map(|r| format!(" ({r})"))
+                    .unwrap_or_default(),
+                items.len()
+            ),
+        )),
+    }
+}
+
+/// An audit match's `after` filled from `vars` as a position (`0` when absent).
+///
+/// # Errors
+/// A placeholder with no value, or a filled value that is not a decimal position (the field, never the value).
+fn audit_after(after: Option<&str>, vars: &BTreeMap<String, String>) -> Result<u64, String> {
+    let Some(t) = after else { return Ok(0) };
+    let v = fill(t, |n| vars.get(n).cloned()).map_err(|e| format!("after: {e}"))?;
+    v.parse()
+        .map_err(|_| "after: the filled value is not a decimal position".to_owned())
+}
+
+/// Reads the node's audit list ([`AUDIT_PATH`]) from the page `from` names (its start when `None`) to its end,
+/// [`AUDIT_PAGE`] events a page, and leaves `from` at the last page read (the next look re-reads it, as it may have
+/// grown). Returns every item read.
+///
+/// # Errors
+/// No answer, a status other than 200, a page that is not the list view, or more than [`AUDIT_MAX_PAGES`] pages.
+async fn audit_pages(
+    client: &HttpsClient,
+    timeout: Duration,
+    from: &mut Option<String>,
+) -> Result<Vec<serde_json::Value>, String> {
+    let mut items = Vec::new();
+    let mut cursor = from.clone();
+    for _ in 0..AUDIT_MAX_PAGES {
+        let path = match &cursor {
+            None => format!("{AUDIT_PATH}?page_size={AUDIT_PAGE}"),
+            Some(c) => format!(
+                "{AUDIT_PATH}?page_size={AUDIT_PAGE}&cursor={}",
+                encode_path(c)
+            ),
+        };
+        let conn = match tokio::time::timeout(timeout, client.connect()).await {
+            Ok(Ok(c)) => c,
+            Ok(Err(d)) => return Err(format!("audit list: {d}")),
+            Err(_) => return Err(format!("audit list: no TLS session within {timeout:?}")),
+        };
+        let a =
+            match tokio::time::timeout(timeout, client.send(conn, "GET", &path, &[], None)).await {
+                Ok(Ok(a)) => a,
+                Ok(Err(d)) => return Err(format!("audit list: {d}")),
+                Err(_) => return Err(format!("audit list: no answer within {timeout:?}")),
+            };
+        if a.status != 200 {
+            return Err(format!("audit list: a page answered {}", a.status));
+        }
+        let doc: serde_json::Value = serde_json::from_slice(&a.body)
+            .map_err(|_| "audit list: a page is not JSON".to_owned())?;
+        let page = doc
+            .get("items")
+            .and_then(serde_json::Value::as_array)
+            .ok_or("audit list: a page has no items array")?;
+        items.extend(page.iter().cloned());
+        match doc.get("next_cursor").and_then(serde_json::Value::as_str) {
+            Some(next) => cursor = Some(next.to_owned()),
+            None => {
+                *from = cursor;
+                return Ok(items);
+            }
+        }
+    }
+    Err(format!(
+        "audit list: more than {AUDIT_MAX_PAGES} pages of {AUDIT_PAGE} events"
+    ))
+}
+
+/// The position of the first event in `items` of kind name `kind` (with `outcome.result` == `result` when set) whose
+/// position is above `after`.
+fn audit_find(
+    items: &[serde_json::Value],
+    kind: &str,
+    result: Option<&str>,
+    after: u64,
+) -> Option<u64> {
+    items.iter().find_map(|it| {
+        let p: u64 = it.get("position")?.as_str()?.parse().ok()?;
+        let k = it.get("kind")?.as_str()?;
+        let r = it
+            .pointer("/outcome/result")
+            .and_then(serde_json::Value::as_str);
+        (p > after && k == kind && result.is_none_or(|w| r == Some(w))).then_some(p)
+    })
+}
+
+/// The highest position in `items` (`0` when none).
+fn audit_last(items: &[serde_json::Value]) -> u64 {
+    items
+        .iter()
+        .filter_map(|it| it.get("position")?.as_str()?.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0)
 }
 
 /// The read-back `GET` of an in-flight put's key (CP-001 P2): retried, a second apart, until it answers 200 or 404,
@@ -2138,7 +2442,23 @@ async fn mgmt_step(
         return;
     }
     match check_answer(s, &q, doc.as_ref(), &r.observed_pointers) {
-        Ok(saved) => {
+        Ok(mut saved) => {
+            // CP-001 P2, the XO's item 4 (i): the audit scan, from the list's start to its end
+            if let Some(scan) = &s.audit {
+                match audit_scan(scan, client, vars, timeout).await {
+                    Ok((mark, found)) => {
+                        if let Some(m) = &scan.mark {
+                            saved.push((m.clone(), mark.to_string()));
+                        }
+                        r.detail = found;
+                    }
+                    Err((result, d)) => {
+                        r.result = result;
+                        r.detail = Some(d);
+                        return;
+                    }
+                }
+            }
             // the step held; its precondition decides whether the bed lets the run go on
             if let Some(d) = precondition_refusal(s, vars, doc.as_ref()) {
                 r.result = StepResult::PreconditionFailed;

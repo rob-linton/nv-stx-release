@@ -317,20 +317,25 @@ impl Card {
 
     /// The agent's own session check, as `ClusterVerifier` sends it (a 32-byte hash, never a token's text).
     fn resolve(&self) -> Result<DispatchResponse, SccFailure> {
-        let id = N.fetch_add(1, Ordering::Relaxed).to_be_bytes();
-        let mut request_id = vec![0x5e; 12];
-        request_id.extend_from_slice(&id);
-        self.scc.dispatch(
-            HandlerRole::Authorization,
-            &DispatchRequest {
-                request_id,
-                operation: OP_SESSION_RESOLVE.to_owned(),
-                body: vec![0x33; 32],
-                deadline_unix_ms: DEADLINE_NO_WALL_CLOCK,
-                ..DispatchRequest::default()
-            },
-        )
+        scc_resolve(&self.scc)
     }
+}
+
+/// [`Card::resolve`] through `scc`.
+fn scc_resolve(scc: &SupervisorStorageScc) -> Result<DispatchResponse, SccFailure> {
+    let id = N.fetch_add(1, Ordering::Relaxed).to_be_bytes();
+    let mut request_id = vec![0x5e; 12];
+    request_id.extend_from_slice(&id);
+    scc.dispatch(
+        HandlerRole::Authorization,
+        &DispatchRequest {
+            request_id,
+            operation: OP_SESSION_RESOLVE.to_owned(),
+            body: vec![0x33; 32],
+            deadline_unix_ms: DEADLINE_NO_WALL_CLOCK,
+            ..DispatchRequest::default()
+        },
+    )
 }
 
 /// The launch request `req` carried: a `restart` of `nv-stx-storage.service` expecting `A`, and its token as 64
@@ -1510,6 +1515,8 @@ fn p2_card() -> P2 {
     });
     c.launcher.dropins = Some(p2_dropins(&[STORAGE_UNIT]));
     c.launcher.worker_units = &nv_stx_config::helper::STORAGE_WORKER_UNITS;
+    // the backoff doubles from the 1 ms pause to a 4 ms cap (production: 1 s to RELAUNCH_BACKOFF_CAP)
+    c.launcher.relaunch.cap = Duration::from_millis(4);
     let Card {
         rt,
         journal,
@@ -1594,6 +1601,44 @@ impl P2 {
             .filter(|(_, e)| e.kind_code == nv_stx_telemetry::audit::kinds::DEP_STORAGE_RELAUNCHED)
             .collect()
     }
+
+    /// The `dep.storage.relaunched` records whose outcome is failed: each one's error code and details.
+    fn failures(&self) -> Vec<(String, nv_stx_telemetry::audit::proto::DepStorageRelaunched)> {
+        use nv_stx_telemetry::audit::proto::{audit_details::Details, audit_outcome::Outcome};
+        self.relaunched()
+            .into_iter()
+            .filter_map(|(_, e)| {
+                let Some(Outcome::Failed(f)) = e.outcome.as_ref().and_then(|o| o.outcome.clone())
+                else {
+                    return None;
+                };
+                let Some(Details::DepStorageRelaunched(m)) =
+                    e.details.as_ref().and_then(|d| d.details.clone())
+                else {
+                    panic!("a relaunch record without its details: {e:?}");
+                };
+                assert_eq!(e.action, ACTION_STORAGE_RELAUNCH);
+                Some((f.error_code, m))
+            })
+            .collect()
+    }
+
+    /// The token of the launch request at `i` (a storage restart).
+    fn token_at(&self, i: usize) -> String {
+        launch_token(&self.requests()[i])
+    }
+}
+
+/// The helper's answers for one launch whose restart is refused twice (the first send and its retry), each after the
+/// drop-in and both worker units executed; the refusal names `code`.
+fn p2_refused_launch(code: &str) -> Vec<Answered> {
+    let refused = Answered::Refused(Some(code.to_owned()), "refused by the test".into());
+    let mut v = Vec::new();
+    for _ in 0..2 {
+        v.extend([Answered::Executed, Answered::Executed, Answered::Executed]);
+        v.push(refused.clone());
+    }
+    v
 }
 
 /// A storage document with `values` (canonical JSON text) and, when `kms`, a kms entry first.
@@ -1851,4 +1896,339 @@ fn p2_xo2_a_saved_document_without_webhook_egress_relaunches_storage_without_it(
         std::fs::read_link(p.dir.join(nv_stx_runtime::effective_file::CURRENT)).unwrap(),
         PathBuf::from("effective-2.json")
     );
+}
+
+// q134 self-recovery and the XO's rulings on the pilot review (23 Nov 2026): MAJOR (a) the token is kept through the
+// steps before the restart, a failed restart is owed and backed off, and a run of failures is audited once; MAJOR (c)
+// an apply before the attach relaunches once after it; (b) a document with no storage entry relaunches nothing.
+
+/// XO MAJOR (a), the backoff alone (module doc, "Retry"): the waits double from the pause to the cap and stay there,
+/// the ticker's look is not due before the wait has passed, and the failure record is owed exactly once per run of
+/// failures, when they first reach the bound. A reset (a held token, a later apply, the agent's start) starts a new run
+/// that is due at once and owes its own record. PRESERVE: production's pause and cap.
+#[test]
+fn p2_xo_a_the_backoff_doubles_to_the_cap_and_owes_one_record_per_run() {
+    let d = Relaunch::default();
+    assert_eq!(
+        (d.pause, d.cap),
+        (
+            crate::mgmt::unit_requests::RETRY_PAUSE,
+            RELAUNCH_BACKOFF_CAP
+        )
+    );
+    assert_eq!(RELAUNCH_BACKOFF_CAP, Duration::from_secs(300));
+    assert_eq!(RELAUNCH_FAILURES_AUDITED, 5);
+    let mut r = Relaunch::with_pause(Duration::from_secs(10));
+    r.cap = Duration::from_secs(40);
+    let t0 = Instant::now();
+    assert!(r.due(t0), "nothing failed yet, but the look is not due");
+    let mut waits = Vec::new();
+    let mut owed_at = Vec::new();
+    for i in 1..=8u32 {
+        let now = t0 + Duration::from_secs(1000 * u64::from(i));
+        if r.failed(now) {
+            owed_at.push(i);
+        }
+        let (n, wait, _) = r.backoff();
+        assert_eq!(n, i);
+        waits.push(wait.as_secs());
+        assert!(!r.due(now));
+        assert!(!r.due(now + wait - Duration::from_millis(1)));
+        assert!(r.due(now + wait));
+    }
+    assert_eq!(waits, [10, 20, 40, 40, 40, 40, 40, 40]);
+    assert_eq!(owed_at, [RELAUNCH_FAILURES_AUDITED]);
+    assert!(r.backoff().2);
+    r.reset();
+    assert_eq!(r.backoff(), (0, Duration::ZERO, false));
+    assert!(r.due(t0));
+    let again: Vec<bool> = (0..RELAUNCH_FAILURES_AUDITED + 2)
+        .map(|_| r.failed(t0))
+        .collect();
+    assert_eq!(
+        again.iter().filter(|b| **b).count(),
+        1,
+        "a new run owes one record: {again:?}"
+    );
+}
+
+/// XO MAJOR (a) DENY then ALLOW: an apply's relaunch whose restart the helper refuses (sent twice) holds no token and
+/// is owed; each further look of the ticker that is refused again stays owed with the backoff doubling to the cap and
+/// staying there (looks 2..=7); the run is audited exactly once, at the fifth, as `dep.storage.relaunched` with
+/// outcome failed and the helper's own DEP code (reason 2, one generation, no digest). The first look the helper
+/// executes relaunches storage on the applied values, holds the token, clears the debt and resets the count; no second
+/// failure record follows.
+#[test]
+fn p2_xo_a_refused_restarts_are_owed_backed_off_audited_once_and_cleared_by_the_first_success() {
+    const CODE: &str = "DEP_MODE_EPOCH_STALE";
+    let mut p = p2_card();
+    p.apply(&p2_doc(Some(P2_ONE), false));
+    assert_eq!(p.start(), AtStart::Launch(Launched::Held));
+    *p.helper.answers.lock().unwrap() = p2_refused_launch(CODE).into();
+    p.apply(&p2_doc(Some(P2_TWO), false));
+    p.settle();
+    assert!(!p.scc.holds_launch());
+    assert!(p.launcher.launch_is_owed(), "a refused restart is not owed");
+    assert_eq!(
+        p.launcher.relaunch.backoff(),
+        (1, Duration::from_millis(1), false)
+    );
+    for i in 2..=7u32 {
+        *p.helper.answers.lock().unwrap() = p2_refused_launch(CODE).into();
+        let n = p.requests().len();
+        assert!(
+            matches!(
+                p.launcher.relaunch_owed(),
+                Some(AtStart::Launch(Launched::NotHeld(_)))
+            ),
+            "look {i}"
+        );
+        assert_eq!(
+            unit_ops(&p.requests()[n..]),
+            [UnitOp::Restart, UnitOp::Restart],
+            "look {i}"
+        );
+        let (failures, wait, audited) = p.launcher.relaunch.backoff();
+        assert_eq!(failures, i);
+        assert_eq!(
+            wait,
+            Duration::from_millis(1 << (i - 1)).min(Duration::from_millis(4)),
+            "look {i}"
+        );
+        assert_eq!(audited, i >= RELAUNCH_FAILURES_AUDITED, "look {i}");
+        assert!(
+            p.launcher.launch_is_owed(),
+            "look {i}: the debt was dropped"
+        );
+        assert!(!p.scc.holds_launch());
+        assert_eq!(
+            p.failures().len(),
+            usize::from(i >= RELAUNCH_FAILURES_AUDITED),
+            "look {i}"
+        );
+    }
+    let failures = p.failures();
+    let (code, m) = &failures[0];
+    assert_eq!(code, CODE);
+    assert_eq!(
+        (m.reason, m.from_generation, m.to_generation),
+        (REASON_LAUNCH_FAILING, 2, 2)
+    );
+    assert!(m.values_sha256.is_empty());
+    // the first success: relaunched on the applied values, the token held, nothing owed, the count reset
+    let n = p.requests().len();
+    assert_eq!(
+        p.launcher.relaunch_owed(),
+        Some(AtStart::Launch(Launched::Held))
+    );
+    assert_eq!(p2_kinds(&p.requests()[n..]), P2_LAUNCH);
+    assert!(p.scc.holds_launch());
+    assert!(!p.launcher.launch_is_owed());
+    assert_eq!(p.launcher.relaunch.backoff(), (0, Duration::ZERO, false));
+    assert_eq!(p.current().1["marker"], "/srv/p2/marker-two");
+    assert_eq!(p.failures().len(), 1, "a second failure record");
+    assert_eq!(p.launcher.relaunch_owed(), None);
+}
+
+/// XO MAJOR (a), the ticker's own thread: an owed launch whose backoff has not passed is not looked at (no request in
+/// 100 ms of 5 ms ticks: never a tight loop); a reset (as a later apply does) makes it due and the ticker relaunches.
+#[test]
+fn p2_xo_a_the_ticker_waits_out_the_backoff_and_retries_after_a_reset() {
+    let Card {
+        rt: _rt,
+        helper,
+        scc,
+        mut launcher,
+        ..
+    } = card(Ok(A));
+    launcher.relaunch.cap = Duration::from_secs(3600);
+    let l = Arc::new(launcher);
+    assert_eq!(l.start(), AtStart::Launch(Launched::Held));
+    *helper.answers.lock().unwrap() = vec![Answered::NoResult("no result".into())].into();
+    assert!(matches!(
+        l.launch_retrying(ADOPTED_SEQ, A),
+        Launched::NotHeld(_)
+    ));
+    assert!(l.launch_is_owed());
+    // a long run of failures: the next look is minutes away
+    for _ in 0..19 {
+        let _ = l.relaunch.failed(Instant::now());
+    }
+    assert!(l.relaunch.backoff().1 >= Duration::from_secs(500));
+    let n = helper.seen.lock().unwrap().len();
+    l.start_relaunches(Duration::from_millis(5));
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        helper.seen.lock().unwrap().len(),
+        n,
+        "the ticker looked before the backoff passed"
+    );
+    assert!(l.launch_is_owed());
+    assert!(!scc.holds_launch());
+    l.relaunch.reset();
+    let deadline = Instant::now() + BOUND;
+    while !scc.holds_launch() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(scc.holds_launch(), "the ticker did not relaunch once due");
+    assert!(!l.launch_is_owed());
+}
+
+/// XO MAJOR (a) DENY: with storage running under its token T, an apply's relaunch whose preset drop-in, either worker
+/// unit start, or configuration install fails restarts nothing, owes nothing and keeps T and its copy: the cluster
+/// session check still reaches the stand-in answering T (requests still served), and `current.json` stays on the
+/// running generation. ALLOW: once the step succeeds, the relaunch runs (generation 2, the token renewed).
+#[test]
+fn p2_xo_a_a_failed_step_before_the_restart_keeps_the_token_and_storage_serves() {
+    let refused = || {
+        Answered::Refused(
+            Some("DEP_HELPER_REFUSED".into()),
+            "refused by the test".into(),
+        )
+    };
+    for (case, answers, install_fails) in [
+        ("drop-in", vec![refused()], false),
+        ("worker slots", vec![Answered::Executed, refused()], false),
+        (
+            "worker ctl socket",
+            vec![Answered::Executed, Answered::Executed, refused()],
+            false,
+        ),
+        ("configuration install", vec![], true),
+    ] {
+        let mut p = p2_card();
+        p.apply(&p2_doc(Some(P2_ONE), false));
+        assert_eq!(p.start(), AtStart::Launch(Launched::Held));
+        let t = p.token_at(3);
+        let copy = read_copy(&p._rt.0, launch_copy::STORAGE);
+        let s = serve(listen(&p._rt.0), wire(&t), 1);
+        let before = p.requests().len();
+        *p.helper.answers.lock().unwrap() = answers.clone().into();
+        // the install refuses: generation 2 already exists with other bytes (immutable generations, SEAM-19 §3.10)
+        let squatter = p
+            .dir
+            .join(nv_stx_runtime::effective_file::generation_file(2));
+        if install_fails {
+            std::fs::write(&squatter, b"not this generation").unwrap();
+        }
+        p.apply(&p2_doc(Some(P2_TWO), false));
+        p.settle();
+        // and the relaunch's own outcome, the same step failing again
+        *p.helper.answers.lock().unwrap() = answers.into();
+        assert!(
+            matches!(p.launcher.relaunch_for_config(), ConfigRelaunched::Kept(_)),
+            "{case}"
+        );
+        assert!(
+            unit_ops(&p.requests()[before..]).is_empty(),
+            "{case}: storage was restarted"
+        );
+        assert!(p.scc.holds_launch(), "{case}: the token was released");
+        assert!(!p.launcher.launch_is_owed(), "{case}");
+        assert_eq!(read_copy(&p._rt.0, launch_copy::STORAGE), copy, "{case}");
+        assert_eq!(
+            scc_resolve(&p.scc).map(|a| a.status).ok(),
+            Some(200),
+            "{case}: storage no longer serves"
+        );
+        assert_eq!(
+            p.current(),
+            (1, serde_json::json!({"marker": "/srv/p2/marker-one"})),
+            "{case}"
+        );
+        assert!(p.relaunched().is_empty(), "{case}");
+        // ALLOW: the step succeeds, the relaunch runs
+        if install_fails {
+            std::fs::remove_file(&squatter).unwrap();
+        }
+        assert!(
+            matches!(
+                p.launcher.relaunch_for_config(),
+                ConfigRelaunched::Relaunched { from: 1, to: 2, .. }
+            ),
+            "{case}"
+        );
+        assert!(p.scc.holds_launch());
+        assert_ne!(p.token_at(p.requests().len() - 1), t, "{case}");
+        drop(p);
+        let (_, conns) = s.join().unwrap();
+        assert_eq!(conns.len(), 1, "{case}");
+        assert_eq!(conns[0].dispatched.len(), 1, "{case}");
+    }
+}
+
+/// XO MAJOR (c): an apply that lands between the agent's start (storage launched on the first values) and the attach
+/// told no one; the attach compares the values the running launch was given (its `current.json`, read back) with the
+/// applied document's and asks for exactly one relaunch, on the new values. PRESERVE: an attach with nothing landed
+/// in between (a second attach, and a plain start) asks for nothing.
+#[test]
+fn p2_xo_c_an_apply_between_the_start_and_the_attach_relaunches_once_after_the_attach() {
+    let mut p = p2_card();
+    p.apply(&p2_doc(Some(P2_ONE), false));
+    assert_eq!(p.launcher.start(), AtStart::Launch(Launched::Held));
+    // the apply lands before the attach: no relauncher yet
+    p.apply(&p2_doc(Some(P2_TWO), false));
+    p.settle();
+    assert_eq!(p.requests().len(), 4);
+    assert!(p.launcher.attach_relauncher());
+    p.settle();
+    assert_eq!(unit_ops(&p.requests()[4..]), [UnitOp::Restart]);
+    assert_eq!(
+        p.current(),
+        (2, serde_json::json!({"marker": "/srv/p2/marker-two"}))
+    );
+    assert_eq!(p.relaunched().len(), 1);
+    // nothing new: nothing asked
+    let n = p.requests().len();
+    assert!(!p.launcher.attach_relauncher());
+    p.settle();
+    assert_eq!(p.requests().len(), n);
+    let mut q = p2_card();
+    q.apply(&p2_doc(Some(P2_ONE), false));
+    assert_eq!(q.start(), AtStart::Launch(Launched::Held));
+    q.settle();
+    assert_eq!(
+        q.requests().len(),
+        4,
+        "a plain start relaunched at the attach"
+    );
+    assert!(q.relaunched().is_empty());
+}
+
+/// XO (b) DENY: with storage running, an apply that removes storage's entry (kms's stays) relaunches nothing and
+/// journals no `dep.storage.relaunched` record; storage keeps its token and the `current.json` it runs on (left as it
+/// is, by design). The launch path's own guard: a relaunch on apply that finds no entry at install time restarts
+/// nothing and keeps the token. ALLOW: putting an entry back relaunches on it.
+#[test]
+fn p2_xo_b_an_apply_without_a_storage_entry_relaunches_nothing() {
+    let mut p = p2_card();
+    p.apply(&p2_doc(Some(P2_ONE), false));
+    assert_eq!(p.start(), AtStart::Launch(Launched::Held));
+    let before = p.requests().len();
+    p.apply(&p2_doc(None, true));
+    p.settle();
+    assert_eq!(p.requests().len(), before, "{:?}", p2_kinds(&p.requests()));
+    assert!(p.relaunched().is_empty());
+    assert!(p.scc.holds_launch());
+    assert_eq!(
+        p.current(),
+        (1, serde_json::json!({"marker": "/srv/p2/marker-one"}))
+    );
+    assert_eq!(p.launcher.relaunch_for_config(), ConfigRelaunched::NoEntry);
+    assert_eq!(p.requests().len(), before);
+    assert!(matches!(
+        p.launcher
+            .launch_retrying_for(ADOPTED_SEQ, A, Purpose::Config),
+        Launched::NotHeld(_)
+    ));
+    assert!(unit_ops(&p.requests()[before..]).is_empty());
+    assert!(p.scc.holds_launch());
+    assert!(!p.launcher.launch_is_owed());
+    assert!(p.relaunched().is_empty());
+    // ALLOW
+    p.apply(&p2_doc(Some(P2_TWO), false));
+    p.settle();
+    assert_eq!(unit_ops(&p.requests()[before..]), [UnitOp::Restart]);
+    assert_eq!(p.current().0, 2);
+    assert_eq!(p.relaunched().len(), 1);
 }

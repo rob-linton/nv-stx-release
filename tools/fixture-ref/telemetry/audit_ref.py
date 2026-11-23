@@ -644,12 +644,15 @@ def validate_member(name, m):
         need(len(m.get("sha256", b"")) == 32, "details.sha256")
         need(1 <= m.get("content_len", 0) <= 65536, "details.content_len")
     elif name == "dep_storage_relaunched":
-        # CP-001 / S4.23 T2 (b) P2: the reason (1 config_applied), the effective generations (to never below from) and
-        # the new storage values' 32-byte digest, empty when the document has no storage entry; never a value
+        # CP-001 / S4.23 T2 (b) P2: the reason (1 config_applied, 2 launch_failing), the effective generations (to never
+        # below from; equal for 2) and the new storage values' 32-byte digest, empty when not read back and always for
+        # 2; never a value
         common_ok(m.get("common"))
-        need(m.get("reason", 0) == 1, "details.reason")
-        need(m.get("to_generation", 0) >= m.get("from_generation", 0), "details.to_generation")
-        need(len(m.get("values_sha256", b"")) in (0, 32), "details.values_sha256")
+        failing = m.get("reason", 0) == 2
+        need(m.get("reason", 0) in (1, 2), "details.reason")
+        fg, tg = m.get("from_generation", 0), m.get("to_generation", 0)
+        need(tg == fg if failing else tg >= fg, "details.to_generation")
+        need(len(m.get("values_sha256", b"")) in ((0,) if failing else (0, 32)), "details.values_sha256")
     elif name == "dev_os_action_reconciled":
         # S2.12 (SEAM-17 §3.18.7): the session, the action, the command, its exit and the 0x0043 body's digest and length
         common_ok(m.get("common"))
@@ -3182,8 +3185,9 @@ def goldens():
     ev["details"]["dep_storage_webhook_file_installed"].update(kind=2, content_len=1234)
     g["dep-storage-webhook-file-installed-anchor"] = ev
     # CP-001 / S4.23 T2 (b) P2: the agent itself (the system agent, no request) relaunched storage after an applied
-    # document changed its values: effective generation 3 to 4 and the new values' digest; then a document with no
-    # storage entry, whose relaunch keeps generation 4 and names no digest
+    # document changed its values: effective generation 3 to 4 and the new values' digest; then (reason 2, q134
+    # self-recovery) the one record of a launch that keeps failing: outcome failed with the DEP code, generation 4 as
+    # both, no digest
     ev = base(200, K_STORAGE_RELAUNCHED)
     ev.update(source=agent, actor={"system": {"service": "agent"}}, action=AGENT_STORAGE_RELAUNCH,
               request_id=b"", claim_class=3,
@@ -3193,10 +3197,11 @@ def goldens():
         "values_sha256": bytes(range(0x40, 0x60))}}
     g["kind-dep-storage-relaunched"] = ev
     ev = _copy(g["kind-dep-storage-relaunched"])
-    ev.update(event_id=eid(201), occurred_unix_ns=T0 + 201)
-    ev["details"]["dep_storage_relaunched"].update(from_generation=4)
+    ev.update(event_id=eid(201), occurred_unix_ns=T0 + 201,
+              outcome={"failed": {"error_code": "DEP_HELPER_REFUSED"}})
+    ev["details"]["dep_storage_relaunched"].update(reason=2, from_generation=4)
     ev["details"]["dep_storage_relaunched"].pop("values_sha256")
-    g["dep-storage-relaunched-no-entry"] = ev
+    g["dep-storage-relaunched-failing"] = ev
     # WP-D1-01 C3 (R-C3-8): the card applied a console's con.delegation.update (the system agent, action 10, the binding
     # as the target); the approval {observe, dev} meets a ceiling without dev, so the effective set is {observe}
     ev = base(46, K_CON_DELEGATION_UPDATED)
@@ -3950,12 +3955,17 @@ def refusals(g):
            lambda e: e["details"][rm].pop("common"))
     mutate("refuse-storage-relaunched-reason-0", rl, "Invalid(details.reason)",
            lambda e: e["details"][rm].pop("reason"))
-    mutate("refuse-storage-relaunched-reason-2", rl, "Invalid(details.reason)",
-           lambda e: e["details"][rm].update(reason=2))
+    mutate("refuse-storage-relaunched-reason-3", rl, "Invalid(details.reason)",
+           lambda e: e["details"][rm].update(reason=3))
     mutate("refuse-storage-relaunched-generation-back", rl, "Invalid(details.to_generation)",
            lambda e: e["details"][rm].update(from_generation=5))
     mutate("refuse-storage-relaunched-sha-31", rl, "Invalid(details.values_sha256)",
            lambda e: e["details"][rm].update(values_sha256=bytes(31)))
+    # a failing launch (reason 2) installed nothing: one generation, no digest
+    mutate("refuse-storage-relaunched-failing-moved", "dep-storage-relaunched-failing", "Invalid(details.to_generation)",
+           lambda e: e["details"][rm].update(to_generation=5))
+    mutate("refuse-storage-relaunched-failing-sha", "dep-storage-relaunched-failing", "Invalid(details.values_sha256)",
+           lambda e: e["details"][rm].update(values_sha256=bytes(32)))
     # the revoke writer: ExtInstallationRevoked's installation, digest, prior state (active only) and floor (>= 1)
     irv, irw = "kind-ext-installation-revoked", "ext_installation_revoked"
     mutate("refuse-installation-revoked-id-zero", irv, "Invalid(details.installation_id)",

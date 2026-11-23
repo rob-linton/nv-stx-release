@@ -1511,16 +1511,22 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 "details.content_len",
             )
         }
-        // CP-001 / S4.23 T2 (b) P2: the reason, the effective generations and the new values' digest, never a value
+        // CP-001 / S4.23 T2 (b) P2: the reason, the effective generations and the new values' digest, never a value; a
+        // failing launch (reason 2) installed nothing new, so it names one generation and no digest
         Details::DepStorageRelaunched(m) => {
             common_ok(m.common.as_ref())?;
-            ensure(m.reason == 1, "details.reason")?;
+            ensure(matches!(m.reason, 1 | 2), "details.reason")?;
+            let failing = m.reason == 2;
             ensure(
-                m.to_generation >= m.from_generation,
+                if failing {
+                    m.to_generation == m.from_generation
+                } else {
+                    m.to_generation >= m.from_generation
+                },
                 "details.to_generation",
             )?;
             ensure(
-                m.values_sha256.is_empty() || m.values_sha256.len() == 32,
+                m.values_sha256.is_empty() || (!failing && m.values_sha256.len() == 32),
                 "details.values_sha256",
             )
         }

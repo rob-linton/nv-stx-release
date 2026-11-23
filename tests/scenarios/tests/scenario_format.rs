@@ -1203,12 +1203,169 @@ fn p2_the_relaunch_on_apply_scenario_parses_with_a_mgmt_inflight_put() {
     );
     // no fault step: the relaunch is the apply's own
     assert!(sc.steps.iter().all(|s| s.op != Op::Fault));
+    // the XO's item 4 (ii): the put is held until the relaunch's audit event, after the mark taken before the apply
+    let h = f.hold.as_ref().unwrap();
+    assert_eq!(
+        (
+            h.kind.as_str(),
+            h.result.as_deref(),
+            h.after.as_deref(),
+            h.within_ms
+        ),
+        (
+            "dep.storage.relaunched",
+            Some("succeeded"),
+            Some("{audit_before_apply}"),
+            180_000
+        )
+    );
+    // (i): the mark before each apply, and the proof after each, in that order around it
+    let audits: Vec<_> = sc
+        .steps
+        .iter()
+        .filter_map(|s| {
+            let a = s.audit.as_ref()?;
+            Some((
+                s.id.as_deref().unwrap(),
+                a.mark.as_deref(),
+                a.kind.as_deref(),
+                a.after.as_deref(),
+            ))
+        })
+        .collect();
+    assert_eq!(
+        audits,
+        [
+            ("audit-before-apply", Some("audit_before_apply"), None, None),
+            (
+                "relaunched",
+                None,
+                Some("dep.storage.relaunched"),
+                Some("{audit_before_apply}")
+            ),
+            (
+                "audit-before-restore",
+                Some("audit_before_restore"),
+                None,
+                None
+            ),
+            (
+                "relaunched-on-restore",
+                None,
+                Some("dep.storage.relaunched"),
+                Some("{audit_before_restore}")
+            ),
+        ]
+    );
+    let at = |id: &str| {
+        sc.steps
+            .iter()
+            .position(|s| s.id.as_deref() == Some(id))
+            .unwrap()
+    };
+    assert!(
+        at("audit-before-apply") < at("apply-mid-put") && at("apply-mid-put") < at("relaunched")
+    );
+    assert!(
+        at("audit-before-restore") < at("apply-restore")
+            && at("apply-restore") < at("relaunched-on-restore")
+    );
+}
+
+/// The XO's item 4: the `audit` scan and the in-flight `hold` rules. DENY each misuse; the fixture itself parses (the
+/// test above).
+#[test]
+fn p2_xo_audit_scan_and_hold_rules_are_enforced() {
+    let t = std::fs::read_to_string(RELAUNCH).unwrap();
+    let mark = r#"audit  = { mark = "audit_before_apply" }"#;
+    let proof = r#"audit  = { kind = "dep.storage.relaunched", result = "succeeded", after = "{audit_before_apply}" }"#;
+    let hold = r#"hold = { kind = "dep.storage.relaunched", result = "succeeded", after = "{audit_before_apply}", within_ms = 180000 }"#;
+    for x in [mark, proof, hold] {
+        assert!(t.contains(x), "fixture drift: {x}");
+    }
+    for (from, to, why) in [
+        (
+            mark,
+            "audit  = {}",
+            "`audit` needs a `mark`, a `kind` or both",
+        ),
+        (
+            mark,
+            r#"audit  = { mark = "Bad" }"#,
+            "audit mark `Bad` is not a placeholder name",
+        ),
+        (
+            mark,
+            r#"audit  = { mark = "m", result = "succeeded" }"#,
+            "audit `result` and `after` qualify a `kind`",
+        ),
+        (
+            proof,
+            r#"audit  = { kind = "Dep.Storage", after = "{audit_before_apply}" }"#,
+            "audit kind `Dep.Storage` is not an audit kind name",
+        ),
+        (
+            proof,
+            r#"audit  = { kind = "dep.storage.relaunched", result = "fine" }"#,
+            "audit result `fine` is not one of",
+        ),
+        (
+            proof,
+            r#"audit  = { kind = "dep.storage.relaunched", after = "{Bad}" }"#,
+            "audit after:",
+        ),
+        (
+            hold,
+            r#"hold = { kind = "dep.storage.relaunched", within_ms = 0 }"#,
+            "inflight hold within_ms 0 is not 1..=600000",
+        ),
+        (
+            hold,
+            r#"hold = { kind = "dep.storage.relaunched", within_ms = 600001 }"#,
+            "inflight hold within_ms 600001 is not 1..=600000",
+        ),
+        (
+            hold,
+            r#"hold = { kind = "x y", within_ms = 1 }"#,
+            "inflight hold kind `x y` is not an audit kind name",
+        ),
+    ] {
+        refused(&t.replacen(from, to, 1), why);
+    }
+    // the scan reads exactly GET /v1/system/audit, expecting 200
+    let mark_step = "id     = \"audit-before-apply\"\nop     = \"mgmt\"\nmethod = \"GET\"\npath   = \"/v1/system/audit\"\nexpect = { status = 200 }";
+    assert!(t.contains(mark_step), "fixture drift: the mark step");
+    for (to, why) in [
+        (
+            mark_step.replace("/v1/system/audit", "/v1/system/audit?page_size=1"),
+            "`audit` scans `GET /v1/system/audit` only",
+        ),
+        (
+            mark_step.replace("method = \"GET\"", "method = \"POST\""),
+            "`audit` scans `GET /v1/system/audit` only",
+        ),
+        (
+            mark_step.replace("status = 200", "status = 404"),
+            "an `audit` step expects status 200",
+        ),
+    ] {
+        refused(&t.replacen(mark_step, &to, 1), why);
+    }
+    // `audit` on a non-mgmt step
+    refused(
+        &t.replacen(
+            "id     = \"get-control\"\n",
+            "id     = \"get-control\"\naudit = { mark = \"m\" }\n",
+            1,
+        ),
+        "`audit` is for mgmt steps only, not get",
+    );
 }
 
 #[test]
 fn p2_mgmt_inflight_rules_are_enforced() {
     let t = std::fs::read_to_string(RELAUNCH).unwrap();
-    let put = r#"inflight        = { op = "put", key = "scenarios/io/storage-relaunch-on-config-apply/inflight", size = 268435456, fire_after_bytes = 33554432 }"#;
+    let put = r#"inflight        = { op = "put", key = "scenarios/io/storage-relaunch-on-config-apply/inflight", size = 268435456, fire_after_bytes = 33554432, hold = { kind = "dep.storage.relaunched", result = "succeeded", after = "{audit_before_apply}", within_ms = 180000 } }"#;
     assert!(t.contains(put), "fixture drift");
     refused(
         &t.replacen(

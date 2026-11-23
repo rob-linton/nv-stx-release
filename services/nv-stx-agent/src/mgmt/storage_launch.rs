@@ -29,11 +29,14 @@
 //!   SCC answers 503, as before this slice.
 //! - **Release.** A launch's `expected_release` is the standing `active` record's artifact and its `journal_seq` that
 //!   record's seq; the helper reads the record, the link and the generation itself and refuses any mismatch.
-//! - **Token per launch.** Every launch first releases the token held, then draws a fresh [`InstanceToken`] from the OS
-//!   CSPRNG and sends its unit-environment form in a `UnitControl` `restart` of `nv-stx-storage.service` (a restart
-//!   also starts a stopped unit, and never leaves a process launched with an older token beside the new one; the
-//!   helper replaces the token file, nv-stx3's ruling (c)). The token is held ([`SupervisorStorageScc::hold`]) only
-//!   after the helper's result says `executed`; a refusal or no result holds none.
+//! - **Token per launch.** Every launch draws a fresh [`InstanceToken`] from the OS CSPRNG and sends its
+//!   unit-environment form in a `UnitControl` `restart` of `nv-stx-storage.service` (a restart also starts a stopped
+//!   unit, and never leaves a process launched with an older token beside the new one; the helper replaces the token
+//!   file, nv-stx3's ruling (c)). The token held before is released only immediately before that restart is submitted
+//!   (q134, self-recovery, XO MAJOR (a) of 23 Nov 2026): a step before it that fails (the configuration, the drop-in, a
+//!   worker unit, the token, the request) leaves the running storage serving under its token, with its copy. The new
+//!   token is held ([`SupervisorStorageScc::hold`]) only after the helper's result says `executed`; a refused restart or
+//!   no result holds none.
 //! - **Adopted at the agent's start, never restarted** (SEAM-19 §3.11 step 8; ruling R14). Each launch writes the
 //!   agent's own copy of its token and release (`super::launch_copy`) before its request is queued, and removes it
 //!   after a launch that did not run or whose outcome is unknown, and before an activation's stop. A token is read back
@@ -55,19 +58,25 @@
 //!   storage upgrade (SEAM-19 §3.19 Drain/Resume) is out of scope.
 //! - **Retry** ([`StorageLauncher::launch_retrying`]): a launch the helper refused is sent once more under a fresh
 //!   `request_id` after a pause, as `super::unit_requests::run` does (the result does not say whether a refusal was
-//!   transient). A launch with no helper result sets `launch_owed`; the relaunch ticker
-//!   ([`StorageLauncher::start_relaunches`], modelled on `ProviderSet::start_restarts`) then re-runs the start's
-//!   reconciliation and launch ([`StorageLauncher::relaunch_owed`]) until the storage SCC holds a token. It never
-//!   restarts a storage whose token is held.
-//! - **Before every launch** (CP-001 / S4.23 T2 (b) P2; XO rulings, 23 Nov 2026), after the configuration is written
-//!   and before the token is drawn, in this order, each bound to the same `active` record and each only after the one
+//!   transient). A launch whose restart is still refused, or with no helper result (for its restart or a step before
+//!   it), is owed to the relaunch ticker ([`StorageLauncher::start_relaunches`], modelled on
+//!   `ProviderSet::start_restarts`), which re-runs the start's reconciliation and launch
+//!   ([`StorageLauncher::relaunch_owed`]) until the storage SCC holds a token. It never restarts a storage whose token is
+//!   held. The ticker backs off (q134 self-recovery, XO MAJOR (a)): after each consecutive failed launch the next look
+//!   waits the pause, then twice the wait before, up to [`RELAUNCH_BACKOFF_CAP`], and keeps retrying at the cap for as
+//!   long as it fails, never in a tight loop. When the consecutive failures first reach [`RELAUNCH_FAILURES_AUDITED`],
+//!   one `dep.storage.relaunched` record with outcome `failed` and the DEP code (reason 2) is journalled. A held token
+//!   (the first success), a later apply and the agent's start reset the count, the wait and the record.
+//! - **Before every launch** (CP-001 / S4.23 T2 (b) P2; XO rulings, 23 Nov 2026), before the configuration is written
+//!   and the token is drawn, in this order, each bound to the same `active` record and each only after the one
 //!   before it executed: (a) the helper's `install_unit` of the admitted preset's `nv-stx-storage.service` row
 //!   (`super::unit_requests::role_preset_request`, S4.27 PR-2's kms and lb step); a preset with no storage row
 //!   (`DEP_PRESET_UNFIT`) or a refusal launches nothing (management stays up); (b) a `UnitControl` `start` of each of
 //!   the release's worker plumbing units ([`StorageLauncher::worker_units`], `nv-stx-worker-slots.service` then
 //!   `nv-stx-worker-ctl-storage.socket`, installed not enabled by the release's `InstallRelease`; an active unit is
-//!   systemd's no-op); a refusal launches nothing. Only then the storage restart. A helper with no result for (a) or
-//!   (b) owes the launch to the ticker, as a launch with no result does.
+//!   systemd's no-op); a refusal launches nothing. Only then the configuration (so a refused step never moves
+//!   `current.json` ahead of the running storage) and the storage restart. A helper with no result for (a) or (b) owes
+//!   the launch to the ticker, as a launch with no result does.
 //! - **Relaunch on apply** (CP-001 / S4.23 T2 (b) P2; q134: one user step, no operator restart). Once the start has
 //!   returned, [`StorageLauncher::run_at_start`] attaches the launcher (weakly) to the desired-configuration store
 //!   (`super::desired_config::DesiredConfigHost::set_storage_relauncher`). An apply whose committed document changed
@@ -82,7 +91,11 @@
 //!   `effective-<gen>.json` and `current.json`, the steps above, a fresh token and the restart), and after an executed
 //!   restart journals one `dep.storage.relaunched` record (kind 0x000A000F, action 163 `agent.storage.relaunch`; the
 //!   reason, the old and new effective generation and the SHA-256 of the installed values read back from the new
-//!   file: digests only, never a value).
+//!   file: digests only, never a value). An applied document with no storage entry (XO (b)) relaunches nothing and
+//!   journals no record: storage keeps the `current.json` it runs on, by design, and the case is logged. A step before
+//!   the restart that fails keeps the running storage and its token (above). At the attach (XO MAJOR (c)), the digest of
+//!   the values storage's current launch was given (its `current.json`, read back) is compared with the applied
+//!   document's: an apply that landed between the start and the attach asks for one relaunch.
 //!
 //! The token is never logged and never journalled: it reaches only the helper's queue file (root and the agent only,
 //! SEAM-19 §3.6) and the SCC's memory. Logging is `tracing::` only.
@@ -91,7 +104,7 @@ use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nv_stx_config::helper::{ActivationTarget, HelperAction, HelperRequest, LaunchToken, UnitOp};
 use nv_stx_config::instance_token::InstanceToken;
@@ -122,20 +135,42 @@ pub(crate) static STORAGE: RoleSpec = RoleSpec {
 
 /// How often the relaunch ticker ([`StorageLauncher::start_relaunches`]) looks for an owed launch.
 pub(crate) const RELAUNCH_TICK: Duration = Duration::from_secs(15);
+/// The longest wait between two looks of the ticker at a launch that keeps failing (module doc, "Retry"): the backoff
+/// doubles from the pause up to this, then stays here for as long as the launch fails.
+pub(crate) const RELAUNCH_BACKOFF_CAP: Duration = Duration::from_secs(300);
+/// The consecutive failed launches at which the one `dep.storage.relaunched` record with outcome `failed` is
+/// journalled (module doc, "Retry").
+pub(crate) const RELAUNCH_FAILURES_AUDITED: u32 = 5;
 
 /// The launcher's retry state (module doc, "Retry"); the lb launcher's too (`super::lb_launch`, S4.22). The storage
-/// launcher also keeps its relaunch-on-apply queue here (module doc, "Relaunch on apply").
+/// launcher also keeps its relaunch-on-apply queue and its backoff here (module doc, "Relaunch on apply").
 pub(crate) struct Relaunch {
-    /// A launch had no helper result: the ticker owes a relaunch.
+    /// A launch had no helper result, or its restart was refused: the ticker owes a relaunch.
     pub(crate) owed: AtomicBool,
     /// Held by the start, an admission and a ticker run, so their helper requests and journal writes never interleave.
     pub(crate) op: Mutex<()>,
-    /// The pause before a refused launch is sent once more.
+    /// The pause before a refused launch is sent once more, and the ticker's first backoff.
     pub(crate) pause: Duration,
+    /// The longest backoff ([`RELAUNCH_BACKOFF_CAP`]; tests shorten it).
+    pub(crate) cap: Duration,
     /// Relaunch on apply: whether a relaunch runs, and whether one more is asked for.
     pub(crate) applied: Mutex<AppliedQueue>,
     /// The configuration step of the last launch (`None` when it wrote none or the launch had no configuration).
     pub(crate) installed: Mutex<Option<super::desired_config::Installed>>,
+    /// The storage launcher's consecutive failed launches and the ticker's backoff (module doc, "Retry").
+    pub(crate) retry: Mutex<Backoff>,
+}
+
+/// The consecutive failed launches, the backoff before the ticker's next look, and whether the failure record was
+/// journalled for this run of failures (module doc, "Retry").
+#[derive(Debug, Default)]
+pub(crate) struct Backoff {
+    failures: u32,
+    wait: Duration,
+    next: Option<Instant>,
+    audited: bool,
+    /// The code the helper gave for the last refused restart ([`StorageLauncher::failure_code`] reads it).
+    refusal: Option<String>,
 }
 
 /// The relaunch-on-apply queue (module doc, "Relaunch on apply"): at most one relaunch runs and one more waits.
@@ -169,6 +204,20 @@ pub(crate) enum ConfigRelaunched {
     Relaunched { from: u64, to: u64, audited: bool },
     /// The relaunch did not end with a token held (the text names why).
     NotHeld(String),
+    /// A step before the restart failed: nothing was restarted and the running storage keeps its token (the text
+    /// names why).
+    Kept(String),
+    /// The applied document has no storage entry: nothing is relaunched or journalled, and storage keeps the
+    /// `current.json` it runs on (XO (b)).
+    NoEntry,
+}
+
+/// Which launch [`StorageLauncher::launch_once`] runs: a relaunch on apply stops before the restart when the document
+/// has no storage entry (XO (b)); every other launch proceeds without a configuration, as before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Purpose {
+    Launch,
+    Config,
 }
 
 impl Default for Relaunch {
@@ -184,9 +233,48 @@ impl Relaunch {
             owed: AtomicBool::new(false),
             op: Mutex::new(()),
             pause,
+            cap: RELAUNCH_BACKOFF_CAP,
             applied: Mutex::new(AppliedQueue::default()),
             installed: Mutex::new(None),
+            retry: Mutex::new(Backoff::default()),
         }
+    }
+
+    /// One more consecutive failed launch at `now`: the ticker's next look waits the pause (the first failure) or twice
+    /// the wait before, up to [`Relaunch::cap`]. `true` exactly once per run of failures: when they first reach
+    /// [`RELAUNCH_FAILURES_AUDITED`] (the failure record is then owed).
+    pub(crate) fn failed(&self, now: Instant) -> bool {
+        let mut b = lock(&self.retry);
+        b.failures = b.failures.saturating_add(1);
+        b.wait = if b.failures == 1 {
+            self.pause.min(self.cap)
+        } else {
+            b.wait.saturating_mul(2).min(self.cap)
+        };
+        b.next = now.checked_add(b.wait);
+        if b.failures >= RELAUNCH_FAILURES_AUDITED && !b.audited {
+            b.audited = true;
+            return true;
+        }
+        false
+    }
+
+    /// A held token (the first success), a later apply or the agent's start: the count, the wait and the failure
+    /// record start again.
+    pub(crate) fn reset(&self) {
+        *lock(&self.retry) = Backoff::default();
+    }
+
+    /// Whether the ticker may look at an owed launch at `now` (its backoff has passed).
+    pub(crate) fn due(&self, now: Instant) -> bool {
+        lock(&self.retry).next.is_none_or(|n| now >= n)
+    }
+
+    /// The consecutive failures, the current backoff and whether the failure record was journalled (the tests' view).
+    #[cfg(test)]
+    pub(crate) fn backoff(&self) -> (u32, Duration, bool) {
+        let b = lock(&self.retry);
+        (b.failures, b.wait, b.audited)
     }
 }
 
@@ -355,6 +443,8 @@ impl StorageLauncher {
                 let launched = standing.map(|(seq, artifact)| {
                     // only when the reconciliation changed nothing can the running storage be the copy's launch
                     if row == Reconcile::Nothing && self.adopt(artifact) {
+                        // a held token ends a run of failures (module doc, "Retry")
+                        self.relaunch.reset();
                         Launched::Adopted
                     } else {
                         self.launch_retrying(seq, artifact)
@@ -469,40 +559,96 @@ impl StorageLauncher {
     /// agent launches through [`Self::launch_retrying`]).
     #[cfg(test)]
     pub(crate) fn launch(&self, seq: u64, artifact: ArtifactDigest) -> Launched {
-        self.launch_once(seq, artifact).0
+        self.launch_once(seq, artifact, Purpose::Launch).0
     }
 
-    /// [`Self::launch`], sent once more after the pause when the helper refused it; a launch with no helper result is
-    /// owed to the relaunch ticker (module doc, "Retry").
+    /// [`Self::launch`], sent once more after the pause when the helper refused its restart; a launch whose restart is
+    /// still refused, or with no helper result, is owed to the relaunch ticker, which backs off (module doc, "Retry").
     pub(crate) fn launch_retrying(&self, seq: u64, artifact: ArtifactDigest) -> Launched {
-        let (mut launched, mut miss) = self.launch_once(seq, artifact);
+        self.launch_retrying_for(seq, artifact, Purpose::Launch)
+    }
+
+    fn launch_retrying_for(
+        &self,
+        seq: u64,
+        artifact: ArtifactDigest,
+        purpose: Purpose,
+    ) -> Launched {
+        let (mut launched, mut miss) = self.launch_once(seq, artifact, purpose);
         if miss == Miss::Refused {
             tracing::warn!(unit = STORAGE_UNIT, f.journal_seq = seq, release = %artifact,
                 "storage launch: refused; sent once more under a new request after the pause");
             std::thread::sleep(self.relaunch.pause);
-            (launched, miss) = self.launch_once(seq, artifact);
+            (launched, miss) = self.launch_once(seq, artifact, purpose);
         }
-        if miss == Miss::NoResult {
-            self.relaunch.owed.store(true, Ordering::SeqCst);
-            tracing::warn!(unit = STORAGE_UNIT, f.journal_seq = seq, release = %artifact,
-                "storage launch: no helper result; the relaunch ticker owes a launch until a token is held");
+        match miss {
+            Miss::Held => self.relaunch.reset(),
+            Miss::Refused | Miss::NoResult => {
+                // q134 self-recovery (XO MAJOR (a)): a refused restart or an unknown outcome is the ticker's to retry
+                self.relaunch.owed.store(true, Ordering::SeqCst);
+                let code = self.failure_code(miss);
+                let audit = self.relaunch.failed(Instant::now());
+                let (failures, wait) = {
+                    let b = lock(&self.relaunch.retry);
+                    (b.failures, b.wait)
+                };
+                tracing::warn!(unit = STORAGE_UNIT, f.journal_seq = seq, release = %artifact, miss = ?miss,
+                    code = %code, f.failures = failures, f.backoff_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+                    "storage launch: not launched; the relaunch ticker owes a launch until a token is held, after the backoff");
+                if audit {
+                    let audited = self.journal_failed(&code);
+                    tracing::error!(unit = STORAGE_UNIT, code = %code, f.failures = failures, audited,
+                        "storage launch: the launch keeps failing; one dep.storage.relaunched failure record, the ticker \
+                         keeps retrying at the backoff cap");
+                }
+            }
+            Miss::NotSent => {}
         }
         launched
     }
 
     /// One launch request ([`Self::launch`]) and why it holds no token, if it does not.
-    fn launch_once(&self, seq: u64, artifact: ArtifactDigest) -> (Launched, Miss) {
-        // until the helper says this launch ran, no storage process is used
-        self.scc.release();
+    fn launch_once(
+        &self,
+        seq: u64,
+        artifact: ArtifactDigest,
+        purpose: Purpose,
+    ) -> (Launched, Miss) {
+        // CP-001 P2 (module doc, "Before every launch"): (a) the preset row's drop-in, then (b) the worker plumbing,
+        // each executed before the next request is sent; anything else launches nothing. q134 (XO MAJOR (a)): the token
+        // held is kept through every step before the restart, so a failed step leaves the running storage serving
+        if let Some(dropins) = &self.dropins
+            && let Err((why, miss)) = self.install_preset(seq, dropins)
+        {
+            return (self.not_sent(why), miss);
+        }
+        for unit in self.worker_units {
+            if let Err((why, miss)) = self.start_worker_unit(seq, artifact, unit) {
+                return (self.not_sent(why), miss);
+            }
+        }
         let mut installed = None;
         // S1.6 part 3 (SEAM-19 §3.10): the role's configuration for this release is in place before the launch; a
         // role never starts on a configuration it was not given, so a failed write launches nothing
         if let Some(c) = &self.config {
             match c.install(STORAGE_ROLE.0, &artifact) {
+                // XO (b): a relaunch on apply for a document with no storage entry restarts nothing; storage keeps the
+                // current.json it runs on
+                Ok(super::desired_config::Installed::NoEntry) if purpose == Purpose::Config => {
+                    *lock(&self.relaunch.installed) = None;
+                    tracing::info!(
+                        unit = STORAGE_UNIT,
+                        "storage relaunch: the applied document has no storage entry; nothing is restarted"
+                    );
+                    return (
+                        self.not_sent("the applied document has no storage entry".into()),
+                        Miss::NotSent,
+                    );
+                }
                 Ok(i) => installed = Some(i),
                 Err(why) => {
                     *lock(&self.relaunch.installed) = None;
-                    return (self.not_held(why), Miss::NotSent);
+                    return (self.not_sent(why), Miss::NotSent);
                 }
             }
         }
@@ -512,30 +658,18 @@ impl StorageLauncher {
         if let Some(n) = &self.native {
             let _ = n.at_launch();
         }
-        // CP-001 P2 (module doc, "Before every launch"): (a) the preset row's drop-in, then (b) the worker plumbing,
-        // each executed before the next request is sent; anything else launches nothing
-        if let Some(dropins) = &self.dropins
-            && let Err((why, miss)) = self.install_preset(seq, dropins)
-        {
-            return (self.not_held(why), miss);
-        }
-        for unit in self.worker_units {
-            if let Err((why, miss)) = self.start_worker_unit(seq, artifact, unit) {
-                return (self.not_held(why), miss);
-            }
-        }
         let token = match InstanceToken::generate() {
             Ok(t) => t,
             Err(e) => {
                 return (
-                    self.not_held(format!("no instance token: {e}")),
+                    self.not_sent(format!("no instance token: {e}")),
                     Miss::NotSent,
                 );
             }
         };
         let Ok(unit) = STORAGE_UNIT.parse() else {
             return (
-                self.not_held("the compiled unit name does not parse".into()),
+                self.not_sent("the compiled unit name does not parse".into()),
                 Miss::NotSent,
             );
         };
@@ -548,7 +682,7 @@ impl StorageLauncher {
         };
         let req = match self.request(seq, action) {
             Ok(r) => r,
-            Err(why) => return (self.not_held(why), Miss::NotSent),
+            Err(why) => return (self.not_sent(why), Miss::NotSent),
         };
         // the agent's copy, before the request is queued (module doc, "Adopted at the agent's start")
         if let Err(why) = self.copies.write(launch_copy::STORAGE, &token, artifact) {
@@ -556,6 +690,9 @@ impl StorageLauncher {
                 "storage launch: the launch token's copy was not written; the next agent start restarts storage");
             self.copies.remove(launch_copy::STORAGE);
         }
+        // immediately before the restart is submitted (q134, XO MAJOR (a)): until the helper says this launch ran, no
+        // storage process is used
+        self.scc.release();
         match self.helper.submit(&req) {
             Answered::Executed => {
                 // only the launch the helper ran is held, so only its process is used (SEAM-19 §3.7)
@@ -568,6 +705,7 @@ impl StorageLauncher {
                 self.copies.remove(launch_copy::STORAGE);
                 tracing::warn!(unit = STORAGE_UNIT, op = op.as_str(), f.journal_seq = seq, code = ?code, detail = %detail,
                     "storage launch: the helper refused the launch; no instance token is held");
+                lock(&self.relaunch.retry).refusal = code;
                 (
                     Launched::NotHeld(format!("refused: {detail}")),
                     Miss::Refused,
@@ -680,7 +818,8 @@ impl StorageLauncher {
 
     /// One look of the relaunch ticker (module doc, "Retry"): when a launch is owed, and the storage SCC holds no
     /// token, the start's reconciliation and launch run again under the operation lock. `None` when nothing was owed
-    /// or a token is held (then nothing is queued: a storage whose token is held is never restarted).
+    /// or a token is held (then nothing is queued: a storage whose token is held is never restarted, and the backoff
+    /// starts again). The ticker calls it only once the backoff has passed ([`Relaunch::due`]).
     pub(crate) fn relaunch_owed(&self) -> Option<AtStart> {
         if !self.relaunch.owed.swap(false, Ordering::SeqCst) {
             return None;
@@ -691,6 +830,7 @@ impl StorageLauncher {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if self.scc.holds_launch() {
+            self.relaunch.reset();
             tracing::info!(
                 unit = STORAGE_UNIT,
                 "storage launch: a token is held; the owed relaunch is dropped"
@@ -699,7 +839,8 @@ impl StorageLauncher {
         }
         tracing::info!(
             unit = STORAGE_UNIT,
-            "storage launch: an earlier launch had no helper result; the start's reconciliation and launch run again"
+            "storage launch: an earlier launch was refused or had no helper result; the start's reconciliation and \
+             launch run again"
         );
         Some(self.start_locked())
     }
@@ -714,16 +855,13 @@ impl StorageLauncher {
         packages: Option<&Arc<super::package::PackageHost>>,
         tick: Duration,
     ) -> AtStart {
+        // the agent's start begins a new run of failures (module doc, "Retry")
+        self.relaunch.reset();
         let at = self.start();
         if let Some(p) = packages {
             p.set_storage_launcher(Arc::clone(self));
         }
-        // CP-001 P2 (module doc, "Relaunch on apply"): attached late, as the packages store is, and weakly (the store
-        // is the launcher's own configuration source)
-        if let Some(d) = self.config.as_ref().and_then(|c| c.desired.as_ref()) {
-            let me: Arc<dyn super::desired_config::StorageValuesChanged> = Arc::clone(self) as _;
-            d.set_storage_relauncher(Arc::downgrade(&me));
-        }
+        self.attach_relauncher();
         self.start_relaunches(tick);
         if let Some(p) = packages {
             super::package::service_upgrades::resume_activations(p, ServiceRole::Storage);
@@ -731,8 +869,56 @@ impl StorageLauncher {
         at
     }
 
-    /// Starts the relaunch ticker: every `tick`, [`Self::relaunch_owed`], on its own thread, while the launcher lives
-    /// (the ticker holds it weakly).
+    /// CP-001 P2 (module doc, "Relaunch on apply"): attaches the launcher to the desired-configuration store, late, as
+    /// the packages store is, and weakly (the store is the launcher's own configuration source). Then (XO MAJOR (c))
+    /// the values storage's current launch was given are compared with the applied document's: an apply that landed
+    /// before the attach, which told no one, asks for one relaunch. `true` when it asked.
+    pub(crate) fn attach_relauncher(self: &Arc<Self>) -> bool {
+        let Some(d) = self.config.as_ref().and_then(|c| c.desired.as_ref()) else {
+            return false;
+        };
+        let me: Arc<dyn super::desired_config::StorageValuesChanged> = Arc::clone(self) as _;
+        d.set_storage_relauncher(Arc::downgrade(&me));
+        // attached first: an apply from here on tells the relauncher itself, one before is seen below
+        if !self.scc.holds_launch() {
+            return false;
+        }
+        let Some(want) = self.desired_storage_digest() else {
+            // XO (b): no storage entry relaunches nothing
+            return false;
+        };
+        let given = self.given_digest();
+        if given == Some(want) {
+            return false;
+        }
+        let asked = self.ask_config_relaunch();
+        tracing::info!(unit = STORAGE_UNIT, ask = ?asked, f.given_known = given.is_some(),
+            "storage relaunch: storage's current launch was given other values than the applied document's (an apply \
+             before the attach); one relaunch is asked for");
+        true
+    }
+
+    /// The digest of the applied document's storage values, `None` with no store, no document or no storage entry.
+    fn desired_storage_digest(&self) -> Option<[u8; 32]> {
+        let applied = self.config.as_ref()?.desired.as_ref()?.current()?;
+        super::desired_config::storage_values_digest(
+            Some(&applied.document),
+            super::desired_config::STORAGE,
+        )
+    }
+
+    /// The digest of the values storage's current launch was given: its `current.json`'s generation, read back
+    /// (`None` when none is installed or it cannot be read). The configuration is written immediately before the
+    /// restart (module doc, "Before every launch"), so a launch that failed before it never moved the file.
+    fn given_digest(&self) -> Option<[u8; 32]> {
+        let c = self.config.as_ref()?;
+        let generation = c.effective_generation(STORAGE_ROLE.0).ok()??;
+        self.installed_digest(generation)
+    }
+
+    /// Starts the relaunch ticker: every `tick`, [`Self::relaunch_owed`] once the backoff has passed
+    /// ([`Relaunch::due`]; module doc, "Retry"), on its own thread, while the launcher lives (the ticker holds it
+    /// weakly).
     pub(crate) fn start_relaunches(self: &Arc<Self>, tick: Duration) {
         let weak = Arc::downgrade(self);
         let spawned = std::thread::Builder::new()
@@ -743,7 +929,9 @@ impl StorageLauncher {
                     let Some(l) = weak.upgrade() else {
                         return;
                     };
-                    drop(l.relaunch_owed());
+                    if l.relaunch.due(Instant::now()) {
+                        drop(l.relaunch_owed());
+                    }
                 }
             });
         if let Err(e) = spawned {
@@ -752,10 +940,37 @@ impl StorageLauncher {
         }
     }
 
-    fn not_held(&self, why: String) -> Launched {
-        self.copies.remove(launch_copy::STORAGE);
-        tracing::error!(unit = STORAGE_UNIT, reason = %why, "storage launch: not launched; no instance token is held");
+    /// A step before the restart failed (`why`): nothing was restarted. A storage whose token is held keeps it and its
+    /// copy, and goes on serving (q134, XO MAJOR (a)); with none held, the copy of no running launch is removed.
+    fn not_sent(&self, why: String) -> Launched {
+        if self.scc.holds_launch() {
+            tracing::error!(unit = STORAGE_UNIT, reason = %why,
+                "storage launch: not relaunched; the running storage keeps its instance token and serves");
+        } else {
+            self.copies.remove(launch_copy::STORAGE);
+            tracing::error!(unit = STORAGE_UNIT, reason = %why, "storage launch: not launched; no instance token is held");
+        }
         Launched::NotHeld(why)
+    }
+
+    /// The DEP code a failed launch's record names: the helper's own code for a refused restart when it has the DEP
+    /// shape, else `DEP_HELPER_REFUSED`; `DEP_ACTIVATION_UNCERTAIN` when the helper gave no result.
+    fn failure_code(&self, miss: Miss) -> String {
+        let refusal = lock(&self.relaunch.retry).refusal.take();
+        let (code, fallback) = match miss {
+            Miss::Refused => (refusal, nv_stx_errors::dep::DEP_HELPER_REFUSED),
+            _ => (None, nv_stx_errors::dep::DEP_ACTIVATION_UNCERTAIN),
+        };
+        code.filter(|c| {
+            c.strip_prefix("DEP_").is_some_and(|rest| {
+                !rest.is_empty()
+                    && c.len() <= 64
+                    && rest
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            })
+        })
+        .unwrap_or_else(|| fallback.name().unwrap_or("DEP_HELPER_REFUSED").to_owned())
     }
 
     /// The helper's `install_unit` of the storage row's preset drop-in, bound to the `active` record at `seq` (module
@@ -834,6 +1049,8 @@ impl StorageLauncher {
     /// With no relaunch running, one is started on its own thread; with one running, one more is queued (however many
     /// ask meanwhile, one).
     pub(crate) fn ask_config_relaunch(self: &Arc<Self>) -> ConfigAsk {
+        // a later apply begins a new run of failures: an owed launch is looked at again on the ticker's next tick
+        self.relaunch.reset();
         {
             let mut q = lock(&self.relaunch.applied);
             if q.running {
@@ -896,6 +1113,16 @@ impl StorageLauncher {
             );
             return ConfigRelaunched::NotRunning;
         }
+        // XO (b): an applied document with no storage entry relaunches nothing and journals nothing; storage keeps the
+        // current.json it runs on, by design (the launch path checks it again when it installs)
+        if self.desired_storage_digest().is_none() {
+            tracing::info!(
+                unit = STORAGE_UNIT,
+                "storage relaunch: the applied document has no storage entry; nothing is relaunched and current.json \
+                 is left as it is"
+            );
+            return ConfigRelaunched::NoEntry;
+        }
         let standing = {
             let j = lock(&*self.journal);
             role_launch::fold(&*j, ServiceRole::Storage)
@@ -914,7 +1141,7 @@ impl StorageLauncher {
         let from = self.effective_generation();
         tracing::info!(unit = STORAGE_UNIT, f.journal_seq = seq, release = %artifact, f.from_generation = from,
             "storage relaunch: the applied configuration changed storage's values; storage is relaunched");
-        match self.launch_retrying(seq, artifact) {
+        match self.launch_retrying_for(seq, artifact, Purpose::Config) {
             Launched::Held => {
                 let installed = lock(&self.relaunch.installed).take();
                 let (to, digest) = match installed {
@@ -934,6 +1161,11 @@ impl StorageLauncher {
                 );
                 ConfigRelaunched::Relaunched { from, to, audited }
             }
+            Launched::NotHeld(_) if self.desired_storage_digest().is_none() => {
+                ConfigRelaunched::NoEntry
+            }
+            // a step before the restart failed: the running storage serves on under its token
+            Launched::NotHeld(why) if self.scc.holds_launch() => ConfigRelaunched::Kept(why),
             Launched::NotHeld(why) => ConfigRelaunched::NotHeld(why),
             Launched::Adopted => ConfigRelaunched::NotHeld("adopted, not relaunched".into()),
         }
@@ -971,8 +1203,32 @@ impl StorageLauncher {
         }
     }
 
-    /// Journals the relaunch's `dep.storage.relaunched` record as its own batch; `false`, logged, when it cannot be.
+    /// Journals the relaunch's `dep.storage.relaunched` record (reason 1, succeeded) as its own batch; `false`, logged,
+    /// when it cannot be.
     fn journal_relaunched(&self, from: u64, to: u64, digest: Option<[u8; 32]>) -> bool {
+        self.journal_record(&RelaunchFacts {
+            reason: REASON_CONFIG_APPLIED,
+            from,
+            to,
+            digest,
+            failed: None,
+        })
+    }
+
+    /// Journals the one failure record of a run of failed launches (module doc, "Retry"): reason 2, outcome failed with
+    /// `code`, the effective generation `current.json` names as both generations, no digest.
+    fn journal_failed(&self, code: &str) -> bool {
+        let generation = self.effective_generation();
+        self.journal_record(&RelaunchFacts {
+            reason: REASON_LAUNCH_FAILING,
+            from: generation,
+            to: generation,
+            digest: None,
+            failed: Some(code.to_owned()),
+        })
+    }
+
+    fn journal_record(&self, facts: &RelaunchFacts) -> bool {
         let at = self
             .config
             .as_ref()
@@ -985,7 +1241,7 @@ impl StorageLauncher {
             );
             return false;
         };
-        let record = match relaunched_audit_record(*self.node.as_bytes(), at, from, to, digest) {
+        let record = match relaunched_audit_record(*self.node.as_bytes(), at, facts) {
             Ok(r) => r,
             Err(e) => {
                 tracing::error!(unit = STORAGE_UNIT, error = %e, "storage relaunch: no dep.storage.relaunched record");
@@ -1051,19 +1307,35 @@ pub(crate) const ACTION_STORAGE_RELAUNCH: u32 = 163;
 const RELAUNCH_OPERATION: &str = "agent.storage.relaunch";
 /// `details.reason` 1: an applied desired configuration changed storage's values.
 pub(crate) const REASON_CONFIG_APPLIED: u32 = 1;
+/// `details.reason` 2: storage's launch failed [`RELAUNCH_FAILURES_AUDITED`] times in a row (outcome failed with the
+/// DEP code; module doc, "Retry").
+pub(crate) const REASON_LAUNCH_FAILING: u32 = 2;
 /// The target's `resource_kind`.
 pub(crate) const RELAUNCH_RESOURCE_KIND: &str = "storage_launch";
 
-/// The `dep.storage.relaunched` event of the agent's relaunch of storage on `node` at `occurred_unix_ns`, from the
-/// effective generation `from` to `to`, with the installed values' digest (none: the document has no storage entry);
-/// unencoded. Actor the system (the agent), no request; digests only (module doc, "Relaunch on apply").
+/// What one `dep.storage.relaunched` record says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RelaunchFacts {
+    /// [`REASON_CONFIG_APPLIED`] or [`REASON_LAUNCH_FAILING`].
+    pub(crate) reason: u32,
+    /// The effective generation before (reason 2: the one `current.json` names).
+    pub(crate) from: u64,
+    /// The effective generation the relaunch installed (reason 2: `from`).
+    pub(crate) to: u64,
+    /// The installed values' digest (none: not read back, or reason 2).
+    pub(crate) digest: Option<[u8; 32]>,
+    /// `Some(code)`: outcome failed with this DEP code; `None`: succeeded.
+    pub(crate) failed: Option<String>,
+}
+
+/// The `dep.storage.relaunched` event of the agent's relaunch of storage on `node` at `occurred_unix_ns` (`facts`: the
+/// reason, the effective generations, the installed values' digest, the outcome); unencoded. Actor the system (the
+/// agent), no request; digests only (module doc, "Relaunch on apply").
 pub(crate) fn relaunched_event(
     event_id: [u8; 16],
     node: [u8; 16],
     occurred_unix_ns: i64,
-    from: u64,
-    to: u64,
-    digest: Option<[u8; 32]>,
+    facts: &RelaunchFacts,
 ) -> nv_stx_telemetry::audit::proto::AuditEvent {
     use nv_stx_telemetry::audit::proto::{
         self, actor::Actor as ActorForm, audit_details::Details, audit_outcome::Outcome,
@@ -1109,7 +1381,13 @@ pub(crate) fn relaunched_event(
         }),
         action: ACTION_STORAGE_RELAUNCH,
         outcome: Some(proto::AuditOutcome {
-            outcome: Some(Outcome::Succeeded(proto::Succeeded {})),
+            outcome: Some(match &facts.failed {
+                // module doc, "Retry": the launch keeps failing, with this DEP code
+                Some(code) => Outcome::Failed(proto::Failed {
+                    error_code: code.clone(),
+                }),
+                None => Outcome::Succeeded(proto::Succeeded {}),
+            }),
         }),
         claim_class: proto::ClaimClass::RuntimeObserved as i32,
         // the mode stamp of the apply that caused it (`mgt.config.applied`'s)
@@ -1125,11 +1403,11 @@ pub(crate) fn relaunched_event(
                     route_registry_version: 1,
                     accepted_async: false,
                 }),
-                reason: REASON_CONFIG_APPLIED,
-                from_generation: from,
-                to_generation: to,
+                reason: facts.reason,
+                from_generation: facts.from,
+                to_generation: facts.to,
                 // SEAM-17 INV-MGT-13: the values' digest only, never a value
-                values_sha256: digest.map(|d| d.to_vec()).unwrap_or_default(),
+                values_sha256: facts.digest.map(|d| d.to_vec()).unwrap_or_default(),
             })),
         }),
         ..Default::default()
@@ -1144,9 +1422,7 @@ pub(crate) fn relaunched_event(
 pub(crate) fn relaunched_audit_record(
     node: [u8; 16],
     occurred_unix_ns: i64,
-    from: u64,
-    to: u64,
-    digest: Option<[u8; 32]>,
+    facts: &RelaunchFacts,
 ) -> Result<(u16, u16, Vec<u8>), super::core_audit::CoreAuditError> {
     use super::core_audit::CoreAuditError;
     use nv_stx_telemetry::audit::{AuditCodecError, SCHEMA_VERSION, encode};
@@ -1154,7 +1430,7 @@ pub(crate) fn relaunched_audit_record(
         aws_lc_rs::rand::SystemRandom::new(),
     ))
     .map_err(|_| CoreAuditError::Entropy)?;
-    let ev = relaunched_event(*id.as_bytes(), node, occurred_unix_ns, from, to, digest);
+    let ev = relaunched_event(*id.as_bytes(), node, occurred_unix_ns, facts);
     let bytes = encode(&ev).map_err(CoreAuditError::Codec)?;
     let version = u16::try_from(SCHEMA_VERSION)
         .map_err(|_| CoreAuditError::Codec(AuditCodecError::Invalid("schema_version")))?;

@@ -108,6 +108,10 @@ struct Faults {
     hang: Option<&'static str>,
     /// Answer every PUT with this status line and store nothing (e.g. "403 Forbidden", "503 Service Unavailable").
     fail_put: Option<&'static str>,
+    /// Store every PUT's body, then answer it with this status line (committed, the answer lost).
+    fail_put_after_commit: Option<&'static str>,
+    /// With `fail_put_after_commit`: store only the body's first half (a partial object).
+    truncate_put: bool,
     /// Two-host double: serve a tenant's credential on another tenant's host (the namespace binding is not checked),
     /// as if the credential confirmed the endpoint's namespace (a leaking double).
     cross_binding_accepted: bool,
@@ -267,6 +271,21 @@ async fn conn<S: AsyncRead + AsyncWrite + Unpin>(
         }
         if let (Some(status), "PUT") = (d.faults.fail_put, req.method.as_str()) {
             let e = s3_error("Refused");
+            respond(&mut c, status, e.len(), &e).await?;
+            continue;
+        }
+        // committed, then the answer is lost (the XO's item 4 (iii)): stored, answered with this status
+        if let (Some(status), "PUT", Some(k)) = (
+            d.faults.fail_put_after_commit,
+            req.method.as_str(),
+            key.as_ref(),
+        ) {
+            let mut stored = body.clone();
+            if d.faults.truncate_put {
+                stored.truncate(stored.len() / 2);
+            }
+            d.objects.lock().unwrap().insert(k.clone(), stored);
+            let e = s3_error("InternalError");
             respond(&mut c, status, e.len(), &e).await?;
             continue;
         }
@@ -1613,6 +1632,10 @@ struct MgmtFaults {
     /// S3.3's bind answers `"effective_state": <this>` (nv-stx's effective_state PR); `None` answers #2581's body
     /// without it.
     effective_state: Option<&'static str>,
+    /// CP-001 P2 (the XO's item 4): `GET /v1/system/audit` holds three `mgt.config.applied` events (positions 1-3),
+    /// two a page; from this audit request on (1-based, counting every request to the path) also a succeeded
+    /// `dep.storage.relaunched` at position 4. `None`: never.
+    audit_relaunch_at: Option<usize>,
 }
 
 /// One request the stub served.
@@ -1663,6 +1686,39 @@ fn mgmt_route(d: &MgmtStub, q: &MgmtReq, bearer_ok: bool) -> (u16, Option<serde_
     // SEAM-17 INV-MGT-02: §3.11 readiness, for the management-only example `dep/agent-cycle-dry-run`
     if (q.method.as_str(), q.target.as_str()) == ("GET", "/v1/readiness") {
         return (200, Some(json!({ "management_ready": true })));
+    }
+    // CP-001 P2: the audit list (`nv_stx_mgmt_api::audit`'s view: items oldest first, `next_cursor`), two a page
+    if q.method == "GET"
+        && let Some(query) = q
+            .target
+            .strip_prefix("/v1/system/audit")
+            .map(|r| r.trim_start_matches('?'))
+    {
+        let reads = d
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.target.starts_with("/v1/system/audit"))
+            .count();
+        let event = |p: u64, kind: &str| json!({ "position": p.to_string(), "kind": kind, "outcome": { "result": "succeeded" } });
+        let mut all: Vec<Value> = (1..=3).map(|p| event(p, "mgt.config.applied")).collect();
+        if d.faults.audit_relaunch_at.is_some_and(|at| reads >= at) {
+            all.push(event(4, "dep.storage.relaunched"));
+        }
+        let after: u64 = query
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("cursor=p"))
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(0);
+        let rest: Vec<Value> = all
+            .into_iter()
+            .filter(|e| e["position"].as_str().unwrap().parse::<u64>().unwrap() > after)
+            .collect();
+        let page: Vec<Value> = rest.iter().take(2).cloned().collect();
+        let next = (rest.len() > page.len())
+            .then(|| format!("p{}", page.last().unwrap()["position"].as_str().unwrap()));
+        return (200, Some(json!({ "items": page, "next_cursor": next })));
     }
     let parts: Vec<&str> = q.target.split('/').collect();
     // S3.3's bind (#2581 shape: no If-Match, an Idempotency-Key, an installation this stub made, `{"binding_id",
@@ -4421,6 +4477,215 @@ fn p2_a_mgmt_inflight_put_that_reads_back_wrong_fails() {
     );
     // the existing fault-step records are unchanged: no read-back field there
     validated(&o, "p2-mgmt-inflight-wrong");
+}
+
+// The XO's item 4 on the pilot review (23 Nov 2026). (iii) a third legal end of the mgmt step's put: no 2xx, but it
+// reads back byte-exact (committed, then stopped before the answer); a partial or wrong object still fails. (ii) a
+// `hold` keeps the put inside its body, trickling, until the node's audit list shows the relaunch. (i) an `audit` step
+// proves the relaunch from the audit list; without it the scenario fails.
+
+/// ALLOW (iii): the double stores the whole body and answers 503; the read-back is byte-exact: the put passes.
+#[test]
+fn p2_xo_iii_a_put_not_acknowledged_but_committed_byte_exact_passes() {
+    let (_b, o) = mgmt_mid_io(Faults {
+        fail_put_after_commit: Some("503 Service Unavailable"),
+        ..Faults::default()
+    });
+    assert_eq!(o.record.outcome, Outcome::Pass, "{:?}", o.steps);
+    assert_eq!(mgmt_inflight_assertion(&o), Some(true));
+    let f = o.steps[0].inflight.clone().unwrap();
+    assert_eq!(
+        (f.observed_status, f.readback_status, f.result),
+        (Some(503), Some(200), StepResult::AsExpected),
+        "{:?}",
+        f.detail
+    );
+    assert!(
+        f.detail.as_deref().unwrap_or("").contains("committed"),
+        "{:?}",
+        f.detail
+    );
+    validated(&o, "p2-xo-iii-committed");
+}
+
+/// DENY (iii): no 2xx and the read-back is a partial object (half the body), or the wrong bytes: the put fails and
+/// the run is ProductFailure.
+#[test]
+fn p2_xo_iii_deny_a_put_not_acknowledged_that_reads_back_partial_or_wrong_fails() {
+    for (case, faults) in [
+        (
+            "partial",
+            Faults {
+                fail_put_after_commit: Some("503 Service Unavailable"),
+                truncate_put: true,
+                ..Faults::default()
+            },
+        ),
+        (
+            "wrong bytes",
+            Faults {
+                fail_put_after_commit: Some("503 Service Unavailable"),
+                flip_get: true,
+                ..Faults::default()
+            },
+        ),
+    ] {
+        let (_b, o) = mgmt_mid_io(faults);
+        assert_eq!(
+            o.record.outcome,
+            Outcome::ProductFailure,
+            "{case}: {:?}",
+            o.steps
+        );
+        assert_eq!(mgmt_inflight_assertion(&o), Some(false), "{case}");
+        let f = o.steps[0].inflight.clone().unwrap();
+        assert_eq!(
+            (f.observed_status, f.readback_status, f.result),
+            (Some(503), Some(200), StepResult::Mismatch),
+            "{case}: {:?}",
+            f.detail
+        );
+        assert!(
+            f.detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("partial or wrong object"),
+            "{case}: {:?}",
+            f.detail
+        );
+    }
+}
+
+/// The mark step, then the mgmt step whose put is held for the relaunch's audit event.
+const MGMT_HOLD: &str = r#"schema = "nv-stx.scenario.v1"
+class = "tier-b"
+code = "io"
+name = "t"
+seed = 7
+purpose = "p"
+[health]
+probes = ["s3-endpoint-reachable"]
+[[step]]
+id = "mark"
+op = "mgmt"
+method = "GET"
+path = "/v1/system/audit"
+expect = { status = 200 }
+audit = { mark = "mark" }
+[[step]]
+id = "apply"
+op = "mgmt"
+method = "GET"
+path = "/v1/health"
+expect = { status = 200 }
+inflight = { op = "put", key = "mid", size = 262144, fire_after_bytes = 65536, hold = { kind = "dep.storage.relaunched", result = "succeeded", after = "{mark}", within_ms = WITHIN } }
+"#;
+
+/// The step proving the relaunch from the audit list.
+const RELAUNCHED_STEP: &str = r#"[[step]]
+id = "relaunched"
+op = "mgmt"
+method = "GET"
+path = "/v1/system/audit"
+expect = { status = 200 }
+audit = { kind = "dep.storage.relaunched", result = "succeeded", after = "{mark}" }
+"#;
+
+/// Runs `text` over the S3 double and a management stub with `mgmt`.
+fn mgmt_run(text: &str, mgmt: MgmtFaults) -> (Bed, RunOutput) {
+    let b = bed(Faults::default());
+    let (_stub, _ca, binding, _url) = mgmt_stub(&b, mgmt);
+    let o = b.rt.block_on(run::run(
+        &Scenario::parse(text).unwrap(),
+        &b.ep,
+        &Options {
+            mgmt: vec![binding],
+            ..opts()
+        },
+    ));
+    (b, o)
+}
+
+/// ALLOW (ii) and (i): the event shows up only at the sixth audit request (the mark's GET and two pages, then the
+/// hold's looks), so the put stays inside its body, trickling, across more than one look; it is released after the
+/// event at position 4 (above the mark, 3), completes and reads back byte-exact; the audit step then finds the event.
+#[test]
+fn p2_xo_ii_a_held_put_trickles_until_the_relaunch_is_in_the_audit_list() {
+    let text = format!("{}{RELAUNCHED_STEP}", MGMT_HOLD.replace("WITHIN", "20000"));
+    let (_b, o) = mgmt_run(
+        &text,
+        MgmtFaults {
+            audit_relaunch_at: Some(6),
+            ..MgmtFaults::default()
+        },
+    );
+    assert_eq!(o.record.outcome, Outcome::Pass, "{:?}", o.steps);
+    assert_eq!(o.steps[0].result, StepResult::AsExpected);
+    assert_eq!(o.steps[0].detail.as_deref(), Some("marked position 3"));
+    let f = o.steps[1].inflight.clone().unwrap();
+    assert_eq!(f.result, StepResult::AsExpected, "{:?}", f.detail);
+    let held = f.held.clone().unwrap_or_default();
+    assert!(
+        held.contains("dep.storage.relaunched at position 4"),
+        "{held}"
+    );
+    let at = f.bytes_at_release.unwrap();
+    assert!(
+        at > 65536 && at < 262144,
+        "the put did not trickle while held, or completed: {at}"
+    );
+    assert_eq!(o.steps[2].result, StepResult::AsExpected);
+    assert_eq!(
+        o.steps[2].detail.as_deref(),
+        Some("dep.storage.relaunched at position 4 (after 3)")
+    );
+    let ids: Vec<_> = o.record.assertions.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(ids, ["mark", "apply", "apply-inflight", "relaunched"]);
+    let raw = raw_steps(&o);
+    assert_eq!(raw["steps"][1]["inflight"]["bytes_at_release"], at);
+    validated(&o, "p2-xo-ii-held");
+}
+
+/// DENY (ii): the event never shows up: the hold releases the put at `within_ms`, the put completes, but its
+/// assertion is not a pass (`not-reached`: the put was not shown to span a relaunch).
+#[test]
+fn p2_xo_ii_deny_a_hold_whose_event_never_comes_is_not_a_pass() {
+    let (_b, o) = mgmt_run(&MGMT_HOLD.replace("WITHIN", "1500"), MgmtFaults::default());
+    assert_ne!(o.record.outcome, Outcome::Pass, "{:?}", o.steps);
+    let f = o.steps[1].inflight.clone().unwrap();
+    assert_eq!(f.result, StepResult::NotReached, "{:?}", f.detail);
+    assert!(
+        f.held
+            .as_deref()
+            .unwrap_or("")
+            .contains("without the event"),
+        "{:?}",
+        f.held
+    );
+    assert_eq!(o.record.outcome, Outcome::HarnessFailure, "{:?}", o.steps);
+    assert_eq!(o.steps[1].result, StepResult::NotReached);
+    assert_ne!(mgmt_inflight_assertion(&o), Some(true));
+}
+
+/// DENY (i): no relaunch in the audit list: the audit step is a mismatch and the run is ProductFailure.
+#[test]
+fn p2_xo_i_deny_no_relaunch_in_the_audit_list_fails_the_scenario() {
+    let text = format!(
+        "{}{RELAUNCHED_STEP}",
+        MGMT_HOLD.split("[[step]]\nid = \"apply\"").next().unwrap()
+    );
+    let (_b, o) = mgmt_run(&text, MgmtFaults::default());
+    assert_eq!(o.record.outcome, Outcome::ProductFailure, "{:?}", o.steps);
+    assert_eq!(o.steps[1].result, StepResult::Mismatch);
+    assert!(
+        o.steps[1]
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("no dep.storage.relaunched (succeeded) event after position 3"),
+        "{:?}",
+        o.steps[1].detail
+    );
 }
 
 // ---- S2.19 slice 15 (iii): ctl S3 commands with an actor's connection, negative guards, stdout and save ----------
