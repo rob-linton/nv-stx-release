@@ -279,9 +279,10 @@ output in place. `cargo test -p nv-stxctl` (`commands::skill_tests::the_skill_in
 - `login --username <login> [--password-file <secret_file>] [--password-ssm <ssm_parameter>] [--password-prompt]`: A console administrator's session; the access token goes to the token file (0600). The password comes from exactly one of a 0600 file, the operator host's SSM helper or, only when asked for, a terminal prompt.
 - `logout`: Ends the console session; the token file is removed whatever the answer.
 
-### Local sockets (on the card) (21)
+### Local sockets (on the card) (22)
 
 - `console renew <binding_id> [--recovery] [--socket <socket_path>]`: Renews the card's console credential with a fresh device authorization; --recovery after an MK recovery rotation (root on the card).
+- `console revoke <binding_id> [--socket <socket_path>]`: Revokes the card's console credential, with the console offline too; the card stops dialling it until console renew re-authorizes the binding (root on the card).
 - `console unregister <binding_id> [--socket <socket_path>]`: Removes the card's console binding (root on the card).
 - `core update --artifact <digest> [--socket <socket_path>]`: Plans and queues a core upgrade to a staged core (root on the card).
 - `development disable --reason <text> [--socket <socket_path>]`: Leaves development mode (uid 0 on agent.admin.local only).

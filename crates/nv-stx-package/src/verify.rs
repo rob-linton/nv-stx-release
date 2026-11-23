@@ -29,8 +29,8 @@ use crate::extension::manifest::{ExtensionManifest, HostingModeKind, Privileges}
 use crate::generated::vendor_pins::VENDOR_PINNED_NAMES;
 use crate::json::{jcs, parse_strict};
 use crate::manifest::{
-    ArtifactKind, ArtifactManifest, DeploymentProfile, Encoding, MAX_ARTIFACT_BYTES, MAX_FILES,
-    TargetTriple, buffered_paths, file_shapes,
+    ArtifactKind, ArtifactManifest, DeploymentProfile, Encoding, FileMode, MAX_ARTIFACT_BYTES,
+    MAX_FILES, TargetTriple, buffered_paths, file_shapes,
 };
 use crate::tar::{TarError, TarReader};
 use crate::trust::{SigAlg, TrustKeyRef, TrustPolicy};
@@ -494,6 +494,10 @@ struct FileSeen {
     /// name, or why its names cannot be read; decided when the file ended. Step 7 refuses on it for a generic-host core
     /// artifact, and every artifact's [`Verified::vendor_linked`] reads it.
     pinned_link: Option<Result<Option<&'static str>, &'static str>>,
+    /// Every ELF file: `(EI_CLASS, EI_DATA, e_type, e_machine)` from its header (`e_type`/`e_machine` read little
+    /// endian; `EI_DATA` says whether that is right), or `None` for a file without the ELF magic. A cdylib
+    /// native-dependency must hold exactly one ELF, an ELF64 LE `ET_DYN` of the manifest's arch ([`cdylib_library`]).
+    elf_ident: Option<(u8, u8, u16, u16)>,
 }
 
 impl FileSeen {
@@ -722,6 +726,18 @@ fn stream<R: Read>(reader: R, sink: &mut dyn StagingSink) -> Result<Streamed, Ve
             .as_ref()
             .filter(|c| c.prefix.starts_with(b"\x7fELF"))
             .map(|c| c.pinned_link(vendor_pinned));
+        let elf_ident = elf
+            .as_ref()
+            .filter(|c| c.prefix.starts_with(b"\x7fELF"))
+            .map(|c| {
+                let b = |i: usize| c.prefix.get(i).copied().unwrap_or(0);
+                (
+                    b(4),
+                    b(5),
+                    u16::from_le_bytes([b(16), b(17)]),
+                    u16::from_le_bytes([b(18), b(19)]),
+                )
+            });
         // decide the entrypoint's ELF verdict and V8 classes now and drop its capture: one capture at a time (SEAM-19
         // §3.23); a non-entrypoint capture is dropped here with nothing else kept
         let is_entrypoint = ep_paths.contains(&e.path);
@@ -751,6 +767,7 @@ fn stream<R: Read>(reader: R, sink: &mut dyn StagingSink) -> Result<Streamed, Ve
                 undeclared_cxx,
                 undeclared_other,
                 pinned_link,
+                elf_ident,
             },
         );
     }
@@ -882,12 +899,15 @@ enum RecordProfile {
     Dev,
 }
 
-/// SEAM-01 0.6 `artifact_kind` (INV-WS-50): `bin` when absent; an unknown value is a schema violation.
+/// SEAM-01 0.6 `artifact_kind` (INV-WS-50): `bin` when absent; an unknown value is a schema violation. `cdylib` (an
+/// in-process provider library, `xtask dist --cdylib`) is admitted only as the one record of a native-dependency with
+/// `xtask-dist` provenance (SEAM-19 owner ruling (A), nv-stx, 23 November 2026; [`cdylib_library`]).
 #[derive(Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 enum RecordKind {
     Bin,
     Example,
+    Cdylib,
 }
 
 /// A present `artifact_kind` must be one of the enum's strings: the schema has no `null`, so `null` is refused here
@@ -1199,6 +1219,8 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>, target: bool) -> Result<Ver
     }
     // SEAM-19 INV-DEP-51: each first-party Rust entrypoint is bound to its build record
     let mut dirty = false;
+    // a cdylib record was bound (step 11 then requires xtask-dist provenance)
+    let mut cdylib_record = false;
     // step 5 compares each entrypoint's DT_VERNEED with its record's `binary.glibc_max`
     let mut record_glibc: HashMap<&str, String> = HashMap::new();
     for r in &m.build.records {
@@ -1233,11 +1255,31 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>, target: bool) -> Result<Ver
                 ),
             );
         }
-        record_glibc.insert(r.entrypoint.as_str(), rec.binary.glibc_max.clone());
-        let ep_sha = eps
-            .get(r.entrypoint.as_str())
-            .and_then(|e| seen(&e.path))
-            .map(|f| f.decoded_sha);
+        // the SEAM-19 owner's ruling (A), nv-stx, 23 November 2026: a cdylib record is admitted only as the one record of a
+        // native-dependency, bound to its one library ([`cdylib_library`]), and step 11 ties it to `xtask-dist`
+        // provenance. A native-dependency's other shapes (no record, R37; or entrypoints with bin records) are
+        // unchanged.
+        let cdylib = rec.artifact_kind == Some(RecordKind::Cdylib);
+        if cdylib && m.artifact_kind != ArtifactKind::NativeDependency {
+            return reject(
+                DepCode::ArtifactDigestMismatch,
+                format!(
+                    "{}: a cdylib build record is admitted only on a native-dependency, not {}",
+                    r.path,
+                    m.artifact_kind.as_str()
+                ),
+            );
+        }
+        cdylib_record |= cdylib;
+        let ep_sha = if cdylib {
+            let lib = cdylib_library(&m, r, &rec, &seen)?;
+            seen(lib).map(|f| f.decoded_sha)
+        } else {
+            record_glibc.insert(r.entrypoint.as_str(), rec.binary.glibc_max.clone());
+            eps.get(r.entrypoint.as_str())
+                .and_then(|e| seen(&e.path))
+                .map(|f| f.decoded_sha)
+        };
         if parse_hex64(&rec.binary.sha256).is_none() || parse_hex64(&rec.binary.sha256) != ep_sha {
             return reject(
                 DepCode::ArtifactDigestMismatch,
@@ -1563,7 +1605,13 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>, target: bool) -> Result<Ver
         }
     }
     // ---- step 11
-    let prov = check_provenance(s.envelopes.get(PROVENANCE_TYPE), p.trust, &s.digest, &m);
+    let prov = check_provenance(
+        s.envelopes.get(PROVENANCE_TYPE),
+        p.trust,
+        &s.digest,
+        &m,
+        cdylib_record,
+    );
     let (provenance_status, builder) = match prov {
         Ok(b) => (ProvenanceStatus::Verified, Some(b)),
         Err(e) if prod => return reject(DepCode::ProvenanceInvalid, e),
@@ -1969,12 +2017,91 @@ fn extension_step3(m: &ArtifactManifest) -> Result<Option<ExtensionManifest>, Re
     Ok(Some(x))
 }
 
+/// The one library a cdylib native-dependency ships, which its one build record binds (SEAM-19 owner ruling (A),
+/// nv-stx, 23 November 2026): the record names the manifest's `name` as its `entrypoint` (a native-dependency has no
+/// entrypoints) and is the only record; the payload holds exactly one ELF, `lib/*.so`, an ELF64 LE `ET_DYN` of the
+/// manifest triple's machine, with no entrypoint, executable file or `bin/` entry beside it; and the record was built
+/// for the manifest's triple. The record's own `path` is a listed file whose digest step 4 checked like every file.
+fn cdylib_library<'m, 'a>(
+    m: &'m ArtifactManifest,
+    r: &crate::manifest::BuildRecordRef,
+    rec: &BuildRecord,
+    seen: &impl Fn(&str) -> Option<&'a FileSeen>,
+) -> Result<&'m str, Rejection> {
+    let refuse = |why: String| Err(Rejection::new(DepCode::ArtifactDigestMismatch, why));
+    if m.build.records.len() != 1 || r.entrypoint != m.name {
+        return refuse(format!(
+            "{}: a native-dependency carries exactly one build record, naming the artifact {}",
+            r.path, m.name
+        ));
+    }
+    if !m.entrypoints.is_empty() {
+        return refuse("a cdylib native-dependency has no entrypoint (SEAM-19 INV-DEP-36)".into());
+    }
+    if let Some(f) = m
+        .files
+        .iter()
+        .find(|f| f.mode == FileMode::Executable || f.path.starts_with("bin/"))
+    {
+        return refuse(format!(
+            "{}: a cdylib native-dependency ships no executable and nothing under bin/",
+            f.path
+        ));
+    }
+    let elves: Vec<&crate::manifest::FileEntry> = m
+        .files
+        .iter()
+        .filter(|f| seen(&f.path).is_some_and(|s| s.elf_ident.is_some()))
+        .collect();
+    let [lib] = elves.as_slice() else {
+        return refuse(format!(
+            "a cdylib native-dependency ships exactly one ELF file, not {}",
+            elves.len()
+        ));
+    };
+    if !(lib.path.starts_with("lib/") && lib.path.ends_with(".so")) {
+        return refuse(format!(
+            "{}: the library of a cdylib native-dependency is lib/*.so",
+            lib.path
+        ));
+    }
+    let Some(triple) = TargetTriple::parse(&m.target.triple) else {
+        return Err(Rejection::new(
+            DepCode::TargetMismatch,
+            format!("target triple {} is not a known triple", m.target.triple),
+        ));
+    };
+    if seen(&lib.path).and_then(|s| s.elf_ident) != Some((2, 1, 3, triple.elf_machine())) {
+        return Err(Rejection::new(
+            DepCode::TargetMismatch,
+            format!(
+                "{} is not an {} ELF64 LE shared object (ET_DYN)",
+                lib.path,
+                triple.arch_name()
+            ),
+        ));
+    }
+    if rec.target != triple.as_str() {
+        return Err(Rejection::new(
+            DepCode::TargetMismatch,
+            format!(
+                "{}: built for {}, not the manifest's {}",
+                r.path,
+                rec.target,
+                triple.as_str()
+            ),
+        ));
+    }
+    Ok(lib.path.as_str())
+}
+
 /// Step 11: the in-toto envelope, signed by an admitted builder, naming this artifact and an allowed repository.
 fn check_provenance(
     env: Option<&Envelope>,
     trust: Option<&TrustPolicy>,
     digest: &ArtifactDigest,
     m: &ArtifactManifest,
+    cdylib_record: bool,
 ) -> Result<String, String> {
     let env = env.ok_or("no provenance envelope")?;
     let body = env.payload_bytes().ok_or("payload")?;
@@ -2006,6 +2133,13 @@ fn check_provenance(
         return Err(format!(
             "build type {BUILD_TYPE_NATIVE_CMAKE} is admitted only for a native-dependency, not {}",
             m.artifact_kind.as_str()
+        ));
+    }
+    // the SEAM-19 owner's ruling (A) (nv-stx, 23 November 2026): a cdylib record (step 4 bound it to the native-dependency's
+    // one library) is built by `xtask dist --cdylib`, so its provenance is xtask-dist, never native-cmake
+    if cdylib_record && build_type != Some(BUILD_TYPE_XTASK_DIST) {
+        return Err(format!(
+            "a cdylib build record is admitted only with build type {BUILD_TYPE_XTASK_DIST}"
         ));
     }
     let subject_sha = str_at(subject, &["digest", "sha256"])
