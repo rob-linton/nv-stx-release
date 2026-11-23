@@ -896,6 +896,10 @@ pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
     /// copy is durable and before the publication opens; `None` for every other PUT.
     #[cfg(feature = "data-path")]
     copies_check: Option<CopiesCheck<'s>>,
+    /// S4.32 S5e part 3: an erasure-coded cross-server PUT's W6 step (`exec::ec::w6_pieces`): the re-check of its
+    /// stripes' durable pieces, the stage-pin confirm hook, and its field 16; `None` for every other PUT.
+    #[cfg(feature = "data-path")]
+    pieces_check: Option<super::ec::PiecesCheck<'s>>,
     /// S4.32 S5 part 3 (item 1): this PUT's W1 placement is bound copies (C3, D2): its permit view at commit time
     /// re-reads the bucket's versioning, and a versioned bucket sends it to two-sync ([`Early::BoundVersioned`]).
     #[cfg(feature = "data-path")]
@@ -1188,6 +1192,8 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             #[cfg(feature = "data-path")]
             copies_check: None,
             #[cfg(feature = "data-path")]
+            pieces_check: None,
+            #[cfg(feature = "data-path")]
             bound_copies: false,
             #[cfg(feature = "data-path")]
             hook_audit: None,
@@ -1201,6 +1207,15 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
     #[cfg(feature = "data-path")]
     pub(crate) fn set_copies_check(&mut self, check: CopiesCheck<'s>) {
         self.copies_check = Some(check);
+    }
+
+    /// S4.32 S5e part 3: `check` is this erasure-coded cross-server PUT's W6 step, given its data receipts and stripes;
+    /// it runs once every piece is durable, before the publication opens. `Ok` carries the field 16 the publication
+    /// writes (or none, below the record floor); a refusal abandons the PUT retryable (`IO_ADMISSION_REJECTED` with
+    /// Retry-After) with nothing published.
+    #[cfg(feature = "data-path")]
+    pub(crate) fn set_pieces_check(&mut self, check: super::ec::PiecesCheck<'s>) {
+        self.pieces_check = Some(check);
     }
 
     /// S4.32 S5 part 3 (item 1): `bound` is whether this PUT's W1 placement is bound copies (C3, D2;
@@ -2583,6 +2598,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 copies: ready.copies(),
                 release: None,
                 held_marker: false,
+                coverage: None,
             };
             let req = PartCommitRequest {
                 leaves: &leaves,
@@ -2693,7 +2709,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         };
         #[cfg(not(feature = "data-path"))]
         let publish_gate: Option<&dyn PublishGate> = gate.as_ref().map(|g| g as &dyn PublishGate);
-        let req = PublishRequest {
+        #[cfg_attr(not(feature = "data-path"), allow(unused_mut))]
+        let mut req = PublishRequest {
             // S4.3 C2 (R-S43C1-c): a two-sync PUT (a CopyObject destination too) publishes before its answer, so its
             // sealed records' leases guard it
             lease_guard: lease_guard(ready.oldest_lease_deadline_ns()),
@@ -2740,6 +2757,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             // S3.3: the gate's release decision, written into the version release row
             release: release.as_ref(),
             held_marker: false,
+            // S4.32 S5e part 3: field 16 is set only by an erasure-coded PUT's W6 step (`exec::ec::w6_pieces`), below
+            coverage: None,
         };
         // io.w5.after_validate (SEAM-05 §3.29): the candidate validated and its receipts collected, the publication
         // transaction (and any chunk staging) not opened
@@ -2750,6 +2769,16 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         #[cfg(feature = "data-path")]
         if !self.copies_hold(ready.receipts(), ready.copies()) {
             return PutAnswer::Refused(self.protection_refused());
+        }
+        // SEAM-05 INV-IO-17: (S4.32 S5e part 3) an erasure-coded cross-server PUT's W6 re-check of its stripes' durable
+        // pieces against a view read again, then the stage-pin confirm hook; only then its field 16, built by
+        // `exec::ec` and passed through to every row unchanged
+        #[cfg(feature = "data-path")]
+        if let Some(check) = self.pieces_check.as_ref() {
+            match check(ready.receipts(), ready.ec()) {
+                Ok(coverage) => req.coverage = coverage.map(super::ec::StripeCoverage::into_row),
+                Err(()) => return PutAnswer::Refused(self.protection_refused()),
+            }
         }
         // §21.3 F2: from here until the outcome is known, only committed() or fenced() reaches WorkerPut
         self.outcome = Outcome::Publishing;

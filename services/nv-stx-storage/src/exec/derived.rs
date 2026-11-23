@@ -1549,6 +1549,7 @@ impl<G: GuardStandIns + Send + Sync + 'static> DerivedSink<G> {
             metering_event_id: None,
             release: None,
             held_marker: false,
+            coverage: None,
         };
         let publisher = MdPublisher(
             self.meta.authority(),

@@ -391,6 +391,7 @@ fn c8_deny_retired_and_striped_rows_are_planned_before_any_read() {
             e.stripe = Some(StripeRef {
                 stripe_id: vec![0x51; 16],
                 member_index: 0,
+                member_count: 0,
             });
         },
     ];

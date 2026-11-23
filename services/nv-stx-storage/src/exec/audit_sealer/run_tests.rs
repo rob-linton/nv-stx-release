@@ -447,6 +447,18 @@ impl Mem {
             .map(|(_, (_, b))| R::decode_body(b, R::SCHEMA_VERSION).unwrap())
             .collect()
     }
+    /// (S4.32 S5e part 3) [`Mem::rows_of`]'s stored body bytes, as the writer encoded them, in key order.
+    pub(crate) fn raw_rows_of<R: Record>(&self) -> Vec<Vec<u8>> {
+        let want = core::any::type_name::<R>();
+        let types = self.types.lock().unwrap();
+        self.rows
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| types.get(*k) == Some(&want))
+            .map(|(_, (_, b))| b.to_vec())
+            .collect()
+    }
     /// (S4.18 T2-1e-1b) [`Mem::rows_of`] with each row's stored key.
     pub(crate) fn keyed_rows_of<R: Record>(&self) -> Vec<(Vec<u8>, R)> {
         let want = core::any::type_name::<R>();

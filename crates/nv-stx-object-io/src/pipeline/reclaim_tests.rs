@@ -2994,6 +2994,7 @@ fn stamp_stripe_with(
     entry.stripe = Some(StripeRef {
         stripe_id: stripe.to_vec(),
         member_index: 0,
+        member_count: 0,
     });
     raw_put(md, ctx, &dir_key(record), &entry);
     let parity_entry = RecordDirectoryEntry {
@@ -3001,6 +3002,7 @@ fn stamp_stripe_with(
         stripe: Some(StripeRef {
             stripe_id: stripe.to_vec(),
             member_index: 1,
+            member_count: 0,
         }),
         ..entry
     };

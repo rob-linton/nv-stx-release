@@ -2743,6 +2743,7 @@ mod bed_rerun {
                     voters: (1..=3).map(id).collect(),
                     target: ProtectionPolicyId::Replica3Server1,
                     default_layout: nv_stx_topology::layout::DefaultLayout::default(),
+                    protocol_floor: 0,
                 })
             }
         }
@@ -4279,6 +4280,7 @@ mod bed_rerun {
                                 ProtectionPolicyId::Replica3Server1
                             },
                             default_layout: nv_stx_topology::layout::DefaultLayout::default(),
+                            protocol_floor: 0,
                         })
                     }
 
@@ -5089,6 +5091,408 @@ mod bed_rerun {
                         BedServers::new(id(COORD), None, &[(id(B), None), (id(C), None)], admitted)
                             .is_none()
                     );
+                }
+
+                mod s5e3 {
+                    //! S4.32 slice S5e part 3 (nv-stx7 EC-chain ruling, 24 November 2026; the SEAM-03 owner's ruling on field 16): the EC
+                    //! stripe write through the REAL `route_put_with` (its W1 pre-selection and pin, the session's EC plan over the
+                    //! cluster layout's members, each peer member staged by the copier's C4 lanes to a REAL C4 target, the W6 re-check
+                    //! against a view read again, and the real publication into the bed's metadata). The EC gate is passed open as a test
+                    //! input (`W1Source::ec_gate_open`); the product constant stays closed.
+                    //!
+                    //! The cluster is 3 servers × 2 pools (case E3): the coordinator's six bed pools on server 1, and two peers on each of
+                    //! servers 2 and 3, one pool each.
+
+                    use super::*;
+
+                    use nv_stx_metadata::records::record_directory::{
+                        CoverageLevel, ProtectionCoverage,
+                    };
+                    use nv_stx_topology::layout::DefaultLayout;
+
+                    const B2: [u8; 16] = [0xB4; 16];
+                    const C2: [u8; 16] = [0xB5; 16];
+                    /// A whole raw body of one stripe (4 data records of 250 bytes under `ec_limits`; the harness binds 1000).
+                    const LEN: usize = 1000;
+
+                    /// The EC view of `inner`'s cluster: `protection.default_layout` `ec4p2`, target `target`, the record floor `floor`, the
+                    /// EC gate `gate` (a test input), a parity coder when `coder`, and (DENY) `node`'s placement epoch moved from the
+                    /// `from`-th view on (0 is the W1 pin's, 1 the W6 re-check's).
+                    struct EcSource<'w> {
+                        inner: &'w Cluster,
+                        target: ProtectionPolicyId,
+                        floor: u32,
+                        gate: bool,
+                        coder: bool,
+                        move_epoch: Option<(usize, [u8; 16])>,
+                        views: std::sync::atomic::AtomicUsize,
+                    }
+
+                    impl<'w> EcSource<'w> {
+                        fn new(inner: &'w Cluster, target: ProtectionPolicyId, floor: u32) -> Self {
+                            Self {
+                                inner,
+                                target,
+                                floor,
+                                gate: true,
+                                coder: true,
+                                move_epoch: None,
+                                views: std::sync::atomic::AtomicUsize::new(0),
+                            }
+                        }
+                    }
+
+                    impl W1Source for EcSource<'_> {
+                        fn view(&self) -> Option<W1View> {
+                            let call = self.views.fetch_add(1, SeqCst);
+                            let mut v = self.inner.view()?;
+                            v.target = self.target;
+                            v.default_layout = DefaultLayout::Ec4p2;
+                            v.protocol_floor = self.floor;
+                            if let Some((from, n)) = self.move_epoch
+                                && call >= from
+                            {
+                                let node = v
+                                    .snapshot
+                                    .nodes
+                                    .iter_mut()
+                                    .find(|x| x.node == id(n))
+                                    .unwrap();
+                                node.placement_epoch = node.placement_epoch.next().unwrap();
+                            }
+                            Some(v)
+                        }
+
+                        fn copier(&self) -> Option<Arc<Copier>> {
+                            self.inner.copier.clone()
+                        }
+
+                        fn parity_coder(
+                            &self,
+                        ) -> Option<Arc<dyn nv_stx_object_io::pipeline::ec::ParityCoder>>
+                        {
+                            self.coder.then(crate::ec::tests::test_coder)
+                        }
+
+                        fn ec_gate_open(&self) -> bool {
+                            self.gate
+                        }
+                    }
+
+                    /// The 3 × 2 world: the coordinator (server 1, six pools), B and B2 on server 2, C and C2 on server 3.
+                    fn world3x2(tag: &str, rt: &tokio::runtime::Runtime) -> World {
+                        world_with(tag, &[(B, 2), (B2, 2), (C, 3), (C2, 3)], rt, false)
+                    }
+
+                    /// One PUT of `body` on `w`'s coordinator, its W1 pin reading `src`; `node_local_ec` hands the session the node's own
+                    /// `ec_layout` wiring too.
+                    fn put_ec(
+                        rt: &tokio::runtime::Runtime,
+                        w: &World,
+                        body: &[u8],
+                        src: &dyn W1Source,
+                        node_local_ec: bool,
+                    ) -> (Result<px::Completed, PutFailure>, Arc<Outbox>) {
+                        ec_plain_route_put_crossed(
+                            rt,
+                            body,
+                            RECORD_PATH,
+                            None,
+                            |a| {
+                                let (store, scope, ec, stripe, _n) =
+                                    route_wiring_any(&w.bed, &a.ctx, a.placement, None);
+                                Wiring {
+                                    store,
+                                    scope,
+                                    stripe: Some(stripe),
+                                    ec: if node_local_ec { ec } else { None },
+                                }
+                            },
+                            Some(src),
+                        )
+                    }
+
+                    /// The E3 coverage the layout gives (Server level, 3 distinct servers, tolerating 1).
+                    fn e3(below_policy: bool) -> ProtectionCoverage {
+                        ProtectionCoverage {
+                            below_policy,
+                            distinct_servers: 3,
+                            tolerated_servers: 1,
+                            level: CoverageLevel::Server as i32,
+                        }
+                    }
+
+                    /// Each data row's bytes, read back from the node that holds it, in member order.
+                    fn data_back(
+                        rt: &tokio::runtime::Runtime,
+                        w: &World,
+                        rows: &[RecordDirectoryEntry],
+                    ) -> Vec<u8> {
+                        let mut data: Vec<&RecordDirectoryEntry> = rows
+                            .iter()
+                            .filter(|e| e.stripe.as_ref().unwrap().member_index < 4)
+                            .collect();
+                        data.sort_by_key(|e| e.stripe.as_ref().unwrap().member_index);
+                        assert_eq!(data.len(), 4, "k = 4 data rows");
+                        let mut out = Vec::new();
+                        for e in data {
+                            assert_eq!(e.placements.len(), 1, "one placement per member row");
+                            let p = &e.placements[0];
+                            let record = RecordId::from_bytes(
+                                <[u8; 16]>::try_from(e.record_id.as_slice()).unwrap(),
+                            )
+                            .unwrap();
+                            let domain = nv_stx_types::id::SecurityDomainId::from_bytes(
+                                <[u8; 16]>::try_from(e.security_domain.as_slice()).unwrap(),
+                            )
+                            .unwrap();
+                            let loc = nv_stx_format::locator::decode_locator(&p.locator).unwrap();
+                            let len = usize::try_from(e.logical_length).unwrap();
+                            let got = if p.node_id == COORD.to_vec() {
+                                rt.block_on(stored_bytes(&w.bed, record, domain, loc, len))
+                            } else {
+                                w.holders
+                                    .iter()
+                                    .find(|h| h.node.as_bytes().to_vec() == p.node_id)
+                                    .unwrap()
+                                    .read(rt, record, domain, loc, len)
+                            };
+                            out.extend(got);
+                        }
+                        out
+                    }
+
+                    /// The protobuf tags at the top level of `b` (an independent reading of the stored bytes, not the codec's).
+                    fn tags(b: &[u8]) -> Vec<(u64, Vec<u8>)> {
+                        fn varint(b: &[u8], i: &mut usize) -> u64 {
+                            let mut v = 0u64;
+                            for s in 0..10 {
+                                let x = b[*i];
+                                *i += 1;
+                                v |= u64::from(x & 0x7F) << (7 * s);
+                                if x & 0x80 == 0 {
+                                    break;
+                                }
+                            }
+                            v
+                        }
+                        let mut out = Vec::new();
+                        let mut i = 0;
+                        while i < b.len() {
+                            let key = varint(b, &mut i);
+                            let (tag, wire) = (key >> 3, key & 7);
+                            let start = i;
+                            match wire {
+                                0 => {
+                                    varint(b, &mut i);
+                                }
+                                1 => i += 8,
+                                2 => {
+                                    let n = usize::try_from(varint(b, &mut i)).unwrap();
+                                    let body = i;
+                                    i += n;
+                                    out.push((tag, b[body..i].to_vec()));
+                                    continue;
+                                }
+                                5 => i += 4,
+                                w => panic!("wire type {w}"),
+                            }
+                            out.push((tag, b[start..i].to_vec()));
+                        }
+                        out
+                    }
+
+                    /// ALLOW (nv-stx7 conditions (ii), (iii); the SEAM-03 owner's ruling): with the EC gate passed open, a whole raw PUT on
+                    /// the 3 × 2 cluster under target `ec4p2-server1` at record floor 5 is written as ONE E3 stripe through route_put: 6
+                    /// member rows (4 data, 2 parity), each on one node, at most 2 per server on 3 servers and 6 distinct pools, every peer
+                    /// member's stage DURABLE; every row carries field 16 equal to the layout's coverage (Server, 3, tolerating 1, not
+                    /// below policy) and its stripe's member count 6; the data members read back from their holders SHA-256-equal to the
+                    /// body. RED without the feature: the gate-open EC placement took main's one-node path (no stripe rows, no field 16).
+                    #[test]
+                    fn s432_s5e3_allow_e3_put_publishes_field_16_at_floor_5_and_reads_back() {
+                        let rt = mt();
+                        let w = world3x2("e3-allow", &rt);
+                        let src = EcSource::new(&w.cluster, ProtectionPolicyId::Ec4p2Server1, 5);
+                        let body = ec_plain_body(LEN, 0x5E3);
+                        let (r, md) = put_ec(&rt, &w, &body, &src, false);
+                        r.expect("acknowledged with all six pieces durable");
+                        let rows = md.mem.rows_of::<RecordDirectoryEntry>();
+                        assert_eq!(rows.len(), 6, "k + m member rows: {rows:?}");
+                        let mut per_server: std::collections::BTreeMap<u8, usize> =
+                            std::collections::BTreeMap::new();
+                        let mut pools = std::collections::BTreeSet::new();
+                        for e in &rows {
+                            let s = e.stripe.as_ref().expect("a stripe row");
+                            assert_eq!(s.member_count, 6, "the row names its stripe's k + m");
+                            assert_eq!(
+                                e.coverage,
+                                Some(e3(false)),
+                                "field 16 = the layout's coverage"
+                            );
+                            assert_eq!(e.placements.len(), 1);
+                            let node = e.placements[0].node_id.clone();
+                            let server = w
+                                .cluster
+                                .members
+                                .iter()
+                                .find(|(n, _, _)| n.to_vec() == node)
+                                .unwrap()
+                                .1;
+                            *per_server.entry(server).or_default() += 1;
+                            assert!(
+                                pools.insert(e.placements[0].pool_id.clone()),
+                                "distinct pools"
+                            );
+                        }
+                        assert_eq!(per_server.len(), 3, "3 servers: {per_server:?}");
+                        assert!(
+                            per_server.values().all(|n| *n == 2),
+                            "2 per server: {per_server:?}"
+                        );
+                        for h in &w.holders {
+                            let st = h.stages();
+                            assert_eq!(st.len(), 1, "one member staged on {:?}", h.node);
+                            assert_eq!(st[0].2, state::DURABLE, "held durable");
+                        }
+                        assert_eq!(sha(&data_back(&rt, &w, &rows)), sha(&body), "sha256-equal");
+                    }
+
+                    /// ALLOW (row S5e, DESIGN §3.6 R2): the same E3 stripe under the target `ec4p2-server2` is below policy, and its field
+                    /// 16 says so (Server, 3 servers, tolerating 1, `below_policy`).
+                    #[test]
+                    fn s432_s5e3_e3_under_target_ec4p2_server2_is_below_policy() {
+                        let rt = mt();
+                        let w = world3x2("e3-below", &rt);
+                        let src = EcSource::new(&w.cluster, ProtectionPolicyId::Ec4p2Server2, 5);
+                        let body = ec_plain_body(LEN, 0x5E4);
+                        let (r, md) = put_ec(&rt, &w, &body, &src, false);
+                        r.expect("acknowledged");
+                        let rows = md.mem.rows_of::<RecordDirectoryEntry>();
+                        assert_eq!(rows.len(), 6);
+                        assert!(
+                            rows.iter().all(|e| e.coverage == Some(e3(true))),
+                            "{rows:?}"
+                        );
+                    }
+
+                    /// DENY (nv-stx7 condition (2), the XO's requirement): at record floor 4 the same E3 stripe is written and published,
+                    /// but no row carries field 16 or a member count: each stored row's bytes hold no tag 16 and a stripe of tags 1 and 2
+                    /// only (read by an independent tag scan of the stored bytes), the form a writer before S5e produced.
+                    #[test]
+                    fn s432_s5e3_deny_floor_4_writes_no_field_16_byte_identical() {
+                        let rt = mt();
+                        let w = world3x2("e3-floor4", &rt);
+                        let src = EcSource::new(&w.cluster, ProtectionPolicyId::Ec4p2Server1, 4);
+                        let body = ec_plain_body(LEN, 0x5E5);
+                        let (r, md) = put_ec(&rt, &w, &body, &src, false);
+                        r.expect("acknowledged below the floor too");
+                        let rows = md.mem.rows_of::<RecordDirectoryEntry>();
+                        assert_eq!(rows.len(), 6, "the E3 stripe is still written");
+                        for e in &rows {
+                            assert!(e.coverage.is_none(), "no field 16 at floor 4");
+                            assert_eq!(e.stripe.as_ref().unwrap().member_count, 0);
+                        }
+                        let raw = md.mem.raw_rows_of::<RecordDirectoryEntry>();
+                        assert_eq!(raw.len(), 6);
+                        for b in &raw {
+                            let top = tags(b);
+                            assert!(
+                                top.iter().all(|(t, _)| *t != 16),
+                                "no tag 16 in the stored row"
+                            );
+                            let stripe = &top.iter().find(|(t, _)| *t == 13).expect("a stripe").1;
+                            let inner: Vec<u64> = tags(stripe).iter().map(|(t, _)| *t).collect();
+                            // member 0's index is proto3's default, so absent on the wire
+                            assert!(
+                                inner == [1, 2] || inner == [1],
+                                "StripeRef as before S5e: id and index only, no member count: {inner:?}"
+                            );
+                        }
+                        assert_eq!(sha(&data_back(&rt, &w, &rows)), sha(&body));
+                    }
+
+                    /// DENY (PRESERVE, the product's closed gate): with the EC gate closed (`protection.ec_gate_open` false), the same
+                    /// `ec4p2` cluster writes C3 copies through the copier, every row without a stripe and without field 16.
+                    #[test]
+                    fn s432_s5e3_deny_gate_closed_writes_copies_without_field_16() {
+                        let rt = mt();
+                        let w = world3x2("e3-closed", &rt);
+                        let mut src =
+                            EcSource::new(&w.cluster, ProtectionPolicyId::Ec4p2Server1, 5);
+                        src.gate = false;
+                        let forced0 = crate::exec::cross_server::gate_forced_count();
+                        let body = ec_plain_body(LEN, 0x5E6);
+                        let (r, md) = put_ec(&rt, &w, &body, &src, false);
+                        r.expect("acknowledged as copies");
+                        let rows = md.mem.rows_of::<RecordDirectoryEntry>();
+                        assert!(!rows.is_empty());
+                        for e in &rows {
+                            assert!(e.stripe.is_none(), "not EC: {e:?}");
+                            assert!(e.coverage.is_none(), "no field 16 on copies");
+                            assert_eq!(e.placements.len(), 3, "C3: 3 copies");
+                        }
+                        assert!(
+                            crate::exec::cross_server::gate_forced_count() > forced0,
+                            "the closed gate's one counter (exec::ec::GATE_REPORT) counted it"
+                        );
+                    }
+
+                    /// DENY (DESIGN §3.5 rule 2, nv-stx7: re-check at W6 against a FRESH view): a peer member's node whose placement epoch
+                    /// moved after the W1 selection is refused at W6: the PUT is a retryable 503 (Retry-After 5), nothing is published (no
+                    /// member row, no version) and every peer member stage it held is abandoned.
+                    #[test]
+                    fn s432_s5e3_deny_w6_moved_epoch_refuses_and_publishes_nothing() {
+                        let rt = mt();
+                        let w = world3x2("e3-w6", &rt);
+                        let mut src =
+                            EcSource::new(&w.cluster, ProtectionPolicyId::Ec4p2Server1, 5);
+                        src.move_epoch = Some((1, B));
+                        let body = ec_plain_body(LEN, 0x5E7);
+                        let (r, md) = put_ec(&rt, &w, &body, &src, false);
+                        retryable_503(&r, "a member's epoch moved since W1");
+                        assert!(
+                            md.mem.rows_of::<RecordDirectoryEntry>().is_empty(),
+                            "no member row published"
+                        );
+                        assert!(
+                            md.mem
+                                .rows_of::<nv_stx_metadata::records::publication::ObjectVersion>()
+                                .is_empty(),
+                            "no version"
+                        );
+                        assert!(
+                            src.views.load(SeqCst) >= 2,
+                            "the W6 re-check read a fresh view"
+                        );
+                        for h in &w.holders {
+                            let st = h.stages();
+                            assert_eq!(st.len(), 1, "{:?}", h.node);
+                            assert_eq!(st[0].2, state::ABANDONED, "the staged piece abandoned");
+                        }
+                    }
+
+                    /// DENY (the S5e part 3 finding, `route_put` W1 pin): an EC placement with no EC write is refused retryable before any
+                    /// byte, never written as main's one local copy: on a node with a node-local `ec_layout` (never combined with the
+                    /// cluster's), and with no parity coder loaded. Nothing is published and no peer is staged.
+                    #[test]
+                    fn s432_s5e3_deny_ec_placement_without_an_ec_write_is_refused() {
+                        let rt = mt();
+                        let w = world3x2("e3-noec", &rt);
+                        let body = ec_plain_body(LEN, 0x5E8);
+                        let src = EcSource::new(&w.cluster, ProtectionPolicyId::Ec4p2Server1, 5);
+                        let (r, md) = put_ec(&rt, &w, &body, &src, true);
+                        retryable_503(&r, "a node-local ec_layout under a cluster EC placement");
+                        assert!(md.mem.rows_of::<RecordDirectoryEntry>().is_empty());
+                        let mut src =
+                            EcSource::new(&w.cluster, ProtectionPolicyId::Ec4p2Server1, 5);
+                        src.coder = false;
+                        let (r, md) = put_ec(&rt, &w, &body, &src, false);
+                        retryable_503(&r, "no parity coder");
+                        assert!(md.mem.rows_of::<RecordDirectoryEntry>().is_empty());
+                        for h in &w.holders {
+                            assert!(h.stages().is_empty(), "nothing staged on {:?}", h.node);
+                        }
+                    }
                 }
             }
 

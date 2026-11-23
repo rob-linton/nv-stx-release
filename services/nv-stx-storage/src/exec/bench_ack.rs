@@ -4544,6 +4544,7 @@ pub(crate) fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishR
         release: None,
         // S6.23 MAJOR-B: set by a restart replay's publication only (`publish_replayed`)
         held_marker: false,
+        coverage: None,
     }
 }
 

@@ -113,6 +113,7 @@ pub(in crate::exec) fn publish_request_default<'a>(
         copies: None,
         release: None,
         held_marker: false,
+        coverage: None,
     }
 }
 
