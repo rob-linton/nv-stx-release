@@ -306,19 +306,19 @@ struct Plan {
     target: RebuildTarget,
 }
 
-fn refuse(code: ErrorCode) -> NvStxError {
+pub(super) fn refuse(code: ErrorCode) -> NvStxError {
     NvStxError::builder(code).build()
 }
 
 /// What is left of `until` now, in ms.
-fn left_ms(until: Deadline) -> u64 {
+pub(super) fn left_ms(until: Deadline) -> u64 {
     until
         .remaining(Instant::now())
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// The row's representation is the raw one (an unsealed, uncompressed member, as an EC stripe's raw member is written).
-fn is_raw(r: Option<&RecordRepresentation>) -> bool {
+pub(super) fn is_raw(r: Option<&RecordRepresentation>) -> bool {
     let tag = |t: Option<&RowTag>, want: nv_stx_types::repr::ReprTag| {
         t.is_some_and(|t| t.code == u32::from(want.code) && t.version == u32::from(want.version))
     };
@@ -332,7 +332,7 @@ fn is_raw(r: Option<&RecordRepresentation>) -> bool {
 }
 
 /// `tlvs` without SEGMENT_BINDING (SEAM-04 INV-PF-18: physical, the target's store binds its own copy).
-fn header_tlvs(tlvs: &[Tlv]) -> Vec<Tlv> {
+pub(super) fn header_tlvs(tlvs: &[Tlv]) -> Vec<Tlv> {
     tlvs.iter()
         .filter(|t| t.typ != TLV_SEGMENT_BINDING)
         .cloned()
@@ -362,7 +362,7 @@ pub(crate) fn confirm_staged(staged: &RebuildStaged, until: Deadline) -> Result<
     if within == 0 {
         tracing::warn!(
             ec.member = staged.member,
-            "S4.32 S6e: no time left for the rebuilt member's stage-pin probe; refused"
+            "S4.32 S6e: no time left for the staged member's stage-pin probe; refused"
         );
         return Err(refuse(err::ERR_DEADLINE_EXCEEDED));
     }
@@ -371,9 +371,256 @@ pub(crate) fn confirm_staged(staged: &RebuildStaged, until: Deadline) -> Result<
             ec.member = staged.member,
             ec.node = ?staged.target.node,
             reason = why,
-            "S4.32 S6e: the rebuilt member's stage-pin confirm refused; nothing is committed"
+            "S4.32 S6e: the staged member's stage-pin confirm refused; nothing is committed"
         );
         refuse(io::IO_ADMISSION_REJECTED)
+    })
+}
+
+/// `(k, m, max_slots_per_domain, members)` of `unit` under the layout `policy`, if `unit` is one whole stripe of it:
+/// `k + m` rows of one stripe, member `i` at position `i`, one placement each whose locator names its pool, a member
+/// count of 0 (unwritten) or `k + m`. (S4.32 S6e (b)) Shared by the rebuild and the move ([`super::ec_move`]).
+pub(super) fn stripe_members(
+    policy: ProtectionPolicyId,
+    unit: &Unit,
+    view: &ReprotectView<'_>,
+) -> Option<(u8, u8, u8, Vec<Member>)> {
+    let policy = ProtectionPolicy::catalogue(policy)?;
+    let ProtectionScheme::Ec { k, m } = policy.scheme else {
+        return None;
+    };
+    let width = usize::from(k).checked_add(usize::from(m))?;
+    if unit.rows.len() != width {
+        return None;
+    }
+    let stripe_id = unit.rows.first()?.row.stripe.as_ref()?.stripe_id.clone();
+    let mut members = Vec::with_capacity(width);
+    for (i, u) in unit.rows.iter().enumerate() {
+        let s = u.row.stripe.as_ref()?;
+        if s.stripe_id != stripe_id
+            || usize::try_from(s.member_index).ok()? != i
+            || !(s.member_count == 0 || usize::try_from(s.member_count).ok()? == width)
+        {
+            return None;
+        }
+        let [p] = u.row.placements.as_slice() else {
+            return None;
+        };
+        let node = NodeId::from_bytes(<[u8; 16]>::try_from(p.node_id.as_slice()).ok()?).ok()?;
+        let pool = <[u8; 16]>::try_from(p.pool_id.as_slice()).ok()?;
+        let loc = decode_locator(&p.locator).ok()?;
+        if loc.pool_id != pool {
+            return None;
+        }
+        members.push(Member {
+            node,
+            pool,
+            allocation: AllocationId::from_bytes(loc.allocation_id).ok()?,
+            server: view.server(&node),
+            live: view.is_live(&node),
+        });
+    }
+    Some((k, m, policy.max_slots_per_domain, members))
+}
+
+/// Member `i` of `unit` read through `io` within `until` and checked against its row: a raw record (kind DataChunk) of
+/// the row's stored length and recorded CRC32C. (S4.32 S6e (b)) Shared by the rebuild's inputs and the moved member.
+///
+/// # Errors
+/// The read's own error; `IO_INTEGRITY_FAILURE` for a record that is not its row's.
+pub(super) async fn read_checked(
+    io: &dyn RebuildIo,
+    unit: &Unit,
+    i: usize,
+    until: Deadline,
+) -> Result<Piece, NvStxError> {
+    let row = &unit
+        .rows
+        .get(i)
+        .ok_or_else(|| refuse(err::ERR_INTERNAL))?
+        .row;
+    let piece = io.read(unit, i, until).await.inspect_err(|e| {
+        tracing::warn!(
+            ec.member = i,
+            error = ?e.code(),
+            "S4.32 S6e: a member read for a re-protect step failed; nothing is staged"
+        );
+    })?;
+    // SEAM-05 INV-IO-12: every input is its row's record as stored (length and recorded CRC32C), or nothing is staged
+    let crc_ok = row.payload_crc32c == 0 || crc32c(&piece.payload) == row.payload_crc32c;
+    let len_ok = u64::try_from(piece.payload.len()).ok() == Some(row.stored_length);
+    if piece.kind != RecordKind::DataChunk.code() || !crc_ok || !len_ok {
+        tracing::warn!(
+            ec.member = i,
+            kind = piece.kind,
+            crc_ok,
+            len_ok,
+            "S4.32 S6e: a member read for a re-protect step is not its row's raw record; nothing is staged"
+        );
+        return Err(refuse(io::IO_INTEGRITY_FAILURE));
+    }
+    Ok(piece)
+}
+
+/// What [`stage_member`] stages: member `member` of the stripe `members` (`k + m` of a layout with at most `cap` per
+/// server), its stored `payload` with header `tlvs` under `staging_lease`, onto `target`.
+pub(super) struct MemberStage<'a> {
+    pub(super) kind: StepKind,
+    pub(super) shape: (u8, u8, u8),
+    pub(super) members: &'a [Member],
+    pub(super) member: usize,
+    pub(super) target: RebuildTarget,
+    pub(super) payload: Vec<u8>,
+    pub(super) tlvs: Vec<Tlv>,
+    pub(super) staging_lease: StagingLeaseId,
+}
+
+/// Stages one member's stored bytes on its target through the #4068 pin form (`PeerEcStager`, the target pinning the
+/// record from the stage's open), the stripe as it will be written (the member at its target) checked against the
+/// layout's caps first; the receipt checked to name the member's record on the target's pool. (S4.32 S6e (b)) Shared
+/// by the rebuild (regenerated bytes) and the move (the member's own stored bytes, no decode).
+///
+/// # Errors
+/// A plan over the caps (`IO_ADMISSION_REJECTED`), no allocation on the target, the stage's own refusal, or a receipt
+/// for another record, node or pool (the stage then abandoned).
+pub(super) async fn stage_member(
+    io: &dyn RebuildIo,
+    me: NodeId,
+    unit: &Unit,
+    s: MemberStage<'_>,
+    view: &ReprotectView<'_>,
+) -> Result<RebuildStaged, NvStxError> {
+    let MemberStage {
+        kind,
+        shape: (k, m, cap),
+        members,
+        member,
+        target,
+        payload,
+        tlvs,
+        staging_lease,
+    } = s;
+    let row = &unit
+        .rows
+        .get(member)
+        .ok_or_else(|| refuse(err::ERR_INTERNAL))?
+        .row;
+    let record_id = RecordId::from_bytes(
+        <[u8; 16]>::try_from(row.record_id.as_slice()).map_err(|_| refuse(err::ERR_INTERNAL))?,
+    )
+    .map_err(|_| refuse(err::ERR_INTERNAL))?;
+    let security_domain = SecurityDomainId::from_bytes(
+        <[u8; 16]>::try_from(row.security_domain.as_slice())
+            .map_err(|_| refuse(err::ERR_INTERNAL))?,
+    )
+    .map_err(|_| refuse(err::ERR_INTERNAL))?;
+    let allocation = io
+        .allocation(unit, &target.node, &target.pool)
+        .ok_or_else(|| refuse(io::IO_ADMISSION_REJECTED))?;
+    let mut slots = Vec::with_capacity(members.len());
+    let mut written = Vec::with_capacity(members.len());
+    let mut holds = Vec::with_capacity(members.len());
+    for (i, x) in members.iter().enumerate() {
+        let slot = if i == member {
+            PieceSlot {
+                node: target.node,
+                server: target.server,
+                pool: target.pool,
+                allocation,
+            }
+        } else {
+            PieceSlot {
+                node: x.node,
+                server: x.server.ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+                pool: x.pool,
+                allocation: x.allocation,
+            }
+        };
+        written.push((slot.node, slot.pool));
+        holds.push(i == member || x.live);
+        slots.push(slot);
+    }
+    // SEAM-11 INV-TOP-08: the stripe as written is within the caps, and the stage is never re-placed (no spares)
+    // SEAM-05 INV-IO-16: and its members are on distinct pools
+    let plan = PiecePlan::new(me, (k, m, cap), slots, Vec::new()).map_err(|e| {
+        tracing::warn!(
+            ec.step = ?kind,
+            ec.member = member,
+            error = ?e,
+            "S4.32 S6e: the stripe as it would be written breaks the layout's caps; nothing is staged"
+        );
+        refuse(io::IO_ADMISSION_REJECTED)
+    })?;
+    let stager = io
+        .stager(unit, plan)
+        .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+    let piece = PeerPiece {
+        member: u8::try_from(member).map_err(|_| refuse(err::ERR_INTERNAL))?,
+        node: target.node,
+        allocation,
+        record: OwnedRecord {
+            record_id,
+            kind: RecordKind::DataChunk,
+            security_domain,
+            representation: RAW,
+            logical_length: row.logical_length,
+            payload,
+            parts: Vec::new(),
+            tlvs,
+            staging_lease,
+        },
+    };
+    let budget_ms = left_ms(view.deadline);
+    let (stager, mut out) = blocking(move || {
+        let out = stager.stage(vec![piece], budget_ms);
+        (stager, out)
+    })
+    .await
+    .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+    let durable = match out.pop() {
+        Some(Ok(d)) if out.is_empty() => d,
+        other => {
+            let code = match &other {
+                Some(Err(e)) => e.code(),
+                _ => err::ERR_INTERNAL,
+            };
+            tracing::warn!(
+                ec.step = ?kind,
+                ec.member = member,
+                ec.node = ?target.node,
+                error = ?code,
+                "S4.32 S6e: the member was not staged on its target"
+            );
+            blocking(move || stager.abandon_all(PROBE_CALL_MS)).await;
+            return Err(refuse(code));
+        }
+    };
+    let r = &durable.receipt;
+    // the receipt names the member's record on the target's pool, or nothing of this stage counts
+    if durable.node != target.node || r.record_id != record_id || r.locator.pool_id != target.pool {
+        tracing::error!(
+            ec.step = ?kind,
+            ec.member = member,
+            "S4.32 S6e: the target's receipt is not the staged member's; abandoned"
+        );
+        blocking(move || stager.abandon_all(PROBE_CALL_MS)).await;
+        return Err(refuse(err::ERR_INTERNAL));
+    }
+    tracing::info!(
+        ec.step = ?kind,
+        ec.member = member,
+        ec.node = ?target.node,
+        ec.durable_us = durable.durable_us,
+        "S4.32 S6e: an EC member staged on its target"
+    );
+    Ok(RebuildStaged {
+        member,
+        target,
+        receipt: durable.receipt,
+        members: written,
+        holds,
+        selected_at: view.snapshot.clone(),
+        stager,
     })
 }
 
@@ -394,50 +641,9 @@ impl EcRebuild {
         }
     }
 
-    /// The stripe's members, if `unit` is one whole stripe of this step's layout: `k + m` rows of one stripe, member
-    /// `i` at position `i`, one placement each whose locator names its pool, a member count of 0 (unwritten) or `k + m`.
-    fn members(&self, unit: &Unit, view: &ReprotectView<'_>) -> Option<(u8, u8, u8, Vec<Member>)> {
-        let policy = ProtectionPolicy::catalogue(self.policy)?;
-        let ProtectionScheme::Ec { k, m } = policy.scheme else {
-            return None;
-        };
-        let width = usize::from(k).checked_add(usize::from(m))?;
-        if unit.rows.len() != width {
-            return None;
-        }
-        let stripe_id = unit.rows.first()?.row.stripe.as_ref()?.stripe_id.clone();
-        let mut members = Vec::with_capacity(width);
-        for (i, u) in unit.rows.iter().enumerate() {
-            let s = u.row.stripe.as_ref()?;
-            if s.stripe_id != stripe_id
-                || usize::try_from(s.member_index).ok()? != i
-                || !(s.member_count == 0 || usize::try_from(s.member_count).ok()? == width)
-            {
-                return None;
-            }
-            let [p] = u.row.placements.as_slice() else {
-                return None;
-            };
-            let node = NodeId::from_bytes(<[u8; 16]>::try_from(p.node_id.as_slice()).ok()?).ok()?;
-            let pool = <[u8; 16]>::try_from(p.pool_id.as_slice()).ok()?;
-            let loc = decode_locator(&p.locator).ok()?;
-            if loc.pool_id != pool {
-                return None;
-            }
-            members.push(Member {
-                node,
-                pool,
-                allocation: AllocationId::from_bytes(loc.allocation_id).ok()?,
-                server: view.server(&node),
-                live: view.is_live(&node),
-            });
-        }
-        Some((k, m, policy.max_slots_per_domain, members))
-    }
-
     /// The rebuild `unit` needs in `view`, if this step applies (module doc).
     fn plan(&self, unit: &Unit, view: &ReprotectView<'_>) -> Option<Plan> {
-        let (k, m, cap, members) = self.members(unit, view)?;
+        let (k, m, cap, members) = stripe_members(self.policy, unit, view)?;
         let lost = members.iter().position(|x| !x.live)?;
         // SEAM-11 INV-TOP-04: every other member's server is known, or the caps cannot be counted
         if members
@@ -515,36 +721,7 @@ impl EcRebuild {
             if have.len() == ku {
                 break;
             }
-            let row = &unit
-                .rows
-                .get(i)
-                .ok_or_else(|| refuse(err::ERR_INTERNAL))?
-                .row;
-            let piece = self
-                .io
-                .read(unit, i, view.deadline)
-                .await
-                .inspect_err(|e| {
-                    tracing::warn!(
-                        ec.member = i,
-                        error = ?e.code(),
-                        "S4.32 S6e: a member read for a rebuild failed; nothing is staged"
-                    );
-                })?;
-            // SEAM-05 INV-IO-12: every input is its row's record as stored (length and recorded CRC32C), or nothing
-            // is rebuilt from it
-            let crc_ok = row.payload_crc32c == 0 || crc32c(&piece.payload) == row.payload_crc32c;
-            let len_ok = u64::try_from(piece.payload.len()).ok() == Some(row.stored_length);
-            if piece.kind != RecordKind::DataChunk.code() || !crc_ok || !len_ok {
-                tracing::warn!(
-                    ec.member = i,
-                    kind = piece.kind,
-                    crc_ok,
-                    len_ok,
-                    "S4.32 S6e: a member read for a rebuild is not its row's raw record; nothing is staged"
-                );
-                return Err(refuse(io::IO_INTEGRITY_FAILURE));
-            }
+            let piece = read_checked(&*self.io, unit, i, view.deadline).await?;
             // one PUT framed every raw member with the same header TLVs (`put_ec`: PROFILE_CONTEXT)
             let own = header_tlvs(&piece.tlvs);
             match &tlvs {
@@ -579,125 +756,23 @@ impl EcRebuild {
             );
             return Err(refuse(io::IO_INTEGRITY_FAILURE));
         }
-        let record_id = RecordId::from_bytes(
-            <[u8; 16]>::try_from(lost_row.record_id.as_slice())
-                .map_err(|_| refuse(err::ERR_INTERNAL))?,
-        )
-        .map_err(|_| refuse(err::ERR_INTERNAL))?;
-        let security_domain = SecurityDomainId::from_bytes(
-            <[u8; 16]>::try_from(lost_row.security_domain.as_slice())
-                .map_err(|_| refuse(err::ERR_INTERNAL))?,
-        )
-        .map_err(|_| refuse(err::ERR_INTERNAL))?;
-        let allocation = self
-            .io
-            .allocation(unit, &p.target.node, &p.target.pool)
-            .ok_or_else(|| refuse(io::IO_ADMISSION_REJECTED))?;
-        let mut slots = Vec::with_capacity(p.members.len());
-        let mut written = Vec::with_capacity(p.members.len());
-        let mut holds = Vec::with_capacity(p.members.len());
-        for (i, x) in p.members.iter().enumerate() {
-            let slot = if i == p.lost {
-                PieceSlot {
-                    node: p.target.node,
-                    server: p.target.server,
-                    pool: p.target.pool,
-                    allocation,
-                }
-            } else {
-                PieceSlot {
-                    node: x.node,
-                    server: x.server.ok_or_else(|| refuse(err::ERR_INTERNAL))?,
-                    pool: x.pool,
-                    allocation: x.allocation,
-                }
-            };
-            written.push((slot.node, slot.pool));
-            holds.push(i == p.lost || x.live);
-            slots.push(slot);
-        }
-        // SEAM-11 INV-TOP-08: the stripe as written is within the caps, and the stage is never re-placed (no spares)
-        // SEAM-05 INV-IO-16: and its members are on distinct pools
-        let plan = PiecePlan::new(self.me, (p.k, p.m, p.cap), slots, Vec::new()).map_err(|e| {
-            tracing::warn!(
-                ec.member = p.lost,
-                error = ?e,
-                "S4.32 S6e: the stripe as it would be written breaks the layout's caps; nothing is staged"
-            );
-            refuse(io::IO_ADMISSION_REJECTED)
-        })?;
-        let stager = self
-            .io
-            .stager(unit, plan)
-            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
-        let piece = PeerPiece {
-            member: u8::try_from(p.lost).map_err(|_| refuse(err::ERR_INTERNAL))?,
-            node: p.target.node,
-            allocation,
-            record: OwnedRecord {
-                record_id,
-                kind: RecordKind::DataChunk,
-                security_domain,
-                representation: RAW,
-                logical_length: lost_row.logical_length,
+        stage_member(
+            &*self.io,
+            self.me,
+            unit,
+            MemberStage {
+                kind: StepKind::EcRebuild,
+                shape: (p.k, p.m, p.cap),
+                members: &p.members,
+                member: p.lost,
+                target: p.target,
                 payload,
-                parts: Vec::new(),
                 tlvs,
                 staging_lease,
             },
-        };
-        let budget_ms = left_ms(view.deadline);
-        let (stager, mut out) = blocking(move || {
-            let out = stager.stage(vec![piece], budget_ms);
-            (stager, out)
-        })
+            view,
+        )
         .await
-        .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
-        let durable = match out.pop() {
-            Some(Ok(d)) if out.is_empty() => d,
-            other => {
-                let code = match &other {
-                    Some(Err(e)) => e.code(),
-                    _ => err::ERR_INTERNAL,
-                };
-                tracing::warn!(
-                    ec.member = p.lost,
-                    ec.node = ?p.target.node,
-                    error = ?code,
-                    "S4.32 S6e: the rebuilt member was not staged on its target"
-                );
-                blocking(move || stager.abandon_all(PROBE_CALL_MS)).await;
-                return Err(refuse(code));
-            }
-        };
-        let r = &durable.receipt;
-        // the receipt names the lost record on the target's pool, or nothing of this stage counts
-        if durable.node != p.target.node
-            || r.record_id != record_id
-            || r.locator.pool_id != p.target.pool
-        {
-            tracing::error!(
-                ec.member = p.lost,
-                "S4.32 S6e: the target's receipt is not the rebuilt member's; abandoned"
-            );
-            blocking(move || stager.abandon_all(PROBE_CALL_MS)).await;
-            return Err(refuse(err::ERR_INTERNAL));
-        }
-        tracing::info!(
-            ec.member = p.lost,
-            ec.node = ?p.target.node,
-            ec.durable_us = durable.durable_us,
-            "S4.32 S6e: a lost EC member rebuilt and staged on its target"
-        );
-        Ok(RebuildStaged {
-            member: p.lost,
-            target: p.target,
-            receipt: durable.receipt,
-            members: written,
-            holds,
-            selected_at: view.snapshot.clone(),
-            stager,
-        })
     }
 }
 
@@ -727,54 +802,7 @@ impl ReprotectStep for EcRebuild {
         fresh: &ReprotectView<'_>,
     ) -> Result<(), NvStxError> {
         let _ = unit;
-        // SEAM-11 INV-TOP-41: the target is still a live, eligible member in the transaction's view
-        if !fresh.is_live(&staged.target.node) || !fresh.eligible.contains(&staged.target.node) {
-            tracing::warn!(
-                ec.member = staged.member,
-                ec.node = ?staged.target.node,
-                "S4.32 S6e: the rebuild's target is no longer live and eligible at commit; refused"
-            );
-            return Err(refuse(io::IO_ADMISSION_REJECTED));
-        }
-        // SEAM-11 INV-TOP-41: the members as written that hold bytes (the live ones and the target), each at the epoch
-        // the pass saw, over the FRESH view (per-server cap, distinct pools and epochs: `recheck_pieces`). Another
-        // member the stripe still has lost is not checked: it is not written here, holds nothing, and its absent node
-        // may show not ready, released, fenced, at a moved epoch or with its pools down; refusing on it would refuse
-        // every rebuild of the stripe that lost the most (the XO, M2 on #4088)
-        let width = staged.members.len();
-        let holding: Vec<(NodeId, DriveId)> = staged
-            .members
-            .iter()
-            .zip(&staged.holds)
-            .filter(|(_, h)| **h)
-            .map(|(x, _)| *x)
-            .collect();
-        match recheck_pieces(
-            self.policy,
-            &holding,
-            &staged.selected_at,
-            Some(fresh.snapshot),
-        ) {
-            Ok(()) => {}
-            // short of k + m slots by exactly the other lost members, and nothing else
-            Err(why)
-                if holding.len() < width
-                    && why
-                        == [Infeasibility::SlotCount {
-                            want: width,
-                            got: holding.len(),
-                        }] => {}
-            Err(why) => {
-                tracing::warn!(
-                    ec.member = staged.member,
-                    why = ?why,
-                    "S4.32 S6e: the rebuilt stripe fails its commit-time re-check; refused"
-                );
-                return Err(refuse(io::IO_ADMISSION_REJECTED));
-            }
-        }
-        // SEAM-05 INV-IO-01: then the one stage-pin probe; nothing is committed unless the stage is still Durable
-        confirm_staged(staged, fresh.deadline)
+        recheck_staged(StepKind::EcRebuild, self.policy, staged, fresh)
     }
 
     fn writes(
@@ -783,97 +811,186 @@ impl ReprotectStep for EcRebuild {
         staged: &RebuildStaged,
         view: &ReprotectView<'_>,
     ) -> Result<Vec<CasWrite>, NvStxError> {
-        let bad = |why: &'static str| {
-            tracing::error!(
-                ec.member = staged.member,
-                why,
-                "S4.32 S6e: the staged rebuild does not fit its unit; nothing is written"
-            );
-            refuse(err::ERR_INTERNAL)
-        };
-        let lost = unit.rows.get(staged.member).ok_or_else(|| bad("member"))?;
-        let r = &staged.receipt;
-        let crc_ok = lost.row.payload_crc32c == 0 || r.payload_crc32c == lost.row.payload_crc32c;
-        if r.record_id.as_bytes().as_slice() != lost.row.record_id.as_slice()
-            || r.security_domain.as_bytes().as_slice() != lost.row.security_domain.as_slice()
-            || r.node != staged.target.node
-            || r.locator.pool_id != staged.target.pool
-            || r.logical_length != lost.row.logical_length
-            || r.stored_length != lost.row.stored_length
-            || !crc_ok
-        {
-            return Err(bad("a receipt for another record, node or pool"));
-        }
-        let [old] = lost.row.placements.as_slice() else {
-            return Err(bad("placements"));
-        };
-        let locator = encode_locator(&r.locator).map_err(|_| bad("locator"))?;
-        // SEAM-05 INV-IO-35: a repair swap keeps the placement generation; the new copy's own allocation generation
-        let placement = Placement {
-            node_id: r.node.as_bytes().to_vec(),
-            pool_id: r.locator.pool_id.to_vec(),
-            locator: locator.to_vec(),
-            placement_generation: old.placement_generation,
-            allocation_generation: r.allocation_generation,
-            flush_profile: u32::from(r.flush_profile.code()),
-            qualification: u32::from(r.qualification.code()),
-            writer_epoch: r.writer_epoch,
-        };
-        let width = unit.rows.len();
-        // SEAM-03 INV-MD-38: (the XO's M3 ruling) field 16 counted from the members as they will be written, here the
-        // ones that hold their bytes (a member still on a node that is not live counts for nothing), at the floor of
-        // this transaction's view; below the stripe floor no row's field 16 is touched
-        let coverage = if stripe_coverage_writable(view.protocol_floor) {
-            let holding: Vec<(NodeId, DriveId)> = staged
-                .members
-                .iter()
-                .enumerate()
-                .filter(|(i, (n, _))| *i == staged.member || view.is_live(n))
-                .map(|(_, x)| *x)
-                .collect();
-            Some(
-                reprotect_coverage(
-                    (self.policy, self.target),
-                    &holding,
-                    width,
-                    view.snapshot,
-                    view.protocol_floor,
-                )
-                .ok_or_else(|| bad("field 16 cannot be counted at the stripe floor"))?
-                .into_row(),
-            )
-        } else {
-            None
-        };
-        let count = u32::try_from(width).map_err(|_| bad("width"))?;
-        let mut out = Vec::new();
-        for (i, u) in unit.rows.iter().enumerate() {
-            let mut next = u.row.clone();
-            if i == staged.member {
-                // a live piece is never dropped before its replacement: the lost placement is swapped in the same
-                // write that names the durable, confirmed replacement
-                next.placements = vec![placement.clone()];
-            }
-            if let Some(c) = &coverage {
-                next.coverage = Some(c.clone());
-                if let Some(s) = next.stripe.as_mut() {
-                    s.member_count = count;
-                }
-            }
-            if i == staged.member || next != u.row {
-                out.push(CasWrite {
-                    key: u.key.clone(),
-                    next,
-                    expected: u.revision,
-                });
-            }
-        }
-        Ok(out)
+        staged_writes(
+            StepKind::EcRebuild,
+            (self.policy, self.target),
+            unit,
+            staged,
+            view,
+        )
     }
 
     fn abandon(&self, staged: RebuildStaged) {
-        staged.stager.abandon_all(PROBE_CALL_MS);
+        abandon_staged(staged);
     }
+}
+
+/// `AbandonStage` of a staged member on its target. (S4.32 S6e (b)) Shared by the rebuild and the move.
+pub(super) fn abandon_staged(staged: RebuildStaged) {
+    staged.stager.abandon_all(PROBE_CALL_MS);
+}
+
+/// The commit-time re-check of a staged member (`kind`'s, of a stripe of the layout `policy`) against `fresh`, the view
+/// of the transaction: the target still live and eligible, the members as written that hold bytes passing
+/// `exec::ec::recheck_pieces` (short of `k + m` only by other lost members), then ONE stage-pin probe
+/// ([`confirm_staged`]). (S4.32 S6e (b)) Shared by the rebuild and the move.
+///
+/// # Errors
+/// `IO_ADMISSION_REJECTED` (or the probe's deadline refusal): nothing may be committed.
+pub(super) fn recheck_staged(
+    kind: StepKind,
+    policy: ProtectionPolicyId,
+    staged: &RebuildStaged,
+    fresh: &ReprotectView<'_>,
+) -> Result<(), NvStxError> {
+    // SEAM-11 INV-TOP-41: the target is still a live, eligible member in the transaction's view
+    if !fresh.is_live(&staged.target.node) || !fresh.eligible.contains(&staged.target.node) {
+        tracing::warn!(
+            ec.step = ?kind,
+            ec.member = staged.member,
+            ec.node = ?staged.target.node,
+            "S4.32 S6e: the staged member's target is no longer live and eligible at commit; refused"
+        );
+        return Err(refuse(io::IO_ADMISSION_REJECTED));
+    }
+    // SEAM-11 INV-TOP-41: the members as written that hold bytes (the live ones and the target), each at the epoch
+    // the pass saw, over the FRESH view (per-server cap, distinct pools and epochs: `recheck_pieces`). Another
+    // member the stripe still has lost is not checked: it is not written here, holds nothing, and its absent node
+    // may show not ready, released, fenced, at a moved epoch or with its pools down; refusing on it would refuse
+    // every rebuild of the stripe that lost the most (the XO, M2 on #4088)
+    let width = staged.members.len();
+    let holding: Vec<(NodeId, DriveId)> = staged
+        .members
+        .iter()
+        .zip(&staged.holds)
+        .filter(|(_, h)| **h)
+        .map(|(x, _)| *x)
+        .collect();
+    match recheck_pieces(policy, &holding, &staged.selected_at, Some(fresh.snapshot)) {
+        Ok(()) => {}
+        // short of k + m slots by exactly the other lost members, and nothing else
+        Err(why)
+            if holding.len() < width
+                && why
+                    == [Infeasibility::SlotCount {
+                        want: width,
+                        got: holding.len(),
+                    }] => {}
+        Err(why) => {
+            tracing::warn!(
+                ec.step = ?kind,
+                ec.member = staged.member,
+                why = ?why,
+                "S4.32 S6e: the stripe as written fails its commit-time re-check; refused"
+            );
+            return Err(refuse(io::IO_ADMISSION_REJECTED));
+        }
+    }
+    // SEAM-05 INV-IO-01: then the one stage-pin probe; nothing is committed unless the stage is still Durable
+    confirm_staged(staged, fresh.deadline)
+}
+
+/// The writes of a staged member (`kind`'s): ONE CasWrite on its row (its placement replaced by the receipt's, the
+/// placement generation kept) and field 16 recounted for every row of the stripe from the members as written, under
+/// the layout `policy` and the namespace's `target`, at the floor of `view` (module doc). (S4.32 S6e (b)) Shared by the
+/// rebuild and the move.
+///
+/// # Errors
+/// `ERR_INTERNAL` for a staged result that does not fit `unit`.
+pub(super) fn staged_writes(
+    kind: StepKind,
+    (policy, target): (ProtectionPolicyId, ProtectionPolicyId),
+    unit: &Unit,
+    staged: &RebuildStaged,
+    view: &ReprotectView<'_>,
+) -> Result<Vec<CasWrite>, NvStxError> {
+    let bad = |why: &'static str| {
+        tracing::error!(
+            ec.step = ?kind,
+            ec.member = staged.member,
+            why,
+            "S4.32 S6e: the staged member does not fit its unit; nothing is written"
+        );
+        refuse(err::ERR_INTERNAL)
+    };
+    let lost = unit.rows.get(staged.member).ok_or_else(|| bad("member"))?;
+    let r = &staged.receipt;
+    let crc_ok = lost.row.payload_crc32c == 0 || r.payload_crc32c == lost.row.payload_crc32c;
+    if r.record_id.as_bytes().as_slice() != lost.row.record_id.as_slice()
+        || r.security_domain.as_bytes().as_slice() != lost.row.security_domain.as_slice()
+        || r.node != staged.target.node
+        || r.locator.pool_id != staged.target.pool
+        || r.logical_length != lost.row.logical_length
+        || r.stored_length != lost.row.stored_length
+        || !crc_ok
+    {
+        return Err(bad("a receipt for another record, node or pool"));
+    }
+    let [old] = lost.row.placements.as_slice() else {
+        return Err(bad("placements"));
+    };
+    let locator = encode_locator(&r.locator).map_err(|_| bad("locator"))?;
+    // SEAM-05 INV-IO-35: a repair swap keeps the placement generation; the new copy's own allocation generation
+    let placement = Placement {
+        node_id: r.node.as_bytes().to_vec(),
+        pool_id: r.locator.pool_id.to_vec(),
+        locator: locator.to_vec(),
+        placement_generation: old.placement_generation,
+        allocation_generation: r.allocation_generation,
+        flush_profile: u32::from(r.flush_profile.code()),
+        qualification: u32::from(r.qualification.code()),
+        writer_epoch: r.writer_epoch,
+    };
+    let width = unit.rows.len();
+    // SEAM-03 INV-MD-38: (the XO's M3 ruling) field 16 counted from the members as they will be written, here the
+    // ones that hold their bytes (a member still on a node that is not live counts for nothing), at the floor of
+    // this transaction's view; below the stripe floor no row's field 16 is touched
+    let coverage = if stripe_coverage_writable(view.protocol_floor) {
+        let holding: Vec<(NodeId, DriveId)> = staged
+            .members
+            .iter()
+            .enumerate()
+            .filter(|(i, (n, _))| *i == staged.member || view.is_live(n))
+            .map(|(_, x)| *x)
+            .collect();
+        Some(
+            reprotect_coverage(
+                (policy, target),
+                &holding,
+                width,
+                view.snapshot,
+                view.protocol_floor,
+            )
+            .ok_or_else(|| bad("field 16 cannot be counted at the stripe floor"))?
+            .into_row(),
+        )
+    } else {
+        None
+    };
+    let count = u32::try_from(width).map_err(|_| bad("width"))?;
+    let mut out = Vec::new();
+    for (i, u) in unit.rows.iter().enumerate() {
+        let mut next = u.row.clone();
+        if i == staged.member {
+            // a live piece is never dropped before its replacement: the lost placement is swapped in the same
+            // write that names the durable, confirmed replacement
+            next.placements = vec![placement.clone()];
+        }
+        if let Some(c) = &coverage {
+            next.coverage = Some(c.clone());
+            if let Some(s) = next.stripe.as_mut() {
+                s.member_count = count;
+            }
+        }
+        if i == staged.member || next != u.row {
+            out.push(CasWrite {
+                key: u.key.clone(),
+                next,
+                expected: u.revision,
+            });
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

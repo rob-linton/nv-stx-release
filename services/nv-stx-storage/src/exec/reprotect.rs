@@ -306,5 +306,8 @@ pub(crate) trait ReprotectStep: Send + Sync {
 // S4.32 S6e (a): the EC rebuild step (a lost piece decoded from k members, staged on a target within the caps)
 pub(crate) mod ec_rebuild;
 
+// S4.32 S6e (b): the EC move step (a member's own bytes staged on a server holding none, no decode)
+pub(crate) mod ec_move;
+
 #[cfg(test)]
 mod tests;

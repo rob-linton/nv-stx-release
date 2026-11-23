@@ -19,6 +19,9 @@ use crate::exec::peer_stage::fetch::StoredReader;
 use crate::exec::reprotect::ec_rebuild::{EcRebuild, Piece, PieceFuture, RebuildIo};
 use crate::exec::reprotect::{CasWrite, ReprotectStep, ReprotectView, Unit, UnitRow, owner};
 
+// S4.32 S6e (b): the EC move step over this module's bed (E3 to E6 on growth, a rebalance onto a joined server)
+mod moves;
+
 /// The node the extra (fifth) server's node is: added after the PUT, so it holds no member.
 const SPARE5: [u8; 16] = [0x61; 16];
 
@@ -345,7 +348,15 @@ impl Facts {
 }
 
 fn bed6(tag: &str, extra: bool) -> Bed6 {
-    let mut c = cluster(tag, 3, 2);
+    let grow: &[[u8; 16]] = if extra { &[SPARE5] } else { &[] };
+    bed_grown(tag, 3, grow)
+}
+
+/// (S4.32 S6e (b)) A published stripe written by the coordinator and `peers` peers (each its own server, 2 pools), the
+/// cluster then grown by one node per entry of `grow` (each its own new server, 2 pools, holding no member).
+/// `bed_grown(tag, 3, ..)` is [`bed6`]'s E3 at S = 4 (2, 2, 1, 1); `bed_grown(tag, 2, ..)` an E3 at S = 3 (2, 2, 2).
+fn bed_grown(tag: &str, peers: u8, grow: &[[u8; 16]]) -> Bed6 {
+    let mut c = cluster(tag, peers, 2);
     let mut pins = Vec::new();
     c.peers = c
         .peers
@@ -405,8 +416,13 @@ fn bed6(tag: &str, extra: bool) -> Bed6 {
             StagingLeaseId::from_bytes(o.staging_lease.as_slice().try_into().unwrap()).unwrap()
         })
         .expect("harness: the stripe's RecordOwner row");
-    if extra {
-        let (n, live) = pinned(storage_node(&format!("{tag}-x"), SPARE5, 2));
+    for (i, g) in grow.iter().enumerate() {
+        let name = if i == 0 {
+            format!("{tag}-x")
+        } else {
+            format!("{tag}-x{i}")
+        };
+        let (n, live) = pinned(storage_node(&name, *g, 2));
         pins.push((n.node, live));
         stamp(&n);
         c.peers.push(n);
