@@ -469,7 +469,7 @@ impl LbLauncher {
         self.scc.release();
         // S1.6 part 3 (SEAM-19 §3.10): the role's configuration for this release is in place before the launch
         if let Some(c) = &self.config
-            && let Err(why) = c.install(LB_ROLE.0, &artifact)
+            && let Err(why) = c.install(LB_ROLE.0, &artifact, &serde_json::Map::new())
         {
             return (self.not_held(why), Miss::NotSent);
         }
