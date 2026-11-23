@@ -41,7 +41,7 @@ use super::super::ec::{
 use super::super::stripe_auth::{DescriptorAuth, encode_descriptor};
 use super::{
     EC_BUDGET_WAIT, GatherHold, InFlight, OwnedRecord, PutSession, RAW, RecordIds, WriteJob,
-    answered_all, bind_store_scope, oldest_deadline, refuse, seal_record_with,
+    bind_store_scope, oldest_deadline, refuse, seal_record_with,
 };
 
 /// An EC session's plan and the stripes written so far, in object order.
@@ -62,6 +62,26 @@ pub(super) struct EcState<'s> {
     written: Vec<Written>,
     /// S4.12b C2: the host's manifest-auth authenticator, which a sealed stripe's descriptor is tagged with.
     auth: Option<Arc<dyn DescriptorAuth>>,
+    /// S4.32 S5k (debug only): this PUT's number in the process ([`next_put`]), naming its members' durable lines.
+    put: u64,
+    /// S4.32 S5k (debug only): when [`PutSession::set_ec`] took the plan; each member's `ec.put_us` counts from it.
+    started: std::time::Instant,
+}
+
+/// S4.32 S5k: the erasure-coded PUTs this process began, numbering each PUT's durable lines (`ec.put`; a process-local
+/// sequence, no tenant or request data).
+static PUT_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The next PUT's `ec.put` (1, 2, ...).
+fn next_put() -> u64 {
+    PUT_SEQ
+        .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+        .wrapping_add(1)
+}
+
+/// The microseconds since `since` (saturating).
+fn elapsed_us(since: std::time::Instant) -> u64 {
+    u64::try_from(since.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
 /// A written stripe: its ID, its members and their CRCs in member order, the parity records' receipts, and its data
@@ -122,6 +142,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
     /// (S3 `503 SlowDown`) when no gather budget came within the wait: nothing is written, and the session writes
     /// nothing more (the PUT is never written plain for want of budget).
     pub fn set_ec(&mut self, ctx: &RequestContext, plan: EcPlan<'s>) -> Result<bool, NvStxError> {
+        // S4.32 S5k: the PUT's start for its members' durable lines (debug only)
+        let started = std::time::Instant::now();
         // S4.8 task 3: compression under an EC layout is not served; refused, never written plain or as copies
         if self.codec.is_some() {
             return Err(refuse(err::ERR_UNSUPPORTED));
@@ -250,6 +272,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             stripes,
             written: Vec::with_capacity(stripes),
             auth: None,
+            put: next_put(),
+            started,
         });
         Ok(true)
     }
@@ -495,17 +519,43 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                     };
                     jobs.push(InFlight::issue(s.drives, *pool, member_job(scope, r)));
                 }
-                // SEAM-05 INV-IO-01: the stripe is durable only with all k + m fragments durable (SEAM-04 §3.12)
-                answered_all(&mut jobs).await;
+                // SEAM-05 INV-IO-01: the stripe is durable only with all k + m fragments durable (SEAM-04 §3.12). S4.32
+                // S5k: the same wait as `answered_all`, timed, so each member's durable time is logged at debug
+                let put_us = answered_all_timed(&mut jobs, s.started).await;
                 let mut all = Vec::with_capacity(jobs.len());
-                for j in jobs {
-                    all.extend(j.receipts()?);
+                for (member, (j, us)) in jobs.into_iter().zip(put_us).enumerate() {
+                    let rs = j.receipts()?;
+                    for r in &rs {
+                        tracing::debug!(
+                            ec.put = s.put,
+                            ec.stripe = %stripe_id,
+                            ec.stripe_index = stripe_index,
+                            ec.stripes = s.stripes,
+                            ec.k = s.k,
+                            ec.m = s.m,
+                            ec.member = member,
+                            ec.peer = false,
+                            ec.node = ?r.node,
+                            ec.put_us = us,
+                            "io.put: an erasure-coded member is durable"
+                        );
+                    }
+                    all.extend(rs);
                 }
                 all
             }
             // S4.32 S4e: some members are on peer servers
             Some((peers, deadline)) => {
-                write_across(s.drives, &s.members, peers, deadline, records, stripe_index).await?
+                let timing = StripeTiming {
+                    put: s.put,
+                    stripe: &stripe_id,
+                    index: stripe_index,
+                    stripes: s.stripes,
+                    k: s.k,
+                    m: s.m,
+                    started: s.started,
+                };
+                write_across(s.drives, &s.members, peers, deadline, records, timing).await?
             }
         };
         if all.len() != k.saturating_add(m) {
@@ -580,10 +630,25 @@ async fn answered_all_timed(jobs: &mut [InFlight<'_>], started: std::time::Insta
     at.into_iter().map(|t| t.unwrap_or(0)).collect()
 }
 
+/// S4.32 S5k: what each member's durable line names besides the member, so the lines group per PUT and per stripe: the
+/// PUT's `ec.put`, the stripe's ID and index, the PUT's stripe count, the code, and the PUT's start (`ec.put_us`).
+#[derive(Clone, Copy)]
+struct StripeTiming<'a> {
+    put: u64,
+    stripe: &'a EcGroupId,
+    index: usize,
+    stripes: usize,
+    k: u8,
+    m: u8,
+    started: std::time::Instant,
+}
+
 /// S4.32 S4e: writes one stripe's `records` (member `i` = `records[i]`) over `members`, some of them on peer servers.
 /// The local members are enqueued on their pools first, then the peer members are staged through the host's `peers`
 /// (blocking this thread within the request's `deadline`), then the local writes are awaited, so both run at once.
-/// Each member's durable time is logged at debug (S4.32 S5k). The stripe is durable only when every one of its `k + m`
+/// Each member's durable time is logged at debug (S4.32 S5k): `ec.durable_us` from this stripe's start (a peer's: from
+/// its stage's send), and `ec.put_us` from the PUT's (`timing.started`; a peer's: the stage call's start plus its own
+/// `durable_us`). The stripe is durable only when every one of its `k + m`
 /// members is (SEAM-05 INV-IO-01): a peer member with no receipt fails the stripe with the host's error, after the
 /// local writes ended (their records are orphans for the reclaimer, as any abandoned PUT's are).
 ///
@@ -597,13 +662,21 @@ async fn write_across(
     peers: &dyn PeerPieces,
     deadline: Deadline,
     records: Vec<OwnedRecord>,
-    stripe_index: usize,
+    timing: StripeTiming<'_>,
 ) -> Result<Vec<DurabilityReceipt>, NvStxError> {
+    let stripe_index = timing.index;
     let n = members.len();
     if records.len() != n {
         return Err(refuse(err::ERR_INTERNAL));
     }
     let started = std::time::Instant::now();
+    // S4.32 S5k: this stripe's start from the PUT's, for each local member's `ec.put_us`
+    let stripe_at_us = u64::try_from(
+        started
+            .saturating_duration_since(timing.started)
+            .as_micros(),
+    )
+    .unwrap_or(u64::MAX);
     let mut jobs = Vec::with_capacity(n);
     let mut local_at = Vec::with_capacity(n);
     let mut pieces = Vec::with_capacity(n);
@@ -632,6 +705,8 @@ async fn write_across(
     let budget_ms = deadline
         .remaining(std::time::Instant::now())
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    // S4.32 S5k: the stage call's start from the PUT's, for each peer member's `ec.put_us`
+    let stage_at_us = elapsed_us(timing.started);
     let staged: Vec<Result<super::super::ec::PeerDurable, NvStxError>> = if budget_ms == 0 {
         pieces
             .iter()
@@ -648,11 +723,17 @@ async fn write_across(
             return Err(refuse(err::ERR_INTERNAL));
         };
         tracing::debug!(
+            ec.put = timing.put,
+            ec.stripe = %timing.stripe,
             ec.stripe_index = stripe_index,
+            ec.stripes = timing.stripes,
+            ec.k = timing.k,
+            ec.m = timing.m,
             ec.member = i,
             ec.peer = false,
             ec.node = ?r.node,
             ec.durable_us = us,
+            ec.put_us = stripe_at_us.saturating_add(us),
             "io.put: an erasure-coded member is durable"
         );
         if let Some(s) = slots.get_mut(i) {
@@ -674,11 +755,17 @@ async fn write_across(
                     && d.receipt.node == d.node =>
             {
                 tracing::debug!(
+                    ec.put = timing.put,
+                    ec.stripe = %timing.stripe,
                     ec.stripe_index = stripe_index,
+                    ec.stripes = timing.stripes,
+                    ec.k = timing.k,
+                    ec.m = timing.m,
                     ec.member = i,
                     ec.peer = true,
                     ec.node = ?d.node,
                     ec.durable_us = d.durable_us,
+                    ec.put_us = stage_at_us.saturating_add(d.durable_us),
                     "io.put: an erasure-coded member is durable"
                 );
                 if let Some(s) = slots.get_mut(i) {
