@@ -1584,7 +1584,20 @@ fn recovery_methods<S: crate::exec::source::ExecSource>(
 ) -> Option<Arc<dyn crate::recovery_host::RecoveryMethods>> {
     let rp = cfg.recovery_provider.as_ref()?;
     let (host, sealer, attempts, development, clock) = exec?;
-    Some(host.recovery_methods(development, rp.release_digest, sealer, attempts, clock))
+    // (S4.18 T4-3d) the restore read path decides with the configured CP-018 release only, as repository.get
+    #[cfg(all(feature = "backup-loopback", feature = "provider-cp-018"))]
+    let authz = cfg.cp018_provider.map(crate::meta_serve::cp018_providers);
+    #[cfg(all(feature = "backup-loopback", not(feature = "provider-cp-018")))]
+    let authz = None;
+    Some(host.recovery_methods(
+        development,
+        rp.release_digest,
+        sealer,
+        attempts,
+        clock,
+        #[cfg(feature = "backup-loopback")]
+        authz,
+    ))
 }
 
 /// See the exec-server form: a start that builds no exec server serves no recovery host method.

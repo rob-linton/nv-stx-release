@@ -66,6 +66,13 @@ impl<S: PolicyStateStore, G: GuardStandIns> ExecReads<S, G> {
         &self.store
     }
 
+    /// (S4.18 T4-3d) The store and stand-ins a restore part read authorizes over
+    /// (`crate::recovery_methods::stage::product`), the ones every GET of this server reads its view from.
+    #[cfg(feature = "backup-loopback")]
+    pub(crate) fn policy_state(&self) -> (&S, &G) {
+        (&self.store, &self.stand_ins)
+    }
+
     /// One `Dispatch`'s view of `scope` and `bucket`, for `peer`, whose admission the session verified at HELLO.
     ///
     /// # Errors

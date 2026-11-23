@@ -8,10 +8,19 @@
 //!   the failed step) are T1 `audit.required` events of the namespace (partition 0) in the same transaction as the
 //!   record, actor `nv-stx-storage` (the kernel ran the step), target the restore, action 161
 //!   (`namespaces.restores.stage`).
-//! - **The restore read path** ([`StagePort::read_object`]) authorizes as the restore's `requested_by` principal under
-//!   the RestoreStage grant (nv-stx7's Q-6), on its own 960 KiB cap; it is the next slice's. Until it lands every read
-//!   is `ERR_FEATURE_PLANNED`, so a product start issues no handle (`BeginStage` reads the sealed manifest first) and
-//!   stages nothing; it never falls back to storage's own service identity.
+//! - **The restore read path** ([`StagePort::read_object`], [`restore_read`]; nv-stx7's Q-6) authorizes as the
+//!   restore's `requested_by` principal under the RestoreStage grant, never as storage's service identity. In this
+//!   order, each refusal before anything after it is read: the kernel's grant of the lease's namespace minted now on
+//!   the live view (this instance admitted now, the namespace `Active`; else concealed); the lease's requester (the
+//!   start's verified caller) the record's `requested_by` (else concealed); storage's development switch (off:
+//!   concealed); `repository_get`'s own authorization as that requester at its verified state generation over the
+//!   record's own Destination and repository (the #2308 owner check, so a revoked requester stops the stage; the
+//!   owner's `s3:GetObject` decision; the kernel's backup read mint, whose context names the requester, so audit
+//!   attributes the read to it), each refusal its code (`ERR_CONCEALED_NOT_FOUND`, `AUZ_DENIED`, `AUZ_POLICY_CHANGED`,
+//!   or the retryable `AUZ_DEPENDENCY_UNAVAILABLE` / `MD_QUORUM_UNAVAILABLE`), never `Ok(None)`; then the read, at
+//!   most `min(max, PART_READ_MAX)` (960 KiB) bytes, the management route's 256 KiB bound untouched. `Ok(None)` is only
+//!   an object the authorized repository does not hold. A build without `backup-loopback` (no backup read mint)
+//!   answers every read `ERR_FEATURE_PLANNED`.
 
 use nv_stx_backup::restore::StageFence;
 use nv_stx_backup::restore_stage::CompleteReport;
@@ -27,15 +36,105 @@ use nv_stx_telemetry::audit::proto::{self, audit_details::Details, audit_outcome
 use nv_stx_types::id::ClusterId;
 use nv_stx_types::scope::NamespaceScope;
 
+#[cfg(feature = "backup-loopback")]
+use nv_stx_backup::restore_stage::PART_READ_MAX;
+#[cfg(feature = "backup-loopback")]
+use nv_stx_cp_019_tikv_metadata::lb_adapter::AuthzProviders;
+#[cfg(feature = "backup-loopback")]
+use nv_stx_errors::Deadline;
+#[cfg(feature = "backup-loopback")]
+use nv_stx_types::id::RepositoryId;
+
 use super::{FailStep, StageLease, StagePort};
 use crate::exec::source::ExecSource;
 use crate::recovery_methods::BlockingWriter;
 use crate::recovery_methods::port::{AuditAt, kernel_audit};
+#[cfg(feature = "backup-loopback")]
+use crate::scc_metadata::repository_get::{
+    Deps, GetInput, RepositoryRead, authorize, read_at_most,
+};
 
-/// The product stage port: the writer's CP-019 handles and the exec source's `cp019-token-root` ring.
+/// The product stage port: the writer's CP-019 handles, the exec source's `cp019-token-root` ring and (a
+/// `backup-loopback` build) the restore read path's handles.
 pub(crate) struct ProductStages<S, G, X> {
     pub(crate) writer: BlockingWriter<S, G>,
     pub(crate) source: X,
+    #[cfg(feature = "backup-loopback")]
+    pub(crate) reads: RestoreReads,
+}
+
+/// The restore read path's handles: the exec server's repository read and the host's admitted authorization providers
+/// (none: a namespace that selects one is refused, never decided by a default).
+#[cfg(feature = "backup-loopback")]
+pub(crate) struct RestoreReads {
+    pub(crate) reader: std::sync::Arc<dyn RepositoryRead>,
+    pub(crate) authz: Option<AuthzProviders>,
+}
+
+/// How long one restore part read's context lives.
+#[cfg(feature = "backup-loopback")]
+const PART_READ_CALL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// One restore part read (module docs "The restore read path"): `key` of `record`'s repository for `lease`'s restore,
+/// at most `min(max, PART_READ_MAX)` bytes, authorized over `deps` under the grant minted on `live`, read through
+/// `reader` under a context carrying `request_id`. `Ok(None)` only when the authorized repository holds no such object.
+///
+/// # Errors
+/// Every refusal as its code, nothing read after it: `ERR_CONCEALED_NOT_FOUND` (no grant, another requester,
+/// development off, another namespace's Destination or repository, a revoked or stale requester, a refused admission),
+/// `AUZ_DENIED`, `AUZ_POLICY_CHANGED`, the retryable `AUZ_DEPENDENCY_UNAVAILABLE` / `MD_QUORUM_UNAVAILABLE`, the read's
+/// own (`ERR_LIMIT_EXCEEDED` over the cap, `IO_NOT_RELEASED`, `ERR_NOT_AVAILABLE`); `ERR_INTERNAL` for a malformed
+/// record.
+#[cfg(feature = "backup-loopback")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn restore_read<S: PolicyStateStore, G: GuardStandIns>(
+    deps: &Deps<'_, S, G>,
+    reader: &dyn RepositoryRead,
+    live: &dyn nv_stx_kernel::authority::LiveAuthority,
+    lease: &StageLease,
+    record: &RestoreRecord,
+    key: &str,
+    max: usize,
+    request_id: nv_stx_types::id::RequestId,
+) -> Result<Option<Vec<u8>>, ErrorCode> {
+    // SEAM-14 INV-AUZ-34: under the restore's grant, minted now: an instance no longer admitted, or a namespace no
+    // longer Active, reads nothing
+    let _grant = crate::recovery_methods::port::policy_grant(live, deps.local, lease.scope)?;
+    let requester = lease.requester;
+    // SEAM-14 INV-AUZ-62: the restore's own requester, never storage's service identity nor another principal
+    if record.requested_by.as_slice() != requester.principal.principal.as_bytes().as_slice() {
+        tracing::warn!(
+            restore = %lease.restore.to_text(),
+            "recovery: the restore's requester is not the record's; the part read was refused"
+        );
+        return Err(err::ERR_CONCEALED_NOT_FOUND);
+    }
+    // nv-stx 4 + SEAM-19 INV-DEP-14 (F1): storage's own development switch, read for this read; off is concealed
+    if !deps.development {
+        return Err(err::ERR_CONCEALED_NOT_FOUND);
+    }
+    let dest_id = <[u8; 16]>::try_from(record.dest_id.as_slice()).map_err(|_| err::ERR_INTERNAL)?;
+    let repository = <[u8; 16]>::try_from(record.repository_id.as_slice())
+        .ok()
+        .and_then(|b| RepositoryId::from_bytes(b).ok())
+        .ok_or(err::ERR_INTERNAL)?;
+    let input = GetInput::for_restore(
+        lease.scope,
+        requester.principal,
+        requester.state_generation,
+        dest_id,
+        repository,
+        key.to_owned(),
+        request_id,
+    );
+    let deadline = Deadline::after(std::time::Instant::now(), PART_READ_CALL);
+    let authorized = authorize(deps, &input, deadline).await?;
+    // SEAM-24 INV-BAK-07: the restore read path's own cap, whatever the caller asks; never the route's 256 KiB
+    match read_at_most(reader, authorized, max.min(PART_READ_MAX)) {
+        Ok(b) => Ok(Some(b)),
+        Err(c) if c == nv_stx_errors::io::IO_NOT_FOUND => Ok(None),
+        Err(c) => Err(c),
+    }
 }
 
 /// The operation name of audit action 161 (`tools/xtask` `audit_codes`): the staging the start dispatches.
@@ -138,6 +237,51 @@ where
         })
     }
 
+    #[cfg(feature = "backup-loopback")]
+    fn read_object(
+        &self,
+        lease: &StageLease,
+        record: &RestoreRecord,
+        key: &str,
+        max: usize,
+    ) -> Result<Option<Vec<u8>>, ErrorCode> {
+        use nv_stx_kernel::ids::{self, Storage};
+        let w = &self.writer.writer;
+        let request_id = ids::mint::<Storage, nv_stx_types::id::RequestKind>(
+            &mut crate::exec::entropy::OsEntropy::new(),
+        )
+        .map_err(|_| err::ERR_INTERNAL)?;
+        let (store, stand_ins) = w.reads.policy_state();
+        let deps = Deps {
+            store,
+            stand_ins,
+            providers: self.reads.authz.as_ref(),
+            local: &w.service,
+            // SEAM-13 INV-ID-09: this instance's admission now; expired, revoked or invalid: the kernel refuses the mint
+            admission: w.admitted.admitted_now().ok(),
+            development: w.development.on(),
+        };
+        self.writer.rt.block_on(async {
+            let live = w
+                .reads
+                .recovery_live(w.service, &*w.admitted, lease.scope, &[])
+                .await
+                .map_err(|f| f.error.code())?;
+            restore_read(
+                &deps,
+                self.reads.reader.as_ref(),
+                &live,
+                lease,
+                record,
+                key,
+                max,
+                request_id,
+            )
+            .await
+        })
+    }
+
+    #[cfg(not(feature = "backup-loopback"))]
     fn read_object(
         &self,
         lease: &StageLease,
@@ -145,11 +289,12 @@ where
         key: &str,
         _max: usize,
     ) -> Result<Option<Vec<u8>>, ErrorCode> {
-        // SEAM-14 INV-AUZ-62: the restore's own principal under the RestoreStage grant, never storage's service identity
+        // the backup read mint is a backup-loopback build's only (check-layers): no restore read here, and never one as
+        // storage's own service identity
         tracing::warn!(
             restore = %lease.restore.to_text(),
             key,
-            "recovery: the restore read path is not served in this build yet; refused"
+            "recovery: no restore read path in this build; refused"
         );
         Err(err::ERR_FEATURE_PLANNED)
     }

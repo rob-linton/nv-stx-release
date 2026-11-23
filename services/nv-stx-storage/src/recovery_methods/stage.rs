@@ -146,12 +146,29 @@ struct Held {
     loaded: Option<LoadedPart>,
 }
 
+/// Whom a restore stages for (nv-stx7's Q-6): the restore start's verified caller, as the start's dispatch carried it
+/// (SEAM-17 fields 4 and 14). The restore read path authorizes as this principal, and only while it is the record's
+/// `requested_by`; never as storage's service identity.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "d2's restore start records the lease")
+)]
+pub(crate) struct StageRequester {
+    pub(crate) principal: nv_stx_types::principal::PrincipalContext,
+    /// The Principal `0x04` state generation its session was verified at (never 0).
+    pub(crate) state_generation: u64,
+}
+
 /// One restore the kernel started (module docs "Leases").
 #[derive(Clone, Debug)]
 pub(crate) struct StageLease {
     pub(crate) scope: NamespaceScope,
     pub(crate) restore: RestoreId,
     pub(crate) generation: NonZeroU64,
+    // a build without backup-loopback serves no restore read (the product port refuses before reading it)
+    #[cfg_attr(not(feature = "backup-loopback"), allow(dead_code))]
+    pub(crate) requester: StageRequester,
     session: Option<u64>,
     held: Arc<Mutex<Held>>,
 }
@@ -163,8 +180,9 @@ pub(crate) struct OpenStages {
 }
 
 impl OpenStages {
-    /// Records that the kernel started `restore` of `scope` at `generation` (d2's start): a lease no session holds yet.
-    /// A newer generation replaces the older lease, so the older generation's session stops at its next call.
+    /// Records that the kernel started `restore` of `scope` at `generation` for `requester` (d2's start): a lease no
+    /// session holds yet. A newer generation replaces the older lease, so the older generation's session stops at its
+    /// next call.
     #[cfg_attr(
         not(test),
         allow(dead_code, reason = "d2's restore start records the lease")
@@ -174,6 +192,7 @@ impl OpenStages {
         scope: NamespaceScope,
         restore: RestoreId,
         generation: NonZeroU64,
+        requester: StageRequester,
     ) {
         if let Ok(mut m) = self.held.lock() {
             m.insert(
@@ -182,6 +201,7 @@ impl OpenStages {
                     scope,
                     restore,
                     generation,
+                    requester,
                     session: None,
                     held: Arc::default(),
                 },
