@@ -4217,3 +4217,33 @@ fn q162_c1_membership_add_pending_bucket_is_own_entry_insert_only_at_the_revisio
         after.members[0].pending_buckets
     );
 }
+
+/// S4.20 P3 prerequisite (INV-MD-05): under a provider's `ProviderOwnedRecords` scope, a system-scope BillingSystem
+/// `0x1F` value carries the all-zero owner its `01 20 00` key requires (DENY: never the scope's tenant), and a
+/// tenant-scope Invoice `0x1C` value keeps the scope's tenant with no namespace (PRESERVE).
+#[test]
+fn p3_a_system_scope_provider_row_is_owned_by_no_tenant() {
+    use nv_stx_metadata::records::provider_owned::ProviderOwnedBody;
+    let t = nv_stx_types::id::TenantId::from_bytes([0x7E; 16]).unwrap();
+    let s = MetadataScope::for_test_provider_owned_records(
+        nv_stx_types::NamespaceScope {
+            tenant: t,
+            namespace: nv_stx_types::id::NamespaceId::from_bytes([0x4A; 16]).unwrap(),
+        },
+        nv_stx_types::id::CommitId::from_bytes([0x47; 16]).unwrap(),
+        "cp023.metering",
+        &[0x1C, 0x1F],
+        Deadline::after(Instant::now(), Duration::from_secs(5)),
+    )
+    .unwrap();
+    let counter = header_of::<ProviderOwnedBody<0x1F, 0x1909>>(&s).unwrap();
+    assert_eq!(
+        (counter.owner_tenant, counter.owner_namespace),
+        ([0; 16], [0; 16])
+    );
+    let invoice = header_of::<ProviderOwnedBody<0x1C, 0x1908>>(&s).unwrap();
+    assert_eq!(
+        (invoice.owner_tenant, invoice.owner_namespace),
+        ([0x7E; 16], [0; 16])
+    );
+}
