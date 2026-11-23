@@ -331,9 +331,10 @@
 //! (S4.20 P1b-1; SEAM-03 owner nv-stx5's ruling B1-B5 of 18 November 2026) [`ScopePurpose::ProviderOwnedRecords`]
 //! (47), one forwarded provider dispatch's commit, reaches two sets and nothing else:
 //! - administrative rows of the families its scope's table row lists (`MetadataScope::owned_families`), written only:
-//!   each key exactly one row under the scope's own tenant header whose `namespace_id` is the scope's own namespace, by
-//!   insert-if-absent or compare-and-set at a revision; a plain put, a delete, a point get and a range read of them are
-//!   refused (B2, B5);
+//!   each key exactly one row under the scope's own tenant header whose `namespace_id` is the scope's own namespace
+//!   (S4.20 P3 prerequisite: of a tenant-scope family naming no namespace, one row under the own tenant header; of a
+//!   system-scope family, one row under the system header `01 20 00`), by insert-if-absent or compare-and-set at a
+//!   revision; a plain put, a delete, a point get and a range read of them are refused (B2, B5);
 //! - its own namespace's OutboxConsumer `0x72` rows of the scope's OWN consumer (get, and compare-and-set forward only
 //!   from the value this transaction read, as `FeedDelivery`), and OutboxPartitionHead `0x71` rows by point get only.
 //!
@@ -344,7 +345,9 @@
 //! one forwarded provider dispatch's read, reaches the administrative rows of the families its scope's (provider,
 //! origin) row lists, under the scope's own tenant header, and nothing else: a point get of exactly one row whose
 //! `namespace_id` is the scope's own, and a range read inside `[P, strinc(P))`, `P = header ‖ family ‖ lead`, the lead
-//! running through the family's `namespace_id`, the scope's own, and not empty. Every write, delete, marker and
+//! running through the family's `namespace_id`, the scope's own, and not empty (S4.20 P3 prerequisite: a tenant-scope
+//! family's point get under the own tenant header and range inside its own `header ‖ family`; a system-scope family's
+//! point get only, under the system header). Every write, delete, marker and
 //! unchecked operation, every unbounded range read and every other domain is refused.
 //!
 //! (S4.20 P1b-2a; SEAM-03 owner nv-stx5's R1 of 19 November 2026) [`ScopePurpose::OutboxConsumerRegister`] (49), the
@@ -1652,6 +1655,8 @@ struct RevokeArm {
 struct OwnedRows {
     /// The scope's own tenant administrative header (`01 20 01 ‖ tenant`).
     header: Vec<u8>,
+    /// (S4.20 P3 prerequisite) The system administrative header (`01 20 00`): a system-scope family's rows only.
+    system_header: Vec<u8>,
     /// The families the scope's table row lists.
     families: Vec<u8>,
     /// The scope's own namespace.
@@ -2213,6 +2218,7 @@ impl ScopeGate {
                 Some(n),
             ) if !scope.owned_families().is_empty() => Some(Box::new(OwnedRows {
                 header: admin_header(AdminScope::Tenant(*t.as_bytes()))?,
+                system_header: admin_header(AdminScope::System)?,
                 families: scope.owned_families().to_vec(),
                 namespace: *n.as_bytes(),
             })),
@@ -3718,15 +3724,35 @@ impl ScopeGate {
 
     /// Under `ProviderOwnedRecords` (S4.20 P1b-1): `key` of administrative `family` is exactly one row of a family the
     /// scope's table row lists, under its own tenant header, naming its own namespace (nv-stx5's B2, B3).
+    /// (S4.20 P3 prerequisite) A tenant-scope family's key (its tuple names no namespace) is under the own tenant header,
+    /// a system-scope family's under the system header (`crate::authority::owned_key_scope`).
     fn owned_admin_key(&self, family: u8, key: &[u8]) -> Result<(), MdError> {
+        use crate::authority::OwnedKeyScope;
         let Some(o) = self.owned.as_deref() else {
             return Err(violation());
         };
-        let ok = o.families.contains(&family)
-            && key.starts_with(o.header.as_slice())
-            && key.get(o.header.len()) == Some(&family)
-            && crate::families::tuple_id(key, "namespace_id").ok() == Some(Some(o.namespace));
-        if ok { Ok(()) } else { Err(violation()) }
+        let under = |header: &[u8]| {
+            key.starts_with(header)
+                && key.get(header.len()) == Some(&family)
+                && crate::families::validate_key(key).is_ok()
+        };
+        // SEAM-03 INV-MD-02: (S4.20 P3 prerequisite) each row as the registry scopes its family: its own namespace's, its
+        // own tenant's, or the system's; never another tenant's
+        let scoped = match crate::authority::owned_key_scope(family) {
+            Some(OwnedKeyScope::Namespace(_)) => {
+                under(&o.header)
+                    && crate::families::tuple_id(key, "namespace_id").ok()
+                        == Some(Some(o.namespace))
+            }
+            Some(OwnedKeyScope::Tenant) => under(&o.header),
+            Some(OwnedKeyScope::System) => under(&o.system_header),
+            None => false,
+        };
+        if o.families.contains(&family) && scoped {
+            Ok(())
+        } else {
+            Err(violation())
+        }
     }
 
     /// Under `ProviderOwnedRead` (S4.20 P1b-3a): `range` reads administrative `family` of its row only, inside
@@ -3737,8 +3763,23 @@ impl ScopeGate {
         let Some(o) = self.owned.as_deref() else {
             return Err(violation());
         };
-        let Some(lead) = crate::authority::owned_namespace_lead(family) else {
-            return Err(violation());
+        let lead = match crate::authority::owned_key_scope(family) {
+            Some(crate::authority::OwnedKeyScope::Namespace(lead)) => lead,
+            // SEAM-03 INV-MD-07: (S4.20 P3 prerequisite) a tenant-scope family's range stays inside its own tenant's
+            // `header ‖ family` (one tenant's invoices); a system-scope family is never range-read
+            Some(crate::authority::OwnedKeyScope::Tenant) => {
+                let mut fam = o.header.clone();
+                fam.push(family);
+                let Ok(limit) = crate::key::strinc(&fam) else {
+                    return Err(violation());
+                };
+                let ok = o.families.contains(&family)
+                    && range.start.starts_with(&fam)
+                    && range.end.as_slice() <= limit.as_slice()
+                    && range.start < range.end;
+                return if ok { Ok(()) } else { Err(violation()) };
+            }
+            _ => return Err(violation()),
         };
         let fam_len = o.header.len().saturating_add(1);
         let (Some(ns_at), Some(lead_end)) = (
