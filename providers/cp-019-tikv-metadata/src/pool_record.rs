@@ -15,9 +15,13 @@
 //!   (another infrastructure family included) with `MD_SCOPE_VIOLATION` before a transaction opens, as the assignment
 //!   store does for its two families. No tenant or namespace `MetadataScope` reaches the family (the body has no
 //!   `Record` impl), as CP-019's other infrastructure writers.
+//! - **Sealed port** (part B; nv-stx5's SEAM-03 read M1). The port takes the caller, and every implementation runs
+//!   [`seal_pool_write`]: the role and the family before the transaction, and inside it a written body must decode as
+//!   the key's Pool record naming the caller's node. [`insert_pool_record`] stays the thin public entry.
 //!
-//! The record advances no RoutingGeneration `0x06` (CP-019 has no writer of that row yet, as `infra_assign`). The adopt
-//! route that calls the writer is a later PR; storage reads the records once at start (`infra_registry`).
+//! The record advances no RoutingGeneration `0x06` (CP-019 has no writer of that row yet, as `infra_assign`). Storage's
+//! adopt route (`scc_adopt`) calls the writer after `POOL.desc` is published; storage reads the records once at start
+//! (`infra_registry`), so an adopted pool opens at the next storage start.
 
 use core::future::Future;
 
@@ -34,22 +38,82 @@ use crate::infra_registry::InfraFamily;
 
 /// The store the Pool writer runs over: CP-019's `TikvAuthority` in every product build; a test's in-memory store
 /// otherwise.
+///
+/// The port is sealed by its caller (q192 G5 PR3 part B; nv-stx5's SEAM-03 read M1): every implementation runs
+/// [`seal_pool_write`] before its transaction, so an in-process holder of the store that skips
+/// [`insert_pool_record`] still cannot write as a non-storage identity, for another node, or a body that is not a Pool
+/// record.
 pub trait PoolRecordStore: Send + Sync {
-    /// One transaction: reads `key`, hands its stored value (`None` when absent) to `decide`, writes the value `decide`
-    /// answers (`None`: nothing) and commits; answers `decide`'s `T`. `decide`'s error rolls back with nothing written.
-    /// A concurrent writer of `key` fails the commit, nothing written. Only a Pool `0x08` key is ever accepted.
+    /// One transaction as `caller`: reads `key`, hands its stored value (`None` when absent) to `decide`, writes the
+    /// value `decide` answers (`None`: nothing) and commits; answers `decide`'s `T`. `decide`'s error rolls back with
+    /// nothing written. A concurrent writer of `key` fails the commit, nothing written. Only a Pool `0x08` key, a
+    /// `storage` caller and a written body that decodes as that key's Pool record naming the caller's node are ever
+    /// accepted ([`seal_pool_write`]).
     ///
     /// # Errors
-    /// `decide`'s; `MD_SCOPE_VIOLATION` for a key outside `0x08`; the store's failure class (`MD_CONFLICT` for a racing
-    /// writer).
+    /// `decide`'s; `MD_SCOPE_VIOLATION` for a key outside `0x08`, a non-storage caller or a body naming another node;
+    /// `MD_VALUE_MALFORMED` (or the codec's key code) for a body that does not decode; the store's failure class
+    /// (`MD_CONFLICT` for a racing writer).
     fn read_write<T, F>(
         &self,
+        caller: &PoolCaller,
         key: Vec<u8>,
         decide: F,
     ) -> impl Future<Output = Result<T, MdError>> + Send
     where
         T: Send,
         F: FnOnce(Option<&[u8]>) -> Result<(Option<Vec<u8>>, T), MdError> + Send;
+}
+
+/// What a port transaction's `decide` answers: the value to write (`None`: nothing) and its answer.
+pub type PoolDecision<T> = Result<(Option<Vec<u8>>, T), MdError>;
+
+/// The seal every [`PoolRecordStore`] implementation runs (the port's whole authority check, inside the impl): the
+/// caller is the `storage` role and `key` is one Pool `0x08` key, both before any transaction; the answer is `decide`
+/// wrapped so that a body it would write must decode as `key`'s Pool record (the record codec's body rules and its
+/// key/body pool binding) naming `caller`'s node, or the transaction rolls back with nothing written.
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION` for a non-storage caller or a key outside the Pool family, nothing read or written.
+pub fn seal_pool_write<T, F>(
+    caller: &PoolCaller,
+    key: &[u8],
+    decide: F,
+) -> Result<impl FnOnce(Option<&[u8]>) -> PoolDecision<T> + Send + use<T, F>, MdError>
+where
+    T: Send,
+    F: FnOnce(Option<&[u8]>) -> PoolDecision<T> + Send,
+{
+    // SEAM-03 INV-MD-02: the port's authority is the caller's verified identity: only storage writes a pool
+    if caller.role != ServiceRole::Storage {
+        tracing::warn!(
+            role = ?caller.role,
+            "q192: a Pool 0x08 port write by a non-storage identity is refused (MD_SCOPE_VIOLATION)"
+        );
+        return Err(scope_violation());
+    }
+    // SEAM-03 INV-MD-02: this port's purpose is the Pool family alone; any other key (another infrastructure family
+    // included) is refused before a transaction opens
+    if !pool_key_admitted(key) {
+        return Err(scope_violation());
+    }
+    let node = caller.node;
+    let at = key.to_vec();
+    Ok(move |stored: Option<&[u8]>| {
+        let (write, answer) = decide(stored)?;
+        if let Some(body) = &write {
+            // SEAM-03 INV-MD-05: the body written is a Pool record of this key, naming the caller's own node
+            let row = decode_pool_record(&at, body)?;
+            if row.node != node {
+                tracing::warn!(
+                    field = "node_id",
+                    "q192: a Pool 0x08 port write naming another node than the caller's is refused (MD_SCOPE_VIOLATION)"
+                );
+                return Err(scope_violation());
+            }
+        }
+        Ok((write, answer))
+    })
 }
 
 /// The admitted identity a Pool write is made as: the role and node of the process's verified SEAM-13 identity.
@@ -103,7 +167,8 @@ fn scope_violation() -> MdError {
     NvStxError::builder(md::MD_SCOPE_VIOLATION).build()
 }
 
-/// Inserts the Pool record of `row` as `caller`, if absent (module docs).
+/// Inserts the Pool record of `row` as `caller`, if absent (module docs): the thin public entry over the sealed port,
+/// which checks the caller and the row again inside the store's implementation ([`seal_pool_write`]).
 ///
 /// # Errors
 /// `MD_SCOPE_VIOLATION` when `caller` is not a `storage` identity or `row` names another node (nothing read or
@@ -135,7 +200,7 @@ pub async fn insert_pool_record<S: PoolRecordStore + ?Sized>(
     let at = key.clone();
     let want = row.clone();
     store
-        .read_write(key, move |stored| match stored {
+        .read_write(caller, key, move |stored| match stored {
             None => Ok((Some(value), PoolInsert::Inserted)),
             Some(bytes) => {
                 let have = decode_pool_record(&at, bytes)?;
@@ -173,16 +238,19 @@ pub(crate) fn pool_key_admitted(key: &[u8]) -> bool {
 }
 
 impl PoolRecordStore for TikvAuthority {
-    async fn read_write<T, F>(&self, key: Vec<u8>, decide: F) -> Result<T, MdError>
+    async fn read_write<T, F>(
+        &self,
+        caller: &PoolCaller,
+        key: Vec<u8>,
+        decide: F,
+    ) -> Result<T, MdError>
     where
         T: Send,
         F: FnOnce(Option<&[u8]>) -> Result<(Option<Vec<u8>>, T), MdError> + Send,
     {
-        // SEAM-03 INV-MD-02: this port's purpose is the Pool family alone; any other key (another infrastructure
-        // family included) is refused before a transaction opens
-        if !pool_key_admitted(&key) {
-            return Err(scope_violation());
-        }
+        // SEAM-03 INV-MD-02: the role, the family and (inside the transaction) the body and its node are checked here,
+        // whoever holds the store; nothing reaches TiKV before the first two pass
+        let decide = seal_pool_write(caller, &key, decide)?;
         crate::infra_assign::infra_read_write(self, key, decide).await
     }
 }

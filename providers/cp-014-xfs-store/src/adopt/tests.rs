@@ -1371,6 +1371,36 @@ fn m2_a_pre_created_pool_root_is_adopted_on_an_unwritable_mount_root() {
     );
 }
 
+/// DENY (nv-stx5's L5 on #4071): the mount-root listing starts at the first entry whatever the gathered root
+/// descriptor's file offset: a root fd already read to its end still sees the entry beside `nv-stx/` and refuses (a
+/// `dup` of it would share that offset and list nothing). ALLOW (PRESERVE): a root holding only `nv-stx/` passes.
+#[test]
+fn l5_the_mount_root_listing_ignores_the_root_descriptors_offset() {
+    let d = std::env::temp_dir().join(format!("nvstx-adopt-l5-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(d.join(POOL_ROOT)).unwrap();
+    fs::write(d.join("other"), b"").unwrap();
+    let root = rustix::fs::open(
+        &d,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .unwrap();
+    // read the root's own open file description to its end, moving its offset past every entry
+    let mut seen = 0usize;
+    let mut spent = Dir::new(root.try_clone().unwrap()).unwrap();
+    while let Some(e) = spent.read() {
+        e.unwrap();
+        seen += 1;
+    }
+    assert_eq!(seen, 4, ". .. nv-stx other");
+    let r = mount_root_holds_only_pool_root(&root).unwrap_err();
+    assert_eq!(r.kind, Kind::MountRootNotEmpty);
+    fs::remove_file(d.join("other")).unwrap();
+    mount_root_holds_only_pool_root(&root).unwrap();
+    let _ = fs::remove_dir_all(&d);
+}
+
 /// ALLOW (ruling 3): a re-adopt of this node's pool answers `AlreadyAdopted` with its pool ID and fs UUID, writes
 /// nothing, and leaves the tree byte-equal, with and without allocations.
 #[test]
@@ -1379,17 +1409,36 @@ fn m3_a_matching_pool_is_already_adopted_and_nothing_is_written() {
     for (name, n) in [("m3-empty", 0), ("m3-allocs", 2)] {
         let bed = Bed::new(name);
         // the pool: a managed adoption, or the bed's with allocations (the same bytes and order)
-        if n == 0 {
-            run_counted(&managed_args(&bed), &bed.host()).0.unwrap();
+        let written = if n == 0 {
+            match run_counted(&managed_args(&bed), &bed.host()).0.unwrap() {
+                Adoption::Adopted(out) => out,
+                Adoption::AlreadyAdopted { .. } => panic!("{name}: a fresh mount was adopted"),
+            }
         } else {
-            good_run(&bed, &bed.args(n));
-        }
+            good_run(&bed, &bed.args(n)).0
+        };
         let before = bed.snapshot();
         let (r, trace, draws) = run_counted(&managed_args(&bed), &bed.host());
         match r.expect("answered") {
-            Adoption::AlreadyAdopted { pool_id, fs_uuid } => {
+            Adoption::AlreadyAdopted {
+                pool_id,
+                fs_uuid,
+                attachment,
+                pool_generation,
+            } => {
                 assert_eq!(*pool_id.as_bytes(), POOL, "{name}");
                 assert_eq!(fs_uuid, UUID_BYTES, "{name}");
+                // q192 G5 PR3 part B: the identity a Pool 0x08 record names, as the first adoption wrote and observed it
+                assert_eq!(
+                    pool_generation, written.pool.pool_generation,
+                    "{name}: the descriptor's generation"
+                );
+                assert_eq!(attachment, written.attachment, "{name}: the observed class");
+                assert_eq!(
+                    attachment.class(),
+                    AttachmentClass::HostExported,
+                    "{name}: an rdma bed"
+                );
             }
             Adoption::Adopted(_) => panic!("{name}: adopted over an existing pool"),
         }

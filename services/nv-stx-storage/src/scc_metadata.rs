@@ -2584,6 +2584,7 @@ pub(crate) fn start(
     statement_digest: Option<[u8; 32]>,
     capability: Arc<crate::capability::Held>,
     pools: &[std::path::PathBuf],
+    pool_caller: nv_stx_cp_019_tikv_metadata::pool_record::PoolCaller,
     configure: impl FnOnce(ProductHandler) -> ProductHandler,
 ) {
     if boot_epoch.is_none() {
@@ -2595,10 +2596,37 @@ pub(crate) fn start(
     // does (zero without a catalog: IDs are never zero, so no descriptor reads as ours)
     let cluster = catalog.cluster().map_or([0; 16], |c| *c.as_bytes());
     // q192 G5 PR2: the pool adopt runs under the same cluster and this instance's node, over the configured pools
+    let node = *local.issuer.node.as_bytes();
+    // q192 G5 PR3 part B: it registers each adopted pool (a Pool 0x08 record) on the shared authority as storage's
+    // admitted identity; a bed build reads no record at start, so it writes none (scc_adopt module doc)
+    #[cfg(not(feature = "bed-config-source"))]
+    let register: Option<Arc<dyn crate::scc_adopt::Register>> =
+        Some(Arc::new(crate::scc_adopt::RecordRegistrar::new(
+            Arc::clone(&authority.0),
+            pool_caller,
+            tokio::runtime::Handle::current(),
+        )));
+    #[cfg(feature = "bed-config-source")]
+    let register: Option<Arc<dyn crate::scc_adopt::Register>> = {
+        let _ = pool_caller;
+        None
+    };
+    // ruling (1): the pools the signed catalog assigns to another node are never registered here
+    let foreign_pools = match catalog {
+        nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns::Catalog(c) => c
+            .pools()
+            .iter()
+            .filter(|r| *r.node.as_bytes() != node)
+            .map(|r| *r.pool.as_bytes())
+            .collect(),
+        nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns::None => Vec::new(),
+    };
     let adopter = Arc::new(crate::scc_adopt::HostAdopter::host(
         pools,
         cluster,
-        *local.issuer.node.as_bytes(),
+        node,
+        register,
+        foreign_pools,
     ));
     spawn(
         configure(

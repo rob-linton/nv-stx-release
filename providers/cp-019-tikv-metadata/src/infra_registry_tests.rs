@@ -63,15 +63,18 @@ impl PolicyStateStore for MemInfra {
 }
 
 impl PoolRecordStore for MemInfra {
-    async fn read_write<T, F>(&self, key: Vec<u8>, decide: F) -> Result<T, MdError>
+    async fn read_write<T, F>(
+        &self,
+        caller: &crate::pool_record::PoolCaller,
+        key: Vec<u8>,
+        decide: F,
+    ) -> Result<T, MdError>
     where
         T: Send,
         F: FnOnce(Option<&[u8]>) -> Result<(Option<Vec<u8>>, T), MdError> + Send,
     {
-        // the product port's family check, so a test reaching another family fails as the product would
-        if !crate::pool_record::pool_key_admitted(&key) {
-            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
-        }
+        // the product port's seal (role, family, body and node), so a test reaching past it fails as the product would
+        let decide = crate::pool_record::seal_pool_write(caller, &key, decide)?;
         let mut rows = self.rows.lock().unwrap();
         let (write, answer) = decide(rows.get(&key).map(Vec::as_slice))?;
         if let Some(v) = write {

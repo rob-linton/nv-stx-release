@@ -337,8 +337,14 @@ pub enum Adoption {
     /// The mount already holds this node's pool on this filesystem; nothing was written. Its `POOL.desc` decodes and
     /// verifies, names the request's cluster and node, and its fs UUID equals the request's and udev's for the device
     /// behind the mount root's `st_dev`; `nv-stx/a/` exists and every allocation directory holds an `ALLOC.desc` that
-    /// verifies against it.
-    AlreadyAdopted { pool_id: PoolId, fs_uuid: [u8; 16] },
+    /// verifies against it. (q192 G5 PR3 part B) It also carries the attachment discovery observed now and the
+    /// descriptor's `pool_generation`, so the caller can register the pool (a Pool `0x08` record) as it is.
+    AlreadyAdopted {
+        pool_id: PoolId,
+        fs_uuid: [u8; 16],
+        attachment: Attachment,
+        pool_generation: u64,
+    },
 }
 
 /// The management route's adoption (q192 G5 PR2; SEAM-04 §3.2 adopt row): [`adopt`]'s checks and writes, stricter
@@ -604,7 +610,12 @@ pub(crate) struct Gathered {
 /// What [`gather`] decided: write a new pool, or answer the existing one ([`adopt_managed`] only).
 pub(crate) enum Gate {
     Write(Gathered),
-    Existing { pool_id: PoolId, fs_uuid: [u8; 16] },
+    Existing {
+        pool_id: PoolId,
+        fs_uuid: [u8; 16],
+        attachment: Attachment,
+        pool_generation: u64,
+    },
 }
 
 /// Which entry point gathers: the bed's ([`adopt`], [`adopt_bed_plain_dir`]) or the management route's.
@@ -770,6 +781,8 @@ pub(crate) fn gather(req: &Target<'_>, host: &HostView, caller: Caller) -> Resul
         return Ok(Gate::Existing {
             pool_id,
             fs_uuid: pool.fs_uuid,
+            attachment: rec.attachment,
+            pool_generation: pool.pool_generation,
         });
     }
     let pool_root = pool_root_of(&root, req, euid)?;
@@ -789,15 +802,13 @@ pub(crate) fn gather(req: &Target<'_>, host: &HostView, caller: Caller) -> Resul
     }))
 }
 
-/// The managed rule for the mount root: nothing but `nv-stx/` (`.` and `..` aside), read from a duplicate of the
-/// gathered root descriptor, so the listing is of the directory every other check was bound to.
+/// The managed rule for the mount root: nothing but `nv-stx/` (`.` and `..` aside), read through a fresh open of `.`
+/// beneath the gathered root descriptor (`Dir::read_from`), so the listing is of the directory every other check was
+/// bound to and starts at its first entry: a `dup` would share the root's file offset (nv-stx5's L5 on #4071).
 fn mount_root_holds_only_pool_root(root: &OwnedFd) -> Result<(), Refusal> {
     use RefusalKind as K;
     let unreadable = |e: Errno| refuse(K::MountUnreadable, format!("mount root listing: {e}"));
-    let dup = root
-        .try_clone()
-        .map_err(|e| refuse(K::MountUnreadable, format!("dup: {e}")))?;
-    let mut d = Dir::new(dup).map_err(unreadable)?;
+    let mut d = Dir::read_from(root).map_err(unreadable)?;
     // the loop ends at the first entry that is not `.`, `..` or `nv-stx`, so at most four entries are read
     while let Some(e) = d.read() {
         let e = e.map_err(unreadable)?;
@@ -846,10 +857,8 @@ const MAX_SCANNED_ALLOCATIONS: usize = 16 * 1024;
 fn dir_names(dir: &OwnedFd, rel: &str, limit: usize) -> Result<Vec<String>, Refusal> {
     use RefusalKind as K;
     let unreadable = |e: Errno| refuse(K::PoolRootUnreadable, format!("{rel}: {e}"));
-    let dup = dir
-        .try_clone()
-        .map_err(|e| refuse(K::PoolRootUnreadable, format!("{rel}: dup: {e}")))?;
-    let mut d = Dir::new(dup).map_err(unreadable)?;
+    // a fresh open of `.` beneath `dir`, never a `dup` sharing its file offset (as the mount-root listing)
+    let mut d = Dir::read_from(dir).map_err(unreadable)?;
     let mut out = Vec::new();
     while let Some(e) = d.read() {
         let e = e.map_err(unreadable)?;
@@ -1240,9 +1249,17 @@ pub(crate) fn run_managed(
     let mut ex = Exec::new(stop);
     let r = match gather(&req.target(), host, Caller::Managed) {
         // nothing is drawn or written for an existing pool: its recorded ID answers
-        Ok(Gate::Existing { pool_id, fs_uuid }) => {
-            Ok(Adoption::AlreadyAdopted { pool_id, fs_uuid })
-        }
+        Ok(Gate::Existing {
+            pool_id,
+            fs_uuid,
+            attachment,
+            pool_generation,
+        }) => Ok(Adoption::AlreadyAdopted {
+            pool_id,
+            fs_uuid,
+            attachment,
+            pool_generation,
+        }),
         // SEAM-04 INV-PF-34: the pool ID is drawn once, only after every check passed, before the first write
         Ok(Gate::Write(g)) => match draw() {
             Ok(pool) => write_pool(&req.adopt_request(pool), g, &mut ex).map(Adoption::Adopted),

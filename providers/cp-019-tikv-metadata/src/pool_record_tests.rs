@@ -162,8 +162,79 @@ fn q192_deny_the_port_admits_only_one_pool_records_key() {
     assert!(!pool_key_admitted(&ns));
     // the in-memory store applies the same check, so the writer itself never reaches another family
     let m = MemInfra::default();
-    let e = block(m.read_write(node, |_| Ok((Some(vec![1]), ())))).unwrap_err();
+    let e = block(m.read_write(&storage(), node, |_| Ok((Some(vec![1]), ())))).unwrap_err();
     assert_eq!(e.code(), md::MD_SCOPE_VIOLATION);
     assert!(stored(&m).is_empty());
     assert_eq!(m.snapshots.load(Ordering::SeqCst), 0);
+}
+
+// ---- q192 G5 PR3 (part B): the sealed port (nv-stx5's SEAM-03 read M1) ---------------------------------------------
+//
+// These call the port directly, past `insert_pool_record`'s own checks, as an in-process holder of the store could.
+// `MemInfra`'s impl runs `seal_pool_write`, the one function `TikvAuthority`'s impl runs before `infra_read_write`
+// (which needs a live PD, so the product impl is reached here through that same function). The oracle is the stored
+// map, read back byte for byte, and whether `decide` ran at all.
+
+/// A direct port write of `row`'s encoded record as `caller`, recording whether `decide` ran.
+fn port_write(m: &MemInfra, caller: &PoolCaller, row: &PoolRow) -> (Result<(), MdError>, bool) {
+    let (key, value) = encode_pool_record(row).unwrap();
+    let ran = std::sync::atomic::AtomicBool::new(false);
+    let r = block(m.read_write(caller, key, |_| {
+        ran.store(true, Ordering::SeqCst);
+        Ok((Some(value), ()))
+    }));
+    (r, ran.load(Ordering::SeqCst))
+}
+
+/// DENY: a direct port call by every non-storage role is refused inside the impl before `decide` runs; nothing stored.
+#[test]
+fn q192_deny_the_port_refuses_a_non_storage_caller_inside_the_impl() {
+    let m = MemInfra::default();
+    let row = pool_row(1, OWN);
+    for role in ServiceRole::ALL {
+        if role == ServiceRole::Storage {
+            continue;
+        }
+        let caller = PoolCaller::for_test(role, NodeId::from_bytes([OWN; 16]).unwrap());
+        let (r, ran) = port_write(&m, &caller, &row);
+        assert_eq!(r.unwrap_err().code(), md::MD_SCOPE_VIOLATION, "{role:?}");
+        assert!(!ran, "{role:?}: decide ran before the role was checked");
+    }
+    assert!(stored(&m).is_empty());
+    // the seal itself, as TikvAuthority's impl runs it: refused before any transaction
+    let key = pool_key(&row.pool).unwrap();
+    let lb = PoolCaller::for_test(ServiceRole::Lb, NodeId::from_bytes([OWN; 16]).unwrap());
+    assert!(seal_pool_write::<(), _>(&lb, &key, |_| Ok((None, ()))).is_err());
+}
+
+/// DENY: a direct port call by storage whose body names another node, or whose body is not a Pool record of the key
+/// (garbage, or another pool's record), is refused inside the impl; nothing stored. ALLOW (PRESERVE): the same call
+/// with the caller's own node is stored.
+#[test]
+fn q192_deny_the_port_refuses_a_body_for_another_node_or_not_a_pool_record() {
+    let m = MemInfra::default();
+    let (r, ran) = port_write(&m, &storage(), &pool_row(1, 9));
+    assert_eq!(r.unwrap_err().code(), md::MD_SCOPE_VIOLATION);
+    assert!(
+        ran,
+        "the node is the body's, so it is checked inside the transaction"
+    );
+    assert!(stored(&m).is_empty(), "nothing written for another node");
+    let key = pool_key(&pool_row(1, OWN).pool).unwrap();
+    for (what, body) in [
+        ("garbage", b"garbage".to_vec()),
+        (
+            "another pool's record",
+            encode_pool_record(&pool_row(2, OWN)).unwrap().1,
+        ),
+    ] {
+        let e = block(m.read_write(&storage(), key.clone(), |_| Ok((Some(body), ())))).unwrap_err();
+        assert_eq!(e.code(), md::MD_VALUE_MALFORMED, "{what}");
+        assert!(stored(&m).is_empty(), "nothing written for {what}");
+    }
+    let (r, _) = port_write(&m, &storage(), &pool_row(1, OWN));
+    r.unwrap();
+    assert_eq!(read_back(&m), vec![pool_row(1, OWN)]);
+    // a read-only answer (nothing to write) passes the seal: the body rules bind only what is written
+    block(m.read_write(&storage(), key, |_| Ok((None, ())))).unwrap();
 }

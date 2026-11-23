@@ -1382,6 +1382,9 @@ pub(crate) async fn product_prestart(
                     capability,
                     // q192 G5 PR2: the configured pools are the only mounts the SCC pool adopt takes
                     &cfg.pools,
+                    // q192 G5 PR3 part B: the adopt registers its pool as storage's admitted identity (role and node
+                    // of the verified ServiceIdentity, never a request field)
+                    nv_stx_cp_019_tikv_metadata::pool_record::PoolCaller::of_service(&id.service),
                     // (S4.18 B3a, F1) a `backup-loopback` build serves CP-005's repository read through this exec
                     // server, deciding with the configured CP-018 release only (none admitted: a namespace selecting
                     // it is refused); each read is refused before the mint unless the current decision is development
@@ -2528,12 +2531,14 @@ async fn start_and_serve(
         // q192 G5 PR3: with an exec server (the only opening that hosts a pool), the infrastructure Pool 0x08 records
         // are read once, here, over the shared authority, and registered beside the catalog's rows (a disagreement
         // refuses that pool; an unreadable record set refuses every pool). Without one the pools stay unhosted, and the
-        // catalog's rows alone are checked
+        // catalog's rows alone are checked. Part B (nv-stx5's ruling (2)): only the records naming this node's verified
+        // node are merged; another node's record is ignored (no node: IDs are never zero, so every record is foreign)
         #[cfg(feature = "data-path")]
         let rows = match &product_sink {
-            Some((meta, _)) => {
-                rows.with_records(crate::pools::read_pool_records(meta.authority()).await)
-            }
+            Some((meta, _)) => rows.with_records(
+                crate::pools::read_pool_records(meta.authority()).await,
+                product_node.unwrap_or([0; 16]),
+            ),
             None => rows,
         };
         // P3b-2 S5: with an exec server, the GET engine on the read runtime over the shared authority, handed to the

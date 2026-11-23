@@ -368,24 +368,52 @@ impl ConfiguredRow {
     }
 }
 
-/// A pool ID as lowercase hex (refusal lines carry it; it is an identifier, never a secret).
+/// A pool or node ID as lowercase hex (refusal lines carry it; it is an identifier, never a secret).
 fn pool_hex(id: &[u8; 16]) -> String {
     id.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// (q192 G5) The registration rows of both sources: every catalog row, and every Pool `0x08` record beside them. A
-/// record that names a catalog row's pool and agrees with it on every field makes that one row [`RowSource::Both`],
-/// carrying the record's `POOL.desc` generation. A record that names it and disagrees on any field is kept as a second
-/// row of that pool, so [`row_for`] refuses the pool (`registration-sources-disagree`, fail closed); the disagreement is
-/// logged once here, at `warn`, with the pool ID and the field NAMES only. A record of a pool no catalog row names is
-/// registered by the record alone.
+/// (q192 G5) The registration rows of both sources, for the node `own_node`: every catalog row, and beside them the Pool
+/// `0x08` records that name `own_node` (part B, the SEAM-03 owner nv-stx5's ruling (2), the per-node merge):
+/// - a record naming another node is foreign: ignored, so it can never stop this node opening a pool (its catalog row
+///   of this node opens as before). When it names a pool the catalog assigns to this node it is logged once here, at
+///   `warn`, with the pool ID and both node IDs only; a foreign record of a pool this node does not name is another
+///   node's own registration and is logged at `debug`;
+/// - a record of this node that names a catalog row's pool and agrees with it on every field makes that one row
+///   [`RowSource::Both`], carrying the record's `POOL.desc` generation. One that disagrees on any field (a catalog row
+///   of another node included) is kept as a second row of that pool, so [`row_for`] refuses the pool
+///   (`registration-sources-disagree`, fail closed); the disagreement is logged once here, at `warn`, with the pool ID
+///   and the field NAMES only;
+/// - a record of this node whose pool no catalog row names is registered by the record alone (`open` then checks it
+///   against `POOL.desc`, its generation included).
 #[cfg(any(test, all(feature = "data-path", not(feature = "bed-config-source"))))]
 pub(crate) fn merge_registrations(
     catalog: Vec<ConfiguredRow>,
     records: Vec<ConfiguredRow>,
+    own_node: [u8; 16],
 ) -> Vec<ConfiguredRow> {
     let mut out = catalog;
     for rec in records {
+        // SEAM-03 INV-MD-05: a node registers only its own pools; another node's record never reaches its rows
+        if rec.node_id != own_node {
+            let ours = out
+                .iter()
+                .any(|c| c.pool_id == rec.pool_id && c.node_id == own_node);
+            if ours {
+                tracing::warn!(
+                    pool = %pool_hex(&rec.pool_id),
+                    record_node = %pool_hex(&rec.node_id),
+                    own_node = %pool_hex(&own_node),
+                    "storage: a Pool 0x08 record names another node for a pool the catalog assigns this node; the record is ignored"
+                );
+            } else {
+                tracing::debug!(
+                    pool = %pool_hex(&rec.pool_id),
+                    "storage: another node's Pool 0x08 record is not this node's registration"
+                );
+            }
+            continue;
+        }
         let same_pool = out
             .iter_mut()
             .find(|c| c.source == RowSource::Catalog && c.pool_id == rec.pool_id);
@@ -574,15 +602,17 @@ impl CatalogPoolRows {
         rows: Err("DEP_CONFIG_INVALID"),
     };
 
-    /// (q192 G5) The catalog's rows with the infrastructure Pool `0x08` records read once at start beside them
-    /// ([`merge_registrations`]: a pool is registered when a catalog row or a record names it, and refused when both do
-    /// and disagree). Records that could not be read (`Err(code)`) refuse every mount with that code: a record might
-    /// disagree with a catalog row, so the catalog alone is never used in their place (fail closed). Without a catalog
-    /// every mount stays refused (the cluster is unknown), records or not.
+    /// (q192 G5) The catalog's rows with the infrastructure Pool `0x08` records read once at start beside them, for
+    /// the node `own_node` (storage's verified node; [`merge_registrations`]: a pool is registered when a catalog row
+    /// or a record of this node names it, refused when both do and disagree, and a record of another node is ignored).
+    /// Records that could not be read (`Err(code)`) refuse every mount with that code: a record might disagree with a
+    /// catalog row, so the catalog alone is never used in their place (fail closed). Without a catalog every mount
+    /// stays refused (the cluster is unknown), records or not.
     #[cfg(any(test, feature = "data-path"))]
     pub(crate) fn with_records(
         self,
         records: Result<Vec<nv_stx_metadata::records::pool::PoolRow>, &'static str>,
+        own_node: [u8; 16],
     ) -> Self {
         let cluster = self.cluster;
         let rows = self.rows.and_then(|catalog| {
@@ -590,7 +620,7 @@ impl CatalogPoolRows {
                 .iter()
                 .map(|r| ConfiguredRow::from_record(cluster, r))
                 .collect();
-            Ok(merge_registrations(catalog, records))
+            Ok(merge_registrations(catalog, records, own_node))
         });
         Self { cluster, rows }
     }
@@ -628,8 +658,9 @@ pub(crate) const POOL_RECORDS_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// (q192 G5) Storage start's one read of the infrastructure Pool `0x08` records, through CP-019's registration source
 /// (`infra_registry`: one snapshot, bounded, every record checked). Storage has no live reload: a record written later
-/// is seen at the next start (the adopt route relaunches storage). Every node's records are answered; [`row_for`] keeps
-/// this node's. A failure is logged and answered as its error code, which refuses every mount.
+/// (an adopt, `scc_adopt`) is seen at the next start, so an adopted pool opens at the next storage start (q134
+/// relaunch or restart). Every node's records are answered; [`merge_registrations`] keeps this node's. A failure is
+/// logged and answered as its error code, which refuses every mount.
 ///
 /// # Errors
 /// The error code of the read's refusal (`MD_DEADLINE` after [`POOL_RECORDS_READ_TIMEOUT`]).
