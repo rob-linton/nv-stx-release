@@ -191,9 +191,10 @@ const INSERT_OR_REPLACE: &[WriteKind] = &[WriteKind::Insert, WriteKind::Replace]
 const INSERT_ONLY: &[WriteKind] = &[WriteKind::Insert];
 
 use nv_stx_billing::records::{
-    BILLING_SYSTEM_SCHEMA_ID, GAP_RECORD_SCHEMA_ID, INTAKE_CURSOR_SCHEMA_ID,
-    INTERVAL_STATUS_SCHEMA_ID, INTERVAL_USAGE_SCHEMA_ID, INVOICE_SCHEMA_ID, InvoiceKey,
-    LEVEL_CARRY_SCHEMA_ID, USAGE_BATCH_SCHEMA_ID, USAGE_CORRECTION_SCHEMA_ID, UsageCorrectionKey,
+    BILLING_DOCUMENT_SCHEMA_ID, BILLING_SYSTEM_SCHEMA_ID, BillingDocumentKey, GAP_RECORD_SCHEMA_ID,
+    INTAKE_CURSOR_SCHEMA_ID, INTERVAL_STATUS_SCHEMA_ID, INTERVAL_USAGE_SCHEMA_ID,
+    INVOICE_SCHEMA_ID, InvoiceKey, LEVEL_CARRY_SCHEMA_ID, USAGE_BATCH_SCHEMA_ID,
+    USAGE_CORRECTION_SCHEMA_ID, UsageCorrectionKey,
 };
 
 /// family -> (provider, write kinds, schema_id, typed decode). A new row is a reviewed PR, with its arm in [`put_row`]
@@ -304,6 +305,22 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         writer: Caller::Route,
         key_tenant: None,
     },
+    // (S4.20 P4a) BillingDocument: TENANT scope (its key `01 20 01 ‖ tenant ‖ 0x1E ‖ doc_kind ‖ doc_id` names no
+    // namespace), written by CP-023's management ROUTE only, INSERT-ONLY (append-only credit notes and payment
+    // records, SEAM-25 INV-BIL-10; the gate also admits doc_kind 2 and 3 only); the value names its key's tenant,
+    // doc_kind and doc_id, and its namespace is checked against the chain by `route_audit`
+    FamilyRow {
+        family: 0x1E,
+        provider: super::CP_023,
+        kinds: INSERT_ONLY,
+        schema_id: BILLING_DOCUMENT_SCHEMA_ID,
+        decode: decode_billing_document,
+        body_namespace: None,
+        body_key: Some(billing_document_names_key),
+        body_tenant: Some(billing_document_tenant),
+        writer: Caller::Route,
+        key_tenant: None,
+    },
     // BillingSystem kind 1 (the invoice number counter of one prefix): SYSTEM scope (`01 20 00 ‖ 0x1F ‖ kind ‖ key`),
     // insert-if-absent (the first number) and compare-and-set (the next); the CAS is what keeps two concurrent
     // finalizations gap-free (OD-BIL-10): one commits, the other is MD_CONFLICT and retries. The value names its key.
@@ -350,6 +367,9 @@ fn put_row<T: GuardedTxn>(t: &mut T, w: &CheckedWrite) -> Result<(), MdError> {
         // SEAM-03 INV-MD-16: (S4.20 P3 prerequisite) insert-if-absent or compare-and-set at the revision read: a stale
         // expectation is MD_CONFLICT at commit and nothing of the batch applies
         0x1C => put_typed::<T, 0x1C, INVOICE_SCHEMA_ID>(t, w),
+        // SEAM-03 INV-MD-02: (S4.20 P4a) the row admits insert only (check_write) and the gate the same: an existing
+        // key is MD_CONFLICT and nothing of the commit applies (SEAM-25 INV-BIL-10, append-only)
+        0x1E => put_typed::<T, 0x1E, BILLING_DOCUMENT_SCHEMA_ID>(t, w),
         0x1F => put_typed::<T, 0x1F, BILLING_SYSTEM_SCHEMA_ID>(t, w),
         _ => Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build()),
     }
@@ -368,6 +388,24 @@ fn invoice_tenant(b: &[u8]) -> Result<[u8; 16], &'static str> {
 fn invoice_names_key(tuple: &[u8], b: &[u8]) -> Result<(), &'static str> {
     let v = nv_stx_billing::records::decode_invoice(b).map_err(|e| e.0)?;
     if v.key().map_err(|e| e.0)? == InvoiceKey::from_tuple(tuple).map_err(|e| e.0)? {
+        Ok(())
+    } else {
+        Err("the value names another key")
+    }
+}
+fn decode_billing_document(b: &[u8]) -> Result<(), &'static str> {
+    nv_stx_billing::records::decode_billing_document(b)
+        .map(|_| ())
+        .map_err(|e| e.0)
+}
+fn billing_document_tenant(b: &[u8]) -> Result<[u8; 16], &'static str> {
+    let v = nv_stx_billing::records::decode_billing_document(b).map_err(|e| e.0)?;
+    v.tenant().map_err(|e| e.0)
+}
+/// (S4.20 P4a) A BillingDocument body names its key's `doc_kind ‖ doc_id`.
+fn billing_document_names_key(tuple: &[u8], b: &[u8]) -> Result<(), &'static str> {
+    let v = nv_stx_billing::records::decode_billing_document(b).map_err(|e| e.0)?;
+    if v.key().map_err(|e| e.0)? == BillingDocumentKey::from_tuple(tuple).map_err(|e| e.0)? {
         Ok(())
     } else {
         Err("the value names another key")
@@ -626,11 +664,12 @@ pub(crate) const READS: &[ReadRow] = &[
     // IntervalStatus rows by key only; (S4.20 P2-5, nv-stx5's Q4 (4)) an interval's UsageCorrections by exactly
     // `namespace_id ‖ interval_start_ms`; (S4.20 P3 prerequisite) the invoice routes' Invoice rows by key or as the
     // whole of the route tenant's family (an empty prefix), and the BillingSystem counter by key only, a key whose
-    // prefix begins with the chain tenant's id (XO tenancy ruling of 23 November 2026; `check_key_tenant`)
+    // prefix begins with the chain tenant's id (XO tenancy ruling of 23 November 2026; `check_key_tenant`); (S4.20 P4a)
+    // the credit-note and payment routes' BillingDocument rows by key or as the whole of the route tenant's family
     ReadRow {
         provider: super::CP_023,
         caller: Caller::Route,
-        families: &[0x16, 0x17, 0x1A, 0x1B, 0x1C, 0x1F],
+        families: &[0x16, 0x17, 0x1A, 0x1B, 0x1C, 0x1E, 0x1F],
         keys_only: &[0x17, 0x1F],
         exact_prefix: &[],
         prefix_only: &[(0x1B, UsageCorrectionKey::PREFIX_LEN)],
@@ -768,8 +807,12 @@ pub(crate) enum Refusal {
     PrefixNotExact,
     /// (S4.20 P3) A ROUTE commit storage cannot audit: no principal or idempotency binding, not exactly one Invoice
     /// write, or a transition other than a draft's insert or a finalization bound to this dispatch
-    /// ([`route_audit::check_route_commit`]).
+    /// ([`route_audit::check_route_commit`]). (S4.20 P4a) Also a transition the outer route operation does not make.
     Unaudited,
+    /// (S4.20 P4a, P3's storage MED) A ROUTE commit whose transition the stored rows it read in its own transaction
+    /// do not admit: a write over a Finalized invoice, a finalization of a row not Draft, a counter not moving by one,
+    /// or a document against an invoice that is not this namespace's Finalized one ([`route_audit`]).
+    StoredState,
 }
 
 impl Refusal {
@@ -800,6 +843,7 @@ impl Refusal {
             Self::KeysOnly => "keys_only_family",
             Self::PrefixNotExact => "prefix_not_exact",
             Self::Unaudited => "route_commit_unaudited",
+            Self::StoredState => "route_stored_state",
         }
     }
 
@@ -828,7 +872,8 @@ impl Refusal {
             | Self::AckBeyond
             | Self::KeysOnly
             | Self::PrefixNotExact
-            | Self::Unaudited => md::MD_SCOPE_VIOLATION,
+            | Self::Unaudited
+            | Self::StoredState => md::MD_SCOPE_VIOLATION,
         }
     }
 }
@@ -1603,9 +1648,12 @@ pub(crate) fn answer_read<D: ProviderOpsDeps>(
 }
 
 /// `outbox.consumer_ack` and `records.commit` (module docs), over `deps` and the kernel clock reading `clock`.
+/// (S4.20 P4a) `route_op` is the outer route operation the agent's relay named in the origin (`None` outside a route
+/// dispatch): a ROUTE commit's transition is tied to it ([`route_audit::check_route_commit`]).
 pub(crate) fn answer_commit<D: ProviderOpsDeps>(
     deps: &D,
     origin: &Origin,
+    route_op: Option<&str>,
     id: &[u8; 16],
     request: &DispatchRequest,
     clock: io::Result<nv_stx_kernel_clock::KernelClockReading>,
@@ -1641,7 +1689,7 @@ pub(crate) fn answer_commit<D: ProviderOpsDeps>(
     // SEAM-18 INV-TEL-02: (S4.20 P3) a ROUTE commit is one audited invoice transition (or the replay probe), else
     // nothing is granted
     let route = if caller == Caller::Route {
-        match route_audit::check_route_commit(request, &ns, &checked) {
+        match route_audit::check_route_commit(request, route_op, &ns, &checked) {
             Ok(rc) => Some(rc),
             Err(r) => return refuse_caller(op, provider, caller, r, id),
         }
@@ -2272,6 +2320,7 @@ pub(crate) async fn read_records<M: MetadataAuthority>(
         0x1A => read_family::<_, 0x1A, GAP_RECORD_SCHEMA_ID>(&mut t, c).await,
         0x1B => read_family::<_, 0x1B, USAGE_CORRECTION_SCHEMA_ID>(&mut t, c).await,
         0x1C => read_family::<_, 0x1C, INVOICE_SCHEMA_ID>(&mut t, c).await,
+        0x1E => read_family::<_, 0x1E, BILLING_DOCUMENT_SCHEMA_ID>(&mut t, c).await,
         0x1F => read_family::<_, 0x1F, BILLING_SYSTEM_SCHEMA_ID>(&mut t, c).await,
         _ => Err(Refusal::FamilyNotOwned.into()),
     };

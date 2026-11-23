@@ -192,7 +192,7 @@ impl<'a> MemOps<'a> {
         match op {
             OP_CONSUMER_READ => answer_read(self, &origin, &id, request, clock()),
             OP_CONSUMER_ACK | OP_RECORDS_COMMIT => {
-                answer_commit(self, &origin, &id, request, clock())
+                answer_commit(self, &origin, None, &id, request, clock())
             }
             OP_CONSUMER_NAMESPACES => answer_namespaces(&self.served, &origin, &id, request),
             OP_RECORDS_READ => answer_records_read(self, &origin, &id, request, clock()),

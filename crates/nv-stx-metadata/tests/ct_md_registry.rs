@@ -71,7 +71,7 @@ fn code_row(f: &Family) -> (String, u8, String, Vec<String>, String, bool) {
 fn code_table_equals_toml_registry() {
     let toml = toml_rows();
     let code: Vec<_> = all().iter().map(code_row).collect();
-    assert_eq!(toml.len(), 160);
+    assert_eq!(toml.len(), 161);
     assert_eq!(code, toml);
     // falsification: one perturbed entry is detected by the same comparison
     let mut perturbed = toml.clone();
@@ -87,7 +87,7 @@ fn code_table_equals_toml_registry() {
     // S4.20 P1b-1 administrative 0x14 IntakeCursor, 0x15 UsageBatch, 0x16 IntervalUsage and 0x1A GapRecord; S4.20 P2-2
     // administrative 0x17 IntervalStatus and 0x18 LevelCarry; S4.20 P2-5 administrative 0x1B UsageCorrection; S3.6
     // slice 1b administrative 0x2E NamespaceNameIndex; S4.10b2-1 namespace 0xC3 SecurityDomainRegistration; S4.20 P3
-    // prerequisite administrative 0x1C Invoice and 0x1F BillingSystem)
+    // prerequisite administrative 0x1C Invoice and 0x1F BillingSystem; S4.20 P4a administrative 0x1E BillingDocument)
     let count = |d: Domain| all().iter().filter(|f| f.domain == d).count();
     assert_eq!(
         (
@@ -96,7 +96,7 @@ fn code_table_equals_toml_registry() {
             count(Domain::Administrative),
             count(Domain::Deployment)
         ),
-        (76, 37, 39, 8)
+        (76, 37, 40, 8)
     );
 }
 
@@ -230,11 +230,12 @@ fn ct_md_04_every_family_key_fixture() {
     // S4.20 P2-2 administrative 0x17 and 0x18 and their key fixtures, one more positive (an anonymous LevelCarry with
     // no bucket); S4.20 P2-5 administrative 0x1B UsageCorrection and its key fixture; S3.6 slice 1b administrative
     // 0x2E NamespaceNameIndex and its key fixture; S4.10b2-1 namespace 0xC3 SecurityDomainRegistration and its key
-    // fixture; S4.20 P3 prerequisite administrative 0x1C Invoice and 0x1F BillingSystem and their key fixtures
-    assert_eq!(seen, 178, "fixture set changed or missing");
+    // fixture; S4.20 P3 prerequisite administrative 0x1C Invoice and 0x1F BillingSystem and their key fixtures; S4.20
+    // P4a administrative 0x1E BillingDocument and its key fixture
+    assert_eq!(seen, 179, "fixture set changed or missing");
     assert_eq!(
         families_ok.len(),
-        160,
+        161,
         "every registered family has a validating key fixture"
     );
 }

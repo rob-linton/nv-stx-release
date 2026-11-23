@@ -24,6 +24,10 @@ use crate::ledger::{PRINCIPAL_KIND_ANONYMOUS, PRINCIPAL_KIND_PRINCIPAL, Principa
 use crate::meter::{Aggregation, MeterOrdinal, by_ordinal};
 use crate::quantity::Quantity;
 
+// (S4.20 P4a) the 0x1E BillingDocument body: credit notes and payment records
+mod billing_document;
+pub use billing_document::*;
+
 // SEAM-25 OD-BIL-12: BIL record bodies take schema_id 0x1900-0x19FF (seam number as high byte), from 0x1901
 /// `schema_id` of the `IntakeCursor` body (SEAM-25 OD-BIL-12: `0x19xx`).
 pub const INTAKE_CURSOR_SCHEMA_ID: u16 = 0x1901;
