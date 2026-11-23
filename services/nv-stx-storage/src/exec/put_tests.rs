@@ -2594,6 +2594,37 @@ mod bed_rerun {
             keys: &KeyProviderHandle,
             store: &MemStore,
         ) -> (Result<px::Completed, PutFailure>, proto::EnvelopeScope) {
+            serve_crossed(
+                script,
+                publisher,
+                bucket,
+                meters,
+                live,
+                stamp,
+                pre_publish,
+                keys,
+                store,
+                None,
+            )
+        }
+
+        /// S4.32 S5: [`serve_keyed`] whose W1 pin reads `cross` (the cluster's bound view).
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "serve_keyed's inputs and the W1 view S5 adds"
+        )]
+        fn serve_crossed(
+            script: &mut Script,
+            publisher: &Pub,
+            bucket: Option<BucketContext>,
+            meters: &PutMeters,
+            live: Option<&nv_stx_object_io::pipeline::reclaim::LiveLeases>,
+            stamp: crate::stamp::StampClock,
+            pre_publish: Option<crate::exec::pre_publish::PrePublishGate>,
+            keys: &KeyProviderHandle,
+            store: &MemStore,
+            cross: Option<&dyn crate::exec::cross_server::W1Source>,
+        ) -> (Result<px::Completed, PutFailure>, proto::EnvelopeScope) {
             let stand_ins = bed_view::fixture();
             let reads = ExecReads::new(bed_view::store(BucketState::Active), &stand_ins);
             let mut sp = spec();
@@ -2643,6 +2674,7 @@ mod bed_rerun {
                     prior: Vec::new(),
                     hook_audit: None,
                     put_zero_copy: false,
+                    cross_server: cross,
                     dedup: Default::default(),
                 },
                 script,
@@ -2657,6 +2689,162 @@ mod bed_rerun {
                 ev(Event::StreamEnd(px::StreamEnd { total_len: 3 })),
                 ev(Event::FinalValidationPermit(permit_abc())),
             ]);
+        }
+
+        /// S4.32 S5: a W1 view of `servers` bound servers (node `b` on server `b`, one pool each), node 1 the writer,
+        /// every other node eligible; `live` turns the view on and off.
+        struct BoundView {
+            servers: std::sync::atomic::AtomicU8,
+        }
+
+        impl crate::exec::cross_server::W1Source for BoundView {
+            fn view(&self) -> Option<crate::exec::cross_server::W1View> {
+                use nv_stx_topology::placement::{
+                    NodeLifecycle, NodeView, OpaquePoolRef, PoolCapacityView, PoolState,
+                    ProtectionPolicyId, TopologySnapshot,
+                };
+                use nv_stx_types::generation::{
+                    ClusterEpoch, NodePlacementEpoch, TopologyGeneration,
+                };
+                let n = self.servers.load(std::sync::atomic::Ordering::Acquire);
+                let id = |b: u8| nv_stx_types::id::NodeId::from_bytes([b; 16]).unwrap();
+                let srv = |b: u8| {
+                    nv_stx_types::id::ServerId::from_bytes([
+                        0x50, b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ])
+                    .unwrap()
+                };
+                // three members always (T = replica3-server1); only the first `n` are eligible and bound
+                let snapshot = TopologySnapshot {
+                    generation: TopologyGeneration::new(9).unwrap(),
+                    cluster_epoch: ClusterEpoch::FIRST,
+                    nodes: (1..=3)
+                        .map(|b| NodeView {
+                            node: id(b),
+                            lifecycle: NodeLifecycle::Member,
+                            instance_ready: true,
+                            placement_epoch: NodePlacementEpoch::FIRST,
+                            server: Some(srv(b)),
+                        })
+                        .collect(),
+                    pools: (1..=3)
+                        .map(|b| PoolCapacityView {
+                            pool: OpaquePoolRef::new([b; 16]),
+                            node: id(b),
+                            state: PoolState::Active,
+                            usable_bytes: 1 << 40,
+                            free_bytes: 1 << 40,
+                        })
+                        .collect(),
+                };
+                Some(crate::exec::cross_server::W1View {
+                    snapshot,
+                    eligible: (2..=n).map(id).collect(),
+                    coordinator: id(1),
+                    voters: (1..=3).map(id).collect(),
+                    target: ProtectionPolicyId::Replica3Server1,
+                    default_layout: nv_stx_topology::layout::DefaultLayout::default(),
+                })
+            }
+        }
+
+        /// S4.32 S5 (the S5 row, DESIGN §3.6 R1): a lone server (the two peers gone from the eligible set) refuses the
+        /// PUT at its W1 pin with FAILED `IO_ADMISSION_REJECTED` (the lb's 503 SlowDown) carrying `retry_after_ms`
+        /// 5000 (`Retry-After: 5`), before `Accepted`, the W1 reservation and any byte; one ERROR on entering R, never
+        /// one per PUT. A peer back (2 servers, D2) clears R with one WARN and no operator step; with the cross-server
+        /// copier not wired the D2 PUT is still refused retryable (fail closed), never acked as one local copy. No
+        /// view (every product build today) PRESERVEs main's path.
+        #[cfg(feature = "data-path")]
+        #[test]
+        fn s432_s5_a_lone_server_refuses_503_retry_after_5_before_any_byte() {
+            use crate::exec::cross_server::{copier_missing_count, refused_count};
+            fn captured_log<T>(f: impl FnOnce() -> T) -> (T, String) {
+                #[derive(Clone, Default)]
+                struct Log(Arc<Mutex<Vec<u8>>>);
+                impl std::io::Write for Log {
+                    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                        self.0.lock().unwrap().extend_from_slice(b);
+                        Ok(b.len())
+                    }
+                    fn flush(&mut self) -> std::io::Result<()> {
+                        Ok(())
+                    }
+                }
+                let log = Log::default();
+                let w = log.clone();
+                let sub = tracing_subscriber::fmt()
+                    .with_writer(move || w.clone())
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::WARN)
+                    .finish();
+                let out = tracing::subscriber::with_default(sub, f);
+                let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+                (out, text)
+            }
+            let view = BoundView {
+                servers: std::sync::atomic::AtomicU8::new(1),
+            };
+            let put = |cross: Option<&dyn crate::exec::cross_server::W1Source>| {
+                let publisher = Pub::new(Then::Commit);
+                let store = MemStore::default();
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let (r, _) = serve_crossed(
+                    &mut s,
+                    &publisher,
+                    None,
+                    &PutMeters::default(),
+                    None,
+                    crate::stamp::tests::ANY,
+                    None,
+                    &KeyProviderHandle::Absent,
+                    &store,
+                    cross,
+                );
+                let written = store.written.lock().unwrap().len();
+                (r, s.sent.len(), written, publisher.count())
+            };
+            let refused0 = refused_count();
+            let ((), log) = captured_log(|| {
+                for _ in 0..2 {
+                    let (r, sent, written, published) = put(Some(&view));
+                    let f = r.unwrap_err();
+                    assert_eq!(f.status, RpcStatus::Failed);
+                    assert_eq!(f.error.code(), io::IO_ADMISSION_REJECTED);
+                    assert_eq!(
+                        f.error.to_status().retry_after_ms,
+                        5_000,
+                        "RpcStatus carries Retry-After: 5"
+                    );
+                    assert_eq!(
+                        (sent, written, published),
+                        (0, 0, 0),
+                        "before Accepted and any byte"
+                    );
+                }
+            });
+            assert!(refused_count() >= refused0 + 2);
+            assert_eq!(
+                log.matches("writes refused: fewer than 2 eligible servers")
+                    .count(),
+                1,
+                "one ERROR on entering R, not one per PUT: {log}"
+            );
+            // a peer comes back: R clears by itself, one WARN; the D2 PUT is refused retryable (no copier wired)
+            view.servers.store(2, std::sync::atomic::Ordering::Release);
+            let missing0 = copier_missing_count();
+            let ((), log) = captured_log(|| {
+                let (r, sent, written, _) = put(Some(&view));
+                let f = r.unwrap_err();
+                assert_eq!(f.error.code(), io::IO_ADMISSION_REJECTED);
+                assert_eq!(f.error.to_status().retry_after_ms, 5_000);
+                assert_eq!((sent, written), (0, 0), "never one local copy");
+            });
+            assert!(log.contains("writes resume"), "{log}");
+            assert!(copier_missing_count() > missing0);
+            // PRESERVE: no view is main's path, served
+            let (r, _, _, _) = put(None);
+            assert_eq!(committed_put(&r.unwrap()).etag, pv("etag-abc"));
         }
 
         /// S6.27: [`serve_with`]'s admitted 3-byte PUT, on the record path, over `store`, with `put_zero_copy` set to
@@ -2708,6 +2896,7 @@ mod bed_rerun {
                     prior: Vec::new(),
                     hook_audit: None,
                     put_zero_copy: zero_copy,
+                    cross_server: None,
                     dedup: Default::default(),
                 },
                 script,
@@ -3930,6 +4119,7 @@ mod bed_rerun {
                         prior: Vec::new(),
                         hook_audit: None,
                         put_zero_copy: false,
+                        cross_server: None,
                         dedup: Default::default(),
                     },
                     script,
@@ -4409,6 +4599,7 @@ mod bed_rerun {
                         prior: Vec::new(),
                         hook_audit: None,
                         put_zero_copy: false,
+                        cross_server: None,
                         dedup: Default::default(),
                     },
                     script,
@@ -8444,6 +8635,7 @@ mod bed_rerun {
                             prior: Vec::new(),
                             hook_audit: None,
                             put_zero_copy: false,
+                            cross_server: None,
                             dedup: Default::default(),
                         },
                         &mut s,
@@ -9674,6 +9866,7 @@ mod bed_rerun {
                             prior: Vec::new(),
                             hook_audit: None,
                             put_zero_copy: false,
+                            cross_server: None,
                             dedup: Default::default(),
                         },
                         &mut s,
@@ -14315,8 +14508,9 @@ mod bed_rerun {
             /// by the harness), each small PUT a default one-sync start would hold and answer early is served two-sync
             /// (published before its answer, no held record, no background publication), counted once per PUT, with ONE
             /// ERROR, at the change, for the three PUTs; the process keeps serving. Live change: the next PUT's W1 pin
-            /// reads a change back to `two-sync` and is answered one-sync again (counted no more), and a change to
-            /// `one-sync-holders` again logs its ERROR once more and sends the next PUT to two-sync.
+            /// reads a change back to `two-sync`, which S4.32 S5 makes two-sync for bound copies as well (nv-stx5
+            /// MED-2; counted no more), and a change to `one-sync-holders` again logs its ERROR once more and sends the
+            /// next PUT to two-sync.
             #[cfg(feature = "data-path")]
             #[test]
             fn s432_s9_one_sync_holders_with_the_gate_closed_takes_two_sync_and_a_live_change_applies_to_the_next_put()
@@ -14366,25 +14560,20 @@ mod bed_rerun {
                     log.contains("protection.ack_mode") && log.contains("two-sync is used"),
                     "{log}"
                 );
-                // a live change back to the default: the next PUT is answered one-sync, before its publication
+                // a live change back to the default: S4.32 S5 (nv-stx5 MED-2) ends the q90 single-copy one-sync for
+                // bound copies, so the next PUT over them takes two-sync too, published before its answer, and the
+                // default counts nothing (a case U write keeps q90 one-sync: the PRESERVE test below)
                 let ((), log) = captured_log(|| {
                     ack.set_ack_mode(AckMode::TwoSync);
                     put();
                 });
                 assert_eq!(
                     sync.count(),
-                    3,
-                    "no synchronous publication: one-sync again"
+                    4,
+                    "S5: bound copies under two-sync are published before the answer"
                 );
-                assert_eq!(
-                    store.written.lock().unwrap().len(),
-                    1,
-                    "its one held record"
-                );
-                assert!(held.seen().is_empty(), "answered before the publication");
-                held.release();
-                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
-                assert_eq!(held.seen().len(), 1, "published in the background");
+                assert!(store.written.lock().unwrap().is_empty(), "no held record");
+                assert!(held.seen().is_empty(), "no background publication");
                 assert_eq!(
                     ack.ack_mode_two_sync_count(),
                     3,
@@ -14396,7 +14585,7 @@ mod bed_rerun {
                     ack.set_ack_mode(AckMode::OneSyncHolders);
                     put();
                 });
-                assert_eq!(sync.count(), 4, "two-sync again");
+                assert_eq!(sync.count(), 5, "two-sync again");
                 assert_eq!(ack.ack_mode_two_sync_count(), 4);
                 assert_eq!(log.matches("ERROR").count(), 1, "{log}");
             }

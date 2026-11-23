@@ -199,6 +199,11 @@ enum Progress {
 }
 
 impl FetchInFlight {
+    /// The stream the fetch rides.
+    pub(super) fn stream(&self) -> u64 {
+        self.stream
+    }
+
     /// Whether this fetch rides `stream` (the acceptor's EVENT routing).
     pub(super) fn is_on(&self, stream: u64) -> bool {
         self.stream == stream
@@ -552,6 +557,9 @@ impl<H: StageHost> PeerTarget<H> {
             outstanding: Vec::new(),
             _reserved: reserved,
         });
+        // SEAM-09 INV-TR-15: (S4.32 S5, #3910 M2) the fetch holds the node budget only while the coordinator grants
+        // and releases, and never past its REQUEST's budget
+        session.stall.start_fetch(session.request_budget_ms);
         Ok(resp)
     }
 
@@ -574,14 +582,34 @@ impl<H: StageHost> PeerTarget<H> {
             );
             return FetchStep::Done(Box::new(answer(malformed.0, malformed.1)));
         };
+        // SEAM-09 INV-TR-15: (S4.32 S5, #3910 M2) an event after the stall bound finds the fetch released
+        if session.stall.fetch_due() {
+            session.stall.disarm_fetch();
+            tracing::warn!(
+                stream,
+                posted = f.offset,
+                total = f.total,
+                "C4 fetch stalled (no grant or release within the bound): released, answered DEADLINE_EXCEEDED"
+            );
+            return FetchStep::Done(Box::new(answer(
+                RpcStatus::DeadlineExceeded,
+                err::ERR_DEADLINE_EXCEEDED,
+            )));
+        }
         match f.step(ev) {
             Ok(Progress::More(events)) => {
                 session.fetching = Some(f);
+                // progress: a grant or a release was taken
+                session.stall.arm_fetch();
                 FetchStep::Events { events, end: false }
             }
             // every byte posted and released: the bytes and the reservation go with `f`
-            Ok(Progress::Over(events)) => FetchStep::Events { events, end: true },
+            Ok(Progress::Over(events)) => {
+                session.stall.disarm_fetch();
+                FetchStep::Events { events, end: true }
+            }
             Err((status, code)) => {
+                session.stall.disarm_fetch();
                 tracing::warn!(
                     stream,
                     posted = f.offset,

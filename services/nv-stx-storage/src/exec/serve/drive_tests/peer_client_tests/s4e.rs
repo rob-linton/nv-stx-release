@@ -240,7 +240,7 @@ struct Conn<'a> {
 }
 
 impl PeerConnector for Conn<'_> {
-    fn session(&mut self, n: NodeId) -> Result<&mut dyn PeerCall, CallError> {
+    fn session(&mut self, n: NodeId, _within_ms: u64) -> Result<&mut dyn PeerCall, CallError> {
         if self.dead.contains(n.as_bytes()) {
             return Err(CallError::Unreachable);
         }

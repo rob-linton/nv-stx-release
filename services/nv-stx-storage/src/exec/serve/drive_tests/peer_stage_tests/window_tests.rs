@@ -1094,6 +1094,52 @@ async fn s432_s2b_stalled_stage_releases_budget() {
     );
 }
 
+/// DENY (S4.32 S5, #3900 L3): a windowed stage never outlives its StageProtected REQUEST's `budget_ms` (5 s here),
+/// even while each window re-arms the stall bound: tiny windows cannot hold the node budget past the coordinator's own
+/// deadline. The stage is aborted (abandoned, freed) and answered `DEADLINE_EXCEEDED`; PRESERVE: before the lifetime,
+/// with progress inside the bound, it is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s432_s5_a_windowed_stage_is_capped_by_its_request_budget() {
+    use crate::exec::peer_stage::PEER_STAGE_STALL_MS;
+    let bound = u64::from(PEER_STAGE_STALL_MS);
+    let (b, mut w, mut s, mut o, p) = holding("s5-lifetime", 0x9A, 10).await;
+    let stall = s.stall();
+    let post_len = MAX_WINDOW_POST as usize;
+    // progress at 3 s: the stall point moves to 7 s, past the 5 s lifetime
+    stall.advance(3_000);
+    send_window(&b, &mut w, &mut s, &mut o, &p[post_len..2 * post_len])
+        .await
+        .unwrap();
+    assert!(
+        bound > 2_000,
+        "harness: the stall point is past the lifetime"
+    );
+    // margins of 500 ms for the real time the harness spends (the session clock is real time plus the advances)
+    stall.advance(1_500);
+    assert!(
+        b.target.expire_stalled(&mut s).is_none(),
+        "PRESERVE: inside its lifetime and its stall bound"
+    );
+    stall.advance(600);
+    let (sid, r) = b
+        .target
+        .expire_stalled(&mut s)
+        .expect("DENY: past its REQUEST's budget");
+    assert_eq!(sid, o.sid);
+    assert_eq!(
+        refusal(&r),
+        (
+            RpcStatus::DeadlineExceeded,
+            code(err::ERR_DEADLINE_EXCEEDED)
+        )
+    );
+    assert_eq!(b.target.staged_bytes(), 0, "freed");
+    assert_eq!(
+        state_of(&stage_state(&b, &mut s).await, 0x9A),
+        Some(state::ABANDONED)
+    );
+}
+
 /// DENY: the coordinator's CANCEL on the stage's stream abandons it and frees its buffers and node-budget reservation
 /// at once, and the budget takes a new stage. PRESERVE: a CANCEL on another stream of the session releases nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

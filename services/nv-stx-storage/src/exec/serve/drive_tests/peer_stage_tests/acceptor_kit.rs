@@ -76,3 +76,42 @@ pub(crate) fn payload(len: usize, seed: u8) -> Vec<u8> {
 pub(crate) fn record_id(n: u8) -> [u8; 16] {
     super::record_id(n)
 }
+
+/// (S4.32 S5) The coordinator's own view of [`windowed_stage_envelope`]'s stage, for `stage_once`: the envelope's scope
+/// as a `PeerScope` and the records inline (their payloads, `payload_len` absent), the token minted under `key`.
+pub(crate) fn stage_parts(
+    key: &SessionCapKey,
+    stage: u8,
+    recs: &[(u8, &[u8])],
+) -> (crate::exec::peer_client::PeerScope, pp::StageProtected) {
+    let env = windowed_stage_envelope(key, stage, recs);
+    let (Some(ids), Some(s), Some(Req::StageProtected(mut body))) = (env.ids, env.scope, env.body)
+    else {
+        panic!("a StageProtected envelope")
+    };
+    for (r, (_, p)) in body.records.iter_mut().zip(recs) {
+        r.payload = p.to_vec();
+        r.payload_len = 0;
+    }
+    let b16 = |v: &[u8]| <[u8; 16]>::try_from(v).unwrap();
+    let scope = crate::exec::peer_client::PeerScope {
+        tenant: b16(&s.tenant),
+        namespace: b16(&s.namespace),
+        profile_id: b16(&s.profile_id),
+        profile_version: s.profile_version,
+        policy_generation: s.policy_generation,
+        namespace_epoch: s.namespace_epoch,
+        storage_format_version: s.storage_format_version,
+        request_id: b16(&ids.request_id),
+        commit_id: b16(&ids.commit_id),
+        trace: env.trace,
+        config_generation: env.config_generation,
+    };
+    (scope, body)
+}
+
+/// The node [`pooled_target`]'s target answers as (its bed's, which its receipts name): not the acceptor's TLS identity
+/// node, so a test that checks receipts against the dialled node maps it here.
+pub(crate) fn target_node() -> NodeId {
+    node(NODE)
+}

@@ -20,7 +20,9 @@
 //!    nonces, which the coordinator kernel's `ReplicaWrite` issuer MACs under.
 //!
 //! A [`PeerConn`] is a [`crate::exec::peer_client::PeerCall`]: one REQUEST at a time, each answered within its
-//! deadline (the socket's read timeout).
+//! deadline (the socket's read timeout). An inline REQUEST ends its stream (END_STREAM); (S4.32 S5) a windowed
+//! `StageProtected` (S2b) leaves it open and posts its payload in the target's granted windows on that stream
+//! ([`PeerConn::call_windowed`]), its EVENTs spending and returning the machine's event credits.
 //!
 //! S4.32 S5 prerequisites:
 //!
@@ -40,6 +42,7 @@
     )
 )]
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::Arc;
@@ -65,8 +68,10 @@ use nv_stx_rpc::exec::service;
 use nv_stx_rpc::features::{Feature, FeatureSet};
 use nv_stx_rpc::frame::{DecodeLimits, END_STREAM, FrameHeader, FrameType, HEADER_LEN};
 use nv_stx_rpc::hello::{self, Transport};
-use nv_stx_rpc::machine::{Action, Session, SessionConfig};
+use nv_stx_rpc::machine::{Action, LocalError, Session, SessionConfig};
+use nv_stx_rpc::peer::MAX_WINDOW_POST;
 use nv_stx_rpc::proto;
+use nv_stx_rpc::proto::exec as px;
 use nv_stx_rpc::session::Side;
 use nv_stx_types::generation::ConfigGeneration;
 use nv_stx_types::id::NodeId;
@@ -578,6 +583,223 @@ impl PeerConn {
         }
     }
 
+    /// (S4.32 S5) Opens a PEER stream for `env` and sends it as the REQUEST, END_STREAM only with `end`.
+    fn open_with(&mut self, env: &proto::Envelope, end: bool) -> Result<u64, CallError> {
+        let id = self
+            .session
+            .open_stream_for(service::PEER, env.method)
+            .map_err(|_| CallError::Transport)?;
+        let body = env.encode_to_vec();
+        let len = u32::try_from(body.len()).map_err(|_| CallError::Transport)?;
+        let flags = if end { END_STREAM } else { 0 };
+        let h = FrameHeader::new(
+            FrameType::Request,
+            flags,
+            id,
+            len,
+            self.session.decode_limits(),
+        )
+        .map_err(|_| CallError::Transport)?;
+        self.send(&h, &body)?;
+        if end {
+            self.session
+                .local_end(id)
+                .map_err(|_| CallError::Transport)?;
+        }
+        Ok(id)
+    }
+
+    /// (S4.32 S5) Reads one frame within `until` and feeds it to the machine. A RESPONSE on `id` is returned (held to
+    /// [`Self::check`] first); an EVENT on `id` has its credit returned unless it ended the stream, and its grants are
+    /// queued in `grants`; any other frame returns `None`.
+    fn pump(
+        &mut self,
+        id: u64,
+        until: Instant,
+        grants: &mut VecDeque<u32>,
+    ) -> Result<Option<(proto::ResponseEnvelope, bool)>, CallError> {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(CallError::Deadline);
+        }
+        self.s
+            .sock
+            .set_read_timeout(Some(left))
+            .map_err(|_| CallError::Transport)?;
+        let Some((h, body)) = recv(&mut self.s, self.session.decode_limits()) else {
+            // (S5.6 3a-R2) the close-on-leave hook shut the stream down under this read: the typed refusal, never a
+            // transport fault or a silent success
+            if self.link.left() {
+                return Err(CallError::NotAdmitted(id_wire(IdCode::AdmissionMissing)));
+            }
+            return Err(if Instant::now() >= until {
+                CallError::Deadline
+            } else {
+                CallError::Transport
+            });
+        };
+        let actions = self.session.on_frame(h, &body, now_ms(self.started));
+        self.run(actions)?;
+        if h.stream_id() != id {
+            return Ok(None);
+        }
+        let end = h.flags() & END_STREAM != 0;
+        match h.frame_type() {
+            FrameType::Response => {
+                let r = proto::ResponseEnvelope::decode(body.as_slice())
+                    .map_err(|_| CallError::Transport)?;
+                // SEAM-13 INV-ID-11: (MED-4) a peer revoked, expired or departed while the request was in flight: its
+                // answer is never a success, whatever the target said
+                self.check("after its response arrived")?;
+                Ok(Some((r, end)))
+            }
+            FrameType::Event => {
+                // SEAM-08 INV-RPC-12: the target's event credit goes back once its EVENT is taken
+                if !end {
+                    let a = self
+                        .session
+                        .grant_credit(id, 1)
+                        .map_err(|_| CallError::Transport)?;
+                    self.run(vec![a])?;
+                }
+                let ev =
+                    px::StreamEvent::decode(body.as_slice()).map_err(|_| CallError::Transport)?;
+                if let Some(px::stream_event::Event::WindowGrant(g)) = ev.event {
+                    grants.extend(g.grants.iter().map(|x| x.window_seq));
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// (S4.32 S5) Sends `ev` on `id` (END_STREAM with `end`), spending one event credit; while none is left, the
+    /// target's frames are taken ([`Self::pump`]) until it returns one. A terminal RESPONSE meanwhile is returned.
+    fn post_event(
+        &mut self,
+        id: u64,
+        ev: &px::StreamEvent,
+        end: bool,
+        until: Instant,
+        grants: &mut VecDeque<u32>,
+    ) -> Result<Option<proto::ResponseEnvelope>, CallError> {
+        loop {
+            match self.session.send_event(id) {
+                Ok(()) => break,
+                Err(LocalError::NoCredit) => {
+                    if let Some((r, _)) = self.pump(id, until, grants)? {
+                        return Ok(Some(r));
+                    }
+                }
+                Err(_) => return Err(CallError::Transport),
+            }
+        }
+        let body = ev.encode_to_vec();
+        let len = u32::try_from(body.len()).map_err(|_| CallError::Transport)?;
+        let flags = if end { END_STREAM } else { 0 };
+        let h = FrameHeader::new(
+            FrameType::Event,
+            flags,
+            id,
+            len,
+            self.session.decode_limits(),
+        )
+        .map_err(|_| CallError::Transport)?;
+        self.send(&h, &body)?;
+        if end {
+            self.session
+                .local_end(id)
+                .map_err(|_| CallError::Transport)?;
+        }
+        Ok(None)
+    }
+
+    /// (S4.32 S5) Ends this side's half of `id` with a CANCEL (END_STREAM) when it is still open: the target releases a
+    /// windowed stage on it at once (`on_cancel`), never only at the stall bound. Best effort: the call already failed.
+    fn cancel_open(&mut self, id: u64) {
+        if self.session.local_end(id).is_err() {
+            return;
+        }
+        if let Ok(h) = FrameHeader::new(
+            FrameType::Cancel,
+            END_STREAM,
+            id,
+            0,
+            self.session.decode_limits(),
+        ) {
+            let _ = self.send(&h, &[]);
+        }
+    }
+
+    /// (S4.32 S5) [`PeerCall::call_windowed`] once the REQUEST is sent on `id`.
+    fn windowed_on(
+        &mut self,
+        id: u64,
+        payloads: &[&[u8]],
+        until: Instant,
+    ) -> Result<proto::ResponseEnvelope, CallError> {
+        let mut grants = VecDeque::new();
+        let accepted = loop {
+            if let Some((r, end)) = self.pump(id, until, &mut grants)? {
+                break (r, end);
+            }
+        };
+        let (r, end) = accepted;
+        let is_accepted = r.status == nv_stx_rpc::status::RpcStatus::Ok.to_wire()
+            && matches!(
+                r.body,
+                Some(proto::response_envelope::Body::StageAccepted(_))
+            );
+        if !is_accepted || end {
+            // a refusal (or a terminal answer): no window follows
+            return Ok(r);
+        }
+        if let Some(proto::response_envelope::Body::StageAccepted(a)) = &r.body {
+            grants.extend(a.windows.iter().map(|g| g.window_seq));
+        }
+        let post = usize::try_from(MAX_WINDOW_POST).map_err(|_| CallError::Transport)?;
+        let mut offset = 0u64;
+        // SEAM-09 INV-TR-15: each window is one granted seq, at the stage's next offset, inside one record
+        for chunk in payloads.iter().flat_map(|p| p.chunks(post)) {
+            while grants.is_empty() {
+                if let Some((r, _)) = self.pump(id, until, &mut grants)? {
+                    return Ok(r);
+                }
+            }
+            let Some(seq) = grants.pop_front() else {
+                return Err(CallError::Transport);
+            };
+            let len = u32::try_from(chunk.len()).map_err(|_| CallError::Transport)?;
+            let ev = px::StreamEvent {
+                event: Some(px::stream_event::Event::WindowPosted(px::WindowPosted {
+                    seq,
+                    logical_offset: offset,
+                    len,
+                    window: chunk.to_vec(),
+                    crc32c: nv_stx_format::crc32c::crc32c(chunk),
+                })),
+            };
+            if let Some(r) = self.post_event(id, &ev, false, until, &mut grants)? {
+                return Ok(r);
+            }
+            offset = offset.saturating_add(u64::from(len));
+        }
+        let end = px::StreamEvent {
+            event: Some(px::stream_event::Event::StreamEnd(px::StreamEnd {
+                total_len: offset,
+            })),
+        };
+        if let Some(r) = self.post_event(id, &end, true, until, &mut grants)? {
+            return Ok(r);
+        }
+        // the receipt follows the fdatasync; a grant queued before it is taken and dropped
+        loop {
+            if let Some((r, _)) = self.pump(id, until, &mut grants)? {
+                return Ok(r);
+            }
+        }
+    }
+
     fn run(&mut self, actions: Vec<Action>) -> Result<(), CallError> {
         // a SESSION_ERROR carrying an admission code (the acceptor's close on a revocation, an expiry or a departure) is
         // the typed refusal, whatever stream it abandoned first
@@ -624,24 +846,7 @@ impl PeerCall for PeerConn {
         self.check("before the request was sent")?;
         let deadline = Duration::from_millis(deadline_ms.max(1));
         let until = Instant::now() + deadline;
-        let id = self
-            .session
-            .open_stream_for(service::PEER, env.method)
-            .map_err(|_| CallError::Transport)?;
-        let body = env.encode_to_vec();
-        let len = u32::try_from(body.len()).map_err(|_| CallError::Transport)?;
-        let h = FrameHeader::new(
-            FrameType::Request,
-            END_STREAM,
-            id,
-            len,
-            self.session.decode_limits(),
-        )
-        .map_err(|_| CallError::Transport)?;
-        self.send(&h, &body)?;
-        self.session
-            .local_end(id)
-            .map_err(|_| CallError::Transport)?;
+        let id = self.open_with(env, true)?;
         loop {
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -674,6 +879,26 @@ impl PeerCall for PeerConn {
                 return Ok(r);
             }
         }
+    }
+
+    fn carries_windows(&self) -> bool {
+        true
+    }
+
+    fn call_windowed(
+        &mut self,
+        env: &proto::Envelope,
+        payloads: &[&[u8]],
+        deadline_ms: u64,
+    ) -> Result<proto::ResponseEnvelope, CallError> {
+        self.check("before the request was sent")?;
+        let until = Instant::now() + Duration::from_millis(deadline_ms.max(1));
+        let id = self.open_with(env, false)?;
+        let r = self.windowed_on(id, payloads, until);
+        // SEAM-08 INV-RPC-16: whatever ended the call (an early answer, the deadline, a fault), this side's half is
+        // closed, so the target's stage and its node-budget reservation go now
+        self.cancel_open(id);
+        r
     }
 }
 
@@ -716,7 +941,7 @@ impl DialConnector {
 }
 
 impl PeerConnector for DialConnector {
-    fn session(&mut self, node: NodeId) -> Result<&mut dyn PeerCall, CallError> {
+    fn session(&mut self, node: NodeId, within_ms: u64) -> Result<&mut dyn PeerCall, CallError> {
         // S4.32 M1: refused before any lookup or connect
         if node.as_bytes() == &self.me.node_id {
             tracing::warn!(peer = ?node, "C4 session to this node's own id refused");
@@ -763,7 +988,8 @@ impl PeerConnector for DialConnector {
             return Err(CallError::Unreachable);
         };
         let c =
-            dial(&self.me, node, &grant, addr, &*self.policy, self.connect_ms).map_err(|e| {
+            // SEAM-08 INV-RPC-27: (S4.32 S5, #3900 M2) the dial is bounded by min(connect_ms, the slot's time left)
+            dial(&self.me, node, &grant, addr, &*self.policy, self.connect_ms.min(within_ms.max(1))).map_err(|e| {
                 tracing::warn!(peer = ?node, error = ?e, "C4 dial to a storage peer failed");
                 match e {
                     DialError::OwnNode => CallError::OwnNode,

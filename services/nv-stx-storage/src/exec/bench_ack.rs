@@ -402,14 +402,18 @@ pub(crate) struct BenchAck {
     /// ([`Self::ack_mode_two_sync`]), so a change applies to the next PUT.
     ack_mode: std::sync::atomic::AtomicU8,
     /// S4.32 S9: this process's writes are copies bound across servers, the writes `one-sync-holders` governs
-    /// ([`ack_mode_effect`]). S5's copies wiring sets it; nothing on main does (no server binding yet), so every write
-    /// is single-node or case U (an unbound multi-member cluster) and keeps main's q90 single-copy one-sync.
+    /// ([`ack_mode_effect`]). S4.32 S5's start sets it when it wires storage peers over a bound bed source
+    /// ([`Self::set_bound_copies`]); a PUT whose own W1 placement is resolved reads its own facts instead
+    /// ([`Self::ack_mode_two_sync_at`]).
     bound_copies: std::sync::atomic::AtomicBool,
     /// S4.32 S9 (§7 Q11, ruling 5(a)): the EC override's INFO is logged (once per process).
     ack_mode_ec_logged: std::sync::atomic::AtomicBool,
     /// S4.32 S9: writes over bound copies that took two-sync because `protection.ack_mode` is `one-sync-holders` and
     /// the S6.26 cross-server gate is closed ([`cross_server_one_sync_open`]), one per write.
     ack_mode_two_sync: AtomicU64,
+    /// S4.32 S5 (nv-stx7's ruling (1)): writes over bound copies below policy (D2) that took two-sync under
+    /// `one-sync-holders`, counted apart from the gate-closed fallback.
+    below_policy_two_sync: AtomicU64,
 }
 
 /// E5b tail run: how often a held publication looks at its hold file again.
@@ -1052,9 +1056,15 @@ pub(crate) const fn cross_server_one_sync_open() -> bool {
 /// S4.32 S9: what `protection.ack_mode` does to one write's one-sync decision at its W1 pin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AckModeEffect {
-    /// Nothing: the decision is the one the write makes without the key (`two-sync`, the default, changes nothing;
-    /// nor does `one-sync-holders` for a single-node or case U write, which keeps main's q90 single-copy one-sync).
+    /// Nothing: the decision is the one the write makes without the key (a single-node or case U write keeps main's
+    /// q90 single-copy one-sync under every mode; an EC write is two-sync already).
     Unchanged,
+    /// S4.32 S5 (nv-stx5 MED-2): a write over bound copies under `two-sync`, the default: two-sync. The q90
+    /// single-copy one-sync ends for bound clusters; case U keeps it.
+    BoundTwoSync,
+    /// S4.32 S5 (nv-stx7's ruling (1)): a write over bound copies BELOW policy (D2) under `one-sync-holders`: two-sync,
+    /// counted apart, decided before the gate-closed reason.
+    BelowPolicy,
     /// An EC layout under `one-sync-holders`: always two-sync and no held marker (§7 Q11, nv-stx5 rulings 5(a)-(c)).
     /// An EC write takes two-sync under every mode already (`PutExec::early_eligible`); this only names the override.
     EcTwoSync,
@@ -1062,23 +1072,29 @@ pub(crate) enum AckModeEffect {
     GateClosed,
 }
 
-/// S4.32 S9: [`AckModeEffect`] of `mode` for a write whose layout is EC (`ec_layout`), or copies bound across servers
-/// (`bound`), under the gate's state (`gate_open`: [`cross_server_one_sync_open`] in production). Not bound (a single
-/// node, or case U: an unbound multi-member cluster, nv-stx7's ruling (2)): unchanged under every mode. With the gate
-/// open the holders path is S9's later wiring over S5's copies; until then the write's own decision stands. nv-stx7's
-/// ruling (1) (a bound write below policy runs two-sync, counted apart, checked before the gate) needs the bound layout
-/// and its policy at the W1 pin, which only S5's copies path knows: it goes in that wiring slice.
+/// S4.32 S9/S5: [`AckModeEffect`] of `mode` for a write whose layout is EC (`ec_layout`), or copies bound across
+/// servers (`bound`), below the cluster's target policy or not (`below_policy`, the W1 placement's
+/// `ResolvedPlacement::below_policy`), under the gate's state (`gate_open`: [`cross_server_one_sync_open`] in
+/// production). Not bound (a single node, or case U: an unbound multi-member cluster, nv-stx7's ruling (2)): unchanged
+/// under every mode. Bound under `two-sync`: two-sync (S5, nv-stx5 MED-2). Bound under `one-sync-holders`: below policy
+/// first (ruling (1)), then the closed gate; with the gate open the holders path is S9's later wiring over S5's
+/// copies, and until then the write's own decision stands.
 pub(crate) const fn ack_mode_effect(
     mode: nv_stx_metadata::catalog::AckMode,
     ec_layout: bool,
     bound: bool,
+    below_policy: bool,
     gate_open: bool,
 ) -> AckModeEffect {
     use nv_stx_metadata::catalog::AckMode;
     match mode {
+        AckMode::TwoSync if bound && !ec_layout => AckModeEffect::BoundTwoSync,
         AckMode::TwoSync => AckModeEffect::Unchanged,
         AckMode::OneSyncHolders if ec_layout => AckModeEffect::EcTwoSync,
-        AckMode::OneSyncHolders if !bound || gate_open => AckModeEffect::Unchanged,
+        AckMode::OneSyncHolders if !bound => AckModeEffect::Unchanged,
+        // SEAM-05 INV-IO-17: (S5, ruling (1)) a write below policy is two-sync before the gate is even asked
+        AckMode::OneSyncHolders if below_policy => AckModeEffect::BelowPolicy,
+        AckMode::OneSyncHolders if gate_open => AckModeEffect::Unchanged,
         AckMode::OneSyncHolders => AckModeEffect::GateClosed,
     }
 }
@@ -1688,9 +1704,8 @@ impl BenchAck {
         }
     }
 
-    /// S4.32 S9: this process's writes are copies bound across servers (the `bound_copies` field). S5's copies
-    /// wiring is its production caller; until then only tests set it.
-    #[cfg(test)]
+    /// S4.32 S9: this process's writes are copies bound across servers (the `bound_copies` field), set by S5's start
+    /// when it wires storage peers over a bound bed source.
     pub(crate) fn set_bound_copies(&self, bound: bool) {
         self.bound_copies.store(bound, Ordering::Release);
     }
@@ -1710,10 +1725,33 @@ impl BenchAck {
     /// case U write is `false` (q90 one-sync unchanged); an EC layout (`ec_layout`) is `true`, with one INFO per
     /// process (§7 Q11; an EC write is two-sync and holds no record anyway).
     pub(crate) fn ack_mode_two_sync(&self, ec_layout: bool) -> bool {
-        let mode = self.ack_mode();
         let bound = self.bound_copies.load(Ordering::Acquire);
-        match ack_mode_effect(mode, ec_layout, bound, cross_server_one_sync_open()) {
+        self.ack_mode_two_sync_at(ec_layout, bound, false)
+    }
+
+    /// S4.32 S5: [`Self::ack_mode_two_sync`] for a PUT whose W1 placement is resolved: `bound` and `below_policy` are
+    /// that placement's own facts (`ResolvedPlacement::bound_copies`, `ResolvedPlacement::below_policy`), the same
+    /// facts S6.23 slice G reads.
+    pub(crate) fn ack_mode_two_sync_at(
+        &self,
+        ec_layout: bool,
+        bound: bool,
+        below_policy: bool,
+    ) -> bool {
+        let mode = self.ack_mode();
+        match ack_mode_effect(
+            mode,
+            ec_layout,
+            bound,
+            below_policy,
+            cross_server_one_sync_open(),
+        ) {
             AckModeEffect::Unchanged => false,
+            AckModeEffect::BoundTwoSync => true,
+            AckModeEffect::BelowPolicy => {
+                self.below_policy_two_sync.fetch_add(1, Ordering::Relaxed);
+                true
+            }
             AckModeEffect::EcTwoSync => {
                 if !self.ack_mode_ec_logged.swap(true, Ordering::AcqRel) {
                     tracing::info!(
@@ -1735,6 +1773,11 @@ impl BenchAck {
     /// S4.32 S9: the count of [`Self::ack_mode_two_sync`]'s gate-closed fallbacks.
     pub(crate) fn ack_mode_two_sync_count(&self) -> u64 {
         self.ack_mode_two_sync.load(Ordering::Relaxed)
+    }
+
+    /// S4.32 S5: the count of bound writes below policy that `one-sync-holders` sent to two-sync.
+    pub(crate) fn below_policy_two_sync_count(&self) -> u64 {
+        self.below_policy_two_sync.load(Ordering::Relaxed)
     }
 
     /// Whether every PUT of this process takes two-sync (S6.19's process fallback, [`Self::two_sync_process`]).
