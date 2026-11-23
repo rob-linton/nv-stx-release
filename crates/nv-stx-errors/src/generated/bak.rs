@@ -53,8 +53,13 @@ pub const BAK_TARGET_NOT_ADMITTED: ErrorCode = ErrorCode::registered(DOMAIN, 21)
 /// Source: \[PROPOSED\] SEAM-24 §6.1 row 24 (state_conflict, no), §3.14.2 (at most one non-terminal restore per namespace; promotion forward-only); SEAM-20 §3.5 domain 0x18
 pub const BAK_RESTORE_STATE_CONFLICT: ErrorCode = ErrorCode::registered(DOMAIN, 24);
 
+/// The import was not admitted into the destination namespace. Kind `permission_denied`.
+///
+/// Source: \[ARCH\] administrative rights over two namespaces alone create no sharing (MVP §6 L450); SEAM-24 §3.16 I1/I4 and §6.1 row 25 (permission_denied, no); SEAM-20 §3.5 domain 0x18
+pub const BAK_IMPORT_NOT_ADMITTED: ErrorCode = ErrorCode::registered(DOMAIN, 25);
+
 /// Registry entries of this domain, sorted by ordinal (active and retired).
-pub(crate) static ENTRIES: [CodeEntry; 8] = [
+pub(crate) static ENTRIES: [CodeEntry; 9] = [
     CodeEntry::new(
         BAK_SNAPSHOT_FENCED,
         "BAK_SNAPSHOT_FENCED",
@@ -149,6 +154,18 @@ pub(crate) static ENTRIES: [CodeEntry; 8] = [
         &[],
         "bak.restore_state_conflict",
         "The restore cannot make this transition, or another restore of the namespace is open.",
+        CodeStatus::Active,
+    ),
+    CodeEntry::new(
+        BAK_IMPORT_NOT_ADMITTED,
+        "BAK_IMPORT_NOT_ADMITTED",
+        ErrorKind::PermissionDenied,
+        RetryClass::No,
+        &[RetryClass::No],
+        Effect::None,
+        &[],
+        "bak.import_not_admitted",
+        "The import was not admitted into the destination namespace.",
         CodeStatus::Active,
     ),
 ];

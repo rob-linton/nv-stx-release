@@ -3896,6 +3896,52 @@
           "code": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]{0,63}$" }
         }
       },
+      "ImportCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/imports (S4.18 T5-2, API-C11; SEAM-24 §3.16 ImportAdmission): source names the export package through a Destination row of THIS namespace (dest_id, 32 lowercase hex digits; the package root is its bucket/prefix + nvstx-exp/v1/{export_id}/; a row of another namespace is the concealed 404 and nothing is read); source_anchor_spki is the operator-supplied SubjectPublicKeyInfo (DER, standard base64) of the storage leaf that signed the export manifest (I2; never trust on first use); bucket_mapping maps every bucket the package holds, once, onto an existing bucket of this namespace (I5). Unknown members are refused",
+        "required": ["source", "source_anchor_spki", "bucket_mapping"],
+        "properties": {
+          "source": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["dest_id", "export_id"],
+            "properties": {
+              "dest_id": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+              "export_id": { "type": "string", "pattern": "^xp_[0-9a-hjkmnp-tv-z]{26}$" }
+            }
+          },
+          "source_anchor_spki": { "type": "string", "minLength": 4, "maxLength": 2048, "pattern": "^[A-Za-z0-9+/]+={0,2}$" },
+          "bucket_mapping": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 64,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["source", "destination"],
+              "properties": {
+                "source": { "type": "string", "minLength": 3, "maxLength": 63 },
+                "destination": { "type": "string", "minLength": 3, "maxLength": 63 }
+              }
+            }
+          }
+        }
+      },
+      "ImportView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One import into this namespace as the kernel holds it (S4.18 T5-2, API-C11; SEAM-24 §3.16): its ID, the export it reads, and state admitted, refused, publishing, completed or failed. refused is ImportAdmission's refusal (I1-I5), terminal; code names the SEAM-20 code of a refused or failed import and nothing more; objects_published and objects_total (decimal strings) count the package's objects published through PublishImport so far and in the verified manifest",
+        "required": ["import_id", "export_id", "state", "objects_published", "objects_total"],
+        "properties": {
+          "import_id": { "type": "string", "pattern": "^im_[0-9a-hjkmnp-tv-z]{26}$" },
+          "export_id": { "type": "string", "pattern": "^xp_[0-9a-hjkmnp-tv-z]{26}$" },
+          "state": { "type": "string", "enum": ["admitted", "refused", "publishing", "completed", "failed"] },
+          "code": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]{0,63}$" },
+          "objects_published": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "objects_total": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }
+        }
+      },
       "RestoreCreate": {
         "type": "object",
         "additionalProperties": false,
@@ -3932,8 +3978,8 @@
       "RestoreView": {
         "type": "object",
         "additionalProperties": false,
-        "description": "One restore as the kernel holds it (S4.18 T4-1, API-B22; SEAM-24 §3.14.2 RestoreRecord): state; source (the policy, the resolved checkpoint sequence as a decimal string and, once planned, the sealed checkpoint and its manifest digest); target mode; the plan digest (hex) once planned; failure.code (a registered SEAM-20 code name) exactly when failed; dependencies (each list empty unless a later slice fills it; unsupported_schemas names what V4 refused); the trust anchor only as trust_anchor_fingerprint, the SHA-256 of its SubjectPublicKeyInfo DER (never the key); stage_generation (S4.18 T4-2), a decimal string: 0 until the restore is started, then the generation each start moved it to (a resume fences every staging writer of an older one)",
-        "required": ["restore_id", "state", "source", "mode", "dependencies", "trust_anchor_fingerprint", "stage_generation"],
+        "description": "One restore as the kernel holds it (S4.18 T4-1, API-B22; SEAM-24 §3.14.2 RestoreRecord): state; source (the policy, the resolved checkpoint sequence as a decimal string and, once planned, the sealed checkpoint and its manifest digest); target mode; the plan digest (hex) once planned; failure.code (a registered SEAM-20 code name) exactly when failed; dependencies (each list empty unless a later slice fills it; unsupported_schemas names what V4 refused); the trust anchor only as trust_anchor_fingerprint, the SHA-256 of its SubjectPublicKeyInfo DER (never the key); stage_generation (S4.18 T4-2), a decimal string: 0 until the restore is started, then the generation each start moved it to (a resume fences every staging writer of an older one); discard_pending (S4.18 T4-3a), whether an aborted or failed restore's staged rows are still owed their bounded discard (the namespace's next restore waits for it)",
+        "required": ["restore_id", "state", "source", "mode", "dependencies", "trust_anchor_fingerprint", "stage_generation", "discard_pending"],
         "properties": {
           "restore_id": { "type": "string", "pattern": "^rd_[0-9a-hjkmnp-tv-z]{26}$" },
           "state": { "type": "string", "enum": ["planning", "planned", "validated", "staging", "staged", "verified", "promoting", "completed", "failed", "aborted"] },
@@ -3969,7 +4015,8 @@
             }
           },
           "trust_anchor_fingerprint": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
-          "stage_generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }
+          "stage_generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "discard_pending": { "type": "boolean" }
         }
       },
       "BackupPolicyVerify": {

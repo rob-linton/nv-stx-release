@@ -43,6 +43,11 @@ fn planned() -> RestoreRecord {
         failure_code: String::new(),
         dependencies: Some(RestoreDependenciesBody::default()),
         requested_by: vec![0x5A; 16],
+        staged_batches: 0,
+        staged_rows: 0,
+        stage_chain: Vec::new(),
+        last_batch_digest: Vec::new(),
+        discard_pending: false,
     }
 }
 
@@ -367,7 +372,152 @@ fn t42_validated_and_staging_are_stored() {
     }
     assert!(RestoreRecordState::Validated.stored_in_v1());
     assert!(RestoreRecordState::Staging.stored_in_v1());
-    assert!(!RestoreRecordState::Staged.stored_in_v1());
+    // (S4.18 T4-3a) Staged is stored; Verified, Promoting and Completed still arrive with their slices
+    assert!(RestoreRecordState::Staged.stored_in_v1());
+    for later in [
+        RestoreRecordState::Verified,
+        RestoreRecordState::Promoting,
+        RestoreRecordState::Completed,
+    ] {
+        assert!(!later.stored_in_v1(), "{later:?}");
+        assert!(
+            encode_body(&RestoreRecord {
+                state: later as i32,
+                stage_generation: 1,
+                ..staged_with(1)
+            })
+            .is_err(),
+            "{later:?}"
+        );
+    }
+}
+
+/// A Staging record at generation 1 with `n` batches staged (the cursor's two digests set when `n` ≥ 1).
+fn staging_with(n: u32) -> RestoreRecord {
+    RestoreRecord {
+        state: RestoreRecordState::Staging as i32,
+        stage_generation: 1,
+        staged_batches: n,
+        staged_rows: u64::from(n) * 3,
+        stage_chain: if n > 0 { vec![0xC7; 32] } else { Vec::new() },
+        last_batch_digest: if n > 0 { vec![0xD7; 32] } else { Vec::new() },
+        ..planned()
+    }
+}
+
+fn staged_with(n: u32) -> RestoreRecord {
+    RestoreRecord {
+        state: RestoreRecordState::Staged as i32,
+        ..staging_with(n)
+    }
+}
+
+/// S4.18 T4-3a ALLOW: the staging cursor round-trips on Staging (zero or more batches) and Staged (one or more), and a
+/// Failed or Aborted restore may owe a discard.
+#[test]
+fn t43a_staged_and_the_cursor_are_stored() {
+    round_trip(&staging_with(0));
+    round_trip(&staging_with(1));
+    round_trip(&staging_with(u32::MAX));
+    round_trip(&staged_with(1));
+    round_trip(&RestoreRecord {
+        state: RestoreRecordState::Aborted as i32,
+        discard_pending: true,
+        ..staging_with(2)
+    });
+    round_trip(&RestoreRecord {
+        discard_pending: true,
+        staged_batches: 1,
+        staged_rows: 1,
+        stage_chain: vec![0xC7; 32],
+        last_batch_digest: vec![0xD7; 32],
+        stage_generation: 3,
+        ..failed()
+    });
+}
+
+/// S4.18 T4-3a DENY: a cursor before Staging, a Staged restore with nothing staged or at generation 0, digests of the
+/// wrong shape, rows without a batch and a discard owed by a live restore are refused.
+#[test]
+fn t43a_cursor_rules_are_enforced() {
+    let cases: Vec<(&str, RestoreRecord)> = vec![
+        (
+            "planned with a batch",
+            RestoreRecord {
+                state: RestoreRecordState::Planned as i32,
+                stage_generation: 0,
+                ..staging_with(1)
+            },
+        ),
+        (
+            "validated with a batch",
+            RestoreRecord {
+                state: RestoreRecordState::Validated as i32,
+                stage_generation: 0,
+                ..staging_with(1)
+            },
+        ),
+        ("staged with nothing staged", staged_with(0)),
+        (
+            "staged at generation 0",
+            RestoreRecord {
+                stage_generation: 0,
+                ..staged_with(1)
+            },
+        ),
+        (
+            "a batch without its chain",
+            RestoreRecord {
+                stage_chain: Vec::new(),
+                ..staging_with(1)
+            },
+        ),
+        (
+            "a 31-byte last digest",
+            RestoreRecord {
+                last_batch_digest: vec![0xD7; 31],
+                ..staging_with(1)
+            },
+        ),
+        (
+            "a chain with no batch",
+            RestoreRecord {
+                stage_chain: vec![0xC7; 32],
+                ..staging_with(0)
+            },
+        ),
+        (
+            "rows with no batch",
+            RestoreRecord {
+                staged_rows: 1,
+                ..staging_with(0)
+            },
+        ),
+        (
+            "a discard owed while staging",
+            RestoreRecord {
+                discard_pending: true,
+                ..staging_with(1)
+            },
+        ),
+        (
+            "a discard owed while staged",
+            RestoreRecord {
+                discard_pending: true,
+                ..staged_with(1)
+            },
+        ),
+        (
+            "a discard owed while planned",
+            RestoreRecord {
+                discard_pending: true,
+                ..planned()
+            },
+        ),
+    ];
+    for (what, r) in cases {
+        assert!(encode_body(&r).is_err(), "{what}");
+    }
 }
 
 /// S4.18 T4-2 DENY: Staging at generation 0, Validated or Planned at a non-zero generation, and Validated or Staging

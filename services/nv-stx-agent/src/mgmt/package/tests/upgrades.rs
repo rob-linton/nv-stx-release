@@ -39,6 +39,7 @@ fn at(core: u64, config: u64) -> Facts {
         loaded: Loaded::Unknown,
         updater_active: Some(false),
         progress: Some(nv_stx_config::updater_journal::UpdaterProgress::default()),
+        exe_sha256: None,
     }
 }
 
@@ -55,6 +56,7 @@ fn after_install(loaded: Loaded) -> Facts {
             reached_installed: true,
             failed_code: None,
         }),
+        exe_sha256: None,
     }
 }
 

@@ -24,6 +24,7 @@ use nv_stx_backup::proposal::{
 };
 use nv_stx_backup::receipt::ReceiptMac;
 use nv_stx_backup::restore::{PlanCode, ValidationCode};
+use nv_stx_backup::restore_stage::StageCode;
 use nv_stx_errors::{ErrorCode, bak};
 use nv_stx_types::DomainError;
 use nv_stx_types::artifact::ArtifactDigest;
@@ -76,6 +77,17 @@ pub const fn validation_error_code(code: ValidationCode) -> ErrorCode {
         ValidationCode::TrustClassMismatch => bak::BAK_TRUST_CLASS_MISMATCH,
         ValidationCode::TargetNotAdmitted => bak::BAK_TARGET_NOT_ADMITTED,
         ValidationCode::SchemaUnsupported => bak::BAK_SCHEMA_UNSUPPORTED,
+    }
+}
+
+/// The registered SEAM-24 §6.1 code of a staging batch refusal (S4.18 T4-3a): what a staging writer answers and what a
+/// `Failed` restore record stores when staging stops on it.
+#[must_use]
+pub const fn stage_error_code(code: StageCode) -> ErrorCode {
+    match code {
+        StageCode::SchemaUnsupported => bak::BAK_SCHEMA_UNSUPPORTED,
+        StageCode::ScopeMismatch => bak::BAK_SCOPE_MISMATCH,
+        StageCode::Integrity => bak::BAK_REPOSITORY_INTEGRITY,
     }
 }
 
