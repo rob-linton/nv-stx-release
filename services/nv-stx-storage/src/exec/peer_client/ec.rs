@@ -95,6 +95,10 @@ pub(crate) struct PiecePlan {
     /// The layout's most members on one server (`max_slots_per_domain`: 2 for `ec4p2-server1`, 1 for `-server2`).
     cap: u8,
     members: Vec<PieceSlot>,
+    /// (S4.32 S5e, S4e-2 review M1) Each member's slot as first planned. Object-io keeps the stripe's members as the plan
+    /// first gave them for every stripe of the PUT, so a later stripe still names a re-placed member's first slot: the
+    /// stager takes it as that member and stages it on the member's current slot ([`Self::current`]).
+    planned: Vec<PieceSlot>,
     /// Eligible slots no member uses, in (server, pool) order; never on the coordinator's node.
     spares: Vec<PieceSlot>,
     /// Peers that failed a member of this PUT: never a target of it again.
@@ -141,6 +145,7 @@ impl PiecePlan {
             m,
             cap,
             replaced: vec![false; members.len()],
+            planned: members.clone(),
             members,
             spares,
             excluded: Vec::new(),
@@ -155,6 +160,20 @@ impl PiecePlan {
     /// The members' current slots, in member order.
     pub(crate) fn members(&self) -> &[PieceSlot] {
         &self.members
+    }
+
+    /// Member `member`'s current slot for a piece object-io names at (`node`, `allocation`): that member's current slot
+    /// or the slot first planned for it (a member re-placed in an earlier stripe of the same PUT), never another
+    /// member's. `None` for any other target, which is a wiring fault.
+    pub(crate) fn current(
+        &self,
+        member: usize,
+        node: NodeId,
+        allocation: AllocationId,
+    ) -> Option<PieceSlot> {
+        let named = |s: &PieceSlot| s.node == node && s.allocation == allocation;
+        let now = self.members.get(member).copied()?;
+        (named(&now) || self.planned.get(member).is_some_and(named)).then_some(now)
     }
 
     /// The peers excluded from this PUT so far.
@@ -350,13 +369,10 @@ fn stage_piece(
 ) -> Result<PeerDurable, NvStxError> {
     let member = usize::from(piece.member);
     let record_id = piece.record.record_id;
-    // the session's target is the plan's: a piece the plan does not hold is a wiring fault
-    let Some(mut slot) = plan
-        .members()
-        .get(member)
-        .copied()
-        .filter(|s| s.node == piece.node && s.allocation == piece.allocation)
-    else {
+    // the session's target is the plan's: a piece the plan does not hold is a wiring fault. (S4.32 S5e, S4e-2 review
+    // M1) A member re-placed in an earlier stripe of this PUT is still named at its first slot by the later stripes
+    // (object-io keeps the members it began with); it goes to its current slot, never back to the excluded peer
+    let Some(mut slot) = plan.current(member, piece.node, piece.allocation) else {
         return Err(refuse(err::ERR_INTERNAL));
     };
     let Some(record) = staged_record(piece.record) else {

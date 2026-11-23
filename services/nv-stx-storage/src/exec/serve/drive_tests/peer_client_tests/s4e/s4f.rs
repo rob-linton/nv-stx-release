@@ -36,7 +36,8 @@ use super::super::super::{Snaps, store_scope_only};
 use super::*;
 use crate::exec::audit_sealer::run_tests::ctx_for;
 use crate::exec::peer_client::fetch::{
-    FetchCall, FetchConnector, FetchMint, FetchMinter, FetchReply, FetchScopeOf, PeerMemberFetcher,
+    FETCH_EXCHANGE_MS, FetchCall, FetchConnector, FetchMint, FetchMinter, FetchReply, FetchScopeOf,
+    PeerMemberFetcher,
 };
 use crate::exec::peer_stage::fetch::FetchStep;
 
@@ -52,6 +53,17 @@ struct Asked {
 /// Every fetch of a run, in order, across all its fetchers.
 type Ledger = Arc<Mutex<Vec<Asked>>>;
 
+/// (S4.32 S5e) Holders whose sessions misbehave: a `hung` holder answers nothing until the exchange's deadline passes
+/// (then the session reports a deadline), a `slow` one serves its fetch only after [`SLOW_MS`].
+#[derive(Default)]
+struct Faults {
+    hung: Mutex<Vec<[u8; 16]>>,
+    slow: Mutex<Vec<[u8; 16]>>,
+}
+
+/// How long a `slow` holder takes to accept a fetch.
+const SLOW_MS: u64 = 2_000;
+
 /// The fetching node's session to one holder: the holder's real S2f target, run on the holders' runtime on a scoped
 /// thread (the GET runs on a runtime of its own), and the C4 session state the target keeps for this peer.
 struct HolderCall {
@@ -62,6 +74,7 @@ struct HolderCall {
     key: SessionCapKey,
     stream: u64,
     ledger: Ledger,
+    faults: Arc<Faults>,
 }
 
 impl HolderCall {
@@ -80,7 +93,7 @@ impl FetchCall for HolderCall {
     fn open_fetch(
         &mut self,
         env: &proto::Envelope,
-        _deadline_ms: u64,
+        deadline_ms: u64,
     ) -> Result<proto::ResponseEnvelope, CallError> {
         self.stream += 2;
         let sid = self.stream;
@@ -93,6 +106,20 @@ impl FetchCall for HolderCall {
             _ => Vec::new(),
         };
         let holder = self.target().node;
+        if self.faults.hung.lock().unwrap().contains(&holder) {
+            // a hung holder: nothing arrives within the exchange's budget
+            std::thread::sleep(std::time::Duration::from_millis(deadline_ms));
+            self.ledger.lock().unwrap().push(Asked {
+                holder,
+                records,
+                accepted: false,
+                posted: 0,
+            });
+            return Err(CallError::Deadline);
+        }
+        if self.faults.slow.lock().unwrap().contains(&holder) {
+            std::thread::sleep(std::time::Duration::from_millis(SLOW_MS));
+        }
         let (rt, c, i, session) = (&self.rt, &self.c, self.holder, &mut self.session);
         let r = std::thread::scope(|s| {
             s.spawn(move || rt.block_on(c.nodes()[i].target.serve_on(session, sid, env)))
@@ -136,22 +163,26 @@ impl FetchCall for HolderCall {
 /// One node's fetch sessions to every other node; a node in `dead` answers no session (a lost server).
 struct HolderConn {
     me: [u8; 16],
-    calls: HashMap<[u8; 16], HolderCall>,
+    calls: HashMap<[u8; 16], Box<dyn FetchCall + Send>>,
     dead: Arc<Mutex<Vec<[u8; 16]>>>,
 }
 
 impl FetchConnector for HolderConn {
-    fn fetch_session(&mut self, n: NodeId) -> Result<&mut dyn FetchCall, CallError> {
+    fn take_session(&mut self, n: NodeId) -> Result<Box<dyn FetchCall + Send>, CallError> {
         if *n.as_bytes() == self.me {
             return Err(CallError::OwnNode);
         }
         if self.dead.lock().unwrap().contains(n.as_bytes()) {
             return Err(CallError::Unreachable);
         }
+        // taken out for the fetch: a second fetch to the same holder at once finds no session (one GET's fetches from
+        // one holder take turns, object-io's `Holders`)
         self.calls
-            .get_mut(n.as_bytes())
-            .map(|c| c as &mut dyn FetchCall)
+            .remove(n.as_bytes())
             .ok_or(CallError::Unreachable)
+    }
+    fn give_back(&mut self, n: NodeId, call: Box<dyn FetchCall + Send>) {
+        self.calls.insert(*n.as_bytes(), call);
     }
     fn drop_session(&mut self, _: &NodeId) {}
 }
@@ -216,39 +247,55 @@ struct Stripe {
 /// S4e's cross-server PUT of a 160,000-byte body on `peers + 1` servers × `pools`, published into a fresh [`Mem`], and
 /// each member's RecordOwner row on its holder (the object generation the publication committed).
 fn published(tag: &str, peers: u8, pools: u8) -> Stripe {
+    published_with(tag, peers, pools, LEN, &EngineLimits::DEFAULT)
+}
+
+/// [`published`] of a `len`-byte body under `limits` (S4.32 S5e: several stripes); `receipts` holds every stripe's
+/// members, stripe by stripe (data then parity).
+fn published_with(tag: &str, peers: u8, pools: u8, len: usize, limits: &EngineLimits) -> Stripe {
     let c = cluster(tag, peers, pools);
-    let body = body_of(LEN);
-    let run = put_across(&c, ProtectionPolicyId::Ec4p2Server1, Fault::None, &body);
+    let body = body_of(len);
+    let run = put_across_with(
+        &c,
+        ProtectionPolicyId::Ec4p2Server1,
+        Fault::None,
+        &body,
+        limits,
+    );
     let ready = run.ready.expect("the stripe is durable on 3 servers");
-    let receipts = stripe_receipts(&ready);
+    let receipts = stripes_of(&ready).concat();
     let sha = *ready.sha256().expect("whole digest");
     let commit = CommitId::from_bytes([0x61; 16]).unwrap();
-    let req = put_req(LEN as u64, b"s4e/across");
-    let verdict = ready.verdict(commit, [0x5A; 16], LEN as u64, &sha).unwrap();
+    let req = put_req(len as u64, b"s4e/across");
+    let verdict = ready.verdict(commit, [0x5A; 16], len as u64, &sha).unwrap();
     let ctx = ctx();
     let md = Mem::default();
-    rt().block_on(publish(
-        &md,
-        &PublishRequest {
-            commit_id: commit,
-            manifest_id: ManifestId::from_bytes([0x71; 16]).unwrap(),
-            receipts: ready.receipts(),
-            etag: b"\"e\"".to_vec(),
-            committed_at_ns: 1,
-            ec: ready.ec(),
-            audit_event_id: AuditEventId::from_bytes([0xA3; 16]).unwrap(),
-            outbox_event_id: OutboxEventId::from_bytes([0x22; 16]).unwrap(),
-            ..publish_request_default(&ctx, &req, &verdict)
-        },
-    ))
-    .unwrap();
+    let (published, log) = logged_debug(|| {
+        rt().block_on(publish(
+            &md,
+            &PublishRequest {
+                commit_id: commit,
+                manifest_id: ManifestId::from_bytes([0x71; 16]).unwrap(),
+                receipts: ready.receipts(),
+                etag: b"\"e\"".to_vec(),
+                committed_at_ns: 1,
+                ec: ready.ec(),
+                audit_event_id: AuditEventId::from_bytes([0xA3; 16]).unwrap(),
+                outbox_event_id: OutboxEventId::from_bytes([0x22; 16]).unwrap(),
+                ..publish_request_default(&ctx, &req, &verdict)
+            },
+        ))
+    });
+    if let Err(e) = published {
+        panic!("publish: {e:?}\n{log}");
+    }
     let versions = md.rows_of::<ObjectVersion>();
     assert_eq!(versions.len(), 1);
     let generation =
         InternalGenerationId::from_bytes(versions[0].generation.as_slice().try_into().unwrap())
             .unwrap();
     // the E3 shape every test below relies on: members 0-1, 2-3 and 4-5 (parity) each on one server
-    assert_eq!(receipts.len(), 6);
+    assert_eq!(receipts.len() % 6, 0);
     for pair in receipts.chunks(2) {
         assert_eq!(pair[0].node, pair[1].node, "{receipts:?}");
     }
@@ -296,6 +343,16 @@ impl Stripe {
 
     /// Node `at`'s member fetcher: a session to every other node's target.
     fn fetcher(&self, at: [u8; 16]) -> Arc<dyn MemberFetcher> {
+        self.fetcher_with(at, Arc::new(Faults::default()), FETCH_EXCHANGE_MS)
+    }
+
+    /// [`Self::fetcher`] whose sessions misbehave as `faults` says, each exchange within `exchange_ms`.
+    fn fetcher_with(
+        &self,
+        at: [u8; 16],
+        faults: Arc<Faults>,
+        exchange_ms: u64,
+    ) -> Arc<dyn MemberFetcher> {
         let calls = self
             .c
             .nodes()
@@ -305,7 +362,7 @@ impl Stripe {
             .map(|(i, n)| {
                 (
                     n.node,
-                    HolderCall {
+                    Box::new(HolderCall {
                         c: Arc::clone(&self.c),
                         holder: i,
                         rt: Arc::clone(&self.rt),
@@ -318,11 +375,12 @@ impl Stripe {
                         key: key(),
                         stream: 1,
                         ledger: Arc::clone(&self.ledger),
-                    },
+                        faults: Arc::clone(&faults),
+                    }) as Box<dyn FetchCall + Send>,
                 )
             })
             .collect();
-        Arc::new(PeerMemberFetcher::new(
+        Arc::new(PeerMemberFetcher::with_exchange_ms(
             node(at),
             HolderConn {
                 me: at,
@@ -332,6 +390,7 @@ impl Stripe {
             1,
             scope_of(),
             minter(),
+            exchange_ms,
         ))
     }
 
@@ -343,14 +402,24 @@ impl Stripe {
         ctx: Arc<nv_stx_types::context::RequestContext>,
         fetcher: Option<Arc<dyn MemberFetcher>>,
     ) -> (Vec<u8>, Option<GetError>, bool) {
-        let n = self.c.nodes()[self.index_of(at)];
-        let md = copy_of(&self.md);
         let get_rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
             .build()
             .unwrap();
-        get_rt.block_on(async {
+        get_rt.block_on(self.read_at(at, ctx, fetcher))
+    }
+
+    /// [`Self::get_as`] on the caller's runtime (S4.32 S5e: two GETs at once on one thread).
+    async fn read_at(
+        &self,
+        at: [u8; 16],
+        ctx: Arc<nv_stx_types::context::RequestContext>,
+        fetcher: Option<Arc<dyn MemberFetcher>>,
+    ) -> (Vec<u8>, Option<GetError>, bool) {
+        let n = self.c.nodes()[self.index_of(at)];
+        let md = copy_of(&self.md);
+        {
             let slots = HostPool::new(PoolConfig {
                 slots: 8,
                 slot_bytes: crate::pools::GET_SLOT_BYTES,
@@ -407,7 +476,7 @@ impl Stripe {
                 }
             }
             (got, None, false)
-        })
+        }
     }
 
     /// [`Self::get_as`] under the publication's own context, with node `at`'s fetcher.
@@ -785,4 +854,89 @@ fn s432_s4f_preserve_without_a_fetcher_nothing_is_fetched() {
         "{e:?}"
     );
     assert!(s.asked().is_empty());
+}
+
+/// S4.32 S5e, must-fix 3 (S4f review M1): a fetch's blocking C4 exchange never runs on the thread that polls the GET,
+/// and no lock is held across it. Two GETs run at once on ONE thread (a `current_thread` runtime): GET A, at the first
+/// peer, fetches data members 0 and 1 from the coordinator, whose sessions take [`SLOW_MS`] to accept; GET B, at the
+/// coordinator, needs no fetch from the coordinator (it fetches members 2 and 3 from the peer). B completes within half
+/// of [`SLOW_MS`] while A's slow fetch is outstanding (A ends after it), and both bodies are SHA-256-equal. Before the
+/// fix A's fetch ran inside `fetch()` on the runtime's only thread, so B waited the whole [`SLOW_MS`].
+#[test]
+fn s432_s5e_m3_a_slow_holder_blocks_no_other_get_on_one_thread() {
+    let s = published("slow", 2, 2);
+    let want = sha256_of(&s.body);
+    let (coord, peer) = (s.holder_of(0), s.holder_of(2));
+    let faults = Arc::new(Faults::default());
+    faults.slow.lock().unwrap().push(coord);
+    let fa = s.fetcher_with(peer, faults, FETCH_EXCHANGE_MS + SLOW_MS);
+    let fb = s.fetcher(coord);
+    let one = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let t0 = std::time::Instant::now();
+    let ((a, a_took), (b, b_took)) = one.block_on(async {
+        let a = async {
+            let r = s.read_at(peer, ctx(), Some(fa)).await;
+            (r, t0.elapsed())
+        };
+        let b = async {
+            let r = s.read_at(coord, ctx(), Some(fb)).await;
+            (r, t0.elapsed())
+        };
+        tokio::join!(a, b)
+    });
+    assert!(a.1.is_none() && b.1.is_none(), "{:?} {:?}", a.1, b.1);
+    assert_eq!(sha256_of(&a.0), want, "GET A sha256-equal");
+    assert_eq!(sha256_of(&b.0), want, "GET B sha256-equal");
+    let slow = std::time::Duration::from_millis(SLOW_MS);
+    assert!(a_took >= slow, "A waited for its slow holder: {a_took:?}");
+    assert!(
+        b_took < slow / 2,
+        "B completed while A's slow fetch was outstanding: B {b_took:?}, A {a_took:?}"
+    );
+}
+
+/// S4.32 S5e, must-fix 4 (S4f review M2): a dead holder costs one GET one attempt and about one exchange budget, not
+/// one per window. A two-stripe object (8 data records, two windows per stripe on the hung holder) is read at the
+/// coordinator while the peer holding members 2 and 3 of both stripes is hung (nothing answers until the exchange's
+/// budget passes): the GET makes exactly one attempt to it, decodes every member it holds from the stripes' other
+/// members (the second window of a stripe from that stripe's cached rebuild), returns the body SHA-256-equal, and takes
+/// well under two exchange budgets. Before the fix it asked the hung holder three times per stripe (six budgets).
+#[test]
+fn s432_s5e_m4_a_hung_holder_costs_one_attempt_per_get_not_one_per_window() {
+    const EXCHANGE_MS: u64 = 600;
+    let s = published_with("hung", 2, 2, LEN2, &two_stripe_limits());
+    assert_eq!(s.receipts.len(), 12, "two stripes");
+    let want = sha256_of(&s.body);
+    let (coord, peer) = (s.holder_of(0), s.holder_of(2));
+    assert_eq!(
+        s.holder_of(8),
+        peer,
+        "members 2 and 3 of stripe 1 on the same peer"
+    );
+    let faults = Arc::new(Faults::default());
+    faults.hung.lock().unwrap().push(peer);
+    let f = s.fetcher_with(coord, faults, EXCHANGE_MS);
+    s.asked();
+    let t0 = std::time::Instant::now();
+    let (got, e, _) = s.get_as(coord, ctx(), Some(f));
+    let took = t0.elapsed();
+    assert!(e.is_none(), "{e:?}");
+    assert_eq!(sha256_of(&got), want, "sha256-equal");
+    let asked = s.asked();
+    let to_hung = asked.iter().filter(|a| a.holder == peer).count();
+    assert_eq!(to_hung, 1, "one attempt to the hung holder: {asked:?}");
+    assert!(
+        asked
+            .iter()
+            .filter(|a| a.holder != peer)
+            .all(|a| a.accepted),
+        "{asked:?}"
+    );
+    assert!(
+        took < std::time::Duration::from_millis(2 * EXCHANGE_MS + 300),
+        "about one exchange budget, not one per window: {took:?}"
+    );
 }
