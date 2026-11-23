@@ -1763,7 +1763,7 @@ fn s432_s5a_a_floor_4_cluster_refuses_a_protocol_3_member() {
     use super::membership::{active_check, refuse_protocol};
     use nv_stx_metadata::records::cluster_membership::COVERAGE_PROTOCOL;
     // (S4.32 S5e part 3: this binary runs STRIPE_COVERAGE_PROTOCOL 5) decoding field 16 is protocol 4 OR LATER
-    assert!(
+    const _: () = assert!(
         MEMBERSHIP_PROTOCOL >= COVERAGE_PROTOCOL,
         "this binary decodes field 16"
     );
