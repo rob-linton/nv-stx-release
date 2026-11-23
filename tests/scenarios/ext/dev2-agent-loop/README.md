@@ -18,11 +18,13 @@ built entry is one `/nv-dev-test` run.
 |---|---|---|---|---|
 | 1 | `specification` | `ext/dev2-agent-loop` | `Pass` | `AccessDenied` (CP-007 required gates), `NoSuchKey` (no CP-008 summary for a refused PUT) |
 | 2 | `wrong-card` | `ext/dev2-agent-loop-wrong-card` | `Pass` | `permission_denied` (`CON_TARGET_MISMATCH`) |
-| 3 | `missing-fixture` | `ext/dev2-agent-loop` on a node without the CP-007 release staged | `HarnessFailure` | the `bind-cp007` precondition |
-| 4 | `expired-debug-grant` | not built | - | finding: no debug grant exists (q78) |
-| 5 | `partial-upload` | not built | - | finding: `con.channel.drop_mid_op` is not compiled or registered |
+| 3 | `missing-fixture` | `ext/dev2-agent-loop` on a node without the CP-007 release staged | `HarnessFailure` | the `bind-cp007` precondition (`missing`: the bind's 503 `EXT_PROVIDER_MISSING`, judged before `expect`) |
+| 4 | `expired-session` | `ext/dev2-agent-loop-expired-session` | `Pass` | `not_found` (`ERR_CONCEALED_NOT_FOUND`, the session past its expiry; debug grants are retired, q78) |
+| 5 | `partial-upload` | `ext/dev2-agent-loop-partial-upload` | `Pass` (`Unsupported` on a release core) | none: `con.channel.drop_mid_op` drops the channel after the first upload chunk; the rollout waits with `ERR_OUTCOME_UNKNOWN`, replays and completes in attempt 1 |
 | 6 | `capture-scope` | `ext/dev2-agent-loop-capture-scope` | `Pass` | `not_found` (`ERR_CONCEALED_NOT_FOUND`) |
 | 7 | `stale-mode-epoch` | `ext/dev2-agent-loop-stale-mode-epoch` | `Pass` | `not_found` (`ERR_CONCEALED_NOT_FOUND`, the fenced session) |
+
+MINOR: no per-session data-sharing permission exists; capture-scope covers ownership only
 
 `stale-mode-epoch` is always last (WP-D2-12 step 12a): development disable makes the unsigned installations
 ineligible and detaches the disposable dataset. After it, only the restoration check runs: a new session, CP-007 and
