@@ -312,7 +312,7 @@ impl SlotMemory {
 mod tests {
     use super::*;
 
-    // SEAM-09 §3.17 (S5.10 task 3): each mapping of a pool counts its bytes in `pool="relay"` until its last holder
+    // S5.10 task 3 (SEAM-09 §3.17): each mapping of a pool counts its bytes in `pool="relay"` until its last holder
     // drops it (a ledger's `SlotMemory` too), then the gauge is back at its idle value
     #[test]
     fn relay_registered_bytes_return_to_idle_when_the_last_holder_drops() {

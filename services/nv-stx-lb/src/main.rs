@@ -30,7 +30,7 @@ mod log;
 mod nofile;
 // XO, 12 November 2026: the S3 responses the lb answered, by status class, as one summary log line, every build
 mod status_count;
-// SEAM-09 §3.17 (S5.10 task 3): the payload pool bytes gauge, one log line per change, every build
+// S5.10 task 3 (SEAM-09 §3.17): the payload pool bytes gauge, one log line per change, every build
 mod registered_bytes;
 // WP-D0-11 PR-3: the bed's log spool (where the bed's log lines go once attached) and the spool's bounded file
 #[cfg(feature = "bed-file-identity")]
