@@ -880,6 +880,17 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// S4.32 S4e-3 (SEAM-04 OD-PF-14 (b)): the read/repair-only decoder `[ec_provider]` names without `ec_layout`
     /// ([`Self::with_ec_read`]); the GET engine and the reclaimer take it when `ec` is `None`. Writes never see it.
     ec_read: Option<Arc<dyn nv_stx_object_io::pipeline::ec::ParityCoder>>,
+    /// S4.32 S4e: the cluster layout's parity coder, loaded only when the cluster's effective layout is EC (the EC gate
+    /// open and an EC value of `protection.default_layout`, [`Self::with_cluster_ec`]); `None` otherwise, which is
+    /// every start while the gate is closed.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "S4.32 S4e: S5e's EC write path is its first reader"
+        )
+    )]
+    cluster_coder: Option<Arc<dyn nv_stx_object_io::pipeline::ec::ParityCoder>>,
     /// S4.12b C2b-2: the manifest-auth stripe-descriptor authenticator over the data-KMS ([`Self::with_keys`] with a
     /// `Present` provider and CP-011 linked); `None` otherwise, so a sealed stripe is refused (never written or read
     /// untagged).
@@ -1314,6 +1325,7 @@ impl<S: ExecSource> ExecHost<S> {
             span_cap: super::spans::SPAN_FILE_CAP,
             ec: None,
             ec_read: None,
+            cluster_coder: None,
             descriptor_auth: None,
             put_zero_copy: false,
             idle: None,
@@ -3113,6 +3125,23 @@ impl<S: ExecSource> ExecHost<S> {
     ) -> Self {
         self.ec_read = coder;
         self
+    }
+
+    /// S4.32 S4e: the cluster layout's parity coder ([`crate::ec::cluster_coder_at_start`]): with `cluster_ec` false
+    /// (the EC gate closed, or `protection.default_layout` not EC) nothing is loaded and nothing is refused; with it true,
+    /// the node-local layout's coder when there is one ([`Self::with_ec`] first), else CP-012 loaded from `provider`.
+    ///
+    /// # Errors
+    /// The refusal's text (the start answers it as a configuration error, exit 78): an effective EC layout with no
+    /// `[ec_provider]`, a library the loader refuses, or a coder of another scheme.
+    pub(crate) fn with_cluster_ec(
+        mut self,
+        cluster_ec: bool,
+        provider: Option<&crate::ec::EcProviderConfig>,
+    ) -> Result<Self, String> {
+        self.cluster_coder =
+            crate::ec::cluster_coder_at_start(cluster_ec, self.ec.as_ref(), provider)?;
+        Ok(self)
     }
 
     /// The per-namespace whole-object GET digest switch: `on` lists the namespaces that also check the digest.

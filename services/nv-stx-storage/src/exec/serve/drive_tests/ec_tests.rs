@@ -16,6 +16,10 @@ use nv_stx_types::id::EcGroupId;
 use super::*;
 use crate::drives::DriveSet;
 
+// S4.32 S4e PRESERVE: the node-local PUT paths digested against main's (golden)
+#[cfg(test)]
+mod s4e_preserve;
+
 /// 10 MiB and 12345 bytes: one 4+2 stripe of four records of `ceil(LEN / 4)` bytes.
 const LEN: usize = (10 << 20) + 12345;
 /// The record size of the stripe's data records.
@@ -9711,7 +9715,7 @@ async fn d1_put(bed: &Bed, key: &[u8], body: &[u8], tag: u8) -> (Mem, PutRequest
     let plan = w.coded.expect("the EC wiring codes this PUT");
     let k = plan.k;
     assert_eq!(plan.m, 2, "parity is never reduced below m");
-    assert_eq!(plan.pools.len(), usize::from(k) + 2);
+    assert_eq!(plan.members.len(), usize::from(k) + 2);
     let req = put_req(body.len() as u64, key);
     let limits = ec_limits(body.len() as u64, k, &EngineLimits::DEFAULT).unwrap();
     let mut s = PutSession::begin(
