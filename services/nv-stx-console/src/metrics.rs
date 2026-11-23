@@ -6,9 +6,10 @@
 //!   2026): the redeem polls answered `CON_AUTHORIZATION_PENDING` (`pending`) or `CON_AUTHORIZATION_SLOW_DOWN`
 //!   (`slow_down`, never the third one, which expires the authorization) (SEAM-23 §3.4.6).
 //! - `nvstx_console_enrollment_budget_events_total{budget}` (owner SEAM-23, scope `sys`; S5.16, nv-stx3's lock-out
-//!   ruling, 23 November 2026): creates the §3.4.6 pre-authentication budgets refused (`source_minute`,
-//!   `source_hour`, `node_source_day`, `node_source_keys`) and pending requests the per-node bound evicted
-//!   (`node_evicted`); metric-only, so anonymous traffic never grows the C1 chain.
+//!   ruling, 23 November 2026, and the console cap ruling of the same day): creates the §3.4.6 pre-authentication
+//!   budgets refused (`source_minute`, `source_hour`, `node_source_day`, `node_source_keys`, `source_pending`) and
+//!   pending requests the per-node bound (`node_evicted`) or the console-wide bound (`console_evicted`) evicted;
+//!   metric-only, so anonymous traffic never grows the C1 chain.
 //!
 //! Exposition (nv-stx3's ruling R1 + A1, 10 November 2026): `GET /v1/system/metrics` ([`SYSTEM_METRICS_PATH`]), action
 //! `console:administrators.admin`, answers [`render_console_sys`] as [`CONTENT_TYPE`]: the sys scope only,
@@ -137,20 +138,20 @@ const _: () = assert!(const_str_eq(
     "nvstx_console_enrollment_budget_events_total"
 ));
 
-/// The row's one label key and its five values, in the row's order, read from the generated row.
-const BUDGET_ROW: (&str, [&str; 5]) = match ENROLLMENT_BUDGET.labels {
+/// The row's one label key and its seven values, in the row's order, read from the generated row.
+const BUDGET_ROW: (&str, [&str; 7]) = match ENROLLMENT_BUDGET.labels {
     [
         LabelDesc {
             key,
-            domain: LabelDomain::Enum([a, b, c, d, e]),
+            domain: LabelDomain::Enum([a, b, c, d, e, f, g]),
             ..
         },
-    ] => (*key, [*a, *b, *c, *d, *e]),
-    _ => ("", ["", "", "", "", ""]),
+    ] => (*key, [*a, *b, *c, *d, *e, *f, *g]),
+    _ => ("", ["", "", "", "", "", "", ""]),
 };
 
-// The row is `budget` = {source_minute, source_hour, node_source_day, node_source_keys, node_evicted}, in
-// [`BudgetEvent`]'s order; a changed row fails this build.
+// The row is `budget` = {source_minute, source_hour, node_source_day, node_source_keys, node_evicted, source_pending,
+// console_evicted}, in [`BudgetEvent`]'s order; a changed row fails this build.
 const _: () = assert!(
     const_str_eq(BUDGET_ROW.0, "budget")
         && const_str_eq(BUDGET_ROW.1[0], "source_minute")
@@ -158,6 +159,8 @@ const _: () = assert!(
         && const_str_eq(BUDGET_ROW.1[2], "node_source_day")
         && const_str_eq(BUDGET_ROW.1[3], "node_source_keys")
         && const_str_eq(BUDGET_ROW.1[4], "node_evicted")
+        && const_str_eq(BUDGET_ROW.1[5], "source_pending")
+        && const_str_eq(BUDGET_ROW.1[6], "console_evicted")
 );
 
 /// A pre-authentication budget event (SEAM-23 §3.4.6; S5.16): the `budget` label's values.
@@ -173,16 +176,22 @@ pub(crate) enum BudgetEvent {
     NodeSourceKeys,
     /// A pending request the per-node bound (16) evicted.
     NodeEvicted,
+    /// A create refused by the per-source pending cap (8).
+    SourcePending,
+    /// A pending request the console-wide bound (1024) evicted.
+    ConsoleEvicted,
 }
 
 impl BudgetEvent {
     /// Every event, in label order.
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::SourceMinute,
         Self::SourceHour,
         Self::NodeSourceDay,
         Self::NodeSourceKeys,
         Self::NodeEvicted,
+        Self::SourcePending,
+        Self::ConsoleEvicted,
     ];
 
     const fn index(self) -> usize {
@@ -192,6 +201,8 @@ impl BudgetEvent {
             Self::NodeSourceDay => 2,
             Self::NodeSourceKeys => 3,
             Self::NodeEvicted => 4,
+            Self::SourcePending => 5,
+            Self::ConsoleEvicted => 6,
         }
     }
 
@@ -204,7 +215,7 @@ impl BudgetEvent {
 /// `nvstx_console_enrollment_budget_events_total`, one slot per `budget` value (a `Relaxed` add; INV-TEL-31).
 #[derive(Debug, Default)]
 pub(crate) struct EnrollmentBudget {
-    slots: [AtomicU64; 5],
+    slots: [AtomicU64; 7],
 }
 
 impl EnrollmentBudget {

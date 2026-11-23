@@ -431,4 +431,21 @@ fn no_committed_half_with_an_owed_part_computes_pass() {
     assert_eq!(bf3["name"], "bf3");
     assert_eq!(bf3["counted"].as_array().unwrap().len(), 2);
     assert_eq!(bf3["result"], "Partial");
+    // #3968 review (nv-stx, 23 November 2026): EX-M0-04's single-card half (CT-MD-39 + CT-ID-24) and EX-M0-13's
+    // rehearsal half count their records but stay Partial on a named owed part; an emptied `missing` would read Pass.
+    for (id, name, counted, owed) in [
+        ("EX-M0-04", "single-card", 2, "exact-range registration"),
+        (
+            "EX-M0-13",
+            "single-card-rehearsal",
+            1,
+            "restore from the backup bundle",
+        ),
+    ] {
+        let h = &row(&rep, id)["halves"][0];
+        assert_eq!(h["name"], name);
+        assert_eq!(h["counted"].as_array().unwrap().len(), counted, "{id}");
+        assert_eq!(h["result"], "Partial", "{id}");
+        assert!(h["why"].as_str().unwrap().contains(owed), "{id}");
+    }
 }

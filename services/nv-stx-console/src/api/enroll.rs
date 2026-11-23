@@ -51,6 +51,8 @@
 //! `CON_ENROLLMENT_BUDGET_EXHAUSTED`, writes nothing (but the one record below) and counts in
 //! `nvstx_console_enrollment_budget_events_total{budget}`:
 //! - per source key, any node: 10 admitted creates per minute and 60 per hour (a same-key resubmit counts);
+//! - per source key, any node and key: at most 8 pending requests, not counting the ones the create supersedes (its own
+//!   node and key), so a card's re-create is never refused by its own older request (metric `source_pending`);
 //! - per (`node_id`, source key): 20 admitted creates per UTC day, and at most 3 pending requests under other keys. The
 //!   fourth key's refusal writes `con.enrollment.key_conflict` (0x000B0024: the node, the refused key's SPKI SHA-256
 //!   and the source key) with its window counter, at most once per (`node_id`, source key) per 10-minute window; the
@@ -59,15 +61,23 @@
 //!   holding 16 under other keys, first cancels one in its own batch (metric `node_evicted`, no C1 record): the
 //!   source holding the most, on a tie the one whose oldest request is oldest, and that source's oldest request.
 //!
-//! The counters are `0xC01B` `budget_counter` records in the console store, written in the admitted create's batch
-//! (fixed windows aligned to the Unix epoch), so they survive a restart and replicas share them (INV-CON-35). The
-//! 1024 pending per console and the same-key supersede are unchanged.
+//! The console holds at most 1024 pending requests, a fair eviction bound and never a refusal (S5.16, nv-stx3's console
+//! cap ruling, 23 November 2026): a create every budget admitted, with the pending requests its batch does not already
+//! cancel (its supersede set, the per-node bound's victims) at 1024, first cancels victims in its own batch until there
+//! is room (metric `console_evicted` per victim, no C1 record), chosen as the per-node bound chooses but across the
+//! whole console. Approved requests are never evicted. The same-key supersede is unchanged.
 //!
-//! Residual (recorded in the ruling): an attacker who shares the card's source key (behind the same NAT, or in the
-//! same IPv6 /64) shares its budgets, so it can fill the card's three other-key slots, and spend its day and source
-//! budgets; and one with at least 16 source keys, or sharing the card's, can make the per-node bound evict the card's
-//! pending request. The card's poll then answers 410 `CON_AUTHORIZATION_EXPIRED`, as for a superseded request, and a
-//! same-key re-create is admitted again (subject to its source's budgets). Fixed windows admit up to twice a budget across a window boundary.
+//! The counters are `0xC01B` `budget_counter` records in the console store, written in the admitted create's batch
+//! (fixed windows aligned to the Unix epoch), so they survive a restart and replicas share them (INV-CON-35).
+//!
+//! Residual (recorded in the rulings): an attacker who shares the card's source key (behind the same NAT, or in the
+//! same IPv6 /64) shares its budgets, so it can fill the card's three other-key slots, and spend its day, source and
+//! pending budgets; one with at least 15 other source keys, or sharing the card's, can make the per-node bound evict
+//! the card's pending request; and a flooder with enough source keys (at least 128 at 8 pending each to fill the 1024,
+//! fewer to win the per-node eviction) can make the console-wide bound cancel pending requests, though it never refuses
+//! a create from another source, and each of its sources is held at 8 pending. The card's poll then answers 410
+//! `CON_AUTHORIZATION_EXPIRED`, as for a superseded request, and a same-key re-create is admitted again (subject to its
+//! source's budgets). Fixed windows admit up to twice a budget across a window boundary.
 //!
 //! C1 audit (nv-stx3's rulings, 9 November 2026): a create the pre-auth budget admitted, an approve, a deny, a first
 //! redeem and a registered-device PATCH each write their `con.enrollment.requested` / `_approved` / `_denied` /
@@ -132,9 +142,13 @@ const INTERVAL_S: u32 = 5;
 /// §3.4.4: a repeat redeem with a valid proof re-delivers within 10 minutes of the consumption.
 const REDELIVER_MS: u64 = 600_000;
 /// §3.4.6 budgets (S5.16, nv-stx3's lock-out ruling, 23 November 2026): pending requests under other keys per
-/// (`node_id`, source key), never per `node_id` alone; and pending per console.
+/// (`node_id`, source key), never per `node_id` alone; and pending per console, a fair eviction bound (S5.16 console
+/// cap ruling), never a refusal.
 const PENDING_PER_NODE_SOURCE: usize = 3;
 const PENDING_PER_CONSOLE: usize = 1024;
+/// Pending requests per source key, any node and key, not counting the ones a create supersedes (its own node and key):
+/// a create over it is refused (S5.16 console cap ruling).
+const PENDING_PER_SOURCE: usize = 8;
 /// The per-node bound across every source and key: a create admitted by every other budget for a node already holding
 /// this many pending requests evicts one first ([`eviction_victim`]), never refuses.
 const PENDING_PER_NODE_TOTAL: usize = 16;
@@ -809,9 +823,25 @@ fn budget_now(console: &Console) -> u64 {
     now_ms()
 }
 
-/// The per-node bound's victim among `held` (a node's pending requests that stay pending): the source key holding the
-/// most of them, on a tie the one whose oldest request is oldest; within it, its oldest request. A request written
-/// before source keys were stored counts as one unknown source of its own. Ages compare by creation time, then ID.
+/// The console-wide pending bound: [`PENDING_PER_CONSOLE`], or a test's smaller one (0 reads the constant).
+fn pending_per_console(console: &Console) -> usize {
+    let _ = console;
+    #[cfg(test)]
+    {
+        let n = console
+            .pending_per_console_cap
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if n != 0 {
+            return n;
+        }
+    }
+    PENDING_PER_CONSOLE
+}
+
+/// The eviction victim among `held` (pending requests that stay pending: one node's for the per-node bound, every one
+/// for the console-wide bound): the source key holding the most of them, on a tie the one whose oldest request is
+/// oldest; within it, its oldest request. The requests written before source keys were stored count together as one
+/// unknown source. Ages compare by creation time, then ID.
 fn eviction_victim<'a>(held: &[&'a DeviceAuthorization]) -> Option<&'a DeviceAuthorization> {
     let age = |a: &DeviceAuthorization| (a.created_unix_ms, a.id.clone());
     let mut by_source: BTreeMap<Option<&str>, Vec<&'a DeviceAuthorization>> = BTreeMap::new();
@@ -935,6 +965,7 @@ pub(crate) async fn create(body: &[u8], source: &[u8], console: &Arc<Console>) -
     };
     let now = now_ms();
     let at = budget_now(console);
+    let console_cap = pending_per_console(console);
     let source_hex = hex(source);
     let rec = DeviceAuthorization {
         id: dz.to_text(),
@@ -1045,8 +1076,24 @@ pub(crate) async fn create(body: &[u8], source: &[u8], console: &Arc<Console>) -
                 .iter()
                 .filter(|a| live_state(a, now) == AuthState::Pending)
                 .collect();
-            if pending.len() >= PENDING_PER_CONSOLE {
-                return Err(no_state(con::CON_ENROLLMENT_BUDGET_EXHAUSTED));
+            // §3.4.6: a new request from the same node key supersedes its older ones
+            let superseded = |a: &DeviceAuthorization| {
+                a.node_id == rec.node_id && a.mk_spki_hex == rec.mk_spki_hex
+            };
+            // the per-source pending cap (S5.16 console cap ruling): pending requests from this source, any node and
+            // key, but the ones this create supersedes, so a card's re-create is never refused by its own older
+            // request; over it, 429 and nothing written. A request without a source key is never this source's
+            let from_source = pending
+                .iter()
+                .filter(|a| {
+                    a.source_key_hex.as_deref() == Some(source_hex.as_str()) && !superseded(a)
+                })
+                .count();
+            if from_source >= PENDING_PER_SOURCE {
+                return Err((
+                    con::CON_ENROLLMENT_BUDGET_EXHAUSTED,
+                    Some(BudgetEvent::SourcePending),
+                ));
             }
             // §3.4.6: pending requests under other keys from this source for this node (S5.16: never from every
             // source, so no other source's keys can refuse the real card's create). A refusal writes one
@@ -1081,10 +1128,10 @@ pub(crate) async fn create(body: &[u8], source: &[u8], console: &Arc<Console>) -
                 );
                 return Ok((written, Err(con::CON_ENROLLMENT_BUDGET_EXHAUSTED)));
             }
-            // §3.4.6: a new request from the same node key supersedes its older one
+            // the supersede set first, in this batch
             let mut recs: Vec<Rec> = pending
                 .iter()
-                .filter(|a| a.node_id == rec.node_id && a.mk_spki_hex == rec.mk_spki_hex)
+                .filter(|a| superseded(a))
                 .map(|a| {
                     Rec::Authorization(DeviceAuthorization {
                         state: AuthState::Cancelled,
@@ -1099,17 +1146,44 @@ pub(crate) async fn create(body: &[u8], source: &[u8], console: &Arc<Console>) -
                 .copied()
                 .filter(|a| a.node_id == rec.node_id && a.mk_spki_hex != rec.mk_spki_hex)
                 .collect();
-            let mut evicted = 0u32;
+            let mut cancelled: Vec<&str> = pending
+                .iter()
+                .filter(|a| superseded(a))
+                .map(|a| a.id.as_str())
+                .collect();
+            let mut node_evicted = 0u32;
             while held.len() >= PENDING_PER_NODE_TOTAL {
                 let Some(victim) = eviction_victim(&held) else {
                     break;
                 };
                 held.retain(|a| a.id != victim.id);
+                cancelled.push(victim.id.as_str());
                 recs.push(Rec::Authorization(DeviceAuthorization {
                     state: AuthState::Cancelled,
                     ..victim.clone()
                 }));
-                evicted = evicted.saturating_add(1);
+                node_evicted = node_evicted.saturating_add(1);
+            }
+            // the console-wide bound (S5.16 console cap ruling): a fair eviction, never a refusal. Over the pending
+            // requests this batch does not already cancel, while they hold the cap, the console-wide fairest victim
+            // is cancelled in this batch (the same choice as the per-node bound's); counted in the metric, no C1
+            // record. Approved requests are not pending, so never evicted
+            let mut remaining: Vec<&DeviceAuthorization> = pending
+                .iter()
+                .copied()
+                .filter(|a| !cancelled.contains(&a.id.as_str()))
+                .collect();
+            let mut console_evicted = 0u32;
+            while remaining.len() >= console_cap {
+                let Some(victim) = eviction_victim(&remaining) else {
+                    break;
+                };
+                remaining.retain(|a| a.id != victim.id);
+                recs.push(Rec::Authorization(DeviceAuthorization {
+                    state: AuthState::Cancelled,
+                    ..victim.clone()
+                }));
+                console_evicted = console_evicted.saturating_add(1);
             }
             // the admitted create's counters, in its batch
             for (kind, key) in [
@@ -1136,7 +1210,7 @@ pub(crate) async fn create(body: &[u8], source: &[u8], console: &Arc<Console>) -
                 super::audit::records(e, c.store.console_id_bytes(), now, &drafts)
                     .map_err(no_state)?,
             );
-            Ok((recs, Ok(evicted)))
+            Ok((recs, Ok((node_evicted, console_evicted))))
         })
     })
     .await;
@@ -1153,15 +1227,25 @@ pub(crate) async fn create(body: &[u8], source: &[u8], console: &Arc<Console>) -
         Answer::Problem(code, None)
     };
     match done {
-        Ok(Ok(Ok(evicted))) => {
-            for _ in 0..evicted {
+        Ok(Ok(Ok((node_evicted, console_evicted)))) => {
+            for _ in 0..node_evicted {
                 budget.count(BudgetEvent::NodeEvicted);
             }
-            if evicted > 0 {
+            if node_evicted > 0 {
                 tracing::warn!(
                     f.node_id = %node.to_text(),
-                    f.evicted = evicted,
+                    f.evicted = node_evicted,
                     "console: the per-node bound evicted a pending device authorization"
+                );
+            }
+            for _ in 0..console_evicted {
+                budget.count(BudgetEvent::ConsoleEvicted);
+            }
+            if console_evicted > 0 {
+                tracing::warn!(
+                    f.node_id = %node.to_text(),
+                    f.evicted = console_evicted,
+                    "console: the console-wide pending bound evicted a pending device authorization"
                 );
             }
         }

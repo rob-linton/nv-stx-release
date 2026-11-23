@@ -220,7 +220,8 @@ message HostCall {
                             // 0x0002, LogRecord for 0x000B, StateGetArgs for 0x0006, StateCasArgs for 0x0007,
                             // EmitMetricArgs for 0x000A, CheckpointArgs for 0x0008, HeartbeatArgs for 0x0009,
                             // BeginOutputArgs for 0x0003, WriteOutputArgs for 0x0004, FinishOutputArgs for 0x0005,
-                            // EgressRequestArgs for 0x0011)
+                            // ProposeMutationArgs for 0x000E, CatalogSnapshotArgs for 0x0010, EgressRequestArgs for
+                            // 0x0011)
   map<string, Extension> extensions = 100;
 }
 
@@ -231,8 +232,8 @@ message HostResult {
   bytes value = 2;    // the method's result message, encoded; empty for log and emit_metric (ReadRangeValue for
                       // 0x0001, then DATA on the call's stream; PermittedMetadata for 0x0002, StateGetValue for
                       // 0x0006, StateCasValue for 0x0007, BeginOutputValue for 0x0003, WriteOutputValue for 0x0004,
-                      // FinishOutputValue for 0x0005, EgressRequestValue for 0x0011); empty with every error
-                      // status
+                      // FinishOutputValue for 0x0005, ProposeMutationValue for 0x000E, CatalogSnapshotValue for
+                      // 0x0010, EgressRequestValue for 0x0011); empty with every error status
   map<string, Extension> extensions = 100;
 }
 
@@ -514,5 +515,38 @@ message CatalogSnapshotValue {
   uint64 expires_in_ms = 2;           // the snapshot's remaining lease at OPEN
   repeated CatalogEntry entries = 3;  // the page, in key order
   bool done = 4;                      // no entries follow this page
+  map<string, Extension> extensions = 100;
+}
+
+// 0x000E propose_mutation (S4.25 task 2; SEAM-16 §3.12.4, capability mutation.propose:<kind>, job context only): a
+// proposal the host applies after rechecking it, never an effect the worker performs. This slice implements one kind:
+// DELETE (2), capability mutation.propose:delete. It names an object of the job's own bucket as this invocation's open
+// catalog snapshot answered it (the snapshot handle and the key, never a version or a bucket): the host resolves the
+// version the key had at the snapshot's timestamp and permanently deletes exactly that version, only while it is still
+// the key's current version and every recheck passes at apply time (the version is current, no legal hold, no
+// retention that is not definitely past at qualified time, the writer fence and namespace epoch, the job's fence, the
+// binding's destination grant and the invoking principal's rights, qualified trusted time). Answers, status OK:
+// outcome 1 APPLIED (the version is deleted); 2 ABSENT (the key had no current object at the snapshot, or that version
+// is gone: a redelivery's replay); 3 REFUSED, nothing deleted, with the refusal's code name in `refusal` (a version
+// written since the snapshot IO_PRECONDITION_FAILED; a legal hold LK_LEGAL_HOLD_ACTIVE; retention LK_RETENTION_ACTIVE
+// or LK_COMPLIANCE_IMMUTABLE; no grant or right EXT_CAPABILITY_DENIED). Error statuses: the job's lease lost,
+// EXT_LEASE_FENCED; a recheck the host cannot evaluate now (time not qualified, a moved epoch, a writer lock, a
+// dependency), EXT_DEPENDENCY_UNAVAILABLE, nothing deleted, and the delivery is redelivered whatever the worker answers
+// (a deferral, never a refusal). Before any read: args over 1152 bytes or that do not read, a kind other than 2, an
+// empty or over-1024-byte key: EXT_WORKER_RESOURCE_EXCEEDED; a job handle that is not this invocation's or a snapshot
+// handle this invocation did not open: EXT_HANDLE_INVALID; a snapshot that answered no page yet or has expired:
+// ERR_SNAPSHOT_EXPIRED; a host that applies no mutation: EXT_UNSUPPORTED.
+message ProposeMutationArgs {
+  bytes job_handle = 1;       // the Job HandleRef of this invocation
+  uint32 kind = 2;            // 2 DELETE (1 COPY and 3 TAG are reserved)
+  bytes snapshot_handle = 3;  // 16 bytes: this invocation's open catalog snapshot
+  bytes key = 4;              // the object key, 1..=1024 bytes
+  map<string, Extension> extensions = 100;
+}
+
+// 0x000E propose_mutation's value.
+message ProposeMutationValue {
+  uint32 outcome = 1;  // 1 APPLIED, 2 ABSENT, 3 REFUSED
+  string refusal = 2;  // REFUSED: the refusal's code name; otherwise empty
   map<string, Extension> extensions = 100;
 }

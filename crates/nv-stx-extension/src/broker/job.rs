@@ -108,7 +108,32 @@ pub trait JobLease: Send + Sync {
     /// (S4.24 slice 1) The snapshot is closed (by the worker, or when its invocation ends): the host drops what it
     /// pinned. The default holds nothing.
     fn catalog_close(&self) {}
+
+    /// (S4.25 task 2; SEAM-16 §3.12.4 0x000E `propose_mutation`, `mutation.propose:delete`) Proposes deleting `key` of
+    /// the job's own bucket as the open catalog snapshot sees it: the host resolves the version the key had at the
+    /// snapshot's timestamp and applies the delete only after every apply-time recheck passes (INV-EXT-26). The broker
+    /// has checked the job and snapshot handles and the key's bounds. `Err(DependencyUnavailable)` is a deferral (a
+    /// recheck the host could not evaluate now; nothing deleted), `Err(LeaseFenced)` a lost lease,
+    /// `Err(SnapshotExpired)` a snapshot past its lease or with no page read yet. The default applies nothing.
+    fn propose_delete(&self, key: &[u8]) -> Result<ProposalAnswer, ExtError> {
+        let _ = key;
+        Err(ExtError::Unsupported)
+    }
 }
+
+/// (S4.25 task 2) A proposal's answer when the host decided it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProposalAnswer {
+    /// Applied: the version is deleted.
+    Applied,
+    /// Nothing to delete: no current object at the snapshot, or the version is gone (a replay).
+    Absent,
+    /// Refused for good, nothing deleted, with the refusal's registered code name.
+    Refused(&'static str),
+}
+
+/// (S4.25 task 2) The longest key a proposal may name: an S3 object key's bound.
+pub const MAX_PROPOSAL_KEY: usize = 1024;
 
 /// (S4.24 slice 1) The most rows one catalog page may hold (SEAM-03 `MAX_SCAN_READ`).
 pub const MAX_CATALOG_ROWS: u32 = 256;

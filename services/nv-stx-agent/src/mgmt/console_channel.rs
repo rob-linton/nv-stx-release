@@ -652,6 +652,10 @@ pub(crate) enum Close {
     /// does; the card closed with `GOAWAY` and reconnects at once, so the console plans the next upgrade from the new
     /// generation (its `expected_core_generation` is the live HELLO's key 16), never the stale one.
     CoreChanged,
+    /// S3.11 (`dev-failpoints` only): `con.channel.drop_mid_op` fired on an install or update request the route had
+    /// served; the card reset the stream with no RESPONSE and reconnects with the normal backoff.
+    #[cfg(feature = "dev-failpoints")]
+    FaultDropped,
 }
 
 /// What the card had queued when it closed `backpressure` (the close's warn logs it).
@@ -696,6 +700,8 @@ impl Close {
             Close::DataStack => "data_stack_changed",
             Close::ModeChanged => "mode_changed",
             Close::CoreChanged => "core_changed",
+            #[cfg(feature = "dev-failpoints")]
+            Close::FaultDropped => "fault_drop_mid_op",
         }
     }
 
@@ -1130,21 +1136,37 @@ pub(crate) async fn exchange_over_state(
     packages: Option<Arc<PackageHost>>,
     state: &ChannelState,
 ) -> Close {
+    // E1's e2e serves the upload routes only; no development-mode state (the card is in Production)
+    exchange_over_dev(client, t, keys, renew, packages, state, None).await
+}
+
+/// [`exchange_over_state`] with the node's development-mode state `devmode` (S3.11: its failpoint registry, which the
+/// channel's `con.channel.drop_mid_op` site reads); the session's target takes the mode and epoch `devmode` holds.
+#[cfg(test)]
+pub(crate) async fn exchange_over_dev(
+    client: h2::client::SendRequest<Bytes>,
+    t: &ChannelTarget,
+    keys: &Keys,
+    renew: Arc<RenewStore>,
+    packages: Option<Arc<PackageHost>>,
+    state: &ChannelState,
+    devmode: Option<Arc<crate::devmode::DevMode>>,
+) -> Close {
     let Some(origin) = Origin::of(&t.console_url) else {
         return Close::Config;
     };
+    let t = with_mode(t.clone(), devmode.as_deref());
     let mut renewal = Renewal::new(renew, ChannelTiming::PRODUCTION);
     exchange(
         client,
-        t,
+        &t,
         &origin,
         state,
         keys,
         &mut renewal,
-        // E1's e2e serves the upload routes only; no development-mode state (the card is in Production)
-        None,
+        devmode.as_ref(),
         packages.as_ref(),
-        // nor a data stack to watch
+        // no data stack to watch
         None,
     )
     .await
@@ -1770,13 +1792,27 @@ impl Session {
                                     Ok(ConsoleOp::Unimplemented) => refusal(req.request_id, err::ERR_UNSUPPORTED),
                                     // WP-D1-02 E1: §3.12 step 10, the node route as the binding's console delegate
                                     Ok(ConsoleOp::Http(call)) => {
-                                        dispatch::http(
+                                        #[cfg(feature = "dev-failpoints")]
+                                        let mid_op = super::console::faults::install_or_update(call.method, call.group);
+                                        let resp = dispatch::http(
                                             call,
                                             req.request_id,
                                             tt.binding_id,
                                             self.packages.as_ref(),
                                         )
-                                        .await
+                                        .await;
+                                        // S3.11 con.channel.drop_mid_op: the route did its work, its answer never
+                                        // leaves; the stream is reset as a lost connection is
+                                        #[cfg(feature = "dev-failpoints")]
+                                        if mid_op
+                                            && super::console::faults::channel_point(
+                                                self.devmode.as_deref().map(crate::devmode::DevMode::faults),
+                                            )
+                                        {
+                                            self.send.send_reset(h2::Reason::CANCEL);
+                                            return Close::FaultDropped;
+                                        }
+                                        resp
                                     }
                                     Err(code) => refusal(req.request_id, code),
                                 };

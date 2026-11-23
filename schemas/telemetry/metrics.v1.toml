@@ -1843,7 +1843,9 @@ values = ["pending", "slow_down"]
 # S5.16 (nv-stx3's lock-out ruling as SEAM-23 owner, 23 November 2026): the pre-authentication create budgets' events,
 # metric-only so anonymous traffic never grows the C1 chain: a create refused by the per-source minute or hour budget,
 # by the per (node_id, source) day budget or by the per (node_id, source) pending other-key cap (every such refusal,
-# audited or not), and a pending request the per-node bound of 16 evicted.
+# audited or not), and a pending request the per-node bound of 16 evicted. The console cap ruling (nv-stx3, 23 November
+# 2026) appends a create refused by the per-source pending cap of 8 and a pending request the console-wide bound of
+# 1024 evicted (a fair eviction, never a refusal).
 [[metric]]
 name = "nvstx_console_enrollment_budget_events_total"
 type = "counter"
@@ -1852,8 +1854,8 @@ labels = ["budget"]
 scope = "sys"
 owner_seam = "SEAM-23"
 source_service = "console"
-basis = "Device-authorization creates refused by a pre-auth budget, and pending requests evicted by the per-node bound (SEAM-23 §3.4.6)"
+basis = "Device-authorization creates refused by a pre-auth budget, and pending requests evicted by the per-node or console-wide bound (SEAM-23 §3.4.6)"
 [[metric.key]]
 key = "budget"
 domain = "enum"
-values = ["source_minute", "source_hour", "node_source_day", "node_source_keys", "node_evicted"]
+values = ["source_minute", "source_hour", "node_source_day", "node_source_keys", "node_evicted", "source_pending", "console_evicted"]
