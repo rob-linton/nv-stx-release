@@ -481,7 +481,7 @@ impl Run<'_> {
         }
     }
 
-    fn read(&self, r: &RecordsRead) -> Result<RecordsReadAnswer, Stop> {
+    pub(super) fn read(&self, r: &RecordsRead) -> Result<RecordsReadAnswer, Stop> {
         let body = serde_json::to_vec(r).map_err(|_| Stop::Code(err::ERR_INTERNAL))?;
         let a = self.call(OPERATION_RECORDS_READ, body)?;
         serde_json::from_slice(&a.body).map_err(|_| broken("a records.read answer"))

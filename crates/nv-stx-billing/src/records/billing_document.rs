@@ -171,7 +171,20 @@ pub struct ReconciliationBody {
     /// Storage's trusted time of the creating read, Unix ms.
     #[prost(int64, tag = "5")]
     pub created_at_ms: i64,
+    /// (S4.20 P5a) How many UsageCorrection `0x1B` rows of the namespace the create read (and folded into the ledger's
+    /// levels where they move a reconciled level through the range's last interval).
+    #[prost(uint64, tag = "6")]
+    pub corrections_folded: u64,
+    /// (S4.20 P5a) SHA-256 over those rows' `(interval_start_ms, correction_id)` in key order,
+    /// [`RECONCILIATION_FOLD_DIGEST_LEN`] bytes. The accept re-reads and refuses a reconciliation whose fold no longer
+    /// matches (a correction appended since, so its δ no longer holds). Empty only in a body written before P5a, whose
+    /// accept is therefore refused (fail closed).
+    #[prost(bytes = "vec", tag = "7")]
+    pub corrections_digest: Vec<u8>,
 }
+
+/// (S4.20 P5a) The length of [`ReconciliationBody::corrections_digest`] (SHA-256).
+pub const RECONCILIATION_FOLD_DIGEST_LEN: usize = 32;
 
 /// (S4.20 P4b2) One proposed `UsageCorrection` of a [`ReconciliationBody`]: `(meter, bucket, interval_start, δ)` with the
 /// two levels it was derived from (`delta = adm_level − ledger_level`, never 0).
@@ -520,6 +533,15 @@ fn check_reconciliation(r: &ReconciliationBody) -> Result<(), RecordError> {
     }
     if r.proposals.len() > MAX_RECONCILIATION_PROPOSALS {
         return Err(RecordError("more proposals than a reconciliation holds"));
+    }
+    // (S4.20 P5a) the fold's digest is SHA-256, or absent in a P4b2 body (which then folded nothing it recorded)
+    if !(r.corrections_digest.is_empty()
+        || r.corrections_digest.len() == RECONCILIATION_FOLD_DIGEST_LEN)
+        || (r.corrections_digest.is_empty() && r.corrections_folded != 0)
+    {
+        return Err(RecordError(
+            "a reconciliation's fold digest is not 32 bytes",
+        ));
     }
     let mut seen = std::collections::BTreeSet::new();
     for p in &r.proposals {

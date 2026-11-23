@@ -9,7 +9,11 @@
 //!   production-closed ([`super::intake::correction_allowed`]; else `BIL_INTERVAL_NOT_CLOSED`), and the range must end
 //!   at the namespace's newest closed interval: every LevelCarry `0x18` of a reconciled meter is carried through the
 //!   range's last interval (else `ERR_FAILED_PREREQUISITE`). Per bucket, the ledger's closing level of
-//!   `storage.logical_retained` and `storage.staged` (the carries' levels summed over principals) is compared with the
+//!   `storage.logical_retained` and `storage.staged` (the carries' levels summed over principals, (S4.20 P5a) plus Σ
+//!   `level_delta` of every stored UsageCorrection `0x1B` of the namespace for that bucket and meter linked at or
+//!   before the range's last interval, read by a prefix scan of at most [`MAX_CORRECTION_READS`] pages, more is
+//!   `ERR_LIMIT_EXCEEDED`: the closer carries without them, so drift already corrected is not proposed again) is
+//!   compared with the
 //!   mapped ADM committed levels (`0x0001`+`0x0002` and `0x0003`, summed over every escrow shard), which storage
 //!   answers through `records.metering_levels` under the `MeteringReconcile` purpose (CP-023 never reads an ADM row).
 //!   Each nonzero difference is one proposed correction `(meter, bucket, the last interval's start, δ = adm − ledger)`,
@@ -21,7 +25,10 @@
 //!   none, is the concealed not-found.
 //! - **Accept** (200; If-Match `"r1"`, Idempotency-Key). A replay under the same key answers the accepted
 //!   reconciliation; a reconciliation already accepted is `ERR_FAILED_PREREQUISITE`; a stale If-Match is
-//!   `ERR_REVISION_MISMATCH`. More than [`MAX_ACCEPT_CORRECTIONS`] proposals is `ERR_LIMIT_EXCEEDED` with nothing
+//!   `ERR_REVISION_MISMATCH`. (S4.20 P5a) The create recorded the count and SHA-256 of the `0x1B` rows it folded; the
+//!   accept re-reads them, and a mismatch (a correction appended since, so the δ no longer holds) is
+//!   `ERR_FAILED_PREREQUISITE`, nothing written. That check is a read before the commit: two accepts racing each other
+//!   can both pass it, since storage's accept rule (below) admits no guard row to CAS. More than [`MAX_ACCEPT_CORRECTIONS`] proposals is `ERR_LIMIT_EXCEEDED` with nothing
 //!   written. Each proposal's interval is re-read and must still be production-closed. One commit appends each
 //!   proposal as one UsageCorrection through the intake's ONE correction writer (source kind 4, the reconciliation's
 //!   ID, an anonymous principal, no quantity, `level_delta` δ) under the dispatch's lent UsageCorrectionIds (0x009C),
@@ -42,8 +49,8 @@ use nv_stx_errors::err;
 use nv_stx_metadata::key::{AdminScope, read_header};
 use nv_stx_mgmt_api::dispatch::{DispatchRequest, DispatchResponse};
 use nv_stx_mgmt_api::provider_records::{
-    CommitAnswer, MeteringLevelsAnswer, MeteringLevelsRead, OPERATION_METERING_LEVELS, RecordWrite,
-    WriteKind, hex, unhex,
+    CommitAnswer, MAX_RECORDS_READ, MeteringLevelsAnswer, MeteringLevelsRead,
+    OPERATION_METERING_LEVELS, RecordWrite, RecordsRead, WriteKind, hex, unhex,
 };
 use nv_stx_types::id::{
     IdKind, NamespaceId, ReconciliationId, ReconciliationKind, TenantId, UsageCorrectionKind,
@@ -75,8 +82,15 @@ pub const PARAM_RECONCILIATION_ID: &str = "reconciliation_id";
 pub const MAX_ACCEPT_CORRECTIONS: usize = 16;
 /// The most LevelCarry rows one create reads (16 pages of 256).
 const MAX_CARRY_READS: usize = 16;
+/// (S4.20 P5a) The most UsageCorrection `0x1B` pages one create or accept reads (64 pages of 256: 16,384 rows); a
+/// namespace with more is `ERR_LIMIT_EXCEEDED`, never a fold of part of them.
+pub const MAX_CORRECTION_READS: usize = 64;
 const FAMILY_DOCUMENT: u8 = 0x1E;
 const FAMILY_CARRY: u8 = 0x18;
+/// (S4.20 P5a) The ADMINISTRATIVE UsageCorrection (keyed `namespace_id ‖ interval_start_ms ‖ correction_id`).
+const FAMILY_CORRECTION: u8 = 0x1B;
+/// (S4.20 P5a) The domain tag of [`Fold::digest`].
+const FOLD_DIGEST_TAG: &[u8] = b"nv-stx/bil/reconciliation-fold/v1\0";
 /// The two reconciled meters (SEAM-25 §3.13: `storage.versions` has no ADM counter).
 const LOGICAL_RETAINED: &str = "storage.logical_retained";
 const STAGED: &str = "storage.staged";
@@ -220,6 +234,101 @@ fn ledger_levels(
             None => return Ok(out),
         }
     }
+    Err(Stop::Code(err::ERR_LIMIT_EXCEEDED))
+}
+
+/// (S4.20 P5a) What a reconciliation folded of the namespace's stored UsageCorrections (module docs, "Create").
+struct Fold {
+    /// Σ `level_delta` per `(bucket, meter ordinal)` of the reconciled meters, over corrections linked at or before
+    /// the range's last interval.
+    levels: BTreeMap<([u8; 16], u16), i64>,
+    /// Every `0x1B` row of the namespace read.
+    count: u64,
+    /// SHA-256 of [`FOLD_DIGEST_TAG`] ‖ each row's `interval_start_ms` (big-endian) ‖ `correction_id`, in key order.
+    digest: Vec<u8>,
+}
+
+/// (S4.20 P5a) Every UsageCorrection `0x1B` of the namespace, by a bounded prefix scan (at most
+/// [`MAX_CORRECTION_READS`] pages; more is `ERR_LIMIT_EXCEEDED`, never a partial fold), folded per `(bucket, meter)` of
+/// `meters` through `last` (module docs, "Create").
+fn corrections(run: &Run<'_>, meters: &[u16; 2], last: u64) -> Result<Fold, Stop> {
+    // a read only: the one 0x1B key builder and write path stay the intake's (`correction_key`, `correction_write`)
+    let mut read = RecordsRead {
+        family: FAMILY_CORRECTION,
+        namespace_id: hex(&run.namespace),
+        keys: None,
+        prefix: Some(hex(&run.namespace)),
+        after: None,
+        limit: MAX_RECORDS_READ,
+    };
+    // the family header, to decode the answered key suffixes
+    let (_, header) = run.key(AdminScope::Tenant(run.tenant), read.family, |_| Ok(()))?;
+    let mut fold = Fold {
+        levels: BTreeMap::new(),
+        count: 0,
+        digest: Vec::new(),
+    };
+    let mut hash = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+    hash.update(FOLD_DIGEST_TAG);
+    for _ in 0..MAX_CORRECTION_READS {
+        let a = run.read(&read)?;
+        for row in &a.rows {
+            let bad = |_| broken("a UsageCorrection key");
+            let mut full = header.clone();
+            full.extend_from_slice(
+                &unhex(&row.key).ok_or_else(|| broken("a key that is not hex"))?,
+            );
+            let (_, mut r) = read_header(&full).map_err(bad)?;
+            if r.id().map_err(bad)? != run.namespace {
+                return Err(broken("a UsageCorrection of another namespace"));
+            }
+            let interval = r.u64().map_err(bad)?;
+            let id = r.id().map_err(bad)?;
+            r.finish().map_err(bad)?;
+            let body = unhex(&row.value).ok_or_else(|| broken("a value that is not hex"))?;
+            let c = records::decode_usage_correction(&body)
+                .map_err(|_| broken("a UsageCorrection body"))?;
+            // SEAM-03 INV-MD-05: the value names its whole key (nv-stx5's Q4)
+            if c.namespace_id.as_slice() != run.namespace.as_slice()
+                || c.interval_start_ms != interval
+                || c.correction_id.as_slice() != id.as_slice()
+            {
+                return Err(broken("a UsageCorrection of another key"));
+            }
+            fold.count = fold
+                .count
+                .checked_add(1)
+                .ok_or(Stop::Code(err::ERR_LIMIT_EXCEEDED))?;
+            hash.update(&interval.to_be_bytes());
+            hash.update(&id);
+            let m = u16::try_from(c.meter_ordinal).ok();
+            let bucket = <[u8; 16]>::try_from(c.bucket_id.as_slice()).ok();
+            let (Some(m), Some(bucket)) = (m, bucket) else {
+                continue;
+            };
+            // SEAM-25 INV-BIL-12: (XO M2 of #4107) an accepted correction is part of the ledger's level from its
+            // interval on (§3.12.3: the closer carries without it), so drift it already corrected is never proposed
+            // again
+            if meters.contains(&m) && interval <= last && c.level_delta != 0 {
+                let e = fold.levels.entry((bucket, m)).or_insert(0);
+                *e = e
+                    .checked_add(c.level_delta)
+                    .ok_or(Stop::Code(err::ERR_LIMIT_EXCEEDED))?;
+            }
+        }
+        match a.next {
+            Some(n) => read.after = Some(n),
+            None => {
+                fold.digest = hash.finish().as_ref().to_vec();
+                return Ok(fold);
+            }
+        }
+    }
+    tracing::warn!(
+        provider = "cp-023",
+        pages = MAX_CORRECTION_READS,
+        "reconciliation route: more usage corrections than one reconciliation reads; refused, nothing written"
+    );
     Err(Stop::Code(err::ERR_LIMIT_EXCEEDED))
 }
 
@@ -424,7 +533,14 @@ fn create(run: &Run<'_>) -> Result<DispatchResponse, Stop> {
     closed_starts(run, &starts)?;
     let last = u64::try_from(t1 - LEDGER_INTERVAL_MS).map_err(|_| invalid())?;
     let meters = [ordinal(LOGICAL_RETAINED)?, ordinal(STAGED)?];
-    let ledger = ledger_levels(run, &meters, last)?;
+    let mut ledger = ledger_levels(run, &meters, last)?;
+    let fold = corrections(run, &meters, last)?;
+    for (k, d) in &fold.levels {
+        let e = ledger.entry(*k).or_insert(0);
+        *e = e
+            .checked_add(*d)
+            .ok_or(Stop::Code(err::ERR_LIMIT_EXCEEDED))?;
+    }
     let adm = adm_levels(run, &meters)?;
     let buckets: BTreeSet<[u8; 16]> = ledger.keys().chain(adm.keys()).map(|(b, _)| *b).collect();
     let mut proposals = Vec::new();
@@ -475,6 +591,8 @@ fn create(run: &Run<'_>) -> Result<DispatchResponse, Stop> {
             buckets_compared: u32::try_from(buckets.len()).map_err(|_| invalid())?,
             proposals,
             created_at_ms: now_ms,
+            corrections_folded: fold.count,
+            corrections_digest: fold.digest,
         }),
         ..BillingDocument::default()
     };
@@ -580,6 +698,32 @@ fn accept(run: &Run<'_>) -> Result<DispatchResponse, Stop> {
         .reconciliation
         .as_ref()
         .ok_or_else(|| broken("a BillingDocument of no kind"))?;
+    // SEAM-25 INV-BIL-12: (XO M2 of #4107) a proposal's δ holds only against the corrections its create folded: a
+    // correction appended since (another reconciliation's accept, or the intake's) makes it stale, refused with nothing
+    // written; a P4b2 body recorded no fold and is refused alike (fail closed). The count and the digest cover every
+    // 0x1B row of the namespace (corrections are insert-only, so an append always changes both). A concurrent accept
+    // between this read and the commit is not caught here: storage's accept rule admits no guard row (module docs).
+    let last = u64::try_from(
+        i64::try_from(r.interval_end_ms)
+            .map_err(|_| broken("a reconciliation range"))?
+            .checked_sub(LEDGER_INTERVAL_MS)
+            .ok_or_else(|| broken("a reconciliation range"))?,
+    )
+    .map_err(|_| broken("a reconciliation range"))?;
+    let meters = [ordinal(LOGICAL_RETAINED)?, ordinal(STAGED)?];
+    let now = corrections(run, &meters, last)?;
+    if r.corrections_digest.is_empty()
+        || now.count != r.corrections_folded
+        || now.digest != r.corrections_digest
+    {
+        tracing::warn!(
+            provider = "cp-023",
+            folded = r.corrections_folded,
+            stored = now.count,
+            "reconciliation route: corrections were appended since the reconciliation was created; its proposals are stale, refused, nothing written"
+        );
+        return Err(Stop::Code(err::ERR_FAILED_PREREQUISITE));
+    }
     // the XO's bound: one accept writes at most 16 corrections; more is refused with nothing written
     if r.proposals.len() > MAX_ACCEPT_CORRECTIONS {
         tracing::warn!(

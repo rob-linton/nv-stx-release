@@ -12,8 +12,8 @@ use nv_stx_billing::records::{
     AdjustmentBody, BILLING_DOCUMENT_SCHEMA_ID, BillingDocument, BillingDocumentKey,
     CREDIT_NOTE_PREFIX, CreditLineRecord, CreditNoteBody, DOC_KIND_ADJUSTMENT,
     DOC_KIND_CREDIT_NOTE, DOC_KIND_PAYMENT_RECORD, DOC_KIND_RECONCILIATION, PaymentRecordBody,
-    ProposedCorrection, ReconciliationBody, adjustment_kind, decode_billing_document,
-    encode_billing_document, payment_kind, reason_code,
+    ProposedCorrection, RECONCILIATION_FOLD_DIGEST_LEN, ReconciliationBody, adjustment_kind,
+    decode_billing_document, encode_billing_document, payment_kind, reason_code,
 };
 
 fn credit_note() -> BillingDocument {
@@ -267,9 +267,50 @@ fn reconciliation() -> BillingDocument {
                 adm_level: 100,
             }],
             created_at_ms: 1_795_000_000_000,
+            corrections_folded: 2,
+            corrections_digest: vec![0xD5; RECONCILIATION_FOLD_DIGEST_LEN],
         }),
         ..credit_note()
     }
+}
+
+/// (S4.20 P5a, SEAM-25 §3.13, CT-BIL-41 unit part) ALLOW: a reconciliation's fold (the count and SHA-256 of the
+/// UsageCorrection rows its create read) round-trips, and a P4b2 body with neither decodes. DENY: a digest that is not
+/// 32 bytes, or a count with no digest.
+#[test]
+fn s420p5a_a_reconciliation_records_its_fold() {
+    let with = |f: &dyn Fn(&mut ReconciliationBody)| {
+        let mut d = reconciliation();
+        if let Some(r) = d.reconciliation.as_mut() {
+            f(r);
+        }
+        d
+    };
+    let d = reconciliation();
+    let bytes = encode_billing_document(&d).unwrap();
+    let back = decode_billing_document(&bytes).unwrap();
+    assert_eq!(back, d);
+    let r = back.reconciliation.unwrap();
+    assert_eq!(
+        (r.corrections_folded, r.corrections_digest.len()),
+        (2, RECONCILIATION_FOLD_DIGEST_LEN)
+    );
+    let legacy = with(&|r| {
+        r.corrections_folded = 0;
+        r.corrections_digest.clear();
+    });
+    assert!(
+        encode_billing_document(&legacy).is_ok(),
+        "a P4b2 body without a fold"
+    );
+    refused(
+        &with(&|r| r.corrections_digest = vec![0xD5; 31]),
+        "a 31-byte digest",
+    );
+    refused(
+        &with(&|r| r.corrections_digest.clear()),
+        "a count without a digest",
+    );
 }
 
 /// (S4.20 P4b2, SEAM-25 §3.18, CT-BIL-19 unit part) ALLOW: each adjustment kind round-trips and is keyed

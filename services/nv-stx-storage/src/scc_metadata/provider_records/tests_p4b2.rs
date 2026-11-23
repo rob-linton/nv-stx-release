@@ -179,6 +179,9 @@ fn reconciliation(rid: u8, b: &Binding, props: Vec<ProposedCorrection>) -> Billi
             buckets_compared: 9,
             proposals: props,
             created_at_ms: 1_801_440_000_500,
+            // (S4.20 P5a) CP-023's fold record; storage's accept rule does not read it
+            corrections_folded: 0,
+            corrections_digest: vec![0; 32],
         }),
     }
 }

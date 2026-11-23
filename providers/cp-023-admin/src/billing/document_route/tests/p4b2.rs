@@ -607,8 +607,9 @@ fn s420p4b2_allow_a_reconciliation_proposes_the_adm_delta_and_accept_writes_exac
     let r = run(&s, &accept_req(0x61, rn(1), 1));
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
     assert_eq!(s.snapshot(), before);
-    // ALLOW: no discrepancy
-    *s.levels.lock().unwrap() = levels(&[(0xB1, 1000, 50)]);
+    // ALLOW: no discrepancy. (S4.20 P5a, XO M2 of #4107) ADM unchanged: the ledger's level is now the carry plus the
+    // accepted corrections (B1 1100 and 50, B2 0 and 7), so it matches; resetting ADM to the pre-correction levels, as
+    // this tail did under P4b2, would rightly propose the reverse δ
     let r = run(&s, &rec_create(0x62, rn(2)));
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
     let v = json(&r);
@@ -663,3 +664,6 @@ fn s420p4b2_deny_a_reconciliation_over_a_development_or_open_interval() {
         );
     }
 }
+
+/// (S4.20 P5a) The reconciliation's fold of accepted corrections (XO M2 of #4107).
+mod p5a;
