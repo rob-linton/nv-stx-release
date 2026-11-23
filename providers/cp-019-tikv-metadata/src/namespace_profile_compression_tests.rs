@@ -148,6 +148,9 @@ fn s48_deny_an_uninstalled_provider_another_codec_or_encryption_writes_nothing()
     ];
     for (why, defaults, want) in cases {
         let mem = owned();
+        // (S4.10b2-2) the selected encryption default's security domain is registered, so the combination is what is
+        // refused, never a missing registration
+        registered(&mem, A);
         let before = mem.snapshot();
         assert_eq!(
             code(upd_defaults(&mem, &grant_scope(A), 0, defaults)),

@@ -51,7 +51,7 @@ type Line = (
 
 /// The storage row, written out from the rulings (Q1 the root-owned `/srv` line, Q2 the agent's services directory,
 /// every other line the role account's) and the shipped fragment's comments.
-const STORAGE_LINES: [Line; 9] = {
+const STORAGE_LINES: [Line; 10] = {
     use RoleTmpfilesType::Dir;
     let s = "nvstx-storage";
     [
@@ -64,6 +64,8 @@ const STORAGE_LINES: [Line; 9] = {
             "nvstx-agent",
             s,
         ),
+        // CP-001 / S4.23 T2 (b) P1: the webhook files, storage's
+        (Dir, "/var/lib/nv-stx/services/storage/webhook", 0o700, s, s),
         (Dir, "/var/lib/nv-stx/keys/storage", 0o700, s, s),
         (Dir, "/var/lib/nv-stx/producers/nvstx-storage", 0o700, s, s),
         (Dir, "/run/nv-stx/storage", 0o2750, s, "nvstx-lb"),
@@ -160,7 +162,7 @@ fn ex_d0_08_allow_the_row_in_any_order_and_spacing() {
     let t = t.replace("d     /srv/nv-stx/pools", "\n# c\nd\t/srv/nv-stx/pools\t");
     assert_eq!(
         parse_role_tmpfiles(t.as_bytes(), storage()).unwrap().len(),
-        9
+        STORAGE_LINES.len()
     );
 }
 

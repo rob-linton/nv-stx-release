@@ -18,6 +18,12 @@
 //!   - a create whose CSR is not the request's MK proof (not DER, another node, another floor) or for another
 //!     console is refused;
 //!   - an approve with the wrong fingerprint or actions beyond the request is refused.
+//! - S5.16 (nv-stx3's lock-out ruling as SEAM-23 owner, 23 November 2026), each test DENY and ALLOW, with sources varied
+//!   over the loopback /8 (client sockets bound to 127.0.0.n) and the budget windows on the console's test clock:
+//!   foreign keys from another source never refuse the real card (the fourth key from one source is refused with one
+//!   `con.enrollment.key_conflict` record per window); the 21st create per (node, source) in a UTC day is refused
+//!   while another source or node is not, and every counter survives a restart; the 11th create per source in a minute
+//!   is refused; a full per-node bound evicts the heaviest source's oldest request and the real card still enrolls.
 
 use std::net::SocketAddr;
 
@@ -719,6 +725,16 @@ const POLLS_PENDING_1_SLOW_DOWN_1: &str = "# HELP nvstx_console_enrollment_polls
      nvstx_console_enrollment_polls_total{answer=\"pending\"} 1\n\
      nvstx_console_enrollment_polls_total{answer=\"slow_down\"} 1\n";
 
+/// The budget family with no event yet (S5.16), spelled out: what `GET /v1/system/metrics` renders after the poll family.
+const BUDGET_EVENTS_NONE: &str = "# HELP nvstx_console_enrollment_budget_events_total Device-authorization creates \
+     refused by a pre-auth budget, and pending requests evicted by the per-node bound (SEAM-23 §3.4.6)\n\
+     # TYPE nvstx_console_enrollment_budget_events_total counter\n\
+     nvstx_console_enrollment_budget_events_total{budget=\"source_minute\"} 0\n\
+     nvstx_console_enrollment_budget_events_total{budget=\"source_hour\"} 0\n\
+     nvstx_console_enrollment_budget_events_total{budget=\"node_source_day\"} 0\n\
+     nvstx_console_enrollment_budget_events_total{budget=\"node_source_keys\"} 0\n\
+     nvstx_console_enrollment_budget_events_total{budget=\"node_evicted\"} 0\n";
+
 /// `nvstx_console_enrollment_polls_total{answer}` (nv-stx3's ruling K1; SEAM-23 §3.4.6, SEAM-18 §3.11 and CT-TEL-20)
 /// over the real redeem route:
 /// - a pending poll adds exactly 1 to `answer="pending"` and leaves `slow_down` unchanged; a slow-down poll adds
@@ -887,7 +903,10 @@ fn system_metrics_answers_console_admin_only_with_the_registered_sys_series() {
             (200, "text/plain; version=0.0.4"),
             "{body}"
         );
-        assert_eq!(body, POLLS_PENDING_1_SLOW_DOWN_1);
+        assert_eq!(
+            body,
+            format!("{POLLS_PENDING_1_SLOW_DOWN_1}{BUDGET_EVENTS_NONE}")
+        );
 
         // every metric name in the body is a registered one, in the sys scope, with only its row's label keys
         let row = |name: &str| metrics::ALL.iter().copied().find(|m| m.name == name);
@@ -928,8 +947,8 @@ fn system_metrics_answers_console_admin_only_with_the_registered_sys_series() {
                 assert!(!["tenant", "namespace"].contains(&key), "{line:?}");
             }
         }
-        // the body carries the declared series
-        assert_eq!(samples, 2, "{body}");
+        // the body carries the declared series: two poll answers and five budget events
+        assert_eq!(samples, 7, "{body}");
         server.abort();
     });
     let _ = std::fs::remove_dir_all(&d);
@@ -971,4 +990,805 @@ fn only_a_pdk_console_delegates_dev() {
     for any in [set(&["observe", "dev"]), set(&["dev"]), set(&["observe"])] {
         assert!(role_delegates(ROLE_PDK, &any), "{any:?}");
     }
+}
+
+// ---- S5.16: the create's pre-authentication budgets (nv-stx3's lock-out ruling as SEAM-23 owner, 23 November 2026) ----
+
+/// 01:00 UTC on a day: the budget windows' test clock starts here, far from a day boundary.
+const T0: u64 = 20_800 * 86_400_000 + 3_600_000;
+const MINUTE: u64 = 60_000;
+const DAY: u64 = 86_400_000;
+
+/// A loopback source address (Linux answers every address of 127/8 locally).
+const fn lo(n: u8) -> [u8; 4] {
+    [127, 0, 0, n]
+}
+
+/// The source key the console derives for `lo(n)`: `[4, IPv4]`.
+fn lo_key(n: u8) -> Vec<u8> {
+    let [a, b, c, d] = lo(n);
+    vec![4, a, b, c, d]
+}
+
+/// A served console for the budget tests, signed in as the first administrator, asked from a chosen source.
+struct Lab {
+    addr: SocketAddr,
+    c: tokio_rustls::TlsConnector,
+    held: std::sync::Arc<crate::api::Console>,
+    server: tokio::task::JoinHandle<()>,
+    admin: String,
+}
+
+impl Lab {
+    async fn up(d: &std::path::Path) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (console, cfg) = prepare(d, addr, None, PasswordPolicy::FLOOR).unwrap();
+        let held = std::sync::Arc::clone(&console);
+        let server = tokio::spawn(crate::api::serve(
+            listener,
+            tokio_rustls::TlsAcceptor::from(cfg),
+            console,
+        ));
+        let c = client(
+            &std::fs::read(d.join(TLS_CERT_FILE)).unwrap(),
+            &[&rustls::version::TLS13],
+        );
+        let (st, body) = ask(&c, addr, login("root-admin", PASSWORD)).await.unwrap();
+        assert_eq!(st, 201, "{body}");
+        let admin = val(&body)["access_token"].as_str().unwrap().to_owned();
+        Self {
+            addr,
+            c,
+            held,
+            server,
+            admin,
+        }
+    }
+
+    /// Stops the console and serves its state directory again: the store reopens from its journal, and the test clock
+    /// is set again to `clock`.
+    async fn restart(self, d: &std::path::Path, clock: u64) -> Self {
+        self.server.abort();
+        let _ = self.server.await;
+        drop(self.held);
+        let lab = Self::up(d).await;
+        lab.clock(clock);
+        lab
+    }
+
+    fn clock(&self, ms: u64) {
+        self.held
+            .budget_clock_ms
+            .store(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// One request from `src`, answered (status, body).
+    async fn ask_from(&self, src: [u8; 4], req: String) -> (u16, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let sock = tokio::net::TcpSocket::new_v4().unwrap();
+        sock.bind(SocketAddr::from((src, 0))).unwrap();
+        let tcp = sock.connect(self.addr).await.unwrap();
+        let mut tls = self
+            .c
+            .connect(
+                rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+                tcp,
+            )
+            .await
+            .unwrap();
+        tls.write_all(req.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        let _ = tls.read_to_end(&mut out).await;
+        let text = String::from_utf8(out).unwrap();
+        let status = text.get(9..12).unwrap().parse().unwrap();
+        let (_, body) = text.split_once("\r\n\r\n").unwrap();
+        (status, body.to_owned())
+    }
+
+    async fn create(&self, src: [u8; 4], card: &Card) -> (u16, String) {
+        self.ask_from(
+            src,
+            post(
+                DEVICE_AUTHORIZATIONS,
+                None,
+                &card.create_at("localhost", None, 0),
+            ),
+        )
+        .await
+    }
+
+    /// A create that must be admitted: its `dz` and `device_code`.
+    async fn created(&self, src: [u8; 4], card: &Card) -> (String, String) {
+        let (st, body) = self.create(src, card).await;
+        assert_eq!(st, 201, "{body}");
+        let v = val(&body);
+        (
+            v["device_authorization_id"].as_str().unwrap().to_owned(),
+            v["device_code"].as_str().unwrap().to_owned(),
+        )
+    }
+
+    /// A create that must be the budget refusal.
+    async fn refused(&self, src: [u8; 4], card: &Card) {
+        let (st, body) = self.create(src, card).await;
+        assert_eq!(
+            (st, code(&body).as_str()),
+            (429, "CON_ENROLLMENT_BUDGET_EXHAUSTED"),
+            "{body}"
+        );
+    }
+
+    fn state(&self, dz: &str) -> Option<crate::store::AuthState> {
+        self.held
+            .store()
+            .read(|e| e.authorization(dz).map(|a| a.state))
+            .unwrap()
+    }
+
+    /// The authorizations the store holds under `card`'s key.
+    fn held_for(&self, card: &Card) -> usize {
+        let spki = hex(card.spki());
+        self.held
+            .store()
+            .read(|e| {
+                e.authorizations
+                    .iter()
+                    .filter(|a| a.mk_spki_hex == spki)
+                    .count()
+            })
+            .unwrap()
+    }
+
+    fn records(&self, kind: &str) -> Vec<crate::store::tests::C1View> {
+        self.held
+            .store()
+            .read(|e| {
+                crate::store::tests::c1_view(e)
+                    .into_iter()
+                    .filter(|v| v.kind == kind)
+                    .collect()
+            })
+            .unwrap()
+    }
+
+    fn events(&self, e: crate::metrics::BudgetEvent) -> u64 {
+        self.held.enrollment_budget.get(e)
+    }
+
+    /// The pending authorizations an administrator lists (`?state=pending`), by `dz`.
+    async fn pending(&self) -> Vec<String> {
+        let (st, body) = ask(
+            &self.c,
+            self.addr,
+            get(
+                &format!("{DEVICE_AUTHORIZATIONS}?state=pending"),
+                Some(&self.admin),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 200, "{body}");
+        val(&body)["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["device_authorization_id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// `card` approved by the administrator and redeemed from `src`: one registered device, the card's.
+    async fn enroll(&self, src: [u8; 4], card: &Card, dz: &str, device_code: &str) {
+        let approval = serde_json::json!({"expected_fingerprint": card.fingerprint(),
+            "expected_request_nonce_sha256": card.nonce_sha256(), "delegated_actions": ["dev"], "reason": "lab"});
+        let (st, body) = ask(
+            &self.c,
+            self.addr,
+            post(
+                &format!("{DEVICE_AUTHORIZATIONS}/{dz}/approve"),
+                Some(&self.admin),
+                &approval,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 200, "{body}");
+        let (st, body) = self
+            .ask_from(
+                src,
+                post(
+                    &format!("{DEVICE_AUTHORIZATIONS}/{dz}/redeem"),
+                    None,
+                    &card.redeem(dz, device_code, 1),
+                ),
+            )
+            .await;
+        assert_eq!(st, 200, "{body}");
+        let one = format!("/v1/system/registered-devices/{}", card.node.to_text());
+        let (st, body) = ask(&self.c, self.addr, get(&one, Some(&self.admin)))
+            .await
+            .unwrap();
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(
+            val(&body)["fingerprint"],
+            card.fingerprint().as_str(),
+            "{body}"
+        );
+        let devices = self
+            .held
+            .store()
+            .read(|e| {
+                e.devices
+                    .iter()
+                    .filter(|d| d.node_id == card.node.to_text())
+                    .count()
+            })
+            .unwrap();
+        assert_eq!(devices, 1);
+    }
+}
+
+/// One budget test on a fresh console in its own state directory, on a multi-thread runtime.
+fn on_lab<F: std::future::Future<Output = ()>>(
+    name: &str,
+    f: impl FnOnce(std::path::PathBuf) -> F,
+) {
+    let d = scratch(name);
+    init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(f(d.clone()));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// DENY: from one source, three foreign keys for the card's `node_id` are admitted and the fourth is refused 429 with
+/// nothing created but exactly one `con.enrollment.key_conflict` record (the node, the refused key's SPKI SHA-256, the
+/// source key; denied `CON_ENROLLMENT_BUDGET_EXHAUSTED`); a fifth within the 10-minute window is refused with no second
+/// record (metric-only). ALLOW: the real card from its own source creates, is listed pending beside the three foreign
+/// requests, approves and redeems to one device, and the foreign requests stay pending.
+#[test]
+fn lockout_foreign_keys_from_other_sources_never_refuse_the_real_card() {
+    use crate::metrics::BudgetEvent;
+    use crate::store::AuthState;
+    use nv_stx_telemetry::audit::proto::audit_details::Details;
+    on_lab("s516-lockout", |d| async move {
+        let lab = Lab::up(&d).await;
+        lab.clock(T0);
+        let foreign: Vec<Card> = (0..5).map(|_| Card::with_node(0x41)).collect();
+        let real = Card::with_node(0x41);
+        let mut held = Vec::new();
+        for f in &foreign[..3] {
+            held.push(lab.created(lo(2), f).await.0);
+        }
+        // DENY: the fourth key from the same source
+        lab.refused(lo(2), &foreign[3]).await;
+        assert_eq!(
+            lab.held_for(&foreign[3]),
+            0,
+            "a refused create creates nothing"
+        );
+        let conflicts = lab.records("con.enrollment.key_conflict");
+        assert_eq!(conflicts.len(), 1);
+        let r = &conflicts[0];
+        assert_eq!(r.principal, None, "anonymous");
+        assert_eq!(r.node.as_deref(), Some(real.node.to_text().as_str()));
+        assert_eq!(r.denied.as_deref(), Some("CON_ENROLLMENT_BUDGET_EXHAUSTED"));
+        assert_eq!(r.action, 56);
+        match r.event.details.as_ref().and_then(|x| x.details.as_ref()) {
+            Some(Details::ConEnrollmentKeyConflict(x)) => {
+                assert_eq!(x.node_id, real.node.as_bytes().to_vec());
+                let spki = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, foreign[3].spki());
+                assert_eq!(x.key_spki_sha256, spki.as_ref().to_vec());
+                assert_eq!(x.source_key, lo_key(2));
+            }
+            other => panic!("details {other:?}"),
+        }
+        // DENY: a fifth key five minutes later, in the same window: refused, no second record, counted
+        lab.clock(T0 + 5 * MINUTE);
+        lab.refused(lo(2), &foreign[4]).await;
+        assert_eq!(lab.records("con.enrollment.key_conflict").len(), 1);
+        assert_eq!(lab.held_for(&foreign[4]), 0);
+        assert_eq!(lab.events(BudgetEvent::NodeSourceKeys), 2);
+
+        // ALLOW: the real card from its own source
+        let (dz, device_code) = lab.created(lo(9), &real).await;
+        let pending = lab.pending().await;
+        assert!(pending.contains(&dz), "{pending:?}");
+        for f in &held {
+            assert!(pending.contains(f), "{pending:?}");
+        }
+        lab.enroll(lo(9), &real, &dz, &device_code).await;
+        for f in &held {
+            assert_eq!(lab.state(f), Some(AuthState::Pending));
+        }
+        lab.server.abort();
+    });
+}
+
+/// DENY: 20 creates of one card from one source in a UTC day (each supersedes the previous; ten per minute, the clock
+/// moved on between minutes) are admitted, and the 21st, in a fresh minute, is refused 429 by the day budget. The
+/// console restarts after the 15th: the day count and the minute count survive (the five creates after the restart
+/// fill the minute to ten, and an eleventh from that source for another node is refused by the minute budget).
+/// ALLOW: the same `node_id` from another source and another `node_id` from the same source are admitted that minute,
+/// and the same card from the same source the next day.
+#[test]
+fn the_21st_create_per_node_and_source_in_a_day_is_refused_and_other_traffic_is_not() {
+    use crate::metrics::BudgetEvent;
+    on_lab("s516-day", |d| async move {
+        let mut lab = Lab::up(&d).await;
+        let card = Card::with_node(0x51);
+        for i in 0..20u64 {
+            let at = T0 + (i / 10) * MINUTE;
+            if i == 15 {
+                lab = lab.restart(&d, at).await;
+            }
+            lab.clock(at);
+            lab.created(lo(3), &card).await;
+        }
+        // the minute count survived the restart: ten in this minute, five of them before it
+        lab.refused(lo(3), &Card::with_node(0x53)).await;
+        assert_eq!(lab.events(BudgetEvent::SourceMinute), 1);
+        // DENY: the 21st, in a fresh minute (the minute and hour budgets admit it): the day budget, which survived the
+        // restart (only five creates were counted after it)
+        lab.clock(T0 + 2 * MINUTE);
+        lab.refused(lo(3), &card).await;
+        assert_eq!(lab.events(BudgetEvent::NodeSourceDay), 1);
+        assert_eq!(lab.events(BudgetEvent::SourceMinute), 1);
+        // ALLOW: the same node from another source, another node from the same source
+        lab.created(lo(4), &card).await;
+        lab.created(lo(3), &Card::with_node(0x52)).await;
+        // ALLOW: the next UTC day, the same card from the same source
+        lab.clock(T0 + DAY);
+        lab.created(lo(3), &card).await;
+        lab.server.abort();
+    });
+}
+
+/// DENY: ten creates from one source in a minute (ten nodes) are admitted and the eleventh (another node) is refused
+/// 429, creating nothing. ALLOW: that create from another source is admitted the same minute, and from the first source
+/// the next minute.
+#[test]
+fn the_per_source_budget_refuses_the_11th_create_in_a_minute() {
+    use crate::metrics::BudgetEvent;
+    on_lab("s516-minute", |d| async move {
+        let lab = Lab::up(&d).await;
+        lab.clock(T0);
+        for n in 0..10u8 {
+            lab.created(lo(5), &Card::with_node(0x60 + n)).await;
+        }
+        let eleventh = Card::with_node(0x6A);
+        // DENY
+        lab.refused(lo(5), &eleventh).await;
+        assert_eq!(lab.held_for(&eleventh), 0);
+        assert_eq!(lab.events(BudgetEvent::SourceMinute), 1);
+        // ALLOW: another source, then the first source a minute later
+        lab.created(lo(6), &eleventh).await;
+        lab.clock(T0 + MINUTE);
+        lab.created(lo(5), &Card::with_node(0x6B)).await;
+        lab.server.abort();
+    });
+}
+
+/// DENY: a node filled with 16 foreign requests (one source holding three, six holding two, one holding one, created
+/// first and so the oldest of all): the next foreign create, from a new source, is admitted and cancels the heavy
+/// source's oldest request, not the single-entry source's older one; the node still holds 16. On a tie (seven sources
+/// at two), the next eviction takes the source whose oldest request is oldest. ALLOW: with the bound full of foreign
+/// requests, the real card's create from its own source is admitted, listed pending, approves and redeems to one
+/// device.
+#[test]
+fn a_full_per_node_bound_evicts_fairly_and_the_real_card_still_enrolls() {
+    use crate::metrics::BudgetEvent;
+    use crate::store::AuthState;
+    on_lab("s516-evict", |d| async move {
+        let lab = Lab::up(&d).await;
+        lab.clock(T0);
+        let gap = || tokio::time::sleep(std::time::Duration::from_millis(3));
+        // the single-entry source first: its request is the oldest of all
+        let single = lab.created(lo(17), &Card::with_node(0x71)).await.0;
+        gap().await;
+        let mut heavy = Vec::new();
+        for _ in 0..3 {
+            heavy.push(lab.created(lo(10), &Card::with_node(0x71)).await.0);
+            gap().await;
+        }
+        let mut pairs = Vec::new();
+        for s in 11..=16u8 {
+            for _ in 0..2 {
+                pairs.push(lab.created(lo(s), &Card::with_node(0x71)).await.0);
+                gap().await;
+            }
+        }
+        assert_eq!(lab.pending().await.len(), 16, "only node 0x71 is used here");
+        assert_eq!(lab.events(BudgetEvent::NodeEvicted), 0);
+        // DENY: the 17th foreign request evicts the heavy source's oldest
+        lab.created(lo(18), &Card::with_node(0x71)).await;
+        gap().await;
+        assert_eq!(lab.state(&heavy[0]), Some(AuthState::Cancelled));
+        assert_eq!(lab.state(&single), Some(AuthState::Pending));
+        assert!(
+            pairs
+                .iter()
+                .all(|p| lab.state(p) == Some(AuthState::Pending))
+        );
+        assert_eq!(lab.pending().await.len(), 16, "only node 0x71 is used here");
+        assert_eq!(lab.events(BudgetEvent::NodeEvicted), 1);
+        // DENY (tie): seven sources hold two; the heavy source's oldest remaining is the oldest of their oldest
+        lab.created(lo(19), &Card::with_node(0x71)).await;
+        gap().await;
+        assert_eq!(lab.state(&heavy[1]), Some(AuthState::Cancelled));
+        assert_eq!(lab.state(&heavy[2]), Some(AuthState::Pending));
+        assert_eq!(lab.state(&single), Some(AuthState::Pending));
+        assert_eq!(lab.pending().await.len(), 16, "only node 0x71 is used here");
+
+        // ALLOW: the real card, from its own source, with the bound full of foreign requests
+        let real = Card::with_node(0x71);
+        let (dz, device_code) = lab.created(lo(20), &real).await;
+        assert!(lab.pending().await.contains(&dz));
+        assert_eq!(lab.pending().await.len(), 16, "only node 0x71 is used here");
+        assert_eq!(lab.events(BudgetEvent::NodeEvicted), 3);
+        lab.enroll(lo(20), &real, &dz, &device_code).await;
+        lab.server.abort();
+    });
+}
+
+/// One `serve` of the console in `d` on a fresh port: the address, the server task and a client trusting its
+/// certificate.
+async fn serve_console(
+    d: &std::path::Path,
+) -> (
+    SocketAddr,
+    tokio::task::JoinHandle<()>,
+    tokio_rustls::TlsConnector,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let (console, cfg) = prepare(d, addr, None, PasswordPolicy::FLOOR).unwrap();
+    let server = tokio::spawn(crate::api::serve(
+        listener,
+        tokio_rustls::TlsAcceptor::from(cfg),
+        console,
+    ));
+    let c = client(
+        &std::fs::read(d.join(TLS_CERT_FILE)).unwrap(),
+        &[&rustls::version::TLS13],
+    );
+    (addr, server, c)
+}
+
+/// `card`'s create under `request_id`: the status, the `detail_code` and the body.
+async fn create_as(
+    c: &tokio_rustls::TlsConnector,
+    addr: SocketAddr,
+    card: &Card,
+    identity: &str,
+    request_id: &str,
+) -> (u16, String, serde_json::Value) {
+    let mut b = card.create(identity, None);
+    b["request_id"] = serde_json::json!(request_id);
+    let (st, body) = ask(c, addr, post(DEVICE_AUTHORIZATIONS, None, &b))
+        .await
+        .unwrap();
+    let v = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+    (st, code(&body), v)
+}
+
+/// The approve body an administrator sends for `card`, delegating `dev`.
+fn approval_for(card: &Card) -> serde_json::Value {
+    serde_json::json!({"expected_fingerprint": card.fingerprint(), "expected_request_nonce_sha256": card.nonce_sha256(),
+                       "delegated_actions": ["dev"], "reason": "lab"})
+}
+
+/// The pending authorizations an administrator lists: (`device_authorization_id`, `fingerprint`), sorted.
+async fn pending_list(
+    c: &tokio_rustls::TlsConnector,
+    addr: SocketAddr,
+    admin: &str,
+) -> Vec<(String, String)> {
+    let path = format!("{DEVICE_AUTHORIZATIONS}?state=pending");
+    let (st, body) = ask(c, addr, get(&path, Some(admin))).await.unwrap();
+    assert_eq!(st, 200, "{body}");
+    let mut items: Vec<(String, String)> = val(&body)["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| {
+            (
+                i["device_authorization_id"].as_str().unwrap().to_owned(),
+                i["fingerprint"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    items.sort();
+    items
+}
+
+/// The authorization `dz`'s `state` as the administrator `admin` reads it.
+async fn auth_state(
+    c: &tokio_rustls::TlsConnector,
+    addr: SocketAddr,
+    admin: &str,
+    dz: &str,
+) -> String {
+    let path = format!("{DEVICE_AUTHORIZATIONS}/{dz}");
+    let (_, body) = ask(c, addr, get(&path, Some(admin))).await.unwrap();
+    val(&body)["state"].as_str().unwrap_or_default().to_owned()
+}
+
+/// CT-CON-35 and CT-CON-54 (SEAM-23 §3.4.6 "Pending authorizations per `node_id` across distinct keys: 3",
+/// INV-CON-35, INV-CON-54; WP-D4-16 task 5), an enrollment flood of creates for a real card's `node_id` under foreign
+/// keys, over the real create, list, approve and redeem routes:
+/// - DENY: with the real request and two foreign keys pending for the node, a third and a fourth foreign key are 429
+///   `CON_ENROLLMENT_BUDGET_EXHAUSTED` and add no pending authorization; the budget is read from the console store
+///   (INV-CON-35), so a restarted console still refuses the next foreign key; a superseded authorization is neither
+///   approved (`CON_OWNER_CONFLICT`) nor redeemed (`CON_AUTHORIZATION_EXPIRED`).
+/// - ALLOW: no foreign create cancels the real request, which stays `pending` and listed with its fingerprint; a
+///   same-key resubmit (the same MK, a new `request_id`) is admitted at the cap and supersedes its older request
+///   (`cancelled`); the new request is approved and redeemed (200) and exactly one device is registered, under the
+///   real card's fingerprint; another node is not held by this node's cap.
+///
+/// Not covered here: the per-console cap of 1024 pending (`PENDING_PER_CONSOLE`; 1024 creates per run).
+#[test]
+fn ct_con_35_ct_con_54_foreign_key_floods_are_capped_per_node_and_never_cancel_the_real_request() {
+    let d = scratch("enroll-flood");
+    init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
+    let identity = "localhost".to_owned();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    // the real card and four foreign keys claiming its node_id (Card::new is always node 0x21, each with its own MK)
+    let real = Card::new();
+    let foreign: Vec<Card> = (0..4).map(|_| Card::new()).collect();
+    assert!(
+        foreign
+            .iter()
+            .all(|f| f.node == real.node && f.spki() != real.spki())
+    );
+    let budget = (429, "CON_ENROLLMENT_BUDGET_EXHAUSTED".to_owned());
+    rt.block_on(async {
+        let (addr, server, c) = serve_console(&d).await;
+        let (_, body) = ask(&c, addr, login("root-admin", PASSWORD)).await.unwrap();
+        let admin = val(&body)["access_token"].as_str().unwrap().to_owned();
+
+        // ALLOW: the real request, then two foreign keys, are admitted
+        let (st, _, v) = create_as(&c, addr, &real, &identity, "rq-real-1").await;
+        assert_eq!(st, 201, "{v}");
+        let dz_real_1 = v["device_authorization_id"].as_str().unwrap().to_owned();
+        let device_code_1 = v["device_code"].as_str().unwrap().to_owned();
+        for (i, f) in foreign.iter().take(2).enumerate() {
+            let (st, _, v) = create_as(&c, addr, f, &identity, &format!("rq-foreign-{i}")).await;
+            assert_eq!(st, 201, "foreign {i}: {v}");
+        }
+        // DENY: a third and a fourth foreign key are refused with the budget code
+        for (i, f) in foreign.iter().enumerate().skip(2) {
+            let (st, dc, v) = create_as(&c, addr, f, &identity, &format!("rq-foreign-{i}")).await;
+            assert_eq!((st, dc), budget.clone(), "foreign {i}: {v}");
+        }
+        // ALLOW: the real request is still pending; the node holds exactly three pending authorizations, none of
+        // them a refused key's
+        let listed = pending_list(&c, addr, &admin).await;
+        assert_eq!(listed.len(), 3, "{listed:?}");
+        let fps: Vec<&str> = listed.iter().map(|(_, fp)| fp.as_str()).collect();
+        assert!(fps.contains(&real.fingerprint().as_str()), "{listed:?}");
+        for f in &foreign[2..] {
+            assert!(!fps.contains(&f.fingerprint().as_str()), "{listed:?}");
+        }
+        assert_eq!(auth_state(&c, addr, &admin, &dz_real_1).await, "pending");
+
+        // DENY (INV-CON-35): the budget is the store's, so a restarted console refuses the next foreign key too
+        server.abort();
+        let _ = server.await;
+        let (addr, server, c) = serve_console(&d).await;
+        let (_, body) = ask(&c, addr, login("root-admin", PASSWORD)).await.unwrap();
+        let admin = val(&body)["access_token"].as_str().unwrap().to_owned();
+        let (st, dc, v) = create_as(&c, addr, &foreign[2], &identity, "rq-foreign-2b").await;
+        assert_eq!((st, dc), budget.clone(), "after the restart: {v}");
+        assert_eq!(pending_list(&c, addr, &admin).await.len(), 3);
+
+        // ALLOW: the real card's resubmit under the same MK is admitted at the cap and supersedes its older request
+        let (st, _, v) = create_as(&c, addr, &real, &identity, "rq-real-2").await;
+        assert_eq!(st, 201, "{v}");
+        let dz_real_2 = v["device_authorization_id"].as_str().unwrap().to_owned();
+        let device_code_2 = v["device_code"].as_str().unwrap().to_owned();
+        assert_ne!(dz_real_2, dz_real_1);
+        assert_eq!(auth_state(&c, addr, &admin, &dz_real_1).await, "cancelled");
+        let listed = pending_list(&c, addr, &admin).await;
+        assert_eq!(listed.len(), 3, "{listed:?}");
+        let ids: Vec<&str> = listed.iter().map(|(id, _)| id.as_str()).collect();
+        assert!(
+            ids.contains(&dz_real_2.as_str()) && !ids.contains(&dz_real_1.as_str()),
+            "{listed:?}"
+        );
+
+        // DENY: the superseded request is neither approved nor redeemed
+        let approve_1 = format!("{DEVICE_AUTHORIZATIONS}/{dz_real_1}/approve");
+        let (_, body) = ask(
+            &c,
+            addr,
+            post(&approve_1, Some(&admin), &approval_for(&real)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code(&body), "CON_OWNER_CONFLICT", "{body}");
+        let redeem_1 = format!("{DEVICE_AUTHORIZATIONS}/{dz_real_1}/redeem");
+        let (_, body) = ask(
+            &c,
+            addr,
+            post(&redeem_1, None, &real.redeem(&dz_real_1, &device_code_1, 1)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code(&body), "CON_AUTHORIZATION_EXPIRED", "{body}");
+
+        // ALLOW: the real card's current request is approved and redeemed, and registers one device under its key
+        let approve_2 = format!("{DEVICE_AUTHORIZATIONS}/{dz_real_2}/approve");
+        let (st, body) = ask(
+            &c,
+            addr,
+            post(&approve_2, Some(&admin), &approval_for(&real)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 200, "{body}");
+        let redeem_2 = format!("{DEVICE_AUTHORIZATIONS}/{dz_real_2}/redeem");
+        let (st, body) = ask(
+            &c,
+            addr,
+            post(&redeem_2, None, &real.redeem(&dz_real_2, &device_code_2, 1)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(val(&body)["binding_generation"], 1);
+        let devices = "/v1/system/registered-devices";
+        let (st, body) = ask(&c, addr, get(devices, Some(&admin))).await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        let items = val(&body)["items"].as_array().unwrap().clone();
+        assert_eq!(items.len(), 1, "{body}");
+        assert_eq!(items[0]["node_id"], real.node.to_text().as_str());
+        let one = format!("{devices}/{}", real.node.to_text());
+        let (st, body) = ask(&c, addr, get(&one, Some(&admin))).await.unwrap();
+        assert_eq!(
+            (st, val(&body)["fingerprint"].clone()),
+            (200, serde_json::json!(real.fingerprint()))
+        );
+
+        // ALLOW: another node is not held by this node's cap
+        let elsewhere = Card::with_node(0x23);
+        let (st, _, v) = create_as(&c, addr, &elsewhere, &identity, "rq-elsewhere").await;
+        assert_eq!(st, 201, "{v}");
+        server.abort();
+    });
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// CT-CON-03 and CT-CON-06, console half (SEAM-23 §3.4.4, INV-CON-03, INV-CON-04, INV-CON-06; WP-D4-16 task 5), a
+/// consumed authorization replayed over the real approve, deny and redeem routes:
+/// - ALLOW: the first redeem of the approved authorization is 200 and registers one device; a repeat at a fresh
+///   `poll_seq` with a valid proof re-delivers the same bytes, and still exactly one device is registered.
+/// - DENY: a redeem replaying the consuming `poll_seq` or one below it is `CON_REPLAY_REJECTED`; a redeem with another
+///   card's proof is `ID_KEY_POSSESSION_FAILED`; a second approve and a deny of the consumed authorization are
+///   `CON_AUTHORIZATION_CONSUMED`. None of them changes the registered device: its fingerprint stays the card's.
+///
+/// The redeem past the 10-minute re-delivery window (`CON_AUTHORIZATION_CONSUMED` at redeem) needs a console clock
+/// this harness does not inject, and is not covered here.
+#[test]
+fn ct_con_03_ct_con_06_a_consumed_authorization_is_never_redeemed_or_approved_again() {
+    let d = scratch("enroll-replay");
+    init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
+    let identity = "localhost".to_owned();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (card, thief) = (Card::new(), Card::new());
+    rt.block_on(async {
+        let (addr, server, c) = serve_console(&d).await;
+        let (_, body) = ask(&c, addr, login("root-admin", PASSWORD)).await.unwrap();
+        let admin = val(&body)["access_token"].as_str().unwrap().to_owned();
+        let (st, _, v) = create_as(&c, addr, &card, &identity, "rq-card-1").await;
+        assert_eq!(st, 201, "{v}");
+        let dz = v["device_authorization_id"].as_str().unwrap().to_owned();
+        let device_code = v["device_code"].as_str().unwrap().to_owned();
+        let path = format!("{DEVICE_AUTHORIZATIONS}/{dz}");
+        let (st, body) = ask(
+            &c,
+            addr,
+            post(
+                &format!("{path}/approve"),
+                Some(&admin),
+                &approval_for(&card),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 200, "{body}");
+
+        // ALLOW: the first redeem consumes the authorization and registers the device
+        let redeem = format!("{path}/redeem");
+        let (st, first) = ask(
+            &c,
+            addr,
+            post(&redeem, None, &card.redeem(&dz, &device_code, 5)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 200, "{first}");
+        assert_eq!(auth_state(&c, addr, &admin, &dz).await, "redeemed");
+
+        // DENY: replays of the consuming poll_seq and of one below it
+        for seq in [5, 4] {
+            let (_, body) = ask(
+                &c,
+                addr,
+                post(&redeem, None, &card.redeem(&dz, &device_code, seq)),
+            )
+            .await
+            .unwrap();
+            assert_eq!(code(&body), "CON_REPLAY_REJECTED", "poll_seq {seq}: {body}");
+        }
+        // DENY: the device_code with another card's MK proof (the same node, another key)
+        let (_, body) = ask(
+            &c,
+            addr,
+            post(&redeem, None, &thief.redeem(&dz, &device_code, 6)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code(&body), "ID_KEY_POSSESSION_FAILED", "{body}");
+        // DENY: the consumed authorization is not approved or denied again
+        let (_, body) = ask(
+            &c,
+            addr,
+            post(
+                &format!("{path}/approve"),
+                Some(&admin),
+                &approval_for(&card),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code(&body), "CON_AUTHORIZATION_CONSUMED", "approve: {body}");
+        let reason = serde_json::json!({"reason": "replay"});
+        let (_, body) = ask(
+            &c,
+            addr,
+            post(&format!("{path}/deny"), Some(&admin), &reason),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code(&body), "CON_AUTHORIZATION_CONSUMED", "deny: {body}");
+        assert_eq!(auth_state(&c, addr, &admin, &dz).await, "redeemed");
+
+        // ALLOW (INV-CON-06): a fresh poll_seq with a valid proof re-delivers the same bytes
+        let (st, again) = ask(
+            &c,
+            addr,
+            post(&redeem, None, &card.redeem(&dz, &device_code, 7)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (st, again.as_str()),
+            (200, first.as_str()),
+            "a re-delivery is byte-identical"
+        );
+
+        // exactly one registered device, still the card's key
+        let devices = "/v1/system/registered-devices";
+        let (st, body) = ask(&c, addr, get(devices, Some(&admin))).await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        let items = val(&body)["items"].as_array().unwrap().clone();
+        assert_eq!(items.len(), 1, "{body}");
+        let one = format!("{devices}/{}", card.node.to_text());
+        let (st, body) = ask(&c, addr, get(&one, Some(&admin))).await.unwrap();
+        assert_eq!(
+            (st, val(&body)["fingerprint"].clone()),
+            (200, serde_json::json!(card.fingerprint()))
+        );
+        server.abort();
+    });
+    let _ = std::fs::remove_dir_all(&d);
 }

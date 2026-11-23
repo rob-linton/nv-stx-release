@@ -1404,6 +1404,21 @@ details_schema = "audit-event.v1.proto#DepUpgradeSettled"
 owner_seam     = "SEAM-19"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-19 §3.18.1 (0x8041 completed, reverted_uncommitted, superseded_by_loaded); SEAM-17 §3.15, §3.23; q134 (XO 22 Nov 2026: settled by the product, no operator step)"
 
+# CP-001 / S4.23 T2 (b) P1 (code 0x000A000E and MGT audit_code 162 from the XO number register, 23 Nov 2026): a node
+# administrator delivered one of the storage service's webhook files through PUT
+# /v1/system/config/webhook-files/{webhook_file_name}. Written by the agent in the host-journal batch of the
+# host-journal type 0x0045 WebhookFileDelivery record that binds the helper's install_webhook_file request. `action` 162;
+# actor the session principal; target the node (resource_kind webhook_file). Details the destination name, the kind
+# (1 key, 2 trust_anchor), the content's SHA-256 and its length only: never the content, its base64 or a path.
+[[kind]]
+code           = 0x000A000E
+name           = "dep.storage.webhook_file_installed"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#DepStorageWebhookFileInstalled"
+owner_seam     = "SEAM-19"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-17 INV-MGT-13 (no secret in audit); SEAM-19 §3.6 (root effects through typed helper requests); operator ruling on CP-001 (webhook CA and key delivery is a product route)"
+
 # MASTER_PLAN §9.4.19 task 1, slice 1 (nv-stx3's ruling R3, 7 November 2026): the card-side record of `POST
 # /v1/system/console-bindings`, written by the agent in the register batch beside the pending 0x8021 binding and its
 # 0x8023 console_pairing claim. The first CON row; `action` 10 = system.console_bindings.create (SEAM-17 MGT
@@ -1987,6 +2002,32 @@ details_schema = "audit-event.v1.proto#BakExportStarted"
 owner_seam     = "SEAM-24"
 arch_source    = "SEAM-24 §3.16 (namespace export); SEAM-24 §3.19 L1130 (bak.export.*: export IDs, scope digest, counts, trust classes); MVP §16 L1091"
 
+# S4.18 T5-2 (SEAM-24 §3.16 ImportAdmission, INV-BAK-10; SEAM-18 allocation by nv-stx3): an operator-directed namespace
+# import admitted by `POST /v1/namespaces/{namespace_id}/imports` (SEAM-17 audit code 152 `namespaces.imports.create`),
+# written by the destination kernel with the import record after ImportAdmission I1-I5 passed. Details the import, the
+# source export, the verified manifest's object count and the Idempotency-Key's fingerprint; identifiers and numbers
+# only, never a path, name, key or address.
+[[kind]]
+code           = 0x0009000B
+name           = "bak.import.admitted"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#BakImportAdmitted"
+owner_seam     = "SEAM-24"
+arch_source    = "SEAM-24 §3.16 ImportAdmission; MVP §4 L347 (operator-directed import)"
+
+# S4.18 T5-2 (SEAM-24 §3.16 ImportAdmission, INV-BAK-10; SEAM-18 allocation by nv-stx3): an operator-directed namespace
+# import refused by ImportAdmission. Details the import, the source export, the first failed check (1..5 = I1..I5),
+# its SEAM-20 code and the Idempotency-Key's fingerprint; identifiers and numbers only.
+[[kind]]
+code           = 0x0009000C
+name           = "bak.import.refused"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#BakImportRefused"
+owner_seam     = "SEAM-24"
+arch_source    = "SEAM-24 §3.16 ImportAdmission; MVP §4 L347 (operator-directed import)"
+
 # S4.18 T4-2 (SEAM-24 §3.14.2, §3.14.3, §3.19; the SEAM-24 owner's ruling R-g of 22 November 2026): a planned restore
 # validated by the namespace owner's `POST /v1/namespaces/{namespace_id}/restores/{restore_id}/validate` (SEAM-17 audit
 # code 158 `namespaces.restores.validate`), written by CP-019 in the validate's own transaction (T1, partition 0) with
@@ -2019,6 +2060,36 @@ details_schema = "audit-event.v1.proto#BakRestoreStarted"
 owner_seam     = "SEAM-24"
 arch_source    = "MVP §16 L1091 (restores recorded in the namespace's security audit); SEAM-24 §3.14.2 (restore, stage generation); SEAM-24 §3.19 (audit)"
 
+# S4.18 T4-3a (SEAM-24 §3.14.2, §3.14.3, §3.19): a restore's staging into the NamespaceStaging 0x31 domain completed,
+# Staging to Staged, written by CP-019 under the restore's RestoreStage scope in the completion's own transaction (T1,
+# partition 0) once the writer's report equals the record's stage cursor. A system action of the staging writer (no
+# management actor; SEAM-17 audit code 161 `namespaces.restores.stage`). Details the restore, the policy, the stage
+# generation, the batches and rows staged, the cursor's chain digest and the plan digest; identifiers and numbers only.
+# No per-batch row and no discard row (ruling Q5).
+[[kind]]
+code           = 0x0009000F
+name           = "bak.restore.staged"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#BakRestoreStaged"
+owner_seam     = "SEAM-24"
+arch_source    = "MVP §16 L1091 (restores recorded in the namespace's security audit); SEAM-24 §3.14.2 (staging); SEAM-24 §3.19 (audit)"
+
+# S4.18 T4-3b (SEAM-24 §3.14.2, §3.14.3, §3.19): a staged restore passed verification, Staged to Verified, written by
+# CP-019 under the restore's RestoreStage scope in the verification's own transaction (T1, partition 0) after a bounded
+# snapshot scan of its 0x31 rows (owner fields, family coverage, the bucket/key/version invariants). A system action of
+# the staging operation (no management actor; SEAM-17 audit code 161 `namespaces.restores.stage`, reused). Details the
+# restore, the policy, the stage generation, the plan digest, the rows verified and the restored totals (buckets,
+# versions, logical bytes); identifiers and numbers only.
+[[kind]]
+code           = 0x00090010
+name           = "bak.restore.verified"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#BakRestoreVerified"
+owner_seam     = "SEAM-24"
+arch_source    = "MVP §16 L1091 (restores recorded in the namespace's security audit); MVP §14 L1011 (checksum/ACL verification before promotion); SEAM-24 §3.14.3 (verification); SEAM-24 §3.19 (audit)"
+
 # S5.5 slice 2 (the XO's number, 15 November 2026): node-root asked the card to re-authorize an established binding at
 # its console (`POST /v1/system/console-bindings/{binding_id}/credentials/renew`, SEAM-17 audit code 104
 # `system.console_bindings.credentials_renew`; `sudo nv-stxctl console renew [--recovery]`, SEAM-23 §3.6.3, §3.6.4),
@@ -2033,6 +2104,24 @@ requirement    = "A1"
 details_schema = "none"
 owner_seam     = "SEAM-23"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.6.3, §3.6.4 (re-authorization, recovery)"
+
+# S5.16 (the enrollment lock-out; nv-stx3's grant as SEAM-18 owner, 23 November 2026): the console refused a
+# pre-authentication device-authorization create (`POST /v1/system/device-authorizations`, SEAM-17 audit code 56
+# `system.device_authorizations.create`, the action of `con.enrollment.requested`) with 429
+# `CON_ENROLLMENT_BUDGET_EXHAUSTED` because its (node_id, source key) already holds 3 pending requests under other keys
+# (SEAM-23 §3.4.6). The one budget refusal that is recorded: at most one record per (node_id, source) per 10-minute
+# window, every other refusal metric-only (INV-CON-35). Actor anonymous, target the card (its node scope, as
+# `con.enrollment.requested`), outcome denied `CON_ENROLLMENT_BUDGET_EXHAUSTED`. Details the node, the SHA-256 of the
+# refused request's SubjectPublicKeyInfo DER (never the key) and the create's source key ([4, IPv4] or [6, the IPv6
+# /64]). No secret.
+[[kind]]
+code           = 0x000B0024
+name           = "con.enrollment.key_conflict"
+stream         = "console"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ConEnrollmentKeyConflict"
+owner_seam     = "SEAM-23"
+arch_source    = "DIST §3 L86 (the administrator checks the matching device identity); SEAM-23 §3.4.6 (pending requests per node and source)"
 
 # WP-D3-14 task 5 (S4.14; the XO's audit ruling on #2723, 16 November 2026): an officer unseal share submitted at node
 # authority (`POST /v1/system/kms/unseal-shares`, SEAM-17 audit code 116 `system.kms.unseal_shares.create`), written by

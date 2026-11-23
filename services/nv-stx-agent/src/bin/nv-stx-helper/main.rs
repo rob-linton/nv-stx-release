@@ -15,7 +15,7 @@
 //! | `--version` | the build report `xtask dist` relies on | 0 |
 //! | `prepare` | SEAM-19 §3.6 "`prepare` rules" | 0, 70 (transient) or 78 (refused) |
 //! | `core-update --queue /run/nv-stx/updater/queue` | the core updater's install step ([`core_update`]); that queue only | 0, 70 (transient) or 78 (refused) |
-//! | `drain-queue --queue /run/nv-stx/helper/queue` | SEAM-19 §3.6 queue protocol, verbs `unit_control` (`unit_control.rs`), `install_release` and `activate_generation` (`install.rs`, S1.7), `install_unit` (`preset_dropin.rs`, S1.4 (a)), `withdraw_release` (`withdraw.rs`, SEAM-19 ruling of 20 November 2026) | 0, 70 (transient) or 78 (refused) |
+//! | `drain-queue --queue /run/nv-stx/helper/queue` | SEAM-19 §3.6 queue protocol, verbs `unit_control` (`unit_control.rs`), `install_release` and `activate_generation` (`install.rs`, S1.7), `install_unit` (`preset_dropin.rs`, S1.4 (a)), `withdraw_release` (`withdraw.rs`, SEAM-19 ruling of 20 November 2026), `install_webhook_file` (`webhook_install.rs`, CP-001 / S4.23 T2 (b) P1) | 0, 70 (transient) or 78 (refused) |
 //! | `pool-readahead` | the storage unit's `ExecStartPre=-+`: the pool disks' `read_ahead_kb` (`pool_readahead.rs`, q121) | 0, 70 (failed) or 78 (refused) |
 //! | `dev-dump <cp_…>` | the dump writer of `nvstx-dev-dump@<capture>.service` (`dev_dump.rs`, S2.11 slice 2): reads only `/run/nv-stx/helper/dev-dump/<capture>.json`; the capture ID in its canonical text, nothing else | 0, 70 (transient) or 78 (refused) |
 //! | `dev-profile <cp_…>` | the profile writer of `nvstx-dev-profile@<capture>.service` (`dev_dump.rs`, S2.11 slice 3): reads only the same request file, which must carry a profile spec, then runs `perf record`; the capture ID in its canonical text, nothing else | 0, 70 (transient) or 78 (refused) |
@@ -43,9 +43,13 @@ mod prepare;
 mod preset_dropin;
 mod queue;
 mod release;
+// S4.23 T2 P3: storage's role unit and worker-unit plumbing, compiled, which InstallRelease installs
+mod role_files;
 #[cfg(test)]
 mod tests;
 mod unit_control;
+// CP-001 / S4.23 T2 (b) P1: install_webhook_file, bound to the host-journal type 0x0045 record
+mod webhook_install;
 mod withdraw;
 
 use std::ffi::{OsStr, OsString};

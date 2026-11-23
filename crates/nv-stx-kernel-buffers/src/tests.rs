@@ -546,6 +546,48 @@ fn s413_expose_refused_returns_the_lease() {
     assert_eq!(p.stats().quarantined, 1);
 }
 
+/// SEAM-09 §3.17 (S5.10 task 3, buffer retirement): a heap pool's slot bytes count in `pool="host"` from construction
+/// until its last holder drops. Dropping the pool handle while a lease is live retires nothing; releasing the lease
+/// brings the gauge back to its idle value. DENY: a quarantined slot is never retired, so its bytes stay counted.
+#[test]
+fn host_registered_bytes_return_to_idle_only_after_the_last_lease() {
+    static G: Gauge = Gauge::new();
+    let cfg = PoolConfig {
+        slots: 4,
+        slot_bytes: 4096,
+        align: 64,
+    };
+    assert_eq!(G.bytes(RegisteredPool::Host), 0, "idle");
+    let p = HostPool::with_reuse_in(cfg, Reuse::WipeOnRelease, &G).unwrap();
+    assert_eq!(G.bytes(RegisteredPool::Host), 4 * 4096);
+    let mut l = grant(&p, 1, 1).unwrap();
+    l.write(&[0xA5; 100]).unwrap();
+    drop(p);
+    assert_eq!(
+        G.bytes(RegisteredPool::Host),
+        4 * 4096,
+        "a live lease keeps the pool's memory"
+    );
+    l.release();
+    assert_eq!(G.bytes(RegisteredPool::Host), 0, "back to idle");
+    assert_eq!(G.bytes(RegisteredPool::Relay), 0);
+
+    let p = HostPool::with_reuse_in(cfg, Reuse::WipeOnRelease, &G).unwrap();
+    let l = grant(&p, 1, 2).unwrap();
+    p.inner.ledger().entries[l.index() as usize]
+        .machine
+        .apply(Event::Expose)
+        .unwrap();
+    drop(l);
+    assert_eq!(p.stats().quarantined, 1);
+    drop(p);
+    assert_eq!(
+        G.bytes(RegisteredPool::Host),
+        4096,
+        "the quarantined slot is held, never retired"
+    );
+}
+
 // ---- R-E K1: read into the relay slot, and the hand-off (the SEAM-09 owner's ruling of 8 November 2026) ----
 
 #[cfg(feature = "relay-slots")]

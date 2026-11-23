@@ -24,7 +24,8 @@
 //! At least once (SEAM-16 INV-EXT-34): a delivery the observer answered (an ack or its own error) counts as delivered;
 //! a failed one (no provider, a broken session, a timeout) stops the partition at that event, which is delivered
 //! again on the next tick, and so is every event delivered before a crash between steps 2 and 3. (S4.23 piece C) An
-//! answered delivery whose webhook was not delivered (the session's `EXT_DEPENDENCY_UNAVAILABLE`) is a failed one,
+//! answered delivery whose webhook was not delivered, or during which the binding's state failed a state call on the
+//! host side (both the session's `EXT_DEPENDENCY_UNAVAILABLE`), is a failed one,
 //! recorded as [`EGRESS_UNDELIVERED`]: retried on the job's `ext.job` backoff and dead-lettered after its attempts, and
 //! that dead-letter is never replayed automatically (the code is not in `jobs::REPLAYABLE`), so a delivered or
 //! dead-lettered webhook event is not sent again, after a restart either. Nothing here reaches
@@ -310,10 +311,10 @@ pub(crate) struct CommittedEvent {
 /// What one delivery came to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Delivery {
-    /// The observer answered (its ack, or its own error): the event is consumed.
+    /// The observer answered (its ack, or its own error) and every host call it made was served: the event is consumed.
     Delivered,
     /// Not delivered (no provider, a broken session, a timeout; S4.23 piece C: a webhook the observer sent that was not
-    /// delivered): the event is delivered again later.
+    /// delivered; a state call the binding's state failed on the host side): the event is delivered again later.
     Retry,
     /// (WP-D2-04 slice 5) The provider refused it for good (a denial, a suspended or revoked binding, a call outside
     /// its capabilities): its job is dead-lettered with that code at once and never replayed automatically.
@@ -691,7 +692,8 @@ pub(crate) const OBSERVER_ERROR: &str = "error";
 /// (a non-2xx answer, no answer, or the broker's refusal; the session answers it `EXT_DEPENDENCY_UNAVAILABLE`): retried
 /// on the `ext.job` backoff and dead-lettered once its attempts are spent. A registered SEAM-20 code (kind
 /// `dependency_unavailable`, retry `backoff`) that is not in [`super::jobs::REPLAYABLE`], so such a dead-letter is never
-/// replayed automatically: a dead-lettered webhook event is not sent again.
+/// replayed automatically: a dead-lettered webhook event is not sent again. A delivery during which the binding's state
+/// failed a state call on the host side is answered the same way by the session and recorded with this outcome.
 #[cfg_attr(not(feature = "dev-gate"), allow(dead_code))]
 pub(crate) const EGRESS_UNDELIVERED: &str = "ERR_DEPENDENCY_UNAVAILABLE";
 
@@ -3612,10 +3614,11 @@ fn delivered(
             };
             (Delivery::Refused, name, None)
         }
-        // S4.23 piece C: the observer answered, but a webhook it sent was not delivered: retried, never replayed
+        // S4.23 piece C: the observer answered, but a webhook it sent was not delivered, or the binding's state failed
+        // one of its state calls on the host side: retried, never replayed
         Err(ExtError::DependencyUnavailable) => {
             tracing::warn!(
-                "object.committed feed: a webhook was not delivered; retried (the PUT stands, SEAM-16 INV-EXT-24)"
+                "object.committed feed: a webhook or a state call of the delivery failed; retried (the PUT stands, SEAM-16 INV-EXT-24)"
             );
             (Delivery::Retry, EGRESS_UNDELIVERED, None)
         }
