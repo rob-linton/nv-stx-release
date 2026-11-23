@@ -762,6 +762,7 @@ pub(crate) fn gather(req: &Target<'_>, host: &HostView, caller: Caller) -> Resul
             pool_id,
             fs_uuid: req.fs_uuid,
             attachment: rec.attachment,
+            pool_generation: None,
         };
         let pool = existing_pool(&root, &reg, &entry, statfs_type, observed.uuid, euid)?;
         let pool_id = PoolId::from_bytes(pool.pool_id)
@@ -1322,6 +1323,7 @@ fn write_pool(req: &AdoptRequest, g: Gathered, ex: &mut Exec<'_>) -> Result<Adop
         pool_id: *req.pool.as_bytes(),
         fs_uuid: req.fs_uuid,
         attachment: g.attachment,
+        pool_generation: None,
     };
     let obs = ObservedPool {
         statfs_type: g.statfs_type,

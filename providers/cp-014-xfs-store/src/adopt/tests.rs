@@ -587,6 +587,7 @@ fn p7_a_good_run_writes_the_oracle_pool_and_the_store_uses_it() {
         attachment: Attachment::HostExported {
             transport: FabricTransport::Rdma,
         },
+        pool_generation: None,
     };
     let obs = ObservedPool {
         statfs_type: XFS_SUPER_MAGIC,

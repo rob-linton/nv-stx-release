@@ -239,6 +239,7 @@ impl Bed {
             attachment: Attachment::HostExported {
                 transport: FabricTransport::Rdma,
             },
+            pool_generation: None,
         }
     }
 
@@ -605,6 +606,27 @@ fn ct_pf_52_production_needs_a_known_dpu_attachment() {
     drop(dev.open_with(dev.fake(), &r).unwrap());
 }
 
+/// q192 G5: a registration from a Pool 0x08 record carries `POOL.desc`'s generation. DENY: a record naming another
+/// generation is not opened (no `LOCK`, nothing written). ALLOW: the record at the descriptor's generation opens.
+#[test]
+fn q192_a_record_generation_that_is_not_pool_desc_s_is_not_opened() {
+    let desc = golden_pool();
+    let bed = Bed::with("record-gen", &desc);
+    let record = |g| PoolRegistration {
+        pool_generation: Some(g),
+        ..bed.reg()
+    };
+    bed.denied(
+        bed.fake(),
+        &record(desc.pool_generation.wrapping_add(1)),
+        IdentityMismatch::PoolGeneration,
+    );
+    drop(
+        bed.open_with(bed.fake(), &record(desc.pool_generation))
+            .unwrap(),
+    );
+}
+
 /// MVP §24 L1778 ("EBS never holds a data pool") for production pools (XO ruling, 7 Nov 2026): a disk discovery reads
 /// as EBS (b1's sysfs facts: transport `pcie`, model `Amazon Elastic Block Store`) is classified `unknown`, and that
 /// class refuses a production descriptor; a development-only pool on the same class opens (beds, perf PUT cells).
@@ -884,6 +906,7 @@ fn real_mount_facts_match_the_kernel() {
         pool_id: [3; 16],
         fs_uuid: FS_UUID,
         attachment: Attachment::DpuPcie,
+        pool_generation: None,
     };
     // the directory is not a mount point: refused at the mount check
     if canon != Path::new(&best.mount_point) {

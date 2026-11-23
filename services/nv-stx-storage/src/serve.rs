@@ -2525,6 +2525,17 @@ async fn start_and_serve(
         let rows = product_rows;
         #[cfg(not(feature = "provider-cp-019"))]
         let rows = crate::pools::CatalogPoolRows::NONE;
+        // q192 G5 PR3: with an exec server (the only opening that hosts a pool), the infrastructure Pool 0x08 records
+        // are read once, here, over the shared authority, and registered beside the catalog's rows (a disagreement
+        // refuses that pool; an unreadable record set refuses every pool). Without one the pools stay unhosted, and the
+        // catalog's rows alone are checked
+        #[cfg(feature = "data-path")]
+        let rows = match &product_sink {
+            Some((meta, _)) => {
+                rows.with_records(crate::pools::read_pool_records(meta.authority()).await)
+            }
+            None => rows,
+        };
         // P3b-2 S5: with an exec server, the GET engine on the read runtime over the shared authority, handed to the
         // exec server (`DataSink::hosted`: its crash replay, then the data path); without one the pools stay unhosted
         #[cfg(feature = "data-path")]

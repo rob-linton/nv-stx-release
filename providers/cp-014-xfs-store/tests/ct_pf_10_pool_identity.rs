@@ -47,6 +47,7 @@ fn registration(d: &PoolDescriptorV1) -> PoolRegistration {
         attachment: Attachment::HostExported {
             transport: FabricTransport::Rdma,
         },
+        pool_generation: None,
     }
 }
 
@@ -172,4 +173,44 @@ fn ct_pf_10_unit_host_exported_production_descriptor_refused() {
     };
     let got = verify_pool_identity(&dpu, &observed(Some(&img))).unwrap();
     assert_eq!(got.qualification, Qualification::Production);
+}
+
+/// q192 G5: a registration from a Pool 0x08 record names `POOL.desc`'s generation. DENY: a record at another generation
+/// (one below, one above) is refused `PoolGeneration`, the reason never rendered. ALLOW: the record at the descriptor's
+/// generation is accepted, and a registration that names none (the catalog row) checks no generation.
+#[test]
+fn q192_ct_pf_10_unit_record_generation_mismatch_refused() {
+    let d = golden_pool();
+    let img = encode_pool_descriptor(&d).unwrap();
+    let catalog = registration(&d);
+    assert!(verify_pool_identity(&catalog, &observed(Some(&img))).is_ok());
+    let record = PoolRegistration {
+        pool_generation: Some(d.pool_generation),
+        ..catalog
+    };
+    assert_eq!(
+        verify_pool_identity(&record, &observed(Some(&img))).unwrap(),
+        d
+    );
+    for g in [
+        d.pool_generation.wrapping_sub(1),
+        d.pool_generation.wrapping_add(1),
+    ] {
+        let other = PoolRegistration {
+            pool_generation: Some(g),
+            ..catalog
+        };
+        let e = verify_pool_identity(&other, &observed(Some(&img))).unwrap_err();
+        assert_eq!(
+            reason(&e),
+            IdentityMismatch::PoolGeneration,
+            "generation {g}"
+        );
+        assert_eq!(
+            e.to_string(),
+            NvStxError::builder(pf::PF_POOL_UNAVAILABLE)
+                .build()
+                .to_string()
+        );
+    }
 }

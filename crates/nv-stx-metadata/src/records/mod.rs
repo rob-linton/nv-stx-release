@@ -133,6 +133,9 @@ pub mod member_lease;
 // CP-019 access only (`infra_assign`, `assign_cache`).
 pub mod service_assignment;
 pub mod telemetry_assignment;
+// q192 G5 PR3 (part A): the infrastructure Pool 0x08 record, one XFS pool's registration beside the signed catalog's
+// pools[] rows (pilot schema 0x0355); CP-019 access only (`pool_record` writes it, `infra_registry` reads it).
+pub mod pool;
 // NodeMdCapabilities infrastructure 0x23: the metadata capabilities one storage node's binary supports, written with
 // its MemberLease acquire or rejoin (S6.23, the md.cleared_at gate; pilot schema 0x0346; CP-019 access only).
 pub mod node_md_capabilities;
