@@ -40,6 +40,17 @@ const PUT_PATH: [&str; 5] = [
     "exec/serve/restore_write.rs",
 ];
 
+/// S4.18 T4-3f-2a item 4 (the SEAM-05 owner's Q5 condition): `DataPath::write_restored` is a write entry point of its
+/// own, so only its definition and its one product caller may name it. This is a per-needle allow, not a `PUT_PATH`
+/// entry, so `recovery_methods/stage/product.rs` still may not name any of `NEEDLES`.
+const RESTORED: (&str, [&str; 2]) = (
+    concat!("write", "_restored"),
+    [
+        "exec/serve/restore_write.rs",
+        "recovery_methods/stage/product.rs",
+    ],
+);
+
 fn canon(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|e| panic!("harness: {}: {e}", p.display()))
 }
@@ -128,6 +139,7 @@ fn the_product_binary_compiles_no_write_path() {
         );
     }
     let put_path: Vec<PathBuf> = PUT_PATH.iter().map(|p| canon(&src.join(p))).collect();
+    let restored_ok: Vec<PathBuf> = RESTORED.1.iter().map(|p| canon(&src.join(p))).collect();
     for f in &read {
         assert!(
             f.starts_with(&src) && f.extension().is_some_and(|x| x == "rs"),
@@ -143,8 +155,9 @@ fn the_product_binary_compiles_no_write_path() {
             continue;
         }
         let body = std::fs::read_to_string(f).unwrap();
+        let extra = (!restored_ok.contains(f)).then_some(RESTORED.0);
         for (n, line) in body.lines().enumerate() {
-            for needle in NEEDLES {
+            for needle in NEEDLES.into_iter().chain(extra) {
                 assert!(
                     !line.contains(needle),
                     "{}:{}: the product binary names a write path ({needle}): {line}",

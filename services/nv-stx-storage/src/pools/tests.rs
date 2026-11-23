@@ -1288,6 +1288,13 @@ fn no_write_path_reaches_an_opened_pool() {
             "crates/nv-stx-object-io/src/pipeline/drive_io.rs",
             concat!("pub struct Write", "Job"),
         ),
+        (
+            // S4.18 T4-3f-2a item 4 (the SEAM-05 owner's Q5 condition): a restore's record write, a write entry point
+            // of its own, allowed only in its definition and its one product caller (`restored_ok` below)
+            concat!("write", "_restored"),
+            "services/nv-stx-storage/src/exec/serve/restore_write.rs",
+            concat!("pub(crate) async fn write", "_restored("),
+        ),
     ];
     for (_, file, decl) in needles {
         let src = std::fs::read_to_string(ws.join(file)).unwrap();
@@ -1379,8 +1386,15 @@ fn no_write_path_reaches_an_opened_pool() {
             .iter()
             .any(|p| r == std::path::Path::new(p))
         });
+        // the restore write's caller (q5's `RESTORED` too): a per-needle allow, so this file still names no other write
+        let restored_ok = f
+            .strip_prefix(crate_dir.join("src"))
+            .is_ok_and(|r| r == std::path::Path::new("recovery_methods/stage/product.rs"));
         for (n, line) in lines.iter().filter(|_| !put_path) {
             for (needle, _, _) in needles {
+                if restored_ok && needle == concat!("write", "_restored") {
+                    continue;
+                }
                 assert!(
                     !line.contains(needle),
                     "{}:{n}: a write path outside tests ({needle}): {line}",
