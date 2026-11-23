@@ -210,6 +210,9 @@ fn s49_deny_dedup_with_compression_or_encryption_at_profile_write() {
         ("dedup with encryption", with_encryption),
     ] {
         let mem = owned();
+        // (S4.10b2-2) the selected encryption default's security domain is registered, so the combination is what is
+        // refused, never a missing registration
+        registered(&mem, A);
         let before = mem.snapshot();
         assert_eq!(
             code(upd_defaults(&mem, &grant_scope(A), 0, defaults)),
