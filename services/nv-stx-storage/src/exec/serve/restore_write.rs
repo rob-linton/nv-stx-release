@@ -62,46 +62,57 @@ impl DataPath {
         ns: &NamespaceScope,
         row: &nv_stx_metadata::records::record_directory::RecordDirectoryEntry,
     ) -> Result<Vec<u8>, ErrorCode> {
-        let cap = ids::mint::<Storage, ScopedCapabilityKind>(&mut OsEntropy::new())
-            .map_err(|_| err::ERR_INTERNAL)?;
-        let absent = nv_stx_errors::pf::PF_OWNERSHIP_MISMATCH;
-        let locator = row
-            .placements
-            .first()
-            .and_then(|p| nv_stx_format::locator::decode_locator(&p.locator).ok())
-            .ok_or(absent)?;
-        // SEAM-11 INV-TOP-12: a READ scope of the namespace's own allocation only, never a WRITE one
-        let read = self
-            .pools
-            .iter()
-            .filter(|p| p.id == locator.pool_id)
-            .find_map(|p| {
-                allocation_of(
-                    &p.allocations,
-                    *ns.tenant.as_bytes(),
-                    *ns.namespace.as_bytes(),
-                )
-            })
-            .and_then(|a| scope_of_ns(a, ns, *cap.as_bytes(), StoreOps::READ))
-            .ok_or(absent)?;
-        let record_id = RecordId::from_bytes(
-            <[u8; 16]>::try_from(row.record_id.as_slice()).map_err(|_| absent)?,
-        )
-        .map_err(|_| absent)?;
-        let security_domain = SecurityDomainId::from_bytes(
-            <[u8; 16]>::try_from(row.security_domain.as_slice()).map_err(|_| absent)?,
-        )
-        .map_err(|_| absent)?;
-        read_image_on(
-            &*self.drives,
-            &read,
-            record_id,
-            security_domain,
-            locator,
-            row.stored_length,
-        )
-        .await
+        read_restored_on(&*self.drives, &self.pools, ns, row).await
     }
+}
+
+/// [`DataPath::read_restored`] over `drives` and this node's `pools`.
+///
+/// # Errors
+/// As [`DataPath::read_restored`].
+pub(super) async fn read_restored_on<D: EncodedStore>(
+    drives: &D,
+    pools: &[super::PoolData],
+    ns: &NamespaceScope,
+    row: &nv_stx_metadata::records::record_directory::RecordDirectoryEntry,
+) -> Result<Vec<u8>, ErrorCode> {
+    let cap = ids::mint::<Storage, ScopedCapabilityKind>(&mut OsEntropy::new())
+        .map_err(|_| err::ERR_INTERNAL)?;
+    let absent = nv_stx_errors::pf::PF_OWNERSHIP_MISMATCH;
+    let locator = row
+        .placements
+        .first()
+        .and_then(|p| nv_stx_format::locator::decode_locator(&p.locator).ok())
+        .ok_or(absent)?;
+    // SEAM-11 INV-TOP-12: a READ scope of the namespace's own allocation only, never a WRITE one
+    let read = pools
+        .iter()
+        .filter(|p| p.id == locator.pool_id)
+        .find_map(|p| {
+            allocation_of(
+                &p.allocations,
+                *ns.tenant.as_bytes(),
+                *ns.namespace.as_bytes(),
+            )
+        })
+        .and_then(|a| scope_of_ns(a, ns, *cap.as_bytes(), StoreOps::READ))
+        .ok_or(absent)?;
+    let record_id =
+        RecordId::from_bytes(<[u8; 16]>::try_from(row.record_id.as_slice()).map_err(|_| absent)?)
+            .map_err(|_| absent)?;
+    let security_domain = SecurityDomainId::from_bytes(
+        <[u8; 16]>::try_from(row.security_domain.as_slice()).map_err(|_| absent)?,
+    )
+    .map_err(|_| absent)?;
+    read_image_on(
+        drives,
+        &read,
+        record_id,
+        security_domain,
+        locator,
+        row.stored_length,
+    )
+    .await
 }
 
 /// The SEAM-04 `record_image_v1` of the record at `locator`, read whole under the READ scope `read` of `drives`.

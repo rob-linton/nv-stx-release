@@ -98,3 +98,84 @@ async fn ct_bak_20_t43f2_a_restored_record_reads_back_with_its_source_image_on_a
         );
     }
 }
+
+/// (S4.18 T4-3f-2b item 2) The verify re-read's product read on a real CP-014 pool. ALLOW: a staged record's row (its
+/// placement from the write's receipt) reads back with the image the write's own read-back returned. DENY: a row naming
+/// another RecordId at that locator, a row with no placement, and a row of another namespace (no allocation of it on
+/// the pool) read nothing: each is one of the codes the re-read counts as missing or changed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ct_bak_20_t43f2b_the_verify_re_read_reads_a_staged_copy_back_on_a_real_pool() {
+    use crate::exec::serve::restore_write::read_restored_on;
+    use nv_stx_metadata::records::record_directory::RecordDirectoryEntry;
+    let ids = Arc::new(SegIds(AtomicU64::new(0)));
+    let (p0, a0) = ([0x93; 16], [0xA3; 16]);
+    let (_root, s0) = real_pool("rrd", p0, a0, &ids);
+    let set = Arc::new(DriveSet::new(vec![s0], DriveConfig::GENERIC).unwrap());
+    let pools = vec![PoolData {
+        id: p0,
+        allocations: vec![allocation(a0)],
+        placement: None,
+    }];
+    set.bind_allocation(a0, p0).unwrap();
+    let ctx = ctx();
+    let scope = write_scopes(&pools, &ctx, CAP).unwrap().remove(0).1;
+    let lease = StagingLeaseId::from_bytes([0x4D; 16]).unwrap();
+    let payload: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+    let rid = [0x7C; 16];
+    let h = source_header(&scope, rid, payload.len() as u64, 4096);
+    let w = RecordWrite {
+        record_id: RecordId::from_bytes(rid).unwrap(),
+        kind: h.kind,
+        security_domain: SecurityDomainId::from_bytes(h.security_domain).unwrap(),
+        representation: Representation::of(&h),
+        logical_length: h.logical_length,
+        payload: &payload,
+        tlvs: &h.tlvs,
+        staging_lease: lease,
+    };
+    let out = write_restored_on(&*set, &scope, lease, &[w]).await.unwrap();
+    let placement = nv_stx_object_io::pipeline::publication::placement(&out[0].receipt, 1).unwrap();
+    let row = RecordDirectoryEntry {
+        record_id: rid.to_vec(),
+        security_domain: h.security_domain.to_vec(),
+        stored_length: out[0].receipt.stored_length,
+        placements: vec![placement],
+        ..RecordDirectoryEntry::default()
+    };
+    let ns = *ctx.scope();
+    let image = read_restored_on(&*set, &pools, &ns, &row).await.unwrap();
+    assert_eq!(
+        image, out[0].image,
+        "ALLOW: the copy reads back with its image"
+    );
+    let gone = [
+        nv_stx_errors::pf::PF_OWNERSHIP_MISMATCH,
+        nv_stx_errors::pf::PF_CHECKSUM_MISMATCH,
+        nv_stx_errors::pf::PF_TORN_RECORD,
+    ];
+    let other_rid = RecordDirectoryEntry {
+        record_id: vec![0x7D; 16],
+        ..row.clone()
+    };
+    let e = read_restored_on(&*set, &pools, &ns, &other_rid)
+        .await
+        .unwrap_err();
+    assert!(gone.contains(&e), "another RecordId: {e}");
+    let no_placement = RecordDirectoryEntry {
+        placements: Vec::new(),
+        ..row.clone()
+    };
+    assert_eq!(
+        read_restored_on(&*set, &pools, &ns, &no_placement).await,
+        Err(nv_stx_errors::pf::PF_OWNERSHIP_MISMATCH)
+    );
+    let other_ns = nv_stx_types::scope::NamespaceScope {
+        tenant: ns.tenant,
+        namespace: nv_stx_types::id::NamespaceId::from_bytes([0x0C; 16]).unwrap(),
+    };
+    assert_eq!(
+        read_restored_on(&*set, &pools, &other_ns, &row).await,
+        Err(nv_stx_errors::pf::PF_OWNERSHIP_MISMATCH),
+        "DENY: no READ scope of another namespace"
+    );
+}
