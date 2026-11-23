@@ -937,6 +937,14 @@ fn schema_ids_match_the_generated_registry() {
             nv_stx_metadata::records::bucket_encryption_profile::BUCKET_ENCRYPTION_PROFILE_SCHEMA_ID,
             "BucketEncryptionProfile",
         ),
+        // S4.10b2-1 (nv-stx's SEAM-03 ruling of 22 November 2026, Q1): the namespace SecurityDomainRegistration body
+        // (security-domain-registration.v1.proto), from its code constant; after 0xC1, in its key-layout row's sorted
+        // place
+        ns(
+            0xC3,
+            nv_stx_metadata::records::security_domain_registration::SECURITY_DOMAIN_REGISTRATION_SCHEMA_ID,
+            "SecurityDomainRegistration",
+        ),
         // q192 G5 PR3 part A: the infrastructure Pool body (pool.v1.proto), from its code constant
         (
             "infrastructure".to_string(),
@@ -1067,13 +1075,6 @@ fn schema_ids_match_the_generated_registry() {
             0x1909,
             1u16,
             "BillingSystem".to_string(),
-        ),
-        // S4.10b2-1 (nv-stx's SEAM-03 ruling of 22 November 2026, Q1): the namespace SecurityDomainRegistration body
-        // (security-domain-registration.v1.proto), from its code constant; last because its key-layout row is last
-        ns(
-            0xC3,
-            nv_stx_metadata::records::security_domain_registration::SECURITY_DOMAIN_REGISTRATION_SCHEMA_ID,
-            "SecurityDomainRegistration",
         ),
     ];
     assert_eq!(listed, want);

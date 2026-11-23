@@ -83,6 +83,7 @@ family = [
   { domain = "namespace", tag = 0xC0, name = "NamespaceSecurityProfile", tuple = ["profile_version:u64"], shape = "plain", optional = false, schemas = [] },
   { domain = "namespace", tag = 0xC1, name = "BucketEncryptionProfile", tuple = ["bucket_id:id128"], shape = "plain", optional = false, schemas = [{ id = 0x0201, version = 1, file = "crates/nv-stx-types/src/profile/bucket.rs", message = "BucketEncryptionProfile" }] },
   { domain = "namespace", tag = 0xC2, name = "BucketTransformConfig", tuple = ["bucket_id:id128", "pipeline_generation:inv_u64"], shape = "plain", optional = false, schemas = [] },
+  { domain = "namespace", tag = 0xC3, name = "SecurityDomainRegistration", tuple = ["security_domain:id128"], shape = "plain", optional = false, schemas = [{ id = 0x0353, version = 1, file = "security-domain-registration.v1.proto", message = "SecurityDomainRegistration" }] },
   { domain = "namespace", tag = 0xE7, name = "ObjectGroup", tuple = ["bucket_id:id128", "key:esc", "family:u8"], shape = "object-group", optional = false, schemas = [] },
   { domain = "infrastructure", tag = 0x01, name = "TenantOwnership", tuple = ["tenant_id:id128"], shape = "plain", optional = false, schemas = [] },
   { domain = "infrastructure", tag = 0x02, name = "NamespaceOwnership", tuple = ["tenant_id:id128", "namespace_id:id128"], shape = "plain", optional = false, schemas = [] },
@@ -174,5 +175,4 @@ family = [
   { domain = "administrative", tag = 0x1F, name = "BillingSystem", tuple = ["kind:u8", "key:esc"], shape = "plain", optional = false, schemas = [{ id = 0x1909, version = 1, file = "schemas/records/bil/billing-system.v1.proto", message = "BillingSystem" }] },
   { domain = "administrative", tag = 0x2D, name = "SystemRoot", tuple = [], shape = "plain", optional = false, schemas = [] },
   { domain = "administrative", tag = 0x2E, name = "NamespaceNameIndex", tuple = ["name:esc"], shape = "plain", optional = false, schemas = [] },
-  { domain = "namespace", tag = 0xC3, name = "SecurityDomainRegistration", tuple = ["security_domain:id128"], shape = "plain", optional = false, schemas = [{ id = 0x0353, version = 1, file = "security-domain-registration.v1.proto", message = "SecurityDomainRegistration" }] },
 ]
