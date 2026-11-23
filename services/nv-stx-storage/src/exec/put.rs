@@ -320,9 +320,8 @@ pub(super) fn version_policy()
 pub(crate) fn early_disposition(
     state: i32,
 ) -> Option<nv_stx_object_io::pipeline::versioning::PublishDisposition> {
-    use nv_stx_metadata::records::policy_state::Versioning;
     use nv_stx_object_io::pipeline::versioning::{UNVERSIONED_PUBLISH, publish_disposition};
-    if state == Versioning::Unversioned as i32 || state == Versioning::Unspecified as i32 {
+    if unversioned_state(state) {
         return Some(UNVERSIONED_PUBLISH);
     }
     // a build without the data path has no one-sync window (`bench_ack`), so no versioned state is answered early
@@ -334,6 +333,14 @@ pub(crate) fn early_disposition(
         return None;
     }
     publish_disposition(version_policy(), state).ok()
+}
+
+/// S4.32 S5 part 3 (item 1): whether `state`, a bucket's stored `versioning`, is unversioned (Unversioned, or the
+/// unspecified value an unversioned record reads as); every other value is a versioned bucket.
+#[cfg(any(test, feature = "data-path"))]
+pub(crate) fn unversioned_state(state: i32) -> bool {
+    use nv_stx_metadata::records::policy_state::Versioning;
+    state == Versioning::Unversioned as i32 || state == Versioning::Unspecified as i32
 }
 
 /// S6.24 slice 1: `committed_outcome`'s `(versioned, unversioned)` for a PUT answered under `d`: the unversioned row
@@ -435,7 +442,22 @@ pub(crate) enum PutCheck {
     PartReady,
     /// S5.9 task 7: a SEAM-05 §3.29 write-phase failpoint armed for the key fired (bed only).
     Failpoint,
+    /// S4.32 S5: the W6 re-check of a cross-server copied PUT's held copies refused (DESIGN §3.5 rule 2).
+    Protection,
 }
+
+/// S4.32 S5: a cross-server copied PUT's W6 re-check over each record's receipt and its copies
+/// ([`PutExec::set_copies_check`]).
+#[cfg(feature = "data-path")]
+pub(crate) type CopiesCheck<'s> = Box<
+    dyn Fn(
+            &[nv_stx_encoded_store::receipt::DurabilityReceipt],
+            Option<&nv_stx_object_io::pipeline::ec::CopyRows>,
+        ) -> bool
+        + Send
+        + Sync
+        + 's,
+>;
 
 /// SEAM-16 §3.10 (merge rule): the `x-nvstx-plugin-<binding>-*` metadata names only a binding's gate may write.
 pub(crate) const PLUGIN_METADATA_PREFIX: &[u8] = b"x-nvstx-plugin-";
@@ -907,6 +929,14 @@ pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
     /// with its binding's receipt book; the release at W5 needs each one's receipt for the candidate.
     #[cfg(feature = "data-path")]
     prior: Vec<super::receipts::PriorGate>,
+    /// S4.32 S5: a cross-server copied PUT's W6 re-check over the copies it holds (`exec::copier`), run after the last
+    /// copy is durable and before the publication opens; `None` for every other PUT.
+    #[cfg(feature = "data-path")]
+    copies_check: Option<CopiesCheck<'s>>,
+    /// S4.32 S5 part 3 (item 1): this PUT's W1 placement is bound copies (C3, D2): its permit view at commit time
+    /// re-reads the bucket's versioning, and a versioned bucket sends it to two-sync ([`Early::BoundVersioned`]).
+    #[cfg(feature = "data-path")]
+    bound_copies: bool,
     /// S3.7 task 4b: where the W5 `object.pre-publish` refusal goes as `ext.hook.denied`; `None` hands none over.
     #[cfg(feature = "data-path")]
     hook_audit: Option<Arc<dyn super::hook_denied::DenialSink>>,
@@ -1214,9 +1244,55 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             #[cfg(feature = "data-path")]
             prior: Vec::new(),
             #[cfg(feature = "data-path")]
+            copies_check: None,
+            #[cfg(feature = "data-path")]
+            bound_copies: false,
+            #[cfg(feature = "data-path")]
             hook_audit: None,
             points: PhaseSet::EMPTY,
         })
+    }
+
+    /// S4.32 S5: `check` is this cross-server copied PUT's W6 re-check (DESIGN §3.5 rule 2), given each record's
+    /// receipt and its copies; it runs once every copy is durable, before the publication opens, and a refusal abandons
+    /// the PUT retryable (`IO_ADMISSION_REJECTED` with Retry-After) with nothing published.
+    #[cfg(feature = "data-path")]
+    pub(crate) fn set_copies_check(&mut self, check: CopiesCheck<'s>) {
+        self.copies_check = Some(check);
+    }
+
+    /// S4.32 S5 part 3 (item 1): `bound` is whether this PUT's W1 placement is bound copies (C3, D2;
+    /// `ResolvedPlacement::bound_copies`). A bound PUT never answers one-sync over a versioned bucket: its permit view
+    /// at commit time is read again for the bucket's versioning ([`Self::permit_early_with`]).
+    #[cfg(feature = "data-path")]
+    pub(crate) fn set_bound_copies(&mut self, bound: bool) {
+        self.bound_copies = bound;
+    }
+
+    /// S4.32 S5: whether the W6 re-check, when one is set, holds over `receipts` and `copies` (always, without one).
+    #[cfg(feature = "data-path")]
+    fn copies_hold(
+        &self,
+        receipts: &[nv_stx_encoded_store::receipt::DurabilityReceipt],
+        copies: Option<&nv_stx_object_io::pipeline::ec::CopyRows>,
+    ) -> bool {
+        self.copies_check
+            .as_ref()
+            .is_none_or(|c| c(receipts, copies))
+    }
+
+    /// S4.32 S5: the refusal of a PUT whose W6 re-check failed: retryable, never an ack on fewer copies.
+    #[cfg(feature = "data-path")]
+    fn protection_refused(&mut self) -> PutRefused {
+        let r = refusal(
+            PutCheck::Protection,
+            RpcStatus::Failed,
+            NvStxError::builder(nv_stx_errors::io::IO_ADMISSION_REJECTED)
+                .retry_after(super::cross_server::REFUSE_RETRY_AFTER_S * 1000)
+                .build(),
+            false,
+        );
+        self.abandon(r)
     }
 
     /// WP-D2-02 slice 2: runs `gate` as this PUT's `object.pre-publish` at W5 (SEAM-16 §3.9 0x0006).
@@ -2579,6 +2655,11 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             if self.points.has(Wp::AfterValidate) {
                 return PutAnswer::Refused(self.phase_point_hit(Wp::AfterValidate));
             }
+            // SEAM-05 INV-IO-17: (S4.32 S5, DESIGN §3.5 rule 2) the W6 re-check of the copies held, before the commit
+            #[cfg(feature = "data-path")]
+            if !self.copies_hold(ready.receipts(), ready.copies()) {
+                return PutAnswer::Refused(self.protection_refused());
+            }
             // §21.3 F2: from here until the outcome is known, only part_staged() or fenced() reaches WorkerPut
             self.outcome = Outcome::Publishing;
             let committed = publisher.commit_part(&req).await;
@@ -2725,6 +2806,11 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         // transaction (and any chunk staging) not opened
         if self.points.has(Wp::AfterValidate) {
             return PutAnswer::Refused(self.phase_point_hit(Wp::AfterValidate));
+        }
+        // SEAM-05 INV-IO-17: (S4.32 S5, DESIGN §3.5 rule 2) the W6 re-check of the copies held, before the publication
+        #[cfg(feature = "data-path")]
+        if !self.copies_hold(ready.receipts(), ready.copies()) {
+            return PutAnswer::Refused(self.protection_refused());
         }
         // §21.3 F2: from here until the outcome is known, only committed() or fenced() reaches WorkerPut
         self.outcome = Outcome::Publishing;
@@ -2989,6 +3075,10 @@ pub(crate) enum Early {
     /// (`bench_ack::enabled_one_sync`: Suspended always, or no bound provider): nothing was
     /// prepared or published, and the PUT takes the two-sync path, answered after its publication.
     Versioned,
+    /// S4.32 S5 part 3 (item 1): a bound write (C3/D2) whose permit view at commit time holds a versioned bucket
+    /// (whatever its W1 view held): nothing was prepared or published, and the PUT takes the two-sync path, counted
+    /// apart (`BenchAck::bound_versioned_at_commit`).
+    BoundVersioned,
 }
 
 /// S6.28 A′ (XO ruling, 12 Nov 2026): a one-sync PUT's permit view, read on its own thread while the PUT's body streamed
@@ -3710,6 +3800,17 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             Ok((v, ts, _, _)) => (Some(v), ts),
             Err(_) => (None, None),
         };
+        // S4.32 S5 part 3 (item 1, nv-stx5's slice G MED): a bound write (C3/D2) reads the bucket's versioning again
+        // here, at commit time, from the permit view its guards are decided in (the authoritative source this commit
+        // consults), never the W1 view's held state: any versioned state (Enabled, Suspended) runs it two-sync, counted
+        // as its own reason, so a stale "unversioned" W1 view never acks a versioned write one-sync
+        if self.bound_copies
+            && let Some(v) = view.as_ref()
+            && !unversioned_state(v.bucket_versioning())
+        {
+            // SEAM-05 INV-IO-01: never an early ack of a bound write into a versioned bucket
+            return Early::BoundVersioned;
+        }
         // S6.24 slice 1: the answer's versioning is decided here, at T, on the bucket's state in this view; a state this
         // build does not answer one-sync takes two-sync (no view: refused below, never answered)
         let disposition = match view

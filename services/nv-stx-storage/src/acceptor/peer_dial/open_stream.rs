@@ -1,6 +1,7 @@
 //! Test only (S4.32 S2f round 2, item 5): drives a dialled C4 session frame by frame, so an end-to-end test through
 //! the real acceptor can leave a REQUEST's stream open and exchange EVENTs on it. The product [`PeerConn::call`] ends
-//! every REQUEST (END_STREAM) and is not changed here (nv-stx7 changes the dialler side in S5). Every frame still goes
+//! every REQUEST (END_STREAM); (S4.32 S5) the product windowed stage is [`PeerConn::call_windowed`], and this driver
+//! stays the tests' frame-by-frame one. Every frame still goes
 //! through this side's `machine::Session` (credits spent and returned), except [`PeerConn::send_raw`], which a DENY
 //! test uses to send what a correct machine would refuse to.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
@@ -152,6 +153,11 @@ impl PeerConn {
     /// Whether stream `id` is still open at this side (either half).
     pub(crate) fn stream_open(&self, id: u64) -> bool {
         self.session.open_streams().contains(&id)
+    }
+
+    /// (S4.32 S5) Whether no stream of this session is open at this side (either half).
+    pub(crate) fn session_streams_idle(&self) -> bool {
+        self.session.open_streams().is_empty()
     }
 
     /// This side's decode limits (a raw frame's header).

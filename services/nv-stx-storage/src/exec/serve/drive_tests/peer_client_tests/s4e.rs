@@ -240,7 +240,7 @@ struct Conn<'a> {
 }
 
 impl PeerConnector for Conn<'_> {
-    fn session(&mut self, n: NodeId) -> Result<&mut dyn PeerCall, CallError> {
+    fn session(&mut self, n: NodeId, _within_ms: u64) -> Result<&mut dyn PeerCall, CallError> {
         if self.dead.contains(n.as_bytes()) {
             return Err(CallError::Unreachable);
         }
@@ -279,7 +279,7 @@ fn piece_token(m: &PieceMint<'_>) -> Vec<u8> {
         &ReplicaWriteIssue {
             ctx: &c,
             commit_id: CommitId::from_bytes(COMMIT).unwrap(),
-            allocation: m.allocation,
+            allocation: nv_stx_auth::capability::ReplicaAllocation::Named(m.allocation),
             placement: PlacementGeneration::new(1).unwrap(),
             record_ids: &[m.record_id],
             target: ReplicaTarget {

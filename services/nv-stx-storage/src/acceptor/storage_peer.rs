@@ -685,7 +685,7 @@ fn serve_peer_frames<S: Wire>(
                 if let Some((stream, resp)) = peers.target.expire_stalled(&mut ready.session) {
                     tracing::warn!(
                         stream,
-                        "C4 stalled windowed stage released by the stall bound"
+                        "C4 stalled windowed stage or fetch released by the stall bound (or its REQUEST's budget)"
                     );
                     ready.out.push_back(Out::Response {
                         stream,
@@ -730,8 +730,8 @@ fn serve_peer_frames<S: Wire>(
                 let half_closed = h.flags() & END_STREAM != 0;
                 // SEAM-08 INV-RPC-16: (S4.32 S5) the peer's CANCEL, or its half-close of a stream, ends a windowed stage
                 // that stream opened at once, so its node-budget reservation is never held for a stream no window can
-                // follow on. A CANCEL is owed no answer; an EVENT's half-close is handled in `route_event`. (A fetch's
-                // CANCEL and stall release are S5's; a fetch is released at session end.)
+                // follow on. A CANCEL is owed no answer; an EVENT's half-close is handled in `route_event`. (S4.32 S5,
+                // #3910 M2) A fetch on that stream takes the same release, and the stall bound.
                 if !opened {
                     if h.frame_type() == FrameType::Cancel {
                         peers.target.cancel(&mut ready.session, id);
