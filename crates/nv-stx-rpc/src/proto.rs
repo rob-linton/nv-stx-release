@@ -350,7 +350,7 @@ pub struct Envelope {
     /// The request body.
     #[prost(
         oneof = "envelope::Body",
-        tags = "16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33"
+        tags = "16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34"
     )]
     pub body: Option<envelope::Body>,
 }
@@ -422,6 +422,9 @@ pub mod envelope {
         /// PEER 4 (S4.32 S2).
         #[prost(message, tag = "33")]
         StageStatus(super::peer::StageStatus),
+        /// PEER 2 (S4.32 S2f): return the stored encoded bytes of named records.
+        #[prost(message, tag = "34")]
+        FetchSource(super::peer::FetchSource),
     }
 
     impl core::fmt::Debug for Body {
@@ -459,6 +462,13 @@ pub mod envelope {
                 ),
                 Body::AbandonStage(b) => f.debug_tuple("AbandonStage").field(b).finish(),
                 Body::StageStatus(b) => f.debug_tuple("StageStatus").field(b).finish(),
+                Body::FetchSource(b) => write!(
+                    f,
+                    "FetchSource(purpose {}, {} records, capability {} bytes)",
+                    b.purpose,
+                    b.records.len(),
+                    b.capability.len()
+                ),
             }
         }
     }
@@ -479,7 +489,7 @@ pub struct ResponseEnvelope {
     /// The result body.
     #[prost(
         oneof = "response_envelope::Body",
-        tags = "16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32"
+        tags = "16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33"
     )]
     pub body: Option<response_envelope::Body>,
 }
@@ -543,6 +553,9 @@ pub mod response_envelope {
         /// PEER 1 windowed (S4.32 S2b): not terminal; the windows, then the `StageReceipt`, follow on the stream.
         #[prost(message, tag = "32")]
         StageAccepted(super::peer::StageAccepted),
+        /// PEER 2 (S4.32 S2f): not terminal; the windows, then the holder's `StreamEnd`, follow on the stream.
+        #[prost(message, tag = "33")]
+        FetchAccepted(super::peer::FetchAccepted),
     }
 
     impl core::fmt::Debug for Body {
@@ -572,6 +585,7 @@ pub mod response_envelope {
                     write!(f, "StageStatusAnswer({} stages)", b.stages.len())
                 }
                 Body::StageAccepted(b) => write!(f, "StageAccepted({} windows)", b.windows.len()),
+                Body::FetchAccepted(b) => write!(f, "FetchAccepted({} records)", b.records.len()),
             }
         }
     }

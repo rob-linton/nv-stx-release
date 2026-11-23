@@ -25,6 +25,16 @@
 //! share (mTLS), and no payload transport (the records ride inline under the declared compat profile). The C4
 //! capability key is the TLS exporter `EXPORTER-nv-stx-capability-v1` over both nonces, as on an lb mTLS session. The
 //! Ready session serves PEER only; every other service is `METHOD_UNSUPPORTED`.
+//!
+//! **EVENT routing (S4.32 S2f round 2, item 5; the SEAM-08 owner's).** A PEER answer is terminal (END_STREAM) except
+//! the two that open windows ([`crate::exec::peer_stage::opens_windows`]): a windowed stage's `StageAccepted` and a
+//! fetch's `FetchAccepted` are sent with the stream left open. A coordinator `EVENT` the session machine accepted (its
+//! stream open, its credit spent; an EVENT on a stream the session never opened ends the session in the machine) goes
+//! to the target with THIS session's state and its own stream id ([`PeerServe::event`]), which routes it to the
+//! fetch or windowed stage that stream opened, or refuses it touching nothing. Its credit goes back at once. The
+//! target's EVENTs and its terminal RESPONSE go out on that stream, in order, through one per-session queue that
+//! waits for event credit; a frame for a stream whose local half is already closed is dropped (logged), never sent.
+//! REQUESTs of every method take the path they took before; only the two non-terminal answers leave the stream open.
 #![cfg_attr(
     not(test),
     allow(
@@ -33,6 +43,7 @@
     )
 )]
 
+use std::collections::VecDeque;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -48,8 +59,9 @@ use nv_stx_rpc::exec::service;
 use nv_stx_rpc::features::{Feature, FeatureSet};
 use nv_stx_rpc::frame::{END_STREAM, FrameHeader, FrameType, HARD_MAX_FRAME_BODY};
 use nv_stx_rpc::hello::{self, LocalHello, ValidHello};
-use nv_stx_rpc::machine::{Action, GoAwayReason, Phase};
+use nv_stx_rpc::machine::{Action, GoAwayReason, LocalError, Phase};
 use nv_stx_rpc::proto;
+use nv_stx_rpc::proto::exec as px;
 use nv_stx_rpc::session::{Limits, Offer, Versions};
 use nv_stx_types::id::NodeId;
 use nv_stx_types::topology::ServiceRole;
@@ -63,7 +75,9 @@ use super::{
     Recv, Refusal, STORAGE_ROLE, Watch, Wire, answer_unsupported, hello_refusal, id_refusal,
     internal, role_mismatch, send_meta, verify_role_credentials,
 };
-use crate::exec::peer_stage::{PeerSession, PeerTarget, StageHost, StageStall};
+use crate::exec::peer_stage::{
+    PeerSession, PeerStep, PeerTarget, StageHost, StageStall, opens_windows,
+};
 
 /// This node's C4 target as the session thread calls it (one PEER request on its stream, its answer).
 pub(crate) trait PeerServe: Send + Sync {
@@ -73,6 +87,9 @@ pub(crate) trait PeerServe: Send + Sync {
         stream: u64,
         env: &proto::Envelope,
     ) -> proto::ResponseEnvelope;
+    /// S2f r2 (5): one coordinator `StreamEvent` on `stream` of `session` (the stream it arrived on, never one it
+    /// names), routed to the fetch or windowed stage that stream of this session opened.
+    fn event(&self, session: &mut PeerSession, stream: u64, ev: &px::StreamEvent) -> PeerStep;
     /// The session ended: a windowed stage it left in flight (S2b) is abandoned and its reservation freed, and
     /// (S5.6-3a-R1) its C4 peer budget charge is released at once, never twice (the session's drop then releases
     /// nothing).
@@ -104,6 +121,11 @@ impl<H: StageHost> PeerServe for BlockingTarget<H> {
         env: &proto::Envelope,
     ) -> proto::ResponseEnvelope {
         self.rt.block_on(self.target.serve_on(session, stream, env))
+    }
+
+    fn event(&self, session: &mut PeerSession, stream: u64, ev: &px::StreamEvent) -> PeerStep {
+        self.rt
+            .block_on(self.target.on_stream_event(session, stream, ev))
     }
 
     fn end(&self, session: &mut PeerSession) {
@@ -194,6 +216,24 @@ pub(super) struct ReadyPeer {
     session: PeerSession,
     /// (S4.32 S5) What ends the session on its own.
     watch: PeerWatch,
+    /// S2f r2 (5): the target's frames not yet sent, in order (an EVENT waits here for its stream's event credit).
+    /// Empty, and never allocated, on a session that runs no windowed operation.
+    out: VecDeque<Out>,
+}
+
+/// One frame the target asked to send on a C4 stream.
+enum Out {
+    /// An EVENT; `end` sends it with END_STREAM and closes our half.
+    Event {
+        stream: u64,
+        ev: Box<px::StreamEvent>,
+        end: bool,
+    },
+    /// A terminal RESPONSE (END_STREAM).
+    Response {
+        stream: u64,
+        resp: Box<proto::ResponseEnvelope>,
+    },
 }
 
 /// Why a Ready C4 session must end now.
@@ -608,7 +648,11 @@ pub(super) fn handshake_storage<S: Wire>(
         link: peer.link,
         stall: session.stall(),
     };
-    Some(ReadyPeer { session, watch })
+    Some(ReadyPeer {
+        session,
+        watch,
+        out: VecDeque::new(),
+    })
 }
 
 /// The Ready C4 session: PEER requests to the target, everything else `METHOD_UNSUPPORTED`.
@@ -634,15 +678,22 @@ fn serve_peer_frames<S: Wire>(
         match conn.recv_peer(stop, &ready.watch) {
             Recv::Closed => return,
             // SEAM-09 INV-TR-15: (S4.32 S5) the stall bound woke the loop: the stalled stage is aborted, abandoned and
-            // freed. Its typed answer is not sent: this arm sends every RESPONSE, `StageAccepted` included, with
-            // END_STREAM (`send_meta`), so the stage's stream is already ended on this side, and the coordinator's own
-            // slot deadline ends it there
+            // freed. (S2f r2 (5)) `StageAccepted` left its stream open, so its typed answer (`DEADLINE_EXCEEDED`) goes
+            // out on it through the session's queue, after any EVENT queued before it; a stream whose local half is
+            // already closed gets nothing (`flush`)
             Recv::Wake => {
-                if let Some((stream, _)) = peers.target.expire_stalled(&mut ready.session) {
+                if let Some((stream, resp)) = peers.target.expire_stalled(&mut ready.session) {
                     tracing::warn!(
                         stream,
                         "C4 stalled windowed stage released by the stall bound"
                     );
+                    ready.out.push_back(Out::Response {
+                        stream,
+                        resp: Box::new(resp),
+                    });
+                    if !flush(conn, ready) {
+                        return;
+                    }
                 }
             }
             Recv::Stop => {
@@ -657,6 +708,21 @@ fn serve_peer_frames<S: Wire>(
                     return;
                 }
                 let id = h.stream_id();
+                // S2f r2 (5): an EVENT the machine accepted goes to the operation its stream opened
+                if h.frame_type() == FrameType::Event {
+                    let ev = px::StreamEvent::decode(conn.body(n));
+                    conn.wipe(n);
+                    let end = h.flags() & END_STREAM != 0;
+                    if !route_event(conn, peers, ready, id, ev, end) {
+                        return;
+                    }
+                    // SEAM-08 INV-RPC-24: (S4.32 S5) an answer the event produced is never sent once either side's
+                    // admission ended or the peer left; the session closes with the typed error instead
+                    if conn.close_if_peer_ended(&ready.watch) || !flush(conn, ready) {
+                        return;
+                    }
+                    continue;
+                }
                 let opened = h.frame_type() == FrameType::Request
                     && conn.session.open_streams().contains(&id);
                 let env = opened.then(|| proto::Envelope::decode(conn.body(n)));
@@ -664,8 +730,8 @@ fn serve_peer_frames<S: Wire>(
                 let half_closed = h.flags() & END_STREAM != 0;
                 // SEAM-08 INV-RPC-16: (S4.32 S5) the peer's CANCEL, or its half-close of a stream, ends a windowed stage
                 // that stream opened at once, so its node-budget reservation is never held for a stream no window can
-                // follow on. (This arm does not route EVENTs yet, and its stage's stream is already ended on this side,
-                // so nothing more is sent.)
+                // follow on. A CANCEL is owed no answer; an EVENT's half-close is handled in `route_event`. (A fetch's
+                // CANCEL and stall release are S5's; a fetch is released at session end.)
                 if !opened {
                     if h.frame_type() == FrameType::Cancel {
                         peers.target.cancel(&mut ready.session, id);
@@ -674,7 +740,14 @@ fn serve_peer_frames<S: Wire>(
                     }
                 }
                 let answered = match env {
-                    None => continue,
+                    // SEAM-08 INV-RPC-16: (§3.12) a frame the machine accepted that is not a REQUEST (a STREAM_CREDIT
+                    // above all) may have returned the event credit a queued EVENT waits for, so the queue flushes here too
+                    None => {
+                        if !ready.out.is_empty() && !flush(conn, ready) {
+                            return;
+                        }
+                        continue;
+                    }
                     Some(Ok(env)) if env.service == service::PEER => {
                         let resp = peers.target.serve(&mut ready.session, id, &env);
                         // a REQUEST that half-closed its stream can carry no window: a windowed stage it opened is
@@ -692,14 +765,163 @@ fn serve_peer_frames<S: Wire>(
                         if conn.close_if_peer_ended(&ready.watch) {
                             return;
                         }
-                        send_meta(conn, id, &resp.encode_to_vec())
+                        if opens_windows(&resp) {
+                            // S2f r2 (5): StageAccepted / FetchAccepted leave the stream open for its windows
+                            send_open(conn, id, &resp)
+                        } else {
+                            send_meta(conn, id, &resp.encode_to_vec())
+                        }
                     }
                     Some(_) => answer_unsupported(conn, id),
                 };
                 if !answered {
                     return;
                 }
+                // a frame that returned event credit lets a waiting EVENT go
+                if !ready.out.is_empty() && !flush(conn, ready) {
+                    return;
+                }
             }
         }
     }
+}
+
+/// S2f r2 (5): one coordinator EVENT on stream `id` of this session to the target, its answer queued on the same
+/// stream. `false` when the session ended.
+fn route_event<S: Wire>(
+    conn: &mut Conn<S>,
+    peers: &StoragePeers,
+    ready: &mut ReadyPeer,
+    id: u64,
+    ev: Result<px::StreamEvent, prost::DecodeError>,
+    end: bool,
+) -> bool {
+    // SEAM-08 INV-RPC-16: (§3.12) the event is consumed, its credit goes back (none after the peer's END_STREAM: its
+    // half is closed)
+    if !end
+        && let Ok(a) = conn.session.grant_credit(id, 1)
+        && conn.exec(vec![a])
+    {
+        return false;
+    }
+    // an undecodable event is an empty one: the operation on its stream refuses it (and ends), any other touches
+    // nothing
+    let ev = ev.unwrap_or_else(|_| {
+        tracing::warn!(stream = id, "C4 EVENT refused: undecodable");
+        px::StreamEvent::default()
+    });
+    // SEAM-09 INV-TR-28: the event binds to this session's operation on the stream it arrived on, never one it names
+    match peers.target.event(&mut ready.session, id, &ev) {
+        PeerStep::Events {
+            events,
+            end: last_end,
+        } => {
+            let last = events.len();
+            for (i, ev) in events.into_iter().enumerate() {
+                ready.out.push_back(Out::Event {
+                    stream: id,
+                    ev: Box::new(ev),
+                    end: last_end && i + 1 == last,
+                });
+            }
+            // SEAM-08 INV-RPC-16: (S4.32 S5) the peer half-closed the stream with a window and no `StreamEnd`: no
+            // window can follow, so a windowed stage still in flight on it is released and answered as a short stream
+            // (the window events just queued for it belong to the released stage and are not sent)
+            if end && let Some(resp) = peers.target.half_close(&mut ready.session, id) {
+                ready
+                    .out
+                    .retain(|o| !matches!(o, Out::Event { stream, .. } if *stream == id));
+                ready.out.push_back(Out::Response {
+                    stream: id,
+                    resp: Box::new(resp),
+                });
+            }
+        }
+        PeerStep::Done(resp) => ready.out.push_back(Out::Response { stream: id, resp }),
+    }
+    true
+}
+
+/// Sends the queued frames in order until one waits for event credit. A frame for a stream whose local half is
+/// closed is dropped (logged), never sent. `false` when the session ended.
+fn flush<S: Wire>(conn: &mut Conn<S>, ready: &mut ReadyPeer) -> bool {
+    while let Some(next) = ready.out.front() {
+        let sent = match next {
+            Out::Event { stream, ev, end } => match conn.session.send_event(*stream) {
+                Ok(()) => send_event(conn, *stream, ev, *end),
+                // the coordinator returns credit as it reads: the loop flushes again after the next frame the machine
+                // accepts (a STREAM_CREDIT, an EVENT or a REQUEST)
+                Err(LocalError::NoCredit) => return true,
+                Err(_) => {
+                    tracing::warn!(
+                        stream = *stream,
+                        "C4 EVENT not sent: the stream's local half is closed"
+                    );
+                    true
+                }
+            },
+            Out::Response { stream, resp } => {
+                // our half closes with the terminal answer; a stream already closed here gets nothing
+                if conn.session.local_end(*stream).is_ok() {
+                    send_frame_on(conn, *stream, END_STREAM, &resp.encode_to_vec())
+                } else {
+                    tracing::warn!(
+                        stream = *stream,
+                        status = resp.status,
+                        "C4 EVENT refused on a stream whose local half is closed; nothing applied, no answer sent"
+                    );
+                    true
+                }
+            }
+        };
+        ready.out.pop_front();
+        if !sent {
+            return false;
+        }
+    }
+    true
+}
+
+/// One EVENT frame on `stream` (its credit already spent); with `end`, END_STREAM and our half closed.
+fn send_event<S: Wire>(conn: &mut Conn<S>, stream: u64, ev: &px::StreamEvent, end: bool) -> bool {
+    let body = ev.encode_to_vec();
+    let Ok(len) = u32::try_from(body.len()) else {
+        return false;
+    };
+    let flags = if end { END_STREAM } else { 0 };
+    let Ok(h) = FrameHeader::new(
+        FrameType::Event,
+        flags,
+        stream,
+        len,
+        conn.session.decode_limits(),
+    ) else {
+        return false;
+    };
+    if !conn.send_frame(&h, &body) {
+        return false;
+    }
+    !end || conn.session.local_end(stream).is_ok()
+}
+
+/// A RESPONSE frame on `stream` with `flags` (our half's state is the caller's).
+fn send_frame_on<S: Wire>(conn: &mut Conn<S>, stream: u64, flags: u16, body: &[u8]) -> bool {
+    let Ok(len) = u32::try_from(body.len()) else {
+        return false;
+    };
+    let Ok(h) = FrameHeader::new(
+        FrameType::Response,
+        flags,
+        stream,
+        len,
+        conn.session.decode_limits(),
+    ) else {
+        return false;
+    };
+    conn.send_frame(&h, body)
+}
+
+/// A non-terminal answer (`StageAccepted`, `FetchAccepted`): sent with the stream left open.
+fn send_open<S: Wire>(conn: &mut Conn<S>, stream: u64, resp: &proto::ResponseEnvelope) -> bool {
+    send_frame_on(conn, stream, 0, &resp.encode_to_vec())
 }
