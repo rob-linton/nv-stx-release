@@ -67,6 +67,18 @@
 //! is room (metric `console_evicted` per victim, no C1 record), chosen as the per-node bound chooses but across the
 //! whole console. Approved requests are never evicted. The same-key supersede is unchanged.
 //!
+//! The store's terminal authorizations have a bounded retention (S5.16, nv-stx3's retention ruling M1, 23 November
+//! 2026), so anonymous creates cannot grow it without bound: terminal means denied, expired, cancelled (superseded or
+//! evicted) or pending past its expiry, never approved or redeemed and never a live pending request. An admitted
+//! create prunes, in its own batch, every terminal record at least 24 hours past its expiry and, oldest first (by
+//! expiry, then ID), as many more as keep the console at most 4096 terminal records after its batch, at most 64 per
+//! create, so one create's work stays bounded and repeated creates converge to the ceiling. Each pruned record is one
+//! `0xC01C` `authorization_pruned` record (replayed at open, so a restart holds the same set), with no C1 record (the
+//! audit chain is never pruned) and one `tracing::info!` per create that prunes. A refused create prunes nothing. A
+//! pruned `dz` answers every lookup (get, approve, deny, redeem) as an unknown one does. With at most 1024 pending
+//! requests, the approved and redeemed ones (an administrator's or a grant's work) and 4096 terminal ones, the store's
+//! authorizations stay bounded.
+//!
 //! The counters are `0xC01B` `budget_counter` records in the console store, written in the admitted create's batch
 //! (fixed windows aligned to the Unix epoch), so they survive a restart and replicas share them (INV-CON-35).
 //!
@@ -77,7 +89,8 @@
 //! fewer to win the per-node eviction) can make the console-wide bound cancel pending requests, though it never refuses
 //! a create from another source, and each of its sources is held at 8 pending. The card's poll then answers 410
 //! `CON_AUTHORIZATION_EXPIRED`, as for a superseded request, and a same-key re-create is admitted again (subject to its
-//! source's budgets). Fixed windows admit up to twice a budget across a window boundary.
+//! source's budgets). The cancelled requests such a flood leaves are terminal and held only within the retention bound
+//! above. Fixed windows admit up to twice a budget across a window boundary.
 //!
 //! C1 audit (nv-stx3's rulings, 9 November 2026): a create the pre-auth budget admitted, an approve, a deny, a first
 //! redeem and a registered-device PATCH each write their `con.enrollment.requested` / `_approved` / `_denied` /
@@ -124,8 +137,8 @@ use super::{Answer, Console, actions, channel, entropy, grants};
 use crate::metrics::{BudgetEvent, PollAnswer};
 use crate::store::budget::BudgetKind;
 use crate::store::{
-    AuthState, DeviceAuthorization, Enrollment, EnrollmentGrant, GrantState, PendingDelegation,
-    ROLE_PDK, Rec, RegisteredDevice, TxnError, role_name,
+    AuthState, AuthorizationPruning, DeviceAuthorization, Enrollment, EnrollmentGrant, GrantState,
+    PendingDelegation, ROLE_PDK, Rec, RegisteredDevice, TxnError, role_name,
 };
 
 /// The ceremony's collection.
@@ -159,6 +172,13 @@ const CREATES_PER_SOURCE_HOUR: u32 = 60;
 const CREATES_PER_NODE_SOURCE_DAY: u32 = 20;
 /// `con.enrollment.key_conflict` records per (`node_id`, source key) per 10-minute window: the rest are metric-only.
 const KEY_CONFLICT_RECORDS_PER_WINDOW: u32 = 1;
+/// The create's bounded retention of terminal authorizations (S5.16, nv-stx3's retention ruling M1, 23 November 2026):
+/// a terminal record is pruned once this long past its expiry, ...
+const TERMINAL_RETENTION_MS: u64 = 86_400_000;
+/// ... the console keeps at most this many terminal records (the oldest go first) ...
+const TERMINAL_CEILING: usize = 4096;
+/// ... and one create prunes at most this many, so its cost stays bounded and repeated creates converge to the ceiling.
+const PRUNE_PER_CREATE: usize = 64;
 /// §3.4.6: three failed approvals expire the authorization.
 const MAX_FAILED_APPROVALS: u32 = 3;
 /// §3.4.6: the `slow_down` answer that expires the authorization.
@@ -838,6 +858,81 @@ fn pending_per_console(console: &Console) -> usize {
     PENDING_PER_CONSOLE
 }
 
+/// The retention's terminal ceiling and per-create prune bound: [`TERMINAL_CEILING`] and [`PRUNE_PER_CREATE`], or a
+/// test's smaller ones (0 reads the constant).
+fn retention_bounds(console: &Console) -> (usize, usize) {
+    let _ = console;
+    #[cfg(test)]
+    {
+        let ceiling = console
+            .terminal_ceiling_cap
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let cap = console
+            .prune_per_create_cap
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if ceiling != 0 || cap != 0 {
+            let or = |n: usize, d: usize| if n == 0 { d } else { n };
+            return (or(ceiling, TERMINAL_CEILING), or(cap, PRUNE_PER_CREATE));
+        }
+    }
+    (TERMINAL_CEILING, PRUNE_PER_CREATE)
+}
+
+/// The clock the retention TTL's age reads (Unix ms): the system clock, or a test's.
+fn retention_now(console: &Console, now: u64) -> u64 {
+    let _ = console;
+    #[cfg(test)]
+    {
+        let t = console
+            .retention_clock_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if t != 0 {
+            return t;
+        }
+    }
+    now
+}
+
+/// Whether `a` is terminal at `now` for the retention: denied, expired, cancelled (superseded or evicted), or pending
+/// past its expiry (it reads expired, [`live_state`]). Never an approved or a redeemed one (an approved one past its
+/// expiry included: it is not pruned until a route has written it expired).
+fn terminal(a: &DeviceAuthorization, now: u64) -> bool {
+    match a.state {
+        AuthState::Denied | AuthState::Expired | AuthState::Cancelled => true,
+        AuthState::Pending => now >= a.expires_unix_ms,
+        AuthState::Approved | AuthState::Redeemed => false,
+    }
+}
+
+/// The terminal authorizations a create prunes (S5.16 retention), oldest first by (`expires_unix_ms`, ID): every one
+/// at least [`TERMINAL_RETENTION_MS`] past its expiry at `aged_at`, and as many more as keep the terminal records at
+/// most `ceiling` after the batch, whose own `incoming` cancellations count; at most `cap` of them.
+fn prune_victims(
+    e: &Enrollment,
+    now: u64,
+    aged_at: u64,
+    incoming: usize,
+    ceiling: usize,
+    cap: usize,
+) -> Vec<&DeviceAuthorization> {
+    let mut held: Vec<&DeviceAuthorization> = e
+        .authorizations
+        .iter()
+        .filter(|a| terminal(a, now))
+        .collect();
+    held.sort_by(|x, y| {
+        (x.expires_unix_ms, x.id.as_str()).cmp(&(y.expires_unix_ms, y.id.as_str()))
+    });
+    // the records past the TTL are a prefix of that order
+    let aged = held
+        .iter()
+        .take_while(|a| aged_at >= a.expires_unix_ms.saturating_add(TERMINAL_RETENTION_MS))
+        .count();
+    let over = held.len().saturating_add(incoming).saturating_sub(ceiling);
+    held.truncate(aged.max(over).min(cap));
+    held
+}
+
 /// The eviction victim among `held` (pending requests that stay pending: one node's for the per-node bound, every one
 /// for the console-wide bound): the source key holding the most of them, on a tie the one whose oldest request is
 /// oldest; within it, its oldest request. The requests written before source keys were stored count together as one
@@ -966,6 +1061,8 @@ pub(crate) async fn create(body: &[u8], source: &[u8], console: &Arc<Console>) -
     let now = now_ms();
     let at = budget_now(console);
     let console_cap = pending_per_console(console);
+    let (terminal_ceiling, prune_cap) = retention_bounds(console);
+    let aged_at = retention_now(console, now);
     let source_hex = hex(source);
     let rec = DeviceAuthorization {
         id: dz.to_text(),
@@ -1185,6 +1282,20 @@ pub(crate) async fn create(body: &[u8], source: &[u8], console: &Arc<Console>) -
                 }));
                 console_evicted = console_evicted.saturating_add(1);
             }
+            // the bounded retention (S5.16 retention ruling M1): terminal records past the TTL, and the oldest over the
+            // ceiling (this batch's cancellations counted), are pruned in this batch, at most prune_cap of them. They
+            // are terminal before the batch, so none is one this batch cancels; no C1 record (the chain is not pruned)
+            let incoming = cancelled
+                .len()
+                .saturating_add(usize::try_from(console_evicted).unwrap_or(usize::MAX));
+            let pruned = prune_victims(e, now, aged_at, incoming, terminal_ceiling, prune_cap);
+            let pruned_count = u32::try_from(pruned.len()).unwrap_or(u32::MAX);
+            recs.extend(pruned.into_iter().map(|a| {
+                Rec::AuthorizationPruned(AuthorizationPruning {
+                    authorization: a.id.clone(),
+                    pruned_at_unix_ms: now,
+                })
+            }));
             // the admitted create's counters, in its batch
             for (kind, key) in [
                 (BudgetKind::SourceMinute, source_hex.as_str()),
@@ -1210,7 +1321,7 @@ pub(crate) async fn create(body: &[u8], source: &[u8], console: &Arc<Console>) -
                 super::audit::records(e, c.store.console_id_bytes(), now, &drafts)
                     .map_err(no_state)?,
             );
-            Ok((recs, Ok((node_evicted, console_evicted))))
+            Ok((recs, Ok((node_evicted, console_evicted, pruned_count))))
         })
     })
     .await;
@@ -1227,7 +1338,14 @@ pub(crate) async fn create(body: &[u8], source: &[u8], console: &Arc<Console>) -
         Answer::Problem(code, None)
     };
     match done {
-        Ok(Ok(Ok((node_evicted, console_evicted)))) => {
+        Ok(Ok(Ok((node_evicted, console_evicted, pruned)))) => {
+            if pruned > 0 {
+                tracing::info!(
+                    f.node_id = %node.to_text(),
+                    f.pruned = pruned,
+                    "console: the create pruned terminal device authorizations (bounded retention)"
+                );
+            }
             for _ in 0..node_evicted {
                 budget.count(BudgetEvent::NodeEvicted);
             }

@@ -69,6 +69,9 @@
 //!   key's hex, or a node ID and a source key's hex), the start of its fixed window and the count in that window, JSON
 //!   ([`BudgetCounter`]). A record of a later window replaces the key's earlier one, and every window that has ended
 //!   before the newest record's window began is dropped from memory, so the live set never grows past the live windows.
+//! - `0xC01C` `authorization_pruned` (append; S5.16, nv-stx3's retention ruling M1, 23 November 2026): removes the
+//!   `0xC003` authorization of one ID, a terminal one the create's bounded retention dropped ([`auth_prune`]), JSON.
+//!   No C1 record: the audit chain is never pruned.
 //!
 //! Interim: the payloads are a fixed binary layout (below) or JSON, not the deterministic CBOR §3.24 proposes; a
 //! batch is applied only once its `BATCH_END` frame is read; there are no snapshots or compaction; any torn, damaged, unknown or out-of-order frame fails
@@ -94,10 +97,12 @@ use nv_stx_types::generation::CredentialGeneration;
 use nv_stx_types::id::{ConsoleId, CredentialId, PrincipalId, RealmId};
 use nv_stx_types::principal::AuthorityScope;
 
+mod auth_prune;
 pub(crate) mod budget;
 mod cache_evict;
 mod enrollment;
 pub(crate) mod groups;
+pub(crate) use auth_prune::AuthorizationPruning;
 pub(crate) use cache_evict::{CacheEviction, canonical_digest_hex};
 pub(crate) mod import_op;
 pub(crate) mod sources;
@@ -166,6 +171,8 @@ pub(crate) const REC_IMPORT_OPERATION: u16 = 0xC015;
 pub(crate) const REC_PROFILE_DEPLOYMENT: u16 = 0xC01A;
 /// `budget_counter` (S5.16).
 pub(crate) const REC_BUDGET_COUNTER: u16 = 0xC01B;
+/// A pruned terminal device authorization (S5.16 retention; JSON payload): removes the `0xC003` record of its ID.
+pub(crate) const REC_AUTHORIZATION_PRUNED: u16 = 0xC01C;
 /// The only payload version slice 1 writes or reads.
 use enrollment::{PAYLOAD_C1, PAYLOAD_V1};
 /// The role byte of a production console (SEAM-23 `console_role` code 0; D329a-R2).
@@ -855,7 +862,8 @@ impl ConsoleStore {
                             | REC_PACKAGE_SOURCE
                             | REC_IMPORT_OPERATION
                             | REC_PROFILE_DEPLOYMENT
-                            | REC_BUDGET_COUNTER,
+                            | REC_BUDGET_COUNTER
+                            | REC_AUTHORIZATION_PRUNED,
                             true,
                         ) => enrollment.apply(
                             Rec::decode(f.record_type, f.payload_version, &f.payload)

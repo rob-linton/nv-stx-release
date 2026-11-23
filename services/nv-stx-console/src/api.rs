@@ -156,6 +156,16 @@ pub(crate) struct Console {
     /// without 1024 creates.
     #[cfg(test)]
     pub(crate) pending_per_console_cap: std::sync::atomic::AtomicUsize,
+    /// A test's console-wide ceiling of terminal authorizations and per-create prune bound for the create's retention
+    /// (0 reads the 4096 and 64 constants), so the pruning is testable without thousands of creates.
+    #[cfg(test)]
+    pub(crate) terminal_ceiling_cap: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pub(crate) prune_per_create_cap: std::sync::atomic::AtomicUsize,
+    /// A test's clock for the retention TTL's age only (Unix ms; 0 reads the system clock): what a terminal record's
+    /// expiry is compared with, never whether a record is terminal.
+    #[cfg(test)]
+    pub(crate) retention_clock_ms: std::sync::atomic::AtomicU64,
     /// A test's crash between an expiry's C1 record and its in-memory mark (the record is durable, the mark is not).
     #[cfg(test)]
     pub(crate) crash_after_expiry_record: std::sync::atomic::AtomicBool,
@@ -267,6 +277,12 @@ impl Console {
             budget_clock_ms: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             pending_per_console_cap: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            terminal_ceiling_cap: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            prune_per_create_cap: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            retention_clock_ms: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             crash_after_expiry_record: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
