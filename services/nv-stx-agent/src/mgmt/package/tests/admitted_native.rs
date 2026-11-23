@@ -357,7 +357,7 @@ fn cp012_a_pinned_ec_provider_renders_the_installed_library_and_follows_a_rollba
     assert!(ec(&shim_only).is_empty());
     assert!(
         ec(&ArtifactDigest([0x77; 32])).is_empty(),
-        "no kept manifest"
+        "never staged (adopted): no manifest, nothing rendered"
     );
     fs::write(r1.join("lib/libnv_stx_cp_012_ec.so"), b"tampered").unwrap();
     assert_eq!(
@@ -368,7 +368,7 @@ fn cp012_a_pinned_ec_provider_renders_the_installed_library_and_follows_a_rollba
 
 /// CP-012 PR 3 (condition 2, launch side). DENY: a storage release pinning a `cp-012-ec` that is not staged, whose
 /// service upgrade failed, or that is staged and upgraded but not on disk is refused (the launch is not sent), naming
-/// the pin. Without a packages store nothing is rendered (no pins can be read).
+/// the pin; so is a staged storage release whose kept manifest is gone (PR 3c, M1). Without a packages store nothing is rendered (no pins can be read).
 #[test]
 fn cp012_an_unresolved_pin_refuses() {
     let d = tmp("cp012-unresolved");
@@ -376,7 +376,37 @@ fn cp012_an_unresolved_pin_refuses() {
     let (absent, _) = ec_release("cp-012-ec-0.4.0", b"ec library v4 (never loaded)\n");
     stage_as(&d.0, &failed, Some(OperationState::Failed), 0x33);
     stage_as(&d.0, &absent, Some(OperationState::Succeeded), 0x34);
+    // CP-012 PR 3c (the XO's ruling on 3b's M1): a storage release a 0x8030 record names whose kept manifest is gone
+    let lost = ArtifactDigest([0x66; 32]);
+    {
+        let h = host(&d.0, card_facts());
+        let mut rec = record_of_ids(
+            &absent,
+            PackageUploadId::from_bytes([3; 16]).unwrap(),
+            PrincipalId::from_bytes([2; 16]).unwrap(),
+            1,
+        )
+        .unwrap();
+        rec.artifact = lost.0;
+        h.packages
+            .as_ref()
+            .unwrap()
+            .journal
+            .lock()
+            .unwrap()
+            .append_batch(&[(
+                nv_stx_config::staged_artifact::RECORD_TYPE,
+                nv_stx_config::staged_artifact::PAYLOAD_VERSION,
+                nv_stx_config::staged_artifact::encode(&rec).unwrap(),
+            )])
+            .unwrap();
+    }
     let (_h, mut w) = writer(&d.0);
+    let e = w.storage_agent_values(&lost).unwrap_err();
+    assert!(
+        e.contains("was staged but its kept manifest is missing"),
+        "{e}"
+    );
     let cases = [
         storage_pinning(&d.0, &[("cp-012-ec", &ArtifactDigest([0xab; 32]))]),
         storage_pinning(&d.0, &[("cp-012-ec", &failed.artifact_digest)]),
