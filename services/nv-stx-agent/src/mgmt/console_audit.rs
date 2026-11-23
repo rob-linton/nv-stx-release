@@ -15,7 +15,7 @@
 use aws_lc_rs::rand::SystemRandom;
 use nv_stx_telemetry::audit::kinds::{
     CON_BINDING_ACTIVATED, CON_BINDING_REAUTH_REQUESTED, CON_BINDING_REMOVED,
-    CON_BINDING_REQUESTED, CON_DELEGATION_UPDATED,
+    CON_BINDING_REQUESTED, CON_BINDING_REVOKED, CON_DELEGATION_UPDATED,
 };
 use nv_stx_telemetry::audit::proto::{
     self, AuditEvent, ConBindingActivated, ConBindingRemoved, ConBindingRequested,
@@ -469,6 +469,72 @@ pub(crate) fn unregistered_decoded(
 ) -> Result<DecodedAuditEvent, CoreAuditError> {
     let (_, _, bytes) = unregistered_record(node, occurred_unix_ns, r, peer, request_id)?;
     decode(&bytes).map_err(CoreAuditError::Codec)
+}
+
+/// `action` of a card's credential revocation: SEAM-17's MGT audit_code 13, `system.console_bindings.revoke` (the
+/// registry row of `POST /v1/system/console-bindings/{binding_id}/credentials/revoke`; the console's registered-device
+/// revoke carries the same code on its C1 stream, and the card's `con.binding.console_revoked` handler records the
+/// same operation, ended by the console).
+pub(crate) const ACTION_CONSOLE_BINDINGS_REVOKE: u32 = 13;
+
+/// Who moved the binding to `revoked` (SEAM-23 §3.6.2): the node administrator's local route, or the console through
+/// the card's one handler `con.binding.console_revoked`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RevokedBy {
+    /// The local revoke route, by node-root `peer` for request `request_id`.
+    Local {
+        peer: crate::devmode::Peer,
+        request_id: [u8; 16],
+    },
+    /// `con.binding.console_revoked`: no request; the system agent is the actor.
+    Console,
+}
+
+/// The J1 `con.binding.revoked` (0x000B0005, node and console streams; SEAM-23 §3.6.2, §3.25) event of a revocation of
+/// `binding_id`: action 13, the binding as the target, and no details (the kind defines none). The local route's actor
+/// is node-root (SEAM-17 OD-MGT-13: only uid 0 on `agent.mgmt.local` reaches it) with its request ID as field 12; the
+/// console-initiated handler's is the system agent.
+pub(crate) fn revoked_event(
+    event_id: [u8; 16],
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    binding_id: [u8; 16],
+    by: RevokedBy,
+) -> AuditEvent {
+    let mut ev = system_event(
+        event_id,
+        node,
+        occurred_unix_ns,
+        CON_BINDING_REVOKED,
+        binding_id,
+        None,
+    );
+    ev.action = ACTION_CONSOLE_BINDINGS_REVOKE;
+    if let RevokedBy::Local { peer, request_id } = by {
+        ev.actor = Some(proto::Actor {
+            actor: Some(ActorForm::NodeRoot(proto::NodeRootActor {
+                uid: 0,
+                gid: peer.gid,
+                pid: peer.pid,
+                ..Default::default()
+            })),
+        });
+        ev.request_id = request_id.to_vec();
+    }
+    ev
+}
+
+/// The journal record of a revocation of `binding_id` by `by`, under a fresh event ID.
+///
+/// # Errors
+/// [`CoreAuditError`].
+pub(crate) fn revoked_record(
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    binding_id: [u8; 16],
+    by: RevokedBy,
+) -> Result<(u16, u16, Vec<u8>), CoreAuditError> {
+    to_record(|id| revoked_event(id, node, occurred_unix_ns, binding_id, by))
 }
 
 /// `action` of the card's storage-fault relay record: the console's `dev.sessions.faults.create` (91) for an arm and

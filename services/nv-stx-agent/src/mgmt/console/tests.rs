@@ -1790,6 +1790,10 @@ mod reauth;
 /// WP-D1-01 S2.1: the card-local unregister, node-root on agent.mgmt.local only, each DENY paired with an ALLOW.
 mod unbind;
 
+/// S5.16 task 5: the card-local credential revoke (console offline) and the console-revocation handler, each DENY paired
+/// with an ALLOW.
+mod revoke;
+
 /// S5.5 slice 2 (Q4): DENY: a credential of another MK key epoch (an MK rotation) or unreadable floors dial nothing.
 /// ALLOW: the credential at the floors' key epoch dials.
 #[test]

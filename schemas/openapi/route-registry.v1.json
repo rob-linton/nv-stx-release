@@ -1548,6 +1548,31 @@
       }
     },
     {
+      "operation": "system.console_bindings.revoke",
+      "method": "POST",
+      "path_template": "/v1/system/console-bindings/{binding_id}/credentials/revoke",
+      "authorities": ["node"],
+      "class": { "kind": "local_only" },
+      "action": { "fixed": "mgmt:system.console_bindings.revoke" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-P14",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 13,
+      "response_schema": "ConsoleBindingView",
+      "openapi": {
+        "summary": "Revoke credential (SEAM-17 §3.17.2, SEAM-23 §3.6.2; S5.16 task 5): node-root on agent.mgmt.local moves an active binding to revoked with revoked_credential_floor (key 21) at its current credential_generation, in one teardown-class batch with its J1 con.binding.revoked record (action 13), then sends con.binding.released (reason revoked) if connected and ends the channel. Works with the console offline. A revoked binding whose floor is below its credential_generation has the floor raised to it (the defence edge); one already at it is a no-op with nothing journalled. Answers the binding's view. An unknown or malformed binding ID is the concealed 404; a pending, transferring or removed binding is 409",
+        "success": { "status": 200, "description": "The revoked binding" },
+        "problems": [400, 403, 404, 409, 500, 503]
+      }
+    },
+    {
       "operation": "system.plugin_packages.uploads.create",
       "method": "POST",
       "path_template": "/v1/system/plugin-packages/uploads",
