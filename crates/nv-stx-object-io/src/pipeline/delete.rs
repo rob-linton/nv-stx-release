@@ -532,7 +532,7 @@ async fn attempt_key<T: GuardedTxn + Send>(
             == nv_stx_metadata::records::policy_state::Versioning::Unversioned as i32
     {
         *stage = "delete_mark";
-        match acc.as_deref_mut() {
+        match acc {
             None => {
                 mark_unstamped(txn, req.bucket, stamp.mark_window_ms()).await?;
             }
