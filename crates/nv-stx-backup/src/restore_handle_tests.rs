@@ -213,6 +213,21 @@ fn t43c_deny_expired_handle() {
 }
 
 #[test]
+fn t43c_deny_expiry_inside_the_uncertainty_window() {
+    // SEAM-13 owner (23 Nov 2026): lower < expires_at < upper is refused, the handle may have expired; the lock token's
+    // lower-bound rule (INV-LK-35) would still accept it
+    let ring = Ring::one_active(7);
+    let h = sealed(&ring);
+    let e = i64::try_from(EXPIRES).unwrap();
+    for t in [at(e - 10, e + 5), at(e - 1, e + 1), at(e - 1000, e + 1000)] {
+        assert_eq!(
+            open(&ring, &h, &here(), Some(&t)),
+            Err(RestoreHandleInvalid)
+        );
+    }
+}
+
+#[test]
 fn t43c_deny_untrusted_time() {
     let ring = Ring::one_active(7);
     let h = sealed(&ring);

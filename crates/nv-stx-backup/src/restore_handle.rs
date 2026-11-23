@@ -248,6 +248,8 @@ pub fn open<R: HandleKeyRing + ?Sized>(
         return Err(refuse("bucket"));
     }
     let expires = i64::try_from(h.expires_at_ms.get()).map_err(|_| refuse("expiry range"))?;
+    // A restore handle is a bearer authority and fails closed: valid only while the qualified UPPER bound is before
+    // expiry (SEAM-13 owner, 23 Nov 2026); INV-LK-35's lower bound answers whether a lease may still be held, not this
     if now.possibly_reached(UnixMillis::from_millis(expires)) {
         return Err(refuse("expired"));
     }
