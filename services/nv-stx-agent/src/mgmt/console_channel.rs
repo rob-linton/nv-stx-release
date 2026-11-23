@@ -1844,6 +1844,9 @@ mod tests {
         assert_eq!(retry_after_failure_s(1_000, 2_000), 2_000);
 
         let d = std::env::temp_dir().join(format!("nvstx-renew-due-{}", std::process::id()));
+        // a fresh journal: an earlier process of the same pid left this directory and its `<dir>.audit` sibling
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(crate::journal::store::audit_dir_of(&d));
         let _ = std::fs::create_dir_all(&d);
         let store = crate::journal::store::Store::open_settled(&d, [0x42; 16]).unwrap();
         let j: Arc<Mutex<dyn crate::bootstrap_store::Journal>> = Arc::new(Mutex::new(store));
