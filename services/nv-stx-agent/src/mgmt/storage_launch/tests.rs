@@ -178,10 +178,18 @@ impl HelperPort for StubHelper {
 }
 
 /// The stub systemd: what it answers for the storage unit's `ActiveState` (`None`: it cannot say).
+thread_local! {
+    /// Whether the stub passwd file holds the role's unit account (q192 G3): true unless a test clears it.
+    static ACCOUNT: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
 struct StubUnits(Mutex<Option<bool>>);
 impl crate::mgmt::kms_launch::UnitState for StubUnits {
     fn active(&self, _: &str) -> Option<bool> {
         *self.0.lock().unwrap()
+    }
+    fn account_installed(&self, _: ServiceRole) -> bool {
+        ACCOUNT.with(std::cell::Cell::get)
     }
 }
 
@@ -2298,4 +2306,36 @@ fn p2_xo_b_an_apply_without_a_storage_entry_relaunches_nothing() {
     assert_eq!(unit_ops(&p.requests()[before..]), [UnitOp::Restart]);
     assert_eq!(p.current().0, 2);
     assert_eq!(p.relaunched().len(), 1);
+}
+
+/// q192 G3: the storage account is read at each use, never latched at the agent's start. DENY: on a card with no
+/// storage account (the agent started before any storage release was installed), the start reconciles and launches
+/// nothing, and an admission is refused with nothing journalled or queued. ALLOW: once the account exists (the install
+/// of a first storage release created it), the same launcher, in the same process, admits and launches storage.
+#[test]
+fn g3_a_storage_account_created_after_the_start_is_admitted_without_an_agent_restart() {
+    use ActivationState::{Activating, Active};
+    let c = card(Err("no link".into()));
+    *c.units.0.lock().unwrap() = Some(false);
+    let launcher = Arc::new(c.launcher);
+    ACCOUNT.with(|a| a.set(false));
+    assert!(matches!(
+        launcher.run_at_start(None, Duration::from_secs(3600)),
+        AtStart::NotAdmitted(_)
+    ));
+    assert!(matches!(launcher.admit(A), Activated::Refused(_)));
+    assert!(c.helper.seen.lock().unwrap().is_empty());
+    assert!(records(&c.journal).is_empty());
+    assert!(!c.scc.holds_launch());
+    ACCOUNT.with(|a| a.set(true));
+    assert_eq!(launcher.admit(A), Activated::Active(Launched::Held));
+    assert_eq!(
+        records(&c.journal),
+        [(2, srec(Activating, A, 1)), (3, srec(Active, A, 1))]
+    );
+    assert_eq!(
+        launches(&c.helper.seen.lock().unwrap()),
+        [(UnitOp::Restart, 3, A)]
+    );
+    assert!(c.scc.holds_launch());
 }
