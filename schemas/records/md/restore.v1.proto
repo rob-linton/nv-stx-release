@@ -84,6 +84,11 @@ message RestoreRecord {
   // the reservation is released. A reader that finds it empty on a Staging-or-later restore looks the reservation up by
   // its anchor (the restore_id) and never assumes there is none.
   bytes reservation_id = 30;
+  // S4.18 T4-3f (V7; no schema_version bump): the verified manifest's inventory.stored_bytes, written with the plan
+  // (Planned) and never changed: the estimate the Validated -> Staging start reserves. Present exactly when a plan was
+  // recorded; an explicit 0 is a plan whose inventory lists no records (check_plan refuses records and stored bytes
+  // that disagree). Absent on a record written before this field: its start is refused, never reserves 0.
+  optional uint64 reserve_estimate = 31;
 }
 
 // RestoreHead v1 (0x0350): the namespace's one open restore.

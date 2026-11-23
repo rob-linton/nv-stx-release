@@ -15,7 +15,7 @@
 
 use super::*;
 use crate::restore_quota::{Released, RestoreTrueUp, release};
-use nv_stx_errors::{NvStxError, adm, md};
+use nv_stx_errors::{NvStxError, adm, bak, md};
 use nv_stx_metadata::authority::{QuotaReservationKey, QuotaScope, UsageCounterShardKey};
 use nv_stx_metadata::records::quota::{
     QuotaReservation, RESERVATION_KIND_RESTORE, RESERVATION_STATE_RESERVED, ReservationEntry,
@@ -118,9 +118,9 @@ fn granted_staging_beside(
     others: u64,
     estimate: u64,
 ) -> (Mem, MetadataScope) {
-    let (mem, s) = validated_restore(R);
+    let (mem, s) = validated_restore_with(R, Some(estimate));
     grant(&mem, &s, allowance, committed, others);
-    started_with(&mem, &s, R, 3, &reserve(estimate), &Mutex::new(Vec::new())).unwrap();
+    started_with(&mem, &s, R, 3, &reserve(), &Mutex::new(Vec::new())).unwrap();
     (mem, s)
 }
 
@@ -177,11 +177,11 @@ fn release_now(mem: &Mem, s: &MetadataScope) -> Result<Released, MdError> {
 
 #[test]
 fn t43e_deny_start_over_quota_writes_nothing() {
-    let (mem, s) = validated_restore(R);
+    let (mem, s) = validated_restore_with(R, Some(150));
     grant(&mem, &s, 100, 0, 0);
     let before = mem.snapshot();
     // SEAM-21 INV-ADM-01: DENY: 150 asked of a 100 grant: refused, nothing written (no reservation, no Staging)
-    let e = started_with(&mem, &s, R, 3, &reserve(150), &Mutex::new(Vec::new())).unwrap_err();
+    let e = started_with(&mem, &s, R, 3, &reserve(), &Mutex::new(Vec::new())).unwrap_err();
     assert_eq!(e.code(), adm::ADM_QUOTA_EXCEEDED);
     assert_eq!(mem.snapshot(), before);
     assert_eq!(
@@ -189,10 +189,10 @@ fn t43e_deny_start_over_quota_writes_nothing() {
         RestoreRecordState::Validated
     );
     // and 60 beside 50 committed of 100 likewise
-    let (mem, s) = validated_restore(R);
+    let (mem, s) = validated_restore_with(R, Some(60));
     grant(&mem, &s, 100, 50, 0);
     let before = mem.snapshot();
-    let e = started_with(&mem, &s, R, 3, &reserve(60), &Mutex::new(Vec::new())).unwrap_err();
+    let e = started_with(&mem, &s, R, 3, &reserve(), &Mutex::new(Vec::new())).unwrap_err();
     assert_eq!(e.code(), adm::ADM_QUOTA_EXCEEDED);
     assert_eq!(mem.snapshot(), before);
 }
@@ -225,12 +225,11 @@ fn t43e_allow_start_reserves_once_and_replay_or_resume_debit_nothing() {
     );
     // SEAM-21 INV-ADM-09: a replayed start (the same key) answers and debits nothing
     let before = mem.snapshot();
-    let again = started_with(&mem, &s, R, 3, &reserve(60), &Mutex::new(Vec::new())).unwrap();
+    let again = started_with(&mem, &s, R, 3, &reserve(), &Mutex::new(Vec::new())).unwrap();
     assert!(again.replayed);
     assert_eq!(mem.snapshot(), before);
     // a resume (a new key, g -> 2) keeps the one reservation, debits nothing more, even with another fresh ID
     let other = crate::restore_quota::RestoreReserve {
-        estimate: 60,
         reservation: ReservationId::from_bytes([0x5F; 16]).unwrap(),
     };
     let w = started_with(&mem, &s, R, 5, &other, &Mutex::new(Vec::new())).unwrap();
@@ -240,11 +239,55 @@ fn t43e_allow_start_reserves_once_and_replay_or_resume_debit_nothing() {
     assert_eq!(record_of(&mem, &s, R).unwrap().reservation_id, RES.to_vec());
 }
 
+/// S4.18 T4-3f ALLOW: the start reserves exactly the plan's recorded estimate (field 31), whatever the caller passes
+/// (it passes only an ID); an explicit 0 (a plan whose inventory lists no records) starts and reserves nothing.
+#[test]
+fn t43f_start_reserves_the_record_estimate() {
+    for (estimate, rows, reserved) in [(60, 1, 60), (100, 1, 100), (0, 0, 0)] {
+        let (mem, s) = validated_restore_with(R, Some(estimate));
+        grant(&mem, &s, 100, 0, 0);
+        // SEAM-21 INV-ADM-01: the amount is the record's estimate, pinned exactly
+        let w = started_with(&mem, &s, R, 3, &reserve(), &Mutex::new(Vec::new())).unwrap();
+        assert_eq!(w.state, RestoreRecordState::Staging, "{estimate}");
+        assert_eq!(reservations(&mem), rows, "{estimate}");
+        assert_eq!(counter(&mem, &s), (0, reserved), "{estimate}");
+        if rows == 1 {
+            assert_eq!(held(&mem, &s).unwrap().entries[0].amount, estimate);
+        }
+        assert_eq!(
+            record_of(&mem, &s, R).unwrap().reserve_estimate,
+            Some(estimate),
+            "the start keeps the plan's estimate"
+        );
+    }
+}
+
+/// S4.18 T4-3f DENY (nv-stx2's Q-2 condition): a validated record written before field 31 carries no estimate; its
+/// start is refused with `BAK_SCHEMA_UNSUPPORTED` and writes nothing (never a reservation of 0), with or without a grant.
+#[test]
+fn t43f_start_refuses_an_old_shape_record() {
+    for granted in [true, false] {
+        let (mem, s) = validated_restore_with(R, None);
+        if granted {
+            grant(&mem, &s, 100, 0, 0);
+        }
+        let before = mem.snapshot();
+        let e = started_with(&mem, &s, R, 3, &reserve(), &Mutex::new(Vec::new())).unwrap_err();
+        assert_eq!(e.code(), bak::BAK_SCHEMA_UNSUPPORTED, "granted {granted}");
+        assert_eq!(mem.snapshot(), before, "granted {granted}");
+        assert_eq!(reservations(&mem), 0);
+        assert_eq!(
+            record_of(&mem, &s, R).unwrap().state(),
+            RestoreRecordState::Validated
+        );
+    }
+}
+
 #[test]
 fn t43e_allow_no_max_grant_writes_nothing() {
-    let (mem, s) = validated_restore(R);
+    let (mem, s) = validated_restore_with(R, Some(60));
     // OD-ADM-03: no namespace shard (no Max grant): the start writes no reservation and no shard, field 30 empty
-    started_with(&mem, &s, R, 3, &reserve(60), &Mutex::new(Vec::new())).unwrap();
+    started_with(&mem, &s, R, 3, &reserve(), &Mutex::new(Vec::new())).unwrap();
     assert_eq!(reservations(&mem), 0);
     assert_eq!(mem.count_rows(DomainClass::Namespace, 0x61), 0);
     let r = record_of(&mem, &s, R).unwrap();
@@ -311,7 +354,7 @@ fn t43e_release_on_a_staging_failure() {
 
 #[test]
 fn t43e_backstop_releases_an_absent_or_terminal_restores_reservation() {
-    let (mem, s) = validated_restore(R);
+    let (mem, s) = validated_restore_with(R, Some(60));
     grant(&mem, &s, 100, 0, 50);
     // restore 0xEE is absent; 0xEF is Failed
     leaked(&mem, &s, [0x71; 16], 0xEE, 30);
@@ -324,7 +367,7 @@ fn t43e_backstop_releases_an_absent_or_terminal_restores_reservation() {
     leaked(&mem, &s, [0x72; 16], 0xEF, 20);
     assert_eq!(reservations(&mem), 2);
     // SEAM-21 INV-ADM-09: the start releases both (50) before it takes its own 60
-    started_with(&mem, &s, R, 3, &reserve(60), &Mutex::new(Vec::new())).unwrap();
+    started_with(&mem, &s, R, 3, &reserve(), &Mutex::new(Vec::new())).unwrap();
     assert_eq!(reservations(&mem), 1);
     assert!(held(&mem, &s).is_some());
     assert_eq!(counter(&mem, &s), (0, 60));
@@ -334,7 +377,7 @@ fn t43e_backstop_releases_an_absent_or_terminal_restores_reservation() {
 /// releasing transaction), and one start releases at most 16; the next start releases the rest.
 #[test]
 fn t43e_backstop_keeps_a_live_restores_reservation_and_stops_at_16() {
-    let (mem, s) = validated_restore(R);
+    let (mem, s) = validated_restore_with(R, Some(0));
     // a live (Staging) restore 0xE1 holding 10, and 17 leaked reservations of absent restores, 1 byte each
     plant(
         &mem,
@@ -353,7 +396,7 @@ fn t43e_backstop_keeps_a_live_restores_reservation_and_stops_at_16() {
     grant(&mem, &s, 100, 0, 27);
     assert_eq!(reservations(&mem), 18);
     // SEAM-21 INV-ADM-09: 16 released, the 17th and the live restore's kept
-    started_with(&mem, &s, R, 3, &reserve(0), &Mutex::new(Vec::new())).unwrap();
+    started_with(&mem, &s, R, 3, &reserve(), &Mutex::new(Vec::new())).unwrap();
     assert_eq!(reservations(&mem), 2);
     assert!(
         mem.get::<QuotaReservation>(&s, &res_key([0x70; 16]))
@@ -361,7 +404,7 @@ fn t43e_backstop_keeps_a_live_restores_reservation_and_stops_at_16() {
     );
     assert_eq!(counter(&mem, &s), (0, 11));
     // a resume (the next start) releases the last leaked one; the live restore keeps its 10
-    started_with(&mem, &s, R, 4, &reserve(0), &Mutex::new(Vec::new())).unwrap();
+    started_with(&mem, &s, R, 4, &reserve(), &Mutex::new(Vec::new())).unwrap();
     assert_eq!(reservations(&mem), 1);
     assert_eq!(counter(&mem, &s), (0, 10));
 }

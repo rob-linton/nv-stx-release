@@ -50,6 +50,7 @@ fn planned() -> RestoreRecord {
         discard_pending: false,
         restored_levels: Vec::new(),
         reservation_id: Vec::new(),
+        reserve_estimate: None,
     }
 }
 
@@ -798,4 +799,57 @@ fn t43e_reservation_id_rules_refused() {
     for (what, r) in cases {
         assert!(encode_body(&r).is_err(), "{what}");
     }
+}
+
+/// S4.18 T4-3f ALLOW: field 31 round-trips with the plan on every planned state, an explicit 0 (a plan whose inventory
+/// lists no records) stays present, and a body written before field 31 decodes as absent (its start is refused).
+#[test]
+fn t43f_reserve_estimate_stored() {
+    let with = |e: u64, r: RestoreRecord| RestoreRecord {
+        reserve_estimate: Some(e),
+        ..r
+    };
+    round_trip(&with(4096, planned()));
+    round_trip(&with(
+        4096,
+        RestoreRecord {
+            state: RestoreRecordState::Validated as i32,
+            ..planned()
+        },
+    ));
+    round_trip(&with(60, staging_with(0)));
+    round_trip(&with(60, staged_with(1)));
+    round_trip(&with(60, verified_with(vec![level(1, 5, 1)])));
+    // an explicit 0 is kept present, distinct from absent (the empty restore vs the old shape)
+    let zero = with(0, planned());
+    round_trip(&zero);
+    let mut body = Vec::new();
+    zero.encode_body(&mut body).unwrap();
+    assert_eq!(
+        RestoreRecord::decode_body(&body, RESTORE_SCHEMA_VERSION)
+            .unwrap()
+            .reserve_estimate,
+        Some(0)
+    );
+    // a v1 body with no field 31 decodes as absent: the field is additive
+    let mut old = Vec::new();
+    planned().encode_body(&mut old).unwrap();
+    assert!(!old.windows(2).any(|w| w == [0xF8, 0x01]), "no tag 31");
+    assert_eq!(
+        RestoreRecord::decode_body(&old, RESTORE_SCHEMA_VERSION)
+            .unwrap()
+            .reserve_estimate,
+        None
+    );
+}
+
+/// S4.18 T4-3f DENY: field 31 on a record that recorded no plan (a planning failure) is refused.
+#[test]
+fn t43f_reserve_estimate_without_a_plan_refused() {
+    let r = RestoreRecord {
+        reserve_estimate: Some(0),
+        ..failed()
+    };
+    assert!(encode_body(&r).is_err());
+    assert!(encode_body(&failed()).is_ok());
 }
