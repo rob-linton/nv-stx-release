@@ -822,7 +822,7 @@ fn interval_bytes(i: &IntervalRef) -> Vec<u8> {
 }
 
 /// The UTC civil year of `ms` since the epoch (proleptic Gregorian; Hinnant's `civil_from_days`).
-fn utc_year(ms: i64) -> i64 {
+pub(super) fn utc_year(ms: i64) -> i64 {
     let z = ms.div_euclid(86_400_000) + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;

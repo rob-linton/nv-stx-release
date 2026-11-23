@@ -19,6 +19,8 @@
 //!   model rates them ([`model::invoice::draft`]); the draft is inserted if absent. A same-key replay (storage found
 //!   the actor's record) answers the invoice that commit wrote, read back.
 //! - **Get** (200). The invoice by key; one of another tenant or namespace, or none, is the concealed not-found.
+//!   (S4.20 P4a) A finalized invoice's answer adds `amount_due` and `payment_status`, derived on the read from its
+//!   credit notes and payment records ([`super::document_route::settlement_of`], the same bounded scan and cap).
 //! - **Finalize** (200, synchronous: SEAM-25's 202 with an operation is a MINOR of this slice). The body is `{}`;
 //!   `If-Match` is the invoice revision. The invoice, the tenant's number counter (BillingSystem 0x1F kind 1, key
 //!   `tenant ‖ "INV"`), and the draft's inputs again (precondition 7) are read; storage's trusted time of the first
@@ -93,7 +95,7 @@ const FAMILY_USAGE: u8 = 0x16;
 const FAMILY_STATUS: u8 = 0x17;
 const FAMILY_GAP: u8 = 0x1A;
 const FAMILY_INVOICE: u8 = 0x1C;
-const FAMILY_SYSTEM: u8 = 0x1F;
+pub(super) const FAMILY_SYSTEM: u8 = 0x1F;
 
 /// Whether `operation` is one of the invoice routes.
 #[must_use]
@@ -154,8 +156,8 @@ fn sha256(b: &[u8]) -> [u8; 32] {
 
 // ---- answers ------------------------------------------------------------------------------------------------------
 
-/// Why the route stopped with nothing answered.
-enum Stop {
+/// Why the route stopped with nothing answered (shared with the [`super::document_route`]s).
+pub(super) enum Stop {
     /// This problem.
     Code(ErrorCode),
     /// This problem with this detail.
@@ -177,7 +179,7 @@ fn refuse(code: ErrorCode, id: &[u8; 16]) -> DispatchResponse {
 }
 
 /// A stored row CP-023 cannot read fails the call (INV-BIL-04), with one ERROR naming why.
-fn broken(reason: &'static str) -> Stop {
+pub(super) fn broken(reason: &'static str) -> Stop {
     tracing::error!(
         reason,
         "cp-023: invoice route: a stored row does not decode; refused"
@@ -217,6 +219,11 @@ struct View {
     labels: LabelsView,
     #[serde(skip_serializing_if = "Option::is_none")]
     finalization: Option<FinalizationView>,
+    /// (S4.20 P4a) The get of a finalized invoice only: derived on read, never stored (SEAM-25 INV-BIL-14).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    amount_due: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    payment_status: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -335,6 +342,8 @@ fn view(inv: &Invoice, namespace: &[u8; 16]) -> Result<View, Stop> {
             },
             inputs_digest: hex(&f.inputs_digest),
         }),
+        amount_due: None,
+        payment_status: None,
     })
 }
 
@@ -362,17 +371,17 @@ fn answered(
 type StatusRow = (IntervalStatus, [u8; 32]);
 
 /// A stored invoice: its model and its row revision.
-struct Stored {
-    invoice: Invoice,
-    revision: u64,
+pub(super) struct Stored {
+    pub(super) invoice: Invoice,
+    pub(super) revision: u64,
 }
 
-/// One route dispatch (module docs).
-struct Run<'a> {
-    request: &'a DispatchRequest,
+/// One route dispatch (module docs; shared with the [`super::document_route`]s).
+pub(super) struct Run<'a> {
+    pub(super) request: &'a DispatchRequest,
     forward: &'a dyn MetadataForward,
-    tenant: [u8; 16],
-    namespace: [u8; 16],
+    pub(super) tenant: [u8; 16],
+    pub(super) namespace: [u8; 16],
 }
 
 impl Run<'_> {
@@ -410,7 +419,11 @@ impl Run<'_> {
     }
 
     /// A point read of `family`'s key `suffixes` (after `header ‖ family`).
-    fn read_keys(&self, family: u8, suffixes: Vec<String>) -> Result<RecordsReadAnswer, Stop> {
+    pub(super) fn read_keys(
+        &self,
+        family: u8,
+        suffixes: Vec<String>,
+    ) -> Result<RecordsReadAnswer, Stop> {
         let limit = u32::try_from(suffixes.len()).map_err(|_| Stop::Code(err::ERR_INTERNAL))?;
         let a = self.read(&RecordsRead {
             family,
@@ -426,7 +439,7 @@ impl Run<'_> {
         Ok(a)
     }
 
-    fn read_prefix(
+    pub(super) fn read_prefix(
         &self,
         family: u8,
         prefix: &[u8],
@@ -442,7 +455,7 @@ impl Run<'_> {
         })
     }
 
-    fn commit(&self, writes: Vec<RecordWrite>) -> Result<CommitAnswer, Stop> {
+    pub(super) fn commit(&self, writes: Vec<RecordWrite>) -> Result<CommitAnswer, Stop> {
         let body = serde_json::to_vec(&RecordsCommit { writes, ack: None })
             .map_err(|_| Stop::Code(err::ERR_INTERNAL))?;
         let a = self.call(OPERATION_RECORDS_COMMIT, body)?;
@@ -450,7 +463,7 @@ impl Run<'_> {
     }
 
     /// `header ‖ family` under the tenant (or, for a system family, the system) and the whole key of `build`'s suffix.
-    fn key(
+    pub(super) fn key(
         &self,
         scope: AdminScope,
         family: u8,
@@ -485,7 +498,10 @@ impl Run<'_> {
 
     /// The invoice `id`, its row revision and the read's trusted time; `None` when there is none in this tenant and
     /// namespace (another tenant's or namespace's is never told apart from none).
-    fn invoice(&self, id: &[u8; 16]) -> Result<(Option<Stored>, Option<ConsumerReadTime>), Stop> {
+    pub(super) fn invoice(
+        &self,
+        id: &[u8; 16],
+    ) -> Result<(Option<Stored>, Option<ConsumerReadTime>), Stop> {
         let (header, whole) = self.invoice_key(id)?;
         let a = self.read_keys(
             FAMILY_INVOICE,
@@ -803,7 +819,8 @@ impl Run<'_> {
 }
 
 /// The whole SEAM-03 value of `body` under `key`, owned as the key's (a tenant key: the tenant; a system key: nobody).
-fn write(
+/// (S4.20 P4a) The one `RecordWrite` constructor of the billing routes: the document routes write through it too.
+pub(super) fn write(
     key: &[u8],
     schema_id: u16,
     body: &[u8],
@@ -851,7 +868,7 @@ fn starts_of(period: BillingPeriod) -> Result<Vec<i64>, Stop> {
 }
 
 /// Whether a commit's refusal is `MD_CONFLICT` (a lost race: retry).
-fn conflict(r: &DispatchResponse) -> bool {
+pub(super) fn conflict(r: &DispatchResponse) -> bool {
     serde_json::from_slice::<serde_json::Value>(&r.body)
         .ok()
         .and_then(|v| v.get("detail_code")?.as_str().map(|s| s == "MD_CONFLICT"))
@@ -859,15 +876,15 @@ fn conflict(r: &DispatchResponse) -> bool {
 }
 
 /// The commit answer's `AuditRef` bytes.
-fn audit_bytes(a: &CommitAnswer) -> Result<Vec<u8>, Stop> {
+pub(super) fn audit_bytes(a: &CommitAnswer) -> Result<Vec<u8>, Stop> {
     a.audit_ref
         .as_deref()
         .and_then(unhex)
         .ok_or_else(|| broken("a commit answer with no audit reference"))
 }
 
-/// The replayed invoice's ID a commit answer names.
-fn replayed_id(a: &CommitAnswer) -> Result<Option<[u8; 16]>, Stop> {
+/// The replayed invoice's (or document's) ID a commit answer names.
+pub(super) fn replayed_id(a: &CommitAnswer) -> Result<Option<[u8; 16]>, Stop> {
     a.replayed_resource
         .as_deref()
         .map(|r| {
@@ -883,8 +900,16 @@ fn replayed_id(a: &CommitAnswer) -> Result<Option<[u8; 16]>, Stop> {
 /// The route's answer for `request` over `forward` (module docs).
 #[must_use]
 pub fn route(request: &DispatchRequest, forward: &dyn MetadataForward) -> DispatchResponse {
+    respond(request, answer(request, forward))
+}
+
+/// The dispatch's response of `result` (shared with the [`super::document_route`]s).
+pub(super) fn respond(
+    request: &DispatchRequest,
+    result: Result<DispatchResponse, Stop>,
+) -> DispatchResponse {
     let id = <[u8; 16]>::try_from(request.request_id.as_slice()).unwrap_or([0; 16]);
-    match answer(request, forward) {
+    match result {
         Ok(r) | Err(Stop::Answer(r)) => r,
         Err(Stop::Code(code)) => refuse(code, &id),
         Err(Stop::Detailed(code, detail)) => dispatch::problem_response_detailed(code, &id, detail)
@@ -907,7 +932,7 @@ struct DraftBody {
 struct FinalizeBody {}
 
 /// A canonical decimal of epoch milliseconds (the registry's pattern).
-fn decimal_ms(s: &str) -> Option<i64> {
+pub(super) fn decimal_ms(s: &str) -> Option<i64> {
     let canonical = !s.is_empty()
         && s.len() <= 16
         && s.bytes().all(|c| c.is_ascii_digit())
@@ -919,6 +944,21 @@ fn answer(
     request: &DispatchRequest,
     forward: &dyn MetadataForward,
 ) -> Result<DispatchResponse, Stop> {
+    let run = run_of(request, forward)?;
+    match request.operation.as_str() {
+        CREATE_OPERATION => create(&run),
+        GET_OPERATION => get(&run),
+        FINALIZE_OPERATION => finalize(&run),
+        _ => Err(Stop::Code(err::ERR_FEATURE_PLANNED)),
+    }
+}
+
+/// The dispatch's [`Run`] once its chain and principal pass (module docs, "Who" and "Target"; shared with the
+/// [`super::document_route`]s).
+pub(super) fn run_of<'a>(
+    request: &'a DispatchRequest,
+    forward: &'a dyn MetadataForward,
+) -> Result<Run<'a>, Stop> {
     // the chain is exactly [tenant, namespace] (records.read's and records.commit's ROUTE origin)
     let Some((tenant, Some(namespace))) = limits::target_of(&request.target_chain, true) else {
         return Err(Stop::Code(err::ERR_MALFORMED_MESSAGE));
@@ -939,18 +979,12 @@ fn answer(
             err::ERR_CONCEALED_NOT_FOUND
         }));
     }
-    let run = Run {
+    Ok(Run {
         request,
         forward,
         tenant,
         namespace,
-    };
-    match request.operation.as_str() {
-        CREATE_OPERATION => create(&run),
-        GET_OPERATION => get(&run),
-        FINALIZE_OPERATION => finalize(&run),
-        _ => Err(Stop::Code(err::ERR_FEATURE_PLANNED)),
-    }
+    })
 }
 
 /// The path's `{invoice_id}` (field 6): an ID that does not parse is the concealed not-found.
@@ -1028,7 +1062,21 @@ fn get(run: &Run<'_>) -> Result<DispatchResponse, Stop> {
     let id = invoice_param(run.request)?;
     let (stored, _) = run.invoice(&id)?;
     let stored = stored.ok_or(Stop::Code(err::ERR_CONCEALED_NOT_FOUND))?;
-    answered(&stored, &run.namespace, 200, Vec::new())
+    if stored.invoice.state != InvoiceState::Finalized {
+        return answered(&stored, &run.namespace, 200, Vec::new());
+    }
+    // SEAM-25 INV-BIL-14: (S4.20 P4a) a finalized invoice's amount due and payment status, derived on this read from
+    // its credit notes and payment records (the bounded scan), never stored; a draft shows neither
+    let (due, status) = super::document_route::settlement_of(run, &stored.invoice)?;
+    let mut v = view(&stored.invoice, &run.namespace)?;
+    v.amount_due = Some(due);
+    v.payment_status = Some(status);
+    Ok(DispatchResponse {
+        status: 200,
+        body: serde_json::to_vec(&v).map_err(|_| Stop::Code(err::ERR_INTERNAL))?,
+        etag_revision: Some(stored.invoice.revision),
+        audit_ref: Vec::new(),
+    })
 }
 
 fn finalize(run: &Run<'_>) -> Result<DispatchResponse, Stop> {
@@ -1126,7 +1174,7 @@ fn finalize(run: &Run<'_>) -> Result<DispatchResponse, Stop> {
     Err(last.map_or(Stop::Code(md_conflict()), Stop::Answer))
 }
 
-fn md_conflict() -> ErrorCode {
+pub(super) fn md_conflict() -> ErrorCode {
     nv_stx_errors::md::MD_CONFLICT
 }
 

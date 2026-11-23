@@ -125,6 +125,11 @@ PENDING = [dict(domain="namespace", tag=0xE7, name="ObjectGroup",
                 tuple=["invoice_id:id128"], alt=[], shape="plain", optional=False),
            dict(domain="administrative", tag=0x1F, name="BillingSystem",
                 tuple=["kind:u8", "key:esc"], alt=[], shape="plain", optional=False),
+           # S4.20 P4a: CP-023's BillingDocument (tenant scope; credit notes doc_kind 2 and payment records doc_kind 3),
+           # written only by its management ROUTE, insert-only; tuple from schemas/records/bil/families.v1.toml; the
+           # §3.4.6 row follows in the daily docs PR
+           dict(domain="administrative", tag=0x1E, name="BillingDocument",
+                tuple=["doc_kind:u8", "doc_id:id128"], alt=[], shape="plain", optional=False),
            # S4.2-D (the XO's and nv-stx7's SEAM-14 rulings of 18 November 2026, SEAM-03 approval): the cluster's one
            # system-home root record (tuple none); tag cleared against main and every origin branch (18 November
            # 2026); the §3.4.6 row follows in the daily docs PR
@@ -176,6 +181,8 @@ PENDING_BODIES = {
     # S4.20 P3 prerequisite: the Invoice and BillingSystem bodies
     ("administrative", 0x1C): [(0x1908, 1, "Invoice", "schemas/records/bil/invoice.v1.proto")],
     ("administrative", 0x1F): [(0x1909, 1, "BillingSystem", "schemas/records/bil/billing-system.v1.proto")],
+    # S4.20 P4a: the BillingDocument body (credit notes and payment records)
+    ("administrative", 0x1E): [(0x190A, 1, "BillingDocument", "schemas/records/bil/billing-document.v1.proto")],
     # S85 (the SEAM-03 owner nv-stx5's ruling of 19 November 2026): one plugin binding's private state key, SEAM-16
     # §3.12.4; 0x034A is HeldKeyMarker's, the next free is 0x034C
     ("namespace", 0x85): [(0x034B, 1, "BindingStateValue", "binding-state.v1.proto")],
@@ -187,8 +194,8 @@ PENDING_BODIES = {
     ("namespace", 0xC1): [(0x0201, 1, "BucketEncryptionProfile", "crates/nv-stx-types/src/profile/bucket.rs")],
 }
 # The administrative families whose pending bodies carry SEAM-25's high byte 0x19 (S4.20 P1b-1, P2-2, P2-5), and nothing
-# else may.
-BILLING_BODIES = (0x14, 0x15, 0x16, 0x17, 0x18, 0x1A, 0x1B, 0x1C, 0x1F)
+# else may (S4.20 P3 prerequisite 0x1C, 0x1F; S4.20 P4a 0x1E).
+BILLING_BODIES = (0x14, 0x15, 0x16, 0x17, 0x18, 0x1A, 0x1B, 0x1C, 0x1E, 0x1F)
 # Rows whose §3.4.4 cell describes the tuple in prose (no backticked components): the tuple, reviewed by hand. The
 # ReadLease row (#1140) is the leased record's family byte followed by that record's own key remainder, which the
 # read-lease shape validates as that family's key.
@@ -277,10 +284,11 @@ def rows(exact=True):
     # GapRecord 0x1A (S4.20 P1b-1); 155 with the pending administrative IntervalStatus 0x17 and LevelCarry 0x18 (S4.20
     # P2-2); 156 with the pending administrative UsageCorrection 0x1B (S4.20 P2-5); 157 with the pending administrative
     # NamespaceNameIndex 0x2E (S3.6 slice 1b); 158 with the pending namespace SecurityDomainRegistration 0xC3
-    # (S4.10b2-1); 160 with the pending administrative Invoice 0x1C and BillingSystem 0x1F (S4.20 P3 prerequisite).
+    # (S4.10b2-1); 160 with the pending administrative Invoice 0x1C and BillingSystem 0x1F (S4.20 P3 prerequisite);
+    # 161 with the pending administrative BillingDocument 0x1E (S4.20 P4a).
     # --check-lead lets the document lead: more rows there than in the code is not an error.
     if exact:
-        assert len(out) == 160, f"expected 160 families, found {len(out)}"
+        assert len(out) == 161, f"expected 161 families, found {len(out)}"
     return out
 
 

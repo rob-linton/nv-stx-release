@@ -1120,6 +1120,30 @@ impl Flat {
                     f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
                     f.t(&format!("{p}development"), x.development);
                 }
+                Some(Details::BilCreditNoteIssued(x)) => {
+                    let p = f.m("details.bil_credit_note_issued");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}namespace_id"), &x.namespace_id);
+                    f.b(&format!("{p}credit_note_id"), &x.credit_note_id);
+                    f.b(&format!("{p}invoice_id"), &x.invoice_id);
+                    f.s(&format!("{p}number"), &x.number);
+                    f.u(&format!("{p}seq"), x.seq);
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                }
+                Some(Details::BilPaymentRecorded(x)) => {
+                    let p = f.m("details.bil_payment_recorded");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}namespace_id"), &x.namespace_id);
+                    f.b(&format!("{p}payment_record_id"), &x.payment_record_id);
+                    f.b(&format!("{p}invoice_id"), &x.invoice_id);
+                    f.u(&format!("{p}payment_kind"), u64::from(x.payment_kind));
+                    f.b(&format!("{p}reverses"), &x.reverses);
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                }
                 Some(Details::MgtDevFault(x)) => {
                     let p = f.m("details.mgt_dev_fault");
                     if let Some(c) = &x.common {

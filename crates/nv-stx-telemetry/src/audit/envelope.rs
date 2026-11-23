@@ -389,6 +389,8 @@ const DETAILS: Shape = Shape {
         (kinds::MGT_RECOVERY_RECONCILED, &LEAF),
         (kinds::BIL_INVOICE_DRAFTED, &MGT_MEMBER),
         (kinds::BIL_INVOICE_FINALIZED, &MGT_MEMBER),
+        (kinds::BIL_CREDIT_NOTE_ISSUED, &MGT_MEMBER),
+        (kinds::BIL_PAYMENT_RECORDED, &MGT_MEMBER),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
         (kinds::CON_BINDING_REMOVED, &LEAF),
@@ -559,6 +561,8 @@ fn member_number(d: &Details) -> u32 {
         Details::MgtRecoveryReconciled(_) => kinds::MGT_RECOVERY_RECONCILED,
         Details::BilInvoiceDrafted(_) => kinds::BIL_INVOICE_DRAFTED,
         Details::BilInvoiceFinalized(_) => kinds::BIL_INVOICE_FINALIZED,
+        Details::BilCreditNoteIssued(_) => kinds::BIL_CREDIT_NOTE_ISSUED,
+        Details::BilPaymentRecorded(_) => kinds::BIL_PAYMENT_RECORDED,
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
         Details::ConBindingRemoved(_) => kinds::CON_BINDING_REMOVED,
@@ -2052,6 +2056,37 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             )?;
             ensure(m.seq >= 1, "details.seq")?;
             ensure(m.inputs_digest.len() == 32, "details.inputs_digest")?;
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
+        Details::BilCreditNoteIssued(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-25 INV-BIL-35: (S4.20 P4a) the namespace, the credit note and the credited invoice by their 16-byte
+            // IDs, the gap-free number and its sequence and the request key's 8-byte fingerprint only; never an
+            // amount, a line, a reason text or the key
+            ensure(id16(&m.namespace_id), "details.namespace_id")?;
+            ensure(id16(&m.credit_note_id), "details.credit_note_id")?;
+            ensure(id16(&m.invoice_id), "details.invoice_id")?;
+            ensure(
+                !m.number.is_empty() && m.number.len() <= 64,
+                "details.number",
+            )?;
+            ensure(m.seq >= 1, "details.seq")?;
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
+        Details::BilPaymentRecorded(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-25 INV-BIL-35: (S4.20 P4a) the namespace, the payment record and the invoice by their 16-byte IDs,
+            // the payment kind (1..=4), the reversed record's 16-byte ID exactly when the kind is a reversal (4), and
+            // the request key's 8-byte fingerprint only; never an amount, the external reference or the key
+            ensure(id16(&m.namespace_id), "details.namespace_id")?;
+            ensure(id16(&m.payment_record_id), "details.payment_record_id")?;
+            ensure(id16(&m.invoice_id), "details.invoice_id")?;
+            ensure((1..=4).contains(&m.payment_kind), "details.payment_kind")?;
+            if m.payment_kind == 4 {
+                ensure(id16(&m.reverses), "details.reverses")?;
+            } else {
+                ensure(m.reverses.is_empty(), "details.reverses")?;
+            }
             ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
         }
         Details::MgtAccountCreated(m) | Details::MgtAccountDisabled(m) => {
