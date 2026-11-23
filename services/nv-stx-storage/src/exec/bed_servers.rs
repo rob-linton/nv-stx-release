@@ -38,6 +38,26 @@ pub(crate) fn peer_pool(node: &NodeId) -> [u8; 16] {
     super::copier::target_chosen_pool(node)
 }
 
+/// The W1 view's target of a bound bed with (`true`) or without peers. OD-TOP-21 (a): replica3-server1 above one
+/// member, local-dev alone.
+pub(crate) const fn target(has_peers: bool) -> ProtectionPolicyId {
+    if has_peers {
+        ProtectionPolicyId::Replica3Server1
+    } else {
+        ProtectionPolicyId::LocalDev
+    }
+}
+
+/// The cross-server target the start-up protection line names (nv-stx7 MINOR, 24 Nov 2026): the W1 view's [`target`]
+/// when this node's server is bound (`server_bound`), else `"none"` (case U: no W1 view, every PUT node-local).
+pub(crate) const fn cross_server_target(server_bound: bool, has_peers: bool) -> &'static str {
+    if server_bound {
+        target(has_peers).as_str()
+    } else {
+        "none"
+    }
+}
+
 /// The bed's server binding and the facts a W1 view reads from it (module doc).
 pub(crate) struct BedServers {
     own: NodeId,
@@ -149,12 +169,7 @@ impl W1Source for BedServers {
             eligible,
             coordinator: self.own,
             voters,
-            // OD-TOP-21 (a): replica3-server1 above one member, local-dev alone
-            target: if self.peers.is_empty() {
-                ProtectionPolicyId::LocalDev
-            } else {
-                ProtectionPolicyId::Replica3Server1
-            },
+            target: target(!self.peers.is_empty()),
             default_layout: DefaultLayout::default(),
         })
     }
