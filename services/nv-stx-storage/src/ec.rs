@@ -109,6 +109,8 @@ pub(crate) fn parse_layout(
             "needs drive_writers = true (each fragment is written on its pool's own writer threads)",
         );
     }
+    // S4.32 S4e: the node-local rule. A cross-server stripe (a bound cluster of at least 3 servers under an effective
+    // EC layout) is placed by `exec::ec::cluster_pieces`, which no node's own pool count bounds
     if pool_roots < usize::from(n) {
         return Err("needs at least k + m pool roots (each fragment on its own pool)");
     }
@@ -222,6 +224,69 @@ pub(crate) fn setup(
         coder,
         replicas: Arc::new(UnreadPdReplicas),
     }))
+}
+
+/// S4.32 DESIGN §3.2 (plan-check M3): `protection.ec_gate_open`, a compiled constant, false until the gate PR (slice
+/// S7g) flips it. While it is false no cluster layout is EC: no CP-012 is loaded for it and no start is refused for a
+/// missing `[ec_provider]` ([`cluster_coder_at_start`]).
+pub(crate) const EC_GATE_OPEN: bool = false;
+
+/// S4.32 S4e: whether the cluster's effective layout is EC: the EC gate open AND an EC value of
+/// `protection.default_layout` (`ec4p2` or `ec4p2-from6`). `replica3`, or any value with the gate closed, is not.
+pub(crate) const fn cluster_layout_is_ec(
+    default_layout: nv_stx_topology::layout::DefaultLayout,
+    gate_open: bool,
+) -> bool {
+    use nv_stx_topology::layout::DefaultLayout;
+    gate_open
+        && matches!(
+            default_layout,
+            DefaultLayout::Ec4p2 | DefaultLayout::Ec4p2From6
+        )
+}
+
+/// S4.32 S4e (design §5 row S4e): the cluster layout's parity coder at start. CP-012 is loaded only when the effective
+/// layout is EC (`cluster_ec`, [`cluster_layout_is_ec`]): otherwise nothing is loaded and nothing is refused, whatever
+/// `[ec_provider]` says (absent, or naming a library that would not load). With it, the node-local layout's coder is
+/// reused when `ec_layout` loaded one (one load per process), else [`installed_coder`] loads it from `provider`.
+/// (S4.12's `ec_layout` keeps its own rule in [`at_start`], unchanged: SEAM-04 owner ruling 4(b), a node that holds
+/// or reads EC members keeps its decoder.)
+///
+/// # Errors
+/// The refusal's text (a configuration error, exit 78): an effective EC layout with no `[ec_provider]`, a library the
+/// loader refuses, or a coder of another scheme.
+pub(crate) fn cluster_coder_at_start(
+    cluster_ec: bool,
+    node_local: Option<&EcSetup>,
+    provider: Option<&EcProviderConfig>,
+) -> Result<Option<Arc<dyn ParityCoder>>, String> {
+    if !cluster_ec {
+        return Ok(None);
+    }
+    if let Some(s) = node_local {
+        return Ok(Some(Arc::clone(&s.coder)));
+    }
+    let Some(p) = provider else {
+        return Err(format!(
+            "`protection.default_layout` is erasure coded and the EC gate is open, but no parity coder is installed: \
+             the core links no erasure-coding provider, so set `[{EC_PROVIDER_KEY}]` (the CP-012 library and its \
+             sha256)"
+        ));
+    };
+    let coder = installed_coder(p)?;
+    // SEAM-04 INV-PF-04: only the registered scheme is ever written under its code
+    if coder.scheme()
+        != (
+            CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL,
+            CODING_MATRIX_VERSION_1,
+        )
+    {
+        return Err(format!(
+            "`[{EC_PROVIDER_KEY}]`: the cluster layout's parity coder computes scheme {:?}, not 0x8001 v1",
+            coder.scheme()
+        ));
+    }
+    Ok(Some(coder))
 }
 
 /// S4.32 S5 (XO ruling, 22 November 2026: a run reads the protection from the product rather than declaring it): the
