@@ -215,9 +215,12 @@ fn repository(op: &EcdsaKeyPair, rows: &[usize]) -> (HashMap<String, Vec<u8>>, [
     (objects, digest)
 }
 
-/// A `cp019-token-root` ring of `(key_id, secret byte, state, not_after_ms)` members.
+/// One ring member: `(key_id, secret, state, not_after_ms)`.
+type Member = (u32, &'static Zeroizing<[u8; 32]>, RingKeyState, u64);
+
+/// A `cp019-token-root` ring of [`Member`]s.
 struct TestRing {
-    members: Mutex<Vec<(u32, &'static Zeroizing<[u8; 32]>, RingKeyState, u64)>>,
+    members: Mutex<Vec<Member>>,
     active: Mutex<Option<u32>>,
 }
 
