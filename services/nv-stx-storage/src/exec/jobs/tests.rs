@@ -424,6 +424,63 @@ fn s39_a_cancelled_bindings_stale_lease_is_fenced_at_checkpoint_and_output() {
     fenced_code(block_on(w.check_lease(&mem, &s, &lease)));
 }
 
+/// S3.9 (CT-EXT-38; the pilot review's HIGH): a job recorded with no binding (a `job.requested` job enqueued before
+/// its binding was read) is bound at its claim, in the claim's transaction, to the binding its delivery runs under: the
+/// lease and the record carry generation 1 before any worker step. DENY: once the binding is cancelled, the stale
+/// worker's checkpoint and `check_lease` (its `finish_output`'s check) are refused `MD_LEASE_FENCED` with nothing
+/// written. ALLOW: on the live binding both pass; a job that already names a binding keeps it at a later claim.
+#[test]
+fn s39_a_requested_job_with_no_binding_is_bound_at_its_claim_and_fenced_by_a_cancel() {
+    use nv_stx_metadata::records::plugin_binding::{DesiredState, DisableMode};
+    static NOW: AtomicU64 = AtomicU64::new(12_600_000);
+    fn now() -> u64 {
+        NOW.load(Ordering::SeqCst)
+    }
+    let (mem, c) = (Mem::default(), ctx());
+    let s = scope(&c);
+    let w = Jobs::with_holder(A, now);
+    let j = block_on(w.enqueue(&mem, &s, bucket(), input())).unwrap();
+    assert!(job(&mem, &s, j).binding_id.is_empty(), "enqueued with none");
+    let lease = block_on(w.claim_bound(&mem, &s, bucket(), j, Some(([0xBD; 16], 1))))
+        .unwrap()
+        .bound_in(bucket());
+    let r = job(&mem, &s, j);
+    assert_eq!(
+        (r.binding_id.as_slice(), r.binding_generation),
+        (&[0xBD; 16][..], 1)
+    );
+    assert_eq!(lease.binding_generation, 1);
+    block_on(w.heartbeat(&mem, &s, bucket(), &lease)).unwrap();
+    // ALLOW: the live binding
+    set_binding(&mem, &s, 1, DesiredState::Enabled, DisableMode::Unspecified);
+    block_on(w.checkpoint(&mem, &s, bucket(), &lease, b"live")).unwrap();
+    block_on(w.check_lease(&mem, &s, &lease)).unwrap();
+    // DENY: the cancel committed
+    set_binding(&mem, &s, 2, DesiredState::Disabled, DisableMode::Cancel);
+    let before = job(&mem, &s, j);
+    fenced_code(block_on(w.checkpoint(&mem, &s, bucket(), &lease, b"stale")));
+    fenced_code(block_on(w.check_lease(&mem, &s, &lease)));
+    assert_eq!(
+        job(&mem, &s, j),
+        before,
+        "the fenced checkpoint wrote nothing"
+    );
+    // a job that names a binding keeps it: a takeover claim offering another never rewrites fields 20/21
+    let (mem, c) = (Mem::default(), ctx());
+    let s = scope(&c);
+    let bound = JobInput {
+        binding: Some(([0xBD; 16], 3)),
+        ..input()
+    };
+    let j = block_on(w.enqueue(&mem, &s, bucket(), bound)).unwrap();
+    block_on(w.claim_bound(&mem, &s, bucket(), j, Some(([0xEE; 16], 9)))).unwrap();
+    let r = job(&mem, &s, j);
+    assert_eq!(
+        (r.binding_id.as_slice(), r.binding_generation),
+        (&[0xBD; 16][..], 3)
+    );
+}
+
 /// Slice 5 (XO Q3, owed since slice 1): DENY a hostile heartbeat flood. A worker heartbeating a running job in a tight
 /// loop gets answers from reads of the durable record: the coordinator writes the job at most once per `RENEW_MIN_MS`,
 /// and a worker whose lease moved on is still refused inside that window. ALLOW: the worker's 15 s cadence renews

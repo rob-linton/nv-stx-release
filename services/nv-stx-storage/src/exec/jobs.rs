@@ -323,9 +323,32 @@ impl Jobs {
         bucket: BucketId,
         job: JobId,
     ) -> Result<Lease, NvStxError> {
+        self.claim_bound(md, scope, bucket, job, None).await
+    }
+
+    /// [`Self::claim`], and (S3.9, CT-EXT-38) a job whose record names no binding (Job field 20 empty: a requested job
+    /// enqueued with none, or one recorded before S3.9) is bound to `binding` `(id, generation >= 1)` in the claim's own
+    /// transaction, before the lease exists, so its publications, checkpoints and output calls recheck that binding's
+    /// generation. A job that already names a binding keeps it (a later generation is [`Self::rebind`]'s).
+    pub(crate) async fn claim_bound<M: MetadataAuthority>(
+        &self,
+        md: &M,
+        scope: &MetadataScope,
+        bucket: BucketId,
+        job: JobId,
+        binding: Option<([u8; 16], u64)>,
+    ) -> Result<Lease, NvStxError> {
         let holder = self.holder;
         let j = self
             .step(md, scope, bucket, job, None, |b, now| {
+                // SEAM-16 INV-EXT-33: (S3.9) the fence a cancel's generation bump moves past, recorded with the claim
+                if let Some((id, g)) = binding
+                    && b.binding_id.is_empty()
+                    && g >= 1
+                {
+                    b.binding_id = id.to_vec();
+                    b.binding_generation = g;
+                }
                 let state = b.job_state();
                 let claimable = match state {
                     Some(JobState::Queued) => true,

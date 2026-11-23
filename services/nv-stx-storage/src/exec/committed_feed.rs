@@ -1992,7 +1992,11 @@ impl CommittedFeed {
             code,
         };
         let at = (spans::now_unix_ns(), Instant::now());
-        let lease = match jobs.claim(md, scope, bucket, job).await {
+        // SEAM-16 INV-EXT-33: (S3.9, CT-EXT-38) a job recorded with no binding (a requested job enqueued before its
+        // binding was read, or before S3.9) is bound to the binding this delivery runs under in the claim's own
+        // transaction, before any worker holds its lease, so every job that can reach a publication carries fields 20/21
+        let binding = ev.binding.as_deref().map(|b| (b.binding, b.generation));
+        let lease = match jobs.claim_bound(md, scope, bucket, job, binding).await {
             Ok(l) => {
                 self.lease_step(ev, &l, at, true, feed("lease", None));
                 // SEAM-16 INV-EXT-33: (S3.9, CT-EXT-38) the lease of a job under a binding checks that binding's
@@ -2161,7 +2165,10 @@ impl CommittedFeed {
             return false;
         };
         let input = JobInput {
-            binding: None,
+            // SEAM-16 INV-EXT-33: (S3.9, CT-EXT-38) a requested job records the binding and generation its page read
+            // (Job fields 20/21) as a committed job does, so a cancel fences it; one enqueued with none is bound at
+            // its claim (`Jobs::claim_bound`)
+            binding: ev.binding.as_deref().map(|b| (b.binding, b.generation)),
             hook: self.kind.hook,
             partition,
             order,

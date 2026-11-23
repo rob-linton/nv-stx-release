@@ -3298,6 +3298,8 @@ mod derived_output {
         /// (S4.23 t5 slice 2) The extension each proposal was published as (`derived::job_extension`, as
         /// `DerivedSink::publish` decides it), or its refusal.
         exts: Mutex<Vec<Result<crate::exec::derived::ExtensionRef, PublishFailure>>>,
+        /// (S3.9) The code of each publication the real SEAM-05 publication refused.
+        refused: Mutex<Vec<nv_stx_errors::ErrorCode>>,
     }
 
     /// The sink's own extension: a bed's (its release, its real uid, no binding).
@@ -3366,7 +3368,9 @@ mod derived_output {
                 ext.release_digest,
                 || 5_000,
                 None,
-            );
+            )
+            // as `DerivedSink::publish` (S3.9, CT-EXT-38): the binding's generation is rechecked in the publication
+            .with_binding_bucket(p.bucket);
             let req = PublishRequest {
                 retention: RetentionJudgement::InTransaction(None),
                 inline: ready.inline(),
@@ -3384,7 +3388,10 @@ mod derived_output {
                     etag: String::new(),
                     replayed: false,
                 }),
-                Err(e) => Err(PublishFailure::Refused(e.code())),
+                Err(e) => {
+                    self.refused.lock().unwrap().push(e.code());
+                    Err(PublishFailure::Refused(e.code()))
+                }
             }
         }
     }
@@ -3403,6 +3410,11 @@ mod derived_output {
     /// Stores the bucket's binding-set head and its one binding: an active `object.committed` observer pinned to
     /// [`RELEASE`], with field 17 `output` naming `output` (`None`: no output).
     fn bind(mem: &Mem, c: &RequestContext, output: Option<[u8; 16]>) {
+        bind_hook(mem, c, output, 8);
+    }
+
+    /// [`bind`], the binding subscribed to `hook` (S3.9: 22, `job.requested`).
+    fn bind_hook(mem: &Mem, c: &RequestContext, output: Option<[u8; 16]>, hook: u32) {
         use nv_stx_metadata::authority::{PluginBindingKey, Record, RecordKey};
         use nv_stx_metadata::records::plugin_binding::{
             BindingOutput, BindingSetHead, DesiredState, EffectiveState, HookMode, PluginBinding,
@@ -3428,7 +3440,7 @@ mod derived_output {
             effective_state: EffectiveState::Active as i32,
             reason: 0,
             subscriptions: vec![Subscription {
-                hook: 8,
+                hook,
                 mode: HookMode::Async as i32,
                 required: false,
                 deadline_ms: 0,
@@ -3508,6 +3520,7 @@ mod derived_output {
             host: host.map(|g| DestinationGrantId::from_bytes(g).unwrap()),
             chosen: Mutex::default(),
             exts: Mutex::default(),
+            refused: Mutex::default(),
         });
         let port = Arc::new(Script {
             package: Some(RELEASE),
@@ -3612,6 +3625,147 @@ mod derived_output {
             "a product sink names none"
         );
         assert_eq!(j.outcome, "EXT_CAPABILITY_DENIED");
+    }
+
+    /// (S3.9, CT-EXT-38) What CP-019's cancel transaction leaves of [`bind_hook`]'s binding, as raw rows: generation 1
+    /// deleted, generation 2 desired Disabled with mode Cancel, the head at 2. Applied by the returned closure.
+    fn cancel_rows(mem: &Arc<Mem>, c: &RequestContext) -> impl FnOnce() + Send + 'static {
+        use nv_stx_metadata::authority::{PluginBindingKey, Record, RecordKey};
+        use nv_stx_metadata::records::plugin_binding::{
+            BindingSetHead, DesiredState, DisableMode, EffectiveState, PluginBinding,
+        };
+        let s = scope(c);
+        let key = |g| {
+            PluginBindingKey::binding(
+                bucket(),
+                nv_stx_types::id::BindingId::from_bytes([1; 16]).unwrap(),
+                g,
+            )
+            .unwrap()
+        };
+        let live = mem.get::<PluginBinding>(&s, &key(1)).expect("the binding");
+        let cancelled = PluginBinding {
+            generation: 2,
+            desired_state: DesiredState::Disabled as i32,
+            disable_mode: DisableMode::Cancel as i32,
+            effective_state: EffectiveState::Disabled as i32,
+            ..live
+        };
+        let (mut body, mut head) = (Vec::new(), Vec::new());
+        cancelled.encode_body(&mut body).unwrap();
+        BindingSetHead {
+            binding_set_generation: 2,
+        }
+        .encode_body(&mut head)
+        .unwrap();
+        let (k1, k2) = (key(1).encode(&s).unwrap(), key(2).encode(&s).unwrap());
+        let hk = PluginBindingKey::head(bucket()).encode(&s).unwrap();
+        let mem = mem.clone();
+        move || {
+            let mut rows = mem.rows.lock().unwrap();
+            rows.remove(&k1);
+            rows.insert(k2, (1, body));
+            rows.insert(hk, (2, head));
+        }
+    }
+
+    /// (S3.9, CT-EXT-38; the pilot review's HIGH) A `job.requested` job (a client's POST) through the real feed and the
+    /// real SEAM-05 publication. Its job row records the binding and generation the page read (Job fields 20/21).
+    /// DENY: the owner disables the binding with cancel while the job's worker runs: the stale worker's output is refused
+    /// `EXT_LEASE_FENCED` by the publication's recheck and the feed's checkpoint is refused too, so nothing is published
+    /// (no version, no head, no output generation on the job) and the job is not settled. ALLOW: the same requested job on
+    /// a live binding publishes.
+    #[test]
+    fn s39_a_requested_job_is_fenced_by_a_cancel_and_publishes_nothing() {
+        let run = |cancel: bool| {
+            let (mem, c) = (Arc::new(Mem::default()), ctx());
+            bind_hook(&mem, &c, Some(BOUND_GRANT), 22);
+            grant_row(&mem, c.scope(), BOUND_GRANT, bucket());
+            let request = Committed {
+                generation: InternalGenerationId::from_bytes([0x37; 16]).unwrap(),
+                commit_id: CommitId::from_bytes([0x47; 16]).unwrap(),
+                ..committed(b"k7", 0x27, 5)
+            };
+            emitted(
+                &mem,
+                P,
+                1,
+                EventClass::JobRequested,
+                super::jobs::requested_data(request),
+            );
+            let sink = Arc::new(ProductSink {
+                mem: mem.clone(),
+                host: None,
+                chosen: Mutex::default(),
+                exts: Mutex::default(),
+                refused: Mutex::default(),
+            });
+            let port = Arc::new(Script {
+                package: Some(RELEASE),
+                ..Script::default()
+            });
+            port.outputs.lock().unwrap().push_back(output());
+            if cancel {
+                *port.during.lock().unwrap() = Some(Box::new(cancel_rows(&mem, &c)));
+            }
+            let f = CommittedFeed::new(
+                Box::new(Port(port.clone())),
+                Arc::default(),
+                crate::stamp::tests::ANY,
+            )
+            .with_kind(FeedKind::REQUESTED)
+            .with_requested_mint(RequestedMint::Pass)
+            .with_jobs(Jobs::with_holder([0xA9; 16], now))
+            .with_sink(sink.clone());
+            f.committed(&c, bucket(), P);
+            let r = block_on(f.run_once(&*mem));
+            assert_eq!(keys(&port), vec![b"k7".to_vec()], "the worker ran");
+            let ids = f.jobs.as_ref().unwrap().enqueued.lock().unwrap().clone();
+            assert_eq!(ids.len(), 1);
+            let j = mem
+                .get::<Job>(&scope(&c), &JobKey { job: ids[0] })
+                .expect("the job row");
+            let refused = sink.refused.lock().unwrap().clone();
+            (r, j, mem, refused)
+        };
+        // DENY
+        let (r, j, mem, refused) = run(true);
+        assert_eq!(
+            refused,
+            vec![nv_stx_errors::ext::EXT_LEASE_FENCED],
+            "the publication's recheck refused the stale output"
+        );
+        assert_eq!(j.hook, "job.requested");
+        assert_eq!(
+            (j.binding_id.as_slice(), j.binding_generation),
+            (&[1u8; 16][..], 1),
+            "the requested job carries its binding's fields 20/21"
+        );
+        assert_eq!(
+            (r.delivered, r.recorded),
+            (0, 0),
+            "not published, not settled"
+        );
+        assert!(j.output_generation.is_empty(), "no output recorded");
+        assert!(
+            mem.rows_of::<nv_stx_metadata::records::publication::ObjectVersion>()
+                .is_empty()
+                && mem
+                    .rows_of::<nv_stx_metadata::records::publication::ObjectHead>()
+                    .is_empty(),
+            "no object published"
+        );
+        // ALLOW
+        let (r, j, mem, refused) = run(false);
+        assert!(refused.is_empty());
+        assert_eq!(r.delivered, 1, "published");
+        assert_eq!(j.job_state(), Some(JobState::Succeeded));
+        assert_eq!(j.output_generation, OUTPUT_GENERATION.to_vec());
+        assert_eq!(
+            mem.rows_of::<nv_stx_metadata::records::publication::ObjectVersion>()
+                .len(),
+            1
+        );
     }
 
     /// S4.23 t5 slice 2 (nv-stx6's SEAM-16 ruling and nv-stx7's SEAM-14 ruling of 19 November 2026), through the real
