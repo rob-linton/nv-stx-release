@@ -955,6 +955,9 @@ def wrapper(argv):
     if m.get("extra_listener"):  # a second MinIO listener (a console, or a wildcard on another port)
         rows.append(f"LISTEN 0 4096 {m['extra_listener']} 0.0.0.0:* users:((\"minio\",pid={child.pid},fd=8))")
     lp = os.path.join(shared(), "card-listen.txt")
+    # a wrapper descheduled before its listen rows exist (per run id, seconds): the guard's 1 s pull-back then lands
+    # before MinIO's first health 200, as under train load (23 Nov, u2645/u2688)
+    time.sleep(float(m.get("wrapper_rows_delay_s", {}).get(rid, 0)))
     with open(lp, "a") as f:
         f.write("".join(r + "\n" for r in rows))
     up = os.path.join(shared(), "card-udp.txt")
