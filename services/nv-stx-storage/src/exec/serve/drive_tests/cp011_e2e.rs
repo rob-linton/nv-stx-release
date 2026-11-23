@@ -236,7 +236,8 @@ pub(in crate::exec) fn start_bed_with(
 }
 
 /// The bed under a scratch directory named by `tag` with the genesis `options` (each at most once: `manifest-auth`
-/// or `manifest-auth-revoked`, and (S4.10d) `second-bep`) and, with `pin`, the domain's namespace pinned to it.
+/// or `manifest-auth-revoked`, (S4.10d) `second-bep`, and (S4.10c) `other-namespace`) and, with `pin`, the domain's
+/// namespace pinned to it.
 pub(in crate::exec) fn start_bed_tagged(
     tag: &str,
     options: &[&str],

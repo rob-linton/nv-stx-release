@@ -708,7 +708,7 @@ fn target_tmp() -> PathBuf {
 #[ignore = "real TiKV/PD (downloads the pinned x86_64 v8.5.8, CP-019's harness) and a real nv-stx-kms serve (nested build); run with --ignored (XO GO 3 Nov 2026)"]
 fn s410c_encrypted_bucket_e2e_on_pinned_tikv_pd_and_real_kms() {
     // the KMS bed first (its nested build is the long step), pinned to namespace A of the metadata world
-    let (bed, f) = start_bed_tagged("s410c", Some("other-namespace"), Some(ns_a()));
+    let (bed, f) = start_bed_tagged("s410c", &["other-namespace"], Some(ns_a()));
     let t = real_tikv::start(&target_tmp(), "s410c");
     let rt = nv_stx_runtime::service::build_runtime(&nv_stx_runtime::service::RuntimeSpec::new(
         "storage-s410c-test",
