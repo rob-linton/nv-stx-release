@@ -213,7 +213,8 @@ fn describe_names_the_active_kernel_after_the_unchanged_s412_text() {
     assert_eq!(
         text,
         format!(
-            "CP-012 software erasure coding: coding_scheme 0x8001 matrix 1 (OD-PF-14 provisional); kernel={}",
+            "CP-012 software erasure coding: coding_scheme 0x8001 matrix 1 \
+             (registered, SEAM-04 owner ruling 21 Nov); kernel={}",
             Kernel::active().name()
         )
     );

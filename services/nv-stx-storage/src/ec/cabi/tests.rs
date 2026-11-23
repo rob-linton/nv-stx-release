@@ -137,8 +137,8 @@ fn s412_a_cp012_library_whose_sha256_is_not_the_pinned_one_is_refused() {
 #[test]
 fn s412_the_load_line_names_the_kernel_the_library_runs() {
     let provider = cp012_provider();
-    let want = "CP-012 software erasure coding: coding_scheme 0x8001 matrix 1 (OD-PF-14 provisional); \
-                kernel=scalar";
+    let want = "CP-012 software erasure coding: coding_scheme 0x8001 matrix 1 \
+                (registered, SEAM-04 owner ruling 21 Nov); kernel=scalar";
     assert_eq!(open(&provider).unwrap().describe(), want);
     let (loaded, logs) = crate::exec::tests::captured(|| super::load(&provider));
     assert!(loaded.is_ok(), "{:?}", loaded.err());
