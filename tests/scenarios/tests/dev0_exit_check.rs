@@ -204,9 +204,15 @@ fn the_committed_map_reads_open_and_no_row_passes_before_its_clause_review() {
     assert_eq!(row(&rep, "EX-D0-02")["result"], "Pass");
     assert_eq!(row(&rep, "EX-D0-02")["halves"][0]["result"], "Partial");
     assert_eq!(row(&rep, "EX-D0-02")["halves"][1]["result"], "Pass");
-    // s120-owed-r1 booking 1's fit (s120-fit-x86-2-20261122, #3903) is a ProductFailure (big_object:agent UNFIT,
-    // comparator under-sampled, hypothesis; re-graded after the measurement run): a ProductFailure makes its half Fail
-    assert_eq!(row(&rep, "EX-D0-12")["result"], "Fail");
+    // s120-owed-r1 booking 1's fit (s120-fit-x86-2-20261122, #3903, a ProductFailure from a kit defect) is superseded
+    // by the re-measure of row s120-owed-r1-bigobj (s120-fit-x86-2-20261122b, booking #259, Pass, XO re-grade of
+    // 23 Nov 2026): the generic half reads Partial, its per-unit clause still owed, and the failure stays shown
+    assert_eq!(row(&rep, "EX-D0-12")["result"], "Partial");
+    assert_eq!(row(&rep, "EX-D0-12")["halves"][0]["result"], "Partial");
+    assert_eq!(
+        row(&rep, "EX-D0-12")["superseded"][0]["path"],
+        "evidence/runs/s120-fit-x86-2-20261122/run-record.json"
+    );
     // the EX-D0-02 r1 enable failure is shown as superseded, never dropped
     assert_eq!(
         row(&rep, "EX-D0-02")["superseded"][0]["path"],
