@@ -5,7 +5,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use argon2::{Algorithm, Argon2, AssociatedData, Params, ParamsBuilder, PasswordHasher, Version};
 use nv_stx_auth::AuthError;
@@ -506,6 +506,20 @@ impl LocalCredentialStore for MemStore {
             .unwrap()
             .push((credential, generation, rehash));
         Ok(Recorded::Current)
+    }
+}
+
+/// A [`MemStore`] over `records` with every failure switch off.
+fn mem_store(records: Vec<(LoginName, LocalCredentialRecord)>) -> MemStore {
+    MemStore {
+        records,
+        verified: Mutex::new(Vec::new()),
+        fail_record: AtomicBool::new(false),
+        reset_during_hash: AtomicBool::new(false),
+        fail_rehash_write: AtomicBool::new(false),
+        reset_after_check: AtomicBool::new(false),
+        check_outcome_unknown: AtomicBool::new(false),
+        rehash_write_unavailable: AtomicBool::new(false),
     }
 }
 
@@ -1017,6 +1031,120 @@ fn ct_auz_04_at_most_two_hashes_in_flight() {
     assert_eq!(stats.computed, 4);
     // never a third computation in flight (the scheduler decides whether both permits were ever used at once)
     assert!((1..=2).contains(&stats.peak_in_flight), "{stats:?}");
+}
+
+/// The most verify callers the production configuration lets into one `nv-stx-agent` process's hash-permit pool at
+/// once. Every product caller of the agent's authenticators (the node realm's `NodeLogin::login`,
+/// `services/nv-stx-agent/src/mgmt/session.rs:175`, and the cluster realm's `ProductLogin`,
+/// `services/nv-stx-agent/src/mgmt/cluster_login.rs:427`) runs inside the login route's `tokio::task::spawn_blocking`
+/// (`session.rs:2745`), and the agent's runtime caps the blocking pool at `MAX_BLOCKING_THREADS` = 4
+/// (`services/nv-stx-agent/src/lifecycle/serve.rs:64`, applied at `:312` through
+/// `crates/nv-stx-runtime/src/service.rs:72`). No tighter gate exists: SEAM-12's `PreAuthGate` is not built
+/// (`services/nv-stx-lb/src/serve/gate.rs:2`) and the agent's SEAM-21 budget is owed (`mgmt/listener.rs:19`); the
+/// interim connection caps admit more (`agent.mgmt` and `agent.mgmt.cluster` 32 each, `mgmt/listener.rs:42`;
+/// `agent.mgmt.local` 16, `mgmt/local.rs:74`; cluster logins 8, `mgmt/cluster_login.rs:80`), and a connection dropped
+/// at its 10 s deadline does not cancel the blocking task, so under a flood all 4 blocking threads stay in `verify`,
+/// each taking the next queued login as soon as it answers one.
+const AGENT_VERIFY_CALLERS: usize = 4;
+
+/// The login request's deadline: `agent.mgmt`'s request deadline covers the whole request and its answer
+/// (`HEAD_TIMEOUT` = 10 s, `services/nv-stx-agent/src/mgmt/listener.rs:47`; the SEAM-12 §3.7 `mgmt` class row's 10 s,
+/// and SEAM-17 §3.10.5 / INV-MGT-57's 10 s for `agent.mgmt.local`). A login not answered within it is never answered.
+const LOGIN_REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+
+/// How long the callers loop.
+const STARVATION_RUN: Duration = Duration::from_secs(30);
+
+/// SEAM-14 §3.4 step 4 and §3.5.1 "Hash permits": the permit wait has no deadline of its own because the pre-auth
+/// budget "bounds the queue and the wait". The queue is bounded at [`AGENT_VERIFY_CALLERS`]; this checks the wait.
+/// That many threads loop `verify` (a wrong password for a known account, at `PasswordPolicy::DEFAULT`, the agent's
+/// policy, `mgmt/local.rs:377`) for [`STARVATION_RUN`] on a fresh `HashPermitPool::new()` (production size and rule,
+/// no other test's permits), timing every answer. An answer's time is its permit wait plus its one Argon2id
+/// computation, so it bounds the wait from above; the bound is [`LOGIN_REQUEST_DEADLINE`], a contract number, never the
+/// measurement. SEAM-14 §8's "≤ 1 s p99 at 2 concurrent" is the hash budget at the permit count, not a per-caller wait
+/// bound at 4 callers, so it is not the bound here. `verify` takes its permit exactly as `login` does for a remote
+/// attempt (`LoginChannel::Remote`); the throttle `login` checks first keys on the submitted name, so a flood over
+/// distinct names never reaches it.
+#[test]
+#[allow(clippy::print_stderr)] // reports each run's longest answer and per-caller counts in the run log
+fn ct_auz_04_no_permit_wait_outlasts_the_login_deadline_at_the_agents_concurrency() {
+    let realm = RealmId::from_bytes(id16(1)).unwrap();
+    let pw = SecretBytes::new_password(b"correct horse battery staple").unwrap();
+    let policy = PasswordPolicy::DEFAULT;
+    let store = mem_store(vec![(
+        LoginName::new("alice").unwrap(),
+        record(1, realm, policy.hash(&pw).unwrap(), CredentialState::Active),
+    )]);
+    let auth = Arc::new(
+        LocalAccountAuthenticator::with_hash_pool(store, policy, Arc::new(HashPermitPool::new()))
+            .unwrap(),
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    let go = Arc::new(std::sync::Barrier::new(AGENT_VERIFY_CALLERS + 1));
+    let callers: Vec<_> = (0..AGENT_VERIFY_CALLERS)
+        .map(|_| {
+            let (auth, stop, go) = (Arc::clone(&auth), Arc::clone(&stop), Arc::clone(&go));
+            std::thread::spawn(move || {
+                let alice = LoginName::new("alice").unwrap();
+                let wrong = SecretBytes::submitted(b"not the password at all");
+                let mut answers = Vec::new();
+                go.wait();
+                while !stop.load(Ordering::Relaxed) {
+                    let asked = Instant::now();
+                    let r = auth.verify(realm, &alice, &wrong);
+                    answers.push(asked.elapsed());
+                    assert_eq!(r, Err(AuthError::LoginFailed));
+                }
+                answers
+            })
+        })
+        .collect();
+    go.wait();
+    std::thread::sleep(STARVATION_RUN);
+    stop.store(true, Ordering::Relaxed);
+    let per_caller: Vec<Vec<Duration>> = callers.into_iter().map(|c| c.join().unwrap()).collect();
+    // one uncontended answer, so the log can show the wait estimate (longest answer minus one computation)
+    let asked = Instant::now();
+    let _ = auth.verify(
+        realm,
+        &LoginName::new("alice").unwrap(),
+        &SecretBytes::submitted(b"x"),
+    );
+    let one = asked.elapsed();
+    let longest = per_caller
+        .iter()
+        .flatten()
+        .max()
+        .copied()
+        .unwrap_or_default();
+    let summary: Vec<String> = per_caller
+        .iter()
+        .map(|a| {
+            format!(
+                "{} answers, longest {:.3} s",
+                a.len(),
+                a.iter().max().copied().unwrap_or_default().as_secs_f64()
+            )
+        })
+        .collect();
+    eprintln!(
+        "CT-AUZ-04 permit starvation: {AGENT_VERIFY_CALLERS} callers for {} s; longest answer {:.3} s (wait ~{:.3} s), \
+         one uncontended answer {:.3} s; per caller: {summary:?}",
+        STARVATION_RUN.as_secs(),
+        longest.as_secs_f64(),
+        longest.saturating_sub(one).as_secs_f64(),
+        one.as_secs_f64()
+    );
+    // PRESERVE: every caller was answered, every answer the one failure
+    assert!(per_caller.iter().all(|a| !a.is_empty()), "{summary:?}");
+    // DENY: no caller waits past the login deadline
+    assert!(
+        longest <= LOGIN_REQUEST_DEADLINE,
+        "a verify caller waited {:.3} s for its answer, past the {} s login deadline, with {AGENT_VERIFY_CALLERS} \
+         callers on 2 permits; per caller: {summary:?}",
+        longest.as_secs_f64(),
+        LOGIN_REQUEST_DEADLINE.as_secs()
+    );
 }
 
 fn pw_bytes(_: &SecretBytes) -> &'static [u8] {
