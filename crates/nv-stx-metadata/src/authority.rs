@@ -9804,6 +9804,39 @@ pub fn owned_namespace_lead(family: u8) -> Option<core::ops::Range<usize>> {
     Some(at..at.checked_add(16)?)
 }
 
+/// (S4.20 P3 prerequisite) SEAM-25 §3.24's SYSTEM-scope administrative families (`schemas/records/bil/families.v1.toml`
+/// rows with `scope = "system"`): their keys sit under the system header `01 20 00`, never a tenant's.
+pub const ADMIN_SYSTEM_FAMILIES: &[u8] = &[0x10, 0x11, 0x1F];
+
+/// (S4.20 P3 prerequisite; XO ruling of 23 November 2026) How a provider-owned administrative family's keys are scoped,
+/// from the registry: what [`crate::records::provider_owned::ProviderOwnedKey`] and the `ProviderOwnedRecords` /
+/// `ProviderOwnedRead` gate check a key against.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OwnedKeyScope {
+    /// Under the scope's own tenant header, its `namespace_id` component (these tuple bytes) the scope's own namespace
+    /// (nv-stx5's B3, C2).
+    Namespace(core::ops::Range<usize>),
+    /// Under the scope's own tenant header; the tuple names no namespace (a tenant-scope family, `0x1C` Invoice).
+    Tenant,
+    /// Under the system header `01 20 00` ([`ADMIN_SYSTEM_FAMILIES`], `0x1F` BillingSystem).
+    System,
+}
+
+/// The [`OwnedKeyScope`] of registered administrative `family`; `None` for an unregistered one, or one whose
+/// `namespace_id` sits behind a variable-width component (no provider-owned row of it is admitted).
+#[must_use]
+pub fn owned_key_scope(family: u8) -> Option<OwnedKeyScope> {
+    let f = crate::families::lookup(crate::families::Domain::Administrative, family)?;
+    let names_namespace = f.tuple.iter().any(|(n, _)| *n == "namespace_id");
+    if ADMIN_SYSTEM_FAMILIES.contains(&family) {
+        return (!names_namespace).then_some(OwnedKeyScope::System);
+    }
+    if let Some(lead) = owned_namespace_lead(family) {
+        return Some(OwnedKeyScope::Namespace(lead));
+    }
+    (!names_namespace).then_some(OwnedKeyScope::Tenant)
+}
+
 impl ScopedRange<crate::records::quota::UsageCounterShard> {
     /// (S4.19 PR-A) Every UsageCounterShard `0x61` row of `bucket` in the scope (every dimension and shard present),
     /// so a reader sums the shards that exist instead of assuming a shard count.
@@ -9973,7 +10006,8 @@ impl<R: Record> ScopedRange<R> {
 
     /// (S4.20 P1b-3a) [`Self::bounds`] of a [`ScopedRange::provider_owned`] range: `[header ‖ F ‖ suffix,
     /// strinc(header ‖ F ‖ suffix))` under the scope's own tenant header, `start` just past the resume key when one is
-    /// named.
+    /// named. (S4.20 P3 prerequisite) A tenant-scope family's suffix need not run through a namespace; a system-scope
+    /// family has no range.
     // SEAM-03 INV-MD-07: (nv-stx5's C2) the bounds extend the scope's own `header ‖ family ‖ lead`, the lead running
     // through its own namespace_id; a suffix or resume key leaving it is refused, never clamped
     fn owned_bounds(
@@ -9991,9 +10025,16 @@ impl<R: Record> ScopedRange<R> {
         {
             return Err(violation());
         }
-        let lead = owned_namespace_lead(R::FAMILY).ok_or_else(violation)?;
-        if suffix.get(lead) != Some(namespace.as_bytes().as_slice()) {
-            return Err(violation());
+        match owned_key_scope(R::FAMILY) {
+            Some(OwnedKeyScope::Namespace(lead)) => {
+                if suffix.get(lead) != Some(namespace.as_bytes().as_slice()) {
+                    return Err(violation());
+                }
+            }
+            // SEAM-03 INV-MD-07: (S4.20 P3 prerequisite) a tenant-scope family's range is inside the scope's own tenant
+            // header, whatever its suffix; a system-scope family is never range-read
+            Some(OwnedKeyScope::Tenant) => {}
+            _ => return Err(violation()),
         }
         let mut prefix = KeyBuf::administrative(
             crate::key::AdminScope::Tenant(*tenant.as_bytes()),

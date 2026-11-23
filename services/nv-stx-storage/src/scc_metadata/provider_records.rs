@@ -16,7 +16,8 @@
 //!   of a kernel grant minted for the origin provider and this dispatch, capped at 5 s (B1). A commit carries at most
 //!   256 writes and 4 MiB of keys and values (B2); every write names a [`FAMILIES`] row of the origin provider, is
 //!   `insert` (if absent) or `replace` (compare-and-set at `expected_revision`, required), never `put`; its key is that
-//!   family's, under the dispatch's tenant and naming the dispatch's namespace (B3); its value is a whole SEAM-03 value
+//!   family's, under the dispatch's tenant and naming the dispatch's namespace (B3; a tenant- or system-scope family,
+//!   below: its tenant or the system); its value is a whole SEAM-03 value
 //!   whose header owner equals the key's (INV-MD-05), whose `schema_id`/`schema_version` are the row's (B4), and whose
 //!   body the row's typed codec decodes. The ack names a [`CONSUMERS`] row of the origin provider (and, when it names
 //!   a namespace, the dispatch's); in the transaction its partition's row is read for update and the partition head
@@ -60,7 +61,22 @@
 //!   INV-BIL-32, production closures are monotonic).
 //! - (P1b-3a, the lead's addendum) `outbox.consumer_read`, `outbox.consumer_ack`, `records.commit` and
 //!   `outbox.consumer_namespaces` are TICK-origin only ([`caller_of`]); any other caller is the concealed not-found
-//!   their wrong origin answers.
+//!   their wrong origin answers. (S4.20 P3 prerequisite) `records.commit` alone is also ROUTE-origin, for the route's
+//!   own families only (below).
+//! - (S4.20 P3; XO ruling 23 Nov; SEAM-03 co-owner read: nv-stx5) `records.commit` from the ROUTE origin, for CP-023
+//!   only and for exactly two [`FAMILIES`] rows whose [`FamilyRow::writer`] is the route (the tick keeps its own rows
+//!   and writes neither; the route writes none of the tick's; the store's grant scope lists only the caller's
+//!   families): Invoice `0x1C` and BillingSystem `0x1F`, each insert-if-absent or compare-and-set at the revision read
+//!   (a stale expectation `MD_CONFLICT`, nothing of the batch applied), never a put or a delete; a route commit carries
+//!   no ack. Invoice is TENANT-scoped: its key `01 20 01 ‖ tenant ‖ 0x1C ‖ invoice_id` names no namespace, so its
+//!   scoping key is the key header's tenant, which must be the dispatch chain's tenant, and the value names the same
+//!   tenant and `invoice_id`, checked on write and on read. BillingSystem is SYSTEM-scoped (`01 20 00 ‖ 0x1F ‖ kind ‖
+//!   key`; kind 1, the invoice number counter of one prefix, OD-BIL-10): the value names its key; the CAS is what makes
+//!   two concurrent finalizations gap-free. A finalization's Invoice CAS and counter CAS are one `records.commit`, one
+//!   transaction: both or neither. A tenant-homed route principal acts only in its own tenant (the read's C5 check);
+//!   every scope refusal of a route commit is the concealed not-found, as a route read's. The route reads Invoice by key
+//!   or as the whole of its tenant's family (an empty prefix, paged by an own-key cursor) and BillingSystem by key only.
+//!   The chain stays `[Tenant, Namespace]` (the grant is minted for one Active namespace of the tenant).
 //!
 //! Every refusal before the store answers one WARN naming its reason code and the origin, never a key or a value
 //! (B6). A refused grant is concealed (`ERR_CONCEALED_NOT_FOUND`).
@@ -73,8 +89,8 @@ use nv_stx_kernel::authority::{DispatchOriginRef, LiveAuthority, LocalService};
 use nv_stx_locks::time::{QualifiedNow, ReadTime, TimeQuality, TimeUnavailable};
 use nv_stx_metadata::authority::{
     GuardedTxn, MAX_OUTBOX_READ, MAX_SCAN_READ, MdError, MetadataAuthority, MetadataScope,
-    OUTBOX_PARTITIONS, OutboxConsumerKey, OutboxPartitionHeadKey, ScopedRange, TxnOptions,
-    owned_namespace_lead,
+    OUTBOX_PARTITIONS, OutboxConsumerKey, OutboxPartitionHeadKey, OwnedKeyScope, ScopedRange,
+    TxnOptions, owned_key_scope, owned_namespace_lead,
 };
 use nv_stx_metadata::families::{tuple_id, validate_key};
 use nv_stx_metadata::key::{AdminScope, DomainClass, KeyBuf};
@@ -135,6 +151,12 @@ pub(crate) struct FamilyRow {
     /// (S4.20 P2-5; nv-stx5's Q4 (2)) For a family whose value repeats its whole key: the check that the decoded body
     /// names exactly the key's tuple (the bytes after the family byte); `None` for any other.
     pub(crate) body_key: Option<BodyKey>,
+    /// (S4.20 P3 prerequisite) The `tenant_id` the decoded body carries, for a tenant-scope family whose value names its
+    /// tenant (its key's header carries it); `None` for any other.
+    pub(crate) body_tenant: Option<BodyNamespace>,
+    /// (S4.20 P3 prerequisite; XO ruling of 23 November 2026) The one [`Caller`] whose `records.commit` writes the
+    /// family: the TICK the intake and closure families, a ROUTE the invoice families. The other never does.
+    pub(crate) writer: Caller,
 }
 
 /// (S4.20 P2-2) A family body's `namespace_id`, after its typed decode.
@@ -149,9 +171,9 @@ const INSERT_OR_REPLACE: &[WriteKind] = &[WriteKind::Insert, WriteKind::Replace]
 const INSERT_ONLY: &[WriteKind] = &[WriteKind::Insert];
 
 use nv_stx_billing::records::{
-    GAP_RECORD_SCHEMA_ID, INTAKE_CURSOR_SCHEMA_ID, INTERVAL_STATUS_SCHEMA_ID,
-    INTERVAL_USAGE_SCHEMA_ID, LEVEL_CARRY_SCHEMA_ID, USAGE_BATCH_SCHEMA_ID,
-    USAGE_CORRECTION_SCHEMA_ID, UsageCorrectionKey,
+    BILLING_SYSTEM_SCHEMA_ID, GAP_RECORD_SCHEMA_ID, INTAKE_CURSOR_SCHEMA_ID,
+    INTERVAL_STATUS_SCHEMA_ID, INTERVAL_USAGE_SCHEMA_ID, INVOICE_SCHEMA_ID, InvoiceKey,
+    LEVEL_CARRY_SCHEMA_ID, USAGE_BATCH_SCHEMA_ID, USAGE_CORRECTION_SCHEMA_ID, UsageCorrectionKey,
 };
 
 /// family -> (provider, write kinds, schema_id, typed decode). A new row is a reviewed PR, with its arm in [`put_row`]
@@ -166,6 +188,8 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         decode: decode_intake_cursor,
         body_namespace: None,
         body_key: None,
+        body_tenant: None,
+        writer: Caller::Tick,
     },
     FamilyRow {
         family: 0x15,
@@ -175,6 +199,8 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         decode: decode_usage_batch,
         body_namespace: None,
         body_key: None,
+        body_tenant: None,
+        writer: Caller::Tick,
     },
     FamilyRow {
         family: 0x16,
@@ -184,6 +210,8 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         decode: decode_interval_usage,
         body_namespace: None,
         body_key: None,
+        body_tenant: None,
+        writer: Caller::Tick,
     },
     // (S4.20 P2-2; SEAM-03 owner nv-stx5's Q2) the interval closure rows: insert-if-absent and compare-and-set only, no
     // delete; the value names its key's namespace
@@ -195,6 +223,8 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         decode: decode_interval_status,
         body_namespace: Some(interval_status_namespace),
         body_key: None,
+        body_tenant: None,
+        writer: Caller::Tick,
     },
     FamilyRow {
         family: 0x18,
@@ -204,6 +234,8 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         decode: decode_level_carry,
         body_namespace: Some(level_carry_namespace),
         body_key: None,
+        body_tenant: None,
+        writer: Caller::Tick,
     },
     FamilyRow {
         family: 0x1A,
@@ -213,6 +245,8 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         decode: decode_gap_record,
         body_namespace: None,
         body_key: None,
+        body_tenant: None,
+        writer: Caller::Tick,
     },
     // (S4.20 P2-5; SEAM-03 owner nv-stx5's Q4) the ADMINISTRATIVE UsageCorrection (not the namespace-domain 0x1B
     // NodeWindow): INSERT-ONLY (no replace, no delete); the value names its whole key, the namespace included
@@ -224,6 +258,37 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         decode: decode_usage_correction,
         body_namespace: Some(usage_correction_namespace),
         body_key: Some(usage_correction_names_key),
+        body_tenant: None,
+        writer: Caller::Tick,
+    },
+    // (S4.20 P3 prerequisite; XO ruling of 23 November 2026; SEAM-03 co-owner read: nv-stx5) the invoice families,
+    // written by CP-023's management ROUTE only. Invoice: TENANT scope (its key `01 20 01 ‖ tenant ‖ 0x1C ‖ invoice_id`
+    // names no namespace), insert-if-absent (a draft) and compare-and-set (a finalization), no delete; the value names
+    // its key's tenant and invoice_id
+    FamilyRow {
+        family: 0x1C,
+        provider: super::CP_023,
+        kinds: INSERT_OR_REPLACE,
+        schema_id: INVOICE_SCHEMA_ID,
+        decode: decode_invoice,
+        body_namespace: None,
+        body_key: Some(invoice_names_key),
+        body_tenant: Some(invoice_tenant),
+        writer: Caller::Route,
+    },
+    // BillingSystem kind 1 (the invoice number counter of one prefix): SYSTEM scope (`01 20 00 ‖ 0x1F ‖ kind ‖ key`),
+    // insert-if-absent (the first number) and compare-and-set (the next); the CAS is what keeps two concurrent
+    // finalizations gap-free (OD-BIL-10): one commits, the other is MD_CONFLICT and retries. The value names its key
+    FamilyRow {
+        family: 0x1F,
+        provider: super::CP_023,
+        kinds: INSERT_OR_REPLACE,
+        schema_id: BILLING_SYSTEM_SCHEMA_ID,
+        decode: decode_billing_system,
+        body_namespace: None,
+        body_key: Some(billing_system_names_key),
+        body_tenant: None,
+        writer: Caller::Route,
     },
 ];
 
@@ -251,8 +316,83 @@ fn put_row<T: GuardedTxn>(t: &mut T, w: &CheckedWrite) -> Result<(), MdError> {
         // SEAM-03 INV-MD-02: (S4.20 P2-5, nv-stx5's Q4 (1)) the row admits insert only (check_write), so this is
         // insert-if-absent: an existing key is MD_CONFLICT and nothing of the commit applies
         0x1B => put_typed::<T, 0x1B, USAGE_CORRECTION_SCHEMA_ID>(t, w),
+        // SEAM-03 INV-MD-16: (S4.20 P3 prerequisite) insert-if-absent or compare-and-set at the revision read: a stale
+        // expectation is MD_CONFLICT at commit and nothing of the batch applies
+        0x1C => put_typed::<T, 0x1C, INVOICE_SCHEMA_ID>(t, w),
+        0x1F => put_typed::<T, 0x1F, BILLING_SYSTEM_SCHEMA_ID>(t, w),
         _ => Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build()),
     }
+}
+
+fn decode_invoice(b: &[u8]) -> Result<(), &'static str> {
+    nv_stx_billing::records::decode_invoice(b)
+        .map(|_| ())
+        .map_err(|e| e.0)
+}
+fn invoice_tenant(b: &[u8]) -> Result<[u8; 16], &'static str> {
+    let v = nv_stx_billing::records::decode_invoice(b).map_err(|e| e.0)?;
+    v.tenant().map_err(|e| e.0)
+}
+/// (S4.20 P3 prerequisite) An Invoice body names its key's `invoice_id`.
+fn invoice_names_key(tuple: &[u8], b: &[u8]) -> Result<(), &'static str> {
+    let v = nv_stx_billing::records::decode_invoice(b).map_err(|e| e.0)?;
+    if v.key().map_err(|e| e.0)? == InvoiceKey::from_tuple(tuple).map_err(|e| e.0)? {
+        Ok(())
+    } else {
+        Err("the value names another key")
+    }
+}
+fn decode_billing_system(b: &[u8]) -> Result<(), &'static str> {
+    nv_stx_billing::records::decode_billing_system(b)
+        .map(|_| ())
+        .map_err(|e| e.0)
+}
+/// (S4.20 P3 prerequisite) A BillingSystem body names its key's `kind ‖ key` (the tuple re-encoded through the key
+/// codec, never parsed ad hoc).
+fn billing_system_names_key(tuple: &[u8], b: &[u8]) -> Result<(), &'static str> {
+    let v = nv_stx_billing::records::decode_billing_system(b).map_err(|e| e.0)?;
+    let kind = u8::try_from(v.kind).map_err(|_| "kind above u8")?;
+    let mut k = KeyBuf::administrative(AdminScope::System, 0x1F).map_err(|_| "key")?;
+    let hl = k.as_bytes().len();
+    k.u8(kind).esc(&v.key);
+    let whole = k.finish().map_err(|_| "key")?;
+    if whole.get(hl..) == Some(tuple) {
+        Ok(())
+    } else {
+        Err("the value names another key")
+    }
+}
+
+/// (S4.20 P3 prerequisite) `body`, of `row`'s family, names `tenant` in its value too, when the family's value names
+/// one.
+fn check_body_tenant(row: &FamilyRow, body: &[u8], tenant: &[u8; 16]) -> Result<(), Refusal> {
+    let Some(of) = row.body_tenant else {
+        return Ok(());
+    };
+    // SEAM-03 INV-MD-05: (S4.20 P3 prerequisite) the value's tenant is its key's; a value naming another is refused on
+    // write and never released on read
+    match of(body) {
+        Ok(t) if &t == tenant => Ok(()),
+        Ok(_) => Err(Refusal::Ownership),
+        Err(_) => Err(Refusal::Undecodable),
+    }
+}
+
+/// (S4.20 P3 prerequisite) The administrative header a provider-owned row of `family` sits under in `ns`: the
+/// system's for a system-scope family, `ns`'s tenant's for any other; `None` for a family no provider row is scoped.
+fn owned_header(family: u8, ns: &NamespaceScope) -> Option<(OwnedKeyScope, Vec<u8>)> {
+    let scope = owned_key_scope(family)?;
+    let admin = match scope {
+        OwnedKeyScope::System => AdminScope::System,
+        OwnedKeyScope::Namespace(_) | OwnedKeyScope::Tenant => {
+            AdminScope::Tenant(*ns.tenant.as_bytes())
+        }
+    };
+    let header = KeyBuf::administrative(admin, family)
+        .ok()?
+        .as_bytes()
+        .to_vec();
+    Some((scope, header))
 }
 
 fn decode_usage_correction(b: &[u8]) -> Result<(), &'static str> {
@@ -344,11 +484,12 @@ fn decode_gap_record(b: &[u8]) -> Result<(), &'static str> {
         .map_err(|e| e.0)
 }
 
-/// The administrative families of `provider`'s [`FAMILIES`] rows (its scope's table row).
-fn families_of(provider: &str) -> Vec<u8> {
+/// The administrative families of `provider`'s [`FAMILIES`] rows `caller` writes (its scope's table row): the store's
+/// gate admits no write of any other (S4.20 P3 prerequisite: the tick's and the route's sets are disjoint).
+fn families_of(provider: &str, caller: Caller) -> Vec<u8> {
     FAMILIES
         .iter()
-        .filter(|r| r.provider == provider)
+        .filter(|r| r.provider == provider && r.writer == caller)
         .map(|r| r.family)
         .collect()
 }
@@ -414,12 +555,13 @@ pub(crate) const READS: &[ReadRow] = &[
     },
     // `tenants.billing.usage.get`: IntervalUsage and GapRecord, and (S4.20 P2-2, nv-stx5's Q3) the window's
     // IntervalStatus rows by key only; (S4.20 P2-5, nv-stx5's Q4 (4)) an interval's UsageCorrections by exactly
-    // `namespace_id ‖ interval_start_ms`
+    // `namespace_id ‖ interval_start_ms`; (S4.20 P3 prerequisite) the invoice routes' Invoice rows by key or as the
+    // whole of the route tenant's family (an empty prefix), and the BillingSystem counter by key only
     ReadRow {
         provider: super::CP_023,
         caller: Caller::Route,
-        families: &[0x16, 0x17, 0x1A, 0x1B],
-        keys_only: &[0x17],
+        families: &[0x16, 0x17, 0x1A, 0x1B, 0x1C, 0x1F],
+        keys_only: &[0x17, 0x1F],
         exact_prefix: &[],
         prefix_only: &[(0x1B, UsageCorrectionKey::PREFIX_LEN)],
     },
@@ -746,13 +888,15 @@ fn check_ack(provider: &str, ns: &NamespaceScope, a: &ConsumerAck) -> Result<Che
 /// One write's checks (module docs).
 fn check_write(
     provider: &str,
+    caller: Caller,
     ns: &NamespaceScope,
     w: &nv_stx_mgmt_api::provider_records::RecordWrite,
 ) -> Result<CheckedWrite, Refusal> {
-    // SEAM-03 INV-MD-02: (nv-stx5's B2) the family is a row of the origin provider's, or nothing is written
+    // SEAM-03 INV-MD-02: (nv-stx5's B2) the family is a row of the origin provider's, or nothing is written; (S4.20 P3
+    // prerequisite) and a row the caller writes: the tick never an invoice family, a route only those
     let row = FAMILIES
         .iter()
-        .find(|r| r.family == w.family && r.provider == provider)
+        .find(|r| r.family == w.family && r.provider == provider && r.writer == caller)
         .ok_or(Refusal::FamilyNotOwned)?;
     let expected = match (w.kind, w.expected_revision) {
         (WriteKind::Put, _) => return Err(Refusal::PlainPut),
@@ -765,16 +909,18 @@ fn check_write(
     }
     let key = unhex(&w.key).ok_or(Refusal::Shape)?;
     let value = unhex(&w.value).ok_or(Refusal::Shape)?;
-    // SEAM-03 INV-MD-06: the key is parsed against the registry, under the dispatch's tenant, as the row's family
+    // SEAM-03 INV-MD-06: the key is parsed against the registry, under the dispatch's tenant (S4.20 P3 prerequisite:
+    // or the system header, for a system-scope family), as the row's family
     let (h, _) = validate_key(&key).map_err(|_| Refusal::KeyNotOwned)?;
-    if h.domain != DomainClass::Administrative
-        || h.family != w.family
-        || h.admin_scope != Some(AdminScope::Tenant(*ns.tenant.as_bytes()))
+    let (scope, header) = owned_header(w.family, ns).ok_or(Refusal::KeyNotOwned)?;
+    if h.domain != DomainClass::Administrative || h.family != w.family || !key.starts_with(&header)
     {
         return Err(Refusal::KeyNotOwned);
     }
-    // SEAM-03 INV-MD-02: (nv-stx5's B3) one commit, one namespace: the dispatch's
-    if tuple_id(&key, "namespace_id").ok() != Some(Some(*ns.namespace.as_bytes())) {
+    // SEAM-03 INV-MD-02: (nv-stx5's B3) one commit, one namespace: the dispatch's (a family whose key names one)
+    if matches!(scope, OwnedKeyScope::Namespace(_))
+        && tuple_id(&key, "namespace_id").ok() != Some(Some(*ns.namespace.as_bytes()))
+    {
         return Err(Refusal::OtherNamespace);
     }
     // SEAM-03 INV-MD-05: (nv-stx6's (3)a) the value's owner is its key's: the tenant, no namespace
@@ -804,12 +950,14 @@ fn check_write(
     // SEAM-03 INV-MD-05: (S4.20 P2-2, nv-stx5's Q2) a family whose value names its namespace names the key's, the
     // dispatch's (checked above): ownership in key and value
     check_body_namespace(row, &v.body, ns.namespace.as_bytes())?;
+    // SEAM-03 INV-MD-05: (S4.20 P3 prerequisite) a family whose value names its tenant names the key's, the dispatch's
+    check_body_tenant(row, &v.body, ns.tenant.as_bytes())?;
     if row.body_key.is_some() {
-        let hl = KeyBuf::administrative(AdminScope::Tenant(*ns.tenant.as_bytes()), w.family)
-            .map_err(|_| Refusal::Shape)?
-            .as_bytes()
-            .len();
-        check_body_key(row, key.get(hl..).ok_or(Refusal::KeyNotOwned)?, &v.body)?;
+        check_body_key(
+            row,
+            key.get(header.len()..).ok_or(Refusal::KeyNotOwned)?,
+            &v.body,
+        )?;
     }
     Ok(CheckedWrite {
         family: w.family,
@@ -822,12 +970,18 @@ fn check_write(
 /// `records.commit`'s checks (module docs), every one before any grant.
 pub(crate) fn check_commit(
     provider: &str,
+    caller: Caller,
     ns: &NamespaceScope,
     body: &[u8],
 ) -> Result<CheckedCommit, Refusal> {
     let c: RecordsCommit = serde_json::from_slice(body).map_err(|_| Refusal::Shape)?;
     if c.writes.is_empty() && c.ack.is_none() {
         return Err(Refusal::Shape);
+    }
+    // SEAM-16 INV-EXT-15: (S4.20 P3 prerequisite) a ROUTE commit writes its invoice rows only: it moves no outbox
+    // cursor, which stays the tick's
+    if caller == Caller::Route && c.ack.is_some() {
+        return Err(Refusal::Caller);
     }
     // SEAM-03 INV-MD-08: (nv-stx6's (3)b) at most 256 writes and 4 MiB of keys and values per call
     let bytes = c.writes.iter().fold(0usize, |n, w| {
@@ -840,7 +994,7 @@ pub(crate) fn check_commit(
     let writes = c
         .writes
         .iter()
-        .map(|w| check_write(provider, ns, w))
+        .map(|w| check_write(provider, caller, ns, w))
         .collect::<Result<Vec<_>, _>>()?;
     let ack = c
         .ack
@@ -1284,6 +1438,20 @@ fn tick_target<'o>(
     Ok(t)
 }
 
+/// (C5; S4.20 P3 prerequisite, shared by `records.read` and `records.commit`) A tenant-homed ROUTE caller acts in its
+/// own tenant's namespaces only; the kernel's live view then re-checks the namespace is the chain's tenant's and Active.
+fn route_tenant_ok(request: &DispatchRequest, ns: &NamespaceScope) -> Result<(), Refusal> {
+    let home = request
+        .principal
+        .as_ref()
+        .map_or(&[][..], |p| p.home_tenant_id.as_slice());
+    if !home.is_empty() && home != ns.tenant.as_bytes().as_slice() {
+        Err(Refusal::OtherTenant)
+    } else {
+        Ok(())
+    }
+}
+
 /// A refused mint: concealed, with one WARN (nv-stx5's B1).
 fn mint_refused(
     op: &str,
@@ -1358,19 +1526,32 @@ pub(crate) fn answer_commit<D: ProviderOpsDeps>(
     clock: io::Result<nv_stx_kernel_clock::KernelClockReading>,
 ) -> DispatchResponse {
     let op = request.operation.as_str();
-    let (provider, ns) = match tick_target(origin, request) {
+    let ack_only = op == OP_CONSUMER_ACK;
+    let (provider, ns) = match target(origin, request) {
         Ok(t) => t,
         Err(r) => return refuse(op, "", r, id),
     };
-    let ack_only = op == OP_CONSUMER_ACK;
+    // SEAM-16 INV-EXT-15: the ack is the tick's only; (S4.20 P3 prerequisite, XO ruling of 23 November 2026)
+    // `records.commit` is the tick's or a ROUTE's, each writing only its own families ([`FamilyRow::writer`])
+    let caller = match caller_of(request) {
+        Some(Caller::Tick) => Caller::Tick,
+        Some(Caller::Route) if !ack_only => Caller::Route,
+        _ => return refuse(op, "", Refusal::Caller, id),
+    };
+    // SEAM-03 INV-MD-02: (C5, as `records.read`) a tenant-homed route writes in its own tenant only (concealed)
+    if caller == Caller::Route
+        && let Err(r) = route_tenant_ok(request, &ns)
+    {
+        return refuse_caller(op, provider, caller, r, id);
+    }
     let checked = if ack_only {
         check_ack_only(provider, &ns, &request.body)
     } else {
-        check_commit(provider, &ns, &request.body)
+        check_commit(provider, caller, &ns, &request.body)
     };
     let checked = match checked {
         Ok(c) => c,
-        Err(r) => return refuse(op, provider, r, id),
+        Err(r) => return refuse_caller(op, provider, caller, r, id),
     };
     // SEAM-03 INV-MD-02: (nv-stx5's C1) an ack in a namespace this node serves now, with the consumer registered
     if ack_only && !deps.served().serves(checked.consumer, &ns) {
@@ -1409,10 +1590,11 @@ pub(crate) fn answer_commit<D: ProviderOpsDeps>(
         grant,
         commit,
         checked.consumer,
-        &families_of(provider),
+        // SEAM-03 INV-MD-02: (S4.20 P3 prerequisite) the store's gate admits only the caller's own families
+        &families_of(provider, caller),
     ) {
         Ok(s) => s,
-        Err(e) => return problem(e.code(), id),
+        Err(e) => return problem(conceal(caller, e.code()), id),
     };
     match deps.block_on(commit_records(deps.authority(), &scope, &checked, now_ns)) {
         Ok(a) => {
@@ -1437,10 +1619,12 @@ pub(crate) fn answer_commit<D: ProviderOpsDeps>(
                 ok_json(&a, id)
             }
         }
-        Err(Failure::Refused(r)) => refuse(op, provider, r, id),
+        Err(Failure::Refused(r)) => refuse_caller(op, provider, caller, r, id),
         Err(Failure::Store(e)) => {
-            tracing::warn!(operation = op, provider, code = %e.code(), "provider records: the store refused");
-            problem(e.code(), id)
+            // a ROUTE learns no scope refusal; MD_CONFLICT (a stale compare-and-set) stays itself, the retry signal
+            let code = conceal(caller, e.code());
+            tracing::warn!(operation = op, provider, code = %code, "provider records: the store refused");
+            problem(code, id)
         }
     }
 }
@@ -1548,23 +1732,26 @@ pub(crate) struct CheckedRecordsRead {
     pub(crate) family: u8,
     pub(crate) header: Vec<u8>,
     pub(crate) namespace: [u8; 16],
+    /// (S4.20 P3 prerequisite) The dispatch's tenant, the one a tenant-scope family's value must name.
+    pub(crate) tenant: [u8; 16],
     pub(crate) mode: ReadMode,
     pub(crate) limit: u32,
     pub(crate) absent_rows: bool,
 }
 
 /// `key` is one whole row of administrative `family` under `ns`'s tenant header naming `ns`'s namespace, through the
-/// family's key codec (nv-stx5's C2).
+/// family's key codec (nv-stx5's C2); (S4.20 P3 prerequisite) of a tenant-scope family, one row under `ns`'s tenant
+/// header; of a system-scope family, one row under the system header.
 fn check_owned_key(key: &[u8], ns: &NamespaceScope, family: u8) -> Result<(), Refusal> {
     // SEAM-03 INV-MD-06: the key is parsed against the registry, never ad hoc
     let (h, _) = validate_key(key).map_err(|_| Refusal::KeyNotOwned)?;
-    if h.domain != DomainClass::Administrative
-        || h.family != family
-        || h.admin_scope != Some(AdminScope::Tenant(*ns.tenant.as_bytes()))
-    {
+    let (scope, header) = owned_header(family, ns).ok_or(Refusal::KeyNotOwned)?;
+    if h.domain != DomainClass::Administrative || h.family != family || !key.starts_with(&header) {
         return Err(Refusal::KeyNotOwned);
     }
-    if tuple_id(key, "namespace_id").ok() != Some(Some(*ns.namespace.as_bytes())) {
+    if matches!(scope, OwnedKeyScope::Namespace(_))
+        && tuple_id(key, "namespace_id").ok() != Some(Some(*ns.namespace.as_bytes()))
+    {
         return Err(Refusal::OtherNamespace);
     }
     Ok(())
@@ -1614,10 +1801,8 @@ pub(crate) fn check_records_read(
     if unhex(&r.namespace_id).as_deref() != Some(ns.namespace.as_bytes().as_slice()) {
         return Err(Refusal::OtherNamespace);
     }
-    let header = KeyBuf::administrative(AdminScope::Tenant(*ns.tenant.as_bytes()), r.family)
-        .map_err(|_| Refusal::Shape)?
-        .as_bytes()
-        .to_vec();
+    // (S4.20 P3 prerequisite) the dispatch's tenant header, or the system's for a system-scope family
+    let (key_scope, header) = owned_header(r.family, ns).ok_or(Refusal::FamilyNotOwned)?;
     let whole = |suffix: &[u8]| {
         let mut k = header.clone();
         k.extend_from_slice(suffix);
@@ -1644,6 +1829,26 @@ pub(crate) fn check_records_read(
             }
             ReadMode::Keys(out)
         }
+        // SEAM-03 INV-MD-07: (S4.20 P3 prerequisite) a tenant-scope family is listed under exactly the dispatch tenant's
+        // `header ‖ family` (an empty prefix: one tenant's rows, paged by an own-key cursor), never a narrower or other
+        // prefix; a system-scope family is read by key only (its READS row)
+        (None, Some(prefix), after) if key_scope == OwnedKeyScope::Tenant => {
+            if !unhex(&prefix).ok_or(Refusal::Shape)?.is_empty() {
+                return Err(Refusal::PrefixNotExact);
+            }
+            let after = match after {
+                None => None,
+                Some(a) => {
+                    let a = unhex(&a).ok_or(Refusal::Shape)?;
+                    check_owned_key(&whole(&a), ns, r.family)?;
+                    Some(a)
+                }
+            };
+            ReadMode::Range {
+                prefix: Vec::new(),
+                after,
+            }
+        }
         (None, Some(prefix), after) => {
             let prefix = unhex(&prefix).ok_or(Refusal::Shape)?;
             // SEAM-03 INV-MD-07: (C2) the prefix runs through the family's namespace_id, the dispatch's own
@@ -1667,6 +1872,7 @@ pub(crate) fn check_records_read(
                         family: r.family,
                         header,
                         namespace: *ns.namespace.as_bytes(),
+                        tenant: *ns.tenant.as_bytes(),
                         mode: ReadMode::Absent,
                         limit: r.limit,
                         absent_rows: false,
@@ -1694,6 +1900,7 @@ pub(crate) fn check_records_read(
         family: r.family,
         header,
         namespace: *ns.namespace.as_bytes(),
+        tenant: *ns.tenant.as_bytes(),
         mode,
         limit: r.limit,
         absent_rows: caller == Caller::Tick,
@@ -1722,7 +1929,7 @@ impl ReadPage {
     fn push(
         &mut self,
         row: &FamilyRow,
-        namespace: &[u8; 16],
+        c: &CheckedRecordsRead,
         suffix: &[u8],
         body: &[u8],
         revision: u64,
@@ -1730,7 +1937,9 @@ impl ReadPage {
         // SEAM-03 INV-MD-38: (nv-stx5's C4) one undecodable row fails the whole call
         (row.decode)(body).map_err(|_| Refusal::Undecodable)?;
         // SEAM-03 INV-MD-05: (S4.20 P2-2, nv-stx5's Q2) no row is released whose value names another namespace
-        check_body_namespace(row, body, namespace)?;
+        check_body_namespace(row, body, &c.namespace)?;
+        // SEAM-03 INV-MD-05: (S4.20 P3 prerequisite) nor one whose value names another tenant
+        check_body_tenant(row, body, &c.tenant)?;
         // SEAM-03 INV-MD-05: (S4.20 P2-5, nv-stx5's Q4 (2)) nor one whose value names another key
         check_body_key(row, suffix, body)?;
         let cost = row_cost(suffix, body);
@@ -1821,7 +2030,7 @@ async fn read_family<T: GuardedTxn, const F: u8, const S: u16>(
                     }
                     continue;
                 };
-                if !page.push(row, &c.namespace, s, v.record.as_bytes(), v.revision)? {
+                if !page.push(row, c, s, v.record.as_bytes(), v.revision)? {
                     next = Some(hex(last.ok_or(Refusal::Bounds)?));
                     break;
                 }
@@ -1839,7 +2048,7 @@ async fn read_family<T: GuardedTxn, const F: u8, const S: u16>(
             let mut last_key = None;
             for (k, v) in got.iter().take(limit) {
                 let suffix = k.as_bytes().get(hl..).ok_or(Refusal::KeyNotOwned)?;
-                if !page.push(row, &c.namespace, suffix, v.record.as_bytes(), v.revision)? {
+                if !page.push(row, c, suffix, v.record.as_bytes(), v.revision)? {
                     more = true;
                     break;
                 }
@@ -1888,6 +2097,8 @@ pub(crate) async fn read_records<M: MetadataAuthority>(
         0x18 => read_family::<_, 0x18, LEVEL_CARRY_SCHEMA_ID>(&mut t, c).await,
         0x1A => read_family::<_, 0x1A, GAP_RECORD_SCHEMA_ID>(&mut t, c).await,
         0x1B => read_family::<_, 0x1B, USAGE_CORRECTION_SCHEMA_ID>(&mut t, c).await,
+        0x1C => read_family::<_, 0x1C, INVOICE_SCHEMA_ID>(&mut t, c).await,
+        0x1F => read_family::<_, 0x1F, BILLING_SYSTEM_SCHEMA_ID>(&mut t, c).await,
         _ => Err(Refusal::FamilyNotOwned.into()),
     };
     // read only: nothing to commit
@@ -1898,9 +2109,21 @@ pub(crate) async fn read_records<M: MetadataAuthority>(
 /// A `records.read` refusal: one WARN naming the reason; under a ROUTE call a scope refusal is the concealed not-found
 /// (nv-stx5's C2, C5).
 fn refuse_read(provider: &str, caller: Caller, r: Refusal, id: &[u8; 16]) -> DispatchResponse {
+    refuse_caller(OP_RECORDS_READ, provider, caller, r, id)
+}
+
+/// A refusal of `op` for `caller`: one WARN naming the reason; under a ROUTE call a scope refusal is the concealed
+/// not-found (C2, C5; S4.20 P3 prerequisite: `records.commit` from a route alike).
+fn refuse_caller(
+    op: &str,
+    provider: &str,
+    caller: Caller,
+    r: Refusal,
+    id: &[u8; 16],
+) -> DispatchResponse {
     let code = conceal(caller, r.code());
     tracing::warn!(
-        operation = OP_RECORDS_READ,
+        operation = op,
         provider,
         reason = r.reason(),
         code = %code,
@@ -1952,12 +2175,8 @@ pub(crate) fn answer_records_read<D: ProviderOpsDeps>(
         // SEAM-03 INV-MD-02: (C5) a tenant-homed caller reads its own tenant's namespaces only; the kernel's live view
         // then re-checks the namespace is the chain's tenant's and Active
         Caller::Route => {
-            let home = request
-                .principal
-                .as_ref()
-                .map_or(&[][..], |p| p.home_tenant_id.as_slice());
-            if !home.is_empty() && home != ns.tenant.as_bytes().as_slice() {
-                return refuse_read(provider, caller, Refusal::OtherTenant, id);
+            if let Err(r) = route_tenant_ok(request, &ns) {
+                return refuse_read(provider, caller, r, id);
             }
         }
     }
